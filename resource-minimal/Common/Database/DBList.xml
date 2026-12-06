@@ -1,0 +1,304 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<allm version="(0,0)">
+	<DatabaseList type="Apple::Sdb">
+		<ActionListFilePath type="resource" value="/Database/ActionList.xml" />
+		<ActionCommandListFilePath type="resource" value="/Database/ActionList.xml" />
+		<ActionCommandGroupPath type="resource" value="/Database/ActionCommandGroup.xml" />
+		<OverrideCommandListFilePath type="resource" value="/Database/ActionList.xml" />
+		<StageListFilePath type="resource" value="/Database/StageList.xml" />
+		<ProjectileListFilePath type="resource" value="/Database/ProjectileList.xml" />
+		<NpcListFilePath type="resource" value="/Database/NpcList.xml" />
+		<NpcDropInfoListFilePath type="resource" value="/Database/NpcDropInfoList.xml" />
+		<ClassListFilePath type="resource" value="/Database/ClassList.xml" />
+		<SkillListFilePath type="resource" value="/Database/SkillList.xml" />
+		<SkillTooltipListFilePath type="resource" value="/Database/SkillTooltipList.xml" />
+		<BuffListFilePath type="resource" value="/Database/BuffList.xml" />
+		<RaceListFilePath type="resource" value="/Database/RaceList.xml" />
+		<NamedNpcListFilePath type="resource" value="/Database/NamedNpcList.xml" />
+		<GeneralInfoPath type="resource" value="/Database/GeneralInfo_CN.xml" />
+		<DisposableInfoPath type="resource" value="/Database/DisposableInfo.xml" />
+		<ScoreInfoPath type="resource" value="/Database/ScoreInfo.xml" />
+		<ValuationInfoPath type="resource" value="/Database/ValuationInfo.xml" />
+		<QuestSettingInfoPath type="resource" value="/Database/QuestSetting.xml" />
+		<RankInfoPath type="resource" value="/Database/RankList.xml" />
+		<ItemGradeInfoPath type="resource" value="/Database/Item/ItemGrade.xml" />
+		<ExpTablePath type="resource" value="/Database/ExpTable.xml" />
+		<BattleExpTablePath type="resource" value="/Database/BattleExpTable.xml" />
+		<ItemInfoPath type="resource" value="/Database/ItemList.xml" />
+		<RuneInfoPath type="resource" value="/Database/ItemList.xml" />
+		<IdentifyOptionInfoPath type="resource" value="/Database/IdentifyOptionList.xml" />
+		<BaseStatusOptionInfoPath type="resource" value="/Database/Item/BaseStatusOptionInfo.xml" />
+		<ItemOptionInfoPath type="resource" value="/Database/ItemList.xml" />
+		<ItemOptionNameInfoPath type="resource" value="/Database/Item/ItemOptionNames.xml" />
+		<ItemOptionNameOrderInfoPath type="resource" value="/Database/Item/ItemOptionNameOrder.xml" />
+		<ItemDropModelInfoPath type="resource" value="/Database/ItemDropModelInfo.xml" />
+		<StateDescInfoPath type="resource" value="/Database/StateDescList.xml" />
+		<StageDifficultySettingListFilePath type="resource" value="/Database/StageDifficultySettingList.xml" />
+		<FixedNpcInfoPath type="resource" value="/Database/FixedNpcList.xml" />
+		<ItemCooldownInfoPath type="resource" value="/Database/ItemList.xml" />
+		<ItemStatusByLevelInfoPath type="resource" value="/Database/ItemStatusByLevel.xml" />
+		<ItemStatusByEquipSubCategoryInfoPath type="resource" value="/Database/ItemStatusByEquipSubCategory.xml" />
+		<VisualRuntimeEffectInfoPath type="resource" value="/Database/Effect/VisualRuntimeEffects.xml" />
+		<SoundRuntimeEffectInfoPath type="resource" value="/Database/Effect/SoundRuntimeEffects.xml" />
+		<EnchantInfoListFilePath type="resource" value="/Database/EnchantInfoList.xml" />
+		<EssenceInfoListFilePath type="resource" value="/Database/EssenceInfoList.xml" />
+		<FixedIdentifyOptionInfoPath type="resource" value="/Database/Item/FixedIdentifyOptionInfo.xml" />
+		<EventOptionInfoPath type="resource" value="/Database/EventOptionInfoList.xml" />
+		<PreloadingInfoPath type="resource" value="/Database/GlobalPreloading.xml" />
+		<ItemSoundCategoryInfoPath type="resource" value="/Database/ItemSoundCategory.xml" />
+		<itemDropSoundEffectOverrideByGradePath type="resource" value="/Database/ItemDropSoundEffectOverrideByGrade.xml" />
+		<QuestInfoPath type="resource" value="/Database/QuestList.xml" />
+		<CameraMoveInfoPath type="resource" value="/Database/CameraMoveInfo.xml" />
+		<CameraEffectInfoPath type="resource" value="/Database/CameraEffectInfo.xml" />
+		<FootprintEffectInfoPath type="resource" value="/Database/Effect/FootprintEffects.xml" />
+		<OutlineInfoPath type="resource" value="/Database/OutlineInfo.xml" />
+		<ItemDropRuleInfoPath type="resource" value="/Database/DropRuleInfos.xml" />
+		<FishingDropRuleInfoPath type="resource" value="/Database/FishingDropRuleInfos.xml" />
+		<FishingDropRuleExtraInfoPath type="resource" value="/Database/FishingDropRuleExtraInfos.xml" />
+		<FishingInfoPath type="resource" value="/Database/FishingInfo.xml" />
+		<RegionListFilePath type="resource" value="/Database/RegionList.xml" />
+		<QuestRewardByLevelInfoPath type="resource" value="/Database/QuestRewardByLevel.xml" />
+		<TalentSlotInfoPath type="resource" value="/Database/TalentSlotInfo.xml" />
+		<BuffFloorInfoPath type="resource" value="/Database/BuffFloorInfo.xml" />
+		<CheatInfoPath type="resource" value="/Database/CheatInfo.xml" />
+		<ItemDisassemblyInfoPath type="resource" value="/Database/ItemDisassemblyInfo_CN.xml" />
+		<ValidationInfoPath type="resource" value="/Database/ValidationInfo.xml" />
+		<AasInfoPath type="resource" value="/Database/AasInfo.xml" />
+		<StageRewardGoldPath type="resource" value="/Database/StageRewardGoldInfo.xml" />
+		<NavigationInfoPath type="resource" value="/Database/NavigationInfo.xml" />
+		<AoeVisualInfoPath type="resource" value="/Database/AoeVisualInfo.xml" />
+		<CinematicDialogInfoPath type="resource" value="/Database/CinematicDialogInfo.xml" />
+		<MarketInfoPath type="resource" value="/Database/MarketInfo.xml" />
+		<AlertBoardInfoPath type="resource" value="/Database/AlertBoardInfo.xml" />
+		<PvpSkillInfoPath type="resource" value="/Database/PvpSkillInfo.xml" />
+		<PvpInfoPath type="resource" value="/Database/PvpInfo.xml" />
+		<BattleExpTablePath type="resource" value="/Database/BattleExpTable.xml" />
+		<MailChargeInfoPath type="resource" value="/Database/MailChargeInfo.xml" />
+		<FixedNpcShowConditionInfoPath type="resource" value="/Database/FixedNpcShowConditionInfo.xml" />
+		<StatusIncreaseRateByPlayerCountPath type="resource" value="/Database/statusIncreaseRateByPlayerCount.xml" />
+		<EquipmentSetInfoPath type="resource" value="/Database/EquipmentSetInfoList.xml" />
+		<ShopInfoPath type="resource" value="/Database/ShopInfoList.xml" />
+		<ItemPackageInfoPath type="resource" value="/Database/ItemPackageInfoList.xml" />
+		<PresentsToFriendPath type="resource" value="/Database/PresentsToFriend.xml" />
+		<ChannelPropertyInfoPath type="resource" value="/Database/ChannelPropertyInfo.xml" />
+		<DevOptionInfoPath type="resource" value="/Database/DevOptionInfo.xml" />
+		<EventInfoPath type="resource" value="/Database/EventInfo.xml" />
+		<EventIntrusionInfoPath type="resource" value="/Database/EventIntrusion.xml" />
+		<StaticEventInfoPath type="resource" value="/Database/StaticEventInfoList.xml" />
+		<CashOptionInfoPath type="resource" value="/Database/CashOptionList.xml" />
+		<CashOptionTableInfoPath type="resource" value="/Database/CashOptionTableList.xml" />
+		<HandleSuspectInfoPath type="resource" value="/Database/HandleSuspectInfo.xml" />
+		<StageClearTimeInfoPath type="resource" value="/Database/StageClearTimeInfo.xml" />
+		<LoadingPageInfoPath type="resource" value="/Database/LoadingPageInfo.xml" />
+		<IgnoreMaxDailyPlayCountInfoPath type="resource" value="/Database/IgnoreMaxDailyPlayCountInfo.xml" />
+		<IgnoreEntraceFeeInfoPath type="resource" value="/Database/IgnoreEntraceFeeInfo.xml" />
+		<SoundInfoPath type="resource" value="/Database/SoundInfo.xml" />
+		<ArmorGaugeInfoPath type="resource" value="/Database/ArmorGaugeInfo.xml" />
+		<GuildRankStageInfoPath type="resource" value="/Database/GuildRankStageInfo.xml" />
+		<ArenaInfoPath type="resource" value="/Database/ArenaInfo.xml" />
+		<UpgradeInfoPath type="resource" value="/Database/UpgradeInfoList.xml" />
+		<CatalapisInfoPath type="resource" value="/Database/Item/CatalapisInfo.xml" />
+		<ProjectileOverrideByTagPath type="resource" value="/Database/Item/ProjectileOverrideByTag.xml" />
+		<AdditionalStatusDeltaInfoPath type="resource" value="/Database/AdditionalStatusDeltaInfo.xml" />
+		<AdditionalUnsealItemTypePath type="resource" value="/Database/AdditionalUnsealItemTypes.xml" />
+		<TitleInfoPath type="resource" value="/Database/Title/TitleInfo_CN.xml" />
+		<TitleGroupInfoPath type="resource" value="/Database/Title/TitleGroupInfo_CN.xml" />
+		<TitleSubGroupInfoPath type="resource" value="/Database/Title/TitleSubGroupInfo_CN.xml" />
+		<TitleSubGroupStepRewardInfoPath type="resource" value="/Database/Title/TitleSubGroupStepRewardInfo.xml" />
+		<TitleConditionInfoPath type="resource" value="/Database/Title/TitleConditionInfo_CN.xml" />
+		<ChapterInfoPath type="resource" value="/Database/ChapterInfo.xml" />
+		<EnhanceFailRewardInfoPath type="resource" value="/Database/Item/EnhanceFailRewardInfo.xml" />
+		<RequiredMaterialCountInfoListFilePath type="resource" value="/Database/RequiredMaterialCountInfoList.xml" />
+		<IntrusionInfoPath type="resource" value="/Database/Intrusion/IntrusionInfo.xml" />
+		<IntrusionNpcGroupInfoPath type="resource" value="/Database/Intrusion/IntrusionNpcGroupInfo.xml" />
+		<IntrusionProbabilityInfoPath type="resource" value="/Database/Intrusion/IntrusionProbabilityInfo.xml" />
+		<IntrusionStageDropInfoPath type="resource" value="/Database/Intrusion/IntrusionStageDropInfo.xml" />
+		<EnchantCombineInfoPath type="resource" value="/Database/EnchantCombineInfo_CN.xml" />
+		<MarketCategoryInfoPath type="resource" value="/Database/MarketCategoryInfo.xml" />
+		<EnhanceTableInfoPath type="resource" value="/Database/EnhanceTableInfoList.xml" />
+		<EnchantAvatarCombineInfoPath type="resource" value="/Database/EnchantAvatarCombineInfo.xml" />
+		<EnchantArtifactCombineInfoPath type="resource" value="/Database/EnchantArtifactCombineInfo.xml" />
+		<EnchantActiveTitleCombineInfoPath type="resource" value="/Database/EnchantActiveTitleCombineInfo.xml" />	
+		<EnchantEmblemCombineInfoPath type="resource" value="/Database/EnchantEmblemCombineInfo.xml" />	
+		<EnchantEventAvatarCombineInfoPath type="resource" value="/Database/EnchantEventAvatarCombineInfo.xml" />	
+		<EnchantPetCombineInfoPath type="resource" value="/Database/EnchantPetCombineInfo.xml" />
+		<EnchantCrestCombineInfoPath type="resource" value="/Database/EnchantCrestCombineInfo.xml" />
+		<EnchantSoulCombineInfoPath type="resource" value="/Database/EnchantSoulCombineInfo.xml" />
+		<EnchantEssenceCombineInfoPath type="resource" value="/Database/EnchantEssenceCombineInfo_CN.xml" />
+		<EnchantTransformCombineInfoPath type="resource" value="/Database/EnchantTransformCombineInfo.xml" />
+		<AvatarUpgradeInfoPath type="resource" value="/Database/Item/AvatarUpgradeInfo.xml" />
+		<EnchantAvatarEnhanceInfoPath type="resource" value="/Database/EnchantAvatarEnhanceInfo.xml" />
+		<PopStageInfoPath type="resource" value="/Database/PopStageInfo.xml" />
+		<InteractiveNpcInfoPath type="resource" value="/Database/InteractiveNpcList.xml" />
+		<MasteryStatusInfoPath type="resource" value="/Database/Item/MasteryStatusInfo.xml"/>
+		<GuildInfoPath type="resource" value="/Database/GuildInfo.xml"/>
+		<CrmMajorItemInfoPath type="resource" value="/Database/CrmMajorItemInfo.xml"/>
+		<JumpingCharacterInfoPath type="resource" value="/Database/JumpingCharacterInfo.xml"/>
+		<ItemExchangeInfoPath type="resource" value="/Database/Item/ItemExchangeInfo.xml"/>
+		<ActionExpressionInfoPath type="resource" value="/Database/ActionExpressionInfo.xml"/>
+		<LobbyInfoPath type="resource" value="/Database/LobbyInfo.xml" />
+		<TutorialInfoPath type="resource" value="/Database/TutorialInfo.xml"/>
+		<GeneralEffectInfoPath type="resource" value="/Database/GeneralEffectList.xml"/>
+		<ItemUsableStageInfoPath type="resource" value="/Database/ItemUsableStageInfoList.xml" />
+		<GameRankInfoPath type="resource" value="/Database/GameRankInfo_CN.xml" />
+		<DirectPurchaseProductInfoPath type="resource" value="/Database/DirectPurchaseProductInfo.xml" />
+		<CashShopCategoryInfoPath type="resource" value="/Database/CashShopCategoryInfo.xml" />
+		<BuffGroupInfoPath type="resource" value="/Database/Buff/BuffGroup.xml" />
+		<SpecificEventInfoPath type="resource" value="/Database/SpecificEventInfo.xml" />
+		<GMEventInfoPath type="resource" value="/Database/GmEventInfo.xml" />
+		<KirenosKnightsInfoPath type="resource" value="/Database/KirenosKnightsInfo_CN.xml" />
+		<QuizTableInfoPath type="resource" value="/Database/QuizTableInfo.xml" />
+		<QuizBoxRewardInfoPath type="resource" value="/Database/QuizBoxRewardInfo.xml" />
+		<QuizInfoPath type="resource" value="/Database/QuizInfo_CN.xml" />
+		<ItemPackageKeyInfoPath type="resource" value="/Database/ItemPackageKeyInfo.xml"/>
+		<QuizTableLevelInfoPath type="resource" value="/Database/QuizTableLevelInfo.xml"/>
+		<GuideBookInfoPath type="resource" value="/Database/GuideBookInfo.xml"/>
+		<PopupItemInfoPath type="resource" value="/Database/PopupItemInfo.xml"/>
+		<MiniSlotGameInfoPath type="resource" value="/Database/MiniSlotGameInfo.xml"/>
+		<JewelInfoPath type="resource" value="/Database/Item/JewelInfo.xml"/>
+		<EquipmentJewelSocketInfoPath type="resource" value="/Database/Item/EquipmentJewelSocketInfo.xml"/>
+		<EnchantJewelCombineInfoPath type="resource" value="/Database/Item/EnchantJewelCombineInfo.xml"/>
+		<JewelSupportInfoPath type="resource" value="/Database/JewelSupportInfo.xml"/>
+		<PetInfoPath type="resource" value="/Database/Item/PetInfo.xml"/>
+		<PetCategoryInfoPath type="resource" value="/Database/Item/PetCategoryInfo.xml"/>
+		<JewelCategoryInfoPath type="resource" value="/Database/JewelCategoryInfo.xml"/>
+		<ItemBundleDropInfoPath type="resource" value="/Database/Item/ItemBundleDropInfo.xml"/>
+		<WorldIntegrateNoticeInfoPath type="resource" value="/Database/WorldIntegrateNoticeInfo.xml"/>
+		<ContractTableInfoPath type="resource" value="/Database/ContractTableInfo.xml"/>
+		<TransformationMonsterInfoPath type="resource" value="/Database/TransformationMonsterInfo.xml"/>
+		<NpcGaugeUnitValueByLevelInfoPath type="resource" value="/Database/NpcGaugeUnitValueByLevelInfo.xml"/>
+		<EventNoticeInfoPath type="resource" value="/Database/EventNoticeInfo.xml"/>
+		<DailyGoldTradeUsageAmountInfoPath type="resource" value="/Database/DailyGoldTradeUsageAmountInfo.xml"/>
+		<ParkingVillageInfoPath type="resource" value="/Database/ParkingVillageInfo.xml"/>
+		<GradedRewardInfoPath type="resource" value="/Database/GradedRewardInfo.xml"/>
+		<StageCorrectSettingInfoPath type="resource" value="/Database/StageCorrectSettingInfo.xml"/>
+		<CashPromotionProductInfoPath type="resource" value="/Database/CashPromotionProductInfo.xml"/>
+		<ImprintingInfoPath type="resource" value="/Database/ImprintingInfo.xml"/>
+		<ImprintingSetInfoPath type="resource" value="/Database/ImprintingSetInfo.xml"/>
+		<ImprintingMakeInfoPath type="resource" value="/Database/ImprintingMakeInfo.xml"/>
+		<ChangeHpInfoPath type="resource" value="/Database/ChangeHpInfo.xml"/>
+		<StatusDeltaInfoPath type="resource" value="/Database/StatusDeltaInfo.xml"/>
+		<DpsRankStageGroupInfoPath type="resource" value="/Database/DpsRankStageGroupInfo.xml"/>
+		<ImprintingGeneralInfoPath type="resource" value="/Database/ImprintingGeneralInfo.xml"/>
+		<CapturePresetInfoPath type="resource" value="/Database/CapturePresetInfo.xml"/>
+		<LimitedNpcShopItemInfoPath type="resource" value="/Database/LimitedNpcShopItemInfo_CN.xml"/>
+		<ClassChangeItemInfoPath type="resource" value="/Database/Item/ClassChangeItemInfo.xml"/>
+		<NpcRenderInfoPath type="resource" value="/Database/NpcRenderInfo.xml" />
+		<RemoveQuestRewardInfoPath type="resource" value="/Database/RemoveQuestRewardInfo.xml" />
+		<EventPresentReadyInfoPath type="resource" value="/Database/EventPresentReadyInfo.xml"/>
+		<MapRenderTimeInfoPath type="resource" value="/Database/MapRenderTimeInfo.xml"/>
+		<ItemGrowthRatesInfoPath type="resource" value="/Database/Item/ItemGrowthRatesInfo.xml"/>
+		<ApInfoPath type="resource" value="/Database/ApInfo.xml"/>
+		<ConvertMeshPartInfoPath type="resource" value="/Database/ConvertMeshPartInfo.xml"/>
+		<IdentifyUnsealCostInfoPath type="resource" value="/Database/Item/IdentifyUnsealCostInfo.xml"/>
+		<MileageInfoPath type="resource" value="/Database/MileageInfo.xml"/>
+		<DamageFontInfoPath type="resource" value="/Database/DamageFontInfo.xml"/>
+		<PopupCashShopInfoPath type="resource" value="/Database/PopupCashShopInfo_CN.xml"/>
+		<FreetypeTextureInfoPath type="resource" value="/Database/FreetypeTextureInfo.xml"/>
+		<SubMissionInfoPath type="resource" value="/Database/SubMissionInfo.xml"/>
+		<SubMissionStageInfoPath type="resource" value="/Database/SubMissionStageInfo.xml"/>
+		<MapRenderQuestInfoPath type="resource" value="/Database/MapRenderQuestInfo.xml"/>
+		<ImageBookInfoPath type="resource" value="/Database/ImageBookInfo.xml"/>
+		<CategoryDropInfoPath type="resource" value="/Database/Item/CategoryDropInfo_CN.xml"/>
+		<StepLevelStageInfoPath type="resource" value="/Database/StepLevelStageInfo.xml"/>
+		<EnhanceItemPotentialInfoPath type="resource" value="/Database/Item/EnhanceItemPotentialInfo.xml"/>
+		<VipInfoPath type="resource" value="/Database/VipInfo.xml"/>
+		<ToughnessGaugeInfoPath type="resource" value="/Database/ToughnessGaugeInfo.xml"/>
+		<RoleCombatInfoPath type="resource" value="/Database/RoleCombatInfo.xml"/>
+		<RandomStageInfoPath type="resource" value="/Database/RandomStageInfo.xml"/>
+		<ReturneeInfoPath type="resource" value="/Database/ReturneeInfo.xml"/>
+		<ReturneeTooltipInfoPath type="resource" value="/Database/ReturneeTooltipInfo.xml"/>
+		<BindChangeInfoPath type="resource" value="/Database/Item/BindChangeInfo.xml"/>
+		<PeriodEventInfoPath type="resource" value="/Database/PeriodEventInfo.xml" />
+		<AutoHuntingInfoPath type="resource" value="/Database/AutoHunting/AutoHuntingInfo.xml"/>
+		<AvatarDyeColorInfoPath type="resource" value="/Database/item/AvatarDyeColorInfo.xml"/>
+		<AvatarDyePaletteInfoPath type="resource" value="/Database/item/AvatarDyePaletteInfo.xml"/>
+		<DailyTodoInfoPath type="resource" value="/Database/DailyTodo/DailyTodoInfo_CN.xml"/>
+		<DailyTodoSupportInfoPath type="resource" value="/Database/DailyTodo/DailyTodoSupportInfo.xml"/>
+		<BuildingEventInfoPath type="resource" value="/Database/BuildingEventInfo.xml"/>
+		<SpecificIdentifyOptionInfoPath type="resource" value="/Database/SpecificIdentifyOptionInfo.xml"/>
+		<SpecialOfferCashShopInfoPath type="resource" value="/Database/SpecialOfferCashShopInfo.xml"/>
+		<PetDefaultInfoPath type="resource" value="/Database/Item/PetDefaultInfo.xml" />
+		<CashShopCouponInfoPath type="resource" value="/Database/Item/CashShopCouponInfo_CN.xml" />
+		<CombineCategoryInfoPath type="resource" value="/Database/CombineCategoryInfo_CN.xml"/>
+		<CombineTypeInfoPath type="resource" value="/Database/CombineTypeInfo.xml"/>
+		<EnchantPetEquipmentCombineInfoPath type="resource" value="/Database/EnchantPetEquipmentCombineInfo.xml" />
+		<EnchantRedCrystalCombineInfoPath type="resource" value="/Database/EnchantRedCrystalCombineInfo.xml" />		
+		<EnchantBlueCrystalCombineInfoPath type="resource" value="/Database/EnchantBlueCrystalCombineInfo.xml" />		
+		<PracticeStageInfoPath type="resource" value="/Database/Stage/PracticeStageInfo.xml"/>
+		<NpcSummonStageInfoPath type="resource" value="/Database/Stage/NpcSummonStageInfo_CN.xml"/>		
+		<GuidePopupInfoPath type="resource" value="/Database/GuidePopupInfo.xml"/>
+		<ForceInfoPath type="resource" value="/Database/ForceInfo.xml"/>
+		<ForceOptionInfoPath type="resource" value="/Database/ForceOptionInfo.xml"/>
+		<PreventLeaveInfoPath type="resource" value="/Database/PreventLeave/PreventLeaveInfo.xml"/>
+		<SpecialTimeAttackInfoPath type="resource" value="/Database/PreventLeave/SpecialTimeAttackInfo.xml"/>
+		<EmeGeneralInfoPath type="resource" value="/Database/EmeGeneralInfo.xml"/>
+		<ItemDropLimitInfoPath type="resource" value="/Database/ItemDropLimitInfo.xml"/>
+		<EnhancePointTableInfoPath type="resource" value="/Database/Item/EnhancePointTableInfo.xml"/>
+		<PartyMiniGameInfoPath type="resource" value="/Database/PartyMiniGameInfo.xml"/>
+		<OverrideEnhanceEffectInfoPath type="resource" value="/Database/OverrideEnhanceEffectInfo.xml"/>
+		<PreventLeaveInfoPath type="resource" value="/Database/PreventLeave/PreventLeaveInfo.xml"/>
+		<ItemPackageCashInfoPath type="resource" value="/Database/ItemPackageCashInfo.xml"/>
+		<CustomPackageCashInfoPath type="resource" value="/Database/CustomPackageCashInfo.xml" />
+		<InheritEnhanceInfoPath type="resource" value="/Database/Item/InheritEnhanceInfo.xml"/>
+		<ComboPackageShopInfoPath type="resource" value="/Database/ComboPackageShopInfo_CN.xml" />
+		<GuildBossStageInfoPath type="resource" value="/Database/GuildBossStageInfo.xml" />
+		<SkillPointInfoPath type="resource" value="/Database/Skill/SkillPointInfo.xml" />
+		<GrowthSupportInfoPath type="resource" value="/Database/GrowthSupportInfo_CN.xml" />
+		<SmartShopInfoPath type="resource" value="/Database/SmartShopInfo.xml" />
+		<RandomEnhanceInfoPath type="resource" value="/Database/Item/RandomEnhanceInfo.xml" />
+		<LobbyCreatureInfosPath type="resource" value="/Database/LobbyCreatureInfo.xml" />
+		<RaidInfoPath type="resource" value="/Database/RaidInfo_CN.xml" />
+		<EventMissionGroupInfoPath type="resource" value="/Database/EventMissionGroupInfo.xml" />
+		<GachaBoardInfoPath type="resource" value="/Database/GachaBoardInfo.xml" />
+		<PeriodPackageInfoPath type="resource" value="/Database/PeriodPackageInfo.xml" />
+		<NpcFootprintEffectInfoPath type="resource" value="/Database/Effect/NpcFootprintEffects.xml" />
+		<OverrideItemBaseStatusInfoPath type="resource" value="/Database/item/OverrideItemBaseStatusInfo.xml" />
+		<MonsterWaveInfoPath type="resource" value="/Database/MonsterWaveInfo.xml" />
+		<PetCollectionInfoPath type="resource" value="/Database/PetCollectionInfo_CN.xml" />
+		<GamepadInfoPath type="resource" value="/Database/GamepadInfo.xml" />
+		<GuildCompetitionInfoPath type="resource" value="/Database/GuildCompetitionInfo.xml" />
+		<ParallelMazeInfoPath type="resource" value="/Database/ParallelMazeInfo.xml" />
+		<PetAdoptInfoPath type="resource" value="/Database/PetAdoptInfo_CN.xml" />
+		<TalismanInfoPath type="resource" value="/Database/Item/TalismanInfo.xml" />
+		<ActionStageActivityInfoPath type="resource" value="/Database/Stage/ActionStageActivityInfo.xml" />
+		<ExtractInfoPath type="resource" value="/Database/ExtractInfo.xml" />
+		<LevelUpRewardInfoPath type="resource" value="/Database/LevelUpRewardInfo_CN.xml" />
+		<EnhanceEnchantInfoPath type="resource" value="/Database/Item/EnhanceEnchantInfo.xml" />
+		<CardCollectionInfoPath type="resource" value="/Database/CardCollectionInfo_CN.xml" />
+		<TransformCollectionInfoPath type="resource" value="/Database/TransformCollectionInfo_CN.xml" />
+		<VehicleCollectionInfoPath type="resource" value="/Database/VehicleCollectionInfo_CN.xml" />
+		<CrestCollectionInfoPath type="resource" value="/Database/CrestCollectionInfo_CN.xml" />
+		<NpcSummonCollectionInfoPath type="resource" value="/Database/NpcSummonCollectionInfo_CN.xml" />
+		<ItemCollectionInfoPath type="resource" value="/Database/ItemCollectionInfo_CN.xml" />				
+		<BattlePassInfoPath type="resource" value="/Database/BattlePassInfo_CN.xml" />
+		<AutoBattleInfoPath type="resource" value="/Database/AutoBattleInfo.xml" />
+		<GuildSiegeZoneInfoPath type="resource" value="/Database/GuildSiegeZoneInfo.xml" />
+		<GuildSiegeInfoPath type="resource" value="/Database/GuildSiegeInfo.xml" />
+		<PlantInfoPath type="resource" value="/Database/PlantInfo_CN.xml" />
+		<LuckyNumbersInfoPath type="resource" value="/Database/LuckyNumbersInfo.xml" />
+		<PurchaseAutoPostInfoPath type="resource" value="/Database/PurchaseAutoPostInfo.xml" />
+		<CashChargeProductInfoPath type="resource" value="/Database/CashChargeProductInfo.xml" />
+		<DLCProductInfoPath type="resource" value="/Database/DLCProductInfo.xml" />
+		<BeltInfoPath type="resource" value="/Database/Item/BeltInfo.xml" />
+		<DiceInfoPath type="resource" value="/Database/Item/DiceInfo.xml" />
+		<LuckyDrawInfoPath type="resource" value="/Database/LuckyDrawInfo.xml" />
+		<SoulInfoPath type="resource" value="/Database/SoulList.xml" />
+		<SoulSystemInfoPath type="resource" value="/Database/Soul/SoulSystemInfo.xml" />
+		<SoulCategorySetInfoPath type="resource" value="/Database/SoulCategorySetList.xml" />
+		<WorldBossInfoPath type="resource" value="/Database/WorldBossInfo_CN.xml" />
+		<AvatarSpecialSetInfoPath type="resource" value="/Database/Item/AvatarSpecialSetInfo.xml" />
+		<ChaosTowerInfoPath type="resource" value="/Database/ChaosTowerInfo_CN.xml" />
+		<LuckyLanternInfoPath type="resource" value="/Database/LuckyLanternInfo.xml" />
+		<ToleranceInfoPath type="resource" value="/Database/ToleranceInfo.xml" />
+		<AffixInfoPath type="resource" value="/Database/AffixInfo_CN.xml" />
+		<PathFinderInfoPath type="resource" value="/Database/PathFinderInfo_CN.xml" />
+		<MentorInfoPath type="resource" value="/Database/MentorInfo.xml" />
+		<PaperAirplaneEventInfoPath type="resource" value="/Database/PaperAirplaneEventInfo.xml" />
+		<PetExtendInfoPath type="resource" value="/Database/PetExtendInfo.xml" />
+		<PetExplorationInfoPath type="resource" value="/Database/PetExplorationInfo.xml" />
+		<CharacterCreateInfoPath type="resource" value="/Database/Class/CharacterCreateInfo.xml" />
+		<StarEngraveInfoPath type="resource" value="/Database/Item/StarEngraveInfo.xml" />
+		<PowerOfChaosInfoPath type="resource" value="/Database/PowerOfChaosInfo.xml" />
+	</DatabaseList>
+</allm>

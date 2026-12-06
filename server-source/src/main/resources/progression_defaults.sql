@@ -1,0 +1,4 @@
+-- 2026-11-07 ISSUE-028: ordinary GameXp, distinct from BattleExp and ParkingVillage.
+CREATE TABLE IF NOT EXISTS character_exp_curve(level INTEGER PRIMARY KEY,required_exp INTEGER NOT NULL CHECK(required_exp>0),source TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS character_progression(character_id INTEGER PRIMARY KEY,skill_points INTEGER NOT NULL CHECK(skill_points>=0),updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS character_exp_event(character_id INTEGER NOT NULL,event_key TEXT NOT NULL,amount INTEGER NOT NULL CHECK(amount>=0),source TEXT NOT NULL,old_level INTEGER NOT NULL,new_level INTEGER NOT NULL,old_exp INTEGER NOT NULL,new_exp INTEGER NOT NULL,old_sp INTEGER NOT NULL,new_sp INTEGER NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(character_id,event_key));

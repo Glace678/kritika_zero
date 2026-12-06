@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS skill_level_growth_rule(skill_id TEXT PRIMARY KEY,enabled INTEGER NOT NULL DEFAULT 1,source TEXT NOT NULL);
+INSERT OR IGNORE INTO skill_level_growth_rule SELECT Id,1,'2026-11-08 ISSUE-032: canonical free auto-learn basic mastery' FROM Skill WHERE Name_cn='基础精通' AND SkillType='PASSIVE' AND CAST(SkillDetailInfo_SpToLearn AS INTEGER)=0 AND CAST(SkillDetailInfo_AutoLearnSkillLevel AS INTEGER)>0;
+-- 2026-11-10 ISSUE-080: the requested Claire mastery uses its own imported level curve, without changing other skills.
+INSERT OR IGNORE INTO skill_level_growth_rule SELECT Id,1,'2026-11-10 ISSUE-080: Claire automatic mastery from Skill/SideCharacter1.xml' FROM Skill WHERE Id='SideCharacter1AtkMastery' AND OwnerClassType='SIDECHARACTER1' AND SkillType='PASSIVE' AND CAST(SkillDetailInfo_SpToLearn AS INTEGER)=0 AND CAST(SkillDetailInfo_AutoLearnSkillLevel AS INTEGER)>0;
+CREATE TABLE IF NOT EXISTS character_skill_growth_event(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,skill_id TEXT NOT NULL,old_level INTEGER,new_level INTEGER NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);

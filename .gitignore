@@ -1,0 +1,33 @@
+# Local runtime, database, backups, logs, and legacy broken decompile directories
+/runtime/
+/data/
+/logs/
+/backup/
+/_work/
+/src/
+/newsrc/
+/build/
+/docs/
+
+# Server build artifacts, runtime control token, logs, and isolated test runs
+/server-source/build/
+/server-source/logs/
+/server-source/run/
+/server-source/test-run/
+/server-source/tools/ecj*.jar
+
+# Generic artifacts & secrets
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.log
+*.hprof
+*.tmp
+*.bak
+*.tar.zst
+*.zip
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
