@@ -130,6 +130,7 @@ public final class ProgressionSync {
 
       var0.sendRaw(var1, new Packet(9317, playerInfo(var4.name(), 2, (long)var6.skillPoints(), (long)var5.skillPoints(), 0)));
       if (var6.level() != var5.level()) {
+        if (org.jfzr.game.StarterQuestSync.eligibleTransition(var0,var1)) new org.jfzr.game.QuestSync(var0).restore(var1);
         SkillGrowthSync.publish(var0, var1);
         InventoryCapacitySync.publish(var0, var1);
         ActorEquipmentStatusSync.publish(var0, var1);

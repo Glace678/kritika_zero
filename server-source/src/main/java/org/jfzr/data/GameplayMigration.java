@@ -70,8 +70,9 @@ public final class GameplayMigration {
             var32.execute("DELETE FROM quest_category_zh");
           }
 
+          // Resolve the locale fallback once per distinct category, not once per quest row.
           try (PreparedStatement var33 = var4.prepareStatement(
-              "INSERT OR REPLACE INTO quest_category_zh(category, zh) SELECT DISTINCT d.Category, COALESCE( (SELECT l.zh FROM locale_text l WHERE l.key = ? || d.Category LIMIT 1), (SELECT l.zh FROM locale_text l WHERE l.key LIKE ? || SUBSTR(d.Category,1,6) || ? LIMIT 1), d.Category) FROM Quest d WHERE d.Category IS NOT NULL AND d.Category <> ?"
+              "WITH categories(Category) AS MATERIALIZED (SELECT DISTINCT Category FROM Quest WHERE Category IS NOT NULL AND Category<>?4) INSERT OR REPLACE INTO quest_category_zh(category, zh) SELECT d.Category, COALESCE((SELECT l.zh FROM locale_text l WHERE l.key=?1||d.Category LIMIT 1),(SELECT l.zh FROM locale_text l WHERE l.key LIKE ?2||SUBSTR(d.Category,1,6)||?3 LIMIT 1),d.Category) FROM categories d"
             )) {
             var33.setString(1, "UiAs.Enum.QuestCategory.QuestCategory.");
             var33.setString(2, "UiAs.Enum.QuestCategory.QuestCategory.");

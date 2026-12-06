@@ -3,7 +3,6 @@ package org.jfzr.game;
 import java.util.Map;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
-import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.Session;
 
 public final class SessionSelectionSync {
@@ -17,7 +16,6 @@ public final class SessionSelectionSync {
           return false;
         }
 
-        AccountRegistry.login(var1.account());
         var0.sendPacket(var1, var0.loginFrames().allowSwitchChannel(var1));
         return true;
       case 53506:

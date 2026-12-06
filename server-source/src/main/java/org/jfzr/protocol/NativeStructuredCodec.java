@@ -15,7 +15,7 @@ import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
 
 public final class NativeStructuredCodec {
-  private static final Map<Integer, List<Element>> SCHEMAS = load();
+  private static final Map<Integer, List<SchemaNode>> SCHEMAS = load();
 
   private NativeStructuredCodec() {
   }
@@ -31,7 +31,7 @@ public final class NativeStructuredCodec {
     } else {
       LinkedHashMap var2 = new LinkedHashMap();
 
-      for (Element var4 : (java.lang.Iterable<Element>)(java.lang.Iterable<?>)(var1)) {
+      for (SchemaNode var4 : (java.lang.Iterable<SchemaNode>)(java.lang.Iterable<?>)(var1)) {
         var2.put(var4.getAttribute("name"), absent(var4));
       }
 
@@ -39,7 +39,7 @@ public final class NativeStructuredCodec {
     }
   }
 
-  private static Object absent(Element var0) {
+  private static Object absent(SchemaNode var0) {
     String var1 = var0.getAttribute("kind");
 
     return switch (var1) {
@@ -66,7 +66,7 @@ public final class NativeStructuredCodec {
       case "object" -> {
         LinkedHashMap var3 = new LinkedHashMap();
 
-        for (Element var5 : children(var0, "field")) {
+        for (SchemaNode var5 : var0.fields()) {
           var3.put(var5.getAttribute("name"), absent(var5));
         }
 
@@ -95,13 +95,13 @@ public final class NativeStructuredCodec {
     if (var2 == null) {
       throw new IllegalArgumentException("Missing independent structured schema");
     } else {
-      for (Element var4 : (java.lang.Iterable<Element>)(java.lang.Iterable<?>)(var2)) {
+      for (SchemaNode var4 : (java.lang.Iterable<SchemaNode>)(java.lang.Iterable<?>)(var2)) {
         visit(var4, var4.getAttribute("name"), var4.getAttribute("name"), var1);
       }
     }
   }
 
-  private static void visit(Element var0, String var1, String var2, NativeWireCodec.Wire var3) {
+  private static void visit(SchemaNode var0, String var1, String var2, NativeWireCodec.Wire var3) {
     String var4 = var0.getAttribute("kind");
     switch (var4) {
       case "scalar":
@@ -113,7 +113,7 @@ public final class NativeStructuredCodec {
         break;
       case "object":
         var3.object(var1, var2, Integer.parseInt(var0.getAttribute("typeTag")), var1x -> {
-          for (Element var3x : children(var0, "field")) {
+          for (SchemaNode var3x : var0.fields()) {
             visit(var3x, var3x.getAttribute("name"), var3x.getAttribute("name"), var1x);
           }
         });
@@ -123,10 +123,10 @@ public final class NativeStructuredCodec {
         boolean var6 = var0.getAttribute("kind").equals("map");
         var3.list(var1, var2, var6 ? '\uce8e' : 14652, var2x -> {
           if (var6) {
-            visit(child(var0, "key"), "Key", "item_first_" + var2x.index, var2x);
+            visit(var0.key(), "Key", "item_first_" + var2x.index, var2x);
           }
 
-          visit(child(var0, "value"), "Value", (var6 ? "item_second_" : "item_") + var2x.index, var2x);
+          visit(var0.value(), "Value", (var6 ? "item_second_" : "item_") + var2x.index, var2x);
         });
         break;
       case "unsupported":
@@ -231,33 +231,27 @@ public final class NativeStructuredCodec {
     var1.field(var0, "string", var2, var3);
   }
 
-  private static Element child(Element var0, String var1) {
-    List var2 = children(var0, var1);
-    if (var2.size() != 1) {
-      throw new IllegalStateException("Invalid native child schema");
-    } else {
-      return (Element)var2.getFirst();
-    }
-  }
-
-  private static List<Element> children(Element var0, String var1) {
-    ArrayList var2 = new ArrayList();
-    NodeList var3 = var0.getChildNodes();
-
-    for (int var5 = 0; var5 < var3.getLength(); var5++) {
-      Node var6 = var3.item(var5);
-      if (var6 instanceof Element) {
-        Element var4 = (Element)var6;
-        if (var4.getTagName().equals(var1)) {
-          var2.add(var4);
-        }
+  /** Parse the DOM exactly once. JDK deferred DOM nodes are mutable even on attribute reads and
+   * previously produced intermittent empty field kinds/types in simultaneous stage loads. */
+  private record SchemaNode(String name,String kind,String type,String typeTag,String nativeType,List<SchemaNode> fields,SchemaNode key,SchemaNode value) {
+    String getAttribute(String attr) {return switch(attr){ case "name"->name; case "kind"->kind; case "type"->type; case "typeTag"->typeTag; case "nativeType"->nativeType; default->throw new IllegalArgumentException(attr);};}
+    static SchemaNode of(Element e) {
+      List<SchemaNode> fields=new ArrayList<>();SchemaNode key=null,value=null;
+      for(Node n=e.getFirstChild();n!=null;n=n.getNextSibling())if(n instanceof Element child) {
+        switch(child.getTagName()){case "field"->fields.add(of(child));case "key"->{if(key!=null)throw new IllegalArgumentException("Duplicate key");key=of(child);}case "value"->{if(value!=null)throw new IllegalArgumentException("Duplicate value");value=of(child);}default->throw new IllegalArgumentException("Unknown native-schema child");}
       }
+      String kind=e.getAttribute("kind");
+      if(("map".equals(kind) && key==null)||(("map".equals(kind)||"list".equals(kind)) && value==null))throw new IllegalArgumentException("Missing native child schema");
+      return new SchemaNode(e.getAttribute("name"),kind,e.getAttribute("type"),e.getAttribute("typeTag"),e.getAttribute("nativeType"),List.copyOf(fields),key,value);
     }
-
-    return List.copyOf(var2);
+  }
+  private static List<Element> children(Element parent,String tag) {
+    List<Element> children=new ArrayList<>();
+    for(Node n=parent.getFirstChild();n!=null;n=n.getNextSibling()) if(n instanceof Element e && e.getTagName().equals(tag))children.add(e);
+    return children;
   }
 
-  private static Map<Integer, List<Element>> load() {
+  private static Map<Integer, List<SchemaNode>> load() {
     try {
       Map var9;
       try (InputStream var0 = NativeStructuredCodec.class.getResourceAsStream("/native_structured_schema.xml")) {
@@ -273,7 +267,7 @@ public final class NativeStructuredCodec {
         LinkedHashMap var3 = new LinkedHashMap();
 
         for (Element var5 : children(var2, "protocol")) {
-          if (var3.put(Integer.valueOf(Integer.parseInt(var5.getAttribute("opcode"))), children(var5, "field")) != null) {
+          if (var3.put(Integer.valueOf(Integer.parseInt(var5.getAttribute("opcode"))), children(var5, "field").stream().map(SchemaNode::of).toList()) != null) {
             throw new IllegalStateException("Duplicate native structured opcode");
           }
         }

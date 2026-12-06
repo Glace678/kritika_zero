@@ -1,0 +1,31 @@
+package org.jfzr.balance;
+
+import java.util.Properties;
+import java.util.Set;
+
+/** Original, optional local-lobby tuning. Vanilla never changes existing economic balances. */
+public record SoloBalance(boolean enabled, int cashUnit, int boundUnit, int goldUnit, int firstClearMultiplier, int membershipLevel, int enhanceBasisPoints) {
+  public static final SoloBalance VANILLA = new SoloBalance(false, 0, 0, 0, 1, 150, 0);
+  public SoloBalance {
+    if (cashUnit<0||cashUnit>10000||boundUnit<0||boundUnit>10000||goldUnit<0||goldUnit>100000||firstClearMultiplier<1||firstClearMultiplier>10||membershipLevel<1||membershipLevel>150||enhanceBasisPoints<0||enhanceBasisPoints>1000)
+      throw new IllegalArgumentException("Invalid single-player policy bounds");
+  }
+  public static SoloBalance from(Properties props) {
+    return new SoloBalance(Boolean.parseBoolean(get(props,"enabled","true")), val(props,"clear.cash",12),val(props,"clear.bound",8),val(props,"clear.gold",12),val(props,"first-clear.multiplier",2),val(props,"membership.level",12),val(props,"enhance.basis-points",300));
+  }
+  private static String get(Properties p,String k,String d) { String key="singleplayer.rebalance."+k; return System.getProperty(key,p.getProperty(key,d)); }
+  private static int val(Properties p,String k,int d) { return Integer.parseInt(get(p,k,Integer.toString(d)).trim()); }
+  public record Bonus(int gold,int cash,int bound) {}
+  public Bonus bonus(String tier,int level,boolean first) {
+    if (!enabled) return new Bonus(0,0,0);
+    int g=switch(tier){case "SSS"->5;case "SS"->4;case "S"->3;case "A"->2;default->1;};
+    int units=g*(1+(Math.clamp(level,1,150)-1)/12)*(first?firstClearMultiplier:1);
+    return new Bonus(units*goldUnit,units*cashUnit,units*boundUnit);
+  }
+  private static final Set<String> GEAR_KEYS = Set.of("AttackPower","PhysicalAttackPower","MagicAttackPower","Defense","PhysicalDefense","MagicDefense","Strength","Dexterity","Intelligence","Stamina","Vitality","MaxHp");
+  public double equipment(String key, int enhance, double primaryBase) {
+    if (!Double.isFinite(primaryBase)) throw new IllegalArgumentException("Non-finite equipment stat");
+    if (!enabled || !GEAR_KEYS.contains(key) || primaryBase<=0) return primaryBase;
+    return primaryBase*(10000L+(long)Math.clamp(enhance,0,20)*enhanceBasisPoints)/10000.0;
+  }
+}

@@ -104,19 +104,23 @@ public final class SboxCryptor implements ICryptor {
   }
 
   private byte[] crypt(byte[] var1, int var2, int var3) {
-    byte[] var4 = new byte[var3];
-    int var5 = this.counter;
-
-    for (int var6 = 0; var6 < var3; var6++) {
-      int var7 = rowOf(var5);
-      int var8 = var1[var2 + var6] & 255;
-      var4[var6] = this.table[(var7 << 8) + var8];
-      var5++;
-    }
-
-    this.counter = var5;
-    return var4;
+    java.util.Objects.checkFromIndexSize(var2,var3,var1.length);
+    byte[] result = java.util.Arrays.copyOfRange(var1,var2,var2+var3);
+    transform(result,0,var3);
+    return result;
   }
+
+  private void transform(byte[] data, int offset, int length) {
+    java.util.Objects.checkFromIndexSize(offset,length,data.length);
+    int k = counter;
+    for (int i=offset,end=offset+length;i<end;i++,k++) {
+      int index = (rowOf(k)<<8) | (data[i]&255);
+      data[i] = table[index];
+    }
+    counter = k;
+  }
+  @Override public void encodeInPlace(byte[] frame,int offset,int length) { transform(frame,offset,length); }
+  @Override public void decodeInPlace(byte[] frame,int offset,int length) { transform(frame,offset,length); }
 
   @Override
   public ICryptor fresh() {

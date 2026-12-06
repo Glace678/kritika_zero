@@ -17,7 +17,7 @@ public final class LoginTailFrames {
   }
 
   public static List<LoginTailFrames.Item> build(GameContext var0, Session var1) {
-    ServerFrameCatalog var2 = new ServerFrameCatalog(var0);
+    ServerFrameCatalog var2 = new ServerFrameCatalog(var0).readOnlyBurst(var1);
     ArrayList var3 = new ArrayList();
 
     for (int var7 : REFERENCES) {

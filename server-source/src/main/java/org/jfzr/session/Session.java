@@ -67,6 +67,9 @@ public final class Session {
   private volatile int loadRound;
   private volatile boolean postEnterSent;
   private volatile boolean round1TailSent;
+  private volatile double combatPlayerMp = -1.0;
+  public double combatPlayerMp(){return combatPlayerMp;}
+  public void combatPlayerMp(double value){combatPlayerMp=value;}
   private volatile double combatPlayerHp = -1.0;
   private final Map<Integer, String> questNpcs = new HashMap<>();
   private final Set<Integer> trialMentors = new HashSet<>();
@@ -283,6 +286,13 @@ public final class Session {
     }
   }
 
+  public String visibleNpc(int hash) {
+    String found=null;
+    for(String id:questNpcs.values()) if(id!=null && org.jfzr.protocol.ItemHash.of(id)==hash) {
+      if(found!=null&&!found.equals(id))return null;found=id;
+    }
+    return found;
+  }
   public boolean hasQuestNpc(String var1) {
     return this.questNpcs.containsValue(var1);
   }
@@ -290,6 +300,7 @@ public final class Session {
   public void noteQuestDeath(int var1) {
     String var2 = this.questNpcs.get(var1);
     if (var2 != null && this.questDeadSerials.add(var1)) {
+      if (!isTrialMentor(var1) && org.jfzr.protocol.NpcClassifier.kindOf(var2) == org.jfzr.protocol.NpcClassifier.Kind.HOSTILE) stageRoom.metrics().kill(System.nanoTime());
       this.questDeaths.add(var2);
       this.lootDeaths.add(var1);
       this.experienceDeaths.add(var1);
@@ -315,6 +326,21 @@ public final class Session {
     this.lootPositions.clear();
     this.lootActorsSent.clear();
   }
+
+  private volatile StageRoom stageRoom = new StageRoom();
+  private volatile String lastServiceNpcKey;
+  private volatile long diagnosticProbeMillis;
+
+  public StageRoom stageRoom() { return stageRoom; }
+  /** Drop our reference; never clear state that a different room/member owns. */
+  public void leaveStageRoom() {
+    this.stageRoom = new StageRoom();
+    this.lastServiceNpcKey = null;
+  }
+  public String lastServiceNpcKey() { return lastServiceNpcKey; }
+  public void lastServiceNpcKey(String value) { lastServiceNpcKey = value; }
+  public long diagnosticProbeMillis() { return diagnosticProbeMillis; }
+  public void diagnosticProbeMillis(long value) { diagnosticProbeMillis = value; }
 
   public Session(String var1, Channel var2, Stage var3) {
     this.id = var1;
@@ -364,6 +390,7 @@ public final class Session {
 
   public void characterId(int var1) {
     if (this.characterId != var1) {
+      leaveStageRoom();
       this.dungeonRunId = null;
       this.dungeonRunStartedAtMillis = 0L;
       this.pendingInventoryRestore = 0;
@@ -499,6 +526,7 @@ public final class Session {
   }
 
   public void dungeonRunId(String var1) {
+    if (!java.util.Objects.equals(this.dungeonRunId, var1)) stageRoom.metrics().reset();
     this.dungeonRunId = var1;
   }
 

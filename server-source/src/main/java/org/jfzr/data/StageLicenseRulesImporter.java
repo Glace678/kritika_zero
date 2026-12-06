@@ -56,13 +56,18 @@ public final class StageLicenseRulesImporter {
           var6.owners().forEach((var1x, var2x) -> ((StageLicenseRulesImporter.Source)var7.get(var2x)).quests.add(var1x));
           String var25 = Files.exists(var4.resolve("GeneralInfo_CN.xml")) ? "GeneralInfo_CN.xml" : "GeneralInfo.xml";
           var7.computeIfAbsent(var25, StageLicenseRulesImporter.Source::new).general = true;
+          java.util.Map<String, String> prior = new java.util.HashMap<>();
+          try (PreparedStatement stmt = var3.prepareStatement("SELECT source,stamp FROM gameplay_import_state WHERE source LIKE ?")) {
+            stmt.setString(1, IMPORT_VERSION + ":%");
+            try (ResultSet rs = stmt.executeQuery()) { while (rs.next()) prior.put(rs.getString(1), rs.getString(2)); }
+          }
           int var27 = 0;
 
           for (StageLicenseRulesImporter.Source var11 : (java.lang.Iterable<StageLicenseRulesImporter.Source>)(java.lang.Iterable<?>)(var7.values())) {
             Path var12 = safeFile(var4, var11.relative);
             String var13 = stamp(var12, var11);
             String var14 = "stage-license-rules-v1:" + var11.relative;
-            if (!alreadyImported(var3, var14, var13)) {
+            if (!var13.equals(prior.get(var14))) {
               importFile(var3, var12, var11);
 
               try (PreparedStatement var15 = var3.prepareStatement(
@@ -161,20 +166,7 @@ public final class StageLicenseRulesImporter {
     }
 
     var2.update((byte)(var1.general ? 1 : 0));
-    return var0 + ":" + Files.getLastModifiedTime(var0).toMillis() + ":" + Files.size(var0) + ":" + HexFormat.of().formatHex(var2.digest());
-  }
-
-  private static boolean alreadyImported(Connection var0, String var1, String var2) throws Exception {
-    boolean var5;
-    try (PreparedStatement var3 = var0.prepareStatement("SELECT stamp FROM gameplay_import_state WHERE source=?")) {
-      var3.setString(1, var1);
-
-      try (ResultSet var4 = var3.executeQuery()) {
-        var5 = var4.next() && var2.equals(var4.getString(1));
-      }
-    }
-
-    return var5;
+    return var0 + ":" + Files.getLastModifiedTime(var0).to(java.util.concurrent.TimeUnit.NANOSECONDS) + ":" + Files.size(var0) + ":" + HexFormat.of().formatHex(var2.digest());
   }
 
   private static void importFile(Connection var0, Path var1, StageLicenseRulesImporter.Source var2) throws Exception {

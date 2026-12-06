@@ -411,7 +411,7 @@ public final class StageBusinessFrames {
     ArrayList var23 = new ArrayList();
 
     for (StageBusinessFrames.Fixed var7 : (java.lang.Iterable<StageBusinessFrames.Fixed>)(java.lang.Iterable<?>)(var4.values())) {
-      int var26 = CombatHandler.nextWaveSerial();
+      int var26 = var1.stageRoom().combat().nextWaveSerial();
       var1.questNpc(var26, var7.id);
       NpcSpawnCodec.CreateNpc var28 = NpcSpawnCodec.wave(
         var7.id,

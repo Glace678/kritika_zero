@@ -21,13 +21,21 @@ import org.slf4j.LoggerFactory;
 
 public final class NpcClassifier {
   private static final Logger log = LoggerFactory.getLogger(NpcClassifier.class);
-  private static final String RES_ROOT = System.getProperty("jfzr.resourceRoot", "D:\\game\\\u75be\u98ce\u4e4b\u5203-\u96f6\\Resource");
+  private static volatile String RES_ROOT = org.jfzr.config.ServerConfig.load().effectiveResourceRoot();
   private static final ConcurrentHashMap<String, NpcClassifier.Kind> CACHE = new ConcurrentHashMap<>();
   private static volatile Database database;
   private static final Set<String> QUEST_NPCS = ConcurrentHashMap.newKeySet();
   private static volatile String NPC_XML;
   private static final Object LOCK = new Object();
   private static final ConcurrentHashMap<String, List<String>> BASE_POP = new ConcurrentHashMap<>();
+
+  public static synchronized void bindResourceRoot(String root) {
+    String normalized = Path.of(root).toAbsolutePath().normalize().toString();
+    if (!normalized.equals(RES_ROOT)) {
+      RES_ROOT = normalized;
+      CACHE.clear(); BASE_POP.clear(); QUEST_NPCS.clear(); synchronized (LOCK) { NPC_XML = null; }
+    }
+  }
 
   private NpcClassifier() {
   }

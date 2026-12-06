@@ -14,7 +14,6 @@ import org.jfzr.data.dao.EquipmentDao;
 import org.jfzr.data.dao.StageSettlementDao;
 import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.FeatureDb;
-import org.jfzr.protocol.CombatHandler;
 import org.jfzr.protocol.EquipmentCodec;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
@@ -28,27 +27,30 @@ public final class StageSettlementSync {
   private final GameContext context;
   private final StageSettlementDao rewards;
   private final FeatureDb inventory;
+  private final org.jfzr.balance.RunMetrics.Weights scoreWeights;
 
   public StageSettlementSync(GameContext var1) {
     this.context = var1;
+    this.scoreWeights=var1.database().solo().enabled()?org.jfzr.balance.RunMetrics.Weights.load(java.nio.file.Path.of(var1.config().effectiveResourceRoot())):null;
     this.rewards = new StageSettlementDao(var1.database());
     this.inventory = new FeatureDb(var1.database());
   }
 
   public void open(Session var1) {
-    if (this.scene(var1) && CombatHandler.isBossSector(var1) && CombatHandler.settlementDone()) {
+    if (this.scene(var1) && var1.stageRoom().combat().isBossSector(var1) && var1.stageRoom().combat().settlementDone()) {
       if (var1.dungeonRunId() == null || var1.dungeonRunId().isBlank()) {
         var1.dungeonRunId(UUID.randomUUID().toString());
       }
 
       StageSettlementDao.Run var2 = this.rewards.find((long)var1.characterId(), var1.dungeonRunId());
-      String var3 = var2 == null ? this.rewards.defaultRank() : var2.rank();
+      var metrics=this.scoreWeights==null?null:var1.stageRoom().metrics().snapshot(this.scoreWeights);
+      String var3 = var2 == null ? (metrics==null?this.rewards.defaultRank():metrics.nativeRank()) : var2.rank();
 
       StageSettlementDao.Run var4;
       try {
         var4 = this.rewards
           .prepare(
-            (long)var1.characterId(), var1.dungeonRunId(), var1.currentStage(), this.context.stageLicenses().difficulty(var1.dungeonDifficulty()), var3, 4
+            (long)var1.characterId(), var1.dungeonRunId(), var1.currentStage(), this.context.stageLicenses().difficulty(var1.dungeonDifficulty()), var3, 4, metrics
           );
       } catch (IllegalStateException var10) {
         LoggerFactory.getLogger(StageSettlementSync.class)
@@ -70,7 +72,7 @@ public final class StageSettlementSync {
       }
 
       CharacterDao.Character var5 = this.context.characters().findById((long)var1.characterId());
-      long var6 = 0L;
+      long var6 = metrics==null?0:metrics.score();
       List var8 = Collections.nCopies(17, 0L);
       if (this.context.stageLicenses().recordClear((long)var1.characterId(), var1.dungeonRunId(), var1.currentStage(), var4.difficulty())) {
         StageLicenseSync.publish(this.context, var1);
@@ -85,7 +87,7 @@ public final class StageSettlementSync {
           new Packet(
             StageSettlementCodec.CLEAR,
             StageSettlementCodec.clear(
-              new StageSettlementCodec.Clear(var9, var9, var6, 0L, (float)var6, 0.0F, 0L, 0L, 0L, false, var3, "", var5.name(), var8, "", 0L, false)
+              new StageSettlementCodec.Clear(var9, var9, var6, 0L, (float)var6, 0.0F, metrics==null?0L:metrics.kills(), metrics==null?0L:metrics.hitsTaken(), metrics==null?0L:metrics.deaths(), metrics!=null&&metrics.kills()>0&&metrics.hitsTaken()==0, var3, "", var5.name(), var8, "", 0L, false)
             )
           )
         );

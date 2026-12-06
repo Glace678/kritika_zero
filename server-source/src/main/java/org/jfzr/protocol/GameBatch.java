@@ -37,7 +37,7 @@ public final class GameBatch {
 
   public static List<GameBatch.Frame> load() {
     GameBatch.Request var0 = request();
-    ServerFrameCatalog var1 = var0.catalog;
+    ServerFrameCatalog var1 = var0.catalog.readOnlyBurst(var0.session);
     ArrayList var2 = new ArrayList();
 
     for (ServerFrameCatalog.Definition var4 : ServerFrameCatalog.metadata()) {

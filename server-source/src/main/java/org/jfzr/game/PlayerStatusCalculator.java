@@ -87,7 +87,7 @@ public final class PlayerStatusCalculator {
           for (EquipmentSnapshot.Item var12 : var3.items()) {
             var23.addAll(var12.status().keySet());
             var23.addAll(var12.baseStatus().keySet());
-            if (var12.enhanceLevel() != 0 && this.enhancementWarnings.add(var12.definitionId())) {
+            if (!db.solo().enabled() && var12.enhanceLevel() != 0 && this.enhancementWarnings.add(var12.definitionId())) {
               log.warn(
                 "Enhance.lua defines fees, not stat scaling; final equipment Status must already include resolved enhancement for {}", var12.definitionId()
               );
@@ -122,11 +122,11 @@ public final class PlayerStatusCalculator {
                 throw new IllegalArgumentException("Base status is not a numeric actor field: " + (String)var15.getKey());
               }
 
-              var6.merge((String)var15.getKey(), ((Float)var15.getValue()).doubleValue(), Double::sum);
+              var6.merge((String)var15.getKey(), db.solo().equipment((String)var15.getKey(),var30.enhanceLevel(),((Float)var15.getValue()).doubleValue()), Double::sum);
             }
 
             if (var30.panelAttackPower() != null) {
-              var6.merge("AttackPower", var30.panelAttackPower(), Double::sum);
+              var6.merge("AttackPower", db.solo().equipment("AttackPower",var30.enhanceLevel(),var30.panelAttackPower()), Double::sum);
             }
 
             for (Entry var35 : var30.status().entrySet()) {
@@ -141,7 +141,9 @@ public final class PlayerStatusCalculator {
               }
 
               if (!"AttackPower".equals(var35.getKey()) || var30.panelAttackPower() == null) {
-                var6.merge((String)var35.getKey(), ((Float)var35.getValue()).doubleValue(), Double::sum);
+                // Items without a dedicated display override (including the real starter weapon)
+                // carry their level-scaled primary value in this map, not in baseStatus.
+                var6.merge((String)var35.getKey(), db.solo().equipment((String)var35.getKey(),var30.enhanceLevel(),((Float)var35.getValue()).doubleValue()), Double::sum);
               }
             }
           }

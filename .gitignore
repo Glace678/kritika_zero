@@ -7,7 +7,14 @@
 /src/
 /newsrc/
 /build/
-/docs/
+/docs/*
+!/docs/LOCAL_VERIFICATION.md
+!/docs/MEASURED_PERFORMANCE.md
+!/docs/local-catalog-audit/
+/docs/local-catalog-audit/*
+!/docs/local-catalog-audit/scheduled-frames.tsv
+!/docs/local-catalog-audit/registered-uplinks.tsv
+!/docs/local-catalog-audit/summary.json
 
 # Server build artifacts, runtime control token, logs, and isolated test runs
 /server-source/build/

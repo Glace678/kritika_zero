@@ -62,6 +62,7 @@ public final class SessionValuesDao {
               }
             }
 
+            if (this.db.solo().enabled()) { var9=0;var10=0; }
             var30 = new SessionValuesDao.Fatigue(Math.max(0, var8 - var9), var11 < 0 ? -1 : Math.max(0, var11 - var10), var8, var11, Math.addExact(var9, var10));
           }
         }

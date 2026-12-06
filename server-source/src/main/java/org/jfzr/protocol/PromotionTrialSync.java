@@ -53,7 +53,7 @@ public final class PromotionTrialSync {
         return;
       }
 
-      int var7 = CombatHandler.nextWaveSerial();
+      int var7 = var1.stageRoom().combat().nextWaveSerial();
       byte[] var8 = build(var4, var7, var1.playerSerial());
       var0.sendPacket(var1, new Packet(27988, var8));
       var1.trialSummon(var6, var7);

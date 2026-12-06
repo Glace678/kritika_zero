@@ -33,8 +33,14 @@ public record ServerConfig(
   int roleListTo,
   int keepAliveSec,
   boolean keepAliveEnabled,
-  String worldStatusPushHex
+  String worldStatusPushHex,
+  org.jfzr.balance.SoloBalance soloBalance
 ) {
+  public String effectiveResourceRoot() {
+    String legacy = System.getProperty("jfzr.resourceRoot");
+    return legacy == null || legacy.isBlank() ? resourceRoot() : legacy;
+  }
+
   public static ServerConfig load() {
     Properties var0 = new Properties();
     String var1 = System.getProperty("jfzr.config");
@@ -86,7 +92,8 @@ public record ServerConfig(
       integer(var0, "game.rolelist.to", "jfzr.game.rolelist.to", 30),
       integer(var0, "keepalive.sec", "jfzr.keepalive.sec", 15),
       bool(var0, "keepalive.enabled", "jfzr.keepalive.enabled", true),
-      str(var0, "worldstatus.push.hex", "jfzr.worldstatus.push.hex", "")
+      str(var0, "worldstatus.push.hex", "jfzr.worldstatus.push.hex", ""),
+      org.jfzr.balance.SoloBalance.from(var0)
     );
   }
 

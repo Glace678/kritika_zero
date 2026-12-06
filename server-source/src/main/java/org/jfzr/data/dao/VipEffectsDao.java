@@ -35,7 +35,7 @@ public final class VipEffectsDao {
             return new VipEffectsDao.Active(1, "BRONZE", false, Map.of());
           }
 
-          String var6 = var5.getString(2);
+          String var6 = org.jfzr.balance.SoloQuality.effectiveMembership(var3,this.db.solo(),var5.getLong(1),var5.getString(2));
           LocalDateTime var7 = FeaturePackets.parseExpire(var6);
           boolean var8 = var7 != null && var7.isAfter(LocalDateTime.now());
           int var9 = var5.getInt(3);

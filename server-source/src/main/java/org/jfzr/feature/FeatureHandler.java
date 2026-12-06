@@ -330,6 +330,17 @@ public final class FeatureHandler {
       "[shop] 0xC30D \u8d2d\u4e70\u8bf7\u6c42 {}B hex={} strings={}",
       new Object[]{var2.bodyLength(), Hex.toHex(var7, 0, Math.min(var2.bodyLength(), 128)), printable(var7)}
     );
+    if (this.db.soloEnabled()) {
+      try {
+        var rd=new org.jfzr.protocol.PacketReader(var7);long oid=rd.u32();String target=org.jfzr.protocol.QuestCodec.readString(rd);int type=(int)rd.u32();long coupon=rd.u64();long desired=rd.u32();
+        var product=this.db.productByOid(oid);var role=this.ctx.characters().findById(var5);
+        if((rd.remaining()!=0 && rd.remaining()!=3)||product==null||role==null||!target.isEmpty()&&!target.equals(role.name())||coupon!=0||type!=product.productType()||desired!=product.price()){
+          this.sendPurchaseResult(var1,1,type,false);return;
+        }
+        var result=this.service.purchase(var3,var5,product.productId());
+        this.sendPurchaseResult(var1,result.ok()?0:1,type,false);if(result.ok())this.onRequestCashInfo(var1);return;
+      } catch(IndexOutOfBoundsException|IllegalArgumentException ex){this.sendPurchaseResult(var1,1,0,false);return;}
+    }
     FeatureDb.Product var8 = null;
     if (var7.length >= 4) {
       long var9 = (long)var7[0] & 255L | ((long)var7[1] & 255L) << 8 | ((long)var7[2] & 255L) << 16 | ((long)var7[3] & 255L) << 24;
@@ -991,7 +1002,7 @@ public final class FeatureHandler {
     try {
       long var2 = this.resolveAccountId(var1);
       FeatureDb.Vip var4 = this.db.vip(var2);
-      LocalDateTime var5 = FeaturePackets.parseExpire(var4.membershipExpire());
+      LocalDateTime var5 = FeaturePackets.parseExpire(this.db.displayMembership(var4));
       boolean var6 = var5 != null && var5.isAfter(LocalDateTime.now());
       byte[] var7 = FeaturePackets.membership(0, var6, var5);
       this.ctx.sendPacket(var1, new Packet(17975, var7));
@@ -1008,8 +1019,9 @@ public final class FeatureHandler {
         FeatureDb.Vip var4 = this.db.vip(var2);
         LocalDateTime var5 = null;
         boolean var6 = false;
-        if (var4.membershipExpire() != null && var4.membershipExpire().length() >= 10) {
-          var5 = LocalDate.parse(var4.membershipExpire().substring(0, 10)).atStartOfDay();
+        String shown=this.db.displayMembership(var4);
+        if (shown != null && shown.length() >= 10) {
+          var5 = LocalDate.parse(shown.substring(0, 10)).atStartOfDay();
           var6 = var5.isAfter(LocalDateTime.now());
         }
 

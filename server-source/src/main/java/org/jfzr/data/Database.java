@@ -18,7 +18,11 @@ public final class Database {
   private final String jdbcUrl;
   private final Path file;
 
-  public Database(String var1) {
+  private final org.jfzr.balance.SoloBalance solo;
+  public org.jfzr.balance.SoloBalance solo() { return solo; }
+  public Database(String var1) { this(var1, org.jfzr.balance.SoloBalance.VANILLA); }
+  public Database(String var1, org.jfzr.balance.SoloBalance rules) {
+    this.solo = java.util.Objects.requireNonNull(rules);
     try {
       this.file = Path.of(var1).toAbsolutePath();
       Path var2 = this.file.getParent();
@@ -45,7 +49,14 @@ public final class Database {
   }
 
   public Connection open() throws SQLException {
-    return DriverManager.getConnection(this.jdbcUrl);
+    java.util.Properties options = new java.util.Properties();
+    options.setProperty("foreign_keys", "true");
+    options.setProperty("busy_timeout", "5000");
+    options.setProperty("synchronous", "NORMAL");
+    options.setProperty("temp_store", "MEMORY");
+    options.setProperty("cache_size", "-4096");
+    options.setProperty("mmap_size", "16777216");
+    return DriverManager.getConnection(this.jdbcUrl, options);
   }
 
   public Path file() {

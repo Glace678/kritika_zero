@@ -109,6 +109,19 @@ public final class FrameCodec {
     }
   }
 
+  /** Assemble an exclusively owned frame so cipher transforms can run in place. */
+  public static byte[] packetBuffer(int stream, int opcode, byte[] body) {
+    int n = body == null ? 0 : body.length;
+    if ((opcode & ~0xffff) != 0 || n > 65529 || !isKnownStreamHash(stream)) throw new IllegalArgumentException("Invalid outbound frame");
+    int total = n+6;
+    byte[] frame = new byte[total];
+    frame[0]=(byte)total; frame[1]=(byte)(total>>>8);
+    frame[2]=(byte)stream; frame[3]=(byte)(stream>>>8);
+    frame[4]=(byte)opcode; frame[5]=(byte)(opcode>>>8);
+    if (n != 0) System.arraycopy(body,0,frame,6,n);
+    return frame;
+  }
+
   public static byte[] tail(int var0, byte[] var1) {
     byte[] var2 = new byte[2 + (var1 == null ? 0 : var1.length)];
     var2[0] = (byte)(var0 & 0xFF);

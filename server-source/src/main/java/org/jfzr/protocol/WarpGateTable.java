@@ -13,11 +13,19 @@ import org.slf4j.LoggerFactory;
 
 public final class WarpGateTable {
   private static final Logger log = LoggerFactory.getLogger(WarpGateTable.class);
-  private static final String RES_ROOT = System.getProperty("jfzr.resourceRoot", "D:\\game\\\u75be\u98ce\u4e4b\u5203-\u96f6\\Resource");
+  private static volatile String RES_ROOT = org.jfzr.config.ServerConfig.load().effectiveResourceRoot();
   private static final Map<String, WarpGateTable.SectorInfo> CACHE = new HashMap<>();
   private static final double GATE_RADIUS_FACTOR = Double.parseDouble(System.getProperty("jfzr.warpGateRadiusFactor", "0.0"));
   private static final double GATE_MARGIN = Double.parseDouble(System.getProperty("jfzr.warpGateMargin", "4.0"));
   private static final double DEFAULT_RADIUS = 1.5;
+
+  public static synchronized void bindResourceRoot(String root) {
+    String normalized = Path.of(root).toAbsolutePath().normalize().toString();
+    if (!normalized.equals(RES_ROOT)) {
+      RES_ROOT = normalized;
+      CACHE.clear();
+    }
+  }
 
   private WarpGateTable() {
   }

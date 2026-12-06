@@ -16,8 +16,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.IntSupplier;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -41,7 +39,7 @@ public final class LoginBusinessFrames {
   private final ServerConfig config;
   private final AccountDao accounts;
   private final IntSupplier onlinePlayers;
-  private final Map<String, String> tickets = new ConcurrentHashMap<>();
+  private final org.jfzr.session.AccountRegistry tickets = new org.jfzr.session.AccountRegistry();
 
   public LoginBusinessFrames(GameContext var1) {
     this.ctx = Objects.requireNonNull(var1);
@@ -150,7 +148,7 @@ public final class LoginBusinessFrames {
     FeatureDb var4 = new FeatureDb(this.db);
     DailyGrants.accountLevel(new FeatureService(var4), var4, var2);
     FeatureDb.Vip var5 = var4.vip(var2);
-    LocalDateTime var6 = FeaturePackets.parseExpire(var5.membershipExpire());
+    LocalDateTime var6 = FeaturePackets.parseExpire(var4.displayMembership(var5));
     boolean var7 = var6 != null && var6.isAfter(LocalDateTime.now());
     String[] var8 = var4.vipRuleFor(var5.point());
 
@@ -196,7 +194,7 @@ public final class LoginBusinessFrames {
               var11.getInt("leave_days")
             ),
             var7,
-            time(var5.membershipExpire()),
+            time(var4.displayMembership(var5)),
             time(var11.getString("created_at")),
             time(var11.getString("block_expiration")),
             var11.getInt("block_type"),
@@ -404,7 +402,7 @@ public final class LoginBusinessFrames {
 
   public Packet allowSwitchChannel(Session var1) {
     String var2 = this.setting("default.channel.id");
-    String var3 = this.tickets.computeIfAbsent(var1.id(), var0 -> UUID.randomUUID().toString());
+    String var3 = this.tickets.issue(var2, var1.account());
     return new Packet(
       28780,
       LoginProtocolCodec.allowSwitchChannel(
@@ -465,8 +463,28 @@ public final class LoginBusinessFrames {
     }
   }
 
-  public void release(Session var1) {
-    this.tickets.remove(var1.id());
+  /** Native SwitchChannel echoes the channel, account and issued transfer key. */
+  public boolean claimSwitch(Session session, byte[] body) {
+    if (!session.account().isEmpty() || body == null) return false;
+    try {
+      PacketReader input = new PacketReader(body);
+      String channel = transferString(input, 128), account = transferString(input, 256), key = transferString(input, 64);
+      int remaining = input.remaining();
+      if (remaining != 0 && remaining != 3) return false;
+      if (!tickets.claim(channel, account, key)) return false;
+      session.account(account);
+      return true;
+    } catch (IllegalArgumentException ex) { return false; }
+  }
+  private static String transferString(PacketReader in, int limit) {
+    if (in.remaining() < 2) throw new IllegalArgumentException("Missing transfer string");
+    int n = in.u16();
+    if (n < 1 || n > limit || n * 2 > in.remaining()) throw new IllegalArgumentException("Invalid transfer string");
+    byte[] bytes = in.bytes(n * 2);
+    if (bytes[bytes.length-1] != 0 || bytes[bytes.length-2] != 0) throw new IllegalArgumentException("Unterminated transfer string");
+    String text = new String(bytes, 0, bytes.length-2, java.nio.charset.StandardCharsets.UTF_16LE);
+    if (text.indexOf(0) != -1) throw new IllegalArgumentException("Embedded null in transfer string");
+    return text;
   }
 
   private LoginProtocolCodec.ChannelProperty channelProperty(String var1) {
