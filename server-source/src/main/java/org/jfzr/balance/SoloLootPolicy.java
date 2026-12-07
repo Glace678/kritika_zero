@@ -99,6 +99,81 @@ public final class SoloLootPolicy {
     if(stats.isEmpty())return null;
     return new Gear(e.row,e.id,e.level,t.grade,allowed.contains(e.category),Map.copyOf(stats));
   }
+  /**
+   * Supplemental solo clear-card slot, never an override of a native fixed drop. Native set
+   * membership, catalogue grade, part, class and equip level all have to exist. Some early
+   * chapters have no set at their item level; keep the original draw in that case.
+   */
+  public static int setChance(int difficulty){return switch(difficulty){case 1->14;case 2->24;case 3->36;default->8;};}
+  public static int legendarySetChance(int difficulty){return switch(difficulty){case 2->18;case 3->35;default->0;};}
+  public static int partWeight(boolean alreadyOwned){return alreadyOwned?1:5;}
+  private record Piece(long row,String id,String set,String part,int level,boolean owned) {}
+  public Gear clearSet(Connection c,long role,String stage,int floor,int ceiling,int difficulty,RandomGenerator rng) throws SQLException {
+    if(stage==null||!stage.matches("Ep0[456]Stage[0-9A-F]{2}")||rng.nextInt(100)>=setChance(difficulty))return null;
+    var owner=owner(c,role);
+    // A HELL bonus card may reach the adjacent tier (59->60); never grant unequippable gear.
+    int top=Math.min(owner.level(),Math.addExact(ceiling,difficulty==3?1:0));
+    boolean legendary=rng.nextInt(100)<legendarySetChance(difficulty);
+    var chosen=setPool(c,role,owner,floor,top,legendary?"LEGENDARY":"RARE");
+    String grade=legendary?"LEGENDARY":"RARE";
+    if(chosen.isEmpty()&&legendary){grade="RARE";chosen=setPool(c,role,owner,floor,top,grade);}
+    if(chosen.isEmpty())return null;
+    // Prioritise completion of an already owned, still incomplete set, without selecting a set
+    // by its number of contributing item variants. Within the chosen set draw *parts* first.
+    var partial=new TreeMap<String,Map<String,List<Piece>>>();
+    var fresh=new TreeMap<String,Map<String,List<Piece>>>();
+    var complete=new TreeMap<String,Map<String,List<Piece>>>();
+    for(var set:chosen.entrySet()){
+      long have=set.getValue().values().stream().filter(x->x.getFirst().owned()).count();
+      (have==0?fresh:have==set.getValue().size()?complete:partial).put(set.getKey(),set.getValue());
+    }
+    var options=!partial.isEmpty()?partial:!fresh.isEmpty()?fresh:complete;
+    var choices=new ArrayList<>(options.values());var parts=choices.get(rng.nextInt(choices.size()));
+    int total=parts.values().stream().mapToInt(x->partWeight(x.getFirst().owned())).sum();
+    int roll=rng.nextInt(total);
+    for(var variants:parts.values()){
+      roll-=partWeight(variants.getFirst().owned());
+      if(roll<0){var selected=variants.get(rng.nextInt(variants.size()));
+        return new Gear(selected.row(),selected.id(),selected.level(),grade,true,Map.of());}
+    }
+    throw new SQLException("Unreachable set-part distribution");
+  }
+  private Map<String,Map<String,List<Piece>>> setPool(Connection c,long role,Owner owner,int floor,int ceiling,String grade) throws SQLException {
+    var owned=new HashSet<String>();
+    try(var q=c.prepareStatement("""
+      SELECT i.EquipInfo_EquipmentSetInfoId,i.EquipInfo_EquipPart FROM ItemInfo i JOIN
+      (SELECT item_row_id AS rid FROM character_inventory WHERE character_id=? AND stack_count>0
+       UNION SELECT equip_id FROM character_equipment WHERE character_id=?) o ON o.rid=i.row_id
+      WHERE i.EquipInfo_EquipmentSetInfoId IS NOT NULL
+      """)){
+      q.setLong(1,role);q.setLong(2,role);try(var r=q.executeQuery()){while(r.next())owned.add(r.getString(1)+"/"+r.getString(2));}
+    }
+    var out=new TreeMap<String,Map<String,List<Piece>>>();
+    // These are statically defined equipment, not random templates that need generated stats.
+    try(var q=c.prepareStatement("""
+      SELECT i.row_id,i.Id,i.EquipInfo_EquipmentSetInfoId,i.EquipInfo_EquipPart,CAST(i.ItemLevel AS INTEGER),i.EquipInfo_LimitLevel
+      FROM ItemInfo i JOIN EquipmentSetInfo e ON e.Id=i.EquipInfo_EquipmentSetInfoId AND e.src_file='Item/EquipmentSetInfo.xml'
+      WHERE i.InventoryTab='EQUIPMENT_TAB' AND i.Grade=? AND CAST(i.ItemLevel AS INTEGER) BETWEEN ? AND ?
+      AND COALESCE(i.EquipInfo_EquipPart,'')<>'' AND COALESCE(i.StatusCondition_key,'')=''
+      AND lower(COALESCE(i.NoDropFromStageClear,'')) NOT IN ('true','1')
+      AND lower(COALESCE(i.EquipInfo_IsTemplateItem,'')) NOT IN ('true','1')
+      AND (COALESCE(i.EquipInfo_EquipCategory,'')='' OR EXISTS
+      (SELECT 1 FROM class_equip_category ce WHERE ce.class_type=? AND ce.category=i.EquipInfo_EquipCategory))
+      ORDER BY CAST(i.ItemLevel AS INTEGER) DESC,i.row_id
+      """)){
+      q.setString(1,grade);q.setInt(2,floor);q.setInt(3,ceiling);q.setInt(4,owner.cls());int best=-1;
+      try(var r=q.executeQuery()){while(r.next()){
+        int lv=r.getInt(5);if(best>=0&&lv<best)break;
+        String limits=r.getString(6);
+        if(limits!=null&&!limits.isBlank()){var m=LEVELS.matcher(limits);if(!m.matches()||owner.level()<Integer.parseInt(m.group(1))||owner.level()>Integer.parseInt(m.group(2)))continue;}
+        String set=r.getString(3),part=r.getString(4);best=lv;
+        var piece=new Piece(r.getLong(1),r.getString(2),set,part,lv,owned.contains(set+"/"+part));
+        out.computeIfAbsent(set,k->new TreeMap<>()).computeIfAbsent(part,k->new ArrayList<>()).add(piece);
+      }}
+    }
+    return out;
+  }
+
   public static int misses(Connection c,long role)throws SQLException{
     try(var q=c.prepareStatement("SELECT misses FROM solo_loot_pity WHERE character_id=?")){
       q.setLong(1,role);try(var r=q.executeQuery()){return r.next()?r.getInt(1):0;}

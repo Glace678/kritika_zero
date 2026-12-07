@@ -20,17 +20,34 @@ public final class RunMetrics {
   }
   public record Snapshot(long kills,long hitsTaken,long deaths,long score,String tier,String nativeRank) {}
   private long kills,hits,deaths,chainGroups,multiGroups,lastKill;
-  public synchronized void reset(){kills=hits=deaths=chainGroups=multiGroups=lastKill=0;}
+  private long currentMulti;
+  private final java.util.Map<Long,Long> endedMultis=new java.util.HashMap<>();
+  public synchronized void reset(){kills=hits=deaths=chainGroups=multiGroups=lastKill=currentMulti=0;endedMultis.clear();}
+  public record QuestEvidence(long hits,java.util.Map<Long,Long> groupSizes) {
+    public long groupsAtLeast(long n){return groupSizes.entrySet().stream().filter(x->x.getKey()>=n).mapToLong(java.util.Map.Entry::getValue).sum();}
+  }
+  public synchronized QuestEvidence questEvidence(){
+    var all=new java.util.HashMap<>(endedMultis);if(currentMulti>0)all.merge(currentMulti,1L,Long::sum);
+    return new QuestEvidence(hits,java.util.Map.copyOf(all));
+  }
   public synchronized void kill(long now) {
     if(kills==0 || now-lastKill>3_000_000_000L) chainGroups++;
-    if(kills==0 || now-lastKill>350_000_000L) multiGroups++;
+    if(kills==0 || now-lastKill>350_000_000L){multiGroups++;if(currentMulti>0)endedMultis.merge(currentMulti,1L,Long::sum);currentMulti=0;}
+    currentMulti++;
     kills++;lastKill=now;
   }
   public synchronized long deathCount(){ return deaths; }
   public synchronized void hitTaken(boolean died) {hits++;if(died)deaths++;}
-  public synchronized Snapshot snapshot(Weights w) {
+  public synchronized Snapshot snapshot(Weights w) {return snapshot(w,-1L,0);}
+  public synchronized Snapshot snapshot(Weights w,long elapsedMillis,int difficulty) {
     double chain=kills==0?0:(double)kills/chainGroups, simultaneous=kills==0?0:(double)kills/multiGroups;
     long score=Math.max(0,Math.round(chain*w.chain()+simultaneous*w.simultaneous()));
+    // Local single-player grade, not a claim about unavailable native F_* thresholds.
+    // Slower than 15s/kill, hits and deaths reduce grade; difficulty never awards free kills.
+    if(kills>0 && elapsedMillis>=0){
+      long pace=Math.min(30,Math.max(0,elapsedMillis/1000/Math.max(1,kills)-15));
+      score=Math.max(0,score+4L*Math.clamp(difficulty,0,3)-Math.min(25L,hits*2)-Math.min(60L,deaths*15)-pace);
+    }
     // The dated native table tops out at SS. SSS is an economy tier only, not an unsupported wire string.
     String tier=score>=180?"SSS":score>=110?"SS":score>=80?"S":score>=62?"A":"B";
     return new Snapshot(kills,hits,deaths,score,tier,"SSS".equals(tier)?"SS":tier);

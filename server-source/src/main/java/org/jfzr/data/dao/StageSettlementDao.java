@@ -15,6 +15,7 @@ import java.util.TreeMap;
 import java.util.Map.Entry;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
+import org.jfzr.balance.StageLedger;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
 import org.slf4j.Logger;
@@ -139,7 +140,10 @@ public final class StageSettlementDao {
                     int rating=org.jfzr.balance.SoloLootPolicy.rank(stats!=null?stats.tier():var6);
                     boolean template=var21.kind().equals("ITEM") && soloLoot.template(var8,var21.itemId());
                     boolean empty=var21.kind().equals("NONE");
-                    if(template || (empty && random.nextInt(100)<30+7*d+6*rating)){
+                    var setGear=(template||empty)&&var4.matches("Ep0[456]Stage[0-9A-F]{2}")&&var12!=null&&!var12.isBlank()?soloLoot.clearSet(var8,var1,var4,range(var12)[0],range(var12)[1],d,random):null;
+                    if(setGear!=null){
+                      var21=new Reward("ITEM",setGear.id(),1,0,setGear.grade(),setGear.level(),setGear.row(),var20==0?0:2,null,setGear.stats());
+                    } else if(template || (empty && random.nextInt(100)<30+7*d+6*rating)){
                       var gear=soloLoot.pick(var8,org.jfzr.balance.SoloLootPolicy.owner(var8,var1),var14,
                         org.jfzr.balance.SoloLootPolicy.ticket(random,db.solo().world(),d,rating,0,false),random);
                       if(gear!=null)var21=new Reward("ITEM",gear.id(),1,0,gear.grade(),gear.level(),gear.row(),var20==0?0:2,null,gear.stats());
@@ -311,8 +315,15 @@ public final class StageSettlementDao {
               return new StageSettlementDao.Claim("INVENTORY_FULL", false, var7, List.of(), var8, var8);
             }
 
-            if (db.solo().enabled()) var11=Math.addExact(var11, creditSolo(var5,var1,var3,var7));
+            long cardGold=var11;
+            var walletBefore=StageLedger.wallet(var5,var1);
+            var xpBefore=CharacterProgressionDao.state(var5,var1);
+            var spec=StageLedger.read(var5,var7.stageId(),var7.difficulty());
+            if(spec.netXp()>0)CharacterProgressionDao.grant(var5,var1,"stage:clear:"+var3,spec.netXp(),"STAGE_CLEAR");
+            var extra=db.solo().enabled()?creditSolo(var5,var1,var3,var7):new org.jfzr.balance.SoloBalance.Bonus(0,0,0);
+            var11=Math.addExact(var11,Math.addExact(spec.netGold(),extra.gold()));
             long var44 = Math.addExact(var8, var11);
+            if(var44>Integer.MAX_VALUE)throw new IllegalStateException("Settlement exceeds native gold range");
 
             try (PreparedStatement var46 = var5.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
               var46.setLong(1, var44);
@@ -335,8 +346,16 @@ public final class StageSettlementDao {
 
             StageSettlementDao.Run var48 = load(var5, var1, var3);
             long var50 = gold(var5, var1);
+            long bridge=0;
+            try(var q=var5.prepareStatement("SELECT amount FROM character_exp_event WHERE character_id=? AND event_key=? AND source='SOLO_STAGE_BRIDGE'")){
+              q.setLong(1,var1);q.setString(2,"solo:clear:"+var3);try(var rs=q.executeQuery()){if(rs.next())bridge=rs.getLong(1);}
+            }
+            var walletAfter=StageLedger.wallet(var5,var1);
+            StageLedger.write(var5,var1,var3,walletBefore,walletAfter,spec,cardGold,extra.gold(),extra.cash(),extra.bound(),bridge);
+            var xpAfter=CharacterProgressionDao.state(var5,var1);
+            var xp=new CharacterProgressionDao.Change(true,xpBefore,xpAfter,walletAfter.xp()-walletBefore.xp());
             var6.execute("COMMIT");
-            return new StageSettlementDao.Claim("OK", false, var48, List.copyOf(var10), var8, var50);
+            return new StageSettlementDao.Claim("OK", false, var48, List.copyOf(var10), var8, var50,xp);
           }
 
           var6.execute("ROLLBACK");
@@ -558,7 +577,7 @@ public final class StageSettlementDao {
     return var6;
   }
 
-  private int creditSolo(Connection c,long character,String run,Run stage) throws Exception {
+  private org.jfzr.balance.SoloBalance.Bonus creditSolo(Connection c,long character,String run,Run stage) throws Exception {
     org.jfzr.balance.SoloProgressionPolicy.clear(c,character,run,stage.stageId(),stage.stageLevel());
     String tier=stage.rank();
     try(var q=c.prepareStatement("SELECT tier FROM solo_run_performance WHERE character_id=? AND run_id=?")){
@@ -577,7 +596,7 @@ public final class StageSettlementDao {
       q.setInt(1,b.cash());q.setInt(2,b.bound());q.setLong(3,character);q.setInt(4,b.cash());q.setInt(5,b.bound());
       if(q.executeUpdate()!=1)throw new IllegalStateException("No settlement wallet owner or native balance range exceeded");
     }
-    return b.gold();
+    return b;
   }
 
   private static String policy(Connection var0, String var1) throws Exception {
@@ -811,7 +830,10 @@ public final class StageSettlementDao {
   public static record Card(int index, List<StageSettlementDao.Reward> rewards) {
   }
 
-  public static record Claim(String code, boolean replay, StageSettlementDao.Run run, List<FeatureDb.InventoryChange> changes, long goldBefore, long goldAfter) {
+  public static record Claim(String code, boolean replay, StageSettlementDao.Run run, List<FeatureDb.InventoryChange> changes, long goldBefore, long goldAfter,CharacterProgressionDao.Change progression) {
+    public Claim(String code,boolean replay,Run run,List<FeatureDb.InventoryChange> changes,long goldBefore,long goldAfter){
+      this(code,replay,run,changes,goldBefore,goldAfter,null);
+    }
     public boolean ok() {
       return this.code.equals("OK");
     }

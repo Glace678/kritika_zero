@@ -43,7 +43,9 @@ public final class StageSettlementSync {
       }
 
       StageSettlementDao.Run var2 = this.rewards.find((long)var1.characterId(), var1.dungeonRunId());
-      var metrics=this.scoreWeights==null?null:var1.stageRoom().metrics().snapshot(this.scoreWeights);
+      var metrics=this.scoreWeights==null?null:var1.stageRoom().metrics().snapshot(this.scoreWeights,
+        var1.dungeonRunStartedAtMillis()>0?Math.max(0L,System.currentTimeMillis()-var1.dungeonRunStartedAtMillis()):0L,
+        org.jfzr.balance.SoloLootPolicy.difficulty(this.context.stageLicenses().difficulty(var1.dungeonDifficulty())));
       String var3 = var2 == null ? (metrics==null?this.rewards.defaultRank():metrics.nativeRank()) : var2.rank();
 
       StageSettlementDao.Run var4;
@@ -135,6 +137,7 @@ public final class StageSettlementSync {
             }
 
             CharacterDao.Character var33 = this.context.characters().findById((long)var1.characterId());
+            if(var5.progression()!=null && var5.progression().amount()>0) ProgressionSync.publish(this.context,var1,var5.progression());
             if (var5.goldAfter() != var5.goldBefore()) {
               this.context.sendRaw(var1, new Packet(9317, ProgressionSync.playerInfo(var33.name(), 3, var5.goldAfter(), var5.goldBefore(), 1)));
             }
