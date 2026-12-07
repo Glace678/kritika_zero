@@ -96,6 +96,29 @@ public final class QuestSceneDao {
     }
   }
 
+  /** Server-side geometry only. A sector ENTER_LOCATION is not itself an authored quest.
+   * Never turn a client event ID into a completed quest without a proven binding. */
+  public static List<String> locationsAt(Connection c,String stage,String sector,double x,double z) throws Exception {
+    if(!Double.isFinite(x)||!Double.isFinite(z))return List.of();
+    var events=new java.util.TreeSet<String>();
+    try(var q=c.prepareStatement("""
+      SELECT e.Id,l.Position,l.Range FROM LocationConditionInfo l
+      JOIN SectorSpecificEventInfo e ON l._parent_table='SectorSpecificEventInfo' AND CAST(l._parent_row_id AS INTEGER)=e.row_id
+      JOIN Sector s ON e._parent_table='Sector' AND CAST(e._parent_row_id AS INTEGER)=s.row_id
+      JOIN StageInfo t ON s._parent_table='StageInfo' AND CAST(s._parent_row_id AS INTEGER)=t.row_id
+      WHERE t.Id=? AND s.Id=? AND e.Condition_SpecificConditionType='ENTER_LOCATION'
+      AND CAST(l.UserCount AS INTEGER)=1 ORDER BY e.row_id,l.row_id
+      """)){
+      q.setString(1,stage);q.setString(2,sector);
+      try(var r=q.executeQuery()){while(r.next()){
+        var pos=vector(r.getString(2),2);var range=vector(r.getString(3),2);
+        // Inside the conservative inner rectangle for either full-size or half-extent notation.
+        if(range[0]>0&&range[1]>0&&Math.abs(x-pos[0])<=range[0]/2&&Math.abs(z-pos[1])<=range[1]/2)events.add(r.getString(1));
+      }}
+    }
+    return List.copyOf(events);
+  }
+
   public List<String> targetSectors(long var1, String var3, int var4) {
     if (var1 > 0L && var3 != null && !var3.isBlank()) {
       QuestDao.Snapshot var5 = new QuestDao(this.db).snapshot(var1);

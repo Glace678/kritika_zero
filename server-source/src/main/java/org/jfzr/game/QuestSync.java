@@ -461,7 +461,8 @@ public final class QuestSync {
       }
     }
 
-    this.runtime.stageEvent(var3, var1.currentStage(), var1.dungeonDifficulty(), var2);
+    this.runtime.stageEvent(var3, var1.currentStage(), var1.dungeonDifficulty(), var2,
+      var1.dungeonRunId(),var2?var1.stageRoom().metrics().questEvidence():null);
     LinkedHashSet var10 = new LinkedHashSet();
     QuestSync.PendingStateChanges var11 = this.pendingStateChanges.get(var1);
     if (var11 != null && var11.character() == var3) {

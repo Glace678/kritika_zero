@@ -318,7 +318,18 @@ public final class QuestRuntimeDao {
           CharacterPromotionDao.Change var20 = null;
           long var21 = var11.gold();
           if (var18 != 0) {
-            for (Entry var24 : var56.child("ItemsToRemove").pairs().entrySet()) {
+            // Some CN definitions repeat the same collectible in both lists; consume once,
+            // not twice. Ordinary equipment held as a prerequisite is not a collectible.
+            var removals=new java.util.LinkedHashMap<>(var56.child("ItemsToRemove").pairs());
+            if(!var6){
+              var needs=var9.complete().child("Items").pairs();
+              for(var drop:var9.root().child("QuestItemDropInfos").children()){
+                String id=drop.value("ItemId");
+                if(needs.containsKey(id))removals.merge(id,needs.get(id),
+                  (x,y)->Integer.toString(Math.max(Integer.parseInt(x),Integer.parseInt(y))));
+              }
+            }
+            for (Entry var24 : removals.entrySet()) {
               int var25 = Integer.parseInt((String)var24.getValue());
               if (var5 && var9.complete().child("Items").pairs().containsKey(var24.getKey())) {
                 var25 = (int)Math.min((long)var25, RewardInventory.count(var7, var1, (String)var24.getKey()));
@@ -581,6 +592,9 @@ public final class QuestRuntimeDao {
     for (QuestRulesDao.Value var12 : var3.complete().child("StageConditions").children()) {
       QuestRulesDao.Value var13 = var12.child("value");
       String var14 = var12.value("key");
+      if(!var13.child("Multikills").children().isEmpty()||!var13.child("GotHitBySpecificNpcs").children().isEmpty()){
+        counter(var0,var1,var3.id(),"PERFORMANCE",var14,1);
+      }
       if (var13.number("EnterCount", 0L) > 0L) {
         counter(var0, var1, var3.id(), "ENTER", var14, (int)var13.number("EnterCount", 0L));
       }
@@ -625,7 +639,8 @@ public final class QuestRuntimeDao {
     }catch(Exception e){throw new IllegalStateException("Could not reconcile real starter tutorial progress",e);}
   }
 
-  public void stageEvent(long var1, String var3, int var4, boolean var5) {
+  public void stageEvent(long var1, String var3, int var4, boolean var5) {stageEvent(var1,var3,var4,var5,null,null);}
+  public void stageEvent(long var1,String var3,int var4,boolean var5,String run,org.jfzr.balance.RunMetrics.QuestEvidence evidence) {
     try {
       try (
         Connection var6 = this.db.open();
@@ -649,7 +664,31 @@ public final class QuestRuntimeDao {
           for (String var28 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var8)) {
             QuestRulesDao.Rule var11 = QuestRulesDao.find(var6, var28);
             if (var11 != null && difficulty(var6, var11, var4)) {
+              if(run!=null && !run.isBlank()){
+                var7.execute("CREATE TABLE IF NOT EXISTS p3_quest_stage_event(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,quest_id TEXT NOT NULL,event TEXT NOT NULL,PRIMARY KEY(character_id,run_id,quest_id,event))");
+                try(var q=var6.prepareStatement("INSERT OR IGNORE INTO p3_quest_stage_event VALUES(?,?,?,?)")){
+                  q.setLong(1,var1);q.setString(2,run);q.setString(3,var28);q.setString(4,var5?"CLEAR":"ENTER");
+                  if(q.executeUpdate()==0)continue;
+                }
+              }
               initialize(var6, var1, var11);
+              if(var5&&evidence!=null){
+                for(var spec:var11.complete().child("StageConditions").children()){
+                  if(!spec.value("key").equals(var3))continue;
+                  var requirement=spec.child("value");boolean met=true;
+                  for(var entry:requirement.child("Multikills").pairs().entrySet()){
+                    long size=Long.parseLong(entry.getKey()),count=Long.parseLong(entry.getValue());
+                    met &= size>0&&count>0&&evidence.groupsAtLeast(size)>=count;
+                  }
+                  for(var h:requirement.child("GotHitBySpecificNpcs").children()){
+                    // Only an all-NPC cap is evidenced by these counters (one such MAIN in CN).
+                    met &= h.value("Type").equalsIgnoreCase("NONE")&&h.value("Key").isBlank()&&evidence.hits()<h.number("GotHitCount",0);
+                  }
+                  if(met)try(var q=var6.prepareStatement("UPDATE character_quest_counter SET remaining_count=0 WHERE character_id=? AND quest_id=? AND kind='PERFORMANCE' AND target=?")){
+                    q.setLong(1,var1);q.setString(2,var28);q.setString(3,var3);q.executeUpdate();
+                  }
+                }
+              }
 
               try (PreparedStatement var12 = var6.prepareStatement(
                   "UPDATE character_quest_counter SET remaining_count=MAX(0,remaining_count-1) WHERE character_id=? AND quest_id=? AND kind=? AND target IN (?,?)"
@@ -681,14 +720,18 @@ public final class QuestRuntimeDao {
     try {
       boolean var5;
       try (Connection var3 = this.db.open()) {
-        QuestRulesDao.Rule var4 = QuestRulesDao.find(var3, var1);
-        var5 = var4 != null && difficulty(var3, var4, var2);
+        var5 = allowsDifficulty(var3,var1,var2);
       }
 
       return var5;
     } catch (Exception var8) {
       throw new IllegalStateException("Read quest minimum difficulty failed", var8);
     }
+  }
+
+  public static boolean allowsDifficulty(Connection c,String quest,int wire) throws Exception {
+    var rule=QuestRulesDao.find(c,quest);
+    return rule!=null && difficulty(c,rule,wire);
   }
 
   private static boolean difficulty(Connection var0, QuestRulesDao.Rule var1, int var2) throws Exception {
@@ -709,7 +752,7 @@ public final class QuestRuntimeDao {
     }
   }
 
-  private static boolean refresh(Connection var0, long var1, QuestRulesDao.Rule var3) throws Exception {
+  static boolean refresh(Connection var0, long var1, QuestRulesDao.Rule var3) throws Exception {
     boolean var4 = ready(var0, var1, var3);
 
     boolean var7;
@@ -753,7 +796,7 @@ public final class QuestRuntimeDao {
 
       for (QuestRulesDao.Value var12 : var3.complete().child("StageConditions").children()) {
         for (QuestRulesDao.Value var8 : var12.child("value").children()) {
-          if (!Set.of("EnterCount", "ClearCount", "ClearAllSector").contains(var8.name()) && meaningful(var8)) {
+          if (!Set.of("EnterCount", "ClearCount", "ClearAllSector","Multikills","GotHitBySpecificNpcs").contains(var8.name()) && meaningful(var8)) {
             return false;
           }
         }
@@ -761,6 +804,66 @@ public final class QuestRuntimeDao {
 
       return true;
     }
+  }
+
+  /**
+   * Add only quest items named by the active CN definition, for this NPC/rank, stage and
+   * difficulty. The caller already owns the same IMMEDIATE transaction as the death record.
+   * Count only unclaimed drops in this reachable sector: abandoning an old run must not stall a quest.
+   */
+  static void appendCollectibles(Connection c,long owner,String run,String sector,String stage,
+      String difficulty,String npc,String rank,List<MonsterLootDao.Item> drops,java.util.random.RandomGenerator rng) throws Exception {
+    var active=activeItemRules(c,owner);
+    if(active.isEmpty())return;
+    int wire=(int)number(c,"SELECT wire_value FROM stage_difficulty_enum WHERE name=?",difficulty);
+    if(wire<=0)return;
+    var planned=new java.util.HashMap<String,Integer>();
+    for(var d:drops) planned.merge(d.id(),d.count(),Integer::sum);
+    var awarded=new java.util.HashSet<String>();
+    for(var rule:active){
+      if(!difficulty(c,rule,wire))continue;
+      var needed=rule.complete().child("Items").pairs();
+      for(var drop:rule.root().child("QuestItemDropInfos").children()){
+        var id=drop.value("ItemId");
+        var stages=drop.child("Stages").strings();
+        String kind=drop.value("Type"),key=drop.value("Key");
+        if(!needed.containsKey(id)||awarded.contains(id)||(!stages.isEmpty()&&!stages.contains(stage)))continue;
+        if(!(("ID".equalsIgnoreCase(kind)&&npc.equals(key))||("RANK".equalsIgnoreCase(kind)&&rank.equalsIgnoreCase(key))))continue;
+        long deficit=Long.parseLong(needed.get(id))-RewardInventory.count(c,owner,id)-planned.getOrDefault(id,0)
+          -number(c,"SELECT COALESCE(sum(quantity),0) FROM monster_ground_loot WHERE character_id=? AND run_id=? AND sector_id=? AND item_id=? AND state='GROUND'",owner,run,sector,id);
+        double probability=Double.parseDouble(drop.value("Probability"));
+        if(deficit<=0||!Double.isFinite(probability)||probability<=0||probability>1||probability<1&&rng.nextDouble()>=probability)continue;
+        try(var q=c.prepareStatement("SELECT grade FROM ItemInfo i JOIN inventory_tab_map t ON t.code=i.InventoryTab AND t.code<>'PENDING' WHERE i.Id=? ORDER BY i.row_id LIMIT 1")){
+          q.setString(1,id);try(var rows=q.executeQuery()){
+            if(!rows.next())continue; // missing original item is not a licence to invent an ID
+            drops.add(new MonsterLootDao.Item(id,1,0,java.util.Objects.toString(rows.getString(1),""),Map.of()));
+            awarded.add(id);
+          }
+        }
+      }
+    }
+  }
+
+  private static List<QuestRulesDao.Rule> activeItemRules(Connection c,long owner) throws Exception {
+    var result=new ArrayList<QuestRulesDao.Rule>();
+    try(var q=c.prepareStatement("""
+      SELECT d.quest_id,d.category,d.level,d.definition_xml FROM character_quest a
+      JOIN quest_rule_definition d ON d.quest_id=a.quest_id
+      WHERE a.character_id=? AND a.state IN ('ACCEPTED','COMPLETABLE')
+      AND instr(d.definition_xml,'<Items type=')>0 ORDER BY d.quest_id
+      """)){
+      q.setLong(1,owner);try(var rows=q.executeQuery()){
+        while(rows.next()){
+          var r=new QuestRulesDao.Rule(rows.getString(1),rows.getString(2),rows.getInt(3),QuestRulesDao.parse(rows.getString(4)));
+          if(!r.complete().child("Items").children().isEmpty())result.add(r);
+        }
+      }
+    }
+    return result;
+  }
+
+  static void refreshInventoryItem(Connection c,long owner,String id) throws Exception {
+    for(var rule:activeItemRules(c,owner))if(rule.complete().child("Items").pairs().containsKey(id))refresh(c,owner,rule);
   }
 
   public boolean giveUp(long var1, String var3) {

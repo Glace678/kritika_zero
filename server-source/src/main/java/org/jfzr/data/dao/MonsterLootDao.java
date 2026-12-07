@@ -195,6 +195,8 @@ public final class MonsterLootDao {
             if(db.solo().enabled() && !var62.value("DropItemWhenDie").equalsIgnoreCase("false"))
               tuneGround(var12,var1,var17,var64,var5,var63);
 
+            QuestRuntimeDao.appendCollectibles(var12,var1,var3,var6,var4,var5,var8,var64,var63,random);
+
             try (PreparedStatement var68 = var12.prepareStatement("INSERT INTO monster_loot_death VALUES(?,?,?,?,?)")) {
               identity(var68, var1, var3, var6, var7);
               var68.setString(5, var8);
@@ -368,6 +370,7 @@ public final class MonsterLootDao {
                 }
               }
 
+              if(!var11.isEmpty())QuestRuntimeDao.refreshInventoryItem(var6,var1,var8.item().id());
               var7.execute("COMMIT");
               return new MonsterLootDao.Claim(0, false, var8, List.copyOf(var11), var9, var12);
             }

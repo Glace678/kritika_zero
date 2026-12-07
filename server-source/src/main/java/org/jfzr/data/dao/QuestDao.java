@@ -23,6 +23,21 @@ public final class QuestDao {
   private final Database db;
   private final Map<String, String> popNpcCache = new ConcurrentHashMap<>();
 
+  /** Rollback is the default on every exceptional exit, including a statement closing early. */
+  private static final class Write implements AutoCloseable {
+    private final Statement statement;
+    private boolean committed;
+    Write(Connection c) throws java.sql.SQLException {
+      statement = c.createStatement();
+      try { statement.execute("BEGIN IMMEDIATE"); }
+      catch (java.sql.SQLException e) { statement.close(); throw e; }
+    }
+    void commit() throws java.sql.SQLException { statement.execute("COMMIT"); committed = true; }
+    public void close() throws java.sql.SQLException {
+      try { if (!committed) statement.execute("ROLLBACK"); } finally { statement.close(); }
+    }
+  }
+
   public QuestDao(Database var1) {
     this.db = var1;
     this.ensureSchema();
@@ -148,6 +163,7 @@ public final class QuestDao {
     try {
       try (
         Connection var7 = this.db.open();
+        Write tx=new Write(var7);
         PreparedStatement var8 = var7.prepareStatement(
           "INSERT INTO character_quest(character_id, quest_id, state, state_num, source, accepted_at, completed_at, updated_at) VALUES(?,?,?,?,?,  CASE WHEN ? = 'ACCEPTED' THEN CURRENT_TIMESTAMP ELSE NULL END,  CASE WHEN ? = 'COMPLETED' THEN CURRENT_TIMESTAMP ELSE NULL END,  CURRENT_TIMESTAMP) ON CONFLICT(character_id, quest_id) DO UPDATE SET state = excluded.state, state_num = excluded.state_num, source = excluded.source, accepted_at = COALESCE(character_quest.accepted_at, excluded.accepted_at), completed_at = COALESCE(character_quest.completed_at, excluded.completed_at), updated_at = CURRENT_TIMESTAMP"
         );
@@ -165,6 +181,7 @@ public final class QuestDao {
         var8.setString(6, var4);
         var8.setString(7, var4);
         var8.executeUpdate();
+        tx.commit();
       }
     } catch (Exception var15) {
       throw new IllegalStateException("\u5199 character_quest \u5931\u8d25: " + var1 + "/" + var3, var15);
@@ -290,6 +307,7 @@ public final class QuestDao {
       boolean var8;
       try (
         Connection var6 = this.db.open();
+        Write tx=new Write(var6);
         PreparedStatement var7 = var6.prepareStatement(
           "INSERT OR IGNORE INTO character_quest(character_id, quest_id, state, state_num, progress, source, on_notice) VALUES(?,?,?,?,'',?,0)"
         );
@@ -300,6 +318,7 @@ public final class QuestDao {
         var7.setInt(4, var4);
         var7.setString(5, var5);
         var8 = var7.executeUpdate() > 0;
+        tx.commit();
       }
 
       return var8;
@@ -313,6 +332,7 @@ public final class QuestDao {
       boolean var17;
       try (
         Connection var4 = this.db.open();
+        Write tx=new Write(var4);
         PreparedStatement var5 = var4.prepareStatement(
           "UPDATE character_quest SET state=?, on_notice=0, notice_order=NULL, updated_at=CURRENT_TIMESTAMP WHERE character_id=? AND quest_id=? AND state IN ('ACCEPTED','COMPLETABLE')"
         );
@@ -330,6 +350,7 @@ public final class QuestDao {
         }
 
         var17 = var6;
+        tx.commit();
       }
 
       return var17;
@@ -431,6 +452,7 @@ public final class QuestDao {
     try {
       try (
         Connection var6 = this.db.open();
+        Write tx=new Write(var6);
         PreparedStatement var7 = var6.prepareStatement(
           "UPDATE character_quest SET on_notice=?, notice_order=?, updated_at=CURRENT_TIMESTAMP WHERE character_id=? AND quest_id=?"
         );
@@ -445,6 +467,7 @@ public final class QuestDao {
         var7.setLong(3, var1);
         var7.setString(4, var3);
         var7.executeUpdate();
+        tx.commit();
       }
     } catch (Exception var14) {
       throw new IllegalStateException("\u8bbe\u7f6e\u8ffd\u8e2a\u5931\u8d25: " + var1 + "/" + var3, var14);
@@ -591,30 +614,22 @@ public final class QuestDao {
   }
 
   private void ensureSchema() {
-    try {
-      try (
-        Connection var1 = this.db.open();
-        Statement var2 = var1.createStatement();
-      ) {
-        HashSet var3 = new HashSet();
-
-        try (ResultSet var4 = var2.executeQuery("PRAGMA table_info(character_quest)")) {
-          while (var4.next()) {
-            var3.add(var4.getString("name"));
-          }
-        }
-
-        if (!var3.contains("on_notice")) {
-          var2.executeUpdate("ALTER TABLE character_quest ADD COLUMN on_notice INTEGER NOT NULL DEFAULT 0");
-        }
-
-        if (!var3.contains("notice_order")) {
-          var2.executeUpdate("ALTER TABLE character_quest ADD COLUMN notice_order INTEGER");
-        }
+    try (var c=db.open(); var s=c.createStatement()) {
+      var fields=questColumns(s);
+      if(fields.contains("on_notice") && fields.contains("notice_order"))return;
+      try(Write tx=new Write(c)){
+        fields=questColumns(s); // recheck after acquiring the write lock
+        if(!fields.contains("on_notice"))s.executeUpdate("ALTER TABLE character_quest ADD COLUMN on_notice INTEGER NOT NULL DEFAULT 0");
+        if(!fields.contains("notice_order"))s.executeUpdate("ALTER TABLE character_quest ADD COLUMN notice_order INTEGER");
+        tx.commit();
       }
-    } catch (Exception var13) {
-      throw new IllegalStateException("Quest schema migration failed", var13);
-    }
+    }catch(Exception e){throw new IllegalStateException("Quest schema migration failed",e);}
+  }
+
+  private static java.util.Set<String> questColumns(Statement s) throws java.sql.SQLException {
+    java.util.Set<String> fields=new java.util.HashSet<>();
+    try(var rows=s.executeQuery("PRAGMA table_info(character_quest)")){while(rows.next())fields.add(rows.getString("name"));}
+    return fields;
   }
 
   public String npcForPopInfo(String var1, String var2, int var3) {
@@ -802,8 +817,8 @@ public final class QuestDao {
 
     try {
       QuestDao.Snapshot var53;
-      try (Connection var7 = this.db.open()) {
-        var7.setAutoCommit(false);
+      try (Connection var7 = this.db.open(); Statement read = var7.createStatement()) {
+        read.execute("BEGIN"); // read-only snapshot: no write reservation
 
         try (PreparedStatement var8 = var7.prepareStatement(
             "SELECT quest_id,state,on_notice FROM character_quest WHERE character_id=? AND state IN ('ACCEPTED','COMPLETABLE') ORDER BY CASE WHEN EXISTS (SELECT 1 FROM Quest d WHERE d.Id=quest_id AND d.Category='MAIN') THEN 0 ELSE 1 END, COALESCE(notice_order,2147483647),quest_id"
@@ -908,7 +923,7 @@ public final class QuestDao {
           }
         }
 
-        var7.commit();
+        read.execute("COMMIT");
         var53 = new QuestDao.Snapshot(List.copyOf(var3), List.copyOf(var4), List.copyOf(var5), var6);
       }
 
@@ -985,15 +1000,10 @@ public final class QuestDao {
           }
 
           if (var7 > 0) {
-            try (PreparedStatement var20 = var6.prepareStatement(
-                "UPDATE character_quest SET state='COMPLETABLE',state_num=1,updated_at=CURRENT_TIMESTAMP WHERE character_id=? AND quest_id=? AND state='ACCEPTED' AND NOT EXISTS (SELECT 1 FROM character_quest_objective WHERE character_id=? AND quest_id=? AND remaining_count>0)"
-              )) {
-              var20.setLong(1, var1);
-              var20.setString(2, var3);
-              var20.setLong(3, var1);
-              var20.setString(4, var3);
-              var20.executeUpdate();
-            }
+            // A kill can be only one of several simultaneous objectives. Never publish a
+            // COMPLETABLE state before the inventory, difficulty and stage predicates agree.
+            var rule=QuestRulesDao.find(var6,var3);
+            if(rule!=null)QuestRuntimeDao.refresh(var6,var1,rule);
           }
 
           tx.execute("COMMIT");
