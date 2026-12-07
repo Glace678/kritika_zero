@@ -200,3 +200,24 @@ CREATE INDEX IF NOT EXISTS idx_solo_clear_progress ON solo_clear_income(characte
 CREATE TABLE IF NOT EXISTS solo_revive_history(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,death_ordinal INTEGER NOT NULL,source TEXT NOT NULL,PRIMARY KEY(character_id,run_id,death_ordinal));
 CREATE TABLE IF NOT EXISTS solo_enhance_blessing(instance_id INTEGER PRIMARY KEY REFERENCES character_inventory(id) ON DELETE CASCADE,character_id INTEGER NOT NULL,misses INTEGER NOT NULL CHECK(misses BETWEEN 0 AND 10));
 CREATE TABLE IF NOT EXISTS solo_runtime_policy(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL CHECK(enabled IN(0,1)));
+-- Track 2. Escrow snapshots live outside the usable inventory; delivery tombstones prevent regrant.
+CREATE TABLE IF NOT EXISTS track2_merchant_sale (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,
+ vendor TEXT NOT NULL, sold_for INTEGER NOT NULL CHECK(sold_for>=0), original_instance INTEGER NOT NULL,
+ was_full INTEGER NOT NULL CHECK(was_full IN(0,1)), original_tab INTEGER NOT NULL, original_slot INTEGER NOT NULL,
+ item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL, serial_lo INTEGER NOT NULL, serial_hi INTEGER NOT NULL,
+ grade TEXT, durability REAL, enhance_level INTEGER NOT NULL, amount INTEGER NOT NULL CHECK(amount>0),
+ option_choice TEXT, expire_time TEXT, created_at TEXT, misses INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS track2_merchant_status (
+ sale INTEGER NOT NULL REFERENCES track2_merchant_sale(id) ON DELETE CASCADE, kind TEXT NOT NULL,
+ status_key TEXT NOT NULL, value REAL NOT NULL, source TEXT NOT NULL, PRIMARY KEY(sale,kind,status_key)
+);
+CREATE TABLE IF NOT EXISTS track2_mail (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,
+ milestone INTEGER NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL, sent_at INTEGER NOT NULL,
+ gold INTEGER NOT NULL CHECK(gold>=0), item TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>=0),
+ is_read INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(owner,milestone)
+);
