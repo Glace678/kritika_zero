@@ -143,6 +143,8 @@ public final class MonsterExperienceDao {
               }
             }
 
+            if (db.solo().enabled() && var19>0 && !var10)
+              var19=org.jfzr.balance.SoloProgressionPolicy.dueOnKill(var11,var1,var55.level(),var56,var19,db.solo().world());
             CharacterProgressionDao.Change var62 = var19 == 0L
               ? null
               : CharacterProgressionDao.grant(var11, var1, "monster:" + var3 + ":" + var4 + ":" + var5 + ":" + var6, var19, "MONSTER:" + var7);
