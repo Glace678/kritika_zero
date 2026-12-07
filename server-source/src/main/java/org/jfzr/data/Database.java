@@ -49,12 +49,12 @@ public final class Database implements AutoCloseable {
     }
   }
 
-  // Reuse only closed, read-only leases within one Netty event-loop turn. Threads outside
+  // Reuse only closed, read-only, autocommit leases on their owning Netty loop. Threads outside
   // a loop (tools, migrations, golden probes) retain the original independent-handle semantics.
   // A write, unknown JDBC escape, or exception permanently retires that physical handle.
   private final java.util.Map<io.netty.util.concurrent.EventExecutor, ReadTurn> turns = new java.util.IdentityHashMap<>();
   private final java.util.Set<Connection> checkedOut = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-  // Cache only while its physical connection lives in one event-loop turn. Never share a handle across connections.
+  // One idle physical reader per active loop; no result set or JDBC logical handle outlives its lease.
   private final java.util.IdentityHashMap<Connection,java.util.LinkedHashMap<String,java.sql.PreparedStatement>> prepared = new java.util.IdentityHashMap<>();
   private final java.util.concurrent.atomic.LongAdder statementHits = new java.util.concurrent.atomic.LongAdder();
   public long statementCacheHits() { return statementHits.sum(); }
@@ -81,6 +81,7 @@ public final class Database implements AutoCloseable {
     p.setProperty("cache_size","-4096"); p.setProperty("mmap_size","16777216");
     return p;
   }
+  public synchronized int[] openLeaseCounts(){return new int[]{checkedOut.size(),(int)turns.values().stream().filter(t->t.idle!=null).count(),prepared.values().stream().mapToInt(java.util.Map::size).sum()};}
   private static final class ReadTurn { Connection idle; boolean ended; }
   public Connection open() throws SQLException {
     io.netty.util.concurrent.EventExecutor executor = io.netty.util.internal.ThreadExecutorMap.currentExecutor();
@@ -91,7 +92,7 @@ public final class Database implements AutoCloseable {
         turn=turns.get(executor);
         if (turn == null) {
           ReadTurn installed=new ReadTurn(); turns.put(executor,installed);
-          try { executor.execute(() -> finishTurn(executor, installed)); turn=installed; }
+          try { executor.terminationFuture().addListener(ignored -> finishTurn(executor,installed)); turn=installed; }
           catch (RuntimeException stopped) { turns.remove(executor,installed); }
         }
         if (turn!=null) {physical=turn.idle;turn.idle=null;}

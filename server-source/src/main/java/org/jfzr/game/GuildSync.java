@@ -50,8 +50,11 @@ public final class GuildSync {
     }
   }
 
-  public static Map<String, Object> guild(GameContext var0, GuildDao.Guild var1) {
-    GuildDao var2 = new GuildDao(var0.database());
+  public static Map<String,Object> guild(GameContext ctx,GuildDao.Guild g){
+    var rows=g==null?List.<Map<String,Object>>of():new GuildDao(ctx.database()).members(g.oid()).stream().map(x->m("Value",member(ctx,x))).toList();
+    return guild(ctx,g,rows);
+  }
+  private static Map<String,Object> guild(GameContext var0,GuildDao.Guild var1,List<Map<String,Object>> rows){
     var progress=org.jfzr.feature.SoloGuildProgress.get(var0.database(), var1==null?0:var1.oid());
     return m(
       "PublicData",
@@ -65,7 +68,7 @@ public final class GuildSync {
       "NoticeWriterId",
       var1 == null ? "" : var1.noticeWriter(),
       "MemberList",
-      var1 == null ? List.of() : var2.members(var1.oid()).stream().map(var1x -> m("Value", member(var0, var1x))).toList(),
+      rows,
       "StageClearRecords",
       List.of(),
       "Skills",
@@ -197,10 +200,11 @@ public final class GuildSync {
     if (var1.characterId() > 0) {
       GuildDao var3 = new GuildDao(var0.database());
       GuildDao.Guild var4 = var3.current((long)var1.characterId());
-      var0.sendRaw(var1, packet(21060, m("Result", var4 == null ? 1L : 0L, "MyGuild", guild(var0, var4))));
+      var roster=var4==null?List.<Map<String,Object>>of():var3.members(var4.oid()).stream().map(x->m("Value",member(var0,x))).toList();
+      var0.sendRaw(var1,packet(21060,m("Result",var4==null?1L:0L,"MyGuild",guild(var0,var4,roster))));
       var0.sendRaw(var1, packet(34327, m("Step", 0L, "MemberList", List.of())));
       if (var4 != null) {
-        var0.sendRaw(var1, packet(34327, m("Step", 1L, "MemberList", var3.members(var4.oid()).stream().map(var1x -> m("Value", member(var0, var1x))).toList())));
+        var0.sendRaw(var1, packet(34327, m("Step", 1L, "MemberList", roster)));
       }
 
       var0.sendRaw(var1, packet(34327, m("Step", 2L, "MemberList", List.of())));
@@ -215,6 +219,10 @@ public final class GuildSync {
 
   public static void afterPacket(GameContext var0, Session var1, Packet var2) {
     if (var1.characterId() > 0) {
+      if(var2.opcode()==0xA425){
+        // Authoritative role-entry acknowledgement. Selection alone does not create a scene actor.
+        org.jfzr.feature.SoloGuildProgress.attend(var0.database(),var1.characterId());return;
+      }
       if (var2.opcode() == 7641) {
         publish(var0, var1);
       } else {

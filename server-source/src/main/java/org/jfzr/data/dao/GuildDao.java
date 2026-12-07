@@ -530,7 +530,13 @@ public final class GuildDao {
       if (var4 == null || !var4.id.equals(var3)) {
         return new GuildDao.Change(2, var4, var1, false);
       } else if (var4.novice) {
-        return new GuildDao.Change(4, var4, var1, false);
+        if(!db.solo().enabled())return new GuildDao.Change(4,var4,var1,false);
+        // Explicit solo withdrawal from the automatic novice guild; prevents rejoining on the next login.
+        remove(var3x,var1);
+        try(var q=var3x.prepareStatement("INSERT INTO character_novice_guild VALUES(?,'LEAVED',?) ON CONFLICT(character_id) DO UPDATE SET state='LEAVED',updated_at=excluded.updated_at")){
+          q.setLong(1,var1);q.setLong(2,now());q.executeUpdate();
+        }
+        clearPending(var3x,var1);return new GuildDao.Change(0,var4,var1,true);
       } else if (var4.master == var1) {
         return new GuildDao.Change(3, var4, var1, false);
       } else {

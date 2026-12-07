@@ -75,4 +75,10 @@ Pinned base: `3f2a92796166dda5b103bc8a07f8c73a019f7ccb`. One sequential loopback
 |---|---:|---:|---:|
 | Exact base, 40 / 200 | 1750.372 / 2836.597 / 3500.894 | 16.632 / 1008.821 / 1568.066 | 486224 / 490940 |
 
-The host is shared with other parallel tracks, not an isolated performance machine. Do not infer the 60% goal or a hit-tail speedup from the baseline alone.
+| Candidate, 40 / 200 | 1046.857 / 1425.952 / 1487.007 | 9.202 / 179.697 / 238.979 | 484616 / 484616 |
+
+The candidate's hit P99 fell 84.8%; full no-drain handshake P50 improved **40.19%, not 60%** (P99 improved 57.5%). The old publication's 46.6% was a different benchmark; do not add/combine those percentages. This same-host pair shares the OS with other tracks. Sampled RSS is not a JVM-wide absolute high-water mark.
+
+To locate the remaining wall time, we measured four disjoint server timestamp intervals per run in those same 40 rounds. Medians in milliseconds: FE97 receive → 9F65 send **1070 → 378**, 9F65 send → 8D5C receive **46 → 9**, 8D5C receive → full pending-quest registration log **499 → 513.5**, registration → 15F7 send **119.5 → 107**. Segment medians need not sum to the full client median. The first substep exceeded 60% improvement; the full handshake did not. The remaining cost includes walking/parsing up to 2,107 quest definitions; this track does not own QuestRuntimeDao, QuestRulesDao or GameHandler and does not skip quest registration, fabricate acknowledgements or change gateway.auto.advance.
+
+Run the same script on both JARs; supply the baseline report with `--baseline-report`, and use `--require-targets` to make either unmet quantitative target fail. The ordinary functional gate also reports both target booleans rather than redefining success when a percentage is missed.

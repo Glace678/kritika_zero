@@ -108,8 +108,6 @@ public final class FeatureHandler {
           WearSync.publish(ctx,var1);
         }catch(IllegalArgumentException rejected){log.info("[avatar] visibility rejected: {}",rejected.getMessage());}
         return true;
-      case 0xB566:
-        DyePointService.apply(ctx,var1,var2);return true;
       case 17583:
       case 38279:
       case 60597:

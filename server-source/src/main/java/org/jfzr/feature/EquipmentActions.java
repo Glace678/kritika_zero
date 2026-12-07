@@ -22,6 +22,7 @@ public final class EquipmentActions {
   }
 
   public boolean onPacket(Session var1, Packet var2) {
+    if(var2.opcode()==0xB566){DyePointService.apply(ctx,var1,var2);return true;}
     if (var2.opcode() != 50234 && var2.opcode() != 43566) {
       return false;
     } else {

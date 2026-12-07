@@ -32,6 +32,9 @@ public final class SoloGuildProgress {
   }
   public static void attend(Database d,long cid){
     var rules=catalog(d);if(rules==null||!d.solo().enabled())return;
+    try(var c=d.open();var q=c.prepareStatement("SELECT 1 FROM guild_member m JOIN game_guild g ON g.id=m.guild_id AND g.novice=0 WHERE m.character_id=? AND NOT EXISTS(SELECT 1 FROM p3_guild_attendance WHERE cid=m.character_id AND day=date('now'))")){
+      q.setLong(1,cid);try(var rs=q.executeQuery()){if(!rs.next())return;}
+    }catch(SQLException ex){throw new IllegalStateException("Guild eligibility",ex);}
     try(var c=d.open();var tx=new WriteTxn(c);var q=c.prepareStatement("INSERT OR IGNORE INTO p3_guild_attendance(cid,day) SELECT ?,date('now') WHERE EXISTS(SELECT 1 FROM guild_member m JOIN game_guild g ON g.id=m.guild_id WHERE m.character_id=? AND g.novice=0)")){
       q.setLong(1,cid);q.setLong(2,cid);if(q.executeUpdate()==1)try(var u=c.prepareStatement("INSERT INTO p3_guild_xp SELECT guild_id,? FROM guild_member WHERE character_id=? ON CONFLICT(gid) DO UPDATE SET xp=min(2147483647,xp+excluded.xp)")){u.setInt(1,rules.loginXp);u.setLong(2,cid);u.executeUpdate();}tx.commit();
     }catch(SQLException e){throw new IllegalStateException("Guild attendance",e);}

@@ -1266,76 +1266,29 @@ public final class FeatureDb {
     return this.addInventory(var1, var3, var5, var6, -1);
   }
 
-  public int addInventory(long var1, long var3, String var5, int var6, int var7) {
-    int var8 = this.maxStack(var3);
-    int var9 = var7 >= 0 ? var7 : InventoryTabIndex.of(this.itemTab(var3));
-
-    try {
-      int var49;
-      try (Connection var10 = this.db.open(); org.jfzr.feature.WriteTxn tx = new org.jfzr.feature.WriteTxn(var10)) {
-
-        try {
-          if (var8 > 1) {
-            try (PreparedStatement var11 = var10.prepareStatement(
-                "SELECT id, stack_count FROM character_inventory WHERE character_id=? AND item_row_id=? AND stack_count < ? ORDER BY slot_index LIMIT 1"
-              )) {
-              var11.setLong(1, var1);
-              var11.setLong(2, var3);
-              var11.setInt(3, var8);
-
-              try (ResultSet var12 = var11.executeQuery()) {
-                if (var12.next()) {
-                  long var13 = var12.getLong(1);
-                  int var15 = var12.getInt(2);
-
-                  try (PreparedStatement var16 = var10.prepareStatement("UPDATE character_inventory SET stack_count=?, tab=? WHERE id=?")) {
-                    var16.setInt(1, Math.min(var8, var15 + var6));
-                    var16.setInt(2, var9);
-                    var16.setLong(3, var13);
-                    var16.executeUpdate();
-                  }
-
-                  tx.commit();
-                  return -1;
-                }
-              }
-            }
-          }
-
-          int var46 = this.freeSlot(var10, var1, var9);
-          if (var46 < 0) {
-            tx.rollback();
-            return -1;
-          }
-
-          long var47 = this.nextSerial(var10);
-
-          try (PreparedStatement var14 = var10.prepareStatement(
-              "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, grade, durability, stack_count, equipped, tab) VALUES(?,?,?,?,0,?,?, 'LOW', 100, ?, 0, ?)"
-            )) {
-            var14.setLong(1, var1);
-            var14.setInt(2, SlotKey.of(var46));
-            var14.setInt(3, var46);
-            var14.setLong(4, var47);
-            var14.setString(5, var5);
-            var14.setLong(6, var3);
-            var14.setInt(7, var6);
-            var14.setInt(8, var9);
-            var14.executeUpdate();
-          }
-
-          tx.commit();
-          var49 = var46;
-        } catch (Exception var42) {
-          tx.rollback();
-          throw var42;
+  public int addInventory(long cid,long row,String item,int count,int requestedTab) {
+    if(count<=0)throw new IllegalArgumentException("Item count must be positive");
+    int cap=Math.max(1,maxStack(row));
+    try(Connection c=db.open(); WriteTxn tx=new WriteTxn(c)){
+      int tab=itemInventoryTab(c,row);
+      if(requestedTab>=0&&tab!=requestedTab)throw new IllegalArgumentException("Inventory tab mismatch");
+      int remaining=count,firstNew=-1;
+      // Materialize IDs before issuing updates. A cursor over a changing stack-count index is unstable.
+      var stacks=new java.util.ArrayList<long[]>();
+      if(cap>1)try(var q=c.prepareStatement("SELECT id,stack_count FROM character_inventory WHERE character_id=? AND item_row_id=? AND item_id=? AND tab=? AND equipped=0 AND slot_index>=0 AND stack_count<? ORDER BY slot_index")){
+        q.setLong(1,cid);q.setLong(2,row);q.setString(3,item);q.setInt(4,tab);q.setInt(5,cap);try(var r=q.executeQuery()){while(r.next())stacks.add(new long[]{r.getLong(1),r.getInt(2)});}
+      }
+      try(var q=c.prepareStatement("UPDATE character_inventory SET stack_count=stack_count+? WHERE id=? AND character_id=? AND equipped=0")){
+        for(long[] stack:stacks){if(remaining==0)break;int add=Math.min(remaining,cap-(int)stack[1]);q.setInt(1,add);q.setLong(2,stack[0]);q.setLong(3,cid);if(q.executeUpdate()!=1)throw new java.sql.SQLException("Stack changed");remaining-=add;}
+      }
+      try(var q=c.prepareStatement("INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) SELECT ?,?,?,?,0,i.Id,i.row_id,coalesce(i.Grade,'LOW'),coalesce(CAST(i.EquipInfo_MaxDurability AS REAL),100),?,0,? FROM ItemInfo i WHERE i.row_id=? AND i.Id=?")){
+        while(remaining>0){int slot=freeSlot(c,cid,tab);if(slot<0)return -1;int add=Math.min(remaining,cap);
+          q.setLong(1,cid);q.setInt(2,SlotKey.of(slot));q.setInt(3,slot);q.setLong(4,nextSerial(c));q.setInt(5,add);q.setInt(6,tab);q.setLong(7,row);q.setString(8,item);
+          if(q.executeUpdate()!=1)throw new IllegalArgumentException("Missing item definition");if(firstNew<0)firstNew=slot;remaining-=add;
         }
       }
-
-      return var49;
-    } catch (Exception var45) {
-      throw new IllegalStateException("\u653e\u5165\u80cc\u5305\u5931\u8d25", var45);
-    }
+      tx.commit();return firstNew; // preserve historical -1 for a stack-only credit
+    }catch(Exception e){throw new IllegalStateException("Add inventory atomically",e);}
   }
 
   private int freeSlot(Connection var1, long var2, int var4) throws Exception {

@@ -185,9 +185,13 @@ public final class EquipmentDao {
     }
   }
 
+  private record CachedGear(long revision,EquipmentSnapshot snapshot){}
+  private final java.util.LinkedHashMap<Long,CachedGear> snapshots=new java.util.LinkedHashMap<>(32,.75f,true);
   public synchronized EquipmentSnapshot snapshot(long var1) {
     try {
       EquipmentSnapshot var47;
+      var stamp=org.jfzr.feature.SoloGuildProgress.catalog(db)==null?null:org.jfzr.feature.Phase3Gear.revision(db,var1);
+      var cached=snapshots.get(var1);if(stamp!=null&&cached!=null&&cached.revision==stamp.sequence())return cached.snapshot;
       try (Connection var3 = this.db.open()) {
         normalizeIfNeeded(var3, var1);
         // This is a read-only WAL snapshot. No mutation follows setAutoCommit(false).
@@ -274,6 +278,9 @@ public final class EquipmentDao {
         var47 = new EquipmentSnapshot(var1, var40, HexFormat.of().formatHex(var46), var43);
       }
 
+      if(stamp!=null&&stamp.equals(org.jfzr.feature.Phase3Gear.revision(db,var1))){
+        snapshots.put(var1,new CachedGear(stamp.sequence(),var47));if(snapshots.size()>256)snapshots.remove(snapshots.keySet().iterator().next());
+      }
       return var47;
     } catch (Exception var38) {
       throw new IllegalStateException("Read equipment snapshot failed: " + var1, var38);

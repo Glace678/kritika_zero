@@ -31,11 +31,17 @@ public final class Phase3Gear {
     try(var s=c.createStatement()){
       s.execute("CREATE TABLE IF NOT EXISTS p3_status_revision(character_id INTEGER PRIMARY KEY REFERENCES game_character(id) ON DELETE CASCADE,revision INTEGER NOT NULL)");
       // All SQL identifiers are constants; also covers durable updates from other tracks.
-      for(String table:List.of("p3_worn","character_skill","character_quest_permanent_stat","guild_member")) {
+      for(String table:List.of("p3_worn","character_skill","character_quest_permanent_stat","guild_member","character_equipment")) {
         for(String op:List.of("INSERT","UPDATE","DELETE")){
           String ref=op.equals("DELETE")?"OLD":"NEW";
           s.execute("CREATE TRIGGER IF NOT EXISTS p3_rev_"+table+"_"+op+" AFTER "+op+" ON "+table+" BEGIN INSERT INTO p3_status_revision SELECT "+ref+".character_id,1 WHERE EXISTS(SELECT 1 FROM game_character WHERE id="+ref+".character_id) ON CONFLICT(character_id) DO UPDATE SET revision=revision+1; END");
         }
+      }
+      for(String op:List.of("INSERT","UPDATE","DELETE")){
+        String ref=op.equals("DELETE")?"OLD":"NEW";
+        String worn=op.equals("UPDATE")?"OLD.equipped=1 OR NEW.equipped=1":ref+".equipped=1";
+        s.execute("CREATE TRIGGER IF NOT EXISTS p3_rev_inv_"+op+" AFTER "+op+" ON character_inventory WHEN "+worn+" BEGIN INSERT INTO p3_status_revision SELECT "+ref+".character_id,1 WHERE EXISTS(SELECT 1 FROM game_character WHERE id="+ref+".character_id) ON CONFLICT(character_id) DO UPDATE SET revision=revision+1; END");
+        s.execute("CREATE TRIGGER IF NOT EXISTS p3_rev_inst_"+op+" AFTER "+op+" ON equipment_instance_status BEGIN INSERT INTO p3_status_revision SELECT character_id,1 FROM character_inventory WHERE id="+ref+".instance_id AND equipped=1 ON CONFLICT(character_id) DO UPDATE SET revision=revision+1; END");
       }
       s.execute("CREATE TRIGGER IF NOT EXISTS p3_rev_guild_level AFTER UPDATE OF level ON game_guild WHEN OLD.level<>NEW.level BEGIN INSERT INTO p3_status_revision SELECT character_id,1 FROM guild_member WHERE guild_id=NEW.id ON CONFLICT(character_id) DO UPDATE SET revision=revision+1; END");
     }

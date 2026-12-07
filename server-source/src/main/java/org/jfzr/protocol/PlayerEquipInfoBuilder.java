@@ -23,7 +23,8 @@ public final class PlayerEquipInfoBuilder {
   }
   public static java.util.List<org.jfzr.feature.AvatarDyes.Change> dyes(byte[] body){
     var out=new java.util.ArrayList<org.jfzr.feature.AvatarDyes.Change>();var w=new NativeWireCodec.Wire(payload(body),null);
-    w.objects("DyeAvatarInfos","Apple::Protocol::ToServer::ItemTransformSystem::DyeAvatar::DyeAvatarInfo",a->{
+    // Both inner and outer native writers use the same MD5 type-name pointer initialized at 0x023daaf0.
+    w.objects("DyeAvatarInfos","7ce804c3ad055c82c36ff80e34bab0c5",a->{
       int tab=(int)a.u32("EquipTabType"),slot=(int)a.i32("SlotIndex");var channels=new java.util.LinkedHashMap<Integer,Integer>();
       a.list("DyeChannelInfos",52878,b->{int k=(int)b.i32("Key"),v=(int)b.i32("Value");if(channels.size()>=4||channels.put(k,v)!=null)throw new IllegalArgumentException("Duplicate dye channel");});
       if(out.size()>=30)throw new IllegalArgumentException("Excess dye targets");out.add(new org.jfzr.feature.AvatarDyes.Change(tab,slot,java.util.Map.copyOf(channels)));
