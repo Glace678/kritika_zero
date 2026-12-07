@@ -22,7 +22,8 @@ final class NativeNpcModifiers {
 
     private record Source(Path file, Kind kind) {}
     private static final Set<String> KEYS = Set.of("MaxHp", "AttackPower", "Armor",
-        "HitRating", "CriticalRating", "EvadeCriticalRating", "DamageFloatingRange");
+        "HitRating", "CriticalRating", "EvadeCriticalRating", "EvadeRating", "DamageFloatingRange",
+        "Resist_Fire", "Resist_Ice", "Resist_Elec", "Resist_Dark", "Resist_Poison");
     private final Path databaseRoot;
     private final Map<Source, Map<String, Map<String, Double>>> cache = new ConcurrentHashMap<>();
 
@@ -55,7 +56,7 @@ final class NativeNpcModifiers {
                     if (k == null || !KEYS.contains(k.getAttribute("value"))) continue;
                     if (v == null) throw new IllegalArgumentException("Absent numeric combat modifier");
                     double value = Double.parseDouble(v.getAttribute("value"));
-                    if (!Double.isFinite(value) || value < 0) throw new IllegalArgumentException("Invalid combat modifier");
+                    if (!Double.isFinite(value) || (value < 0 && !k.getAttribute("value").startsWith("Resist_"))) throw new IllegalArgumentException("Invalid combat modifier");
                     factors.put(k.getAttribute("value"), value);
                 }
                 if (!factors.isEmpty()) result.putIfAbsent(id.getAttribute("value"), Map.copyOf(factors));

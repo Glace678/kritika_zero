@@ -61,6 +61,21 @@ public final class StageCombatState {
   private final AtomicInteger WAVE_SERIAL_SEQ = new AtomicInteger(Integer.getInteger("jfzr.waveSerialStart", 505800));
   private final Set<Integer> WAVE_SPAWNED = ConcurrentHashMap.newKeySet();
 
+  private final org.jfzr.combat.SkillCast casts=new org.jfzr.combat.SkillCast();
+  private final org.jfzr.combat.EncounterGeometry geometry=new org.jfzr.combat.EncounterGeometry();
+  private final org.jfzr.combat.CombatModifiers modifiers=new org.jfzr.combat.CombatModifiers();
+  private Database combatDb;private Path combatResources;
+  private org.jfzr.combat.ChaosTower tower;
+  public synchronized org.jfzr.combat.ChaosTower tower(){return tower;}
+  public synchronized void tower(org.jfzr.combat.ChaosTower t){tower=t;}
+  public synchronized void claimTowerBuff(byte[] body){if(towerMayAdvance()&&body!=null&&(body.length==0||body.length==3))tower.claim(modifiers,System.nanoTime());}
+  public synchronized boolean towerMayAdvance(){return tower!=null&&sectorCleared&&SECTOR_ALIVE.isEmpty()&&!settleSent;}
+  public synchronized boolean towerWaveDue(){return tower!=null&&tower.hasWave()&&SECTOR_CLASSIFIED.get()>0&&SECTOR_ALIVE.isEmpty()&&!sectorCleared;}
+  public synchronized void observeMotion(Session s,Packet p){geometry.observe(s,p,System.nanoTime());}
+  public synchronized boolean useSkill(Session s,byte[] body){
+    return combatDb!=null&&casts.start(combatDb,combatResources,s,body,System.nanoTime());
+  }
+  public synchronized void statusEffect(String source,Map<String,Double> deltas,long expires){modifiers.put(source,deltas,expires);}
   private NpcCombatStatsResolver formulas;
   private DamageFormulaEngine damageEngine;
   private String boundRun, boundStage;
@@ -82,8 +97,9 @@ public final class StageCombatState {
     roleLevel = Math.max(1,level);
     if (formulas != null && java.util.Objects.equals(boundRun,s.dungeonRunId())
         && java.util.Objects.equals(boundStage,s.currentStage()) && boundDifficulty==s.dungeonDifficulty()) return;
+    combatDb=db;combatResources=resources;casts.reset();modifiers.clear();geometry.reset();
     var data = FormulaTables.load(resources);
-    formulas = new NpcCombatStatsResolver(db,data,stageLevel,difficulty);
+    formulas = new NpcCombatStatsResolver(db,data,tower!=null?tower.level():stageLevel,tower!=null?"NORMAL":difficulty,tower!=null);
     damageEngine = new DamageFormulaEngine(data);
     boundRun=s.dungeonRunId();boundStage=s.currentStage();boundDifficulty=s.dungeonDifficulty();
     opponents.clear();
@@ -94,7 +110,15 @@ public final class StageCombatState {
         || NpcClassifier.kindOf(npc)!=NpcClassifier.Kind.HOSTILE) return;
     var found=formulas.get(npc);
     if(found.isEmpty())return; // Untyped scenery is not a damageable target.
-    var stats=found.get();opponents.put(serial,stats);
+    var stats=found.get();
+    if(stats.actor().stats().getOrDefault("Unhitable",0d)>0)SECTOR_ALIVE.remove(serial);
+    if(tower!=null){
+      var f=tower.rule();var a=stats.actor();var vals=new java.util.HashMap<>(a.stats());
+      vals.computeIfPresent("AttackPower",(k,v)->v*f.attack());vals.put("DamageMinusRate",f.reduction());
+      double hp=stats.maxHp()*f.hp();if(!Double.isFinite(hp)||hp>Long.MAX_VALUE)throw new IllegalArgumentException("Tower HP overflow");
+      stats=new NpcCombatStatsResolver.Stats(Math.max(1,(long)hp),new DamageFormulaEngine.Actor(tower.level(),false,a.rank(),vals));
+    }
+    opponents.put(serial,stats);
     // ServerFrameCatalog explicitly excludes both spawn opcodes. sendRaw calls this on the
     // newly synthesized spawn body for THIS room, before encryption and delivery.
     var b=java.nio.ByteBuffer.wrap(scene).order(java.nio.ByteOrder.LITTLE_ENDIAN);
@@ -142,6 +166,7 @@ public final class StageCombatState {
                 setBossSerial(var15);
               }
 
+              if(var0!=null)geometry.npc(var15,new org.jfzr.combat.EncounterGeometry.Pose(readF32(var3,var13+52),readF32(var3,var13+56),readF32(var3,var13+60),readF32(var3,var13+68)));
               bindSpawn(var0,var15,npcIdOf(var3),var3,var13+16,var13+28,var13+44);
               double[] var8 = null;
               long var17 = readU64(var3, var13 + 28);
@@ -191,6 +216,7 @@ public final class StageCombatState {
               registerAlive(var4, var10);
             }
 
+            if(var0!=null)geometry.base(combatDb,var0,var4,var9);
             bindSpawn(var0,var4,var10,var3,28,20,-1);
             var5 = readU64(var3,20); var7 = readU64(var3,28);
             if (var5 > 0L) {
@@ -364,12 +390,20 @@ public final class StageCombatState {
           var npc=opponents.get(npcSerial);
           if(npc==null || DESTROYED.containsKey(npcSerial) || var0.combatMonsterHp(npcSerial)==0 || var0.combatPlayerHp()==0)continue;
           if(!fromPlayer && npc.actor().stats().getOrDefault("AttackPower",0d)<=0)continue;
-          var stats=var0.actorStatusValues();
+          long now=System.nanoTime();var stats=modifiers.apply(var0.actorStatusValues(),now);
           if(!Double.isFinite(stats.getOrDefault("AttackPower",0d)) || stats.getOrDefault("AttackPower",0d)<=0)continue;
           var player=new DamageFormulaEngine.Actor(roleLevel,true,"PLAYER",stats);
           var rng=ThreadLocalRandom.current();
+          var target=fromPlayer?npc.actor():player;
+          if(!damageEngine.canContact(target.stats().getOrDefault("Unhitable",0d)>0?"UNHITABLE":"",
+                target.stats().getOrDefault("Airborne",0d)>0?"AIR":"STAND","","ALL",""))continue;
+          var skill=fromPlayer?casts.take(now):null;
+          boolean back=fromPlayer&&geometry.behind(npcSerial,now);
+          var attack=new DamageFormulaEngine.Attack(skill==null?1:skill.rate(),back,false,skill==null?"":skill.element(),
+              skill==null?"":skill.physical(),npc.actor().stats().getOrDefault("SuperArmor",0d)>0,
+              npc.actor().stats().getOrDefault("CounterWindow",0d)>0,false);
           double var13=damageEngine.roll(fromPlayer?player:npc.actor(),fromPlayer?npc.actor():player,
-              DamageFormulaEngine.Attack.ORDINARY,rng.nextDouble(),rng.nextDouble()).amount();
+              attack,rng.nextDouble(),rng.nextDouble()).amount();
           double hpBefore=var0.combatPlayerHp();
           double var15 = damageTarget(var0, var10, var11, var13);
           if (!(var15 < 0.0)) {
@@ -775,12 +809,19 @@ public final class StageCombatState {
     int var2 = SECTOR_ALIVE.size();
     int var3 = MONSTER_SERIALS.size();
     String var4 = sectorOf(var0);
-    int var5 = ServerConfig.sectorClearRemain(var4);
+    int var5 = tower!=null?0:ServerConfig.sectorClearRemain(var4);
     int var6 = SECTOR_CLASSIFIED.get();
     log.info(
       "[combat] \u6e05\u56fe\u8fdb\u5ea6[{}]\uff1a\u5b58\u6d3b={} \u2264 \u95e8\u69db={}\uff08\u5df2\u77e5NPC={}\uff09{}",
       new Object[]{var1, var2, var5, var3, var2 <= var5 ? " \u21d2 \u5224\u5b9a\u5df2\u6e05\u5b8c" : ""}
     );
+    if(tower!=null){
+      if(var2!=0||!PENDING_ALIVE.isEmpty()||var6<=0||tower.hasWave()||sectorCleared||settleSent)return false;
+      sectorCleared=true;
+      if(tower.last()){settleSent=true;settlementRequested=true;}
+      if(var0!=null)var0.clearedSectors().add(org.jfzr.combat.ChaosTower.ID+"/Floor"+tower.number());
+      return true;
+    }
     if (isBossSector(var0)) {
       if (!bossDead) {
         log.info(
@@ -849,7 +890,7 @@ public final class StageCombatState {
     settlementRequested = false;
     MONSTER_SERIALS.clear();
     MONSTER_MAX_HP_MAP.clear();
-    opponents.clear(); baseSerials.clear();
+    opponents.clear(); baseSerials.clear();casts.clearWindow();geometry.reset();
     WAVE_LAST_BODIES.clear(); WAVE_LAST_F8EC=null; WAVE_SPAWNED.clear();
     sectorCleared = false;
     log.info(

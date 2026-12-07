@@ -87,6 +87,7 @@ public final class FormulaTables {
         if(factors==null)throw new IllegalArgumentException("Unknown difficulty: "+difficulty);
         return factors.getOrDefault(stat,1d);
     }
+    public double armorBasis(int level){return number(required,key("RequiredArmorList",Integer.toString(level)));}
     public double rating(String kind,double rating,int opposingLevel){
         double threshold=number(required,key("Required"+kind+"List",Integer.toString(opposingLevel)));
         if(threshold<=0)throw new IllegalArgumentException("Invalid threshold");

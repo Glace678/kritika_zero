@@ -213,6 +213,7 @@ public final class GameHandler implements StageHandler {
   }
 
   private void handlePacket(Session var1, Packet var2) {
+    if(!var1.villageEntry()&&org.jfzr.protocol.LootPositionCodec.supports(var2.opcode()))var1.stageRoom().combat().observeMotion(var1,var2);
     VillageReturnSync.notePosition(var1, var2);
     MonsterLootSync.notePosition(var1, var2);
     if (org.jfzr.game.EnhanceSync.handle(this.ctx,var1,var2)) return;
@@ -224,7 +225,7 @@ public final class GameHandler implements StageHandler {
           if (!new GuildHandler(this.ctx).handle(var1, var2.opcode(), var2.body())) {
             if (var2.opcode() == 50784) {
               if (var2.bodyLength() == 0 || var2.bodyLength() == 3) {
-                StageServiceNpcSync.publish(this.ctx, var1);
+                var tower=var1.stageRoom().combat().tower();if(tower==null)StageServiceNpcSync.publish(this.ctx,var1);else tower.publishService(this.ctx,var1);
               }
             } else if (!new SkillActions(this.ctx).onPacket(var1, var2)) {
               if (!this.equipmentActions.onPacket(var1, var2)) {
@@ -295,8 +296,14 @@ public final class GameHandler implements StageHandler {
                     case 15295:
                       this.onStageClear(var1, var2);
                       break;
-                    case 16108:
+                    case 33474: // ToServer::StageSystem::GetChaosTowerRandomBuff; only an earned floor can issue a draw.
+                      var1.stageRoom().combat().claimTowerBuff(var2.body());break;
                     case 43422:
+                      if(var1.stageRoom().combat().useSkill(var1,var2.body()))
+                        this.ctx.sendPacket(var1,new Packet(8730,org.jfzr.protocol.StatusBundleCodec.build(var1.playerSerial(),java.util.Map.of("Mp",var1.combatPlayerMp()))));
+                      break;
+                    case 49002: // Type, Count, DefenderSerial, AttackerSerial: presentation activity only.
+                    case 16108:
                       this.onCombatRecordOnly(var1, var2);
                       break;
                     case 16273:
@@ -768,6 +775,10 @@ public final class GameHandler implements StageHandler {
     StartStagePacket.Result var3 = StartStagePacket.parse(var2.body());
     StageLicenseDao.Stage var4 = DungeonEntry.authorize(this.ctx, var1, var3);
     if (var4 != null) {
+      var combat=var1.stageRoom().combat();
+      if(combat.tower()!=null && org.jfzr.combat.ChaosTower.ID.equals(var4.id()) && !var3.restart())return;
+      org.jfzr.combat.ChaosTower route=org.jfzr.combat.ChaosTower.ID.equals(var4.id())
+          ?org.jfzr.combat.ChaosTower.create(this.ctx.database(),java.nio.file.Path.of(this.ctx.config().effectiveResourceRoot()),var3.difficulty(),java.util.concurrent.ThreadLocalRandom.current()):null;
       this.sendEnter151IfPending(var1);
       boolean var5 = var3.firstEntry();
       boolean var6 = var1.tutorialASent();
@@ -799,7 +810,7 @@ public final class GameHandler implements StageHandler {
         "[dungeon-entry] selected stage={} difficulty={} first={} fromVillage={} gate={} previous={}",
         new Object[]{var4.id(), var3.difficulty(), var5, var7, var3.gateName(), var10}
       );
-      boolean var13 = var9 || var5 || var3.restart() || !var1.currentStage().equals(var1.sectorResetStage());
+      boolean var13 = route!=null || var9 || var5 || var3.restart() || !var1.currentStage().equals(var1.sectorResetStage());
       if (var13) {
         if (!var1.villageEntry()) {
           var1.dungeonRunId(UUID.randomUUID().toString());
@@ -814,8 +825,10 @@ public final class GameHandler implements StageHandler {
         );
       }
 
-      var1.stageRoom().combat().setCurrentSector(var1, this.ctx.stageInfos().startingSector(var1.currentStage()));
-      var1.combatBossSector(this.ctx.stageInfos().bossSector(var1.currentStage(), var1.combatSector()));
+      combat.tower(route);
+      if(route!=null){var1.clearedSectors().clear();var1.clearWaveAckCounts();var1.monsterDeathOpenedDoor(false);var1.pendingSectorName(null);var1.pendingSectorTail(null);var1.pendingLoadEndBody(null);}
+      combat.setCurrentSector(var1,route==null?this.ctx.stageInfos().startingSector(var1.currentStage()):route.source().sector());
+      var1.combatBossSector(route==null?this.ctx.stageInfos().bossSector(var1.currentStage(),var1.combatSector()):route.last());
       if (var1.villageEntry()) {
         for (int var17 : this.ctx.stageInfos().sequence("village.data")) {
           this.sendBusinessReference(var1, var17);
@@ -836,6 +849,9 @@ public final class GameHandler implements StageHandler {
       CharacterDao.Character var3 = this.charOf(var1);
       this.sendIdentityFrame(var1, var3);
       StageBusinessFrames var4 = new StageBusinessFrames(this.ctx);
+      var tower=var1.stageRoom().combat().tower();
+      if(tower!=null){for(Packet npc:tower.spawn(var1,false))this.ctx.sendPacket(var1,npc);
+        this.ctx.sendPacket(var1,var4.loadEnd(var1));this.sendSetEquipment(var1,var3,"tower equipment");return true;}
       boolean var5 = false;
       boolean var6 = false;
       boolean var7 = false;
@@ -1172,12 +1188,12 @@ public final class GameHandler implements StageHandler {
 
       StageBusinessFrames var6 = new StageBusinessFrames(this.ctx);
 
-      for (Packet var8 : var6.fixedNpcs(var1)) {
+      for (Packet var8 : var1.stageRoom().combat().tower()==null?var6.fixedNpcs(var1):java.util.List.<Packet>of()) {
         this.ctx.sendPacket(var1, var8);
         var5++;
       }
 
-      if (!var1.combatBossSector()) {
+      if (var1.stageRoom().combat().tower()==null&&!var1.combatBossSector()) {
         for (Packet var17 : var6.questTail(var1)) {
           this.ctx.sendPacket(var1, var17);
           var5++;
@@ -1344,7 +1360,9 @@ public final class GameHandler implements StageHandler {
   }
 
   private void onStageReward(Session var1, Packet var2) {
-    this.stageSettlement.claim(var1, var2.body());
+    var tower=var1.stageRoom().combat().tower();if(tower!=null)tower.reserveServiceSlot(var1);
+    this.stageSettlement.claim(var1,var2.body());
+    if(tower!=null)tower.publishService(this.ctx,var1);
   }
 
   private void onStageClear(Session var1, Packet var2) {
@@ -1516,6 +1534,7 @@ public final class GameHandler implements StageHandler {
   }
 
   private void onRequestAdditionalNpcPop(Session var1, Packet var2) {
+    if(!var1.villageEntry()&&var1.stageRoom().combat().tower()!=null)return; // queued tower waves are driven by authoritative clears
     byte[] var3 = var2.body();
     int var4 = var3 != null && var3.length >= 4 ? CombatHandler.readU32Static(var3, 0) : -1;
     int var5 = var3 != null && var3.length >= 8 ? CombatHandler.readU32Static(var3, 4) : -1;
@@ -1692,6 +1711,17 @@ public final class GameHandler implements StageHandler {
       String var4 = var1.combatSector();
       String var5 = firstWString(var2.body());
       if (var3 != null && var4 != null) {
+        var room=var1.stageRoom().combat();var tower=room.tower();
+        if(tower!=null){
+          if(!room.towerMayAdvance()||!tower.advance(var5))return;
+          room.resetSectorClear();room.setCurrentSector(var1,tower.source().sector());room.resetWaveSerials();var1.clearWaveAckCounts();
+          var1.combatBossSector(tower.last());var1.monsterDeathOpenedDoor(false);var1.changeSectorLoadEndSent(false);
+          float[] pos=tower.center();var1.scenePosition(pos);var1.gate().open("Tower floor transition");
+          this.ctx.sendPacket(var1,tower.geometry(var1));
+          this.ctx.sendPacket(var1,new StageBusinessFrames(this.ctx).clock());
+          var1.pendingSectorName(tower.source().sector());var1.pendingSectorTail(new int[]{1,0,1,0,1,-1});
+          var1.pendingLoadEndBody(CombatHandler.buildChangeSectorLoadEnd(var1.playerSerial(),pos[0],pos[1],pos[2],0,0,1));return;
+        }
         StageInfoDao.Destination var6 = this.ctx.stageInfos().destination(var3, var4, var5);
         if (var6 != null && var3.equals(var6.stageId())) {
           StageSegmentSynthesizer.TransferPlan var7;
@@ -1754,6 +1784,12 @@ public final class GameHandler implements StageHandler {
 
   private void sendStageData(Session var1, StartStagePacket.Result var2) {
     StageBusinessFrames var3 = new StageBusinessFrames(this.ctx);
+    var tower=var1.stageRoom().combat().tower();
+    if(tower!=null){
+      var ch=this.charOf(var1);var1.stageRoom().combat().bindCombat(this.ctx.database(),java.nio.file.Path.of(this.ctx.config().effectiveResourceRoot()),
+          var1,tower.level(),ch.level(),this.ctx.stageLicenses().difficulty(var1.dungeonDifficulty()));
+      this.ctx.sendPacket(var1,tower.start(var1,var2));this.ctx.sendPacket(var1,tower.geometry(var1));this.ctx.sendPacket(var1,var3.miscs(var1));this.ctx.sendPacket(var1,var3.clock());return;
+    }
     StageInfoDao.Segment var4 = this.ctx.stageInfos().frameSegment(var1.currentStage(), "data");
     if (var4 != null) {
       for (int var8 = var4.lo(); var8 <= var4.hi(); var8++) {
@@ -1940,12 +1976,16 @@ public final class GameHandler implements StageHandler {
       this.sendWarpGateOpen(var1, "0xE776 HP\u5f52\u96f6");
     }
 
+    if(var1.stageRoom().combat().towerWaveDue()){
+      for(Packet mob:var1.stageRoom().combat().tower().spawn(var1,true))this.ctx.sendPacket(var1,mob);
+    }
     if (var1.stageRoom().combat().takeSettlementRequested()) {
       this.sendStageClearSettlement(var1);
     }
   }
 
   private void sendStageClearSettlement(Session var1) {
+    var tower=var1.stageRoom().combat().tower();if(tower!=null)tower.prepareSettlement(this.ctx,var1);
     this.questSync.stageEvent(var1, true);
     this.stageSettlement.open(var1);
   }
@@ -1992,6 +2032,7 @@ public final class GameHandler implements StageHandler {
   }
 
   private float[] stageStartPosition(CharacterDao.Character var1, Session var2) {
+    if(var2!=null&&!var2.villageEntry()&&var2.stageRoom().combat().tower()!=null)return var2.stageRoom().combat().tower().center();
     try {
       if (var1 != null && var2 != null) {
         float[] var3 = VillageReturnSync.destination(var2, var1.id());
@@ -2146,7 +2187,8 @@ public final class GameHandler implements StageHandler {
   private int sendSynthesizedSpawns(Session var1) {
     int var2 = 0;
 
-    for (Packet var4 : new StageBusinessFrames(this.ctx).baseNpcs(var1)) {
+    var route=var1.stageRoom().combat().tower();
+    for (Packet var4 : route!=null?route.spawn(var1,false):new StageBusinessFrames(this.ctx).baseNpcs(var1)) {
       this.ctx.sendPacket(var1, var4);
       var2++;
     }
