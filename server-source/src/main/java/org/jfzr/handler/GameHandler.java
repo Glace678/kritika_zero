@@ -217,6 +217,7 @@ public final class GameHandler implements StageHandler {
     MonsterLootSync.notePosition(var1, var2);
     if (org.jfzr.game.EnhanceSync.handle(this.ctx,var1,var2)) return;
     if (org.jfzr.game.TownShopSync.handle(this.ctx,var1,var2)) return;
+    if (org.jfzr.economy.EconomyPacketRouter.tryHandle(this.ctx, var1, var2)) return;
     if (!SessionSelectionSync.onPacket(this.ctx, var1, var2)) {
       if (!MailInboxSync.onPacket(this.ctx, var1, var2)) {
         if (!TownTravelSync.onPacket(this.ctx, var1, var2)) {

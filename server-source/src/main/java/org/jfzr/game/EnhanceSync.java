@@ -21,8 +21,7 @@ public final class EnhanceSync {
     try {
       var a=new EnhanceService(ctx.database(),ThreadLocalRandom.current()).apply(s.characterId(),tab,slot,stone,material);
       var inv=new FeatureDb(ctx.database()).inventory(s.characterId());
-      var equip=inv.stream().filter(row->row.id()==a.item()).findFirst().orElseThrow();
-      ctx.sendPacket(s,new Packet(60812,BackpackSender.buildDefinition(equip,equip.count())));
+      publishTarget(ctx,s,a,inv);
       var mat=inv.stream().filter(row->row.tab()==a.materialTab()&&row.slot()==a.materialSlot()&&!row.equipped()).findFirst().orElse(null);
       ctx.sendPacket(s,new Packet(60812,mat==null?BackpackSender.buildEmpty(a.materialTab(),a.materialSlot()):BackpackSender.buildDefinition(mat,mat.count())));
       GoldSender.send(ctx,s,a.gold());
@@ -33,6 +32,22 @@ public final class EnhanceSync {
     }catch(IllegalArgumentException ex){ctx.sendPacket(s,new Packet(3695,RoleListBuilder.wstr("强化条件不满足，请检查装备、金币和强化石。")));}
     catch(SQLException e){throw new IllegalStateException("Local enhancement transaction failed",e);}
     return true;
+  }
+  // Only the caller owning the authenticated session can publish this committed mutation.
+  public static void publishTarget(GameContext ctx,Session s,EnhanceService.Attempt a,java.util.List<FeatureDb.InvRow> bag){
+    if(a.wornSlot()==null){
+      var row=bag.stream().filter(i->i.id()==a.item()&&!i.equipped()).findFirst().orElseThrow();
+      ctx.sendPacket(s,new Packet(60812,BackpackSender.buildDefinition(row,row.count())));
+      return;
+    }
+    var snap=ctx.equipment().snapshot(s.characterId());var entry=snap.item(a.wornSlot());
+    if(entry==null||entry.inventoryId()!=a.item())throw new IllegalStateException("Equipped item changed before publication");
+    var role=ctx.characters().findById(s.characterId());
+    if(role==null)throw new IllegalStateException("Unknown equipment owner");
+    s.equipmentSnapshot(snap);
+    // The ordinary SetEquipmentSlots publication also recalculates player status and town combat power.
+    ctx.sendPacket(s,EquipmentSync.delta(snap,role.name(),s.playerSerial(),a.wornSlot(),true));
+    s.equipmentPublishedRevision(snap.revision());
   }
   private EnhanceSync(){}
 }

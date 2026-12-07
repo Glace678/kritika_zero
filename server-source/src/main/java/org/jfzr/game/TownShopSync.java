@@ -44,10 +44,19 @@ public final class TownShopSync {
           try(var q=c.prepareStatement("SELECT v.id,v.stack_count,i.SellPrice,i.PriceCategory,i.Grade,CAST(i.ItemLevel AS INTEGER),i.CanSellTotheShop FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0")){
             q.setLong(1,id);q.setInt(2,a);q.setInt(3,b);try(var r=q.executeQuery()){
               if(!r.next()||r.getInt(2)<n||Set.of("false","no","0").contains(String.valueOf(r.getString(7)).toLowerCase(Locale.ROOT)))throw new IllegalArgumentException("Item cannot be sold");
-              long price=r.getLong(3);if(price<0){if(!ctx.database().solo().enabled())throw new IllegalArgumentException("No supported canonical selling price");
+              long price=r.getLong(3);if(r.wasNull()||price<0){if(!ctx.database().solo().enabled())throw new IllegalArgumentException("No supported canonical selling price");
                 price=org.jfzr.balance.SoloEconomy.sell(r.getInt(6),r.getString(5),r.getString(4));}
               if(price<=0)throw new IllegalArgumentException("Unsellable item");
               long instance=r.getLong(1);int count=r.getInt(2);wallet=Math.addExact(wallet,Math.multiplyExact(price,n));if(wallet>Integer.MAX_VALUE)throw new IllegalArgumentException("Native gold bound");
+              org.jfzr.economy.BuyBackService.remember(c,id,vendor,instance,n,price);
+              if(count==n){
+                try(var clean=c.prepareStatement("DELETE FROM equipment_instance_status WHERE instance_id=?")){
+                  clean.setLong(1,instance);clean.executeUpdate();
+                }
+                try(var clean=c.prepareStatement("DELETE FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?")){
+                  clean.setLong(1,instance);clean.setLong(2,id);clean.executeUpdate();
+                }
+              }
               try(var w=c.prepareStatement(count==n?"DELETE FROM character_inventory WHERE id=? AND character_id=? AND equipped=0":"UPDATE character_inventory SET stack_count=stack_count-"+n+" WHERE id=? AND character_id=? AND equipped=0")){
                 w.setLong(1,instance);w.setLong(2,id);if(w.executeUpdate()!=1)throw new IllegalStateException("Inventory changed");
               }
