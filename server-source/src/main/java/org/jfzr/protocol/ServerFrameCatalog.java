@@ -23,6 +23,16 @@ import org.jfzr.session.Session;
 
 public final class ServerFrameCatalog {
   private static final Map<Integer, ServerFrameCatalog.Definition> DEFINITIONS = definitions();
+  // These 56 updates have no authoritative state or operation at the old schedule positions.
+  // Dedicated gameplay senders remain authoritative (scene changes, real licenses, shop results).
+  private static final java.util.Set<Integer> TRACK4_OMIT = java.util.Set.of(
+    0x9C12, 0xC911, 0x73D2, 0x4512, 0xF2B4, 0x8ABB, 0xC5C0, 0xFC66,
+    0x19DF, 0xE230, 0xC101, 0xDAAF, 0x0413, 0x9A1F, 0x0069, 0xBB7E,
+    0xE8E5, 0xD042, 0x63E2, 0xDB4F, 0x4601, 0xA803, 0x08C0, 0xDDB5,
+    0x94C9, 0x822A, 0x7493, 0xAE64, 0xC2CC, 0x9F7A, 0xBEE7, 0xA425,
+    0x4E38, 0x8D7C, 0x2BB2, 0x846B, 0x9035, 0xF20A, 0x07F6, 0x3FD1,
+    0x5D87, 0x54EF, 0x0C10, 0x9A08, 0x907E, 0x176E, 0x2B67, 0x305A,
+    0xD966, 0xF93B, 0xBFD3, 0xD479, 0x05C5, 0xC6F4, 0x9ED3, 0x8416);
   private final GameContext context;
   private final ReadView view;
   private record ReadView(Session owner, CharacterDao.Character character, RoleBusinessFrames.Snapshot role) {}
@@ -63,8 +73,24 @@ public final class ServerFrameCatalog {
 
   private Packet packet(Session var1, int var2, int var3) {
     if (view != null && view.owner != var1) throw new IllegalArgumentException("Snapshot belongs to a different session");
+    if (TRACK4_OMIT.contains(var2)) return null;
+    if (var2==0x906E) return var1.account()==null || var1.account().isBlank() ? null :
+      NativeScalarCodec.encode(var2,Map.of("AccountId",var1.account()));
+    if (var2==0xF512) return new Packet(var2,NativeStructuredCodec.encode(var2,Map.of("Reset",0L,"Infos",List.of())));
+    if (var2==0xDB71) return new Packet(var2,NativeStructuredCodec.encode(var2,Map.of("Channels",List.of())));
     CharacterDao.Character var4 = view != null ? view.character : (var1.characterId() <= 0 ? null : context.characters().findById(var1.characterId()));
     String var5 = var4 == null ? "" : var4.name();
+    if (var2==0x15BC) return var4==null ? null :
+      NativeScalarCodec.encode(var2,Map.of("Result",0L,"PlayerId",var5,"BlockExpiration",0L));
+    if (var2==0x140C) {
+      if(var4==null)return null;
+      Number value=view!=null && view.role!=null ? (Number)view.role.dynamicInfo().get("VillageDps") : null;
+      if(value==null){
+        var gear=context.equipment().snapshot(var4.id());String cls=context.classCodeOf(var4.classId());
+        value=new StageCombatPowerCalculator(context.database()).calculate(cls,var4.level(),context.playerStatuses().calculate(cls,var4.level(),gear).values());
+      }
+      return NativeScalarCodec.encode(var2,Map.of("Value",value.longValue()));
+    }
     if (var2 == 61336) {
       return NativeScalarCodec.encode(
         var2, Map.of("SecondPasswordState", new SessionValuesDao(this.context.database()).secondPasswordState(this.account(var1)))

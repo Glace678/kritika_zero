@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -13,7 +14,7 @@ import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public final class Database {
+public final class Database implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(Database.class);
   private final String jdbcUrl;
   private final Path file;
@@ -48,15 +49,122 @@ public final class Database {
     }
   }
 
+  // Reuse only closed, read-only leases within one Netty event-loop turn. Threads outside
+  // a loop (tools, migrations, golden probes) retain the original independent-handle semantics.
+  // A write, unknown JDBC escape, or exception permanently retires that physical handle.
+  private final java.util.Map<io.netty.util.concurrent.EventExecutor, ReadTurn> turns = new java.util.IdentityHashMap<>();
+  private final java.util.Set<Connection> checkedOut = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+  private boolean closed;
+  private final java.util.Properties connectOptions = options();
+  private static java.util.Properties options() {
+    java.util.Properties p = new java.util.Properties();
+    p.setProperty("foreign_keys","true"); p.setProperty("busy_timeout","5000");
+    p.setProperty("synchronous","NORMAL"); p.setProperty("temp_store","MEMORY");
+    p.setProperty("cache_size","-4096"); p.setProperty("mmap_size","16777216");
+    return p;
+  }
+  private static final class ReadTurn { Connection idle; boolean ended; }
   public Connection open() throws SQLException {
-    java.util.Properties options = new java.util.Properties();
-    options.setProperty("foreign_keys", "true");
-    options.setProperty("busy_timeout", "5000");
-    options.setProperty("synchronous", "NORMAL");
-    options.setProperty("temp_store", "MEMORY");
-    options.setProperty("cache_size", "-4096");
-    options.setProperty("mmap_size", "16777216");
-    return DriverManager.getConnection(this.jdbcUrl, options);
+    io.netty.util.concurrent.EventExecutor executor = io.netty.util.internal.ThreadExecutorMap.currentExecutor();
+    ReadTurn turn=null; Connection physical=null;
+    synchronized (this) {
+      if (closed) throw new SQLException("Database is closed");
+      if (executor != null && executor.inEventLoop() && !executor.isShuttingDown()) {
+        turn=turns.get(executor);
+        if (turn == null) {
+          ReadTurn installed=new ReadTurn(); turns.put(executor,installed);
+          try { executor.execute(() -> finishTurn(executor, installed)); turn=installed; }
+          catch (RuntimeException stopped) { turns.remove(executor,installed); }
+        }
+        if (turn!=null) {physical=turn.idle;turn.idle=null;}
+      }
+    }
+    if (physical == null) physical=DriverManager.getConnection(jdbcUrl, connectOptions);
+    synchronized (this) {
+      if (closed) {physical.close(); throw new SQLException("Database is closed");}
+      checkedOut.add(physical);
+    }
+    return new Lease(this,turn,physical).connection;
+  }
+  private synchronized void finishTurn(io.netty.util.concurrent.EventExecutor executor, ReadTurn turn) {
+    turns.remove(executor,turn); turn.ended=true;
+    if (turn.idle!=null) {closePhysical(turn.idle);turn.idle=null;}
+  }
+  private synchronized void release(ReadTurn turn,Connection c,boolean reusable) throws SQLException {
+    checkedOut.remove(c);
+    if (turn!=null && reusable && !closed && !turn.ended && turn.idle==null && !c.isClosed()) {turn.idle=c;return;}
+    c.close();
+  }
+  private static void closePhysical(Connection c) {try {c.close();} catch(SQLException e){log.warn("Could not close SQLite connection",e);} }
+  /** Close idle and outstanding connections, including off-loop owners. */
+  public synchronized void close() {
+    if (closed) return; closed=true;
+    for (ReadTurn t:turns.values()) {t.ended=true; if(t.idle!=null){closePhysical(t.idle);t.idle=null;}}
+    turns.clear();for (Connection c:checkedOut) closePhysical(c);checkedOut.clear();
+  }
+  private static final class Lease implements java.lang.reflect.InvocationHandler {
+    final Database owner; final ReadTurn turn; final Connection physical,connection;
+    final java.util.Set<Statement> children=java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    boolean done, reusable=true;
+    Lease(Database owner,ReadTurn turn,Connection physical){
+      this.owner=owner;this.turn=turn;this.physical=physical;
+      this.connection=proxy(Connection.class,this);
+    }
+    private static <T>T proxy(Class<T> type,java.lang.reflect.InvocationHandler h){
+      return type.cast(java.lang.reflect.Proxy.newProxyInstance(Lease.class.getClassLoader(),new Class<?>[]{type},h));
+    }
+    private Object call(Object target,java.lang.reflect.Method method,Object[] args) throws Throwable {
+      try{return method.invoke(target,args);}
+      catch(java.lang.reflect.InvocationTargetException x){reusable=false;throw x.getCause();}
+    }
+    private static boolean readOnly(String sql){
+      String s=sql.stripLeading();
+      return s.length()>6 && s.regionMatches(true,0,"SELECT",0,6) && Character.isWhitespace(s.charAt(6))
+        && s.indexOf(';')<0;
+    }
+    private void live() throws SQLException {if(done || physical.isClosed())throw new SQLException("SQLite lease is closed");}
+    private static Object identity(Object handle,String name,Object[] args) {
+      return switch(name){case "equals" -> handle==args[0];case "hashCode" -> System.identityHashCode(handle);default -> "SQLite request lease";};
+    }
+    public Object invoke(Object handle,java.lang.reflect.Method method,Object[] args)throws Throwable {
+      String n=method.getName();
+      if(method.getDeclaringClass()==Object.class)return identity(handle,n,args);
+      if(n.equals("isClosed"))return done || physical.isClosed();
+      if(n.equals("close")){
+        if(!done){done=true;try {
+          for(Statement s:children){try{s.close();}catch(SQLException e){reusable=false;}}
+        }finally{children.clear();owner.release(turn,physical,reusable);}}
+        return null;
+      }
+      live();
+      if(n.equals("prepareStatement")||n.equals("createStatement")){
+        if(n.equals("prepareStatement")&&!readOnly((String)args[0]))reusable=false;
+        Statement s=(Statement)call(physical,method,args);children.add(s);
+        return statement(s,s instanceof java.sql.PreparedStatement);
+      }
+      if(!n.equals("getAutoCommit")&&!n.equals("isValid")&&!n.equals("isReadOnly"))reusable=false;
+      return call(physical,method,args);
+    }
+    private Statement statement(Statement s,boolean prepared){
+      java.lang.reflect.InvocationHandler h=(p,m,a)->{
+        String n=m.getName();
+        if(m.getDeclaringClass()==Object.class)return identity(p,n,a);
+        if(n.equals("close")){if(!done){try{s.close();}catch(SQLException ex){reusable=false;throw ex;}finally{children.remove(s);}}return null;}
+        if(n.equals("isClosed"))return done || s.isClosed();
+        live();
+        if(n.equals("getConnection"))return connection;
+        if(n.equals("unwrap")||n.equals("setQueryTimeout")||n.startsWith("addBatch")||n.startsWith("executeBatch")||n.startsWith("executeLargeBatch"))reusable=false;
+        if(n.startsWith("execute")&&a!=null&&a.length>0&&a[0] instanceof String sql&&!readOnly(sql))reusable=false;
+        Object result=call(s,m,a);
+        if(result instanceof ResultSet rs)return proxy(ResultSet.class,(rh,rm,ra)->{
+          String rn=rm.getName();if(rm.getDeclaringClass()==Object.class)return identity(rh,rn,ra);
+          if(rn.equals("isClosed"))return done||rs.isClosed();
+          if(rn.equals("close")&&done)return null;
+          live();if(rn.equals("getStatement"))return p;if(rn.equals("unwrap"))reusable=false;
+          return call(rs,rm,ra);
+        });return result;
+      };return prepared?proxy(java.sql.PreparedStatement.class,h):proxy(Statement.class,h);
+    }
   }
 
   public Path file() {
@@ -84,11 +192,25 @@ public final class Database {
           var3.execute(var5);
         }
 
+        // Fresh/minimal probe databases may not have imported SDB tables yet.
+        ensureCatalogIndex(var14,"ClassInfo",java.util.Set.of("ClassType"),
+          "CREATE INDEX IF NOT EXISTS idx_track4_class_type_numeric ON ClassInfo(CAST(ClassType AS INTEGER))");
+        ensureCatalogIndex(var14,"Sector",java.util.Set.of("_parent_table","_parent_row_id","Id"),
+          "CREATE INDEX IF NOT EXISTS idx_track4_sector_parent_id ON Sector(_parent_table,_parent_row_id,Id)");
         log.info("schema \u5df2\u5e94\u7528");
       }
     } catch (SQLException var11) {
       throw new IllegalStateException("\u5e94\u7528 schema \u5931\u8d25", var11);
     }
+  }
+
+  private static void ensureCatalogIndex(Connection c,String fixedTable,java.util.Set<String> needed,String sql) throws SQLException {
+    var found=new java.util.HashSet<String>();
+    // Only fixed, internal table/index definitions reach this method.
+    try(Statement s=c.createStatement();ResultSet r=s.executeQuery("PRAGMA table_info("+fixedTable+")")){
+      while(r.next())found.add(r.getString("name"));
+    }
+    if(found.containsAll(needed))try(Statement q=c.createStatement()){q.execute(sql);}
   }
 
   static List<String> splitStatements(String var0) {

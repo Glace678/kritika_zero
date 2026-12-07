@@ -325,31 +325,23 @@ public final class StageInfoDao {
     }
   }
 
-  public boolean bossNpc(String var1) {
-    if (var1 == null) {
-      return false;
-    } else {
-      try {
-        boolean var5;
-        try (
-          Connection var2 = this.db.open();
-          PreparedStatement var3 = var2.prepareStatement(
-            "SELECT 1 FROM Npc WHERE Id=? AND upper(Rank)='BOSS' UNION ALL SELECT 1 FROM NamedNpc WHERE Id=? AND upper(Rank)='BOSS' LIMIT 1"
-          );
-        ) {
-          var3.setString(1, var1);
-          var3.setString(2, var1);
-
-          try (ResultSet var4 = var3.executeQuery()) {
-            var5 = var4.next();
-          }
-        }
-
-        return var5;
-      } catch (Exception var13) {
-        throw new IllegalStateException("Read NPC rank failed", var13);
+  // SDB data is imported offline. Per-DAO immutable publication, not a cache of mutable
+  // room/character state. Each Database instance gets its own view; failures are not cached.
+  private volatile java.util.Set<String> bossIds;
+  public boolean bossNpc(String id) {
+    if(id==null)return false;
+    var ids=bossIds;
+    if(ids==null)synchronized(this){
+      if((ids=bossIds)==null){
+        var loaded=new java.util.HashSet<String>();
+        try(Connection c=db.open();PreparedStatement p=c.prepareStatement(
+          "SELECT Id FROM Npc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL UNION ALL SELECT Id FROM NamedNpc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL");ResultSet r=p.executeQuery()){
+          while(r.next())loaded.add(r.getString(1));
+        }catch(SQLException e){throw new IllegalStateException("Read NPC ranks failed",e);}
+        bossIds=ids=java.util.Set.copyOf(loaded);
       }
     }
+    return ids.contains(id);
   }
 
   public boolean bossNpc(String var1, String var2, String var3) {

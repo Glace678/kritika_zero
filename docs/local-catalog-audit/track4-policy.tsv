@@ -1,0 +1,62 @@
+opcode	native_class	policy	reason
+0x9C12	Apple::Protocol::FromServer::SessionSystem::SyncPurchaseCountInfo	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0xC911	Apple::Protocol::FromServer::PlantSystem::SyncAccountInfo	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0x73D2	Apple::Protocol::FromServer::StageSystem::SyncChaosTower	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0x4512	Apple::Protocol::FromServer::SessionSystem::SyncCurrencyInfo	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0x906E	Apple::Protocol::BeginPartialListPlayers	authoritative	begin account list; genuine authenticated session AccountId only
+0xF2B4	Apple::Protocol::FromServer::SessionSystem::OnUpdateNewbie	suppress-schedule	unsolicited event or update; do not synthesize positions, messages, eligibility or online-session notifications
+0x8ABB	Apple::Protocol::FromServer::SessionSystem::ResetLimitedNpcShopItem	suppress-schedule	a reset command has effects even with no elements; no authoritative reset event for this scheduling slot
+0xC5C0	Apple::Protocol::FromServer::SessionSystem::SetResetDailyTime	suppress-schedule	a reset command has effects even with no elements; no authoritative reset event for this scheduling slot
+0xFC66	Apple::Protocol::FromServer::CashShopSystem::AlertPeriodPackageRewardable	suppress-schedule	unsolicited event or update; do not synthesize positions, messages, eligibility or online-session notifications
+0x19DF	Apple::Protocol::FromServer::EventSystem::DailyTimerReset	suppress-schedule	a reset command has effects even with no elements; no authoritative reset event for this scheduling slot
+0xE230	Apple::Protocol::FromServer::PartyMiniGameSystem::Reset	suppress-schedule	a reset command has effects even with no elements; no authoritative reset event for this scheduling slot
+0xC101	Apple::Protocol::FromServer::SessionSystem::UsageChange	suppress-schedule	unsolicited event or update; do not synthesize positions, messages, eligibility or online-session notifications
+0xDAAF	Apple::Protocol::FromServer::StageSystem::SyncArenaInfo	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0x0413	Apple::Protocol::FromServer::FriendSystem::ResetPresentSend	suppress-schedule	a reset command has effects even with no elements; no authoritative reset event for this scheduling slot
+0x9A1F	Apple::Protocol::FromServer::StageSystem::ResetStageLimits	suppress-schedule	a reset command has effects even with no elements; no authoritative reset event for this scheduling slot
+0x0069	Apple::Protocol::FromServer::DailyTodoSystem::UpdateDailyTodoAchievement	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0xBB7E	Apple::Protocol::FromServer::DailyTodoSystem::ResetDailyTodoList	suppress-schedule	a reset command has effects even with no elements; no authoritative reset event for this scheduling slot
+0xE8E5	Apple::Protocol::FromServer::ActorSystem::ResetDailyItemUseCount	suppress-schedule	a reset command has effects even with no elements; no authoritative reset event for this scheduling slot
+0xD042	Apple::Protocol::FromServer::ActorSystem::ResetDpsStageInfos	suppress-schedule	a reset command has effects even with no elements; no authoritative reset event for this scheduling slot
+0x63E2	Apple::Protocol::FromServer::ActorSystem::ResetTransformNpc	suppress-schedule	a reset command has effects even with no elements; no authoritative reset event for this scheduling slot
+0xF512	Apple::Protocol::FromServer::PlantSystem::SyncPlantInfos	authoritative	local incremental plant snapshot: Reset=false, Infos={} (never clear client state)
+0xDB4F	Apple::Protocol::FromServer::QuestSystem::UpdateSuddenQuestState	suppress-schedule	unsolicited event or update; do not synthesize positions, messages, eligibility or online-session notifications
+0x4601	Apple::Protocol::PartialLimitedNpcShopItemsInfo	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0xA803	Apple::Protocol::PartialSummonNpcCollectInfos	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0x08C0	Apple::Protocol::PartialListMentoringInfo	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0x15BC	Apple::Protocol::FromServer::SessionSystem::SelectPlayer	authoritative	success only for selected role, owned by authenticated user; no block expiration
+0xDDB5	Apple::Protocol::FromServer::SessionSystem::SetDailyGoldTradeUsageAmountInfo	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0x94C9	Apple::Protocol::FromServer::EventSystem::SetRegistDateTimes	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0x822A	Apple::Protocol::FromServer::CollectionSystem::SyncSoulAccountInfo	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0x7493	Apple::Protocol::FromServer::InventorySystem::ItemLockCountChange	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0xAE64	Apple::Protocol::FromServer::QuestSystem::RequestCompletedPvpMissions	suppress-schedule	request-specific reply without originating operation or verified result; do not report success or clear an existing list
+0xC2CC	Apple::Protocol::FromServer::GuildExpeditionSystem::GuildExpeditionClearInfoResult	suppress-schedule	request-specific reply without originating operation or verified result; do not report success or clear an existing list
+0xDB71	Apple::Protocol::FromServer::AutoBattleSystem::GetAutoBattleChannels	authoritative	local routing advertises no auto-battle channels, Channels=[]
+0x9F7A	Apple::Protocol::FromServer::CashShopSystem::RequestPeriodPackageInfoListResult	suppress-schedule	request-specific reply without originating operation or verified result; do not report success or clear an existing list
+0xBEE7	Apple::Protocol::FromServer::GuildSystem::GetSiegeOwners	suppress-schedule	request-specific reply without originating operation or verified result; do not report success or clear an existing list
+0xA425	Apple::Protocol::FromServer::StageSystem::JoinVillage	suppress-schedule	scene/license state belongs to the validated transition and its dedicated sender; no anonymous scheduled event
+0x4E38	Apple::Protocol::FromServer::StageSystem::PopStageOpen	suppress-schedule	unsolicited event or update; do not synthesize positions, messages, eligibility or online-session notifications
+0x8D7C	Apple::Protocol::FromServer::SubMissionSystem::SetRandomSubMissionList	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0x2BB2	Apple::Protocol::FromServer::PvpSystem::UpdatePvpTournamentCancel	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0x846B	Apple::Protocol::FromServer::EventSystem::CheckKeepConnectionTime	suppress-schedule	unsolicited event or update; do not synthesize positions, messages, eligibility or online-session notifications
+0x9035	Apple::Protocol::FromServer::GuildSystem::RequestApplicationInfo	suppress-schedule	request-specific reply without originating operation or verified result; do not report success or clear an existing list
+0xF20A	Apple::Protocol::FromServer::StageSystem::SetStageLimit	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0x07F6	Apple::Protocol::FromServer::FriendSystem::RequestFriendInfos	suppress-schedule	request-specific reply without originating operation or verified result; do not report success or clear an existing list
+0x3FD1	Apple::Protocol::FromServer::CashShopSystem::DiscountCouponList	suppress-schedule	request-specific reply without originating operation or verified result; do not report success or clear an existing list
+0x5D87	Apple::Protocol::FromServer::FriendSystem::RequestBlockingList	suppress-schedule	request-specific reply without originating operation or verified result; do not report success or clear an existing list
+0x54EF	Apple::Protocol::FromServer::FriendSystem::RequestFriendApplyInfos	suppress-schedule	request-specific reply without originating operation or verified result; do not report success or clear an existing list
+0x0C10	Apple::Protocol::FromServer::EventSystem::OnSchoolAttendanceV2EventInfo	suppress-schedule	unsolicited event or update; do not synthesize positions, messages, eligibility or online-session notifications
+0x9A08	Apple::Protocol::FromServer::StageSystem::ChangeSector	suppress-schedule	scene/license state belongs to the validated transition and its dedicated sender; no anonymous scheduled event
+0x140C	Apple::Protocol::Both::StatusSystem::ChangeVillageDps	authoritative	current selected character computed VillageDps only, never fictitious 0
+0x907E	Apple::Protocol::FromServer::StageSystem::LicenseSet	suppress-schedule	scene/license state belongs to the validated transition and its dedicated sender; no anonymous scheduled event
+0x176E	Apple::Protocol::FromServer::ShopSystem::RepairResult	suppress-schedule	request-specific reply without originating operation or verified result; do not report success or clear an existing list
+0x2B67	Apple::Protocol::FromServer::StageSystem::ReturnVillage	suppress-schedule	scene/license state belongs to the validated transition and its dedicated sender; no anonymous scheduled event
+0x305A	Apple::Protocol::FromServer::StageSystem::VillageLoadEnd	suppress-schedule	scene/license state belongs to the validated transition and its dedicated sender; no anonymous scheduled event
+0xD966	Apple::Protocol::FromServer::StageSystem::IntrusionProbability	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0xF93B	Apple::Protocol::FromServer::GuildSystem::RequestAcceptJoin	suppress-schedule	request-specific reply without originating operation or verified result; do not report success or clear an existing list
+0xBFD3	Apple::Protocol::FromServer::Message	suppress-schedule	unsolicited event or update; do not synthesize positions, messages, eligibility or online-session notifications
+0xD479	Apple::Protocol::FromServer::RankSystem::GetWorldBossInfo	suppress-schedule	request-specific reply without originating operation or verified result; do not report success or clear an existing list
+0x05C5	Apple::Protocol::FromServer::PartySystem::MemberSyncPosition	suppress-schedule	unsolicited event or update; do not synthesize positions, messages, eligibility or online-session notifications
+0xC6F4	Apple::Protocol::FromServer::GuildExpeditionSystem::GuildExpeditionTopRankList	suppress-schedule	no authoritative state provider for this scheduled snapshot; an absent value is not a real zero
+0x9ED3	Apple::Protocol::FromServer::RankSystem::GetWorldBossReward	suppress-schedule	request-specific reply without originating operation or verified result; do not report success or clear an existing list
+0x8416	Apple::Protocol::FromServer::GuildSystem::GetSiegeBidList	suppress-schedule	request-specific reply without originating operation or verified result; do not report success or clear an existing list

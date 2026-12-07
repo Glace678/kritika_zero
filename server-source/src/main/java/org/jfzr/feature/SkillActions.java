@@ -31,6 +31,7 @@ public final class SkillActions {
   }
 
   public boolean onPacket(Session var1, Packet var2) {
+    if (SkillResetSync.handle(this.ctx,var1,var2)) return true;
     if (var2.opcode() == 65242) {
       this.quickSlot(var1, var2.body());
       return true;
