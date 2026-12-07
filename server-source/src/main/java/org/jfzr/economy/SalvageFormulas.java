@@ -39,6 +39,13 @@ public final class SalvageFormulas {
         for(String key:List.of("GetSellPrice","GetDisassembleFee","GetDisassembleOutputId"))
             if(!fn.containsKey(key))throw new IllegalArgumentException("Installed salvage formula is missing "+key);
     }
+    /** Execute the installed pure price function, preserving its level/grade branches. */
+    public double equipmentPrice(int level,String grade){
+        var env=new Env(fn,new HashMap<>(initial),null);
+        double price=num(env.call("GetSellPrice",List.of((double)level,grade,"EQUIPMENT")));
+        if(!Double.isFinite(price)||price<0)throw new IllegalArgumentException("Invalid equipment price");
+        return price;
+    }
     public record Quote(String outputKey,int fee) {}
     public Quote quote(String item,int level,String grade,String tab,String part,RandomGenerator rng){
         Objects.requireNonNull(rng);
