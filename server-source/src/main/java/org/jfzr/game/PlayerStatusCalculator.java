@@ -48,6 +48,10 @@ public final class PlayerStatusCalculator {
   private final Set<String> enhancementWarnings = new HashSet<>();
   private PlayerStatusCalculator.Formula formula;
   private String fileStamp;
+  private record CacheKey(String cls,int level,String equipment,String formula,org.jfzr.feature.Phase3Gear.Revision state){}
+  private record Cached(CacheKey key,Result result){}
+  private final java.util.LinkedHashMap<Long,Cached> cached=new java.util.LinkedHashMap<>(32,.75f,true);
+  private Map<String,Metadata> catalogMetadata;
 
   public PlayerStatusCalculator(Database var1, String var2) {
     this.db = var1;
@@ -59,7 +63,13 @@ public final class PlayerStatusCalculator {
     if (var2 >= 1 && var3 != null) {
       try {
         PlayerStatusCalculator.Formula var4 = this.loadFormula();
-        Map var5 = this.readMetadata();
+        boolean available=org.jfzr.feature.SoloGuildProgress.catalog(db)!=null;
+        var rev=available?org.jfzr.feature.Phase3Gear.revision(db,var3.characterId()):null;
+        var ck=new CacheKey(var1,var2,var3.revision(),var4.version(),rev);
+        var last=cached.get(var3.characterId());
+        if(rev!=null&&last!=null&&last.key.equals(ck))return last.result;
+        if(catalogMetadata==null)catalogMetadata=java.util.Collections.unmodifiableMap(this.readMetadata());
+        Map var5=catalogMetadata;
         TreeMap<String, Double> var6 = new TreeMap<>();
         Map var7 = var4.classes().get(var1);
         if (var7 == null) {
@@ -148,6 +158,16 @@ public final class PlayerStatusCalculator {
             }
           }
 
+          if(available) {
+            var extra=new java.util.HashMap<String,Double>(org.jfzr.feature.Phase3Gear.bonuses(db,var3.characterId()));
+            org.jfzr.feature.SoloGuildProgress.bonuses(db,var3.characterId()).forEach((k,v)->extra.merge(k,v,Double::sum));
+            for(var e:extra.entrySet()){
+              var meta=(Metadata)var5.get(e.getKey());
+              if((meta!=null&&meta.numeric())||var20.containsKey(e.getKey())){
+                var23.add(e.getKey());var6.merge(e.getKey(),e.getValue(),Double::sum);
+              }
+            }
+          }
           new QuestAuxiliaryDao(this.db).statuses(var3.characterId()).forEach((var1x, var2x) -> var6.merge(var1x, var2x.doubleValue(), Double::sum));
           var21.activeForCharacter(var3.characterId()).statuses().forEach((var1x, var2x) -> var6.merge(var1x, var2x, Double::sum));
           TreeMap var29 = new TreeMap();
@@ -169,7 +189,12 @@ public final class PlayerStatusCalculator {
           }
 
           String var32 = var4.version() + "|" + var1 + "|" + var2 + "|" + var3.revision() + "|" + var5 + "|" + var29;
-          return new PlayerStatusCalculator.Result(var29, digest(var32.getBytes(StandardCharsets.UTF_8)));
+          var answer=new PlayerStatusCalculator.Result(var29,digest(var32.getBytes(StandardCharsets.UTF_8)));
+          if(rev!=null && rev.equals(org.jfzr.feature.Phase3Gear.revision(db,var3.characterId()))){
+            cached.put(var3.characterId(),new Cached(ck,answer));
+            if(cached.size()>256)cached.remove(cached.keySet().iterator().next());
+          }
+          return answer;
         }
       } catch (Exception var18) {
         throw new IllegalStateException("Calculate player status failed for " + var1 + " level " + var2, var18);

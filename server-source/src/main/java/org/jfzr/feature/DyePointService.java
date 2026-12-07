@@ -10,6 +10,15 @@ public final class DyePointService {
   private DyePointService() {
   }
 
+  public static void apply(GameContext ctx,Session s,Packet p){
+    try{
+      if(!WearSync.selected(ctx,s))throw new IllegalArgumentException("No selected role");
+      var wallet=AvatarDyes.dye(ctx.database(),s.characterId(),org.jfzr.protocol.PlayerEquipInfoBuilder.dyes(p.body()));
+      if(wallet.newPoints()!=wallet.oldPoints())ctx.sendRaw(s,DyePointCodec.changed(s.account(),wallet.newPoints(),wallet.oldPoints()));
+      WearSync.publish(ctx,s);
+      ctx.sendRaw(s,new Packet(0xE237,new org.jfzr.protocol.PacketWriter().u32(0).toByteArray()));
+    }catch(IllegalArgumentException rejected){ctx.sendRaw(s,new Packet(0xE237,new org.jfzr.protocol.PacketWriter().u32(1).toByteArray()));}
+  }
   public static void purchase(GameContext var0, Session var1, Packet var2) {
     long var3 = DyePointCodec.product(var2.body());
     long var5 = var0.features().resolveAccountId(var1);

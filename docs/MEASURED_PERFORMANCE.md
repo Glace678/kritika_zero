@@ -66,3 +66,21 @@ The one-dungeon pickup count above is insufficient for P99. We therefore ran `tr
 Observed pickup P99 fell **31.0%**, while pickup P50 rose slightly (12.113 → 12.539 ms). A finite sample close to 100 puts P99 around the second-slowest observation. This is an improvement in this sample, not a latency guarantee or a substitute for repeated runs. This extra measurement does not change the negative original benchmark results for hit P99 and startup, or the unmet 60% sector target.
 
 For the original paired 72-hit sample, pairing the server's **logged inbound read** with its matching **outbound emit** per connection gave maxima of 8 ms before and 5 ms after (1 ms log precision), while the actual client RTT P99 rose 29.125 → 194.803 ms. Time before the inbound application log and after the send log is not captured by that pairing. The observations do not establish the cause of the end-to-end regression.
+
+## Phase 3 Track 4: separate no-quiet-drain experiment
+
+Pinned base: `3f2a92796166dda5b103bc8a07f8c73a019f7ccb`. One sequential loopback client, 40 fresh-role handshakes, 5 distinct live hostile targets per run (200 native ProjectileHit requests). Time the first sector from sending FE97 to receipt of 15F7, excluding the quiet drain; time each hit to its matching E776. RSS is sampled after each five-hit round from the server JVM, not the Python client. Percentiles are nearest-rank milliseconds. This is not directly comparable to the older load_first_sector measurement that includes quiet waits.
+
+| Same-host run | Handshake P50 / P95 / P99 (ms) | Hit P50 / P95 / P99 (ms) | Last / maximum sampled JVM RSS (KiB) |
+|---|---:|---:|---:|
+| Exact base, 40 / 200 | 1750.372 / 2836.597 / 3500.894 | 16.632 / 1008.821 / 1568.066 | 486224 / 490940 |
+
+| Candidate, 40 / 200 | 1046.857 / 1425.952 / 1487.007 | 9.202 / 179.697 / 238.979 | 484616 / 484616 |
+
+The candidate's hit P99 fell 84.8%; full no-drain handshake P50 improved **40.19%, not 60%** (P99 improved 57.5%). The old publication's 46.6% was a different benchmark; do not add/combine those percentages. This same-host pair shares the OS with other tracks. Sampled RSS is not a JVM-wide absolute high-water mark.
+
+To locate the remaining wall time, we measured four disjoint server timestamp intervals per run in those same 40 rounds. Medians in milliseconds: FE97 receive → 9F65 send **1070 → 378**, 9F65 send → 8D5C receive **46 → 9**, 8D5C receive → full pending-quest registration log **499 → 513.5**, registration → 15F7 send **119.5 → 107**. Segment medians need not sum to the full client median. The first substep exceeded 60% improvement; the full handshake did not. The remaining cost includes walking/parsing up to 2,107 quest definitions; this track does not own QuestRuntimeDao, QuestRulesDao or GameHandler and does not skip quest registration, fabricate acknowledgements or change gateway.auto.advance.
+
+Run the same script on both JARs; supply the baseline report with `--baseline-report`, and use `--require-targets` to make either unmet quantitative target fail. The ordinary functional gate also reports both target booleans rather than redefining success when a percentage is missed.
+
+A later, heavily contended unpinned candidate repeat (again 40/200) measured handshake 2612.321 / 5289.314 / 7043.676 ms and hit 34.449 / 628.425 / 859.161 ms, last/max sampled RSS 449036 / 456784 KiB. This is **not** substituted for the earlier uniform pair, nor omitted because the handshake was slower. In its separate functional segment a draft of the test sent 0x2AC8 without its IsNeedOtherPlayerInfo byte; the log gate correctly failed. The verified layout is a native PlayerId string followed by one bool8. The corrected test drains prior guild broadcasts before issuing that exact query.

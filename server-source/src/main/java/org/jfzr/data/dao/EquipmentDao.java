@@ -167,8 +167,7 @@ public final class EquipmentDao {
 
   public void ensureDefaults(long var1, int var3) {
     try {
-      try (Connection var4 = this.db.open()) {
-        var4.setAutoCommit(false);
+      try (Connection var4 = this.db.open(); org.jfzr.feature.WriteTxn tx = new org.jfzr.feature.WriteTxn(var4)) {
 
         try (PreparedStatement var5 = var4.prepareStatement(
             "INSERT OR IGNORE INTO character_equipment(character_id,slot,equip_id,source) SELECT ?,d.slot,i.row_id,'new-character' FROM class_default_equipment d JOIN ItemInfo i ON i.Id=d.item_id WHERE d.class_type=? AND d.slot='MAIN_WEAPON'"
@@ -179,21 +178,23 @@ public final class EquipmentDao {
         }
 
         this.prepareInstances(var4, var1);
-        var4.commit();
+        tx.commit();
       }
     } catch (Exception var12) {
       throw new IllegalStateException("Create default equipment failed: " + var1, var12);
     }
   }
 
+  private record CachedGear(long revision,EquipmentSnapshot snapshot){}
+  private final java.util.LinkedHashMap<Long,CachedGear> snapshots=new java.util.LinkedHashMap<>(32,.75f,true);
   public synchronized EquipmentSnapshot snapshot(long var1) {
     try {
       EquipmentSnapshot var47;
+      var stamp=org.jfzr.feature.SoloGuildProgress.catalog(db)==null?null:org.jfzr.feature.Phase3Gear.revision(db,var1);
+      var cached=snapshots.get(var1);if(stamp!=null&&cached!=null&&cached.revision==stamp.sequence())return cached.snapshot;
       try (Connection var3 = this.db.open()) {
-        try (Statement var4 = var3.createStatement()) {
-          var4.execute("PRAGMA busy_timeout=5000");
-        }
-
+        normalizeIfNeeded(var3, var1);
+        // This is a read-only WAL snapshot. No mutation follows setAutoCommit(false).
         var3.setAutoCommit(false);
         if (!hasTable(var3, "ItemInfo")) {
           try (PreparedStatement var41 = var3.prepareStatement("SELECT 1 FROM character_equipment WHERE character_id=? LIMIT 1")) {
@@ -206,7 +207,6 @@ public final class EquipmentDao {
             }
           }
 
-          clearStaleEquipped(var3, var1);
           var3.commit();
           return new EquipmentSnapshot(var1, List.of(), "empty:" + var1, readSlotIndices(var3));
         }
@@ -216,14 +216,12 @@ public final class EquipmentDao {
 
           try (ResultSet var5 = var39.executeQuery()) {
             if (!var5.next()) {
-              clearStaleEquipped(var3, var1);
-              var3.commit();
+                  var3.commit();
               return new EquipmentSnapshot(var1, List.of(), "empty:" + var1, readSlotIndices(var3));
             }
           }
         }
 
-        this.prepareInstances(var3, var1);
         ArrayList var40 = new ArrayList();
         Map var43 = readSlotIndices(var3);
         StringBuilder var6 = new StringBuilder().append(var1);
@@ -280,9 +278,29 @@ public final class EquipmentDao {
         var47 = new EquipmentSnapshot(var1, var40, HexFormat.of().formatHex(var46), var43);
       }
 
+      if(stamp!=null&&stamp.equals(org.jfzr.feature.Phase3Gear.revision(db,var1))){
+        snapshots.put(var1,new CachedGear(stamp.sequence(),var47));if(snapshots.size()>256)snapshots.remove(snapshots.keySet().iterator().next());
+      }
       return var47;
     } catch (Exception var38) {
       throw new IllegalStateException("Read equipment snapshot failed: " + var1, var38);
+    }
+  }
+
+  private void normalizeIfNeeded(Connection c, long who) throws Exception {
+    // The shared case (a previously prepared character) never reserves a writer.
+    String sql = "SELECT EXISTS(SELECT 1 FROM character_equipment e LEFT JOIN character_inventory i ON i.id=e.instance_id AND i.character_id=e.character_id "
+      + "WHERE e.character_id=? AND (i.id IS NULL OR i.equipped=0 OR i.item_row_id<>e.equip_id OR (i.item_serial=0 AND i.item_serial_hi=0))) "
+      + "OR EXISTS(SELECT 1 FROM character_inventory i WHERE i.character_id=? AND i.equipped<>0 AND NOT EXISTS("
+      + "SELECT 1 FROM character_equipment e WHERE e.character_id=i.character_id AND e.instance_id=i.id)"
+      + (hasTable(c,"p3_worn")?" AND NOT EXISTS(SELECT 1 FROM p3_worn f WHERE f.character_id=i.character_id AND f.instance=i.id)":"") + ")";
+    try (PreparedStatement p=c.prepareStatement(sql)) {
+      p.setLong(1,who);p.setLong(2,who);
+      try(ResultSet r=p.executeQuery()){if(r.next() && r.getInt(1)==0)return;}
+    }
+    try(org.jfzr.feature.WriteTxn tx=new org.jfzr.feature.WriteTxn(c)){
+      if(hasTable(c,"ItemInfo"))prepareInstances(c,who); else clearStaleEquipped(c,who);
+      tx.commit();
     }
   }
 
@@ -491,6 +509,7 @@ public final class EquipmentDao {
 
       if (var44) {
         ensureSerial(var1, var8);
+        try (var fix=var1.prepareStatement("UPDATE character_inventory SET equipped=1 WHERE id=? AND equipped=0")) {fix.setLong(1,var8);fix.executeUpdate();}
       } else {
         long var46 = var8;
         var8 = 0L;
@@ -561,7 +580,7 @@ public final class EquipmentDao {
     ArrayList var3 = new ArrayList();
 
     try (PreparedStatement var4 = var0.prepareStatement(
-        "SELECT id FROM character_inventory WHERE character_id=? AND equipped<>0 AND id NOT IN (SELECT instance_id FROM character_equipment WHERE character_id=? AND instance_id IS NOT NULL)"
+        "SELECT id FROM character_inventory WHERE character_id=? AND equipped<>0 AND id NOT IN (SELECT instance_id FROM character_equipment WHERE character_id=? AND instance_id IS NOT NULL)" + (hasTable(var0,"p3_worn")?" AND id NOT IN (SELECT instance FROM p3_worn)":"")
       )) {
       var4.setLong(1, var1);
       var4.setLong(2, var1);

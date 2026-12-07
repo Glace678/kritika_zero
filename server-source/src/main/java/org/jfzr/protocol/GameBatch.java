@@ -14,10 +14,23 @@ public final class GameBatch {
 
   public static GameBatch.Scope forSession(GameContext var0, Session var1) {
     GameBatch.Request var2 = CURRENT.get();
-    CURRENT.set(new GameBatch.Request(Objects.requireNonNull(var0), Objects.requireNonNull(var1), new ServerFrameCatalog(var0)));
+    CURRENT.set(new GameBatch.Request(Objects.requireNonNull(var0), Objects.requireNonNull(var1), new ServerFrameCatalog(var0),new java.util.HashMap<>()));
     return new GameBatch.Scope(var2);
   }
 
+  /** Registered only by the authoritative role snapshot. Lives solely in the current request. */
+  public static void registerWardrobe(GameContext ctx,long cid){
+    var r=CURRENT.get();if(r==null||r.context()!=ctx||org.jfzr.feature.SoloGuildProgress.catalog(ctx.database())==null)return;
+    var items=org.jfzr.feature.Phase3Gear.worn(ctx.database(),cid);
+    if(items.isEmpty()){r.wardrobe().values().removeIf(w->w.character()==cid);return;}
+    var ch=ctx.characters().findById(cid);
+    if(ch!=null)r.wardrobe().put(ch.name(),new RoleListBuilder.Wardrobe(cid,items));
+  }
+  static byte[] appearance(int op,byte[] body){
+    if(op!=48117&&op!=16326&&op!=56648&&op!=7641&&op!=24299)return body;
+    var r=CURRENT.get();if(r==null||r.wardrobe().isEmpty())return body;
+    return RoleListBuilder.withWardrobe(r.context(),r.wardrobe(),op,body);
+  }
   static GameContext context() {
     return request().context;
   }
@@ -68,14 +81,14 @@ public final class GameBatch {
     if (var2 == null) {
       return null;
     } else {
-      int var3 = ServerFrameCatalog.metadata()
-        .stream()
-        .filter(var1x -> var1x.opcode() == var0)
-        .mapToInt(ServerFrameCatalog.Definition::referenceId)
-        .findFirst()
-        .orElse(0);
+      int var3=Indices.BY_OPCODE.getOrDefault(var0,0);
       return new GameBatch.Frame(var3, var0, var2.body(), "server business protocol");
     }
+  }
+
+  private static final class Indices {
+    static final java.util.Map<Integer,Integer> BY_OPCODE=build();
+    static java.util.Map<Integer,Integer> build(){var m=new java.util.HashMap<Integer,Integer>();for(var d:ServerFrameCatalog.metadata())m.putIfAbsent(d.opcode(),d.referenceId());return java.util.Map.copyOf(m);}
   }
 
   public static record Frame(int idx, int opcode, byte[] body, String name) {
@@ -84,7 +97,7 @@ public final class GameBatch {
     }
   }
 
-  private static record Request(GameContext context, Session session, ServerFrameCatalog catalog) {
+  private static record Request(GameContext context, Session session, ServerFrameCatalog catalog,java.util.Map<String,RoleListBuilder.Wardrobe> wardrobe) {
   }
 
   public static final class Scope implements AutoCloseable {

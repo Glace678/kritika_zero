@@ -22,6 +22,7 @@ public final class EquipmentActions {
   }
 
   public boolean onPacket(Session var1, Packet var2) {
+    if(var2.opcode()==0xB566){DyePointService.apply(ctx,var1,var2);return true;}
     if (var2.opcode() != 50234 && var2.opcode() != 43566) {
       return false;
     } else {
@@ -38,6 +39,12 @@ public final class EquipmentActions {
             return true;
           }
 
+          if(Phase3Gear.supports(var5.equipTab())){
+            if(!WearSync.selected(ctx,var1))throw new IllegalArgumentException("No selected owned role");
+            var result=Phase3Gear.change(ctx.database(),var4.id(),var5,var3);
+            byte[] bag=result.oldItem()==null?BackpackSender.buildEmpty(result.tab(),result.bagSlot()):BackpackSender.buildDefinition(result.oldItem(),1);
+            ctx.sendPacket(var1,new Packet(60812,bag)); WearSync.publish(ctx,var1);reply(var1,var3,0);return true;
+          }
           EquipmentActionDao.Change var6 = this.dao.change(var4.id(), var5, var3);
           EquipmentSnapshot var7 = this.ctx.equipment().snapshot(var4.id());
           var1.equipmentSnapshot(var7);
