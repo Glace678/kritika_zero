@@ -4,12 +4,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.WeakHashMap;
 import org.jfzr.data.dao.StageSettlementDao;
-import org.jfzr.protocol.CombatHandler;
 import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.NpcSpawnCodec;
 import org.jfzr.protocol.Packet;
@@ -17,7 +14,6 @@ import org.jfzr.protocol.SdbSectorReader;
 import org.jfzr.session.Session;
 
 public final class StageServiceNpcSync {
-  private static final Map<Session, String> sent = Collections.synchronizedMap(new WeakHashMap<>());
 
   private StageServiceNpcSync() {
   }
@@ -27,7 +23,7 @@ public final class StageServiceNpcSync {
       StageSettlementDao.Run var2 = new StageSettlementDao(var0.database()).find((long)var1.characterId(), var1.dungeonRunId());
       if (var2 != null && var2.chosenIndex() != null) {
         String var3 = var1.characterId() + ":" + var1.dungeonRunId() + ":" + var1.combatSector();
-        if (!var3.equals(sent.get(var1))) {
+        if (!var3.equals(var1.lastServiceNpcKey())) {
           try {
             try (
               Connection var4 = var0.database().open();
@@ -55,13 +51,13 @@ public final class StageServiceNpcSync {
 
                 String var18 = var0.stageInfos().setting("stage.quick_service_npc");
                 NpcClassifier.markQuestNpcs(List.of(var18));
-                int var9 = CombatHandler.nextWaveSerial();
+                int var9 = var1.stageRoom().combat().nextWaveSerial();
                 NpcSpawnCodec.CreateNpc var10 = NpcSpawnCodec.wave(
                   var18, "", var9, var1.playerSerial(), (float)var7[0], (float)var7[1], 0.0F, 0.0F, 1.0F, 1L, 1.0F, 1.0F, 1.0F
                 );
                 var1.questNpc(var9, var18);
                 var0.sendPacket(var1, new Packet(27988, NpcSpawnCodec.encode(var10)));
-                sent.put(var1, var3);
+                var1.lastServiceNpcKey(var3);
               }
             }
           } catch (SQLException var17) {

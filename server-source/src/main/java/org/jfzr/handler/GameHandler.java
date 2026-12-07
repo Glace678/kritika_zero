@@ -78,7 +78,6 @@ import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.protocol.TutorialStages;
 import org.jfzr.protocol.VillageReturnCodec;
 import org.jfzr.protocol.WaveSpawner;
-import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.util.Hex;
@@ -147,7 +146,6 @@ public final class GameHandler implements StageHandler {
   private static final boolean OFFICIAL_ONLY = Boolean.parseBoolean(System.getProperty("jfzr.officialOnly", "false"));
   private static final boolean FCAA_PROBE = Boolean.parseBoolean(System.getProperty("jfzr.fcaaProbe", "false"));
   private static final long FCAA_PROBE_INTERVAL_MS = Long.getLong("jfzr.fcaaProbeIntervalMs", 5000L);
-  private static volatile long fcaaProbeLastMs = 0L;
   private static final int OP_CREATE_NPC = 27988;
   private static final int OP_QUEST_ACCEPT = 1202;
   private static final int OP_LOCATION_CONDITION = 54906;
@@ -193,14 +191,22 @@ public final class GameHandler implements StageHandler {
 
   @Override
   public void onConnect(Session var1) {
-    String var2 = AccountRegistry.currentAccount();
-    var1.account(var2);
-    log.info("[Game] \u5ba2\u6237\u7aef\u63a5\u5165 {} \u2014\u2014 \u4e0b\u53d1 WhoAreYou(GST=2)\uff0c\u8d26\u53f7='{}'", var1.remote(), var2);
+    // The gateway handoff binds this connection; accepting a TCP socket is not authentication.
     this.ctx.sendWhoAreYou(var1, 2);
   }
 
   @Override
   public void onPacket(Session var1, Packet var2) {
+    if (var1.account().isEmpty()) {
+      if (var2.opcode() != 46725 || !this.ctx.loginFrames().claimSwitch(var1, var2.body())) {
+        log.warn("[Game] Invalid or expired channel transfer");
+        var1.channel().close();
+        return;
+      }
+    } else if (var2.opcode() == 46725) {
+      var1.channel().close();
+      return;
+    }
     try (GameBatch.Scope var3 = GameBatch.forSession(this.ctx, var1)) {
       this.handlePacket(var1, var2);
     }
@@ -209,6 +215,8 @@ public final class GameHandler implements StageHandler {
   private void handlePacket(Session var1, Packet var2) {
     VillageReturnSync.notePosition(var1, var2);
     MonsterLootSync.notePosition(var1, var2);
+    if (org.jfzr.game.EnhanceSync.handle(this.ctx,var1,var2)) return;
+    if (org.jfzr.game.TownShopSync.handle(this.ctx,var1,var2)) return;
     if (!SessionSelectionSync.onPacket(this.ctx, var1, var2)) {
       if (!MailInboxSync.onPacket(this.ctx, var1, var2)) {
         if (!TownTravelSync.onPacket(this.ctx, var1, var2)) {
@@ -226,8 +234,8 @@ public final class GameHandler implements StageHandler {
 
                 if (FCAA_PROBE && var2.opcode() == 4985) {
                   long var3 = System.currentTimeMillis();
-                  if (var3 - fcaaProbeLastMs >= FCAA_PROBE_INTERVAL_MS) {
-                    fcaaProbeLastMs = var3;
+                  if (var3 - var1.diagnosticProbeMillis() >= FCAA_PROBE_INTERVAL_MS) {
+                    var1.diagnosticProbeMillis(var3);
                     byte[] var5 = FcaaProbe.build();
                     this.ctx.sendRaw(var1, var5);
                     log.info(
@@ -297,16 +305,13 @@ public final class GameHandler implements StageHandler {
                     case 38279:
                     case 39909:
                     case 47580:
-                    case 48993:
                     case 49569:
                     case 49933:
                     case 60853:
-                      if (!this.features.onUplink(var1, var2)) {
-                        log.info(
-                          "[revive] \u2605C2S 0xBF61 UseResurrectionStone len={} body={}", var2.bodyLength(), Hex.toHex(var2.body(), 0, var2.bodyLength())
-                        );
-                        log.info("[revive]   0xBF61 \u8bed\u4e49\u5f85\u9a8c\u8bc1\uff1a\u672c\u6b21\u4e0d\u6263\u51cf");
-                      }
+                      this.features.onUplink(var1,var2);
+                      break;
+                    case 48993:
+                      org.jfzr.game.ReviveSync.handle(this.ctx,var1,var2.body());
                       break;
                     case 22987:
                       this.onRequestAdditionalNpcPop(var1, var2);
@@ -455,9 +460,7 @@ public final class GameHandler implements StageHandler {
   }
 
   private void onSwitchChannel(Session var1, Packet var2) {
-    log.info(
-      "[Game] \u2605SwitchChannel \u6536\u5230 body={} \u2192 \u4e0b\u53d1\u5f15\u5bfc\u5e27 #1-#5", Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 60))
-    );
+    log.info("[Game] Accepted channel handoff");
 
     for (int var3 = 1; var3 <= 5; var3++) {
       GameBatch.Frame var4 = new ServerFrameCatalog(this.ctx).frame(var1, var3);
@@ -803,14 +806,14 @@ public final class GameHandler implements StageHandler {
         }
 
         var1.sectorResetStage(var1.currentStage());
-        CombatHandler.resetSectorClear();
+        var1.stageRoom().combat().resetSectorClear();
         log.info(
           "[Game]   \u2605\u8fdb\u5165\u5173\u5361 {} \u21d2 \u5df2\u91cd\u7f6e\u6e05\u573a/\u602a\u7269 Serial \u72b6\u6001\uff08\u6bb5\u4e0b\u53d1\u524d\uff09",
           var1.currentStage()
         );
       }
 
-      CombatHandler.setCurrentSector(var1, this.ctx.stageInfos().startingSector(var1.currentStage()));
+      var1.stageRoom().combat().setCurrentSector(var1, this.ctx.stageInfos().startingSector(var1.currentStage()));
       var1.combatBossSector(this.ctx.stageInfos().bossSector(var1.currentStage(), var1.combatSector()));
       if (var1.villageEntry()) {
         for (int var17 : this.ctx.stageInfos().sequence("village.data")) {
@@ -1262,8 +1265,7 @@ public final class GameHandler implements StageHandler {
 
   private void resetDungeonStateOnReturnVillage(Session var1) {
     String var2 = var1 == null ? null : var1.currentStage();
-    CombatHandler.resetSectorClear();
-    CombatHandler.resetWaveSerials();
+    var1.leaveStageRoom();
     var1.clearWaveAckCounts();
     var1.pendingSectorTail(null);
     var1.pendingSectorName(null);
@@ -1383,7 +1385,7 @@ public final class GameHandler implements StageHandler {
 
   private void onStageLoaded(Session var1, Packet var2) {
     if (var1.combatSector() == null) {
-      CombatHandler.setCurrentSector(var1, this.ctx.stageInfos().startingSector(var1.currentStage()));
+      var1.stageRoom().combat().setCurrentSector(var1, this.ctx.stageInfos().startingSector(var1.currentStage()));
     }
 
     log.info("[Game] \u2605StageLoaded(0x{}) \u6536\u5230 \u2192 \u56de\u540e\u7eed\u6bb5", Integer.toHexString(var2.opcode()).toUpperCase());
@@ -1557,18 +1559,18 @@ public final class GameHandler implements StageHandler {
           );
         }
 
-        int var20 = CombatHandler.nextWaveSerial();
+        int var20 = var1.stageRoom().combat().nextWaveSerial();
         int var11 = 0;
 
         for (WaveSpawner.WaveNpc var13 : (java.lang.Iterable<WaveSpawner.WaveNpc>)(java.lang.Iterable<?>)(var9)) {
-          byte[] var24 = WaveSpawner.buildCreateNpc(var13, var20, CombatHandler.playerSerial());
+          byte[] var24 = WaveSpawner.buildCreateNpc(var13, var20, var1.stageRoom().combat().playerSerial());
           this.ctx.sendPacket(var1, new Packet(27988, var24));
-          CombatHandler.noteWaveSerial(var20);
+          var1.stageRoom().combat().noteWaveSerial(var20);
           log.info(
             "[Game]     \u26050x6D54 CreateNpc {} action={} serial={} pos=({},{}) dir=({},{},{}) Hp={} Scale=({},{},{})",
             new Object[]{var13.npcId, var13.action, var20, var13.x, var13.z, var13.dx, var13.dy, var13.dz, var13.hp, var13.sx, var13.sy, var13.sz}
           );
-          var20 = CombatHandler.nextWaveSerial();
+          var20 = var1.stageRoom().combat().nextWaveSerial();
           var11++;
         }
 
@@ -1707,11 +1709,11 @@ public final class GameHandler implements StageHandler {
 
             this.questSync.drainDeaths(var1);
             MonsterExperienceSync.drain(this.ctx, var1);
-            CombatHandler.resetSectorClear();
-            CombatHandler.setCurrentSector(var1, var6.sectorId());
+            var1.stageRoom().combat().resetSectorClear();
+            var1.stageRoom().combat().setCurrentSector(var1, var6.sectorId());
             var1.combatBossSector(var7.boss());
             var1.baseNpcIds(this.ctx.stageInfos().baseNpcs(var3, var6.sectorId()));
-            CombatHandler.resetWaveSerials();
+            var1.stageRoom().combat().resetWaveSerials();
             var1.clearWaveAckCounts();
             this.sendSectorFrames(var1, "pre");
             var1.changeSectorLoadEndSent(false);
@@ -1805,6 +1807,7 @@ public final class GameHandler implements StageHandler {
         && var5.channel().isActive()
         && var5.identityFrameSent()
         && var5.characterId() > 0
+        && (var5.stageRoom()==var1.stageRoom() || var5.villageEntry() && var1.villageEntry())
         && Objects.equals(var5.currentStage(), var1.currentStage())
         && Objects.equals(var5.combatSector(), var1.combatSector())) {
         RoleBusinessFrames.Scene var6 = var5.sceneIdentity();
@@ -1868,10 +1871,10 @@ public final class GameHandler implements StageHandler {
   }
 
   private void onDestroyActors(Session var1, Packet var2) {
-    int[] var3 = CombatHandler.isBossSector(var1) && CombatHandler.settlementDone() ? CombatHandler.aliveSerials() : new int[0];
+    int[] var3 = var1.stageRoom().combat().isBossSector(var1) && var1.stageRoom().combat().settlementDone() ? var1.stageRoom().combat().aliveSerials() : new int[0];
     byte[] var4 = CombatHandler.buildDestroyActorsReply(var2.body(), var3);
     if (var3.length > 0) {
-      CombatHandler.markDestroyed(var3);
+      var1.stageRoom().combat().markDestroyed(var3);
       log.info(
         "[Game]   \u2605\u9886\u4e3b\u533a\u5269\u4f59\u5c0f\u602a {} \u53ea\u5df2\u5e76\u5165 BOSS \u9500\u6bc1\u5e94\u7b54\uff1a{}",
         var3.length,
@@ -1893,7 +1896,7 @@ public final class GameHandler implements StageHandler {
     int var8 = var6 != null ? Math.max(0, (var6.length - 8 - 8 - 3) / 4) : 0;
 
     for (int var9 = 0; var9 < Math.min(var7, var8); var9++) {
-      if (CombatHandler.onActorDestroyed(var1, CombatHandler.readU32Static(var6, 8 + var9 * 4))) {
+      if (var1.stageRoom().combat().onActorDestroyed(var1, CombatHandler.readU32Static(var6, 8 + var9 * 4))) {
         var5 = true;
       }
     }
@@ -1907,7 +1910,7 @@ public final class GameHandler implements StageHandler {
     }
 
     if (var5) {
-      if (CombatHandler.isBossSector(var1)) {
+      if (var1.stageRoom().combat().isBossSector(var1)) {
         log.info("[combat] \u2605\u9886\u4e3b\u533a\u6e05\u573a \u21d2 \u4e0d\u53d1\u9001\u56de\u9000\u95e8\uff1b\u4e0b\u53d1\u7ed3\u7b97\uff080xBA2A\uff09");
       } else if (OFFICIAL_ONLY) {
         log.info("[combat] \uff08Phase 1\uff1a\u8df3\u8fc7\u81ea\u52a0\u5e27 0x3D5E SectorClear + 0x43D1 EnableWarpGate\uff09");
@@ -1916,13 +1919,13 @@ public final class GameHandler implements StageHandler {
       }
     }
 
-    if (CombatHandler.takeSettlementRequested()) {
+    if (var1.stageRoom().combat().takeSettlementRequested()) {
       this.sendStageClearSettlement(var1);
     }
   }
 
   private void onProjectileHit(Session var1, Packet var2) {
-    int var3 = CombatHandler.onHitReport(var1, var2.body(), (var2x, var3x) -> this.ctx.sendPacket(var1, new Packet(var2x, var3x)));
+    int var3 = var1.stageRoom().combat().onHitReport(var1, var2.body(), (var2x, var3x) -> this.ctx.sendPacket(var1, new Packet(var2x, var3x)));
     this.questSync.drainDeaths(var1);
     MonsterLootSync.drain(this.ctx, var1);
     MonsterExperienceSync.drain(this.ctx, var1);
@@ -1936,7 +1939,7 @@ public final class GameHandler implements StageHandler {
       this.sendWarpGateOpen(var1, "0xE776 HP\u5f52\u96f6");
     }
 
-    if (CombatHandler.takeSettlementRequested()) {
+    if (var1.stageRoom().combat().takeSettlementRequested()) {
       this.sendStageClearSettlement(var1);
     }
   }
@@ -1968,7 +1971,7 @@ public final class GameHandler implements StageHandler {
   }
 
   private void onPlayerStatusDelta(Session var1, Packet var2) {
-    CombatHandler.onPlayerStatusDelta(
+    var1.stageRoom().combat().onPlayerStatusDelta(
       var1, "0x" + Integer.toHexString(var2.opcode()).toUpperCase(), (var2x, var3) -> this.ctx.sendPacket(var1, new Packet(var2x, var3))
     );
   }
@@ -2056,11 +2059,7 @@ public final class GameHandler implements StageHandler {
         }
 
         log.info("[Game]   \u2605\u8eab\u4efd\u5e27 0x1DD9 CreatePlayer \u5df2\u524d\u7f6e\u4e0b\u53d1 ({}B) PlayerSerial={}", new Object[]{var4.length, var5});
-        if (FeatureConfig.REV_PROBE > 0) {
-          byte[] var13 = new byte[FeatureConfig.REV_PROBE];
-          this.ctx.sendPacket(var1, new Packet(19220, var13));
-          log.info("[revive] \u26050x4B14 \u63a2\u9488 {}B", var13.length);
-        }
+
 
         if (FeatureConfig.PIC_SCAN) {
           for (int var14 = 5; var14 <= 9; var14++) {
@@ -2306,50 +2305,8 @@ public final class GameHandler implements StageHandler {
     }
   }
 
-  private void acceptFirstMainQuestIfNeeded(Session var1) {
-    CharacterDao.Character var2 = this.charOf(var1);
-    if (var2 != null) {
-      try {
-        String var3 = this.ctx.quests().managedMainQuestId(var2.id());
-        if (var3 != null) {
-          log.info(
-            "[Game]   \u5df2\u6709\u53d7\u7ba1\u63a7\u4e3b\u7ebf\u4efb\u52a1 {}\uff08\u89d2\u8272 {}\uff09\uff0c\u65e0\u9700\u81ea\u52a8\u63a5\u53d6",
-            var3,
-            var2.name()
-          );
-          return;
-        }
-
-        String var4 = TutorialStages.stageFor(var2.classId());
-        String var5 = this.ctx.quests().firstMainQuestId(var4);
-        if (var5 == null) {
-          log.warn(
-            "[Game]   \u672a\u627e\u5230\u9996\u4e2a\u4e3b\u7ebf\u4efb\u52a1\uff08\u6559\u7a0b\u5173={} classId={}\uff09\uff0c\u8df3\u8fc7\u81ea\u52a8\u63a5\u53d6",
-            var4,
-            var2.classId()
-          );
-          return;
-        }
-
-        QuestDao.Def var6 = this.ctx.quests().definition(var5);
-        if (var6 == null) {
-          log.warn("[Game]   \u9996\u4e2a\u4e3b\u7ebf\u4efb\u52a1 {} \u65e0 Quest \u5b9a\u4e49\uff0c\u8df3\u8fc7", var5);
-          return;
-        }
-
-        if (this.ctx.quests().accept(var2.id(), var6)) {
-          log.info(
-            "[Game]   \u2605\u9996\u6b21\u5f00\u59cb\u6e38\u620f \u21d2 \u81ea\u52a8\u63a5\u53d6\u9996\u4e2a\u4e3b\u7ebf\u4efb\u52a1 {}\uff08\u6559\u7a0b\u5173={} \u89d2\u8272={}\uff09",
-            new Object[]{var5, var4, var2.name()}
-          );
-          this.questSync.restore(var1);
-        } else {
-          log.warn("[Game]   \u81ea\u52a8\u63a5\u53d6\u9996\u4e2a\u4e3b\u7ebf\u4efb\u52a1 {} \u672a\u751f\u6548\uff08\u7f3a AVAILABLE \u884c\uff1f\uff09", var5);
-        }
-      } catch (RuntimeException var7) {
-        log.warn("[Game]   \u81ea\u52a8\u63a5\u53d6\u9996\u4e2a\u4e3b\u7ebf\u5931\u8d25: {}", var7.getMessage());
-      }
-    }
+  private void acceptFirstMainQuestIfNeeded(Session session) {
+    if (org.jfzr.game.StarterQuestSync.eligibleTransition(this.ctx,session)) this.questSync.restore(session);
   }
 
   private void onStageEnter(Session var1, Packet var2) {
@@ -2398,7 +2355,8 @@ public final class GameHandler implements StageHandler {
       "[Game] \u2605SelectPlayer \u6536\u5230 len={} \u89d2\u8272\u540d='{}' body={}",
       new Object[]{var2.bodyLength(), var3, Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 80))}
     );
-    if (!var3.isEmpty() && !var1.account().isEmpty()) {
+    if (var3.isEmpty() || var1.account().isEmpty()) return;
+    {
       CharacterDao.Character var4 = this.ctx.characters().findByLoginAndName(var1.account(), var3);
       if (var4 != null) {
         var1.characterId((int)var4.id());
@@ -2418,21 +2376,24 @@ public final class GameHandler implements StageHandler {
           var3,
           var1.account()
         );
+        return;
       }
     }
 
     if (var1.characterId() > 0) {
-      ServerFrameCatalog var9 = new ServerFrameCatalog(this.ctx);
+      ServerFrameCatalog var9 = new ServerFrameCatalog(this.ctx).readOnlyBurst(var1);
 
       for (int var5 = 59; var5 <= 147; var5++) {
         if (var5 != 146) {
           if (var5 == 62) {
             CharacterDao.Character var6 = this.ctx.characters().findById((long)var1.characterId());
 
-            for (int var7 = 0; var7 < 13; var7++) {
-              int var8 = new InventoryCapacityDao(this.ctx.database()).capacity(var6.id(), var7);
-              this.ctx.sendPacket(var1, new Packet(63012, InventoryBuilder.build(var1.account(), var6.name(), var7, List.of(), var8)));
-            }
+            try(var connection=this.ctx.database().open()) {
+              for (int var7=0;var7<13;var7++) {
+                int capacity=InventoryCapacityDao.capacity(connection,var6.id(),var7);
+                this.ctx.sendPacket(var1,new Packet(63012,InventoryBuilder.build(var1.account(),var6.name(),var7,List.of(),capacity)));
+              }
+            } catch(Exception e) {throw new IllegalStateException("Unable to snapshot inventory capacities",e);}
           }
 
           GameBatch.Frame var10 = var9.frame(var1, var5);
@@ -2479,6 +2440,7 @@ public final class GameHandler implements StageHandler {
 
   @Override
   public void onDisconnect(Session var1) {
+    if (var1 != null) var1.leaveStageRoom();
     log.info("[Game] \u65ad\u5f00 {}", var1);
     if (var1 != null && var1.characterId() > 0) {
       try {
@@ -2494,6 +2456,7 @@ public final class GameHandler implements StageHandler {
   }
 
   private void dumpUplink(int var1, byte[] var2) {
+    if (!Boolean.getBoolean("jfzr.diagnostics.frames") || org.jfzr.protocol.FramePrivacy.sensitive(var1)) return;
     try {
       Path var3 = Paths.get("docs", "uplink_dump");
       Files.createDirectories(var3);

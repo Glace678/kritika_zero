@@ -59,6 +59,10 @@ public final class InventoryCapacityDao {
       }
     }
 
+    if (org.jfzr.balance.SoloQuality.active(var0)) {
+      // These are native expansion IDs (56 / 64); never shrink an already purchased bag.
+      var4 = Math.max(var4,var3>=15?1002:1001);
+    }
     int var20 = 0;
 
     try (

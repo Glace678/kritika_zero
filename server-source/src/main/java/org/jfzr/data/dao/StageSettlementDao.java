@@ -56,6 +56,9 @@ public final class StageSettlementDao {
   }
 
   public StageSettlementDao.Run prepare(long var1, String var3, String var4, String var5, String var6, int var7) {
+    return prepare(var1,var3,var4,var5,var6,var7,null);
+  }
+  public StageSettlementDao.Run prepare(long var1, String var3, String var4, String var5, String var6, int var7, org.jfzr.balance.RunMetrics.Snapshot stats) {
     if (var3 != null && !var3.isBlank() && var7 >= 1 && var7 <= 16) {
       try (
         Connection var8 = this.db.open();
@@ -122,9 +125,14 @@ public final class StageSettlementDao {
                 var37.executeUpdate();
               }
 
+              if (this.db.solo().enabled() && stats!=null) {
+                try(var q=var8.prepareStatement("INSERT INTO solo_run_performance(character_id,run_id,kills,hits,deaths,score,tier) VALUES(?,?,?,?,?,?,?)")){
+                  q.setLong(1,var1);q.setString(2,var3);q.setLong(3,stats.kills());q.setLong(4,stats.hitsTaken());q.setLong(5,stats.deaths());q.setLong(6,stats.score());q.setString(7,stats.tier());q.executeUpdate();
+                }
+              }
               for (int var38 = 0; var38 < var7; var38++) {
                 for (int var20 = 0; var20 < var18; var20++) {
-                  StageSettlementDao.Reward var21 = this.sample(var8, var20 == 0 ? var35 : var36, var4, var14, var6, var12, var20 == 0 ? 0 : 2);
+                  StageSettlementDao.Reward var21 = this.sample(var8, var20 == 0 ? var35 : var36, var4, var14, var6, var12, var20 == 0 ? 0 : 2,var1);
                   this.save(var8, var1, var3, var38, var20, var21);
                 }
               }
@@ -283,11 +291,13 @@ public final class StageSettlementDao {
                   }
                 }
               }
+              if(db.solo().enabled()) var10.addAll(RewardInventory.give(var5,var1,org.jfzr.balance.EnhanceService.MATERIAL,2));
             } catch (RewardInventory.Full var36) {
               var6.execute("ROLLBACK");
               return new StageSettlementDao.Claim("INVENTORY_FULL", false, var7, List.of(), var8, var8);
             }
 
+            if (db.solo().enabled()) var11=Math.addExact(var11, creditSolo(var5,var1,var3,var7));
             long var44 = Math.addExact(var8, var11);
 
             try (PreparedStatement var46 = var5.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
@@ -329,7 +339,7 @@ public final class StageSettlementDao {
     }
   }
 
-  private StageSettlementDao.Reward sample(Connection var1, QuestRulesDao.Value var2, String var3, int var4, String var5, String var6, int var7) throws Exception {
+  private StageSettlementDao.Reward sample(Connection var1, QuestRulesDao.Value var2, String var3, int var4, String var5, String var6, int var7,long character) throws Exception {
     if (!var2.child("CategoryDropInfoIds").strings().isEmpty()) {
       throw new UnsupportedOperationException("CategoryDropInfo clear rewards require a verified category adapter for " + var3);
     } else {
@@ -411,6 +421,9 @@ public final class StageSettlementDao {
             ? "SELECT row_id FROM ItemInfo WHERE src_file='Item/Equipment_Random.xml' AND EquipInfo_EquipPart=? AND CAST(ItemLevel AS INTEGER) BETWEEN ? AND ? ORDER BY row_id"
             : "SELECT row_id FROM ItemInfo WHERE EquipInfo_EquipPart=? AND CAST(ItemLevel AS INTEGER) BETWEEN ? AND ? AND Grade=? AND COALESCE(lower(NoDropFromStageClear),'false') NOT IN ('true','1') AND COALESCE(lower(EquipInfo_IsTemplateItem),'false') NOT IN ('true','1') ORDER BY row_id";
 
+          if (this.db.solo().enabled()) {
+            var32=var32.replace(" ORDER BY row_id"," AND (COALESCE(EquipInfo_EquipCategory,'')='' OR EXISTS(SELECT 1 FROM game_character ch JOIN class_equip_category ce ON ce.class_type=ch.class_id WHERE ch.id=? AND ce.category=ItemInfo.EquipInfo_EquipCategory)) ORDER BY row_id");
+          }
           try (PreparedStatement var33 = var1.prepareStatement(var32)) {
             var33.setString(1, var23);
             var33.setInt(2, var30[0]);
@@ -419,6 +432,7 @@ public final class StageSettlementDao {
               var33.setString(4, var24);
             }
 
+            if (this.db.solo().enabled()) var33.setLong(var29?4:5,character);
             try (ResultSet var34 = var33.executeQuery()) {
               while (var34.next()) {
                 var31.add(var34.getLong(1));
@@ -427,6 +441,7 @@ public final class StageSettlementDao {
           }
 
           if (var31.isEmpty()) {
+            if (db.solo().enabled()) return this.specific(var1,org.jfzr.balance.EnhanceService.MATERIAL,2,var7);
             throw new IllegalStateException("No configured settlement equipment: " + var23 + "/" + var24 + "/" + var6);
           } else {
             long var77 = (Long)var31.get(this.random.nextInt(var31.size()));
@@ -529,6 +544,27 @@ public final class StageSettlementDao {
     return var6;
   }
 
+  private int creditSolo(Connection c,long character,String run,Run stage) throws Exception {
+    String tier=stage.rank();
+    try(var q=c.prepareStatement("SELECT tier FROM solo_run_performance WHERE character_id=? AND run_id=?")){
+      q.setLong(1,character);q.setString(2,run);try(var r=q.executeQuery()){if(r.next())tier=r.getString(1);}
+    }
+    boolean first;
+    try(var q=c.prepareStatement("SELECT 1 FROM solo_clear_income WHERE character_id=? AND stage_id=? LIMIT 1")){
+      q.setLong(1,character);q.setString(2,stage.stageId());try(var r=q.executeQuery()){first=!r.next();}
+    }
+    var b=db.solo().bonus(tier,stage.stageLevel(),first);
+    try(var q=c.prepareStatement("INSERT INTO solo_clear_income(character_id,run_id,stage_id,tier,first_clear,gold,cash,bound) VALUES(?,?,?,?,?,?,?,?)")){
+      q.setLong(1,character);q.setString(2,run);q.setString(3,stage.stageId());q.setString(4,tier);q.setInt(5,first?1:0);
+      q.setInt(6,b.gold());q.setInt(7,b.cash());q.setInt(8,b.bound());q.executeUpdate();
+    }
+    try(var q=c.prepareStatement("UPDATE account SET cash_point=cash_point+?,bound_cash_point=bound_cash_point+? WHERE id=(SELECT account_id FROM game_character WHERE id=?) AND cash_point<=2147483647-? AND bound_cash_point<=2147483647-?")){
+      q.setInt(1,b.cash());q.setInt(2,b.bound());q.setLong(3,character);q.setInt(4,b.cash());q.setInt(5,b.bound());
+      if(q.executeUpdate()!=1)throw new IllegalStateException("No settlement wallet owner or native balance range exceeded");
+    }
+    return b.gold();
+  }
+
   private static String policy(Connection var0, String var1) throws Exception {
     String var4;
     try (PreparedStatement var2 = var0.prepareStatement("SELECT value FROM stage_settlement_policy WHERE key=?")) {
@@ -546,10 +582,10 @@ public final class StageSettlementDao {
     return var4;
   }
 
-  private static boolean member(Connection var0, long var1) throws Exception {
+  private boolean member(Connection var0, long var1) throws Exception {
     boolean var6;
     try (PreparedStatement var3 = var0.prepareStatement(
-        "SELECT v.membership_expire FROM game_character ch LEFT JOIN account_vip v ON v.account_id=ch.account_id WHERE ch.id=?"
+        "SELECT v.membership_expire,ch.account_id FROM game_character ch LEFT JOIN account_vip v ON v.account_id=ch.account_id WHERE ch.id=?"
       )) {
       var3.setLong(1, var1);
 
@@ -558,7 +594,7 @@ public final class StageSettlementDao {
           throw new IllegalArgumentException("Unknown settlement owner");
         }
 
-        LocalDateTime var5 = FeaturePackets.parseExpire(var4.getString(1));
+        LocalDateTime var5 = FeaturePackets.parseExpire(org.jfzr.balance.SoloQuality.effectiveMembership(var0,this.db.solo(),var4.getLong(2),var4.getString(1)));
         var6 = var5 != null && var5.isAfter(LocalDateTime.now());
       }
     }

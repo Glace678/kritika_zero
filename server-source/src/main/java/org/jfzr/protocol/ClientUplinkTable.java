@@ -36,7 +36,9 @@ public final class ClientUplinkTable {
   }
 
   public static Map<Integer, Object[]> all() {
-    return T;
+    var snapshot=new LinkedHashMap<Integer,Object[]>();
+    T.forEach((code,definition)->snapshot.put(code,definition.clone()));
+    return java.util.Collections.unmodifiableMap(snapshot);
   }
 
   static {

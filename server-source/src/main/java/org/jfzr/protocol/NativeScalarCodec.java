@@ -16,6 +16,7 @@ import java.util.Objects;
 public final class NativeScalarCodec {
   private static final Map<Integer, NativeScalarCodec.Schema> SCHEMAS = load();
 
+  private static final Map<Integer,java.util.Set<String>> FIELD_NAMES=SCHEMAS.values().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(Schema::opcode, s->s.fields().stream().map(Field::name).collect(java.util.stream.Collectors.toUnmodifiableSet())));
   private NativeScalarCodec() {
   }
 
@@ -30,13 +31,7 @@ public final class NativeScalarCodec {
   public static Packet encode(int var0, Map<String, ?> var1) {
     NativeScalarCodec.Schema var2 = schema(var0);
     Objects.requireNonNull(var1, "Missing protocol business values");
-    HashSet var3 = new HashSet();
-
-    for (NativeScalarCodec.Field var5 : var2.fields()) {
-      var3.add(var5.name());
-    }
-
-    if (!var3.equals(var1.keySet())) {
+    if (!FIELD_NAMES.get(var0).equals(var1.keySet())) {
       throw new IllegalArgumentException("Protocol fields differ from native schema: " + var2.nativeClass());
     } else {
       PacketWriter var13 = new PacketWriter();

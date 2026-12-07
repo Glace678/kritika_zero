@@ -13,6 +13,11 @@ SER = ROOT.parent
 
 
 def find_java():
+    override = os.environ.get("JFZR_PROBE_JAVA")
+    if override:
+        if not Path(override).is_file():
+            raise SystemExit("JFZR_PROBE_JAVA must name the Java executable (25+ for the imported probes)")
+        return override
     if os.name == 'nt':
         bundled = SER / 'runtime/bin/java.exe'
         if bundled.is_file():
@@ -45,20 +50,28 @@ def main():
         for name in names:
             (probes_dir / name).write_bytes(archive.read(name))
 
+    # Identical VM linkage failures are not successful compatibility probes.
+    required = max(int.from_bytes((probes_dir / n).read_bytes()[6:8], "big") for n in names) - 44
+    version = subprocess.run([java, "-version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True)
+    match = re.search(r'version "(?:1\.)?(\d+)', version.stdout)
+    if not match or int(match.group(1)) < required:
+        raise SystemExit(f"Original probes require Java {required}+; set JFZR_PROBE_JAVA (the build may still target Java 21).")
     lib_jars = [str(p) for p in sorted((SER / 'app/lib').glob('*.jar'))]
     results = []
     for name in names:
         outputs = []
         for jar in [SER / 'app/server.jar', new_jar]:
             cp = os.pathsep.join([str(probes_dir), str(jar)] + lib_jars)
-            result = subprocess.run([java, '-Xmx256m', '-cp', cp, name[:-6]], cwd=test_run,
+            result = subprocess.run([java, '-Xmx256m', '-Dsingleplayer.rebalance.enabled=false', '-cp', cp, name[:-6]], cwd=test_run,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
             # Stack line numbers differ between source recovery and the old binary.
             text = result.stdout.decode('utf-8', errors='replace')
             text = re.sub(r'(?m)^\d{2}:\d{2}:\d{2}\.\d{3} ', '', text)
             text = re.sub(r'\((\w+\.java):\d+\)', r'(\1)', text)
             outputs.append((result.returncode, text))
-        equal = outputs[0] == outputs[1]
+        expected = 1 if name == "TA.class" else 0
+        no_linkage_error = all(not any(err in output for err in ("UnsupportedClassVersionError", "NoClassDefFoundError", "LinkageError")) for _, output in outputs)
+        equal = outputs[0] == outputs[1] and outputs[0][0] == expected and no_linkage_error
         results.append({'probe': name[:-6], 'equal': equal, 'original_exit': outputs[0][0], 'new_exit': outputs[1][0]})
         if not equal:
             for label, output in zip(['original', 'new'], outputs):

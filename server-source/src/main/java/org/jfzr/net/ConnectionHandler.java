@@ -58,7 +58,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         return;
       }
 
-      log.info("[{}] \u539f\u59cb {} \u5b57\u8282: {}", new Object[]{this.session, var4, Hex.dump(var5, 0, Math.min(var4, 128))});
+      log.info("[{}] \u539f\u59cb {} \u5b57\u8282: {}", new Object[]{this.session, var4, "[omitted]"});
       this.handler.onRawData(this.session, var5, var4);
     } catch (Exception var9) {
       log.error("[{}] \u5904\u7406\u6570\u636e\u5931\u8d25: {}", new Object[]{this.session, var9.toString(), var9});
@@ -88,8 +88,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       byte[] var3 = new byte[var2];
       System.arraycopy(this.acc, 0, var3, 0, var2);
       if (this.session.cryptEnabled()) {
-        byte[] var4 = this.session.dec().decode(var3, 4, var2 - 4);
-        System.arraycopy(var4, 0, var3, 4, var4.length);
+        this.session.dec().decodeInPlace(var3, 4, var2 - 4);
       }
 
       long var11 = System.currentTimeMillis();
@@ -121,7 +120,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         if (FrameCodec.isAdditionalHeader(var3)) {
           log.warn(
             "[{}] \u6536\u5230 0xFCAA AdditionalHeaderNetStream\uff08\u5185\u5c42\u672a\u89e3\uff09len={} body={}",
-            new Object[]{this.session, var2, Hex.toHex(var3, 0, Math.min(var2, 48))}
+            new Object[]{this.session, var2, "[omitted]"}
           );
           this.consume(var2);
           continue;
@@ -136,7 +135,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
               Integer.toHexString(var9.opcode()).toUpperCase(),
               Integer.toHexString(var10.opcode()).toUpperCase(),
               var10.bodyLength(),
-              Hex.toHex(var10.body(), 0, Math.min(var10.bodyLength(), 96))
+              org.jfzr.protocol.FramePrivacy.preview(var10.opcode(), var10.body())
             }
           );
           this.handler.onPacket(this.session, var10);
@@ -149,7 +148,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
           log.info(
             "[{}] \u6536\u5e27 op=0x{} len={} body={}",
             new Object[]{
-              this.session, Integer.toHexString(var9.opcode()).toUpperCase(), var9.bodyLength(), Hex.toHex(var9.body(), 0, Math.min(var9.bodyLength(), 96))
+              this.session, Integer.toHexString(var9.opcode()).toUpperCase(), var9.bodyLength(), org.jfzr.protocol.FramePrivacy.preview(var9.opcode(), var9.body())
             }
           );
           this.handler.onPacket(this.session, var9);
@@ -157,7 +156,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
           log.info(
             "[{}] \u6536\u5e27 op=0x{} len={} body={}",
             new Object[]{
-              this.session, Integer.toHexString(var9.opcode()).toUpperCase(), var9.bodyLength(), Hex.toHex(var9.body(), 0, Math.min(var9.bodyLength(), 96))
+              this.session, Integer.toHexString(var9.opcode()).toUpperCase(), var9.bodyLength(), org.jfzr.protocol.FramePrivacy.preview(var9.opcode(), var9.body())
             }
           );
           this.handler.onPacket(this.session, var9);

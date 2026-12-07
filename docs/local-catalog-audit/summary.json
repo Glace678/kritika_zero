@@ -1,0 +1,14 @@
+{
+  "scheduled_rows": 744,
+  "unique_scheduled_opcodes": 140,
+  "route_counts": {
+    "explicit business or compatibility branch": 230,
+    "structured absent-state shape; values require business review": 38,
+    "scalar shape; values require business review": 61,
+    "conditional selected-role snapshot; otherwise follow schema fallback": 46,
+    "explicitly suppressed in catalog (dedicated gameplay sender may exist)": 368,
+    "dedicated actor-appearance sender outside the catalog": 1
+  },
+  "registered_uplink_rows": 64,
+  "independent_native_field_certification": false
+}

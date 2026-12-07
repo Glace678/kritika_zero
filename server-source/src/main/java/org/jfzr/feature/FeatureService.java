@@ -33,6 +33,8 @@ public final class FeatureService {
         return new FeatureService.Result(false, "NO_PRODUCT", "\u5546\u54c1\u4e0d\u5b58\u5728", this.db.cashPoint(var1));
       } else if (var6.onShelf() != 1) {
         return new FeatureService.Result(false, "OFF_SHELF", "\u5546\u54c1\u5df2\u4e0b\u67b6", this.db.cashPoint(var1));
+      } else if(this.db.soloEnabled() && !"MEMBERSHIP".equalsIgnoreCase(var6.category())) {
+        return this.db.soloPurchase(var1,var3,var5);
       } else {
         int var7 = this.db.cashPoint(var1);
         if (var7 <= 0) {

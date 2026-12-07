@@ -607,6 +607,24 @@ public final class QuestRuntimeDao {
     }
   }
 
+  /** The starter quest is granted after the native level requirement. Its first objective can be
+   * an enemy already defeated in the SAME tutorial. Import only recorded, server-granted, eligible
+   * kills in that exact run; never grant a free kill from a client clear or from somebody else's run. */
+  public void reconcileStarterTutorial(long character,String quest,String run,String stage,int wireDifficulty) {
+    if(run==null||stage==null||run.isBlank()||stage.isBlank())return;
+    try(var c=this.db.open();var tx=c.createStatement()){
+      tx.execute("BEGIN IMMEDIATE");
+      try {
+        var rule=QuestRulesDao.find(c,quest);
+        if(rule==null||!difficulty(c,rule,wireDifficulty)){tx.execute("COMMIT");return;}
+        try(var q=c.prepareStatement("UPDATE character_quest_objective AS o SET remaining_count=MIN(remaining_count,MAX(0,required_count-(SELECT COUNT(*) FROM monster_exp_death d WHERE d.character_id=o.character_id AND d.run_id=? AND d.stage_id=? AND d.npc_id=o.condition_key AND d.reason='GRANTED' AND d.amount>0))) WHERE character_id=? AND quest_id=? AND condition_type='ID' AND instr('|'||approved_stages||'|','|'||?||'|')>0 AND EXISTS(SELECT 1 FROM game_character ch JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id JOIN character_quest cq ON cq.character_id=ch.id AND cq.quest_id=ci.DefaultQuest WHERE ch.id=o.character_id AND ci.DefaultQuest=o.quest_id AND cq.state IN ('ACCEPTED','COMPLETABLE'))")){
+          q.setString(1,run);q.setString(2,stage);q.setLong(3,character);q.setString(4,quest);q.setString(5,stage);q.executeUpdate();
+        }
+        refresh(c,character,rule);tx.execute("COMMIT");
+      }catch(Exception e){tx.execute("ROLLBACK");throw e;}
+    }catch(Exception e){throw new IllegalStateException("Could not reconcile real starter tutorial progress",e);}
+  }
+
   public void stageEvent(long var1, String var3, int var4, boolean var5) {
     try {
       try (

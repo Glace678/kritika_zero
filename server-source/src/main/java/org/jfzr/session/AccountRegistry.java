@@ -1,35 +1,46 @@
 package org.jfzr.session;
 
+import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Map.Entry;
-import java.util.concurrent.ConcurrentHashMap;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import java.util.UUID;
+import java.util.function.LongSupplier;
 
+/** Owned by one server context. Normal gateway disconnect does not revoke a ticket in transit. */
 public final class AccountRegistry {
-  private static final Logger log = LoggerFactory.getLogger(AccountRegistry.class);
-  private static final Map<String, Long> recent = new ConcurrentHashMap<>();
-  private static final long WINDOW_MS = 600000L;
+  private record Grant(String channel, String account, long issued) {}
+  private final Map<String, Grant> awaiting = new LinkedHashMap<>();
+  private final long ttlNanos;
+  private final int maxPending;
+  private final LongSupplier clock;
 
-  private AccountRegistry() {
+  public AccountRegistry() { this(Duration.ofMinutes(2), 4096, System::nanoTime); }
+  public AccountRegistry(Duration ttl, int bound, LongSupplier clock) {
+    if (ttl.isNegative() || ttl.isZero() || bound < 1) throw new IllegalArgumentException("invalid ticket policy");
+    ttlNanos = ttl.toNanos(); maxPending = bound; this.clock = java.util.Objects.requireNonNull(clock);
   }
-
-  public static void login(String var0) {
-    if (var0 != null && !var0.isBlank()) {
-      recent.put(var0, System.currentTimeMillis());
-      log.info("[AccountRegistry] \u767b\u8bb0\u767b\u5f55\u8d26\u53f7 '{}'\uff08\u5f53\u524d {} \u4e2a\uff09", var0, recent.size());
+  private void expire(long now) {
+    var it = awaiting.entrySet().iterator();
+    while (it.hasNext()) {
+      var entry = it.next();
+      if (now - entry.getValue().issued() < ttlNanos) break;
+      it.remove();
     }
   }
-
-  public static String currentAccount() {
-    long var0 = System.currentTimeMillis();
-    recent.entrySet().removeIf(var2 -> var0 - var2.getValue() > 600000L);
-    return recent.entrySet().stream().max(Entry.comparingByValue()).map(Entry::getKey).orElse("");
+  public synchronized String issue(String channel, String account) {
+    if (channel == null || channel.isBlank() || account == null || account.isBlank())
+      throw new IllegalStateException("Cannot transfer an unauthenticated session");
+    long now = clock.getAsLong(); expire(now);
+    if (awaiting.size() >= maxPending) throw new IllegalStateException("Too many pending channel transfers");
+    String token = UUID.randomUUID().toString();
+    awaiting.put(token, new Grant(channel, account, now));
+    return token;
   }
-
-  public static void logout(String var0) {
-    if (var0 != null) {
-      recent.remove(var0);
-    }
+  public synchronized boolean claim(String channel, String account, String token) {
+    if (token == null || token.length() != 36) return false;
+    expire(clock.getAsLong());
+    Grant grant = awaiting.get(token);
+    if (grant == null || !grant.channel().equals(channel) || !grant.account().equals(account)) return false;
+    awaiting.remove(token); return true;
   }
 }

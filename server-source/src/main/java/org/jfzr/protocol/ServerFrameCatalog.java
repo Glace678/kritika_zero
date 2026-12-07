@@ -8,7 +8,6 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,11 +24,18 @@ import org.jfzr.session.Session;
 public final class ServerFrameCatalog {
   private static final Map<Integer, ServerFrameCatalog.Definition> DEFINITIONS = definitions();
   private final GameContext context;
-  private final Map<ServerFrameCatalog.RoleKey, RoleBusinessFrames.Snapshot> roleSnapshots = new HashMap<>();
-  private final Map<Integer, CharacterDao.Character> characters = new HashMap<>();
+  private final ReadView view;
+  private record ReadView(Session owner, CharacterDao.Character character, RoleBusinessFrames.Snapshot role) {}
 
-  public ServerFrameCatalog(GameContext var1) {
-    this.context = Objects.requireNonNull(var1);
+  public ServerFrameCatalog(GameContext context) { this(context, null); }
+  private ServerFrameCatalog(GameContext context, ReadView view) {
+    this.context = Objects.requireNonNull(context); this.view = view;
+  }
+  /** A view lives only for one immutable outbound list, never across gameplay commands. */
+  public ServerFrameCatalog readOnlyBurst(Session session) {
+    var character = session.characterId() <= 0 ? null : context.characters().findById(session.characterId());
+    var role = character == null ? null : new RoleBusinessFrames(context).snapshot(session.account(), character, session.villageEntry());
+    return new ServerFrameCatalog(context, new ReadView(session, character, role));
   }
 
   public static int opcodeAt(int var0) {
@@ -56,9 +62,8 @@ public final class ServerFrameCatalog {
   }
 
   private Packet packet(Session var1, int var2, int var3) {
-    CharacterDao.Character var4 = var1.characterId() <= 0
-      ? null
-      : this.characters.computeIfAbsent(var1.characterId(), var1x -> this.context.characters().findById((long)var1x.intValue()));
+    if (view != null && view.owner != var1) throw new IllegalArgumentException("Snapshot belongs to a different session");
+    CharacterDao.Character var4 = view != null ? view.character : (var1.characterId() <= 0 ? null : context.characters().findById(var1.characterId()));
     String var5 = var4 == null ? "" : var4.name();
     if (var2 == 61336) {
       return NativeScalarCodec.encode(
@@ -115,8 +120,7 @@ public final class ServerFrameCatalog {
       return null;
     } else if (var4 != null && RoleBusinessFrames.supports(var2)) {
       RoleBusinessFrames var10 = new RoleBusinessFrames(this.context);
-      ServerFrameCatalog.RoleKey var12 = new ServerFrameCatalog.RoleKey(var1.account(), var4.id(), var1.villageEntry());
-      RoleBusinessFrames.Snapshot var13 = this.roleSnapshots.computeIfAbsent(var12, var3x -> var10.snapshot(var1.account(), var4, var1.villageEntry()));
+      RoleBusinessFrames.Snapshot var13 = view != null ? view.role : var10.snapshot(var1.account(), var4, var1.villageEntry());
       return var10.byOpcode(var13, var2);
     } else if (var2 == 60229) {
       return new StageBusinessFrames(this.context).clock();
@@ -318,6 +322,4 @@ public final class ServerFrameCatalog {
   public static record Definition(int referenceId, int opcode, String nativeClass) {
   }
 
-  private static record RoleKey(String account, long character, boolean village) {
-  }
 }

@@ -193,3 +193,10 @@ CREATE TABLE IF NOT EXISTS character_quest_objective (
     PRIMARY KEY (character_id, quest_id, condition_type, condition_key),
     FOREIGN KEY (character_id, quest_id) REFERENCES character_quest(character_id, quest_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS solo_run_performance(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,kills INTEGER NOT NULL,hits INTEGER NOT NULL,deaths INTEGER NOT NULL,score INTEGER NOT NULL,tier TEXT NOT NULL,PRIMARY KEY(character_id,run_id));
+CREATE TABLE IF NOT EXISTS solo_clear_income(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,stage_id TEXT NOT NULL,tier TEXT NOT NULL,first_clear INTEGER NOT NULL,gold INTEGER NOT NULL,cash INTEGER NOT NULL,bound INTEGER NOT NULL,PRIMARY KEY(character_id,run_id));
+CREATE INDEX IF NOT EXISTS idx_solo_clear_progress ON solo_clear_income(character_id,stage_id);
+CREATE TABLE IF NOT EXISTS solo_revive_history(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,death_ordinal INTEGER NOT NULL,source TEXT NOT NULL,PRIMARY KEY(character_id,run_id,death_ordinal));
+CREATE TABLE IF NOT EXISTS solo_enhance_blessing(instance_id INTEGER PRIMARY KEY REFERENCES character_inventory(id) ON DELETE CASCADE,character_id INTEGER NOT NULL,misses INTEGER NOT NULL CHECK(misses BETWEEN 0 AND 10));
+CREATE TABLE IF NOT EXISTS solo_runtime_policy(id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL CHECK(enabled IN(0,1)));

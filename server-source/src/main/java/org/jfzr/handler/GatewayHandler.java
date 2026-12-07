@@ -12,7 +12,6 @@ import org.jfzr.protocol.ClientLogon;
 import org.jfzr.protocol.GameBatch;
 import org.jfzr.protocol.LoginBusinessFrames;
 import org.jfzr.protocol.Packet;
-import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.util.Hex;
@@ -44,7 +43,7 @@ public final class GatewayHandler implements StageHandler {
 
   @Override
   public void onRawData(Session var1, byte[] var2, int var3) {
-    log.info("[Gateway] \u539f\u59cb {} \u5b57\u8282: {}", var3, Hex.toHex(var2, 0, Math.min(var3, 96)));
+    log.info("[Gateway] \u539f\u59cb {} \u5b57\u8282: {}", var3, "[omitted]");
   }
 
   @Override
@@ -129,7 +128,7 @@ public final class GatewayHandler implements StageHandler {
       }
 
       var1.account(var4);
-      AccountRegistry.login(var4);
+
       var1.accountId(hashAccount(var4));
       log.info("[Gateway] \u2605 LogOn: account='{}' local={} credential=redacted", var4, var6);
       this.ctx.accounts().findOrCreate(var4, "");
@@ -139,7 +138,7 @@ public final class GatewayHandler implements StageHandler {
         try {
           long var18 = this.ctx.accounts().findOrCreate(var4, "").id();
           FeatureDb.Vip var9 = new FeatureDb(this.ctx.database()).vip(var18);
-          LocalDateTime var10 = FeaturePackets.parseExpire(var9.membershipExpire());
+          LocalDateTime var10 = FeaturePackets.parseExpire(org.jfzr.balance.SoloQuality.effectiveMembership(this.ctx.database(),var18,var9.membershipExpire()));
           boolean var11 = var10 != null && var10.isAfter(LocalDateTime.now());
           byte[] var12 = FeaturePackets.membership(0, var11, var10);
           this.ctx.sendPacket(var1, new Packet(17975, var12));
@@ -251,7 +250,6 @@ public final class GatewayHandler implements StageHandler {
 
   @Override
   public void onDisconnect(Session var1) {
-    this.loginFrames.release(var1);
     log.info("[Gateway] \u65ad\u5f00 account='{}'", var1.account());
   }
 }

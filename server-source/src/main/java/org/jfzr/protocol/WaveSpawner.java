@@ -15,10 +15,18 @@ import org.slf4j.LoggerFactory;
 
 public final class WaveSpawner {
   private static final Logger log = LoggerFactory.getLogger(WaveSpawner.class);
-  private static final String RES_ROOT = System.getProperty("jfzr.resourceRoot", "D:\\game\\\u75be\u98ce\u4e4b\u5203-\u96f6\\Resource");
+  private static volatile String RES_ROOT = org.jfzr.config.ServerConfig.load().effectiveResourceRoot();
   private static final Map<String, List<WaveSpawner.WaveGroup>> CACHE = new LinkedHashMap<>();
   private static volatile String NPC_XML;
   private static final Object NPC_LOCK = new Object();
+
+  public static synchronized void bindResourceRoot(String root) {
+    String normalized = Path.of(root).toAbsolutePath().normalize().toString();
+    if (!normalized.equals(RES_ROOT)) {
+      RES_ROOT = normalized;
+      CACHE.clear(); synchronized (NPC_LOCK) { NPC_XML = null; }
+    }
+  }
 
   private WaveSpawner() {
   }
@@ -177,7 +185,7 @@ public final class WaveSpawner {
       synchronized (NPC_LOCK) {
         if (NPC_XML == null) {
           StringBuilder var2 = new StringBuilder();
-          String var3 = System.getProperty("jfzr.resourceRoot", "D:\\game\\\u75be\u98ce\u4e4b\u5203-\u96f6\\Resource");
+          String var3 = RES_ROOT;
           Path var4 = Path.of(var3, "Common", "Database", "NpcList");
           if (Files.isDirectory(var4)) {
             try (Stream<Path> var5 = Files.walk(var4)) {

@@ -25,6 +25,39 @@ public final class FeatureDb {
     this.db = var1;
   }
 
+  public String displayMembership(FeatureDb.Vip raw){return org.jfzr.balance.SoloQuality.effectiveMembership(db,raw.accountId(),raw.membershipExpire());}
+  public boolean soloEnabled(){return db.solo().enabled();}
+  // Embedded single-player currency only. Read ownership, price and delivery capacity inside one lock.
+  public FeatureService.Result soloPurchase(long account,long character,String id) {
+    try(var c=db.open();var tx=c.createStatement()){
+      tx.execute("BEGIN IMMEDIATE");
+      try{
+        int cash,cls;
+        try(var q=c.prepareStatement("SELECT a.cash_point,ch.class_id FROM account a JOIN game_character ch ON ch.account_id=a.id WHERE a.id=? AND ch.id=?")){
+          q.setLong(1,account);q.setLong(2,character);try(var r=q.executeQuery()){if(!r.next())throw new IllegalStateException("No shop owner");cash=r.getInt(1);cls=r.getInt(2);}}
+        long row;String item;int units,price,limit,accountLimit;
+        try(var q=c.prepareStatement("SELECT item_row_id,item_id,item_count,price_point,purchase_limit,account_max_quantity,usable_class,product_type,is_cash_usable,on_shelf,purchase_interval,sale_period_start,sale_period_end FROM cash_product WHERE product_id=?")){
+          q.setString(1,id);try(var r=q.executeQuery()){
+            if(!r.next() || r.getInt(10)!=1||r.getInt(9)!=1||r.getInt(8)!=1||r.getInt(7)!=0&&r.getInt(7)!=cls ||r.getInt(11)!=0 ||r.getString(12)!=null&&!r.getString(12).isBlank()||r.getString(13)!=null&&!r.getString(13).isBlank()){
+              tx.execute("ROLLBACK");return new FeatureService.Result(false,"UNAVAILABLE","此商品不适用于当前角色或活动。",cash);}
+            row=r.getLong(1);item=r.getString(2);units=r.getInt(3);price=r.getInt(4);limit=r.getInt(5);accountLimit=r.getInt(6);
+          }
+        }
+        if(price<1||units<1||units>9999||row<=0||cash<price){tx.execute("ROLLBACK");return new FeatureService.Result(false,"NO_CASH","点券不足或商品配置无效。",cash);}
+        try(var q=c.prepareStatement("SELECT (SELECT COUNT(*) FROM character_cash_storage WHERE character_id=? AND status='STORED'),(SELECT COUNT(*) FROM cash_purchase_log WHERE character_id=? AND product_id=? AND result='OK'),(SELECT COUNT(*) FROM cash_purchase_log WHERE account_id=? AND product_id=? AND result='OK')")){
+          q.setLong(1,character);q.setLong(2,character);q.setString(3,id);q.setLong(4,account);q.setString(5,id);try(var r=q.executeQuery()){
+            r.next();if(r.getInt(1)>=FeatureConfig.STORAGE_CAP||limit>0&&r.getInt(2)>=limit||accountLimit>0&&r.getInt(3)>=accountLimit){tx.execute("ROLLBACK");return new FeatureService.Result(false,"LIMIT","保存箱已满或超出购买限额。",cash);}
+          }
+        }
+        int slot=nextSlotIndex(c,character,"PURCHASE");
+        try(var q=c.prepareStatement("INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,status,tab,slot_index,stack_count) VALUES(?,?,?,?,'STORED','PURCHASE',?,?)")){
+          q.setLong(1,character);q.setLong(2,row);q.setString(3,item);q.setString(4,id);q.setInt(5,slot);q.setInt(6,units);q.executeUpdate();}
+        try(var q=c.prepareStatement("UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?")){q.setInt(1,price);q.setLong(2,account);q.setInt(3,price);if(q.executeUpdate()!=1)throw new IllegalStateException("Wallet changed while checking out");}
+        try(var q=c.prepareStatement("INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,cash_point_after,result) VALUES(?,?,?,?,?,'OK')")){q.setLong(1,account);q.setLong(2,character);q.setString(3,id);q.setInt(4,price);q.setInt(5,cash-price);q.executeUpdate();}
+        tx.execute("COMMIT");return new FeatureService.Result(true,"OK","购买成功",cash-price);
+      }catch(Exception e){tx.execute("ROLLBACK");throw e;}
+    }catch(Exception ex){throw new IllegalStateException("Local-currency checkout failed",ex);}
+  }
   public List<String> suppressedTutorialNotices() {
     ArrayList var1 = new ArrayList();
 

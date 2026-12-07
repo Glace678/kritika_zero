@@ -3,7 +3,6 @@ package org.jfzr.game;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
-import org.jfzr.protocol.CombatHandler;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -72,7 +71,7 @@ public final class TownTravelSync {
         var1.currentStage(var3);
         var1.combatSector(var10);
         var1.combatBossSector(false);
-        CombatHandler.resetSectorClear();
+        var1.leaveStageRoom();
         var0.progress().recordVillageEnter(var8.id(), var3);
         if (var2.opcode() == 59232) {
           var0.sendPacket(var1, new Packet(58399, new PacketWriter().u32(0L).toByteArray()));

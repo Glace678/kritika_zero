@@ -99,14 +99,17 @@ public final class GameContext implements AutoCloseable {
   private final FrameCodec frameCodec;
   private final LoginBusinessFrames loginFrames;
   private final Set<Integer> unhandledOpcodes = ConcurrentHashMap.newKeySet();
-  private static final Object FRAME_LOG_LOCK = new Object();
-  private static BufferedWriter frameLog;
+  private final Object FRAME_LOG_LOCK = new Object();
+  private BufferedWriter frameLog;
   private static final Set<Integer> OTHER_ACTOR_OPCODES = Set.of(1477);
   private static final String OFFICIAL_ROLE = "\u6d6e\u751f\u5982\u68a6\u5f61";
 
   private GameContext(ServerConfig var1, Database var2) {
     this.config = var1;
     this.database = var2;
+    NpcClassifier.bindResourceRoot(var1.effectiveResourceRoot());
+    org.jfzr.protocol.WarpGateTable.bindResourceRoot(var1.effectiveResourceRoot());
+    org.jfzr.protocol.WaveSpawner.bindResourceRoot(var1.effectiveResourceRoot());
     NpcClassifier.bindDatabase(var2);
     this.accounts = new AccountDao(var2);
     this.characters = new CharacterDao(var2);
@@ -157,8 +160,9 @@ public final class GameContext implements AutoCloseable {
   }
 
   public static GameContext create(ServerConfig var0) {
-    Database var1 = new Database(var0.databasePath());
+    Database var1 = new Database(var0.databasePath(), var0.soloBalance());
     var1.applySchema();
+    org.jfzr.balance.SoloQuality.activate(var1);
     EquipmentMigration.apply(var1, var0.resourceRoot());
     GameplayMigration.apply(var1, var0.resourceRoot());
     FeatureSchema.apply(var1);
@@ -182,7 +186,8 @@ public final class GameContext implements AutoCloseable {
     return this.frameUids.frameUidOf(var1);
   }
 
-  private static void appendFrameHex(Session var0, int var1, byte[] var2) {
+  private void appendFrameHex(Session var0, int var1, byte[] var2) {
+    if (!Boolean.getBoolean("jfzr.diagnostics.frames") || org.jfzr.protocol.FramePrivacy.sensitive(var1)) return;
     if (!Boolean.getBoolean("jfzr.trace.frames")) return;
     try {
       StringBuilder var3 = new StringBuilder(var2.length * 2 + 32);
@@ -397,16 +402,15 @@ public final class GameContext implements AutoCloseable {
         var3 = (int)var4.u32();
       }
 
-      CombatHandler.noteFrame(var1, 0, var2.opcode(), var2.body());
+      var1.stageRoom().combat().noteFrame(var1, 0, var2.opcode(), var2.body());
       MonsterLootSync.noteSpawn(this, var1, var2);
       if (var3 != 0 && this.stageInfos.bossNpc(var1.currentStage(), var1.combatSector(), var1.questNpcId(var3))) {
-        CombatHandler.setBossSerial(var3);
+        var1.stageRoom().combat().setBossSerial(var3);
       }
 
       byte[] var10 = var2.body();
-      byte[] var12 = FrameCodec.tail(var2.opcode(), var10);
-      byte[] var6 = var1.cryptEnabled() ? var1.enc().encode(var12, 0, var12.length) : var12;
-      byte[] var7 = FrameCodec.assemble(21984, var2.opcode(), var6);
+      byte[] var7 = FrameCodec.packetBuffer(21984, var2.opcode(), var10);
+      if (var1.cryptEnabled()) var1.enc().encodeInPlace(var7,4,var7.length-4);
       var1.countTx(var7.length);
       var1.countTxFrame();
       appendFrameHex(var1, var2.opcode(), var2.body());
@@ -416,7 +420,7 @@ public final class GameContext implements AutoCloseable {
           var1,
           Integer.toHexString(var2.opcode()).toUpperCase(),
           var7.length,
-          Hex.toHex(var10, 0, Math.min(var10.length, 96)),
+          org.jfzr.protocol.FramePrivacy.preview(var2.opcode(), var10),
           var1.cryptEnabled() ? "(\u5df2\u52a0\u5bc6)" : "(\u660e\u6587)"
         }
       );
