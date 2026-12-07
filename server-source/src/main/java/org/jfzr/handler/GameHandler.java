@@ -120,6 +120,7 @@ public final class GameHandler implements StageHandler {
   private static final int OP_STAGE_CLEAR = 15295;
   private static final int F_STAGE_CLEAR = 8773;
   private static final int F_ALL_LOAD_END = 5623;
+  private static final int F_VILLAGE_LOAD_END = 12378;
   private static final int OP_REQUEST_PROJECTILE_HIT = 42680;
   private static final int OP_USE_SKILL = 43422;
   private static final int OP_SKILL_ACTION_SYNC = 16108;
@@ -800,6 +801,10 @@ public final class GameHandler implements StageHandler {
       var1.postEnterSent(false);
       var1.currentStage(var4.id());
       var1.villageEntry("VILLAGE".equals(var4.type()));
+      if (var1.villageEntry()) {
+        var1.villageASent(false);
+        var1.villageCSent(false);
+      }
       var1.dungeonDifficulty(var3.difficulty());
       var1.nextStageEntry(var6 && !var7 && !Objects.equals(var10, var4.id()));
       if (!var1.villageEntry() && (var9 || var5 || var3.restart() || !Objects.equals(var10, var4.id()))) {
@@ -1462,6 +1467,10 @@ public final class GameHandler implements StageHandler {
           this.ctx.sendPacket(var1, var8);
           var6++;
         }
+
+        // Dedicated VillageLoadEnd (0x305A / 12378) sender matching schedule #702 (suppressed in TRACK4_OMIT).
+        this.ctx.sendPacket(var1, new Packet(F_VILLAGE_LOAD_END, new byte[0]));
+        log.info("[Game]   \u2605\u5df2\u4e0b\u53d1 0x305A VillageLoadEnd (0B) \u2014\u2014 \u901a\u77e5\u5ba2\u6237\u7aef\u5173\u95ed\u57ce\u9547\u52a0\u8f7d\u9875");
 
         for (int var13 = 653; var13 <= 738; var13++) {
           int var14 = ServerFrameCatalog.opcodeAt(var13);
