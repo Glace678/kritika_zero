@@ -340,8 +340,8 @@ public final class QuestDao {
 
   public void archiveCompleted(long var1, String var3, String var4, String var5) {
     try {
-      try (Connection var6 = this.db.open()) {
-        var6.setAutoCommit(false);
+      try (Connection var6 = this.db.open(); Statement tx = var6.createStatement()) {
+        tx.execute("BEGIN IMMEDIATE");
 
         try {
           try (PreparedStatement var7 = var6.prepareStatement(
@@ -364,9 +364,13 @@ public final class QuestDao {
             var18.executeUpdate();
           }
 
-          var6.commit();
+          tx.execute("COMMIT");
         } catch (Exception var15) {
-          var6.rollback();
+          try {
+            tx.execute("ROLLBACK");
+          } catch (Exception suppressed) {
+            var15.addSuppressed(suppressed);
+          }
           throw var15;
         }
       }
@@ -679,8 +683,8 @@ public final class QuestDao {
 
     try {
       boolean var22;
-      try (Connection var5 = this.db.open()) {
-        var5.setAutoCommit(false);
+      try (Connection var5 = this.db.open(); Statement tx = var5.createStatement()) {
+        tx.execute("BEGIN IMMEDIATE");
 
         try {
           int var6;
@@ -714,10 +718,14 @@ public final class QuestDao {
             }
           }
 
-          var5.commit();
+          tx.execute("COMMIT");
           var22 = var6 != 0;
         } catch (Exception var17) {
-          var5.rollback();
+          try {
+            tx.execute("ROLLBACK");
+          } catch (Exception suppressed) {
+            var17.addSuppressed(suppressed);
+          }
           throw var17;
         }
       }
@@ -749,8 +757,8 @@ public final class QuestDao {
       List var5 = this.killConditions(var4);
 
       try {
-        try (Connection var6 = this.db.open()) {
-          var6.setAutoCommit(false);
+        try (Connection var6 = this.db.open(); Statement tx = var6.createStatement()) {
+          tx.execute("BEGIN IMMEDIATE");
 
           try {
             String var7 = null;
@@ -770,9 +778,13 @@ public final class QuestDao {
               this.insertObjectives(var6, var1, var3, var5, "COMPLETABLE".equals(var7));
             }
 
-            var6.commit();
+            tx.execute("COMMIT");
           } catch (Exception var17) {
-            var6.rollback();
+            try {
+              tx.execute("ROLLBACK");
+            } catch (Exception suppressed) {
+              var17.addSuppressed(suppressed);
+            }
             throw var17;
           }
         }
@@ -909,8 +921,8 @@ public final class QuestDao {
   public void replaceNoticeList(long var1, List<String> var3) {
     if (var3.size() <= 8 && new HashSet(var3).size() == var3.size()) {
       try {
-        try (Connection var4 = this.db.open()) {
-          var4.setAutoCommit(false);
+        try (Connection var4 = this.db.open(); Statement tx = var4.createStatement()) {
+          tx.execute("BEGIN IMMEDIATE");
 
           try {
             try (PreparedStatement var5 = var4.prepareStatement("UPDATE character_quest SET on_notice=0,notice_order=NULL WHERE character_id=?")) {
@@ -931,9 +943,13 @@ public final class QuestDao {
               }
             }
 
-            var4.commit();
+            tx.execute("COMMIT");
           } catch (Exception var14) {
-            var4.rollback();
+            try {
+              tx.execute("ROLLBACK");
+            } catch (Exception suppressed) {
+              var14.addSuppressed(suppressed);
+            }
             throw var14;
           }
         }
@@ -950,8 +966,8 @@ public final class QuestDao {
   public boolean recordKill(long var1, String var3, String var4, String var5) {
     try {
       boolean var21;
-      try (Connection var6 = this.db.open()) {
-        var6.setAutoCommit(false);
+      try (Connection var6 = this.db.open(); Statement tx = var6.createStatement()) {
+        tx.execute("BEGIN IMMEDIATE");
 
         try {
           int var7 = 0;
@@ -980,10 +996,14 @@ public final class QuestDao {
             }
           }
 
-          var6.commit();
+          tx.execute("COMMIT");
           var21 = var7 > 0;
         } catch (Exception var16) {
-          var6.rollback();
+          try {
+            tx.execute("ROLLBACK");
+          } catch (Exception suppressed) {
+            var16.addSuppressed(suppressed);
+          }
           throw var16;
         }
       }
@@ -997,8 +1017,8 @@ public final class QuestDao {
   public boolean submit(long var1, String var3) {
     try {
       boolean var21;
-      try (Connection var4 = this.db.open()) {
-        var4.setAutoCommit(false);
+      try (Connection var4 = this.db.open(); Statement tx = var4.createStatement()) {
+        tx.execute("BEGIN IMMEDIATE");
 
         try {
           int var5;
@@ -1028,10 +1048,14 @@ public final class QuestDao {
             }
           }
 
-          var4.commit();
+          tx.execute("COMMIT");
           var21 = var5 > 0;
         } catch (Exception var16) {
-          var4.rollback();
+          try {
+            tx.execute("ROLLBACK");
+          } catch (Exception suppressed) {
+            var16.addSuppressed(suppressed);
+          }
           throw var16;
         }
       }

@@ -68,8 +68,8 @@ public final class ClassSkillDao {
     }
 
     try {
-      try (Connection var22 = this.db.open()) {
-        var22.setAutoCommit(false);
+      try (Connection var22 = this.db.open(); java.sql.Statement tx = var22.createStatement()) {
+        tx.execute("BEGIN IMMEDIATE");
 
         try {
           try (PreparedStatement var8 = var22.prepareStatement("SELECT 1 FROM character_skill WHERE character_id=? LIMIT 1")) {
@@ -80,7 +80,7 @@ public final class ClassSkillDao {
                 repairInitialSkillRows(var22, var1, var4);
                 initializeMissingDefaultSlots(var22, var1, var5);
                 SkillGrowthDao.synchronize(var22, var1);
-                var22.commit();
+                tx.execute("COMMIT");
                 return;
               }
             }
@@ -107,9 +107,13 @@ public final class ClassSkillDao {
 
           SkillGrowthDao.synchronize(var22, var1);
           initializeMissingDefaultSlots(var22, var1, var5);
-          var22.commit();
+          tx.execute("COMMIT");
         } catch (Exception var19) {
-          var22.rollback();
+          try {
+            tx.execute("ROLLBACK");
+          } catch (Exception suppressed) {
+            var19.addSuppressed(suppressed);
+          }
           throw var19;
         }
       }
@@ -564,50 +568,59 @@ public final class ClassSkillDao {
         Integer var5 = var4 >= 1 ? var4 : null;
 
         try {
-          try (Connection var6 = this.db.open()) {
-            var6.setAutoCommit(false);
-            Integer var7 = null;
+          try (Connection var6 = this.db.open(); java.sql.Statement tx = var6.createStatement()) {
+            tx.execute("BEGIN IMMEDIATE");
+            try {
+              Integer var7 = null;
 
-            try (PreparedStatement var8 = var6.prepareStatement("SELECT slot_order FROM character_skill WHERE character_id = ? AND skill_id = ?")) {
-              var8.setLong(1, var1);
-              var8.setString(2, var3);
+              try (PreparedStatement var8 = var6.prepareStatement("SELECT slot_order FROM character_skill WHERE character_id = ? AND skill_id = ?")) {
+                var8.setLong(1, var1);
+                var8.setString(2, var3);
 
-              try (ResultSet var9 = var8.executeQuery()) {
-                if (var9.next()) {
-                  var7 = (Integer)var9.getObject(1);
-                }
-              }
-            }
-
-            String var26 = null;
-            if (var5 != null) {
-              try (PreparedStatement var27 = var6.prepareStatement(
-                  "SELECT skill_id FROM character_skill WHERE character_id = ? AND slot_order = ? AND skill_id <> ?"
-                )) {
-                var27.setLong(1, var1);
-                var27.setInt(2, var5);
-                var27.setString(3, var3);
-
-                try (ResultSet var10 = var27.executeQuery()) {
-                  if (var10.next()) {
-                    var26 = var10.getString(1);
+                try (ResultSet var9 = var8.executeQuery()) {
+                  if (var9.next()) {
+                    var7 = (Integer)var9.getObject(1);
                   }
                 }
               }
-            }
 
-            try (PreparedStatement var28 = var6.prepareStatement("UPDATE character_skill SET slot_order = NULL WHERE character_id = ? AND skill_id = ?")) {
-              var28.setLong(1, var1);
-              var28.setString(2, var3);
-              var28.executeUpdate();
-            }
+              String var26 = null;
+              if (var5 != null) {
+                try (PreparedStatement var27 = var6.prepareStatement(
+                    "SELECT skill_id FROM character_skill WHERE character_id = ? AND slot_order = ? AND skill_id <> ?"
+                  )) {
+                  var27.setLong(1, var1);
+                  var27.setInt(2, var5);
+                  var27.setString(3, var3);
 
-            if (var26 != null) {
-              this.applySlot(var6, var1, var26, var7);
-            }
+                  try (ResultSet var10 = var27.executeQuery()) {
+                    if (var10.next()) {
+                      var26 = var10.getString(1);
+                    }
+                  }
+                }
+              }
 
-            this.applySlot(var6, var1, var3, var5);
-            var6.commit();
+              try (PreparedStatement var28 = var6.prepareStatement("UPDATE character_skill SET slot_order = NULL WHERE character_id = ? AND skill_id = ?")) {
+                var28.setLong(1, var1);
+                var28.setString(2, var3);
+                var28.executeUpdate();
+              }
+
+              if (var26 != null) {
+                this.applySlot(var6, var1, var26, var7);
+              }
+
+              this.applySlot(var6, var1, var3, var5);
+              tx.execute("COMMIT");
+            } catch (Exception inner) {
+              try {
+                tx.execute("ROLLBACK");
+              } catch (Exception suppressed) {
+                inner.addSuppressed(suppressed);
+              }
+              throw inner;
+            }
           }
         } catch (Exception var25) {
           throw new IllegalStateException("\u5199\u6280\u80fd\u680f\u4f4d\u5931\u8d25: " + var1 + "/" + var3 + "/" + var4, var25);
@@ -639,18 +652,27 @@ public final class ClassSkillDao {
 
   public void clearSlotOrder(long var1, String var3) {
     try {
-      try (Connection var4 = this.db.open()) {
-        var4.setAutoCommit(false);
+      try (Connection var4 = this.db.open(); java.sql.Statement tx = var4.createStatement()) {
+        tx.execute("BEGIN IMMEDIATE");
 
-        try (PreparedStatement var5 = var4.prepareStatement(
-            "UPDATE character_skill SET slot_order = NULL, updated_at = CURRENT_TIMESTAMP WHERE character_id = ? AND skill_id = ?"
-          )) {
-          var5.setLong(1, var1);
-          var5.setString(2, var3);
-          var5.executeUpdate();
+        try {
+          try (PreparedStatement var5 = var4.prepareStatement(
+              "UPDATE character_skill SET slot_order = NULL, updated_at = CURRENT_TIMESTAMP WHERE character_id = ? AND skill_id = ?"
+            )) {
+            var5.setLong(1, var1);
+            var5.setString(2, var3);
+            var5.executeUpdate();
+          }
+
+          tx.execute("COMMIT");
+        } catch (Exception inner) {
+          try {
+            tx.execute("ROLLBACK");
+          } catch (Exception suppressed) {
+            inner.addSuppressed(suppressed);
+          }
+          throw inner;
         }
-
-        var4.commit();
       }
     } catch (Exception var12) {
       throw new IllegalStateException("\u6e05\u6280\u80fd\u680f\u4f4d\u5931\u8d25: " + var1 + "/" + var3, var12);
@@ -688,33 +710,42 @@ public final class ClassSkillDao {
     } else {
       try {
         String var20;
-        try (Connection var4 = this.db.open()) {
-          var4.setAutoCommit(false);
-          String var5 = null;
+        try (Connection var4 = this.db.open(); java.sql.Statement tx = var4.createStatement()) {
+          tx.execute("BEGIN IMMEDIATE");
+          try {
+            String var5 = null;
 
-          try (PreparedStatement var6 = var4.prepareStatement("SELECT skill_id FROM character_skill WHERE character_id = ? AND slot_order = ?")) {
-            var6.setLong(1, var1);
-            var6.setInt(2, var3);
+            try (PreparedStatement var6 = var4.prepareStatement("SELECT skill_id FROM character_skill WHERE character_id = ? AND slot_order = ?")) {
+              var6.setLong(1, var1);
+              var6.setInt(2, var3);
 
-            try (ResultSet var7 = var6.executeQuery()) {
-              if (var7.next()) {
-                var5 = var7.getString(1);
+              try (ResultSet var7 = var6.executeQuery()) {
+                if (var7.next()) {
+                  var5 = var7.getString(1);
+                }
               }
             }
-          }
 
-          if (var5 != null) {
-            try (PreparedStatement var19 = var4.prepareStatement(
-                "UPDATE character_skill SET slot_order = NULL, updated_at = CURRENT_TIMESTAMP WHERE character_id = ? AND skill_id = ?"
-              )) {
-              var19.setLong(1, var1);
-              var19.setString(2, var5);
-              var19.executeUpdate();
+            if (var5 != null) {
+              try (PreparedStatement var19 = var4.prepareStatement(
+                  "UPDATE character_skill SET slot_order = NULL, updated_at = CURRENT_TIMESTAMP WHERE character_id = ? AND skill_id = ?"
+                )) {
+                var19.setLong(1, var1);
+                var19.setString(2, var5);
+                var19.executeUpdate();
+              }
             }
-          }
 
-          var4.commit();
-          var20 = var5;
+            tx.execute("COMMIT");
+            var20 = var5;
+          } catch (Exception inner) {
+            try {
+              tx.execute("ROLLBACK");
+            } catch (Exception suppressed) {
+              inner.addSuppressed(suppressed);
+            }
+            throw inner;
+          }
         }
 
         return var20;

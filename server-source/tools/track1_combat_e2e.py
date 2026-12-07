@@ -104,7 +104,23 @@ return table.concat(out,"\n")
 '''
 
 def lua_reference(root):
-    lib=ctypes.util.find_library("lua5.4") or ctypes.util.find_library("lua5.3")
+    candidates = [
+        os.environ.get("LUA_LIB"),
+        ctypes.util.find_library("lua5.4"),
+        ctypes.util.find_library("lua54"),
+        ctypes.util.find_library("lua5.3"),
+        ctypes.util.find_library("lua53"),
+    ]
+    if os.name == "nt":
+        candidates += ["lua54.dll", "lua5.4.dll", "lua53.dll", "lua5.3.dll"]
+    lib = None
+    for cand in dict.fromkeys(filter(None, candidates)):
+        try:
+            ctypes.CDLL(cand)
+            lib = cand
+            break
+        except OSError:
+            continue
     if not lib: raise RuntimeError("A local Lua 5.3/5.4 runtime is required for the independent oracle")
     l=ctypes.CDLL(lib);P=ctypes.c_void_p;I=ctypes.c_int;S=ctypes.c_char_p
     def fn(name,args,ret):
