@@ -54,6 +54,21 @@ public class Phase3Fixture {
         ok(r.removed().size()==1&&!r.grants().isEmpty());for(var g:r.grants())System.out.println("grant="+g.item().itemId()+":"+g.added());}
       case "identify","reforge"->{var svc=new RepairAndOptionService(d,root);long id=Long.parseLong(args[4]);Long catalyst=mode.equals("reforge")?Long.valueOf(args[5]):null;
         var r=svc.identify(owner,id,catalyst,4447L);ok(!r.rolls().isEmpty());System.out.println("slots="+r.rolls().size());}
+      case "panel"->{long target=Long.parseLong(args[4]);String cls;int level;
+        try(var c=d.open();var q=c.prepareStatement("SELECT ci.Id,ch.level FROM game_character ch JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE ch.id=? ORDER BY ci.row_id LIMIT 1")){
+            q.setLong(1,owner);try(var r=q.executeQuery()){ok(r.next());cls=r.getString(1);level=r.getInt(2);}}
+        var eq=new org.jfzr.data.dao.EquipmentDao(d,root.toString()).snapshot(owner);
+        var head=eq.items().stream().filter(x->x.inventoryId()==target).findFirst().orElseThrow();
+        var without=new org.jfzr.data.dao.EquipmentSnapshot(owner,eq.items().stream().filter(x->x.inventoryId()!=target).toList(),"qa-without-target",eq.slotIndices());
+        var calc=new org.jfzr.game.PlayerStatusCalculator(d,root.toString());var live=calc.calculate(cls,level,eq).values();var bare=calc.calculate(cls,level,without).values();
+        int changed=0;
+        try(var c=d.open();var q=c.prepareStatement("SELECT status_key,value FROM equipment_instance_status WHERE instance_id=? AND kind='STATUS' AND source='p3:SDB-identify'")){
+            q.setLong(1,target);try(var r=q.executeQuery()){while(r.next()){
+                String key=r.getString(1);double value=r.getDouble(2);ok(head.status().containsKey(key)&&head.status().get(key)==(float)value);
+                ok(live.containsKey(key));if(!Objects.equals(live.get(key),bare.get(key)))changed++;
+                System.out.println("panel="+key+":"+live.get(key));
+            }}}
+        ok(changed>0);}
       case "wear"->{var svc=new RepairAndOptionService(d,root);svc.wear(owner,Long.parseLong(args[4]),RepairAndOptionService.Wear.ARMOR_HIT);}
       case "repairRace"->{var svc=new RepairAndOptionService(d,root);long id=Long.parseLong(args[4]);ok(race(()->!svc.repair(owner,id).repaired().isEmpty())==1);}
       case "mailRace"->{var s=new MailService(d);long id=Long.parseLong(args[4]);ok(race(()->{s.claim(owner,id);return true;})==1);}
@@ -225,7 +240,14 @@ def main():
             eqtab,es,it=q("SELECT equip_tab,slot_index,inventory_tab FROM equipment_slot_map WHERE slot='HEAD' AND tab_index=0 AND enabled=1")[0]
             itab,slot,*_=by_id(iid)[0];loc=wstr(eqtab)+struct.pack("<H",es)+wstr(it)+struct.pack("<H",slot)
             r.g.send(50234,loc);body,frames=r.g.until(52575);assert struct.unpack_from("<I",body)[0]==0 and by_id(iid)[0][4]==1
-            assert any(op==8730 for op,_ in frames),"Missing native actor-status update after equipping rolled item"
+            packet=next(payload for op,payload in reversed(frames) if op==8730)
+            serial,field,kind,num=struct.unpack_from("<IHHI",packet);assert serial and field==18230 and kind==52878 and len(packet)==12+12*num
+            decoded=dict(struct.iter_unpack("<Id",packet[12:]));expected={}
+            for line in run("panel",iid):
+                if line.startswith("panel="):
+                    key,val=line[6:].rsplit(":",1);expected[key]=float(val)
+            assert expected and all(decoded[item_hash(key.lower())]==v for key,v in expected.items())
+            report["rolled_panel_fields_verified"]=len(expected)
             run("wear",iid);damaged=by_id(iid)[0][2];assert 0<=damaged<target[2]
             reference,native=reference_fees(root,[(45,target[3],target[2],damaged)])
             w=wallet();r.g.send(0xd1e1,b"\x01");body,_=r.g.until(0x176e);assert body==bytes(4) and by_id(iid)[0][2]==target[2] and w-wallet()==reference[0]
