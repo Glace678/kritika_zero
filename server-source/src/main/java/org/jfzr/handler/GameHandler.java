@@ -2327,34 +2327,7 @@ public final class GameHandler implements StageHandler {
   }
 
   private void registerAvailableQuests(Session var1, boolean var2) {
-    CharacterDao.Character var3 = this.charOf(var1);
-    if (var3 != null) {
-      List var4;
-      String var5;
-      if (var2) {
-        var4 = this.ctx.quests().allQuestIds();
-        var5 = "\u5168\u8868\u626b\u63cf";
-      } else {
-        String var6 = var1.currentStage();
-        if (var6 == null || var6.isBlank()) {
-          log.info("[Game]   \uff08\u5f85\u63a5\u53d6\u767b\u8bb0\u8df3\u8fc7\uff1acurrentStage \u4e3a\u7a7a\uff09");
-          return;
-        }
-
-        var4 = this.ctx.quests().questsOfStage(var6);
-        var5 = "\u5173\u5361 " + var6;
-      }
-
-      try {
-        int var8 = this.ctx.quests().registerAvailable(var3.id(), var3.level(), var4);
-        log.info(
-          "[Game]   \u2605\u5f85\u63a5\u53d6\u767b\u8bb0\uff08{}\uff09\uff1a\u5019\u9009(\u5df2\u53bb\u91cd) {} \u4e2a \u21d2 \u65b0\u767b\u8bb0 {} \u4e2a\uff08\u89d2\u8272 {} lv{}\uff09",
-          new Object[]{var5, var4.size(), var8, var3.name(), var3.level()}
-        );
-      } catch (RuntimeException var7) {
-        log.warn("[Game]   \u5f85\u63a5\u53d6\u767b\u8bb0\u5931\u8d25: {}", var7.getMessage());
-      }
-    }
+    this.questSync.registerStageAvailable(var1, var2);
   }
 
   private void acceptFirstMainQuestIfNeeded(Session session) {

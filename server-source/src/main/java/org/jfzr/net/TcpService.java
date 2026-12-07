@@ -1,7 +1,9 @@
 package org.jfzr.net;
 
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.channel.AdaptiveRecvByteBufAllocator;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
@@ -11,6 +13,7 @@ import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.StageHandler;
 import org.jfzr.session.Stage;
@@ -45,6 +48,8 @@ public final class TcpService implements AutoCloseable {
         .option(ChannelOption.SO_REUSEADDR, true))
       .childOption(ChannelOption.TCP_NODELAY, true)
       .childOption(ChannelOption.SO_KEEPALIVE, true)
+      .childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, new WriteBufferWaterMark(32 * 1024, 128 * 1024))
+      .childOption(ChannelOption.RCVBUF_ALLOCATOR, new AdaptiveRecvByteBufAllocator(256, 2048, 65536))
       .childHandler(new ChannelInitializer<SocketChannel>() {
         {
           Objects.requireNonNull(TcpService.this);
@@ -68,20 +73,23 @@ public final class TcpService implements AutoCloseable {
 
   @Override
   public void close() {
-    try {
-      if (this.bindFuture != null) {
-        this.bindFuture.channel().close().sync();
-      }
-    } catch (InterruptedException var5) {
-      Thread.currentThread().interrupt();
-    } finally {
-      if (this.boss != null) {
-        this.boss.shutdownGracefully();
-      }
+    if (this.bindFuture != null) {
+      var channel = this.bindFuture.channel();
+      var close = channel.close();
+      if (!channel.eventLoop().inEventLoop()) close.awaitUninterruptibly(5, TimeUnit.SECONDS);
+    }
+    terminate(this.boss);
+    terminate(this.worker);
+  }
 
-      if (this.worker != null) {
-        this.worker.shutdownGracefully();
-      }
+  private static void terminate(EventLoopGroup group) {
+    if (group == null) return;
+    var stopped = group.shutdownGracefully(0, 5, TimeUnit.SECONDS);
+    for (var executor : group) {
+      if (executor.inEventLoop()) return; // Never wait for the current event loop itself.
+    }
+    if (!stopped.awaitUninterruptibly(5, TimeUnit.SECONDS)) {
+      log.warn("Timed out waiting for TCP event loops to terminate");
     }
   }
 }

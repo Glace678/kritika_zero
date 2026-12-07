@@ -1,6 +1,8 @@
 package org.jfzr.game;
 
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelFutureListener;
+import java.util.concurrent.RejectedExecutionException;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -35,6 +37,7 @@ import org.jfzr.data.dao.FrameUidDao;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.PopStageDao;
 import org.jfzr.data.dao.QuestDao;
+import org.jfzr.data.dao.QuestRuntimeDao;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.data.dao.WeaponUidDao;
@@ -68,6 +71,9 @@ import org.jfzr.protocol.TownCombatPowerSync;
 import org.jfzr.protocol.TutorialNoticeCodec;
 import org.jfzr.protocol.WhoAreYou;
 import org.jfzr.protocol.WorldStatusPush;
+import org.jfzr.net.KeepAliveScheduler;
+import org.jfzr.net.WireDiagnostics;
+import org.jfzr.net.WriteBatchScope;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.util.Hex;
@@ -93,6 +99,7 @@ public final class GameContext implements AutoCloseable {
   private final WeaponUidDao weaponUids;
   private final StageInfoDao stageInfos;
   private final QuestDao questDao;
+  private volatile QuestRuntimeDao stageQuestRuntime;
   private final PopStageDao popStageDao;
   private final EquipmentDao equipmentDao;
   private final PlayerStatusCalculator playerStatuses;
@@ -165,7 +172,7 @@ public final class GameContext implements AutoCloseable {
     org.jfzr.balance.SoloQuality.activate(var1);
     EquipmentMigration.apply(var1, var0.resourceRoot());
     GameplayMigration.apply(var1, var0.resourceRoot());
-    FeatureSchema.apply(var1);
+    FeatureSchema.apply(var1, var0.effectiveResourceRoot());
     GameContext var2 = new GameContext(var0, var1);
     Locale.load(var0.resourceRoot());
     WhoAreYou.selfCheck();
@@ -215,6 +222,19 @@ public final class GameContext implements AutoCloseable {
 
   public Database database() {
     return this.database;
+  }
+
+  QuestRuntimeDao stageQuestRuntime() {
+    // GameHandler owns the first QuestSync before listener startup. Short-lived
+    // QuestSync helpers (for example, level-up restore) must never rebuild this.
+    QuestRuntimeDao current = this.stageQuestRuntime;
+    if (current != null) return current;
+    synchronized (this) {
+      if (this.stageQuestRuntime == null) {
+        this.stageQuestRuntime = new QuestRuntimeDao(this.database, true);
+      }
+      return this.stageQuestRuntime;
+    }
   }
 
   public AccountDao accounts() {
@@ -316,6 +336,27 @@ public final class GameContext implements AutoCloseable {
     }
   }
 
+  public WriteBatchScope writeBatch(Session session) {
+    return WriteBatchScope.open(session.channel());
+  }
+
+  /** Queue cross-channel writes before any session-sensitive frame processing. */
+  private static boolean enqueueIfOffLoop(Session session, Runnable task) {
+    if (session.channel().eventLoop().inEventLoop()) return false;
+    try {
+      session.channel().eventLoop().execute(() -> {
+        if (session.channel().isActive()) task.run();
+      });
+    } catch (RejectedExecutionException stopped) {
+      session.channel().close();
+    }
+    return true;
+  }
+
+  private static Packet detached(Packet packet) {
+    return new Packet(packet.opcode(), packet.body() == null ? null : packet.body().clone());
+  }
+
   public void sendPacket(Session var1, Packet var2) {
     this.sendPacket(var1, var2, false);
   }
@@ -325,6 +366,11 @@ public final class GameContext implements AutoCloseable {
   }
 
   private void sendPacket(Session var1, Packet var2, boolean var3) {
+    if (var1 == null) return;
+    if (!var1.channel().eventLoop().inEventLoop()) {
+      Packet copy = detached(var2);
+      if (enqueueIfOffLoop(var1, () -> this.sendPacket(var1, copy, var3))) return;
+    }
     if (!ProgressionSync.isCapturedExperience(this, var1, var2)) {
       var2 = NpcVitalSync.rewrite(this, var1, var2);
       var2 = ProgressionSync.rewrite(this, var1, var2);
@@ -347,7 +393,7 @@ public final class GameContext implements AutoCloseable {
         }
       }
 
-      if (var2.opcode() == 60812) {
+      if (var2.opcode() == 60812 && WireDiagnostics.frames()) {
         byte[] var4 = var2.body();
         long var5 = -1L;
         if (var4 != null && var4.length >= 279) {
@@ -368,13 +414,17 @@ public final class GameContext implements AutoCloseable {
         var2 = InventoryItemMetadataSync.rewrite(this, var1, var2);
       }
 
-      if (var1 == null || var1.gate() == null || !var1.gate().intercept(var2.opcode(), var2.body())) {
+      if (var1.gate() == null || !var1.gate().intercept(var2.opcode(), var2.body())) {
         this.sendRaw(var1, var2);
       }
     }
   }
 
   public void sendRaw(Session var1, Packet var2) {
+    if (!var1.channel().eventLoop().inEventLoop()) {
+      Packet copy = detached(var2);
+      if (enqueueIfOffLoop(var1, () -> this.sendRaw(var1, copy))) return;
+    }
     if (var2.opcode() == 7641) {
       QuestSync.beforeActor(this, var1);
     }
@@ -413,18 +463,20 @@ public final class GameContext implements AutoCloseable {
       if (var1.cryptEnabled()) var1.enc().encodeInPlace(var7,4,var7.length-4);
       var1.countTx(var7.length);
       var1.countTxFrame();
-      appendFrameHex(var1, var2.opcode(), var2.body());
-      log.info(
-        "[{}] \u53d1\u5e27 op=0x{} len={} body={} {}",
-        new Object[]{
-          var1,
-          Integer.toHexString(var2.opcode()).toUpperCase(),
-          var7.length,
-          org.jfzr.protocol.FramePrivacy.preview(var2.opcode(), var10),
-          var1.cryptEnabled() ? "(\u5df2\u52a0\u5bc6)" : "(\u660e\u6587)"
-        }
-      );
-      var1.channel().writeAndFlush(Unpooled.wrappedBuffer(var7));
+      if (WireDiagnostics.frames()) {
+        appendFrameHex(var1, var2.opcode(), var2.body());
+        log.info(
+          "[{}] \u53d1\u5e27 op=0x{} len={} body={} {}",
+          new Object[]{
+            var1,
+            Integer.toHexString(var2.opcode()).toUpperCase(),
+            var7.length,
+            org.jfzr.protocol.FramePrivacy.preview(var2.opcode(), var10),
+            var1.cryptEnabled() ? "(\u5df2\u52a0\u5bc6)" : "(\u660e\u6587)"
+          }
+        );
+      }
+      WriteBatchScope.write(var1.channel(), var7);
       ActorEquipmentStatusSync.afterPacket(this, var1, var2);
       ProgressionSync.afterPacket(this, var1, var2);
       GuildSync.afterPacket(this, var1, var2);
@@ -497,8 +549,12 @@ public final class GameContext implements AutoCloseable {
   }
 
   public void sendRaw(Session var1, byte[] var2) {
+    if (!var1.channel().eventLoop().inEventLoop()) {
+      byte[] copy = var2.clone();
+      if (enqueueIfOffLoop(var1, () -> this.sendRaw(var1, copy))) return;
+    }
     var1.countTx(var2.length);
-    var1.channel().writeAndFlush(Unpooled.wrappedBuffer(var2));
+    WriteBatchScope.write(var1.channel(), var2);
   }
 
   public void sendWorldStatus(Session var1) {
@@ -512,6 +568,7 @@ public final class GameContext implements AutoCloseable {
   }
 
   public void sendWhoAreYou(Session var1, int var2) {
+    if (enqueueIfOffLoop(var1, () -> this.sendWhoAreYou(var1, var2))) return;
     byte[] var3 = WhoAreYou.buildBody(var2, -118295816, -118295816, 4915326323185448665L);
     byte[] var4 = FrameCodec.assemble(21984, 37981, FrameCodec.tail(37981, var3));
 
@@ -531,7 +588,7 @@ public final class GameContext implements AutoCloseable {
     var1.countTx(var4.length);
     var1.countTxFrame();
     var1.handshakeMeta(var2, 4915326323185448665L, var4);
-    var1.channel().writeAndFlush(Unpooled.wrappedBuffer(var4));
+    var1.channel().writeAndFlush(Unpooled.wrappedBuffer(var4)).addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
     var1.enableCrypt(-118295816, -118295816);
     var1.handshakeDone(true);
     this.assertCryptorStart(var1, -118295816, -118295816);
@@ -681,14 +738,14 @@ public final class GameContext implements AutoCloseable {
     }
   }
 
-  public void startKeepAlive(Session var1) {
-    if (this.config.keepAliveEnabled()) {
-      var1.channel().eventLoop().scheduleAtFixedRate(() -> {
-        if (var1.channel().isActive()) {
-          this.sendPacket(var1, new Packet(29539, new byte[0]));
-        }
-      }, (long)this.config.keepAliveSec(), (long)this.config.keepAliveSec(), TimeUnit.SECONDS);
-    }
+  public void startKeepAlive(Session session) {
+    if (!this.config.keepAliveEnabled() || !session.handshakeDone() || !session.cryptEnabled()) return;
+    if (enqueueIfOffLoop(session, () -> this.startKeepAlive(session))) return;
+    session.keepAliveStarted(true);
+    // The existing keepalive is a transport message, not a gameplay burst. A scene gate
+    // must not hold it behind pending world packets while the client is still loading.
+    KeepAliveScheduler.start(session.channel(), this.config.keepAliveSec(),
+        () -> this.sendRaw(session, new Packet(29539, new byte[0])));
   }
 
   @Override
@@ -705,5 +762,6 @@ public final class GameContext implements AutoCloseable {
         }
       }
     }
+    this.database.close();
   }
 }

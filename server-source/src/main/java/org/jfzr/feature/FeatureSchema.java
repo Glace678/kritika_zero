@@ -1,9 +1,18 @@
 package org.jfzr.feature;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Locale;
 import org.jfzr.data.Database;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -14,49 +23,228 @@ public final class FeatureSchema {
   private FeatureSchema() {
   }
 
-  public static void apply(Database var0) {
-    try (Connection var1 = var0.open(); WriteTxn tx = new WriteTxn(var1)) {
+  public static void apply(Database database) {
+    apply(database, null);
+  }
 
-      try {
-        createTables(var1);
-        Phase3Gear.schema(var1);
-        SoloGuildProgress.schema(var1);
-        Phase3Gear.revisions(var1);
-        addColumns(var1);
-        seedProducts(var1);
-        markFeatured(var1);
-        seedGenericProduct(var1);
-        seedConsumeProducts(var1);
-        seedPackageProducts(var1);
-        seedAccessoryProducts(var1);
-        fillCategoryId(var1);
-        fillProductName(var1);
-        fillOidProduct(var1);
-        applyUserSalePolicy(var1);
-        applyProductTagNew(var1);
-        seedShopCategories(var1);
-        applyCategoryFromEquipPart(var1);
-        seedGenericCategory(var1);
-        seedPetCategory(var1);
-        applyCashProductType(var1);
-        applyCashOnlyUsable(var1);
-        seedNewFlag(var1);
-        seedMembership(var1);
-        seedVipRules(var1);
-        resetCashPoint(var1);
-        tx.commit();
-      } catch (Exception var5) {
-        tx.rollback();
-        throw var5;
+  public static void apply(Database database, String resourceRoot) {
+    final long start = System.nanoTime();
+    boolean skipped = false;
+    String source = readSourceStamp(resourceRoot);
+    try (Connection c = database.open(); WriteTxn tx = new WriteTxn(c)) {
+      createTables(c);
+      Phase3Gear.schema(c);
+      SoloGuildProgress.schema(c);
+      Phase3Gear.revisions(c);
+      addColumns(c);
+      if (source != null) {
+        skipped = SeedStamp.matches(c, source);
+        if (!skipped) {
+          // Some cold seed SQL stages depend on rows created by earlier starts. Never mark
+          // a catalog stable until a full authoritative pass leaves its exact output unchanged.
+          SeedStamp.clear(c);
+          String previous = SeedStamp.catalogDigest(c);
+          seedCatalog(c);
+          SeedStamp.installInvalidators(c);
+          if (previous.equals(SeedStamp.catalogDigest(c))) SeedStamp.store(c, source);
+        }
+      } else {
+        SeedStamp.clear(c);
+        seedCatalog(c);
       }
-    } catch (Exception var7) {
-      throw new IllegalStateException("[feature] \u521d\u59cb\u5316\u5931\u8d25", var7);
+
+      // These small migrations are not part of the materialized product catalog.
+      seedVipRules(c);
+      resetCashPoint(c);
+      tx.commit();
+    } catch (Exception failure) {
+      throw new IllegalStateException("[feature] schema migration failed", failure);
     }
 
-    log.info(
-      "[feature] \u4e94\u7cfb\u7edf\u57fa\u7840\u8bbe\u65bd\u5c31\u7eea\uff08\u5546\u54c1 {} \u6761 / \u4fdd\u5b58\u7bb1\u4e0a\u9650 {} / \u6bcf\u65e5 VIP \u79ef\u5206 {}\uff09",
-      new Object[]{count(var0, "cash_product"), FeatureConfig.STORAGE_CAP, FeatureConfig.DAILY_VIP_POINT}
-    );
+    log.info("[feature] catalog seed={} products={} time_ms={}", skipped ? "unchanged/skip" : "full",
+        count(database, "cash_product"), (System.nanoTime() - start) / 1_000_000);
+  }
+
+  private static String readSourceStamp(String root) {
+    if (!Boolean.parseBoolean(System.getProperty("jfzr.phase4.featureSeed", "true"))) return null;
+    try {
+      return SeedStamp.sourceDigest(root);
+    } catch (Exception failure) {
+      log.warn("[feature] source fingerprint unavailable; using full catalog pass: {}", failure.toString());
+      return null;
+    }
+  }
+
+  private static void seedCatalog(Connection c) throws Exception {
+    seedProducts(c);
+    markFeatured(c);
+    seedGenericProduct(c);
+    seedConsumeProducts(c);
+    seedPackageProducts(c);
+    seedAccessoryProducts(c);
+    fillCategoryId(c);
+    fillProductName(c);
+    fillOidProduct(c);
+    applyUserSalePolicy(c);
+    applyProductTagNew(c);
+    seedShopCategories(c);
+    applyCategoryFromEquipPart(c);
+    seedGenericCategory(c);
+    seedPetCategory(c);
+    applyCashProductType(c);
+    applyCashOnlyUsable(c);
+    seedNewFlag(c);
+    seedMembership(c);
+  }
+
+  private static final class SeedStamp {
+    // Bump on any change to the catalog seed rules or their source-column dependencies.
+    private static final String VERSION = "1";
+    private static final String MARKER = "feature_schema_seed_version";
+    private static final String SOURCES = "feature_schema_seed_source_sha256";
+    private static final List<String> TABLES = List.of("ItemInfo", "CashOptionTable", "cash_product", "cash_shop_category");
+    private static final List<String> VERBS = List.of("INSERT", "UPDATE", "DELETE");
+    // sold_count is intentionally excluded: sales do not change any seeded catalog field.
+    private static final String CATALOG_COLUMNS = "id,product_id,source,cash_option_id,item_row_id,item_id,"
+        + "category,sub_category,price_point,on_shelf,purchase_limit,featured,memo,sort,category_id,"
+        + "product_name,oid_product,discount_price,is_cash_usable,is_kpoint_usable,product_type,product_tag,is_new,"
+        + "sale_period_start,sale_period_end";
+
+    private static String sourceDigest(String root) throws Exception {
+      var digest = MessageDigest.getInstance("SHA-256");
+      if (root != null && !root.isBlank()) {
+        Path db = Path.of(root).resolve("Common/Database");
+        var paths = new ArrayList<Path>();
+        if (Files.isDirectory(db)) {
+          try (var children = Files.list(db)) {
+            children.filter(Files::isRegularFile).filter(SeedStamp::catalogSource).forEach(paths::add);
+          }
+          for (String directory : List.of("Item", "CashOption", "CashOptionTable")) {
+            if (!Files.isDirectory(db.resolve(directory))) continue;
+            try (var children = Files.walk(db.resolve(directory))) {
+              children.filter(Files::isRegularFile).filter(p -> p.getFileName().toString()
+                  .toLowerCase(Locale.ROOT).endsWith(".xml")).forEach(paths::add);
+            }
+          }
+        }
+
+        paths.sort(Comparator.comparing(p -> portable(db.relativize(p))));
+        byte[] buffer = new byte[64 * 1024];
+        for (Path source : paths) {
+          field(digest, portable(db.relativize(source)));
+          field(digest, Long.toString(Files.size(source)));
+          try (var input = Files.newInputStream(source)) {
+            for (int n; (n = input.read(buffer)) != -1; ) digest.update(buffer, 0, n);
+          }
+        }
+      }
+      return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static String portable(Path relative) {
+      return relative.toString().replace(java.io.File.separatorChar, '/');
+    }
+
+    private static boolean catalogSource(Path source) {
+      String name = source.getFileName().toString().toLowerCase(Locale.ROOT);
+      return name.equals("dblist.xml") || name.startsWith("fontconfig") && name.endsWith(".txt")
+          || name.endsWith(".xml") && (name.startsWith("cash") || name.startsWith("item"));
+    }
+
+    private static void field(MessageDigest digest, String value) {
+      if (value == null) {
+        digest.update((byte) 0);
+        return;
+      }
+      digest.update((byte) 1);
+      byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
+      int n = utf8.length;
+      for (int shift = 24; shift >= 0; shift -= 8) {
+        digest.update((byte) (n >>> shift));
+      }
+      digest.update(utf8);
+    }
+
+    private static String catalogDigest(Connection c) throws Exception {
+      var digest = MessageDigest.getInstance("SHA-256");
+      try (var statement = c.createStatement()) {
+        rows(digest, statement, "SELECT " + CATALOG_COLUMNS + " FROM cash_product ORDER BY id");
+        boolean categoryTable;
+        try (var r = statement.executeQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cash_shop_category'")) {
+          categoryTable = r.next();
+        }
+        if (categoryTable) rows(digest, statement, "SELECT id,name FROM cash_shop_category ORDER BY id");
+      }
+      return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static void rows(MessageDigest digest, Statement statement, String sql) throws Exception {
+      field(digest, sql);
+      try (var rows = statement.executeQuery(sql)) {
+        int columns = rows.getMetaData().getColumnCount();
+        while (rows.next()) {
+          for (int i = 1; i <= columns; i++) field(digest, rows.getString(i));
+        }
+      }
+    }
+
+    private static boolean matches(Connection c, String source) throws Exception {
+      try (var q = c.prepareStatement("SELECT v FROM feature_state WHERE k=?")) {
+        if (!VERSION.equals(read(q, MARKER)) || !source.equals(read(q, SOURCES))) return false;
+      }
+      try (var q = c.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?")) {
+        for (String table : TABLES) for (String verb : VERBS) {
+          q.setString(1, trigger(table, verb));
+          try (var rows = q.executeQuery()) {
+            if (!rows.next()) return false;
+          }
+        }
+      }
+      return true;
+    }
+
+    private static String read(PreparedStatement query, String key) throws Exception {
+      query.setString(1, key);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
+      }
+    }
+
+    private static String trigger(String table, String verb) {
+      return "feature_seed_invalidate_" + table.toLowerCase(Locale.ROOT) + "_" + verb.toLowerCase(Locale.ROOT);
+    }
+
+    private static void installInvalidators(Connection c) throws Exception {
+      try (var statement = c.createStatement()) {
+        for (String table : TABLES) for (String verb : VERBS) {
+          String operation = table.equals("cash_product") && verb.equals("UPDATE")
+              ? "UPDATE OF " + CATALOG_COLUMNS : verb;
+          // Only constant SQL identifiers are interpolated. The marker is written after seeding.
+          statement.execute("CREATE TRIGGER IF NOT EXISTS " + trigger(table, verb) + " AFTER "
+              + operation + " ON " + table + " WHEN EXISTS(SELECT 1 FROM feature_state WHERE k='" + MARKER
+              + "') BEGIN DELETE FROM feature_state WHERE k IN ('" + MARKER + "','" + SOURCES + "'); END");
+        }
+      }
+    }
+
+    private static void clear(Connection c) throws Exception {
+      try (var q = c.prepareStatement("DELETE FROM feature_state WHERE k IN (?,?)")) {
+        q.setString(1, MARKER);
+        q.setString(2, SOURCES);
+        q.executeUpdate();
+      }
+    }
+
+    private static void store(Connection c, String source) throws Exception {
+      try (var q = c.prepareStatement("INSERT OR REPLACE INTO feature_state(k,v) VALUES(?,?)")) {
+        q.setString(1, MARKER);
+        q.setString(2, VERSION);
+        q.executeUpdate();
+        q.setString(1, SOURCES);
+        q.setString(2, source);
+        q.executeUpdate();
+      }
+    }
   }
 
   private static void createTables(Connection var0) throws Exception {

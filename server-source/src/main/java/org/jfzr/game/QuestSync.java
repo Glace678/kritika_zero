@@ -44,7 +44,29 @@ public final class QuestSync {
   public QuestSync(GameContext var1) {
     this.context = var1;
     this.rules = new QuestRulesDao(var1.database());
-    this.runtime = new QuestRuntimeDao(var1.database());
+    this.runtime = var1.stageQuestRuntime();
+  }
+
+  public void registerStageAvailable(Session session, boolean firstStageLoad) {
+    var role = this.character(session);
+    if (role == null) return;
+    try {
+      String stage = session.currentStage();
+      if (!firstStageLoad && (stage == null || stage.isBlank())) return;
+      boolean indexed = this.runtime.hasStageIndex();
+      List<String> candidates = firstStageLoad
+          ? (indexed ? List.of() : this.context.quests().allQuestIds())
+          : this.context.quests().questsOfStage(stage);
+      long start = System.nanoTime();
+      int added = indexed ? this.runtime.registerStageAvailable(role.id(), candidates, firstStageLoad)
+          : this.runtime.registerAvailable(role.id(), candidates);
+      if (org.jfzr.net.WireDiagnostics.metrics()) {
+        log.info("[phase4] quest availability indexed={} first={} inserted={} ns={}",
+            indexed, firstStageLoad, added, System.nanoTime() - start);
+      }
+    } catch (RuntimeException failure) {
+      log.warn("[quest] Stage availability update failed: {}", failure.getMessage());
+    }
   }
 
   public static void beforeActor(GameContext var0, Session var1) {

@@ -1,0 +1,320 @@
+{
+  "mode": "full",
+  "paired_rounds": 1,
+  "machine": "x86_64",
+  "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+  "kernel": "6.18.64",
+  "runs": {
+    "before": [
+      {
+        "journey": {
+          "settlements": 2,
+          "sectors_changed": 4,
+          "normal_hits": 87,
+          "visible_pickups": 12,
+          "village_create_npc_counts": [
+            48,
+            48,
+            48
+          ],
+          "role_list_frame_counts": [
+            10,
+            10
+          ]
+        },
+        "transport": {
+          "frames": 0,
+          "flush_calls": 0
+        },
+        "jar_sha256": "ffb6a150101f9270a7228e58ce7a77477aad5ecee3741f4e45b9d67e3c21573c",
+        "warm_seed_skips": false
+      }
+    ],
+    "after": [
+      {
+        "journey": {
+          "settlements": 2,
+          "sectors_changed": 4,
+          "normal_hits": 89,
+          "visible_pickups": 8,
+          "village_create_npc_counts": [
+            48,
+            48,
+            48
+          ],
+          "role_list_frame_counts": [
+            10,
+            10
+          ],
+          "gateway_35s_heartbeat_ms": [
+            10006.38,
+            20017.86,
+            30029.31
+          ],
+          "loading_35s_heartbeat_ms": [
+            5707.17,
+            12706.6,
+            19707.61,
+            26711.31,
+            33733.02
+          ]
+        },
+        "transport": {
+          "frames": 1086,
+          "flush_calls": 465
+        },
+        "jar_sha256": "028200c544490146abe75cb5eefc59ed87a70f40ea7b74f36974b3936effa404",
+        "warm_seed_skips": true
+      }
+    ]
+  },
+  "timings": {
+    "before": {
+      "world_gateway_login_and_list": {
+        "n": 2,
+        "p50_ms": 409.842,
+        "p95_ms": 685.609,
+        "p99_ms": 685.609
+      },
+      "list_players": {
+        "n": 2,
+        "p50_ms": 78.195,
+        "p95_ms": 160.45,
+        "p99_ms": 160.45
+      },
+      "select_player": {
+        "n": 2,
+        "p50_ms": 188.045,
+        "p95_ms": 367.912,
+        "p99_ms": 367.912
+      },
+      "stage_enter": {
+        "n": 2,
+        "p50_ms": 8.816,
+        "p95_ms": 49.188,
+        "p99_ms": 49.188
+      },
+      "stage_load_request": {
+        "n": 9,
+        "p50_ms": 316.48,
+        "p95_ms": 1263.57,
+        "p99_ms": 1263.57
+      },
+      "dungeon_loaded": {
+        "n": 6,
+        "p50_ms": 81.637,
+        "p95_ms": 1485.681,
+        "p99_ms": 1485.681
+      },
+      "hit": {
+        "n": 87,
+        "p50_ms": 4.029,
+        "p95_ms": 115.834,
+        "p99_ms": 440.488
+      },
+      "change_sector": {
+        "n": 4,
+        "p50_ms": 175.977,
+        "p95_ms": 282.043,
+        "p99_ms": 282.043
+      },
+      "pickup": {
+        "n": 12,
+        "p50_ms": 8.118,
+        "p95_ms": 36.964,
+        "p99_ms": 36.964
+      },
+      "stage_loaded": {
+        "n": 3,
+        "p50_ms": 323.707,
+        "p95_ms": 826.099,
+        "p99_ms": 826.099
+      },
+      "cold_process_ready": {
+        "n": 1,
+        "p50_ms": 8723.633,
+        "p95_ms": 8723.633,
+        "p99_ms": 8723.633
+      },
+      "warm_process_ready": {
+        "n": 1,
+        "p50_ms": 6721.181,
+        "p95_ms": 6721.181,
+        "p99_ms": 6721.181
+      }
+    },
+    "after": {
+      "world_gateway_login_and_list": {
+        "n": 2,
+        "p50_ms": 302.905,
+        "p95_ms": 579.927,
+        "p99_ms": 579.927
+      },
+      "list_players": {
+        "n": 2,
+        "p50_ms": 55.187,
+        "p95_ms": 67.103,
+        "p99_ms": 67.103
+      },
+      "select_player": {
+        "n": 2,
+        "p50_ms": 141.34,
+        "p95_ms": 240.169,
+        "p99_ms": 240.169
+      },
+      "stage_enter": {
+        "n": 2,
+        "p50_ms": 25.421,
+        "p95_ms": 28.187,
+        "p99_ms": 28.187
+      },
+      "stage_load_request": {
+        "n": 9,
+        "p50_ms": 339.755,
+        "p95_ms": 907.978,
+        "p99_ms": 907.978
+      },
+      "dungeon_loaded": {
+        "n": 6,
+        "p50_ms": 78.596,
+        "p95_ms": 193.587,
+        "p99_ms": 193.587
+      },
+      "hit": {
+        "n": 89,
+        "p50_ms": 5.983,
+        "p95_ms": 127.614,
+        "p99_ms": 332.964
+      },
+      "change_sector": {
+        "n": 4,
+        "p50_ms": 183.177,
+        "p95_ms": 233.536,
+        "p99_ms": 233.536
+      },
+      "pickup": {
+        "n": 8,
+        "p50_ms": 9.57,
+        "p95_ms": 36.21,
+        "p99_ms": 36.21
+      },
+      "stage_loaded": {
+        "n": 3,
+        "p50_ms": 90.615,
+        "p95_ms": 651.418,
+        "p99_ms": 651.418
+      },
+      "handler_0xe3bc": {
+        "n": 5,
+        "p50_ms": 58.682,
+        "p95_ms": 152.929,
+        "p99_ms": 152.929
+      },
+      "handler_0x8caf": {
+        "n": 2,
+        "p50_ms": 135.342,
+        "p95_ms": 228.231,
+        "p99_ms": 228.231
+      },
+      "handler_0x67ee": {
+        "n": 2,
+        "p50_ms": 23.969,
+        "p95_ms": 25.378,
+        "p99_ms": 25.378
+      },
+      "handler_0xd20f": {
+        "n": 2,
+        "p50_ms": 86.58,
+        "p95_ms": 149.218,
+        "p99_ms": 149.218
+      },
+      "handler_0xfe97": {
+        "n": 9,
+        "p50_ms": 305.382,
+        "p95_ms": 902.798,
+        "p99_ms": 902.798
+      },
+      "handler_0x8d5c": {
+        "n": 9,
+        "p50_ms": 84.929,
+        "p95_ms": 651.309,
+        "p99_ms": 651.309
+      },
+      "handler_0xd753": {
+        "n": 4,
+        "p50_ms": 180.797,
+        "p95_ms": 237.531,
+        "p99_ms": 237.531
+      },
+      "handler_0x943f": {
+        "n": 2,
+        "p50_ms": 14.96,
+        "p95_ms": 15.809,
+        "p99_ms": 15.809
+      },
+      "quest_available": {
+        "n": 9,
+        "p50_ms": 2.539,
+        "p95_ms": 18.377,
+        "p99_ms": 18.377
+      },
+      "quest_available_initial": {
+        "n": 2,
+        "p50_ms": 7.436,
+        "p95_ms": 18.377,
+        "p99_ms": 18.377
+      },
+      "quest_available_with_inserts": {
+        "n": 2,
+        "p50_ms": 7.436,
+        "p95_ms": 18.377,
+        "p99_ms": 18.377
+      },
+      "quest_available_next": {
+        "n": 7,
+        "p50_ms": 2.449,
+        "p95_ms": 7.684,
+        "p99_ms": 7.684
+      },
+      "cold_process_ready": {
+        "n": 1,
+        "p50_ms": 9844.826,
+        "p95_ms": 9844.826,
+        "p99_ms": 9844.826
+      },
+      "warm_process_ready": {
+        "n": 1,
+        "p50_ms": 8237.553,
+        "p95_ms": 8237.553,
+        "p99_ms": 8237.553
+      },
+      "cold_catalog_seed": {
+        "n": 1,
+        "p50_ms": 1893.0,
+        "p95_ms": 1893.0,
+        "p99_ms": 1893.0
+      },
+      "warm_catalog_seed": {
+        "n": 1,
+        "p50_ms": 454.0,
+        "p95_ms": 454.0,
+        "p99_ms": 454.0
+      }
+    }
+  },
+  "unit_results": [
+    "transport_wire_equal=89 direct_flush=89 batched_flush=4",
+    "virtual_keepalive=10s/7s one_task=true cancelled_on_close=true",
+    "quest_index_parity=6 explicit_dedup=true live_preconditions=true bulk_chunk_rows=220",
+    "sqlite_wal_shutdown_clean=true"
+  ],
+  "jvm_version": "openjdk version \"25.0.2\" 2026-01-20",
+  "cpu_affinity": 4,
+  "extras": {
+    "tower_tiers": 3,
+    "tower_floors": 60,
+    "concurrent_tcp_accounts": 3,
+    "concurrent_writes_clean": true
+  },
+  "zero_server_errors": true
+}

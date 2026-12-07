@@ -123,7 +123,27 @@ public final class Database implements AutoCloseable {
   public synchronized void close() {
     if (closed) return; closed=true;
     for (ReadTurn t:turns.values()) {t.ended=true; if(t.idle!=null){closePhysical(t.idle);t.idle=null;}}
-    turns.clear();for (Connection c:checkedOut) closePhysical(c);checkedOut.clear();
+    turns.clear();
+    for (Connection c : checkedOut) closePhysical(c);
+    checkedOut.clear();
+    checkpoint();
+  }
+
+  /** After Netty shutdown has drained our handles, request SQLite's own atomic WAL truncation. */
+  private void checkpoint() {
+    if (!Files.isRegularFile(this.file)) return;
+    try (var c = DriverManager.getConnection(this.jdbcUrl, this.connectOptions);
+         var s = c.createStatement()) {
+      // An external reader can pin the WAL; do not delete WAL files or block indefinitely.
+      s.execute("PRAGMA busy_timeout=250");
+      try (var result = s.executeQuery("PRAGMA wal_checkpoint(TRUNCATE)")) {
+        if (result.next() && result.getInt(1) != 0) {
+          log.warn("SQLite WAL checkpoint was busy; leaving it for the next safe checkpoint");
+        }
+      }
+    } catch (SQLException failure) {
+      log.warn("SQLite WAL checkpoint did not complete: {}", failure.getMessage());
+    }
   }
   private static final class Lease implements java.lang.reflect.InvocationHandler {
     final Database owner; final ReadTurn turn; final Connection physical,connection;

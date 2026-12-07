@@ -4,6 +4,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.util.ReferenceCountUtil;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.StageHandler;
 import org.jfzr.protocol.FrameCodec;
@@ -22,7 +23,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private Session session;
   private byte[] acc;
   private int accLen;
-  private long lastRxAt;
+  private long lastRxAtNanos;
   private boolean idleWarned;
 
   public ConnectionHandler(GameContext var1, Stage var2, StageHandler var3) {
@@ -35,9 +36,12 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.session = new Session(this.ctx.sessions().nextId(), var1.channel(), this.stage);
     this.ctx.sessions().add(this.session);
     this.acc = new byte[this.ctx.frameCodec().dumpLimit() * 4];
-    this.lastRxAt = System.currentTimeMillis();
+    this.lastRxAtNanos = System.nanoTime();
     log.info("[{}] \u5ba2\u6237\u7aef\u63a5\u5165 {}", this.stage.label(), this.session.remote());
     this.handler.onConnect(this.session);
+    if (this.stage != Stage.WORLD_STATUS && this.ctx.frameCodec().mode() == FrameCodec.Mode.FRAMED) {
+      this.ctx.startKeepAlive(this.session);
+    }
   }
 
   public void channelRead(ChannelHandlerContext var1, Object var2) {
@@ -91,28 +95,23 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         this.session.dec().decodeInPlace(var3, 4, var2 - 4);
       }
 
-      long var11 = System.currentTimeMillis();
-      long var6 = var11 - this.lastRxAt;
-      if (var6 >= 25000L && !this.idleWarned) {
-        this.idleWarned = true;
-        log.warn(
-          "[{}] \u26a0 \u4e0b\u884c/\u4e0a\u884c\u7a7a\u95f2 {}ms\uff08\u226525s\uff09\u2014\u2014 \u903c\u8fd1\u5ba2\u6237\u7aef 30s \u8fde\u63a5\u68c0\u67e5\uff0c\u82e5\u6b64\u5904\u65ad\u5f00\u5373\u4e3a\u4fdd\u6d3b\u4e0d\u8db3",
-          this.session,
-          var6
-        );
+      long now = System.nanoTime();
+      long quietMillis = TimeUnit.NANOSECONDS.toMillis(
+          KeepAliveScheduler.quietNanos(this.session.channel(), now, this.lastRxAtNanos));
+      if (quietMillis >= 25_000 && !this.idleWarned) {
+        log.warn("[{}] transport had no inbound or successful outbound progress for {}ms (>=25s)",
+            this.session, quietMillis);
       }
-
-      if (var6 < 25000L) {
-        this.idleWarned = false;
-      }
-
-      this.lastRxAt = var11;
+      this.idleWarned = quietMillis >= 25_000;
+      this.lastRxAtNanos = now;
       FrameCodec.Decoded var8 = this.ctx.frameCodec().tryDecode(var3, var2);
       if (var8.frame() != null) {
         this.session.countRxFrame();
         Packet var9 = var8.frame();
         if (var9.opcode() == 567 || FrameCodec.isHeartbeat(var3)) {
-          log.info("[{}] \u5fc3\u8df3\uff080x73DE/op=0x0237\uff0c{}B\uff09\u2014\u2014 \u4fdd\u6d3b\uff0c\u4e0d\u56de\u6267", this.session, var2);
+          if (WireDiagnostics.frames()) {
+            log.info("[{}] \u5fc3\u8df3\uff080x73DE/op=0x0237\uff0c{}B\uff09\u2014\u2014 \u4fdd\u6d3b\uff0c\u4e0d\u56de\u6267", this.session, var2);
+          }
           this.consume(var2);
           continue;
         }
@@ -128,43 +127,83 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
 
         Packet var10 = FrameCodec.unwrapContainer(var3);
         if (var10 != null && this.ctx.opcodes().contains(var10.opcode())) {
-          log.info(
-            "[{}] \u5bb9\u5668\u5e27 0x73DE \u5916\u5c42op=0x{} \u2192 \u5185\u5c42 op=0x{} len={} body={}",
-            new Object[]{
-              this.session,
-              Integer.toHexString(var9.opcode()).toUpperCase(),
-              Integer.toHexString(var10.opcode()).toUpperCase(),
-              var10.bodyLength(),
-              org.jfzr.protocol.FramePrivacy.preview(var10.opcode(), var10.body())
-            }
-          );
-          this.handler.onPacket(this.session, var10);
+          if (WireDiagnostics.frames()) {
+            log.info(
+              "[{}] \u5bb9\u5668\u5e27 0x73DE \u5916\u5c42op=0x{} \u2192 \u5185\u5c42 op=0x{} len={} body={}",
+              new Object[]{
+                this.session,
+                Integer.toHexString(var9.opcode()).toUpperCase(),
+                Integer.toHexString(var10.opcode()).toUpperCase(),
+                var10.bodyLength(),
+                org.jfzr.protocol.FramePrivacy.preview(var10.opcode(), var10.body())
+              }
+            );
+          }
+          this.dispatch(var10);
         } else if (var10 != null) {
           log.warn(
             "[{}] \u5bb9\u5668\u89e3\u5305\u5f97\u5230\u672a\u77e5 op=0x{} \u2014\u2014 \u5224\u4e3a\u8bef\u5339\u914d\uff0c\u6309\u5916\u5c42\u6d3e\u53d1",
             this.session,
             Integer.toHexString(var10.opcode()).toUpperCase()
           );
-          log.info(
-            "[{}] \u6536\u5e27 op=0x{} len={} body={}",
-            new Object[]{
-              this.session, Integer.toHexString(var9.opcode()).toUpperCase(), var9.bodyLength(), org.jfzr.protocol.FramePrivacy.preview(var9.opcode(), var9.body())
-            }
-          );
-          this.handler.onPacket(this.session, var9);
+          if (WireDiagnostics.frames()) {
+            log.info(
+              "[{}] \u6536\u5e27 op=0x{} len={} body={}",
+              new Object[]{
+                this.session, Integer.toHexString(var9.opcode()).toUpperCase(), var9.bodyLength(), org.jfzr.protocol.FramePrivacy.preview(var9.opcode(), var9.body())
+              }
+            );
+          }
+          this.dispatch(var9);
         } else {
-          log.info(
-            "[{}] \u6536\u5e27 op=0x{} len={} body={}",
-            new Object[]{
-              this.session, Integer.toHexString(var9.opcode()).toUpperCase(), var9.bodyLength(), org.jfzr.protocol.FramePrivacy.preview(var9.opcode(), var9.body())
-            }
-          );
-          this.handler.onPacket(this.session, var9);
+          if (WireDiagnostics.frames()) {
+            log.info(
+              "[{}] \u6536\u5e27 op=0x{} len={} body={}",
+              new Object[]{
+                this.session, Integer.toHexString(var9.opcode()).toUpperCase(), var9.bodyLength(), org.jfzr.protocol.FramePrivacy.preview(var9.opcode(), var9.body())
+              }
+            );
+          }
+          this.dispatch(var9);
         }
       }
 
       this.consume(var2);
     }
+  }
+
+  private void dispatch(Packet packet) {
+    if (this.stage != Stage.GAME || !burstRequest(packet.opcode())) {
+      this.handler.onPacket(this.session, packet);
+      return;
+    }
+
+    var channel = this.session.channel();
+    boolean measure = WireDiagnostics.metrics();
+    long start = measure ? System.nanoTime() : 0;
+    try (var ignored = this.ctx.writeBatch(this.session)) {
+      this.handler.onPacket(this.session, packet);
+    } finally {
+      if (this.session.characterId() > 0) {
+        switch (packet.opcode()) {
+          case 26606, 37951, 53775, 55123, 65175 -> KeepAliveScheduler.loading(channel, true);
+          case 36188, 36915 -> KeepAliveScheduler.loading(channel, false);
+          default -> { }
+        }
+      }
+
+      if (measure) {
+        log.info("[phase4] handle op={} ns={}", packet.opcodeHex(), System.nanoTime() - start);
+      }
+    }
+  }
+
+  private static boolean burstRequest(int opcode) {
+    return switch (opcode) {
+      // List/select, stage/sector load, return to village and both StageLoaded forms.
+      case 58300, 36015, 26606, 53775, 65175, 36188, 36915, 55123, 37951 -> true;
+      default -> false;
+    };
   }
 
   private void append(byte[] var1, int var2) {
@@ -201,6 +240,10 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         "[{}] \u65ad\u5f00 {} | {}",
         new Object[]{this.session, this.session.stats(), this.session.cryptEnabled() ? "\u6d41\u5bc6\u7801\u5df2\u542f\u7528" : "\u672a\u52a0\u5bc6"}
       );
+      if (WireDiagnostics.metrics()) {
+        var counts = WriteBatchScope.counts(var1.channel());
+        log.info("[phase4] transport frames={} flushes={}", counts.frames(), counts.flushes());
+      }
       this.handler.onDisconnect(this.session);
       this.ctx.sessions().remove(this.session);
     }

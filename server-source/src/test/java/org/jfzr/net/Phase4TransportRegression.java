@@ -1,0 +1,172 @@
+package org.jfzr.net;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.util.ReferenceCountUtil;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import org.jfzr.crypto.SboxCryptor;
+import org.jfzr.protocol.FrameCodec;
+
+/** Local synthetic payloads only; does not create a socket. */
+public final class Phase4TransportRegression {
+  private static void require(boolean condition, String message) {
+    if (!condition) throw new AssertionError(message);
+  }
+
+  private static byte[] fixtureBody(int index) {
+    var body = new byte[index % 5 == 0 ? 12_100 : 28];
+    Arrays.fill(body, (byte) index);
+    return body;
+  }
+
+  private static byte[][] encryptedFixtures(int count) {
+    var cipher = SboxCryptor.forServerDownlink(5);
+    var frames = new byte[count][];
+    for (int i = 0; i < frames.length; i++) {
+      frames[i] = FrameCodec.packetBuffer(21984, 0x6000 + i, fixtureBody(i));
+      cipher.encodeInPlace(frames[i], 4, frames[i].length - 4);
+    }
+    return frames;
+  }
+
+  private static List<byte[]> drain(EmbeddedChannel channel) {
+    List<byte[]> values = new ArrayList<>();
+    for (ByteBuf frame; (frame = channel.readOutbound()) != null; ) {
+      var data = new byte[frame.readableBytes()];
+      try {
+        frame.readBytes(data);
+        values.add(data);
+      } finally {
+        frame.release();
+      }
+    }
+    return values;
+  }
+
+  private static void compareCiphertext() {
+    var direct = new EmbeddedChannel();
+    var batched = new EmbeddedChannel();
+    try {
+      for (byte[] bytes : encryptedFixtures(89)) WriteBatchScope.write(direct, bytes);
+      byte[][] encoded = encryptedFixtures(89);
+      try (var outer = WriteBatchScope.open(batched)) {
+        for (int i = 0; i < 45; i++) WriteBatchScope.write(batched, encoded[i]);
+        try (var nested = WriteBatchScope.open(batched)) {
+          for (int i = 45; i < 89; i++) WriteBatchScope.write(batched, encoded[i]);
+          throw new IllegalStateException("synthetic interruption");
+        }
+      } catch (IllegalStateException expected) {
+        require(expected.getMessage().equals("synthetic interruption"), "unexpected close error");
+      }
+      List<byte[]> expected = drain(direct);
+      List<byte[]> actual = drain(batched);
+      require(expected.size() == 89 && actual.size() == 89, "must not lose a frame on exception");
+      var directReader = SboxCryptor.forClientUplink(5);
+      var batchReader = SboxCryptor.forClientUplink(5);
+      for (int i = 0; i < expected.size(); i++) {
+        byte[] before = expected.get(i), after = actual.get(i);
+        require(Arrays.equals(before, after), "encrypted bytes/order changed at " + i);
+        directReader.decodeInPlace(before, 4, before.length - 4);
+        batchReader.decodeInPlace(after, 4, after.length - 4);
+        byte[] plaintext = FrameCodec.packetBuffer(21984, 0x6000 + i, fixtureBody(i));
+        require(Arrays.equals(before, plaintext) && Arrays.equals(after, plaintext),
+            "decrypted opcode or payload changed at " + i);
+      }
+      require(directReader.counter() == batchReader.counter(), "stream counter drift");
+      var perFrame = WriteBatchScope.counts(direct);
+      var burst = WriteBatchScope.counts(batched);
+      require(perFrame.frames() == 89 && perFrame.flushes() == 89, "direct count mismatch");
+      require(burst.frames() == 89 && burst.flushes() < 20 && burst.flushes() > 1, "byte/count bounds failed");
+      System.out.printf("transport_wire_equal=89 direct_flush=%d batched_flush=%d%n",
+          perFrame.flushes(), burst.flushes());
+    } finally {
+      direct.finishAndReleaseAll();
+      batched.finishAndReleaseAll();
+    }
+  }
+
+  private static void frameLimitAndNesting() {
+    var pipe = new EmbeddedChannel();
+    try {
+      try (var outer = WriteBatchScope.open(pipe)) {
+        try (var inner = WriteBatchScope.open(pipe)) {
+          for (int i = 0; i < 31; i++) WriteBatchScope.write(pipe, new byte[8]);
+        }
+        require(WriteBatchScope.counts(pipe).flushes() == 0, "inner scope prematurely flushed outer scope");
+        WriteBatchScope.write(pipe, new byte[8]);
+        require(WriteBatchScope.counts(pipe).flushes() == 1, "frame cap did not flush");
+        WriteBatchScope.write(pipe, new byte[8]);
+      }
+      require(WriteBatchScope.counts(pipe).flushes() == 2 && drain(pipe).size() == 33,
+          "outer scope failed to flush remainder");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static void writeFailureClosesStream() {
+    var pipe = new EmbeddedChannel(new ChannelOutboundHandlerAdapter() {
+      @Override
+      public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+        ReferenceCountUtil.release(msg);
+        promise.setFailure(new IllegalStateException("synthetic outbound failure"));
+      }
+    });
+    try {
+      WriteBatchScope.write(pipe, new byte[8]);
+      pipe.runPendingTasks();
+      require(!pipe.isActive(), "encrypted state cannot survive a lost outbound write");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static void advance(EmbeddedChannel pipe, AtomicLong now, int seconds) {
+    now.addAndGet(TimeUnit.SECONDS.toNanos(seconds));
+    pipe.advanceTimeBy(seconds, TimeUnit.SECONDS);
+    pipe.runScheduledPendingTasks();
+  }
+
+  private static void virtualKeepalive() {
+    var pipe = new EmbeddedChannel();
+    var now = new AtomicLong();
+    var ticks = new AtomicLong();
+    pipe.freezeTime();
+    try {
+      KeepAliveScheduler.start(pipe, 10, 7, ticks::incrementAndGet, now::get);
+      KeepAliveScheduler.start(pipe, 10, 7, ticks::incrementAndGet, now::get);
+      advance(pipe, now, 5);
+      require(ticks.get() == 0, "normal cadence too early");
+      KeepAliveScheduler.loading(pipe, true);
+      advance(pipe, now, 2);
+      require(ticks.get() == 1, "loading deadline should be seven seconds from last send");
+      advance(pipe, now, 7);
+      require(ticks.get() == 2, "second loading heartbeat missing or duplicated");
+      KeepAliveScheduler.loading(pipe, false);
+      advance(pipe, now, 9);
+      require(ticks.get() == 2, "returning to normal did not extend the next period");
+      advance(pipe, now, 1);
+      require(ticks.get() == 3, "normal deadline missing");
+      pipe.close();
+      advance(pipe, now, 35);
+      require(ticks.get() == 3, "closed channel retained a keepalive task");
+      System.out.println("virtual_keepalive=10s/7s one_task=true cancelled_on_close=true");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  public static void main(String[] args) {
+    compareCiphertext();
+    frameLimitAndNesting();
+    writeFailureClosesStream();
+    virtualKeepalive();
+  }
+}

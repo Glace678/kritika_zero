@@ -4,6 +4,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Map;
 import org.jfzr.game.GameContext;
+import org.jfzr.net.WireDiagnostics;
 import org.jfzr.protocol.ActorInventoryNativeCodec;
 import org.jfzr.protocol.InventoryItemBusiness;
 import org.jfzr.session.Session;
@@ -128,10 +129,12 @@ public final class BackpackSender {
           log.warn("[backpack] obsolete capture-segment replay ignored; only database SetItem is sent");
         }
 
-        log.info(
-          "[backpack] restored tab={} slot={} item={} serial={} stack={} reason={}",
-          new Object[]{var2.tab(), var2.slot(), var2.itemId(), var2.id(), var2.count(), FeatureConfig.RESTORE_REASON}
-        );
+        if (WireDiagnostics.frames()) {
+          log.info(
+            "[backpack] restored tab={} slot={} item={} serial={} stack={} reason={}",
+            new Object[]{var2.tab(), var2.slot(), var2.itemId(), var2.id(), var2.count(), FeatureConfig.RESTORE_REASON}
+          );
+        }
         return true;
       } catch (RuntimeException var5) {
         log.warn("[backpack] item definition failed: {}", var5.getMessage());
