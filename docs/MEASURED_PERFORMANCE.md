@@ -74,7 +74,6 @@ Pinned base: `3f2a92796166dda5b103bc8a07f8c73a019f7ccb`. One sequential loopback
 | Same-host run | Handshake P50 / P95 / P99 (ms) | Hit P50 / P95 / P99 (ms) | Last / maximum sampled JVM RSS (KiB) |
 |---|---:|---:|---:|
 | Exact base, 40 / 200 | 1750.372 / 2836.597 / 3500.894 | 16.632 / 1008.821 / 1568.066 | 486224 / 490940 |
-
 | Candidate, 40 / 200 | 1046.857 / 1425.952 / 1487.007 | 9.202 / 179.697 / 238.979 | 484616 / 484616 |
 
 The candidate's hit P99 fell 84.8%; full no-drain handshake P50 improved **40.19%, not 60%** (P99 improved 57.5%). The old publication's 46.6% was a different benchmark; do not add/combine those percentages. This same-host pair shares the OS with other tracks. Sampled RSS is not a JVM-wide absolute high-water mark.
@@ -84,3 +83,14 @@ To locate the remaining wall time, we measured four disjoint server timestamp in
 Run the same script on both JARs; supply the baseline report with `--baseline-report`, and use `--require-targets` to make either unmet quantitative target fail. The ordinary functional gate also reports both target booleans rather than redefining success when a percentage is missed.
 
 A later, heavily contended unpinned candidate repeat (again 40/200) measured handshake 2612.321 / 5289.314 / 7043.676 ms and hit 34.449 / 628.425 / 859.161 ms, last/max sampled RSS 449036 / 456784 KiB. This is **not** substituted for the earlier uniform pair, nor omitted because the handshake was slower. In its separate functional segment a draft of the test sent 0x2AC8 without its IsNeedOtherPlayerInfo byte; the log gate correctly failed. The verified layout is a native PlayerId string followed by one bool8. The corrected test drains prior guild broadcasts before issuing that exact query.
+
+## Release verification: consecutive, equal-affinity pair
+
+The primary final-candidate replication uses the identical Python harness and OS CPU affinity (logical CPUs 6–8) for processes in **both** legs, on the same shared 9-CPU host. The unchanged baseline ran first, immediately followed by the candidate; no overlapping Track 4 suite. The first role’s first measured sector request is included on each fresh seed clone. JVM boot, account creation and login precede the timed request and are not included. Other tracks share the machine, CPU affinity does not reserve cores, and no operating-system page-cache flush was attempted. The real role/target counts and no-drain endpoints are identical. Do not mix this pair with either the earlier experiment or the quiet-drain benchmark.
+
+| Release pair, each n=40 handshakes / 200 hits | Handshake P50 / P95 / P99 (ms) | Hit P50 / P95 / P99 (ms) | Last / max sampled JVM RSS (KiB) |
+|---|---|---|---|
+| Exact baseline | 6751.798 / 12542.730 / 18498.973 | 100.156 / 4652.200 / 7060.564 | 428144 / 536668 |
+| Final candidate | 4867.592 / 8069.376 / 8841.563 | 14.022 / 878.748 / 1352.794 | 423228 / 545864 |
+
+Full handshake P50 **improved by 27.91%**; strictly greater than 60%: **NOT MET**. End-to-end hit P99 **improved by 80.84%**; no regression: **PASS**. These are sample percentiles, not an exclusive-host latency guarantee. Compiled offline JAR SHA-256: baseline `bde6f20b0d3c810ede2ceac5beb0289d652ae69f9c59961e1c6fd9b817839d58`; candidate `3743c3daca465598b9c09a012c7741ed94f0c9c5a927bd68f6c9bcde850e3e07`. No JAR is committed.
