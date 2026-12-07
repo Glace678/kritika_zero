@@ -82,6 +82,65 @@ def check_graph(db, resources):
         'min_difficulty':dict(gates),'drop_rules':dict(collectible),'nonexistent_drop_ids_never_fabricated':sorted(missing_drop)}
 
 
+def audit_drop_pools(db, stages):
+    """Inspect the actual nested random/sure/category weights; a rank row alone is not evidence."""
+    item_ids={x[0] for x in db.execute('SELECT DISTINCT Id FROM ItemInfo')}
+    category_sources=dict(db.execute('SELECT category_id,definition_xml FROM monster_loot_category'))
+    pools={};categories={};unresolved=set();weights=0
+    def probabilities(n,path,label):
+        nonlocal weights
+        if n is None:return {}
+        result={}
+        for i in n.findall(path+'/item'):
+            k=val(i,label);v=decimal.Decimal(val(i,'Probability','0').strip())
+            assert k and v.is_finite() and v>=0,(path,k,v)
+            result[k]=result.get(k,decimal.Decimal(0))+v;weights+=1
+        return {k:str(v) for k,v in sorted(result.items())}
+    for pool in sorted({st['rule'] for st in stages}):
+        ranks={}
+        for diff,rank,xml,source in db.execute('SELECT difficulty,rank,definition_xml,source FROM monster_loot_rule WHERE rule_id=? ORDER BY 1,2',(pool,)):
+            row=ET.fromstring(xml);assert (val(row,'DropRuleName'),val(row,'Difficulty'),val(row,'Rank'))==(pool,diff,rank)
+            details={'source':source}
+            for group in ('RandomDropInfo','SurelyDropInfo'):
+                n=row.find(group)
+                parts=probabilities(n,'Equipable/EquipPartProbabilities','EquipPart')
+                grades=probabilities(n,'Equipable/GradeProbability','ItemGrade')
+                specific=probabilities(n,'DropInfos' if group=='RandomDropInfo' else 'Specific/DropInfos','Id')
+                unresolved.update(set(specific)-item_ids)
+                details[group]={'equip_weight':val(n,'Equipable/Probability','0') if n is not None else '0',
+                    'parts':parts,'grades':grades,'specific_weights':specific}
+            cats=sorted(ids(row,'CategoryDropInfoIds'));details['categories']=cats
+            for name in cats:
+                if name not in category_sources:
+                    unresolved.add('category:'+name);continue
+                if name in categories:continue
+                n=ET.fromstring(category_sources[name]);assert val(n,'Id')==name
+                specific=probabilities(n,'DropInfos','Id');unresolved.update(set(specific)-item_ids)
+                categories[name]={'drop_probability':val(n,'DropProbability'),'items':specific}
+            ranks[rank+'/'+diff]=details
+        assert set(ranks)=={r+'/'+d for r in ('NORMAL','ELITE','CHAMPION','NAMED','BOSS') for d in ('NORMAL','CHALLENGE','MASTER','HELL')}
+        pools[pool]=ranks
+    # Per-stage original catalogue composition, not the clear-card outcome or drop probability.
+    set_rows=list(db.execute("""SELECT DISTINCT i.Grade,CAST(i.ItemLevel AS INT),i.EquipInfo_EquipmentSetInfoId,i.EquipInfo_EquipPart
+        FROM ItemInfo i JOIN EquipmentSetInfo e ON e.Id=i.EquipInfo_EquipmentSetInfoId AND e.src_file='Item/EquipmentSetInfo.xml'
+        WHERE i.Grade IN ('RARE','LEGENDARY') AND i.InventoryTab='EQUIPMENT_TAB' AND COALESCE(i.EquipInfo_EquipPart,'')<>''
+          AND COALESCE(i.StatusCondition_key,'')='' AND lower(COALESCE(i.NoDropFromStageClear,'')) NOT IN ('true','1')
+          AND lower(COALESCE(i.EquipInfo_IsTemplateItem,'')) NOT IN ('true','1')"""))
+    for st in stages:
+        raw=db.execute('SELECT StageClearRewardRule_EquipableItemLevelRange FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1',(st['stage'],)).fetchone()[0]
+        lo,hi=map(int,re.findall(r'\d+',raw))
+        st['set_part_catalogue']={}
+        for key,ceiling in [('native',hi),('hell_adjacent',hi+1)]:
+            parts=collections.defaultdict(set)
+            for grade,lev,set_id,part in set_rows:
+                if lo<=lev<=ceiling:parts[grade+'/'+set_id].add(part)
+            st['set_part_catalogue'][key]={name:sorted(p) for name,p in sorted(parts.items())}
+    assert weights>0 and categories
+    return {'unique_native_rules':len(pools),'rank_difficulty_rows':sum(map(len,pools.values())),
+        'individual_weight_leaves_audited':weights,'rules':pools,'supplemental_categories':categories,
+        'unresolved_native_references_not_synthesized':sorted(unresolved)}
+
+
 def endgame(db, jar, dbpath):
     base=Path(__file__).resolve().parents[2]
     cp=os.pathsep.join(map(str,[jar,*sorted((base/'app/lib').glob('*.jar'))]))
@@ -102,6 +161,7 @@ def endgame(db, jar, dbpath):
         stages.append({'stage':name,'level':int(level),'rule':pool,'clear_rule':reward,
             'rank_difficulties':{r:sorted(d for rr,d,_ in ranks if rr==r) for r in sorted({rr for rr,_,_ in ranks})}})
     assert any(re.search(r'0[A-D]$',x['stage']) for x in stages)
+    pool_audit=audit_drop_pools(db,stages)
     # Nine-part CN sets share the draw of a part, not one independent roll per duplicate weapon.
     player_sets=db.execute("""SELECT DISTINCT e.Id,e.EquipParts FROM EquipmentSetInfo e JOIN ItemInfo i ON i.EquipInfo_EquipmentSetInfoId=e.Id
        WHERE e.src_file='Item/EquipmentSetInfo.xml' AND i.InventoryTab='EQUIPMENT_TAB' AND CAST(i.ItemLevel AS INT) BETWEEN 35 AND 60
@@ -126,7 +186,7 @@ def endgame(db, jar, dbpath):
         assert abs(sum(means)/len(means)-expect)<.12*expect
         models[d]={'eligible_card_rate':p,'legendary_if_eligible':lg/100,'expected_chosen_cards':round(expect,3),
             'mean_1200':round(sum(means)/len(means),3),'p90':means[len(means)*9//10]}
-    return {'stages':stages,'geometry_centers_and_outside_checked':geom,'example_set':selected,'parts':n,
+    return {'stages':stages,'native_pools':pool_audit,'geometry_centers_and_outside_checked':geom,'example_set':selected,'parts':n,
         'graduate_model':models,'server_set_draws':prod,'native_difficulty_gates':min_service,'note':'Chosen eligible card opportunities, not full-run or Windows-client measurements.'}
 
 
