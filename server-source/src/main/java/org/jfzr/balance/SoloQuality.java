@@ -12,6 +12,7 @@ public final class SoloQuality {
   public static void activate(Database db){
     try(var c=db.open();var q=c.prepareStatement("INSERT INTO solo_runtime_policy(id,enabled) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled")){
       q.setInt(1,db.solo().enabled()?1:0);q.executeUpdate();
+      SoloProgressionPolicy.init(c,db.solo().enabled());
     }catch(SQLException e){throw new IllegalStateException("Cannot apply local balance profile",e);}
   }
   public static boolean active(Connection c)throws SQLException{

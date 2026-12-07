@@ -19,12 +19,14 @@ import java.util.TreeMap;
 import java.util.Map.Entry;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
+import org.jfzr.balance.SoloLootPolicy;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.protocol.NpcClassifier;
 
 public final class MonsterLootDao {
   public static final int SERIAL_BASE = 1610612736;
   private final Database db;
+  private final SoloLootPolicy soloLoot = new SoloLootPolicy();
   private final RandomGenerator random;
 
   public MonsterLootDao(Database var1) {
@@ -190,6 +192,9 @@ public final class MonsterLootDao {
               }
             }
 
+            if(db.solo().enabled() && !var62.value("DropItemWhenDie").equalsIgnoreCase("false"))
+              tuneGround(var12,var1,var17,var64,var5,var63);
+
             try (PreparedStatement var68 = var12.prepareStatement("INSERT INTO monster_loot_death VALUES(?,?,?,?,?)")) {
               identity(var68, var1, var3, var6, var7);
               var68.setString(5, var8);
@@ -258,6 +263,24 @@ public final class MonsterLootDao {
     } else {
       return List.of();
     }
+  }
+
+  private void tuneGround(Connection c,long role,int stage,String rank,String difficulty,List<Item> drops)throws Exception {
+    boolean boss="BOSS".equalsIgnoreCase(rank); int d=SoloLootPolicy.difficulty(difficulty);
+    // Only trim ordinary generated low-grade clutter. Keep every native fixed/quest/gold drop.
+    for(var it=drops.iterator();it.hasNext();){Item item=it.next();
+      if(("LOW".equals(item.grade())||"MIDDLE".equals(item.grade())) && random.nextInt(100)<65 && soloLoot.template(c,item.id()))it.remove();
+    }
+    if(!boss)return;
+    var tuning=db.solo().world();int misses=SoloLootPolicy.misses(c,role);
+    var owner=SoloLootPolicy.owner(c,role);
+    boolean natural=false;
+    for(var item:drops)if(SoloLootPolicy.premium(item.grade()) && soloLoot.nativeWearable(c,owner,item.id())){natural=true;break;}
+    var gear=soloLoot.pick(c,owner,stage,SoloLootPolicy.ticket(random,tuning,d,0,natural?0:misses,true),random);
+    if(gear!=null)drops.add(new Item(gear.id(),1,0,gear.grade(),gear.stats()));
+    SoloLootPolicy.record(c,role,misses,natural||(gear!=null&&gear.wearable()&&SoloLootPolicy.premium(gear.grade())),tuning.pityLimit());
+    if(random.nextInt(100)<20+d*8)drops.add(specific(c,org.jfzr.balance.EnhanceService.MATERIAL,1));
+    if(random.nextInt(100)<18+d*5)drops.add(specific(c,"ep_1_manapotion_1",1));
   }
 
   public MonsterLootDao.Claim claim(long var1, String var3, String var4, int var5) {

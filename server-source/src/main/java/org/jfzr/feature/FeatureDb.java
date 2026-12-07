@@ -23,38 +23,43 @@ public final class FeatureDb {
 
   public FeatureDb(Database var1) {
     this.db = var1;
+    if(db.solo().enabled())try(var c=db.open()){org.jfzr.balance.SoloCatalogPolicy.install(c);}
+    catch(java.sql.SQLException e){throw new IllegalStateException("Could not open solo catalog view",e);}
   }
 
   public String displayMembership(FeatureDb.Vip raw){return org.jfzr.balance.SoloQuality.effectiveMembership(db,raw.accountId(),raw.membershipExpire());}
+  private String catalog(){return db.solo().enabled()?org.jfzr.balance.SoloCatalogPolicy.VIEW:"cash_product";}
   public boolean soloEnabled(){return db.solo().enabled();}
   // Embedded single-player currency only. Read ownership, price and delivery capacity inside one lock.
   public FeatureService.Result soloPurchase(long account,long character,String id) {
+    if(!db.solo().enabled())throw new IllegalStateException("Solo purchase requires the solo profile");
     try(var c=db.open();var tx=c.createStatement()){
       tx.execute("BEGIN IMMEDIATE");
       try{
-        int cash,cls;
-        try(var q=c.prepareStatement("SELECT a.cash_point,ch.class_id FROM account a JOIN game_character ch ON ch.account_id=a.id WHERE a.id=? AND ch.id=?")){
-          q.setLong(1,account);q.setLong(2,character);try(var r=q.executeQuery()){if(!r.next())throw new IllegalStateException("No shop owner");cash=r.getInt(1);cls=r.getInt(2);}}
-        long row;String item;int units,price,limit,accountLimit;
-        try(var q=c.prepareStatement("SELECT item_row_id,item_id,item_count,price_point,purchase_limit,account_max_quantity,usable_class,product_type,is_cash_usable,on_shelf,purchase_interval,sale_period_start,sale_period_end FROM cash_product WHERE product_id=?")){
+        int cash,cls,bound,level;
+        try(var q=c.prepareStatement("SELECT a.cash_point,ch.class_id,a.bound_cash_point,ch.level FROM account a JOIN game_character ch ON ch.account_id=a.id WHERE a.id=? AND ch.id=?")){
+          q.setLong(1,account);q.setLong(2,character);try(var r=q.executeQuery()){if(!r.next())throw new IllegalStateException("No shop owner");cash=r.getInt(1);cls=r.getInt(2);bound=r.getInt(3);level=r.getInt(4);}}
+        long row;String item;int units,price,limit,accountLimit;boolean allowBound;
+        try(var q=c.prepareStatement("SELECT item_row_id,item_id,item_count,price_point,purchase_limit,account_max_quantity,usable_class,product_type,is_cash_usable,on_shelf,purchase_interval,sale_period_start,sale_period_end,solo_offer FROM "+catalog()+" WHERE product_id=?")){
           q.setString(1,id);try(var r=q.executeQuery()){
             if(!r.next() || r.getInt(10)!=1||r.getInt(9)!=1||r.getInt(8)!=1||r.getInt(7)!=0&&r.getInt(7)!=cls ||r.getInt(11)!=0 ||r.getString(12)!=null&&!r.getString(12).isBlank()||r.getString(13)!=null&&!r.getString(13).isBlank()){
               tx.execute("ROLLBACK");return new FeatureService.Result(false,"UNAVAILABLE","此商品不适用于当前角色或活动。",cash);}
-            row=r.getLong(1);item=r.getString(2);units=r.getInt(3);price=r.getInt(4);limit=r.getInt(5);accountLimit=r.getInt(6);
+            row=r.getLong(1);item=r.getString(2);units=r.getInt(3);price=r.getInt(4);limit=r.getInt(5);accountLimit=r.getInt(6);allowBound=r.getInt(14)==1;
           }
         }
-        if(price<1||units<1||units>9999||row<=0||cash<price){tx.execute("ROLLBACK");return new FeatureService.Result(false,"NO_CASH","点券不足或商品配置无效。",cash);}
+        int boundCost=allowBound?Math.min(Math.max(0,bound),price):0;int cashCost=price-boundCost;
+        if(price<1||units<1||units>9999||row<=0||cash<cashCost){tx.execute("ROLLBACK");return new FeatureService.Result(false,"NO_CASH","点券不足或商品配置无效。",cash);}
         try(var q=c.prepareStatement("SELECT (SELECT COUNT(*) FROM character_cash_storage WHERE character_id=? AND status='STORED'),(SELECT COUNT(*) FROM cash_purchase_log WHERE character_id=? AND product_id=? AND result='OK'),(SELECT COUNT(*) FROM cash_purchase_log WHERE account_id=? AND product_id=? AND result='OK')")){
           q.setLong(1,character);q.setLong(2,character);q.setString(3,id);q.setLong(4,account);q.setString(5,id);try(var r=q.executeQuery()){
-            r.next();if(r.getInt(1)>=FeatureConfig.STORAGE_CAP||limit>0&&r.getInt(2)>=limit||accountLimit>0&&r.getInt(3)>=accountLimit){tx.execute("ROLLBACK");return new FeatureService.Result(false,"LIMIT","保存箱已满或超出购买限额。",cash);}
+            r.next();if(r.getInt(1)>=org.jfzr.balance.SoloCatalogPolicy.storage(FeatureConfig.STORAGE_CAP,level)||limit>0&&r.getInt(2)>=limit||accountLimit>0&&r.getInt(3)>=accountLimit){tx.execute("ROLLBACK");return new FeatureService.Result(false,"LIMIT","保存箱已满或超出购买限额。",cash);}
           }
         }
         int slot=nextSlotIndex(c,character,"PURCHASE");
         try(var q=c.prepareStatement("INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,status,tab,slot_index,stack_count) VALUES(?,?,?,?,'STORED','PURCHASE',?,?)")){
           q.setLong(1,character);q.setLong(2,row);q.setString(3,item);q.setString(4,id);q.setInt(5,slot);q.setInt(6,units);q.executeUpdate();}
-        try(var q=c.prepareStatement("UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?")){q.setInt(1,price);q.setLong(2,account);q.setInt(3,price);if(q.executeUpdate()!=1)throw new IllegalStateException("Wallet changed while checking out");}
-        try(var q=c.prepareStatement("INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,cash_point_after,result) VALUES(?,?,?,?,?,'OK')")){q.setLong(1,account);q.setLong(2,character);q.setString(3,id);q.setInt(4,price);q.setInt(5,cash-price);q.executeUpdate();}
-        tx.execute("COMMIT");return new FeatureService.Result(true,"OK","购买成功",cash-price);
+        try(var q=c.prepareStatement("UPDATE account SET cash_point=cash_point-?,bound_cash_point=bound_cash_point-? WHERE id=? AND cash_point>=? AND bound_cash_point>=?")){q.setInt(1,cashCost);q.setInt(2,boundCost);q.setLong(3,account);q.setInt(4,cashCost);q.setInt(5,boundCost);if(q.executeUpdate()!=1)throw new IllegalStateException("Wallet changed while checking out");}
+        try(var q=c.prepareStatement("INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,cash_point_after,result) VALUES(?,?,?,?,?,'OK')")){q.setLong(1,account);q.setLong(2,character);q.setString(3,id);q.setInt(4,price);q.setInt(5,cash-cashCost);q.executeUpdate();}
+        tx.execute("COMMIT");return new FeatureService.Result(true,"OK","购买成功",cash-cashCost);
       }catch(Exception e){tx.execute("ROLLBACK");throw e;}
     }catch(Exception ex){throw new IllegalStateException("Local-currency checkout failed",ex);}
   }
@@ -84,7 +89,7 @@ public final class FeatureDb {
 
   public List<FeatureDb.Product> products(String var1, String var2, boolean var3, int var4) {
     StringBuilder var5 = new StringBuilder(
-      "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured, memo, oid_product, product_name, item_count, usable_class, discount_price, category_id, expire_product, kpoint_limit, account_max_quantity, purchase_interval, sale_period_start, sale_period_end, is_refundable, is_presentable, is_cash_usable, is_kpoint_usable, is_mileage_usable, is_gold_usable, is_relation_sort_desc, product_type, product_tag, limit_product_count, sold_count, order_category, limit_week, limit_time, is_buyable_vip FROM cash_product WHERE on_shelf=1"
+      "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured, memo, oid_product, product_name, item_count, usable_class, discount_price, category_id, expire_product, kpoint_limit, account_max_quantity, purchase_interval, sale_period_start, sale_period_end, is_refundable, is_presentable, is_cash_usable, is_kpoint_usable, is_mileage_usable, is_gold_usable, is_relation_sort_desc, product_type, product_tag, limit_product_count, sold_count, order_category, limit_week, limit_time, is_buyable_vip FROM "+catalog()+" WHERE on_shelf=1"
     );
     if (var1 != null && !var1.isEmpty()) {
       var5.append(" AND category=?");
@@ -136,7 +141,7 @@ public final class FeatureDb {
       try (
         Connection var2 = this.db.open();
         PreparedStatement var3 = var2.prepareStatement(
-          "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured, memo, oid_product, product_name, item_count, usable_class, discount_price, category_id, expire_product, kpoint_limit, account_max_quantity, purchase_interval, sale_period_start, sale_period_end, is_refundable, is_presentable, is_cash_usable, is_kpoint_usable, is_mileage_usable, is_gold_usable, is_relation_sort_desc, product_type, product_tag, limit_product_count, sold_count, order_category, limit_week, limit_time, is_buyable_vip FROM cash_product WHERE product_id=?"
+          "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured, memo, oid_product, product_name, item_count, usable_class, discount_price, category_id, expire_product, kpoint_limit, account_max_quantity, purchase_interval, sale_period_start, sale_period_end, is_refundable, is_presentable, is_cash_usable, is_kpoint_usable, is_mileage_usable, is_gold_usable, is_relation_sort_desc, product_type, product_tag, limit_product_count, sold_count, order_category, limit_week, limit_time, is_buyable_vip FROM "+catalog()+" WHERE product_id=?"
         );
       ) {
         var3.setString(1, var1);
@@ -158,7 +163,7 @@ public final class FeatureDb {
       try (
         Connection var3 = this.db.open();
         PreparedStatement var4 = var3.prepareStatement(
-          "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured, memo, oid_product, product_name, item_count, usable_class, discount_price, category_id, expire_product, kpoint_limit, account_max_quantity, purchase_interval, sale_period_start, sale_period_end, is_refundable, is_presentable, is_cash_usable, is_kpoint_usable, is_mileage_usable, is_gold_usable, is_relation_sort_desc, product_type, product_tag, limit_product_count, sold_count, order_category, limit_week, limit_time, is_buyable_vip FROM cash_product WHERE oid_product=?"
+          "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured, memo, oid_product, product_name, item_count, usable_class, discount_price, category_id, expire_product, kpoint_limit, account_max_quantity, purchase_interval, sale_period_start, sale_period_end, is_refundable, is_presentable, is_cash_usable, is_kpoint_usable, is_mileage_usable, is_gold_usable, is_relation_sort_desc, product_type, product_tag, limit_product_count, sold_count, order_category, limit_week, limit_time, is_buyable_vip FROM "+catalog()+" WHERE oid_product=?"
         );
       ) {
         var4.setLong(1, var1);
@@ -180,7 +185,7 @@ public final class FeatureDb {
       try (
         Connection var3 = this.db.open();
         PreparedStatement var4 = var3.prepareStatement(
-          "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured, memo, oid_product, product_name, item_count, usable_class, discount_price, category_id, expire_product, kpoint_limit, account_max_quantity, purchase_interval, sale_period_start, sale_period_end, is_refundable, is_presentable, is_cash_usable, is_kpoint_usable, is_mileage_usable, is_gold_usable, is_relation_sort_desc, product_type, product_tag, limit_product_count, sold_count, order_category, limit_week, limit_time, is_buyable_vip FROM cash_product WHERE item_row_id=? LIMIT 1"
+          "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured, memo, oid_product, product_name, item_count, usable_class, discount_price, category_id, expire_product, kpoint_limit, account_max_quantity, purchase_interval, sale_period_start, sale_period_end, is_refundable, is_presentable, is_cash_usable, is_kpoint_usable, is_mileage_usable, is_gold_usable, is_relation_sort_desc, product_type, product_tag, limit_product_count, sold_count, order_category, limit_week, limit_time, is_buyable_vip FROM "+catalog()+" WHERE item_row_id=? LIMIT 1"
         );
       ) {
         var4.setLong(1, var1);
@@ -203,7 +208,7 @@ public final class FeatureDb {
       try (
         Connection var2 = this.db.open();
         Statement var3 = var2.createStatement();
-        ResultSet var4 = var3.executeQuery("SELECT product_id FROM cash_product");
+        ResultSet var4 = var3.executeQuery("SELECT product_id FROM "+catalog());
       ) {
         while (var4.next()) {
           var1.add(var4.getString(1));
@@ -261,7 +266,7 @@ public final class FeatureDb {
 
   public List<FeatureDb.Product> productsByCategoryId(int var1, int var2, boolean var3, int var4) {
     StringBuilder var5 = new StringBuilder(
-      "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured, memo, oid_product, product_name, item_count, usable_class, discount_price, category_id, expire_product, kpoint_limit, account_max_quantity, purchase_interval, sale_period_start, sale_period_end, is_refundable, is_presentable, is_cash_usable, is_kpoint_usable, is_mileage_usable, is_gold_usable, is_relation_sort_desc, product_type, product_tag, limit_product_count, sold_count, order_category, limit_week, limit_time, is_buyable_vip FROM cash_product WHERE on_shelf=1"
+      "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured, memo, oid_product, product_name, item_count, usable_class, discount_price, category_id, expire_product, kpoint_limit, account_max_quantity, purchase_interval, sale_period_start, sale_period_end, is_refundable, is_presentable, is_cash_usable, is_kpoint_usable, is_mileage_usable, is_gold_usable, is_relation_sort_desc, product_type, product_tag, limit_product_count, sold_count, order_category, limit_week, limit_time, is_buyable_vip FROM "+catalog()+" WHERE on_shelf=1"
     );
     if (var1 > 0) {
       var5.append(" AND category_id=?");
@@ -326,7 +331,7 @@ public final class FeatureDb {
       try (
         Connection var1 = this.db.open();
         Statement var2 = var1.createStatement();
-        ResultSet var3 = var2.executeQuery("SELECT count(*) FROM cash_product WHERE on_shelf=1 AND featured=1");
+        ResultSet var3 = var2.executeQuery("SELECT count(*) FROM "+catalog()+" WHERE on_shelf=1 AND featured=1");
       ) {
         var4 = var3.next() ? var3.getInt(1) : 0;
       }
@@ -344,7 +349,7 @@ public final class FeatureDb {
       try (
         Connection var4 = this.db.open();
         PreparedStatement var5 = var4.prepareStatement(
-          "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured, memo, oid_product, product_name, item_count, usable_class, discount_price, category_id, expire_product, kpoint_limit, account_max_quantity, purchase_interval, sale_period_start, sale_period_end, is_refundable, is_presentable, is_cash_usable, is_kpoint_usable, is_mileage_usable, is_gold_usable, is_relation_sort_desc, product_type, product_tag, limit_product_count, sold_count, order_category, limit_week, limit_time, is_buyable_vip FROM cash_product WHERE on_shelf=1 AND featured=1 ORDER BY sort LIMIT ? OFFSET ?"
+          "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured, memo, oid_product, product_name, item_count, usable_class, discount_price, category_id, expire_product, kpoint_limit, account_max_quantity, purchase_interval, sale_period_start, sale_period_end, is_refundable, is_presentable, is_cash_usable, is_kpoint_usable, is_mileage_usable, is_gold_usable, is_relation_sort_desc, product_type, product_tag, limit_product_count, sold_count, order_category, limit_week, limit_time, is_buyable_vip FROM "+catalog()+" WHERE on_shelf=1 AND featured=1 ORDER BY sort LIMIT ? OFFSET ?"
         );
       ) {
         var5.setInt(1, Math.max(1, var1));
@@ -365,7 +370,7 @@ public final class FeatureDb {
 
   public List<FeatureDb.Product> productsNew(int var1, int var2) {
     StringBuilder var3 = new StringBuilder(
-      "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured, memo, oid_product, product_name, item_count, usable_class, discount_price, category_id, expire_product, kpoint_limit, account_max_quantity, purchase_interval, sale_period_start, sale_period_end, is_refundable, is_presentable, is_cash_usable, is_kpoint_usable, is_mileage_usable, is_gold_usable, is_relation_sort_desc, product_type, product_tag, limit_product_count, sold_count, order_category, limit_week, limit_time, is_buyable_vip FROM cash_product WHERE on_shelf=1 AND is_new = 1 ORDER BY id DESC LIMIT ? OFFSET ?"
+      "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured, memo, oid_product, product_name, item_count, usable_class, discount_price, category_id, expire_product, kpoint_limit, account_max_quantity, purchase_interval, sale_period_start, sale_period_end, is_refundable, is_presentable, is_cash_usable, is_kpoint_usable, is_mileage_usable, is_gold_usable, is_relation_sort_desc, product_type, product_tag, limit_product_count, sold_count, order_category, limit_week, limit_time, is_buyable_vip FROM "+catalog()+" WHERE on_shelf=1 AND is_new = 1 ORDER BY id DESC LIMIT ? OFFSET ?"
     );
     ArrayList var4 = new ArrayList();
 
@@ -391,7 +396,7 @@ public final class FeatureDb {
   }
 
   public int countByCategoryId(int var1) {
-    String var2 = "SELECT count(*) FROM cash_product WHERE on_shelf=1" + (var1 > 0 ? " AND category_id=?" : "");
+    String var2 = "SELECT count(*) FROM "+catalog()+" WHERE on_shelf=1" + (var1 > 0 ? " AND category_id=?" : "");
 
     try {
       int var6;

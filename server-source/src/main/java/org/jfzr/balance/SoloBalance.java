@@ -4,14 +4,17 @@ import java.util.Properties;
 import java.util.Set;
 
 /** Original, optional local-lobby tuning. Vanilla never changes existing economic balances. */
-public record SoloBalance(boolean enabled, int cashUnit, int boundUnit, int goldUnit, int firstClearMultiplier, int membershipLevel, int enhanceBasisPoints) {
+public record SoloBalance(boolean enabled, int cashUnit, int boundUnit, int goldUnit, int firstClearMultiplier, int membershipLevel, int enhanceBasisPoints, WorldTuning world) {
+  public SoloBalance(boolean enabled,int cash,int bound,int gold,int first,int membership,int enhance){
+    this(enabled,cash,bound,gold,first,membership,enhance,WorldTuning.DEFAULT);
+  }
   public static final SoloBalance VANILLA = new SoloBalance(false, 0, 0, 0, 1, 150, 0);
   public SoloBalance {
     if (cashUnit<0||cashUnit>10000||boundUnit<0||boundUnit>10000||goldUnit<0||goldUnit>100000||firstClearMultiplier<1||firstClearMultiplier>10||membershipLevel<1||membershipLevel>150||enhanceBasisPoints<0||enhanceBasisPoints>1000)
       throw new IllegalArgumentException("Invalid single-player policy bounds");
   }
   public static SoloBalance from(Properties props) {
-    return new SoloBalance(Boolean.parseBoolean(get(props,"enabled","true")), val(props,"clear.cash",12),val(props,"clear.bound",8),val(props,"clear.gold",12),val(props,"first-clear.multiplier",2),val(props,"membership.level",12),val(props,"enhance.basis-points",300));
+    return new SoloBalance(Boolean.parseBoolean(get(props,"enabled","true")), val(props,"clear.cash",12),val(props,"clear.bound",8),val(props,"clear.gold",12),val(props,"first-clear.multiplier",2),val(props,"membership.level",12),val(props,"enhance.basis-points",300),Boolean.parseBoolean(get(props,"enabled","true"))?WorldTuning.from(props):WorldTuning.DEFAULT);
   }
   private static String get(Properties p,String k,String d) { String key="singleplayer.rebalance."+k; return System.getProperty(key,p.getProperty(key,d)); }
   private static int val(Properties p,String k,int d) { return Integer.parseInt(get(p,k,Integer.toString(d)).trim()); }

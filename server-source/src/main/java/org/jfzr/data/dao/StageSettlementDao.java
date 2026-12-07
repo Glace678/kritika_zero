@@ -23,6 +23,7 @@ import org.slf4j.LoggerFactory;
 public final class StageSettlementDao {
   private static final Logger log = LoggerFactory.getLogger(StageSettlementDao.class);
   private final Database db;
+  private final org.jfzr.balance.SoloLootPolicy soloLoot=new org.jfzr.balance.SoloLootPolicy();
   private final RandomGenerator random;
 
   public StageSettlementDao(Database var1) {
@@ -133,6 +134,19 @@ public final class StageSettlementDao {
               for (int var38 = 0; var38 < var7; var38++) {
                 for (int var20 = 0; var20 < var18; var20++) {
                   StageSettlementDao.Reward var21 = this.sample(var8, var20 == 0 ? var35 : var36, var4, var14, var6, var12, var20 == 0 ? 0 : 2,var1);
+                  if(db.solo().enabled()){
+                    int d=org.jfzr.balance.SoloLootPolicy.difficulty(var5);
+                    int rating=org.jfzr.balance.SoloLootPolicy.rank(stats!=null?stats.tier():var6);
+                    boolean template=var21.kind().equals("ITEM") && soloLoot.template(var8,var21.itemId());
+                    boolean empty=var21.kind().equals("NONE");
+                    if(template || (empty && random.nextInt(100)<30+7*d+6*rating)){
+                      var gear=soloLoot.pick(var8,org.jfzr.balance.SoloLootPolicy.owner(var8,var1),var14,
+                        org.jfzr.balance.SoloLootPolicy.ticket(random,db.solo().world(),d,rating,0,false),random);
+                      if(gear!=null)var21=new Reward("ITEM",gear.id(),1,0,gear.grade(),gear.level(),gear.row(),var20==0?0:2,null,gear.stats());
+                    } else if(empty && random.nextInt(100)<20+d*4+rating*3){
+                      var21=this.specific(var8,org.jfzr.balance.EnhanceService.MATERIAL,1,var20==0?0:2);
+                    }
+                  }
                   this.save(var8, var1, var3, var38, var20, var21);
                 }
               }
@@ -545,6 +559,7 @@ public final class StageSettlementDao {
   }
 
   private int creditSolo(Connection c,long character,String run,Run stage) throws Exception {
+    org.jfzr.balance.SoloProgressionPolicy.clear(c,character,run,stage.stageId(),stage.stageLevel());
     String tier=stage.rank();
     try(var q=c.prepareStatement("SELECT tier FROM solo_run_performance WHERE character_id=? AND run_id=?")){
       q.setLong(1,character);q.setString(2,run);try(var r=q.executeQuery()){if(r.next())tier=r.getString(1);}
