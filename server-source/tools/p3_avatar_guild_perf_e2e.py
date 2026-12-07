@@ -116,7 +116,8 @@ def features(s):
             assert struct.unpack_from("<I",b,off)[0]==0,"Native novice guild leave failed"
         guild="本地公会"+str(cid);answer(4224,wstr(guild)+wstr(""),10184);answer(42501,b"",21060)
         gid=scalar("SELECT id FROM game_guild WHERE guild_id=? AND novice=0",(guild,))
-        r.g.send(0x2AC8,wstr(r.name));floating,_=r.g.until(32185)
+        r.g.drain()  # isolate the explicit query from the create/info broadcasts
+        r.g.send(0x2AC8,wstr(r.name)+bytes([0]));floating,_=r.g.until(32185)
         assert wstr(guild) in floating and wstr(r.name) in floating
         # Close to a real threshold, then earn the remainder through once-per-day login credit on a new connection.
         target=scalar("SELECT threshold FROM p3_guild_level WHERE level=2")
