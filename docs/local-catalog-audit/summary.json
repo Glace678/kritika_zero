@@ -3,12 +3,17 @@
   "unique_scheduled_opcodes": 140,
   "route_counts": {
     "explicit business or compatibility branch": 230,
-    "structured absent-state shape; values require business review": 38,
-    "scalar shape; values require business review": 61,
+    "Track 4 suppress-schedule": 92,
+    "Track 4 authoritative": 7,
     "conditional selected-role snapshot; otherwise follow schema fallback": 46,
     "explicitly suppressed in catalog (dedicated gameplay sender may exist)": 368,
     "dedicated actor-appearance sender outside the catalog": 1
   },
   "registered_uplink_rows": 64,
-  "independent_native_field_certification": false
+  "independent_native_field_certification": false,
+  "track4_effect_policy_positions": 99,
+  "track4_unique_verified_receivers": 61,
+  "track4_verified_native_opcode_initializers": 61,
+  "track4_callback_registration_sites": 152,
+  "unresolved_secondary_registrations": 0
 }

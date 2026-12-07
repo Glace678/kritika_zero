@@ -28,6 +28,9 @@ public final class SkillActionsMigration {
           var2.execute(
             "CREATE TABLE IF NOT EXISTS character_skill_spending(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,skill_id TEXT NOT NULL,old_level INTEGER NOT NULL,new_level INTEGER NOT NULL,sp_cost INTEGER NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
           );
+          var2.execute("CREATE TABLE IF NOT EXISTS character_skill_reset_mark(character_id INTEGER PRIMARY KEY,last_id INTEGER NOT NULL)");
+          var2.execute("CREATE TRIGGER IF NOT EXISTS skill_reset_on_promotion AFTER INSERT ON character_class_change BEGIN INSERT INTO character_skill_reset_mark SELECT NEW.character_id,coalesce(max(id),0) FROM character_skill_spending WHERE character_id=NEW.character_id ON CONFLICT(character_id) DO UPDATE SET last_id=excluded.last_id; END");
+          var2.execute("INSERT OR IGNORE INTO character_skill_reset_mark SELECT h.character_id,coalesce(max(s.id),0) FROM character_class_change h LEFT JOIN character_skill_spending s ON s.character_id=h.character_id AND s.created_at<=h.created_at GROUP BY h.character_id");
           var1.commit();
         } catch (Exception var7) {
           var1.rollback();

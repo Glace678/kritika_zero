@@ -26,3 +26,43 @@
 Cold means the first JVM on a fresh private DB clone; hot is a second JVM on the same clone. No OS page-cache flush. Same host, sequential runs by version, two clients, three journeys each. Coarse samples are not confidence intervals. If the baseline timed out, its successful requests alone are reported in percentiles; do not claim a precise causal throughput multiplier. One process RSS is not an allocation rate.
 
 The localized quest-category initializer has a separately verified result: 3,210 game rows, 16 distinct categories and 292,721 locale rows. All 16 output labels were identical. Old SQL: 9228.607 ms; distinct-category rewrite: 45.789 ms.
+
+
+## Track 4 / pinned base d078b9a, paired loopback measurement (2026-12-07)
+
+Both jars were compiled from source (same host, Java 21; only the original binary probes use Java 25), JVM -Xms256m -Xmx768m. Independently cloned original catalog, identical synthetic accounts and workload configuration, two clients × three full journeys × twelve ordinary hits per client per journey. Original benchmark script unchanged. Before and after each had zero failed journeys and zero server errors. The two quiet-time waits are included in this table.
+
+| Metric (ms) | Before n | Before P50 / P95 / P99 | After n | After P50 / P95 / P99 |
+|---|---:|---|---:|---|
+|load_first_sector|6|4489.433 / 5103.712 / 5103.712|6|2399.502 / 3812.035 / 3812.035|
+|login|6|528.229 / 602.439 / 602.439|6|176.019 / 253.855 / 253.855|
+|select|6|288.808 / 393.016 / 393.016|6|97.957 / 140.789 / 140.789|
+|hit|72|5.194 / 12.145 / 29.125|72|5.402 / 12.019 / 194.803|
+|pickup|2|12.74 / 47.752 / 47.752|1|12.77 / 12.77 / 12.77|
+|town_equip_and_unequip_cycle|6|161.251 / 190.002 / 190.002|6|51.236 / 173.649 / 173.649|
+
+| Other metric | Before | After |
+|---|---:|---:|
+|cold_process_ready_ms|3135.095|3800.174|
+|hot_process_ready_ms|2415.543|3094.68|
+|jvm_rss_kib|742144|591340|
+|hit_ops_per_s_including_full_journeys|4.139|7.182|
+
+* The **matched** original full-stage median improved 46.6%, from 4489.433 to 2399.502 ms. The 60% objective was not met in this controlled pair. Do not compare this after value to the earlier experiment's 6230.032 ms and credit the larger difference to this change. Under the original script two `drain()` quiet windows each wait at least 750 ms; a strict sub-1500 ms original score is impossible without changing what is measured.
+* Separate positive-path test, not a substitute or cross-version comparison: over 19 real trials the no-drain request/acknowledgement handshake median was 1070.484 ms (range 677.768–1756.181 ms). This tests server/loopback message exchange, not graphics or UI rendering.
+* Cold/hot startup slowed in this pair; ordinary-hit P99 also regressed (29.125 to 194.803 ms), while hit P50 and P95 were close. RSS decreased (742144 to 591340 KiB). The reported RSS is a process snapshot, not a peak or heap allocation rate. The original benchmark picked only 2 versus 1 natural drop this run; those displayed pickup tails, by themselves, cannot establish P99 improvement.
+* JFR from the separate baseline diagnosis found repeated SQLite native prepare/open work alongside NPC-definition XML decoding. The actual gateway/server timeline also shows an eligibility phase touching 2,107 quest definitions, and account/actor/guild snapshot work. In one representative first process, quest eligibility after the loaded request took 666 ms. Quest parsing and its full-table invitation loop are in other files, outside Track 4 ownership. On the loaded catalog the old Sector lookup began at the global `Sector.Id` index (e.g. every Sector01), then read candidate parents. The new join starts at indexed `StageInfo.Id`, then narrows the specific parent and sector ID before reading the sector data. The static boss-id cache and sector-plan deduplication do not cache mutable player/room data.
+* True original build baseline and measured current jar SHA-256 are **420f3d1d1ac75bf9f6d8a1a2bbeb2c7dead64083ca3d5277599610df56f8b823** and **8a47d557dc4011d5d8c01569e097ecfcce18b9b61e4907a4c117e5295966fd38**. Golden probes: 18/18 matched including expected TA exit 1. Game E2E: 286 ordinary hits, four gates, two settlements, 14 observed pickups; concurrent regression: three roles, 510 ordinary hits, four settlements. All gates exited 0, with zero server errors in loopback suites.
+
+### Supplemental real-pickup sample (same host, same two jars)
+
+The one-dungeon pickup count above is insufficient for P99. We therefore ran `track4_promotion_and_perf_e2e.py --sample-pickups 100` independently against each jar, using a fresh private clone and a fresh synthetic character for each complete tutorial journey. The client waited for actual ground-drop visibility, used ordinary pickup requests and checked the matching success response; no items or responses were manufactured. Timings are end-to-end, nearest-rank percentiles. Both versions returned exit 0 with zero server errors. The data creation, reference build, settings and workload were shared; the naturally awarded drops and number of journeys were not identical.
+
+| Version | Completed journeys | Genuine pickups | P50 ms | P95 ms | P99 ms | Max ms |
+|---|---:|---:|---:|---:|---:|---:|
+| before | 25 | 102 | 12.113 | 39.660 | 101.394 | 110.882 |
+| after | 23 | 101 | 12.539 | 28.903 | 69.929 | 102.051 |
+
+Observed pickup P99 fell **31.0%**, while pickup P50 rose slightly (12.113 → 12.539 ms). A finite sample close to 100 puts P99 around the second-slowest observation. This is an improvement in this sample, not a latency guarantee or a substitute for repeated runs. This extra measurement does not change the negative original benchmark results for hit P99 and startup, or the unmet 60% sector target.
+
+For the original paired 72-hit sample, pairing the server's **logged inbound read** with its matching **outbound emit** per connection gave maxima of 8 ms before and 5 ms after (1 ms log precision), while the actual client RTT P99 rose 29.125 → 194.803 ms. Time before the inbound application log and after the send log is not captured by that pairing. The observations do not establish the cause of the end-to-end regression.

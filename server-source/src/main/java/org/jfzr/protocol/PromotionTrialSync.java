@@ -56,6 +56,10 @@ public final class PromotionTrialSync {
       int var7 = var1.stageRoom().combat().nextWaveSerial();
       byte[] var8 = build(var4, var7, var1.playerSerial());
       var0.sendPacket(var1, new Packet(27988, var8));
+      // This normal CreateNpc (unlike CreatePopInfoNpc) has no source PopInfo row.
+      // Register this trainer only after the stage/mentor allow-list succeeds, so ordinary
+      // quest acceptance and delivery can both resolve the actor actually sent to this role.
+      var1.questNpc(var7,var4.npc());
       var1.trialSummon(var6, var7);
       var3.info("[promotion] Phase2 trainer created stage={} mentor={} npc={} serial={}", new Object[]{var1.currentStage(), var5, var4.npc(), var7});
     } catch (RuntimeException var9) {

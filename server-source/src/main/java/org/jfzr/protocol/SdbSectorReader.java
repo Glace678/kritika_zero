@@ -19,22 +19,12 @@ public final class SdbSectorReader {
   }
 
   public static long sectorRowId(Connection var0, String var1, String var2) {
-    String var3 = "SELECT s.row_id FROM Sector s JOIN StageInfo t ON s._parent_row_id = t.row_id WHERE t.Id = "
-      + q(var1)
-      + " AND s.Id = "
-      + q(var2)
-      + " LIMIT 1";
-
-    try {
-      long var6;
-      try (
-        Statement var4 = var0.createStatement();
-        ResultSet var5 = var4.executeQuery(var3);
-      ) {
-        var6 = var5.next() ? var5.getLong(1) : -1L;
-      }
-
-      return var6;
+    // The importer indexes _parent_table + TEXT _parent_row_id. Casting the numeric
+    // parent on the RHS retains that index; casting the child column forces scans.
+    String sql="SELECT s.row_id FROM StageInfo t JOIN Sector s ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT) WHERE t.Id=? AND s.Id=? ORDER BY t.row_id,s.row_id LIMIT 1";
+    try (var query=var0.prepareStatement(sql)) {
+      query.setString(1,var1);query.setString(2,var2);
+      try (ResultSet row=query.executeQuery()){return row.next()?row.getLong(1):-1L;}
     } catch (Exception var12) {
       log.debug("[sdb] sectorRowId({}/{}) \u5931\u8d25: {}", new Object[]{var1, var2, var12.toString()});
       return -1L;
@@ -48,7 +38,7 @@ public final class SdbSectorReader {
     } else {
       String var4 = "SELECT _ordinal, NpcId, Position, Direction, LocationId, TeamId FROM PopInfo WHERE _parent_row_id = "
         + var1
-        + " AND _parent_type = 'Apple::Sdb::Sector' ORDER BY CAST(_ordinal AS INTEGER)";
+        + " AND _parent_table = 'Sector' AND _parent_type = 'Apple::Sdb::Sector' ORDER BY CAST(_ordinal AS INTEGER)";
 
       try (
         Statement var5 = var0.createStatement();
@@ -72,7 +62,7 @@ public final class SdbSectorReader {
     } else {
       String var4 = "SELECT _ordinal, Id, Position, Direction, Radius FROM WarpGate WHERE _parent_row_id = "
         + var1
-        + " AND Id IS NOT NULL AND _parent_type = 'Apple::Sdb::Sector' ORDER BY CAST(_ordinal AS INTEGER)";
+        + " AND Id IS NOT NULL AND _parent_table = 'Sector' AND _parent_type = 'Apple::Sdb::Sector' ORDER BY CAST(_ordinal AS INTEGER)";
 
       try (
         Statement var5 = var0.createStatement();
@@ -122,9 +112,9 @@ public final class SdbSectorReader {
     } else {
       int var6 = popInfos(var0, var4).size();
       int var7 = var6;
-      String var8 = "SELECT t.row_id, t._ordinal, i.row_id, i._ordinal, i.Repeat_Count, i.Repeat_Interval, i.Condition_DestroyedNpcId FROM AdditionalNpcPopInfosType t JOIN AdditionalNpcPopInfo i ON i._parent_row_id = t.row_id   AND i._parent_type = "
+      String var8 = "SELECT t.row_id, t._ordinal, i.row_id, i._ordinal, i.Repeat_Count, i.Repeat_Interval, i.Condition_DestroyedNpcId FROM AdditionalNpcPopInfosType t JOIN AdditionalNpcPopInfo i ON i._parent_table='AdditionalNpcPopInfosType' AND i._parent_row_id = CAST(t.row_id AS TEXT) AND i._parent_type = "
         + q("Apple::Sdb::SectorInfo::AdditionalNpcPopInfosType")
-        + " WHERE t._parent_row_id = "
+        + " WHERE t._parent_table='Sector' AND t._parent_row_id = "
         + var4
         + " AND t._parent_type = "
         + q("Apple::Sdb::Sector")
@@ -139,9 +129,9 @@ public final class SdbSectorReader {
           int var12 = var10.getInt(4);
           long var13 = var10.getLong(3);
           ArrayList var15 = new ArrayList();
-          String var16 = "SELECT g._ordinal, g.RateValue, p2.NpcId, p2.Position FROM PopGroupInfo g LEFT JOIN PopInfo p2 ON p2._parent_row_id = g.row_id   AND p2._parent_type = "
+          String var16 = "SELECT g._ordinal, g.RateValue, p2.NpcId, p2.Position FROM PopGroupInfo g LEFT JOIN PopInfo p2 ON p2._parent_table='PopGroupInfo' AND p2._parent_row_id = CAST(g.row_id AS TEXT) AND p2._parent_type = "
             + q("Apple::Sdb::SectorInfo::AdditionalNpcPopInfo::PopGroupInfo")
-            + " WHERE g._parent_row_id = "
+            + " WHERE g._parent_table='AdditionalNpcPopInfo' AND g._parent_row_id = "
             + var13
             + "   AND g._parent_type = "
             + q("Apple::Sdb::SectorInfo::AdditionalNpcPopInfo")

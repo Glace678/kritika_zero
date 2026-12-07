@@ -24,50 +24,20 @@ public final class StageSegmentSynthesizer {
   }
 
   public static boolean canSynthesize(Connection var0, StageInfoDao var1, String var2, String var3) {
-    if (var2 == null || var2.isBlank()) {
-      return false;
-    } else if (var3 != null && !var3.isBlank()) {
-      long var4 = SdbSectorReader.sectorRowId(var0, var2, var3);
-      if (var4 < 0L) {
-        return false;
-      } else {
-        try {
-          label116: {
-            boolean var8;
-            try (PreparedStatement var6 = var0.prepareStatement("SELECT SectorPath FROM Sector WHERE row_id=?")) {
-              var6.setLong(1, var4);
+    return configuredPopCount(var0,var2,var3)>0;
+  }
 
-              try (ResultSet var7 = var6.executeQuery()) {
-                if (var7.next() && var7.getString(1) != null && !var7.getString(1).isBlank()) {
-                  break label116;
-                }
-
-                var8 = false;
-              }
-            }
-
-            return var8;
-          }
-        } catch (Exception var14) {
-          throw new IllegalStateException("Read configured sector scene failed", var14);
-        }
-
-        List var15 = SdbSectorReader.popInfos(var0, var4);
-        if (var15.isEmpty()) {
-          return false;
-        } else {
-          for (SdbSectorReader.Pop var17 : (java.lang.Iterable<SdbSectorReader.Pop>)(java.lang.Iterable<?>)(var15)) {
-            if (var17.npcId() == null || var17.npcId().isBlank()) {
-              return false;
-            }
-          }
-
-          return true;
-        }
-      }
-    } else {
-      return false;
-    }
+  private static int configuredPopCount(Connection c,String stage,String sector) {
+    if (stage==null || stage.isBlank() || sector==null || sector.isBlank()) return 0;
+    long id=SdbSectorReader.sectorRowId(c,stage,sector);
+    if(id<0)return 0;
+    try (PreparedStatement p=c.prepareStatement("SELECT SectorPath FROM Sector WHERE row_id=?")) {
+      p.setLong(1,id);
+      try (ResultSet r=p.executeQuery()){if(!r.next()||r.getString(1)==null||r.getString(1).isBlank())return 0;}
+    }catch(java.sql.SQLException e){throw new IllegalStateException("Read configured sector scene failed",e);}
+    var pops=SdbSectorReader.popInfos(c,id);
+    for(var pop:pops)if(pop.npcId()==null||pop.npcId().isBlank())return 0;
+    return pops.size();
   }
 
   public static int popCount(Connection var0, String var1, String var2) {
@@ -88,33 +58,9 @@ public final class StageSegmentSynthesizer {
   }
 
   public static StageSegmentSynthesizer.TransferPlan sectorTransfer(Connection var0, StageInfoDao var1, String var2, String var3) {
-    if (!canSynthesize(var0, var1, var2, var3)) {
-      return null;
-    } else {
-      try {
-        label131: {
-          Object var6;
-          try (PreparedStatement var4 = var0.prepareStatement(
-              "SELECT s.SectorPath FROM Sector s JOIN StageInfo t ON CAST(s._parent_row_id AS INTEGER)=t.row_id WHERE t.Id=? AND s.Id=? ORDER BY t.row_id,s.row_id LIMIT 1"
-            )) {
-            var4.setString(1, var2);
-            var4.setString(2, var3);
-
-            try (ResultSet var5 = var4.executeQuery()) {
-              if (var5.next() && var5.getString(1) != null && !var5.getString(1).isBlank()) {
-                break label131;
-              }
-
-              var6 = null;
-            }
-          }
-
-          return (StageSegmentSynthesizer.TransferPlan)var6;
-        }
-      } catch (Exception var16) {
-        throw new IllegalStateException("Read target sector scene reference failed", var16);
-      }
-
+    int count=configuredPopCount(var0,var2,var3);
+    if(count==0) return null;
+    {
       int var17 = -1;
       int var18 = -1;
       int var19 = 1;
@@ -149,7 +95,7 @@ public final class StageSegmentSynthesizer {
           }
         }
 
-        return new StageSegmentSynthesizer.TransferPlan(var17, var18, var19, var7, popCount(var0, var2, var3), var20);
+        return new StageSegmentSynthesizer.TransferPlan(var17, var18, var19, var7, count, var20);
       }
     }
   }

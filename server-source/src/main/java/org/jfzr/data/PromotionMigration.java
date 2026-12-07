@@ -38,6 +38,22 @@ public final class PromotionMigration {
             var3.execute(var6);
           }
 
+          // Some advanced classes intentionally have no new-character DefaultStage.
+          // Preserve the actual base-class route for characters whose tutorial state has
+          // no stored route yet. Do not complete the tutorial or replace a saved village.
+          String preserveRoute = """
+              INSERT INTO character_progress(character_id,tutorial_stage)
+              SELECT %s.character_id, ci.DefaultStage FROM %s ClassInfo ci
+               WHERE ci.Id=%s.old_class AND EXISTS(SELECT 1 FROM StageInfo st WHERE st.Id=ci.DefaultStage)
+               %s
+              ON CONFLICT(character_id) DO UPDATE SET tutorial_stage=excluded.tutorial_stage
+               WHERE character_progress.tutorial_done=0 AND coalesce(character_progress.tutorial_stage,'')=''
+              """;
+          var3.execute("CREATE TRIGGER IF NOT EXISTS track4_keep_original_route AFTER INSERT ON character_class_change BEGIN " +
+             preserveRoute.formatted("NEW","","NEW","ORDER BY ci.row_id LIMIT 1") + "; END");
+          var3.execute(preserveRoute.formatted("h","character_class_change h CROSS JOIN","h",
+             "AND h.rowid=(SELECT min(first.rowid) FROM character_class_change first WHERE first.character_id=h.character_id)"));
+
           boolean var47;
           try (ResultSet var48 = var3.executeQuery("SELECT 1 FROM gameplay_import_state WHERE source='promotion-local-npc-v1'")) {
             var47 = var48.next();

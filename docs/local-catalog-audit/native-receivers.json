@@ -1,0 +1,2641 @@
+{
+  "sha256": "89c09408c06ae749b5a3cfa353d476869e3c870f6c71744cdabab2e5ad5b2cd9",
+  "scope": "Offline RTTI and call-site anchors; not live per-field semantics.",
+  "packets": [
+    {
+      "opcode": "0x0069",
+      "native_class": "Apple::Protocol::FromServer::DailyTodoSystem::UpdateDailyTodoAchievement",
+      "schedule_positions": [
+        43,
+        44
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0266833C",
+          "writer": "0x020CDF30",
+          "reader": "0x020CDFB0",
+          "wire_identity": {
+            "native_opcode": "0x0069",
+            "digest": "9fbfa82fcb15d2066c93e02dac43bc7c",
+            "digest_initializer": "0x023F1A00",
+            "opcode_initializer": "0x023F1A20",
+            "opcode_accessor": "0x019681C0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01967FD0",
+          "registration": "0x019854FC"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x0138",
+      "native_class": "Apple::Protocol::ToServer::QuestSystem::Complete",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x02655190",
+          "writer": "0x01820890",
+          "reader": "0x018216C0",
+          "wire_identity": {
+            "native_opcode": "0x0138",
+            "digest": "7824a9c8b4fc5eff77a1a20c43fe6135",
+            "digest_initializer": "0x023E1EC0",
+            "opcode_initializer": "0x023E1EE0",
+            "opcode_accessor": "0x01820AF0"
+          }
+        }
+      ],
+      "callback_registrations": [],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x0413",
+      "native_class": "Apple::Protocol::FromServer::FriendSystem::ResetPresentSend",
+      "schedule_positions": [
+        41
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0268296C",
+          "writer": "0x020951F0",
+          "reader": "0x02095210",
+          "wire_identity": {
+            "native_opcode": "0x0413",
+            "digest": "ba107cfd7cac5dd094d7355b1913066e",
+            "digest_initializer": "0x023ECF20",
+            "opcode_initializer": "0x023ECF40",
+            "opcode_accessor": "0x01B4F660"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01B84670",
+          "registration": "0x01BA4B2B"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x04B2",
+      "native_class": "Apple::Protocol::ToServer::QuestSystem::Accept",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x0265521C",
+          "writer": "0x01820820",
+          "reader": "0x01821650",
+          "wire_identity": {
+            "native_opcode": "0x04B2",
+            "digest": "6c32a7184cafa0cfd343ecc1a6ea3a8d",
+            "digest_initializer": "0x023E1E80",
+            "opcode_initializer": "0x023E1EA0",
+            "opcode_accessor": "0x01820BD0"
+          }
+        }
+      ],
+      "callback_registrations": [],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x05C5",
+      "native_class": "Apple::Protocol::FromServer::PartySystem::MemberSyncPosition",
+      "schedule_positions": [
+        725
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x026AAACC",
+          "writer": "0x020A8F90",
+          "reader": "0x020AB390",
+          "wire_identity": {
+            "native_opcode": "0x05C5",
+            "digest": "74cf6c5ce57db09adedb52a18496cea1",
+            "digest_initializer": "0x023EF530",
+            "opcode_initializer": "0x023EF550",
+            "opcode_accessor": "0x01DF54E0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01E0A210",
+          "registration": "0x01E149C0"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x07F6",
+      "native_class": "Apple::Protocol::FromServer::FriendSystem::RequestFriendInfos",
+      "schedule_positions": [
+        184
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0268335C",
+          "writer": "0x02097140",
+          "reader": "0x0209CE40",
+          "wire_identity": {
+            "native_opcode": "0x07F6",
+            "digest": "d34f036cb4d11c5af24304bd0800589c",
+            "digest_initializer": "0x023ECAE0",
+            "opcode_initializer": "0x023ECB00",
+            "opcode_accessor": "0x01B57DC0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01B9B7D0",
+          "registration": "0x01BA4ADD"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x08C0",
+      "native_class": "Apple::Protocol::PartialListMentoringInfo",
+      "schedule_positions": [
+        124
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x024F747C",
+          "writer": "0x0145DF60",
+          "reader": "0x01460060",
+          "wire_identity": {
+            "native_opcode": "0x08C0",
+            "digest": "27d270e3e63067efc7e6233d6908e5f6",
+            "digest_initializer": "0x023AF750",
+            "opcode_initializer": "0x023AF770",
+            "opcode_accessor": "0x008DE2B0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x008DC7C0",
+          "registration": "0x008FB9C7"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x0C10",
+      "native_class": "Apple::Protocol::FromServer::EventSystem::OnSchoolAttendanceV2EventInfo",
+      "schedule_positions": [
+        190
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02605F24",
+          "writer": "0x0158DE00",
+          "reader": "0x015945C0",
+          "wire_identity": {
+            "native_opcode": "0x0C10",
+            "digest": "d70984a69e09cf4e096e0b588ece8e09",
+            "digest_initializer": "0x023BA060",
+            "opcode_initializer": "0x023BA080",
+            "opcode_accessor": "0x01590970"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01B4C6F0",
+          "registration": "0x01B4DBBB"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x140C",
+      "native_class": "Apple::Protocol::Both::StatusSystem::ChangeVillageDps",
+      "schedule_positions": [
+        290,
+        375
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0262204C",
+          "writer": "0x016568E0",
+          "reader": "0x01656920",
+          "wire_identity": {
+            "native_opcode": "0x140C",
+            "digest": "b16cfc24024c23680d5a1e816d3e6c3f",
+            "digest_initializer": "0x023D3E60",
+            "opcode_initializer": "0x023D3E80",
+            "opcode_accessor": "0x01656B40"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x0196EF70",
+          "registration": "0x019854BB"
+        },
+        {
+          "handler": "0x01F3DF60",
+          "registration": "0x01F5090E"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x15BC",
+      "native_class": "Apple::Protocol::FromServer::SessionSystem::SelectPlayer",
+      "schedule_positions": [
+        126
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x024FC8C8",
+          "writer": "0x0141FB40",
+          "reader": "0x01424E20",
+          "wire_identity": {
+            "native_opcode": "0x15BC",
+            "digest": "476a50fe7b294a33e32312b8b8db99fa",
+            "digest_initializer": "0x023ABA90",
+            "opcode_initializer": "0x023ABAB0",
+            "opcode_accessor": "0x00935BC0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00938C60",
+          "registration": "0x0093FFD4"
+        },
+        {
+          "handler": "0x00944EE0",
+          "registration": "0x01C43F17"
+        },
+        {
+          "handler": "0x00AF91A0",
+          "registration": "0x00B34AF7"
+        },
+        {
+          "handler": "0x00BA0F80",
+          "registration": "0x00BAE793"
+        },
+        {
+          "handler": "0x00BD0700",
+          "registration": "0x00C04FEB"
+        },
+        {
+          "handler": "0x00C77570",
+          "registration": "0x00C79CF7"
+        },
+        {
+          "handler": "0x01979510",
+          "registration": "0x01985494"
+        },
+        {
+          "handler": "0x0199FED0",
+          "registration": "0x019CAA92"
+        },
+        {
+          "handler": "0x01A22770",
+          "registration": "0x01A49E1F"
+        },
+        {
+          "handler": "0x01AF9CF0",
+          "registration": "0x01B4D9E7"
+        },
+        {
+          "handler": "0x01CE7AE0",
+          "registration": "0x01D3024C"
+        },
+        {
+          "handler": "0x01D9B0B0",
+          "registration": "0x01DF185D"
+        },
+        {
+          "handler": "0x01E42120",
+          "registration": "0x01EA33C3"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x176E",
+      "native_class": "Apple::Protocol::FromServer::ShopSystem::RepairResult",
+      "schedule_positions": [
+        342,
+        627
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02527D7C",
+          "writer": "0x016603E0",
+          "reader": "0x01660420",
+          "wire_identity": {
+            "native_opcode": "0x176E",
+            "digest": "7de09958c696f7ff65280505372c688d",
+            "digest_initializer": "0x023D4BC0",
+            "opcode_initializer": "0x023D4BE0",
+            "opcode_accessor": "0x00BD0A60"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00BF24B0",
+          "registration": "0x00C0507A"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x187B",
+      "native_class": "Apple::Protocol::FromServer::ActorSystem::SetQuickSlot",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x02603C80",
+          "writer": "0x0157E9C0",
+          "reader": "0x0157EA70",
+          "wire_identity": {
+            "native_opcode": "0x187B",
+            "digest": "698df9a2eb291c022f87b865056989fe",
+            "digest_initializer": "0x023B8930",
+            "opcode_initializer": "0x023B8950",
+            "opcode_accessor": "0x0157F590"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01F3A560",
+          "registration": "0x01F50602"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x19DF",
+      "native_class": "Apple::Protocol::FromServer::EventSystem::DailyTimerReset",
+      "schedule_positions": [
+        36
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02510E68",
+          "writer": "0x0158F6E0",
+          "reader": "0x0158F760",
+          "wire_identity": {
+            "native_opcode": "0x19DF",
+            "digest": "2112e844a199498d2bb248aa40b4c5e4",
+            "digest_initializer": "0x023B9E60",
+            "opcode_initializer": "0x023B9E80",
+            "opcode_accessor": "0x00A7BD80"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00A7E4B0",
+          "registration": "0x00A88C5C"
+        },
+        {
+          "handler": "0x0196EF70",
+          "registration": "0x01985487"
+        },
+        {
+          "handler": "0x01A65510",
+          "registration": "0x01AC8AFA"
+        },
+        {
+          "handler": "0x01AF23F0",
+          "registration": "0x01B4DB53"
+        },
+        {
+          "handler": "0x01EBF080",
+          "registration": "0x01F508CD"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x1AA5",
+      "native_class": "Apple::Protocol::FromServer::ActorSystem::SetSkill",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x02523D6C",
+          "writer": "0x0157F5F0",
+          "reader": "0x0158B070",
+          "wire_identity": {
+            "native_opcode": "0x1AA5",
+            "digest": "03b9315bb0324cf2bbb3c16ea00ad4aa",
+            "digest_initializer": "0x023B89B0",
+            "opcode_initializer": "0x023B89D0",
+            "opcode_accessor": "0x00B984F0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00BAC400",
+          "registration": "0x00BAE786"
+        },
+        {
+          "handler": "0x00BD0640",
+          "registration": "0x00C05053"
+        },
+        {
+          "handler": "0x01F4F250",
+          "registration": "0x01F5061C"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x1DD9",
+      "native_class": "Apple::Protocol::FromServer::StageSystem::CreatePlayer",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x0251ED48",
+          "writer": "0x01455460",
+          "reader": "0x01459E10",
+          "wire_identity": {
+            "native_opcode": "0x1DD9",
+            "digest": "b136f214af569b58119e615f038f5680",
+            "digest_initializer": "0x023ACD70",
+            "opcode_initializer": "0x023ACD90",
+            "opcode_accessor": "0x00B56DD0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00B55EB0",
+          "registration": "0x00B57962"
+        },
+        {
+          "handler": "0x00B586A0",
+          "registration": "0x00B5FE94"
+        },
+        {
+          "handler": "0x00B908A0",
+          "registration": "0x00B92F87"
+        },
+        {
+          "handler": "0x01897690",
+          "registration": "0x018BEE33"
+        },
+        {
+          "handler": "0x01964280",
+          "registration": "0x01966949"
+        },
+        {
+          "handler": "0x0196F270",
+          "registration": "0x019854A1"
+        },
+        {
+          "handler": "0x019CF040",
+          "registration": "0x019EA33E"
+        },
+        {
+          "handler": "0x01A4B9D0",
+          "registration": "0x01A5E085"
+        },
+        {
+          "handler": "0x01A62BA0",
+          "registration": "0x01A630D6"
+        },
+        {
+          "handler": "0x01B57070",
+          "registration": "0x01BA4AB6"
+        },
+        {
+          "handler": "0x01BBF100",
+          "registration": "0x01BC07B9"
+        },
+        {
+          "handler": "0x01C25070",
+          "registration": "0x01C44090"
+        },
+        {
+          "handler": "0x01DEF0A0",
+          "registration": "0x01DF1829"
+        },
+        {
+          "handler": "0x01DFDB60",
+          "registration": "0x01E149DA"
+        },
+        {
+          "handler": "0x01E158C0",
+          "registration": "0x01E1985A"
+        },
+        {
+          "handler": "0x01EA6CF0",
+          "registration": "0x01EBBC70"
+        },
+        {
+          "handler": "0x01F4A240",
+          "registration": "0x01F5053F"
+        },
+        {
+          "handler": "0x01F53C90",
+          "registration": "0x01F601D6"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x2465",
+      "native_class": "Apple::Protocol::FromServer::ActorSystem::PlayerInfoChange",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x02510268",
+          "writer": "0x0157E360",
+          "reader": "0x01581320",
+          "wire_identity": {
+            "native_opcode": "0x2465",
+            "digest": "c37fbd403882d58098930b40a2e4d4a2",
+            "digest_initializer": "0x023B88F0",
+            "opcode_initializer": "0x023B8910",
+            "opcode_accessor": "0x00A70360"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00A788C0",
+          "registration": "0x00A7BA4C"
+        },
+        {
+          "handler": "0x0196EF20",
+          "registration": "0x0198547A"
+        },
+        {
+          "handler": "0x01BB2250",
+          "registration": "0x01BB7DB9"
+        },
+        {
+          "handler": "0x01D2EC90",
+          "registration": "0x01D302DB"
+        },
+        {
+          "handler": "0x01DEF5F0",
+          "registration": "0x01DF1884"
+        },
+        {
+          "handler": "0x01F32470",
+          "registration": "0x01F50532"
+        },
+        {
+          "handler": "0x01F53C20",
+          "registration": "0x01F6017B"
+        },
+        {
+          "handler": "0x01F80330",
+          "registration": "0x01F90320"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x2B67",
+      "native_class": "Apple::Protocol::FromServer::StageSystem::ReturnVillage",
+      "schedule_positions": [
+        628
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x024FBC24",
+          "writer": "0x01438410",
+          "reader": "0x01441620",
+          "wire_identity": {
+            "native_opcode": "0x2B67",
+            "digest": "8f4a8b52a48bea6996c3d5272a0fa5f1",
+            "digest_initializer": "0x023ACBF0",
+            "opcode_initializer": "0x023ACC10",
+            "opcode_accessor": "0x009211F0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x0091E990",
+          "registration": "0x0092B968"
+        },
+        {
+          "handler": "0x00A2FB80",
+          "registration": "0x00A309F6"
+        },
+        {
+          "handler": "0x00A312A0",
+          "registration": "0x00A36196"
+        },
+        {
+          "handler": "0x00A42490",
+          "registration": "0x00A5920D"
+        },
+        {
+          "handler": "0x00A6A9F0",
+          "registration": "0x00A6F9E8"
+        },
+        {
+          "handler": "0x00AFC630",
+          "registration": "0x00B34B1E"
+        },
+        {
+          "handler": "0x00B594C0",
+          "registration": "0x00B5FEC8"
+        },
+        {
+          "handler": "0x00C117A0",
+          "registration": "0x00C19500"
+        },
+        {
+          "handler": "0x018AE3A0",
+          "registration": "0x018BED56"
+        },
+        {
+          "handler": "0x019D4340",
+          "registration": "0x019EA365"
+        },
+        {
+          "handler": "0x01A62F20",
+          "registration": "0x01A63117"
+        },
+        {
+          "handler": "0x01AF7B30",
+          "registration": "0x01B4DAF8"
+        },
+        {
+          "handler": "0x01BD0210",
+          "registration": "0x01C440D1"
+        },
+        {
+          "handler": "0x01CFDFC0",
+          "registration": "0x01D30218"
+        },
+        {
+          "handler": "0x01E8A190",
+          "registration": "0x01EA31A1"
+        },
+        {
+          "handler": "0x01F19BB0",
+          "registration": "0x01F5050B"
+        },
+        {
+          "handler": "0x01F539D0",
+          "registration": "0x01F601C9"
+        },
+        {
+          "handler": "0x01F78290",
+          "registration": "0x01F7F653"
+        },
+        {
+          "handler": "0x01F8A620",
+          "registration": "0x01F90313"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x2BB2",
+      "native_class": "Apple::Protocol::FromServer::PvpSystem::UpdatePvpTournamentCancel",
+      "schedule_positions": [
+        161
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025F0384",
+          "writer": "0x014B14C0",
+          "reader": "0x014B1500",
+          "wire_identity": {
+            "native_opcode": "0x2BB2",
+            "digest": "ef52bbc4238e79e548bf0331f1ad107f",
+            "digest_initializer": "0x023B3CC0",
+            "opcode_initializer": "0x023B3CE0",
+            "opcode_accessor": "0x014B2420"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01BC08C0",
+          "registration": "0x01C442D9"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x305A",
+      "native_class": "Apple::Protocol::FromServer::StageSystem::VillageLoadEnd",
+      "schedule_positions": [
+        702
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x024FBB4C",
+          "writer": "0x01438870",
+          "reader": "0x01438890",
+          "wire_identity": {
+            "native_opcode": "0x305A",
+            "digest": "f94f5bdf3f323a97a212a9d78b5b96c8",
+            "digest_initializer": "0x023AD230",
+            "opcode_initializer": "0x023AD250",
+            "opcode_accessor": "0x0091EA30"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x0091E9A0",
+          "registration": "0x0092B98A"
+        },
+        {
+          "handler": "0x00A2EF30",
+          "registration": "0x00A30A78"
+        },
+        {
+          "handler": "0x00A78930",
+          "registration": "0x00A7BA59"
+        },
+        {
+          "handler": "0x00BD0640",
+          "registration": "0x00C05060"
+        },
+        {
+          "handler": "0x01882810",
+          "registration": "0x018BED97"
+        },
+        {
+          "handler": "0x019611B0",
+          "registration": "0x01966963"
+        },
+        {
+          "handler": "0x0196EF70",
+          "registration": "0x019854AE"
+        },
+        {
+          "handler": "0x019F17E0",
+          "registration": "0x019FE71D"
+        },
+        {
+          "handler": "0x01A21520",
+          "registration": "0x01A49EEF"
+        },
+        {
+          "handler": "0x01A50680",
+          "registration": "0x01A5E092"
+        },
+        {
+          "handler": "0x01A83350",
+          "registration": "0x01AC89CF"
+        },
+        {
+          "handler": "0x01B21850",
+          "registration": "0x01B4DA01"
+        },
+        {
+          "handler": "0x01B8DE90",
+          "registration": "0x01BA4AD0"
+        },
+        {
+          "handler": "0x01BB2CD0",
+          "registration": "0x01BB7E07"
+        },
+        {
+          "handler": "0x01BEDEE0",
+          "registration": "0x01C440AA"
+        },
+        {
+          "handler": "0x01C7B470",
+          "registration": "0x01C90E03"
+        },
+        {
+          "handler": "0x01D11FD0",
+          "registration": "0x01D30273"
+        },
+        {
+          "handler": "0x01E2B550",
+          "registration": "0x01EA3257"
+        },
+        {
+          "handler": "0x01EC79A0",
+          "registration": "0x01F5059A"
+        },
+        {
+          "handler": "0x01F66770",
+          "registration": "0x01F7F6BB"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x3725",
+      "native_class": "Apple::Protocol::FromServer::InventorySystem::UseItem",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x025DCF4C",
+          "writer": "0x017E8510",
+          "reader": "0x017F6CF0",
+          "wire_identity": {
+            "native_opcode": "0x3725",
+            "digest": "5db6bbc4de3b7944a81ccb9e9777f850",
+            "digest_initializer": "0x023DDAA0",
+            "opcode_initializer": "0x023DDAC0",
+            "opcode_accessor": "0x01414320"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01DE9B70",
+          "registration": "0x01DF180F"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x3BB9",
+      "native_class": "Apple::Protocol::ToServer::ActorSystem::CreateNpcByClient",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x026519D4",
+          "writer": "0x017FFCA0",
+          "reader": "0x01801840",
+          "wire_identity": {
+            "native_opcode": "0x3BB9",
+            "digest": "e14a6a7ed25052d68ba65f06039b538a",
+            "digest_initializer": "0x023E01A0",
+            "opcode_initializer": "0x023E01C0",
+            "opcode_accessor": "0x018003E0"
+          }
+        }
+      ],
+      "callback_registrations": [],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x3FD1",
+      "native_class": "Apple::Protocol::FromServer::CashShopSystem::DiscountCouponList",
+      "schedule_positions": [
+        185,
+        189
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02518294",
+          "writer": "0x015D0210",
+          "reader": "0x015D8190",
+          "wire_identity": {
+            "native_opcode": "0x3FD1",
+            "digest": "046a2930d39eace441684076a7e33d05",
+            "digest_initializer": "0x023C0E70",
+            "opcode_initializer": "0x023C0E90",
+            "opcode_accessor": "0x00AE1330"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00B31580",
+          "registration": "0x00B34CB1"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x419F",
+      "native_class": "Apple::Protocol::FromServer::ShopSystem::NewSkillLearned",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x02527F88",
+          "writer": "0x01660880",
+          "reader": "0x01660D10",
+          "wire_identity": {
+            "native_opcode": "0x419F",
+            "digest": "b11ab3395df9fc2197df61693163553e",
+            "digest_initializer": "0x023D4B00",
+            "opcode_initializer": "0x023D4B20",
+            "opcode_accessor": "0x00BD49F0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00BFBC20",
+          "registration": "0x00C0502C"
+        },
+        {
+          "handler": "0x01BB2710",
+          "registration": "0x01BB7DE0"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x4512",
+      "native_class": "Apple::Protocol::FromServer::SessionSystem::SyncCurrencyInfo",
+      "schedule_positions": [
+        12
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025DDADC",
+          "writer": "0x0141EE60",
+          "reader": "0x0141EED0",
+          "wire_identity": {
+            "native_opcode": "0x4512",
+            "digest": "8da010254265de4fab8664634087f424",
+            "digest_initializer": "0x023AC690",
+            "opcode_initializer": "0x023AC6B0",
+            "opcode_accessor": "0x0141FAB0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00C73BC0",
+          "registration": "0x00C79E7D"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x4601",
+      "native_class": "Apple::Protocol::PartialLimitedNpcShopItemsInfo",
+      "schedule_positions": [
+        108
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x024F7694",
+          "writer": "0x0145F290",
+          "reader": "0x014658D0",
+          "wire_identity": {
+            "native_opcode": "0x4601",
+            "digest": "4d0c23a5fa3a448bb3550e5c523b6d51",
+            "digest_initializer": "0x023AF4D0",
+            "opcode_initializer": "0x023AF4F0",
+            "opcode_accessor": "0x008E2540"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x008E1150",
+          "registration": "0x008FB91E"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x4E38",
+      "native_class": "Apple::Protocol::FromServer::StageSystem::PopStageOpen",
+      "schedule_positions": [
+        152
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025E20E8",
+          "writer": "0x0143D490",
+          "reader": "0x01449CF0",
+          "wire_identity": {
+            "native_opcode": "0x4E38",
+            "digest": "e25274ac2c43431a426d3d87e81bebf5",
+            "digest_initializer": "0x023AD6F0",
+            "opcode_initializer": "0x023AD710",
+            "opcode_accessor": "0x014533E0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01CFE180",
+          "registration": "0x01D303C5"
+        },
+        {
+          "handler": "0x01E420E0",
+          "registration": "0x01EA3300"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x54EF",
+      "native_class": "Apple::Protocol::FromServer::FriendSystem::RequestFriendApplyInfos",
+      "schedule_positions": [
+        187
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02683378",
+          "writer": "0x020971E0",
+          "reader": "0x0209CEF0",
+          "wire_identity": {
+            "native_opcode": "0x54EF",
+            "digest": "4ac4ee8d1d697f75d9186e15e82b0208",
+            "digest_initializer": "0x023ECB20",
+            "opcode_initializer": "0x023ECB40",
+            "opcode_accessor": "0x01B57DE0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01B9BE50",
+          "registration": "0x01BA4AEA"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x5D87",
+      "native_class": "Apple::Protocol::FromServer::FriendSystem::RequestBlockingList",
+      "schedule_positions": [
+        186
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02683394",
+          "writer": "0x02097240",
+          "reader": "0x0209CF50",
+          "wire_identity": {
+            "native_opcode": "0x5D87",
+            "digest": "17e1eac3a4075743c3b409bdd3a23cda",
+            "digest_initializer": "0x023ECC60",
+            "opcode_initializer": "0x023ECC80",
+            "opcode_accessor": "0x01B57E00"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01B9C180",
+          "registration": "0x01BA4B38"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x63E2",
+      "native_class": "Apple::Protocol::FromServer::ActorSystem::ResetTransformNpc",
+      "schedule_positions": [
+        48
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0260394C",
+          "writer": "0x0157E0D0",
+          "reader": "0x0157E0F0",
+          "wire_identity": {
+            "native_opcode": "0x63E2",
+            "digest": "2b4aba445f027524099cd5052e87f8cc",
+            "digest_initializer": "0x023B9070",
+            "opcode_initializer": "0x023B9090",
+            "opcode_accessor": "0x0157E990"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01EBEEC0",
+          "registration": "0x01F5084B"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x6D54",
+      "native_class": "Apple::Protocol::FromServer::StageSystem::CreateNpc",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x0251F080",
+          "writer": "0x0143CC30",
+          "reader": "0x01441730",
+          "wire_identity": {
+            "native_opcode": "0x6D54",
+            "digest": "bd1cca3fb041b5a1acc2f523ac85b8a6",
+            "digest_initializer": "0x023ACE30",
+            "opcode_initializer": "0x023ACE50",
+            "opcode_accessor": "0x00B5A520"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00B5D080",
+          "registration": "0x00B5FEAE"
+        },
+        {
+          "handler": "0x00BFC450",
+          "registration": "0x00C05087"
+        },
+        {
+          "handler": "0x018977C0",
+          "registration": "0x018BEE40"
+        },
+        {
+          "handler": "0x018EFAD0",
+          "registration": "0x018EFDB8"
+        },
+        {
+          "handler": "0x01D277D0",
+          "registration": "0x01D3029A"
+        },
+        {
+          "handler": "0x01E6F6F0",
+          "registration": "0x01EA3223"
+        },
+        {
+          "handler": "0x01F45AC0",
+          "registration": "0x01F50580"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x73D2",
+      "native_class": "Apple::Protocol::FromServer::StageSystem::SyncChaosTower",
+      "schedule_positions": [
+        11
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025E21D0",
+          "writer": "0x0143A540",
+          "reader": "0x0143A5D0",
+          "wire_identity": {
+            "native_opcode": "0x73D2",
+            "digest": "573b7475f0fa1d9f6fa49c7320afee4a",
+            "digest_initializer": "0x023ADDF0",
+            "opcode_initializer": "0x023ADE10",
+            "opcode_accessor": "0x01453F80"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x018C65A0",
+          "registration": "0x018C984D"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x7493",
+      "native_class": "Apple::Protocol::FromServer::InventorySystem::ItemLockCountChange",
+      "schedule_positions": [
+        143
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0264E05C",
+          "writer": "0x017DE570",
+          "reader": "0x017DE5B0",
+          "wire_identity": {
+            "native_opcode": "0x7493",
+            "digest": "e8e27d8a68047caeb1798e59c7becb4a",
+            "digest_initializer": "0x023DE2E0",
+            "opcode_initializer": "0x023DE300",
+            "opcode_accessor": "0x017DFAB0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01D30F50",
+          "registration": "0x01DF1A4B"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x822A",
+      "native_class": "Apple::Protocol::FromServer::CollectionSystem::SyncSoulAccountInfo",
+      "schedule_positions": [
+        129
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0266358C",
+          "writer": "0x020C0D70",
+          "reader": "0x020C0DF0",
+          "wire_identity": {
+            "native_opcode": "0x822A",
+            "digest": "45af82615f3fb4011e51dacfe85e6c5e",
+            "digest_initializer": "0x023F0980",
+            "opcode_initializer": "0x023F09A0",
+            "opcode_accessor": "0x018FB810"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01914A60",
+          "registration": "0x01966A26"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x8416",
+      "native_class": "Apple::Protocol::FromServer::GuildSystem::GetSiegeBidList",
+      "schedule_positions": [
+        735
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x026254A4",
+          "writer": "0x016681C0",
+          "reader": "0x01681660",
+          "wire_identity": {
+            "native_opcode": "0x8416",
+            "digest": "b46f532e4f0a12d8ebdb31aecabad157",
+            "digest_initializer": "0x023D6960",
+            "opcode_initializer": "0x023D6980",
+            "opcode_accessor": "0x01683DF0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01C541E0",
+          "registration": "0x01C7631B"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x846B",
+      "native_class": "Apple::Protocol::FromServer::EventSystem::CheckKeepConnectionTime",
+      "schedule_positions": [
+        162
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02605A60",
+          "writer": "0x0158DE60",
+          "reader": "0x0158DE80",
+          "wire_identity": {
+            "native_opcode": "0x846B",
+            "digest": "1773b1f78e52787ba3a90c7aaf50406d",
+            "digest_initializer": "0x023BA120",
+            "opcode_initializer": "0x023BA140",
+            "opcode_accessor": "0x0158F010"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01B21860",
+          "registration": "0x01B4DBE2"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x8ABB",
+      "native_class": "Apple::Protocol::FromServer::SessionSystem::ResetLimitedNpcShopItem",
+      "schedule_positions": [
+        32
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025302A4",
+          "writer": "0x01422020",
+          "reader": "0x014327C0",
+          "wire_identity": {
+            "native_opcode": "0x8ABB",
+            "digest": "ef6d87d99b7ada671c52ac3200acaed1",
+            "digest_initializer": "0x023AC2D0",
+            "opcode_initializer": "0x023AC2F0",
+            "opcode_accessor": "0x00C45150"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00C44F40",
+          "registration": "0x00C79E22"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x8D7C",
+      "native_class": "Apple::Protocol::FromServer::SubMissionSystem::SetRandomSubMissionList",
+      "schedule_positions": [
+        155
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02609BDC",
+          "writer": "0x015AED70",
+          "reader": "0x015AF830",
+          "wire_identity": {
+            "native_opcode": "0x8D7C",
+            "digest": "915e4c0fe8fb96ae47d221d9905f634e",
+            "digest_initializer": "0x023BD860",
+            "opcode_initializer": "0x023BD880",
+            "opcode_accessor": "0x015AF950"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01E4C1E0",
+          "registration": "0x01EA3411"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x9035",
+      "native_class": "Apple::Protocol::FromServer::GuildSystem::RequestApplicationInfo",
+      "schedule_positions": [
+        163
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x026247D0",
+          "writer": "0x01662BD0",
+          "reader": "0x0166B4A0",
+          "wire_identity": {
+            "native_opcode": "0x9035",
+            "digest": "e9db0006ed672d7ad2b89c35f27b9531",
+            "digest_initializer": "0x023D5960",
+            "opcode_initializer": "0x023D5980",
+            "opcode_accessor": "0x01665B50"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01A6C130",
+          "registration": "0x01AC8808"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x906E",
+      "native_class": "Apple::Protocol::BeginPartialListPlayers",
+      "schedule_positions": [
+        13,
+        59
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x024F6454",
+          "writer": "0x0145DB60",
+          "reader": "0x0145FC40",
+          "wire_identity": {
+            "native_opcode": "0x906E",
+            "digest": "55b4cfc662900736353c9bbc4a311980",
+            "digest_initializer": "0x023AEE50",
+            "opcode_initializer": "0x023AEE70",
+            "opcode_accessor": "0x008CEEE0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x008D5670",
+          "registration": "0x008FB800"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x907E",
+      "native_class": "Apple::Protocol::FromServer::StageSystem::LicenseSet",
+      "schedule_positions": [
+        318,
+        319
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025E0FE0",
+          "writer": "0x01439100",
+          "reader": "0x01439170",
+          "wire_identity": {
+            "native_opcode": "0x907E",
+            "digest": "bfe80c0cee6ddc05e454e5c551951505",
+            "digest_initializer": "0x023AD0F0",
+            "opcode_initializer": "0x023AD110",
+            "opcode_accessor": "0x01439AA0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01D2F0E0",
+          "registration": "0x01D3030F"
+        },
+        {
+          "handler": "0x01F48AA0",
+          "registration": "0x01F50629"
+        },
+        {
+          "handler": "0x01F7BC90",
+          "registration": "0x01F7F6AE"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x94C9",
+      "native_class": "Apple::Protocol::FromServer::EventSystem::SetRegistDateTimes",
+      "schedule_positions": [
+        128,
+        131
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02606214",
+          "writer": "0x01590A20",
+          "reader": "0x01599160",
+          "wire_identity": {
+            "native_opcode": "0x94C9",
+            "digest": "58a1e788255781878e3a367629a219f4",
+            "digest_initializer": "0x023B98A0",
+            "opcode_initializer": "0x023B98C0",
+            "opcode_accessor": "0x01596EC0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01AD3F90",
+          "registration": "0x01B4DA0E"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x9A08",
+      "native_class": "Apple::Protocol::FromServer::StageSystem::ChangeSector",
+      "schedule_positions": [
+        217,
+        278,
+        450,
+        538
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025E17C4",
+          "writer": "0x01438530",
+          "reader": "0x0143EA80",
+          "wire_identity": {
+            "native_opcode": "0x9A08",
+            "digest": "c45afd52f001cca2931dcb91485f9147",
+            "digest_initializer": "0x023ACFB0",
+            "opcode_initializer": "0x023ACFD0",
+            "opcode_accessor": "0x0143D0A0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x008CA000",
+          "registration": "0x008CD385"
+        },
+        {
+          "handler": "0x00A304B0",
+          "registration": "0x00A30A37"
+        },
+        {
+          "handler": "0x00C117A0",
+          "registration": "0x00C194EF"
+        },
+        {
+          "handler": "0x01881D80",
+          "registration": "0x018BED3C"
+        },
+        {
+          "handler": "0x019D4350",
+          "registration": "0x019EA399"
+        },
+        {
+          "handler": "0x01A5E180",
+          "registration": "0x01A630FD"
+        },
+        {
+          "handler": "0x01BB8250",
+          "registration": "0x01BC07D3"
+        },
+        {
+          "handler": "0x01E33020",
+          "registration": "0x01EA324A"
+        },
+        {
+          "handler": "0x01F53890",
+          "registration": "0x01F601AF"
+        },
+        {
+          "handler": "0x01F7ADD0",
+          "registration": "0x01F7F639"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x9A1F",
+      "native_class": "Apple::Protocol::FromServer::StageSystem::ResetStageLimits",
+      "schedule_positions": [
+        42
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025E13DC",
+          "writer": "0x01438BA0",
+          "reader": "0x0143EE00",
+          "wire_identity": {
+            "native_opcode": "0x9A1F",
+            "digest": "42287dff8221ecd2a85a5571aa8297c9",
+            "digest_initializer": "0x023AD530",
+            "opcode_initializer": "0x023AD550",
+            "opcode_accessor": "0x0143C360"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01E49C40",
+          "registration": "0x01EA32D9"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x9C12",
+      "native_class": "Apple::Protocol::FromServer::SessionSystem::SyncPurchaseCountInfo",
+      "schedule_positions": [
+        9
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025182B0",
+          "writer": "0x014221E0",
+          "reader": "0x01422D10",
+          "wire_identity": {
+            "native_opcode": "0x9C12",
+            "digest": "85ba0aeb147a3a9adcad8bc560ae5303",
+            "digest_initializer": "0x023AC590",
+            "opcode_initializer": "0x023AC5B0",
+            "opcode_accessor": "0x00AE1400"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00AE1F80",
+          "registration": "0x00B34D33"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x9ED3",
+      "native_class": "Apple::Protocol::FromServer::RankSystem::GetWorldBossReward",
+      "schedule_positions": [
+        727
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02656170",
+          "writer": "0x01827510",
+          "reader": "0x018275B0",
+          "wire_identity": {
+            "native_opcode": "0x9ED3",
+            "digest": "9cb002852ab263ad60402af92ae287f2",
+            "digest_initializer": "0x023E2AF0",
+            "opcode_initializer": "0x023E2B10",
+            "opcode_accessor": "0x01827500"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01A49510",
+          "registration": "0x01A49F30"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0x9F7A",
+      "native_class": "Apple::Protocol::FromServer::CashShopSystem::RequestPeriodPackageInfoListResult",
+      "schedule_positions": [
+        148
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025194EC",
+          "writer": "0x015D02C0",
+          "reader": "0x015DEAF0",
+          "wire_identity": {
+            "native_opcode": "0x9F7A",
+            "digest": "0ae1bb751ad085ddfb6fa634f8a48c2f",
+            "digest_initializer": "0x023C0EF0",
+            "opcode_initializer": "0x023C0F10",
+            "opcode_accessor": "0x00AFE8C0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00B32070",
+          "registration": "0x00B34CCB"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xA425",
+      "native_class": "Apple::Protocol::FromServer::StageSystem::JoinVillage",
+      "schedule_positions": [
+        151
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x024FBC08",
+          "writer": "0x01438370",
+          "reader": "0x01441590",
+          "wire_identity": {
+            "native_opcode": "0xA425",
+            "digest": "1ed8992ed81da7b67ba1be80df03f4a7",
+            "digest_initializer": "0x023ACBB0",
+            "opcode_initializer": "0x023ACBD0",
+            "opcode_accessor": "0x009211D0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x0091E990",
+          "registration": "0x0092B913"
+        },
+        {
+          "handler": "0x0092C3C0",
+          "registration": "0x0092E804"
+        },
+        {
+          "handler": "0x00A2F8D0",
+          "registration": "0x00A309DC"
+        },
+        {
+          "handler": "0x00A42490",
+          "registration": "0x00A59200"
+        },
+        {
+          "handler": "0x00A6A9F0",
+          "registration": "0x00A6F9DB"
+        },
+        {
+          "handler": "0x00A80940",
+          "registration": "0x00A88C76"
+        },
+        {
+          "handler": "0x00AC5130",
+          "registration": "0x00AC56DA"
+        },
+        {
+          "handler": "0x00AC59D0",
+          "registration": "0x00AD01C6"
+        },
+        {
+          "handler": "0x00AFD470",
+          "registration": "0x00B34B11"
+        },
+        {
+          "handler": "0x00B52C40",
+          "registration": "0x00B57948"
+        },
+        {
+          "handler": "0x00B594C0",
+          "registration": "0x00B5FEBB"
+        },
+        {
+          "handler": "0x00B7B710",
+          "registration": "0x00B92FA1"
+        },
+        {
+          "handler": "0x00BA1160",
+          "registration": "0x00BAE7AD"
+        },
+        {
+          "handler": "0x01A833F0",
+          "registration": "0x01AC89F6"
+        },
+        {
+          "handler": "0x01AF7A80",
+          "registration": "0x01B4DAEB"
+        },
+        {
+          "handler": "0x01BE6C50",
+          "registration": "0x01C43F3E"
+        },
+        {
+          "handler": "0x01CA9FF0",
+          "registration": "0x01CDF2E4"
+        },
+        {
+          "handler": "0x01CFDF80",
+          "registration": "0x01D3020B"
+        },
+        {
+          "handler": "0x01E89B00",
+          "registration": "0x01EA3194"
+        },
+        {
+          "handler": "0x01EB1020",
+          "registration": "0x01EBBC63"
+        },
+        {
+          "handler": "0x01F11C30",
+          "registration": "0x01F504FE"
+        },
+        {
+          "handler": "0x01F5E880",
+          "registration": "0x01F60188"
+        },
+        {
+          "handler": "0x01F7A5C0",
+          "registration": "0x01F7F62C"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xA803",
+      "native_class": "Apple::Protocol::PartialSummonNpcCollectInfos",
+      "schedule_positions": [
+        123
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x024F71D0",
+          "writer": "0x0145F600",
+          "reader": "0x01461770",
+          "wire_identity": {
+            "native_opcode": "0xA803",
+            "digest": "c3e6b1d4a5ff3940a096ad5839177222",
+            "digest_initializer": "0x023AF710",
+            "opcode_initializer": "0x023AF730",
+            "opcode_accessor": "0x008DA920"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x008D92E0",
+          "registration": "0x008FB9BA"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xAE64",
+      "native_class": "Apple::Protocol::FromServer::QuestSystem::RequestCompletedPvpMissions",
+      "schedule_positions": [
+        144
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0261683C",
+          "writer": "0x016126E0",
+          "reader": "0x016148D0",
+          "wire_identity": {
+            "native_opcode": "0xAE64",
+            "digest": "119f6a2d0143d960ca4a75da9fd89238",
+            "digest_initializer": "0x023C8ED0",
+            "opcode_initializer": "0x023C8EF0",
+            "opcode_accessor": "0x01616E40"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01CF2730",
+          "registration": "0x01D30350"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xBB7E",
+      "native_class": "Apple::Protocol::FromServer::DailyTodoSystem::ResetDailyTodoList",
+      "schedule_positions": [
+        45
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02668304",
+          "writer": "0x020CDDC0",
+          "reader": "0x020CDE10",
+          "wire_identity": {
+            "native_opcode": "0xBB7E",
+            "digest": "9f66a20dc7b17b512d2d3bcdd1007334",
+            "digest_initializer": "0x023F1980",
+            "opcode_initializer": "0x023F19A0",
+            "opcode_accessor": "0x01968180"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01979570",
+          "registration": "0x019854D5"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xBBC1",
+      "native_class": "Apple::Protocol::ToServer::InventorySystem::UseItem",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x025DCFA0",
+          "writer": "0x01472E60",
+          "reader": "0x01472EB0",
+          "wire_identity": {
+            "native_opcode": "0xBBC1",
+            "digest": "3ed486eb9fcc46121a77b379e97f3b61",
+            "digest_initializer": "0x023AFBB0",
+            "opcode_initializer": "0x023AFBD0",
+            "opcode_accessor": "0x01414660"
+          }
+        }
+      ],
+      "callback_registrations": [],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xBEE7",
+      "native_class": "Apple::Protocol::FromServer::GuildSystem::GetSiegeOwners",
+      "schedule_positions": [
+        149,
+        736
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02625430",
+          "writer": "0x01668220",
+          "reader": "0x01675300",
+          "wire_identity": {
+            "native_opcode": "0xBEE7",
+            "digest": "0dc4444c2ef406f542b8df28a19a82c6",
+            "digest_initializer": "0x023D69A0",
+            "opcode_initializer": "0x023D69C0",
+            "opcode_accessor": "0x0167FE90"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01C52470",
+          "registration": "0x01C76328"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xBFD3",
+      "native_class": "Apple::Protocol::FromServer::Message",
+      "schedule_positions": [
+        714
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025225B4",
+          "writer": "0x015E0E10",
+          "reader": "0x015E1850",
+          "wire_identity": {
+            "native_opcode": "0xBFD3",
+            "digest": "ba9fd69709fdc831983da9deeb49c647",
+            "digest_initializer": "0x023C2FD0",
+            "opcode_initializer": "0x023C2FF0",
+            "opcode_accessor": "0x00B814E0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00B1ED70",
+          "registration": "0x00B34BC7"
+        },
+        {
+          "handler": "0x00B85120",
+          "registration": "0x00B92F7A"
+        },
+        {
+          "handler": "0x00C08A50",
+          "registration": "0x00C0A270"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xC101",
+      "native_class": "Apple::Protocol::FromServer::SessionSystem::UsageChange",
+      "schedule_positions": [
+        38,
+        39,
+        132,
+        133,
+        134,
+        135,
+        136,
+        137,
+        138,
+        139,
+        140,
+        141,
+        142
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0252DA5C",
+          "writer": "0x0141F620",
+          "reader": "0x014250F0",
+          "wire_identity": {
+            "native_opcode": "0xC101",
+            "digest": "8b1488044092ea0d5ccc475ec588487c",
+            "digest_initializer": "0x023AC010",
+            "opcode_initializer": "0x023AC030",
+            "opcode_accessor": "0x00C24200"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00C5E1E0",
+          "registration": "0x00C79DE1"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xC2CC",
+      "native_class": "Apple::Protocol::FromServer::GuildExpeditionSystem::GuildExpeditionClearInfoResult",
+      "schedule_positions": [
+        145,
+        183,
+        720
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025DCDA4",
+          "writer": "0x01808E90",
+          "reader": "0x0180A870",
+          "wire_identity": {
+            "native_opcode": "0xC2CC",
+            "digest": "c1f962a90530d8d3266167aa3ce85ce0",
+            "digest_initializer": "0x023E09E0",
+            "opcode_initializer": "0x023E0A00",
+            "opcode_accessor": "0x01412430"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x019FD4B0",
+          "registration": "0x019FE703"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xC5C0",
+      "native_class": "Apple::Protocol::FromServer::SessionSystem::SetResetDailyTime",
+      "schedule_positions": [
+        33
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0252D908",
+          "writer": "0x0141FE50",
+          "reader": "0x01424FE0",
+          "wire_identity": {
+            "native_opcode": "0xC5C0",
+            "digest": "f120c9235e227930bea64db8421d0994",
+            "digest_initializer": "0x023ABD10",
+            "opcode_initializer": "0x023ABD30",
+            "opcode_accessor": "0x00C239F0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00C28E80",
+          "registration": "0x00C79D45"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xC6F4",
+      "native_class": "Apple::Protocol::FromServer::GuildExpeditionSystem::GuildExpeditionTopRankList",
+      "schedule_positions": [
+        726
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025DCA80",
+          "writer": "0x01808DF0",
+          "reader": "0x0180A7C0",
+          "wire_identity": {
+            "native_opcode": "0xC6F4",
+            "digest": "7a86b2ec2b43c3914f66ab033e49b923",
+            "digest_initializer": "0x023E09A0",
+            "opcode_initializer": "0x023E09C0",
+            "opcode_accessor": "0x0140F870"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x019FD190",
+          "registration": "0x019FE6E9"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xC911",
+      "native_class": "Apple::Protocol::FromServer::PlantSystem::SyncAccountInfo",
+      "schedule_positions": [
+        10
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0250F454",
+          "writer": "0x01579D30",
+          "reader": "0x01579D80",
+          "wire_identity": {
+            "native_opcode": "0xC911",
+            "digest": "96ade9b9e32fb5459a1cf5098af1f6cc",
+            "digest_initializer": "0x023B7FF0",
+            "opcode_initializer": "0x023B8010",
+            "opcode_accessor": "0x00A5C380"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00A5C5F0",
+          "registration": "0x00A6F9B4"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xD042",
+      "native_class": "Apple::Protocol::FromServer::ActorSystem::ResetDpsStageInfos",
+      "schedule_positions": [
+        47
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02603914",
+          "writer": "0x0157E050",
+          "reader": "0x0157E070",
+          "wire_identity": {
+            "native_opcode": "0xD042",
+            "digest": "57980def3222d93177399a39aea1a654",
+            "digest_initializer": "0x023B8F30",
+            "opcode_initializer": "0x023B8F50",
+            "opcode_accessor": "0x0157E950"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01ECE120",
+          "registration": "0x01F50824"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xD479",
+      "native_class": "Apple::Protocol::FromServer::RankSystem::GetWorldBossInfo",
+      "schedule_positions": [
+        719
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02656AC8",
+          "writer": "0x01827B30",
+          "reader": "0x01827C70",
+          "wire_identity": {
+            "native_opcode": "0xD479",
+            "digest": "adbef20386c9a6ef5c7f40910b85ed83",
+            "digest_initializer": "0x023E2A70",
+            "opcode_initializer": "0x023E2A90",
+            "opcode_accessor": "0x018294D0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01A1FB70",
+          "registration": "0x01A49F16"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xD966",
+      "native_class": "Apple::Protocol::FromServer::StageSystem::IntrusionProbability",
+      "schedule_positions": [
+        703
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025E2120",
+          "writer": "0x0143D5D0",
+          "reader": "0x01448390",
+          "wire_identity": {
+            "native_opcode": "0xD966",
+            "digest": "8b97acb353d7ce058f82b76bb39255ac",
+            "digest_initializer": "0x023AD870",
+            "opcode_initializer": "0x023AD890",
+            "opcode_accessor": "0x01453580"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01E81B80",
+          "registration": "0x01EA3298"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xDAAF",
+      "native_class": "Apple::Protocol::FromServer::StageSystem::SyncArenaInfo",
+      "schedule_positions": [
+        40
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025E1EC0",
+          "writer": "0x0143D910",
+          "reader": "0x0144A060",
+          "wire_identity": {
+            "native_opcode": "0xDAAF",
+            "digest": "c8d9378f1230880394b9762c5cc2ed2f",
+            "digest_initializer": "0x023ADCB0",
+            "opcode_initializer": "0x023ADCD0",
+            "opcode_accessor": "0x01445660"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01EA0C00",
+          "registration": "0x01EA345F"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xDB4F",
+      "native_class": "Apple::Protocol::FromServer::QuestSystem::UpdateSuddenQuestState",
+      "schedule_positions": [
+        50,
+        52,
+        54,
+        56,
+        166,
+        232,
+        249,
+        293,
+        321,
+        347,
+        384,
+        472,
+        560,
+        631
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0261642C",
+          "writer": "0x01611610",
+          "reader": "0x01611650",
+          "wire_identity": {
+            "native_opcode": "0xDB4F",
+            "digest": "42f45ee98e6c7abcedaa44267887c866",
+            "digest_initializer": "0x023C8F10",
+            "opcode_initializer": "0x023C8F30",
+            "opcode_accessor": "0x01611840"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01CE0540",
+          "registration": "0x01D303DF"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xDB71",
+      "native_class": "Apple::Protocol::FromServer::AutoBattleSystem::GetAutoBattleChannels",
+      "schedule_positions": [
+        147
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02657E6C",
+          "writer": "0x01839940",
+          "reader": "0x0183E630",
+          "wire_identity": {
+            "native_opcode": "0xDB71",
+            "digest": "5995feb72dc6f2ed7fbc75e442385e65",
+            "digest_initializer": "0x023E37E0",
+            "opcode_initializer": "0x023E3800",
+            "opcode_accessor": "0x0183C2B0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x018EEE50",
+          "registration": "0x018EFE13"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xDDB5",
+      "native_class": "Apple::Protocol::FromServer::SessionSystem::SetDailyGoldTradeUsageAmountInfo",
+      "schedule_positions": [
+        127
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0252D7B8",
+          "writer": "0x01420270",
+          "reader": "0x014202F0",
+          "wire_identity": {
+            "native_opcode": "0xDDB5",
+            "digest": "7df74353963e14bb6ccc3401dde726bc",
+            "digest_initializer": "0x023AC050",
+            "opcode_initializer": "0x023AC070",
+            "opcode_accessor": "0x00C22A30"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00C22620",
+          "registration": "0x00C79DEE"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xE230",
+      "native_class": "Apple::Protocol::FromServer::PartyMiniGameSystem::Reset",
+      "schedule_positions": [
+        37
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0264B26C",
+          "writer": "0x017CC060",
+          "reader": "0x017CC2C0",
+          "wire_identity": {
+            "native_opcode": "0xE230",
+            "digest": "7629bd9c7f44095e2aa6a2270008cfb1",
+            "digest_initializer": "0x023DC690",
+            "opcode_initializer": "0x023DC6B0",
+            "opcode_accessor": "0x017CBF90"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x019CDBD0",
+          "registration": "0x019EA2F0"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xE8E5",
+      "native_class": "Apple::Protocol::FromServer::ActorSystem::ResetDailyItemUseCount",
+      "schedule_positions": [
+        46
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x026038DC",
+          "writer": "0x0157DF40",
+          "reader": "0x0157DF60",
+          "wire_identity": {
+            "native_opcode": "0xE8E5",
+            "digest": "66691660490ace4b2996a2284553be64",
+            "digest_initializer": "0x023B8E70",
+            "opcode_initializer": "0x023B8E90",
+            "opcode_accessor": "0x0157E910"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01ECE0D0",
+          "registration": "0x01F507E3"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xE9FA",
+      "native_class": "Apple::Protocol::FromServer::QuestSystem::ActiveQuestChanged",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x0261672C",
+          "writer": "0x01612440",
+          "reader": "0x01618D70",
+          "wire_identity": {
+            "native_opcode": "0xE9FA",
+            "digest": "ce48d875f79c5b8e08df5eaf65c1abfd",
+            "digest_initializer": "0x023C8B10",
+            "opcode_initializer": "0x023C8B30",
+            "opcode_accessor": "0x01613B70"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00B55F00",
+          "registration": "0x00B5796F"
+        },
+        {
+          "handler": "0x01BB3440",
+          "registration": "0x01BB7E21"
+        },
+        {
+          "handler": "0x01D2C5D0",
+          "registration": "0x01D302B4"
+        },
+        {
+          "handler": "0x01EC8AE0",
+          "registration": "0x01F506DF"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xF20A",
+      "native_class": "Apple::Protocol::FromServer::StageSystem::SetStageLimit",
+      "schedule_positions": [
+        179
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x025E158C",
+          "writer": "0x0143A030",
+          "reader": "0x0143ED70",
+          "wire_identity": {
+            "native_opcode": "0xF20A",
+            "digest": "f8522c4da3b79ebf094214e65d0976d7",
+            "digest_initializer": "0x023AD4F0",
+            "opcode_initializer": "0x023AD510",
+            "opcode_accessor": "0x0143C8B0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01E49B60",
+          "registration": "0x01EA32CC"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xF2B4",
+      "native_class": "Apple::Protocol::FromServer::SessionSystem::OnUpdateNewbie",
+      "schedule_positions": [
+        30
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0252D7F0",
+          "writer": "0x01420370",
+          "reader": "0x01420400",
+          "wire_identity": {
+            "native_opcode": "0xF2B4",
+            "digest": "f2e10def8278f35e94087560391d9d8d",
+            "digest_initializer": "0x023AC250",
+            "opcode_initializer": "0x023AC270",
+            "opcode_accessor": "0x00C22A70"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00C22720",
+          "registration": "0x00C79E15"
+        },
+        {
+          "handler": "0x01B6E640",
+          "registration": "0x01BA4C56"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xF395",
+      "native_class": "Apple::Protocol::ToServer::ShopSystem::LearnSkillMultiple",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x025281E4",
+          "writer": "0x0165D280",
+          "reader": "0x0165D620",
+          "wire_identity": {
+            "native_opcode": "0xF395",
+            "digest": "a31bfe5025bd74f8cfd945c56fb74251",
+            "digest_initializer": "0x023D4360",
+            "opcode_initializer": "0x023D4380",
+            "opcode_accessor": "0x00BD9EA0"
+          }
+        }
+      ],
+      "callback_registrations": [],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xF512",
+      "native_class": "Apple::Protocol::FromServer::PlantSystem::SyncPlantInfos",
+      "schedule_positions": [
+        49
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02602D98",
+          "writer": "0x01579CE0",
+          "reader": "0x0157A6F0",
+          "wire_identity": {
+            "native_opcode": "0xF512",
+            "digest": "f2b9c5c9d438286cfd1fc69cd9bbc23f",
+            "digest_initializer": "0x023B7E70",
+            "opcode_initializer": "0x023B7E90",
+            "opcode_accessor": "0x0157B3F0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00A6A3E0",
+          "registration": "0x00A6F966"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xF8F0",
+      "native_class": "Apple::Protocol::ToServer::ShopSystem::LearnSkill",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x02527CB8",
+          "writer": "0x0165C9D0",
+          "reader": "0x0165CA10",
+          "wire_identity": {
+            "native_opcode": "0xF8F0",
+            "digest": "4f5c1ea199a43e19ba29a9d5422285b9",
+            "digest_initializer": "0x023D4320",
+            "opcode_initializer": "0x023D4340",
+            "opcode_accessor": "0x00BD0730"
+          }
+        }
+      ],
+      "callback_registrations": [],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xF93B",
+      "native_class": "Apple::Protocol::FromServer::GuildSystem::RequestAcceptJoin",
+      "schedule_positions": [
+        707
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x02624AE4",
+          "writer": "0x01662D30",
+          "reader": "0x0166B940",
+          "wire_identity": {
+            "native_opcode": "0xF93B",
+            "digest": "316d1983a59e1eac2249f7ed77db34aa",
+            "digest_initializer": "0x023D5C20",
+            "opcode_initializer": "0x023D5C40",
+            "opcode_accessor": "0x01666AE0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01AAE770",
+          "registration": "0x01AC88D8"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xFC66",
+      "native_class": "Apple::Protocol::FromServer::CashShopSystem::AlertPeriodPackageRewardable",
+      "schedule_positions": [
+        35
+      ],
+      "vtable_io": [
+        {
+          "vtable": "0x0260E228",
+          "writer": "0x015CDAC0",
+          "reader": "0x015CDB00",
+          "wire_identity": {
+            "native_opcode": "0xFC66",
+            "digest": "87c89cac8fde3af0a0ea134999a80a49",
+            "digest_initializer": "0x023C0FB0",
+            "opcode_initializer": "0x023C0FD0",
+            "opcode_accessor": "0x015CDAB0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x00B1D7F0",
+          "registration": "0x00B34CF2"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xFE35",
+      "native_class": "Apple::Protocol::FromServer::InventorySystem::ResetSkill",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x0264DCD4",
+          "writer": "0x017DE900",
+          "reader": "0x017DE960",
+          "wire_identity": {
+            "native_opcode": "0xFE35",
+            "digest": "88a1307395db1432a45a4b5a31c37b73",
+            "digest_initializer": "0x023DDAE0",
+            "opcode_initializer": "0x023DDB00",
+            "opcode_accessor": "0x017DE7B0"
+          }
+        }
+      ],
+      "callback_registrations": [
+        {
+          "handler": "0x01D9EA10",
+          "registration": "0x01DF181C"
+        }
+      ],
+      "unresolved_registrations": 0
+    },
+    {
+      "opcode": "0xFEDA",
+      "native_class": "Apple::Protocol::ToServer::ActorSystem::SetQuickSlot",
+      "schedule_positions": [],
+      "vtable_io": [
+        {
+          "vtable": "0x0265184C",
+          "writer": "0x017FFC30",
+          "reader": "0x018017D0",
+          "wire_identity": {
+            "native_opcode": "0xFEDA",
+            "digest": "dc9b3846d1c4622e3036436a5cf3a307",
+            "digest_initializer": "0x023E0160",
+            "opcode_initializer": "0x023E0180",
+            "opcode_accessor": "0x01800220"
+          }
+        }
+      ],
+      "callback_registrations": [],
+      "unresolved_registrations": 0
+    }
+  ]
+}
