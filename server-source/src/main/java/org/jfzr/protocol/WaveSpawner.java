@@ -46,7 +46,7 @@ public final class WaveSpawner {
     ArrayList var2 = new ArrayList();
 
     try {
-      Matcher var3 = Pattern.compile("^(Ep\\d+)(Stage\\d+)$").matcher(var0);
+      Matcher var3 = Pattern.compile("^(Ep[0-9]{2})(Stage[0-9][0-9A-Z])$").matcher(var0);
       if (!var3.matches()) {
         log.warn("[wave] \u65e0\u6cd5\u4ece {} \u63a8\u51fa\u5730\u56fe\u8def\u5f84", var0);
         return var2;
