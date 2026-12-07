@@ -21,8 +21,7 @@ public final class InventoryActionDao {
 
   public void rearrange(long var1, int var3, List<InventoryActionCodec.Swap> var4) {
     try {
-      try (Connection var5 = this.database.open()) {
-        var5.setAutoCommit(false);
+      try (Connection var5 = this.database.open(); org.jfzr.feature.WriteTxn tx = new org.jfzr.feature.WriteTxn(var5)) {
 
         try {
           requireTab(var5, var3);
@@ -76,9 +75,9 @@ public final class InventoryActionDao {
             }
           }
 
-          var5.commit();
+          tx.commit();
         } catch (Exception var20) {
-          var5.rollback();
+          tx.rollback();
           throw var20;
         }
       }
@@ -93,8 +92,7 @@ public final class InventoryActionDao {
     } else {
       try {
         InventoryActionDao.Removal var34;
-        try (Connection var6 = this.database.open()) {
-          var6.setAutoCommit(false);
+        try (Connection var6 = this.database.open(); org.jfzr.feature.WriteTxn tx = new org.jfzr.feature.WriteTxn(var6)) {
 
           try {
             int var7;
@@ -104,7 +102,7 @@ public final class InventoryActionDao {
 
               try (ResultSet var10 = var9.executeQuery()) {
                 if (!var10.next()) {
-                  var6.rollback();
+                  tx.rollback();
                   return new InventoryActionDao.Removal("INVALID_TAB", null, 0);
                 }
 
@@ -127,7 +125,7 @@ public final class InventoryActionDao {
 
               try (ResultSet var13 = var12.executeQuery()) {
                 if (!var13.next()) {
-                  var6.rollback();
+                  tx.rollback();
                   return new InventoryActionDao.Removal("NO_ITEM", null, 0);
                 }
 
@@ -144,7 +142,7 @@ public final class InventoryActionDao {
               && var3.equals(var33)
               && (var32 == null || var32.isBlank() || "true".equalsIgnoreCase(var32.trim()) || "1".equals(var32.trim()))) {
               if (var5 > var31.count()) {
-                var6.rollback();
+                tx.rollback();
                 return new InventoryActionDao.Removal("INVALID_QUANTITY", var31, var31.count());
               }
 
@@ -167,14 +165,14 @@ public final class InventoryActionDao {
                 }
               }
 
-              var6.commit();
+              tx.commit();
               return new InventoryActionDao.Removal("SUCCESS", var31, var35);
             }
 
-            var6.rollback();
+            tx.rollback();
             var34 = new InventoryActionDao.Removal("CANNOT_DISCARD", var31, var31.count());
           } catch (Exception var28) {
-            var6.rollback();
+            tx.rollback();
             throw var28;
           }
         }

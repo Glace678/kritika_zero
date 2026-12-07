@@ -15,6 +15,7 @@ public final class FrameCodec {
   public static final int HASH_COMPRESSED = 29662;
   public static final int HASH_ADDITIONAL = 64682;
   public static final int OP_HEARTBEAT = 567;
+  private static final byte[] EMPTY_BODY=new byte[0];
   private final FrameCodec.Mode mode;
   private final int dumpLimit;
 
@@ -83,8 +84,7 @@ public final class FrameCodec {
         return FrameCodec.Decoded.EMPTY;
       } else {
         int var4 = var3.header().totalLength();
-        byte[] var5 = new byte[var4 - 6];
-        System.arraycopy(var1, 6, var5, 0, var5.length);
+        byte[] var5 = var4==6 ? EMPTY_BODY : java.util.Arrays.copyOfRange(var1,6,var4);
         return new FrameCodec.Decoded(new Packet(var3.header().opcode(), var5), var4);
       }
     }
@@ -111,6 +111,7 @@ public final class FrameCodec {
 
   /** Assemble an exclusively owned frame so cipher transforms can run in place. */
   public static byte[] packetBuffer(int stream, int opcode, byte[] body) {
+    if(stream==HASH_NETSTREAM && body!=null)body=GameBatch.appearance(opcode,body);
     int n = body == null ? 0 : body.length;
     if ((opcode & ~0xffff) != 0 || n > 65529 || !isKnownStreamHash(stream)) throw new IllegalArgumentException("Invalid outbound frame");
     int total = n+6;

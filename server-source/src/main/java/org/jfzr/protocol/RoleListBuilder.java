@@ -1231,6 +1231,59 @@ public final class RoleListBuilder {
     }
   }
 
+  record Wardrobe(long character, List<org.jfzr.feature.Phase3Gear.Worn> items){}
+  @SuppressWarnings("unchecked")
+  static byte[] withWardrobe(org.jfzr.game.GameContext ctx,java.util.Map<String,Wardrobe> known,int op,byte[] original){
+    // Restream only server-built typed packets. Never search/replace byte substrings or infer an owner.
+    if(op==56648){
+      var reader=new PacketReader(original);String account=QuestCodec.readString(reader),name=QuestCodec.readString(reader);
+      var w=known.get(name);if(w==null)return original;
+      if(reader.u16()!=16780||reader.u16()!=52878)throw new IllegalStateException("Unknown equipment locations");
+      int count=Math.toIntExact(reader.u32());var all=new java.util.ArrayList<EquipmentBuilder.Location>();
+      for(int n=0;n<count;n++){
+        if(reader.u16()!=OpcodeHash.hash16("item_first_"+n)||reader.u16()!=45978)throw new IllegalStateException("Unknown equipment location tag");
+        int kind=(int)reader.u32();if(reader.u16()!=22612||reader.u16()!=45978)throw new IllegalStateException("Unknown equipment location pair");
+        all.add(new EquipmentBuilder.Location(kind,(int)reader.u32(),(int)reader.u32(),reader.u64()));
+      }
+      if(reader.remaining()!=0)throw new IllegalStateException("Unexpected equipment location trailing bytes");
+      for(var x:w.items)all.add(new EquipmentBuilder.Location(1,x.tab(),x.slot(),x.serial()));
+      return EquipmentBuilder.buildLocations(account,name,all);
+    }
+    if(op==48117||op==16326){
+      var reader=new PacketReader(original);QuestCodec.readString(reader);String name=QuestCodec.readString(reader);
+      var w=known.get(name);if(w==null)return original;
+      var vals=new java.util.HashMap<>(RolePartialNativeCodec.decode(op,original).values());
+      if(op==48117){
+        var groups=(List<java.util.Map<String,Object>>)vals.get("EquipItems");
+        for(var x:w.items){
+          var entries=(List<java.util.Map<String,Object>>)groups.get(x.tab()).get("Value");
+          var definition=InventoryItemBusiness.inventory(new org.jfzr.feature.FeatureDb.InvRow(x.instance(),-1,x.tab()==3?6:4,x.row(),x.id(),1,true,null),1);
+          definition.put("Serial",x.serial()); // preserve exact instance serial (lo/hi), not its inventory row id
+          definition.put("DyePartColors",org.jfzr.feature.AvatarDyes.palette(ctx.database(),x.instance()).entrySet().stream().map(e->java.util.Map.of("Key",e.getKey(),"Value",e.getValue())).toList());
+          entries.set(x.slot(),java.util.Map.of("Item",definition));
+        }
+      }else{
+        var map=new java.util.TreeMap<Integer,java.util.List<java.util.Map<String,Object>>>();
+        for(var x:w.items)if(x.tab()!=3)map.computeIfAbsent(x.tab(),k->new java.util.ArrayList<>()).add(java.util.Map.of("Key",x.slot(),"Value",x.visible()?1:0));
+        vals.put("VisibleAvatar",map.entrySet().stream().map(e->java.util.Map.of("Key",e.getKey(),"Value",e.getValue())).toList());
+      }
+      return RolePartialNativeCodec.encode(op,vals);
+    }
+    var decoded=op==7641?RoleScenePlayerNativeCodec.decode(original):RoleOtherPlayerNativeCodec.decode(original);
+    var vals=new java.util.HashMap<>(decoded.values());var player=(java.util.Map<String,Object>)vals.get("Player");
+    var w=known.get((String)player.get("ActorId"));if(w==null)return original;
+    var all=new java.util.ArrayList<>((List<java.util.Map<String,Object>>)vals.get("MinimumEquipRenderInfos"));
+    for(var x:w.items){
+      var v=new java.util.HashMap<String,Object>();v.put("ItemId",x.id());v.put("OptionId","");v.put("EnhanceLevel",x.enhance());v.put("Durability",x.durability());
+      v.put("IsVisible",x.visible()?1:0);v.put("IsBroken",x.durability()<=0?1:0);v.put("GradeId",x.grade());v.put("GivenName","");v.put("PetInfoId",x.pet());v.put("PetExp",0);
+      var channels=org.jfzr.feature.AvatarDyes.palette(ctx.database(),x.instance());var colors=new java.util.ArrayList<>();var catalog=org.jfzr.feature.SoloGuildProgress.catalog(ctx.database());
+      int max=channels.keySet().stream().mapToInt(Integer::intValue).max().orElse(-1);
+      for(int channel=0;channel<=max;channel++){var rgba=catalog.colors.get(channels.getOrDefault(channel,0));if(rgba==null)throw new IllegalStateException("Missing dye color");colors.add(java.util.Map.of("R",rgba.get(0),"G",rgba.get(1),"B",rgba.get(2),"A",rgba.get(3)));}
+      v.put("ChannelColors",colors);all.add(java.util.Map.of("Key",java.util.Map.of("Tab",x.tab(),"Slot",x.slot()),"Value",v));
+    }
+    vals.put("MinimumEquipRenderInfos",all);
+    return op==7641?RoleScenePlayerNativeCodec.encode(vals):RoleOtherPlayerNativeCodec.encode(vals);
+  }
   public static record Ident(String account, String name, String classCode, int seq, int frameUid, long deleteRemainingSec) {
     public Ident(String var1, String var2, String var3, int var4, int var5) {
       this(var1, var2, var3, var4, var5, 0L);

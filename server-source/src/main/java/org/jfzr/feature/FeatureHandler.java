@@ -52,6 +52,13 @@ public final class FeatureHandler {
     this.ctx = var1;
     this.db = new FeatureDb(var1.database());
     this.service = new FeatureService(this.db);
+    String resource=var1.config().effectiveResourceRoot();
+    if(resource!=null && !resource.isBlank()) {
+      var root=java.nio.file.Path.of(resource);
+      if(java.nio.file.Files.isRegularFile(root.resolve("Common/Database/GuildInfo.xml")))try{
+        SoloGuildProgress.configure(var1.database(),AppearanceCatalog.load(root));
+      }catch(Exception e){throw new IllegalStateException("Load avatar and guild rules",e);}
+    }
     AdminDbConsole.start(var1.database());
     DailyTimer.start(var1, this);
   }
@@ -95,8 +102,14 @@ public final class FeatureHandler {
         this.onMembershipPurchase(var1, var2);
         return true;
       case 16273:
-        log.info("[avatar] \u53ef\u89c1\u5916\u89c2\u4e0a\u62a5 {}B\uff1a{}", var2.bodyLength(), Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 64)));
+        try{
+          if(!WearSync.selected(ctx,var1))return true;
+          Phase3Gear.visibility(ctx.database(),var1.characterId(),org.jfzr.protocol.PlayerEquipInfoBuilder.visibility(var2.body()));
+          WearSync.publish(ctx,var1);
+        }catch(IllegalArgumentException rejected){log.info("[avatar] visibility rejected: {}",rejected.getMessage());}
         return true;
+      case 0xB566:
+        DyePointService.apply(ctx,var1,var2);return true;
       case 17583:
       case 38279:
       case 60597:

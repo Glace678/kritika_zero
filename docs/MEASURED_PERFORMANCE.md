@@ -66,3 +66,13 @@ The one-dungeon pickup count above is insufficient for P99. We therefore ran `tr
 Observed pickup P99 fell **31.0%**, while pickup P50 rose slightly (12.113 → 12.539 ms). A finite sample close to 100 puts P99 around the second-slowest observation. This is an improvement in this sample, not a latency guarantee or a substitute for repeated runs. This extra measurement does not change the negative original benchmark results for hit P99 and startup, or the unmet 60% sector target.
 
 For the original paired 72-hit sample, pairing the server's **logged inbound read** with its matching **outbound emit** per connection gave maxima of 8 ms before and 5 ms after (1 ms log precision), while the actual client RTT P99 rose 29.125 → 194.803 ms. Time before the inbound application log and after the send log is not captured by that pairing. The observations do not establish the cause of the end-to-end regression.
+
+## Phase 3 Track 4: separate no-quiet-drain experiment
+
+Pinned base: `3f2a92796166dda5b103bc8a07f8c73a019f7ccb`. One sequential loopback client, 40 fresh-role handshakes, 5 distinct live hostile targets per run (200 native ProjectileHit requests). Time the first sector from sending FE97 to receipt of 15F7, excluding the quiet drain; time each hit to its matching E776. RSS is sampled after each five-hit round from the server JVM, not the Python client. Percentiles are nearest-rank milliseconds. This is not directly comparable to the older load_first_sector measurement that includes quiet waits.
+
+| Same-host run | Handshake P50 / P95 / P99 (ms) | Hit P50 / P95 / P99 (ms) | Last / maximum sampled JVM RSS (KiB) |
+|---|---:|---:|---:|
+| Exact base, 40 / 200 | 1750.372 / 2836.597 / 3500.894 | 16.632 / 1008.821 / 1568.066 | 486224 / 490940 |
+
+The host is shared with other parallel tracks, not an isolated performance machine. Do not infer the 60% goal or a hit-tail speedup from the baseline alone.

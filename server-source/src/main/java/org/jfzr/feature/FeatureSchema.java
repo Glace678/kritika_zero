@@ -15,12 +15,13 @@ public final class FeatureSchema {
   }
 
   public static void apply(Database var0) {
-    try (Connection var1 = var0.open()) {
-      boolean var2 = var1.getAutoCommit();
-      var1.setAutoCommit(false);
+    try (Connection var1 = var0.open(); WriteTxn tx = new WriteTxn(var1)) {
 
       try {
         createTables(var1);
+        Phase3Gear.schema(var1);
+        SoloGuildProgress.schema(var1);
+        Phase3Gear.revisions(var1);
         addColumns(var1);
         seedProducts(var1);
         markFeatured(var1);
@@ -43,10 +44,9 @@ public final class FeatureSchema {
         seedMembership(var1);
         seedVipRules(var1);
         resetCashPoint(var1);
-        var1.commit();
-        var1.setAutoCommit(var2);
+        tx.commit();
       } catch (Exception var5) {
-        var1.rollback();
+        tx.rollback();
         throw var5;
       }
     } catch (Exception var7) {

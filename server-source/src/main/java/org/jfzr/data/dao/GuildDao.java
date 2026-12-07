@@ -21,15 +21,16 @@ public final class GuildDao {
     try {
       Object var4;
       try (Connection var2 = this.db.open()) {
-        var2.setAutoCommit(false);
+        try (org.jfzr.feature.WriteTxn tx = new org.jfzr.feature.WriteTxn(var2)) {
 
         try {
           Object var3 = var1.run(var2);
-          var2.commit();
+          tx.commit();
           var4 = var3;
         } catch (Exception var6) {
-          var2.rollback();
+          tx.rollback();
           throw var6;
+        }
         }
       }
 

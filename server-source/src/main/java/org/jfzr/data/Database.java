@@ -54,6 +54,24 @@ public final class Database implements AutoCloseable {
   // A write, unknown JDBC escape, or exception permanently retires that physical handle.
   private final java.util.Map<io.netty.util.concurrent.EventExecutor, ReadTurn> turns = new java.util.IdentityHashMap<>();
   private final java.util.Set<Connection> checkedOut = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+  // Cache only while its physical connection lives in one event-loop turn. Never share a handle across connections.
+  private final java.util.IdentityHashMap<Connection,java.util.LinkedHashMap<String,java.sql.PreparedStatement>> prepared = new java.util.IdentityHashMap<>();
+  private final java.util.concurrent.atomic.LongAdder statementHits = new java.util.concurrent.atomic.LongAdder();
+  public long statementCacheHits() { return statementHits.sum(); }
+  private synchronized java.sql.PreparedStatement take(ReadTurn turn,Connection c,String sql) {
+    if(turn==null || turn.ended || closed)return null;
+    var map=prepared.get(c);
+    var p=map==null?null:map.remove(sql);
+    if(p!=null)statementHits.increment();
+    return p;
+  }
+  private synchronized boolean give(ReadTurn turn,Connection c,String sql,java.sql.PreparedStatement p) throws SQLException {
+    if(closed || turn==null || turn.ended || c.isClosed())return false;
+    var map=prepared.computeIfAbsent(c,unused->new java.util.LinkedHashMap<>());
+    if(map.containsKey(sql))return false;
+    if(map.size()>=32){var it=map.values().iterator();var drop=it.next();it.remove();drop.close();}
+    map.put(sql,p);return true;
+  }
   private boolean closed;
   private final java.util.Properties connectOptions = options();
   private static java.util.Properties options() {
@@ -93,9 +111,13 @@ public final class Database implements AutoCloseable {
   private synchronized void release(ReadTurn turn,Connection c,boolean reusable) throws SQLException {
     checkedOut.remove(c);
     if (turn!=null && reusable && !closed && !turn.ended && turn.idle==null && !c.isClosed()) {turn.idle=c;return;}
-    c.close();
+    closePhysical(c);
   }
-  private static void closePhysical(Connection c) {try {c.close();} catch(SQLException e){log.warn("Could not close SQLite connection",e);} }
+  private void closePhysical(Connection c) {
+    // SQLite also finalizes statements on connection close. Explicitly release cache references even on errors.
+    var map=prepared.remove(c);
+    if(map!=null)for(var p:map.values())try{p.close();}catch(SQLException x){log.debug("Closing cached statement",x);}
+    try {c.close();} catch(SQLException e){log.warn("Could not close SQLite connection",e);} }
   /** Close idle and outstanding connections, including off-loop owners. */
   public synchronized void close() {
     if (closed) return; closed=true;
@@ -138,32 +160,65 @@ public final class Database implements AutoCloseable {
       }
       live();
       if(n.equals("prepareStatement")||n.equals("createStatement")){
-        if(n.equals("prepareStatement")&&!readOnly((String)args[0]))reusable=false;
-        Statement s=(Statement)call(physical,method,args);children.add(s);
-        return statement(s,s instanceof java.sql.PreparedStatement);
+        boolean prep=n.equals("prepareStatement");
+        if(prep&&!readOnly((String)args[0]))reusable=false;
+        String key=prep && reusable && turn!=null && args.length==1?(String)args[0]:null;
+        Statement s=key==null?null:owner.take(turn,physical,key);
+        if(s==null)s=(Statement)call(physical,method,args);
+        children.add(s);
+        return statement(s,s instanceof java.sql.PreparedStatement,key);
       }
       if(!n.equals("getAutoCommit")&&!n.equals("isValid")&&!n.equals("isReadOnly"))reusable=false;
       return call(physical,method,args);
     }
-    private Statement statement(Statement s,boolean prepared){
-      java.lang.reflect.InvocationHandler h=(p,m,a)->{
-        String n=m.getName();
-        if(m.getDeclaringClass()==Object.class)return identity(p,n,a);
-        if(n.equals("close")){if(!done){try{s.close();}catch(SQLException ex){reusable=false;throw ex;}finally{children.remove(s);}}return null;}
-        if(n.equals("isClosed"))return done || s.isClosed();
-        live();
-        if(n.equals("getConnection"))return connection;
-        if(n.equals("unwrap")||n.equals("setQueryTimeout")||n.startsWith("addBatch")||n.startsWith("executeBatch")||n.startsWith("executeLargeBatch"))reusable=false;
-        if(n.startsWith("execute")&&a!=null&&a.length>0&&a[0] instanceof String sql&&!readOnly(sql))reusable=false;
-        Object result=call(s,m,a);
-        if(result instanceof ResultSet rs)return proxy(ResultSet.class,(rh,rm,ra)->{
-          String rn=rm.getName();if(rm.getDeclaringClass()==Object.class)return identity(rh,rn,ra);
-          if(rn.equals("isClosed"))return done||rs.isClosed();
-          if(rn.equals("close")&&done)return null;
-          live();if(rn.equals("getStatement"))return p;if(rn.equals("unwrap"))reusable=false;
-          return call(rs,rm,ra);
-        });return result;
-      };return prepared?proxy(java.sql.PreparedStatement.class,h):proxy(Statement.class,h);
+    private Statement statement(Statement s,boolean prepared,String key){
+      class Guard implements java.lang.reflect.InvocationHandler {
+        boolean closed, clean=key!=null; long cursor; ResultSet current;
+        void check() throws SQLException { live(); if(closed)throw new SQLException("Statement lease is closed"); }
+        void close() throws SQLException {
+          if(closed || done)return; closed=true;cursor++;children.remove(s);
+          try {
+            if(clean && reusable){
+              var ps=(java.sql.PreparedStatement)s;
+              if(current!=null){current.close();current=null;}
+              ps.clearParameters();ps.clearBatch();ps.clearWarnings();
+              if(owner.give(turn,physical,key,ps))return;
+            }
+            s.close();
+          }catch(SQLException ex){reusable=false;try{s.close();}catch(SQLException x){ex.addSuppressed(x);}throw ex;}
+        }
+        public Object invoke(Object p,java.lang.reflect.Method m,Object[] a) throws Throwable {
+          String n=m.getName();
+          if(m.getDeclaringClass()==Object.class)return identity(p,n,a);
+          if(n.equals("close")){close();return null;}
+          if(n.equals("isClosed"))return closed || done || s.isClosed();
+          check();
+          if(n.equals("getConnection"))return connection;
+          // Statements that escape, change execution modes, or issue SQL supplied at execute time are never cached.
+          boolean bind=n.startsWith("set") && a!=null && a.length>=2 && a[0] instanceof Integer;
+          if(!bind && !n.equals("clearParameters") && !n.equals("executeQuery") && !n.equals("getResultSet"))clean=false;
+          if(n.equals("unwrap")||n.equals("setQueryTimeout")||n.equals("closeOnCompletion")||n.endsWith("Batch"))reusable=false;
+          if(n.startsWith("execute") && a!=null && a.length>0 && a[0] instanceof String sql){clean=false;if(!readOnly(sql))reusable=false;}
+          if(n.startsWith("execute") || n.equals("getMoreResults"))cursor++;
+          Object result=call(s,m,a);
+          if(result instanceof ResultSet rs) {
+            current=rs; long serial=cursor; boolean[] rsClosed={false};
+            return proxy(ResultSet.class,(rh,rm,ra)->{
+              String rn=rm.getName();if(rm.getDeclaringClass()==Object.class)return identity(rh,rn,ra);
+              boolean stale=closed || done || rsClosed[0] || cursor!=serial;
+              if(rn.equals("isClosed"))return stale || rs.isClosed();
+              if(rn.equals("close")){if(!stale){rsClosed[0]=true;current=null;return call(rs,rm,ra);}return null;}
+              check(); if(stale)throw new SQLException("Result set lease is closed");
+              if(rn.equals("getStatement"))return p;
+              if(rn.equals("unwrap")){clean=false;reusable=false;}
+              return call(rs,rm,ra);
+            });
+          }
+          return result;
+        }
+      }
+      var h=new Guard();
+      return prepared?proxy(java.sql.PreparedStatement.class,h):proxy(Statement.class,h);
     }
   }
 

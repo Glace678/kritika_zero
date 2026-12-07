@@ -113,9 +113,9 @@ public final class SboxCryptor implements ICryptor {
   private void transform(byte[] data, int offset, int length) {
     java.util.Objects.checkFromIndexSize(offset,length,data.length);
     int k = counter;
-    for (int i=offset,end=offset+length;i<end;i++,k++) {
-      int index = (rowOf(k)<<8) | (data[i]&255);
-      data[i] = table[index];
+    for (int i=offset,end=offset+length;i<end;) {
+      int span=Math.min(end-i,256-(k&255)), row=rowOf(k);
+      for(int stop=i+span;i<stop;i++,k++,row++) data[i]=table[((row&255)<<8)|(data[i]&255)];
     }
     counter = k;
   }

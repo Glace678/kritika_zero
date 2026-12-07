@@ -36,13 +36,11 @@ public final class SdbSectorReader {
     if (var1 < 0L) {
       return var3;
     } else {
-      String var4 = "SELECT _ordinal, NpcId, Position, Direction, LocationId, TeamId FROM PopInfo WHERE _parent_row_id = "
-        + var1
-        + " AND _parent_table = 'Sector' AND _parent_type = 'Apple::Sdb::Sector' ORDER BY CAST(_ordinal AS INTEGER)";
+      String var4 = "SELECT _ordinal, NpcId, Position, Direction, LocationId, TeamId FROM PopInfo WHERE _parent_row_id = ? AND _parent_table = 'Sector' AND _parent_type = 'Apple::Sdb::Sector' ORDER BY CAST(_ordinal AS INTEGER)";
 
       try (
-        Statement var5 = var0.createStatement();
-        ResultSet var6 = var5.executeQuery(var4);
+        var var5 = bound(var0,var4,var1);
+        ResultSet var6 = var5.executeQuery();
       ) {
         while (var6.next()) {
           var3.add(new SdbSectorReader.Pop(var6.getInt(1), var6.getString(2), var6.getString(3), var6.getString(4), var6.getString(5), var6.getString(6)));
@@ -60,13 +58,11 @@ public final class SdbSectorReader {
     if (var1 < 0L) {
       return var3;
     } else {
-      String var4 = "SELECT _ordinal, Id, Position, Direction, Radius FROM WarpGate WHERE _parent_row_id = "
-        + var1
-        + " AND Id IS NOT NULL AND _parent_table = 'Sector' AND _parent_type = 'Apple::Sdb::Sector' ORDER BY CAST(_ordinal AS INTEGER)";
+      String var4 = "SELECT _ordinal, Id, Position, Direction, Radius FROM WarpGate WHERE _parent_row_id = ? AND Id IS NOT NULL AND _parent_table = 'Sector' AND _parent_type = 'Apple::Sdb::Sector' ORDER BY CAST(_ordinal AS INTEGER)";
 
       try (
-        Statement var5 = var0.createStatement();
-        ResultSet var6 = var5.executeQuery(var4);
+        var var5 = bound(var0,var4,var1);
+        ResultSet var6 = var5.executeQuery();
       ) {
         while (var6.next()) {
           var3.add(new SdbSectorReader.Gate(var6.getInt(1), var6.getString(2), var6.getString(3), var6.getString(4), var6.getString(5)));
@@ -104,25 +100,30 @@ public final class SdbSectorReader {
     }
   }
 
+  private static java.sql.PreparedStatement bound(Connection c,String sql,long id)throws java.sql.SQLException{
+    var q=c.prepareStatement(sql);try{q.setString(1,Long.toString(id));return q;}catch(java.sql.SQLException x){q.close();throw x;}
+  }
+  private static int popCount(Connection c,long id){
+    try(var q=bound(c,"SELECT count(*) FROM PopInfo WHERE _parent_table='Sector' AND _parent_type='Apple::Sdb::Sector' AND _parent_row_id=?",id);var r=q.executeQuery()){r.next();return r.getInt(1);}
+    catch(java.sql.SQLException e){throw new IllegalStateException("Read sector population",e);}
+  }
   public static List<SdbSectorReader.WaveGroup> waveGroups(Connection var0, String var1, String var2) {
     ArrayList var3 = new ArrayList();
     long var4 = sectorRowId(var0, var1, var2);
     if (var4 < 0L) {
       return var3;
     } else {
-      int var6 = popInfos(var0, var4).size();
+      int var6 = popCount(var0, var4);
       int var7 = var6;
       String var8 = "SELECT t.row_id, t._ordinal, i.row_id, i._ordinal, i.Repeat_Count, i.Repeat_Interval, i.Condition_DestroyedNpcId FROM AdditionalNpcPopInfosType t JOIN AdditionalNpcPopInfo i ON i._parent_table='AdditionalNpcPopInfosType' AND i._parent_row_id = CAST(t.row_id AS TEXT) AND i._parent_type = "
         + q("Apple::Sdb::SectorInfo::AdditionalNpcPopInfosType")
-        + " WHERE t._parent_table='Sector' AND t._parent_row_id = "
-        + var4
-        + " AND t._parent_type = "
+        + " WHERE t._parent_table='Sector' AND t._parent_row_id = ? AND t._parent_type = "
         + q("Apple::Sdb::Sector")
         + " ORDER BY CAST(t._ordinal AS INTEGER), CAST(i._ordinal AS INTEGER)";
 
       try (
-        Statement var9 = var0.createStatement();
-        ResultSet var10 = var9.executeQuery(var8);
+        var var9 = bound(var0,var8,var4);
+        ResultSet var10 = var9.executeQuery();
       ) {
         while (var10.next()) {
           int var11 = var10.getInt(2);
@@ -131,15 +132,13 @@ public final class SdbSectorReader {
           ArrayList var15 = new ArrayList();
           String var16 = "SELECT g._ordinal, g.RateValue, p2.NpcId, p2.Position FROM PopGroupInfo g LEFT JOIN PopInfo p2 ON p2._parent_table='PopGroupInfo' AND p2._parent_row_id = CAST(g.row_id AS TEXT) AND p2._parent_type = "
             + q("Apple::Sdb::SectorInfo::AdditionalNpcPopInfo::PopGroupInfo")
-            + " WHERE g._parent_table='AdditionalNpcPopInfo' AND g._parent_row_id = "
-            + var13
-            + "   AND g._parent_type = "
+            + " WHERE g._parent_table='AdditionalNpcPopInfo' AND g._parent_row_id = ? AND g._parent_type = "
             + q("Apple::Sdb::SectorInfo::AdditionalNpcPopInfo")
             + " ORDER BY CAST(g._ordinal AS INTEGER), CAST(p2._ordinal AS INTEGER)";
 
           try (
-            Statement var17 = var0.createStatement();
-            ResultSet var18 = var17.executeQuery(var16);
+            var var17 = bound(var0,var16,var13);
+            ResultSet var18 = var17.executeQuery();
           ) {
             while (var18.next()) {
               double var19 = 1.0;

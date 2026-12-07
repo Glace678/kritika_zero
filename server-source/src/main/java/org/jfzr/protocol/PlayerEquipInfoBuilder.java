@@ -5,6 +5,30 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
 public final class PlayerEquipInfoBuilder {
+  public static java.util.Map<Integer,java.util.Map<Integer,Boolean>> visibility(byte[] body) {
+    var result=new java.util.LinkedHashMap<Integer,java.util.Map<Integer,Boolean>>();
+    var w=new NativeWireCodec.Wire(payload(body),null);
+    w.list("VisibleInfos",52878,a->{
+      int tab=(int)a.i32("Key");var slots=new java.util.LinkedHashMap<Integer,Boolean>();
+      if(result.size()>=2||result.put(tab,slots)!=null)throw new IllegalArgumentException("Duplicate wear tab");
+      a.list("Value","item_second_"+a.index,52878,b->{int key=(int)b.i32("Key");long v=b.bool8("Value");
+        if(v>1||slots.size()>=15||slots.put(key,v!=0)!=null)throw new IllegalArgumentException("Invalid visibility entry");});
+      if(slots.isEmpty())throw new IllegalArgumentException("Empty visibility request");
+    });w.finish();if(result.isEmpty())throw new IllegalArgumentException("Empty visibility");return result;
+  }
+  private static byte[] payload(byte[] body){
+    if(body==null||body.length>2048)throw new IllegalArgumentException("Oversized appearance request");
+    // A real account frame has an optional three-byte sequence trailer, excluded from the native object.
+    return body.length>=3 && body[body.length-2]==(byte)0xaa && body[body.length-1]==0x55?java.util.Arrays.copyOf(body,body.length-3):body;
+  }
+  public static java.util.List<org.jfzr.feature.AvatarDyes.Change> dyes(byte[] body){
+    var out=new java.util.ArrayList<org.jfzr.feature.AvatarDyes.Change>();var w=new NativeWireCodec.Wire(payload(body),null);
+    w.objects("DyeAvatarInfos","Apple::Protocol::ToServer::ItemTransformSystem::DyeAvatar::DyeAvatarInfo",a->{
+      int tab=(int)a.u32("EquipTabType"),slot=(int)a.i32("SlotIndex");var channels=new java.util.LinkedHashMap<Integer,Integer>();
+      a.list("DyeChannelInfos",52878,b->{int k=(int)b.i32("Key"),v=(int)b.i32("Value");if(channels.size()>=4||channels.put(k,v)!=null)throw new IllegalArgumentException("Duplicate dye channel");});
+      if(out.size()>=30)throw new IllegalArgumentException("Excess dye targets");out.add(new org.jfzr.feature.AvatarDyes.Change(tab,slot,java.util.Map.copyOf(channels)));
+    });w.finish();return java.util.List.copyOf(out);
+  }
   private PlayerEquipInfoBuilder() {
   }
 

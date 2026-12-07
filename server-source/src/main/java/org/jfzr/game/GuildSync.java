@@ -21,6 +21,7 @@ public final class GuildSync {
   }
 
   public static Map<String, Object> dynamic(GameContext var0, long var1) {
+    org.jfzr.protocol.GameBatch.registerWardrobe(var0,var1);
     return new GuildDao(var0.database()).dynamic(var1);
   }
 
@@ -51,6 +52,7 @@ public final class GuildSync {
 
   public static Map<String, Object> guild(GameContext var0, GuildDao.Guild var1) {
     GuildDao var2 = new GuildDao(var0.database());
+    var progress=org.jfzr.feature.SoloGuildProgress.get(var0.database(), var1==null?0:var1.oid());
     return m(
       "PublicData",
       publicData(var0, var1),
@@ -67,11 +69,11 @@ public final class GuildSync {
       "StageClearRecords",
       List.of(),
       "Skills",
-      List.of(),
+      progress.wire(),
       "UsedSp",
-      0L,
+      progress.spent(),
       "Xp",
-      0L,
+      progress.xp(),
       "Dia",
       0L,
       "SkillExpirationTime",
@@ -186,6 +188,7 @@ public final class GuildSync {
         removed(var0, var3.before(), var4.name(), (long)var1.characterId(), false);
       }
 
+      org.jfzr.feature.SoloGuildProgress.attend(var0.database(),var1.characterId());
       snapshot(var0, var1, true);
     }
   }

@@ -562,7 +562,7 @@ public final class FeatureDb {
   public long addStorage(long var1, long var3, String var5, String var6, String var7, int var8) {
     try {
       long var15;
-      try (Connection var9 = this.db.open()) {
+      try (Connection var9 = this.db.open(); WriteTxn tx=new WriteTxn(var9)) {
         int var10 = this.nextSlotIndex(var9, var1, var7);
 
         try (PreparedStatement var11 = var9.prepareStatement(
@@ -583,9 +583,11 @@ public final class FeatureDb {
             log.info(
               "[storage] \u2605\u5165\u7bb1 char={} tab={} slot={} item={} \u00d7{} id={}", new Object[]{var1, var7, var10, var5, Math.max(1, var8), var13}
             );
+            if(var13<0)throw new IllegalStateException("Missing storage id");
             var15 = var13;
           }
         }
+        tx.commit();
       }
 
       return var15;
@@ -661,7 +663,7 @@ public final class FeatureDb {
   public int consumeInventory(long var1, int var3) {
     try {
       int var22;
-      try (Connection var4 = this.db.open()) {
+      try (Connection var4 = this.db.open(); WriteTxn tx = new WriteTxn(var4)) {
         int var5;
         try (PreparedStatement var6 = var4.prepareStatement("SELECT stack_count FROM character_inventory WHERE id=?")) {
           var6.setLong(1, var1);
@@ -681,6 +683,7 @@ public final class FeatureDb {
             var23.executeUpdate();
           }
 
+          tx.commit();
           return 0;
         }
 
@@ -690,6 +693,7 @@ public final class FeatureDb {
           var21.executeUpdate();
         }
 
+        tx.commit();
         var22 = var5;
       }
 
@@ -724,7 +728,7 @@ public final class FeatureDb {
   public long refreshDailyRevive(long var1, int var3, String var4) {
     try {
       long var21;
-      try (Connection var5 = this.db.open()) {
+      try (Connection var5 = this.db.open(); WriteTxn tx = new WriteTxn(var5)) {
         Object var6 = null;
 
         try (PreparedStatement var7 = var5.prepareStatement("SELECT revive_daily_date FROM game_character WHERE id=?")) {
@@ -748,9 +752,11 @@ public final class FeatureDb {
           }
 
           log.info("[revive] \u2605\u6bcf\u65e5\u590d\u6d3b\u77f3\u5df2\u53d1\u653e {} \u4e2a\uff08{}\uff09char={}", new Object[]{var3, var4, var1});
+          tx.commit();
           return (long)Math.max(0, var3);
         }
 
+        tx.commit();
         var21 = this.reviveDaily(var1);
       }
 
@@ -793,7 +799,7 @@ public final class FeatureDb {
   public long[] consumeRevive(long var1) {
     try {
       long[] var24;
-      try (Connection var3 = this.db.open()) {
+      try (Connection var3 = this.db.open(); WriteTxn tx = new WriteTxn(var3)) {
         long var4 = 0L;
         long var6 = 0L;
 
@@ -824,6 +830,7 @@ public final class FeatureDb {
         }
 
         log.info("[revive] \u2605\u6263\u51cf\u540e \u6bcf\u65e5={} \u666e\u901a={}", var4, var6);
+        tx.commit();
         var24 = new long[]{var4, var6};
       }
 
@@ -916,8 +923,7 @@ public final class FeatureDb {
     if (var4 >= 0 && var5 >= 0 && var4 < var6 && var5 < var6) {
       try {
         FeatureDb.SlotMove var11;
-        try (Connection var7 = this.db.open()) {
-          var7.setAutoCommit(false);
+        try (Connection var7 = this.db.open(); org.jfzr.feature.WriteTxn tx = new org.jfzr.feature.WriteTxn(var7)) {
 
           try {
             FeatureDb.InvRow var8 = inventoryAt(var7, var1, var3, var4);
@@ -938,10 +944,10 @@ public final class FeatureDb {
             }
 
             FeatureDb.SlotMove var19 = new FeatureDb.SlotMove(var8, var9, inventoryAt(var7, var1, var3, var4), inventoryAt(var7, var1, var3, var5));
-            var7.commit();
+            tx.commit();
             var11 = var19;
           } catch (Exception var16) {
-            var7.rollback();
+            tx.rollback();
             throw var16;
           }
         }
@@ -1005,8 +1011,7 @@ public final class FeatureDb {
   public FeatureDb.ClaimTransfer claimToInventory(long var1, long var3, int var5) {
     try {
       FeatureDb.ClaimTransfer var54;
-      try (Connection var6 = this.db.open()) {
-        var6.setAutoCommit(false);
+      try (Connection var6 = this.db.open(); org.jfzr.feature.WriteTxn tx = new org.jfzr.feature.WriteTxn(var6)) {
 
         try {
           long var7;
@@ -1022,7 +1027,7 @@ public final class FeatureDb {
 
             try (ResultSet var14 = var13.executeQuery()) {
               if (!var14.next()) {
-                var6.rollback();
+                tx.rollback();
                 return new FeatureDb.ClaimTransfer("NO_ITEM", List.of());
               }
 
@@ -1035,14 +1040,14 @@ public final class FeatureDb {
           }
 
           if (!"STORED".equals(var10)) {
-            var6.rollback();
+            tx.rollback();
             return new FeatureDb.ClaimTransfer("ALREADY_RECEIVE", List.of());
           }
 
           String var47 = var5 == 1 ? "ACCOUNT" : (var5 == 2 ? "PLAYER" : (var5 == 3 ? "EVENT" : ""));
           String var49 = var11 != null && !var11.isBlank() && !"PURCHASE".equals(var11) ? var11 : "ACCOUNT";
           if (!var47.equals(var49)) {
-            var6.rollback();
+            tx.rollback();
             return new FeatureDb.ClaimTransfer("NO_ITEM", List.of());
           }
 
@@ -1107,24 +1112,21 @@ public final class FeatureDb {
               }
 
               if (var52 < 0) {
-                var6.rollback();
+                tx.rollback();
                 return new FeatureDb.ClaimTransfer("INVENTORY_FULL", List.of());
               }
 
               var55 = Math.min(var18, var17);
 
               try (PreparedStatement var59 = var6.prepareStatement(
-                  "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES(?,?,?,?,0,?,?,'LOW',100,?,0,?)"
+                  "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) SELECT ?,?,?,?,0,i.Id,i.row_id,coalesce(nullif(i.Grade,''),'LOW'),coalesce(CAST(i.EquipInfo_MaxDurability AS REAL),100),?,0,? FROM ItemInfo i WHERE i.row_id=? AND i.Id=?"
                 )) {
                 var59.setLong(1, var1);
                 var59.setInt(2, SlotKey.of(var52));
                 var59.setInt(3, var52);
                 var59.setLong(4, this.nextSerial(var6));
-                var59.setString(5, var9);
-                var59.setLong(6, var7);
-                var59.setInt(7, var55);
-                var59.setInt(8, var50);
-                var59.executeUpdate();
+                var59.setInt(5,var55);var59.setInt(6,var50);var59.setLong(7,var7);var59.setString(8,var9);
+                if(var59.executeUpdate()!=1) throw new IllegalStateException("Unresolved cash item definition");
               }
 
               var19.add(new FeatureDb.InventoryChange(inventoryAt(var6, var1, var50, var52), var55));
@@ -1143,10 +1145,10 @@ public final class FeatureDb {
             }
           }
 
-          var6.commit();
+          tx.commit();
           var54 = new FeatureDb.ClaimTransfer("OK", List.copyOf(var19));
         } catch (Exception var44) {
-          var6.rollback();
+          tx.rollback();
           throw var44;
         }
       }
@@ -1270,8 +1272,7 @@ public final class FeatureDb {
 
     try {
       int var49;
-      try (Connection var10 = this.db.open()) {
-        var10.setAutoCommit(false);
+      try (Connection var10 = this.db.open(); org.jfzr.feature.WriteTxn tx = new org.jfzr.feature.WriteTxn(var10)) {
 
         try {
           if (var8 > 1) {
@@ -1294,7 +1295,7 @@ public final class FeatureDb {
                     var16.executeUpdate();
                   }
 
-                  var10.commit();
+                  tx.commit();
                   return -1;
                 }
               }
@@ -1303,7 +1304,7 @@ public final class FeatureDb {
 
           int var46 = this.freeSlot(var10, var1, var9);
           if (var46 < 0) {
-            var10.rollback();
+            tx.rollback();
             return -1;
           }
 
@@ -1323,13 +1324,11 @@ public final class FeatureDb {
             var14.executeUpdate();
           }
 
-          var10.commit();
+          tx.commit();
           var49 = var46;
         } catch (Exception var42) {
-          var10.rollback();
+          tx.rollback();
           throw var42;
-        } finally {
-          var10.setAutoCommit(true);
         }
       }
 
