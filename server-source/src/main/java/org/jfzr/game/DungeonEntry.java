@@ -47,7 +47,9 @@ public final class DungeonEntry {
         } else if (!inRange(var6.enterLevels(), var3.level())) {
           var5 = "outside configured entry level range";
         } else {
-          if (hasUsableEntry(var0, var6.id())) {
+          boolean tower=org.jfzr.combat.ChaosTower.ID.equals(var6.id());
+          boolean available=tower?org.jfzr.combat.ChaosTower.plan(java.nio.file.Path.of(var0.config().effectiveResourceRoot())).floors().containsKey(var2.difficulty()):hasUsableEntry(var0,var6.id());
+          if (available) {
             log.info(
               "[dungeon-entry] authorized char={} hash={} stage={} difficulty={} gate={} restart={}",
               new Object[]{var3.id(), var2.handleHex(), var6.id(), var7, var2.gateName(), var2.restart()}

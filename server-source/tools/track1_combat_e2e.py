@@ -103,7 +103,8 @@ for _,lv in ipairs({1,5,20}) do for _,rank in ipairs({"NORMAL","NAMED","BOSS"}) 
 return table.concat(out,"\n")
 '''
 
-def lua_reference(root):
+def lua_reference(root,script=LUA):
+    if os.environ.get("JFZR_FORCE_PYTHON_ORACLE")=="1":return None
     candidates = [
         os.environ.get("LUA_LIB"),
         ctypes.util.find_library("lua5.4"),
@@ -121,7 +122,7 @@ def lua_reference(root):
             break
         except OSError:
             continue
-    if not lib: raise RuntimeError("A local Lua 5.3/5.4 runtime is required for the independent oracle")
+    if not lib:return None
     l=ctypes.CDLL(lib);P=ctypes.c_void_p;I=ctypes.c_int;S=ctypes.c_char_p
     def fn(name,args,ret):
         f=getattr(l,name);f.argtypes=args;f.restype=ret;return f
@@ -129,7 +130,7 @@ def lua_reference(root):
     if not L:raise MemoryError("Lua state")
     try:
         fn("luaL_openlibs",[P],None)(L)
-        source=("FORM="+json.dumps(str(root/"Common/Script/Formula"),ensure_ascii=False)+"\n"+LUA).encode()
+        source=("FORM="+json.dumps(str(root/"Common/Script/Formula"),ensure_ascii=False)+"\n"+script).encode()
         rc=fn("luaL_loadstring",[P,S],I)(L,source)
         if not rc:rc=fn("lua_pcallk",[P,I,I,I,ctypes.c_ssize_t,P],I)(L,0,1,0,0,None)
         v=fn("lua_tolstring",[P,I,P],S)(L,-1,None)
@@ -168,7 +169,15 @@ def oracle(jar,root,out):
                 wave_specs[(stage,name)].append((int(inf.find("Repeat/Count").get("value")),len(inf.findall("PopGroupInfos/item"))))
     chapter_input=out/"chapter-sectors.txt";chapter_input.write_text("".join(f"{stage}/{sec}\n" for stage,sec,_,_ in chapter))
     result=subprocess.check_output(["java","-Xms256m","-Xmx768m","-cp",str(out)+os.pathsep+cp,"org.jfzr.combat.Track1FormulaOracle",str(root),str(chapter_input),*[v for row in samples for v in row]],text=True).splitlines()
+    from p3_skill_and_tower_e2e import legacy_python
+    python_values=legacy_python(root)
     native=lua_reference(root)
+    c_lua=native is not None
+    if c_lua:
+        assert len(python_values)==len(native)
+        for p,n in zip(python_values,native):
+            assert p.split()[0]==n.split()[0] and abs(float(p.split()[1])-float(n.split()[1]))<=1e-7,(p,n)
+    else:native=python_values
     if len(native)!=135 or len(result)!=135+len(samples)+len(chapter):raise AssertionError("incomplete oracle")
     for (path,kind,who,key),line in zip(samples,result[135:]):
         tag=("StatusIncreaseRate" if kind=="RACE" else "IncreaseStatusRate")
@@ -188,8 +197,10 @@ def oracle(jar,root,out):
         assert observed==geometry[(stage,sec)] and groups==wave_specs[(stage,sec)],(stage,sec,"gate transform or wave repeats/pools differ")
     for i,(a,b) in enumerate(zip(result,native)):
         ta,va=a.split();tb,vb=b.split()
-        assert ta==tb and abs(float(va)-float(vb))<=1e-7*max(1,abs(float(vb))), (i,a,b)
-    return {"original_lua_ordinary_damage_cases":36,"original_lua_defense_cases":54,"original_xml_race_npc_modifiers":len(samples),"original_lua_npc_curve_cases":45,"native_alphanumeric_chapter_sectors":sum(stage in ("Ep01Stage0A","Ep01Stage0B") for stage,_,_,_ in chapter),"native_chapter_geometry_sectors":len(chapter),"native_chapter_gates":sum(x[2] for x in chapter),"native_chapter_wave_groups":sum(x[3] for x in chapter),"same_draw_weapon_scaling":True}
+        assert ta==tb and abs(float(va)-float(vb))<=1e-7, (i,a,b)
+    from p3_skill_and_tower_e2e import matrix
+    extra=matrix(jar,root,out/"matrix")
+    return {**extra,"native_c_lua":c_lua,"original_lua_ordinary_damage_cases":36,"original_lua_defense_cases":54,"original_xml_race_npc_modifiers":len(samples),"original_lua_npc_curve_cases":45,"native_alphanumeric_chapter_sectors":sum(stage in ("Ep01Stage0A","Ep01Stage0B") for stage,_,_,_ in chapter),"native_chapter_geometry_sectors":len(chapter),"native_chapter_gates":sum(x[2] for x in chapter),"native_chapter_wave_groups":sum(x[3] for x in chapter),"same_draw_weapon_scaling":True}
 
 class Journey(Runner):
     def __init__(self,s,i,cls=27,gender=1):
