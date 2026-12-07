@@ -51,15 +51,15 @@ public class Track2LocalChecks {
     static String gear(Database d,long role)throws Exception {
         String item="Eq_KS_001";
         // A synthetic escrow fixture, not claimed to be a dungeon drop. Do not write into a real player's inventory.
-        try(var c=d.open()){
-            c.setAutoCommit(false);
+        try(var c=d.open();var tx=c.createStatement()){
+            tx.execute("BEGIN IMMEDIATE");
             try{
                 var grants=RewardInventory.give(c,role,item,1);long instance=grants.get(0).item().id();
                 try(var q=c.prepareStatement("UPDATE character_inventory SET enhance_level=4,durability=19.75 WHERE id=? AND character_id=?")){q.setLong(1,instance);q.setLong(2,role);require(q.executeUpdate()==1,"Synthetic gear not found");}
                 try(var q=c.prepareStatement("INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) VALUES(?,'STATUS','AttackPower',3.125,'synthetic-local-qa')")){q.setLong(1,instance);q.executeUpdate();}
                 try(var q=c.prepareStatement("INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(?,?,2)")){q.setLong(1,instance);q.setLong(2,role);q.executeUpdate();}
-                c.commit();return Long.toString(instance);
-            }catch(Exception|Error e){c.rollback();throw e;}
+                tx.execute("COMMIT");return Long.toString(instance);
+            }catch(Exception|Error e){try{tx.execute("ROLLBACK");}catch(SQLException x){e.addSuppressed(x);}throw e;}
         }
     }
     static void testMail(Database d,long a,long b)throws Exception {
@@ -286,8 +286,8 @@ def read_local_mail(peer,mid):
     name,typ,date=struct.unpack_from("<HHq",body,len(body)-12)
     assert (name,typ)==(op_hash16("SendDate"),30425) and date>0
 
-PENDING=("equipped_enhancement_native_selector_and_immediate_packet","native_disassembly","native_rebuy",
-         "native_mail_claim_and_remove","two_client_native_chat")
+# The companion p3_crafting_economy_e2e.py now exercises native RebuyItem, GetAttachments and MailRemove.
+PENDING=("equipped_enhancement_native_selector_and_immediate_packet","native_disassembly","two_client_native_chat")
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for k in ("jar","db","resource-root","client-overlay","work-dir"):p.add_argument("--"+k,required=True,type=Path)
