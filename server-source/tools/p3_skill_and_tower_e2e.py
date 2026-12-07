@@ -302,9 +302,19 @@ def gameplay(s):
     from gameplay_e2e import item_hash,op_hash16,build_hit,read_wstr,wstr,parse_spawn_npcs,build_start_stage
     import sqlite3,struct,time
     roles=[];stage='ChaosTower_Rank';skill='F_HundredKick';out={}
+    from xml.etree import ElementTree as ET
+    cfg=ET.parse(s.root/'Common/Database/ChaosTowerInfo_CN.xml').find('ChaosTowerInfo')
+    templates={(item_hash(i.find('key').get('value')),i.find('value').get('value')) for i in cfg.findall('CandidateStageInfos/item')}
+    awards={v.find('key').get('value'):{a.find('key').get('value'):int(a.find('value').get('value')) for a in v.findall('value/item')} for v in cfg.findall('RewardTable/item')}
+    ending={int(t.find('key').get('value')):awards[t.findall('value/item')[-1].find('value/RewardId').get('value')] for t in cfg.findall('FloorInfos/item')}
+    def verified_template(body):
+        sector=read_wstr(body)[0];source=struct.unpack_from('<I',body,len(body)-4)[0]
+        assert (source,sector) in templates,('unknown physical map',source,sector)
+        return sector
     def tcp_enter(r,restart=False,tier=4):
         r.g.send(0xD20F,build_start_stage(stage,difficulty=tier,first_entry=False,restart=restart))
         body,frames=r.g.until(0x8D99,timeout=20);first=read_wstr(body,4)[0]
+        change,_=r.g.until(0x9A08);assert verified_template(change)==first and struct.unpack_from('<I',body)[0]==item_hash(stage)
         role_sector[r.cid]=first
         return load_floor(r,True)
     def load_floor(r,first=False):
@@ -376,41 +386,47 @@ def gameplay(s):
         current=tcp_enter(big,True);assert old_ids.isdisjoint(n[1] for n in current)
         # Restarting one session must not clear another session's live HP/skill window.
         hp,v=hit(small,serial,hp);assert v>0;out['restart_and_parallel_room_isolation']=True
-        counts=[];levels=set();unique=set()
-        for floor in range(1,21):
-            queue=list(current);kills=0;goal=0xBA2A if floor==20 else 0x43D1
-            while True:
-                while queue:
-                    _,who,_,mh,hp0,name=queue.pop(0)
-                    assert who not in unique;unique.add(who)
-                    while hp0>0:hp0,_=hit(big,who,hp0)
-                    kills+=1
+        runs={};card_reply=op_hash16('dfaaf8a1f9b84f14172a64c8eb308760')
+        for trial,tier in enumerate((4,109,1009),1):
+            if trial>1:current=tcp_enter(big,tier=tier)
+            opening=big.rx[0xBA2A]
+            counts=[];unique=set()
+            for floor in range(1,21):
+                deadline=time.monotonic()+30;queue=list(current);kills=0;goal=0xBA2A if floor==20 else 0x43D1
                 while True:
-                    op,b=big.g.read(timeout=18)
+                    while queue:
+                        _,who,_,mh,hp0,name=queue.pop(0)
+                        assert who not in unique;unique.add(who)
+                        while hp0>0:hp0,_=hit(big,who,hp0)
+                        kills+=1
+                    while True:
+                        assert time.monotonic()<deadline,(tier,floor,"no earned completion")
+                        op,b=big.g.read(timeout=max(.2,deadline-time.monotonic()))
+                        if op==goal:break
+                        if op==0x6D54:
+                            sp=parse_spawn_npcs([(op,b)]);queue.extend(sp);break
                     if op==goal:break
-                    if op==0x6D54:
-                        sp=parse_spawn_npcs([(op,b)]);queue.extend(sp);break
-                if op==goal:break
-            counts.append(kills)
-            if floor in (5,10,15,19):big.g.send(0x82C2,b'')
-            if floor<20:
-                big.g.send(0xD753,wstr('Warp01'));body,_=big.g.until(0x9A08);role_sector[big.cid]=read_wstr(body)[0]
-                current=load_floor(big)
-        assert len(counts)==20 and all(counts);out.update(tower_floors_cleared=20,kills_per_floor=counts,final_settlement_opcode='0xBA2A')
-        # Subsequent contact with the dead actor must not open a second settlement.
-        before_count=big.rx[0xBA2A];big.g.send(0xA6B8,build_hit(who,big.serial,1));big.g.drain()
-        assert big.rx[0xBA2A]==before_count==1
-        assert s.query("select count(*) from character_stage_clear where character_id=? and stage_id=?",(big.cid,stage))==[(1,)]
-        card_reply=op_hash16('dfaaf8a1f9b84f14172a64c8eb308760')
-        big.g.send(6941,struct.pack('<I',1));receipt,_=big.g.until(card_reply,timeout=15)
-        big.g.send(6941,struct.pack('<I',1));duplicate,_=big.g.until(card_reply,timeout=15)
-        assert receipt==duplicate and s.query("select count(*) from stage_settlement_receipt where character_id=?",(big.cid,))==[(1,)]
-        assert not s.query("select run_id from character_stage_clear where character_id=? and stage_id=?",(small.cid,stage))
-        out['one_persistent_clear_and_reward_receipt']=True
-        # Existing license DAO, now with one durable HELL clear, unlocks the next configured tier.
-        big.g.send(0x943F);body,_=big.g.until(0x2B67)
-        big.go_town();after=tcp_enter(big,tier=109);assert after and all(n[4]>0 for n in after)
-        out['returned_to_town_and_entered_unlocked_tier']=109
+                counts.append(kills)
+                if floor in (5,10,15,19):big.g.send(0x82C2,b'')
+                if floor<20:
+                    big.g.send(0xD753,wstr('Warp01'));body,_=big.g.until(0x9A08);role_sector[big.cid]=verified_template(body)
+                    current=load_floor(big)
+            assert len(counts)==20 and all(counts) and big.rx[0xBA2A]==opening+1
+            big.g.send(0xA6B8,build_hit(who,big.serial,1));big.g.drain()
+            assert big.rx[0xBA2A]==opening+1
+            assert s.query("select count(*) from character_stage_clear where character_id=? and stage_id=?",(big.cid,stage))==[(trial,)]
+            expected=ending[tier]
+            def inventory(item):return s.query("select coalesce(sum(stack_count),0) from character_inventory where character_id=? and item_id=?",(big.cid,item))[0][0]
+            balances={item:inventory(item) for item in expected}
+            big.g.send(6941,struct.pack('<I',1));receipt,_=big.g.until(card_reply,timeout=15)
+            big.g.send(6941,struct.pack('<I',1));duplicate,_=big.g.until(card_reply,timeout=15)
+            assert receipt==duplicate and s.query("select count(*) from stage_settlement_receipt where character_id=?",(big.cid,))==[(trial,)]
+            for item,q in expected.items():assert inventory(item)-balances[item]==q,(tier,item,q,balances[item],inventory(item))
+            assert not s.query("select run_id from character_stage_clear where character_id=? and stage_id=?",(small.cid,stage))
+            runs[tier]={'floors':len(counts),'kills_per_floor':counts,'configured_terminal_items':expected}
+            big.g.send(0x943F);big.g.until(0x2B67);big.go_town()
+        out.update(tower_floors_per_tier=20,tower_floors_cleared=60,tiers=runs,final_settlement_opcode='0xBA2A',
+                   one_persistent_clear_and_reward_receipt_per_tier=True,server_template_stage_and_sector_verified=True)
         return out
     finally:
         for r in roles:r.close()

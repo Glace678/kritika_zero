@@ -15,14 +15,20 @@ public final class ChaosTower {
     public static final String ID="ChaosTower_Rank";
     public record Source(String stage,String sector){}
     public record Floor(double attack,double hp,double reduction,String reward){}
-    public record Plan(int level,List<Source> pool,Map<Integer,List<Floor>> floors,TowerBuffs buffs){}
+    public record Plan(int level,List<Source> pool,Map<Integer,List<Floor>> floors,TowerBuffs buffs,Map<String,List<TowerSettlement.Reward>> rewards){}
     public record Mob(String id,double x,double z,double dx,double dz){}
     private record Room(Source source,List<Mob> initial,List<List<Mob>> waves,List<SdbSectorReader.Gate> gates,float[] center){}
     private static final Map<Path,Plan> catalog=new ConcurrentHashMap<>();
     private final List<Floor> floors;private final List<Room> itinerary;private final int level;
-    private int index,wave;private boolean delivered,servicePublished;private final TowerBuffs buffs;private final Set<Integer> claimed=new HashSet<>();
+    private int index,wave;private boolean delivered,servicePublished;private final TowerBuffs buffs;private final Map<String,List<TowerSettlement.Reward>> rewards;private final Set<Integer> claimed=new HashSet<>();
     public boolean claim(CombatModifiers m,long now){return buffs.claim(number(),claimed,m,now,java.util.concurrent.ThreadLocalRandom.current());}
-    private ChaosTower(List<Floor> floors,List<Room> route,int level,TowerBuffs buffs){this.buffs=buffs;this.floors=floors;itinerary=List.copyOf(route);this.level=level;}
+    private ChaosTower(List<Floor> floors,List<Room> route,int level,Plan plan){this.buffs=plan.buffs;this.rewards=plan.rewards;this.floors=floors;itinerary=List.copyOf(route);this.level=level;}
+    public void prepareSettlement(GameContext ctx,Session s){if(last())TowerSettlement.prepare(ctx,s,rule().reward(),rewards.get(rule().reward()),level);}
+    public Packet geometry(Session s){
+        float[] pos=center();return NativeScalarCodec.encode(39432,Map.of("SectorId",source().sector(),
+            "TimeStamp",System.currentTimeMillis()&0xffffffffL,"ActorSerial",Integer.toUnsignedLong(s.playerSerial()),
+            "Position",List.of(pos[0],pos[1],pos[2]),"StageHashByParallelMaze",Integer.toUnsignedLong(ItemHash.of(source().stage()))));
+    }
     public int number(){return index+1;}public boolean last(){return index==floors.size()-1;}
     public int level(){return level;}public Floor rule(){return floors.get(index);}public Source source(){return itinerary.get(index).source;}
     public boolean hasWave(){return wave<itinerary.get(index).waves.size();}
@@ -93,7 +99,19 @@ public final class ChaosTower {
                     if(levels.size()!=20)throw new IllegalArgumentException("incomplete tower");
                     routes.put(Integer.valueOf(CombatXml.val(tier,"key")),List.copyOf(levels));
                 }
-                if(pool.isEmpty()||level<1)return new Plan(0,List.of(),Map.of(),null);return new Plan(level,List.copyOf(pool),Map.copyOf(routes),new TowerBuffs(r,cfg));
+                Map<String,List<TowerSettlement.Reward>> rewards=new HashMap<>();
+                for(var definition:CombatXml.children(CombatXml.child(cfg,"RewardTable"),"item")){
+                    var rs=new ArrayList<TowerSettlement.Reward>();
+                    for(var item:CombatXml.children(CombatXml.child(definition,"value"),"item")){
+                        String id=CombatXml.val(item,"key");int count=Integer.parseInt(CombatXml.val(item,"value"));
+                        if(id.isBlank()||count<1)throw new IllegalArgumentException("Invalid tower reward");
+                        rs.add(new TowerSettlement.Reward(id,count));
+                    }
+                    if(!rs.isEmpty())rewards.put(CombatXml.val(definition,"key"),List.copyOf(rs));
+                }
+                if(pool.isEmpty()||level<1||routes.values().stream().flatMap(Collection::stream).anyMatch(f->!rewards.containsKey(f.reward())))
+                    throw new IllegalArgumentException("Incomplete CN tower reward or geometry data");
+                return new Plan(level,List.copyOf(pool),Map.copyOf(routes),new TowerBuffs(r,cfg),Map.copyOf(rewards));
             }catch(Exception e){throw new IllegalStateException("Invalid ChaosTowerInfo_CN.xml",e);}
         });
     }
@@ -134,7 +152,7 @@ public final class ChaosTower {
         var through=all.stream().filter(r->!r.gates.isEmpty()).toList();if(through.isEmpty())throw new IllegalStateException("No usable tower geometry");
         var route=new ArrayList<Room>();var bag=new ArrayList<>(through);
         for(int i=0;i<fs.size()-1;i++){if(bag.isEmpty())bag.addAll(through);route.add(bag.remove(rng.nextInt(bag.size())));}
-        route.add(all.get(rng.nextInt(all.size())));return new ChaosTower(fs,route,p.level,p.buffs);
+        route.add(all.get(rng.nextInt(all.size())));return new ChaosTower(fs,route,p.level,p);
     }
     private static Mob mob(String id,String pos,String facing){
         if(NpcClassifier.kindOf(id)!=NpcClassifier.Kind.HOSTILE)return null;

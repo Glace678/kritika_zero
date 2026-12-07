@@ -1717,9 +1717,7 @@ public final class GameHandler implements StageHandler {
           room.resetSectorClear();room.setCurrentSector(var1,tower.source().sector());room.resetWaveSerials();var1.clearWaveAckCounts();
           var1.combatBossSector(tower.last());var1.monsterDeathOpenedDoor(false);var1.changeSectorLoadEndSent(false);
           float[] pos=tower.center();var1.scenePosition(pos);var1.gate().open("Tower floor transition");
-          this.ctx.sendPacket(var1,org.jfzr.protocol.NativeScalarCodec.encode(39432,java.util.Map.of("SectorId",tower.source().sector(),
-              "TimeStamp",System.currentTimeMillis()&0xffffffffL,"ActorSerial",Integer.toUnsignedLong(var1.playerSerial()),
-              "Position",java.util.List.of(pos[0],pos[1],pos[2]),"StageHashByParallelMaze",0L)));
+          this.ctx.sendPacket(var1,tower.geometry(var1));
           this.ctx.sendPacket(var1,new StageBusinessFrames(this.ctx).clock());
           var1.pendingSectorName(tower.source().sector());var1.pendingSectorTail(new int[]{1,0,1,0,1,-1});
           var1.pendingLoadEndBody(CombatHandler.buildChangeSectorLoadEnd(var1.playerSerial(),pos[0],pos[1],pos[2],0,0,1));return;
@@ -1790,7 +1788,7 @@ public final class GameHandler implements StageHandler {
     if(tower!=null){
       var ch=this.charOf(var1);var1.stageRoom().combat().bindCombat(this.ctx.database(),java.nio.file.Path.of(this.ctx.config().effectiveResourceRoot()),
           var1,tower.level(),ch.level(),this.ctx.stageLicenses().difficulty(var1.dungeonDifficulty()));
-      this.ctx.sendPacket(var1,tower.start(var1,var2));this.ctx.sendPacket(var1,var3.miscs(var1));this.ctx.sendPacket(var1,var3.clock());return;
+      this.ctx.sendPacket(var1,tower.start(var1,var2));this.ctx.sendPacket(var1,tower.geometry(var1));this.ctx.sendPacket(var1,var3.miscs(var1));this.ctx.sendPacket(var1,var3.clock());return;
     }
     StageInfoDao.Segment var4 = this.ctx.stageInfos().frameSegment(var1.currentStage(), "data");
     if (var4 != null) {
@@ -1987,6 +1985,7 @@ public final class GameHandler implements StageHandler {
   }
 
   private void sendStageClearSettlement(Session var1) {
+    var tower=var1.stageRoom().combat().tower();if(tower!=null)tower.prepareSettlement(this.ctx,var1);
     this.questSync.stageEvent(var1, true);
     this.stageSettlement.open(var1);
   }
