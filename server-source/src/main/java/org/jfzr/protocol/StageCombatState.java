@@ -14,6 +14,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import org.jfzr.config.ServerConfig;
+import org.jfzr.combat.DamageFormulaEngine;
+import org.jfzr.combat.FormulaTables;
+import org.jfzr.combat.NpcCombatStatsResolver;
+import org.jfzr.data.Database;
+import java.nio.file.Path;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,8 +33,6 @@ public final class StageCombatState {
   private static final int HIT_REC = 109;
   private static final boolean ENABLED = !"false".equalsIgnoreCase(System.getProperty("jfzr.combat", "true"));
   private static final double MONSTER_MAX_HP = Double.parseDouble(System.getProperty("jfzr.combatMonsterMaxHp", "100"));
-  private static final double DAMAGE = Double.parseDouble(System.getProperty("jfzr.combatDamage", "20"));
-  private static final double PLAYER_HP_PER_HIT = Double.parseDouble(System.getProperty("jfzr.combatPlayerHpPerHit", "30"));
   private static final boolean SHOW_UI = !"false".equalsIgnoreCase(System.getProperty("jfzr.combatShowUi", "true"));
   private static final long CHANGE_HP_INFO_HASH = Long.parseLong(System.getProperty("jfzr.combatChangeHpInfoHash", "-1"));
   private static final boolean HP_AS_INT = "i64".equalsIgnoreCase(System.getProperty("jfzr.combatHpEncoding", "i64"));
@@ -57,6 +60,50 @@ public final class StageCombatState {
   private volatile int WAVE_LAST_PLAYER = 494673;
   private final AtomicInteger WAVE_SERIAL_SEQ = new AtomicInteger(Integer.getInteger("jfzr.waveSerialStart", 505800));
   private final Set<Integer> WAVE_SPAWNED = ConcurrentHashMap.newKeySet();
+
+  private NpcCombatStatsResolver formulas;
+  private DamageFormulaEngine damageEngine;
+  private String boundRun, boundStage;
+  private int roleLevel, boundDifficulty;
+  private final Map<Integer,NpcCombatStatsResolver.Stats> opponents = new java.util.HashMap<>();
+  private final Map<Integer,Integer> baseSerials = new java.util.HashMap<>();
+  private int nextBaseSerial = Integer.getInteger("jfzr.baseNpcSerialStart",900000);
+  /** Repeated delivery in one sector is stable; a previous sector/run never regains its serials. */
+  public synchronized int baseSerial(int popIndex) {
+    if(popIndex<0)throw new IllegalArgumentException("negative PopInfo");
+    return baseSerials.computeIfAbsent(popIndex,ignored->{
+      if(nextBaseSerial<1 || nextBaseSerial>=0x50000000)throw new IllegalStateException("Room serial range exhausted");
+      return nextBaseSerial++;
+    });
+  }
+
+  /** Called from a validated stage-start or a locally generated first-play entry. */
+  public synchronized void bindCombat(Database db, Path resources, Session s, int stageLevel, int level, String difficulty) {
+    roleLevel = Math.max(1,level);
+    if (formulas != null && java.util.Objects.equals(boundRun,s.dungeonRunId())
+        && java.util.Objects.equals(boundStage,s.currentStage()) && boundDifficulty==s.dungeonDifficulty()) return;
+    var data = FormulaTables.load(resources);
+    formulas = new NpcCombatStatsResolver(db,data,stageLevel,difficulty);
+    damageEngine = new DamageFormulaEngine(data);
+    boundRun=s.dungeonRunId();boundStage=s.currentStage();boundDifficulty=s.dungeonDifficulty();
+    opponents.clear();
+  }
+
+  private void bindSpawn(Session s,int serial,String npc,byte[] scene,int hpOffset,int maxHpOffset,int levelOffset) {
+    if (s==null || s.villageEntry() || formulas==null || s.isTrialMentor(serial)
+        || NpcClassifier.kindOf(npc)!=NpcClassifier.Kind.HOSTILE) return;
+    var found=formulas.get(npc);
+    if(found.isEmpty())return; // Untyped scenery is not a damageable target.
+    var stats=found.get();opponents.put(serial,stats);
+    // ServerFrameCatalog explicitly excludes both spawn opcodes. sendRaw calls this on the
+    // newly synthesized spawn body for THIS room, before encryption and delivery.
+    var b=java.nio.ByteBuffer.wrap(scene).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    double remaining=s.combatMonsterHp(serial);
+    long shown=remaining<0 ? stats.maxHp() : (long)Math.clamp(remaining,0d,(double)stats.maxHp());
+    b.putLong(hpOffset,shown);b.putLong(maxHpOffset,stats.maxHp());
+    if(levelOffset>=0)b.putInt(levelOffset,stats.actor().level());
+    MONSTER_MAX_HP_MAP.put(serial,(double)stats.maxHp());
+  }
 
   public StageCombatState() {
   }
@@ -95,13 +142,15 @@ public final class StageCombatState {
                 setBossSerial(var15);
               }
 
-              double[] var8 = npcHp(npcIdOf(var3));
+              bindSpawn(var0,var15,npcIdOf(var3),var3,var13+16,var13+28,var13+44);
+              double[] var8 = null;
               long var17 = readU64(var3, var13 + 28);
               long var18 = readU64(var3, var13 + 16);
               if (var17 > 0L) {
                 var8 = new double[]{(double)var18, (double)var17};
               }
 
+              if (var8 == null && var0 == null) var8=npcHp(npcIdOf(var3)); // isolated, table-less legacy probe
               if (var8 != null) {
                 MONSTER_MAX_HP_MAP.put(var15, var8[1]);
                 log.info(
@@ -142,6 +191,8 @@ public final class StageCombatState {
               registerAlive(var4, var10);
             }
 
+            bindSpawn(var0,var4,var10,var3,28,20,-1);
+            var5 = readU64(var3,20); var7 = readU64(var3,28);
             if (var5 > 0L) {
               MONSTER_MAX_HP_MAP.put(var4, (double)var5);
             }
@@ -305,8 +356,20 @@ public final class StageCombatState {
           int var9 = 8 + var8 * 109;
           int var10 = readU32(var1, var9 + 8);
           int var11 = readU32(var1, var9 + 12);
-          int var12 = readI32(var1, var9 + 44);
-          double var13 = var12 < 0 ? (double)(-var12) : (var12 > 0 ? (double)var12 : DAMAGE);
+          // Projectiles can request a contact, never choose the damage, critical or back-attack bonus.
+          if (var0==null || var0.villageEntry() || damageEngine==null || var10==var11) continue;
+          boolean fromPlayer=var11==var0.playerSerial(), toPlayer=var10==var0.playerSerial();
+          if(fromPlayer==toPlayer)continue;
+          int npcSerial=fromPlayer?var10:var11;
+          var npc=opponents.get(npcSerial);
+          if(npc==null || DESTROYED.containsKey(npcSerial) || var0.combatMonsterHp(npcSerial)==0 || var0.combatPlayerHp()==0)continue;
+          if(!fromPlayer && npc.actor().stats().getOrDefault("AttackPower",0d)<=0)continue;
+          var stats=var0.actorStatusValues();
+          if(!Double.isFinite(stats.getOrDefault("AttackPower",0d)) || stats.getOrDefault("AttackPower",0d)<=0)continue;
+          var player=new DamageFormulaEngine.Actor(roleLevel,true,"PLAYER",stats);
+          var rng=ThreadLocalRandom.current();
+          double var13=damageEngine.roll(fromPlayer?player:npc.actor(),fromPlayer?npc.actor():player,
+              DamageFormulaEngine.Attack.ORDINARY,rng.nextDouble(),rng.nextDouble()).amount();
           double hpBefore=var0.combatPlayerHp();
           double var15 = damageTarget(var0, var10, var11, var13);
           if (!(var15 < 0.0)) {
@@ -333,10 +396,6 @@ public final class StageCombatState {
   public synchronized double monsterMaxHp(int var0) {
     Double var1 = MONSTER_MAX_HP_MAP.get(var0);
     return var1 != null && var1 > 0.0 ? var1 : MONSTER_MAX_HP;
-  }
-
-  private double damageTarget(Session var0, int var1, int var2) {
-    return damageTarget(var0, var1, var2, DAMAGE);
   }
 
   private double damageTarget(Session var0, int var1, int var2, double var3) {
@@ -690,6 +749,9 @@ public final class StageCombatState {
   }
 
   public synchronized boolean onActorDestroyed(Session var0, int var1) {
+    // Live scene acknowledgements may remove visual objects, but cannot credit XP,
+    // award loot, open a gate or settle a boss. Authoritative HP=0 does that once.
+    if (var0 != null && formulas != null) return false;
     if (var0 != null) {
       var0.noteQuestDeath(var1);
     }
@@ -787,6 +849,8 @@ public final class StageCombatState {
     settlementRequested = false;
     MONSTER_SERIALS.clear();
     MONSTER_MAX_HP_MAP.clear();
+    opponents.clear(); baseSerials.clear();
+    WAVE_LAST_BODIES.clear(); WAVE_LAST_F8EC=null; WAVE_SPAWNED.clear();
     sectorCleared = false;
     log.info(
       "[combat] \u5df2\u91cd\u7f6e\u6e05\u56fe/\u602a\u7269 Serial \u72b6\u6001\uff08\u8fdb\u5165\u65b0\u533a\u57df\uff0c\u5b58\u6d3b\u767b\u8bb0\u5df2\u6e05\u7a7a\uff09"

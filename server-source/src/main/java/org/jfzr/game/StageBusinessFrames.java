@@ -39,6 +39,13 @@ public final class StageBusinessFrames {
     this.context = Objects.requireNonNull(var1);
   }
 
+  private void bindCombat(Session s,int stageLevel) {
+    if(s.villageEntry() || s.characterId()<=0)return;
+    var role=context.characters().findById((long)s.characterId());
+    if(role==null)return;
+    s.stageRoom().combat().bindCombat(context.database(),java.nio.file.Path.of(context.config().effectiveResourceRoot()),
+        s,stageLevel,role.level(),context.stageLicenses().difficulty(s.dungeonDifficulty()));
+  }
   public Packet start(Session var1) {
     return this.start(var1, false);
   }
@@ -86,6 +93,13 @@ public final class StageBusinessFrames {
             var11 = var12.level();
           }
 
+          bindCombat(var1,var11);
+          if (var2) {
+            // GameHandler already opened a new run, cleared room HP/deaths and selected the
+            // starting sector. Clear repeats and delayed gate/loot state that used to survive.
+            var1.clearedSectors().clear(); var1.clearWaveAckCounts(); var1.monsterDeathOpenedDoor(false); var1.pendingSectorName(null);
+            var1.pendingLoadEndBody(null); var1.changeSectorLoadEndSent(false);
+          }
           Map var21 = map(
             "StageHash",
             Integer.toUnsignedLong(ItemHash.of(var6)),
@@ -273,7 +287,8 @@ public final class StageBusinessFrames {
     String var2 = this.stage(var1);
     String var3 = this.sector(var1);
     ArrayList var4 = new ArrayList();
-
+    // First-play auto-entry may synthesize the first sector without a start request.
+    bindCombat(var1,this.context.stageInfos().stageLevel(var2));
     try {
       List var19;
       try (Connection var5 = this.context.database().open()) {
@@ -294,7 +309,7 @@ public final class StageBusinessFrames {
             throw new IllegalStateException("Non-contiguous native PopInfo indices: " + var2 + "/" + var3);
           }
 
-          int var12 = Math.addExact(Integer.getInteger("jfzr.baseNpcSerialStart", 900000), var10);
+          int var12 = var1.stageRoom().combat().baseSerial(var10);
           QuestSceneDao.Scenery var14 = var8.scenery((long)var1.characterId(), var2, var3, var10, var1.dungeonDifficulty());
           Packet var13;
           if (var14 != null) {

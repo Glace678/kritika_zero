@@ -1,13 +1,13 @@
 package org.jfzr.protocol;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import org.jfzr.data.dao.QuestRulesDao;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -15,6 +15,8 @@ public final class WarpGateTable {
   private static final Logger log = LoggerFactory.getLogger(WarpGateTable.class);
   private static volatile String RES_ROOT = org.jfzr.config.ServerConfig.load().effectiveResourceRoot();
   private static final Map<String, WarpGateTable.SectorInfo> CACHE = new HashMap<>();
+  private static final java.util.Set<String> PARSED = new java.util.HashSet<>();
+  private static final Pattern CHAPTER = Pattern.compile("^(Ep[0-9]{2})(Stage[0-9][0-9A-Z])$");
   private static final double GATE_RADIUS_FACTOR = Double.parseDouble(System.getProperty("jfzr.warpGateRadiusFactor", "0.0"));
   private static final double GATE_MARGIN = Double.parseDouble(System.getProperty("jfzr.warpGateMargin", "4.0"));
   private static final double DEFAULT_RADIUS = 1.5;
@@ -23,7 +25,7 @@ public final class WarpGateTable {
     String normalized = Path.of(root).toAbsolutePath().normalize().toString();
     if (!normalized.equals(RES_ROOT)) {
       RES_ROOT = normalized;
-      CACHE.clear();
+      CACHE.clear(); PARSED.clear();
     }
   }
 
@@ -96,80 +98,64 @@ public final class WarpGateTable {
     writeU32(var0, var1, Float.floatToRawIntBits(var2));
   }
 
-  private static WarpGateTable.SectorInfo parse(String var0, String var1) {
+  private static SectorInfo parse(String stage, String sector) {
+    var chapter=CHAPTER.matcher(stage);
+    if (!chapter.matches() || PARSED.contains(stage)) return null;
+    Path source=Path.of(RES_ROOT,"Common","Database","Stage",chapter.group(1),chapter.group(2)+".xml");
+    if (!Files.isRegularFile(source)) return null;
     try {
-      Matcher var2 = Pattern.compile("^(Ep\\d+)(Stage\\d+)$").matcher(var0);
-      if (!var2.matches()) {
-        log.warn("[warp] \u65e0\u6cd5\u4ece {} \u63a8\u51fa\u5730\u56fe\u8def\u5f84", var0);
-        return null;
-      } else {
-        Path var3 = Path.of(RES_ROOT, "Common", "Database", "Stage", var2.group(1), var2.group(2) + ".xml");
-        if (!Files.isRegularFile(var3)) {
-          log.warn("[warp] \u5730\u56fe XML \u4e0d\u5b58\u5728: {}", var3);
-          return null;
-        } else {
-          byte[] var4 = Files.readAllBytes(var3);
-          String var5 = var4.length >= 2 && (var4[0] & 255) == 255 && (var4[1] & 255) == 254
-            ? new String(var4, StandardCharsets.UTF_16LE)
-            : new String(var4, StandardCharsets.UTF_8);
-          int var6 = var5.indexOf("<Id type=\"wstring\" value=\"" + var1 + "\"");
-          if (var6 < 0) {
-            log.warn("[warp] XML \u4e2d\u627e\u4e0d\u5230\u6247\u533a {}", var1);
-            return null;
-          } else {
-            int var7 = var5.indexOf("<Id type=\"wstring\" value=\"Sector", var6 + 10);
-            String var8 = var5.substring(var6, var7 > var6 ? var7 : var5.length());
-            double var9 = 0.0;
-            Matcher var11 = Pattern.compile("<SectorCenterPosition[^>]*value=\"\\(([-0-9.]+),([-0-9.]+),([-0-9.]+)\\)\"").matcher(var8);
-            if (var11.find()) {
-              var9 = Double.parseDouble(var11.group(2));
-            }
-
-            WarpGateTable.SectorInfo var12 = new WarpGateTable.SectorInfo(var9);
-            Matcher var13 = Pattern.compile(
-                "<Id type=\"wstring\" value=\"(Warp\\d+)\"\\s*/>[\\s\\S]{0,400}?<Position type=\"float2\" value=\"\\(([-0-9.]+),([-0-9.]+)\\)\""
-              )
-              .matcher(var8);
-
-            while (var13.find()) {
-              var12.gates.put(var13.group(1), new double[]{Double.parseDouble(var13.group(2)), Double.parseDouble(var13.group(3))});
-            }
-
-            Matcher var14 = Pattern.compile(
-                "<Id type=\"wstring\" value=\"(Warp\\d+)\"\\s*/>[\\s\\S]{0,400}?<Direction type=\"float3\" value=\"\\(([-0-9.]+),([-0-9.]+),([-0-9.]+)\\)\""
-              )
-              .matcher(var8);
-
-            while (var14.find()) {
-              var12.dirs.put(var14.group(1), new double[]{Double.parseDouble(var14.group(2)), Double.parseDouble(var14.group(4))});
-            }
-
-            for (String var16 : new ArrayList<>(var12.gates.keySet())) {
-              int var17 = var8.indexOf("value=\"" + var16 + "\"");
-              if (var17 >= 0) {
-                int var18 = var8.indexOf("<Radius type=\"float\" value=\"", var17);
-                if (var18 >= 0 && var18 - var17 <= 800) {
-                  int var19 = var18 + "<Radius type=\"float\" value=\"".length();
-                  int var20 = var8.indexOf(34, var19);
-                  if (var20 > var19) {
-                    try {
-                      var12.radius.put(var16, Double.parseDouble(var8.substring(var19, var20)));
-                    } catch (NumberFormatException var22) {
-                    }
-                  }
-                }
-              }
-            }
-
-            log.info("[warp] \u89e3\u6790 {} / {} \u2192 centerY={} gates={}", new Object[]{var0, var1, var9, var12.gates.keySet()});
-            return var12;
+      // Read each typed sector and gate as a subtree. The old text windows could borrow
+      // the NEXT gate's direction when native vectors contained a space after the comma.
+      var items=QuestRulesDao.document(source).getElementsByTagName("item");
+      Map<String,SectorInfo> found=new HashMap<>();
+      for (int i=0;i<items.getLength();i++) {
+        Element row=(Element)items.item(i);
+        if (!"Apple::Sdb::Sector".equals(row.getAttribute("type"))) continue;
+        Element id=direct(row,"Id"), center=direct(row,"SectorCenterPosition"), gates=direct(row,"WarpGates");
+        if (id==null) continue;
+        SectorInfo info=new SectorInfo(center==null ? 0 : vector(center,3)[1]);
+        for (Node node=gates==null?null:gates.getFirstChild();node!=null;node=node.getNextSibling()) {
+          if (!(node instanceof Element gate) || !"item".equals(gate.getTagName())) continue;
+          Element name=direct(gate,"Id"),position=direct(gate,"Position"),direction=direct(gate,"Direction"),radius=direct(gate,"Radius");
+          if (name==null || position==null) continue;
+          String key=name.getAttribute("value");
+          info.gates.put(key,vector(position,2));
+          if (direction!=null) {
+            double[] d=vector(direction,3);
+            info.dirs.put(key,new double[]{d[0],d[2]});
+          }
+          if (radius!=null) {
+            double r=Double.parseDouble(radius.getAttribute("value").trim());
+            if (!Double.isFinite(r) || r<0) throw new IllegalArgumentException("invalid gate radius");
+            info.radius.put(key,r);
           }
         }
+        found.put(stage+"/"+id.getAttribute("value"),info);
       }
-    } catch (Exception var23) {
-      log.warn("[warp] \u89e3\u6790\u5730\u56fe XML \u5931\u8d25: {}", var23.getMessage());
-      return null;
+      CACHE.putAll(found); PARSED.add(stage);
+      return CACHE.get(stage+"/"+sector);
+    } catch(Exception e) {
+      log.warn("[warp] Cannot read configured stage {}: {}",stage,e.getMessage());return null;
     }
+  }
+
+  private static Element direct(Element parent,String tag) {
+    for (Node n=parent.getFirstChild();n!=null;n=n.getNextSibling())
+      if (n instanceof Element e && tag.equals(e.getTagName())) return e;
+    return null;
+  }
+
+  private static double[] vector(Element e,int dimensions) {
+    String v=e.getAttribute("value").trim();
+    if (!v.startsWith("(") || !v.endsWith(")")) throw new IllegalArgumentException("invalid gate vector");
+    String[] parts=v.substring(1,v.length()-1).split(",",-1);
+    if (parts.length!=dimensions) throw new IllegalArgumentException("invalid gate vector length");
+    double[] result=new double[dimensions];
+    for(int i=0;i<dimensions;i++){
+      result[i]=Double.parseDouble(parts[i].trim());
+      if(!Double.isFinite(result[i]))throw new IllegalArgumentException("nonfinite gate coordinate");
+    }
+    return result;
   }
 
   public static final class SectorInfo {
