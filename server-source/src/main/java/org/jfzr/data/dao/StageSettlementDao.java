@@ -57,6 +57,30 @@ public final class StageSettlementDao {
     }
   }
 
+  public org.jfzr.balance.RunMetrics.Snapshot findPerformance(long var1, String var3) {
+    if (!this.db.solo().enabled() || var3 == null || var3.isBlank()) {
+      return null;
+    }
+    try (
+      Connection var4 = this.db.open();
+      PreparedStatement var5 = var4.prepareStatement("SELECT kills,hits,deaths,score,tier FROM solo_run_performance WHERE character_id=? AND run_id=?");
+    ) {
+      var5.setLong(1, var1);
+      var5.setString(2, var3);
+      try (ResultSet var6 = var5.executeQuery()) {
+        if (!var6.next()) {
+          return null;
+        }
+        String var7 = var6.getString(5);
+        return new org.jfzr.balance.RunMetrics.Snapshot(
+          var6.getLong(1), var6.getLong(2), var6.getLong(3), var6.getLong(4), var7, "SSS".equals(var7) ? "SS" : var7
+        );
+      }
+    } catch (Exception var8) {
+      throw new IllegalStateException("Read persisted run performance failed", var8);
+    }
+  }
+
   public StageSettlementDao.Run prepare(long var1, String var3, String var4, String var5, String var6, int var7) {
     return prepare(var1,var3,var4,var5,var6,var7,null);
   }

@@ -43,9 +43,10 @@ public final class StageSettlementSync {
       }
 
       StageSettlementDao.Run var2 = this.rewards.find((long)var1.characterId(), var1.dungeonRunId());
-      var metrics=this.scoreWeights==null?null:var1.stageRoom().metrics().snapshot(this.scoreWeights,
+      org.jfzr.balance.RunMetrics.Snapshot persisted = this.rewards.findPerformance((long)var1.characterId(), var1.dungeonRunId());
+      var metrics = persisted != null ? persisted : (this.scoreWeights==null?null:var1.stageRoom().metrics().snapshot(this.scoreWeights,
         var1.dungeonRunStartedAtMillis()>0?Math.max(0L,System.currentTimeMillis()-var1.dungeonRunStartedAtMillis()):0L,
-        org.jfzr.balance.SoloLootPolicy.difficulty(this.context.stageLicenses().difficulty(var1.dungeonDifficulty())));
+        org.jfzr.balance.SoloLootPolicy.difficulty(this.context.stageLicenses().difficulty(var1.dungeonDifficulty()))));
       String var3 = var2 == null ? (metrics==null?this.rewards.defaultRank():metrics.nativeRank()) : var2.rank();
 
       StageSettlementDao.Run var4;
@@ -71,6 +72,11 @@ public final class StageSettlementSync {
             )
           );
         return;
+      }
+
+      var committed = this.rewards.findPerformance((long)var1.characterId(), var1.dungeonRunId());
+      if (committed != null) {
+        metrics = committed;
       }
 
       CharacterDao.Character var5 = this.context.characters().findById((long)var1.characterId());

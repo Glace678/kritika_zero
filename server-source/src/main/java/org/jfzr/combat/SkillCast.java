@@ -48,13 +48,42 @@ public final class SkillCast {
     }
     private static boolean reject(String reason){if(Boolean.getBoolean("jfzr.castDiagnostics"))org.slf4j.LoggerFactory.getLogger(SkillCast.class).info("Skill request declined: {}",reason);return false;}
     private static final Map<Path,Map<String,List<Double>>> PROJECTILES=new ConcurrentHashMap<>();
+    private static List<Path> projectileFiles(Path r, Path dir) throws Exception {
+        Path manifest = r.resolve("Common/Database/ProjectileList.xml");
+        if (Files.isRegularFile(manifest)) {
+            Element list = CombatXml.child(CombatXml.load(manifest), "ProjectileList");
+            List<Path> ordered = new ArrayList<>();
+            Set<Path> seen = new LinkedHashSet<>();
+            for (Element item : CombatXml.children(list, "item")) {
+                if (!"resource".equals(item.getAttribute("type"))) continue;
+                String raw = item.getAttribute("value");
+                int bar = raw.indexOf('|');
+                String rel = (bar >= 0 ? raw.substring(0, bar) : raw).trim();
+                if (rel.startsWith("/Database/")) rel = rel.substring("/Database/".length());
+                else if (rel.startsWith("/")) rel = rel.substring(1);
+                if (rel.isEmpty()) continue;
+                Path candidate = r.resolve("Common/Database").resolve(rel).normalize();
+                if (Files.isRegularFile(candidate) && seen.add(candidate)) ordered.add(candidate);
+            }
+            if (!ordered.isEmpty()) return ordered;
+        }
+        try (var files = Files.walk(dir)) {
+            return files.filter(Files::isRegularFile).filter(x -> x.toString().endsWith(".xml")).sorted().toList();
+        }
+    }
     private static List<Double> fromXml(Path root,String skill){
         var table=PROJECTILES.computeIfAbsent(root.toAbsolutePath().normalize(),r->{
             Path dir=r.resolve("Common/Database/Projectile");if(!Files.isDirectory(dir))return Map.of();
             Map<String,List<Double>> all=new HashMap<>();
-            try(var files=Files.walk(dir)){
-                for(Path path:files.filter(Files::isRegularFile).filter(x->x.toString().endsWith(".xml")).sorted().toList()){
-                    Element doc=CombatXml.load(path);var items=doc.getElementsByTagName("item");
+            try{
+                for(Path path:projectileFiles(r,dir)){
+                    Element doc;
+                    try { doc=CombatXml.load(path); }
+                    catch (Exception malformed) {
+                        org.slf4j.LoggerFactory.getLogger(SkillCast.class).debug("Skipping malformed projectile XML {}: {}", path.getFileName(), malformed.getMessage());
+                        continue;
+                    }
+                    var items=doc.getElementsByTagName("item");
                     for(int i=0;i<items.getLength();i++){
                         var p=(Element)items.item(i);if(!p.getAttribute("type").endsWith("::Projectile")||CombatXml.val(p,"Id").isBlank())continue;
                         var ids=CombatXml.child(p,"SkillIds");if(ids==null)continue;

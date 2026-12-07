@@ -25,6 +25,14 @@ import org.xml.sax.InputSource;
 public final class QuestRulesDao {
   private final Database db;
   public static final QuestRulesDao.Value EMPTY = new QuestRulesDao.Value("", "", "", List.of());
+  private static final java.util.concurrent.ConcurrentHashMap<String, QuestRulesDao.Value> PARSED_VALUES = new java.util.concurrent.ConcurrentHashMap<>(2560);
+  private static final ThreadLocal<javax.xml.parsers.DocumentBuilder> BUILDERS = ThreadLocal.withInitial(() -> {
+    try {
+      return factory().newDocumentBuilder();
+    } catch (Exception e) {
+      throw new IllegalStateException("Cannot initialize XML builder", e);
+    }
+  });
 
   public QuestRulesDao(Database var1) {
     this.db = var1;
@@ -53,8 +61,7 @@ public final class QuestRulesDao {
           return null;
         }
 
-        Document var10 = factory().newDocumentBuilder().parse(new InputSource(new StringReader(var3.getString(3))));
-        var5 = new QuestRulesDao.Rule(var1, var3.getString(1), var3.getInt(2), read(var10.getDocumentElement()));
+        var5 = new QuestRulesDao.Rule(var1, var3.getString(1), var3.getInt(2), parse(var3.getString(3)));
       }
     }
 
@@ -105,7 +112,25 @@ public final class QuestRulesDao {
   }
 
   public static QuestRulesDao.Value parse(String var0) throws Exception {
-    return read(factory().newDocumentBuilder().parse(new InputSource(new StringReader(var0))).getDocumentElement());
+    if (PARSED_VALUES.size() > 8192) {
+      PARSED_VALUES.clear();
+    }
+    try {
+      return PARSED_VALUES.computeIfAbsent(var0, xml -> {
+        try {
+          javax.xml.parsers.DocumentBuilder builder = BUILDERS.get();
+          builder.reset();
+          return read(builder.parse(new InputSource(new StringReader(xml))).getDocumentElement());
+        } catch (Exception e) {
+          throw new IllegalStateException(e);
+        }
+      });
+    } catch (IllegalStateException wrapped) {
+      if (wrapped.getCause() instanceof Exception cause) {
+        throw cause;
+      }
+      throw wrapped;
+    }
   }
 
   public static String xml(Element var0) throws Exception {

@@ -412,6 +412,9 @@ def gameplay(s):
                     big.g.send(0xD753,wstr('Warp01'));body,_=big.g.until(0x9A08);role_sector[big.cid]=verified_template(body)
                     current=load_floor(big)
             assert len(counts)==20 and all(counts) and big.rx[0xBA2A]==opening+1
+            wire_score=struct.unpack_from('<I',b,8)[0]
+            db_score=s.query("select score from solo_run_performance where character_id=? order by rowid desc limit 1",(big.cid,))[0][0]
+            assert wire_score==db_score,(tier,"displayed score vs persisted solo_run_performance mismatch",wire_score,db_score)
             big.g.send(0xA6B8,build_hit(who,big.serial,1));big.g.drain()
             assert big.rx[0xBA2A]==opening+1
             assert s.query("select count(*) from character_stage_clear where character_id=? and stage_id=?",(big.cid,stage))==[(trial,)]
@@ -423,7 +426,7 @@ def gameplay(s):
             assert receipt==duplicate and s.query("select count(*) from stage_settlement_receipt where character_id=?",(big.cid,))==[(trial,)]
             for item,q in expected.items():assert inventory(item)-balances[item]==q,(tier,item,q,balances[item],inventory(item))
             assert not s.query("select run_id from character_stage_clear where character_id=? and stage_id=?",(small.cid,stage))
-            runs[tier]={'floors':len(counts),'kills_per_floor':counts,'configured_terminal_items':expected}
+            runs[tier]={'floors':len(counts),'kills_per_floor':counts,'terminal_score':wire_score,'configured_terminal_items':expected}
             big.g.send(0x943F);big.g.until(0x2B67);big.go_town()
         out.update(tower_floors_per_tier=20,tower_floors_cleared=60,tiers=runs,final_settlement_opcode='0xBA2A',
                    one_persistent_clear_and_reward_receipt_per_tier=True,server_template_stage_and_sector_verified=True)

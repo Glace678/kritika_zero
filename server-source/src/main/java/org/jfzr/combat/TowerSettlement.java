@@ -21,8 +21,12 @@ final class TowerSettlement {
             ||!ChaosTower.ID.equals(s.currentStage())||!s.stageRoom().combat().settlementDone())
             throw new IllegalStateException("Tower settlement requires earned floor and configured rewards");
         var db=ctx.database();String difficulty=ctx.stageLicenses().difficulty(s.dungeonDifficulty());
+        long elapsed=s.dungeonRunStartedAtMillis()>0?Math.max(0L,System.currentTimeMillis()-s.dungeonRunStartedAtMillis()):0L;
         RunMetrics.Snapshot metrics=db.solo().enabled()
-            ?s.stageRoom().metrics().snapshot(RunMetrics.Weights.load(Path.of(ctx.config().effectiveResourceRoot()))):null;
+            ?s.stageRoom().metrics().snapshot(
+                RunMetrics.Weights.load(Path.of(ctx.config().effectiveResourceRoot())),
+                elapsed,
+                org.jfzr.balance.SoloLootPolicy.difficulty(difficulty)):null;
         String rank=metrics==null?new StageSettlementDao(db).defaultRank():metrics.nativeRank();
         int owner=s.characterId();String run=s.dungeonRunId();final int cards=4;
         try(Connection c=db.open();Statement tx=c.createStatement()){
