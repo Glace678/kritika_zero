@@ -167,6 +167,7 @@ public final class GameContext implements AutoCloseable {
   }
 
   public static GameContext create(ServerConfig var0) {
+    Locale.preloadAsync(var0.resourceRoot());
     Database var1 = new Database(var0.databasePath(), var0.soloBalance());
     var1.applySchema();
     org.jfzr.balance.SoloQuality.activate(var1);
@@ -174,7 +175,6 @@ public final class GameContext implements AutoCloseable {
     GameplayMigration.apply(var1, var0.resourceRoot());
     FeatureSchema.apply(var1, var0.effectiveResourceRoot());
     GameContext var2 = new GameContext(var0, var1);
-    Locale.load(var0.resourceRoot());
     WhoAreYou.selfCheck();
     WorldStatusPush.selfCheck();
     SboxCryptorGenerator.verify();

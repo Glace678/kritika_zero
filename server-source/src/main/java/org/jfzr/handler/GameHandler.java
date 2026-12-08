@@ -214,6 +214,7 @@ public final class GameHandler implements StageHandler {
   }
 
   private void handlePacket(Session var1, Packet var2) {
+    if (org.jfzr.feature.P4FeatureRouter.handle(this.ctx, var1, var2)) return;
     if(!var1.villageEntry()&&org.jfzr.protocol.LootPositionCodec.supports(var2.opcode()))var1.stageRoom().combat().observeMotion(var1,var2);
     VillageReturnSync.notePosition(var1, var2);
     MonsterLootSync.notePosition(var1, var2);
@@ -414,9 +415,6 @@ public final class GameHandler implements StageHandler {
                       break;
                     case 61406:
                       this.questSync.updateNotice(var1, var2.body());
-                      break;
-                    case 63849:
-                      this.ctx.loginFrames().updateAccountOption(var1, var2);
                       break;
                     case 65175:
                       this.onStageLoadRequest(var1, var2);
@@ -1463,19 +1461,25 @@ public final class GameHandler implements StageHandler {
         String var9 = this.currentName(var1);
         int var6 = 0;
 
-        for (Packet var8 : new StageBusinessFrames(this.ctx).fixedNpcs(var1)) {
-          this.ctx.sendPacket(var1, var8);
-          var6++;
-        }
+        try (var batch = this.ctx.writeBatch(var1)) {
+          for (Packet var8 : new StageBusinessFrames(this.ctx).fixedNpcs(var1)) {
+            this.ctx.sendPacket(var1, var8);
+            var6++;
+          }
 
-        // Dedicated VillageLoadEnd (0x305A / 12378) sender matching schedule #702 (suppressed in TRACK4_OMIT).
-        this.ctx.sendPacket(var1, new Packet(F_VILLAGE_LOAD_END, new byte[0]));
-        log.info("[Game]   \u2605\u5df2\u4e0b\u53d1 0x305A VillageLoadEnd (0B) \u2014\u2014 \u901a\u77e5\u5ba2\u6237\u7aef\u5173\u95ed\u57ce\u9547\u52a0\u8f7d\u9875");
+          // Dedicated VillageLoadEnd (0x305A / 12378) sender matching schedule #702 (suppressed in TRACK4_OMIT).
+          this.ctx.sendPacket(var1, new Packet(F_VILLAGE_LOAD_END, new byte[0]));
+          log.info("[Game]   \u2605\u5df2\u4e0b\u53d1 0x305A VillageLoadEnd (0B) \u2014\u2014 \u901a\u77e5\u5ba2\u6237\u7aef\u5173\u95ed\u57ce\u9547\u52a0\u8f7d\u9875");
 
-        for (int var13 = 653; var13 <= 738; var13++) {
-          int var14 = ServerFrameCatalog.opcodeAt(var13);
-          if (var14 != 27988 && var14 != 24299 && var14 != 3872) {
-            this.sendBusinessReference(var1, var13);
+          ServerFrameCatalog villageCatalog = new ServerFrameCatalog(this.ctx);
+          for (int var13 = 653; var13 <= 738; var13++) {
+            int var14 = ServerFrameCatalog.opcodeAt(var13);
+            if (var14 != 27988 && var14 != 24299 && var14 != 3872) {
+              GameBatch.Frame refFrame = villageCatalog.frame(var1, var13);
+              if (refFrame != null) {
+                this.sendCapturedPacket(var1, new Packet(refFrame.opcode(), refFrame.body()));
+              }
+            }
           }
         }
 
@@ -1971,7 +1975,9 @@ public final class GameHandler implements StageHandler {
   }
 
   private void onProjectileHit(Session var1, Packet var2) {
+    org.jfzr.combat.CombatFeedbackSync.start(this.ctx,var1);
     int var3 = var1.stageRoom().combat().onHitReport(var1, var2.body(), (var2x, var3x) -> this.ctx.sendPacket(var1, new Packet(var2x, var3x)));
+    org.jfzr.combat.CombatFeedbackSync.flush(this.ctx,var1);
     this.questSync.drainDeaths(var1);
     MonsterLootSync.drain(this.ctx, var1);
     MonsterExperienceSync.drain(this.ctx, var1);

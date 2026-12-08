@@ -23,7 +23,12 @@ public final class DamageFormulaEngine {
     private static boolean superior(String r){return r.equals("ELITE")||r.equals("NAMED")||r.equals("CHAMPION");}
     private static double draw(double u){if(!Double.isFinite(u)||u<0||u>1)throw new IllegalArgumentException("RNG draw");return u;}
     private final FormulaTables tables;
-    public DamageFormulaEngine(FormulaTables t){tables=Objects.requireNonNull(t);}
+    private final org.jfzr.balance.SingleplayerBalanceProfile profile;
+    public DamageFormulaEngine(FormulaTables t){this(t,org.jfzr.balance.SingleplayerBalanceProfile.VANILLA);}
+    public DamageFormulaEngine(FormulaTables t,org.jfzr.balance.SingleplayerBalanceProfile p){
+        tables=Objects.requireNonNull(t);
+        profile=Objects.requireNonNull(p);
+    }
     /** The CN VerifyHitRating script calculates this curve, but its random graze/rejection branch
      * is commented out. Preserve the native always-contact policy rather than injecting extra misses. */
     public double hitChance(Actor a,Actor d){
@@ -61,6 +66,7 @@ public final class DamageFormulaEngine {
         double armor=Math.max(0,d.get("Armor",0)),reduction=tables.rating("Armor",armor,a.level);
         boolean doom=a.get("IsDoomDesert",0)!=0||d.get("IsDoomDesert",0)!=0;
         if(doom)reduction=1-tables.armorBasis(a.level)/(armor+tables.armorBasis(a.level));
+        else reduction=profile.armorReduction(a.level,armor,tables.armorBasis(a.level),reduction);
         double lo=Math.clamp(.7+.0002*a.get("HitRating",0)-a.get("DamageFloatingRange",0),.1,.95);
         double base=(1-reduction)*attack.powerRate*(power+a.get("TierAttackPower",0)*a.get("TierAdjustmentRate",1));
         double min=base*lo,amount=min+(base-min)*draw(spreadDraw);
@@ -89,8 +95,9 @@ public final class DamageFormulaEngine {
             -tables.rating("EvadeCriticalRating",(long)d.get("EvadeCriticalRating",0),a.level)+a.get("CriticalBonusRate",0),0d,1d);
         boolean critical=draw(criticalDraw)<=chance;
         // Native GetDamage adds the extra portions, not the product of the full bonuses.
-        double multiplier=1+(critical?Math.clamp(criticalRate,1,25)-1:0)
-            +(attack.backAttack?a.get("BackAtkDmgRate",1.5)-1:0);
+        double effCrit=profile.effectiveCriticalRate(criticalRate);
+        double effBack=profile.effectiveBackAttackRate(a.get("BackAtkDmgRate",1.5));
+        double multiplier=1+(critical?effCrit-1:0)+(attack.backAttack?effBack-1:0);
         double result=Math.max(1,amount*multiplier*(attack.reduce?.1:1))*(attack.guard?.01:1);
         if(!Double.isFinite(result)||result>Long.MAX_VALUE)throw new ArithmeticException("Damage out of range");
         return new Damage((long)Math.floor(result),critical,attack.backAttack);

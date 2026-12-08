@@ -232,131 +232,103 @@ public final class LoginBusinessFrames {
     }
   }
 
-  private Packet accountOption(Session var1) {
-    long var2 = this.accountId(var1);
 
-    try {
-      Packet var7;
-      try (Connection var4 = this.db.open()) {
-        InputCommandMigration.ensureAccount(var4, var2);
-        SessionValuesDao.ensureSecurityOption(var4, var2);
+  private Packet accountOption(Session session) {
+    return this.accountOption(authenticatedAccount(session));
+  }
 
-        try (PreparedStatement var5 = var4.prepareStatement("SELECT json_value,input_command_reset FROM account_protocol_option WHERE account_id=?")) {
-          var5.setLong(1, var2);
-
-          try (ResultSet var6 = var5.executeQuery()) {
-            if (!var6.next()) {
-              throw new IllegalStateException("Missing account options");
-            }
-
-            var7 = new Packet(
-              2151,
-              LoginProtocolCodec.accountOption(
-                var2, var6.getString(1), var6.getInt(2) != 0, 0, RawLzmaCodec.compressor(new RawLzmaCodec.Properties(3, 0, 2, 16384))
-              )
-            );
+  private Packet accountOption(long account) {
+    try (var connection = this.db.open()) {
+      String json;
+      boolean reset;
+      try (var txn = new org.jfzr.feature.WriteTxn(connection)) {
+        InputCommandMigration.ensureAccount(connection, account);
+        SessionValuesDao.ensureSecurityOption(connection, account);
+        try (var statement = connection.prepareStatement(
+            "SELECT json_value,input_command_reset FROM account_protocol_option WHERE account_id=?")) {
+          statement.setLong(1, account);
+          try (var row = statement.executeQuery()) {
+            if (!row.next()) throw new IllegalStateException("Missing account options");
+            json = row.getString(1);
+            reset = row.getBoolean(2);
           }
         }
+        txn.commit();
       }
-
-      return var7;
-    } catch (SQLException var15) {
-      throw new IllegalStateException("Cannot read account options", var15);
+      return new Packet(0x0867, LoginProtocolCodec.accountOption(account, json, reset, 0,
+          RawLzmaCodec.compressor(new RawLzmaCodec.Properties(3, 0, 2, 16384))));
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read account options", failure);
     }
   }
 
-  public void updateAccountOption(Session var1, Packet var2) {
-    if (var2.opcode() != 63849) {
-      throw new IllegalArgumentException("Wrong account option update opcode");
-    } else {
-      long var3 = this.accountId(var1);
-      PacketReader var5 = new PacketReader(var2.body());
-      long var6 = var5.u64();
-      if (var6 != var3) {
-        throw new IllegalArgumentException("Account option owner differs from session");
-      } else {
-        int var8 = var5.u16();
-        if (var8 >= 1 && var8 <= var5.remaining()) {
-          byte[] var9 = var5.bytes(var8);
-          if (var9[var9.length - 1] != 0) {
-            throw new IllegalArgumentException("Missing account option terminator");
-          } else if (var5.remaining() != 0 && var5.remaining() != 3) {
-            throw new IllegalArgumentException("Unexpected account option suffix");
-          } else {
-            String var10 = new String(var9, 0, var9.length - 1, StandardCharsets.US_ASCII);
-            String[] var11 = var10.split("\\|", -1);
-            if (var11.length != 3) {
-              throw new IllegalArgumentException("Invalid account option compression envelope");
-            } else {
-              byte[] var12 = Base64.getDecoder().decode(var11[0]);
-              int var13 = Integer.parseInt(var11[1]);
-              int var14 = Integer.parseInt(var11[2]);
-              if (var13 == var12.length && var14 >= 0 && var14 <= 8388608 && (var14 & 1) == 0) {
-                byte[] var15 = RawLzmaCodec.decompressSized(var12, new RawLzmaCodec.Properties(3, 0, 2, 16384), var14);
-                String var16 = new String(var15, StandardCharsets.UTF_16LE);
+  public Packet requestedAccountOption(Session session, Packet packet) {
+    if (packet.opcode() != 0x80ea) throw new IllegalArgumentException("Wrong account option query");
+    long account = authenticatedAccount(session);
+    byte[] payload = NativeRequestEnvelope.payload(packet, 0, 8);
+    if (payload.length != 0 && (payload.length != 8 || new PacketReader(payload).u64() != account)) {
+      throw new IllegalArgumentException("Account option query owner differs from session");
+    }
+    return this.accountOption(account);
+  }
 
-                try {
-                  try (Connection var17 = this.db.open()) {
-                    validateOptions(var17, var16);
+  public void updateAccountOption(Session session, Packet packet) {
+    if (packet.opcode() != 0xf969) throw new IllegalArgumentException("Wrong account option update");
+    long account = authenticatedAccount(session);
+    var input = new PacketReader(NativeRequestEnvelope.payload(packet, 11, 65526));
+    if (input.u64() != account) throw new IllegalArgumentException("Account option owner differs from session");
+    int length = input.u16();
+    if (length < 2 || length != input.remaining()) throw new IllegalArgumentException("Invalid account option length");
+    byte[] encoded = input.bytes(length);
+    if (encoded[length - 1] != 0) throw new IllegalArgumentException("Missing account option terminator");
 
-                    try (PreparedStatement var18 = var17.prepareStatement(
-                        "INSERT INTO account_protocol_option(account_id,json_value,input_command_reset,source,updated_at) VALUES(?,?,0,'client UpdateAccountOption',CURRENT_TIMESTAMP) ON CONFLICT(account_id) DO UPDATE SET json_value=excluded.json_value,source=excluded.source,updated_at=CURRENT_TIMESTAMP"
-                      )) {
-                      var18.setLong(1, var3);
-                      var18.setString(2, var16);
-                      var18.executeUpdate();
-                    }
-                  }
-                } catch (SQLException var25) {
-                  throw new IllegalStateException("Cannot persist account options", var25);
-                }
-              } else {
-                throw new IllegalArgumentException("Invalid account option sizes");
-              }
-            }
-          }
-        } else {
-          throw new IllegalArgumentException("Invalid account option string length");
-        }
-      }
+    String[] parts = new String(encoded, 0, length - 1, StandardCharsets.US_ASCII).split("\\|", -1);
+    if (parts.length != 3) throw new IllegalArgumentException("Invalid account option compression envelope");
+    byte[] compressed = Base64.getDecoder().decode(parts[0]);
+    int inputBytes = Integer.parseInt(parts[1]);
+    int outputBytes = Integer.parseInt(parts[2]);
+    if (inputBytes != compressed.length || outputBytes < 2 || outputBytes > 8388608 || (outputBytes & 1) != 0) {
+      throw new IllegalArgumentException("Invalid account option sizes");
+    }
+    byte[] json = RawLzmaCodec.decompressSized(compressed,
+        new RawLzmaCodec.Properties(3, 0, 2, 16384), outputBytes);
+    try (var connection = this.db.open()) {
+      String decoded = StandardCharsets.UTF_16LE.newDecoder().decode(java.nio.ByteBuffer.wrap(json)).toString();
+      org.jfzr.data.dao.AccountOptionDao.update(connection, account, decoded);
+    } catch (java.nio.charset.CharacterCodingException failure) {
+      throw new IllegalArgumentException("Malformed UTF-16 account options", failure);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot persist account options", failure);
     }
   }
 
-  public void clearInputCommandReset(Session var1, Packet var2) {
-    if (var2.opcode() == 38875 && (var2.body().length == 0 || var2.body().length == 3)) {
-      long var3 = this.accountId(var1);
-
-      try {
-        try (
-          Connection var5 = this.db.open();
-          PreparedStatement var6 = var5.prepareStatement(
-            "UPDATE account_protocol_option SET input_command_reset=0,updated_at=CURRENT_TIMESTAMP WHERE account_id=?"
-          );
-        ) {
-          var6.setLong(1, var3);
-          var6.executeUpdate();
-        }
-      } catch (SQLException var13) {
-        throw new IllegalStateException("Cannot persist input reset acknowledgement", var13);
-      }
-    } else {
+  public void clearInputCommandReset(Session session, Packet packet) {
+    if (packet.opcode() != 38875 || (packet.bodyLength() != 0 && packet.bodyLength() != 3)) {
       throw new IllegalArgumentException("Invalid input reset acknowledgement");
     }
+    long account = authenticatedAccount(session);
+    try (var connection = this.db.open()) {
+      org.jfzr.data.dao.AccountOptionDao.acknowledgeReset(connection, account);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot persist input reset acknowledgement", failure);
+    }
   }
 
-  private static void validateOptions(Connection var0, String var1) throws SQLException {
-    try (PreparedStatement var2 = var0.prepareStatement(
-        "SELECT json_valid(?),CASE WHEN json_valid(?) THEN json_type(?,'$.IC.Commands')='array' AND json_type(?,'$.OP')='array' AND json_extract(?,'$.Ver')=1 ELSE 0 END"
-      )) {
-      for (int var3 = 1; var3 <= 5; var3++) {
-        var2.setString(var3, var1);
+  private long authenticatedAccount(Session session) {
+    if (session.account() == null || session.account().isBlank()) {
+      throw new IllegalArgumentException("Authenticated account required");
+    }
+    // The gateway's Session.accountId is a protocol hash, not the database key.
+    // Resolve the key from the bound login, never from request bytes.
+    try (var connection = this.db.open();
+         var query = connection.prepareStatement("SELECT id FROM account WHERE login=? AND banned=0")) {
+      query.setString(1, session.account());
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) throw new IllegalArgumentException("Authenticated account no longer exists");
+        return rows.getLong(1);
       }
-
-      try (ResultSet var10 = var2.executeQuery()) {
-        if (!var10.next() || var10.getInt(1) != 1 || var10.getInt(2) != 1) {
-          throw new IllegalArgumentException("Account options differ from native JSON schema");
-        }
-      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read authenticated account", failure);
     }
   }
 

@@ -72,8 +72,14 @@ public final class GatewayHandler implements StageHandler {
         this.onRequestSwitchChannel(var1, var2);
         break;
       case 10444:
-      case 33002:
         this.onKnownNoReply(var1, var2);
+        break;
+      case 33002:
+        try {
+          this.ctx.sendPacket(var1, this.loginFrames.requestedAccountOption(var1, var2));
+        } catch (IllegalArgumentException rejected) {
+          log.debug("[Gateway] Invalid account option query len={}", var2.bodyLength());
+        }
         break;
       case 28971:
         this.handleLogOn(var1, var2);
@@ -96,7 +102,11 @@ public final class GatewayHandler implements StageHandler {
         this.onRequestChannelList(var1, var2);
         break;
       case 63849:
-        this.loginFrames.updateAccountOption(var1, var2);
+        try {
+          this.loginFrames.updateAccountOption(var1, var2);
+        } catch (IllegalArgumentException rejected) {
+          log.debug("[Gateway] Invalid account option update len={}", var2.bodyLength());
+        }
         break;
       default:
         this.ctx.recordUnhandledOpcode(var2.opcode());

@@ -52,6 +52,92 @@ public final class MailService {
             return new Claim(gold,List.copyOf(grants));
         });
     }
+    /**
+     * Queue an authoritative local-system delivery. All retries of the same source key return
+     * the original id, including after the recipient deleted the claimed mail from the UI.
+     */
+    public long deliver(long owner, String sourceKey, String title, String content,
+                        int gold, String item, int count) throws Exception {
+        require(owner, 1);
+        if (!db.solo().enabled() || sourceKey == null || !sourceKey.matches("[A-Za-z0-9_.:-]{1,100}")
+            || title == null || title.isBlank() || title.length() > 120 || title.indexOf(0) >= 0
+            || content == null || content.length() > 2048 || content.indexOf(0) >= 0
+            || gold < 0 || count < 0 || count > 10000
+            || count > 0 && (item == null || !item.matches("[A-Za-z0-9_.:-]{1,160}"))
+            || count == 0 && item != null && !item.isEmpty()) {
+            throw new IllegalArgumentException("Invalid system mail grant");
+        }
+        return EconomyTransaction.write(db, connection -> {
+            Long received = receipt(connection, owner, sourceKey);
+            if (received != null) {
+                var original = getAny(connection, owner, received);
+                String itemId = Objects.requireNonNullElse(item, "");
+                if (!original.title().equals(title) || !original.content().equals(content)
+                    || original.gold() != gold || !original.item().equals(itemId) || original.count() != count) {
+                    throw new IllegalArgumentException("Mail source key collision");
+                }
+                return received;
+            }
+            if (count > 0) requireKnownItem(connection, item);
+            long id = insertSystemMail(connection, owner, title, content,
+                gold, Objects.requireNonNullElse(item, ""), count);
+            EconomyTransaction.change(connection,
+                "INSERT INTO p4_mail_delivery(owner,source_key,mail_id) VALUES(?,?,?)", owner, sourceKey, id);
+            return id;
+        });
+    }
+    private static Long receipt(Connection connection, long owner, String key) throws SQLException {
+        try (var query = connection.prepareStatement(
+            "SELECT mail_id FROM p4_mail_delivery WHERE owner=? AND source_key=?")) {
+            query.setLong(1, owner);
+            query.setString(2, key);
+            try (var result = query.executeQuery()) { return result.next() ? result.getLong(1) : null; }
+        }
+    }
+    private static Message getAny(Connection connection, long owner, long id) throws SQLException {
+        try (var query = connection.prepareStatement("""
+            SELECT id,title,message,sent_at,gold,item,quantity,is_read,claimed FROM track2_mail
+            WHERE owner=? AND id=?
+            """)) {
+            query.setLong(1, owner);
+            query.setLong(2, id);
+            try (var result = query.executeQuery()) {
+                if (!result.next()) throw new SQLException("Mail receipt has no matching delivery");
+                return message(result);
+            }
+        }
+    }
+    private static void requireKnownItem(Connection connection, String item) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT 1 FROM ItemInfo WHERE Id=? LIMIT 1")) {
+            query.setString(1, item);
+            try (var result = query.executeQuery()) {
+                if (!result.next()) throw new IllegalArgumentException("Unknown system attachment");
+            }
+        }
+    }
+    private static long insertSystemMail(Connection connection, long owner, String title, String content,
+                                         int gold, String item, int count) throws SQLException {
+        // Negative milestone numbers are reserved for system deliveries; original milestones are positive.
+        try (var statement = connection.prepareStatement("""
+            INSERT INTO track2_mail(owner,milestone,title,message,sent_at,gold,item,quantity)
+            SELECT id,(SELECT min(0,coalesce(min(milestone),0))-1 FROM track2_mail WHERE owner=?),
+                ?,?,unixepoch(),?,?,? FROM game_character WHERE id=? AND delete_at IS NULL
+            RETURNING id
+            """)) {
+            statement.setLong(1, owner);
+            statement.setString(2, title);
+            statement.setString(3, content);
+            statement.setInt(4, gold);
+            statement.setString(5, item);
+            statement.setInt(6, count);
+            statement.setLong(7, owner);
+            try (var result = statement.executeQuery()) {
+                if (!result.next()) throw new IllegalArgumentException("System mail recipient is not active");
+                return result.getLong(1);
+            }
+        }
+    }
+
     public void remove(long owner,long id)throws Exception{
         require(owner,id);EconomyTransaction.write(db,c->{
             if(EconomyTransaction.change(c,"UPDATE track2_mail SET deleted=1 WHERE owner=? AND id=? AND is_read=1 AND deleted=0 AND (claimed=1 OR (gold=0 AND quantity=0))",owner,id)!=1)

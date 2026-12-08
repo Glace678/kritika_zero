@@ -85,6 +85,7 @@ public final class StageSettlementSync {
       if (this.context.stageLicenses().recordClear((long)var1.characterId(), var1.dungeonRunId(), var1.currentStage(), var4.difficulty())) {
         StageLicenseSync.publish(this.context, var1);
       }
+      org.jfzr.feature.DailyMissionSync.stageCleared(this.context, var1, var1.currentStage(), var1.dungeonRunId());
 
       float var9 = var1.dungeonRunStartedAtMillis() > 0L
         ? Math.max(0.0F, (float)(System.currentTimeMillis() - var1.dungeonRunStartedAtMillis()) / 1000.0F)

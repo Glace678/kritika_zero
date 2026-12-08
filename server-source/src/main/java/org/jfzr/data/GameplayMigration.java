@@ -65,27 +65,32 @@ public final class GameplayMigration {
           alter(var4, "ALTER TABLE character_quest ADD COLUMN quest_type TEXT");
           alter(var4, "ALTER TABLE character_quest_history ADD COLUMN quest_type TEXT");
 
+          boolean needQuestCat = true;
           try (Statement var32 = var4.createStatement()) {
             var32.execute("CREATE TABLE IF NOT EXISTS quest_category_zh(category TEXT PRIMARY KEY, zh TEXT NOT NULL)");
-            var32.execute("DELETE FROM quest_category_zh");
+            try (var rs = var32.executeQuery("SELECT COUNT(*) FROM quest_category_zh")) {
+              if (rs.next() && rs.getLong(1) > 0) needQuestCat = false;
+            }
           }
 
-          // Resolve the locale fallback once per distinct category, not once per quest row.
-          try (PreparedStatement var33 = var4.prepareStatement(
-              "WITH categories(Category) AS MATERIALIZED (SELECT DISTINCT Category FROM Quest WHERE Category IS NOT NULL AND Category<>?4) INSERT OR REPLACE INTO quest_category_zh(category, zh) SELECT d.Category, COALESCE((SELECT l.zh FROM locale_text l WHERE l.key=?1||d.Category LIMIT 1),(SELECT l.zh FROM locale_text l WHERE l.key LIKE ?2||SUBSTR(d.Category,1,6)||?3 LIMIT 1),d.Category) FROM categories d"
-            )) {
-            var33.setString(1, "UiAs.Enum.QuestCategory.QuestCategory.");
-            var33.setString(2, "UiAs.Enum.QuestCategory.QuestCategory.");
-            var33.setString(3, "%");
-            var33.setString(4, "");
-            var33.executeUpdate();
+          if (needQuestCat) {
+            // Resolve the locale fallback once per distinct category, not once per quest row.
+            try (PreparedStatement var33 = var4.prepareStatement(
+                "WITH categories(Category) AS MATERIALIZED (SELECT DISTINCT Category FROM Quest WHERE Category IS NOT NULL AND Category<>?4) INSERT OR REPLACE INTO quest_category_zh(category, zh) SELECT d.Category, COALESCE((SELECT l.zh FROM locale_text l WHERE l.key=?1||d.Category LIMIT 1),(SELECT l.zh FROM locale_text l WHERE l.key LIKE ?2||SUBSTR(d.Category,1,6)||?3 LIMIT 1),d.Category) FROM categories d"
+              )) {
+              var33.setString(1, "UiAs.Enum.QuestCategory.QuestCategory.");
+              var33.setString(2, "UiAs.Enum.QuestCategory.QuestCategory.");
+              var33.setString(3, "%");
+              var33.setString(4, "");
+              var33.executeUpdate();
+            }
           }
 
           String var34 = "(SELECT z.zh FROM Quest d LEFT JOIN quest_category_zh z ON z.category=d.Category WHERE d.Id=%s ORDER BY CASE WHEN d.src_file='Quest/Quest_CN.xml' THEN 0 WHEN d.src_file='Quest/Quest.xml' THEN 1 ELSE 2 END, d.row_id LIMIT 1)";
 
           try (Statement var36 = var4.createStatement()) {
-            var36.execute("UPDATE character_quest SET quest_type = " + String.format(var34, "character_quest.quest_id"));
-            var36.execute("UPDATE character_quest_history SET quest_type = " + String.format(var34, "character_quest_history.quest_id"));
+            var36.execute("UPDATE character_quest SET quest_type = " + String.format(var34, "character_quest.quest_id") + " WHERE quest_type IS NULL");
+            var36.execute("UPDATE character_quest_history SET quest_type = " + String.format(var34, "character_quest_history.quest_id") + " WHERE quest_type IS NULL");
           }
 
           registerSector01ReturnSegments(var4);

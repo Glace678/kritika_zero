@@ -234,6 +234,10 @@ public final class RoleBusinessFrames {
           );
           Map var24 = configured(var9, var2.id(), "Etc", RoleProtocolDefaults.etc());
           var24.put("CustomizingData", var34);
+          if (this.ctx.database().solo().enabled()) {
+            var24.put("VisibleAvatar", org.jfzr.feature.WearPreferences.avatar(this.ctx.database(), var2.id()));
+            var35.put("HiddenEquipments", org.jfzr.feature.WearPreferences.hidden(this.ctx.database(), var2.id()));
+          }
           TreeSet var25 = new TreeSet<>(this.ctx.tutorials().state(var2.id()).markers());
           var25.addAll(this.ctx.features().db().suppressedTutorialNotices());
           var24.put("Tutorials", var25.stream().map(var0 -> m("Value", var0)).toList());
@@ -300,7 +304,7 @@ public final class RoleBusinessFrames {
               withIdentity(
                 var1,
                 switch (var2) {
-                  case 8002 -> m("SelectedTitles", RoleProtocolDefaults.emptySelectedTitles());
+                  case 8002 -> m("SelectedTitles", this.selectedTitleValues(var1));
                   case 16947 -> m(
                   "DailyTodoAchievement", m("DayPoint", 0L, "WeekPoint", 0L, "WeekReward", 0L, "UserResetCount", 0L, "IsWeeklyRewardReceived", 0L)
                 );
@@ -405,7 +409,7 @@ public final class RoleBusinessFrames {
       "GameOverClockSps",
       var1.dynamicInfo.get("GameOverClockSps"),
       "SelectedTitleIds",
-      RoleProtocolDefaults.emptySelectedTitleIds(),
+      this.selectedTitleIds(var1),
       "PetSerials",
       List.of(),
       "VehicleHash",
@@ -488,7 +492,7 @@ public final class RoleBusinessFrames {
       "CustomizingData",
       var1.customizing,
       "SelectedTitleIds",
-      RoleProtocolDefaults.emptySelectedTitleIds(),
+      this.selectedTitleIds(var1),
       "IsOvercome",
       0L,
       "TransformNpcHash",
@@ -511,7 +515,7 @@ public final class RoleBusinessFrames {
       "DisableWeaponInVillage",
       0L,
       "HiddenEquipments",
-      List.of(),
+      var1.dynamicInfo.get("HiddenEquipments"),
       "SubAvatarSlots",
       List.of(),
       "NameDecoboard",
@@ -547,7 +551,7 @@ public final class RoleBusinessFrames {
         "SubAvatarSlots",
         List.of(),
         "VisibleAvatars",
-        List.of(),
+        var1.etc.get("VisibleAvatar"),
         "Inventories",
         RoleLifecycleValues.emptyInventories(this.ctx.database()),
         "PlayerBankItemLockInfos",
@@ -579,7 +583,7 @@ public final class RoleBusinessFrames {
         "ActiveTitles",
         List.of(),
         "SelectedTitles",
-        RoleProtocolDefaults.emptySelectedTitles(),
+        this.selectedTitleValues(var1),
         "Tutorials",
         var1.etc.get("Tutorials"),
         "CustomizingData",
@@ -1276,6 +1280,27 @@ public final class RoleBusinessFrames {
         throw new IllegalArgumentException("Missing authoritative scene identity");
       }
     }
+  }
+
+
+  private List<Map<String, Object>> selectedTitleIds(Snapshot role) {
+    var data = new ArrayList<>(RoleProtocolDefaults.emptySelectedTitleIds());
+    for (var title : org.jfzr.feature.TitleSelection.selected(this.ctx.database(), role.character.id())) {
+      data.set(title.slot(), m("Value", title.id()));
+    }
+    return data;
+  }
+
+  private List<Map<String, Object>> selectedTitleValues(Snapshot role) {
+    var data = new ArrayList<>(RoleProtocolDefaults.emptySelectedTitles());
+    for (var title : org.jfzr.feature.TitleSelection.selected(this.ctx.database(), role.character.id())) {
+      var status = new java.util.TreeMap<>(title.status()).entrySet().stream()
+          .map(e -> m("Key", e.getKey(), "Value", e.getValue())).toList();
+      data.set(title.slot(), m("Value", m("TitleId", title.id(), "OidTitle", title.oid(), "Status", status,
+          "EventOptions", List.of(), "PeriodOption", m("Status", List.of(), "EventOptions", List.of(), "ExpirationTime", 0L),
+          "ExpirationTime", 271389657600000000L)));
+    }
+    return data;
   }
 
   public static record Snapshot(

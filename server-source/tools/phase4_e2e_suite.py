@@ -233,6 +233,18 @@ def compile_regressions(jar, work):
         raise RuntimeError('JDK 21+ is required')
     source = SER / 'server-source/src/test/java/org/jfzr/net'
     javac = Path(java).with_name('javac.exe' if os.name == 'nt' else 'javac')
+    if not javac.is_file():
+        env_jh = os.environ.get('JAVA_HOME')
+        if env_jh:
+            cand = Path(env_jh) / 'bin' / ('javac.exe' if os.name == 'nt' else 'javac')
+            if cand.is_file():
+                javac = cand
+    if not javac.is_file():
+        found = shutil.which('javac')
+        if found:
+            javac = Path(found)
+    if not javac.is_file():
+        raise RuntimeError('JDK 21+ javac is required')
     libraries = sorted((SER / 'app/lib').glob('*.jar'))
     classpath = os.pathsep.join(map(str, (jar, *libraries)))
     tests = ['Phase4TransportRegression', 'Phase4PersistenceRegression']
@@ -372,7 +384,7 @@ def main():
               'timings': {}, 'unit_results': []}
     runtime = subprocess.run([find_java(), '-version'], timeout=10, check=True, capture_output=True, text=True)
     report['jvm_version'] = next(line for line in runtime.stderr.splitlines() if 'version' in line)
-    with tempfile.TemporaryDirectory(prefix='phase4-local-', dir=root) as folder:
+    with tempfile.TemporaryDirectory(prefix='phase4-local-', dir=root, ignore_cleanup_errors=True) as folder:
         work = Path(folder)
         report['unit_results'] = compile_regressions(args.jar, work)
         if args.mode != 'unit':
@@ -391,7 +403,13 @@ def main():
                         report['runs'].setdefault(name, []).append(run)
                         # Clean only this run's disposable DB and preserve aggregate evidence.
                         for suffix in ('', '-wal', '-shm'):
-                            (work / f'{lap}-{name}' / ('test-only.db' + suffix)).unlink(missing_ok=True)
+                            target = work / f'{lap}-{name}' / ('test-only.db' + suffix)
+                            for _ in range(5):
+                                try:
+                                    target.unlink(missing_ok=True)
+                                    break
+                                except PermissionError:
+                                    time.sleep(0.15)
             report['timings'] = {name: {k: sample_summary(v) for k, v in values.items()}
                                  for name, values in totals.items() if values}
             if args.mode == 'full':

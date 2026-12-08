@@ -401,13 +401,37 @@ public final class StageBusinessFrames {
       }
 
       try (PreparedStatement var25 = var5.prepareStatement(
-          "SELECT f.Id,f.Position,f.Direction,f.Scale,q.Visible,q.QuestId,q.QuestType,q.MinimumDifficulty FROM FixedNpcByQuest q JOIN FixedNpc f ON f._parent_table='FixedNpcByQuest' AND CAST(f._parent_row_id AS INTEGER)=q.row_id WHERE q._parent_table='Sector' AND CAST(q._parent_row_id AS INTEGER)=? ORDER BY CAST(q._ordinal AS INTEGER),f.row_id"
+          "SELECT f.Id,f.Position,f.Direction,f.Scale,q.Visible,q.QuestId,q.QuestType,q.MinimumDifficulty FROM FixedNpcByQuest q JOIN FixedNpc f ON f._parent_table='FixedNpcByQuest' AND CAST(f._parent_row_id AS INTEGER)=q.row_id WHERE q._parent_table='Sector' AND CAST(f._parent_row_id AS INTEGER)=q.row_id AND CAST(q._parent_row_id AS INTEGER)=? ORDER BY CAST(q._ordinal AS INTEGER),f.row_id"
         )) {
         var25.setLong(1, var6);
+        Map<String, String> cachedQuestStates = null;
+        java.util.Set<String> cachedHistory = null;
+        Map<String, Integer> cachedDiffWires = null;
 
         try (ResultSet var27 = var25.executeQuery()) {
           while (var27.next()) {
-            if (this.fixedQuestApplies(var5, var1, var27.getString("QuestId"), var27.getString("QuestType"), var27.getString("MinimumDifficulty"))) {
+            if (cachedQuestStates == null) {
+              cachedQuestStates = new java.util.HashMap<>();
+              cachedHistory = new java.util.HashSet<>();
+              cachedDiffWires = new java.util.HashMap<>();
+              try (PreparedStatement qs = var5.prepareStatement("SELECT quest_id, state FROM character_quest WHERE character_id=?")) {
+                qs.setLong(1, (long)var1.characterId());
+                try (ResultSet qrs = qs.executeQuery()) {
+                  while (qrs.next()) cachedQuestStates.put(qrs.getString(1), qrs.getString(2));
+                }
+              }
+              try (PreparedStatement hs = var5.prepareStatement("SELECT quest_id FROM character_quest_history WHERE character_id=?")) {
+                hs.setLong(1, (long)var1.characterId());
+                try (ResultSet hrs = hs.executeQuery()) {
+                  while (hrs.next()) cachedHistory.add(hrs.getString(1));
+                }
+              }
+              try (PreparedStatement ds = var5.prepareStatement("SELECT name, wire_value FROM stage_difficulty_enum");
+                   ResultSet drs = ds.executeQuery()) {
+                while (drs.next()) cachedDiffWires.put(drs.getString(1), drs.getInt(2));
+              }
+            }
+            if (this.fixedQuestAppliesCached(cachedDiffWires, cachedQuestStates, cachedHistory, var1, var27.getString("QuestId"), var27.getString("QuestType"), var27.getString("MinimumDifficulty"))) {
               StageBusinessFrames.Fixed var30 = fixed(var27);
               String var11 = var27.getString("Visible");
               if (var11 != null && !var11.isBlank() && !Boolean.parseBoolean(var11)) {
@@ -470,6 +494,20 @@ public final class StageBusinessFrames {
     }
 
     return List.copyOf(var23);
+  }
+
+  private boolean fixedQuestAppliesCached(Map<String, Integer> diffWires, Map<String, String> states, java.util.Set<String> history, Session var2, String var3, String var4, String var5) {
+    if (var5 != null && !var5.isBlank() && !var5.equals("NONE")) {
+      Integer wire = diffWires.get(var5);
+      if (wire == null) throw new IllegalStateException("Unknown fixed-NPC difficulty");
+      if (var2.dungeonDifficulty() < wire) return false;
+    }
+    String var14 = states.getOrDefault(var3, "");
+    return switch (var4) {
+      case "QUEST_ACCEPT" -> "ACCEPTED".equals(var14) || "COMPLETABLE".equals(var14);
+      case "QUEST_COMPLETE" -> history.contains(var3);
+      default -> throw new IllegalStateException("Unproven fixed-NPC quest visibility rule: " + var4);
+    };
   }
 
   private boolean fixedQuestApplies(Connection var1, Session var2, String var3, String var4, String var5) throws SQLException {

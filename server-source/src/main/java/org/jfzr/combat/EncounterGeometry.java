@@ -38,9 +38,6 @@ public final class EncounterGeometry {
     }
     public boolean behind(int serial,long now){return accepted!=0&&now-accepted<2_000_000_000L&&behind(player,enemies.get(serial));}
     public static boolean behind(Pose a,Pose d){
-        if(a==null||d==null||!a.valid()||!d.valid())return false;
-        double x=a.x-d.x,z=a.z-d.z,len=Math.hypot(x,z);
-        return len>.01&&len<600&&(x*d.dx+z*d.dz)/(len*Math.hypot(d.dx,d.dz))<-.5
-            &&(x*a.dx+z*a.dz)<0;
+        return HitFeedbackValidator.behind(a,d,Math.nextDown(600d),-.5);
     }
 }

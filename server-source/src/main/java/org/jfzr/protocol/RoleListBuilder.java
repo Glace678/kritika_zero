@@ -1263,9 +1263,7 @@ public final class RoleListBuilder {
           entries.set(x.slot(),java.util.Map.of("Item",definition));
         }
       }else{
-        var map=new java.util.TreeMap<Integer,java.util.List<java.util.Map<String,Object>>>();
-        for(var x:w.items)if(x.tab()!=3)map.computeIfAbsent(x.tab(),k->new java.util.ArrayList<>()).add(java.util.Map.of("Key",x.slot(),"Value",x.visible()?1:0));
-        vals.put("VisibleAvatar",map.entrySet().stream().map(e->java.util.Map.of("Key",e.getKey(),"Value",e.getValue())).toList());
+        vals.put("VisibleAvatar", org.jfzr.feature.WearPreferences.avatar(ctx.database(), w.character));
       }
       return RolePartialNativeCodec.encode(op,vals);
     }

@@ -231,7 +231,7 @@ public final class QuestRuntimeDao {
       return this.registerAvailable(owner, ids);
     }
     if (!everywhere && ids.isEmpty()) return 0;
-    try (var c = this.db.open(); var tx = new org.jfzr.feature.WriteTxn(c)) {
+    try (var c = this.db.open()) {
       Role role = role(c, owner);
       BitSet eligible = this.availability.forRole(role);
       var state = new AvailabilityState(c, owner);
@@ -249,9 +249,18 @@ public final class QuestRuntimeDao {
           }
         }
       }
-      int inserted = insertAvailable(c, owner, pending);
-      tx.commit();
-      return inserted;
+      if (pending.isEmpty()) return 0;
+      try (var tx = new org.jfzr.feature.WriteTxn(c)) {
+        // Re-check live state inside IMMEDIATE transaction so concurrent mutations remain linearizable.
+        var liveState = new AvailabilityState(c, owner);
+        var confirmed = new ArrayList<AcceptRule>(pending.size());
+        for (AcceptRule rule : pending) {
+          collectCandidate(confirmed, liveState, rule);
+        }
+        int inserted = confirmed.isEmpty() ? 0 : insertAvailable(c, owner, confirmed);
+        tx.commit();
+        return inserted;
+      }
     } catch (Exception failure) {
       throw new IllegalStateException("Refresh indexed quest eligibility failed", failure);
     }
@@ -346,16 +355,19 @@ public final class QuestRuntimeDao {
       long start = System.nanoTime();
       var rules = new ArrayList<AcceptRule>();
       var listed = new BitSet();
-      try (var c = db.open(); var statement = c.createStatement(); var rows = statement.executeQuery("""
-          SELECT quest_id,category,level,definition_xml,
-            EXISTS(SELECT 1 FROM Quest q WHERE q.Id=d.quest_id)
-          FROM quest_rule_definition d ORDER BY quest_id
-          """)) {
-        while (rows.next()) {
-          var rule = new QuestRulesDao.Rule(rows.getString(1), rows.getString(2),
-              rows.getInt(3), QuestRulesDao.parse(rows.getString(4)));
-          if (rows.getBoolean(5)) listed.set(rules.size());
-          rules.add(AcceptRule.from(rule));
+      try (var c = db.open(); var statement = c.createStatement()) {
+        var listedIds = new HashSet<String>(4096);
+        try (var qRows = statement.executeQuery("SELECT DISTINCT Id FROM Quest")) {
+          while (qRows.next()) listedIds.add(qRows.getString(1));
+        }
+        try (var rows = statement.executeQuery("SELECT quest_id,category,level,definition_xml FROM quest_rule_definition ORDER BY quest_id")) {
+          while (rows.next()) {
+            String qid = rows.getString(1);
+            var rule = new QuestRulesDao.Rule(qid, rows.getString(2),
+                rows.getInt(3), QuestRulesDao.parse(rows.getString(4)));
+            if (listedIds.contains(qid)) listed.set(rules.size());
+            rules.add(AcceptRule.from(rule));
+          }
         }
         var result = new AvailabilityIndex(rules, listed);
         log.info("[phase4] quest index ready rules={} listed={} ns={}",

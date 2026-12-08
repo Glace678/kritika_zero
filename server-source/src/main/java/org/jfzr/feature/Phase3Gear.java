@@ -58,7 +58,7 @@ public final class Phase3Gear {
   }
   private static List<Worn> worn(Connection c,long cid)throws SQLException{
     var a=new ArrayList<Worn>();
-    try(var q=c.prepareStatement("SELECT f.tab,f.slot,v.id,i.row_id,i.Id,v.grade,v.durability,v.item_serial,v.item_serial_hi,v.enhance_level,f.visible,coalesce(i.EquipInfo_PetInfoId,''),coalesce(i.EquipInfo_EquipmentSetInfoId,''),i.EquipInfo_Status_key,i.EquipInfo_Status_value FROM p3_worn f JOIN character_inventory v ON v.id=f.instance AND v.character_id=f.character_id AND v.equipped=1 JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id WHERE f.character_id=? ORDER BY f.tab,f.slot")){
+    try(var q=c.prepareStatement("SELECT f.tab,f.slot,v.id,i.row_id,i.Id,v.grade,v.durability,v.item_serial,v.item_serial_hi,v.enhance_level,coalesce(p.visible,f.visible),coalesce(i.EquipInfo_PetInfoId,''),coalesce(i.EquipInfo_EquipmentSetInfoId,''),i.EquipInfo_Status_key,i.EquipInfo_Status_value FROM p3_worn f JOIN character_inventory v ON v.id=f.instance AND v.character_id=f.character_id AND v.equipped=1 JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id LEFT JOIN p4_avatar_visibility p ON p.character_id=f.character_id AND p.tab=f.tab AND p.slot=f.slot WHERE f.character_id=? ORDER BY f.tab,f.slot")){
       q.setLong(1,cid);try(var r=q.executeQuery()){while(r.next())a.add(new Worn(r.getInt(1),r.getInt(2),r.getLong(3),r.getLong(4),r.getString(5),r.getString(6),r.getFloat(7),(r.getLong(8)&0xffffffffL)|(r.getLong(9)<<32),r.getInt(10),r.getInt(11)!=0,r.getString(12),r.getString(13),r.getString(14),r.getString(15)));}
     }return List.copyOf(a);
   }
@@ -102,12 +102,34 @@ public final class Phase3Gear {
       q.setLong(1,who);q.setInt(2,tab);q.setInt(3,slot);try(var r=q.executeQuery()){if(!r.next())return null;var v=new FeatureDb.InvRow(r.getLong(1),slot,tab,r.getLong(2),r.getString(3),r.getInt(4),false,r.getString(5));if(r.next())throw new SQLException("Duplicate bag slot");return v;}
     }
   }
-  public static void visibility(Database db,long cid,Map<Integer,Map<Integer,Boolean>> request){
-    try(Connection c=db.open();WriteTxn tx=new WriteTxn(c);var q=c.prepareStatement("UPDATE p3_worn SET visible=? WHERE character_id=? AND tab=? AND slot=?")){
-      for(var g:request.entrySet()){int t=g.getKey();if(t!=1&&t!=2)throw new IllegalArgumentException("Not an avatar tab");
-        for(var row:g.getValue().entrySet()){part(t,row.getKey());q.setBoolean(1,row.getValue());q.setLong(2,cid);q.setInt(3,t);q.setInt(4,row.getKey());if(q.executeUpdate()!=1)throw new IllegalArgumentException("Unworn avatar slot");}}
+  public static void visibility(Database db,long cid,Map<Integer,Map<Integer,Boolean>> request) {
+    if (cid <= 0 || request.isEmpty() || request.size() > 2) throw new IllegalArgumentException("Invalid wardrobe update");
+    try (var c = db.open(); var tx = new WriteTxn(c);
+         var save = c.prepareStatement("""
+           INSERT INTO p4_avatar_visibility(character_id,tab,slot,visible)
+           SELECT id,?,?,? FROM game_character WHERE id=? AND delete_at IS NULL
+           ON CONFLICT(character_id,tab,slot) DO UPDATE SET visible=excluded.visible
+           """);
+         var wear = c.prepareStatement("UPDATE p3_worn SET visible=? WHERE character_id=? AND tab=? AND slot=?")) {
+      for (var group : request.entrySet()) {
+        int tab = group.getKey();
+        if ((tab != 1 && tab != 2) || group.getValue().isEmpty() || group.getValue().size() > 15) {
+          throw new IllegalArgumentException("Invalid avatar preference tab");
+        }
+        for (var entry : group.getValue().entrySet()) {
+          int slot = entry.getKey();
+          part(tab, slot);
+          boolean visible = entry.getValue();
+          save.setInt(1, tab); save.setInt(2, slot); save.setBoolean(3, visible); save.setLong(4, cid);
+          if (save.executeUpdate() != 1) throw new IllegalArgumentException("No owned character");
+          wear.setBoolean(1, visible); wear.setLong(2, cid); wear.setInt(3, tab); wear.setInt(4, slot);
+          wear.executeUpdate();
+        }
+      }
       tx.commit();
-    }catch(SQLException e){throw new IllegalStateException("Avatar visibility",e);}
+    } catch (SQLException e) {
+      throw new IllegalStateException("Avatar visibility", e);
+    }
   }
   public static Map<String,Double> bonuses(Connection c,List<Worn> wear)throws SQLException{
     var stats=new TreeMap<String,Double>();var counts=new HashMap<String,Set<String>>();

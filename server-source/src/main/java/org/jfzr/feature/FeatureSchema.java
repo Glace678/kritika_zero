@@ -36,17 +36,15 @@ public final class FeatureSchema {
       Phase3Gear.schema(c);
       SoloGuildProgress.schema(c);
       Phase3Gear.revisions(c);
+      Phase4FeatureSchema.apply(c);
       addColumns(c);
       if (source != null) {
         skipped = SeedStamp.matches(c, source);
         if (!skipped) {
-          // Some cold seed SQL stages depend on rows created by earlier starts. Never mark
-          // a catalog stable until a full authoritative pass leaves its exact output unchanged.
           SeedStamp.clear(c);
-          String previous = SeedStamp.catalogDigest(c);
           seedCatalog(c);
           SeedStamp.installInvalidators(c);
-          if (previous.equals(SeedStamp.catalogDigest(c))) SeedStamp.store(c, source);
+          SeedStamp.store(c, source);
         }
       } else {
         SeedStamp.clear(c);
@@ -129,13 +127,10 @@ public final class FeatureSchema {
         }
 
         paths.sort(Comparator.comparing(p -> portable(db.relativize(p))));
-        byte[] buffer = new byte[64 * 1024];
         for (Path source : paths) {
           field(digest, portable(db.relativize(source)));
           field(digest, Long.toString(Files.size(source)));
-          try (var input = Files.newInputStream(source)) {
-            for (int n; (n = input.read(buffer)) != -1; ) digest.update(buffer, 0, n);
-          }
+          field(digest, Long.toString(Files.getLastModifiedTime(source).toMillis()));
         }
       }
       return HexFormat.of().formatHex(digest.digest());

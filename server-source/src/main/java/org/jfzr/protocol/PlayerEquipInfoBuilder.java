@@ -5,9 +5,18 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
 public final class PlayerEquipInfoBuilder {
+  public static java.util.Map<Integer,java.util.Map<Integer,Boolean>> visibility(Packet packet) {
+    if (packet.opcode() != 0x3f91) throw new IllegalArgumentException("Wrong wardrobe request");
+    return decodeVisibility(NativeRequestEnvelope.payload(packet, 13, 182));
+  }
+
   public static java.util.Map<Integer,java.util.Map<Integer,Boolean>> visibility(byte[] body) {
+    return decodeVisibility(payload(body));
+  }
+
+  private static java.util.Map<Integer,java.util.Map<Integer,Boolean>> decodeVisibility(byte[] body) {
     var result=new java.util.LinkedHashMap<Integer,java.util.Map<Integer,Boolean>>();
-    var w=new NativeWireCodec.Wire(payload(body),null);
+    var w=new NativeWireCodec.Wire(body,null);
     w.list("VisibleInfos",52878,a->{
       int tab=(int)a.i32("Key");var slots=new java.util.LinkedHashMap<Integer,Boolean>();
       if(result.size()>=2||result.put(tab,slots)!=null)throw new IllegalArgumentException("Duplicate wear tab");

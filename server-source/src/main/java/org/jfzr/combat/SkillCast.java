@@ -14,7 +14,10 @@ public final class SkillCast {
     public record Definition(String id,int max,int hits,double rate,double growth,double mp,double cooldown,String element,String physical){
         public double rateAt(int level){if(level<1||level>max)throw new IllegalArgumentException("skill level");return (rate+(level-1)*growth)/100;}
     }
-    public record Contact(double rate,String element,String physical){}
+    public record Contact(double rate,String element,String physical,String skillId,long castId,int segment){
+        public Contact(double rate,String element,String physical){this(rate,element,physical,"",0,0);}
+    }
+    private long castSequence;
     private static final Map<Path,Map<Integer,Definition>> CATALOG=new ConcurrentHashMap<>();
     private final Map<String,Long> ready=new HashMap<>();
     private double lastMp=Double.NaN;private int manaOwner;
@@ -126,9 +129,10 @@ public final class SkillCast {
         if(mp<0)mp=Double.isNaN(lastMp)?maximum:lastMp;
         mp=Math.clamp(mp,0d,maximum);
         double cost=Math.ceil(d.mp<=1?d.mp*maximum:d.mp);if(cost>mp)return reject("insufficient MP "+mp+" < "+cost);
+        long acceptedCast=++castSequence;
         var parts=new ArrayList<Contact>();boolean mapped=projectile.size()==d.hits&&projectile.stream().allMatch(x->Double.isFinite(x)&&x>0);
         // Skill rates are per segment in SDB; 75% and 125% projectiles retain their native relative power.
-        for(int i=0;i<d.hits;i++)parts.add(new Contact(total*(mapped?projectile.get(i)/100:1),named(d.element),named(d.physical)));
+        for(int i=0;i<d.hits;i++)parts.add(new Contact(total*(mapped?projectile.get(i)/100:1),named(d.element),named(d.physical),d.id,acceptedCast,i));
         lastMp=mp-cost;s.combatPlayerMp(lastMp);contacts=List.copyOf(parts);next=0;
         long cd=(long)Math.ceil(d.cooldown*1e9);ready.put(d.id,now+cd);
         until=now+(long)(Math.clamp(d.hits*.3+.5,.8,6)*1e9);return true;

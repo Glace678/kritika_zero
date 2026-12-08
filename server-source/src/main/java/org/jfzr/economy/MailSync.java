@@ -16,15 +16,18 @@ public final class MailSync {
     public static boolean handle(GameContext ctx,Session s,Packet p){
         boolean listing=p.opcode()==0xF150;
         if((!listing&&p.opcode()!=0x9CCC)||!ctx.database().solo().enabled())return false;
-        int expected=listing?0:8, len=p.bodyLength();
-        if(s.characterId()<=0||s.account().isEmpty()||(len!=expected&&len!=expected+3))return true;
-        if(len==expected+3&&((p.body()[expected+1]&255)!=0xaa||(p.body()[expected+2]&255)!=0x55))return true;
-        int owner;try{owner=EconomySession.owner(ctx,s,false);}catch(IllegalArgumentException denied){return true;}
+        int expected=listing?0:8;
+        int owner;
+        byte[] payload;
+        try {
+            owner=EconomySession.owner(ctx,s,false);
+            payload=NativeRequestEnvelope.payload(p,expected,expected);
+        }catch(IllegalArgumentException denied){return true;}
         try{
             var service=new MailService(ctx.database());
             if(listing)ctx.sendPacket(s,new Packet(0x95D3,headers(service.list(owner))));
             else{
-                long id=new PacketReader(p.body()).u64();
+                long id=new PacketReader(payload).u64();
                 // Never disclose whether a foreign message ID exists.
                 if(id<=0)return true;
                 try{var mail=service.read(owner,id);ctx.sendPacket(s,new Packet(0xCB66,contents(ctx,mail)));}

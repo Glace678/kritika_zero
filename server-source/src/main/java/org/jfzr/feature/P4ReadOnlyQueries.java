@@ -1,0 +1,69 @@
+package org.jfzr.feature;
+
+import java.util.Map;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.NativeRequestEnvelope;
+import org.jfzr.protocol.NativeStructuredCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.session.Session;
+
+/** Explicit query responses; does not alter scheduled frame omissions or infer unsupported shapes. */
+final class P4ReadOnlyQueries {
+    private record Shape(int length, int response) {}
+    private static final Map<Integer, Shape> SHAPES = Map.of(
+        0xa135, new Shape(-1, 0xcd04),
+        0x2f1a, new Shape(0, 0x8515),
+        0x7c2a, new Shape(1, 0xc2cc),
+        0xd84b, new Shape(0, 0xc6f4),
+        0xa6b6, new Shape(0, 0x07f6),
+        0x2427, new Shape(0, 0x5d87),
+        0x1803, new Shape(0, 0x54ef),
+        0xadd9, new Shape(4, 0x3fd1),
+        0xcea8, new Shape(0, 0x9f7a));
+
+    private P4ReadOnlyQueries() {}
+
+    static boolean handle(GameContext context, Session session, Packet packet) {
+        if (!SHAPES.containsKey(packet.opcode()) || !context.database().solo().enabled()) return false;
+        if (WearSync.selected(context, session)) {
+            Packet response = response(packet);
+            context.sendPacket(session, response);
+        }
+        return true;
+    }
+
+    static Packet response(Packet packet) {
+        var shape = SHAPES.get(packet.opcode());
+        if (shape == null) throw new IllegalArgumentException("No verified query contract");
+        if (packet.opcode() == 0xa135) {
+            // Lang uses the native narrow string writer at +0x20.
+            var input = new org.jfzr.protocol.PacketReader(NativeRequestEnvelope.payload(packet, 3, 36));
+            int bytes = input.u16();
+            if (bytes != input.remaining()) throw new IllegalArgumentException("Invalid ranking language size");
+            byte[] language = input.bytes(bytes);
+            if (language[bytes - 1] != 0 || !new String(language, 0, bytes - 1,
+                java.nio.charset.StandardCharsets.US_ASCII).matches("[A-Za-z0-9_-]{0,32}")) {
+                throw new IllegalArgumentException("Invalid ranking language");
+            }
+            return emptyPair(shape.response(), "TopRankersName");
+        }
+        byte[] payload = NativeRequestEnvelope.payload(packet, shape.length(), shape.length());
+        if (packet.opcode() == 0x2f1a) {
+            // The pinned 0x8515 writer uses a pair<wstring,wstring>, not a vector.
+            return emptyPair(shape.response(), "PrevFinalPlayerIds");
+        }
+        var data = NativeStructuredCodec.absentState(shape.response());
+        if (packet.opcode() == 0x7c2a) {
+            int guildScope = payload[0] & 255;
+            if (guildScope > 1) throw new IllegalArgumentException("Invalid expedition scope");
+            data.put("IsGuildClearInfo", (long) guildScope);
+        }
+        return new Packet(shape.response(), NativeStructuredCodec.encode(shape.response(), data));
+    }
+
+    private static Packet emptyPair(int opcode, String field) {
+        return new Packet(opcode, new org.jfzr.protocol.PacketWriter().fieldTag(field).fieldTag("pair")
+            .bytes(org.jfzr.protocol.RoleListBuilder.wstr(""))
+            .bytes(org.jfzr.protocol.RoleListBuilder.wstr("")).toByteArray());
+    }
+}

@@ -104,7 +104,7 @@ public final class FeatureHandler {
       case 16273:
         try{
           if(!WearSync.selected(ctx,var1))return true;
-          Phase3Gear.visibility(ctx.database(),var1.characterId(),org.jfzr.protocol.PlayerEquipInfoBuilder.visibility(var2.body()));
+          Phase3Gear.visibility(ctx.database(),var1.characterId(),org.jfzr.protocol.PlayerEquipInfoBuilder.visibility(var2));
           WearSync.publish(ctx,var1);
         }catch(IllegalArgumentException rejected){log.info("[avatar] visibility rejected: {}",rejected.getMessage());}
         return true;

@@ -33,7 +33,7 @@ public final class SkillActions {
   public boolean onPacket(Session var1, Packet var2) {
     if (SkillResetSync.handle(this.ctx,var1,var2)) return true;
     if (var2.opcode() == 65242) {
-      this.quickSlot(var1, var2.body());
+      this.quickSlot(var1, var2);
       return true;
     } else if (var2.opcode() != 63728 && var2.opcode() != 62357) {
       return false;
@@ -92,14 +92,16 @@ public final class SkillActions {
     }
   }
 
-  private void quickSlot(Session var1, byte[] var2) {
+  private void quickSlot(Session var1, Packet var2) {
     try {
-      PacketReader var3 = new PacketReader(var2);
+      if (!WearSync.selected(this.ctx, var1)) throw new IllegalArgumentException("No owned character");
+      var payload = org.jfzr.protocol.NativeRequestEnvelope.payload(var2, 14, 266);
+      PacketReader var3 = new PacketReader(payload);
       int var4 = (int)var3.u32();
       String var5 = QuestCodec.readString(var3);
       int var6 = var3.u16();
       int var7 = (int)var3.u32();
-      if (var3.remaining() != 3 || var6 != 0 || var4 < 0 || var4 > 32 || var7 < -1 || var7 > 1) {
+      if (var3.remaining() != 0 || var6 != 0 || var4 < 0 || var4 > 32 || var7 < -1 || var7 > 1) {
         throw new IllegalArgumentException("Invalid SetQuickSlot payload");
       }
 
@@ -122,7 +124,8 @@ public final class SkillActions {
         }
       }
     } catch (RuntimeException var15) {
-      log.warn("[quick-slot] char={} rejected: {}", var1.characterId(), var15.getMessage());
+      if (!(var15 instanceof IllegalArgumentException) && !(var15 instanceof IndexOutOfBoundsException)) throw var15;
+      log.debug("[quick-slot] Rejected selector for an authenticated character");
     }
   }
 }

@@ -111,41 +111,49 @@ public final class EquipmentMigration {
         }
 
         try (Statement var49 = var3.createStatement()) {
-          var49.execute(
-            "INSERT OR IGNORE INTO item_detail(equip_id,item_def_id,name_key,name_cn,icon_path,mesh_path,item_level,grade,equip_category,equip_part,base_status_id,drop_model_category,attack_power,src_file) SELECT "
-              + (String)var46.get("row_id")
-              + ","
-              + (String)var46.get("Id")
-              + ","
-              + (String)var46.get("Name")
-              + ","
-              + (String)var46.get("Name_cn")
-              + ","
-              + (String)var46.get("IconPath")
-              + ","
-              + (String)var46.get("EquipInfo_MeshPaths")
-              + ",CAST("
-              + (String)var46.get("ItemLevel")
-              + " AS INTEGER),"
-              + (String)var46.get("Grade")
-              + ","
-              + (String)var46.get("EquipInfo_EquipCategory")
-              + ","
-              + (String)var46.get("EquipInfo_EquipPart")
-              + ","
-              + (String)var46.get("EquipInfo_BaseStatusId")
-              + ","
-              + (String)var46.get("DropModelCategory")
-              + ",CASE WHEN "
-              + (String)var46.get("EquipInfo_Status_key")
-              + "='AttackPower' THEN CAST("
-              + (String)var46.get("EquipInfo_Status_value")
-              + " AS REAL) END,"
-              + (String)var46.get("src_file")
-              + " FROM ItemInfo WHERE Id IS NOT NULL AND Id<>'' AND "
-              + (String)var46.get("EquipInfo_EquipPart")
-              + " IS NOT NULL"
-          );
+          boolean needDetailSync = true;
+          try (ResultSet cntRs = var49.executeQuery("SELECT (SELECT COUNT(*) FROM item_detail), (SELECT COUNT(*) FROM ItemInfo WHERE Id IS NOT NULL AND Id<>'' AND " + (String)var46.get("EquipInfo_EquipPart") + " IS NOT NULL)")) {
+            if (cntRs.next() && cntRs.getLong(1) > 0 && cntRs.getLong(1) >= cntRs.getLong(2)) {
+              needDetailSync = false;
+            }
+          } catch (Exception ignored) {}
+          if (needDetailSync) {
+            var49.execute(
+              "INSERT OR IGNORE INTO item_detail(equip_id,item_def_id,name_key,name_cn,icon_path,mesh_path,item_level,grade,equip_category,equip_part,base_status_id,drop_model_category,attack_power,src_file) SELECT "
+                + (String)var46.get("row_id")
+                + ","
+                + (String)var46.get("Id")
+                + ","
+                + (String)var46.get("Name")
+                + ","
+                + (String)var46.get("Name_cn")
+                + ","
+                + (String)var46.get("IconPath")
+                + ","
+                + (String)var46.get("EquipInfo_MeshPaths")
+                + ",CAST("
+                + (String)var46.get("ItemLevel")
+                + " AS INTEGER),"
+                + (String)var46.get("Grade")
+                + ","
+                + (String)var46.get("EquipInfo_EquipCategory")
+                + ","
+                + (String)var46.get("EquipInfo_EquipPart")
+                + ","
+                + (String)var46.get("EquipInfo_BaseStatusId")
+                + ","
+                + (String)var46.get("DropModelCategory")
+                + ",CASE WHEN "
+                + (String)var46.get("EquipInfo_Status_key")
+                + "='AttackPower' THEN CAST("
+                + (String)var46.get("EquipInfo_Status_value")
+                + " AS REAL) END,"
+                + (String)var46.get("src_file")
+                + " FROM ItemInfo WHERE Id IS NOT NULL AND Id<>'' AND "
+                + (String)var46.get("EquipInfo_EquipPart")
+                + " IS NOT NULL"
+            );
+          }
         }
 
         LinkedHashMap var50 = new LinkedHashMap();

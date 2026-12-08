@@ -42,10 +42,26 @@ public final class ClientUplinkTable {
   }
 
   static {
+    put(1601, 1, "ToServer::TitleSystem::RequestList", "Own earned titles");
+    put(29803, 1, "ToServer::TitleSystem::RequestSelect", "Select owned title and update its passive status");
+    put(65356, 1, "ToServer::DailyTodoSystem::AcceptOnceDailyTodo", "Verified native once-mission vector");
+    put(54234, 1, "ToServer::DailyTodoSystem::RequestDailyTodoComplete", "Verified once-mission completion");
+    put(41269, 1, "ToServer::RankSystem::GetWeeklyDpsTopRankersName", "No offline global ranking entrants");
+    put(19385, 0, "ToServer::RankSystem::GetWorldBossReward", "Native identity verified; reward state contract pending");
+    put(50006, 0, "ToServer::RankSystem::GetWorldBossInfo", "Native identity verified; arena behavior pending");
+    put(19958, 0, "Both::DeadlySkillSystem::DeadlySkillModeChangePacket", "Not a standalone offline query");
+    put(63650, 0, "Both::ActionSystem::VillageActionSyncPacket", "Not a standalone offline query");
+    put(12058, 1, "ToServer::PvpSystem::GetPvpTournamentFinalPlayerIds", "No local tournament finalists");
+    put(30880, 1, "ToServer::SessionSystem::ShowHideEquipments","Validated local equipment preference");
+    put(61776, 1, "ToServer::MailSystem::MailList","Owned local mailbox list");
+    put(40140, 1, "ToServer::MailSystem::MailContents","Owned local message");
+    put(12438, 1, "ToServer::MailSystem::GetAttachments","Idempotent atomic local claim");
+    put(10486, 1, "ToServer::MailSystem::MailRemove","Owned, read and empty or claimed");
+    put(55371, 1, "ToServer::GuildExpeditionSystem::RequestGuildExpeditionTopRankList","Verified empty offline ranking");
     put(
       65242,
-      0,
-      "SkillBarChange",
+      1,
+      "ToServer::ActorSystem::SetQuickSlot",
       "u32 \u69fd\u4f4d\u53f7 + wstr \u6280\u80fd\u540d\uff1b\u6280\u80fd\u680f\u62d6\u62fd\u6362\u4f4d\uff0c\u843d\u5e93\u5230 character_skill.slot_order"
     );
     put(
@@ -85,7 +101,7 @@ public final class ClientUplinkTable {
     put(48859, 1, "ToServer::SessionSystem::RequestSecondPasswordState", "\u4e8c\u7ea7\u5bc6\u7801\u72b6\u6001");
     put(43611, 1, "ToServer::SessionSystem::RequestServerTime", "\u8bf7\u6c42\u670d\u52a1\u5668\u65f6\u95f4");
     put(58185, 0, "ToServer::SessionSystem::ShutDown", "\u5ba2\u6237\u7aef\u8bf7\u6c42\u5173\u95ed");
-    put(33002, 0, "ToServer::SessionSystem::GetAccountOption", "\u5b98\u65b9\u4e0d\u56de\u5305\uff08\u65e7\u7aef\u5df2\u6838\u5b9e\uff09");
+    put(33002, 1, "ToServer::SessionSystem::GetAccountOption", "Owned persisted account options");
     put(
       63849,
       0,
@@ -120,19 +136,19 @@ public final class ClientUplinkTable {
     put(65316, 1, "ToServer::QuestSystem::RequestCompletedPvpMissions", "\u5df2\u5b8c\u6210 PvP \u4efb\u52a1");
     put(10444, 0, "ToServer::EventSystem::RequestConnectionTimeSave", "\u5b98\u65b9\u4e0d\u56de\u5305\uff08\u65e7\u7aef\u5df2\u6838\u5b9e\uff09");
     put(10952, 0, "ToServer::GuildSystem::RequestFloatingUIGuildInfo", "\u5355\u673a\u65e0\u516c\u4f1a");
-    put(44505, 0, "ToServer::CashShopSystem::RequestDiscountCouponList", "\u5355\u673a\u65e0\u5546\u57ce");
+    put(44505, 1, "ToServer::CashShopSystem::RequestDiscountCouponList", "\u5355\u673a\u65e0\u5546\u57ce");
     put(32119, 0, "ToServer::CashShopSystem::_RequestCashInfo", "\u5355\u673a\u65e0\u5546\u57ce");
     put(30099, 0, "ToServer::CashShopSystem::RequestDirectPurchaseProductInfoList", "\u5355\u673a\u65e0\u5546\u57ce");
-    put(52904, 0, "ToServer::CashShopSystem::RequestPeriodPackageInfoList", "\u5355\u673a\u65e0\u5546\u57ce");
-    put(16273, 0, "ToServer::InventorySystem::ChangeVisibleAvatar", "\u5916\u89c2\u53ef\u89c1\u6027");
+    put(52904, 1, "ToServer::CashShopSystem::RequestPeriodPackageInfoList", "\u5355\u673a\u65e0\u5546\u57ce");
+    put(16273, 1, "ToServer::InventorySystem::ChangeVisibleAvatar", "\u5916\u89c2\u53ef\u89c1\u6027");
     put(19214, 0, "ToServer::ActorSystem::ExpireMembership", "\u4f1a\u5458\u5230\u671f");
-    put(6147, 0, "ToServer::FriendSystem::RequestFriendApplyInfos", "\u5355\u673a\u65e0\u597d\u53cb");
-    put(9255, 0, "ToServer::FriendSystem::RequestBlockingList", "\u5355\u673a\u65e0\u597d\u53cb");
-    put(42678, 0, "ToServer::FriendSystem::RequestFriendInfos", "\u5355\u673a\u65e0\u597d\u53cb");
+    put(6147, 1, "ToServer::FriendSystem::RequestFriendApplyInfos", "\u5355\u673a\u65e0\u597d\u53cb");
+    put(9255, 1, "ToServer::FriendSystem::RequestBlockingList", "\u5355\u673a\u65e0\u597d\u53cb");
+    put(42678, 1, "ToServer::FriendSystem::RequestFriendInfos", "\u5355\u673a\u65e0\u597d\u53cb");
     put(25998, 0, "ToServer::PvpSystem::GetPvpTournamentWinner", "\u5355\u673a\u65e0 PvP");
     put(26100, 0, "ToServer::PvpSystem::UpdatePvpTournamentCancel", "\u5355\u673a\u65e0 PvP");
     put(28089, 0, "ToServer::PvpSystem::RequestSetPvpAwaiting", "\u5355\u673a\u65e0 PvP");
-    put(31786, 0, "ToServer::GuildExpeditionSystem::RequestGuildExpeditionClearInfo", "\u5355\u673a\u65e0\u516c\u4f1a\u8fdc\u5f81");
+    put(31786, 1, "ToServer::GuildExpeditionSystem::RequestGuildExpeditionClearInfo", "\u5355\u673a\u65e0\u516c\u4f1a\u8fdc\u5f81");
     put(42501, 0, "ToServer::GuildSystem::RequestMyGuildInfo", "\u5355\u673a\u65e0\u516c\u4f1a");
     put(47732, 0, "ToServer::GuildSystem::GetSiegeOwners", "\u5355\u673a\u65e0\u653b\u57ce");
     put(55613, 0, "ToServer::GuildSystem::GetSiegeBidList", "\u5355\u673a\u65e0\u653b\u57ce");

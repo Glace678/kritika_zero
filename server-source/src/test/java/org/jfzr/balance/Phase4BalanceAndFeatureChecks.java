@@ -1,0 +1,169 @@
+package org.jfzr.balance;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.util.Map;
+import org.jfzr.combat.DamageFormulaEngine;
+import org.jfzr.combat.FormulaTables;
+import org.jfzr.combat.NpcCombatStatsResolver;
+import org.jfzr.combat.ToughnessEngine;
+import org.jfzr.data.Database;
+import org.jfzr.feature.CollectionPassiveService;
+import org.jfzr.feature.FeatureSchema;
+import org.jfzr.feature.SoloEndgamePolicy;
+import org.jfzr.game.PlayerStatusCalculator;
+
+/**
+ * Automated verification for Phase 4 Track 3 balance profile, Track 2 toughness wiring,
+ * and Track 4 collection passives & solo endgame policy against real SDB + isolated DB.
+ */
+public final class Phase4BalanceAndFeatureChecks {
+  private static void require(boolean cond, String msg) {
+    if (!cond) throw new AssertionError(msg);
+  }
+
+  public static void main(String[] args) throws Exception {
+    if (args.length < 3) {
+      throw new IllegalArgumentException("Usage: Phase4BalanceAndFeatureChecks <resourceRoot> <isolatedDb> <scratchDir>");
+    }
+    Path resourceRoot = Path.of(args[0]).toAbsolutePath().normalize();
+    Path dbPath = Path.of(args[1]).toAbsolutePath().normalize();
+    Path scratch = Path.of(args[2]).toAbsolutePath().normalize();
+    Files.createDirectories(scratch);
+
+    FormulaTables tables = FormulaTables.load(resourceRoot);
+    SingleplayerBalanceProfile vanilla = SingleplayerBalanceProfile.VANILLA;
+    SingleplayerBalanceProfile p4 = SingleplayerBalanceProfile.DEFAULT_PHASE4;
+
+    // 1. Armor curve: Lv<15 stays native, Lv>=15 uses smooth d=min(0.85, armor/(armor+1.25*K(level)))
+    double basis75 = tables.armorBasis(75);
+    double highArmor = basis75 * 100.0;
+    double nativeRed75 = tables.rating("Armor", highArmor, 75);
+    double p4Red75 = p4.armorReduction(75, highArmor, basis75, nativeRed75);
+    require(Math.abs(p4Red75 - 0.85) < 1e-9, "Expected 0.85 armor reduction cap at extreme armor, got " + p4Red75);
+    double midArmor = basis75 * 1.25;
+    double p4Mid = p4.armorReduction(75, midArmor, basis75, nativeRed75);
+    require(Math.abs(p4Mid - 0.50) < 1e-9, "Expected exact 0.50 at armor=1.25*K, got " + p4Mid);
+    double lv10Native = tables.rating("Armor", 500, 10);
+    require(Math.abs(p4.armorReduction(10, 500, tables.armorBasis(10), lv10Native) - lv10Native) < 1e-12,
+        "Lv<15 must stay native");
+
+    // 2. Crit soft-cap & Back-Attack clamp
+    require(Math.abs(p4.effectiveCriticalRate(2.2) - 2.2) < 1e-12, "Crit below knee changed");
+    require(Math.abs(p4.effectiveCriticalRate(3.0) - 2.4) < 1e-12, "Crit soft-cap tail mismatch");
+    require(Math.abs(p4.effectiveCriticalRate(10.0) - 2.8) < 1e-12, "Crit hard-cap mismatch");
+    require(Math.abs(p4.effectiveBackAttackRate(2.5) - 1.75) < 1e-12, "Back-attack cap mismatch");
+    require(Math.abs(vanilla.effectiveCriticalRate(5.0) - 5.0) < 1e-12, "Vanilla crit must not be capped");
+
+    // 3. DamageFormulaEngine vanilla vs Phase 4 comparison
+    var attacker = new DamageFormulaEngine.Actor(75, true, "PLAYER", Map.of(
+        "AttackPower", 10000.0, "HitRating", 500.0, "CriticalRating", 100000.0,
+        "CriticalDamageRate", 4.0, "BackAtkDmgRate", 2.2));
+    var defender = new DamageFormulaEngine.Actor(75, false, "BOSS", Map.of("Armor", highArmor));
+    var atk = new DamageFormulaEngine.Attack(1.0, true, false);
+    long vDmg = new DamageFormulaEngine(tables, vanilla).roll(attacker, defender, atk, 0.5, 0.0).amount();
+    long p4Dmg = new DamageFormulaEngine(tables, p4).roll(attacker, defender, atk, 0.5, 0.0).amount();
+    require(p4Dmg > 0 && vDmg > 0, "Non-positive damage");
+
+    // 4. Hot-reload profile file + invalid file rejection
+    Path profFile = scratch.resolve("p4-balance.properties");
+    Files.writeString(profFile, """
+        phase4.profile.version=1
+        singleplayer.rebalance.phase4.enabled=true
+        singleplayer.rebalance.phase4.armor.cap=0.80
+        singleplayer.rebalance.phase4.toughness.vulnerable-multiplier=1.22
+        """, StandardCharsets.UTF_8);
+    System.setProperty("singleplayer.rebalance.phase4.profile.file", profFile.toString());
+    try {
+      SoloBalance solo = SoloBalance.from(new java.util.Properties());
+      SingleplayerBalanceProfile loaded = SingleplayerBalanceProfile.resolve(solo);
+      require(loaded.active() && Math.abs(loaded.armorReductionCap() - 0.80) < 1e-9, "Hot profile did not load");
+      // Track 2 ToughnessEngine policy wiring check!
+      ToughnessEngine.Policy tp = ToughnessEngine.Policy.fromProfile(loaded);
+      require(Math.abs(tp.vulnerableMultiplier() - 1.22) < 1e-9, "Toughness policy did not consume Track 3 profile");
+      // Vanilla must disable Phase 4 regardless of profile file
+      require(!SingleplayerBalanceProfile.resolve(SoloBalance.VANILLA).active(), "Vanilla must disable Phase 4");
+      // Auto-gold +-20%
+      require(p4.autoGold(1000, 0.0) == 800 && p4.autoGold(1000, 1.0) == 1200 && vanilla.autoGold(1000, 0.0) == 1000,
+          "Auto-gold variance mismatch");
+    } finally {
+      System.clearProperty("singleplayer.rebalance.phase4.profile.file");
+    }
+
+    // 5. Track 4 CollectionPassiveService + SoloEndgamePolicy against real SDB & isolated DB
+    var colCatalog = CollectionPassiveService.catalog(resourceRoot.toString());
+    require(colCatalog.size() >= 100, "Expected >=100 real collection entries, found " + colCatalog.size());
+    var endgameCatalog = SoloEndgamePolicy.catalog(resourceRoot.toString());
+    require(endgameCatalog.raidRegions() >= 5 && endgameCatalog.parallelMazeCandidates() >= 20,
+        "Expected real Raid/Maze SDB catalog, got " + endgameCatalog);
+
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(new java.util.Properties()))) {
+      FeatureSchema.apply(db, resourceRoot.toString());
+      // Find an existing character in isolated DB
+      long charId = -1, accId = -1;
+      int charLv = 1;
+      String charCls = "WARRIOR";
+      try (Connection c = db.open();
+           var rs = c.createStatement().executeQuery(
+               "SELECT ch.id, ch.account_id, ch.level, COALESCE(ci.Id,'WARRIOR') FROM game_character ch "
+                   + "LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id ORDER BY ch.id LIMIT 1")) {
+        if (rs.next()) {
+          charId = rs.getLong(1);
+          accId = rs.getLong(2);
+          charLv = Math.max(1, rs.getInt(3));
+          charCls = rs.getString(4);
+        }
+      }
+      require(charId > 0 && accId > 0, "Expected at least one character in isolated DB");
+
+      // Pick first PET collection with non-empty RewardStatus
+      CollectionPassiveService.Entry petEntry = colCatalog.values().stream()
+          .filter(e -> e.category() == CollectionPassiveService.Category.PET && !e.rewardStatus().isEmpty())
+          .findFirst().orElseThrow();
+      var eqDao = new org.jfzr.data.dao.EquipmentDao(db, resourceRoot.toString());
+      var snap = eqDao.snapshot(charId);
+      PlayerStatusCalculator calc = new PlayerStatusCalculator(db, resourceRoot.toString());
+      Map<String, Double> beforeStats = calc.calculate(charCls, charLv, snap).values();
+      require(CollectionPassiveService.unlock(db, resourceRoot.toString(), accId, petEntry.category(), petEntry.id()),
+          "First collection unlock should return true");
+      require(!CollectionPassiveService.unlock(db, resourceRoot.toString(), accId, petEntry.category(), petEntry.id()),
+          "Duplicate collection unlock must be idempotent");
+      Map<String, Double> bonus = CollectionPassiveService.bonuses(db, resourceRoot.toString(), charId);
+      require(!bonus.isEmpty(), "Unlocked collection bonus empty");
+      Map<String, Double> afterStats = calc.calculate(charCls, charLv, snap).values();
+      String statKey = petEntry.rewardStatus().keySet().iterator().next();
+      double expectedDelta = petEntry.rewardStatus().get(statKey);
+      double actualDelta = afterStats.getOrDefault(statKey, 0.0) - beforeStats.getOrDefault(statKey, 0.0);
+      require(actualDelta >= expectedDelta - 1e-6,
+          "PlayerStatusCalculator did not reflect collection bonus for " + statKey + ": delta=" + actualDelta + " expected=" + expectedDelta);
+
+      // Solo endgame policy verification
+      var raidDecision = SoloEndgamePolicy.evaluateEntry(db, resourceRoot.toString(), charId, SoloEndgamePolicy.Mode.RAID, "RgRd01");
+      require(raidDecision.allowed() && Math.abs(raidDecision.hpScale() - 0.57) < 1e-9,
+          "Solo Raid entry should be authorized with Hero solo HP scaling: " + raidDecision);
+      int c1 = SoloEndgamePolicy.recordCompletion(db, charId, SoloEndgamePolicy.Mode.RAID, "RgRd01", "run-001");
+      int c2 = SoloEndgamePolicy.recordCompletion(db, charId, SoloEndgamePolicy.Mode.RAID, "RgRd01", "run-001");
+      require(c1 == 1 && c2 == 1, "Solo endgame completion must be idempotent per runId");
+
+      // NpcCombatStatsResolver Phase 4 difficulty scaling check
+      var vRes = new NpcCombatStatsResolver(db, tables, 70, "HERO", false, vanilla);
+      var p4Res = new NpcCombatStatsResolver(db, tables, 70, "HERO", false, p4);
+      String sampleNpc = null;
+      try (Connection c = db.open();
+           var rs = c.createStatement().executeQuery(
+               "SELECT Id FROM Npc WHERE COALESCE(_parent_type,'')='' AND COALESCE(RaceId,'')<>'Destructibleobject' LIMIT 1")) {
+        if (rs.next()) sampleNpc = rs.getString(1);
+      }
+      require(sampleNpc != null, "Missing sample NPC");
+      var vs = vRes.get(sampleNpc).orElseThrow();
+      var ps = p4Res.get(sampleNpc).orElseThrow();
+      require(ps.maxHp() <= vs.maxHp() && ps.actor().stats().get("AttackPower") < vs.actor().stats().get("AttackPower"),
+          "Phase 4 Hero scaling should reduce solo NPC HP & ATK");
+    }
+
+    System.out.printf("PASS phase4_balance_and_features=true collections=%d raid_regions=%d maze_candidates=%d p4_dmg=%d vanilla_dmg=%d%n",
+        colCatalog.size(), endgameCatalog.raidRegions(), endgameCatalog.parallelMazeCandidates(), p4Dmg, vDmg);
+  }
+}

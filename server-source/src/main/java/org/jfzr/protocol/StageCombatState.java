@@ -76,6 +76,8 @@ public final class StageCombatState {
     return combatDb!=null&&casts.start(combatDb,combatResources,s,body,System.nanoTime());
   }
   public synchronized void statusEffect(String source,Map<String,Double> deltas,long expires){modifiers.put(source,deltas,expires);}
+  private final org.jfzr.combat.ToughnessEngine toughness = new org.jfzr.combat.ToughnessEngine();
+  public org.jfzr.combat.ToughnessEngine toughness(){return toughness;}
   private NpcCombatStatsResolver formulas;
   private DamageFormulaEngine damageEngine;
   private String boundRun, boundStage;
@@ -98,9 +100,11 @@ public final class StageCombatState {
     if (formulas != null && java.util.Objects.equals(boundRun,s.dungeonRunId())
         && java.util.Objects.equals(boundStage,s.currentStage()) && boundDifficulty==s.dungeonDifficulty()) return;
     combatDb=db;combatResources=resources;casts.reset();modifiers.clear();geometry.reset();
+    var balanceProfile = org.jfzr.balance.SingleplayerBalanceProfile.resolve(db.solo());
+    toughness.configure(db,resources,tower!=null?"NORMAL":difficulty,balanceProfile);
     var data = FormulaTables.load(resources);
-    formulas = new NpcCombatStatsResolver(db,data,tower!=null?tower.level():stageLevel,tower!=null?"NORMAL":difficulty,tower!=null);
-    damageEngine = new DamageFormulaEngine(data);
+    formulas = new NpcCombatStatsResolver(db,data,tower!=null?tower.level():stageLevel,tower!=null?"NORMAL":difficulty,tower!=null,balanceProfile);
+    damageEngine = new DamageFormulaEngine(data,balanceProfile);
     boundRun=s.dungeonRunId();boundStage=s.currentStage();boundDifficulty=s.dungeonDifficulty();
     opponents.clear();
   }
@@ -119,6 +123,7 @@ public final class StageCombatState {
       stats=new NpcCombatStatsResolver.Stats(Math.max(1,(long)hp),new DamageFormulaEngine.Actor(tower.level(),false,a.rank(),vals));
     }
     opponents.put(serial,stats);
+    toughness.register(serial,npc,stats);
     // ServerFrameCatalog explicitly excludes both spawn opcodes. sendRaw calls this on the
     // newly synthesized spawn body for THIS room, before encryption and delivery.
     var b=java.nio.ByteBuffer.wrap(scene).order(java.nio.ByteOrder.LITTLE_ENDIAN);
@@ -400,13 +405,16 @@ public final class StageCombatState {
           var skill=fromPlayer?casts.take(now):null;
           boolean back=fromPlayer&&geometry.behind(npcSerial,now);
           var attack=new DamageFormulaEngine.Attack(skill==null?1:skill.rate(),back,false,skill==null?"":skill.element(),
-              skill==null?"":skill.physical(),npc.actor().stats().getOrDefault("SuperArmor",0d)>0,
+              skill==null?"":skill.physical(),toughness.armored(npcSerial,now,npc.actor().stats().getOrDefault("SuperArmor",0d)>0),
               npc.actor().stats().getOrDefault("CounterWindow",0d)>0,false);
           double var13=damageEngine.roll(fromPlayer?player:npc.actor(),fromPlayer?npc.actor():player,
               attack,rng.nextDouble(),rng.nextDouble()).amount();
+          if(fromPlayer)var13*=toughness.multiplier(npcSerial,now);
           double hpBefore=var0.combatPlayerHp();
           double var15 = damageTarget(var0, var10, var11, var13);
           if (!(var15 < 0.0)) {
+            if(fromPlayer)toughness.accepted(npcSerial,skill,var13,back,now);
+            if(fromPlayer && var15==0)toughness.remove(npcSerial);
             byte[] var17 = buildChangeHpResult(var10, var15, true, SHOW_UI, var11);
             var2.accept(59254, var17);
             if (var10==var0.playerSerial() && hpBefore!=0 && var15==0.0) var2.accept(ReviveCodec.PLAYER_DEAD,ReviveCodec.dead(var10));
@@ -748,6 +756,7 @@ public final class StageCombatState {
   }
 
   public synchronized boolean onMonsterDeath(Session var0, int var1) {
+    toughness.remove(var1);
     if (var0 != null) {
       var0.noteQuestDeath(var1);
     }

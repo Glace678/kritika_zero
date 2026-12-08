@@ -11,14 +11,19 @@ public final class NpcCombatStatsResolver {
     private final FormulaTables tables;
     private final String difficulty;
     private final int stageLevel;private final boolean forcedLevel;
+    private final org.jfzr.balance.SingleplayerBalanceProfile profile;
     private final Map<String,Optional<Stats>> known=new HashMap<>();
     public NpcCombatStatsResolver(Database db,FormulaTables t,int stageLevel,String difficulty){
-        this(db,t,stageLevel,difficulty,false);
+        this(db,t,stageLevel,difficulty,false,org.jfzr.balance.SingleplayerBalanceProfile.VANILLA);
     }
     public NpcCombatStatsResolver(Database db,FormulaTables t,int stageLevel,String difficulty,boolean forcedLevel){
+        this(db,t,stageLevel,difficulty,forcedLevel,org.jfzr.balance.SingleplayerBalanceProfile.VANILLA);
+    }
+    public NpcCombatStatsResolver(Database db,FormulaTables t,int stageLevel,String difficulty,boolean forcedLevel,org.jfzr.balance.SingleplayerBalanceProfile profile){
         this.forcedLevel=forcedLevel;
         if(stageLevel<1)throw new IllegalArgumentException("Missing stage level");
         this.database=Objects.requireNonNull(db);tables=t;this.stageLevel=stageLevel;this.difficulty=difficulty;
+        this.profile=Objects.requireNonNull(profile);
     }
     public Optional<Stats> get(String id){
         if(id==null || id.isBlank())return Optional.empty();
@@ -58,14 +63,18 @@ public final class NpcCombatStatsResolver {
 
         // Never hold an SQLite read transaction over XML I/O or CPU-heavy first-use parsing.
         int level=forcedLevel?stageLevel:source.fixedLevel>0?source.fixedLevel:Math.max(1,stageLevel+source.deltaLevel);
+        String diffKey=forcedLevel?"TOWER":difficulty;
         double hp=source.absoluteHp>0 ? source.absoluteHp : tables.npc("MaxHp",level,source.role,source.rank)
-            *source.hpFactor*source.raceHp*(source.littleHp?.25:1)*tables.factor(difficulty,"MaxHp");
+            *source.hpFactor*source.raceHp*(source.littleHp?.25:1)*tables.factor(difficulty,"MaxHp")
+            *profile.difficultyHpRate(diffKey);
         var own=tables.modifiers.factors(source.npcFile,NativeNpcModifiers.Kind.NPC,source.baseId);
         var race=tables.modifiers.factors(source.raceFile,NativeNpcModifiers.Kind.RACE,source.race);
         Map<String,Double> stats=new HashMap<>();if(source.unhitable)stats.put("Unhitable",1d);
         for(String stat:List.of("AttackPower","Armor","HitRating","CriticalRating","EvadeCriticalRating","DamageFloatingRange","EvadeRating","Resist_Fire","Resist_Ice","Resist_Elec","Resist_Dark","Resist_Poison")){
-            stats.put(stat,tables.npc(stat,level,source.role,source.rank)*own.getOrDefault(stat,1d)
-                *race.getOrDefault(stat,1d)*tables.factor(difficulty,stat));
+            double val=tables.npc(stat,level,source.role,source.rank)*own.getOrDefault(stat,1d)
+                *race.getOrDefault(stat,1d)*tables.factor(difficulty,stat);
+            if("AttackPower".equals(stat)) val*=profile.difficultyAttackRate(diffKey);
+            stats.put(stat,val);
         }
         if(!Double.isFinite(hp)||hp<=0||hp>=Long.MAX_VALUE)throw new IllegalStateException("Invalid max HP: "+id);
         return Optional.of(new Stats(Math.max(1,(long)hp),new DamageFormulaEngine.Actor(level,false,source.rank,stats)));

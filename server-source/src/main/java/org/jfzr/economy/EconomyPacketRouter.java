@@ -22,7 +22,8 @@ public final class EconomyPacketRouter {
         if(op!=CRAFT&&op!=REPAIR&&op!=CLAIM&&op!=DELETE&&op!=0xBF00&&op!=0x6F6B&&op!=0x2845&&op!=0xCA0C&&op!=0xDAFF)return false;
         if(p.bodyLength()>2048)return true;
         try{
-            int owner=EconomySession.owner(ctx,s,op!=CLAIM&&op!=DELETE);var r=new PacketReader(p.body());
+            int owner=EconomySession.owner(ctx,s,op!=CLAIM&&op!=DELETE);
+            var r=new PacketReader(op==CLAIM||op==DELETE ? NativeRequestEnvelope.payload(p,9,9) : p.body());
             switch(op){
                 case CLAIM,DELETE->{
                     long id=r.u64();int first=r.u8();end(r);if(id<=0||first>1)throw new IllegalArgumentException("Invalid mail selector");

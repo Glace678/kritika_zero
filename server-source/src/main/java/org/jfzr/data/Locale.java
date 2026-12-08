@@ -13,13 +13,46 @@ import org.slf4j.LoggerFactory;
 
 public final class Locale {
   private static final Logger log = LoggerFactory.getLogger(Locale.class);
-  private static final Map<String, String> MAP = new ConcurrentHashMap<>();
+  private static final Map<String, String> MAP = new ConcurrentHashMap<>(400_000);
   private static volatile boolean loaded;
+  private static volatile java.util.concurrent.CountDownLatch loadingLatch;
 
   private Locale() {
   }
 
+  public static void preloadAsync(String var0) {
+    synchronized (Locale.class) {
+      if (loaded || loadingLatch != null) return;
+      java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+      loadingLatch = latch;
+      Thread t = new Thread(() -> {
+        try {
+          loadSync(var0);
+        } finally {
+          latch.countDown();
+        }
+      }, "jfzr-locale-loader");
+      t.setDaemon(true);
+      t.start();
+    }
+  }
+
+  private static void awaitLoaded() {
+    java.util.concurrent.CountDownLatch latch = loadingLatch;
+    if (latch != null && latch.getCount() > 0) {
+      try { latch.await(); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+    }
+  }
+
   public static synchronized void load(String var0) {
+    if (loadingLatch != null) {
+      awaitLoaded();
+      return;
+    }
+    loadSync(var0);
+  }
+
+  private static void loadSync(String var0) {
     if (!loaded) {
       loaded = true;
       Path var1 = Path.of(var0).resolve("Common").resolve("Database").resolve("FontConfig_zh-Hans.txt");
@@ -70,6 +103,7 @@ public final class Locale {
   }
 
   public static String zh(String var0) {
+    awaitLoaded();
     return var0 != null && !var0.isEmpty() ? MAP.get(var0) : null;
   }
 
@@ -79,14 +113,17 @@ public final class Locale {
   }
 
   public static Map<String, String> entries() {
+    awaitLoaded();
     return Collections.unmodifiableMap(MAP);
   }
 
   public static int size() {
+    awaitLoaded();
     return MAP.size();
   }
 
   public static boolean isLoaded() {
+    awaitLoaded();
     return loaded && !MAP.isEmpty();
   }
 }

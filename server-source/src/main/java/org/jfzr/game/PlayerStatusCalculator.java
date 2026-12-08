@@ -43,6 +43,7 @@ public final class PlayerStatusCalculator {
     "CriticalDamageRate", "DamagePlusRate", "DamagePlus", "DamageMinusRate", "DamageMinus", "TierAttackPower", "CriticalDamageRatePlusToMonster"
   );
   private final Database db;
+  private final String resourceRoot;
   private final Path formulaRoot;
   private final Map<Long, Set<String>> equipmentKeys = new HashMap<>();
   private final Set<String> enhancementWarnings = new HashSet<>();
@@ -56,6 +57,7 @@ public final class PlayerStatusCalculator {
   public PlayerStatusCalculator(Database var1, String var2) {
     this.db = var1;
     Path var3 = var2 != null && !var2.isBlank() ? Path.of(var2).toAbsolutePath().normalize() : var1.file().getParent().resolve("../../Resource").normalize();
+    this.resourceRoot = var3.toString();
     this.formulaRoot = var3.resolve("Common/Script/Formula");
   }
 
@@ -158,9 +160,14 @@ public final class PlayerStatusCalculator {
             }
           }
 
-          if(available) {
-            var extra=new java.util.HashMap<String,Double>(org.jfzr.feature.Phase3Gear.bonuses(db,var3.characterId()));
-            org.jfzr.feature.SoloGuildProgress.bonuses(db,var3.characterId()).forEach((k,v)->extra.merge(k,v,Double::sum));
+          if(available || db.solo().enabled()) {
+            var extra=new java.util.HashMap<String,Double>();
+            if (available) {
+              extra.putAll(org.jfzr.feature.Phase3Gear.bonuses(db,var3.characterId()));
+              org.jfzr.feature.SoloGuildProgress.bonuses(db,var3.characterId()).forEach((k,v)->extra.merge(k,v,Double::sum));
+            }
+            org.jfzr.feature.TitleSelection.bonuses(db,var3.characterId()).forEach((k,v)->extra.merge(k,v,Double::sum));
+            org.jfzr.feature.CollectionPassiveService.bonuses(db,resourceRoot,var3.characterId()).forEach((k,v)->extra.merge(k,v,Double::sum));
             for(var e:extra.entrySet()){
               var meta=(Metadata)var5.get(e.getKey());
               if((meta!=null&&meta.numeric())||var20.containsKey(e.getKey())){
