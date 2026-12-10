@@ -499,7 +499,8 @@ public final class StageCombatState {
     PacketWriter var6 = new PacketWriter();
     var6.u32((long)var0 & 4294967295L);
     if (HP_AS_INT) {
-      var6.u64((long)var1);
+      // Integer clients must not see a death before the authoritative HP/death transition.
+      var6.u64(var1 > 0.0 ? Math.max(1L, (long)var1) : 0L);
     } else {
       var6.f64(var1);
     }

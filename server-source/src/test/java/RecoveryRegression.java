@@ -427,6 +427,12 @@ public class RecoveryRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    for (double hp : new double[]{0, 0.55, 0.85, 1, 1.75, 42}) {
+      byte[] published = org.jfzr.protocol.CombatHandler.buildChangeHpResult(7, hp, true, true, 3);
+      long value = java.nio.ByteBuffer.wrap(published).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(4);
+      if (value != (hp > 0 ? Math.max(1L, (long)hp) : 0L)) throw new AssertionError("living fractional HP published as dead");
+    }
+    System.out.println("PASS: only zero authoritative HP is encoded as dead in integer HP frames");
     auditLootBounds();
     auditMigrationRegression(Path.of(args[0]));
     Class<?> calculator = Class.forName("org.jfzr.game.PlayerStatusCalculator");
