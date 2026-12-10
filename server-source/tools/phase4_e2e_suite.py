@@ -17,6 +17,7 @@ from pathlib import Path
 import platform
 import re
 import selectors
+import shutil
 import struct
 import subprocess
 import sys

@@ -3,6 +3,7 @@ package org.jfzr.feature.store;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -112,7 +113,7 @@ public final class PackageVipStorageStore {
   }
 
   /** 在既有事务连接上计算角色指定保存箱分页的最小空闲槽位下标。 */
-  public static int nextStorageSlotIndex(Connection connection, long characterId, String storageTab) throws Exception {
+  public static int nextStorageSlotIndex(Connection connection, long characterId, String storageTab) throws SQLException {
     Set<Integer> occupiedSlots = new HashSet<>();
     String normalizedTab = storageTab != null && !storageTab.isBlank() ? storageTab : "PURCHASE";
     try (PreparedStatement statement = connection.prepareStatement(

@@ -3,7 +3,10 @@ import java.sql.*;
 public class DbInspect {
     public static void main(String[] args) throws Exception {
         Class.forName("org.sqlite.JDBC");
-        String url = "jdbc:sqlite:" + args[0];
+        if (args.length != 1) throw new IllegalArgumentException("Usage: DbInspect <existing.sqlite>");
+        java.nio.file.Path db = java.nio.file.Path.of(args[0]).toRealPath();
+        if (!java.nio.file.Files.isRegularFile(db)) throw new IllegalArgumentException("Not a regular database");
+        String url = "jdbc:sqlite:" + db.toUri().toASCIIString() + "?mode=ro";
         try (Connection c = DriverManager.getConnection(url)) {
             System.out.println("== tables ==");
             int n = 0;

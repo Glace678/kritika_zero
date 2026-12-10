@@ -25,7 +25,6 @@ public final class NpcClassifier {
   private static final ConcurrentHashMap<String, NpcClassifier.Kind> CACHE = new ConcurrentHashMap<>();
   private static volatile Database database;
   private static final Set<String> QUEST_NPCS = ConcurrentHashMap.newKeySet();
-  private static volatile String NPC_XML;
   private static final Object LOCK = new Object();
   private static final ConcurrentHashMap<String, List<String>> BASE_POP = new ConcurrentHashMap<>();
 
@@ -33,7 +32,7 @@ public final class NpcClassifier {
     String normalized = Path.of(root).toAbsolutePath().normalize().toString();
     if (!normalized.equals(RES_ROOT)) {
       RES_ROOT = normalized;
-      CACHE.clear(); BASE_POP.clear(); QUEST_NPCS.clear(); synchronized (LOCK) { NPC_XML = null; }
+      CACHE.clear(); BASE_POP.clear(); QUEST_NPCS.clear();
     }
   }
 
@@ -165,20 +164,8 @@ public final class NpcClassifier {
     return var2.find() ? var2.group(1) : "";
   }
 
-  private static String segment(String var0) {
-    String var1 = npcXml();
-    int var2 = var1.indexOf("value=\"" + var0 + "\"");
-    if (var2 < 0) {
-      return null;
-    } else {
-      int var3 = var1.lastIndexOf("<item type=\"Apple::Sdb::Npc\">", var2);
-      if (var3 < 0) {
-        var3 = var2;
-      }
-
-      int var4 = var1.indexOf("</item>", var3);
-      return var1.substring(var3, var4 > var3 ? var4 + 7 : Math.min(var1.length(), var3 + 4000));
-    }
+  private static String segment(String id) {
+    return NpcXmlCatalog.segment(RES_ROOT, id);
   }
 
   public static List<String> basePopInfos(String var0) {
@@ -227,41 +214,6 @@ public final class NpcClassifier {
       }
 
       return var1;
-    }
-  }
-
-  private static String npcXml() {
-    String var0 = NPC_XML;
-    if (var0 != null) {
-      return var0;
-    } else {
-      synchronized (LOCK) {
-        if (NPC_XML == null) {
-          StringBuilder var2 = new StringBuilder();
-          Path var3 = Path.of(RES_ROOT, "Common", "Database", "NpcList");
-          if (Files.isDirectory(var3)) {
-            try (Stream<Path> var4 = Files.walk(var3)) {
-              for (Path var6 : (java.lang.Iterable<Path>)(java.lang.Iterable<?>)(var4.filter(var0x -> Files.isRegularFile(var0x)).toList())) {
-                if (var6.toString().toLowerCase().endsWith(".xml")) {
-                  byte[] var7 = Files.readAllBytes(var6);
-                  var2.append(
-                    var7.length >= 2 && (var7[0] & 255) == 255 && (var7[1] & 255) == 254
-                      ? new String(var7, StandardCharsets.UTF_16LE)
-                      : new String(var7, StandardCharsets.UTF_8)
-                  );
-                }
-              }
-            } catch (Exception var11) {
-              log.warn("[npc] \u88c5\u8f7d NpcList \u5931\u8d25: {}", var11.toString());
-            }
-          }
-
-          NPC_XML = var2.toString();
-          log.info("[npc] NpcList SDB \u5df2\u88c5\u8f7d\uff08{} \u5b57\u7b26\uff0c\u5206\u7c7b\u5668\u5c31\u7eea\uff09", NPC_XML.length());
-        }
-
-        return NPC_XML;
-      }
     }
   }
 

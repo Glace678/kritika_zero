@@ -20,7 +20,6 @@ public final class TraceAnalyzer {
 
     static final class Conn {
         String id;
-        String remote;
         String first;
         String last;
         int rx, tx, badLen, crypted, truncated;
@@ -34,39 +33,42 @@ public final class TraceAnalyzer {
         Map<String, Conn> conns = new LinkedHashMap<>();
         int lines = 0, frames = 0, bad = 0, unknown = 0;
         List<String> samples = new ArrayList<>();
-        for (String line : Files.readAllLines(log, StandardCharsets.UTF_8)) {
-            lines++;
-            Matcher lm = LINE.matcher(line);
-            if (!lm.matches()) continue;
-            String time = lm.group(1);
-            String msg = lm.group(5);
-            Matcher fm = FRAME.matcher(msg);
-            if (!fm.find()) continue;
-            frames++;
-            boolean out = fm.group(1).equals("发帧");
-            String op = "0x" + fm.group(2).toUpperCase(Locale.ROOT);
-            int len = Integer.parseInt(fm.group(3));
-            String body = fm.group(4);
-            Matcher cm = CONN.matcher(msg);
-            String id = cm.find() ? cm.group(1) + "#" + cm.group(2) : "?";
-            String remote = cm.find(0) ? "" : "";
-            Conn c = conns.computeIfAbsent(id, k -> { Conn n = new Conn(); n.id = k; return n; });
-            if (c.first == null) c.first = time;
-            c.last = time;
-            int bodyBytes = body.length() / 2;
-            int declaredTotal = out ? len : len + 6;   // 发帧 logs total, 收帧 logs body length
-            boolean truncated = bodyBytes + 6 < declaredTotal;
-            if (bodyBytes + 6 > declaredTotal) {
-                c.badLen++;
-                bad++;
-                if (samples.size() < 5) samples.add(id + " " + op + " declared=" + declaredTotal + " body=" + bodyBytes);
-            }
-            if (truncated) c.truncated++;
-            if (msg.contains("已加密")) c.crypted++;
-            if (out) { c.tx++; c.txBytes += declaredTotal; } else { c.rx++; c.rxBytes += declaredTotal; }
-            c.ops.merge(op, 1, Integer::sum);
-            if (c.timeline.size() < 12) {
-                c.timeline.add((out ? "-> " : "<- ") + op + " len=" + len + " @" + time.substring(11));
+        try (BufferedReader reader = Files.newBufferedReader(log, StandardCharsets.UTF_8)) {
+            for (String line; (line = reader.readLine()) != null;) {
+                lines++;
+                Matcher lm = LINE.matcher(line);
+                if (!lm.matches()) continue;
+                String time = lm.group(1);
+                String msg = lm.group(5);
+                Matcher fm = FRAME.matcher(msg);
+                if (!fm.find()) continue;
+                frames++;
+                boolean out = fm.group(1).equals("发帧");
+                String op = "0x" + fm.group(2).toUpperCase(Locale.ROOT);
+                int len;
+                try { len = Integer.parseInt(fm.group(3)); }
+                catch (NumberFormatException e) { bad++; continue; }
+                String body = fm.group(4);
+                Matcher cm = CONN.matcher(msg);
+                String id = cm.find() ? cm.group(1) + "#" + cm.group(2) : "?";
+                Conn c = conns.computeIfAbsent(id, k -> { Conn n = new Conn(); n.id = k; return n; });
+                if (c.first == null) c.first = time;
+                c.last = time;
+                int bodyBytes = body.length() / 2;
+                int declaredTotal = out ? len : len + 6;   // 发帧 logs total, 收帧 logs body length
+                boolean truncated = bodyBytes + 6 < declaredTotal;
+                if ((body.length() & 1) != 0 || bodyBytes + 6 > declaredTotal) {
+                    c.badLen++;
+                    bad++;
+                    if (samples.size() < 5) samples.add(id + " " + op + " declared=" + declaredTotal + " body=" + bodyBytes);
+                }
+                if (truncated) c.truncated++;
+                if (msg.contains("已加密")) c.crypted++;
+                if (out) { c.tx++; c.txBytes += declaredTotal; } else { c.rx++; c.rxBytes += declaredTotal; }
+                c.ops.merge(op, 1, Integer::sum);
+                if (c.timeline.size() < 12) {
+                    c.timeline.add((out ? "-> " : "<- ") + op + " len=" + len + " @" + time.substring(11));
+                }
             }
         }
         System.out.println("== server.log ==");
@@ -94,15 +96,19 @@ public final class TraceAnalyzer {
             Path up = Path.of(args[1]);
             int n = 0, ubad = 0;
             TreeMap<String, Integer> hist = new TreeMap<>();
-            for (String line : Files.readAllLines(up, StandardCharsets.UTF_8)) {
-                if (!line.contains("\"op\"")) continue;
-                n++;
-                Matcher m = Pattern.compile("\"op\":\"(0x[0-9A-Fa-f]+)\",\"len\":(\\d+),\"hex\":\"([0-9A-Fa-f]*)\"").matcher(line);
-                if (!m.find()) { ubad++; continue; }
-                int declared = Integer.parseInt(m.group(2));
-                int actual = m.group(3).length() / 2;
-                if (declared != actual) ubad++;
-                hist.merge(m.group(1).toUpperCase(Locale.ROOT), 1, Integer::sum);
+            try (BufferedReader reader = Files.newBufferedReader(up, StandardCharsets.UTF_8)) {
+                for (String line; (line = reader.readLine()) != null;) {
+                    if (!line.contains("\"op\"")) continue;
+                    n++;
+                    Matcher m = Pattern.compile("\"op\":\"(0x[0-9A-Fa-f]+)\",\"len\":(\\d+),\"hex\":\"([0-9A-Fa-f]*)\"").matcher(line);
+                    if (!m.find()) { ubad++; continue; }
+                    int declared;
+                    try { declared = Integer.parseInt(m.group(2)); }
+                    catch (NumberFormatException e) { ubad++; continue; }
+                    int actual = m.group(3).length() / 2;
+                    if ((m.group(3).length() & 1) != 0 || declared != actual) ubad++;
+                    hist.merge(m.group(1).toUpperCase(Locale.ROOT), 1, Integer::sum);
+                }
             }
             System.out.println("== uplink.jsonl ==");
             System.out.println("records=" + n + " lengthMismatch=" + ubad + " distinctOps=" + hist.size());

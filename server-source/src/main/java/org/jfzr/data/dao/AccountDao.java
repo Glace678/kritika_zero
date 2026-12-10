@@ -14,36 +14,31 @@ public final class AccountDao {
     this.db = var1;
   }
 
-  public AccountDao.Account findOrCreate(String var1, String var2) {
-    try {
-      AccountDao.Account var8;
-      try (Connection var3 = this.db.open()) {
-        try (PreparedStatement var4 = var3.prepareStatement("SELECT id, login, publisher, banned, cash_point FROM account WHERE login = ?")) {
-          var4.setString(1, var1);
-
-          try (ResultSet var5 = var4.executeQuery()) {
-            if (var5.next()) {
-              return new AccountDao.Account(var5.getLong(1), var5.getString(2), var5.getString(3), var5.getInt(4) != 0, var5.getInt(5));
-            }
-          }
-        }
-
-        try (PreparedStatement var20 = var3.prepareStatement("INSERT INTO account(login, password_hash, publisher) VALUES(?,?,?)", 1)) {
-          var20.setString(1, var1);
-          var20.setString(2, sha256(var2 == null ? "" : var2));
-          var20.setString(3, "tencent");
-          var20.executeUpdate();
-
-          try (ResultSet var21 = var20.getGeneratedKeys()) {
-            long var6 = var21.next() ? var21.getLong(1) : 0L;
-            var8 = new AccountDao.Account(var6, var1, "tencent", false, 0);
-          }
-        }
+  public Account findOrCreate(String login, String password) {
+    try (Connection c = db.open()) {
+      Account existing = findByLogin(c, login);
+      if (existing != null) return existing;
+      try (PreparedStatement insert = c.prepareStatement(
+          "INSERT INTO account(login,password_hash,publisher) VALUES(?,?,'tencent') ON CONFLICT(login) DO NOTHING")) {
+        insert.setString(1, login);
+        insert.setString(2, sha256(password == null ? "" : password));
+        insert.executeUpdate();
       }
+      Account stored = findByLogin(c, login);
+      if (stored == null) throw new IllegalStateException("Account was not stored");
+      return stored;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Account lookup or creation failed", failure);
+    }
+  }
 
-      return var8;
-    } catch (Exception var19) {
-      throw new IllegalStateException("\u8d26\u53f7\u64cd\u4f5c\u5931\u8d25: " + var1, var19);
+  private static Account findByLogin(Connection c, String login) throws java.sql.SQLException {
+    try (PreparedStatement select = c.prepareStatement(
+        "SELECT id,login,publisher,banned,cash_point FROM account WHERE login=?")) {
+      select.setString(1, login);
+      try (ResultSet r = select.executeQuery()) {
+        return r.next() ? new Account(r.getLong(1), r.getString(2), r.getString(3), r.getInt(4) != 0, r.getInt(5)) : null;
+      }
     }
   }
 

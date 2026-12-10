@@ -166,7 +166,11 @@ public final class AccountWalletCheckoutStore {
         txnStatement.execute("COMMIT");
         return new FeatureService.Result(true, "OK", "购买成功", remainingCash);
       } catch (Exception innerFailure) {
-        txnStatement.execute("ROLLBACK");
+        try {
+          txnStatement.execute("ROLLBACK");
+        } catch (java.sql.SQLException rollbackFailure) {
+          innerFailure.addSuppressed(rollbackFailure);
+        }
         throw innerFailure;
       }
     } catch (Exception failure) {
@@ -200,8 +204,11 @@ public final class AccountWalletCheckoutStore {
     }
   }
 
-  /** 原子扣减账号普通点券（仅当余额充足时扣减成功）。 */
+  /** 原子扣减账号普通点券（仅当余额充足且扣减额为正时扣减成功）。 */
   public boolean deductCash(long accountId, int amount) {
+    if (amount <= 0) {
+      return false;
+    }
     try (Connection connection = this.database.open();
         PreparedStatement statement = connection.prepareStatement(
             "UPDATE account SET cash_point = cash_point - ? WHERE id=? AND cash_point >= ?")) {

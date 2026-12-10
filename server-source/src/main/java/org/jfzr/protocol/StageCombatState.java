@@ -34,6 +34,9 @@ public final class StageCombatState {
   private final WaveSpawnAdvanceTracker waveTracker = new WaveSpawnAdvanceTracker();
   private final HitDamageScoreTracker hitTracker = new HitDamageScoreTracker();
   private final StageClearSettlementSnapshot settlementSnapshot = new StageClearSettlementSnapshot();
+  private volatile boolean settleSent;
+  private volatile boolean settlementRequested;
+  private long settlementVersion;
   /** 构造独立房间的战斗状态门面实例。 */
   public StageCombatState() {
     this.registerToughnessHook(new org.jfzr.combat.p5.MultiStageToughnessController());
@@ -180,10 +183,41 @@ public final class StageCombatState {
   public synchronized int bossSerial() { return this.settlementSnapshot.bossSerial(); }
 
   /** 判断通关结算是否已触发。 */
-  public synchronized boolean settlementDone() { return this.settlementSnapshot.settlementDone(); }
+  public synchronized boolean settlementDone() {
+    syncSettlementFlags();
+    return this.settleSent;
+  }
+
+  /** 预占一次通关结算触发权并返回单调版本号（无待结算请求时返回 -1）。 */
+  public synchronized long reserveSettlement() {
+    syncSettlementFlags();
+    if (!this.settlementRequested) {
+      return -1L;
+    }
+    this.settlementRequested = false;
+    return ++this.settlementVersion;
+  }
+
+  /** 若预占后的结算下发失败，按原版本号归还结算请求标记以便重试。 */
+  public synchronized void retrySettlement(long claim) {
+    syncSettlementFlags();
+    if (claim == this.settlementVersion && this.settleSent) {
+      this.settlementRequested = true;
+    }
+  }
 
   /** 原子消费并返回通关结算请求标记。 */
-  public synchronized boolean takeSettlementRequested() { return this.settlementSnapshot.takeSettlementRequested(); }
+  public synchronized boolean takeSettlementRequested() { return this.reserveSettlement() >= 0L; }
+
+  private void syncSettlementFlags() {
+    if (this.settlementSnapshot.settlementDone()) {
+      this.settleSent = true;
+    }
+    if (this.settlementSnapshot.hasPendingSettlement()) {
+      this.settlementRequested = true;
+      this.settlementSnapshot.clearPendingSettlement();
+    }
+  }
 
   /** 切换当前扇区并同步刷新预加载分类状态。 */
   public synchronized void setCurrentSector(Session session, String sectorId) {
@@ -206,7 +240,9 @@ public final class StageCombatState {
 
   /** 处理权威怪物死亡并触发清场或结算判定。 */
   public synchronized boolean onMonsterDeath(Session session, int monsterSerial) {
-    return this.settlementSnapshot.onMonsterDeath(session, monsterSerial, this.waveTracker, this.hitTracker.toughness());
+    boolean changed = this.settlementSnapshot.onMonsterDeath(session, monsterSerial, this.waveTracker, this.hitTracker.toughness());
+    syncSettlementFlags();
+    return changed;
   }
 
   /** 计算已清扇区重入时剔除基础刷怪帧后的帧区间。 */
@@ -216,17 +252,23 @@ public final class StageCombatState {
 
   /** 处理客户端销毁 Actor 确认事件。 */
   public synchronized boolean onActorDestroyed(Session session, int actorSerial) {
-    return this.settlementSnapshot.onActorDestroyed(
+    boolean changed = this.settlementSnapshot.onActorDestroyed(
         session, actorSerial, this.hitTracker.hasAuthoritativeFormulas(), this.waveTracker);
+    syncSettlementFlags();
+    return changed;
   }
 
   /** 执行扇区清场门槛与领主结算检测。 */
   public synchronized boolean sendSectorClearProbe(Session session, String triggerSource) {
-    return this.settlementSnapshot.sendSectorClearProbe(session, triggerSource, this.waveTracker);
+    boolean changed = this.settlementSnapshot.sendSectorClearProbe(session, triggerSource, this.waveTracker);
+    syncSettlementFlags();
+    return changed;
   }
 
   /** 重置进入新扇区时的全部怪物存活、伤害窗口与结算标记。 */
   public synchronized void resetSectorClear() {
+    this.settleSent = false;
+    this.settlementRequested = false;
     this.settlementSnapshot.resetSectorState();
     this.waveTracker.resetForNewSector();
     this.hitTracker.resetForNewSector();

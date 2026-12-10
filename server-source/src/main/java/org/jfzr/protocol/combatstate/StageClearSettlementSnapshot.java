@@ -25,6 +25,7 @@ public final class StageClearSettlementSnapshot {
   private volatile boolean bossDead;
   private volatile boolean settleSent;
   private volatile boolean settlementRequested;
+  private long settlementVersion;
   private ChaosTower tower;
 
   /** 返回当前房间绑定的混沌之塔实例（非爬塔关卡为 {@code null}）。 */
@@ -78,11 +79,31 @@ public final class StageClearSettlementSnapshot {
   /** 判断本局通关结算是否已触发。 */
   public boolean settlementDone() { return this.settleSent; }
 
+  /** 判断当前是否存在待消费的通关结算请求。 */
+  public boolean hasPendingSettlement() { return this.settlementRequested; }
+
+  /** 清空待消费的通关结算请求标记（由门面统一接管预占版本号）。 */
+  public void clearPendingSettlement() { this.settlementRequested = false; }
+
+  /** 预占一次通关结算触发权并返回单调版本号（无待结算请求时返回 -1）。 */
+  public long reserveSettlement() {
+    if (!this.settlementRequested) {
+      return -1L;
+    }
+    this.settlementRequested = false;
+    return ++this.settlementVersion;
+  }
+
+  /** 若预占后的结算下发失败，按原版本号归还结算请求标记以便重试。 */
+  public void retrySettlement(long claim) {
+    if (claim == this.settlementVersion && this.settleSent) {
+      this.settlementRequested = true;
+    }
+  }
+
   /** 原子消费并返回通关结算请求标记（确保结算序列仅下发一次）。 */
   public boolean takeSettlementRequested() {
-    boolean requested = this.settlementRequested;
-    this.settlementRequested = false;
-    return requested;
+    return reserveSettlement() >= 0L;
   }
 
   /** 切换当前扇区并在扇区变更时触发重置与基础怪预加载分类统计。 */

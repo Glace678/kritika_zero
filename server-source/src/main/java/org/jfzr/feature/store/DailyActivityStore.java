@@ -3,11 +3,18 @@ package org.jfzr.feature.store;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.DateTimeException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Function;
 import org.jfzr.data.Database;
+import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.WriteTxn;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -137,33 +144,93 @@ public final class DailyActivityStore {
     }
   }
 
+  /** 按营业日刷新并返回角色每日免费复活石额度（与主干 {@code DailyGrants} 事务语义一致）。 */
+  public long dailyRevival(
+      long roleId,
+      LocalDateTime stamp,
+      LocalDate day,
+      Function<String, LocalDate> legacyDayParser) {
+    try (Connection connection = this.database.open(); WriteTxn txn = new WriteTxn(connection)) {
+      long balance;
+      LocalDate marker = null;
+      try (PreparedStatement query = connection.prepareStatement(
+          "SELECT revive_stone_daily,revive_daily_date,daily_time FROM game_character WHERE id=?")) {
+        query.setLong(1, roleId);
+        try (ResultSet rows = query.executeQuery()) {
+          if (!rows.next()) {
+            return 0L;
+          }
+          balance = rows.getLong(1);
+          String rawDate = rows.getString(2);
+          if (rawDate != null) {
+            try {
+              marker = LocalDate.parse(rawDate);
+            } catch (DateTimeException ignored) {
+              // Older installations may only have daily_time populated.
+            }
+          }
+          LocalDate legacyDay = legacyDayParser.apply(rows.getString(3));
+          if (legacyDay != null && (marker == null || marker.isBefore(legacyDay))) {
+            marker = legacyDay;
+          }
+        }
+      }
+      if (marker == null || marker.isBefore(day)) {
+        balance = DailyGrants.DAILY_REVIVE;
+        try (PreparedStatement update = connection.prepareStatement(
+            "UPDATE game_character SET revive_stone_daily=?,revive_daily_date=?,daily_time=? WHERE id=?")) {
+          update.setLong(1, balance);
+          update.setString(2, day.toString());
+          update.setString(
+              3, stamp.withNano(0).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+          update.setLong(4, roleId);
+          if (update.executeUpdate() != 1) {
+            throw new SQLException("Missing character");
+          }
+        }
+      }
+      txn.commit();
+      return balance;
+    } catch (SQLException failure) {
+      log.warn("[daily] character grant rolled back", failure);
+      return 0L;
+    }
+  }
+
+  private static String safeDailyTable(String tableName) {
+    if ("account".equals(tableName) || "game_character".equals(tableName)) {
+      return tableName;
+    }
+    throw new IllegalArgumentException("Unsupported daily_time table: " + tableName);
+  }
+
   /** 读取目标表（{@code account} 或 {@code game_character}）记录的最近每日结算时间戳。 */
   public String dailyTime(String tableName, long recordId) {
-    String idColumn = "id";
+    String verifiedTable = safeDailyTable(tableName);
     try (Connection connection = this.database.open();
         PreparedStatement statement = connection.prepareStatement(
-            "SELECT daily_time FROM " + tableName + " WHERE " + idColumn + "=?")) {
+            "SELECT daily_time FROM " + verifiedTable + " WHERE id=?")) {
       statement.setLong(1, recordId);
       try (ResultSet resultSet = statement.executeQuery()) {
         return resultSet.next() ? resultSet.getString(1) : null;
       }
     } catch (Exception failure) {
-      log.warn("[daily] 读取 {} 失败: {}", tableName, failure.getMessage());
+      log.warn("[daily] 读取 {} 失败: {}", verifiedTable, failure.getMessage());
       return null;
     }
   }
 
   /** 更新目标表（{@code account} 或 {@code game_character}）的每日结算时间戳。 */
   public void setDailyTime(String tableName, long recordId, String timestamp) {
-    String idColumn = "id";
+    String verifiedTable = safeDailyTable(tableName);
     try (Connection connection = this.database.open();
         PreparedStatement statement = connection.prepareStatement(
-            "UPDATE " + tableName + " SET daily_time=? WHERE " + idColumn + "=?")) {
+            "UPDATE " + verifiedTable + " SET daily_time=? WHERE id=?")) {
       statement.setString(1, timestamp);
       statement.setLong(2, recordId);
       statement.executeUpdate();
     } catch (Exception failure) {
-      log.warn("[daily] 写入 {} 失败: {}", tableName, failure.getMessage());
+      log.warn("[daily] 写入 {} 失败: {}", verifiedTable, failure.getMessage());
     }
   }
 

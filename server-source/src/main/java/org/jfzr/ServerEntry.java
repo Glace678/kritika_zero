@@ -1,0 +1,74 @@
+package org.jfzr;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.data.Locale;
+import org.jfzr.data.sdb.LocalizeImporter;
+import org.jfzr.data.sdb.RelationBuilder;
+import org.jfzr.data.sdb.SdbImporter;
+
+/** Dispatch offline maintenance before a live gameplay context can open the catalog. */
+public final class ServerEntry {
+  private ServerEntry() { }
+
+  public static void main(String[] args) throws Exception {
+    if (!Arrays.asList(args).contains("--import-sdb")) {
+      Bootstrap.main(args);
+      return;
+    }
+    if (args.length != 1) throw new IllegalArgumentException("--import-sdb must run alone");
+    importFresh(ServerConfig.load());
+  }
+
+  private static void importFresh(ServerConfig config) throws Exception {
+    Path root = Path.of(config.effectiveResourceRoot()).toAbsolutePath().normalize();
+    Path catalog = root.resolve("Common/Database");
+    if (!Files.isDirectory(catalog)) throw new IllegalArgumentException("Missing resource catalog: " + catalog);
+    Path target = Path.of(config.databasePath()).toAbsolutePath().normalize();
+    Files.createDirectories(target.getParent());
+    requireUnused(target);
+    Path staging = Files.createTempDirectory(target.getParent(), ".sdb-build-");
+    Path staged = staging.resolve("catalog.db");
+    Database db = new Database(staged.toString(), config.soloBalance());
+    try {
+      db.applySchema();
+      var imported = new SdbImporter(db).importAll(catalog);
+      if (imported.isEmpty()) throw new IllegalStateException("No catalog rows were imported");
+      Locale.load(root.toString());
+      new LocalizeImporter(db).localizeAll();
+      new RelationBuilder(db).build();
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        try (var check = sql.executeQuery("PRAGMA integrity_check")) {
+          if (!check.next() || !"ok".equals(check.getString(1))) throw new IllegalStateException("Catalog integrity check failed");
+        }
+      }
+      System.out.println("Catalog tables imported: " + imported.size());
+    } catch (Exception ex) {
+      throw new IllegalStateException("Import failed; work retained in " + staging, ex);
+    } finally {
+      db.close();
+    }
+    // Never promote uncheckpointed WAL changes or overwrite an existing save.
+    Path wal = staging.resolve("catalog.db-wal");
+    if (Files.exists(wal) && Files.size(wal) > 0) throw new IllegalStateException("Uncheckpointed database: " + staging);
+    requireUnused(target);
+    // Both names are on the same volume. Hard-link publication is atomic and cannot replace a race winner.
+    Files.createLink(target, staged);
+    Files.delete(staged);
+    Files.deleteIfExists(wal);
+    Files.deleteIfExists(staging.resolve("catalog.db-shm"));
+    Files.delete(staging);
+    System.out.println("Validated catalog written to " + target);
+  }
+
+  private static void requireUnused(Path target) throws Exception {
+    for (String suffix : new String[]{"", "-wal", "-shm", "-journal"}) {
+      Path candidate = Path.of(target.toString() + suffix);
+      if (Files.exists(candidate, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        throw new java.nio.file.FileAlreadyExistsException(candidate.toString());
+    }
+  }
+}

@@ -28,7 +28,7 @@ public final class EquipmentCodec {
     } else {
       ByteArrayOutputStream var5 = new ByteArrayOutputStream();
       var5.write(var0, 6, 20);
-      string(var5, var1);
+      string(var5, var1 == null ? var4.grade : var1);
       u32(var5, Float.floatToIntBits(var2 == null ? var4.durability : var2));
       floatMap(var5, 64627, var3 == null ? var4.status : var3);
       return replace(var0, 6, var4.tail, var5.toByteArray());

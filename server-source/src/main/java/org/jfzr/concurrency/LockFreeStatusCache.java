@@ -5,12 +5,13 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.Iterator;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Lock-free bounded status snapshot cache with per-character eviction index and
+ * Lock-free bounded status snapshot cache with atomic per-character eviction index and
  * ThreadLocal SHA-256 digest reuse.
  */
 public final class LockFreeStatusCache<V> {
@@ -23,8 +24,10 @@ public final class LockFreeStatusCache<V> {
         }
       });
 
+  private record Entry<V>(long characterId, V value) {}
+
   private final int maxEntries;
-  private final ConcurrentHashMap<String, V> entries = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, Entry<V>> entries = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<Long, Set<String>> characterKeys = new ConcurrentHashMap<>();
 
   public LockFreeStatusCache(int maxEntries) {
@@ -32,7 +35,11 @@ public final class LockFreeStatusCache<V> {
   }
 
   public V get(String cacheKey) {
-    return cacheKey == null ? null : entries.get(cacheKey);
+    if (cacheKey == null) {
+      return null;
+    }
+    Entry<V> entry = entries.get(cacheKey);
+    return entry == null ? null : entry.value();
   }
 
   public void put(long characterId, String cacheKey, V value) {
@@ -41,11 +48,18 @@ public final class LockFreeStatusCache<V> {
     if (entries.size() >= maxEntries) {
       pruneBatch();
     }
-    entries.put(cacheKey, value);
     if (characterId > 0L) {
-      characterKeys
-          .computeIfAbsent(characterId, ignored -> ConcurrentHashMap.newKeySet())
-          .add(cacheKey);
+      // Atomic compute on characterKeys prevents put() vs evictCharacter() orphan races.
+      characterKeys.compute(
+          characterId,
+          (id, set) -> {
+            Set<String> target = set != null ? set : ConcurrentHashMap.newKeySet();
+            entries.put(cacheKey, new Entry<>(characterId, value));
+            target.add(cacheKey);
+            return target;
+          });
+    } else {
+      entries.put(cacheKey, new Entry<>(0L, value));
     }
   }
 
@@ -53,18 +67,19 @@ public final class LockFreeStatusCache<V> {
     if (characterId <= 0L) {
       return 0;
     }
-    Set<String> keys = characterKeys.remove(characterId);
-    if (keys == null || keys.isEmpty()) {
-      return 0;
-    }
-    int removed = 0;
-    for (String key : keys) {
-      if (entries.remove(key) != null) {
-        removed++;
-      }
-    }
-    keys.clear();
-    return removed;
+    int[] removed = new int[1];
+    characterKeys.computeIfPresent(
+        characterId,
+        (id, keys) -> {
+          for (String key : keys) {
+            if (entries.remove(key) != null) {
+              removed[0]++;
+            }
+          }
+          keys.clear();
+          return null;
+        });
+    return removed[0];
   }
 
   public void clear() {
@@ -83,18 +98,32 @@ public final class LockFreeStatusCache<V> {
   private void pruneBatch() {
     int targetRemove = Math.max(16, maxEntries / 8);
     int removed = 0;
-    Iterator<String> it = entries.keySet().iterator();
+    Iterator<Map.Entry<String, Entry<V>>> it = entries.entrySet().iterator();
     while (it.hasNext() && removed < targetRemove) {
-      it.next();
-      it.remove();
-      removed++;
+      Map.Entry<String, Entry<V>> current = it.next();
+      String key = current.getKey();
+      long charId = current.getValue().characterId();
+      if (entries.remove(key, current.getValue())) {
+        removed++;
+        if (charId > 0L) {
+          characterKeys.computeIfPresent(
+              charId,
+              (id, keys) -> {
+                keys.remove(key);
+                return keys.isEmpty() ? null : keys;
+              });
+        }
+      }
     }
   }
 
   public static String sha256Hex(String payload) {
+    return sha256Hex(payload.getBytes(StandardCharsets.UTF_8));
+  }
+
+  public static String sha256Hex(byte[] rawBytes) {
     MessageDigest digest = SHA256_LOCAL.get();
     digest.reset();
-    byte[] raw = digest.digest(payload.getBytes(StandardCharsets.UTF_8));
-    return HexFormat.of().formatHex(raw);
+    return HexFormat.of().formatHex(digest.digest(rawBytes));
   }
 }

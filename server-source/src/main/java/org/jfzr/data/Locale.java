@@ -9,91 +9,114 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Lock-free immutable snapshot publisher for localized zh-Hans dictionary entries.
+ * Lock-free localized string table backed by an immutable volatile Map snapshot.
  */
 public final class Locale {
   private static final Logger log = LoggerFactory.getLogger(Locale.class);
-  private static volatile Map<String, String> SNAPSHOT = Map.of();
+  private static volatile Map<String, String> MAP = Map.of();
   private static volatile boolean loaded;
-  private static final AtomicReference<CountDownLatch> LOADING_LATCH = new AtomicReference<>();
+  private static volatile CountDownLatch loadingLatch;
+  private static volatile Thread loadingThread;
 
   private Locale() {}
 
-  public static void preloadAsync(String resourceRoot) {
-    if (resourceRoot != null && !resourceRoot.isBlank()) {
-      loadAsync(Path.of(resourceRoot));
+  public static synchronized void preloadAsync(String root) {
+    if (loaded || loadingLatch != null) {
+      return;
     }
-  }
-
-  public static Thread loadAsync(Path resourceRoot) {
-    CountDownLatch fresh = new CountDownLatch(1);
-    if (!LOADING_LATCH.compareAndSet(null, fresh)) {
-      Thread noop = new Thread(Locale::awaitLoaded, "jfzr-locale-waiter");
-      noop.setDaemon(true);
-      noop.start();
-      return noop;
-    }
-    Thread loader =
+    CountDownLatch latch = new CountDownLatch(1);
+    loadingLatch = latch;
+    Thread worker =
         new Thread(
             () -> {
               try {
-                if (!loaded && resourceRoot != null) {
-                  loadFromFile(resourceRoot);
-                }
+                loadSync(root);
               } finally {
-                fresh.countDown();
+                synchronized (Locale.class) {
+                  loadingLatch = null;
+                  loadingThread = null;
+                  latch.countDown();
+                }
               }
             },
             "jfzr-locale-loader");
-    loader.setDaemon(true);
-    loader.start();
-    return loader;
+    worker.setDaemon(true);
+    loadingThread = worker;
+    worker.start();
+  }
+
+  public static synchronized Thread loadAsync(Path resourceRoot) {
+    if (resourceRoot != null) {
+      preloadAsync(resourceRoot.toString());
+    }
+    Thread active = loadingThread;
+    if (active != null) {
+      return active;
+    }
+    Thread done = new Thread(() -> {}, "jfzr-locale-ready");
+    done.setDaemon(true);
+    done.start();
+    return done;
   }
 
   private static void awaitLoaded() {
-    CountDownLatch latch = LOADING_LATCH.get();
-    if (latch != null && latch.getCount() > 0) {
+    CountDownLatch latch = loadingLatch;
+    if (latch == null) {
+      return;
+    }
+    boolean interrupted = false;
+    while (true) {
       try {
         latch.await();
-      } catch (InterruptedException ie) {
-        Thread.currentThread().interrupt();
+        break;
+      } catch (InterruptedException ignored) {
+        interrupted = true;
       }
     }
-  }
-
-  public static void load(String resourceRoot) {
-    if (resourceRoot != null && !resourceRoot.isBlank()) {
-      load(Path.of(resourceRoot));
+    if (interrupted) {
+      Thread.currentThread().interrupt();
     }
   }
 
-  public static void load(Path resourceRoot) {
-    if (LOADING_LATCH.get() != null) {
+  public static void load(String root) {
+    while (true) {
+      synchronized (Locale.class) {
+        if (loaded) {
+          return;
+        }
+        if (loadingLatch == null) {
+          loadSync(root);
+          return;
+        }
+      }
       awaitLoaded();
-      if (loaded) return;
-    }
-    if (!loaded && resourceRoot != null) {
-      loadFromFile(resourceRoot);
     }
   }
 
-  private static void loadFromFile(Path resourceRoot) {
-    Path file = resourceRoot.resolve("Common").resolve("Database").resolve("FontConfig_zh-Hans.txt");
+  public static void load(Path root) {
+    if (root != null) {
+      load(root.toString());
+    }
+  }
+
+  private static void loadSync(String rootDir) {
+    if (loaded || rootDir == null || rootDir.isBlank()) {
+      return;
+    }
+    Path file = Path.of(rootDir).resolve("Common").resolve("Database").resolve("FontConfig_zh-Hans.txt");
     if (!Files.isRegularFile(file)) {
-      loaded = true;
       log.warn("中文本地化文件不存在: {} —— 中文名将不可用", file.toAbsolutePath());
       return;
     }
     long started = System.currentTimeMillis();
-    Map<String, String> local = new HashMap<>(524_288);
+    int count = 0;
+    Map<String, String> parsed = new HashMap<>(400_000);
     try (BufferedReader reader =
-        new BufferedReader(
-            new InputStreamReader(Files.newInputStream(file), StandardCharsets.UTF_8), 1_048_576)) {
+        new BufferedReader(new InputStreamReader(Files.newInputStream(file), StandardCharsets.UTF_8), 1048576)) {
       String line;
       while ((line = reader.readLine()) != null) {
         if (line.length() >= 8 && line.startsWith("tr ")) {
@@ -103,16 +126,19 @@ public final class Locale {
             int eq = line.indexOf('=', q2);
             if (eq >= 0) {
               int q3 = line.indexOf('"', eq);
-              int q4 = line.lastIndexOf('"');
-              if (q3 >= 0 && q4 > q3) {
-                String key = line.substring(q1 + 1, q2);
-                if (!key.isEmpty()) {
+              if (q3 >= 0) {
+                int q4 = line.lastIndexOf('"');
+                if (q4 > q3) {
+                  String key = line.substring(q1 + 1, q2);
                   String val =
                       line.substring(q3 + 1, q4)
                           .replace("\\n", "\n")
                           .replace("\\\"", "\"")
                           .replace("\\\\", "\\");
-                  local.put(key, val);
+                  if (!key.isEmpty()) {
+                    parsed.put(key, val);
+                    count++;
+                  }
                 }
               }
             }
@@ -123,43 +149,34 @@ public final class Locale {
       log.error("加载中文本地化失败: {}", ex.toString());
       return;
     }
-    SNAPSHOT = Collections.unmodifiableMap(local);
+
+    MAP = Collections.unmodifiableMap(parsed);
     loaded = true;
-    log.info(
-        "中文本地化载入 {} 条 ← {} ({} ms)",
-        local.size(),
-        file.toAbsolutePath(),
-        System.currentTimeMillis() - started);
+    log.info("中文本地化载入 {} 条 ← {} ({} ms)", count, file.toAbsolutePath(), System.currentTimeMillis() - started);
   }
 
   public static String zh(String key) {
     awaitLoaded();
-    return key != null && !key.isEmpty() ? SNAPSHOT.get(key) : null;
+    return key != null && !key.isEmpty() ? MAP.get(key) : null;
   }
 
   public static String zhOr(String key, String fallback) {
-    String found = zh(key);
-    return found != null ? found : fallback;
+    String hit = zh(key);
+    return hit != null ? hit : fallback;
   }
 
   public static Map<String, String> entries() {
     awaitLoaded();
-    return SNAPSHOT;
-  }
-
-  public static int size() {
-    awaitLoaded();
-    return SNAPSHOT.size();
+    return Collections.unmodifiableMap(MAP);
   }
 
   public static boolean isLoaded() {
     awaitLoaded();
-    return loaded && !SNAPSHOT.isEmpty();
+    return loaded;
   }
 
-  public static void clear() {
-    SNAPSHOT = Map.of();
-    loaded = false;
-    LOADING_LATCH.set(null);
+  public static int size() {
+    awaitLoaded();
+    return MAP.size();
   }
 }

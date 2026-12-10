@@ -15,9 +15,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.Map.Entry;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterProgressDao;
 import org.jfzr.data.dao.CharacterProgressionDao;
@@ -35,8 +33,6 @@ import org.jfzr.game.StageCombatPowerCalculator;
 import org.jfzr.session.Session;
 
 public final class RoleBusinessFrames {
-  private static final AtomicInteger NEXT_SCENE_ACTOR = new AtomicInteger(1);
-  private static final Set<Integer> SCENE_ACTORS = ConcurrentHashMap.newKeySet();
   private final GameContext ctx;
 
   public RoleBusinessFrames(GameContext var1) {
@@ -47,30 +43,9 @@ public final class RoleBusinessFrames {
     return Set.of(15240, 15724, 56648, 2862, 3064).contains(var0) || RolePartialNativeCodec.OPCODES.contains(var0);
   }
 
-  private boolean sceneSerialInUse(int candidate) {
-    return this.ctx.sessions().all().stream().anyMatch(session -> session.playerSerial() == candidate);
-  }
-
   public RoleBusinessFrames.Scene scene(Session var1, float[] var2) {
     if (var1 != null && var1.characterId() > 0 && var2 != null && var2.length == 3) {
-      int var3;
-      synchronized (var1) {
-        var3 = var1.playerSerial();
-        if (var3 != 0) {
-          SCENE_ACTORS.add(var3);
-        } else {
-          int var5;
-          do {
-            var5 = NEXT_SCENE_ACTOR.getAndIncrement();
-            if (var5 < 1 || var5 >= 500000) {
-              throw new IllegalStateException("Player scene serial namespace exhausted");
-            }
-          } while (this.sceneSerialInUse(var5) || !SCENE_ACTORS.add(var5));
-
-          var3 = var5;
-          var1.playerSerial(var5);
-        }
-      }
+      int var3 = this.ctx.sessions().sceneSerial(var1);
 
       HashMap var4 = new HashMap();
 

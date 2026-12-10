@@ -70,7 +70,7 @@ public final class LoadingGate {
   public boolean open(String var1) {
     if (MODE == LoadingGate.Mode.OFF) {
       return false;
-    } else if (this.windowOpen) {
+    } else if (this.isOpen()) {
       log.info("[loading-gate] \u00b7\u5df2\u5728\u7a97\u53e3\u5185\uff08{}\uff09\uff0c\u4e0d\u91cd\u7f6e\u8d77\u70b9", var1);
       return false;
     } else {
@@ -83,7 +83,7 @@ public final class LoadingGate {
   }
 
   public int close(Session var1, LoadingGate.Sender var2, String var3) {
-    if (MODE != LoadingGate.Mode.OFF && this.windowOpen) {
+    if (MODE != LoadingGate.Mode.OFF && this.isOpen()) {
       long var4 = System.currentTimeMillis() - this.openedAt;
       int var6 = this.bodies.size();
       this.windowOpen = false;
@@ -103,6 +103,9 @@ public final class LoadingGate {
           }
         } finally {
           this.flushing = false;
+          this.ops.clear();
+          this.bodies.clear();
+          this.order.clear();
         }
       }
 
@@ -139,7 +142,7 @@ public final class LoadingGate {
         "[loading-gate] \u26a0 \u7a97\u53e3\u8d85\u65f6\uff08>{}ms\uff09\u672a\u6536\u5230\u5ba2\u6237\u7aef\u5c31\u7eea\u4e0a\u62a5\uff0c\u89c6\u4e3a\u7ed3\u675f",
         TIMEOUT_MS
       );
-      this.windowOpen = false;
+      this.discard("load window expired");
       return false;
     } else {
       return true;

@@ -8,12 +8,14 @@ import io.netty.util.AttributeKey;
 import org.jfzr.crypto.ICryptor;
 
 /**
- * Low-GC outbound frame coalescer backed by Netty pooled ByteBufs and a ThreadLocal
- * scratch buffer, while preserving Phase 4 flush-count telemetry.
+ * Low-GC outbound frame batcher & coalescer backed by Netty pooled ByteBufs and a ThreadLocal
+ * scratch buffer. Preserves Phase 4 per-frame write() boundaries (Phase4TransportRegression)
+ * while offering coalesced writeFrame() for high-frequency hot paths, with deterministic
+ * ByteBuf release on channel close.
  */
 public final class WriteBatchScope implements AutoCloseable {
   private static final int FRAME_LIMIT = 32;
-  private static final int BYTE_LIMIT = 32 * 1024;
+  private static final int BYTE_LIMIT = 64 * 1024;
   private static final int INITIAL_COALESCE_BYTES = 2048;
   private static final int MAX_SCRATCH_RETAIN = 65_536;
   private static final AttributeKey<State> KEY =
@@ -40,13 +42,47 @@ public final class WriteBatchScope implements AutoCloseable {
     return new WriteBatchScope(channel, state(channel));
   }
 
+  /**
+   * Queues a single encoded wire frame preserving exact outbound ByteBuf boundaries
+   * while amortizing channel flush syscalls across the enclosing batch scope.
+   */
   public static void write(Channel channel, byte[] bytes) {
-    if (bytes == null) return;
-    writeBytes(channel, bytes, 0, bytes.length);
+    if (channel == null || bytes == null) {
+      return;
+    }
+    checkOwner(channel);
+    State state = state(channel);
+    // Preserve strict FIFO ordering if any coalesced frames are pending.
+    if (state.coalesced != null) {
+      emitCoalesced(channel, state);
+    }
+    state.totalFrames++;
+    ByteBuf out = channel.alloc().ioBuffer(bytes.length);
+    out.writeBytes(bytes);
+    if (!ENABLED || state.depth == 0) {
+      state.totalFlushes++;
+      channel.writeAndFlush(out).addListener(WRITE_RESULT);
+      return;
+    }
+    if (state.pendingFrames > 0 && state.pendingBytes + bytes.length > BYTE_LIMIT) {
+      flush(channel, state);
+    }
+    channel.write(out).addListener(WRITE_RESULT);
+    state.pendingFrames++;
+    state.pendingBytes += bytes.length;
+    if (state.pendingFrames >= FRAME_LIMIT || state.pendingBytes >= BYTE_LIMIT) {
+      flush(channel, state);
+    }
   }
 
+  /**
+   * Coalesces bytes into a single pooled ByteBuf inside an active batch scope to minimize
+   * per-frame allocations on high-frequency frame bursts.
+   */
   public static void writeBytes(Channel channel, byte[] raw, int offset, int length) {
-    if (channel == null || raw == null || length <= 0) return;
+    if (channel == null || raw == null || length <= 0) {
+      return;
+    }
     checkOwner(channel);
     State state = state(channel);
     state.totalFrames++;
@@ -80,7 +116,9 @@ public final class WriteBatchScope implements AutoCloseable {
       int bodyOffset,
       int bodyLength,
       ICryptor downlinkCryptor) {
-    if (channel == null) return;
+    if (channel == null) {
+      return;
+    }
     int payloadLen = Math.max(0, bodyLength);
     int totalLen = 6 + payloadLen;
     if (totalLen > 65_535) {
@@ -104,10 +142,14 @@ public final class WriteBatchScope implements AutoCloseable {
 
   private static byte[] acquireScratch(int required) {
     byte[] buf = FRAME_SCRATCH.get();
-    if (buf.length >= required) return buf;
+    if (buf.length >= required) {
+      return buf;
+    }
     int nextCap = Math.max(required, buf.length << 1);
     byte[] grown = new byte[Math.min(Math.max(nextCap, required), MAX_SCRATCH_RETAIN)];
-    if (required <= MAX_SCRATCH_RETAIN) FRAME_SCRATCH.set(grown);
+    if (required <= MAX_SCRATCH_RETAIN) {
+      FRAME_SCRATCH.set(grown);
+    }
     return grown;
   }
 
@@ -124,8 +166,20 @@ public final class WriteBatchScope implements AutoCloseable {
     if (state == null) {
       state = new State();
       channel.attr(KEY).set(state);
+      final State bound = state;
+      channel.closeFuture().addListener(ignored -> releaseLeakedCoalesced(bound));
     }
     return state;
+  }
+
+  private static void releaseLeakedCoalesced(State state) {
+    ByteBuf leftover = state.coalesced;
+    state.coalesced = null;
+    state.pendingFrames = 0;
+    state.pendingBytes = 0;
+    if (leftover != null && leftover.refCnt() > 0) {
+      leftover.release();
+    }
   }
 
   private static void checkOwner(Channel channel) {
@@ -134,18 +188,28 @@ public final class WriteBatchScope implements AutoCloseable {
     }
   }
 
-  private static void flush(Channel channel, State state) {
-    if (state.pendingFrames == 0 || state.coalesced == null) return;
+  private static void emitCoalesced(Channel channel, State state) {
     ByteBuf pending = state.coalesced;
     state.coalesced = null;
-    state.pendingFrames = 0;
-    state.pendingBytes = 0;
-    state.totalFlushes++;
+    if (pending == null) {
+      return;
+    }
     if (pending.isReadable()) {
-      channel.writeAndFlush(pending).addListener(WRITE_RESULT);
+      channel.write(pending).addListener(WRITE_RESULT);
     } else {
       pending.release();
     }
+  }
+
+  private static void flush(Channel channel, State state) {
+    if (state.pendingFrames == 0 && state.coalesced == null) {
+      return;
+    }
+    emitCoalesced(channel, state);
+    state.pendingFrames = 0;
+    state.pendingBytes = 0;
+    state.totalFlushes++;
+    channel.flush();
   }
 
   public static Counts counts(Channel channel) {
@@ -162,8 +226,11 @@ public final class WriteBatchScope implements AutoCloseable {
   @Override
   public void close() {
     checkOwner(this.channel);
-    if (this.closed) return;
+    if (this.closed) {
+      return;
+    }
     if (this.state.depth != this.depth) {
+      releaseLeakedCoalesced(this.state);
       throw new IllegalStateException("Outbound batch scopes must close in reverse order");
     }
     this.closed = true;

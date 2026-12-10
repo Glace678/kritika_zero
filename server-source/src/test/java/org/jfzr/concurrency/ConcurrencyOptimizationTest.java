@@ -46,16 +46,53 @@ import org.jfzr.session.SessionManager;
  * SQLite WAL Read-Write Separation + Group-Commit Batching, and Netty Low-GC Framing.
  */
 public final class ConcurrencyOptimizationTest {
-  public record SyntheticGearItem(
-      String itemId, int enhanceLevel, Map<String, Double> statuses) {}
+  private static EquipmentSnapshot.Item syntheticItem(
+      String slot, String itemId, int enhanceLevel, Map<String, Float> statuses) {
+    return new EquipmentSnapshot.Item(
+        slot,
+        1L,
+        1L,
+        itemId,
+        null,
+        itemId.hashCode(),
+        1L,
+        35,
+        "RARE",
+        100.0f,
+        1,
+        statuses,
+        Map.of(),
+        100.0f,
+        enhanceLevel,
+        Map.of());
+  }
+
+  private static Path resolveResourceRoot(String[] args) {
+    if (args.length >= 1 && args[0] != null && !args[0].isBlank()) {
+      return Path.of(args[0]).toAbsolutePath().normalize();
+    }
+    String envRoot = System.getenv("JFZR_RESOURCE_ROOT");
+    if (envRoot != null && !envRoot.isBlank()) {
+      return Path.of(envRoot).toAbsolutePath().normalize();
+    }
+    for (Path candidate :
+        List.of(
+            Path.of("resource-minimal"),
+            Path.of("../resource-minimal"),
+            Path.of("../../../Resource"),
+            Path.of("E:/疾风之刃/Resource"),
+            Path.of("/var/tmp/kritika_work/runtime/Resource"))) {
+      if (Files.isDirectory(candidate.resolve("Common/Script/Formula"))) {
+        return candidate.toAbsolutePath().normalize();
+      }
+    }
+    return Path.of("resource-minimal").toAbsolutePath().normalize();
+  }
 
   private ConcurrencyOptimizationTest() {}
 
   public static void main(String[] args) throws Exception {
-    Path resourceRoot =
-        Path.of(args.length >= 1 ? args[0] : "/var/tmp/kritika_work/runtime/Resource")
-            .toAbsolutePath()
-            .normalize();
+    Path resourceRoot = resolveResourceRoot(args);
 
     Path tempDir = Files.createTempDirectory("s02-concurrency-test-");
     try {
@@ -119,11 +156,11 @@ public final class ConcurrencyOptimizationTest {
       SoloGuildProgress.learnSkill(db, 101L, "Guild_Buff_Skill_AttackPower", 3);
 
       PlayerStatusCalculator calculator = new PlayerStatusCalculator(db, resourceRoot);
-      List<Object> items =
+      List<EquipmentSnapshot.Item> items =
           List.of(
-              new SyntheticGearItem("TestBlade_2", 2, Map.of("AttackPower", 125.0, "CriticalRating", 15.5)),
-              new SyntheticGearItem("TestArmor_3", 3, Map.of("Armor", 40.0, "MaxHp", 350.0)));
-      EquipmentSnapshot gear = new EquipmentSnapshot(101L, items, "rev-gear-101", Map.of("MAIN_WEAPON", 0));
+              syntheticItem("MAIN_WEAPON", "TestBlade_2", 2, Map.of("AttackPower", 125.0f, "CriticalRating", 15.5f)),
+              syntheticItem("BODY", "TestArmor_3", 3, Map.of("Armor", 40.0f, "MaxHp", 350.0f)));
+      EquipmentSnapshot gear = new EquipmentSnapshot(101L, items, "rev-gear-101", Map.of("MAIN_WEAPON", 0, "BODY", 1));
 
       PlayerStatusCalculator.Result baseline = calculator.calculate("WARRIOR", 35, gear);
       if (baseline.value("AttackPower") <= 125.0 || baseline.revision().length() != 64) {
@@ -153,10 +190,10 @@ public final class ConcurrencyOptimizationTest {
                         new EquipmentSnapshot(
                             tempCharId,
                             List.of(
-                                new SyntheticGearItem(
-                                    "TestBlade_4", 4, Map.of("AttackPower", (double) (i + 1)))),
+                                syntheticItem(
+                                    "MAIN_WEAPON", "TestBlade_4", 4, Map.of("AttackPower", (float) (i + 1)))),
                             "rev-" + tempCharId,
-                            Map.of());
+                            Map.of("MAIN_WEAPON", 0));
                     PlayerStatusCalculator.Result er = calculator.calculate("ASSASSIN", 20 + (i % 30), ephemeral);
                     if (er.value("AttackPower") <= 0.0) {
                       throw new AssertionError("Invalid ephemeral AttackPower");

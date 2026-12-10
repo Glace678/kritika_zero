@@ -36,17 +36,21 @@ public final class AdminDbConsole {
   private AdminDbConsole() {
   }
 
-  public static void start(Database var0) {
-    if (FeatureConfig.ADMIN_CONSOLE) {
-      if (var0 != null) {
-        if (STARTED.compareAndSet(false, true)) {
-          Thread var1 = new Thread(() -> loop(var0), "admin-db-console");
-          var1.setDaemon(true);
-          var1.start();
-          log.info("[admin] \u2605\u672c\u5730\u5e93\u63a7\u5236\u53f0\u5df2\u542f\u52a8\uff1a{} \u2192 {}", CMD.toAbsolutePath(), OUT.toAbsolutePath());
-        }
+  static Runnable start(Database db) {
+    if (!FeatureConfig.ADMIN_CONSOLE || db == null || !STARTED.compareAndSet(false, true)) return () -> { };
+    Thread worker = new Thread(() -> {
+      try { loop(db); } finally { STARTED.set(false); }
+    }, "admin-db-console");
+    worker.setDaemon(true);
+    try { worker.start(); }
+    catch (RuntimeException ex) { STARTED.set(false); throw ex; }
+    return () -> {
+      worker.interrupt();
+      if (Thread.currentThread() != worker) {
+        try { worker.join(2000); }
+        catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
       }
-    }
+    };
   }
 
   private static void loop(Database var0) {

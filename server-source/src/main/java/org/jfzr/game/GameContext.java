@@ -641,6 +641,7 @@ public final class GameContext implements AutoCloseable {
         }
       }
     }
+    this.features.close();
     this.database.close();
   }
 }

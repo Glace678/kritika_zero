@@ -23,8 +23,8 @@ public final class StageLicenseDao {
   public List<StageLicenseDao.License> refresh(long var1) {
     try {
       List var64;
-      try (Connection var3 = this.database.open()) {
-        var3.setAutoCommit(false);
+      try (Connection var3 = this.database.open();
+           var tx = new org.jfzr.feature.WriteTxn(var3)) {
 
         try {
           int var4;
@@ -36,7 +36,7 @@ public final class StageLicenseDao {
 
             try (ResultSet var7 = var6.executeQuery()) {
               if (!var7.next()) {
-                var3.rollback();
+                tx.rollback();
                 return List.of();
               }
 
@@ -80,7 +80,8 @@ public final class StageLicenseDao {
                 String var11 = var55.getString(1);
                 String var12 = var55.getString(2);
                 int var13 = positive(var12);
-                if (var13 >= 0 && var4 >= var13 && var10.add(var11)) {
+                boolean allDifficulties = Boolean.parseBoolean(var55.getString(3));
+                if (var13 >= 0 && var4 >= var13 && (allDifficulties || var10.add(var11))) {
                   var46.add(new String[]{var11, var55.getString(4), "LEVEL:" + var13});
                 }
               }
@@ -133,10 +134,10 @@ public final class StageLicenseDao {
           }
 
           List var60 = list(var3, var1);
-          var3.commit();
+          tx.commit();
           var64 = var60;
         } catch (Exception var43) {
-          var3.rollback();
+          tx.rollback();
           throw var43;
         }
       }

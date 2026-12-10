@@ -12,21 +12,34 @@ import java.util.function.Function;
 
 /**
  * Deterministic instance-bound lifecycle attachment container replacing static WeakHashMaps.
- * Guarantees zero retained entries after Session.close() or Database.close().
+ * Guarantees zero retained entries after Session.close() or Database.close() even under
+ * concurrent registration races.
  */
 public final class SessionLifecycleRegistry<O> {
   private final ConcurrentHashMap<Object, Object> attachments = new ConcurrentHashMap<>();
   private final CopyOnWriteArrayList<Consumer<O>> closeCallbacks = new CopyOnWriteArrayList<>();
   private final AtomicBoolean closed = new AtomicBoolean(false);
+  private final Object lifecycleLock = new Object();
 
   @SuppressWarnings("unchecked")
   public <T> T getOrCreate(Object key, O owner, Function<O, T> factory) {
     Objects.requireNonNull(key, "key");
     Objects.requireNonNull(factory, "factory");
+    Object existing = attachments.get(key);
+    if (existing != null) {
+      return (T) existing;
+    }
     if (closed.get()) {
       return factory.apply(owner);
     }
-    return (T) attachments.computeIfAbsent(key, ignored -> factory.apply(owner));
+    T value = (T) attachments.computeIfAbsent(key, ignored -> factory.apply(owner));
+    if (closed.get()) {
+      Object removed = attachments.remove(key);
+      if (removed != null && removed != value) {
+        closeIfPossible(removed);
+      }
+    }
+    return value;
   }
 
   @SuppressWarnings("unchecked")
@@ -43,7 +56,13 @@ public final class SessionLifecycleRegistry<O> {
     if (value == null) {
       Object old = attachments.remove(key);
       closeIfPossible(old);
-    } else {
+      return;
+    }
+    synchronized (lifecycleLock) {
+      if (closed.get()) {
+        closeIfPossible(value);
+        return;
+      }
       attachments.put(key, value);
     }
   }
@@ -70,17 +89,25 @@ public final class SessionLifecycleRegistry<O> {
   }
 
   public void onClose(Consumer<O> callback) {
-    if (callback != null && !closed.get()) {
-      closeCallbacks.add(callback);
+    if (callback == null) {
+      return;
+    }
+    synchronized (lifecycleLock) {
+      if (!closed.get()) {
+        closeCallbacks.add(callback);
+      }
     }
   }
 
   public boolean close(O owner) {
-    if (!closed.compareAndSet(false, true)) {
-      return false;
+    List<Consumer<O>> hooks;
+    synchronized (lifecycleLock) {
+      if (!closed.compareAndSet(false, true)) {
+        return false;
+      }
+      hooks = List.copyOf(closeCallbacks);
+      closeCallbacks.clear();
     }
-    List<Consumer<O>> hooks = List.copyOf(closeCallbacks);
-    closeCallbacks.clear();
     for (Consumer<O> hook : hooks) {
       try {
         hook.accept(owner);

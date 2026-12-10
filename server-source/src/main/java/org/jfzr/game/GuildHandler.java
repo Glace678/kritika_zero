@@ -26,10 +26,12 @@ public final class GuildHandler {
     } else {
       Map var4 = GuildCodec.request(var2, var3);
       long var5 = (long)var1.characterId();
+      CharacterDao.Character actor = this.ctx.characters().findById(var5);
+      if (actor == null) return true;
       this.dao.reconcile(var5);
       switch (var2) {
         case 4224:
-          CharacterDao.Character var30 = this.ctx.characters().findById(var5);
+          CharacterDao.Character var30 = actor;
           GuildDao.Change var39 = this.dao.create(var5, string(var4, "GuildId"), string(var4, "Promotion"));
           this.send(
             var1,
@@ -47,6 +49,7 @@ public final class GuildHandler {
           );
           if (var39.changed()) {
             CharacterDao.Character var45 = this.ctx.characters().findById(var5);
+            if (var45 == null) return true;
             this.ctx.sendRaw(var1, new Packet(9317, ProgressionSync.playerInfo(var45.name(), 3, var45.gold(), var30.gold(), 0)));
             GuildSync.snapshot(this.ctx, var1, true);
           }
@@ -127,7 +130,7 @@ public final class GuildHandler {
           break;
         case 10952:
           String var27 = string(var4, "PlayerId");
-          GuildSync.floating(this.ctx, var1, List.of(var27.isBlank() ? this.ctx.characters().findById(var5).name() : var27));
+          GuildSync.floating(this.ctx, var1, List.of(var27.isBlank() ? actor.name() : var27));
           break;
         case 14256:
         case 33255:
@@ -187,7 +190,7 @@ public final class GuildHandler {
           this.send(
             var1,
             41093,
-            GuildSync.m("RequesterId", this.ctx.characters().findById(var5).name(), "Result", (long)var34.result(), "BlockReason", "", "BlockExpiration", 0L)
+            GuildSync.m("RequesterId", actor.name(), "Result", (long)var34.result(), "BlockReason", "", "BlockExpiration", 0L)
           );
           if (var34.changed()) {
             GuildSync.refreshGuild(this.ctx, var34.guild().oid());
@@ -233,7 +236,7 @@ public final class GuildHandler {
           GuildDao.Member var41 = var33.guild() == null
             ? null
             : this.dao.members(var33.guild().oid()).stream().filter(var2x -> var2x.character() == var5).findFirst().orElse(null);
-          CharacterDao.Character var46 = this.ctx.characters().findById(var5);
+          CharacterDao.Character var46 = actor;
           if (var41 == null) {
             var41 = new GuildDao.Member(var5, 0L, var46.name(), var46.level(), this.ctx.classCodeOf(var46.classId()), "NORMAL", "", "", 0L, 0L, 0L, var5);
           }
@@ -353,7 +356,7 @@ public final class GuildHandler {
             )
           );
           if (var16.changed()) {
-            GuildSync.removed(this.ctx, var16.guild(), this.ctx.characters().findById(var5).name(), var5, false);
+            GuildSync.removed(this.ctx, var16.guild(), actor.name(), var5, false);
             GuildSync.snapshot(this.ctx, var1, true);
             GuildSync.refreshGuild(this.ctx, var16.guild().oid());
           }

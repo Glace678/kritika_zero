@@ -90,7 +90,7 @@ public final class ClientUplinkTable {
       36188,
       0,
       "(\u65e0\u540d/\u7ed3\u6784\u8fd8\u539f)",
-      "677B: u32 magic 0x393CF08B + u32 count + count x \u8bb0\u5f55(\u542b TIME_EXECUTION_LOGIN / \u8017\u65f6\u5b57\u7b26\u4e32)\uff1b\u5ba2\u6237\u7aef\u9065\u6d4b\u4e0a\u62a5"
+      "Stage-load telemetry; GameHandler also routes this opcode to the stage-loaded acknowledgement."
     );
     put(28971, 1, "ToServer::SessionSystem::LogOn", "\u767b\u5f55");
     put(58300, 1, "ToServer::SessionSystem::ListPlayers", "\u89d2\u8272\u5217\u8868");

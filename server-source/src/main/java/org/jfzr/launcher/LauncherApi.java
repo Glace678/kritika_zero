@@ -52,9 +52,11 @@ public final class LauncherApi implements AutoCloseable {
     if (var2 == null) {
       return !Boolean.getBoolean("jfzr.launcher.enabled");
     } else {
-      LauncherApi.Credential var3 = var2.tickets.remove(var1.replace("\u0000", ""));
-      if (var3 != null && var3.expires() > System.currentTimeMillis() && var3.account().equals(var0)) {
-        var2.localLaunches.remove(var0, var1);
+      String key = var1.replace("\u0000", "");
+      LauncherApi.Credential var3 = var2.tickets.get(key);
+      if (var3 != null && var3.expires() > System.currentTimeMillis() && var3.account().equals(var0)
+          && var2.tickets.remove(key, var3)) {
+        var2.localLaunches.remove(var0, key);
 
         try {
           return var2.accountsEnabled(var0);

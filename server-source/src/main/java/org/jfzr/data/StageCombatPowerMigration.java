@@ -41,10 +41,10 @@ public final class StageCombatPowerMigration {
           }
 
           try (PreparedStatement var25 = var3.prepareStatement("INSERT OR IGNORE INTO stage_combat_power_setting VALUES(?,?,?)")) {
-            for (Entry var7 : Map.of("percent", 100.0, "primary_step", 20.0, "primary_linear", 5.0E-4F, "primary_step_bonus", 0.03F, "attack_factor", 1.0)
+            for (Entry<String, Number> var7 : Map.<String, Number>of("percent", 100.0, "primary_step", 20.0, "primary_linear", 5.0E-4F, "primary_step_bonus", 0.03F, "attack_factor", 1.0)
               .entrySet()) {
-              var25.setString(1, (String)var7.getKey());
-              var25.setDouble(2, (Double)var7.getValue());
+              var25.setString(1, var7.getKey());
+              var25.setDouble(2, var7.getValue().doubleValue());
               var25.setString(3, "native0057F970/0056BF30 and Actor defaults");
               var25.addBatch();
             }

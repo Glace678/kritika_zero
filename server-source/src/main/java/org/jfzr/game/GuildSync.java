@@ -238,12 +238,14 @@ public final class GuildSync {
   }
 
   public static void refreshGuild(GameContext var0, long var1) {
-    for (Session var4 : var0.sessions().all()) {
-      if (var4.characterId() > 0) {
-        GuildDao.Guild var5 = new GuildDao(var0.database()).current((long)var4.characterId());
-        if (var5 != null && var5.oid() == var1) {
-          snapshot(var0, var4, true);
-        }
+    var dao = new GuildDao(var0.database());
+    for (Session member : var0.sessions().all()) {
+      if (member.characterId() <= 0) continue;
+      try {
+        GuildDao.Guild guild = dao.current(member.characterId());
+        if (guild != null && guild.oid() == var1) snapshot(var0, member, true);
+      } catch (RuntimeException ex) {
+        org.slf4j.LoggerFactory.getLogger(GuildSync.class).warn("Guild refresh deferred for one session", ex);
       }
     }
   }

@@ -79,7 +79,33 @@ public final class StageInfoDao {
     }
   }
 
-  public String setting(String var1) {
+  public int effectiveStageLevel(String stage, long character) {
+    String sql = "SELECT Level,IsStageLevelByPlayer,(SELECT level FROM game_character WHERE id=?)"
+        + " FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1";
+    try (var c = db.open(); var q = c.prepareStatement(sql)) {
+      q.setLong(1, character); q.setString(2, stage);
+      try (var r = q.executeQuery()) {
+        if (!r.next()) return 0;
+        if (Boolean.parseBoolean(r.getString(2))) {
+          int actual = r.getInt(3);
+          if (r.wasNull() || actual < 1) throw new IllegalStateException("Stage level requires a selected character");
+          return actual;
+        }
+        String fixed = r.getString(1);
+        if (fixed == null || fixed.isBlank()) return 0;
+        try { return (int)Double.parseDouble(fixed.trim()); }
+        catch (NumberFormatException invalid) { return 0; }
+      }
+    } catch (SQLException error) { throw new IllegalStateException("Read effective stage level failed", error); }
+  }
+
+  public String setting(String key) {
+    String result = optionalSetting(key);
+    if (result == null) throw new IllegalStateException("Missing gameplay setting: " + key);
+    return result;
+  }
+
+  public String optionalSetting(String var1) {
     try (
       Connection var2 = this.db.open();
       PreparedStatement var3 = var2.prepareStatement("SELECT value FROM gameplay_setting WHERE key=?");
@@ -92,7 +118,7 @@ public final class StageInfoDao {
         }
       }
 
-      throw new IllegalStateException("Missing gameplay setting: " + var1);
+      return null;
     } catch (SQLException var13) {
       throw new IllegalStateException("Read gameplay setting failed", var13);
     }

@@ -70,7 +70,7 @@ public final class StageBusinessFrames {
       Packet var13;
       try (
         Connection var8 = this.context.database().open();
-        PreparedStatement var9 = var8.prepareStatement("SELECT RandomSector_Enable,IsStageLevelByPlayer FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1");
+        PreparedStatement var9 = var8.prepareStatement("SELECT RandomSector_Enable FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1");
       ) {
         var9.setString(1, var6);
 
@@ -83,15 +83,7 @@ public final class StageBusinessFrames {
             throw new IllegalStateException("Random-sector stage requires an explicit persisted route plan: " + var6);
           }
 
-          int var11 = this.context.stageInfos().stageLevel(var6);
-          if (Boolean.parseBoolean(var10.getString(2))) {
-            CharacterDao.Character var12 = this.context.characters().findById((long)var1.characterId());
-            if (var12 == null) {
-              throw new IllegalStateException("Stage level requires a selected character");
-            }
-
-            var11 = var12.level();
-          }
+          int var11 = this.context.stageInfos().effectiveStageLevel(var6, var1.characterId());
 
           bindCombat(var1,var11);
           if (var2) {
@@ -288,7 +280,7 @@ public final class StageBusinessFrames {
     String var3 = this.sector(var1);
     ArrayList var4 = new ArrayList();
     // First-play auto-entry may synthesize the first sector without a start request.
-    bindCombat(var1,this.context.stageInfos().stageLevel(var2));
+    bindCombat(var1,this.context.stageInfos().effectiveStageLevel(var2, var1.characterId()));
     try {
       List var19;
       try (Connection var5 = this.context.database().open()) {

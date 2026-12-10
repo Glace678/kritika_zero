@@ -46,7 +46,8 @@ public final class StageLicenseSync {
       }
 
       if (var2.opcode() == 36249 && var1.currentStage() != null) {
-        int var3 = var0.stageInfos().stageLevel(var1.currentStage());
+        var tower = var1.stageRoom().combat().tower();
+        int var3 = tower == null ? var0.stageInfos().effectiveStageLevel(var1.currentStage(), var1.characterId()) : tower.level();
         return new Packet(var2.opcode(), StageLicenseCodec.start(var2.body(), var1.currentStage(), var1.dungeonDifficulty(), var3));
       }
     }

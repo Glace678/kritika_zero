@@ -81,7 +81,7 @@ public final class CharacterDao {
     }
   }
 
-  private static CharacterDao.Character read(ResultSet var0) throws Exception {
+  private static CharacterDao.Character read(ResultSet var0) throws java.sql.SQLException {
     int[] var1 = new int[7];
     int[] var2 = new int[7];
 
@@ -108,35 +108,36 @@ public final class CharacterDao {
     );
   }
 
-  public CharacterDao.Character create(long var1, int var3, String var4, int var5) {
-    String var6 = LocalDateTime.now().toString();
+  public Character create(long owner, int slot, String name, int classId) {
+    try (Connection connection = db.open()) {
+      return insertCharacter(connection, owner, slot, name, classId, 1, null, null);
+    } catch (java.sql.SQLException failure) {
+      log.warn("Unable to create character for account {} in slot {}", owner, slot, failure);
+      return null;
+    }
+  }
 
-    try {
-      try (
-        Connection var7 = this.db.open();
-        PreparedStatement var8 = var7.prepareStatement(
-          "INSERT INTO game_character(account_id, slot_index, name, class_id, level, exp, gold, dia, created_at, updated_at) VALUES(?,?,?,?,1,0,0,0,?,?)", 1
-        );
-      ) {
-        var8.setLong(1, var1);
-        var8.setInt(2, var3);
-        var8.setString(3, var4);
-        var8.setInt(4, var5);
-        var8.setString(5, var6);
-        var8.setString(6, var6);
-        var8.executeUpdate();
-
-        try (ResultSet var9 = var8.getGeneratedKeys()) {
-          if (var9.next()) {
-            return this.findById(var9.getLong(1));
-          }
-        }
+  private static Character insertCharacter(Connection c, long owner, int slot, String name, int classId,
+                                            int level, int[] parts, int[] colors) throws java.sql.SQLException {
+    if (slot < 0 || slot >= MAX_ROLE_PER_ACCOUNT) return null;
+    String columns = "part_head,part_upper,part_lower,part_hand,part_foot,part_face,part_eye,"
+        + "color_head,color_upper,color_lower,color_hand,color_foot,color_face,color_eye";
+    // One SQLite write statement gives both guard checks and appearance data the same commit.
+    String sql = "INSERT INTO game_character(account_id,slot_index,name,class_id,level,exp,gold,dia,created_at,updated_at,"
+        + columns + ") SELECT ?,?,?,?,?,0,0,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? "
+        + "WHERE NOT EXISTS(SELECT 1 FROM game_character WHERE account_id=? AND (slot_index=? OR name=?)) "
+        + "RETURNING id,account_id,slot_index,name,class_id,level,exp,gold,dia," + columns;
+    try (PreparedStatement insert = c.prepareStatement(sql)) {
+      String now = LocalDateTime.now().toString();
+      insert.setLong(1, owner); insert.setInt(2, slot); insert.setString(3, name);
+      insert.setInt(4, classId); insert.setInt(5, Math.max(1, level));
+      insert.setString(6, now); insert.setString(7, now);
+      for (int i = 0; i < 7; i++) {
+        insert.setInt(8 + i, parts != null && i < parts.length ? parts[i] : 0);
+        insert.setInt(15 + i, colors != null && i < colors.length ? colors[i] : 0);
       }
-
-      return null;
-    } catch (Exception var18) {
-      log.warn("\u521b\u5efa\u89d2\u8272\u843d\u5e93\u5931\u8d25 account_id={} slot={} name='{}': {}", new Object[]{var1, var3, var4, var18.toString()});
-      return null;
+      insert.setLong(22, owner); insert.setInt(23, slot); insert.setString(24, name);
+      try (ResultSet rows = insert.executeQuery()) { return rows.next() ? read(rows) : null; }
     }
   }
 
@@ -356,54 +357,18 @@ public final class CharacterDao {
     return this.findByName(var1, var2) != null;
   }
 
-  public CharacterDao.Character create(String var1, int var2, String var3, int var4, int var5, int[] var6, int[] var7) {
-    Long var8 = null;
-
-    try (
-      Connection var9 = this.db.open();
-      PreparedStatement var10 = var9.prepareStatement("SELECT id FROM account WHERE login = ? LIMIT 1");
-    ) {
-      var10.setString(1, var1);
-
-      try (ResultSet var11 = var10.executeQuery()) {
-        if (var11.next()) {
-          var8 = var11.getLong(1);
-        }
+  public Character create(String login, int slot, String name, int classId, int level, int[] parts, int[] colors) {
+    try (Connection c = db.open();
+         PreparedStatement lookup = c.prepareStatement("SELECT id FROM account WHERE login=?")) {
+      lookup.setString(1, login);
+      long owner;
+      try (ResultSet r = lookup.executeQuery()) {
+        if (!r.next()) return null;
+        owner = r.getLong(1);
       }
-    } catch (Exception var25) {
-      throw new IllegalStateException("\u67e5\u8d26\u53f7\u5931\u8d25: " + var1, var25);
-    }
-
-    if (var8 == null) {
-      return null;
-    } else {
-      CharacterDao.Character var26 = this.create(var8, var2, var3, var4);
-      if (var26 == null) {
-        return null;
-      } else {
-        try (
-          Connection var27 = this.db.open();
-          PreparedStatement var28 = var27.prepareStatement(
-            "UPDATE game_character SET part_head=?, part_upper=?, part_lower=?, part_hand=?, part_foot=?, part_face=?, part_eye=?, color_head=?, color_upper=?, color_lower=?, color_hand=?, color_foot=?, color_face=?, color_eye=?, level=? WHERE id=?"
-          );
-        ) {
-          for (int var12 = 0; var12 < 7; var12++) {
-            var28.setInt(1 + var12, var6 != null && var12 < var6.length ? var6[var12] : 0);
-          }
-
-          for (int var29 = 0; var29 < 7; var29++) {
-            var28.setInt(8 + var29, var7 != null && var29 < var7.length ? var7[var29] : 0);
-          }
-
-          var28.setInt(15, var5 > 0 ? var5 : 1);
-          var28.setLong(16, var26.id());
-          var28.executeUpdate();
-        } catch (Exception var22) {
-          throw new IllegalStateException("\u56de\u586b\u5916\u89c2\u5931\u8d25: " + var3, var22);
-        }
-
-        return this.findById(var26.id());
-      }
+      return insertCharacter(c, owner, slot, name, classId, level, parts, colors);
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException("Could not store character and appearance", failure);
     }
   }
 

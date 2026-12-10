@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.Map.Entry;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamReader;
 import org.jfzr.data.Database;
@@ -31,7 +32,7 @@ public final class EquipmentDao {
   private static final Logger log = LoggerFactory.getLogger(EquipmentDao.class);
   private final Database db;
   private final Path resourceDatabase;
-  private final Map<String, EquipmentDao.DefinitionStatus> xmlCache = new HashMap<>();
+  private final Map<String, EquipmentDao.DefinitionStatus> xmlCache = new ConcurrentHashMap<>();
 
   public EquipmentDao(Database var1) {
     this(var1, null);
@@ -322,7 +323,7 @@ public final class EquipmentDao {
     return var1;
   }
 
-  public synchronized Map<String, Float> inventoryBaseStatus(long var1, long var3, int var5) {
+  public Map<String, Float> inventoryBaseStatus(long var1, long var3, int var5) {
     try {
       Map var9;
       try (
@@ -346,7 +347,7 @@ public final class EquipmentDao {
     }
   }
 
-  public synchronized List<EquipmentDao.IncreaseStatus> inventoryBaseStatusEntries(long var1, long var3, int var5) {
+  public List<EquipmentDao.IncreaseStatus> inventoryBaseStatusEntries(long var1, long var3, int var5) {
     try {
       List var29;
       try (
@@ -414,7 +415,7 @@ public final class EquipmentDao {
     }
   }
 
-  public synchronized EquipmentDao.InventoryMetadata inventoryMetadata(long var1, long var3, int var5, int var6) {
+  public EquipmentDao.InventoryMetadata inventoryMetadata(long var1, long var3, int var5, int var6) {
     try {
       EquipmentDao.InventoryMetadata var8;
       try (Connection var7 = this.db.open()) {
@@ -427,7 +428,7 @@ public final class EquipmentDao {
     }
   }
 
-  public synchronized EquipmentDao.InventoryMetadata inventoryMetadata(Connection var1, long var2, long var4, int var6, int var7) {
+  public EquipmentDao.InventoryMetadata inventoryMetadata(Connection var1, long var2, long var4, int var6, int var7) {
     try {
       Object var20;
       try (PreparedStatement var8 = var1.prepareStatement(
@@ -467,6 +468,17 @@ public final class EquipmentDao {
       return (EquipmentDao.InventoryMetadata)var20;
     } catch (Exception var19) {
       throw new IllegalStateException("Read inventory metadata failed: " + var4, var19);
+    }
+  }
+
+  private static long replacementInstance(Connection c, long owner, String item, String slot) throws Exception {
+    String sql = "SELECT i.id FROM character_inventory i WHERE i.character_id=? AND i.item_id=? AND i.id NOT IN "
+        + "(SELECT instance_id FROM character_equipment WHERE instance_id IS NOT NULL AND NOT(character_id=? AND slot=?))"
+        + (hasTable(c, "p3_worn") ? " AND NOT EXISTS(SELECT 1 FROM p3_worn w WHERE w.character_id=i.character_id AND w.instance=i.id)" : "")
+        + " ORDER BY i.equipped DESC,i.id LIMIT 1";
+    try (var q=c.prepareStatement(sql)) {
+      q.setLong(1,owner); q.setString(2,item); q.setLong(3,owner); q.setString(4,slot);
+      try (var row=q.executeQuery()) { return row.next() ? row.getLong(1) : 0; }
     }
   }
 
@@ -514,20 +526,7 @@ public final class EquipmentDao {
         long var46 = var8;
         var8 = 0L;
 
-        try (PreparedStatement var13 = var1.prepareStatement(
-            "SELECT id FROM character_inventory WHERE character_id=? AND item_id=? AND id NOT IN (SELECT instance_id FROM character_equipment WHERE instance_id IS NOT NULL AND NOT(character_id=? AND slot=?)) ORDER BY equipped DESC,id LIMIT 1"
-          )) {
-          var13.setLong(1, var2);
-          var13.setString(2, var7);
-          var13.setLong(3, var2);
-          var13.setString(4, (String)var42[0]);
-
-          try (ResultSet var14 = var13.executeQuery()) {
-            if (var14.next()) {
-              var8 = var14.getLong(1);
-            }
-          }
-        }
+        var8 = replacementInstance(var1, var2, var7, (String)var42[0]);
 
         if (var8 == 0L) {
           try (PreparedStatement var47 = var1.prepareStatement(

@@ -2,8 +2,10 @@ package org.jfzr.session;
 
 import io.netty.channel.Channel;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
@@ -12,7 +14,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Lock-free concurrent session table with deterministic disconnect cleanup callbacks.
+ * Concurrent session table with collision-free scene serial allocation and deterministic
+ * disconnect cleanup callbacks.
  */
 public final class SessionManager {
   private static final Logger log = LoggerFactory.getLogger(SessionManager.class);
@@ -21,13 +24,51 @@ public final class SessionManager {
   private final Map<String, Session> sessions = new ConcurrentHashMap<>();
   private final AtomicLong sequence = new AtomicLong();
   private final CopyOnWriteArrayList<Consumer<Session>> removeHooks = new CopyOnWriteArrayList<>();
+  private final int maxSceneSerial;
+  private int nextSceneSerial = 1;
 
   public SessionManager() {
-    this("game");
+    this("game", 499_999);
   }
 
   public SessionManager(String serviceName) {
+    this(serviceName, 499_999);
+  }
+
+  SessionManager(int maxSceneSerial) {
+    this("game", maxSceneSerial);
+  }
+
+  private SessionManager(String serviceName, int maxSceneSerial) {
+    if (maxSceneSerial < 1 || maxSceneSerial >= 500_000) {
+      throw new IllegalArgumentException("invalid scene serial limit");
+    }
     this.serviceName = serviceName == null || serviceName.isBlank() ? "game" : serviceName;
+    this.maxSceneSerial = maxSceneSerial;
+  }
+
+  /** A serial belongs to this server and stays stable throughout its active character selection. */
+  public synchronized int sceneSerial(Session owner) {
+    int assigned = owner.playerSerial();
+    if (assigned != 0) {
+      return assigned;
+    }
+    Set<Integer> live = new HashSet<>();
+    for (Session session : sessions.values()) {
+      int serial = session.playerSerial();
+      if (serial > 0) {
+        live.add(serial);
+      }
+    }
+    for (int tries = 0; tries < maxSceneSerial; tries++) {
+      int candidate = nextSceneSerial;
+      nextSceneSerial = candidate == maxSceneSerial ? 1 : candidate + 1;
+      if (!live.contains(candidate)) {
+        owner.playerSerial(candidate);
+        return candidate;
+      }
+    }
+    throw new IllegalStateException("Player scene serial namespace in use");
   }
 
   public String nextId() {
@@ -35,7 +76,9 @@ public final class SessionManager {
   }
 
   public void add(Session session) {
-    if (session == null) return;
+    if (session == null) {
+      return;
+    }
     this.sessions.put(session.id(), session);
     log.info("连接建立 {} (当前 {} 条)", session, this.sessions.size());
   }
@@ -63,14 +106,20 @@ public final class SessionManager {
     return removeById(Long.toHexString(sessionId));
   }
 
-  public Session remove(Session session) {
-    return session == null ? null : removeById(session.id());
+  public void remove(Session session) {
+    if (session != null) {
+      removeById(session.id());
+    }
   }
 
   private Session removeById(String id) {
-    if (id == null) return null;
+    if (id == null) {
+      return null;
+    }
     Session removed = this.sessions.remove(id);
-    if (removed == null) return null;
+    if (removed == null) {
+      return null;
+    }
     log.info("连接关闭 {} {} (剩余 {} 条)", removed, removed.stats(), this.sessions.size());
     try {
       for (Consumer<Session> hook : this.removeHooks) {
@@ -108,7 +157,9 @@ public final class SessionManager {
   }
 
   public Session findByCharacterId(long characterId) {
-    if (characterId <= 0L) return null;
+    if (characterId <= 0L) {
+      return null;
+    }
     for (Session session : this.sessions.values()) {
       if (session.characterId() == characterId && !session.isClosed()) {
         return session;
@@ -118,7 +169,9 @@ public final class SessionManager {
   }
 
   public Session findByAccount(String login) {
-    if (login == null || login.isEmpty()) return null;
+    if (login == null || login.isEmpty()) {
+      return null;
+    }
     for (Session session : this.sessions.values()) {
       if (login.equals(session.account()) && !session.isClosed()) {
         return session;
@@ -128,16 +181,16 @@ public final class SessionManager {
   }
 
   public int totalActiveCacheEntries() {
-    int sum = 0;
+    int total = 0;
     for (Session session : this.sessions.values()) {
-      sum += session.activeCacheEntries();
+      total += session.activeCacheEntries();
     }
-    return sum;
+    return total;
   }
 
   public void closeAll() {
-    for (String id : List.copyOf(this.sessions.keySet())) {
-      removeById(id);
+    for (Session session : List.copyOf(this.sessions.values())) {
+      remove(session);
     }
   }
 }

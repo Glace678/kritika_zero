@@ -12,7 +12,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.CharacterDao;
@@ -41,11 +40,11 @@ public final class FeatureHandler {
   public static final int OP_MOVE_TO_INVENTORY = 47580;
   public static final int OP_CHANGE_VISIBLE_AVATAR = 16273;
   public static final int OP_UPDATE_MEMBERSHIP = 5827;
-  private final Map<Session, Integer> lastShopCat = new ConcurrentHashMap<>();
-  private final ConcurrentHashMap<String, Long> accountIdCache = new ConcurrentHashMap<>();
   private final GameContext ctx;
   private final FeatureDb db;
   private final FeatureService service;
+  private final Runnable stopAdmin;
+  private final Runnable stopDaily;
   private static final int CLAIM_RESULT_SUCCESS = parseOr("jfzr.storage.claimResult", 0);
 
   public FeatureHandler(GameContext var1) {
@@ -59,31 +58,25 @@ public final class FeatureHandler {
         SoloGuildProgress.configure(var1.database(),AppearanceCatalog.load(root));
       }catch(Exception e){throw new IllegalStateException("Load avatar and guild rules",e);}
     }
-    AdminDbConsole.start(var1.database());
-    DailyTimer.start(var1, this);
+    this.stopAdmin = AdminDbConsole.start(var1.database());
+    try { this.stopDaily = DailyTimer.start(var1, this); }
+    catch (RuntimeException ex) { this.stopAdmin.run(); throw ex; }
+  }
+
+  public void close() {
+    stopDaily.run();
+    stopAdmin.run();
   }
 
   public long resolveAccountId(Session var1) {
-    String var2 = var1.account();
-    if (var2 != null && !var2.isEmpty()) {
-      Long var3 = this.accountIdCache.get(var2);
-      if (var3 != null) {
-        return var3;
-      } else {
-        try {
-          AccountDao.Account var4 = this.ctx.accounts().findOrCreate(var2, "");
-          if (var4 != null) {
-            this.accountIdCache.put(var2, var4.id());
-            return var4.id();
-          }
-        } catch (RuntimeException var5) {
-          log.warn("[feature] \u89e3\u6790\u8d26\u53f7 id \u5931\u8d25 {}: {}", var2, var5.getMessage());
-        }
-
-        return var1.accountId();
-      }
-    } else {
-      return var1.accountId();
+    String name = var1.account();
+    if (name == null || name.isBlank()) return -1;
+    try {
+      AccountDao.Account account = ctx.accounts().findOrCreate(name, "");
+      return account == null ? -1 : account.id();
+    } catch (RuntimeException error) {
+      log.warn("[feature] account lookup failed", error);
+      return -1;
     }
   }
 
@@ -263,6 +256,12 @@ public final class FeatureHandler {
     return var2;
   }
 
+  static int catalogOffset(int page, int limit) {
+    if (limit < 1) return -1;
+    long offset = (Math.max(1L, page) - 1) * limit;
+    return offset > Integer.MAX_VALUE ? -1 : (int)offset;
+  }
+
   private void onProductList(Session var1, Packet var2) {
     int var4 = 0;
     int var5 = 0;
@@ -275,18 +274,18 @@ public final class FeatureHandler {
     }
 
     int var14 = var5 > 0 && var5 <= 200 ? var5 : FeatureConfig.SHOP_LIST_LIMIT;
-    this.lastShopCat.put(var1, var4);
+    int offset = catalogOffset(var6, var14);
     int var8 = var4 == 601 ? FeatureConfig.SMART_REPLY_OP : (FeatureConfig.SHOP_LIST_AS_NEW ? '\uabe1' : '\ufb00');
     byte[] var3;
     if (FeatureConfig.SHOP_PRODUCT_LIST) {
       String var9 = var4 > 0 ? this.db.categoryName(var4) : null;
       List var10 = this.buildElements(
-        var4 == 601
-          ? this.db.productsFeatured(var14, (var6 - 1) * var14)
+        offset < 0 ? Collections.emptyList() : var4 == 601
+          ? this.db.productsFeatured(var14, offset)
           : (
             var4 > 0 && var9 != null
-              ? this.db.productsByCategoryId(var4, var14, true, (var6 - 1) * var14)
-              : (var4 == 0 ? this.db.productsByCategoryId(var4, var14, false, (var6 - 1) * var14) : Collections.emptyList())
+              ? this.db.productsByCategoryId(var4, var14, true, offset)
+              : (var4 == 0 ? this.db.productsByCategoryId(var4, var14, false, offset) : Collections.emptyList())
           )
       );
       String var11 = "ALL_ITEM";

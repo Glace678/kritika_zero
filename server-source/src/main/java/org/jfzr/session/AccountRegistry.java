@@ -1,28 +1,31 @@
 package org.jfzr.session;
 
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 /**
- * Lock-free Gateway-to-Game handoff token registry with bounded TTL expiration pruning.
+ * Gateway-to-Game handoff token registry with O(1) ordered TTL expiration,
+ * global pending cap, and per-account anti-DoS cap.
  */
 public final class AccountRegistry {
   public record TransferGrant(
-      String channelId, String accountLogin, String transferKey, long expiresAtNanos) {
+      String channelId, String accountLogin, String transferKey, long issuedNanos, long expiresAtNanos) {
     public boolean isExpired(long nowNanos) {
       return nowNanos - expiresAtNanos >= 0L;
     }
   }
 
-  private final ConcurrentHashMap<String, TransferGrant> awaitingByToken = new ConcurrentHashMap<>();
+  private final Map<String, TransferGrant> awaiting = new LinkedHashMap<>();
+  private final Map<String, Integer> outstanding = new HashMap<>();
   private final long ttlNanos;
   private final int maxPending;
+  private final int perAccount;
   private final LongSupplier clock;
 
   public AccountRegistry() {
@@ -40,32 +43,61 @@ public final class AccountRegistry {
     this.ttlNanos = ttl.toNanos();
     this.maxPending = bound;
     this.clock = Objects.requireNonNull(clock, "clock");
+    this.perAccount =
+        Math.max(1, Math.min(Math.max(1, bound - 1), Integer.getInteger("jfzr.gateway.pendingPerAccount", 8)));
   }
 
-  public String issue(String channel, String account) {
+  private int expireLocked(long nowNanos) {
+    int removed = 0;
+    Iterator<Map.Entry<String, TransferGrant>> it = awaiting.entrySet().iterator();
+    while (it.hasNext()) {
+      TransferGrant grant = it.next().getValue();
+      if (!grant.isExpired(nowNanos)) {
+        break;
+      }
+      releaseAccountLocked(grant.accountLogin());
+      it.remove();
+      removed++;
+    }
+    return removed;
+  }
+
+  private void releaseAccountLocked(String account) {
+    outstanding.computeIfPresent(account, (key, count) -> count <= 1 ? null : count - 1);
+  }
+
+  public synchronized String issue(String channel, String account) {
     if (channel == null || channel.isBlank() || account == null || account.isBlank()) {
       throw new IllegalStateException("Cannot transfer an unauthenticated session");
     }
     long now = clock.getAsLong();
-    pruneExpiredNanos(now);
-    if (awaitingByToken.size() >= maxPending) {
+    expireLocked(now);
+    if (awaiting.size() >= maxPending) {
       throw new IllegalStateException("Too many pending channel transfers");
     }
+    if (outstanding.getOrDefault(account, 0) >= perAccount) {
+      throw new IllegalStateException("Account already has pending channel transfers");
+    }
     String token = UUID.randomUUID().toString();
-    awaitingByToken.put(token, new TransferGrant(channel, account, token, now + ttlNanos));
+    awaiting.put(token, new TransferGrant(channel, account, token, now, now + ttlNanos));
+    outstanding.merge(account, 1, Integer::sum);
     return token;
   }
 
-  public boolean claim(String channel, String account, String token) {
-    if (token == null || token.length() != 36) return false;
-    long now = clock.getAsLong();
-    pruneExpiredNanos(now);
-    TransferGrant grant = awaitingByToken.remove(token);
-    if (grant == null || grant.isExpired(now)) return false;
-    if (!grant.channelId().equals(channel) || !grant.accountLogin().equals(account)) {
-      awaitingByToken.putIfAbsent(token, grant);
+  public synchronized boolean claim(String channel, String account, String token) {
+    if (token == null || token.length() != 36) {
       return false;
     }
+    long now = clock.getAsLong();
+    expireLocked(now);
+    TransferGrant grant = awaiting.get(token);
+    if (grant == null || grant.isExpired(now)
+        || !grant.channelId().equals(channel)
+        || !grant.accountLogin().equals(account)) {
+      return false;
+    }
+    awaiting.remove(token);
+    releaseAccountLocked(grant.accountLogin());
     return true;
   }
 
@@ -74,54 +106,54 @@ public final class AccountRegistry {
     return issue(safeChannel, Objects.requireNonNull(accountLogin, "accountLogin"));
   }
 
-  public void registerTransfer(String channelId, String accountLogin, String transferKey) {
+  public synchronized void registerTransfer(String channelId, String accountLogin, String transferKey) {
     Objects.requireNonNull(accountLogin, "accountLogin");
     Objects.requireNonNull(transferKey, "transferKey");
     long now = clock.getAsLong();
-    if (awaitingByToken.size() >= 256) pruneExpiredNanos(now);
+    expireLocked(now);
+    if (awaiting.size() >= maxPending) {
+      throw new IllegalStateException("Too many pending channel transfers");
+    }
     String safeChannel = (channelId == null || channelId.isBlank()) ? "local-game" : channelId;
-    awaitingByToken.put(
-        transferKey, new TransferGrant(safeChannel, accountLogin, transferKey, now + ttlNanos));
+    TransferGrant prev = awaiting.put(transferKey, new TransferGrant(safeChannel, accountLogin, transferKey, now, now + ttlNanos));
+    if (prev != null) {
+      releaseAccountLocked(prev.accountLogin());
+    }
+    outstanding.merge(accountLogin, 1, Integer::sum);
   }
 
-  public TransferGrant consumeTransfer(String channelId, String accountLogin, String transferKey) {
-    if (accountLogin == null || transferKey == null) return null;
+  public synchronized TransferGrant consumeTransfer(String channelId, String accountLogin, String transferKey) {
+    if (accountLogin == null || transferKey == null) {
+      return null;
+    }
     long now = clock.getAsLong();
-    TransferGrant grant = awaitingByToken.remove(transferKey);
-    if (grant == null || grant.isExpired(now)) return null;
-    if (!grant.accountLogin().equals(accountLogin)) return null;
+    expireLocked(now);
+    TransferGrant grant = awaiting.get(transferKey);
+    if (grant == null || grant.isExpired(now)) {
+      return null;
+    }
+    if (!grant.accountLogin().equals(accountLogin)) {
+      return null;
+    }
     if (channelId != null && !channelId.isEmpty() && !grant.channelId().equals(channelId)) {
       return null;
     }
+    awaiting.remove(transferKey);
+    releaseAccountLocked(grant.accountLogin());
     return grant;
   }
 
-  public int pruneExpired() {
-    return pruneExpiredNanos(clock.getAsLong());
+  public synchronized int pruneExpired() {
+    return expireLocked(clock.getAsLong());
   }
 
-  public int pruneExpired(long nowMillis) {
-    return pruneExpiredNanos(TimeUnit.MILLISECONDS.toNanos(nowMillis));
+  public synchronized int pendingCount() {
+    expireLocked(clock.getAsLong());
+    return awaiting.size();
   }
 
-  private int pruneExpiredNanos(long nowNanos) {
-    int removed = 0;
-    Iterator<Map.Entry<String, TransferGrant>> it = awaitingByToken.entrySet().iterator();
-    while (it.hasNext()) {
-      if (it.next().getValue().isExpired(nowNanos)) {
-        it.remove();
-        removed++;
-      }
-    }
-    return removed;
-  }
-
-  public int pendingCount() {
-    pruneExpired();
-    return awaitingByToken.size();
-  }
-
-  public void clear() {
-    awaitingByToken.clear();
+  public synchronized void clear() {
+    awaiting.clear();
+    outstanding.clear();
   }
 }

@@ -52,7 +52,7 @@ def generate(dest):
   elif op in role:kind='conditional selected-role snapshot; otherwise follow schema fallback'
   elif sc:kind='scalar shape; values require business review'
   elif st is not None:kind='structured absent-state shape; values require business review'
-  elif op==7641 and native.endswith('::StageSystem::CreatePlayer') and 'new Packet(7641,' in (SRC/'java/org/jfzr/handler/GameHandler.java').read_text():kind='dedicated actor-appearance sender outside the catalog'
+  elif op==7641 and native.endswith('::StageSystem::CreatePlayer') and any('new Packet(7641,' in p.read_text(encoding='utf-8') for p in (SRC/'java/org/jfzr/handler').rglob('*.java')):kind='dedicated actor-appearance sender outside the catalog'
   else:kind='not classified; requires manual review'
   counts[kind]+=1
   # Writer/reader presence in source metadata is NOT an independent disassembly/round-trip claim.

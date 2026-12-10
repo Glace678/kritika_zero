@@ -1,8 +1,6 @@
 package org.jfzr.session;
 
 import io.netty.channel.Channel;
-import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -10,7 +8,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -22,7 +19,6 @@ import org.jfzr.concurrency.SessionLifecycleRegistry;
 import org.jfzr.crypto.CryptorFactory;
 import org.jfzr.crypto.ICryptor;
 import org.jfzr.crypto.IdentityCryptor;
-import org.jfzr.crypto.SboxCryptor;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.protocol.ItemHash;
@@ -35,29 +31,6 @@ import org.jfzr.protocol.RoleBusinessFrames;
  * Player connection session with deterministic AutoCloseable lifecycle cleanup.
  */
 public final class Session implements AutoCloseable {
-  private static final Method CRYPT_ENC_FACTORY;
-  private static final Method CRYPT_DEC_FACTORY;
-
-  static {
-    Method encM = null;
-    Method decM = null;
-    for (Method m : CryptorFactory.class.getDeclaredMethods()) {
-      if (Modifier.isStatic(m.getModifiers())
-          && ICryptor.class.isAssignableFrom(m.getReturnType())
-          && m.getParameterCount() == 1
-          && m.getParameterTypes()[0] == int.class) {
-        m.setAccessible(true);
-        String lower = m.getName().toLowerCase(Locale.ROOT);
-        if (lower.contains("enc") || lower.contains("down")) {
-          encM = m;
-        } else if (lower.contains("dec") || lower.contains("up")) {
-          decM = m;
-        }
-      }
-    }
-    CRYPT_ENC_FACTORY = encM;
-    CRYPT_DEC_FACTORY = decM;
-  }
 
   private final String id;
   private final long numericId;
@@ -522,18 +495,9 @@ public final class Session implements AutoCloseable {
   public void enableCrypt(int encKey, int decKey) {
     this.handshakeEncKey = encKey;
     this.handshakeDecKey = decKey;
-    try {
-      if (CRYPT_ENC_FACTORY != null && CRYPT_DEC_FACTORY != null) {
-        this.enc = (ICryptor) CRYPT_ENC_FACTORY.invoke(null, decKey);
-        this.dec = (ICryptor) CRYPT_DEC_FACTORY.invoke(null, encKey);
-      } else {
-        this.enc = new SboxCryptor(decKey, true);
-        this.dec = new SboxCryptor(encKey, false);
-      }
-    } catch (Throwable ex) {
-      throw new IllegalStateException("Failed to initialize Sbox stream cryptors", ex);
-    }
-    this.cryptEnabled = this.enc != IdentityCryptor.INSTANCE;
+    this.dec = CryptorFactory.clientUplink(encKey);
+    this.enc = CryptorFactory.serverDownlink(decKey);
+    this.cryptEnabled = true;
   }
 
   public void disableCrypt() {
@@ -648,6 +612,6 @@ public final class Session implements AutoCloseable {
 
   @Override
   public String toString() {
-    return tag();
+    return this.stage.label() + "#" + this.id + "@" + this.remote();
   }
 }

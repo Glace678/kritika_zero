@@ -94,11 +94,7 @@ public final class NpcVitalDao {
             var37 *= scalar(var4, "SELECT value FROM npc_vital_policy WHERE key=?", "little_hp_rate");
           }
 
-          if (!Double.isFinite(var37) || var37 <= 0.0) {
-            throw new IllegalStateException("Invalid configured NPC life");
-          }
-
-          var46 = OptionalLong.of(Math.max(1L, (long)var37));
+          var46 = OptionalLong.of(configuredLife(var37));
         }
       }
 
@@ -106,6 +102,13 @@ public final class NpcVitalDao {
     } catch (Exception var30) {
       throw new IllegalStateException("Calculate NPC life failed: " + var1, var30);
     }
+  }
+
+  static long configuredLife(double life) {
+    if (!Double.isFinite(life) || life <= 0 || life >= 0x1p63) {
+      throw new IllegalStateException("Configured NPC life must be positive and representable");
+    }
+    return Math.max(1L, (long)life);
   }
 
   private static double scalar(Connection var0, String var1, Object var2) throws Exception {

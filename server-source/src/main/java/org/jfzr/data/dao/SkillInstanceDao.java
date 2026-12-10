@@ -21,8 +21,9 @@ public final class SkillInstanceDao {
   public Map<String, Object> value(long var1, String var3, int var4) {
     try {
       Map var6;
-      try (Connection var5 = this.db.open()) {
+      try (Connection var5 = this.db.open(); var tx = new org.jfzr.feature.WriteTxn(var5)) {
         var6 = value(var5, var1, var3, var4);
+        tx.commit();
       }
 
       return var6;

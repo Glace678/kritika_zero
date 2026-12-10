@@ -1,124 +1,159 @@
 package org.jfzr.handler.domain;
 
-import java.util.List;
-import java.util.Map;
+import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import org.jfzr.data.dao.CharacterDao;
-import org.jfzr.data.dao.StageLicenseDao;
-import org.jfzr.economy.ChatSync;
-import org.jfzr.economy.EconomyPacketRouter;
-import org.jfzr.economy.MailSync;
-import org.jfzr.feature.FeatureHandler;
-import org.jfzr.game.EnhanceSync;
 import org.jfzr.game.GameContext;
-import org.jfzr.game.GuildHandler;
-import org.jfzr.game.MailInboxSync;
 import org.jfzr.game.QuestSync;
-import org.jfzr.game.SessionSelectionSync;
-import org.jfzr.game.TownShopSync;
-import org.jfzr.game.TownTravelSync;
+import org.jfzr.game.StageBusinessFrames;
+import org.jfzr.game.StageLicenseSync;
+import org.jfzr.game.TutorialProgressSync;
 import org.jfzr.game.VillageReturnSync;
 import org.jfzr.handler.OpcodeDispatcher;
-import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.Packet;
-import org.jfzr.protocol.PopStageInfoBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.util.Hex;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
- * 城镇、商店、公会、邮件、社交与任务业务域处理器。
- * <p>聚合城镇铁匠强化、NPC 商店交易、经济系统路由、邮件收发、城镇传送、公会协议、
- * 聊天广播、任务接取/交付/放弃以及点券商城上行请求。
+ * 城镇副本传送门、副本通行证刷新、输入重置清除、任务全生命周期、教程上报与服务器时钟领域处理器。
  */
 public final class TownSocialDomainHandler {
-  private static final int OP_QUEST_ACCEPT = 1202;
-  private static final int OP_QUEST_COMPLETE = 312;
-  private static final int OP_QUEST_COMPLETE_BATCH = 51026;
+  private static final Logger log = LoggerFactory.getLogger(TownSocialDomainHandler.class);
   private static final int OP_QUEST_GIVE_UP = 141;
-  private static final int OP_QUEST_UPDATE_NOTICE = 61406;
+  private static final int OP_QUEST_COMPLETE = 312;
+  private static final int OP_QUEST_ACCEPT = 1202;
   private static final int OP_QUEST_COMPLETED_LIST = 13090;
+  private static final int OP_ENTER_POP_STAGE_WARP_GATE = 26069;
+  private static final int OP_STAGE_LICENSE_QUERY_1 = 26550;
+  private static final int OP_STEP_IN_WARP_GATE = 30122;
+  private static final int OP_CLEAR_INPUT_COMMAND_RESET = 38875;
+  private static final int OP_STAGE_LICENSE_QUERY_2 = 43086;
+  private static final int OP_REQUEST_SERVER_TIME = 43611;
   private static final int OP_QUEST_COMPLETED_FOR_NPC = 48017;
-  private static final int OP_VILLAGE_ENTER_GATE = 30122;
-  private static final int OP_CHAT_OR_POP_STAGE = 26069;
-  private static final int OP_AVAILABLE_START_STAGE = 6181;
+  private static final int OP_QUEST_COMPLETE_BATCH = 51026;
+  private static final int OP_GUIDE_REPORT = 53327;
   private static final int OP_LOCATION_CONDITION = 54906;
-  private static final int OP_CHAT_BROADCAST_DOWNLINK = 49107;
-  private static final int OP_SET_POP_STAGE_INFOS = 40319;
+  private static final int OP_QUEST_UPDATE_NOTICE = 61406;
+  private static final int F_SET_TUTORIAL = 62966;
+  private static final boolean SECTOR_SWITCH_ENABLED =
+      Boolean.parseBoolean(System.getProperty("jfzr.sectorSwitch", "true"));
+  private static final boolean WARP_UPLINK_LOG =
+      Boolean.parseBoolean(System.getProperty("jfzr.warpUplinkLog", "true"));
 
-  private static final int[] FEATURE_UPLINK_OPCODES = {
-    5827, 16273, 17583, 23526, 25353, 32119, 38279,
-    39909, 47580, 49569, 49933, 60597, 60853
-  };
-
-  private final GameContext context;
-  private final FeatureHandler features;
+  private final GameContext ctx;
+  private final DomainPacketSupport support;
   private final QuestSync questSync;
-  private final GuildHandler guildHandler;
 
-  /** 构造城镇与社交领域处理器。 */
-  public TownSocialDomainHandler(GameContext context, FeatureHandler features, QuestSync questSync) {
-    this.context = Objects.requireNonNull(context, "context");
-    this.features = Objects.requireNonNull(features, "features");
-    this.questSync = Objects.requireNonNull(questSync, "questSync");
-    this.guildHandler = new GuildHandler(context);
+  public TownSocialDomainHandler(DomainPacketSupport support) {
+    this.support = Objects.requireNonNull(support, "support");
+    this.ctx = support.context();
+    this.questSync = support.questSync();
   }
 
-  /** 将城镇经济拦截链与任务/社交/商城操作码注册至声明式分发器。 */
-  public void register(OpcodeDispatcher.Builder builder) {
+  /** 注册城镇传送门、通行证、任务、教程与时钟操作码。 */
+  public void registerRoutes(OpcodeDispatcher.Builder builder) {
     builder
-        .addDomainInterceptor(this::tryIntercept)
-        .route(OP_QUEST_ACCEPT, (session, packet) -> this.questSync.accept(session, packet.body()))
-        .route(OP_QUEST_COMPLETE, (session, packet) -> this.questSync.complete(session, packet.body()))
-        .route(OP_QUEST_COMPLETE_BATCH, (session, packet) -> this.questSync.completeBatch(session, packet.body()))
         .route(OP_QUEST_GIVE_UP, (session, packet) -> this.questSync.giveUp(session, packet.body()))
-        .route(OP_QUEST_UPDATE_NOTICE, (session, packet) -> this.questSync.updateNotice(session, packet.body()))
-        .route(OP_QUEST_COMPLETED_LIST, (session, ignored) -> this.questSync.completedList(session))
+        .route(OP_QUEST_COMPLETE, this::onQuestComplete)
+        .route(OP_QUEST_ACCEPT, this::onQuestAccept)
+        .route(OP_QUEST_COMPLETED_LIST, (session, packet) -> this.questSync.completedList(session))
         .route(OP_QUEST_COMPLETED_FOR_NPC, (session, packet) -> this.questSync.completedForNpc(session, packet.body()))
-        .route(OP_VILLAGE_ENTER_GATE, (session, ignored) -> VillageReturnSync.enterGate(session))
-        .route(OP_CHAT_OR_POP_STAGE, this::onChatOrPopStage)
-        .route(OP_AVAILABLE_START_STAGE, (session, ignored) -> this.onAvailableStartStage(session))
-        .route(OP_LOCATION_CONDITION, (ignoredSession, ignoredPacket) -> {
-          // 未经服务端校验的客户端坐标条件声明不得直接自动满足任务目标。
-        })
-        .routes(this.features::onUplink, FEATURE_UPLINK_OPCODES);
+        .route(OP_QUEST_COMPLETE_BATCH, (session, packet) -> this.questSync.completeBatch(session, packet.body()))
+        .route(OP_QUEST_UPDATE_NOTICE, (session, packet) -> this.questSync.updateNotice(session, packet.body()))
+        .route(OP_ENTER_POP_STAGE_WARP_GATE, this::onEnterPopStageWarpGate)
+        .route(OP_STEP_IN_WARP_GATE, this::onStepInWarpGate)
+        .routes((session, packet) -> StageLicenseSync.publish(this.ctx, session), OP_STAGE_LICENSE_QUERY_1, OP_STAGE_LICENSE_QUERY_2)
+        .route(OP_CLEAR_INPUT_COMMAND_RESET, (session, packet) -> this.ctx.loginFrames().clearInputCommandReset(session, packet))
+        .route(OP_REQUEST_SERVER_TIME, this::onRequestServerTime)
+        .route(OP_GUIDE_REPORT, this::onGuideReport)
+        .route(OP_LOCATION_CONDITION, this::onLocationConditionAchieve);
   }
 
-  private boolean tryIntercept(GameContext activeContext, Session session, Packet packet) {
-    return EnhanceSync.handle(activeContext, session, packet)
-        || TownShopSync.handle(activeContext, session, packet)
-        || EconomyPacketRouter.tryHandle(activeContext, session, packet)
-        || MailSync.handle(activeContext, session, packet)
-        || SessionSelectionSync.onPacket(activeContext, session, packet)
-        || MailInboxSync.onPacket(activeContext, session, packet)
-        || TownTravelSync.onPacket(activeContext, session, packet)
-        || this.guildHandler.handle(session, packet.opcode(), packet.body());
+  private void onQuestComplete(Session session, Packet packet) {
+    this.questSync.complete(session, packet.body());
+    StageLicenseSync.publish(this.ctx, session);
   }
 
-  private void onChatOrPopStage(Session session, Packet packet) {
-    try {
-      String messageText = DomainPacketSupport.readLeadingWString(packet.body());
-      if (!messageText.isEmpty()) {
-        ChatSync.broadcast(this.context, session, messageText, (recipient, senderName, content) -> {
-          Map<String, Object> chatState = NativeStructuredCodec.absentState(OP_CHAT_BROADCAST_DOWNLINK);
-          chatState.put("SenderId", senderName);
-          chatState.put("Message", content);
-          this.context.sendPacket(
-              recipient,
-              new Packet(OP_CHAT_BROADCAST_DOWNLINK, NativeStructuredCodec.encode(OP_CHAT_BROADCAST_DOWNLINK, chatState)));
-        });
+  private void onQuestAccept(Session session, Packet packet) {
+    this.questSync.accept(session, packet.body());
+    StageLicenseSync.publish(this.ctx, session);
+  }
+
+  private void onEnterPopStageWarpGate(Session session, Packet packet) {
+    CharacterDao.Character character = this.support.charOf(session);
+    String gateName = DomainPacketSupport.readGateName(packet.body());
+    log.info(
+        "[Game] ★EnterPopStageWarpGate(0x65D5) 踏入副本选择传送门 门名='{}' 角色={} len={} body={}",
+        gateName,
+        character == null ? "?" : character.name(),
+        packet.bodyLength(),
+        Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 40)));
+    if (character != null) {
+      if (!gateName.isBlank()) {
+        VillageReturnSync.enterGate(session);
+        log.info("[dungeon-return] stage-list gate={} pre-gate report={}", gateName, session.gateReturnPoint());
       }
-    } catch (RuntimeException ignored) {
+      StageLicenseSync.publish(this.ctx, session);
     }
   }
 
-  private void onAvailableStartStage(Session session) {
-    CharacterDao.Character character = DomainPacketSupport.findSelectedCharacter(this.context, session);
-    if (character == null) {
+  private void onStepInWarpGate(Session session, Packet packet) {
+    byte[] body = packet.body();
+    String gateName = "";
+    if (body != null) {
+      int offset = 15;
+      if (body.length >= offset + 2) {
+        int chars = (body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8);
+        if (chars > 0 && offset + 2 + chars * 2 <= body.length) {
+          gateName = new String(body, offset + 2, chars * 2, StandardCharsets.UTF_16LE).replace("\u0000", "");
+        }
+      }
+    }
+    if (WARP_UPLINK_LOG) {
+      log.info("[Game] ★StepInWarpGate(0x75AA) 踏入传送门 门名='{}' len={} body={}",
+          gateName, packet.bodyLength(), Hex.toHex(body, 0, Math.min(packet.bodyLength(), 48)));
+      log.info("[Game]   （正式端不单独应答 0x75AA；换区应答为随后的 0x9A08。本端切图开关={}）", SECTOR_SWITCH_ENABLED);
+    }
+  }
+
+  private void onGuideReport(Session session, Packet packet) {
+    TutorialProgressSync.Report report = TutorialProgressSync.parseReport(packet.body());
+    if (report == null) {
+      log.warn("[tutorial-state] rejected malformed 0xD04F report len={}", packet.bodyLength());
       return;
     }
-    List<String> unlockedStageIds = this.context.stageLicenses().refresh(character.id()).stream()
-        .map(StageLicenseDao.License::stageId)
-        .distinct()
-        .toList();
-    this.context.sendPacket(session, new Packet(OP_SET_POP_STAGE_INFOS, PopStageInfoBuilder.buildSetPopStageInfos(unlockedStageIds)));
+    String playerId = report.playerId();
+    String tutorialId = report.tutorialId();
+    log.info("[Game] ★GuideReport(0xD04F) 角色='{}' 引导键='{}'", playerId, tutorialId);
+    CharacterDao.Character character = this.support.charOf(session);
+    if (character == null || !character.name().equals(playerId) || tutorialId.isBlank() || tutorialId.length() > 1023) {
+      log.warn("[tutorial-state] rejected report for unmatched character or invalid marker");
+      return;
+    }
+    this.ctx.tutorials().report(character.id(), tutorialId);
+    if ("TutorialStage".equals(tutorialId)) {
+      if (session.villageEntry()) {
+        for (Packet q : new StageBusinessFrames(this.ctx).questTail(session)) {
+          this.ctx.sendPacket(session, q);
+        }
+        log.info("[Game] TutorialStage village route restored persisted quest state");
+      } else {
+        log.info("[Game]   TutorialStage → 身份帧+A 段改为等 0xFE97(轮1) 下发");
+      }
+    } else {
+      this.ctx.sendPacket(session, new Packet(F_SET_TUTORIAL, TutorialProgressSync.reportBody(playerId, tutorialId)));
+      log.info("[tutorial-state] char={} old={} reported marker={} persisted and acknowledged",
+          character.id(), this.support.isOldCharacter(session), tutorialId);
+    }
+  }
+
+  private void onLocationConditionAchieve(Session session, Packet packet) {
+    log.info("[Game] LocationConditionAchieve(0xD67A) 位置条件达成上报 len={}（无需应答，仅记录）", packet.bodyLength());
+  }
+
+  private void onRequestServerTime(Session session, Packet packet) {
+    this.ctx.sendPacket(session, new StageBusinessFrames(this.ctx).clock());
   }
 }

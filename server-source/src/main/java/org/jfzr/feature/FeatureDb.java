@@ -1,6 +1,8 @@
 package org.jfzr.feature;
 
+import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Objects;
 import org.jfzr.balance.SoloCatalogPolicy;
@@ -76,6 +78,20 @@ public final class FeatureDb {
 
   /** 判断当前数据库是否启用单机重平衡模式。 */
   public boolean soloEnabled() { return this.db.solo().enabled(); }
+
+  /** 返回当前商城目录表/视图名（供同包 {@link FeatureLedger} 复用）。 */
+  String catalog() { return this.db.solo().enabled() ? SoloCatalogPolicy.VIEW : "cash_product"; }
+
+  /** 在既有事务连接上计算保存箱最小空闲槽位（供同包 {@link FeatureLedger} 复用）。 */
+  int nextSlotIndex(Connection connection, long characterId, String storageTab) throws SQLException {
+    return PackageVipStorageStore.nextStorageSlotIndex(connection, characterId, storageTab);
+  }
+
+  /** 按营业日刷新并返回角色每日免费复活石额度。 */
+  public long dailyRevival(long roleId, LocalDateTime stamp) {
+    return this.dailyStore.dailyRevival(
+        roleId, stamp, DailyGrants.businessDay(stamp), DailyGrants::recordedDay);
+  }
 
   /** 计算客户端展示用有效会员到期时间。 */
   public String displayMembership(FeatureDb.Vip rawVip) { return this.vipStorageStore.displayMembership(rawVip); }

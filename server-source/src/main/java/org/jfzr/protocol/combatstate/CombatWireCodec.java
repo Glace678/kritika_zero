@@ -115,7 +115,7 @@ public final class CombatWireCodec {
     PacketWriter writer = new PacketWriter();
     writer.u32((long) targetSerial & 0xFFFFFFFFL);
     if (HP_AS_INT) {
-      writer.u64((long) remainingHp);
+      writer.u64(remainingHp > 0.0 ? Math.max(1L, (long) remainingHp) : 0L);
     } else {
       writer.f64(remainingHp);
     }

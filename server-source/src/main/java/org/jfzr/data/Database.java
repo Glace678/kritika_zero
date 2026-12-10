@@ -10,7 +10,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -21,6 +20,7 @@ import java.util.function.Function;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.concurrency.SessionLifecycleRegistry;
 import org.jfzr.concurrency.SqliteWalEngine;
+import org.jfzr.feature.p5.P5FeatureSchema;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -157,12 +157,18 @@ public final class Database implements AutoCloseable {
               "CREATE INDEX IF NOT EXISTS idx_track4_sector_parent_id ON Sector(_parent_table,_parent_row_id,Id)");
           return null;
         });
+    try {
+      P5FeatureSchema.ensureSchema(this);
+    } catch (SQLException ex) {
+      throw new IllegalStateException("应用 P5 schema 失败", ex);
+    }
     log.info("schema 已应用");
   }
 
   private static void ensureCatalogIndex(
       Connection conn, String fixedTable, Set<String> needed, String sql) throws SQLException {
     Set<String> found = new HashSet<>();
+    // Only fixed, internal table/index definitions reach this method.
     try (Statement stmt = conn.createStatement();
         ResultSet rs = stmt.executeQuery("PRAGMA table_info(" + fixedTable + ")")) {
       while (rs.next()) {
@@ -176,27 +182,8 @@ public final class Database implements AutoCloseable {
     }
   }
 
-  static List<String> splitStatements(String sqlText) {
-    List<String> statements = new ArrayList<>();
-    StringBuilder current = new StringBuilder();
-    for (String rawLine : sqlText.split("\\R")) {
-      String line = rawLine;
-      int commentPos = rawLine.indexOf("--");
-      if (commentPos >= 0) {
-        line = rawLine.substring(0, commentPos);
-      }
-      if (!line.isBlank()) {
-        current.append(line).append('\n');
-        if (line.indexOf(';') >= 0) {
-          statements.add(current.toString().trim());
-          current.setLength(0);
-        }
-      }
-    }
-    if (!current.toString().isBlank()) {
-      statements.add(current.toString().trim());
-    }
-    return statements;
+  static List<String> splitStatements(String sql) {
+    return SqlScript.statements(sql);
   }
 
   @Override

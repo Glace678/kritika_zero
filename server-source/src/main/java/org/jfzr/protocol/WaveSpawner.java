@@ -17,14 +17,12 @@ public final class WaveSpawner {
   private static final Logger log = LoggerFactory.getLogger(WaveSpawner.class);
   private static volatile String RES_ROOT = org.jfzr.config.ServerConfig.load().effectiveResourceRoot();
   private static final Map<String, List<WaveSpawner.WaveGroup>> CACHE = new LinkedHashMap<>();
-  private static volatile String NPC_XML;
-  private static final Object NPC_LOCK = new Object();
 
   public static synchronized void bindResourceRoot(String root) {
     String normalized = Path.of(root).toAbsolutePath().normalize().toString();
     if (!normalized.equals(RES_ROOT)) {
       RES_ROOT = normalized;
-      CACHE.clear(); synchronized (NPC_LOCK) { NPC_XML = null; }
+      CACHE.clear();
     }
   }
 
@@ -177,51 +175,9 @@ public final class WaveSpawner {
     return var2.find() ? var2.group(1) : "";
   }
 
-  private static String npcXml() {
-    String var0 = NPC_XML;
-    if (var0 != null) {
-      return var0;
-    } else {
-      synchronized (NPC_LOCK) {
-        if (NPC_XML == null) {
-          StringBuilder var2 = new StringBuilder();
-          String var3 = RES_ROOT;
-          Path var4 = Path.of(var3, "Common", "Database", "NpcList");
-          if (Files.isDirectory(var4)) {
-            try (Stream<Path> var5 = Files.walk(var4)) {
-              for (Path var7 : (java.lang.Iterable<Path>)(java.lang.Iterable<?>)(var5.filter(var0x -> Files.isRegularFile(var0x)).toList())) {
-                if (var7.toString().toLowerCase().endsWith(".xml")) {
-                  byte[] var8 = Files.readAllBytes(var7);
-                  var2.append(
-                    var8.length >= 2 && (var8[0] & 255) == 255 && (var8[1] & 255) == 254
-                      ? new String(var8, StandardCharsets.UTF_16LE)
-                      : new String(var8, StandardCharsets.UTF_8)
-                  );
-                }
-              }
-            } catch (Exception var12) {
-              log.warn("[wave] \u88c5\u8f7d Npc SDB \u5931\u8d25: {}", var12.toString());
-            }
-          }
-
-          NPC_XML = var2.toString();
-          log.info("[wave] Npc SDB \u5df2\u88c5\u8f7d\uff08{} \u5b57\u7b26\uff09", NPC_XML.length());
-        }
-
-        return NPC_XML;
-      }
-    }
-  }
-
-  public static String npcSeg(String var0) {
-    String var1 = npcXml();
-    int var2 = var1.indexOf("value=\"" + var0 + "\"");
-    if (var2 < 0) {
-      return null;
-    } else {
-      int var3 = var1.indexOf("</item>", var2);
-      return var1.substring(var2, var3 > var2 ? var3 : Math.min(var1.length(), var2 + 4000));
-    }
+  /** Direct scalar XML fields of the identified definition, shared with the clear classifier. */
+  public static String npcSeg(String id) {
+    return NpcXmlCatalog.segment(RES_ROOT, id);
   }
 
   public static float[] scaleOf(String var0) {

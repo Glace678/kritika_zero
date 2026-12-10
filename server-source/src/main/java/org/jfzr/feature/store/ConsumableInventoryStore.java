@@ -24,7 +24,7 @@ import org.slf4j.LoggerFactory;
 public final class ConsumableInventoryStore {
   private static final Logger log = LoggerFactory.getLogger(ConsumableInventoryStore.class);
   private final Database database;
-  private Map<Long, String> itemTabCache;
+  private volatile Map<Long, String> itemTabCache;
 
   /** 构造消耗品与背包领域 Store。 */
   public ConsumableInventoryStore(Database database) {
@@ -108,9 +108,10 @@ public final class ConsumableInventoryStore {
     }
   }
 
-  /** 查询物品定义所属的原生背包分页代码（带内存缓存）。 */
+  /** 查询物品定义所属的原生背包分页代码（线程安全不可变内存缓存）。 */
   public String itemTab(long itemRowId) {
-    if (this.itemTabCache == null) {
+    Map<Long, String> cache = this.itemTabCache;
+    if (cache == null) {
       Map<Long, String> loadedMap = new HashMap<>();
       try (Connection connection = this.database.open();
           Statement statement = connection.createStatement();
@@ -121,9 +122,10 @@ public final class ConsumableInventoryStore {
       } catch (Exception failure) {
         log.warn("[inventory] 装载 InventoryTab 失败: {}", failure.getMessage());
       }
-      this.itemTabCache = loadedMap;
+      cache = Map.copyOf(loadedMap);
+      this.itemTabCache = cache;
     }
-    return this.itemTabCache.get(itemRowId);
+    return cache.get(itemRowId);
   }
 
   /** 查询角色背包全部物品行列表（按 {@code slot_index} 升序）。 */

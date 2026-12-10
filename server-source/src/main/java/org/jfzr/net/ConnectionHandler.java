@@ -33,6 +33,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   public static final int OPCODE_HEARTBEAT = 0x0237;
   private static final int MIN_FRAME_SIZE = 6;
   private static final int INITIAL_ACC_CAPACITY = 4096;
+  private static final int MAX_ACC_CAPACITY = 4 * 1024 * 1024;
   private static final byte[] EMPTY_BYTES = new byte[0];
 
   private final GameContext ctx;
@@ -101,7 +102,9 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     }
     try {
       int readable = in.readableBytes();
-      if (readable <= 0) return;
+      if (readable <= 0) {
+        return;
+      }
       if (this.ctx != null && this.ctx.frameCodec().mode() == FrameCodec.Mode.DUMP) {
         byte[] dump = new byte[readable];
         in.readBytes(dump);
@@ -121,6 +124,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       }
     } catch (Exception ex) {
       log.error("[{}] 处理数据失败: {}", this.session, ex.toString(), ex);
+      chCtx.close();
     } finally {
       ReferenceCountUtil.release(msg);
     }
@@ -132,18 +136,27 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       this.accReadOff = 0;
       this.accLen = 0;
     }
-    if (this.acc.length - this.accLen >= incoming) return;
+    if (this.acc.length - this.accLen >= incoming) {
+      return;
+    }
     if (this.accReadOff > 0 && (this.acc.length - unread) >= incoming) {
       System.arraycopy(this.acc, this.accReadOff, this.acc, 0, unread);
       this.accReadOff = 0;
       this.accLen = unread;
       return;
     }
-    int required = unread + incoming;
+    long required = (long) unread + (long) incoming;
+    if (required > MAX_ACC_CAPACITY) {
+      throw new IllegalStateException("Inbound accumulator exceeded max cap: " + required);
+    }
     int nextCap = Math.max(INITIAL_ACC_CAPACITY, this.acc.length);
-    while (nextCap < required) nextCap <<= 1;
+    while (nextCap < required) {
+      nextCap = Math.min(MAX_ACC_CAPACITY, nextCap << 1);
+    }
     byte[] grown = new byte[nextCap];
-    if (unread > 0) System.arraycopy(this.acc, this.accReadOff, grown, 0, unread);
+    if (unread > 0) {
+      System.arraycopy(this.acc, this.accReadOff, grown, 0, unread);
+    }
     this.acc = grown;
     this.accReadOff = 0;
     this.accLen = unread;
@@ -167,7 +180,9 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
           chCtx.close();
           return;
         }
-        if ((this.accLen - start) < frameSize) break;
+        if ((this.accLen - start) < frameSize) {
+          break;
+        }
         this.accReadOff += frameSize;
         if (cur.cryptEnabled()) {
           cur.dec().decodeInPlace(this.acc, start + 4, frameSize - 4);
@@ -195,29 +210,28 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
 
   private void pumpStageContext() {
     while ((this.accLen - this.accReadOff) >= MIN_FRAME_SIZE) {
-      int unread = this.accLen - this.accReadOff;
-      if (this.accReadOff > 0) {
-        System.arraycopy(this.acc, this.accReadOff, this.acc, 0, unread);
-        this.accReadOff = 0;
-        this.accLen = unread;
-      }
-      FrameCodec.Verdict verdict = FrameCodec.validate(this.acc, this.accLen);
-      if (verdict.reject() == FrameCodec.Reject.NEED_MORE
-          || verdict.reject() == FrameCodec.Reject.INCOMPLETE) {
-        return;
-      }
-      if (verdict.fatal()) {
+      int start = this.accReadOff;
+      int unread = this.accLen - start;
+      int frameLen = u16le(this.acc, start);
+      int stream = u16le(this.acc, start + 2);
+      if (frameLen < MIN_FRAME_SIZE || !FrameCodec.isKnownStreamHash(stream)) {
+        // Delegate to FrameCodec.validate for exact diagnostic reject classification.
+        byte[] head = Arrays.copyOfRange(this.acc, start, start + Math.min(6, unread));
+        FrameCodec.Verdict verdict = FrameCodec.validate(head, head.length);
         log.error(
             "[{}] ✘帧头非法 [{}] 前6B={} —— 立即断开（加密流不可重同步）",
             this.session,
             verdict.reject(),
-            Hex.toHex(this.acc, 0, Math.min(6, this.accLen)));
+            Hex.toHex(head, 0, head.length));
         closeOnProtocolError();
         return;
       }
+      if (unread < frameLen) {
+        return;
+      }
 
-      int frameLen = verdict.header().totalLength();
-      byte[] frameBytes = Arrays.copyOfRange(this.acc, 0, frameLen);
+      byte[] frameBytes = Arrays.copyOfRange(this.acc, start, start + frameLen);
+      // Advance read offset before decrypt/dispatch so a failed callback cannot re-process bytes.
       this.accReadOff += frameLen;
       if (this.accReadOff >= this.accLen) {
         this.accReadOff = 0;
@@ -252,7 +266,11 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
           continue;
         }
         if (FrameCodec.isAdditionalHeader(frameBytes)) {
-          log.warn("[{}] 收到 0xFCAA AdditionalHeaderNetStream（内层未解）len={} body={}", this.session, frameLen, "[omitted]");
+          log.warn(
+              "[{}] 收到 0xFCAA AdditionalHeaderNetStream（内层未解）len={} body={}",
+              this.session,
+              frameLen,
+              "[omitted]");
           continue;
         }
         Packet inner = FrameCodec.unwrapContainer(frameBytes);
