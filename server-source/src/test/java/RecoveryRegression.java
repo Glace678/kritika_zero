@@ -50,7 +50,186 @@ public class RecoveryRegression {
       System.out.println("PASS: isolated +15 gear: 7 non-destructive failures, guaranteed next success, exact gold/materials and rejected purchase rollback");
     } finally {for(String n:List.of("synthetic.db-wal","synthetic.db-shm","synthetic.db-journal","synthetic.db"))Files.deleteIfExists(dir.resolve(n));Files.deleteIfExists(dir);}
   }
+  private static void auditConfigRegression(Path dir) throws Exception {
+    String priorConfig = System.getProperty("jfzr.config");
+    String priorRoot = System.getProperty("jfzr.resourceRoot");
+    String priorAdvance = System.getProperty("jfzr.gateway.auto.advance");
+    try {
+      Path config = dir.resolve("explicit.properties");
+      System.setProperty("jfzr.config", config.toString());
+      System.clearProperty("jfzr.gateway.auto.advance");
+      try {
+        org.jfzr.config.ServerConfig.load();
+        throw new AssertionError("explicit missing config silently replaced");
+      } catch (IllegalStateException expected) {
+        if (!(expected.getCause() instanceof NoSuchFileException)) throw expected;
+      }
+      Files.writeString(config, "resource.root=unused");
+      System.setProperty("jfzr.resourceRoot", dir.toString());
+      var selected = org.jfzr.config.ServerConfig.load();
+      if (!dir.toString().equals(selected.resourceRoot()) || !selected.resourceRoot().equals(selected.effectiveResourceRoot())) {
+        throw new AssertionError("preflight and gameplay disagree on the resource tree");
+      }
+      if (org.jfzr.config.ServerConfig.load().autoAdvanceEnabled()) {
+        throw new AssertionError("incomplete configuration enabled automatic advancement");
+      }
+    } finally {
+      if (priorRoot == null) System.clearProperty("jfzr.resourceRoot"); else System.setProperty("jfzr.resourceRoot", priorRoot);
+      if (priorConfig == null) System.clearProperty("jfzr.config"); else System.setProperty("jfzr.config", priorConfig);
+      if (priorAdvance == null) System.clearProperty("jfzr.gateway.auto.advance"); else System.setProperty("jfzr.gateway.auto.advance", priorAdvance);
+    }
+  }
+
+  private static void auditFirstLogin(org.jfzr.data.Database db) throws Exception {
+    try (var c = db.open(); var s = c.createStatement()) {
+      s.execute("CREATE TABLE account(id INTEGER PRIMARY KEY,login TEXT UNIQUE NOT NULL,password_hash TEXT,"
+          + "publisher TEXT,banned INTEGER DEFAULT 0,cash_point INTEGER DEFAULT 0)");
+      // Model the competing winner between the first lookup and the insert deterministically.
+      s.execute("CREATE TRIGGER other_creator BEFORE INSERT ON account WHEN NEW.login='fixture-race' BEGIN "
+          + "INSERT INTO account(login,publisher,banned,cash_point) VALUES(NEW.login,'winner',1,77); END");
+    }
+    var dao = new org.jfzr.data.dao.AccountDao(db);
+    var row = dao.findOrCreate("fixture-race", "");
+    if (row.id() < 1 || !row.banned() || row.cashPoint() != 77 || !"winner".equals(row.publisher())) {
+      throw new AssertionError("first login must return the actually stored account");
+    }
+    var callers = java.util.concurrent.Executors.newFixedThreadPool(4);
+    try {
+      var gate = new java.util.concurrent.CyclicBarrier(4);
+      java.util.concurrent.Callable<Long> first = () -> {
+        gate.await(2, java.util.concurrent.TimeUnit.SECONDS);
+        return dao.findOrCreate("fixture-concurrent", "").id();
+      };
+      var ids = new HashSet<Long>();
+      for (var f : callers.invokeAll(java.util.Collections.nCopies(4, first))) ids.add(f.get());
+      if (ids.size() != 1 || ids.contains(0L)) throw new AssertionError("concurrent logins diverged");
+    } finally {
+      callers.shutdownNow();
+    }
+    System.out.println("PASS: conflicting account insert and four concurrent ordinary first logins");
+  }
+
+  private static void auditResourceUpdate(org.jfzr.data.Database db, Path dir, Path general) throws Exception {
+    try (var c = db.open(); var s = c.createStatement()) {
+      s.execute("CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT)");
+      s.execute("CREATE TABLE Quest(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT)");
+      s.execute("CREATE TABLE gameplay_import_state(source TEXT PRIMARY KEY,stamp TEXT)");
+      s.execute("CREATE TABLE stage_difficulty_rule(stage_id,difficulty,rule_value,source)");
+      s.execute("CREATE TABLE quest_stage_license_reward(quest_id,event,stage_id,difficulty,source)");
+      s.execute("CREATE TABLE stage_default_license(class_code,stage_id,difficulty,source,UNIQUE(class_code,stage_id,difficulty))");
+    }
+    String entries = "<root><DefaultLicenses><item><StageId value='FixtureA'/><Difficulty value='NORMAL'/>"
+        + "</item></DefaultLicenses></root>";
+    Files.writeString(general, entries);
+    var stamp = Files.getLastModifiedTime(general);
+    org.jfzr.data.StageLicenseRulesImporter.apply(db, dir.toString());
+    Files.writeString(general, entries.replace("FixtureA", "FixtureB"));
+    Files.setLastModifiedTime(general, stamp);
+    org.jfzr.data.StageLicenseRulesImporter.apply(db, dir.toString());
+    try (var c = db.open(); var s = c.createStatement();
+         var r = s.executeQuery("SELECT count(*) FROM stage_default_license WHERE stage_id='FixtureB'")) {
+      if (!r.next() || r.getInt(1) != 1) throw new AssertionError("same-size, same-mtime new rule not imported");
+    }
+  }
+
+  private static void auditCharacterCreation(Path dir) throws Exception {
+    try (var db = new org.jfzr.data.Database(dir.resolve("characters.sqlite").toString())) {
+      db.applySchema();
+      var accounts = new org.jfzr.data.dao.AccountDao(db);
+      long owner = accounts.findOrCreate("fixture-owner", "").id();
+      var characters = new org.jfzr.data.dao.CharacterDao(db);
+      var role = characters.create("fixture-owner", 0, "FixtureRole", 1, 7, new int[]{4}, new int[]{8});
+      if (role == null || role.level() != 7 || role.partHash()[0] != 4 || role.partColor()[0] != 8) {
+        throw new AssertionError("character and appearance not committed together");
+      }
+      if (characters.create(owner, 1, "FixtureRole", 1) != null
+          || characters.create(owner, 0, "FixtureOther", 1) != null
+          || characters.create(owner, 8, "FixtureOverflow", 1) != null) {
+        throw new AssertionError("same account name, occupied slot or 9th slot accepted");
+      }
+      var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+      try {
+        var gate = new java.util.concurrent.CyclicBarrier(2);
+        var results = pool.invokeAll(List.<java.util.concurrent.Callable<Boolean>>of(
+            () -> { gate.await(3, java.util.concurrent.TimeUnit.SECONDS); return characters.create(owner, 1, "FixtureTwin", 1) != null; },
+            () -> { gate.await(3, java.util.concurrent.TimeUnit.SECONDS); return characters.create(owner, 2, "FixtureTwin", 1) != null; }));
+        if (results.get(0).get().equals(results.get(1).get()) || characters.listByAccount(owner).size() != 2) {
+          throw new AssertionError("concurrent character creation did not choose exactly one winner");
+        }
+      } finally { pool.shutdownNow(); }
+      System.out.println("PASS: one-step character and appearance creation; name and slot collisions do not commit");
+    }
+  }
+
+  private static void auditMigrationRegression(Path nativeResource) throws Exception {
+    Path dir = Files.createTempDirectory("audit-cold-migration-");
+    try (var db = new org.jfzr.data.Database(dir.resolve("isolated.sqlite").toString())) {
+      auditConfigRegression(dir);
+      auditCharacterCreation(dir);
+      auditFirstLogin(db);
+      org.jfzr.data.StageCombatPowerMigration.apply(db, nativeResource.toString());
+      org.jfzr.data.StageCombatPowerMigration.apply(db, nativeResource.toString());
+      try (var c = db.open(); var s = c.createStatement();
+           var rs = s.executeQuery("SELECT (SELECT COUNT(*) FROM stage_combat_power_import_state),"
+               + "(SELECT value FROM stage_combat_power_setting WHERE key='primary_linear'),"
+               + "(SELECT value FROM stage_combat_power_setting WHERE key='primary_step_bonus'),"
+               + "(SELECT COUNT(*) FROM stage_combat_power_critical_requirement)")) {
+        if (!rs.next() || rs.getInt(1) != 1 || rs.getDouble(2) != (double) 5e-4F
+            || rs.getDouble(3) != (double) 0.03F || rs.getInt(4) == 0) throw new AssertionError("cold combat curve");
+      }
+      Path formulas = Files.createDirectories(dir.resolve("Common/Script/Formula"));
+      Path general = Files.createDirectories(dir.resolve("Common/Database")).resolve("GeneralInfo_CN.xml");
+      Files.writeString(general, "<root><GeneralInfo><StageLevelDiffExpRates/>"
+          + "<StageLevelDiffExpRateLimit value='(0,1)'/><StageLevelDiffExpLimit value='(1,1000)'/>"
+          + "<DeadPlayerGetExpRate value='1'/></GeneralInfo></root>");
+      Files.writeString(formulas.resolve("NpcStatus.lua"), "\ufeffNpcStatus[\"Exp\"][1] = 47;\n", StandardCharsets.UTF_16LE);
+      org.jfzr.data.MonsterExperienceMigration.apply(db, dir.toString());
+      try (var c = db.open(); var s = c.createStatement();
+           var rs = s.executeQuery("SELECT base_exp FROM monster_exp_curve WHERE level=1")) {
+        if (!rs.next() || rs.getLong(1) != 47 || rs.next()) throw new AssertionError("UTF-16 level XP");
+      }
+      auditResourceUpdate(db, dir, general);
+      System.out.println("PASS: same-size resource update, safe config defaults, cold combat import/restart and UTF-16 NPC experience");
+    } finally {
+      try (var paths = Files.walk(dir)) {
+        for (Path file : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(file);
+      }
+    }
+  }
+
+  private static void auditLootBounds() throws Exception {
+    var type = org.jfzr.data.dao.MonsterLootDao.class;
+    Method range = type.getDeclaredMethod("range", String.class);
+    Method choose = type.getDeclaredMethod("choose", List.class);
+    range.setAccessible(true);
+    choose.setAccessible(true);
+    if (!Arrays.equals((int[]) range.invoke(null, "17"), new int[]{17, 17})
+        || !Arrays.equals((int[]) range.invoke(null, "(2,4)"), new int[]{2, 4})) {
+      throw new AssertionError("ordinary drop range");
+    }
+    for (String bad : List.of("-1", "1000001", "NaN", "(0,Infinity)")) {
+      try { range.invoke(null, bad); throw new AssertionError("expected rejected drop bound"); }
+      catch (java.lang.reflect.InvocationTargetException e) {
+        if (!(e.getCause() instanceof IllegalArgumentException)) throw e;
+      }
+    }
+    var dao = new org.jfzr.data.dao.MonsterLootDao(null, new java.util.Random() {
+      @Override public double nextDouble() { return Math.nextDown(1.0); }
+    });
+    if ((int) choose.invoke(dao, List.of(Double.MIN_VALUE, 0.0)) != 0
+        || (int) choose.invoke(dao, List.of(0.0, 2.0, 0.0)) != 1) {
+      throw new AssertionError("positive weight only");
+    }
+    try { choose.invoke(dao, List.of(Double.MAX_VALUE, Double.MAX_VALUE)); throw new AssertionError(); }
+    catch (java.lang.reflect.InvocationTargetException e) {
+      if (!(e.getCause() instanceof IllegalArgumentException)) throw e;
+    }
+    System.out.println("PASS: ordinary loot ranges, config limits and zero-weight tails");
+  }
+
   public static void main(String[] args) throws Exception {
+    auditLootBounds();
+    auditMigrationRegression(Path.of(args[0]));
     Class<?> calculator = Class.forName("org.jfzr.game.PlayerStatusCalculator");
     Method strip = calculator.getDeclaredMethod("stripComments", String.class);
     strip.setAccessible(true);

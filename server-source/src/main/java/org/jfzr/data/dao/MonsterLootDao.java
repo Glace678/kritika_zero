@@ -810,20 +810,19 @@ public final class MonsterLootDao {
       var2 += var5;
     }
 
-    if (var2 <= 0.0) {
-      throw new IllegalArgumentException("Empty drop distribution");
-    } else {
-      double var7 = this.random.nextDouble() * var2;
-
-      for (int var6 = 0; var6 < var1.size(); var6++) {
-        var7 -= var1.get(var6);
-        if (var7 < 0.0) {
-          return var6;
-        }
-      }
-
-      return var1.size() - 1;
+    if (!(var2 > 0.0) || !Double.isFinite(var2)) {
+      throw new IllegalArgumentException("Invalid drop distribution total");
     }
+    double remaining = this.random.nextDouble() * var2;
+    int lastPositive = -1;
+    for (int i = 0; i < var1.size(); i++) {
+      double weight = var1.get(i);
+      if (weight == 0.0) continue;
+      lastPositive = i;
+      remaining -= weight;
+      if (remaining < 0.0) return i;
+    }
+    return lastPositive; // Subnormal multiplication or addition rounding: never select a zero-weight tail.
   }
 
   private int drawCount(double var1) {
@@ -846,20 +845,13 @@ public final class MonsterLootDao {
   private static int[] range(String var0) {
     if (var0 != null && !var0.isBlank()) {
       String[] var1 = var0.replace("(", "").replace(")", "").split(",", -1);
-      if (var1.length == 1) {
-        int var4 = (int)number(var1[0], 0.0);
-        return new int[]{var4, var4};
-      } else if (var1.length != 2) {
-        throw new IllegalArgumentException("Invalid loot range");
-      } else {
-        int var2 = (int)number(var1[0], 0.0);
-        int var3 = (int)number(var1[1], 0.0);
-        if (var2 >= 0 && var3 >= var2 && var3 <= 1000000) {
-          return new int[]{var2, var3};
-        } else {
-          throw new IllegalArgumentException("Invalid loot bounds");
-        }
+      if (var1.length < 1 || var1.length > 2) throw new IllegalArgumentException("Invalid loot range");
+      double low = number(var1[0], Double.NaN);
+      double high = var1.length == 1 ? low : number(var1[1], Double.NaN);
+      if (!Double.isFinite(low) || !Double.isFinite(high) || low < 0 || high < low || high > 1000000) {
+        throw new IllegalArgumentException("Invalid loot bounds");
       }
+      return new int[]{(int)low, (int)high};
     } else {
       throw new IllegalArgumentException("Missing loot level/count range");
     }

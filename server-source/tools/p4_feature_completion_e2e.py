@@ -4,6 +4,7 @@ import base64
 import json
 import lzma
 import os
+import shutil
 import sqlite3
 import struct
 import subprocess

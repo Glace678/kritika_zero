@@ -166,7 +166,11 @@ public final class StageLicenseRulesImporter {
     }
 
     var2.update((byte)(var1.general ? 1 : 0));
-    return var0 + ":" + Files.getLastModifiedTime(var0).to(java.util.concurrent.TimeUnit.NANOSECONDS) + ":" + Files.size(var0) + ":" + HexFormat.of().formatHex(var2.digest());
+    // Restored resources may keep both size and timestamp. Hash the bytes and their owner set.
+    try (var in = new java.security.DigestInputStream(Files.newInputStream(var0), var2)) {
+      in.transferTo(java.io.OutputStream.nullOutputStream());
+    }
+    return var0 + ":" + HexFormat.of().formatHex(var2.digest());
   }
 
   private static void importFile(Connection var0, Path var1, StageLicenseRulesImporter.Source var2) throws Exception {

@@ -36,9 +36,14 @@ public record ServerConfig(
   String worldStatusPushHex,
   org.jfzr.balance.SoloBalance soloBalance
 ) {
-  public String effectiveResourceRoot() {
+  // Both legacy and newer call sites must resolve one runtime tree.
+  public String resourceRoot() {
     String legacy = System.getProperty("jfzr.resourceRoot");
-    return legacy == null || legacy.isBlank() ? resourceRoot() : legacy;
+    return legacy == null || legacy.isBlank() ? this.resourceRoot : legacy;
+  }
+
+  public String effectiveResourceRoot() {
+    return resourceRoot();
   }
 
   public static ServerConfig load() {
@@ -46,7 +51,7 @@ public record ServerConfig(
     String var1 = System.getProperty("jfzr.config");
 
     try {
-      if (var1 != null && !var1.isBlank() && Files.exists(Path.of(var1))) {
+      if (var1 != null && !var1.isBlank()) {
         try (
           InputStream var15 = Files.newInputStream(Path.of(var1));
           InputStreamReader var16 = new InputStreamReader(var15, StandardCharsets.UTF_8);
@@ -86,7 +91,7 @@ public record ServerConfig(
       bool(var0, "handshake.reply.enabled", "jfzr.handshake.reply.enabled", false),
       bool(var0, "loginbatch.replay.enabled", "jfzr.loginbatch.replay.enabled", false),
       str(var0, "loginbatch.reply.indices", "jfzr.loginbatch.reply.indices", "13"),
-      bool(var0, "gateway.auto.advance", "jfzr.gateway.auto.advance", true),
+      bool(var0, "gateway.auto.advance", "jfzr.gateway.auto.advance", false),
       integer(var0, "gateway.auto.advance.sec", "jfzr.gateway.auto.advance.sec", 6),
       integer(var0, "game.rolelist.from", "jfzr.game.rolelist.from", 8),
       integer(var0, "game.rolelist.to", "jfzr.game.rolelist.to", 30),
