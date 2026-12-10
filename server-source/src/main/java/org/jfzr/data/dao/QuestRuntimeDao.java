@@ -80,6 +80,14 @@ public final class QuestRuntimeDao {
     };
   }
 
+  /** Missing optional bounds mean unrestricted; malformed bounds never grant a quest. */
+  private static double[] questLevelBounds(String text) {
+    if (text == null || text.isBlank()) return null;
+    double[] bounds = SdbSectorReader.parseVec(text);
+    if (bounds == null || bounds.length != 2 || bounds[0] > bounds[1]) return new double[0];
+    return bounds;
+  }
+
   private static boolean eligible(Connection var0, long var1, QuestRulesDao.Rule var3, boolean var4) throws Exception {
     return eligibilityFailure(var0, var1, var3, var4).isEmpty();
   }
@@ -94,7 +102,8 @@ public final class QuestRuntimeDao {
       if (!var7.isEmpty() && !var7.contains(var5.classCode())) {
         return "CLASS_REQUIRED|" + var5.classCode();
       } else {
-        double[] var8 = SdbSectorReader.parseVec(var6.value("Level"));
+        double[] var8 = questLevelBounds(var6.value("Level"));
+        if (var8 != null && var8.length == 0) return "UNSUPPORTED_LEVEL_RANGE";
         if (var8 == null || !((double)var5.level() < var8[0]) && (var4 || !((double)var5.level() > var8[1]))) {
           if ("once".equals(cycle(var0, var1, var3)) && hasHistory(var0, var1, var3.id())) {
             return "QUEST_ALREADY_COMPLETED";
@@ -388,15 +397,16 @@ public final class QuestRuntimeDao {
       Map<String, String> items, Map<String, String> licenses, boolean supported) {
     static AcceptRule from(QuestRulesDao.Rule rule) {
       var accept = rule.accept();
-      var bounds = SdbSectorReader.parseVec(accept.value("Level"));
+      var bounds = questLevelBounds(accept.value("Level"));
+      boolean validLevel = bounds == null || bounds.length == 2;
       return new AcceptRule(rule.id(), rule.category(), Set.copyOf(accept.child("Classes").strings()),
-          bounds == null ? Double.NEGATIVE_INFINITY : bounds[0],
-          bounds == null ? Double.POSITIVE_INFINITY : bounds[1],
+          bounds == null || !validLevel ? Double.NEGATIVE_INFINITY : bounds[0],
+          bounds == null || !validLevel ? Double.POSITIVE_INFINITY : bounds[1],
           accept.child("PrecedingQuests").strings(), accept.child("PrecedingQuestsTypeOr").strings(),
           accept.child("InacceptableQuests").strings(), accept.child("InacceptableWhenCompleted").strings(),
           java.util.Collections.unmodifiableMap(accept.child("Items").pairs()),
           java.util.Collections.unmodifiableMap(accept.child("Licenses").pairs()),
-          accept.children().stream().noneMatch(field -> !KNOWN_ACCEPT_FIELDS.contains(field.name()) && meaningful(field)));
+          validLevel && accept.children().stream().noneMatch(field -> !KNOWN_ACCEPT_FIELDS.contains(field.name()) && meaningful(field)));
     }
 
     boolean acceptsLevel(int level) {

@@ -161,9 +161,60 @@ public class RecoveryRegression {
     }
   }
 
+  private static void auditResourceEdges(Path nativeResource, Path dir) throws Exception {
+    var bounds = org.jfzr.data.dao.QuestRuntimeDao.class.getDeclaredMethod("questLevelBounds", String.class);
+    bounds.setAccessible(true);
+    var accepted = (double[])bounds.invoke(null, "(1,75)");
+    if (!Arrays.equals(accepted, new double[]{1,75}) || bounds.invoke(null, "") != null) {
+      throw new AssertionError("optional native quest level range");
+    }
+    for (String invalid : List.of("(1)", "(1,)", "(75,1)", "(NaN,75)", "(1,Infinity)", "(1,2,3)")) {
+      if (((double[])bounds.invoke(null, invalid)).length != 0) throw new AssertionError("quest accepted invalid range");
+    }
+    if (!Arrays.equals(org.jfzr.protocol.SdbSectorReader.parseVec("(1,-2.5,3)"), new double[]{1,-2.5,3})) {
+      throw new AssertionError("ordinary three-dimensional geometry changed");
+    }
+
+    var nativePricing = new org.jfzr.economy.SalvageFormulas(nativeResource);
+    Path root = Files.createDirectory(dir.resolve("bom-pricing"));
+    Path f = Files.createDirectories(root.resolve("Common/Script/Formula"));
+    for (String name : List.of("PriceTable.lua", "GetPrice.lua", "GetDisassembleFee.lua", "GetDisassembleOutputId.lua")) {
+      byte[] src = Files.readAllBytes(nativeResource.resolve("Common/Script/Formula").resolve(name));
+      try (var out = Files.newOutputStream(f.resolve(name))) {
+        out.write(new byte[]{(byte)0xef,(byte)0xbb,(byte)0xbf}); out.write(src);
+      }
+    }
+    var bomPricing = new org.jfzr.economy.SalvageFormulas(root);
+    for (int level : new int[]{1,15,45,75}) for (String grade : List.of("LOW","MIDDLE","HIGH","RARE")) {
+      if (nativePricing.equipmentPrice(level,grade) != bomPricing.equipmentPrice(level,grade)) {
+        throw new AssertionError("BOM changed the installed formula price");
+      }
+    }
+    auditLoadingTimeout();
+    System.out.println("PASS: optional quest ranges, finite geometry, native formula BOM parity and two loading windows");
+  }
+
+  private static void auditLoadingTimeout() throws Exception {
+    var gate = new org.jfzr.protocol.LoadingGate();
+    if (org.jfzr.protocol.LoadingGate.MODE != org.jfzr.protocol.LoadingGate.Mode.SUSPEND) return;
+    int op = org.jfzr.protocol.LoadingGate.GATED_OPS.iterator().next();
+    var session = new org.jfzr.session.Session("test-only",null,null);
+    var opened = gate.getClass().getDeclaredField("openedAt");
+    opened.setAccessible(true);
+    var observed = new java.util.ArrayList<Integer>();
+    org.jfzr.protocol.LoadingGate.Sender sink = (s,o,b) -> observed.add((int)b[0]);
+    if (!gate.open("stage-1") || !gate.intercept(op,new byte[]{1})) throw new AssertionError("open stage");
+    opened.setLong(gate,0);
+    if (gate.close(session,sink,"expired")!=0 || !observed.isEmpty()) throw new AssertionError("expired flush");
+    gate.open("stage-2"); gate.intercept(op,new byte[]{2}); opened.setLong(gate,0);
+    if (!gate.open("stage-3") || !gate.intercept(op,new byte[]{3}) || gate.close(session,sink,"ready")!=1
+        || !observed.equals(List.of(3))) throw new AssertionError("stage loaded an earlier window");
+  }
+
   private static void auditMigrationRegression(Path nativeResource) throws Exception {
     Path dir = Files.createTempDirectory("audit-cold-migration-");
     try (var db = new org.jfzr.data.Database(dir.resolve("isolated.sqlite").toString())) {
+      auditResourceEdges(nativeResource, dir);
       auditConfigRegression(dir);
       auditCommerce(dir);
       auditStageCatalog(dir);
