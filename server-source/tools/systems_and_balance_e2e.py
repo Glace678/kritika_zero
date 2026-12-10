@@ -1,11 +1,22 @@
 """Real local-wire systems smoke; all changes occur in a fresh clone. No direct DB mutation."""
-import argparse,json,sqlite3,struct
+import argparse,json,math,sqlite3,struct
 from pathlib import Path
 from concurrency_e2e import Runner
 from gameplay_e2e import build_hit,item_hash,wstr,op_hash16
 from local_qa import LocalServer
+from p4_feature_completion_e2e import signed
 from town_qa import normal_buy_sell,earned_enhance,upgrade_owned_skill
 from check_client_formulas import verify
+def assert_revived_bundle(body, owner, restored_hp):
+    serial,field,container,count=struct.unpack_from('<IHHI',body)
+    assert (serial,field,container)==(owner,18230,52878) and len(body)==12+12*count
+    statuses=dict(struct.iter_unpack('<Id',body[12:]))
+    assert len(statuses)==count
+    hp,mp=statuses[item_hash('hp')],statuses[item_hash('mp')]
+    assert math.isfinite(hp) and hp>0 and int(hp)==restored_hp
+    assert math.isfinite(mp) and mp>=0
+    return hp,mp
+
 def main():
     a=argparse.ArgumentParser(description=__doc__)
     for k in ('jar','db','resource-root','work-dir','client-overlay'):a.add_argument('--'+k,required=True)
@@ -33,8 +44,11 @@ def main():
                 assert death
                 b=wstr(r.name)+bytes([1,0,0]);r.g.send(0xBF61,b)
                 reply,_=r.g.until(0x4B14);assert struct.unpack_from('<I',reply)[0]==0
-                hpbody,_=r.g.until(0xE776);assert struct.unpack_from('<IQ',hpbody)[1]>0
-                _,vs=r.g.until(8730);assert any(o==8730 for o,_ in vs)
+                hpbody,_=r.g.until(0xE776);owner,restored_hp=struct.unpack_from('<IQ',hpbody)
+                assert owner==r.serial and restored_hp>0
+                bundle,_=r.g.until(8730)
+                hp,mp=assert_revived_bundle(bundle,owner,restored_hp)
+                report['published_revive_status']={'owner_matched':True,'hp':hp,'mp':mp}
                 # An already living character's follow-up normal click must not consume an extra stone.
                 r.g.send(0xBF61,b);r.g.drain()
                 count=s.query("SELECT COUNT(*) FROM solo_revive_history WHERE character_id=? AND source='RUN_ALLOWANCE'",(r.cid,))[0][0]
@@ -59,8 +73,12 @@ def main():
             assert wallet()[0]==cb[0]-price and wallet()[1]==cb[1] and s.query("SELECT COUNT(*) FROM character_cash_storage WHERE character_id=? AND product_id=? AND status='STORED'",(r.cid,product))[0][0]==1
             report['earned_cash_checkout']={'cost':price,'debited_once':True,'delivered_to_own_storage':True}
             # Normal native action: bind an actually learned skill (not a made-up skill hash) and observe its own acknowledgment.
-            skill=s.query("SELECT cs.skill_id FROM character_skill cs JOIN Skill i ON i.Id=cs.skill_id AND i.SkillType='ACTIVE' WHERE cs.character_id=? ORDER BY cs.skill_id LIMIT 1",(r.cid,))[0][0]
-            r.g.send(0xFEDA,struct.pack('<I',5)+wstr(skill)+struct.pack('<Hi',0,1));r.g.until(6267)
+            skill=s.query("SELECT cs.skill_id FROM character_skill cs JOIN Skill i ON i.Id=cs.skill_id AND i.SkillType='ACTIVE' WHERE cs.character_id=? AND cs.level>0 ORDER BY cs.skill_id LIMIT 1",(r.cid,))[0][0]
+            signed(r.g,0xFEDA,struct.pack('<I',5)+wstr(skill)+struct.pack('<Hi',0,1))
+            for _ in range(4):
+                delta,_=r.g.until(6267)
+                if struct.unpack_from('<I',delta)[0]==5:break
+            else:raise AssertionError('no destination delta for the learned skill')
             upgrade_owned_skill(r,report)
             expected=s.query('SELECT slot_order FROM character_skill WHERE character_id=? AND skill_id=?',(r.cid,skill));assert expected==[(5,)]
             r.login();assert wallet()[0:2]==(cb[0]-price,cb[1]) and s.query('SELECT slot_order FROM character_skill WHERE character_id=? AND skill_id=?',(r.cid,skill))==[(5,)]
