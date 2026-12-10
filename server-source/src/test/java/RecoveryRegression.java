@@ -384,6 +384,17 @@ public class RecoveryRegression {
           q.execute(sql);
         }
       }
+      try (var c = db.open(); var q = c.createStatement()) {
+        q.execute("ALTER TABLE game_character ADD COLUMN level INTEGER DEFAULT 43");
+        q.execute("CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Level TEXT,IsStageLevelByPlayer TEXT)");
+        q.execute("INSERT INTO StageInfo VALUES(1,'scaled','30','true'),(2,'fixed','30',NULL)");
+        q.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY,value TEXT)");
+      }
+      var stages = new org.jfzr.data.dao.StageInfoDao(db);
+      if (stages.effectiveStageLevel("scaled",7)!=43 || stages.effectiveStageLevel("fixed",7)!=30
+          || stages.optionalSetting("stage.quick_service_npc")!=null) throw new AssertionError("incorrect stage source");
+      try { stages.effectiveStageLevel("scaled",14); throw new AssertionError("Scaled unknown role accepted"); }
+      catch (IllegalStateException expected) { /* missing character must not become a level-0 role */ }
       var dao = new org.jfzr.feature.FeatureDb(db);
       var service = new org.jfzr.feature.FeatureService(dao);
       try {

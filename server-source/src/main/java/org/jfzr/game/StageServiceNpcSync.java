@@ -49,7 +49,8 @@ public final class StageServiceNpcSync {
                   var7 = new double[]{var8[0], var8[2]};
                 }
 
-                String var18 = var0.stageInfos().setting("stage.quick_service_npc");
+                String var18 = var0.stageInfos().optionalSetting("stage.quick_service_npc");
+                if (var18 == null || var18.isBlank()) return;
                 NpcClassifier.markQuestNpcs(List.of(var18));
                 int var9 = var1.stageRoom().combat().nextWaveSerial();
                 NpcSpawnCodec.CreateNpc var10 = NpcSpawnCodec.wave(

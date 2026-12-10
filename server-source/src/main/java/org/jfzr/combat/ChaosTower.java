@@ -57,7 +57,9 @@ public final class ChaosTower {
                 if(rows.next()){var p=SdbSectorReader.parseVec(rows.getString(1));if(p!=null&&p.length==2){x=(float)p[0];z=(float)p[1];}}
             }
         }catch(SQLException e){throw new IllegalStateException("Cannot read projected service location",e);}
-        String id=ctx.stageInfos().setting("stage.quick_service_npc");NpcClassifier.markQuestNpcs(List.of(id));
+        String id=ctx.stageInfos().optionalSetting("stage.quick_service_npc");
+        if(id==null||id.isBlank())return;
+        NpcClassifier.markQuestNpcs(List.of(id));
         int actor=s.stageRoom().combat().nextWaveSerial();s.questNpc(actor,id);
         var npc=NpcSpawnCodec.wave(id,"",actor,s.playerSerial(),x,z,0,0,1,1,1,1,1);
         ctx.sendPacket(s,new Packet(27988,NpcSpawnCodec.encode(npc)));servicePublished=true;
