@@ -7,54 +7,53 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class Locale {
   private static final Logger log = LoggerFactory.getLogger(Locale.class);
-  private static final Map<String, String> MAP = new ConcurrentHashMap<>(400_000);
+  private static volatile Map<String, String> MAP = Map.of();
   private static volatile boolean loaded;
   private static volatile java.util.concurrent.CountDownLatch loadingLatch;
 
   private Locale() {
   }
 
-  public static void preloadAsync(String var0) {
-    synchronized (Locale.class) {
-      if (loaded || loadingLatch != null) return;
-      java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-      loadingLatch = latch;
-      Thread t = new Thread(() -> {
-        try {
-          loadSync(var0);
-        } finally {
-          latch.countDown();
-        }
-      }, "jfzr-locale-loader");
-      t.setDaemon(true);
-      t.start();
-    }
+  public static synchronized void preloadAsync(String root) {
+    if (loaded || loadingLatch != null) return;
+    var latch = new java.util.concurrent.CountDownLatch(1);
+    loadingLatch = latch;
+    Thread worker = new Thread(() -> {
+      try { loadSync(root); }
+      finally { synchronized (Locale.class) { loadingLatch = null; latch.countDown(); } }
+    }, "jfzr-locale-loader");
+    worker.setDaemon(true);
+    worker.start();
   }
 
   private static void awaitLoaded() {
-    java.util.concurrent.CountDownLatch latch = loadingLatch;
-    if (latch != null && latch.getCount() > 0) {
-      try { latch.await(); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+    var latch = loadingLatch;
+    if (latch == null) return;
+    boolean interrupted = false;
+    for (;;) {
+      try { latch.await(); break; }
+      catch (InterruptedException ignored) { interrupted = true; }
     }
+    if (interrupted) Thread.currentThread().interrupt();
   }
 
-  public static synchronized void load(String var0) {
-    if (loadingLatch != null) {
+  public static void load(String root) {
+    for (;;) {
+      synchronized (Locale.class) {
+        if (loaded) return;
+        if (loadingLatch == null) { loadSync(root); return; }
+      }
       awaitLoaded();
-      return;
     }
-    loadSync(var0);
   }
 
   private static void loadSync(String var0) {
     if (!loaded) {
-      loaded = true;
       Path var1 = Path.of(var0).resolve("Common").resolve("Database").resolve("FontConfig_zh-Hans.txt");
       if (!Files.isRegularFile(var1)) {
         log.warn(
@@ -63,6 +62,7 @@ public final class Locale {
       } else {
         long var2 = System.currentTimeMillis();
         int var4 = 0;
+        Map<String, String> parsed = new java.util.HashMap<>(400_000);
 
         String var6;
         try (BufferedReader var5 = new BufferedReader(new InputStreamReader(Files.newInputStream(var1), StandardCharsets.UTF_8), 1048576)) {
@@ -80,7 +80,7 @@ public final class Locale {
                       String var12 = var6.substring(var7 + 1, var8);
                       String var13 = var6.substring(var10 + 1, var11).replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\");
                       if (!var12.isEmpty()) {
-                        MAP.put(var12, var13);
+                        parsed.put(var12, var13);
                         var4++;
                       }
                     }
@@ -94,6 +94,8 @@ public final class Locale {
           return;
         }
 
+        MAP = Collections.unmodifiableMap(parsed);
+        loaded = true;
         log.info(
           "\u4e2d\u6587\u672c\u5730\u5316\u8f7d\u5165 {} \u6761 \u2190 {} ({} ms)",
           new Object[]{var4, var1.toAbsolutePath(), System.currentTimeMillis() - var2}

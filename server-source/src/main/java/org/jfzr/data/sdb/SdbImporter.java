@@ -50,6 +50,7 @@ public final class SdbImporter {
       throw new IllegalArgumentException("\u4e0d\u662f\u76ee\u5f55: " + var1.toAbsolutePath());
     } else {
       var1 = var1.toAbsolutePath().normalize();
+      schema.clear(); sourceOf.clear(); rowCount.clear(); createdTables.clear(); deferred.clear();
       ArrayList var2 = new ArrayList();
 
       try (Stream<Path> var3 = Files.walk(var1)) {
@@ -68,7 +69,7 @@ public final class SdbImporter {
         try {
           this.parseFile(var5, var1, 0, var12);
         } catch (Exception var8) {
-          log.warn("\u89e3\u6790\u5931\u8d25 {}: {}", var5.getFileName(), var8.toString());
+          throw new IllegalStateException("SDB import stopped at " + var1.relativize(var5), var8);
         }
       }
 
@@ -107,6 +108,23 @@ public final class SdbImporter {
           Connection var11 = this.db.open();
         ) {
           var11.setAutoCommit(false);
+          String digest = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(var6));
+          try (Statement state = var11.createStatement()) {
+            state.execute("CREATE TABLE IF NOT EXISTS sdb_source_import_state "
+                + "(source_file TEXT PRIMARY KEY, sha256 TEXT NOT NULL)");
+          }
+          try (PreparedStatement state = var11.prepareStatement("SELECT sha256 FROM sdb_source_import_state WHERE source_file=?")) {
+            state.setString(1, var7);
+            try (ResultSet rs = state.executeQuery()) {
+              if (rs.next()) {
+                if (!digest.equals(rs.getString(1))) {
+                  throw new IllegalStateException("Changed catalog: rebuild a separate catalog; existing row IDs are preserved.");
+                }
+                var11.commit();
+                return;
+              }
+            }
+          }
           LinkedHashMap var12 = new LinkedHashMap();
           HashMap<String, Integer> var13 = new HashMap<>();
           ArrayDeque var14 = new ArrayDeque();
@@ -202,21 +220,20 @@ public final class SdbImporter {
                 var19--;
               }
             }
-          } finally {
-            var18.close();
-
-            for (Rec var30 : (java.lang.Iterable<Rec>)(java.lang.Iterable<?>)(var15)) {
-              long var31 = var30.parent == null ? 0L : var30.parent.rowId;
-              var30.rowId = this.writeRow(var11, var12, var30.row, var7, var30.parentType, var31, var30.ordinal);
+            for (Rec rec : (java.lang.Iterable<Rec>)(java.lang.Iterable<?>)(var15)) {
+              long parent = rec.parent == null ? 0L : rec.parent.rowId;
+              rec.rowId = this.writeRow(var11, var12, rec.row, var7, rec.parentType, parent, rec.ordinal);
               var9++;
             }
-
-            for (PreparedStatement var52 : (java.lang.Iterable<PreparedStatement>)(java.lang.Iterable<?>)(var12.values())) {
-              try {
-                var52.close();
-              } catch (SQLException var42) {
-              }
+            try (PreparedStatement stamp = var11.prepareStatement("INSERT INTO sdb_source_import_state VALUES(?,?)")) {
+              stamp.setString(1, var7); stamp.setString(2, digest); stamp.executeUpdate();
             }
+          } catch (Exception e) {
+            var11.rollback();
+            throw e;
+          } finally {
+            var18.close();
+            for (Object statement : var12.values()) ((PreparedStatement) statement).close();
           }
 
           var11.commit();
@@ -290,6 +307,11 @@ public final class SdbImporter {
     }
 
     boolean var28 = this.createdTables.add(var9);
+    if (var28) {
+      try (Statement probe = var1.createStatement(); ResultSet columns = probe.executeQuery("PRAGMA table_info(" + quote(var9) + ")")) {
+        while (columns.next()) var10.add(columns.getString("name"));
+      }
+    }
     ArrayList var29 = new ArrayList();
     LinkedHashMap var30 = new LinkedHashMap();
 
@@ -313,7 +335,7 @@ public final class SdbImporter {
     }
 
     try (Statement var32 = var1.createStatement()) {
-      if (var28) {
+      if (var28 && !var10.contains("row_id")) {
         StringBuilder var34 = new StringBuilder("CREATE TABLE IF NOT EXISTS " + quote(var9) + " (row_id INTEGER PRIMARY KEY AUTOINCREMENT, src_file TEXT");
 
         for (String var41 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var10)) {
@@ -326,6 +348,16 @@ public final class SdbImporter {
         for (String var38 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var29)) {
           var32.execute("ALTER TABLE " + quote(var9) + " ADD COLUMN " + quote(var38) + " TEXT");
         }
+      }
+    }
+
+    String legacyKey = var9 + "|legacy-file-check|" + var4;
+    if (!var2.containsKey(legacyKey)) {
+      PreparedStatement prior = var1.prepareStatement("SELECT 1 FROM " + quote(var9) + " WHERE src_file=? LIMIT 1");
+      var2.put(legacyKey, prior);
+      prior.setString(1, var4);
+      try (ResultSet rows = prior.executeQuery()) {
+        if (rows.next()) throw new SQLException("Catalog contains rows for this source without an import stamp; rebuild separately");
       }
     }
 

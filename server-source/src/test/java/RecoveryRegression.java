@@ -166,6 +166,8 @@ public class RecoveryRegression {
     try (var db = new org.jfzr.data.Database(dir.resolve("isolated.sqlite").toString())) {
       auditConfigRegression(dir);
       auditStageCatalog(dir);
+      auditSdbAndLocale(dir);
+      auditInputDefaults(dir);
       auditCharacterCreation(dir);
       auditFirstLogin(db);
       org.jfzr.data.StageCombatPowerMigration.apply(db, nativeResource.toString());
@@ -194,6 +196,84 @@ public class RecoveryRegression {
     } finally {
       try (var paths = Files.walk(dir)) {
         for (Path file : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(file);
+      }
+    }
+  }
+
+  private static void auditSdbAndLocale(Path dir) throws Exception {
+    var catalog = Files.createDirectory(dir.resolve("sdb"));
+    var xml = catalog.resolve("one.xml");
+    String item = "<root><item type='Game::Sample'><Id value='one'/><NewField value='7'/></item></root>";
+    Files.writeString(xml, item);
+    try (var db = new org.jfzr.data.Database(dir.resolve("catalog.sqlite").toString()); var c = db.open(); var q = c.createStatement()) {
+      q.execute("CREATE TABLE Sample(row_id INTEGER PRIMARY KEY,src_file,_parent_type,_parent_row_id,_ordinal,Id)");
+      q.execute("INSERT INTO Sample VALUES(1,'elsewhere.xml','Game::Parent','9','0','original')");
+      var importer = new org.jfzr.data.sdb.SdbImporter(db);
+      importer.importAll(catalog); importer.importAll(catalog);
+      try (var r = q.executeQuery("SELECT count(*),max(NewField) FROM Sample")) {
+        if (!r.next() || r.getInt(1) != 2 || !"7".equals(r.getString(2))) throw new AssertionError("catalog idempotence/columns");
+      }
+      Files.writeString(xml, item.replace("one", "updated"));
+      try { importer.importAll(catalog); throw new AssertionError("changed input must not silently renumber static rows"); }
+      catch (IllegalStateException expected) { if (expected.getCause() == null) throw expected; }
+      Files.writeString(xml, item);
+      Files.writeString(catalog.resolve("two.xml"), item.substring(0, item.length() - 5));
+      try { importer.importAll(catalog); throw new AssertionError("invalid source must not be published as successful"); }
+      catch (IllegalStateException expected) { if (expected.getCause() == null) throw expected; }
+      try (var r = q.executeQuery("SELECT count(*) FROM Sample")) {
+        if (!r.next() || r.getInt(1) != 2) throw new AssertionError("partial import");
+      }
+      var links = new org.jfzr.data.sdb.RelationBuilder(db);
+      Method refresh = links.getClass().getDeclaredMethod("buildParentTable", int[].class);
+      refresh.setAccessible(true); refresh.invoke(links, new int[2]);
+      q.execute("UPDATE Sample SET _parent_table='curated' WHERE Id='original'");
+      q.execute("INSERT INTO Sample(src_file,_parent_type,_parent_row_id,Id) VALUES('another.xml','Game::Parent','9','new')");
+      refresh.invoke(links, new int[2]);
+      try (var r = q.executeQuery("SELECT Id,_parent_table FROM Sample WHERE Id IN ('original','new') ORDER BY Id")) {
+        if (!r.next() || !"Parent".equals(r.getString(2)) || !r.next() || !"curated".equals(r.getString(2)))
+          throw new AssertionError("incremental parent mappings");
+      }
+      Method view = links.getClass().getDeclaredMethod("replaceView", java.sql.Connection.class, String.class, String.class);
+      view.setAccessible(true);
+      view.invoke(null, c, "local_view", "CREATE VIEW local_view AS SELECT 7 AS x");
+      try { view.invoke(null,c,"local_view","CREATE VIEW local_view AS"); throw new AssertionError("invalid view"); }
+      catch (java.lang.reflect.InvocationTargetException e) { if (!(e.getCause() instanceof java.sql.SQLException)) throw e; }
+      try (var r = q.executeQuery("SELECT x FROM local_view")) {
+        if (!r.next() || r.getInt(1)!=7) throw new AssertionError("previous working view lost");
+      }
+      var alter = org.jfzr.data.GameplayMigration.class.getDeclaredMethod("ensureTextColumn",java.sql.Connection.class,String.class,String.class);
+      alter.setAccessible(true); alter.invoke(null,c,"Sample","new_col"); alter.invoke(null,c,"Sample","new_col");
+      try { alter.invoke(null,c,"missing_table","new_col"); throw new AssertionError("missing table hidden"); }
+      catch (java.lang.reflect.InvocationTargetException e) { if (!(e.getCause() instanceof java.sql.SQLException)) throw e; }
+    }
+    var root = Files.createDirectory(dir.resolve("locale"));
+    var file = Files.createDirectories(root.resolve("Common/Database")).resolve("FontConfig_zh-Hans.txt");
+    org.jfzr.data.Locale.preloadAsync(root.toString());
+    org.jfzr.data.Locale.size(); // waits for deliberately missing first load
+    Files.writeString(file,"tr \"test.key\" = \"fixture translation\"\n");
+    org.jfzr.data.Locale.load(root.toString());
+    if (!"fixture translation".equals(org.jfzr.data.Locale.zh("test.key"))) throw new AssertionError("locale retry");
+    System.out.println("PASS: SDB idempotence, safe schema growth, atomic import/views, incremental links, DDL errors and locale retry");
+  }
+
+  private static void auditInputDefaults(Path dir) throws Exception {
+    try (var db = new org.jfzr.data.Database(dir.resolve("input-defaults.sqlite").toString()); var c = db.open(); var q = c.createStatement()) {
+      q.execute("CREATE TABLE account_protocol_option(id INTEGER PRIMARY KEY,json_value TEXT,source TEXT,updated_at TEXT)");
+      var known = "native 00B977A0 + OptionController SetDefaultCommands";
+      try (var add = c.prepareStatement("INSERT INTO account_protocol_option VALUES(?,?,?,NULL)")) {
+        var rows = List.of("{}", "{\"IC\":{\"Commands\":[]}}", "{\"IC\":{\"Commands\":[2]}}", "{\"IC\":1}", "malformed");
+        for (int i=0;i<rows.size();i++) {
+          add.setInt(1,i);add.setString(2,rows.get(i));add.setString(3,known);add.executeUpdate();
+        }
+      }
+      Method normalize = org.jfzr.data.InputCommandMigration.class.getDeclaredMethod("normalizeMissingCommands",java.sql.Connection.class,String.class);
+      normalize.setAccessible(true); normalize.invoke(null,c,"[7]");
+      try (var r=q.executeQuery("SELECT id,json_value,source FROM account_protocol_option ORDER BY id")) {
+        for(int i=0;i<5;i++) {
+          if (!r.next()) throw new AssertionError("missing setting");
+          boolean changed=!known.equals(r.getString(3));
+          if (changed!=(i<2) || (changed&&!r.getString(2).contains("[7]"))) throw new AssertionError("setting "+i);
+        }
       }
     }
   }
