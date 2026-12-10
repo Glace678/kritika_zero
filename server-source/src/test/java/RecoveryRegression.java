@@ -191,7 +191,29 @@ public class RecoveryRegression {
       }
     }
     auditLoadingTimeout();
+    auditCreatingAppearance();
     System.out.println("PASS: optional quest ranges, finite geometry, native formula BOM parity and two loading windows");
+  }
+
+  private static void auditCreatingAppearance() {
+    String name = "LocalFixture";
+    var out = new PacketWriter().bytes(RoleListBuilder.wstr(name)).u32(1).u32(12)
+        .fieldTag("CustomizingData").fieldTag("Apple::CustomizingData").fieldTag("CustomizingPartDatas")
+        .u16(14652).u32(2);
+    String[] parts = {"EYE", "HEAD"};
+    for (int i=0; i<parts.length; i++) {
+      out.fieldTag("item_"+i).fieldTag("Apple::CustomizingData::CustomizingPartData")
+          .bytes(RoleListBuilder.wstr(parts[i])).u8(8+i).u8(2+i).u8(4+i);
+    }
+    byte[] body = out.u32(7).toByteArray();
+    if (PlayerManagement.parseClassType(body,name)!=12
+        || !Arrays.equals(PlayerManagement.parseAppearance(body,name),new int[]{9,0,0,0,0,0,8})
+        || !Arrays.equals(PlayerManagement.parseAppearanceColors(body,name),new int[]{0x503,0,0,0,0,0,0x402})) {
+      throw new AssertionError("native mesh/color must identify the actual selected part, not an item tag");
+    }
+    var ui=PlayerManagement.parseCustomizing(body,name);
+    if (ui==null || ui.skinIndex()!=7) throw new AssertionError("native skin changed");
+    System.out.println("PASS: native character creation retains distinct mesh and color selections");
   }
 
   private static void auditLoadingTimeout() throws Exception {
