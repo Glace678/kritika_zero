@@ -16,12 +16,44 @@ public final class SelfCheckFeature {
   public SelfCheckFeature() {
   }
 
-  public static void main(String[] var0) {
-    Database var1 = new Database(ServerConfig.load().databasePath());
-    new SelfCheckFeature().run(var1);
+  public static void main(String[] args) throws Exception {
+    java.nio.file.Path file;
+    if (args.length == 0) file = java.nio.file.Path.of(ServerConfig.load().databasePath());
+    else if (args.length == 1) file = java.nio.file.Path.of(args[0]);
+    else throw new IllegalArgumentException("Usage: SelfCheckFeature [source-database]");
+    new SelfCheckFeature().runSnapshot(file);
   }
 
-  public void run(Database var1) {
+  public void run(Database source) {
+    try { runSnapshot(source.file()); }
+    catch (Exception ex) { throw new IllegalStateException("Cannot complete isolated feature check", ex); }
+  }
+
+  private void runSnapshot(java.nio.file.Path file) throws Exception {
+    var source = file.toRealPath();
+    var scratch = java.nio.file.Files.createTempDirectory(source.getParent(), ".feature-check-");
+    var snapshot = scratch.resolve("snapshot.db");
+    try {
+      copySnapshot(source, snapshot);
+      try (var db = new Database(snapshot.toString())) { runIsolated(db); }
+    } finally {
+      for (String name : List.of("snapshot.db-wal","snapshot.db-shm","snapshot.db-journal","snapshot.db"))
+        java.nio.file.Files.deleteIfExists(scratch.resolve(name));
+      java.nio.file.Files.delete(scratch);
+    }
+  }
+
+  private static void copySnapshot(java.nio.file.Path source, java.nio.file.Path dest) throws Exception {
+    Class.forName("org.sqlite.JDBC");
+    String url = "jdbc:sqlite:" + source.toRealPath().toUri().toASCIIString() + "?mode=ro";
+    try (var readOnly = java.sql.DriverManager.getConnection(url);
+         var copy = readOnly.prepareStatement("VACUUM INTO ?")) {
+      copy.setString(1, dest.toString());
+      copy.execute();
+    }
+  }
+
+  private void runIsolated(Database var1) {
     FeatureSchema.apply(var1);
     FeatureDb var2 = new FeatureDb(var1);
 
@@ -73,27 +105,29 @@ public final class SelfCheckFeature {
       this.check("\u4f1a\u5458\u5546\u54c1 3 \u6863\uff08\u5b9e\u9645 " + var4 + "\uff09", var4 == 3);
       int var5 = this.scalar(var2, "SELECT count(*) FROM cash_product WHERE featured=1");
       this.check("\u7cbe\u9009\u5df2\u6807\u8bb0\uff08\u5b9e\u9645 " + var5 + "\uff09", var5 > 0);
-      int var6 = this.scalar(var2, "SELECT count(DISTINCT price_point) FROM cash_product");
-      int var7 = this.scalar(var2, "SELECT min(price_point) FROM cash_product");
-      this.check("\u4ef7\u683c\u7edf\u4e00\u4e3a 1\uff08distinct=" + var6 + ", min=" + var7 + "\uff09", var6 == 1 && var7 == 1);
-      int var8 = this.scalar(var2, "SELECT count(*) FROM cash_product WHERE on_shelf<>1");
-      this.check("\u5168\u90e8\u4e0a\u67b6\uff08\u4e0b\u67b6 " + var8 + "\uff09", var8 == 0);
+      int wrongPrices = this.scalar(var2, "SELECT COUNT(*) FROM cash_product WHERE"
+          + " (category<>'MEMBERSHIP' AND (price_point<>90 OR discount_price<>90))"
+          + " OR (category='MEMBERSHIP' AND price_point NOT IN (1,90))");
+      this.check("普通商品售价/折扣为 90；会员种子价格兼容首次安装和现有库", wrongPrices==0);
+      int invalid = this.scalar(var2, "SELECT COUNT(*) FROM cash_product WHERE on_shelf NOT IN (0,1) OR on_shelf IS NULL");
+      int listed = this.scalar(var2, "SELECT COUNT(*) FROM cash_product WHERE on_shelf=1");
+      this.check("有可售商品，已上架及保留未上架商品均有有效状态", listed>0 && invalid==0);
       int var9 = this.scalar(var2, "SELECT count(*) FROM cash_product WHERE category='AVATAR' AND sub_category=''");
       this.check("AVATAR \u5168\u90e8\u6709\u5b50\u5206\u7c7b\uff08\u7f3a\u5931 " + var9 + "\uff09", var9 == 0);
       int var10 = this.scalar(
         var2,
-        "SELECT count(DISTINCT sub_category) FROM cash_product WHERE category='AVATAR' AND sub_category IN ('HEAD','FACE','TOP','LOWER','HANDS','SHOES','BACK','UPPERACC')"
+        "SELECT count(DISTINCT sub_category) FROM cash_product WHERE category='AVATAR' AND sub_category IN ('HEAD','FACE','UPPER','LOWER','HAND','FOOT','BACK','UPPERACC','LOWERACC')"
       );
-      this.check("\u5206\u7c7b\u8986\u76d6 8 \u4e2a\u90e8\u4f4d\uff08\u5b9e\u9645 " + var10 + "\uff09", var10 == 8);
+      this.check("原版装备部位覆盖 9 项（实际 " + var10 + "）", var10 == 9);
     }
   }
 
   private void step3Cash(Database var1) throws Exception {
     FeatureDb var2 = new FeatureDb(var1);
-    new FeatureService(var2);
-
-    try (Connection var4 = var1.open()) {
-      this.check("\u70b9\u5238\u521d\u59cb\u4e3a 0\uff08\u5b9e\u9645 " + var2.cashPoint(1L) + "\uff09", var2.cashPoint(1L) == 0);
+    try (var c = var1.open(); var q = c.prepareStatement("INSERT INTO account(id,login,cash_point) VALUES(?,?,0)")) {
+      q.setLong(1, TEST_ACC); q.setString(2, "local-feature-check-" + java.util.UUID.randomUUID());
+      q.executeUpdate();
+      this.check("新合成账号初始点券为 0", var2.cashPoint(TEST_ACC) == 0);
     }
 
     boolean var9 = var2.deductCash(-999001L, 1);
@@ -150,6 +184,7 @@ public final class SelfCheckFeature {
       var3.setLong(1, -999001L);
       var3.executeUpdate();
     } catch (Exception var10) {
+      throw new IllegalStateException("Cannot reset isolated storage fixture", var10);
     }
   }
 
@@ -161,6 +196,7 @@ public final class SelfCheckFeature {
       var3.setLong(1, -999001L);
       var3.executeUpdate();
     } catch (Exception var15) {
+      throw new IllegalStateException("Cannot reset isolated loyalty fixture", var15);
     }
 
     try (
@@ -170,6 +206,7 @@ public final class SelfCheckFeature {
       var17.setLong(1, -999001L);
       var17.executeUpdate();
     } catch (Exception var12) {
+      throw new IllegalStateException("Cannot reset isolated loyalty fixture", var12);
     }
   }
 

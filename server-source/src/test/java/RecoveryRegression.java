@@ -165,6 +165,7 @@ public class RecoveryRegression {
     Path dir = Files.createTempDirectory("audit-cold-migration-");
     try (var db = new org.jfzr.data.Database(dir.resolve("isolated.sqlite").toString())) {
       auditConfigRegression(dir);
+      auditCommerce(dir);
       auditStageCatalog(dir);
       auditSdbAndLocale(dir);
       auditInputDefaults(dir);
@@ -356,6 +357,73 @@ public class RecoveryRegression {
       if (!(e.getCause() instanceof IllegalArgumentException)) throw e;
     }
     System.out.println("PASS: ordinary loot ranges, config limits and zero-weight tails");
+  }
+
+  private static int ledgerValue(org.jfzr.data.Database db, String sql) throws Exception {
+    try (var c = db.open(); var q = c.createStatement(); var r = q.executeQuery(sql)) {
+      if (!r.next()) throw new AssertionError("No fixture result");
+      return r.getInt(1);
+    }
+  }
+
+  private static void auditCommerce(Path dir) throws Exception {
+    var db = new org.jfzr.data.Database(dir.resolve("ledger.db").toString());
+    try (db) {
+      try (var c = db.open(); var q = c.createStatement()) {
+        for (String sql : List.of(
+            "CREATE TABLE account(id INTEGER PRIMARY KEY,cash_point INTEGER)",
+            "CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,revive_stone_daily INTEGER,revive_daily_date TEXT,daily_time TEXT)",
+            "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY,item_row_id INTEGER,item_id TEXT,category TEXT,price_point INTEGER,on_shelf INTEGER,purchase_limit INTEGER,memo TEXT)",
+            "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,vip_point INTEGER DEFAULT 0,vip_step INTEGER DEFAULT 1,last_daily_grant TEXT,noble_ticket_expire TEXT,membership_expire TEXT,updated_at TEXT)",
+            "CREATE TABLE character_cash_storage(character_id INTEGER,item_row_id INTEGER,item_id TEXT,product_id TEXT,status TEXT,tab TEXT,slot_index INTEGER,stack_count INTEGER)",
+            "CREATE TABLE cash_purchase_log(account_id INTEGER,character_id INTEGER,product_id TEXT,price_point INTEGER,cash_point_after INTEGER,result TEXT)",
+            "INSERT INTO account VALUES(1,12)",
+            "INSERT INTO game_character VALUES(7,1,1,NULL,NULL)",
+            "INSERT INTO cash_product VALUES('gear',15,'fixture','GEAR',3,1,1,NULL),('month',0,'fixture','MEMBERSHIP',4,1,0,'30')",
+            "CREATE TRIGGER fixture_disk_error BEFORE INSERT ON character_cash_storage BEGIN SELECT RAISE(ABORT,'fixture storage offline'); END")) {
+          q.execute(sql);
+        }
+      }
+      var dao = new org.jfzr.feature.FeatureDb(db);
+      var service = new org.jfzr.feature.FeatureService(dao);
+      try {
+        service.purchase(1, 7, "gear");
+        throw new AssertionError("Expected delivery failure");
+      } catch (IllegalStateException expected) {
+        if (!(expected.getCause() instanceof java.sql.SQLException)) throw expected;
+      }
+      if (dao.cashPoint(1) != 12 || ledgerValue(db, "SELECT count(*) FROM cash_purchase_log") != 0)
+        throw new AssertionError("Failed delivery charged or recorded");
+      try (var c=db.open(); var q=c.createStatement()) { q.execute("DROP TRIGGER fixture_disk_error"); }
+      try (var workers = java.util.concurrent.Executors.newFixedThreadPool(4)) {
+        var gate = new java.util.concurrent.CountDownLatch(1);
+        var a = workers.submit(() -> { gate.await(); return service.purchase(1,7,"gear"); });
+        var b = workers.submit(() -> { gate.await(); return service.purchase(1,7,"gear"); });
+        gate.countDown();
+        if (a.get().ok() == b.get().ok() || dao.cashPoint(1) != 9
+            || ledgerValue(db, "SELECT COUNT(*) FROM character_cash_storage") != 1)
+          throw new AssertionError("Exactly one ordinary capped purchase expected");
+        var vipGate = new java.util.concurrent.CountDownLatch(1);
+        var daily1 = workers.submit(() -> { vipGate.await(); return service.dailyVip(1); });
+        var daily2 = workers.submit(() -> { vipGate.await(); return service.dailyVip(1); });
+        var month = workers.submit(() -> { vipGate.await(); return service.purchase(1,7,"month"); });
+        vipGate.countDown();
+        if (daily1.get() == daily2.get() || !month.get().ok() || dao.cashPoint(1) != 5
+            || ledgerValue(db, "SELECT COUNT(*) FROM cash_purchase_log") != 2
+            || ledgerValue(db, "SELECT vip_point FROM account_vip WHERE membership_expire IS NOT NULL AND account_id=1")
+                != org.jfzr.feature.FeatureConfig.DAILY_VIP_POINT) throw new AssertionError("Daily grant and renewal overlap");
+      }
+      var before = java.time.LocalDateTime.parse("2026-06-15T05:59:59");
+      var at = before.plusSeconds(1);
+      if (dao.dailyRevival(7,before) != 3) throw new AssertionError("Missing prior business day allotment");
+      try (var c=db.open(); var q=c.createStatement()) { q.execute("UPDATE game_character SET revive_stone_daily=1 WHERE id=7"); }
+      if (dao.dailyRevival(7,before) != 1 || dao.dailyRevival(7,at) != 3)
+        throw new AssertionError("Business day did not roll precisely at 06:00");
+      try (var c=db.open(); var q=c.createStatement()) { q.execute("UPDATE game_character SET revive_stone_daily=2 WHERE id=7"); }
+      if (dao.dailyRevival(7,before)!=2 || dao.dailyRevival(7,at)!=2)
+        throw new AssertionError("Delayed or repeated same-day callback re-granted");
+      System.out.println("PASS: checkout rollback, parallel capped purchase, independent VIP renewal/daily grant, 06:00 rollover");
+    }
   }
 
   public static void main(String[] args) throws Exception {

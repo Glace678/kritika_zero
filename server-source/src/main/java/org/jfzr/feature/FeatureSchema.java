@@ -38,6 +38,12 @@ public final class FeatureSchema {
       Phase3Gear.revisions(c);
       Phase4FeatureSchema.apply(c);
       addColumns(c);
+      try (var inventory = c.createStatement();
+           var columns = inventory.executeQuery("SELECT 1 FROM pragma_table_info('character_inventory') WHERE name='item_serial'")) {
+        if (columns.next()) try (var index = c.createStatement()) {
+          index.execute("CREATE INDEX IF NOT EXISTS idx_inventory_item_serial ON character_inventory(item_serial)");
+        }
+      }
       if (source != null) {
         skipped = SeedStamp.matches(c, source);
         if (!skipped) {
@@ -261,6 +267,8 @@ public final class FeatureSchema {
       var1.executeUpdate(
         "CREATE TABLE IF NOT EXISTS cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,account_id INTEGER, character_id INTEGER,product_id TEXT, price_point INTEGER, cash_point_after INTEGER,result TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP)"
       );
+      var1.executeUpdate("CREATE INDEX IF NOT EXISTS idx_receipt_role_product ON cash_purchase_log(character_id,product_id,result)");
+      var1.executeUpdate("CREATE INDEX IF NOT EXISTS idx_receipt_account_product ON cash_purchase_log(account_id,product_id,result)");
       var1.executeUpdate("CREATE TABLE IF NOT EXISTS feature_state(k TEXT PRIMARY KEY, v TEXT)");
       var1.executeUpdate(
         "CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER PRIMARY KEY, tier TEXT NOT NULL, sub INTEGER NOT NULL,min_point INTEGER NOT NULL)"

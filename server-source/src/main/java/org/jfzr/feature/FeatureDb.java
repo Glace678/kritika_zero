@@ -28,7 +28,7 @@ public final class FeatureDb {
   }
 
   public String displayMembership(FeatureDb.Vip raw){return org.jfzr.balance.SoloQuality.effectiveMembership(db,raw.accountId(),raw.membershipExpire());}
-  private String catalog(){return db.solo().enabled()?org.jfzr.balance.SoloCatalogPolicy.VIEW:"cash_product";}
+  String catalog(){return db.solo().enabled()?org.jfzr.balance.SoloCatalogPolicy.VIEW:"cash_product";}
   public boolean soloEnabled(){return db.solo().enabled();}
   // Embedded single-player currency only. Read ownership, price and delivery capacity inside one lock.
   public FeatureService.Result soloPurchase(long account,long character,String id) {
@@ -60,7 +60,11 @@ public final class FeatureDb {
         try(var q=c.prepareStatement("UPDATE account SET cash_point=cash_point-?,bound_cash_point=bound_cash_point-? WHERE id=? AND cash_point>=? AND bound_cash_point>=?")){q.setInt(1,cashCost);q.setInt(2,boundCost);q.setLong(3,account);q.setInt(4,cashCost);q.setInt(5,boundCost);if(q.executeUpdate()!=1)throw new IllegalStateException("Wallet changed while checking out");}
         try(var q=c.prepareStatement("INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,cash_point_after,result) VALUES(?,?,?,?,?,'OK')")){q.setLong(1,account);q.setLong(2,character);q.setString(3,id);q.setInt(4,price);q.setInt(5,cash-cashCost);q.executeUpdate();}
         tx.execute("COMMIT");return new FeatureService.Result(true,"OK","购买成功",cash-cashCost);
-      }catch(Exception e){tx.execute("ROLLBACK");throw e;}
+      }catch(Exception e){
+        try { tx.execute("ROLLBACK"); }
+        catch (java.sql.SQLException rollback) { e.addSuppressed(rollback); }
+        throw e;
+      }
     }catch(Exception ex){throw new IllegalStateException("Local-currency checkout failed",ex);}
   }
   public List<String> suppressedTutorialNotices() {
@@ -480,6 +484,7 @@ public final class FeatureDb {
   }
 
   public boolean deductCash(long var1, int var3) {
+    if (var3 <= 0) return false;
     try {
       boolean var6;
       try (
@@ -596,7 +601,7 @@ public final class FeatureDb {
     }
   }
 
-  private int nextSlotIndex(Connection var1, long var2, String var4) throws Exception {
+  int nextSlotIndex(Connection var1, long var2, String var4) throws java.sql.SQLException {
     HashSet var5 = new HashSet();
 
     try (PreparedStatement var6 = var1.prepareStatement("SELECT slot_index FROM character_cash_storage WHERE character_id=? AND tab=? AND status='STORED'")) {
@@ -764,6 +769,40 @@ public final class FeatureDb {
     } catch (Exception var19) {
       log.warn("[revive] \u6bcf\u65e5\u5237\u65b0\u5931\u8d25: {}", var19.getMessage());
       return 0L;
+    }
+  }
+
+  public long dailyRevival(long role, java.time.LocalDateTime stamp) {
+    var day = DailyGrants.businessDay(stamp);
+    try (var c = db.open(); var tx = new WriteTxn(c)) {
+      long balance;
+      java.time.LocalDate marker = null;
+      try (var q = c.prepareStatement("SELECT revive_stone_daily,revive_daily_date,daily_time FROM game_character WHERE id=?")) {
+        q.setLong(1, role);
+        try (var r = q.executeQuery()) {
+          if (!r.next()) return 0;
+          balance = r.getLong(1);
+          String raw = r.getString(2);
+          if (raw != null) try { marker = java.time.LocalDate.parse(raw); }
+          catch (java.time.DateTimeException ignored) { /* old installations may only have daily_time */ }
+          var legacy = DailyGrants.recordedDay(r.getString(3));
+          if (legacy != null && (marker == null || marker.isBefore(legacy))) marker = legacy;
+        }
+      }
+      if (marker == null || marker.isBefore(day)) {
+        balance = DailyGrants.DAILY_REVIVE;
+        try (var q = c.prepareStatement("UPDATE game_character SET revive_stone_daily=?,revive_daily_date=?,daily_time=? WHERE id=?")) {
+          q.setLong(1, balance); q.setString(2, day.toString());
+          q.setString(3, stamp.withNano(0).format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+          q.setLong(4, role);
+          if (q.executeUpdate()!=1) throw new java.sql.SQLException("Missing character");
+        }
+      }
+      tx.commit();
+      return balance;
+    } catch (java.sql.SQLException ex) {
+      log.warn("[daily] character grant rolled back", ex);
+      return 0;
     }
   }
 
@@ -947,7 +986,7 @@ public final class FeatureDb {
             tx.commit();
             var11 = var19;
           } catch (Exception var16) {
-            tx.rollback();
+            // WriteTxn.close() preserves the primary exception if rollback also fails.
             throw var16;
           }
         }
@@ -1148,7 +1187,7 @@ public final class FeatureDb {
           tx.commit();
           var54 = new FeatureDb.ClaimTransfer("OK", List.copyOf(var19));
         } catch (Exception var44) {
-          tx.rollback();
+          // try-with-resources will roll back and suppress any secondary failure.
           throw var44;
         }
       }

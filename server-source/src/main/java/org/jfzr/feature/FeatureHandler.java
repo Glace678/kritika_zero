@@ -12,7 +12,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.CharacterDao;
@@ -41,8 +40,6 @@ public final class FeatureHandler {
   public static final int OP_MOVE_TO_INVENTORY = 47580;
   public static final int OP_CHANGE_VISIBLE_AVATAR = 16273;
   public static final int OP_UPDATE_MEMBERSHIP = 5827;
-  private final Map<Session, Integer> lastShopCat = new ConcurrentHashMap<>();
-  private final ConcurrentHashMap<String, Long> accountIdCache = new ConcurrentHashMap<>();
   private final GameContext ctx;
   private final FeatureDb db;
   private final FeatureService service;
@@ -64,26 +61,14 @@ public final class FeatureHandler {
   }
 
   public long resolveAccountId(Session var1) {
-    String var2 = var1.account();
-    if (var2 != null && !var2.isEmpty()) {
-      Long var3 = this.accountIdCache.get(var2);
-      if (var3 != null) {
-        return var3;
-      } else {
-        try {
-          AccountDao.Account var4 = this.ctx.accounts().findOrCreate(var2, "");
-          if (var4 != null) {
-            this.accountIdCache.put(var2, var4.id());
-            return var4.id();
-          }
-        } catch (RuntimeException var5) {
-          log.warn("[feature] \u89e3\u6790\u8d26\u53f7 id \u5931\u8d25 {}: {}", var2, var5.getMessage());
-        }
-
-        return var1.accountId();
-      }
-    } else {
-      return var1.accountId();
+    String name = var1.account();
+    if (name == null || name.isBlank()) return -1;
+    try {
+      AccountDao.Account account = ctx.accounts().findOrCreate(name, "");
+      return account == null ? -1 : account.id();
+    } catch (RuntimeException error) {
+      log.warn("[feature] account lookup failed", error);
+      return -1;
     }
   }
 
@@ -275,7 +260,6 @@ public final class FeatureHandler {
     }
 
     int var14 = var5 > 0 && var5 <= 200 ? var5 : FeatureConfig.SHOP_LIST_LIMIT;
-    this.lastShopCat.put(var1, var4);
     int var8 = var4 == 601 ? FeatureConfig.SMART_REPLY_OP : (FeatureConfig.SHOP_LIST_AS_NEW ? '\uabe1' : '\ufb00');
     byte[] var3;
     if (FeatureConfig.SHOP_PRODUCT_LIST) {
