@@ -515,7 +515,10 @@ public final class EquipmentDao {
         var8 = 0L;
 
         try (PreparedStatement var13 = var1.prepareStatement(
-            "SELECT id FROM character_inventory WHERE character_id=? AND item_id=? AND id NOT IN (SELECT instance_id FROM character_equipment WHERE instance_id IS NOT NULL AND NOT(character_id=? AND slot=?)) ORDER BY equipped DESC,id LIMIT 1"
+            "SELECT i.id FROM character_inventory i WHERE i.character_id=? AND i.item_id=? AND i.id NOT IN "
+              + "(SELECT instance_id FROM character_equipment WHERE instance_id IS NOT NULL AND NOT(character_id=? AND slot=?))"
+              + (hasTable(var1, "p3_worn") ? " AND NOT EXISTS(SELECT 1 FROM p3_worn w WHERE w.character_id=i.character_id AND w.instance=i.id)" : "")
+              + " ORDER BY i.equipped DESC,i.id LIMIT 1"
           )) {
           var13.setLong(1, var2);
           var13.setString(2, var7);

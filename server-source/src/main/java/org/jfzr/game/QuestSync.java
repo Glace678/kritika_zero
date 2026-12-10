@@ -340,27 +340,23 @@ public final class QuestSync {
       } else if (var4.direct()) {
         this.completionFailure(var1, var5, 18);
       } else {
+        QuestRuntimeDao.Outcome var7;
         try {
-          QuestRuntimeDao.Outcome var7 = this.runtime.complete(var3.id(), var5, var4.selectedItem(), false);
-          if (!var7.ok()) {
-            this.completionFailure(var1, var5, var7.code().equals("INVENTORY_FULL") ? 17 : (var7.code().equals("INVALID_SELECTION") ? 5 : 3));
-            this.restore(var1);
-            log.warn("[quest] Submission rejected quest={} code={}", var5, var7.code());
-            return;
-          }
-
-          this.publishReward(var1, var7);
-          this.refreshSuccessors(var1, var5);
-          this.publishCompletion(var1, var5, false);
-          this.restore(var1);
-          log.info(
-            "[quest] submitted character={} quest={} items={} xp={}",
-            new Object[]{var3.id(), var5, var7.items().size(), var7.progression() == null ? 0L : var7.progression().amount()}
-          );
-        } catch (RuntimeException var8) {
+          var7 = this.runtime.complete(var3.id(), var5, var4.selectedItem(), false);
+        } catch (RuntimeException ex) {
           this.completionFailure(var1, var5, 3);
-          log.error("[quest] Submission failed quest={}", var5, var8);
+          log.error("[quest] Submission failed quest={}", var5, ex);
+          return;
         }
+        if (!var7.ok()) {
+          this.completionFailure(var1, var5, var7.code().equals("INVENTORY_FULL") ? 17 : (var7.code().equals("INVALID_SELECTION") ? 5 : 3));
+          this.restore(var1);
+          log.warn("[quest] Submission rejected quest={} code={}", var5, var7.code());
+          return;
+        }
+
+        this.deliverCompletion(var1, var5, var7, false);
+        log.info("[quest] submitted character={} quest={}", var3.id(), var5);
       }
     }
   }
@@ -382,32 +378,48 @@ public final class QuestSync {
         this.restore(var1);
         this.context.sendPacket(var1, new Packet(2179, QuestCodec.batchResult(var4, 1)));
       } else {
+        QuestRuntimeDao.Outcome var5;
         try {
-          QuestRuntimeDao.Outcome var5 = this.runtime.complete(var3.id(), var4, "", true);
-          if (!var5.ok()) {
-            CharacterPromotionDao var6 = new CharacterPromotionDao(this.context.database());
-            boolean var7 = var5.code().equals("INELIGIBLE") && var6.blocksMain(var3.id(), var4);
-            int var8 = !var7 && !var5.code().equals("LEVEL_REQUIRED") ? (var5.code().equals("INELIGIBLE") ? 6 : 7) : 5;
-            this.context.sendPacket(var1, new Packet(2179, QuestCodec.batchResult(var4, var8)));
-            if (var7) {
-              this.context.sendPacket(var1, new Packet(3695, RoleListBuilder.wstr(var6.requiredMessage())));
-            }
-
-            log.warn("[quest] Batch rejected quest={} code={} promotionRequired={}", new Object[]{var4, var5.code(), var7});
-            return;
+          var5 = this.runtime.complete(var3.id(), var4, "", true);
+        } catch (RuntimeException ex) {
+          this.context.sendPacket(var1, new Packet(2179, QuestCodec.batchResult(var4, 7)));
+          log.error("[quest] Batch failed quest={}", var4, ex);
+          return;
+        }
+        if (!var5.ok()) {
+          CharacterPromotionDao var6 = new CharacterPromotionDao(this.context.database());
+          boolean var7 = var5.code().equals("INELIGIBLE") && var6.blocksMain(var3.id(), var4);
+          int var8 = !var7 && !var5.code().equals("LEVEL_REQUIRED") ? (var5.code().equals("INELIGIBLE") ? 6 : 7) : 5;
+          this.context.sendPacket(var1, new Packet(2179, QuestCodec.batchResult(var4, var8)));
+          if (var7) {
+            this.context.sendPacket(var1, new Packet(3695, RoleListBuilder.wstr(var6.requiredMessage())));
           }
 
-          this.publishReward(var1, var5);
-          this.refreshSuccessors(var1, var4);
-          this.publishCompletion(var1, var4, true);
-          this.restore(var1);
-          this.context.sendPacket(var1, new Packet(2179, QuestCodec.batchResult(var4, 1)));
-          log.info("[quest] Batch completed character={} quest={}", var3.id(), var4);
-        } catch (RuntimeException var10) {
-          this.context.sendPacket(var1, new Packet(2179, QuestCodec.batchResult(var4, 7)));
-          log.error("[quest] Batch failed quest={}", var4, var10);
+          log.warn("[quest] Batch rejected quest={} code={} promotionRequired={}", new Object[]{var4, var5.code(), var7});
+          return;
         }
+
+        this.deliverCompletion(var1, var4, var5, true);
+        log.info("[quest] Batch completed character={} quest={}", var3.id(), var4);
       }
+    }
+  }
+
+  // A committed reward must not turn into a rejection if one downstream notification fails.
+  private void deliverCompletion(Session session, String quest, QuestRuntimeDao.Outcome outcome, boolean batch) {
+    afterCommit(quest, "reward", () -> this.publishReward(session, outcome));
+    afterCommit(quest, "successors", () -> this.refreshSuccessors(session, quest));
+    afterCommit(quest, "completion", () -> this.publishCompletion(session, quest, batch));
+    afterCommit(quest, "snapshot", () -> this.restore(session));
+    if (batch) afterCommit(quest, "receipt", () ->
+        this.context.sendPacket(session, new Packet(2179, QuestCodec.batchResult(quest, 1))));
+  }
+
+  static void afterCommit(String quest, String step, Runnable delivery) {
+    try {
+      delivery.run();
+    } catch (RuntimeException ex) {
+      log.warn("[quest] {} not delivered for committed quest {}; reconnect will restore persisted state", step, quest, ex);
     }
   }
 

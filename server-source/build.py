@@ -87,10 +87,10 @@ def publish_jar(classes: Path, resources: Path, target: Path, jar_bin):
             shutil.copyfile(cls, dest)
         candidate = Path(work) / 'candidate.jar'
         if jar_bin:
-            subprocess.run([jar_bin, '--create', '--file', str(candidate), '--main-class', 'org.jfzr.Bootstrap',
+            subprocess.run([jar_bin, '--create', '--file', str(candidate), '--main-class', 'org.jfzr.ServerEntry',
                             '-C', str(stage), '.'], check=True)
         else:
-            pack_jar_python(stage, candidate, 'org.jfzr.Bootstrap')
+            pack_jar_python(stage, candidate, 'org.jfzr.ServerEntry')
         os.replace(candidate, target)
 
 

@@ -39,15 +39,35 @@ public final class CombatFeedbackSync {
         if(!engine.enabled() || session.villageEntry()) return;
         long epoch=engine.beginSchedule();if(epoch<0)return;
         var loop=session.channel().eventLoop();
-        final java.util.concurrent.ScheduledFuture<?>[] handle=new java.util.concurrent.ScheduledFuture<?>[1];
-        Runnable tick=()->{
-            boolean same=engine.sameGeneration(epoch);
-            if(!same || !session.channel().isActive() || session.shutdownRequested() || session.villageEntry()
-                || session.stageRoom().combat().toughness()!=engine) {
-                engine.scheduleStopped(epoch);if(handle[0]!=null)handle[0].cancel(false);return;
-            }
-            for(var value:engine.drain(System.nanoTime())) for(Packet packet:frames(value)) context.sendPacket(session,packet);
-        };
-        handle[0]=loop.scheduleAtFixedRate(tick,0,100,TimeUnit.MILLISECONDS);
+        try {
+            schedule(loop, () -> engine.sameGeneration(epoch) && session.channel().isActive()
+                    && !session.shutdownRequested() && !session.villageEntry()
+                    && session.stageRoom().combat().toughness() == engine, () -> {
+                for (var value : engine.drain(System.nanoTime())) {
+                    for (Packet packet : frames(value)) context.sendPacket(session, packet);
+                }
+            }, () -> engine.scheduleStopped(epoch));
+        } catch (java.util.concurrent.RejectedExecutionException ex) {
+            engine.scheduleStopped(epoch);
+        }
+    }
+
+    static void schedule(io.netty.util.concurrent.EventExecutor loop, java.util.function.BooleanSupplier active,
+                         Runnable publish, Runnable stopped) {
+        var holder = new java.util.concurrent.atomic.AtomicReference<io.netty.util.concurrent.ScheduledFuture<?>>();
+        var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        var task = loop.scheduleAtFixedRate(() -> {
+            if (active.getAsBoolean()) { publish.run(); return; }
+            cancelled.set(true);
+            var future = holder.get();
+            if (future != null) future.cancel(false);
+        }, 0, 100, TimeUnit.MILLISECONDS);
+        holder.set(task);
+        task.addListener(result -> {
+            stopped.run();
+            if (!result.isCancelled() && !result.isSuccess())
+                org.slf4j.LoggerFactory.getLogger(CombatFeedbackSync.class).warn("Combat feedback paused", result.cause());
+        });
+        if (cancelled.get()) task.cancel(false);
     }
 }

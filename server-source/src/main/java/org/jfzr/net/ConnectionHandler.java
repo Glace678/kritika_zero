@@ -66,7 +66,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       this.handler.onRawData(this.session, var5, var4);
     } catch (Exception var9) {
       log.error("[{}] \u5904\u7406\u6570\u636e\u5931\u8d25: {}", new Object[]{this.session, var9.toString(), var9});
-      return;
+      var1.close();
     } finally {
       ReferenceCountUtil.release(var2);
     }
@@ -91,6 +91,8 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       int var2 = var1.header().totalLength();
       byte[] var3 = new byte[var2];
       System.arraycopy(this.acc, 0, var3, 0, var2);
+      // The wire record now has an independent owner; a failed callback cannot make it input again.
+      this.consume(var2);
       if (this.session.cryptEnabled()) {
         this.session.dec().decodeInPlace(var3, 4, var2 - 4);
       }
@@ -112,7 +114,6 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
           if (WireDiagnostics.frames()) {
             log.info("[{}] \u5fc3\u8df3\uff080x73DE/op=0x0237\uff0c{}B\uff09\u2014\u2014 \u4fdd\u6d3b\uff0c\u4e0d\u56de\u6267", this.session, var2);
           }
-          this.consume(var2);
           continue;
         }
 
@@ -121,7 +122,6 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
             "[{}] \u6536\u5230 0xFCAA AdditionalHeaderNetStream\uff08\u5185\u5c42\u672a\u89e3\uff09len={} body={}",
             new Object[]{this.session, var2, "[omitted]"}
           );
-          this.consume(var2);
           continue;
         }
 
@@ -168,7 +168,6 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         }
       }
 
-      this.consume(var2);
     }
   }
 

@@ -753,7 +753,8 @@ public final class QuestDao {
 
   private void insertObjectives(Connection var1, long var2, String var4, List<QuestDao.Objective> var5, boolean var6) throws Exception {
     for (QuestDao.Objective var8 : var5) {
-      try (PreparedStatement var9 = var1.prepareStatement("INSERT OR IGNORE INTO character_quest_objective VALUES(?,?,?,?,?,?,?)")) {
+      try (PreparedStatement var9 = var1.prepareStatement("INSERT INTO character_quest_objective VALUES(?,?,?,?,?,?,?) "
+          + "ON CONFLICT(character_id,quest_id,condition_type,condition_key) DO NOTHING")) {
         var9.setLong(1, var2);
         var9.setString(2, var4);
         var9.setString(3, var8.type());

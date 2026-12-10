@@ -103,22 +103,17 @@ public record ServerConfig(
   }
 
   public List<Integer> replyIndices() {
-    ArrayList var1 = new ArrayList();
-    if (this.loginBatchReplyIndices != null && !this.loginBatchReplyIndices.isBlank()) {
-      for (String var5 : this.loginBatchReplyIndices.split(",")) {
-        String var6 = var5.trim();
-        if (!var6.isEmpty()) {
-          try {
-            var1.add(Integer.parseInt(var6));
-          } catch (NumberFormatException var8) {
-          }
-        }
-      }
-
-      return var1;
-    } else {
-      return var1;
+    ArrayList<Integer> indices = new ArrayList<>();
+    if (loginBatchReplyIndices == null || loginBatchReplyIndices.isBlank()) return indices;
+    for (String entry : loginBatchReplyIndices.split(",")) {
+      if (entry.isBlank()) continue;
+      int index;
+      try { index = Integer.parseInt(entry.strip()); }
+      catch (NumberFormatException ex) { throw new IllegalArgumentException("Invalid loginbatch.reply.indices", ex); }
+      if (index < 1 || index > 17) throw new IllegalArgumentException("loginbatch.reply.indices must be between 1 and 17");
+      indices.add(index);
     }
+    return indices;
   }
 
   public static int sectorClearRemain(String var0) {

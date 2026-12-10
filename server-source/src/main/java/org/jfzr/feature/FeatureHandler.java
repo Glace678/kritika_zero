@@ -248,6 +248,12 @@ public final class FeatureHandler {
     return var2;
   }
 
+  static int catalogOffset(int page, int limit) {
+    if (limit < 1) return -1;
+    long offset = (Math.max(1L, page) - 1) * limit;
+    return offset > Integer.MAX_VALUE ? -1 : (int)offset;
+  }
+
   private void onProductList(Session var1, Packet var2) {
     int var4 = 0;
     int var5 = 0;
@@ -260,17 +266,18 @@ public final class FeatureHandler {
     }
 
     int var14 = var5 > 0 && var5 <= 200 ? var5 : FeatureConfig.SHOP_LIST_LIMIT;
+    int offset = catalogOffset(var6, var14);
     int var8 = var4 == 601 ? FeatureConfig.SMART_REPLY_OP : (FeatureConfig.SHOP_LIST_AS_NEW ? '\uabe1' : '\ufb00');
     byte[] var3;
     if (FeatureConfig.SHOP_PRODUCT_LIST) {
       String var9 = var4 > 0 ? this.db.categoryName(var4) : null;
       List var10 = this.buildElements(
-        var4 == 601
-          ? this.db.productsFeatured(var14, (var6 - 1) * var14)
+        offset < 0 ? Collections.emptyList() : var4 == 601
+          ? this.db.productsFeatured(var14, offset)
           : (
             var4 > 0 && var9 != null
-              ? this.db.productsByCategoryId(var4, var14, true, (var6 - 1) * var14)
-              : (var4 == 0 ? this.db.productsByCategoryId(var4, var14, false, (var6 - 1) * var14) : Collections.emptyList())
+              ? this.db.productsByCategoryId(var4, var14, true, offset)
+              : (var4 == 0 ? this.db.productsByCategoryId(var4, var14, false, offset) : Collections.emptyList())
           )
       );
       String var11 = "ALL_ITEM";

@@ -297,6 +297,17 @@ public class RecoveryRegression {
       try (var r = q.executeQuery("SELECT count(*) FROM Sample")) {
         if (!r.next() || r.getInt(1) != 2) throw new AssertionError("partial import");
       }
+      Files.delete(catalog.resolve("two.xml"));
+      Files.writeString(catalog.resolve("fields.xml"), "<root><item type='Game::Extra'><Name-X value='first'/>"
+          + "<Name_X value='second'/><Alias value='a'/></item><item type='Game::extra'><alias value='b'/></item></root>");
+      String mixed = "<?xml version='1.0' encoding='utf-8'?><root><item type='Game::MixedBOM'><Id value='read'/></item></root>";
+      byte[] encoded = ("\ufeff" + mixed).getBytes(StandardCharsets.UTF_16LE);
+      Files.write(catalog.resolve("mixed.xml"), encoded);
+      importer.importAll(catalog); importer.importAll(catalog);
+      try (var r=q.executeQuery("SELECT Name_X,Name_X_2,Alias,alias_2 FROM Extra ORDER BY row_id")) {
+        if (!r.next() || !"first".equals(r.getString(1)) || !"second".equals(r.getString(2)) || !"a".equals(r.getString(3))
+            || !r.next() || !"b".equals(r.getString(4)) || r.next()) throw new AssertionError("mapped source fields lost or merged");
+      }
       var links = new org.jfzr.data.sdb.RelationBuilder(db);
       Method refresh = links.getClass().getDeclaredMethod("buildParentTable", int[].class);
       refresh.setAccessible(true); refresh.invoke(links, new int[2]);
@@ -510,7 +521,81 @@ public class RecoveryRegression {
     }
   }
 
+  private static void valueAndCatalogContracts() throws Exception {
+    var hp = org.jfzr.data.dao.NpcVitalDao.class.getDeclaredMethod("configuredLife", double.class);
+    hp.setAccessible(true);
+    if (!hp.invoke(null, 0.25).equals(1L) || !hp.invoke(null, 10.75).equals(10L)) throw new AssertionError("NPC life");
+    try { hp.invoke(null, 0x1p63); throw new AssertionError("out-of-range catalog HP accepted"); }
+    catch (java.lang.reflect.InvocationTargetException ex) { if (!(ex.getCause() instanceof IllegalStateException)) throw ex; }
+    var pages = org.jfzr.feature.FeatureHandler.class.getDeclaredMethod("catalogOffset", int.class, int.class);
+    pages.setAccessible(true);
+    if (!pages.invoke(null, 0, 200).equals(0) || !pages.invoke(null,17,200).equals(3200)
+        || !pages.invoke(null, Integer.MAX_VALUE, 200).equals(-1)) throw new AssertionError("catalog page boundaries");
+    String prev = System.getProperty("jfzr.loginbatch.reply.indices");
+    try {
+      System.setProperty("jfzr.loginbatch.reply.indices","1,17,1");
+      if (!org.jfzr.config.ServerConfig.load().replyIndices().equals(List.of(1,17,1))) throw new AssertionError("ordered replies");
+      System.setProperty("jfzr.loginbatch.reply.indices","1,18");
+      try { org.jfzr.config.ServerConfig.load().replyIndices(); throw new AssertionError("bad login configuration accepted"); }
+      catch (IllegalArgumentException expected) { }
+    } finally {
+      if (prev == null) System.clearProperty("jfzr.loginbatch.reply.indices"); else System.setProperty("jfzr.loginbatch.reply.indices",prev);
+    }
+    var loop = new io.netty.channel.embedded.EmbeddedChannel();
+    var schedule=org.jfzr.combat.CombatFeedbackSync.class.getDeclaredMethod("schedule", io.netty.util.concurrent.EventExecutor.class,
+        java.util.function.BooleanSupplier.class, Runnable.class, Runnable.class);
+    schedule.setAccessible(true);var done=new java.util.concurrent.atomic.AtomicInteger();
+    try {
+      schedule.invoke(null, loop.eventLoop(), (java.util.function.BooleanSupplier)()->true,
+          (Runnable)()->{ throw new IllegalStateException("test-only delivery exception"); }, (Runnable)done::incrementAndGet);
+      loop.runScheduledPendingTasks(); loop.runPendingTasks();
+      if (done.get()!=1) throw new AssertionError("periodic release missing after publish exception");
+      schedule.invoke(null, loop.eventLoop(), (java.util.function.BooleanSupplier)()->false,
+          (Runnable)()->{ throw new AssertionError("inactive channel delivered"); }, (Runnable)done::incrementAndGet);
+      loop.runScheduledPendingTasks(); loop.runPendingTasks();
+      if (done.get()!=2) throw new AssertionError("retired schedule not released");
+    } finally { loop.finishAndReleaseAll(); }
+    System.out.println("PASS: bounded catalog arithmetic and replies; periodic combat feedback release");
+  }
+
+  private static void lifecycleContracts() throws Exception {
+    var factory = org.jfzr.session.SessionManager.class.getDeclaredConstructor(int.class);
+    factory.setAccessible(true);
+    var sessions = factory.newInstance(3);
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    try {
+      var users = new ArrayList<org.jfzr.session.Session>();
+      for (int i = 0; i < 4; i++) {
+        var session = new org.jfzr.session.Session("scene-" + i, channel, org.jfzr.session.Stage.GAME);
+        sessions.add(session);
+        users.add(session);
+      }
+      try (var threads = java.util.concurrent.Executors.newFixedThreadPool(3)) {
+        var assigned = new HashSet<Integer>();
+        var result = new ArrayList<java.util.concurrent.Future<Integer>>();
+        for (var owner : users.subList(0, 3)) result.add(threads.submit(() -> sessions.sceneSerial(owner)));
+        for (var future : result) assigned.add(future.get());
+        if (!assigned.equals(Set.of(1, 2, 3))) throw new AssertionError("active sessions require unique serials");
+      }
+      int live = users.get(1).playerSerial();
+      if (sessions.sceneSerial(users.get(1)) != live) throw new AssertionError("active serial changed");
+      try { sessions.sceneSerial(users.get(3)); throw new AssertionError("full namespace was reused"); }
+      catch (IllegalStateException expected) { }
+      sessions.remove(users.get(1));
+      if (sessions.sceneSerial(users.get(3)) != live) throw new AssertionError("released serial not reusable after wrap");
+    } finally { channel.finishAndReleaseAll(); }
+    var after = org.jfzr.game.QuestSync.class.getDeclaredMethod("afterCommit", String.class, String.class, Runnable.class);
+    after.setAccessible(true);
+    var notifications = new ArrayList<String>();
+    after.invoke(null, "fixture", "reward", (Runnable) () -> { notifications.add("first"); throw new IllegalStateException("test observer"); });
+    after.invoke(null, "fixture", "snapshot", (Runnable) () -> notifications.add("snapshot"));
+    if (!notifications.equals(List.of("first", "snapshot"))) throw new AssertionError("post-commit notifications retried or suppressed");
+    System.out.println("PASS: concurrent live scene leases, wrap and safe reuse; committed quest notification isolation");
+  }
+
   public static void main(String[] args) throws Exception {
+    lifecycleContracts();
+    valueAndCatalogContracts();
     for (double hp : new double[]{0, 0.55, 0.85, 1, 1.75, 42}) {
       byte[] published = org.jfzr.protocol.CombatHandler.buildChangeHpResult(7, hp, true, true, 3);
       long value = java.nio.ByteBuffer.wrap(published).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(4);
