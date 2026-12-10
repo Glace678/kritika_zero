@@ -949,7 +949,6 @@ public final class GameHandler implements StageHandler {
 
   private void sendEnter151IfPending(Session var1) {
     if (var1.enter151Pending()) {
-      var1.enter151Pending(false);
       CharacterDao.Character var2 = var1.characterId() > 0 ? this.ctx.characters().findById((long)var1.characterId()) : null;
       GameHandler.EntryRoute var3 = this.resolveEntryRoute(var2);
       String var4 = var3.stage();
@@ -966,6 +965,7 @@ public final class GameHandler implements StageHandler {
 
       Packet var6 = new StageBusinessFrames(this.ctx).joinVillage(var1, var4, var5, !var3.village(), false, false);
       this.ctx.sendPacket(var1, var6);
+      var1.enter151Pending(false);
       log.info("[Game] released business JoinVillage stage={} sector={} firstPlay={}", new Object[]{var4, var5, !var3.village()});
       this.restoreInventoryAfterEntry(var1);
     }
@@ -1969,9 +1969,7 @@ public final class GameHandler implements StageHandler {
       }
     }
 
-    if (var1.stageRoom().combat().takeSettlementRequested()) {
-      this.sendStageClearSettlement(var1);
-    }
+    this.sendStageClearSettlement(var1);
   }
 
   private void onProjectileHit(Session var1, Packet var2) {
@@ -1994,13 +1992,22 @@ public final class GameHandler implements StageHandler {
     if(var1.stageRoom().combat().towerWaveDue()){
       for(Packet mob:var1.stageRoom().combat().tower().spawn(var1,true))this.ctx.sendPacket(var1,mob);
     }
-    if (var1.stageRoom().combat().takeSettlementRequested()) {
-      this.sendStageClearSettlement(var1);
-    }
+    this.sendStageClearSettlement(var1);
   }
 
   private void sendStageClearSettlement(Session var1) {
-    var tower=var1.stageRoom().combat().tower();if(tower!=null)tower.prepareSettlement(this.ctx,var1);
+    var state = var1.stageRoom().combat();
+    long claim = state.reserveSettlement();
+    if (claim < 0) return;
+    var tower = state.tower();
+    if (tower != null) {
+      try { tower.prepareSettlement(this.ctx, var1); }
+      catch (RuntimeException ex) {
+        state.retrySettlement(claim);
+        log.warn("[tower] reward preparation deferred; current settlement remains pending", ex);
+        return;
+      }
+    }
     this.questSync.stageEvent(var1, true);
     this.stageSettlement.open(var1);
   }

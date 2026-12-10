@@ -12,28 +12,37 @@ public final class AccountRegistry {
   private final Map<String, Grant> awaiting = new LinkedHashMap<>();
   private final long ttlNanos;
   private final int maxPending;
+  private final int perAccount;
+  private final Map<String,Integer> outstanding = new java.util.HashMap<>();
   private final LongSupplier clock;
 
   public AccountRegistry() { this(Duration.ofMinutes(2), 4096, System::nanoTime); }
   public AccountRegistry(Duration ttl, int bound, LongSupplier clock) {
     if (ttl.isNegative() || ttl.isZero() || bound < 1) throw new IllegalArgumentException("invalid ticket policy");
     ttlNanos = ttl.toNanos(); maxPending = bound; this.clock = java.util.Objects.requireNonNull(clock);
+    perAccount = Math.max(1, Math.min(Math.max(1, bound - 1), Integer.getInteger("jfzr.gateway.pendingPerAccount", 8)));
   }
   private void expire(long now) {
     var it = awaiting.entrySet().iterator();
     while (it.hasNext()) {
       var entry = it.next();
       if (now - entry.getValue().issued() < ttlNanos) break;
+      release(entry.getValue().account());
       it.remove();
     }
+  }
+  private void release(String account) {
+    outstanding.computeIfPresent(account, (key, n) -> n <= 1 ? null : n - 1);
   }
   public synchronized String issue(String channel, String account) {
     if (channel == null || channel.isBlank() || account == null || account.isBlank())
       throw new IllegalStateException("Cannot transfer an unauthenticated session");
     long now = clock.getAsLong(); expire(now);
     if (awaiting.size() >= maxPending) throw new IllegalStateException("Too many pending channel transfers");
+    if (outstanding.getOrDefault(account, 0) >= perAccount) throw new IllegalStateException("Account already has pending channel transfers");
     String token = UUID.randomUUID().toString();
     awaiting.put(token, new Grant(channel, account, now));
+    outstanding.merge(account, 1, Integer::sum);
     return token;
   }
   public synchronized boolean claim(String channel, String account, String token) {
@@ -41,6 +50,6 @@ public final class AccountRegistry {
     expire(clock.getAsLong());
     Grant grant = awaiting.get(token);
     if (grant == null || !grant.channel().equals(channel) || !grant.account().equals(account)) return false;
-    awaiting.remove(token); return true;
+    awaiting.remove(token); release(grant.account()); return true;
   }
 }

@@ -546,7 +546,9 @@ public class RecoveryRegression {
 
   private static void savedPolicyContracts() throws Exception {
     Path root = Files.createTempDirectory("saved-config-fixture-");
-    try (var db = new org.jfzr.data.Database(root.resolve("fixture.db").toString());var c=db.open();var sql=c.createStatement()) {
+    var properties = new java.util.Properties(); properties.setProperty("singleplayer.rebalance.enabled","true");
+    try (var db = new org.jfzr.data.Database(root.resolve("fixture.db").toString(), org.jfzr.balance.SoloBalance.from(properties));
+         var c=db.open();var sql=c.createStatement()) {
       sql.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY,value TEXT,source TEXT)");
       if (org.jfzr.launcher.ExperiencePolicy.get(c)!=3) throw new AssertionError("missing saved default");
       sql.execute("INSERT INTO gameplay_setting VALUES('progression.experience_multiplier','old setting','fixture')");
@@ -570,6 +572,74 @@ public class RecoveryRegression {
       try(var r=sql.executeQuery("SELECT count(*),sum(required_count) FROM character_quest_objective")) {
         if (!r.next()||r.getInt(1)!=1||r.getInt(2)!=3) throw new AssertionError("objective duplicate semantics changed");
       }
+      sql.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY,character_id,slot_index,tab,item_id,item_row_id,stack_count,equipped,item_serial)");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_equipment(character_id,slot,instance_id)");
+      sql.execute("CREATE TABLE IF NOT EXISTS p3_worn(character_id INTEGER,instance INTEGER)");
+      sql.execute("INSERT INTO character_inventory(id,character_id,slot_index,tab,item_id,item_row_id,stack_count,equipped,item_serial) "
+          + "VALUES(11,1,0,0,'fixture-gear',10,1,1,11),(12,1,1,0,'fixture-gear',10,1,0,12)");
+      sql.execute("INSERT INTO p3_worn(character_id,instance) VALUES(1,11)");
+      var gear=org.jfzr.data.dao.EquipmentDao.class.getDeclaredMethod("replacementInstance",java.sql.Connection.class,long.class,String.class,String.class);
+      gear.setAccessible(true);
+      if (!gear.invoke(null,c,1L,"fixture-gear","MAIN_WEAPON").equals(12L)) throw new AssertionError("wardrobe-owned instance selected as replacement");
+      Path evidence=Files.createDirectory(root.resolve("logs"));
+      Files.writeString(evidence.resolve("fixture.log"),"start\ncheck\ndone\n");
+      var check=org.jfzr.data.ConsumableMigration.class.getDeclaredMethod("adjacentEvidence",Path.class,String.class,String.class,String.class);
+      check.setAccessible(true);
+      if (!check.invoke(null,evidence,"fixture.log","check","done").equals(true)
+          || !check.invoke(null,evidence,"fixture.log","start","done").equals(false)) throw new AssertionError("adjacent local log evidence changed");
+      sql.execute("UPDATE game_character SET level=3 WHERE id=1");
+      var mail=new org.jfzr.economy.MailService(db);
+      if (mail.list(1).size()!=1) throw new AssertionError("first milestone not delivered");
+      var worker=java.util.concurrent.Executors.newSingleThreadExecutor();
+      try (var held=new org.jfzr.feature.WriteTxn(c)) {
+        if(worker.submit(()->mail.list(1)).get(2,java.util.concurrent.TimeUnit.SECONDS).size()!=1)
+          throw new AssertionError("existing mail could not be listed through read-only snapshot");
+      } finally { worker.shutdownNow(); }
+      sql.execute("CREATE TABLE Skill(row_id INTEGER PRIMARY KEY,Id TEXT,IsCatalapisSkill TEXT)");
+      sql.execute("INSERT INTO Skill VALUES(1,'FixtureSkill','false')");
+      sql.execute("CREATE TABLE character_protocol_skill(character_id,skill_id,catalapis_consume_count,PRIMARY KEY(character_id,skill_id))");
+      try { new org.jfzr.data.dao.SkillInstanceDao(db).value(1,"FixtureSkill",1); throw new AssertionError("missing skill catalog was accepted"); }
+      catch (IllegalStateException expected) { }
+      try (var r=sql.executeQuery("SELECT count(*) FROM character_protocol_skill")) {
+        if (!r.next() || r.getInt(1)!=0) throw new AssertionError("partial skill identity was committed");
+      }
+      var local=Class.forName("org.jfzr.LocalControl").getDeclaredConstructor(String.class,Runnable.class);
+      local.setAccessible(true);var state=root.resolve("state.json");
+      try (var first=(AutoCloseable)local.newInstance(state.toString(),(Runnable)()->{})) {
+        try { local.newInstance(state.toString(),(Runnable)()->{}); throw new AssertionError("two owners for one control file"); }
+        catch(java.lang.reflect.InvocationTargetException ex){if(!(ex.getCause() instanceof java.io.IOException))throw ex;}
+        if (!Files.isRegularFile(state)) throw new AssertionError("first owner's control state was lost");
+      }
+      try (var second=(AutoCloseable)local.newInstance(state.toString(),(Runnable)()->{})) {
+        if (!Files.isRegularFile(state)) throw new AssertionError("control lock not reusable");
+      }
+      sql.execute("CREATE TABLE IF NOT EXISTS p3_dye(instance,channel,color)");
+      sql.execute("INSERT INTO p3_dye VALUES(11,2,71),(11,0,35),(12,0,12)");
+      var colors=org.jfzr.feature.AvatarDyes.palettes(db,List.of(11L,12L,13L,11L));
+      if(!colors.get(11L).equals(Map.of(0,35,2,71)) || !colors.get(12L).equals(Map.of(0,12)) || colors.containsKey(13L))
+        throw new AssertionError("wardrobe palette crossed item boundaries");
+      var split=org.jfzr.data.Database.class.getDeclaredMethod("splitStatements",String.class);split.setAccessible(true);
+      String script="CREATE TABLE token_log(v TEXT); CREATE TEMP TRIGGER mark AFTER INSERT ON token_log "
+          + "WHEN NEW.v='in' BEGIN INSERT INTO token_log VALUES('a;--b'); /* ; */ "
+          + "INSERT INTO token_log VALUES(CASE WHEN 1 THEN 'after' ELSE 'x' END); END; -- two on one line\n"
+          + "INSERT INTO token_log VALUES('in');";
+      var statements=(List<?>)split.invoke(null,script);
+      if(statements.size()!=3) throw new AssertionError("trigger body split incorrectly");
+      for(Object st:statements) sql.execute((String)st);
+      try(var rows=sql.executeQuery("SELECT group_concat(v,',') FROM token_log")) {
+        if(!rows.next()||!"in,a;--b,after".equals(rows.getString(1))) throw new AssertionError("SQL literal or trigger damaged");
+      }
+      var combatType=org.jfzr.protocol.StageCombatState.class;
+      var newCombat=combatType.getDeclaredConstructor();newCombat.setAccessible(true);
+      var room=newCombat.newInstance();
+      var pending=combatType.getDeclaredField("settlementRequested"); pending.setAccessible(true);
+      var settled=combatType.getDeclaredField("settleSent"); settled.setAccessible(true);
+      settled.setBoolean(room,true);pending.setBoolean(room,true);long first=room.reserveSettlement();
+      if(first<0||room.reserveSettlement()!=-1)throw new AssertionError("settlement reserved twice");
+      room.retrySettlement(first);long second=room.reserveSettlement();
+      if(second<=first)throw new AssertionError("failed preparation not reservable again");
+      room.retrySettlement(first);
+      if(room.reserveSettlement()!=-1)throw new AssertionError("stale settlement callback revived current run");
       var schedule=org.jfzr.feature.DailyTimer.class.getDeclaredMethod("schedule",Runnable.class);schedule.setAccessible(true);
       Runnable stop=(Runnable)schedule.invoke(null,(Runnable)()->{ throw new AssertionError("not the daily boundary"); });
       stop.run();stop.run();
@@ -652,6 +722,18 @@ public class RecoveryRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    try (var rows = new java.io.BufferedReader(new java.io.StringReader("1,A,C2S,verified\n1,B,S2C,unverified"))) {
+      var names = OpcodeRegistry.parse(rows);
+      if (!names.namesOf(1).equals(Set.of("A","B")) || !names.nameOf(1).equals("B") || names.isVerified("B"))
+        throw new AssertionError("catalog alias metadata");
+    }
+    try (var rows = new java.io.BufferedReader(new java.io.StringReader("1,A,S2C,verified\nnot-a-number,B"))) {
+      try { OpcodeRegistry.parse(rows); throw new AssertionError("partial catalog escaped"); }
+      catch (java.io.IOException expected) { }
+    }
+    var catalog = OpcodeRegistry.load();
+    if (catalog.all().keySet().stream().mapToInt(k -> catalog.namesOf(k).size()).sum() != catalog.size())
+      throw new AssertionError("not every bundled name survived");
     lifecycleContracts();
     valueAndCatalogContracts();
     savedPolicyContracts();

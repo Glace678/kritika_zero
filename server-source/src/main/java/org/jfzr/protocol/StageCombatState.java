@@ -690,10 +690,19 @@ public final class StageCombatState {
     return settleSent;
   }
 
-  public synchronized boolean takeSettlementRequested() {
-    boolean var0 = settlementRequested;
+  private long settlementVersion;
+  public synchronized long reserveSettlement() {
+    if (!settlementRequested) return -1;
     settlementRequested = false;
-    return var0;
+    return ++settlementVersion;
+  }
+
+  public synchronized void retrySettlement(long claim) {
+    if (claim == settlementVersion && settleSent) settlementRequested = true;
+  }
+
+  public synchronized boolean takeSettlementRequested() {
+    return reserveSettlement() >= 0;
   }
 
   public synchronized void setCurrentSector(Session var0, String var1) {
@@ -898,6 +907,7 @@ public final class StageCombatState {
     bossDead = false;
     settleSent = false;
     settlementRequested = false;
+    settlementVersion++;
     MONSTER_SERIALS.clear();
     MONSTER_MAX_HP_MAP.clear();
     opponents.clear(); baseSerials.clear();casts.clearWindow();geometry.reset();

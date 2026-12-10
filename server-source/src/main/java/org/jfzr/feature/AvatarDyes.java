@@ -14,6 +14,26 @@ public final class AvatarDyes {
     try(var c=db.open();var q=c.prepareStatement("SELECT channel,color FROM p3_dye WHERE instance=? ORDER BY channel")){q.setLong(1,instance);try(var r=q.executeQuery()){while(r.next())colors.put(r.getInt(1),r.getInt(2));}return Collections.unmodifiableMap(colors);}
     catch(SQLException e){throw new IllegalStateException("Read dye channels",e);}
   }
+  public static Map<Long,Map<Integer,Integer>> palettes(Database db, Collection<Long> instances) {
+    var ids=new ArrayList<>(new LinkedHashSet<>(instances));
+    if (ids.isEmpty()) return Map.of();
+    var result=new HashMap<Long,Map<Integer,Integer>>();
+    try (var c=db.open()) {
+      c.setAutoCommit(false);
+      for(int start=0;start<ids.size();start+=200) {
+        int count=Math.min(200,ids.size()-start);
+        String marks=String.join(",",Collections.nCopies(count,"?"));
+        try(var q=c.prepareStatement("SELECT instance,channel,color FROM p3_dye WHERE instance IN ("+marks+") ORDER BY instance,channel")) {
+          for (int i=0;i<count;i++) q.setLong(i+1,ids.get(start+i));
+          try (var row=q.executeQuery()) {
+            while(row.next()) result.computeIfAbsent(row.getLong(1),k->new TreeMap<>()).put(row.getInt(2),row.getInt(3));
+          }
+        }
+      }
+      c.commit(); return result;
+    } catch(SQLException ex) { throw new IllegalStateException("Read wardrobe palettes",ex); }
+  }
+
   public static Wallet dye(Database db,long cid,List<Change> input){
     var rules=SoloGuildProgress.catalog(db);if(rules==null||input.isEmpty()||input.size()>30)throw new IllegalArgumentException("Dye catalog/request unavailable");
     try(var c=db.open();var tx=new WriteTxn(c)){
