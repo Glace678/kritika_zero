@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.Map.Entry;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamReader;
 import org.jfzr.data.Database;
@@ -31,7 +32,7 @@ public final class EquipmentDao {
   private static final Logger log = LoggerFactory.getLogger(EquipmentDao.class);
   private final Database db;
   private final Path resourceDatabase;
-  private final Map<String, EquipmentDao.DefinitionStatus> xmlCache = new HashMap<>();
+  private final Map<String, EquipmentDao.DefinitionStatus> xmlCache = new ConcurrentHashMap<>();
 
   public EquipmentDao(Database var1) {
     this(var1, null);
@@ -322,7 +323,7 @@ public final class EquipmentDao {
     return var1;
   }
 
-  public synchronized Map<String, Float> inventoryBaseStatus(long var1, long var3, int var5) {
+  public Map<String, Float> inventoryBaseStatus(long var1, long var3, int var5) {
     try {
       Map var9;
       try (
@@ -346,7 +347,7 @@ public final class EquipmentDao {
     }
   }
 
-  public synchronized List<EquipmentDao.IncreaseStatus> inventoryBaseStatusEntries(long var1, long var3, int var5) {
+  public List<EquipmentDao.IncreaseStatus> inventoryBaseStatusEntries(long var1, long var3, int var5) {
     try {
       List var29;
       try (
@@ -414,7 +415,7 @@ public final class EquipmentDao {
     }
   }
 
-  public synchronized EquipmentDao.InventoryMetadata inventoryMetadata(long var1, long var3, int var5, int var6) {
+  public EquipmentDao.InventoryMetadata inventoryMetadata(long var1, long var3, int var5, int var6) {
     try {
       EquipmentDao.InventoryMetadata var8;
       try (Connection var7 = this.db.open()) {
@@ -427,7 +428,7 @@ public final class EquipmentDao {
     }
   }
 
-  public synchronized EquipmentDao.InventoryMetadata inventoryMetadata(Connection var1, long var2, long var4, int var6, int var7) {
+  public EquipmentDao.InventoryMetadata inventoryMetadata(Connection var1, long var2, long var4, int var6, int var7) {
     try {
       Object var20;
       try (PreparedStatement var8 = var1.prepareStatement(

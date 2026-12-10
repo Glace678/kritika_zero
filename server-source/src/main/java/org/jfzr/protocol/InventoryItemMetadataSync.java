@@ -23,12 +23,7 @@ public final class InventoryItemMetadataSync {
           if (var8 == null) {
             return var2;
           } else {
-            String var9 = var8.grade();
-            if (var9 != null && (var9.length() > 64 || var9.indexOf(0) >= 0)) {
-              org.slf4j.LoggerFactory.getLogger(InventoryItemMetadataSync.class).warn("Ignoring invalid persisted inventory grade");
-              var9 = null;
-            }
-            byte[] updated = EquipmentCodec.patchInventoryMetadata(var2.body(), var9, var8.durability(), var8.status());
+            byte[] updated = applyMetadata(var2.body(), var8);
             return updated == null ? var2 : new Packet(var2.opcode(), updated);
           }
         }
@@ -38,5 +33,21 @@ public final class InventoryItemMetadataSync {
     } else {
       return var2;
     }
+  }
+
+  public static byte[] applyMetadata(byte[] body, EquipmentDao.InventoryMetadata metadata) {
+    if (metadata == null) {
+      return body;
+    }
+    String grade = metadata.grade();
+    if (grade != null && (grade.isBlank() || grade.length() > 64 || grade.indexOf(0) >= 0)) {
+      org.slf4j.LoggerFactory.getLogger(InventoryItemMetadataSync.class).warn("Ignoring invalid persisted inventory grade");
+      grade = null;
+    }
+    byte[] updated = EquipmentCodec.patchInventoryMetadata(body, grade, metadata.durability(), metadata.status());
+    if (updated != null && metadata.enhanceLevel() > 0) {
+      updated = EquipmentCodec.patchInventoryEnhanceLevel(updated, metadata.enhanceLevel());
+    }
+    return updated;
   }
 }

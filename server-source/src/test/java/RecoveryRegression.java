@@ -192,7 +192,107 @@ public class RecoveryRegression {
     }
     auditLoadingTimeout();
     auditCreatingAppearance();
+    auditReviewFixes(dir);
     System.out.println("PASS: optional quest ranges, finite geometry, native formula BOM parity and two loading windows");
+  }
+
+  private static void auditReviewFixes(Path dir) throws Exception {
+    // 1. InventoryItemMetadataSync + EquipmentCodec: invalid persisted grade preserves original grade (no NPE)
+    //    AND positive enhanceLevel is preserved in rewritten 0xED8C packet.
+    Map<String, Object> itemMap = org.jfzr.protocol.NativeItemCodec.basic(
+        org.jfzr.protocol.ItemHash.of("TEST_SWORD"), 42L, 1, "RARE", 90.0f, 100.0f, Map.of("AttackPower", 50.0f), 0L, 0L);
+    byte[] packetBody = org.jfzr.protocol.ActorInventoryNativeCodec.encode(60812, Map.of(
+        "TabIndex", 0L, "ItemInfo", itemMap, "SlotIndex", 1L,
+        "DeltaStackCount", 0L, "ChangeReason", 0L, "OldItemId", ""));
+    var invalidGradeMeta = new org.jfzr.data.dao.EquipmentDao.InventoryMetadata(
+        "X".repeat(70), 65.5f, Map.of("AttackPower", 88.0f), 12);
+    byte[] patched = org.jfzr.protocol.InventoryItemMetadataSync.applyMetadata(packetBody, invalidGradeMeta);
+    var view = org.jfzr.protocol.EquipmentCodec.readInventoryItem(patched);
+    if (!"RARE".equals(view.grade()) || Math.abs(view.durability() - 65.5f) > 0.001f
+        || org.jfzr.protocol.EquipmentCodec.itemEnhanceLevel(patched, 6) != 12) {
+      throw new AssertionError("InventoryItemMetadataSync failed null-grade fallback or enhanceLevel preservation");
+    }
+    var nulGradeMeta = new org.jfzr.data.dao.EquipmentDao.InventoryMetadata(
+        "BAD\u0000GRADE", 70.0f, Map.of("AttackPower", 90.0f), 7);
+    byte[] patchedNul = org.jfzr.protocol.InventoryItemMetadataSync.applyMetadata(packetBody, nulGradeMeta);
+    if (!"RARE".equals(org.jfzr.protocol.EquipmentCodec.readInventoryItem(patchedNul).grade())
+        || org.jfzr.protocol.EquipmentCodec.itemEnhanceLevel(patchedNul, 6) != 7) {
+      throw new AssertionError("InventoryItemMetadataSync failed NUL-grade fallback");
+    }
+
+    // 2. EquipmentDao.inventoryMetadata(Connection, ...) must NOT acquire EquipmentDao monitor
+    //    (prevents AB-BA deadlock when called inside SQLite BEGIN IMMEDIATE by RebuyWire / BuyBackSync).
+    try (var lockDb = new org.jfzr.data.Database(dir.resolve("dao-lock-order.sqlite").toString())) {
+      lockDb.applySchema();
+      try (var initConn = lockDb.open(); var st = initConn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY, character_id INTEGER, tab INTEGER, item_id TEXT, grade TEXT, durability REAL, equipped INTEGER, enhance_level INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ItemLevel INTEGER, EquipInfo_EquipPart TEXT, src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
+      }
+      var dao = new org.jfzr.data.dao.EquipmentDao(lockDb);
+      var locked = new java.util.concurrent.CountDownLatch(1);
+      var release = new java.util.concurrent.CountDownLatch(1);
+      Thread holder = new Thread(() -> {
+        synchronized (dao) {
+          locked.countDown();
+          try { release.await(5, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+        }
+      }, "dao-monitor-holder");
+      holder.start();
+      if (!locked.await(2, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("monitor holder did not start");
+      var pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+      try {
+        var future = pool.submit(() -> {
+          try (var c = lockDb.open(); var tx = new org.jfzr.feature.WriteTxn(c)) {
+            var meta = dao.inventoryMetadata(c, 1L, 999L, 0, 12345);
+            tx.commit();
+            return meta == null;
+          }
+        });
+        if (!Boolean.TRUE.equals(future.get(2, java.util.concurrent.TimeUnit.SECONDS))) {
+          throw new AssertionError("unexpected metadata row in empty fixture");
+        }
+      } finally {
+        release.countDown();
+        pool.shutdownNow();
+        holder.join(2000);
+      }
+    }
+
+    // 3. SalvageFormulas supports solo overlay Lua syntax (table literals, local function, tonumber, tostring).
+    Path overlayRoot = Files.createDirectory(dir.resolve("overlay-lua-pricing"));
+    Path overlayFormulas = Files.createDirectories(overlayRoot.resolve("Common/Script/Formula"));
+    Files.writeString(overlayFormulas.resolve("PriceTable.lua"),
+        "ItemPriceRateByGrade = {}; EquipmentPrice = {}; CommonItemPrice = {};\n"
+        + "ItemPriceRateByGrade[\"LOW\"] = 1; ItemPriceRateByGrade[\"RARE\"] = 2; ItemPriceRateByGrade[\"LEGENDARY\"] = 2.5;\n"
+        + "EquipmentPrice[65] = 1000; CommonItemPrice[1] = 5; CommonItemPrice[65] = 300;\n", StandardCharsets.UTF_8);
+    Files.writeString(overlayFormulas.resolve("GetPrice.lua"),
+        "local grades={MIDDLE=2,HIGH=3,RARE=4,LEGENDARY=5}\n"
+        + "local categories={COMMON=1,EQUIPMENT=2}\n"
+        + "function GetSellPrice(itemLevel,itemGrade,priceCategory)\n"
+        + "  local level=math.max(1,math.min(150,math.floor(tonumber(itemLevel) or 1)))\n"
+        + "  return level*(grades[string.upper(tostring(itemGrade or \"\"))] or 1)*(categories[string.upper(tostring(priceCategory or \"\"))] or 0)\n"
+        + "end\n", StandardCharsets.UTF_8);
+    Files.writeString(overlayFormulas.resolve("GetDisassembleFee.lua"),
+        "local function has(id, fragment) return string.find(id, fragment) ~= nil end\n"
+        + "local function tier(id, a) if has(id, \"_1\") then return a end end\n"
+        + "function GetDisassembleFee(id, level, grade)\n"
+        + "  local u = tier(id, 10)\n"
+        + "  if u then return math.floor(CommonItemPrice[1]) * u end\n"
+        + "  return math.max(1, math.floor(EquipmentPrice[level] * 0.3))\n"
+        + "end\n", StandardCharsets.UTF_8);
+    Files.writeString(overlayFormulas.resolve("GetDisassembleOutputId.lua"),
+        "function GetDisassembleOutputId(id, level, grade, tab, part) return \"Shard_\" .. grade end\n", StandardCharsets.UTF_8);
+    var parsedOverlay = new org.jfzr.economy.SalvageFormulas(overlayRoot);
+    if (parsedOverlay.equipmentPrice(15, "RARE") != 120.0 || parsedOverlay.equipmentPrice(10, "LOW") != 20.0) {
+      throw new AssertionError("overlay GetSellPrice evaluation mismatch");
+    }
+    var q1 = parsedOverlay.quote("Box_1", 65, "RARE", "EQUIPMENT_TAB", "MAIN_WEAPON", new java.util.Random(1));
+    var q2 = parsedOverlay.quote("Sword", 65, "RARE", "EQUIPMENT_TAB", "MAIN_WEAPON", new java.util.Random(1));
+    if (q1.fee() != 50 || q2.fee() != 300 || !"Shard_RARE".equals(q1.outputKey())) {
+      throw new AssertionError("overlay GetDisassembleFee evaluation mismatch: " + q1 + " / " + q2);
+    }
+    System.out.println("PASS: inventory grade/enhance preservation, EquipmentDao lock-order freedom, and overlay Lua formulas");
   }
 
   private static void auditCreatingAppearance() {

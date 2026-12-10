@@ -1,9 +1,12 @@
 [CmdletBinding()]
 param(
-    [string] $ServerRoot = (Split-Path -Parent $PSScriptRoot),
+    [string] $ServerRoot = '',
     [ValidateRange(1, 9223372036854775807)][long] $MaxBytes = 52428800
 )
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($ServerRoot)) {
+    $ServerRoot = Split-Path -Parent $PSScriptRoot
+}
 try {
     $logs = Join-Path $ServerRoot 'logs'
     $source = Join-Path $logs 'server.log'

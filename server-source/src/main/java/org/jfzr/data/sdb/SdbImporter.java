@@ -242,11 +242,13 @@ public final class SdbImporter {
               stamp.setString(1, var7); stamp.setString(2, digest); stamp.executeUpdate();
             }
           } catch (Exception e) {
-            var11.rollback();
+            try { var11.rollback(); } catch (Exception rollbackEx) { e.addSuppressed(rollbackEx); }
             throw e;
           } finally {
-            var18.close();
-            for (Object statement : var12.values()) ((PreparedStatement) statement).close();
+            try { var18.close(); } catch (Exception ignored) {}
+            for (Object statement : var12.values()) {
+              try { ((PreparedStatement) statement).close(); } catch (Exception ignored) {}
+            }
           }
 
           var11.commit();
