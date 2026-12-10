@@ -296,6 +296,8 @@ public final class StageSettlementDao {
                 if (var45.kind().equals("GOLD")) {
                   var11 = Math.addExact(var11, var45.gold());
                 } else if (!var45.kind().equals("NONE")) {
+                  // Older saves may already contain an item card with a sampled quantity of zero.
+                  if ("ITEM".equals(var45.kind()) && var45.count() == 0) continue;
                   List var16 = RewardInventory.give(var5, var1, var45.itemId(), var45.count());
                   var10.addAll(var16);
 
@@ -457,6 +459,7 @@ public final class StageSettlementDao {
             }
 
             int var76 = (int)this.between(var67.value("DropCount").isBlank() ? "(1,1)" : var67.value("DropCount"));
+            if (var76 == 0) return new StageSettlementDao.Reward("NONE", "", 0, 0L, "", 0, 0L, var7, null, Map.of());
             return this.specific(var1, var75, var76, var7);
           } else {
             return new StageSettlementDao.Reward("NONE", "", 0, 0L, "", 0, 0L, var7, null, Map.of());

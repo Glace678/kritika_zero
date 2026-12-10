@@ -165,6 +165,7 @@ public class RecoveryRegression {
     Path dir = Files.createTempDirectory("audit-cold-migration-");
     try (var db = new org.jfzr.data.Database(dir.resolve("isolated.sqlite").toString())) {
       auditConfigRegression(dir);
+      auditStageCatalog(dir);
       auditCharacterCreation(dir);
       auditFirstLogin(db);
       org.jfzr.data.StageCombatPowerMigration.apply(db, nativeResource.toString());
@@ -194,6 +195,56 @@ public class RecoveryRegression {
       try (var paths = Files.walk(dir)) {
         for (Path file : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(file);
       }
+    }
+  }
+
+  private static void auditStageCatalog(Path dir) throws Exception {
+    try (var db = new org.jfzr.data.Database(dir.resolve("stage-catalog.sqlite").toString())) {
+      try (var c = db.open(); var stmt = c.createStatement()) {
+        for (String ddl : List.of("game_character(id,level,class_id)", "ClassInfo(row_id,Id,ClassType)",
+            "stage_default_license(class_code,stage_id,difficulty,source)", "gameplay_setting(key,value)",
+            "StageInfo(row_id,Id,StageType,MinimumLevelToGetLicense,OpenAllDifficultiesByLevelUp)",
+            "stage_difficulty_rule(stage_id,difficulty)", "stage_difficulty_enum(name,wire_value)",
+            "quest_stage_license_reward(stage_id,difficulty,quest_id,event)", "character_quest_history(character_id,quest_id)",
+            "character_quest(character_id,quest_id,state)",
+            "character_stage_license(character_id,stage_id,difficulty,oid,license_type,source,PRIMARY KEY(character_id,stage_id,difficulty))")) {
+          stmt.execute("CREATE TABLE " + ddl);
+        }
+        stmt.execute("INSERT INTO game_character VALUES(101,1,1),(102,75,1)");
+        stmt.execute("INSERT INTO ClassInfo VALUES(1,'fixture',1)");
+        stmt.execute("INSERT INTO gameplay_setting VALUES('stage_license.level_unlock','true')");
+        stmt.execute("INSERT INTO StageInfo VALUES(1,'all','STAGE','75','true'),(2,'first','STAGE','75',NULL)");
+        stmt.execute("INSERT INTO stage_difficulty_enum VALUES('NORMAL',0),('HARD',1),('EXPERT',2)");
+        stmt.execute("INSERT INTO stage_difficulty_rule SELECT Id,name FROM StageInfo CROSS JOIN stage_difficulty_enum");
+      }
+      var dao = new org.jfzr.data.dao.StageLicenseDao(db);
+      if (!dao.refresh(101).isEmpty()) throw new AssertionError("early level unlock");
+      var queue = java.util.concurrent.Executors.newFixedThreadPool(4);
+      var barrier = new java.util.concurrent.CyclicBarrier(4);
+      try {
+        var futures = new ArrayList<java.util.concurrent.Future<?>>();
+        for (int i = 0; i < 4; i++) futures.add(queue.submit(() -> { barrier.await(); return dao.refresh(102); }));
+        for (var f : futures) f.get(8, java.util.concurrent.TimeUnit.SECONDS);
+      } finally { queue.shutdownNow(); }
+      try (var c = db.open(); var st = c.createStatement();
+           var rs = st.executeQuery("SELECT stage_id,difficulty FROM character_stage_license ORDER BY stage_id,difficulty")) {
+        var actual = new ArrayList<String>();
+        while (rs.next()) actual.add(rs.getString(1) + ":" + rs.getString(2));
+        if (!actual.equals(List.of("all:EXPERT","all:HARD","all:NORMAL","first:NORMAL"))) throw new AssertionError(actual);
+      }
+      var settlement = new org.jfzr.data.dao.StageSettlementDao(db, new java.util.Random(42));
+      var value = org.jfzr.data.dao.QuestRulesDao.parse("<item><RandomDropInfo><DropCount value='1'/>"
+          + "<DropInfos><item><Probability value='1'/><Id value='synthetic'/><DropCount value='(0,0)'/>"
+          + "</item></DropInfos></RandomDropInfo></item>");
+      var sample = settlement.getClass().getDeclaredMethod("sample", java.sql.Connection.class,
+          org.jfzr.data.dao.QuestRulesDao.Value.class, String.class, int.class, String.class, String.class, int.class, long.class);
+      sample.setAccessible(true);
+      try (var c = db.open()) {
+        var reward = (org.jfzr.data.dao.StageSettlementDao.Reward) sample.invoke(settlement, c, value,
+            "fixture", 1, "NORMAL", "NORMAL", 0, 102L);
+        if (!"NONE".equals(reward.kind()) || reward.count() != 0) throw new AssertionError("zero quantity card");
+      }
+      System.out.println("PASS: four concurrent license refreshes; threshold, all difficulties, single unlock, zero-item card");
     }
   }
 
