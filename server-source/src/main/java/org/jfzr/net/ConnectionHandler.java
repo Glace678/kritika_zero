@@ -4,194 +4,308 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.util.ReferenceCountUtil;
+import java.util.Arrays;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.StageHandler;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.FramePrivacy;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketHandler;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 import org.jfzr.util.Hex;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+/**
+ * Low-GC Netty inbound frame decoder & dispatcher supporting both GameContext/StageHandler
+ * production pipelines and standalone SessionManager/PacketHandler test harnesses.
+ */
 public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private static final Logger log = LoggerFactory.getLogger(ConnectionHandler.class);
+
+  public static final int STREAM_GAME = 21984;
+  public static final int STREAM_HEARTBEAT = 29662;
+  public static final int STREAM_ALT = 64682;
+  public static final int OPCODE_HEARTBEAT = 0x0237;
+  private static final int MIN_FRAME_SIZE = 6;
+  private static final int INITIAL_ACC_CAPACITY = 4096;
+  private static final byte[] EMPTY_BYTES = new byte[0];
+
   private final GameContext ctx;
   private final Stage stage;
-  private final StageHandler handler;
+  private final StageHandler stageHandler;
+  private final SessionManager standaloneSessions;
+  private final PacketHandler packetHandler;
+
   private Session session;
-  private byte[] acc;
+  private byte[] acc = EMPTY_BYTES;
+  private int accReadOff;
   private int accLen;
   private long lastRxAtNanos;
   private boolean idleWarned;
 
-  public ConnectionHandler(GameContext var1, Stage var2, StageHandler var3) {
-    this.ctx = var1;
-    this.stage = var2;
-    this.handler = var3;
+  public ConnectionHandler(GameContext context, Stage stage, StageHandler handler) {
+    this.ctx = Objects.requireNonNull(context, "context");
+    this.stage = Objects.requireNonNull(stage, "stage");
+    this.stageHandler = Objects.requireNonNull(handler, "handler");
+    this.standaloneSessions = context.sessions();
+    this.packetHandler = null;
   }
 
-  public void channelActive(ChannelHandlerContext var1) {
-    this.session = new Session(this.ctx.sessions().nextId(), var1.channel(), this.stage);
-    this.ctx.sessions().add(this.session);
-    this.acc = new byte[this.ctx.frameCodec().dumpLimit() * 4];
-    this.lastRxAtNanos = System.nanoTime();
-    log.info("[{}] \u5ba2\u6237\u7aef\u63a5\u5165 {}", this.stage.label(), this.session.remote());
-    this.handler.onConnect(this.session);
-    if (this.stage != Stage.WORLD_STATUS && this.ctx.frameCodec().mode() == FrameCodec.Mode.FRAMED) {
-      this.ctx.startKeepAlive(this.session);
+  public ConnectionHandler(SessionManager sessions, PacketHandler handler) {
+    this.ctx = null;
+    this.stage = Stage.GAME;
+    this.stageHandler = null;
+    this.standaloneSessions = Objects.requireNonNull(sessions, "sessions");
+    this.packetHandler = Objects.requireNonNull(handler, "handler");
+  }
+
+  public SessionManager sessions() { return this.standaloneSessions; }
+  public Session session() { return this.session; }
+
+  @Override
+  public void channelActive(ChannelHandlerContext chCtx) {
+    if (this.ctx != null) {
+      this.session = new Session(this.ctx.sessions().nextId(), chCtx.channel(), this.stage);
+      this.ctx.sessions().add(this.session);
+      this.acc = new byte[Math.max(INITIAL_ACC_CAPACITY, this.ctx.frameCodec().dumpLimit() * 4)];
+      this.accReadOff = 0;
+      this.accLen = 0;
+      this.lastRxAtNanos = System.nanoTime();
+      log.info("[{}] 客户端接入 {}", this.stage.label(), this.session.remote());
+      this.stageHandler.onConnect(this.session);
+      if (this.stage != Stage.WORLD_STATUS && this.ctx.frameCodec().mode() == FrameCodec.Mode.FRAMED) {
+        this.ctx.startKeepAlive(this.session);
+      }
+    } else {
+      this.session = this.standaloneSessions.create(chCtx.channel());
+      this.acc = new byte[INITIAL_ACC_CAPACITY];
+      this.accReadOff = 0;
+      this.accLen = 0;
+      this.lastRxAtNanos = System.nanoTime();
+      try (WriteBatchScope ignored = WriteBatchScope.open(chCtx.channel())) {
+        this.packetHandler.onConnect(this.session);
+      }
     }
   }
 
-  public void channelRead(ChannelHandlerContext var1, Object var2) {
-    ByteBuf var3 = (ByteBuf)var2;
-
-    try {
-      int var4 = var3.readableBytes();
-      if (var4 <= 0) {
-        return;
-      }
-
-      byte[] var5 = new byte[var4];
-      var3.readBytes(var5);
-      this.session.countRx(var4);
-      if (this.ctx.frameCodec().mode() != FrameCodec.Mode.DUMP) {
-        this.append(var5, var4);
-        this.pump();
-        return;
-      }
-
-      log.info("[{}] \u539f\u59cb {} \u5b57\u8282: {}", new Object[]{this.session, var4, "[omitted]"});
-      this.handler.onRawData(this.session, var5, var4);
-    } catch (Exception var9) {
-      log.error("[{}] \u5904\u7406\u6570\u636e\u5931\u8d25: {}", new Object[]{this.session, var9.toString(), var9});
+  @Override
+  public void channelRead(ChannelHandlerContext chCtx, Object msg) {
+    if (!(msg instanceof ByteBuf in)) {
+      chCtx.fireChannelRead(msg);
       return;
+    }
+    try {
+      int readable = in.readableBytes();
+      if (readable <= 0) return;
+      if (this.ctx != null && this.ctx.frameCodec().mode() == FrameCodec.Mode.DUMP) {
+        byte[] dump = new byte[readable];
+        in.readBytes(dump);
+        this.session.countRx(readable);
+        log.info("[{}] 原始 {} 字节: {}", this.session, readable, "[omitted]");
+        this.stageHandler.onRawData(this.session, dump, readable);
+        return;
+      }
+      ensureWritableTail(readable);
+      in.readBytes(this.acc, this.accLen, readable);
+      this.accLen += readable;
+      if (this.ctx != null) {
+        this.session.countRx(readable);
+        pumpStageContext();
+      } else {
+        pumpStandalone(chCtx);
+      }
+    } catch (Exception ex) {
+      log.error("[{}] 处理数据失败: {}", this.session, ex.toString(), ex);
     } finally {
-      ReferenceCountUtil.release(var2);
+      ReferenceCountUtil.release(msg);
     }
   }
 
-  private void pump() {
-    while (this.accLen >= 6) {
-      FrameCodec.Verdict var1 = FrameCodec.validate(this.acc, this.accLen);
-      if (var1.reject() == FrameCodec.Reject.NEED_MORE || var1.reject() == FrameCodec.Reject.INCOMPLETE) {
+  private void ensureWritableTail(int incoming) {
+    int unread = this.accLen - this.accReadOff;
+    if (unread == 0) {
+      this.accReadOff = 0;
+      this.accLen = 0;
+    }
+    if (this.acc.length - this.accLen >= incoming) return;
+    if (this.accReadOff > 0 && (this.acc.length - unread) >= incoming) {
+      System.arraycopy(this.acc, this.accReadOff, this.acc, 0, unread);
+      this.accReadOff = 0;
+      this.accLen = unread;
+      return;
+    }
+    int required = unread + incoming;
+    int nextCap = Math.max(INITIAL_ACC_CAPACITY, this.acc.length);
+    while (nextCap < required) nextCap <<= 1;
+    byte[] grown = new byte[nextCap];
+    if (unread > 0) System.arraycopy(this.acc, this.accReadOff, grown, 0, unread);
+    this.acc = grown;
+    this.accReadOff = 0;
+    this.accLen = unread;
+  }
+
+  private void pumpStandalone(ChannelHandlerContext chCtx) {
+    Session cur = this.session;
+    if (cur == null || cur.isClosed()) {
+      this.accReadOff = 0;
+      this.accLen = 0;
+      return;
+    }
+    try (WriteBatchScope ignored = WriteBatchScope.open(chCtx.channel())) {
+      while ((this.accLen - this.accReadOff) >= MIN_FRAME_SIZE) {
+        int start = this.accReadOff;
+        int frameSize = u16le(this.acc, start);
+        int stream = u16le(this.acc, start + 2);
+        if (frameSize < MIN_FRAME_SIZE || !FrameCodec.isKnownStreamHash(stream)) {
+          this.accReadOff = 0;
+          this.accLen = 0;
+          chCtx.close();
+          return;
+        }
+        if ((this.accLen - start) < frameSize) break;
+        this.accReadOff += frameSize;
+        if (cur.cryptEnabled()) {
+          cur.dec().decodeInPlace(this.acc, start + 4, frameSize - 4);
+        }
+        int opcode = u16le(this.acc, start + 4);
+        cur.recordRx(frameSize);
+        if (stream == STREAM_HEARTBEAT && opcode == OPCODE_HEARTBEAT && frameSize == MIN_FRAME_SIZE) {
+          cur.touch();
+          continue;
+        }
+        int bodyLen = frameSize - MIN_FRAME_SIZE;
+        byte[] body =
+            bodyLen == 0
+                ? EMPTY_BYTES
+                : Arrays.copyOfRange(this.acc, start + MIN_FRAME_SIZE, start + frameSize);
+        this.packetHandler.onPacket(cur, new Packet(opcode, body));
+      }
+    } finally {
+      if (this.accReadOff >= this.accLen) {
+        this.accReadOff = 0;
+        this.accLen = 0;
+      }
+    }
+  }
+
+  private void pumpStageContext() {
+    while ((this.accLen - this.accReadOff) >= MIN_FRAME_SIZE) {
+      int unread = this.accLen - this.accReadOff;
+      if (this.accReadOff > 0) {
+        System.arraycopy(this.acc, this.accReadOff, this.acc, 0, unread);
+        this.accReadOff = 0;
+        this.accLen = unread;
+      }
+      FrameCodec.Verdict verdict = FrameCodec.validate(this.acc, this.accLen);
+      if (verdict.reject() == FrameCodec.Reject.NEED_MORE
+          || verdict.reject() == FrameCodec.Reject.INCOMPLETE) {
         return;
       }
-
-      if (var1.fatal()) {
+      if (verdict.fatal()) {
         log.error(
-          "[{}] \u2718\u5e27\u5934\u975e\u6cd5 [{}] \u524d6B={} \u2014\u2014 \u7acb\u5373\u65ad\u5f00\uff08\u52a0\u5bc6\u6d41\u4e0d\u53ef\u91cd\u540c\u6b65\uff09",
-          new Object[]{this.session, var1.reject(), Hex.toHex(this.acc, 0, Math.min(6, this.accLen))}
-        );
-        this.c_close();
+            "[{}] ✘帧头非法 [{}] 前6B={} —— 立即断开（加密流不可重同步）",
+            this.session,
+            verdict.reject(),
+            Hex.toHex(this.acc, 0, Math.min(6, this.accLen)));
+        closeOnProtocolError();
         return;
       }
 
-      int var2 = var1.header().totalLength();
-      byte[] var3 = new byte[var2];
-      System.arraycopy(this.acc, 0, var3, 0, var2);
+      int frameLen = verdict.header().totalLength();
+      byte[] frameBytes = Arrays.copyOfRange(this.acc, 0, frameLen);
+      this.accReadOff += frameLen;
+      if (this.accReadOff >= this.accLen) {
+        this.accReadOff = 0;
+        this.accLen = 0;
+      }
+
       if (this.session.cryptEnabled()) {
-        this.session.dec().decodeInPlace(var3, 4, var2 - 4);
+        this.session.dec().decodeInPlace(frameBytes, 4, frameLen - 4);
       }
 
       long now = System.nanoTime();
-      long quietMillis = TimeUnit.NANOSECONDS.toMillis(
-          KeepAliveScheduler.quietNanos(this.session.channel(), now, this.lastRxAtNanos));
+      long quietMillis =
+          TimeUnit.NANOSECONDS.toMillis(
+              KeepAliveScheduler.quietNanos(this.session.channel(), now, this.lastRxAtNanos));
       if (quietMillis >= 25_000 && !this.idleWarned) {
-        log.warn("[{}] transport had no inbound or successful outbound progress for {}ms (>=25s)",
-            this.session, quietMillis);
+        log.warn(
+            "[{}] transport had no inbound or successful outbound progress for {}ms (>=25s)",
+            this.session,
+            quietMillis);
       }
       this.idleWarned = quietMillis >= 25_000;
       this.lastRxAtNanos = now;
-      FrameCodec.Decoded var8 = this.ctx.frameCodec().tryDecode(var3, var2);
-      if (var8.frame() != null) {
+
+      FrameCodec.Decoded decoded = this.ctx.frameCodec().tryDecode(frameBytes, frameLen);
+      if (decoded.frame() != null) {
         this.session.countRxFrame();
-        Packet var9 = var8.frame();
-        if (var9.opcode() == 567 || FrameCodec.isHeartbeat(var3)) {
+        Packet outer = decoded.frame();
+        if (outer.opcode() == OPCODE_HEARTBEAT || FrameCodec.isHeartbeat(frameBytes)) {
           if (WireDiagnostics.frames()) {
-            log.info("[{}] \u5fc3\u8df3\uff080x73DE/op=0x0237\uff0c{}B\uff09\u2014\u2014 \u4fdd\u6d3b\uff0c\u4e0d\u56de\u6267", this.session, var2);
+            log.info("[{}] 心跳（0x73DE/op=0x0237，{}B）—— 保活，不回执", this.session, frameLen);
           }
-          this.consume(var2);
           continue;
         }
-
-        if (FrameCodec.isAdditionalHeader(var3)) {
-          log.warn(
-            "[{}] \u6536\u5230 0xFCAA AdditionalHeaderNetStream\uff08\u5185\u5c42\u672a\u89e3\uff09len={} body={}",
-            new Object[]{this.session, var2, "[omitted]"}
-          );
-          this.consume(var2);
+        if (FrameCodec.isAdditionalHeader(frameBytes)) {
+          log.warn("[{}] 收到 0xFCAA AdditionalHeaderNetStream（内层未解）len={} body={}", this.session, frameLen, "[omitted]");
           continue;
         }
-
-        Packet var10 = FrameCodec.unwrapContainer(var3);
-        if (var10 != null && this.ctx.opcodes().contains(var10.opcode())) {
+        Packet inner = FrameCodec.unwrapContainer(frameBytes);
+        if (inner != null && this.ctx.opcodes().contains(inner.opcode())) {
           if (WireDiagnostics.frames()) {
             log.info(
-              "[{}] \u5bb9\u5668\u5e27 0x73DE \u5916\u5c42op=0x{} \u2192 \u5185\u5c42 op=0x{} len={} body={}",
-              new Object[]{
+                "[{}] 容器帧 0x73DE 外层op=0x{} → 内层 op=0x{} len={} body={}",
                 this.session,
-                Integer.toHexString(var9.opcode()).toUpperCase(),
-                Integer.toHexString(var10.opcode()).toUpperCase(),
-                var10.bodyLength(),
-                org.jfzr.protocol.FramePrivacy.preview(var10.opcode(), var10.body())
-              }
-            );
+                Integer.toHexString(outer.opcode()).toUpperCase(),
+                Integer.toHexString(inner.opcode()).toUpperCase(),
+                inner.bodyLength(),
+                FramePrivacy.preview(inner.opcode(), inner.body()));
           }
-          this.dispatch(var10);
-        } else if (var10 != null) {
-          log.warn(
-            "[{}] \u5bb9\u5668\u89e3\u5305\u5f97\u5230\u672a\u77e5 op=0x{} \u2014\u2014 \u5224\u4e3a\u8bef\u5339\u914d\uff0c\u6309\u5916\u5c42\u6d3e\u53d1",
-            this.session,
-            Integer.toHexString(var10.opcode()).toUpperCase()
-          );
-          if (WireDiagnostics.frames()) {
-            log.info(
-              "[{}] \u6536\u5e27 op=0x{} len={} body={}",
-              new Object[]{
-                this.session, Integer.toHexString(var9.opcode()).toUpperCase(), var9.bodyLength(), org.jfzr.protocol.FramePrivacy.preview(var9.opcode(), var9.body())
-              }
-            );
-          }
-          this.dispatch(var9);
+          dispatchStagePacket(inner);
         } else {
+          if (inner != null) {
+            log.warn(
+                "[{}] 容器解包得到未知 op=0x{} —— 判为误匹配，按外层派发",
+                this.session,
+                Integer.toHexString(inner.opcode()).toUpperCase());
+          }
           if (WireDiagnostics.frames()) {
             log.info(
-              "[{}] \u6536\u5e27 op=0x{} len={} body={}",
-              new Object[]{
-                this.session, Integer.toHexString(var9.opcode()).toUpperCase(), var9.bodyLength(), org.jfzr.protocol.FramePrivacy.preview(var9.opcode(), var9.body())
-              }
-            );
+                "[{}] 收帧 op=0x{} len={} body={}",
+                this.session,
+                Integer.toHexString(outer.opcode()).toUpperCase(),
+                outer.bodyLength(),
+                FramePrivacy.preview(outer.opcode(), outer.body()));
           }
-          this.dispatch(var9);
+          dispatchStagePacket(outer);
         }
       }
-
-      this.consume(var2);
     }
   }
 
-  private void dispatch(Packet packet) {
+  private void dispatchStagePacket(Packet packet) {
     if (this.stage != Stage.GAME || !burstRequest(packet.opcode())) {
-      this.handler.onPacket(this.session, packet);
+      this.stageHandler.onPacket(this.session, packet);
       return;
     }
-
     var channel = this.session.channel();
     boolean measure = WireDiagnostics.metrics();
-    long start = measure ? System.nanoTime() : 0;
-    try (var ignored = this.ctx.writeBatch(this.session)) {
-      this.handler.onPacket(this.session, packet);
+    long start = measure ? System.nanoTime() : 0L;
+    try (WriteBatchScope ignored = this.ctx.writeBatch(this.session)) {
+      this.stageHandler.onPacket(this.session, packet);
     } finally {
       if (this.session.characterId() > 0) {
         switch (packet.opcode()) {
           case 26606, 37951, 53775, 55123, 65175 -> KeepAliveScheduler.loading(channel, true);
           case 36188, 36915 -> KeepAliveScheduler.loading(channel, false);
-          default -> { }
+          default -> {}
         }
       }
-
       if (measure) {
         log.info("[phase4] handle op={} ns={}", packet.opcodeHex(), System.nanoTime() - start);
       }
@@ -200,57 +314,57 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
 
   private static boolean burstRequest(int opcode) {
     return switch (opcode) {
-      // List/select, stage/sector load, return to village and both StageLoaded forms.
       case 58300, 36015, 26606, 53775, 65175, 36188, 36915, 55123, 37951 -> true;
       default -> false;
     };
   }
 
-  private void append(byte[] var1, int var2) {
-    if (this.accLen + var2 > this.acc.length) {
-      int var3 = Math.max(this.acc.length * 2, this.accLen + var2);
-      byte[] var4 = new byte[var3];
-      System.arraycopy(this.acc, 0, var4, 0, this.accLen);
-      this.acc = var4;
-    }
-
-    System.arraycopy(var1, 0, this.acc, this.accLen, var2);
-    this.accLen += var2;
-  }
-
-  private void consume(int var1) {
-    if (var1 >= this.accLen) {
-      this.accLen = 0;
-    } else {
-      System.arraycopy(this.acc, var1, this.acc, 0, this.accLen - var1);
-      this.accLen -= var1;
-    }
-  }
-
-  private void c_close() {
+  private void closeOnProtocolError() {
     if (this.session != null) {
-      log.warn("[{}] \u4e3b\u52a8\u65ad\u5f00\uff08\u534f\u8bae\u9519\u8bef\uff09| {}", this.session, this.session.stats());
+      log.warn("[{}] 主动断开（协议错误）| {}", this.session, this.session.stats());
       this.session.channel().close();
     }
   }
 
-  public void channelInactive(ChannelHandlerContext var1) {
-    if (this.session != null) {
-      log.info(
-        "[{}] \u65ad\u5f00 {} | {}",
-        new Object[]{this.session, this.session.stats(), this.session.cryptEnabled() ? "\u6d41\u5bc6\u7801\u5df2\u542f\u7528" : "\u672a\u52a0\u5bc6"}
-      );
-      if (WireDiagnostics.metrics()) {
-        var counts = WriteBatchScope.counts(var1.channel());
-        log.info("[phase4] transport frames={} flushes={}", counts.frames(), counts.flushes());
+  @Override
+  public void channelInactive(ChannelHandlerContext chCtx) {
+    Session cur = this.session;
+    this.session = null;
+    try {
+      KeepAliveScheduler.stop(chCtx.channel());
+      if (cur != null) {
+        if (this.ctx != null) {
+          log.info(
+              "[{}] 断开 {} | {}",
+              cur,
+              cur.stats(),
+              cur.cryptEnabled() ? "流密码已启用" : "未加密");
+          if (WireDiagnostics.metrics()) {
+            WriteBatchScope.Counts counts = WriteBatchScope.counts(chCtx.channel());
+            log.info("[phase4] transport frames={} flushes={}", counts.frames(), counts.flushes());
+          }
+          this.stageHandler.onDisconnect(cur);
+        } else if (this.packetHandler != null) {
+          this.packetHandler.onDisconnect(cur);
+        }
       }
-      this.handler.onDisconnect(this.session);
-      this.ctx.sessions().remove(this.session);
+    } finally {
+      this.acc = EMPTY_BYTES;
+      this.accReadOff = 0;
+      this.accLen = 0;
+      if (cur != null) {
+        this.standaloneSessions.remove(cur);
+      }
     }
   }
 
-  public void exceptionCaught(ChannelHandlerContext var1, Throwable var2) {
-    log.warn("[{}] \u8fde\u63a5\u5f02\u5e38: {}", this.session, var2.toString());
-    var1.close();
+  @Override
+  public void exceptionCaught(ChannelHandlerContext chCtx, Throwable cause) {
+    log.warn("[{}] 连接异常: {}", this.session != null ? this.session : chCtx.channel(), cause.toString());
+    chCtx.close();
+  }
+
+  private static int u16le(byte[] buf, int off) {
+    return (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8);
   }
 }

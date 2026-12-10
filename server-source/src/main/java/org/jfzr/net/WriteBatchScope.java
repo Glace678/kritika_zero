@@ -1,18 +1,28 @@
 package org.jfzr.net;
 
-import io.netty.buffer.Unpooled;
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.util.AttributeKey;
+import org.jfzr.crypto.ICryptor;
 
-/** Batches flushes, not frames. One owning channel event loop serializes every write. */
+/**
+ * Low-GC outbound frame coalescer backed by Netty pooled ByteBufs and a ThreadLocal
+ * scratch buffer, while preserving Phase 4 flush-count telemetry.
+ */
 public final class WriteBatchScope implements AutoCloseable {
   private static final int FRAME_LIMIT = 32;
-  private static final int BYTE_LIMIT = 64 * 1024;
-  private static final AttributeKey<State> KEY = AttributeKey.valueOf(WriteBatchScope.class, "state");
+  private static final int BYTE_LIMIT = 32 * 1024;
+  private static final int INITIAL_COALESCE_BYTES = 2048;
+  private static final int MAX_SCRATCH_RETAIN = 65_536;
+  private static final AttributeKey<State> KEY =
+      AttributeKey.valueOf(WriteBatchScope.class, "state");
   private static final ChannelFutureListener WRITE_RESULT = WriteBatchScope::finishWrite;
-  private static final boolean ENABLED = Boolean.parseBoolean(System.getProperty("jfzr.phase4.writeBatch", "true"));
+  private static final boolean ENABLED =
+      Boolean.parseBoolean(System.getProperty("jfzr.phase4.writeBatch", "true"));
+  private static final ThreadLocal<byte[]> FRAME_SCRATCH =
+      ThreadLocal.withInitial(() -> new byte[4096]);
 
   private final Channel channel;
   private final State state;
@@ -31,31 +41,80 @@ public final class WriteBatchScope implements AutoCloseable {
   }
 
   public static void write(Channel channel, byte[] bytes) {
+    if (bytes == null) return;
+    writeBytes(channel, bytes, 0, bytes.length);
+  }
+
+  public static void writeBytes(Channel channel, byte[] raw, int offset, int length) {
+    if (channel == null || raw == null || length <= 0) return;
     checkOwner(channel);
     State state = state(channel);
     state.totalFrames++;
     if (!ENABLED || state.depth == 0) {
       state.totalFlushes++;
-      channel.writeAndFlush(Unpooled.wrappedBuffer(bytes)).addListener(WRITE_RESULT);
+      ByteBuf out = channel.alloc().ioBuffer(length);
+      out.writeBytes(raw, offset, length);
+      channel.writeAndFlush(out).addListener(WRITE_RESULT);
       return;
     }
 
-    if (state.pendingFrames > 0 && state.pendingBytes + bytes.length > BYTE_LIMIT) {
+    if (state.pendingFrames > 0 && state.pendingBytes + length > BYTE_LIMIT) {
       flush(channel, state);
     }
-    channel.write(Unpooled.wrappedBuffer(bytes)).addListener(WRITE_RESULT);
+    if (state.coalesced == null) {
+      state.coalesced = channel.alloc().ioBuffer(Math.max(INITIAL_COALESCE_BYTES, length));
+    }
+    state.coalesced.writeBytes(raw, offset, length);
     state.pendingFrames++;
-    state.pendingBytes += bytes.length;
+    state.pendingBytes += length;
     if (state.pendingFrames >= FRAME_LIMIT || state.pendingBytes >= BYTE_LIMIT) {
       flush(channel, state);
     }
+  }
+
+  public static void writeFrame(
+      Channel channel,
+      int stream,
+      int opcode,
+      byte[] body,
+      int bodyOffset,
+      int bodyLength,
+      ICryptor downlinkCryptor) {
+    if (channel == null) return;
+    int payloadLen = Math.max(0, bodyLength);
+    int totalLen = 6 + payloadLen;
+    if (totalLen > 65_535) {
+      throw new IllegalArgumentException("Frame exceeds 65535-byte wire cap: " + totalLen);
+    }
+    byte[] scratch = acquireScratch(totalLen);
+    scratch[0] = (byte) (totalLen & 0xFF);
+    scratch[1] = (byte) ((totalLen >>> 8) & 0xFF);
+    scratch[2] = (byte) (stream & 0xFF);
+    scratch[3] = (byte) ((stream >>> 8) & 0xFF);
+    scratch[4] = (byte) (opcode & 0xFF);
+    scratch[5] = (byte) ((opcode >>> 8) & 0xFF);
+    if (payloadLen > 0 && body != null) {
+      System.arraycopy(body, bodyOffset, scratch, 6, payloadLen);
+    }
+    if (downlinkCryptor != null) {
+      downlinkCryptor.encodeInPlace(scratch, 4, totalLen - 4);
+    }
+    writeBytes(channel, scratch, 0, totalLen);
+  }
+
+  private static byte[] acquireScratch(int required) {
+    byte[] buf = FRAME_SCRATCH.get();
+    if (buf.length >= required) return buf;
+    int nextCap = Math.max(required, buf.length << 1);
+    byte[] grown = new byte[Math.min(Math.max(nextCap, required), MAX_SCRATCH_RETAIN)];
+    if (required <= MAX_SCRATCH_RETAIN) FRAME_SCRATCH.set(grown);
+    return grown;
   }
 
   private static void finishWrite(ChannelFuture write) {
     if (write.isSuccess()) {
       KeepAliveScheduler.onWrite(write.channel());
     } else {
-      // Do not continue a stateful encrypted stream after a lost outbound write.
       write.channel().close();
     }
   }
@@ -76,17 +135,28 @@ public final class WriteBatchScope implements AutoCloseable {
   }
 
   private static void flush(Channel channel, State state) {
-    if (state.pendingFrames == 0) return;
+    if (state.pendingFrames == 0 || state.coalesced == null) return;
+    ByteBuf pending = state.coalesced;
+    state.coalesced = null;
     state.pendingFrames = 0;
     state.pendingBytes = 0;
     state.totalFlushes++;
-    channel.flush();
+    if (pending.isReadable()) {
+      channel.writeAndFlush(pending).addListener(WRITE_RESULT);
+    } else {
+      pending.release();
+    }
   }
 
   public static Counts counts(Channel channel) {
     checkOwner(channel);
     State state = channel.attr(KEY).get();
     return state == null ? new Counts(0, 0) : new Counts(state.totalFrames, state.totalFlushes);
+  }
+
+  public void flush() {
+    checkOwner(this.channel);
+    flush(this.channel, this.state);
   }
 
   @Override
@@ -97,7 +167,9 @@ public final class WriteBatchScope implements AutoCloseable {
       throw new IllegalStateException("Outbound batch scopes must close in reverse order");
     }
     this.closed = true;
-    if (--this.state.depth == 0) flush(this.channel, this.state);
+    if (--this.state.depth == 0) {
+      flush(this.channel, this.state);
+    }
   }
 
   private static final class State {
@@ -106,6 +178,7 @@ public final class WriteBatchScope implements AutoCloseable {
     private int pendingBytes;
     private long totalFrames;
     private long totalFlushes;
+    private ByteBuf coalesced;
   }
 
   public record Counts(long frames, long flushes) {}
