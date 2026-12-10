@@ -5,6 +5,8 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.p5.P5DecodeGuard;
 import org.jfzr.protocol.p5.P5Opcodes;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -16,6 +18,7 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class P5ProtocolRouter {
 
+    private static final Logger log = LoggerFactory.getLogger(P5ProtocolRouter.class);
     private static final AtomicLong ACCEPTED_COUNT = new AtomicLong();
     private static final AtomicLong GUARD_REJECTED_COUNT = new AtomicLong();
     private static final AtomicLong UNAUTH_BLOCKED_COUNT = new AtomicLong();
@@ -39,7 +42,7 @@ public final class P5ProtocolRouter {
             return false;
         }
 
-        P5DecodeGuard.ValidationResult validation = validateFrame(opcode, packet.body());
+        P5DecodeGuard.ValidationResult validation = P5DecodeGuard.validateUplink(opcode, packet.body());
         if (!validation.valid()) {
             GUARD_REJECTED_COUNT.incrementAndGet();
             return true;
@@ -59,6 +62,8 @@ public final class P5ProtocolRouter {
             }
         } catch (Exception ex) {
             ERROR_COUNT.incrementAndGet();
+            log.warn("[p5-router] dispatch error opcode=0x{} char={}: {}",
+                    Integer.toHexString(opcode), session.characterId(), ex.getMessage(), ex);
         }
         return true;
     }

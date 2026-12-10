@@ -25,6 +25,11 @@ public final class P5PacketCodec {
 
     public static P5Messages.C2SMessage decodeChecked(int opcode, byte[] payload)
             throws P5DecodeGuard.GuardException {
+        return decodeChecked(opcode, payload, false);
+    }
+
+    public static P5Messages.C2SMessage decodeChecked(int opcode, byte[] payload, boolean requireTrailer)
+            throws P5DecodeGuard.GuardException {
         if (payload == null) {
             throw new P5DecodeGuard.GuardException(P5DecodeGuard.RejectCode.NULL_PAYLOAD, "Null payload");
         }
@@ -173,7 +178,7 @@ public final class P5PacketCodec {
             );
         };
 
-        P5DecodeGuard.finishUplinkRead(normalized, payload, reader);
+        P5DecodeGuard.finishUplinkRead(normalized, payload, reader, requireTrailer);
         return decoded;
     }
 
@@ -461,6 +466,27 @@ public final class P5PacketCodec {
         boolean bookmarked = P5DecodeGuard.readStrictBool8(reader, "IsBookMark");
         long hash = P5DecodeGuard.readUnsigned32(reader, "CollectionIdHash");
         return new P5Messages.MarkingItemCollectionResponse(result, bookmarked, hash);
+    }
+
+    public static Packet encodeBlockingListResponse(long result, List<P5Messages.BlockingInfoWire> list) {
+        PacketWriter writer = new PacketWriter();
+        writer.u32(result);
+        writer.fieldTag("BlockingLists");
+        writer.u16(P5Opcodes.TYPE_ARRAY);
+        List<P5Messages.BlockingInfoWire> items = list == null ? List.of() : list;
+        writer.u32(items.size());
+        for (int idx = 0; idx < items.size(); idx++) {
+            P5Messages.BlockingInfoWire info = items.get(idx);
+            writer.fieldTag("item_" + idx);
+            writer.u16(P5Opcodes.TYPE_BLOCKING_INFO);
+            writer.u64(info.oidFriendBlock());
+            writer.u64(info.oidPlayer());
+            writer.bytes(RoleListBuilder.wstr(info.characterName()));
+            writer.bytes(RoleListBuilder.wstr(info.className()));
+            writer.u32(Integer.toUnsignedLong(info.level()));
+            writer.bytes(RoleListBuilder.wstr(info.memo()));
+        }
+        return new Packet(0x5D87, writer.toByteArray());
     }
 
     public static Packet encodeAddBlockingInfoResponse(P5Messages.AddBlockingInfoResponse resp) {

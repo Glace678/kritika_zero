@@ -18,10 +18,12 @@ Chains 5 deterministic verification gates in an isolated temporary directory
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import struct
 import subprocess
@@ -110,6 +112,9 @@ def find_javac_bin(env: dict[str, str]) -> str:
         candidate = Path(jh) / "bin" / ("javac.exe" if os.name == "nt" else "javac")
         if candidate.is_file():
             return str(candidate)
+    found = shutil.which("javac")
+    if found:
+        return found
     return "javac"
 
 
@@ -139,7 +144,7 @@ def strip_java_comments_and_strings(source: str) -> str:
             i += 3
             while i < n:
                 if source[i] == "\\" and i + 1 < n:
-                    if source[i] == "\n":
+                    if source[i + 1] == "\n":
                         out.append("\n")
                     i += 2
                     continue
@@ -281,7 +286,10 @@ public final class P5ReflectiveTestHarness {
           return;
         } catch (InvocationTargetException ite) {
           Throwable cause = ite.getCause() != null ? ite.getCause() : ite;
-          if (cause instanceof IllegalArgumentException || cause instanceof IndexOutOfBoundsException) {
+          StackTraceElement[] st = cause.getStackTrace();
+          boolean topLevelArgCheck = (cause instanceof IllegalArgumentException || cause instanceof IndexOutOfBoundsException)
+              && st.length > 0 && st[0].getClassName().equals(fqcn) && "main".equals(st[0].getMethodName());
+          if (topLevelArgCheck) {
             lastArgFailure = cause;
             continue;
           }
@@ -370,7 +378,8 @@ def _seed_phase4_fixture_db(
     if r.returncode != 0:
         raise RuntimeError(f"Bootstrap --schema-only failed:\n{r.stdout}\n{r.stderr}")
 
-    with sqlite3.connect(str(fixture_db), timeout=10.0) as conn:
+    conn = sqlite3.connect(str(fixture_db), timeout=10.0)
+    try:
         conn.execute(
             "INSERT OR IGNORE INTO account(login, password_hash) VALUES('p4_local_fixture_a', '')"
         )
@@ -394,6 +403,8 @@ def _seed_phase4_fixture_db(
             )
             char_id = int(cur.lastrowid)
         conn.commit()
+    finally:
+        conn.close()
     return char_id
 
 
@@ -561,6 +572,86 @@ def gate_2_java_regressions_and_p5_tests(
             "org.jfzr.balance.Phase4BalanceAndFeatureChecks",
             [str(resource_root), str(fixture_db), str(scratch_dir)],
         )
+        _run_java_test(
+            "Phase4TransportRegression",
+            "org.jfzr.net.Phase4TransportRegression",
+            [],
+        )
+        _run_java_test(
+            "Phase4PersistenceRegression",
+            "org.jfzr.net.Phase4PersistenceRegression",
+            [str(scratch_dir / "p4-persist")],
+        )
+        _run_java_test(
+            "ReadLeaseCheck",
+            "org.jfzr.feature.ReadLeaseCheck",
+            [str(scratch_dir / "read-lease.db")],
+        )
+
+        # Verify 18 golden probes against tracked baseline app/server.jar when present
+        golden_probes_result: dict[str, object] = {"status": "SKIPPED", "reason": "app/server.jar missing"}
+        baseline_jar = REPO_ROOT / "app/server.jar"
+        if baseline_jar.is_file():
+            ts_gp = time.perf_counter()
+            probe_env = dict(env)
+            if not probe_env.get("JFZR_PROBE_JAVA"):
+                for cand_java in (
+                    Path(r"E:\疾风之刃\kritika_test\ser\runtime\bin\java.exe"),
+                    REPO_ROOT / "runtime/bin/java.exe",
+                    REPO_ROOT / "runtime/bin/java",
+                ):
+                    if cand_java.is_file():
+                        probe_env["JFZR_PROBE_JAVA"] = str(cand_java)
+                        break
+            gp = subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "compare_recovery.py"), "--jar", str(server_jar)],
+                cwd=str(SERVER_SOURCE),
+                env=probe_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            golden_probes_result = {
+                "status": "PASS" if gp.returncode == 0 else "FAIL",
+                "returncode": gp.returncode,
+                "elapsed_ms": round((time.perf_counter() - ts_gp) * 1000.0, 1),
+                "output_tail": (gp.stdout + gp.stderr).strip()[-600:],
+            }
+            core_results.append(
+                {
+                    "test": "GoldenProbes18",
+                    "class": "tools/compare_recovery.py",
+                    "status": golden_probes_result["status"],
+                    "returncode": gp.returncode,
+                    "elapsed_ms": golden_probes_result["elapsed_ms"],
+                    "output_tail": golden_probes_result["output_tail"],
+                }
+            )
+
+        # Also run main's offline Python audit test suites
+        for py_test in ("test_audit_build.py", "test_offline_audit_tools.py", "test_phase4_e2e_suite.py"):
+            py_path = TOOLS_DIR / py_test
+            if not py_path.is_file():
+                continue
+            ts_py = time.perf_counter()
+            pr = subprocess.run(
+                [sys.executable, "-m", "unittest", py_path.stem],
+                cwd=str(TOOLS_DIR),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            core_results.append(
+                {
+                    "test": py_test,
+                    "class": py_test,
+                    "status": "PASS" if pr.returncode == 0 else "FAIL",
+                    "returncode": pr.returncode,
+                    "elapsed_ms": round((time.perf_counter() - ts_py) * 1000.0, 1),
+                    "output_tail": (pr.stdout + pr.stderr).strip()[-500:],
+                }
+            )
 
         # Per-package P5 test discovery, compilation, and execution
         discovered_p5: list[str] = []
@@ -604,7 +695,8 @@ def gate_2_java_regressions_and_p5_tests(
             ]
             for fqcn in exec_fqcns:
                 ts = time.perf_counter()
-                db_arg = str(source_db if source_db.is_file() else fixture_db)
+                # Always pass disposable fixture_db (never expose production source_db to test execution)
+                db_arg = str(fixture_db)
                 r = subprocess.run(
                     [
                         java_bin,
@@ -811,7 +903,12 @@ def gate_4_monolith_and_decompiler_var_scan(
 
         is_p5_or_s01 = (
             any(tok in "/" + rel for tok in p5_new_dir_tokens)
-            or rel in ("org/jfzr/handler/GameHandler.java", "org/jfzr/handler/OpcodeDispatcher.java")
+            or rel in (
+                "org/jfzr/handler/GameHandler.java",
+                "org/jfzr/handler/OpcodeDispatcher.java",
+                "org/jfzr/feature/FeatureDb.java",
+                "org/jfzr/protocol/StageCombatState.java",
+            )
         )
 
         if rel == "org/jfzr/handler/GameHandler.java":
@@ -916,6 +1013,9 @@ def gate_5_git_and_redline_scan() -> dict[str, object]:
     fake_perf_hits: list[dict[str, object]] = []
     scanned_files = 0
 
+    # Baseline pre-existing tracked repo artifacts that must NOT be modified by PRs
+    baseline_allowed_binaries = {"app/server.jar"}
+    baseline_allowed_oversized = {"server-source/src/main/resources/locale_zh.json"}
     ignored_local_prefixes = (
         "app/lib/",
         "server-source/build/",
@@ -933,7 +1033,9 @@ def gate_5_git_and_redline_scan() -> dict[str, object]:
         scanned_files += 1
         fsize = path.stat().st_size
 
-        if fsize > MAX_WORKTREE_FILE_BYTES:
+        is_pending = rel in pending_files
+        is_baseline_jar = (rel in baseline_allowed_binaries or rel.startswith("app/lib/")) and not is_pending
+        if fsize > MAX_WORKTREE_FILE_BYTES and (rel not in baseline_allowed_oversized or is_pending) and not is_baseline_jar:
             oversized_files.append(
                 {
                     "file": rel,
@@ -945,7 +1047,7 @@ def gate_5_git_and_redline_scan() -> dict[str, object]:
         in_git_scope = rel in git_visible_set or not rel.startswith(ignored_local_prefixes)
         ext = path.suffix.lower()
 
-        if in_git_scope and ext in FORBIDDEN_EXTENSIONS:
+        if in_git_scope and ext in FORBIDDEN_EXTENSIONS and not is_baseline_jar:
             forbidden_binaries.append(
                 {
                     "file": rel,
@@ -1071,7 +1173,7 @@ def run_master_gate(args: argparse.Namespace) -> dict[str, object]:
             overall_ok = all(v.get("status") == "PASS" for v in gates.values())
             return {
                 "gate": "kritika_zero_p5_master_gate",
-                "date": "2026-12-09",
+                "date": datetime.date.today().isoformat(),
                 "mode": "stage2-full" if stage2_full else "stage1-baseline",
                 "strict": strict,
                 "overall_status": "PASS" if overall_ok else "FAIL",

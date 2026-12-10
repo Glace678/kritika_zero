@@ -17,17 +17,23 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 from contextlib import ExitStack, contextmanager
-import fcntl
+import datetime
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 from pathlib import Path
 import random
 import select
+import shutil
 import socket
 import sqlite3
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -37,20 +43,57 @@ TOOLS_DIR = Path(__file__).resolve().parent
 SERVER_SOURCE = TOOLS_DIR.parent
 REPO_ROOT = SERVER_SOURCE.parent
 
+
+def _first_existing(candidates: list[Path], fallback: Path) -> Path:
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return fallback
+
+
 DEFAULT_JAVA_HOME = Path("/var/tmp/kritika_work/jdk25/jdk4py/java-runtime")
-DEFAULT_LOCK_FILE = Path("/var/tmp/kritika_work/.heavy.lock")
-DEFAULT_SOURCE_DB = Path("/var/tmp/kritika_work/runtime/jfzr.db")
-DEFAULT_RESOURCE_ROOT = Path("/var/tmp/kritika_work/runtime/Resource")
-DEFAULT_BUILD_ROOT = Path("/var/tmp/kritika_work/build_S10")
+DEFAULT_LOCK_FILE = (
+    Path(tempfile.gettempdir()) / "kritika_p5_heavy.lock"
+    if os.name == "nt"
+    else Path("/var/tmp/kritika_work/.heavy.lock")
+)
+DEFAULT_SOURCE_DB = _first_existing(
+    [
+        Path(r"E:\疾风之刃\kritika_test\ser\data\jfzr.db"),
+        REPO_ROOT / "data/jfzr.db",
+        Path("/var/tmp/kritika_work/runtime/jfzr.db"),
+    ],
+    Path("/var/tmp/kritika_work/runtime/jfzr.db"),
+)
+DEFAULT_RESOURCE_ROOT = _first_existing(
+    [
+        Path(r"E:\疾风之刃\Resource"),
+        REPO_ROOT.parent / "Resource",
+        Path("/var/tmp/kritika_work/runtime/Resource"),
+    ],
+    Path("/var/tmp/kritika_work/runtime/Resource"),
+)
+DEFAULT_BUILD_ROOT = (
+    Path(tempfile.gettempdir()) / "kritika_p5_build_S10"
+    if os.name == "nt"
+    else Path("/var/tmp/kritika_work/build_S10")
+)
 DEFAULT_PYDEPS = Path("/var/tmp/kritika_work/pydeps")
 
-JAVA_TOOL_OPTS = (
-    "-Xmx768m "
-    "-Djava.library.path=/usr/lib/x86_64-linux-gnu/jni "
-    "-Dorg.sqlite.lib.path=/usr/lib/x86_64-linux-gnu/jni "
-    "-Dorg.sqlite.lib.name=libsqlitejdbc.so "
-    "--enable-native-access=ALL-UNNAMED"
-)
+
+def _default_java_tool_opts() -> str:
+    opts = ["-Xmx768m", "--enable-native-access=ALL-UNNAMED"]
+    linux_jni = Path("/usr/lib/x86_64-linux-gnu/jni/libsqlitejdbc.so")
+    if sys.platform.startswith("linux") and linux_jni.is_file():
+        opts.extend([
+            "-Djava.library.path=/usr/lib/x86_64-linux-gnu/jni",
+            "-Dorg.sqlite.lib.path=/usr/lib/x86_64-linux-gnu/jni",
+            "-Dorg.sqlite.lib.name=libsqlitejdbc.so",
+        ])
+    return " ".join(opts)
+
+
+JAVA_TOOL_OPTS = _default_java_tool_opts()
 
 MAX_TEMP_DB_BYTES = 15 * 1024 * 1024  # Strict < 15 MiB redline
 
@@ -109,17 +152,62 @@ def _already_holds_lock(lock_path: Path) -> bool:
     return False
 
 
+_HEAVY_LOCK_DEPTH = 0
+
+
 @contextmanager
 def heavy_lock(lock_path: Path = DEFAULT_LOCK_FILE):
-    """Acquire global heavy JVM/compile lock unless already inherited from flock(1)."""
-    if _already_holds_lock(lock_path):
-        yield False
+    """Acquire global heavy JVM/compile lock unless already held in-process or inherited."""
+    global _HEAVY_LOCK_DEPTH
+    if _HEAVY_LOCK_DEPTH > 0 or _already_holds_lock(lock_path):
+        _HEAVY_LOCK_DEPTH += 1
+        try:
+            yield False
+        finally:
+            _HEAVY_LOCK_DEPTH -= 1
         return
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        # Windows fallback: lock byte 0 via msvcrt (blocking retry)
+        import msvcrt
+
+        fh = lock_path.open("a+b")
+        try:
+            fh.seek(0)
+            if fh.tell() == 0:
+                fh.write(b"0")
+                fh.flush()
+            fh.seek(0)
+            deadline = time.perf_counter() + 60.0
+            while True:
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.perf_counter() > deadline:
+                        raise TimeoutError(f"Timed out acquiring lock {lock_path}")
+                    time.sleep(0.05)
+            _HEAVY_LOCK_DEPTH += 1
+            try:
+                yield True
+            finally:
+                _HEAVY_LOCK_DEPTH -= 1
+        finally:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            fh.close()
+        return
     fh = lock_path.open("a+", encoding="utf-8")
     try:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        yield True
+        _HEAVY_LOCK_DEPTH += 1
+        try:
+            yield True
+        finally:
+            _HEAVY_LOCK_DEPTH -= 1
     finally:
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
@@ -153,6 +241,9 @@ def find_java_bin(env: dict[str, str]) -> str:
         candidate = Path(jh) / "bin" / ("java.exe" if os.name == "nt" else "java")
         if candidate.is_file():
             return str(candidate)
+    found = shutil.which("java")
+    if found:
+        return found
     return "java"
 
 
@@ -202,11 +293,12 @@ def build_lightweight_sqlite_db(
             "class_palette": 120,
             "npc_vital_default": 120,
         }
-        with sqlite3.connect(str(target_db), timeout=15) as dst:
+        dst = sqlite3.connect(target_db.resolve().as_uri(), timeout=15, uri=True)
+        try:
             dst.execute("PRAGMA page_size=4096")
             dst.execute("PRAGMA journal_mode=MEMORY")
             dst.execute("PRAGMA synchronous=OFF")
-            ro_uri = f"file:{source_db.resolve()}?mode=ro"
+            ro_uri = f"{source_db.resolve().as_uri()}?mode=ro"
             dst.execute(f"ATTACH DATABASE '{ro_uri}' AS src")
             try:
                 rows = dst.execute(
@@ -271,6 +363,8 @@ def build_lightweight_sqlite_db(
             finally:
                 dst.execute("DETACH DATABASE src")
             dst.execute("VACUUM")
+        finally:
+            dst.close()
     else:
         raise FileNotFoundError(f"Read-only reference DB not found: {source_db}")
 
@@ -777,18 +871,15 @@ def scenario_2_rst_reconnect_storm(
 
     time.sleep(0.35)
     threads_after, fds_after = proc_thread_and_fd_counts(server_pid)
-    thread_delta = (
-        threads_after - threads_before
-        if (threads_before > 0 and threads_after > 0)
-        else 0
-    )
-    fd_delta = fds_after - fds_before if (fds_before > 0 and fds_after > 0) else 0
+    proc_metrics_available = threads_before > 0 and threads_after > 0
+    thread_delta = (threads_after - threads_before) if proc_metrics_available else None
+    fd_delta = (fds_after - fds_before) if (fds_before > 0 and fds_after > 0) else None
 
-    if thread_delta > 8:
+    if thread_delta is not None and thread_delta > 8:
         raise AssertionError(
             f"JVM thread leak detected after 126 RST storm: before={threads_before}, after={threads_after}"
         )
-    if fd_delta > 16:
+    if fd_delta is not None and fd_delta > 16:
         raise AssertionError(
             f"JVM socket/FD leak detected after 126 RST storm: before={fds_before}, after={fds_after}"
         )
@@ -801,11 +892,12 @@ def scenario_2_rst_reconnect_storm(
         "post_storm_clean_sessions": 5,
         "post_storm_success_rate": 1.0,
         "post_storm_latencies_ms": clean_latencies,
-        "jvm_threads_before": threads_before,
-        "jvm_threads_after": threads_after,
+        "proc_fd_metrics_available": proc_metrics_available,
+        "jvm_threads_before": threads_before if proc_metrics_available else None,
+        "jvm_threads_after": threads_after if proc_metrics_available else None,
         "jvm_thread_delta": thread_delta,
-        "jvm_fds_before": fds_before,
-        "jvm_fds_after": fds_after,
+        "jvm_fds_before": fds_before if fd_delta is not None else None,
+        "jvm_fds_after": fds_after if fd_delta is not None else None,
         "jvm_fd_delta": fd_delta,
         "thread_leak_detected": False,
         "selector_blocked": False,
@@ -820,7 +912,8 @@ def scenario_3_sqlite_wal_contention(
     _, gw, gm = ports
     t0 = time.perf_counter()
 
-    with sqlite3.connect(str(db_path), timeout=10.0) as init_conn:
+    init_conn = sqlite3.connect(str(db_path), timeout=10.0)
+    try:
         init_conn.execute("PRAGMA journal_mode=WAL")
         init_conn.execute("PRAGMA busy_timeout=5000")
         init_conn.execute(
@@ -835,6 +928,8 @@ def scenario_3_sqlite_wal_contention(
         )
         init_conn.execute("DELETE FROM p5_chaos_wal_ledger")
         init_conn.commit()
+    finally:
+        init_conn.close()
 
     start_barrier = threading.Barrier(10, timeout=20.0)
     ext_stats_lock = threading.Lock()
@@ -957,7 +1052,8 @@ def scenario_3_sqlite_wal_contention(
         for f in futs:
             f.result(timeout=45.0)
 
-    with sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True, timeout=10.0) as ro:
+    ro = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
+    try:
         integrity = ro.execute("PRAGMA integrity_check").fetchone()[0]
         fk_check = ro.execute("PRAGMA foreign_key_check").fetchall()
         persisted_commits = ro.execute(
@@ -970,6 +1066,8 @@ def scenario_3_sqlite_wal_contention(
             "SELECT COUNT(*) FROM game_character g JOIN account a ON a.id=g.account_id "
             "WHERE a.login LIKE 'chaos_wal_acct_%'"
         ).fetchone()[0]
+    finally:
+        ro.close()
 
     if integrity != "ok":
         raise AssertionError(f"SQLite corruption detected! PRAGMA integrity_check={integrity}")
@@ -1005,8 +1103,14 @@ def _expect_remote_close(sock: socket.socket, timeout: float = 4.0) -> bool:
             data = sock.recv(4096)
             if data == b"":
                 return True
-    except (ConnectionResetError, BrokenPipeError, OSError):
+    except (TimeoutError, socket.timeout):
+        return False
+    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
         return True
+    except OSError as exc:
+        if getattr(exc, "winerror", None) in (10053, 10054) or getattr(exc, "errno", None) in (54, 104):
+            return True
+        return False
 
 
 def scenario_4_malformed_and_unauthorized_jumps(
@@ -1040,7 +1144,10 @@ def scenario_4_malformed_and_unauthorized_jumps(
         fuzz_32k = bytes(rng.getrandbits(8) for _ in range(32768))
         p4c.send_frame(0x712B, fuzz_32k)
         p4c.send_frame(0x0237, b"", stream=29662)
-        cases_passed.append("4C_truncated_and_32kb_fuzz_logon_survived")
+        leaked_4c = [op for op, _ in p4c.drain_available(quiet_sec=0.15, max_sec=0.8) if op == 0x57B6]
+        if leaked_4c:
+            raise AssertionError("4C: Malformed/fuzz 0x712B unexpectedly emitted 0x57B6 LogOn OK!")
+        cases_passed.append("4C_truncated_and_32kb_fuzz_logon_rejected_without_auth")
     finally:
         p4c.close()
 
@@ -1098,7 +1205,15 @@ def scenario_4_malformed_and_unauthorized_jumps(
         gm_legit.send_frame(0x1B1D, struct.pack("<I", 99), with_trailer=True)
         gm_legit.send_frame(0xAA2E, b"\x00\x01", with_trailer=True)
         gm_legit.send_frame(0xDEAD, b"\x55" * 8192, with_trailer=False)
-        gm_legit.drain_available(quiet_sec=0.15, max_sec=1.0)
+        leaked_4f = [
+            hex(op)
+            for op, _ in gm_legit.drain_available(quiet_sec=0.15, max_sec=1.0)
+            if op in (0x8D99, 0xE776, 0x3D5E, 0x43D1, 0xF704)
+        ]
+        if leaked_4f:
+            raise AssertionError(
+                f"4F: Pre-character-selection dungeon/combat jump emitted gameplay frames: {leaked_4f}"
+            )
         cases_passed.append("4F_pre_character_selection_dungeon_and_combat_jumps_guarded")
     finally:
         gm_legit.close()
@@ -1274,7 +1389,7 @@ def run_chaos_suite(args: argparse.Namespace) -> dict[str, object]:
 
             report: dict[str, object] = {
                 "suite": "p5_chaos_fault_test",
-                "date": "2026-12-09",
+                "date": datetime.date.today().isoformat(),
                 "overall_status": "PASS",
                 "compile_ms": compile_ms,
                 "jvm_boot_ms": boot_ms,

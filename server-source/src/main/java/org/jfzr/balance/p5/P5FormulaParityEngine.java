@@ -58,6 +58,12 @@ public final class P5FormulaParityEngine {
       "WARRIOR", "GIGONGSA", "GLADIBERSERKER", "DOOMBLADE",
       "MAGICGUNNER", "ICEMAGICIAN", "ARCHITECT", "DARKSTALKER");
 
+  private static final Set<String> TG_ELEMENTAL_WHITELIST = Set.of(
+      "DARK", "ICE", "FIRE", "POISON", "ELEC");
+
+  private static final Set<String> TG_PHYSICAL_WHITELIST = Set.of(
+      "SLASH", "SMASH", "PIERCE");
+
   private static final Set<String> TUTORIAL_ALLOWLIST = Set.of(
       "Ep01Stage01_001", "Ep01Stage01_002", "Ep01Stage01_003", "Ep01Stage01_004",
       "Ep01Stage01_005", "Ep01Stage01_006", "Ep01Stage01_201", "Ep01Stage01_202",
@@ -361,10 +367,42 @@ public final class P5FormulaParityEngine {
       double criticalBonusRate,
       boolean sideChar1Crit, boolean defenderBleeding, boolean isBleedCritical,
       double defenderHp, double internalRandom) {
+    return verifyCriticalRating(
+        attackerType, defenderType, criticalRating, attackerLevel,
+        evadeCriticalRating, defenderLevel, criticalBonusRate,
+        sideChar1Crit, defenderBleeding, false, 0, isBleedCritical, false,
+        defenderHp, internalRandom);
+  }
+
+  /**
+   * Full VerifyHit.lua VerifyCriticalRating parity including OverBleed & ShadowComboAttack_Critical.
+   */
+  public boolean verifyCriticalRating(
+      String attackerType, String defenderType,
+      int criticalRating, int attackerLevel,
+      int evadeCriticalRating, int defenderLevel,
+      double criticalBonusRate,
+      boolean sideChar1Crit, boolean defenderBleeding, boolean defenderOverBleed, int bleedDuplicationCount,
+      boolean isBleedCritical, boolean shadowComboAttackCritical,
+      double defenderHp, double internalRandom) {
     if (sideChar1Crit) return true;
-    if (defenderBleeding && isBleedCritical) return true;
-    double prob = verifyCriticalProbability(attackerType, defenderType, criticalRating, attackerLevel,
-        evadeCriticalRating, defenderLevel, criticalBonusRate);
+    boolean anyBleed = defenderBleeding || defenderOverBleed;
+    if (anyBleed && isBleedCritical) return true;
+    double criProb = requiredValuePatternCalculate(criticalRating, defenderLevel, "CriticalRating");
+    double evadeCriProb = requiredValuePatternCalculate(evadeCriticalRating, attackerLevel, "EvadeCriticalRating");
+    double prob = criProb - evadeCriProb + criticalBonusRate;
+    boolean isPvp = "PLAYER".equals(attackerType) && "PLAYER".equals(defenderType);
+    if (isPvp) {
+      prob = prob / 4.0;
+    }
+    if (anyBleed && shadowComboAttackCritical && bleedDuplicationCount > 0) {
+      prob += bleedDuplicationCount * 0.01;
+    }
+    if (isPvp) {
+      prob = prob * 0.1;
+    }
+    if (prob > 1.0) prob = 1.0;
+    else if (prob < 0.0) prob = 0.0;
     if (defenderHp <= 0.0) return false;
     return internalRandom <= prob;
   }
@@ -387,14 +425,49 @@ public final class P5FormulaParityEngine {
       String elementalAttr, double elemRate, String physicalAttr, double physRate,
       double tgArmor, double tgIgnoreLess, double tgMaxDmg,
       String shieldEffect, double superArmorCrashRate) {
+    return onProjectileHitToughnessExtended(
+        currentTg, isOnTg, tgUnhitable, ignoreBackAtk, hitType,
+        changeHp, fixedTgProjectileDamage, attackPowerRate,
+        elementalAttr, elemRate, physicalAttr, physRate,
+        tgArmor, tgIgnoreLess, tgMaxDmg, shieldEffect, superArmorCrashRate,
+        null, null, 0.0, false, false);
+  }
+
+  /**
+   * Full VerifyHit.lua OnProjectileHit toughness calculation including strict element/physical
+   * whitelists, TG_DamageToNpcId gating, TG_AddDamageRate, FrostFlowerFlag, and GuardProcess.
+   */
+  public double onProjectileHitToughnessExtended(
+      double currentTg, boolean isOnTg, boolean tgUnhitable, boolean ignoreBackAtk, int hitType,
+      boolean changeHp, Double fixedTgProjectileDamage, double attackPowerRate,
+      String elementalAttr, double elemRate, String physicalAttr, double physRate,
+      double tgArmor, double tgIgnoreLess, double tgMaxDmg,
+      String shieldEffect, double superArmorCrashRate,
+      String tgDamageToNpcId, String targetNpcId, double tgAddDamageRate,
+      boolean frostFlowerFlag, boolean guardBlocked) {
+    if (guardBlocked || frostFlowerFlag) return currentTg;
+    if (tgDamageToNpcId != null && !tgDamageToNpcId.isEmpty() && !tgDamageToNpcId.equals(targetNpcId)) {
+      return currentTg;
+    }
     if (!changeHp && fixedTgProjectileDamage == null) return currentTg;
     double tgDmg;
     if (fixedTgProjectileDamage != null) {
       tgDmg = fixedTgProjectileDamage;
+      if (tgAddDamageRate > 0.0) {
+        tgDmg *= (1.0 + tgAddDamageRate);
+      }
+      if (tgArmor > 0.0) {
+        tgDmg -= tgArmor;
+        if (tgDmg <= 0.0) tgDmg = 0.1;
+      }
     } else {
       tgDmg = attackPowerRate;
-      if (elementalAttr != null && !elementalAttr.isEmpty() && elemRate > 0.0) tgDmg *= elemRate;
-      if (physicalAttr != null && !physicalAttr.isEmpty() && physRate > 0.0) tgDmg *= physRate;
+      if (elementalAttr != null && TG_ELEMENTAL_WHITELIST.contains(elementalAttr) && elemRate > 0.0) {
+        tgDmg *= elemRate;
+      }
+      if (physicalAttr != null && TG_PHYSICAL_WHITELIST.contains(physicalAttr) && physRate > 0.0) {
+        tgDmg *= physRate;
+      }
       if (tgArmor > 0.0) {
         tgDmg -= tgArmor;
         if (tgDmg <= 0.0) tgDmg = 0.1;

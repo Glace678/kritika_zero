@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import datetime
 import hashlib
 import json
+import os
 import struct
 import sys
 from pathlib import Path
@@ -723,7 +725,7 @@ class ClientPeAuditor:
         ]
 
         return {
-            "audit_date": "2026-12-09",
+            "audit_date": datetime.date.today().isoformat(),
             "mode": "read-only-static-pe32-rtti-interoperability-audit",
             "client_binary": {
                 "path": str(self.exe.path),
@@ -743,17 +745,42 @@ class ClientPeAuditor:
         }
 
 
+def _resolve_default_binary(env_var: str, filename: str, fallbacks: List[Path]) -> Path:
+    env_val = os.environ.get(env_var)
+    if env_val and Path(env_val).is_file():
+        return Path(env_val)
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates = [
+        repo_root.parent / filename,
+        repo_root / ".." / "kritika_test" / filename,
+        Path(r"E:\疾风之刃\kritika_test") / filename,
+        *fallbacks,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    return fallbacks[-1]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Read-only PE32 + RTTI protocol layout auditor for kritika_zero")
     parser.add_argument(
         "--client-exe",
         type=Path,
-        default=Path("/var/tmp/kritika_work/runtime/client_ref/JFZR.exe"),
+        default=_resolve_default_binary(
+            "JFZR_CLIENT_EXE",
+            "JFZR.exe",
+            [Path("/var/tmp/kritika_work/runtime/client_ref/JFZR.exe")],
+        ),
     )
     parser.add_argument(
         "--common-dll",
         type=Path,
-        default=Path("/var/tmp/kritika_work/zero_ref/kritika_test/allmCommonDLL_NoOpt.dll"),
+        default=_resolve_default_binary(
+            "JFZR_COMMON_DLL",
+            "allmCommonDLL_NoOpt.dll",
+            [Path("/var/tmp/kritika_work/zero_ref/kritika_test/allmCommonDLL_NoOpt.dll")],
+        ),
     )
     parser.add_argument(
         "--catalog",

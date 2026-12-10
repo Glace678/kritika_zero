@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,10 +26,40 @@ from typing import Any
 TOOLS_DIR = Path(__file__).resolve().parent
 SERVER_SOURCE_ROOT = TOOLS_DIR.parent
 KRITIKA_ZERO_ROOT = SERVER_SOURCE_ROOT.parent
-DEFAULT_KRITIKA123_ROOT = KRITIKA_ZERO_ROOT.parent / "kritika123"
-DEFAULT_BUILD_DIR = Path("/var/tmp/kritika_work/build_S07")
-DEFAULT_DB = Path("/var/tmp/kritika_work/runtime/jfzr.db")
-DEFAULT_RESOURCE = Path("/var/tmp/kritika_work/runtime/Resource")
+
+
+def _pick_first_existing(candidates: list[Path], fallback: Path) -> Path:
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return fallback
+
+
+DEFAULT_KRITIKA123_ROOT = _pick_first_existing(
+    [
+        KRITIKA_ZERO_ROOT.parent / "client",
+        KRITIKA_ZERO_ROOT.parent / "kritika123",
+        Path(r"E:\疾风之刃\client-overlay-repo"),
+    ],
+    KRITIKA_ZERO_ROOT.parent / "kritika123",
+)
+DEFAULT_BUILD_DIR = Path(tempfile.gettempdir()) / "kritika_p5_build_S07"
+DEFAULT_DB = _pick_first_existing(
+    [
+        Path(r"E:\疾风之刃\kritika_test\ser\data\jfzr.db"),
+        KRITIKA_ZERO_ROOT / "data/jfzr.db",
+        Path("/var/tmp/kritika_work/runtime/jfzr.db"),
+    ],
+    Path("/var/tmp/kritika_work/runtime/jfzr.db"),
+)
+DEFAULT_RESOURCE = _pick_first_existing(
+    [
+        Path(r"E:\疾风之刃\Resource"),
+        KRITIKA_ZERO_ROOT.parent / "Resource",
+        Path("/var/tmp/kritika_work/runtime/Resource"),
+    ],
+    Path("/var/tmp/kritika_work/runtime/Resource"),
+)
 DEFAULT_LUA51 = Path("/usr/bin/lua5.1")
 DEFAULT_JAVA_HOME = Path("/var/tmp/kritika_work/jdk25/jdk4py/java-runtime")
 
@@ -49,19 +80,34 @@ def unlink_tree_pathlib(target: Path) -> None:
     target.rmdir()
 
 
+def _resolve_jdk_tool(name: str, env: dict[str, str]) -> str:
+    exe = f"{name}.exe" if os.name == "nt" else name
+    jhome = env.get("JAVA_HOME")
+    if jhome:
+        cand = Path(jhome) / "bin" / exe
+        if cand.is_file():
+            return str(cand)
+    found = shutil.which(name)
+    if found:
+        return found
+    return str(DEFAULT_JAVA_HOME / "bin" / exe)
+
+
 def java_env() -> dict[str, str]:
     env = dict(os.environ)
     jhome = Path(env.get("JAVA_HOME", str(DEFAULT_JAVA_HOME)))
     if jhome.is_dir():
         env["JAVA_HOME"] = str(jhome)
-        env["PATH"] = f"{jhome / 'bin'}:{env.get('PATH', '')}"
-    env["JAVA_TOOL_OPTIONS"] = (
-        "-Xmx768m "
-        "-Djava.library.path=/usr/lib/x86_64-linux-gnu/jni "
-        "-Dorg.sqlite.lib.path=/usr/lib/x86_64-linux-gnu/jni "
-        "-Dorg.sqlite.lib.name=libsqlitejdbc.so "
-        "--enable-native-access=ALL-UNNAMED"
-    )
+        env["PATH"] = f"{jhome / 'bin'}{os.pathsep}{env.get('PATH', '')}"
+    tool_opts = ["-Xmx768m", "--enable-native-access=ALL-UNNAMED"]
+    linux_jni = Path("/usr/lib/x86_64-linux-gnu/jni/libsqlitejdbc.so")
+    if sys.platform.startswith("linux") and linux_jni.is_file():
+        tool_opts.extend([
+            "-Djava.library.path=/usr/lib/x86_64-linux-gnu/jni",
+            "-Dorg.sqlite.lib.path=/usr/lib/x86_64-linux-gnu/jni",
+            "-Dorg.sqlite.lib.name=libsqlitejdbc.so",
+        ])
+    env["JAVA_TOOL_OPTIONS"] = " ".join(tool_opts)
     return env
 
 
@@ -77,15 +123,13 @@ def run_e2e(
         raise FileNotFoundError(f"Missing SQLite DB: {db_path}")
     if not resource_root.is_dir():
         raise FileNotFoundError(f"Missing Resource directory: {resource_root}")
-    if not lua51_bin.is_file():
-        raise FileNotFoundError(f"Missing Lua 5.1 interpreter: {lua51_bin}")
+    lua51_available = lua51_bin.is_file()
 
     db_mtime_before = db_path.stat().st_mtime_ns
     db_size_before = db_path.stat().st_size
     env = java_env()
-    jhome = Path(env["JAVA_HOME"])
-    javac_bin = jhome / "bin/javac"
-    java_bin = jhome / "bin/java"
+    javac_bin = _resolve_jdk_tool("javac", env)
+    java_bin = _resolve_jdk_tool("java", env)
 
     unlink_tree_pathlib(build_dir)
     try:
@@ -192,23 +236,26 @@ def run_e2e(
             java_json_line = [ln for ln in java_proc.stdout.splitlines() if ln.strip().startswith("{")][-1]
             java_res = json.loads(java_json_line)
 
-            # 3. Verify 240 vectors against real /usr/bin/lua5.1 executing original VerifyHit.lua
-            lua_parity_script = TOOLS_DIR / "test_toughness_lua51.lua"
-            verify_hit_lua = resource_root / "Common/Script/Formula/VerifyHit.lua"
-            lua_proc = subprocess.run(
-                [str(lua51_bin), str(lua_parity_script), str(verify_hit_lua), str(vec_path)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if lua_proc.returncode != 0:
-                raise RuntimeError(f"Lua 5.1 VerifyHit parity failed:\n{lua_proc.stdout}\n{lua_proc.stderr}")
+            # 3. Verify 240 vectors against real lua5.1 executing original VerifyHit.lua (when installed)
+            lua51_vectors_verified = 0
+            if lua51_available:
+                lua_parity_script = TOOLS_DIR / "test_toughness_lua51.lua"
+                verify_hit_lua = resource_root / "Common/Script/Formula/VerifyHit.lua"
+                lua_proc = subprocess.run(
+                    [str(lua51_bin), str(lua_parity_script), str(verify_hit_lua), str(vec_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if lua_proc.returncode != 0:
+                    raise RuntimeError(f"Lua 5.1 VerifyHit parity failed:\n{lua_proc.stdout}\n{lua_proc.stderr}")
+                lua51_vectors_verified = 240
 
         # 4. Cross-repo verification of kritika123 P5 rules & 60/144/240Hz Lua 5.1 behavior harness
-        cross_repo: dict[str, Any] = {"checked": False}
+        cross_repo: dict[str, Any] = {"checked": False, "lua51_cli_available": lua51_available}
         k123_rules = kritika123_root / "config/p5-action-combat-rules.json"
         k123_harness = kritika123_root / "tools/p5_lua51_behavior_harness.py"
-        if k123_rules.is_file() and k123_harness.is_file():
+        if k123_rules.is_file() and k123_harness.is_file() and lua51_available:
             rules_obj = json.loads(k123_rules.read_text(encoding="utf-8"))
             h_proc = subprocess.run(
                 [
@@ -230,11 +277,21 @@ def run_e2e(
             h_json = json.loads([ln for ln in h_proc.stdout.splitlines() if ln.strip().startswith("{")][-1])
             cross_repo = {
                 "checked": True,
+                "lua51_cli_available": True,
                 "player_classes": rules_obj["source_evidence"]["player_action_files"],
                 "player_actions": rules_obj["source_evidence"]["player_total_actions"],
                 "lua51_harness_passed": h_json["passed"],
                 "hitstop_exact_spread_ms": h_json["hitstop_exact_spread_ms"],
                 "zero_deadlocks": h_json["zero_deadlocks"],
+            }
+        elif k123_rules.is_file():
+            rules_obj = json.loads(k123_rules.read_text(encoding="utf-8"))
+            cross_repo = {
+                "checked": True,
+                "lua51_cli_available": False,
+                "player_classes": rules_obj["source_evidence"]["player_action_files"],
+                "player_actions": rules_obj["source_evidence"]["player_total_actions"],
+                "note": "lua5.1 CLI not installed on this host; skipped external Lua 5.1 VM execution",
             }
 
         # Verify jfzr.db was NEVER mutated or cloned
@@ -246,7 +303,8 @@ def run_e2e(
             "server_build_ok": True,
             "build_mode": build_mode,
             "java_unit_assertions": java_res["p5_toughness_assertions"],
-            "lua51_verifyhit_parity_vectors": 240,
+            "lua51_cli_available": lua51_available,
+            "lua51_verifyhit_parity_vectors": lua51_vectors_verified,
             "jfzr_db_untouched_readonly": True,
             "cross_repo_combat_feel": cross_repo,
         }

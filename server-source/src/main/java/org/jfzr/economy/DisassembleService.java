@@ -57,6 +57,7 @@ public final class DisassembleService {
             WHERE v.character_id=? AND v.equipped=0 AND v.stack_count=1 AND v.tab=? AND v.slot_index=?""")){
             q.setLong(1,owner);q.setInt(2,slot.tab);q.setInt(3,slot.index);try(var r=q.executeQuery()){
                 if(!r.next()||!"true".equalsIgnoreCase(r.getString(7))||!"EQUIPMENT_TAB".equals(r.getString(5))||r.getString(6)==null||r.getString(6).isBlank())throw new IllegalArgumentException("Not an eligible bag equipment");
+                if(org.jfzr.feature.p5.P5FeatureService.isItemLocked(c,owner,r.getLong(1)))throw new IllegalArgumentException("Locked item cannot be disassembled");
                 var v=formulas.quote(r.getString(2),r.getInt(3),r.getString(4),r.getString(5),r.getString(6),rng);
                 var in=new Input(r.getLong(1),v.outputKey(),v.fee(),slot);if(r.next())throw new IllegalArgumentException("Ambiguous occupied slot");return in;
             }

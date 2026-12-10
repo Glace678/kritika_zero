@@ -280,7 +280,34 @@ public final class P5LifecycleBalanceModel {
         * (targetDiff.expectedGearPowerMult() / matchedDiff.expectedGearPowerMult());
   }
 
+  /**
+   * Computes formula-driven effective DPS by coupling {@link P5FormulaParityEngine}
+   * (native PlayerStatus growth + Phase 4/5 armor mitigation + crit expectation) directly
+   * with the P5 lifecycle class/difficulty profile.
+   */
+  public double computeFormulaDrivenDps(
+      P5FormulaParityEngine engine, String classId, int level, String difficultyId) {
+    Objects.requireNonNull(engine, "engine");
+    ClassProfile cls = Objects.requireNonNull(classes.get(classId), "Unknown classId: " + classId);
+    LevelCurvePoint lc = levelPoint(level);
+    DifficultyProfile targetDiff = Objects.requireNonNull(difficulties.get(difficultyId), "Unknown difficulty: " + difficultyId);
+    DifficultyProfile matchedDiff = difficulties.get(lc.matchedDifficulty());
+    double baseAp = engine.getPlayerStatus(classId, "AttackPower", level);
+    double gearScale = targetDiff.expectedGearPowerMult() / matchedDiff.expectedGearPowerMult();
+    double totalAp = baseAp + lc.gearApBaseline() * gearScale;
+    double nativeRed = engine.requiredValuePatternArmor(lc.nativeNpcArmor(), level);
+    double p5Red = org.jfzr.balance.SingleplayerBalanceProfile.DEFAULT_PHASE4.armorReduction(
+        level, lc.nativeNpcArmor(), engine.requiredValue("RequiredArmorList", level), nativeRed);
+    double hitDamage = (1.0 - p5Red) * totalAp;
+    return hitDamage * lc.p5SkillCadencePerSec() * cls.effectiveClassDpsMultiplier();
+  }
+
   public double expectedTtkSeconds(String classId, int level, String difficultyId, EnemyTier tier) {
+    return expectedTtkSeconds(classId, level, difficultyId, tier, 5);
+  }
+
+  public double expectedTtkSeconds(
+      String classId, int level, String difficultyId, EnemyTier tier, int chaosTowerStage) {
     LevelCurvePoint lc = levelPoint(level);
     DifficultyProfile d = Objects.requireNonNull(difficulties.get(difficultyId));
     double dps = playerExpectedDps(classId, level, difficultyId);
@@ -291,7 +318,7 @@ public final class P5LifecycleBalanceModel {
       case ELITE_MOB -> (lc.nativeNpcHpBasis() * lc.nativeNpcChampionRate() * diffHp * lc.p5EliteMobHpScale()) / dps;
       case DUNGEON_BOSS -> (lc.nativeNpcHpBasis() * lc.nativeNpcBossRate() * diffHp * lc.p5DungeonBossHpScale())
           / (dps * toughnessBossMultiplier);
-      case ENDGAME_RAID_TOWER_BOSS -> chaosTowerBossTtkSeconds(classId, 5);
+      case ENDGAME_RAID_TOWER_BOSS -> chaosTowerBossTtkSeconds(classId, chaosTowerStage);
     };
   }
 
@@ -346,7 +373,7 @@ public final class P5LifecycleBalanceModel {
 
   public static Connection openReadOnlyDb(Path dbPath) throws Exception {
     Class.forName("org.sqlite.JDBC");
-    String uri = "jdbc:sqlite:file:" + dbPath.toAbsolutePath().normalize() + "?mode=ro";
+    String uri = "jdbc:sqlite:" + dbPath.toAbsolutePath().normalize().toUri() + "?mode=ro";
     Connection conn = DriverManager.getConnection(uri);
     try (Statement st = conn.createStatement()) {
       st.execute("PRAGMA query_only=ON");

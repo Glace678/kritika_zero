@@ -10,9 +10,18 @@ import org.jfzr.session.Session;
 public final class CombatFeedbackSync {
     private CombatFeedbackSync() { }
     public static List<Packet> frames(ToughnessEngine.Snapshot state) {
+        return framesWithBonuses(state, Map.of());
+    }
+    public static List<Packet> framesWithBonuses(ToughnessEngine.Snapshot state, Map<String, Double> extraNumeric) {
         Map<Long,Double> values=new LinkedHashMap<>();
         values.put(key("MaxToughnessGauge"),state.maximum());
         values.put(key("CurrentToughnessGauge"),state.current());
+        if(extraNumeric!=null){
+            for(var e:extraNumeric.entrySet()){
+                if(e.getKey()!=null && e.getValue()!=null && Double.isFinite(e.getValue()))
+                    values.put(key(e.getKey()),e.getValue());
+            }
+        }
         Map<Long,String> flags=new LinkedHashMap<>();
         flags.put(key("UseThoughnessGauge"),"true");
         flags.put(key("IsOnToughnessGauge"),Boolean.toString(state.armored()));
@@ -29,13 +38,32 @@ public final class CombatFeedbackSync {
         return entries;
     }
     private static long key(String name) { return Integer.toUnsignedLong(ItemHash.of(name)); }
+    private static void emitDirty(GameContext context, Session session, StageCombatState combat, ToughnessEngine engine) {
+        long now = System.nanoTime();
+        Set<Integer> multiManaged = new HashSet<>();
+        for (var hook : combat.toughnessHooks()) {
+            if (hook instanceof org.jfzr.combat.p5.MultiStageToughnessController ctrl) {
+                for (var snap : ctrl.drainDirty(now)) {
+                    multiManaged.add(snap.actorSerial());
+                    for (Packet packet : ctrl.encodeWireFrames(snap)) context.sendPacket(session, packet);
+                }
+            }
+        }
+        for (var value : engine.drain(now)) {
+            if (!multiManaged.contains(value.serial())) {
+                for (Packet packet : frames(value)) context.sendPacket(session, packet);
+            }
+        }
+    }
     public static void flush(GameContext context,Session session) {
-        var engine=session.stageRoom().combat().toughness();
+        var combat=session.stageRoom().combat();
+        var engine=combat.toughness();
         if(!engine.enabled() || session.villageEntry())return;
-        for(var value:engine.drain(System.nanoTime())) for(Packet packet:frames(value))context.sendPacket(session,packet);
+        emitDirty(context, session, combat, engine);
     }
     public static void start(GameContext context,Session session) {
-        var engine=session.stageRoom().combat().toughness();
+        var combat=session.stageRoom().combat();
+        var engine=combat.toughness();
         if(!engine.enabled() || session.villageEntry()) return;
         long epoch=engine.beginSchedule();if(epoch<0)return;
         var loop=session.channel().eventLoop();
@@ -43,9 +71,7 @@ public final class CombatFeedbackSync {
             schedule(loop, () -> engine.sameGeneration(epoch) && session.channel().isActive()
                     && !session.shutdownRequested() && !session.villageEntry()
                     && session.stageRoom().combat().toughness() == engine, () -> {
-                for (var value : engine.drain(System.nanoTime())) {
-                    for (Packet packet : frames(value)) context.sendPacket(session, packet);
-                }
+                emitDirty(context, session, combat, engine);
             }, () -> engine.scheduleStopped(epoch));
         } catch (java.util.concurrent.RejectedExecutionException ex) {
             engine.scheduleStopped(epoch);

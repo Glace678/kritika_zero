@@ -250,6 +250,13 @@ public final class P5ProtocolTest {
             assertEquals(0, fx.drainUnauthPackets().size(), "Spoofed session receives 0 packets");
             assertEquals(2L, P5ProtocolRouter.unauthBlockedCount(), "Spoofed session blocked");
 
+            // C. Missing 3-byte [seq, crc16] trailer MUST be rejected on live P5ProtocolRouter.handle path
+            Packet rawNoTrailer = P5PacketCodec.encodeC2S(new P5Messages.GetWorldBossInfoRequest(), null);
+            long prevGuardRejects = P5ProtocolRouter.guardRejectedCount();
+            assertTrue(P5ProtocolRouter.handle(fx.context(), fx.authSession(), rawNoTrailer), "Raw uplink intercepted");
+            assertEquals(0, fx.drainAuthPackets().size(), "Raw uplink without CRC trailer receives 0 packets");
+            assertEquals(prevGuardRejects + 1L, P5ProtocolRouter.guardRejectedCount(), "Guard rejected missing CRC trailer");
+
             // --- 1. Pet Auto-Consume Food (0xC452 -> 0xE215) ---
             assertTrue(P5ProtocolRouter.handle(
                     fx.context(),
@@ -292,6 +299,10 @@ public final class P5ProtocolTest {
             long expectedWeaponOid = (12L << 32) | 9001L;
             assertEquals(expectedWeaponOid, delta.itemLockStates().get(0).oidItem(), "P5-02 weapon 64-bit OID");
             assertTrue(delta.itemLockStates().get(0).isItemLock(), "P5-02 locked=true");
+            try (java.sql.Connection c = fx.database().openReadOnly()) {
+                assertTrue(org.jfzr.feature.p5.P5FeatureService.isItemLocked(c, 1001L, 501L), "P5-02 locked guard detects weapon 501");
+                assertTrue(!org.jfzr.feature.p5.P5FeatureService.isItemLocked(c, 1001L, 502L), "P5-02 unlocked armor 502 remains editable");
+            }
 
             // --- 3 & 4. RegistAvatarQuickSlot (0x2483 -> 0x9031) & GetAvatarQuickSlotList (0x0F06 -> 0x0FBB) ---
             assertTrue(P5ProtocolRouter.handle(
@@ -369,6 +380,13 @@ public final class P5ProtocolTest {
             assertEquals("Arena rival #1", querySingleString(
                     fx, "SELECT memo FROM p5_social_block_list WHERE character_id = 1001 AND target_name = 'ShadowBlade'"
             ), "P5-08 synced blocklist memo");
+            var loadedBlocks = org.jfzr.feature.p5.P5FeatureService.loadBlockingList(fx.database(), 1001);
+            assertEquals(1, loadedBlocks.size(), "P5-06/0x5D87 blocklist query returns persisted entry");
+            assertEquals("ShadowBlade", loadedBlocks.get(0).characterName(), "P5-06/0x5D87 blocklist entry name");
+            assertEquals("Arena rival #1", loadedBlocks.get(0).memo(), "P5-06/0x5D87 blocklist entry memo");
+            byte[] emptyWire = P5PacketCodec.encodeBlockingListResponse(0L, List.of()).body();
+            byte[] absentWire = NativeStructuredCodec.encode(0x5D87, NativeStructuredCodec.absentState(0x5D87));
+            assertTrue(java.util.Arrays.equals(emptyWire, absentWire), "0x5D87 empty wire matches NativeStructuredCodec absentState");
 
             assertTrue(P5ProtocolRouter.handle(
                     fx.context(),

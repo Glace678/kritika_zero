@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import random
+import shutil
 import struct
 import subprocess
 import sys
@@ -294,8 +295,19 @@ def main() -> int:
     if args.classes_dir is None:
         raise SystemExit("--classes-dir is required unless --dry-run-corpus is set")
 
-    java_home = Path(os.environ.get("JAVA_HOME", "/var/tmp/kritika_work/jdk25/jdk4py/java-runtime"))
-    java_bin = java_home / "bin/java"
+    def resolve_java_bin() -> Path:
+        exe_name = "java.exe" if os.name == "nt" else "java"
+        jhome = os.environ.get("JAVA_HOME")
+        if jhome:
+            cand = Path(jhome) / "bin" / exe_name
+            if cand.is_file():
+                return cand
+        found = shutil.which("java")
+        if found:
+            return Path(found)
+        return Path("/var/tmp/kritika_work/jdk25/jdk4py/java-runtime/bin") / exe_name
+
+    java_bin = resolve_java_bin()
 
     with tempfile.TemporaryDirectory(prefix="p5_defensive_corpus_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -307,14 +319,17 @@ def main() -> int:
         cp_parts = [str(args.classes_dir)]
         if args.classpath_extra:
             cp_parts.append(args.classpath_extra)
-        classpath = ":".join(cp_parts)
+        classpath = os.pathsep.join(cp_parts)
 
-        cmd = [
-            str(java_bin),
-            "-Xmx768m",
-            "-Djava.library.path=/usr/lib/x86_64-linux-gnu/jni",
-            "-Dorg.sqlite.lib.path=/usr/lib/x86_64-linux-gnu/jni",
-            "-Dorg.sqlite.lib.name=libsqlitejdbc.so",
+        cmd = [str(java_bin), "-Xmx768m"]
+        linux_jni = Path("/usr/lib/x86_64-linux-gnu/jni/libsqlitejdbc.so")
+        if sys.platform.startswith("linux") and linux_jni.is_file():
+            cmd.extend([
+                "-Djava.library.path=/usr/lib/x86_64-linux-gnu/jni",
+                "-Dorg.sqlite.lib.path=/usr/lib/x86_64-linux-gnu/jni",
+                "-Dorg.sqlite.lib.name=libsqlitejdbc.so",
+            ])
+        cmd.extend([
             "--enable-native-access=ALL-UNNAMED",
             "-cp",
             classpath,
@@ -323,14 +338,19 @@ def main() -> int:
             str(in_proc_bin),
             "--loopback-corpus",
             str(loop_bin),
-        ]
+        ])
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             sys.stderr.write(proc.stderr)
             sys.stderr.write(proc.stdout)
             raise SystemExit(f"P5RobustnessHarness failed with exit code {proc.returncode}")
 
-        metrics = json.loads(proc.stdout)
+        stdout_text = proc.stdout.strip()
+        json_start = stdout_text.find("{")
+        json_end = stdout_text.rfind("}")
+        if json_start < 0 or json_end <= json_start:
+            raise SystemExit(f"P5RobustnessHarness produced no JSON payload:\n{proc.stdout}\n{proc.stderr}")
+        metrics = json.loads(stdout_text[json_start : json_end + 1])
         metrics["seed"] = args.seed
         metrics["corpus_bytes"] = corpus_bytes
         metrics["injected_categories"] = cat_counts

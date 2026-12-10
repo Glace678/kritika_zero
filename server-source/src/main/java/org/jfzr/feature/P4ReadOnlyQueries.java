@@ -26,7 +26,14 @@ final class P4ReadOnlyQueries {
     static boolean handle(GameContext context, Session session, Packet packet) {
         if (!SHAPES.containsKey(packet.opcode()) || !context.database().solo().enabled()) return false;
         if (WearSync.selected(context, session)) {
-            Packet response = response(packet);
+            Packet response;
+            if (packet.opcode() == 0x2427) {
+                NativeRequestEnvelope.payload(packet, 0, 0);
+                var blocks = org.jfzr.feature.p5.P5FeatureService.loadBlockingList(context.database(), session.characterId());
+                response = org.jfzr.protocol.p5.P5PacketCodec.encodeBlockingListResponse(0L, blocks);
+            } else {
+                response = response(packet);
+            }
             context.sendPacket(session, response);
         }
         return true;

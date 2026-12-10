@@ -75,6 +75,18 @@ public final class P5DecodeGuard {
     }
 
     public static ValidationResult validate(int opcode, byte[] payload) {
+        return validate(opcode, payload, false);
+    }
+
+    /**
+     * Validates a live network C2S uplink, requiring the native 3-byte [seq, crc16] trailer
+     * unless {@code -Djfzr.test.legacyUplinks=true} is explicitly enabled for fixture tests.
+     */
+    public static ValidationResult validateUplink(int opcode, byte[] payload) {
+        return validate(opcode, payload, !Boolean.getBoolean("jfzr.test.legacyUplinks"));
+    }
+
+    private static ValidationResult validate(int opcode, byte[] payload, boolean requireTrailer) {
         if (payload == null) {
             return ValidationResult.fail(RejectCode.NULL_PAYLOAD, "Payload byte array is null");
         }
@@ -92,7 +104,7 @@ public final class P5DecodeGuard {
             );
         }
         try {
-            P5Messages.C2SMessage msg = P5PacketCodec.decodeChecked(normalized, payload);
+            P5Messages.C2SMessage msg = P5PacketCodec.decodeChecked(normalized, payload, requireTrailer);
             return ValidationResult.ok(msg);
         } catch (GuardException ex) {
             return ValidationResult.fail(ex.rejectCode(), ex.getMessage());
@@ -277,13 +289,25 @@ public final class P5DecodeGuard {
     }
 
     /**
-     * Finalizes a C2S packet read. Supports both raw serialized bodies (remaining == 0)
-     * and full client uplink bodies carrying the 3-byte [seq_u8, crc16_hi, crc16_lo] trailer.
+     * Finalizes a C2S packet read. Supports both raw serialized bodies (remaining == 0, when
+     * {@code requireTrailer == false}) and full client uplink bodies carrying the 3-byte
+     * [seq_u8, crc16_hi, crc16_lo] trailer.
      */
     public static void finishUplinkRead(int opcode, byte[] fullPayload, PacketReader reader)
             throws GuardException {
+        finishUplinkRead(opcode, fullPayload, reader, false);
+    }
+
+    public static void finishUplinkRead(int opcode, byte[] fullPayload, PacketReader reader, boolean requireTrailer)
+            throws GuardException {
         int rem = reader.remaining();
         if (rem == 0) {
+            if (requireTrailer) {
+                throw new GuardException(
+                        RejectCode.BAD_ENVELOPE_CHECKSUM,
+                        "Missing mandatory 3-byte [seq, crc16] client uplink trailer"
+                );
+            }
             return;
         }
         if (rem != ENVELOPE_TRAILER_LEN) {

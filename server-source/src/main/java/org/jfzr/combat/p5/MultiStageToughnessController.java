@@ -408,11 +408,26 @@ public final class MultiStageToughnessController implements ToughnessHook {
     return out;
   }
 
+  /** Encodes a single multi-stage snapshot using native Kritika opcodes {@code 8730} and {@code 27309}. */
+  public List<Packet> encodeWireFrames(MultiStageSnapshot snap) {
+    if (snap == null) {
+      return List.of();
+    }
+    if (!snap.berserkActive()) {
+      return CombatFeedbackSync.frames(snap.toEngineSnapshot());
+    }
+    BossStunlockGuard.StunVerdict sv = stunlockGuard.snapshot(snap.actorSerial(), System.nanoTime());
+    double speedMult = sv != null ? sv.actionSpeedMultiplier() : 1.22;
+    return CombatFeedbackSync.framesWithBonuses(
+        snap.toEngineSnapshot(),
+        Map.of("AttackSpeed", speedMult, "MoveSpeed", 1.0 + (speedMult - 1.0) * 0.55));
+  }
+
   /** Encodes dirty snapshots using native Kritika opcodes {@code 8730} and {@code 27309}. */
   public synchronized List<Packet> drainWireFrames(long nowNanos) {
     List<Packet> packets = new ArrayList<>();
     for (MultiStageSnapshot snap : drainDirty(nowNanos)) {
-      packets.addAll(CombatFeedbackSync.frames(snap.toEngineSnapshot()));
+      packets.addAll(encodeWireFrames(snap));
     }
     return List.copyOf(packets);
   }
@@ -427,16 +442,26 @@ public final class MultiStageToughnessController implements ToughnessHook {
       String npcId,
       NpcCombatStatsResolver.Stats stats,
       ToughnessEngine engine) {
-    if (npcSerial <= 0 || stats == null || targets.containsKey(npcSerial)) {
+    if (npcSerial <= 0 || stats == null || engine == null || targets.containsKey(npcSerial)) {
       return;
     }
     long now = System.nanoTime();
-    ToughnessEngine.Snapshot baseSnap = engine != null ? engine.snapshot(npcSerial, now) : null;
-    double maxGauge = baseSnap != null && baseSnap.maximum() > 0.0
-        ? baseSnap.maximum()
-        : Math.max(1.0, stats.maxHp() * 0.30);
-    boolean nativeGauge = baseSnap != null && baseSnap.nativeGauge();
-    registerTarget(npcSerial, npcId, stats.actor().rank(), maxGauge, nativeGauge, Map.of(), null, now);
+    // Gate strictly on ToughnessEngine having actually registered this NPC (honors vanilla mode,
+    // UseThoughnessGauge=false, and exact SDB level unit presence without injecting fake bars).
+    ToughnessEngine.Snapshot baseSnap = engine.snapshot(npcSerial, now);
+    if (baseSnap == null || baseSnap.maximum() <= 0.0) {
+      return;
+    }
+    Map<String, String> nativeFields = engine.targetNativeValues(npcSerial);
+    registerTarget(
+        npcSerial,
+        npcId,
+        stats.actor().rank(),
+        baseSnap.maximum(),
+        baseSnap.nativeGauge(),
+        nativeFields,
+        null,
+        now);
   }
 
   @Override
@@ -467,6 +492,9 @@ public final class MultiStageToughnessController implements ToughnessHook {
       remove(npcSerial);
       return;
     }
+    if (!targets.containsKey(npcSerial)) {
+      return;
+    }
     long castId = contact == null ? ++syntheticSequence : contact.castId();
     int seg = contact == null ? 0 : contact.segment();
     double rate = contact == null ? 1.0 : contact.rate();
@@ -478,7 +506,13 @@ public final class MultiStageToughnessController implements ToughnessHook {
       case HEAVY_BREAKER -> ToughnessEngine.HitType.CRASH;
       default -> contact == null ? ToughnessEngine.HitType.BASIC : ToughnessEngine.HitType.SKILL;
     };
-    applyHit(npcSerial, P5Hit.of(castId, seg, rate, appliedDamage, elem, phys, htype, arch, backAttack), nowNanos);
+    HitOutcome outcome = applyHit(
+        npcSerial, P5Hit.of(castId, seg, rate, appliedDamage, elem, phys, htype, arch, backAttack), nowNanos);
+    if (outcome.stunVerdict() != null
+        && (outcome.stunVerdict().stunlockEscapeTriggered() || outcome.stunVerdict().berserkActive())
+        && outcome.toughnessSnapshot() != null) {
+      dirty.put(npcSerial, outcome.toughnessSnapshot());
+    }
   }
 
   @Override

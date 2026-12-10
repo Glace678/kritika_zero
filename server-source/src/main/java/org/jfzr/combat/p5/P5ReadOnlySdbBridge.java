@@ -46,7 +46,7 @@ public final class P5ReadOnlySdbBridge {
     if (!Files.isRegularFile(normalizedDb)) {
       throw new IllegalArgumentException("SQLite DB not found: " + normalizedDb);
     }
-    this.readOnlyJdbcUri = "jdbc:sqlite:file:" + normalizedDb + "?mode=ro";
+    this.readOnlyJdbcUri = "jdbc:sqlite:" + normalizedDb.toUri() + "?mode=ro";
     try {
       Class.forName("org.sqlite.JDBC");
     } catch (ClassNotFoundException ex) {

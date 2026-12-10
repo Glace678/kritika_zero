@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import hashlib
 import json
 import math
@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import socket
 import sqlite3
 import struct
@@ -74,6 +75,9 @@ def find_java() -> str:
         exe = Path(jdk) / "bin" / ("java.exe" if os.name == "nt" else "java")
         if exe.is_file():
             return str(exe)
+    found = shutil.which("java")
+    if found:
+        return found
     for candidate in ("/var/tmp/kritika_work/jdk25/jdk4py/java-runtime/bin/java", "/usr/bin/java"):
         if Path(candidate).is_file():
             return candidate
@@ -319,7 +323,7 @@ def build_lightweight_bench_db(source_ro_db: Path, target_db: Path) -> float:
         "DailyTodoInfo", "CategoryDropInfo",
     }
 
-    with sqlite3.connect(str(target_db)) as dst:
+    with closing(sqlite3.connect(target_db.resolve().as_uri(), uri=True)) as dst:
         dst.execute("PRAGMA page_size=1024")
         dst.execute("PRAGMA journal_mode=OFF")
         dst.execute("PRAGMA synchronous=OFF")
@@ -454,6 +458,39 @@ def read_proc_rss_kib(pid: int) -> tuple[int, int]:
                     hwm = int(line.split()[1])
         except OSError:
             pass
+        return rss, hwm
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if handle:
+                try:
+                    counters = PROCESS_MEMORY_COUNTERS()
+                    counters.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+                    if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                        rss = int(counters.WorkingSetSize // 1024)
+                        hwm = int(counters.PeakWorkingSetSize // 1024)
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            pass
     return rss, hwm
 
 
@@ -562,12 +599,15 @@ def run_single_benchmark(
 
         cp = os.pathsep.join([str(jar_path), *[str(p) for p in sorted((REPO_ROOT / "app/lib").glob("*.jar"))]])
         env = dict(os.environ)
-        env["JAVA_TOOL_OPTIONS"] = (
-            "-Djava.library.path=/usr/lib/x86_64-linux-gnu/jni "
-            "-Dorg.sqlite.lib.path=/usr/lib/x86_64-linux-gnu/jni "
-            "-Dorg.sqlite.lib.name=libsqlitejdbc.so "
-            "--enable-native-access=ALL-UNNAMED"
-        )
+        tool_opts = ["--enable-native-access=ALL-UNNAMED"]
+        if sys.platform.startswith("linux") and Path("/usr/lib/x86_64-linux-gnu/jni/libsqlitejdbc.so").is_file():
+            tool_opts = [
+                "-Djava.library.path=/usr/lib/x86_64-linux-gnu/jni",
+                "-Dorg.sqlite.lib.path=/usr/lib/x86_64-linux-gnu/jni",
+                "-Dorg.sqlite.lib.name=libsqlitejdbc.so",
+                *tool_opts,
+            ]
+        env["JAVA_TOOL_OPTIONS"] = " ".join(tool_opts)
 
         console_fh = console_log.open("wb")
         t_boot0 = time.perf_counter()
@@ -852,11 +892,14 @@ def run_single_benchmark(
             + agg_lat["equip_recalc"]
         )
 
+        with jar_path.open("rb") as jfh:
+            jar_sha256 = hashlib.file_digest(jfh, "sha256").hexdigest()
+
         return {
             "label": label,
             "concurrency": concurrency,
             "rounds_per_session": rounds,
-            "jar_sha256": hashlib.file_digest(jar_path.open("rb"), "sha256").hexdigest(),
+            "jar_sha256": jar_sha256,
             "temp_db_initial_mib": round(initial_db_mib, 3),
             "temp_db_peak_mib": round(peak_db_mib, 3),
             "server_startup_ms": round(startup_ms, 2),

@@ -141,6 +141,10 @@ public final class InventoryActionDao {
             if (!"AVATAR".equals(var8)
               && var3.equals(var33)
               && (var32 == null || var32.isBlank() || "true".equalsIgnoreCase(var32.trim()) || "1".equals(var32.trim()))) {
+              if (org.jfzr.feature.p5.P5FeatureService.isItemLocked(var6, var1, var31.id())) {
+                tx.rollback();
+                return new InventoryActionDao.Removal("CANNOT_DISCARD", var31, var31.count());
+              }
               if (var5 > var31.count()) {
                 tx.rollback();
                 return new InventoryActionDao.Removal("INVALID_QUANTITY", var31, var31.count());

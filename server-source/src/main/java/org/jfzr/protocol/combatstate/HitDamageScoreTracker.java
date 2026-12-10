@@ -43,6 +43,7 @@ public final class HitDamageScoreTracker {
   private final ToughnessEngine toughness = new ToughnessEngine();
   private final List<ToughnessHook> toughnessHooks = new ArrayList<>();
   private final Map<Integer, NpcCombatStatsResolver.Stats> opponents = new HashMap<>();
+  private final Map<Integer, Integer> bossPhaseMask = new HashMap<>();
 
   private Database combatDb;
   private Path combatResources;
@@ -149,6 +150,7 @@ public final class HitDamageScoreTracker {
     this.boundStage = session.currentStage();
     this.boundDifficulty = session.dungeonDifficulty();
     this.opponents.clear();
+    this.bossPhaseMask.clear();
     this.comboHits = 0;
     this.totalDamageDealt = 0.0;
   }
@@ -240,6 +242,14 @@ public final class HitDamageScoreTracker {
       boolean isBackAttack = fromPlayer && this.geometry.behind(npcSerial, nowNanos);
       boolean isArmored = this.toughness.armored(
           npcSerial, nowNanos, npcStats.actor().stats().getOrDefault("SuperArmor", 0.0) > 0.0);
+      for (ToughnessHook hook : this.toughnessHooks) {
+        if (hook instanceof org.jfzr.combat.p5.MultiStageToughnessController ctrl) {
+          var ms = ctrl.snapshot(npcSerial, nowNanos);
+          if (ms != null) {
+            isArmored = ms.armored();
+          }
+        }
+      }
       DamageFormulaEngine.Attack attack = new DamageFormulaEngine.Attack(
           skillContact == null ? 1.0 : skillContact.rate(),
           isBackAttack,
@@ -276,6 +286,17 @@ public final class HitDamageScoreTracker {
           }
           if (targetKilled) {
             this.toughness.remove(npcSerial);
+            this.bossPhaseMask.remove(npcSerial);
+          } else if ("BOSS".equals(npcStats.actor().rank()) && npcStats.maxHp() > 0L) {
+            double hpRatio = remainingHp / (double) npcStats.maxHp();
+            int prevMask = this.bossPhaseMask.getOrDefault(npcSerial, 0);
+            if ((prevMask & 1) == 0 && hpRatio <= 0.66) {
+              this.bossPhaseMask.put(npcSerial, prevMask | 1);
+              this.triggerBossPhase(npcSerial, nowNanos);
+            } else if ((prevMask & 2) == 0 && hpRatio <= 0.33) {
+              this.bossPhaseMask.put(npcSerial, prevMask | 2);
+              this.triggerBossPhase(npcSerial, nowNanos);
+            }
           }
         } else {
           this.comboHits = 0;
@@ -300,6 +321,7 @@ public final class HitDamageScoreTracker {
   /** 重置进入新扇区时的对手属性表、施法窗口、空间几何与连击计数，并通知韧性扩展钩子。 */
   public void resetForNewSector() {
     this.opponents.clear();
+    this.bossPhaseMask.clear();
     this.casts.clearWindow();
     this.geometry.reset();
     this.comboHits = 0;

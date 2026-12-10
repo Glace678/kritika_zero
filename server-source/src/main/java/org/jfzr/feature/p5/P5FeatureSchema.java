@@ -142,17 +142,25 @@ public final class P5FeatureSchema {
         if (database == null || INITIALIZED_DATABASES.contains(database)) {
             return;
         }
-        synchronized (database) {
+        synchronized (INITIALIZED_DATABASES) {
             if (INITIALIZED_DATABASES.contains(database)) {
                 return;
             }
-            try (Connection conn = database.open()) {
-                try (Statement stmt = conn.createStatement()) {
-                    for (String ddl : DDL_STATEMENTS) {
-                        stmt.execute(ddl);
+            try {
+                database.withWriteTxn(conn -> {
+                    try (Statement stmt = conn.createStatement()) {
+                        for (String ddl : DDL_STATEMENTS) {
+                            stmt.execute(ddl);
+                        }
                     }
+                    seedDefaultWorldBossIfEmpty(conn);
+                    return null;
+                });
+            } catch (IllegalStateException ex) {
+                if (ex.getCause() instanceof SQLException sqlEx) {
+                    throw sqlEx;
                 }
-                seedDefaultWorldBossIfEmpty(conn);
+                throw ex;
             }
             INITIALIZED_DATABASES.add(database);
         }

@@ -174,6 +174,7 @@ public final class P5RobustnessHarness {
             peakHeapBytes = Math.max(peakHeapBytes, usedHeapBytes());
         }
 
+        long routerErrors = P5ProtocolRouter.errorCount();
         long elapsedMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
         long totalFrames = (long) inProcRecords.size() + loopRecords.size();
         double throughput = (totalFrames * 1000.0d) / elapsedMs;
@@ -195,6 +196,7 @@ public final class P5RobustnessHarness {
         json.append("  \"p5_guard_rejected\": ").append(p5GuardRejected).append(",\n");
         json.append("  \"p5_router_auth_dispatched\": ").append(p5RouterAuthDispatched).append(",\n");
         json.append("  \"p5_router_unauth_dispatched\": ").append(p5RouterUnauthDispatched).append(",\n");
+        json.append("  \"p5_router_internal_errors\": ").append(routerErrors).append(",\n");
         json.append("  \"uncaught_exceptions\": ").append(uncaughtExceptions).append(",\n");
         json.append("  \"out_of_memory_errors\": ").append(outOfMemoryErrors).append(",\n");
         json.append("  \"connection_hangs\": ").append(connectionHangs).append(",\n");
@@ -207,7 +209,7 @@ public final class P5RobustnessHarness {
         json.append("}");
         System.out.println(json);
 
-        if (uncaughtExceptions > 0 || outOfMemoryErrors > 0 || connectionHangs > 0) {
+        if (uncaughtExceptions > 0 || outOfMemoryErrors > 0 || connectionHangs > 0 || routerErrors > 0) {
             System.exit(2);
         }
     }
@@ -268,21 +270,23 @@ public final class P5RobustnessHarness {
                         }
                         byte[] buf = accum.toByteArray();
                         int offset = 0;
-                        while (offset < buf.length) {
-                            byte[] slice = Arrays.copyOfRange(buf, offset, buf.length);
-                            FrameCodec.Verdict verdict = streamCodec.validate(slice, slice.length);
-                            if (!verdict.ok()) {
-                                if (verdict.fatal()) {
-                                    break;
-                                }
+                        while (offset + 4 <= buf.length) {
+                            int recLen = ByteBuffer.wrap(buf, offset, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+                            offset += 4;
+                            if (recLen < 0 || offset + recLen > buf.length) {
                                 break;
                             }
-                            FrameCodec.Decoded dec = streamCodec.tryDecode(slice, slice.length);
+                            byte[] frame = Arrays.copyOfRange(buf, offset, offset + recLen);
+                            offset += recLen;
+                            FrameCodec.Verdict verdict = streamCodec.validate(frame, frame.length);
+                            if (!verdict.ok()) {
+                                continue;
+                            }
+                            FrameCodec.Decoded dec = streamCodec.tryDecode(frame, frame.length);
                             if (dec == null || dec.frame() == null || dec.consumed() <= 0) {
-                                break;
+                                continue;
                             }
                             P5ProtocolRouter.handle(fx.context(), fx.authSession(), dec.frame());
-                            offset += dec.consumed();
                         }
                         out.write(0x01);
                         out.flush();
@@ -305,8 +309,12 @@ public final class P5RobustnessHarness {
                     sock.setSoTimeout(2000);
                     sock.setTcpNoDelay(true);
                     OutputStream out = sock.getOutputStream();
+                    byte[] lenHdr = new byte[4];
                     for (int idx = start; idx < end; idx++) {
-                        out.write(records.get(idx).frameBytes());
+                        byte[] rawFrame = records.get(idx).frameBytes();
+                        ByteBuffer.wrap(lenHdr).order(ByteOrder.LITTLE_ENDIAN).putInt(rawFrame.length);
+                        out.write(lenHdr);
+                        out.write(rawFrame);
                     }
                     sock.shutdownOutput();
                     int ack = sock.getInputStream().read();

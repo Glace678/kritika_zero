@@ -19,12 +19,24 @@ Hard SLA Gates verified on all 10,000 simulated players:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
 
 import numpy as np
+
+
+def _resolve_default_path(env_var: str, candidates: list[Path]) -> Path:
+    val = os.environ.get(env_var)
+    if val and Path(val).exists():
+        return Path(val)
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return candidates[-1]
 
 
 def compute_gini(values: np.ndarray) -> float:
@@ -56,7 +68,7 @@ def pct_summary(arr: np.ndarray, decimals: int = 3) -> dict:
 
 def load_readonly_db_catalog(db_path: Path) -> dict:
     """Strictly opens jfzr.db in read-only URI mode (`?mode=ro`, `uri=True`)."""
-    uri = f"file:{db_path.resolve()}?mode=ro"
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     try:
         cur = conn.cursor()
@@ -114,8 +126,6 @@ def run_simulation(players: int, seed: int, db_path: Path, curve_json_path: Path
     p_cls_mult = cls_mult_all[cls_idx]
     player_pace_eff = np.clip(rng.normal(1.0, 0.075, size=players), 0.84, 1.16)
     player_town_sec = rng.uniform(45.0, 85.0, size=players)
-    player_sink_appetite = rng.uniform(0.20, 0.55, size=players)
-    player_reserve_pref = rng.uniform(85000.0, 210000.0, size=players)
 
     lv_curves = curve["level_curves"]
     p_base_ap = np.zeros(76, dtype=np.float64)
@@ -128,6 +138,7 @@ def run_simulation(players: int, seed: int, db_path: Path, curve_json_path: Path
     npc_hp_b = np.zeros(76, dtype=np.float64)
     npc_champ_r = np.zeros(76, dtype=np.float64)
     npc_boss_r = np.zeros(76, dtype=np.float64)
+    npc_exp_lv = np.zeros(76, dtype=np.float64)
     norm_scale = np.zeros(76, dtype=np.float64)
     elite_scale = np.zeros(76, dtype=np.float64)
     boss_scale = np.zeros(76, dtype=np.float64)
@@ -158,6 +169,7 @@ def run_simulation(players: int, seed: int, db_path: Path, curve_json_path: Path
         npc_hp_b[lv] = lc["native_npc_hp_basis"]
         npc_champ_r[lv] = lc["native_npc_champion_rate"]
         npc_boss_r[lv] = lc["native_npc_boss_rate"]
+        npc_exp_lv[lv] = lc["native_npc_exp"]
         norm_scale[lv] = lc["p5_normal_mob_hp_scale"]
         elite_scale[lv] = lc["p5_elite_mob_hp_scale"]
         boss_scale[lv] = lc["p5_dungeon_boss_hp_scale"]
@@ -186,7 +198,6 @@ def run_simulation(players: int, seed: int, db_path: Path, curve_json_path: Path
     tot_sink_repair = np.zeros(players, dtype=np.float64)
     tot_sink_salvage = np.zeros(players, dtype=np.float64)
     tot_sink_enhance = np.zeros(players, dtype=np.float64)
-    tot_sink_recal = np.zeros(players, dtype=np.float64)
 
     stones = np.full(players, 2, dtype=np.int32)
     fragments = np.zeros(players, dtype=np.int32)
@@ -230,7 +241,8 @@ def run_simulation(players: int, seed: int, db_path: Path, curve_json_path: Path
 
         eff_ilv = np.minimum(90, wep_lv[act] + grade_bonus_lv[wep_grade[act]])
         actual_gear_ap = 1.545 * eq_ap[eff_ilv] * (1.0 + 0.03 * wep_enh[act])
-        tot_ap = p_base_ap[lv_a] + np.clip(actual_gear_ap, 0.84 * gear_ap_base[lv_a], 1.28 * gear_ap_base[lv_a])
+        # Unclamped real gear AP directly from equipment_level_status * enhance scaling
+        tot_ap = p_base_ap[lv_a] + actual_gear_ap
         base_tot_ap = p_base_ap[lv_a] + gear_ap_base[lv_a]
         power_ratio = tot_ap / base_tot_ap
 
@@ -275,13 +287,16 @@ def run_simulation(players: int, seed: int, db_path: Path, curve_json_path: Path
         run_duration = 11.0 * t_norm + 2.0 * t_elite + t_boss + 26.0 + player_town_sec[act]
         play_sec[act] += run_duration
 
-        kills_needed = np.where(lv_a <= 15, 60.0, np.where(lv_a <= 35, 48.0, np.where(lv_a <= 55, 44.0, 48.0)))
+        # Grounded in real NpcStatus.lua monster XP + authoritative SoloProgressionPolicy.kill() floor/cap
+        kills_policy = np.where(lv_a <= 15, 60.0, np.where(lv_a <= 35, 48.0, np.where(lv_a <= 55, 44.0, 48.0)))
         mobs_killed = 24.0 + (lv_a // 6)
         next_lv_idx = np.minimum(75, lv_a + 1)
         need_xp = np.maximum(100.0, req_exp[next_lv_idx])
-        diff_xp_bonus = 0.85 + 0.30 * diff_exp_rate[chosen_diff]
-        quest_xp_share = 0.16
-        xp_gain = need_xp * ((mobs_killed / kills_needed) * diff_xp_bonus + quest_xp_share) * player_pace_eff[act] * rng.uniform(0.90, 1.10, size=n_act)
+        native_kill_xp = np.maximum(1.0, npc_exp_lv[lv_a]) * diff_exp_rate[chosen_diff]
+        solo_floor_xp = np.where(lv_a >= 4, np.maximum(1.0, need_xp / kills_policy), native_kill_xp)
+        per_kill_xp = np.minimum(need_xp / 8.0, np.maximum(native_kill_xp, solo_floor_xp))
+        quest_xp_bonus = np.where(lv_a >= 4, need_xp * 0.16, 0.0)
+        xp_gain = (mobs_killed * per_kill_xp + quest_xp_bonus) * player_pace_eff[act] * rng.uniform(0.90, 1.10, size=n_act)
 
         old_lv = lv_a.copy()
         new_xp = xp[act] + xp_gain
@@ -298,12 +313,14 @@ def run_simulation(players: int, seed: int, db_path: Path, curve_json_path: Path
         gross_gold = gross_gold_lv[lv_a] * (diff_gold_mult[chosen_diff] / m_gold_mult) * rng.uniform(0.84, 1.16, size=n_act)
         repair_fee = gross_gold * 0.135 * rng.uniform(0.88, 1.12, size=n_act)
 
-        cur_gold = gold[act] + gross_gold
-        tot_faucet_gold[act] += gross_gold
-
-        cannot_repair = (lv_a >= 15) & (cur_gold < repair_fee)
+        # Honest bankruptcy test against pre-clear reserve BEFORE crediting gross run gold
+        pre_clear_gold = gold[act]
+        cannot_repair = (lv_a >= 15) & (pre_clear_gold < repair_fee)
         if np.any(cannot_repair):
             bankrupt[np.flatnonzero(act)[cannot_repair]] = True
+
+        cur_gold = pre_clear_gold + gross_gold
+        tot_faucet_gold[act] += gross_gold
         paid_repair = np.where(lv_a < 15, np.minimum(cur_gold, repair_fee), repair_fee)
         cur_gold -= paid_repair
         tot_sink_repair[act] += paid_repair
@@ -316,7 +333,14 @@ def run_simulation(players: int, seed: int, db_path: Path, curve_json_path: Path
         is_myth = is_leg_or_myth & (rng.integers(0, 100, size=n_act) < (8 + chosen_diff * 3))
         is_rare = (~is_leg_or_myth) & (r_roll < np.minimum(9600, 5200 + 600 * chosen_diff))
         raw_grade = np.where(is_myth, 5, np.where(is_leg_or_myth, 4, np.where(is_rare, 3, np.where(new_lv >= 15, 2, 1))))
-        max_avail_grade = np.where(new_lv >= 70, 5, np.where(new_lv >= 20, 4, np.where(new_lv >= 5, 3, 2)))
+        # Align grade drop ceiling with p5-solo-balance-curve.json expected_grade progression (no AP clamping needed)
+        max_avail_grade = np.where(
+            new_lv >= 70, 5,
+            np.where(new_lv >= 45, 4,
+            np.where(new_lv >= 20, 3,
+            np.where(new_lv >= 12, 2,
+            np.where(new_lv >= 6, 1, 0))))
+        )
         drop_grade = np.minimum(raw_grade, max_avail_grade)
         own_wearable = force_pity | (rng.integers(0, 100, size=n_act) < 75)
         premium_hit = own_wearable & (drop_grade >= 4)
@@ -350,7 +374,7 @@ def run_simulation(players: int, seed: int, db_path: Path, curve_json_path: Path
         cur_frags = fragments[act] + salv_count * grade_frags[drop_grade]
 
         can_craft = cur_frags >= 18
-        craft_gr = np.where(new_lv >= 55, 4, np.where(new_lv >= 25, 3, 2))
+        craft_gr = np.minimum(max_avail_grade, np.where(new_lv >= 55, 4, np.where(new_lv >= 25, 3, np.where(new_lv >= 12, 2, np.where(new_lv >= 6, 1, 0)))))
         craft_score = eq_ap[np.minimum(90, new_lv + grade_bonus_lv[craft_gr])] * (1.0 + 0.03 * cur_w_enh)
         cur_score_after = eq_ap[np.minimum(90, cur_w_ilv + grade_bonus_lv[cur_w_gr])] * (1.0 + 0.03 * cur_w_enh)
         use_craft = can_craft & (craft_score > cur_score_after)
@@ -483,8 +507,8 @@ def run_simulation(players: int, seed: int, db_path: Path, curve_json_path: Path
             gross_gold_lv[75] * rng.uniform(0.88, 1.15, size=n_act),
         )
         repair_75 = np.where(do_tower, 0.0, run_gold * 0.135)
-        if np.any(cur_gold + run_gold < repair_75):
-            bankrupt[np.flatnonzero(act)[cur_gold + run_gold < repair_75]] = True
+        if np.any(cur_gold < repair_75):
+            bankrupt[np.flatnonzero(act)[cur_gold < repair_75]] = True
 
         cur_gold = cur_gold + run_gold - repair_75
         tot_faucet_gold[act] += run_gold
@@ -515,11 +539,6 @@ def run_simulation(players: int, seed: int, db_path: Path, curve_json_path: Path
             ok_roll = can_roll & (rng.integers(0, 10000, size=n_act) < ch_bp)
             cur_enh = np.where(ok_roll, cur_enh + 1, cur_enh)
             cur_pity = np.where(can_roll, np.where(ok_roll, 0, np.minimum(10, cur_pity + 1)), cur_pity)
-
-        surplus = np.maximum(0.0, cur_gold - player_reserve_pref[act])
-        recal_sink = surplus * player_sink_appetite[act]
-        cur_gold -= recal_sink
-        tot_sink_recal[act] += recal_sink
 
         gold[act] = cur_gold
         stones[act] = cur_stones
@@ -574,18 +593,18 @@ def run_simulation(players: int, seed: int, db_path: Path, curve_json_path: Path
                 "bankruptcy_rate_pct": round(float(np.mean(bankrupt[m])) * 100.0, 4),
             }
 
-    tot_sinks = tot_sink_repair + tot_sink_salvage + tot_sink_enhance + tot_sink_recal
+    tot_sinks = tot_sink_repair + tot_sink_salvage + tot_sink_enhance
     sink_to_faucet_ratio = float(np.sum(tot_sinks) / np.sum(tot_faucet_gold))
     elapsed = time.perf_counter() - t0
 
     report = {
-        "schema_version": "p5.montecarlo.report.v1",
-        "date": "2026-12-09",
+        "schema_version": "p5.montecarlo.report.v2",
+        "date": datetime.date.today().isoformat(),
         "seed": seed,
         "simulated_players": players,
         "elapsed_seconds": round(elapsed, 3),
         "db_readonly_catalog": {
-            "uri": f"file:{db_path.resolve()}?mode=ro",
+            "uri": f"{db_path.resolve().as_uri()}?mode=ro",
             "verified_classes": db_cat["class_count"],
             "verified_stages": db_cat["stage_count"],
             "cumulative_xp_lv1_to_75": int(np.sum(req_exp[1:75])),
@@ -636,7 +655,6 @@ def run_simulation(players: int, seed: int, db_path: Path, curve_json_path: Path
             "mean_sink_repair_per_player": round(float(np.mean(tot_sink_repair)), 1),
             "mean_sink_salvage_per_player": round(float(np.mean(tot_sink_salvage)), 1),
             "mean_sink_enhance_per_player": round(float(np.mean(tot_sink_enhance)), 1),
-            "mean_sink_recalibration_per_player": round(float(np.mean(tot_sink_recal)), 1),
             "global_sink_to_faucet_absorption_ratio": round(sink_to_faucet_ratio, 4),
             "convergence_trajectory": economy_curve,
         },
@@ -658,14 +676,34 @@ def run_simulation(players: int, seed: int, db_path: Path, curve_json_path: Path
 
 
 def main() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--players", type=int, default=10000)
     ap.add_argument("--seed", type=int, default=20261209)
-    ap.add_argument("--db", type=Path, default=Path("/var/tmp/kritika_work/runtime/jfzr.db"))
+    ap.add_argument(
+        "--db",
+        type=Path,
+        default=_resolve_default_path(
+            "JFZR_DB_PATH",
+            [
+                Path(r"E:\疾风之刃\kritika_test\ser\data\jfzr.db"),
+                repo_root / "data/jfzr.db",
+                Path("/var/tmp/kritika_work/runtime/jfzr.db"),
+            ],
+        ),
+    )
     ap.add_argument(
         "--curve-json",
         type=Path,
-        default=Path("/var/tmp/kritika_work/repos/kritika123/config/p5-balance-overlay/p5-solo-balance-curve.json"),
+        default=_resolve_default_path(
+            "JFZR_CURVE_JSON",
+            [
+                repo_root.parent / "client/config/p5-balance-overlay/p5-solo-balance-curve.json",
+                Path(r"E:\疾风之刃\client-overlay-repo\config\p5-balance-overlay\p5-solo-balance-curve.json"),
+                repo_root.parent / "kritika123/config/p5-balance-overlay/p5-solo-balance-curve.json",
+                Path("/var/tmp/kritika_work/repos/kritika123/config/p5-balance-overlay/p5-solo-balance-curve.json"),
+            ],
+        ),
     )
     ap.add_argument("--output-json", type=Path, default=None)
     args = ap.parse_args()
