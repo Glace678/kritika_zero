@@ -61,9 +61,9 @@ public final class GameplayMigration {
             }
           }
 
-          alter(var4, "ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT");
-          alter(var4, "ALTER TABLE character_quest ADD COLUMN quest_type TEXT");
-          alter(var4, "ALTER TABLE character_quest_history ADD COLUMN quest_type TEXT");
+          ensureTextColumn(var4, "character_progress", "tutorial_end_at");
+          ensureTextColumn(var4, "character_quest", "quest_type");
+          ensureTextColumn(var4, "character_quest_history", "quest_type");
 
           boolean needQuestCat = true;
           try (Statement var32 = var4.createStatement()) {
@@ -172,10 +172,11 @@ public final class GameplayMigration {
     log.info("[Migrate] \u5df2\u767b\u8bb0 Sector01\uff08\u8fd4\u56de\u8d77\u59cb\u6247\u533a\uff09\u6bb5\u7ed1\u5b9a {} \u884c", var2);
   }
 
-  private static void alter(Connection var0, String var1) {
-    try (Statement var2 = var0.createStatement()) {
-      var2.execute(var1);
-    } catch (Exception var7) {
+  // Both identifiers are internal literals, never configuration or network data.
+  private static void ensureTextColumn(Connection c, String table, String column) throws java.sql.SQLException {
+    try (Statement s = c.createStatement(); var columns = s.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (columns.next()) if (column.equalsIgnoreCase(columns.getString("name"))) return;
     }
+    try (Statement s = c.createStatement()) { s.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " TEXT"); }
   }
 }

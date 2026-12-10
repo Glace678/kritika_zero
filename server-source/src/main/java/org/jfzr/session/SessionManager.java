@@ -13,7 +13,36 @@ public final class SessionManager {
   private final Map<String, Session> sessions = new ConcurrentHashMap<>();
   private final AtomicLong sequence = new AtomicLong();
 
+  private final int maxSceneSerial;
+  private int nextSceneSerial = 1;
+
   public SessionManager() {
+    this(499_999);
+  }
+
+  SessionManager(int maxSceneSerial) {
+    if (maxSceneSerial < 1 || maxSceneSerial >= 500_000) throw new IllegalArgumentException("invalid scene serial limit");
+    this.maxSceneSerial = maxSceneSerial;
+  }
+
+  /** A serial belongs to this server and stays stable throughout its active character selection. */
+  public synchronized int sceneSerial(Session owner) {
+    int assigned = owner.playerSerial();
+    if (assigned != 0) return assigned;
+    var live = new java.util.HashSet<Integer>();
+    for (Session session : sessions.values()) {
+      int serial = session.playerSerial();
+      if (serial > 0) live.add(serial);
+    }
+    for (int tries = 0; tries < maxSceneSerial; tries++) {
+      int candidate = nextSceneSerial;
+      nextSceneSerial = candidate == maxSceneSerial ? 1 : candidate + 1;
+      if (!live.contains(candidate)) {
+        owner.playerSerial(candidate);
+        return candidate;
+      }
+    }
+    throw new IllegalStateException("Player scene serial namespace in use");
   }
 
   public String nextId() {

@@ -86,20 +86,10 @@ public final class PlayerManagement {
     return 2 + (var0 == null ? 0 : (var0.length() + 1) * 2);
   }
 
-  public static int parseClassType(byte[] var0, String var1) {
-    if (var0 != null && var1 != null) {
-      int var2 = nameSpan(var1) + 4;
-      if (var2 + 4 <= var0.length) {
-        int var3 = u32At(var0, var2);
-        if (var3 >= 1 && var3 <= 32) {
-          return var3;
-        }
-      }
-
-      return probeClassType(var0, var1);
-    } else {
-      return 0;
-    }
+  public static int parseClassType(byte[] body, String name) {
+    if (body == null || name == null) return 0;
+    int value = u32At(body, nameSpan(name) + 4);
+    return value >= 1 && value <= MAX_CLASS_TYPE ? value : 0;
   }
 
   public static int parsePlayerGender(byte[] var0, String var1) {
@@ -120,99 +110,31 @@ public final class PlayerManagement {
     }
   }
 
-  public static int[] parseAppearance(byte[] var0, String var1) {
-    try {
-      int var2 = nameSpan(var1) + 4 + 4 + 4 + 4;
-      int var3 = u32At(var0, var2);
-      var2 += 4;
-      if (var3 >= 0 && var3 <= 16 && var2 < var0.length) {
-        int[] var4 = new int[APPEARANCE_SLOTS.length];
-
-        for (int var5 = 0; var5 < var3; var5++) {
-          int var6 = u32At(var0, var2);
-          var2 += 4;
-          int var7 = var0[var2] & 255 | (var0[var2 + 1] & 255) << 8;
-          String var8 = new String(var0, var2 + 2, Math.max(0, var7 - 1) * 2, StandardCharsets.UTF_16LE);
-          var2 += 2 + var7 * 2 + 3;
-
-          for (int var9 = 0; var9 < APPEARANCE_SLOTS.length; var9++) {
-            if (APPEARANCE_SLOTS[var9].equalsIgnoreCase(var8.trim())) {
-              var4[var9] = var6;
-              break;
-            }
-          }
-        }
-
-        return var4;
-      } else {
-        return null;
-      }
-    } catch (Throwable var10) {
-      return null;
-    }
+  public static int[] parseAppearance(byte[] body, String name) {
+    return appearanceIndices(parseCustomizing(body, name), false);
   }
 
-  public static int[] parseAppearanceColors(byte[] var0, String var1) {
-    try {
-      int var2 = nameSpan(var1) + 4 + 4 + 4 + 4;
-      int var3 = u32At(var0, var2);
-      var2 += 4;
-      if (var3 >= 0 && var3 <= 16 && var2 < var0.length) {
-        int[] var4 = new int[APPEARANCE_SLOTS.length];
-
-        for (int var5 = 0; var5 < var3; var5++) {
-          var2 += 4;
-          int var6 = var0[var2] & 255 | (var0[var2 + 1] & 255) << 8;
-          String var7 = new String(var0, var2 + 2, Math.max(0, var6 - 1) * 2, StandardCharsets.UTF_16LE);
-          var2 += 2 + var6 * 2;
-          int var8 = var0[var2 + 1] & 255;
-          int var9 = var0[var2 + 2] & 255;
-          var2 += 3;
-
-          for (int var10 = 0; var10 < APPEARANCE_SLOTS.length; var10++) {
-            if (APPEARANCE_SLOTS[var10].equalsIgnoreCase(var7.trim())) {
-              var4[var10] = var8 | var9 << 8;
-              break;
-            }
-          }
-        }
-
-        return var4;
-      } else {
-        return null;
-      }
-    } catch (Throwable var11) {
-      return null;
-    }
+  public static int[] parseAppearanceColors(byte[] body, String name) {
+    return appearanceIndices(parseCustomizing(body, name), true);
   }
 
-  public static int probeClassType(byte[] var0, String var1) {
-    if (var0 != null && var1 != null) {
-      int var2 = nameSpan(var1);
-      if (var2 >= var0.length) {
-        return 0;
-      } else {
-        int var3 = Math.min(16, var0.length - var2);
-
-        for (int var4 = 0; var4 + 4 <= var3; var4++) {
-          int var5 = u32At(var0, var2 + var4);
-          if (var5 >= 1 && var5 <= 32) {
-            return var5;
-          }
-        }
-
-        for (int var6 = 0; var6 < var3; var6++) {
-          int var7 = var0[var2 + var6] & 255;
-          if (var7 >= 1 && var7 <= 32) {
-            return var7;
-          }
-        }
-
-        return 0;
-      }
-    } else {
-      return 0;
+  private static int[] appearanceIndices(Customizing customizing, boolean colors) {
+    if (customizing == null) return null;
+    int[] values = new int[APPEARANCE_SLOTS.length];
+    for (var part : customizing.parts()) {
+      int slot = List.of(APPEARANCE_SLOTS).indexOf(part.get("PartType"));
+      if (slot < 0) return null;
+      int mesh = ((Number)part.get("SelectedMeshInfoIndex")).intValue() & 255;
+      int first = ((Number)part.get("SelectedPart1ColorIndex")).intValue() & 255;
+      int second = ((Number)part.get("SelectedPart2ColorIndex")).intValue() & 255;
+      values[slot] = colors ? first | (second << 8) : mesh;
     }
+    return values;
+  }
+
+  /** Historical public entry point. The class is a declared field, not a byte search. */
+  public static int probeClassType(byte[] body, String name) {
+    return parseClassType(body, name);
   }
 
   public static int u32At(byte[] var0, int var1) {

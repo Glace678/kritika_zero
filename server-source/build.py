@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
@@ -64,8 +65,6 @@ def lib_classpath():
 
 
 def pack_jar_python(out_dir: Path, target: Path, main_class: str):
-    if target.exists():
-        target.unlink()
     manifest = f'Manifest-Version: 1.0\r\nMain-Class: {main_class}\r\n\r\n'.encode('utf-8')
     with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr('META-INF/MANIFEST.MF', manifest)
@@ -75,6 +74,24 @@ def pack_jar_python(out_dir: Path, target: Path, main_class: str):
                 if rel.upper() == 'META-INF/MANIFEST.MF':
                     continue
                 zf.write(p, rel)
+
+
+def publish_jar(classes: Path, resources: Path, target: Path, jar_bin):
+    """Package this compile and the current resource tree; leave the previous JAR intact on failure."""
+    with tempfile.TemporaryDirectory(prefix='.jar-stage-', dir=target.parent) as work:
+        stage = Path(work) / 'entries'
+        shutil.copytree(resources, stage)
+        for cls in classes.rglob('*.class'):
+            dest = stage / cls.relative_to(classes)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(cls, dest)
+        candidate = Path(work) / 'candidate.jar'
+        if jar_bin:
+            subprocess.run([jar_bin, '--create', '--file', str(candidate), '--main-class', 'org.jfzr.ServerEntry',
+                            '-C', str(stage), '.'], check=True)
+        else:
+            pack_jar_python(stage, candidate, 'org.jfzr.ServerEntry')
+        os.replace(candidate, target)
 
 
 def main():
@@ -125,14 +142,10 @@ def main():
         return result.returncode
 
     resources = ROOT / 'src/main/resources'
-    shutil.copytree(resources, out, dirs_exist_ok=True)
     target = build_dir / 'server.jar'
-    jar_bin = find_jar(javac)
-    if jar_bin:
-        subprocess.run([jar_bin, '--create', '--file', str(target), '--main-class', 'org.jfzr.Bootstrap',
-                        '-C', str(out), '.'], check=True)
-    else:
-        pack_jar_python(out, target, 'org.jfzr.Bootstrap')
+    publish_jar(out, resources, target, find_jar(javac))
+    # Keep the loose classpath for local tooling. It is not the source of packaged resources.
+    shutil.copytree(resources, out, dirs_exist_ok=True)
 
     print(f'BUILD OK: {len(files)} sources, {len(list(out.rglob("*.class")))} classes')
     print(str(target))

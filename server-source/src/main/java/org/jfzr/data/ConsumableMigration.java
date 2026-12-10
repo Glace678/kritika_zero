@@ -22,6 +22,23 @@ public final class ConsumableMigration {
   private ConsumableMigration() {
   }
 
+  static boolean adjacentEvidence(Path logs, String filename, String first, String next) throws Exception {
+    if (filename == null || filename.isBlank() || first == null || next == null) return false;
+    Path name;
+    try { name = Path.of(filename); }
+    catch (java.nio.file.InvalidPathException ignored) { return false; }
+    if (name.isAbsolute() || name.getNameCount() != 1 || filename.contains("/") || filename.contains("\\")) return false;
+    Path root = logs.toRealPath();
+    Path file = root.resolve(name).normalize();
+    if (!root.equals(file.getParent()) || !Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return false;
+    try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(
+        Files.newInputStream(file, java.nio.file.LinkOption.NOFOLLOW_LINKS), StandardCharsets.UTF_8))) {
+      String line;
+      while ((line = reader.readLine()) != null) if (first.equals(line)) return next.equals(reader.readLine());
+      return false;
+    }
+  }
+
   public static void apply(Database var0, String var1) {
     Path var2 = (var1 != null && !var1.isBlank() ? Path.of(var1) : var0.file().getParent().resolve("../../Resource"))
       .toAbsolutePath()
@@ -121,13 +138,11 @@ public final class ConsumableMigration {
             );
           ) {
             while (var69.next()) {
-              Path var70 = var0.file().getParent().resolve("../logs").normalize().resolve(var69.getString("log_file"));
+              Path var70 = var0.file().getParent().resolve("../logs").normalize();
               String var71 = var69.getString("evidence_line");
               String var73 = var69.getString("completion_line");
-              if (Files.isRegularFile(var70)) {
-                List var74 = Files.readAllLines(var70);
-                int var75 = var74.indexOf(var71);
-                if (var75 >= 0 && var75 + 1 < var74.size() && var73.equals(var74.get(var75 + 1))) {
+              if (Files.isDirectory(var70)) {
+                if (adjacentEvidence(var70, var69.getString("log_file"), var71, var73)) {
                   long var76;
                   try (PreparedStatement var77 = var3.prepareStatement(
                       "SELECT ch.id FROM game_character ch JOIN account a ON a.id=ch.account_id WHERE a.login=? AND ch.name=? AND NOT EXISTS(SELECT 1 FROM character_inventory WHERE id=?)"

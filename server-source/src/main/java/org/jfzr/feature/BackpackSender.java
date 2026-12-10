@@ -60,6 +60,10 @@ public final class BackpackSender {
     return definition(var0, Math.max(0, var1), FeatureConfig.DELTA_UPDATE, FeatureConfig.MOVE_REASON);
   }
 
+  public static byte[] buildCommittedDefinition(Connection connection, FeatureDb.InvRow row) {
+    return definition(row, row.count(), FeatureConfig.DELTA_UPDATE, FeatureConfig.MOVE_REASON, connection);
+  }
+
   public static byte[] buildAcquired(FeatureDb.InventoryChange var0) {
     return definition(var0.item(), var0.item().count(), var0.added(), 1);
   }

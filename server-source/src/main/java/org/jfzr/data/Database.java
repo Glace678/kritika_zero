@@ -289,30 +289,7 @@ public final class Database implements AutoCloseable {
     if(found.containsAll(needed))try(Statement q=c.createStatement()){q.execute(sql);}
   }
 
-  static List<String> splitStatements(String var0) {
-    ArrayList var1 = new ArrayList();
-    StringBuilder var2 = new StringBuilder();
-
-    for (String var6 : var0.split("\\R")) {
-      String var7 = var6;
-      int var8 = var6.indexOf("--");
-      if (var8 >= 0) {
-        var7 = var6.substring(0, var8);
-      }
-
-      if (!var7.isBlank()) {
-        var2.append(var7).append('\n');
-        if (var7.indexOf(59) >= 0) {
-          var1.add(var2.toString().trim());
-          var2.setLength(0);
-        }
-      }
-    }
-
-    if (!var2.toString().isBlank()) {
-      var1.add(var2.toString().trim());
-    }
-
-    return var1;
+  static List<String> splitStatements(String sql) {
+    return SqlScript.statements(sql);
   }
 }

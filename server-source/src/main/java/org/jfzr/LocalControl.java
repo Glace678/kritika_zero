@@ -11,6 +11,7 @@ import java.util.HexFormat;
 final class LocalControl implements AutoCloseable {
   private final ServerSocket server;
   private final Path state;
+  private final java.nio.channels.FileChannel ownership;
   private final String token;
   private final Runnable stop;
   private volatile boolean closed;
@@ -21,16 +22,27 @@ final class LocalControl implements AutoCloseable {
     new SecureRandom().nextBytes(random);
     token = HexFormat.of().formatHex(random);
     state = Path.of(filename).toAbsolutePath();
-    server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+    Files.createDirectories(state.getParent());
+    ownership = java.nio.channels.FileChannel.open(state.resolveSibling(state.getFileName()+".lock"),
+        StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+    ServerSocket opened = null;
     try {
-      Files.createDirectories(state.getParent());
-      Path temporary = state.resolveSibling(state.getFileName() + ".tmp");
-      String json = "{\"pid\":" + ProcessHandle.current().pid() + ",\"port\":" + server.getLocalPort() + ",\"token\":\"" + token + "\"}";
-      Files.writeString(temporary, json, StandardCharsets.UTF_8);
-      Files.move(temporary, state, StandardCopyOption.REPLACE_EXISTING);
-    } catch (IOException e) {
-      server.close();
-      throw e;
+      try {
+        if (ownership.tryLock() == null) throw new IOException("Another local server owns the control file");
+      } catch (java.nio.channels.OverlappingFileLockException busy) {
+        throw new IOException("Another local server owns the control file", busy);
+      }
+      opened = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+      server = opened;
+      Path temporary = Files.createTempFile(state.getParent(), ".control-", ".tmp");
+      try {
+        String json = "{\"pid\":" + ProcessHandle.current().pid() + ",\"port\":" + server.getLocalPort() + ",\"token\":\"" + token + "\"}";
+        Files.writeString(temporary, json, StandardCharsets.UTF_8);
+        Files.move(temporary, state, StandardCopyOption.REPLACE_EXISTING);
+      } finally { Files.deleteIfExists(temporary); }
+    } catch (IOException | RuntimeException ex) {
+      if (opened != null) opened.close();
+      ownership.close(); throw ex;
     }
     Thread thread = new Thread(this::serve, "local-control");
     thread.setDaemon(true);
@@ -62,11 +74,13 @@ final class LocalControl implements AutoCloseable {
     }
   }
 
-  @Override public void close() {
+  @Override public synchronized void close() {
+    if (closed) return;
     closed = true;
     try { server.close(); } catch (IOException ignored) {}
     try {
       if (Files.exists(state) && Files.readString(state).contains(token)) Files.delete(state);
     } catch (IOException ignored) {}
+    finally { try { ownership.close(); } catch (IOException ignored) {} }
   }
 }

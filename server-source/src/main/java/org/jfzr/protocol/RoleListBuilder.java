@@ -1255,11 +1255,12 @@ public final class RoleListBuilder {
       var vals=new java.util.HashMap<>(RolePartialNativeCodec.decode(op,original).values());
       if(op==48117){
         var groups=(List<java.util.Map<String,Object>>)vals.get("EquipItems");
+        var palettes=org.jfzr.feature.AvatarDyes.palettes(ctx.database(),w.items.stream().map(org.jfzr.feature.Phase3Gear.Worn::instance).toList());
         for(var x:w.items){
           var entries=(List<java.util.Map<String,Object>>)groups.get(x.tab()).get("Value");
           var definition=InventoryItemBusiness.inventory(new org.jfzr.feature.FeatureDb.InvRow(x.instance(),-1,x.tab()==3?6:4,x.row(),x.id(),1,true,null),1);
           definition.put("Serial",x.serial()); // preserve exact instance serial (lo/hi), not its inventory row id
-          definition.put("DyePartColors",org.jfzr.feature.AvatarDyes.palette(ctx.database(),x.instance()).entrySet().stream().map(e->java.util.Map.of("Key",e.getKey(),"Value",e.getValue())).toList());
+          definition.put("DyePartColors",palettes.getOrDefault(x.instance(),java.util.Map.of()).entrySet().stream().map(e->java.util.Map.of("Key",e.getKey(),"Value",e.getValue())).toList());
           entries.set(x.slot(),java.util.Map.of("Item",definition));
         }
       }else{
@@ -1271,10 +1272,11 @@ public final class RoleListBuilder {
     var vals=new java.util.HashMap<>(decoded.values());var player=(java.util.Map<String,Object>)vals.get("Player");
     var w=known.get((String)player.get("ActorId"));if(w==null)return original;
     var all=new java.util.ArrayList<>((List<java.util.Map<String,Object>>)vals.get("MinimumEquipRenderInfos"));
+    var palettes=org.jfzr.feature.AvatarDyes.palettes(ctx.database(),w.items.stream().map(org.jfzr.feature.Phase3Gear.Worn::instance).toList());
     for(var x:w.items){
       var v=new java.util.HashMap<String,Object>();v.put("ItemId",x.id());v.put("OptionId","");v.put("EnhanceLevel",x.enhance());v.put("Durability",x.durability());
       v.put("IsVisible",x.visible()?1:0);v.put("IsBroken",x.durability()<=0?1:0);v.put("GradeId",x.grade());v.put("GivenName","");v.put("PetInfoId",x.pet());v.put("PetExp",0);
-      var channels=org.jfzr.feature.AvatarDyes.palette(ctx.database(),x.instance());var colors=new java.util.ArrayList<>();var catalog=org.jfzr.feature.SoloGuildProgress.catalog(ctx.database());
+      var channels=palettes.getOrDefault(x.instance(),java.util.Map.of());var colors=new java.util.ArrayList<>();var catalog=org.jfzr.feature.SoloGuildProgress.catalog(ctx.database());
       int max=channels.keySet().stream().mapToInt(Integer::intValue).max().orElse(-1);
       for(int channel=0;channel<=max;channel++){var rgba=catalog.colors.get(channels.getOrDefault(channel,0));if(rgba==null)throw new IllegalStateException("Missing dye color");colors.add(java.util.Map.of("R",rgba.get(0),"G",rgba.get(1),"B",rgba.get(2),"A",rgba.get(3)));}
       v.put("ChannelColors",colors);all.add(java.util.Map.of("Key",java.util.Map.of("Tab",x.tab(),"Slot",x.slot()),"Value",v));

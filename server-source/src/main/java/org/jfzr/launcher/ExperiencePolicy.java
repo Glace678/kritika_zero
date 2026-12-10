@@ -8,18 +8,22 @@ public final class ExperiencePolicy {
   private ExperiencePolicy() {
   }
 
-  public static int get(Connection var0) throws Exception {
-    int var4;
-    try (
-      PreparedStatement var1 = var0.prepareStatement("SELECT value FROM gameplay_setting WHERE key='progression.experience_multiplier'");
-      ResultSet var2 = var1.executeQuery();
-    ) {
-      int var3 = var2.next() ? Integer.parseInt(var2.getString(1)) : 3;
-      validate(var3);
-      var4 = var3;
-    }
+  private static final int DEFAULT = 3;
+  private static final java.util.concurrent.atomic.AtomicBoolean invalidReported = new java.util.concurrent.atomic.AtomicBoolean();
 
-    return var4;
+  public static int get(Connection c) throws Exception {
+    try (var query = c.prepareStatement("SELECT value FROM gameplay_setting WHERE key='progression.experience_multiplier'");
+         var rows = query.executeQuery()) {
+      if (!rows.next()) return DEFAULT;
+      try {
+        int value = Integer.parseInt(rows.getString(1));
+        validate(value); invalidReported.set(false); return value;
+      } catch (IllegalArgumentException ex) {
+        if (invalidReported.compareAndSet(false, true))
+          org.slf4j.LoggerFactory.getLogger(ExperiencePolicy.class).warn("Invalid saved experience setting; using the default until corrected");
+        return DEFAULT;
+      }
+    }
   }
 
   public static void set(Connection var0, int var1) throws Exception {

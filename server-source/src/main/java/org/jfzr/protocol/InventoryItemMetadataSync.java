@@ -24,16 +24,12 @@ public final class InventoryItemMetadataSync {
             return var2;
           } else {
             String var9 = var8.grade();
-            if (var9.length() <= 64 && var9.indexOf(0) < 0) {
-              byte[] var10 = EquipmentCodec.patchInventoryMetadata(var2.body(), var9, var8.durability(), var8.status());
-              if (var8.enhanceLevel() > 0) {
-                var10 = EquipmentCodec.patchInventoryEnhanceLevel(var10, var8.enhanceLevel());
-              }
-
-              return new Packet(var2.opcode(), var10);
-            } else {
-              throw new IllegalArgumentException("Invalid persisted inventory grade");
+            if (var9 != null && (var9.length() > 64 || var9.indexOf(0) >= 0)) {
+              org.slf4j.LoggerFactory.getLogger(InventoryItemMetadataSync.class).warn("Ignoring invalid persisted inventory grade");
+              var9 = null;
             }
+            byte[] updated = EquipmentCodec.patchInventoryMetadata(var2.body(), var9, var8.durability(), var8.status());
+            return updated == null ? var2 : new Packet(var2.opcode(), updated);
           }
         }
       } else {

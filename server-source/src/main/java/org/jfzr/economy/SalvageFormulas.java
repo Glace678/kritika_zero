@@ -30,6 +30,7 @@ public final class SalvageFormulas {
             Path file=resource.resolve("Common/Script/Formula").resolve(name);
             if(Files.size(file)>1024*1024)throw new IOException("Salvage formula exceeds local size limit: "+name);
             String source=Files.readString(file, StandardCharsets.ISO_8859_1);
+            if (source.startsWith("\u00ef\u00bb\u00bf")) source=source.substring(3);
             Parser p=new Parser(name,source,defs);init.addAll(p.block(Set.of("<eof>"),true));
         }
         fn=Map.copyOf(defs);var env=new Env(fn,new HashMap<>(),null);

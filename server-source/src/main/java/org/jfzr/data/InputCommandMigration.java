@@ -83,6 +83,21 @@ public final class InputCommandMigration {
     }
   }
 
+  private static void normalizeMissingCommands(Connection c, String defaults) throws java.sql.SQLException {
+    String field = "'$.IC.Commands'";
+    String sql = "UPDATE account_protocol_option SET json_value=json_set(json_value," + field + ",json(?)),"
+        + "source=?,updated_at=CURRENT_TIMESTAMP WHERE source=? AND CASE WHEN json_valid(json_value) "
+        + "THEN json_type(json_value)='object' AND (json_type(json_value,'$.IC') IS NULL "
+        + "OR json_type(json_value,'$.IC')='object') AND (json_type(json_value," + field + ") IS NULL "
+        + "OR (json_type(json_value," + field + ")='array' AND json_array_length(json_value," + field + ")=0)) ELSE 0 END";
+    try (PreparedStatement update = c.prepareStatement(sql)) {
+      update.setString(1, defaults);
+      update.setString(2, "InputCommand.xml normalized defaults");
+      update.setString(3, "native 00B977A0 + OptionController SetDefaultCommands");
+      update.executeUpdate();
+    }
+  }
+
   public static void apply(Database var0, String var1) {
     try {
       try (
@@ -135,14 +150,7 @@ public final class InputCommandMigration {
 
           String var25 = commands(var2);
 
-          try (PreparedStatement var26 = var2.prepareStatement(
-              "UPDATE account_protocol_option SET json_value=json_set(json_value,'$.IC.Commands',json(?)),source=?,updated_at=CURRENT_TIMESTAMP WHERE source=? AND CASE WHEN json_valid(json_value) THEN json_array_length(json_value,'$.IC.Commands') ELSE -1 END=0"
-            )) {
-            var26.setString(1, var25);
-            var26.setString(2, "InputCommand.xml normalized defaults");
-            var26.setString(3, "native 00B977A0 + OptionController SetDefaultCommands");
-            var26.executeUpdate();
-          }
+          normalizeMissingCommands(var2, var25);
 
           var2.commit();
         } catch (Exception var20) {

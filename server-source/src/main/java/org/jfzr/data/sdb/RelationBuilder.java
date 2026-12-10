@@ -3,6 +3,7 @@ package org.jfzr.data.sdb;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -237,9 +238,8 @@ public final class RelationBuilder {
 
     try (Connection var29 = this.db.open()) {
       for (String[] var12 : VIEWS) {
-        try (Statement var13 = var29.createStatement()) {
-          var13.executeUpdate("DROP VIEW IF EXISTS " + quote(var12[0]));
-          var13.executeUpdate(var12[1]);
+        try {
+          replaceView(var29, var12[0], var12[1]);
           var7++;
         } catch (Exception var24) {
           log.warn("\u89c6\u56fe {} \u521b\u5efa\u5931\u8d25: {}", var12[0], var24.toString());
@@ -252,6 +252,14 @@ public final class RelationBuilder {
     RelationBuilder.Report var30 = new RelationBuilder.Report(var3[0], var3[1], var4[0], var5[0], var6, var7);
     log.info("\u5173\u7cfb\u91cd\u5efa\u5b8c\u6210\uff1a{}\uff08{} ms\uff09", var30, System.currentTimeMillis() - var1);
     return var30;
+  }
+
+  private static void replaceView(Connection c, String name, String definition) throws SQLException {
+    try (var tx = new org.jfzr.feature.WriteTxn(c); Statement s = c.createStatement()) {
+      s.executeUpdate("DROP VIEW IF EXISTS " + quote(name));
+      s.executeUpdate(definition);
+      tx.commit();
+    }
   }
 
   private void buildParentTable(int[] var1) throws Exception {
@@ -300,19 +308,13 @@ public final class RelationBuilder {
 
         long var37 = scalar(var2, "SELECT COUNT(*) FROM " + quote(var33) + " WHERE _parent_row_id IS NOT NULL AND _parent_row_id NOT IN ('0','')");
         if (var37 != 0L) {
-          long var10 = scalar(var2, "SELECT COUNT(*) FROM " + quote(var33) + " WHERE _parent_table IS NOT NULL");
-
           try (Statement var12 = var2.createStatement()) {
-            if (var10 == 0L) {
-              var12.executeUpdate(
-                "UPDATE "
-                  + quote(var33)
-                  + " SET _parent_table = (SELECT m.table_name FROM sdb_type_map m WHERE m.parent_type = "
-                  + quote(var33)
-                  + "._parent_type)"
-              );
-            }
-
+            // Existing parent mappings may be curated; fill only newly imported, unresolved children.
+            var12.executeUpdate("UPDATE " + quote(var33)
+                + " SET _parent_table=(SELECT m.table_name FROM sdb_type_map m WHERE m.parent_type="
+                + quote(var33) + "._parent_type) WHERE _parent_table IS NULL AND _parent_row_id IS NOT NULL"
+                + " AND _parent_row_id NOT IN ('0','') AND EXISTS(SELECT 1 FROM sdb_type_map m WHERE m.parent_type="
+                + quote(var33) + "._parent_type)");
             var12.executeUpdate("CREATE INDEX IF NOT EXISTS " + quote("idx_" + var33 + "_parent") + " ON " + quote(var33) + " (_parent_table, _parent_row_id)");
             var1[1]++;
           }

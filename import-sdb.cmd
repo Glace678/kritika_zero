@@ -1,12 +1,14 @@
 @echo off
-rem One-shot SDB import: builds data\jfzr.db catalog from the unpacked XML resource
-rem (E:\疾风之刃\Resource\Common\Database). Exits automatically when done.
-rem Run only when a fresh database is needed; never run it with the server online.
-cd /d "%~dp0"
-if not exist data mkdir data
-if not exist logs mkdir logs
-echo Importing SDB from ..\..\Resource ... (this may take a few minutes)
-runtime\bin\java.exe -Dfile.encoding=UTF-8 --enable-native-access=ALL-UNNAMED -Djfzr.config=config.properties -Djfzr.resource.root=../../Resource -Djfzr.resourceRoot=../../Resource -cp "app/server.jar;app/lib/*" org.jfzr.Bootstrap --import-sdb
-echo.
-echo Import finished. Check logs\server.log for the table list.
-pause
+setlocal
+rem Offline ONLY: build a fresh catalog at the configured db.path. Existing saves are never replaced.
+cd /d "%~dp0" || exit /b 1
+if not exist "server-source\build\server.jar" (
+  echo Build the source server first: python server-source\build.py
+  exit /b 1
+)
+set "JAVA=java"
+if exist "runtime\bin\java.exe" set "JAVA=runtime\bin\java.exe"
+"%JAVA%" -Dfile.encoding=UTF-8 --enable-native-access=ALL-UNNAMED -Djfzr.config=config.properties -cp "server-source/build/server.jar;app/lib/*" org.jfzr.ServerEntry --import-sdb
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" echo SDB import failed. No existing save was replaced.
+exit /b %RC%

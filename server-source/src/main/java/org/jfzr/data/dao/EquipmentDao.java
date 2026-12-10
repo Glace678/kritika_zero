@@ -470,6 +470,17 @@ public final class EquipmentDao {
     }
   }
 
+  private static long replacementInstance(Connection c, long owner, String item, String slot) throws Exception {
+    String sql = "SELECT i.id FROM character_inventory i WHERE i.character_id=? AND i.item_id=? AND i.id NOT IN "
+        + "(SELECT instance_id FROM character_equipment WHERE instance_id IS NOT NULL AND NOT(character_id=? AND slot=?))"
+        + (hasTable(c, "p3_worn") ? " AND NOT EXISTS(SELECT 1 FROM p3_worn w WHERE w.character_id=i.character_id AND w.instance=i.id)" : "")
+        + " ORDER BY i.equipped DESC,i.id LIMIT 1";
+    try (var q=c.prepareStatement(sql)) {
+      q.setLong(1,owner); q.setString(2,item); q.setLong(3,owner); q.setString(4,slot);
+      try (var row=q.executeQuery()) { return row.next() ? row.getLong(1) : 0; }
+    }
+  }
+
   private void prepareInstances(Connection var1, long var2) throws Exception {
     ArrayList var4 = new ArrayList();
 
@@ -514,20 +525,7 @@ public final class EquipmentDao {
         long var46 = var8;
         var8 = 0L;
 
-        try (PreparedStatement var13 = var1.prepareStatement(
-            "SELECT id FROM character_inventory WHERE character_id=? AND item_id=? AND id NOT IN (SELECT instance_id FROM character_equipment WHERE instance_id IS NOT NULL AND NOT(character_id=? AND slot=?)) ORDER BY equipped DESC,id LIMIT 1"
-          )) {
-          var13.setLong(1, var2);
-          var13.setString(2, var7);
-          var13.setLong(3, var2);
-          var13.setString(4, (String)var42[0]);
-
-          try (ResultSet var14 = var13.executeQuery()) {
-            if (var14.next()) {
-              var8 = var14.getLong(1);
-            }
-          }
-        }
+        var8 = replacementInstance(var1, var2, var7, (String)var42[0]);
 
         if (var8 == 0L) {
           try (PreparedStatement var47 = var1.prepareStatement(

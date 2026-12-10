@@ -27,14 +27,38 @@ public final class MailService {
     public int ensureMilestones(long owner)throws Exception{
         require(owner,1);return EconomyTransaction.write(db,c->ensure(c,owner));
     }
-    public List<Message> list(long owner)throws Exception{
-        require(owner,1);
-        return EconomyTransaction.write(db,c->{
-            ensure(c,owner);try(var q=c.prepareStatement("SELECT id,title,message,sent_at,gold,item,quantity,is_read,claimed FROM track2_mail WHERE owner=? AND deleted=0 ORDER BY id DESC LIMIT 64")){
-                q.setLong(1,owner);try(var r=q.executeQuery()){var out=new ArrayList<Message>();while(r.next())out.add(message(r));return List.copyOf(out);}
+    private boolean pendingGift(Connection c,long owner)throws SQLException {
+        if (!db.solo().enabled()) return false;
+        try (var q=c.prepareStatement("SELECT ch.level,m.milestone FROM game_character ch LEFT JOIN track2_mail m "
+                + "ON m.owner=ch.id AND m.milestone>=0 WHERE ch.id=?")) {
+            q.setLong(1,owner);
+            try (var r=q.executeQuery()) {
+                int level=0;var recorded=new java.util.HashSet<Integer>();
+                while (r.next()) { level=r.getInt(1); int mark=r.getInt(2); if(!r.wasNull())recorded.add(mark); }
+                for (Gift gift:GIFTS) if (gift.level<=level && !recorded.contains(gift.level)) return true;
+                return false;
             }
-        });
+        }
     }
+
+    private static List<Message> visible(Connection c,long owner)throws SQLException {
+        try (var q=c.prepareStatement("SELECT id,title,message,sent_at,gold,item,quantity,is_read,claimed "
+                + "FROM track2_mail WHERE owner=? AND deleted=0 ORDER BY id DESC LIMIT 64")) {
+            q.setLong(1,owner);
+            try (var r=q.executeQuery()) { var out=new ArrayList<Message>();while(r.next())out.add(message(r));return List.copyOf(out); }
+        }
+    }
+
+    public List<Message> list(long owner)throws Exception {
+        require(owner,1);
+        try (var c=db.open()) {
+            c.setAutoCommit(false);
+            if (!pendingGift(c,owner)) { var messages=visible(c,owner); c.commit(); return messages; }
+            c.rollback();
+        }
+        return EconomyTransaction.write(db,c->{ ensure(c,owner); return visible(c,owner); });
+    }
+
     public Message read(long owner,long id)throws Exception{
         require(owner,id);return EconomyTransaction.write(db,c->{
             if(EconomyTransaction.change(c,"UPDATE track2_mail SET is_read=1 WHERE owner=? AND id=? AND deleted=0",owner,id)!=1)throw new IllegalArgumentException("No such mail");

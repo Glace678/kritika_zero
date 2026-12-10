@@ -221,6 +221,10 @@ public final class GuildDao {
 
           if (!var27) {
             GuildDao.Guild var30 = find(var2, 0L, rule(var2, "novice_id"));
+            if (var30 == null) {
+              org.slf4j.LoggerFactory.getLogger(GuildDao.class).warn("Configured novice guild missing; enrollment deferred");
+              return new GuildDao.Transition(var3, var3, false);
+            }
             insertMember(var2, var1, var30, "NORMAL");
 
             try (PreparedStatement var31 = var2.prepareStatement("INSERT OR IGNORE INTO character_novice_guild VALUES(?,'JOINED',?)")) {

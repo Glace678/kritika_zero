@@ -20,6 +20,18 @@ public final class MonsterExperienceMigration {
   private MonsterExperienceMigration() {
   }
 
+  private static String readNpcStatus(Path file) throws java.io.IOException {
+    byte[] bytes = Files.readAllBytes(file);
+    if (bytes.length >= 2 && bytes[0] == (byte) 0xff && bytes[1] == (byte) 0xfe) {
+      return new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16LE);
+    }
+    if (bytes.length >= 2 && bytes[0] == (byte) 0xfe && bytes[1] == (byte) 0xff) {
+      return new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16BE);
+    }
+    int bom = bytes.length >= 3 && bytes[0] == (byte) 0xef && bytes[1] == (byte) 0xbb && bytes[2] == (byte) 0xbf ? 3 : 0;
+    return new String(bytes, bom, bytes.length - bom, StandardCharsets.ISO_8859_1);
+  }
+
   public static void apply(Database var0, String var1) {
     Path var2 = (var1 != null && !var1.isBlank() ? Path.of(var1) : var0.file().getParent().resolve("../../Resource")).toAbsolutePath().normalize();
 
@@ -52,7 +64,7 @@ public final class MonsterExperienceMigration {
           }
 
           if (!var5) {
-            String var37 = new String(Files.readAllBytes(var2.resolve("Common/Script/Formula/NpcStatus.lua")), StandardCharsets.ISO_8859_1);
+            String var37 = readNpcStatus(var2.resolve("Common/Script/Formula/NpcStatus.lua"));
             Matcher var7 = Pattern.compile("(?m)^\\s*NpcStatus\\[\"Exp\"\\]\\[(\\d+)\\]\\s*=\\s*(\\d+)\\s*;").matcher(var37);
             int var8 = 0;
 

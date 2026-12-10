@@ -7,7 +7,6 @@ import java.time.ZonedDateTime;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
@@ -15,24 +14,27 @@ import org.slf4j.LoggerFactory;
 
 public final class DailyTimer {
   private static final Logger log = LoggerFactory.getLogger(DailyTimer.class);
-  private static final AtomicBoolean STARTED = new AtomicBoolean();
   private static final ZoneId ZONE = ZoneId.of("+8");
 
   private DailyTimer() {
   }
 
-  public static void start(GameContext var0, FeatureHandler var1) {
-    if (var0 != null && var1 != null) {
-      if (STARTED.compareAndSet(false, true)) {
-        ScheduledExecutorService var2 = Executors.newSingleThreadScheduledExecutor(var0x -> {
-          Thread var1x = new Thread(var0x, "daily-timer");
-          var1x.setDaemon(true);
-          return var1x;
-        });
-        long var3 = delayToNextCut();
-        var2.scheduleAtFixedRate(() -> fire(var0, var1), var3, TimeUnit.DAYS.toSeconds(1L), TimeUnit.SECONDS);
-        log.info("[daily] \u2605\u5b9a\u65f6\u5668\u5df2\u542f\u52a8\uff1a{} \u79d2\u540e\u9996\u6b21\u89e6\u53d1\uff08\u6bcf\u65e5 06:00 +8\uff09", var3);
-      }
+  static Runnable start(GameContext context, FeatureHandler features) {
+    return schedule(() -> fire(context, features));
+  }
+
+  static Runnable schedule(Runnable fire) {
+    ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(task -> {
+      Thread thread = new Thread(task, "daily-timer");
+      thread.setDaemon(true);
+      return thread;
+    });
+    try {
+      timer.scheduleAtFixedRate(fire, delayToNextCut(), TimeUnit.DAYS.toSeconds(1), TimeUnit.SECONDS);
+      return timer::shutdownNow;
+    } catch (RuntimeException ex) {
+      timer.shutdownNow();
+      throw ex;
     }
   }
 

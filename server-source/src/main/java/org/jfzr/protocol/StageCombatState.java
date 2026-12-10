@@ -499,7 +499,8 @@ public final class StageCombatState {
     PacketWriter var6 = new PacketWriter();
     var6.u32((long)var0 & 4294967295L);
     if (HP_AS_INT) {
-      var6.u64((long)var1);
+      // Integer clients must not see a death before the authoritative HP/death transition.
+      var6.u64(var1 > 0.0 ? Math.max(1L, (long)var1) : 0L);
     } else {
       var6.f64(var1);
     }
@@ -689,10 +690,19 @@ public final class StageCombatState {
     return settleSent;
   }
 
-  public synchronized boolean takeSettlementRequested() {
-    boolean var0 = settlementRequested;
+  private long settlementVersion;
+  public synchronized long reserveSettlement() {
+    if (!settlementRequested) return -1;
     settlementRequested = false;
-    return var0;
+    return ++settlementVersion;
+  }
+
+  public synchronized void retrySettlement(long claim) {
+    if (claim == settlementVersion && settleSent) settlementRequested = true;
+  }
+
+  public synchronized boolean takeSettlementRequested() {
+    return reserveSettlement() >= 0;
   }
 
   public synchronized void setCurrentSector(Session var0, String var1) {
@@ -897,6 +907,7 @@ public final class StageCombatState {
     bossDead = false;
     settleSent = false;
     settlementRequested = false;
+    settlementVersion++;
     MONSTER_SERIALS.clear();
     MONSTER_MAX_HP_MAP.clear();
     opponents.clear(); baseSerials.clear();casts.clearWindow();geometry.reset();

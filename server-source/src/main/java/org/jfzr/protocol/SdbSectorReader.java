@@ -82,12 +82,13 @@ public final class SdbSectorReader {
       int var1 = var0.indexOf(40);
       int var2 = var0.indexOf(41);
       if (var1 >= 0 && var2 > var1) {
-        String[] var3 = var0.substring(var1 + 1, var2).split(",");
+        String[] var3 = var0.substring(var1 + 1, var2).split(",", -1);
         double[] var4 = new double[var3.length];
 
         for (int var5 = 0; var5 < var3.length; var5++) {
           try {
             var4[var5] = Double.parseDouble(var3[var5].trim());
+            if (!Double.isFinite(var4[var5])) return null;
           } catch (NumberFormatException var7) {
             return null;
           }
