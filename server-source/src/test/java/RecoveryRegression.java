@@ -521,6 +521,64 @@ public class RecoveryRegression {
     }
   }
 
+  private static void exactNpcXmlOwner(String restoredRoot) throws Exception {
+    Path root = Files.createTempDirectory("npc-catalog-fixture-");
+    try {
+      Path files = Files.createDirectories(root.resolve("Common/Database/NpcList"));
+      String xml = "<root><item type='Apple::Sdb::Npc'><Id type='wstring' value='First'/>"
+          + "<Other type='wstring' value='Second'/><Scale type='float3' value='(9,9,9)'/>"
+          + "<Nested><item type='Other'><Hp type='int' value='100'/></item></Nested></item>"
+          + "<item type='Apple::Sdb::Npc'><Id type='wstring' value='Second'/><AiScript type='wstring' value='AI_Object'/>"
+          + "<Scale type='float3' value='(2,3,4)'/><Hp type='int' value='71'/></item>"
+          + "<item type='Apple::Sdb::NamedNpc'><Id type='wstring' value='Alias'/>"
+          + "<BaseNpcId type='wstring' value='Second'/><Ignorable type='bool' value='true'/></item></root>";
+      Files.writeString(files.resolve("fixture.xml"), xml);
+      WaveSpawner.bindResourceRoot(root.toString()); NpcClassifier.bindResourceRoot(root.toString());
+      if (!Arrays.equals(WaveSpawner.scaleOf("Second"),new float[]{2,3,4}) || WaveSpawner.hpOf("Second") != 71
+          || !"NEUTRAL".equals(NpcClassifier.kindName("Second")) || !"FRIENDLY".equals(NpcClassifier.kindName("Alias"))
+          || WaveSpawner.npcSeg("nonexistent") != null) throw new AssertionError("NPC attributes must use the owner's direct Id");
+      System.out.println("PASS: exact NPC XML owner, nested unrelated item, named alias and unchanged absent-ID fallback");
+    } finally {
+      WaveSpawner.bindResourceRoot(restoredRoot); NpcClassifier.bindResourceRoot(restoredRoot);
+      try (var files=Files.walk(root)) { for(var file:files.sorted(Comparator.reverseOrder()).toList()) Files.delete(file); }
+    }
+  }
+
+  private static void savedPolicyContracts() throws Exception {
+    Path root = Files.createTempDirectory("saved-config-fixture-");
+    try (var db = new org.jfzr.data.Database(root.resolve("fixture.db").toString());var c=db.open();var sql=c.createStatement()) {
+      sql.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY,value TEXT,source TEXT)");
+      if (org.jfzr.launcher.ExperiencePolicy.get(c)!=3) throw new AssertionError("missing saved default");
+      sql.execute("INSERT INTO gameplay_setting VALUES('progression.experience_multiplier','old setting','fixture')");
+      if (org.jfzr.launcher.ExperiencePolicy.get(c)!=3) throw new AssertionError("invalid saved setting stalled normal play");
+      try (var r=sql.executeQuery("SELECT value FROM gameplay_setting")) {
+        if (!r.next() || !"old setting".equals(r.getString(1))) throw new AssertionError("read rewrote the local setting");
+      }
+      org.jfzr.launcher.ExperiencePolicy.set(c,7);
+      if (org.jfzr.launcher.ExperiencePolicy.get(c)!=7) throw new AssertionError("corrected configuration ignored");
+      db.applySchema();
+      sql.execute("INSERT INTO account(id,login) VALUES(1,'fixture')");
+      sql.execute("INSERT INTO game_character(id,account_id,slot_index,name) VALUES(1,1,0,'Fixture')");
+      sql.execute("INSERT INTO character_quest(character_id,quest_id,state) VALUES(1,'fixture','ACCEPTED')");
+      var dao=new org.jfzr.data.dao.QuestDao(db);
+      var put=dao.getClass().getDeclaredMethod("insertObjectives",java.sql.Connection.class,long.class,String.class,List.class,boolean.class);
+      put.setAccessible(true);var valid=List.of(new org.jfzr.data.dao.QuestDao.Objective("kills","a",3,3,"stage"));
+      put.invoke(dao,c,1L,"fixture",valid,false); put.invoke(dao,c,1L,"fixture",valid,false);
+      try { put.invoke(dao,c,1L,"fixture",List.of(new org.jfzr.data.dao.QuestDao.Objective("kills","b",0,0,"stage")),false);
+        throw new AssertionError("invalid objective silently discarded"); }
+      catch (java.lang.reflect.InvocationTargetException ex) { if (!(ex.getCause() instanceof java.sql.SQLException)) throw ex; }
+      try(var r=sql.executeQuery("SELECT count(*),sum(required_count) FROM character_quest_objective")) {
+        if (!r.next()||r.getInt(1)!=1||r.getInt(2)!=3) throw new AssertionError("objective duplicate semantics changed");
+      }
+      var schedule=org.jfzr.feature.DailyTimer.class.getDeclaredMethod("schedule",Runnable.class);schedule.setAccessible(true);
+      Runnable stop=(Runnable)schedule.invoke(null,(Runnable)()->{ throw new AssertionError("not the daily boundary"); });
+      stop.run();stop.run();
+      System.out.println("PASS: stored policy read without mutation, quest objective validation and daily timer close");
+    } finally {
+      try (var entries=Files.walk(root)) { for(var path:entries.sorted(Comparator.reverseOrder()).toList()) Files.delete(path); }
+    }
+  }
+
   private static void valueAndCatalogContracts() throws Exception {
     var hp = org.jfzr.data.dao.NpcVitalDao.class.getDeclaredMethod("configuredLife", double.class);
     hp.setAccessible(true);
@@ -596,6 +654,8 @@ public class RecoveryRegression {
   public static void main(String[] args) throws Exception {
     lifecycleContracts();
     valueAndCatalogContracts();
+    savedPolicyContracts();
+    exactNpcXmlOwner(args[0]);
     for (double hp : new double[]{0, 0.55, 0.85, 1, 1.75, 42}) {
       byte[] published = org.jfzr.protocol.CombatHandler.buildChangeHpResult(7, hp, true, true, 3);
       long value = java.nio.ByteBuffer.wrap(published).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(4);

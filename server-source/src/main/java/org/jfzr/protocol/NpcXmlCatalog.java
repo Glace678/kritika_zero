@@ -1,0 +1,102 @@
+package org.jfzr.protocol;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import javax.xml.stream.XMLInputFactory;
+import javax.xml.stream.XMLStreamConstants;
+import javax.xml.stream.XMLStreamReader;
+
+/** Read selected attributes from the owning record, never from a referenced/embedded NPC. */
+final class NpcXmlCatalog {
+  private record Field(String type, String value) { }
+  private record Data(Path directory, Map<String,Map<String,Field>> base, Map<String,Map<String,Field>> named) { }
+  private static final Set<String> FIELDS = Set.of("Id","BaseNpcId","AiScript","RaceId","Ignorable","HpGaugeLine",
+      "Scale","MaxHp","MaxHP","Hp");
+  private static volatile Data cached;
+
+  private NpcXmlCatalog() { }
+
+  static String segment(String root, String id) {
+    if (id == null || id.isEmpty()) return null;
+    Path directory = Path.of(root, "Common", "Database", "NpcList").toAbsolutePath().normalize();
+    Data index = cached;
+    if (index == null || !index.directory.equals(directory)) index = load(directory);
+    var fields = index.base.get(id);
+    if (fields == null) {
+      var alias = index.named.get(id);
+      if (alias == null || !alias.containsKey("BaseNpcId")) return null;
+      var parent = index.base.get(alias.get("BaseNpcId").value);
+      if (parent == null) return null;
+      fields = new LinkedHashMap<>(parent);
+      fields.put("Id", alias.get("Id"));
+      if (alias.containsKey("Ignorable")) fields.put("Ignorable", alias.get("Ignorable"));
+    }
+    StringBuilder selected = new StringBuilder();
+    for (var entry : fields.entrySet()) {
+      selected.append('<').append(entry.getKey()).append(" type=\"").append(escape(entry.getValue().type))
+          .append("\" value=\"").append(escape(entry.getValue().value)).append("\" />");
+    }
+    return selected.toString();
+  }
+
+  private static String escape(String text) {
+    return text.replace("&","&amp;").replace("\"","&quot;").replace("<","&lt;").replace(">","&gt;");
+  }
+
+  private static synchronized Data load(Path directory) {
+    if (cached != null && cached.directory.equals(directory)) return cached;
+    var base = new HashMap<String,Map<String,Field>>();
+    var named = new HashMap<String,Map<String,Field>>();
+    var xml = XMLInputFactory.newFactory();
+    xml.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+    xml.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+    if (Files.isDirectory(directory)) {
+      try (var all = Files.walk(directory)) {
+        for (Path file : all.filter(Files::isRegularFile)
+            .filter(p -> p.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".xml")).sorted().toList()) {
+          try (var in = Files.newInputStream(file)) {
+            XMLStreamReader reader = xml.createXMLStreamReader(in);
+            try { read(reader, base, named); } finally { reader.close(); }
+          }
+        }
+      } catch (Exception ex) {
+        throw new IllegalStateException("Cannot index configured NPC definitions at " + directory, ex);
+      }
+    }
+    cached = new Data(directory, Map.copyOf(base), Map.copyOf(named));
+    return cached;
+  }
+
+  private static void read(XMLStreamReader reader, Map<String,Map<String,Field>> base, Map<String,Map<String,Field>> named)
+      throws Exception {
+    int depth = 0, recordDepth = -1;
+    Map<String,Field> fields = null;
+    boolean isNamed = false;
+    while (reader.hasNext()) {
+      int event = reader.next();
+      if (event == XMLStreamConstants.START_ELEMENT) {
+        depth++;
+        String tag = reader.getLocalName(), type = reader.getAttributeValue(null,"type");
+        if (recordDepth < 0 && tag.equals("item")
+            && ("Apple::Sdb::Npc".equals(type) || "Apple::Sdb::NamedNpc".equals(type))) {
+          recordDepth = depth; isNamed = type.endsWith("::NamedNpc"); fields = new LinkedHashMap<>();
+        } else if (fields != null && depth == recordDepth + 1 && FIELDS.contains(tag)) {
+          String value = reader.getAttributeValue(null,"value");
+          fields.putIfAbsent(tag,new Field(type == null ? "" : type, value == null ? "" : value));
+        }
+      } else if (event == XMLStreamConstants.END_ELEMENT) {
+        if (depth == recordDepth) {
+          Field id = fields.get("Id");
+          if (id != null && !id.value.isBlank()) (isNamed ? named : base).putIfAbsent(id.value, Map.copyOf(fields));
+          recordDepth = -1; fields = null;
+        }
+        depth--;
+      }
+    }
+  }
+}

@@ -39,7 +39,11 @@ public final class BuyBackService {
             q.setLong(1,owner);q.setString(2,vendor);try(var r=q.executeQuery()){List<Offer> out=new ArrayList<>();while(r.next())out.add(new Offer(r.getLong(1),r.getString(2),r.getInt(3),r.getInt(4),r.getLong(5)));return List.copyOf(out);}
         }
     }
+    @FunctionalInterface interface Snapshot<T> { T capture(Connection c, Restored item) throws Exception; }
     public Restored restore(long owner,String vendor,long ticket)throws Exception {
+        return restore(owner, vendor, ticket, (c,item) -> item);
+    }
+    <T> T restore(long owner,String vendor,long ticket,Snapshot<T> snapshot)throws Exception {
         if(owner<=0||vendor==null||vendor.isBlank()||ticket<=0)throw new IllegalArgumentException("Invalid repurchase");
         return EconomyTransaction.write(db,c->{
             long original,serialHi,serialLo,price;int tab,preferred,count,misses;boolean full;String item;
@@ -88,7 +92,7 @@ public final class BuyBackService {
                  SELECT ?,kind,status_key,value,source FROM track2_merchant_status WHERE sale=?""",instance,ticket);
             if(misses>0)EconomyTransaction.change(c,"INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(?,?,?)",instance,owner,misses);
             if(EconomyTransaction.change(c,"DELETE FROM track2_merchant_sale WHERE id=? AND owner=? AND vendor=?",ticket,owner,vendor)!=1)throw new SQLException("Repurchase ledger changed");
-            return new Restored(instance,tab,slot,wallet);
+            return snapshot.capture(c,new Restored(instance,tab,slot,wallet));
         });
     }
 }

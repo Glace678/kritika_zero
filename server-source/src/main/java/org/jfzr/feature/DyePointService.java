@@ -11,13 +11,21 @@ public final class DyePointService {
   }
 
   public static void apply(GameContext ctx,Session s,Packet p){
-    try{
-      if(!WearSync.selected(ctx,s))throw new IllegalArgumentException("No selected role");
-      var wallet=AvatarDyes.dye(ctx.database(),s.characterId(),org.jfzr.protocol.PlayerEquipInfoBuilder.dyes(p.body()));
-      if(wallet.newPoints()!=wallet.oldPoints())ctx.sendRaw(s,DyePointCodec.changed(s.account(),wallet.newPoints(),wallet.oldPoints()));
+    AvatarDyes.Wallet wallet;
+    try {
+      if (!WearSync.selected(ctx,s)) throw new IllegalArgumentException("No selected role");
+      wallet = AvatarDyes.dye(ctx.database(), s.characterId(), org.jfzr.protocol.PlayerEquipInfoBuilder.dyes(p.body()));
+    } catch (IllegalArgumentException rejected) {
+      ctx.sendRaw(s,new Packet(0xE237,new org.jfzr.protocol.PacketWriter().u32(1).toByteArray()));
+      return;
+    }
+    try {
+      if (wallet.newPoints()!=wallet.oldPoints()) ctx.sendRaw(s,DyePointCodec.changed(s.account(),wallet.newPoints(),wallet.oldPoints()));
       WearSync.publish(ctx,s);
-      ctx.sendRaw(s,new Packet(0xE237,new org.jfzr.protocol.PacketWriter().u32(0).toByteArray()));
-    }catch(IllegalArgumentException rejected){ctx.sendRaw(s,new Packet(0xE237,new org.jfzr.protocol.PacketWriter().u32(1).toByteArray()));}
+    } catch (RuntimeException unavailable) {
+      org.slf4j.LoggerFactory.getLogger(DyePointService.class).warn("Dye committed; selection will restore the saved appearance", unavailable);
+    }
+    ctx.sendRaw(s,new Packet(0xE237,new org.jfzr.protocol.PacketWriter().u32(0).toByteArray()));
   }
   public static void purchase(GameContext var0, Session var1, Packet var2) {
     long var3 = DyePointCodec.product(var2.body());

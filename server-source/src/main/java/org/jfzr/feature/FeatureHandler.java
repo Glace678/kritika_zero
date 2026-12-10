@@ -43,6 +43,8 @@ public final class FeatureHandler {
   private final GameContext ctx;
   private final FeatureDb db;
   private final FeatureService service;
+  private final Runnable stopAdmin;
+  private final Runnable stopDaily;
   private static final int CLAIM_RESULT_SUCCESS = parseOr("jfzr.storage.claimResult", 0);
 
   public FeatureHandler(GameContext var1) {
@@ -56,8 +58,14 @@ public final class FeatureHandler {
         SoloGuildProgress.configure(var1.database(),AppearanceCatalog.load(root));
       }catch(Exception e){throw new IllegalStateException("Load avatar and guild rules",e);}
     }
-    AdminDbConsole.start(var1.database());
-    DailyTimer.start(var1, this);
+    this.stopAdmin = AdminDbConsole.start(var1.database());
+    try { this.stopDaily = DailyTimer.start(var1, this); }
+    catch (RuntimeException ex) { this.stopAdmin.run(); throw ex; }
+  }
+
+  public void close() {
+    stopDaily.run();
+    stopAdmin.run();
   }
 
   public long resolveAccountId(Session var1) {

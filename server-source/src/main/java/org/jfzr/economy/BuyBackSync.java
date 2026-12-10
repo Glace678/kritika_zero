@@ -19,13 +19,23 @@ public final class BuyBackSync {
     }
     public static BuyBackService.Restored restore(GameContext ctx,Session s,int npcSerial,long ticket)throws Exception{
         int owner=EconomySession.owner(ctx,s,true);
-        var result=new BuyBackService(ctx.database()).restore(owner,vendor(s,npcSerial),ticket);
-        if(EconomySession.same(s,owner)){
-            var row=new FeatureDb(ctx.database()).inventory(owner).stream().filter(x->x.id()==result.instance()).findFirst().orElseThrow();
-            ctx.sendPacket(s,new Packet(60812,BackpackSender.buildDefinition(row,row.count())));
-            GoldSender.send(ctx,s,result.wallet());
+        var receipt = new BuyBackService(ctx.database()).restore(owner, vendor(s,npcSerial), ticket, (c, item) -> {
+            try (var q = c.prepareStatement("SELECT item_row_id,item_id,stack_count,option_choice FROM character_inventory WHERE character_id=? AND id=?")) {
+                q.setLong(1,owner); q.setLong(2,item.instance());
+                try (var row=q.executeQuery()) {
+                    if (!row.next()) throw new SQLException("Restored instance absent in its transaction");
+                    var data=new FeatureDb.InvRow(item.instance(),item.slot(),item.tab(),row.getLong(1),row.getString(2),
+                        row.getInt(3),false,row.getString(4));
+                    return new Receipt(item, BackpackSender.buildCommittedDefinition(c,data));
+                }
+            }
+        });
+        if (EconomySession.same(s,owner)) {
+            ctx.sendPacket(s,new Packet(60812,receipt.definition()));
+            GoldSender.send(ctx,s,receipt.item().wallet());
         }
-        return result;
+        return receipt.item();
     }
+    private record Receipt(BuyBackService.Restored item,byte[] definition) {}
     private BuyBackSync(){}
 }
