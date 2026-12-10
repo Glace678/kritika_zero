@@ -823,7 +823,7 @@ public final class P5FormulaParityEngine {
       Map<String, Double> perScriptMaxRelError) {}
 
   private static Map<String, Integer> parseKvMap(String spec) {
-    if (spec == null || spec.isEmpty || "-".equals(spec)) return Map.of();
+    if (spec == null || spec.isEmpty() || "-".equals(spec)) return Map.of();
     Map<String, Integer> m = new HashMap<>();
     for (String kv : spec.split(",")) {
       int eq = kv.indexOf('=');
