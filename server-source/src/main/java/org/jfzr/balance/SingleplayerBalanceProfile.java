@@ -80,6 +80,32 @@ public final class SingleplayerBalanceProfile {
   );
 
   private static final AtomicReference<CachedFile> HOT_CACHE = new AtomicReference<>();
+  private static final AtomicReference<org.jfzr.balance.p5.P5LifecycleBalanceModel> P5_CURVE_CACHE =
+      new AtomicReference<>();
+
+  /**
+   * Optional opt-in Phase 5 lifecycle balance curve binding via
+   * {@code -Dsingleplayer.rebalance.phase5.curve.file=<path>}.
+   * Returns {@code null} when unset so Phase 4 defaults and 18 golden probes stay 100% invariant.
+   */
+  public static org.jfzr.balance.p5.P5LifecycleBalanceModel resolvePhase5Curve(SoloBalance solo) {
+    if (solo == null || !solo.enabled()) return null;
+    String prop = System.getProperty("singleplayer.rebalance.phase5.curve.file", "").trim();
+    if (prop.isEmpty()) return null;
+    org.jfzr.balance.p5.P5LifecycleBalanceModel cached = P5_CURVE_CACHE.get();
+    if (cached != null) return cached;
+    try {
+      Path curvePath = Path.of(prop);
+      if (!Files.isRegularFile(curvePath)) return null;
+      org.jfzr.balance.p5.P5LifecycleBalanceModel loaded =
+          org.jfzr.balance.p5.P5LifecycleBalanceModel.loadFromOverlayJson(curvePath);
+      P5_CURVE_CACHE.compareAndSet(null, loaded);
+      return P5_CURVE_CACHE.get();
+    } catch (Exception ex) {
+      log.warn("[balance] Ignored invalid Phase 5 curve file {}: {}", prop, ex.getMessage());
+      return null;
+    }
+  }
 
   private record CachedFile(Path path, long mtimeMillis, long size, long checkedNanos, SingleplayerBalanceProfile profile) {}
 

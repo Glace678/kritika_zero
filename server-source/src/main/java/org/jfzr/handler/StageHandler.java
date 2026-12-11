@@ -7,15 +7,11 @@ import org.jfzr.session.Stage;
 public interface StageHandler {
   Stage stage();
 
-  default void onConnect(Session var1) {
-  }
+  default void onConnect(Session session) {}
 
-  default void onRawData(Session var1, byte[] var2, int var3) {
-  }
+  default void onRawData(Session session, byte[] data, int length) {}
 
-  default void onPacket(Session var1, Packet var2) {
-  }
+  default void onPacket(Session session, Packet packet) {}
 
-  default void onDisconnect(Session var1) {
-  }
+  default void onDisconnect(Session session) {}
 }

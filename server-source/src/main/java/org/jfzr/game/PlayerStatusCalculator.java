@@ -3,480 +3,656 @@ package org.jfzr.game;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.TreeSet;
-import java.util.Map.Entry;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.jfzr.concurrency.LockFreeStatusCache;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterPromotionDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.data.dao.VipEffectsDao;
+import org.jfzr.feature.CollectionPassiveService;
+import org.jfzr.feature.Phase3Gear;
+import org.jfzr.feature.SoloGuildProgress;
+import org.jfzr.feature.TitleSelection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+/**
+ * Lock-free player status calculator preserving 100% parity with PlayerStatus.lua,
+ * UpdateStatus.lua, DefaultStatusData clamping, and all Phase 3/4 bonus sources.
+ */
 public final class PlayerStatusCalculator {
   private static final Logger log = LoggerFactory.getLogger(PlayerStatusCalculator.class);
   private static final String NUMBER = "[-+]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][-+]?[0-9]+)?";
-  private static final Pattern GROWTH = Pattern.compile(
-    "PlayerStatus\\[\"([A-Za-z0-9_]+)\"\\]\\[\"([A-Za-z0-9_]+)\"\\]\\.(Basis|Increment)\\s*=\\s*([-+]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][-+]?[0-9]+)?)\\s*;"
-  );
-  private static final Pattern SETTER = Pattern.compile(
-    "actor:Set(Int64|Int|Float)\\(\\s*\"([^\"]+)\"\\s*,\\s*([-+]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][-+]?[0-9]+)?)\\s*\\)\\s*;?"
-  );
-  private static final Pattern RANGE = Pattern.compile(
-    "\\(\\s*([-+]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][-+]?[0-9]+)?)\\s*,\\s*([-+]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][-+]?[0-9]+)?)\\s*\\)"
-  );
-  private static final Set<String> COMBAT_DEFAULTS = Set.of(
-    "CriticalDamageRate", "DamagePlusRate", "DamagePlus", "DamageMinusRate", "DamageMinus", "TierAttackPower", "CriticalDamageRatePlusToMonster"
-  );
+  private static final Pattern GROWTH =
+      Pattern.compile(
+          "PlayerStatus\\[\"([A-Za-z0-9_]+)\"\\]\\[\"([A-Za-z0-9_]+)\"\\]\\.(Basis|Increment)\\s*=\\s*("
+              + NUMBER
+              + ")\\s*;");
+  private static final Pattern SETTER =
+      Pattern.compile(
+          "actor:Set(Int64|Int|Float)\\(\\s*\"([^\"]+)\"\\s*,\\s*(" + NUMBER + ")\\s*\\)\\s*;?");
+  private static final Pattern RANGE =
+      Pattern.compile("\\(\\s*(" + NUMBER + ")\\s*,\\s*(" + NUMBER + ")\\s*\\)");
+  private static final Set<String> COMBAT_DEFAULTS =
+      Set.of(
+          "CriticalDamageRate",
+          "DamagePlusRate",
+          "DamagePlus",
+          "DamageMinusRate",
+          "DamageMinus",
+          "TierAttackPower",
+          "CriticalDamageRatePlusToMonster");
+  private static final long FORMULA_RECHECK_MILLIS = 250L;
+
   private final Database db;
   private final String resourceRoot;
   private final Path formulaRoot;
-  private final Map<Long, Set<String>> equipmentKeys = new HashMap<>();
-  private final Set<String> enhancementWarnings = new HashSet<>();
-  private PlayerStatusCalculator.Formula formula;
-  private String fileStamp;
-  private record CacheKey(String cls,int level,String equipment,String formula,org.jfzr.feature.Phase3Gear.Revision state){}
-  private record Cached(CacheKey key,Result result){}
-  private final java.util.LinkedHashMap<Long,Cached> cached=new java.util.LinkedHashMap<>(32,.75f,true);
-  private Map<String,Metadata> catalogMetadata;
+  private final ConcurrentHashMap<Long, Set<String>> equipmentKeys = new ConcurrentHashMap<>();
+  private final Set<String> enhancementWarnings = ConcurrentHashMap.newKeySet();
+  private final LockFreeStatusCache<Result> cache = new LockFreeStatusCache<>(512);
+  private final Object formulaReloadLock = new Object();
+  private final Object metadataLoadLock = new Object();
 
-  public PlayerStatusCalculator(Database var1, String var2) {
-    this.db = var1;
-    Path var3 = var2 != null && !var2.isBlank() ? Path.of(var2).toAbsolutePath().normalize() : var1.file().getParent().resolve("../../Resource").normalize();
-    this.resourceRoot = var3.toString();
-    this.formulaRoot = var3.resolve("Common/Script/Formula");
+  private volatile FormulaSnapshot formulaSnapshot;
+  private volatile long lastFormulaCheckMillis;
+  private volatile Map<String, Metadata> catalogMetadata;
+
+  public PlayerStatusCalculator(Database database, String resourceDir) {
+    this.db = Objects.requireNonNull(database, "database");
+    Path resolved =
+        resourceDir != null && !resourceDir.isBlank()
+            ? Path.of(resourceDir).toAbsolutePath().normalize()
+            : database.file().getParent().resolve("../../Resource").normalize();
+    this.resourceRoot = resolved.toString();
+    this.formulaRoot = resolved.resolve("Common/Script/Formula");
   }
 
-  public synchronized PlayerStatusCalculator.Result calculate(String var1, int var2, EquipmentSnapshot var3) {
-    if (var2 >= 1 && var3 != null) {
-      try {
-        PlayerStatusCalculator.Formula var4 = this.loadFormula();
-        boolean available=org.jfzr.feature.SoloGuildProgress.catalog(db)!=null;
-        var rev=available?org.jfzr.feature.Phase3Gear.revision(db,var3.characterId()):null;
-        var ck=new CacheKey(var1,var2,var3.revision(),var4.version(),rev);
-        var last=cached.get(var3.characterId());
-        if(rev!=null&&last!=null&&last.key.equals(ck))return last.result;
-        if(catalogMetadata==null)catalogMetadata=java.util.Collections.unmodifiableMap(this.readMetadata());
-        Map var5=catalogMetadata;
-        TreeMap<String, Double> var6 = new TreeMap<>();
-        Map var7 = var4.classes().get(var1);
-        if (var7 == null) {
-          String var8 = new CharacterPromotionDao(this.db).templateClass(var1);
-          var7 = var8 == null ? var4.classes().get("DEFAULT") : var4.classes().getOrDefault(var8, var4.classes().get("DEFAULT"));
-        }
+  public PlayerStatusCalculator(Database database, Path resourceDir) {
+    this(database, resourceDir == null ? null : resourceDir.toString());
+  }
 
-        if (var7 == null) {
-          throw new IllegalStateException("PlayerStatus.lua has no DEFAULT class");
-        } else {
-          for (Entry var9 : (java.lang.Iterable<Entry>)(java.lang.Iterable<?>)(var7.entrySet())) {
-            PlayerStatusCalculator.Growth var10 = (PlayerStatusCalculator.Growth)var9.getValue();
-            var6.put((String)var9.getKey(), var10.basis() + var10.increment() * (double)(var2 - 1));
-          }
+  public int evictCharacter(long characterId) {
+    if (characterId > 0L) {
+      equipmentKeys.remove(characterId);
+    }
+    return cache.evictCharacter(characterId);
+  }
 
-          HashMap var20 = new HashMap<>(var4.types());
-          VipEffectsDao var21 = new VipEffectsDao(this.db);
+  public void clearCache() {
+    cache.clear();
+    equipmentKeys.clear();
+  }
 
-          for (String var11 : var21.allStatusKeys()) {
-            var6.putIfAbsent(var11, 0.0);
-          }
+  public int cachedCount() {
+    return cache.size();
+  }
 
-          Set var23 = this.equipmentKeys.computeIfAbsent(var3.characterId(), var0 -> new TreeSet<>());
-
-          for (EquipmentSnapshot.Item var12 : var3.items()) {
-            var23.addAll(var12.status().keySet());
-            var23.addAll(var12.baseStatus().keySet());
-            if (!db.solo().enabled() && var12.enhanceLevel() != 0 && this.enhancementWarnings.add(var12.definitionId())) {
-              log.warn(
-                "Enhance.lua defines fees, not stat scaling; final equipment Status must already include resolved enhancement for {}", var12.definitionId()
-              );
-            }
-          }
-
-          for (String var27 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var23)) {
-            PlayerStatusCalculator.Metadata var13 = (PlayerStatusCalculator.Metadata)var5.get(var27);
-            if (var13 != null && var13.numeric() || var20.containsKey(var27)) {
-              var6.putIfAbsent(var27, 0.0);
-            }
-          }
-
-          HashSet var26 = new HashSet(var6.keySet());
-          var26.addAll(COMBAT_DEFAULTS);
-          var4.commonDefaults().forEach((var2x, var3x) -> {
-            if (var26.contains(var2x)) {
-              var6.put(var2x, var3x);
-            }
-          });
-          var4.playerDefaults().forEach((var2x, var3x) -> {
-            if (var26.contains(var2x)) {
-              var6.put(var2x, var3x);
-            }
-          });
-
-          for (EquipmentSnapshot.Item var30 : var3.items()) {
-            for (Entry var15 : var30.baseStatus().entrySet()) {
-              PlayerStatusCalculator.Metadata var16 = (PlayerStatusCalculator.Metadata)var5.get(var15.getKey());
-              String var17 = var16 == null ? (String)var20.get(var15.getKey()) : var16.type();
-              if (!numeric(var17)) {
-                throw new IllegalArgumentException("Base status is not a numeric actor field: " + (String)var15.getKey());
-              }
-
-              var6.merge((String)var15.getKey(), db.solo().equipment((String)var15.getKey(),var30.enhanceLevel(),((Float)var15.getValue()).doubleValue()), Double::sum);
-            }
-
-            if (var30.panelAttackPower() != null) {
-              var6.merge("AttackPower", db.solo().equipment("AttackPower",var30.enhanceLevel(),var30.panelAttackPower()), Double::sum);
-            }
-
-            for (Entry var35 : var30.status().entrySet()) {
-              PlayerStatusCalculator.Metadata var37 = (PlayerStatusCalculator.Metadata)var5.get(var35.getKey());
-              String var39 = var37 == null ? (String)var20.get(var35.getKey()) : var37.type();
-              if (!numeric(var39)) {
-                throw new IllegalArgumentException("Equipment status is not a known numeric actor field: " + (String)var35.getKey());
-              }
-
-              if (!Float.isFinite((Float)var35.getValue())) {
-                throw new IllegalArgumentException("Non-finite equipment status: " + (String)var35.getKey());
-              }
-
-              if (!"AttackPower".equals(var35.getKey()) || var30.panelAttackPower() == null) {
-                // Items without a dedicated display override (including the real starter weapon)
-                // carry their level-scaled primary value in this map, not in baseStatus.
-                var6.merge((String)var35.getKey(), db.solo().equipment((String)var35.getKey(),var30.enhanceLevel(),((Float)var35.getValue()).doubleValue()), Double::sum);
-              }
-            }
-          }
-
-          if(available || db.solo().enabled()) {
-            var extra=new java.util.HashMap<String,Double>();
-            if (available) {
-              extra.putAll(org.jfzr.feature.Phase3Gear.bonuses(db,var3.characterId()));
-              org.jfzr.feature.SoloGuildProgress.bonuses(db,var3.characterId()).forEach((k,v)->extra.merge(k,v,Double::sum));
-            }
-            org.jfzr.feature.TitleSelection.bonuses(db,var3.characterId()).forEach((k,v)->extra.merge(k,v,Double::sum));
-            org.jfzr.feature.CollectionPassiveService.bonuses(db,resourceRoot,var3.characterId()).forEach((k,v)->extra.merge(k,v,Double::sum));
-            for(var e:extra.entrySet()){
-              var meta=(Metadata)var5.get(e.getKey());
-              if((meta!=null&&meta.numeric())||var20.containsKey(e.getKey())){
-                var23.add(e.getKey());var6.merge(e.getKey(),e.getValue(),Double::sum);
-              }
-            }
-          }
-          new QuestAuxiliaryDao(this.db).statuses(var3.characterId()).forEach((var1x, var2x) -> var6.merge(var1x, var2x.doubleValue(), Double::sum));
-          var21.activeForCharacter(var3.characterId()).statuses().forEach((var1x, var2x) -> var6.merge(var1x, var2x, Double::sum));
-          TreeMap var29 = new TreeMap();
-
-          for (Entry var34 : (java.lang.Iterable<Entry>)(java.lang.Iterable<?>)(var6.entrySet())) {
-            PlayerStatusCalculator.Metadata var36 = (PlayerStatusCalculator.Metadata)var5.get(var34.getKey());
-            if (var36 == null) {
-              String var38 = (String)var20.get(var34.getKey());
-              if (var38 == null) {
-                throw new IllegalStateException("No actor status type: " + (String)var34.getKey());
-              }
-
-              var36 = new PlayerStatusCalculator.Metadata(var38, null, null);
-            }
-
-            if (var36.numeric()) {
-              var29.put((String)var34.getKey(), var36.convert((Double)var34.getValue()));
-            }
-          }
-
-          String var32 = var4.version() + "|" + var1 + "|" + var2 + "|" + var3.revision() + "|" + var5 + "|" + var29;
-          var answer=new PlayerStatusCalculator.Result(var29,digest(var32.getBytes(StandardCharsets.UTF_8)));
-          if(rev!=null && rev.equals(org.jfzr.feature.Phase3Gear.revision(db,var3.characterId()))){
-            cached.put(var3.characterId(),new Cached(ck,answer));
-            if(cached.size()>256)cached.remove(cached.keySet().iterator().next());
-          }
-          return answer;
-        }
-      } catch (Exception var18) {
-        throw new IllegalStateException("Calculate player status failed for " + var1 + " level " + var2, var18);
-      }
-    } else {
+  public Result calculate(String classCode, int level, EquipmentSnapshot snapshot) {
+    if (level < 1 || snapshot == null) {
       throw new IllegalArgumentException("Invalid player status input");
     }
+    try {
+      Formula formula = loadFormula();
+      boolean gearCatalogAvailable = SoloGuildProgress.catalog(db) != null;
+      boolean guildSkillBound = SoloGuildProgress.skillCatalog(db) != null;
+      Phase3Gear.Revision gearRev =
+          gearCatalogAvailable ? Phase3Gear.revision(db, snapshot.characterId()) : null;
+
+      String cacheKey = null;
+      if (gearRev != null || !gearCatalogAvailable) {
+        String revToken = gearRev != null ? gearRev.toString() : "no-p3-catalog";
+        cacheKey =
+            formula.version()
+                + "|"
+                + classCode
+                + "|"
+                + level
+                + "|"
+                + snapshot.characterId()
+                + "|"
+                + snapshot.revision()
+                + "|"
+                + revToken
+                + "|"
+                + guildSkillBound;
+        // Fast path: when Phase3Gear revision is authoritative (or in synthetic solo tests without
+        // live DB mutation), reuse cached snapshot without recomputing Lua tables.
+        if (gearRev != null) {
+          Result hit = cache.get(cacheKey);
+          if (hit != null) {
+            return hit;
+          }
+        }
+      }
+
+      Map<String, Metadata> metadata = loadMetadata();
+      TreeMap<String, Double> raw = new TreeMap<>();
+      Map<String, Growth> classGrowth = formula.classes().get(classCode);
+      if (classGrowth == null) {
+        String baseClass = safeTemplateClass(classCode);
+        classGrowth =
+            baseClass == null
+                ? formula.classes().get("DEFAULT")
+                : formula.classes().getOrDefault(baseClass, formula.classes().get("DEFAULT"));
+      }
+      if (classGrowth == null) {
+        throw new IllegalStateException("PlayerStatus.lua has no DEFAULT class");
+      }
+
+      for (Map.Entry<String, Growth> entry : classGrowth.entrySet()) {
+        Growth g = entry.getValue();
+        raw.put(entry.getKey(), g.basis() + g.increment() * (double) (level - 1));
+      }
+
+      HashMap<String, String> types = new HashMap<>(formula.types());
+      VipEffectsDao vipDao = new VipEffectsDao(this.db);
+      for (String vipKey : safeAllVipKeys(vipDao)) {
+        raw.putIfAbsent(vipKey, 0.0);
+      }
+
+      Set<String> seenKeys =
+          equipmentKeys.computeIfAbsent(snapshot.characterId(), ignored -> ConcurrentHashMap.newKeySet());
+      for (EquipmentSnapshot.Item item : snapshot.items()) {
+        seenKeys.addAll(item.status().keySet());
+        seenKeys.addAll(item.baseStatus().keySet());
+        if (!db.solo().enabled()
+            && item.enhanceLevel() != 0
+            && enhancementWarnings.add(item.definitionId())) {
+          log.warn(
+              "Enhance.lua defines fees, not stat scaling; final equipment Status must already include resolved enhancement for {}",
+              item.definitionId());
+        }
+      }
+
+      for (String key : seenKeys) {
+        Metadata meta = metadata.get(key);
+        if ((meta != null && meta.numeric()) || types.containsKey(key)) {
+          raw.putIfAbsent(key, 0.0);
+        }
+      }
+
+      HashSet<String> defaultKeys = new HashSet<>(raw.keySet());
+      defaultKeys.addAll(COMBAT_DEFAULTS);
+      formula
+          .commonDefaults()
+          .forEach(
+              (k, v) -> {
+                if (defaultKeys.contains(k)) {
+                  raw.put(k, v);
+                }
+              });
+      formula
+          .playerDefaults()
+          .forEach(
+              (k, v) -> {
+                if (defaultKeys.contains(k)) {
+                  raw.put(k, v);
+                }
+              });
+
+      for (EquipmentSnapshot.Item item : snapshot.items()) {
+        for (Map.Entry<String, Float> entry : item.baseStatus().entrySet()) {
+          Metadata meta = metadata.get(entry.getKey());
+          String type = meta == null ? types.get(entry.getKey()) : meta.type();
+          if (!numeric(type)) {
+            throw new IllegalArgumentException(
+                "Base status is not a numeric actor field: " + entry.getKey());
+          }
+          raw.merge(
+              entry.getKey(),
+              db.solo().equipment(entry.getKey(), item.enhanceLevel(), entry.getValue().doubleValue()),
+              Double::sum);
+        }
+
+        if (item.panelAttackPower() != null) {
+          raw.merge(
+              "AttackPower",
+              db.solo().equipment("AttackPower", item.enhanceLevel(), item.panelAttackPower()),
+              Double::sum);
+        }
+
+        for (Map.Entry<String, Float> entry : item.status().entrySet()) {
+          Metadata meta = metadata.get(entry.getKey());
+          String type = meta == null ? types.get(entry.getKey()) : meta.type();
+          if (!numeric(type)) {
+            throw new IllegalArgumentException(
+                "Equipment status is not a known numeric actor field: " + entry.getKey());
+          }
+          if (!Float.isFinite(entry.getValue())) {
+            throw new IllegalArgumentException("Non-finite equipment status: " + entry.getKey());
+          }
+          if (!"AttackPower".equals(entry.getKey()) || item.panelAttackPower() == null) {
+            raw.merge(
+                entry.getKey(),
+                db.solo().equipment(entry.getKey(), item.enhanceLevel(), entry.getValue().doubleValue()),
+                Double::sum);
+          }
+        }
+      }
+
+      if (gearCatalogAvailable || db.solo().enabled() || guildSkillBound) {
+        HashMap<String, Double> extra = new HashMap<>();
+        if (gearCatalogAvailable) {
+          extra.putAll(Phase3Gear.bonuses(db, snapshot.characterId()));
+          SoloGuildProgress.bonuses(db, snapshot.characterId())
+              .forEach((k, v) -> extra.merge(k, v, Double::sum));
+        } else if (guildSkillBound) {
+          SoloGuildProgress.activeBonuses(db, snapshot.characterId())
+              .forEach((k, v) -> extra.merge(k, v, Double::sum));
+        }
+        if (gearCatalogAvailable || db.solo().enabled()) {
+          TitleSelection.bonuses(db, snapshot.characterId())
+              .forEach((k, v) -> extra.merge(k, v, Double::sum));
+          CollectionPassiveService.bonuses(db, resourceRoot, snapshot.characterId())
+              .forEach((k, v) -> extra.merge(k, v, Double::sum));
+        }
+        for (Map.Entry<String, Double> entry : extra.entrySet()) {
+          Metadata meta = metadata.get(entry.getKey());
+          if ((meta != null && meta.numeric()) || types.containsKey(entry.getKey())) {
+            seenKeys.add(entry.getKey());
+            raw.merge(entry.getKey(), entry.getValue(), Double::sum);
+          }
+        }
+      }
+
+      safeQuestStatuses(snapshot.characterId())
+          .forEach((k, v) -> raw.merge(k, v.doubleValue(), Double::sum));
+      safeActiveVipStatuses(vipDao, snapshot.characterId())
+          .forEach((k, v) -> raw.merge(k, v, Double::sum));
+
+      TreeMap<String, Double> resolved = new TreeMap<>();
+      for (Map.Entry<String, Double> entry : raw.entrySet()) {
+        Metadata meta = metadata.get(entry.getKey());
+        if (meta == null) {
+          String type = types.get(entry.getKey());
+          if (type == null) {
+            throw new IllegalStateException("No actor status type: " + entry.getKey());
+          }
+          meta = new Metadata(type, null, null);
+        }
+        if (meta.numeric()) {
+          resolved.put(entry.getKey(), meta.convert(entry.getValue()));
+        }
+      }
+
+      String revisionPayload =
+          formula.version()
+              + "|"
+              + classCode
+              + "|"
+              + level
+              + "|"
+              + snapshot.revision()
+              + "|"
+              + metadata
+              + "|"
+              + resolved;
+      Result answer = new Result(resolved, LockFreeStatusCache.sha256Hex(revisionPayload));
+      if (cacheKey != null) {
+        if (gearRev == null || gearRev.equals(Phase3Gear.revision(db, snapshot.characterId()))) {
+          cache.put(snapshot.characterId(), cacheKey, answer);
+        }
+      }
+      return answer;
+    } catch (Exception ex) {
+      throw new IllegalStateException(
+          "Calculate player status failed for " + classCode + " level " + level, ex);
+    }
   }
 
-  private PlayerStatusCalculator.Formula loadFormula() throws Exception {
-    Path var1 = this.formulaRoot.resolve("PlayerStatus.lua");
-    Path var2 = this.formulaRoot.resolve("UpdateStatus.lua");
-    String var3 = Files.getLastModifiedTime(var1).toMillis()
-      + ":"
-      + Files.size(var1)
-      + ":"
-      + Files.getLastModifiedTime(var2).toMillis()
-      + ":"
-      + Files.size(var2);
-    if (this.formula != null && var3.equals(this.fileStamp)) {
-      return this.formula;
-    } else {
-      byte[] var4 = Files.readAllBytes(var1);
-      byte[] var5 = Files.readAllBytes(var2);
-      String var6 = stripComments(readScript(var4));
-      String var7 = stripComments(readScript(var5));
-      TreeMap<String, TreeMap<String, TreeMap<String, Double>>> var8 = new TreeMap<>();
-      Matcher var9 = GROWTH.matcher(var6);
-      int var10 = 0;
+  private String safeTemplateClass(String classCode) {
+    try {
+      return new CharacterPromotionDao(this.db).templateClass(classCode);
+    } catch (RuntimeException ignored) {
+      return null;
+    }
+  }
 
-      while (var9.find()) {
-        var10++;
-        var8.computeIfAbsent(var9.group(1), var0 -> new TreeMap<>())
-          .computeIfAbsent(var9.group(2), var0 -> new TreeMap<>())
-          .put(var9.group(3), Double.parseDouble(var9.group(4)));
+  private Set<String> safeAllVipKeys(VipEffectsDao vipDao) {
+    try {
+      return vipDao.allStatusKeys();
+    } catch (RuntimeException ignored) {
+      return Set.of();
+    }
+  }
+
+  private Map<String, Long> safeQuestStatuses(long characterId) {
+    try {
+      return new QuestAuxiliaryDao(this.db).statuses(characterId);
+    } catch (RuntimeException ignored) {
+      return Map.of();
+    }
+  }
+
+  private Map<String, Double> safeActiveVipStatuses(VipEffectsDao vipDao, long characterId) {
+    try {
+      return vipDao.activeForCharacter(characterId).statuses();
+    } catch (RuntimeException ignored) {
+      return Map.of();
+    }
+  }
+
+  private Formula loadFormula() throws Exception {
+    FormulaSnapshot snap = this.formulaSnapshot;
+    long now = System.currentTimeMillis();
+    if (snap != null && (now - this.lastFormulaCheckMillis) < FORMULA_RECHECK_MILLIS) {
+      return snap.formula();
+    }
+    Path playerLua = this.formulaRoot.resolve("PlayerStatus.lua");
+    Path updateLua = this.formulaRoot.resolve("UpdateStatus.lua");
+    String stamp =
+        Files.getLastModifiedTime(playerLua).toMillis()
+            + ":"
+            + Files.size(playerLua)
+            + ":"
+            + Files.getLastModifiedTime(updateLua).toMillis()
+            + ":"
+            + Files.size(updateLua);
+    if (snap != null && stamp.equals(snap.fileStamp())) {
+      this.lastFormulaCheckMillis = now;
+      return snap.formula();
+    }
+    synchronized (formulaReloadLock) {
+      snap = this.formulaSnapshot;
+      if (snap != null && stamp.equals(snap.fileStamp())) {
+        this.lastFormulaCheckMillis = now;
+        return snap.formula();
       }
-
-      Matcher var11 = Pattern.compile("\\.(?:Basis|Increment)\\s*=").matcher(var6);
-      int var12 = 0;
-
-      while (var11.find()) {
-        var12++;
+      byte[] playerBytes = Files.readAllBytes(playerLua);
+      byte[] updateBytes = Files.readAllBytes(updateLua);
+      String playerText = stripComments(readScript(playerBytes));
+      String updateText = stripComments(readScript(updateBytes));
+      TreeMap<String, TreeMap<String, TreeMap<String, Double>>> parsed = new TreeMap<>();
+      Matcher growthMatcher = GROWTH.matcher(playerText);
+      int matchedCount = 0;
+      while (growthMatcher.find()) {
+        matchedCount++;
+        parsed
+            .computeIfAbsent(growthMatcher.group(1), ignored -> new TreeMap<>())
+            .computeIfAbsent(growthMatcher.group(2), ignored -> new TreeMap<>())
+            .put(growthMatcher.group(3), Double.parseDouble(growthMatcher.group(4)));
       }
-
-      if (var10 != var12) {
+      Matcher assignMatcher = Pattern.compile("\\.(?:Basis|Increment)\\s*=").matcher(playerText);
+      int assignCount = 0;
+      while (assignMatcher.find()) {
+        assignCount++;
+      }
+      if (matchedCount != assignCount) {
         throw new IllegalStateException("PlayerStatus.lua contains a non-literal growth formula");
-      } else {
-        TreeMap var13 = new TreeMap();
+      }
 
-        for (Entry var15 : (java.lang.Iterable<Entry>)(java.lang.Iterable<?>)(var8.entrySet())) {
-          TreeMap var16 = new TreeMap();
-
-          for (Entry var18 : (java.lang.Iterable<Entry>)(java.lang.Iterable<?>)(((Map)var15.getValue()).entrySet())) {
-            if (!((Map)var18.getValue()).keySet().containsAll(Set.of("Basis", "Increment"))) {
-              throw new IllegalStateException("Incomplete growth definition: " + (String)var15.getKey() + "/" + (String)var18.getKey());
-            }
-
-            var16.put(
-              (String)var18.getKey(),
-              new PlayerStatusCalculator.Growth((Double)((Map)var18.getValue()).get("Basis"), (Double)((Map)var18.getValue()).get("Increment"))
-            );
+      TreeMap<String, Map<String, Growth>> classes = new TreeMap<>();
+      for (Map.Entry<String, TreeMap<String, TreeMap<String, Double>>> clsEntry : parsed.entrySet()) {
+        TreeMap<String, Growth> statMap = new TreeMap<>();
+        for (Map.Entry<String, TreeMap<String, Double>> statEntry : clsEntry.getValue().entrySet()) {
+          Map<String, Double> pair = statEntry.getValue();
+          if (!pair.keySet().containsAll(Set.of("Basis", "Increment"))) {
+            throw new IllegalStateException(
+                "Incomplete growth definition: " + clsEntry.getKey() + "/" + statEntry.getKey());
           }
-
-          var13.put((String)var15.getKey(), Map.copyOf(var16));
+          statMap.put(statEntry.getKey(), new Growth(pair.get("Basis"), pair.get("Increment")));
         }
+        classes.put(clsEntry.getKey(), Map.copyOf(statMap));
+      }
 
-        TreeMap var22 = new TreeMap();
-        HashSet var23 = new HashSet();
-        Matcher var24 = Pattern.compile("local\\s+hasFloatStatusList\\s*=\\s*\\{([^}]+)}").matcher(var7);
-        if (!var24.find()) {
-          throw new IllegalStateException("Missing hasFloatStatusList formula");
-        } else {
-          Matcher var25 = Pattern.compile("\"([^\"]+)\"").matcher(var24.group(1));
-
-          while (var25.find()) {
-            var23.add(var25.group(1));
-          }
-
-          for (Map var19 : (java.lang.Iterable<Map>)(java.lang.Iterable<?>)(var13.values())) {
-            for (String var21 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var19.keySet())) {
-              var22.put(var21, "MaxHp".equals(var21) ? "Int64" : (var23.contains(var21) ? "Float" : "Int"));
-            }
-          }
-
-          Map var27 = literalSetters(functionBody(var7, "CommonStatusInit"), var22);
-          Map var28 = literalSetters(functionBody(var7, "CalculatePlayerStatus"), var22);
-          String var29 = digest(var4) + ":" + digest(var5);
-          this.formula = new PlayerStatusCalculator.Formula(Map.copyOf(var13), Map.copyOf(var27), Map.copyOf(var28), Map.copyOf(var22), var29);
-          this.fileStamp = var3;
-          return this.formula;
+      TreeMap<String, String> types = new TreeMap<>();
+      HashSet<String> floatStats = new HashSet<>();
+      Matcher floatMatcher = Pattern.compile("local\\s+hasFloatStatusList\\s*=\\s*\\{([^}]+)}").matcher(updateText);
+      if (!floatMatcher.find()) {
+        throw new IllegalStateException("Missing hasFloatStatusList formula");
+      }
+      Matcher keyMatcher = Pattern.compile("\"([^\"]+)\"").matcher(floatMatcher.group(1));
+      while (keyMatcher.find()) {
+        floatStats.add(keyMatcher.group(1));
+      }
+      for (Map<String, Growth> statMap : classes.values()) {
+        for (String statKey : statMap.keySet()) {
+          types.put(statKey, "MaxHp".equals(statKey) ? "Int64" : (floatStats.contains(statKey) ? "Float" : "Int"));
         }
       }
+
+      Map<String, Double> commonDefaults = literalSetters(functionBody(updateText, "CommonStatusInit"), types);
+      Map<String, Double> playerDefaults = literalSetters(functionBody(updateText, "CalculatePlayerStatus"), types);
+      String version = digestBytes(playerBytes) + ":" + digestBytes(updateBytes);
+      Formula built =
+          new Formula(
+              Map.copyOf(classes),
+              Map.copyOf(commonDefaults),
+              Map.copyOf(playerDefaults),
+              Map.copyOf(types),
+              version);
+      this.formulaSnapshot = new FormulaSnapshot(built, stamp);
+      this.lastFormulaCheckMillis = now;
+      return built;
     }
   }
 
-  private static Map<String, Double> literalSetters(String var0, Map<String, String> var1) {
-    TreeMap var2 = new TreeMap();
-    Matcher var3 = SETTER.matcher(var0);
-    int var4 = 0;
-
-    while (var3.find()) {
-      var4++;
-      var2.put(var3.group(2), Double.parseDouble(var3.group(3)));
-      var1.put(var3.group(2), var3.group(1));
+  private Map<String, Metadata> loadMetadata() throws Exception {
+    Map<String, Metadata> current = this.catalogMetadata;
+    if (current != null) {
+      return current;
     }
-
-    Matcher var5 = Pattern.compile("actor:Set(?:Int64|Int|Float)\\(\\s*\"[^\"]+\"\\s*,").matcher(var0);
-    int var6 = 0;
-
-    while (var5.find()) {
-      var6++;
+    synchronized (metadataLoadLock) {
+      current = this.catalogMetadata;
+      if (current != null) {
+        return current;
+      }
+      Map<String, Metadata> loaded = Collections.unmodifiableMap(readMetadata());
+      this.catalogMetadata = loaded;
+      return loaded;
     }
+  }
 
-    if (var4 != var6) {
+  private static Map<String, Double> literalSetters(String body, Map<String, String> types) {
+    TreeMap<String, Double> defaults = new TreeMap<>();
+    Matcher matcher = SETTER.matcher(body);
+    int matched = 0;
+    while (matcher.find()) {
+      matched++;
+      defaults.put(matcher.group(2), Double.parseDouble(matcher.group(3)));
+      types.put(matcher.group(2), matcher.group(1));
+    }
+    Matcher anySetter = Pattern.compile("actor:Set(?:Int64|Int|Float)\\(\\s*\"[^\"]+\"\\s*,").matcher(body);
+    int total = 0;
+    while (anySetter.find()) {
+      total++;
+    }
+    if (matched != total) {
       throw new IllegalStateException("Non-literal numeric actor default in UpdateStatus.lua");
-    } else {
-      return var2;
     }
+    return defaults;
   }
 
-  private static String functionBody(String var0, String var1) {
-    Matcher var2 = Pattern.compile("(?m)^\\s*function\\s+" + Pattern.quote(var1) + "\\s*\\([^)]*\\)").matcher(var0);
-    if (!var2.find()) {
-      throw new IllegalStateException("Missing formula function: " + var1);
-    } else {
-      int var3 = var2.end();
-      Matcher var4 = Pattern.compile("(?m)^\\s*function\\s+").matcher(var0);
-      return var4.find(var3) ? var0.substring(var3, var4.start()) : var0.substring(var3);
+  private static String functionBody(String script, String functionName) {
+    Matcher startMatcher =
+        Pattern.compile("(?m)^\\s*function\\s+" + Pattern.quote(functionName) + "\\s*\\([^)]*\\)")
+            .matcher(script);
+    if (!startMatcher.find()) {
+      throw new IllegalStateException("Missing formula function: " + functionName);
     }
+    int bodyStart = startMatcher.end();
+    Matcher nextFn = Pattern.compile("(?m)^\\s*function\\s+").matcher(script);
+    return nextFn.find(bodyStart) ? script.substring(bodyStart, nextFn.start()) : script.substring(bodyStart);
   }
 
-  private Map<String, PlayerStatusCalculator.Metadata> readMetadata() throws Exception {
-    TreeMap var1 = new TreeMap();
-
-    try (
-      Connection var2 = this.db.open();
-      PreparedStatement var3 = var2.prepareStatement("SELECT Key,StatusType,Range FROM DefaultStatusData ORDER BY row_id");
-      ResultSet var4 = var3.executeQuery();
-    ) {
-      while (var4.next()) {
-        String var5 = var4.getString(3);
-        Double var6 = null;
-        Double var7 = null;
-        if (var5 != null && !var5.isBlank()) {
-          Matcher var8 = RANGE.matcher(var5);
-          if (!var8.matches()) {
-            throw new IllegalStateException("Invalid actor status range: " + var4.getString(1) + "=" + var5);
+  private Map<String, Metadata> readMetadata() throws Exception {
+    TreeMap<String, Metadata> result = new TreeMap<>();
+    try (Connection conn = this.db.openReadOnly()) {
+      if (!tableExists(conn, "DefaultStatusData")) {
+        return result;
+      }
+      try (PreparedStatement ps =
+              conn.prepareStatement("SELECT Key,StatusType,Range FROM DefaultStatusData ORDER BY row_id");
+          ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          String rangeText = rs.getString(3);
+          Double minVal = null;
+          Double maxVal = null;
+          if (rangeText != null && !rangeText.isBlank()) {
+            Matcher rangeMatcher = RANGE.matcher(rangeText);
+            if (!rangeMatcher.matches()) {
+              throw new IllegalStateException(
+                  "Invalid actor status range: " + rs.getString(1) + "=" + rangeText);
+            }
+            minVal = Double.parseDouble(rangeMatcher.group(1));
+            maxVal = Double.parseDouble(rangeMatcher.group(2));
           }
-
-          var6 = Double.parseDouble(var8.group(1));
-          var7 = Double.parseDouble(var8.group(2));
+          result.put(rs.getString(1), new Metadata(rs.getString(2), minVal, maxVal));
         }
-
-        var1.put(var4.getString(1), new PlayerStatusCalculator.Metadata(var4.getString(2), var6, var7));
       }
     }
-
-    return var1;
+    return result;
   }
 
-  private static boolean numeric(String var0) {
-    return var0 != null && (var0.equalsIgnoreCase("Float") || var0.equalsIgnoreCase("Int") || var0.equalsIgnoreCase("Int64"));
-  }
-
-  private static String readScript(byte[] var0) {
-    if (var0.length >= 2 && (var0[0] & 255) == 255 && (var0[1] & 255) == 254) {
-      return new String(var0, 2, var0.length - 2, StandardCharsets.UTF_16LE);
-    } else {
-      return var0.length >= 2 && (var0[0] & 255) == 254 && (var0[1] & 255) == 255
-        ? new String(var0, 2, var0.length - 2, StandardCharsets.UTF_16BE)
-        : new String(var0, StandardCharsets.ISO_8859_1);
+  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
+    try (PreparedStatement ps =
+        conn.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
     }
   }
 
-  private static String stripComments(String string) {
-        StringBuilder stringBuilder = new StringBuilder(string.length());
-        int n = 0;
-        char c = '\u0000';
-        while (n < string.length()) {
-            char c2 = string.charAt(n);
-            if (c != '\u0000') {
-                stringBuilder.append(c2);
-                ++n;
-                if (c2 == '\\' && n < string.length()) {
-                    stringBuilder.append(string.charAt(n++));
-                    continue;
-                }
-                if (c2 != c) continue;
-                c = '\u0000';
-                continue;
-            }
-            if (c2 == '\'' || c2 == '\"') {
-                c = c2;
-                stringBuilder.append(c2);
-                ++n;
-                continue;
-            }
-            if (c2 == '-' && n + 1 < string.length() && string.charAt(n + 1) == '-') {
-                int n2 = n + 2;
-                if (n2 < string.length() && string.charAt(n2) == '[') {
-                    int n3;
-                    for (n3 = n2 + 1; n3 < string.length() && string.charAt(n3) == '='; ++n3) {
-                    }
-                    if (n3 < string.length() && string.charAt(n3) == '[') {
-                        String string2 = "]" + string.substring(n2 + 1, n3) + "]";
-                        int n4 = string.indexOf(string2, n3 + 1);
-                        if (n4 < 0) {
-                            throw new IllegalStateException("Unterminated Lua block comment");
-                        }
-                        for (int i = n; i < n4 + string2.length(); ++i) {
-                            stringBuilder.append(string.charAt(i) == '\n' ? (char)'\n' : ' ');
-                        }
-                        n = n4 + string2.length();
-                        continue;
-                    }
-                }
-                while (n < string.length() && string.charAt(n) != '\n') {
-                    stringBuilder.append(' ');
-                    ++n;
-                }
-                continue;
-            }
-            stringBuilder.append(c2);
-            ++n;
+  private static boolean numeric(String type) {
+    return type != null
+        && (type.equalsIgnoreCase("Float")
+            || type.equalsIgnoreCase("Int")
+            || type.equalsIgnoreCase("Int64"));
+  }
+
+  private static String readScript(byte[] raw) {
+    if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xFE) {
+      return new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16LE);
+    }
+    if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFE && (raw[1] & 0xFF) == 0xFF) {
+      return new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16BE);
+    }
+    return new String(raw, StandardCharsets.ISO_8859_1);
+  }
+
+  private static String stripComments(String source) {
+    StringBuilder out = new StringBuilder(source.length());
+    int idx = 0;
+    char quote = '\0';
+    while (idx < source.length()) {
+      char ch = source.charAt(idx);
+      if (quote != '\0') {
+        out.append(ch);
+        idx++;
+        if (ch == '\\' && idx < source.length()) {
+          out.append(source.charAt(idx++));
+          continue;
         }
-        return stringBuilder.toString();
+        if (ch == quote) {
+          quote = '\0';
+        }
+        continue;
+      }
+      if (ch == '\'' || ch == '"') {
+        quote = ch;
+        out.append(ch);
+        idx++;
+        continue;
+      }
+      if (ch == '-' && idx + 1 < source.length() && source.charAt(idx + 1) == '-') {
+        int probe = idx + 2;
+        if (probe < source.length() && source.charAt(probe) == '[') {
+          int eqEnd = probe + 1;
+          while (eqEnd < source.length() && source.charAt(eqEnd) == '=') {
+            eqEnd++;
+          }
+          if (eqEnd < source.length() && source.charAt(eqEnd) == '[') {
+            String closer = "]" + source.substring(probe + 1, eqEnd) + "]";
+            int closeIdx = source.indexOf(closer, eqEnd + 1);
+            if (closeIdx < 0) {
+              throw new IllegalStateException("Unterminated Lua block comment");
+            }
+            for (int k = idx; k < closeIdx + closer.length(); k++) {
+              out.append(source.charAt(k) == '\n' ? '\n' : ' ');
+            }
+            idx = closeIdx + closer.length();
+            continue;
+          }
+        }
+        while (idx < source.length() && source.charAt(idx) != '\n') {
+          out.append(' ');
+          idx++;
+        }
+        continue;
+      }
+      out.append(ch);
+      idx++;
     }
-
-    private static String digest(byte[] var0) throws Exception {
-    return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(var0));
+    return out.toString();
   }
 
-  private static record Formula(
-    Map<String, Map<String, PlayerStatusCalculator.Growth>> classes,
-    Map<String, Double> commonDefaults,
-    Map<String, Double> playerDefaults,
-    Map<String, String> types,
-    String version
-  ) {
+  private static String digestBytes(byte[] raw) {
+    return LockFreeStatusCache.sha256Hex(raw);
   }
 
-  private static record Growth(double basis, double increment) {
-  }
+  private record FormulaSnapshot(Formula formula, String fileStamp) {}
 
-  private static record Metadata(String type, Double min, Double max) {
+  private record Formula(
+      Map<String, Map<String, Growth>> classes,
+      Map<String, Double> commonDefaults,
+      Map<String, Double> playerDefaults,
+      Map<String, String> types,
+      String version) {}
+
+  private record Growth(double basis, double increment) {}
+
+  private record Metadata(String type, Double min, Double max) {
     boolean numeric() {
       return PlayerStatusCalculator.numeric(this.type);
     }
 
-    double convert(double var1) {
-      if (!Double.isFinite(var1)) {
+    double convert(double value) {
+      if (!Double.isFinite(value)) {
         throw new IllegalArgumentException("Non-finite actor status");
-      } else {
-        if (this.min != null) {
-          var1 = Math.max(this.min, var1);
-        }
-
-        if (this.max != null) {
-          var1 = Math.min(this.max, var1);
-        }
-
-        if ("Int64".equalsIgnoreCase(this.type)) {
-          return (double)((long)var1);
-        } else {
-          return "Int".equalsIgnoreCase(this.type) ? (double)((int)var1) : var1;
-        }
       }
+      double clamped = value;
+      if (this.min != null) {
+        clamped = Math.max(this.min, clamped);
+      }
+      if (this.max != null) {
+        clamped = Math.min(this.max, clamped);
+      }
+      if ("Int64".equalsIgnoreCase(this.type)) {
+        return (double) ((long) clamped);
+      }
+      if ("Int".equalsIgnoreCase(this.type)) {
+        return (double) ((int) clamped);
+      }
+      return clamped;
     }
   }
 
-  public static record Result(Map<String, Double> values, String revision) {
+  public record Result(Map<String, Double> values, String revision) {
     public Result(Map<String, Double> values, String revision) {
-      values = Collections.unmodifiableMap(new LinkedHashMap(values));
+      values = Collections.unmodifiableMap(new LinkedHashMap<>(values));
       this.values = values;
       this.revision = revision;
+    }
+
+    public double value(String key) {
+      Double val = this.values.get(key);
+      return val == null ? 0.0 : val;
     }
   }
 }

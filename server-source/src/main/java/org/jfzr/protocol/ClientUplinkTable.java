@@ -48,7 +48,7 @@ public final class ClientUplinkTable {
     put(54234, 1, "ToServer::DailyTodoSystem::RequestDailyTodoComplete", "Verified once-mission completion");
     put(41269, 1, "ToServer::RankSystem::GetWeeklyDpsTopRankersName", "No offline global ranking entrants");
     put(19385, 0, "ToServer::RankSystem::GetWorldBossReward", "Native identity verified; reward state contract pending");
-    put(50006, 0, "ToServer::RankSystem::GetWorldBossInfo", "Native identity verified; arena behavior pending");
+    put(50006, 1, "ToServer::RankSystem::GetWorldBossInfo", "Phase 5 persisted world boss state (P5ProtocolRouter)");
     put(19958, 0, "Both::DeadlySkillSystem::DeadlySkillModeChangePacket", "Not a standalone offline query");
     put(63650, 0, "Both::ActionSystem::VillageActionSyncPacket", "Not a standalone offline query");
     put(12058, 1, "ToServer::PvpSystem::GetPvpTournamentFinalPlayerIds", "No local tournament finalists");

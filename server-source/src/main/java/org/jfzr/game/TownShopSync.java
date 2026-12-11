@@ -51,7 +51,9 @@ public final class TownShopSync {
               long price=r.getLong(3);if(r.wasNull()||price<0){if(!db.solo().enabled())throw new IllegalArgumentException("No supported canonical selling price");
                 price=org.jfzr.balance.SoloEconomy.sell(r.getInt(6),r.getString(5),r.getString(4));}
               if(price<=0)throw new IllegalArgumentException("Unsellable item");
-              long instance=r.getLong(1);int count=r.getInt(2);wallet=Math.addExact(wallet,Math.multiplyExact(price,n));if(wallet>Integer.MAX_VALUE)throw new IllegalArgumentException("Native gold bound");
+              long instance=r.getLong(1);int count=r.getInt(2);
+              if(org.jfzr.feature.p5.P5FeatureService.isItemLocked(c,id,instance))throw new IllegalArgumentException("Locked item cannot be sold");
+              wallet=Math.addExact(wallet,Math.multiplyExact(price,n));if(wallet>Integer.MAX_VALUE)throw new IllegalArgumentException("Native gold bound");
               long sale=org.jfzr.economy.BuyBackService.remember(c,id,vendor,instance,n,price);
               if(db.solo().enabled())org.jfzr.economy.RebuyWire.capture(c,sale,id,instance,n);
               if(count==n){

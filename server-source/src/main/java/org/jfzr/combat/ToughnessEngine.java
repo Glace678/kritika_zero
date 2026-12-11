@@ -100,6 +100,10 @@ public final class ToughnessEngine {
     public synchronized Snapshot snapshot(int serial,long now) {
         advance(now);Target t=targets.get(serial);return t==null?null:sample(t);
     }
+    /** Read-only view of native SDB/XML TG_* status fields captured for a registered target. */
+    public synchronized Map<String,String> targetNativeValues(int serial) {
+        Target t=targets.get(serial);return t==null||t.values==null?Map.of():t.values;
+    }
     public synchronized double multiplier(int serial,long now) {
         Snapshot s=snapshot(serial,now);return s==null?1:s.damageMultiplier();
     }

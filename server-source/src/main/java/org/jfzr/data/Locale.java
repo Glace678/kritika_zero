@@ -6,112 +6,163 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+/**
+ * Lock-free localized string table backed by an immutable volatile Map snapshot.
+ */
 public final class Locale {
   private static final Logger log = LoggerFactory.getLogger(Locale.class);
   private static volatile Map<String, String> MAP = Map.of();
   private static volatile boolean loaded;
-  private static volatile java.util.concurrent.CountDownLatch loadingLatch;
+  private static volatile CountDownLatch loadingLatch;
+  private static volatile Thread loadingThread;
 
-  private Locale() {
-  }
+  private Locale() {}
 
   public static synchronized void preloadAsync(String root) {
-    if (loaded || loadingLatch != null) return;
-    var latch = new java.util.concurrent.CountDownLatch(1);
+    if (loaded || loadingLatch != null) {
+      return;
+    }
+    CountDownLatch latch = new CountDownLatch(1);
     loadingLatch = latch;
-    Thread worker = new Thread(() -> {
-      try { loadSync(root); }
-      finally { synchronized (Locale.class) { loadingLatch = null; latch.countDown(); } }
-    }, "jfzr-locale-loader");
+    Thread worker =
+        new Thread(
+            () -> {
+              try {
+                loadSync(root);
+              } finally {
+                synchronized (Locale.class) {
+                  loadingLatch = null;
+                  loadingThread = null;
+                  latch.countDown();
+                }
+              }
+            },
+            "jfzr-locale-loader");
     worker.setDaemon(true);
+    loadingThread = worker;
     worker.start();
   }
 
-  private static void awaitLoaded() {
-    var latch = loadingLatch;
-    if (latch == null) return;
-    boolean interrupted = false;
-    for (;;) {
-      try { latch.await(); break; }
-      catch (InterruptedException ignored) { interrupted = true; }
+  public static synchronized Thread loadAsync(Path resourceRoot) {
+    if (resourceRoot != null) {
+      preloadAsync(resourceRoot.toString());
     }
-    if (interrupted) Thread.currentThread().interrupt();
+    Thread active = loadingThread;
+    if (active != null) {
+      return active;
+    }
+    Thread done = new Thread(() -> {}, "jfzr-locale-ready");
+    done.setDaemon(true);
+    done.start();
+    return done;
+  }
+
+  private static void awaitLoaded() {
+    CountDownLatch latch = loadingLatch;
+    if (latch == null) {
+      return;
+    }
+    boolean interrupted = false;
+    while (true) {
+      try {
+        latch.await();
+        break;
+      } catch (InterruptedException ignored) {
+        interrupted = true;
+      }
+    }
+    if (interrupted) {
+      Thread.currentThread().interrupt();
+    }
   }
 
   public static void load(String root) {
-    for (;;) {
+    while (true) {
       synchronized (Locale.class) {
-        if (loaded) return;
-        if (loadingLatch == null) { loadSync(root); return; }
+        if (loaded) {
+          return;
+        }
+        if (loadingLatch == null) {
+          loadSync(root);
+          return;
+        }
       }
       awaitLoaded();
     }
   }
 
-  private static void loadSync(String var0) {
-    if (!loaded) {
-      Path var1 = Path.of(var0).resolve("Common").resolve("Database").resolve("FontConfig_zh-Hans.txt");
-      if (!Files.isRegularFile(var1)) {
-        log.warn(
-          "\u4e2d\u6587\u672c\u5730\u5316\u6587\u4ef6\u4e0d\u5b58\u5728: {} \u2014\u2014 \u4e2d\u6587\u540d\u5c06\u4e0d\u53ef\u7528", var1.toAbsolutePath()
-        );
-      } else {
-        long var2 = System.currentTimeMillis();
-        int var4 = 0;
-        Map<String, String> parsed = new java.util.HashMap<>(400_000);
+  public static void load(Path root) {
+    if (root != null) {
+      load(root.toString());
+    }
+  }
 
-        String var6;
-        try (BufferedReader var5 = new BufferedReader(new InputStreamReader(Files.newInputStream(var1), StandardCharsets.UTF_8), 1048576)) {
-          while ((var6 = var5.readLine()) != null) {
-            if (var6.length() >= 8 && var6.startsWith("tr ")) {
-              int var7 = var6.indexOf(34);
-              int var8 = var6.indexOf(34, var7 + 1);
-              if (var7 >= 0 && var8 >= 0) {
-                int var9 = var6.indexOf(61, var8);
-                if (var9 >= 0) {
-                  int var10 = var6.indexOf(34, var9);
-                  if (var10 >= 0) {
-                    int var11 = var6.lastIndexOf(34);
-                    if (var11 > var10) {
-                      String var12 = var6.substring(var7 + 1, var8);
-                      String var13 = var6.substring(var10 + 1, var11).replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\");
-                      if (!var12.isEmpty()) {
-                        parsed.put(var12, var13);
-                        var4++;
-                      }
-                    }
+  private static void loadSync(String rootDir) {
+    if (loaded || rootDir == null || rootDir.isBlank()) {
+      return;
+    }
+    Path file = Path.of(rootDir).resolve("Common").resolve("Database").resolve("FontConfig_zh-Hans.txt");
+    if (!Files.isRegularFile(file)) {
+      log.warn("中文本地化文件不存在: {} —— 中文名将不可用", file.toAbsolutePath());
+      return;
+    }
+    long started = System.currentTimeMillis();
+    int count = 0;
+    Map<String, String> parsed = new HashMap<>(400_000);
+    try (BufferedReader reader =
+        new BufferedReader(new InputStreamReader(Files.newInputStream(file), StandardCharsets.UTF_8), 1048576)) {
+      String line;
+      while ((line = reader.readLine()) != null) {
+        if (line.length() >= 8 && line.startsWith("tr ")) {
+          int q1 = line.indexOf('"');
+          int q2 = line.indexOf('"', q1 + 1);
+          if (q1 >= 0 && q2 >= 0) {
+            int eq = line.indexOf('=', q2);
+            if (eq >= 0) {
+              int q3 = line.indexOf('"', eq);
+              if (q3 >= 0) {
+                int q4 = line.lastIndexOf('"');
+                if (q4 > q3) {
+                  String key = line.substring(q1 + 1, q2);
+                  String val =
+                      line.substring(q3 + 1, q4)
+                          .replace("\\n", "\n")
+                          .replace("\\\"", "\"")
+                          .replace("\\\\", "\\");
+                  if (!key.isEmpty()) {
+                    parsed.put(key, val);
+                    count++;
                   }
                 }
               }
             }
           }
-        } catch (Exception var16) {
-          log.error("\u52a0\u8f7d\u4e2d\u6587\u672c\u5730\u5316\u5931\u8d25: {}", var16.toString());
-          return;
         }
-
-        MAP = Collections.unmodifiableMap(parsed);
-        loaded = true;
-        log.info(
-          "\u4e2d\u6587\u672c\u5730\u5316\u8f7d\u5165 {} \u6761 \u2190 {} ({} ms)",
-          new Object[]{var4, var1.toAbsolutePath(), System.currentTimeMillis() - var2}
-        );
       }
+    } catch (Exception ex) {
+      log.error("加载中文本地化失败: {}", ex.toString());
+      return;
     }
+
+    MAP = Collections.unmodifiableMap(parsed);
+    loaded = true;
+    log.info("中文本地化载入 {} 条 ← {} ({} ms)", count, file.toAbsolutePath(), System.currentTimeMillis() - started);
   }
 
-  public static String zh(String var0) {
+  public static String zh(String key) {
     awaitLoaded();
-    return var0 != null && !var0.isEmpty() ? MAP.get(var0) : null;
+    return key != null && !key.isEmpty() ? MAP.get(key) : null;
   }
 
-  public static String zhOr(String var0, String var1) {
-    String var2 = zh(var0);
-    return var2 != null ? var2 : var1;
+  public static String zhOr(String key, String fallback) {
+    String hit = zh(key);
+    return hit != null ? hit : fallback;
   }
 
   public static Map<String, String> entries() {
@@ -119,13 +170,13 @@ public final class Locale {
     return Collections.unmodifiableMap(MAP);
   }
 
+  public static boolean isLoaded() {
+    awaitLoaded();
+    return loaded;
+  }
+
   public static int size() {
     awaitLoaded();
     return MAP.size();
-  }
-
-  public static boolean isLoaded() {
-    awaitLoaded();
-    return loaded && !MAP.isEmpty();
   }
 }

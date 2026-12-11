@@ -10,8 +10,7 @@ public class RecoveryRegression {
   /** Isolated SQL regression. Starting at +15 here exercises a bounded case and is not a TCP playthrough. */
   private static void enhancementPityAndRollback(org.jfzr.balance.SoloBalance policy) throws Exception {
     Path dir=Files.createTempDirectory("local-gear-blessing-");Path file=dir.resolve("synthetic.db");
-    try {
-      var db=new org.jfzr.data.Database(file.toString(),policy);
+    try (var db=new org.jfzr.data.Database(file.toString(),policy)) {
       try(var c=db.open();var q=c.createStatement()){
         q.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER NOT NULL)");
         q.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id INTEGER NOT NULL,tab INTEGER,slot_index INTEGER,item_row_id INTEGER,item_id TEXT,stack_count INTEGER,equipped INTEGER,enhance_level INTEGER)");

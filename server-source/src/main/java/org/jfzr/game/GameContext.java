@@ -2,7 +2,6 @@ package org.jfzr.game;
 
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
-import java.util.concurrent.RejectedExecutionException;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -15,9 +14,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import org.jfzr.balance.SoloQuality;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.crypto.SboxCryptor;
 import org.jfzr.crypto.SboxCryptorGenerator;
@@ -45,11 +47,15 @@ import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeatureHandler;
 import org.jfzr.feature.FeaturePackets;
 import org.jfzr.feature.FeatureSchema;
+import org.jfzr.net.KeepAliveScheduler;
+import org.jfzr.net.WireDiagnostics;
+import org.jfzr.net.WriteBatchScope;
 import org.jfzr.protocol.ActorEquipmentStatusSync;
 import org.jfzr.protocol.CombatHandler;
 import org.jfzr.protocol.CreateReplyBuilder;
 import org.jfzr.protocol.EquipmentSync;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.FramePrivacy;
 import org.jfzr.protocol.InventoryCapacitySync;
 import org.jfzr.protocol.InventoryItemBusiness;
 import org.jfzr.protocol.InventoryItemMetadataSync;
@@ -63,17 +69,15 @@ import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.protocol.QuestCodec;
 import org.jfzr.protocol.QuestEquipUnlockSnapshot;
 import org.jfzr.protocol.QuestLoginSync;
-import org.jfzr.protocol.RoleListBuilder;
-import org.jfzr.protocol.RoleTemplates;
 import org.jfzr.protocol.SkillBuilder;
 import org.jfzr.protocol.StreamHash;
 import org.jfzr.protocol.TownCombatPowerSync;
 import org.jfzr.protocol.TutorialNoticeCodec;
+import org.jfzr.protocol.WarpGateTable;
+import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.protocol.WhoAreYou;
 import org.jfzr.protocol.WorldStatusPush;
-import org.jfzr.net.KeepAliveScheduler;
-import org.jfzr.net.WireDiagnostics;
-import org.jfzr.net.WriteBatchScope;
+import org.jfzr.protocol.RoleTemplates;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.util.Hex;
@@ -82,6 +86,8 @@ import org.slf4j.LoggerFactory;
 
 public final class GameContext implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(GameContext.class);
+  private static final Set<Integer> OTHER_ACTOR_OPCODES = Set.of(1477);
+
   private final ServerConfig config;
   private final Database database;
   private final AccountDao accounts;
@@ -106,127 +112,123 @@ public final class GameContext implements AutoCloseable {
   private final FrameCodec frameCodec;
   private final LoginBusinessFrames loginFrames;
   private final Set<Integer> unhandledOpcodes = ConcurrentHashMap.newKeySet();
-  private final Object FRAME_LOG_LOCK = new Object();
+  private final ConcurrentHashMap<String, Integer> classIdCache = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<Integer, String> classCodeCache = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<Integer, Optional<String>> defaultStageCache = new ConcurrentHashMap<>();
+  private final Object frameLogLock = new Object();
   private BufferedWriter frameLog;
-  private static final Set<Integer> OTHER_ACTOR_OPCODES = Set.of(1477);
-  private static final String OFFICIAL_ROLE = "\u6d6e\u751f\u5982\u68a6\u5f61";
 
-  private GameContext(ServerConfig var1, Database var2) {
-    this.config = var1;
-    this.database = var2;
-    NpcClassifier.bindResourceRoot(var1.effectiveResourceRoot());
-    org.jfzr.protocol.WarpGateTable.bindResourceRoot(var1.effectiveResourceRoot());
-    org.jfzr.protocol.WaveSpawner.bindResourceRoot(var1.effectiveResourceRoot());
-    NpcClassifier.bindDatabase(var2);
-    this.accounts = new AccountDao(var2);
-    this.characters = new CharacterDao(var2);
-    this.progression = new CharacterProgressionDao(var2);
-    this.progressDao = new CharacterProgressDao(var2);
-    this.tutorialDao = new CharacterTutorialDao(var2);
-    this.stageLicenseDao = new StageLicenseDao(var2);
+  private GameContext(ServerConfig cfg, Database db) {
+    this.config = cfg;
+    this.database = db;
+    NpcClassifier.bindResourceRoot(cfg.effectiveResourceRoot());
+    WarpGateTable.bindResourceRoot(cfg.effectiveResourceRoot());
+    WaveSpawner.bindResourceRoot(cfg.effectiveResourceRoot());
+    NpcClassifier.bindDatabase(db);
+    this.accounts = new AccountDao(db);
+    this.characters = new CharacterDao(db);
+    this.progression = new CharacterProgressionDao(db);
+    this.progressDao = new CharacterProgressDao(db);
+    this.tutorialDao = new CharacterTutorialDao(db);
+    this.stageLicenseDao = new StageLicenseDao(db);
     this.opcodes = OpcodeRegistry.load();
-    this.frameUids = new FrameUidDao(var2);
-    this.inventories = new InventoryDao(var2);
+    this.frameUids = new FrameUidDao(db);
+    this.inventories = new InventoryDao(db);
     this.features = new FeatureHandler(this);
-    this.classSkills = new ClassSkillDao(var2);
-    this.weaponUids = new WeaponUidDao(var2);
-    this.stageInfos = new StageInfoDao(var2);
+    this.classSkills = new ClassSkillDao(db);
+    this.weaponUids = new WeaponUidDao(db);
+    this.stageInfos = new StageInfoDao(db);
 
     try {
-      LinkedHashSet var3 = new LinkedHashSet();
-
-      try (
-        Connection var4 = var2.open();
-        PreparedStatement var5 = var4.prepareStatement(
-          "SELECT DISTINCT AcceptNpc FROM Quest WHERE AcceptNpc IS NOT NULL AND AcceptNpc <> '' UNION SELECT DISTINCT CompleteNpc FROM Quest WHERE CompleteNpc IS NOT NULL AND CompleteNpc <> ''"
-        );
-        ResultSet var6 = var5.executeQuery();
-      ) {
-        while (var6.next()) {
-          var3.add(var6.getString(1));
+      Set<String> questNpcNames = new LinkedHashSet<>();
+      try (Connection conn = db.open();
+          PreparedStatement ps =
+              conn.prepareStatement(
+                  "SELECT DISTINCT AcceptNpc FROM Quest WHERE AcceptNpc IS NOT NULL AND AcceptNpc <> '' UNION SELECT DISTINCT CompleteNpc FROM Quest WHERE CompleteNpc IS NOT NULL AND CompleteNpc <> ''");
+          ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          questNpcNames.add(rs.getString(1));
         }
       }
-
-      NpcClassifier.markQuestNpcs(var3);
-    } catch (SQLException | RuntimeException var15) {
-      log.warn("[ctx] \u6ce8\u5165\u4efb\u52a1 NPC \u540d\u5355\u5931\u8d25: {}", var15.getMessage());
+      NpcClassifier.markQuestNpcs(questNpcNames);
+    } catch (SQLException | RuntimeException ex) {
+      log.warn("[ctx] 注入任务 NPC 名单失败: {}", ex.getMessage());
     }
 
-    this.questDao = new QuestDao(var2);
-    this.popStageDao = new PopStageDao(var2);
-    this.equipmentDao = new EquipmentDao(var2, var1.resourceRoot());
-    InventoryItemBusiness.bind(var2, this.equipmentDao);
-    this.playerStatuses = new PlayerStatusCalculator(var2, var1.resourceRoot());
+    this.questDao = new QuestDao(db);
+    this.popStageDao = new PopStageDao(db);
+    this.equipmentDao = new EquipmentDao(db, cfg.resourceRoot());
+    InventoryItemBusiness.bind(db, this.equipmentDao);
+    this.playerStatuses = new PlayerStatusCalculator(db, cfg.resourceRoot());
+    this.sessions.onRemove(
+        removed -> {
+          if (removed != null && removed.characterId() > 0) {
+            this.playerStatuses.evictCharacter(removed.characterId());
+          }
+        });
     SkillBuilder.bindDao(this.classSkills);
     this.frameUids.ensureSchema();
-    RoleTemplates.bindDatabase(var2);
+    RoleTemplates.bindDatabase(db);
     CreateReplyBuilder.bind(this);
-    log.info("\u89d2\u8272\u8d44\u6599\u4f7f\u7528\u72ec\u7acb\u7f16\u7801\u5668\u4e0e\u6301\u4e45\u5316\u4e1a\u52a1\u6570\u636e");
-    this.frameCodec = new FrameCodec(var1.frameMode() == ServerConfig.FrameMode.DUMP ? FrameCodec.Mode.DUMP : FrameCodec.Mode.FRAMED, var1.frameDumpLimit());
+    log.info("角色资料使用独立编码器与持久化业务数据");
+    this.frameCodec =
+        new FrameCodec(
+            cfg.frameMode() == ServerConfig.FrameMode.DUMP
+                ? FrameCodec.Mode.DUMP
+                : FrameCodec.Mode.FRAMED,
+            cfg.frameDumpLimit());
     this.loginFrames = new LoginBusinessFrames(this);
   }
 
-  public static GameContext create(ServerConfig var0) {
-    Locale.preloadAsync(var0.resourceRoot());
-    Database var1 = new Database(var0.databasePath(), var0.soloBalance());
-    var1.applySchema();
-    org.jfzr.balance.SoloQuality.activate(var1);
-    EquipmentMigration.apply(var1, var0.resourceRoot());
-    GameplayMigration.apply(var1, var0.resourceRoot());
-    FeatureSchema.apply(var1, var0.effectiveResourceRoot());
-    GameContext var2 = new GameContext(var0, var1);
+  public static GameContext create(ServerConfig cfg) {
+    Locale.preloadAsync(cfg.resourceRoot());
+    Database db = new Database(cfg.databasePath(), cfg.soloBalance());
+    db.applySchema();
+    SoloQuality.activate(db);
+    EquipmentMigration.apply(db, cfg.resourceRoot());
+    GameplayMigration.apply(db, cfg.resourceRoot());
+    FeatureSchema.apply(db, cfg.effectiveResourceRoot());
+    GameContext ctx = new GameContext(cfg, db);
     WhoAreYou.selfCheck();
     WorldStatusPush.selfCheck();
     SboxCryptorGenerator.verify();
     if (!StreamHash.selfCheck()) {
-      throw new IllegalStateException("StreamHash \u81ea\u68c0\u5931\u8d25");
-    } else {
-      log.info(
-        "\u4e0a\u4e0b\u6587\u5c31\u7eea | \u5e27\u6a21\u5f0f={} | opcode \u8868={} \u6761 | WhoAreYou={}",
-        new Object[]{var2.frameCodec.mode(), var2.opcodes.size(), WhoAreYou.describe(WhoAreYou.buildBody(1))}
-      );
-      return var2;
+      throw new IllegalStateException("StreamHash 自检失败");
     }
+    log.info(
+        "上下文就绪 | 帧模式={} | opcode 表={} 条 | WhoAreYou={}",
+        ctx.frameCodec.mode(),
+        ctx.opcodes.size(),
+        WhoAreYou.describe(WhoAreYou.buildBody(1)));
+    return ctx;
   }
 
-  public int frameUidOf(String var1) {
-    return this.frameUids.frameUidOf(var1);
-  }
-
-  private void appendFrameHex(Session var0, int var1, byte[] var2) {
-    if (!Boolean.getBoolean("jfzr.diagnostics.frames") || org.jfzr.protocol.FramePrivacy.sensitive(var1)) return;
-    if (!Boolean.getBoolean("jfzr.trace.frames")) return;
-    try {
-      StringBuilder var3 = new StringBuilder(var2.length * 2 + 32);
-      var3.append("op=0x").append(Integer.toHexString(var1).toUpperCase());
-      var3.append(" bodyLen=").append(var2.length);
-      var3.append(" body_hex=");
-      var3.append(HexFormat.of().formatHex(var2));
-      var3.append('\n');
-      synchronized (FRAME_LOG_LOCK) {
-        if (frameLog == null) {
-          Files.createDirectories(Path.of("logs"));
-          frameLog = Files.newBufferedWriter(Path.of("logs/frames_sent.hex"), StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-        }
-
-        frameLog.write(var3.toString());
-        frameLog.flush();
-      }
-    } catch (Throwable var7) {
-    }
-  }
-
-  public ServerConfig config() {
-    return this.config;
-  }
-
-  public Database database() {
-    return this.database;
-  }
+  public int frameUidOf(String key) { return this.frameUids.frameUidOf(key); }
+  public ServerConfig config() { return this.config; }
+  public Database database() { return this.database; }
+  public AccountDao accounts() { return this.accounts; }
+  public CharacterDao characters() { return this.characters; }
+  public CharacterProgressionDao progression() { return this.progression; }
+  public CharacterProgressDao progress() { return this.progressDao; }
+  public CharacterTutorialDao tutorials() { return this.tutorialDao; }
+  public StageLicenseDao stageLicenses() { return this.stageLicenseDao; }
+  public InventoryDao inventories() { return this.inventories; }
+  public FeatureHandler features() { return this.features; }
+  public ClassSkillDao classSkills() { return this.classSkills; }
+  public WeaponUidDao weaponUids() { return this.weaponUids; }
+  public StageInfoDao stageInfos() { return this.stageInfos; }
+  public QuestDao quests() { return this.questDao; }
+  public PopStageDao popStages() { return this.popStageDao; }
+  public EquipmentDao equipment() { return this.equipmentDao; }
+  public PlayerStatusCalculator playerStatuses() { return this.playerStatuses; }
+  public SessionManager sessions() { return this.sessions; }
+  public OpcodeRegistry opcodes() { return this.opcodes; }
+  public FrameCodec frameCodec() { return this.frameCodec; }
+  public LoginBusinessFrames loginFrames() { return this.loginFrames; }
+  public Set<Integer> unhandledOpcodes() { return this.unhandledOpcodes; }
+  public void recordUnhandledOpcode(int opcode) { this.unhandledOpcodes.add(opcode); }
 
   QuestRuntimeDao stageQuestRuntime() {
-    // GameHandler owns the first QuestSync before listener startup. Short-lived
-    // QuestSync helpers (for example, level-up restore) must never rebuild this.
     QuestRuntimeDao current = this.stageQuestRuntime;
     if (current != null) return current;
     synchronized (this) {
@@ -237,102 +239,44 @@ public final class GameContext implements AutoCloseable {
     }
   }
 
-  public AccountDao accounts() {
-    return this.accounts;
-  }
-
-  public CharacterDao characters() {
-    return this.characters;
-  }
-
-  public CharacterProgressionDao progression() {
-    return this.progression;
-  }
-
-  public CharacterProgressDao progress() {
-    return this.progressDao;
-  }
-
-  public CharacterTutorialDao tutorials() {
-    return this.tutorialDao;
-  }
-
-  public StageLicenseDao stageLicenses() {
-    return this.stageLicenseDao;
-  }
-
-  public InventoryDao inventories() {
-    return this.inventories;
-  }
-
-  public FeatureHandler features() {
-    return this.features;
-  }
-
-  public ClassSkillDao classSkills() {
-    return this.classSkills;
-  }
-
-  public WeaponUidDao weaponUids() {
-    return this.weaponUids;
-  }
-
-  public StageInfoDao stageInfos() {
-    return this.stageInfos;
-  }
-
-  public QuestDao quests() {
-    return this.questDao;
-  }
-
-  public PopStageDao popStages() {
-    return this.popStageDao;
-  }
-
-  public EquipmentDao equipment() {
-    return this.equipmentDao;
-  }
-
-  public PlayerStatusCalculator playerStatuses() {
-    return this.playerStatuses;
-  }
-
-  public SessionManager sessions() {
-    return this.sessions;
-  }
-
-  public OpcodeRegistry opcodes() {
-    return this.opcodes;
-  }
-
-  public FrameCodec frameCodec() {
-    return this.frameCodec;
-  }
-
-  public LoginBusinessFrames loginFrames() {
-    return this.loginFrames;
-  }
-
-  public Set<Integer> unhandledOpcodes() {
-    return this.unhandledOpcodes;
-  }
-
-  public void recordUnhandledOpcode(int var1) {
-    this.unhandledOpcodes.add(var1);
-  }
-
-  private Packet rewriteCashInfo(Session var1, Packet var2) {
+  private void appendFrameHex(int opcode, byte[] body) {
+    if (!Boolean.getBoolean("jfzr.diagnostics.frames") || FramePrivacy.sensitive(opcode)) return;
+    if (!Boolean.getBoolean("jfzr.trace.frames")) return;
     try {
-      String var3 = var1 == null ? null : var1.account();
-      if (var3 != null && !var3.isEmpty()) {
-        long var4 = this.accounts().findOrCreate(var3, "").id();
-        FeatureDb var6 = new FeatureDb(this.database());
-        return new Packet(var2.opcode(), FeaturePackets.cashInfo(var6.cashPoint(var4), var6.boundCashPoint(var4)));
-      } else {
-        return var2;
+      StringBuilder line = new StringBuilder(body.length * 2 + 32);
+      line.append("op=0x").append(Integer.toHexString(opcode).toUpperCase());
+      line.append(" bodyLen=").append(body.length).append(" body_hex=");
+      line.append(HexFormat.of().formatHex(body)).append('\n');
+      synchronized (frameLogLock) {
+        if (frameLog == null) {
+          Files.createDirectories(Path.of("logs"));
+          frameLog =
+              Files.newBufferedWriter(
+                  Path.of("logs/frames_sent.hex"),
+                  StandardCharsets.UTF_8,
+                  StandardOpenOption.CREATE,
+                  StandardOpenOption.APPEND);
+        }
+        frameLog.write(line.toString());
+        frameLog.flush();
       }
-    } catch (RuntimeException var7) {
-      return var2;
+    } catch (Throwable ignored) {
+    }
+  }
+
+  private Packet rewriteCashInfo(Session session, Packet pkt) {
+    try {
+      String login = session == null ? null : session.account();
+      if (login != null && !login.isEmpty()) {
+        long accountId = this.accounts().findOrCreate(login, "").id();
+        FeatureDb fdb = new FeatureDb(this.database());
+        return new Packet(
+            pkt.opcode(),
+            FeaturePackets.cashInfo(fdb.cashPoint(accountId), fdb.boundCashPoint(accountId)));
+      }
+      return pkt;
+    } catch (RuntimeException ex) {
+      return pkt;
     }
   }
 
@@ -340,7 +284,6 @@ public final class GameContext implements AutoCloseable {
     return WriteBatchScope.open(session.channel());
   }
 
-  /** Queue cross-channel writes before any session-sensitive frame processing. */
   private static boolean enqueueIfOffLoop(Session session, Runnable task) {
     if (session.channel().eventLoop().inEventLoop()) return false;
     try {
@@ -357,384 +300,319 @@ public final class GameContext implements AutoCloseable {
     return new Packet(packet.opcode(), packet.body() == null ? null : packet.body().clone());
   }
 
-  public void sendPacket(Session var1, Packet var2) {
-    this.sendPacket(var1, var2, false);
+  public void sendPacket(Session session, Packet packet) {
+    this.sendPacket(session, packet, false);
   }
 
-  public void sendInventoryDefinition(Session var1, byte[] var2) {
-    this.sendPacket(var1, new Packet(60812, var2), true);
+  public void sendInventoryDefinition(Session session, byte[] body) {
+    this.sendPacket(session, new Packet(60812, body), true);
   }
 
-  private void sendPacket(Session var1, Packet var2, boolean var3) {
-    if (var1 == null) return;
-    if (!var1.channel().eventLoop().inEventLoop()) {
-      Packet copy = detached(var2);
-      if (enqueueIfOffLoop(var1, () -> this.sendPacket(var1, copy, var3))) return;
+  private void sendPacket(Session session, Packet packet, boolean skipMetaRewrite) {
+    if (session == null) return;
+    if (!session.channel().eventLoop().inEventLoop()) {
+      Packet copy = detached(packet);
+      if (enqueueIfOffLoop(session, () -> this.sendPacket(session, copy, skipMetaRewrite))) return;
     }
-    if (!ProgressionSync.isCapturedExperience(this, var1, var2)) {
-      var2 = NpcVitalSync.rewrite(this, var1, var2);
-      var2 = ProgressionSync.rewrite(this, var1, var2);
-      var2 = InventoryCapacitySync.rewrite(this, var1, var2);
-      var2 = TownCombatPowerSync.rewrite(this, var2);
-      var2 = QuestEquipUnlockSnapshot.rewrite(this, var1, var2);
-      if (var2.opcode() == 61256) {
-        var2 = this.rewriteCashInfo(var1, var2);
+    Packet current = packet;
+    if (!ProgressionSync.isCapturedExperience(this, session, current)) {
+      current = NpcVitalSync.rewrite(this, session, current);
+      current = ProgressionSync.rewrite(this, session, current);
+      current = InventoryCapacitySync.rewrite(this, session, current);
+      current = TownCombatPowerSync.rewrite(this, current);
+      current = QuestEquipUnlockSnapshot.rewrite(this, session, current);
+      if (current.opcode() == 61256) {
+        current = this.rewriteCashInfo(session, current);
       }
-
-      var2 = EquipmentSync.rewrite(var1, var2);
-      var2 = TutorialProgressSync.rewrite(this, var1, var2);
-      var2 = StageLicenseSync.rewrite(this, var1, var2);
-      var2 = QuestLoginSync.rewrite(this, var1, var2);
-      if (var2.opcode() == 16326) {
+      current = EquipmentSync.rewrite(session, current);
+      current = TutorialProgressSync.rewrite(this, session, current);
+      current = StageLicenseSync.rewrite(this, session, current);
+      current = QuestLoginSync.rewrite(this, session, current);
+      if (current.opcode() == 16326) {
         try {
-          var2 = new Packet(var2.opcode(), TutorialNoticeCodec.merge(var2.body(), this.features.db().suppressedTutorialNotices()));
-        } catch (IllegalArgumentException var9) {
-          log.warn("[TutorialNotice] appearance layout not rewritten: {}", var9.getMessage());
+          current =
+              new Packet(
+                  current.opcode(),
+                  TutorialNoticeCodec.merge(
+                      current.body(), this.features.db().suppressedTutorialNotices()));
+        } catch (IllegalArgumentException ex) {
+          log.warn("[TutorialNotice] appearance layout not rewritten: {}", ex.getMessage());
         }
       }
-
-      if (var2.opcode() == 60812 && WireDiagnostics.frames()) {
-        byte[] var4 = var2.body();
-        long var5 = -1L;
-        if (var4 != null && var4.length >= 279) {
-          var5 = (long)var4[275] & 255L | ((long)var4[276] & 255L) << 8 | ((long)var4[277] & 255L) << 16 | ((long)var4[278] & 255L) << 24;
+      if (current.opcode() == 60812 && WireDiagnostics.frames()) {
+        byte[] raw = current.body();
+        long reason = -1L;
+        if (raw != null && raw.length >= 279) {
+          reason =
+              (raw[275] & 255L)
+                  | ((raw[276] & 255L) << 8)
+                  | ((raw[277] & 255L) << 16)
+                  | ((raw[278] & 255L) << 24);
         }
-
-        StringBuilder var7 = new StringBuilder();
-        if (var4 != null) {
-          for (int var8 = 0; var8 < var4.length && var8 < 24; var8++) {
-            var7.append(String.format("%02x", var4[var8] & 255));
+        StringBuilder head = new StringBuilder();
+        if (raw != null) {
+          for (int i = 0; i < raw.length && i < 24; i++) {
+            head.append(String.format("%02x", raw[i] & 255));
           }
         }
-
-        log.info("[ed8c] len={} reason={} head={}", new Object[]{var4 == null ? -1 : var4.length, var5, var7});
+        log.info("[ed8c] len={} reason={} head={}", raw == null ? -1 : raw.length, reason, head);
       }
-
-      if (!var3) {
-        var2 = InventoryItemMetadataSync.rewrite(this, var1, var2);
+      if (!skipMetaRewrite) {
+        current = InventoryItemMetadataSync.rewrite(this, session, current);
       }
-
-      if (var1.gate() == null || !var1.gate().intercept(var2.opcode(), var2.body())) {
-        this.sendRaw(var1, var2);
+      if (session.gate() == null || !session.gate().intercept(current.opcode(), current.body())) {
+        this.sendRaw(session, current);
       }
     }
   }
 
-  public void sendRaw(Session var1, Packet var2) {
-    if (!var1.channel().eventLoop().inEventLoop()) {
-      Packet copy = detached(var2);
-      if (enqueueIfOffLoop(var1, () -> this.sendRaw(var1, copy))) return;
+  public void sendRaw(Session session, Packet packet) {
+    if (!session.channel().eventLoop().inEventLoop()) {
+      Packet copy = detached(packet);
+      if (enqueueIfOffLoop(session, () -> this.sendRaw(session, copy))) return;
     }
-    if (var2.opcode() == 7641) {
-      QuestSync.beforeActor(this, var1);
+    if (packet.opcode() == 7641) {
+      QuestSync.beforeActor(this, session);
     }
-
-    var2 = ActorEquipmentStatusSync.rewriteCapturedStatus(var1, var2);
-    if (!OTHER_ACTOR_OPCODES.contains(var2.opcode())) {
-      int var3 = 0;
-      if (var2.opcode() == 63236 && var2.body().length >= 8) {
-        int var9 = CombatHandler.readU32Static(var2.body(), 0);
-        int var11 = CombatHandler.readU32Static(var2.body(), 4);
-        if (var1.baseNpcIds().isEmpty()) {
-          var1.baseNpcIds(this.stageInfos.baseNpcs(var1.currentStage(), var1.combatSector()));
-          var1.combatBossSector(this.stageInfos.bossSector(var1.currentStage(), var1.combatSector()));
+    Packet current = ActorEquipmentStatusSync.rewriteCapturedStatus(session, packet);
+    if (!OTHER_ACTOR_OPCODES.contains(current.opcode())) {
+      int spawnedSerial = 0;
+      if (current.opcode() == 63236 && current.body().length >= 8) {
+        int popIndex = CombatHandler.readU32Static(current.body(), 0);
+        int npcSerial = CombatHandler.readU32Static(current.body(), 4);
+        if (session.baseNpcIds().isEmpty()) {
+          session.baseNpcIds(this.stageInfos.baseNpcs(session.currentStage(), session.combatSector()));
+          session.combatBossSector(
+              this.stageInfos.bossSector(session.currentStage(), session.combatSector()));
         }
-
-        var1.questNpc(var11, this.questDao.npcForPopInfo(var1.currentStage(), var1.combatSector(), var9));
-        var3 = var11;
-      } else if (var2.opcode() == 27988) {
-        PacketReader var4 = new PacketReader(var2.body());
-
-        for (int var5 = 0; var5 < 4; var5++) {
-          QuestCodec.readString(var4);
-        }
-
-        var3 = (int)var4.u32();
+        session.questNpc(
+            npcSerial,
+            this.questDao.npcForPopInfo(session.currentStage(), session.combatSector(), popIndex));
+        spawnedSerial = npcSerial;
+      } else if (current.opcode() == 27988) {
+        PacketReader reader = new PacketReader(current.body());
+        for (int i = 0; i < 4; i++) QuestCodec.readString(reader);
+        spawnedSerial = (int) reader.u32();
       }
 
-      var1.stageRoom().combat().noteFrame(var1, 0, var2.opcode(), var2.body());
-      MonsterLootSync.noteSpawn(this, var1, var2);
-      if (var3 != 0 && this.stageInfos.bossNpc(var1.currentStage(), var1.combatSector(), var1.questNpcId(var3))) {
-        var1.stageRoom().combat().setBossSerial(var3);
+      session.stageRoom().combat().noteFrame(session, 0, current.opcode(), current.body());
+      MonsterLootSync.noteSpawn(this, session, current);
+      if (spawnedSerial != 0
+          && this.stageInfos.bossNpc(
+              session.currentStage(), session.combatSector(), session.questNpcId(spawnedSerial))) {
+        session.stageRoom().combat().setBossSerial(spawnedSerial);
       }
 
-      byte[] var10 = var2.body();
-      byte[] var7 = FrameCodec.packetBuffer(21984, var2.opcode(), var10);
-      if (var1.cryptEnabled()) var1.enc().encodeInPlace(var7,4,var7.length-4);
-      var1.countTx(var7.length);
-      var1.countTxFrame();
+      byte[] body = current.body();
+      byte[] wire = FrameCodec.packetBuffer(21984, current.opcode(), body);
+      if (session.cryptEnabled()) {
+        session.enc().encodeInPlace(wire, 4, wire.length - 4);
+      }
+      session.countTx(wire.length);
+      session.countTxFrame();
       if (WireDiagnostics.frames()) {
-        appendFrameHex(var1, var2.opcode(), var2.body());
+        appendFrameHex(current.opcode(), body);
         log.info(
-          "[{}] \u53d1\u5e27 op=0x{} len={} body={} {}",
-          new Object[]{
-            var1,
-            Integer.toHexString(var2.opcode()).toUpperCase(),
-            var7.length,
-            org.jfzr.protocol.FramePrivacy.preview(var2.opcode(), var10),
-            var1.cryptEnabled() ? "(\u5df2\u52a0\u5bc6)" : "(\u660e\u6587)"
-          }
-        );
+            "[{}] 发帧 op=0x{} len={} body={} {}",
+            session,
+            Integer.toHexString(current.opcode()).toUpperCase(),
+            wire.length,
+            FramePrivacy.preview(current.opcode(), body),
+            session.cryptEnabled() ? "(已加密)" : "(明文)");
       }
-      WriteBatchScope.write(var1.channel(), var7);
-      ActorEquipmentStatusSync.afterPacket(this, var1, var2);
-      ProgressionSync.afterPacket(this, var1, var2);
-      GuildSync.afterPacket(this, var1, var2);
-      TownCombatPowerSync.afterPacket(this, var1, var2);
-      if (var2.opcode() == 7641) {
-        InventoryCapacitySync.publish(this, var1);
+      WriteBatchScope.write(session.channel(), wire);
+      ActorEquipmentStatusSync.afterPacket(this, session, current);
+      ProgressionSync.afterPacket(this, session, current);
+      GuildSync.afterPacket(this, session, current);
+      TownCombatPowerSync.afterPacket(this, session, current);
+      if (current.opcode() == 7641) {
+        InventoryCapacitySync.publish(this, session);
       }
     }
   }
 
-  private byte[] localizeIdentity(Session var1, byte[] var2) {
-    if (var2 != null && var2.length >= 12) {
-      String var3 = this.sessionLocalName(var1);
-      if (var3 == null || var3.isEmpty() || "\u6d6e\u751f\u5982\u68a6\u5f61".equals(var3)) {
-        return var2;
-      } else {
-        return indexOfWstr(var2, "\u6d6e\u751f\u5982\u68a6\u5f61") < 0
-          ? var2
-          : RoleListBuilder.replaceAllWStrings(var2, "\u6d6e\u751f\u5982\u68a6\u5f61", var3);
-      }
-    } else {
-      return var2;
+  public void sendRaw(Session session, byte[] rawBytes) {
+    if (!session.channel().eventLoop().inEventLoop()) {
+      byte[] copy = rawBytes.clone();
+      if (enqueueIfOffLoop(session, () -> this.sendRaw(session, copy))) return;
     }
+    session.countTx(rawBytes.length);
+    WriteBatchScope.write(session.channel(), rawBytes);
   }
 
-  private String sessionLocalName(Session var1) {
-    try {
-      int var2 = var1.characterId();
-      if (var2 <= 0) {
-        return null;
-      } else {
-        CharacterDao.Character var3 = this.characters.findById((long)var2);
-        return var3 != null ? var3.name() : null;
-      }
-    } catch (RuntimeException var4) {
-      return null;
-    }
-  }
-
-  private static int indexOfWstr(byte[] var0, String var1) {
-    if (var1 != null && !var1.isEmpty()) {
-      int var2 = var1.length();
-      int var3 = var2 + 1;
-
-      for (int var4 = 0; var4 + 2 <= var0.length; var4++) {
-        if ((var0[var4] & 255 | (var0[var4 + 1] & 255) << 8) == var3) {
-          int var5 = var4 + 2;
-          if (var5 + var2 * 2 <= var0.length) {
-            boolean var6 = true;
-
-            for (int var7 = 0; var7 < var2; var7++) {
-              int var8 = var0[var5 + var7 * 2] & 255 | (var0[var5 + var7 * 2 + 1] & 255) << 8;
-              if (var8 != var1.charAt(var7)) {
-                var6 = false;
-                break;
-              }
-            }
-
-            if (var6) {
-              return var4;
-            }
-          }
-        }
-      }
-
-      return -1;
-    } else {
-      return -1;
-    }
-  }
-
-  public void sendRaw(Session var1, byte[] var2) {
-    if (!var1.channel().eventLoop().inEventLoop()) {
-      byte[] copy = var2.clone();
-      if (enqueueIfOffLoop(var1, () -> this.sendRaw(var1, copy))) return;
-    }
-    var1.countTx(var2.length);
-    WriteBatchScope.write(var1.channel(), var2);
-  }
-
-  public void sendWorldStatus(Session var1) {
-    String var2 = this.config.advertiseHost() + ":" + this.config.gatewayPort();
-    byte[] var3 = WorldStatusPush.buildBody(this.config.worldName(), var2, this.config.worldStatusText());
+  public void sendWorldStatus(Session session) {
+    String gwEndpoint = this.config.advertiseHost() + ":" + this.config.gatewayPort();
+    byte[] body =
+        WorldStatusPush.buildBody(
+            this.config.worldName(), gwEndpoint, this.config.worldStatusText());
     log.info(
-      "[WorldStatus] \u63a8\u9001 WorldInfo: \u4e16\u754c\u540d='{}' \u7f51\u5173={} \u72b6\u6001={} body={}B",
-      new Object[]{this.config.worldName(), var2, this.config.worldStatusText(), var3.length}
-    );
-    this.sendPacket(var1, new Packet(65389, var3));
+        "[WorldStatus] 推送 WorldInfo: 世界名='{}' 网关={} 状态={} body={}B",
+        this.config.worldName(),
+        gwEndpoint,
+        this.config.worldStatusText(),
+        body.length);
+    this.sendPacket(session, new Packet(65389, body));
   }
 
-  public void sendWhoAreYou(Session var1, int var2) {
-    if (enqueueIfOffLoop(var1, () -> this.sendWhoAreYou(var1, var2))) return;
-    byte[] var3 = WhoAreYou.buildBody(var2, -118295816, -118295816, 4915326323185448665L);
-    byte[] var4 = FrameCodec.assemble(21984, 37981, FrameCodec.tail(37981, var3));
-
+  public void sendWhoAreYou(Session session, int gameServiceType) {
+    if (enqueueIfOffLoop(session, () -> this.sendWhoAreYou(session, gameServiceType))) return;
+    byte[] body = WhoAreYou.buildBody(gameServiceType, -118295816, -118295816, 4915326323185448665L);
+    byte[] wire = FrameCodec.assemble(21984, 37981, FrameCodec.tail(37981, body));
     try {
-      WhoAreYou.Parsed var5 = WhoAreYou.parse(var3);
-      if (var5.gameServiceType() != var2 || var5.encKey() != -118295816 || var5.decKey() != -118295816) {
-        throw new IllegalStateException("WhoAreYou \u81ea\u6821\u9a8c\u4e0d\u4e00\u81f4");
+      WhoAreYou.Parsed parsed = WhoAreYou.parse(body);
+      if (parsed.gameServiceType() != gameServiceType
+          || parsed.encKey() != -118295816
+          || parsed.decKey() != -118295816) {
+        throw new IllegalStateException("WhoAreYou 自校验不一致");
       }
-    } catch (RuntimeException var6) {
-      log.error("[\u63e1\u624b] WhoAreYou \u81ea\u68c0\u5931\u8d25\uff0c\u62d2\u7edd\u4e0b\u53d1\u5e76\u65ad\u5f00: {}", var6.getMessage());
-      var1.channel().close();
+    } catch (RuntimeException ex) {
+      log.error("[握手] WhoAreYou 自检失败，拒绝下发并断开: {}", ex.getMessage());
+      session.channel().close();
       return;
     }
-
-    log.info("[{}] \u4e0b\u53d1 WhoAreYou (\u660e\u6587) GST={} frame={}B {}", new Object[]{var1.stage().label(), var2, var4.length, WhoAreYou.describe(var3)});
-    log.debug("[\u63e1\u624b] WhoAreYou \u6574\u5e27(\u660e\u6587) = {}", Hex.toHex(var4));
-    var1.countTx(var4.length);
-    var1.countTxFrame();
-    var1.handshakeMeta(var2, 4915326323185448665L, var4);
-    var1.channel().writeAndFlush(Unpooled.wrappedBuffer(var4)).addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
-    var1.enableCrypt(-118295816, -118295816);
-    var1.handshakeDone(true);
-    this.assertCryptorStart(var1, -118295816, -118295816);
+    log.info(
+        "[{}] 下发 WhoAreYou (明文) GST={} frame={}B {}",
+        session.stage().label(),
+        gameServiceType,
+        wire.length,
+        WhoAreYou.describe(body));
+    log.debug("[握手] WhoAreYou 整帧(明文) = {}", Hex.toHex(wire));
+    session.countTx(wire.length);
+    session.countTxFrame();
+    session.handshakeMeta(gameServiceType, 4915326323185448665L, wire);
+    session
+        .channel()
+        .writeAndFlush(Unpooled.wrappedBuffer(wire))
+        .addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
+    session.enableCrypt(-118295816, -118295816);
+    session.handshakeDone(true);
+    this.assertCryptorStart(session, -118295816, -118295816);
   }
 
-  private void assertCryptorStart(Session var1, int var2, int var3) {
-    if (var1.enc() instanceof SboxCryptor var4) {
-      if (var4.keyInit() != var3) {
+  private void assertCryptorStart(Session session, int encKey, int decKey) {
+    if (session.enc() instanceof SboxCryptor encBox) {
+      if (encBox.keyInit() != decKey) {
         log.error(
-          "[\u63e1\u624b] \u2605\u4e0b\u884c\u52a0\u5bc6\u8d77\u70b9 {} != body DecKey 0x{} \u2014\u2014 \u9996\u5e27\u5c06\u9519\u4f4d",
-          var4.keyInit(),
-          Integer.toHexString(var3)
-        );
+            "[握手] ★下行加密起点 {} != body DecKey 0x{} —— 首帧将错位",
+            encBox.keyInit(),
+            Integer.toHexString(decKey));
       }
     } else {
-      log.warn(
-        "[\u63e1\u624b] \u4e0b\u884c\u52a0\u5bc6\u5668\u4e3a {}\uff08\u975e SboxCryptor\uff09\u2014\u2014 \u672c\u6b21\u672a\u542f\u7528\u6d41\u52a0\u5bc6",
-        var1.enc().name()
-      );
+      log.warn("[握手] 下行加密器为 {}（非 SboxCryptor）—— 本次未启用流加密", session.enc().name());
     }
-
-    if (var1.dec() instanceof SboxCryptor var6) {
-      if (var6.keyInit() != var2) {
+    if (session.dec() instanceof SboxCryptor decBox) {
+      if (decBox.keyInit() != encKey) {
         log.error(
-          "[\u63e1\u624b] \u2605\u4e0a\u884c\u89e3\u5bc6\u8d77\u70b9 {} != body EncKey 0x{} \u2014\u2014 \u9996\u5e27\u5c06\u9519\u4f4d",
-          var6.keyInit(),
-          Integer.toHexString(var2)
-        );
+            "[握手] ★上行解密起点 {} != body EncKey 0x{} —— 首帧将错位",
+            decBox.keyInit(),
+            Integer.toHexString(encKey));
       }
     } else {
-      log.warn(
-        "[\u63e1\u624b] \u4e0a\u884c\u89e3\u5bc6\u5668\u4e3a {}\uff08\u975e SboxCryptor\uff09\u2014\u2014 \u672c\u6b21\u672a\u542f\u7528\u6d41\u89e3\u5bc6",
-        var1.dec().name()
-      );
+      log.warn("[握手] 上行解密器为 {}（非 SboxCryptor）—— 本次未启用流解密", session.dec().name());
     }
   }
 
-  public int classIdOf(String var1) {
-    if (var1 != null && !var1.isBlank()) {
-      try (
-        Connection var2 = this.database.open();
-        PreparedStatement var3 = var2.prepareStatement("SELECT ClassType FROM ClassInfo WHERE Id = ? LIMIT 1");
-      ) {
-        var3.setString(1, var1);
+  public int classIdOf(String classCode) {
+    if (classCode == null || classCode.isBlank()) return 0;
+    Integer cachedId = this.classIdCache.get(classCode);
+    if (cachedId != null) return cachedId;
+    try (Connection conn = this.database.openReadOnly();
+        PreparedStatement ps =
+            conn.prepareStatement("SELECT ClassType FROM ClassInfo WHERE Id = ? LIMIT 1")) {
+      ps.setString(1, classCode);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          String raw = rs.getString(1);
+          int parsed = raw == null ? 0 : Integer.parseInt(raw.trim());
+          this.classIdCache.put(classCode, parsed);
+          return parsed;
+        }
+      }
+    } catch (Exception ex) {
+      log.warn("查 ClassInfo 失败 classCode={}: {}", classCode, ex.toString());
+    }
+    log.warn("ClassInfo 中无职业码 {}，classId 记 0", classCode);
+    return 0;
+  }
 
-        try (ResultSet var4 = var3.executeQuery()) {
-          if (var4.next()) {
-            String var5 = var4.getString(1);
-            return var5 == null ? 0 : Integer.parseInt(var5.trim());
+  public String classCodeOf(int classId) {
+    String cachedCode = this.classCodeCache.get(classId);
+    if (cachedCode != null) return cachedCode;
+    try (Connection conn = this.database.openReadOnly();
+        PreparedStatement ps =
+            conn.prepareStatement("SELECT Id FROM ClassInfo WHERE ClassType = ? LIMIT 1")) {
+      ps.setString(1, String.valueOf(classId));
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          String found = rs.getString(1);
+          if (found != null) {
+            this.classCodeCache.put(classId, found);
+            return found;
           }
         }
-      } catch (Exception var13) {
-        log.warn("\u67e5 ClassInfo \u5931\u8d25 classCode={}: {}", var1, var13.toString());
       }
-
-      log.warn("ClassInfo \u4e2d\u65e0\u804c\u4e1a\u7801 {}\uff0cclassId \u8bb0 0", var1);
-      return 0;
-    } else {
-      return 0;
+    } catch (Exception ex) {
+      log.warn("查 ClassInfo 失败 classId={}: {}", classId, ex.toString());
     }
+    log.warn("ClassInfo 中无 ClassType={}，职业码回退为 UNKNOWN", classId);
+    return "UNKNOWN";
   }
 
-  public String defaultStageOf(int var1) {
-    String var2 = this.classCodeOf(var1);
-    if (var2 != null && !var2.isBlank() && !"UNKNOWN".equals(var2)) {
-      try (
-        Connection var3 = this.database.open();
-        PreparedStatement var4 = var3.prepareStatement(
-          "SELECT ci.DefaultStage FROM ClassInfo ci JOIN StageInfo t ON t.Id=ci.DefaultStage WHERE ci.Id=? ORDER BY ci.row_id,t.row_id LIMIT 1"
-        );
-      ) {
-        var4.setString(1, var2);
-
-        try (ResultSet var5 = var4.executeQuery()) {
-          if (var5.next()) {
-            String var6 = var5.getString(1);
-            return var6 != null && !var6.isBlank() ? var6 : null;
-          } else {
-            return null;
-          }
-        }
-      } catch (Exception var14) {
-        log.warn("\u67e5 ClassInfo.DefaultStage \u5931\u8d25 classId={}: {}", var1, var14.toString());
-        return null;
+  public String defaultStageOf(int classId) {
+    Optional<String> cachedStage = this.defaultStageCache.get(classId);
+    if (cachedStage != null) return cachedStage.orElse(null);
+    String code = this.classCodeOf(classId);
+    if (code == null || code.isBlank() || "UNKNOWN".equals(code)) return null;
+    try (Connection conn = this.database.openReadOnly();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT ci.DefaultStage FROM ClassInfo ci JOIN StageInfo t ON t.Id=ci.DefaultStage WHERE ci.Id=? ORDER BY ci.row_id,t.row_id LIMIT 1")) {
+      ps.setString(1, code);
+      try (ResultSet rs = ps.executeQuery()) {
+        String stage = rs.next() ? rs.getString(1) : null;
+        String normalized = (stage != null && !stage.isBlank()) ? stage : null;
+        this.defaultStageCache.put(classId, Optional.ofNullable(normalized));
+        return normalized;
       }
-    } else {
+    } catch (Exception ex) {
+      log.warn("查 ClassInfo.DefaultStage 失败 classId={}: {}", classId, ex.toString());
       return null;
     }
   }
 
-  public void seedAppearanceFromFrames(long var1, String var3) {
-    CharacterDao.Character var4 = this.characters.findById(var1);
-    if (var4 != null && var4.name().equals(var3)) {
+  public void seedAppearanceFromFrames(long characterId, String expectedName) {
+    CharacterDao.Character found = this.characters.findById(characterId);
+    if (found != null && found.name().equals(expectedName)) {
       RoleProtocolMigration.apply(this.database, this.config.resourceRoot());
-      this.equipmentDao.ensureDefaults(var4.id(), var4.classId());
-      log.info("[seed] Existing character business state initialized without captured identities: {}", var3);
+      this.equipmentDao.ensureDefaults(found.id(), found.classId());
+      log.info("[seed] Existing character business state initialized without captured identities: {}", expectedName);
     } else {
       throw new IllegalArgumentException("Unknown character identity");
     }
   }
 
-  public String classCodeOf(int var1) {
-    try (
-      Connection var2 = this.database.open();
-      PreparedStatement var3 = var2.prepareStatement("SELECT Id FROM ClassInfo WHERE ClassType = ? LIMIT 1");
-    ) {
-      var3.setString(1, String.valueOf(var1));
-
-      try (ResultSet var4 = var3.executeQuery()) {
-        if (var4.next()) {
-          return var4.getString(1);
-        }
-      }
-    } catch (Exception var13) {
-      log.warn("\u67e5 ClassInfo \u5931\u8d25 classId={}: {}", var1, var13.toString());
-    }
-
-    log.warn("ClassInfo \u4e2d\u65e0 ClassType={}\uff0c\u804c\u4e1a\u7801\u56de\u9000\u4e3a UNKNOWN", var1);
-    return "UNKNOWN";
-  }
-
-  public void startAutoAdvance(Session var1) {
+  public void startAutoAdvance(Session session) {
     if (this.config.autoAdvanceEnabled()) {
-      long var2 = (long)this.config.autoAdvanceSec();
-      var1.channel()
-        .eventLoop()
-        .schedule(
-          () -> {
-            if (var1.channel().isActive()) {
-              if (!var1.shutdownRequested()) {
-                if (var1.switchChannelRequested()) {
-                  log.info("[AutoAdvance] \u5ba2\u6237\u7aef\u5df2\u81ea\u884c\u8bf7\u6c42\u5207\u9891\u9053 \u2014\u2014 \u65e0\u9700\u63a8\u8fdb");
-                } else {
-                  Packet var4 = this.loginFrames.allowSwitchChannel(var1);
-                  log.info(
-                    "[AutoAdvance] \u2605\u5ba2\u6237\u7aef {}s \u5185\u672a\u8bf7\u6c42\u5207\u9891\u9053 \u2192 \u4e3b\u52a8\u4e0b\u53d1 AllowSwitchChannel(0x706C) \u5f15\u5bfc\u8fdb\u5165\u6e38\u620f\u670d",
-                    var2
-                  );
-                  this.sendPacket(var1, var4);
+      long delaySec = this.config.autoAdvanceSec();
+      session
+          .channel()
+          .eventLoop()
+          .schedule(
+              () -> {
+                if (session.channel().isActive() && !session.shutdownRequested()) {
+                  if (session.switchChannelRequested()) {
+                    log.info("[AutoAdvance] 客户端已自行请求切频道 —— 无需推进");
+                  } else {
+                    Packet allow = this.loginFrames.allowSwitchChannel(session);
+                    log.info(
+                        "[AutoAdvance] ★客户端 {}s 内未请求切频道 → 主动下发 AllowSwitchChannel(0x706C) 引导进入游戏服",
+                        delaySec);
+                    this.sendPacket(session, allow);
+                  }
                 }
-              }
-            }
-          },
-          var2,
-          TimeUnit.SECONDS
-        );
+              },
+              delaySec,
+              TimeUnit.SECONDS);
     }
   }
 
@@ -742,21 +620,22 @@ public final class GameContext implements AutoCloseable {
     if (!this.config.keepAliveEnabled() || !session.handshakeDone() || !session.cryptEnabled()) return;
     if (enqueueIfOffLoop(session, () -> this.startKeepAlive(session))) return;
     session.keepAliveStarted(true);
-    // The existing keepalive is a transport message, not a gameplay burst. A scene gate
-    // must not hold it behind pending world packets while the client is still loading.
-    KeepAliveScheduler.start(session.channel(), this.config.keepAliveSec(),
+    KeepAliveScheduler.start(
+        session.channel(),
+        this.config.keepAliveSec(),
         () -> this.sendRaw(session, new Packet(29539, new byte[0])));
   }
 
   @Override
   public void close() {
-    log.info("\u5173\u95ed\u4e0a\u4e0b\u6587");
-    synchronized (FRAME_LOG_LOCK) {
+    log.info("关闭上下文");
+    this.sessions.closeAll();
+    synchronized (frameLogLock) {
       if (frameLog != null) {
         try {
           frameLog.close();
-        } catch (IOException var8) {
-          log.warn("Frame log close failed", var8);
+        } catch (IOException ex) {
+          log.warn("Frame log close failed", ex);
         } finally {
           frameLog = null;
         }
