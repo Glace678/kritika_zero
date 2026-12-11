@@ -46,6 +46,18 @@ public final class ToughnessRegression {
         var v=new HitFeedbackValidator();
         for(int i=1;i<=10000;i++)check(v.claim(i,0,1,i),"bounded trusted-token window");
         check(v.size()<=8192,"bounded token memory");
+        check(!v.claim(1,0,1,10001),"retired server contact cannot reappear");
+        check(v.claim(1,0,1,10002,true),"independent normal-attack identity namespace");
+        v.reset();
+        check(v.claim(1,0,1,10003),"new room can reuse the same identity");
+        var profile=org.jfzr.balance.SingleplayerBalanceProfile.VANILLA;
+        check(!ToughnessEngine.Policy.fromProfile(profile).enabled(),"vanilla disables solo feedback entirely");
+        var p=new Properties();p.setProperty("singleplayer.rebalance.p6.feedback.publish-ms","37");
+        p.setProperty("singleplayer.rebalance.p6.feedback.ex","3.0");
+        var tuned=org.jfzr.balance.SingleplayerBalanceProfile.fromProperties(p,
+            org.jfzr.balance.SingleplayerBalanceProfile.DEFAULT_PHASE4);
+        check(tuned.feedback().publishMs()==37 && tuned.feedback().ex()==3,"profile controls cadence and EX cost");
+        check("SKILL".equals(P6SkillTags.forSkill("P6_UNMAPPED_ID")),"unmapped skill uses ordinary fallback");
         check(!v.claim(0,0,1,0),"no client zero token");
         check(!v.claim(1,-1,1,0),"invalid segment");
         check(HitFeedbackValidator.behind(new EncounterGeometry.Pose(-1,0,1,0),
@@ -55,6 +67,8 @@ public final class ToughnessRegression {
         check(!HitFeedbackValidator.behind(null,new EncounterGeometry.Pose(0,0,1,0),2,-.5),"unknown pose");
         check(!HitFeedbackValidator.airborne(Double.NaN,1,2),"unknown height never earns air reward");
         check(HitFeedbackValidator.airborne(1,1.5,1),"known air reach");
+        check(HitFeedbackValidator.travel(3,12,4)==13,"actual floor and vertical movement share one geometry budget");
+        check(!Double.isFinite(HitFeedbackValidator.travel(0,Double.NaN,0)),"unknown vertical movement has no bonus");
     }
     private static void wire() {
         var e=ToughnessEngine.fixture(POLICY,91,200,true,Map.of());
