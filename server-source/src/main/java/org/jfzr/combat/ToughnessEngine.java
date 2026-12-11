@@ -3,13 +3,20 @@ package org.jfzr.combat;
 import java.nio.file.Path;
 import java.util.*;
 import org.jfzr.data.Database;
+import org.jfzr.balance.SingleplayerBalanceProfile;
+import org.jfzr.balance.SingleplayerBalanceProfile.FeedbackTuning;
 
 /** Room-owned monotonic state machine. Opt-in solo-mode feedback, with an explicit off switch for original-mode verification. */
 public final class ToughnessEngine {
     public enum HitType { BASIC, SKILL, CRASH, GRAB, EX }
     public record Policy(boolean enabled,double vulnerableMultiplier,double normalHpShare,
-                         double namedHpShare,double bossHpShare,long fallbackBreakNanos,long immunityNanos) {
+                         double namedHpShare,double bossHpShare,long fallbackBreakNanos,long immunityNanos,
+                         FeedbackTuning feedback) {
+        public Policy(boolean enabled,double vulnerable,double normal,double named,double boss,long reset,long immunity) {
+            this(enabled,vulnerable,normal,named,boss,reset,immunity,FeedbackTuning.DEFAULT);
+        }
         public Policy {
+            Objects.requireNonNull(feedback);
             if(!Double.isFinite(vulnerableMultiplier+normalHpShare+namedHpShare+bossHpShare)
                 || vulnerableMultiplier<1 || vulnerableMultiplier>2
                 || normalHpShare<=0 || normalHpShare>1 || namedHpShare<=0 || namedHpShare>1
@@ -20,14 +27,14 @@ public final class ToughnessEngine {
             return fromProfile(null);
         }
         public static Policy fromProfile(org.jfzr.balance.SingleplayerBalanceProfile profile) {
-            boolean en = Boolean.parseBoolean(System.getProperty("jfzr.toughness.enabled","true"));
-            double vuln = profile != null && profile.active()
-                ? profile.toughnessVulnerableMultiplier()
-                : Double.parseDouble(System.getProperty("jfzr.toughness.vulnerableMultiplier","1.15"));
-            double nShare = profile != null && profile.active() ? profile.toughnessNormalHpShare() : .45;
-            double eShare = profile != null && profile.active() ? profile.toughnessNamedHpShare() : .30;
-            double bShare = profile != null && profile.active() ? profile.toughnessBossHpShare() : .20;
-            return new Policy(en, vuln, nShare, eShare, bShare, 1_500_000_000L, 1_000_000_000L);
+            var selected=profile==null ? SingleplayerBalanceProfile.fromProperties(
+                System.getProperties(),SingleplayerBalanceProfile.DEFAULT_PHASE4) : profile;
+            var f=selected.feedback();
+            boolean enabled=selected.active() && f.enabled()
+                && Boolean.parseBoolean(System.getProperty("jfzr.toughness.enabled","true"));
+            return new Policy(enabled,selected.toughnessVulnerableMultiplier(),selected.toughnessNormalHpShare(),
+                selected.toughnessNamedHpShare(),selected.toughnessBossHpShare(),f.resetMs()*1_000_000L,
+                f.immunityMs()*1_000_000L,f);
         }
     }
     public record Snapshot(int serial,double maximum,double current,boolean armored,boolean broken,
@@ -56,6 +63,7 @@ public final class ToughnessEngine {
     public synchronized void reset() {
         targets.clear();dirty.clear();validator.reset();generation++;scheduled=false;
     }
+    public synchronized int publishMillis() { return policy.feedback().publishMs(); }
     public synchronized boolean enabled() { return catalog!=null; }
     public synchronized long beginSchedule() {
         if(catalog==null || scheduled) return -1;
@@ -111,19 +119,22 @@ public final class ToughnessEngine {
         int segment=contact==null?0:contact.segment();
         HitType type=contact==null?HitType.BASIC:trustedType(contact.skillId());
         hit(serial,new Hit(cast,segment,contact==null?1:contact.rate(),damage,
-            contact==null?"":contact.element(),contact==null?"":contact.physical(),type,back),now);
+            contact==null?"":contact.element(),contact==null?"":contact.physical(),type,back),now,contact==null);
     }
     private static HitType trustedType(String skill) {
         // Overrides are operator-controlled verified skill IDs, not client flags or name heuristics.
-        String value=System.getProperty("jfzr.toughness.skillType."+skill,"SKILL");
+        String value=System.getProperty("jfzr.toughness.skillType."+skill, P6SkillTags.forSkill(skill));
         try{return HitType.valueOf(value);}catch(IllegalArgumentException invalid){return HitType.SKILL;}
     }
     public synchronized boolean hit(int serial,Hit hit,long now) {
+        return hit(serial,hit,now,false);
+    }
+    private boolean hit(int serial,Hit hit,long now,boolean issuedAsBasic) {
         advance(now);Target t=targets.get(serial);
         if(t==null || t.broken || now<t.immuneUntil || hit.type()==null
             || !Double.isFinite(hit.appliedDamage()+hit.skillRate()) || hit.appliedDamage()<=0 || hit.skillRate()<=0)
             return false;
-        if(!validator.claim(hit.castId(),hit.segment(),serial,now)) return false;
+        if(!validator.claim(hit.castId(),hit.segment(),serial,now,issuedAsBasic)) return false;
         if(hit.serverBackAttack() && "true".equalsIgnoreCase(t.values.get("TG_IgnoreBackAtkDmg"))) return false;
         double amount=t.nativeGauge?nativeLoss(t,hit):hit.appliedDamage()*typeFactor(hit.type());
         if(!Double.isFinite(amount) || amount<=0) return false;
@@ -131,8 +142,9 @@ public final class ToughnessEngine {
         if(t.current==0) { t.broken=true;t.breakUntil=Math.addExact(now,t.resetNanos); }
         mark(t,now);return true;
     }
-    private static double typeFactor(HitType type) {
-        return switch(type) { case CRASH->2;case GRAB->1.4;case EX->2.5;default->1; };
+    private double typeFactor(HitType type) {
+        var f=policy.feedback();
+        return switch(type) { case CRASH->f.crash();case GRAB->f.grab();case EX->f.ex();default->1; };
     }
     private static double nativeLoss(Target t,Hit hit) {
         double amount=hit.skillRate()*100;

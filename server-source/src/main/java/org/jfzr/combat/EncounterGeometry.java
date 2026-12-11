@@ -12,7 +12,10 @@ public final class EncounterGeometry {
     }
     private final Map<Integer,Pose> enemies=new HashMap<>();
     private List<SdbSectorReader.Pop> base;private Pose player;private long tick,accepted;private double credit;
-    public void reset(){enemies.clear();base=null;player=null;tick=0;accepted=0;credit=0;}
+    private double playerHeight=Double.NaN;
+    private boolean useVerticalTravel;
+    public void useVerticalTravel(boolean enabled){useVerticalTravel=enabled;}
+    public void reset(){playerHeight=Double.NaN;enemies.clear();base=null;player=null;tick=0;accepted=0;credit=0;}
     public void npc(int serial,Pose p){if(p.valid())enemies.put(serial,p);}
     public void base(Database db,Session s,int serial,int ordinal){
         if(db==null||ordinal<0)return;
@@ -29,10 +32,11 @@ public final class EncounterGeometry {
             for(var pt:LootPositionCodec.read(packet.opcode(),packet.body())){
                 if(pt.serial()!=s.playerSerial())continue;
                 if(player==null){float[] pos=s.scenePosition(),dir=s.sceneDirection();
-                    if(pos==null||dir==null)return;player=new Pose(pos[0],pos[2],dir[0],dir[2]);credit=100;tick=now;}
+                    if(pos==null||dir==null)return;player=new Pose(pos[0],pos[2],dir[0],dir[2]);playerHeight=pos[1];credit=100;tick=now;}
                 credit=Math.min(600,credit+Math.max(0,now-tick)*1e-9*1200);tick=now;
-                double dx=pt.x()-player.x,dz=pt.z()-player.z,n=Math.hypot(dx,dz);if(!Double.isFinite(n)||n>credit)continue;
-                credit-=n;accepted=now;player=new Pose(pt.x(),pt.z(),n>.5?dx/n:player.dx,n>.5?dz/n:player.dz);
+                double dx=pt.x()-player.x,dz=pt.z()-player.z,n=Math.hypot(dx,dz);double spent=useVerticalTravel ? HitFeedbackValidator.travel(dx,pt.y()-playerHeight,dz) : n;
+                if(!Double.isFinite(spent)||spent>credit)continue;
+                credit-=spent;playerHeight=pt.y();accepted=now;player=new Pose(pt.x(),pt.z(),n>.5?dx/n:player.dx,n>.5?dz/n:player.dz);
             }
         }catch(IllegalArgumentException ignored){/* no authoritative position update */}
     }

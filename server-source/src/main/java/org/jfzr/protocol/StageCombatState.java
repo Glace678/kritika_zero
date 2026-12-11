@@ -102,11 +102,12 @@ public final class StageCombatState {
     combatDb=db;combatResources=resources;casts.reset();modifiers.clear();geometry.reset();
     var balanceProfile = org.jfzr.balance.SingleplayerBalanceProfile.resolve(db.solo());
     toughness.configure(db,resources,tower!=null?"NORMAL":difficulty,balanceProfile);
+    geometry.useVerticalTravel(toughness.enabled());
     var data = FormulaTables.load(resources);
     formulas = new NpcCombatStatsResolver(db,data,tower!=null?tower.level():stageLevel,tower!=null?"NORMAL":difficulty,tower!=null,balanceProfile);
     damageEngine = new DamageFormulaEngine(data,balanceProfile);
     boundRun=s.dungeonRunId();boundStage=s.currentStage();boundDifficulty=s.dungeonDifficulty();
-    opponents.clear();
+    opponents.clear(); phaseStarted.clear();
   }
 
   private void bindSpawn(Session s,int serial,String npc,byte[] scene,int hpOffset,int maxHpOffset,int levelOffset) {
@@ -678,6 +679,24 @@ public final class StageCombatState {
     }
   }
 
+  /** Only an already-destroyed, same-room boss named by a native wave condition can start a new phase. */
+  private final java.util.Set<Integer> phaseStarted = new java.util.HashSet<>();
+  public synchronized void onNativeBossReplacement(int serial, String triggerNpcId) {
+    if (triggerNpcId == null || triggerNpcId.isBlank() || serial <= 0 || phaseStarted.contains(serial)) return;
+    var next = opponents.get(serial);
+    if (next == null || !"BOSS".equals(next.actor().rank())) return;
+    for (var entry : MONSTER_SERIALS.entrySet()) {
+      int prior = entry.getKey();
+      var prev = opponents.get(prior);
+      if (prior != serial && triggerNpcId.equals(entry.getValue()) && Boolean.TRUE.equals(DESTROYED.get(prior))
+          && prev != null && "BOSS".equals(prev.actor().rank())) {
+        phaseStarted.add(serial);
+        toughness.phase(serial, System.nanoTime());
+        return;
+      }
+    }
+  }
+
   public synchronized void setBossSerial(int var0) {
     bossSerial = var0;
   }
@@ -910,7 +929,7 @@ public final class StageCombatState {
     settlementVersion++;
     MONSTER_SERIALS.clear();
     MONSTER_MAX_HP_MAP.clear();
-    opponents.clear(); baseSerials.clear();casts.clearWindow();geometry.reset();
+    opponents.clear(); phaseStarted.clear(); baseSerials.clear();casts.clearWindow();geometry.reset();
     WAVE_LAST_BODIES.clear(); WAVE_LAST_F8EC=null; WAVE_SPAWNED.clear();
     sectorCleared = false;
     log.info(

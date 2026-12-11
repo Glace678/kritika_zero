@@ -32,7 +32,17 @@ public final class CombatFeedbackSync {
     public static void flush(GameContext context,Session session) {
         var engine=session.stageRoom().combat().toughness();
         if(!engine.enabled() || session.villageEntry())return;
-        for(var value:engine.drain(System.nanoTime())) for(Packet packet:frames(value))context.sendPacket(session,packet);
+        if (!session.channel().eventLoop().inEventLoop()) {
+            session.channel().eventLoop().execute(() -> {
+                if (session.stageRoom().combat().toughness()==engine && !session.villageEntry()) flush(context,session);
+            });
+            return;
+        }
+        var changes=engine.drain(System.nanoTime());
+        if (changes.isEmpty()) return;
+        try (var batch=context.writeBatch(session)) {
+            for(var value:changes) for(Packet packet:frames(value)) context.sendPacket(session,packet);
+        }
     }
     public static void start(GameContext context,Session session) {
         var engine=session.stageRoom().combat().toughness();
@@ -43,10 +53,8 @@ public final class CombatFeedbackSync {
             schedule(loop, () -> engine.sameGeneration(epoch) && session.channel().isActive()
                     && !session.shutdownRequested() && !session.villageEntry()
                     && session.stageRoom().combat().toughness() == engine, () -> {
-                for (var value : engine.drain(System.nanoTime())) {
-                    for (Packet packet : frames(value)) context.sendPacket(session, packet);
-                }
-            }, () -> engine.scheduleStopped(epoch));
+                flush(context,session);
+            }, () -> engine.scheduleStopped(epoch),engine.publishMillis());
         } catch (java.util.concurrent.RejectedExecutionException ex) {
             engine.scheduleStopped(epoch);
         }
@@ -54,6 +62,10 @@ public final class CombatFeedbackSync {
 
     static void schedule(io.netty.util.concurrent.EventExecutor loop, java.util.function.BooleanSupplier active,
                          Runnable publish, Runnable stopped) {
+        schedule(loop,active,publish,stopped,100);
+    }
+    static void schedule(io.netty.util.concurrent.EventExecutor loop, java.util.function.BooleanSupplier active,
+                         Runnable publish, Runnable stopped, int millis) {
         var holder = new java.util.concurrent.atomic.AtomicReference<io.netty.util.concurrent.ScheduledFuture<?>>();
         var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
         var task = loop.scheduleAtFixedRate(() -> {
@@ -61,7 +73,7 @@ public final class CombatFeedbackSync {
             cancelled.set(true);
             var future = holder.get();
             if (future != null) future.cancel(false);
-        }, 0, 100, TimeUnit.MILLISECONDS);
+        }, 0, millis, TimeUnit.MILLISECONDS);
         holder.set(task);
         task.addListener(result -> {
             stopped.run();

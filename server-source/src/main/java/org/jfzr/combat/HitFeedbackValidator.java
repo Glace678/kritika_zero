@@ -4,24 +4,42 @@ import java.util.*;
 
 /** Feedback uses server-issued contact identities; raw client damage/critical/back bits are never trusted. */
 public final class HitFeedbackValidator {
-    public record ContactId(long cast,int segment,int target) { }
+    public record ContactId(long cast,int segment,int target,boolean basic) { }
     private final LinkedHashMap<ContactId,Long> seen=new LinkedHashMap<>();
     private static final long RETENTION=8_000_000_000L;
     private static final int LIMIT=8192;
 
+    // IDs are minted by the room. Retire a cast monotonically per independent ID stream so eviction
+    // cannot make an old contact new again. Timer comparisons use differences (nanoTime wrap-safe).
+    private final long[] retired=new long[2];
     public synchronized boolean claim(long cast,int segment,int target,long now) {
-        if(cast<=0 || segment<0 || target<=0) return false;
+        return claim(cast,segment,target,now,false);
+    }
+    public synchronized boolean claim(long cast,int segment,int target,long now,boolean basic) {
+        int stream=basic?1:0;
+        if(cast<=retired[stream] || segment<0 || target<=0) return false;
         var it=seen.entrySet().iterator();
         while(it.hasNext()) {
             var e=it.next();
-            if(now-e.getValue()>=RETENTION) it.remove(); else break;
+            if(now-e.getValue()<RETENTION) break;
+            retire(e.getKey());
+            it.remove();
         }
-        ContactId id=new ContactId(cast,segment,target);
-        if(seen.containsKey(id)) return false;
-        if(seen.size()>=LIMIT) seen.remove(seen.keySet().iterator().next());
+        ContactId id=new ContactId(cast,segment,target,basic);
+        if(cast<=retired[stream] || seen.containsKey(id)) return false;
+        if(seen.size()>=LIMIT) {
+            var oldest=seen.keySet().iterator().next();
+            if(oldest.basic()==basic && oldest.cast()>=cast) return false;
+            retire(oldest);
+            seen.remove(oldest);
+        }
         seen.put(id,now);return true;
     }
-    public synchronized void reset() { seen.clear(); }
+    private void retire(ContactId key) {
+        int stream=key.basic()?1:0;
+        retired[stream]=Math.max(retired[stream],key.cast());
+    }
+    public synchronized void reset() { seen.clear(); Arrays.fill(retired,0); }
     public synchronized int size() { return seen.size(); }
 
     /** No position packet, missing orientation or unknown target height may manufacture a rear/air bonus. */
@@ -36,6 +54,11 @@ public final class HitFeedbackValidator {
             && facing>.01 && actorFacing>.01
             && (x*defender.dx()+z*defender.dz())/(distance*facing)<cosineLimit
             && x*attacker.dx()+z*attacker.dz()<0;
+    }
+    /** Distance spent from the existing motion credit, including vertical travel in solo mode. */
+    public static double travel(double dx,double dy,double dz) {
+        if(!Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)) return Double.POSITIVE_INFINITY;
+        return Math.hypot(Math.hypot(dx,dz),dy);
     }
     public static boolean airborne(double playerY,double targetY,double reach) {
         return Double.isFinite(playerY+targetY+reach) && reach>=0 && Math.abs(playerY-targetY)<=reach;

@@ -1598,6 +1598,7 @@ public final class GameHandler implements StageHandler {
         for (WaveSpawner.WaveNpc var13 : (java.lang.Iterable<WaveSpawner.WaveNpc>)(java.lang.Iterable<?>)(var9)) {
           byte[] var24 = WaveSpawner.buildCreateNpc(var13, var20, var1.stageRoom().combat().playerSerial());
           this.ctx.sendPacket(var1, new Packet(27988, var24));
+          var1.stageRoom().combat().onNativeBossReplacement(var20, var8.destroyedNpcId);
           var1.stageRoom().combat().noteWaveSerial(var20);
           log.info(
             "[Game]     \u26050x6D54 CreateNpc {} action={} serial={} pos=({},{}) dir=({},{},{}) Hp={} Scale=({},{},{})",

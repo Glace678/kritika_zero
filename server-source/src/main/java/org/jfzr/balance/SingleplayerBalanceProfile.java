@@ -83,6 +83,27 @@ public final class SingleplayerBalanceProfile {
 
   private record CachedFile(Path path, long mtimeMillis, long size, long checkedNanos, SingleplayerBalanceProfile profile) {}
 
+  public record FeedbackTuning(boolean enabled, int resetMs, int immunityMs, int publishMs,
+                               double crash, double grab, double ex) {
+    public static final FeedbackTuning DEFAULT = new FeedbackTuning(true, 1500, 1000, 50, 2, 1.4, 2.5);
+    public FeedbackTuning {
+      if (resetMs < 1 || resetMs > 120000 || immunityMs < 0 || immunityMs > 120000
+          || publishMs < 15 || publishMs > 1000) throw new IllegalArgumentException("feedback timing");
+      if (!Double.isFinite(crash+grab+ex) || Math.min(crash, Math.min(grab, ex)) <= 0
+          || Math.max(crash, Math.max(grab, ex)) > 10) throw new IllegalArgumentException("feedback coefficient");
+    }
+    static FeedbackTuning read(Properties p, FeedbackTuning base) {
+      String k = "singleplayer.rebalance.p6.feedback.";
+      String enabled = p.getProperty(k+"enabled", Boolean.toString(base.enabled())).trim();
+      if (!"true".equalsIgnoreCase(enabled) && !"false".equalsIgnoreCase(enabled))
+        throw new IllegalArgumentException("feedback.enabled");
+      return new FeedbackTuning(Boolean.parseBoolean(enabled), integer(p,k+"reset-ms",base.resetMs()),
+          integer(p,k+"immunity-ms",base.immunityMs()), integer(p,k+"publish-ms",base.publishMs()),
+          dbl(p,k+"crash",base.crash()), dbl(p,k+"grab",base.grab()), dbl(p,k+"ex",base.ex()));
+    }
+  }
+  private final FeedbackTuning feedback;
+  public FeedbackTuning feedback() { return feedback; }
   private final boolean active;
   private final int armorCurveMinLevel;
   private final double armorReductionCap;
@@ -117,6 +138,29 @@ public final class SingleplayerBalanceProfile {
       double toughnessNamedHpShare,
       double toughnessBossHpShare,
       double autoGoldVariance) {
+    this(active, armorCurveMinLevel, armorReductionCap, armorKMultiplier, critKnee,
+        critTailSlope, critHardCap, backAttackMin, backAttackMax, difficulties, fees,
+        toughnessVulnerableMultiplier, toughnessNormalHpShare, toughnessNamedHpShare, toughnessBossHpShare, autoGoldVariance, FeedbackTuning.DEFAULT);
+  }
+
+  private SingleplayerBalanceProfile(
+      boolean active,
+      int armorCurveMinLevel,
+      double armorReductionCap,
+      double armorKMultiplier,
+      double critKnee,
+      double critTailSlope,
+      double critHardCap,
+      double backAttackMin,
+      double backAttackMax,
+      Map<String, DifficultyScale> difficulties,
+      EconomyFeesBps fees,
+      double toughnessVulnerableMultiplier,
+      double toughnessNormalHpShare,
+      double toughnessNamedHpShare,
+      double toughnessBossHpShare,
+      double autoGoldVariance, FeedbackTuning feedback) {
+    this.feedback = Objects.requireNonNull(feedback);
     if (armorCurveMinLevel < 1 || armorCurveMinLevel > 150) throw new IllegalArgumentException("armorCurveMinLevel");
     if (!Double.isFinite(armorReductionCap) || armorReductionCap <= 0 || armorReductionCap > 0.95)
       throw new IllegalArgumentException("armorReductionCap");
@@ -285,8 +329,10 @@ public final class SingleplayerBalanceProfile {
         true, base.armorCurveMinLevel, cap, kMul,
         knee, slope, hardCap, base.backAttackMin, backMax,
         base.difficulties, fees, vuln,
-        base.toughnessNormalHpShare, base.toughnessNamedHpShare, base.toughnessBossHpShare,
-        base.autoGoldVariance
+        dbl(props, "singleplayer.rebalance.p6.feedback.normal-share", base.toughnessNormalHpShare),
+        dbl(props, "singleplayer.rebalance.p6.feedback.named-share", base.toughnessNamedHpShare),
+        dbl(props, "singleplayer.rebalance.p6.feedback.boss-share", base.toughnessBossHpShare),
+        base.autoGoldVariance, FeedbackTuning.read(props, base.feedback)
     );
   }
 
