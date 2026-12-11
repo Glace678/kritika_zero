@@ -11,3 +11,7 @@
 单机反馈属性别名前缀 `singleplayer.rebalance.p6.feedback.`：`enabled=true`、`reset-ms=1500`、`immunity-ms=1000`、`publish-ms=50`、`normal-share=.45`、`named-share=.30`、`boss-share=.20`、`crash=2`、`grab=1.4`、`ex=2.5`。可作为 JVM system properties 或通过已有 phase4 profile 文件加载。
 
 执行 `python server-source/test.py --require-probes --resource-root <Resource> --build-dir <临时目录>`，然后 `python server-source/tools/p6_combat_feel_e2e.py --jar <生成的server.jar> --db <只读初始库> --resource-root <Resource> --work-dir <新空目录>`。新测试走加密 loopback 建角、普通通关、主动观察破韧后的计时恢复、结算、回城及重登；不会连入外部游戏服务。原 gameplay_e2e、concurrency_e2e、frame_inventory 另跑。Windows 客户端呈现不是这些检查的结论。
+
+## 二轮核验
+- 所有 99 个包内技能 ID 必须能精确读取，42 CRASH、57 EX。真实接受的分类在单机后备量表中使用 FeedbackTuning；原版原生 TG 表已定义的量表仍优先使用原倍率。Java 及 Lua 各自检验两条路径，未更改 Lua 原算法。
+- 波次替换使用当前房间权威 NPC ID，不使用 monsterSerials() 的 frame# 诊断串。原 Ep05Stage05/Sector06 XML 的 ZealotLeaderBoss → ZealotDevil 测试使用生产波次解析、真实 SQLite NPC 资料及正常 spawn/death/replacement 方法。前一实体仍活、错误触发和重复调度不重置状态。测试不是在 Windows 实机游玩整个第五章。

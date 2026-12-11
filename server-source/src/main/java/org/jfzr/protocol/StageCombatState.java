@@ -82,7 +82,8 @@ public final class StageCombatState {
   private DamageFormulaEngine damageEngine;
   private String boundRun, boundStage;
   private int roleLevel, boundDifficulty;
-  private final Map<Integer,NpcCombatStatsResolver.Stats> opponents = new java.util.HashMap<>();
+  private record Opponent(String npcId, NpcCombatStatsResolver.Stats stats) {}
+  private final Map<Integer,Opponent> opponents = new java.util.HashMap<>();
   private final Map<Integer,Integer> baseSerials = new java.util.HashMap<>();
   private int nextBaseSerial = Integer.getInteger("jfzr.baseNpcSerialStart",900000);
   /** Repeated delivery in one sector is stable; a previous sector/run never regains its serials. */
@@ -123,7 +124,7 @@ public final class StageCombatState {
       double hp=stats.maxHp()*f.hp();if(!Double.isFinite(hp)||hp>Long.MAX_VALUE)throw new IllegalArgumentException("Tower HP overflow");
       stats=new NpcCombatStatsResolver.Stats(Math.max(1,(long)hp),new DamageFormulaEngine.Actor(tower.level(),false,a.rank(),vals));
     }
-    opponents.put(serial,stats);
+    opponents.put(serial,new Opponent(npc,stats));
     toughness.register(serial,npc,stats);
     // ServerFrameCatalog explicitly excludes both spawn opcodes. sendRaw calls this on the
     // newly synthesized spawn body for THIS room, before encryption and delivery.
@@ -393,8 +394,9 @@ public final class StageCombatState {
           boolean fromPlayer=var11==var0.playerSerial(), toPlayer=var10==var0.playerSerial();
           if(fromPlayer==toPlayer)continue;
           int npcSerial=fromPlayer?var10:var11;
-          var npc=opponents.get(npcSerial);
-          if(npc==null || DESTROYED.containsKey(npcSerial) || var0.combatMonsterHp(npcSerial)==0 || var0.combatPlayerHp()==0)continue;
+          var opponent=opponents.get(npcSerial);
+          if(opponent==null || DESTROYED.containsKey(npcSerial) || var0.combatMonsterHp(npcSerial)==0 || var0.combatPlayerHp()==0)continue;
+          var npc=opponent.stats();
           if(!fromPlayer && npc.actor().stats().getOrDefault("AttackPower",0d)<=0)continue;
           long now=System.nanoTime();var stats=modifiers.apply(var0.actorStatusValues(),now);
           if(!Double.isFinite(stats.getOrDefault("AttackPower",0d)) || stats.getOrDefault("AttackPower",0d)<=0)continue;
@@ -684,12 +686,13 @@ public final class StageCombatState {
   public synchronized void onNativeBossReplacement(int serial, String triggerNpcId) {
     if (triggerNpcId == null || triggerNpcId.isBlank() || serial <= 0 || phaseStarted.contains(serial)) return;
     var next = opponents.get(serial);
-    if (next == null || !"BOSS".equals(next.actor().rank())) return;
-    for (var entry : MONSTER_SERIALS.entrySet()) {
+    if (next == null || !"BOSS".equals(next.stats().actor().rank()) || DESTROYED.containsKey(serial)) return;
+    // MONSTER_SERIALS contains "frame#..." display markers, not authoritative SDB identities.
+    for (var entry : opponents.entrySet()) {
       int prior = entry.getKey();
-      var prev = opponents.get(prior);
-      if (prior != serial && triggerNpcId.equals(entry.getValue()) && Boolean.TRUE.equals(DESTROYED.get(prior))
-          && prev != null && "BOSS".equals(prev.actor().rank())) {
+      var prev = entry.getValue();
+      if (prior != serial && triggerNpcId.equals(prev.npcId()) && Boolean.TRUE.equals(DESTROYED.get(prior))
+          && "BOSS".equals(prev.stats().actor().rank())) {
         phaseStarted.add(serial);
         toughness.phase(serial, System.nanoTime());
         return;

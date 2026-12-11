@@ -1,9 +1,13 @@
 package org.jfzr.combat;
 
+import java.io.*;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.*;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 /** Standalone CLI assertions use synthetic contacts and a disposable database clone only. */
 public final class ToughnessRegression {
@@ -70,6 +74,92 @@ public final class ToughnessRegression {
         check(HitFeedbackValidator.travel(3,12,4)==13,"actual floor and vertical movement share one geometry budget");
         check(!Double.isFinite(HitFeedbackValidator.travel(0,Double.NaN,0)),"unknown vertical movement has no bonus");
     }
+    private static Map<String,String> classifications() throws IOException {
+        Map<String,String> ids=new TreeMap<>();
+        var stream=ToughnessRegression.class.getResourceAsStream("/p6-verified-skill-tags.tsv");
+        check(stream != null,"packaged P6 skill tags");
+        try(var input=new BufferedReader(new InputStreamReader(stream,StandardCharsets.UTF_8))) {
+            for(String line;(line=input.readLine())!=null;) {
+                if(line.isBlank() || line.startsWith("#")) continue;
+                var parts=line.split("\\t",-1);
+                check(parts.length==2 && ids.putIfAbsent(parts[0],parts[1])==null,"unique source tag");
+                check(parts[1].equals(P6SkillTags.forSkill(parts[0])),"each packaged tag resolved by exact skill ID");
+            }
+        }
+        check(ids.size()==99,"all approved skill IDs installed");
+        check(Collections.frequency(ids.values(),"CRASH")==42,"all 42 CRASH classifications");
+        check(Collections.frequency(ids.values(),"EX")==57,"all 57 EX classifications");
+        return ids;
+    }
+    private static void tuning() throws IOException {
+        var ids=classifications();
+        var props=new Properties();
+        props.setProperty("singleplayer.rebalance.p6.feedback.crash","3.25");
+        props.setProperty("singleplayer.rebalance.p6.feedback.ex","4.50");
+        var profile=org.jfzr.balance.SingleplayerBalanceProfile.fromProperties(props,
+            org.jfzr.balance.SingleplayerBalanceProfile.DEFAULT_PHASE4);
+        var policy=ToughnessEngine.Policy.fromProfile(profile);
+        int serial=97;
+        var fallback=ToughnessEngine.fixture(policy,serial,1000,false,Map.of());
+        var nativeGauge=ToughnessEngine.fixture(policy,serial,1000,true,Map.of("TG_SuperArmorCrashRate","1.25"));
+        double remaining=1000;
+        double nativeRemaining=1000;
+        int seq=0;
+        for(String type : List.of("CRASH","EX","SKILL")) {
+            String id=ids.entrySet().stream().filter(e -> e.getValue().equals(type)).map(Map.Entry::getKey)
+                .findFirst().orElse("P6_UNMAPPED_ID");
+            var contact=new SkillCast.Contact(0.1,"Fire","Smash",id,++seq,0);
+            fallback.accepted(serial,contact,12,false,100+seq);
+            nativeGauge.accepted(serial,contact,12,false,100+seq);
+            remaining-=12*(type.equals("CRASH")?3.25:type.equals("EX")?4.50:1);
+            nativeRemaining-=10*(type.equals("CRASH")?1.25:1);
+            check(fallback.snapshot(serial,100+seq).current()==remaining,"verified ID applies configured fallback weight");
+            check(nativeGauge.snapshot(serial,100+seq).current()==nativeRemaining,"native TG precedence remains unchanged");
+        }
+    }
+    private static void waveSpawn(StageCombatState room,Session session,int serial,WaveSpawner.WaveNpc npc) {
+        byte[] spawn=WaveSpawner.buildCreateNpc(npc,serial,session.playerSerial());
+        room.noteFrame(session,1,27988,spawn);
+        check(room.toughness().snapshot(serial,System.nanoTime())!=null,"authoritative boss gauge registered");
+    }
+    private static void bossReplacement(Path resources,Database database) {
+        WaveSpawner.bindResourceRoot(resources.toString());
+        NpcClassifier.bindResourceRoot(resources.toString());
+        NpcClassifier.bindDatabase(database);
+        var wave=WaveSpawner.groups("Ep05Stage05","Sector06").stream()
+            .filter(w->"ZealotLeaderBoss".equals(w.destroyedNpcId)).findFirst().orElseThrow();
+        var newBoss=wave.pools.stream().flatMap(List::stream).filter(n->"ZealotDevil".equals(n.npcId))
+            .findFirst().orElseThrow();
+        var room=new StageCombatState();
+        var s=new Session("p6-wave-regression",null,Stage.GAME);
+        s.currentStage("Ep05Stage05");s.dungeonRunId("p6-wave-regression");s.playerSerial(881);
+        room.bindCombat(database,resources,s,50,50,"NORMAL");
+        int before=51001,next=51002;
+        var prior=new WaveSpawner.WaveNpc(wave.destroyedNpcId,0,0,0,0,1,1,"",1,1,1,100);
+        waveSpawn(room,s,before,prior);
+        waveSpawn(room,s,next,newBoss);
+        var e=room.toughness();
+        var now=System.nanoTime();
+        check(e.hit(next,hit(1,0,.1,1,ToughnessEngine.HitType.BASIC),now),"deplete the new boss before phase signal");
+        var low=e.snapshot(next,now);
+        check(low.current()<low.maximum() && low.current()>0,"phase test observes nonzero damaged gauge");
+        room.onNativeBossReplacement(next,wave.destroyedNpcId);
+        check(e.snapshot(next,System.nanoTime()).current()==low.current(),"predecessor still alive cannot reset");
+        room.onMonsterDeath(s,before);
+        room.onNativeBossReplacement(next,"DifferentBoss");
+        check(e.snapshot(next,System.nanoTime()).current()==low.current(),"unrelated trigger cannot reset");
+        long transition=System.nanoTime();
+        room.onNativeBossReplacement(next,wave.destroyedNpcId);
+        var recovered=e.snapshot(next,System.nanoTime());
+        check(recovered.current()==recovered.maximum() && !recovered.broken(),"native XML boss replacement resets gauge");
+        check(recovered.immuneUntilNanos()>=transition,"phase protection set from room clock");
+        check(e.snapshot(before,System.nanoTime())==null,"old boss no longer emits feedback");
+        var deltas=e.drain(System.nanoTime());
+        check(deltas.stream().anyMatch(d->d.serial()==next && d.current()==d.maximum()),"one full gauge delta");
+        room.onNativeBossReplacement(next,wave.destroyedNpcId);
+        check(e.snapshot(next,System.nanoTime()).immuneUntilNanos()==recovered.immuneUntilNanos(),"duplicate wave doesn't extend protection");
+        check(e.drain(System.nanoTime()).isEmpty(),"duplicate phase emits no extra status");
+    }
     private static void wire() {
         var e=ToughnessEngine.fixture(POLICY,91,200,true,Map.of());
         List<Packet> list=CombatFeedbackSync.frames(e.snapshot(91,0));
@@ -84,10 +174,12 @@ public final class ToughnessRegression {
         var c=new ToughnessCatalog(root);
         check(c.unitCount()==149 && c.armorCount()==4 && c.gaugeCount()==1,"native table shapes");
         check(c.unit(1)==148 && c.unit(75)==133012,"native level unit values");
-        try(Database db=new Database(dbpath.toString())) {
+        var configured=new org.jfzr.balance.SoloBalance(true,0,0,0,1,150,0);
+        try(Database db=new Database(dbpath.toString(),configured)) {
             var v=c.npc(db,"ActionNamed_Chrok");
             check("3000".equals(v.get("MaxToughnessGauge")),"authoritative native NPC maximum");
             check("15".equals(v.get("TG_Off_ResetTime")),"authoritative native recovery time");
+            bossReplacement(root,db);
         }
     }
     private static void vectors(Path out) throws Exception {
@@ -106,7 +198,7 @@ public final class ToughnessRegression {
         Files.write(out,rows);
     }
     public static void main(String[] args) throws Exception {
-        lifecycle();batch();wire();resources(Path.of(args[0]),Path.of(args[1]));vectors(Path.of(args[2]));
-        System.out.println("toughness_checks="+checks+"; synthetic_host_only=true; windows_visual_verified=false");
+        lifecycle();batch();tuning();wire();resources(Path.of(args[0]),Path.of(args[1]));vectors(Path.of(args[2]));
+        System.out.println("toughness_checks="+checks+"; authenticated_skill_tags=99; native_wave_fixture=Ep05Stage05/Sector06; windows_visual_verified=false");
     }
 }
