@@ -162,10 +162,29 @@ public final class Phase9EndgameAndWaterRegression {
             check(!g.recoverIfNeeded());
             g.snapshot();
             Path second=g.snapshot();
+            Path latest;
             try (var c=DriverManager.getConnection("jdbc:sqlite:"+file);var stmt=c.createStatement()) {
+                stmt.execute("PRAGMA wal_autocheckpoint=0");
+                try (var mode=stmt.executeQuery("PRAGMA journal_mode")) {
+                    check(mode.next() && mode.getString(1).equalsIgnoreCase("wal"));
+                }
+                stmt.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+                byte[] mainBefore = Files.readAllBytes(file);
+                stmt.execute("BEGIN IMMEDIATE");
                 stmt.executeUpdate("UPDATE p9_goods SET n=4 WHERE item='P9_Essence' AND owner=1");
+                stmt.execute("COMMIT");
+                check(Files.size(Path.of(file+"-wal"))>32);
+                check(Arrays.equals(mainBefore,Files.readAllBytes(file)));
+                check(query(file)==4);
+                // Keep the writer open, with another uncommitted mutation invisible to online backup.
+                stmt.execute("BEGIN IMMEDIATE");
+                stmt.executeUpdate("UPDATE p9_goods SET n=9 WHERE item='P9_Essence' AND owner=1");
+                latest=g.snapshot();
+                check(Arrays.equals(mainBefore,Files.readAllBytes(file)));
+                stmt.execute("ROLLBACK");
+                check(query(file)==4);
+                System.out.println("PASS live writer: committed 4 only in WAL; 9 uncommitted, bare DB unchanged");
             }
-            Path latest=g.snapshot();
             try (var names=Files.list(second.getParent())) {
                 check(names.filter(p->p.toString().endsWith(".idx")).count()==2);
             }
