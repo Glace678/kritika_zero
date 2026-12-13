@@ -52,8 +52,8 @@ $classpath = '"server-source/build/server.jar' + [IO.Path]::PathSeparator + 'app
 $jar = Join-Path $PSScriptRoot 'build\server.jar'
 if (-not (Test-Path -LiteralPath $jar)) { throw 'Build server-source first: python build.py' }
 New-Item -ItemType Directory -Force -Path $logRoot | Out-Null
-$memory = @('-Xms256m','-Xmx1024m')
-if ($Eco) { $memory=@('-Xms24m','-Xmx192m','-XX:+UseSerialGC','-XX:TieredStopAtLevel=1','-XX:ActiveProcessorCount=2','-XX:MinHeapFreeRatio=5','-XX:MaxHeapFreeRatio=20','-XX:-ShrinkHeapInSteps','-XX:PerfDataSamplingInterval=5000','-XX:ReservedCodeCacheSize=48m','-Djfzr.p9.eco=true','-Dio.netty.allocator.numHeapArenas=1','-Dio.netty.allocator.numDirectArenas=1') }
+$memory = @('-XX:+UseZGC','-Xms48m','-Xmx512m','-XX:ZUncommitDelay=30','-XX:ActiveProcessorCount=4','-Dio.netty.allocator.numHeapArenas=2','-Dio.netty.allocator.numDirectArenas=2')
+if ($Eco) { $memory=@('-Xms24m','-Xmx160m','-XX:+UseSerialGC','-XX:TieredStopAtLevel=1','-XX:ActiveProcessorCount=2','-XX:MinHeapFreeRatio=5','-XX:MaxHeapFreeRatio=20','-XX:-ShrinkHeapInSteps','-XX:PerfDataSamplingInterval=5000','-XX:ReservedCodeCacheSize=48m','-Djfzr.p9.eco=true','-Dio.netty.allocator.numHeapArenas=1','-Dio.netty.allocator.numDirectArenas=1') }
 $generatedPassword = $null
 if ($Aoi) { $memory += '-Djfzr.p9.aoi=true' }
 if ($CheckDamage) { $memory += '-Djfzr.p9.checkDamage=true' }

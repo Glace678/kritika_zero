@@ -29,19 +29,40 @@ public final class TcpService implements AutoCloseable {
   private final GameContext ctx;
   private EventLoopGroup boss;
   private EventLoopGroup worker;
+  private final boolean ownsGroups;
   private ChannelFuture bindFuture;
 
   public TcpService(String var1, int var2, Stage var3, StageHandler var4, GameContext var5) {
+    this(var1, var2, var3, var4, var5, null, null);
+  }
+
+  public TcpService(String var1, int var2, Stage var3, StageHandler var4, GameContext var5,
+      EventLoopGroup sharedBoss, EventLoopGroup sharedWorker) {
     this.bindAddress = var1;
     this.port = var2;
     this.stage = var3;
     this.handler = var4;
     this.ctx = var5;
+    this.boss = sharedBoss;
+    this.worker = sharedWorker;
+    this.ownsGroups = (sharedBoss == null || sharedWorker == null);
+  }
+
+  public static EventLoopGroup createSharedBoss() {
+    return new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+  }
+
+  public static EventLoopGroup createSharedWorker() {
+    return new MultiThreadIoEventLoopGroup(Boolean.getBoolean("jfzr.p9.eco") ? 1 : 2, NioIoHandler.newFactory());
+  }
+
+  public static void shutdownGroup(EventLoopGroup group) {
+    terminate(group);
   }
 
   public void start() throws InterruptedException {
-    this.boss = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
-    this.worker = new MultiThreadIoEventLoopGroup(Boolean.getBoolean("jfzr.p9.eco") ? 1 : 2, NioIoHandler.newFactory());
+    if (this.boss == null) this.boss = createSharedBoss();
+    if (this.worker == null) this.worker = createSharedWorker();
     ServerBootstrap var1 = new ServerBootstrap();
     ((ServerBootstrap)((ServerBootstrap)((ServerBootstrap)var1.group(this.boss, this.worker).channel(NioServerSocketChannel.class))
           .option(ChannelOption.SO_BACKLOG, 128))
@@ -78,8 +99,10 @@ public final class TcpService implements AutoCloseable {
       var close = channel.close();
       if (!channel.eventLoop().inEventLoop()) close.awaitUninterruptibly(5, TimeUnit.SECONDS);
     }
-    terminate(this.boss);
-    terminate(this.worker);
+    if (this.ownsGroups) {
+      terminate(this.boss);
+      terminate(this.worker);
+    }
   }
 
   private static void terminate(EventLoopGroup group) {

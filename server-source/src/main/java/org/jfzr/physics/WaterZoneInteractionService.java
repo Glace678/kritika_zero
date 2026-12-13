@@ -63,7 +63,7 @@ public final class WaterZoneInteractionService {
                 }
                 if((1L+x1-x0)*(1L+z1-z0)>16384)throw new IllegalArgumentException("navigation area too large");
                 for(int x=x0;x<=x1;x++)for(int y=z0;y<=z1;y++)
-                    map.computeIfAbsent(key(x,y),k->new ArrayList<>()).add(z);
+                    map.computeIfAbsent(key(x,y),k->new ArrayList<>(2)).add(z);
             }
         }
         private static int cell(double v){
@@ -95,34 +95,294 @@ public final class WaterZoneInteractionService {
     public static List<Zone> load(Path file) throws SQLException,IOException {
         if (Files.size(file)>8_388_608) throw new IOException("oversized nav");
         String text=Files.readString(file);
-        String query="""
-            SELECT z.key,json_extract(z.value,'$.map'),json_extract(z.value,'$.surfaceY'),
-              json_extract(z.value,'$.limit'),json_extract(z.value,'$.drag'),
-              json_extract(p.value,'$[0]'),json_extract(z.value,'$.depth['||p.key||']'),json_extract(p.value,'$[1]')
-            FROM json_each(?, '$.zones') z JOIN json_each(z.value,'$.polygon') p
-            ORDER BY z.key,p.key
-            """;
-        var output=new ArrayList<Zone>();
-        try (Connection c=DriverManager.getConnection("jdbc:sqlite::memory:");
-             var q=c.prepareStatement(query)) {
-            q.setString(1,text);
-            try (var r=q.executeQuery()) {
-                var points=new ArrayList<Vec>();
-                int index=-1;String map="";double y=0,max=0,drag=0;
-                while (r.next()) {
-                    for (int i=3;i<=8;i++) if (!(r.getObject(i) instanceof Number))
-                        throw new SQLException("missing navigation field "+i);
-                    if (index!=r.getInt(1)) {
-                        if (index!=-1) output.add(new Zone(map,points,y,max,drag));
-                        points.clear();index=r.getInt(1);map=r.getString(2);
-                        y=r.getDouble(3);max=r.getDouble(4);drag=r.getDouble(5);
-                    }
-                    points.add(new Vec(r.getDouble(6),r.getDouble(7),r.getDouble(8)));
+        try {
+            return new StreamZoneParser(text).parseZones();
+        } catch (IllegalArgumentException ex) {
+            throw new SQLException("invalid navigation json: "+ex.getMessage(),ex);
+        }
+    }
+    private static final class StreamZoneParser {
+        private final String s;
+        private final int n;
+        private int i;
+        private final Map<String,String> mapPool=new HashMap<>(32);
+        private double[] px=new double[16], pz=new double[16], dp=new double[16];
+        StreamZoneParser(String s) { this.s=s; this.n=s.length(); }
+        List<Zone> parseZones() throws SQLException {
+            skipWs();
+            expect('{');
+            List<Zone> result=null;
+            skipWs();
+            if (i<n && s.charAt(i)=='}') { i++; skipWs(); ensureEof(); return List.of(); }
+            while (true) {
+                skipWs();
+                String key=str();
+                skipWs();
+                expect(':');
+                if ("zones".equals(key)) {
+                    result=readZonesArray();
+                } else {
+                    skipValue();
                 }
-                if (index!=-1) output.add(new Zone(map,points,y,max,drag));
+                skipWs();
+                if (i>=n) throw new IllegalArgumentException("unclosed root");
+                char ch=s.charAt(i++);
+                if (ch=='}') break;
+                if (ch!=',') throw new IllegalArgumentException("expected , or }");
+            }
+            skipWs();
+            ensureEof();
+            return result==null ? List.of() : List.copyOf(result);
+        }
+        private void ensureEof() { if (i!=n) throw new IllegalArgumentException("trailing content"); }
+        private void expect(char want) {
+            if (i>=n || s.charAt(i)!=want) throw new IllegalArgumentException("expected "+want);
+            i++;
+        }
+        private void skipWs() {
+            while (i<n) {
+                char c=s.charAt(i);
+                if (c==' ' || c=='\t' || c=='\r' || c=='\n') i++; else break;
             }
         }
-        return List.copyOf(output);
+        private List<Zone> readZonesArray() throws SQLException {
+            skipWs();
+            if (i<n && s.charAt(i)=='n') { lit("null"); return List.of(); }
+            expect('[');
+            var out=new ArrayList<Zone>(1024);
+            var pts=new ArrayList<Vec>(8);
+            skipWs();
+            if (i<n && s.charAt(i)==']') { i++; return out; }
+            while (true) {
+                Zone z=readZoneObject(pts);
+                if (z!=null) out.add(z);
+                skipWs();
+                if (i>=n) throw new IllegalArgumentException("unclosed zones");
+                char ch=s.charAt(i++);
+                if (ch==']') return out;
+                if (ch!=',') throw new IllegalArgumentException("expected , or ]");
+            }
+        }
+        private Zone readZoneObject(ArrayList<Vec> pts) throws SQLException {
+            skipWs();
+            expect('{');
+            String map=null;
+            double surfaceY=Double.NaN, limit=Double.NaN, dragVal=Double.NaN;
+            boolean hasY=false, hasLim=false, hasDrag=false, hasPoly=false, hasDepth=false;
+            int polyLen=0, depthLen=0;
+            skipWs();
+            if (i<n && s.charAt(i)=='}') { i++; throw new SQLException("missing navigation field 2"); }
+            while (true) {
+                skipWs();
+                String k=str();
+                skipWs();
+                expect(':');
+                switch (k) {
+                    case "map" -> { skipWs(); if (i>=n || s.charAt(i)!='"') throw new SQLException("missing navigation field 2"); String m=str(); map=mapPool.computeIfAbsent(m,x->x); }
+                    case "surfaceY" -> { surfaceY=readRequiredDouble(3); hasY=true; }
+                    case "limit" -> { limit=readRequiredDouble(4); hasLim=true; }
+                    case "drag" -> { dragVal=readRequiredDouble(5); hasDrag=true; }
+                    case "polygon" -> { polyLen=readPolygon(); hasPoly=true; }
+                    case "depth" -> { depthLen=readDepths(); hasDepth=true; }
+                    default -> skipValue();
+                }
+                skipWs();
+                if (i>=n) throw new IllegalArgumentException("unclosed zone");
+                char ch=s.charAt(i++);
+                if (ch=='}') break;
+                if (ch!=',') throw new IllegalArgumentException("expected , or }");
+            }
+            if (!hasPoly || !hasDepth) throw new SQLException("missing navigation polygon/depth");
+            if (polyLen==0) return null;
+            if (map==null) throw new SQLException("missing navigation field 2");
+            if (!hasY) throw new SQLException("missing navigation field 3");
+            if (!hasLim) throw new SQLException("missing navigation field 4");
+            if (!hasDrag) throw new SQLException("missing navigation field 5");
+            if (depthLen<polyLen) throw new SQLException("missing navigation field 7");
+            pts.clear();
+            for (int k=0; k<polyLen; k++) pts.add(new Vec(px[k], dp[k], pz[k]));
+            return new Zone(map, pts, surfaceY, limit, dragVal);
+        }
+        private int readPolygon() throws SQLException {
+            skipWs();
+            if (i>=n || s.charAt(i)!='[') throw new SQLException("missing navigation polygon");
+            i++;
+            int count=0;
+            skipWs();
+            if (i<n && s.charAt(i)==']') { i++; return 0; }
+            while (true) {
+                skipWs();
+                if (i>=n || s.charAt(i)!='[') throw new SQLException("missing navigation field 6");
+                i++;
+                double x=readRequiredDouble(6);
+                skipWs();
+                expect(',');
+                double z=readRequiredDouble(8);
+                skipWs();
+                while (i<n && s.charAt(i)==',') { i++; skipValue(); skipWs(); }
+                expect(']');
+                if (count>=px.length) { px=Arrays.copyOf(px,px.length*2); pz=Arrays.copyOf(pz,pz.length*2); }
+                px[count]=x; pz[count]=z; count++;
+                skipWs();
+                if (i>=n) throw new IllegalArgumentException("unclosed polygon");
+                char ch=s.charAt(i++);
+                if (ch==']') return count;
+                if (ch!=',') throw new IllegalArgumentException("expected , or ]");
+            }
+        }
+        private int readDepths() throws SQLException {
+            skipWs();
+            if (i>=n || s.charAt(i)!='[') throw new SQLException("missing navigation depth");
+            i++;
+            int count=0;
+            skipWs();
+            if (i<n && s.charAt(i)==']') { i++; return 0; }
+            while (true) {
+                double d=readRequiredDouble(7);
+                if (count>=dp.length) dp=Arrays.copyOf(dp,dp.length*2);
+                dp[count++]=d;
+                skipWs();
+                if (i>=n) throw new IllegalArgumentException("unclosed depth");
+                char ch=s.charAt(i++);
+                if (ch==']') return count;
+                if (ch!=',') throw new IllegalArgumentException("expected , or ]");
+            }
+        }
+        private double readRequiredDouble(int field) throws SQLException {
+            skipWs();
+            if (i>=n) throw new SQLException("missing navigation field "+field);
+            char c=s.charAt(i);
+            if (!(c=='-' || (c>='0' && c<='9'))) throw new SQLException("missing navigation field "+field);
+            return readDouble();
+        }
+        private void skipValue() {
+            skipWs();
+            if (i>=n) throw new IllegalArgumentException("unexpected eof");
+            char c=s.charAt(i);
+            switch (c) {
+                case '{' -> {
+                    i++; skipWs();
+                    if (i<n && s.charAt(i)=='}') { i++; return; }
+                    while (true) {
+                        skipWs(); str(); skipWs(); expect(':'); skipValue(); skipWs();
+                        if (i>=n) throw new IllegalArgumentException("unclosed obj");
+                        char ch=s.charAt(i++);
+                        if (ch=='}') return;
+                        if (ch!=',') throw new IllegalArgumentException("expected , or }");
+                    }
+                }
+                case '[' -> {
+                    i++; skipWs();
+                    if (i<n && s.charAt(i)==']') { i++; return; }
+                    while (true) {
+                        skipValue(); skipWs();
+                        if (i>=n) throw new IllegalArgumentException("unclosed arr");
+                        char ch=s.charAt(i++);
+                        if (ch==']') return;
+                        if (ch!=',') throw new IllegalArgumentException("expected , or ]");
+                    }
+                }
+                case '"' -> str();
+                case 't' -> lit("true");
+                case 'f' -> lit("false");
+                case 'n' -> lit("null");
+                default -> readDouble();
+            }
+        }
+        private String str() {
+            if (i>=n || s.charAt(i)!='"') throw new IllegalArgumentException("expected string");
+            i++;
+            int start=i;
+            while (i<n) {
+                char c=s.charAt(i);
+                if (c=='"') { String r=s.substring(start,i); i++; return r; }
+                if (c=='\\') break;
+                if (c<0x20) throw new IllegalArgumentException("control char");
+                i++;
+            }
+            var sb=new StringBuilder(s.substring(start,i));
+            while (i<n) {
+                char c=s.charAt(i++);
+                if (c=='"') return sb.toString();
+                if (c=='\\') {
+                    if (i>=n) throw new IllegalArgumentException("eof in escape");
+                    char e=s.charAt(i++);
+                    switch (e) {
+                        case '"', '\\', '/' -> sb.append(e);
+                        case 'b' -> sb.append('\b');
+                        case 'f' -> sb.append('\f');
+                        case 'n' -> sb.append('\n');
+                        case 'r' -> sb.append('\r');
+                        case 't' -> sb.append('\t');
+                        case 'u' -> {
+                            if (i+4>n) throw new IllegalArgumentException("bad unicode");
+                            sb.append((char)Integer.parseInt(s,i,i+4,16));
+                            i+=4;
+                        }
+                        default -> throw new IllegalArgumentException("bad escape");
+                    }
+                } else {
+                    if (c<0x20) throw new IllegalArgumentException("control char");
+                    sb.append(c);
+                }
+            }
+            throw new IllegalArgumentException("unclosed string");
+        }
+        private void lit(String word) {
+            if (!s.regionMatches(i,word,0,word.length())) throw new IllegalArgumentException("bad literal");
+            i+=word.length();
+        }
+        private double readDouble() {
+            int start=i;
+            boolean neg=false;
+            if (i<n && s.charAt(i)=='-') { neg=true; i++; }
+            long intPart=0;
+            int digits=0;
+            while (i<n) {
+                char c=s.charAt(i);
+                if (c>='0' && c<='9') { intPart=intPart*10+(c-'0'); digits++; i++; }
+                else break;
+            }
+            if (digits==0) throw new IllegalArgumentException("bad number");
+            if (digits<=15 && i<n && s.charAt(i)=='.') {
+                int dot=i++;
+                long frac=0;
+                double scale=1.0;
+                int fdigits=0;
+                while (i<n) {
+                    char c=s.charAt(i);
+                    if (c>='0' && c<='9') {
+                        if (fdigits<15) { frac=frac*10+(c-'0'); scale*=10.0; }
+                        fdigits++; i++;
+                    } else break;
+                }
+                if (fdigits==0) throw new IllegalArgumentException("bad fraction");
+                if (i>=n || (s.charAt(i)!='e' && s.charAt(i)!='E')) {
+                    if (digits+fdigits<=15) {
+                        double val=intPart+(frac/scale);
+                        return neg ? -val : val;
+                    }
+                    return Double.parseDouble(s.substring(start,i));
+                }
+                i=dot;
+            } else if (digits<=15 && (i>=n || (s.charAt(i)!='.' && s.charAt(i)!='e' && s.charAt(i)!='E'))) {
+                return neg ? -(double)intPart : (double)intPart;
+            }
+            if (i<n && s.charAt(i)=='.') {
+                i++;
+                int f=0;
+                while (i<n && s.charAt(i)>='0' && s.charAt(i)<='9') { i++; f++; }
+                if (f==0) throw new IllegalArgumentException("bad fraction");
+            }
+            if (i<n && (s.charAt(i)=='e' || s.charAt(i)=='E')) {
+                i++;
+                if (i<n && (s.charAt(i)=='+' || s.charAt(i)=='-')) i++;
+                int e=0;
+                while (i<n && s.charAt(i)>='0' && s.charAt(i)<='9') { i++; e++; }
+                if (e==0) throw new IllegalArgumentException("bad exponent");
+            }
+            return Double.parseDouble(s.substring(start,i));
+        }
     }
     public Sample update(int actor,String map,Vec point,long now) {
         Sample old=observations.get(actor);

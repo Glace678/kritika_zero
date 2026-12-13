@@ -61,24 +61,24 @@ public final class RoleProtocolMigration {
         );
         var3.execute("CREATE TABLE IF NOT EXISTS role_protocol_scene_rule(key TEXT PRIMARY KEY,value TEXT NOT NULL,source TEXT NOT NULL)");
 
-        for (String[] var7 : new String[][]{
-          {"object_type", "0", "Native Player object type PLAYER"},
-          {"collision_group", "12906", "Player ctor0057CC10 -> DAT02BEBD5C u32 0x326A; role-property/literals.txt"},
-          {"team", "PLAYER", "Player/Stage team literal and Formula/GetCriticalDamageRate.lua"},
-          {"scale_x", "1", "Native identity scale default"},
-          {"scale_y", "1", "Native identity scale default"},
-          {"scale_z", "1", "Native identity scale default"},
-          {"direction_x", "0", "Explicit absent gate direction policy"},
-          {"direction_y", "0", "Explicit absent gate direction policy"},
-          {"direction_z", "1", "Explicit absent gate direction policy"}
-        }) {
-          try (PreparedStatement var8 = var2.prepareStatement("INSERT OR IGNORE INTO role_protocol_scene_rule VALUES(?,?,?)")) {
+        try (PreparedStatement var8 = var2.prepareStatement("INSERT OR IGNORE INTO role_protocol_scene_rule VALUES(?,?,?)")) {
+          for (String[] var7 : new String[][]{
+            {"object_type", "0", "Native Player object type PLAYER"},
+            {"collision_group", "12906", "Player ctor0057CC10 -> DAT02BEBD5C u32 0x326A; role-property/literals.txt"},
+            {"team", "PLAYER", "Player/Stage team literal and Formula/GetCriticalDamageRate.lua"},
+            {"scale_x", "1", "Native identity scale default"},
+            {"scale_y", "1", "Native identity scale default"},
+            {"scale_z", "1", "Native identity scale default"},
+            {"direction_x", "0", "Explicit absent gate direction policy"},
+            {"direction_y", "0", "Explicit absent gate direction policy"},
+            {"direction_z", "1", "Explicit absent gate direction policy"}
+          }) {
             for (int var9 = 0; var9 < 3; var9++) {
               var8.setString(var9 + 1, var7[var9]);
             }
-
-            var8.executeUpdate();
+            var8.addBatch();
           }
+          var8.executeBatch();
         }
 
         var3.execute(
@@ -106,29 +106,33 @@ public final class RoleProtocolMigration {
           "INSERT OR IGNORE INTO role_protocol_equipment_group SELECT 0,COALESCE(MAX(slot_index)+1,0),'equipment_slot_map BASIC bounds' FROM equipment_slot_map WHERE tab_index=0"
         );
 
-        for (int var23 = 0; var23 < RoleProtocolDefaults.equipmentGroupSlots().size(); var23++) {
-          int var25 = RoleProtocolDefaults.equipmentGroupSlots().get(var23);
-
-          try (PreparedStatement var26 = var2.prepareStatement(
-              "INSERT OR IGNORE INTO role_protocol_equipment_group VALUES(?,?,'native006640B0 equipment tab capacity')"
-            )) {
+        try (
+          PreparedStatement var26 = var2.prepareStatement(
+            "INSERT OR IGNORE INTO role_protocol_equipment_group VALUES(?,?,'native006640B0 equipment tab capacity')"
+          );
+          PreparedStatement var27 = var2.prepareStatement(
+            "UPDATE role_protocol_equipment_group SET slot_count=?,source='native006640B0 equipment tab capacity' WHERE tab_index=? AND slot_count<? AND source IN ('empty business equipment group; no persisted equipped entries','equipment_slot_map BASIC bounds')"
+          );
+        ) {
+          for (int var23 = 0; var23 < RoleProtocolDefaults.equipmentGroupSlots().size(); var23++) {
+            int var25 = RoleProtocolDefaults.equipmentGroupSlots().get(var23);
             var26.setInt(1, var23);
             var26.setInt(2, var25);
-            var26.executeUpdate();
-          }
-
-          try (PreparedStatement var27 = var2.prepareStatement(
-              "UPDATE role_protocol_equipment_group SET slot_count=?,source='native006640B0 equipment tab capacity' WHERE tab_index=? AND slot_count<? AND source IN ('empty business equipment group; no persisted equipped entries','equipment_slot_map BASIC bounds')"
-            )) {
+            var26.addBatch();
             var27.setInt(1, var25);
             var27.setInt(2, var23);
             var27.setInt(3, var25);
-            var27.executeUpdate();
+            var27.addBatch();
           }
+          var26.executeBatch();
+          var27.executeBatch();
         }
 
-        seed(var2, "Dynamic", "", RoleProtocolDefaults.dynamic());
-        seed(var2, "Etc", "", RoleProtocolDefaults.etc());
+        try (PreparedStatement seedPs = var2.prepareStatement("INSERT OR IGNORE INTO role_protocol_default VALUES(?,?,?,?,?)")) {
+          seedBatch(seedPs, "Dynamic", "", RoleProtocolDefaults.dynamic());
+          seedBatch(seedPs, "Etc", "", RoleProtocolDefaults.etc());
+          seedPs.executeBatch();
+        }
         importStatusScript(var2, Path.of(var1).resolve("Common/Script/Formula/UpdateStatus.lua"));
         var2.commit();
       }
@@ -138,6 +142,26 @@ public final class RoleProtocolMigration {
   }
 
   private static void importStatusScript(Connection var0, Path var1) throws Exception {
+    String stampKey = "role-protocol-update-status-v1";
+    String stampVal = var1.toAbsolutePath().normalize() + ":" + Files.getLastModifiedTime(var1).toMillis() + ":" + Files.size(var1);
+    boolean hasStateTable = false;
+    try (Statement s = var0.createStatement(); var rs = s.executeQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gameplay_import_state'")) {
+      hasStateTable = rs.next();
+    }
+    if (hasStateTable) {
+      boolean hasRows = false;
+      try (Statement s = var0.createStatement(); var rs = s.executeQuery("SELECT 1 FROM role_protocol_actor_status_default LIMIT 1")) {
+        hasRows = rs.next();
+      }
+      if (hasRows) {
+        try (PreparedStatement ps = var0.prepareStatement("SELECT stamp FROM gameplay_import_state WHERE source=?")) {
+          ps.setString(1, stampKey);
+          try (var rs = ps.executeQuery()) {
+            if (rs.next() && stampVal.equals(rs.getString(1))) return;
+          }
+        }
+      }
+    }
     String var2 = new String(Files.readAllBytes(var1), StandardCharsets.ISO_8859_1);
     Matcher var3 = Pattern.compile("local\\s+(PlayerStatusList|hasFloatStatusList)\\s*=\\s*\\{([^}]+)}").matcher(var2);
     LinkedHashSet var4 = new LinkedHashSet();
@@ -151,70 +175,77 @@ public final class RoleProtocolMigration {
       }
     }
 
-    for (String var7 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var4)) {
-      type(var0, var7, var7.equals("MaxHp") ? "Int64" : (var5.contains(var7) ? "Float" : "Int"), "UpdateStatus.lua PlayerStatusList/hasFloatStatusList");
-    }
-
-    for (String var22 : List.of("CalculatePlayerStatus", "CommonStatusInit")) {
-      int var8 = var2.indexOf("function " + var22 + "(");
-      if (var8 < 0) {
-        throw new IllegalStateException("Missing status initializer " + var22);
+    try (
+      PreparedStatement typePs = var0.prepareStatement("INSERT OR IGNORE INTO role_protocol_status_type VALUES(?,?,?)");
+      PreparedStatement defPs = var0.prepareStatement("INSERT OR IGNORE INTO role_protocol_actor_status_default VALUES(?,?,?,?)");
+    ) {
+      for (String var7 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var4)) {
+        typePs.setString(1, var7);
+        typePs.setString(2, var7.equals("MaxHp") ? "Int64" : (var5.contains(var7) ? "Float" : "Int"));
+        typePs.setString(3, "UpdateStatus.lua PlayerStatusList/hasFloatStatusList");
+        typePs.addBatch();
       }
 
-      int var9 = var2.indexOf("\nfunction ", var8 + 1);
-      String var10 = var2.substring(var8, var9 < 0 ? var2.length() : var9);
-      Matcher var11 = Pattern.compile(
-          "actor:Set(Int64|Int|Float|Boolean|String)\\(\\s*\"([^\"]+)\"\\s*,\\s*(\"[^\"]*\"|true|false|[-+]?[0-9]+(?:\\.[0-9]+)?)\\s*\\)"
-        )
-        .matcher(var10);
-
-      while (var11.find()) {
-        String var12 = var11.group(1).equals("Boolean") ? "Bool" : var11.group(1);
-        String var13 = var11.group(2);
-        String var14 = var11.group(3);
-        if (var12.equals("String")) {
-          var14 = var14.substring(1, var14.length() - 1);
-        } else if (var12.equals("Bool")) {
-          var14 = var14.equals("true") ? "1" : "0";
+      for (String var22 : List.of("CalculatePlayerStatus", "CommonStatusInit")) {
+        int var8 = var2.indexOf("function " + var22 + "(");
+        if (var8 < 0) {
+          throw new IllegalStateException("Missing status initializer " + var22);
         }
 
-        type(var0, var13, var12, "UpdateStatus.lua " + var22);
+        int var9 = var2.indexOf("\nfunction ", var8 + 1);
+        String var10 = var2.substring(var8, var9 < 0 ? var2.length() : var9);
+        Matcher var11 = Pattern.compile(
+            "actor:Set(Int64|Int|Float|Boolean|String)\\(\\s*\"([^\"]+)\"\\s*,\\s*(\"[^\"]*\"|true|false|[-+]?[0-9]+(?:\\.[0-9]+)?)\\s*\\)"
+          )
+          .matcher(var10);
 
-        try (PreparedStatement var15 = var0.prepareStatement("INSERT OR IGNORE INTO role_protocol_actor_status_default VALUES(?,?,?,?)")) {
-          var15.setString(1, var13);
-          var15.setString(2, var12);
-          var15.setString(3, var14);
-          var15.setString(4, "UpdateStatus.lua " + var22);
-          var15.executeUpdate();
+        while (var11.find()) {
+          String var12 = var11.group(1).equals("Boolean") ? "Bool" : var11.group(1);
+          String var13 = var11.group(2);
+          String var14 = var11.group(3);
+          if (var12.equals("String")) {
+            var14 = var14.substring(1, var14.length() - 1);
+          } else if (var12.equals("Bool")) {
+            var14 = var14.equals("true") ? "1" : "0";
+          }
+
+          typePs.setString(1, var13);
+          typePs.setString(2, var12);
+          typePs.setString(3, "UpdateStatus.lua " + var22);
+          typePs.addBatch();
+
+          defPs.setString(1, var13);
+          defPs.setString(2, var12);
+          defPs.setString(3, var14);
+          defPs.setString(4, "UpdateStatus.lua " + var22);
+          defPs.addBatch();
         }
+      }
+      typePs.executeBatch();
+      defPs.executeBatch();
+    }
+    if (hasStateTable) {
+      try (PreparedStatement ps = var0.prepareStatement("INSERT INTO gameplay_import_state(source,stamp) VALUES(?,?) ON CONFLICT(source) DO UPDATE SET stamp=excluded.stamp")) {
+        ps.setString(1, stampKey);
+        ps.setString(2, stampVal);
+        ps.executeUpdate();
       }
     }
   }
 
-  private static void type(Connection var0, String var1, String var2, String var3) throws SQLException {
-    try (PreparedStatement var4 = var0.prepareStatement("INSERT OR IGNORE INTO role_protocol_status_type VALUES(?,?,?)")) {
-      var4.setString(1, var1);
-      var4.setString(2, var2);
-      var4.setString(3, var3);
-      var4.executeUpdate();
-    }
-  }
-
-  private static void seed(Connection var0, String var1, String var2, Map<String, Object> var3) throws SQLException {
+  private static void seedBatch(PreparedStatement ps, String var1, String var2, Map<String, Object> var3) throws SQLException {
     for (Entry var5 : var3.entrySet()) {
       String var6 = var2.isEmpty() ? (String)var5.getKey() : var2 + "." + (String)var5.getKey();
       Object var7 = var5.getValue();
       if (var7 instanceof Map var8) {
-        seed(var0, var1, var6, var8);
+        seedBatch(ps, var1, var6, var8);
       } else if (!(var7 instanceof List)) {
-        try (PreparedStatement var9 = var0.prepareStatement("INSERT OR IGNORE INTO role_protocol_default VALUES(?,?,?,?,?)")) {
-          var9.setString(1, var1);
-          var9.setString(2, var6);
-          var9.setString(3, var7 instanceof String ? "string" : (!(var7 instanceof Float) && !(var7 instanceof Double) ? "integer" : "float"));
-          var9.setString(4, var7.toString());
-          var9.setString(5, "008DEF50 native ctor and nested ctors; empty absent-system business state, ISSUE-056");
-          var9.executeUpdate();
-        }
+        ps.setString(1, var1);
+        ps.setString(2, var6);
+        ps.setString(3, var7 instanceof String ? "string" : (!(var7 instanceof Float) && !(var7 instanceof Double) ? "integer" : "float"));
+        ps.setString(4, var7.toString());
+        ps.setString(5, "008DEF50 native ctor and nested ctors; empty absent-system business state, ISSUE-056");
+        ps.addBatch();
       }
     }
   }

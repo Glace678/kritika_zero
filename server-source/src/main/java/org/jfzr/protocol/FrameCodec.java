@@ -49,12 +49,16 @@ public final class FrameCodec {
   }
 
   public static FrameCodec.Verdict validate(byte[] var0, int var1) {
+    return validate(var0, 0, var1);
+  }
+
+  public static FrameCodec.Verdict validate(byte[] var0, int off, int var1) {
     if (var1 < 6) {
       return FrameCodec.Verdict.needMore();
     } else {
-      int var2 = peekTotalLength(var0);
-      int var3 = peekStreamHash(var0);
-      FrameCodec.Header var4 = new FrameCodec.Header(var2, var3, peekOpcode(var0));
+      int var2 = var0[off] & 0xFF | (var0[off + 1] & 0xFF) << 8;
+      int var3 = var0[off + 2] & 0xFF | (var0[off + 3] & 0xFF) << 8;
+      FrameCodec.Header var4 = new FrameCodec.Header(var2, var3, var0[off + 4] & 0xFF | (var0[off + 5] & 0xFF) << 8);
       if (var2 < 6) {
         return FrameCodec.Verdict.bad(FrameCodec.Reject.LEN_TOO_SMALL, var4);
       } else if (var2 > 1048576) {

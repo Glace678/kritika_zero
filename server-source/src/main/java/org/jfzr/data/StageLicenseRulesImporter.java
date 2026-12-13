@@ -62,10 +62,43 @@ public final class StageLicenseRulesImporter {
             try (ResultSet rs = stmt.executeQuery()) { while (rs.next()) prior.put(rs.getString(1), rs.getString(2)); }
           }
           int var27 = 0;
+          var sourcesList = new ArrayList<StageLicenseRulesImporter.Source>(var7.values());
+          var resolvedPaths = new Path[sourcesList.size()];
+          for (int idx = 0; idx < sourcesList.size(); idx++) {
+            resolvedPaths[idx] = safeFile(var4, sourcesList.get(idx).relative);
+          }
+          String[] computedStamps = new String[sourcesList.size()];
+          int threads = Math.min(Math.max(1, Runtime.getRuntime().availableProcessors()), Math.min(4, Math.max(1, sourcesList.size())));
+          if (threads > 1 && sourcesList.size() >= 4) {
+            var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+            try {
+              var futures = new ArrayList<java.util.concurrent.Future<String>>(sourcesList.size());
+              for (int idx = 0; idx < sourcesList.size(); idx++) {
+                final Path fp = resolvedPaths[idx];
+                final StageLicenseRulesImporter.Source src = sourcesList.get(idx);
+                futures.add(pool.submit(() -> stamp(fp, src)));
+              }
+              for (int idx = 0; idx < futures.size(); idx++) {
+                try {
+                  computedStamps[idx] = futures.get(idx).get();
+                } catch (java.util.concurrent.ExecutionException ee) {
+                  if (ee.getCause() instanceof Exception ex) throw ex;
+                  throw new IllegalStateException(ee.getCause());
+                }
+              }
+            } finally {
+              pool.shutdownNow();
+            }
+          } else {
+            for (int idx = 0; idx < sourcesList.size(); idx++) {
+              computedStamps[idx] = stamp(resolvedPaths[idx], sourcesList.get(idx));
+            }
+          }
 
-          for (StageLicenseRulesImporter.Source var11 : (java.lang.Iterable<StageLicenseRulesImporter.Source>)(java.lang.Iterable<?>)(var7.values())) {
-            Path var12 = safeFile(var4, var11.relative);
-            String var13 = stamp(var12, var11);
+          for (int idx = 0; idx < sourcesList.size(); idx++) {
+            StageLicenseRulesImporter.Source var11 = sourcesList.get(idx);
+            Path var12 = resolvedPaths[idx];
+            String var13 = computedStamps[idx];
             String var14 = "stage-license-rules-v1:" + var11.relative;
             if (!var13.equals(prior.get(var14))) {
               importFile(var3, var12, var11);
@@ -166,9 +199,13 @@ public final class StageLicenseRulesImporter {
     }
 
     var2.update((byte)(var1.general ? 1 : 0));
-    // Restored resources may keep both size and timestamp. Hash the bytes and their owner set.
-    try (var in = new java.security.DigestInputStream(Files.newInputStream(var0), var2)) {
-      in.transferTo(java.io.OutputStream.nullOutputStream());
+    // Restored resources may keep both size and timestamp. Hash the bytes and their owner set with a 64 KiB buffer.
+    byte[] buf = new byte[65536];
+    try (InputStream in = Files.newInputStream(var0)) {
+      int read;
+      while ((read = in.read(buf)) != -1) {
+        var2.update(buf, 0, read);
+      }
     }
     return var0 + ":" + HexFormat.of().formatHex(var2.digest());
   }

@@ -22,6 +22,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private final StageHandler handler;
   private Session session;
   private byte[] acc;
+  private int accPos;
   private int accLen;
   private long lastRxAtNanos;
   private boolean idleWarned;
@@ -53,15 +54,15 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         return;
       }
 
-      byte[] var5 = new byte[var4];
-      var3.readBytes(var5);
       this.session.countRx(var4);
       if (this.ctx.frameCodec().mode() != FrameCodec.Mode.DUMP) {
-        this.append(var5, var4);
+        this.appendFromBuf(var3, var4);
         this.pump();
         return;
       }
 
+      byte[] var5 = new byte[var4];
+      var3.readBytes(var5);
       log.info("[{}] \u539f\u59cb {} \u5b57\u8282: {}", new Object[]{this.session, var4, "[omitted]"});
       this.handler.onRawData(this.session, var5, var4);
     } catch (Exception var9) {
@@ -73,16 +74,18 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   }
 
   private void pump() {
-    while (this.accLen >= 6) {
-      FrameCodec.Verdict var1 = FrameCodec.validate(this.acc, this.accLen);
+    while (this.accLen - this.accPos >= 6) {
+      int avail = this.accLen - this.accPos;
+      FrameCodec.Verdict var1 = FrameCodec.validate(this.acc, this.accPos, avail);
       if (var1.reject() == FrameCodec.Reject.NEED_MORE || var1.reject() == FrameCodec.Reject.INCOMPLETE) {
+        this.compactIfNeeded();
         return;
       }
 
       if (var1.fatal()) {
         log.error(
           "[{}] \u2718\u5e27\u5934\u975e\u6cd5 [{}] \u524d6B={} \u2014\u2014 \u7acb\u5373\u65ad\u5f00\uff08\u52a0\u5bc6\u6d41\u4e0d\u53ef\u91cd\u540c\u6b65\uff09",
-          new Object[]{this.session, var1.reject(), Hex.toHex(this.acc, 0, Math.min(6, this.accLen))}
+          new Object[]{this.session, var1.reject(), Hex.toHex(this.acc, this.accPos, Math.min(6, avail))}
         );
         this.c_close();
         return;
@@ -90,9 +93,13 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
 
       int var2 = var1.header().totalLength();
       byte[] var3 = new byte[var2];
-      System.arraycopy(this.acc, 0, var3, 0, var2);
-      // The wire record now has an independent owner; a failed callback cannot make it input again.
-      this.consume(var2);
+      System.arraycopy(this.acc, this.accPos, var3, 0, var2);
+      // Advance O(1) read cursor instead of O(N) memmove on every frame inside a multi-frame burst.
+      this.accPos += var2;
+      if (this.accPos >= this.accLen) {
+        this.accPos = 0;
+        this.accLen = 0;
+      }
       if (this.session.cryptEnabled()) {
         this.session.dec().decodeInPlace(var3, 4, var2 - 4);
       }
@@ -205,25 +212,31 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     };
   }
 
-  private void append(byte[] var1, int var2) {
-    if (this.accLen + var2 > this.acc.length) {
-      int var3 = Math.max(this.acc.length * 2, this.accLen + var2);
-      byte[] var4 = new byte[var3];
-      System.arraycopy(this.acc, 0, var4, 0, this.accLen);
-      this.acc = var4;
+  private void appendFromBuf(ByteBuf src, int len) {
+    if (this.accPos > 0 && this.accLen + len > this.acc.length) {
+      this.compactIfNeeded();
     }
-
-    System.arraycopy(var1, 0, this.acc, this.accLen, var2);
-    this.accLen += var2;
+    if (this.accLen + len > this.acc.length) {
+      int nextCap = Math.max(this.acc.length * 2, this.accLen + len);
+      byte[] grown = new byte[nextCap];
+      int rem = this.accLen - this.accPos;
+      if (rem > 0) System.arraycopy(this.acc, this.accPos, grown, 0, rem);
+      this.acc = grown;
+      this.accPos = 0;
+      this.accLen = rem;
+    }
+    src.readBytes(this.acc, this.accLen, len);
+    this.accLen += len;
   }
 
-  private void consume(int var1) {
-    if (var1 >= this.accLen) {
-      this.accLen = 0;
-    } else {
-      System.arraycopy(this.acc, var1, this.acc, 0, this.accLen - var1);
-      this.accLen -= var1;
+  private void compactIfNeeded() {
+    if (this.accPos == 0) return;
+    int rem = this.accLen - this.accPos;
+    if (rem > 0) {
+      System.arraycopy(this.acc, this.accPos, this.acc, 0, rem);
     }
+    this.accPos = 0;
+    this.accLen = rem;
   }
 
   private void c_close() {

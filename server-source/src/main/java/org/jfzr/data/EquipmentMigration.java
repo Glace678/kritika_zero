@@ -105,18 +105,28 @@ public final class EquipmentMigration {
           "src_file"
         };
         HashMap var46 = new HashMap();
+        java.util.HashSet<String> itemInfoCols = tableColumns(var3, "ItemInfo");
 
         for (String var10 : var43) {
-          var46.put(var10, hasColumn(var3, "ItemInfo", var10) ? "\"" + var10 + "\"" : "NULL");
+          var46.put(var10, itemInfoCols.contains(var10) ? "\"" + var10 + "\"" : "NULL");
         }
 
         try (Statement var49 = var3.createStatement()) {
-          boolean needDetailSync = true;
-          try (ResultSet cntRs = var49.executeQuery("SELECT (SELECT COUNT(*) FROM item_detail), (SELECT COUNT(*) FROM ItemInfo WHERE Id IS NOT NULL AND Id<>'' AND " + (String)var46.get("EquipInfo_EquipPart") + " IS NOT NULL)")) {
-            if (cntRs.next() && cntRs.getLong(1) > 0 && cntRs.getLong(1) >= cntRs.getLong(2)) {
-              needDetailSync = false;
-            }
+          String itemInfoSig = "";
+          try (ResultSet sigRs = var49.executeQuery("SELECT COALESCE(MAX(_rowid_),0)||':'||COALESCE(MIN(_rowid_),0) FROM ItemInfo")) {
+            if (sigRs.next()) itemInfoSig = sigRs.getString(1);
           } catch (Exception ignored) {}
+          boolean needDetailSync = true;
+          if (!itemInfoSig.isEmpty()) {
+            try (PreparedStatement mps = var3.prepareStatement("SELECT value FROM equipment_meta WHERE key='item-detail-sync-sig'");
+                 ResultSet mrs = mps.executeQuery()) {
+              if (mrs.next() && itemInfoSig.equals(mrs.getString(1))) {
+                try (ResultSet hasDetail = var49.executeQuery("SELECT 1 FROM item_detail LIMIT 1")) {
+                  if (hasDetail.next()) needDetailSync = false;
+                }
+              }
+            } catch (Exception ignored) {}
+          }
           if (needDetailSync) {
             var49.execute(
               "INSERT OR IGNORE INTO item_detail(equip_id,item_def_id,name_key,name_cn,icon_path,mesh_path,item_level,grade,equip_category,equip_part,base_status_id,drop_model_category,attack_power,src_file) SELECT "
@@ -153,28 +163,45 @@ public final class EquipmentMigration {
                 + (String)var46.get("EquipInfo_EquipPart")
                 + " IS NOT NULL"
             );
+            if (!itemInfoSig.isEmpty()) {
+              try (PreparedStatement ups = var3.prepareStatement(
+                  "INSERT INTO equipment_meta(key,value) VALUES('item-detail-sync-sig',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")) {
+                ups.setString(1, itemInfoSig);
+                ups.executeUpdate();
+              }
+            }
           }
         }
 
-        LinkedHashMap var50 = new LinkedHashMap();
-
+        boolean hasLegacyAlias = false;
         try (
-          Statement var53 = var3.createStatement();
-          ResultSet var56 = var53.executeQuery("SELECT legacy_id,item_id FROM legacy_equipment_alias");
+          Statement chk = var3.createStatement();
+          ResultSet chkRs = chk.executeQuery("SELECT 1 FROM character_equipment ce JOIN legacy_equipment_alias la ON ce.equip_id=la.legacy_id LIMIT 1");
         ) {
-          while (var56.next()) {
-            var50.put(var56.getLong(1), var56.getString(2));
-          }
+          hasLegacyAlias = chkRs.next();
         }
+        if (hasLegacyAlias) {
+          LinkedHashMap var50 = new LinkedHashMap();
 
-        for (Entry var57 : (java.lang.Iterable<Entry>)(java.lang.Iterable<?>)(var50.entrySet())) {
+          try (
+            Statement var53 = var3.createStatement();
+            ResultSet var56 = var53.executeQuery("SELECT legacy_id,item_id FROM legacy_equipment_alias");
+          ) {
+            while (var56.next()) {
+              var50.put(var56.getLong(1), var56.getString(2));
+            }
+          }
+
           try (PreparedStatement var58 = var3.prepareStatement(
               "UPDATE character_equipment SET equip_id=(SELECT MIN(row_id) FROM ItemInfo WHERE Id=?),instance_id=NULL WHERE equip_id=? AND EXISTS(SELECT 1 FROM ItemInfo WHERE Id=?)"
             )) {
-            var58.setString(1, (String)var57.getValue());
-            var58.setLong(2, (Long)var57.getKey());
-            var58.setString(3, (String)var57.getValue());
-            var58.executeUpdate();
+            for (Entry var57 : (java.lang.Iterable<Entry>)(java.lang.Iterable<?>)(var50.entrySet())) {
+              var58.setString(1, (String)var57.getValue());
+              var58.setLong(2, (Long)var57.getKey());
+              var58.setString(3, (String)var57.getValue());
+              var58.addBatch();
+            }
+            var58.executeBatch();
           }
         }
       }
@@ -182,13 +209,21 @@ public final class EquipmentMigration {
       Path var44 = var1 != null && !var1.isBlank() ? Path.of(var1).toAbsolutePath().normalize() : var0.file().getParent().resolve("../../Resource").normalize();
       importLevelFactors(var3, var44.resolve("Common/Database/ItemStatusByLevel.xml"));
       if (exists(var3, "ClassInfo") && hasColumn(var3, "ClassInfo", "DefaultEquipment_key")) {
-        importClassDefaults(var3);
+        boolean needClassDefaults = true;
+        try (Statement cdChk = var3.createStatement(); ResultSet cdRs = cdChk.executeQuery("SELECT 1 FROM class_default_equipment LIMIT 1")) {
+          if (cdRs.next()) needClassDefaults = false;
+        }
+        if (needClassDefaults) importClassDefaults(var3);
       }
 
       if (exists(var3, "ItemInfo")) {
         try (
           Statement var47 = var3.createStatement();
-          ResultSet var51 = var47.executeQuery("SELECT DISTINCT character_id FROM character_equipment ORDER BY character_id");
+          ResultSet var51 = var47.executeQuery(
+            "SELECT DISTINCT ce.character_id FROM character_equipment ce "
+            + "WHERE ce.instance_id IS NULL OR NOT EXISTS (SELECT 1 FROM equipment_instance_status eis WHERE eis.instance_id=ce.instance_id) "
+            + "ORDER BY ce.character_id"
+          );
         ) {
           while (var51.next()) {
             var2.add(var51.getLong(1));
@@ -201,10 +236,12 @@ public final class EquipmentMigration {
       throw new IllegalStateException("Equipment schema migration failed", var37);
     }
 
-    EquipmentDao var38 = new EquipmentDao(var0, var1);
+    if (!var2.isEmpty()) {
+      EquipmentDao var38 = new EquipmentDao(var0, var1);
 
-    for (long var45 : (java.lang.Iterable<Long>)(java.lang.Iterable<?>)(var2)) {
-      var38.snapshot(var45);
+      for (long var45 : (java.lang.Iterable<Long>)(java.lang.Iterable<?>)(var2)) {
+        var38.snapshot(var45);
+      }
     }
   }
 
@@ -312,21 +349,20 @@ public final class EquipmentMigration {
     return var4;
   }
 
-  private static boolean hasColumn(Connection var0, String var1, String var2) throws Exception {
-    boolean var11;
+  private static java.util.HashSet<String> tableColumns(Connection var0, String var1) throws Exception {
+    java.util.HashSet<String> cols = new java.util.HashSet<>();
     try (
       Statement var3 = var0.createStatement();
       ResultSet var4 = var3.executeQuery("PRAGMA table_info(" + var1 + ")");
     ) {
       while (var4.next()) {
-        if (var2.equals(var4.getString("name"))) {
-          return true;
-        }
+        cols.add(var4.getString("name"));
       }
-
-      var11 = false;
     }
+    return cols;
+  }
 
-    return var11;
+  private static boolean hasColumn(Connection var0, String var1, String var2) throws Exception {
+    return tableColumns(var0, var1).contains(var2);
   }
 }

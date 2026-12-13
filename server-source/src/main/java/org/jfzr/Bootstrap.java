@@ -129,18 +129,22 @@ public final class Bootstrap {
         log.info("\u63d0\u793a\uff1a\u5b8c\u6574\u5173\u7cfb\u767b\u8bb0\u8868\u89c1 node tools/relink_db.mjs\uff08\u5199\u5165 sdb_relation\uff09");
         var3.close();
       } else {
+        var sharedBoss = TcpService.createSharedBoss();
+        var sharedWorker = TcpService.createSharedWorker();
         ArrayList<TcpService> var4 = new ArrayList<>();
-        var4.add(new TcpService(var1.bindAddress(), var1.worldStatusPort(), Stage.WORLD_STATUS, new WorldStatusHandler(var3), var3));
-        var4.add(new TcpService(var1.bindAddress(), var1.gatewayPort(), Stage.GATEWAY, new GatewayHandler(var3), var3));
+        var4.add(new TcpService(var1.bindAddress(), var1.worldStatusPort(), Stage.WORLD_STATUS, new WorldStatusHandler(var3), var3, sharedBoss, sharedWorker));
+        var4.add(new TcpService(var1.bindAddress(), var1.gatewayPort(), Stage.GATEWAY, new GatewayHandler(var3), var3, sharedBoss, sharedWorker));
         org.jfzr.admin.SqliteWriteBatchEngine lane;
         try {
           lane = Boolean.getBoolean("jfzr.p9.endgame") && var3.database().solo().enabled()
               ? new org.jfzr.admin.SqliteWriteBatchEngine(var3.database(),5,2) : null;
         } catch (Exception failure) {
+          TcpService.shutdownGroup(sharedBoss);
+          TcpService.shutdownGroup(sharedWorker);
           var3.close();
           throw failure;
         }
-        var4.add(new TcpService(var1.bindAddress(), var1.gamePort(), Stage.GAME, new GameHandler(var3,lane), var3));
+        var4.add(new TcpService(var1.bindAddress(), var1.gamePort(), Stage.GAME, new GameHandler(var3,lane), var3, sharedBoss, sharedWorker));
 
         LauncherApi var17;
         try {
@@ -150,6 +154,8 @@ public final class Bootstrap {
           var17 = Boolean.getBoolean("jfzr.launcher.enabled") ? new LauncherApi(var3) : null;
         } catch (Exception var13) {
           var4.forEach(TcpService::close);
+          TcpService.shutdownGroup(sharedBoss);
+          TcpService.shutdownGroup(sharedWorker);
           releaseLane(lane);
           var3.close();
           throw var13;
@@ -161,6 +167,8 @@ public final class Bootstrap {
           if (!closing.compareAndSet(false, true)) return;
           log.info("\u6536\u5230\u9000\u51fa\u4fe1\u53f7\uff0c\u6b63\u5728\u5173\u95ed ...");
           var4.forEach(TcpService::close);
+          TcpService.shutdownGroup(sharedBoss);
+          TcpService.shutdownGroup(sharedWorker);
           if (var17 != null) {
             var17.close();
           }

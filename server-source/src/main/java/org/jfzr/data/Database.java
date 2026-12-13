@@ -79,8 +79,8 @@ public final class Database implements AutoCloseable {
     p.setProperty("foreign_keys","true"); p.setProperty("busy_timeout","5000");
     p.setProperty("synchronous","NORMAL"); p.setProperty("temp_store","MEMORY");
     boolean eco = Boolean.getBoolean("jfzr.p9.eco");
-    p.setProperty("cache_size",eco ? "-2048" : "-4096");
-    p.setProperty("mmap_size",eco ? "4194304" : "16777216");
+    p.setProperty("cache_size", eco ? "-2048" : "-16384");
+    p.setProperty("mmap_size", eco ? "4194304" : "67108864");
     return p;
   }
   public synchronized int[] openLeaseCounts(){return new int[]{checkedOut.size(),(int)turns.values().stream().filter(t->t.idle!=null).count(),prepared.values().stream().mapToInt(java.util.Map::size).sum()};}
