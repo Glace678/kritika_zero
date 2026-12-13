@@ -214,6 +214,7 @@ public final class GameHandler implements StageHandler {
   }
 
   private void handlePacket(Session var1, Packet var2) {
+    if (org.jfzr.feature.Phase9GameplayRouter.handle(this.ctx, var1, var2)) return;
     if (org.jfzr.feature.P4FeatureRouter.handle(this.ctx, var1, var2)) return;
     if(!var1.villageEntry()&&org.jfzr.protocol.LootPositionCodec.supports(var2.opcode()))var1.stageRoom().combat().observeMotion(var1,var2);
     VillageReturnSync.notePosition(var1, var2);
@@ -1038,7 +1039,7 @@ public final class GameHandler implements StageHandler {
             log.error("[Equipment] refresh failed for character {}: {}", var1.characterId(), var8.getMessage());
           }
         }
-      }, 1L, 1L, TimeUnit.SECONDS);
+      }, 1L, Boolean.getBoolean("jfzr.p9.eco") ? 3L : 1L, TimeUnit.SECONDS);
       var1.channel().closeFuture().addListener(var1x -> var2.cancel(false));
     }
   }

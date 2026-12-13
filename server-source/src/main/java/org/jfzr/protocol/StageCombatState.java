@@ -71,7 +71,15 @@ public final class StageCombatState {
   public synchronized void claimTowerBuff(byte[] body){if(towerMayAdvance()&&body!=null&&(body.length==0||body.length==3))tower.claim(modifiers,System.nanoTime());}
   public synchronized boolean towerMayAdvance(){return tower!=null&&sectorCleared&&SECTOR_ALIVE.isEmpty()&&!settleSent;}
   public synchronized boolean towerWaveDue(){return tower!=null&&tower.hasWave()&&SECTOR_CLASSIFIED.get()>0&&SECTOR_ALIVE.isEmpty()&&!sectorCleared;}
-  public synchronized void observeMotion(Session s,Packet p){geometry.observe(s,p,System.nanoTime());}
+  private final org.jfzr.physics.ServerPhysicsWorld physics=org.jfzr.physics.ServerPhysicsWorld.configured();
+  public org.jfzr.physics.ServerPhysicsWorld physics(){return physics;}
+  public synchronized void observeMotion(Session s,Packet p){
+    long now=System.nanoTime();
+    geometry.observe(s,p,now);
+    if (!physics.enabled()) return;
+    var point=geometry.acceptedPosition(now);
+    if (point!=null) physics.observe(s.playerSerial(),s.currentStage(),point,now);
+  }
   public synchronized boolean useSkill(Session s,byte[] body){
     return combatDb!=null&&casts.start(combatDb,combatResources,s,body,System.nanoTime());
   }
@@ -80,6 +88,8 @@ public final class StageCombatState {
   public org.jfzr.combat.ToughnessEngine toughness(){return toughness;}
   private NpcCombatStatsResolver formulas;
   private DamageFormulaEngine damageEngine;
+  private org.jfzr.feature.SoloRaidDirector.Rule soloRaid;
+  private long raidStarted;
   private String boundRun, boundStage;
   private int roleLevel, boundDifficulty;
   private record Opponent(String npcId, NpcCombatStatsResolver.Stats stats) {}
@@ -100,13 +110,16 @@ public final class StageCombatState {
     roleLevel = Math.max(1,level);
     if (formulas != null && java.util.Objects.equals(boundRun,s.dungeonRunId())
         && java.util.Objects.equals(boundStage,s.currentStage()) && boundDifficulty==s.dungeonDifficulty()) return;
-    combatDb=db;combatResources=resources;casts.reset();modifiers.clear();geometry.reset();
+    combatDb=db;combatResources=resources;casts.reset();modifiers.clear();geometry.reset();physics.clear();
     var balanceProfile = org.jfzr.balance.SingleplayerBalanceProfile.resolve(db.solo());
     toughness.configure(db,resources,tower!=null?"NORMAL":difficulty,balanceProfile);
     geometry.useVerticalTravel(toughness.enabled());
     var data = FormulaTables.load(resources);
     formulas = new NpcCombatStatsResolver(db,data,tower!=null?tower.level():stageLevel,tower!=null?"NORMAL":difficulty,tower!=null,balanceProfile);
     damageEngine = new DamageFormulaEngine(data,balanceProfile);
+    soloRaid = db.solo().enabled() && Boolean.getBoolean("jfzr.p9.raid") && tower == null
+        && s.currentStage() != null ? org.jfzr.feature.SoloRaidDirector.catalog(resources).get(s.currentStage()) : null;
+    raidStarted = System.nanoTime();
     boundRun=s.dungeonRunId();boundStage=s.currentStage();boundDifficulty=s.dungeonDifficulty();
     opponents.clear(); phaseStarted.clear();
   }
@@ -123,6 +136,13 @@ public final class StageCombatState {
       vals.computeIfPresent("AttackPower",(k,v)->v*f.attack());vals.put("DamageMinusRate",f.reduction());
       double hp=stats.maxHp()*f.hp();if(!Double.isFinite(hp)||hp>Long.MAX_VALUE)throw new IllegalArgumentException("Tower HP overflow");
       stats=new NpcCombatStatsResolver.Stats(Math.max(1,(long)hp),new DamageFormulaEngine.Actor(tower.level(),false,a.rank(),vals));
+    }
+    if (soloRaid != null) {
+      var a=stats.actor();
+      var tuned=new java.util.HashMap<>(a.stats());
+      tuned.computeIfPresent("AttackPower",(k,v)->v*soloRaid.attackScale());
+      stats=new NpcCombatStatsResolver.Stats(Math.max(1,Math.round(stats.maxHp()*soloRaid.hpScale())),
+          new DamageFormulaEngine.Actor(a.level(),false,a.rank(),tuned));
     }
     opponents.put(serial,new Opponent(npc,stats));
     toughness.register(serial,npc,stats);
@@ -413,6 +433,10 @@ public final class StageCombatState {
           double var13=damageEngine.roll(fromPlayer?player:npc.actor(),fromPlayer?npc.actor():player,
               attack,rng.nextDouble(),rng.nextDouble()).amount();
           if(fromPlayer)var13*=toughness.multiplier(npcSerial,now);
+          if (fromPlayer && soloRaid != null && "BOSS".equals(npc.actor().rank())) {
+            double ratio = var0.combatMonsterHp(npcSerial) / (double)npc.maxHp();
+            var13 *= soloRaid.phaseSupport(Math.clamp(ratio,0,1),Math.max(0,System.nanoTime()-raidStarted)/1_000_000_000L);
+          }
           double hpBefore=var0.combatPlayerHp();
           double var15 = damageTarget(var0, var10, var11, var13);
           if (!(var15 < 0.0)) {
@@ -788,7 +812,7 @@ public final class StageCombatState {
   }
 
   public synchronized boolean onMonsterDeath(Session var0, int var1) {
-    toughness.remove(var1);
+    toughness.remove(var1);physics.remove(var1);
     if (var0 != null) {
       var0.noteQuestDeath(var1);
     }
@@ -932,7 +956,7 @@ public final class StageCombatState {
     settlementVersion++;
     MONSTER_SERIALS.clear();
     MONSTER_MAX_HP_MAP.clear();
-    opponents.clear(); phaseStarted.clear(); baseSerials.clear();casts.clearWindow();geometry.reset();
+    opponents.clear(); phaseStarted.clear(); baseSerials.clear();casts.clearWindow();geometry.reset();physics.clear();
     WAVE_LAST_BODIES.clear(); WAVE_LAST_F8EC=null; WAVE_SPAWNED.clear();
     sectorCleared = false;
     log.info(

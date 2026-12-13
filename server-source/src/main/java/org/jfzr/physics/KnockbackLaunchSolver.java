@@ -1,0 +1,33 @@
+package org.jfzr.physics;
+
+public final class KnockbackLaunchSolver {
+    public record Motion(Vec position, Vec velocity, double hold, boolean apexReached) {}
+    public record Exchange(Vec deltaVelocity, Vec absorbed) {}
+    private KnockbackLaunchSolver() {}
+    public static Exchange impact(Vec momentum, double mass, boolean armored, boolean broken) {
+        if (!(mass>0) || !Double.isFinite(mass)) throw new IllegalArgumentException("mass");
+        double share=armored && !broken ? .12 : 1;
+        return new Exchange(momentum.scale(share/mass),momentum.scale(1-share));
+    }
+    public static Motion tick(Motion m,double dt) {
+        if (!(dt>0 && dt<=.1)) throw new IllegalArgumentException("physics step");
+        Vec v=m.velocity;
+        double up=v.y(), hold=m.hold, move=dt, dy=0;
+        boolean apex=m.apexReached;
+        if (!apex && up>0) {
+            double rise=Math.min(move,up/12.);
+            dy=up*rise-6*rise*rise;
+            up-=rise*12;
+            move-=rise;
+            if (up<=1e-8) { apex=true; hold=.036; up=0; }
+        }
+        double still=Math.min(hold,move);
+        hold-=still;
+        move-=still;
+        dy+=up*move-9*move*move;
+        up-=18*move;
+        double attenuation=Math.exp(-4.5*dt);
+        Vec dp=new Vec(v.x()*(1-attenuation)/4.5,dy,v.z()*(1-attenuation)/4.5);
+        return new Motion(m.position.add(dp),new Vec(v.x()*attenuation,up,v.z()*attenuation),hold,apex);
+    }
+}

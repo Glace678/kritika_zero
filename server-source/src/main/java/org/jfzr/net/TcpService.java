@@ -41,7 +41,7 @@ public final class TcpService implements AutoCloseable {
 
   public void start() throws InterruptedException {
     this.boss = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
-    this.worker = new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory());
+    this.worker = new MultiThreadIoEventLoopGroup(Boolean.getBoolean("jfzr.p9.eco") ? 1 : 2, NioIoHandler.newFactory());
     ServerBootstrap var1 = new ServerBootstrap();
     ((ServerBootstrap)((ServerBootstrap)((ServerBootstrap)var1.group(this.boss, this.worker).channel(NioServerSocketChannel.class))
           .option(ChannelOption.SO_BACKLOG, 128))

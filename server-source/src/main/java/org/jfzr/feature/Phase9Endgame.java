@@ -1,0 +1,299 @@
+package org.jfzr.feature;
+
+import java.sql.*;
+import java.util.*;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.physics.ServerPhysicsWorld;
+import org.jfzr.protocol.OpcodeHash;
+
+/** Offline economy. Never trusts an account id, item price, NPC drop, current time or zone from an uplink. */
+public final class Phase9Endgame {
+    public record Offer(long id, String item, long price, int remaining) {}
+    private final Database db;
+    private final long who;
+    private final String root;
+    private final java.time.Clock clock;
+
+    public Phase9Endgame(Database db, long who, String root, java.time.Clock clock) {
+        if (who <= 0 || !db.solo().enabled()) throw new IllegalArgumentException("A solo character is required");
+        this.db = db;
+        this.who = who;
+        this.root = root;
+        this.clock = clock;
+    }
+
+    private interface Tx<T> { T apply(Connection c) throws Exception; }
+    private <T> T write(Tx<T> op) throws Exception {
+        try (Connection c = db.open(); var tx = new WriteTxn(c)) {
+            require(one(c,"SELECT count(*) FROM game_character WHERE id=?",who)==1);
+            T result = op.apply(c);
+            tx.commit();
+            return result;
+        }
+    }
+
+    static void require(boolean b) {
+        if (!b) throw new IllegalArgumentException("Invalid or out-of-order endgame action");
+    }
+
+    private static int exec(Connection c, String sql, Object... args) throws SQLException {
+        try (var q = c.prepareStatement(sql)) {
+            for (int i=0; i<args.length; i++) q.setObject(i+1,args[i]);
+            return q.executeUpdate();
+        }
+    }
+
+    private static long one(Connection c, String sql, Object... args) throws SQLException {
+        try (var q = c.prepareStatement(sql)) {
+            for (int i=0; i<args.length; i++) q.setObject(i+1,args[i]);
+            try (var rows = q.executeQuery()) {
+                if (!rows.next()) throw new IllegalArgumentException("No matching record");
+                return rows.getLong(1);
+            }
+        }
+    }
+
+    public static void install(Database db) throws Exception {
+        try (var c=db.open(); var tx=new WriteTxn(c); var q=c.createStatement()) {
+            for (String sql : List.of(
+                "CREATE TABLE IF NOT EXISTS p9_book(account INTEGER,k TEXT,PRIMARY KEY(account,k))",
+                "CREATE TABLE IF NOT EXISTS p9_force(owner INTEGER,k INTEGER,opt INTEGER DEFAULT 0,"
+                    +"saved INTEGER DEFAULT 0,cube INTEGER DEFAULT -1,PRIMARY KEY(owner,k))",
+                "CREATE UNIQUE INDEX IF NOT EXISTS p9_cube ON p9_force(owner,cube) WHERE cube>=0",
+                "CREATE TABLE IF NOT EXISTS p9_tolerance(owner INTEGER,k INTEGER,lvl INTEGER,PRIMARY KEY(owner,k))",
+                "CREATE TABLE IF NOT EXISTS p9_fishing(owner INTEGER PRIMARY KEY,at INTEGER,actor INTEGER)",
+                "CREATE TABLE IF NOT EXISTS p9_garden(owner INTEGER,slot INTEGER,kind TEXT,ready INTEGER,"
+                    +"PRIMARY KEY(owner,slot))",
+                "CREATE TABLE IF NOT EXISTS p9_explore(owner INTEGER,slot INTEGER,tier INTEGER,ready INTEGER,"
+                    +"PRIMARY KEY(owner,slot))",
+                "CREATE TABLE IF NOT EXISTS p9_goods(owner INTEGER,item TEXT,n INTEGER CHECK(n>=0),"
+                    +"PRIMARY KEY(owner,item))",
+                "CREATE TABLE IF NOT EXISTS p9_market(oid INTEGER PRIMARY KEY,epoch INTEGER,item TEXT,"
+                    +"price INTEGER CHECK(price>0),stock INTEGER CHECK(stock>=0))",
+                "CREATE TABLE IF NOT EXISTS p9_orders(owner INTEGER,nonce TEXT,oid INTEGER,n INTEGER,"
+                    +"PRIMARY KEY(owner,nonce))"
+            )) q.execute(sql);
+            tx.commit();
+        }
+    }
+
+    private void gold(Connection c,long delta) throws Exception {
+        require(exec(c, "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+? BETWEEN 0 AND 2147483647",
+            delta,who,delta)==1);
+    }
+    private void credit(Connection c, String name, int count) throws Exception {
+        require(count > 0);
+        exec(c,"INSERT INTO p9_goods VALUES(?,?,?) ON CONFLICT(owner,item) DO UPDATE SET n=n+excluded.n",
+                who,name,count);
+    }
+    private void consume(Connection c, String name, int count) throws Exception {
+        require(count>0 && exec(c,"UPDATE p9_goods SET n=n-? WHERE owner=? AND item=? AND n>=?",
+                count,who,name,count)==1);
+    }
+    public long count(String name) throws Exception {
+        try (var c = db.open()) {
+            return one(c,"SELECT coalesce(sum(n),0) FROM p9_goods WHERE owner=? AND item=?",who,name);
+        }
+    }
+
+    private CollectionPassiveService.Entry entry(String id) {
+        var matches=CollectionPassiveService.catalog(root).values().stream().filter(v->v.id().equals(id)).toList();
+        require(matches.size()==1);
+        return matches.getFirst();
+    }
+    public void bookmark(String id,boolean on) throws Exception {
+        entry(id);
+        write(c->{
+            long account = one(c,"SELECT account_id FROM game_character WHERE id=?",who);
+            return exec(c,on?"INSERT OR IGNORE INTO p9_book VALUES(?,?)":"DELETE FROM p9_book WHERE account=? AND k=?",
+                        account,id);
+        });
+    }
+
+    /** The existing P4 status pipeline reads this same table. Do not award on a bookmark alone. */
+    public boolean collect(String id) throws Exception {
+        var v = entry(id);
+        require(!v.targetItems().isEmpty());
+        return write(c->{
+            long account = one(c,"SELECT account_id FROM game_character WHERE id=?",who);
+            for (String item:v.targetItems()) {
+                require(one(c,"SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?"
+                        +" AND stack_count>0",who,item)>0);
+            }
+            return exec(c,"INSERT OR IGNORE INTO p4_account_collection(account_id,category,collection_id)"
+                    +" VALUES(?,?,?)",account,v.category().name(),id)>0;
+        });
+    }
+
+    public void unlock(int hash) throws Exception {
+        int stage=0;
+        for (int i=1;i<=7;i++) if (OpcodeHash.hash("Force0"+i)==hash) stage=i;
+        require(stage!=0);
+        final int step=stage;
+        write(c->{
+            require(one(c,"SELECT level FROM game_character WHERE id=?",who)>=step*5);
+            if (step>1) require(one(c,"SELECT count(*) FROM p9_force WHERE owner=? AND k=?",who,
+                OpcodeHash.hash("Force0"+(step-1)))==1);
+            return exec(c,"INSERT OR IGNORE INTO p9_force(owner,k) VALUES(?,?)",who,hash);
+        });
+    }
+    public void activate(int hash, int cube) throws Exception {
+        require(cube>=0 && cube<3);
+        write(c->{
+            exec(c,"UPDATE p9_force SET cube=-1 WHERE owner=? AND cube=?",who,cube);
+            require(exec(c,"UPDATE p9_force SET cube=? WHERE owner=? AND k=?",cube,who,hash)==1);
+            return true;
+        });
+    }
+    public void change(int hash,int opt) throws Exception {
+        boolean valid=false;
+        for (int n=1;n<=7;n++) {
+            String id="Force0"+n;
+            if (OpcodeHash.hash(id)==hash)
+                for (var suffix : List.of("_LOW","_MIDDLE","_HIGH")) valid |= OpcodeHash.hash(id+suffix)==opt;
+        }
+        require(valid);
+        write(c->{
+            require(exec(c,"UPDATE p9_force SET opt=? WHERE owner=? AND k=? AND cube>=0",opt,who,hash)==1);
+            return true;
+        });
+    }
+    public void save(int hash) throws Exception {
+        write(c->{
+            require(exec(c,"UPDATE p9_force SET saved=opt WHERE owner=? AND k=? AND cube>=0",who,hash)==1);
+            return true;
+        });
+    }
+    public int enhance(int type) throws Exception {
+        require(type>=0 && type<4);
+        return write(c->{
+            require(one(c,"SELECT count(*) FROM p9_force WHERE owner=? AND cube>=0",who)>0);
+            exec(c,"INSERT OR IGNORE INTO p9_tolerance VALUES(?,?,0)",who,type);
+            int lvl=(int)one(c,"SELECT lvl FROM p9_tolerance WHERE owner=? AND k=?",who,type);
+            require(lvl<15);
+            consume(c,"P9_Essence",1+lvl/5);
+            exec(c,"UPDATE p9_tolerance SET lvl=lvl+1 WHERE owner=? AND k=?",who,type);
+            return lvl+1;
+        });
+    }
+
+    private long now() { return clock.instant().getEpochSecond(); }
+    public void prepare(ServerPhysicsWorld world,int actor,long nanos) throws Exception {
+        require(world!=null && world.canFish(actor,nanos));
+        write(c->exec(c,"INSERT INTO p9_fishing VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE SET"
+                +" at=excluded.at,actor=excluded.actor",who,now(),actor));
+    }
+    public void cancel() throws Exception { write(c->exec(c,"DELETE FROM p9_fishing WHERE owner=?",who)); }
+    public int catchFish(ServerPhysicsWorld world,int actor,long nanos) throws Exception {
+        require(world!=null && world.canFish(actor,nanos));
+        return write(c->{
+            long at=one(c,"SELECT at FROM p9_fishing WHERE owner=? AND actor=?",who,actor);
+            require(now()-at>=3 && now()-at<=20);
+            require(exec(c,"DELETE FROM p9_fishing WHERE owner=? AND at=?",who,at)==1);
+            credit(c,"P9_Essence",1);
+            int amount=5+(int)Math.floorMod(at+who,7L);
+            gold(c,amount);
+            return amount;
+        });
+    }
+
+    public void sow(String id) throws Exception {
+        require(Phase9Plants.ids(root).contains(id));
+        write(c->{
+            require(exec(c,"INSERT OR IGNORE INTO p9_garden VALUES(?,0,?,?)",who,id,now()+300)==1);
+            gold(c,-20);
+            return true;
+        });
+    }
+    public void harvest(int slot) throws Exception {
+        write(c->{
+            require(exec(c,"DELETE FROM p9_garden WHERE owner=? AND slot=? AND ready<=?",who,slot,now())==1);
+            credit(c,"P9_Essence",2);
+            gold(c,35);
+            return true;
+        });
+    }
+    public void uproot(int slot) throws Exception {
+        write(c->{
+            require(exec(c,"DELETE FROM p9_garden WHERE owner=? AND slot=?",who,slot)==1);
+            return true;
+        });
+    }
+    public void explore(int tier,int slot) throws Exception {
+        require(tier>=1 && tier<=5 && slot>=0 && slot<3);
+        write(c->{
+            require(one(c,"SELECT level FROM game_character WHERE id=?",who)>=tier*5);
+            long acct=one(c,"SELECT account_id FROM game_character WHERE id=?",who);
+            require(one(c,"SELECT count(*) FROM p4_account_collection WHERE account_id=? AND category='PET'",acct)>slot);
+            require(exec(c,"INSERT OR IGNORE INTO p9_explore VALUES(?,?,?,?)",who,slot,tier,now()+600*tier)==1);
+            return true;
+        });
+    }
+    public int returnPet(int slot) throws Exception {
+        return write(c->{
+            int tier=(int)one(c,"SELECT tier FROM p9_explore WHERE owner=? AND slot=? AND ready<=?",who,slot,now());
+            require(exec(c,"DELETE FROM p9_explore WHERE owner=? AND slot=?",who,slot)==1);
+            credit(c,"P9_Essence",tier);
+            gold(c,25L*tier);
+            return tier;
+        });
+    }
+
+    /** A deterministic 30-minute bot auction. Only validated existing ItemInfo rows can be listed. */
+    public List<Offer> market() throws Exception {
+        return write(c->{
+            long epoch=now()/1800;
+            List<Offer> items=new ArrayList<>();
+            try (var q=c.prepareStatement("WITH products AS (SELECT DISTINCT Id,"
+                    +" CASE WHEN Id GLOB 'Avatar_*' THEN 1 WHEN Id GLOB 'Material_*' THEN 2 ELSE 3 END AS kind"
+                    +" FROM ItemInfo WHERE Id='Event_Bind_EnhanceStone' OR Id GLOB 'Material_*' OR Id GLOB 'Avatar_*'),"
+                    +" ranked AS (SELECT Id,kind,row_number() OVER(PARTITION BY kind ORDER BY Id) AS rn FROM products)"
+                    +" SELECT Id FROM ranked WHERE rn<=30 ORDER BY kind,Id");
+                 var rs=q.executeQuery()) {
+                while (rs.next()) {
+                    String id=rs.getString(1);
+                    int index=items.size();
+                    long oid=epoch*100+index+1;
+                    boolean avatar=id.startsWith("Avatar_");
+                    int price=(avatar?500:50)*(85+Math.floorMod(31*id.hashCode()+epoch*13,31))/100;
+                    exec(c,"INSERT OR IGNORE INTO p9_market VALUES(?,?,?,?,?)",oid,epoch,id,price,avatar?1:12);
+                    try (var p=c.prepareStatement("SELECT item,price,stock FROM p9_market WHERE oid=?")) {
+                        p.setLong(1,oid);
+                        try (var row=p.executeQuery()) {
+                            if (row.next()) items.add(new Offer(oid,row.getString(1),row.getLong(2),row.getInt(3)));
+                        }
+                    }
+                }
+            }
+            exec(c,"DELETE FROM p9_market WHERE epoch<?",epoch-2);
+            return List.copyOf(items);
+        });
+    }
+
+    public void buy(long id,int n,UUID nonce) throws Exception {
+        require(n>=1 && n<=12 && nonce!=null);
+        write(c->{
+            long epoch=now()/1800;
+            try (var q=c.prepareStatement("SELECT item,price FROM p9_market WHERE oid=? AND epoch=? AND stock>=?")) {
+                q.setLong(1,id);q.setLong(2,epoch);q.setInt(3,n);
+                try (var row=q.executeQuery()) {
+                    require(row.next());
+                    long price=Math.multiplyExact(row.getLong(2),n);
+                    String item=row.getString(1);
+                    require(exec(c,"INSERT OR IGNORE INTO p9_orders VALUES(?,?,?,?)",who,nonce.toString(),id,n)==1);
+                    require(exec(c,"UPDATE p9_market SET stock=stock-? WHERE oid=? AND stock>=?",n,id,n)==1);
+                    gold(c,-price);
+                    credit(c,item,n);
+                }
+            }
+            return true;
+        });
+    }
+
+    /** Transfer from offline escrow only through the normal full-bag/ownership-aware grant. */
+    public void redeem(String item,int n) throws Exception {
+        require(!item.startsWith("P9_") && n>=1 && n<=12);
+        write(c->{ consume(c,item,n); return RewardInventory.give(c,who,item,n); });
+    }
+}

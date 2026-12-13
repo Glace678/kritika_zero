@@ -40,6 +40,9 @@ public final class EncounterGeometry {
             }
         }catch(IllegalArgumentException ignored){/* no authoritative position update */}
     }
+    public org.jfzr.physics.Vec acceptedPosition(long now) {
+        return player!=null && accepted==now ? new org.jfzr.physics.Vec(player.x,playerHeight,player.z) : null;
+    }
     public boolean behind(int serial,long now){return accepted!=0&&now-accepted<2_000_000_000L&&behind(player,enemies.get(serial));}
     public static boolean behind(Pose a,Pose d){
         return HitFeedbackValidator.behind(a,d,Math.nextDown(600d),-.5);

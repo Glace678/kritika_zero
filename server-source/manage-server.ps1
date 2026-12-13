@@ -1,4 +1,4 @@
-param([ValidateSet('Start','Stop','Status')][string]$Action = 'Start')
+param([ValidateSet('Start','Stop','Status')][string]$Action = 'Start',[switch]$Eco,[switch]$Phase9,[switch]$Guard,[string]$NavFile)
 $ErrorActionPreference = 'Stop'
 $serRoot = Split-Path -Parent $PSScriptRoot
 $stateFile = Join-Path $PSScriptRoot 'run\control.json'
@@ -45,7 +45,16 @@ $java = Join-Path $serRoot 'runtime\bin\java.exe'
 $jar = Join-Path $PSScriptRoot 'build\server.jar'
 if (-not (Test-Path -LiteralPath $jar)) { throw 'Build server-source first: python build.py' }
 New-Item -ItemType Directory -Force -Path $logRoot | Out-Null
-$arguments = @('-Xms256m','-Xmx1024m','-Dfile.encoding=UTF-8',
+$memory = @('-Xms256m','-Xmx1024m')
+if ($Eco) { $memory=@('-Xms96m','-Xmx256m','-XX:+UseSerialGC','-Djfzr.p9.eco=true') }
+if ($Guard) { $memory += '-Djfzr.p9.guardian=true' }
+if ($Phase9) { $memory += @('-Djfzr.p9.endgame=true','-Djfzr.p9.raid=true') }
+if ($NavFile) {
+    $nav = (Get-Item -LiteralPath $NavFile -ErrorAction Stop)
+    if ($nav.PSIsContainer -or $nav.Length -gt 8388608) {throw 'Invalid navigation file'}
+    $memory += @('-Djfzr.p9.physics=true',('"-Djfzr.p9.waterNav=' + $nav.FullName + '"'))
+}
+$arguments = $memory + @('-Dfile.encoding=UTF-8',
     '--enable-native-access=ALL-UNNAMED','-Djfzr.config=config.properties',
     '-Djfzr.log.dir=server-source/logs','-Djfzr.control.file=server-source/run/control.json',
     '-cp','"server-source/build/server.jar;app/lib/*"','org.jfzr.Bootstrap')

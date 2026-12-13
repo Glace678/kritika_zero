@@ -30,7 +30,7 @@ public final class Bootstrap {
 
   public static void main(String[] var0) throws Exception {
     ServerConfig var1 = ServerConfig.load();
-    List var2 = Arrays.asList(var0);
+    List<String> var2 = Arrays.asList(var0);
     if (var2.isEmpty()) {
       preflight(var1);
     }
@@ -39,7 +39,21 @@ public final class Bootstrap {
       new Object[]{var1.bindAddress(), var1.worldStatusPort(), var1.gatewayPort(), var1.gamePort()}
     );
     log.info("Source build: TCP framing, Sbox encryption, SQLite and gameplay modules enabled");
+    boolean protect = var2.isEmpty() && Boolean.getBoolean("jfzr.p9.guardian");
+    try (var guard = protect ? new org.jfzr.data.SaveGuardianService(Path.of(var1.databasePath()),
+            Integer.getInteger("jfzr.p9.keep", 5)) : null) {
+      if (guard != null && guard.recoverIfNeeded()) log.warn("Recovered a verified offline snapshot");
+      run(var1, var2, guard);
+    }
+  }
+
+  private static void run(ServerConfig var1, List<String> var2, org.jfzr.data.SaveGuardianService guard)
+      throws Exception {
     GameContext var3 = GameContext.create(var1);
+    if (var2.isEmpty() && Boolean.getBoolean("jfzr.p9.endgame") && var3.database().solo().enabled()) {
+      org.jfzr.feature.Phase9Endgame.install(var3.database());
+    }
+    if (guard != null) guard.start();
     if (var2.contains("--schema-only")) {
       log.info("--schema-only \u5b8c\u6210\uff0c\u9000\u51fa");
       var3.close();
