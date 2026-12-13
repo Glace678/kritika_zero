@@ -135,6 +135,36 @@ public final class GameplayMigration {
     LoginLifecycleMigration.apply(var0);
     GuildMigration.apply(var0, var1);
     LauncherMigration.apply(var0);
+    ensureHotQueryIndexes(var0);
+  }
+
+  private static void ensureHotQueryIndexes(Database db) {
+    String[][] specs = new String[][]{
+      {"class_skill", "idx_class_skill_code_src", "class_code,source,sort_idx"},
+      {"Skill", "idx_skill_owner_class", "OwnerClassType"},
+      {"StageInfo", "idx_stageinfo_type", "StageType"},
+      {"Npc", "idx_npc_rank", "Rank"}
+    };
+    try (Connection c = db.open(); Statement st = c.createStatement()) {
+      for (String[] sp : specs) {
+        try (var trs = st.executeQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='" + sp[0] + "'")) {
+          if (!trs.next()) continue;
+        }
+        var cols = new java.util.HashSet<String>();
+        try (var prs = st.executeQuery("PRAGMA table_info(\"" + sp[0] + "\")")) {
+          while (prs.next()) cols.add(prs.getString("name"));
+        }
+        boolean ok = true;
+        for (String col : sp[2].split(",")) {
+          if (!cols.contains(col)) { ok = false; break; }
+        }
+        if (ok) {
+          st.execute("CREATE INDEX IF NOT EXISTS " + sp[1] + " ON \"" + sp[0] + "\"(" + sp[2] + ")");
+        }
+      }
+    } catch (Exception ignored) {
+      // Optional performance indexes; never block startup on stripped test schemas.
+    }
   }
 
   private static void registerSector01ReturnSegments(Connection var0) {

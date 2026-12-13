@@ -22,19 +22,8 @@ public final class Locale {
 
   public static synchronized void preloadAsync(String root) {
     if (loaded || loadingLatch != null) return;
-    // Live sessions read localized, imported database columns. Only a locale user needs this table.
-    if (Boolean.getBoolean("jfzr.p9.eco")) {
-      deferredRoot = root;
-      return;
-    }
-    var latch = new java.util.concurrent.CountDownLatch(1);
-    loadingLatch = latch;
-    Thread worker = new Thread(() -> {
-      try { loadSync(root); }
-      finally { synchronized (Locale.class) { loadingLatch = null; latch.countDown(); } }
-    }, "jfzr-locale-loader");
-    worker.setDaemon(true);
-    worker.start();
+    // Live sessions read localized, imported database columns. Defer the 292k-entry map until explicitly queried (~45 MiB saved).
+    deferredRoot = root;
   }
 
   private static void awaitLoaded() {

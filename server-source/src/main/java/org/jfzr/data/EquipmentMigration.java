@@ -106,6 +106,12 @@ public final class EquipmentMigration {
         };
         HashMap var46 = new HashMap();
         java.util.HashSet<String> itemInfoCols = tableColumns(var3, "ItemInfo");
+        if (itemInfoCols.contains("EquipInfo_EquipPart") && itemInfoCols.contains("Grade") && itemInfoCols.contains("src_file")) {
+          try (Statement idxStmt = var3.createStatement()) {
+            idxStmt.execute("CREATE INDEX IF NOT EXISTS idx_iteminfo_part_grade_src ON ItemInfo(EquipInfo_EquipPart,Grade,src_file)");
+            idxStmt.execute("CREATE INDEX IF NOT EXISTS idx_iteminfo_src_part ON ItemInfo(src_file,EquipInfo_EquipPart)");
+          }
+        }
 
         for (String var10 : var43) {
           var46.put(var10, itemInfoCols.contains(var10) ? "\"" + var10 + "\"" : "NULL");
