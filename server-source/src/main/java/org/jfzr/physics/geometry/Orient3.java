@@ -1,0 +1,114 @@
+package org.jfzr.physics.geometry;
+
+import java.util.Arrays;
+
+/**
+ * Sign of det(B-A, C-A, D-A) for IEEE-754 binary64 vertices. A fast error
+ * filter handles ordinary faces; expansion arithmetic resolves coplanarity exactly
+ * when no intermediate underflows/overflows. This is a topology predicate, not a distance.
+ */
+final class Orient3 {
+    private static final double RELATIVE_GUARD = 0x1p-48;
+
+    private Orient3() {
+    }
+
+    static int sign(Vec3 anchor, Vec3 second, Vec3 third, Vec3 probe) {
+        Vec3 firstEdge = second.minus(anchor);
+        Vec3 secondEdge = third.minus(anchor);
+        Vec3 thirdEdge = probe.minus(anchor);
+        double determinant = firstEdge.cross(secondEdge).dot(thirdEdge);
+        double secondTimesThirdX = Math.abs(secondEdge.y() * thirdEdge.z())
+                + Math.abs(secondEdge.z() * thirdEdge.y());
+        double secondTimesThirdY = Math.abs(secondEdge.z() * thirdEdge.x())
+                + Math.abs(secondEdge.x() * thirdEdge.z());
+        double secondTimesThirdZ = Math.abs(secondEdge.x() * thirdEdge.y())
+                + Math.abs(secondEdge.y() * thirdEdge.x());
+        double scale = Math.abs(firstEdge.x()) * secondTimesThirdX
+                + Math.abs(firstEdge.y()) * secondTimesThirdY
+                + Math.abs(firstEdge.z()) * secondTimesThirdZ;
+        if (Math.abs(determinant) > RELATIVE_GUARD * scale && scale >= Double.MIN_NORMAL) {
+            return signOf(determinant);
+        }
+        return exactSign(anchor, second, third, probe);
+    }
+
+    private static int exactSign(Vec3 anchor, Vec3 second, Vec3 third, Vec3 probe) {
+        double[][] first = exactVectorDifference(second, anchor);
+        double[][] secondEdge = exactVectorDifference(third, anchor);
+        double[][] thirdEdge = exactVectorDifference(probe, anchor);
+        double[] determinant = new double[0];
+        for (int axis = 0; axis < 3; axis++) {
+            int next = (axis + 1) % 3;
+            int last = (axis + 2) % 3;
+            double[] plus = multiply(secondEdge[next], thirdEdge[last]);
+            double[] minus = multiply(secondEdge[last], thirdEdge[next]);
+            determinant = addScaled(determinant, multiply(first[axis], plus), 1);
+            determinant = addScaled(determinant, multiply(first[axis], minus), -1);
+        }
+        if (determinant.length == 0) {
+            return 0;
+        }
+        return signOf(determinant[determinant.length - 1]);
+    }
+
+    private static double[][] exactVectorDifference(Vec3 left, Vec3 right) {
+        double[][] result = new double[3][];
+        for (int axis = 0; axis < 3; axis++) {
+            double[] rightTerm = new double[] {-right.coordinate(axis)};
+            result[axis] = grow(rightTerm, left.coordinate(axis));
+        }
+        return result;
+    }
+
+    private static double[] multiply(double[] left, double[] right) {
+        double[] result = new double[0];
+        for (double leftTerm : left) {
+            for (double rightTerm : right) {
+                double high = leftTerm * rightTerm;
+                double low = Math.fma(leftTerm, rightTerm, -high);
+                result = grow(result, low);
+                result = grow(result, high);
+            }
+        }
+        return result;
+    }
+
+    private static double[] addScaled(double[] accumulator, double[] operand, int sign) {
+        for (double term : operand) {
+            accumulator = grow(accumulator, sign * term);
+        }
+        return accumulator;
+    }
+
+    private static double[] grow(double[] expansion, double tail) {
+        if (tail == 0) {
+            return expansion;
+        }
+        double[] result = new double[expansion.length + 1];
+        int size = 0;
+        for (double word : expansion) {
+            double high = tail + word;
+            double wordRounded = high - tail;
+            double low = (tail - (high - wordRounded)) + (word - wordRounded);
+            if (low != 0) {
+                result[size++] = low;
+            }
+            tail = high;
+        }
+        if (tail != 0) {
+            result[size++] = tail;
+        }
+        return Arrays.copyOf(result, size);
+    }
+
+    private static int signOf(double value) {
+        if (value > 0) {
+            return 1;
+        }
+        if (value < 0) {
+            return -1;
+        }
+        return 0;
+    }
+}

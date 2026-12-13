@@ -16,21 +16,23 @@ public final class DailyTimer {
   private static final Logger log = LoggerFactory.getLogger(DailyTimer.class);
   private static final ZoneId ZONE = ZoneId.of("+8");
 
-  private DailyTimer() {
-  }
+  private DailyTimer() {}
 
   static Runnable start(GameContext context, FeatureHandler features) {
     return schedule(() -> fire(context, features));
   }
 
   static Runnable schedule(Runnable fire) {
-    ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(task -> {
-      Thread thread = new Thread(task, "daily-timer");
-      thread.setDaemon(true);
-      return thread;
-    });
+    ScheduledExecutorService timer =
+        Executors.newSingleThreadScheduledExecutor(
+            task -> {
+              Thread thread = new Thread(task, "daily-timer");
+              thread.setDaemon(true);
+              return thread;
+            });
     try {
-      timer.scheduleAtFixedRate(fire, delayToNextCut(), TimeUnit.DAYS.toSeconds(1), TimeUnit.SECONDS);
+      timer.scheduleAtFixedRate(
+          fire, delayToNextCut(), TimeUnit.DAYS.toSeconds(1), TimeUnit.SECONDS);
       return timer::shutdownNow;
     } catch (RuntimeException ex) {
       timer.shutdownNow();
@@ -39,34 +41,45 @@ public final class DailyTimer {
   }
 
   static long delayToNextCut() {
-    ZonedDateTime var0 = ZonedDateTime.now(ZONE);
-    ZonedDateTime var1 = var0.toLocalDate().atTime(LocalTime.of(6, 0)).atZone(ZONE);
-    if (!var1.isAfter(var0)) {
-      var1 = var1.plusDays(1L);
+    ZonedDateTime zonedDateTime = ZonedDateTime.now(ZONE);
+    ZonedDateTime currentZonedDateTime =
+        zonedDateTime.toLocalDate().atTime(LocalTime.of(6, 0)).atZone(ZONE);
+    if (!currentZonedDateTime.isAfter(zonedDateTime)) {
+      currentZonedDateTime = currentZonedDateTime.plusDays(1L);
     }
 
-    return Math.max(1L, Duration.between(var0, var1).getSeconds());
+    return Math.max(1L, Duration.between(zonedDateTime, currentZonedDateTime).getSeconds());
   }
 
-  private static void fire(GameContext var0, FeatureHandler var1) {
+  private static void fire(GameContext gameContext, FeatureHandler featureHandler) {
     try {
-      int var2 = 0;
+      int number = 0;
 
-      for (Session var4 : var0.sessions().all()) {
-        if (var4 != null && var4.channel().isActive()) {
-          long var5 = (long)var4.characterId();
-          if (var5 > 0L) {
-            DailyGrants.onLogin(var0, var4, var1.service(), var1.db(), var4.accountId(), var5);
-            GoldSender.sendField(var0, var4, 7, var1.db().reviveStone(var5));
-            GoldSender.sendField(var0, var4, 6, var1.db().reviveDaily(var5));
-            var2++;
+      for (Session clientSession : gameContext.sessions().all()) {
+        if (clientSession != null && clientSession.channel().isActive()) {
+          long characterId = (long) clientSession.characterId();
+          if (characterId > 0L) {
+            DailyGrants.onLogin(
+                gameContext,
+                clientSession,
+                featureHandler.service(),
+                featureHandler.db(),
+                clientSession.accountId(),
+                characterId);
+            GoldSender.sendField(
+                gameContext, clientSession, 7, featureHandler.db().reviveStone(characterId));
+            GoldSender.sendField(
+                gameContext, clientSession, 6, featureHandler.db().reviveDaily(characterId));
+            number++;
           }
         }
       }
 
-      log.info("[daily] \u26056 \u70b9\u5b9a\u65f6\u8865\u53d1\u5b8c\u6210\uff1a\u5728\u7ebf\u4f1a\u8bdd {} \u4e2a", var2);
-    } catch (Throwable var7) {
-      log.warn("[daily] \u5b9a\u65f6\u8865\u53d1\u5931\u8d25: {}", var7.toString());
+      log.info(
+          "[daily] \u26056 \u70b9\u5b9a\u65f6\u8865\u53d1\u5b8c\u6210\uff1a\u5728\u7ebf\u4f1a\u8bdd {} \u4e2a",
+          number);
+    } catch (Throwable failure) {
+      log.warn("[daily] \u5b9a\u65f6\u8865\u53d1\u5931\u8d25: {}", failure.toString());
     }
   }
 }

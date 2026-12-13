@@ -1,0 +1,73 @@
+{
+  "note": "Extra sensitivity analysis, Java only: six independent runs with identical tiled implementation and benchmark. The C++ change between runs 4 and 5 is not pooled.",
+  "input_sha256": [
+    "19acbfb4f2a17b2e677911a8374f8a73d930f52b8f292dc27e2b74eae6e2b331",
+    "d51125836badd8039a13e53ce70ff5f95817f08474d24ac862c2b918044abdfe",
+    "6a39c521212da7d8c47094456fccadf344f154b5f9ce7007eb76e5db1ee79743",
+    "23012c68bc0c09762ade3cabb1b50dd4f13f48d65d591ea95444edb440395146",
+    "0204fa8d39e71a048f2e55eff9b83ad583d14c8fb633680557b991d463b37bd7",
+    "c53e32ac90dfd198b7d72857a75b235c1fa0c6b4cbd9e2f398314568fa6d2748"
+  ],
+  "rows": [
+    {
+      "workload": "local",
+      "clock": "wall",
+      "samples": [
+        15.326282155934416,
+        32.624084794823766,
+        38.46902197964302,
+        76.82760973390947,
+        299.9099926524614,
+        74.17618147448015
+      ],
+      "median_ratio": 56.32260172706158,
+      "minimum": 15.326282155934416,
+      "at_least_30": 5
+    },
+    {
+      "workload": "local",
+      "clock": "cpu",
+      "samples": [
+        208.6916881443299,
+        37.61563540272488,
+        31.5163139329806,
+        19.511067875628648,
+        126.17464866138022,
+        23.23895582329317
+      ],
+      "median_ratio": 34.56597466785274,
+      "minimum": 19.511067875628648,
+      "at_least_30": 4
+    },
+    {
+      "workload": "long",
+      "clock": "wall",
+      "samples": [
+        76.06680110915049,
+        56.24057479615726,
+        18.066408627279145,
+        46.584085245338144,
+        113.38298883836295,
+        60.333162524553764
+      ],
+      "median_ratio": 58.28686866035551,
+      "minimum": 18.066408627279145,
+      "at_least_30": 5
+    },
+    {
+      "workload": "long",
+      "clock": "cpu",
+      "samples": [
+        63.84234854445319,
+        25.62278664731495,
+        80.81933404940924,
+        27.706496049699506,
+        44.7699029711324,
+        68.77632449114557
+      ],
+      "median_ratio": 54.3061257577928,
+      "minimum": 25.62278664731495,
+      "at_least_30": 4
+    }
+  ]
+}

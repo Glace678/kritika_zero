@@ -17,35 +17,35 @@ import org.w3c.dom.NodeList;
 public final class NativeStructuredCodec {
   private static final Map<Integer, List<SchemaNode>> SCHEMAS = load();
 
-  private NativeStructuredCodec() {
-  }
+  private NativeStructuredCodec() {}
 
   public static Set<Integer> opcodes() {
     return SCHEMAS.keySet();
   }
 
-  public static Map<String, Object> absentState(int var0) {
-    List var1 = SCHEMAS.get(var0);
-    if (var1 == null) {
+  public static Map<String, Object> absentState(int absentStateIndex) {
+    List entries = SCHEMAS.get(absentStateIndex);
+    if (entries == null) {
       throw new IllegalArgumentException("Missing independent structured schema");
     } else {
-      LinkedHashMap var2 = new LinkedHashMap();
+      LinkedHashMap orderedLookup = new LinkedHashMap();
 
-      for (SchemaNode var4 : (java.lang.Iterable<SchemaNode>)(java.lang.Iterable<?>)(var1)) {
-        var2.put(var4.getAttribute("name"), absent(var4));
+      for (SchemaNode schemaNode :
+          (java.lang.Iterable<SchemaNode>) (java.lang.Iterable<?>) (entries)) {
+        orderedLookup.put(schemaNode.getAttribute("name"), absent(schemaNode));
       }
 
-      return var2;
+      return orderedLookup;
     }
   }
 
-  private static Object absent(SchemaNode var0) {
-    String var1 = var0.getAttribute("kind");
+  private static Object absent(SchemaNode schemaNode) {
+    String currentAttribute = schemaNode.getAttribute("kind");
 
-    return switch (var1) {
+    return switch (currentAttribute) {
       case "scalar" -> {
-        String var6 = var0.getAttribute("type");
-        switch (var6) {
+        String localAttribute = schemaNode.getAttribute("type");
+        switch (localAttribute) {
           case "wstring":
           case "string":
             yield "";
@@ -64,220 +64,307 @@ public final class NativeStructuredCodec {
       case "date" -> 0L;
       case "list", "map" -> List.of();
       case "object" -> {
-        LinkedHashMap var3 = new LinkedHashMap();
+        LinkedHashMap orderedLookup = new LinkedHashMap();
 
-        for (SchemaNode var5 : var0.fields()) {
-          var3.put(var5.getAttribute("name"), absent(var5));
+        for (SchemaNode currentSchemaNode : schemaNode.fields()) {
+          orderedLookup.put(currentSchemaNode.getAttribute("name"), absent(currentSchemaNode));
         }
 
-        yield var3;
+        yield orderedLookup;
       }
       default -> throw new IllegalArgumentException("An unproven entry has no absent scalar state");
     };
   }
 
-  public static NativeWireCodec.Decoded decode(int var0, byte[] var1) {
-    NativeWireCodec.Wire var2 = new NativeWireCodec.Wire(Objects.requireNonNull(var1), null);
-    visit(var0, var2);
-    var2.finish();
-    return new NativeWireCodec.Decoded(var0, var2.values, var2.fields);
+  public static NativeWireCodec.Decoded decode(int decodeIndex, byte[] payload) {
+    NativeWireCodec.Wire wire = new NativeWireCodec.Wire(Objects.requireNonNull(payload), null);
+    visit(decodeIndex, wire);
+    wire.finish();
+    return new NativeWireCodec.Decoded(decodeIndex, wire.values, wire.fields);
   }
 
-  public static byte[] encode(int var0, Map<String, Object> var1) {
-    NativeWireCodec.Wire var2 = new NativeWireCodec.Wire(null, var1);
-    visit(var0, var2);
-    var2.finish();
-    return var2.out.toByteArray();
+  public static byte[] encode(int encodeIndex, Map<String, Object> lookup) {
+    NativeWireCodec.Wire wire = new NativeWireCodec.Wire(null, lookup);
+    visit(encodeIndex, wire);
+    wire.finish();
+    return wire.out.toByteArray();
   }
 
-  private static void visit(int var0, NativeWireCodec.Wire var1) {
-    List var2 = SCHEMAS.get(var0);
-    if (var2 == null) {
+  private static void visit(int visitIndex, NativeWireCodec.Wire wire) {
+    List entries = SCHEMAS.get(visitIndex);
+    if (entries == null) {
       throw new IllegalArgumentException("Missing independent structured schema");
     } else {
-      for (SchemaNode var4 : (java.lang.Iterable<SchemaNode>)(java.lang.Iterable<?>)(var2)) {
-        visit(var4, var4.getAttribute("name"), var4.getAttribute("name"), var1);
+      for (SchemaNode schemaNode :
+          (java.lang.Iterable<SchemaNode>) (java.lang.Iterable<?>) (entries)) {
+        visit(schemaNode, schemaNode.getAttribute("name"), schemaNode.getAttribute("name"), wire);
       }
     }
   }
 
-  private static void visit(SchemaNode var0, String var1, String var2, NativeWireCodec.Wire var3) {
-    String var4 = var0.getAttribute("kind");
-    switch (var4) {
+  private static void visit(
+      SchemaNode schemaNode, String visitKey, String inputVisitKey, NativeWireCodec.Wire wire) {
+    String currentAttribute = schemaNode.getAttribute("kind");
+    switch (currentAttribute) {
       case "scalar":
-        scalar(var0.getAttribute("type"), var1, var3);
+        scalar(schemaNode.getAttribute("type"), visitKey, wire);
         break;
       case "date":
-        var3.header(var1, var2, 30425);
-        var3.i64(var1);
+        wire.header(visitKey, inputVisitKey, 30425);
+        wire.i64(visitKey);
         break;
       case "object":
-        var3.object(var1, var2, Integer.parseInt(var0.getAttribute("typeTag")), var1x -> {
-          for (SchemaNode var3x : var0.fields()) {
-            visit(var3x, var3x.getAttribute("name"), var3x.getAttribute("name"), var1x);
-          }
-        });
+        wire.object(
+            visitKey,
+            inputVisitKey,
+            Integer.parseInt(schemaNode.getAttribute("typeTag")),
+            inputWire -> {
+              for (SchemaNode currentSchemaNode : schemaNode.fields()) {
+                visit(
+                    currentSchemaNode,
+                    currentSchemaNode.getAttribute("name"),
+                    currentSchemaNode.getAttribute("name"),
+                    inputWire);
+              }
+            });
         break;
       case "list":
       case "map":
-        boolean var6 = var0.getAttribute("kind").equals("map");
-        var3.list(var1, var2, var6 ? '\uce8e' : 14652, var2x -> {
-          if (var6) {
-            visit(var0.key(), "Key", "item_first_" + var2x.index, var2x);
-          }
+        boolean enabled = schemaNode.getAttribute("kind").equals("map");
+        wire.list(
+            visitKey,
+            inputVisitKey,
+            enabled ? '\uce8e' : 14652,
+            localWire -> {
+              if (enabled) {
+                visit(schemaNode.key(), "Key", "item_first_" + localWire.index, localWire);
+              }
 
-          visit(var0.value(), "Value", (var6 ? "item_second_" : "item_") + var2x.index, var2x);
-        });
+              visit(
+                  schemaNode.value(),
+                  "Value",
+                  (enabled ? "item_second_" : "item_") + localWire.index,
+                  localWire);
+            });
         break;
       case "unsupported":
-        throw var3.error("Unproven native entry codec: " + var0.getAttribute("nativeType"));
+        throw wire.error("Unproven native entry codec: " + schemaNode.getAttribute("nativeType"));
       default:
-        throw var3.error("Invalid structured schema kind");
+        throw wire.error("Invalid structured schema kind");
     }
   }
 
-  private static void scalar(String var0, String var1, NativeWireCodec.Wire var2) {
-    switch (var0) {
+  private static void scalar(String inputKey, String scalarKey, NativeWireCodec.Wire wire) {
+    switch (inputKey) {
       case "wstring":
-        var2.string(var1);
+        wire.string(scalarKey);
         break;
       case "string":
-        narrow(var1, var2);
+        narrow(scalarKey, wire);
         break;
       case "u8":
-        var2.integer(var1, 1, false);
+        wire.integer(scalarKey, 1, false);
         break;
       case "i8":
-        var2.integer(var1, 1, true);
+        wire.integer(scalarKey, 1, true);
         break;
       case "u16":
-        var2.u16(var1);
+        wire.u16(scalarKey);
         break;
       case "i16":
-        var2.i16(var1);
+        wire.i16(scalarKey);
         break;
       case "u32":
-        var2.u32(var1);
+        wire.u32(scalarKey);
         break;
       case "i32":
-        var2.i32(var1);
+        wire.i32(scalarKey);
         break;
       case "u64":
-        var2.u64(var1);
+        wire.u64(scalarKey);
         break;
       case "i64":
-        var2.i64(var1);
+        wire.i64(scalarKey);
         break;
       case "bool8":
-        var2.bool8(var1);
+        wire.bool8(scalarKey);
         break;
       case "f32":
-        var2.f32(var1);
+        wire.f32(scalarKey);
         break;
       case "f64":
-        var2.f64(var1);
+        wire.f64(scalarKey);
         break;
       case "vec2f":
       case "vec3f":
-        var2.node(var1, var1x -> {
-          var1x.f32("x");
-          var1x.f32("y");
-          if (var0.equals("vec3f")) {
-            var1x.f32("z");
-          }
-        });
+        wire.node(
+            scalarKey,
+            inputWire -> {
+              inputWire.f32("x");
+              inputWire.f32("y");
+              if (inputKey.equals("vec3f")) {
+                inputWire.f32("z");
+              }
+            });
         break;
       default:
-        throw var2.error("Unsupported structured scalar " + var0);
+        throw wire.error("Unsupported structured scalar " + inputKey);
     }
   }
 
-  private static void narrow(String var0, NativeWireCodec.Wire var1) {
-    String var3;
-    int var2 = var1.position();
-    if (var1.reading) {
-      int var4 = (int)var1.raw(2, 0L);
-      if (var4 < 1) {
-        throw var1.error("Missing narrow string terminator");
+  private static void narrow(String narrowKey, NativeWireCodec.Wire wire) {
+    String text;
+    int position = wire.position();
+    if (wire.reading) {
+      int raw = (int) wire.raw(2, 0L);
+      if (raw < 1) {
+        throw wire.error("Missing narrow string terminator");
       }
 
-      var1.need(var4);
-      if (var1.body[var1.root.pos + var4 - 1] != 0) {
-        throw var1.error("Unterminated narrow string");
+      wire.need(raw);
+      if (wire.body[wire.root.pos + raw - 1] != 0) {
+        throw wire.error("Unterminated narrow string");
       }
 
-      var3 = new String(var1.body, var1.root.pos, var4 - 1, StandardCharsets.ISO_8859_1);
-      var1.root.pos += var4;
-      if (var3.indexOf(0) >= 0) {
-        throw var1.error("Embedded narrow string terminator");
+      text = new String(wire.body, wire.root.pos, raw - 1, StandardCharsets.ISO_8859_1);
+      wire.root.pos += raw;
+      if (text.indexOf(0) >= 0) {
+        throw wire.error("Embedded narrow string terminator");
       }
 
-      var1.values.put(var0, var3);
+      wire.values.put(narrowKey, text);
     } else {
-      if (!(var1.input(var0) instanceof String)) {
-        throw var1.error("Expected narrow string");
+      if (!(wire.input(narrowKey) instanceof String)) {
+        throw wire.error("Expected narrow string");
       }
-      var3 = (String)var1.input(var0);
+      text = (String) wire.input(narrowKey);
 
-      if (var3.length() > 65534 || var3.indexOf(0) >= 0 || var3.chars().anyMatch(var0x -> var0x > 255)) {
-        throw var1.error("Invalid narrow string");
+      if (text.length() > 65534
+          || text.indexOf(0) >= 0
+          || text.chars().anyMatch(narrowIndex -> narrowIndex > 255)) {
+        throw wire.error("Invalid narrow string");
       }
 
-      var1.raw(2, (long)(var3.length() + 1));
-      var1.out.writeBytes(var3.getBytes(StandardCharsets.ISO_8859_1));
-      var1.raw(1, 0L);
+      wire.raw(2, (long) (text.length() + 1));
+      wire.out.writeBytes(text.getBytes(StandardCharsets.ISO_8859_1));
+      wire.raw(1, 0L);
     }
 
-    var1.field(var0, "string", var2, var3);
+    wire.field(narrowKey, "string", position, text);
   }
 
-  /** Parse the DOM exactly once. JDK deferred DOM nodes are mutable even on attribute reads and
-   * previously produced intermittent empty field kinds/types in simultaneous stage loads. */
-  private record SchemaNode(String name,String kind,String type,String typeTag,String nativeType,List<SchemaNode> fields,SchemaNode key,SchemaNode value) {
-    String getAttribute(String attr) {return switch(attr){ case "name"->name; case "kind"->kind; case "type"->type; case "typeTag"->typeTag; case "nativeType"->nativeType; default->throw new IllegalArgumentException(attr);};}
-    static SchemaNode of(Element e) {
-      List<SchemaNode> fields=new ArrayList<>();SchemaNode key=null,value=null;
-      for(Node n=e.getFirstChild();n!=null;n=n.getNextSibling())if(n instanceof Element child) {
-        switch(child.getTagName()){case "field"->fields.add(of(child));case "key"->{if(key!=null)throw new IllegalArgumentException("Duplicate key");key=of(child);}case "value"->{if(value!=null)throw new IllegalArgumentException("Duplicate value");value=of(child);}default->throw new IllegalArgumentException("Unknown native-schema child");}
+  /**
+   * Parse the DOM exactly once. JDK deferred DOM nodes are mutable even on attribute reads and
+   * previously produced intermittent empty field kinds/types in simultaneous stage loads.
+   */
+  private record SchemaNode(
+      String name,
+      String kind,
+      String type,
+      String typeTag,
+      String nativeType,
+      List<SchemaNode> fields,
+      SchemaNode key,
+      SchemaNode value) {
+    String getAttribute(String attr) {
+      return switch (attr) {
+        case "name" -> name;
+        case "kind" -> kind;
+        case "type" -> type;
+        case "typeTag" -> typeTag;
+        case "nativeType" -> nativeType;
+        default -> throw new IllegalArgumentException(attr);
+      };
+    }
+
+    static SchemaNode of(Element element) {
+      List<SchemaNode> fields = new ArrayList<>();
+      SchemaNode key = null, value = null;
+      for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
+        if (node instanceof Element child) {
+          switch (child.getTagName()) {
+            case "field" -> fields.add(of(child));
+            case "key" -> {
+              if (key != null) {
+                throw new IllegalArgumentException("Duplicate key");
+              }
+              key = of(child);
+            }
+            case "value" -> {
+              if (value != null) {
+                throw new IllegalArgumentException("Duplicate value");
+              }
+              value = of(child);
+            }
+            default -> throw new IllegalArgumentException("Unknown native-schema child");
+          }
+        }
       }
-      String kind=e.getAttribute("kind");
-      if(("map".equals(kind) && key==null)||(("map".equals(kind)||"list".equals(kind)) && value==null))throw new IllegalArgumentException("Missing native child schema");
-      return new SchemaNode(e.getAttribute("name"),kind,e.getAttribute("type"),e.getAttribute("typeTag"),e.getAttribute("nativeType"),List.copyOf(fields),key,value);
+
+      String kind = element.getAttribute("kind");
+      if (("map".equals(kind) && key == null)
+          || (("map".equals(kind) || "list".equals(kind)) && value == null)) {
+        throw new IllegalArgumentException("Missing native child schema");
+      }
+
+      return new SchemaNode(
+          element.getAttribute("name"),
+          kind,
+          element.getAttribute("type"),
+          element.getAttribute("typeTag"),
+          element.getAttribute("nativeType"),
+          List.copyOf(fields),
+          key,
+          value);
     }
   }
-  private static List<Element> children(Element parent,String tag) {
-    List<Element> children=new ArrayList<>();
-    for(Node n=parent.getFirstChild();n!=null;n=n.getNextSibling()) if(n instanceof Element e && e.getTagName().equals(tag))children.add(e);
+
+  private static List<Element> children(Element parent, String tag) {
+    List<Element> children = new ArrayList<>();
+    for (Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (node instanceof Element element && element.getTagName().equals(tag)) {
+        children.add(element);
+      }
+    }
+
     return children;
   }
 
   private static Map<Integer, List<SchemaNode>> load() {
     try {
-      Map var9;
-      try (InputStream var0 = NativeStructuredCodec.class.getResourceAsStream("/native_structured_schema.xml")) {
-        if (var0 == null) {
+      Map lookup;
+      try (InputStream input =
+          NativeStructuredCodec.class.getResourceAsStream("/native_structured_schema.xml")) {
+        if (input == null) {
           throw new IllegalStateException("Missing native structured field definitions");
         }
 
-        DocumentBuilderFactory var1 = DocumentBuilderFactory.newInstance();
-        var1.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-        var1.setFeature("http://xml.org/sax/features/external-general-entities", false);
-        var1.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
-        Element var2 = var1.newDocumentBuilder().parse(var0).getDocumentElement();
-        LinkedHashMap var3 = new LinkedHashMap();
+        DocumentBuilderFactory documentBuilderFactory = DocumentBuilderFactory.newInstance();
+        documentBuilderFactory.setFeature(
+            "http://apache.org/xml/features/disallow-doctype-decl", true);
+        documentBuilderFactory.setFeature(
+            "http://xml.org/sax/features/external-general-entities", false);
+        documentBuilderFactory.setFeature(
+            "http://xml.org/sax/features/external-parameter-entities", false);
+        Element element =
+            documentBuilderFactory.newDocumentBuilder().parse(input).getDocumentElement();
+        LinkedHashMap orderedLookup = new LinkedHashMap();
 
-        for (Element var5 : children(var2, "protocol")) {
-          if (var3.put(Integer.valueOf(Integer.parseInt(var5.getAttribute("opcode"))), children(var5, "field").stream().map(SchemaNode::of).toList()) != null) {
+        for (Element currentElement : children(element, "protocol")) {
+          if (orderedLookup.put(
+                  Integer.valueOf(Integer.parseInt(currentElement.getAttribute("opcode"))),
+                  children(currentElement, "field").stream().map(SchemaNode::of).toList())
+              != null) {
             throw new IllegalStateException("Duplicate native structured opcode");
           }
         }
 
-        var9 = Collections.unmodifiableMap(var3);
+        lookup = Collections.unmodifiableMap(orderedLookup);
       }
 
-      return var9;
-    } catch (Exception var8) {
-      throw new IllegalStateException("Cannot load native structured schema", var8);
+      return lookup;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Cannot load native structured schema", failure);
     }
   }
 }

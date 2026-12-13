@@ -1,0 +1,13 @@
+{
+  "adversarialPointSets": 10000,
+  "wideExponentSets": 400,
+  "independentlyVerifiedSigns": 40800,
+  "predicateSignMismatches": 0,
+  "verifiedOrthogonalNonConvexPolygons": 1000,
+  "additionalIrregularPolygons": 200,
+  "topologyFailures": 0,
+  "maximumAnalyticPathError": 0.0000000000000000,
+  "knownTradeoffParetoSize": 3,
+  "predicateOracleElapsedMs": 1136.073,
+  "meshAndPathElapsedMs": 7301.429
+}

@@ -12,92 +12,112 @@ import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 
 public final class ProgressionMigration {
-  private ProgressionMigration() {
+  private ProgressionMigration() {}
+
+  public static void apply(Database database, String applyKey) {
+    Path path =
+        applyKey != null && !applyKey.isBlank()
+            ? Path.of(applyKey)
+            : database.file().getParent().resolve("../../Resource").normalize();
+
+    try (Connection connection = database.open();
+        Statement statement = connection.createStatement();
+        InputStream input =
+            ProgressionMigration.class.getResourceAsStream("/progression_defaults.sql"); ) {
+      if (input == null) {
+        throw new IllegalStateException("Missing progression schema");
+      }
+
+      connection.setAutoCommit(false);
+
+      try {
+        for (String text :
+            Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
+          statement.execute(text);
+        }
+
+        DocumentBuilderFactory documentBuilderFactory = DocumentBuilderFactory.newInstance();
+        documentBuilderFactory.setFeature(
+            "http://apache.org/xml/features/disallow-doctype-decl", true);
+        documentBuilderFactory.setAttribute(
+            "http://javax.xml.XMLConstants/property/accessExternalDTD", "");
+        documentBuilderFactory.setAttribute(
+            "http://javax.xml.XMLConstants/property/accessExternalSchema", "");
+        Document document =
+            documentBuilderFactory
+                .newDocumentBuilder()
+                .parse(path.resolve("Common/Database/ExpTable.xml").toFile());
+        Element element = (Element) document.getElementsByTagName("ExpTable").item(0);
+        if (element == null) {
+          throw new IllegalStateException("Missing ordinary ExpTable");
+        }
+
+        int number = importExperienceCurve(connection, element);
+        if (number == 0) {
+          throw new IllegalStateException("Empty experience curve");
+        }
+
+        Document currentDocument =
+            documentBuilderFactory
+                .newDocumentBuilder()
+                .parse(path.resolve("Common/Database/GeneralInfo_CN.xml").toFile());
+        Element localElement = (Element) currentDocument.getElementsByTagName("MaxLevel").item(0);
+        if (localElement == null) {
+          throw new IllegalStateException("Missing configured maximum level");
+        }
+
+        int currentNumber = Integer.parseInt(localElement.getAttribute("value"));
+        if (currentNumber < 1 || currentNumber > number) {
+          throw new IllegalStateException("Maximum level outside ordinary curve");
+        }
+
+        try (PreparedStatement insertGameplaySetting =
+            connection.prepareStatement(
+                "INSERT OR IGNORE INTO gameplay_setting(key,value,source) VALUES(?,?,?)")) {
+          insertGameplaySetting.setString(1, "progression.max_level");
+          insertGameplaySetting.setString(2, Integer.toString(currentNumber));
+          insertGameplaySetting.setString(3, "GeneralInfo_CN.xml#MaxLevel");
+          insertGameplaySetting.executeUpdate();
+        }
+
+        connection.commit();
+      } catch (Exception failure) {
+        connection.rollback();
+        throw failure;
+      }
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Import ordinary experience curve failed", currentFailure);
+    }
   }
 
-  public static void apply(Database var0, String var1) {
-    Path var2 = var1 != null && !var1.isBlank() ? Path.of(var1) : var0.file().getParent().resolve("../../Resource").normalize();
+  private static int importExperienceCurve(Connection connection, Element element)
+      throws Exception {
+    int number = 0;
 
-    try {
-      try (
-        Connection var3 = var0.open();
-        Statement var4 = var3.createStatement();
-        InputStream var5 = ProgressionMigration.class.getResourceAsStream("/progression_defaults.sql");
-      ) {
-        if (var5 == null) {
-          throw new IllegalStateException("Missing progression schema");
+    try (PreparedStatement insertCharacterExpCurve =
+        connection.prepareStatement("INSERT OR IGNORE INTO character_exp_curve VALUES(?,?,?)")) {
+      for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
+        if (!(node instanceof Element)) {
+          continue;
         }
 
-        var3.setAutoCommit(false);
-
-        try {
-          for (String var7 : Database.splitStatements(new String(var5.readAllBytes(), StandardCharsets.UTF_8))) {
-            var4.execute(var7);
+        Element currentElement = (Element) node;
+        if (currentElement.getTagName().equals("item")) {
+          long identifier = Long.parseLong(currentElement.getAttribute("value"));
+          if (identifier <= 0L) {
+            throw new IllegalArgumentException("Invalid experience curve");
           }
 
-          DocumentBuilderFactory var28 = DocumentBuilderFactory.newInstance();
-          var28.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-          var28.setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "");
-          var28.setAttribute("http://javax.xml.XMLConstants/property/accessExternalSchema", "");
-          Document var29 = var28.newDocumentBuilder().parse(var2.resolve("Common/Database/ExpTable.xml").toFile());
-          Element var8 = (Element)var29.getElementsByTagName("ExpTable").item(0);
-          if (var8 == null) {
-            throw new IllegalStateException("Missing ordinary ExpTable");
-          }
-
-          int var9 = 0;
-
-          try (PreparedStatement var10 = var3.prepareStatement("INSERT OR IGNORE INTO character_exp_curve VALUES(?,?,?)")) {
-            for (Node var11 = var8.getFirstChild(); var11 != null; var11 = var11.getNextSibling()) {
-              if (var11 instanceof Element) {
-                Element var12 = (Element)var11;
-                if (var12.getTagName().equals("item")) {
-                  long var13 = Long.parseLong(var12.getAttribute("value"));
-                  if (var13 <= 0L) {
-                    throw new IllegalArgumentException("Invalid experience curve");
-                  }
-
-                  var10.setInt(1, ++var9);
-                  var10.setLong(2, var13);
-                  var10.setString(3, "ExpTable.xml#ExpTable[" + (var9 - 1) + "]");
-                  var10.addBatch();
-                }
-              }
-            }
-
-            var10.executeBatch();
-          }
-
-          if (var9 == 0) {
-            throw new IllegalStateException("Empty experience curve");
-          }
-
-          Document var30 = var28.newDocumentBuilder().parse(var2.resolve("Common/Database/GeneralInfo_CN.xml").toFile());
-          Element var31 = (Element)var30.getElementsByTagName("MaxLevel").item(0);
-          if (var31 == null) {
-            throw new IllegalStateException("Missing configured maximum level");
-          }
-
-          int var32 = Integer.parseInt(var31.getAttribute("value"));
-          if (var32 < 1 || var32 > var9) {
-            throw new IllegalStateException("Maximum level outside ordinary curve");
-          }
-
-          try (PreparedStatement var33 = var3.prepareStatement("INSERT OR IGNORE INTO gameplay_setting(key,value,source) VALUES(?,?,?)")) {
-            var33.setString(1, "progression.max_level");
-            var33.setString(2, Integer.toString(var32));
-            var33.setString(3, "GeneralInfo_CN.xml#MaxLevel");
-            var33.executeUpdate();
-          }
-
-          var3.commit();
-        } catch (Exception var23) {
-          var3.rollback();
-          throw var23;
+          insertCharacterExpCurve.setInt(1, ++number);
+          insertCharacterExpCurve.setLong(2, identifier);
+          insertCharacterExpCurve.setString(3, "ExpTable.xml#ExpTable[" + (number - 1) + "]");
+          insertCharacterExpCurve.addBatch();
         }
       }
-    } catch (Exception var27) {
-      throw new IllegalStateException("Import ordinary experience curve failed", var27);
+
+      insertCharacterExpCurve.executeBatch();
     }
+
+    return number;
   }
 }

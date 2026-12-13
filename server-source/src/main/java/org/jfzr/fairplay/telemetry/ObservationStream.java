@@ -1,0 +1,56 @@
+package org.jfzr.fairplay.telemetry;
+
+import java.util.Optional;
+import org.jfzr.fairplay.telemetry.MotionFilter.Frame;
+import org.jfzr.fairplay.telemetry.MotionFilter.Innovation;
+import org.jfzr.fairplay.telemetry.SplitCalibration.Reading;
+import org.jfzr.physics.Vec;
+
+/**
+ * Adapter for replayed, authority-computed telemetry. A mark represents one completed measurement
+ * window, not a permission to perform a cast or an economy transaction. Inputs are in seconds,
+ * damage/s, gold/s. No network, credentials or persistence handles. The owner of the observation
+ * epoch serializes add and inspect on the same thread.
+ */
+public final class ObservationStream {
+  public record Window(double interval, double damageRate, double goldRate) {
+    public Window {
+      if (!(interval >= 0 && damageRate >= 0 && goldRate >= 0)
+          || !Double.isFinite(interval + damageRate + goldRate)) {
+        throw new IllegalArgumentException("Invalid completed window");
+      }
+    }
+  }
+
+  private final MotionFilter filter;
+  private final SequentialMonitor monitor;
+  private final String profession;
+
+  public ObservationStream(
+      SplitCalibration calibration,
+      MotionFilter.Dynamics dynamics,
+      Vec origin,
+      Vec velocity,
+      long epochNanos) {
+    profession = calibration.profession();
+    monitor = new SequentialMonitor(calibration);
+    filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
+  }
+
+  public Optional<Innovation> add(Frame frame, Window sample) {
+    if (monitor.observations() == SequentialMonitor.HORIZON || sample == null) {
+      throw new IllegalStateException("Missing window or exhausted error budget");
+    }
+    Optional<Innovation> update = filter.observe(frame);
+    if (update.isPresent()) {
+      double distance = update.get().squaredDistance();
+      monitor.add(
+          profession, new Reading(distance, sample.interval, sample.damageRate, sample.goldRate));
+    }
+    return update;
+  }
+
+  public SequentialMonitor monitor() {
+    return monitor;
+  }
+}

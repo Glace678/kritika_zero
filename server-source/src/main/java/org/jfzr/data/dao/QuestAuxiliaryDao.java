@@ -7,205 +7,219 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
 import java.util.Map.Entry;
+import java.util.TreeMap;
 import org.jfzr.data.Database;
 
 public final class QuestAuxiliaryDao {
   private final Database db;
 
-  public QuestAuxiliaryDao(Database var1) {
-    this.db = var1;
+  public QuestAuxiliaryDao(Database inputDb) {
+    this.db = inputDb;
   }
 
-  public static void grant(Connection var0, long var1, String var3, QuestRulesDao.Value var4) throws Exception {
-    String var5 = var4.value("Title");
-    if (!var5.isBlank()) {
-      definition(var0, var5);
+  public static void grant(
+      Connection connection, long grantId, String grantKey, QuestRulesDao.Value inputValue)
+      throws Exception {
+    String currentValue = inputValue.value("Title");
+    if (!currentValue.isBlank()) {
+      definition(connection, currentValue);
 
-      try (PreparedStatement var6 = var0.prepareStatement("INSERT OR IGNORE INTO character_quest_title(character_id,title_id,source_quest) VALUES(?,?,?)")) {
-        var6.setLong(1, var1);
-        var6.setString(2, var5);
-        var6.setString(3, var3);
-        var6.executeUpdate();
+      try (PreparedStatement insertCharacterQuestTitle =
+          connection.prepareStatement(
+              "INSERT OR IGNORE INTO character_quest_title(character_id,title_id,source_quest) VALUES(?,?,?)")) {
+        insertCharacterQuestTitle.setLong(1, grantId);
+        insertCharacterQuestTitle.setString(2, currentValue);
+        insertCharacterQuestTitle.setString(3, grantKey);
+        insertCharacterQuestTitle.executeUpdate();
       }
     }
 
-    long var24 = var4.number("TierAttackPower", 0L);
-    if (var24 >= 0L && var24 <= 2147483647L) {
-      if (var24 > 0L) {
-        try (PreparedStatement var8 = var0.prepareStatement(
-            "INSERT INTO character_quest_permanent_stat VALUES(?,'TierAttackPower',?) ON CONFLICT(character_id,status_key) DO UPDATE SET value=value+excluded.value"
-          )) {
-          var8.setLong(1, var1);
-          var8.setLong(2, var24);
-          var8.executeUpdate();
-        }
-      }
-
-      for (String var9 : var4.child("UnlockBasicEquipSlots").strings()) {
-        try (PreparedStatement var10 = var0.prepareStatement("SELECT 1 FROM quest_equip_part_enum WHERE name=?")) {
-          var10.setString(1, var9);
-
-          try (ResultSet var11 = var10.executeQuery()) {
-            if (!var11.next()) {
-              throw new UnsupportedOperationException("Unverified quest equipment part: " + var9);
-            }
-          }
-        }
-
-        try (PreparedStatement var26 = var0.prepareStatement("INSERT OR IGNORE INTO character_quest_equip_unlock VALUES(?,?,?)")) {
-          var26.setLong(1, var1);
-          var26.setString(2, var9);
-          var26.setString(3, var3);
-          var26.executeUpdate();
-        }
-      }
-    } else {
+    long number = inputValue.number("TierAttackPower", 0L);
+    if (!(number >= 0L && number <= 2147483647L)) {
       throw new IllegalArgumentException("Invalid quest TierAttackPower");
     }
-  }
 
-  private static QuestRulesDao.Value definition(Connection var0, String var1) throws Exception {
-    QuestRulesDao.Value var5;
-    try (PreparedStatement var2 = var0.prepareStatement("SELECT definition_xml FROM quest_title_definition WHERE title_id=?")) {
-      var2.setString(1, var1);
-
-      try (ResultSet var3 = var2.executeQuery()) {
-        if (!var3.next()) {
-          throw new IllegalArgumentException("Missing title definition: " + var1);
-        }
-
-        QuestRulesDao.Value var4 = QuestRulesDao.parse(var3.getString(1));
-        if (!var4.child("EventOptionList").empty() || !var4.child("PeriodOption").empty()) {
-          throw new UnsupportedOperationException("Unverified optional title reward: " + var1);
-        }
-
-        var5 = var4;
+    if (number > 0L) {
+      try (PreparedStatement insertCharacterQuestPermanentStat =
+          connection.prepareStatement(
+              "INSERT INTO character_quest_permanent_stat VALUES(?,'TierAttackPower',?) ON CONFLICT(character_id,status_key) DO UPDATE SET value=value+excluded.value")) {
+        insertCharacterQuestPermanentStat.setLong(1, grantId);
+        insertCharacterQuestPermanentStat.setLong(2, number);
+        insertCharacterQuestPermanentStat.executeUpdate();
       }
     }
 
-    return var5;
+    for (String text : inputValue.child("UnlockBasicEquipSlots").strings()) {
+      try (PreparedStatement findQuestEquipPartEnum =
+          connection.prepareStatement("SELECT 1 FROM quest_equip_part_enum WHERE name=?")) {
+        findQuestEquipPartEnum.setString(1, text);
+
+        try (ResultSet rows = findQuestEquipPartEnum.executeQuery()) {
+          if (!rows.next()) {
+            throw new UnsupportedOperationException("Unverified quest equipment part: " + text);
+          }
+        }
+      }
+
+      try (PreparedStatement insertCharacterQuestEquipUnlock =
+          connection.prepareStatement(
+              "INSERT OR IGNORE INTO character_quest_equip_unlock VALUES(?,?,?)")) {
+        insertCharacterQuestEquipUnlock.setLong(1, grantId);
+        insertCharacterQuestEquipUnlock.setString(2, text);
+        insertCharacterQuestEquipUnlock.setString(3, grantKey);
+        insertCharacterQuestEquipUnlock.executeUpdate();
+      }
+    }
   }
 
-  public List<QuestAuxiliaryDao.Title> titles(long var1, String var3) {
+  private static QuestRulesDao.Value definition(Connection connection, String definitionKey)
+      throws Exception {
+    QuestRulesDao.Value currentValue;
+    try (PreparedStatement findQuestTitleDefinition =
+        connection.prepareStatement(
+            "SELECT definition_xml FROM quest_title_definition WHERE title_id=?")) {
+      findQuestTitleDefinition.setString(1, definitionKey);
+
+      try (ResultSet rows = findQuestTitleDefinition.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Missing title definition: " + definitionKey);
+        }
+
+        QuestRulesDao.Value localValue = QuestRulesDao.parse(rows.getString(1));
+        if (!localValue.child("EventOptionList").empty()
+            || !localValue.child("PeriodOption").empty()) {
+          throw new UnsupportedOperationException(
+              "Unverified optional title reward: " + definitionKey);
+        }
+
+        currentValue = localValue;
+      }
+    }
+
+    return currentValue;
+  }
+
+  public List<QuestAuxiliaryDao.Title> titles(long titlesId, String titlesKey) {
+    try (Connection connection = this.db.open();
+        PreparedStatement findCharacterQuestTitle =
+            connection.prepareStatement(
+                "SELECT oid,title_id FROM character_quest_title WHERE character_id=? AND (?='' OR source_quest=?) ORDER BY oid"); ) {
+      List entries;
+
+      findCharacterQuestTitle.setLong(1, titlesId);
+      findCharacterQuestTitle.setString(2, titlesKey);
+      findCharacterQuestTitle.setString(3, titlesKey);
+      ArrayList currentEntries = new ArrayList();
+
+      try (ResultSet rows = findCharacterQuestTitle.executeQuery()) {
+        appendUnlockedTitleDetails(rows, connection, currentEntries);
+      }
+
+      entries = List.copyOf(currentEntries);
+
+      return entries;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Read character quest titles failed", failure);
+    }
+  }
+
+  private void appendUnlockedTitleDetails(
+      ResultSet rows, Connection connection, ArrayList currentEntries) throws Exception {
+    while (rows.next()) {
+      String text = rows.getString(2);
+      String currentText = "";
+      String localText = "";
+      TreeMap sortedLookup = new TreeMap();
+
+      for (Entry entry : definition(connection, text).child("Status").pairs().entrySet()) {
+        sortedLookup.put((String) entry.getKey(), Float.parseFloat((String) entry.getValue()));
+      }
+
+      try (PreparedStatement findTitleSubGroupInfo =
+          connection.prepareStatement(
+              "SELECT Id FROM TitleSubGroupInfo WHERE instr('|'||TitleList||'|','|'||?||'|')>0 ORDER BY CASE WHEN src_file='Title/TitleSubGroupInfo_CN.xml' THEN 0 ELSE 1 END,row_id LIMIT 1")) {
+        findTitleSubGroupInfo.setString(1, text);
+
+        try (ResultSet currentRows = findTitleSubGroupInfo.executeQuery()) {
+          if (currentRows.next()) {
+            currentText = currentRows.getString(1);
+          }
+        }
+      }
+
+      try (PreparedStatement findTitleGroupInfo =
+          connection.prepareStatement(
+              "SELECT Id FROM TitleGroupInfo WHERE instr('|'||TitleSubGroupList||'|','|'||?||'|')>0 ORDER BY CASE WHEN src_file='Title/TitleGroupInfo_CN.xml' THEN 0 ELSE 1 END,row_id LIMIT 1")) {
+        findTitleGroupInfo.setString(1, currentText);
+
+        try (ResultSet localRows = findTitleGroupInfo.executeQuery()) {
+          if (localRows.next()) {
+            localText = localRows.getString(1);
+          }
+        }
+      }
+
+      if (localText.isBlank() || currentText.isBlank()) {
+        throw new IllegalStateException("Missing title group membership: " + text);
+      }
+
+      currentEntries.add(
+          new QuestAuxiliaryDao.Title(
+              rows.getLong(1), text, localText, currentText, Map.copyOf(sortedLookup)));
+    }
+  }
+
+  public Map<String, Long> statuses(long statusesId) {
     try {
-      List var31;
-      try (
-        Connection var4 = this.db.open();
-        PreparedStatement var5 = var4.prepareStatement(
-          "SELECT oid,title_id FROM character_quest_title WHERE character_id=? AND (?='' OR source_quest=?) ORDER BY oid"
-        );
-      ) {
-        var5.setLong(1, var1);
-        var5.setString(2, var3);
-        var5.setString(3, var3);
-        ArrayList var6 = new ArrayList();
+      Map lookup;
+      try (Connection connection = this.db.open();
+          PreparedStatement findCharacterQuestPermanentStat =
+              connection.prepareStatement(
+                  "SELECT status_key,value FROM character_quest_permanent_stat WHERE character_id=?"); ) {
+        findCharacterQuestPermanentStat.setLong(1, statusesId);
+        TreeMap sortedLookup = new TreeMap();
 
-        try (ResultSet var7 = var5.executeQuery()) {
-          while (var7.next()) {
-            String var8 = var7.getString(2);
-            String var9 = "";
-            String var10 = "";
-            TreeMap var11 = new TreeMap();
-
-            for (Entry var13 : definition(var4, var8).child("Status").pairs().entrySet()) {
-              var11.put((String)var13.getKey(), Float.parseFloat((String)var13.getValue()));
-            }
-
-            try (PreparedStatement var32 = var4.prepareStatement(
-                "SELECT Id FROM TitleSubGroupInfo WHERE instr('|'||TitleList||'|','|'||?||'|')>0 ORDER BY CASE WHEN src_file='Title/TitleSubGroupInfo_CN.xml' THEN 0 ELSE 1 END,row_id LIMIT 1"
-              )) {
-              var32.setString(1, var8);
-
-              try (ResultSet var34 = var32.executeQuery()) {
-                if (var34.next()) {
-                  var9 = var34.getString(1);
-                }
-              }
-            }
-
-            try (PreparedStatement var33 = var4.prepareStatement(
-                "SELECT Id FROM TitleGroupInfo WHERE instr('|'||TitleSubGroupList||'|','|'||?||'|')>0 ORDER BY CASE WHEN src_file='Title/TitleGroupInfo_CN.xml' THEN 0 ELSE 1 END,row_id LIMIT 1"
-              )) {
-              var33.setString(1, var9);
-
-              try (ResultSet var35 = var33.executeQuery()) {
-                if (var35.next()) {
-                  var10 = var35.getString(1);
-                }
-              }
-            }
-
-            if (var10.isBlank() || var9.isBlank()) {
-              throw new IllegalStateException("Missing title group membership: " + var8);
-            }
-
-            var6.add(new QuestAuxiliaryDao.Title(var7.getLong(1), var8, var10, var9, Map.copyOf(var11)));
+        try (ResultSet rows = findCharacterQuestPermanentStat.executeQuery()) {
+          while (rows.next()) {
+            sortedLookup.put(rows.getString(1), rows.getLong(2));
           }
         }
 
-        var31 = List.copyOf(var6);
+        lookup = Map.copyOf(sortedLookup);
       }
 
-      return var31;
-    } catch (Exception var30) {
-      throw new IllegalStateException("Read character quest titles failed", var30);
+      return lookup;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Read permanent quest stats failed", failure);
     }
   }
 
-  public Map<String, Long> statuses(long var1) {
+  public Map<String, Integer> unlocked(long unlockedId) {
     try {
-      Map var16;
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement("SELECT status_key,value FROM character_quest_permanent_stat WHERE character_id=?");
-      ) {
-        var4.setLong(1, var1);
-        TreeMap var5 = new TreeMap();
+      LinkedHashMap orderedLookup;
+      try (Connection connection = this.db.open();
+          PreparedStatement findCharacterQuestEquipUnlock =
+              connection.prepareStatement(
+                  "SELECT e.equip_part,m.wire_value FROM character_quest_equip_unlock e JOIN quest_equip_part_enum m ON m.name=e.equip_part WHERE e.character_id=? ORDER BY m.wire_value"); ) {
+        findCharacterQuestEquipUnlock.setLong(1, unlockedId);
+        LinkedHashMap currentOrderedLookup = new LinkedHashMap();
 
-        try (ResultSet var6 = var4.executeQuery()) {
-          while (var6.next()) {
-            var5.put(var6.getString(1), var6.getLong(2));
+        try (ResultSet rows = findCharacterQuestEquipUnlock.executeQuery()) {
+          while (rows.next()) {
+            currentOrderedLookup.put(rows.getString(1), rows.getInt(2));
           }
         }
 
-        var16 = Map.copyOf(var5);
+        orderedLookup = currentOrderedLookup;
       }
 
-      return var16;
-    } catch (Exception var15) {
-      throw new IllegalStateException("Read permanent quest stats failed", var15);
+      return orderedLookup;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Read quest equipment unlocks failed", failure);
     }
   }
 
-  public Map<String, Integer> unlocked(long var1) {
-    try {
-      LinkedHashMap var16;
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement(
-          "SELECT e.equip_part,m.wire_value FROM character_quest_equip_unlock e JOIN quest_equip_part_enum m ON m.name=e.equip_part WHERE e.character_id=? ORDER BY m.wire_value"
-        );
-      ) {
-        var4.setLong(1, var1);
-        LinkedHashMap var5 = new LinkedHashMap();
-
-        try (ResultSet var6 = var4.executeQuery()) {
-          while (var6.next()) {
-            var5.put(var6.getString(1), var6.getInt(2));
-          }
-        }
-
-        var16 = var5;
-      }
-
-      return var16;
-    } catch (Exception var15) {
-      throw new IllegalStateException("Read quest equipment unlocks failed", var15);
-    }
-  }
-
-  public static record Title(long oid, String id, String group, String subgroup, Map<String, Float> status) {
-  }
+  public static record Title(
+      long oid, String id, String group, String subgroup, Map<String, Float> status) {}
 }

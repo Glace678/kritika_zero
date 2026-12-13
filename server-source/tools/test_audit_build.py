@@ -1,4 +1,5 @@
 """Regression for interrupted publication and removed resources, independent of game data."""
+
 import importlib.util
 from pathlib import Path
 import shutil
@@ -7,7 +8,9 @@ import unittest
 from unittest import mock
 import zipfile
 
-SPEC = importlib.util.spec_from_file_location("jfzr_build", Path(__file__).resolve().parents[1] / "build.py")
+SPEC = importlib.util.spec_from_file_location(
+    "jfzr_build", Path(__file__).resolve().parents[1] / "build.py"
+)
 build = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(build)
 
@@ -35,7 +38,9 @@ class Packaging(unittest.TestCase):
                         self.assertNotIn("removed.txt", z.namelist())
                         self.assertIsNone(z.testzip())
             before = jar.read_bytes()
-            with mock.patch.object(zipfile.ZipFile, "write", side_effect=OSError("simulated disk failure")):
+            with mock.patch.object(
+                zipfile.ZipFile, "write", side_effect=OSError("simulated disk failure")
+            ):
                 with self.assertRaises(OSError):
                     build.publish_jar(cls, res, jar, None)
             self.assertEqual(jar.read_bytes(), before)

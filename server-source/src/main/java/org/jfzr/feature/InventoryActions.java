@@ -15,84 +15,118 @@ public final class InventoryActions {
   private final GameContext context;
   private final InventoryActionDao dao;
 
-  public InventoryActions(GameContext var1) {
-    this.context = var1;
-    this.dao = new InventoryActionDao(var1.database());
+  public InventoryActions(GameContext inputContext) {
+    this.context = inputContext;
+    this.dao = new InventoryActionDao(inputContext.database());
   }
 
-  public void handle(Session var1, Packet var2) {
-    if (var2.opcode() == 58586) {
-      this.sort(var1, var2);
+  public void handle(Session clientSession, Packet packet) {
+    if (packet.opcode() == 58586) {
+      this.sort(clientSession, packet);
     } else {
-      if (var2.opcode() != 51357) {
+      if (packet.opcode() != 51357) {
         throw new IllegalArgumentException("Unexpected inventory action");
       }
 
-      this.remove(var1, var2);
+      this.remove(clientSession, packet);
     }
   }
 
-  private void sort(Session var1, Packet var2) {
-    int var3 = var2.bodyLength() >= 4 ? (int)new PacketReader(var2.body()).u32() : 0;
+  private void sort(Session clientSession, Packet packet) {
+    int number = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 0;
 
-    byte[] var4;
+    byte[] payload;
     try {
-      InventoryActionCodec.Sort var5 = InventoryActionCodec.readSort(var2.body());
-      if (var1.characterId() <= 0) {
+      InventoryActionCodec.Sort currentSort = InventoryActionCodec.readSort(packet.body());
+      if (clientSession.characterId() <= 0) {
         throw new IllegalArgumentException("No selected character");
       }
 
-      this.dao.rearrange((long)var1.characterId(), var5.tab(), var5.swaps());
-      var4 = InventoryActionCodec.sortResult(var5.tab(), var5.swaps(), 0);
+      this.dao.rearrange(
+          (long) clientSession.characterId(), currentSort.tab(), currentSort.swaps());
+      payload = InventoryActionCodec.sortResult(currentSort.tab(), currentSort.swaps(), 0);
       log.info(
-        "[inventory-sort] char={} tab={} swaps={} shuffle={} committed", new Object[]{var1.characterId(), var5.tab(), var5.swaps().size(), var5.shuffle()}
-      );
-    } catch (RuntimeException var6) {
-      var4 = InventoryActionCodec.sortResult(var3, List.of(), 1);
-      log.warn("[inventory-sort] char={} tab={} rejected: {}", new Object[]{var1.characterId(), var3, var6.getMessage()});
+          "[inventory-sort] char={} tab={} swaps={} shuffle={} committed",
+          new Object[] {
+            clientSession.characterId(),
+            currentSort.tab(),
+            currentSort.swaps().size(),
+            currentSort.shuffle()
+          });
+    } catch (RuntimeException runtimeException) {
+      payload = InventoryActionCodec.sortResult(number, List.of(), 1);
+      log.warn(
+          "[inventory-sort] char={} tab={} rejected: {}",
+          new Object[] {clientSession.characterId(), number, runtimeException.getMessage()});
     }
 
-    this.context.sendPacket(var1, new Packet(17233, var4));
+    this.context.sendPacket(clientSession, new Packet(17233, payload));
   }
 
-  private void remove(Session var1, Packet var2) {
-    byte var3;
+  private void remove(Session clientSession, Packet packet) {
+    byte flag;
     try {
-      InventoryActionCodec.Remove var4 = InventoryActionCodec.readRemove(var2.body());
-      if (var1.characterId() <= 0) {
+      InventoryActionCodec.Remove currentRemove = InventoryActionCodec.readRemove(packet.body());
+      if (clientSession.characterId() <= 0) {
         throw new IllegalArgumentException("No selected character");
       }
 
-      if (var1.combatPlayerHp() == 0.0) {
-        var3 = 2;
+      if (clientSession.combatPlayerHp() == 0.0) {
+        flag = 2;
       } else {
-        InventoryActionDao.Removal var5 = this.dao.remove((long)var1.characterId(), var4.tab(), var4.slot(), var4.count());
-        if (var5.ok()) {
-          this.context.sendPacket(var1, new Packet(60812, InventoryActionCodec.removedItem(var5.before(), var5.remaining(), var4.count())));
+        InventoryActionDao.Removal removal =
+            this.dao.remove(
+                (long) clientSession.characterId(),
+                currentRemove.tab(),
+                currentRemove.slot(),
+                currentRemove.count());
+        if (removal.ok()) {
+          this.context.sendPacket(
+              clientSession,
+              new Packet(
+                  60812,
+                  InventoryActionCodec.removedItem(
+                      removal.before(), removal.remaining(), currentRemove.count())));
           log.info(
-            "[inventory-remove] char={} tab={} slot={} row={} removed={} remaining={} committed",
-            new Object[]{var1.characterId(), var5.before().tab(), var4.slot(), var5.before().id(), var4.count(), var5.remaining()}
-          );
+              "[inventory-remove] char={} tab={} slot={} row={} removed={} remaining={} committed",
+              new Object[] {
+                clientSession.characterId(),
+                removal.before().tab(),
+                currentRemove.slot(),
+                removal.before().id(),
+                currentRemove.count(),
+                removal.remaining()
+              });
           return;
         }
 
-        String var6 = var5.code();
+        String code = removal.code();
 
-        var3 = switch (var6) {
-          case "INVALID_TAB" -> 10;
-          case "CANNOT_DISCARD" -> 8;
-          default -> 4;
-        };
+        flag =
+            switch (code) {
+              case "INVALID_TAB" -> 10;
+              case "CANNOT_DISCARD" -> 8;
+              default -> 4;
+            };
         log.info(
-          "[inventory-remove] char={} tab={} slot={} rejected={} result={}",
-          new Object[]{var1.characterId(), var4.tab(), var4.slot(), var5.code(), Integer.valueOf(var3)}
-        );
+            "[inventory-remove] char={} tab={} slot={} rejected={} result={}",
+            new Object[] {
+              clientSession.characterId(),
+              currentRemove.tab(),
+              currentRemove.slot(),
+              removal.code(),
+              Integer.valueOf(flag)
+            });
       }
-    } catch (RuntimeException var8) {
-      var3 = 4;
-      log.warn("[inventory-remove] char={} rejected: {}", var1.characterId(), var8.getMessage());
+    } catch (RuntimeException runtimeException) {
+      flag = 4;
+      log.warn(
+          "[inventory-remove] char={} rejected: {}",
+          clientSession.characterId(),
+          runtimeException.getMessage());
     }
 
-    this.context.sendPacket(var1, new Packet(64462, InventoryActionCodec.removeResult(var3)));
+    this.context.sendPacket(
+        clientSession, new Packet(64462, InventoryActionCodec.removeResult(flag)));
   }
 }

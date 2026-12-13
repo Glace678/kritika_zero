@@ -27,154 +27,165 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private long lastRxAtNanos;
   private boolean idleWarned;
 
-  public ConnectionHandler(GameContext var1, Stage var2, StageHandler var3) {
-    this.ctx = var1;
-    this.stage = var2;
-    this.handler = var3;
+  public ConnectionHandler(GameContext gameContext, Stage inputStage, StageHandler stageHandler) {
+    this.ctx = gameContext;
+    this.stage = inputStage;
+    this.handler = stageHandler;
   }
 
-  public void channelActive(ChannelHandlerContext var1) {
-    this.session = new Session(this.ctx.sessions().nextId(), var1.channel(), this.stage);
+  public void channelActive(ChannelHandlerContext channelContext) {
+    this.session = new Session(this.ctx.sessions().nextId(), channelContext.channel(), this.stage);
     this.ctx.sessions().add(this.session);
     this.acc = new byte[this.ctx.frameCodec().dumpLimit() * 4];
     this.lastRxAtNanos = System.nanoTime();
-    log.info("[{}] \u5ba2\u6237\u7aef\u63a5\u5165 {}", this.stage.label(), this.session.remote());
+    log.info("[{}] 客户端接入 {}", this.stage.label(), this.session.remote());
     this.handler.onConnect(this.session);
-    if (this.stage != Stage.WORLD_STATUS && this.ctx.frameCodec().mode() == FrameCodec.Mode.FRAMED) {
+    if (this.stage != Stage.WORLD_STATUS
+        && this.ctx.frameCodec().mode() == FrameCodec.Mode.FRAMED) {
       this.ctx.startKeepAlive(this.session);
     }
   }
 
-  public void channelRead(ChannelHandlerContext var1, Object var2) {
-    ByteBuf var3 = (ByteBuf)var2;
+  public void channelRead(ChannelHandlerContext channelContext, Object message) {
+    ByteBuf inputBuffer = (ByteBuf) message;
 
     try {
-      int var4 = var3.readableBytes();
-      if (var4 <= 0) {
+      int readableBytes = inputBuffer.readableBytes();
+      if (readableBytes <= 0) {
         return;
       }
 
-      this.session.countRx(var4);
+      this.session.countRx(readableBytes);
       if (this.ctx.frameCodec().mode() != FrameCodec.Mode.DUMP) {
-        this.appendFromBuf(var3, var4);
+        this.appendFromBuf(inputBuffer, readableBytes);
         this.pump();
         return;
       }
 
-      byte[] var5 = new byte[var4];
-      var3.readBytes(var5);
-      log.info("[{}] \u539f\u59cb {} \u5b57\u8282: {}", new Object[]{this.session, var4, "[omitted]"});
-      this.handler.onRawData(this.session, var5, var4);
-    } catch (Exception var9) {
-      log.error("[{}] \u5904\u7406\u6570\u636e\u5931\u8d25: {}", new Object[]{this.session, var9.toString(), var9});
-      var1.close();
+      byte[] rawBytes = new byte[readableBytes];
+      inputBuffer.readBytes(rawBytes);
+      log.info("[{}] 原始 {} 字节: {}", new Object[] {this.session, readableBytes, "[omitted]"});
+      this.handler.onRawData(this.session, rawBytes, readableBytes);
+    } catch (Exception readFailure) {
+      log.error(
+          "[{}] 处理数据失败: {}", new Object[] {this.session, readFailure.toString(), readFailure});
+      channelContext.close();
     } finally {
-      ReferenceCountUtil.release(var2);
+      ReferenceCountUtil.release(message);
     }
   }
 
   private void pump() {
     while (this.accLen - this.accPos >= 6) {
       int avail = this.accLen - this.accPos;
-      FrameCodec.Verdict var1 = FrameCodec.validate(this.acc, this.accPos, avail);
-      if (var1.reject() == FrameCodec.Reject.NEED_MORE || var1.reject() == FrameCodec.Reject.INCOMPLETE) {
+      FrameCodec.Verdict verdict = FrameCodec.validate(this.acc, this.accPos, avail);
+      if (verdict.reject() == FrameCodec.Reject.NEED_MORE
+          || verdict.reject() == FrameCodec.Reject.INCOMPLETE) {
         this.compactIfNeeded();
         return;
       }
 
-      if (var1.fatal()) {
+      if (verdict.fatal()) {
         log.error(
-          "[{}] \u2718\u5e27\u5934\u975e\u6cd5 [{}] \u524d6B={} \u2014\u2014 \u7acb\u5373\u65ad\u5f00\uff08\u52a0\u5bc6\u6d41\u4e0d\u53ef\u91cd\u540c\u6b65\uff09",
-          new Object[]{this.session, var1.reject(), Hex.toHex(this.acc, this.accPos, Math.min(6, avail))}
-        );
+            "[{}] ✘帧头非法 [{}] 前6B={} —— 立即断开（加密流不可重同步）",
+            new Object[] {
+              this.session, verdict.reject(), Hex.toHex(this.acc, this.accPos, Math.min(6, avail))
+            });
         this.c_close();
         return;
       }
 
-      int var2 = var1.header().totalLength();
-      byte[] var3 = new byte[var2];
-      System.arraycopy(this.acc, this.accPos, var3, 0, var2);
+      int frameLength = verdict.header().totalLength();
+      byte[] frameBytes = new byte[frameLength];
+      System.arraycopy(this.acc, this.accPos, frameBytes, 0, frameLength);
       // Advance O(1) read cursor instead of O(N) memmove on every frame inside a multi-frame burst.
-      this.accPos += var2;
+      this.accPos += frameLength;
       if (this.accPos >= this.accLen) {
         this.accPos = 0;
         this.accLen = 0;
       }
       if (this.session.cryptEnabled()) {
-        this.session.dec().decodeInPlace(var3, 4, var2 - 4);
+        this.session.dec().decodeInPlace(frameBytes, 4, frameLength - 4);
       }
 
       long now = System.nanoTime();
-      long quietMillis = TimeUnit.NANOSECONDS.toMillis(
-          KeepAliveScheduler.quietNanos(this.session.channel(), now, this.lastRxAtNanos));
+      long quietMillis =
+          TimeUnit.NANOSECONDS.toMillis(
+              KeepAliveScheduler.quietNanos(this.session.channel(), now, this.lastRxAtNanos));
       if (quietMillis >= 25_000 && !this.idleWarned) {
-        log.warn("[{}] transport had no inbound or successful outbound progress for {}ms (>=25s)",
-            this.session, quietMillis);
+        log.warn(
+            "[{}] transport had no inbound or successful outbound progress for {}ms (>=25s)",
+            this.session,
+            quietMillis);
       }
       this.idleWarned = quietMillis >= 25_000;
       this.lastRxAtNanos = now;
-      FrameCodec.Decoded var8 = this.ctx.frameCodec().tryDecode(var3, var2);
-      if (var8.frame() != null) {
-        this.session.countRxFrame();
-        Packet var9 = var8.frame();
-        if (var9.opcode() == 567 || FrameCodec.isHeartbeat(var3)) {
-          if (WireDiagnostics.frames()) {
-            log.info("[{}] \u5fc3\u8df3\uff080x73DE/op=0x0237\uff0c{}B\uff09\u2014\u2014 \u4fdd\u6d3b\uff0c\u4e0d\u56de\u6267", this.session, var2);
-          }
-          continue;
-        }
+      deliverFrame(frameBytes, frameLength);
+    }
+  }
 
-        if (FrameCodec.isAdditionalHeader(var3)) {
-          log.warn(
-            "[{}] \u6536\u5230 0xFCAA AdditionalHeaderNetStream\uff08\u5185\u5c42\u672a\u89e3\uff09len={} body={}",
-            new Object[]{this.session, var2, "[omitted]"}
-          );
-          continue;
+  private void deliverFrame(byte[] frameBytes, int frameLength) {
+    FrameCodec.Decoded decoded = this.ctx.frameCodec().tryDecode(frameBytes, frameLength);
+    if (decoded.frame() != null) {
+      this.session.countRxFrame();
+      Packet outerPacket = decoded.frame();
+      if (outerPacket.opcode() == 567 || FrameCodec.isHeartbeat(frameBytes)) {
+        if (WireDiagnostics.frames()) {
+          log.info("[{}] 心跳（0x73DE/op=0x0237，{}B）—— 保活，不回执", this.session, frameLength);
         }
-
-        Packet var10 = FrameCodec.unwrapContainer(var3);
-        if (var10 != null && this.ctx.opcodes().contains(var10.opcode())) {
-          if (WireDiagnostics.frames()) {
-            log.info(
-              "[{}] \u5bb9\u5668\u5e27 0x73DE \u5916\u5c42op=0x{} \u2192 \u5185\u5c42 op=0x{} len={} body={}",
-              new Object[]{
-                this.session,
-                Integer.toHexString(var9.opcode()).toUpperCase(),
-                Integer.toHexString(var10.opcode()).toUpperCase(),
-                var10.bodyLength(),
-                org.jfzr.protocol.FramePrivacy.preview(var10.opcode(), var10.body())
-              }
-            );
-          }
-          this.dispatch(var10);
-        } else if (var10 != null) {
-          log.warn(
-            "[{}] \u5bb9\u5668\u89e3\u5305\u5f97\u5230\u672a\u77e5 op=0x{} \u2014\u2014 \u5224\u4e3a\u8bef\u5339\u914d\uff0c\u6309\u5916\u5c42\u6d3e\u53d1",
-            this.session,
-            Integer.toHexString(var10.opcode()).toUpperCase()
-          );
-          if (WireDiagnostics.frames()) {
-            log.info(
-              "[{}] \u6536\u5e27 op=0x{} len={} body={}",
-              new Object[]{
-                this.session, Integer.toHexString(var9.opcode()).toUpperCase(), var9.bodyLength(), org.jfzr.protocol.FramePrivacy.preview(var9.opcode(), var9.body())
-              }
-            );
-          }
-          this.dispatch(var9);
-        } else {
-          if (WireDiagnostics.frames()) {
-            log.info(
-              "[{}] \u6536\u5e27 op=0x{} len={} body={}",
-              new Object[]{
-                this.session, Integer.toHexString(var9.opcode()).toUpperCase(), var9.bodyLength(), org.jfzr.protocol.FramePrivacy.preview(var9.opcode(), var9.body())
-              }
-            );
-          }
-          this.dispatch(var9);
-        }
+        return;
       }
 
+      if (FrameCodec.isAdditionalHeader(frameBytes)) {
+        log.warn(
+            "[{}] 收到 0xFCAA AdditionalHeaderNetStream（内层未解）len={} body={}",
+            new Object[] {this.session, frameLength, "[omitted]"});
+        return;
+      }
+
+      Packet innerPacket = FrameCodec.unwrapContainer(frameBytes);
+      if (innerPacket != null && this.ctx.opcodes().contains(innerPacket.opcode())) {
+        if (WireDiagnostics.frames()) {
+          log.info(
+              "[{}] 容器帧 0x73DE 外层op=0x{} → 内层 op=0x{} len={} body={}",
+              new Object[] {
+                this.session,
+                Integer.toHexString(outerPacket.opcode()).toUpperCase(),
+                Integer.toHexString(innerPacket.opcode()).toUpperCase(),
+                innerPacket.bodyLength(),
+                org.jfzr.protocol.FramePrivacy.preview(innerPacket.opcode(), innerPacket.body())
+              });
+        }
+        this.dispatch(innerPacket);
+      } else if (innerPacket != null) {
+        log.warn(
+            "[{}] 容器解包得到未知 op=0x{} —— 判为误匹配，按外层派发",
+            this.session,
+            Integer.toHexString(innerPacket.opcode()).toUpperCase());
+        if (WireDiagnostics.frames()) {
+          log.info(
+              "[{}] 收帧 op=0x{} len={} body={}",
+              new Object[] {
+                this.session,
+                Integer.toHexString(outerPacket.opcode()).toUpperCase(),
+                outerPacket.bodyLength(),
+                org.jfzr.protocol.FramePrivacy.preview(outerPacket.opcode(), outerPacket.body())
+              });
+        }
+        this.dispatch(outerPacket);
+      } else {
+        if (WireDiagnostics.frames()) {
+          log.info(
+              "[{}] 收帧 op=0x{} len={} body={}",
+              new Object[] {
+                this.session,
+                Integer.toHexString(outerPacket.opcode()).toUpperCase(),
+                outerPacket.bodyLength(),
+                org.jfzr.protocol.FramePrivacy.preview(outerPacket.opcode(), outerPacket.body())
+              });
+        }
+        this.dispatch(outerPacket);
+      }
     }
   }
 
@@ -194,7 +205,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         switch (packet.opcode()) {
           case 26606, 37951, 53775, 55123, 65175 -> KeepAliveScheduler.loading(channel, true);
           case 36188, 36915 -> KeepAliveScheduler.loading(channel, false);
-          default -> { }
+          default -> {}
         }
       }
 
@@ -220,7 +231,10 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       int nextCap = Math.max(this.acc.length * 2, this.accLen + len);
       byte[] grown = new byte[nextCap];
       int rem = this.accLen - this.accPos;
-      if (rem > 0) System.arraycopy(this.acc, this.accPos, grown, 0, rem);
+      if (rem > 0) {
+        System.arraycopy(this.acc, this.accPos, grown, 0, rem);
+      }
+
       this.acc = grown;
       this.accPos = 0;
       this.accLen = rem;
@@ -230,7 +244,10 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   }
 
   private void compactIfNeeded() {
-    if (this.accPos == 0) return;
+    if (this.accPos == 0) {
+      return;
+    }
+
     int rem = this.accLen - this.accPos;
     if (rem > 0) {
       System.arraycopy(this.acc, this.accPos, this.acc, 0, rem);
@@ -241,19 +258,20 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
 
   private void c_close() {
     if (this.session != null) {
-      log.warn("[{}] \u4e3b\u52a8\u65ad\u5f00\uff08\u534f\u8bae\u9519\u8bef\uff09| {}", this.session, this.session.stats());
+      log.warn("[{}] 主动断开（协议错误）| {}", this.session, this.session.stats());
       this.session.channel().close();
     }
   }
 
-  public void channelInactive(ChannelHandlerContext var1) {
+  public void channelInactive(ChannelHandlerContext channelContext) {
     if (this.session != null) {
       log.info(
-        "[{}] \u65ad\u5f00 {} | {}",
-        new Object[]{this.session, this.session.stats(), this.session.cryptEnabled() ? "\u6d41\u5bc6\u7801\u5df2\u542f\u7528" : "\u672a\u52a0\u5bc6"}
-      );
+          "[{}] 断开 {} | {}",
+          new Object[] {
+            this.session, this.session.stats(), this.session.cryptEnabled() ? "流密码已启用" : "未加密"
+          });
       if (WireDiagnostics.metrics()) {
-        var counts = WriteBatchScope.counts(var1.channel());
+        var counts = WriteBatchScope.counts(channelContext.channel());
         log.info("[phase4] transport frames={} flushes={}", counts.frames(), counts.flushes());
       }
       this.handler.onDisconnect(this.session);
@@ -261,8 +279,8 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     }
   }
 
-  public void exceptionCaught(ChannelHandlerContext var1, Throwable var2) {
-    log.warn("[{}] \u8fde\u63a5\u5f02\u5e38: {}", this.session, var2.toString());
-    var1.close();
+  public void exceptionCaught(ChannelHandlerContext channelContext, Throwable error) {
+    log.warn("[{}] 连接异常: {}", this.session, error.toString());
+    channelContext.close();
   }
 }

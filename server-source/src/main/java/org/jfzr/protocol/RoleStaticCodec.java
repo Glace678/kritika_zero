@@ -6,61 +6,68 @@ import java.util.Objects;
 public final class RoleStaticCodec {
   public static final int OPCODE = 15240;
 
-  private RoleStaticCodec() {
+  private RoleStaticCodec() {}
+
+  public static byte[] encode(RoleStaticCodec.Partial partial) {
+    Objects.requireNonNull(partial);
+    PacketWriter packetWriter = new PacketWriter();
+    string(packetWriter, partial.accountId);
+    object(packetWriter, "StaticInfo", "Apple::StaticPlayerInfo");
+    RoleStaticCodec.StaticInfo currentStaticInfo = partial.staticInfo;
+    string(packetWriter, currentStaticInfo.playerName);
+    packetWriter.u64(currentStaticInfo.playerSerial);
+    string(packetWriter, currentStaticInfo.playerGender);
+    string(packetWriter, currentStaticInfo.classType);
+    date(packetWriter, "CreatedDateTime", currentStaticInfo.createdMicroseconds);
+    date(packetWriter, "DeletedDateTime", currentStaticInfo.deletedMicroseconds);
+    return packetWriter.u8(currentStaticInfo.deleted ? 1 : 0).toByteArray();
   }
 
-  public static byte[] encode(RoleStaticCodec.Partial var0) {
-    Objects.requireNonNull(var0);
-    PacketWriter var1 = new PacketWriter();
-    string(var1, var0.accountId);
-    object(var1, "StaticInfo", "Apple::StaticPlayerInfo");
-    RoleStaticCodec.StaticInfo var2 = var0.staticInfo;
-    string(var1, var2.playerName);
-    var1.u64(var2.playerSerial);
-    string(var1, var2.playerGender);
-    string(var1, var2.classType);
-    date(var1, "CreatedDateTime", var2.createdMicroseconds);
-    date(var1, "DeletedDateTime", var2.deletedMicroseconds);
-    return var1.u8(var2.deleted ? 1 : 0).toByteArray();
-  }
-
-  public static RoleStaticCodec.Partial decode(byte[] var0) {
-    Objects.requireNonNull(var0);
-    PacketReader var1 = new PacketReader(var0);
-    String var2 = string(var1);
-    object(var1, "StaticInfo", "Apple::StaticPlayerInfo");
-    String var3 = string(var1);
-    long var4 = var1.u64();
-    String var6 = string(var1);
-    String var7 = string(var1);
-    long var8 = date(var1, "CreatedDateTime");
-    long var10 = date(var1, "DeletedDateTime");
-    int var12 = var1.u8();
-    if (var12 <= 1 && var1.remaining() == 0) {
-      return new RoleStaticCodec.Partial(var2, new RoleStaticCodec.StaticInfo(var3, var4, var6, var7, var8, var10, var12 == 1));
+  public static RoleStaticCodec.Partial decode(byte[] payload) {
+    Objects.requireNonNull(payload);
+    PacketReader packetReader = new PacketReader(payload);
+    String currentString = string(packetReader);
+    object(packetReader, "StaticInfo", "Apple::StaticPlayerInfo");
+    String localString = string(packetReader);
+    long u64 = packetReader.u64();
+    String string2 = string(packetReader);
+    String string3 = string(packetReader);
+    long currentDate = date(packetReader, "CreatedDateTime");
+    long localDate = date(packetReader, "DeletedDateTime");
+    int number = packetReader.u8();
+    if (number <= 1 && packetReader.remaining() == 0) {
+      return new RoleStaticCodec.Partial(
+          currentString,
+          new RoleStaticCodec.StaticInfo(
+              localString, u64, string2, string3, currentDate, localDate, number == 1));
     } else {
       throw new IllegalArgumentException("Invalid static player suffix");
     }
   }
 
-  private static void validString(String var0) {
-    if (var0 == null || var0.length() > 65534 || var0.indexOf(0) >= 0) {
+  private static void validString(String validStringKey) {
+    if (validStringKey == null
+        || validStringKey.length() > 65534
+        || validStringKey.indexOf(0) >= 0) {
       throw new IllegalArgumentException("Invalid static player string");
     }
   }
 
-  private static void string(PacketWriter var0, String var1) {
-    var0.u16(var1.length() + 1).bytes(var1.getBytes(StandardCharsets.UTF_16LE)).u16(0);
+  private static void string(PacketWriter packetWriter, String stringKey) {
+    packetWriter
+        .u16(stringKey.length() + 1)
+        .bytes(stringKey.getBytes(StandardCharsets.UTF_16LE))
+        .u16(0);
   }
 
-  private static String string(PacketReader var0) {
-    int var1 = var0.u16();
-    if (var1 != 0 && var1 * 2 <= var0.remaining()) {
-      byte[] var2 = var0.bytes(var1 * 2);
-      if (var2[var2.length - 2] == 0 && var2[var2.length - 1] == 0) {
-        String var3 = new String(var2, 0, var2.length - 2, StandardCharsets.UTF_16LE);
-        validString(var3);
-        return var3;
+  private static String string(PacketReader packetReader) {
+    int u16 = packetReader.u16();
+    if (u16 != 0 && u16 * 2 <= packetReader.remaining()) {
+      byte[] bytes = packetReader.bytes(u16 * 2);
+      if (bytes[bytes.length - 2] == 0 && bytes[bytes.length - 1] == 0) {
+        String text = new String(bytes, 0, bytes.length - 2, StandardCharsets.UTF_16LE);
+        validString(text);
+        return text;
       } else {
         throw new IllegalArgumentException("Unterminated static player string");
       }
@@ -69,24 +76,25 @@ public final class RoleStaticCodec {
     }
   }
 
-  private static void object(PacketWriter var0, String var1, String var2) {
-    var0.fieldTag(var1).fieldTag(var2);
+  private static void object(PacketWriter packetWriter, String objectKey, String inputObjectKey) {
+    packetWriter.fieldTag(objectKey).fieldTag(inputObjectKey);
   }
 
-  private static void object(PacketReader var0, String var1, String var2) {
-    if (var0.u16() != OpcodeHash.hash16(var1) || var0.u16() != OpcodeHash.hash16(var2)) {
-      throw new IllegalArgumentException("Unexpected static player object " + var1);
+  private static void object(PacketReader packetReader, String objectKey, String inputObjectKey) {
+    if (packetReader.u16() != OpcodeHash.hash16(objectKey)
+        || packetReader.u16() != OpcodeHash.hash16(inputObjectKey)) {
+      throw new IllegalArgumentException("Unexpected static player object " + objectKey);
     }
   }
 
-  private static void date(PacketWriter var0, String var1, long var2) {
-    object(var0, var1, "Apple::DateTime");
-    var0.u64(var2);
+  private static void date(PacketWriter packetWriter, String dateKey, long dateId) {
+    object(packetWriter, dateKey, "Apple::DateTime");
+    packetWriter.u64(dateId);
   }
 
-  private static long date(PacketReader var0, String var1) {
-    object(var0, var1, "Apple::DateTime");
-    return var0.u64();
+  private static long date(PacketReader packetReader, String dateKey) {
+    object(packetReader, dateKey, "Apple::DateTime");
+    return packetReader.u64();
   }
 
   public static record Partial(String accountId, RoleStaticCodec.StaticInfo staticInfo) {
@@ -99,11 +107,21 @@ public final class RoleStaticCodec {
   }
 
   public static record StaticInfo(
-    String playerName, long playerSerial, String playerGender, String classType, long createdMicroseconds, long deletedMicroseconds, boolean deleted
-  ) {
+      String playerName,
+      long playerSerial,
+      String playerGender,
+      String classType,
+      long createdMicroseconds,
+      long deletedMicroseconds,
+      boolean deleted) {
     public StaticInfo(
-      String playerName, long playerSerial, String playerGender, String classType, long createdMicroseconds, long deletedMicroseconds, boolean deleted
-    ) {
+        String playerName,
+        long playerSerial,
+        String playerGender,
+        String classType,
+        long createdMicroseconds,
+        long deletedMicroseconds,
+        boolean deleted) {
       RoleStaticCodec.validString(playerName);
       RoleStaticCodec.validString(playerGender);
       RoleStaticCodec.validString(classType);

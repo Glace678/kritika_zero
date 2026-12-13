@@ -6,90 +6,101 @@ import java.util.Map;
 public final class RoleScenePlayerNativeCodec {
   public static final int OPCODE = 7641;
 
-  private RoleScenePlayerNativeCodec() {
+  private RoleScenePlayerNativeCodec() {}
+
+  private static int hash(String hashKey) {
+    return NativeWireCodec.hash(hashKey);
   }
 
-  private static int hash(String var0) {
-    return NativeWireCodec.hash(var0);
+  public static NativeWireCodec.Decoded decode(byte[] payload) {
+    NativeWireCodec.Wire wire = new NativeWireCodec.Wire(payload, null);
+    schema(wire);
+    wire.finish();
+    return new NativeWireCodec.Decoded(7641, wire.values, wire.fields);
   }
 
-  public static NativeWireCodec.Decoded decode(byte[] var0) {
-    NativeWireCodec.Wire var1 = new NativeWireCodec.Wire(var0, null);
-    schema(var1);
-    var1.finish();
-    return new NativeWireCodec.Decoded(7641, var1.values, var1.fields);
+  public static byte[] encode(Map<String, Object> lookup) {
+    NativeWireCodec.Wire wire = new NativeWireCodec.Wire(null, lookup);
+    schema(wire);
+    wire.finish();
+    return wire.out.toByteArray();
   }
 
-  public static byte[] encode(Map<String, Object> var0) {
-    NativeWireCodec.Wire var1 = new NativeWireCodec.Wire(null, var0);
-    schema(var1);
-    var1.finish();
-    return var1.out.toByteArray();
+  private static void schema(NativeWireCodec.Wire wire) {
+    wire.object(
+        "Player", "Player", hash("Apple::Logic::Actor"), RoleScenePlayerNativeCodec::player);
+    wire.object(
+        "Status",
+        "Status",
+        hash("Apple::Logic::EncryptedStatusContainer"),
+        EncryptedStatusNativeCodec::schema);
+    RolePlayerInfoNativeCodec.skills(wire);
+    RoleOtherPlayerNativeCodec.renderItems(wire);
+    wire.bool8("IsStageMaster");
+    wire.u32("BenefitType");
+    wire.u16("SelectedSkillTabIndex");
+    wire.bool8("IsMembership");
+    RoleDynamicNativeCodec.vectorMap(wire, "SubAvatarSlots");
+    NativeItemCodec.empty(wire, "ImprintingSlots", 52878);
+    RolePlayerInfoNativeCodec.itemEffects(wire);
+    NativeItemCodec.empty(wire, "AvatarSetVisualEffectInfos", 14652);
+    wire.u32("VipStep");
+    wire.string("GraduateMentorName");
   }
 
-  private static void schema(NativeWireCodec.Wire var0) {
-    var0.object("Player", "Player", hash("Apple::Logic::Actor"), RoleScenePlayerNativeCodec::player);
-    var0.object("Status", "Status", hash("Apple::Logic::EncryptedStatusContainer"), EncryptedStatusNativeCodec::schema);
-    RolePlayerInfoNativeCodec.skills(var0);
-    RoleOtherPlayerNativeCodec.renderItems(var0);
-    var0.bool8("IsStageMaster");
-    var0.u32("BenefitType");
-    var0.u16("SelectedSkillTabIndex");
-    var0.bool8("IsMembership");
-    RoleDynamicNativeCodec.vectorMap(var0, "SubAvatarSlots");
-    NativeItemCodec.empty(var0, "ImprintingSlots", 52878);
-    RolePlayerInfoNativeCodec.itemEffects(var0);
-    NativeItemCodec.empty(var0, "AvatarSetVisualEffectInfos", 14652);
-    var0.u32("VipStep");
-    var0.string("GraduateMentorName");
-  }
+  private static void player(NativeWireCodec.Wire wire) {
+    wire.u32("Serial");
+    wire.string("ActionListId");
+    wire.string("ActorId");
 
-  private static void player(NativeWireCodec.Wire var0) {
-    var0.u32("Serial");
-    var0.string("ActionListId");
-    var0.string("ActorId");
-
-    for (String var2 : List.of("Position", "Direction", "Scale")) {
-      var0.constant(var2 + ".$fieldTag", 2, (long)hash(var2));
-      var0.node(var2, var0x -> RoleOtherPlayerNativeCodec.floats(var0x, "X", "Y", "Z"));
+    for (String text : List.of("Position", "Direction", "Scale")) {
+      wire.constant(text + ".$fieldTag", 2, (long) hash(text));
+      wire.node(text, inputWire -> RoleOtherPlayerNativeCodec.floats(inputWire, "X", "Y", "Z"));
     }
 
-    var0.u32("ObjectType");
-    var0.object("Buffs", "Buffs", hash("Apple::BuffContainer"), RolePlayerInfoNativeCodec::buffs);
-    var0.string("DefaultActionId");
-    var0.u32("RandomSeed");
-    var0.string("Team");
-    var0.u32("Level");
-    var0.constant("CollisionGroup.$fieldTag", 2, (long)hash("CollisionGroup"));
-    var0.u32("CollisionGroup");
-    var0.bool8("IsControllable");
-    var0.i64("Hp");
-    var0.i64("MaxHp");
-    var0.bool8("IsDead");
-    var0.i32("Mp");
-    var0.i32("MaxMp");
-    var0.u64("PlayerSerial");
-    var0.string("ClassType");
-    var0.object("CustomizingData", "CustomizingData", hash("Apple::CustomizingData"), RoleOtherPlayerNativeCodec::customizing);
-    var0.u32("TierAttackPower");
-    var0.bool8("IsAwaken");
+    wire.u32("ObjectType");
+    wire.object("Buffs", "Buffs", hash("Apple::BuffContainer"), RolePlayerInfoNativeCodec::buffs);
+    wire.string("DefaultActionId");
+    wire.u32("RandomSeed");
+    wire.string("Team");
+    wire.u32("Level");
+    wire.constant("CollisionGroup.$fieldTag", 2, (long) hash("CollisionGroup"));
+    wire.u32("CollisionGroup");
+    wire.bool8("IsControllable");
+    wire.i64("Hp");
+    wire.i64("MaxHp");
+    wire.bool8("IsDead");
+    wire.i32("Mp");
+    wire.i32("MaxMp");
+    wire.u64("PlayerSerial");
+    wire.string("ClassType");
+    wire.object(
+        "CustomizingData",
+        "CustomizingData",
+        hash("Apple::CustomizingData"),
+        RoleOtherPlayerNativeCodec::customizing);
+    wire.u32("TierAttackPower");
+    wire.bool8("IsAwaken");
 
-    for (String var4 : List.of("AwakeningPoints", "GameSps", "GameOverClockSps")) {
-      RoleDynamicNativeCodec.vector(var0, var4);
+    for (String currentText : List.of("AwakeningPoints", "GameSps", "GameOverClockSps")) {
+      RoleDynamicNativeCodec.vector(wire, currentText);
     }
 
-    var0.strings("SelectedTitleIds");
-    var0.list("PetSerials", 52878, var0x -> {
-      var0x.u32("Key");
-      var0x.u32("Value");
-    });
-    var0.u32("VehicleHash");
-    var0.u32("VehicleSerial");
-    var0.i32("BaseStatusSkillLevel");
-    var0.bool8("IsOvercome");
-    var0.i32("CatalapisExModeUseCount");
-    var0.bool8("IsBaseStatusChangedByBuff");
-    var0.constant("TransformNpcHash.$fieldTag", 2, (long)hash("TransformNpcHash"));
-    var0.u32("TransformNpcHash");
+    wire.strings("SelectedTitleIds");
+    wire.list(
+        "PetSerials",
+        52878,
+        localWire -> {
+          localWire.u32("Key");
+          localWire.u32("Value");
+        });
+    wire.u32("VehicleHash");
+    wire.u32("VehicleSerial");
+    wire.i32("BaseStatusSkillLevel");
+    wire.bool8("IsOvercome");
+    wire.i32("CatalapisExModeUseCount");
+    wire.bool8("IsBaseStatusChangedByBuff");
+    wire.constant("TransformNpcHash.$fieldTag", 2, (long) hash("TransformNpcHash"));
+    wire.u32("TransformNpcHash");
   }
 }

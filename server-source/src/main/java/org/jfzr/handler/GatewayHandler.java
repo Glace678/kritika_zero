@@ -25,9 +25,9 @@ public final class GatewayHandler implements StageHandler {
   private final GameContext ctx;
   private final LoginBusinessFrames loginFrames;
 
-  public GatewayHandler(GameContext var1) {
-    this.ctx = var1;
-    this.loginFrames = var1.loginFrames();
+  public GatewayHandler(GameContext inputCtx) {
+    this.ctx = inputCtx;
+    this.loginFrames = inputCtx.loginFrames();
   }
 
   @Override
@@ -36,221 +36,275 @@ public final class GatewayHandler implements StageHandler {
   }
 
   @Override
-  public void onConnect(Session var1) {
-    log.info("[Gateway] \u5ba2\u6237\u7aef\u63a5\u5165 {} \u2014\u2014 \u7acb\u5373\u660e\u6587\u4e0b\u53d1 WhoAreYou", var1.remote());
-    this.ctx.sendWhoAreYou(var1, 1);
+  public void onConnect(Session clientSession) {
+    log.info(
+        "[Gateway] \u5ba2\u6237\u7aef\u63a5\u5165 {} \u2014\u2014"
+            + " \u7acb\u5373\u660e\u6587\u4e0b\u53d1 WhoAreYou",
+        clientSession.remote());
+    this.ctx.sendWhoAreYou(clientSession, 1);
   }
 
   @Override
-  public void onRawData(Session var1, byte[] var2, int var3) {
-    log.info("[Gateway] \u539f\u59cb {} \u5b57\u8282: {}", var3, "[omitted]");
+  public void onRawData(Session clientSession, byte[] payload, int onRawDataIndex) {
+    log.info("[Gateway] \u539f\u59cb {} \u5b57\u8282: {}", onRawDataIndex, "[omitted]");
   }
 
   @Override
-  public void onPacket(Session var1, Packet var2) {
-    try (GameBatch.Scope var3 = GameBatch.forSession(this.ctx, var1)) {
-      this.handlePacket(var1, var2);
+  public void onPacket(Session clientSession, Packet packet) {
+    try (GameBatch.Scope scope = GameBatch.forSession(this.ctx, clientSession)) {
+      this.handlePacket(clientSession, packet);
     }
   }
 
-  private void handlePacket(Session var1, Packet var2) {
-    if (!var1.keepAliveStarted()) {
-      var1.keepAliveStarted(true);
-      this.ctx.startKeepAlive(var1);
+  private void handlePacket(Session clientSession, Packet packet) {
+    if (!clientSession.keepAliveStarted()) {
+      clientSession.keepAliveStarted(true);
+      this.ctx.startKeepAlive(clientSession);
       log.info(
-        "[Gateway] \u6536\u5230\u9996\u4e2a\u4e0a\u884c\u5e27 op=0x{} \u2014\u2014 \u542f\u52a8\u4fdd\u6d3b\uff08{}s\uff09",
-        Integer.toHexString(var2.opcode()).toUpperCase(),
-        this.ctx.config().keepAliveSec()
-      );
+          "[Gateway] 收到首个上行帧 op=0x{} —— 启动保活（{}s）",
+          Integer.toHexString(packet.opcode()).toUpperCase(),
+          this.ctx.config().keepAliveSec());
     }
 
-    switch (var2.opcode()) {
+    switch (packet.opcode()) {
       case 2151:
-        this.onAccountOption(var1, var2);
+        this.onAccountOption(clientSession, packet);
         break;
       case 4761:
-        this.onRequestSwitchChannel(var1, var2);
+        this.onRequestSwitchChannel(clientSession, packet);
         break;
       case 10444:
-        this.onKnownNoReply(var1, var2);
+        this.onKnownNoReply(clientSession, packet);
         break;
       case 33002:
         try {
-          this.ctx.sendPacket(var1, this.loginFrames.requestedAccountOption(var1, var2));
+          this.ctx.sendPacket(
+              clientSession, this.loginFrames.requestedAccountOption(clientSession, packet));
         } catch (IllegalArgumentException rejected) {
-          log.debug("[Gateway] Invalid account option query len={}", var2.bodyLength());
+          log.debug("[Gateway] Invalid account option query len={}", packet.bodyLength());
         }
         break;
       case 28971:
-        this.handleLogOn(var1, var2);
+        this.handleLogOn(clientSession, packet);
         break;
       case 32119:
         if (FeatureConfig.GATEWAY_CASH_REPLY) {
-          this.onRequestCashInfoGateway(var1);
+          this.onRequestCashInfoGateway(clientSession);
         } else {
-          this.onKnownNoReply(var1, var2);
+          this.onKnownNoReply(clientSession, packet);
         }
         break;
       case 38875:
-        this.loginFrames.clearInputCommandReset(var1, var2);
+        this.loginFrames.clearInputCommandReset(clientSession, packet);
         break;
       case 58185:
-        log.info("[Gateway] \u5ba2\u6237\u7aef\u8bf7\u6c42\u5173\u95ed\uff080xE349 ShutDown\uff09\u2014\u2014 \u4f1a\u8bdd\u6b63\u5e38\u6536\u5c3e");
-        var1.shutdownRequested(true);
+        log.info("[Gateway] 客户端请求关闭（0xE349 ShutDown）—— 会话正常收尾");
+        clientSession.shutdownRequested(true);
         break;
       case 63239:
-        this.onRequestChannelList(var1, var2);
+        this.onRequestChannelList(clientSession, packet);
         break;
       case 63849:
         try {
-          this.loginFrames.updateAccountOption(var1, var2);
+          this.loginFrames.updateAccountOption(clientSession, packet);
         } catch (IllegalArgumentException rejected) {
-          log.debug("[Gateway] Invalid account option update len={}", var2.bodyLength());
+          log.debug("[Gateway] Invalid account option update len={}", packet.bodyLength());
         }
         break;
       default:
-        this.ctx.recordUnhandledOpcode(var2.opcode());
-        log.info("[Gateway] \u672a\u5b9e\u73b0 op=0x{} body={}", Integer.toHexString(var2.opcode()).toUpperCase(), Hex.toHex(var2.body()));
+        this.ctx.recordUnhandledOpcode(packet.opcode());
+        log.info(
+            "[Gateway] \u672a\u5b9e\u73b0 op=0x{} body={}",
+            Integer.toHexString(packet.opcode()).toUpperCase(),
+            Hex.toHex(packet.body()));
     }
   }
 
-  private void handleLogOn(Session var1, Packet var2) {
+  private void handleLogOn(Session clientSession, Packet packet) {
     try {
-      ClientLogon var3;
-      String var4;
-      boolean var10000;
-      label41: {
-        var3 = ClientLogon.read(var2);
-        var4 = var3.account();
-        if (var1.channel().remoteAddress() instanceof InetSocketAddress var7 && var7.getAddress().isLoopbackAddress()) {
-          var10000 = true;
+      ClientLogon clientLogon;
+      String text;
+      boolean enabled;
+      label41:
+      {
+        clientLogon = ClientLogon.read(packet);
+        text = clientLogon.account();
+        if (clientSession.channel().remoteAddress() instanceof InetSocketAddress inetSocketAddress
+            && inetSocketAddress.getAddress().isLoopbackAddress()) {
+          enabled = true;
           break label41;
         }
 
-        var10000 = false;
+        enabled = false;
       }
 
-      boolean var6 = var10000;
-      if (!LauncherApi.acceptNativeLogon(var4, var3.loginKey(), var6)) {
-        log.warn("[Gateway] rejected missing/expired launcher authorization for account={}", var4);
-        var1.channel().close();
+      boolean currentEnabled = enabled;
+      if (!LauncherApi.acceptNativeLogon(text, clientLogon.loginKey(), currentEnabled)) {
+        log.warn("[Gateway] rejected missing/expired launcher authorization for account={}", text);
+        clientSession.channel().close();
         return;
       }
 
-      String remoteIp = (var1.channel() != null && var1.channel().remoteAddress() instanceof InetSocketAddress isa)
-          ? isa.getAddress().getHostAddress() : "";
-      var activeBan = org.jfzr.fairplay.FairPlayBanStore.activeBan(this.ctx.database(), var4, 0, remoteIp);
+      String remoteIp =
+          (clientSession.channel() != null
+                  && clientSession.channel().remoteAddress() instanceof InetSocketAddress isa)
+              ? isa.getAddress().getHostAddress()
+              : "";
+      var activeBan =
+          org.jfzr.fairplay.FairPlayBanStore.activeBan(this.ctx.database(), text, 0, remoteIp);
       if (activeBan != null) {
-        log.warn("[FairPlay] rejected suspended login account={} ip={} banId={} reason={}",
-            var4, remoteIp, activeBan.get("id"), activeBan.get("reason"));
-        var1.channel().close();
+        log.warn(
+            "[FairPlay] rejected suspended login account={} ip={} banId={} reason={}",
+            text,
+            remoteIp,
+            activeBan.get("id"),
+            activeBan.get("reason"));
+        clientSession.channel().close();
         return;
       }
 
-      var1.account(var4);
+      clientSession.account(text);
 
-      var1.accountId(hashAccount(var4));
-      log.info("[Gateway] \u2605 LogOn: account='{}' local={} credential=redacted", var4, var6);
-      this.ctx.accounts().findOrCreate(var4, "");
+      clientSession.accountId(hashAccount(text));
+      log.info(
+          "[Gateway] \u2605 LogOn: account='{}' local={} credential=redacted",
+          text,
+          currentEnabled);
+      this.ctx.accounts().findOrCreate(text, "");
       if (this.ctx.config().loginBatchReplayEnabled()) {
-        this.replayLoginBatch(var1);
+        this.replayLoginBatch(clientSession);
 
-        try {
-          long var18 = this.ctx.accounts().findOrCreate(var4, "").id();
-          FeatureDb.Vip var9 = new FeatureDb(this.ctx.database()).vip(var18);
-          LocalDateTime var10 = FeaturePackets.parseExpire(org.jfzr.balance.SoloQuality.effectiveMembership(this.ctx.database(),var18,var9.membershipExpire()));
-          boolean var11 = var10 != null && var10.isAfter(LocalDateTime.now());
-          byte[] var12 = FeaturePackets.membership(0, var11, var10);
-          this.ctx.sendPacket(var1, new Packet(17975, var12));
-          log.info("[vip] \u26050x4637 \u5df2\u4e0b\u53d1 active={} \u5230\u671f={} ({}B)", new Object[]{var11, var10, var12.length});
-          FeatureDb var13 = new FeatureDb(this.ctx.database());
-          int var14 = var13.cashPoint(var18);
-          int var15 = var13.boundCashPoint(var18);
-          this.ctx.sendPacket(var1, new Packet(61256, FeaturePackets.cashInfo(var14, var15)));
-          log.info("[shop] \u26050xEF48 \u767b\u5f55\u671f\u4e0b\u53d1 \u70b9\u5238={} \u7ed1\u5b9a\u70b9\u5238={}", var14, var15);
-        } catch (RuntimeException var16) {
-          log.warn("[Gateway] 0x4637 \u4e0b\u53d1\u5931\u8d25: {}", var16.getMessage());
-        }
+        publishLoginMembership(clientSession, text);
       } else {
-        log.info(
-          "[Gateway] \u54cd\u5e94\u6a21\u5f0f\uff08loginbatch.replay.enabled=false\uff09\u2014\u2014 \u4e0d\u56de\u653e\u767b\u5f55\u6279\uff0c\u7b49\u5f85\u5ba2\u6237\u7aef\u81ea\u4e3b\u63a8\u8fdb"
-        );
+        log.info("[Gateway] 响应模式（loginbatch.replay.enabled=false）—— 不回放登录批，等待客户端自主推进");
       }
-    } catch (RuntimeException var17) {
-      log.warn("[Gateway] LogOn \u89e3\u6790\u5931\u8d25: {}", var17.toString());
+    } catch (RuntimeException currentRuntimeException) {
+      log.warn("[Gateway] LogOn \u89e3\u6790\u5931\u8d25: {}", currentRuntimeException.toString());
     }
   }
 
-  private void replayLoginBatch(Session var1) {
-    List var2 = this.ctx.config().replyIndices();
-    if (var2.isEmpty()) {
-      log.info("[Gateway] loginbatch.reply.indices \u4e3a\u7a7a \u2014\u2014 \u4e0d\u4f5c\u5e94\u7b54");
+  private void publishLoginMembership(Session clientSession, String accountName) {
+    try {
+      long identifier = this.ctx.accounts().findOrCreate(accountName, "").id();
+      FeatureDb.Vip currentVip = new FeatureDb(this.ctx.database()).vip(identifier);
+      LocalDateTime localDateTime =
+          FeaturePackets.parseExpire(
+              org.jfzr.balance.SoloQuality.effectiveMembership(
+                  this.ctx.database(), identifier, currentVip.membershipExpire()));
+      boolean localEnabled = localDateTime != null && localDateTime.isAfter(LocalDateTime.now());
+      byte[] membership = FeaturePackets.membership(0, localEnabled, localDateTime);
+      this.ctx.sendPacket(clientSession, new Packet(17975, membership));
+      log.info(
+          "[vip] \u26050x4637 \u5df2\u4e0b\u53d1 active={} \u5230\u671f={} ({}B)",
+          new Object[] {localEnabled, localDateTime, membership.length});
+      FeatureDb featureDb = new FeatureDb(this.ctx.database());
+      int cashPoint = featureDb.cashPoint(identifier);
+      int boundCashPoint = featureDb.boundCashPoint(identifier);
+      this.ctx.sendPacket(
+          clientSession, new Packet(61256, FeaturePackets.cashInfo(cashPoint, boundCashPoint)));
+      log.info(
+          "[shop] \u26050xEF48 \u767b\u5f55\u671f\u4e0b\u53d1 \u70b9\u5238={}"
+              + " \u7ed1\u5b9a\u70b9\u5238={}",
+          cashPoint,
+          boundCashPoint);
+    } catch (RuntimeException runtimeException) {
+      log.warn("[Gateway] 0x4637 \u4e0b\u53d1\u5931\u8d25: {}", runtimeException.getMessage());
+    }
+  }
+
+  private void replayLoginBatch(Session clientSession) {
+    List entries = this.ctx.config().replyIndices();
+    if (entries.isEmpty()) {
+      log.info(
+          "[Gateway] loginbatch.reply.indices \u4e3a\u7a7a \u2014\u2014 \u4e0d\u4f5c\u5e94\u7b54");
     } else {
-      int var3 = 0;
+      int number = 0;
 
-      for (int var5 : (java.lang.Iterable<Integer>)(java.lang.Iterable<?>)(var2)) {
-        Packet var6 = this.loginFrames.byIndex(var1, var5);
-        this.ctx.sendPacket(var1, var6);
-        log.info("[Gateway]   \u4e1a\u52a1\u5e94\u7b54 #{} op=0x{} ({}B)", new Object[]{var5, Integer.toHexString(var6.opcode()), var6.body().length});
-        var3++;
+      for (int currentNumber : (java.lang.Iterable<Integer>) (java.lang.Iterable<?>) (entries)) {
+        Packet packet = this.loginFrames.byIndex(clientSession, currentNumber);
+        this.ctx.sendPacket(clientSession, packet);
+        log.info(
+            "[Gateway]   \u4e1a\u52a1\u5e94\u7b54 #{} op=0x{} ({}B)",
+            new Object[] {
+              currentNumber, Integer.toHexString(packet.opcode()), packet.body().length
+            });
+        number++;
       }
 
-      log.info("[Gateway] LogOn \u5e94\u7b54\u5b8c\u6210\uff1a{} \u5e27\uff08indices={}\uff09", var3, var2);
-      var1.loginBatchSent(true);
+      log.info(
+          "[Gateway] LogOn \u5e94\u7b54\u5b8c\u6210\uff1a{} \u5e27\uff08indices={}\uff09",
+          number,
+          entries);
+      clientSession.loginBatchSent(true);
     }
   }
 
-  private void onRequestChannelList(Session var1, Packet var2) {
-    log.info("[Gateway] RequestChannelList \u6536\u5230 body={} \u2192 \u56de AccountOption + ChannelList", Hex.toHex(var2.body()));
-    if (!var1.accountOptionSent()) {
-      Packet var3 = this.loginFrames.byOpcode(var1, 2151);
-      this.ctx.sendPacket(var1, var3);
-      var1.accountOptionSent(true);
-      log.info("[Gateway]   \u5148\u53d1 #15 AccountOption op=0x0867 ({}B)", var3.body().length);
+  private void onRequestChannelList(Session clientSession, Packet packet) {
+    log.info(
+        "[Gateway] RequestChannelList \u6536\u5230 body={} \u2192 \u56de AccountOption +"
+            + " ChannelList",
+        Hex.toHex(packet.body()));
+    if (!clientSession.accountOptionSent()) {
+      Packet currentPacket = this.loginFrames.byOpcode(clientSession, 2151);
+      this.ctx.sendPacket(clientSession, currentPacket);
+      clientSession.accountOptionSent(true);
+      log.info(
+          "[Gateway]   \u5148\u53d1 #15 AccountOption op=0x0867 ({}B)",
+          currentPacket.body().length);
     } else {
       log.info("[Gateway]   AccountOption \u5df2\u53d1\u8fc7\uff0c\u8df3\u8fc7");
     }
 
-    Packet var4 = this.loginFrames.byOpcode(var1, 32267);
-    this.ctx.sendPacket(var1, var4);
-    log.info("[Gateway]   \u518d\u53d1 #16 ChannelList op=0x7E0B ({}B)", var4.body().length);
-    this.ctx.startAutoAdvance(var1);
+    Packet localPacket = this.loginFrames.byOpcode(clientSession, 32267);
+    this.ctx.sendPacket(clientSession, localPacket);
+    log.info("[Gateway]   \u518d\u53d1 #16 ChannelList op=0x7E0B ({}B)", localPacket.body().length);
+    this.ctx.startAutoAdvance(clientSession);
   }
 
-  private void onRequestSwitchChannel(Session var1, Packet var2) {
-    var1.switchChannelRequested(true);
-    log.info("[Gateway] RequestSwitchChannel \u6536\u5230 body={} \u2192 \u56de AllowSwitchChannel", Hex.toHex(var2.body()));
-    this.ctx.sendPacket(var1, this.loginFrames.byOpcode(var1, 28780));
+  private void onRequestSwitchChannel(Session clientSession, Packet packet) {
+    clientSession.switchChannelRequested(true);
+    log.info(
+        "[Gateway] RequestSwitchChannel \u6536\u5230 body={} \u2192 \u56de AllowSwitchChannel",
+        Hex.toHex(packet.body()));
+    this.ctx.sendPacket(clientSession, this.loginFrames.byOpcode(clientSession, 28780));
   }
 
-  private void onRequestCashInfoGateway(Session var1) {
+  private void onRequestCashInfoGateway(Session clientSession) {
     try {
-      long var2 = this.ctx.accounts().findOrCreate(var1.account(), "").id();
-      FeatureDb var4 = new FeatureDb(this.ctx.database());
-      int var5 = var4.cashPoint(var2);
-      int var6 = var4.boundCashPoint(var2);
-      byte[] var7 = FeaturePackets.cashInfo(var5, var6);
-      this.ctx.sendPacket(var1, new Packet(61256, var7));
-      log.info("[shop] \u2605\u7f51\u5173 0x7D77 \u2192 0xEF48 \u70b9\u5238={} \u7ed1\u5b9a\u70b9\u5238={} ({}B)", new Object[]{var5, var6, var7.length});
-    } catch (Exception var8) {
-      log.warn("[shop] \u7f51\u5173\u70b9\u5238\u5e94\u7b54\u5931\u8d25: {}", var8.getMessage());
+      long findOrCreate = this.ctx.accounts().findOrCreate(clientSession.account(), "").id();
+      FeatureDb featureDb = new FeatureDb(this.ctx.database());
+      int cashPoint = featureDb.cashPoint(findOrCreate);
+      int boundCashPoint = featureDb.boundCashPoint(findOrCreate);
+      byte[] cashInfo = FeaturePackets.cashInfo(cashPoint, boundCashPoint);
+      this.ctx.sendPacket(clientSession, new Packet(61256, cashInfo));
+      log.info(
+          "[shop] \u2605\u7f51\u5173 0x7D77 \u2192 0xEF48 \u70b9\u5238={}"
+              + " \u7ed1\u5b9a\u70b9\u5238={} ({}B)",
+          new Object[] {cashPoint, boundCashPoint, cashInfo.length});
+    } catch (Exception failure) {
+      log.warn("[shop] \u7f51\u5173\u70b9\u5238\u5e94\u7b54\u5931\u8d25: {}", failure.getMessage());
     }
   }
 
-  private void onAccountOption(Session var1, Packet var2) {
-    log.info("[Gateway] AccountOption \u8bf7\u6c42 body={} \u2192 \u56de AccountOption", Hex.toHex(var2.body()));
-    this.ctx.sendPacket(var1, this.loginFrames.byOpcode(var1, 2151));
-  }
-
-  private void onKnownNoReply(Session var1, Packet var2) {
+  private void onAccountOption(Session clientSession, Packet packet) {
     log.info(
-      "[Gateway] {} \u8bf7\u6c42 op=0x{} body={} \u2014\u2014 \u5b98\u65b9\u4e0d\u56de\u5305\uff0c\u4ec5\u8bb0\u5f55",
-      new Object[]{nameOf(var2.opcode()), Integer.toHexString(var2.opcode()).toUpperCase(), Hex.toHex(var2.body())}
-    );
+        "[Gateway] AccountOption \u8bf7\u6c42 body={} \u2192 \u56de AccountOption",
+        Hex.toHex(packet.body()));
+    this.ctx.sendPacket(clientSession, this.loginFrames.byOpcode(clientSession, 2151));
   }
 
-  private static String nameOf(int var0) {
-    return switch (var0) {
+  private void onKnownNoReply(Session clientSession, Packet packet) {
+    log.info(
+        "[Gateway] {} 请求 op=0x{} body={} —— 官方不回包，仅记录",
+        new Object[] {
+          nameOf(packet.opcode()),
+          Integer.toHexString(packet.opcode()).toUpperCase(),
+          Hex.toHex(packet.body())
+        });
+  }
+
+  private static String nameOf(int nameOfIndex) {
+    return switch (nameOfIndex) {
       case 10444 -> "(0x28CC)";
       case 32119 -> "_RequestCashInfo";
       case 33002 -> "GetAccountOption";
@@ -258,18 +312,18 @@ public final class GatewayHandler implements StageHandler {
     };
   }
 
-  private static long hashAccount(String var0) {
-    long var1 = 0L;
+  private static long hashAccount(String index) {
+    long identifier = 0L;
 
-    for (int var3 = 0; var3 < var0.length(); var3++) {
-      var1 = ((long)(var0.charAt(var3) % 31) + var1 * 31L) % 64000000L;
+    for (int currentIndex = 0; currentIndex < index.length(); currentIndex++) {
+      identifier = ((long) (index.charAt(currentIndex) % 31) + identifier * 31L) % 64000000L;
     }
 
-    return var1;
+    return identifier;
   }
 
   @Override
-  public void onDisconnect(Session var1) {
-    log.info("[Gateway] \u65ad\u5f00 account='{}'", var1.account());
+  public void onDisconnect(Session clientSession) {
+    log.info("[Gateway] \u65ad\u5f00 account='{}'", clientSession.account());
   }
 }

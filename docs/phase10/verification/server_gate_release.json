@@ -1,0 +1,282 @@
+{
+  "navigation": {
+    "P9": "605ba091c6b6e81751f8567df968850cf683dc4b686a783b21eb4856883fd079",
+    "P10": "638b1c3904d872bcf20914b2cfbfed10e78da201521a1118fd6947f83913d702"
+  },
+  "steps": [
+    {
+      "name": "RecoveryRegression",
+      "group": "original",
+      "exit": 0,
+      "elapsed_s": 15.538514,
+      "log_sha256": "9f27cdc1c82f630f77bc7343ac321d429b2834fef5f781951e40d1e535b105a9",
+      "observed": []
+    },
+    {
+      "name": "compile-original",
+      "group": "build",
+      "exit": 0,
+      "elapsed_s": 3.290647,
+      "log_sha256": "f28152626272baba951fd8d838155934f5ef2ea73fbdfeffa8a6a6b1f904d814",
+      "observed": []
+    },
+    {
+      "name": "compile-phase10",
+      "group": "build",
+      "exit": 0,
+      "elapsed_s": 2.886602,
+      "log_sha256": "f28152626272baba951fd8d838155934f5ef2ea73fbdfeffa8a6a6b1f904d814",
+      "observed": []
+    },
+    {
+      "name": "org.jfzr.net.Phase4TransportRegression",
+      "group": "original",
+      "exit": 0,
+      "elapsed_s": 0.910271,
+      "log_sha256": "4f26e16fb7f9c9f95e7c836683bfdb531ae2a5938e43df86881eaa374f8f1e21",
+      "observed": []
+    },
+    {
+      "name": "org.jfzr.net.Phase4PersistenceRegression",
+      "group": "original",
+      "exit": 0,
+      "elapsed_s": 1.176408,
+      "log_sha256": "c86953bdbc8216167eaa580cdcc78af33b488900266368b3bd308373ee75cf37",
+      "observed": []
+    },
+    {
+      "name": "Phase8PlayabilityRegression",
+      "group": "original",
+      "exit": 0,
+      "elapsed_s": 0.878541,
+      "log_sha256": "7167bb5cc2594352983fb1911de0163c7ed14cff433f62f8551407540141c5ea",
+      "observed": []
+    },
+    {
+      "name": "PhysicsAuthorityRegressionTest",
+      "group": "original",
+      "exit": 0,
+      "elapsed_s": 0.164879,
+      "log_sha256": "aaa976c686e51fde8bc3f33befdb61dc72407ee1fd4452ffda60acfea68df93b",
+      "observed": []
+    },
+    {
+      "name": "Phase9EndgameAndWaterRegression",
+      "group": "original",
+      "exit": 0,
+      "elapsed_s": 2.044018,
+      "log_sha256": "30903c38660f291165c4ea967b5db1ad58dd2e77f4e5063b3da868cd651451ae",
+      "observed": []
+    },
+    {
+      "name": "AdminControlPlaneRegression",
+      "group": "original",
+      "exit": 0,
+      "elapsed_s": 6.238202,
+      "log_sha256": "29a8b16124aad981c046fc627a2bbb5697e8431ab871b06f17861fd3e5d7fcc8",
+      "observed": [
+        {
+          "offlineOnlyAssertions": 61
+        },
+        {
+          "httpReadOnlyAssertions": 346,
+          "writesEnabled": false
+        }
+      ]
+    },
+    {
+      "name": "LiveGmAndBanRegression",
+      "group": "original",
+      "exit": 0,
+      "elapsed_s": 3.794926,
+      "log_sha256": "0739fd0e8d81a9f2383e0a3c2968d389233d3fc1f8a466cae7b7de5007ad5c8f",
+      "observed": []
+    },
+    {
+      "name": "FairPlayValidatorRegression",
+      "group": "original",
+      "exit": 0,
+      "elapsed_s": 2.746633,
+      "log_sha256": "6d8bd8cd6739816832be6e54d2a9c021d2d43cd45ad7cfaa3ddcbda74adf0dab",
+      "observed": [
+        {
+          "scope": "in-process policy recommendations; no account action",
+          "cases": [
+            "SPEED",
+            "DISCONTINUITY",
+            "FLIGHT",
+            "GEOMETRY",
+            "CLOCK",
+            "DAMAGE",
+            "COOLDOWN",
+            "RANGE",
+            "DUPLICATE_OID",
+            "PHASE"
+          ],
+          "grades": {
+            "AUTO_SUSPEND": 3,
+            "CORRECT": 4,
+            "OBSERVE": 1,
+            "QUARANTINE": 2
+          },
+          "assertions": 91,
+          "positiveCategories": 10,
+          "actors": 500,
+          "latencyMs": [
+            150,
+            300
+          ],
+          "events": 910000,
+          "falseSuspensionRecommendations": 0,
+          "falseRejections": 0,
+          "alerts": 0,
+          "formulaUpperWithAuthoritativeBoost": 63666.00000000001,
+          "verifiedJournalEntries": 10
+        }
+      ]
+    },
+    {
+      "name": "PrivateServerLoadTest",
+      "group": "original",
+      "exit": 0,
+      "elapsed_s": 2.236382,
+      "log_sha256": "441a18211464ea413de09b5ef709444e83cfc773171a180bd596bd56ab543dc8",
+      "observed": [
+        {
+          "transport": "TCP loopback framing to WAL",
+          "clients": 100,
+          "measured": 8000,
+          "rows": 100,
+          "commits": 120,
+          "sqliteErrors": 0,
+          "deadlocks": 0,
+          "aoiReduction": 0.930909,
+          "dispatchP99ms": 6.51944,
+          "walRoundtripP99ms": 17.36183
+        }
+      ]
+    },
+    {
+      "name": "StagePreloadRegression",
+      "group": "original",
+      "exit": 0,
+      "elapsed_s": 1.092196,
+      "log_sha256": "2062dda01b5522d4d94e240c17e66df063594a9ed83149df706591bea2f1758f",
+      "observed": [
+        {
+          "sectors": 1876,
+          "spawnRows": 16003,
+          "waveGroups": 1373,
+          "clients": 100,
+          "lookups": 100000,
+          "coldIndexMs": 94.54,
+          "hotP99us": 1.275,
+          "pairedKeys": 256,
+          "sqlMedianUs": 83.078,
+          "indexMedianUs": 0.586,
+          "medianSpeedup": 141.771
+        }
+      ]
+    },
+    {
+      "name": "Phase10GeometryLegacyRegression",
+      "group": "room",
+      "exit": 0,
+      "elapsed_s": 0.365631,
+      "log_sha256": "334b970a50e88d872e8d5d88e98eab32bad4399fff7364954c4ef6fe64b62865",
+      "observed": []
+    },
+    {
+      "name": "Phase10GeometrySceneRegression",
+      "group": "room",
+      "exit": 0,
+      "elapsed_s": 0.166208,
+      "log_sha256": "4b1f98a0cf3790b3ee251a3f5667d0b05975fef9bcc071a16a5a50ee074c4482",
+      "observed": []
+    },
+    {
+      "name": "Phase10GeometryLayoutRegression",
+      "group": "room",
+      "exit": 0,
+      "elapsed_s": 2.847832,
+      "log_sha256": "54020a098d919e0ab99a1810f28b88eca253c343177993371c46e0713d98bf26",
+      "observed": [
+        {
+          "layoutCases": 48064,
+          "orderedSha256": "6c4ab524e2f22d49e042fcd1dd52e9887dd0bd60d3828d0c7db24bd6c2a03fbc",
+          "reentrantQueries": 480
+        }
+      ]
+    },
+    {
+      "name": "Phase10FluidLiveRegression",
+      "group": "room",
+      "exit": 0,
+      "elapsed_s": 0.165232,
+      "log_sha256": "a736b58c88a23e3ede396cd1b855fcccda4dd018291e2a4bfeab00c04a930197",
+      "observed": []
+    },
+    {
+      "name": "Phase10WorldEntryRegression",
+      "group": "room",
+      "exit": 0,
+      "elapsed_s": 1.531016,
+      "log_sha256": "e1eec3cac7809047c882b56c1bb5bfe05ef38ed9cdfc19f64a4155365322507c",
+      "observed": []
+    },
+    {
+      "name": "Phase10RoomWaterRegression",
+      "group": "room",
+      "exit": 0,
+      "elapsed_s": 1.179849,
+      "log_sha256": "d31d7465e586537cc9f0e29c14bf072b3da084d2e1da21dae857da63742ec809",
+      "observed": [
+        {
+          "maps": 23,
+          "inputZones": 18606,
+          "verifiedNormals": 2602,
+          "areaContacts": 23
+        }
+      ]
+    },
+    {
+      "name": "Phase10StageWaterRegression",
+      "group": "room",
+      "exit": 0,
+      "elapsed_s": 1.98557,
+      "log_sha256": "5345ed58f85dc8916ed0331c6902d42f971c29415ca3fd7cbb638e663d0dd163",
+      "observed": [
+        {
+          "maps": 23,
+          "stageMotionEntries": 23,
+          "freshRooms": 23
+        }
+      ]
+    },
+    {
+      "name": "inventory",
+      "group": "inventory",
+      "exit": 0,
+      "elapsed_s": 0.114512,
+      "log_sha256": "a02c079c84c2b928e36400c6d9000d1b6a36e2362e39943391d3bd6ffe409165",
+      "observed": []
+    },
+    {
+      "name": "lint-fixtures",
+      "group": "lint",
+      "exit": 0,
+      "elapsed_s": 1.839078,
+      "log_sha256": "a138f9d2ebe1e0333bb80d9aa4e6dce3e1ae2968511be12c670dfee6bc3fad9d",
+      "observed": []
+    },
+    {
+      "name": "lint",
+      "group": "lint",
+      "exit": 0,
+      "elapsed_s": 10.833093,
+      "log_sha256": "9e20d9c67ad35d60ecbfa179c19809aa0f366d56d6c3e92fd7c079be562ca9bf",
+      "observed": []
+    }
+  ],
+  "completed": true
+}

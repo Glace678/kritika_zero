@@ -10,9 +10,11 @@ import io.netty.util.AttributeKey;
 public final class WriteBatchScope implements AutoCloseable {
   private static final int FRAME_LIMIT = 32;
   private static final int BYTE_LIMIT = 64 * 1024;
-  private static final AttributeKey<State> KEY = AttributeKey.valueOf(WriteBatchScope.class, "state");
+  private static final AttributeKey<State> KEY =
+      AttributeKey.valueOf(WriteBatchScope.class, "state");
   private static final ChannelFutureListener WRITE_RESULT = WriteBatchScope::finishWrite;
-  private static final boolean ENABLED = Boolean.parseBoolean(System.getProperty("jfzr.phase4.writeBatch", "true"));
+  private static final boolean ENABLED =
+      Boolean.parseBoolean(System.getProperty("jfzr.phase4.writeBatch", "true"));
 
   private final Channel channel;
   private final State state;
@@ -76,7 +78,10 @@ public final class WriteBatchScope implements AutoCloseable {
   }
 
   private static void flush(Channel channel, State state) {
-    if (state.pendingFrames == 0) return;
+    if (state.pendingFrames == 0) {
+      return;
+    }
+
     state.pendingFrames = 0;
     state.pendingBytes = 0;
     state.totalFlushes++;
@@ -92,12 +97,17 @@ public final class WriteBatchScope implements AutoCloseable {
   @Override
   public void close() {
     checkOwner(this.channel);
-    if (this.closed) return;
+    if (this.closed) {
+      return;
+    }
+
     if (this.state.depth != this.depth) {
       throw new IllegalStateException("Outbound batch scopes must close in reverse order");
     }
     this.closed = true;
-    if (--this.state.depth == 0) flush(this.channel, this.state);
+    if (--this.state.depth == 0) {
+      flush(this.channel, this.state);
+    }
   }
 
   private static final class State {

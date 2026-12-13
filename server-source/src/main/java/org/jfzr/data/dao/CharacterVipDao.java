@@ -8,78 +8,79 @@ import org.jfzr.data.Database;
 public final class CharacterVipDao {
   private final Database db;
 
-  public CharacterVipDao(Database var1) {
-    this.db = var1;
+  public CharacterVipDao(Database inputDb) {
+    this.db = inputDb;
   }
 
-  public CharacterVipDao.Vip find(long var1) {
+  public CharacterVipDao.Vip find(long findId) {
     try {
-      CharacterVipDao.Vip var6;
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement(
-          "SELECT character_id, vip_point, update_time, expire_time, source, vip_step, vip_step_level, vip_max_gain_point, vip_start_time FROM character_vip WHERE character_id = ?"
-        );
-      ) {
-        var4.setLong(1, var1);
+      CharacterVipDao.Vip vip;
+      try (Connection connection = this.db.open();
+          PreparedStatement findCharacterVip =
+              connection.prepareStatement(
+                  "SELECT character_id, vip_point, update_time, expire_time, source, vip_step, vip_step_level, vip_max_gain_point, vip_start_time FROM character_vip WHERE character_id = ?"); ) {
+        findCharacterVip.setLong(1, findId);
 
-        try (ResultSet var5 = var4.executeQuery()) {
-          if (!var5.next()) {
+        try (ResultSet rows = findCharacterVip.executeQuery()) {
+          if (!rows.next()) {
             return null;
           }
 
-          var6 = new CharacterVipDao.Vip(
-            var5.getLong(1),
-            var5.getInt(2),
-            var5.getString(3),
-            var5.getString(4),
-            var5.getString(5),
-            var5.getInt(6),
-            var5.getInt(7),
-            var5.getInt(8),
-            var5.getString(9)
-          );
+          vip =
+              new CharacterVipDao.Vip(
+                  rows.getLong(1),
+                  rows.getInt(2),
+                  rows.getString(3),
+                  rows.getString(4),
+                  rows.getString(5),
+                  rows.getInt(6),
+                  rows.getInt(7),
+                  rows.getInt(8),
+                  rows.getString(9));
         }
       }
 
-      return var6;
-    } catch (Exception var14) {
-      throw new IllegalStateException("\u8bfb VIP \u5931\u8d25: " + var1, var14);
+      return vip;
+    } catch (Exception failure) {
+      throw new IllegalStateException("\u8bfb VIP \u5931\u8d25: " + findId, failure);
     }
   }
 
-  public void upsert(long var1, int var3, int var4, int var5, int var6, String var7, String var8) {
+  public void upsert(
+      long upsertId,
+      int upsertIndex,
+      int inputUpsertIndex,
+      int localUpsertIndex,
+      int upsertIndex2,
+      String upsertKey,
+      String inputUpsertKey) {
     try {
-      try (
-        Connection var9 = this.db.open();
-        PreparedStatement var10 = var9.prepareStatement(
-          "INSERT INTO character_vip(character_id, vip_point, vip_step, vip_step_level, vip_max_gain_point, expire_time, source) VALUES(?,?,?,?,?,?,?) ON CONFLICT(character_id) DO UPDATE SET vip_point=excluded.vip_point, vip_step=excluded.vip_step, vip_step_level=excluded.vip_step_level, vip_max_gain_point=excluded.vip_max_gain_point, expire_time=excluded.expire_time, source=excluded.source"
-        );
-      ) {
-        var10.setLong(1, var1);
-        var10.setInt(2, var3);
-        var10.setInt(3, var4);
-        var10.setInt(4, var5);
-        var10.setInt(5, var6);
-        var10.setString(6, var7);
-        var10.setString(7, var8 == null ? "" : var8);
-        var10.executeUpdate();
+      try (Connection connection = this.db.open();
+          PreparedStatement insertCharacterVip =
+              connection.prepareStatement(
+                  "INSERT INTO character_vip(character_id, vip_point, vip_step, vip_step_level, vip_max_gain_point, expire_time, source) VALUES(?,?,?,?,?,?,?) ON CONFLICT(character_id) DO UPDATE SET vip_point=excluded.vip_point, vip_step=excluded.vip_step, vip_step_level=excluded.vip_step_level, vip_max_gain_point=excluded.vip_max_gain_point, expire_time=excluded.expire_time, source=excluded.source"); ) {
+        insertCharacterVip.setLong(1, upsertId);
+        insertCharacterVip.setInt(2, upsertIndex);
+        insertCharacterVip.setInt(3, inputUpsertIndex);
+        insertCharacterVip.setInt(4, localUpsertIndex);
+        insertCharacterVip.setInt(5, upsertIndex2);
+        insertCharacterVip.setString(6, upsertKey);
+        insertCharacterVip.setString(7, inputUpsertKey == null ? "" : inputUpsertKey);
+        insertCharacterVip.executeUpdate();
       }
-    } catch (Exception var17) {
-      throw new IllegalStateException("\u5199 VIP \u5931\u8d25: " + var1, var17);
+    } catch (Exception failure) {
+      throw new IllegalStateException("\u5199 VIP \u5931\u8d25: " + upsertId, failure);
     }
   }
 
   public static record Vip(
-    long characterId,
-    int vipPoint,
-    String updateTime,
-    String expireTime,
-    String source,
-    int vipStep,
-    int vipStepLevel,
-    int vipMaxGainPoint,
-    String vipStartTime
-  ) {
-  }
+      long characterId,
+      int vipPoint,
+      String updateTime,
+      String expireTime,
+      String source,
+      int vipStep,
+      int vipStepLevel,
+      int vipMaxGainPoint,
+      String vipStartTime) {}
 }

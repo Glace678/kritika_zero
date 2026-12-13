@@ -7,169 +7,199 @@ import java.util.Set;
 public final class StageLifecycleNativeCodec {
   public static final Set<Integer> OPCODES = Set.of(36249, 40805, 47658, 62935, 3872, 27309);
 
-  private StageLifecycleNativeCodec() {
-  }
+  private StageLifecycleNativeCodec() {}
 
-  public static NativeWireCodec.Decoded decode(int var0, byte[] var1) {
-    if (!OPCODES.contains(var0)) {
+  public static NativeWireCodec.Decoded decode(int decodeIndex, byte[] payload) {
+    if (!OPCODES.contains(decodeIndex)) {
       throw new IllegalArgumentException("Unsupported stage lifecycle opcode");
     } else {
-      NativeWireCodec.Wire var2 = new NativeWireCodec.Wire(var1, null);
-      schema(var0, var2);
-      var2.finish();
-      return new NativeWireCodec.Decoded(var0, var2.values, var2.fields);
+      NativeWireCodec.Wire wire = new NativeWireCodec.Wire(payload, null);
+      schema(decodeIndex, wire);
+      wire.finish();
+      return new NativeWireCodec.Decoded(decodeIndex, wire.values, wire.fields);
     }
   }
 
-  public static byte[] encode(int var0, Map<String, Object> var1) {
-    if (!OPCODES.contains(var0)) {
+  public static byte[] encode(int encodeIndex, Map<String, Object> lookup) {
+    if (!OPCODES.contains(encodeIndex)) {
       throw new IllegalArgumentException("Unsupported stage lifecycle opcode");
     } else {
-      NativeWireCodec.Wire var2 = new NativeWireCodec.Wire(null, var1);
-      schema(var0, var2);
-      var2.finish();
-      return var2.out.toByteArray();
+      NativeWireCodec.Wire wire = new NativeWireCodec.Wire(null, lookup);
+      schema(encodeIndex, wire);
+      wire.finish();
+      return wire.out.toByteArray();
     }
   }
 
-  private static int hash(String var0) {
-    return NativeWireCodec.hash(var0);
+  private static int hash(String hashKey) {
+    return NativeWireCodec.hash(hashKey);
   }
 
-  private static void schema(int var0, NativeWireCodec.Wire var1) {
-    switch (var0) {
+  private static void schema(int schemaIndex, NativeWireCodec.Wire wire) {
+    switch (schemaIndex) {
       case 3872:
-        var1.objects("Positions", "FromServer::StageSystem::VillagePositionSync::PositionData", var0x -> {
-          var0x.u32("Serial");
-          var0x.node("Direction", var0xx -> {
-            var0xx.f32("X");
-            var0xx.f32("Z");
-          });
-          var0x.node("Position", var0xx -> {
-            var0xx.f32("X");
-            var0xx.f32("Y");
-            var0xx.f32("Z");
-          });
-        });
+        visitVillagePositions(wire);
         break;
       case 27309:
-        var1.u32("ActorSerial");
-        var1.list("StatusBundle", 52878, var0x -> {
-          var0x.u32("Key");
-          var0x.string("Value");
-        });
-        var1.bool8("IsRevive");
+        wire.u32("ActorSerial");
+        wire.list(
+            "StatusBundle",
+            52878,
+            wire3 -> {
+              wire3.u32("Key");
+              wire3.string("Value");
+            });
+        wire.bool8("IsRevive");
         break;
       case 36249:
-        var1.u32("StageHash");
-        var1.string("SectorId");
-        var1.u32("Difficulty");
-        var1.u32("TimeStamp");
-        var1.bool8("IsRestart");
-        var1.u16("SelectedRouteIndex");
-        var1.u32("IntrusionType");
-        var1.bool8("UsingIntrusionItem");
-        var1.u32("SpecialType");
-        var1.u32("ChangeStageLevel");
-        var1.i32("AffixLevel");
-        var1.u32("WeekDay");
-        NativeItemCodec.stringFloatMap(var1, "AddStatusByQuest");
-        var1.strings("RandomSectorIds");
-        var1.list("RandomSelectedRoles", 14652, var0x -> var0x.i32("Value"));
-        var1.i32("ParallelMazeStep");
+        visitStageLoadParameters(wire);
         break;
       case 40805:
-        var1.object("LoadEndInfos", "LoadEndInfos", hash("FromServer::StageSystem::StageClear::PersonalReport"), var0x -> {
-          var0x.bool8("UsedFatigutTicket");
-          var0x.bool8("UsedStagePlayCountTicket");
-          var0x.i32("StagePlayCount");
-          var0x.string("UsedStagePlayCountTicketId");
-        });
+        wire.object(
+            "LoadEndInfos",
+            "LoadEndInfos",
+            hash("FromServer::StageSystem::StageClear::PersonalReport"),
+            wire5 -> {
+              wire5.bool8("UsedFatigutTicket");
+              wire5.bool8("UsedStagePlayCountTicket");
+              wire5.i32("StagePlayCount");
+              wire5.string("UsedStagePlayCountTicketId");
+            });
         break;
       case 47658:
-        clear(var1);
+        clear(wire);
         break;
       case 62935:
-        var1.list(
-          "RewardItems",
-          14652,
-          var0x -> var0x.object(
-              "Value",
-              "item_" + var0x.index,
-              45978,
-              var0xx -> {
-                var0xx.string("Key");
-                var0xx.list(
-                  "Value",
-                  "value",
-                  14652,
-                  var0xxx -> var0xxx.object("Value", "item_" + var0xxx.index, hash("Apple::StageRewardItem"), StageLifecycleNativeCodec::stageRewardItem)
-                );
-              }
-            )
-        );
-        var1.string("MvpPlayerId");
-        var1.u32("SelectedIndex");
+        visitStageRewardSelection(wire);
         break;
       default:
         throw new IllegalArgumentException("Unsupported stage lifecycle opcode");
     }
   }
 
-  private static void stageRewardItem(NativeWireCodec.Wire var0) {
-    var0.u32("RewardType");
-    var0.constant("Item.$fieldTag", 2, (long)hash("Item"));
-    var0.node("Item", NativeItemCodec::schema);
+  private static void visitVillagePositions(NativeWireCodec.Wire wire) {
+    wire.objects(
+        "Positions",
+        "FromServer::StageSystem::VillagePositionSync::PositionData",
+        inputWire -> {
+          inputWire.u32("Serial");
+          inputWire.node(
+              "Direction",
+              localWire -> {
+                localWire.f32("X");
+                localWire.f32("Z");
+              });
+          inputWire.node(
+              "Position",
+              wire2 -> {
+                wire2.f32("X");
+                wire2.f32("Y");
+                wire2.f32("Z");
+              });
+        });
   }
 
-  private static void clear(NativeWireCodec.Wire var0) {
-    var0.f32("PlayTime");
-    var0.f32("PlayTimeByServer");
-    var0.i32("Score");
-    var0.i32("AssistScore");
-    var0.f32("AverageScore");
-    var0.f32("BonusAverageScore");
-    var0.i32("KillCount");
-    var0.i32("GotHitCount");
-    var0.i32("DeadCount");
-    var0.bool8("IsPerfect");
-    var0.string("Grade");
-    var0.string("Medal");
-    var0.string("MvpId");
-    var0.object(
-      "ExpReport",
-      "ExpReport",
-      hash("Apple::Serializable::ExpReportData"),
-      var0x -> {
-        for (String var2 : List.of(
-          "TotalExp",
-          "BaseExp",
-          "PartyExp",
-          "RankExp",
-          "ChannelExp",
-          "PcCafeExp",
-          "PartyExpForStageClear",
-          "StageDiffExp",
-          "StageMinDiffExp",
-          "SecondaryExp",
-          "EventExp",
-          "MembershipExp",
-          "AllSectorClearExp",
-          "SectorClearRewardExp",
-          "TgpPrivilegeExp",
-          "AbilityExp",
-          "AddByItemExp"
-        )) {
-          var0x.i32(var2);
-        }
-      }
-    );
-    var0.list("SectorRewardItems", 14652, var0x -> {
-      var0x.constant("Value.$fieldTag", 2, (long)hash("item_" + var0x.index));
-      var0x.node("Value", NativeItemCodec::schema);
-    });
-    var0.string("QuestMoviePath");
-    var0.i32("AbilityPoint");
-    var0.bool8("IsParallelMazeTimeOver");
+  private static void visitStageLoadParameters(NativeWireCodec.Wire wire) {
+    wire.u32("StageHash");
+    wire.string("SectorId");
+    wire.u32("Difficulty");
+    wire.u32("TimeStamp");
+    wire.bool8("IsRestart");
+    wire.u16("SelectedRouteIndex");
+    wire.u32("IntrusionType");
+    wire.bool8("UsingIntrusionItem");
+    wire.u32("SpecialType");
+    wire.u32("ChangeStageLevel");
+    wire.i32("AffixLevel");
+    wire.u32("WeekDay");
+    NativeItemCodec.stringFloatMap(wire, "AddStatusByQuest");
+    wire.strings("RandomSectorIds");
+    wire.list("RandomSelectedRoles", 14652, wire4 -> wire4.i32("Value"));
+    wire.i32("ParallelMazeStep");
+  }
+
+  private static void visitStageRewardSelection(NativeWireCodec.Wire wire) {
+    wire.list(
+        "RewardItems",
+        14652,
+        wire6 ->
+            wire6.object(
+                "Value",
+                "item_" + wire6.index,
+                45978,
+                wire7 -> {
+                  wire7.string("Key");
+                  wire7.list(
+                      "Value",
+                      "value",
+                      14652,
+                      wire8 ->
+                          wire8.object(
+                              "Value",
+                              "item_" + wire8.index,
+                              hash("Apple::StageRewardItem"),
+                              StageLifecycleNativeCodec::stageRewardItem));
+                }));
+    wire.string("MvpPlayerId");
+    wire.u32("SelectedIndex");
+  }
+
+  private static void stageRewardItem(NativeWireCodec.Wire wire) {
+    wire.u32("RewardType");
+    wire.constant("Item.$fieldTag", 2, (long) hash("Item"));
+    wire.node("Item", NativeItemCodec::schema);
+  }
+
+  private static void clear(NativeWireCodec.Wire wire) {
+    wire.f32("PlayTime");
+    wire.f32("PlayTimeByServer");
+    wire.i32("Score");
+    wire.i32("AssistScore");
+    wire.f32("AverageScore");
+    wire.f32("BonusAverageScore");
+    wire.i32("KillCount");
+    wire.i32("GotHitCount");
+    wire.i32("DeadCount");
+    wire.bool8("IsPerfect");
+    wire.string("Grade");
+    wire.string("Medal");
+    wire.string("MvpId");
+    wire.object(
+        "ExpReport",
+        "ExpReport",
+        hash("Apple::Serializable::ExpReportData"),
+        inputWire -> {
+          for (String text :
+              List.of(
+                  "TotalExp",
+                  "BaseExp",
+                  "PartyExp",
+                  "RankExp",
+                  "ChannelExp",
+                  "PcCafeExp",
+                  "PartyExpForStageClear",
+                  "StageDiffExp",
+                  "StageMinDiffExp",
+                  "SecondaryExp",
+                  "EventExp",
+                  "MembershipExp",
+                  "AllSectorClearExp",
+                  "SectorClearRewardExp",
+                  "TgpPrivilegeExp",
+                  "AbilityExp",
+                  "AddByItemExp")) {
+            inputWire.i32(text);
+          }
+        });
+    wire.list(
+        "SectorRewardItems",
+        14652,
+        localWire -> {
+          localWire.constant("Value.$fieldTag", 2, (long) hash("item_" + localWire.index));
+          localWire.node("Value", NativeItemCodec::schema);
+        });
+    wire.string("QuestMoviePath");
+    wire.i32("AbilityPoint");
+    wire.bool8("IsParallelMazeTimeOver");
   }
 }

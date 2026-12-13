@@ -13,88 +13,131 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class StageCombatPowerMigration {
-  private StageCombatPowerMigration() {
+  private StageCombatPowerMigration() {}
+
+  public static void apply(Database database, String applyKey) {
+    Path path =
+        (applyKey != null && !applyKey.isBlank()
+                ? Path.of(applyKey)
+                : database.file().getParent().resolve("../../Resource"))
+            .toAbsolutePath()
+            .normalize();
+
+    try (Connection connection = database.open();
+        Statement statement = connection.createStatement(); ) {
+      connection.setAutoCommit(false);
+
+      try {
+        statement.execute(
+            "CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY,value REAL"
+                + " NOT NULL,source TEXT NOT NULL)");
+        statement.execute(
+            "CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER"
+                + " PRIMARY KEY,required_rating REAL NOT NULL,source TEXT NOT NULL)");
+        statement.execute(
+            "CREATE TABLE IF NOT EXISTS stage_combat_power_import_state(source TEXT PRIMARY KEY)");
+
+        try (ResultSet rows =
+            statement.executeQuery(
+                "SELECT 1 FROM stage_combat_power_import_state WHERE source='native0057F970-v1'")) {
+          if (rows.next()) {
+            connection.commit();
+            return;
+          }
+        }
+
+        importCombatPowerCurve(connection, path);
+
+        statement.execute(
+            "INSERT INTO stage_combat_power_import_state VALUES('native0057F970-v1')");
+        connection.commit();
+      } catch (Exception failure) {
+        connection.rollback();
+        throw failure;
+      }
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Import native combat power curve failed", currentFailure);
+    }
   }
 
-  public static void apply(Database var0, String var1) {
-    Path var2 = (var1 != null && !var1.isBlank() ? Path.of(var1) : var0.file().getParent().resolve("../../Resource")).toAbsolutePath().normalize();
-
-    try {
-      try (
-        Connection var3 = var0.open();
-        Statement var4 = var3.createStatement();
-      ) {
-        var3.setAutoCommit(false);
-
-        try {
-          var4.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY,value REAL NOT NULL,source TEXT NOT NULL)");
-          var4.execute(
-            "CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY,required_rating REAL NOT NULL,source TEXT NOT NULL)"
-          );
-          var4.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_import_state(source TEXT PRIMARY KEY)");
-
-          try (ResultSet var5 = var4.executeQuery("SELECT 1 FROM stage_combat_power_import_state WHERE source='native0057F970-v1'")) {
-            if (var5.next()) {
-              var3.commit();
-              return;
-            }
-          }
-
-          try (PreparedStatement var25 = var3.prepareStatement("INSERT OR IGNORE INTO stage_combat_power_setting VALUES(?,?,?)")) {
-            for (Entry<String, Number> var7 : Map.<String, Number>of("percent", 100.0, "primary_step", 20.0, "primary_linear", 5.0E-4F, "primary_step_bonus", 0.03F, "attack_factor", 1.0)
+  private static void importCombatPowerCurve(Connection connection, Path path) throws Exception {
+    try (PreparedStatement insertStageCombatPowerSetting =
+        connection.prepareStatement(
+            "INSERT OR IGNORE INTO stage_combat_power_setting VALUES(?,?,?)")) {
+      for (Entry<String, Number> entry :
+          Map.<String, Number>of(
+                  "percent",
+                  100.0,
+                  "primary_step",
+                  20.0,
+                  "primary_linear",
+                  5.0E-4F,
+                  "primary_step_bonus",
+                  0.03F,
+                  "attack_factor",
+                  1.0)
               .entrySet()) {
-              var25.setString(1, var7.getKey());
-              var25.setDouble(2, var7.getValue().doubleValue());
-              var25.setString(3, "native0057F970/0056BF30 and Actor defaults");
-              var25.addBatch();
-            }
-
-            byte[] var26 = Files.readAllBytes(var2.resolve("Common/Script/Formula/RequiredValueTable.lua"));
-            String var27 = new String(var26, var26.length > 1 && var26[0] == -1 && var26[1] == -2 ? StandardCharsets.UTF_16LE : StandardCharsets.UTF_8);
-            Matcher var8 = Pattern.compile("(?m)^\\s*CriticalRating_(BaseProbability|DeltaPerValueDiff|Min|Max)\\s*=\\s*([-+0-9.eE]+)\\s*;").matcher(var27);
-
-            int var9;
-            for (var9 = 0; var8.find(); var9++) {
-              var25.setString(1, "critical_" + var8.group(1));
-              var25.setDouble(2, Double.parseDouble(var8.group(2)));
-              var25.setString(3, "RequiredValueTable.lua");
-              var25.addBatch();
-            }
-
-            if (var9 != 4) {
-              throw new IllegalStateException("Missing critical curve scalar literals");
-            }
-
-            var25.executeBatch();
-
-            try (PreparedStatement var10 = var3.prepareStatement("INSERT OR IGNORE INTO stage_combat_power_critical_requirement VALUES(?,?,?)")) {
-              Matcher var11 = Pattern.compile("RequiredCriticalRatingList\\[(\\d+)\\]\\s*=\\s*([0-9.eE+-]+)\\s*;").matcher(var27);
-
-              int var12;
-              for (var12 = 0; var11.find(); var12++) {
-                var10.setInt(1, Integer.parseInt(var11.group(1)));
-                var10.setDouble(2, Double.parseDouble(var11.group(2)));
-                var10.setString(3, "RequiredValueTable.lua");
-                var10.addBatch();
-              }
-
-              if (var12 == 0) {
-                throw new IllegalStateException("Missing critical curve");
-              }
-
-              var10.executeBatch();
-            }
-          }
-
-          var4.execute("INSERT INTO stage_combat_power_import_state VALUES('native0057F970-v1')");
-          var3.commit();
-        } catch (Exception var21) {
-          var3.rollback();
-          throw var21;
-        }
+        insertStageCombatPowerSetting.setString(1, entry.getKey());
+        insertStageCombatPowerSetting.setDouble(2, entry.getValue().doubleValue());
+        insertStageCombatPowerSetting.setString(3, "native0057F970/0056BF30 and Actor defaults");
+        insertStageCombatPowerSetting.addBatch();
       }
-    } catch (Exception var24) {
-      throw new IllegalStateException("Import native combat power curve failed", var24);
+
+      byte[] allBytes =
+          Files.readAllBytes(path.resolve("Common/Script/Formula/RequiredValueTable.lua"));
+      String text =
+          new String(
+              allBytes,
+              allBytes.length > 1 && allBytes[0] == -1 && allBytes[1] == -2
+                  ? StandardCharsets.UTF_16LE
+                  : StandardCharsets.UTF_8);
+      Matcher matcher =
+          Pattern.compile(
+                  "(?m)^\\s*CriticalRating_(BaseProbability|DeltaPerValueDiff|Min|Max)\\s*=\\s*([-+0-9.eE]+)\\s*;")
+              .matcher(text);
+
+      int index;
+      for (index = 0; matcher.find(); index++) {
+        insertStageCombatPowerSetting.setString(1, "critical_" + matcher.group(1));
+        insertStageCombatPowerSetting.setDouble(2, Double.parseDouble(matcher.group(2)));
+        insertStageCombatPowerSetting.setString(3, "RequiredValueTable.lua");
+        insertStageCombatPowerSetting.addBatch();
+      }
+
+      if (index != 4) {
+        throw new IllegalStateException("Missing critical curve scalar literals");
+      }
+
+      insertStageCombatPowerSetting.executeBatch();
+
+      importCriticalRequirements(connection, text);
+    }
+  }
+
+  private static void importCriticalRequirements(Connection connection, String text)
+      throws Exception {
+    try (PreparedStatement insertStageCombatPowerCriticalRequirement =
+        connection.prepareStatement(
+            "INSERT OR IGNORE INTO stage_combat_power_critical_requirement VALUES(?,?,?)")) {
+      Matcher currentMatcher =
+          Pattern.compile("RequiredCriticalRatingList\\[(\\d+)\\]\\s*=\\s*([0-9.eE+-]+)\\s*;")
+              .matcher(text);
+
+      int currentIndex;
+      for (currentIndex = 0; currentMatcher.find(); currentIndex++) {
+        insertStageCombatPowerCriticalRequirement.setInt(
+            1, Integer.parseInt(currentMatcher.group(1)));
+        insertStageCombatPowerCriticalRequirement.setDouble(
+            2, Double.parseDouble(currentMatcher.group(2)));
+        insertStageCombatPowerCriticalRequirement.setString(3, "RequiredValueTable.lua");
+        insertStageCombatPowerCriticalRequirement.addBatch();
+      }
+
+      if (currentIndex == 0) {
+        throw new IllegalStateException("Missing critical curve");
+      }
+
+      insertStageCombatPowerCriticalRequirement.executeBatch();
     }
   }
 }

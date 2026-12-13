@@ -21,692 +21,899 @@ import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 
 public final class EventConfigurationCodec {
-  private static final Map<EventConfigurationCodec.ValueType, EventConfigurationCodec.Shape> SHAPES = new IdentityHashMap<>();
-  private static final EventConfigurationCodec.ValueType INT = primitive("int", (var0, var1) -> var0.u32(integer(var1)));
-  private static final EventConfigurationCodec.ValueType BOOL = primitive("bool", (var0, var1) -> {
-    if (var1 instanceof Boolean var2) {
-      var0.u8(var2 ? 1 : 0);
-    } else {
-      throw invalid("Boolean");
-    }
-  });
-  private static final EventConfigurationCodec.ValueType FLOAT = primitive("float", (var0, var1) -> {
-    if (var1 instanceof Number var2 && Float.isFinite(var2.floatValue())) {
-      var0.f32(var2.floatValue());
-      return;
-    }
+  private static final Map<EventConfigurationCodec.ValueType, EventConfigurationCodec.Shape>
+      SHAPES = new IdentityHashMap<>();
+  private static final EventConfigurationCodec.ValueType INT =
+      primitive("int", (packetWriter, inputValue) -> packetWriter.u32(integer(inputValue)));
+  private static final EventConfigurationCodec.ValueType BOOL =
+      primitive(
+          "bool",
+          (inputPacketWriter, localValue) -> {
+            if (localValue instanceof Boolean booleanValue) {
+              inputPacketWriter.u8(booleanValue ? 1 : 0);
+            } else {
+              throw invalid("Boolean");
+            }
+          });
+  private static final EventConfigurationCodec.ValueType FLOAT =
+      primitive(
+          "float",
+          (localPacketWriter, value2) -> {
+            if (value2 instanceof Number number && Float.isFinite(number.floatValue())) {
+              localPacketWriter.f32(number.floatValue());
+              return;
+            }
 
-    throw invalid("finite float");
-  });
-  private static final EventConfigurationCodec.ValueType DOUBLE = primitive("double", (var0, var1) -> {
-    if (var1 instanceof Number var2 && Double.isFinite(var2.doubleValue())) {
-      var0.f64(var2.doubleValue());
-      return;
-    }
+            throw invalid("finite float");
+          });
+  private static final EventConfigurationCodec.ValueType DOUBLE =
+      primitive(
+          "double",
+          (packetWriter2, value3) -> {
+            if (value3 instanceof Number currentNumber
+                && Double.isFinite(currentNumber.doubleValue())) {
+              packetWriter2.f64(currentNumber.doubleValue());
+              return;
+            }
 
-    throw invalid("finite double");
-  });
-  private static final EventConfigurationCodec.ValueType STRING = primitive("string", (var0, var1) -> {
-    if (var1 instanceof String var2 && var2.indexOf(0) < 0) {
-      var0.u32((long)(var2.length() + 1)).bytes(var2.getBytes(StandardCharsets.UTF_16LE)).u16(0);
-      return;
-    }
+            throw invalid("finite double");
+          });
+  private static final EventConfigurationCodec.ValueType STRING =
+      primitive(
+          "string",
+          (packetWriter3, value4) -> {
+            if (value4 instanceof String text && text.indexOf(0) < 0) {
+              packetWriter3
+                  .u32((long) (text.length() + 1))
+                  .bytes(text.getBytes(StandardCharsets.UTF_16LE))
+                  .u16(0);
+              return;
+            }
 
-    throw invalid("String");
-  });
+            throw invalid("String");
+          });
   private static final EventConfigurationCodec.ValueType INT2 = vector(INT, 2);
   private static final EventConfigurationCodec.ValueType STRINGS = array(STRING);
   private static final EventConfigurationCodec.ValueType STRING_SET = sortedStrings();
-  private static final EventConfigurationCodec.ValueType DATE_TIME = object(f("Year", INT), f("Month", INT), f("Date", INT), f("Hour", INT), f("Minute", INT));
-  private static final EventConfigurationCodec.ValueType TIME = conditional(
-    "IsValid", List.of(f("StartTime", object(f("Hour", INT), f("Minute", INT))), f("EndTime", object(f("Hour", INT), f("Minute", INT)))), List.of()
-  );
-  private static final EventConfigurationCodec.ValueType KEEP_CONNECTION = conditional(
-    "IsValid", List.of(f("IsShowTimeGauge", BOOL)), List.of(f("MaxDailyStackSeconds", INT))
-  );
-  private static final EventConfigurationCodec.ValueType PARTY = object(f("PartyMemberCount", INT2), f("ClassInPartyMember", STRING_SET));
-  private static final EventConfigurationCodec.ValueType ACTIVATE = object(
-    f("Day", STRINGS),
-    f("Time", TIME),
-    f("Class", STRINGS),
-    f("KeepConnection", KEEP_CONNECTION),
-    f("PcType", STRING),
-    f("PcCafeCrms", STRINGS),
-    f("PortalType", STRING),
-    f("IsReturnee", BOOL),
-    f("IsNewMember", BOOL),
-    f("IsPvpEvent", BOOL),
-    f("IsFatigueEvent", BOOL),
-    f("IsNomineeOnly", BOOL),
-    f("RepeatTerm", STRING),
-    f("IsFirstCashCharge", BOOL),
-    f("IsMembership", BOOL),
-    f("Party", PARTY),
-    f("WorldIdList", STRINGS),
-    f("Account", BOOL)
-  );
-  private static final EventConfigurationCodec.ValueType REWARD_ITEM = object(
-    f("Id", STRING), f("Count", INT), f("PossibilityWeight", FLOAT), f("IsGoodItem", BOOL), f("RewardDesc", STRING)
-  );
-  private static final EventConfigurationCodec.ValueType REWARD_BUFF = object(f("Id", STRING), f("Level", INT));
-  private static final EventConfigurationCodec.ValueType REWARD_BY_LEVEL = object(
-    f("LevelRange", INT2), f("OidProduct", INT), f("RewardItems", array(REWARD_ITEM))
-  );
-  private static final EventConfigurationCodec.ValueType REWARD_CONDITION = object(
-    f("AttendCount", INT),
-    f("ContinuousAttendCount", INT),
-    f("InviteeLevel", INT),
-    f("InviteeCount", INT),
-    f("IsNewUser", BOOL),
-    f("KeepConnectionHour", INT),
-    f("KeepConnectionMinute", INT),
-    f("PvpTotalMatchCount", INT),
-    f("PvpBattlePoint", INT),
-    f("SpentFatigue", INT2),
-    f("Level", INT),
-    f("TierAttackPower", INT)
-  );
-  private static final EventConfigurationCodec.ValueType REWARD = object(
-    f("OidProduct", INT),
-    f("RewardLevel", INT),
-    f("RewardDesc", STRING),
-    f("HideReward", BOOL),
-    f("RewardCondition", REWARD_CONDITION),
-    f("RewardItems", array(REWARD_ITEM)),
-    f("RewardBuffs", array(REWARD_BUFF)),
-    f("RewardItemsByLevel", array(REWARD_BY_LEVEL)),
-    f("RewardKPoint", object(f("KPoint", INT), f("ExpiredDateTime", STRING))),
-    f("RewardTitle", STRING),
-    f("RewardFatigue", INT)
-  );
-  private static final EventConfigurationCodec.ValueType MONSTER_CONDITION = object(
-    f("LevelRange", INT2),
-    f("Grades", STRINGS),
-    f("MonsterIds", STRINGS),
-    f("Races", STRINGS),
-    f("Regions", STRINGS),
-    f("StageListType", STRING),
-    f("Stages", STRINGS)
-  );
-  private static final EventConfigurationCodec.ValueType ITEM_DROP = object(
-    f("Type", STRING), f("StageList", STRINGS), f("DropNothingProbablity", DOUBLE), f("ItemList", array(object(f("first", DOUBLE), f("second", STRING))))
-  );
-  private static final EventConfigurationCodec.ValueType DROP_TABLE = object(f("ItemId", STRING), f("Probability", FLOAT), f("Count", INT));
-  private static final EventConfigurationCodec.ValueType INTRUSION = object(
-    f("EventIntrusionId", STRINGS),
-    f("EventIntrusionGroupProbability", DOUBLE),
-    f("EventIntrusionGroupList", array(object(f("NpcId", STRING), f("RateValue", FLOAT))))
-  );
-  private static final EventConfigurationCodec.ValueType EFFECT = object(
-    f("Type", STRING),
-    f("SenderName", STRING),
-    f("Context", STRING),
-    f("ExpirePeriod", INT),
-    f("MailType", STRING),
-    f("Rewards", array(REWARD)),
-    f("MonsterCondition", MONSTER_CONDITION),
-    f("ItemDropInfos", array(ITEM_DROP)),
-    f("DropProbability", FLOAT),
-    f("DropTable", array(DROP_TABLE)),
-    f("MonsterExp", FLOAT),
-    f("StageClearExp", FLOAT),
-    f("WeekdayFatigueBonus", INT),
-    f("WeekendFatigueBonus", INT),
-    f("InfiniteFatigue", INT),
-    f("ResurrectionStoneBonus", INT),
-    f("StageClearRewardBonusCount", INT),
-    f("ItemDropRateBonus", FLOAT),
-    f("List", map(STRING, FLOAT)),
-    f("TargetActionId", STRING),
-    f("NewActionId", STRING),
-    f("QuestIdsToEnable", STRINGS),
-    f("QuestIdsToDisable", STRINGS),
-    f("EnhanceTable", map(INT, FLOAT)),
-    f("EnhancePrice", FLOAT),
-    f("StageClearList", map(STRING, STRING)),
-    f("EventIntrusionInfos", array(INTRUSION)),
-    f("DiceSize", INT),
-    f("FishingDropRuleName", STRING),
-    f("DefaultFishingFeverPoint", INT),
-    f("RewardLevelByPlayerLevel", map(INT, INT2)),
-    f("SubUrlBase", STRING),
-    f("WebEventParms", STRINGS)
-  );
+  private static final EventConfigurationCodec.ValueType DATE_TIME =
+      object(f("Year", INT), f("Month", INT), f("Date", INT), f("Hour", INT), f("Minute", INT));
+  private static final EventConfigurationCodec.ValueType TIME =
+      conditional(
+          "IsValid",
+          List.of(
+              f("StartTime", object(f("Hour", INT), f("Minute", INT))),
+              f("EndTime", object(f("Hour", INT), f("Minute", INT)))),
+          List.of());
+  private static final EventConfigurationCodec.ValueType KEEP_CONNECTION =
+      conditional(
+          "IsValid", List.of(f("IsShowTimeGauge", BOOL)), List.of(f("MaxDailyStackSeconds", INT)));
+  private static final EventConfigurationCodec.ValueType PARTY =
+      object(f("PartyMemberCount", INT2), f("ClassInPartyMember", STRING_SET));
+  private static final EventConfigurationCodec.ValueType ACTIVATE =
+      object(
+          f("Day", STRINGS),
+          f("Time", TIME),
+          f("Class", STRINGS),
+          f("KeepConnection", KEEP_CONNECTION),
+          f("PcType", STRING),
+          f("PcCafeCrms", STRINGS),
+          f("PortalType", STRING),
+          f("IsReturnee", BOOL),
+          f("IsNewMember", BOOL),
+          f("IsPvpEvent", BOOL),
+          f("IsFatigueEvent", BOOL),
+          f("IsNomineeOnly", BOOL),
+          f("RepeatTerm", STRING),
+          f("IsFirstCashCharge", BOOL),
+          f("IsMembership", BOOL),
+          f("Party", PARTY),
+          f("WorldIdList", STRINGS),
+          f("Account", BOOL));
+  private static final EventConfigurationCodec.ValueType REWARD_ITEM =
+      object(
+          f("Id", STRING),
+          f("Count", INT),
+          f("PossibilityWeight", FLOAT),
+          f("IsGoodItem", BOOL),
+          f("RewardDesc", STRING));
+  private static final EventConfigurationCodec.ValueType REWARD_BUFF =
+      object(f("Id", STRING), f("Level", INT));
+  private static final EventConfigurationCodec.ValueType REWARD_BY_LEVEL =
+      object(f("LevelRange", INT2), f("OidProduct", INT), f("RewardItems", array(REWARD_ITEM)));
+  private static final EventConfigurationCodec.ValueType REWARD_CONDITION =
+      object(
+          f("AttendCount", INT),
+          f("ContinuousAttendCount", INT),
+          f("InviteeLevel", INT),
+          f("InviteeCount", INT),
+          f("IsNewUser", BOOL),
+          f("KeepConnectionHour", INT),
+          f("KeepConnectionMinute", INT),
+          f("PvpTotalMatchCount", INT),
+          f("PvpBattlePoint", INT),
+          f("SpentFatigue", INT2),
+          f("Level", INT),
+          f("TierAttackPower", INT));
+  private static final EventConfigurationCodec.ValueType REWARD =
+      object(
+          f("OidProduct", INT),
+          f("RewardLevel", INT),
+          f("RewardDesc", STRING),
+          f("HideReward", BOOL),
+          f("RewardCondition", REWARD_CONDITION),
+          f("RewardItems", array(REWARD_ITEM)),
+          f("RewardBuffs", array(REWARD_BUFF)),
+          f("RewardItemsByLevel", array(REWARD_BY_LEVEL)),
+          f("RewardKPoint", object(f("KPoint", INT), f("ExpiredDateTime", STRING))),
+          f("RewardTitle", STRING),
+          f("RewardFatigue", INT));
+  private static final EventConfigurationCodec.ValueType MONSTER_CONDITION =
+      object(
+          f("LevelRange", INT2),
+          f("Grades", STRINGS),
+          f("MonsterIds", STRINGS),
+          f("Races", STRINGS),
+          f("Regions", STRINGS),
+          f("StageListType", STRING),
+          f("Stages", STRINGS));
+  private static final EventConfigurationCodec.ValueType ITEM_DROP =
+      object(
+          f("Type", STRING),
+          f("StageList", STRINGS),
+          f("DropNothingProbablity", DOUBLE),
+          f("ItemList", array(object(f("first", DOUBLE), f("second", STRING)))));
+  private static final EventConfigurationCodec.ValueType DROP_TABLE =
+      object(f("ItemId", STRING), f("Probability", FLOAT), f("Count", INT));
+  private static final EventConfigurationCodec.ValueType INTRUSION =
+      object(
+          f("EventIntrusionId", STRINGS),
+          f("EventIntrusionGroupProbability", DOUBLE),
+          f("EventIntrusionGroupList", array(object(f("NpcId", STRING), f("RateValue", FLOAT)))));
+  private static final EventConfigurationCodec.ValueType EFFECT =
+      object(
+          f("Type", STRING),
+          f("SenderName", STRING),
+          f("Context", STRING),
+          f("ExpirePeriod", INT),
+          f("MailType", STRING),
+          f("Rewards", array(REWARD)),
+          f("MonsterCondition", MONSTER_CONDITION),
+          f("ItemDropInfos", array(ITEM_DROP)),
+          f("DropProbability", FLOAT),
+          f("DropTable", array(DROP_TABLE)),
+          f("MonsterExp", FLOAT),
+          f("StageClearExp", FLOAT),
+          f("WeekdayFatigueBonus", INT),
+          f("WeekendFatigueBonus", INT),
+          f("InfiniteFatigue", INT),
+          f("ResurrectionStoneBonus", INT),
+          f("StageClearRewardBonusCount", INT),
+          f("ItemDropRateBonus", FLOAT),
+          f("List", map(STRING, FLOAT)),
+          f("TargetActionId", STRING),
+          f("NewActionId", STRING),
+          f("QuestIdsToEnable", STRINGS),
+          f("QuestIdsToDisable", STRINGS),
+          f("EnhanceTable", map(INT, FLOAT)),
+          f("EnhancePrice", FLOAT),
+          f("StageClearList", map(STRING, STRING)),
+          f("EventIntrusionInfos", array(INTRUSION)),
+          f("DiceSize", INT),
+          f("FishingDropRuleName", STRING),
+          f("DefaultFishingFeverPoint", INT),
+          f("RewardLevelByPlayerLevel", map(INT, INT2)),
+          f("SubUrlBase", STRING),
+          f("WebEventParms", STRINGS));
   private static final EventConfigurationCodec.ValueType EVENT = object(eventFields());
-  private static final EventConfigurationCodec.ValueType NOTICE_REPEAT = object(
-    f("DayOfTheWeek", STRINGS), f("StartTime", object(f("Hour", INT), f("Minute", INT))), f("EndTime", object(f("Hour", INT), f("Minute", INT)))
-  );
-  private static final EventConfigurationCodec.ValueType NOTICE = object(
-    f("Id", STRING),
-    f("EventNoticeLevel", INT),
-    f("Desc", STRING),
-    f("DurationSecond", INT),
-    f("StartDateTime", STRING),
-    f("EndDateTime", STRING),
-    f("UIEffect", object(f("EventNoticeType", STRING), f("Id", STRING))),
-    f("RepeatCondition", NOTICE_REPEAT)
-  );
-  private static final EventConfigurationCodec.ValueType POP_REPEAT = object(f("Type", STRING), f("StartAt", STRING), f("Duration", INT), f("Day", STRINGS));
-  private static final EventConfigurationCodec.ValueType POP = object(
-    f("Id", STRING),
-    f("ConditionInfos", array(object(f("StartDateTime", STRING), f("EndDateTime", STRING), f("RepeatInfo", POP_REPEAT)))),
-    f("StageType", STRING),
-    f("IsMainStage", BOOL)
-  );
-  private static final EventConfigurationCodec.ValueType NPC_REPEAT = object(
-    f("DayOfWeek", STRINGS), f("StartTime", object(f("Hour", INT), f("Minute", INT))), f("EndTime", object(f("Hour", INT), f("Minute", INT)))
-  );
-  private static final EventConfigurationCodec.ValueType NPC = object(
-    f("Id", STRING),
-    f("VisibleType", STRING),
-    f("ConditionInfos", array(object(f("StartDateTime", STRING), f("EndDateTime", STRING), f("RepeatInfo", NPC_REPEAT))))
-  );
-  private static final EventConfigurationCodec.ValueType PERIOD_REWARD_ITEM = object(f("Id", STRING), f("Count", INT), f("RewardDesc", STRING));
+  private static final EventConfigurationCodec.ValueType NOTICE_REPEAT =
+      object(
+          f("DayOfTheWeek", STRINGS),
+          f("StartTime", object(f("Hour", INT), f("Minute", INT))),
+          f("EndTime", object(f("Hour", INT), f("Minute", INT))));
+  private static final EventConfigurationCodec.ValueType NOTICE =
+      object(
+          f("Id", STRING),
+          f("EventNoticeLevel", INT),
+          f("Desc", STRING),
+          f("DurationSecond", INT),
+          f("StartDateTime", STRING),
+          f("EndDateTime", STRING),
+          f("UIEffect", object(f("EventNoticeType", STRING), f("Id", STRING))),
+          f("RepeatCondition", NOTICE_REPEAT));
+  private static final EventConfigurationCodec.ValueType POP_REPEAT =
+      object(f("Type", STRING), f("StartAt", STRING), f("Duration", INT), f("Day", STRINGS));
+  private static final EventConfigurationCodec.ValueType POP =
+      object(
+          f("Id", STRING),
+          f(
+              "ConditionInfos",
+              array(
+                  object(
+                      f("StartDateTime", STRING),
+                      f("EndDateTime", STRING),
+                      f("RepeatInfo", POP_REPEAT)))),
+          f("StageType", STRING),
+          f("IsMainStage", BOOL));
+  private static final EventConfigurationCodec.ValueType NPC_REPEAT =
+      object(
+          f("DayOfWeek", STRINGS),
+          f("StartTime", object(f("Hour", INT), f("Minute", INT))),
+          f("EndTime", object(f("Hour", INT), f("Minute", INT))));
+  private static final EventConfigurationCodec.ValueType NPC =
+      object(
+          f("Id", STRING),
+          f("VisibleType", STRING),
+          f(
+              "ConditionInfos",
+              array(
+                  object(
+                      f("StartDateTime", STRING),
+                      f("EndDateTime", STRING),
+                      f("RepeatInfo", NPC_REPEAT)))));
+  private static final EventConfigurationCodec.ValueType PERIOD_REWARD_ITEM =
+      object(f("Id", STRING), f("Count", INT), f("RewardDesc", STRING));
   private static final EventConfigurationCodec.ValueType PERIOD = object(periodFields());
 
-  private EventConfigurationCodec() {
-  }
+  private EventConfigurationCodec() {}
 
   private static EventConfigurationCodec.ValueType shape(
-    EventConfigurationCodec.ValueType var0,
-    String var1,
-    List<EventConfigurationCodec.Field> var2,
-    EventConfigurationCodec.ValueType var3,
-    EventConfigurationCodec.ValueType var4,
-    int var5,
-    String var6,
-    List<EventConfigurationCodec.Field> var7
-  ) {
-    SHAPES.put(var0, new EventConfigurationCodec.Shape(var1, var2, var3, var4, var5, var6, var7));
-    return var0;
+      EventConfigurationCodec.ValueType valueType,
+      String shapeKey,
+      List<EventConfigurationCodec.Field> fieldList,
+      EventConfigurationCodec.ValueType inputValueType,
+      EventConfigurationCodec.ValueType localValueType,
+      int shapeIndex,
+      String inputShapeKey,
+      List<EventConfigurationCodec.Field> inputFieldList) {
+    SHAPES.put(
+        valueType,
+        new EventConfigurationCodec.Shape(
+            shapeKey,
+            fieldList,
+            inputValueType,
+            localValueType,
+            shapeIndex,
+            inputShapeKey,
+            inputFieldList));
+    return valueType;
   }
 
-  private static EventConfigurationCodec.ValueType primitive(String var0, EventConfigurationCodec.ValueType var1) {
-    return shape(var1, var0, List.of(), null, null, 0, null, List.of());
+  private static EventConfigurationCodec.ValueType primitive(
+      String primitiveKey, EventConfigurationCodec.ValueType valueType) {
+    return shape(valueType, primitiveKey, List.of(), null, null, 0, null, List.of());
   }
 
-  private static EventConfigurationCodec.Field f(String var0, EventConfigurationCodec.ValueType var1) {
-    return new EventConfigurationCodec.Field(var0, var1);
+  private static EventConfigurationCodec.Field f(
+      String fKey, EventConfigurationCodec.ValueType valueType) {
+    return new EventConfigurationCodec.Field(fKey, valueType);
   }
 
   private static EventConfigurationCodec.Field[] eventFields() {
-    ArrayList var0 = new ArrayList<>(headerFields());
-    var0.addAll(
-      List.of(
-        f("NeedButtonPress", BOOL),
-        f("ShowUI", BOOL),
-        f("IsGMEvent", BOOL),
-        f("UseSpecialUI", BOOL),
-        f("SwfPath", STRING),
-        f("OnTimeNotice", BOOL),
-        f("IsRecommend", BOOL),
-        f("EventBannerShopNpcId", STRING),
-        f("EventBannerShopSaleDateDesc", STRING),
-        f("JumpCashShopTabType", STRING)
-      )
-    );
+    ArrayList entries = new ArrayList<>(headerFields());
+    entries.addAll(
+        List.of(
+            f("NeedButtonPress", BOOL),
+            f("ShowUI", BOOL),
+            f("IsGMEvent", BOOL),
+            f("UseSpecialUI", BOOL),
+            f("SwfPath", STRING),
+            f("OnTimeNotice", BOOL),
+            f("IsRecommend", BOOL),
+            f("EventBannerShopNpcId", STRING),
+            f("EventBannerShopSaleDateDesc", STRING),
+            f("JumpCashShopTabType", STRING)));
 
-    for (String var2 : List.of("StartDateTime", "EndDateTime", "StartDateTimeOption1", "EndDateTimeOption1", "StartDateTimeOption2", "EndDateTimeOption2")) {
-      var0.add(f(var2, DATE_TIME));
+    for (String text :
+        List.of(
+            "StartDateTime",
+            "EndDateTime",
+            "StartDateTimeOption1",
+            "EndDateTimeOption1",
+            "StartDateTimeOption2",
+            "EndDateTimeOption2")) {
+      entries.add(f(text, DATE_TIME));
     }
 
-    var0.addAll(
-      List.of(
-        f("LevelRange", INT2),
-        f("Class", STRINGS),
-        f("Count", INT),
-        f("MaxContinuousCount", INT),
-        f("ActivateCondition", ACTIVATE),
-        f("Effects", array(EFFECT)),
-        f("SchoolAttendanceV2Index", INT)
-      )
-    );
-    return (EventConfigurationCodec.Field[])var0.toArray(EventConfigurationCodec.Field[]::new);
+    entries.addAll(
+        List.of(
+            f("LevelRange", INT2),
+            f("Class", STRINGS),
+            f("Count", INT),
+            f("MaxContinuousCount", INT),
+            f("ActivateCondition", ACTIVATE),
+            f("Effects", array(EFFECT)),
+            f("SchoolAttendanceV2Index", INT)));
+    return (EventConfigurationCodec.Field[]) entries.toArray(EventConfigurationCodec.Field[]::new);
   }
 
   private static List<EventConfigurationCodec.Field> headerFields() {
-    ArrayList var0 = new ArrayList();
-    var0.add(f("Order", INT));
+    ArrayList entries = new ArrayList();
+    entries.add(f("Order", INT));
 
-    for (String var2 : List.of("Id", "Name", "SubName", "Desc", "SecondDesc", "DateDesc", "Caution", "Image", "WebLink", "EventType")) {
-      var0.add(f(var2, STRING));
+    for (String text :
+        List.of(
+            "Id",
+            "Name",
+            "SubName",
+            "Desc",
+            "SecondDesc",
+            "DateDesc",
+            "Caution",
+            "Image",
+            "WebLink",
+            "EventType")) {
+      entries.add(f(text, STRING));
     }
 
-    return var0;
+    return entries;
   }
 
   private static EventConfigurationCodec.Field[] periodFields() {
-    ArrayList var0 = new ArrayList<>(headerFields());
-    var0.addAll(
-      List.of(
-        f("ShowUI", BOOL),
-        f("SwfPath", STRING),
-        f("StartDateTime", DATE_TIME),
-        f("EndDateTime", DATE_TIME),
-        f("LevelRange", INT2),
-        f(
-          "ActivateCondition",
-          object(f("PeriodCondition", object(f("Type", STRING), f("NextSequencePeriod", INT), f("Conditions", array(object(f("Classes", STRING_SET)))))))
-        ),
-        f("Effects", array(object(f("Buffs", map(STRING, INT))))),
-        f(
-          "Reward",
-          object(
-            f("RewardDesc", STRING),
-            f("SenderName", STRING),
-            f("Context", STRING),
-            f("ExpirePeriod", INT),
-            f("MailType", STRING),
-            f("Items", array(PERIOD_REWARD_ITEM)),
-            f("Condition", object(f("PeriodType", STRING), f("NextRewardPeriod", INT)))
-          )
-        )
-      )
-    );
-    return (EventConfigurationCodec.Field[])var0.toArray(EventConfigurationCodec.Field[]::new);
+    ArrayList entries = new ArrayList<>(headerFields());
+    entries.addAll(
+        List.of(
+            f("ShowUI", BOOL),
+            f("SwfPath", STRING),
+            f("StartDateTime", DATE_TIME),
+            f("EndDateTime", DATE_TIME),
+            f("LevelRange", INT2),
+            f(
+                "ActivateCondition",
+                object(
+                    f(
+                        "PeriodCondition",
+                        object(
+                            f("Type", STRING),
+                            f("NextSequencePeriod", INT),
+                            f("Conditions", array(object(f("Classes", STRING_SET)))))))),
+            f("Effects", array(object(f("Buffs", map(STRING, INT))))),
+            f(
+                "Reward",
+                object(
+                    f("RewardDesc", STRING),
+                    f("SenderName", STRING),
+                    f("Context", STRING),
+                    f("ExpirePeriod", INT),
+                    f("MailType", STRING),
+                    f("Items", array(PERIOD_REWARD_ITEM)),
+                    f("Condition", object(f("PeriodType", STRING), f("NextRewardPeriod", INT)))))));
+    return (EventConfigurationCodec.Field[]) entries.toArray(EventConfigurationCodec.Field[]::new);
   }
 
-  public static byte[] eventInfos(List<? extends Map<String, ?>> var0) {
-    return encodeArray(EVENT, var0);
+  public static byte[] eventInfos(List<? extends Map<String, ?>> entries) {
+    return encodeArray(EVENT, entries);
   }
 
-  public static byte[] periodEventInfos(List<? extends Map<String, ?>> var0) {
-    return encodeArray(PERIOD, var0);
+  public static byte[] periodEventInfos(List<? extends Map<String, ?>> entries) {
+    return encodeArray(PERIOD, entries);
   }
 
-  public static byte[] eventNoticeInfos(List<? extends Map<String, ?>> var0) {
-    return encodeArray(NOTICE, var0);
+  public static byte[] eventNoticeInfos(List<? extends Map<String, ?>> entries) {
+    return encodeArray(NOTICE, entries);
   }
 
-  public static byte[] popStageInfos(List<? extends Map<String, ?>> var0) {
-    return encodeArray(POP, var0);
+  public static byte[] popStageInfos(List<? extends Map<String, ?>> entries) {
+    return encodeArray(POP, entries);
   }
 
-  public static byte[] npcRenderInfos(List<? extends Map<String, ?>> var0) {
-    return encodeArray(NPC, var0);
+  public static byte[] npcRenderInfos(List<? extends Map<String, ?>> entries) {
+    return encodeArray(NPC, entries);
   }
 
-  public static Map<String, Object> configurationFromXml(int var0, Element var1, EventConfigurationCodec.XmlDefaults var2) {
-    EventConfigurationCodec.ValueType var3 = switch (var0) {
-      case 4 -> EVENT;
-      default -> throw invalid("configuration index");
-      case 6 -> PERIOD;
-      case 8 -> NOTICE;
-      case 10 -> POP;
-      case 11 -> NPC;
-    };
-    EventConfigurationCodec.XmlDefaults var4 = (var3x, var4x) -> var0 == 6 && var3x.equals("Reward.MailType") && child(var1, "Reward") != null
-        ? var2.missing("Reward.MailTypeWhenRewardExists", var4x)
-        : var2.missing(var3x, var4x);
-    Map var5 = (Map)fromXml(var3, var1, "", var4);
-    if (var0 == 8) {
-      normalizeDate(var5, "StartDateTime");
-      normalizeDate(var5, "EndDateTime");
+  public static Map<String, Object> configurationFromXml(
+      int configurationFromXmlIndex,
+      Element element,
+      EventConfigurationCodec.XmlDefaults xmlDefaults) {
+    EventConfigurationCodec.ValueType valueType =
+        switch (configurationFromXmlIndex) {
+          case 4 -> EVENT;
+          default -> throw invalid("configuration index");
+          case 6 -> PERIOD;
+          case 8 -> NOTICE;
+          case 10 -> POP;
+          case 11 -> NPC;
+        };
+    EventConfigurationCodec.XmlDefaults currentXmlDefaults =
+        (inputKey, configurationFromXmlKey) ->
+            configurationFromXmlIndex == 6
+                    && inputKey.equals("Reward.MailType")
+                    && child(element, "Reward") != null
+                ? xmlDefaults.missing("Reward.MailTypeWhenRewardExists", configurationFromXmlKey)
+                : xmlDefaults.missing(inputKey, configurationFromXmlKey);
+    Map lookup = (Map) fromXml(valueType, element, "", currentXmlDefaults);
+    if (configurationFromXmlIndex == 8) {
+      normalizeDate(lookup, "StartDateTime");
+      normalizeDate(lookup, "EndDateTime");
     }
 
-    normalizeNestedDateTimes(var5);
-    return var5;
+    normalizeNestedDateTimes(lookup);
+    return lookup;
   }
 
-  private static void normalizeDate(Map<String, Object> var0, String var1) {
-    if (var0.get(var1) instanceof String var3) {
-      LocalDateTime var4 = FeaturePackets.parseExpire(var3);
-      if (var4 == null) {
+  private static void normalizeDate(Map<String, Object> lookup, String normalizeDateKey) {
+    if (lookup.get(normalizeDateKey) instanceof String text) {
+      LocalDateTime localDateTime = FeaturePackets.parseExpire(text);
+      if (localDateTime == null) {
         throw invalid("parsable DateTime");
       } else {
-        var0.put(var1, var4.format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")));
+        lookup.put(
+            normalizeDateKey,
+            localDateTime.format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")));
       }
     } else {
       throw invalid("date string");
     }
   }
 
-  private static void normalizeNestedDateTimes(Object var0) {
-    if (var0 instanceof Map var1) {
-      if (var1.containsKey("ExpiredDateTime")) {
-        normalizeDate(var1, "ExpiredDateTime");
+  private static void normalizeNestedDateTimes(Object inputValue) {
+    if (inputValue instanceof Map lookup) {
+      if (lookup.containsKey("ExpiredDateTime")) {
+        normalizeDate(lookup, "ExpiredDateTime");
       }
 
-      for (Object var4 : var1.values()) {
-        normalizeNestedDateTimes(var4);
+      for (Object currentValue : lookup.values()) {
+        normalizeNestedDateTimes(currentValue);
       }
-    } else if (var0 instanceof Collection) {
-      for (Object var6 : (Collection)var0) {
-        normalizeNestedDateTimes(var6);
+    } else if (inputValue instanceof Collection) {
+      for (Object localValue : (Collection) inputValue) {
+        normalizeNestedDateTimes(localValue);
       }
     }
   }
 
-  private static Object fromXml(EventConfigurationCodec.ValueType var0, Element var1, String var2, EventConfigurationCodec.XmlDefaults var3) {
-    EventConfigurationCodec.Shape var4 = SHAPES.get(var0);
-    if (var4 == null) {
+  private static Object fromXml(
+      ValueType valueType, Element element, String fromXmlKey, XmlDefaults xmlDefaults) {
+    Shape currentShape = SHAPES.get(valueType);
+    if (currentShape == null) {
       throw invalid("registered XML shape");
+    }
+    String currentKind = currentShape.kind();
+    return switch (currentKind) {
+      case "object", "conditional" ->
+          readXmlObject(currentShape, currentKind, element, fromXmlKey, xmlDefaults);
+      case "array", "set" ->
+          readXmlCollection(currentShape, currentKind, element, fromXmlKey, xmlDefaults);
+      case "map" -> readXmlMap(currentShape, element, fromXmlKey, xmlDefaults);
+      case "vector" -> readXmlVector(currentShape, element, fromXmlKey, xmlDefaults);
+      default -> readXmlScalar(currentKind, element, fromXmlKey, xmlDefaults);
+    };
+  }
+
+  private static Object readXmlObject(
+      Shape currentShape,
+      String currentKind,
+      Element element,
+      String fromXmlKey,
+      XmlDefaults xmlDefaults) {
+    LinkedHashMap orderedLookup = new LinkedHashMap();
+    if (currentKind.equals("conditional")) {
+      boolean currentFromXml =
+          (Boolean)
+              fromXml(
+                  BOOL,
+                  child(element, currentShape.flag()),
+                  join(fromXmlKey, currentShape.flag()),
+                  xmlDefaults);
+      orderedLookup.put(currentShape.flag(), Boolean.valueOf(currentFromXml));
+      if (currentFromXml) {
+        for (EventConfigurationCodec.Field currentField : currentShape.conditionalFields()) {
+          orderedLookup.put(
+              currentField.name(),
+              fromXml(
+                  currentField.type(),
+                  child(element, currentField.name()),
+                  join(fromXmlKey, currentField.name()),
+                  xmlDefaults));
+        }
+      }
+    }
+
+    for (EventConfigurationCodec.Field localField : currentShape.fields()) {
+      orderedLookup.put(
+          localField.name(),
+          fromXml(
+              localField.type(),
+              child(element, localField.name()),
+              join(fromXmlKey, localField.name()),
+              xmlDefaults));
+    }
+
+    return orderedLookup;
+  }
+
+  private static Object readXmlCollection(
+      Shape currentShape,
+      String currentKind,
+      Element element,
+      String fromXmlKey,
+      XmlDefaults xmlDefaults) {
+    ArrayList entries = new ArrayList();
+
+    for (Element currentElement : children(element)) {
+      entries.add(fromXml(currentShape.value(), currentElement, fromXmlKey + "[]", xmlDefaults));
+    }
+
+    if (!currentKind.equals("set")) {
+      return entries;
     } else {
-      String var5 = var4.kind();
-      if (var5.equals("object") || var5.equals("conditional")) {
-        LinkedHashMap var16 = new LinkedHashMap();
-        if (var5.equals("conditional")) {
-          boolean var20 = (Boolean)fromXml(BOOL, child(var1, var4.flag()), join(var2, var4.flag()), var3);
-          var16.put(var4.flag(), Boolean.valueOf(var20));
-          if (var20) {
-            for (EventConfigurationCodec.Field var30 : var4.conditionalFields()) {
-              var16.put(var30.name(), fromXml(var30.type(), child(var1, var30.name()), join(var2, var30.name()), var3));
-            }
-          }
+      TreeSet sortedMembers = new TreeSet();
+
+      for (Object currentValue : entries) {
+        sortedMembers.add((String) currentValue);
+      }
+
+      return new ArrayList(sortedMembers);
+    }
+  }
+
+  private static Object readXmlMap(
+      Shape currentShape, Element element, String fromXmlKey, XmlDefaults xmlDefaults) {
+    LinkedHashMap currentOrderedLookup = new LinkedHashMap();
+
+    for (Element localElement : children(element)) {
+      Element element2 = child(localElement, "key");
+      Element element3 = child(localElement, "value");
+      if (element2 == null || element3 == null) {
+        throw invalid("XML map pair at " + fromXmlKey);
+      }
+
+      Object localFromXml =
+          fromXml(currentShape.key(), element2, fromXmlKey + "[].key", xmlDefaults);
+      Object fromXml2 =
+          fromXml(currentShape.value(), element3, fromXmlKey + "[].value", xmlDefaults);
+      if (currentOrderedLookup.put(localFromXml, fromXml2) != null) {
+        throw invalid("unique XML map key at " + fromXmlKey);
+      }
+    }
+
+    return currentOrderedLookup;
+  }
+
+  private static Object readXmlVector(
+      Shape currentShape, Element element, String fromXmlKey, XmlDefaults xmlDefaults) {
+    if (element == null || !element.hasAttribute("value")) {
+      return xmlDefaults.missing(fromXmlKey, "int2");
+    }
+    String text = element.getAttribute("value").trim();
+    if (!text.startsWith("(") || !text.endsWith(")")) {
+      throw invalid("XML int2");
+    }
+    String[] parts = text.substring(1, text.length() - 1).split(",");
+    if (parts.length != currentShape.size()) {
+      throw invalid("XML vector dimension");
+    }
+    List<Long> entries = new ArrayList<>();
+    for (String part : parts) {
+      entries.add(Long.parseLong(part.trim()));
+    }
+    return entries;
+  }
+
+  private static Object readXmlScalar(
+      String currentKind, Element element, String fromXmlKey, XmlDefaults xmlDefaults) {
+    if (element == null
+        || !element.hasAttribute("value")
+        || (!currentKind.equals("string") && element.getAttribute("value").isBlank())) {
+      return xmlDefaults.missing(fromXmlKey, currentKind);
+    }
+    String attribute = element.getAttribute("value");
+
+    return switch (currentKind) {
+      case "string" -> attribute;
+      case "int" -> Long.parseLong(attribute);
+      case "float", "double" -> Double.parseDouble(attribute);
+      case "bool" -> {
+        if (!Set.of("true", "false", "0", "1").contains(attribute)) {
+          throw invalid("XML bool");
         }
 
-        for (EventConfigurationCodec.Field var27 : var4.fields()) {
-          var16.put(var27.name(), fromXml(var27.type(), child(var1, var27.name()), join(var2, var27.name()), var3));
-        }
+        yield attribute.equals("true") || attribute.equals("1");
+      }
+      default -> throw invalid("known XML scalar");
+    };
+  }
 
-        return var16;
-      } else if (var5.equals("array") || var5.equals("set")) {
-        ArrayList var15 = new ArrayList();
+  private static String join(String joinKey, String inputJoinKey) {
+    return joinKey.isEmpty() ? inputJoinKey : joinKey + "." + inputJoinKey;
+  }
 
-        for (Element var24 : children(var1)) {
-          var15.add(fromXml(var4.value(), var24, var2 + "[]", var3));
-        }
-
-        if (!var5.equals("set")) {
-          return var15;
-        } else {
-          TreeSet var19 = new TreeSet();
-
-          for (Object var29 : var15) {
-            var19.add((String)var29);
-          }
-
-          return new ArrayList(var19);
-        }
-      } else if (var5.equals("map")) {
-        LinkedHashMap var14 = new LinkedHashMap();
-
-        for (Element var23 : children(var1)) {
-          Element var28 = child(var23, "key");
-          Element var31 = child(var23, "value");
-          if (var28 == null || var31 == null) {
-            throw invalid("XML map pair at " + var2);
-          }
-
-          Object var32 = fromXml(var4.key(), var28, var2 + "[].key", var3);
-          Object var33 = fromXml(var4.value(), var31, var2 + "[].value", var3);
-          if (var14.put(var32, var33) != null) {
-            throw invalid("unique XML map key at " + var2);
-          }
-        }
-
-        return var14;
-      } else if (var5.equals("vector")) {
-        if (var1 != null && var1.hasAttribute("value")) {
-          String var13 = var1.getAttribute("value").trim();
-          if (var13.startsWith("(") && var13.endsWith(")")) {
-            String[] var7 = var13.substring(1, var13.length() - 1).split(",");
-            if (var7.length != var4.size()) {
-              throw invalid("XML vector dimension");
-            } else {
-              ArrayList var22 = new ArrayList();
-
-              for (String var12 : var7) {
-                var22.add(Long.parseLong(var12.trim()));
-              }
-
-              return var22;
-            }
-          } else {
-            throw invalid("XML int2");
-          }
-        } else {
-          return var3.missing(var2, "int2");
-        }
-      } else if (var1 != null && var1.hasAttribute("value") && (var5.equals("string") || !var1.getAttribute("value").isBlank())) {
-        String var6 = var1.getAttribute("value");
-
-        return switch (var5) {
-          case "string" -> var6;
-          case "int" -> Long.parseLong(var6);
-          case "float", "double" -> Double.parseDouble(var6);
-          case "bool" -> {
-            if (!Set.of("true", "false", "0", "1").contains(var6)) {
-              throw invalid("XML bool");
-            }
-
-            yield var6.equals("true") || var6.equals("1");
-          }
-          default -> throw invalid("known XML scalar");
+  private static Element child(Element element, String inputKey) {
+    if (element == null) {
+      return null;
+    }
+    Element match = namedChild(element, inputKey);
+    if (match != null || !element.getAttribute("type").equals("pair")) {
+      return match;
+    }
+    String alias =
+        switch (inputKey) {
+          case "first" -> "key";
+          case "second" -> "value";
+          default -> null;
         };
-      } else {
-        return var3.missing(var2, var5);
+    return alias == null ? null : namedChild(element, alias);
+  }
+
+  private static Element namedChild(Element element, String tagName) {
+    for (Element currentElement : children(element)) {
+      if (currentElement.getTagName().equals(tagName)) {
+        return currentElement;
       }
     }
+    return null;
   }
 
-  private static String join(String var0, String var1) {
-    return var0.isEmpty() ? var1 : var0 + "." + var1;
-  }
-
-  private static Element child(Element var0, String var1) {
-    if (var0 == null) {
-      return null;
-    } else {
-      for (Element var3 : children(var0)) {
-        if (var3.getTagName().equals(var1)) {
-          return var3;
-        }
-      }
-
-      if (var0.getAttribute("type").equals("pair")) {
-        String var5 = var1.equals("first") ? "key" : (var1.equals("second") ? "value" : null);
-        if (var5 != null) {
-          for (Element var4 : children(var0)) {
-            if (var4.getTagName().equals(var5)) {
-              return var4;
-            }
-          }
-        }
-      }
-
-      return null;
-    }
-  }
-
-  private static List<Element> children(Element var0) {
-    ArrayList var1 = new ArrayList();
-    if (var0 != null) {
-      for (Node var3 = var0.getFirstChild(); var3 != null; var3 = var3.getNextSibling()) {
-        if (var3 instanceof Element var2) {
-          var1.add(var2);
+  private static List<Element> children(Element element) {
+    ArrayList entries = new ArrayList();
+    if (element != null) {
+      for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
+        if (node instanceof Element currentElement) {
+          entries.add(currentElement);
         }
       }
     }
 
-    return var1;
+    return entries;
   }
 
-  public static byte[] compressedConfiguration(String var0, byte[] var1, EventConfigurationCodec.RawLzmaCompressor var2) {
-    if (!Set.of("CompressedSetEventInfos", "CompressedPeriodEventInfos", "CompressedEventNoticeInfos", "CompressedSetPopStageInfos", "CompressedNpcRenderInfos")
-      .contains(var0)) {
+  public static byte[] compressedConfiguration(
+      String compressedConfigurationKey,
+      byte[] payload,
+      EventConfigurationCodec.RawLzmaCompressor rawLzmaCompressor) {
+    if (!Set.of(
+            "CompressedSetEventInfos",
+            "CompressedPeriodEventInfos",
+            "CompressedEventNoticeInfos",
+            "CompressedSetPopStageInfos",
+            "CompressedNpcRenderInfos")
+        .contains(compressedConfigurationKey)) {
       throw invalid("known compressed configuration field");
     } else {
-      EventConfigurationCodec.LzmaBlock var3 = Objects.<EventConfigurationCodec.RawLzmaCompressor>requireNonNull(var2).compress((byte[])var1.clone());
-      PacketWriter var4 = new PacketWriter();
-      var4.fieldTag(var0)
-        .u16(39913)
-        .fieldTag("Buffer")
-        .u16(14652)
-        .u32((long)var3.data.length)
-        .bytes(var3.data)
-        .u32((long)var3.data.length)
-        .u32((long)var1.length)
-        .bytes(var3.properties);
-      return var4.toByteArray();
+      EventConfigurationCodec.LzmaBlock lzmaBlock =
+          Objects.<EventConfigurationCodec.RawLzmaCompressor>requireNonNull(rawLzmaCompressor)
+              .compress((byte[]) payload.clone());
+      PacketWriter packetWriter = new PacketWriter();
+      packetWriter
+          .fieldTag(compressedConfigurationKey)
+          .u16(39913)
+          .fieldTag("Buffer")
+          .u16(14652)
+          .u32((long) lzmaBlock.data.length)
+          .bytes(lzmaBlock.data)
+          .u32((long) lzmaBlock.data.length)
+          .u32((long) payload.length)
+          .bytes(lzmaBlock.properties);
+      return packetWriter.toByteArray();
     }
   }
 
-  private static byte[] encodeArray(EventConfigurationCodec.ValueType var0, List<?> var1) {
-    PacketWriter var2 = new PacketWriter();
-    array(var0).write(var2, var1);
-    return var2.toByteArray();
+  private static byte[] encodeArray(EventConfigurationCodec.ValueType valueType, List<?> entries) {
+    PacketWriter packetWriter = new PacketWriter();
+    array(valueType).write(packetWriter, entries);
+    return packetWriter.toByteArray();
   }
 
-  private static EventConfigurationCodec.ValueType object(EventConfigurationCodec.Field... var0) {
-    return shape((var1, var2) -> {
-      Map var3 = values(var2);
-      checkFields(var3, Arrays.asList(var0));
+  private static EventConfigurationCodec.ValueType object(
+      EventConfigurationCodec.Field... fieldArray) {
+    return shape(
+        (packetWriter, inputValue) -> {
+          Map lookup = values(inputValue);
+          checkFields(lookup, Arrays.asList(fieldArray));
 
-      for (EventConfigurationCodec.Field var7 : var0) {
-        var7.type().write(var1, var3.get(var7.name()));
-      }
-    }, "object", Arrays.asList(var0), null, null, 0, null, List.of());
-  }
-
-  private static EventConfigurationCodec.ValueType conditional(String var0, List<EventConfigurationCodec.Field> var1, List<EventConfigurationCodec.Field> var2) {
-    return shape((var3, var4) -> {
-      Map var5 = values(var4);
-      Object var6 = var5.get(var0);
-      if (var6 instanceof Boolean var7) {
-        ArrayList var8 = new ArrayList();
-        var8.add(f(var0, BOOL));
-        if (var7) {
-          var8.addAll(var1);
-        }
-
-        var8.addAll(var2);
-        checkFields(var5, var8);
-        BOOL.write(var3, var6);
-        if (var7) {
-          for (EventConfigurationCodec.Field var10 : var1) {
-            var10.type().write(var3, var5.get(var10.name()));
+          for (EventConfigurationCodec.Field currentField : fieldArray) {
+            currentField.type().write(packetWriter, lookup.get(currentField.name()));
           }
-        }
-
-        for (EventConfigurationCodec.Field var12 : var2) {
-          var12.type().write(var3, var5.get(var12.name()));
-        }
-      } else {
-        throw invalid(var0);
-      }
-    }, "conditional", var2, null, null, 0, var0, var1);
+        },
+        "object",
+        Arrays.asList(fieldArray),
+        null,
+        null,
+        0,
+        null,
+        List.of());
   }
 
-  private static EventConfigurationCodec.ValueType array(EventConfigurationCodec.ValueType var0) {
-    return shape((var1, var2) -> {
-      if (!(var2 instanceof List var3)) {
-        throw invalid("List");
-      } else {
-        var1.u32((long)var3.size());
+  private static EventConfigurationCodec.ValueType conditional(
+      String conditionalKey,
+      List<EventConfigurationCodec.Field> fieldList,
+      List<EventConfigurationCodec.Field> inputFieldList) {
+    return shape(
+        (packetWriter, inputValue) -> {
+          Map lookup = values(inputValue);
+          Object currentValue = lookup.get(conditionalKey);
+          if (currentValue instanceof Boolean booleanValue) {
+            ArrayList entries = new ArrayList();
+            entries.add(f(conditionalKey, BOOL));
+            if (booleanValue) {
+              entries.addAll(fieldList);
+            }
 
-        for (Object var5 : var3) {
-          var0.write(var1, var5);
-        }
-      }
-    }, "array", List.of(), null, var0, 0, null, List.of());
+            entries.addAll(inputFieldList);
+            checkFields(lookup, entries);
+            BOOL.write(packetWriter, currentValue);
+            if (booleanValue) {
+              for (EventConfigurationCodec.Field currentField : fieldList) {
+                currentField.type().write(packetWriter, lookup.get(currentField.name()));
+              }
+            }
+
+            for (EventConfigurationCodec.Field localField : inputFieldList) {
+              localField.type().write(packetWriter, lookup.get(localField.name()));
+            }
+          } else {
+            throw invalid(conditionalKey);
+          }
+        },
+        "conditional",
+        inputFieldList,
+        null,
+        null,
+        0,
+        conditionalKey,
+        fieldList);
+  }
+
+  private static EventConfigurationCodec.ValueType array(
+      EventConfigurationCodec.ValueType valueType) {
+    return shape(
+        (packetWriter, inputValue) -> {
+          if (!(inputValue instanceof List entries)) {
+            throw invalid("List");
+          } else {
+            packetWriter.u32((long) entries.size());
+
+            for (Object currentValue : entries) {
+              valueType.write(packetWriter, currentValue);
+            }
+          }
+        },
+        "array",
+        List.of(),
+        null,
+        valueType,
+        0,
+        null,
+        List.of());
   }
 
   private static EventConfigurationCodec.ValueType sortedStrings() {
-    return shape((var0, var1) -> {
-      if (!(var1 instanceof Collection var2)) {
-        throw invalid("string set");
-      } else {
-        TreeSet var3 = new TreeSet();
-
-        for (Object var5 : var2) {
-          if (!(var5 instanceof String var6)) {
+    return shape(
+        (packetWriter, inputValue) -> {
+          if (!(inputValue instanceof Collection currentValues)) {
             throw invalid("string set");
+          } else {
+            TreeSet sortedMembers = new TreeSet();
+
+            for (Object currentValue : currentValues) {
+              if (!(currentValue instanceof String text)) {
+                throw invalid("string set");
+              }
+
+              sortedMembers.add(text);
+            }
+
+            packetWriter.u32((long) sortedMembers.size());
+
+            for (String currentText :
+                (java.lang.Iterable<String>) (java.lang.Iterable<?>) (sortedMembers)) {
+              STRING.write(packetWriter, currentText);
+            }
+          }
+        },
+        "set",
+        List.of(),
+        null,
+        STRING,
+        0,
+        null,
+        List.of());
+  }
+
+  private static EventConfigurationCodec.ValueType vector(
+      EventConfigurationCodec.ValueType valueType, int vectorIndex) {
+    return shape(
+        (packetWriter, inputValue) -> {
+          if (inputValue instanceof List entries && entries.size() == vectorIndex) {
+            for (Object currentValue : entries) {
+              valueType.write(packetWriter, currentValue);
+            }
+
+            return;
           }
 
-          var3.add(var6);
-        }
-
-        var0.u32((long)var3.size());
-
-        for (String var8 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var3)) {
-          STRING.write(var0, var8);
-        }
-      }
-    }, "set", List.of(), null, STRING, 0, null, List.of());
+          throw invalid("vector dimension " + vectorIndex);
+        },
+        "vector",
+        List.of(),
+        null,
+        valueType,
+        vectorIndex,
+        null,
+        List.of());
   }
 
-  private static EventConfigurationCodec.ValueType vector(EventConfigurationCodec.ValueType var0, int var1) {
-    return shape((var2, var3) -> {
-      if (var3 instanceof List var4 && var4.size() == var1) {
-        for (Object var6 : var4) {
-          var0.write(var2, var6);
-        }
+  private static EventConfigurationCodec.ValueType map(
+      EventConfigurationCodec.ValueType valueType,
+      EventConfigurationCodec.ValueType inputValueType) {
+    return shape(
+        (packetWriter, inputValue) -> {
+          if (!(inputValue instanceof Map lookup)) {
+            throw invalid("Map");
+          } else {
+            TreeMap sortedLookup = new TreeMap();
+            sortedLookup.putAll(lookup);
+            packetWriter.u32((long) sortedLookup.size());
 
-        return;
-      }
-
-      throw invalid("vector dimension " + var1);
-    }, "vector", List.of(), null, var0, var1, null, List.of());
+            for (Entry entry :
+                (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (sortedLookup.entrySet())) {
+              valueType.write(packetWriter, entry.getKey());
+              inputValueType.write(packetWriter, entry.getValue());
+            }
+          }
+        },
+        "map",
+        List.of(),
+        valueType,
+        inputValueType,
+        0,
+        null,
+        List.of());
   }
 
-  private static EventConfigurationCodec.ValueType map(EventConfigurationCodec.ValueType var0, EventConfigurationCodec.ValueType var1) {
-    return shape((var2, var3) -> {
-      if (!(var3 instanceof Map var4)) {
-        throw invalid("Map");
-      } else {
-        TreeMap var5 = new TreeMap();
-        var5.putAll(var4);
-        var2.u32((long)var5.size());
-
-        for (Entry var7 : (java.lang.Iterable<Entry>)(java.lang.Iterable<?>)(var5.entrySet())) {
-          var0.write(var2, var7.getKey());
-          var1.write(var2, var7.getValue());
-        }
-      }
-    }, "map", List.of(), var0, var1, 0, null, List.of());
-  }
-
-  private static Map<String, ?> values(Object var0) {
-    if (var0 instanceof Map var1) {
-      for (Object var3 : var1.keySet()) {
-        if (!(var3 instanceof String)) {
+  private static Map<String, ?> values(Object inputValue) {
+    if (inputValue instanceof Map lookup) {
+      for (Object currentValue : lookup.keySet()) {
+        if (!(currentValue instanceof String)) {
           throw invalid("String field name");
         }
       }
 
-      return var1;
+      return lookup;
     } else {
       throw invalid("object fields");
     }
   }
 
-  private static void checkFields(Map<String, ?> var0, Collection<EventConfigurationCodec.Field> var1) {
-    HashSet var2 = new HashSet();
+  private static void checkFields(
+      Map<String, ?> lookup, Collection<EventConfigurationCodec.Field> inputValues) {
+    HashSet members = new HashSet();
 
-    for (EventConfigurationCodec.Field var4 : var1) {
-      var2.add(var4.name());
+    for (EventConfigurationCodec.Field currentField : inputValues) {
+      members.add(currentField.name());
     }
 
-    if (!var2.equals(var0.keySet())) {
-      throw new IllegalArgumentException("Fields differ from native schema: expected=" + var2 + ", actual=" + var0.keySet());
+    if (!members.equals(lookup.keySet())) {
+      throw new IllegalArgumentException(
+          "Fields differ from native schema: expected=" + members + ", actual=" + lookup.keySet());
     }
   }
 
-  private static long integer(Object var0) {
-    if (!(var0 instanceof Byte) && !(var0 instanceof Short) && !(var0 instanceof Integer) && !(var0 instanceof Long)) {
+  private static long integer(Object inputValue) {
+    if (!(inputValue instanceof Byte)
+        && !(inputValue instanceof Short)
+        && !(inputValue instanceof Integer)
+        && !(inputValue instanceof Long)) {
       throw invalid("integer");
     } else {
-      long var1 = ((Number)var0).longValue();
-      if (var1 >= -2147483648L && var1 <= 4294967295L) {
-        return var1;
+      long identifier = ((Number) inputValue).longValue();
+      if (identifier >= -2147483648L && identifier <= 4294967295L) {
+        return identifier;
       } else {
         throw invalid("32-bit integer");
       }
     }
   }
 
-  private static IllegalArgumentException invalid(String var0) {
-    return new IllegalArgumentException("Native configuration requires " + var0);
+  private static IllegalArgumentException invalid(String invalidKey) {
+    return new IllegalArgumentException("Native configuration requires " + invalidKey);
   }
 
-  private static record Field(String name, EventConfigurationCodec.ValueType type) {
-  }
+  private static record Field(String name, EventConfigurationCodec.ValueType type) {}
 
   public static record LzmaBlock(byte[] data, byte[] properties) {
     public LzmaBlock(byte[] data, byte[] properties) {
-      data = (byte[])data.clone();
-      properties = (byte[])properties.clone();
+      data = (byte[]) data.clone();
+      properties = (byte[]) properties.clone();
       if (properties.length != 5) {
         throw EventConfigurationCodec.invalid("five LZMA properties");
       } else {
@@ -716,37 +923,35 @@ public final class EventConfigurationCodec {
     }
 
     public byte[] data() {
-      return (byte[])this.data.clone();
+      return (byte[]) this.data.clone();
     }
 
     public byte[] properties() {
-      return (byte[])this.properties.clone();
+      return (byte[]) this.properties.clone();
     }
   }
 
   @FunctionalInterface
   public interface RawLzmaCompressor {
-    EventConfigurationCodec.LzmaBlock compress(byte[] var1);
+    EventConfigurationCodec.LzmaBlock compress(byte[] payload);
   }
 
   private static record Shape(
-    String kind,
-    List<EventConfigurationCodec.Field> fields,
-    EventConfigurationCodec.ValueType key,
-    EventConfigurationCodec.ValueType value,
-    int size,
-    String flag,
-    List<EventConfigurationCodec.Field> conditionalFields
-  ) {
-  }
+      String kind,
+      List<EventConfigurationCodec.Field> fields,
+      EventConfigurationCodec.ValueType key,
+      EventConfigurationCodec.ValueType value,
+      int size,
+      String flag,
+      List<EventConfigurationCodec.Field> conditionalFields) {}
 
   @FunctionalInterface
   private interface ValueType {
-    void write(PacketWriter var1, Object var2);
+    void write(PacketWriter packetWriter, Object inputValue);
   }
 
   @FunctionalInterface
   public interface XmlDefaults {
-    Object missing(String var1, String var2);
+    Object missing(String missingKey, String inputMissingKey);
   }
 }

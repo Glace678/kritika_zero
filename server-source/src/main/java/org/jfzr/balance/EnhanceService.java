@@ -5,51 +5,266 @@ import java.util.Set;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
 
-/** Solo normal weapon/armor only; no destruction, hidden level loss, or cash catalysts.
- * A complete operation is one SQLite transaction; item identity and ownership are re-read after the write lock. */
+/**
+ * Solo normal weapon/armor only; no destruction, hidden level loss, or cash catalysts. A complete
+ * operation is one SQLite transaction; item identity and ownership are re-read after the write
+ * lock.
+ */
 public final class EnhanceService {
-  public static final String MATERIAL="Event_Bind_EnhanceStone";
-  public record Attempt(long item,int level,int losses,boolean improved,int fee,long gold,int materialTab,int materialSlot,String wornSlot) {}
-  private final Database db;private final RandomGenerator random;
-  public EnhanceService(Database db, RandomGenerator random){this.db=db;this.random=random;}
-  public Attempt apply(long id,int tab,int slot,int stoneSlot,String stoneId)throws SQLException {
-    return apply(id,tab,slot,stoneSlot,stoneId,false);
+  public static final String MATERIAL = "Event_Bind_EnhanceStone";
+
+  public record Attempt(
+      long item,
+      int level,
+      int losses,
+      boolean improved,
+      int fee,
+      long gold,
+      int materialTab,
+      int materialSlot,
+      String wornSlot) {}
+
+  private final Database db;
+  private final RandomGenerator random;
+
+  public EnhanceService(Database db, RandomGenerator random) {
+    this.db = db;
+    this.random = random;
   }
-  /** A worn and a bag item can have the same numeric slot. The caller must explicitly resolve a proven source namespace. */
-  public Attempt applyWorn(long id,int equipTab,int slot,int stoneSlot,String stoneId)throws SQLException {
-    return apply(id,equipTab,slot,stoneSlot,stoneId,true);
+
+  public Attempt apply(long id, int tab, int slot, int stoneSlot, String stoneId)
+      throws SQLException {
+    return apply(id, tab, slot, stoneSlot, stoneId, false);
   }
-  private Attempt apply(long id,int tab,int slot,int stoneSlot,String stoneId,boolean worn)throws SQLException {
-    if(!db.solo().enabled()||id<1||tab<0||slot<0||stoneSlot<0||!MATERIAL.equals(stoneId))throw new IllegalArgumentException("Unsupported local enhancement selection");
-    try(var c=db.open();var tx=c.createStatement()){
+
+  /**
+   * A worn and a bag item can have the same numeric slot. The caller must explicitly resolve a
+   * proven source namespace.
+   */
+  public Attempt applyWorn(long id, int equipTab, int slot, int stoneSlot, String stoneId)
+      throws SQLException {
+    return apply(id, equipTab, slot, stoneSlot, stoneId, true);
+  }
+
+  private Attempt apply(long id, int tab, int slot, int stoneSlot, String stoneId, boolean worn)
+      throws SQLException {
+    if (!db.solo().enabled()
+        || id < 1
+        || tab < 0
+        || slot < 0
+        || stoneSlot < 0
+        || !MATERIAL.equals(stoneId)) {
+      throw new IllegalArgumentException("Unsupported local enhancement selection");
+    }
+
+    try (var connection = db.open();
+        var tx = connection.createStatement()) {
       tx.execute("BEGIN IMMEDIATE");
-      try{
-        long item,gold,stone;int lv,e,qty,stoneTab,misses=0;
-        String wornSlot=null;
-        String target=worn
-            ? " JOIN character_equipment e ON e.character_id=v.character_id AND e.instance_id=v.id JOIN equipment_slot_map m ON m.slot=e.slot AND m.enabled=1 AND m.equip_tab='BASIC' WHERE v.character_id=? AND m.tab_index=? AND m.slot_index=? AND v.equipped=1"
+      try {
+        return applyLocked(connection, tx, id, tab, slot, stoneSlot, worn);
+      } catch (Exception ex) {
+        tx.execute("ROLLBACK");
+        throw ex;
+      }
+    }
+  }
+
+  private Attempt applyLocked(
+      Connection connection, Statement tx, long id, int tab, int slot, int stoneSlot, boolean worn)
+      throws SQLException {
+    UpgradeTarget target = readTarget(connection, id, tab, slot, worn);
+    EarnedMaterial material = readMaterial(connection, id, stoneSlot, target.item());
+    int misses = misses(connection, target.item(), id);
+    int fee = SoloEconomy.enhanceFee(target.level(), target.enhancement());
+    if (target.gold() < fee) {
+      throw new IllegalArgumentException("Insufficient gold");
+    }
+
+    boolean improved =
+        random.nextInt(10000) < SoloEconomy.enhanceChance(target.enhancement(), misses);
+    int next = improved ? target.enhancement() + 1 : target.enhancement();
+    int blessing = improved ? 0 : Math.min(10, misses + 1);
+    debitGold(connection, id, fee);
+    consumeMaterial(connection, id, material.item(), material.quantity());
+    updateEnhancement(connection, id, target.item(), target.enhancement(), next);
+    saveBlessing(connection, id, target.item(), blessing);
+    tx.execute("COMMIT");
+    return new Attempt(
+        target.item(),
+        next,
+        blessing,
+        improved,
+        fee,
+        target.gold() - fee,
+        material.tab(),
+        stoneSlot,
+        target.wornSlot());
+  }
+
+  private record UpgradeTarget(long item, int enhancement, int level, long gold, String wornSlot) {}
+
+  private record EarnedMaterial(long item, int quantity, int tab) {}
+
+  private static UpgradeTarget readTarget(
+      Connection connection, long id, int tab, int slot, boolean worn) throws SQLException {
+    String target =
+        worn
+            ? " JOIN character_equipment e ON e.character_id=v.character_id AND e.instance_id=v.id"
+                + " JOIN equipment_slot_map m ON m.slot=e.slot AND m.enabled=1 AND m.equip_tab='BASIC'"
+                + " WHERE v.character_id=? AND m.tab_index=? AND m.slot_index=? AND v.equipped=1"
             : " WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0";
-        String projection="SELECT v.id,v.enhance_level,CAST(i.ItemLevel AS INTEGER),i.EquipInfo_EquipPart,i.EnhanceInfo_Enable,ch.gold,"+(worn?"m.slot":"NULL");
-        try(var q=c.prepareStatement(projection+" FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id JOIN ItemInfo i ON i.row_id=v.item_row_id"+target+" AND v.stack_count=1")){
-          q.setLong(1,id);q.setInt(2,tab);q.setInt(3,slot);try(var r=q.executeQuery()){if(!r.next())throw new IllegalArgumentException("No eligible equipment");
-            item=r.getLong(1);e=r.getInt(2);lv=r.getInt(3);String part=r.getString(4),flag=r.getString(5);gold=r.getLong(6);wornSlot=r.getString(7);if(r.next())throw new IllegalArgumentException("Ambiguous equipment location");
-            if(part==null||!Set.of("MAIN_WEAPON","SUB_WEAPON","HEAD","UPPER","LOWER","HAND","FOOT","SHOULDER","BELT","EAR","NECK","FINGER","RING","BRACELET").contains(part)||"false".equalsIgnoreCase(flag)||"0".equals(flag)||e<0||e>=20)throw new IllegalArgumentException("Unsupported part or at cap");
-          }
+    String projection =
+        "SELECT v.id,v.enhance_level,CAST(i.ItemLevel AS INTEGER),"
+            + "i.EquipInfo_EquipPart,i.EnhanceInfo_Enable,ch.gold,"
+            + (worn ? "m.slot" : "NULL");
+    try (var findCharacterInventory =
+        connection.prepareStatement(
+            projection
+                + " FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id"
+                + " JOIN ItemInfo i ON i.row_id=v.item_row_id"
+                + target
+                + " AND v.stack_count=1")) {
+      findCharacterInventory.setLong(1, id);
+      findCharacterInventory.setInt(2, tab);
+      findCharacterInventory.setInt(3, slot);
+      try (var rows = findCharacterInventory.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("No eligible equipment");
         }
-        try(var q=c.prepareStatement("SELECT id,stack_count,tab FROM character_inventory WHERE character_id=? AND item_id=? AND slot_index=? AND equipped=0")){
-          q.setLong(1,id);q.setString(2,MATERIAL);q.setInt(3,stoneSlot);try(var r=q.executeQuery()){if(!r.next())throw new IllegalArgumentException("No earned material");
-            stone=r.getLong(1);qty=r.getInt(2);stoneTab=r.getInt(3);if(r.next()||stone==item||qty<1)throw new IllegalArgumentException("Invalid material");}
+
+        long item = rows.getLong(1);
+        int enhancement = rows.getInt(2);
+        int itemLevel = rows.getInt(3);
+        String part = rows.getString(4), flag = rows.getString(5);
+        long gold = rows.getLong(6);
+        String wornSlot = rows.getString(7);
+        if (rows.next()) {
+          throw new IllegalArgumentException("Ambiguous equipment location");
         }
-        try(var q=c.prepareStatement("SELECT misses FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?")){q.setLong(1,item);q.setLong(2,id);try(var r=q.executeQuery()){if(r.next())misses=r.getInt(1);}}
-        int fee=SoloEconomy.enhanceFee(lv,e);if(gold<fee)throw new IllegalArgumentException("Insufficient gold");
-        boolean ok=random.nextInt(10000)<SoloEconomy.enhanceChance(e,misses);
-        int next=ok?e+1:e, blessing=ok?0:Math.min(10,misses+1);
-        try(var q=c.prepareStatement("UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?")){q.setInt(1,fee);q.setLong(2,id);q.setInt(3,fee);if(q.executeUpdate()!=1)throw new IllegalStateException("Gold changed");}
-        try(var q=c.prepareStatement(qty==1?"DELETE FROM character_inventory WHERE id=? AND character_id=?":"UPDATE character_inventory SET stack_count=stack_count-1 WHERE id=? AND character_id=?")){q.setLong(1,stone);q.setLong(2,id);if(q.executeUpdate()!=1)throw new IllegalStateException("Material changed");}
-        try(var q=c.prepareStatement("UPDATE character_inventory SET enhance_level=? WHERE id=? AND character_id=? AND enhance_level=?")){q.setInt(1,next);q.setLong(2,item);q.setLong(3,id);q.setInt(4,e);if(q.executeUpdate()!=1)throw new IllegalStateException("Equipment changed");}
-        try(var q=c.prepareStatement("INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(?,?,?) ON CONFLICT(instance_id) DO UPDATE SET misses=excluded.misses,character_id=excluded.character_id")){q.setLong(1,item);q.setLong(2,id);q.setInt(3,blessing);q.executeUpdate();}
-        tx.execute("COMMIT");return new Attempt(item,next,blessing,ok,fee,gold-fee,stoneTab,stoneSlot,wornSlot);
-      }catch(Exception ex){tx.execute("ROLLBACK");throw ex;}
+
+        validateEnhanceablePart(part, flag, enhancement);
+        return new UpgradeTarget(item, enhancement, itemLevel, gold, wornSlot);
+      }
+    }
+  }
+
+  private static void validateEnhanceablePart(String part, String flag, int enhancement) {
+    if (part == null
+        || !Set.of(
+                "MAIN_WEAPON",
+                "SUB_WEAPON",
+                "HEAD",
+                "UPPER",
+                "LOWER",
+                "HAND",
+                "FOOT",
+                "SHOULDER",
+                "BELT",
+                "EAR",
+                "NECK",
+                "FINGER",
+                "RING",
+                "BRACELET")
+            .contains(part)
+        || "false".equalsIgnoreCase(flag)
+        || "0".equals(flag)
+        || enhancement < 0
+        || enhancement >= 20) {
+      throw new IllegalArgumentException("Unsupported part or at cap");
+    }
+  }
+
+  private static EarnedMaterial readMaterial(
+      Connection connection, long id, int stoneSlot, long item) throws SQLException {
+    try (var currentFindCharacterInventory =
+        connection.prepareStatement(
+            "SELECT id,stack_count,tab FROM character_inventory WHERE character_id=? AND item_id=? AND slot_index=? AND equipped=0")) {
+      currentFindCharacterInventory.setLong(1, id);
+      currentFindCharacterInventory.setString(2, MATERIAL);
+      currentFindCharacterInventory.setInt(3, stoneSlot);
+      try (var currentRows = currentFindCharacterInventory.executeQuery()) {
+        if (!currentRows.next()) {
+          throw new IllegalArgumentException("No earned material");
+        }
+
+        long stone = currentRows.getLong(1);
+        int qty = currentRows.getInt(2);
+        int stoneTab = currentRows.getInt(3);
+        if (currentRows.next() || stone == item || qty < 1) {
+          throw new IllegalArgumentException("Invalid material");
+        }
+        return new EarnedMaterial(stone, qty, stoneTab);
+      }
+    }
+  }
+
+  private static int misses(Connection connection, long item, long id) throws SQLException {
+    try (var findSoloEnhanceBlessing =
+        connection.prepareStatement(
+            "SELECT misses FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?")) {
+      findSoloEnhanceBlessing.setLong(1, item);
+      findSoloEnhanceBlessing.setLong(2, id);
+      try (var localRows = findSoloEnhanceBlessing.executeQuery()) {
+        if (localRows.next()) {
+          return localRows.getInt(1);
+        }
+      }
+    }
+    return 0;
+  }
+
+  private static void debitGold(Connection connection, long id, int fee) throws SQLException {
+    try (var updateGameCharacter =
+        connection.prepareStatement(
+            "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?")) {
+      updateGameCharacter.setInt(1, fee);
+      updateGameCharacter.setLong(2, id);
+      updateGameCharacter.setInt(3, fee);
+      if (updateGameCharacter.executeUpdate() != 1) {
+        throw new IllegalStateException("Gold changed");
+      }
+    }
+  }
+
+  private static void consumeMaterial(Connection connection, long id, long stone, int qty)
+      throws SQLException {
+    try (var deleteCharacterInventory =
+        connection.prepareStatement(
+            qty == 1
+                ? "DELETE FROM character_inventory WHERE id=? AND character_id=?"
+                : "UPDATE character_inventory SET stack_count=stack_count-1 WHERE id=? AND character_id=?")) {
+      deleteCharacterInventory.setLong(1, stone);
+      deleteCharacterInventory.setLong(2, id);
+      if (deleteCharacterInventory.executeUpdate() != 1) {
+        throw new IllegalStateException("Material changed");
+      }
+    }
+  }
+
+  private static void updateEnhancement(Connection connection, long id, long item, int e, int next)
+      throws SQLException {
+    try (var updateCharacterInventory =
+        connection.prepareStatement(
+            "UPDATE character_inventory SET enhance_level=? WHERE id=? AND character_id=? AND enhance_level=?")) {
+      updateCharacterInventory.setInt(1, next);
+      updateCharacterInventory.setLong(2, item);
+      updateCharacterInventory.setLong(3, id);
+      updateCharacterInventory.setInt(4, e);
+      if (updateCharacterInventory.executeUpdate() != 1) {
+        throw new IllegalStateException("Equipment changed");
+      }
+    }
+  }
+
+  private static void saveBlessing(Connection connection, long id, long item, int blessing)
+      throws SQLException {
+    try (var insertSoloEnhanceBlessing =
+        connection.prepareStatement(
+            "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(?,?,?) ON CONFLICT(instance_id) DO UPDATE SET misses=excluded.misses,character_id=excluded.character_id")) {
+      insertSoloEnhanceBlessing.setLong(1, item);
+      insertSoloEnhanceBlessing.setLong(2, id);
+      insertSoloEnhanceBlessing.setInt(3, blessing);
+      insertSoloEnhanceBlessing.executeUpdate();
     }
   }
 }

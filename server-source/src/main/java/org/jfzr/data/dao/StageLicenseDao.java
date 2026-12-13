@@ -16,485 +16,469 @@ import org.jfzr.protocol.ItemHash;
 public final class StageLicenseDao {
   private final Database database;
 
-  public StageLicenseDao(Database var1) {
-    this.database = var1;
+  public StageLicenseDao(Database inputDatabase) {
+    this.database = inputDatabase;
   }
 
-  public List<StageLicenseDao.License> refresh(long var1) {
-    try {
-      List var64;
-      try (Connection var3 = this.database.open();
-           var tx = new org.jfzr.feature.WriteTxn(var3)) {
+  public List<StageLicenseDao.License> refresh(long refreshId) {
+    try (Connection connection = this.database.open();
+        var tx = new org.jfzr.feature.WriteTxn(connection)) {
+      List entries;
 
-        try {
-          int var4;
-          String var5;
-          try (PreparedStatement var6 = var3.prepareStatement(
-              "SELECT ch.level,ci.Id FROM game_character ch JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE ch.id=? ORDER BY ci.row_id LIMIT 1"
-            )) {
-            var6.setLong(1, var1);
-
-            try (ResultSet var7 = var6.executeQuery()) {
-              if (!var7.next()) {
-                tx.rollback();
-                return List.of();
-              }
-
-              var4 = var7.getInt(1);
-              var5 = var7.getString(2);
-            }
-          }
-
-          ArrayList var46 = new ArrayList();
-
-          try (PreparedStatement var47 = var3.prepareStatement(
-              "SELECT stage_id,difficulty,source FROM stage_default_license WHERE class_code='' OR class_code=?"
-            )) {
-            var47.setString(1, var5);
-
-            try (ResultSet var49 = var47.executeQuery()) {
-              while (var49.next()) {
-                var46.add(new String[]{var49.getString(1), var49.getString(2), "DEFAULT:" + var49.getString(3)});
-              }
-            }
-          }
-
-          boolean var48;
-          try (
-            Statement var50 = var3.createStatement();
-            ResultSet var9 = var50.executeQuery("SELECT value FROM gameplay_setting WHERE key='stage_license.level_unlock'");
-          ) {
-            var48 = var9.next() && Boolean.parseBoolean(var9.getString(1));
-          }
-
-          if (var48) {
-            try (
-              Statement var51 = var3.createStatement();
-              ResultSet var55 = var51.executeQuery(
-                "SELECT s.Id,s.MinimumLevelToGetLicense,s.OpenAllDifficultiesByLevelUp,r.difficulty,e.wire_value FROM StageInfo s JOIN stage_difficulty_rule r ON r.stage_id=s.Id JOIN stage_difficulty_enum e ON e.name=r.difficulty WHERE s.row_id=(SELECT MIN(s2.row_id) FROM StageInfo s2 WHERE s2.Id=s.Id) AND s.StageType='STAGE' ORDER BY s.row_id,e.wire_value"
-              );
-            ) {
-              HashSet var10 = new HashSet();
-
-              while (var55.next()) {
-                String var11 = var55.getString(1);
-                String var12 = var55.getString(2);
-                int var13 = positive(var12);
-                boolean allDifficulties = Boolean.parseBoolean(var55.getString(3));
-                if (var13 >= 0 && var4 >= var13 && (allDifficulties || var10.add(var11))) {
-                  var46.add(new String[]{var11, var55.getString(4), "LEVEL:" + var13});
-                }
-              }
-            }
-          }
-
-          try (
-            PreparedStatement var52 = var3.prepareStatement(
-              "SELECT Id,MinimumLevelToGetLicense FROM StageInfo WHERE StageType='VILLAGE' AND MinimumLevelToGetLicense IS NOT NULL ORDER BY row_id"
-            );
-            ResultSet var56 = var52.executeQuery();
-          ) {
-            while (var56.next()) {
-              int var61 = positive(var56.getString(2));
-              if (var61 >= 0 && var4 >= var61) {
-                var46.add(new String[]{var56.getString(1), "NORMAL", "VILLAGE_LEVEL:" + var61});
-              }
-            }
-          }
-
-          try (PreparedStatement var53 = var3.prepareStatement(
-              "SELECT DISTINCT r.stage_id,r.difficulty,r.quest_id,r.event FROM quest_stage_license_reward r WHERE EXISTS(SELECT 1 FROM character_quest_history h WHERE h.character_id=? AND h.quest_id=r.quest_id) OR (r.event='ACCEPT' AND EXISTS(SELECT 1 FROM character_quest q WHERE q.character_id=? AND q.quest_id=r.quest_id AND q.state IN ('ACCEPTED','COMPLETABLE','COMPLETED')))"
-            )) {
-            var53.setLong(1, var1);
-            var53.setLong(2, var1);
-
-            try (ResultSet var57 = var53.executeQuery()) {
-              while (var57.next()) {
-                var46.add(new String[]{var57.getString(1), var57.getString(2), "QUEST:" + var57.getString(3) + ":" + var57.getString(4)});
-              }
-            }
-          }
-
-          HashSet var54 = new HashSet();
-
-          try (PreparedStatement var58 = var3.prepareStatement("SELECT stage_id,difficulty FROM character_stage_license WHERE character_id=?")) {
-            var58.setLong(1, var1);
-
-            try (ResultSet var62 = var58.executeQuery()) {
-              while (var62.next()) {
-                var54.add(var62.getString(1) + "\u0000" + var62.getString(2));
-              }
-            }
-          }
-
-          for (String[] var63 : (java.lang.Iterable<String[]>)(java.lang.Iterable<?>)(var46)) {
-            if (var54.add(var63[0] + "\u0000" + var63[1])) {
-              grant(var3, var1, var63[0], var63[1], var63[2]);
-            }
-          }
-
-          List var60 = list(var3, var1);
-          tx.commit();
-          var64 = var60;
-        } catch (Exception var43) {
-          tx.rollback();
-          throw var43;
+      try {
+        int number;
+        String text;
+        LicenseCharacter character = readLicenseCharacter(connection, tx, refreshId);
+        if (character == null) {
+          return List.of();
         }
+        number = character.level();
+        text = character.classCode();
+
+        ArrayList currentEntries = readAutomaticStageLicenses(connection, text, number);
+
+        appendQuestStageLicenses(connection, refreshId, currentEntries);
+
+        HashSet currentMembers = new HashSet();
+
+        readAlreadyGrantedLicenses(connection, refreshId, currentMembers);
+
+        for (String[] parts :
+            (java.lang.Iterable<String[]>) (java.lang.Iterable<?>) (currentEntries)) {
+          if (currentMembers.add(parts[0] + "\u0000" + parts[1])) {
+            grant(connection, refreshId, parts[0], parts[1], parts[2]);
+          }
+        }
+
+        List localEntries = list(connection, refreshId);
+        tx.commit();
+        entries = localEntries;
+      } catch (Exception failure) {
+        tx.rollback();
+        throw failure;
       }
 
-      return var64;
-    } catch (Exception var45) {
-      throw new IllegalStateException("Refresh stage licenses failed", var45);
+      return entries;
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Refresh stage licenses failed", currentFailure);
     }
   }
 
-  private static void grant(Connection var0, long var1, String var3, String var4, String var5) throws Exception {
-    try (PreparedStatement var6 = var0.prepareStatement(
-        "SELECT 1 FROM StageInfo WHERE Id=? AND EXISTS(SELECT 1 FROM stage_difficulty_enum WHERE name=?) LIMIT 1"
-      )) {
-      var6.setString(1, var3);
-      var6.setString(2, var4);
+  private ArrayList readAutomaticStageLicenses(Connection connection, String text, int number)
+      throws Exception {
+    ArrayList currentEntries = new ArrayList();
 
-      try (ResultSet var7 = var6.executeQuery()) {
-        if (!var7.next()) {
+    try (PreparedStatement findStageDefaultLicense =
+        connection.prepareStatement(
+            "SELECT stage_id,difficulty,source FROM stage_default_license WHERE class_code=''"
+                + " OR class_code=?")) {
+      findStageDefaultLicense.setString(1, text);
+
+      try (ResultSet currentRows = findStageDefaultLicense.executeQuery()) {
+        while (currentRows.next()) {
+          currentEntries.add(
+              new String[] {
+                currentRows.getString(1),
+                currentRows.getString(2),
+                "DEFAULT:" + currentRows.getString(3)
+              });
+        }
+      }
+    }
+
+    boolean enabled;
+    try (Statement statement = connection.createStatement();
+        ResultSet localRows =
+            statement.executeQuery(
+                "SELECT value FROM gameplay_setting WHERE"
+                    + " key='stage_license.level_unlock'"); ) {
+      enabled = localRows.next() && Boolean.parseBoolean(localRows.getString(1));
+    }
+
+    if (enabled) {
+      try (Statement currentStatement = connection.createStatement();
+          ResultSet rows2 =
+              currentStatement.executeQuery(
+                  "SELECT"
+                      + (" s.Id,s.MinimumLevelToGetLicense,s.OpenAllDifficultiesByLevelUp,r.diffi"
+                          + "culty,e.wire_value")
+                      + " FROM StageInfo s JOIN stage_difficulty_rule r ON r.stage_id=s.Id"
+                      + " JOIN stage_difficulty_enum e ON e.name=r.difficulty WHERE"
+                      + " s.row_id=(SELECT MIN(s2.row_id) FROM StageInfo s2 WHERE s2.Id=s.Id)"
+                      + " AND s.StageType='STAGE' ORDER BY s.row_id,e.wire_value"); ) {
+        HashSet members = new HashSet();
+
+        while (rows2.next()) {
+          String currentText = rows2.getString(1);
+          String localText = rows2.getString(2);
+          int currentPositive = positive(localText);
+          boolean allDifficulties = Boolean.parseBoolean(rows2.getString(3));
+          if (currentPositive >= 0
+              && number >= currentPositive
+              && (allDifficulties || members.add(currentText))) {
+            currentEntries.add(
+                new String[] {currentText, rows2.getString(4), "LEVEL:" + currentPositive});
+          }
+        }
+      }
+    }
+
+    try (PreparedStatement findStageInfo =
+            connection.prepareStatement(
+                "SELECT Id,MinimumLevelToGetLicense FROM StageInfo WHERE StageType='VILLAGE'"
+                    + " AND MinimumLevelToGetLicense IS NOT NULL ORDER BY row_id");
+        ResultSet rows3 = findStageInfo.executeQuery(); ) {
+      while (rows3.next()) {
+        int localPositive = positive(rows3.getString(2));
+        if (localPositive >= 0 && number >= localPositive) {
+          currentEntries.add(
+              new String[] {rows3.getString(1), "NORMAL", "VILLAGE_LEVEL:" + localPositive});
+        }
+      }
+    }
+    return currentEntries;
+  }
+
+  private static void grant(
+      Connection connection,
+      long grantId,
+      String grantKey,
+      String inputGrantKey,
+      String localGrantKey)
+      throws Exception {
+    try (PreparedStatement findStageInfo =
+        connection.prepareStatement(
+            "SELECT 1 FROM StageInfo WHERE Id=? AND EXISTS(SELECT 1 FROM stage_difficulty_enum"
+                + " WHERE name=?) LIMIT 1")) {
+      findStageInfo.setString(1, grantKey);
+      findStageInfo.setString(2, inputGrantKey);
+
+      try (ResultSet rows = findStageInfo.executeQuery()) {
+        if (!rows.next()) {
           return;
         }
       }
     }
 
-    try (PreparedStatement var16 = var0.prepareStatement(
-        "INSERT OR IGNORE INTO character_stage_license(character_id,stage_id,difficulty,oid,license_type,source) SELECT ?,?,?,COALESCE(MAX(oid),0)+1,0,? FROM character_stage_license"
-      )) {
-      var16.setLong(1, var1);
-      var16.setString(2, var3);
-      var16.setString(3, var4);
-      var16.setString(4, var5);
-      var16.executeUpdate();
+    try (PreparedStatement insertCharacterStageLicense =
+        connection.prepareStatement(
+            "INSERT OR IGNORE INTO"
+                + " character_stage_license(character_id,stage_id,difficulty,oid,license_type,source)"
+                + " SELECT ?,?,?,COALESCE(MAX(oid),0)+1,0,? FROM character_stage_license")) {
+      insertCharacterStageLicense.setLong(1, grantId);
+      insertCharacterStageLicense.setString(2, grantKey);
+      insertCharacterStageLicense.setString(3, inputGrantKey);
+      insertCharacterStageLicense.setString(4, localGrantKey);
+      insertCharacterStageLicense.executeUpdate();
     }
   }
 
-  private static List<StageLicenseDao.License> list(Connection var0, long var1) throws Exception {
-    TreeMap var3 = new TreeMap();
+  private static List<StageLicenseDao.License> list(Connection connection, long listId)
+      throws Exception {
+    TreeMap sortedLookup = new TreeMap();
 
-    try (PreparedStatement var4 = var0.prepareStatement(
-        "SELECT l.stage_id,l.difficulty,e.wire_value,l.oid,l.license_type FROM character_stage_license l JOIN stage_difficulty_enum e ON e.name=l.difficulty WHERE l.character_id=? ORDER BY e.wire_value,l.oid"
-      )) {
-      var4.setLong(1, var1);
+    try (PreparedStatement findCharacterStageLicense =
+        connection.prepareStatement(
+            "SELECT l.stage_id,l.difficulty,e.wire_value,l.oid,l.license_type FROM"
+                + " character_stage_license l JOIN stage_difficulty_enum e ON e.name=l.difficulty"
+                + " WHERE l.character_id=? ORDER BY e.wire_value,l.oid")) {
+      findCharacterStageLicense.setLong(1, listId);
 
-      try (ResultSet var5 = var4.executeQuery()) {
-        while (var5.next()) {
-          var3.put(var5.getString(1), new StageLicenseDao.License(var5.getString(1), var5.getString(2), var5.getInt(3), var5.getLong(4), var5.getInt(5)));
+      try (ResultSet rows = findCharacterStageLicense.executeQuery()) {
+        while (rows.next()) {
+          sortedLookup.put(
+              rows.getString(1),
+              new StageLicenseDao.License(
+                  rows.getString(1),
+                  rows.getString(2),
+                  rows.getInt(3),
+                  rows.getLong(4),
+                  rows.getInt(5)));
         }
       }
     }
 
-    return List.copyOf(var3.values());
+    return List.copyOf(sortedLookup.values());
   }
 
-  public StageLicenseDao.Stage stageByHash(int var1) {
-    try {
-      StageLicenseDao.Stage var14;
-      try (
-        Connection var2 = this.database.open();
-        Statement var3 = var2.createStatement();
-        ResultSet var4 = var3.executeQuery(
-          "SELECT Id,row_id,StageType,MinimumLevelToGetLicense,EnterLevelRange,OpenAllDifficultiesByLevelUp FROM StageInfo ORDER BY row_id"
-        );
-      ) {
-        StageLicenseDao.Stage var5 = null;
+  public StageLicenseDao.Stage stageByHash(int stageByHashIndex) {
+    try (Connection connection = this.database.open();
+        Statement statement = connection.createStatement();
+        ResultSet rows =
+            statement.executeQuery(
+                "SELECT"
+                    + " Id,row_id,StageType,MinimumLevelToGetLicense,EnterLevelRange,OpenAllDifficultiesByLevelUp"
+                    + " FROM StageInfo ORDER BY row_id"); ) {
+      StageLicenseDao.Stage currentStage;
 
-        while (var4.next()) {
-          String var6 = var4.getString(1);
-          if (var6 != null && ItemHash.of(var6) == var1) {
-            if (var5 != null && !var5.id().equals(var6)) {
-              throw new IllegalStateException("Ambiguous stage hash");
-            }
+      StageLicenseDao.Stage localStage = null;
 
-            if (var5 == null) {
-              var5 = new StageLicenseDao.Stage(
-                var6, var4.getInt(2), var4.getString(3), var4.getString(4), var4.getString(5), Boolean.parseBoolean(var4.getString(6))
-              );
-            }
+      while (rows.next()) {
+        String text = rows.getString(1);
+        if (text != null && ItemHash.of(text) == stageByHashIndex) {
+          if (localStage != null && !localStage.id().equals(text)) {
+            throw new IllegalStateException("Ambiguous stage hash");
+          }
+
+          if (localStage == null) {
+            localStage =
+                new StageLicenseDao.Stage(
+                    text,
+                    rows.getInt(2),
+                    rows.getString(3),
+                    rows.getString(4),
+                    rows.getString(5),
+                    Boolean.parseBoolean(rows.getString(6)));
           }
         }
-
-        var14 = var5;
       }
 
-      return var14;
-    } catch (SQLException var13) {
-      throw new IllegalStateException("Resolve stage hash failed", var13);
+      currentStage = localStage;
+
+      return currentStage;
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Resolve stage hash failed", sqlFailure);
     }
   }
 
-  public String difficulty(int var1) {
+  public String difficulty(int difficultyIndex) {
     try {
-      String var5;
-      try (
-        Connection var2 = this.database.open();
-        PreparedStatement var3 = var2.prepareStatement("SELECT name FROM stage_difficulty_enum WHERE wire_value=?");
-      ) {
-        var3.setInt(1, var1);
+      String text;
+      try (Connection connection = this.database.open();
+          PreparedStatement findStageDifficultyEnum =
+              connection.prepareStatement(
+                  "SELECT name FROM stage_difficulty_enum WHERE wire_value=?"); ) {
+        findStageDifficultyEnum.setInt(1, difficultyIndex);
 
-        try (ResultSet var4 = var3.executeQuery()) {
-          var5 = var4.next() ? var4.getString(1) : null;
+        try (ResultSet rows = findStageDifficultyEnum.executeQuery()) {
+          text = rows.next() ? rows.getString(1) : null;
         }
       }
 
-      return var5;
-    } catch (SQLException var13) {
-      throw new IllegalStateException("Read difficulty enum failed", var13);
+      return text;
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read difficulty enum failed", sqlFailure);
     }
   }
 
-  public boolean recordClear(long var1, String var3, String var4, String var5) {
-    if (var3 != null && !var3.isBlank()) {
-      try {
-        boolean var41;
-        try (
-          Connection var6 = this.database.open();
-          Statement var7 = var6.createStatement();
-        ) {
-          var7.execute("BEGIN IMMEDIATE");
-
-          try {
-            int var8;
-            try (PreparedStatement var9 = var6.prepareStatement(
-                "SELECT e.wire_value FROM stage_difficulty_rule r JOIN stage_difficulty_enum e ON e.name=r.difficulty WHERE r.stage_id=? AND r.difficulty=?"
-              )) {
-              var9.setString(1, var4);
-              var9.setString(2, var5);
-
-              try (ResultSet var10 = var9.executeQuery()) {
-                if (!var10.next()) {
-                  throw new IllegalArgumentException("Unconfigured cleared difficulty");
-                }
-
-                var8 = var10.getInt(1);
-              }
-            }
-
-            try (PreparedStatement var34 = var6.prepareStatement(
-                "SELECT 1 FROM character_stage_license l JOIN stage_difficulty_enum e ON e.name=l.difficulty WHERE l.character_id=? AND l.stage_id=? AND e.wire_value>=? LIMIT 1"
-              )) {
-              var34.setLong(1, var1);
-              var34.setString(2, var4);
-              var34.setInt(3, var8);
-
-              try (ResultSet var36 = var34.executeQuery()) {
-                if (!var36.next()) {
-                  var7.execute("ROLLBACK");
-                  return false;
-                }
-              }
-            }
-
-            String var35 = null;
-
-            try (PreparedStatement var37 = var6.prepareStatement(
-                "SELECT r.difficulty FROM stage_difficulty_rule r JOIN stage_difficulty_enum e ON e.name=r.difficulty WHERE r.stage_id=? AND e.wire_value>? ORDER BY e.wire_value LIMIT 1"
-              )) {
-              var37.setString(1, var4);
-              var37.setInt(2, var8);
-
-              try (ResultSet var39 = var37.executeQuery()) {
-                if (var39.next()) {
-                  var35 = var39.getString(1);
-                }
-              }
-            }
-
-            int var38;
-            try (PreparedStatement var40 = var6.prepareStatement(
-                "INSERT OR IGNORE INTO character_stage_clear(character_id,run_id,stage_id,difficulty,next_difficulty) VALUES(?,?,?,?,?)"
-              )) {
-              var40.setLong(1, var1);
-              var40.setString(2, var3);
-              var40.setString(3, var4);
-              var40.setString(4, var5);
-              var40.setString(5, var35);
-              var38 = var40.executeUpdate();
-            }
-
-            if (var38 > 0 && var35 != null) {
-              grant(var6, var1, var4, var35, "CLEAR:" + var3 + ":" + var5);
-            }
-
-            var7.execute("COMMIT");
-            var41 = var38 > 0;
-          } catch (Exception var30) {
-            var7.execute("ROLLBACK");
-            throw var30;
-          }
-        }
-
-        return var41;
-      } catch (Exception var33) {
-        throw new IllegalStateException("Record stage clear failed", var33);
-      }
-    } else {
+  public boolean recordClear(
+      long recordClearId,
+      String recordClearKey,
+      String inputRecordClearKey,
+      String localRecordClearKey) {
+    if (!(recordClearKey != null && !recordClearKey.isBlank())) {
       throw new IllegalArgumentException("Clear requires a run identity");
     }
+
+    try (Connection connection = this.database.open();
+        Statement statement = connection.createStatement(); ) {
+      boolean enabled;
+
+      statement.execute("BEGIN IMMEDIATE");
+
+      try {
+        int number;
+        number = readClearedDifficulty(connection, inputRecordClearKey, localRecordClearKey);
+
+        if (!canRecordClear(connection, statement, recordClearId, inputRecordClearKey, number)) {
+          return false;
+        }
+
+        String text = null;
+
+        text = readNextClearDifficulty(connection, inputRecordClearKey, number);
+
+        int currentNumber;
+        try (PreparedStatement insertCharacterStageClear =
+            connection.prepareStatement(
+                "INSERT OR IGNORE INTO"
+                    + " character_stage_clear(character_id,run_id,stage_id,difficulty,next_difficulty)"
+                    + " VALUES(?,?,?,?,?)")) {
+          insertCharacterStageClear.setLong(1, recordClearId);
+          insertCharacterStageClear.setString(2, recordClearKey);
+          insertCharacterStageClear.setString(3, inputRecordClearKey);
+          insertCharacterStageClear.setString(4, localRecordClearKey);
+          insertCharacterStageClear.setString(5, text);
+          currentNumber = insertCharacterStageClear.executeUpdate();
+        }
+
+        if (currentNumber > 0 && text != null) {
+          grant(
+              connection,
+              recordClearId,
+              inputRecordClearKey,
+              text,
+              "CLEAR:" + recordClearKey + ":" + localRecordClearKey);
+        }
+
+        statement.execute("COMMIT");
+        enabled = currentNumber > 0;
+      } catch (Exception failure) {
+        statement.execute("ROLLBACK");
+        throw failure;
+      }
+
+      return enabled;
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Record stage clear failed", currentFailure);
+    }
   }
 
-  public boolean allowed(long var1, String var3, String var4) {
-    List<StageLicenseDao.License> var5 = this.refresh(var1);
+  public boolean allowed(long allowedId, String allowedKey, String inputAllowedKey) {
+    List<StageLicenseDao.License> licenseList = this.refresh(allowedId);
 
     try {
-      boolean var10;
-      try (
-        Connection var6 = this.database.open();
-        PreparedStatement var7 = var6.prepareStatement(
-          "SELECT e.wire_value FROM stage_difficulty_rule r JOIN stage_difficulty_enum e ON e.name=r.difficulty WHERE r.stage_id=? AND r.difficulty=?"
-        );
-      ) {
-        var7.setString(1, var3);
-        var7.setString(2, var4);
+      boolean enabled;
+      try (Connection connection = this.database.open();
+          PreparedStatement findStageDifficultyRule =
+              connection.prepareStatement(
+                  "SELECT e.wire_value FROM stage_difficulty_rule r JOIN stage_difficulty_enum e ON"
+                      + " e.name=r.difficulty WHERE r.stage_id=? AND r.difficulty=?"); ) {
+        findStageDifficultyRule.setString(1, allowedKey);
+        findStageDifficultyRule.setString(2, inputAllowedKey);
 
-        try (ResultSet var8 = var7.executeQuery()) {
-          if (!var8.next()) {
+        try (ResultSet rows = findStageDifficultyRule.executeQuery()) {
+          if (!rows.next()) {
             return false;
           }
 
-          int var9 = var8.getInt(1);
-          var10 = var5.stream().anyMatch(var2 -> var2.stageId().equals(var3) && var2.wire() >= var9);
+          int number = rows.getInt(1);
+          enabled =
+              licenseList.stream()
+                  .anyMatch(
+                      inputLicense ->
+                          inputLicense.stageId().equals(allowedKey)
+                              && inputLicense.wire() >= number);
         }
       }
 
-      return var10;
-    } catch (SQLException var17) {
-      throw new IllegalStateException("Validate stage license failed", var17);
+      return enabled;
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Validate stage license failed", sqlFailure);
     }
   }
 
-  public void recordEntry(long var1, String var3, String var4, String var5) {
-    this.recordEntry(var1, var3, var4, var5, null);
+  public void recordEntry(
+      long recordEntryId,
+      String recordEntryKey,
+      String inputRecordEntryKey,
+      String localRecordEntryKey) {
+    this.recordEntry(recordEntryId, recordEntryKey, inputRecordEntryKey, localRecordEntryKey, null);
   }
 
-  public void recordEntry(long var1, String var3, String var4, String var5, StageLicenseDao.ReturnPoint var6) {
-    if (var6 == null || var6.characterId() == var1 && var6.village().equals(var5)) {
-      try {
-        try (
-          Connection var7 = this.database.open();
-          PreparedStatement var8 = var7.prepareStatement(
-            "INSERT INTO character_dungeon_entry(character_id,stage_id,difficulty,origin_village,origin_sector,origin_x,origin_y,origin_z) VALUES(?,?,?,?,?,?,?,?)"
-          );
-        ) {
-          var8.setLong(1, var1);
-          var8.setString(2, var3);
-          var8.setString(3, var4);
-          var8.setString(4, var5);
-          var8.setString(5, var6 == null ? null : var6.sector());
-          if (var6 == null) {
-            for (int var9 = 6; var9 <= 8; var9++) {
-              var8.setNull(var9, 7);
-            }
-          } else {
-            var8.setFloat(6, var6.x());
-            var8.setFloat(7, var6.y());
-            var8.setFloat(8, var6.z());
+  public void recordEntry(
+      long recordEntryId,
+      String recordEntryKey,
+      String inputRecordEntryKey,
+      String localRecordEntryKey,
+      StageLicenseDao.ReturnPoint returnPoint) {
+    if (returnPoint == null
+        || returnPoint.characterId() == recordEntryId
+            && returnPoint.village().equals(localRecordEntryKey)) {
+      try (Connection connection = this.database.open();
+          PreparedStatement insertCharacterDungeonEntry =
+              connection.prepareStatement(
+                  "INSERT INTO"
+                      + (" character_dungeon_entry(character_id,stage_id,difficulty,origin_villag"
+                          + "e,origin_sector,origin_x,origin_y,origin_z)")
+                      + " VALUES(?,?,?,?,?,?,?,?)"); ) {
+        insertCharacterDungeonEntry.setLong(1, recordEntryId);
+        insertCharacterDungeonEntry.setString(2, recordEntryKey);
+        insertCharacterDungeonEntry.setString(3, inputRecordEntryKey);
+        insertCharacterDungeonEntry.setString(4, localRecordEntryKey);
+        insertCharacterDungeonEntry.setString(5, returnPoint == null ? null : returnPoint.sector());
+        if (returnPoint == null) {
+          for (int index = 6; index <= 8; index++) {
+            insertCharacterDungeonEntry.setNull(index, 7);
           }
-
-          var8.executeUpdate();
+        } else {
+          insertCharacterDungeonEntry.setFloat(6, returnPoint.x());
+          insertCharacterDungeonEntry.setFloat(7, returnPoint.y());
+          insertCharacterDungeonEntry.setFloat(8, returnPoint.z());
         }
-      } catch (SQLException var15) {
-        throw new IllegalStateException("Record dungeon entry failed", var15);
+
+        insertCharacterDungeonEntry.executeUpdate();
+      } catch (SQLException sqlFailure) {
+        throw new IllegalStateException("Record dungeon entry failed", sqlFailure);
       }
     } else {
       throw new IllegalArgumentException("Departure point belongs to another character or village");
     }
   }
 
-  public StageLicenseDao.ReturnPoint latestOriginPoint(long var1, String var3) {
+  public StageLicenseDao.ReturnPoint latestOriginPoint(
+      long latestOriginPointId, String latestOriginPointKey) {
     try {
-      Object var7;
-      try (
-        Connection var4 = this.database.open();
-        PreparedStatement var5 = var4.prepareStatement(
-          "SELECT origin_village,origin_sector,origin_x,origin_y,origin_z FROM character_dungeon_entry WHERE character_id=? AND origin_village IS NOT NULL AND origin_village<>'' ORDER BY id DESC LIMIT 1"
-        );
-      ) {
-        var5.setLong(1, var1);
+      Object currentValue;
+      try (Connection connection = this.database.open();
+          PreparedStatement findCharacterDungeonEntry =
+              connection.prepareStatement(
+                  "SELECT origin_village,origin_sector,origin_x,origin_y,origin_z FROM"
+                      + " character_dungeon_entry WHERE character_id=? AND origin_village IS NOT"
+                      + " NULL AND origin_village<>'' ORDER BY id DESC LIMIT 1"); ) {
+        findCharacterDungeonEntry.setLong(1, latestOriginPointId);
 
-        try (ResultSet var6 = var5.executeQuery()) {
-          if (var6.next() && Objects.equals(var3, var6.getString(1)) && var6.getString(2) != null) {
-            for (int var23 = 3; var23 <= 5; var23++) {
-              if (var6.getObject(var23) == null || !Float.isFinite(var6.getFloat(var23))) {
-                return null;
-              }
-            }
-
-            String var24 = var6.getString(2);
-
-            try (PreparedStatement var25 = var4.prepareStatement(
-                "SELECT 1 FROM StageInfo t JOIN Sector s ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT) WHERE t.Id=? AND t.StageType='VILLAGE' AND s.Id=? LIMIT 1"
-              )) {
-              var25.setString(1, var3);
-              var25.setString(2, var24);
-
-              try (ResultSet var9 = var25.executeQuery()) {
-                if (!var9.next()) {
-                  return null;
-                }
-              }
-            }
-
-            return new StageLicenseDao.ReturnPoint(var1, var3, var24, var6.getFloat(3), var6.getFloat(4), var6.getFloat(5));
+        try (ResultSet rows = findCharacterDungeonEntry.executeQuery()) {
+          if (rows.next()
+              && Objects.equals(latestOriginPointKey, rows.getString(1))
+              && rows.getString(2) != null) {
+            return mapLatestOriginPoint(
+                connection, latestOriginPointId, latestOriginPointKey, rows);
           }
 
-          var7 = null;
+          currentValue = null;
         }
       }
 
-      return (StageLicenseDao.ReturnPoint)var7;
-    } catch (SQLException var22) {
-      throw new IllegalStateException("Read dungeon departure coordinates failed", var22);
+      return (StageLicenseDao.ReturnPoint) currentValue;
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read dungeon departure coordinates failed", sqlFailure);
     }
   }
 
-  public String latestOriginVillage(long var1) {
+  public String latestOriginVillage(long latestOriginVillageId) {
     try {
-      String var6;
-      try (
-        Connection var3 = this.database.open();
-        PreparedStatement var4 = var3.prepareStatement(
-          "SELECT origin_village FROM character_dungeon_entry WHERE character_id=? AND origin_village IS NOT NULL AND origin_village<>'' ORDER BY id DESC LIMIT 1"
-        );
-      ) {
-        var4.setLong(1, var1);
+      String text;
+      try (Connection connection = this.database.open();
+          PreparedStatement findCharacterDungeonEntry =
+              connection.prepareStatement(
+                  "SELECT origin_village FROM character_dungeon_entry WHERE character_id=? AND"
+                      + " origin_village IS NOT NULL AND origin_village<>'' ORDER BY id DESC LIMIT"
+                      + " 1"); ) {
+        findCharacterDungeonEntry.setLong(1, latestOriginVillageId);
 
-        try (ResultSet var5 = var4.executeQuery()) {
-          var6 = var5.next() ? var5.getString(1) : null;
+        try (ResultSet rows = findCharacterDungeonEntry.executeQuery()) {
+          text = rows.next() ? rows.getString(1) : null;
         }
       }
 
-      return var6;
-    } catch (SQLException var14) {
-      throw new IllegalStateException("Read latest origin village failed", var14);
+      return text;
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read latest origin village failed", sqlFailure);
     }
   }
 
-  private static int positive(String var0) {
+  private static int positive(String positiveKey) {
     try {
-      return Integer.parseInt(var0);
-    } catch (Exception var2) {
+      return Integer.parseInt(positiveKey);
+    } catch (Exception failure) {
       return -1;
     }
   }
 
-  public static record License(String stageId, String difficulty, int wire, long oid, int type) {
-  }
+  public static record License(String stageId, String difficulty, int wire, long oid, int type) {}
 
-  public static record ReturnPoint(long characterId, String village, String sector, float x, float y, float z) {
+  public static record ReturnPoint(
+      long characterId, String village, String sector, float x, float y, float z) {
     public ReturnPoint(long characterId, String village, String sector, float x, float y, float z) {
       if (characterId > 0L
-        && village != null
-        && !village.isBlank()
-        && sector != null
-        && !sector.isBlank()
-        && Float.isFinite(x)
-        && Float.isFinite(y)
-        && Float.isFinite(z)) {
+          && village != null
+          && !village.isBlank()
+          && sector != null
+          && !sector.isBlank()
+          && Float.isFinite(x)
+          && Float.isFinite(y)
+          && Float.isFinite(z)) {
         this.characterId = characterId;
         this.village = village;
         this.sector = sector;
@@ -507,10 +491,178 @@ public final class StageLicenseDao {
     }
 
     public float[] position() {
-      return new float[]{this.x, this.y, this.z};
+      return new float[] {this.x, this.y, this.z};
     }
   }
 
-  public static record Stage(String id, int row, String type, String minimumLevel, String enterLevels, boolean openAll) {
+  public static record Stage(
+      String id, int row, String type, String minimumLevel, String enterLevels, boolean openAll) {}
+
+  private static boolean isKnownVillageSector(
+      Connection connection, String latestOriginPointKey, String text) throws SQLException {
+    try (PreparedStatement findStageInfo =
+        connection.prepareStatement(
+            "SELECT 1 FROM StageInfo t JOIN Sector s ON s._parent_table='StageInfo' AND"
+                + " s._parent_row_id=CAST(t.row_id AS TEXT) WHERE t.Id=? AND"
+                + " t.StageType='VILLAGE' AND s.Id=? LIMIT 1")) {
+      findStageInfo.setString(1, latestOriginPointKey);
+      findStageInfo.setString(2, text);
+
+      try (ResultSet currentRows = findStageInfo.executeQuery()) {
+        return currentRows.next();
+      }
+    }
+  }
+
+  private static LicenseCharacter readLicenseCharacter(
+      Connection connection, org.jfzr.feature.WriteTxn tx, long refreshId) throws SQLException {
+    try (PreparedStatement findGameCharacter =
+        connection.prepareStatement(
+            "SELECT ch.level,ci.Id FROM game_character ch JOIN ClassInfo ci ON"
+                + " CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE ch.id=? ORDER BY"
+                + " ci.row_id LIMIT 1")) {
+      findGameCharacter.setLong(1, refreshId);
+
+      try (ResultSet rows = findGameCharacter.executeQuery()) {
+        if (!rows.next()) {
+          tx.rollback();
+          return null;
+        }
+
+        return new LicenseCharacter(rows.getInt(1), rows.getString(2));
+      }
+    }
+  }
+
+  private record LicenseCharacter(int level, String classCode) {}
+
+  private static void appendQuestStageLicenses(
+      Connection connection, long refreshId, ArrayList currentEntries) throws SQLException {
+    try (PreparedStatement findQuestStageLicenseReward =
+        connection.prepareStatement(
+            "SELECT DISTINCT r.stage_id,r.difficulty,r.quest_id,r.event FROM"
+                + " quest_stage_license_reward r WHERE EXISTS(SELECT 1 FROM"
+                + " character_quest_history h WHERE h.character_id=? AND"
+                + " h.quest_id=r.quest_id) OR (r.event='ACCEPT' AND EXISTS(SELECT 1 FROM"
+                + " character_quest q WHERE q.character_id=? AND q.quest_id=r.quest_id AND"
+                + " q.state IN ('ACCEPTED','COMPLETABLE','COMPLETED')))")) {
+      findQuestStageLicenseReward.setLong(1, refreshId);
+      findQuestStageLicenseReward.setLong(2, refreshId);
+
+      try (ResultSet rows4 = findQuestStageLicenseReward.executeQuery()) {
+        while (rows4.next()) {
+          currentEntries.add(
+              new String[] {
+                rows4.getString(1),
+                rows4.getString(2),
+                "QUEST:" + rows4.getString(3) + ":" + rows4.getString(4)
+              });
+        }
+      }
+    }
+  }
+
+  private static void readAlreadyGrantedLicenses(
+      Connection connection, long refreshId, HashSet currentMembers) throws SQLException {
+    try (PreparedStatement findCharacterStageLicense =
+        connection.prepareStatement(
+            "SELECT stage_id,difficulty FROM character_stage_license WHERE character_id=?")) {
+      findCharacterStageLicense.setLong(1, refreshId);
+
+      try (ResultSet rows5 = findCharacterStageLicense.executeQuery()) {
+        while (rows5.next()) {
+          currentMembers.add(rows5.getString(1) + "\u0000" + rows5.getString(2));
+        }
+      }
+    }
+  }
+
+  private static int readClearedDifficulty(
+      Connection connection, String inputRecordClearKey, String localRecordClearKey)
+      throws SQLException {
+    try (PreparedStatement findStageDifficultyRule =
+        connection.prepareStatement(
+            "SELECT e.wire_value FROM stage_difficulty_rule r JOIN stage_difficulty_enum e"
+                + " ON e.name=r.difficulty WHERE r.stage_id=? AND r.difficulty=?")) {
+      findStageDifficultyRule.setString(1, inputRecordClearKey);
+      findStageDifficultyRule.setString(2, localRecordClearKey);
+
+      try (ResultSet rows = findStageDifficultyRule.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Unconfigured cleared difficulty");
+        }
+
+        return rows.getInt(1);
+      }
+    }
+  }
+
+  private static boolean canRecordClear(
+      Connection connection,
+      Statement statement,
+      long recordClearId,
+      String inputRecordClearKey,
+      int number)
+      throws SQLException {
+    try (PreparedStatement findCharacterStageLicense =
+        connection.prepareStatement(
+            "SELECT 1 FROM character_stage_license l JOIN stage_difficulty_enum e ON"
+                + " e.name=l.difficulty WHERE l.character_id=? AND l.stage_id=? AND"
+                + " e.wire_value>=? LIMIT 1")) {
+      findCharacterStageLicense.setLong(1, recordClearId);
+      findCharacterStageLicense.setString(2, inputRecordClearKey);
+      findCharacterStageLicense.setInt(3, number);
+
+      try (ResultSet currentRows = findCharacterStageLicense.executeQuery()) {
+        if (!currentRows.next()) {
+          statement.execute("ROLLBACK");
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  private static String readNextClearDifficulty(
+      Connection connection, String inputRecordClearKey, int number) throws SQLException {
+    try (PreparedStatement currentFindStageDifficultyRule =
+        connection.prepareStatement(
+            "SELECT r.difficulty FROM stage_difficulty_rule r JOIN stage_difficulty_enum e"
+                + " ON e.name=r.difficulty WHERE r.stage_id=? AND e.wire_value>? ORDER BY"
+                + " e.wire_value LIMIT 1")) {
+      currentFindStageDifficultyRule.setString(1, inputRecordClearKey);
+      currentFindStageDifficultyRule.setInt(2, number);
+
+      try (ResultSet localRows = currentFindStageDifficultyRule.executeQuery()) {
+        if (localRows.next()) {
+          return localRows.getString(1);
+        }
+      }
+    }
+    return null;
+  }
+
+  private static StageLicenseDao.ReturnPoint mapLatestOriginPoint(
+      Connection connection, long latestOriginPointId, String latestOriginPointKey, ResultSet rows)
+      throws SQLException {
+    for (int index = 3; index <= 5; index++) {
+      if (rows.getObject(index) == null || !Float.isFinite(rows.getFloat(index))) {
+        return null;
+      }
+    }
+
+    String text = rows.getString(2);
+
+    if (!isKnownVillageSector(connection, latestOriginPointKey, text)) {
+      return null;
+    }
+
+    return new StageLicenseDao.ReturnPoint(
+        latestOriginPointId,
+        latestOriginPointKey,
+        text,
+        rows.getFloat(3),
+        rows.getFloat(4),
+        rows.getFloat(5));
   }
 }

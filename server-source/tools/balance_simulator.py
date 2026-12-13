@@ -2,6 +2,7 @@
 """Phase 4 Track 3: Single-player Lv.1->75 + +15 Enhancement & Economy Monte Carlo Simulator.
 Reads real ExpTable.xml and StageRewardGoldInfo.xml from the local Resource directory.
 """
+
 import argparse
 import json
 import random
@@ -14,7 +15,7 @@ def parse_exp_table(resource_root: Path):
     path = resource_root / "Common/Database/ExpTable.xml"
     raw = path.read_bytes()
     text = raw[2:].decode("utf-16le") if raw.startswith(b"\xff\xfe") else raw.decode("utf-8-sig")
-    root = ET.fromstring(text[text.find("<"):])
+    root = ET.fromstring(text[text.find("<") :])
     levels = {}
     for idx, item in enumerate(root.findall(".//ExpTable/item"), start=1):
         val = item.get("value")

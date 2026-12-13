@@ -5,281 +5,349 @@ import java.util.Map;
 import java.util.Set;
 
 public final class GuildCodec {
-  public static final Set<Integer> REQUESTS = Set.of(
-    42501, 65315, 4224, 49769, 38596, 54617, 58391, 33255, 14256, 40135, 46106, 41007, 10952, 16180, 28561, 25565, 17947, 20947, 5767, 30322, 5589
-  );
+  public static final Set<Integer> REQUESTS =
+      Set.of(
+          42501, 65315, 4224, 49769, 38596, 54617, 58391, 33255, 14256, 40135, 46106, 41007, 10952,
+          16180, 28561, 25565, 17947, 20947, 5767, 30322, 5589);
 
-  private GuildCodec() {
-  }
+  private GuildCodec() {}
 
-  public static Map<String, Object> request(int var0, byte[] var1) {
-    if (!REQUESTS.contains(var0)) {
+  public static Map<String, Object> request(int requestIndex, byte[] payload) {
+    if (!REQUESTS.contains(requestIndex)) {
       throw new IllegalArgumentException("Not a guild request");
     } else {
-      byte[] var2 = Arrays.copyOf(var1, Math.max(0, var1.length - 3));
-      NativeWireCodec.Wire var3 = new NativeWireCodec.Wire(var2, null);
-      visit(var0, var3);
-      var3.finish();
-      return var3.values;
+      byte[] currentPayload = Arrays.copyOf(payload, Math.max(0, payload.length - 3));
+      NativeWireCodec.Wire wire = new NativeWireCodec.Wire(currentPayload, null);
+      visit(requestIndex, wire);
+      wire.finish();
+      return wire.values;
     }
   }
 
-  public static byte[] encode(int var0, Map<String, Object> var1) {
-    NativeWireCodec.Wire var2 = new NativeWireCodec.Wire(null, var1);
-    visit(var0, var2);
-    var2.finish();
-    return var2.out.toByteArray();
+  public static byte[] encode(int encodeIndex, Map<String, Object> lookup) {
+    NativeWireCodec.Wire wire = new NativeWireCodec.Wire(null, lookup);
+    visit(encodeIndex, wire);
+    wire.finish();
+    return wire.out.toByteArray();
   }
 
-  public static NativeWireCodec.Decoded decode(int var0, byte[] var1) {
-    NativeWireCodec.Wire var2 = new NativeWireCodec.Wire(var1, null);
-    visit(var0, var2);
-    var2.finish();
-    return new NativeWireCodec.Decoded(var0, var2.values, var2.fields);
+  public static NativeWireCodec.Decoded decode(int decodeIndex, byte[] payload) {
+    NativeWireCodec.Wire wire = new NativeWireCodec.Wire(payload, null);
+    visit(decodeIndex, wire);
+    wire.finish();
+    return new NativeWireCodec.Decoded(decodeIndex, wire.values, wire.fields);
   }
 
-  private static void visit(int var0, NativeWireCodec.Wire var1) {
-    switch (var0) {
+  private static void visit(int visitIndex, NativeWireCodec.Wire wire) {
+    if (visitGuildInvitations(visitIndex, wire)
+        || visitGuildMembership(visitIndex, wire)
+        || visitGuildRosters(visitIndex, wire)
+        || visitGuildMemberChanges(visitIndex, wire)
+        || visitGuildCommonResults(visitIndex, wire)) {
+      return;
+    }
+    throw new IllegalArgumentException("Unproved guild schema " + Integer.toHexString(visitIndex));
+  }
+
+  private static boolean visitGuildInvitations(int visitIndex, NativeWireCodec.Wire wire) {
+    switch (visitIndex) {
+      case 2091:
+        wire.string("GuildId");
+        wire.string("InviterId");
+        wire.object(
+            "InviteeMember",
+            "InviteeMember",
+            NativeWireCodec.hash("Apple::Guild::Member"),
+            MiscProtocolCodec::guildMember);
+        wire.u32("Result");
+        wire.date("BlockExpiration");
+        return true;
+      case 5767:
+        wire.string("GuildId");
+        wire.string("InviterId");
+        wire.string("InviteeId");
+        return true;
+      case 14307:
+        wire.string("GuildId");
+        wire.u64("OidGuild");
+        wire.string("InviterId");
+        wire.u64("OidInviter");
+        wire.string("InviteeId");
+        wire.u32("Result");
+        wire.date("BlockExpiration");
+        return true;
+      case 30322:
+        wire.string("GuildId");
+        wire.u64("OidGuild");
+        wire.string("InviterId");
+        wire.u64("OidInviter");
+        wire.string("InviteeId");
+        wire.u32("Result");
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private static boolean visitGuildMembership(int visitIndex, NativeWireCodec.Wire wire) {
+    switch (visitIndex) {
+      case 10184:
+        wire.u32("Result");
+        wire.string("GuildId");
+        wire.date("BlockExpiration");
+        wire.object(
+            "MyGuild", "MyGuild", NativeWireCodec.hash("Apple::Guild"), MiscProtocolCodec::guild);
+        return true;
+      case 10664:
+        wire.string("GuildId");
+        wire.u32("Result");
+        wire.date("BlockExpiration");
+        wire.bool8("IsNoviceGuild");
+        return true;
+      case 21060:
+        wire.u32("Result");
+        wire.object(
+            "MyGuild", "MyGuild", NativeWireCodec.hash("Apple::Guild"), MiscProtocolCodec::guild);
+        return true;
+      case 36917:
+        wire.u32("Result");
+        wire.string("ApplicationGuildID");
+        wire.u64("ApplicationGuildOid");
+        return true;
+      case 38596:
+        wire.string("TargetGuildID");
+        wire.string("Memo");
+        wire.u64("OidGuild");
+        return true;
+      case 48053:
+        wire.u32("Result");
+        wire.objects("ApplicantList", "Apple::GuildApplicant", GuildCodec::applicant);
+        return true;
+      case 49769:
+        wire.string("TargetGuildID");
+        return true;
+      case 59755:
+        wire.u32("Result");
+        wire.u64("OidGuild");
+        wire.string("GuildId");
+        wire.date("BlockExpiration");
+        return true;
+      case 63803:
+        wire.string("GuildId");
+        wire.u32("Result");
+        wire.bool8("IsForTargetUser");
+        wire.bool8("IsNoviceGuild");
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private static boolean visitGuildRosters(int visitIndex, NativeWireCodec.Wire wire) {
+    switch (visitIndex) {
+      case 10952:
+        wire.string("PlayerId");
+        wire.bool8("IsNeedOtherPlayerInfo");
+        return true;
+      case 14256:
+      case 33255:
+        wire.string("GuildId");
+        wire.u64("OidTargetPlayer");
+        return true;
+      case 17472:
+        wire.string("GuildId");
+        wire.string("PlayerId");
+        wire.i32("MemberCountOfGuild");
+        return true;
+      case 20878:
+        visitGuildRosterMemos(wire);
+      case 20947:
+      case 42501:
+        return true;
+      case 24556:
+        wire.u32("Result");
+        wire.objects("GuildList", "Apple::Guild::Public", GuildCodec::publicData);
+        return true;
+      case 32185:
+        visitGuildSearchPlayers(wire);
+        return true;
+      case 34327:
+        wire.u32("Step");
+        wire.objects("MemberList", "Apple::Guild::Member", MiscProtocolCodec::guildMember);
+        return true;
+      case 55338:
+        wire.string("GuildId");
+        wire.object(
+            "Member",
+            "Member",
+            NativeWireCodec.hash("Apple::Guild::Member"),
+            MiscProtocolCodec::guildMember);
+        return true;
+      case 59635:
+        wire.string("GuildId");
+        wire.string("PlayerId");
+        return true;
+      case 65315:
+        wire.string("SearchWord");
+        wire.u32("SearchType");
+        wire.u32("AlignType");
+        wire.i32("MinimumLevel");
+        wire.i32("MaximumLevel");
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private static boolean visitGuildMemberChanges(int visitIndex, NativeWireCodec.Wire wire) {
+    switch (visitIndex) {
+      case 5589:
+        wire.string("GuildId");
+        wire.string("CurrentGuildMasterId");
+        wire.string("NewGuildMasterId");
+        return true;
+      case 15682:
+        wire.string("GuildId");
+        wire.string("CurrentMasterId");
+        wire.string("NewMasterId");
+        wire.u32("Grade");
+        return true;
+      case 16180:
+        wire.string("GuildId");
+        wire.string("TargetPlayerID");
+        wire.string("Memo");
+        return true;
+      case 17947:
+        wire.string("GuildId");
+        wire.string("TargetPlayerId");
+        wire.string("Title");
+        wire.u32("Grade");
+        return true;
+      case 21371:
+        wire.string("GuildId");
+        wire.string("ExpelleeId");
+        wire.i32("MemberCountOfGuild");
+        wire.bool8("IsNoviceGuild");
+        return true;
+      case 32941:
+        wire.string("GuildId");
+        wire.string("CurrentMasterId");
+        wire.string("NewMasterId");
+        wire.string("Result");
+        return true;
+      case 38447:
+        wire.u32("Result");
+        wire.string("TargetId");
+        wire.u64("TargetOidPlayer");
+        wire.string("Memo");
+        wire.date("BlockExpiration");
+        return true;
+      case 46106:
+        wire.string("GuildId");
+        wire.string("ExpelleeId");
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private static boolean visitGuildCommonResults(int visitIndex, NativeWireCodec.Wire wire) {
+    switch (visitIndex) {
       case 1135:
       case 12395:
       case 30280:
-        var1.u32("Result");
-        break;
-      case 2091:
-        var1.string("GuildId");
-        var1.string("InviterId");
-        var1.object("InviteeMember", "InviteeMember", NativeWireCodec.hash("Apple::Guild::Member"), MiscProtocolCodec::guildMember);
-        var1.u32("Result");
-        var1.date("BlockExpiration");
-        break;
+        wire.u32("Result");
+        return true;
       case 3479:
-        var1.u32("Result");
-        var1.date("BlockExpiration");
-        break;
+        wire.u32("Result");
+        wire.date("BlockExpiration");
+        return true;
       case 4224:
-        var1.string("GuildId");
-        var1.string("Promotion");
-        break;
-      case 5589:
-        var1.string("GuildId");
-        var1.string("CurrentGuildMasterId");
-        var1.string("NewGuildMasterId");
-        break;
-      case 5767:
-        var1.string("GuildId");
-        var1.string("InviterId");
-        var1.string("InviteeId");
-        break;
-      case 10184:
-        var1.u32("Result");
-        var1.string("GuildId");
-        var1.date("BlockExpiration");
-        var1.object("MyGuild", "MyGuild", NativeWireCodec.hash("Apple::Guild"), MiscProtocolCodec::guild);
-        break;
-      case 10664:
-        var1.string("GuildId");
-        var1.u32("Result");
-        var1.date("BlockExpiration");
-        var1.bool8("IsNoviceGuild");
-        break;
-      case 10952:
-        var1.string("PlayerId");
-        var1.bool8("IsNeedOtherPlayerInfo");
-        break;
-      case 14256:
-      case 33255:
-        var1.string("GuildId");
-        var1.u64("OidTargetPlayer");
-        break;
-      case 14307:
-        var1.string("GuildId");
-        var1.u64("OidGuild");
-        var1.string("InviterId");
-        var1.u64("OidInviter");
-        var1.string("InviteeId");
-        var1.u32("Result");
-        var1.date("BlockExpiration");
-        break;
-      case 15682:
-        var1.string("GuildId");
-        var1.string("CurrentMasterId");
-        var1.string("NewMasterId");
-        var1.u32("Grade");
-        break;
-      case 16180:
-        var1.string("GuildId");
-        var1.string("TargetPlayerID");
-        var1.string("Memo");
-        break;
-      case 17472:
-        var1.string("GuildId");
-        var1.string("PlayerId");
-        var1.i32("MemberCountOfGuild");
-        break;
-      case 17947:
-        var1.string("GuildId");
-        var1.string("TargetPlayerId");
-        var1.string("Title");
-        var1.u32("Grade");
-        break;
-      case 20878:
-        var1.u32("Step");
-        var1.list("MemoList", 52878, var0x -> {
-          var0x.u64("Key");
-          var0x.string("Value");
-        });
-      case 20947:
-      case 42501:
-        break;
-      case 21060:
-        var1.u32("Result");
-        var1.object("MyGuild", "MyGuild", NativeWireCodec.hash("Apple::Guild"), MiscProtocolCodec::guild);
-        break;
-      case 21371:
-        var1.string("GuildId");
-        var1.string("ExpelleeId");
-        var1.i32("MemberCountOfGuild");
-        var1.bool8("IsNoviceGuild");
-        break;
-      case 24556:
-        var1.u32("Result");
-        var1.objects("GuildList", "Apple::Guild::Public", GuildCodec::publicData);
-        break;
+        wire.string("GuildId");
+        wire.string("Promotion");
+        return true;
       case 25565:
-        var1.string("GuildId");
-        var1.string("Promotion");
-        break;
+        wire.string("GuildId");
+        wire.string("Promotion");
+        return true;
       case 28561:
-        var1.string("GuildId");
-        var1.string("Title");
-        var1.string("Content");
-        break;
-      case 30322:
-        var1.string("GuildId");
-        var1.u64("OidGuild");
-        var1.string("InviterId");
-        var1.u64("OidInviter");
-        var1.string("InviteeId");
-        var1.u32("Result");
-        break;
-      case 32185:
-        var1.list("PlayerList", 14652, var0x -> var0x.object("Value", "item_" + var0x.index, 32185, var0xx -> {
-            var0xx.string("PlayerId");
-            var0xx.string("GuildName");
-            var0xx.string("MemberNickName");
-          }));
-        break;
-      case 32941:
-        var1.string("GuildId");
-        var1.string("CurrentMasterId");
-        var1.string("NewMasterId");
-        var1.string("Result");
-        break;
+        wire.string("GuildId");
+        wire.string("Title");
+        wire.string("Content");
+        return true;
       case 33600:
-        var1.string("GuildId");
-        var1.u32("Result");
-        break;
-      case 34327:
-        var1.u32("Step");
-        var1.objects("MemberList", "Apple::Guild::Member", MiscProtocolCodec::guildMember);
-        break;
-      case 36917:
-        var1.u32("Result");
-        var1.string("ApplicationGuildID");
-        var1.u64("ApplicationGuildOid");
-        break;
+        wire.string("GuildId");
+        wire.u32("Result");
+        return true;
       case 37745:
       case 59588:
-        var1.u32("Result");
-        var1.string("BlockReason");
-        var1.date("BlockExpiration");
-        break;
-      case 38447:
-        var1.u32("Result");
-        var1.string("TargetId");
-        var1.u64("TargetOidPlayer");
-        var1.string("Memo");
-        var1.date("BlockExpiration");
-        break;
-      case 38596:
-        var1.string("TargetGuildID");
-        var1.string("Memo");
-        var1.u64("OidGuild");
-        break;
+        wire.u32("Result");
+        wire.string("BlockReason");
+        wire.date("BlockExpiration");
+        return true;
       case 40135:
       case 41007:
       case 58391:
-        var1.string("GuildId");
-        break;
+        wire.string("GuildId");
+        return true;
       case 41093:
-        var1.string("RequesterId");
-        var1.u32("Result");
-        var1.string("BlockReason");
-        var1.date("BlockExpiration");
-        break;
-      case 46106:
-        var1.string("GuildId");
-        var1.string("ExpelleeId");
-        break;
-      case 48053:
-        var1.u32("Result");
-        var1.objects("ApplicantList", "Apple::GuildApplicant", GuildCodec::applicant);
-        break;
-      case 49769:
-        var1.string("TargetGuildID");
-        break;
+        wire.string("RequesterId");
+        wire.u32("Result");
+        wire.string("BlockReason");
+        wire.date("BlockExpiration");
+        return true;
       case 54617:
-        var1.string("GuildId");
-        var1.u64("OidGuild");
-        break;
-      case 55338:
-        var1.string("GuildId");
-        var1.object("Member", "Member", NativeWireCodec.hash("Apple::Guild::Member"), MiscProtocolCodec::guildMember);
-        break;
-      case 59635:
-        var1.string("GuildId");
-        var1.string("PlayerId");
-        break;
-      case 59755:
-        var1.u32("Result");
-        var1.u64("OidGuild");
-        var1.string("GuildId");
-        var1.date("BlockExpiration");
-        break;
-      case 63803:
-        var1.string("GuildId");
-        var1.u32("Result");
-        var1.bool8("IsForTargetUser");
-        var1.bool8("IsNoviceGuild");
-        break;
-      case 65315:
-        var1.string("SearchWord");
-        var1.u32("SearchType");
-        var1.u32("AlignType");
-        var1.i32("MinimumLevel");
-        var1.i32("MaximumLevel");
-        break;
+        wire.string("GuildId");
+        wire.u64("OidGuild");
+        return true;
       default:
-        throw new IllegalArgumentException("Unproved guild schema " + Integer.toHexString(var0));
+        return false;
     }
   }
 
-  private static void publicData(NativeWireCodec.Wire var0) {
-    var0.u64("OidGuild");
-    var0.string("GuildId");
-    var0.string("Promotion");
-    var0.string("GuildMasterId");
-    var0.i32("NumberOfGuildMember");
-    var0.i32("MaxNumberOfGuildMember");
-    var0.i32("Level");
+  private static void visitGuildRosterMemos(NativeWireCodec.Wire wire) {
+    wire.u32("Step");
+    wire.list(
+        "MemoList",
+        52878,
+        inputWire -> {
+          inputWire.u64("Key");
+          inputWire.string("Value");
+        });
   }
 
-  private static void applicant(NativeWireCodec.Wire var0) {
-    var0.u64("OidPlayer");
-    var0.string("PlayerId");
-    var0.string("ClassType");
-    var0.i32("Level");
-    var0.string("Message");
-    var0.bool8("IsOvercome");
+  private static void visitGuildSearchPlayers(NativeWireCodec.Wire wire) {
+    wire.list(
+        "PlayerList",
+        14652,
+        localWire ->
+            localWire.object(
+                "Value",
+                "item_" + localWire.index,
+                32185,
+                wire2 -> {
+                  wire2.string("PlayerId");
+                  wire2.string("GuildName");
+                  wire2.string("MemberNickName");
+                }));
+  }
+
+  private static void publicData(NativeWireCodec.Wire wire) {
+    wire.u64("OidGuild");
+    wire.string("GuildId");
+    wire.string("Promotion");
+    wire.string("GuildMasterId");
+    wire.i32("NumberOfGuildMember");
+    wire.i32("MaxNumberOfGuildMember");
+    wire.i32("Level");
+  }
+
+  private static void applicant(NativeWireCodec.Wire wire) {
+    wire.u64("OidPlayer");
+    wire.string("PlayerId");
+    wire.string("ClassType");
+    wire.i32("Level");
+    wire.string("Message");
+    wire.bool8("IsOvercome");
   }
 }

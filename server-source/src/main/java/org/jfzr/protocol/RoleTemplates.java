@@ -14,11 +14,10 @@ import org.jfzr.data.Database;
 public final class RoleTemplates {
   private static volatile Database database;
 
-  private RoleTemplates() {
-  }
+  private RoleTemplates() {}
 
-  public static void bindDatabase(Database var0) {
-    database = Objects.requireNonNull(var0);
+  public static void bindDatabase(Database inputDatabase) {
+    database = Objects.requireNonNull(inputDatabase);
   }
 
   private static Database database() {
@@ -29,115 +28,113 @@ public final class RoleTemplates {
     }
   }
 
-  private static RoleTemplates.Group group(String var0) {
-    return new RoleTemplates.Group(var0, 15240, 15724, 56648, 16326, 48117);
+  private static RoleTemplates.Group group(String groupKey) {
+    return new RoleTemplates.Group(groupKey, 15240, 15724, 56648, 16326, 48117);
   }
 
   public static Map<String, RoleTemplates.Group> byClassCode() {
-    LinkedHashMap var0 = new LinkedHashMap();
+    LinkedHashMap orderedLookup = new LinkedHashMap();
 
     try {
-      Map var13;
-      try (
-        Connection var1 = database().open();
-        Statement var2 = var1.createStatement();
-        ResultSet var3 = var2.executeQuery(
-          "SELECT DISTINCT ActionListId FROM ClassInfo WHERE ActionListId IS NOT NULL AND ActionListId<>'' ORDER BY ActionListId"
-        );
-      ) {
-        while (var3.next()) {
-          String var4 = var3.getString(1);
-          var0.put(var4, group(var4));
+      Map lookup;
+      try (Connection connection = database().open();
+          Statement statement = connection.createStatement();
+          ResultSet rows =
+              statement.executeQuery(
+                  "SELECT DISTINCT ActionListId FROM ClassInfo WHERE ActionListId IS NOT NULL AND ActionListId<>'' ORDER BY ActionListId"); ) {
+        while (rows.next()) {
+          String text = rows.getString(1);
+          orderedLookup.put(text, group(text));
         }
 
-        var13 = Collections.unmodifiableMap(var0);
+        lookup = Collections.unmodifiableMap(orderedLookup);
       }
 
-      return var13;
-    } catch (SQLException var12) {
-      throw new IllegalStateException("Read class action families failed", var12);
+      return lookup;
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read class action families failed", sqlFailure);
     }
   }
 
-  public static RoleTemplates.Group forClass(String var0) {
-    if (var0 == null) {
+  public static RoleTemplates.Group forClass(String forClassKey) {
+    if (forClassKey == null) {
       return null;
     } else {
       try {
-        RoleTemplates.Group var4;
-        try (
-          Connection var1 = database().open();
-          PreparedStatement var2 = var1.prepareStatement("SELECT ActionListId FROM ClassInfo WHERE Id=? ORDER BY row_id LIMIT 1");
-        ) {
-          var2.setString(1, var0);
+        RoleTemplates.Group currentGroup;
+        try (Connection connection = database().open();
+            PreparedStatement findClassInfo =
+                connection.prepareStatement(
+                    "SELECT ActionListId FROM ClassInfo WHERE Id=? ORDER BY row_id LIMIT 1"); ) {
+          findClassInfo.setString(1, forClassKey);
 
-          try (ResultSet var3 = var2.executeQuery()) {
-            var4 = var3.next() ? group(var3.getString(1)) : null;
+          try (ResultSet rows = findClassInfo.executeQuery()) {
+            currentGroup = rows.next() ? group(rows.getString(1)) : null;
           }
         }
 
-        return var4;
-      } catch (SQLException var12) {
-        throw new IllegalStateException("Read class family failed", var12);
+        return currentGroup;
+      } catch (SQLException sqlFailure) {
+        throw new IllegalStateException("Read class family failed", sqlFailure);
       }
     }
   }
 
-  public static int defaultWeaponItemId(String var0) {
+  public static int defaultWeaponItemId(String defaultWeaponItemIdKey) {
     try {
-      int var4;
-      try (
-        Connection var1 = database().open();
-        PreparedStatement var2 = var1.prepareStatement(
-          "SELECT MIN(i.row_id) FROM class_default_equipment d JOIN ItemInfo i ON i.Id=d.item_id WHERE d.class_code=? AND d.slot='MAIN_WEAPON'"
-        );
-      ) {
-        var2.setString(1, var0);
+      int number;
+      try (Connection connection = database().open();
+          PreparedStatement findClassDefaultEquipment =
+              connection.prepareStatement(
+                  "SELECT MIN(i.row_id) FROM class_default_equipment d JOIN ItemInfo i ON i.Id=d.item_id WHERE d.class_code=? AND d.slot='MAIN_WEAPON'"); ) {
+        findClassDefaultEquipment.setString(1, defaultWeaponItemIdKey);
 
-        try (ResultSet var3 = var2.executeQuery()) {
-          var4 = var3.next() ? var3.getInt(1) : 0;
+        try (ResultSet rows = findClassDefaultEquipment.executeQuery()) {
+          number = rows.next() ? rows.getInt(1) : 0;
         }
       }
 
-      return var4;
-    } catch (SQLException var12) {
-      throw new IllegalStateException("Read default weapon definition failed", var12);
+      return number;
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read default weapon definition failed", sqlFailure);
     }
   }
 
-  public static String classCodeOf(byte[] var0) {
-    return RoleStaticCodec.decode(var0).staticInfo().classType();
+  public static String classCodeOf(byte[] payload) {
+    return RoleStaticCodec.decode(payload).staticInfo().classType();
   }
 
-  public static int[] weaponUidForClass(String var0) {
+  public static int[] weaponUidForClass(String weaponUidForClassKey) {
     try {
-      int[] var5;
-      try (
-        Connection var1 = database().open();
-        PreparedStatement var2 = var1.prepareStatement("SELECT item_id FROM class_default_equipment WHERE class_code=? AND slot='MAIN_WEAPON'");
-      ) {
-        var2.setString(1, var0);
+      int[] numbers;
+      try (Connection connection = database().open();
+          PreparedStatement findClassDefaultEquipment =
+              connection.prepareStatement(
+                  "SELECT item_id FROM class_default_equipment WHERE class_code=? AND slot='MAIN_WEAPON'"); ) {
+        findClassDefaultEquipment.setString(1, weaponUidForClassKey);
 
-        try (ResultSet var3 = var2.executeQuery()) {
-          if (!var3.next()) {
+        try (ResultSet rows = findClassDefaultEquipment.executeQuery()) {
+          if (!rows.next()) {
             return null;
           }
 
-          int var4 = ItemHash.of(var3.getString(1));
-          var5 = new int[]{var4 & 65535, var4 >>> 16, 0};
+          int number = ItemHash.of(rows.getString(1));
+          numbers = new int[] {number & 65535, number >>> 16, 0};
         }
       }
 
-      return var5;
-    } catch (SQLException var12) {
-      throw new IllegalStateException("Read weapon prototype failed", var12);
+      return numbers;
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read weapon prototype failed", sqlFailure);
     }
   }
 
-  public static String weaponUidHex(int[] var0) {
-    return var0 == null ? "(none)" : String.format("0x%04X%04X%04X", var0[2], var0[1], var0[0]);
+  public static String weaponUidHex(int[] numbers) {
+    return numbers == null
+        ? "(none)"
+        : String.format("0x%04X%04X%04X", numbers[2], numbers[1], numbers[0]);
   }
 
-  public static record Group(String classCode, int brief, int detail, int equip, int appearance, int attrs) {
-  }
+  public static record Group(
+      String classCode, int brief, int detail, int equip, int appearance, int attrs) {}
 }

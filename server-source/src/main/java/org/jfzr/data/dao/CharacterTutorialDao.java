@@ -12,94 +12,109 @@ import org.jfzr.data.Database;
 public final class CharacterTutorialDao {
   private final Database database;
 
-  public CharacterTutorialDao(Database var1) {
-    this.database = var1;
+  public CharacterTutorialDao(Database inputDatabase) {
+    this.database = inputDatabase;
   }
 
-  public CharacterTutorialDao.State state(long var1) {
-    try {
-      CharacterTutorialDao.State var30;
-      try (Connection var3 = this.database.open()) {
-        var3.setAutoCommit(false);
+  public CharacterTutorialDao.State state(long stateId) {
+    try (Connection connection = this.database.open()) {
+      CharacterTutorialDao.State currentState = initializeAndReadTutorialState(connection, stateId);
 
-        try {
-          boolean var4 = false;
-
-          try (PreparedStatement var5 = var3.prepareStatement("SELECT tutorial_done FROM character_progress WHERE character_id=?")) {
-            var5.setLong(1, var1);
-
-            try (ResultSet var6 = var5.executeQuery()) {
-              if (var6.next()) {
-                var4 = var6.getInt(1) != 0;
-              }
-            }
-          }
-
-          LinkedHashSet var27 = new LinkedHashSet();
-          LinkedHashSet var28 = new LinkedHashSet();
-
-          try (
-            Statement var7 = var3.createStatement();
-            ResultSet var8 = var7.executeQuery("SELECT tutorial_id,enabled FROM tutorial_progress_marker ORDER BY tutorial_id");
-          ) {
-            while (var8.next()) {
-              var27.add(var8.getString(1));
-              if (var4 && var8.getInt(2) != 0) {
-                var28.add(var8.getString(1));
-              }
-            }
-          }
-
-          try (PreparedStatement var29 = var3.prepareStatement("SELECT tutorial_id FROM character_tutorial_state WHERE character_id=? ORDER BY tutorial_id")) {
-            var29.setLong(1, var1);
-
-            try (ResultSet var31 = var29.executeQuery()) {
-              while (var31.next()) {
-                var28.add(var31.getString(1));
-              }
-            }
-          }
-
-          var3.commit();
-          var30 = new CharacterTutorialDao.State(var4, Set.copyOf(var27), Set.copyOf(var28));
-        } catch (Exception var24) {
-          var3.rollback();
-          throw var24;
-        }
-      }
-
-      return var30;
-    } catch (Exception var26) {
-      throw new IllegalStateException("Read character tutorial state failed", var26);
+      return currentState;
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Read character tutorial state failed", currentFailure);
     }
   }
 
-  public void report(long var1, String var3) {
-    if (var1 > 0L && var3 != null && !var3.isBlank() && var3.length() <= 1023 && var3.indexOf(0) < 0) {
-      try {
-        try (
-          Connection var4 = this.database.open();
-          PreparedStatement var5 = var4.prepareStatement("INSERT OR IGNORE INTO character_tutorial_state(character_id,tutorial_id) VALUES(?,?)");
-        ) {
-          var5.setLong(1, var1);
-          var5.setString(2, var3);
-          var5.executeUpdate();
+  private CharacterTutorialDao.State initializeAndReadTutorialState(
+      Connection connection, long stateId) throws Exception {
+    CharacterTutorialDao.State currentState;
+
+    connection.setAutoCommit(false);
+
+    try {
+      boolean currentEnabled = false;
+
+      try (PreparedStatement findCharacterProgress =
+          connection.prepareStatement(
+              "SELECT tutorial_done FROM character_progress WHERE character_id=?")) {
+        findCharacterProgress.setLong(1, stateId);
+
+        try (ResultSet rows = findCharacterProgress.executeQuery()) {
+          if (rows.next()) {
+            currentEnabled = rows.getInt(1) != 0;
+          }
         }
-      } catch (SQLException var12) {
-        throw new IllegalStateException("Save character tutorial report failed", var12);
+      }
+
+      LinkedHashSet members = new LinkedHashSet();
+      LinkedHashSet currentMembers = new LinkedHashSet();
+
+      try (Statement statement = connection.createStatement();
+          ResultSet currentRows =
+              statement.executeQuery(
+                  "SELECT tutorial_id,enabled FROM tutorial_progress_marker ORDER BY"
+                      + " tutorial_id"); ) {
+        while (currentRows.next()) {
+          members.add(currentRows.getString(1));
+          if (currentEnabled && currentRows.getInt(2) != 0) {
+            currentMembers.add(currentRows.getString(1));
+          }
+        }
+      }
+
+      try (PreparedStatement findCharacterTutorialState =
+          connection.prepareStatement(
+              "SELECT tutorial_id FROM character_tutorial_state WHERE character_id=? ORDER BY"
+                  + " tutorial_id")) {
+        findCharacterTutorialState.setLong(1, stateId);
+
+        try (ResultSet localRows = findCharacterTutorialState.executeQuery()) {
+          while (localRows.next()) {
+            currentMembers.add(localRows.getString(1));
+          }
+        }
+      }
+
+      connection.commit();
+      currentState =
+          new CharacterTutorialDao.State(
+              currentEnabled, Set.copyOf(members), Set.copyOf(currentMembers));
+    } catch (Exception failure) {
+      connection.rollback();
+      throw failure;
+    }
+    return currentState;
+  }
+
+  public void report(long reportId, String reportKey) {
+    if (reportId > 0L
+        && reportKey != null
+        && !reportKey.isBlank()
+        && reportKey.length() <= 1023
+        && reportKey.indexOf(0) < 0) {
+      try (Connection connection = this.database.open();
+          PreparedStatement insertCharacterTutorialState =
+              connection.prepareStatement(
+                  "INSERT OR IGNORE INTO character_tutorial_state(character_id,tutorial_id)"
+                      + " VALUES(?,?)"); ) {
+        insertCharacterTutorialState.setLong(1, reportId);
+        insertCharacterTutorialState.setString(2, reportKey);
+        insertCharacterTutorialState.executeUpdate();
+      } catch (SQLException sqlFailure) {
+        throw new IllegalStateException("Save character tutorial report failed", sqlFailure);
       }
     } else {
       throw new IllegalArgumentException("Invalid character tutorial report");
     }
   }
 
-  public Set<String> derivedMarkers(long var1) {
-    CharacterTutorialDao.State var3 = this.state(var1);
-    LinkedHashSet var4 = new LinkedHashSet<>(var3.markers());
-    var4.retainAll(var3.managed());
-    return Set.copyOf(var4);
+  public Set<String> derivedMarkers(long derivedMarkersId) {
+    CharacterTutorialDao.State currentState = this.state(derivedMarkersId);
+    LinkedHashSet members = new LinkedHashSet<>(currentState.markers());
+    members.retainAll(currentState.managed());
+    return Set.copyOf(members);
   }
 
-  public static record State(boolean tutorialDone, Set<String> managed, Set<String> markers) {
-  }
+  public static record State(boolean tutorialDone, Set<String> managed, Set<String> markers) {}
 }

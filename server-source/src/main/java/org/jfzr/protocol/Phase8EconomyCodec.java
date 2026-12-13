@@ -6,287 +6,385 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Binary-verified Phase 8 native wire codecs derived directly from JFZR.exe x86 Serialize/OnPacket disassembly:
- * - Disassembly: 0x6F6B (C2S @ 0x017a7d30) -> 0x4BD5 (S2C @ 0x015e5790) + 0xBDF0 (OnDisassemblyFinished @ 0x01cde3c0)
- * - ReassignItemOption: 0xCA0C (C2S) -> 0x6A3B (S2C @ 0x015e5150)
- * - Reidentify: 0xDAFF (C2S @ 0x01475880) -> 0x3234 (S2C @ 0x017e05a0), 0x39CA/0x328C confirm
- * - MailSend: 0x59D4 (C2S @ 0x016271c0) -> 0xE628 (S2C @ 0x01629280)
- * - RankSystem WorldBoss VillageLoadEnd queries: 0xC356 -> 0xD479 (@ 0x01827b30), 0x4BB9 -> 0x9ED3 (@ 0x01827510)
+ * Binary-verified Phase 8 native wire codecs derived directly from JFZR.exe x86 Serialize/OnPacket
+ * disassembly: - Disassembly: 0x6F6B (C2S @ 0x017a7d30) -> 0x4BD5 (S2C @ 0x015e5790) + 0xBDF0
+ * (OnDisassemblyFinished @ 0x01cde3c0) - ReassignItemOption: 0xCA0C (C2S) -> 0x6A3B (S2C @
+ * 0x015e5150) - Reidentify: 0xDAFF (C2S @ 0x01475880) -> 0x3234 (S2C @ 0x017e05a0), 0x39CA/0x328C
+ * confirm - MailSend: 0x59D4 (C2S @ 0x016271c0) -> 0xE628 (S2C @ 0x01629280) - RankSystem WorldBoss
+ * VillageLoadEnd queries: 0xC356 -> 0xD479 (@ 0x01827b30), 0x4BB9 -> 0x9ED3 (@ 0x01827510)
  */
 public final class Phase8EconomyCodec {
-    public static final int ARRAY_TAG = 14652;             // hash16("array")
-    public static final int MAP_TAG = 52878;               // hash16("associative_array")
-    public static final int DATETIME_TAG = 30425;          // hash16("DateTime")
+  public static final int ARRAY_TAG = 14652; // hash16("array")
+  public static final int MAP_TAG = 52878; // hash16("associative_array")
+  public static final int DATETIME_TAG = 30425; // hash16("DateTime")
 
-    // Exact DisassemblyType enum proven from ItemTransformSystem::OnDisassembly @ 0x01cd01d8
-    public static final int DISASSEMBLY_EQUIPMENT = 0;     // Flash: RequestDisassemblyResult
-    public static final int DISASSEMBLY_AVATAR = 1;        // Flash: RequestAvatarDisassemblyResult
-    public static final int DISASSEMBLY_PET = 2;           // Flash: RequestPetDisassemblyResult
+  // Exact DisassemblyType enum proven from ItemTransformSystem::OnDisassembly @ 0x01cd01d8
+  public static final int DISASSEMBLY_EQUIPMENT = 0; // Flash: RequestDisassemblyResult
+  public static final int DISASSEMBLY_AVATAR = 1; // Flash: RequestAvatarDisassemblyResult
+  public static final int DISASSEMBLY_PET = 2; // Flash: RequestPetDisassemblyResult
 
-    // Exact type hashes from JFZR.exe Serialize BeginObject() calls
-    private static final int ITEM_DISASSEMBLE_INFO_TYPE_TAG = 0x6F6B; // [0x31b6ef4] = digest of 0x6F6B
-    private static final int ITEM_DISASSEMBLE_INFO_NAME_TAG = OpcodeHash.hash16(
-        "Apple::Protocol::ToServer::ItemTransformSystem::Disassembly::ItemDisassembleInfo");
-    private static final String DISASSEMBLY_RESULT_ITEM_TYPE =
-        "Apple::Protocol::FromServer::ItemTransformSystem::Disassembly::DisassemblyResultItem";
-    private static final String DISASSEMBLY_EACH_RESULT_ITEM_TYPE =
-        "Apple::Protocol::FromServer::ItemTransformSystem::Disassembly::DisassemblyEachResultItem";
-    private static final String STAR_ENGRAVE_DATA_TYPE = "Apple::Item::StarEngraveData";
-    private static final String SENDING_MAIL_ITEM_TYPE = "Apple::SendingMailItem";
-    private static final String WORLD_BOSS_PLAYER_DATA_TYPE = "Apple::WorldBossPlayerData";
+  // Exact type hashes from JFZR.exe Serialize BeginObject() calls
+  private static final int ITEM_DISASSEMBLE_INFO_TYPE_TAG =
+      0x6F6B; // [0x31b6ef4] = digest of 0x6F6B
+  private static final int ITEM_DISASSEMBLE_INFO_NAME_TAG =
+      OpcodeHash.hash16(
+          "Apple::Protocol::ToServer::ItemTransformSystem::Disassembly::ItemDisassembleInfo");
+  private static final String DISASSEMBLY_RESULT_ITEM_TYPE =
+      "Apple::Protocol::FromServer::ItemTransformSystem::Disassembly::DisassemblyResultItem";
+  private static final String DISASSEMBLY_EACH_RESULT_ITEM_TYPE =
+      "Apple::Protocol::FromServer::ItemTransformSystem::Disassembly::DisassemblyEachResultItem";
+  private static final String STAR_ENGRAVE_DATA_TYPE = "Apple::Item::StarEngraveData";
+  private static final String SENDING_MAIL_ITEM_TYPE = "Apple::SendingMailItem";
+  private static final String WORLD_BOSS_PLAYER_DATA_TYPE = "Apple::WorldBossPlayerData";
 
-    private Phase8EconomyCodec() {}
+  private Phase8EconomyCodec() {}
 
-    public record DisassembleEntry(int tabCategory, int slotIndex, int stackCount) {}
-    public record DisassemblyRequest(List<DisassembleEntry> items, int disassemblyType) {}
-    public record DisassemblyYield(String itemId, int count) {}
-    public record DisassemblyEach(String originalItemId, int stackCount, String grade, List<DisassemblyYield> results) {}
+  public record DisassembleEntry(int tabCategory, int slotIndex, int stackCount) {}
 
-    public record ReassignOptionRequest(int useItemSlotIndex, int targetItemSlotIndex) {}
-    public record ReidentifyRequest(
-        String reidentifyItemId,
-        String protectorItemId,
-        int inventoryTabIndex,
-        int inventorySlotIndex,
-        String evaluationItemId,
-        Map<Integer, String> changeOptions
-    ) {}
+  public record DisassemblyRequest(List<DisassembleEntry> items, int disassemblyType) {}
 
-    public record SendingMailItem(String inventoryTab, int itemSlotIndex, int count) {}
-    public record MailSendRequest(
-        int type,
-        int systemMailType,
-        String title,
-        long oidReceiver,
-        String receiverId,
-        String message,
-        long gold,
-        long dia,
-        long quartz,
-        String oidMailItemList,
-        List<SendingMailItem> items,
-        long expireDateTicks
-    ) {}
+  public record DisassemblyYield(String itemId, int count) {}
 
-    public static DisassemblyRequest readDisassembly(Packet packet) {
-        if (packet.opcode() != 0x6F6B) throw new IllegalArgumentException("Wrong disassembly opcode");
-        var r = new PacketReader(NativeRequestEnvelope.payload(packet, 12, 4096));
-        if (r.u16() != OpcodeHash.hash16("ItemDisassembleInfos") || r.u16() != ARRAY_TAG) {
-            throw new IllegalArgumentException("Invalid ItemDisassembleInfos header");
-        }
-        long count = r.u32();
-        if (count < 1 || count > 32) throw new IllegalArgumentException("Invalid disassembly count");
-        var items = new ArrayList<DisassembleEntry>((int) count);
-        for (int i = 0; i < count; i++) {
-            int itemTag = r.u16();
-            int typeTag = r.u16();
-            if (itemTag != OpcodeHash.hash16("item_" + i)) {
-                throw new IllegalArgumentException("Unexpected disassembly item tag at " + i);
-            }
-            if (typeTag != ITEM_DISASSEMBLE_INFO_TYPE_TAG && typeTag != ITEM_DISASSEMBLE_INFO_NAME_TAG) {
-                throw new IllegalArgumentException("Unexpected ItemDisassembleInfo type tag: 0x" + Integer.toHexString(typeTag));
-            }
-            int tab = (int) r.u32();
-            int slot = (int) r.u32();
-            long stack = r.u32();
-            if (tab < 0 || tab > 12 || slot < 0 || stack < 1 || stack > 10000) {
-                throw new IllegalArgumentException("Invalid disassembly item coordinates");
-            }
-            items.add(new DisassembleEntry(tab, slot, (int) stack));
-        }
-        int type = (int) r.u32();
-        if (r.remaining() != 0) throw new IllegalArgumentException("Trailing disassembly payload");
-        if (type < DISASSEMBLY_EQUIPMENT || type > DISASSEMBLY_PET) {
-            throw new IllegalArgumentException("Unsupported DisassemblyType: " + type);
-        }
-        return new DisassemblyRequest(List.copyOf(items), type);
+  public record DisassemblyEach(
+      String originalItemId, int stackCount, String grade, List<DisassemblyYield> results) {}
+
+  public record ReassignOptionRequest(int useItemSlotIndex, int targetItemSlotIndex) {}
+
+  public record ReidentifyRequest(
+      String reidentifyItemId,
+      String protectorItemId,
+      int inventoryTabIndex,
+      int inventorySlotIndex,
+      String evaluationItemId,
+      Map<Integer, String> changeOptions) {}
+
+  public record SendingMailItem(String inventoryTab, int itemSlotIndex, int count) {}
+
+  public record MailSendRequest(
+      int type,
+      int systemMailType,
+      String title,
+      long oidReceiver,
+      String receiverId,
+      String message,
+      long gold,
+      long dia,
+      long quartz,
+      String oidMailItemList,
+      List<SendingMailItem> items,
+      long expireDateTicks) {}
+
+  public static DisassemblyRequest readDisassembly(Packet packet) {
+    if (packet.opcode() != 0x6F6B) {
+      throw new IllegalArgumentException("Wrong disassembly opcode");
     }
 
-    /** Builds 0x4BD5 FromServer::ItemTransformSystem::Disassembly (@ 0x015e5790). */
-    public static Packet disassemblyResult(
-        int result,
-        List<DisassemblyYield> totalItems,
-        List<DisassemblyEach> eachItems,
-        int disassemblyType,
-        List<Integer> slotIndexes
-    ) {
-        var w = new PacketWriter().u32(result);
-        writeDisassemblyYields(w, "TotalResultItems", totalItems);
-        writeDisassemblyEach(w, "EachResultItems", eachItems);
-        writeDisassemblyEach(w, "EachJacPotResultItems", List.of());
-        w.u32(0); // JackPotCount
-        w.u32(disassemblyType);
-        w.fieldTag("SlotIndexes").u16(ARRAY_TAG).u32(slotIndexes.size());
-        for (int idx : slotIndexes) w.u32(idx);
-        w.fieldTag("BlockExpiration").u16(DATETIME_TAG).u64(0L);
-        return new Packet(0x4BD5, w.toByteArray());
+    var packetReader = new PacketReader(NativeRequestEnvelope.payload(packet, 12, 4096));
+    if (packetReader.u16() != OpcodeHash.hash16("ItemDisassembleInfos")
+        || packetReader.u16() != ARRAY_TAG) {
+      throw new IllegalArgumentException("Invalid ItemDisassembleInfos header");
+    }
+    long count = packetReader.u32();
+    if (count < 1 || count > 32) {
+      throw new IllegalArgumentException("Invalid disassembly count");
     }
 
-    /** Builds 0xBDF0 FromServer::ItemTransformSystem::OnDisassemblyFinished (@ 0x01cde3c0).
-     *  MUST follow 0x4BD5 whenever Result is 0, 2, or 3 so Flash flushes the disassembly UI! */
-    public static Packet disassemblyFinished(boolean isSuccess) {
-        return new Packet(0xBDF0, new PacketWriter().u8(isSuccess ? 1 : 0).toByteArray());
+    var items = new ArrayList<DisassembleEntry>((int) count);
+    for (int i = 0; i < count; i++) {
+      int itemTag = packetReader.u16();
+      int typeTag = packetReader.u16();
+      if (itemTag != OpcodeHash.hash16("item_" + i)) {
+        throw new IllegalArgumentException("Unexpected disassembly item tag at " + i);
+      }
+      if (typeTag != ITEM_DISASSEMBLE_INFO_TYPE_TAG && typeTag != ITEM_DISASSEMBLE_INFO_NAME_TAG) {
+        throw new IllegalArgumentException(
+            "Unexpected ItemDisassembleInfo type tag: 0x" + Integer.toHexString(typeTag));
+      }
+      int tab = (int) packetReader.u32();
+      int slot = (int) packetReader.u32();
+      long stack = packetReader.u32();
+      if (tab < 0 || tab > 12 || slot < 0 || stack < 1 || stack > 10000) {
+        throw new IllegalArgumentException("Invalid disassembly item coordinates");
+      }
+      items.add(new DisassembleEntry(tab, slot, (int) stack));
+    }
+    int type = (int) packetReader.u32();
+    if (packetReader.remaining() != 0) {
+      throw new IllegalArgumentException("Trailing disassembly payload");
     }
 
-    private static void writeDisassemblyYields(PacketWriter w, String field, List<DisassemblyYield> items) {
-        w.fieldTag(field).u16(ARRAY_TAG).u32(items.size());
-        for (int i = 0; i < items.size(); i++) {
-            var it = items.get(i);
-            w.fieldTag("item_" + i)
-             .fieldTag(DISASSEMBLY_RESULT_ITEM_TYPE)
-             .bytes(RoleListBuilder.wstr(it.itemId()))
-             .u32(it.count());
-        }
+    if (type < DISASSEMBLY_EQUIPMENT || type > DISASSEMBLY_PET) {
+      throw new IllegalArgumentException("Unsupported DisassemblyType: " + type);
+    }
+    return new DisassemblyRequest(List.copyOf(items), type);
+  }
+
+  /** Builds 0x4BD5 FromServer::ItemTransformSystem::Disassembly (@ 0x015e5790). */
+  public static Packet disassemblyResult(
+      int result,
+      List<DisassemblyYield> totalItems,
+      List<DisassemblyEach> eachItems,
+      int disassemblyType,
+      List<Integer> slotIndexes) {
+    var packetWriter = new PacketWriter().u32(result);
+    writeDisassemblyYields(packetWriter, "TotalResultItems", totalItems);
+    writeDisassemblyEach(packetWriter, "EachResultItems", eachItems);
+    writeDisassemblyEach(packetWriter, "EachJacPotResultItems", List.of());
+    packetWriter.u32(0); // JackPotCount
+    packetWriter.u32(disassemblyType);
+    packetWriter.fieldTag("SlotIndexes").u16(ARRAY_TAG).u32(slotIndexes.size());
+    for (int idx : slotIndexes) {
+      packetWriter.u32(idx);
     }
 
-    private static void writeDisassemblyEach(PacketWriter w, String field, List<DisassemblyEach> items) {
-        w.fieldTag(field).u16(ARRAY_TAG).u32(items.size());
-        for (int i = 0; i < items.size(); i++) {
-            var it = items.get(i);
-            w.fieldTag("item_" + i)
-             .fieldTag(DISASSEMBLY_EACH_RESULT_ITEM_TYPE)
-             .bytes(RoleListBuilder.wstr(it.originalItemId()))
-             .u32(it.stackCount())
-             .fieldTag("StarEngraveInfo")
-             .fieldTag(STAR_ENGRAVE_DATA_TYPE)
-             .u32(0) // Level
-             .fieldTag("Pieces").u16(MAP_TAG).u32(0) // empty map<int, PieceInfo>
-             .bytes(RoleListBuilder.wstr(it.grade() == null ? "" : it.grade()));
-            writeDisassemblyYields(w, "ResultItems", it.results());
-        }
+    packetWriter.fieldTag("BlockExpiration").u16(DATETIME_TAG).u64(0L);
+    return new Packet(0x4BD5, packetWriter.toByteArray());
+  }
+
+  /**
+   * Builds 0xBDF0 FromServer::ItemTransformSystem::OnDisassemblyFinished (@ 0x01cde3c0). MUST
+   * follow 0x4BD5 whenever Result is 0, 2, or 3 so Flash flushes the disassembly UI!
+   */
+  public static Packet disassemblyFinished(boolean isSuccess) {
+    return new Packet(0xBDF0, new PacketWriter().u8(isSuccess ? 1 : 0).toByteArray());
+  }
+
+  private static void writeDisassemblyYields(
+      PacketWriter packetWriter, String field, List<DisassemblyYield> items) {
+    packetWriter.fieldTag(field).u16(ARRAY_TAG).u32(items.size());
+    for (int i = 0; i < items.size(); i++) {
+      var it = items.get(i);
+      packetWriter
+          .fieldTag("item_" + i)
+          .fieldTag(DISASSEMBLY_RESULT_ITEM_TYPE)
+          .bytes(RoleListBuilder.wstr(it.itemId()))
+          .u32(it.count());
+    }
+  }
+
+  private static void writeDisassemblyEach(
+      PacketWriter packetWriter, String field, List<DisassemblyEach> items) {
+    packetWriter.fieldTag(field).u16(ARRAY_TAG).u32(items.size());
+    for (int i = 0; i < items.size(); i++) {
+      var it = items.get(i);
+      packetWriter
+          .fieldTag("item_" + i)
+          .fieldTag(DISASSEMBLY_EACH_RESULT_ITEM_TYPE)
+          .bytes(RoleListBuilder.wstr(it.originalItemId()))
+          .u32(it.stackCount())
+          .fieldTag("StarEngraveInfo")
+          .fieldTag(STAR_ENGRAVE_DATA_TYPE)
+          .u32(0) // Level
+          .fieldTag("Pieces")
+          .u16(MAP_TAG)
+          .u32(0) // empty map<int, PieceInfo>
+          .bytes(RoleListBuilder.wstr(it.grade() == null ? "" : it.grade()));
+      writeDisassemblyYields(packetWriter, "ResultItems", it.results());
+    }
+  }
+
+  public static ReassignOptionRequest readReassignOption(Packet packet) {
+    if (packet.opcode() != 0xCA0C) {
+      throw new IllegalArgumentException("Wrong ReassignItemOption opcode");
     }
 
-    public static ReassignOptionRequest readReassignOption(Packet packet) {
-        if (packet.opcode() != 0xCA0C) throw new IllegalArgumentException("Wrong ReassignItemOption opcode");
-        var r = new PacketReader(NativeRequestEnvelope.payload(packet, 8, 8));
-        int useSlot = (int) r.u32();
-        int targetSlot = (int) r.u32();
-        if (useSlot < 0 || targetSlot < 0) throw new IllegalArgumentException("Invalid ReassignItemOption slots");
-        return new ReassignOptionRequest(useSlot, targetSlot);
+    var packetReader = new PacketReader(NativeRequestEnvelope.payload(packet, 8, 8));
+    int useSlot = (int) packetReader.u32();
+    int targetSlot = (int) packetReader.u32();
+    if (useSlot < 0 || targetSlot < 0) {
+      throw new IllegalArgumentException("Invalid ReassignItemOption slots");
     }
 
-    public static Packet reassignOptionResult(int result) {
-        return new Packet(0x6A3B, new PacketWriter()
+    return new ReassignOptionRequest(useSlot, targetSlot);
+  }
+
+  public static Packet reassignOptionResult(int result) {
+    return new Packet(
+        0x6A3B,
+        new PacketWriter()
             .u32(result)
-            .fieldTag("BlockExpiration").u16(DATETIME_TAG).u64(0L)
+            .fieldTag("BlockExpiration")
+            .u16(DATETIME_TAG)
+            .u64(0L)
             .toByteArray());
+  }
+
+  public static ReidentifyRequest readReidentify(Packet packet) {
+    if (packet.opcode() != 0xDAFF) {
+      throw new IllegalArgumentException("Wrong Reidentify opcode");
     }
 
-    public static ReidentifyRequest readReidentify(Packet packet) {
-        if (packet.opcode() != 0xDAFF) throw new IllegalArgumentException("Wrong Reidentify opcode");
-        var r = new PacketReader(NativeRequestEnvelope.payload(packet, 18, 4096));
-        String itemId = QuestCodec.readString(r);
-        String protectorId = QuestCodec.readString(r);
-        int tab = (int) r.u32();
-        int slot = r.u16();
-        String evalId = QuestCodec.readString(r);
-        if (r.u16() != OpcodeHash.hash16("ChangeOptions") || r.u16() != MAP_TAG) {
-            throw new IllegalArgumentException("Invalid ChangeOptions map header");
-        }
-        long count = r.u32();
-        if (count > 32) throw new IllegalArgumentException("Too many ChangeOptions");
-        var opts = new LinkedHashMap<Integer, String>();
-        for (int i = 0; i < count; i++) {
-            int key = (int) r.u32();
-            String val = QuestCodec.readString(r);
-            opts.put(key, val);
-        }
-        if (r.remaining() != 0) throw new IllegalArgumentException("Trailing Reidentify payload");
-        return new ReidentifyRequest(itemId, protectorId, tab, slot, evalId, Map.copyOf(opts));
+    var packetReader = new PacketReader(NativeRequestEnvelope.payload(packet, 18, 4096));
+    String itemId = QuestCodec.readString(packetReader);
+    String protectorId = QuestCodec.readString(packetReader);
+    int tab = (int) packetReader.u32();
+    int slot = packetReader.u16();
+    String evalId = QuestCodec.readString(packetReader);
+    if (packetReader.u16() != OpcodeHash.hash16("ChangeOptions") || packetReader.u16() != MAP_TAG) {
+      throw new IllegalArgumentException("Invalid ChangeOptions map header");
+    }
+    long count = packetReader.u32();
+    if (count > 32) {
+      throw new IllegalArgumentException("Too many ChangeOptions");
     }
 
-    /** Builds 0x3234 FromServer::InventorySystem::RequestReidentifyResult (@ 0x017e05a0). */
-    public static Packet reidentifyResult(int result, int reidentifyType, Map<String, Object> itemMap, int addItemType) {
-        byte[] itemBytes = NativeItemCodec.encode(itemMap != null ? itemMap : InventoryItemBusiness.empty());
-        return new Packet(0x3234, new PacketWriter()
+    var opts = new LinkedHashMap<Integer, String>();
+    for (int i = 0; i < count; i++) {
+      int key = (int) packetReader.u32();
+      String val = QuestCodec.readString(packetReader);
+      opts.put(key, val);
+    }
+    if (packetReader.remaining() != 0) {
+      throw new IllegalArgumentException("Trailing Reidentify payload");
+    }
+
+    return new ReidentifyRequest(itemId, protectorId, tab, slot, evalId, Map.copyOf(opts));
+  }
+
+  /** Builds 0x3234 FromServer::InventorySystem::RequestReidentifyResult (@ 0x017e05a0). */
+  public static Packet reidentifyResult(
+      int result, int reidentifyType, Map<String, Object> itemMap, int addItemType) {
+    byte[] itemBytes =
+        NativeItemCodec.encode(itemMap != null ? itemMap : InventoryItemBusiness.empty());
+    return new Packet(
+        0x3234,
+        new PacketWriter()
             .u32(result)
             .u32(reidentifyType)
-            .fieldTag("RequestedItem").bytes(itemBytes)
-            .fieldTag("BlockExpiration").u16(DATETIME_TAG).u64(0L)
+            .fieldTag("RequestedItem")
+            .bytes(itemBytes)
+            .fieldTag("BlockExpiration")
+            .u16(DATETIME_TAG)
+            .u64(0L)
             .u32(addItemType)
             .toByteArray());
+  }
+
+  public static boolean readConfirmFlag(Packet packet) {
+    var packetReader = new PacketReader(NativeRequestEnvelope.payload(packet, 1, 1));
+    int v = packetReader.u8();
+    if (v > 1) {
+      throw new IllegalArgumentException("Invalid boolean confirm flag");
     }
 
-    public static boolean readConfirmFlag(Packet packet) {
-        var r = new PacketReader(NativeRequestEnvelope.payload(packet, 1, 1));
-        int v = r.u8();
-        if (v > 1) throw new IllegalArgumentException("Invalid boolean confirm flag");
-        return v == 1;
+    return v == 1;
+  }
+
+  public static MailSendRequest readMailSend(Packet packet) {
+    if (packet.opcode() != 0x59D4) {
+      throw new IllegalArgumentException("Wrong MailSend opcode");
     }
 
-    public static MailSendRequest readMailSend(Packet packet) {
-        if (packet.opcode() != 0x59D4) throw new IllegalArgumentException("Wrong MailSend opcode");
-        var r = new PacketReader(NativeRequestEnvelope.payload(packet, 48, 8192));
-        int type = (int) r.u32();
-        int sysType = (int) r.u32();
-        String title = QuestCodec.readString(r);
-        long oidReceiver = r.u64();
-        String receiverId = QuestCodec.readString(r);
-        String message = QuestCodec.readString(r);
-        long gold = r.u64();
-        long dia = r.u64();
-        long quartz = r.u64();
-        String oidMailItemList = QuestCodec.readString(r);
-        if (r.u16() != OpcodeHash.hash16("Items") || r.u16() != ARRAY_TAG) {
-            throw new IllegalArgumentException("Invalid MailSend Items header");
-        }
-        long count = r.u32();
-        if (count > 16) throw new IllegalArgumentException("Too many mail attachments");
-        var items = new ArrayList<SendingMailItem>((int) count);
-        for (int i = 0; i < count; i++) {
-            if (r.u16() != OpcodeHash.hash16("item_" + i) || r.u16() != OpcodeHash.hash16(SENDING_MAIL_ITEM_TYPE)) {
-                throw new IllegalArgumentException("Invalid SendingMailItem element header");
-            }
-            String invTab = QuestCodec.readString(r);
-            int slotIndex = (int) r.u32();
-            int stackCount = (int) r.u32();
-            items.add(new SendingMailItem(invTab, slotIndex, stackCount));
-        }
-        if (r.u16() != OpcodeHash.hash16("ExpireDate") || r.u16() != DATETIME_TAG) {
-            throw new IllegalArgumentException("Invalid MailSend ExpireDate");
-        }
-        long expireTicks = r.u64();
-        if (r.remaining() != 0) throw new IllegalArgumentException("Trailing MailSend payload");
-        return new MailSendRequest(type, sysType, title, oidReceiver, receiverId, message, gold, dia, quartz, oidMailItemList, List.copyOf(items), expireTicks);
+    var packetReader = new PacketReader(NativeRequestEnvelope.payload(packet, 48, 8192));
+    int type = (int) packetReader.u32();
+    int sysType = (int) packetReader.u32();
+    String title = QuestCodec.readString(packetReader);
+    long oidReceiver = packetReader.u64();
+    String receiverId = QuestCodec.readString(packetReader);
+    String message = QuestCodec.readString(packetReader);
+    long gold = packetReader.u64();
+    long dia = packetReader.u64();
+    long quartz = packetReader.u64();
+    String oidMailItemList = QuestCodec.readString(packetReader);
+    if (packetReader.u16() != OpcodeHash.hash16("Items") || packetReader.u16() != ARRAY_TAG) {
+      throw new IllegalArgumentException("Invalid MailSend Items header");
+    }
+    long count = packetReader.u32();
+    if (count > 16) {
+      throw new IllegalArgumentException("Too many mail attachments");
     }
 
-    /** Builds 0xE628 FromServer::MailSystem::MailSend (@ 0x01629280). */
-    public static Packet mailSendResult(int result) {
-        return new Packet(0xE628, new PacketWriter()
+    var items = new ArrayList<SendingMailItem>((int) count);
+    for (int i = 0; i < count; i++) {
+      if (packetReader.u16() != OpcodeHash.hash16("item_" + i)
+          || packetReader.u16() != OpcodeHash.hash16(SENDING_MAIL_ITEM_TYPE)) {
+        throw new IllegalArgumentException("Invalid SendingMailItem element header");
+      }
+      String invTab = QuestCodec.readString(packetReader);
+      int slotIndex = (int) packetReader.u32();
+      int stackCount = (int) packetReader.u32();
+      items.add(new SendingMailItem(invTab, slotIndex, stackCount));
+    }
+    if (packetReader.u16() != OpcodeHash.hash16("ExpireDate")
+        || packetReader.u16() != DATETIME_TAG) {
+      throw new IllegalArgumentException("Invalid MailSend ExpireDate");
+    }
+    long expireTicks = packetReader.u64();
+    if (packetReader.remaining() != 0) {
+      throw new IllegalArgumentException("Trailing MailSend payload");
+    }
+
+    return new MailSendRequest(
+        type,
+        sysType,
+        title,
+        oidReceiver,
+        receiverId,
+        message,
+        gold,
+        dia,
+        quartz,
+        oidMailItemList,
+        List.copyOf(items),
+        expireTicks);
+  }
+
+  /** Builds 0xE628 FromServer::MailSystem::MailSend (@ 0x01629280). */
+  public static Packet mailSendResult(int result) {
+    return new Packet(
+        0xE628,
+        new PacketWriter()
             .u32(result)
-            .fieldTag("BlockExpiration").u16(DATETIME_TAG).u64(0L)
+            .fieldTag("BlockExpiration")
+            .u16(DATETIME_TAG)
+            .u64(0L)
             .u32(0) // BlockLevel
             .toByteArray());
-    }
+  }
 
-    /** Builds 0xD479 FromServer::RankSystem::GetWorldBossInfo (@ 0x01827b30) for VillageLoadEnd auto-query 0xC356. */
-    public static Packet worldBossInfoEmpty() {
-        return new Packet(0xD479, new PacketWriter()
+  /**
+   * Builds 0xD479 FromServer::RankSystem::GetWorldBossInfo (@ 0x01827b30) for VillageLoadEnd
+   * auto-query 0xC356.
+   */
+  public static Packet worldBossInfoEmpty() {
+    return new Packet(
+        0xD479,
+        new PacketWriter()
             .u32(0) // Index
             .u32(0) // Level
             .u32(0) // Weakness
             .u32(0) // Weakness2
             .u64(0L) // Hp
             .u64(0L) // DealtDamage
-            .fieldTag("FinishPlayer").fieldTag(WORLD_BOSS_PLAYER_DATA_TYPE)
-                .bytes(RoleListBuilder.wstr("")) // PlayerId
-                .u64(0L) // OidGuild
-                .u32(0)  // ClassType
-                .u8(0)   // IsOvercome
-            .fieldTag("StartTime").u16(DATETIME_TAG).u64(0L)
-            .fieldTag("EndTime").u16(DATETIME_TAG).u64(0L)
+            .fieldTag("FinishPlayer")
+            .fieldTag(WORLD_BOSS_PLAYER_DATA_TYPE)
+            .bytes(RoleListBuilder.wstr("")) // PlayerId
+            .u64(0L) // OidGuild
+            .u32(0) // ClassType
+            .u8(0) // IsOvercome
+            .fieldTag("StartTime")
+            .u16(DATETIME_TAG)
+            .u64(0L)
+            .fieldTag("EndTime")
+            .u16(DATETIME_TAG)
+            .u64(0L)
             .toByteArray());
-    }
+  }
 
-    /** Builds 0x9ED3 FromServer::RankSystem::GetWorldBossReward (@ 0x01827510) for VillageLoadEnd auto-query 0x4BB9. */
-    public static Packet worldBossRewardEmpty() {
-        return new Packet(0x9ED3, new PacketWriter()
+  /**
+   * Builds 0x9ED3 FromServer::RankSystem::GetWorldBossReward (@ 0x01827510) for VillageLoadEnd
+   * auto-query 0x4BB9.
+   */
+  public static Packet worldBossRewardEmpty() {
+    return new Packet(
+        0x9ED3,
+        new PacketWriter()
             .u32(0) // Result
             .u32(0) // BossHp
             .u32(0) // Level
             .u32(0) // RewardPoint
-            .u8(0)  // IsReceivable
-            .u8(0)  // IsRankRewardReceived
+            .u8(0) // IsReceivable
+            .u8(0) // IsRankRewardReceived
             .toByteArray());
-    }
+  }
 }

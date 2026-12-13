@@ -25,327 +25,530 @@ public final class ServerFrameCatalog {
   private static final Map<Integer, ServerFrameCatalog.Definition> DEFINITIONS = definitions();
   // These 56 updates have no authoritative state or operation at the old schedule positions.
   // Dedicated gameplay senders remain authoritative (scene changes, real licenses, shop results).
-  private static final java.util.Set<Integer> TRACK4_OMIT = java.util.Set.of(
-    0x9C12, 0xC911, 0x73D2, 0x4512, 0xF2B4, 0x8ABB, 0xC5C0, 0xFC66,
-    0x19DF, 0xE230, 0xC101, 0xDAAF, 0x0413, 0x9A1F, 0x0069, 0xBB7E,
-    0xE8E5, 0xD042, 0x63E2, 0xDB4F, 0x4601, 0xA803, 0x08C0, 0xDDB5,
-    0x94C9, 0x822A, 0x7493, 0xAE64, 0xC2CC, 0x9F7A, 0xBEE7, 0xA425,
-    0x4E38, 0x8D7C, 0x2BB2, 0x846B, 0x9035, 0xF20A, 0x07F6, 0x3FD1,
-    0x5D87, 0x54EF, 0x0C10, 0x9A08, 0x907E, 0x176E, 0x2B67, 0x305A,
-    0xD966, 0xF93B, 0xBFD3, 0xD479, 0x05C5, 0xC6F4, 0x9ED3, 0x8416);
+  private static final java.util.Set<Integer> TRACK4_OMIT =
+      java.util.Set.of(
+          0x9C12, 0xC911, 0x73D2, 0x4512, 0xF2B4, 0x8ABB, 0xC5C0, 0xFC66, 0x19DF, 0xE230, 0xC101,
+          0xDAAF, 0x0413, 0x9A1F, 0x0069, 0xBB7E, 0xE8E5, 0xD042, 0x63E2, 0xDB4F, 0x4601, 0xA803,
+          0x08C0, 0xDDB5, 0x94C9, 0x822A, 0x7493, 0xAE64, 0xC2CC, 0x9F7A, 0xBEE7, 0xA425, 0x4E38,
+          0x8D7C, 0x2BB2, 0x846B, 0x9035, 0xF20A, 0x07F6, 0x3FD1, 0x5D87, 0x54EF, 0x0C10, 0x9A08,
+          0x907E, 0x176E, 0x2B67, 0x305A, 0xD966, 0xF93B, 0xBFD3, 0xD479, 0x05C5, 0xC6F4, 0x9ED3,
+          0x8416);
+  // A route may deliberately suppress a frame by returning null. This private identity
+  // distinguishes that outcome from a route that does not handle the scheduled opcode.
+  private static final Packet NO_CATALOG_ROUTE = new Packet(0, new byte[0]);
   private final GameContext context;
   private final ReadView view;
-  private record ReadView(Session owner, CharacterDao.Character character, RoleBusinessFrames.Snapshot role) {}
 
-  public ServerFrameCatalog(GameContext context) { this(context, null); }
-  private ServerFrameCatalog(GameContext context, ReadView view) {
-    this.context = Objects.requireNonNull(context); this.view = view;
+  private record ReadView(
+      Session owner, CharacterDao.Character character, RoleBusinessFrames.Snapshot role) {}
+
+  public ServerFrameCatalog(GameContext context) {
+    this(context, null);
   }
+
+  private ServerFrameCatalog(GameContext context, ReadView view) {
+    this.context = Objects.requireNonNull(context);
+    this.view = view;
+  }
+
   /** A view lives only for one immutable outbound list, never across gameplay commands. */
   public ServerFrameCatalog readOnlyBurst(Session session) {
-    var character = session.characterId() <= 0 ? null : context.characters().findById(session.characterId());
-    var role = character == null ? null : new RoleBusinessFrames(context).snapshot(session.account(), character, session.villageEntry());
+    var character =
+        session.characterId() <= 0 ? null : context.characters().findById(session.characterId());
+    var role =
+        character == null
+            ? null
+            : new RoleBusinessFrames(context)
+                .snapshot(session.account(), character, session.villageEntry());
     return new ServerFrameCatalog(context, new ReadView(session, character, role));
   }
 
-  public static int opcodeAt(int var0) {
-    ServerFrameCatalog.Definition var1 = DEFINITIONS.get(var0);
-    return var1 == null ? -1 : var1.opcode;
+  public static int opcodeAt(int opcodeAtIndex) {
+    ServerFrameCatalog.Definition definition = DEFINITIONS.get(opcodeAtIndex);
+    return definition == null ? -1 : definition.opcode;
   }
 
   public static Collection<ServerFrameCatalog.Definition> metadata() {
     return DEFINITIONS.values();
   }
 
-  public GameBatch.Frame frame(Session var1, int var2) {
-    ServerFrameCatalog.Definition var3 = DEFINITIONS.get(var2);
-    if (var3 == null) {
+  public GameBatch.Frame frame(Session clientSession, int frameIndex) {
+    ServerFrameCatalog.Definition definition = DEFINITIONS.get(frameIndex);
+    if (definition == null) {
       return null;
     } else {
-      Packet var4 = this.packet(var1, var3.opcode, var2);
-      return var4 == null ? null : new GameBatch.Frame(var2, var4.opcode(), var4.body(), var3.nativeClass);
+      Packet currentPacket = this.packet(clientSession, definition.opcode, frameIndex);
+      return currentPacket == null
+          ? null
+          : new GameBatch.Frame(
+              frameIndex, currentPacket.opcode(), currentPacket.body(), definition.nativeClass);
     }
   }
 
-  public Packet packet(Session var1, int var2) {
-    return this.packet(var1, var2, 0);
+  public Packet packet(Session clientSession, int packetIndex) {
+    return this.packet(clientSession, packetIndex, 0);
   }
 
-  private Packet packet(Session var1, int var2, int var3) {
-    if (view != null && view.owner != var1) throw new IllegalArgumentException("Snapshot belongs to a different session");
-    if (TRACK4_OMIT.contains(var2)) return null;
-    if (var2==0x906E) return var1.account()==null || var1.account().isBlank() ? null :
-      NativeScalarCodec.encode(var2,Map.of("AccountId",var1.account()));
-    if (var2==0xF512) return new Packet(var2,NativeStructuredCodec.encode(var2,Map.of("Reset",0L,"Infos",List.of())));
-    if (var2==0xDB71) return new Packet(var2,NativeStructuredCodec.encode(var2,Map.of("Channels",List.of())));
-    CharacterDao.Character var4 = view != null ? view.character : (var1.characterId() <= 0 ? null : context.characters().findById(var1.characterId()));
-    String var5 = var4 == null ? "" : var4.name();
-    if (var2==0x15BC) return var4==null ? null :
-      NativeScalarCodec.encode(var2,Map.of("Result",0L,"PlayerId",var5,"BlockExpiration",0L));
-    if (var2==0x140C) {
-      if(var4==null)return null;
-      Number value=view!=null && view.role!=null ? (Number)view.role.dynamicInfo().get("VillageDps") : null;
-      if(value==null){
-        var gear=context.equipment().snapshot(var4.id());String cls=context.classCodeOf(var4.classId());
-        value=new StageCombatPowerCalculator(context.database()).calculate(cls,var4.level(),context.playerStatuses().calculate(cls,var4.level(),gear).values());
-      }
-      return NativeScalarCodec.encode(var2,Map.of("Value",value.longValue()));
+  private Packet packet(Session clientSession, int packetIndex, int inputPacketIndex) {
+    if (view != null && view.owner != clientSession) {
+      throw new IllegalArgumentException("Snapshot belongs to a different session");
     }
-    if (var2 == 61336) {
-      return NativeScalarCodec.encode(
-        var2, Map.of("SecondPasswordState", new SessionValuesDao(this.context.database()).secondPasswordState(this.account(var1)))
-      );
-    } else if (var2 == 49034) {
-      return this.context.loginFrames().switchChannelResult(var1);
-    } else if (var2 == 56335) {
-      boolean var11 = var3 == 125;
-      return NativeScalarCodec.encode(
-        var2, Map.of("AccountId", var1.account(), "SelectedPlayerId", var11 ? var5 : "", "ConnectionSerial", 0L, "SendingType", var11 ? 2L : 1L)
-      );
-    } else if (var2 == 20597) {
-      return new Packet(
-        var2,
-        QuestStateNativeCodec.encode(
-          var2,
-          Map.of(
-            "RandomQuestIdTable",
-            List.of(),
-            "RandomPvpMissionIdTable",
-            List.of(),
-            "PlayerSelected",
-            var4 == null ? 0L : 1L,
-            "ServerDateTime",
-            LoginProtocolCodec.appleMicroseconds(LocalDateTime.now(ZoneOffset.UTC)),
-            "ResetDaily",
-            0L
-          )
-        )
-      );
-    } else if (var2 == 59316) {
-      return null;
-    } else if (var2 == 49492 || var2 == 38355) {
-      return null;
-    } else if (var2 == 9317
-      || var2 == 11708
-      || var2 == 60812
-      || var2 == 30112
-      || var2 == 2300
-      || var2 == 25271
-      || var2 == 6821
-      || var2 == 47950
-      || var2 == 43787
-      || var2 == 30711
-      || var2 == 47658
-      || var2 == 62935
-      || var2 == 55338
-      || var2 == 10534
-      || var2 == 6758
-      || var2 == 62966) {
-      return null;
-    } else if (var2 == 63012 || var2 == 24299 || var2 == 63236 || var2 == 27988 || var2 == 3872) {
-      return null;
-    } else if (var4 != null && RoleBusinessFrames.supports(var2)) {
-      RoleBusinessFrames var10 = new RoleBusinessFrames(this.context);
-      RoleBusinessFrames.Snapshot var13 = view != null ? view.role : var10.snapshot(var1.account(), var4, var1.villageEntry());
-      return var10.byOpcode(var13, var2);
-    } else if (var2 == 60229) {
-      return new StageBusinessFrames(this.context).clock();
-    } else if (var2 == 36249) {
-      return new StageBusinessFrames(this.context).start(var1);
-    } else if (var2 == 40805) {
-      return new StageBusinessFrames(this.context).loadEnd(var1);
-    } else if (var2 == 7263) {
-      return new StageBusinessFrames(this.context).miscs(var1);
-    } else if (var2 == 5389) {
-      return new Packet(var2, QuestCodec.completed(var4 == null ? List.of() : this.context.quests().snapshot(var4.id()).completed()));
-    } else if (var2 == 4227) {
-      return new Packet(var2, QuestCodec.states(var4 == null ? List.of() : this.context.quests().snapshot(var4.id()).states()));
-    } else if (var2 == 15742) {
-      return new Packet(var2, QuestCodec.notice(var4 == null ? List.of() : this.context.quests().snapshot(var4.id()).notices()));
-    } else if (var2 == 38903) {
-      return new Packet(var2, RoleListBuilder.wstr(var4 == null ? "" : this.context.quests().snapshot(var4.id()).mainQuestId()));
-    } else if (var2 == 54262) {
-      return new Packet(var2, QuestSceneCodec.marks(var5, List.of()));
-    } else if (var2 == 21494) {
-      return new Packet(var2, StageLicenseCodec.licenses(var4 == null ? List.of() : this.context.stageLicenses().refresh(var4.id())));
-    } else if (var2 == 19427 && var4 != null) {
-      return this.equipment(var1, var4);
-    } else if (var2 == 61256) {
-      return new Packet(
-        var2,
-        FeaturePackets.cashInfo(this.context.features().db().cashPoint(this.account(var1)), this.context.features().db().boundCashPoint(this.account(var1)))
-      );
-    } else if (var2 == 59259) {
-      return this.context.loginFrames().byIndex(var1, 1);
-    } else if (var2 == 15433) {
-      return this.context.loginFrames().byIndex(var1, 2);
-    } else if (var2 == 20065) {
-      return this.context.loginFrames().byIndex(var1, 3);
-    } else if (var2 == 32267 || var2 == 28780 || var2 == 22454 || var2 == 2151) {
-      return this.context.loginFrames().byOpcode(var1, var2);
-    } else if (var2 == 44858) {
-      return DyePointCodec.changed(var1.account(), new SessionValuesDao(this.context.database()).dyePoints(this.account(var1)), null);
-    } else if (var2 == 30236) {
-      return new Packet(var2, MiscProtocolCodec.encode(var2, Map.of("StartPopStageList", List.of(), "EndPopStageList", List.of())));
-    } else if (var2 == 32185) {
-      return new Packet(var2, MiscProtocolCodec.encode(var2, Map.of("PlayerList", List.of())));
-    } else if (var2 == 21060 || var2 == 34327) {
-      return null;
-    } else if (var2 == 59898) {
-      return null;
-    } else if (var2 == 8730) {
-      return new Packet(var2, StatusBundleCodec.build(var1.playerSerial(), Map.of()));
-    } else if (var2 == 27309) {
-      return new Packet(
-        var2,
-        StageLifecycleNativeCodec.encode(var2, Map.of("ActorSerial", Integer.toUnsignedLong(var1.playerSerial()), "StatusBundle", List.of(), "IsRevive", 0L))
-      );
-    } else if (var2 == 16849) {
-      return new ShopBusinessFrames(this.context).specialOffer();
-    } else if (var2 == 46965) {
-      return new ShopBusinessFrames(this.context).directProducts();
-    } else if (!NativeScalarCodec.supports(var2)) {
-      if (NativeStructuredCodec.opcodes().contains(var2)) {
-        Map var9 = NativeStructuredCodec.absentState(var2);
-        if (var9.containsKey("AccountId")) {
-          var9.put("AccountId", var1.account());
-        }
 
-        if (var9.containsKey("PlayerId")) {
-          var9.put("PlayerId", var5);
-        }
+    if (TRACK4_OMIT.contains(packetIndex)) {
+      return null;
+    }
 
-        return new Packet(var2, NativeStructuredCodec.encode(var2, var9));
+    Packet result = loginPreamble(clientSession, packetIndex);
+    if (result != NO_CATALOG_ROUTE) {
+      return result;
+    }
+
+    CharacterDao.Character currentCharacter = currentCharacter(clientSession);
+    String characterName = currentCharacter == null ? "" : currentCharacter.name();
+    result = loginSelection(clientSession, packetIndex, inputPacketIndex, currentCharacter, characterName);
+    if (result != NO_CATALOG_ROUTE) {
+      return result;
+    }
+    result = stageAndRolePacket(clientSession, packetIndex, currentCharacter);
+    if (result != NO_CATALOG_ROUTE) {
+      return result;
+    }
+    result = questSnapshotPacket(packetIndex, currentCharacter, characterName);
+    if (result != NO_CATALOG_ROUTE) {
+      return result;
+    }
+    result = equipmentAndAccountPacket(clientSession, packetIndex, currentCharacter);
+    if (result != NO_CATALOG_ROUTE) {
+      return result;
+    }
+    return remainingScheduledPacket(clientSession, packetIndex, characterName);
+  }
+
+  private Packet loginPreamble(Session clientSession, int packetIndex) {
+    if (packetIndex == 0x906E) {
+      return clientSession.account() == null || clientSession.account().isBlank()
+          ? null
+          : NativeScalarCodec.encode(packetIndex, Map.of("AccountId", clientSession.account()));
+    }
+
+    if (packetIndex == 0xF512) {
+      return new Packet(
+          packetIndex,
+          NativeStructuredCodec.encode(packetIndex, Map.of("Reset", 0L, "Infos", List.of())));
+    }
+
+    if (packetIndex == 0xDB71) {
+      return new Packet(
+          packetIndex, NativeStructuredCodec.encode(packetIndex, Map.of("Channels", List.of())));
+    }
+
+    return NO_CATALOG_ROUTE;
+  }
+
+  private CharacterDao.Character currentCharacter(Session clientSession) {
+    CharacterDao.Character currentCharacter;
+    if (view != null) {
+      currentCharacter = view.character;
+    } else {
+      if (clientSession.characterId() <= 0) {
+        currentCharacter = null;
       } else {
-        throw new IllegalStateException("No business provider for protocol 0x" + Integer.toHexString(var2));
+        currentCharacter = context.characters().findById(clientSession.characterId());
       }
+    }
+
+    return currentCharacter;
+  }
+
+  private Packet loginSelection(
+      Session clientSession,
+      int packetIndex,
+      int inputPacketIndex,
+      CharacterDao.Character currentCharacter,
+      String text) {
+    if (packetIndex == 0x15BC) {
+      return currentCharacter == null
+          ? null
+          : NativeScalarCodec.encode(
+              packetIndex, Map.of("Result", 0L, "PlayerId", text, "BlockExpiration", 0L));
+    }
+
+    if (packetIndex == 0x140C) {
+      return villageDpsPacket(packetIndex, currentCharacter);
+    }
+    if (packetIndex == 61336) {
+      return NativeScalarCodec.encode(
+          packetIndex,
+          Map.of(
+              "SecondPasswordState",
+              new SessionValuesDao(this.context.database())
+                  .secondPasswordState(this.account(clientSession))));
+    } else if (packetIndex == 49034) {
+      return this.context.loginFrames().switchChannelResult(clientSession);
+    } else if (packetIndex == 56335) {
+      boolean includeSelectedPlayer = inputPacketIndex == 125;
+      return NativeScalarCodec.encode(
+          packetIndex,
+          Map.of(
+              "AccountId",
+              clientSession.account(),
+              "SelectedPlayerId",
+              includeSelectedPlayer ? text : "",
+              "ConnectionSerial",
+              0L,
+              "SendingType",
+              includeSelectedPlayer ? 2L : 1L));
+    } else if (packetIndex == 20597) {
+      return new Packet(
+          packetIndex,
+          QuestStateNativeCodec.encode(
+              packetIndex,
+              Map.of(
+                  "RandomQuestIdTable",
+                  List.of(),
+                  "RandomPvpMissionIdTable",
+                  List.of(),
+                  "PlayerSelected",
+                  currentCharacter == null ? 0L : 1L,
+                  "ServerDateTime",
+                  LoginProtocolCodec.appleMicroseconds(LocalDateTime.now(ZoneOffset.UTC)),
+                  "ResetDaily",
+                  0L)));
+    }
+    return NO_CATALOG_ROUTE;
+  }
+
+  private Packet villageDpsPacket(int packetIndex, CharacterDao.Character currentCharacter) {
+    if (currentCharacter == null) {
+      return null;
+    }
+
+    Number value =
+        view != null && view.role != null
+            ? (Number) view.role.dynamicInfo().get("VillageDps")
+            : null;
+    if (value == null) {
+      var gear = context.equipment().snapshot(currentCharacter.id());
+      String cls = context.classCodeOf(currentCharacter.classId());
+      value =
+          new StageCombatPowerCalculator(context.database())
+              .calculate(
+                  cls,
+                  currentCharacter.level(),
+                  context.playerStatuses().calculate(cls, currentCharacter.level(), gear).values());
+    }
+    return NativeScalarCodec.encode(packetIndex, Map.of("Value", value.longValue()));
+  }
+
+  private Packet stageAndRolePacket(
+      Session clientSession, int packetIndex, CharacterDao.Character currentCharacter) {
+    if (packetIndex == 59316) {
+      return null;
+    } else if (packetIndex == 49492 || packetIndex == 38355) {
+      return null;
+    } else if (packetIndex == 9317
+        || packetIndex == 11708
+        || packetIndex == 60812
+        || packetIndex == 30112
+        || packetIndex == 2300
+        || packetIndex == 25271
+        || packetIndex == 6821
+        || packetIndex == 47950
+        || packetIndex == 43787
+        || packetIndex == 30711
+        || packetIndex == 47658
+        || packetIndex == 62935
+        || packetIndex == 55338
+        || packetIndex == 10534
+        || packetIndex == 6758
+        || packetIndex == 62966) {
+      return null;
+    } else if (packetIndex == 63012
+        || packetIndex == 24299
+        || packetIndex == 63236
+        || packetIndex == 27988
+        || packetIndex == 3872) {
+      return null;
+    } else if (currentCharacter != null && RoleBusinessFrames.supports(packetIndex)) {
+      RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(this.context);
+      RoleBusinessFrames.Snapshot snapshot =
+          view != null
+              ? view.role
+              : roleBusinessFrames.snapshot(
+                  clientSession.account(), currentCharacter, clientSession.villageEntry());
+      return roleBusinessFrames.byOpcode(snapshot, packetIndex);
+    } else if (packetIndex == 60229) {
+      return new StageBusinessFrames(this.context).clock();
+    } else if (packetIndex == 36249) {
+      return new StageBusinessFrames(this.context).start(clientSession);
+    } else if (packetIndex == 40805) {
+      return new StageBusinessFrames(this.context).loadEnd(clientSession);
+    } else if (packetIndex == 7263) {
+      return new StageBusinessFrames(this.context).miscs(clientSession);
+    }
+    return NO_CATALOG_ROUTE;
+  }
+
+  private Packet questSnapshotPacket(
+      int packetIndex, CharacterDao.Character currentCharacter, String text) {
+    if (packetIndex == 5389) {
+      return new Packet(
+          packetIndex,
+          QuestCodec.completed(
+              currentCharacter == null
+                  ? List.of()
+                  : this.context.quests().snapshot(currentCharacter.id()).completed()));
+    } else if (packetIndex == 4227) {
+      return new Packet(
+          packetIndex,
+          QuestCodec.states(
+              currentCharacter == null
+                  ? List.of()
+                  : this.context.quests().snapshot(currentCharacter.id()).states()));
+    } else if (packetIndex == 15742) {
+      return new Packet(
+          packetIndex,
+          QuestCodec.notice(
+              currentCharacter == null
+                  ? List.of()
+                  : this.context.quests().snapshot(currentCharacter.id()).notices()));
+    } else if (packetIndex == 38903) {
+      return new Packet(
+          packetIndex,
+          RoleListBuilder.wstr(
+              currentCharacter == null
+                  ? ""
+                  : this.context.quests().snapshot(currentCharacter.id()).mainQuestId()));
+    } else if (packetIndex == 54262) {
+      return new Packet(packetIndex, QuestSceneCodec.marks(text, List.of()));
+    } else if (packetIndex == 21494) {
+      return new Packet(
+          packetIndex,
+          StageLicenseCodec.licenses(
+              currentCharacter == null
+                  ? List.of()
+                  : this.context.stageLicenses().refresh(currentCharacter.id())));
+    }
+    return NO_CATALOG_ROUTE;
+  }
+
+  private Packet equipmentAndAccountPacket(
+      Session clientSession, int packetIndex, CharacterDao.Character currentCharacter) {
+    if (packetIndex == 19427 && currentCharacter != null) {
+      return this.equipment(clientSession, currentCharacter);
+    } else if (packetIndex == 61256) {
+      return new Packet(
+          packetIndex,
+          FeaturePackets.cashInfo(
+              this.context.features().db().cashPoint(this.account(clientSession)),
+              this.context.features().db().boundCashPoint(this.account(clientSession))));
+    } else if (packetIndex == 59259) {
+      return this.context.loginFrames().byIndex(clientSession, 1);
+    } else if (packetIndex == 15433) {
+      return this.context.loginFrames().byIndex(clientSession, 2);
+    } else if (packetIndex == 20065) {
+      return this.context.loginFrames().byIndex(clientSession, 3);
+    } else if (packetIndex == 32267
+        || packetIndex == 28780
+        || packetIndex == 22454
+        || packetIndex == 2151) {
+      return this.context.loginFrames().byOpcode(clientSession, packetIndex);
+    }
+    return NO_CATALOG_ROUTE;
+  }
+
+  private Packet remainingScheduledPacket(Session clientSession, int packetIndex, String text) {
+    if (packetIndex == 44858) {
+      return DyePointCodec.changed(
+          clientSession.account(),
+          new SessionValuesDao(this.context.database()).dyePoints(this.account(clientSession)),
+          null);
+    } else if (packetIndex == 30236) {
+      return new Packet(
+          packetIndex,
+          MiscProtocolCodec.encode(
+              packetIndex, Map.of("StartPopStageList", List.of(), "EndPopStageList", List.of())));
+    } else if (packetIndex == 32185) {
+      return new Packet(
+          packetIndex, MiscProtocolCodec.encode(packetIndex, Map.of("PlayerList", List.of())));
+    } else if (packetIndex == 21060 || packetIndex == 34327) {
+      return null;
+    } else if (packetIndex == 59898) {
+      return null;
+    } else if (packetIndex == 8730) {
+      return new Packet(
+          packetIndex, StatusBundleCodec.build(clientSession.playerSerial(), Map.of()));
+    } else if (packetIndex == 27309) {
+      return new Packet(
+          packetIndex,
+          StageLifecycleNativeCodec.encode(
+              packetIndex,
+              Map.of(
+                  "ActorSerial",
+                  Integer.toUnsignedLong(clientSession.playerSerial()),
+                  "StatusBundle",
+                  List.of(),
+                  "IsRevive",
+                  0L)));
+    } else if (packetIndex == 16849) {
+      return new ShopBusinessFrames(this.context).specialOffer();
+    } else if (packetIndex == 46965) {
+      return new ShopBusinessFrames(this.context).directProducts();
+    } else if (!NativeScalarCodec.supports(packetIndex)) {
+      return structuredDefaults(clientSession, packetIndex, text);
     } else {
-      LinkedHashMap var6 = new LinkedHashMap();
-
-      for (NativeScalarCodec.Field var8 : NativeScalarCodec.schemas().get(var2).fields()) {
-        var6.put(var8.name(), this.scalarValue(var8, var1, var5));
-      }
-
-      return NativeScalarCodec.encode(var2, var6);
+      return scalarDefaults(clientSession, packetIndex, text);
     }
   }
 
-  public Packet equipment(Session var1, CharacterDao.Character var2) {
-    EquipmentSnapshot var3 = this.context.equipment().snapshot(var2.id());
-    ArrayList var4 = new ArrayList();
+  public Packet equipment(Session clientSession, CharacterDao.Character inputCharacter) {
+    EquipmentSnapshot equipmentSnapshot = this.context.equipment().snapshot(inputCharacter.id());
+    ArrayList entries = new ArrayList();
 
-    for (EquipmentSnapshot.Item var6 : var3.items()) {
-      var4.add(Map.of("Key", Map.of("Tab", 0L, "Slot", (long)var3.slotIndex(var6.slot())), "Value", InventoryItemBusiness.equipped(var6)));
+    for (EquipmentSnapshot.Item item : equipmentSnapshot.items()) {
+      entries.add(
+          Map.of(
+              "Key",
+              Map.of("Tab", 0L, "Slot", (long) equipmentSnapshot.slotIndex(item.slot())),
+              "Value",
+              InventoryItemBusiness.equipped(item)));
     }
 
-    if (var3.mainWeapon() == null) {
-      var4.add(Map.of("Key", Map.of("Tab", 0L, "Slot", 0L), "Value", InventoryItemBusiness.empty()));
+    if (equipmentSnapshot.mainWeapon() == null) {
+      entries.add(
+          Map.of("Key", Map.of("Tab", 0L, "Slot", 0L), "Value", InventoryItemBusiness.empty()));
     }
 
     return new Packet(
-      19427,
-      ActorInventoryNativeCodec.encode(
         19427,
-        Map.of(
-          "PlayerId",
-          var2.name(),
-          "Serial",
-          Integer.toUnsignedLong(var1.playerSerial()),
-          "EquipmentChangeType",
-          "INVALIDATE",
-          "EquipInfo",
-          var4,
-          "OldSubAvatarSlots",
-          List.of(),
-          "NewSubAvatarSlots",
-          List.of(),
-          "AvatarSetVisualEffectInfos",
-          List.of()
-        )
-      )
-    );
+        ActorInventoryNativeCodec.encode(
+            19427,
+            Map.of(
+                "PlayerId",
+                inputCharacter.name(),
+                "Serial",
+                Integer.toUnsignedLong(clientSession.playerSerial()),
+                "EquipmentChangeType",
+                "INVALIDATE",
+                "EquipInfo",
+                entries,
+                "OldSubAvatarSlots",
+                List.of(),
+                "NewSubAvatarSlots",
+                List.of(),
+                "AvatarSetVisualEffectInfos",
+                List.of())));
   }
 
-  private Object scalarValue(NativeScalarCodec.Field var1, Session var2, String var3) {
-    String var4 = var1.name();
-    if (!var1.type().equals("wstring")) {
-      if (var1.type().equals("bool")) {
-        return false;
-      } else if (var1.type().equals("date_time")) {
-        return LoginProtocolCodec.appleMicroseconds(LocalDateTime.now(ZoneOffset.UTC));
-      } else if (var1.type().equals("vec2f")) {
-        return List.of(0.0F, 0.0F);
-      } else if (var1.type().equals("vec3f")) {
-        return List.of(0.0F, 0.0F, 0.0F);
-      } else if (var1.type().equals("f32")) {
-        return 0.0F;
-      } else if (var1.type().equals("f64")) {
-        return 0.0;
-      } else if (var4.equals("Serial") || var4.equals("ActorSerial")) {
-        return Integer.toUnsignedLong(var2.playerSerial());
-      } else if (var4.equals("ChannelNumber")) {
-        return 1;
-      } else if (var4.equals("Value") && var1.type().equals("i64") && var2.characterId() > 0) {
-        CharacterDao.Character var5 = this.context.characters().findById((long)var2.characterId());
-        EquipmentSnapshot var6 = this.context.equipment().snapshot(var5.id());
-        return (long)new StageCombatPowerCalculator(this.context.database())
-          .calculate(
-            this.context.classCodeOf(var5.classId()),
-            var5.level(),
-            this.context.playerStatuses().calculate(this.context.classCodeOf(var5.classId()), var5.level(), var6).values()
-          );
-      } else {
-        return 0L;
-      }
-    } else {
-      return var4.equals("AccountId")
-        ? var2.account()
-        : (
-          !var4.equals("PlayerId") && !var4.equals("SelectedPlayerId")
-            ? (var4.equals("ChannelId") ? "local-game" : (var4.equals("ChannelTitle") ? this.context.config().worldName() : ""))
-            : var3
-        );
+  private Packet structuredDefaults(Session clientSession, int packetIndex, String text) {
+    if (!NativeStructuredCodec.opcodes().contains(packetIndex)) {
+      throw new IllegalStateException(
+          "No business provider for protocol 0x" + Integer.toHexString(packetIndex));
     }
+    Map lookup = NativeStructuredCodec.absentState(packetIndex);
+    if (lookup.containsKey("AccountId")) {
+      lookup.put("AccountId", clientSession.account());
+    }
+    if (lookup.containsKey("PlayerId")) {
+      lookup.put("PlayerId", text);
+    }
+    return new Packet(packetIndex, NativeStructuredCodec.encode(packetIndex, lookup));
   }
 
-  private long account(Session var1) {
-    return this.context.accounts().findOrCreate(var1.account(), "").id();
+  private Packet scalarDefaults(Session clientSession, int packetIndex, String text) {
+    Map<String, Object> orderedLookup = new LinkedHashMap<>();
+    for (NativeScalarCodec.Field field : NativeScalarCodec.schemas().get(packetIndex).fields()) {
+      orderedLookup.put(field.name(), this.scalarValue(field, clientSession, text));
+    }
+    return NativeScalarCodec.encode(packetIndex, orderedLookup);
+  }
+
+  private Object scalarValue(
+      NativeScalarCodec.Field field, Session clientSession, String scalarValueKey) {
+    String name = field.name();
+    return switch (field.type()) {
+      case "wstring" -> stringValue(name, clientSession, scalarValueKey);
+      case "bool" -> false;
+      case "date_time" -> LoginProtocolCodec.appleMicroseconds(LocalDateTime.now(ZoneOffset.UTC));
+      case "vec2f" -> List.of(0.0F, 0.0F);
+      case "vec3f" -> List.of(0.0F, 0.0F, 0.0F);
+      case "f32" -> 0.0F;
+      case "f64" -> 0.0;
+      default -> integerValue(field, clientSession, name);
+    };
+  }
+
+  private Object stringValue(String name, Session clientSession, String scalarValueKey) {
+    return switch (name) {
+      case "AccountId" -> clientSession.account();
+      case "PlayerId", "SelectedPlayerId" -> scalarValueKey;
+      case "ChannelId" -> "local-game";
+      case "ChannelTitle" -> this.context.config().worldName();
+      default -> "";
+    };
+  }
+
+  private Object integerValue(NativeScalarCodec.Field field, Session clientSession, String name) {
+    if (name.equals("Serial") || name.equals("ActorSerial")) {
+      return Integer.toUnsignedLong(clientSession.playerSerial());
+    }
+    if (name.equals("ChannelNumber")) {
+      return 1;
+    }
+    if (name.equals("Value") && field.type().equals("i64") && clientSession.characterId() > 0) {
+      CharacterDao.Character currentCharacter =
+          this.context.characters().findById((long) clientSession.characterId());
+      EquipmentSnapshot equipmentSnapshot =
+          this.context.equipment().snapshot(currentCharacter.id());
+      return (long)
+          new StageCombatPowerCalculator(this.context.database())
+              .calculate(
+                  this.context.classCodeOf(currentCharacter.classId()),
+                  currentCharacter.level(),
+                  this.context
+                      .playerStatuses()
+                      .calculate(
+                          this.context.classCodeOf(currentCharacter.classId()),
+                          currentCharacter.level(),
+                          equipmentSnapshot)
+                      .values());
+    }
+    return 0L;
+  }
+
+  private long account(Session clientSession) {
+    return this.context.accounts().findOrCreate(clientSession.account(), "").id();
   }
 
   private static Map<Integer, ServerFrameCatalog.Definition> definitions() {
-    try {
-      Map var11;
-      try (InputStream var0 = ServerFrameCatalog.class.getResourceAsStream("/server_frame_schedule.tsv")) {
-        if (var0 == null) {
-          throw new IllegalStateException("Missing protocol schedule definitions");
-        }
-
-        LinkedHashMap var1 = new LinkedHashMap();
-
-        for (String var5 : new String(var0.readAllBytes(), StandardCharsets.UTF_8).split("\\R")) {
-          if (!var5.isBlank() && !var5.startsWith("#")) {
-            String[] var6 = var5.split("\t", -1);
-            if (var6.length != 3) {
-              throw new IllegalArgumentException("Invalid protocol schedule");
-            }
-
-            int var7 = Integer.parseInt(var6[0]);
-            if (var1.put(Integer.valueOf(var7), new ServerFrameCatalog.Definition(var7, Integer.parseInt(var6[1]), var6[2])) != null) {
-              throw new IllegalArgumentException("Duplicate schedule ID");
-            }
-          }
-        }
-
-        var11 = Collections.unmodifiableMap(var1);
+    try (InputStream input =
+        ServerFrameCatalog.class.getResourceAsStream("/server_frame_schedule.tsv")) {
+      if (input == null) {
+        throw new IllegalStateException("Missing protocol schedule definitions");
       }
-
-      return var11;
-    } catch (IOException var10) {
-      throw new IllegalStateException("Cannot load protocol schedule", var10);
+      Map<Integer, Definition> orderedLookup = new LinkedHashMap<>();
+      for (String scheduleLine : new String(input.readAllBytes(), StandardCharsets.UTF_8).split("\\R")) {
+        if (!scheduleLine.isBlank() && !scheduleLine.startsWith("#")) {
+          addScheduleDefinition(scheduleLine, orderedLookup);
+        }
+      }
+      return Collections.unmodifiableMap(orderedLookup);
+    } catch (IOException ioException) {
+      throw new IllegalStateException("Cannot load protocol schedule", ioException);
     }
   }
 
-  public static record Definition(int referenceId, int opcode, String nativeClass) {
+  private static void addScheduleDefinition(String text, Map<Integer, Definition> orderedLookup) {
+    String[] split = text.split("\t", -1);
+    if (split.length != 3) {
+      throw new IllegalArgumentException("Invalid protocol schedule");
+    }
+    int frameIndex = Integer.parseInt(split[0]);
+    if (orderedLookup.put(frameIndex, new Definition(frameIndex, Integer.parseInt(split[1]), split[2]))
+        != null) {
+      throw new IllegalArgumentException("Duplicate schedule ID");
+    }
   }
 
+  public static record Definition(int referenceId, int opcode, String nativeClass) {}
 }

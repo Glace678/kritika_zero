@@ -1,17 +1,16 @@
 package org.jfzr.util;
 
 public final class SlotKey {
-  private SlotKey() {
-  }
+  private SlotKey() {}
 
-  public static int of(int var0) {
-    String var1 = "item_" + var0;
-    int var2 = 0;
+  public static int of(int ofIndex) {
+    String index = "item_" + ofIndex;
+    int number = 0;
 
-    for (int var3 = 0; var3 < var1.length(); var3++) {
-      var2 = (var1.charAt(var3) % 31 + var2 * 31) % 64000000;
+    for (int currentIndex = 0; currentIndex < index.length(); currentIndex++) {
+      number = (index.charAt(currentIndex) % 31 + number * 31) % 64000000;
     }
 
-    return var2 & 65535;
+    return number & 65535;
   }
 }

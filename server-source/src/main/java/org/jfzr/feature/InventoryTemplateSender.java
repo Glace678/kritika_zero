@@ -5,31 +5,39 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
 public final class InventoryTemplateSender {
-  private InventoryTemplateSender() {
+  private InventoryTemplateSender() {}
+
+  static int sdbm(String sdbmKey) {
+    return BackpackSender.sdbm(sdbmKey);
   }
 
-  static int sdbm(String var0) {
-    return BackpackSender.sdbm(var0);
-  }
-
-  public static void sendAll(GameContext var0, FeatureDb var1, Session var2, long var3) {
-    if (FeatureConfig.INV_TEMPLATE && var2 != null && var3 > 0L) {
-      for (FeatureDb.InvRow var6 : var1.inventory(var3)) {
-        if (!var6.equipped() && var6.slot() >= 0) {
-          var0.sendPacket(var2, new Packet(60812, BackpackSender.buildDefinition(var6, var6.count())));
+  public static void sendAll(
+      GameContext gameContext, FeatureDb featureDb, Session clientSession, long sendAllId) {
+    if (FeatureConfig.INV_TEMPLATE && clientSession != null && sendAllId > 0L) {
+      for (FeatureDb.InvRow invRow : featureDb.inventory(sendAllId)) {
+        if (!invRow.equipped() && invRow.slot() >= 0) {
+          gameContext.sendPacket(
+              clientSession,
+              new Packet(60812, BackpackSender.buildDefinition(invRow, invRow.count())));
         }
       }
     }
   }
 
   @Deprecated
-  public static void sendOne(GameContext var0, FeatureDb var1, Session var2, long var3) {
-    if (FeatureConfig.INV_TEMPLATE && var2 != null && var3 > 0L) {
-      var1.inventory(var3)
-        .stream()
-        .filter(var0x -> !var0x.equipped() && var0x.slot() >= 0)
-        .findFirst()
-        .ifPresent(var2x -> var0.sendPacket(var2, new Packet(60812, BackpackSender.buildDefinition(var2x, var2x.count()))));
+  public static void sendOne(
+      GameContext gameContext, FeatureDb featureDb, Session clientSession, long sendOneId) {
+    if (FeatureConfig.INV_TEMPLATE && clientSession != null && sendOneId > 0L) {
+      featureDb.inventory(sendOneId).stream()
+          .filter(invRow -> !invRow.equipped() && invRow.slot() >= 0)
+          .findFirst()
+          .ifPresent(
+              inputInvRow ->
+                  gameContext.sendPacket(
+                      clientSession,
+                      new Packet(
+                          60812,
+                          BackpackSender.buildDefinition(inputInvRow, inputInvRow.count()))));
     }
   }
 }

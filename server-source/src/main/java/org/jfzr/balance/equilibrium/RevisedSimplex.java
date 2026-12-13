@@ -1,0 +1,283 @@
+package org.jfzr.balance.equilibrium;
+
+import java.util.Arrays;
+
+/**
+ * Maximizes c'x subject to Ax <= b, x >= 0, with an explicit Phase I feasible basis search.
+ * Solves B x_B = b, B^T y = c_B, and B d = a_j instead of pivoting a full tableau.
+ * Variable indices are permanent across phases so Bland's minimum-index ordering is preserved.
+ * Rescale poorly conditioned inputs before solving; the certificate checks the original units.
+ */
+public final class RevisedSimplex {
+    private static final double TOLERANCE = 1e-12;
+    private static final int ITERATION_LIMIT = 20_000;
+
+    public enum Status {
+        OPTIMAL, INFEASIBLE, UNBOUNDED
+    }
+
+    public record Solution(Status status, double[] primal, double[] dual, double objective,
+                           double primalResidual, double dualResidual, double complementarity,
+                           double dualityGap, int phaseOnePivots, int phaseTwoPivots) {
+        public double kkt() {
+            return Math.max(Math.max(primalResidual, dualResidual), Math.max(complementarity, dualityGap));
+        }
+    }
+
+    private record StandardForm(double[][] matrix, double[] rhs, double[] signs, int[] basis,
+                                int ordinaryColumns) {
+    }
+
+    private record BasisState(DenseLu factor, double[] values, double[] dual) {
+    }
+
+    private record Iteration(Status status, BasisState state, int pivots) {
+    }
+
+    private RevisedSimplex() {
+    }
+
+    public static Solution maximize(double[][] matrix, double[] rhs, double[] objective) {
+        StandardForm form = standardForm(matrix, rhs, objective);
+        int totalColumns = form.matrix()[0].length;
+        double[] phaseOneCost = new double[totalColumns];
+        Arrays.fill(phaseOneCost, form.ordinaryColumns(), totalColumns, -1.0);
+        Iteration phaseOne = optimize(form, phaseOneCost, totalColumns);
+        if (phaseOne.status() != Status.OPTIMAL) {
+            throw new ArithmeticException("Phase I auxiliary objective unexpectedly unbounded");
+        }
+        if (artificialMass(form, phaseOne.state()) > TOLERANCE) {
+            return terminal(Status.INFEASIBLE, phaseOne.pivots(), 0);
+        }
+        int cleanupPivots = clearArtificialBasis(form, phaseOneCost);
+        double[] phaseTwoCost = Arrays.copyOf(objective, totalColumns);
+        Iteration phaseTwo = optimize(form, phaseTwoCost, form.ordinaryColumns());
+        int phaseOnePivots = phaseOne.pivots() + cleanupPivots;
+        if (phaseTwo.status() != Status.OPTIMAL) {
+            return terminal(phaseTwo.status(), phaseOnePivots, phaseTwo.pivots());
+        }
+        return certify(form, phaseTwo, matrix, rhs, objective, phaseOnePivots);
+    }
+
+    private static StandardForm standardForm(double[][] matrix, double[] rhs, double[] objective) {
+        if (matrix.length == 0 || matrix.length != rhs.length || objective.length == 0) {
+            throw new IllegalArgumentException("Wrong linear program dimensions");
+        }
+        requireFinite(objective);
+        requireFinite(rhs);
+        int rows = rhs.length;
+        int originalColumns = objective.length;
+        int ordinaryColumns = originalColumns + rows;
+        int artificialCount = 0;
+        for (double bound : rhs) {
+            if (bound < 0) {
+                artificialCount++;
+            }
+        }
+        double[][] standardMatrix = new double[rows][ordinaryColumns + artificialCount];
+        double[] signs = new double[rows];
+        double[] positiveRhs = new double[rows];
+        int[] basis = new int[rows];
+        int nextArtificialColumn = ordinaryColumns;
+        for (int row = 0; row < rows; row++) {
+            if (matrix[row].length != originalColumns) {
+                throw new IllegalArgumentException("Wrong matrix row width");
+            }
+            requireFinite(matrix[row]);
+            signs[row] = 1.0;
+            if (rhs[row] < 0) {
+                signs[row] = -1.0;
+            }
+            positiveRhs[row] = signs[row] * rhs[row];
+            for (int column = 0; column < originalColumns; column++) {
+                standardMatrix[row][column] = signs[row] * matrix[row][column];
+            }
+            int slackColumn = originalColumns + row;
+            standardMatrix[row][slackColumn] = signs[row];
+            basis[row] = slackColumn;
+            if (rhs[row] < 0) {
+                standardMatrix[row][nextArtificialColumn] = 1.0;
+                basis[row] = nextArtificialColumn++;
+            }
+        }
+        return new StandardForm(standardMatrix, positiveRhs, signs, basis, ordinaryColumns);
+    }
+
+    private static void requireFinite(double[] values) {
+        for (double value : values) {
+            if (!Double.isFinite(value)) {
+                throw new IllegalArgumentException("LP input must be finite");
+            }
+        }
+    }
+
+    private static BasisState evaluate(StandardForm form, double[] cost) {
+        int rows = form.basis().length;
+        double[][] matrix = new double[rows][rows];
+        double[][] transpose = new double[rows][rows];
+        double[] basicCosts = new double[rows];
+        for (int column = 0; column < rows; column++) {
+            int variable = form.basis()[column];
+            basicCosts[column] = cost[variable];
+            for (int row = 0; row < rows; row++) {
+                double value = form.matrix()[row][variable];
+                matrix[row][column] = value;
+                transpose[column][row] = value;
+            }
+        }
+        DenseLu factor = new DenseLu(matrix);
+        double[] values = factor.solve(form.rhs());
+        for (int row = 0; row < values.length; row++) {
+            if (!Double.isFinite(values[row]) || values[row] < -64 * TOLERANCE) {
+                throw new ArithmeticException("Basis lost numerical primal feasibility");
+            }
+            values[row] = Math.max(0.0, values[row]);
+        }
+        return new BasisState(factor, values, new DenseLu(transpose).solve(basicCosts));
+    }
+
+    private static boolean[] membership(StandardForm form, int columns) {
+        boolean[] basic = new boolean[columns];
+        for (int variable : form.basis()) {
+            basic[variable] = true;
+        }
+        return basic;
+    }
+
+    private static int entering(StandardForm form, double[] cost, double[] dual, int enteringLimit) {
+        boolean[] basic = membership(form, cost.length);
+        for (int column = 0; column < enteringLimit; column++) {
+            if (!basic[column] && cost[column] - dot(dual, column(form.matrix(), column)) > TOLERANCE) {
+                return column;
+            }
+        }
+        return -1;
+    }
+
+    private static int leaving(int[] basis, double[] values, double[] direction) {
+        int selected = -1;
+        double smallestRatio = Double.POSITIVE_INFINITY;
+        for (int row = 0; row < basis.length; row++) {
+            if (direction[row] <= TOLERANCE) {
+                continue;
+            }
+            double ratio = values[row] / direction[row];
+            boolean tied = Math.abs(ratio - smallestRatio) <= TOLERANCE;
+            if (selected < 0 || ratio < smallestRatio - TOLERANCE || (tied && basis[row] < basis[selected])) {
+                smallestRatio = ratio;
+                selected = row;
+            }
+        }
+        return selected;
+    }
+
+    private static Iteration optimize(StandardForm form, double[] cost, int enteringLimit) {
+        for (int iteration = 0; iteration < ITERATION_LIMIT; iteration++) {
+            BasisState state = evaluate(form, cost);
+            int entering = entering(form, cost, state.dual(), enteringLimit);
+            if (entering < 0) {
+                return new Iteration(Status.OPTIMAL, state, iteration);
+            }
+            double[] direction = state.factor().solve(column(form.matrix(), entering));
+            int leaving = leaving(form.basis(), state.values(), direction);
+            if (leaving < 0) {
+                return new Iteration(Status.UNBOUNDED, state, iteration);
+            }
+            form.basis()[leaving] = entering;
+        }
+        throw new ArithmeticException("Iteration guard reached; try rescaling or exact arithmetic");
+    }
+
+    private static double artificialMass(StandardForm form, BasisState state) {
+        double mass = 0;
+        for (int row = 0; row < form.basis().length; row++) {
+            if (form.basis()[row] >= form.ordinaryColumns()) {
+                mass += state.values()[row];
+            }
+        }
+        return mass;
+    }
+
+    private static int clearArtificialBasis(StandardForm form, double[] phaseOneCost) {
+        int pivots = 0;
+        for (int row = 0; row < form.basis().length; row++) {
+            if (form.basis()[row] < form.ordinaryColumns()) {
+                continue;
+            }
+            BasisState state = evaluate(form, phaseOneCost);
+            boolean[] basic = membership(form, phaseOneCost.length);
+            int replacement = redundantRowReplacement(form, state, basic, row);
+            if (replacement >= 0) {
+                form.basis()[row] = replacement;
+                pivots++;
+            }
+            // No ordinary pivot means this transformed equation is redundant at a = 0.
+        }
+        return pivots;
+    }
+
+    private static int redundantRowReplacement(StandardForm form, BasisState state, boolean[] basic, int row) {
+        for (int column = 0; column < form.ordinaryColumns(); column++) {
+            if (!basic[column]) {
+                double[] direction = state.factor().solve(column(form.matrix(), column));
+                if (Math.abs(direction[row]) > TOLERANCE) {
+                    return column;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static Solution certify(StandardForm form, Iteration result, double[][] matrix, double[] rhs,
+                                    double[] objective, int phaseOnePivots) {
+        double[] primal = new double[objective.length];
+        double[] dual = result.state().dual().clone();
+        for (int row = 0; row < rhs.length; row++) {
+            int variable = form.basis()[row];
+            if (variable < primal.length) {
+                primal[variable] = result.state().values()[row];
+            }
+            dual[row] *= form.signs()[row];
+        }
+        double primalResidual = 0;
+        double dualResidual = 0;
+        double complementarity = 0;
+        for (int row = 0; row < rhs.length; row++) {
+            double slack = rhs[row] - dot(matrix[row], primal);
+            primalResidual = Math.max(primalResidual, -slack);
+            dualResidual = Math.max(dualResidual, -dual[row]);
+            complementarity = Math.max(complementarity, Math.abs(dual[row] * slack));
+        }
+        for (int column = 0; column < primal.length; column++) {
+            double reducedSlack = dot(column(matrix, column), dual) - objective[column];
+            primalResidual = Math.max(primalResidual, -primal[column]);
+            dualResidual = Math.max(dualResidual, -reducedSlack);
+            complementarity = Math.max(complementarity, Math.abs(primal[column] * reducedSlack));
+        }
+        double value = dot(primal, objective);
+        double gap = Math.abs(dot(dual, rhs) - value);
+        return new Solution(Status.OPTIMAL, primal, dual, value, primalResidual, dualResidual,
+            complementarity, gap, phaseOnePivots, result.pivots());
+    }
+
+    private static Solution terminal(Status status, int phaseOnePivots, int phaseTwoPivots) {
+        return new Solution(status, new double[0], new double[0], Double.NaN, Double.NaN, Double.NaN,
+            Double.NaN, Double.NaN, phaseOnePivots, phaseTwoPivots);
+    }
+
+    private static double[] column(double[][] matrix, int column) {
+        double[] values = new double[matrix.length];
+        for (int row = 0; row < matrix.length; row++) {
+            values[row] = matrix[row][column];
+        }
+        return values;
+    }
+
+    private static double dot(double[] lhs, double[] rhs) {
+        double sum = 0;
+        for (int index = 0; index < lhs.length; index++) {
+            sum += lhs[index] * rhs[index];
+        }
+        return sum;
+    }
+}

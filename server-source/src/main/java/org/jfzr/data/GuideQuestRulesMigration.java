@@ -14,110 +14,151 @@ import org.w3c.dom.NodeList;
 public final class GuideQuestRulesMigration {
   private static final String IMPORT = "guide-enabled-rules-v1";
 
-  private GuideQuestRulesMigration() {
-  }
+  private GuideQuestRulesMigration() {}
 
-  public static void apply(Database var0, String var1) {
-    Path var2 = (var1 != null && !var1.isBlank() ? Path.of(var1) : var0.file().getParent().resolve("../../Resource"))
-      .toAbsolutePath()
-      .normalize()
-      .resolve("Common/Database");
+  public static void apply(Database inputDatabase, String applyKey) {
+    Path currentPath =
+        (applyKey != null && !applyKey.isBlank()
+                ? Path.of(applyKey)
+                : inputDatabase.file().getParent().resolve("../../Resource"))
+            .toAbsolutePath()
+            .normalize()
+            .resolve("Common/Database");
 
-    try {
-      try (
-        Connection var3 = var0.open();
-        Statement var4 = var3.createStatement();
-      ) {
-        var3.setAutoCommit(false);
+    try (Connection connection = inputDatabase.open();
+        Statement statement = connection.createStatement(); ) {
+      connection.setAutoCommit(false);
 
-        try {
-          try (PreparedStatement var5 = var3.prepareStatement("SELECT 1 FROM gameplay_import_state WHERE source=?")) {
-            var5.setString(1, "guide-enabled-rules-v1");
-
-            try (ResultSet var6 = var5.executeQuery()) {
-              if (var6.next()) {
-                var3.commit();
-                return;
-              }
-            }
-          }
-
-          LinkedHashMap var37 = new LinkedHashMap();
-          NodeList var38 = QuestRulesDao.document(var2.resolve("QuestList.xml")).getElementsByTagName("item");
-
-          try (PreparedStatement var7 = var3.prepareStatement("SELECT 1 FROM Quest WHERE Id=? AND src_file=? AND Category='GUIDE' LIMIT 1")) {
-            for (int var8 = 0; var8 < var38.getLength(); var8++) {
-              String var9 = ((Element)var38.item(var8)).getAttribute("value");
-              if (!var9.isBlank()) {
-                if (!var9.startsWith("/Database/")) {
-                  throw new IllegalArgumentException("Unsupported quest source path: " + var9);
-                }
-
-                String var10 = var9.substring("/Database/".length());
-                Path var11 = var2.resolve(var10).normalize();
-                if (!var11.startsWith(var2)) {
-                  throw new IllegalArgumentException("Quest source escapes database root");
-                }
-
-                NodeList var12 = QuestRulesDao.document(var11).getElementsByTagName("item");
-
-                for (int var13 = 0; var13 < var12.getLength(); var13++) {
-                  Element var14 = (Element)var12.item(var13);
-                  if ("Apple::StaticDatabase::Quest".equals(var14.getAttribute("type"))) {
-                    QuestRulesDao.Value var15 = QuestRulesDao.read(var14);
-                    if ("GUIDE".equals(var15.value("Category")) && !var15.value("Id").isBlank()) {
-                      var7.setString(1, var15.value("Id"));
-                      var7.setString(2, var10);
-
-                      try (ResultSet var16 = var7.executeQuery()) {
-                        if (!var16.next()) {
-                          throw new IllegalStateException("Enabled guide is missing its imported Quest record: " + var15.value("Id"));
-                        }
-                      }
-
-                      var37.putIfAbsent(var15.value("Id"), new GuideQuestRulesMigration.SourceRule(var15, QuestRulesDao.xml(var14), var10));
-                    }
-                  }
-                }
-              }
-            }
-          }
-
-          if (var37.isEmpty()) {
-            throw new IllegalStateException("No enabled GUIDE definitions found");
-          }
-
-          try (PreparedStatement var39 = var3.prepareStatement("INSERT OR IGNORE INTO quest_rule_definition VALUES(?,?,?,?,?)")) {
-            for (Entry var42 : (java.lang.Iterable<Entry>)(java.lang.Iterable<?>)(var37.entrySet())) {
-              GuideQuestRulesMigration.SourceRule var43 = (GuideQuestRulesMigration.SourceRule)var42.getValue();
-              var39.setString(1, (String)var42.getKey());
-              var39.setString(2, "GUIDE");
-              var39.setInt(3, (int)var43.rule().number("Level", 1L));
-              var39.setString(4, var43.xml());
-              var39.setString(5, var43.path());
-              var39.addBatch();
-            }
-
-            var39.executeBatch();
-          }
-
-          try (PreparedStatement var40 = var3.prepareStatement("INSERT INTO gameplay_import_state(source,stamp) VALUES(?,?)")) {
-            var40.setString(1, "guide-enabled-rules-v1");
-            var40.setString(2, "ISSUE-048: missing GUIDE trees from enabled QuestList sources only");
-            var40.executeUpdate();
-          }
-
-          var3.commit();
-        } catch (Exception var33) {
-          var3.rollback();
-          throw var33;
+      try {
+        if (commitIfGuideSeedExists(connection)) {
+          return;
         }
+
+        LinkedHashMap orderedLookup = collectEnabledGuides(connection, currentPath);
+        if (orderedLookup.isEmpty()) {
+          throw new IllegalStateException("No enabled GUIDE definitions found");
+        }
+
+        insertEnabledGuideRules(connection, orderedLookup);
+
+        try (PreparedStatement insertGameplayImportState =
+            connection.prepareStatement(
+                "INSERT INTO gameplay_import_state(source,stamp) VALUES(?,?)")) {
+          insertGameplayImportState.setString(1, "guide-enabled-rules-v1");
+          insertGameplayImportState.setString(
+              2, "ISSUE-048: missing GUIDE trees from enabled QuestList sources only");
+          insertGameplayImportState.executeUpdate();
+        }
+
+        connection.commit();
+      } catch (Exception failure) {
+        connection.rollback();
+        throw failure;
       }
-    } catch (Exception var36) {
-      throw new IllegalStateException("Import enabled guide quest rules failed", var36);
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Import enabled guide quest rules failed", currentFailure);
     }
   }
 
-  private static record SourceRule(QuestRulesDao.Value rule, String xml, String path) {
+  private static record SourceRule(QuestRulesDao.Value rule, String xml, String path) {}
+
+  private static LinkedHashMap collectEnabledGuides(Connection connection, Path currentPath)
+      throws Exception {
+    LinkedHashMap orderedLookup = new LinkedHashMap();
+    NodeList nodeList =
+        QuestRulesDao.document(currentPath.resolve("QuestList.xml")).getElementsByTagName("item");
+
+    try (PreparedStatement findQuest =
+        connection.prepareStatement(
+            "SELECT 1 FROM Quest WHERE Id=? AND src_file=? AND Category='GUIDE' LIMIT 1")) {
+      for (int index = 0; index < nodeList.getLength(); index++) {
+        String text = ((Element) nodeList.item(index)).getAttribute("value");
+        if (!text.isBlank()) {
+          collectGuideFile(findQuest, orderedLookup, currentPath, text);
+        }
+      }
+    }
+
+    return orderedLookup;
+  }
+
+  private static void insertEnabledGuideRules(Connection connection, LinkedHashMap orderedLookup)
+      throws Exception {
+    try (PreparedStatement insertQuestRuleDefinition =
+        connection.prepareStatement(
+            "INSERT OR IGNORE INTO quest_rule_definition VALUES(?,?,?,?,?)")) {
+      for (Entry entry :
+          (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (orderedLookup.entrySet())) {
+        GuideQuestRulesMigration.SourceRule sourceRule =
+            (GuideQuestRulesMigration.SourceRule) entry.getValue();
+        insertQuestRuleDefinition.setString(1, (String) entry.getKey());
+        insertQuestRuleDefinition.setString(2, "GUIDE");
+        insertQuestRuleDefinition.setInt(3, (int) sourceRule.rule().number("Level", 1L));
+        insertQuestRuleDefinition.setString(4, sourceRule.xml());
+        insertQuestRuleDefinition.setString(5, sourceRule.path());
+        insertQuestRuleDefinition.addBatch();
+      }
+
+      insertQuestRuleDefinition.executeBatch();
+    }
+  }
+
+  private static void collectGuideFile(
+      PreparedStatement findQuest, LinkedHashMap orderedLookup, Path currentPath, String text)
+      throws Exception {
+    if (!text.startsWith("/Database/")) {
+      throw new IllegalArgumentException("Unsupported quest source path: " + text);
+    }
+
+    String currentText = text.substring("/Database/".length());
+    Path localPath = currentPath.resolve(currentText).normalize();
+    if (!localPath.startsWith(currentPath)) {
+      throw new IllegalArgumentException("Quest source escapes database root");
+    }
+
+    NodeList currentNodeList = QuestRulesDao.document(localPath).getElementsByTagName("item");
+
+    for (int currentIndex = 0; currentIndex < currentNodeList.getLength(); currentIndex++) {
+      Element element = (Element) currentNodeList.item(currentIndex);
+      if ("Apple::StaticDatabase::Quest".equals(element.getAttribute("type"))) {
+        QuestRulesDao.Value currentValue = QuestRulesDao.read(element);
+        if ("GUIDE".equals(currentValue.value("Category")) && !currentValue.value("Id").isBlank()) {
+          validateGuideRow(findQuest, currentValue, currentText);
+          orderedLookup.putIfAbsent(
+              currentValue.value("Id"),
+              new GuideQuestRulesMigration.SourceRule(
+                  currentValue, QuestRulesDao.xml(element), currentText));
+        }
+      }
+    }
+  }
+
+  private static void validateGuideRow(
+      PreparedStatement findQuest, QuestRulesDao.Value currentValue, String currentText)
+      throws Exception {
+    findQuest.setString(1, currentValue.value("Id"));
+    findQuest.setString(2, currentText);
+
+    try (ResultSet currentRows = findQuest.executeQuery()) {
+      if (!currentRows.next()) {
+        throw new IllegalStateException(
+            "Enabled guide is missing its imported Quest record: " + currentValue.value("Id"));
+      }
+    }
+  }
+
+  private static boolean commitIfGuideSeedExists(Connection connection) throws Exception {
+    try (PreparedStatement findGameplayImportState =
+        connection.prepareStatement("SELECT 1 FROM gameplay_import_state WHERE source=?")) {
+      findGameplayImportState.setString(1, "guide-enabled-rules-v1");
+
+      try (ResultSet rows = findGameplayImportState.executeQuery()) {
+        if (rows.next()) {
+          connection.commit();
+          return true;
+        }
+      }
+    }
+    return false;
   }
 }

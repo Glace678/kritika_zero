@@ -13,24 +13,24 @@ public final class SkillBarChangePacket {
   private static final int MARK_HAS_ENTRY = 1;
   private static final int MARK_EMPTY = -1;
 
-  private SkillBarChangePacket() {
-  }
+  private SkillBarChangePacket() {}
 
-  public static SkillBarChangePacket.Result parse(byte[] var0) {
-    if (var0 != null && var0.length >= 10) {
-      int var1 = readU32(var0, 0);
-      int var2 = readU16(var0, 4);
-      if (var0.length >= 14 && readU32(var0, 10) == -1) {
-        SkillBarChangePacket.Result var6 = new SkillBarChangePacket.Result(var1, null);
-        return var6.valid() ? var6 : null;
-      } else if (var2 >= 2 && var2 <= 60) {
-        int var3 = var2 * 2;
-        if (6 + var3 > var0.length) {
+  public static SkillBarChangePacket.Result parse(byte[] payload) {
+    if (payload != null && payload.length >= 10) {
+      int u32 = readU32(payload, 0);
+      int u16 = readU16(payload, 4);
+      if (payload.length >= 14 && readU32(payload, 10) == -1) {
+        SkillBarChangePacket.Result result = new SkillBarChangePacket.Result(u32, null);
+        return result.valid() ? result : null;
+      } else if (u16 >= 2 && u16 <= 60) {
+        int number = u16 * 2;
+        if (6 + number > payload.length) {
           return null;
         } else {
-          String var4 = new String(var0, 6, var3, StandardCharsets.UTF_16LE).replace("\u0000", "");
-          SkillBarChangePacket.Result var5 = new SkillBarChangePacket.Result(var1, var4);
-          return var5.valid() ? var5 : null;
+          String text =
+              new String(payload, 6, number, StandardCharsets.UTF_16LE).replace("\u0000", "");
+          SkillBarChangePacket.Result currentResult = new SkillBarChangePacket.Result(u32, text);
+          return currentResult.valid() ? currentResult : null;
         }
       } else {
         return null;
@@ -40,12 +40,15 @@ public final class SkillBarChangePacket {
     }
   }
 
-  private static int readU16(byte[] var0, int var1) {
-    return var0[var1] & 0xFF | (var0[var1 + 1] & 0xFF) << 8;
+  private static int readU16(byte[] payload, int offset) {
+    return payload[offset] & 0xFF | (payload[offset + 1] & 0xFF) << 8;
   }
 
-  private static int readU32(byte[] var0, int var1) {
-    return var0[var1] & 0xFF | (var0[var1 + 1] & 0xFF) << 8 | (var0[var1 + 2] & 0xFF) << 16 | (var0[var1 + 3] & 0xFF) << 24;
+  private static int readU32(byte[] payload, int offset) {
+    return payload[offset] & 0xFF
+        | (payload[offset + 1] & 0xFF) << 8
+        | (payload[offset + 2] & 0xFF) << 16
+        | (payload[offset + 3] & 0xFF) << 24;
   }
 
   public static record Result(int slot, String name) {

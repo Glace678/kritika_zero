@@ -23,12 +23,18 @@ final class LocalControl implements AutoCloseable {
     token = HexFormat.of().formatHex(random);
     state = Path.of(filename).toAbsolutePath();
     Files.createDirectories(state.getParent());
-    ownership = java.nio.channels.FileChannel.open(state.resolveSibling(state.getFileName()+".lock"),
-        StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+    ownership =
+        java.nio.channels.FileChannel.open(
+            state.resolveSibling(state.getFileName() + ".lock"),
+            StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE);
     ServerSocket opened = null;
     try {
       try {
-        if (ownership.tryLock() == null) throw new IOException("Another local server owns the control file");
+        if (ownership.tryLock() == null) {
+          throw new IOException("Another local server owns the control file");
+        }
+
       } catch (java.nio.channels.OverlappingFileLockException busy) {
         throw new IOException("Another local server owns the control file", busy);
       }
@@ -36,13 +42,26 @@ final class LocalControl implements AutoCloseable {
       server = opened;
       Path temporary = Files.createTempFile(state.getParent(), ".control-", ".tmp");
       try {
-        String json = "{\"pid\":" + ProcessHandle.current().pid() + ",\"port\":" + server.getLocalPort() + ",\"token\":\"" + token + "\"}";
+        String json =
+            "{\"pid\":"
+                + ProcessHandle.current().pid()
+                + ",\"port\":"
+                + server.getLocalPort()
+                + ",\"token\":\""
+                + token
+                + "\"}";
         Files.writeString(temporary, json, StandardCharsets.UTF_8);
         Files.move(temporary, state, StandardCopyOption.REPLACE_EXISTING);
-      } finally { Files.deleteIfExists(temporary); }
+      } finally {
+        Files.deleteIfExists(temporary);
+      }
     } catch (IOException | RuntimeException ex) {
-      if (opened != null) opened.close();
-      ownership.close(); throw ex;
+      if (opened != null) {
+        opened.close();
+      }
+
+      ownership.close();
+      throw ex;
     }
     Thread thread = new Thread(this::serve, "local-control");
     thread.setDaemon(true);
@@ -56,31 +75,55 @@ final class LocalControl implements AutoCloseable {
         ByteArrayOutputStream request = new ByteArrayOutputStream();
         for (int i = 0; i < 256; i++) {
           int b = socket.getInputStream().read();
-          if (b < 0 || b == '\n') break;
+          if (b < 0 || b == '\n') {
+            break;
+          }
+
           request.write(b);
         }
         String command = request.toString(StandardCharsets.US_ASCII).trim();
         boolean shutdown = command.equals("STOP " + token);
         boolean valid = shutdown || command.equals("PING " + token);
-        socket.getOutputStream().write((valid ? "OK " + ProcessHandle.current().pid() + "\n" : "DENIED\n").getBytes(StandardCharsets.US_ASCII));
+        socket
+            .getOutputStream()
+            .write(
+                (valid ? "OK " + ProcessHandle.current().pid() + "\n" : "DENIED\n")
+                    .getBytes(StandardCharsets.US_ASCII));
         socket.getOutputStream().flush();
         if (shutdown) {
           stop.run();
           return;
         }
       } catch (IOException ignored) {
-        if (closed) return;
+        if (closed) {
+          return;
+        }
       }
     }
   }
 
-  @Override public synchronized void close() {
-    if (closed) return;
+  @Override
+  public synchronized void close() {
+    if (closed) {
+      return;
+    }
+
     closed = true;
-    try { server.close(); } catch (IOException ignored) {}
     try {
-      if (Files.exists(state) && Files.readString(state).contains(token)) Files.delete(state);
-    } catch (IOException ignored) {}
-    finally { try { ownership.close(); } catch (IOException ignored) {} }
+      server.close();
+    } catch (IOException ignored) {
+    }
+    try {
+      if (Files.exists(state) && Files.readString(state).contains(token)) {
+        Files.delete(state);
+      }
+
+    } catch (IOException ignored) {
+    } finally {
+      try {
+        ownership.close();
+      } catch (IOException ignored) {
+      }
+    }
   }
 }

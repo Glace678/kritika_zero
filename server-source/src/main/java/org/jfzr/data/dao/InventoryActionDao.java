@@ -15,189 +15,125 @@ import org.jfzr.util.SlotKey;
 public final class InventoryActionDao {
   private final Database database;
 
-  public InventoryActionDao(Database var1) {
-    this.database = var1;
+  public InventoryActionDao(Database inputDatabase) {
+    this.database = inputDatabase;
   }
 
-  public void rearrange(long var1, int var3, List<InventoryActionCodec.Swap> var4) {
-    try {
-      try (Connection var5 = this.database.open(); org.jfzr.feature.WriteTxn tx = new org.jfzr.feature.WriteTxn(var5)) {
+  public void rearrange(
+      long rearrangeId, int rearrangeIndex, List<InventoryActionCodec.Swap> swapList) {
+    try (Connection connection = this.database.open();
+        org.jfzr.feature.WriteTxn tx = new org.jfzr.feature.WriteTxn(connection)) {
 
-        try {
-          requireTab(var5, var3);
-          HashMap var6 = new HashMap();
-
-          try (PreparedStatement var7 = var5.prepareStatement("SELECT id,slot_index FROM character_inventory WHERE character_id=? AND tab=? AND equipped=0")) {
-            var7.setLong(1, var1);
-            var7.setInt(2, var3);
-
-            try (ResultSet var8 = var7.executeQuery()) {
-              while (var8.next()) {
-                int var9 = var8.getInt(2);
-                if (var9 >= 0 && var6.put(var9, var8.getLong(1)) != null) {
-                  throw new IllegalArgumentException("Duplicate inventory slot");
-                }
-              }
-            }
-          }
-
-          HashMap var23 = new HashMap(var6);
-          int var24 = InventoryCapacityDao.capacity(var5, var1, var3);
-
-          for (InventoryActionCodec.Swap var10 : var4) {
-            checkSlot(var10.source(), var24);
-            checkSlot(var10.target(), var24);
-            Long var11 = (Long)var6.remove(var10.source());
-            Long var12 = (Long)var6.remove(var10.target());
-            if (var11 != null) {
-              var6.put(var10.target(), var11);
-            }
-
-            if (var12 != null) {
-              var6.put(var10.source(), var12);
-            }
-          }
-
-          try (PreparedStatement var26 = var5.prepareStatement(
-              "UPDATE character_inventory SET slot_index=?,slot_key=? WHERE id=? AND character_id=? AND tab=? AND equipped=0"
-            )) {
-            for (Entry var28 : (java.lang.Iterable<Entry>)(java.lang.Iterable<?>)(var6.entrySet())) {
-              if (!((Long)var28.getValue()).equals(var23.get(var28.getKey()))) {
-                var26.setInt(1, (Integer)var28.getKey());
-                var26.setInt(2, SlotKey.of((Integer)var28.getKey()));
-                var26.setLong(3, (Long)var28.getValue());
-                var26.setLong(4, var1);
-                var26.setInt(5, var3);
-                if (var26.executeUpdate() != 1) {
-                  throw new IllegalStateException("Inventory row changed while sorting");
-                }
-              }
-            }
-          }
-
-          tx.commit();
-        } catch (Exception var20) {
-          tx.rollback();
-          throw var20;
-        }
-      }
-    } catch (Exception var22) {
-      throw new IllegalStateException("Inventory sort rolled back", var22);
-    }
-  }
-
-  public InventoryActionDao.Removal remove(long var1, String var3, int var4, int var5) {
-    if (var5 <= 0) {
-      return new InventoryActionDao.Removal("INVALID_QUANTITY", null, 0);
-    } else {
       try {
-        InventoryActionDao.Removal var34;
-        try (Connection var6 = this.database.open(); org.jfzr.feature.WriteTxn tx = new org.jfzr.feature.WriteTxn(var6)) {
+        validateAndApplyInventorySwaps(connection, rearrangeIndex, rearrangeId, swapList);
 
-          try {
-            int var7;
-            String var8;
-            try (PreparedStatement var9 = var6.prepareStatement("SELECT tab_value,scope FROM inventory_tab_map WHERE code=? AND code<>'PENDING'")) {
-              var9.setString(1, var3);
+        tx.commit();
+      } catch (Exception failure) {
+        tx.rollback();
+        throw failure;
+      }
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Inventory sort rolled back", currentFailure);
+    }
+  }
 
-              try (ResultSet var10 = var9.executeQuery()) {
-                if (!var10.next()) {
-                  tx.rollback();
-                  return new InventoryActionDao.Removal("INVALID_TAB", null, 0);
-                }
+  private void validateAndApplyInventorySwaps(
+      Connection connection,
+      int rearrangeIndex,
+      long rearrangeId,
+      List<InventoryActionCodec.Swap> swapList)
+      throws Exception {
+    requireTab(connection, rearrangeIndex);
+    HashMap lookup = new HashMap();
 
-                var7 = var10.getInt(1);
-                var8 = var10.getString(2);
-              }
-            }
+    try (PreparedStatement findCharacterInventory =
+        connection.prepareStatement(
+            "SELECT id,slot_index FROM character_inventory WHERE character_id=? AND tab=? AND"
+                + " equipped=0")) {
+      findCharacterInventory.setLong(1, rearrangeId);
+      findCharacterInventory.setInt(2, rearrangeIndex);
 
-            checkSlot(var4, InventoryCapacityDao.capacity(var6, var1, var7));
-
-            FeatureDb.InvRow var31;
-            String var32;
-            String var33;
-            try (PreparedStatement var12 = var6.prepareStatement(
-                "SELECT v.id,v.item_row_id,v.item_id,v.stack_count,v.option_choice,i.Discardable,i.InventoryTab FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0"
-              )) {
-              var12.setLong(1, var1);
-              var12.setInt(2, var7);
-              var12.setInt(3, var4);
-
-              try (ResultSet var13 = var12.executeQuery()) {
-                if (!var13.next()) {
-                  tx.rollback();
-                  return new InventoryActionDao.Removal("NO_ITEM", null, 0);
-                }
-
-                var31 = new FeatureDb.InvRow(var13.getLong(1), var4, var7, var13.getLong(2), var13.getString(3), var13.getInt(4), false, var13.getString(5));
-                var32 = var13.getString(6);
-                var33 = var13.getString(7);
-                if (var13.next()) {
-                  throw new IllegalStateException("Duplicate inventory slot");
-                }
-              }
-            }
-
-            if (!"AVATAR".equals(var8)
-              && var3.equals(var33)
-              && (var32 == null || var32.isBlank() || "true".equalsIgnoreCase(var32.trim()) || "1".equals(var32.trim()))) {
-              if (var5 > var31.count()) {
-                tx.rollback();
-                return new InventoryActionDao.Removal("INVALID_QUANTITY", var31, var31.count());
-              }
-
-              int var35 = var31.count() - var5;
-              String var37 = var35 == 0
-                ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND tab=? AND equipped=0"
-                : "UPDATE character_inventory SET stack_count=? WHERE id=? AND character_id=? AND tab=? AND equipped=0";
-
-              try (PreparedStatement var38 = var6.prepareStatement(var37)) {
-                int var15 = 1;
-                if (var35 > 0) {
-                  var38.setInt(var15++, var35);
-                }
-
-                var38.setLong(var15++, var31.id());
-                var38.setLong(var15++, var1);
-                var38.setInt(var15, var7);
-                if (var38.executeUpdate() != 1) {
-                  throw new IllegalStateException("Removal row changed");
-                }
-              }
-
-              tx.commit();
-              return new InventoryActionDao.Removal("SUCCESS", var31, var35);
-            }
-
-            tx.rollback();
-            var34 = new InventoryActionDao.Removal("CANNOT_DISCARD", var31, var31.count());
-          } catch (Exception var28) {
-            tx.rollback();
-            throw var28;
+      try (ResultSet rows = findCharacterInventory.executeQuery()) {
+        while (rows.next()) {
+          int number = rows.getInt(2);
+          if (number >= 0 && lookup.put(number, rows.getLong(1)) != null) {
+            throw new IllegalArgumentException("Duplicate inventory slot");
           }
         }
+      }
+    }
 
-        return var34;
-      } catch (Exception var30) {
-        throw new IllegalStateException("Inventory removal rolled back", var30);
+    HashMap currentLookup = new HashMap(lookup);
+    int currentCapacity = InventoryCapacityDao.capacity(connection, rearrangeId, rearrangeIndex);
+
+    for (InventoryActionCodec.Swap swap : swapList) {
+      checkSlot(swap.source(), currentCapacity);
+      checkSlot(swap.target(), currentCapacity);
+      Long identifier = (Long) lookup.remove(swap.source());
+      Long currentIdentifier = (Long) lookup.remove(swap.target());
+      if (identifier != null) {
+        lookup.put(swap.target(), identifier);
+      }
+
+      if (currentIdentifier != null) {
+        lookup.put(swap.source(), currentIdentifier);
+      }
+    }
+
+    try (PreparedStatement updateCharacterInventory =
+        connection.prepareStatement(
+            "UPDATE character_inventory SET slot_index=?,slot_key=? WHERE id=? AND"
+                + " character_id=? AND tab=? AND equipped=0")) {
+      for (Entry entry : (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (lookup.entrySet())) {
+        if (!(!((Long) entry.getValue()).equals(currentLookup.get(entry.getKey())))) {
+          continue;
+        }
+
+        updateCharacterInventory.setInt(1, (Integer) entry.getKey());
+        updateCharacterInventory.setInt(2, SlotKey.of((Integer) entry.getKey()));
+        updateCharacterInventory.setLong(3, (Long) entry.getValue());
+        updateCharacterInventory.setLong(4, rearrangeId);
+        updateCharacterInventory.setInt(5, rearrangeIndex);
+        if (updateCharacterInventory.executeUpdate() != 1) {
+          throw new IllegalStateException("Inventory row changed while sorting");
+        }
       }
     }
   }
 
-  private static void requireTab(Connection var0, int var1) throws SQLException {
-    try (PreparedStatement var2 = var0.prepareStatement("SELECT 1 FROM inventory_tab_map WHERE tab_value=? AND code<>'PENDING'")) {
-      var2.setInt(1, var1);
+  public InventoryActionDao.Removal remove(
+      long removeId, String removeKey, int removeIndex, int inputRemoveIndex) {
+    if (inputRemoveIndex <= 0) {
+      return new InventoryActionDao.Removal("INVALID_QUANTITY", null, 0);
+    }
 
-      try (ResultSet var3 = var2.executeQuery()) {
-        if (!var3.next()) {
+    try (Connection connection = this.database.open();
+        org.jfzr.feature.WriteTxn tx = new org.jfzr.feature.WriteTxn(connection)) {
+
+      return removeInTransaction(
+          connection, tx, removeId, removeKey, removeIndex, inputRemoveIndex);
+
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Inventory removal rolled back", currentFailure);
+    }
+  }
+
+  private static void requireTab(Connection connection, int requireTabIndex) throws SQLException {
+    try (PreparedStatement findInventoryTabMap =
+        connection.prepareStatement(
+            "SELECT 1 FROM inventory_tab_map WHERE tab_value=? AND code<>'PENDING'")) {
+      findInventoryTabMap.setInt(1, requireTabIndex);
+
+      try (ResultSet rows = findInventoryTabMap.executeQuery()) {
+        if (!rows.next()) {
           throw new IllegalArgumentException("Unknown inventory tab");
         }
       }
     }
   }
 
-  private static void checkSlot(int var0, int var1) {
-    if (var0 < 0 || var0 >= var1) {
+  private static void checkSlot(int checkSlotIndex, int inputCheckSlotIndex) {
+    if (checkSlotIndex < 0 || checkSlotIndex >= inputCheckSlotIndex) {
       throw new IllegalArgumentException("Slot outside inventory capacity");
     }
   }
@@ -207,4 +143,147 @@ public final class InventoryActionDao {
       return "SUCCESS".equals(this.code);
     }
   }
+
+  private static InventoryActionDao.Removal removeInTransaction(
+      Connection connection,
+      org.jfzr.feature.WriteTxn tx,
+      long removeId,
+      String removeKey,
+      int removeIndex,
+      int inputRemoveIndex)
+      throws Exception {
+    try {
+      int number;
+      String text;
+      try (PreparedStatement findInventoryTabMap =
+          connection.prepareStatement(
+              "SELECT tab_value,scope FROM inventory_tab_map WHERE code=? AND"
+                  + " code<>'PENDING'")) {
+        findInventoryTabMap.setString(1, removeKey);
+
+        try (ResultSet rows = findInventoryTabMap.executeQuery()) {
+          if (!rows.next()) {
+            tx.rollback();
+            return new InventoryActionDao.Removal("INVALID_TAB", null, 0);
+          }
+
+          number = rows.getInt(1);
+          text = rows.getString(2);
+        }
+      }
+
+      checkSlot(removeIndex, InventoryCapacityDao.capacity(connection, removeId, number));
+
+      FeatureDb.InvRow invRow;
+      String currentText;
+      String localText;
+      DiscardableSlot slot = readDiscardableSlot(connection, tx, removeId, removeIndex, number);
+      if (slot == null) {
+        return new InventoryActionDao.Removal("NO_ITEM", null, 0);
+      }
+      invRow = slot.row();
+      currentText = slot.discardable();
+      localText = slot.inventoryTab();
+
+      if (!"AVATAR".equals(text)
+          && removeKey.equals(localText)
+          && (currentText == null
+              || currentText.isBlank()
+              || "true".equalsIgnoreCase(currentText.trim())
+              || "1".equals(currentText.trim()))) {
+        if (inputRemoveIndex > invRow.count()) {
+          tx.rollback();
+          return new InventoryActionDao.Removal("INVALID_QUANTITY", invRow, invRow.count());
+        }
+
+        int currentNumber = invRow.count() - inputRemoveIndex;
+        String text2 =
+            currentNumber == 0
+                ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND tab=?"
+                    + " AND equipped=0"
+                : "UPDATE character_inventory SET stack_count=? WHERE id=? AND character_id=?"
+                    + " AND tab=? AND equipped=0";
+
+        updateDiscardedStack(connection, text2, currentNumber, invRow, removeId, number);
+
+        tx.commit();
+        return new InventoryActionDao.Removal("SUCCESS", invRow, currentNumber);
+      }
+
+      tx.rollback();
+      return new InventoryActionDao.Removal("CANNOT_DISCARD", invRow, invRow.count());
+    } catch (Exception failure) {
+      tx.rollback();
+      throw failure;
+    }
+  }
+
+  private static void updateDiscardedStack(
+      Connection connection,
+      String text2,
+      int currentNumber,
+      FeatureDb.InvRow invRow,
+      long removeId,
+      int number)
+      throws java.sql.SQLException {
+    try (PreparedStatement statement = connection.prepareStatement(text2)) {
+      int localNumber = 1;
+      if (currentNumber > 0) {
+        statement.setInt(localNumber++, currentNumber);
+      }
+
+      statement.setLong(localNumber++, invRow.id());
+      statement.setLong(localNumber++, removeId);
+      statement.setInt(localNumber, number);
+      if (statement.executeUpdate() != 1) {
+        throw new IllegalStateException("Removal row changed");
+      }
+    }
+  }
+
+  private static DiscardableSlot readDiscardableSlot(
+      Connection connection,
+      org.jfzr.feature.WriteTxn tx,
+      long removeId,
+      int removeIndex,
+      int number)
+      throws java.sql.SQLException {
+    try (PreparedStatement findCharacterInventory =
+        connection.prepareStatement(
+            "SELECT"
+                + " v.id,v.item_row_id,v.item_id,v.stack_count,v.option_choice,i.Discardable,i.InventoryTab"
+                + " FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id"
+                + " AND i.Id=v.item_id WHERE v.character_id=? AND v.tab=? AND"
+                + " v.slot_index=? AND v.equipped=0")) {
+      findCharacterInventory.setLong(1, removeId);
+      findCharacterInventory.setInt(2, number);
+      findCharacterInventory.setInt(3, removeIndex);
+
+      try (ResultSet currentRows = findCharacterInventory.executeQuery()) {
+        if (!currentRows.next()) {
+          tx.rollback();
+          return null;
+        }
+
+        FeatureDb.InvRow invRow =
+            new FeatureDb.InvRow(
+                currentRows.getLong(1),
+                removeIndex,
+                number,
+                currentRows.getLong(2),
+                currentRows.getString(3),
+                currentRows.getInt(4),
+                false,
+                currentRows.getString(5));
+        String currentText = currentRows.getString(6);
+        String localText = currentRows.getString(7);
+        if (currentRows.next()) {
+          throw new IllegalStateException("Duplicate inventory slot");
+        }
+        return new DiscardableSlot(invRow, currentText, localText);
+      }
+    }
+  }
+
+  private record DiscardableSlot(FeatureDb.InvRow row, String discardable, String inventoryTab) {}
 }

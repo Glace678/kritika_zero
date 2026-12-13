@@ -12,112 +12,128 @@ public final class InventoryActionCodec {
   public static final int REMOVE_RESULT = 64462;
   private static final int DROP_REASON = 2;
 
-  private InventoryActionCodec() {
-  }
+  private InventoryActionCodec() {}
 
-  public static InventoryActionCodec.Sort readSort(byte[] var0) {
-    PacketReader var1 = new PacketReader(var0);
-    if (var1.remaining() < 13) {
+  public static InventoryActionCodec.Sort readSort(byte[] payload) {
+    PacketReader packetReader = new PacketReader(payload);
+    if (packetReader.remaining() < 13) {
       throw new IllegalArgumentException("Short RearrangeItem");
     } else {
-      int var2 = (int)var1.u32();
-      int var3 = var1.u8();
-      if (var3 > 1) {
+      int u32 = (int) packetReader.u32();
+      int number = packetReader.u8();
+      if (number > 1) {
         throw new IllegalArgumentException("Invalid Shuffle");
       } else {
-        List var4 = readSwaps(var1);
-        footer(var1);
-        return new InventoryActionCodec.Sort(var2, var3 != 0, var4);
+        List entries = readSwaps(packetReader);
+        footer(packetReader);
+        return new InventoryActionCodec.Sort(u32, number != 0, entries);
       }
     }
   }
 
-  private static List<InventoryActionCodec.Swap> readSwaps(PacketReader var0) {
-    if (var0.u16() == 51319 && var0.u16() == 14652) {
-      long var1 = var0.u32();
-      if (var1 * 8L > (long)var0.remaining()) {
+  private static List<InventoryActionCodec.Swap> readSwaps(PacketReader packetReader) {
+    if (packetReader.u16() == 51319 && packetReader.u16() == 14652) {
+      long u32 = packetReader.u32();
+      if (u32 * 8L > (long) packetReader.remaining()) {
         throw new IllegalArgumentException("Invalid swap count");
       } else {
-        ArrayList var3 = new ArrayList();
+        ArrayList entries = new ArrayList();
 
-        for (int var4 = 0; (long)var4 < var1; var4++) {
-          if (var0.u16() != OpcodeHash.hash16("item_" + var4) || var0.u16() != 45978) {
+        for (int index = 0; (long) index < u32; index++) {
+          if (packetReader.u16() != OpcodeHash.hash16("item_" + index)
+              || packetReader.u16() != 45978) {
             throw new IllegalArgumentException("Invalid swap pair");
           }
 
-          int var5 = var0.u16();
-          int var6 = var0.u16();
-          var3.add(new InventoryActionCodec.Swap(var5, var6));
+          int u16 = packetReader.u16();
+          int currentU16 = packetReader.u16();
+          entries.add(new InventoryActionCodec.Swap(u16, currentU16));
         }
 
-        return List.copyOf(var3);
+        return List.copyOf(entries);
       }
     } else {
       throw new IllegalArgumentException("Invalid ItemSwapInfo container");
     }
   }
 
-  public static InventoryActionCodec.Remove readRemove(byte[] var0) {
-    PacketReader var1 = new PacketReader(var0);
-    String var2 = QuestCodec.readString(var1);
-    if (var1.remaining() < 4) {
+  public static InventoryActionCodec.Remove readRemove(byte[] payload) {
+    PacketReader packetReader = new PacketReader(payload);
+    String string = QuestCodec.readString(packetReader);
+    if (packetReader.remaining() < 4) {
       throw new IllegalArgumentException("Short RemoveItem");
     } else {
-      int var3 = var1.u16();
-      int var4 = var1.u16();
-      if (var4 == 0) {
+      int u16 = packetReader.u16();
+      int currentU16 = packetReader.u16();
+      if (currentU16 == 0) {
         throw new IllegalArgumentException("Invalid removal slot/count");
       } else {
-        footer(var1);
-        return new InventoryActionCodec.Remove(var2, var3, var4);
+        footer(packetReader);
+        return new InventoryActionCodec.Remove(string, u16, currentU16);
       }
     }
   }
 
-  private static void footer(PacketReader var0) {
-    if (var0.remaining() != 0 && var0.remaining() != 3) {
+  private static void footer(PacketReader packetReader) {
+    if (packetReader.remaining() != 0 && packetReader.remaining() != 3) {
       throw new IllegalArgumentException("Unexpected inventory request tail");
     }
   }
 
-  public static byte[] sortResult(int var0, List<InventoryActionCodec.Swap> var1, int var2) {
-    PacketWriter var3 = new PacketWriter().u32((long)var0).u16(51319).u16(14652).u32((long)var1.size());
+  public static byte[] sortResult(
+      int sortResultIndex, List<InventoryActionCodec.Swap> swapList, int inputSortResultIndex) {
+    PacketWriter packetWriter =
+        new PacketWriter()
+            .u32((long) sortResultIndex)
+            .u16(51319)
+            .u16(14652)
+            .u32((long) swapList.size());
 
-    for (int var4 = 0; var4 < var1.size(); var4++) {
-      InventoryActionCodec.Swap var5 = (InventoryActionCodec.Swap)var1.get(var4);
-      var3.fieldTag("item_" + var4).u16(45978).u16(var5.source()).u16(var5.target());
+    for (int index = 0; index < swapList.size(); index++) {
+      InventoryActionCodec.Swap currentSwap = (InventoryActionCodec.Swap) swapList.get(index);
+      packetWriter
+          .fieldTag("item_" + index)
+          .u16(45978)
+          .u16(currentSwap.source())
+          .u16(currentSwap.target());
     }
 
-    return var3.u32((long)var2).toByteArray();
+    return packetWriter.u32((long) inputSortResultIndex).toByteArray();
   }
 
-  public static byte[] removeResult(int var0) {
-    return new PacketWriter().u32((long)var0).fieldTag("BlockExpiration").u16(30425).u64(0L).toByteArray();
+  public static byte[] removeResult(int removeResultIndex) {
+    return new PacketWriter()
+        .u32((long) removeResultIndex)
+        .fieldTag("BlockExpiration")
+        .u16(30425)
+        .u64(0L)
+        .toByteArray();
   }
 
-  public static byte[] removedItem(FeatureDb.InvRow var0, int var1, int var2) {
-    byte[] var3 = var1 == 0 ? BackpackSender.buildEmpty(var0.tab(), var0.slot()) : BackpackSender.buildDefinition(var0, var1);
-    if (var3 == null) {
+  public static byte[] removedItem(
+      FeatureDb.InvRow invRow, int removedItemIndex, int inputRemovedItemIndex) {
+    byte[] payload =
+        removedItemIndex == 0
+            ? BackpackSender.buildEmpty(invRow.tab(), invRow.slot())
+            : BackpackSender.buildDefinition(invRow, removedItemIndex);
+    if (payload == null) {
       throw new IllegalStateException("Missing SetItem template");
     } else {
-      put32(var3, var3.length - 12, -var2);
-      put32(var3, var3.length - 8, 2);
-      return var3;
+      put32(payload, payload.length - 12, -inputRemovedItemIndex);
+      put32(payload, payload.length - 8, 2);
+      return payload;
     }
   }
 
-  private static void put32(byte[] var0, int var1, int var2) {
-    for (int var3 = 0; var3 < 4; var3++) {
-      var0[var1 + var3] = (byte)(var2 >>> 8 * var3);
+  private static void put32(byte[] payload, int put32Index, int inputPut32Index) {
+    for (int index = 0; index < 4; index++) {
+      payload[put32Index + index] = (byte) (inputPut32Index >>> 8 * index);
     }
   }
 
-  public static record Remove(String tab, int slot, int count) {
-  }
+  public static record Remove(String tab, int slot, int count) {}
 
-  public static record Sort(int tab, boolean shuffle, List<InventoryActionCodec.Swap> swaps) {
-  }
+  public static record Sort(int tab, boolean shuffle, List<InventoryActionCodec.Swap> swaps) {}
 
-  public static record Swap(int source, int target) {
-  }
+  public static record Swap(int source, int target) {}
 }

@@ -1,0 +1,57 @@
+{
+  "counts": {
+    "nanometre box gaps": 100,
+    "box-hull penetration": 100,
+    "coplanar hull-segment with duplicate vertices": 100,
+    "parallel capsules": 100,
+    "1000 m/s box-hull grazing sweeps": 100,
+    "rotating box-slab sweeps": 100,
+    "rotated box-capsule overlap": 100,
+    "sphere grazing/near-miss sweeps": 100,
+    "rotating capsule-slab sweeps": 100,
+    "rotated octahedron-capsule separation": 100
+  },
+  "rotating_with_1000_m_per_s": 99,
+  "maxima": {
+    "java.time error s": 1.4520773472526116e-11,
+    "java.positive time error s": 1.092459456231154e-13,
+    "java.distance error m": 3.268496584496461e-13,
+    "cpp.time error s": 1.4520773472526116e-11,
+    "cpp.positive time error s": 1.092459456231154e-13,
+    "cpp.distance error m": 3.268496584496461e-13,
+    "Java-C++ distance": 0,
+    "Java-C++ time": 1.1102230246251565e-16,
+    "Java-C++ depth": 0,
+    "Java-C++ witness": 1.1102230246251565e-16,
+    "java.EPA depth error m": 3.0871366213380824e-08,
+    "cpp.EPA depth error m": 3.0871366213380824e-08,
+    "java.true tangent early stopping s": 4.486656740576578e-09,
+    "cpp.true tangent early stopping s": 4.486656740576578e-09
+  },
+  "bit_matches": {
+    "distance": 1000,
+    "time": 998,
+    "depth": 1000,
+    "witness": 998
+  },
+  "states": {
+    "java.CCD.1": 363,
+    "java.GJK.0": 728,
+    "cpp.CCD.1": 363,
+    "cpp.GJK.0": 728,
+    "java.CCD.0": 273,
+    "java.GJK.1": 272,
+    "java.CCD.witness": 637,
+    "java.EPA.0": 240,
+    "cpp.CCD.0": 273,
+    "cpp.GJK.1": 272,
+    "cpp.CCD.witness": 637,
+    "cpp.EPA.0": 240,
+    "java.CCD.2": 364,
+    "cpp.CCD.2": 364
+  },
+  "failures": {},
+  "first_failed_samples": [],
+  "seed": 11403281,
+  "total_cases": 1000
+}

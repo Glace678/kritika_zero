@@ -12,20 +12,20 @@ import java.util.Objects;
 import java.util.Set;
 
 public final class NativeWireCodec {
-  private NativeWireCodec() {
-  }
+  private NativeWireCodec() {}
 
-  static int hash(String var0) {
-    long var1 = 0L;
+  static int hash(String inputIndex) {
+    long identifier = 0L;
 
-    for (int var3 = 0; var3 < var0.length(); var3++) {
-      var1 = ((long)(var0.charAt(var3) % 31) + var1 * 31L) % 64000000L;
+    for (int currentIndex = 0; currentIndex < inputIndex.length(); currentIndex++) {
+      identifier = ((long) (inputIndex.charAt(currentIndex) % 31) + identifier * 31L) % 64000000L;
     }
 
-    return (int)var1 & 65535;
+    return (int) identifier & 65535;
   }
 
-  public static record Decoded(int opcode, Map<String, Object> values, List<NativeWireCodec.Field> fields) {
+  public static record Decoded(
+      int opcode, Map<String, Object> values, List<NativeWireCodec.Field> fields) {
     public Decoded(int opcode, Map<String, Object> values, List<NativeWireCodec.Field> fields) {
       values = Collections.unmodifiableMap(new LinkedHashMap(values));
       fields = List.copyOf(fields);
@@ -35,12 +35,11 @@ public final class NativeWireCodec {
     }
   }
 
-  public static record Field(String name, String type, int offset, int bytes, Object value) {
-  }
+  public static record Field(String name, String type, int offset, int bytes, Object value) {}
 
   @FunctionalInterface
   interface Structure {
-    void apply(NativeWireCodec.Wire var1);
+    void apply(NativeWireCodec.Wire inputBody);
   }
 
   static final class Wire {
@@ -55,345 +54,392 @@ public final class NativeWireCodec {
     int pos;
     int index;
 
-    Wire(byte[] var1, Map<String, Object> var2) {
-      this.reading = var1 != null;
-      this.body = var1;
+    Wire(byte[] inputBody, Map<String, Object> lookup) {
+      this.reading = inputBody != null;
+      this.body = inputBody;
       this.out = this.reading ? null : new ByteArrayOutputStream();
-      this.values = (Map<String, Object>)(this.reading ? new LinkedHashMap<>() : Objects.requireNonNull(var2));
+      this.values =
+          (Map<String, Object>)
+              (this.reading ? new LinkedHashMap<>() : Objects.requireNonNull(lookup));
       this.fields = new ArrayList<>();
       this.path = "";
       this.root = this;
     }
 
-    Wire(NativeWireCodec.Wire var1, String var2, Map<String, Object> var3, int var4) {
-      this.reading = var1.reading;
-      this.body = var1.body;
-      this.out = var1.out;
-      this.values = var3;
-      this.fields = var1.fields;
-      this.path = var1.path.isEmpty() ? var2 : var1.path + "." + var2;
-      this.root = var1.root;
-      this.index = var4;
+    Wire(
+        NativeWireCodec.Wire inputWire,
+        String text,
+        Map<String, Object> inputValues,
+        int inputIndex) {
+      this.reading = inputWire.reading;
+      this.body = inputWire.body;
+      this.out = inputWire.out;
+      this.values = inputValues;
+      this.fields = inputWire.fields;
+      this.path = inputWire.path.isEmpty() ? text : inputWire.path + "." + text;
+      this.root = inputWire.root;
+      this.index = inputIndex;
     }
 
     int position() {
       return this.reading ? this.root.pos : this.out.size();
     }
 
-    IllegalArgumentException error(String var1) {
-      return new IllegalArgumentException(var1 + " at " + this.path + " byte " + this.position());
+    IllegalArgumentException error(String errorKey) {
+      return new IllegalArgumentException(
+          errorKey + " at " + this.path + " byte " + this.position());
     }
 
-    void need(int var1) {
-      if (var1 < 0 || var1 > this.body.length - this.root.pos) {
+    void need(int needIndex) {
+      if (needIndex < 0 || needIndex > this.body.length - this.root.pos) {
         throw this.error("Truncated quest packet");
       }
     }
 
-    long raw(int var1, long var2) {
+    long raw(int rawIndex, long rawId) {
       if (this.reading) {
-        this.need(var1);
-        var2 = 0L;
+        this.need(rawIndex);
+        rawId = 0L;
 
-        for (int var4 = 0; var4 < var1; var4++) {
-          var2 |= (long)(this.body[this.root.pos++] & 255) << 8 * var4;
+        for (int currentIndex = 0; currentIndex < rawIndex; currentIndex++) {
+          rawId |= (long) (this.body[this.root.pos++] & 255) << 8 * currentIndex;
         }
       } else {
-        for (int var5 = 0; var5 < var1; var5++) {
-          this.out.write((int)(var2 >>> 8 * var5));
+        for (int localIndex = 0; localIndex < rawIndex; localIndex++) {
+          this.out.write((int) (rawId >>> 8 * localIndex));
         }
       }
 
-      return var2;
+      return rawId;
     }
 
-    String full(String var1) {
-      return this.path.isEmpty() ? var1 : this.path + "." + var1;
+    String full(String fullKey) {
+      return this.path.isEmpty() ? fullKey : this.path + "." + fullKey;
     }
 
-    void field(String var1, String var2, int var3, Object var4) {
-      this.fields.add(new NativeWireCodec.Field(this.full(var1), var2, var3, this.position() - var3, var4));
+    void field(String fieldKey, String inputFieldKey, int fieldIndex, Object inputValue) {
+      this.fields.add(
+          new NativeWireCodec.Field(
+              this.full(fieldKey),
+              inputFieldKey,
+              fieldIndex,
+              this.position() - fieldIndex,
+              inputValue));
     }
 
-    Object input(String var1) {
-      this.used.add(var1);
-      if (!this.values.containsKey(var1)) {
-        throw this.error("Missing field " + var1);
+    Object input(String inputKey) {
+      this.used.add(inputKey);
+      if (!this.values.containsKey(inputKey)) {
+        throw this.error("Missing field " + inputKey);
       } else {
-        return this.values.get(var1);
+        return this.values.get(inputKey);
       }
     }
 
-    long integer(String var1, int var2, boolean var3) {
-      int var4 = this.position();
-      long var5 = 0L;
+    long integer(String integerKey, int integerIndex, boolean enabled) {
+      int currentPosition = this.position();
+      long identifier = 0L;
       if (!this.reading) {
-        Object var7 = this.input(var1);
-        if (!(var7 instanceof Byte) && !(var7 instanceof Short) && !(var7 instanceof Integer) && !(var7 instanceof Long)) {
-          throw this.error("Expected integral number " + var1);
+        Object currentInput = this.input(integerKey);
+        if (!(currentInput instanceof Byte)
+            && !(currentInput instanceof Short)
+            && !(currentInput instanceof Integer)
+            && !(currentInput instanceof Long)) {
+          throw this.error("Expected integral number " + integerKey);
         }
 
-        Number var8 = (Number)var7;
-        var5 = var8.longValue();
-        if (var2 < 8) {
-          long var9 = var3 ? -(1L << var2 * 8 - 1) : 0L;
-          long var11 = var3 ? (1L << var2 * 8 - 1) - 1L : (1L << var2 * 8) - 1L;
-          if (var5 < var9 || var5 > var11) {
-            throw this.error("Out of range " + var1);
+        Number currentNumber = (Number) currentInput;
+        identifier = currentNumber.longValue();
+        if (integerIndex < 8) {
+          long currentIdentifier = enabled ? -(1L << integerIndex * 8 - 1) : 0L;
+          long localIdentifier =
+              enabled ? (1L << integerIndex * 8 - 1) - 1L : (1L << integerIndex * 8) - 1L;
+          if (identifier < currentIdentifier || identifier > localIdentifier) {
+            throw this.error("Out of range " + integerKey);
           }
         }
       }
 
-      var5 = this.raw(var2, var5);
-      if (var3 && var2 < 8) {
-        var5 = var5 << 64 - var2 * 8 >> 64 - var2 * 8;
+      identifier = this.raw(integerIndex, identifier);
+      if (enabled && integerIndex < 8) {
+        identifier = identifier << 64 - integerIndex * 8 >> 64 - integerIndex * 8;
       }
 
       if (this.reading) {
-        this.values.put(var1, var5);
+        this.values.put(integerKey, identifier);
       }
 
-      this.field(var1, (var3 ? "i" : "u") + var2 * 8, var4, var2 == 8 && !var3 ? Long.toUnsignedString(var5) : var5);
-      return var5;
+      this.field(
+          integerKey,
+          (enabled ? "i" : "u") + integerIndex * 8,
+          currentPosition,
+          integerIndex == 8 && !enabled ? Long.toUnsignedString(identifier) : identifier);
+      return identifier;
     }
 
-    long u32(String var1) {
-      return this.integer(var1, 4, false);
+    long u32(String u32Key) {
+      return this.integer(u32Key, 4, false);
     }
 
-    long i32(String var1) {
-      return this.integer(var1, 4, true);
+    long i32(String i32Key) {
+      return this.integer(i32Key, 4, true);
     }
 
-    long u16(String var1) {
-      return this.integer(var1, 2, false);
+    long u16(String u16Key) {
+      return this.integer(u16Key, 2, false);
     }
 
-    long i16(String var1) {
-      return this.integer(var1, 2, true);
+    long i16(String i16Key) {
+      return this.integer(i16Key, 2, true);
     }
 
-    long u64(String var1) {
-      return this.integer(var1, 8, false);
+    long u64(String u64Key) {
+      return this.integer(u64Key, 8, false);
     }
 
-    long i64(String var1) {
-      return this.integer(var1, 8, true);
+    long i64(String i64Key) {
+      return this.integer(i64Key, 8, true);
     }
 
-    long bool8(String var1) {
-      long var2 = this.integer(var1, 1, false);
-      NativeWireCodec.Field var4 = this.fields.remove(this.fields.size() - 1);
-      this.fields.add(new NativeWireCodec.Field(var4.name(), "bool8", var4.offset(), var4.bytes(), var4.value()));
-      return var2;
+    long bool8(String bool8Key) {
+      long currentInteger = this.integer(bool8Key, 1, false);
+      NativeWireCodec.Field currentField = this.fields.remove(this.fields.size() - 1);
+      this.fields.add(
+          new NativeWireCodec.Field(
+              currentField.name(),
+              "bool8",
+              currentField.offset(),
+              currentField.bytes(),
+              currentField.value()));
+      return currentInteger;
     }
 
-    void constant(String var1, int var2, long var3) {
-      int var5 = this.position();
-      long var6 = this.raw(var2, var3);
-      if (var6 != var3) {
-        throw this.error("Unexpected constant " + var1);
+    void constant(String constantKey, int constantIndex, long constantId) {
+      int currentPosition = this.position();
+      long currentRaw = this.raw(constantIndex, constantId);
+      if (currentRaw != constantId) {
+        throw this.error("Unexpected constant " + constantKey);
       } else {
-        this.field(var1, "u" + var2 * 8, var5, var6);
+        this.field(constantKey, "u" + constantIndex * 8, currentPosition, currentRaw);
       }
     }
 
-    float f32(String var1) {
-      int var2 = this.position();
-      float var3;
+    float f32(String f32Key) {
+      int currentPosition = this.position();
+      float amount;
       if (this.reading) {
-        var3 = Float.intBitsToFloat((int)this.raw(4, 0L));
+        amount = Float.intBitsToFloat((int) this.raw(4, 0L));
       } else {
-        Object var4 = this.input(var1);
-        if (!(var4 instanceof Number)) {
-          throw this.error("Expected float " + var1);
+        Object currentInput = this.input(f32Key);
+        if (!(currentInput instanceof Number)) {
+          throw this.error("Expected float " + f32Key);
         }
 
-        var3 = ((Number)var4).floatValue();
-        this.raw(4, (long)Float.floatToRawIntBits(var3));
+        amount = ((Number) currentInput).floatValue();
+        this.raw(4, (long) Float.floatToRawIntBits(amount));
       }
 
-      if (!Float.isFinite(var3)) {
+      if (!Float.isFinite(amount)) {
         throw this.error("Nonfinite float");
       } else {
         if (this.reading) {
-          this.values.put(var1, var3);
+          this.values.put(f32Key, amount);
         }
 
-        this.field(var1, "f32", var2, var3);
-        return var3;
+        this.field(f32Key, "f32", currentPosition, amount);
+        return amount;
       }
     }
 
-    double f64(String var1) {
-      int var2 = this.position();
-      double var3;
+    double f64(String f64Key) {
+      int currentPosition = this.position();
+      double amount;
       if (this.reading) {
-        var3 = Double.longBitsToDouble(this.raw(8, 0L));
+        amount = Double.longBitsToDouble(this.raw(8, 0L));
       } else {
-        Object var5 = this.input(var1);
-        if (!(var5 instanceof Number)) {
-          throw this.error("Expected double " + var1);
+        Object currentInput = this.input(f64Key);
+        if (!(currentInput instanceof Number)) {
+          throw this.error("Expected double " + f64Key);
         }
 
-        var3 = ((Number)var5).doubleValue();
-        this.raw(8, Double.doubleToRawLongBits(var3));
+        amount = ((Number) currentInput).doubleValue();
+        this.raw(8, Double.doubleToRawLongBits(amount));
       }
 
-      if (!Double.isFinite(var3)) {
+      if (!Double.isFinite(amount)) {
         throw this.error("Nonfinite double");
       } else {
         if (this.reading) {
-          this.values.put(var1, var3);
+          this.values.put(f64Key, amount);
         }
 
-        this.field(var1, "f64", var2, var3);
-        return var3;
+        this.field(f64Key, "f64", currentPosition, amount);
+        return amount;
       }
     }
 
-    void string(String var1) {
-    String var3;
-      int var2 = this.position();
+    void string(String stringKey) {
+      String text;
+      int currentPosition = this.position();
       if (this.reading) {
-        int var4 = (int)this.raw(2, 0L);
-        if (var4 == 0) {
+        int currentRaw = (int) this.raw(2, 0L);
+        if (currentRaw == 0) {
           throw this.error("Missing wire string NUL");
         }
 
-        this.need(var4 * 2);
-        int var5 = this.root.pos + var4 * 2;
-        if (this.body[var5 - 2] != 0 || this.body[var5 - 1] != 0) {
+        this.need(currentRaw * 2);
+        int currentPos = this.root.pos + currentRaw * 2;
+        if (this.body[currentPos - 2] != 0 || this.body[currentPos - 1] != 0) {
           throw this.error("Unterminated wire string");
         }
 
-        var3 = new String(this.body, this.root.pos, (var4 - 1) * 2, StandardCharsets.UTF_16LE);
-        this.root.pos = var5;
-        if (var3.indexOf(0) >= 0) {
+        text =
+            new String(this.body, this.root.pos, (currentRaw - 1) * 2, StandardCharsets.UTF_16LE);
+        this.root.pos = currentPos;
+        if (text.indexOf(0) >= 0) {
           throw this.error("Embedded string NUL");
         }
 
-        this.values.put(var1, var3);
+        this.values.put(stringKey, text);
       } else {
-        if (!(this.input(var1) instanceof String)) {
-          throw this.error("Expected wire string " + var1);
+        if (!(this.input(stringKey) instanceof String)) {
+          throw this.error("Expected wire string " + stringKey);
         }
-        var3 = (String)this.input(var1);
+        text = (String) this.input(stringKey);
 
-        if (var3.length() > 65534 || var3.indexOf(0) >= 0) {
+        if (text.length() > 65534 || text.indexOf(0) >= 0) {
           throw this.error("Invalid wire string");
         }
 
-        this.raw(2, (long)(var3.length() + 1));
-        this.out.writeBytes(var3.getBytes(StandardCharsets.UTF_16LE));
+        this.raw(2, (long) (text.length() + 1));
+        this.out.writeBytes(text.getBytes(StandardCharsets.UTF_16LE));
         this.raw(2, 0L);
       }
 
-      this.field(var1, "wstring", var2, var3);
+      this.field(stringKey, "wstring", currentPosition, text);
     }
 
-    void header(String var1, String var2, int var3) {
-      int var4 = this.position();
-      long var5 = this.raw(2, (long)NativeWireCodec.hash(var2));
-      if (var5 != (long)NativeWireCodec.hash(var2)) {
-        throw this.error("Wrong field tag " + var2);
+    void header(String headerKey, String inputHeaderKey, int headerIndex) {
+      int currentPosition = this.position();
+      long currentRaw = this.raw(2, (long) NativeWireCodec.hash(inputHeaderKey));
+      if (currentRaw != (long) NativeWireCodec.hash(inputHeaderKey)) {
+        throw this.error("Wrong field tag " + inputHeaderKey);
       } else {
-        this.field(var1 + ".$fieldTag", "u16", var4, var5);
-        var4 = this.position();
-        long var7 = this.raw(2, (long)var3);
-        if (var7 != (long)var3) {
-          throw this.error("Wrong type tag " + var2);
+        this.field(headerKey + ".$fieldTag", "u16", currentPosition, currentRaw);
+        currentPosition = this.position();
+        long localRaw = this.raw(2, (long) headerIndex);
+        if (localRaw != (long) headerIndex) {
+          throw this.error("Wrong type tag " + inputHeaderKey);
         } else {
-          this.field(var1 + ".$typeTag", "u16", var4, var7);
+          this.field(headerKey + ".$typeTag", "u16", currentPosition, localRaw);
         }
       }
     }
 
-    void date(String var1) {
-      this.header(var1, var1, 30425);
-      this.i64(var1);
+    void date(String dateKey) {
+      this.header(dateKey, dateKey, 30425);
+      this.i64(dateKey);
     }
 
-    void object(String var1, String var2, int var3, NativeWireCodec.Structure var4) {
-      this.header(var1, var2, var3);
-      this.node(var1, var4);
+    void object(
+        String objectKey,
+        String inputObjectKey,
+        int objectIndex,
+        NativeWireCodec.Structure structure) {
+      this.header(objectKey, inputObjectKey, objectIndex);
+      this.node(objectKey, structure);
     }
 
-    void node(String var1, NativeWireCodec.Structure var2) {
-      Object var3;
+    void node(String nodeKey, NativeWireCodec.Structure structure) {
+      Object currentValue;
       if (this.reading) {
-        var3 = new LinkedHashMap();
-        this.values.put(var1, var3);
+        currentValue = new LinkedHashMap();
+        this.values.put(nodeKey, currentValue);
       } else {
-        Object var4 = this.input(var1);
-        if (!(var4 instanceof Map)) {
-          throw this.error("Expected object " + var1);
+        Object currentInput = this.input(nodeKey);
+        if (!(currentInput instanceof Map)) {
+          throw this.error("Expected object " + nodeKey);
         }
 
-        var3 = (Map)var4;
+        currentValue = (Map) currentInput;
       }
 
-      NativeWireCodec.Wire var5 = new NativeWireCodec.Wire(this, var1, (Map<String, Object>)var3, this.index);
-      var2.apply(var5);
-      var5.checkUsed();
+      NativeWireCodec.Wire currentWire =
+          new NativeWireCodec.Wire(this, nodeKey, (Map<String, Object>) currentValue, this.index);
+      structure.apply(currentWire);
+      currentWire.checkUsed();
     }
 
-    void list(String var1, int var2, NativeWireCodec.Structure var3) {
-      this.list(var1, var1, var2, var3);
+    void list(String listKey, int listIndex, NativeWireCodec.Structure structure) {
+      this.list(listKey, listKey, listIndex, structure);
     }
 
-    void list(String var1, String var2, int var3, NativeWireCodec.Structure var4) {
-      this.header(var1, var2, var3);
-      int var7 = this.position();
-      int var5;
-      List var6;
+    void list(
+        String listKey, String inputListKey, int listIndex, NativeWireCodec.Structure structure) {
+      this.header(listKey, inputListKey, listIndex);
+      int currentPosition = this.position();
+      int currentNumber;
+      List entries;
       if (this.reading) {
-        long var8 = this.raw(4, 0L);
-        if (var8 > 65535L || var8 > (long)(this.body.length - this.root.pos)) {
+        long currentRaw = this.raw(4, 0L);
+        if (currentRaw > 65535L || currentRaw > (long) (this.body.length - this.root.pos)) {
           throw this.error("Invalid container size");
         }
 
-        var5 = (int)var8;
-        var6 = new ArrayList();
-        this.values.put(var1, var6);
+        currentNumber = (int) currentRaw;
+        entries = new ArrayList();
+        this.values.put(listKey, entries);
       } else {
-        Object var11 = this.input(var1);
-        if (!(var11 instanceof List)) {
-          throw this.error("Expected list " + var1);
+        Object currentInput = this.input(listKey);
+        if (!(currentInput instanceof List)) {
+          throw this.error("Expected list " + listKey);
         }
 
-        var6 = (List)var11;
-        var5 = var6.size();
-        if (var5 > 65535) {
+        entries = (List) currentInput;
+        currentNumber = entries.size();
+        if (currentNumber > 65535) {
           throw this.error("Oversized list");
         }
 
-        this.raw(4, (long)var5);
+        this.raw(4, (long) currentNumber);
       }
 
-      this.field(var1 + ".size", "u32", var7, var5);
+      this.field(listKey + ".size", "u32", currentPosition, currentNumber);
 
-      for (int var12 = 0; var12 < var5; var12++) {
-        Object var9;
+      for (int currentIndex = 0; currentIndex < currentNumber; currentIndex++) {
+        Object currentValue;
         if (this.reading) {
-          var9 = new LinkedHashMap();
-          var6.add(var9);
+          currentValue = new LinkedHashMap();
+          entries.add(currentValue);
         } else {
-          var9 = (Map)var6.get(var12);
+          currentValue = (Map) entries.get(currentIndex);
         }
 
-        NativeWireCodec.Wire var10 = new NativeWireCodec.Wire(this, var1 + "[" + var12 + "]", (Map<String, Object>)var9, var12);
-        var4.apply(var10);
-        var10.checkUsed();
+        NativeWireCodec.Wire currentWire =
+            new NativeWireCodec.Wire(
+                this,
+                listKey + "[" + currentIndex + "]",
+                (Map<String, Object>) currentValue,
+                currentIndex);
+        structure.apply(currentWire);
+        currentWire.checkUsed();
       }
     }
 
-    void strings(String var1) {
-      this.list(var1, 14652, var0 -> var0.string("Value"));
+    void strings(String stringsKey) {
+      this.list(stringsKey, 14652, inputWire -> inputWire.string("Value"));
     }
 
-    void objects(String var1, String var2, NativeWireCodec.Structure var3) {
-      this.list(var1, 14652, var2x -> var2x.object("Value", "item_" + var2x.index, NativeWireCodec.hash(var2), var3));
+    void objects(String objectsKey, String inputObjectsKey, NativeWireCodec.Structure structure) {
+      this.list(
+          objectsKey,
+          14652,
+          inputWire ->
+              inputWire.object(
+                  "Value",
+                  "item_" + inputWire.index,
+                  NativeWireCodec.hash(inputObjectsKey),
+                  structure));
     }
 
     void checkUsed() {

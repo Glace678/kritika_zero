@@ -1,0 +1,89 @@
+{
+  "stage": "identifier quality pass before the tiled BVH layout, not a main-to-PR bytecode equality claim",
+  "compiler": "javac --release 21 -encoding UTF-8 -g:none",
+  "productionClasses": 999,
+  "baseClassManifestSha256": "63b9e1bc9abd4f246c783aa24fd7831a827bd050be2be8e707c6335718389d7c",
+  "resultClassManifestSha256": "63b9e1bc9abd4f246c783aa24fd7831a827bd050be2be8e707c6335718389d7c",
+  "sources": {
+    "Bootstrap.java": [
+      "ed51afd1ef64558d715cb4d0922d8fa3b73a34f2002c656fdf5afd870c79bcc2",
+      "1cdf4caa884b272f88a5747b81c62f5561207f779de62ad22f9b25aa1511062f"
+    ],
+    "data/StageLicenseRulesImporter.java": [
+      "1066f4c2565f6266d1afc487295e1890c9e633754ee000466886afb6daed74cb",
+      "9daf48d763e195688f993ca0aea7a4a154ea5d2f97d72d502f8360c69405ff1e"
+    ],
+    "data/RoleProtocolMigration.java": [
+      "bf9427baddf812a85ed485549fb409949d59b8a9186cdc692556c3e920ece104",
+      "093f8f88beec58a03170d1d6952fece831d5fc96b732b8c0bdba4b7dfe6cdd15"
+    ],
+    "data/GameplayMigration.java": [
+      "bd78a6ad8cf40794ccc39fa8fc315bb93556a5caf11ade7f06d0f8d881c9fbff",
+      "08434f72057577e441c7ba0f9141ac836ab891cfd34e78ede571c40c19d15614"
+    ],
+    "data/EquipmentMigration.java": [
+      "95b7d18876938ce16b60731adab6c629553844e9ed5cd066006410bca41ea8ea",
+      "dae0c3692281bac142912dbbfb12e27e933a45812770a9667d875768d1c17fd2"
+    ],
+    "protocol/FrameCodec.java": [
+      "5c5eaacc9fbd39ba80ccf6326154dda7c518dda0d1d0d802407a34b208490795",
+      "9527b47f8c9a8a873d5516685d39efc5f5408e2881a3cf37517fc5e12f4862c1"
+    ],
+    "net/ConnectionHandler.java": [
+      "994142a2c5c995633e50ed0de253b6304c32ccf361188b0b3ce2a9496a421984",
+      "2f5784910458cc279a7cf2b8101d80eae08cbc52ab3c62fa9d413a00a138f38a"
+    ],
+    "game/GameContext.java": [
+      "eab8e0933fadf3ab34484e799ffff586b9d8b9cebe8e40ffdb3fb9185c2ca202",
+      "fee5af8627a60efbf3aba63a1e7e8782d90fb28242918c43d45345cdcf852593"
+    ],
+    "handler/GameHandler.java": [
+      "ff7cdfc0d65a32b8e2feab1b4c1e8434064327244803080d5460bc56571a945a",
+      "4054c6a92508abe7694b156bb5b098d82eec51c2e9bc3f287df86745b4a98067"
+    ],
+    "protocol/StageCombatState.java": [
+      "1bd71102592bb37d37f6f73726bdc11352794138564ba435b86b3076585ba8ee",
+      "b4f21202d02af986c6df215f44fb4624e23be17f57b3f461735fea3012eb10d7"
+    ],
+    "game/StageSettlementSync.java": [
+      "bcfb3a5e50dbbb0215e02056193cf6f84a454a8141dd2e29bc1814d12843d99f",
+      "6d6f22affbdefe3df3db5f0a114c45c7d6108fdf4f939c16c51ad82febd43249"
+    ],
+    "combat/DamageFormulaEngine.java": [
+      "01f10d29e42fd789d0558ffff2199352dfa2f70dee5e33ebca9c4c019590834e",
+      "df4a6ddd33cf19bc0eab14ec5a4508de29e60b64459268f5c2e1fcfe53761c33"
+    ],
+    "game/QuestSync.java": [
+      "13557cda0ecc33aa8d00a1ce90d49d50ccc4128cbb4ac0d436219976eb9d52d8",
+      "f1a05744d5e38028031fe6cbeb8731c455e473da7543f10bea81a18d65656c76"
+    ],
+    "balance/SoloLootPolicy.java": [
+      "e1a6bd948c212adc7abb79cfc17819313d7afd868dc486ae8af6e1c3d22aa671",
+      "dae78f731a2b2a99276ceeecf1060d2d8a7dec9f9ec2acc505dd4f3bf720b73d"
+    ],
+    "protocol/ServerFrameCatalog.java": [
+      "ac08b150adc9ddbf0c0ab2a78946170b590ce03f6d2dfc3f9ab0b1a0872dc821",
+      "2499b5060056f4201833cd21d58c145c60f521b75fb79af19ba28723318f172d"
+    ],
+    "physics/ServerPhysicsWorld.java": [
+      "eae312383558a744921e1c0e836e7535ab143068ab51d57a424e7235a42286d5",
+      "41d1bb11b89e7da5880ffcf6c76b0d738a4378b7815be87c6f583937e194edb8"
+    ],
+    "protocol/LootPositionCodec.java": [
+      "983c42f15e97dcca3e82dd97b29c35b35b381fc1e9d6e1780103d68644350a1d",
+      "4836930c5f27f20f057de818850e8c861ffe52cb49d41335dadb91df92c58455"
+    ],
+    "protocol/PacketWriter.java": [
+      "bacfeab534e52f6a506162c4f74b0d36b7fd87a89bce50978dacbcc1422b353b",
+      "8b8cb074ac70d9395a84741f38e91ac7d527b253c5a3ddeb058408387c11939f"
+    ],
+    "protocol/PacketReader.java": [
+      "c611fb2733e21a5895f46c8e2065b4e79f45d4d932845918337f8c2e9d76a09d",
+      "6365747a1bd1c62fb4fc8c23b015cd2f0f0820340d0c47db47222d020807d45b"
+    ],
+    "session/Session.java": [
+      "8266c7b7e15da13838894906b75816c11820f8ac8feb91e85ec31389990bd3d2",
+      "259bf2cbffc32e353f6da7e1043ec8574dc1b30b6823968273828b82b72bb24f"
+    ]
+  }
+}

@@ -1,0 +1,74 @@
+package org.jfzr.physics.fluid;
+
+/**
+ * Server-side action adapter: metre-second game velocity in, equal-and-opposite impulse out.
+ * Reaction and injected energy must be consumed by the caller; splash particles are visual only.
+ * The SWE patch has unit-density conserved momentum; the action boundary uses SI impulse (N·s).
+ */
+public final class WaterInteraction {
+    private WaterInteraction() {
+    }
+
+    public enum Action {
+        STEP(0.25, 0.75),
+        SLIDE(0.60, 1.60),
+        AREA_SKILL(0.75, 2.00);
+
+        final double transfer;
+        final double splashSpeed;
+
+        Action(double transfer, double splashSpeed) {
+            this.transfer = transfer;
+            this.splashSpeed = splashSpeed;
+        }
+    }
+
+    public record Exchange(double reactionX, double reactionY, double fluidWorkJoules, Splash splash) {
+    }
+
+    /** All positions and velocities are in physical (not mesh-index) coordinates. */
+    public record Splash(double x, double vertical, double y, double vx, double vy, double upwardVelocity) {
+        public Point position(double seconds) {
+            if (!Double.isFinite(seconds) || seconds < 0.0) {
+                throw new IllegalArgumentException("Invalid particle time");
+            }
+            return new Point(x + vx * seconds,
+                    vertical + upwardVelocity * seconds - (0.5 * ShallowWater.GRAVITY) * seconds * seconds,
+                    y + vy * seconds);
+        }
+    }
+
+    public record Point(double x, double vertical, double y) {
+    }
+
+    public record Normal(double x, double vertical, double y) {
+    }
+
+    /** Negative free-surface slopes yield a renderer-friendly, up-facing unit normal. */
+    public static Normal normal(ShallowWater patch, int cellX, int cellY) {
+        ShallowWater.Gradient gradient = patch.gradient(cellX, cellY);
+        double length = Math.hypot(1.0, Math.hypot(gradient.x(), gradient.y()));
+        return new Normal(-gradient.x() / length, 1.0 / length, -gradient.y() / length);
+    }
+
+    public static Exchange contact(ShallowWater patch, int cellX, int cellY, Action action,
+            double actorMass, double vx, double vy, double density) {
+        if (action == null || !Double.isFinite(actorMass) || !Double.isFinite(density)
+                || !Double.isFinite(vx) || !Double.isFinite(vy) || !(actorMass > 0.0) || !(density > 0.0)) {
+            throw new IllegalArgumentException("Invalid action contact");
+        }
+        ShallowWater.Cell target = patch.cell(cellX, cellY);
+        if (target.depth() <= 1e-10) {
+            return new Exchange(0.0, 0.0, 0.0, null);
+        }
+        double fluidMass = density * target.depth() * patch.cellWidth() * patch.cellHeight();
+        // Reduced mass bounds relative-velocity reduction to the selected fraction of an inelastic contact.
+        double reducedMass = 1.0 / (1.0 / actorMass + 1.0 / fluidMass);
+        double transferX = action.transfer * reducedMass * (vx - target.qx() / target.depth());
+        double transferY = action.transfer * reducedMass * (vy - target.qy() / target.depth());
+        double fluidWork = patch.impulse(cellX, cellY, transferX / density, transferY / density) * density;
+        Splash splash = new Splash((cellX + 0.5) * patch.cellWidth(), target.elevation() + target.depth(),
+                (cellY + 0.5) * patch.cellHeight(), 0.5 * vx, 0.5 * vy, action.splashSpeed);
+        return new Exchange(-transferX, -transferY, fluidWork, splash);
+    }
+}

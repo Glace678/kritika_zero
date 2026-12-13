@@ -7,64 +7,84 @@ import org.jfzr.session.Session;
 import org.slf4j.LoggerFactory;
 
 public final class VillageReturnSync {
-  private VillageReturnSync() {
-  }
+  private VillageReturnSync() {}
 
-  public static void notePosition(Session var0, Packet var1) {
-    if (var0 != null
-      && var0.villageEntry()
-      && var0.identityFrameSent()
-      && var0.playerSerial() != 0
-      && var0.characterId() > 0
-      && var0.currentStage() != null
-      && var0.combatSector() != null
-      && LootPositionCodec.supports(var1.opcode())) {
+  public static void notePosition(Session clientSession, Packet packet) {
+    if (clientSession != null
+        && clientSession.villageEntry()
+        && clientSession.identityFrameSent()
+        && clientSession.playerSerial() != 0
+        && clientSession.characterId() > 0
+        && clientSession.currentStage() != null
+        && clientSession.combatSector() != null
+        && LootPositionCodec.supports(packet.opcode())) {
       try {
-        for (LootPositionCodec.Position var3 : LootPositionCodec.read(var1.opcode(), var1.body())) {
-          if (var3.serial() == var0.playerSerial()) {
-            var0.recordVillagePosition(
-              new StageLicenseDao.ReturnPoint((long)var0.characterId(), var0.currentStage(), var0.combatSector(), var3.x(), var3.y(), var3.z())
-            );
-            var0.scenePosition(var3.vector());
+        for (LootPositionCodec.Position position :
+            LootPositionCodec.read(packet.opcode(), packet.body())) {
+          if (position.serial() == clientSession.playerSerial()) {
+            clientSession.recordVillagePosition(
+                new StageLicenseDao.ReturnPoint(
+                    (long) clientSession.characterId(),
+                    clientSession.currentStage(),
+                    clientSession.combatSector(),
+                    position.x(),
+                    position.y(),
+                    position.z()));
+            clientSession.scenePosition(position.vector());
           }
         }
-      } catch (IllegalArgumentException var4) {
-        LoggerFactory.getLogger(VillageReturnSync.class).debug("[village-return] Rejected incomplete or invalid movement report: {}", var4.getMessage());
+      } catch (IllegalArgumentException illegalArgumentException) {
+        LoggerFactory.getLogger(VillageReturnSync.class)
+            .debug(
+                "[village-return] Rejected incomplete or invalid movement report: {}",
+                illegalArgumentException.getMessage());
       }
     }
   }
 
-  public static StageLicenseDao.ReturnPoint departure(Session var0) {
-    if (!var0.villageEntry() || !var0.identityFrameSent() || var0.characterId() <= 0 || var0.scenePosition() == null) {
+  public static StageLicenseDao.ReturnPoint departure(Session clientSession) {
+    if (!clientSession.villageEntry()
+        || !clientSession.identityFrameSent()
+        || clientSession.characterId() <= 0
+        || clientSession.scenePosition() == null) {
       return null;
-    } else if (!var0.villageGateEntered()) {
-      float[] var2 = var0.scenePosition();
-      return new StageLicenseDao.ReturnPoint((long)var0.characterId(), var0.currentStage(), var0.combatSector(), var2[0], var2[1], var2[2]);
+    } else if (!clientSession.villageGateEntered()) {
+      float[] floatArray = clientSession.scenePosition();
+      return new StageLicenseDao.ReturnPoint(
+          (long) clientSession.characterId(),
+          clientSession.currentStage(),
+          clientSession.combatSector(),
+          floatArray[0],
+          floatArray[1],
+          floatArray[2]);
     } else {
-      StageLicenseDao.ReturnPoint var1 = var0.gateReturnPoint();
-      return var1 != null
-          && var1.characterId() == (long)var0.characterId()
-          && var1.village().equals(var0.currentStage())
-          && var1.sector().equals(var0.combatSector())
-        ? var1
+      StageLicenseDao.ReturnPoint returnPoint = clientSession.gateReturnPoint();
+      return returnPoint != null
+              && returnPoint.characterId() == (long) clientSession.characterId()
+              && returnPoint.village().equals(clientSession.currentStage())
+              && returnPoint.sector().equals(clientSession.combatSector())
+          ? returnPoint
+          : null;
+    }
+  }
+
+  public static void enterGate(Session clientSession) {
+    if (clientSession != null
+        && clientSession.villageEntry()
+        && clientSession.identityFrameSent()
+        && clientSession.characterId() > 0) {
+      clientSession.captureVillageGateReturn();
+    }
+  }
+
+  public static float[] destination(Session clientSession, long destinationId) {
+    StageLicenseDao.ReturnPoint returnPoint = clientSession.pendingVillageReturn();
+    return returnPoint != null
+            && clientSession.villageEntry()
+            && returnPoint.characterId() == destinationId
+            && returnPoint.village().equals(clientSession.currentStage())
+            && returnPoint.sector().equals(clientSession.combatSector())
+        ? returnPoint.position()
         : null;
-    }
-  }
-
-  public static void enterGate(Session var0) {
-    if (var0 != null && var0.villageEntry() && var0.identityFrameSent() && var0.characterId() > 0) {
-      var0.captureVillageGateReturn();
-    }
-  }
-
-  public static float[] destination(Session var0, long var1) {
-    StageLicenseDao.ReturnPoint var3 = var0.pendingVillageReturn();
-    return var3 != null
-        && var0.villageEntry()
-        && var3.characterId() == var1
-        && var3.village().equals(var0.currentStage())
-        && var3.sector().equals(var0.combatSector())
-      ? var3.position()
-      : null;
   }
 }

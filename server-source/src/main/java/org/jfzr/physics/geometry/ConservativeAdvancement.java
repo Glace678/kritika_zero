@@ -1,0 +1,97 @@
+package org.jfzr.physics.geometry;
+
+/**
+ * First proximity time in a bounded time interval (seconds) for linearly translating,
+ * constantly rotating convex bodies. A support plane gives a lower distance bound;
+ * translation projected on its normal and maximal tip speed bound how fast it can close.
+ * POTENTIAL_CONTACT is a fail-closed stopping time, not a confirmed geometric contact.
+ */
+public final class ConservativeAdvancement {
+    private static final int MAX_ITERATIONS = 160;
+
+    public enum State {
+        CONTACT, CLEAR, POTENTIAL_CONTACT
+    }
+
+    public record Result(State state, double time, double distance, int iterations) {
+        public boolean mayContact() {
+            return state != State.CLEAR;
+        }
+    }
+
+    /**
+     * Safe stopping time plus an optional later witness within the requested time tolerance.
+     * An absent witness does not permit advancing past the safe stopping time.
+     */
+    public record Interval(Result advance, double confirmedBy) {
+        public boolean hasWitness() {
+            return Double.isFinite(confirmedBy);
+        }
+    }
+
+    public static Interval bracketedContact(Convex.Motion first, Convex.Motion second,
+                                            double duration, double clearance, double distanceTolerance,
+                                            double timeTolerance) {
+        if (!Double.isFinite(timeTolerance) || !(timeTolerance > 0)) {
+            throw new IllegalArgumentException("invalid time tolerance");
+        }
+        Result advance = firstContact(first, second, duration, clearance, distanceTolerance);
+        if (advance.state == State.CLEAR) {
+            return new Interval(advance, Double.POSITIVE_INFINITY);
+        }
+        if (advance.state == State.CONTACT) {
+            return new Interval(advance, advance.time);
+        }
+        // This later sample is evidence, never a substitute for the earlier safe time.
+        double probeTime = Math.min(duration, Math.nextDown(advance.time + timeTolerance));
+        if (probeTime > advance.time) {
+            Gjk.Result probe = Gjk.distance(Gjk.difference(first, second, probeTime), distanceTolerance);
+            if (probe.distance() <= clearance) {
+                return new Interval(advance, probeTime);
+            }
+        }
+        return new Interval(advance, Double.POSITIVE_INFINITY);
+    }
+
+    private ConservativeAdvancement() {
+    }
+
+    public static Result firstContact(Convex.Motion first, Convex.Motion second,
+                                      double duration, double clearance, double distanceTolerance) {
+        if (!Double.isFinite(duration) || duration < 0 || !Double.isFinite(clearance)
+                || !Double.isFinite(distanceTolerance) || !(clearance > distanceTolerance)
+                || !(distanceTolerance > 0)) {
+            throw new IllegalArgumentException("invalid time or clearance");
+        }
+        Vec3 velocity = first.velocity().minus(second.velocity());
+        double rotationalSpeed = Math.abs(first.angularSpeed()) * first.shape().radius()
+                + Math.abs(second.angularSpeed()) * second.shape().radius();
+        double time = 0;
+        double distance = 0;
+        for (int iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
+            Gjk.Result gap = Gjk.distance(Gjk.difference(first, second, time), distanceTolerance);
+            distance = gap.distance();
+            if (distance <= clearance) {
+                return new Result(State.CONTACT, time, distance, iteration);
+            }
+            double lower = Math.nextDown(gap.lowerBound());
+            if (lower <= clearance) {
+                return new Result(State.POTENTIAL_CONTACT, time, distance, iteration);
+            }
+            double closingSpeed = Math.nextUp(rotationalSpeed - velocity.dot(gap.normal()));
+            if (closingSpeed <= 0) {
+                return new Result(State.CLEAR, duration, distance, iteration);
+            }
+            double step = Math.nextDown((lower - clearance) / closingSpeed);
+            double nextTime = Math.nextDown(time + step);
+            if (nextTime > duration || time == duration) {
+                return new Result(State.CLEAR, duration, distance, iteration);
+            }
+            if (nextTime <= time || distance - clearance <= distanceTolerance) {
+                return new Result(State.POTENTIAL_CONTACT, time, distance, iteration);
+            }
+            time = nextTime;
+        }
+        return new Result(State.POTENTIAL_CONTACT, time, distance, MAX_ITERATIONS);
+    }
+}

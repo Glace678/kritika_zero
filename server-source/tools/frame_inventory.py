@@ -1,71 +1,232 @@
-"""Static coverage inventory of the private local emulator, not a native-compatibility certification.
-Reads only versioned Java/TSV/XML definitions. No binaries, network endpoints, player records or payload captures."""
-import argparse,collections,csv,io,json,re,xml.etree.ElementTree as ET
+"""Inventory of versioned emulator definitions; does not certify native behavior.
+
+Reads only Java/TSV/XML definitions, never binaries, network endpoints, player records or payloads.
+"""
+
+import argparse
+from collections import Counter, defaultdict
+import csv
+import json
 from pathlib import Path
-SRC=Path(__file__).resolve().parents[1]/'src/main'
-J=SRC/'java/org/jfzr/protocol';R=SRC/'resources'
+import re
+import xml.etree.ElementTree as ET
+
+SRC = Path(__file__).resolve().parents[1] / "src/main"
+PROTOCOL = SRC / "java/org/jfzr/protocol"
+RESOURCES = SRC / "resources"
+AUDIT = Path(__file__).resolve().parents[2] / "docs/local-catalog-audit"
+FRAME_HEADER = (
+    "reference",
+    "opcode",
+    "declared_class",
+    "catalog_route",
+    "scalar_field_rows",
+    "structured_top_fields",
+    "writer_metadata",
+    "reader_metadata",
+    "scope",
+)
+
+
 def rows(path):
- for line in path.read_text().splitlines():
-  if line and not line.startswith('#'):yield line.split('\t')
-def emit(path,header,items):
- with path.open('w',encoding='utf-8',newline='') as f:
-  w=csv.writer(f,delimiter='\t',lineterminator='\n');w.writerow(header);w.writerows(items)
-def generate(dest):
- dest=Path(dest);dest.mkdir(parents=True,exist_ok=True)
- sched=list(rows(R/'server_frame_schedule.tsv'));assert len({r[0] for r in sched})==len(sched)
- scalar=collections.defaultdict(list)
- for r in rows(R/'native_scalar_schema.tsv'):scalar[int(r[0])].append(r)
- struct={int(p.get('opcode')):p for p in ET.parse(R/'native_structured_schema.xml').getroot().findall('protocol')}
- source=(J/'ServerFrameCatalog.java').read_text();focus=source[source.index('private Packet packet('):source.index('public Packet equipment(')]
- business=focus.split('else if (!NativeScalarCodec.supports')[0]
- explicit={int(n) for n in re.findall(r'\bvar2\s*==\s*([0-9]+)',business)}
- suppressed=set()
- for h in re.finditer(r'if\s*\((var2\s*==[^{}]+?)\)\s*\{\s*return null;',business):
-  suppressed.update(map(int,re.findall(r'\bvar2\s*==\s*([0-9]+)',h[1])))
- partial=(J/'RolePartialNativeCodec.java').read_text();partial=partial.split('OPCODES = Set.of(',1)[1].split(');',1)[0]
- role=set(map(int,re.findall(r'\d+',partial)))
- role_src=(J/'RoleBusinessFrames.java').read_text().split('boolean supports(',1)[1].split('}',1)[0]
- role.update(map(int,re.findall(r'\d+',role_src.split('Set.of(',1)[1].split(')',1)[0])))
- audit=Path(__file__).resolve().parents[2]/'docs/local-catalog-audit'
- with (audit/'track4-policy.tsv').open(encoding='utf-8') as f:
-  policy={int(x['opcode'],16):x for x in csv.DictReader(f,delimiter='\t')}
- with (audit/'native-receivers.json').open(encoding='utf-8') as f:
-  evidence={int(x['opcode'],16):x for x in json.load(f)['packets'] if x['schedule_positions']}
- assert set(policy)==set(evidence) and len(policy)==61
- for op,v in evidence.items():
-  assert v['callback_registrations'] and not v['unresolved_registrations']
-  assert any(x['wire_identity']['native_opcode']==v['opcode'] for x in v['vtable_io'])
- omit=set(int(h,16) for h in re.search(r'TRACK4_OMIT = java.util.Set.of\((.*?)\);',source,re.S)[1].replace(' ','').replace('\n','').split(','))
- assert omit=={o for o,v in policy.items() if v['policy']=='suppress-schedule'}
- out=[];counts=collections.Counter()
- for ref,opcode,native in sched:
-  op=int(opcode);sc=scalar.get(op,[]);st=struct.get(op)
-  if sc:assert all(v[1]==native for v in sc)
-  if st is not None:assert st.get('nativeClass')==native
-  note='per-field native behavior not certified by this inventory'
-  if op in policy:
-   audited=evidence[op];assert int(ref) in audited['schedule_positions'] and audited['native_class']==native
-   kind='Track 4 '+policy[op]['policy']
-   note=policy[op]['reason']+'; reader '+audited['vtable_io'][0]['reader']+'; receiver '+audited['callback_registrations'][0]['handler']+' (see all registrations in native-receivers.json)'
-  elif op in suppressed:kind='explicitly suppressed in catalog (dedicated gameplay sender may exist)'
-  elif op in explicit:kind='explicit business or compatibility branch'
-  elif op in role:kind='conditional selected-role snapshot; otherwise follow schema fallback'
-  elif sc:kind='scalar shape; values require business review'
-  elif st is not None:kind='structured absent-state shape; values require business review'
-  elif op==7641 and native.endswith('::StageSystem::CreatePlayer') and 'new Packet(7641,' in (SRC/'java/org/jfzr/handler/GameHandler.java').read_text():kind='dedicated actor-appearance sender outside the catalog'
-  else:kind='not classified; requires manual review'
-  counts[kind]+=1
-  # Writer/reader presence in source metadata is NOT an independent disassembly/round-trip claim.
-  out.append((ref,'0x%04X'%op,native,kind,len(sc),len(st.findall('field')) if st is not None else 0,
-              'present' if any(len(v)>5 and v[5] for v in sc) or st is not None and st.get('writer') else 'unrecorded',
-              'present' if any(len(v)>6 and v[6] for v in sc) or st is not None and st.get('reader') else 'unrecorded',
-              note))
- emit(dest/'scheduled-frames.tsv',('reference','opcode','declared_class','catalog_route','scalar_field_rows','structured_top_fields','writer_metadata','reader_metadata','scope'),out)
- script=(J/'ClientUplinkTable.java').read_text()
- ups=re.findall(r'\bput\(\s*(\d+)\s*,\s*([01])\s*,\s*"([^"]+)"',script)
- assert ups and len(ups)==len({v[0] for v in ups})
- emit(dest/'registered-uplinks.tsv',('opcode','table_disposition','declared_name','scope'),[('0x%04X'%int(o),'record' if c=='0' else 'reply',n,'other dedicated dispatch may exist; not a full in-game trace') for o,c,n in ups])
- result={'scheduled_rows':len(sched),'unique_scheduled_opcodes':len({v[1] for v in sched}),'route_counts':dict(counts),'registered_uplink_rows':len(ups),'independent_native_field_certification':False,'track4_effect_policy_positions':sum(len(v['schedule_positions']) for v in evidence.values()),'track4_unique_verified_receivers':len(evidence),'track4_verified_native_opcode_initializers':len(evidence),'track4_callback_registration_sites':sum(len(v['callback_registrations']) for v in evidence.values()),'unresolved_secondary_registrations':sum(v['unresolved_registrations'] for v in evidence.values())}
- (dest/'summary.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps(result))
-if __name__=='__main__':
- a=argparse.ArgumentParser(description=__doc__);a.add_argument('--output-dir',required=True);generate(a.parse_args().output_dir)
+    for line in path.read_text().splitlines():
+        if line and not line.startswith("#"):
+            yield line.split("\t")
+
+
+def emit(path, header, items):
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+        writer.writerow(header)
+        writer.writerows(items)
+
+
+def schemas():
+    scalar = defaultdict(list)
+    for entry in rows(RESOURCES / "native_scalar_schema.tsv"):
+        scalar[int(entry[0])].append(entry)
+    structured_tree = ET.parse(RESOURCES / "native_structured_schema.xml")
+    structured = {
+        int(protocol.get("opcode")): protocol
+        for protocol in structured_tree.getroot().findall("protocol")
+    }
+    return scalar, structured
+
+
+def catalog_routes(source):
+    start = source.index("private Packet packet(")
+    end = source.index("public Packet equipment(")
+    business = source[start:end].split("else if (!NativeScalarCodec.supports")[0]
+    declaration = re.search(r"\bpacket\(\s*Session\s+\w+\s*,\s*int\s+(\w+)", business)
+    opcode = re.escape(declaration[1])
+    comparison = rf"\b{opcode}\s*==\s*([0-9]+)"
+    explicit = set(map(int, re.findall(comparison, business)))
+    suppressed = set()
+    guard = rf"if\s*\(({opcode}\s*==[^{{}}]+?)\)\s*\{{\s*return null;"
+    for match in re.finditer(guard, business):
+        suppressed.update(map(int, re.findall(comparison, match[1])))
+    return explicit, suppressed
+
+
+def selected_roles():
+    source = (PROTOCOL / "RolePartialNativeCodec.java").read_text()
+    declarations = re.search(r"OPCODES\s*=\s*Set\.of\((.*?)\);", source, re.S)[1]
+    role = set(map(int, re.findall(r"\d+", declarations)))
+    helpers = (PROTOCOL / "RoleBusinessFrames.java").read_text()
+    supports = helpers.split("boolean supports(", 1)[1].split("}", 1)[0]
+    role.update(map(int, re.findall(r"\d+", supports.split("Set.of(", 1)[1].split(")", 1)[0])))
+    return role
+
+
+def policy_evidence(source):
+    with (AUDIT / "track4-policy.tsv").open(encoding="utf-8") as stream:
+        policy = {int(entry["opcode"], 16): entry for entry in csv.DictReader(stream, delimiter="\t")}
+    with (AUDIT / "native-receivers.json").open(encoding="utf-8") as stream:
+        evidence = {
+            int(entry["opcode"], 16): entry
+            for entry in json.load(stream)["packets"]
+            if entry["schedule_positions"]
+        }
+    assert set(policy) == set(evidence) and len(policy) == 61
+    for entry in evidence.values():
+        assert entry["callback_registrations"] and not entry["unresolved_registrations"]
+        assert any(
+            route["wire_identity"]["native_opcode"] == entry["opcode"]
+            for route in entry["vtable_io"]
+        )
+    omitted_list = re.search(r"TRACK4_OMIT\s*=\s*java\.util\.Set\.of\((.*?)\);", source, re.S)[1]
+    omitted = {int(literal, 16) for literal in re.sub(r"\s+", "", omitted_list).split(",")}
+    assert omitted == {
+        opcode for opcode, entry in policy.items() if entry["policy"] == "suppress-schedule"
+    }
+    return policy, evidence
+
+
+def classify_ordinary(opcode, native, scalar, structured, explicit, suppressed, role):
+    if opcode in suppressed:
+        return "explicitly suppressed in catalog (dedicated gameplay sender may exist)"
+    if opcode in explicit:
+        return "explicit business or compatibility branch"
+    if opcode in role:
+        return "conditional selected-role snapshot; otherwise follow schema fallback"
+    if scalar:
+        return "scalar shape; values require business review"
+    if structured is not None:
+        return "structured absent-state shape; values require business review"
+    if opcode == 7641 and native.endswith("::StageSystem::CreatePlayer"):
+        sender = (SRC / "java/org/jfzr/handler/GameHandler.java").read_text()
+        if re.search(r"\bnew\s+Packet\(\s*7641\s*,", sender):
+            return "dedicated actor-appearance sender outside the catalog"
+    return "not classified; requires manual review"
+
+
+def audited_route(reference, native, policy, audited):
+    assert int(reference) in audited["schedule_positions"] and audited["native_class"] == native
+    reader = audited["vtable_io"][0]["reader"]
+    handler = audited["callback_registrations"][0]["handler"]
+    return (
+        "Track 4 " + policy["policy"],
+        policy["reason"]
+        + f"; reader {reader}; receiver {handler} (see all registrations in native-receivers.json)",
+    )
+
+
+def metadata(scalar, structured, scalar_column, field):
+    if any(len(entry) > scalar_column and entry[scalar_column] for entry in scalar):
+        return "present"
+    if structured is not None and structured.get(field):
+        return "present"
+    return "unrecorded"
+
+
+def scheduled_rows(schedule, scalar, structured, source, policy, evidence):
+    explicit, suppressed = catalog_routes(source)
+    roles = selected_roles()
+    for reference, opcode_text, native in schedule:
+        opcode = int(opcode_text)
+        scalar_schema = scalar.get(opcode, [])
+        struct_schema = structured.get(opcode)
+        if scalar_schema:
+            assert all(entry[1] == native for entry in scalar_schema)
+        structured_fields = 0
+        if struct_schema is not None:
+            assert struct_schema.get("nativeClass") == native
+            structured_fields = len(struct_schema.findall("field"))
+        if opcode in policy:
+            kind, note = audited_route(reference, native, policy[opcode], evidence[opcode])
+        else:
+            kind = classify_ordinary(
+                opcode, native, scalar_schema, struct_schema, explicit, suppressed, roles
+            )
+            note = "per-field native behavior not certified by this inventory"
+        yield (
+            reference,
+            f"0x{opcode:04X}",
+            native,
+            kind,
+            len(scalar_schema),
+            structured_fields,
+            metadata(scalar_schema, struct_schema, 5, "writer"),
+            metadata(scalar_schema, struct_schema, 6, "reader"),
+            note,
+        )
+
+
+def uplink_rows():
+    script = (PROTOCOL / "ClientUplinkTable.java").read_text()
+    registries = re.findall(r'\bput\(\s*(\d+)\s*,\s*([01])\s*,\s*"([^"]+)"', script)
+    assert registries and len(registries) == len({entry[0] for entry in registries})
+    return [
+        (
+            f"0x{int(opcode):04X}",
+            "record" if disposition == "0" else "reply",
+            name,
+            "other dedicated dispatch may exist; not a full in-game trace",
+        )
+        for opcode, disposition, name in registries
+    ]
+
+
+def summarize(schedule, scheduled, uplinks, evidence):
+    return {
+        "scheduled_rows": len(schedule),
+        "unique_scheduled_opcodes": len({entry[1] for entry in schedule}),
+        "route_counts": dict(Counter(entry[3] for entry in scheduled)),
+        "registered_uplink_rows": len(uplinks),
+        "independent_native_field_certification": False,
+        "track4_effect_policy_positions": sum(
+            len(entry["schedule_positions"]) for entry in evidence.values()
+        ),
+        "track4_unique_verified_receivers": len(evidence),
+        "track4_verified_native_opcode_initializers": len(evidence),
+        "track4_callback_registration_sites": sum(
+            len(entry["callback_registrations"]) for entry in evidence.values()
+        ),
+        "unresolved_secondary_registrations": sum(
+            entry["unresolved_registrations"] for entry in evidence.values()
+        ),
+    }
+
+
+def generate(destination):
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    schedule = list(rows(RESOURCES / "server_frame_schedule.tsv"))
+    assert len({entry[0] for entry in schedule}) == len(schedule)
+    scalar, structured = schemas()
+    source = (PROTOCOL / "ServerFrameCatalog.java").read_text()
+    policy, evidence = policy_evidence(source)
+    scheduled = list(scheduled_rows(schedule, scalar, structured, source, policy, evidence))
+    emit(destination / "scheduled-frames.tsv", FRAME_HEADER, scheduled)
+    uplinks = uplink_rows()
+    header = ("opcode", "table_disposition", "declared_name", "scope")
+    emit(destination / "registered-uplinks.tsv", header, uplinks)
+    result = summarize(schedule, scheduled, uplinks, evidence)
+    (destination / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", required=True)
+    generate(parser.parse_args().output_dir)

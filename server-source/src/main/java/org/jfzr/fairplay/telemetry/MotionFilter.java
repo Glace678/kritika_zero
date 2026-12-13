@@ -1,0 +1,160 @@
+package org.jfzr.fairplay.telemetry;
+
+import java.util.Optional;
+import org.jfzr.physics.Vec;
+
+/**
+ * Room-thread six-state EKF for authorised movement samples only. Units: metres, seconds; the
+ * independent per-axis 2x2 blocks are a permutation of P[x,y,z,vx,vy,vz]. The transition includes
+ * axis-wise quadratic drag. The acceleration is server-side input, not an estimate learned from an
+ * untrusted position. No positions are sent back to play.
+ *
+ * <p>Schur pivots must stay strictly positive; a failed prediction is never published. Turn off
+ * drag for the exact linear/Gaussian diagnostic, not to disguise model mismatch.
+ */
+public final class MotionFilter {
+  public record Dynamics(double accelerationBound, double drag, double noiseDensity) {
+    public Dynamics {
+      if (!(accelerationBound > 0
+          && accelerationBound <= 1e4
+          && drag >= 0
+          && drag <= 1
+          && noiseDensity > 0
+          && noiseDensity <= 1e4)) {
+        throw new IllegalArgumentException("Invalid kinematic or noise bounds");
+      }
+    }
+  }
+
+  /** Sender times have first been normalized to the same monotone domain as receipt. */
+  public record Frame(
+      long sequence,
+      long eventNanos,
+      long receiptNanos,
+      double roundTripMillis,
+      Vec measured,
+      Vec acceleration) {
+    public Frame {
+      if (sequence < 0
+          || eventNanos < 0
+          || receiptNanos < eventNanos
+          || measured == null
+          || acceleration == null
+          || !(roundTripMillis >= 0 && roundTripMillis <= 60_000)) {
+        throw new IllegalArgumentException("Bad observation");
+      }
+    }
+
+    /** Calibrate these terms on trusted recordings, not on the tested cohort. */
+    public double variance(long skipped) {
+      double age = (receiptNanos - eventNanos) * 1e-9;
+      double queueSeconds = Math.abs(age - roundTripMillis * 0.0005);
+      double sigma = 0.012 + roundTripMillis * 0.00006 + 0.12 * Math.min(0.2, queueSeconds);
+      sigma += 0.0009 * Math.min(32L, skipped);
+      return sigma * sigma;
+    }
+  }
+
+  public record Innovation(
+      double squaredDistance, double minimumPivot, long missing, Vec position, Vec velocity) {}
+
+  /** A symmetric block stores the cross covariance once, preventing transpose drift. */
+  private record Axis(double position, double speed, double xx, double xv, double vv) {
+    double minimumPivot() {
+      double pivot = vv - xv * (xv / xx);
+      if (!(xx > 0 && pivot > 0) || !Double.isFinite(xx + vv + position + speed)) {
+        throw new ArithmeticException("Rejected unstable EKF candidate");
+      }
+      return Math.min(xx, pivot);
+    }
+
+    Axis predict(double dt, double input, Dynamics dynamics) {
+      double dragSpeed = dynamics.drag() * Math.abs(speed);
+      double acceleration = input - dragSpeed * speed;
+      double predictedPosition = position + dt * (speed + 0.5 * dt * acceleration);
+      double predictedSpeed = speed + dt * acceleration;
+      // Derivative of v|v| is 2|v|, including the continuous extension at v = 0.
+      double jx = dt * (1 - dt * dragSpeed);
+      double jv = 1 - 2 * dt * dragSpeed;
+      double noise = dynamics.noiseDensity() * dt;
+      // Integrating white acceleration preserves its position-speed correlation.
+      double varianceX = xx + jx * (2 * xv + jx * vv) + noise * dt * dt / 3;
+      double cross = jv * (xv + jx * vv) + noise * dt / 2;
+      double varianceV = jv * jv * vv + noise;
+      Axis prediction = new Axis(predictedPosition, predictedSpeed, varianceX, cross, varianceV);
+      prediction.minimumPivot();
+      return prediction;
+    }
+
+    Axis joseph(double innovation, double sensorVariance) {
+      double s = xx + sensorVariance;
+      double kx = xx / s;
+      double kv = xv / s;
+      // Evaluate I-KH directly using R/S, avoiding subtraction near unit gain.
+      double retained = sensorVariance / s;
+      double updatedX = retained * retained * xx + kx * kx * sensorVariance;
+      double updatedCross = retained * (xv - kv * xx) + kx * kv * sensorVariance;
+      // Positive-square factorization of the velocity row of (I-KH)P(I-KH)^T.
+      double velocitySchur = vv - xv * (xv / xx);
+      double slope = xv / xx - kv;
+      double updatedV = velocitySchur + slope * slope * xx + kv * kv * sensorVariance;
+      return new Axis(
+          position + kx * innovation, speed + kv * innovation, updatedX, updatedCross, updatedV);
+    }
+  }
+
+  private final Dynamics dynamics;
+  private Axis[] axes = new Axis[3];
+  private long previousNanos;
+  private long receiptNanos = -1;
+  private long sequence;
+
+  public MotionFilter(Dynamics model, Vec origin, Vec initialVelocity, long epochNanos) {
+    if (model == null || epochNanos < 0) {
+      throw new IllegalArgumentException("Model or epoch unavailable");
+    }
+    dynamics = model;
+    previousNanos = epochNanos;
+    for (int axis = 0; axis < axes.length; axis++) {
+      axes[axis] = new Axis(origin.at(axis), initialVelocity.at(axis), 1e-12, 0.0, 1e-12);
+    }
+  }
+
+  /**
+   * One monotone stream. Late/duplicate deliveries are not independent evidence. Start a new
+   * explicitly calibrated epoch after a long discontinuity.
+   */
+  public Optional<Innovation> observe(Frame frame) {
+    if (frame.sequence() <= sequence
+        || frame.eventNanos() <= previousNanos
+        || frame.receiptNanos() < receiptNanos) {
+      return Optional.empty();
+    }
+    double dt = (frame.eventNanos() - previousNanos) * 1e-9;
+    if (dt > 2 || frame.acceleration().length() > dynamics.accelerationBound()) {
+      throw new IllegalArgumentException("Requires new motion epoch or valid skill authority");
+    }
+    long skipped = frame.sequence() - sequence - 1;
+    double variance = frame.variance(skipped);
+    double distance = 0;
+    double smallest = Double.POSITIVE_INFINITY;
+    Axis[] proposed = new Axis[3];
+    for (int index = 0; index < proposed.length; index++) {
+      Axis forecast = axes[index].predict(dt, frame.acceleration().at(index), dynamics);
+      double residual = frame.measured().at(index) - forecast.position();
+      distance += residual * residual / (forecast.xx() + variance);
+      proposed[index] = forecast.joseph(residual, variance);
+      smallest = Math.min(smallest, proposed[index].minimumPivot());
+    }
+    if (!Double.isFinite(distance)) {
+      throw new ArithmeticException("Non-finite innovation");
+    }
+    axes = proposed;
+    previousNanos = frame.eventNanos();
+    receiptNanos = frame.receiptNanos();
+    sequence = frame.sequence();
+    Vec position = new Vec(axes[0].position(), axes[1].position(), axes[2].position());
+    Vec velocity = new Vec(axes[0].speed(), axes[1].speed(), axes[2].speed());
+    return Optional.of(new Innovation(distance, smallest, skipped, position, velocity));
+  }
+}

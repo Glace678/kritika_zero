@@ -9,7 +9,6 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -47,20 +46,28 @@ public final class FeatureHandler {
   private final Runnable stopDaily;
   private static final int CLAIM_RESULT_SUCCESS = parseOr("jfzr.storage.claimResult", 0);
 
-  public FeatureHandler(GameContext var1) {
-    this.ctx = var1;
-    this.db = new FeatureDb(var1.database());
+  public FeatureHandler(GameContext inputCtx) {
+    this.ctx = inputCtx;
+    this.db = new FeatureDb(inputCtx.database());
     this.service = new FeatureService(this.db);
-    String resource=var1.config().effectiveResourceRoot();
-    if(resource!=null && !resource.isBlank()) {
-      var root=java.nio.file.Path.of(resource);
-      if(java.nio.file.Files.isRegularFile(root.resolve("Common/Database/GuildInfo.xml")))try{
-        SoloGuildProgress.configure(var1.database(),AppearanceCatalog.load(root));
-      }catch(Exception e){throw new IllegalStateException("Load avatar and guild rules",e);}
+    String resource = inputCtx.config().effectiveResourceRoot();
+    if (resource != null && !resource.isBlank()) {
+      var root = java.nio.file.Path.of(resource);
+      if (java.nio.file.Files.isRegularFile(root.resolve("Common/Database/GuildInfo.xml"))) {
+        try {
+          SoloGuildProgress.configure(inputCtx.database(), AppearanceCatalog.load(root));
+        } catch (Exception failure) {
+          throw new IllegalStateException("Load avatar and guild rules", failure);
+        }
+      }
     }
-    this.stopAdmin = AdminDbConsole.start(var1.database());
-    try { this.stopDaily = DailyTimer.start(var1, this); }
-    catch (RuntimeException ex) { this.stopAdmin.run(); throw ex; }
+    this.stopAdmin = AdminDbConsole.start(inputCtx.database());
+    try {
+      this.stopDaily = DailyTimer.start(inputCtx, this);
+    } catch (RuntimeException ex) {
+      this.stopAdmin.run();
+      throw ex;
+    }
   }
 
   public void close() {
@@ -68,9 +75,12 @@ public final class FeatureHandler {
     stopAdmin.run();
   }
 
-  public long resolveAccountId(Session var1) {
-    String name = var1.account();
-    if (name == null || name.isBlank()) return -1;
+  public long resolveAccountId(Session clientSession) {
+    String name = clientSession.account();
+    if (name == null || name.isBlank()) {
+      return -1;
+    }
+
     try {
       AccountDao.Account account = ctx.accounts().findOrCreate(name, "");
       return account == null ? -1 : account.id();
@@ -88,598 +98,819 @@ public final class FeatureHandler {
     return this.db;
   }
 
-  public boolean onUplink(Session var1, Packet var2) {
-    int var3 = var2.opcode();
-    switch (var3) {
+  private void acceptWardrobeVisibility(Session clientSession, Packet packet) {
+    try {
+      if (!WearSync.selected(ctx, clientSession)) {
+        return;
+      }
+
+      Phase3Gear.visibility(
+          ctx.database(),
+          clientSession.characterId(),
+          org.jfzr.protocol.PlayerEquipInfoBuilder.visibility(packet));
+      WearSync.publish(ctx, clientSession);
+    } catch (IllegalArgumentException rejected) {
+      log.info("[avatar] visibility rejected: {}", rejected.getMessage());
+    }
+  }
+
+  public boolean onUplink(Session clientSession, Packet packet) {
+    int opcode = packet.opcode();
+    switch (opcode) {
       case 5827:
-        this.onMembershipPurchase(var1, var2);
+        this.onMembershipPurchase(clientSession, packet);
         return true;
       case 16273:
-        try{
-          if(!WearSync.selected(ctx,var1))return true;
-          Phase3Gear.visibility(ctx.database(),var1.characterId(),org.jfzr.protocol.PlayerEquipInfoBuilder.visibility(var2));
-          WearSync.publish(ctx,var1);
-        }catch(IllegalArgumentException rejected){log.info("[avatar] visibility rejected: {}",rejected.getMessage());}
+        acceptWardrobeVisibility(clientSession, packet);
         return true;
       case 17583:
       case 38279:
       case 60597:
         log.info(
-          "[shop] \u2605\u6536\u5230 SMART_SHOP \u4e0a\u884c op=0x{}\uff08{}B\uff09\u542f\u7528={}",
-          new Object[]{Integer.toHexString(var3).toUpperCase(), var2.bodyLength(), FeatureConfig.SHOP_SMART}
-        );
-        return FeatureConfig.SHOP_SMART && this.onSmartShopRequest(var1, var2, var3);
+            "[shop] \u2605\u6536\u5230 SMART_SHOP \u4e0a\u884c"
+                + " op=0x{}\uff08{}B\uff09\u542f\u7528={}",
+            new Object[] {
+              Integer.toHexString(opcode).toUpperCase(),
+              packet.bodyLength(),
+              FeatureConfig.SHOP_SMART
+            });
+        return FeatureConfig.SHOP_SMART && this.onSmartShopRequest(clientSession, packet, opcode);
       case 23526:
-        this.onRequestNewList(var1, var2);
+        this.onRequestNewList(clientSession, packet);
         return true;
       case 25353:
-        this.onExpandInventory(var1, var2);
+        this.onExpandInventory(clientSession, packet);
         return true;
       case 32119:
-        this.onRequestCashInfo(var1);
+        this.onRequestCashInfo(clientSession);
         return true;
       case 39909:
-        this.onProductList(var1, var2);
+        this.onProductList(clientSession, packet);
         return true;
       case 47580:
-        this.onClaim(var1, var2);
+        this.onClaim(clientSession, packet);
         return true;
       case 49569:
-        log.info("[storage] 0xC1A1 \u8bf7\u6c42 {}B body={}", var2.bodyLength(), Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 48)));
-        if (this.storageProbe(var1, var2)) {
+        log.info(
+            "[storage] 0xC1A1 \u8bf7\u6c42 {}B body={}",
+            packet.bodyLength(),
+            Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 48)));
+        if (this.storageProbe(clientSession, packet)) {
           return true;
         }
 
         if (FeatureConfig.STORAGE_LIST_REPLY) {
-          this.onRequestStorageList(var1, var2);
+          this.onRequestStorageList(clientSession, packet);
         } else {
-          this.logUnhandled(var1, var2, "\u4fdd\u5b58\u7bb1\u5217\u8868\uff08\u5f00\u5173\u5173\u95ed\uff09");
+          this.logUnhandled(
+              clientSession,
+              packet,
+              "\u4fdd\u5b58\u7bb1\u5217\u8868\uff08\u5f00\u5173\u5173\u95ed\uff09");
         }
 
         return true;
       case 49933:
-        this.onPurchase(var1, var2);
+        this.onPurchase(clientSession, packet);
         return true;
       default:
         return false;
     }
   }
 
-  private void onRequestCashInfo(Session var1) {
-    long var2 = this.resolveAccountId(var1);
-    int var4 = this.db.cashPoint(var2);
-    int var5 = this.db.boundCashPoint(var2);
-    byte[] var6 = FeaturePackets.cashInfo(var4, var5);
-    this.ctx.sendPacket(var1, new Packet(61256, var6));
+  private void onRequestCashInfo(Session clientSession) {
+    long accountId = this.resolveAccountId(clientSession);
+    int cashPoint = this.db.cashPoint(accountId);
+    int boundCashPoint = this.db.boundCashPoint(accountId);
+    byte[] cashInfo = FeaturePackets.cashInfo(cashPoint, boundCashPoint);
+    this.ctx.sendPacket(clientSession, new Packet(61256, cashInfo));
     log.info(
-      "[shop] \u26050x7D77 \u2192 0xEF48 \u70b9\u5238\u5e94\u7b54\uff1a\u8d26\u53f7={} \u70b9\u5238={} \u7ed1\u5b9a\u70b9\u5238={}\uff08{}B\uff09",
-      new Object[]{var2, var4, var5, var6.length}
-    );
+        "[shop] \u26050x7D77 \u2192 0xEF48 \u70b9\u5238\u5e94\u7b54\uff1a\u8d26\u53f7={}"
+            + " \u70b9\u5238={} \u7ed1\u5b9a\u70b9\u5238={}\uff08{}B\uff09",
+        new Object[] {accountId, cashPoint, boundCashPoint, cashInfo.length});
   }
 
-  public boolean onSmartShopRequest(Session var1, Packet var2, int var3) {
-    List var4 = this.buildElements(this.db.productsFeatured(FeatureConfig.SHOP_LIST_LIMIT, 0));
-    byte[] var5 = CashProductCodec.newProductList(0, var4, this.db.countFeatured());
-    int var6 = FeatureConfig.SMART_REPLY_OP;
-    if (var3 == 60597) {
-      var6 = FeatureConfig.SMART_REPLY_OP;
+  public boolean onSmartShopRequest(
+      Session clientSession, Packet packet, int onSmartShopRequestIndex) {
+    List entries = this.buildElements(this.db.productsFeatured(FeatureConfig.SHOP_LIST_LIMIT, 0));
+    byte[] newProductList = CashProductCodec.newProductList(0, entries, this.db.countFeatured());
+    int number = FeatureConfig.SMART_REPLY_OP;
+    if (onSmartShopRequestIndex == 60597) {
+      number = FeatureConfig.SMART_REPLY_OP;
     }
 
-    this.ctx.sendPacket(var1, new Packet(var6, var5));
+    this.ctx.sendPacket(clientSession, new Packet(number, newProductList));
     log.info(
-      "[shop] \u2605SMART_SHOP \u8bf7\u6c42 op=0x{} \u2192 \u56de\u590d op=0x{}\uff1a\u63a8\u8350 {} \u4ef6\uff08{}B\uff09",
-      new Object[]{Integer.toHexString(var3).toUpperCase(), Integer.toHexString(var6).toUpperCase(), var4.size(), var5.length}
-    );
+        "[shop] \u2605SMART_SHOP \u8bf7\u6c42 op=0x{} \u2192 \u56de\u590d op=0x{}\uff1a\u63a8\u8350"
+            + " {} \u4ef6\uff08{}B\uff09",
+        new Object[] {
+          Integer.toHexString(onSmartShopRequestIndex).toUpperCase(),
+          Integer.toHexString(number).toUpperCase(),
+          entries.size(),
+          newProductList.length
+        });
     return true;
   }
 
-  private void onRequestNewList(Session var1, Packet var2) {
-    List var3 = this.buildElements(this.db.productsNew(FeatureConfig.SHOP_LIST_LIMIT, 0));
+  private void onRequestNewList(Session clientSession, Packet packet) {
+    List entries = this.buildElements(this.db.productsNew(FeatureConfig.SHOP_LIST_LIMIT, 0));
 
-    for (CashProductCodec.Element var5 : (java.lang.Iterable<CashProductCodec.Element>)(java.lang.Iterable<?>)(var3)) {
-      var5.productTag = 4;
+    for (CashProductCodec.Element element :
+        (java.lang.Iterable<CashProductCodec.Element>) (java.lang.Iterable<?>) (entries)) {
+      element.productTag = 4;
     }
 
-    byte[] var11;
+    byte[] payload;
     if (FeatureConfig.SHOP_PRODUCT_LIST) {
-      var11 = CashProductCodec.newProductList(0, var3, var3.size());
+      payload = CashProductCodec.newProductList(0, entries, entries.size());
       log.info(
-        "[shop] \u26050x5BE6 \u2192 0xABE1 \u65b0\u54c1\u5217\u8868\uff08\u5e93\u914d\u7f6e product_tag=4\uff09\uff1a{} \u4ef6\uff08{}B\uff09",
-        var3.size(),
-        var11.length
-      );
+          "[shop] \u26050x5BE6 \u2192 0xABE1 \u65b0\u54c1\u5217\u8868\uff08\u5e93\u914d\u7f6e"
+              + " product_tag=4\uff09\uff1a{} \u4ef6\uff08{}B\uff09",
+          entries.size(),
+          payload.length);
     } else {
-      var11 = CashProductCodec.newProductList(0, Collections.emptyList(), 0);
+      payload = CashProductCodec.newProductList(0, Collections.emptyList(), 0);
       log.info(
-        "[shop] \u26050x5BE6 \u2192 0xABE1 \u7a7a\u65b0\u54c1\u5217\u8868\uff08{}B\uff09\uff08-Djfzr.shop.productList=true \u53ef\u5207\u771f\u5b9e\u5217\u8868\uff09",
-        var11.length
-      );
+          "[shop] \u26050x5BE6 \u2192 0xABE1"
+              + " \u7a7a\u65b0\u54c1\u5217\u8868\uff08{}B\uff09\uff08-Djfzr.shop.productList=true"
+              + " \u53ef\u5207\u771f\u5b9e\u5217\u8868\uff09",
+          payload.length);
     }
 
-    this.ctx.sendPacket(var1, new Packet(44001, var11));
+    this.ctx.sendPacket(clientSession, new Packet(44001, payload));
     if (FeatureConfig.SHOP_PUSH_ALL_TABS && FeatureConfig.SHOP_PRODUCT_LIST) {
-      int var12 = 0;
+      int number = 0;
 
-      for (int var7 : this.db.allCategoryIds()) {
-        String var8 = this.db.categoryName(var7);
-        if (var8 != null) {
-          List var9 = this.buildElements(this.db.productsByCategoryId(var7, 9, true, 0));
-          byte[] var10 = CashProductCodec.productList(0, var9, var8, this.db.countByCategoryId(var7));
-          this.ctx.sendPacket(var1, new Packet(64256, var10));
-          var12++;
+      for (int currentNumber : this.db.allCategoryIds()) {
+        String categoryName = this.db.categoryName(currentNumber);
+        if (categoryName != null) {
+          List currentEntries =
+              this.buildElements(this.db.productsByCategoryId(currentNumber, 9, true, 0));
+          byte[] productList =
+              CashProductCodec.productList(
+                  0, currentEntries, categoryName, this.db.countByCategoryId(currentNumber));
+          this.ctx.sendPacket(clientSession, new Packet(64256, productList));
+          number++;
         }
       }
 
       log.info(
-        "[shop] \u2605\u6253\u5f00\u5546\u57ce\uff1a\u5df2\u540c\u65f6\u4e0b\u53d1 {} \u4e2a\u6807\u7b7e\u9875\u5217\u8868\uff08\u5404 9 \u4ef6\u4e0a\u9650\uff09",
-        var12
-      );
+          "[shop] \u2605\u6253\u5f00\u5546\u57ce\uff1a\u5df2\u540c\u65f6\u4e0b\u53d1 {}"
+              + " \u4e2a\u6807\u7b7e\u9875\u5217\u8868\uff08\u5404 9 \u4ef6\u4e0a\u9650\uff09",
+          number);
     }
   }
 
-  private List<CashProductCodec.Element> buildElements(List<FeatureDb.Product> var1) {
-    ArrayList var2 = new ArrayList();
+  private List<CashProductCodec.Element> buildElements(List<FeatureDb.Product> productList) {
+    ArrayList entries = new ArrayList();
 
-    for (FeatureDb.Product var4 : var1) {
-      CashProductCodec.Element var5 = new CashProductCodec.Element();
-      var5.oidProduct = var4.oidProduct();
-      var5.productId = var4.productId();
-      var5.productName = var4.productName() != null && !var4.productName().isEmpty() ? var4.productName() : var4.itemId();
-      var5.count = Math.max(1, var4.itemCount());
-      var5.usableClass = var4.usableClass();
-      var5.price = var4.price();
-      var5.discountPrice = var4.discountPrice();
-      var5.category = var4.categoryId();
-      var5.expireProduct = var4.expireProduct();
-      var5.kpointLimit = var4.kpointLimit();
-      var5.accountMaxQuantity = var4.accountMaxQuantity();
-      var5.purchaseInterval = var4.purchaseInterval();
-      var5.refundable = var4.isRefundable() != 0;
-      var5.presentable = var4.isPresentable() != 0;
-      var5.cashUsable = var4.isCashUsable() != 0;
-      var5.kpointUsable = var4.isKPointUsable() != 0;
-      var5.mileageUsable = var4.isMileageUsable() != 0;
-      var5.goldUsable = var4.isGoldUsable() != 0;
-      var5.relationSortDesc = var4.isRelationSortDesc() != 0;
-      var5.productType = var4.productType();
-      var5.productTag = var4.productTag();
-      var5.limitProductCount = var4.limitProductCount();
-      var5.soldCount = var4.soldCount();
-      var5.orderCategory = var4.orderCategory();
-      var5.limitWeek = var4.limitWeek() == null ? "" : var4.limitWeek();
-      var5.limitTime = var4.limitTime() == null ? "" : var4.limitTime();
-      var5.buyableVip = var4.isBuyableVip() != 0;
-      var5.salePeriodMicros = CashProductCodec.salePeriodFromDb(var4.salePeriodStart(), var4.salePeriodEnd());
-      var2.add(var5);
+    for (FeatureDb.Product currentProduct : productList) {
+      CashProductCodec.Element element = new CashProductCodec.Element();
+      element.oidProduct = currentProduct.oidProduct();
+      element.productId = currentProduct.productId();
+      element.productName =
+          currentProduct.productName() != null && !currentProduct.productName().isEmpty()
+              ? currentProduct.productName()
+              : currentProduct.itemId();
+      element.count = Math.max(1, currentProduct.itemCount());
+      element.usableClass = currentProduct.usableClass();
+      element.price = currentProduct.price();
+      element.discountPrice = currentProduct.discountPrice();
+      element.category = currentProduct.categoryId();
+      element.expireProduct = currentProduct.expireProduct();
+      element.kpointLimit = currentProduct.kpointLimit();
+      element.accountMaxQuantity = currentProduct.accountMaxQuantity();
+      element.purchaseInterval = currentProduct.purchaseInterval();
+      element.refundable = currentProduct.isRefundable() != 0;
+      element.presentable = currentProduct.isPresentable() != 0;
+      element.cashUsable = currentProduct.isCashUsable() != 0;
+      element.kpointUsable = currentProduct.isKPointUsable() != 0;
+      element.mileageUsable = currentProduct.isMileageUsable() != 0;
+      element.goldUsable = currentProduct.isGoldUsable() != 0;
+      element.relationSortDesc = currentProduct.isRelationSortDesc() != 0;
+      element.productType = currentProduct.productType();
+      element.productTag = currentProduct.productTag();
+      element.limitProductCount = currentProduct.limitProductCount();
+      element.soldCount = currentProduct.soldCount();
+      element.orderCategory = currentProduct.orderCategory();
+      element.limitWeek = currentProduct.limitWeek() == null ? "" : currentProduct.limitWeek();
+      element.limitTime = currentProduct.limitTime() == null ? "" : currentProduct.limitTime();
+      element.buyableVip = currentProduct.isBuyableVip() != 0;
+      element.salePeriodMicros =
+          CashProductCodec.salePeriodFromDb(
+              currentProduct.salePeriodStart(), currentProduct.salePeriodEnd());
+      entries.add(element);
     }
 
-    return var2;
+    return entries;
   }
 
   static int catalogOffset(int page, int limit) {
-    if (limit < 1) return -1;
+    if (limit < 1) {
+      return -1;
+    }
+
     long offset = (Math.max(1L, page) - 1) * limit;
-    return offset > Integer.MAX_VALUE ? -1 : (int)offset;
+    return offset > Integer.MAX_VALUE ? -1 : (int) offset;
   }
 
-  private void onProductList(Session var1, Packet var2) {
-    int var4 = 0;
-    int var5 = 0;
-    int var6 = 1;
-    if (var2.bodyLength() >= 28) {
-      byte[] var7 = var2.body();
-      var6 = var7[8] & 255 | (var7[9] & 255) << 8 | (var7[10] & 255) << 16 | (var7[11] & 255) << 24;
-      var5 = var7[12] & 255 | (var7[13] & 255) << 8 | (var7[14] & 255) << 16 | (var7[15] & 255) << 24;
-      var4 = var7[16] & 255 | (var7[17] & 255) << 8 | (var7[18] & 255) << 16 | (var7[19] & 255) << 24;
+  private List<FeatureDb.Product> catalogPageProducts(
+      int number, int number2, int offset, String text) {
+    if (offset < 0) {
+      return Collections.emptyList();
+    }
+    if (number == 601) {
+      return this.db.productsFeatured(number2, offset);
+    }
+    if (number > 0 && text != null) {
+      return this.db.productsByCategoryId(number, number2, true, offset);
+    }
+    if (number == 0) {
+      return this.db.productsByCategoryId(number, number2, false, offset);
+    }
+    return Collections.emptyList();
+  }
+
+  private byte[] populatedCatalogPage(
+      int number, int number2, int number3, int localNumber, int offset) {
+    byte[] payload;
+    String text = number > 0 ? this.db.categoryName(number) : null;
+    List<FeatureDb.Product> pageProducts = catalogPageProducts(number, number2, offset, text);
+    List entries = this.buildElements(pageProducts);
+    String currentText = "ALL_ITEM";
+    if (number > 0) {
+      String categoryName = this.db.categoryName(number);
+      if (categoryName != null) {
+        currentText = categoryName;
+      }
     }
 
-    int var14 = var5 > 0 && var5 <= 200 ? var5 : FeatureConfig.SHOP_LIST_LIMIT;
-    int offset = catalogOffset(var6, var14);
-    int var8 = var4 == 601 ? FeatureConfig.SMART_REPLY_OP : (FeatureConfig.SHOP_LIST_AS_NEW ? '\uabe1' : '\ufb00');
-    byte[] var3;
+    if (number > 0) {
+      String currentCategoryName = this.db.categoryName(number);
+      if (currentCategoryName != null) {
+        currentText = currentCategoryName;
+      }
+    }
+
+    int number4 = number == 601 ? this.db.countFeatured() : this.db.countByCategoryId(number);
+    boolean enabled = number3 != 64256;
+    payload =
+        enabled
+            ? CashProductCodec.newProductList(0, entries, number4)
+            : CashProductCodec.productList(0, entries, currentText, number4);
+    log.info(
+        "[shop] 0x9BE5 -> 0x{} category={} name={} replyCategory={} page={} limit={} count={}"
+            + " total={} ({}B)",
+        new Object[] {
+          Integer.toHexString(number3),
+          number,
+          text,
+          currentText,
+          localNumber,
+          number2,
+          entries.size(),
+          number4,
+          payload.length
+        });
+    return payload;
+  }
+
+  private void onProductList(Session clientSession, Packet packet) {
+    int number = 0;
+    int currentNumber = 0;
+    int localNumber = 1;
+    if (packet.bodyLength() >= 28) {
+      byte[] currentBody = packet.body();
+      localNumber =
+          currentBody[8] & 255
+              | (currentBody[9] & 255) << 8
+              | (currentBody[10] & 255) << 16
+              | (currentBody[11] & 255) << 24;
+      currentNumber =
+          currentBody[12] & 255
+              | (currentBody[13] & 255) << 8
+              | (currentBody[14] & 255) << 16
+              | (currentBody[15] & 255) << 24;
+      number =
+          currentBody[16] & 255
+              | (currentBody[17] & 255) << 8
+              | (currentBody[18] & 255) << 16
+              | (currentBody[19] & 255) << 24;
+    }
+
+    int number2 =
+        currentNumber > 0 && currentNumber <= 200 ? currentNumber : FeatureConfig.SHOP_LIST_LIMIT;
+    int offset = catalogOffset(localNumber, number2);
+    int number3;
+    if (number == 601) {
+      number3 = FeatureConfig.SMART_REPLY_OP;
+    } else {
+      if (FeatureConfig.SHOP_LIST_AS_NEW) {
+        number3 = '\uabe1';
+      } else {
+        number3 = '\ufb00';
+      }
+    }
+
+    byte[] payload;
     if (FeatureConfig.SHOP_PRODUCT_LIST) {
-      String var9 = var4 > 0 ? this.db.categoryName(var4) : null;
-      List var10 = this.buildElements(
-        offset < 0 ? Collections.emptyList() : var4 == 601
-          ? this.db.productsFeatured(var14, offset)
-          : (
-            var4 > 0 && var9 != null
-              ? this.db.productsByCategoryId(var4, var14, true, offset)
-              : (var4 == 0 ? this.db.productsByCategoryId(var4, var14, false, offset) : Collections.emptyList())
-          )
-      );
-      String var11 = "ALL_ITEM";
-      if (var4 > 0) {
-        String var12 = this.db.categoryName(var4);
-        if (var12 != null) {
-          var11 = var12;
-        }
-      }
-
-      if (var4 > 0) {
-        String var16 = this.db.categoryName(var4);
-        if (var16 != null) {
-          var11 = var16;
-        }
-      }
-
-      int var17 = var4 == 601 ? this.db.countFeatured() : this.db.countByCategoryId(var4);
-      boolean var13 = var8 != 64256;
-      var3 = var13 ? CashProductCodec.newProductList(0, var10, var17) : CashProductCodec.productList(0, var10, var11, var17);
-      log.info(
-        "[shop] 0x9BE5 -> 0x{} category={} name={} replyCategory={} page={} limit={} count={} total={} ({}B)",
-        new Object[]{Integer.toHexString(var8), var4, var9, var11, var6, var14, var10.size(), var17, var3.length}
-      );
+      payload = populatedCatalogPage(number, number2, number3, localNumber, offset);
     } else {
-      String var15 = var4 > 0 ? this.db.categoryName(var4) : null;
-      if (var15 == null) {
-        var15 = "ALL_ITEM";
+      String localText = number > 0 ? this.db.categoryName(number) : null;
+      if (localText == null) {
+        localText = "ALL_ITEM";
       }
 
-      var3 = var8 == 64256
-        ? CashProductCodec.productList(0, Collections.emptyList(), var15, 0)
-        : CashProductCodec.newProductList(0, Collections.emptyList(), 0);
-      log.info("[shop] 0x9BE5 -> 0x{} empty category={} ({}B)", new Object[]{Integer.toHexString(var8), var4, var3.length});
+      payload =
+          number3 == 64256
+              ? CashProductCodec.productList(0, Collections.emptyList(), localText, 0)
+              : CashProductCodec.newProductList(0, Collections.emptyList(), 0);
+      log.info(
+          "[shop] 0x9BE5 -> 0x{} empty category={} ({}B)",
+          new Object[] {Integer.toHexString(number3), number, payload.length});
     }
 
-    this.ctx.sendPacket(var1, new Packet(var8, var3));
+    this.ctx.sendPacket(clientSession, new Packet(number3, payload));
   }
 
-  private void logUnhandled(Session var1, Packet var2, String var3) {
+  private void logUnhandled(Session clientSession, Packet packet, String logUnhandledKey) {
     log.info(
-      "[feature] \u6536\u5230 {} {}B\uff08\u5b57\u7b26={}\uff09\u2014\u2014 {}\uff1bbody={}",
-      new Object[]{var3, var2.bodyLength(), var1.characterId(), "\u8bb0\u5f55\u5f85\u53d6\u8bc1", Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 96))}
-    );
+        "[feature] \u6536\u5230 {} {}B\uff08\u5b57\u7b26={}\uff09\u2014\u2014 {}\uff1bbody={}",
+        new Object[] {
+          logUnhandledKey,
+          packet.bodyLength(),
+          clientSession.characterId(),
+          "\u8bb0\u5f55\u5f85\u53d6\u8bc1",
+          Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 96))
+        });
   }
 
-  private void onPurchase(Session var1, Packet var2) {
-    long var3 = this.resolveAccountId(var1);
-    long var5 = (long)var1.characterId();
-    byte[] var7 = var2.body();
+  private void onSoloPurchase(
+      Session clientSession, long accountId, long characterId, byte[] currentBody) {
+    try {
+      var rd = new org.jfzr.protocol.PacketReader(currentBody);
+      long oid = rd.u32();
+      String target = org.jfzr.protocol.QuestCodec.readString(rd);
+      int type = (int) rd.u32();
+      long coupon = rd.u64();
+      long desired = rd.u32();
+      var product = this.db.productByOid(oid);
+      var role = this.ctx.characters().findById(characterId);
+      if ((rd.remaining() != 0 && rd.remaining() != 3)
+          || product == null
+          || role == null
+          || !target.isEmpty() && !target.equals(role.name())
+          || coupon != 0
+          || type != product.productType()
+          || desired != product.price()) {
+        this.sendPurchaseResult(clientSession, 1, type, false);
+        return;
+      }
+      var result = this.service.purchase(accountId, characterId, product.productId());
+      this.sendPurchaseResult(clientSession, result.ok() ? 0 : 1, type, false);
+      if (result.ok()) {
+        this.onRequestCashInfo(clientSession);
+      }
+      return;
+    } catch (IndexOutOfBoundsException | IllegalArgumentException ex) {
+      this.sendPurchaseResult(clientSession, 1, 0, false);
+      return;
+    }
+  }
+
+  private void onPurchase(Session clientSession, Packet packet) {
+    long accountId = this.resolveAccountId(clientSession);
+    long characterId = (long) clientSession.characterId();
+    byte[] currentBody = packet.body();
     log.info(
-      "[shop] 0xC30D \u8d2d\u4e70\u8bf7\u6c42 {}B hex={} strings={}",
-      new Object[]{var2.bodyLength(), Hex.toHex(var7, 0, Math.min(var2.bodyLength(), 128)), printable(var7)}
-    );
+        "[shop] 0xC30D \u8d2d\u4e70\u8bf7\u6c42 {}B hex={} strings={}",
+        new Object[] {
+          packet.bodyLength(),
+          Hex.toHex(currentBody, 0, Math.min(packet.bodyLength(), 128)),
+          printable(currentBody)
+        });
     if (this.db.soloEnabled()) {
-      try {
-        var rd=new org.jfzr.protocol.PacketReader(var7);long oid=rd.u32();String target=org.jfzr.protocol.QuestCodec.readString(rd);int type=(int)rd.u32();long coupon=rd.u64();long desired=rd.u32();
-        var product=this.db.productByOid(oid);var role=this.ctx.characters().findById(var5);
-        if((rd.remaining()!=0 && rd.remaining()!=3)||product==null||role==null||!target.isEmpty()&&!target.equals(role.name())||coupon!=0||type!=product.productType()||desired!=product.price()){
-          this.sendPurchaseResult(var1,1,type,false);return;
-        }
-        var result=this.service.purchase(var3,var5,product.productId());
-        this.sendPurchaseResult(var1,result.ok()?0:1,type,false);if(result.ok())this.onRequestCashInfo(var1);return;
-      } catch(IndexOutOfBoundsException|IllegalArgumentException ex){this.sendPurchaseResult(var1,1,0,false);return;}
+      this.onSoloPurchase(clientSession, accountId, characterId, currentBody);
+      return;
     }
-    FeatureDb.Product var8 = null;
-    if (var7.length >= 4) {
-      long var9 = (long)var7[0] & 255L | ((long)var7[1] & 255L) << 8 | ((long)var7[2] & 255L) << 16 | ((long)var7[3] & 255L) << 24;
-      var8 = this.db.productByOid(var9);
-      log.info("[shop] 0xC30D OidProduct={} \u21d2 \u5546\u54c1={}", var9, var8 == null ? "(\u672a\u547d\u4e2d)" : var8.productId());
-    }
-
-    String var12 = var8 != null ? var8.productId() : findProductId(var7, this.db.productIds());
-    if (var12 == null) {
-      var12 = this.matchMembership(var7);
-    }
-
-    if (var12 == null) {
-      log.warn("[shop] 0xC30D \u672a\u5339\u914d\u5230\u5546\u54c1/\u4f1a\u5458\u6807\u8bc6\uff08{}B\uff09", var2.bodyLength());
-      this.sendPurchaseResult(var1, 1, 0, false);
-    } else {
-      FeatureService.Result var10 = this.service.purchase(var3, var5, var12);
+    FeatureDb.Product currentProduct = null;
+    if (currentBody.length >= 4) {
+      long identifier =
+          (long) currentBody[0] & 255L
+              | ((long) currentBody[1] & 255L) << 8
+              | ((long) currentBody[2] & 255L) << 16
+              | ((long) currentBody[3] & 255L) << 24;
+      currentProduct = this.db.productByOid(identifier);
       log.info(
-        "[shop] 0xC30D \u8d2d\u4e70 product={} \u21d2 {} {}\uff08\u4f59\u989d {}\uff09", new Object[]{var12, var10.ok(), var10.message(), var10.cashAfter()}
-      );
-      this.sendPurchaseResult(var1, var10.ok() ? 0 : 1, 0, false);
-      if (var10.ok()) {
-        this.onRequestCashInfo(var1);
-        FeatureDb.Product var11 = this.db.product(var12);
-        if (var11 != null && "MEMBERSHIP".equalsIgnoreCase(var11.category())) {
-          this.pushMembership(var1);
+          "[shop] 0xC30D OidProduct={} \u21d2 \u5546\u54c1={}",
+          identifier,
+          currentProduct == null ? "(\u672a\u547d\u4e2d)" : currentProduct.productId());
+    }
+
+    String text =
+        currentProduct != null
+            ? currentProduct.productId()
+            : findProductId(currentBody, this.db.productIds());
+    if (text == null) {
+      text = this.matchMembership(currentBody);
+    }
+
+    if (text == null) {
+      log.warn(
+          "[shop] 0xC30D"
+              + " \u672a\u5339\u914d\u5230\u5546\u54c1/\u4f1a\u5458\u6807\u8bc6\uff08{}B\uff09",
+          packet.bodyLength());
+      this.sendPurchaseResult(clientSession, 1, 0, false);
+    } else {
+      FeatureService.Result currentResult = this.service.purchase(accountId, characterId, text);
+      log.info(
+          "[shop] 0xC30D \u8d2d\u4e70 product={} \u21d2 {} {}\uff08\u4f59\u989d {}\uff09",
+          new Object[] {
+            text, currentResult.ok(), currentResult.message(), currentResult.cashAfter()
+          });
+      this.sendPurchaseResult(clientSession, currentResult.ok() ? 0 : 1, 0, false);
+      if (currentResult.ok()) {
+        this.onRequestCashInfo(clientSession);
+        FeatureDb.Product localProduct = this.db.product(text);
+        if (localProduct != null && "MEMBERSHIP".equalsIgnoreCase(localProduct.category())) {
+          this.pushMembership(clientSession);
         }
       }
     }
   }
 
-  private void onExpandInventory(Session var1, Packet var2) {
-    if (var1.characterId() > 0 && var2.bodyLength() == 3) {
-      InventoryCapacityDao.Purchase var3;
+  private void onExpandInventory(Session clientSession, Packet packet) {
+    if (clientSession.characterId() > 0 && packet.bodyLength() == 3) {
+      InventoryCapacityDao.Purchase currentPurchase;
       try {
-        var3 = new InventoryCapacityDao(this.ctx.database()).purchase((long)var1.characterId(), this.resolveAccountId(var1), UUID.randomUUID().toString());
-      } catch (RuntimeException var7) {
-        log.warn("[inventory-expand] purchase failed char={}: {}", var1.characterId(), var7.getMessage());
-        this.sendPurchaseResult(var1, 9, 0, false);
+        currentPurchase =
+            new InventoryCapacityDao(this.ctx.database())
+                .purchase(
+                    (long) clientSession.characterId(),
+                    this.resolveAccountId(clientSession),
+                    UUID.randomUUID().toString());
+      } catch (RuntimeException runtimeException) {
+        log.warn(
+            "[inventory-expand] purchase failed char={}: {}",
+            clientSession.characterId(),
+            runtimeException.getMessage());
+        this.sendPurchaseResult(clientSession, 9, 0, false);
         return;
       }
 
-      String var5 = var3.code();
+      String currentCode = currentPurchase.code();
 
-      byte var4 = switch (var5) {
-        case "OK" -> 0;
-        case "MAXIMUM" -> 5;
-        case "NO_CASH" -> 7;
-        default -> 9;
-      };
-      if (var3.ok()) {
-        InventoryCapacitySync.publish(this.ctx, var1);
-        this.onRequestCashInfo(var1);
+      byte flag =
+          switch (currentCode) {
+            case "OK" -> 0;
+            case "MAXIMUM" -> 5;
+            case "NO_CASH" -> 7;
+            default -> 9;
+          };
+      if (currentPurchase.ok()) {
+        InventoryCapacitySync.publish(this.ctx, clientSession);
+        this.onRequestCashInfo(clientSession);
       }
 
-      this.sendPurchaseResult(var1, var4, var3.productType(), false);
-      log.info("[inventory-expand] char={} code={} slots={} cash={}", new Object[]{var1.characterId(), var3.code(), var3.state().slots(), var3.cash()});
-    } else {
-      this.sendPurchaseResult(var1, 9, 0, false);
-    }
-  }
-
-  private void sendPurchaseResult(Session var1, int var2, int var3, boolean var4) {
-    try {
-      byte[] var5 = FeaturePackets.purchaseResult(var2, var3, var4, 0L);
-      this.ctx.sendPacket(var1, new Packet(1425, var5));
+      this.sendPurchaseResult(clientSession, flag, currentPurchase.productType(), false);
       log.info(
-        "[shop] \u26050x0591 \u8d2d\u4e70\u7ed3\u679c\u5df2\u56de\uff1aResult={} ProductType={} IsPresent={}\uff08{}B\uff09",
-        new Object[]{var2, var3, var4, var5.length}
-      );
-    } catch (RuntimeException var6) {
-      log.warn("[shop] 0x0591 \u56de\u5305\u5931\u8d25: {}", var6.getMessage());
+          "[inventory-expand] char={} code={} slots={} cash={}",
+          new Object[] {
+            clientSession.characterId(),
+            currentPurchase.code(),
+            currentPurchase.state().slots(),
+            currentPurchase.cash()
+          });
+    } else {
+      this.sendPurchaseResult(clientSession, 9, 0, false);
     }
   }
 
-  private String matchMembership(byte[] var1) {
-    String var2 = new String(var1, StandardCharsets.ISO_8859_1);
-    String var3 = new String(var1, StandardCharsets.UTF_16LE);
-    boolean var4 = false;
+  private void sendPurchaseResult(
+      Session clientSession,
+      int sendPurchaseResultIndex,
+      int inputSendPurchaseResultIndex,
+      boolean enabled) {
+    try {
+      byte[] purchaseResult =
+          FeaturePackets.purchaseResult(
+              sendPurchaseResultIndex, inputSendPurchaseResultIndex, enabled, 0L);
+      this.ctx.sendPacket(clientSession, new Packet(1425, purchaseResult));
+      log.info(
+          "[shop] \u26050x0591 \u8d2d\u4e70\u7ed3\u679c\u5df2\u56de\uff1aResult={} ProductType={}"
+              + " IsPresent={}\uff08{}B\uff09",
+          new Object[] {
+            sendPurchaseResultIndex, inputSendPurchaseResultIndex, enabled, purchaseResult.length
+          });
+    } catch (RuntimeException runtimeException) {
+      log.warn("[shop] 0x0591 \u56de\u5305\u5931\u8d25: {}", runtimeException.getMessage());
+    }
+  }
 
-    for (String var8 : new String[]{"MemberShip", "Membership", "MEMBERSHIP", "Cash_Contract_Membership"}) {
-      if (var2.contains(var8) || var3.contains(var8)) {
-        var4 = true;
+  private String matchMembership(byte[] payload) {
+    String text = new String(payload, StandardCharsets.ISO_8859_1);
+    String currentText = new String(payload, StandardCharsets.UTF_16LE);
+    boolean enabled = false;
+
+    for (String localText :
+        new String[] {"MemberShip", "Membership", "MEMBERSHIP", "Cash_Contract_Membership"}) {
+      if (text.contains(localText) || currentText.contains(localText)) {
+        enabled = true;
         break;
       }
     }
 
-    if (!var4) {
+    if (!enabled) {
       return null;
     } else {
-      String var9 = "JFZR_Membership_30D";
-      if (var2.contains("180") || var3.contains("180")) {
-        var9 = "JFZR_Membership_180D";
+      String text2 = "JFZR_Membership_30D";
+      if (text.contains("180") || currentText.contains("180")) {
+        text2 = "JFZR_Membership_180D";
       }
 
-      if (var2.contains("365") || var3.contains("365")) {
-        var9 = "JFZR_Membership_365D";
+      if (text.contains("365") || currentText.contains("365")) {
+        text2 = "JFZR_Membership_365D";
       }
 
-      return var9;
+      return text2;
     }
   }
 
-  static String printable(byte[] var0) {
-    StringBuilder var1 = new StringBuilder();
-    StringBuilder var2 = new StringBuilder();
+  static String printable(byte[] payload) {
+    StringBuilder textBuilder = new StringBuilder();
+    StringBuilder currentTextBuilder = new StringBuilder();
 
-    for (byte var6 : var0) {
-      int var7 = var6 & 255;
-      if (var7 >= 32 && var7 < 127) {
-        var2.append((char)var7);
+    for (byte flag : payload) {
+      int number = flag & 255;
+      if (number >= 32 && number < 127) {
+        currentTextBuilder.append((char) number);
       } else {
-        if (var2.length() >= 4) {
-          var1.append((CharSequence)var2).append('|');
+        if (currentTextBuilder.length() >= 4) {
+          textBuilder.append((CharSequence) currentTextBuilder).append('|');
         }
 
-        var2.setLength(0);
+        currentTextBuilder.setLength(0);
       }
     }
 
-    if (var2.length() >= 4) {
-      var1.append((CharSequence)var2);
+    if (currentTextBuilder.length() >= 4) {
+      textBuilder.append((CharSequence) currentTextBuilder);
     }
 
-    String var10 = new String(var0, StandardCharsets.UTF_16LE);
-    StringBuilder var11 = new StringBuilder();
+    String index = new String(payload, StandardCharsets.UTF_16LE);
+    StringBuilder localTextBuilder = new StringBuilder();
 
-    for (int var12 = 0; var12 < var10.length(); var12++) {
-      char var14 = var10.charAt(var12);
-      if (var14 >= ' ' && var14 < 127) {
-        var11.append(var14);
+    for (int currentIndex = 0; currentIndex < index.length(); currentIndex++) {
+      char character = index.charAt(currentIndex);
+      if (character >= ' ' && character < 127) {
+        localTextBuilder.append(character);
       } else {
-        var11.append(' ');
+        localTextBuilder.append(' ');
       }
     }
 
-    String[] var13 = var11.toString().split(" +");
+    String[] split = localTextBuilder.toString().split(" +");
 
-    for (String var9 : var13) {
-      if (var9.length() >= 5) {
-        var1.append("U16:").append(var9).append('|');
+    for (String text : split) {
+      if (text.length() >= 5) {
+        textBuilder.append("U16:").append(text).append('|');
       }
     }
 
-    return var1.toString();
+    return textBuilder.toString();
   }
 
-  private void onMembershipPurchase(Session var1, Packet var2) {
-    byte[] var3 = var2.body();
-    int var4 = var3.length > 0 ? (var3[0] & 255) - 87 : 0;
-    String[] var5 = new String[]{"JFZR_Membership_30D", "JFZR_Membership_180D", "JFZR_Membership_365D"};
-    if (var4 < 0 || var4 > 2) {
-      var4 = 0;
+  private void onMembershipPurchase(Session clientSession, Packet packet) {
+    byte[] currentBody = packet.body();
+    int number = currentBody.length > 0 ? (currentBody[0] & 255) - 87 : 0;
+    String[] parts =
+        new String[] {"JFZR_Membership_30D", "JFZR_Membership_180D", "JFZR_Membership_365D"};
+    if (number < 0 || number > 2) {
+      number = 0;
     }
 
-    String var6 = var5[var4];
+    String text = parts[number];
     log.info(
-      "[shop] 0x16C3 \u4f1a\u5458\u8d2d\u4e70\u8bf7\u6c42 tier={} pid={} body={}", new Object[]{var4, var6, Hex.toHex(var3, 0, Math.min(var3.length, 32))}
-    );
-    long var7 = this.resolveAccountId(var1);
-    FeatureService.Result var9 = this.service.purchase(var7, (long)var1.characterId(), var6);
+        "[shop] 0x16C3 \u4f1a\u5458\u8d2d\u4e70\u8bf7\u6c42 tier={} pid={} body={}",
+        new Object[] {number, text, Hex.toHex(currentBody, 0, Math.min(currentBody.length, 32))});
+    long accountId = this.resolveAccountId(clientSession);
+    FeatureService.Result currentResult =
+        this.service.purchase(accountId, (long) clientSession.characterId(), text);
     log.info(
-      "[shop] 0x16C3 \u4f1a\u5458\u8d2d\u4e70 {} \u21d2 {} {}\uff08\u4f59\u989d {}\uff09", new Object[]{var6, var9.ok(), var9.message(), var9.cashAfter()}
-    );
-    if (var9.ok()) {
-      this.onRequestCashInfo(var1);
-      if (var1.playerSerial() != 0) {
-        this.pushMembership(var1);
+        "[shop] 0x16C3 \u4f1a\u5458\u8d2d\u4e70 {} \u21d2 {} {}\uff08\u4f59\u989d {}\uff09",
+        new Object[] {
+          text, currentResult.ok(), currentResult.message(), currentResult.cashAfter()
+        });
+    if (currentResult.ok()) {
+      this.onRequestCashInfo(clientSession);
+      if (clientSession.playerSerial() != 0) {
+        this.pushMembership(clientSession);
       } else {
-        this.pushMembershipAccount(var1);
+        this.pushMembershipAccount(clientSession);
       }
     }
   }
 
-  private void onClaim(Session var1, Packet var2) {
-    long var3 = (long)var1.characterId();
-    byte[] var5 = var2.body();
-    long var6 = -1L;
-    int var8 = -1;
-    if (var5 != null && var5.length >= 12) {
-      var6 = (long)i32(var5, 0) & 4294967295L | ((long)i32(var5, 4) & 4294967295L) << 32;
-      var8 = i32(var5, 8);
+  private void onClaim(Session clientSession, Packet packet) {
+    long characterId = (long) clientSession.characterId();
+    byte[] currentBody = packet.body();
+    long identifier = -1L;
+    int number = -1;
+    if (currentBody != null && currentBody.length >= 12) {
+      identifier =
+          (long) i32(currentBody, 0) & 4294967295L
+              | ((long) i32(currentBody, 4) & 4294967295L) << 32;
+      number = i32(currentBody, 8);
     }
 
     log.info(
-      "[storage] 0xB9DC \u9886\u53d6\u8bf7\u6c42 orderNumber={} category={}({}) len={}", new Object[]{var6, var8, storageTabName(var8), var2.bodyLength()}
-    );
-    if (var6 < 0L) {
+        "[storage] 0xB9DC \u9886\u53d6\u8bf7\u6c42 orderNumber={} category={}({}) len={}",
+        new Object[] {identifier, number, storageTabName(number), packet.bodyLength()});
+    if (identifier < 0L) {
       log.warn(
-        "[storage] 0xB9DC \u672a\u89e3\u6790\u51fa orderNumber\uff08{}B\uff09\uff1a{}",
-        var2.bodyLength(),
-        Hex.toHex(var5, 0, Math.min(var5 == null ? 0 : var5.length, 96))
-      );
-      this.ctx.sendPacket(var1, new Packet(35415, FeaturePackets.moveToInventoryResult(2, 0L)));
+          "[storage] 0xB9DC \u672a\u89e3\u6790\u51fa orderNumber\uff08{}B\uff09\uff1a{}",
+          packet.bodyLength(),
+          Hex.toHex(currentBody, 0, Math.min(currentBody == null ? 0 : currentBody.length, 96)));
+      this.ctx.sendPacket(
+          clientSession, new Packet(35415, FeaturePackets.moveToInventoryResult(2, 0L)));
     } else {
-      FeatureService.ClaimResult var9 = this.service.claimWithChanges(this.resolveAccountId(var1), var3, var6, var8);
-      FeatureService.Result var10 = var9.result();
-      log.info("[storage] 0xB9DC \u9886\u53d6 storage={} \u21d2 {} {}", new Object[]{var6, var10.ok(), var10.message()});
+      FeatureService.ClaimResult claimResult =
+          this.service.claimWithChanges(
+              this.resolveAccountId(clientSession), characterId, identifier, number);
+      FeatureService.Result currentResult = claimResult.result();
+      log.info(
+          "[storage] 0xB9DC \u9886\u53d6 storage={} \u21d2 {} {}",
+          new Object[] {identifier, currentResult.ok(), currentResult.message()});
 
-      for (FeatureDb.InventoryChange var12 : var9.changes()) {
-        this.ctx.sendPacket(var1, new Packet(60812, BackpackSender.buildAcquired(var12)));
+      for (FeatureDb.InventoryChange inventoryChange : claimResult.changes()) {
+        this.ctx.sendPacket(
+            clientSession, new Packet(60812, BackpackSender.buildAcquired(inventoryChange)));
         log.info(
-          "[storage] acquired order={} row={} tab={} slot={} stack={} added={}",
-          new Object[]{var6, var12.item().id(), var12.item().tab(), var12.item().slot(), var12.item().count(), var12.added()}
-        );
+            "[storage] acquired order={} row={} tab={} slot={} stack={} added={}",
+            new Object[] {
+              identifier,
+              inventoryChange.item().id(),
+              inventoryChange.item().tab(),
+              inventoryChange.item().slot(),
+              inventoryChange.item().count(),
+              inventoryChange.added()
+            });
       }
 
-      int var15 = var10.ok() ? CLAIM_RESULT_SUCCESS : claimFailureCode(var10.message());
-      long var16 = 0L;
-      byte[] var14 = FeaturePackets.moveToInventoryResult(var15, var16);
-      this.ctx.sendPacket(var1, new Packet(35415, var14));
+      int currentNumber =
+          currentResult.ok() ? CLAIM_RESULT_SUCCESS : claimFailureCode(currentResult.message());
+      long currentIdentifier = 0L;
+      byte[] moveToInventoryResult =
+          FeaturePackets.moveToInventoryResult(currentNumber, currentIdentifier);
+      this.ctx.sendPacket(clientSession, new Packet(35415, moveToInventoryResult));
       log.info(
-        "[storage] \u26050x8A57 \u9886\u53d6\u7ed3\u679c\u4e0b\u53d1\uff08{}B\uff09\uff1aresultType={} storage={}", new Object[]{var14.length, var15, var6}
-      );
+          "[storage] \u26050x8A57"
+              + " \u9886\u53d6\u7ed3\u679c\u4e0b\u53d1\uff08{}B\uff09\uff1aresultType={}"
+              + " storage={}",
+          new Object[] {moveToInventoryResult.length, currentNumber, identifier});
     }
   }
 
-  private static int claimFailureCode(String var0) {
-    String var1 = var0 == null ? "" : var0;
-    if (var1.contains("\u80cc\u5305")) {
+  private static int claimFailureCode(String claimFailureCodeKey) {
+    String text = claimFailureCodeKey == null ? "" : claimFailureCodeKey;
+    if (text.contains("\u80cc\u5305")) {
       return 1;
-    } else if (var1.contains("\u65e0\u6b64") || var1.contains("NO_ITEM")) {
+    } else if (text.contains("\u65e0\u6b64") || text.contains("NO_ITEM")) {
       return 2;
     } else {
-      return var1.contains("\u5df2\u9886\u53d6") ? 4 : 2;
+      return text.contains("\u5df2\u9886\u53d6") ? 4 : 2;
     }
   }
 
-  private static int parseOr(String var0, int var1) {
+  private static int parseOr(String orKey, int inputOffset) {
     try {
-      return Integer.parseInt(System.getProperty(var0, String.valueOf(var1)).trim());
-    } catch (RuntimeException var3) {
-      return var1;
+      return Integer.parseInt(System.getProperty(orKey, String.valueOf(inputOffset)).trim());
+    } catch (RuntimeException runtimeException) {
+      return inputOffset;
     }
   }
 
-  private void onRequestStorageList(Session var1, Packet var2) {
+  private FeaturePackets.PurchaseEntry storagePurchaseEntry(
+      FeatureDb.StorageRow storageRow, long between) {
+    FeaturePackets.PurchaseEntry purchaseEntry = new FeaturePackets.PurchaseEntry();
+    purchaseEntry.orderNumber = storageRow.id();
+    purchaseEntry.count = Math.max(1, storageRow.stackCount());
+    purchaseEntry.isPresent = false;
+    purchaseEntry.purchaseMicros = between;
+
     try {
-      int var3 = 1;
-      int var4 = 50;
-      int var5 = 1;
-      byte[] var6 = var2.body();
-      if (var6 != null && var6.length >= 12) {
-        var5 = Math.max(1, i32(var6, 0));
-        var4 = i32(var6, 4);
-        var3 = i32(var6, 8);
+      purchaseEntry.purchaseMicros =
+          ChronoUnit.MICROS.between(
+              FeatureConfig.MEMBERSHIP_EPOCH,
+              LocalDateTime.parse(
+                  storageRow.at(), DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+    } catch (Exception failure) {
+    }
+
+    FeatureDb.Product currentProduct = this.db.product(storageRow.itemId());
+    if (currentProduct == null) {
+      currentProduct = this.db.productByItemRow(storageRow.itemRowId());
+    }
+
+    String productId =
+        currentProduct != null
+                && currentProduct.productId() != null
+                && !currentProduct.productId().isEmpty()
+            ? currentProduct.productId()
+            : storageRow.itemId();
+    String productName =
+        currentProduct != null
+                && currentProduct.productName() != null
+                && !currentProduct.productName().isEmpty()
+            ? currentProduct.productName()
+            : productId;
+    purchaseEntry.productId = productId;
+    purchaseEntry.productName = productName;
+    purchaseEntry.pkgProductId = productId;
+    purchaseEntry.pkgProductName = productName;
+    purchaseEntry.pkgCount = purchaseEntry.count;
+    if (currentProduct != null) {
+      purchaseEntry.oidProduct = currentProduct.oidProduct();
+      purchaseEntry.pkgOidProduct = currentProduct.oidProduct();
+      purchaseEntry.price = currentProduct.price();
+      purchaseEntry.usedCash = currentProduct.price();
+      purchaseEntry.expireProduct = currentProduct.expireProduct();
+      purchaseEntry.pkgExpireProduct = currentProduct.expireProduct();
+    }
+    return purchaseEntry;
+  }
+
+  private void onRequestStorageList(Session clientSession, Packet packet) {
+    try {
+      int number = 1;
+      int currentNumber = 50;
+      int localNumber = 1;
+      byte[] currentBody = packet.body();
+      if (currentBody != null && currentBody.length >= 12) {
+        localNumber = Math.max(1, i32(currentBody, 0));
+        currentNumber = i32(currentBody, 4);
+        number = i32(currentBody, 8);
       }
 
-      if (var4 <= 0 || var4 > 200) {
-        var4 = 50;
+      if (currentNumber <= 0 || currentNumber > 200) {
+        currentNumber = 50;
       }
 
-      long var7 = (long)var1.characterId();
-      LocalDateTime var9 = LocalDateTime.now();
-      long var10 = ChronoUnit.MICROS.between(FeatureConfig.MEMBERSHIP_EPOCH, var9);
-      String var12 = storageTabName(var3);
+      long characterId = (long) clientSession.characterId();
+      LocalDateTime localDateTime = LocalDateTime.now();
+      long between = ChronoUnit.MICROS.between(FeatureConfig.MEMBERSHIP_EPOCH, localDateTime);
+      String currentStorageTabName = storageTabName(number);
       if (!"1".equals(System.getProperty("jfzr.storage.entries", "1"))) {
-        byte[] var28 = FeaturePackets.storageList(var5, var9);
-        this.ctx.sendPacket(var1, new Packet(14931, var28));
+        byte[] storageList = FeaturePackets.storageList(localNumber, localDateTime);
+        this.ctx.sendPacket(clientSession, new Packet(14931, storageList));
         log.info(
-          "[storage] \u26050x3A53 \u7a7a\u5217\u8868\uff08{}B\uff09\uff1acat={}({}) page={}\uff08entries \u672a\u542f\u7528\uff0c-Djfzr.storage.entries=1 \u5f00\u542f\uff09",
-          new Object[]{var28.length, var3, var12, var5}
-        );
+            "[storage] \u26050x3A53 \u7a7a\u5217\u8868\uff08{}B\uff09\uff1acat={}({})"
+                + " page={}\uff08entries \u672a\u542f\u7528\uff0c-Djfzr.storage.entries=1"
+                + " \u5f00\u542f\uff09",
+            new Object[] {storageList.length, number, currentStorageTabName, localNumber});
         return;
       }
 
-      List var13 = this.db.storage(var7, true);
-      ArrayList var14 = new ArrayList();
-      long var15 = ((long)var5 - 1L) * (long)var4;
-      long var17 = var15 + (long)var4;
-      int var19 = 0;
+      List entries = this.db.storage(characterId, true);
+      ArrayList currentEntries = new ArrayList();
+      long identifier = ((long) localNumber - 1L) * (long) currentNumber;
+      long currentIdentifier = identifier + (long) currentNumber;
+      int number2 = 0;
 
-      for (FeatureDb.StorageRow var21 : (java.lang.Iterable<FeatureDb.StorageRow>)(java.lang.Iterable<?>)(var13)) {
-        if (tabMatches(var21.tab(), var12)) {
-          if ((long)var19 >= var15 && (long)var19 < var17) {
-            var19++;
-            FeaturePackets.PurchaseEntry var22 = new FeaturePackets.PurchaseEntry();
-            var22.orderNumber = var21.id();
-            var22.count = Math.max(1, var21.stackCount());
-            var22.isPresent = false;
-            var22.purchaseMicros = var10;
-
-            try {
-              var22.purchaseMicros = ChronoUnit.MICROS
-                .between(FeatureConfig.MEMBERSHIP_EPOCH, LocalDateTime.parse(var21.at(), DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
-            } catch (Exception var26) {
-            }
-
-            FeatureDb.Product var23 = this.db.product(var21.itemId());
-            if (var23 == null) {
-              var23 = this.db.productByItemRow(var21.itemRowId());
-            }
-
-            String var24 = var23 != null && var23.productId() != null && !var23.productId().isEmpty() ? var23.productId() : var21.itemId();
-            String var25 = var23 != null && var23.productName() != null && !var23.productName().isEmpty() ? var23.productName() : var24;
-            var22.productId = var24;
-            var22.productName = var25;
-            var22.pkgProductId = var24;
-            var22.pkgProductName = var25;
-            var22.pkgCount = var22.count;
-            if (var23 != null) {
-              var22.oidProduct = var23.oidProduct();
-              var22.pkgOidProduct = var23.oidProduct();
-              var22.price = var23.price();
-              var22.usedCash = var23.price();
-              var22.expireProduct = var23.expireProduct();
-              var22.pkgExpireProduct = var23.expireProduct();
-            }
-
-            var14.add(var22);
+      for (FeatureDb.StorageRow storageRow :
+          (java.lang.Iterable<FeatureDb.StorageRow>) (java.lang.Iterable<?>) (entries)) {
+        if (tabMatches(storageRow.tab(), currentStorageTabName)) {
+          if ((long) number2 >= identifier && (long) number2 < currentIdentifier) {
+            number2++;
+            FeaturePackets.PurchaseEntry purchaseEntry = storagePurchaseEntry(storageRow, between);
+            currentEntries.add(purchaseEntry);
           } else {
-            var19++;
+            number2++;
           }
         }
       }
 
-      byte[] var29 = FeaturePackets.storageListFull(0, false, var19, var14.isEmpty() ? 0 : 1, var3, var14, var10);
-      this.ctx.sendPacket(var1, new Packet(14931, var29));
+      byte[] storageListFull =
+          FeaturePackets.storageListFull(
+              0, false, number2, currentEntries.isEmpty() ? 0 : 1, number, currentEntries, between);
+      this.ctx.sendPacket(clientSession, new Packet(14931, storageListFull));
       log.info(
-        "[storage] \u26050x3A53 \u4e0b\u53d1\uff08{}B\uff09\uff1acat={}({}) page={} \u5206\u9875[{}) \u672c\u9875 {} \u9879",
-        new Object[]{var29.length, var3, var12, var5, var17, var14.size()}
-      );
-    } catch (RuntimeException var27) {
-      log.warn("[storage] 0x3A53 \u4e0b\u53d1\u5931\u8d25: {}", var27.getMessage());
+          "[storage] \u26050x3A53 \u4e0b\u53d1\uff08{}B\uff09\uff1acat={}({}) page={}"
+              + " \u5206\u9875[{}) \u672c\u9875 {} \u9879",
+          new Object[] {
+            storageListFull.length,
+            number,
+            currentStorageTabName,
+            localNumber,
+            currentIdentifier,
+            currentEntries.size()
+          });
+    } catch (RuntimeException runtimeException) {
+      log.warn("[storage] 0x3A53 \u4e0b\u53d1\u5931\u8d25: {}", runtimeException.getMessage());
     }
   }
 
-  private static String storageTabName(int var0) {
-    switch (var0) {
+  private static String storageTabName(int storageTabNameIndex) {
+    switch (storageTabNameIndex) {
       case 2:
         return "PLAYER";
       case 3:
@@ -689,47 +920,57 @@ public final class FeatureHandler {
     }
   }
 
-  private static boolean tabMatches(String var0, String var1) {
-    String var2 = var0 != null && !var0.isEmpty() && !"PURCHASE".equalsIgnoreCase(var0) ? var0 : "ACCOUNT";
-    return var2.equalsIgnoreCase(var1);
+  private static boolean tabMatches(String tabMatchesKey, String inputTabMatchesKey) {
+    String text =
+        tabMatchesKey != null
+                && !tabMatchesKey.isEmpty()
+                && !"PURCHASE".equalsIgnoreCase(tabMatchesKey)
+            ? tabMatchesKey
+            : "ACCOUNT";
+    return text.equalsIgnoreCase(inputTabMatchesKey);
   }
 
-  private static int i32(byte[] var0, int var1) {
-    return var0[var1] & 0xFF | (var0[var1 + 1] & 0xFF) << 8 | (var0[var1 + 2] & 0xFF) << 16 | (var0[var1 + 3] & 0xFF) << 24;
+  private static int i32(byte[] payload, int i32Index) {
+    return payload[i32Index] & 0xFF
+        | (payload[i32Index + 1] & 0xFF) << 8
+        | (payload[i32Index + 2] & 0xFF) << 16
+        | (payload[i32Index + 3] & 0xFF) << 24;
   }
 
-  private boolean storageProbe(Session var1, Packet var2) {
-    String var3 = FeatureConfig.STORAGE_PROBE;
-    if (var3 != null && !var3.isBlank() && !"off".equalsIgnoreCase(var3)) {
+  private boolean storageProbe(Session clientSession, Packet packet) {
+    String text = FeatureConfig.STORAGE_PROBE;
+    if (text != null && !text.isBlank() && !"off".equalsIgnoreCase(text)) {
       try {
-        byte[] var4;
-        if ("short".equalsIgnoreCase(var3)) {
-          var4 = new byte[]{1};
-        } else if (var3.startsWith("zeros:")) {
-          int var5 = Integer.parseInt(var3.substring(6).trim());
-          var4 = new byte[Math.max(0, Math.min(var5, 4096))];
+        byte[] payload;
+        if ("short".equalsIgnoreCase(text)) {
+          payload = new byte[] {1};
+        } else if (text.startsWith("zeros:")) {
+          int number = Integer.parseInt(text.substring(6).trim());
+          payload = new byte[Math.max(0, Math.min(number, 4096))];
         } else {
-          if (!var3.startsWith("hex:")) {
-            log.warn("[storage] \u672a\u77e5\u63a2\u9488\u6a21\u5f0f {}", var3);
+          if (!text.startsWith("hex:")) {
+            log.warn("[storage] \u672a\u77e5\u63a2\u9488\u6a21\u5f0f {}", text);
             return false;
           }
 
-          String var8 = var3.substring(4).replace(" ", "");
-          var4 = new byte[var8.length() / 2];
+          String currentText = text.substring(4).replace(" ", "");
+          payload = new byte[currentText.length() / 2];
 
-          for (byte var6 = 0; var6 + 1 < var8.length(); var6 += 2) {
-            var4[var6 / 2] = (byte)Integer.parseInt(var8.substring(var6, var6 + 2), 16);
+          for (byte flag = 0; flag + 1 < currentText.length(); flag += 2) {
+            payload[flag / 2] = (byte) Integer.parseInt(currentText.substring(flag, flag + 2), 16);
           }
         }
 
-        this.ctx.sendPacket(var1, new Packet(14931, var4));
+        this.ctx.sendPacket(clientSession, new Packet(14931, payload));
         log.info(
-          "[storage] \u2605\u63a2\u9488\u5df2\u56de 0x3A53 mode={} len={} body={}",
-          new Object[]{var3, var4.length, Hex.toHex(var4, 0, Math.min(var4.length, 64))}
-        );
+            "[storage] \u2605\u63a2\u9488\u5df2\u56de 0x3A53 mode={} len={} body={}",
+            new Object[] {
+              text, payload.length, Hex.toHex(payload, 0, Math.min(payload.length, 64))
+            });
         return true;
-      } catch (RuntimeException var7) {
-        log.warn("[storage] \u63a2\u9488\u56de\u5305\u5931\u8d25: {}", var7.getMessage());
+      } catch (RuntimeException runtimeException) {
+        log.warn(
+            "[storage] \u63a2\u9488\u56de\u5305\u5931\u8d25: {}", runtimeException.getMessage());
         return false;
       }
     } else {
@@ -737,331 +978,434 @@ public final class FeatureHandler {
     }
   }
 
-  static String findProductId(byte[] var0, List<String> var1) {
-    if (var0 != null && var0.length != 0) {
-      String var2 = new String(var0, StandardCharsets.ISO_8859_1);
-      String var3 = new String(var0, StandardCharsets.UTF_16LE);
-      String var4 = null;
+  static String findProductId(byte[] payload, List<String> entries) {
+    if (payload != null && payload.length != 0) {
+      String text = new String(payload, StandardCharsets.ISO_8859_1);
+      String currentText = new String(payload, StandardCharsets.UTF_16LE);
+      String localText = null;
 
-      for (String var6 : var1) {
-        if (var6 != null && var6.length() >= 4 && (var2.contains(var6) || var3.contains(var6)) && (var4 == null || var6.length() > var4.length())) {
-          var4 = var6;
+      for (String text2 : entries) {
+        if (text2 != null
+            && text2.length() >= 4
+            && (text.contains(text2) || currentText.contains(text2))
+            && (localText == null || text2.length() > localText.length())) {
+          localText = text2;
         }
       }
 
-      return var4;
+      return localText;
     } else {
       return null;
     }
   }
 
-  public void pushInventory(Session var1) {
-    if (FeatureConfig.INVENTORY_DYNAMIC) {
-      if (var1 != null && var1.characterId() > 0) {
-        String var2 = null;
+  private String inventoryCharacterName(Session clientSession) {
+    String text = null;
 
-        try {
-          for (CharacterDao.Character var4 : this.ctx.characters().listByLogin(var1.account())) {
-            if (var4.id() == (long)var1.characterId()) {
-              var2 = var4.name();
-              break;
-            }
-          }
-        } catch (RuntimeException var10) {
-          log.warn("[inventory] \u89e3\u6790\u89d2\u8272\u540d\u5931\u8d25: {}", var10.getMessage());
+    try {
+      for (CharacterDao.Character character :
+          this.ctx.characters().listByLogin(clientSession.account())) {
+        if (character.id() == (long) clientSession.characterId()) {
+          text = character.name();
+          break;
         }
+      }
+    } catch (RuntimeException runtimeException) {
+      log.warn(
+          "[inventory] \u89e3\u6790\u89d2\u8272\u540d\u5931\u8d25: {}",
+          runtimeException.getMessage());
+    }
+    return text;
+  }
 
-        if (var2 == null) {
-          log.info("[inventory] \u52a8\u6001\u80cc\u5305\u8df3\u8fc7\uff1a\u672a\u89e3\u6790\u5230\u89d2\u8272\uff08id={}\uff09", var1.characterId());
-        } else {
-          TreeMap<Integer, List<InventoryDao.Item>> var11 = new TreeMap<>();
-          int var12 = 0;
+  private void sendDynamicInventory(Session clientSession, String text) {
+    TreeMap<Integer, List<InventoryDao.Item>> itemByKey = new TreeMap<>();
+    int number = 0;
 
-          for (FeatureDb.InvRow var6 : this.db.inventory((long)var1.characterId())) {
-            if (!var6.equipped() && var6.slot() >= 0) {
-              int var7 = var6.tab();
-              long var8 = var6.id();
-              var11.computeIfAbsent(var7, var0 -> new ArrayList<>())
-                .add(
-                  new InventoryDao.Item(
-                    var6.id(),
-                    (long)var1.characterId(),
-                    SlotKey.of(var6.slot()),
-                    var6.slot(),
-                    var8,
+    for (FeatureDb.InvRow invRow : this.db.inventory((long) clientSession.characterId())) {
+      if (!invRow.equipped() && invRow.slot() >= 0) {
+        int currentTab = invRow.tab();
+        long identifier = invRow.id();
+        itemByKey
+            .computeIfAbsent(currentTab, inputNumber -> new ArrayList<>())
+            .add(
+                new InventoryDao.Item(
+                    invRow.id(),
+                    (long) clientSession.characterId(),
+                    SlotKey.of(invRow.slot()),
+                    invRow.slot(),
+                    identifier,
                     0L,
-                    var6.itemId(),
-                    var6.itemRowId(),
+                    invRow.itemId(),
+                    invRow.itemRowId(),
                     "LOW",
                     100.0,
-                    var6.count(),
-                    var6.equipped()
-                  )
-                );
-              var12++;
-            }
-          }
+                    invRow.count(),
+                    invRow.equipped()));
+        number++;
+      }
+    }
 
-          int var13 = 0;
+    int currentNumber = 0;
 
-          for (int var14 = 0; var14 < 13; var14++) {
-            List var15 = var11.getOrDefault(var14, List.of());
-            int var16 = new InventoryCapacityDao(this.db.database()).capacity((long)var1.characterId(), var14);
-            byte[] var9 = InventoryBuilder.build(var1.account(), var2, var14, var15, var16);
-            if (var9 == null) {
-              log.warn("[inventory] \u9875 {} \u6784\u9020\u5931\u8d25", var14);
-            } else {
-              this.ctx.sendPacket(var1, new Packet(63012, var9));
-              var13++;
-              if (!var15.isEmpty()) {
-                log.info("[inventory]   \u2605\u9875 {} \u4e0b\u53d1 {} \u4ef6 ({}B)", new Object[]{var14, var15.size(), var9.length});
-              }
-            }
+    for (int index = 0; index < 13; index++) {
+      List entries = itemByKey.getOrDefault(index, List.of());
+      int localNumber =
+          new InventoryCapacityDao(this.db.database())
+              .capacity((long) clientSession.characterId(), index);
+      byte[] build =
+          InventoryBuilder.build(clientSession.account(), text, index, entries, localNumber);
+      if (build == null) {
+        log.warn("[inventory] \u9875 {} \u6784\u9020\u5931\u8d25", index);
+      } else {
+        this.ctx.sendPacket(clientSession, new Packet(63012, build));
+        currentNumber++;
+        if (!entries.isEmpty()) {
+          log.info(
+              "[inventory]   \u2605\u9875 {} \u4e0b\u53d1 {} \u4ef6 ({}B)",
+              new Object[] {index, entries.size(), build.length});
+        }
+      }
+    }
+
+    log.info(
+        "[inventory] \u2605\u52a8\u6001\u80cc\u5305\u5df2\u4e0b\u53d1\uff1a\u89d2\u8272={}"
+            + " \u7269\u54c1={} \u4ef6\uff0c\u5171 {} \u9875",
+        new Object[] {text, number, currentNumber});
+  }
+
+  public void pushInventory(Session clientSession) {
+    if (!FeatureConfig.INVENTORY_DYNAMIC
+        || clientSession == null
+        || clientSession.characterId() <= 0) {
+      return;
+    }
+    String text = inventoryCharacterName(clientSession);
+    if (text == null) {
+      log.info(
+          "[inventory]"
+              + " \u52a8\u6001\u80cc\u5305\u8df3\u8fc7\uff1a\u672a\u89e3\u6790\u5230\u89d2\u8272\uff08id={}\uff09",
+          clientSession.characterId());
+    } else {
+      sendDynamicInventory(clientSession, text);
+    }
+  }
+
+  public void scheduleMembership(Session clientSession) {
+    if (FeatureConfig.VIP_MEMBERSHIP_FRAME && clientSession != null) {
+      try {
+        clientSession
+            .channel()
+            .eventLoop()
+            .schedule(
+                () -> {
+                  if (clientSession.channel().isActive()) {
+                    this.pushMembership(clientSession);
+                  }
+                },
+                FeatureConfig.VIP_MEMBERSHIP_DELAY_MS,
+                TimeUnit.MILLISECONDS);
+        log.info(
+            "[vip] \u5df2\u5b89\u6392 {}ms \u540e\u4e0b\u53d1 0x4637 \u4f1a\u5458\u5e27",
+            FeatureConfig.VIP_MEMBERSHIP_DELAY_MS);
+      } catch (RuntimeException runtimeException) {
+        log.warn("[vip] \u5b89\u6392 0x4637 \u5931\u8d25: {}", runtimeException.getMessage());
+      }
+    }
+  }
+
+  public void onUseItem(Session clientSession, Packet packet) {
+    ConsumableUseService.use(this.ctx, clientSession, packet);
+  }
+
+  private void sendMoveResult(Session clientSession, int sendMoveResultIndex) {
+    try {
+      ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(8);
+
+      for (int index = 0; index < 4; index++) {
+        payloadStream.write(sendMoveResultIndex >>> 8 * index & 0xFF);
+      }
+
+      byte[] toByteArray = payloadStream.toByteArray();
+      this.ctx.sendPacket(clientSession, new Packet(1645, toByteArray));
+      log.info("[move] 0x066D Result={} ({}B)", sendMoveResultIndex, toByteArray.length);
+    } catch (RuntimeException runtimeException) {
+      log.warn("[move] \u7ed3\u679c\u5e27\u5931\u8d25: {}", runtimeException.getMessage());
+    }
+  }
+
+  private void sendSwapResult(Session clientSession, int sendSwapResultIndex) {
+    try {
+      ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(8);
+
+      for (int index = 0; index < 4; index++) {
+        payloadStream.write(sendSwapResultIndex >>> 8 * index & 0xFF);
+      }
+
+      byte[] toByteArray = payloadStream.toByteArray();
+      this.ctx.sendPacket(clientSession, new Packet(63630, toByteArray));
+      log.info("[move] 0xF88E Result={} ({}B)", sendSwapResultIndex, toByteArray.length);
+    } catch (RuntimeException runtimeException) {
+      log.warn(
+          "[move] \u4ea4\u6362\u7ed3\u679c\u5e27\u5931\u8d25: {}", runtimeException.getMessage());
+    }
+  }
+
+  private void sendRearrange(
+      Session clientSession,
+      int sendRearrangeIndex,
+      int inputSendRearrangeIndex,
+      int localSendRearrangeIndex,
+      int sendRearrangeIndex2) {
+    try {
+      ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(32);
+      payloadStream.write(sendRearrangeIndex & 0xFF);
+      payloadStream.write(sendRearrangeIndex >>> 8 & 0xFF);
+      payloadStream.write(sendRearrangeIndex >>> 16 & 0xFF);
+      payloadStream.write(sendRearrangeIndex >>> 24 & 0xFF);
+      payloadStream.write(119);
+      payloadStream.write(200);
+      payloadStream.write(60);
+      payloadStream.write(57);
+      if (FeatureConfig.REARRANGE_FLAT) {
+        payloadStream.write(1);
+        payloadStream.write(0);
+        payloadStream.write(0);
+        payloadStream.write(0);
+        payloadStream.write(98);
+        payloadStream.write(83);
+      } else {
+        payloadStream.write(211);
+        payloadStream.write(203);
+      }
+
+      payloadStream.write(154);
+      payloadStream.write(179);
+      payloadStream.write(inputSendRearrangeIndex & 0xFF);
+      payloadStream.write(inputSendRearrangeIndex >>> 8 & 0xFF);
+      payloadStream.write(localSendRearrangeIndex & 0xFF);
+      payloadStream.write(localSendRearrangeIndex >>> 8 & 0xFF);
+      payloadStream.write(sendRearrangeIndex2 & 0xFF);
+      payloadStream.write(0);
+      payloadStream.write(0);
+      payloadStream.write(0);
+      byte[] toByteArray = payloadStream.toByteArray();
+      this.ctx.sendPacket(clientSession, new Packet(17233, toByteArray));
+      log.info(
+          "[move] 0x4351 RearrangeItem tab={} pair=({},{}) Result={} flat={} ({}B)",
+          new Object[] {
+            sendRearrangeIndex,
+            inputSendRearrangeIndex,
+            localSendRearrangeIndex,
+            sendRearrangeIndex2,
+            FeatureConfig.REARRANGE_FLAT,
+            toByteArray.length
+          });
+    } catch (RuntimeException runtimeException) {
+      log.warn("[move] 0x4351 \u5931\u8d25: {}", runtimeException.getMessage());
+    }
+  }
+
+  private static int h16(String index) {
+    int number = 0;
+
+    for (int currentIndex = 0; currentIndex < index.length(); currentIndex++) {
+      number = (index.charAt(currentIndex) % 31 + number * 31) % 64000000;
+    }
+
+    return number & 65535;
+  }
+
+  private static byte[] describeMoveSlot(
+      FeatureDb.InvRow localInvRow, FeatureDb.InvRow invRow2, int localNumber, int number2) {
+    byte[] payload;
+    if (localInvRow == null) {
+      if (invRow2 != null) {
+        payload = BackpackSender.buildDelete(invRow2, Math.max(1, invRow2.count()));
+      } else {
+        payload = BackpackSender.buildEmpty(localNumber, number2);
+      }
+
+    } else {
+      payload =
+          BackpackSender.buildDefinition(localInvRow, Math.max(1, localInvRow.count()), false);
+    }
+    return payload;
+  }
+
+  private void sendMoveSlotChanges(
+      Session clientSession,
+      int localNumber,
+      int number,
+      int currentNumber,
+      FeatureDb.SlotMove slotMove,
+      FeatureDb.InvRow invRow,
+      FeatureDb.InvRow currentInvRow) {
+    for (int number2 : new int[] {number, currentNumber}) {
+      if (number2 != number || FeatureConfig.MOVE_SRC_FRAME) {
+        FeatureDb.InvRow localInvRow = number2 == number ? slotMove.source() : slotMove.target();
+        FeatureDb.InvRow invRow2 = number2 == number ? invRow : currentInvRow;
+        byte[] payload = describeMoveSlot(localInvRow, invRow2, localNumber, number2);
+        if (payload != null) {
+          this.ctx.sendPacket(clientSession, new Packet(60812, payload));
+          log.info(
+              "[move] 0xED8C slot={} {}",
+              number2,
+              localInvRow == null ? "(\u7a7a\u5b9a\u4e49)" : localInvRow.itemId());
+          StringBuilder textBuilder = new StringBuilder();
+
+          for (byte flag : payload) {
+            textBuilder.append(String.format("%02x", flag & 255));
           }
 
           log.info(
-            "[inventory] \u2605\u52a8\u6001\u80cc\u5305\u5df2\u4e0b\u53d1\uff1a\u89d2\u8272={} \u7269\u54c1={} \u4ef6\uff0c\u5171 {} \u9875",
-            new Object[]{var2, var12, var13}
-          );
+              "[move] 0xED8C hex slot={} len={} data={}",
+              new Object[] {number2, payload.length, textBuilder});
         }
       }
     }
   }
 
-  public void scheduleMembership(Session var1) {
-    if (FeatureConfig.VIP_MEMBERSHIP_FRAME && var1 != null) {
-      try {
-        var1.channel().eventLoop().schedule(() -> {
-          if (var1.channel().isActive()) {
-            this.pushMembership(var1);
-          }
-        }, FeatureConfig.VIP_MEMBERSHIP_DELAY_MS, TimeUnit.MILLISECONDS);
-        log.info("[vip] \u5df2\u5b89\u6392 {}ms \u540e\u4e0b\u53d1 0x4637 \u4f1a\u5458\u5e27", FeatureConfig.VIP_MEMBERSHIP_DELAY_MS);
-      } catch (RuntimeException var3) {
-        log.warn("[vip] \u5b89\u6392 0x4637 \u5931\u8d25: {}", var3.getMessage());
+  private void publishInventoryMoveResults(
+      Session clientSession, int localNumber, int number, int currentNumber, boolean enabled) {
+    try {
+      if (FeatureConfig.MOVE_PUSH_TABLE) {
+        this.pushInventory(clientSession);
+      }
+    } catch (RuntimeException currentRuntimeException) {
+      log.warn(
+          "[move] \u80cc\u5305\u8868\u91cd\u53d1\u5931\u8d25: {}",
+          currentRuntimeException.getMessage());
+    }
+
+    if (FeatureConfig.MOVE_SEND_RESULT) {
+      this.sendMoveResult(clientSession, FeatureConfig.MOVE_RESULT);
+    }
+
+    if (enabled) {
+      for (FeatureDb.InvRow invRow3 : this.db.inventory((long) clientSession.characterId())) {
+        if (!invRow3.equipped()
+            && invRow3.tab() == localNumber
+            && (invRow3.slot() == number || invRow3.slot() == currentNumber)
+            && FeatureConfig.MOVE_SEND_RESULT) {
+          this.sendSwapResult(clientSession, FeatureConfig.MOVE_RESULT);
+        }
       }
     }
   }
 
-  public void onUseItem(Session var1, Packet var2) {
-    ConsumableUseService.use(this.ctx, var1, var2);
-  }
-
-  private void sendMoveResult(Session var1, int var2) {
+  public void onMoveItem(Session clientSession, Packet packet) {
     try {
-      ByteArrayOutputStream var3 = new ByteArrayOutputStream(8);
-
-      for (int var4 = 0; var4 < 4; var4++) {
-        var3.write(var2 >>> 8 * var4 & 0xFF);
-      }
-
-      byte[] var6 = var3.toByteArray();
-      this.ctx.sendPacket(var1, new Packet(1645, var6));
-      log.info("[move] 0x066D Result={} ({}B)", var2, var6.length);
-    } catch (RuntimeException var5) {
-      log.warn("[move] \u7ed3\u679c\u5e27\u5931\u8d25: {}", var5.getMessage());
-    }
-  }
-
-  private void sendSwapResult(Session var1, int var2) {
-    try {
-      ByteArrayOutputStream var3 = new ByteArrayOutputStream(8);
-
-      for (int var4 = 0; var4 < 4; var4++) {
-        var3.write(var2 >>> 8 * var4 & 0xFF);
-      }
-
-      byte[] var6 = var3.toByteArray();
-      this.ctx.sendPacket(var1, new Packet(63630, var6));
-      log.info("[move] 0xF88E Result={} ({}B)", var2, var6.length);
-    } catch (RuntimeException var5) {
-      log.warn("[move] \u4ea4\u6362\u7ed3\u679c\u5e27\u5931\u8d25: {}", var5.getMessage());
-    }
-  }
-
-  private void sendRearrange(Session var1, int var2, int var3, int var4, int var5) {
-    try {
-      ByteArrayOutputStream var6 = new ByteArrayOutputStream(32);
-      var6.write(var2 & 0xFF);
-      var6.write(var2 >>> 8 & 0xFF);
-      var6.write(var2 >>> 16 & 0xFF);
-      var6.write(var2 >>> 24 & 0xFF);
-      var6.write(119);
-      var6.write(200);
-      var6.write(60);
-      var6.write(57);
-      if (FeatureConfig.REARRANGE_FLAT) {
-        var6.write(1);
-        var6.write(0);
-        var6.write(0);
-        var6.write(0);
-        var6.write(98);
-        var6.write(83);
-      } else {
-        var6.write(211);
-        var6.write(203);
-      }
-
-      var6.write(154);
-      var6.write(179);
-      var6.write(var3 & 0xFF);
-      var6.write(var3 >>> 8 & 0xFF);
-      var6.write(var4 & 0xFF);
-      var6.write(var4 >>> 8 & 0xFF);
-      var6.write(var5 & 0xFF);
-      var6.write(0);
-      var6.write(0);
-      var6.write(0);
-      byte[] var7 = var6.toByteArray();
-      this.ctx.sendPacket(var1, new Packet(17233, var7));
-      log.info(
-        "[move] 0x4351 RearrangeItem tab={} pair=({},{}) Result={} flat={} ({}B)",
-        new Object[]{var2, var3, var4, var5, FeatureConfig.REARRANGE_FLAT, var7.length}
-      );
-    } catch (RuntimeException var8) {
-      log.warn("[move] 0x4351 \u5931\u8d25: {}", var8.getMessage());
-    }
-  }
-
-  private static int h16(String var0) {
-    int var1 = 0;
-
-    for (int var2 = 0; var2 < var0.length(); var2++) {
-      var1 = (var0.charAt(var2) % 31 + var1 * 31) % 64000000;
-    }
-
-    return var1 & 65535;
-  }
-
-  public void onMoveItem(Session var1, Packet var2) {
-    try {
-      byte[] var3 = var2.body();
-      if (var3 == null || var3.length < 10) {
+      byte[] currentBody = packet.body();
+      if (currentBody == null || currentBody.length < 10) {
         log.warn("[move] short frame");
         return;
       }
 
-      int var4 = var3[4] & 255 | (var3[5] & 255) << 8;
-      int var5 = var3[8] & 255 | (var3[9] & 255) << 8;
-      int var6 = 1;
+      int number = currentBody[4] & 255 | (currentBody[5] & 255) << 8;
+      int currentNumber = currentBody[8] & 255 | (currentBody[9] & 255) << 8;
+      int localNumber = 1;
 
       try {
-        byte[] var7 = var2.body();
-        if (var7 != null && var7.length >= 4) {
-          var6 = var7[0] & 255 | (var7[1] & 255) << 8 | (var7[2] & 255) << 16 | (var7[3] & 255) << 24;
+        byte[] localBody = packet.body();
+        if (localBody != null && localBody.length >= 4) {
+          localNumber =
+              localBody[0] & 255
+                  | (localBody[1] & 255) << 8
+                  | (localBody[2] & 255) << 16
+                  | (localBody[3] & 255) << 24;
         }
-      } catch (RuntimeException var24) {
+      } catch (RuntimeException runtimeException) {
       }
 
-      FeatureDb.SlotMove var26 = this.db.swapSlots((long)var1.characterId(), var6, var4, var5);
-      FeatureDb.InvRow var8 = var26.beforeSource();
-      FeatureDb.InvRow var9 = var26.beforeTarget();
-      boolean var10 = var8 != null && var9 != null;
+      FeatureDb.SlotMove slotMove =
+          this.db.swapSlots((long) clientSession.characterId(), localNumber, number, currentNumber);
+      FeatureDb.InvRow invRow = slotMove.beforeSource();
+      FeatureDb.InvRow currentInvRow = slotMove.beforeTarget();
+      boolean enabled = invRow != null && currentInvRow != null;
       if (FeatureConfig.REARRANGE_SEND) {
-        this.sendRearrange(var1, var6, var4, var5, FeatureConfig.MOVE_RESULT);
+        this.sendRearrange(
+            clientSession, localNumber, number, currentNumber, FeatureConfig.MOVE_RESULT);
       } else {
-        for (int var14 : new int[]{var4, var5}) {
-          if (var14 != var4 || FeatureConfig.MOVE_SRC_FRAME) {
-            FeatureDb.InvRow var15 = var14 == var4 ? var26.source() : var26.target();
-            FeatureDb.InvRow var16 = var14 == var4 ? var8 : var9;
-            byte[] var17 = var15 == null
-              ? (var16 != null ? BackpackSender.buildDelete(var16, Math.max(1, var16.count())) : BackpackSender.buildEmpty(var6, var14))
-              : BackpackSender.buildDefinition(var15, Math.max(1, var15.count()), false);
-            if (var17 != null) {
-              this.ctx.sendPacket(var1, new Packet(60812, var17));
-              log.info("[move] 0xED8C slot={} {}", var14, var15 == null ? "(\u7a7a\u5b9a\u4e49)" : var15.itemId());
-              StringBuilder var18 = new StringBuilder();
-
-              for (byte var22 : var17) {
-                var18.append(String.format("%02x", var22 & 255));
-              }
-
-              log.info("[move] 0xED8C hex slot={} len={} data={}", new Object[]{var14, var17.length, var18});
-            }
-          }
-        }
-
-        try {
-          if (FeatureConfig.MOVE_PUSH_TABLE) {
-            this.pushInventory(var1);
-          }
-        } catch (RuntimeException var23) {
-          log.warn("[move] \u80cc\u5305\u8868\u91cd\u53d1\u5931\u8d25: {}", var23.getMessage());
-        }
-
-        if (FeatureConfig.MOVE_SEND_RESULT) {
-          this.sendMoveResult(var1, FeatureConfig.MOVE_RESULT);
-        }
-
-        if (var10) {
-          for (FeatureDb.InvRow var28 : this.db.inventory((long)var1.characterId())) {
-            if (!var28.equipped() && var28.tab() == var6 && (var28.slot() == var4 || var28.slot() == var5) && FeatureConfig.MOVE_SEND_RESULT) {
-              this.sendSwapResult(var1, FeatureConfig.MOVE_RESULT);
-            }
-          }
-        }
+        sendMoveSlotChanges(
+            clientSession, localNumber, number, currentNumber, slotMove, invRow, currentInvRow);
+        publishInventoryMoveResults(clientSession, localNumber, number, currentNumber, enabled);
       }
 
-      log.info("[move] tab={} src={} dst={} stored+refreshed", new Object[]{var6, var4, var5});
-    } catch (RuntimeException var25) {
-      log.warn("[move] failed: {}", var25.getMessage());
+      log.info(
+          "[move] tab={} src={} dst={} stored+refreshed",
+          new Object[] {localNumber, number, currentNumber});
+    } catch (RuntimeException localRuntimeException) {
+      log.warn("[move] failed: {}", localRuntimeException.getMessage());
     }
   }
 
-  public void pushMembershipAccount(Session var1) {
+  public void pushMembershipAccount(Session clientSession) {
     try {
-      long var2 = this.resolveAccountId(var1);
-      FeatureDb.Vip var4 = this.db.vip(var2);
-      LocalDateTime var5 = FeaturePackets.parseExpire(this.db.displayMembership(var4));
-      boolean var6 = var5 != null && var5.isAfter(LocalDateTime.now());
-      byte[] var7 = FeaturePackets.membership(0, var6, var5);
-      this.ctx.sendPacket(var1, new Packet(17975, var7));
-      log.info("[vip] \u26050x4637 \u5df2\u4e0b\u53d1(\u8d26\u53f7\u7ea7) active={} \u5230\u671f={} ({}B)", new Object[]{var6, var5, var7.length});
-    } catch (RuntimeException var8) {
-      log.warn("[vip] 0x4637 \u8d26\u53f7\u7ea7\u4e0b\u53d1\u5931\u8d25: {}", var8.getMessage());
+      long accountId = this.resolveAccountId(clientSession);
+      FeatureDb.Vip currentVip = this.db.vip(accountId);
+      LocalDateTime localDateTime =
+          FeaturePackets.parseExpire(this.db.displayMembership(currentVip));
+      boolean enabled = localDateTime != null && localDateTime.isAfter(LocalDateTime.now());
+      byte[] membership = FeaturePackets.membership(0, enabled, localDateTime);
+      this.ctx.sendPacket(clientSession, new Packet(17975, membership));
+      log.info(
+          "[vip] \u26050x4637 \u5df2\u4e0b\u53d1(\u8d26\u53f7\u7ea7) active={} \u5230\u671f={}"
+              + " ({}B)",
+          new Object[] {enabled, localDateTime, membership.length});
+    } catch (RuntimeException runtimeException) {
+      log.warn(
+          "[vip] 0x4637 \u8d26\u53f7\u7ea7\u4e0b\u53d1\u5931\u8d25: {}",
+          runtimeException.getMessage());
     }
   }
 
-  public void pushMembership(Session var1) {
-    if (var1 != null && var1.playerSerial() != 0) {
+  public void pushMembership(Session clientSession) {
+    if (clientSession != null && clientSession.playerSerial() != 0) {
       try {
-        long var2 = this.resolveAccountId(var1);
-        FeatureDb.Vip var4 = this.db.vip(var2);
-        LocalDateTime var5 = null;
-        boolean var6 = false;
-        String shown=this.db.displayMembership(var4);
+        long accountId = this.resolveAccountId(clientSession);
+        FeatureDb.Vip currentVip = this.db.vip(accountId);
+        LocalDateTime localDateTime = null;
+        boolean enabled = false;
+        String shown = this.db.displayMembership(currentVip);
         if (shown != null && shown.length() >= 10) {
-          var5 = LocalDate.parse(shown.substring(0, 10)).atStartOfDay();
-          var6 = var5.isAfter(LocalDateTime.now());
+          localDateTime = LocalDate.parse(shown.substring(0, 10)).atStartOfDay();
+          enabled = localDateTime.isAfter(LocalDateTime.now());
         }
 
-        byte[] var7 = FeaturePackets.membership(var1.playerSerial(), var6, var5);
-        this.ctx.sendPacket(var1, new Packet(17975, var7));
-        log.info("[vip] \u26050x4637 \u5df2\u4e0b\u53d1 serial={} active={} \u5230\u671f={} ({}B)", new Object[]{var1.playerSerial(), var6, var5, var7.length});
-      } catch (RuntimeException var8) {
-        log.warn("[vip] 0x4637 \u5931\u8d25: {}", var8.getMessage());
+        byte[] membership =
+            FeaturePackets.membership(clientSession.playerSerial(), enabled, localDateTime);
+        this.ctx.sendPacket(clientSession, new Packet(17975, membership));
+        log.info(
+            "[vip] \u26050x4637 \u5df2\u4e0b\u53d1 serial={} active={} \u5230\u671f={} ({}B)",
+            new Object[] {clientSession.playerSerial(), enabled, localDateTime, membership.length});
+      } catch (RuntimeException runtimeException) {
+        log.warn("[vip] 0x4637 \u5931\u8d25: {}", runtimeException.getMessage());
       }
     }
   }
 
-  public void onCharacterReady(Session var1) {
-    if (var1 != null) {
-      long var2 = this.resolveAccountId(var1);
-      if (var2 > 0L) {
-        boolean var4 = this.service.dailyVip(var2);
-        FeatureDb.Vip var5 = this.db.vip(var2);
-        ArrayList var6 = new ArrayList();
+  public void onCharacterReady(Session clientSession) {
+    if (clientSession != null) {
+      long accountId = this.resolveAccountId(clientSession);
+      if (accountId > 0L) {
+        boolean dailyVip = this.service.dailyVip(accountId);
+        FeatureDb.Vip currentVip = this.db.vip(accountId);
+        ArrayList entries = new ArrayList();
 
         try {
-          for (CharacterDao.Character var8 : this.ctx.characters().listByLogin(var1.account())) {
-            var6.add(var8.id());
+          for (CharacterDao.Character character :
+              this.ctx.characters().listByLogin(clientSession.account())) {
+            entries.add(character.id());
           }
-        } catch (RuntimeException var9) {
-          log.warn("[vip] \u8bfb\u53d6\u8d26\u53f7\u89d2\u8272\u5931\u8d25: {}", var9.getMessage());
+        } catch (RuntimeException runtimeException) {
+          log.warn(
+              "[vip] \u8bfb\u53d6\u8d26\u53f7\u89d2\u8272\u5931\u8d25: {}",
+              runtimeException.getMessage());
         }
 
-        if (var4 && !var6.isEmpty()) {
-          this.service.grantStepRewards(var2, var5.step(), var6);
+        if (dailyVip && !entries.isEmpty()) {
+          this.service.grantStepRewards(accountId, currentVip.step(), entries);
         }
       }
     }

@@ -4,127 +4,148 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
+/**
+ * Decode supported actor-position observations without attributing them to a player. Coordinates
+ * are native scene units. Only the room geometry authority can accept one for the current actor;
+ * do not feed decoded samples directly to collision, water or reward systems.
+ */
 public final class LootPositionCodec {
-  private LootPositionCodec() {
+  private LootPositionCodec() {}
+
+  public static boolean supports(int opcode) {
+    return Set.of(26332, 63650, 16108, 43186, 4985, 2408, 7810).contains(opcode);
   }
 
-  public static boolean supports(int var0) {
-    return Set.of(26332, 63650, 16108, 43186, 4985, 2408, 7810).contains(var0);
-  }
-
-  public static List<LootPositionCodec.Position> read(int var0, byte[] var1) {
-    if (!supports(var0)) {
+  public static List<LootPositionCodec.Position> read(int opcode, byte[] payload) {
+    if (!supports(opcode)) {
       return List.of();
-    } else if (var1 == null) {
+    }
+    if (payload == null) {
       throw new IllegalArgumentException("Missing actor-position body");
+    }
+    try {
+      PacketReader packetReader = new PacketReader(payload);
+      List<Position> entries = new ArrayList<>();
+      if (opcode == 7810) {
+        readPositionSync(packetReader, entries);
+      } else if (opcode != 26332 && opcode != 63650 && opcode != 16108) {
+        readSimpleActorPosition(opcode, packetReader, entries);
+      } else {
+        readExtendedActorPosition(opcode, packetReader, entries);
+      }
+      expect(packetReader.remaining() == 0 || packetReader.remaining() == 3);
+      return List.copyOf(entries);
+    } catch (IndexOutOfBoundsException indexOutOfBoundsException) {
+      throw new IllegalArgumentException(
+          "Truncated actor-position report", indexOutOfBoundsException);
+    }
+  }
+
+  private static void readPositionSync(PacketReader packetReader, List<Position> entries) {
+    expect(packetReader.u16() == OpcodeHash.hash16("SyncList") && packetReader.u16() == 52878);
+    int actorCount = count(packetReader, 4096);
+
+    for (int index = 0; index < actorCount; index++) {
+      int actorSerial = (int) packetReader.u32();
+      expect(
+          packetReader.u16() == OpcodeHash.hash16("item_second_" + index)
+              && packetReader.u16() == 5073);
+      entries.add(position(packetReader, actorSerial));
+
+      for (int component = 0; component < 5; component++) {
+        finite(packetReader);
+      }
+
+      bool(packetReader);
+      bool(packetReader);
+    }
+  }
+
+  private static void readSimpleActorPosition(
+      int opcode, PacketReader packetReader, List<Position> entries) {
+    int actorSerial = (int) packetReader.u32();
+    entries.add(position(packetReader, actorSerial));
+    if (opcode == 43186) {
+      packetReader.u32();
+    } else if (opcode == 4985) {
+      for (int component = 0; component < 4; component++) {
+        packetReader.u16();
+      }
     } else {
-      try {
-        PacketReader var2 = new PacketReader(var1);
-        ArrayList var3 = new ArrayList();
-        if (var0 == 7810) {
-          expect(var2.u16() == OpcodeHash.hash16("SyncList") && var2.u16() == 52878);
-          int var4 = count(var2, 4096);
-
-          for (int var5 = 0; var5 < var4; var5++) {
-            int var6 = (int)var2.u32();
-            expect(var2.u16() == OpcodeHash.hash16("item_second_" + var5) && var2.u16() == 5073);
-            var3.add(position(var2, var6));
-
-            for (int var7 = 0; var7 < 5; var7++) {
-              finite(var2);
-            }
-
-            bool(var2);
-            bool(var2);
-          }
-        } else if (var0 != 26332 && var0 != 63650 && var0 != 16108) {
-          int var10 = (int)var2.u32();
-          var3.add(position(var2, var10));
-          if (var0 == 43186) {
-            var2.u32();
-          } else if (var0 == 4985) {
-            for (int var13 = 0; var13 < 4; var13++) {
-              var2.u16();
-            }
-          } else {
-            for (int var14 = 0; var14 < 3; var14++) {
-              finite(var2);
-            }
-          }
-        } else {
-          int var9 = (int)var2.u32();
-          var2.u32();
-          var2.u32();
-          if (bool(var2)) {
-            expect(var2.u16() == OpcodeHash.hash16("Params") && var2.u16() == 52878);
-            int var11 = count(var2, 128);
-
-            for (int var15 = 0; var15 < var11; var15++) {
-              QuestCodec.readString(var2);
-              QuestCodec.readString(var2);
-            }
-          }
-
-          var3.add(position(var2, var9));
-
-          for (int var12 = 0; var12 < 4; var12++) {
-            var2.u16();
-          }
-
-          finite(var2);
-          if (var0 != 63650) {
-            var2.u32();
-            var2.u32();
-            finite(var2);
-            bool(var2);
-          }
-
-          if (var0 == 16108) {
-            var2.u32();
-            var2.u16();
-            bool(var2);
-          }
-        }
-
-        expect(var2.remaining() == 0 || var2.remaining() == 3);
-        return List.copyOf(var3);
-      } catch (IndexOutOfBoundsException var8) {
-        throw new IllegalArgumentException("Truncated actor-position report", var8);
+      for (int component = 0; component < 3; component++) {
+        finite(packetReader);
       }
     }
   }
 
-  private static LootPositionCodec.Position position(PacketReader var0, int var1) {
-    return new LootPositionCodec.Position(var1, finite(var0), finite(var0), finite(var0));
+  private static void readExtendedActorPosition(
+      int opcode, PacketReader packetReader, List<Position> entries) {
+    int actorSerial = (int) packetReader.u32();
+    packetReader.u32();
+    packetReader.u32();
+    if (bool(packetReader)) {
+      expect(packetReader.u16() == OpcodeHash.hash16("Params") && packetReader.u16() == 52878);
+      int parameterCount = count(packetReader, 128);
+
+      for (int parameter = 0; parameter < parameterCount; parameter++) {
+        QuestCodec.readString(packetReader);
+        QuestCodec.readString(packetReader);
+      }
+    }
+
+    entries.add(position(packetReader, actorSerial));
+
+    for (int component = 0; component < 4; component++) {
+      packetReader.u16();
+    }
+
+    finite(packetReader);
+    if (opcode != 63650) {
+      packetReader.u32();
+      packetReader.u32();
+      finite(packetReader);
+      bool(packetReader);
+    }
+
+    if (opcode == 16108) {
+      packetReader.u32();
+      packetReader.u16();
+      bool(packetReader);
+    }
   }
 
-  private static float finite(PacketReader var0) {
-    float var1 = Float.intBitsToFloat((int)var0.u32());
-    expect(Float.isFinite(var1));
-    return var1;
+  private static LootPositionCodec.Position position(PacketReader packetReader, int actorSerial) {
+    return new LootPositionCodec.Position(
+        actorSerial, finite(packetReader), finite(packetReader), finite(packetReader));
   }
 
-  private static boolean bool(PacketReader var0) {
-    int var1 = var0.u8();
-    expect(var1 <= 1);
-    return var1 != 0;
+  private static float finite(PacketReader packetReader) {
+    float coordinate = Float.intBitsToFloat((int) packetReader.u32());
+    expect(Float.isFinite(coordinate));
+    return coordinate;
   }
 
-  private static int count(PacketReader var0, int var1) {
-    long var2 = var0.u32();
-    expect(var2 <= (long)var1);
-    return (int)var2;
+  private static boolean bool(PacketReader packetReader) {
+    int number = packetReader.u8();
+    expect(number <= 1);
+    return number != 0;
   }
 
-  private static void expect(boolean var0) {
-    if (!var0) {
+  private static int count(PacketReader packetReader, int maximumCount) {
+    long encodedCount = packetReader.u32();
+    expect(encodedCount <= (long) maximumCount);
+    return (int) encodedCount;
+  }
+
+  private static void expect(boolean enabled) {
+    if (!enabled) {
       throw new IllegalArgumentException("Invalid native actor-position representation");
     }
   }
 
   public static record Position(int serial, float x, float y, float z) {
     public float[] vector() {
-      return new float[]{this.x, this.y, this.z};
+      return new float[] {this.x, this.y, this.z};
     }
   }
 }

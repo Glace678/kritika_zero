@@ -10,8 +10,8 @@ import org.jfzr.game.GameContext;
 public final class ShopBusinessFrames {
   private final GameContext context;
 
-  public ShopBusinessFrames(GameContext var1) {
-    this.context = Objects.requireNonNull(var1);
+  public ShopBusinessFrames(GameContext gameContext) {
+    this.context = Objects.requireNonNull(gameContext);
   }
 
   public Packet directProducts() {
@@ -20,20 +20,27 @@ public final class ShopBusinessFrames {
 
   public Packet specialOffer() {
     try {
-      Path var1 = Path.of(this.context.config().resourceRoot(), "Common/Database/SpecialOfferCashShopInfo.xml");
-      QuestRulesDao.Value var2 = QuestRulesDao.read(QuestRulesDao.document(var1).getDocumentElement()).child("SpecialOfferCashShopInfo");
+      Path path =
+          Path.of(
+              this.context.config().resourceRoot(), "Common/Database/SpecialOfferCashShopInfo.xml");
+      QuestRulesDao.Value value =
+          QuestRulesDao.read(QuestRulesDao.document(path).getDocumentElement())
+              .child("SpecialOfferCashShopInfo");
       return new Packet(
-        16849,
-        MiscProtocolCodec.encode(
           16849,
-          Map.of(
-            "Info",
-            Map.of("Enable", Boolean.parseBoolean(var2.value("Enable")) ? 1L : 0L, "StartTime", var2.value("StartTime"), "EndTime", var2.value("EndTime"))
-          )
-        )
-      );
-    } catch (Exception var3) {
-      throw new IllegalStateException("Read special-offer business configuration failed", var3);
+          MiscProtocolCodec.encode(
+              16849,
+              Map.of(
+                  "Info",
+                  Map.of(
+                      "Enable",
+                      Boolean.parseBoolean(value.value("Enable")) ? 1L : 0L,
+                      "StartTime",
+                      value.value("StartTime"),
+                      "EndTime",
+                      value.value("EndTime")))));
+    } catch (Exception failure) {
+      throw new IllegalStateException("Read special-offer business configuration failed", failure);
     }
   }
 }

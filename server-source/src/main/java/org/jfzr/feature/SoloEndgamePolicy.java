@@ -3,7 +3,6 @@ package org.jfzr.feature;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import org.xml.sax.InputSource;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -22,16 +21,22 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
+import org.xml.sax.InputSource;
 
 /**
- * Single-player endgame entry & progression authority for Raid, ParallelMaze, WorldBoss,
- * and PetExploration. In solo-rebalance mode, lifts multiplayer party-size and real-time
- * server schedule gates while preserving configurable daily/weekly tracking and solo scaling.
+ * Single-player endgame entry & progression authority for Raid, ParallelMaze, WorldBoss, and
+ * PetExploration. In solo-rebalance mode, lifts multiplayer party-size and real-time server
+ * schedule gates while preserving configurable daily/weekly tracking and solo scaling.
  */
 public final class SoloEndgamePolicy {
   private static final Logger log = LoggerFactory.getLogger(SoloEndgamePolicy.class);
 
-  public enum Mode { RAID, PARALLEL_MAZE, WORLD_BOSS, PET_EXPLORATION }
+  public enum Mode {
+    RAID,
+    PARALLEL_MAZE,
+    WORLD_BOSS,
+    PET_EXPLORATION
+  }
 
   public record CatalogSummary(
       Map<String, Integer> raidGroupLimits,
@@ -60,24 +65,107 @@ public final class SoloEndgamePolicy {
     if (resourceRoot == null || resourceRoot.isBlank()) {
       return new CatalogSummary(Map.of(), 0, 0, 3, false, 10, 50);
     }
-    return CACHE.computeIfAbsent(Path.of(resourceRoot).toAbsolutePath().normalize(), SoloEndgamePolicy::loadCatalog);
+    return CACHE.computeIfAbsent(
+        Path.of(resourceRoot).toAbsolutePath().normalize(), SoloEndgamePolicy::loadCatalog);
   }
 
-  private static org.w3c.dom.Document parseXml(DocumentBuilderFactory dbf, Path path) throws Exception {
+  private static org.w3c.dom.Document parseXml(DocumentBuilderFactory dbf, Path path)
+      throws Exception {
     byte[] raw = Files.readAllBytes(path);
     String text;
     if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xFE) {
       text = new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16LE);
     } else if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFE && (raw[1] & 0xFF) == 0xFF) {
       text = new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16BE);
-    } else if (raw.length >= 3 && (raw[0] & 0xFF) == 0xEF && (raw[1] & 0xFF) == 0xBB && (raw[2] & 0xFF) == 0xBF) {
+    } else if (raw.length >= 3
+        && (raw[0] & 0xFF) == 0xEF
+        && (raw[1] & 0xFF) == 0xBB
+        && (raw[2] & 0xFF) == 0xBF) {
       text = new String(raw, 3, raw.length - 3, StandardCharsets.UTF_8);
     } else {
       text = new String(raw, StandardCharsets.UTF_8);
     }
     int lt = text.indexOf('<');
-    if (lt > 0) text = text.substring(lt);
+    if (lt > 0) {
+      text = text.substring(lt);
+    }
+
     return dbf.newDocumentBuilder().parse(new InputSource(new StringReader(text)));
+  }
+
+  private record RaidLimitCatalog(Map<String, Integer> limits, int regions) {}
+
+  private static void readEntranceLimitRows(Node group, Map<String, Integer> raidLimits) {
+    for (Node node = group.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (!(node instanceof Element element) || !"item".equals(element.getTagName())) {
+        continue;
+      }
+
+      String currentChildAttr = childAttr(element, "key");
+      String localChildAttr = childAttr(element, "value");
+      if (currentChildAttr != null && localChildAttr != null) {
+        raidLimits.put(currentChildAttr, Integer.parseInt(localChildAttr.trim()));
+      }
+    }
+  }
+
+  private static int directItemCount(Node section) {
+    int raidRegions = 0;
+    for (Node currentNode = section.getFirstChild();
+        currentNode != null;
+        currentNode = currentNode.getNextSibling()) {
+      if (currentNode instanceof Element currentElement
+          && "item".equals(currentElement.getTagName())) {
+        raidRegions++;
+      }
+    }
+    return raidRegions;
+  }
+
+  private static RaidLimitCatalog loadRaidEntranceLimits(Path dbDir, DocumentBuilderFactory dbf) {
+    Map<String, Integer> raidLimits = new LinkedHashMap<>();
+    int raidRegions = 0;
+    Path raidPath = dbDir.resolve("RaidInfo_CN.xml");
+    if (Files.isRegularFile(raidPath)) {
+      try {
+        var doc = parseXml(dbf, raidPath);
+        var grpNodes = doc.getElementsByTagName("MaxEntranceGroupCountList");
+        if (grpNodes.getLength() > 0) {
+          readEntranceLimitRows(grpNodes.item(0), raidLimits);
+        }
+        var regNodes = doc.getElementsByTagName("RegionInfos");
+        if (regNodes.getLength() > 0) {
+          raidRegions = directItemCount(regNodes.item(0));
+        }
+      } catch (Exception ex) {
+        log.warn("[endgame] RaidInfo_CN parse warning: {}", ex.getMessage());
+      }
+    }
+    return new RaidLimitCatalog(raidLimits, raidRegions);
+  }
+
+  private record MazeLimits(int candidates, int minutes) {}
+
+  private static MazeLimits loadMazeLimits(Path dbDir, DocumentBuilderFactory dbf) {
+    int mazeCandidates = 0;
+    int mazeLimitMin = 3;
+    Path mazePath = dbDir.resolve("ParallelMazeInfo.xml");
+    if (Files.isRegularFile(mazePath)) {
+      try {
+        var doc = parseXml(dbf, mazePath);
+        var lim = doc.getElementsByTagName("StageClearLimitMinutes");
+        if (lim.getLength() > 0 && lim.item(0) instanceof Element localElement) {
+          mazeLimitMin = Math.max(1, Integer.parseInt(localElement.getAttribute("value").trim()));
+        }
+        var cands = doc.getElementsByTagName("CandidateStageInfos");
+        if (cands.getLength() > 0) {
+          mazeCandidates = directItemCount(cands.item(0));
+        }
+      } catch (Exception ex) {
+        log.warn("[endgame] ParallelMazeInfo parse warning: {}", ex.getMessage());
+      }
+    }
+    return new MazeLimits(mazeCandidates, mazeLimitMin);
   }
 
   private static CatalogSummary loadCatalog(Path root) {
@@ -87,63 +175,22 @@ public final class SoloEndgamePolicy {
       dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
       dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
       dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-    } catch (Exception ignored) {}
-
-    Map<String, Integer> raidLimits = new LinkedHashMap<>();
-    int raidRegions = 0;
-    Path raidPath = dbDir.resolve("RaidInfo_CN.xml");
-    if (Files.isRegularFile(raidPath)) {
-      try {
-        var doc = parseXml(dbf, raidPath);
-        var grpNodes = doc.getElementsByTagName("MaxEntranceGroupCountList");
-        if (grpNodes.getLength() > 0) {
-          for (Node n = grpNodes.item(0).getFirstChild(); n != null; n = n.getNextSibling()) {
-            if (!(n instanceof Element e) || !"item".equals(e.getTagName())) continue;
-            String k = childAttr(e, "key");
-            String v = childAttr(e, "value");
-            if (k != null && v != null) raidLimits.put(k, Integer.parseInt(v.trim()));
-          }
-        }
-        var regNodes = doc.getElementsByTagName("RegionInfos");
-        if (regNodes.getLength() > 0) {
-          for (Node n = regNodes.item(0).getFirstChild(); n != null; n = n.getNextSibling()) {
-            if (n instanceof Element e && "item".equals(e.getTagName())) raidRegions++;
-          }
-        }
-      } catch (Exception ex) {
-        log.warn("[endgame] RaidInfo_CN parse warning: {}", ex.getMessage());
-      }
+    } catch (Exception ignored) {
     }
 
-    int mazeCandidates = 0;
-    int mazeLimitMin = 3;
-    Path mazePath = dbDir.resolve("ParallelMazeInfo.xml");
-    if (Files.isRegularFile(mazePath)) {
-      try {
-        var doc = parseXml(dbf, mazePath);
-        var lim = doc.getElementsByTagName("StageClearLimitMinutes");
-        if (lim.getLength() > 0 && lim.item(0) instanceof Element e) {
-          mazeLimitMin = Math.max(1, Integer.parseInt(e.getAttribute("value").trim()));
-        }
-        var cands = doc.getElementsByTagName("CandidateStageInfos");
-        if (cands.getLength() > 0) {
-          for (Node n = cands.item(0).getFirstChild(); n != null; n = n.getNextSibling()) {
-            if (n instanceof Element e && "item".equals(e.getTagName())) mazeCandidates++;
-          }
-        }
-      } catch (Exception ex) {
-        log.warn("[endgame] ParallelMazeInfo parse warning: {}", ex.getMessage());
-      }
-    }
-
+    var raid = loadRaidEntranceLimits(dbDir, dbf);
+    var raidLimits = raid.limits();
+    int raidRegions = raid.regions();
+    var maze = loadMazeLimits(dbDir, dbf);
+    int mazeCandidates = maze.candidates(), mazeLimitMin = maze.minutes();
     boolean wbEnabled = false;
     Path wbPath = dbDir.resolve("WorldBossInfo_CN.xml");
     if (Files.isRegularFile(wbPath)) {
       try {
         var doc = parseXml(dbf, wbPath);
         var en = doc.getElementsByTagName("Enable");
-        if (en.getLength() > 0 && en.item(0) instanceof Element e) {
-          wbEnabled = Boolean.parseBoolean(e.getAttribute("value").trim());
+        if (en.getLength() > 0 && en.item(0) instanceof Element element3) {
+          wbEnabled = Boolean.parseBoolean(element3.getAttribute("value").trim());
         }
       } catch (Exception ex) {
         log.warn("[endgame] WorldBossInfo_CN parse warning: {}", ex.getMessage());
@@ -157,25 +204,33 @@ public final class SoloEndgamePolicy {
       try {
         var doc = parseXml(dbf, petPath);
         var rep = doc.getElementsByTagName("RepeatFactor");
-        if (rep.getLength() > 0 && rep.item(0) instanceof Element e) {
-          petRepeat = Math.max(1, Integer.parseInt(e.getAttribute("value").trim()));
+        if (rep.getLength() > 0 && rep.item(0) instanceof Element element4) {
+          petRepeat = Math.max(1, Integer.parseInt(element4.getAttribute("value").trim()));
         }
         var sto = doc.getElementsByTagName("PetStorageMaxCount");
-        if (sto.getLength() > 0 && sto.item(0) instanceof Element e) {
-          petStorage = Math.max(1, Integer.parseInt(e.getAttribute("value").trim()));
+        if (sto.getLength() > 0 && sto.item(0) instanceof Element element5) {
+          petStorage = Math.max(1, Integer.parseInt(element5.getAttribute("value").trim()));
         }
       } catch (Exception ex) {
         log.warn("[endgame] PetExplorationInfo parse warning: {}", ex.getMessage());
       }
     }
 
-    return new CatalogSummary(Collections.unmodifiableMap(raidLimits), raidRegions, mazeCandidates, mazeLimitMin,
-        wbEnabled, petRepeat, petStorage);
+    return new CatalogSummary(
+        Collections.unmodifiableMap(raidLimits),
+        raidRegions,
+        mazeCandidates,
+        mazeLimitMin,
+        wbEnabled,
+        petRepeat,
+        petStorage);
   }
 
   private static String childAttr(Element parent, String tag) {
-    for (Node n = parent.getFirstChild(); n != null; n = n.getNextSibling()) {
-      if (n instanceof Element e && tag.equals(e.getTagName())) return e.getAttribute("value");
+    for (Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (node instanceof Element element && tag.equals(element.getTagName())) {
+        return element.getAttribute("value");
+      }
     }
     return null;
   }
@@ -188,14 +243,21 @@ public final class SoloEndgamePolicy {
   public static int maxSoloRuns(Mode mode) {
     return switch (mode) {
       case RAID -> Integer.getInteger("singleplayer.rebalance.phase4.raid.weekly-limit", 14);
-      case PARALLEL_MAZE -> Integer.getInteger("singleplayer.rebalance.phase4.maze.daily-limit", 10);
-      case WORLD_BOSS -> Integer.getInteger("singleplayer.rebalance.phase4.worldboss.daily-limit", 5);
-      case PET_EXPLORATION -> Integer.getInteger("singleplayer.rebalance.phase4.petexplore.daily-limit", 10);
+      case PARALLEL_MAZE ->
+          Integer.getInteger("singleplayer.rebalance.phase4.maze.daily-limit", 10);
+      case WORLD_BOSS ->
+          Integer.getInteger("singleplayer.rebalance.phase4.worldboss.daily-limit", 5);
+      case PET_EXPLORATION ->
+          Integer.getInteger("singleplayer.rebalance.phase4.petexplore.daily-limit", 10);
     };
   }
 
-  /** Evaluates solo entry eligibility; lifts multiplayer party/schedule gates when solo mode is enabled. */
-  public static EntryDecision evaluateEntry(Database db, String resourceRoot, long characterId, Mode mode, String contentId) {
+  /**
+   * Evaluates solo entry eligibility; lifts multiplayer party/schedule gates when solo mode is
+   * enabled.
+   */
+  public static EntryDecision evaluateEntry(
+      Database db, String resourceRoot, long characterId, Mode mode, String contentId) {
     if (characterId <= 0 || mode == null || contentId == null || contentId.isBlank()) {
       return new EntryDecision(false, "INVALID_REQUEST", 0, 0, 1.0, 1.0, 1.0, "");
     }
@@ -215,19 +277,34 @@ public final class SoloEndgamePolicy {
     SingleplayerBalanceProfile profile = SingleplayerBalanceProfile.resolve(db.solo());
     String diffKey = mode == Mode.RAID || mode == Mode.WORLD_BOSS ? "HERO" : "HELL";
     if (used >= limit) {
-      return new EntryDecision(false, "SOLO_PERIOD_LIMIT_REACHED", used, limit,
-          profile.difficultyHpRate(diffKey), profile.difficultyAttackRate(diffKey),
-          profile.difficultyExtraGoldRate(diffKey), period);
+      return new EntryDecision(
+          false,
+          "SOLO_PERIOD_LIMIT_REACHED",
+          used,
+          limit,
+          profile.difficultyHpRate(diffKey),
+          profile.difficultyAttackRate(diffKey),
+          profile.difficultyExtraGoldRate(diffKey),
+          period);
     }
-    return new EntryDecision(true, "SOLO_AUTHORIZED", used, limit,
-        profile.difficultyHpRate(diffKey), profile.difficultyAttackRate(diffKey),
-        profile.difficultyExtraGoldRate(diffKey), period);
+    return new EntryDecision(
+        true,
+        "SOLO_AUTHORIZED",
+        used,
+        limit,
+        profile.difficultyHpRate(diffKey),
+        profile.difficultyAttackRate(diffKey),
+        profile.difficultyExtraGoldRate(diffKey),
+        period);
   }
 
-  public static int usedRuns(Database db, long characterId, Mode mode, String contentId, String period) {
-    try (Connection c = db.open();
-         PreparedStatement ps = c.prepareStatement(
-             "SELECT clear_count FROM p4_solo_endgame_progress WHERE character_id=? AND mode=? AND content_id=? AND period=?")) {
+  public static int usedRuns(
+      Database db, long characterId, Mode mode, String contentId, String period) {
+    try (Connection connection = db.open();
+        PreparedStatement ps =
+            connection.prepareStatement(
+                "SELECT clear_count FROM p4_solo_endgame_progress WHERE character_id=? AND mode=?"
+                    + " AND content_id=? AND period=?")) {
       ps.setLong(1, characterId);
       ps.setString(2, mode.name());
       ps.setString(3, contentId);
@@ -241,11 +318,14 @@ public final class SoloEndgamePolicy {
   }
 
   /** Atomically records one solo endgame completion (idempotent by runId). */
-  public static int recordCompletion(Database db, long characterId, Mode mode, String contentId, String runId) {
+  public static int recordCompletion(
+      Database db, long characterId, Mode mode, String contentId, String runId) {
     String period = currentPeriod(mode);
-    try (Connection c = db.open(); WriteTxn tx = new WriteTxn(c)) {
-      try (PreparedStatement ev = c.prepareStatement(
-          "INSERT OR IGNORE INTO p4_daily_evidence(owner,event_id) VALUES(?,?)")) {
+    try (Connection connection = db.open();
+        WriteTxn tx = new WriteTxn(connection)) {
+      try (PreparedStatement ev =
+          connection.prepareStatement(
+              "INSERT OR IGNORE INTO p4_daily_evidence(owner,event_id) VALUES(?,?)")) {
         ev.setLong(1, characterId);
         ev.setString(2, "endgame:" + mode.name() + ":" + contentId + ":" + runId);
         if (ev.executeUpdate() == 0) {
@@ -253,9 +333,12 @@ public final class SoloEndgamePolicy {
           return usedRuns(db, characterId, mode, contentId, period);
         }
       }
-      try (PreparedStatement up = c.prepareStatement(
-          "INSERT INTO p4_solo_endgame_progress(character_id,mode,content_id,period,clear_count) VALUES(?,?,?,?,1) "
-              + "ON CONFLICT(character_id,mode,content_id,period) DO UPDATE SET clear_count=clear_count+1, updated_at=CURRENT_TIMESTAMP")) {
+      try (PreparedStatement up =
+          connection.prepareStatement(
+              "INSERT INTO"
+                  + " p4_solo_endgame_progress(character_id,mode,content_id,period,clear_count)"
+                  + " VALUES(?,?,?,?,1) ON CONFLICT(character_id,mode,content_id,period) DO UPDATE"
+                  + " SET clear_count=clear_count+1, updated_at=CURRENT_TIMESTAMP")) {
         up.setLong(1, characterId);
         up.setString(2, mode.name());
         up.setString(3, contentId);
@@ -263,13 +346,15 @@ public final class SoloEndgamePolicy {
         up.executeUpdate();
       }
       int count;
-      try (PreparedStatement q = c.prepareStatement(
-          "SELECT clear_count FROM p4_solo_endgame_progress WHERE character_id=? AND mode=? AND content_id=? AND period=?")) {
-        q.setLong(1, characterId);
-        q.setString(2, mode.name());
-        q.setString(3, contentId);
-        q.setString(4, period);
-        try (ResultSet rs = q.executeQuery()) {
+      try (PreparedStatement findP =
+          connection.prepareStatement(
+              "SELECT clear_count FROM p4_solo_endgame_progress WHERE character_id=? AND mode=? AND"
+                  + " content_id=? AND period=?")) {
+        findP.setLong(1, characterId);
+        findP.setString(2, mode.name());
+        findP.setString(3, contentId);
+        findP.setString(4, period);
+        try (ResultSet rs = findP.executeQuery()) {
           count = rs.next() ? rs.getInt(1) : 1;
         }
       }

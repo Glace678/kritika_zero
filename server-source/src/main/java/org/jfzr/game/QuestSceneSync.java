@@ -8,18 +8,37 @@ import org.jfzr.protocol.QuestSceneCodec;
 import org.jfzr.session.Session;
 
 public final class QuestSceneSync {
-  private QuestSceneSync() {
-  }
+  private QuestSceneSync() {}
 
-  public static boolean sendConfiguredScenery(GameContext var0, Session var1, int var2, int var3, int var4, long var5) {
-    if (var1.characterId() > 0 && !var1.villageEntry()) {
-      QuestSceneDao.Scenery var7 = new QuestSceneDao(var0.database())
-        .scenery((long)var1.characterId(), var1.currentStage(), var1.combatSector(), var2, var1.dungeonDifficulty());
-      if (var7 == null) {
+  public static boolean sendConfiguredScenery(
+      GameContext gameContext,
+      Session clientSession,
+      int sendConfiguredSceneryIndex,
+      int inputSendConfiguredSceneryIndex,
+      int localSendConfiguredSceneryIndex,
+      long sendConfiguredSceneryId) {
+    if (clientSession.characterId() > 0 && !clientSession.villageEntry()) {
+      QuestSceneDao.Scenery scenery =
+          new QuestSceneDao(gameContext.database())
+              .scenery(
+                  (long) clientSession.characterId(),
+                  clientSession.currentStage(),
+                  clientSession.combatSector(),
+                  sendConfiguredSceneryIndex,
+                  clientSession.dungeonDifficulty());
+      if (scenery == null) {
         return false;
       } else {
-        var1.questNpc(var3, var7.npc());
-        var0.sendPacket(var1, new Packet(27988, QuestSceneCodec.scenery(var7, var3, var4, var5)));
+        clientSession.questNpc(inputSendConfiguredSceneryIndex, scenery.npc());
+        gameContext.sendPacket(
+            clientSession,
+            new Packet(
+                27988,
+                QuestSceneCodec.scenery(
+                    scenery,
+                    inputSendConfiguredSceneryIndex,
+                    localSendConfiguredSceneryIndex,
+                    sendConfiguredSceneryId)));
         return true;
       }
     } else {
@@ -27,14 +46,21 @@ public final class QuestSceneSync {
     }
   }
 
-  public static void publish(GameContext var0, Session var1) {
-    if (var1.characterId() > 0) {
-      CharacterDao.Character var2 = var0.characters().findById((long)var1.characterId());
-      if (var2 != null) {
-        List var3 = var1.villageEntry()
-          ? List.of()
-          : new QuestSceneDao(var0.database()).targetSectors(var2.id(), var1.currentStage(), var1.dungeonDifficulty());
-        var0.sendPacket(var1, new Packet(54262, QuestSceneCodec.marks(var2.name(), var3)));
+  public static void publish(GameContext gameContext, Session clientSession) {
+    if (clientSession.characterId() > 0) {
+      CharacterDao.Character character =
+          gameContext.characters().findById((long) clientSession.characterId());
+      if (character != null) {
+        List entries =
+            clientSession.villageEntry()
+                ? List.of()
+                : new QuestSceneDao(gameContext.database())
+                    .targetSectors(
+                        character.id(),
+                        clientSession.currentStage(),
+                        clientSession.dungeonDifficulty());
+        gameContext.sendPacket(
+            clientSession, new Packet(54262, QuestSceneCodec.marks(character.name(), entries)));
       }
     }
   }

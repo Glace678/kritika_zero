@@ -17,60 +17,84 @@ import org.slf4j.LoggerFactory;
 public final class StageLicenseSync {
   private static final Logger log = LoggerFactory.getLogger(StageLicenseSync.class);
 
-  private StageLicenseSync() {
-  }
+  private StageLicenseSync() {}
 
-  public static Packet rewrite(GameContext var0, Session var1, Packet var2) {
-    if (var2.opcode() == 3064 && !var1.account().isBlank()) {
-      PacketReader var10 = new PacketReader(var2.body());
-      QuestCodec.readString(var10);
-      String var4 = QuestCodec.readString(var10);
-      CharacterDao.Character var5 = var0.characters().findByLoginAndName(var1.account(), var4);
-      if (var5 != null) {
-        List var6 = var0.stageLicenses().refresh(var5.id());
-        if (var5.id() == (long)var1.characterId()) {
-          LinkedHashMap var7 = new LinkedHashMap();
+  public static Packet rewrite(GameContext gameContext, Session clientSession, Packet packet) {
+    if (packet.opcode() == 3064 && !clientSession.account().isBlank()) {
+      PacketReader packetReader = new PacketReader(packet.body());
+      QuestCodec.readString(packetReader);
+      String string = QuestCodec.readString(packetReader);
+      CharacterDao.Character character =
+          gameContext.characters().findByLoginAndName(clientSession.account(), string);
+      if (character != null) {
+        List entries = gameContext.stageLicenses().refresh(character.id());
+        if (character.id() == (long) clientSession.characterId()) {
+          LinkedHashMap orderedLookup = new LinkedHashMap();
 
-          for (StageLicenseDao.License var9 : (java.lang.Iterable<StageLicenseDao.License>)(java.lang.Iterable<?>)(var6)) {
-            var7.put(var9.stageId(), var9.wire());
+          for (StageLicenseDao.License currentLicense :
+              (java.lang.Iterable<StageLicenseDao.License>) (java.lang.Iterable<?>) (entries)) {
+            orderedLookup.put(currentLicense.stageId(), currentLicense.wire());
           }
 
-          var1.stageLicenseWires(var5.id(), var7);
+          clientSession.stageLicenseWires(character.id(), orderedLookup);
         }
 
-        return new Packet(var2.opcode(), StageLicenseCodec.partial(var1.account(), var4, var6));
+        return new Packet(
+            packet.opcode(), StageLicenseCodec.partial(clientSession.account(), string, entries));
       }
     } else {
-      if (var2.opcode() == 21494 && var1.characterId() > 0) {
-        return new Packet(var2.opcode(), StageLicenseCodec.licenses(var0.stageLicenses().refresh((long)var1.characterId())));
+      if (packet.opcode() == 21494 && clientSession.characterId() > 0) {
+        return new Packet(
+            packet.opcode(),
+            StageLicenseCodec.licenses(
+                gameContext.stageLicenses().refresh((long) clientSession.characterId())));
       }
 
-      if (var2.opcode() == 36249 && var1.currentStage() != null) {
-        var tower = var1.stageRoom().combat().tower();
-        int var3 = tower == null ? var0.stageInfos().effectiveStageLevel(var1.currentStage(), var1.characterId()) : tower.level();
-        return new Packet(var2.opcode(), StageLicenseCodec.start(var2.body(), var1.currentStage(), var1.dungeonDifficulty(), var3));
+      if (packet.opcode() == 36249 && clientSession.currentStage() != null) {
+        var tower = clientSession.stageRoom().combat().tower();
+        int number =
+            tower == null
+                ? gameContext
+                    .stageInfos()
+                    .effectiveStageLevel(clientSession.currentStage(), clientSession.characterId())
+                : tower.level();
+        return new Packet(
+            packet.opcode(),
+            StageLicenseCodec.start(
+                packet.body(),
+                clientSession.currentStage(),
+                clientSession.dungeonDifficulty(),
+                number));
       }
     }
 
-    return var2;
+    return packet;
   }
 
-  public static void publish(GameContext var0, Session var1) {
-    if (var1.characterId() > 0) {
-      List var2 = var0.stageLicenses().refresh((long)var1.characterId());
-      Map var3 = var1.stageLicenseCharacterId() == (long)var1.characterId() ? var1.stageLicenseWires() : Map.of();
-      LinkedHashMap var4 = new LinkedHashMap();
+  public static void publish(GameContext gameContext, Session clientSession) {
+    if (clientSession.characterId() > 0) {
+      List entries = gameContext.stageLicenses().refresh((long) clientSession.characterId());
+      Map lookup =
+          clientSession.stageLicenseCharacterId() == (long) clientSession.characterId()
+              ? clientSession.stageLicenseWires()
+              : Map.of();
+      LinkedHashMap orderedLookup = new LinkedHashMap();
 
-      for (StageLicenseDao.License var6 : (java.lang.Iterable<StageLicenseDao.License>)(java.lang.Iterable<?>)(var2)) {
-        var4.put(var6.stageId(), var6.wire());
-        if (!Objects.equals(var3.get(var6.stageId()), var6.wire())) {
-          var0.sendPacket(var1, new Packet(36990, StageLicenseCodec.changed(var6)));
+      for (StageLicenseDao.License currentLicense :
+          (java.lang.Iterable<StageLicenseDao.License>) (java.lang.Iterable<?>) (entries)) {
+        orderedLookup.put(currentLicense.stageId(), currentLicense.wire());
+        if (!Objects.equals(lookup.get(currentLicense.stageId()), currentLicense.wire())) {
+          gameContext.sendPacket(
+              clientSession, new Packet(36990, StageLicenseCodec.changed(currentLicense)));
         }
       }
 
-      var1.stageLicenseWires((long)var1.characterId(), var4);
-      var0.sendPacket(var1, new Packet(21494, StageLicenseCodec.licenses(var2)));
-      log.info("[stage-license] char={} synchronized {} persistent stage licenses", var1.characterId(), var2.size());
+      clientSession.stageLicenseWires((long) clientSession.characterId(), orderedLookup);
+      gameContext.sendPacket(clientSession, new Packet(21494, StageLicenseCodec.licenses(entries)));
+      log.info(
+          "[stage-license] char={} synchronized {} persistent stage licenses",
+          clientSession.characterId(),
+          entries.size());
     }
   }
 }

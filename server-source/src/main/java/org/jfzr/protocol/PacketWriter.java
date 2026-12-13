@@ -4,89 +4,96 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 
+/**
+ * Little-endian field writer. Fixed blobs use bytes; UTF-16 uses code units. Keep raw float bits
+ * and native wire order intact; callers choose the message layout and string encoding explicitly.
+ */
 public final class PacketWriter {
   private final ByteArrayOutputStream out = new ByteArrayOutputStream(64);
 
-  public PacketWriter() {
-  }
+  public PacketWriter() {}
 
-  public PacketWriter u8(int var1) {
-    this.out.write(var1 & 0xFF);
+  public PacketWriter u8(int value) {
+    this.out.write(value & 0xFF);
     return this;
   }
 
-  public PacketWriter u16(int var1) {
-    this.out.write(var1 & 0xFF);
-    this.out.write(var1 >>> 8 & 0xFF);
+  public PacketWriter u16(int value) {
+    this.out.write(value & 0xFF);
+    this.out.write(value >>> 8 & 0xFF);
     return this;
   }
 
-  public PacketWriter u32(long var1) {
-    this.out.write((int)(var1 & 255L));
-    this.out.write((int)(var1 >>> 8 & 255L));
-    this.out.write((int)(var1 >>> 16 & 255L));
-    this.out.write((int)(var1 >>> 24 & 255L));
+  public PacketWriter u32(long value) {
+    this.out.write((int) (value & 255L));
+    this.out.write((int) (value >>> 8 & 255L));
+    this.out.write((int) (value >>> 16 & 255L));
+    this.out.write((int) (value >>> 24 & 255L));
     return this;
   }
 
-  public PacketWriter u64(long var1) {
-    for (int var3 = 0; var3 < 8; var3++) {
-      this.out.write((int)(var1 >>> 8 * var3 & 255L));
+  public PacketWriter u64(long value) {
+    for (int index = 0; index < 8; index++) {
+      this.out.write((int) (value >>> 8 * index & 255L));
     }
 
     return this;
   }
 
-  public PacketWriter fieldTag(String var1) {
-    return this.u16(OpcodeHash.hash16(var1));
+  public PacketWriter fieldTag(String fieldName) {
+    return this.u16(OpcodeHash.hash16(fieldName));
   }
 
-  public PacketWriter f32(float var1) {
-    int var2 = Float.floatToRawIntBits(var1);
+  public PacketWriter f32(float amount) {
+    int rawBits = Float.floatToRawIntBits(amount);
 
-    for (int var3 = 0; var3 < 4; var3++) {
-      this.out.write(var2 >>> 8 * var3 & 0xFF);
+    for (int index = 0; index < 4; index++) {
+      this.out.write(rawBits >>> 8 * index & 0xFF);
     }
 
     return this;
   }
 
-  public PacketWriter f64(double var1) {
-    long var3 = Double.doubleToRawLongBits(var1);
+  public PacketWriter f64(double amount) {
+    long rawBits = Double.doubleToRawLongBits(amount);
 
-    for (int var5 = 0; var5 < 8; var5++) {
-      this.out.write((int)(var3 >>> 8 * var5 & 255L));
+    for (int byteOffset = 0; byteOffset < 8; byteOffset++) {
+      this.out.write((int) (rawBits >>> 8 * byteOffset & 255L));
     }
 
     return this;
   }
 
-  public PacketWriter bytes(byte[] var1) {
-    if (var1 != null) {
-      this.out.writeBytes(var1);
+  public PacketWriter bytes(byte[] payload) {
+    if (payload != null) {
+      this.out.writeBytes(payload);
     }
 
     return this;
   }
 
-  public PacketWriter fixedBytes(byte[] var1, int var2) {
-    for (int var3 = 0; var3 < var2; var3++) {
-      this.out.write(var1 != null && var3 < var1.length ? var1[var3] & 255 : 0);
+  public PacketWriter fixedBytes(byte[] payload, int byteCount) {
+    for (int byteOffset = 0; byteOffset < byteCount; byteOffset++) {
+      this.out.write(
+          payload != null && byteOffset < payload.length ? payload[byteOffset] & 255 : 0);
     }
 
     return this;
   }
 
-  public PacketWriter lenPrefixedUtf8(String var1) {
-    byte[] var2 = var1 == null ? new byte[0] : var1.getBytes(StandardCharsets.UTF_8);
-    this.u16(var2.length);
-    return this.bytes(var2);
+  public PacketWriter lenPrefixedUtf8(String text) {
+    byte[] payload =
+        text == null
+            ? new byte[0]
+            : text.getBytes(StandardCharsets.UTF_8);
+    this.u16(payload.length);
+    return this.bytes(payload);
   }
 
-  public PacketWriter fixedUtf16(String var1, int var2) {
-    Charset var3 = StandardCharsets.UTF_16LE;
-    byte[] var4 = var1 == null ? new byte[0] : var1.getBytes(var3);
-    return this.fixedBytes(var4, var2 * 2);
+  public PacketWriter fixedUtf16(String text, int codeUnits) {
+    Charset charset = StandardCharsets.UTF_16LE;
+    byte[] payload = text == null ? new byte[0] : text.getBytes(charset);
+    return this.fixedBytes(payload, codeUnits * 2);
   }
 
   public int size() {

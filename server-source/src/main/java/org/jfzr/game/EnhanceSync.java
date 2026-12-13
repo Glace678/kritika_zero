@@ -1,4 +1,5 @@
 package org.jfzr.game;
+
 import java.sql.SQLException;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.balance.EnhanceService;
@@ -7,50 +8,149 @@ import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
 
 public final class EnhanceSync {
-  public static boolean handle(GameContext ctx,Session s,Packet p){
-    if(p.opcode()!=0xE61E)return false;
-    if(!ctx.database().solo().enabled()||!s.villageEntry()||s.characterId()<=0||s.combatPlayerHp()==0)return true;
-    byte[] b=p.body();if(b.length<34||b.length>260)return true;
-    int tab,slot,stone;String material;
-    try{
-      var r=new PacketReader(b);tab=(int)r.u32();slot=(int)r.u32();
-      int runeTag=r.u16(), runeKind=r.u16();
-      // JFZR.exe (0x0143c590) serializes RuneIndexes as std::map<uint32,int32> (associative_array=52878);
-      // accept 14652 (array) only for backward compatibility with older unit fixtures.
-      if(runeTag!=OpcodeHash.hash16("RuneIndexes")||(runeKind!=52878&&runeKind!=14652)||r.u32()!=0)return true; // supported path uses no paid rune
-      stone=(int)r.u32();r.u32();r.u32();if(r.u8()!=0)return true;
-      material=QuestCodec.readString(r);if(r.u8()!=0 || r.remaining()!=0&&r.remaining()!=3)return true;
-    }catch(IndexOutOfBoundsException|IllegalArgumentException ex){return true;}
+  public static boolean handle(GameContext ctx, Session clientSession, Packet packet) {
+    if (packet.opcode() != 0xE61E) {
+      return false;
+    }
+
+    if (!ctx.database().solo().enabled()
+        || !clientSession.villageEntry()
+        || clientSession.characterId() <= 0
+        || clientSession.combatPlayerHp() == 0) {
+      return true;
+    }
+
+    byte[] body = packet.body();
+    if (body.length < 34 || body.length > 260) {
+      return true;
+    }
+
+    int tab, slot, stone;
+    String material;
     try {
-      var a=new EnhanceService(ctx.database(),ThreadLocalRandom.current()).apply(s.characterId(),tab,slot,stone,material);
-      var inv=new FeatureDb(ctx.database()).inventory(s.characterId());
-      publishTarget(ctx,s,a,inv);
-      var mat=inv.stream().filter(row->row.tab()==a.materialTab()&&row.slot()==a.materialSlot()&&!row.equipped()).findFirst().orElse(null);
-      ctx.sendPacket(s,new Packet(60812,mat==null?BackpackSender.buildEmpty(a.materialTab(),a.materialSlot()):BackpackSender.buildDefinition(mat,mat.count())));
-      GoldSender.send(ctx,s,a.gold());
-      // Dated client enum registration: SUCCESS=0, FAILED=1, DESTROYED=2. Never send DESTROYED.
-      var w=new PacketWriter().u32(a.improved()?0:1).fieldTag("RewardItems").u16(14652).u32(0).fieldTag("BlockExpiration").u16(30425).u64(0).u32(a.losses()).u32(a.level());
-      ctx.sendPacket(s,new Packet(0x18AE,w.toByteArray()));
-      if(!a.improved())ctx.sendPacket(s,new Packet(3695,RoleListBuilder.wstr("强化未升级，装备和原等级保留。祝福次数："+a.losses())));
-    }catch(IllegalArgumentException ex){ctx.sendPacket(s,new Packet(3695,RoleListBuilder.wstr("强化条件不满足，请检查装备、金币和强化石。")));}
-    catch(SQLException e){throw new IllegalStateException("Local enhancement transaction failed",e);}
+      var packetReader = new PacketReader(body);
+      tab = (int) packetReader.u32();
+      slot = (int) packetReader.u32();
+      int runeTag = packetReader.u16(), runeKind = packetReader.u16();
+      // JFZR.exe (0x0143c590) serializes RuneIndexes as std::map<uint32,int32>
+      // (associative_array=52878);
+      // accept 14652 (array) only for backward compatibility with older unit fixtures.
+      if (runeTag != OpcodeHash.hash16("RuneIndexes")
+          || (runeKind != 52878 && runeKind != 14652)
+          || packetReader.u32() != 0) {
+        return true;
+      }
+      // supported path uses no paid rune
+      stone = (int) packetReader.u32();
+      packetReader.u32();
+      packetReader.u32();
+      if (packetReader.u8() != 0) {
+        return true;
+      }
+
+      material = QuestCodec.readString(packetReader);
+      if (packetReader.u8() != 0
+          || packetReader.remaining() != 0 && packetReader.remaining() != 3) {
+        return true;
+      }
+
+    } catch (IndexOutOfBoundsException | IllegalArgumentException ex) {
+      return true;
+    }
+    try {
+      var attempt =
+          new EnhanceService(ctx.database(), ThreadLocalRandom.current())
+              .apply(clientSession.characterId(), tab, slot, stone, material);
+      var inv = new FeatureDb(ctx.database()).inventory(clientSession.characterId());
+      publishTarget(ctx, clientSession, attempt, inv);
+      publishMaterialAndResult(ctx, clientSession, attempt, inv);
+    } catch (IllegalArgumentException ex) {
+      ctx.sendPacket(
+          clientSession, new Packet(3695, RoleListBuilder.wstr("强化条件不满足，请检查装备、金币和强化石。")));
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Local enhancement transaction failed", sqlFailure);
+    }
     return true;
   }
+
+  private static void publishMaterialAndResult(
+      GameContext ctx,
+      Session clientSession,
+      EnhanceService.Attempt attempt,
+      java.util.List<FeatureDb.InvRow> inv) {
+    var materialStack =
+        inv.stream()
+            .filter(
+                row ->
+                    row.tab() == attempt.materialTab()
+                        && row.slot() == attempt.materialSlot()
+                        && !row.equipped())
+            .findFirst()
+            .orElse(null);
+    ctx.sendPacket(
+        clientSession,
+        new Packet(
+            60812,
+            materialStack == null
+                ? BackpackSender.buildEmpty(attempt.materialTab(), attempt.materialSlot())
+                : BackpackSender.buildDefinition(materialStack, materialStack.count())));
+    GoldSender.send(ctx, clientSession, attempt.gold());
+    // Dated client enum registration: SUCCESS=0, FAILED=1, DESTROYED=2. Never send DESTROYED.
+    var packetWriter =
+        new PacketWriter()
+            .u32(attempt.improved() ? 0 : 1)
+            .fieldTag("RewardItems")
+            .u16(14652)
+            .u32(0)
+            .fieldTag("BlockExpiration")
+            .u16(30425)
+            .u64(0)
+            .u32(attempt.losses())
+            .u32(attempt.level());
+    ctx.sendPacket(clientSession, new Packet(0x18AE, packetWriter.toByteArray()));
+    if (!attempt.improved()) {
+      ctx.sendPacket(
+          clientSession,
+          new Packet(3695, RoleListBuilder.wstr("强化未升级，装备和原等级保留。祝福次数：" + attempt.losses())));
+    }
+  }
+
   // Only the caller owning the authenticated session can publish this committed mutation.
-  public static void publishTarget(GameContext ctx,Session s,EnhanceService.Attempt a,java.util.List<FeatureDb.InvRow> bag){
-    if(a.wornSlot()==null){
-      var row=bag.stream().filter(i->i.id()==a.item()&&!i.equipped()).findFirst().orElseThrow();
-      ctx.sendPacket(s,new Packet(60812,BackpackSender.buildDefinition(row,row.count())));
+  public static void publishTarget(
+      GameContext ctx,
+      Session clientSession,
+      EnhanceService.Attempt attempt,
+      java.util.List<FeatureDb.InvRow> bag) {
+    if (attempt.wornSlot() == null) {
+      var row =
+          bag.stream()
+              .filter(invRow -> invRow.id() == attempt.item() && !invRow.equipped())
+              .findFirst()
+              .orElseThrow();
+      ctx.sendPacket(
+          clientSession, new Packet(60812, BackpackSender.buildDefinition(row, row.count())));
       return;
     }
-    var snap=ctx.equipment().snapshot(s.characterId());var entry=snap.item(a.wornSlot());
-    if(entry==null||entry.inventoryId()!=a.item())throw new IllegalStateException("Equipped item changed before publication");
-    var role=ctx.characters().findById(s.characterId());
-    if(role==null)throw new IllegalStateException("Unknown equipment owner");
-    s.equipmentSnapshot(snap);
-    // The ordinary SetEquipmentSlots publication also recalculates player status and town combat power.
-    ctx.sendPacket(s,EquipmentSync.delta(snap,role.name(),s.playerSerial(),a.wornSlot(),true));
-    s.equipmentPublishedRevision(snap.revision());
+    var snap = ctx.equipment().snapshot(clientSession.characterId());
+    var entry = snap.item(attempt.wornSlot());
+    if (entry == null || entry.inventoryId() != attempt.item()) {
+      throw new IllegalStateException("Equipped item changed before publication");
+    }
+
+    var role = ctx.characters().findById(clientSession.characterId());
+    if (role == null) {
+      throw new IllegalStateException("Unknown equipment owner");
+    }
+
+    clientSession.equipmentSnapshot(snap);
+    // The ordinary SetEquipmentSlots publication also recalculates player status and town combat
+    // power.
+    ctx.sendPacket(
+        clientSession,
+        EquipmentSync.delta(
+            snap, role.name(), clientSession.playerSerial(), attempt.wornSlot(), true));
+    clientSession.equipmentPublishedRevision(snap.revision());
   }
-  private EnhanceSync(){}
+
+  private EnhanceSync() {}
 }

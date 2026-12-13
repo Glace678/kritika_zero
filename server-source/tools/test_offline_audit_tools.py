@@ -1,4 +1,5 @@
 """Offline diagnostics: use only temporary, synthetic log and SQLite fixtures."""
+
 from contextlib import closing
 from pathlib import Path
 import hashlib
@@ -23,8 +24,13 @@ class OfflineTools(unittest.TestCase):
         self.lib = os.pathsep.join(map(str, (ROOT / "app/lib").glob("*.jar")))
 
     def tool(self, name, *args):
-        return subprocess.run([self.java, "-cp", self.lib, str(ROOT / "tools" / name), *map(str, args)],
-                              capture_output=True, text=True, timeout=15, cwd=self.root)
+        return subprocess.run(
+            [self.java, "-cp", self.lib, str(ROOT / "tools" / name), *map(str, args)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            cwd=self.root,
+        )
 
     def test_readonly_database(self):
         missing = self.root / "absent.sqlite"
@@ -45,9 +51,12 @@ class OfflineTools(unittest.TestCase):
         log, uplink = self.root / "server.log", self.root / "uplink.jsonl"
         prefix = "2026-01-01 12:00:00.000 INFO [main] test.Fixture - 收帧 op=0x0001 len="
         log.write_text(prefix + "1 body=00\n" + prefix + "1 body=001\n", encoding="utf8")
-        uplink.write_text('{"op":"0x0001","len":1,"hex":"00"}\n'
-                          '{"op":"0x0001","len":1,"hex":"001"}\n'
-                          '{"op":"0x0001","len":999999999999,"hex":"00"}\n', encoding="utf8")
+        uplink.write_text(
+            '{"op":"0x0001","len":1,"hex":"00"}\n'
+            '{"op":"0x0001","len":1,"hex":"001"}\n'
+            '{"op":"0x0001","len":999999999999,"hex":"00"}\n',
+            encoding="utf8",
+        )
         command = self.tool("TraceAnalyzer.java", log, uplink)
         self.assertEqual(command.returncode, 0, command.stderr)
         self.assertIn("badLen=1", command.stdout)
@@ -55,8 +64,11 @@ class OfflineTools(unittest.TestCase):
 
     def test_missing_native_feature_compiler_message(self):
         import p4_feature_completion_e2e as feature
-        with mock.patch.object(feature, "find_java", return_value=str(self.root / "bin" / "java")), \
-                mock.patch.dict(os.environ, {"PATH":"", "JAVA_HOME":""}):
+
+        with (
+            mock.patch.object(feature, "find_java", return_value=str(self.root / "bin" / "java")),
+            mock.patch.dict(os.environ, {"PATH": "", "JAVA_HOME": ""}),
+        ):
             with self.assertRaisesRegex(ValueError, "JDK includes javac"):
                 feature.compile_helper(None)
 
@@ -70,15 +82,32 @@ class OfflineTools(unittest.TestCase):
         shutil.copy2(ROOT / "tools" / "rotate-local-log.ps1", staging / "tools" / "rotate-local-log.ps1")
         log_file = staging / "logs" / "server.log"
         log_file.write_text("small-log", encoding="utf8")
-        res = subprocess.run(["cmd.exe", "/c", str(staging / "rotate-logs.cmd")],
-                             capture_output=True, text=True, timeout=15)
+        res = subprocess.run(
+            ["cmd.exe", "/c", str(staging / "rotate-logs.cmd")],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertTrue(log_file.exists())
         rot = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-File", str(staging / "tools" / "rotate-local-log.ps1"),
-             "-ServerRoot", str(staging), "-MaxBytes", "3"],
-            capture_output=True, text=True, timeout=15)
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(staging / "tools" / "rotate-local-log.ps1"),
+                "-ServerRoot",
+                str(staging),
+                "-MaxBytes",
+                "3",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
         self.assertEqual(rot.returncode, 0, rot.stderr + rot.stdout)
         self.assertFalse(log_file.exists())
         archived = list((staging / "logs" / "archive").glob("server-*.log"))

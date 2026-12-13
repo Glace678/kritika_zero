@@ -1,0 +1,43 @@
+{
+  "RecoveryRegression": [
+    "BUILD OK: 424 sources, 1000 classes",
+    "All source recovery checks passed. See tools/protocol_smoke.py and tools/gameplay_e2e.py for live TCP checks."
+  ],
+  "org.jfzr.net.Phase4TransportRegression": [
+    "transport_wire_equal=89 direct_flush=89 batched_flush=4",
+    "virtual_keepalive=10s/7s one_task=true cancelled_on_close=true"
+  ],
+  "org.jfzr.net.Phase4PersistenceRegression": [
+    "sqlite_wal_shutdown_clean=true"
+  ],
+  "Phase8PlayabilityRegression": [
+    "ALL PHASE 8 PLAYABILITY REGRESSION CHECKS PASSED (9/9)!"
+  ],
+  "PhysicsAuthorityRegressionTest": [
+    "PhysicsAuthorityRegressionTest PASS assertions=80"
+  ],
+  "Phase9EndgameAndWaterRegression": [
+    "Phase9EndgameAndWaterRegression PASS assertions=592"
+  ],
+  "LiveGmAndBanRegression": [
+    "LiveGmAndBanRegression PASS assertions=42"
+  ],
+  "Phase10GeometryLegacyRegression": [
+    "Phase10GeometryLegacyRegression passed (10,000 seeded + 8 boundary queries)"
+  ],
+  "Phase10GeometrySceneRegression": [
+    "Phase10GeometrySceneRegression passed"
+  ],
+  "Phase10FluidLiveRegression": [
+    "{\"case\":\"live_patch_adapter\",\"passed\":true,\"patch_cap\":2,\"max_substeps_per_patch_per_advance\":4,\"snapshot_sample_cap\":256}"
+  ],
+  "Phase10WorldEntryRegression": [
+    "PASS room BVH, motion contact, area contact, room isolation and 23-map projections"
+  ],
+  "lint-fixtures": [
+    "Ran 8 tests in 0.700s"
+  ],
+  "lint": [
+    "violations 0"
+  ]
+}

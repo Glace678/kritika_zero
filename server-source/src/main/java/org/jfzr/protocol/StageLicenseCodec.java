@@ -12,73 +12,84 @@ public final class StageLicenseCodec {
   public static final int INVALID_LICENSE = 9;
   public static final int BLOCK_STAGE = 15;
 
-  private StageLicenseCodec() {
-  }
+  private StageLicenseCodec() {}
 
-  public static byte[] licenses(List<StageLicenseDao.License> var0) {
-    PacketWriter var1 = new PacketWriter().fieldTag("Licenses").u16(52878).u32((long)var0.size());
+  public static byte[] licenses(List<StageLicenseDao.License> licenseList) {
+    PacketWriter packetWriter =
+        new PacketWriter().fieldTag("Licenses").u16(52878).u32((long) licenseList.size());
 
-    for (int var2 = 0; var2 < var0.size(); var2++) {
-      StageLicenseDao.License var3 = (StageLicenseDao.License)var0.get(var2);
-      var1.bytes(RoleListBuilder.wstr(var3.stageId()))
-        .fieldTag("item_second_" + var2)
-        .u16(63039)
-        .bytes(RoleListBuilder.wstr(var3.difficulty()))
-        .u64(var3.oid())
-        .u32((long)var3.type());
+    for (int index = 0; index < licenseList.size(); index++) {
+      StageLicenseDao.License license = (StageLicenseDao.License) licenseList.get(index);
+      packetWriter
+          .bytes(RoleListBuilder.wstr(license.stageId()))
+          .fieldTag("item_second_" + index)
+          .u16(63039)
+          .bytes(RoleListBuilder.wstr(license.difficulty()))
+          .u64(license.oid())
+          .u32((long) license.type());
     }
 
-    return var1.toByteArray();
+    return packetWriter.toByteArray();
   }
 
-  public static byte[] partial(String var0, String var1, List<StageLicenseDao.License> var2) {
-    return new PacketWriter().bytes(RoleListBuilder.wstr(var0)).bytes(RoleListBuilder.wstr(var1)).bytes(licenses(var2)).toByteArray();
-  }
-
-  public static byte[] changed(StageLicenseDao.License var0) {
-    return new PacketWriter().u32((long)ItemHash.of(var0.stageId())).u32((long)var0.wire()).u32((long)var0.type()).u8(0).toByteArray();
-  }
-
-  public static byte[] failure(String var0, int var1) {
+  public static byte[] partial(
+      String partialKey, String inputPartialKey, List<StageLicenseDao.License> licenseList) {
     return new PacketWriter()
-      .fieldTag("PlayerIds")
-      .u16(14652)
-      .u32(1L)
-      .bytes(RoleListBuilder.wstr(var0))
-      .fieldTag("BlockExpiration")
-      .u16(30425)
-      .u64(0L)
-      .u32((long)var1)
-      .toByteArray();
+        .bytes(RoleListBuilder.wstr(partialKey))
+        .bytes(RoleListBuilder.wstr(inputPartialKey))
+        .bytes(licenses(licenseList))
+        .toByteArray();
   }
 
-  public static byte[] start(byte[] var0, String var1, int var2, int var3) {
-    PacketReader var4 = new PacketReader(var0);
-    var4.u32();
-    QuestCodec.readString(var4);
-    int var5 = var4.position();
-    if (var0.length < var5 + 8) {
+  public static byte[] changed(StageLicenseDao.License license) {
+    return new PacketWriter()
+        .u32((long) ItemHash.of(license.stageId()))
+        .u32((long) license.wire())
+        .u32((long) license.type())
+        .u8(0)
+        .toByteArray();
+  }
+
+  public static byte[] failure(String failureKey, int failureIndex) {
+    return new PacketWriter()
+        .fieldTag("PlayerIds")
+        .u16(14652)
+        .u32(1L)
+        .bytes(RoleListBuilder.wstr(failureKey))
+        .fieldTag("BlockExpiration")
+        .u16(30425)
+        .u64(0L)
+        .u32((long) failureIndex)
+        .toByteArray();
+  }
+
+  public static byte[] start(byte[] payload, String startKey, int startIndex, int inputStartIndex) {
+    PacketReader packetReader = new PacketReader(payload);
+    packetReader.u32();
+    QuestCodec.readString(packetReader);
+    int position = packetReader.position();
+    if (payload.length < position + 8) {
       throw new IllegalArgumentException("Short StartStage template");
     } else {
-      byte[] var6 = (byte[])var0.clone();
-      put32(var6, 0, ItemHash.of(var1));
-      put32(var6, var5, var2);
-      int var7 = var5 + 20;
-      if (var6.length >= var7 + 4) {
-        put32(var6, var7, var3);
+      byte[] clone = (byte[]) payload.clone();
+      put32(clone, 0, ItemHash.of(startKey));
+      put32(clone, position, startIndex);
+      int number = position + 20;
+      if (clone.length >= number + 4) {
+        put32(clone, number, inputStartIndex);
       }
 
-      return var6;
+      return clone;
     }
   }
 
-  public static byte[] start(byte[] var0, String var1, int var2) {
-    return start(var0, var1, var2, -1);
+  public static byte[] start(byte[] payload, String startKey, int startIndex) {
+    return start(payload, startKey, startIndex, -1);
   }
 
-  private static void put32(byte[] var0, int var1, int var2) {
-    for (int var3 = 0; var3 < 4; var3++) {
-      var0[var1 + var3] = (byte)(var2 >>> var3 * 8);
+  private static void put32(byte[] payload, int put32Index, int inputPut32Index) {
+    for (int index = 0; index < 4; index++) {
+      payload[put32Index + index] = (byte) (inputPut32Index >>> index * 8);
     }
   }
 }

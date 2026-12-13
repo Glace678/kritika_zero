@@ -1,0 +1,105 @@
+import java.util.ArrayList;
+import java.util.List;
+
+import org.jfzr.physics.Vec;
+import org.jfzr.physics.WaterZoneInteractionService.Event;
+import org.jfzr.physics.WaterZoneInteractionService.Zone;
+import org.jfzr.physics.fluid.LiveWaterPatches;
+import org.jfzr.physics.fluid.NavTerrain;
+import org.jfzr.physics.fluid.WaterInteraction;
+
+/** Directly exercises the same bounded production adapter used by the opt-in movement service. */
+public final class Phase10FluidLiveRegression {
+    private static final long START = 500_000_000L;
+
+    private Phase10FluidLiveRegression() {
+    }
+
+    public static void main(String[] args) {
+        List<Zone> zones = makeZones();
+        LiveWaterPatches live = new LiveWaterPatches(NavTerrain.fromZones(zones), 2);
+        testContactAndSamples(live, zones);
+        testCapacityAndClock(live, zones);
+        System.out.println("{\"case\":\"live_patch_adapter\",\"passed\":true,\"patch_cap\":2,"
+                + "\"max_substeps_per_patch_per_advance\":4,\"snapshot_sample_cap\":256}");
+    }
+
+    private static List<Zone> makeZones() {
+        List<Zone> zones = new ArrayList<>();
+        for (int start : new int[] {0, 64, 128}) {
+            for (int y = 0; y < 3; y++) {
+                for (int x = start; x < start + 3; x++) {
+                    zones.add(zone("real-release-shape-fixture", x, y));
+                }
+            }
+        }
+        return zones;
+    }
+
+    private static Zone zone(String map, int x, int y) {
+        double depth = 0.4;
+        return new Zone(map, List.of(new Vec(x, depth, y), new Vec(x + 1, depth, y),
+                new Vec(x + 1, depth, y + 1), new Vec(x, depth, y + 1)), 0.0, 1.2, 0.3);
+    }
+
+    private static void testContactAndSamples(LiveWaterPatches live, List<Zone> zones) {
+        Zone start = zones.get(0);
+        Vec point = point(start);
+        Event enter = new Event(1, "enter", "splash", point, 0.4, 5.0);
+        Event exit = new Event(1, "exit", "", point, 0.4, 0.0);
+        check(live.sample(start, point).isEmpty(), "read path must not allocate");
+        check(live.onEvent(exit, start, new Vec(5.0, 0.0, 1.0), START).isEmpty(), "exit must not allocate");
+        check(live.stats().residentPatches() == 0, "initial capacity");
+        live.advance(START);
+        LiveWaterPatches.ContactResult splash = live.onEvent(enter, start, new Vec(5.0, 0.0, 1.0), START)
+                .orElseThrow();
+        check(splash.exchange().reactionX() < 0.0, "opposite reaction");
+        check(splash.exchange().splash().x() == point.x(), "world-space splash");
+        check(live.snapshot(0).isEmpty(), "zero snapshot budget");
+        check(live.snapshot(3).size() == 3, "bounded snapshot");
+        check(live.sample(start, point).isPresent(), "direct sample");
+        check(live.stats().totalSubsteps() == 0, "contact must not silently advance a frame");
+        live.advance(START + 16_666_666L);
+        check(live.stats().totalSubsteps() == 0, "too-early clock event");
+        live.advance(START + 20_000_000L);
+        check(live.stats().totalSubsteps() > 0, "accepted movement clock");
+        Vec elevated = new Vec(point.x(), 30.0, point.z());
+        check(live.contact(start, elevated, new Vec(5.0, 0.0, 1.0), WaterInteraction.Action.AREA_SKILL, START)
+                .isEmpty(), "contact requires authoritative wade envelope");
+    }
+
+    private static void testCapacityAndClock(LiveWaterPatches live, List<Zone> zones) {
+        Zone second = zones.get(9);
+        Zone third = zones.get(18);
+        Vec velocity = new Vec(8.0, 0.0, -1.0);
+        live.contact(second, point(second), velocity, WaterInteraction.Action.AREA_SKILL, START).orElseThrow();
+        live.contact(third, point(third), velocity, WaterInteraction.Action.STEP, START).orElseThrow();
+        check(live.stats().residentPatches() == 2 && live.stats().evictions() == 1, "bounded patch LRU");
+        check(live.sample(zones.get(0), point(zones.get(0))).isEmpty(), "eviction removes lookup");
+        check(live.sample(second, point(second)).isPresent(), "other resident remains");
+        long previousSteps = live.stats().totalSubsteps();
+        live.advance(START + 2_000_000_000L);
+        long usedSteps = live.stats().totalSubsteps() - previousSteps;
+        check(usedSteps > 0 && usedSteps <= 8, "two patches must not exceed four CFL substeps each");
+        check(live.stats().discardedPatchSeconds() > 0.0, "time discarded explicitly");
+        live.advance(START + 2_000_000_000L);
+        check(live.stats().totalSubsteps() == previousSteps + usedSteps, "equal time must not double step");
+        live.advance(START + 2_000_000_001L);
+        check(live.stats().totalSubsteps() == previousSteps + usedSteps, "sub-frame updates must not double step");
+        live.advance(START + 4_000_000_000L);
+        check(live.stats().residentPatches() == 0 && live.stats().evictions() == 3, "idle eviction");
+        live.clear();
+        check(live.stats().totalSubsteps() == 0 && live.stats().discardedPatchSeconds() == 0.0, "room reset");
+    }
+
+    private static Vec point(Zone zone) {
+        Vec southwest = zone.vertices().get(0);
+        return new Vec(southwest.x() + 0.5, 0.0, southwest.z() + 0.5);
+    }
+
+    private static void check(boolean found, String message) {
+        if (!found) {
+            throw new AssertionError(message);
+        }
+    }
+}

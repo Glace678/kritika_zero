@@ -3,6 +3,7 @@
 Executes ALL 19 Formula/*.lua files in real Lua 5.1 (JFZR lua5.1.dll host or lua5.1)
 and verifies >= 2,500 boundary vectors against the compiled Java server engine.
 """
+
 import argparse
 import json
 import math
@@ -277,16 +278,49 @@ def main():
         lua_script = work / "parity.lua"
         tsv = work / "vectors.tsv"
         lua_script.write_text(LUA_PARITY_HARNESS, encoding="utf-8")
-        subprocess.run([str(args.lua.resolve()), str(lua_script),
-                        str((args.resource.resolve() / "Common/Script/Formula")), str(tsv)], check=True)
+        subprocess.run(
+            [
+                str(args.lua.resolve()),
+                str(lua_script),
+                str((args.resource.resolve() / "Common/Script/Formula")),
+                str(tsv),
+            ],
+            check=True,
+        )
         jfile = work / "ParityRunner.java"
         jfile.write_text(JAVA_VERIFIER, encoding="utf-8")
-        subprocess.run([str(javac), "--release", "21", "-encoding", "UTF-8", "-cp", cp, "-d", str(work), str(jfile)], check=True)
-        res = subprocess.run([str(java), "--enable-native-access=ALL-UNNAMED",
-                              "-cp", os.pathsep.join([str(work), cp]), "ParityRunner",
-                              str(args.resource.resolve()), str(tsv)], text=True, capture_output=True)
+        subprocess.run(
+            [
+                str(javac),
+                "--release",
+                "21",
+                "-encoding",
+                "UTF-8",
+                "-cp",
+                cp,
+                "-d",
+                str(work),
+                str(jfile),
+            ],
+            check=True,
+        )
+        res = subprocess.run(
+            [
+                str(java),
+                "--enable-native-access=ALL-UNNAMED",
+                "-cp",
+                os.pathsep.join([str(work), cp]),
+                "ParityRunner",
+                str(args.resource.resolve()),
+                str(tsv),
+            ],
+            text=True,
+            capture_output=True,
+        )
         if res.returncode != 0:
-            raise SystemExit(f"ParityRunner failed ({res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+            raise SystemExit(
+                f"ParityRunner failed ({res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            )
         print(res.stdout.strip())
 
 

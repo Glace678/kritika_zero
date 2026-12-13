@@ -29,197 +29,338 @@ public final class StageSettlementSync {
   private final FeatureDb inventory;
   private final org.jfzr.balance.RunMetrics.Weights scoreWeights;
 
-  public StageSettlementSync(GameContext var1) {
-    this.context = var1;
-    this.scoreWeights=var1.database().solo().enabled()?org.jfzr.balance.RunMetrics.Weights.load(java.nio.file.Path.of(var1.config().effectiveResourceRoot())):null;
-    this.rewards = new StageSettlementDao(var1.database());
-    this.inventory = new FeatureDb(var1.database());
+  public StageSettlementSync(GameContext inputContext) {
+    this.context = inputContext;
+    this.scoreWeights =
+        inputContext.database().solo().enabled()
+            ? org.jfzr.balance.RunMetrics.Weights.load(
+                java.nio.file.Path.of(inputContext.config().effectiveResourceRoot()))
+            : null;
+    this.rewards = new StageSettlementDao(inputContext.database());
+    this.inventory = new FeatureDb(inputContext.database());
   }
 
-  public void open(Session var1) {
-    if (this.scene(var1) && var1.stageRoom().combat().isBossSector(var1) && var1.stageRoom().combat().settlementDone()) {
-      if (var1.dungeonRunId() == null || var1.dungeonRunId().isBlank()) {
-        var1.dungeonRunId(UUID.randomUUID().toString());
+  public void open(Session clientSession) {
+    if (this.scene(clientSession)
+        && clientSession.stageRoom().combat().isBossSector(clientSession)
+        && clientSession.stageRoom().combat().settlementDone()) {
+      if (clientSession.dungeonRunId() == null || clientSession.dungeonRunId().isBlank()) {
+        clientSession.dungeonRunId(UUID.randomUUID().toString());
       }
 
-      StageSettlementDao.Run var2 = this.rewards.find((long)var1.characterId(), var1.dungeonRunId());
-      org.jfzr.balance.RunMetrics.Snapshot persisted = this.rewards.findPerformance((long)var1.characterId(), var1.dungeonRunId());
-      var metrics = persisted != null ? persisted : (this.scoreWeights==null?null:var1.stageRoom().metrics().snapshot(this.scoreWeights,
-        var1.dungeonRunStartedAtMillis()>0?Math.max(0L,System.currentTimeMillis()-var1.dungeonRunStartedAtMillis()):0L,
-        org.jfzr.balance.SoloLootPolicy.difficulty(this.context.stageLicenses().difficulty(var1.dungeonDifficulty()))));
-      String var3 = var2 == null ? (metrics==null?this.rewards.defaultRank():metrics.nativeRank()) : var2.rank();
+      StageSettlementDao.Run currentRun =
+          this.rewards.find((long) clientSession.characterId(), clientSession.dungeonRunId());
+      org.jfzr.balance.RunMetrics.Snapshot persisted =
+          this.rewards.findPerformance(
+              (long) clientSession.characterId(), clientSession.dungeonRunId());
+      org.jfzr.balance.RunMetrics.Snapshot metrics = settlementMetrics(clientSession, persisted);
 
-      StageSettlementDao.Run var4;
+      String rank = displayRank(currentRun, metrics);
+
+      StageSettlementDao.Run preparedRun;
       try {
-        var4 = this.rewards
-          .prepare(
-            (long)var1.characterId(), var1.dungeonRunId(), var1.currentStage(), this.context.stageLicenses().difficulty(var1.dungeonDifficulty()), var3, 4, metrics
-          );
-      } catch (IllegalStateException var10) {
+        preparedRun =
+            this.rewards.prepare(
+                (long) clientSession.characterId(),
+                clientSession.dungeonRunId(),
+                clientSession.currentStage(),
+                this.context.stageLicenses().difficulty(clientSession.dungeonDifficulty()),
+                rank,
+                4,
+                metrics);
+      } catch (IllegalStateException illegalStateException) {
         LoggerFactory.getLogger(StageSettlementSync.class)
-          .warn(
-            "[settlement] configured rewards unavailable for stage={} difficulty={}: {}",
-            new Object[]{var1.currentStage(), var1.dungeonDifficulty(), var10.getMessage()}
-          );
-        this.context
-          .sendPacket(
-            var1,
-            new Packet(
-              3695,
-              RoleListBuilder.wstr(
-                "\u5f53\u524d\u526f\u672c\u5956\u52b1\u914d\u7f6e\u4e0d\u5b8c\u6574\uff0c\u8bf7\u8054\u7cfb\u7ba1\u7406\u5458\u6838\u5bf9\u5956\u52b1\u8868"
-              )
-            )
-          );
+            .warn(
+                "[settlement] configured rewards unavailable for stage={} difficulty={}: {}",
+                new Object[] {
+                  clientSession.currentStage(),
+                  clientSession.dungeonDifficulty(),
+                  illegalStateException.getMessage()
+                });
+        this.context.sendPacket(
+            clientSession, new Packet(3695, RoleListBuilder.wstr("当前副本奖励配置不完整，请联系管理员核对奖励表")));
         return;
       }
 
-      var committed = this.rewards.findPerformance((long)var1.characterId(), var1.dungeonRunId());
+      var committed =
+          this.rewards.findPerformance(
+              (long) clientSession.characterId(), clientSession.dungeonRunId());
       if (committed != null) {
         metrics = committed;
       }
 
-      CharacterDao.Character var5 = this.context.characters().findById((long)var1.characterId());
-      long var6 = metrics==null?0:metrics.score();
-      List var8 = Collections.nCopies(17, 0L);
-      if (this.context.stageLicenses().recordClear((long)var1.characterId(), var1.dungeonRunId(), var1.currentStage(), var4.difficulty())) {
-        StageLicenseSync.publish(this.context, var1);
+      CharacterDao.Character currentCharacter =
+          this.context.characters().findById((long) clientSession.characterId());
+      long settlementScore = metrics == null ? 0 : metrics.score();
+      List entries = Collections.nCopies(17, 0L);
+      if (this.context
+          .stageLicenses()
+          .recordClear(
+              (long) clientSession.characterId(),
+              clientSession.dungeonRunId(),
+              clientSession.currentStage(),
+              preparedRun.difficulty())) {
+        StageLicenseSync.publish(this.context, clientSession);
       }
-      org.jfzr.feature.DailyMissionSync.stageCleared(this.context, var1, var1.currentStage(), var1.dungeonRunId());
+      org.jfzr.feature.DailyMissionSync.stageCleared(
+          this.context, clientSession, clientSession.currentStage(), clientSession.dungeonRunId());
 
-      float var9 = var1.dungeonRunStartedAtMillis() > 0L
-        ? Math.max(0.0F, (float)(System.currentTimeMillis() - var1.dungeonRunStartedAtMillis()) / 1000.0F)
-        : 0.0F;
-      this.context
-        .sendPacket(
-          var1,
-          new Packet(
-            StageSettlementCodec.CLEAR,
-            StageSettlementCodec.clear(
-              new StageSettlementCodec.Clear(var9, var9, var6, 0L, (float)var6, 0.0F, metrics==null?0L:metrics.kills(), metrics==null?0L:metrics.hitsTaken(), metrics==null?0L:metrics.deaths(), metrics!=null&&metrics.kills()>0&&metrics.hitsTaken()==0, var3, "", var5.name(), var8, "", 0L, false)
-            )
-          )
-        );
-      LoggerFactory.getLogger(StageSettlementSync.class)
-        .info(
-          "[settlement] prepared character={} run={} stage={} difficulty={} rank={} rewards={}",
-          new Object[]{var5.id(), var4.runId(), var4.stageId(), var4.difficulty(), var3, var4.rewardCount()}
-        );
+      publishClear(clientSession, currentCharacter, preparedRun, metrics, settlementScore, entries, rank);
     }
   }
 
-  public void claim(Session var1, byte[] var2) {
-    if (this.scene(var1) && var1.dungeonRunId() != null && !var1.dungeonRunId().isBlank()) {
-      int var3;
+  private String displayRank(
+      StageSettlementDao.Run currentRun, org.jfzr.balance.RunMetrics.Snapshot metrics) {
+    if (currentRun != null) {
+      return currentRun.rank();
+    }
+    if (metrics != null) {
+      return metrics.nativeRank();
+    }
+    return this.rewards.defaultRank();
+  }
+
+  private org.jfzr.balance.RunMetrics.Snapshot settlementMetrics(
+      Session clientSession, org.jfzr.balance.RunMetrics.Snapshot persisted) {
+    org.jfzr.balance.RunMetrics.Snapshot metrics;
+    if (persisted != null) {
+      metrics = persisted;
+    } else {
+      if (this.scoreWeights == null) {
+        metrics = null;
+      } else {
+        metrics =
+            clientSession
+                .stageRoom()
+                .metrics()
+                .snapshot(
+                    this.scoreWeights,
+                    clientSession.dungeonRunStartedAtMillis() > 0
+                        ? Math.max(
+                            0L,
+                            System.currentTimeMillis() - clientSession.dungeonRunStartedAtMillis())
+                        : 0L,
+                    org.jfzr.balance.SoloLootPolicy.difficulty(
+                        this.context
+                            .stageLicenses()
+                            .difficulty(clientSession.dungeonDifficulty())));
+      }
+    }
+    return metrics;
+  }
+
+  private void publishClear(
+      Session clientSession,
+      CharacterDao.Character currentCharacter,
+      StageSettlementDao.Run localRun,
+      org.jfzr.balance.RunMetrics.Snapshot metrics,
+      long identifier,
+      List entries,
+      String text) {
+    float amount =
+        clientSession.dungeonRunStartedAtMillis() > 0L
+            ? Math.max(
+                0.0F,
+                (float) (System.currentTimeMillis() - clientSession.dungeonRunStartedAtMillis())
+                    / 1000.0F)
+            : 0.0F;
+    this.context.sendPacket(
+        clientSession,
+        new Packet(
+            StageSettlementCodec.CLEAR,
+            StageSettlementCodec.clear(
+                new StageSettlementCodec.Clear(
+                    amount,
+                    amount,
+                    identifier,
+                    0L,
+                    (float) identifier,
+                    0.0F,
+                    metrics == null ? 0L : metrics.kills(),
+                    metrics == null ? 0L : metrics.hitsTaken(),
+                    metrics == null ? 0L : metrics.deaths(),
+                    metrics != null && metrics.kills() > 0 && metrics.hitsTaken() == 0,
+                    text,
+                    "",
+                    currentCharacter.name(),
+                    entries,
+                    "",
+                    0L,
+                    false))));
+    LoggerFactory.getLogger(StageSettlementSync.class)
+        .info(
+            "[settlement] prepared character={} run={} stage={} difficulty={} rank={} rewards={}",
+            new Object[] {
+              currentCharacter.id(),
+              localRun.runId(),
+              localRun.stageId(),
+              localRun.difficulty(),
+              text,
+              localRun.rewardCount()
+            });
+  }
+
+  public void claim(Session clientSession, byte[] payload) {
+    if (this.scene(clientSession)
+        && clientSession.dungeonRunId() != null
+        && !clientSession.dungeonRunId().isBlank()) {
+      int cardIndex;
       try {
-        var3 = StageSettlementCodec.readIndex(var2);
-      } catch (IllegalArgumentException var28) {
+        cardIndex = StageSettlementCodec.readIndex(payload);
+      } catch (IllegalArgumentException illegalArgumentException) {
         return;
       }
 
-      StageSettlementDao.Run var4 = this.rewards.find((long)var1.characterId(), var1.dungeonRunId());
-      if (var4 != null
-        && var4.stageId().equals(var1.currentStage())
-        && var4.difficulty().equals(this.context.stageLicenses().difficulty(var1.dungeonDifficulty()))) {
-        StageSettlementDao.Claim var5 = this.rewards.claim((long)var1.characterId(), var1.dungeonRunId(), var3);
-        if (!var5.ok()) {
-          if (var5.code().equals("INVENTORY_FULL")) {
-            this.context
-              .sendPacket(
-                var1,
-                new Packet(
-                  3695,
-                  RoleListBuilder.wstr("\u80cc\u5305\u7a7a\u95f4\u4e0d\u8db3\uff0c\u8bf7\u6e05\u7406\u80cc\u5305\u540e\u91cd\u65b0\u9009\u62e9\u5956\u52b1")
-                )
-              );
+      StageSettlementDao.Run currentRun =
+          this.rewards.find((long) clientSession.characterId(), clientSession.dungeonRunId());
+      if (currentRun != null
+          && currentRun.stageId().equals(clientSession.currentStage())
+          && currentRun
+              .difficulty()
+              .equals(this.context.stageLicenses().difficulty(clientSession.dungeonDifficulty()))) {
+        StageSettlementDao.Claim currentClaim =
+            this.rewards.claim(
+                (long) clientSession.characterId(), clientSession.dungeonRunId(), cardIndex);
+        if (!currentClaim.ok()) {
+          if (currentClaim.code().equals("INVENTORY_FULL")) {
+            this.context.sendPacket(
+                clientSession, new Packet(3695, RoleListBuilder.wstr("背包空间不足，请清理背包后重新选择奖励")));
           }
         } else {
-          byte[] var6 = this.rewards.receipt((long)var1.characterId(), var1.dungeonRunId(), var3);
-          if (var5.replay() && var6 != null) {
-            this.context.sendPacket(var1, new Packet(StageSettlementCodec.REWARD, var6));
-            StageServiceNpcSync.publish(this.context, var1);
+          byte[] receipt =
+              this.rewards.receipt(
+                  (long) clientSession.characterId(), clientSession.dungeonRunId(), cardIndex);
+          if (currentClaim.replay() && receipt != null) {
+            this.context.sendPacket(
+                clientSession, new Packet(StageSettlementCodec.REWARD, receipt));
+            StageServiceNpcSync.publish(this.context, clientSession);
           } else {
-            for (FeatureDb.InventoryChange var8 : var5.changes()) {
-              this.context.sendPacket(var1, new Packet(60812, BackpackSender.buildAcquired(var8)));
-            }
-
-            CharacterDao.Character var33 = this.context.characters().findById((long)var1.characterId());
-            if(var5.progression()!=null && var5.progression().amount()>0) ProgressionSync.publish(this.context,var1,var5.progression());
-            if (var5.goldAfter() != var5.goldBefore()) {
-              this.context.sendRaw(var1, new Packet(9317, ProgressionSync.playerInfo(var33.name(), 3, var5.goldAfter(), var5.goldBefore(), 1)));
-            }
-
-            ArrayList var34 = new ArrayList();
-
-            for (StageSettlementDao.Reward var10 : var5.run().cards().get(var3).rewards()) {
-              if (var10.kind().equals("NONE")) {
-                var34.add(new StageSettlementCodec.RewardItem(var10.rewardType(), EquipmentCodec.encodeItem(null)));
-              } else {
-                boolean var11 = var10.kind().equals("GOLD");
-                String var12 = var11 ? "Gold" : var10.itemId();
-                long var13 = var10.inventoryId() == null ? 0L : var10.inventoryId();
-                TreeMap var15 = new TreeMap();
-                var10.statuses().forEach((var1x, var2x) -> var15.put(var1x, var2x.floatValue()));
-                float var16 = 0.0F;
-                String var17 = var11 ? "LOW" : var10.grade();
-                if (!var11) {
-                  FeatureDb.InvRow var18 = this.inventory
-                    .inventory((long)var1.characterId())
-                    .stream()
-                    .filter(var2x -> var2x.id() == var13)
-                    .findFirst()
-                    .orElse(null);
-                  EquipmentDao.InventoryMetadata var19 = var18 == null
-                    ? null
-                    : this.context.equipment().inventoryMetadata((long)var1.characterId(), var13, var18.tab(), ItemHash.of(var12));
-                  if (var19 != null) {
-                    if (var19.status() != null) {
-                      var15.putAll(var19.status());
-                    }
-
-                    if (var19.durability() != null) {
-                      var16 = var19.durability();
-                    }
-
-                    var17 = var19.grade();
-                  } else {
-                    try (
-                      Connection var20 = this.context.database().open();
-                      PreparedStatement var21 = var20.prepareStatement("SELECT EquipInfo_MaxDurability FROM ItemInfo WHERE row_id=?");
-                    ) {
-                      var21.setLong(1, var10.itemRowId());
-
-                      try (ResultSet var22 = var21.executeQuery()) {
-                        if (var22.next()) {
-                          var16 = var22.getFloat(1);
-                        }
-                      }
-                    } catch (SQLException var32) {
-                      throw new IllegalStateException("Read committed reward definition failed", var32);
-                    }
-                  }
-                }
-
-                EquipmentCodec.Weapon var37 = new EquipmentCodec.Weapon(ItemHash.of(var12), var13, var11 ? 1 : var10.count(), var17, var16, var15);
-                var34.add(new StageSettlementCodec.RewardItem(var10.rewardType(), StageSettlementCodec.item(var37, var11 ? var10.gold() : 0L)));
-              }
-            }
-
-            byte[] var35 = StageSettlementCodec.reward(new StageSettlementCodec.Reward(var33.name(), var34, var33.name(), var3));
-            var35 = this.rewards.saveReceipt((long)var1.characterId(), var1.dungeonRunId(), var3, var35);
-            this.context.sendPacket(var1, new Packet(StageSettlementCodec.REWARD, var35));
-            StageServiceNpcSync.publish(this.context, var1);
+            publishFirstClaim(clientSession, currentClaim, cardIndex);
           }
         }
       }
     }
   }
 
-  private boolean scene(Session var1) {
-    return var1.characterId() > 0
-      && !var1.villageEntry()
-      && var1.currentStage() != null
-      && !var1.currentStage().isBlank()
-      && this.context.characters().findById((long)var1.characterId()) != null;
+  private void publishFirstClaim(
+      Session clientSession, StageSettlementDao.Claim currentClaim, int number) {
+    for (FeatureDb.InventoryChange inventoryChange : currentClaim.changes()) {
+      this.context.sendPacket(
+          clientSession, new Packet(60812, BackpackSender.buildAcquired(inventoryChange)));
+    }
+
+    CharacterDao.Character currentCharacter =
+        this.context.characters().findById((long) clientSession.characterId());
+    if (currentClaim.progression() != null && currentClaim.progression().amount() > 0) {
+      ProgressionSync.publish(this.context, clientSession, currentClaim.progression());
+    }
+
+    if (currentClaim.goldAfter() != currentClaim.goldBefore()) {
+      this.context.sendRaw(
+          clientSession,
+          new Packet(
+              9317,
+              ProgressionSync.playerInfo(
+                  currentCharacter.name(),
+                  3,
+                  currentClaim.goldAfter(),
+                  currentClaim.goldBefore(),
+                  1)));
+    }
+
+    ArrayList entries = new ArrayList();
+
+    for (StageSettlementDao.Reward currentReward :
+        currentClaim.run().cards().get(number).rewards()) {
+      entries.add(encodeCommittedReward(clientSession, currentReward));
+    }
+
+    byte[] rewardReceipt =
+        StageSettlementCodec.reward(
+            new StageSettlementCodec.Reward(
+                currentCharacter.name(), entries, currentCharacter.name(), number));
+    rewardReceipt =
+        this.rewards.saveReceipt(
+            (long) clientSession.characterId(), clientSession.dungeonRunId(), number, rewardReceipt);
+    this.context.sendPacket(clientSession, new Packet(StageSettlementCodec.REWARD, rewardReceipt));
+    StageServiceNpcSync.publish(this.context, clientSession);
+  }
+
+  private StageSettlementCodec.RewardItem encodeCommittedReward(
+      Session clientSession, StageSettlementDao.Reward currentReward) {
+    if (currentReward.kind().equals("NONE")) {
+      return new StageSettlementCodec.RewardItem(
+          currentReward.rewardType(), EquipmentCodec.encodeItem(null));
+    }
+    boolean goldReward = currentReward.kind().equals("GOLD");
+    String rewardItemId = goldReward ? "Gold" : currentReward.itemId();
+    long inventoryId = currentReward.inventoryId() == null ? 0L : currentReward.inventoryId();
+    TreeMap sortedLookup = new TreeMap();
+    currentReward
+        .statuses()
+        .forEach((statusKey, doubleValue) -> sortedLookup.put(statusKey, doubleValue.floatValue()));
+    float rewardDurability = 0.0F;
+    String rewardGrade = goldReward ? "LOW" : currentReward.grade();
+    if (!goldReward) {
+      FeatureDb.InvRow invRow =
+          this.inventory.inventory((long) clientSession.characterId()).stream()
+              .filter(row -> row.id() == inventoryId)
+              .findFirst()
+              .orElse(null);
+      EquipmentDao.InventoryMetadata inventoryMetadata =
+          invRow == null
+              ? null
+              : this.context
+                  .equipment()
+                  .inventoryMetadata(
+                      (long) clientSession.characterId(),
+                      inventoryId,
+                      invRow.tab(),
+                      ItemHash.of(rewardItemId));
+      if (inventoryMetadata != null) {
+        if (inventoryMetadata.status() != null) {
+          sortedLookup.putAll(inventoryMetadata.status());
+        }
+
+        if (inventoryMetadata.durability() != null) {
+          rewardDurability = inventoryMetadata.durability();
+        }
+
+        rewardGrade = inventoryMetadata.grade();
+      } else {
+        try (Connection connection = this.context.database().open();
+            PreparedStatement findItemInfo =
+                connection.prepareStatement(
+                    "SELECT EquipInfo_MaxDurability FROM ItemInfo WHERE row_id=?"); ) {
+          findItemInfo.setLong(1, currentReward.itemRowId());
+
+          try (ResultSet rows = findItemInfo.executeQuery()) {
+            rewardDurability = rows.next() ? rows.getFloat(1) : rewardDurability;
+          }
+        } catch (SQLException sqlFailure) {
+          throw new IllegalStateException("Read committed reward definition failed", sqlFailure);
+        }
+      }
+    }
+
+    EquipmentCodec.Weapon weapon =
+        new EquipmentCodec.Weapon(
+            ItemHash.of(rewardItemId),
+            inventoryId,
+            goldReward ? 1 : currentReward.count(),
+            rewardGrade,
+            rewardDurability,
+            sortedLookup);
+    return new StageSettlementCodec.RewardItem(
+        currentReward.rewardType(),
+        StageSettlementCodec.item(weapon, goldReward ? currentReward.gold() : 0L));
+  }
+
+  private boolean scene(Session clientSession) {
+    return clientSession.characterId() > 0
+        && !clientSession.villageEntry()
+        && clientSession.currentStage() != null
+        && !clientSession.currentStage().isBlank()
+        && this.context.characters().findById((long) clientSession.characterId()) != null;
   }
 }

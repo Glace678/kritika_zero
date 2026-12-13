@@ -13,136 +13,156 @@ import org.slf4j.LoggerFactory;
 public final class EquipmentBuilder {
   private static final Logger log = LoggerFactory.getLogger(EquipmentBuilder.class);
 
-  private EquipmentBuilder() {
-  }
+  private EquipmentBuilder() {}
 
-  public static byte[] build(String var0, String var1, EquipmentSnapshot var2) {
-    ArrayList var3 = new ArrayList();
+  public static byte[] build(
+      String buildKey, String inputBuildKey, EquipmentSnapshot equipmentSnapshot) {
+    ArrayList entries = new ArrayList();
 
-    for (EquipmentSnapshot.Item var5 : var2.items()) {
-      var3.add(new EquipmentBuilder.Location(1, 0, var2.slotIndex(var5.slot()), var5.serial()));
+    for (EquipmentSnapshot.Item item : equipmentSnapshot.items()) {
+      entries.add(
+          new EquipmentBuilder.Location(
+              1, 0, equipmentSnapshot.slotIndex(item.slot()), item.serial()));
     }
 
-    return buildLocations(var0, var1, var3);
+    return buildLocations(buildKey, inputBuildKey, entries);
   }
 
-  public static byte[] buildLocations(String var0, String var1, List<EquipmentBuilder.Location> var2) {
-    if (var0 != null && var1 != null && var2 != null) {
-      ByteArrayOutputStream var3 = new ByteArrayOutputStream();
-      writeWstr(var3, var0);
-      writeWstr(var3, var1);
-      writeU16(var3, 16780);
-      writeU16(var3, 52878);
-      writeU32(var3, var2.size());
-      HashSet var4 = new HashSet();
+  public static byte[] buildLocations(
+      String locationsKey, String inputLocationsKey, List<EquipmentBuilder.Location> locationList) {
+    if (locationsKey != null && inputLocationsKey != null && locationList != null) {
+      ByteArrayOutputStream payloadStream = new ByteArrayOutputStream();
+      writeWstr(payloadStream, locationsKey);
+      writeWstr(payloadStream, inputLocationsKey);
+      writeU16(payloadStream, 16780);
+      writeU16(payloadStream, 52878);
+      writeU32(payloadStream, locationList.size());
+      HashSet members = new HashSet();
 
-      for (int var5 = 0; var5 < var2.size(); var5++) {
-        EquipmentBuilder.Location var6 = (EquipmentBuilder.Location)var2.get(var5);
-        if (var6.kind() < 0 || var6.tab() < 0 || var6.slotIndex() < 0 || !var4.add(var6.kind() + ":" + var6.tab() + ":" + var6.slotIndex())) {
+      for (int index = 0; index < locationList.size(); index++) {
+        EquipmentBuilder.Location currentLocation =
+            (EquipmentBuilder.Location) locationList.get(index);
+        if (currentLocation.kind() < 0
+            || currentLocation.tab() < 0
+            || currentLocation.slotIndex() < 0
+            || !members.add(
+                currentLocation.kind()
+                    + ":"
+                    + currentLocation.tab()
+                    + ":"
+                    + currentLocation.slotIndex())) {
           throw new IllegalArgumentException("Invalid or duplicate equipment location");
         }
 
-        writeU16(var3, OpcodeHash.hash16("item_first_" + var5));
-        writeU16(var3, 45978);
-        writeU32(var3, var6.kind());
-        writeU16(var3, 22612);
-        writeU16(var3, 45978);
-        writeU32(var3, var6.tab());
-        writeU32(var3, var6.slotIndex());
-        writeU32(var3, (int)var6.serial());
-        writeU32(var3, (int)(var6.serial() >>> 32));
+        writeU16(payloadStream, OpcodeHash.hash16("item_first_" + index));
+        writeU16(payloadStream, 45978);
+        writeU32(payloadStream, currentLocation.kind());
+        writeU16(payloadStream, 22612);
+        writeU16(payloadStream, 45978);
+        writeU32(payloadStream, currentLocation.tab());
+        writeU32(payloadStream, currentLocation.slotIndex());
+        writeU32(payloadStream, (int) currentLocation.serial());
+        writeU32(payloadStream, (int) (currentLocation.serial() >>> 32));
       }
 
-      return var3.toByteArray();
+      return payloadStream.toByteArray();
     } else {
       throw new IllegalArgumentException("Missing location data");
     }
   }
 
-  private static void writeU16(ByteArrayOutputStream var0, int var1) {
-    var0.write(var1 & 0xFF);
-    var0.write(var1 >>> 8 & 0xFF);
+  private static void writeU16(ByteArrayOutputStream payloadStream, int offset) {
+    payloadStream.write(offset & 0xFF);
+    payloadStream.write(offset >>> 8 & 0xFF);
   }
 
-  private static int wstrLen(byte[] var0, int var1) {
-    int var2 = var0[var1] & 255 | (var0[var1 + 1] & 255) << 8;
-    return 2 + var2 * 2;
+  private static int wstrLen(byte[] payload, int wstrLenIndex) {
+    int number = payload[wstrLenIndex] & 255 | (payload[wstrLenIndex + 1] & 255) << 8;
+    return 2 + number * 2;
   }
 
-  public static int parseCount(byte[] var0) {
+  public static int parseCount(byte[] payload) {
     try {
-      int var1 = wstrLen(var0, 0);
-      var1 += wstrLen(var0, var1);
-      return var0[var1 + 4] & 0xFF | (var0[var1 + 5] & 0xFF) << 8 | (var0[var1 + 6] & 0xFF) << 16 | (var0[var1 + 7] & 0xFF) << 24;
-    } catch (RuntimeException var2) {
-      log.warn("[0xDD48] \u89e3\u6790\u4ef6\u6570\u5931\u8d25: {}", var2.toString());
+      int currentWstrLen = wstrLen(payload, 0);
+      currentWstrLen += wstrLen(payload, currentWstrLen);
+      return payload[currentWstrLen + 4] & 0xFF
+          | (payload[currentWstrLen + 5] & 0xFF) << 8
+          | (payload[currentWstrLen + 6] & 0xFF) << 16
+          | (payload[currentWstrLen + 7] & 0xFF) << 24;
+    } catch (RuntimeException runtimeException) {
+      log.warn("[0xDD48] \u89e3\u6790\u4ef6\u6570\u5931\u8d25: {}", runtimeException.toString());
       return 0;
     }
   }
 
-  public static byte[] build(byte[] var0, String var1, String var2, String var3) {
-    if (var0 != null && var1 != null && var2 != null) {
-      ArrayList var4 = new ArrayList();
-      if (var3 != null && !var3.isBlank()) {
-        for (String var8 : var3.split(",")) {
-          String var9 = var8.trim();
-          if (!var9.isEmpty()) {
-            try {
-              var4.add(Integer.parseInt(var9));
-            } catch (NumberFormatException var11) {
-            }
-          }
-        }
-      }
-
-      if (var4.isEmpty()) {
-        return null;
-      } else {
-        ByteArrayOutputStream var12 = new ByteArrayOutputStream(64 + var4.size() * 28);
-        writeWstr(var12, var1);
-        writeWstr(var12, var2);
-        var12.write(140);
-        var12.write(65);
-        var12.write(142);
-        var12.write(206);
-        writeU32(var12, var4.size());
-
-        for (int var13 = 0; var13 < var4.size(); var13++) {
-          var12.write(179 + var13);
-          var12.write(115);
-          var12.write(154);
-          var12.write(179);
-          writeU32(var12, 1);
-          var12.write(84);
-          var12.write(88);
-          var12.write(154);
-          var12.write(179);
-          writeU32(var12, 0);
-          writeU32(var12, var13);
-          writeU32(var12, (Integer)var4.get(var13));
-          writeU32(var12, 0);
-        }
-
-        byte[] var14 = var12.toByteArray();
-        log.info(
-          "[0xDD48] \u81ea\u5efa ItemLocations: account={} name={} count={} ids={} \u2192 {}B", new Object[]{var1, var2, var4.size(), var4, var14.length}
-        );
-        return var14;
-      }
-    } else {
+  public static byte[] build(
+      byte[] payload, String buildKey, String inputBuildKey, String localBuildKey) {
+    if (payload == null || buildKey == null || inputBuildKey == null) {
       return null;
     }
+    List<Integer> entries = parseEquipmentLocationIds(localBuildKey);
+    if (entries.isEmpty()) {
+      return null;
+    }
+    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(64 + entries.size() * 28);
+    writeWstr(payloadStream, buildKey);
+    writeWstr(payloadStream, inputBuildKey);
+    payloadStream.write(140);
+    payloadStream.write(65);
+    payloadStream.write(142);
+    payloadStream.write(206);
+    writeU32(payloadStream, entries.size());
+
+    for (int index = 0; index < entries.size(); index++) {
+      payloadStream.write(179 + index);
+      payloadStream.write(115);
+      payloadStream.write(154);
+      payloadStream.write(179);
+      writeU32(payloadStream, 1);
+      payloadStream.write(84);
+      payloadStream.write(88);
+      payloadStream.write(154);
+      payloadStream.write(179);
+      writeU32(payloadStream, 0);
+      writeU32(payloadStream, index);
+      writeU32(payloadStream, entries.get(index));
+      writeU32(payloadStream, 0);
+    }
+
+    byte[] toByteArray = payloadStream.toByteArray();
+    log.info(
+        "[0xDD48] \u81ea\u5efa ItemLocations: account={} name={} count={} ids={} \u2192 {}B",
+        new Object[] {buildKey, inputBuildKey, entries.size(), entries, toByteArray.length});
+    return toByteArray;
   }
 
-  private static void writeU32(ByteArrayOutputStream var0, int var1) {
-    var0.write(var1 & 0xFF);
-    var0.write(var1 >>> 8 & 0xFF);
-    var0.write(var1 >>> 16 & 0xFF);
-    var0.write(var1 >>> 24 & 0xFF);
+  private static List<Integer> parseEquipmentLocationIds(String localBuildKey) {
+    List<Integer> entries = new ArrayList<>();
+    if (localBuildKey == null || localBuildKey.isBlank()) {
+      return entries;
+    }
+    for (String text : localBuildKey.split(",")) {
+      String currentText = text.trim();
+      if (currentText.isEmpty()) {
+        continue;
+      }
+      try {
+        entries.add(Integer.parseInt(currentText));
+      } catch (NumberFormatException numberFormatException) {
+      }
+    }
+    return entries;
   }
 
-  static int resolveRealItemRowId(int var0) {
-    switch (var0) {
+  private static void writeU32(ByteArrayOutputStream payloadStream, int offset) {
+    payloadStream.write(offset & 0xFF);
+    payloadStream.write(offset >>> 8 & 0xFF);
+    payloadStream.write(offset >>> 16 & 0xFF);
+    payloadStream.write(offset >>> 24 & 0xFF);
+  }
+
+  static int resolveRealItemRowId(int realItemRowIdIndex) {
+    switch (realItemRowIdIndex) {
       case 336922:
         return 76463;
       case 337028:
@@ -152,24 +172,30 @@ public final class EquipmentBuilder {
       case 337124:
         return 76468;
       default:
-        return var0;
+        return realItemRowIdIndex;
     }
   }
 
-  public static byte[] extractEquipInfoContainer(byte[] var0) {
-    if (var0 != null && var0.length >= 32) {
-      int var1 = var0[0] & 255 | (var0[1] & 255) << 8;
-      int var2 = 2 + var1 * 2 + 4;
-      if (var2 + 2 > var0.length) {
+  public static byte[] extractEquipInfoContainer(byte[] payload) {
+    if (payload != null && payload.length >= 32) {
+      int number = payload[0] & 255 | (payload[1] & 255) << 8;
+      int currentNumber = 2 + number * 2 + 4;
+      if (currentNumber + 2 > payload.length) {
         return null;
       } else {
-        int var3 = var0[var2] & 255 | (var0[var2 + 1] & 255) << 8;
-        var2 += 2 + var3 * 2;
-        if (var2 + 4 > var0.length) {
+        int localNumber = payload[currentNumber] & 255 | (payload[currentNumber + 1] & 255) << 8;
+        currentNumber += 2 + localNumber * 2;
+        if (currentNumber + 4 > payload.length) {
           return null;
         } else {
-          int var4 = var0[var2] & 255 | (var0[var2 + 1] & 255) << 8 | (var0[var2 + 2] & 255) << 16 | (var0[var2 + 3] & 255) << 24;
-          return (var4 & 65535) == 61345 && (var4 >>> 16 & 65535) == 52878 ? Arrays.copyOfRange(var0, var2, var0.length) : null;
+          int number2 =
+              payload[currentNumber] & 255
+                  | (payload[currentNumber + 1] & 255) << 8
+                  | (payload[currentNumber + 2] & 255) << 16
+                  | (payload[currentNumber + 3] & 255) << 24;
+          return (number2 & 65535) == 61345 && (number2 >>> 16 & 65535) == 52878
+              ? Arrays.copyOfRange(payload, currentNumber, payload.length)
+              : null;
         }
       }
     } else {
@@ -177,17 +203,19 @@ public final class EquipmentBuilder {
     }
   }
 
-  private static int readU32(byte[] var0, int var1) {
-    return var0[var1] & 0xFF | (var0[var1 + 1] & 0xFF) << 8 | (var0[var1 + 2] & 0xFF) << 16 | (var0[var1 + 3] & 0xFF) << 24;
+  private static int readU32(byte[] payload, int offset) {
+    return payload[offset] & 0xFF
+        | (payload[offset + 1] & 0xFF) << 8
+        | (payload[offset + 2] & 0xFF) << 16
+        | (payload[offset + 3] & 0xFF) << 24;
   }
 
-  private static void writeWstr(ByteArrayOutputStream var0, String var1) {
-    byte[] var2 = (var1 + "\u0000").getBytes(StandardCharsets.UTF_16LE);
-    var0.write(var2.length / 2 & 0xFF);
-    var0.write(var2.length / 2 >> 8 & 0xFF);
-    var0.writeBytes(var2);
+  private static void writeWstr(ByteArrayOutputStream payloadStream, String writeWstrKey) {
+    byte[] payload = (writeWstrKey + "\u0000").getBytes(StandardCharsets.UTF_16LE);
+    payloadStream.write(payload.length / 2 & 0xFF);
+    payloadStream.write(payload.length / 2 >> 8 & 0xFF);
+    payloadStream.writeBytes(payload);
   }
 
-  public static record Location(int kind, int tab, int slotIndex, long serial) {
-  }
+  public static record Location(int kind, int tab, int slotIndex, long serial) {}
 }

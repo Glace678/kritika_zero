@@ -1,0 +1,95 @@
+# Phase 10 Task 1: convex geometry and continuous collision
+
+> Timing in this chapter and the adjacent plots predates the final Java layout and C++ node clipping changes. See [release measurements](../verification/GEOMETRY_PERFORMANCE.md) for all six complete runs, including slow cases and unsupported thresholds.
+
+## Runtime contract
+
+All positions, distances, capsule radii and support offsets are in metres. Velocity is m/s, angular speed rad/s, and sweep time seconds. A `Motion` is a local convex shape, world pivot, world linear velocity, world rotation axis, initial angle and constant angular speed. Use a full-dimensional shape to ask for an MTV; coplanar or collinear hulls still have meaningful distance and may touch without volumetric penetration. No transforms change scale during the interval.
+
+- `LegacySweptScene` preserves original gameplay authority. The BVH only picks candidates; each candidate is evaluated by the existing `SweptColliderCCD.first`. It preserves the legacy stationary-component threshold, endpoint semantics, original contact normal and list-order tie behavior. The scene is immutable; rebuild after edits. Reuse a caller-owned workspace on a single thread, or use the allocating overload for thread isolation.
+- `StaticConvexScene.firstContact` is the separate opt-in convex engine. Its broad phase sweeps a pivot-centred box with half extents equal to the maximum pivot radius plus clearance. Rotating support shapes fit inside this bound at every time. Its narrow phase is CA/GJK. To test a ray against actual convex shapes, use a point mover. It reports the earliest **safe** stopping time among candidates; it does not replace legacy authority silently.
+- Distinguish `CLEAR`, `CONTACT` (distance upper bound within the clearance band), and `POTENTIAL_CONTACT` (stop safely, but that sample alone is not confirmation). `bracketedContact` optionally carries a later in-band witness. Never report an unwitnessed interval as an exact impact or move a body to the later witness.
+- `Epa.penetration` takes the same support oracle and a GJK result. A successful result is an interval, `[lowerDepth, upperDepth]`, and an outward unit normal of A−B. Translation of A in the **negative** normal direction by the upper depth is the exact-arithmetic separation distance along that chosen axis. Do not use the lower depth as a guaranteed push-out. Under a degenerate seed, non-simple horizon, duplicate support or exhausted refinement budget, read its explicit status rather than assuming a depth of zero.
+
+## 1. Support and closest point
+
+For nonempty compact convex A and B, let K = A − B. The real distance between A and B is
+`min { ||p|| : p ∈ K }`. Since the two maximizations are independent, in direction n,
+`h_K(n) = h_A(n) + h_B(-n)` and a witness is `s_A(n) − s_B(-n)`.
+A box takes the signed extreme on each axis; a capsule adds the segment endpoint of maximum projection and the sphere extreme `r n/||n||`; a convex hull takes the greatest vertex projection. For a rotation, pull n back by the inverse rotation, query the local shape, then rotate the witness forward. The two pivot positions are subtracted separately so a common world translation cancels once.
+
+For a simplex, minimize `||Σ λ_i p_i||²` with nonnegative weights summing to 1. Every minimizer is in the relative interior of the feature consisting of its positive-weight vertices. Taking derivatives in that feature's tangent directions gives orthogonal projection onto its affine span:
+
+1. **Point**: take p.
+2. **Segment** from a toward b: put e = b−a. Orthogonality to e gives `t = −(a·e)/(e·e)`. Accept a strict interior point only for `0<t<1` and nonzero e; the other cases are represented by competing point features. Compute the projected point as `e×(a×e)/||e||²`, avoiding direct subtraction of nearly cancelling parallel components.
+3. **Triangle** with edges e, f at a: set n = e×f. If n is nonzero, the plane point is `n(a·n)/||n||²`. The barycentric weights for e and f are `((-a)×f)·n/||n||²` and `(e×(-a))·n/||n||²`; normal offsets vanish in these cross–dot expressions. Require both weights and their remaining complement to be positive. Degenerate planes fall back to edges and points.
+4. **Tetrahedron**: the affine projection is the origin. Accept it only if the signed determinants with each vertex replaced by the origin have the same nonzero sign as the original determinant. These are the four Cramer numerators, so this is the strict positive-barycentric test. A coplanar, zero-volume or boundary case is captured by competing proper features.
+
+Enumerating all nonempty subsets (at most 15) and selecting the least squared norm is the active-set Voronoi decomposition. Repeated vertices do not require arbitrary orientation choices. Rankings and metric projections are binary64 computations; only the orientation sign predicates have the filtered exact fallback described below.
+
+Let p be the closest point of the current simplex and U = ||p|| > 0. With n = p/U, querying w = s_K(−n) yields `g = n·w = min_{x∈K} n·x`. By Cauchy–Schwarz, any positive g is a lower bound on distance, and U is an upper bound because p belongs to K. Report the best observed separating plane and stop when the bracket is tight. If U is within tolerance, the result is near or intersecting, not automatically penetrating.
+
+If `U−g>0`, the squared distance on p+t(w−p) has negative derivative at t=0, so adding w strictly improves the projection in exact arithmetic. This also proves finite-tolerance termination in the ideal oracle model even for smooth supports: if p and w are within radius M of the origin, `||w−p||≤2M`. A nonterminal step with `U>ε` and `U−g>ε` has `q=p·(p−w)>ε²`. Minimizing along the segment decreases squared distance by at least `min(ε², ε⁴/(4M²))`. This positive amount cannot be spent infinitely from the initial bound M². In production, exact duplicates, failure of strict monotonicity, or 64 iterations exhaust the search as `UNRESOLVED` unless a valid near/separated criterion has already fired. These guards are operational limits, not mathematical convergence certificates.
+
+## 2. EPA and orientation
+
+With 0 strictly in the interior of K, the separation depth is the radius of the largest origin-centred ball contained in K, or `min_{||n||=1} h_K(n)`. The seed consists of four actual support points and is accepted only when the origin strictly lies inside the tetrahedron. Sampled directions include both signs of the simplex face normal and the 26 lattice directions around the origin. No interior seed is not proof of no penetration: finite directional seeding and a barycentric safety margin can miss an extremely thin or poorly oriented overlap.
+
+An inner convex hull P keeps outward triangular faces with nonnegative signed face distances. Its nearest face has distance L from the origin. The ball with radius L lies inside P and hence inside K; therefore L is a lower bound on depth. If n is the outward normal of this face, `h_K(n)` is an upper bound on depth and a separating translation magnitude along −n. Stop when this support gap is at most the requested depth tolerance.
+
+When the new point lies outside P, the faces facing it form a disk in a convex polyhedron. Opposite directed edges shared by two visible faces cancel; the remaining edges make the silhouette boundary. Removing the disk and stitching its single loop to the new vertex replaces one disk with another. Thus each edge still has two oppositely oriented uses and the surface remains a sphere, with `V−E+F=2`. In both implementations each expansion checks the single loop, both directions per edge, and Euler's identity (counting only vertices referenced by surviving faces) before accepting the new hull. This rejects topology damage rather than returning a bogus MTV.
+
+For a finite-vertex support oracle each accepted outside support adds a new point, so exact refinement terminates at or before exhaustion of the finite vertex set. For curved shapes, the support gap certifies the answer when it closes; the implementation does not claim bounded 256-step convergence for every curve or conditioning. When capped, it returns a bracket with `UNRESOLVED`.
+
+The face visibility test is the sign of `((B−A)×(C−A))·(D−A)`. A fast filter accepts only an estimate whose magnitude exceeds `2⁻⁴⁸` times the sum of absolute determinant products. At ordinary normal exponent scales this is conservative: each triple product has three rounded differences and two rounded products, and the final combination adds at most four further roundings on a term's path. Their accumulated first-order relative bound is less than `10u`, with `u=2⁻⁵³`; the implemented threshold is `32u` and also leaves slack for approximating the permanent. Near cancellation, recompute original coordinate differences as Two-Sum expansions, split every product into the rounded high word plus the FMA residual, and accumulate with Grow-Expansion. The highest nonzero expansion word determines the sign in the supported exponent range. Exact here means the sign of the **represented binary64 input coordinates**, not of an unavailable original real-valued asset; intermediate overflow/underflow is outside the proof. The exact orientation path is also used for tetrahedron containment. The signed metric distances and normalized face normals remain approximate.
+
+## 3. Conservative advancement and tunnelling
+
+Every material point of body A at a distance at most r_A from its pivot has instantaneous rotational speed at most `|ω_A| r_A`; likewise for B. In a fixed world direction n, the minimum projection of A−B is a lower separating distance. Over an additional duration s, rotation can decrease that minimum by at most `s (|ω_A|r_A+|ω_B|r_B)` (take the bound for every pair of material points, then the minimum). Relative translation contributes exactly `s (v_A−v_B)·n`. Thus a separating gap g cannot close faster than
+`C = |ω_A|r_A+|ω_B|r_B − (v_A−v_B)·n`.
+This is tighter than the typical isotropic bound replacing the translation term with `||v_A−v_B||`.
+
+When `g>ε` and `C>0`, for every `0≤s<(g−ε)/C` that fixed support plane still proves separation by more than ε. If C≤0 and g>ε, the plane cannot close in the remaining interval. By induction, no series of these steps jumps over the first proximity event in the ideal arithmetic model. Exhaustion or stalling does not certify clearance. A later witness samples actual upper distance within ε: if present, the safe stopping time and witness delimit the first proximity event. Tangent or disconnected contact intervals can lack a witness; retain the conservative earlier limit rather than extrapolate.
+
+The binary64 code rounds the final lower/speed/step/time operations in the safe direction with nextDown/nextUp. This is **not** a full interval-certified floating-point implementation for arbitrary coordinate exponents or custom support oracles: point rotation, projection, dot products and support construction already have rounding errors. Exact no-tunnelling is conditional on valid support and speed bounds in the operating domain; finite-domain validation evidence is listed below. Geometric t*=0-distance and ε-proximity time are not identical; incidence angle controls the time difference (there is no uniform epsilon-to-time conversion near tangency).
+
+## 4. SAH and legacy preservation
+
+For uniformly oriented rays hitting a box, the probability to hit a child approximates the ratio of child to parent surface areas. The estimated split cost after multiplication by parent area is `A_parent + N_left A_left + N_right A_right`, against leaf cost `N A_parent`. For each of three centroid axes we place primitive IDs into 16 bins, accumulate prefix/suffix bounds, and select the cheapest nonempty boundary. Degenerate spans and uneconomical splits become leaves. The original IDs never change. Both build and traverse use explicit stacks. Front-first traversal narrows the time window after a nearer hit; slabs test inclusive contact including t=0 and the terminal time.
+
+Build time is O(N log N) for balanced tree depth and O(N²) in the worst skew; visits are approximately O(log N+k) for typical local queries with k candidate primitives and well-separated partitions, **not a universal guarantee**. Fully overlapping bounds and long sweeps can require O(N) work. This is fundamental: a layout with many mutually covering primitives can force inspection of every candidate.
+
+Legacy compatibility follows because its exact set of slab hits is a subset of the inclusive broad-phase candidates using identical extent arithmetic and the same stationary threshold. Internal AABBs contain their descendant boxes. For finite ordinary coordinates and signed velocities, monotonic addition/subtraction/division preserves the broad-phase slab containment. Candidate tests reuse the original code and ties sort by time, then legacy ID, then original list order. A false broad-phase hit cannot affect game state. The new convex path instead uses conservative pivot-radius expansion, then support queries.
+
+## Reproduction and evidence
+
+From the server repository, use `bash tools/p10_geometry_verify.sh /path/to/results` with Java/Javac 21+, GCC 14 (or a compatible C++20 compiler with correctly rounded FMA and no fast-math), Python 3.10+ and matplotlib for PNG/SVG output. The C++ CPU benchmark uses Linux's per-thread CPU clock. The verification is offline and does not write game state. Build outputs and cases are isolated under `TMPDIR`; the result-directory contains the structured evidence. The binaries do not share runtime math code.
+
+- `adversarial.json`: 50,000 deterministic cases in ten analytic strata. Cases include 1–3 nm gaps, coplanar sets with duplicate vertices, an exactly grazing sphere path, 1000 m/s translational sweeps and rotating sweeps with the same 1000 m/s translation, as well as box/hull, capsule/hull and OBB/capsule geometry. The independent oracles use known support planes, 34-digit Decimal trigonometric series and roots, or exact interval/radius formulas. The file reports Java/C++ absolute errors, bit-match counts, GJK statuses, depth and contact/witness status. Distances in these bounded families are not a validation of all numerically difficult scenes.
+- `orientation_oracle.json`: 10,000 exact rational sign comparisons with coplanar, collinear and near-plane points. This exercises the 3-D predicate, not the separate task's 2-D incircle tests.
+- Java end-to-end test `Phase10GeometrySceneRegression` hits an actual rotated narrow-phase box after rejecting a nearer curved shape's broad-phase false positive; it also covers clear impact horizons.
+- Java integration regression `Phase10GeometryLegacyRegression` compares complete hit records for 10,000 seeded queries plus eight boundaries; both reference and candidate use the original server sweep authority.
+- `bvh_benchmark.json`, `bvh_p99_scaling` and `bvh_node_scaling` show true wall and CPU-clock tails and structural work. Each size/language/workload/clock has 768 unique queries repeated over five timed rounds, exact nearest hit/ID comparison with the linear pass, and explicit warmup. Small, local (0.7–3 m) and long (4–120 m) sweeps mix rays, AABB movers, diagonal paths and misses. Timing uses un-subtracted simple stopwatch measurements on a shared Linux host. The grid/layout is seeded synthetic, not a server-world deployment measurement. Refer to the raw data for workload-specific attainment of the 30× target, not to a blanket asymptotic or SLO claim.
+
+## Scope limits
+
+No Windows build, Windows real-machine benchmark, arbitrary world asset ingestion, deforming convex shapes, arbitrary-precision metric distance or cross-ISA bit identity is claimed. The original server configuration currently supplies no solid colliders by default; the legacy adapter accelerates loaded static solids without inventing map fixtures. The new convex scene is available to callers but not implicitly enabled for movement/combat policy.
+
+## Measured checkpoint
+
+The main verifier exited 0 on Linux with Zulu OpenJDK 25.0.5.1 targeting Java 21 and GCC 14.2.0. All 50,000 fixture distances matched bit-for-bit across the two implementations. There were 36,332 separated and 13,668 near/intersecting initial GJK classifications per kernel and no unresolved initial distances. Of 32,009 predicted proximity events, 32,009 had a witness at or within 0.7 ns after the conservative stopping time; all other 17,991 cases cleared. Maximum Java/C++ time difference was 5.0e-16 s. Maximum analytic distance and proximity-time errors were 4.13e-13 m and 1.46e-11 s. All 11,980 requested EPA depths converged; maximum analytic depth error was 3.96e-8 m. Exact geometric sphere tangencies at the 1,000 m/s speed can be stopped at most about 4.49 ns early in this suite because the 1e-11 m proximity band activates before geometric zero distance. That is not language disagreement. The 10,000 rational orientation tests produced no sign disagreement.
+
+At N=10,000, the recorded benchmark had the following P99 ratios (linear/BVH). The bid to **guarantee 30× on every workload and timing mode was not met**:
+
+| Workload | Java wall | C++ wall | Java thread CPU | C++ thread CPU |
+|---|---:|---:|---:|---:|
+| Local | 42.35× | 28.55× | 9.78× | 32.64× |
+| Long | 11.13× | 82.31× | 4.36× | 31.44× |
+
+The JVM timings use synchronous C2 compilation with a warmed threshold (`-Xbatch -XX:-TieredCompilation -XX:CompileThreshold=500`), while reported times include un-subtracted stopwatch overhead and normal shared-host interference. At N=10,000 the local BVH averaged 22.96 node tests and 2.53 primitive slab tests; the long workload averaged 40.00 node tests and 10.14 primitive slab tests. Linear traversed all 10,000 primitive bounds per query. Exact IDs/times agreed per query for each implementation's tree/linear pair, and hit counts and work counts agreed across languages.
+
+An additional C++ ASan+UBSan build (`-O1 -g1 -fsanitize=address,undefined -fno-sanitize-recover=all`) passed 1,000 mixed oracle cases with no sanitizer errors. LeakSanitizer itself could not run under the container's traced process environment (ptrace restriction), so this run used `ASAN_OPTIONS=detect_leaks=0` and makes no leak-check claim.
+
+The supplemental wall-clock replays are stored separately rather than substituted into the primary benchmark: two C++ short-range replays pinned to CPU 8 measured 277.06× and 62.46× at 10,000 primitives; the independent warmed Java replay measured 140.21× local and 6.88× long. Thus the local P99 target has been observed in both kernels, while the same number is not stable across workloads or shared-host samples. CPU 8 was within the process affinity mask; it was not a guaranteed dedicated physical core.
+
+In `adversarial.json`, GJK states 0/1/2 mean separated/near-or-intersecting/unresolved; CCD states 0/1/2 mean contact/clear/potential-contact. EPA status 0 means converged. A potential-contact record with an independent later witness is a bracket, not an overlap at its earlier safe time.

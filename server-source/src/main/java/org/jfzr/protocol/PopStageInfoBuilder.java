@@ -10,73 +10,73 @@ public final class PopStageInfoBuilder {
   private static final int CONTAINER_ARRAY = 14652;
   private static final int ALGO_LZ4 = 1;
 
-  private PopStageInfoBuilder() {
+  private PopStageInfoBuilder() {}
+
+  public static byte[] buildSetPopStageInfos(List<String> entries) {
+    byte[] currentRawPayload = rawPayload(entries);
+    byte[] currentLz4LiteralOnly = lz4LiteralOnly(currentRawPayload);
+    PacketWriter packetWriter = new PacketWriter();
+    packetWriter.u16(53112);
+    packetWriter.u16(52878);
+    packetWriter.u32(1L);
+    packetWriter.u16(34637);
+    packetWriter.u16(14652);
+    packetWriter.u32((long) currentRawPayload.length);
+    packetWriter.u8(1);
+    packetWriter.bytes(currentLz4LiteralOnly);
+    return packetWriter.toByteArray();
   }
 
-  public static byte[] buildSetPopStageInfos(List<String> var0) {
-    byte[] var1 = rawPayload(var0);
-    byte[] var2 = lz4LiteralOnly(var1);
-    PacketWriter var3 = new PacketWriter();
-    var3.u16(53112);
-    var3.u16(52878);
-    var3.u32(1L);
-    var3.u16(34637);
-    var3.u16(14652);
-    var3.u32((long)var1.length);
-    var3.u8(1);
-    var3.bytes(var2);
-    return var3.toByteArray();
-  }
+  public static byte[] buildAvailableStartStageResult(List<String> entries) {
+    PacketWriter packetWriter = new PacketWriter();
+    packetWriter.fieldTag("AvailableStartStageResult");
+    packetWriter.u16(14652);
+    List currentEntries = entries == null ? List.of() : entries;
+    packetWriter.u32((long) currentEntries.size());
 
-  public static byte[] buildAvailableStartStageResult(List<String> var0) {
-    PacketWriter var1 = new PacketWriter();
-    var1.fieldTag("AvailableStartStageResult");
-    var1.u16(14652);
-    List var2 = var0 == null ? List.of() : var0;
-    var1.u32((long)var2.size());
-
-    for (String var4 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var2)) {
-      if (var4 != null && !var4.isBlank()) {
-        var1.bytes(RoleListBuilder.wstr(var4));
+    for (String text : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (currentEntries)) {
+      if (text != null && !text.isBlank()) {
+        packetWriter.bytes(RoleListBuilder.wstr(text));
       }
     }
 
-    return var1.toByteArray();
+    return packetWriter.toByteArray();
   }
 
-  public static byte[] rawPayload(List<String> var0) {
-    ByteArrayOutputStream var1 = new ByteArrayOutputStream();
-    PacketWriter var2 = new PacketWriter().u32(var0 == null ? 0L : (long)var0.size());
-    var1.writeBytes(var2.toByteArray());
-    if (var0 != null) {
-      for (String var4 : var0) {
-        if (var4 != null && !var4.isBlank()) {
-          var1.writeBytes(RoleListBuilder.wstr(var4));
+  public static byte[] rawPayload(List<String> entries) {
+    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream();
+    PacketWriter packetWriter =
+        new PacketWriter().u32(entries == null ? 0L : (long) entries.size());
+    payloadStream.writeBytes(packetWriter.toByteArray());
+    if (entries != null) {
+      for (String text : entries) {
+        if (text != null && !text.isBlank()) {
+          payloadStream.writeBytes(RoleListBuilder.wstr(text));
         }
       }
     }
 
-    return var1.toByteArray();
+    return payloadStream.toByteArray();
   }
 
-  public static byte[] lz4LiteralOnly(byte[] var0) {
-    int var1 = var0 == null ? 0 : var0.length;
-    ByteArrayOutputStream var2 = new ByteArrayOutputStream(var1 + 16);
-    int var3 = Math.min(15, var1) << 4;
-    var2.write(var3);
-    int var4 = var1 - Math.min(15, var1);
-    int var5 = 0;
+  public static byte[] lz4LiteralOnly(byte[] payload) {
+    int number = payload == null ? 0 : payload.length;
+    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(number + 16);
+    int currentNumber = Math.min(15, number) << 4;
+    payloadStream.write(currentNumber);
+    int localNumber = number - Math.min(15, number);
+    int number2 = 0;
 
-    while (var4 > 0 && var5++ < 1024) {
-      int var6 = Math.min(255, var4);
-      var2.write(var6);
-      var4 -= var6;
+    while (localNumber > 0 && number2++ < 1024) {
+      int number3 = Math.min(255, localNumber);
+      payloadStream.write(number3);
+      localNumber -= number3;
     }
 
-    if (var1 > 0) {
-      var2.writeBytes(var0);
+    if (number > 0) {
+      payloadStream.writeBytes(payload);
     }
 
-    return var2.toByteArray();
+    return payloadStream.toByteArray();
   }
 }

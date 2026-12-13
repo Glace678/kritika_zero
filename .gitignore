@@ -38,3 +38,4 @@ __pycache__/
 *.py[cod]
 .DS_Store
 Thumbs.db
+!/docs/phase10/

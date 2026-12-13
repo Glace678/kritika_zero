@@ -16,18 +16,29 @@ public final class WriteTxn implements AutoCloseable {
   }
 
   private void execute(String sql) throws SQLException {
-    try (Statement s = connection.createStatement()) { s.execute(sql); }
+    try (Statement statement = connection.createStatement()) {
+      statement.execute(sql);
+    }
   }
 
   public void commit() throws SQLException {
-    if (!active) throw new SQLException("Already finished");
+    if (!active) {
+      throw new SQLException("Already finished");
+    }
+
     execute("COMMIT");
     active = false;
   }
 
   public void rollback() throws SQLException {
-    if (active) { execute("ROLLBACK"); active = false; }
+    if (active) {
+      execute("ROLLBACK");
+      active = false;
+    }
   }
 
-  @Override public void close() throws SQLException { rollback(); }
+  @Override
+  public void close() throws SQLException {
+    rollback();
+  }
 }

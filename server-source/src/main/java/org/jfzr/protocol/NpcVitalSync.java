@@ -9,60 +9,73 @@ import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 
 public final class NpcVitalSync {
-  private NpcVitalSync() {
-  }
+  private NpcVitalSync() {}
 
-  public static Packet rewrite(GameContext var0, Session var1, Packet var2) {
-    if (var1 != null && !var1.villageEntry() && (var2.opcode() == 63236 || var2.opcode() == 27988)) {
-      String var3;
-      int var4;
-      int var5;
-      if (var2.opcode() == 63236) {
-        if (var2.body().length < 36) {
-          return var2;
+  public static Packet rewrite(GameContext gameContext, Session clientSession, Packet packet) {
+    if (clientSession != null
+        && !clientSession.villageEntry()
+        && (packet.opcode() == 63236 || packet.opcode() == 27988)) {
+      String text;
+      int number;
+      int currentNumber;
+      if (packet.opcode() == 63236) {
+        if (packet.body().length < 36) {
+          return packet;
         }
 
-        int var6 = (int)new PacketReader(var2.body()).u32();
-        List var7 = var1.baseNpcIds();
-        if (var7.isEmpty()) {
-          var7 = var0.stageInfos().baseNpcs(var1.currentStage(), var1.combatSector());
+        int localNumber = (int) new PacketReader(packet.body()).u32();
+        List entries = clientSession.baseNpcIds();
+        if (entries.isEmpty()) {
+          entries =
+              gameContext
+                  .stageInfos()
+                  .baseNpcs(clientSession.currentStage(), clientSession.combatSector());
         }
 
-        if (var6 < 0 || var6 >= var7.size()) {
-          return var2;
+        if (localNumber < 0 || localNumber >= entries.size()) {
+          return packet;
         }
 
-        var3 = (String)var7.get(var6);
-        var4 = 20;
-        var5 = 28;
+        text = (String) entries.get(localNumber);
+        number = 20;
+        currentNumber = 28;
       } else {
-        PacketReader var17 = new PacketReader(var2.body());
-        var3 = QuestCodec.readString(var17);
+        PacketReader packetReader = new PacketReader(packet.body());
+        text = QuestCodec.readString(packetReader);
 
-        for (int var19 = 0; var19 < 3; var19++) {
-          QuestCodec.readString(var17);
+        for (int index = 0; index < 3; index++) {
+          QuestCodec.readString(packetReader);
         }
 
-        var5 = var17.position() + 16;
-        var4 = var17.position() + 28;
+        currentNumber = packetReader.position() + 16;
+        number = packetReader.position() + 28;
       }
 
-      OptionalLong var18 = new NpcVitalDao(var0.database()).maximum(var3, var1.currentStage());
-      if (var18.isEmpty()) {
-        return var2;
+      OptionalLong optionalLong =
+          new NpcVitalDao(gameContext.database()).maximum(text, clientSession.currentStage());
+      if (optionalLong.isEmpty()) {
+        return packet;
       } else {
-        byte[] var20 = (byte[])var2.body().clone();
-        ByteBuffer var8 = ByteBuffer.wrap(var20).order(ByteOrder.LITTLE_ENDIAN);
-        long var9 = var8.getLong(var4);
-        long var11 = var8.getLong(var5);
-        long var13 = var18.getAsLong();
-        long var15 = var9 > 0L ? Math.min(var13, Math.max(0L, (long)((double)var13 * (double)var11 / (double)var9))) : var13;
-        var8.putLong(var4, var13);
-        var8.putLong(var5, var15);
-        return new Packet(var2.opcode(), var20);
+        byte[] clone = (byte[]) packet.body().clone();
+        ByteBuffer buffer = ByteBuffer.wrap(clone).order(ByteOrder.LITTLE_ENDIAN);
+        long identifier = buffer.getLong(number);
+        long currentIdentifier = buffer.getLong(currentNumber);
+        long asLong = optionalLong.getAsLong();
+        long localIdentifier =
+            identifier > 0L
+                ? Math.min(
+                    asLong,
+                    Math.max(
+                        0L,
+                        (long)
+                            ((double) asLong * (double) currentIdentifier / (double) identifier)))
+                : asLong;
+        buffer.putLong(number, asLong);
+        buffer.putLong(currentNumber, localIdentifier);
+        return new Packet(packet.opcode(), clone);
       }
     } else {
-      return var2;
+      return packet;
     }
   }
 }

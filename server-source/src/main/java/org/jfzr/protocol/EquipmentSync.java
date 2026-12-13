@@ -7,95 +7,112 @@ import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.session.Session;
 
 public final class EquipmentSync {
-  private EquipmentSync() {
+  private EquipmentSync() {}
+
+  public static EquipmentCodec.Weapon weapon(EquipmentSnapshot equipmentSnapshot) {
+    EquipmentSnapshot.Item item = equipmentSnapshot.mainWeapon();
+    return item == null ? null : wireItem(item);
   }
 
-  public static EquipmentCodec.Weapon weapon(EquipmentSnapshot var0) {
-    EquipmentSnapshot.Item var1 = var0.mainWeapon();
-    return var1 == null ? null : wireItem(var1);
-  }
-
-  public static EquipmentCodec.Weapon wireItem(EquipmentSnapshot.Item var0) {
+  public static EquipmentCodec.Weapon wireItem(EquipmentSnapshot.Item item) {
     return new EquipmentCodec.Weapon(
-      var0.itemHash(),
-      var0.serial(),
-      var0.stackCount(),
-      var0.grade(),
-      var0.durability(),
-      var0.maxDurability(),
-      var0.enhanceLevel(),
-      var0.status(),
-      var0.enhanceFactors()
-    );
+        item.itemHash(),
+        item.serial(),
+        item.stackCount(),
+        item.grade(),
+        item.durability(),
+        item.maxDurability(),
+        item.enhanceLevel(),
+        item.status(),
+        item.enhanceFactors());
   }
 
-  private static Map<Integer, EquipmentCodec.Weapon> allItems(EquipmentSnapshot var0) {
-    TreeMap var1 = new TreeMap();
+  private static Map<Integer, EquipmentCodec.Weapon> allItems(EquipmentSnapshot equipmentSnapshot) {
+    TreeMap sortedLookup = new TreeMap();
 
-    for (EquipmentSnapshot.Item var3 : var0.items()) {
-      if (var1.put(var0.slotIndex(var3.slot()), wireItem(var3)) != null) {
+    for (EquipmentSnapshot.Item item : equipmentSnapshot.items()) {
+      if (sortedLookup.put(equipmentSnapshot.slotIndex(item.slot()), wireItem(item)) != null) {
         throw new IllegalArgumentException("Duplicate equipped BASIC slot");
       }
     }
 
-    return var1;
+    return sortedLookup;
   }
 
-  private static Map<Integer, EquipmentCodec.Weapon> actorItems(EquipmentSnapshot var0) {
-    Map var1 = allItems(var0);
-    if (var0.mainWeapon() == null) {
-      var1.put(0, null);
+  private static Map<Integer, EquipmentCodec.Weapon> actorItems(
+      EquipmentSnapshot equipmentSnapshot) {
+    Map lookup = allItems(equipmentSnapshot);
+    if (equipmentSnapshot.mainWeapon() == null) {
+      lookup.put(0, null);
     }
 
-    return var1;
+    return lookup;
   }
 
-  public static Packet delta(EquipmentSnapshot var0, String var1, int var2, String var3, boolean var4) {
-    EquipmentSnapshot.Item var5 = var0.item(var3);
-    Map var6 = Map.of("Key", Map.of("Tab", 0L, "Slot", (long)var0.slotIndex(var3)), "Value", InventoryItemBusiness.equipped(var5));
-    return new Packet(
-      19427,
-      ActorInventoryNativeCodec.encode(
-        19427,
+  public static Packet delta(
+      EquipmentSnapshot equipmentSnapshot,
+      String deltaKey,
+      int deltaIndex,
+      String slotIndex,
+      boolean enabled) {
+    EquipmentSnapshot.Item item = equipmentSnapshot.item(slotIndex);
+    Map lookup =
         Map.of(
-          "PlayerId",
-          var1,
-          "Serial",
-          Integer.toUnsignedLong(var2),
-          "EquipmentChangeType",
-          var4 ? "EQUIP" : "UNEQUIP",
-          "EquipInfo",
-          List.of(var6),
-          "OldSubAvatarSlots",
-          List.of(),
-          "NewSubAvatarSlots",
-          List.of(),
-          "AvatarSetVisualEffectInfos",
-          List.of()
-        )
-      )
-    );
+            "Key",
+            Map.of("Tab", 0L, "Slot", (long) equipmentSnapshot.slotIndex(slotIndex)),
+            "Value",
+            InventoryItemBusiness.equipped(item));
+    return new Packet(
+        19427,
+        ActorInventoryNativeCodec.encode(
+            19427,
+            Map.of(
+                "PlayerId",
+                deltaKey,
+                "Serial",
+                Integer.toUnsignedLong(deltaIndex),
+                "EquipmentChangeType",
+                enabled ? "EQUIP" : "UNEQUIP",
+                "EquipInfo",
+                List.of(lookup),
+                "OldSubAvatarSlots",
+                List.of(),
+                "NewSubAvatarSlots",
+                List.of(),
+                "AvatarSetVisualEffectInfos",
+                List.of())));
   }
 
-  public static Packet rewrite(Session var0, Packet var1) {
-    EquipmentSnapshot var2 = var0.equipmentSnapshot();
-    if (var2 == null) {
-      return var1;
+  public static Packet rewrite(Session clientSession, Packet packet) {
+    EquipmentSnapshot equipmentSnapshot = clientSession.equipmentSnapshot();
+    if (equipmentSnapshot == null) {
+      return packet;
     } else {
-      return switch (var1.opcode()) {
-        case 19427 -> !EquipmentCodec.equipmentChangeType(var1.body()).equals("INVALIDATE")
-        ? var1
-        : new Packet(var1.opcode(), EquipmentCodec.patchSetEquipmentSlots(var1.body(), actorItems(var2)));
-        case 48117 -> new Packet(var1.opcode(), EquipmentCodec.patchPlayerEquipment(var1.body(), allItems(var2)));
-        case 56648 -> new Packet(var1.opcode(), EquipmentBuilder.build(var0.account(), playerName(var1.body()), var2));
-        default -> var1;
+      return switch (packet.opcode()) {
+        case 19427 ->
+            !EquipmentCodec.equipmentChangeType(packet.body()).equals("INVALIDATE")
+                ? packet
+                : new Packet(
+                    packet.opcode(),
+                    EquipmentCodec.patchSetEquipmentSlots(
+                        packet.body(), actorItems(equipmentSnapshot)));
+        case 48117 ->
+            new Packet(
+                packet.opcode(),
+                EquipmentCodec.patchPlayerEquipment(packet.body(), allItems(equipmentSnapshot)));
+        case 56648 ->
+            new Packet(
+                packet.opcode(),
+                EquipmentBuilder.build(
+                    clientSession.account(), playerName(packet.body()), equipmentSnapshot));
+        default -> packet;
       };
     }
   }
 
-  private static String playerName(byte[] var0) {
-    Object[] var1 = RoleListBuilder.readWstr(var0, 0);
-    Object[] var2 = RoleListBuilder.readWstr(var0, (Integer)var1[1]);
-    return (String)var2[0];
+  private static String playerName(byte[] payload) {
+    Object[] arguments = RoleListBuilder.readWstr(payload, 0);
+    Object[] currentArguments = RoleListBuilder.readWstr(payload, (Integer) arguments[1]);
+    return (String) currentArguments[0];
   }
 }

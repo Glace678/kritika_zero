@@ -1,15 +1,21 @@
 package org.jfzr.balance;
+
 import java.sql.*;
 
-/** Read-only projection of imported product rows. Both quote and debit select the same projection.
- * Previously listed items retain their original price, restrictions and currency flags. */
+/**
+ * Read-only projection of imported product rows. Both quote and debit select the same projection.
+ * Previously listed items retain their original price, restrictions and currency flags.
+ */
 public final class SoloCatalogPolicy {
-  private SoloCatalogPolicy(){}
-  public static final String VIEW="solo_track3_catalog_v1";
-  public static void install(Connection c)throws SQLException{
+  private SoloCatalogPolicy() {}
+
+  public static final String VIEW = "solo_track3_catalog_v1";
+
+  public static void install(Connection connection) throws SQLException {
     // SQLite allows an ordinary view to reference its inputs before first-time content imports.
     // No game-supplied catalog rows are rewritten, nor do we duplicate all 48k rows in a mirror.
-    String eligible="""
+    String eligible =
+        """
       p.on_shelf=0 AND i.row_id IS NOT NULL AND p.item_row_id>0 AND p.item_count BETWEEN 1 AND 9999
       AND p.oid_product BETWEEN 1 AND 4294967295 AND p.product_type=1 AND p.is_cash_usable=1
       AND p.purchase_interval=0 AND COALESCE(p.expire_product,0)=0 AND COALESCE(p.is_buyable_vip,0)=0
@@ -20,7 +26,8 @@ public final class SoloCatalogPolicy {
       AND COALESCE(NULLIF(trim(p.product_name),''),NULLIF(trim(i.Name_cn),'')) IS NOT NULL
       AND COALESCE(NULLIF(trim(i.IconPath),''),NULLIF(trim(i.IconPathByGrade_value),'')) IS NOT NULL
       """;
-    String pricing="""
+    String pricing =
+        """
       CASE WHEN p.category='AVATAR' THEN 72 WHEN p.category='ACCESSORY' THEN 60 WHEN p.category='PACKAGE' THEN 108
            WHEN i.EquipInfo_EquipPart='PET' OR i.InventoryTab IN ('PET_TAB','PET_EQUIPMENT_TAB')
              OR instr(COALESCE(p.product_name,'')||COALESCE(i.Name_cn,''),'宠物')>0
@@ -28,7 +35,8 @@ public final class SoloCatalogPolicy {
            WHEN lower(i.Id) LIKE '%expand%' OR lower(i.Id) LIKE '%extend%' THEN 48
            WHEN lower(i.Id) LIKE '%reset%' THEN 36 ELSE 24 END
       """;
-    String sql="""
+    String sql =
+        """
       CREATE VIEW IF NOT EXISTS %s AS
       SELECT id,product_id,item_row_id,item_id,category,sub_category,
         CASE WHEN offer THEN solo_price ELSE original_price END AS price_point,
@@ -44,10 +52,28 @@ public final class SoloCatalogPolicy {
              CASE WHEN p.on_shelf=0 THEN COALESCE(NULLIF(trim(p.product_name),''),i.Name_cn) ELSE p.product_name END AS label,
              (%s) AS offer,(%s) AS solo_price
             FROM cash_product p LEFT JOIN ItemInfo i ON i.row_id=p.item_row_id AND i.Id=p.item_id)
-      """.formatted(VIEW,eligible,pricing);
-    try(var s=c.createStatement()){s.execute(sql);}
+      """
+            .formatted(VIEW, eligible, pricing);
+    try (var statement = connection.createStatement()) {
+      statement.execute(sql);
+    }
   }
-  public static int storage(int vanilla,int level){
-    return Math.max(vanilla,level>=55?80:level>=35?64:level>=15?48:35);
+
+  public static int storage(int vanilla, int level) {
+    int tierCapacity;
+    if (level >= 55) {
+      tierCapacity = 80;
+    } else {
+      if (level >= 35) {
+        tierCapacity = 64;
+      } else {
+        if (level >= 15) {
+          tierCapacity = 48;
+        } else {
+          tierCapacity = 35;
+        }
+      }
+    }
+    return Math.max(vanilla, tierCapacity);
   }
 }

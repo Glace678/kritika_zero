@@ -5,26 +5,32 @@ import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 
 public final class QuestLoginSync {
-  private QuestLoginSync() {
-  }
+  private QuestLoginSync() {}
 
-  public static Packet rewrite(GameContext var0, Session var1, Packet var2) {
-    if (var2.opcode() == 2862 && var1.characterId() > 0) {
-      CharacterDao.Character var3 = var0.characters().findById((long)var1.characterId());
-      if (var3 == null) {
-        return var2;
+  public static Packet rewrite(GameContext gameContext, Session clientSession, Packet packet) {
+    if (packet.opcode() == 2862 && clientSession.characterId() > 0) {
+      CharacterDao.Character character =
+          gameContext.characters().findById((long) clientSession.characterId());
+      if (character == null) {
+        return packet;
       } else {
-        PacketReader var4 = new PacketReader(var2.body());
-        String var5 = QuestCodec.readString(var4);
-        QuestCodec.readString(var4);
-        if (var1.account() != null && !var1.account().isBlank()) {
-          var5 = var1.account();
+        PacketReader packetReader = new PacketReader(packet.body());
+        String string = QuestCodec.readString(packetReader);
+        QuestCodec.readString(packetReader);
+        if (clientSession.account() != null && !clientSession.account().isBlank()) {
+          string = clientSession.account();
         }
 
-        return new Packet(var2.opcode(), QuestCodec.loginAccepted(var5, var3.name(), var0.quests().snapshot(var3.id()), var2.body()));
+        return new Packet(
+            packet.opcode(),
+            QuestCodec.loginAccepted(
+                string,
+                character.name(),
+                gameContext.quests().snapshot(character.id()),
+                packet.body()));
       }
     } else {
-      return var2;
+      return packet;
     }
   }
 }

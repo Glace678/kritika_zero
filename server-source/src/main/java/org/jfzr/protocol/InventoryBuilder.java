@@ -12,78 +12,91 @@ public final class InventoryBuilder {
   private static final int TAG_ARRAY = 14652;
   private static final int TAG_APPLE_ITEM = 24720;
 
-  private InventoryBuilder() {
+  private InventoryBuilder() {}
+
+  public static byte[] build(
+      String buildKey, String inputBuildKey, List<InventoryDao.Item> itemList) {
+    return build(buildKey, inputBuildKey, 0, itemList);
   }
 
-  public static byte[] build(String var0, String var1, List<InventoryDao.Item> var2) {
-    return build(var0, var1, 0, var2);
+  public static byte[] build(
+      String buildKey, String inputBuildKey, int buildIndex, List<InventoryDao.Item> itemList) {
+    return build(buildKey, inputBuildKey, buildIndex, itemList, 32);
   }
 
-  public static byte[] build(String var0, String var1, int var2, List<InventoryDao.Item> var3) {
-    return build(var0, var1, var2, var3, 32);
-  }
-
-  public static byte[] build(String var0, String var1, int var2, List<InventoryDao.Item> var3, int var4) {
-    if (var0 == null || var1 == null) {
+  public static byte[] build(
+      String buildKey,
+      String inputBuildKey,
+      int buildIndex,
+      List<InventoryDao.Item> itemList,
+      int inputBuildIndex) {
+    if (buildKey == null || inputBuildKey == null) {
       return null;
-    } else if (var4 >= 1 && var4 <= 65535) {
-      ByteArrayOutputStream var5 = new ByteArrayOutputStream(420);
-
-      try {
-        var5.write(var2 & 0xFF);
-        var5.write(var2 >>> 8 & 0xFF);
-        var5.write(var2 >>> 16 & 0xFF);
-        var5.write(var2 >>> 24 & 0xFF);
-        writeWStr(var5, var0);
-        writeWStr(var5, var1);
-        writeU16(var5, 38396);
-        writeU16(var5, 14652);
-        writeU16(var5, var4);
-
-        for (int var6 = 0; var6 < var4; var6++) {
-          InventoryDao.Item var7 = null;
-          if (var3 != null) {
-            for (InventoryDao.Item var9 : var3) {
-              if (var9.slotIndex() == var6) {
-                var7 = var9;
-                break;
-              }
-            }
-          }
-
-          writeU16(var5, 0);
-          writeU16(var5, SlotKey.of(var6));
-          writeU16(var5, 24720);
-          writeU32(var5, var7 == null ? 0L : (long)((int)(var7.serial() & 4294967295L)));
-        }
-
-        writeU16(var5, 0);
-      } catch (IOException var10) {
-        return null;
-      }
-
-      return var5.toByteArray();
-    } else {
+    }
+    if (inputBuildIndex < 1 || inputBuildIndex > 65535) {
       throw new IllegalArgumentException("Invalid inventory table size");
     }
+    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(420);
+
+    try {
+      payloadStream.write(buildIndex & 0xFF);
+      payloadStream.write(buildIndex >>> 8 & 0xFF);
+      payloadStream.write(buildIndex >>> 16 & 0xFF);
+      payloadStream.write(buildIndex >>> 24 & 0xFF);
+      writeWStr(payloadStream, buildKey);
+      writeWStr(payloadStream, inputBuildKey);
+      writeU16(payloadStream, 38396);
+      writeU16(payloadStream, 14652);
+      writeU16(payloadStream, inputBuildIndex);
+
+      for (int index = 0; index < inputBuildIndex; index++) {
+        InventoryDao.Item item = itemInSlot(itemList, index);
+        writeU16(payloadStream, 0);
+        writeU16(payloadStream, SlotKey.of(index));
+        writeU16(payloadStream, 24720);
+        writeU32(payloadStream, item == null ? 0L : (long) ((int) (item.serial() & 4294967295L)));
+      }
+
+      writeU16(payloadStream, 0);
+    } catch (IOException ioException) {
+      return null;
+    }
+
+    return payloadStream.toByteArray();
   }
 
-  private static void writeWStr(ByteArrayOutputStream var0, String var1) throws IOException {
-    String var2 = var1 + "\u0000";
-    byte[] var3 = var2.getBytes(StandardCharsets.UTF_16LE);
-    writeU16(var0, var2.length());
-    var0.write(var3);
+  private static InventoryDao.Item itemInSlot(List<InventoryDao.Item> itemList, int index) {
+    InventoryDao.Item item = null;
+    if (itemList != null) {
+      for (InventoryDao.Item currentItem : itemList) {
+        if (currentItem.slotIndex() == index) {
+          item = currentItem;
+          break;
+        }
+      }
+    }
+
+    return item;
   }
 
-  private static void writeU16(ByteArrayOutputStream var0, int var1) throws IOException {
-    var0.write(var1 & 0xFF);
-    var0.write(var1 >>> 8 & 0xFF);
+  private static void writeWStr(ByteArrayOutputStream payloadStream, String writeWStrKey)
+      throws IOException {
+    String text = writeWStrKey + "\u0000";
+    byte[] payload = text.getBytes(StandardCharsets.UTF_16LE);
+    writeU16(payloadStream, text.length());
+    payloadStream.write(payload);
   }
 
-  private static void writeU32(ByteArrayOutputStream var0, long var1) throws IOException {
-    var0.write((int)(var1 & 255L));
-    var0.write((int)(var1 >>> 8 & 255L));
-    var0.write((int)(var1 >>> 16 & 255L));
-    var0.write((int)(var1 >>> 24 & 255L));
+  private static void writeU16(ByteArrayOutputStream payloadStream, int offset) throws IOException {
+    payloadStream.write(offset & 0xFF);
+    payloadStream.write(offset >>> 8 & 0xFF);
+  }
+
+  private static void writeU32(ByteArrayOutputStream payloadStream, long writeU32Id)
+      throws IOException {
+    payloadStream.write((int) (writeU32Id & 255L));
+    payloadStream.write((int) (writeU32Id >>> 8 & 255L));
+    payloadStream.write((int) (writeU32Id >>> 16 & 255L));
+    payloadStream.write((int) (writeU32Id >>> 24 & 255L));
   }
 }

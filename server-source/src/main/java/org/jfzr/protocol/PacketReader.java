@@ -2,17 +2,21 @@ package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;
 
+/**
+ * Sequential little-endian field reader. The cursor and string prefix are measured in bytes.
+ * Keep field order in the per-message codec; this reader does not infer payload boundaries.
+ */
 public final class PacketReader {
   private final byte[] data;
   private int pos;
 
-  public PacketReader(byte[] var1) {
-    this(var1, 0);
+  public PacketReader(byte[] payload) {
+    this(payload, 0);
   }
 
-  public PacketReader(byte[] var1, int var2) {
-    this.data = var1 == null ? new byte[0] : var1;
-    this.pos = var2;
+  public PacketReader(byte[] payload, int startOffset) {
+    this.data = payload == null ? new byte[0] : payload;
+    this.pos = startOffset;
   }
 
   public int position() {
@@ -28,41 +32,42 @@ public final class PacketReader {
   }
 
   public int u16() {
-    int var1 = this.data[this.pos] & 255 | (this.data[this.pos + 1] & 255) << 8;
+    int number = this.data[this.pos] & 255 | (this.data[this.pos + 1] & 255) << 8;
     this.pos += 2;
-    return var1;
+    return number;
   }
 
   public long u32() {
-    long var1 = (long)this.data[this.pos] & 255L
-      | ((long)this.data[this.pos + 1] & 255L) << 8
-      | ((long)this.data[this.pos + 2] & 255L) << 16
-      | ((long)this.data[this.pos + 3] & 255L) << 24;
+    long unsignedValue =
+        (long) this.data[this.pos] & 255L
+            | ((long) this.data[this.pos + 1] & 255L) << 8
+            | ((long) this.data[this.pos + 2] & 255L) << 16
+            | ((long) this.data[this.pos + 3] & 255L) << 24;
     this.pos += 4;
-    return var1;
+    return unsignedValue;
   }
 
   public long u64() {
-    long var1 = 0L;
+    long unsignedValue = 0L;
 
-    for (int var3 = 0; var3 < 8; var3++) {
-      var1 |= ((long)this.data[this.pos + var3] & 255L) << 8 * var3;
+    for (int index = 0; index < 8; index++) {
+      unsignedValue |= ((long) this.data[this.pos + index] & 255L) << 8 * index;
     }
 
     this.pos += 8;
-    return var1;
+    return unsignedValue;
   }
 
-  public byte[] bytes(int var1) {
-    byte[] var2 = new byte[var1];
-    System.arraycopy(this.data, this.pos, var2, 0, var1);
-    this.pos += var1;
-    return var2;
+  public byte[] bytes(int byteCount) {
+    byte[] buffer = new byte[byteCount];
+    System.arraycopy(this.data, this.pos, buffer, 0, byteCount);
+    this.pos += byteCount;
+    return buffer;
   }
 
   public String lenPrefixedUtf8() {
-    int var1 = this.u16();
-    return new String(this.bytes(var1), StandardCharsets.UTF_8);
+    int utf8Length = this.u16();
+    return new String(this.bytes(utf8Length), StandardCharsets.UTF_8);
   }
 
   public byte[] rest() {

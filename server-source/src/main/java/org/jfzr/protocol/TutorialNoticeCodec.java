@@ -6,104 +6,118 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 
 public final class TutorialNoticeCodec {
-  private TutorialNoticeCodec() {
-  }
+  private TutorialNoticeCodec() {}
 
-  public static byte[] merge(byte[] var0, Collection<String> var1) {
-    if (var1.isEmpty()) {
-      return var0;
+  public static byte[] merge(byte[] payload, Collection<String> values) {
+    if (values.isEmpty()) {
+      return payload;
     } else {
-      TutorialNoticeCodec.Span var2 = tutorials(var0);
-      LinkedHashSet var3 = new LinkedHashSet<>(var2.ids());
+      TutorialNoticeCodec.Span span = tutorials(payload);
+      LinkedHashSet members = new LinkedHashSet<>(span.ids());
 
-      for (String var5 : var1) {
-        if (var5 == null || var5.isBlank() || var5.length() > 1023 || var5.indexOf(0) >= 0) {
+      for (String text : values) {
+        if (text == null || text.isBlank() || text.length() > 1023 || text.indexOf(0) >= 0) {
           throw new IllegalArgumentException("Invalid tutorial notice id");
         }
 
-        var3.add(var5);
+        members.add(text);
       }
 
-      if (var3.equals(var2.ids())) {
-        return var0;
+      if (members.equals(span.ids())) {
+        return payload;
       } else {
-        PacketWriter var7 = new PacketWriter().bytes(Arrays.copyOfRange(var0, 0, var2.countAt())).u32((long)var3.size());
+        PacketWriter packetWriter =
+            new PacketWriter()
+                .bytes(Arrays.copyOfRange(payload, 0, span.countAt()))
+                .u32((long) members.size());
 
-        for (String var6 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var3)) {
-          var7.bytes(RoleListBuilder.wstr(var6));
+        for (String currentText : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (members)) {
+          packetWriter.bytes(RoleListBuilder.wstr(currentText));
         }
 
-        return var7.bytes(Arrays.copyOfRange(var0, var2.end(), var0.length)).toByteArray();
+        return packetWriter
+            .bytes(Arrays.copyOfRange(payload, span.end(), payload.length))
+            .toByteArray();
       }
     }
   }
 
-  public static Set<String> read(byte[] var0) {
-    return Set.copyOf(tutorials(var0).ids());
+  public static Set<String> read(byte[] payload) {
+    return Set.copyOf(tutorials(payload).ids());
   }
 
-  public static byte[] synchronize(byte[] var0, Collection<String> var1, Collection<String> var2) {
-    TutorialNoticeCodec.Span var3 = tutorials(var0);
-    LinkedHashSet var4 = new LinkedHashSet<>(var3.ids());
-    var4.removeAll(var1);
+  public static byte[] synchronize(
+      byte[] payload, Collection<String> values, Collection<String> inputValues) {
+    TutorialNoticeCodec.Span span = tutorials(payload);
+    LinkedHashSet members = new LinkedHashSet<>(span.ids());
+    members.removeAll(values);
 
-    for (String var6 : var2) {
-      if (var6 == null || var6.isBlank() || var6.length() > 1023 || var6.indexOf(0) >= 0) {
+    for (String text : inputValues) {
+      if (text == null || text.isBlank() || text.length() > 1023 || text.indexOf(0) >= 0) {
         throw new IllegalArgumentException("Invalid tutorial state marker");
       }
 
-      var4.add(var6);
+      members.add(text);
     }
 
-    if (var4.equals(var3.ids())) {
-      return var0;
+    if (members.equals(span.ids())) {
+      return payload;
     } else {
-      PacketWriter var8 = new PacketWriter().bytes(Arrays.copyOfRange(var0, 0, var3.countAt())).u32((long)var4.size());
+      PacketWriter packetWriter =
+          new PacketWriter()
+              .bytes(Arrays.copyOfRange(payload, 0, span.countAt()))
+              .u32((long) members.size());
 
-      for (String var7 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var4)) {
-        var8.bytes(RoleListBuilder.wstr(var7));
+      for (String currentText : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (members)) {
+        packetWriter.bytes(RoleListBuilder.wstr(currentText));
       }
 
-      return var8.bytes(Arrays.copyOfRange(var0, var3.end(), var0.length)).toByteArray();
+      return packetWriter
+          .bytes(Arrays.copyOfRange(payload, span.end(), payload.length))
+          .toByteArray();
     }
   }
 
-  private static TutorialNoticeCodec.Span tutorials(byte[] var0) {
-    PacketReader var1 = new PacketReader(var0);
-    QuestCodec.readString(var1);
-    QuestCodec.readString(var1);
+  private static TutorialNoticeCodec.Span tutorials(byte[] payload) {
+    PacketReader packetReader = new PacketReader(payload);
+    QuestCodec.readString(packetReader);
+    QuestCodec.readString(packetReader);
 
-    for (String var5 : new String[]{"TitleSubGroupRewardStatus", "TitleSubGroupStepReward", "TitleSubGroupStepRewardEventOption"}) {
-      tag(var1, var5);
-      tag(var1, "associative_array");
-      if (var1.u32() != 0L) {
-        throw new IllegalArgumentException("Unsupported nonempty " + var5);
+    for (String text :
+        new String[] {
+          "TitleSubGroupRewardStatus",
+          "TitleSubGroupStepReward",
+          "TitleSubGroupStepRewardEventOption"
+        }) {
+      tag(packetReader, text);
+      tag(packetReader, "associative_array");
+      if (packetReader.u32() != 0L) {
+        throw new IllegalArgumentException("Unsupported nonempty " + text);
       }
     }
 
-    tag(var1, "Tutorials");
-    tag(var1, "array");
-    int var7 = var1.position();
-    long var8 = var1.u32();
-    if (var8 > 4096L) {
+    tag(packetReader, "Tutorials");
+    tag(packetReader, "array");
+    int position = packetReader.position();
+    long u32 = packetReader.u32();
+    if (u32 > 4096L) {
       throw new IllegalArgumentException("Invalid tutorial count");
     } else {
-      LinkedHashSet var9 = new LinkedHashSet();
+      LinkedHashSet members = new LinkedHashSet();
 
-      for (int var6 = 0; (long)var6 < var8; var6++) {
-        var9.add(QuestCodec.readString(var1));
+      for (int index = 0; (long) index < u32; index++) {
+        members.add(QuestCodec.readString(packetReader));
       }
 
-      return new TutorialNoticeCodec.Span(var7, var1.position(), var9);
+      return new TutorialNoticeCodec.Span(position, packetReader.position(), members);
     }
   }
 
-  private static void tag(PacketReader var0, String var1) {
-    if (var0.u16() != OpcodeHash.hash16(var1)) {
-      throw new IllegalArgumentException("Expected " + var1);
+  private static void tag(PacketReader packetReader, String tagKey) {
+    if (packetReader.u16() != OpcodeHash.hash16(tagKey)) {
+      throw new IllegalArgumentException("Expected " + tagKey);
     }
   }
 
-  private static record Span(int countAt, int end, Set<String> ids) {
-  }
+  private static record Span(int countAt, int end, Set<String> ids) {}
 }

@@ -8,7 +8,8 @@ import java.util.function.LongSupplier;
 
 /** Idempotent, channel-local scheduling after the existing handshake has established framing. */
 public final class KeepAliveScheduler {
-  private static final AttributeKey<KeepAliveScheduler> KEY = AttributeKey.valueOf(KeepAliveScheduler.class, "state");
+  private static final AttributeKey<KeepAliveScheduler> KEY =
+      AttributeKey.valueOf(KeepAliveScheduler.class, "state");
   private final Channel channel;
   private final Runnable heartbeat;
   private final LongSupplier clock;
@@ -19,7 +20,8 @@ public final class KeepAliveScheduler {
   private boolean loading;
   private ScheduledFuture<?> next;
 
-  private KeepAliveScheduler(Channel channel, int normal, int loading, Runnable heartbeat, LongSupplier clock) {
+  private KeepAliveScheduler(
+      Channel channel, int normal, int loading, Runnable heartbeat, LongSupplier clock) {
     this.channel = channel;
     this.heartbeat = heartbeat;
     this.clock = clock;
@@ -30,15 +32,23 @@ public final class KeepAliveScheduler {
   }
 
   public static void start(Channel channel, int seconds, Runnable heartbeat) {
-    int normal = Math.max(1, Math.min(20, Integer.getInteger(
-        "jfzr.keepalive.normalSec", Math.min(seconds, 10))));
+    int normal =
+        Math.max(
+            1, Math.min(20, Integer.getInteger("jfzr.keepalive.normalSec", Math.min(seconds, 10))));
     int loading = Math.max(6, Math.min(8, Integer.getInteger("jfzr.keepalive.loadingSec", 7)));
     start(channel, normal, loading, heartbeat, System::nanoTime);
   }
 
-  static void start(Channel channel, int normal, int loading, Runnable heartbeat, LongSupplier clock) {
-    if (!channel.eventLoop().inEventLoop() || !channel.isActive()) return;
-    if (channel.attr(KEY).get() != null) return;
+  static void start(
+      Channel channel, int normal, int loading, Runnable heartbeat, LongSupplier clock) {
+    if (!channel.eventLoop().inEventLoop() || !channel.isActive()) {
+      return;
+    }
+
+    if (channel.attr(KEY).get() != null) {
+      return;
+    }
+
     var timer = new KeepAliveScheduler(channel, normal, loading, heartbeat, clock);
     channel.attr(KEY).set(timer);
     channel.closeFuture().addListener(ignored -> timer.cancel());
@@ -47,7 +57,10 @@ public final class KeepAliveScheduler {
 
   static void loading(Channel channel, boolean loading) {
     KeepAliveScheduler timer = channel.attr(KEY).get();
-    if (timer == null || timer.loading == loading) return;
+    if (timer == null || timer.loading == loading) {
+      return;
+    }
+
     timer.loading = loading;
     timer.cancel();
     timer.schedule();
@@ -55,12 +68,17 @@ public final class KeepAliveScheduler {
 
   static void onWrite(Channel channel) {
     KeepAliveScheduler timer = channel.attr(KEY).get();
-    if (timer != null) timer.lastWrite = timer.clock.getAsLong();
+    if (timer != null) {
+      timer.lastWrite = timer.clock.getAsLong();
+    }
   }
 
   static long quietNanos(Channel channel, long now, long lastRead) {
     KeepAliveScheduler timer = channel.attr(KEY).get();
-    if (timer == null) return now - lastRead;
+    if (timer == null) {
+      return now - lastRead;
+    }
+
     return Math.min(now - lastRead, now - timer.lastWrite);
   }
 
@@ -69,13 +87,20 @@ public final class KeepAliveScheduler {
   }
 
   private void schedule() {
-    if (!this.channel.isActive()) return;
+    if (!this.channel.isActive()) {
+      return;
+    }
+
     long remaining = this.interval() - (this.clock.getAsLong() - this.lastHeartbeat);
-    this.next = this.channel.eventLoop().schedule(this::tick, Math.max(remaining, 0), TimeUnit.NANOSECONDS);
+    this.next =
+        this.channel.eventLoop().schedule(this::tick, Math.max(remaining, 0), TimeUnit.NANOSECONDS);
   }
 
   private void tick() {
-    if (!this.channel.isActive()) return;
+    if (!this.channel.isActive()) {
+      return;
+    }
+
     this.lastHeartbeat = this.clock.getAsLong();
     try {
       this.heartbeat.run();

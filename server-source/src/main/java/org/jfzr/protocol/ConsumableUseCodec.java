@@ -14,36 +14,38 @@ import org.jfzr.session.Session;
 public final class ConsumableUseCodec {
   public static final int RESULT = 14117;
 
-  private ConsumableUseCodec() {
-  }
+  private ConsumableUseCodec() {}
 
-  public static ConsumableUseCodec.Request request(byte[] var0) {
-    if (var0 != null && (var0.length == 6 || var0.length == 9)) {
-      PacketReader var1 = new PacketReader(var0);
-      long var2 = var1.u32();
-      if (var2 > 2147483647L) {
+  public static ConsumableUseCodec.Request request(byte[] payload) {
+    if (payload != null && (payload.length == 6 || payload.length == 9)) {
+      PacketReader packetReader = new PacketReader(payload);
+      long u32 = packetReader.u32();
+      if (u32 > 2147483647L) {
         throw new IllegalArgumentException("Invalid inventory tab");
       } else {
-        return new ConsumableUseCodec.Request((int)var2, var1.u16());
+        return new ConsumableUseCodec.Request((int) u32, packetReader.u16());
       }
     } else {
       throw new IllegalArgumentException("Invalid UseItem request length");
     }
   }
 
-  public static byte[] used(FeatureDb.InvRow var0, int var1) {
-    byte[] var2 = var1 == 0 ? BackpackSender.buildEmpty(var0.tab(), var0.slot()) : BackpackSender.buildDefinition(var0, var1);
-    if (var2 == null) {
+  public static byte[] used(FeatureDb.InvRow invRow, int usedIndex) {
+    byte[] payload =
+        usedIndex == 0
+            ? BackpackSender.buildEmpty(invRow.tab(), invRow.slot())
+            : BackpackSender.buildDefinition(invRow, usedIndex);
+    if (payload == null) {
       throw new IllegalStateException("Missing inventory item template");
     } else {
-      put32(var2, var2.length - 12, -1);
-      put32(var2, var2.length - 8, 3);
-      return var2;
+      put32(payload, payload.length - 12, -1);
+      put32(payload, payload.length - 8, 3);
+      return payload;
     }
   }
 
-  public static int result(String var0) {
-    return switch (var0) {
+  public static int result(String resultKey) {
+    return switch (resultKey) {
       case "OK" -> 0;
       case "NO_USABLE_ITEM" -> 1;
       case "LEVEL_LIMIT" -> 3;
@@ -61,70 +63,97 @@ public final class ConsumableUseCodec {
     };
   }
 
-  public static int effect(String var0) {
-    return switch (var0) {
+  public static int effect(String effectKey) {
+    return switch (effectKey) {
       case "OPEN_ITEMPACKAGE" -> 6;
       case "ACTIVE_TITLE" -> 37;
       default -> 0;
     };
   }
 
-  public static byte[] reply(GameContext var0, Session var1, ConsumableUseDao.Outcome var2) {
-    PacketWriter var3 = new PacketWriter().u32((long)result(var2.code())).u32((long)var1.playerSerial());
-    var3.fieldTag("ItemInfo");
-    if (var2.before() == null) {
-      var3.u16(24720).u16(0).u32(0L);
+  public static byte[] reply(
+      GameContext gameContext, Session clientSession, ConsumableUseDao.Outcome outcome) {
+    PacketWriter packetWriter =
+        new PacketWriter()
+            .u32((long) result(outcome.code()))
+            .u32((long) clientSession.playerSerial());
+    packetWriter.fieldTag("ItemInfo");
+    if (outcome.before() == null) {
+      packetWriter.u16(24720).u16(0).u32(0L);
     } else {
-      var3.bytes(item(var0, var1, var2.before(), var2.before().count()));
+      packetWriter.bytes(
+          item(gameContext, clientSession, outcome.before(), outcome.before().count()));
     }
 
-    var3.u32((long)effect(var2.effect())).fieldTag("UseItemOutputItems").fieldTag("array").u32((long)var2.rewards().size());
+    packetWriter
+        .u32((long) effect(outcome.effect()))
+        .fieldTag("UseItemOutputItems")
+        .fieldTag("array")
+        .u32((long) outcome.rewards().size());
 
-    for (int var4 = 0; var4 < var2.rewards().size(); var4++) {
-      FeatureDb.InvRow var5 = var2.rewards().get(var4).item();
-      var3.fieldTag("item_" + var4).bytes(item(var0, var1, var5, var5.count()));
+    for (int index = 0; index < outcome.rewards().size(); index++) {
+      FeatureDb.InvRow invRow = outcome.rewards().get(index).item();
+      packetWriter
+          .fieldTag("item_" + index)
+          .bytes(item(gameContext, clientSession, invRow, invRow.count()));
     }
 
-    var3.fieldTag("RecoveredFatigues").fieldTag("associative_array").u32(0L).fieldTag("BlockExpiration").u16(30425).u64(0L);
-    return var3.toByteArray();
+    packetWriter
+        .fieldTag("RecoveredFatigues")
+        .fieldTag("associative_array")
+        .u32(0L)
+        .fieldTag("BlockExpiration")
+        .u16(30425)
+        .u64(0L);
+    return packetWriter.toByteArray();
   }
 
-  private static byte[] item(GameContext var0, Session var1, FeatureDb.InvRow var2, int var3) {
-    byte[] var4 = BackpackSender.buildDefinition(var2, var3);
-    if (var4 == null) {
+  private static byte[] item(
+      GameContext gameContext, Session clientSession, FeatureDb.InvRow invRow, int itemIndex) {
+    byte[] currentDefinition = BackpackSender.buildDefinition(invRow, itemIndex);
+    if (currentDefinition == null) {
       throw new IllegalStateException("Missing item template");
-    } else {
-      var4 = InventoryItemMetadataSync.rewrite(var0, var1, new Packet(60812, var4)).body();
-      if (var0.equipment().inventoryMetadata((long)var1.characterId(), var2.id(), var2.tab(), ItemHash.of(var2.itemId())) == null) {
-        try (
-          Connection var5 = var0.database().open();
-          PreparedStatement var6 = var5.prepareStatement("SELECT Grade FROM ItemInfo WHERE row_id=? AND Id=?");
-        ) {
-          var6.setLong(1, var2.itemRowId());
-          var6.setString(2, var2.itemId());
+    }
+    currentDefinition =
+        InventoryItemMetadataSync.rewrite(
+                gameContext, clientSession, new Packet(60812, currentDefinition))
+            .body();
+    if (gameContext
+            .equipment()
+            .inventoryMetadata(
+                (long) clientSession.characterId(),
+                invRow.id(),
+                invRow.tab(),
+                ItemHash.of(invRow.itemId()))
+        == null) {
+      try (Connection connection = gameContext.database().open();
+          PreparedStatement findItemInfo =
+              connection.prepareStatement("SELECT Grade FROM ItemInfo WHERE row_id=? AND Id=?"); ) {
+        findItemInfo.setLong(1, invRow.itemRowId());
+        findItemInfo.setString(2, invRow.itemId());
 
-          try (ResultSet var7 = var6.executeQuery()) {
-            if (!var7.next()) {
-              throw new IllegalStateException("Consumed item definition missing");
-            }
-
-            var4 = EquipmentCodec.patchInventoryMetadata(var4, var7.getString(1), 0.0F, Map.of());
+        try (ResultSet rows = findItemInfo.executeQuery()) {
+          if (!rows.next()) {
+            throw new IllegalStateException("Consumed item definition missing");
           }
-        } catch (Exception var16) {
-          throw new IllegalStateException("Encode consumed source item failed", var16);
+
+          currentDefinition =
+              EquipmentCodec.patchInventoryMetadata(
+                  currentDefinition, rows.getString(1), 0.0F, Map.of());
         }
+      } catch (Exception failure) {
+        throw new IllegalStateException("Encode consumed source item failed", failure);
       }
+    }
 
-      return Arrays.copyOfRange(var4, 6, var4.length - 14);
+    return Arrays.copyOfRange(currentDefinition, 6, currentDefinition.length - 14);
+  }
+
+  private static void put32(byte[] payload, int put32Index, int inputPut32Index) {
+    for (int index = 0; index < 4; index++) {
+      payload[put32Index + index] = (byte) (inputPut32Index >>> 8 * index);
     }
   }
 
-  private static void put32(byte[] var0, int var1, int var2) {
-    for (int var3 = 0; var3 < 4; var3++) {
-      var0[var1 + var3] = (byte)(var2 >>> 8 * var3);
-    }
-  }
-
-  public static record Request(int tab, int slot) {
-  }
+  public static record Request(int tab, int slot) {}
 }

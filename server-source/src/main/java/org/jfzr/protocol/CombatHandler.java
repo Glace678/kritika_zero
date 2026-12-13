@@ -6,17 +6,20 @@ import java.util.function.BiConsumer;
 import org.jfzr.session.Session;
 
 /**
- * Binary facade for offline probes. Production state is always supplied explicitly
- * from Session; a no-session caller can never observe a live room.
+ * Binary facade for offline probes. Production state is always supplied explicitly from Session; a
+ * no-session caller can never observe a live room.
  */
 public final class CombatHandler {
   public static final int HIT_MAGIC = StageCombatState.HIT_MAGIC;
   public static final int WARP_GATE_RESULT = StageCombatState.WARP_GATE_RESULT;
+
   private CombatHandler() {}
 
   private static final class Standalone {
-    static final ThreadLocal<StageCombatState> STATE = ThreadLocal.withInitial(StageCombatState::new);
+    static final ThreadLocal<StageCombatState> STATE =
+        ThreadLocal.withInitial(StageCombatState::new);
   }
+
   private static StageCombatState state(Session session) {
     return session == null ? Standalone.STATE.get() : session.stageRoom().combat();
   }
@@ -29,12 +32,13 @@ public final class CombatHandler {
     return state(null).monsterSerials();
   }
 
-  public static void noteFrame(Session var0, int var1, int var2, byte[] var3) {
-    state(var0).noteFrame(var0, var1, var2, var3);
+  public static void noteFrame(
+      Session clientSession, int noteFrameIndex, int inputNoteFrameIndex, byte[] payload) {
+    state(clientSession).noteFrame(clientSession, noteFrameIndex, inputNoteFrameIndex, payload);
   }
 
-  public static int flushPendingAlive(Session var0) {
-    return state(var0).flushPendingAlive(var0);
+  public static int flushPendingAlive(Session clientSession) {
+    return state(clientSession).flushPendingAlive(clientSession);
   }
 
   public static Map<String, Integer> sectorKindCount() {
@@ -53,56 +57,64 @@ public final class CombatHandler {
     return state(null).pendingAliveCount();
   }
 
-  public static double[] npcHp(String var0) {
-    return StageCombatState.npcHp(var0);
+  public static double[] npcHp(String npcHpKey) {
+    return StageCombatState.npcHp(npcHpKey);
   }
 
-  public static int onHitReport(Session var0, byte[] var1, BiConsumer<Integer, byte[]> var2) {
-    return state(var0).onHitReport(var0, var1, var2);
+  public static int onHitReport(
+      Session clientSession, byte[] payload, BiConsumer<Integer, byte[]> emit) {
+    return state(clientSession).onHitReport(clientSession, payload, emit);
   }
 
-  public static int onPlayerStatusDelta(Session var0, String var1, BiConsumer<Integer, byte[]> var2) {
-    return state(var0).onPlayerStatusDelta(var0, var1, var2);
+  public static int onPlayerStatusDelta(
+      Session clientSession, String onPlayerStatusDeltaKey, BiConsumer<Integer, byte[]> emit) {
+    return state(clientSession).onPlayerStatusDelta(clientSession, onPlayerStatusDeltaKey, emit);
   }
 
-  public static double monsterMaxHp(int var0) {
-    return state(null).monsterMaxHp(var0);
+  public static double monsterMaxHp(int monsterMaxHpIndex) {
+    return state(null).monsterMaxHp(monsterMaxHpIndex);
   }
 
-  public static byte[] buildChangeHpResult(int var0, double var1, boolean var3, boolean var4, int var5) {
-    return StageCombatState.buildChangeHpResult(var0, var1, var3, var4, var5);
+  public static byte[] buildChangeHpResult(
+      int changeHpResultIndex,
+      double amount,
+      boolean enabled,
+      boolean inputEnabled,
+      int inputChangeHpResultIndex) {
+    return StageCombatState.buildChangeHpResult(
+        changeHpResultIndex, amount, enabled, inputEnabled, inputChangeHpResultIndex);
   }
 
-  public static int readU32Static(byte[] var0, int var1) {
-    return StageCombatState.readU32Static(var0, var1);
+  public static int readU32Static(byte[] payload, int offset) {
+    return StageCombatState.readU32Static(payload, offset);
   }
 
-  public static int readI32(byte[] var0, int var1) {
-    return StageCombatState.readI32(var0, var1);
+  public static int readI32(byte[] payload, int offset) {
+    return StageCombatState.readI32(payload, offset);
   }
 
-  public static byte[] buildDestroyActorsFrame(int... var0) {
-    return StageCombatState.buildDestroyActorsFrame(var0);
+  public static byte[] buildDestroyActorsFrame(int... numbers) {
+    return StageCombatState.buildDestroyActorsFrame(numbers);
   }
 
   public static int[] aliveSerials() {
     return state(null).aliveSerials();
   }
 
-  public static void markDestroyed(int[] var0) {
-    state(null).markDestroyed(var0);
+  public static void markDestroyed(int[] numbers) {
+    state(null).markDestroyed(numbers);
   }
 
-  public static byte[] buildDestroyActorsReply(byte[] var0) {
-    return StageCombatState.buildDestroyActorsReply(var0);
+  public static byte[] buildDestroyActorsReply(byte[] payload) {
+    return StageCombatState.buildDestroyActorsReply(payload);
   }
 
-  public static byte[] buildDestroyActorsReply(byte[] var0, int[] var1) {
-    return StageCombatState.buildDestroyActorsReply(var0, var1);
+  public static byte[] buildDestroyActorsReply(byte[] payload, int[] numbers) {
+    return StageCombatState.buildDestroyActorsReply(payload, numbers);
   }
 
-  public static void setBossSerial(int var0) {
-    state(null).setBossSerial(var0);
+  public static void setBossSerial(int setBossSerialIndex) {
+    state(null).setBossSerial(setBossSerialIndex);
   }
 
   public static int bossSerial() {
@@ -117,12 +129,12 @@ public final class CombatHandler {
     return state(null).takeSettlementRequested();
   }
 
-  public static void setCurrentSector(Session var0, String var1) {
-    state(var0).setCurrentSector(var0, var1);
+  public static void setCurrentSector(Session clientSession, String setCurrentSectorKey) {
+    state(clientSession).setCurrentSector(clientSession, setCurrentSectorKey);
   }
 
-  public static void setCurrentSectorQuiet(Session var0, String var1) {
-    state(var0).setCurrentSectorQuiet(var0, var1);
+  public static void setCurrentSectorQuiet(Session clientSession, String setCurrentSectorQuietKey) {
+    state(clientSession).setCurrentSectorQuiet(clientSession, setCurrentSectorQuietKey);
   }
 
   public static String currentSector() {
@@ -133,60 +145,81 @@ public final class CombatHandler {
     return state(null).isBossSector();
   }
 
-  public static boolean isBossSector(Session var0) {
-    return state(var0).isBossSector(var0);
+  public static boolean isBossSector(Session clientSession) {
+    return state(clientSession).isBossSector(clientSession);
   }
 
-  public static boolean onMonsterDeath(Session var0, int var1) {
-    return state(var0).onMonsterDeath(var0, var1);
+  public static boolean onMonsterDeath(Session clientSession, int onMonsterDeathIndex) {
+    return state(clientSession).onMonsterDeath(clientSession, onMonsterDeathIndex);
   }
 
-  public static int[] sectorTailWithoutSpawn(int var0, int var1, int var2, int var3) {
-    return StageCombatState.sectorTailWithoutSpawn(var0, var1, var2, var3);
+  public static int[] sectorTailWithoutSpawn(
+      int sectorTailWithoutSpawnIndex,
+      int inputSectorTailWithoutSpawnIndex,
+      int localSectorTailWithoutSpawnIndex,
+      int sectorTailWithoutSpawnIndex2) {
+    return StageCombatState.sectorTailWithoutSpawn(
+        sectorTailWithoutSpawnIndex,
+        inputSectorTailWithoutSpawnIndex,
+        localSectorTailWithoutSpawnIndex,
+        sectorTailWithoutSpawnIndex2);
   }
 
-  public static boolean onActorDestroyed(Session var0, int var1) {
-    return state(var0).onActorDestroyed(var0, var1);
+  public static boolean onActorDestroyed(Session clientSession, int onActorDestroyedIndex) {
+    return state(clientSession).onActorDestroyed(clientSession, onActorDestroyedIndex);
   }
 
-  public static boolean sendSectorClearProbe(Session var0, String var1) {
-    return state(var0).sendSectorClearProbe(var0, var1);
+  public static boolean sendSectorClearProbe(
+      Session clientSession, String sendSectorClearProbeKey) {
+    return state(clientSession).sendSectorClearProbe(clientSession, sendSectorClearProbeKey);
   }
 
   public static void resetSectorClear() {
     state(null).resetSectorClear();
   }
 
-  public static byte[] buildSectorClear(int var0, String var1, boolean var2) {
-    return StageCombatState.buildSectorClear(var0, var1, var2);
+  public static byte[] buildSectorClear(
+      int sectorClearIndex, String sectorClearKey, boolean enabled) {
+    return StageCombatState.buildSectorClear(sectorClearIndex, sectorClearKey, enabled);
   }
 
-  public static byte[] buildEnableWarpGate(int var0) {
-    return StageCombatState.buildEnableWarpGate(var0);
+  public static byte[] buildEnableWarpGate(int enableWarpGateIndex) {
+    return StageCombatState.buildEnableWarpGate(enableWarpGateIndex);
   }
 
-  public static byte[] buildChangeSectorLoadEnd(int var0, float var1, float var2, float var3) {
-    return StageCombatState.buildChangeSectorLoadEnd(var0, var1, var2, var3);
+  public static byte[] buildChangeSectorLoadEnd(
+      int changeSectorLoadEndIndex, float amount, float inputAmount, float localAmount) {
+    return StageCombatState.buildChangeSectorLoadEnd(
+        changeSectorLoadEndIndex, amount, inputAmount, localAmount);
   }
 
-  public static byte[] buildChangeSectorLoadEnd(int var0, float var1, float var2, float var3, float var4, float var5, float var6) {
-    return StageCombatState.buildChangeSectorLoadEnd(var0, var1, var2, var3, var4, var5, var6);
+  public static byte[] buildChangeSectorLoadEnd(
+      int changeSectorLoadEndIndex,
+      float amount,
+      float inputAmount,
+      float localAmount,
+      float amount2,
+      float amount3,
+      float amount4) {
+    return StageCombatState.buildChangeSectorLoadEnd(
+        changeSectorLoadEndIndex, amount, inputAmount, localAmount, amount2, amount3, amount4);
   }
 
-  public static List<int[]> planAdditionalNpcPop(byte[] var0, List<SdbSectorReader.WaveGroup> var1) {
-    return state(null).planAdditionalNpcPop(var0, var1);
+  public static List<int[]> planAdditionalNpcPop(
+      byte[] payload, List<SdbSectorReader.WaveGroup> waveGroupList) {
+    return state(null).planAdditionalNpcPop(payload, waveGroupList);
   }
 
-  public static List<int[]> planAdditionalNpcPop(byte[] var0) {
-    return state(null).planAdditionalNpcPop(var0);
+  public static List<int[]> planAdditionalNpcPop(byte[] payload) {
+    return state(null).planAdditionalNpcPop(payload);
   }
 
   public static int nextWaveSerial() {
     return state(null).nextWaveSerial();
   }
 
-  public static void noteWaveSerial(int var0) {
-    state(null).noteWaveSerial(var0);
+  public static void noteWaveSerial(int noteWaveSerialIndex) {
+    state(null).noteWaveSerial(noteWaveSerialIndex);
   }
 
   public static int waveSpawnedCount() {
@@ -205,15 +238,25 @@ public final class CombatHandler {
     return state(null).takeF8ec();
   }
 
-  public static void setWavePlayer(int var0) {
-    state(null).setWavePlayer(var0);
+  public static void setWavePlayer(int setWavePlayerIndex) {
+    state(null).setWavePlayer(setWavePlayerIndex);
   }
 
   public static int wavePlayerSerial() {
     return state(null).wavePlayerSerial();
   }
 
-  public static byte[] buildCreatePopInfoNpc(int var0, int var1, int var2, long var3, long var5) {
-    return StageCombatState.buildCreatePopInfoNpc(var0, var1, var2, var3, var5);
+  public static byte[] buildCreatePopInfoNpc(
+      int createPopInfoNpcIndex,
+      int inputCreatePopInfoNpcIndex,
+      int localCreatePopInfoNpcIndex,
+      long createPopInfoNpcId,
+      long inputCreatePopInfoNpcId) {
+    return StageCombatState.buildCreatePopInfoNpc(
+        createPopInfoNpcIndex,
+        inputCreatePopInfoNpcIndex,
+        localCreatePopInfoNpcIndex,
+        createPopInfoNpcId,
+        inputCreatePopInfoNpcId);
   }
 }

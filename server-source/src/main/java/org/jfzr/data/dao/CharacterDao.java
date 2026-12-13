@@ -17,95 +17,93 @@ public final class CharacterDao {
   public static final int DELETE_GRACE_HOURS = 72;
   public static final int MAX_ROLE_PER_ACCOUNT = 8;
 
-  public CharacterDao(Database var1) {
-    this.db = var1;
+  public CharacterDao(Database inputDb) {
+    this.db = inputDb;
   }
 
-  public List<CharacterDao.Character> listByLogin(String var1) {
-    ArrayList var2 = new ArrayList();
+  public List<CharacterDao.Character> listByLogin(String listByLoginKey) {
+    ArrayList entries = new ArrayList();
 
     try {
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement(
-          "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? ORDER BY ch.slot_index"
-        );
-      ) {
-        var4.setString(1, var1);
+      try (Connection currentConnection = this.db.open();
+          PreparedStatement currentStatement =
+              currentConnection.prepareStatement(
+                  "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? ORDER BY ch.slot_index"); ) {
+        currentStatement.setString(1, listByLoginKey);
 
-        try (ResultSet var5 = var4.executeQuery()) {
-          while (var5.next()) {
-            var2.add(read(var5));
+        try (ResultSet currentRows = currentStatement.executeQuery()) {
+          while (currentRows.next()) {
+            entries.add(read(currentRows));
           }
         }
       }
 
-      return var2;
-    } catch (Exception var14) {
-      throw new IllegalStateException("\u6309\u767b\u5f55\u540d\u67e5\u89d2\u8272\u5931\u8d25: " + var1, var14);
+      return entries;
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException(
+          "\u6309\u767b\u5f55\u540d\u67e5\u89d2\u8272\u5931\u8d25: " + listByLoginKey,
+          currentFailure);
     }
   }
 
-  public CharacterDao.Character findByLoginAndName(String var1, String var2) {
-    for (CharacterDao.Character var4 : this.listByLogin(var1)) {
-      if (var4.name().equals(var2)) {
-        return var4;
+  public CharacterDao.Character findByLoginAndName(String loginAndName, String inputLoginAndName) {
+    for (CharacterDao.Character currentCharacter : this.listByLogin(loginAndName)) {
+      if (currentCharacter.name().equals(inputLoginAndName)) {
+        return currentCharacter;
       }
     }
 
     return null;
   }
 
-  public List<CharacterDao.Character> listByAccount(long var1) {
-    ArrayList var3 = new ArrayList();
+  public List<CharacterDao.Character> listByAccount(long listByAccountId) {
+    ArrayList entries = new ArrayList();
 
     try {
-      try (
-        Connection var4 = this.db.open();
-        PreparedStatement var5 = var4.prepareStatement(
-          "SELECT id, account_id, slot_index, name, class_id, level, exp, gold, dia, part_head, part_upper, part_lower, part_hand, part_foot, part_face, part_eye, color_head, color_upper, color_lower, color_hand, color_foot, color_face, color_eye FROM game_character WHERE account_id = ? ORDER BY slot_index"
-        );
-      ) {
-        var5.setLong(1, var1);
+      try (Connection currentConnection = this.db.open();
+          PreparedStatement findGameCharacter =
+              currentConnection.prepareStatement(
+                  "SELECT id, account_id, slot_index, name, class_id, level, exp, gold, dia, part_head, part_upper, part_lower, part_hand, part_foot, part_face, part_eye, color_head, color_upper, color_lower, color_hand, color_foot, color_face, color_eye FROM game_character WHERE account_id = ? ORDER BY slot_index"); ) {
+        findGameCharacter.setLong(1, listByAccountId);
 
-        try (ResultSet var6 = var5.executeQuery()) {
-          while (var6.next()) {
-            var3.add(read(var6));
+        try (ResultSet currentRows = findGameCharacter.executeQuery()) {
+          while (currentRows.next()) {
+            entries.add(read(currentRows));
           }
         }
       }
 
-      return var3;
-    } catch (Exception var15) {
-      throw new IllegalStateException("\u67e5\u8be2\u89d2\u8272\u5931\u8d25: " + var1, var15);
+      return entries;
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException(
+          "\u67e5\u8be2\u89d2\u8272\u5931\u8d25: " + listByAccountId, currentFailure);
     }
   }
 
-  private static CharacterDao.Character read(ResultSet var0) throws java.sql.SQLException {
-    int[] var1 = new int[7];
-    int[] var2 = new int[7];
+  private static CharacterDao.Character read(ResultSet inputRows) throws java.sql.SQLException {
+    int[] numbers = new int[7];
+    int[] currentNumbers = new int[7];
 
-    for (int var3 = 0; var3 < 7; var3++) {
-      var1[var3] = var0.getInt(10 + var3);
+    for (int index = 0; index < 7; index++) {
+      numbers[index] = inputRows.getInt(10 + index);
     }
 
-    for (int var4 = 0; var4 < 7; var4++) {
-      var2[var4] = var0.getInt(17 + var4);
+    for (int currentIndex = 0; currentIndex < 7; currentIndex++) {
+      currentNumbers[currentIndex] = inputRows.getInt(17 + currentIndex);
     }
 
     return new CharacterDao.Character(
-      var0.getLong(1),
-      var0.getLong(2),
-      var0.getInt(3),
-      var0.getString(4),
-      var0.getInt(5),
-      var0.getInt(6),
-      var0.getLong(7),
-      var0.getLong(8),
-      var0.getLong(9),
-      var1,
-      var2
-    );
+        inputRows.getLong(1),
+        inputRows.getLong(2),
+        inputRows.getInt(3),
+        inputRows.getString(4),
+        inputRows.getInt(5),
+        inputRows.getInt(6),
+        inputRows.getLong(7),
+        inputRows.getLong(8),
+        inputRows.getLong(9),
+        numbers,
+        currentNumbers);
   }
 
   public Character create(long owner, int slot, String name, int classId) {
@@ -117,272 +115,305 @@ public final class CharacterDao {
     }
   }
 
-  private static Character insertCharacter(Connection c, long owner, int slot, String name, int classId,
-                                            int level, int[] parts, int[] colors) throws java.sql.SQLException {
-    if (slot < 0 || slot >= MAX_ROLE_PER_ACCOUNT) return null;
-    String columns = "part_head,part_upper,part_lower,part_hand,part_foot,part_face,part_eye,"
-        + "color_head,color_upper,color_lower,color_hand,color_foot,color_face,color_eye";
+  private static Character insertCharacter(
+      Connection inputConnection,
+      long owner,
+      int slot,
+      String name,
+      int classId,
+      int level,
+      int[] parts,
+      int[] colors)
+      throws java.sql.SQLException {
+    if (slot < 0 || slot >= MAX_ROLE_PER_ACCOUNT) {
+      return null;
+    }
+
+    String columns =
+        "part_head,part_upper,part_lower,part_hand,part_foot,part_face,part_eye,"
+            + "color_head,color_upper,color_lower,color_hand,color_foot,color_face,color_eye";
     // One SQLite write statement gives both guard checks and appearance data the same commit.
-    String sql = "INSERT INTO game_character(account_id,slot_index,name,class_id,level,exp,gold,dia,created_at,updated_at,"
-        + columns + ") SELECT ?,?,?,?,?,0,0,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? "
-        + "WHERE NOT EXISTS(SELECT 1 FROM game_character WHERE account_id=? AND (slot_index=? OR name=?)) "
-        + "RETURNING id,account_id,slot_index,name,class_id,level,exp,gold,dia," + columns;
-    try (PreparedStatement insert = c.prepareStatement(sql)) {
+    String sql =
+        "INSERT INTO game_character(account_id,slot_index,name,class_id,level,exp,gold,dia,created_at,updated_at,"
+            + columns
+            + ") SELECT ?,?,?,?,?,0,0,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? "
+            + "WHERE NOT EXISTS(SELECT 1 FROM game_character WHERE account_id=? AND (slot_index=? OR name=?)) "
+            + "RETURNING id,account_id,slot_index,name,class_id,level,exp,gold,dia,"
+            + columns;
+    try (PreparedStatement insert = inputConnection.prepareStatement(sql)) {
       String now = LocalDateTime.now().toString();
-      insert.setLong(1, owner); insert.setInt(2, slot); insert.setString(3, name);
-      insert.setInt(4, classId); insert.setInt(5, Math.max(1, level));
-      insert.setString(6, now); insert.setString(7, now);
+      insert.setLong(1, owner);
+      insert.setInt(2, slot);
+      insert.setString(3, name);
+      insert.setInt(4, classId);
+      insert.setInt(5, Math.max(1, level));
+      insert.setString(6, now);
+      insert.setString(7, now);
       for (int i = 0; i < 7; i++) {
         insert.setInt(8 + i, parts != null && i < parts.length ? parts[i] : 0);
         insert.setInt(15 + i, colors != null && i < colors.length ? colors[i] : 0);
       }
-      insert.setLong(22, owner); insert.setInt(23, slot); insert.setString(24, name);
-      try (ResultSet rows = insert.executeQuery()) { return rows.next() ? read(rows) : null; }
+      insert.setLong(22, owner);
+      insert.setInt(23, slot);
+      insert.setString(24, name);
+      try (ResultSet rows = insert.executeQuery()) {
+        return rows.next() ? read(rows) : null;
+      }
     }
   }
 
-  public CharacterDao.Character findById(long var1) {
+  public CharacterDao.Character findById(long idId) {
     try {
-      CharacterDao.Character var6;
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement(
-          "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch WHERE ch.id = ? LIMIT 1"
-        );
-      ) {
-        var4.setLong(1, var1);
+      CharacterDao.Character currentCharacter;
+      try (Connection currentConnection = this.db.open();
+          PreparedStatement currentStatement =
+              currentConnection.prepareStatement(
+                  "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch WHERE ch.id = ? LIMIT 1"); ) {
+        currentStatement.setLong(1, idId);
 
-        try (ResultSet var5 = var4.executeQuery()) {
-          var6 = var5.next() ? read(var5) : null;
+        try (ResultSet currentRows = currentStatement.executeQuery()) {
+          currentCharacter = currentRows.next() ? read(currentRows) : null;
         }
       }
 
-      return var6;
-    } catch (Exception var14) {
-      throw new IllegalStateException("\u6309 id \u67e5\u89d2\u8272\u5931\u8d25: " + var1, var14);
+      return currentCharacter;
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException(
+          "\u6309 id \u67e5\u89d2\u8272\u5931\u8d25: " + idId, currentFailure);
     }
   }
 
-  public int countVisible(String var1) {
+  public int countVisible(String countVisibleKey) {
     try {
-      int var5;
-      try (
-        Connection var2 = this.db.open();
-        PreparedStatement var3 = var2.prepareStatement(
-          "SELECT COUNT(*) FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.delete_at IS NULL"
-        );
-      ) {
-        var3.setString(1, var1);
+      int number;
+      try (Connection currentConnection = this.db.open();
+          PreparedStatement findGameCharacter =
+              currentConnection.prepareStatement(
+                  "SELECT COUNT(*) FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.delete_at IS NULL"); ) {
+        findGameCharacter.setString(1, countVisibleKey);
 
-        try (ResultSet var4 = var3.executeQuery()) {
-          var5 = var4.next() ? var4.getInt(1) : 0;
+        try (ResultSet currentRows = findGameCharacter.executeQuery()) {
+          number = currentRows.next() ? currentRows.getInt(1) : 0;
         }
       }
 
-      return var5;
-    } catch (Exception var13) {
-      throw new IllegalStateException("\u7edf\u8ba1\u89d2\u8272\u6570\u5931\u8d25: " + var1, var13);
+      return number;
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException(
+          "\u7edf\u8ba1\u89d2\u8272\u6570\u5931\u8d25: " + countVisibleKey, currentFailure);
     }
   }
 
-  public CharacterDao.Character findByName(String var1, String var2) {
+  public CharacterDao.Character findByName(String inputName, String localName) {
     try {
-      CharacterDao.Character var6;
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement(
-          "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ? LIMIT 1"
-        );
-      ) {
-        var4.setString(1, var1);
-        var4.setString(2, var2);
+      CharacterDao.Character currentCharacter;
+      try (Connection currentConnection = this.db.open();
+          PreparedStatement currentStatement =
+              currentConnection.prepareStatement(
+                  "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ? LIMIT 1"); ) {
+        currentStatement.setString(1, inputName);
+        currentStatement.setString(2, localName);
 
-        try (ResultSet var5 = var4.executeQuery()) {
-          var6 = var5.next() ? read(var5) : null;
+        try (ResultSet currentRows = currentStatement.executeQuery()) {
+          currentCharacter = currentRows.next() ? read(currentRows) : null;
         }
       }
 
-      return var6;
-    } catch (Exception var14) {
-      throw new IllegalStateException("\u6309\u540d\u67e5\u89d2\u8272\u5931\u8d25: " + var2, var14);
+      return currentCharacter;
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException(
+          "\u6309\u540d\u67e5\u89d2\u8272\u5931\u8d25: " + localName, currentFailure);
     }
   }
 
-  public long deleteRemainingSeconds(String var1, String var2) {
+  public long deleteRemainingSeconds(
+      String deleteRemainingSecondsKey, String inputDeleteRemainingSecondsKey) {
     try {
-      long var7;
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement(
-          "SELECT ch.delete_at FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ? LIMIT 1"
-        );
-      ) {
-        var4.setString(1, var1);
-        var4.setString(2, var2);
+      long identifier;
+      try (Connection currentConnection = this.db.open();
+          PreparedStatement findGameCharacter =
+              currentConnection.prepareStatement(
+                  "SELECT ch.delete_at FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ? LIMIT 1"); ) {
+        findGameCharacter.setString(1, deleteRemainingSecondsKey);
+        findGameCharacter.setString(2, inputDeleteRemainingSecondsKey);
 
-        try (ResultSet var5 = var4.executeQuery()) {
-          if (!var5.next()) {
+        try (ResultSet currentRows = findGameCharacter.executeQuery()) {
+          if (!currentRows.next()) {
             return 0L;
           }
 
-          String var6 = var5.getString(1);
-          if (var6 != null && !var6.isBlank()) {
-            LocalDateTime var20 = LocalDateTime.parse(var6);
-            long var8 = Duration.between(LocalDateTime.now(), var20).getSeconds();
-            return Math.max(0L, var8);
+          String text = currentRows.getString(1);
+          if (text != null && !text.isBlank()) {
+            LocalDateTime localDateTime = LocalDateTime.parse(text);
+            long between = Duration.between(LocalDateTime.now(), localDateTime).getSeconds();
+            return Math.max(0L, between);
           }
 
-          var7 = 0L;
+          identifier = 0L;
         }
       }
 
-      return var7;
-    } catch (Exception var18) {
+      return identifier;
+    } catch (Exception currentFailure) {
       return 0L;
     }
   }
 
-  public boolean isDeleteExpired(String var1, String var2) {
+  public boolean isDeleteExpired(String isDeleteExpiredKey, String inputIsDeleteExpiredKey) {
     try {
-      boolean var7;
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement(
-          "SELECT ch.delete_at FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ? LIMIT 1"
-        );
-      ) {
-        var4.setString(1, var1);
-        var4.setString(2, var2);
+      boolean enabled;
+      try (Connection currentConnection = this.db.open();
+          PreparedStatement findGameCharacter =
+              currentConnection.prepareStatement(
+                  "SELECT ch.delete_at FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ? LIMIT 1"); ) {
+        findGameCharacter.setString(1, isDeleteExpiredKey);
+        findGameCharacter.setString(2, inputIsDeleteExpiredKey);
 
-        try (ResultSet var5 = var4.executeQuery()) {
-          if (!var5.next()) {
+        try (ResultSet currentRows = findGameCharacter.executeQuery()) {
+          if (!currentRows.next()) {
             return false;
           }
 
-          String var6 = var5.getString(1);
-          if (var6 != null && !var6.isBlank()) {
-            return !LocalDateTime.parse(var6).isAfter(LocalDateTime.now());
+          String text = currentRows.getString(1);
+          if (text != null && !text.isBlank()) {
+            return !LocalDateTime.parse(text).isAfter(LocalDateTime.now());
           }
 
-          var7 = false;
+          enabled = false;
         }
       }
 
-      return var7;
-    } catch (Exception var14) {
+      return enabled;
+    } catch (Exception currentFailure) {
       return false;
     }
   }
 
-  public boolean isDeletePending(String var1, String var2) {
-    return this.deleteRemainingSeconds(var1, var2) > 0L;
+  public boolean isDeletePending(String isDeletePendingKey, String inputIsDeletePendingKey) {
+    return this.deleteRemainingSeconds(isDeletePendingKey, inputIsDeletePendingKey) > 0L;
   }
 
-  public boolean markDeleted(String var1, String var2) {
+  public boolean markDeleted(String markDeletedKey, String inputMarkDeletedKey) {
     try {
-      boolean var6;
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement(
-          "UPDATE game_character SET delete_at = ?, updated_at = ? WHERE id IN (SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ?)"
-        );
-      ) {
-        String var5 = LocalDateTime.now().toString();
-        var4.setString(1, LocalDateTime.now().plusHours(72L).toString());
-        var4.setString(2, var5);
-        var4.setString(3, var1);
-        var4.setString(4, var2);
-        var6 = var4.executeUpdate() > 0;
+      boolean enabled;
+      try (Connection currentConnection = this.db.open();
+          PreparedStatement updateGameCharacter =
+              currentConnection.prepareStatement(
+                  "UPDATE game_character SET delete_at = ?, updated_at = ? WHERE id IN (SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ?)"); ) {
+        String text = LocalDateTime.now().toString();
+        updateGameCharacter.setString(1, LocalDateTime.now().plusHours(72L).toString());
+        updateGameCharacter.setString(2, text);
+        updateGameCharacter.setString(3, markDeletedKey);
+        updateGameCharacter.setString(4, inputMarkDeletedKey);
+        enabled = updateGameCharacter.executeUpdate() > 0;
       }
 
-      return var6;
-    } catch (Exception var11) {
-      throw new IllegalStateException("\u6807\u8bb0\u5220\u9664\u5931\u8d25: " + var2, var11);
+      return enabled;
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException(
+          "\u6807\u8bb0\u5220\u9664\u5931\u8d25: " + inputMarkDeletedKey, currentFailure);
     }
   }
 
-  public boolean restore(String var1, String var2) {
+  public boolean restore(String restoreKey, String inputRestoreKey) {
     try {
-      boolean var5;
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement(
-          "UPDATE game_character SET delete_at = NULL, updated_at = ? WHERE id IN (SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ?)"
-        );
-      ) {
-        var4.setString(1, LocalDateTime.now().toString());
-        var4.setString(2, var1);
-        var4.setString(3, var2);
-        var5 = var4.executeUpdate() > 0;
+      boolean enabled;
+      try (Connection currentConnection = this.db.open();
+          PreparedStatement updateGameCharacter =
+              currentConnection.prepareStatement(
+                  "UPDATE game_character SET delete_at = NULL, updated_at = ? WHERE id IN (SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ?)"); ) {
+        updateGameCharacter.setString(1, LocalDateTime.now().toString());
+        updateGameCharacter.setString(2, restoreKey);
+        updateGameCharacter.setString(3, inputRestoreKey);
+        enabled = updateGameCharacter.executeUpdate() > 0;
       }
 
-      return var5;
-    } catch (Exception var11) {
-      throw new IllegalStateException("\u64a4\u9500\u5220\u9664\u5931\u8d25: " + var2, var11);
+      return enabled;
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException(
+          "\u64a4\u9500\u5220\u9664\u5931\u8d25: " + inputRestoreKey, currentFailure);
     }
   }
 
-  public int nextFreeSlot(String var1) {
-    boolean[] var2 = new boolean[8];
+  public int nextFreeSlot(String nextFreeSlotKey) {
+    boolean[] booleanArray = new boolean[8];
 
-    for (CharacterDao.Character var4 : this.listByLogin(var1)) {
-      if (var4.slot() >= 0 && var4.slot() < var2.length) {
-        var2[var4.slot()] = true;
+    for (CharacterDao.Character currentCharacter : this.listByLogin(nextFreeSlotKey)) {
+      if (currentCharacter.slot() >= 0 && currentCharacter.slot() < booleanArray.length) {
+        booleanArray[currentCharacter.slot()] = true;
       }
     }
 
-    for (int var5 = 0; var5 < var2.length; var5++) {
-      if (!var2[var5]) {
-        return var5;
+    for (int index = 0; index < booleanArray.length; index++) {
+      if (!booleanArray[index]) {
+        return index;
       }
     }
 
     return -1;
   }
 
-  public void updateGender(long var1, int var3) {
-    try (
-      Connection var4 = this.db.open();
-      PreparedStatement var5 = var4.prepareStatement("UPDATE game_character SET gender = ? WHERE id = ?");
-    ) {
-      var5.setInt(1, var3);
-      var5.setLong(2, var1);
-      var5.executeUpdate();
-    } catch (Exception var12) {
-      log.warn("\u66f4\u65b0\u6027\u522b\u5931\u8d25 id={}: {}", var1, var12.toString());
+  public void updateGender(long updateGenderId, int updateGenderIndex) {
+    try (Connection currentConnection = this.db.open();
+        PreparedStatement updateGameCharacter =
+            currentConnection.prepareStatement(
+                "UPDATE game_character SET gender = ? WHERE id = ?"); ) {
+      updateGameCharacter.setInt(1, updateGenderIndex);
+      updateGameCharacter.setLong(2, updateGenderId);
+      updateGameCharacter.executeUpdate();
+    } catch (Exception currentFailure) {
+      log.warn(
+          "\u66f4\u65b0\u6027\u522b\u5931\u8d25 id={}: {}",
+          updateGenderId,
+          currentFailure.toString());
     }
   }
 
-  public boolean nameExists(String var1, String var2) {
-    return this.findByName(var1, var2) != null;
+  public boolean nameExists(String nameExistsKey, String inputNameExistsKey) {
+    return this.findByName(nameExistsKey, inputNameExistsKey) != null;
   }
 
-  public Character create(String login, int slot, String name, int classId, int level, int[] parts, int[] colors) {
-    try (Connection c = db.open();
-         PreparedStatement lookup = c.prepareStatement("SELECT id FROM account WHERE login=?")) {
+  public Character create(
+      String login, int slot, String name, int classId, int level, int[] parts, int[] colors) {
+    try (Connection currentConnection = db.open();
+        PreparedStatement lookup =
+            currentConnection.prepareStatement("SELECT id FROM account WHERE login=?")) {
       lookup.setString(1, login);
       long owner;
-      try (ResultSet r = lookup.executeQuery()) {
-        if (!r.next()) return null;
-        owner = r.getLong(1);
+      try (ResultSet currentRows = lookup.executeQuery()) {
+        if (!currentRows.next()) {
+          return null;
+        }
+
+        owner = currentRows.getLong(1);
       }
-      return insertCharacter(c, owner, slot, name, classId, level, parts, colors);
+      return insertCharacter(currentConnection, owner, slot, name, classId, level, parts, colors);
     } catch (java.sql.SQLException failure) {
       throw new IllegalStateException("Could not store character and appearance", failure);
     }
   }
 
   public static record Character(
-    long id, long accountId, int slot, String name, int classId, int level, long exp, long gold, long dia, int[] partHash, int[] partColor
-  ) {
-    public static final String[] SLOTS = new String[]{"head", "upper", "lower", "hand", "foot", "face", "eye"};
+      long id,
+      long accountId,
+      int slot,
+      String name,
+      int classId,
+      int level,
+      long exp,
+      long gold,
+      long dia,
+      int[] partHash,
+      int[] partColor) {
+    public static final String[] SLOTS =
+        new String[] {"head", "upper", "lower", "hand", "foot", "face", "eye"};
 
     public boolean hasAppearance() {
       if (this.partHash == null) {
         return false;
       } else {
-        for (int var4 : this.partHash) {
-          if (var4 != 0) {
+        for (int number : this.partHash) {
+          if (number != 0) {
             return true;
           }
         }

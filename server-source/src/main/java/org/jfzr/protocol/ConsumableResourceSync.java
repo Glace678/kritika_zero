@@ -14,73 +14,105 @@ import org.slf4j.LoggerFactory;
 public final class ConsumableResourceSync {
   private static final Logger log = LoggerFactory.getLogger(ConsumableResourceSync.class);
 
+  private ConsumableResourceSync() {}
 
-  private ConsumableResourceSync() {
-  }
-
-  public static void afterPacket(GameContext var0, Session var1, Packet var2) {
-    if (var1.characterId() > 0 && var1.playerSerial() != 0) {
+  public static void afterPacket(GameContext gameContext, Session clientSession, Packet packet) {
+    if (clientSession.characterId() > 0 && clientSession.playerSerial() != 0) {
       try {
-        if (var2.opcode() == 7641) {
-          CharacterDao.Character var3 = var0.characters().findById((long)var1.characterId());
-          if (var3 == null) {
+        if (packet.opcode() == 7641) {
+          CharacterDao.Character character =
+              gameContext.characters().findById((long) clientSession.characterId());
+          if (character == null) {
             return;
           }
 
-          int var4 = ActorClassCodec.levelOffset(var2.body(), var0.classCodeOf(var3.classId()));
-          long var5 = new PacketReader(var2.body(), var4 + 11).u64();
-          int var7 = (int)new PacketReader(var2.body(), var4 + 28).u32();
-          var1.combatPlayerHp((double)var5);
-          var1.combatPlayerMp((double)var7);
-        } else if (var2.opcode() == 8730) {
-          StatusBundleCodec.Bundle var9 = StatusBundleCodec.parse(var2.body());
-          if (var9.serial() != var1.playerSerial()) {
+          int levelOffset =
+              ActorClassCodec.levelOffset(
+                  packet.body(), gameContext.classCodeOf(character.classId()));
+          long identifier = new PacketReader(packet.body(), levelOffset + 11).u64();
+          int number = (int) new PacketReader(packet.body(), levelOffset + 28).u32();
+          clientSession.combatPlayerHp((double) identifier);
+          clientSession.combatPlayerMp((double) number);
+        } else if (packet.opcode() == 8730) {
+          StatusBundleCodec.Bundle bundle = StatusBundleCodec.parse(packet.body());
+          if (bundle.serial() != clientSession.playerSerial()) {
             return;
           }
 
-          Double var11 = var9.values().get(StatusBundleCodec.statusKey("Hp"));
-          Double var12 = var9.values().get(StatusBundleCodec.statusKey("Mp"));
-          if (var11 != null) {
-            var1.combatPlayerHp(var11);
+          Double doubleValue = bundle.values().get(StatusBundleCodec.statusKey("Hp"));
+          Double currentDoubleValue = bundle.values().get(StatusBundleCodec.statusKey("Mp"));
+          if (doubleValue != null) {
+            clientSession.combatPlayerHp(doubleValue);
           }
 
-          if (var12 != null) {
-            var1.combatPlayerMp(var12);
+          if (currentDoubleValue != null) {
+            clientSession.combatPlayerMp(currentDoubleValue);
           }
-        } else if (var2.opcode() == 59254 && var2.body().length >= 12) {
-          PacketReader var10 = new PacketReader(var2.body());
-          if (var10.u32() == Integer.toUnsignedLong(var1.playerSerial())) {
-            var1.combatPlayerHp((double)var10.u64());
+        } else if (packet.opcode() == 59254 && packet.body().length >= 12) {
+          PacketReader packetReader = new PacketReader(packet.body());
+          if (packetReader.u32() == Integer.toUnsignedLong(clientSession.playerSerial())) {
+            clientSession.combatPlayerHp((double) packetReader.u64());
           }
         }
-      } catch (RuntimeException var8) {
-        if (var2.opcode() == 7641) {
-          var1.combatPlayerHp(-1.0);
-          var1.combatPlayerMp(-1.0);
+      } catch (RuntimeException runtimeException) {
+        if (packet.opcode() == 7641) {
+          clientSession.combatPlayerHp(-1.0);
+          clientSession.combatPlayerMp(-1.0);
         }
 
-        log.warn("[consumable-resource] Unobserved resource layout opcode={}: {}", Integer.toHexString(var2.opcode()), var8.getMessage());
+        log.warn(
+            "[consumable-resource] Unobserved resource layout opcode={}: {}",
+            Integer.toHexString(packet.opcode()),
+            runtimeException.getMessage());
       }
     }
   }
 
-  public static ConsumableUseDao$Resources current(GameContext var0, Session var1) {
-    CharacterDao.Character var2 = var0.characters().findById((long)var1.characterId());
-    if (var2 == null) {
+  public static ConsumableUseDao$Resources current(GameContext gameContext, Session clientSession) {
+    CharacterDao.Character character =
+        gameContext.characters().findById((long) clientSession.characterId());
+    if (character == null) {
       return null;
     } else {
-      EquipmentSnapshot var3 = var1.equipmentSnapshot() == null ? var0.equipment().snapshot(var2.id()) : var1.equipmentSnapshot();
-      Map<String, Double> var4 = var0.playerStatuses().calculate(var0.classCodeOf(var2.classId()), var2.level(), var3).values();
+      EquipmentSnapshot equipmentSnapshot =
+          clientSession.equipmentSnapshot() == null
+              ? gameContext.equipment().snapshot(character.id())
+              : clientSession.equipmentSnapshot();
+      Map<String, Double> lookup =
+          gameContext
+              .playerStatuses()
+              .calculate(
+                  gameContext.classCodeOf(character.classId()),
+                  character.level(),
+                  equipmentSnapshot)
+              .values();
       return new ConsumableUseDao$Resources(
-        var1.combatPlayerHp(), var1.combatPlayerMp(), var4.getOrDefault("MaxHp", 0.0), var4.getOrDefault("MaxMp", 0.0)
-      );
+          clientSession.combatPlayerHp(),
+          clientSession.combatPlayerMp(),
+          lookup.getOrDefault("MaxHp", 0.0),
+          lookup.getOrDefault("MaxMp", 0.0));
     }
   }
 
-  public static void publish(GameContext var0, Session var1, ConsumableUseDao$Resources var2) {
-    var1.combatPlayerHp(var2.hp());
-    var1.combatPlayerMp(var2.mp());
-    var0.sendRaw(var1, new Packet(59254, CombatHandler.buildChangeHpResult(var1.playerSerial(), var2.hp(), false, true, 0)));
-    var0.sendRaw(var1, new Packet(8730, StatusBundleCodec.build(var1.playerSerial(), Map.of("Hp", var2.hp(), "Mp", var2.mp()))));
+  public static void publish(
+      GameContext gameContext,
+      Session clientSession,
+      ConsumableUseDao$Resources consumableUseDaoResources) {
+    clientSession.combatPlayerHp(consumableUseDaoResources.hp());
+    clientSession.combatPlayerMp(consumableUseDaoResources.mp());
+    gameContext.sendRaw(
+        clientSession,
+        new Packet(
+            59254,
+            CombatHandler.buildChangeHpResult(
+                clientSession.playerSerial(), consumableUseDaoResources.hp(), false, true, 0)));
+    gameContext.sendRaw(
+        clientSession,
+        new Packet(
+            8730,
+            StatusBundleCodec.build(
+                clientSession.playerSerial(),
+                Map.of(
+                    "Hp", consumableUseDaoResources.hp(), "Mp", consumableUseDaoResources.mp()))));
   }
 }

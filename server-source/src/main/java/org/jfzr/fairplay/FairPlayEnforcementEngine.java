@@ -1,68 +1,189 @@
 package org.jfzr.fairplay;
 
 import java.util.*;
+import org.jfzr.fairplay.telemetry.ReviewFamily;
+import org.jfzr.fairplay.telemetry.SequentialMonitor;
 import java.sql.*;
 import static org.jfzr.admin.AdminSupport.*;
 
 /**
- * Deterministic scoring with an explicit boundary between a policy recommendation and operator action.
- * This class has no access to account records, channels, or identity bans.
+ * Deterministic scoring with an explicit boundary between a policy recommendation and operator
+ * action. This class has no access to account records, channels, or identity bans.
  */
 public final class FairPlayEnforcementEngine {
-    public enum Grade { PASS, OBSERVE, CORRECT, QUARANTINE, AUTO_SUSPEND }
-    public record Policy(double watch,double correct,double quarantine,double suspend,double halfLifeMs){
-        public Policy{
-            if(!(watch>0 && watch<correct && correct<quarantine && quarantine<suspend && suspend<=1000
-                    && halfLifeMs>0 && Double.isFinite(halfLifeMs)))throw new IllegalArgumentException("policy");
-        }
-        public static Policy standard(){return new Policy(30,60,85,100,30000);}
-        Grade grade(double score){
-            return score>=suspend?Grade.AUTO_SUSPEND:score>=quarantine?Grade.QUARANTINE:
-                    score>=correct?Grade.CORRECT:score>=watch?Grade.OBSERVE:Grade.PASS;
-        }
+  /**
+   * Offline, identity-free review only. The result cannot be passed to enforceDecision. Does not
+   * increase the ordinary policy score or alter a session's event acceptance.
+   */
+  public static ReviewFamily.Report reviewTelemetry(List<SequentialMonitor> anonymousStreams) {
+    return ReviewFamily.inspect(anonymousStreams);
+  }
+
+  public enum Grade {
+    PASS,
+    OBSERVE,
+    CORRECT,
+    QUARANTINE,
+    AUTO_SUSPEND
+  }
+
+  public record Policy(
+      double watch, double correct, double quarantine, double suspend, double halfLifeMs) {
+    public Policy {
+      if (!(watch > 0
+          && watch < correct
+          && correct < quarantine
+          && quarantine < suspend
+          && suspend <= 1000
+          && halfLifeMs > 0
+          && Double.isFinite(halfLifeMs))) {
+        throw new IllegalArgumentException("policy");
+      }
     }
-    public record Decision(long at,long owner,Signal signal,double score,Grade grade,boolean accept){}
-    private long at=-1;
-    private double score;
-    private volatile Policy policy;
-    public FairPlayEnforcementEngine(Policy p){configure(p);}
-    public void configure(Policy p){policy=Objects.requireNonNull(p);}
-    public synchronized Decision assess(long owner,long now,Signal s){
-        if(owner<=0 || now<0 || now<at)throw new IllegalArgumentException("identity/clock");
-        Policy p=policy;
-        if(at>=0)score*=Math.pow(.5,(now-at)/p.halfLifeMs);
-        at=now;score=Math.min(1000,score+s.weight());
-        if(s.hard())score=Math.max(score,p.suspend);
-        return new Decision(now,owner,s,score,p.grade(score),s.allowedEvent());
+
+    public static Policy standard() {
+      return new Policy(30, 60, 85, 100, 30000);
     }
-    /** Test/observation store: caller owns the connection; schema does not grant mutation of player data. */
-    public static void createJournal(Connection c)throws SQLException{
-        update(c,"CREATE TABLE IF NOT EXISTS p9_fairplay_evidence(id INTEGER PRIMARY KEY,at INTEGER NOT NULL,"
-                +"owner INTEGER NOT NULL,category TEXT NOT NULL,score REAL NOT NULL,verdict TEXT NOT NULL,"
-                +"detail TEXT NOT NULL,previous TEXT NOT NULL,digest TEXT UNIQUE NOT NULL)");
-        for(String operation:List.of("UPDATE","DELETE"))
-            update(c,"CREATE TRIGGER IF NOT EXISTS p9_evidence_no_"+operation+" BEFORE "+operation
-                    +" ON p9_fairplay_evidence BEGIN SELECT RAISE(ABORT,'append-only evidence');END");
-    }
-    public static void journal(Connection c,Decision d)throws Exception{
-        if(d.signal.allowedEvent())return;
-        var prev=rows(c,"SELECT digest FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 1");
-        String previous=prev.isEmpty()?"0".repeat(64):String.valueOf(prev.getFirst().get("digest"));
-        String detail=json(List.of(d.signal.observed(),d.signal.allowed(),d.signal.hard()));
-        String digest=sha(json(List.of(d.at,d.owner,d.signal.kind().name(),d.score,d.grade.name(),detail,previous)));
-        update(c,"INSERT INTO p9_fairplay_evidence(at,owner,category,score,verdict,detail,previous,digest)"
-                +" VALUES(?,?,?,?,?,?,?,?)",d.at,d.owner,d.signal.kind().name(),d.score,d.grade.name(),detail,previous,digest);
-    }
-    public static boolean verifyJournal(Connection c)throws Exception{
-        String prev="0".repeat(64);
-        try(var s=c.createStatement();var rows=s.executeQuery("SELECT * FROM p9_fairplay_evidence ORDER BY id")){
-            while(rows.next()){
-                if(!prev.equals(rows.getString("previous")))return false;
-                prev=sha(json(List.of(rows.getLong("at"),rows.getLong("owner"),rows.getString("category"),
-                        rows.getDouble("score"),rows.getString("verdict"),rows.getString("detail"),prev)));
-                if(!prev.equals(rows.getString("digest")))return false;
+
+    Grade grade(double score) {
+      if (score >= suspend) {
+        return Grade.AUTO_SUSPEND;
+      } else {
+        if (score >= quarantine) {
+          return Grade.QUARANTINE;
+        } else {
+          if (score >= correct) {
+            return Grade.CORRECT;
+          } else {
+            if (score >= watch) {
+              return Grade.OBSERVE;
+            } else {
+              return Grade.PASS;
             }
+          }
         }
-        return true;
+      }
     }
+  }
+
+  public record Decision(
+      long at, long owner, Signal signal, double score, Grade grade, boolean accept) {}
+
+  private long at = -1;
+  private double score;
+  private volatile Policy policy;
+
+  public FairPlayEnforcementEngine(Policy inputPolicy) {
+    configure(inputPolicy);
+  }
+
+  public void configure(Policy inputPolicy) {
+    policy = Objects.requireNonNull(inputPolicy);
+  }
+
+  public synchronized Decision assess(long owner, long now, Signal inputSignal) {
+    if (owner <= 0 || now < 0 || now < at) {
+      throw new IllegalArgumentException("identity/clock");
+    }
+
+    Policy currentPolicy = policy;
+    if (at >= 0) {
+      score *= Math.pow(.5, (now - at) / currentPolicy.halfLifeMs);
+    }
+
+    at = now;
+    score = Math.min(1000, score + inputSignal.weight());
+    if (inputSignal.hard()) {
+      score = Math.max(score, currentPolicy.suspend);
+    }
+
+    return new Decision(
+        now, owner, inputSignal, score, currentPolicy.grade(score), inputSignal.allowedEvent());
+  }
+
+  /**
+   * Test/observation store: caller owns the connection; schema does not grant mutation of player
+   * data.
+   */
+  public static void createJournal(Connection inputConnection) throws SQLException {
+    update(
+        inputConnection,
+        "CREATE TABLE IF NOT EXISTS p9_fairplay_evidence(id INTEGER PRIMARY KEY,at INTEGER NOT NULL,"
+            + "owner INTEGER NOT NULL,category TEXT NOT NULL,score REAL NOT NULL,verdict TEXT NOT NULL,"
+            + "detail TEXT NOT NULL,previous TEXT NOT NULL,digest TEXT UNIQUE NOT NULL)");
+    for (String operation : List.of("UPDATE", "DELETE")) {
+      update(
+          inputConnection,
+          "CREATE TRIGGER IF NOT EXISTS p9_evidence_no_"
+              + operation
+              + " BEFORE "
+              + operation
+              + " ON p9_fairplay_evidence BEGIN SELECT RAISE(ABORT,'append-only evidence');END");
+    }
+  }
+
+  public static void journal(Connection inputConnection, Decision decision) throws Exception {
+    if (decision.signal.allowedEvent()) {
+      return;
+    }
+
+    var prev =
+        rows(inputConnection, "SELECT digest FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 1");
+    String previous =
+        prev.isEmpty() ? "0".repeat(64) : String.valueOf(prev.getFirst().get("digest"));
+    String detail =
+        json(
+            List.of(decision.signal.observed(), decision.signal.allowed(), decision.signal.hard()));
+    String digest =
+        sha(
+            json(
+                List.of(
+                    decision.at,
+                    decision.owner,
+                    decision.signal.kind().name(),
+                    decision.score,
+                    decision.grade.name(),
+                    detail,
+                    previous)));
+    update(
+        inputConnection,
+        "INSERT INTO p9_fairplay_evidence(at,owner,category,score,verdict,detail,previous,digest)"
+            + " VALUES(?,?,?,?,?,?,?,?)",
+        decision.at,
+        decision.owner,
+        decision.signal.kind().name(),
+        decision.score,
+        decision.grade.name(),
+        detail,
+        previous,
+        digest);
+  }
+
+  public static boolean verifyJournal(Connection inputConnection) throws Exception {
+    String prev = "0".repeat(64);
+    try (var statement = inputConnection.createStatement();
+        var rows = statement.executeQuery("SELECT * FROM p9_fairplay_evidence ORDER BY id")) {
+      while (rows.next()) {
+        if (!prev.equals(rows.getString("previous"))) {
+          return false;
+        }
+
+        prev =
+            sha(
+                json(
+                    List.of(
+                        rows.getLong("at"),
+                        rows.getLong("owner"),
+                        rows.getString("category"),
+                        rows.getDouble("score"),
+                        rows.getString("verdict"),
+                        rows.getString("detail"),
+                        prev)));
+        if (!prev.equals(rows.getString("digest"))) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
 }

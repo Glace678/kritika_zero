@@ -1,0 +1,1221 @@
+{
+  "schema": 1,
+  "baselineProfileSha256": "ba93bcd64f8ee235f8c55198c3d63712cda3dc16870dbd6ddd405d8634a2c9dc",
+  "java": "openjdk version \"25.0.5.1\" 2026-11-17 LTS",
+  "javac": "javac 25.0.5.1",
+  "javaRelease": 21,
+  "tests": {
+    "assertions": 233284,
+    "actualLuaRows": 20,
+    "boundedRandomLpCases": 5000,
+    "success": true
+  },
+  "catalogDatabaseWalShmMetadataUnchanged": true,
+  "stageRouteSha256": "9141135c62bcadfc5462590322fab457ddede129b60087bffd65a1b0662837f5",
+  "inputs": {
+    "maximumNativeLevel": 75,
+    "modeledTerminalLevel": 70,
+    "xpMultiplier": 3,
+    "runtimeFiles": {
+      "PriceTable.lua": "fe3cd7a6988a113712a52d263cbc1c94d23d965fbf95bc612b8248285c4f5f33",
+      "GetPrice.lua": "b905c188a6a452c084316f48816bc7d90d022029e91abead68b010d9abbc3533",
+      "GetDisassembleFee.lua": "b67c250440df07dd238c648784ade77e088469b140a371c2aa824782c93442b6",
+      "GetDisassembleOutputId.lua": "328a58cf922b71e46ed7d5776c52afb339aeb8086be2a9460d49475f277b610a",
+      "Enhance.lua": "3184fade371b5d5c6f48a4f85076955d7a772553a871f9ce9fbee442cbd6a830",
+      "HowMuchGold.lua": "ce9b6e934e65f11189344717f84e1856d50d65660b25dac40faa90b07622bdd8"
+    },
+    "nativeEnhancement": {
+      "nativeEnhanceTableSha256": "a423fcbed68d457e5d8868760ba0526866841c31e818dccfb276a621cf39c0fb",
+      "rows": 418,
+      "rowsWithDestruction": 310,
+      "rowsWithDowngrade": 137
+    },
+    "repairPriceRate": 2.08,
+    "repairAssumedMissingDurability": 0.06,
+    "itemEntries": {
+      "Craft_Rg02_Gun_01": {
+        "nativeEnhanceFees": [
+          2.0266666666666673,
+          2.0672000000000006,
+          2.3509333333333333,
+          3.1210666666666675,
+          4.620800000000002,
+          7.093333333333334,
+          10.781866666666671,
+          15.9296,
+          22.77973333333334,
+          31.575466666666678,
+          42.56000000000001,
+          55.97653333333334,
+          72.06826666666669,
+          91.07840000000002,
+          113.25013333333334
+        ],
+        "recipeTests": [
+          [
+            0.0,
+            "Break_Rare_15_Jackpot",
+            1
+          ],
+          [
+            0.049999999999000004,
+            "Break_Rare_15_Jackpot",
+            1
+          ],
+          [
+            0.05,
+            "Break_Rare_15",
+            1
+          ],
+          [
+            0.050000000001,
+            "Break_Rare_15",
+            1
+          ],
+          [
+            0.999999999999,
+            "Break_Rare_15",
+            1
+          ]
+        ],
+        "sellPrice": 1.0,
+        "salvageGold": 1,
+        "salvageChoices": [
+          {
+            "key": "Break_Rare_15_Jackpot",
+            "probability": 0.05,
+            "outputs": [
+              [
+                "material_Lapisium_Shard",
+                18,
+                92
+              ],
+              [
+                "material_PuppleLapis_Crystal",
+                48,
+                104
+              ]
+            ]
+          },
+          {
+            "key": "Break_Rare_15",
+            "probability": 0.95,
+            "outputs": [
+              [
+                "material_Lapisium_Shard",
+                2,
+                9
+              ],
+              [
+                "material_PuppleLapis_Crystal",
+                4,
+                24
+              ]
+            ]
+          }
+        ],
+        "guaranteedSoloStones": 1
+      },
+      "All_BossEquip_Ep05More_Billhook": {
+        "nativeEnhanceFees": [
+          2.5333333333333337,
+          2.584,
+          2.9386666666666668,
+          3.9013333333333335,
+          5.776,
+          8.866666666666667,
+          13.477333333333334,
+          19.912000000000003,
+          28.474666666666668,
+          39.46933333333334,
+          53.2,
+          69.97066666666666,
+          90.08533333333335,
+          113.84800000000001,
+          141.56266666666667
+        ],
+        "recipeTests": [
+          [
+            0.0,
+            "BossEquip_Break_Legendary_35",
+            0
+          ],
+          [
+            0.049999999999000004,
+            "BossEquip_Break_Legendary_35",
+            0
+          ],
+          [
+            0.05,
+            "BossEquip_Break_Legendary_35",
+            0
+          ],
+          [
+            0.050000000001,
+            "BossEquip_Break_Legendary_35",
+            0
+          ],
+          [
+            0.999999999999,
+            "BossEquip_Break_Legendary_35",
+            0
+          ]
+        ],
+        "sellPrice": 1.0,
+        "salvageGold": 1,
+        "salvageChoices": [
+          {
+            "key": "BossEquip_Break_Legendary_35",
+            "probability": 1.0,
+            "outputs": [
+              [
+                "material_Lapisium_Shard",
+                8,
+                17
+              ],
+              [
+                "material_GoldLapis_Crystal",
+                18,
+                18
+              ]
+            ]
+          }
+        ],
+        "guaranteedSoloStones": 1
+      },
+      "All_BossEquip_Ep3aEnd_Billhook": {
+        "nativeEnhanceFees": [
+          2.5333333333333337,
+          2.584,
+          2.9386666666666668,
+          3.9013333333333335,
+          5.776,
+          8.866666666666667,
+          13.477333333333334,
+          19.912000000000003,
+          28.474666666666668,
+          39.46933333333334,
+          53.2,
+          69.97066666666666,
+          90.08533333333335,
+          113.84800000000001,
+          141.56266666666667
+        ],
+        "recipeTests": [
+          [
+            0.0,
+            "BossEquip_Break_Legendary_55",
+            0
+          ],
+          [
+            0.049999999999000004,
+            "BossEquip_Break_Legendary_55",
+            0
+          ],
+          [
+            0.05,
+            "BossEquip_Break_Legendary_55",
+            0
+          ],
+          [
+            0.050000000001,
+            "BossEquip_Break_Legendary_55",
+            0
+          ],
+          [
+            0.999999999999,
+            "BossEquip_Break_Legendary_55",
+            0
+          ]
+        ],
+        "sellPrice": 1.0,
+        "salvageGold": 1,
+        "salvageChoices": [
+          {
+            "key": "BossEquip_Break_Legendary_55",
+            "probability": 1.0,
+            "outputs": [
+              [
+                "material_Lapisium_Shard",
+                12,
+                25
+              ],
+              [
+                "material_GoldLapis_Crystal",
+                27,
+                27
+              ]
+            ]
+          }
+        ],
+        "guaranteedSoloStones": 1
+      },
+      "Unique_Rg08_St_70_4_Bow_01": {
+        "nativeEnhanceFees": [
+          10108.0,
+          10310.16,
+          11725.279999999999,
+          15566.32,
+          23046.24,
+          35378.0,
+          53774.56,
+          79448.88,
+          113613.92,
+          157482.64,
+          212268.0,
+          279182.96,
+          359440.48,
+          454253.52,
+          564835.0399999999
+        ],
+        "recipeTests": [
+          [
+            0.0,
+            "Rg08_St_70_4",
+            1
+          ],
+          [
+            0.871199999999,
+            "Rg08_St_70_4",
+            1
+          ],
+          [
+            0.8712,
+            "Rg08_St_70_4",
+            1
+          ],
+          [
+            0.871200000001,
+            "Rg08_St_70_4_Jackpot",
+            1
+          ],
+          [
+            0.999999999999,
+            "Rg08_St_70_4_Jackpot",
+            1
+          ]
+        ],
+        "sellPrice": 3990.0,
+        "salvageGold": 997,
+        "salvageChoices": [
+          {
+            "key": "Rg08_St_70_4",
+            "probability": 0.8712,
+            "outputs": [
+              [
+                "Material_Rg08_LegendaryEquip_Token_Bind",
+                1,
+                1
+              ],
+              [
+                "Material_Rg08_St_Token_ACBind",
+                5,
+                5
+              ]
+            ]
+          },
+          {
+            "key": "Rg08_St_70_4_Jackpot",
+            "probability": 0.1288,
+            "outputs": [
+              [
+                "Material_Rg08_LegendaryEquip_Token_Bind",
+                1,
+                1
+              ],
+              [
+                "Material_Rg08_St_Token_ACBind",
+                5,
+                5
+              ],
+              [
+                "Material_Rg08_St_DisassembleFragment",
+                1,
+                1
+              ]
+            ]
+          }
+        ],
+        "guaranteedSoloStones": 1
+      }
+    },
+    "goldUnit": 12,
+    "lootPityBaseline": 12,
+    "smartBiasPercent": 75,
+    "xpCurve": {
+      "1": 10,
+      "2": 100,
+      "3": 808,
+      "4": 1782,
+      "5": 3839,
+      "6": 4330,
+      "7": 6812,
+      "8": 7740,
+      "9": 11237,
+      "10": 12875,
+      "11": 23366,
+      "12": 27084,
+      "13": 33349,
+      "14": 39880,
+      "15": 58036,
+      "16": 40018,
+      "17": 90272,
+      "18": 75403,
+      "19": 130674,
+      "20": 139179,
+      "21": 141747,
+      "22": 158715,
+      "23": 162950,
+      "24": 218310,
+      "25": 283972,
+      "26": 298715,
+      "27": 299249,
+      "28": 279045,
+      "29": 496209,
+      "30": 506026,
+      "31": 588592,
+      "32": 590795,
+      "33": 548171,
+      "34": 759525,
+      "35": 612067,
+      "36": 782558,
+      "37": 1005843,
+      "38": 1082208,
+      "39": 1009021,
+      "40": 1121502,
+      "41": 1160184,
+      "42": 1207679,
+      "43": 3328140,
+      "44": 3654585,
+      "45": 4512175,
+      "46": 5234453,
+      "47": 5358245,
+      "48": 5778183,
+      "49": 6135044,
+      "50": 6185129,
+      "51": 6148272,
+      "52": 7352481,
+      "53": 7967381,
+      "54": 9299571,
+      "55": 10375848,
+      "56": 11339574,
+      "57": 13938586,
+      "58": 17284896,
+      "59": 21471175,
+      "60": 25793645,
+      "61": 25134354,
+      "62": 67900555,
+      "63": 83026437,
+      "64": 116196983,
+      "65": 122006832,
+      "66": 128107174,
+      "67": 134512533,
+      "68": 269025066,
+      "69": 282476319
+    },
+    "nativeSettlementDrawsPerChosenCard": 1
+  },
+  "verification": {
+    "markovIntegerAndRational": [
+      {
+        "band": 0,
+        "conditionRational": "1563/250",
+        "exactInverseResidual": "0",
+        "attempts": {
+          "pmfMaxAbsError": 1.6e-18,
+          "pmfTotalVariationError": 8e-19,
+          "cdfMaxAbsError": 0,
+          "expectationRational": "1563/500",
+          "varianceRational": "5859/50000",
+          "costQuantiles": [
+            4,
+            4,
+            5
+          ],
+          "supportSize": 3
+        },
+        "gold": {
+          "pmfMaxAbsError": 4e-17,
+          "pmfTotalVariationError": 3.78e-17,
+          "cdfMaxAbsError": 0,
+          "expectationRational": "15193/100",
+          "varianceRational": "3584763/10000",
+          "costQuantiles": [
+            205,
+            205,
+            250
+          ],
+          "supportSize": 4
+        }
+      },
+      {
+        "band": 1,
+        "conditionRational": "6668031/500000",
+        "exactInverseResidual": "0",
+        "attempts": {
+          "pmfMaxAbsError": 1.128e-17,
+          "pmfTotalVariationError": 5.984786272e-18,
+          "cdfMaxAbsError": 6.3286272e-17,
+          "expectationRational": "6668031/1000000",
+          "varianceRational": "632386388487/1000000000000",
+          "costQuantiles": [
+            8,
+            9,
+            10
+          ],
+          "supportSize": 10
+        },
+        "gold": {
+          "pmfMaxAbsError": 4e-17,
+          "pmfTotalVariationError": 8.5990916837e-17,
+          "cdfMaxAbsError": 1.253184e-16,
+          "expectationRational": "171934039/200000",
+          "varianceRational": "134187925118667/8000000000",
+          "costQuantiles": [
+            1120,
+            1265,
+            1425
+          ],
+          "supportSize": 128
+        }
+      },
+      {
+        "band": 2,
+        "conditionRational": "41965596411/1953125000",
+        "exactInverseResidual": "0",
+        "attempts": {
+          "pmfMaxAbsError": 3.661029691392e-17,
+          "pmfTotalVariationError": 4.3386491782055525e-17,
+          "cdfMaxAbsError": 1.2926000418584795e-16,
+          "expectationRational": "41965596411/3906250000",
+          "varianceRational": "212081049073291769007/122070312500000000000",
+          "costQuantiles": [
+            13,
+            14,
+            16
+          ],
+          "supportSize": 20
+        },
+        "gold": {
+          "pmfMaxAbsError": 2.733888e-17,
+          "pmfTotalVariationError": 1.147428534332421e-16,
+          "cdfMaxAbsError": 1.3580218331869793e-16,
+          "expectationRational": "2060008873293/781250000",
+          "varianceRational": "915285585131430723674583/4882812500000000000",
+          "costQuantiles": [
+            3445,
+            3880,
+            4385
+          ],
+          "supportSize": 928
+        }
+      },
+      {
+        "band": 3,
+        "conditionRational": "331572743831936559/7812500000000000",
+        "exactInverseResidual": "0",
+        "attempts": {
+          "pmfMaxAbsError": 2.163644351414044e-17,
+          "pmfTotalVariationError": 4.917541824500516e-17,
+          "cdfMaxAbsError": 7.444473821213353e-17,
+          "expectationRational": "331572743831936559/15625000000000000",
+          "varianceRational": "1689921129539582947803167420951847/244140625000000000000000000000000",
+          "costQuantiles": [
+            26,
+            28,
+            31
+          ],
+          "supportSize": 52
+        },
+        "gold": {
+          "pmfMaxAbsError": 6.619481716343554e-19,
+          "pmfTotalVariationError": 5.726607132648673e-17,
+          "cdfMaxAbsError": 1.522698221056922e-16,
+          "expectationRational": "36944128009782583753/3125000000000000",
+          "varianceRational": "43286208823688138440870929883769542647/9765625000000000000000000000000",
+          "costQuantiles": [
+            15585,
+            17410,
+            19525
+          ],
+          "supportSize": 6461
+        }
+      }
+    ],
+    "simplexKktDecimal": {
+      "rows": 115,
+      "columns": 48,
+      "decimalPrecision": 70,
+      "primalViolation": 1.1796119636642288e-16,
+      "dualViolation": 4.440892098500626e-16,
+      "complementarity": 3.5388358909926865e-16,
+      "gap": 2.1196969884921812e-16
+    }
+  },
+  "results": {
+    "SUMMARY": [
+      {
+        "careers": 100000,
+        "seed": 93375703,
+        "completed": 100000,
+        "insolvencies": 0,
+        "independentCompleted": 100000,
+        "meanInflow": 149051.86261199744,
+        "meanSink": 144066.1035195108,
+        "netShare": 0.03344982749705891,
+        "remainingStones": 120.23913000000093,
+        "seconds": 53700,
+        "planningNs": 368323238,
+        "simulationNs": 454918985
+      }
+    ],
+    "KKT": [
+      {
+        "status": "OPTIMAL",
+        "objective": -0.9407035279382945,
+        "primal": 1.1102230246251565e-16,
+        "dual": 4.440892098500626e-16,
+        "complementarity": 3.3306690738754696e-16,
+        "gap": 5.551115123125783e-16,
+        "maxResidual": 5.551115123125783e-16,
+        "phaseOnePivots": 83,
+        "phaseTwoPivots": 22,
+        "tailRiskCuts": 5
+      }
+    ],
+    "BAND": [
+      {
+        "band": 0,
+        "level": 15,
+        "target": 3,
+        "clears": 15,
+        "stonesIn": 30,
+        "seconds": 6300,
+        "baselineGold": 1592.9749249749996,
+        "optimizedInflow": 689.2221989586561,
+        "shop": 477.89247749249984,
+        "enhancement": 151.93,
+        "repair": 36.0,
+        "salvage": 1.0,
+        "dropChance": 0.11988826320660662,
+        "lootPity": 8,
+        "plannedSink": 666.8224774925,
+        "guaranteedMandatoryReserve": 321.0545065546586,
+        "upperExpectedNetShare": 0.0383252141768091,
+        "inflowMultiplier": 0.43266355807168333,
+        "enhanceFeeMultiplier": 1.0,
+        "perClearMinimumGoldRatio": 0.9862398210701112,
+        "bandMinimumGoldRatio": 0.9919804147104198
+      },
+      {
+        "band": 1,
+        "level": 35,
+        "target": 6,
+        "clears": 16,
+        "stonesIn": 32,
+        "seconds": 9120,
+        "baselineGold": 4330.874725875001,
+        "optimizedInflow": 2272.1784111240318,
+        "shop": 1337.0846489079395,
+        "enhancement": 809.6376886874676,
+        "repair": 38.4,
+        "salvage": 1.0,
+        "dropChance": 0.11988826320660662,
+        "lootPity": 9,
+        "plannedSink": 2186.1223375954073,
+        "guaranteedMandatoryReserve": -2.2737367544323206e-13,
+        "upperExpectedNetShare": 0.050000000000000044,
+        "inflowMultiplier": 0.5246465333085721,
+        "enhanceFeeMultiplier": 0.9418003478502212,
+        "perClearMinimumGoldRatio": 0.9864051280238861,
+        "bandMinimumGoldRatio": 0.9897768934736261
+      },
+      {
+        "band": 2,
+        "level": 55,
+        "target": 9,
+        "clears": 18,
+        "stonesIn": 36,
+        "seconds": 12780,
+        "baselineGold": 9053.299442099998,
+        "optimizedInflow": 7301.475413983864,
+        "shop": 4722.8852734110615,
+        "enhancement": 2241.289654142784,
+        "repair": 43.2,
+        "salvage": 1.0,
+        "dropChance": 0.11988826320660662,
+        "lootPity": 10,
+        "plannedSink": 7008.374927553845,
+        "guaranteedMandatoryReserve": 0.0,
+        "upperExpectedNetShare": 0.050000000000000065,
+        "inflowMultiplier": 0.8064988306948365,
+        "enhanceFeeMultiplier": 0.8500000000000001,
+        "perClearMinimumGoldRatio": 0.9860860145091178,
+        "bandMinimumGoldRatio": 0.9901030571480562
+      },
+      {
+        "band": 3,
+        "level": 70,
+        "target": 15,
+        "clears": 30,
+        "stonesIn": 60,
+        "seconds": 25500,
+        "baselineGold": 285344.07853564195,
+        "optimizedInflow": 138788.98658793076,
+        "shop": 85603.22356069258,
+        "enhancement": 11822.12096313043,
+        "repair": 35856.0,
+        "salvage": 997.0,
+        "dropChance": 0.11988826320660662,
+        "lootPity": 10,
+        "plannedSink": 134278.344523823,
+        "guaranteedMandatoryReserve": 45362.17361310321,
+        "upperExpectedNetShare": 0.035000782887941256,
+        "inflowMultiplier": 0.4863916829821118,
+        "enhanceFeeMultiplier": 1.0,
+        "perClearMinimumGoldRatio": 0.9773877631224336,
+        "bandMinimumGoldRatio": 0.977879294108968
+      }
+    ],
+    "CHAIN": [
+      {
+        "band": 0,
+        "expectedAttempts": 3.1260000000000003,
+        "attemptVariance": 0.1171799999999994,
+        "expectedGold": 151.93,
+        "goldVariance": 358.47629999999845,
+        "inverseResidual": 0.0,
+        "conditionInfinity": 6.252,
+        "absorptionResidual": 0.0,
+        "worstAttempts": 5,
+        "worstGold": 250
+      },
+      {
+        "band": 1,
+        "expectedAttempts": 6.668030999999999,
+        "attemptVariance": 0.6323863884870065,
+        "expectedGold": 859.6701950000001,
+        "goldVariance": 16773.490639833268,
+        "inverseResidual": 2.7755575615628914e-17,
+        "conditionInfinity": 13.336062,
+        "absorptionResidual": 0.0,
+        "worstAttempts": 15,
+        "worstGold": 2125
+      },
+      {
+        "band": 2,
+        "expectedAttempts": 10.743192681216001,
+        "attemptVariance": 1.737367954008377,
+        "expectedGold": 2636.8113578150396,
+        "goldVariance": 187450.48783491924,
+        "inverseResidual": 5.551115123125783e-17,
+        "conditionInfinity": 21.486385362432003,
+        "absorptionResidual": 0.0,
+        "worstAttempts": 28,
+        "worstGold": 7585
+      },
+      {
+        "band": 3,
+        "expectedAttempts": 21.22065560524394,
+        "attemptVariance": 6.921916946594081,
+        "expectedGold": 11822.12096313043,
+        "goldVariance": 4432507.783545613,
+        "inverseResidual": 1.5352345114042106e-16,
+        "conditionInfinity": 42.441311210487896,
+        "absorptionResidual": 0.0,
+        "worstAttempts": 66,
+        "worstGold": 40595
+      }
+    ],
+    "ACTUAL": [
+      {
+        "band": 0,
+        "averageLootWait": 5.318940000000017,
+        "exactLootWait": 5.3381017902808425,
+        "maximumLootWait": 8,
+        "meanInflow": 689.2221989586563,
+        "meanSink": 663.4267375663012,
+        "netShare": 0.03742691606760408,
+        "meanWallet": 25.795461392345683,
+        "electiveShopClipping": 3.2904399261891606,
+        "meanStones": 27.876010000000257,
+        "exactMeanStones": 27.874
+      },
+      {
+        "band": 1,
+        "averageLootWait": 5.706689999999987,
+        "exactLootWait": 5.6980633856261695,
+        "maximumLootWait": 9,
+        "meanInflow": 2272.1784111240313,
+        "meanSink": 2168.8776864809633,
+        "netShare": 0.04546329818879222,
+        "meanWallet": 129.0961860354217,
+        "electiveShopClipping": 17.077674621777163,
+        "meanStones": 54.20818999999978,
+        "exactMeanStones": 54.205968999999996
+      },
+      {
+        "band": 2,
+        "averageLootWait": 6.011999999999946,
+        "exactLootWait": 6.014865585689592,
+        "maximumLootWait": 10,
+        "meanInflow": 7301.475413983865,
+        "meanSink": 6970.9724224110205,
+        "netShare": 0.045265233782731326,
+        "meanWallet": 459.5991776082377,
+        "electiveShopClipping": 36.46656350001661,
+        "meanStones": 80.46864999999967,
+        "exactMeanStones": 80.462776318784
+      },
+      {
+        "band": 3,
+        "averageLootWait": 6.0280099999999495,
+        "exactLootWait": 6.014865585689592,
+        "maximumLootWait": 10,
+        "meanInflow": 138788.98658793088,
+        "meanSink": 134262.8266730525,
+        "netShare": 0.03261180894934186,
+        "meanWallet": 4985.759092485314,
+        "electiveShopClipping": 19.99723763891308,
+        "meanStones": 120.23913000000093,
+        "exactMeanStones": 120.24212071354006
+      }
+    ],
+    "MC": [
+      {
+        "band": 0,
+        "quantity": "attempts_stones",
+        "exact": 3.1260000000000003,
+        "independentEstimate": 3.1259300000000163,
+        "varianceReducedEstimate": 3.126029999999999,
+        "relativeError": 9.59692898236221e-06,
+        "independentStandardError": 0.0010854161101998172,
+        "varianceReducedStandardError": 0.00010138534203597514,
+        "combinedVarianceReduction": 114.61519173367506,
+        "antitheticOnlyVarianceReduction": 1.1028570748501645
+      },
+      {
+        "band": 0,
+        "quantity": "gold",
+        "exact": 151.93,
+        "independentEstimate": 151.92055000000087,
+        "varianceReducedEstimate": 151.9318000000002,
+        "relativeError": 1.1847561378278565e-05,
+        "independentStandardError": 0.059971187602117844,
+        "varianceReducedStandardError": 0.005398760332915582,
+        "combinedVarianceReduction": 123.3948975851109,
+        "antitheticOnlyVarianceReduction": 1.1054724081027234
+      },
+      {
+        "band": 0,
+        "quantity": "attempt_variance",
+        "exact": 0.1171799999999994,
+        "independentEstimate": 0.11781281322813197,
+        "varianceReducedEstimate": 0.11719694937898611,
+        "relativeError": 0.00014464395789997702,
+        "independentStandardError": 0.0010152136420428452,
+        "varianceReducedStandardError": 9.970639934136934e-05,
+        "combinedVarianceReduction": 103.67375386562244,
+        "antitheticOnlyVarianceReduction": 1.1177451246762675
+      },
+      {
+        "band": 0,
+        "quantity": "gold_variance",
+        "exact": 358.47629999999845,
+        "independentEstimate": 359.6543342408433,
+        "varianceReducedEstimate": 358.54452790661634,
+        "relativeError": 0.00019032752407311843,
+        "independentStandardError": 3.0731568648639827,
+        "varianceReducedStandardError": 0.28255021292980176,
+        "combinedVarianceReduction": 118.29821174911173,
+        "antitheticOnlyVarianceReduction": 1.1188337926731837
+      },
+      {
+        "band": 1,
+        "quantity": "attempts_stones",
+        "exact": 6.668030999999999,
+        "independentEstimate": 6.669479999999953,
+        "varianceReducedEstimate": 6.668234682374989,
+        "relativeError": 3.0546104988150764e-05,
+        "independentStandardError": 0.0025122158363253904,
+        "varianceReducedStandardError": 0.0001808650221660487,
+        "combinedVarianceReduction": 192.93220420498682,
+        "antitheticOnlyVarianceReduction": 1.2013529404651517
+      },
+      {
+        "band": 1,
+        "quantity": "gold",
+        "exact": 859.6701950000001,
+        "independentEstimate": 859.8120500000078,
+        "varianceReducedEstimate": 859.7029086368747,
+        "relativeError": 3.8053706019805264e-05,
+        "independentStandardError": 0.40960019161512107,
+        "varianceReducedStandardError": 0.02725327691805245,
+        "combinedVarianceReduction": 225.88263439977382,
+        "antitheticOnlyVarianceReduction": 1.2507085201767756
+      },
+      {
+        "band": 1,
+        "quantity": "attempt_variance",
+        "exact": 0.6323863884870065,
+        "independentEstimate": 0.6311228408284089,
+        "varianceReducedEstimate": 0.6320866493222204,
+        "relativeError": 0.0004739810505776777,
+        "independentStandardError": 0.0034449330429289536,
+        "varianceReducedStandardError": 0.00031009074561858034,
+        "combinedVarianceReduction": 123.41955034546349,
+        "antitheticOnlyVarianceReduction": 1.0262373056376295
+      },
+      {
+        "band": 1,
+        "quantity": "gold_variance",
+        "exact": 16773.490639833268,
+        "independentEstimate": 16777.231697114417,
+        "varianceReducedEstimate": 16771.549531325374,
+        "relativeError": 0.0001157247796283955,
+        "independentStandardError": 96.63562787577358,
+        "varianceReducedStandardError": 8.736711365248295,
+        "combinedVarianceReduction": 122.34284322555708,
+        "antitheticOnlyVarianceReduction": 1.0748371494498268
+      },
+      {
+        "band": 2,
+        "quantity": "attempts_stones",
+        "exact": 10.743192681216001,
+        "independentEstimate": 10.745389999999952,
+        "varianceReducedEstimate": 10.743137721555055,
+        "relativeError": 5.11576610208266e-06,
+        "independentStandardError": 0.004157308060644946,
+        "varianceReducedStandardError": 0.00024971656966910316,
+        "combinedVarianceReduction": 277.1594518992527,
+        "antitheticOnlyVarianceReduction": 1.390884150635955
+      },
+      {
+        "band": 2,
+        "quantity": "gold",
+        "exact": 2636.8113578150396,
+        "independentEstimate": 2637.2764000000266,
+        "varianceReducedEstimate": 2636.8150265454974,
+        "relativeError": 1.3913511282867915e-06,
+        "independentStandardError": 1.3656103228761658,
+        "varianceReducedStandardError": 0.07550991975170901,
+        "combinedVarianceReduction": 327.0736553404209,
+        "antitheticOnlyVarianceReduction": 1.5110431805010351
+      },
+      {
+        "band": 2,
+        "quantity": "attempt_variance",
+        "exact": 1.737367954008377,
+        "independentEstimate": 1.7283210311103077,
+        "varianceReducedEstimate": 1.7380946736480707,
+        "relativeError": 0.0004182876966372975,
+        "independentStandardError": 0.008572865011589806,
+        "varianceReducedStandardError": 0.000717701141387354,
+        "combinedVarianceReduction": 142.68052442789042,
+        "antitheticOnlyVarianceReduction": 0.9794656214670235
+      },
+      {
+        "band": 2,
+        "quantity": "gold_variance",
+        "exact": 187450.48783491924,
+        "independentEstimate": 186489.15539459386,
+        "varianceReducedEstimate": 187510.33603173651,
+        "relativeError": 0.00031927469225888095,
+        "independentStandardError": 955.4764248801536,
+        "varianceReducedStandardError": 71.42485209707044,
+        "combinedVarianceReduction": 178.95393491334363,
+        "antitheticOnlyVarianceReduction": 0.9820994527648439
+      },
+      {
+        "band": 3,
+        "quantity": "attempts_stones",
+        "exact": 21.22065560524394,
+        "independentEstimate": 21.209309999999963,
+        "varianceReducedEstimate": 21.22033443597342,
+        "relativeError": 1.5134747789854393e-05,
+        "independentStandardError": 0.008312670103152378,
+        "varianceReducedStandardError": 0.00043768896654202577,
+        "combinedVarianceReduction": 360.7031152112163,
+        "antitheticOnlyVarianceReduction": 1.9345513851613965
+      },
+      {
+        "band": 3,
+        "quantity": "gold",
+        "exact": 11822.12096313043,
+        "independentEstimate": 11812.751549999959,
+        "varianceReducedEstimate": 11822.158333678595,
+        "relativeError": 3.161069682990629e-06,
+        "independentStandardError": 6.637633864492593,
+        "varianceReducedStandardError": 0.3493956372386835,
+        "combinedVarianceReduction": 360.9039455583607,
+        "antitheticOnlyVarianceReduction": 2.1436259802160214
+      },
+      {
+        "band": 3,
+        "quantity": "attempt_variance",
+        "exact": 6.921916946594081,
+        "independentEstimate": 6.9100484243842315,
+        "varianceReducedEstimate": 6.926162702226409,
+        "relativeError": 0.0006133785864647561,
+        "independentStandardError": 0.031652772287398746,
+        "varianceReducedStandardError": 0.002639102563059013,
+        "combinedVarianceReduction": 143.85036556458925,
+        "antitheticOnlyVarianceReduction": 0.8361297621440728
+      },
+      {
+        "band": 3,
+        "quantity": "gold_variance",
+        "exact": 4432507.783545613,
+        "independentEstimate": 4405818.331906007,
+        "varianceReducedEstimate": 4436957.821077578,
+        "relativeError": 0.0010039548150335893,
+        "independentStandardError": 20484.68408755683,
+        "varianceReducedStandardError": 1967.724668172457,
+        "combinedVarianceReduction": 108.37519230591556,
+        "antitheticOnlyVarianceReduction": 0.827904952471794
+      }
+    ],
+    "TAIL": [
+      {
+        "band": 0,
+        "quantity": "attempts_or_stones",
+        "rank": 0.95,
+        "exact": 4,
+        "independent": 4,
+        "varianceReduced": 4,
+        "varianceReducedCdfAtExact": 0.99647475,
+        "relativeError": 0.0
+      },
+      {
+        "band": 0,
+        "quantity": "attempts_or_stones",
+        "rank": 0.99,
+        "exact": 4,
+        "independent": 4,
+        "varianceReduced": 4,
+        "varianceReducedCdfAtExact": 0.99647475,
+        "relativeError": 0.0
+      },
+      {
+        "band": 0,
+        "quantity": "attempts_or_stones",
+        "rank": 0.999,
+        "exact": 5,
+        "independent": 5,
+        "varianceReduced": 5,
+        "varianceReducedCdfAtExact": 1.0,
+        "relativeError": 0.0
+      },
+      {
+        "band": 0,
+        "quantity": "gold",
+        "rank": 0.95,
+        "exact": 205,
+        "independent": 205,
+        "varianceReduced": 205,
+        "varianceReducedCdfAtExact": 0.99647475,
+        "relativeError": 0.0
+      },
+      {
+        "band": 0,
+        "quantity": "gold",
+        "rank": 0.99,
+        "exact": 205,
+        "independent": 205,
+        "varianceReduced": 205,
+        "varianceReducedCdfAtExact": 0.99647475,
+        "relativeError": 0.0
+      },
+      {
+        "band": 0,
+        "quantity": "gold",
+        "rank": 0.999,
+        "exact": 250,
+        "independent": 250,
+        "varianceReduced": 250,
+        "varianceReducedCdfAtExact": 1.0,
+        "relativeError": 0.0
+      },
+      {
+        "band": 1,
+        "quantity": "attempts_or_stones",
+        "rank": 0.95,
+        "exact": 8,
+        "independent": 8,
+        "varianceReduced": 8,
+        "varianceReducedCdfAtExact": 0.9739211725617233,
+        "relativeError": 0.0
+      },
+      {
+        "band": 1,
+        "quantity": "attempts_or_stones",
+        "rank": 0.99,
+        "exact": 9,
+        "independent": 9,
+        "varianceReduced": 9,
+        "varianceReducedCdfAtExact": 0.9968769197506142,
+        "relativeError": 0.0
+      },
+      {
+        "band": 1,
+        "quantity": "attempts_or_stones",
+        "rank": 0.999,
+        "exact": 10,
+        "independent": 10,
+        "varianceReduced": 10,
+        "varianceReducedCdfAtExact": 0.9997475014941243,
+        "relativeError": 0.0
+      },
+      {
+        "band": 1,
+        "quantity": "gold",
+        "rank": 0.95,
+        "exact": 1120,
+        "independent": 1120,
+        "varianceReduced": 1120,
+        "varianceReducedCdfAtExact": 0.9602510322252373,
+        "relativeError": 0.0
+      },
+      {
+        "band": 1,
+        "quantity": "gold",
+        "rank": 0.99,
+        "exact": 1265,
+        "independent": 1280,
+        "varianceReduced": 1265,
+        "varianceReducedCdfAtExact": 0.9904017447526575,
+        "relativeError": 0.0
+      },
+      {
+        "band": 1,
+        "quantity": "gold",
+        "rank": 0.999,
+        "exact": 1425,
+        "independent": 1425,
+        "varianceReduced": 1425,
+        "varianceReducedCdfAtExact": 0.9991147251419575,
+        "relativeError": 0.0
+      },
+      {
+        "band": 2,
+        "quantity": "attempts_or_stones",
+        "rank": 0.95,
+        "exact": 13,
+        "independent": 13,
+        "varianceReduced": 13,
+        "varianceReducedCdfAtExact": 0.9681250473868313,
+        "relativeError": 0.0
+      },
+      {
+        "band": 2,
+        "quantity": "attempts_or_stones",
+        "rank": 0.99,
+        "exact": 14,
+        "independent": 14,
+        "varianceReduced": 14,
+        "varianceReducedCdfAtExact": 0.9917527158198071,
+        "relativeError": 0.0
+      },
+      {
+        "band": 2,
+        "quantity": "attempts_or_stones",
+        "rank": 0.999,
+        "exact": 16,
+        "independent": 16,
+        "varianceReduced": 16,
+        "varianceReducedCdfAtExact": 0.9996857952725364,
+        "relativeError": 0.0
+      },
+      {
+        "band": 2,
+        "quantity": "gold",
+        "rank": 0.95,
+        "exact": 3445,
+        "independent": 3445,
+        "varianceReduced": 3445,
+        "varianceReducedCdfAtExact": 0.9500805366910323,
+        "relativeError": 0.0
+      },
+      {
+        "band": 2,
+        "quantity": "gold",
+        "rank": 0.99,
+        "exact": 3880,
+        "independent": 3880,
+        "varianceReduced": 3880,
+        "varianceReducedCdfAtExact": 0.9900216569943824,
+        "relativeError": 0.0
+      },
+      {
+        "band": 2,
+        "quantity": "gold",
+        "rank": 0.999,
+        "exact": 4385,
+        "independent": 4375,
+        "varianceReduced": 4385,
+        "varianceReducedCdfAtExact": 0.9990401080690998,
+        "relativeError": 0.0
+      },
+      {
+        "band": 3,
+        "quantity": "attempts_or_stones",
+        "rank": 0.95,
+        "exact": 26,
+        "independent": 26,
+        "varianceReduced": 26,
+        "varianceReducedCdfAtExact": 0.9683421992016181,
+        "relativeError": 0.0
+      },
+      {
+        "band": 3,
+        "quantity": "attempts_or_stones",
+        "rank": 0.99,
+        "exact": 28,
+        "independent": 28,
+        "varianceReduced": 28,
+        "varianceReducedCdfAtExact": 0.9930800488517045,
+        "relativeError": 0.0
+      },
+      {
+        "band": 3,
+        "quantity": "attempts_or_stones",
+        "rank": 0.999,
+        "exact": 31,
+        "independent": 31,
+        "varianceReduced": 31,
+        "varianceReducedCdfAtExact": 0.9995609095856256,
+        "relativeError": 0.0
+      },
+      {
+        "band": 3,
+        "quantity": "gold",
+        "rank": 0.95,
+        "exact": 15585,
+        "independent": 15565,
+        "varianceReduced": 15585,
+        "varianceReducedCdfAtExact": 0.95011607336739,
+        "relativeError": 0.0
+      },
+      {
+        "band": 3,
+        "quantity": "gold",
+        "rank": 0.99,
+        "exact": 17410,
+        "independent": 17370,
+        "varianceReduced": 17415,
+        "varianceReducedCdfAtExact": 0.9899680163326655,
+        "relativeError": 0.0002871912693854107
+      },
+      {
+        "band": 3,
+        "quantity": "gold",
+        "rank": 0.999,
+        "exact": 19525,
+        "independent": 19555,
+        "varianceReduced": 19550,
+        "varianceReducedCdfAtExact": 0.9989637911107484,
+        "relativeError": 0.0012804097311139564
+      }
+    ]
+  }
+}

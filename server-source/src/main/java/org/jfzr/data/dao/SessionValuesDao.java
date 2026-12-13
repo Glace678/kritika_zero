@@ -12,221 +12,256 @@ import org.jfzr.feature.DailyGrants;
 public final class SessionValuesDao {
   private final Database db;
 
-  public SessionValuesDao(Database var1) {
-    this.db = var1;
+  public SessionValuesDao(Database inputDb) {
+    this.db = inputDb;
   }
 
-  public SessionValuesDao.Fatigue fatigue(long var1, VipEffectsDao.Active var3) {
-    return this.fatigue(var1, var3, DailyGrants.businessDay());
+  public SessionValuesDao.Fatigue fatigue(long fatigueId, VipEffectsDao.Active active) {
+    return this.fatigue(fatigueId, active, DailyGrants.businessDay());
   }
 
-  public SessionValuesDao.Fatigue fatigue(long var1, VipEffectsDao.Active var3, LocalDate var4) {
-    try {
-      SessionValuesDao.Fatigue var30;
-      try (Connection var5 = this.db.open()) {
-        try (PreparedStatement var6 = var5.prepareStatement(
-            "INSERT INTO character_fatigue(character_id,business_day) VALUES(?,?) ON CONFLICT(character_id) DO UPDATE SET business_day=excluded.business_day,base_spent=0,membership_spent=0 WHERE character_fatigue.business_day<>excluded.business_day"
-          )) {
-          var6.setLong(1, var1);
-          var6.setString(2, var4.toString());
-          var6.executeUpdate();
-        }
+  public SessionValuesDao.Fatigue fatigue(
+      long fatigueId, VipEffectsDao.Active active, LocalDate localDate) {
+    try (Connection connection = this.db.open()) {
+      SessionValuesDao.Fatigue currentFatigue;
 
-        try (PreparedStatement var29 = var5.prepareStatement(
-            "SELECT r.base_max,f.base_spent,f.membership_spent FROM character_fatigue f CROSS JOIN fatigue_rule r WHERE f.character_id=? AND r.id=1"
-          )) {
-          var29.setLong(1, var1);
+      try (PreparedStatement insertCharacterFatigue =
+          connection.prepareStatement(
+              "INSERT INTO character_fatigue(character_id,business_day) VALUES(?,?) ON CONFLICT(character_id) DO UPDATE SET business_day=excluded.business_day,base_spent=0,membership_spent=0 WHERE character_fatigue.business_day<>excluded.business_day")) {
+        insertCharacterFatigue.setLong(1, fatigueId);
+        insertCharacterFatigue.setString(2, localDate.toString());
+        insertCharacterFatigue.executeUpdate();
+      }
 
-          try (ResultSet var7 = var29.executeQuery()) {
-            if (!var7.next()) {
-              throw new IllegalStateException("Missing fatigue rule");
-            }
+      try (PreparedStatement findCharacterFatigue =
+          connection.prepareStatement(
+              "SELECT r.base_max,f.base_spent,f.membership_spent FROM character_fatigue f CROSS JOIN fatigue_rule r WHERE f.character_id=? AND r.id=1")) {
+        findCharacterFatigue.setLong(1, fatigueId);
 
-            int var8 = var7.getInt(1);
-            int var9 = var7.getInt(2);
-            int var10 = var7.getInt(3);
-            int var11 = -1;
-            if (var3.membership()) {
-              try (PreparedStatement var12 = var5.prepareStatement(
-                  "SELECT f.bonus FROM vip_fatigue_rule f JOIN vip_level_rule r ON r.tier=f.vip_step AND r.sub=f.step_level WHERE r.level=?"
-                )) {
-                var12.setInt(1, var3.level());
-
-                try (ResultSet var13 = var12.executeQuery()) {
-                  if (!var13.next()) {
-                    throw new IllegalStateException("Missing VIP fatigue rule");
-                  }
-
-                  var11 = var13.getInt(1);
-                }
-              }
-            }
-
-            if (this.db.solo().enabled()) { var9=0;var10=0; }
-            var30 = new SessionValuesDao.Fatigue(Math.max(0, var8 - var9), var11 < 0 ? -1 : Math.max(0, var11 - var10), var8, var11, Math.addExact(var9, var10));
+        try (ResultSet rows = findCharacterFatigue.executeQuery()) {
+          if (!rows.next()) {
+            throw new IllegalStateException("Missing fatigue rule");
           }
+
+          int number = rows.getInt(1);
+          int currentNumber = rows.getInt(2);
+          int localNumber = rows.getInt(3);
+          int number2 = readVipBonusFatigue(active, connection);
+
+          if (this.db.solo().enabled()) {
+            currentNumber = 0;
+            localNumber = 0;
+          }
+          currentFatigue =
+              new SessionValuesDao.Fatigue(
+                  Math.max(0, number - currentNumber),
+                  number2 < 0 ? -1 : Math.max(0, number2 - localNumber),
+                  number,
+                  number2,
+                  Math.addExact(currentNumber, localNumber));
         }
       }
 
-      return var30;
-    } catch (SQLException var28) {
-      throw new IllegalStateException("Read character fatigue failed", var28);
+      return currentFatigue;
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read character fatigue failed", sqlFailure);
     }
   }
 
-  public int secondPasswordState(long var1) {
-    try {
-      int var6;
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement("SELECT is_configured FROM account_secondary_password_state WHERE account_id=?");
-      ) {
-        var4.setLong(1, var1);
+  private int readVipBonusFatigue(VipEffectsDao.Active active, Connection connection)
+      throws SQLException {
+    int number2 = -1;
+    if (active.membership()) {
+      try (PreparedStatement findVipFatigueRule =
+          connection.prepareStatement(
+              "SELECT f.bonus FROM vip_fatigue_rule f JOIN vip_level_rule r ON r.tier=f.vip_step AND r.sub=f.step_level WHERE r.level=?")) {
+        findVipFatigueRule.setInt(1, active.level());
 
-        try (ResultSet var5 = var4.executeQuery()) {
-          var6 = var5.next() && var5.getInt(1) != 0 ? 0 : 3;
+        try (ResultSet currentRows = findVipFatigueRule.executeQuery()) {
+          if (!currentRows.next()) {
+            throw new IllegalStateException("Missing VIP fatigue rule");
+          }
+
+          number2 = currentRows.getInt(1);
+        }
+      }
+    }
+    return number2;
+  }
+
+  public int secondPasswordState(long secondPasswordStateId) {
+    try {
+      int number;
+      try (Connection connection = this.db.open();
+          PreparedStatement findAccountSecondaryPasswordState =
+              connection.prepareStatement(
+                  "SELECT is_configured FROM account_secondary_password_state WHERE account_id=?"); ) {
+        findAccountSecondaryPasswordState.setLong(1, secondPasswordStateId);
+
+        try (ResultSet rows = findAccountSecondaryPasswordState.executeQuery()) {
+          number = rows.next() && rows.getInt(1) != 0 ? 0 : 3;
         }
       }
 
-      return var6;
-    } catch (SQLException var14) {
-      throw new IllegalStateException("Read account secondary-password state failed", var14);
+      return number;
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read account secondary-password state failed", sqlFailure);
     }
   }
 
-  public static void ensureSecurityOption(Connection var0, long var1) throws SQLException {
-    try (PreparedStatement var3 = var0.prepareStatement(
-        "UPDATE account_protocol_option SET json_value=json_insert(json_value,'$.OP[#]',json_object('Name','SecondPassword_NotUse','Value','true')),updated_at=CURRENT_TIMESTAMP WHERE account_id=? AND NOT EXISTS(SELECT 1 FROM account_secondary_password_state s WHERE s.account_id=? AND s.is_configured=1) AND NOT EXISTS(SELECT 1 FROM json_each(account_protocol_option.json_value,'$.OP') WHERE json_extract(value,'$.Name')='SecondPassword_NotUse')"
-      )) {
-      var3.setLong(1, var1);
-      var3.setLong(2, var1);
-      var3.executeUpdate();
+  public static void ensureSecurityOption(Connection connection, long ensureSecurityOptionId)
+      throws SQLException {
+    try (PreparedStatement updateAccountProtocolOption =
+        connection.prepareStatement(
+            "UPDATE account_protocol_option SET json_value=json_insert(json_value,'$.OP[#]',json_object('Name','SecondPassword_NotUse','Value','true')),updated_at=CURRENT_TIMESTAMP WHERE account_id=? AND NOT EXISTS(SELECT 1 FROM account_secondary_password_state s WHERE s.account_id=? AND s.is_configured=1) AND NOT EXISTS(SELECT 1 FROM json_each(account_protocol_option.json_value,'$.OP') WHERE json_extract(value,'$.Name')='SecondPassword_NotUse')")) {
+      updateAccountProtocolOption.setLong(1, ensureSecurityOptionId);
+      updateAccountProtocolOption.setLong(2, ensureSecurityOptionId);
+      updateAccountProtocolOption.executeUpdate();
     }
   }
 
-  public int dyePoints(long var1) {
+  public int dyePoints(long dyePointsId) {
     try {
-      int var4;
-      try (Connection var3 = this.db.open()) {
-        var4 = dyePoints(var3, var1);
+      int number;
+      try (Connection connection = this.db.open()) {
+        number = dyePoints(connection, dyePointsId);
       }
 
-      return var4;
-    } catch (SQLException var8) {
-      throw new IllegalStateException("Read dye points failed", var8);
+      return number;
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read dye points failed", sqlFailure);
     }
   }
 
-  private static int dyePoints(Connection var0, long var1) throws SQLException {
-    int var5;
-    try (PreparedStatement var3 = var0.prepareStatement("SELECT points FROM account_dye_point WHERE account_id=?")) {
-      var3.setLong(1, var1);
+  private static int dyePoints(Connection connection, long dyePointsId) throws SQLException {
+    int number;
+    try (PreparedStatement findAccountDyePoint =
+        connection.prepareStatement("SELECT points FROM account_dye_point WHERE account_id=?")) {
+      findAccountDyePoint.setLong(1, dyePointsId);
 
-      try (ResultSet var4 = var3.executeQuery()) {
-        var5 = var4.next() ? var4.getInt(1) : 0;
+      try (ResultSet rows = findAccountDyePoint.executeQuery()) {
+        number = rows.next() ? rows.getInt(1) : 0;
       }
     }
 
-    return var5;
+    return number;
   }
 
-  public SessionValuesDao.DyePurchase buyDye(long var1, long var3) {
+  public SessionValuesDao.DyePurchase buyDye(long buyDyeId, long inputBuyDyeId) {
+    try (Connection connection = this.db.open();
+        Statement statement = connection.createStatement(); ) {
+
+      statement.execute("PRAGMA busy_timeout=5000");
+      statement.execute("BEGIN IMMEDIATE");
+
+      return buyDyeInTransaction(connection, statement, buyDyeId, inputBuyDyeId);
+
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Purchase dye points failed", sqlFailure);
+    }
+  }
+
+  private void debitDyeCurrency(Connection connection, int localNumber, long buyDyeId, int addExact)
+      throws SQLException {
+    try (PreparedStatement updateAccount =
+        connection.prepareStatement(
+            "UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?")) {
+      updateAccount.setInt(1, localNumber);
+      updateAccount.setLong(2, buyDyeId);
+      updateAccount.setInt(3, localNumber);
+      if (updateAccount.executeUpdate() != 1) {
+        throw new IllegalStateException("Dye purchase cash changed");
+      }
+    }
+
+    try (PreparedStatement insertAccountDyePoint =
+        connection.prepareStatement(
+            "INSERT INTO account_dye_point VALUES(?,?) ON CONFLICT(account_id) DO UPDATE SET points=excluded.points")) {
+      insertAccountDyePoint.setLong(1, buyDyeId);
+      insertAccountDyePoint.setInt(2, addExact);
+      insertAccountDyePoint.executeUpdate();
+    }
+  }
+
+  public static record DyePurchase(boolean success, int before, int after, int price, int cash) {}
+
+  public static record Fatigue(
+      int base, int membership, int baseMax, int membershipMax, int spent) {}
+
+  private static int readDyeAccountCash(Connection connection, long buyDyeId) throws SQLException {
+    int number;
+    try (PreparedStatement findAccount =
+        connection.prepareStatement("SELECT cash_point FROM account WHERE id=?")) {
+      findAccount.setLong(1, buyDyeId);
+
+      try (ResultSet rows = findAccount.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Unknown purchase account");
+        }
+
+        number = rows.getInt(1);
+      }
+    }
+
+    return number;
+  }
+
+  private SessionValuesDao.DyePurchase buyDyeInTransaction(
+      Connection connection, Statement statement, long buyDyeId, long inputBuyDyeId)
+      throws SQLException {
     try {
-      SessionValuesDao.DyePurchase var37;
-      try (
-        Connection var5 = this.db.open();
-        Statement var6 = var5.createStatement();
-      ) {
-        var6.execute("PRAGMA busy_timeout=5000");
-        var6.execute("BEGIN IMMEDIATE");
+      int currentDyePoints = dyePoints(connection, buyDyeId);
 
-        try {
-          int var7 = dyePoints(var5, var1);
+      int number = readDyeAccountCash(connection, buyDyeId);
+      int currentNumber;
+      int localNumber;
+      try (PreparedStatement findDyePointProduct =
+          connection.prepareStatement(
+              "SELECT d.points,CASE WHEN p.discount_price>0 THEN p.discount_price ELSE p.price END FROM dye_point_product d JOIN direct_purchase_product p ON p.oid_product=d.oid_product WHERE d.oid_product=? AND p.enabled=1 AND p.is_cash_usable=1")) {
+        findDyePointProduct.setLong(1, inputBuyDyeId);
 
-          int var8;
-          try (PreparedStatement var9 = var5.prepareStatement("SELECT cash_point FROM account WHERE id=?")) {
-            var9.setLong(1, var1);
-
-            try (ResultSet var10 = var9.executeQuery()) {
-              if (!var10.next()) {
-                throw new IllegalArgumentException("Unknown purchase account");
-              }
-
-              var8 = var10.getInt(1);
-            }
+        try (ResultSet currentRows = findDyePointProduct.executeQuery()) {
+          if (!currentRows.next()) {
+            statement.execute("ROLLBACK");
+            return new SessionValuesDao.DyePurchase(
+                false, currentDyePoints, currentDyePoints, 0, number);
           }
 
-          int var35;
-          int var36;
-          try (PreparedStatement var11 = var5.prepareStatement(
-              "SELECT d.points,CASE WHEN p.discount_price>0 THEN p.discount_price ELSE p.price END FROM dye_point_product d JOIN direct_purchase_product p ON p.oid_product=d.oid_product WHERE d.oid_product=? AND p.enabled=1 AND p.is_cash_usable=1"
-            )) {
-            var11.setLong(1, var3);
-
-            try (ResultSet var12 = var11.executeQuery()) {
-              if (!var12.next()) {
-                var6.execute("ROLLBACK");
-                return new SessionValuesDao.DyePurchase(false, var7, var7, 0, var8);
-              }
-
-              var35 = var12.getInt(1);
-              var36 = var12.getInt(2);
-            }
-          }
-
-          if (var36 >= 0 && var35 > 0 && var8 >= var36 && (long)var7 + (long)var35 <= 2147483647L) {
-            int var38 = Math.addExact(var7, var35);
-
-            try (PreparedStatement var39 = var5.prepareStatement("UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?")) {
-              var39.setInt(1, var36);
-              var39.setLong(2, var1);
-              var39.setInt(3, var36);
-              if (var39.executeUpdate() != 1) {
-                throw new IllegalStateException("Dye purchase cash changed");
-              }
-            }
-
-            try (PreparedStatement var40 = var5.prepareStatement(
-                "INSERT INTO account_dye_point VALUES(?,?) ON CONFLICT(account_id) DO UPDATE SET points=excluded.points"
-              )) {
-              var40.setLong(1, var1);
-              var40.setInt(2, var38);
-              var40.executeUpdate();
-            }
-
-            try (PreparedStatement var41 = var5.prepareStatement(
-                "INSERT INTO dye_point_purchase(account_id,oid_product,cash_cost,points_added,old_points,new_points) VALUES(?,?,?,?,?,?)"
-              )) {
-              var41.setLong(1, var1);
-              var41.setLong(2, var3);
-              var41.setInt(3, var36);
-              var41.setInt(4, var35);
-              var41.setInt(5, var7);
-              var41.setInt(6, var38);
-              var41.executeUpdate();
-            }
-
-            var6.execute("COMMIT");
-            return new SessionValuesDao.DyePurchase(true, var7, var38, var36, var8 - var36);
-          }
-
-          var6.execute("ROLLBACK");
-          var37 = new SessionValuesDao.DyePurchase(false, var7, var7, 0, var8);
-        } catch (Exception var31) {
-          var6.execute("ROLLBACK");
-          throw var31;
+          currentNumber = currentRows.getInt(1);
+          localNumber = currentRows.getInt(2);
         }
       }
 
-      return var37;
-    } catch (SQLException var34) {
-      throw new IllegalStateException("Purchase dye points failed", var34);
+      if (localNumber >= 0
+          && currentNumber > 0
+          && number >= localNumber
+          && (long) currentDyePoints + (long) currentNumber <= 2147483647L) {
+        int addExact = Math.addExact(currentDyePoints, currentNumber);
+
+        debitDyeCurrency(connection, localNumber, buyDyeId, addExact);
+
+        try (PreparedStatement insertDyePointPurchase =
+            connection.prepareStatement(
+                "INSERT INTO dye_point_purchase(account_id,oid_product,cash_cost,points_added,old_points,new_points) VALUES(?,?,?,?,?,?)")) {
+          insertDyePointPurchase.setLong(1, buyDyeId);
+          insertDyePointPurchase.setLong(2, inputBuyDyeId);
+          insertDyePointPurchase.setInt(3, localNumber);
+          insertDyePointPurchase.setInt(4, currentNumber);
+          insertDyePointPurchase.setInt(5, currentDyePoints);
+          insertDyePointPurchase.setInt(6, addExact);
+          insertDyePointPurchase.executeUpdate();
+        }
+
+        statement.execute("COMMIT");
+        return new SessionValuesDao.DyePurchase(
+            true, currentDyePoints, addExact, localNumber, number - localNumber);
+      }
+
+      statement.execute("ROLLBACK");
+      return new SessionValuesDao.DyePurchase(false, currentDyePoints, currentDyePoints, 0, number);
+    } catch (Exception failure) {
+      statement.execute("ROLLBACK");
+      throw failure;
     }
-  }
-
-  public static record DyePurchase(boolean success, int before, int after, int price, int cash) {
-  }
-
-  public static record Fatigue(int base, int membership, int baseMax, int membershipMax, int spent) {
   }
 }

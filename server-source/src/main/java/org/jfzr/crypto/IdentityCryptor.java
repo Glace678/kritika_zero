@@ -5,8 +5,7 @@ import java.util.Arrays;
 public final class IdentityCryptor implements ICryptor {
   public static final IdentityCryptor INSTANCE = new IdentityCryptor();
 
-  public IdentityCryptor() {
-  }
+  public IdentityCryptor() {}
 
   @Override
   public String name() {
@@ -19,13 +18,15 @@ public final class IdentityCryptor implements ICryptor {
   }
 
   @Override
-  public byte[] encode(byte[] var1, int var2, int var3) {
-    return var3 == var1.length && var2 == 0 ? (byte[])var1.clone() : Arrays.copyOfRange(var1, var2, var2 + var3);
+  public byte[] encode(byte[] payload, int encodeIndex, int inputEncodeIndex) {
+    return inputEncodeIndex == payload.length && encodeIndex == 0
+        ? (byte[]) payload.clone()
+        : Arrays.copyOfRange(payload, encodeIndex, encodeIndex + inputEncodeIndex);
   }
 
   @Override
-  public byte[] decode(byte[] var1, int var2, int var3) {
-    return this.encode(var1, var2, var3);
+  public byte[] decode(byte[] payload, int decodeIndex, int inputDecodeIndex) {
+    return this.encode(payload, decodeIndex, inputDecodeIndex);
   }
 
   @Override

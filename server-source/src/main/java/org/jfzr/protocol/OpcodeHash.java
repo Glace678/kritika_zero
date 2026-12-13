@@ -8,45 +8,44 @@ public final class OpcodeHash {
   private static final int MULT = 31;
   private static final long MOD = 64000000L;
 
-  private OpcodeHash() {
+  private OpcodeHash() {}
+
+  public static int of(String ofKey) {
+    return hash16(md5Hex(ofKey)) & 65535;
   }
 
-  public static int of(String var0) {
-    return hash16(md5Hex(var0)) & 65535;
-  }
+  public static long hash(String index) {
+    long identifier = 0L;
 
-  public static long hash(String var0) {
-    long var1 = 0L;
-
-    for (int var3 = 0; var3 < var0.length(); var3++) {
-      long var4 = (long)var0.charAt(var3);
-      var1 = (var4 % 31L + var1 * 31L) % 64000000L;
+    for (int currentIndex = 0; currentIndex < index.length(); currentIndex++) {
+      long charAt = (long) index.charAt(currentIndex);
+      identifier = (charAt % 31L + identifier * 31L) % 64000000L;
     }
 
-    return var1;
+    return identifier;
   }
 
-  public static int hash16(String var0) {
-    return (int)(hash(var0) & 65535L);
+  public static int hash16(String hash16Key) {
+    return (int) (hash(hash16Key) & 65535L);
   }
 
-  public static String md5Hex(String var0) {
+  public static String md5Hex(String md5HexKey) {
     try {
-      MessageDigest var1 = MessageDigest.getInstance("MD5");
-      byte[] var2 = var1.digest(var0.getBytes(StandardCharsets.UTF_8));
-      StringBuilder var3 = new StringBuilder(32);
+      MessageDigest messageDigest = MessageDigest.getInstance("MD5");
+      byte[] digest = messageDigest.digest(md5HexKey.getBytes(StandardCharsets.UTF_8));
+      StringBuilder textBuilder = new StringBuilder(32);
 
-      for (byte var7 : var2) {
-        var3.append(String.format("%02x", var7));
+      for (byte flag : digest) {
+        textBuilder.append(String.format("%02x", flag));
       }
 
-      return var3.toString().toLowerCase(Locale.ROOT);
-    } catch (Exception var8) {
-      throw new IllegalStateException("MD5 \u4e0d\u53ef\u7528", var8);
+      return textBuilder.toString().toLowerCase(Locale.ROOT);
+    } catch (Exception failure) {
+      throw new IllegalStateException("MD5 \u4e0d\u53ef\u7528", failure);
     }
   }
 
-  public static int of(String var0, String var1, String var2) {
-    return of("Apple::Protocol::" + var0 + "::" + var1 + "::" + var2);
+  public static int of(String ofKey, String inputOfKey, String localOfKey) {
+    return of("Apple::Protocol::" + ofKey + "::" + inputOfKey + "::" + localOfKey);
   }
 }

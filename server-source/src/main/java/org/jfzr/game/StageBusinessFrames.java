@@ -35,557 +35,787 @@ public final class StageBusinessFrames {
   private static final LocalDateTime EPOCH = LocalDateTime.of(1400, 1, 1, 0, 0);
   private final GameContext context;
 
-  public StageBusinessFrames(GameContext var1) {
-    this.context = Objects.requireNonNull(var1);
+  public StageBusinessFrames(GameContext gameContext) {
+    this.context = Objects.requireNonNull(gameContext);
   }
 
-  private void bindCombat(Session s,int stageLevel) {
-    if(s.villageEntry() || s.characterId()<=0)return;
-    var role=context.characters().findById((long)s.characterId());
-    if(role==null)return;
-    s.stageRoom().combat().bindCombat(context.database(),java.nio.file.Path.of(context.config().effectiveResourceRoot()),
-        s,stageLevel,role.level(),context.stageLicenses().difficulty(s.dungeonDifficulty()));
-  }
-  public Packet start(Session var1) {
-    return this.start(var1, false);
+  private void bindCombat(Session clientSession, int stageLevel) {
+    if (clientSession.villageEntry() || clientSession.characterId() <= 0) {
+      return;
+    }
+
+    var role = context.characters().findById((long) clientSession.characterId());
+    if (role == null) {
+      return;
+    }
+
+    clientSession
+        .stageRoom()
+        .combat()
+        .bindCombat(
+            context.database(),
+            java.nio.file.Path.of(context.config().effectiveResourceRoot()),
+            clientSession,
+            stageLevel,
+            role.level(),
+            context.stageLicenses().difficulty(clientSession.dungeonDifficulty()));
   }
 
-  public Packet start(Session var1, boolean var2) {
-    return this.start(var1, var2, false, 0, 0);
+  public Packet start(Session clientSession) {
+    return this.start(clientSession, false);
   }
 
-  public Packet start(Session var1, StartStagePacket.Result var2) {
-    if (var2 != null && var2.handle() == ItemHash.of(this.stage(var1))) {
-      return this.start(var1, var2.restart(), var2.intrusionItem(), var2.parallelMazeStep(), var2.affixLevel());
+  public Packet start(Session clientSession, boolean enabled) {
+    return this.start(clientSession, enabled, false, 0, 0);
+  }
+
+  public Packet start(Session clientSession, StartStagePacket.Result result) {
+    if (result != null && result.handle() == ItemHash.of(this.stage(clientSession))) {
+      return this.start(
+          clientSession,
+          result.restart(),
+          result.intrusionItem(),
+          result.parallelMazeStep(),
+          result.affixLevel());
     } else {
       throw new IllegalArgumentException("Start request does not match the selected stage");
     }
   }
 
-  private Packet start(Session var1, boolean var2, boolean var3, int var4, int var5) {
-    String var6 = this.stage(var1);
-    String var7 = this.sector(var1);
+  private Packet start(
+      Session clientSession,
+      boolean enabled,
+      boolean inputEnabled,
+      int startIndex,
+      int inputStartIndex) {
+    String currentStage = this.stage(clientSession);
+    String currentSector = this.sector(clientSession);
 
     try {
-      Packet var13;
-      try (
-        Connection var8 = this.context.database().open();
-        PreparedStatement var9 = var8.prepareStatement("SELECT RandomSector_Enable FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1");
-      ) {
-        var9.setString(1, var6);
+      Packet packet;
+      try (Connection connection = this.context.database().open();
+          PreparedStatement findStageInfo =
+              connection.prepareStatement(
+                  "SELECT RandomSector_Enable FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT"
+                      + " 1"); ) {
+        findStageInfo.setString(1, currentStage);
 
-        try (ResultSet var10 = var9.executeQuery()) {
-          if (!var10.next()) {
-            throw new IllegalArgumentException("Unknown configured stage: " + var6);
+        try (ResultSet rows = findStageInfo.executeQuery()) {
+          if (!rows.next()) {
+            throw new IllegalArgumentException("Unknown configured stage: " + currentStage);
           }
 
-          if (Boolean.parseBoolean(var10.getString(1))) {
-            throw new IllegalStateException("Random-sector stage requires an explicit persisted route plan: " + var6);
+          if (Boolean.parseBoolean(rows.getString(1))) {
+            throw new IllegalStateException(
+                "Random-sector stage requires an explicit persisted route plan: " + currentStage);
           }
 
-          int var11 = this.context.stageInfos().effectiveStageLevel(var6, var1.characterId());
+          int effectiveStageLevel =
+              this.context
+                  .stageInfos()
+                  .effectiveStageLevel(currentStage, clientSession.characterId());
 
-          bindCombat(var1,var11);
-          if (var2) {
+          bindCombat(clientSession, effectiveStageLevel);
+          if (enabled) {
             // GameHandler already opened a new run, cleared room HP/deaths and selected the
             // starting sector. Clear repeats and delayed gate/loot state that used to survive.
-            var1.clearedSectors().clear(); var1.clearWaveAckCounts(); var1.monsterDeathOpenedDoor(false); var1.pendingSectorName(null);
-            var1.pendingLoadEndBody(null); var1.changeSectorLoadEndSent(false);
+            clientSession.clearedSectors().clear();
+            clientSession.clearWaveAckCounts();
+            clientSession.monsterDeathOpenedDoor(false);
+            clientSession.pendingSectorName(null);
+            clientSession.pendingLoadEndBody(null);
+            clientSession.changeSectorLoadEndSent(false);
           }
-          Map var21 = map(
-            "StageHash",
-            Integer.toUnsignedLong(ItemHash.of(var6)),
-            "SectorId",
-            var7,
-            "Difficulty",
-            (long)var1.dungeonDifficulty(),
-            "TimeStamp",
-            timestamp(),
-            "IsRestart",
-            var2 ? 1L : 0L,
-            "SelectedRouteIndex",
-            0L,
-            "IntrusionType",
-            0L,
-            "UsingIntrusionItem",
-            var3 ? 1L : 0L,
-            "SpecialType",
-            0L,
-            "ChangeStageLevel",
-            (long)var11,
-            "AffixLevel",
-            (long)var5,
-            "WeekDay",
-            (long)(LocalDate.now(ZoneOffset.ofHours(8)).getDayOfWeek().getValue() % 7),
-            "AddStatusByQuest",
-            List.of(),
-            "RandomSectorIds",
-            List.of(),
-            "RandomSelectedRoles",
-            List.of(),
-            "ParallelMazeStep",
-            (long)var4
-          );
-          var13 = new Packet(36249, StageLifecycleNativeCodec.encode(36249, var21));
+          Map lookup =
+              startFields(
+                  clientSession,
+                  currentStage,
+                  currentSector,
+                  enabled,
+                  inputEnabled,
+                  startIndex,
+                  inputStartIndex,
+                  effectiveStageLevel);
+          packet = new Packet(36249, StageLifecycleNativeCodec.encode(36249, lookup));
         }
       }
 
-      return var13;
-    } catch (SQLException var20) {
-      throw new IllegalStateException("Read stage-start business fields failed", var20);
+      return packet;
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read stage-start business fields failed", sqlFailure);
     }
   }
 
-  public List<Packet> entryData(Session var1) {
-    return List.of(this.start(var1), this.miscs(var1), this.clock());
+  private static Map<String, Object> startFields(
+      Session clientSession,
+      String currentStage,
+      String currentSector,
+      boolean enabled,
+      boolean inputEnabled,
+      int startIndex,
+      int inputStartIndex,
+      int effectiveStageLevel) {
+    return map(
+        "StageHash",
+        Integer.toUnsignedLong(ItemHash.of(currentStage)),
+        "SectorId",
+        currentSector,
+        "Difficulty",
+        (long) clientSession.dungeonDifficulty(),
+        "TimeStamp",
+        timestamp(),
+        "IsRestart",
+        enabled ? 1L : 0L,
+        "SelectedRouteIndex",
+        0L,
+        "IntrusionType",
+        0L,
+        "UsingIntrusionItem",
+        inputEnabled ? 1L : 0L,
+        "SpecialType",
+        0L,
+        "ChangeStageLevel",
+        (long) effectiveStageLevel,
+        "AffixLevel",
+        (long) inputStartIndex,
+        "WeekDay",
+        (long) (LocalDate.now(ZoneOffset.ofHours(8)).getDayOfWeek().getValue() % 7),
+        "AddStatusByQuest",
+        List.of(),
+        "RandomSectorIds",
+        List.of(),
+        "RandomSelectedRoles",
+        List.of(),
+        "ParallelMazeStep",
+        (long) startIndex);
   }
 
-  public List<Packet> entryData(Session var1, StartStagePacket.Result var2) {
-    return List.of(this.start(var1, var2), this.miscs(var1), this.clock());
+  public List<Packet> entryData(Session clientSession) {
+    return List.of(this.start(clientSession), this.miscs(clientSession), this.clock());
   }
 
-  public Packet changeSector(Session var1, StageInfoDao.Destination var2) {
-    if (!this.stage(var1).equals(var2.stageId())) {
+  public List<Packet> entryData(Session clientSession, StartStagePacket.Result result) {
+    return List.of(this.start(clientSession, result), this.miscs(clientSession), this.clock());
+  }
+
+  public Packet changeSector(Session clientSession, StageInfoDao.Destination destination) {
+    if (!this.stage(clientSession).equals(destination.stageId())) {
       throw new IllegalArgumentException("Sector transfer belongs to another stage");
     } else {
-      float[] var3 = this.context.stageInfos().spawn(var2);
+      float[] floatArray = this.context.stageInfos().spawn(destination);
       return NativeScalarCodec.encode(
-        39432,
-        Map.of(
-          "SectorId",
-          var2.sectorId(),
-          "TimeStamp",
-          timestamp(),
-          "ActorSerial",
-          Integer.toUnsignedLong(var1.playerSerial()),
-          "Position",
-          List.<Float>of(var3[0], var3[1], var3[2]),
-          "StageHashByParallelMaze",
-          0L
-        )
-      );
+          39432,
+          Map.of(
+              "SectorId",
+              destination.sectorId(),
+              "TimeStamp",
+              timestamp(),
+              "ActorSerial",
+              Integer.toUnsignedLong(clientSession.playerSerial()),
+              "Position",
+              List.<Float>of(floatArray[0], floatArray[1], floatArray[2]),
+              "StageHashByParallelMaze",
+              0L));
     }
   }
 
-  public Packet joinVillage(Session var1, String var2, String var3, boolean var4, boolean var5, boolean var6) {
-    this.requireSector(var2, var3);
+  public Packet joinVillage(
+      Session clientSession,
+      String joinVillageKey,
+      String inputJoinVillageKey,
+      boolean enabled,
+      boolean inputEnabled,
+      boolean localEnabled) {
+    this.requireSector(joinVillageKey, inputJoinVillageKey);
 
-    try (
-      Connection var7 = this.context.database().open();
-      PreparedStatement var8 = var7.prepareStatement("SELECT StageType FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1");
-    ) {
-      var8.setString(1, var2);
+    try (Connection connection = this.context.database().open();
+        PreparedStatement findStageInfo =
+            connection.prepareStatement(
+                "SELECT StageType FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1"); ) {
+      findStageInfo.setString(1, joinVillageKey);
 
-      try (ResultSet var9 = var8.executeQuery()) {
-        if (!var9.next() || !"VILLAGE".equals(var9.getString(1)) && (!var4 || !"STAGE".equals(var9.getString(1)))) {
-          throw new IllegalArgumentException("JoinVillage target is not a configured town or verified first-play tutorial route");
+      try (ResultSet rows = findStageInfo.executeQuery()) {
+        if (!rows.next()
+            || !"VILLAGE".equals(rows.getString(1))
+                && (!enabled || !"STAGE".equals(rows.getString(1)))) {
+          throw new IllegalArgumentException(
+              "JoinVillage target is not a configured town or verified first-play tutorial route");
         }
       }
-    } catch (SQLException var18) {
-      throw new IllegalStateException("Read village type failed", var18);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read village type failed", sqlFailure);
     }
 
     return NativeScalarCodec.encode(
-      42021, Map.of("IsFirstPlay", var4, "SwitchChannelInVillage", var5, "VillageId", var2, "SectorId", var3, "TimeStamp", timestamp(), "IsReload", var6)
-    );
+        42021,
+        Map.of(
+            "IsFirstPlay",
+            enabled,
+            "SwitchChannelInVillage",
+            inputEnabled,
+            "VillageId",
+            joinVillageKey,
+            "SectorId",
+            inputJoinVillageKey,
+            "TimeStamp",
+            timestamp(),
+            "IsReload",
+            localEnabled));
   }
 
   public Packet clock() {
-    long var1 = ChronoUnit.MICROS.between(EPOCH, LocalDateTime.now(ZoneOffset.UTC));
-    return NativeScalarCodec.encode(60229, Map.of("ServerTime", var1));
+    long between = ChronoUnit.MICROS.between(EPOCH, LocalDateTime.now(ZoneOffset.UTC));
+    return NativeScalarCodec.encode(60229, Map.of("ServerTime", between));
   }
 
-  public Packet miscs(Session var1) {
+  public Packet miscs(Session clientSession) {
     return new Packet(7263, QuestStateNativeCodec.encode(7263, Map.of("Miscs", List.of())));
   }
 
-  public Packet loadEnd(Session var1) {
-    int var2 = 0;
+  public Packet loadEnd(Session clientSession) {
+    int number = 0;
 
-    try (
-      Connection var3 = this.context.database().open();
-      PreparedStatement var4 = var3.prepareStatement("SELECT MaxDailyPlayCount FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1");
-    ) {
-      var4.setString(1, this.stage(var1));
+    try (Connection connection = this.context.database().open();
+        PreparedStatement findStageInfo =
+            connection.prepareStatement(
+                "SELECT MaxDailyPlayCount FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1"); ) {
+      findStageInfo.setString(1, this.stage(clientSession));
 
-      try (ResultSet var5 = var4.executeQuery()) {
-        if (!var5.next()) {
+      try (ResultSet rows = findStageInfo.executeQuery()) {
+        if (!rows.next()) {
           throw new IllegalArgumentException("Unknown load-end stage");
         }
 
-        String var6 = var5.getString(1);
-        if (var6 != null && !var6.isBlank()) {
-          var2 = Integer.parseInt(var6);
+        String text = rows.getString(1);
+        if (text != null && !text.isBlank()) {
+          number = Integer.parseInt(text);
         }
       }
-    } catch (SQLException var14) {
-      throw new IllegalStateException("Read load-end counters failed", var14);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read load-end counters failed", sqlFailure);
     }
 
     return new Packet(
-      40805,
-      StageLifecycleNativeCodec.encode(
         40805,
-        Map.of("LoadEndInfos", map("UsedFatigutTicket", 0L, "UsedStagePlayCountTicket", 0L, "StagePlayCount", (long)var2, "UsedStagePlayCountTicketId", ""))
-      )
-    );
+        StageLifecycleNativeCodec.encode(
+            40805,
+            Map.of(
+                "LoadEndInfos",
+                map(
+                    "UsedFatigutTicket",
+                    0L,
+                    "UsedStagePlayCountTicket",
+                    0L,
+                    "StagePlayCount",
+                    (long) number,
+                    "UsedStagePlayCountTicketId",
+                    ""))));
   }
 
-  public List<Packet> questTail(Session var1) {
-    if (var1.characterId() <= 0) {
+  public List<Packet> questTail(Session clientSession) {
+    if (clientSession.characterId() <= 0) {
       return List.of();
     } else {
-      QuestDao.Snapshot var2 = this.context.quests().snapshot((long)var1.characterId());
-      String var3 = var2.completed().stream().anyMatch(var1x -> var1x.questId().equals(var2.mainQuestId())) ? var2.mainQuestId() : "";
-      ArrayList var4 = new ArrayList();
+      QuestDao.Snapshot snapshot =
+          this.context.quests().snapshot((long) clientSession.characterId());
+      String text =
+          snapshot.completed().stream()
+                  .anyMatch(completed -> completed.questId().equals(snapshot.mainQuestId()))
+              ? snapshot.mainQuestId()
+              : "";
+      ArrayList entries = new ArrayList();
 
-      for (QuestDao.Completed var6 : var2.completed()) {
-        long var7 = ChronoUnit.MICROS.between(EPOCH, LocalDateTime.ofInstant(var6.completedAt(), ZoneOffset.UTC));
-        var4.add(map("Key", var6.questId(), "Value", map("Count", 1L, "CompletedTime", var7, "OidQuestComplete", 0L)));
+      for (QuestDao.Completed currentCompleted : snapshot.completed()) {
+        long between =
+            ChronoUnit.MICROS.between(
+                EPOCH, LocalDateTime.ofInstant(currentCompleted.completedAt(), ZoneOffset.UTC));
+        entries.add(
+            map(
+                "Key",
+                currentCompleted.questId(),
+                "Value",
+                map("Count", 1L, "CompletedTime", between, "OidQuestComplete", 0L)));
       }
 
       return List.of(
-        NativeScalarCodec.encode(38903, Map.of("LastMainQuestId", var3)),
-        NativeScalarCodec.encode(56143, Map.of("IsAcceptable", this.suddenAvailable(var1))),
-        new Packet(5389, QuestStateNativeCodec.encode(5389, Map.of("CompletedQuests", var4)))
-      );
+          NativeScalarCodec.encode(38903, Map.of("LastMainQuestId", text)),
+          NativeScalarCodec.encode(
+              56143, Map.of("IsAcceptable", this.suddenAvailable(clientSession))),
+          new Packet(5389, QuestStateNativeCodec.encode(5389, Map.of("CompletedQuests", entries))));
     }
   }
 
-  private boolean suddenAvailable(Session var1) {
+  private boolean suddenAvailable(Session clientSession) {
     try {
-      boolean var5;
-      try (
-        Connection var2 = this.context.database().open();
-        PreparedStatement var3 = var2.prepareStatement(
-          "SELECT 1 FROM character_quest q JOIN Quest d ON d.Id=q.quest_id WHERE q.character_id=? AND q.state='AVAILABLE' AND d.Category='SUDDEN' AND (COALESCE(d.StageIds,'')='' OR instr('|'||d.StageIds||'|','|'||?||'|')>0) LIMIT 1"
-        );
-      ) {
-        var3.setInt(1, var1.characterId());
-        var3.setString(2, this.stage(var1));
+      boolean enabled;
+      try (Connection connection = this.context.database().open();
+          PreparedStatement findCharacterQuest =
+              connection.prepareStatement(
+                  "SELECT 1 FROM character_quest q JOIN Quest d ON d.Id=q.quest_id WHERE"
+                      + " q.character_id=? AND q.state='AVAILABLE' AND d.Category='SUDDEN' AND"
+                      + " (COALESCE(d.StageIds,'')='' OR instr('|'||d.StageIds||'|','|'||?||'|')>0)"
+                      + " LIMIT 1"); ) {
+        findCharacterQuest.setInt(1, clientSession.characterId());
+        findCharacterQuest.setString(2, this.stage(clientSession));
 
-        try (ResultSet var4 = var3.executeQuery()) {
-          var5 = var4.next();
+        try (ResultSet rows = findCharacterQuest.executeQuery()) {
+          enabled = rows.next();
         }
       }
 
-      return var5;
-    } catch (SQLException var13) {
-      throw new IllegalStateException("Read persisted sudden-quest offers failed", var13);
+      return enabled;
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read persisted sudden-quest offers failed", sqlFailure);
     }
   }
 
-  public List<Packet> baseNpcs(Session var1) {
-    String var2 = this.stage(var1);
-    String var3 = this.sector(var1);
-    ArrayList var4 = new ArrayList();
+  public List<Packet> baseNpcs(Session clientSession) {
+    String currentStage = this.stage(clientSession);
+    String currentSector = this.sector(clientSession);
+    ArrayList entries = new ArrayList();
     // First-play auto-entry may synthesize the first sector without a start request.
-    bindCombat(var1,this.context.stageInfos().effectiveStageLevel(var2, var1.characterId()));
+    bindCombat(
+        clientSession,
+        this.context.stageInfos().effectiveStageLevel(currentStage, clientSession.characterId()));
     try {
-      List var19;
-      try (Connection var5 = this.context.database().open()) {
-        List<SdbSectorReader.Pop> var6 = SdbSectorReader.popInfos(var5, requireSector(var5, var2, var3));
-        var1.baseNpcIds(var6.stream().map(SdbSectorReader.Pop::npcId).toList());
-        var1.combatBossSector(this.context.stageInfos().bossSector(var2, var3));
-        int var7 = var1.playerSerial();
-        if (var7 == 0) {
+      List currentEntries;
+      try (Connection connection = this.context.database().open()) {
+        List<SdbSectorReader.Pop> popList =
+            SdbSectorReader.popInfos(
+                connection, requireSector(connection, currentStage, currentSector));
+        clientSession.baseNpcIds(popList.stream().map(SdbSectorReader.Pop::npcId).toList());
+        clientSession.combatBossSector(
+            this.context.stageInfos().bossSector(currentStage, currentSector));
+        int playerSerial = clientSession.playerSerial();
+        if (playerSerial == 0) {
           throw new IllegalStateException("Base NPCs require the current player serial");
         }
 
-        QuestSceneDao var8 = new QuestSceneDao(this.context.database());
-        CharacterPromotionDao var9 = new CharacterPromotionDao(this.context.database());
+        QuestSceneDao questSceneDao = new QuestSceneDao(this.context.database());
+        CharacterPromotionDao characterPromotionDao =
+            new CharacterPromotionDao(this.context.database());
 
-        for (int var10 = 0; var10 < var6.size(); var10++) {
-          SdbSectorReader.Pop var11 = (SdbSectorReader.Pop)var6.get(var10);
-          if (var11.ordinal() != var10) {
-            throw new IllegalStateException("Non-contiguous native PopInfo indices: " + var2 + "/" + var3);
+        for (int index = 0; index < popList.size(); index++) {
+          SdbSectorReader.Pop pop = (SdbSectorReader.Pop) popList.get(index);
+          if (pop.ordinal() != index) {
+            throw new IllegalStateException(
+                "Non-contiguous native PopInfo indices: " + currentStage + "/" + currentSector);
           }
 
-          int var12 = var1.stageRoom().combat().baseSerial(var10);
-          QuestSceneDao.Scenery var14 = var8.scenery((long)var1.characterId(), var2, var3, var10, var1.dungeonDifficulty());
-          Packet var13;
-          if (var14 != null) {
-            NpcSpawnCodec.CreateNpc var15 = NpcSpawnCodec.wave(
-              var14.npc(), var14.action(), var12, var7, var14.x(), var14.z(), var14.dx(), var14.dy(), var14.dz(), 270L, var14.sx(), var14.sy(), var14.sz()
-            );
-            var15 = new NpcSpawnCodec.CreateNpc(
-              var15.npcId(),
-              var14.team(),
-              var15.defaultActionId(),
-              var14.location(),
-              var15.serial(),
-              var15.masterSerial(),
-              var15.requestSerial(),
-              var15.ownerSerial(),
-              var15.hp(),
-              var15.mp(),
-              var15.maxHp(),
-              var15.maxMp(),
-              ThreadLocalRandom.current().nextInt(),
-              var15.level(),
-              var15.miscIndex(),
-              var15.position(),
-              var15.direction(),
-              var15.scale(),
-              var15.flags(),
-              var15.statusBundle(),
-              var15.buffs()
-            );
-            var13 = new Packet(27988, NpcSpawnCodec.encode(var15));
-            var1.questNpc(var12, var14.npc());
-          } else {
-            NpcSpawnCodec.CreatePopInfoNpc var21 = NpcSpawnCodec.decodeCreatePopInfoNpc(CombatHandler.buildCreatePopInfoNpc(var10, var12, var7, 270L, 270L))
-              .value();
-            var13 = new Packet(
-              63236,
-              NpcSpawnCodec.encode(
-                new NpcSpawnCodec.CreatePopInfoNpc(
-                  var21.index(),
-                  var21.serial(),
-                  var21.stageMasterSerial(),
-                  ThreadLocalRandom.current().nextInt(),
-                  var21.miscIndex(),
-                  var21.maxHp(),
-                  var21.hp(),
-                  var21.scale(),
-                  var21.buffs(),
-                  var21.statusBundle()
-                )
-              )
-            );
+          int baseSerial = clientSession.stageRoom().combat().baseSerial(index);
+          QuestSceneDao.Scenery scenery =
+              questSceneDao.scenery(
+                  (long) clientSession.characterId(),
+                  currentStage,
+                  currentSector,
+                  index,
+                  clientSession.dungeonDifficulty());
+          Packet packet = baseSpawnPacket(clientSession, index, baseSerial, playerSerial, scenery);
+          if (characterPromotionDao.mentor(currentStage, pop.npcId())) {
+            clientSession.trialMentor(baseSerial);
           }
 
-          if (var9.mentor(var2, var11.npcId())) {
-            var1.trialMentor(var12);
-          }
-
-          var4.add(NpcVitalSync.rewrite(this.context, var1, var13));
+          entries.add(NpcVitalSync.rewrite(this.context, clientSession, packet));
         }
 
-        var19 = List.copyOf(var4);
+        currentEntries = List.copyOf(entries);
       }
 
-      return var19;
-    } catch (SQLException var18) {
-      throw new IllegalStateException("Read stage base NPCs failed", var18);
+      return currentEntries;
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read stage base NPCs failed", sqlFailure);
     }
   }
 
-  public List<Packet> fixedNpcs(Session var1) {
-    String var2 = this.stage(var1);
-    String var3 = this.sector(var1);
-    LinkedHashMap var4 = new LinkedHashMap();
-
-    try (Connection var5 = this.context.database().open()) {
-      long var6 = requireSector(var5, var2, var3);
-
-      try (PreparedStatement var8 = var5.prepareStatement(
-          "SELECT f.Id,f.Position,f.Direction,f.Scale FROM FixedNpc f WHERE f._parent_table='Sector' AND CAST(f._parent_row_id AS INTEGER)=? ORDER BY CAST(f._ordinal AS INTEGER),f.row_id"
-        )) {
-        var8.setLong(1, var6);
-
-        try (ResultSet var9 = var8.executeQuery()) {
-          while (var9.next()) {
-            StageBusinessFrames.Fixed var10 = fixed(var9);
-            var4.put(var10.id, var10);
-          }
-        }
-      }
-
-      try (PreparedStatement var25 = var5.prepareStatement(
-          "SELECT f.Id,f.Position,f.Direction,f.Scale,q.Visible,q.QuestId,q.QuestType,q.MinimumDifficulty FROM FixedNpcByQuest q JOIN FixedNpc f ON f._parent_table='FixedNpcByQuest' AND CAST(f._parent_row_id AS INTEGER)=q.row_id WHERE q._parent_table='Sector' AND CAST(f._parent_row_id AS INTEGER)=q.row_id AND CAST(q._parent_row_id AS INTEGER)=? ORDER BY CAST(q._ordinal AS INTEGER),f.row_id"
-        )) {
-        var25.setLong(1, var6);
-        Map<String, String> cachedQuestStates = null;
-        java.util.Set<String> cachedHistory = null;
-        Map<String, Integer> cachedDiffWires = null;
-
-        try (ResultSet var27 = var25.executeQuery()) {
-          while (var27.next()) {
-            if (cachedQuestStates == null) {
-              cachedQuestStates = new java.util.HashMap<>();
-              cachedHistory = new java.util.HashSet<>();
-              cachedDiffWires = new java.util.HashMap<>();
-              try (PreparedStatement qs = var5.prepareStatement("SELECT quest_id, state FROM character_quest WHERE character_id=?")) {
-                qs.setLong(1, (long)var1.characterId());
-                try (ResultSet qrs = qs.executeQuery()) {
-                  while (qrs.next()) cachedQuestStates.put(qrs.getString(1), qrs.getString(2));
-                }
-              }
-              try (PreparedStatement hs = var5.prepareStatement("SELECT quest_id FROM character_quest_history WHERE character_id=?")) {
-                hs.setLong(1, (long)var1.characterId());
-                try (ResultSet hrs = hs.executeQuery()) {
-                  while (hrs.next()) cachedHistory.add(hrs.getString(1));
-                }
-              }
-              try (PreparedStatement ds = var5.prepareStatement("SELECT name, wire_value FROM stage_difficulty_enum");
-                   ResultSet drs = ds.executeQuery()) {
-                while (drs.next()) cachedDiffWires.put(drs.getString(1), drs.getInt(2));
-              }
-            }
-            if (this.fixedQuestAppliesCached(cachedDiffWires, cachedQuestStates, cachedHistory, var1, var27.getString("QuestId"), var27.getString("QuestType"), var27.getString("MinimumDifficulty"))) {
-              StageBusinessFrames.Fixed var30 = fixed(var27);
-              String var11 = var27.getString("Visible");
-              if (var11 != null && !var11.isBlank() && !Boolean.parseBoolean(var11)) {
-                var4.remove(var30.id);
-              } else {
-                var4.put(var30.id, var30);
-              }
-            }
-          }
-        }
-      }
-    } catch (SQLException var22) {
-      throw new IllegalStateException("Read fixed map NPC definitions failed", var22);
+  private static Packet baseSpawnPacket(
+      Session clientSession,
+      int index,
+      int baseSerial,
+      int playerSerial,
+      QuestSceneDao.Scenery scenery) {
+    if (scenery == null) {
+      return buildPopPacket(index, baseSerial, playerSerial);
     }
-
-    ArrayList var23 = new ArrayList();
-
-    for (StageBusinessFrames.Fixed var7 : (java.lang.Iterable<StageBusinessFrames.Fixed>)(java.lang.Iterable<?>)(var4.values())) {
-      int var26 = var1.stageRoom().combat().nextWaveSerial();
-      var1.questNpc(var26, var7.id);
-      NpcSpawnCodec.CreateNpc var28 = NpcSpawnCodec.wave(
-        var7.id,
-        "",
-        var26,
-        var1.playerSerial(),
-        var7.position[0],
-        var7.position[1],
-        var7.direction[0],
-        var7.direction[1],
-        var7.direction[2],
-        0L,
-        var7.scale[0],
-        var7.scale[1],
-        var7.scale[2]
-      );
-      var28 = new NpcSpawnCodec.CreateNpc(
-        var28.npcId(),
-        var28.teamId(),
-        var28.defaultActionId(),
-        var28.locationId(),
-        var28.serial(),
-        var28.masterSerial(),
-        var28.requestSerial(),
-        var28.ownerSerial(),
-        var28.hp(),
-        var28.mp(),
-        var28.maxHp(),
-        var28.maxMp(),
-        ThreadLocalRandom.current().nextInt(),
-        var28.level(),
-        var28.miscIndex(),
-        var28.position(),
-        var28.direction(),
-        var28.scale(),
-        var28.flags(),
-        var28.statusBundle(),
-        var28.buffs()
-      );
-      var23.add(NpcVitalSync.rewrite(this.context, var1, new Packet(27988, NpcSpawnCodec.encode(var28))));
-    }
-
-    return List.copyOf(var23);
+    Packet packet = buildSceneryPacket(baseSerial, playerSerial, scenery);
+    clientSession.questNpc(baseSerial, scenery.npc());
+    return packet;
   }
 
-  private boolean fixedQuestAppliesCached(Map<String, Integer> diffWires, Map<String, String> states, java.util.Set<String> history, Session var2, String var3, String var4, String var5) {
-    if (var5 != null && !var5.isBlank() && !var5.equals("NONE")) {
-      Integer wire = diffWires.get(var5);
-      if (wire == null) throw new IllegalStateException("Unknown fixed-NPC difficulty");
-      if (var2.dungeonDifficulty() < wire) return false;
+  private static Packet buildSceneryPacket(
+      int baseSerial, int playerSerial, QuestSceneDao.Scenery scenery) {
+    NpcSpawnCodec.CreateNpc createNpc =
+        NpcSpawnCodec.wave(
+            scenery.npc(),
+            scenery.action(),
+            baseSerial,
+            playerSerial,
+            scenery.x(),
+            scenery.z(),
+            scenery.dx(),
+            scenery.dy(),
+            scenery.dz(),
+            270L,
+            scenery.sx(),
+            scenery.sy(),
+            scenery.sz());
+    createNpc =
+        new NpcSpawnCodec.CreateNpc(
+            createNpc.npcId(),
+            scenery.team(),
+            createNpc.defaultActionId(),
+            scenery.location(),
+            createNpc.serial(),
+            createNpc.masterSerial(),
+            createNpc.requestSerial(),
+            createNpc.ownerSerial(),
+            createNpc.hp(),
+            createNpc.mp(),
+            createNpc.maxHp(),
+            createNpc.maxMp(),
+            ThreadLocalRandom.current().nextInt(),
+            createNpc.level(),
+            createNpc.miscIndex(),
+            createNpc.position(),
+            createNpc.direction(),
+            createNpc.scale(),
+            createNpc.flags(),
+            createNpc.statusBundle(),
+            createNpc.buffs());
+    return new Packet(27988, NpcSpawnCodec.encode(createNpc));
+  }
+
+  private static Packet buildPopPacket(int index, int baseSerial, int playerSerial) {
+    NpcSpawnCodec.CreatePopInfoNpc createPopInfoNpc =
+        NpcSpawnCodec.decodeCreatePopInfoNpc(
+                CombatHandler.buildCreatePopInfoNpc(index, baseSerial, playerSerial, 270L, 270L))
+            .value();
+    return new Packet(
+        63236,
+        NpcSpawnCodec.encode(
+            new NpcSpawnCodec.CreatePopInfoNpc(
+                createPopInfoNpc.index(),
+                createPopInfoNpc.serial(),
+                createPopInfoNpc.stageMasterSerial(),
+                ThreadLocalRandom.current().nextInt(),
+                createPopInfoNpc.miscIndex(),
+                createPopInfoNpc.maxHp(),
+                createPopInfoNpc.hp(),
+                createPopInfoNpc.scale(),
+                createPopInfoNpc.buffs(),
+                createPopInfoNpc.statusBundle())));
+  }
+
+  public List<Packet> fixedNpcs(Session clientSession) {
+    String currentStage = this.stage(clientSession);
+    String currentSector = this.sector(clientSession);
+    LinkedHashMap orderedLookup = new LinkedHashMap();
+
+    try (Connection connection = this.context.database().open()) {
+      long currentRequireSector = requireSector(connection, currentStage, currentSector);
+
+      readSectorFixedNpcs(connection, currentRequireSector, orderedLookup);
+      readQuestFixedNpcs(connection, currentRequireSector, clientSession, orderedLookup);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read fixed map NPC definitions failed", sqlFailure);
     }
-    String var14 = states.getOrDefault(var3, "");
-    return switch (var4) {
-      case "QUEST_ACCEPT" -> "ACCEPTED".equals(var14) || "COMPLETABLE".equals(var14);
-      case "QUEST_COMPLETE" -> history.contains(var3);
-      default -> throw new IllegalStateException("Unproven fixed-NPC quest visibility rule: " + var4);
+
+    ArrayList entries = new ArrayList();
+
+    for (StageBusinessFrames.Fixed fixed2 :
+        (java.lang.Iterable<StageBusinessFrames.Fixed>)
+            (java.lang.Iterable<?>) (orderedLookup.values())) {
+      int nextWaveSerial = clientSession.stageRoom().combat().nextWaveSerial();
+      clientSession.questNpc(nextWaveSerial, fixed2.id);
+      entries.add(buildFixedPacket(clientSession, fixed2, nextWaveSerial));
+    }
+    return List.copyOf(entries);
+  }
+
+  private static void readSectorFixedNpcs(
+      Connection connection, long currentRequireSector, Map<String, Fixed> orderedLookup)
+      throws SQLException {
+    try (PreparedStatement findFixedNpc =
+        connection.prepareStatement(
+            "SELECT f.Id,f.Position,f.Direction,f.Scale FROM FixedNpc f WHERE"
+                + " f._parent_table='Sector' AND CAST(f._parent_row_id AS INTEGER)=? ORDER BY"
+                + " CAST(f._ordinal AS INTEGER),f.row_id")) {
+      findFixedNpc.setLong(1, currentRequireSector);
+
+      try (ResultSet rows = findFixedNpc.executeQuery()) {
+        while (rows.next()) {
+          StageBusinessFrames.Fixed currentFixed = fixed(rows);
+          orderedLookup.put(currentFixed.id, currentFixed);
+        }
+      }
+    }
+  }
+
+  private void readQuestFixedNpcs(
+      Connection connection,
+      long currentRequireSector,
+      Session clientSession,
+      Map<String, Fixed> orderedLookup)
+      throws SQLException {
+    try (PreparedStatement findFixedNpcByQuest =
+        connection.prepareStatement(
+            "SELECT"
+                + " f.Id,f.Position,f.Direction,f.Scale,q.Visible,q.QuestId,q.QuestType,q.MinimumDifficulty"
+                + " FROM FixedNpcByQuest q JOIN FixedNpc f ON f._parent_table='FixedNpcByQuest'"
+                + " AND CAST(f._parent_row_id AS INTEGER)=q.row_id WHERE q._parent_table='Sector'"
+                + " AND CAST(f._parent_row_id AS INTEGER)=q.row_id AND CAST(q._parent_row_id AS"
+                + " INTEGER)=? ORDER BY CAST(q._ordinal AS INTEGER),f.row_id")) {
+      findFixedNpcByQuest.setLong(1, currentRequireSector);
+      FixedQuestSnapshot snapshot = null;
+      try (ResultSet currentRows = findFixedNpcByQuest.executeQuery()) {
+        while (currentRows.next()) {
+          if (snapshot == null) {
+            snapshot = fixedQuestSnapshot(connection, clientSession);
+          }
+          applyFixedQuestRow(snapshot, clientSession, currentRows, orderedLookup);
+        }
+      }
+    }
+  }
+
+  private record FixedQuestSnapshot(
+      Map<String, String> states, java.util.Set<String> history, Map<String, Integer> difficulty) {}
+
+  private static FixedQuestSnapshot fixedQuestSnapshot(Connection connection, Session clientSession)
+      throws SQLException {
+    Map<String, String> cachedQuestStates = new java.util.HashMap<>();
+    java.util.Set<String> cachedHistory = new java.util.HashSet<>();
+    Map<String, Integer> cachedDiffWires = new java.util.HashMap<>();
+    try (PreparedStatement qs =
+        connection.prepareStatement(
+            "SELECT quest_id, state FROM character_quest WHERE character_id=?")) {
+      qs.setLong(1, (long) clientSession.characterId());
+      try (ResultSet qrs = qs.executeQuery()) {
+        while (qrs.next()) {
+          cachedQuestStates.put(qrs.getString(1), qrs.getString(2));
+        }
+      }
+    }
+    try (PreparedStatement hs =
+        connection.prepareStatement(
+            "SELECT quest_id FROM character_quest_history WHERE character_id=?")) {
+      hs.setLong(1, (long) clientSession.characterId());
+      try (ResultSet hrs = hs.executeQuery()) {
+        while (hrs.next()) {
+          cachedHistory.add(hrs.getString(1));
+        }
+      }
+    }
+    try (PreparedStatement ds =
+            connection.prepareStatement("SELECT name, wire_value FROM stage_difficulty_enum");
+        ResultSet drs = ds.executeQuery()) {
+      while (drs.next()) {
+        cachedDiffWires.put(drs.getString(1), drs.getInt(2));
+      }
+    }
+    return new FixedQuestSnapshot(cachedQuestStates, cachedHistory, cachedDiffWires);
+  }
+
+  private void applyFixedQuestRow(
+      FixedQuestSnapshot snapshot,
+      Session clientSession,
+      ResultSet currentRows,
+      Map<String, Fixed> orderedLookup)
+      throws SQLException {
+    if (this.fixedQuestAppliesCached(
+        snapshot.difficulty(),
+        snapshot.states(),
+        snapshot.history(),
+        clientSession,
+        currentRows.getString("QuestId"),
+        currentRows.getString("QuestType"),
+        currentRows.getString("MinimumDifficulty"))) {
+      StageBusinessFrames.Fixed localFixed = fixed(currentRows);
+      String visible = currentRows.getString("Visible");
+      if (visible != null && !visible.isBlank() && !Boolean.parseBoolean(visible)) {
+        orderedLookup.remove(localFixed.id);
+      } else {
+        orderedLookup.put(localFixed.id, localFixed);
+      }
+    }
+  }
+
+  private Packet buildFixedPacket(Session clientSession, Fixed fixed2, int nextWaveSerial) {
+    NpcSpawnCodec.CreateNpc createNpc =
+        NpcSpawnCodec.wave(
+            fixed2.id,
+            "",
+            nextWaveSerial,
+            clientSession.playerSerial(),
+            fixed2.position[0],
+            fixed2.position[1],
+            fixed2.direction[0],
+            fixed2.direction[1],
+            fixed2.direction[2],
+            0L,
+            fixed2.scale[0],
+            fixed2.scale[1],
+            fixed2.scale[2]);
+    createNpc =
+        new NpcSpawnCodec.CreateNpc(
+            createNpc.npcId(),
+            createNpc.teamId(),
+            createNpc.defaultActionId(),
+            createNpc.locationId(),
+            createNpc.serial(),
+            createNpc.masterSerial(),
+            createNpc.requestSerial(),
+            createNpc.ownerSerial(),
+            createNpc.hp(),
+            createNpc.mp(),
+            createNpc.maxHp(),
+            createNpc.maxMp(),
+            ThreadLocalRandom.current().nextInt(),
+            createNpc.level(),
+            createNpc.miscIndex(),
+            createNpc.position(),
+            createNpc.direction(),
+            createNpc.scale(),
+            createNpc.flags(),
+            createNpc.statusBundle(),
+            createNpc.buffs());
+    return NpcVitalSync.rewrite(
+        this.context, clientSession, new Packet(27988, NpcSpawnCodec.encode(createNpc)));
+  }
+
+  private boolean fixedQuestAppliesCached(
+      Map<String, Integer> diffWires,
+      Map<String, String> states,
+      java.util.Set<String> history,
+      Session clientSession,
+      String fixedQuestAppliesCachedKey,
+      String inputFixedQuestAppliesCachedKey,
+      String key) {
+    if (key != null && !key.isBlank() && !key.equals("NONE")) {
+      Integer wire = diffWires.get(key);
+      if (wire == null) {
+        throw new IllegalStateException("Unknown fixed-NPC difficulty");
+      }
+
+      if (clientSession.dungeonDifficulty() < wire) {
+        return false;
+      }
+    }
+    String text = states.getOrDefault(fixedQuestAppliesCachedKey, "");
+    return switch (inputFixedQuestAppliesCachedKey) {
+      case "QUEST_ACCEPT" -> "ACCEPTED".equals(text) || "COMPLETABLE".equals(text);
+      case "QUEST_COMPLETE" -> history.contains(fixedQuestAppliesCachedKey);
+      default ->
+          throw new IllegalStateException(
+              "Unproven fixed-NPC quest visibility rule: " + inputFixedQuestAppliesCachedKey);
     };
   }
 
-  private boolean fixedQuestApplies(Connection var1, Session var2, String var3, String var4, String var5) throws SQLException {
-    if (var5 != null && !var5.isBlank() && !var5.equals("NONE")) {
-      try (PreparedStatement var6 = var1.prepareStatement("SELECT wire_value FROM stage_difficulty_enum WHERE name=?")) {
-        var6.setString(1, var5);
+  private boolean fixedQuestApplies(
+      Connection connection,
+      Session clientSession,
+      String fixedQuestAppliesKey,
+      String inputFixedQuestAppliesKey,
+      String key)
+      throws SQLException {
+    if (key != null && !key.isBlank() && !key.equals("NONE")) {
+      try (PreparedStatement findStageDifficultyEnum =
+          connection.prepareStatement(
+              "SELECT wire_value FROM stage_difficulty_enum WHERE name=?")) {
+        findStageDifficultyEnum.setString(1, key);
 
-        try (ResultSet var7 = var6.executeQuery()) {
-          if (!var7.next()) {
+        try (ResultSet rows = findStageDifficultyEnum.executeQuery()) {
+          if (!rows.next()) {
             throw new IllegalStateException("Unknown fixed-NPC difficulty");
           }
 
-          if (var2.dungeonDifficulty() < var7.getInt(1)) {
+          if (clientSession.dungeonDifficulty() < rows.getInt(1)) {
             return false;
           }
         }
       }
     }
 
-    String var14 = this.context.quests().stateOf((long)var2.characterId(), var3);
+    String stateOf =
+        this.context.quests().stateOf((long) clientSession.characterId(), fixedQuestAppliesKey);
 
-    return switch (var4) {
-      case "QUEST_ACCEPT" -> "ACCEPTED".equals(var14) || "COMPLETABLE".equals(var14);
-      case "QUEST_COMPLETE" -> this.context.quests().completedHistory((long)var2.characterId()).contains(var3);
-      default -> throw new IllegalStateException("Unproven fixed-NPC quest visibility rule: " + var4);
+    return switch (inputFixedQuestAppliesKey) {
+      case "QUEST_ACCEPT" -> "ACCEPTED".equals(stateOf) || "COMPLETABLE".equals(stateOf);
+      case "QUEST_COMPLETE" ->
+          this.context
+              .quests()
+              .completedHistory((long) clientSession.characterId())
+              .contains(fixedQuestAppliesKey);
+      default ->
+          throw new IllegalStateException(
+              "Unproven fixed-NPC quest visibility rule: " + inputFixedQuestAppliesKey);
     };
   }
 
-  private static StageBusinessFrames.Fixed fixed(ResultSet var0) throws SQLException {
+  private static StageBusinessFrames.Fixed fixed(ResultSet rows) throws SQLException {
     return new StageBusinessFrames.Fixed(
-      var0.getString("Id"), vector(var0.getString("Position"), 2), vector(var0.getString("Direction"), 3), vector(var0.getString("Scale"), 3)
-    );
+        rows.getString("Id"),
+        vector(rows.getString("Position"), 2),
+        vector(rows.getString("Direction"), 3),
+        vector(rows.getString("Scale"), 3));
   }
 
-  private static float[] vector(String var0, int var1) {
-    double[] var2 = SdbSectorReader.parseVec(var0);
-    if (var2 != null && var2.length == var1) {
-      float[] var3 = new float[var1];
+  private static float[] vector(String vectorKey, int vectorIndex) {
+    double[] amounts = SdbSectorReader.parseVec(vectorKey);
+    if (amounts != null && amounts.length == vectorIndex) {
+      float[] floatArray = new float[vectorIndex];
 
-      for (int var4 = 0; var4 < var1; var4++) {
-        var3[var4] = (float)var2[var4];
-        if (!Float.isFinite(var3[var4])) {
+      for (int index = 0; index < vectorIndex; index++) {
+        floatArray[index] = (float) amounts[index];
+        if (!Float.isFinite(floatArray[index])) {
           throw new IllegalArgumentException("Nonfinite map NPC vector");
         }
       }
 
-      return var3;
+      return floatArray;
     } else {
       throw new IllegalArgumentException("Invalid map NPC vector");
     }
   }
 
-  private String stage(Session var1) {
-    if (var1 != null && var1.currentStage() != null && !var1.currentStage().isBlank()) {
-      return var1.currentStage();
+  private String stage(Session clientSession) {
+    if (clientSession != null
+        && clientSession.currentStage() != null
+        && !clientSession.currentStage().isBlank()) {
+      return clientSession.currentStage();
     } else {
       throw new IllegalArgumentException("Stage session is not selected");
     }
   }
 
-  private String sector(Session var1) {
-    String var2 = var1.combatSector();
-    if (var2 == null || var2.isBlank()) {
-      var2 = this.context.stageInfos().startingSector(this.stage(var1));
+  private String sector(Session clientSession) {
+    String combatSector = clientSession.combatSector();
+    if (combatSector == null || combatSector.isBlank()) {
+      combatSector = this.context.stageInfos().startingSector(this.stage(clientSession));
     }
 
-    this.requireSector(this.stage(var1), var2);
-    return var2;
+    this.requireSector(this.stage(clientSession), combatSector);
+    return combatSector;
   }
 
-  private void requireSector(String var1, String var2) {
+  private void requireSector(String requireSectorKey, String inputRequireSectorKey) {
     try {
-      try (Connection var3 = this.context.database().open()) {
-        requireSector(var3, var1, var2);
+      try (Connection connection = this.context.database().open()) {
+        requireSector(connection, requireSectorKey, inputRequireSectorKey);
       }
-    } catch (SQLException var8) {
-      throw new IllegalStateException("Read stage sector failed", var8);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read stage sector failed", sqlFailure);
     }
   }
 
-  private static long requireSector(Connection var0, String var1, String var2) {
-    long var3 = SdbSectorReader.sectorRowId(var0, var1, var2);
-    if (var3 < 0L) {
-      throw new IllegalArgumentException("Unknown stage sector: " + var1 + "/" + var2);
+  private static long requireSector(
+      Connection connection, String requireSectorKey, String inputRequireSectorKey) {
+    long sectorRowId =
+        SdbSectorReader.sectorRowId(connection, requireSectorKey, inputRequireSectorKey);
+    if (sectorRowId < 0L) {
+      throw new IllegalArgumentException(
+          "Unknown stage sector: " + requireSectorKey + "/" + inputRequireSectorKey);
     } else {
-      return var3;
+      return sectorRowId;
     }
   }
 
@@ -593,16 +823,15 @@ public final class StageBusinessFrames {
     return System.currentTimeMillis() & 4294967295L;
   }
 
-  private static Map<String, Object> map(Object... var0) {
-    LinkedHashMap var1 = new LinkedHashMap();
+  private static Map<String, Object> map(Object... arguments) {
+    LinkedHashMap orderedLookup = new LinkedHashMap();
 
-    for (byte var2 = 0; var2 < var0.length; var2 += 2) {
-      var1.put((String)var0[var2], var0[var2 + 1]);
+    for (byte flag = 0; flag < arguments.length; flag += 2) {
+      orderedLookup.put((String) arguments[flag], arguments[flag + 1]);
     }
 
-    return var1;
+    return orderedLookup;
   }
 
-  private static record Fixed(String id, float[] position, float[] direction, float[] scale) {
-  }
+  private static record Fixed(String id, float[] position, float[] direction, float[] scale) {}
 }

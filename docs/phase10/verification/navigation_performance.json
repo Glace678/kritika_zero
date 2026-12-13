@@ -1,0 +1,14 @@
+{
+  "scenario": "64x64 structured grid; wet rows, deep rectangle; route in 11x8 local window",
+  "meshCells": 4096,
+  "meshFaces": 8192,
+  "localWindowFaces": 176,
+  "warmupBuilds": 10,
+  "measuredBuilds": 40,
+  "warmupRoutes": 40,
+  "measuredRoutes": 100,
+  "structuredBuildP50Ms": 145.194194,
+  "structuredBuildP99Ms": 261.290959,
+  "radiusRouteP50Ms": 11.931561,
+  "radiusRouteP99Ms": 25.130622
+}

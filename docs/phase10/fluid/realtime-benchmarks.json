@@ -1,0 +1,101 @@
+{
+  "jdk": "Zulu OpenJDK 25.0.5.1",
+  "target_release": 21,
+  "cpu": "Intel Xeon Platinum 8573C, logical CPU 4 affinity, shared cloud VM",
+  "timeline_hz": 60,
+  "grid": [
+    64,
+    64
+  ],
+  "impulse_every_ticks": 8,
+  "gradient_samples_per_tick": 256,
+  "forks": [
+    {
+      "case": "64x64_paced_60hz",
+      "warmup": 4000,
+      "samples": 600,
+      "elapsed_to_final_completion_s": 9.983638713,
+      "wall_ticks_per_s": 60.0983286,
+      "completion_span_ticks_per_s": 60.00092643,
+      "missed_deadlines": 3,
+      "mass_drift": 0.0,
+      "snapshot_checksum": 1007.604495523039,
+      "service_us": {
+        "mean": 382.764618,
+        "p50": 248.057,
+        "p99": 2434.537,
+        "max": 32317.211
+      },
+      "release_to_complete_us": {
+        "mean": 787.030177,
+        "p50": 380.041,
+        "p99": 4711.65,
+        "max": 62787.732
+      },
+      "release_jitter_us": {
+        "mean": 404.265558,
+        "p50": 110.735,
+        "p99": 3851.809,
+        "max": 46128.947
+      }
+    },
+    {
+      "case": "64x64_paced_60hz",
+      "warmup": 4000,
+      "samples": 600,
+      "elapsed_to_final_completion_s": 9.983645407,
+      "wall_ticks_per_s": 60.098288305,
+      "completion_span_ticks_per_s": 60.009778318,
+      "missed_deadlines": 3,
+      "mass_drift": 0.0,
+      "snapshot_checksum": 1007.604495523039,
+      "service_us": {
+        "mean": 349.760158,
+        "p50": 226.134,
+        "p99": 2473.226,
+        "max": 30364.808
+      },
+      "release_to_complete_us": {
+        "mean": 725.276395,
+        "p50": 352.279,
+        "p99": 9481.273,
+        "max": 30445.594
+      },
+      "release_jitter_us": {
+        "mean": 375.516237,
+        "p50": 112.826,
+        "p99": 6850.352,
+        "max": 29352.278
+      }
+    },
+    {
+      "case": "64x64_paced_60hz",
+      "warmup": 4000,
+      "samples": 600,
+      "elapsed_to_final_completion_s": 9.983845961,
+      "wall_ticks_per_s": 60.097081059,
+      "completion_span_ticks_per_s": 60.000012611,
+      "missed_deadlines": 1,
+      "mass_drift": 0.0,
+      "snapshot_checksum": 1007.604495523039,
+      "service_us": {
+        "mean": 309.212578,
+        "p50": 266.283,
+        "p99": 962.775,
+        "max": 3151.853
+      },
+      "release_to_complete_us": {
+        "mean": 696.225003,
+        "p50": 400.03,
+        "p99": 5231.327,
+        "max": 18803.089
+      },
+      "release_jitter_us": {
+        "mean": 387.012425,
+        "p50": 114.284,
+        "p99": 4958.71,
+        "max": 18515.745
+      }
+    }
+  ]
+}

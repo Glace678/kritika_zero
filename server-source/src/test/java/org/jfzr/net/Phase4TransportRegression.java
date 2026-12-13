@@ -17,7 +17,9 @@ import org.jfzr.protocol.FrameCodec;
 /** Local synthetic payloads only; does not create a socket. */
 public final class Phase4TransportRegression {
   private static void require(boolean condition, String message) {
-    if (!condition) throw new AssertionError(message);
+    if (!condition) {
+      throw new AssertionError(message);
+    }
   }
 
   private static byte[] fixtureBody(int index) {
@@ -54,12 +56,21 @@ public final class Phase4TransportRegression {
     var direct = new EmbeddedChannel();
     var batched = new EmbeddedChannel();
     try {
-      for (byte[] bytes : encryptedFixtures(89)) WriteBatchScope.write(direct, bytes);
+      for (byte[] bytes : encryptedFixtures(89)) {
+        WriteBatchScope.write(direct, bytes);
+      }
+
       byte[][] encoded = encryptedFixtures(89);
       try (var outer = WriteBatchScope.open(batched)) {
-        for (int i = 0; i < 45; i++) WriteBatchScope.write(batched, encoded[i]);
+        for (int i = 0; i < 45; i++) {
+          WriteBatchScope.write(batched, encoded[i]);
+        }
+
         try (var nested = WriteBatchScope.open(batched)) {
-          for (int i = 45; i < 89; i++) WriteBatchScope.write(batched, encoded[i]);
+          for (int i = 45; i < 89; i++) {
+            WriteBatchScope.write(batched, encoded[i]);
+          }
+
           throw new IllegalStateException("synthetic interruption");
         }
       } catch (IllegalStateException expected) {
@@ -76,15 +87,19 @@ public final class Phase4TransportRegression {
         directReader.decodeInPlace(before, 4, before.length - 4);
         batchReader.decodeInPlace(after, 4, after.length - 4);
         byte[] plaintext = FrameCodec.packetBuffer(21984, 0x6000 + i, fixtureBody(i));
-        require(Arrays.equals(before, plaintext) && Arrays.equals(after, plaintext),
+        require(
+            Arrays.equals(before, plaintext) && Arrays.equals(after, plaintext),
             "decrypted opcode or payload changed at " + i);
       }
       require(directReader.counter() == batchReader.counter(), "stream counter drift");
       var perFrame = WriteBatchScope.counts(direct);
       var burst = WriteBatchScope.counts(batched);
       require(perFrame.frames() == 89 && perFrame.flushes() == 89, "direct count mismatch");
-      require(burst.frames() == 89 && burst.flushes() < 20 && burst.flushes() > 1, "byte/count bounds failed");
-      System.out.printf("transport_wire_equal=89 direct_flush=%d batched_flush=%d%n",
+      require(
+          burst.frames() == 89 && burst.flushes() < 20 && burst.flushes() > 1,
+          "byte/count bounds failed");
+      System.out.printf(
+          "transport_wire_equal=89 direct_flush=%d batched_flush=%d%n",
           perFrame.flushes(), burst.flushes());
     } finally {
       direct.finishAndReleaseAll();
@@ -97,14 +112,19 @@ public final class Phase4TransportRegression {
     try {
       try (var outer = WriteBatchScope.open(pipe)) {
         try (var inner = WriteBatchScope.open(pipe)) {
-          for (int i = 0; i < 31; i++) WriteBatchScope.write(pipe, new byte[8]);
+          for (int i = 0; i < 31; i++) {
+            WriteBatchScope.write(pipe, new byte[8]);
+          }
         }
-        require(WriteBatchScope.counts(pipe).flushes() == 0, "inner scope prematurely flushed outer scope");
+        require(
+            WriteBatchScope.counts(pipe).flushes() == 0,
+            "inner scope prematurely flushed outer scope");
         WriteBatchScope.write(pipe, new byte[8]);
         require(WriteBatchScope.counts(pipe).flushes() == 1, "frame cap did not flush");
         WriteBatchScope.write(pipe, new byte[8]);
       }
-      require(WriteBatchScope.counts(pipe).flushes() == 2 && drain(pipe).size() == 33,
+      require(
+          WriteBatchScope.counts(pipe).flushes() == 2 && drain(pipe).size() == 33,
           "outer scope failed to flush remainder");
     } finally {
       pipe.finishAndReleaseAll();
@@ -112,13 +132,15 @@ public final class Phase4TransportRegression {
   }
 
   private static void writeFailureClosesStream() {
-    var pipe = new EmbeddedChannel(new ChannelOutboundHandlerAdapter() {
-      @Override
-      public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
-        ReferenceCountUtil.release(msg);
-        promise.setFailure(new IllegalStateException("synthetic outbound failure"));
-      }
-    });
+    var pipe =
+        new EmbeddedChannel(
+            new ChannelOutboundHandlerAdapter() {
+              @Override
+              public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                ReferenceCountUtil.release(msg);
+                promise.setFailure(new IllegalStateException("synthetic outbound failure"));
+              }
+            });
     try {
       WriteBatchScope.write(pipe, new byte[8]);
       pipe.runPendingTasks();

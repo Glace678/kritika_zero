@@ -12,80 +12,83 @@ public final class SboxCryptor implements ICryptor {
   private final int keyInit;
   private int counter;
 
-  private SboxCryptor(byte[] var1, String var2, int var3) {
-    this.table = var1;
-    this.label = var2;
-    this.keyInit = var3;
-    this.counter = var3;
+  private SboxCryptor(byte[] inputTable, String inputLabel, int inputKeyInit) {
+    this.table = inputTable;
+    this.label = inputLabel;
+    this.keyInit = inputKeyInit;
+    this.counter = inputKeyInit;
   }
 
   public static byte[] encodeTable() {
-    byte[] var0 = TABLE_ENCODE;
-    if (var0 == null) {
+    byte[] payload = TABLE_ENCODE;
+    if (payload == null) {
       synchronized (SboxCryptor.class) {
-        var0 = TABLE_ENCODE;
-        if (var0 == null) {
-          TABLE_ENCODE = var0 = load("/sbox_encode.bin");
+        payload = TABLE_ENCODE;
+        if (payload == null) {
+          TABLE_ENCODE = payload = load("/sbox_encode.bin");
         }
       }
     }
 
-    return var0;
+    return payload;
   }
 
   public static byte[] decodeTable() {
-    byte[] var0 = TABLE_DECODE;
-    if (var0 == null) {
+    byte[] payload = TABLE_DECODE;
+    if (payload == null) {
       synchronized (SboxCryptor.class) {
-        var0 = TABLE_DECODE;
-        if (var0 == null) {
-          TABLE_DECODE = var0 = load("/sbox_decode.bin");
+        payload = TABLE_DECODE;
+        if (payload == null) {
+          TABLE_DECODE = payload = load("/sbox_decode.bin");
         }
       }
     }
 
-    return var0;
+    return payload;
   }
 
-  public static SboxCryptor forClientUplink(int var0) {
-    return new SboxCryptor(decodeTable(), "DefaultCryptor/dec-uplink", var0);
+  public static SboxCryptor forClientUplink(int forClientUplinkIndex) {
+    return new SboxCryptor(decodeTable(), "DefaultCryptor/dec-uplink", forClientUplinkIndex);
   }
 
-  public static SboxCryptor forServerDownlink(int var0) {
-    return new SboxCryptor(encodeTable(), "DefaultCryptor/enc-downlink", var0);
+  public static SboxCryptor forServerDownlink(int forServerDownlinkIndex) {
+    return new SboxCryptor(encodeTable(), "DefaultCryptor/enc-downlink", forServerDownlinkIndex);
   }
 
-  private static byte[] load(String var0) {
+  private static byte[] load(String loadKey) {
     try {
-      byte[] var3;
-      try (InputStream var1 = SboxCryptor.class.getResourceAsStream(var0)) {
-        if (var1 == null) {
-          throw new IllegalStateException("classpath \u7f3a\u5c11 " + var0);
+      byte[] payload;
+      try (InputStream input = SboxCryptor.class.getResourceAsStream(loadKey)) {
+        if (input == null) {
+          throw new IllegalStateException("classpath \u7f3a\u5c11 " + loadKey);
         }
 
-        byte[] var2 = var1.readAllBytes();
-        if (var2.length != 65536) {
-          throw new IllegalStateException(var0 + " \u5e94\u4e3a 65536 \u5b57\u8282\uff0c\u5b9e\u9645 " + var2.length);
+        byte[] allBytes = input.readAllBytes();
+        if (allBytes.length != 65536) {
+          throw new IllegalStateException(
+              loadKey + " \u5e94\u4e3a 65536 \u5b57\u8282\uff0c\u5b9e\u9645 " + allBytes.length);
         }
 
-        var3 = var2;
+        payload = allBytes;
       }
 
-      return var3;
-    } catch (Exception var6) {
-      throw new IllegalStateException("\u8f7d\u5165\u4ee3\u6362\u8868\u5931\u8d25 " + var0 + ": " + var6.getMessage(), var6);
+      return payload;
+    } catch (Exception failure) {
+      throw new IllegalStateException(
+          "\u8f7d\u5165\u4ee3\u6362\u8868\u5931\u8d25 " + loadKey + ": " + failure.getMessage(),
+          failure);
     }
   }
 
-  public static int rowOf(int var0) {
-    int var1 = var0 >>> 8 & 0xFF;
-    int var2 = var0 >>> 16 & 0xFF;
-    int var3 = var0 >>> 24 & 0xFF;
-    int var4 = var0 + 4;
-    var4 += 73 * var1 ^ 21;
-    var4 += 73 * var2 ^ 21;
-    var4 += 73 * var3 ^ 21;
-    return var4 & 0xFF;
+  public static int rowOf(int rowOfIndex) {
+    int number = rowOfIndex >>> 8 & 0xFF;
+    int currentNumber = rowOfIndex >>> 16 & 0xFF;
+    int localNumber = rowOfIndex >>> 24 & 0xFF;
+    int number2 = rowOfIndex + 4;
+    number2 += 73 * number ^ 21;
+    number2 += 73 * currentNumber ^ 21;
+    number2 += 73 * localNumber ^ 21;
+    return number2 & 0xFF;
   }
 
   @Override
@@ -94,33 +97,43 @@ public final class SboxCryptor implements ICryptor {
   }
 
   @Override
-  public byte[] encode(byte[] var1, int var2, int var3) {
-    return this.crypt(var1, var2, var3);
+  public byte[] encode(byte[] payload, int encodeIndex, int inputEncodeIndex) {
+    return this.crypt(payload, encodeIndex, inputEncodeIndex);
   }
 
   @Override
-  public byte[] decode(byte[] var1, int var2, int var3) {
-    return this.crypt(var1, var2, var3);
+  public byte[] decode(byte[] payload, int decodeIndex, int inputDecodeIndex) {
+    return this.crypt(payload, decodeIndex, inputDecodeIndex);
   }
 
-  private byte[] crypt(byte[] var1, int var2, int var3) {
-    java.util.Objects.checkFromIndexSize(var2,var3,var1.length);
-    byte[] result = java.util.Arrays.copyOfRange(var1,var2,var2+var3);
-    transform(result,0,var3);
+  private byte[] crypt(byte[] payload, int cryptIndex, int inputCryptIndex) {
+    java.util.Objects.checkFromIndexSize(cryptIndex, inputCryptIndex, payload.length);
+    byte[] result = java.util.Arrays.copyOfRange(payload, cryptIndex, cryptIndex + inputCryptIndex);
+    transform(result, 0, inputCryptIndex);
     return result;
   }
 
   private void transform(byte[] data, int offset, int length) {
-    java.util.Objects.checkFromIndexSize(offset,length,data.length);
+    java.util.Objects.checkFromIndexSize(offset, length, data.length);
     int k = counter;
-    for (int i=offset,end=offset+length;i<end;) {
-      int span=Math.min(end-i,256-(k&255)), row=rowOf(k);
-      for(int stop=i+span;i<stop;i++,k++,row++) data[i]=table[((row&255)<<8)|(data[i]&255)];
+    for (int i = offset, end = offset + length; i < end; ) {
+      int span = Math.min(end - i, 256 - (k & 255)), row = rowOf(k);
+      for (int stop = i + span; i < stop; i++, k++, row++) {
+        data[i] = table[((row & 255) << 8) | (data[i] & 255)];
+      }
     }
     counter = k;
   }
-  @Override public void encodeInPlace(byte[] frame,int offset,int length) { transform(frame,offset,length); }
-  @Override public void decodeInPlace(byte[] frame,int offset,int length) { transform(frame,offset,length); }
+
+  @Override
+  public void encodeInPlace(byte[] frame, int offset, int length) {
+    transform(frame, offset, length);
+  }
+
+  @Override
+  public void decodeInPlace(byte[] frame, int offset, int length) {
+    transform(frame, offset, length);
+  }
 
   @Override
   public ICryptor fresh() {

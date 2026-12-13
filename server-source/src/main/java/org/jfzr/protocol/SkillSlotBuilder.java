@@ -17,183 +17,203 @@ public final class SkillSlotBuilder {
   private static final int FIRST_SLOT_INDEX = 1;
   private static final int TAG_ENTRY_MASK = -256;
 
-  private SkillSlotBuilder() {
+  private SkillSlotBuilder() {}
+
+  public static byte[] build(byte[] payload, List<String> entries) {
+    return build(payload, entries, null, null);
   }
 
-  public static byte[] build(byte[] var0, List<String> var1) {
-    return build(var0, var1, null, null);
-  }
-
-  public static byte[] buildBySlotMap(byte[] var0, Map<Integer, String> var1, String var2, String var3) {
-    if (var0 != null && var1 != null && !var1.isEmpty()) {
-      int var4 = indexOf(var0, leBytes(960240040), 0);
-      if (var4 < 0) {
+  public static byte[] buildBySlotMap(
+      byte[] payload, Map<Integer, String> lookup, String bySlotMapKey, String inputBySlotMapKey) {
+    if (payload != null && lookup != null && !lookup.isEmpty()) {
+      int currentIndexOf = indexOf(payload, leBytes(960240040), 0);
+      if (currentIndexOf < 0) {
         return null;
-      } else if (var0.length < var4 + 32) {
+      } else if (payload.length < currentIndexOf + 32) {
         return null;
       } else {
-        ByteArrayOutputStream var5 = new ByteArrayOutputStream(var0.length + 256);
+        ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(payload.length + 256);
 
         try {
-          int var6 = writeHeader(var5, var0, var2, var3);
-          if (var6 != var4 + 12) {
-            var5.write(var0, var6, var4 + 12 - var6);
+          int currentWriteHeader =
+              writeHeader(payloadStream, payload, bySlotMapKey, inputBySlotMapKey);
+          if (currentWriteHeader != currentIndexOf + 12) {
+            payloadStream.write(
+                payload, currentWriteHeader, currentIndexOf + 12 - currentWriteHeader);
           }
 
-          writeU32(var5, var1.size());
-          int var7 = 0;
+          writeU32(payloadStream, lookup.size());
+          int number = 0;
 
-          for (Entry var9 : var1.entrySet()) {
-            writeU32(var5, (Integer)var9.getKey());
-            writeU32(var5, 1418908786 + var7);
-            writeWStr(var5, "SKILL");
-            writeWStr(var5, (String)var9.getValue());
-            var7++;
+          for (Entry entry : lookup.entrySet()) {
+            writeU32(payloadStream, (Integer) entry.getKey());
+            writeU32(payloadStream, 1418908786 + number);
+            writeWStr(payloadStream, "SKILL");
+            writeWStr(payloadStream, (String) entry.getValue());
+            number++;
           }
 
-          int var11 = findTail(var0, var4);
-          if (var11 < 0) {
-            var11 = var0.length;
+          int currentFindTail = findTail(payload, currentIndexOf);
+          if (currentFindTail < 0) {
+            currentFindTail = payload.length;
           }
 
-          var5.write(var0, var11, var0.length - var11);
-        } catch (IOException var10) {
+          payloadStream.write(payload, currentFindTail, payload.length - currentFindTail);
+        } catch (IOException ioException) {
           return null;
         }
 
-        return var5.toByteArray();
+        return payloadStream.toByteArray();
       }
     } else {
       return null;
     }
   }
 
-  public static byte[] build(byte[] var0, List<String> var1, String var2, String var3) {
-    if (var0 != null && var1 != null) {
-      int var4 = indexOf(var0, leBytes(960240040), 0);
-      if (var4 < 0) {
+  public static byte[] build(
+      byte[] payload, List<String> entries, String buildKey, String inputBuildKey) {
+    if (payload != null && entries != null) {
+      int currentIndexOf = indexOf(payload, leBytes(960240040), 0);
+      if (currentIndexOf < 0) {
         return null;
-      } else if (var0.length < var4 + 32) {
+      } else if (payload.length < currentIndexOf + 32) {
         return null;
       } else {
-        ByteArrayOutputStream var5 = new ByteArrayOutputStream(var0.length + 256);
+        ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(payload.length + 256);
 
         try {
-          int var6 = writeHeader(var5, var0, var2, var3);
-          if (var6 != var4 + 12) {
-            var5.write(var0, var6, var4 + 12 - var6);
+          int currentWriteHeader = writeHeader(payloadStream, payload, buildKey, inputBuildKey);
+          if (currentWriteHeader != currentIndexOf + 12) {
+            payloadStream.write(
+                payload, currentWriteHeader, currentIndexOf + 12 - currentWriteHeader);
           }
 
-          writeU32(var5, var1.size());
+          writeU32(payloadStream, entries.size());
 
-          for (int var7 = 0; var7 < var1.size(); var7++) {
-            writeU32(var5, var7 + 1);
-            writeU32(var5, 1418908786 + var7);
-            writeWStr(var5, "SKILL");
-            writeWStr(var5, (String)var1.get(var7));
+          for (int index = 0; index < entries.size(); index++) {
+            writeU32(payloadStream, index + 1);
+            writeU32(payloadStream, 1418908786 + index);
+            writeWStr(payloadStream, "SKILL");
+            writeWStr(payloadStream, (String) entries.get(index));
           }
 
-          int var9 = findTail(var0, var4);
-          if (var9 < 0) {
-            var9 = var0.length;
+          int currentFindTail = findTail(payload, currentIndexOf);
+          if (currentFindTail < 0) {
+            currentFindTail = payload.length;
           }
 
-          var5.write(var0, var9, var0.length - var9);
-        } catch (IOException var8) {
+          payloadStream.write(payload, currentFindTail, payload.length - currentFindTail);
+        } catch (IOException ioException) {
           return null;
         }
 
-        return var5.toByteArray();
+        return payloadStream.toByteArray();
       }
     } else {
       return null;
     }
   }
 
-  private static int writeHeader(ByteArrayOutputStream var0, byte[] var1, String var2, String var3) throws IOException {
-    int var4 = 0;
-    int var5 = readU16(var1, var4);
-    var4 += 2 + var5 * 2;
-    int var6 = readU16(var1, var4);
-    var4 += 2 + var6 * 2;
-    if (var2 != null) {
-      writeWStr(var0, var2);
+  private static int writeHeader(
+      ByteArrayOutputStream payloadStream,
+      byte[] payload,
+      String writeHeaderKey,
+      String inputWriteHeaderKey)
+      throws IOException {
+    int number = 0;
+    int u16 = readU16(payload, number);
+    number += 2 + u16 * 2;
+    int currentU16 = readU16(payload, number);
+    number += 2 + currentU16 * 2;
+    if (writeHeaderKey != null) {
+      writeWStr(payloadStream, writeHeaderKey);
     } else {
-      var0.write(var1, 0, 2 + var5 * 2);
+      payloadStream.write(payload, 0, 2 + u16 * 2);
     }
 
-    if (var3 != null) {
-      writeWStr(var0, var3);
+    if (inputWriteHeaderKey != null) {
+      writeWStr(payloadStream, inputWriteHeaderKey);
     } else {
-      var0.write(var1, 2 + var5 * 2, 2 + var6 * 2);
+      payloadStream.write(payload, 2 + u16 * 2, 2 + currentU16 * 2);
     }
 
-    return var4;
+    return number;
   }
 
-  private static int findTail(byte[] var0, int var1) {
-    int var2 = var1 + 16;
+  private static int findTail(byte[] payload, int findTailIndex) {
+    int number = findTailIndex + 16;
 
-    while (var2 + 8 <= var0.length) {
-      int var3 = readU32(var0, var2 + 4);
-      if ((var3 & -256) != 1418908672) {
+    while (number + 8 <= payload.length) {
+      int u32 = readU32(payload, number + 4);
+      if ((u32 & -256) != 1418908672) {
         break;
       }
 
-      var2 += 8;
-      if (var2 + 2 > var0.length) {
+      number += 8;
+      if (number + 2 > payload.length) {
         return -1;
       }
 
-      int var4 = readU16(var0, var2);
-      var2 += 2 + var4 * 2;
-      if (var2 + 2 > var0.length) {
+      int u16 = readU16(payload, number);
+      number += 2 + u16 * 2;
+      if (number + 2 > payload.length) {
         return -1;
       }
 
-      int var5 = readU16(var0, var2);
-      var2 += 2 + var5 * 2;
+      int currentU16 = readU16(payload, number);
+      number += 2 + currentU16 * 2;
     }
 
-    return var2;
+    return number;
   }
 
-  private static void writeWStr(ByteArrayOutputStream var0, String var1) throws IOException {
-    String var2 = var1 + "\u0000";
-    var0.write(var2.length() & 0xFF);
-    var0.write(var2.length() >>> 8 & 0xFF);
-    var0.writeBytes(var2.getBytes(StandardCharsets.UTF_16LE));
+  private static void writeWStr(ByteArrayOutputStream payloadStream, String writeWStrKey)
+      throws IOException {
+    String text = writeWStrKey + "\u0000";
+    payloadStream.write(text.length() & 0xFF);
+    payloadStream.write(text.length() >>> 8 & 0xFF);
+    payloadStream.writeBytes(text.getBytes(StandardCharsets.UTF_16LE));
   }
 
-  private static void writeU32(ByteArrayOutputStream var0, int var1) throws IOException {
-    var0.write(var1 & 0xFF);
-    var0.write(var1 >>> 8 & 0xFF);
-    var0.write(var1 >>> 16 & 0xFF);
-    var0.write(var1 >>> 24 & 0xFF);
+  private static void writeU32(ByteArrayOutputStream payloadStream, int offset) throws IOException {
+    payloadStream.write(offset & 0xFF);
+    payloadStream.write(offset >>> 8 & 0xFF);
+    payloadStream.write(offset >>> 16 & 0xFF);
+    payloadStream.write(offset >>> 24 & 0xFF);
   }
 
-  private static byte[] leBytes(int var0) {
-    return new byte[]{(byte)(var0 & 0xFF), (byte)(var0 >>> 8 & 0xFF), (byte)(var0 >>> 16 & 0xFF), (byte)(var0 >>> 24 & 0xFF)};
+  private static byte[] leBytes(int leBytesIndex) {
+    return new byte[] {
+      (byte) (leBytesIndex & 0xFF),
+      (byte) (leBytesIndex >>> 8 & 0xFF),
+      (byte) (leBytesIndex >>> 16 & 0xFF),
+      (byte) (leBytesIndex >>> 24 & 0xFF)
+    };
   }
 
-  private static int readU16(byte[] var0, int var1) {
-    return var0[var1] & 0xFF | (var0[var1 + 1] & 0xFF) << 8;
+  private static int readU16(byte[] payload, int offset) {
+    return payload[offset] & 0xFF | (payload[offset + 1] & 0xFF) << 8;
   }
 
-  private static int readU32(byte[] var0, int var1) {
-    return var0[var1] & 0xFF | (var0[var1 + 1] & 0xFF) << 8 | (var0[var1 + 2] & 0xFF) << 16 | (var0[var1 + 3] & 0xFF) << 24;
+  private static int readU32(byte[] payload, int offset) {
+    return payload[offset] & 0xFF
+        | (payload[offset + 1] & 0xFF) << 8
+        | (payload[offset + 2] & 0xFF) << 16
+        | (payload[offset + 3] & 0xFF) << 24;
   }
 
-  private static int indexOf(byte[] var0, byte[] var1, int var2) {
+  private static int indexOf(byte[] index, byte[] inputIndex, int localIndex) {
     label24:
-    for (int var3 = var2; var3 + var1.length <= var0.length; var3++) {
-      for (int var4 = 0; var4 < var1.length; var4++) {
-        if (var0[var3 + var4] != var1[var4]) {
+    for (int currentIndex = localIndex;
+        currentIndex + inputIndex.length <= index.length;
+        currentIndex++) {
+      for (int index2 = 0; index2 < inputIndex.length; index2++) {
+        if (index[currentIndex + index2] != inputIndex[index2]) {
           continue label24;
         }
       }
 
-      return var3;
+      return currentIndex;
     }
 
     return -1;

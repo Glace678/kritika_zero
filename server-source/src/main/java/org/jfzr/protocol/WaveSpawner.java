@@ -15,7 +15,8 @@ import org.slf4j.LoggerFactory;
 
 public final class WaveSpawner {
   private static final Logger log = LoggerFactory.getLogger(WaveSpawner.class);
-  private static volatile String RES_ROOT = org.jfzr.config.ServerConfig.load().effectiveResourceRoot();
+  private static volatile String RES_ROOT =
+      org.jfzr.config.ServerConfig.load().effectiveResourceRoot();
   private static final Map<String, List<WaveSpawner.WaveGroup>> CACHE = new LinkedHashMap<>();
 
   public static synchronized void bindResourceRoot(String root) {
@@ -26,153 +27,198 @@ public final class WaveSpawner {
     }
   }
 
-  private WaveSpawner() {
-  }
+  private WaveSpawner() {}
 
-  public static synchronized List<WaveSpawner.WaveGroup> groups(String var0, String var1) {
-    String var2 = var0 + "/" + var1;
-    if (CACHE.containsKey(var2)) {
-      return CACHE.get(var2);
+  public static synchronized List<WaveSpawner.WaveGroup> groups(
+      String groupsKey, String inputTriggeredIndex) {
+    String text = groupsKey + "/" + inputTriggeredIndex;
+    if (CACHE.containsKey(text)) {
+      return CACHE.get(text);
     } else {
-      List var3 = parse(var0, var1);
-      CACHE.put(var2, var3);
-      return var3;
+      List currentEntries = parse(groupsKey, inputTriggeredIndex);
+      CACHE.put(text, currentEntries);
+      return currentEntries;
     }
   }
 
-  private static List<WaveSpawner.WaveGroup> parse(String var0, String var1) {
-    ArrayList var2 = new ArrayList();
+  private static List<WaveSpawner.WaveGroup> parse(String parseKey, String inputTriggeredIndex) {
+    ArrayList currentEntries = new ArrayList();
 
     try {
-      Matcher var3 = Pattern.compile("^(Ep[0-9]{2})(Stage[0-9][0-9A-Z])$").matcher(var0);
-      if (!var3.matches()) {
-        log.warn("[wave] \u65e0\u6cd5\u4ece {} \u63a8\u51fa\u5730\u56fe\u8def\u5f84", var0);
-        return var2;
+      Matcher matcher = Pattern.compile("^(Ep[0-9]{2})(Stage[0-9][0-9A-Z])$").matcher(parseKey);
+      if (!matcher.matches()) {
+        log.warn("[wave] \u65e0\u6cd5\u4ece {} \u63a8\u51fa\u5730\u56fe\u8def\u5f84", parseKey);
+        return currentEntries;
       }
 
-      Path var4 = Path.of(RES_ROOT, "Common", "Database", "Stage", var3.group(1), var3.group(2) + ".xml");
-      if (!Files.isRegularFile(var4)) {
-        log.warn("[wave] \u5730\u56fe XML \u4e0d\u5b58\u5728: {}", var4);
-        return var2;
+      Path path =
+          Path.of(
+              RES_ROOT, "Common", "Database", "Stage", matcher.group(1), matcher.group(2) + ".xml");
+      if (!Files.isRegularFile(path)) {
+        log.warn("[wave] \u5730\u56fe XML \u4e0d\u5b58\u5728: {}", path);
+        return currentEntries;
       }
 
-      byte[] var5 = Files.readAllBytes(var4);
-      String var6 = var5.length >= 2 && (var5[0] & 255) == 255 && (var5[1] & 255) == 254
-        ? new String(var5, StandardCharsets.UTF_16LE)
-        : new String(var5, StandardCharsets.UTF_8);
-      int var7 = var6.indexOf("<Id type=\"wstring\" value=\"" + var1 + "\"");
-      if (var7 < 0) {
-        log.warn("[wave] XML \u4e2d\u627e\u4e0d\u5230\u6247\u533a {}", var1);
-        return var2;
+      byte[] allBytes = Files.readAllBytes(path);
+      String text =
+          allBytes.length >= 2 && (allBytes[0] & 255) == 255 && (allBytes[1] & 255) == 254
+              ? new String(allBytes, StandardCharsets.UTF_16LE)
+              : new String(allBytes, StandardCharsets.UTF_8);
+      int indexOf = text.indexOf("<Id type=\"wstring\" value=\"" + inputTriggeredIndex + "\"");
+      if (indexOf < 0) {
+        log.warn("[wave] XML \u4e2d\u627e\u4e0d\u5230\u6247\u533a {}", inputTriggeredIndex);
+        return currentEntries;
       }
 
-      int var8 = var6.indexOf("<Id type=\"wstring\" value=\"Sector", var7 + 10);
-      String var9 = var6.substring(var7, var8 > var7 ? var8 : var6.length());
-      int var10 = var9.indexOf("<AdditionalNpcPopInfos");
-      if (var10 < 0) {
-        log.info("[wave] {} / {} \u65e0\u9644\u52a0\u7ec4", var0, var1);
-        return var2;
+      int currentIndexOf = text.indexOf("<Id type=\"wstring\" value=\"Sector", indexOf + 10);
+      String currentText =
+          text.substring(indexOf, currentIndexOf > indexOf ? currentIndexOf : text.length());
+      int localIndexOf = currentText.indexOf("<AdditionalNpcPopInfos");
+      if (localIndexOf < 0) {
+        log.info("[wave] {} / {} \u65e0\u9644\u52a0\u7ec4", parseKey, inputTriggeredIndex);
+        return currentEntries;
       }
 
-      int var11 = var9.indexOf("</AdditionalNpcPopInfos>", var10);
-      String var12 = var9.substring(var10, var11 > var10 ? var11 + 25 : var9.length());
-      ArrayList var13 = new ArrayList();
-      int var14 = 0;
-
-      while ((var14 = var12.indexOf("<item type=\"Apple::Sdb::SectorInfo::AdditionalNpcPopInfo\">", var14)) >= 0) {
-        var13.add(var14);
-        var14 += "<item type=\"Apple::Sdb::SectorInfo::AdditionalNpcPopInfo\">".length();
-      }
-
-      var13.add(var12.length());
-
-      for (int var15 = 0; var15 + 1 < var13.size(); var15++) {
-        String var16 = var12.substring((Integer)var13.get(var15), (Integer)var13.get(var15 + 1));
-        int var17 = intOf(var16, "<Count type=\"int\" value=\"(-?\\d+)\"");
-        double var18 = dblOf(var16, "<Interval type=\"float\" value=\"([-0-9.]+)\"");
-        String var20 = strOf(var16, "<DestroyedNpcId type=\"wstring\" value=\"([^\"]*)\"");
-        WaveSpawner.WaveGroup var21 = new WaveSpawner.WaveGroup(var15, var17, var18, var20);
-        ArrayList var22 = new ArrayList();
-        int var23 = 0;
-
-        while ((var23 = var16.indexOf("<item type=\"Apple::Sdb::SectorInfo::AdditionalNpcPopInfo::PopGroupInfo\">", var23)) >= 0) {
-          var22.add(var23);
-          var23 += "<item type=\"Apple::Sdb::SectorInfo::AdditionalNpcPopInfo::PopGroupInfo\">".length();
-        }
-
-        var22.add(var16.length());
-
-        for (int var24 = 0; var24 + 1 < var22.size(); var24++) {
-          String var25 = var16.substring((Integer)var22.get(var24), (Integer)var22.get(var24 + 1));
-          double var26 = dblOf(var25, "<RateValue type=\"float\" value=\"([-0-9.]+)\"");
-          List var28 = entries(var25, var26);
-          if (!var28.isEmpty()) {
-            var21.pools.add(var28);
-          }
-        }
-
-        if (!var21.pools.isEmpty()) {
-          var2.add(var21);
-        }
-
-        log.info(
-          "[wave] {} / {} \u7ec4{}: Count={} Interval={}s \u89e6\u53d1'{}' \u6c60\u6570={} \u603b\u6570={}",
-          new Object[]{var0, var1, var15, var17, var18, var20, var21.pools.size(), var21.pools.stream().mapToInt(List::size).sum()}
-        );
-      }
-    } catch (Exception var29) {
-      log.warn("[wave] \u89e3\u6790 {} / {} \u5931\u8d25: {}", new Object[]{var0, var1, var29.toString()});
+      int indexOf2 = currentText.indexOf("</AdditionalNpcPopInfos>", localIndexOf);
+      String localText =
+          currentText.substring(
+              localIndexOf, indexOf2 > localIndexOf ? indexOf2 + 25 : currentText.length());
+      parseAdditionalGroups(parseKey, inputTriggeredIndex, localText, currentEntries);
+    } catch (Exception failure) {
+      log.warn(
+          "[wave] \u89e3\u6790 {} / {} \u5931\u8d25: {}",
+          new Object[] {parseKey, inputTriggeredIndex, failure.toString()});
     }
 
-    return var2;
+    return currentEntries;
   }
 
-  private static List<WaveSpawner.WaveNpc> entries(String var0, double var1) {
-    ArrayList var3 = new ArrayList();
-    Matcher var4 = Pattern.compile(
-        "<Position type=\"float2\" value=\"\\(([-0-9.]+),([-0-9.]+)\\)\"\\s*/>\\s*<Direction type=\"float3\" value=\"\\(([-0-9.]+),([-0-9.]+),([-0-9.]+)\\)\"\\s*/>\\s*<NpcId type=\"wstring\" value=\"([^\"]+)\"\\s*/>\\s*(?:<DefaultActionId type=\"wstring\" value=\"([^\"]*)\"\\s*/>)?"
-      )
-      .matcher(var0);
+  private static void parseAdditionalGroups(
+      String parseKey,
+      String inputTriggeredIndex,
+      String localText,
+      List<WaveGroup> currentEntries) {
+    ArrayList localEntries = new ArrayList();
+    int number = 0;
 
-    while (var4.find()) {
-      String var5 = var4.group(6);
-      String var6 = var4.group(7) == null ? "" : var4.group(7);
-      float[] var7 = scaleOf(var5);
-      long var8 = hpOf(var5);
-      var3.add(
-        new WaveSpawner.WaveNpc(
-          var5,
-          Float.parseFloat(var4.group(1)),
-          Float.parseFloat(var4.group(2)),
-          Float.parseFloat(var4.group(3)),
-          Float.parseFloat(var4.group(4)),
-          Float.parseFloat(var4.group(5)),
-          var1,
-          var6,
-          var7[0],
-          var7[1],
-          var7[2],
-          var8
-        )
-      );
+    while ((number =
+            localText.indexOf(
+                "<item type=\"Apple::Sdb::SectorInfo::AdditionalNpcPopInfo\">", number))
+        >= 0) {
+      localEntries.add(number);
+      number += "<item type=\"Apple::Sdb::SectorInfo::AdditionalNpcPopInfo\">".length();
     }
 
-    return var3;
+    localEntries.add(localText.length());
+
+    for (int index = 0; index + 1 < localEntries.size(); index++) {
+      String text2 =
+          localText.substring(
+              (Integer) localEntries.get(index), (Integer) localEntries.get(index + 1));
+      WaveGroup waveGroup = parseWaveGroup(index, text2);
+      if (!waveGroup.pools.isEmpty()) {
+        currentEntries.add(waveGroup);
+      }
+
+      log.info(
+          "[wave] {} / {} \u7ec4{}: Count={} Interval={}s \u89e6\u53d1'{}' \u6c60\u6570={}"
+              + " \u603b\u6570={}",
+          new Object[] {
+            parseKey,
+            inputTriggeredIndex,
+            index,
+            waveGroup.repeatCount,
+            waveGroup.interval,
+            waveGroup.destroyedNpcId,
+            waveGroup.pools.size(),
+            waveGroup.pools.stream().mapToInt(List::size).sum()
+          });
+    }
   }
 
-  private static int intOf(String var0, String var1) {
-    Matcher var2 = Pattern.compile(var1).matcher(var0);
-    return var2.find() ? Integer.parseInt(var2.group(1)) : -1;
+  private static WaveGroup parseWaveGroup(int index, String text2) {
+    int currentIntOf = intOf(text2, "<Count type=\"int\" value=\"(-?\\d+)\"");
+    double currentDblOf = dblOf(text2, "<Interval type=\"float\" value=\"([-0-9.]+)\"");
+    String currentStrOf = strOf(text2, "<DestroyedNpcId type=\"wstring\" value=\"([^\"]*)\"");
+    WaveSpawner.WaveGroup waveGroup =
+        new WaveSpawner.WaveGroup(index, currentIntOf, currentDblOf, currentStrOf);
+    ArrayList entries2 = new ArrayList();
+    int currentNumber = 0;
+
+    while ((currentNumber =
+            text2.indexOf(
+                "<item type=\"Apple::Sdb::SectorInfo::AdditionalNpcPopInfo::PopGroupInfo\">",
+                currentNumber))
+        >= 0) {
+      entries2.add(currentNumber);
+      currentNumber +=
+          "<item type=\"Apple::Sdb::SectorInfo::AdditionalNpcPopInfo::PopGroupInfo\">".length();
+    }
+
+    entries2.add(text2.length());
+
+    for (int currentIndex = 0; currentIndex + 1 < entries2.size(); currentIndex++) {
+      String text3 =
+          text2.substring(
+              (Integer) entries2.get(currentIndex), (Integer) entries2.get(currentIndex + 1));
+      double localDblOf = dblOf(text3, "<RateValue type=\"float\" value=\"([-0-9.]+)\"");
+      List entries3 = entries(text3, localDblOf);
+      if (!entries3.isEmpty()) {
+        waveGroup.pools.add(entries3);
+      }
+    }
+
+    return waveGroup;
   }
 
-  private static double dblOf(String var0, String var1) {
-    Matcher var2 = Pattern.compile(var1).matcher(var0);
-    return var2.find() ? Double.parseDouble(var2.group(1)) : 0.0;
+  private static List<WaveSpawner.WaveNpc> entries(String entriesKey, double inputTriggeredIndex) {
+    ArrayList currentEntries = new ArrayList();
+    Matcher matcher =
+        Pattern.compile(
+                "<Position type=\"float2\""
+                    + " value=\"\\(([-0-9.]+),([-0-9.]+)\\)\"\\s*/>\\s*<Direction type=\"float3\""
+                    + " value=\"\\(([-0-9.]+),([-0-9.]+),([-0-9.]+)\\)\"\\s*/>\\s*<NpcId"
+                    + " type=\"wstring\" value=\"([^\"]+)\"\\s*/>\\s*(?:<DefaultActionId"
+                    + " type=\"wstring\" value=\"([^\"]*)\"\\s*/>)?")
+            .matcher(entriesKey);
+
+    while (matcher.find()) {
+      String group = matcher.group(6);
+      String currentGroup = matcher.group(7) == null ? "" : matcher.group(7);
+      float[] floatArray = scaleOf(group);
+      long currentHpOf = hpOf(group);
+      currentEntries.add(
+          new WaveSpawner.WaveNpc(
+              group,
+              Float.parseFloat(matcher.group(1)),
+              Float.parseFloat(matcher.group(2)),
+              Float.parseFloat(matcher.group(3)),
+              Float.parseFloat(matcher.group(4)),
+              Float.parseFloat(matcher.group(5)),
+              inputTriggeredIndex,
+              currentGroup,
+              floatArray[0],
+              floatArray[1],
+              floatArray[2],
+              currentHpOf));
+    }
+
+    return currentEntries;
   }
 
-  private static String strOf(String var0, String var1) {
-    Matcher var2 = Pattern.compile(var1).matcher(var0);
-    return var2.find() ? var2.group(1) : "";
+  private static int intOf(String intOfKey, String inputTriggeredIndex) {
+    Matcher matcher = Pattern.compile(inputTriggeredIndex).matcher(intOfKey);
+    return matcher.find() ? Integer.parseInt(matcher.group(1)) : -1;
+  }
+
+  private static double dblOf(String dblOfKey, String inputTriggeredIndex) {
+    Matcher matcher = Pattern.compile(inputTriggeredIndex).matcher(dblOfKey);
+    return matcher.find() ? Double.parseDouble(matcher.group(1)) : 0.0;
+  }
+
+  private static String strOf(String strOfKey, String inputTriggeredIndex) {
+    Matcher matcher = Pattern.compile(inputTriggeredIndex).matcher(strOfKey);
+    return matcher.find() ? matcher.group(1) : "";
   }
 
   /** Direct scalar XML fields of the identified definition, shared with the clear classifier. */
@@ -180,40 +226,91 @@ public final class WaveSpawner {
     return NpcXmlCatalog.segment(RES_ROOT, id);
   }
 
-  public static float[] scaleOf(String var0) {
-    String var1 = npcSeg(var0);
-    if (var1 == null) {
-      return new float[]{1.0F, 1.0F, 1.0F};
+  public static float[] scaleOf(String scaleOfKey) {
+    String currentNpcSeg = npcSeg(scaleOfKey);
+    if (currentNpcSeg == null) {
+      return new float[] {1.0F, 1.0F, 1.0F};
     } else {
-      Matcher var2 = Pattern.compile("<Scale type=\"float3\" value=\"\\(\\s*([-0-9.]+)\\s*,\\s*([-0-9.]+)\\s*,\\s*([-0-9.]+)\\s*\\)\"").matcher(var1);
-      return var2.find()
-        ? new float[]{Float.parseFloat(var2.group(1)), Float.parseFloat(var2.group(2)), Float.parseFloat(var2.group(3))}
-        : new float[]{1.0F, 1.0F, 1.0F};
+      Matcher matcher =
+          Pattern.compile(
+                  "<Scale type=\"float3\" value=\"\\(\\s*([-0-9.]+)\\s*,\\s*"
+                      + "([-0-9.]+)\\s*,\\s*([-0-9.]+)\\s*\\)\"")
+              .matcher(currentNpcSeg);
+      return matcher.find()
+          ? new float[] {
+            Float.parseFloat(matcher.group(1)),
+            Float.parseFloat(matcher.group(2)),
+            Float.parseFloat(matcher.group(3))
+          }
+          : new float[] {1.0F, 1.0F, 1.0F};
     }
   }
 
-  public static long hpOf(String var0) {
-    String var1 = npcSeg(var0);
-    if (var1 != null) {
-      for (String var5 : new String[]{"MaxHp", "MaxHP", "Hp"}) {
-        Matcher var6 = Pattern.compile("<" + var5 + " type=\"(?:float|int|uint32|int64)\" value=\"([0-9.]+)\"").matcher(var1);
-        if (var6.find()) {
-          return (long)Double.parseDouble(var6.group(1));
+  public static long hpOf(String hpOfKey) {
+    String currentNpcSeg = npcSeg(hpOfKey);
+    if (currentNpcSeg != null) {
+      for (String text : new String[] {"MaxHp", "MaxHP", "Hp"}) {
+        Matcher matcher =
+            Pattern.compile("<" + text + " type=\"(?:float|int|uint32|int64)\" value=\"([0-9.]+)\"")
+                .matcher(currentNpcSeg);
+        if (matcher.find()) {
+          return (long) Double.parseDouble(matcher.group(1));
         }
       }
     }
 
-    return var0 == null || !var0.startsWith("Goblin") && !var0.startsWith("BigHugeTroll") ? 270L : Long.getLong("jfzr.waveBossHp", 11076L);
+    return hpOfKey == null || !hpOfKey.startsWith("Goblin") && !hpOfKey.startsWith("BigHugeTroll")
+        ? 270L
+        : Long.getLong("jfzr.waveBossHp", 11076L);
   }
 
   public static byte[] buildCreateNpc(
-    String var0, String var1, int var2, int var3, float var4, float var5, float var6, float var7, float var8, long var9, float var11, float var12, float var13
-  ) {
-    return NpcSpawnCodec.encode(NpcSpawnCodec.wave(var0, var1, var2, var3, var4, var5, var6, var7, var8, var9, var11, var12, var13));
+      String createNpcKey,
+      String inputTriggeredIndex,
+      int inputRepeatCount,
+      int inputInterval,
+      float inputDx,
+      float inputDestroyedNpcId,
+      float inputDz,
+      float inputRate,
+      float amount,
+      long createNpcId,
+      float inputSy,
+      float inputSz,
+      float inputHp) {
+    return NpcSpawnCodec.encode(
+        NpcSpawnCodec.wave(
+            createNpcKey,
+            inputTriggeredIndex,
+            inputRepeatCount,
+            inputInterval,
+            inputDx,
+            inputDestroyedNpcId,
+            inputDz,
+            inputRate,
+            amount,
+            createNpcId,
+            inputSy,
+            inputSz,
+            inputHp));
   }
 
-  public static byte[] buildCreateNpc(WaveSpawner.WaveNpc var0, int var1, int var2) {
-    return buildCreateNpc(var0.npcId, var0.action, var1, var2, var0.x, var0.z, var0.dx, var0.dy, var0.dz, var0.hp, var0.sx, var0.sy, var0.sz);
+  public static byte[] buildCreateNpc(
+      WaveSpawner.WaveNpc waveNpc, int inputTriggeredIndex, int inputRepeatCount) {
+    return buildCreateNpc(
+        waveNpc.npcId,
+        waveNpc.action,
+        inputTriggeredIndex,
+        inputRepeatCount,
+        waveNpc.x,
+        waveNpc.z,
+        waveNpc.dx,
+        waveNpc.dy,
+        waveNpc.dz,
+        waveNpc.hp,
+        waveNpc.sx,
+        waveNpc.sy,
+        waveNpc.sz);
   }
 
   public static final class WaveGroup {
@@ -223,11 +320,15 @@ public final class WaveSpawner {
     public final String destroyedNpcId;
     public final List<List<WaveSpawner.WaveNpc>> pools = new ArrayList<>();
 
-    public WaveGroup(int var1, int var2, double var3, String var5) {
-      this.triggeredIndex = var1;
-      this.repeatCount = var2;
-      this.interval = var3;
-      this.destroyedNpcId = var5;
+    public WaveGroup(
+        int inputTriggeredIndex,
+        int inputRepeatCount,
+        double inputInterval,
+        String inputDestroyedNpcId) {
+      this.triggeredIndex = inputTriggeredIndex;
+      this.repeatCount = inputRepeatCount;
+      this.interval = inputInterval;
+      this.destroyedNpcId = inputDestroyedNpcId;
     }
 
     public boolean hasWeights() {
@@ -250,25 +351,47 @@ public final class WaveSpawner {
     public final long hp;
 
     public WaveNpc(
-      String var1, float var2, float var3, float var4, float var5, float var6, double var7, String var9, float var10, float var11, float var12, long var13
-    ) {
-      this.npcId = var1;
-      this.x = var2;
-      this.z = var3;
-      this.dx = var4;
-      this.dy = var5;
-      this.dz = var6;
-      this.rate = var7;
-      this.action = var9 == null ? "" : var9;
-      this.sx = var10;
-      this.sy = var11;
-      this.sz = var12;
-      this.hp = var13;
+        String inputNpcId,
+        float entryValue,
+        float inputEntryValue,
+        float inputDx,
+        float inputDy,
+        float inputDz,
+        double inputRate,
+        String text,
+        float inputSx,
+        float inputSy,
+        float inputSz,
+        long inputHp) {
+      this.npcId = inputNpcId;
+      this.x = entryValue;
+      this.z = inputEntryValue;
+      this.dx = inputDx;
+      this.dy = inputDy;
+      this.dz = inputDz;
+      this.rate = inputRate;
+      this.action = text == null ? "" : text;
+      this.sx = inputSx;
+      this.sy = inputSy;
+      this.sz = inputSz;
+      this.hp = inputHp;
     }
 
     @Override
     public String toString() {
-      return this.npcId + "@(" + this.x + "," + this.z + ")dir(" + this.dx + "," + this.dy + "," + this.dz + ")r=" + this.rate;
+      return this.npcId
+          + "@("
+          + this.x
+          + ","
+          + this.z
+          + ")dir("
+          + this.dx
+          + ","
+          + this.dy
+          + ","
+          + this.dz
+          + ")r="
+          + this.rate;
     }
   }
 }

@@ -18,532 +18,571 @@ public final class EquipmentCodec {
   private static final int MAP = 52878;
   private static final int PAIR_FIRST_0 = 29619;
 
-  private EquipmentCodec() {
-  }
+  private EquipmentCodec() {}
 
-  public static byte[] patchInventoryMetadata(byte[] var0, String var1, Float var2, Map<String, Float> var3) {
-    EquipmentCodec.Item var4 = parseItem(var0, 6, false);
-    if (var4.hash == 0) {
-      return var0;
+  public static byte[] patchInventoryMetadata(
+      byte[] payload,
+      String patchInventoryMetadataKey,
+      Float floatValue,
+      Map<String, Float> lookup) {
+    EquipmentCodec.Item item = parseItem(payload, 6, false);
+    if (item.hash == 0) {
+      return payload;
     } else {
-      ByteArrayOutputStream var5 = new ByteArrayOutputStream();
-      var5.write(var0, 6, 20);
-      string(var5, var1 == null ? var4.grade : var1);
-      u32(var5, Float.floatToIntBits(var2 == null ? var4.durability : var2));
-      floatMap(var5, 64627, var3 == null ? var4.status : var3);
-      return replace(var0, 6, var4.tail, var5.toByteArray());
+      ByteArrayOutputStream payloadStream = new ByteArrayOutputStream();
+      payloadStream.write(payload, 6, 20);
+      string(
+          payloadStream,
+          patchInventoryMetadataKey == null ? item.grade : patchInventoryMetadataKey);
+      u32(payloadStream, Float.floatToIntBits(floatValue == null ? item.durability : floatValue));
+      floatMap(payloadStream, 64627, lookup == null ? item.status : lookup);
+      return replace(payload, 6, item.tail, payloadStream.toByteArray());
     }
   }
 
-  public static EquipmentCodec.ItemView readInventoryItem(byte[] var0) {
-    return view(parseItem(var0, 6, false));
+  public static EquipmentCodec.ItemView readInventoryItem(byte[] payload) {
+    return view(parseItem(payload, 6, false));
   }
 
-  public static byte[] patchInventoryEnhanceLevel(byte[] var0, int var1) {
-    if (var1 < 0) {
+  public static byte[] patchInventoryEnhanceLevel(
+      byte[] payload, int patchInventoryEnhanceLevelIndex) {
+    if (patchInventoryEnhanceLevelIndex < 0) {
       throw new IllegalArgumentException("Negative inventory enhancement level");
     } else {
-      int var2 = enhanceLevelOffset(var0, 6);
-      byte[] var3 = (byte[])var0.clone();
+      int currentEnhanceLevelOffset = enhanceLevelOffset(payload, 6);
+      byte[] clone = (byte[]) payload.clone();
 
-      for (int var4 = 0; var4 < 4; var4++) {
-        var3[var2 + var4] = (byte)(var1 >>> 8 * var4);
+      for (int index = 0; index < 4; index++) {
+        clone[currentEnhanceLevelOffset + index] =
+            (byte) (patchInventoryEnhanceLevelIndex >>> 8 * index);
       }
 
-      return var3;
+      return clone;
     }
   }
 
-  public static int itemEnhanceLevel(byte[] var0, int var1) {
-    return new EquipmentCodec.Cursor(var0, enhanceLevelOffset(var0, var1)).u32();
+  public static int itemEnhanceLevel(byte[] payload, int itemEnhanceLevelIndex) {
+    return new EquipmentCodec.Cursor(payload, enhanceLevelOffset(payload, itemEnhanceLevelIndex))
+        .u32();
   }
 
-  private static int enhanceLevelOffset(byte[] var0, int var1) {
-    EquipmentCodec.Cursor var2 = new EquipmentCodec.Cursor(var0, var1);
-    var2.expectU16(24720);
-    var2.skip(2);
-    if (var2.u32() == 0) {
-      throw var2.error("Empty Item has no enhancement level");
+  private static int enhanceLevelOffset(byte[] payload, int enhanceLevelOffsetIndex) {
+    EquipmentCodec.Cursor cursor = new EquipmentCodec.Cursor(payload, enhanceLevelOffsetIndex);
+    cursor.expectU16(24720);
+    cursor.skip(2);
+    if (cursor.u32() == 0) {
+      throw cursor.error("Empty Item has no enhancement level");
     } else {
-      var2.skip(12);
-      var2.string();
-      var2.skip(4);
-      var2.floatMap(64627);
-      var2.floatMap(57430);
-      var2.emptyContainer(35605, 14652);
-      var2.emptyContainer(10973, 52878);
-      var2.emptyContainer(25700, 14652);
-      var2.emptyContainer(51167, 14652);
-      return var2.position;
+      cursor.skip(12);
+      cursor.string();
+      cursor.skip(4);
+      cursor.floatMap(64627);
+      cursor.floatMap(57430);
+      cursor.emptyContainer(35605, 14652);
+      cursor.emptyContainer(10973, 52878);
+      cursor.emptyContainer(25700, 14652);
+      cursor.emptyContainer(51167, 14652);
+      return cursor.position;
     }
   }
 
-  public static byte[] patchPlayerItems(byte[] var0, EquipmentCodec.Weapon var1) {
-    int var2 = playerMainItem(var0);
-    EquipmentCodec.Item var3 = parseItem(var0, var2, true);
-    byte[] var4 = encodeItem(var1);
-    return replace(var0, var2, var3.end, var4);
+  public static byte[] patchPlayerItems(byte[] payload, EquipmentCodec.Weapon inputWeapon) {
+    int currentPlayerMainItem = playerMainItem(payload);
+    EquipmentCodec.Item item = parseItem(payload, currentPlayerMainItem, true);
+    byte[] currentEncodeItem = encodeItem(inputWeapon);
+    return replace(payload, currentPlayerMainItem, item.end, currentEncodeItem);
   }
 
-  public static byte[] patchPlayerEquipment(byte[] var0, Map<Integer, EquipmentCodec.Weapon> var1) {
-    EquipmentCodec.Cursor var2 = new EquipmentCodec.Cursor(var0, 0);
-    var2.string();
-    var2.string();
-    var2.tag(2768, 14652);
-    if (var2.count() != 4) {
-      throw var2.error("Unexpected PlayerItems group count");
+  public static byte[] patchPlayerEquipment(
+      byte[] payload, Map<Integer, EquipmentCodec.Weapon> weaponByKey) {
+    EquipmentCodec.Cursor cursor = new EquipmentCodec.Cursor(payload, 0);
+    cursor.string();
+    cursor.string();
+    cursor.tag(2768, 14652);
+    if (cursor.count() != 4) {
+      throw cursor.error("Unexpected PlayerItems group count");
     } else {
-      var2.tag(21346, 14652);
-      int var3 = var2.count();
-      int var4 = var2.position;
+      cursor.tag(21346, 14652);
+      int currentCount = cursor.count();
+      int number = cursor.position;
 
-      for (int var6 : var1.keySet()) {
-        if (var6 < 0 || var6 >= var3) {
-          throw var2.error("Equipped slot exceeds native BASIC array");
+      for (int currentNumber : weaponByKey.keySet()) {
+        if (currentNumber < 0 || currentNumber >= currentCount) {
+          throw cursor.error("Equipped slot exceeds native BASIC array");
         }
       }
 
-      for (int var7 = 0; var7 < var3; var7++) {
-        var2.expectU16(OpcodeHash.hash16("item_" + var7));
-        var2.position = parseItem(var0, var2.position, true).end;
+      for (int index = 0; index < currentCount; index++) {
+        cursor.expectU16(OpcodeHash.hash16("item_" + index));
+        cursor.position = parseItem(payload, cursor.position, true).end;
       }
 
-      ByteArrayOutputStream var8 = new ByteArrayOutputStream();
+      ByteArrayOutputStream payloadStream = new ByteArrayOutputStream();
 
-      for (int var9 = 0; var9 < var3; var9++) {
-        u16(var8, OpcodeHash.hash16("item_" + var9));
-        var8.writeBytes(encodeItem((EquipmentCodec.Weapon)var1.get(var9)));
+      for (int currentIndex = 0; currentIndex < currentCount; currentIndex++) {
+        u16(payloadStream, OpcodeHash.hash16("item_" + currentIndex));
+        payloadStream.writeBytes(encodeItem((EquipmentCodec.Weapon) weaponByKey.get(currentIndex)));
       }
 
-      return replace(var0, var4, var2.position, var8.toByteArray());
+      return replace(payload, number, cursor.position, payloadStream.toByteArray());
     }
   }
 
-  public static byte[] patchSetEquipmentSlots(byte[] var0, Map<Integer, EquipmentCodec.Weapon> var1) {
-    EquipmentCodec.Cursor var2 = setEquipmentMap(var0);
-    int var3 = var2.position;
-    int var4 = setEquipmentTrailer(var0);
-    var2.count();
-    ByteArrayOutputStream var5 = new ByteArrayOutputStream();
-    var5.write(var0, 0, var3);
-    u32(var5, var1.size());
-    int var6 = 0;
+  public static byte[] patchSetEquipmentSlots(
+      byte[] payload, Map<Integer, EquipmentCodec.Weapon> weaponByKey) {
+    EquipmentCodec.Cursor cursor = setEquipmentMap(payload);
+    int number = cursor.position;
+    int currentSetEquipmentTrailer = setEquipmentTrailer(payload);
+    cursor.count();
+    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream();
+    payloadStream.write(payload, 0, number);
+    u32(payloadStream, weaponByKey.size());
+    int currentNumber = 0;
 
-    for (Entry var8 : (java.lang.Iterable<Entry>)(java.lang.Iterable<?>)(new TreeMap(var1).entrySet())) {
-      if ((Integer)var8.getKey() < 0 || (Integer)var8.getKey() > 65535) {
+    for (Entry currentEntry :
+        (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (new TreeMap(weaponByKey).entrySet())) {
+      if ((Integer) currentEntry.getKey() < 0 || (Integer) currentEntry.getKey() > 65535) {
         throw new IllegalArgumentException("Invalid equipment slot");
       }
 
-      u16(var5, OpcodeHash.hash16("item_first_" + var6));
-      u16(var5, 45978);
-      u16(var5, 0);
-      u16(var5, (Integer)var8.getKey());
-      u16(var5, OpcodeHash.hash16("item_second_" + var6++));
-      var5.writeBytes(encodeItem((EquipmentCodec.Weapon)var8.getValue()));
+      u16(payloadStream, OpcodeHash.hash16("item_first_" + currentNumber));
+      u16(payloadStream, 45978);
+      u16(payloadStream, 0);
+      u16(payloadStream, (Integer) currentEntry.getKey());
+      u16(payloadStream, OpcodeHash.hash16("item_second_" + currentNumber++));
+      payloadStream.writeBytes(encodeItem((EquipmentCodec.Weapon) currentEntry.getValue()));
     }
 
-    var5.write(var0, var4, var0.length - var4);
-    return var5.toByteArray();
+    payloadStream.write(
+        payload, currentSetEquipmentTrailer, payload.length - currentSetEquipmentTrailer);
+    return payloadStream.toByteArray();
   }
 
-  public static String equipmentChangeType(byte[] var0) {
-    EquipmentCodec.Cursor var1 = new EquipmentCodec.Cursor(var0, 0);
-    var1.string();
-    var1.skip(4);
-    return var1.string();
+  public static String equipmentChangeType(byte[] payload) {
+    EquipmentCodec.Cursor cursor = new EquipmentCodec.Cursor(payload, 0);
+    cursor.string();
+    cursor.skip(4);
+    return cursor.string();
   }
 
-  public static byte[] equipmentChange(byte[] var0, String var1, Map<Integer, EquipmentCodec.Weapon> var2) {
-    if (!var1.equals("EQUIP") && !var1.equals("UNEQUIP") && !var1.equals("INVALIDATE")) {
+  public static byte[] equipmentChange(
+      byte[] payload, String inputKey, Map<Integer, EquipmentCodec.Weapon> weaponByKey) {
+    if (!inputKey.equals("EQUIP")
+        && !inputKey.equals("UNEQUIP")
+        && !inputKey.equals("INVALIDATE")) {
       throw new IllegalArgumentException("Unsupported equipment change");
     } else {
-      EquipmentCodec.Cursor var3 = new EquipmentCodec.Cursor(var0, 0);
-      var3.string();
-      var3.skip(4);
-      int var4 = var3.position;
-      var3.string();
-      ByteArrayOutputStream var5 = new ByteArrayOutputStream();
-      string(var5, var1);
-      return patchSetEquipmentSlots(replace(var0, var4, var3.position, var5.toByteArray()), var2);
+      EquipmentCodec.Cursor cursor = new EquipmentCodec.Cursor(payload, 0);
+      cursor.string();
+      cursor.skip(4);
+      int number = cursor.position;
+      cursor.string();
+      ByteArrayOutputStream payloadStream = new ByteArrayOutputStream();
+      string(payloadStream, inputKey);
+      return patchSetEquipmentSlots(
+          replace(payload, number, cursor.position, payloadStream.toByteArray()), weaponByKey);
     }
   }
 
-  public static byte[] patchSetEquipment(byte[] var0, EquipmentCodec.Weapon var1) {
-    EquipmentCodec.Cursor var2 = setEquipmentMap(var0);
-    int var3 = setEquipmentTrailer(var0);
-    int var4 = var2.position;
-    int var5 = var2.count();
-    if (var5 >= 0 && var5 <= 1) {
-      if (var5 == 1) {
-        var2.tag(29619, 45978);
-        if (var2.u32() != 0) {
-          throw var2.error("Expected main weapon enum key");
+  public static byte[] patchSetEquipment(byte[] payload, EquipmentCodec.Weapon inputWeapon) {
+    EquipmentCodec.Cursor cursor = setEquipmentMap(payload);
+    int currentSetEquipmentTrailer = setEquipmentTrailer(payload);
+    int number = cursor.position;
+    int currentCount = cursor.count();
+    if (currentCount >= 0 && currentCount <= 1) {
+      if (currentCount == 1) {
+        cursor.tag(29619, 45978);
+        if (cursor.u32() != 0) {
+          throw cursor.error("Expected main weapon enum key");
         }
 
-        var2.expectU16(54386);
-        int var6 = var2.position;
-        EquipmentCodec.Item var7 = parseItem(var0, var6, false);
-        if (var7.tail > var3) {
-          throw var2.error("Item overlaps SetEquipment trailer");
+        cursor.expectU16(54386);
+        int currentNumber = cursor.position;
+        EquipmentCodec.Item item = parseItem(payload, currentNumber, false);
+        if (item.tail > currentSetEquipmentTrailer) {
+          throw cursor.error("Item overlaps SetEquipment trailer");
         }
-      } else if (var2.position != var3) {
-        throw var2.error("Unexpected data in empty equipment map");
+      } else if (cursor.position != currentSetEquipmentTrailer) {
+        throw cursor.error("Unexpected data in empty equipment map");
       }
 
-      ByteArrayOutputStream var8 = new ByteArrayOutputStream(var0.length + 128);
-      var8.write(var0, 0, var4);
-      u32(var8, var1 == null ? 0 : 1);
-      if (var1 != null) {
-        u16(var8, 29619);
-        u16(var8, 45978);
-        u32(var8, 0);
-        u16(var8, 54386);
-        var8.writeBytes(encodeItem(var1));
+      ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(payload.length + 128);
+      payloadStream.write(payload, 0, number);
+      u32(payloadStream, inputWeapon == null ? 0 : 1);
+      if (inputWeapon != null) {
+        u16(payloadStream, 29619);
+        u16(payloadStream, 45978);
+        u32(payloadStream, 0);
+        u16(payloadStream, 54386);
+        payloadStream.writeBytes(encodeItem(inputWeapon));
       }
 
-      var8.write(var0, var3, var0.length - var3);
-      return var8.toByteArray();
+      payloadStream.write(
+          payload, currentSetEquipmentTrailer, payload.length - currentSetEquipmentTrailer);
+      return payloadStream.toByteArray();
     } else {
-      throw var2.error("Unsupported multi-slot SetEquipment template");
+      throw cursor.error("Unsupported multi-slot SetEquipment template");
     }
   }
 
-  public static EquipmentCodec.ItemView readPlayerMainWeapon(byte[] var0) {
-    return view(parseItem(var0, playerMainItem(var0), true));
+  public static EquipmentCodec.ItemView readPlayerMainWeapon(byte[] payload) {
+    return view(parseItem(payload, playerMainItem(payload), true));
   }
 
-  public static EquipmentCodec.ItemView readSetEquipmentMainWeapon(byte[] var0) {
-    return readSetEquipmentItems(var0).get(0);
+  public static EquipmentCodec.ItemView readSetEquipmentMainWeapon(byte[] payload) {
+    return readSetEquipmentItems(payload).get(0);
   }
 
-  public static Map<Integer, EquipmentCodec.ItemView> readSetEquipmentItems(byte[] var0) {
-    EquipmentCodec.Cursor var1 = setEquipmentMap(var0);
-    int var2 = setEquipmentTrailer(var0);
-    int var3 = var1.count();
-    LinkedHashMap var4 = new LinkedHashMap();
+  public static Map<Integer, EquipmentCodec.ItemView> readSetEquipmentItems(byte[] payload) {
+    EquipmentCodec.Cursor cursor = setEquipmentMap(payload);
+    int currentSetEquipmentTrailer = setEquipmentTrailer(payload);
+    int currentCount = cursor.count();
+    LinkedHashMap orderedLookup = new LinkedHashMap();
 
-    for (int var5 = 0; var5 < var3; var5++) {
-      var1.tag(OpcodeHash.hash16("item_first_" + var5), 45978);
-      if (var1.u16() != 0) {
-        throw var1.error("Unsupported equipment tab");
+    for (int index = 0; index < currentCount; index++) {
+      cursor.tag(OpcodeHash.hash16("item_first_" + index), 45978);
+      if (cursor.u16() != 0) {
+        throw cursor.error("Unsupported equipment tab");
       }
 
-      int var6 = var1.u16();
-      var1.expectU16(OpcodeHash.hash16("item_second_" + var5));
-      EquipmentCodec.Item var7 = parseItem(var0, var1.position, var3 != 1);
-      var1.position = var3 == 1 ? var2 : var7.end;
-      if (var4.containsKey(var6)) {
-        throw var1.error("Duplicate equipment slot");
+      int currentU16 = cursor.u16();
+      cursor.expectU16(OpcodeHash.hash16("item_second_" + index));
+      EquipmentCodec.Item item = parseItem(payload, cursor.position, currentCount != 1);
+      cursor.position = currentCount == 1 ? currentSetEquipmentTrailer : item.end;
+      if (orderedLookup.containsKey(currentU16)) {
+        throw cursor.error("Duplicate equipment slot");
       }
 
-      var4.put(var6, view(var7));
+      orderedLookup.put(currentU16, view(item));
     }
 
-    if (var1.position != var2) {
-      throw var1.error("Item overlaps SetEquipment trailer");
+    if (cursor.position != currentSetEquipmentTrailer) {
+      throw cursor.error("Item overlaps SetEquipment trailer");
     } else {
-      return Collections.unmodifiableMap(var4);
+      return Collections.unmodifiableMap(orderedLookup);
     }
   }
 
-  public static Map<Integer, EquipmentCodec.ItemView> readPlayerEquipment(byte[] var0) {
-    EquipmentCodec.Cursor var1 = new EquipmentCodec.Cursor(var0, 0);
-    var1.string();
-    var1.string();
-    var1.tag(2768, 14652);
-    if (var1.count() != 4) {
-      throw var1.error("Unexpected PlayerItems group count");
+  public static Map<Integer, EquipmentCodec.ItemView> readPlayerEquipment(byte[] payload) {
+    EquipmentCodec.Cursor cursor = new EquipmentCodec.Cursor(payload, 0);
+    cursor.string();
+    cursor.string();
+    cursor.tag(2768, 14652);
+    if (cursor.count() != 4) {
+      throw cursor.error("Unexpected PlayerItems group count");
     } else {
-      var1.tag(21346, 14652);
-      int var2 = var1.count();
-      LinkedHashMap var3 = new LinkedHashMap();
+      cursor.tag(21346, 14652);
+      int currentCount = cursor.count();
+      LinkedHashMap orderedLookup = new LinkedHashMap();
 
-      for (int var4 = 0; var4 < var2; var4++) {
-        var1.expectU16(OpcodeHash.hash16("item_" + var4));
-        EquipmentCodec.Item var5 = parseItem(var0, var1.position, true);
-        var1.position = var5.end;
-        if (var5.hash != 0) {
-          var3.put(var4, view(var5));
+      for (int index = 0; index < currentCount; index++) {
+        cursor.expectU16(OpcodeHash.hash16("item_" + index));
+        EquipmentCodec.Item item = parseItem(payload, cursor.position, true);
+        cursor.position = item.end;
+        if (item.hash != 0) {
+          orderedLookup.put(index, view(item));
         }
       }
 
-      return Collections.unmodifiableMap(var3);
+      return Collections.unmodifiableMap(orderedLookup);
     }
   }
 
-  private static EquipmentCodec.ItemView view(EquipmentCodec.Item var0) {
-    return var0.hash == 0 ? null : new EquipmentCodec.ItemView(var0.hash, var0.serial, var0.stackCount, var0.grade, var0.durability, var0.status);
+  private static EquipmentCodec.ItemView view(EquipmentCodec.Item item) {
+    return item.hash == 0
+        ? null
+        : new EquipmentCodec.ItemView(
+            item.hash, item.serial, item.stackCount, item.grade, item.durability, item.status);
   }
 
-  private static int playerMainItem(byte[] var0) {
-    EquipmentCodec.Cursor var1 = new EquipmentCodec.Cursor(var0, 0);
-    var1.string();
-    var1.string();
-    var1.tag(2768, 14652);
-    if (var1.count() != 4) {
-      throw var1.error("Unexpected PlayerItems group count");
+  private static int playerMainItem(byte[] payload) {
+    EquipmentCodec.Cursor cursor = new EquipmentCodec.Cursor(payload, 0);
+    cursor.string();
+    cursor.string();
+    cursor.tag(2768, 14652);
+    if (cursor.count() != 4) {
+      throw cursor.error("Unexpected PlayerItems group count");
     } else {
-      var1.tag(21346, 14652);
-      if (var1.count() < 1) {
-        throw var1.error("PlayerItems has no main weapon field");
+      cursor.tag(21346, 14652);
+      if (cursor.count() < 1) {
+        throw cursor.error("PlayerItems has no main weapon field");
       } else {
-        var1.expectU16(21346);
-        return var1.position;
+        cursor.expectU16(21346);
+        return cursor.position;
       }
     }
   }
 
-  private static EquipmentCodec.Cursor setEquipmentMap(byte[] var0) {
-    EquipmentCodec.Cursor var1 = new EquipmentCodec.Cursor(var0, 0);
-    var1.string();
-    var1.skip(4);
-    if (!Set.of("INVALIDATE", "EQUIP", "UNEQUIP").contains(var1.string())) {
-      throw var1.error("Unsupported equipment change type");
+  private static EquipmentCodec.Cursor setEquipmentMap(byte[] payload) {
+    EquipmentCodec.Cursor cursor = new EquipmentCodec.Cursor(payload, 0);
+    cursor.string();
+    cursor.skip(4);
+    if (!Set.of("INVALIDATE", "EQUIP", "UNEQUIP").contains(cursor.string())) {
+      throw cursor.error("Unsupported equipment change type");
     } else {
-      var1.tag(61345, 52878);
-      return var1;
+      cursor.tag(61345, 52878);
+      return cursor;
     }
   }
 
-  private static int setEquipmentTrailer(byte[] var0) {
-    if (var0 != null && var0.length >= 24) {
-      int var1 = var0.length - 24;
-      EquipmentCodec.Cursor var2 = new EquipmentCodec.Cursor(var0, var1);
-      var2.emptyContainer(22244, 52878);
-      var2.emptyContainer(35485, 52878);
-      var2.emptyContainer(33066, 14652);
-      return var1;
+  private static int setEquipmentTrailer(byte[] payload) {
+    if (payload != null && payload.length >= 24) {
+      int number = payload.length - 24;
+      EquipmentCodec.Cursor cursor = new EquipmentCodec.Cursor(payload, number);
+      cursor.emptyContainer(22244, 52878);
+      cursor.emptyContainer(35485, 52878);
+      cursor.emptyContainer(33066, 14652);
+      return number;
     } else {
       throw new IllegalArgumentException("Truncated SetEquipment trailer");
     }
   }
 
-  private static EquipmentCodec.Item parseItem(byte[] var0, int var1, boolean var2) {
-    EquipmentCodec.Cursor var3 = new EquipmentCodec.Cursor(var0, var1);
-    var3.expectU16(24720);
-    int var4 = var3.u16();
-    int var5 = var3.u32();
-    if (var5 == 0) {
-      return new EquipmentCodec.Item(var1, var3.position, var4, 0, 0L, 0, null, 0.0F, Map.of(), var3.position);
-    } else {
-      long var6 = var3.u64();
-      int var8 = var3.u32();
-      String var9 = var3.string();
-      float var10 = var3.f32();
-      Map var11 = var3.floatMap(64627);
-      int var12 = var3.position;
-      if (var2) {
-        if (var4 != 0) {
-          throw var3.error("Unsupported optional PlayerItems fields");
-        } else {
-          var3.floatMap(57430);
-          var3.emptyContainer(35605, 14652);
-          var3.emptyContainer(10973, 52878);
-          var3.emptyContainer(25700, 14652);
-          var3.emptyContainer(51167, 14652);
-          var3.skip(4);
-          var3.emptyContainer(43268, 14652);
-          var3.emptyContainer(48452, 14652);
-          var3.emptyContainer(58331, 52878);
-          var3.skip(9);
-          var3.tag(26014, 30425);
-          var3.skip(8);
-          var3.string();
-          var3.string();
-          var3.tag(38558, 30425);
-          var3.skip(8);
-          var3.skip(1);
-          var3.string();
-          var3.string();
-          var3.emptyContainer(48823, 52878);
-          var3.skip(5);
-          var3.string();
-          return new EquipmentCodec.Item(var1, var3.position, var4, var5, var6, var8, var9, var10, var11, var12);
-        }
-      } else {
-        return new EquipmentCodec.Item(var1, var0.length, var4, var5, var6, var8, var9, var10, var11, var12);
+  private static EquipmentCodec.Item parseItem(
+      byte[] payload, int inputBody, boolean inputPosition) {
+    EquipmentCodec.Cursor cursor = new EquipmentCodec.Cursor(payload, inputBody);
+    cursor.expectU16(24720);
+    int currentU16 = cursor.u16();
+    int currentU32 = cursor.u32();
+    if (currentU32 == 0) {
+      return new EquipmentCodec.Item(
+          inputBody, cursor.position, currentU16, 0, 0L, 0, null, 0.0F, Map.of(), cursor.position);
+    }
+    long currentU64 = cursor.u64();
+    int localU32 = cursor.u32();
+    String currentString = cursor.string();
+    float currentF32 = cursor.f32();
+    Map lookup = cursor.floatMap(64627);
+    int number = cursor.position;
+    if (inputPosition) {
+      if (currentU16 != 0) {
+        throw cursor.error("Unsupported optional PlayerItems fields");
       }
+      readPlayerItemTrailer(cursor);
+    }
+    return new EquipmentCodec.Item(
+        inputBody,
+        inputPosition ? cursor.position : payload.length,
+        currentU16,
+        currentU32,
+        currentU64,
+        localU32,
+        currentString,
+        currentF32,
+        lookup,
+        number);
+  }
+
+  private static void readPlayerItemTrailer(Cursor cursor) {
+    cursor.floatMap(57430);
+    cursor.emptyContainer(35605, 14652);
+    cursor.emptyContainer(10973, 52878);
+    cursor.emptyContainer(25700, 14652);
+    cursor.emptyContainer(51167, 14652);
+    cursor.skip(4);
+    cursor.emptyContainer(43268, 14652);
+    cursor.emptyContainer(48452, 14652);
+    cursor.emptyContainer(58331, 52878);
+    cursor.skip(9);
+    cursor.tag(26014, 30425);
+    cursor.skip(8);
+    cursor.string();
+    cursor.string();
+    cursor.tag(38558, 30425);
+    cursor.skip(8);
+    cursor.skip(1);
+    cursor.string();
+    cursor.string();
+    cursor.emptyContainer(48823, 52878);
+    cursor.skip(5);
+    cursor.string();
+  }
+
+  public static byte[] encodeItem(EquipmentCodec.Weapon inputWeapon) {
+    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream();
+    u16(payloadStream, 24720);
+    if (inputWeapon == null) {
+      u16(payloadStream, 0);
+      u32(payloadStream, 0);
+      return payloadStream.toByteArray();
+    } else {
+      u16(payloadStream, 0);
+      u32(payloadStream, inputWeapon.itemHash);
+      u32(payloadStream, (int) inputWeapon.serial);
+      u32(payloadStream, (int) (inputWeapon.serial >>> 32));
+      u32(payloadStream, inputWeapon.stackCount);
+      string(payloadStream, inputWeapon.grade);
+      u32(payloadStream, Float.floatToIntBits(inputWeapon.durability));
+      floatMap(payloadStream, 64627, inputWeapon.status);
+      floatMap(payloadStream, 57430, inputWeapon.enhanceFactors);
+      empty(payloadStream, 35605, 14652);
+      empty(payloadStream, 10973, 52878);
+      empty(payloadStream, 25700, 14652);
+      empty(payloadStream, 51167, 14652);
+      u32(payloadStream, inputWeapon.enhanceLevel);
+      empty(payloadStream, 43268, 14652);
+      empty(payloadStream, 48452, 14652);
+      empty(payloadStream, 58331, 52878);
+      payloadStream.write(0);
+      payloadStream.write(0);
+      payloadStream.write(0);
+      payloadStream.write(1);
+      u32(payloadStream, 0);
+      payloadStream.write(0);
+      dateTime(payloadStream, 26014, 15778454400000000L);
+      string(payloadStream, "");
+      string(payloadStream, "UNDEFINED");
+      dateTime(payloadStream, 38558, 271389657600000000L);
+      payloadStream.write(0);
+      string(payloadStream, "");
+      string(payloadStream, "");
+      empty(payloadStream, 48823, 52878);
+      u32(payloadStream, Float.floatToIntBits(inputWeapon.maxDurability));
+      payloadStream.write(0);
+      string(payloadStream, "NONE");
+      return payloadStream.toByteArray();
     }
   }
 
-  public static byte[] encodeItem(EquipmentCodec.Weapon var0) {
-    ByteArrayOutputStream var1 = new ByteArrayOutputStream();
-    u16(var1, 24720);
-    if (var0 == null) {
-      u16(var1, 0);
-      u32(var1, 0);
-      return var1.toByteArray();
-    } else {
-      u16(var1, 0);
-      u32(var1, var0.itemHash);
-      u32(var1, (int)var0.serial);
-      u32(var1, (int)(var0.serial >>> 32));
-      u32(var1, var0.stackCount);
-      string(var1, var0.grade);
-      u32(var1, Float.floatToIntBits(var0.durability));
-      floatMap(var1, 64627, var0.status);
-      floatMap(var1, 57430, var0.enhanceFactors);
-      empty(var1, 35605, 14652);
-      empty(var1, 10973, 52878);
-      empty(var1, 25700, 14652);
-      empty(var1, 51167, 14652);
-      u32(var1, var0.enhanceLevel);
-      empty(var1, 43268, 14652);
-      empty(var1, 48452, 14652);
-      empty(var1, 58331, 52878);
-      var1.write(0);
-      var1.write(0);
-      var1.write(0);
-      var1.write(1);
-      u32(var1, 0);
-      var1.write(0);
-      dateTime(var1, 26014, 15778454400000000L);
-      string(var1, "");
-      string(var1, "UNDEFINED");
-      dateTime(var1, 38558, 271389657600000000L);
-      var1.write(0);
-      string(var1, "");
-      string(var1, "");
-      empty(var1, 48823, 52878);
-      u32(var1, Float.floatToIntBits(var0.maxDurability));
-      var1.write(0);
-      string(var1, "NONE");
-      return var1.toByteArray();
+  private static void empty(ByteArrayOutputStream payloadStream, int inputBody, int inputPosition) {
+    u16(payloadStream, inputBody);
+    u16(payloadStream, inputPosition);
+    u32(payloadStream, 0);
+  }
+
+  private static void floatMap(
+      ByteArrayOutputStream payloadStream, int inputBody, Map<String, Float> inputPosition) {
+    u16(payloadStream, inputBody);
+    u16(payloadStream, 52878);
+    u32(payloadStream, inputPosition.size());
+    inputPosition.forEach(
+        (floatMapKey, floatValue) -> {
+          string(payloadStream, floatMapKey);
+          u32(payloadStream, Float.floatToIntBits(floatValue));
+        });
+  }
+
+  private static void dateTime(
+      ByteArrayOutputStream payloadStream, int inputBody, long inputPosition) {
+    u16(payloadStream, inputBody);
+    u16(payloadStream, 30425);
+    u32(payloadStream, (int) inputPosition);
+    u32(payloadStream, (int) (inputPosition >>> 32));
+  }
+
+  private static byte[] replace(
+      byte[] payload, int inputBody, int inputPosition, byte[] inputPayload) {
+    ByteArrayOutputStream payloadStream =
+        new ByteArrayOutputStream(
+            payload.length - (inputPosition - inputBody) + inputPayload.length);
+    payloadStream.write(payload, 0, inputBody);
+    payloadStream.writeBytes(inputPayload);
+    payloadStream.write(payload, inputPosition, payload.length - inputPosition);
+    return payloadStream.toByteArray();
+  }
+
+  private static void u16(ByteArrayOutputStream payloadStream, int inputBody) {
+    payloadStream.write(inputBody & 0xFF);
+    payloadStream.write(inputBody >>> 8 & 0xFF);
+  }
+
+  private static void u32(ByteArrayOutputStream payloadStream, int inputBody) {
+    u16(payloadStream, inputBody);
+    u16(payloadStream, inputBody >>> 16);
+  }
+
+  private static void string(ByteArrayOutputStream payloadStream, String inputBody) {
+    u16(payloadStream, inputBody.length() + 1);
+    payloadStream.writeBytes(inputBody.getBytes(StandardCharsets.UTF_16LE));
+    u16(payloadStream, 0);
+  }
+
+  public static byte[] rewriteItemStatus(byte[] payload, Map<String, Float> inputBody) {
+    if (payload == null || inputBody == null || inputBody.isEmpty()) {
+      return payload;
     }
-  }
+    int number = -1;
 
-  private static void empty(ByteArrayOutputStream var0, int var1, int var2) {
-    u16(var0, var1);
-    u16(var0, var2);
-    u32(var0, 0);
-  }
+    for (int index = 0; index + 8 <= payload.length; index++) {
+      if ((payload[index] & 255) == 115
+          && (payload[index + 1] & 255) == 252
+          && (payload[index + 2] & 255) == 142
+          && (payload[index + 3] & 255) == 206) {
+        number = index;
+        break;
+      }
+    }
 
-  private static void floatMap(ByteArrayOutputStream var0, int var1, Map<String, Float> var2) {
-    u16(var0, var1);
-    u16(var0, 52878);
-    u32(var0, var2.size());
-    var2.forEach((var1x, var2x) -> {
-      string(var0, var1x);
-      u32(var0, Float.floatToIntBits(var2x));
-    });
-  }
+    if (number < 0) {
+      return payload;
+    }
+    byte[] clone = (byte[]) payload.clone();
+    int currentIndex =
+        clone[number + 4] & 255
+            | (clone[number + 5] & 255) << 8
+            | (clone[number + 6] & 255) << 16
+            | (clone[number + 7] & 255) << 24;
+    int localIndex = number + 8;
 
-  private static void dateTime(ByteArrayOutputStream var0, int var1, long var2) {
-    u16(var0, var1);
-    u16(var0, 30425);
-    u32(var0, (int)var2);
-    u32(var0, (int)(var2 >>> 32));
-  }
-
-  private static byte[] replace(byte[] var0, int var1, int var2, byte[] var3) {
-    ByteArrayOutputStream var4 = new ByteArrayOutputStream(var0.length - (var2 - var1) + var3.length);
-    var4.write(var0, 0, var1);
-    var4.writeBytes(var3);
-    var4.write(var0, var2, var0.length - var2);
-    return var4.toByteArray();
-  }
-
-  private static void u16(ByteArrayOutputStream var0, int var1) {
-    var0.write(var1 & 0xFF);
-    var0.write(var1 >>> 8 & 0xFF);
-  }
-
-  private static void u32(ByteArrayOutputStream var0, int var1) {
-    u16(var0, var1);
-    u16(var0, var1 >>> 16);
-  }
-
-  private static void string(ByteArrayOutputStream var0, String var1) {
-    u16(var0, var1.length() + 1);
-    var0.writeBytes(var1.getBytes(StandardCharsets.UTF_16LE));
-    u16(var0, 0);
-  }
-
-  public static byte[] rewriteItemStatus(byte[] var0, Map<String, Float> var1) {
-    if (var0 != null && var1 != null && !var1.isEmpty()) {
-      int var2 = -1;
-
-      for (int var3 = 0; var3 + 8 <= var0.length; var3++) {
-        if ((var0[var3] & 255) == 115 && (var0[var3 + 1] & 255) == 252 && (var0[var3 + 2] & 255) == 142 && (var0[var3 + 3] & 255) == 206) {
-          var2 = var3;
-          break;
-        }
+    for (int index2 = 0; index2 < currentIndex && localIndex + 2 <= clone.length; index2++) {
+      int currentNumber = clone[localIndex] & 255 | (clone[localIndex + 1] & 255) << 8;
+      int localNumber = localIndex + 2 + currentNumber * 2;
+      int number2 = localNumber;
+      if (currentNumber <= 0 || localNumber + 4 > clone.length) {
+        break;
       }
 
-      if (var2 < 0) {
-        return var0;
-      } else {
-        byte[] var14 = (byte[])var0.clone();
-        int var4 = var14[var2 + 4] & 255 | (var14[var2 + 5] & 255) << 8 | (var14[var2 + 6] & 255) << 16 | (var14[var2 + 7] & 255) << 24;
-        int var5 = var2 + 8;
+      String text = new String(clone, localIndex + 2, currentNumber * 2, StandardCharsets.UTF_16LE);
+      if (text.endsWith("\u0000")) {
+        text = text.substring(0, text.length() - 1);
+      }
 
-        for (int var6 = 0; var6 < var4 && var5 + 2 <= var14.length; var6++) {
-          int var7 = var14[var5] & 255 | (var14[var5 + 1] & 255) << 8;
-          int var8 = var5 + 2 + var7 * 2;
-          int var9 = var8;
-          if (var7 <= 0 || var8 + 4 > var14.length) {
-            break;
-          }
+      Float floatValue = (Float) inputBody.get(text);
+      if (floatValue != null) {
+        int floatToRawIntBits = Float.floatToRawIntBits(floatValue);
 
-          String var10 = new String(var14, var5 + 2, var7 * 2, StandardCharsets.UTF_16LE);
-          if (var10.endsWith("\u0000")) {
-            var10 = var10.substring(0, var10.length() - 1);
-          }
-
-          Float var11 = (Float)var1.get(var10);
-          if (var11 != null) {
-            int var12 = Float.floatToRawIntBits(var11);
-
-            for (int var13 = 0; var13 < 4; var13++) {
-              var14[var9 + var13] = (byte)(var12 >>> 8 * var13 & 0xFF);
-            }
-
-            log.info(
-              "[Equipment] 0xBBF5 \u4e3b\u6b66\u5668\u5c5e\u6027 {} \u6539\u5199\u4e3a {}\uff08\u5b98\u65b9\u6a21\u677f\u503c\u5df2\u8986\u76d6\uff09",
-              var10,
-              var11
-            );
-          }
-
-          var5 = var9 + 4;
+        for (int index3 = 0; index3 < 4; index3++) {
+          clone[number2 + index3] = (byte) (floatToRawIntBits >>> 8 * index3 & 0xFF);
         }
 
-        return var14;
+        log.info("[Equipment] 0xBBF5 主武器属性 {} 改写为 {}（官方模板值已覆盖）", text, floatValue);
       }
-    } else {
-      return var0;
+
+      localIndex = number2 + 4;
     }
+
+    return clone;
   }
 
   private static final class Cursor {
     private final byte[] body;
     private int position;
 
-    Cursor(byte[] var1, int var2) {
-      if (var1 == null) {
+    Cursor(byte[] inputBody, int inputPosition) {
+      if (inputBody == null) {
         throw new IllegalArgumentException("Missing equipment body");
       } else {
-        this.body = var1;
-        this.position = var2;
+        this.body = inputBody;
+        this.position = inputPosition;
       }
     }
 
-    IllegalArgumentException error(String var1) {
-      return new IllegalArgumentException(var1 + " at byte " + this.position);
+    IllegalArgumentException error(String errorKey) {
+      return new IllegalArgumentException(errorKey + " at byte " + this.position);
     }
 
-    void skip(int var1) {
-      if (var1 >= 0 && this.position >= 0 && var1 <= this.body.length - this.position) {
-        this.position += var1;
+    void skip(int skipIndex) {
+      if (skipIndex >= 0 && this.position >= 0 && skipIndex <= this.body.length - this.position) {
+        this.position += skipIndex;
       } else {
         throw this.error("Truncated equipment body");
       }
     }
 
     int u16() {
-      int var1 = this.position;
+      int number = this.position;
       this.skip(2);
-      return this.body[var1] & 0xFF | (this.body[var1 + 1] & 0xFF) << 8;
+      return this.body[number] & 0xFF | (this.body[number + 1] & 0xFF) << 8;
     }
 
     int u32() {
@@ -559,32 +598,32 @@ public final class EquipmentCodec {
     }
 
     int count() {
-      int var1 = this.u32();
-      if (var1 >= 0 && var1 <= 4096) {
-        return var1;
+      int currentU32 = this.u32();
+      if (currentU32 >= 0 && currentU32 <= 4096) {
+        return currentU32;
       } else {
         throw this.error("Invalid container count");
       }
     }
 
-    void expectU16(int var1) {
-      if (this.u16() != var1) {
-        throw this.error("Unexpected equipment tag " + Integer.toHexString(var1));
+    void expectU16(int expectU16Index) {
+      if (this.u16() != expectU16Index) {
+        throw this.error("Unexpected equipment tag " + Integer.toHexString(expectU16Index));
       }
     }
 
-    void tag(int var1, int var2) {
-      this.expectU16(var1);
-      this.expectU16(var2);
+    void tag(int tagIndex, int inputTagIndex) {
+      this.expectU16(tagIndex);
+      this.expectU16(inputTagIndex);
     }
 
     String string() {
-      int var1 = this.u16();
-      if (var1 >= 1 && var1 <= 1024) {
-        int var2 = this.position;
-        this.skip(var1 * 2);
+      int currentU16 = this.u16();
+      if (currentU16 >= 1 && currentU16 <= 1024) {
+        int number = this.position;
+        this.skip(currentU16 * 2);
         if (this.body[this.position - 2] == 0 && this.body[this.position - 1] == 0) {
-          return new String(this.body, var2, (var1 - 1) * 2, StandardCharsets.UTF_16LE);
+          return new String(this.body, number, (currentU16 - 1) * 2, StandardCharsets.UTF_16LE);
         } else {
           throw this.error("Unterminated equipment string");
         }
@@ -593,24 +632,24 @@ public final class EquipmentCodec {
       }
     }
 
-    Map<String, Float> floatMap(int var1) {
-      this.tag(var1, 52878);
-      int var2 = this.count();
-      LinkedHashMap var3 = new LinkedHashMap();
+    Map<String, Float> floatMap(int floatMapIndex) {
+      this.tag(floatMapIndex, 52878);
+      int currentCount = this.count();
+      LinkedHashMap orderedLookup = new LinkedHashMap();
 
-      for (int var4 = 0; var4 < var2; var4++) {
-        String var5 = this.string();
-        float var6 = this.f32();
-        if (!Float.isFinite(var6) || var3.put(var5, var6) != null) {
+      for (int index = 0; index < currentCount; index++) {
+        String currentString = this.string();
+        float currentF32 = this.f32();
+        if (!Float.isFinite(currentF32) || orderedLookup.put(currentString, currentF32) != null) {
           throw this.error("Invalid status entry");
         }
       }
 
-      return Collections.unmodifiableMap(var3);
+      return Collections.unmodifiableMap(orderedLookup);
     }
 
-    void emptyContainer(int var1, int var2) {
-      this.tag(var1, var2);
+    void emptyContainer(int emptyContainerIndex, int inputEmptyContainerIndex) {
+      this.tag(emptyContainerIndex, inputEmptyContainerIndex);
       if (this.count() != 0) {
         throw this.error("Unsupported nonempty optional Item field");
       }
@@ -618,25 +657,26 @@ public final class EquipmentCodec {
   }
 
   private static record Item(
-    int start, int end, int flags, int hash, long serial, int stackCount, String grade, float durability, Map<String, Float> status, int tail
-  ) {
-  }
+      int start,
+      int end,
+      int flags,
+      int hash,
+      long serial,
+      int stackCount,
+      String grade,
+      float durability,
+      Map<String, Float> status,
+      int tail) {}
 
-  public static record ItemView(int itemHash, long serial, int stackCount, String grade, float durability, Map<String, Float> status) {
-  }
+  public static record ItemView(
+      int itemHash,
+      long serial,
+      int stackCount,
+      String grade,
+      float durability,
+      Map<String, Float> status) {}
 
   public static record Weapon(
-    int itemHash,
-    long serial,
-    int stackCount,
-    String grade,
-    float durability,
-    float maxDurability,
-    int enhanceLevel,
-    Map<String, Float> status,
-    Map<String, Float> enhanceFactors
-  ) {
-    public Weapon(
       int itemHash,
       long serial,
       int stackCount,
@@ -645,39 +685,60 @@ public final class EquipmentCodec {
       float maxDurability,
       int enhanceLevel,
       Map<String, Float> status,
-      Map<String, Float> enhanceFactors
-    ) {
+      Map<String, Float> enhanceFactors) {
+    public Weapon(
+        int itemHash,
+        long serial,
+        int stackCount,
+        String grade,
+        float durability,
+        float maxDurability,
+        int enhanceLevel,
+        Map<String, Float> status,
+        Map<String, Float> enhanceFactors) {
       if (itemHash != 0
-        && stackCount >= 0
-        && grade != null
-        && !grade.isBlank()
-        && grade.length() <= 1023
-        && grade.indexOf(0) < 0
-        && Float.isFinite(durability)
-        && !(durability < 0.0F)
-        && status != null
-        && Float.isFinite(maxDurability)
-        && !(maxDurability < 0.0F)
-        && enhanceLevel >= 0
-        && enhanceFactors != null) {
-        LinkedHashMap var11 = new LinkedHashMap();
-        status.forEach((var1, var2) -> {
-          if (var1 != null && !var1.isBlank() && var1.length() <= 1023 && var1.indexOf(0) < 0 && var2 != null && Float.isFinite(var2)) {
-            var11.put(var1, var2);
-          } else {
-            throw new IllegalArgumentException("Invalid weapon status");
-          }
-        });
-        status = Collections.unmodifiableMap(var11);
-        LinkedHashMap var12 = new LinkedHashMap();
-        enhanceFactors.forEach((var1, var2) -> {
-          if (var1 != null && !var1.isBlank() && var1.length() <= 1023 && var1.indexOf(0) < 0 && var2 != null && Float.isFinite(var2)) {
-            var12.put(var1, var2);
-          } else {
-            throw new IllegalArgumentException("Invalid enhancement factor");
-          }
-        });
-        enhanceFactors = Collections.unmodifiableMap(var12);
+          && stackCount >= 0
+          && grade != null
+          && !grade.isBlank()
+          && grade.length() <= 1023
+          && grade.indexOf(0) < 0
+          && Float.isFinite(durability)
+          && !(durability < 0.0F)
+          && status != null
+          && Float.isFinite(maxDurability)
+          && !(maxDurability < 0.0F)
+          && enhanceLevel >= 0
+          && enhanceFactors != null) {
+        LinkedHashMap orderedLookup = new LinkedHashMap();
+        status.forEach(
+            (text, floatValue) -> {
+              if (text != null
+                  && !text.isBlank()
+                  && text.length() <= 1023
+                  && text.indexOf(0) < 0
+                  && floatValue != null
+                  && Float.isFinite(floatValue)) {
+                orderedLookup.put(text, floatValue);
+              } else {
+                throw new IllegalArgumentException("Invalid weapon status");
+              }
+            });
+        status = Collections.unmodifiableMap(orderedLookup);
+        LinkedHashMap currentOrderedLookup = new LinkedHashMap();
+        enhanceFactors.forEach(
+            (inputText, inputFloatValue) -> {
+              if (inputText != null
+                  && !inputText.isBlank()
+                  && inputText.length() <= 1023
+                  && inputText.indexOf(0) < 0
+                  && inputFloatValue != null
+                  && Float.isFinite(inputFloatValue)) {
+                currentOrderedLookup.put(inputText, inputFloatValue);
+              } else {
+                throw new IllegalArgumentException("Invalid enhancement factor");
+              }
+            });
+        enhanceFactors = Collections.unmodifiableMap(currentOrderedLookup);
         this.itemHash = itemHash;
         this.serial = serial;
         this.stackCount = stackCount;
@@ -692,12 +753,19 @@ public final class EquipmentCodec {
       }
     }
 
-    public Weapon(int var1, long var2, int var4, String var5, float var6, Map<String, Float> var7) {
-      this(var1, var2, var4, var5, var6, var6, 0, var7, Map.of());
+    public Weapon(
+        int number,
+        long identifier,
+        int inputNumber,
+        String text,
+        float amount,
+        Map<String, Float> lookup) {
+      this(number, identifier, inputNumber, text, amount, amount, 0, lookup, Map.of());
     }
 
-    public Weapon(int var1, long var2, String var4, float var5, Map<String, Float> var6) {
-      this(var1, var2, 1, var4, var5, var6);
+    public Weapon(
+        int number, long identifier, String text, float amount, Map<String, Float> lookup) {
+      this(number, identifier, 1, text, amount, lookup);
     }
   }
 }

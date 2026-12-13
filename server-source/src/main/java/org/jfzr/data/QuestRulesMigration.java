@@ -14,136 +14,166 @@ import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
 public final class QuestRulesMigration {
-  private QuestRulesMigration() {
-  }
+  private QuestRulesMigration() {}
 
-  public static void apply(Database var0, String var1) {
-    Path var2 = (var1 != null && !var1.isBlank() ? Path.of(var1) : var0.file().getParent().resolve("../../Resource"))
-      .toAbsolutePath()
-      .normalize()
-      .resolve("Common/Database");
+  public static void apply(Database inputDatabase, String applyKey) {
+    Path path =
+        (applyKey != null && !applyKey.isBlank()
+                ? Path.of(applyKey)
+                : inputDatabase.file().getParent().resolve("../../Resource"))
+            .toAbsolutePath()
+            .normalize()
+            .resolve("Common/Database");
 
-    try {
-      try (
-        Connection var3 = var0.open();
-        Statement var4 = var3.createStatement();
-        InputStream var5 = QuestRulesMigration.class.getResourceAsStream("/quest_runtime_defaults.sql");
-      ) {
-        if (var5 == null) {
-          throw new IllegalStateException("Missing quest runtime schema");
-        }
-
-        var3.setAutoCommit(false);
-
-        try {
-          for (String var7 : Database.splitStatements(new String(var5.readAllBytes(), StandardCharsets.UTF_8))) {
-            var4.execute(var7);
-          }
-
-          if (!imported(var3, "quest-runtime-v1")) {
-            LinkedHashMap var38 = new LinkedHashMap();
-
-            try (ResultSet var39 = var4.executeQuery(
-                "SELECT Id,src_file FROM Quest ORDER BY CASE WHEN src_file='Quest/Quest_CN.xml' THEN 0 WHEN src_file='Quest/Quest.xml' THEN 1 ELSE 2 END,row_id"
-              )) {
-              while (var39.next()) {
-                if (var39.getString(1) != null) {
-                  var38.putIfAbsent(var39.getString(1), var39.getString(2));
-                }
-              }
-            }
-
-            Document var40 = QuestRulesDao.document(var2.resolve("QuestList.xml"));
-            NodeList var8 = var40.getElementsByTagName("item");
-
-            try (PreparedStatement var9 = var3.prepareStatement("INSERT OR IGNORE INTO quest_rule_definition VALUES(?,?,?,?,?)")) {
-              for (int var10 = 0; var10 < var8.getLength(); var10++) {
-                String var11 = ((Element)var8.item(var10)).getAttribute("value").replace("/Database/", "");
-                if (!var11.isBlank()) {
-                  Path var12 = var2.resolve(var11).normalize();
-                  if (!var12.startsWith(var2)) {
-                    throw new IllegalArgumentException("Quest source escapes database root");
-                  }
-
-                  Document var13 = QuestRulesDao.document(var12);
-                  NodeList var14 = var13.getElementsByTagName("item");
-
-                  for (int var15 = 0; var15 < var14.getLength(); var15++) {
-                    Element var16 = (Element)var14.item(var15);
-                    if (var16.getAttribute("type").equals("Apple::StaticDatabase::Quest")) {
-                      QuestRulesDao.Value var17 = QuestRulesDao.read(var16);
-                      String var18 = var17.value("Id");
-                      String var19 = var17.value("Category");
-                      if (!var18.isBlank() && !var19.isBlank() && var11.equals(var38.get(var18))) {
-                        var9.setString(1, var18);
-                        var9.setString(2, var19);
-                        var9.setInt(3, (int)var17.number("Level", 1L));
-                        var9.setString(4, QuestRulesDao.xml(var16));
-                        var9.setString(5, var11);
-                        var9.addBatch();
-                      }
-                    }
-                  }
-                }
-              }
-
-              var9.executeBatch();
-            }
-
-            Document var41 = QuestRulesDao.document(var2.resolve("QuestRewardByLevel.xml"));
-            Element var42 = (Element)var41.getElementsByTagName("Rewards").item(0);
-
-            try (PreparedStatement var43 = var3.prepareStatement("INSERT OR IGNORE INTO quest_reward_by_level VALUES(?,?,?,?)")) {
-              for (QuestRulesDao.Value var48 : QuestRulesDao.read(var42).children()) {
-                QuestRulesDao.Value var49 = var48.child("value");
-                var43.setInt(1, Integer.parseInt(var48.value("key")));
-                var43.setLong(2, var49.number("Exp", 0L));
-                var43.setLong(3, var49.number("Gold", 0L));
-                var43.setString(4, "QuestRewardByLevel.xml");
-                var43.addBatch();
-              }
-
-              var43.executeBatch();
-            }
-
-            QuestRulesDao.Value var44 = QuestRulesDao.read(QuestRulesDao.document(var2.resolve("QuestSetting.xml")).getDocumentElement())
-              .child("QuestSettingInfo");
-
-            try (PreparedStatement var46 = var3.prepareStatement("INSERT OR IGNORE INTO gameplay_setting VALUES(?,?,?)")) {
-              var46.setString(1, "quest.max_accepted");
-              var46.setString(2, var44.value("MaximumNumberOfAcceptedQuests"));
-              var46.setString(3, "QuestSetting.xml");
-              var46.executeUpdate();
-            }
-
-            try (PreparedStatement var47 = var3.prepareStatement("INSERT INTO gameplay_import_state VALUES(?,?)")) {
-              var47.setString(1, "quest-runtime-v1");
-              var47.setString(2, "QuestList enabled canonical definitions, complete trees");
-              var47.executeUpdate();
-            }
-          }
-
-          var3.commit();
-        } catch (Exception var33) {
-          var3.rollback();
-          throw var33;
-        }
+    try (Connection connection = inputDatabase.open();
+        Statement statement = connection.createStatement();
+        InputStream input =
+            QuestRulesMigration.class.getResourceAsStream("/quest_runtime_defaults.sql"); ) {
+      if (input == null) {
+        throw new IllegalStateException("Missing quest runtime schema");
       }
-    } catch (Exception var37) {
-      throw new IllegalStateException("Import complete quest rules failed", var37);
+
+      connection.setAutoCommit(false);
+
+      try {
+        for (String text :
+            Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
+          statement.execute(text);
+        }
+
+        if (!imported(connection, "quest-runtime-v1")) {
+          importCanonicalRules(path, connection, statement);
+          importRewardCurve(path, connection);
+          QuestRulesDao.Value value5 =
+              QuestRulesDao.read(
+                      QuestRulesDao.document(path.resolve("QuestSetting.xml")).getDocumentElement())
+                  .child("QuestSettingInfo");
+
+          try (PreparedStatement insertGameplaySetting =
+              connection.prepareStatement("INSERT OR IGNORE INTO gameplay_setting VALUES(?,?,?)")) {
+            insertGameplaySetting.setString(1, "quest.max_accepted");
+            insertGameplaySetting.setString(2, value5.value("MaximumNumberOfAcceptedQuests"));
+            insertGameplaySetting.setString(3, "QuestSetting.xml");
+            insertGameplaySetting.executeUpdate();
+          }
+
+          try (PreparedStatement insertGameplayImportState =
+              connection.prepareStatement("INSERT INTO gameplay_import_state VALUES(?,?)")) {
+            insertGameplayImportState.setString(1, "quest-runtime-v1");
+            insertGameplayImportState.setString(
+                2, "QuestList enabled canonical definitions, complete trees");
+            insertGameplayImportState.executeUpdate();
+          }
+        }
+
+        connection.commit();
+      } catch (Exception failure) {
+        connection.rollback();
+        throw failure;
+      }
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Import complete quest rules failed", currentFailure);
     }
   }
 
-  private static boolean imported(Connection var0, String var1) throws Exception {
-    boolean var4;
-    try (PreparedStatement var2 = var0.prepareStatement("SELECT 1 FROM gameplay_import_state WHERE source=?")) {
-      var2.setString(1, var1);
+  private static boolean imported(Connection connection, String importedKey) throws Exception {
+    boolean currentEnabled;
+    try (PreparedStatement findGameplayImportState =
+        connection.prepareStatement("SELECT 1 FROM gameplay_import_state WHERE source=?")) {
+      findGameplayImportState.setString(1, importedKey);
 
-      try (ResultSet var3 = var2.executeQuery()) {
-        var4 = var3.next();
+      try (ResultSet rows = findGameplayImportState.executeQuery()) {
+        currentEnabled = rows.next();
       }
     }
 
-    return var4;
+    return currentEnabled;
+  }
+
+  private static void importCanonicalRules(Path path, Connection connection, Statement statement)
+      throws Exception {
+    LinkedHashMap orderedLookup = new LinkedHashMap();
+
+    try (ResultSet rows =
+        statement.executeQuery(
+            "SELECT Id,src_file FROM Quest ORDER BY CASE WHEN src_file='Quest/Quest_CN.xml'"
+                + " THEN 0 WHEN src_file='Quest/Quest.xml' THEN 1 ELSE 2 END,row_id")) {
+      while (rows.next()) {
+        if (rows.getString(1) != null) {
+          orderedLookup.putIfAbsent(rows.getString(1), rows.getString(2));
+        }
+      }
+    }
+
+    Document document = QuestRulesDao.document(path.resolve("QuestList.xml"));
+    NodeList nodeList = document.getElementsByTagName("item");
+
+    try (PreparedStatement insertQuestRuleDefinition =
+        connection.prepareStatement(
+            "INSERT OR IGNORE INTO quest_rule_definition VALUES(?,?,?,?,?)")) {
+      for (int index = 0; index < nodeList.getLength(); index++) {
+        String currentText =
+            ((Element) nodeList.item(index)).getAttribute("value").replace("/Database/", "");
+        if (!currentText.isBlank()) {
+          batchQuestSource(path, currentText, orderedLookup, insertQuestRuleDefinition);
+        }
+      }
+
+      insertQuestRuleDefinition.executeBatch();
+    }
+  }
+
+  private static void importRewardCurve(Path path, Connection connection) throws Exception {
+    Document localDocument = QuestRulesDao.document(path.resolve("QuestRewardByLevel.xml"));
+    Element currentElement = (Element) localDocument.getElementsByTagName("Rewards").item(0);
+
+    try (PreparedStatement insertQuestRewardByLevel =
+        connection.prepareStatement(
+            "INSERT OR IGNORE INTO quest_reward_by_level VALUES(?,?,?,?)")) {
+      for (QuestRulesDao.Value value3 : QuestRulesDao.read(currentElement).children()) {
+        QuestRulesDao.Value value4 = value3.child("value");
+        insertQuestRewardByLevel.setInt(1, Integer.parseInt(value3.value("key")));
+        insertQuestRewardByLevel.setLong(2, value4.number("Exp", 0L));
+        insertQuestRewardByLevel.setLong(3, value4.number("Gold", 0L));
+        insertQuestRewardByLevel.setString(4, "QuestRewardByLevel.xml");
+        insertQuestRewardByLevel.addBatch();
+      }
+
+      insertQuestRewardByLevel.executeBatch();
+    }
+  }
+
+  private static void batchQuestSource(
+      Path path,
+      String currentText,
+      LinkedHashMap orderedLookup,
+      PreparedStatement insertQuestRuleDefinition)
+      throws Exception {
+    Path currentPath = path.resolve(currentText).normalize();
+    if (!currentPath.startsWith(path)) {
+      throw new IllegalArgumentException("Quest source escapes database root");
+    }
+
+    Document currentDocument = QuestRulesDao.document(currentPath);
+    NodeList currentNodeList = currentDocument.getElementsByTagName("item");
+
+    for (int currentIndex = 0; currentIndex < currentNodeList.getLength(); currentIndex++) {
+      Element element = (Element) currentNodeList.item(currentIndex);
+      if (element.getAttribute("type").equals("Apple::StaticDatabase::Quest")) {
+        QuestRulesDao.Value currentValue = QuestRulesDao.read(element);
+        String localValue = currentValue.value("Id");
+        String value2 = currentValue.value("Category");
+        if (!localValue.isBlank()
+            && !value2.isBlank()
+            && currentText.equals(orderedLookup.get(localValue))) {
+          insertQuestRuleDefinition.setString(1, localValue);
+          insertQuestRuleDefinition.setString(2, value2);
+          insertQuestRuleDefinition.setInt(3, (int) currentValue.number("Level", 1L));
+          insertQuestRuleDefinition.setString(4, QuestRulesDao.xml(element));
+          insertQuestRuleDefinition.setString(5, currentText);
+          insertQuestRuleDefinition.addBatch();
+        }
+      }
+    }
   }
 }

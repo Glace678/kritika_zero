@@ -17,185 +17,270 @@ import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
 
 public final class MonsterLootMigration {
-  private MonsterLootMigration() {
+  private MonsterLootMigration() {}
+
+  public static void apply(Database inputDatabase, String applyKey) {
+    Path currentPath =
+        (applyKey != null && !applyKey.isBlank()
+                ? Path.of(applyKey)
+                : inputDatabase.file().getParent().resolve("../../Resource"))
+            .toAbsolutePath()
+            .normalize();
+    Path localPath = currentPath.resolve("Common/Database");
+
+    try (Connection connection = inputDatabase.open();
+        Statement statement = connection.createStatement(); ) {
+      connection.setAutoCommit(false);
+
+      try {
+        prepareMonsterLootTables(statement);
+        try (ResultSet rows =
+            statement.executeQuery(
+                "SELECT 1 FROM monster_loot_import WHERE source='enabled-cn-v1'")) {
+          if (rows.next()) {
+            connection.commit();
+            return;
+          }
+        }
+
+        importCnDropRules(connection, localPath);
+        importCanonicalLootNpcs(connection, statement, localPath);
+        importNativeMonsterGoldRates(connection, currentPath);
+        importMonsterRanks(connection, localPath);
+        statement.execute("INSERT INTO monster_loot_import VALUES('enabled-cn-v1')");
+        connection.commit();
+      } catch (Exception failure) {
+        connection.rollback();
+        throw failure;
+      }
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Migrate CN monster loot failed", currentFailure);
+    }
   }
 
-  public static void apply(Database var0, String var1) {
-    Path var2 = (var1 != null && !var1.isBlank() ? Path.of(var1) : var0.file().getParent().resolve("../../Resource")).toAbsolutePath().normalize();
-    Path var3 = var2.resolve("Common/Database");
+  private static void prepareMonsterLootTables(Statement statement) throws Exception {
+    statement.execute("CREATE TABLE IF NOT EXISTS monster_loot_import(source TEXT PRIMARY KEY)");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS monster_loot_rule(rule_id TEXT NOT NULL,difficulty TEXT NOT"
+            + " NULL,rank TEXT NOT NULL,definition_xml TEXT NOT NULL,source TEXT NOT"
+            + " NULL,PRIMARY KEY(rule_id,difficulty,rank))");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS monster_loot_npc(npc_id TEXT PRIMARY KEY,definition_xml"
+            + " TEXT NOT NULL,source TEXT NOT NULL)");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS monster_loot_npc_definition(npc_id TEXT PRIMARY"
+            + " KEY,definition_xml TEXT NOT NULL,source TEXT NOT NULL)");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS monster_loot_gold(key TEXT PRIMARY KEY,value REAL NOT"
+            + " NULL)");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS monster_loot_rank(rank TEXT PRIMARY KEY,wire_rank INTEGER"
+            + " NOT NULL,drop_count INTEGER NOT NULL)");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS monster_loot_death(character_id INTEGER NOT NULL,run_id"
+            + " TEXT NOT NULL,sector_id TEXT NOT NULL,npc_serial INTEGER NOT NULL,npc_id TEXT"
+            + " NOT NULL,PRIMARY KEY(character_id,run_id,sector_id,npc_serial))");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS monster_ground_loot(id INTEGER PRIMARY KEY"
+            + " AUTOINCREMENT,character_id INTEGER NOT NULL,run_id TEXT NOT NULL,sector_id TEXT"
+            + " NOT NULL,npc_serial INTEGER NOT NULL,ordinal INTEGER NOT NULL,item_id TEXT NOT"
+            + " NULL,quantity INTEGER NOT NULL,gold INTEGER NOT NULL,grade TEXT NOT"
+            + " NULL,status_xml TEXT NOT NULL,x REAL NOT NULL,y REAL NOT NULL,z REAL NOT"
+            + " NULL,npc_rank INTEGER NOT NULL,state TEXT NOT NULL DEFAULT"
+            + " 'GROUND',inventory_id INTEGER,created_at TEXT NOT NULL DEFAULT"
+            + " CURRENT_TIMESTAMP,UNIQUE(character_id,run_id,sector_id,npc_serial,ordinal))");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS monster_ground_status(loot_id INTEGER NOT NULL,status_key"
+            + " TEXT NOT NULL,value REAL NOT NULL,PRIMARY KEY(loot_id,status_key))");
+  }
 
-    try {
-      try (
-        Connection var4 = var0.open();
-        Statement var5 = var4.createStatement();
-      ) {
-        var4.setAutoCommit(false);
+  private static void importCnDropRules(Connection connection, Path localPath) throws Exception {
+    Node node =
+        QuestRulesDao.document(localPath.resolve("DropRuleInfos.xml"))
+            .getElementsByTagName("ItemDropRuleInfos")
+            .item(0);
 
-        try {
-          var5.execute("CREATE TABLE IF NOT EXISTS monster_loot_import(source TEXT PRIMARY KEY)");
-          var5.execute(
-            "CREATE TABLE IF NOT EXISTS monster_loot_rule(rule_id TEXT NOT NULL,difficulty TEXT NOT NULL,rank TEXT NOT NULL,definition_xml TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(rule_id,difficulty,rank))"
-          );
-          var5.execute("CREATE TABLE IF NOT EXISTS monster_loot_npc(npc_id TEXT PRIMARY KEY,definition_xml TEXT NOT NULL,source TEXT NOT NULL)");
-          var5.execute("CREATE TABLE IF NOT EXISTS monster_loot_npc_definition(npc_id TEXT PRIMARY KEY,definition_xml TEXT NOT NULL,source TEXT NOT NULL)");
-          var5.execute("CREATE TABLE IF NOT EXISTS monster_loot_gold(key TEXT PRIMARY KEY,value REAL NOT NULL)");
-          var5.execute("CREATE TABLE IF NOT EXISTS monster_loot_rank(rank TEXT PRIMARY KEY,wire_rank INTEGER NOT NULL,drop_count INTEGER NOT NULL)");
-          var5.execute(
-            "CREATE TABLE IF NOT EXISTS monster_loot_death(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,sector_id TEXT NOT NULL,npc_serial INTEGER NOT NULL,npc_id TEXT NOT NULL,PRIMARY KEY(character_id,run_id,sector_id,npc_serial))"
-          );
-          var5.execute(
-            "CREATE TABLE IF NOT EXISTS monster_ground_loot(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,run_id TEXT NOT NULL,sector_id TEXT NOT NULL,npc_serial INTEGER NOT NULL,ordinal INTEGER NOT NULL,item_id TEXT NOT NULL,quantity INTEGER NOT NULL,gold INTEGER NOT NULL,grade TEXT NOT NULL,status_xml TEXT NOT NULL,x REAL NOT NULL,y REAL NOT NULL,z REAL NOT NULL,npc_rank INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'GROUND',inventory_id INTEGER,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,UNIQUE(character_id,run_id,sector_id,npc_serial,ordinal))"
-          );
-          var5.execute(
-            "CREATE TABLE IF NOT EXISTS monster_ground_status(loot_id INTEGER NOT NULL,status_key TEXT NOT NULL,value REAL NOT NULL,PRIMARY KEY(loot_id,status_key))"
-          );
+    try (PreparedStatement insertMonsterLootRule =
+        connection.prepareStatement("INSERT OR IGNORE INTO monster_loot_rule VALUES(?,?,?,?,?)")) {
+      for (Node currentNode = node.getFirstChild();
+          currentNode != null;
+          currentNode = currentNode.getNextSibling()) {
+        if (!(currentNode instanceof Element element)) {
+          continue;
+        }
 
-          try (ResultSet var6 = var5.executeQuery("SELECT 1 FROM monster_loot_import WHERE source='enabled-cn-v1'")) {
-            if (var6.next()) {
-              var4.commit();
-              return;
-            }
+        String currentKey = element.getAttribute("value").replace("/Database/", "");
+        if (!(!currentKey.isBlank())) {
+          continue;
+        }
+
+        if (currentKey.contains("_KR") || currentKey.equals("Item/DropRules.xml")) {
+          throw new IllegalStateException(
+              "CN drop manifest includes a foreign or obsolete rule source");
+        }
+
+        Path path2 = localPath.resolve(currentKey).normalize();
+        if (!path2.startsWith(localPath)) {
+          throw new IllegalArgumentException("Drop path escapes database root");
+        }
+
+        NodeList nodeList = QuestRulesDao.document(path2).getElementsByTagName("item");
+
+        batchCnDropRuleFile(insertMonsterLootRule, nodeList, currentKey);
+      }
+
+      insertMonsterLootRule.executeBatch();
+    }
+  }
+
+  private static void batchCnDropRuleFile(
+      PreparedStatement insertMonsterLootRule, NodeList nodeList, String currentKey)
+      throws Exception {
+    for (int index = 0; index < nodeList.getLength(); index++) {
+      Element currentElement = (Element) nodeList.item(index);
+      if (currentElement.getAttribute("type").equals("Apple::Sdb::ItemDropRule")) {
+        QuestRulesDao.Value currentValue = QuestRulesDao.read(currentElement);
+        insertMonsterLootRule.setString(1, currentValue.value("DropRuleName"));
+        insertMonsterLootRule.setString(2, currentValue.value("Difficulty"));
+        insertMonsterLootRule.setString(3, currentValue.value("Rank"));
+        insertMonsterLootRule.setString(4, QuestRulesDao.xml(currentElement));
+        insertMonsterLootRule.setString(5, currentKey);
+        insertMonsterLootRule.addBatch();
+      }
+    }
+  }
+
+  private static void importCanonicalLootNpcs(
+      Connection connection, Statement statement, Path localPath) throws Exception {
+    LinkedHashMap orderedLookup = new LinkedHashMap();
+
+    try (ResultSet currentRows =
+        statement.executeQuery("SELECT Id,src_file FROM NpcDropInfo ORDER BY row_id")) {
+      while (currentRows.next()) {
+        orderedLookup.putIfAbsent(currentRows.getString(1), currentRows.getString(2));
+      }
+    }
+
+    try (PreparedStatement insertMonsterLootNpc =
+        connection.prepareStatement("INSERT OR IGNORE INTO monster_loot_npc VALUES(?,?,?)")) {
+      for (String text :
+          (java.lang.Iterable<String>)
+              (java.lang.Iterable<?>) (new LinkedHashSet(orderedLookup.values()))) {
+        NodeList currentNodeList =
+            QuestRulesDao.document(localPath.resolve(text)).getElementsByTagName("item");
+
+        for (int currentIndex = 0; currentIndex < currentNodeList.getLength(); currentIndex++) {
+          Element localElement = (Element) currentNodeList.item(currentIndex);
+          if (!(localElement.getAttribute("type").equals("Apple::Sdb::NpcDropInfo"))) {
+            continue;
           }
 
-          Node var39 = QuestRulesDao.document(var3.resolve("DropRuleInfos.xml")).getElementsByTagName("ItemDropRuleInfos").item(0);
-
-          try (PreparedStatement var7 = var4.prepareStatement("INSERT OR IGNORE INTO monster_loot_rule VALUES(?,?,?,?,?)")) {
-            for (Node var9 = var39.getFirstChild(); var9 != null; var9 = var9.getNextSibling()) {
-              if (var9 instanceof Element var8) {
-                String var10 = var8.getAttribute("value").replace("/Database/", "");
-                if (!var10.isBlank()) {
-                  if (var10.contains("_KR") || var10.equals("Item/DropRules.xml")) {
-                    throw new IllegalStateException("CN drop manifest includes a foreign or obsolete rule source");
-                  }
-
-                  Path var11 = var3.resolve(var10).normalize();
-                  if (!var11.startsWith(var3)) {
-                    throw new IllegalArgumentException("Drop path escapes database root");
-                  }
-
-                  NodeList var12 = QuestRulesDao.document(var11).getElementsByTagName("item");
-
-                  for (int var13 = 0; var13 < var12.getLength(); var13++) {
-                    Element var14 = (Element)var12.item(var13);
-                    if (var14.getAttribute("type").equals("Apple::Sdb::ItemDropRule")) {
-                      QuestRulesDao.Value var15 = QuestRulesDao.read(var14);
-                      var7.setString(1, var15.value("DropRuleName"));
-                      var7.setString(2, var15.value("Difficulty"));
-                      var7.setString(3, var15.value("Rank"));
-                      var7.setString(4, QuestRulesDao.xml(var14));
-                      var7.setString(5, var10);
-                      var7.addBatch();
-                    }
-                  }
-                }
-              }
-            }
-
-            var7.executeBatch();
+          String localValue = QuestRulesDao.read(localElement).value("Id");
+          if (text.equals(orderedLookup.get(localValue))) {
+            insertMonsterLootNpc.setString(1, localValue);
+            insertMonsterLootNpc.setString(2, QuestRulesDao.xml(localElement));
+            insertMonsterLootNpc.setString(3, text);
+            insertMonsterLootNpc.addBatch();
           }
-
-          LinkedHashMap var40 = new LinkedHashMap();
-
-          try (ResultSet var41 = var5.executeQuery("SELECT Id,src_file FROM NpcDropInfo ORDER BY row_id")) {
-            while (var41.next()) {
-              var40.putIfAbsent(var41.getString(1), var41.getString(2));
-            }
-          }
-
-          try (PreparedStatement var42 = var4.prepareStatement("INSERT OR IGNORE INTO monster_loot_npc VALUES(?,?,?)")) {
-            for (String var49 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(new LinkedHashSet(var40.values()))) {
-              NodeList var52 = QuestRulesDao.document(var3.resolve(var49)).getElementsByTagName("item");
-
-              for (int var56 = 0; var56 < var52.getLength(); var56++) {
-                Element var59 = (Element)var52.item(var56);
-                if (var59.getAttribute("type").equals("Apple::Sdb::NpcDropInfo")) {
-                  String var62 = QuestRulesDao.read(var59).value("Id");
-                  if (var49.equals(var40.get(var62))) {
-                    var42.setString(1, var62);
-                    var42.setString(2, QuestRulesDao.xml(var59));
-                    var42.setString(3, var49);
-                    var42.addBatch();
-                  }
-                }
-              }
-            }
-
-            var42.executeBatch();
-          }
-
-          var40.clear();
-
-          try (ResultSet var43 = var5.executeQuery("SELECT Id,src_file FROM Npc WHERE COALESCE(_parent_type,'')='' ORDER BY row_id")) {
-            while (var43.next()) {
-              var40.putIfAbsent(var43.getString(1), var43.getString(2));
-            }
-          }
-
-          try (PreparedStatement var44 = var4.prepareStatement("INSERT OR IGNORE INTO monster_loot_npc_definition VALUES(?,?,?)")) {
-            for (String var50 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(new LinkedHashSet(var40.values()))) {
-              NodeList var53 = QuestRulesDao.document(var3.resolve(var50)).getElementsByTagName("item");
-
-              for (int var57 = 0; var57 < var53.getLength(); var57++) {
-                Element var60 = (Element)var53.item(var57);
-                if (var60.getAttribute("type").equals("Apple::Sdb::Npc")) {
-                  String var63 = QuestRulesDao.read(var60).value("Id");
-                  if (var50.equals(var40.get(var63))) {
-                    var44.setString(1, var63);
-                    var44.setString(2, QuestRulesDao.xml(var60));
-                    var44.setString(3, var50);
-                    var44.addBatch();
-                  }
-                }
-              }
-            }
-
-            var44.executeBatch();
-          }
-
-          byte[] var45 = Files.readAllBytes(var2.resolve("Common/Script/Formula/NpcStatus.lua"));
-          String var48 = new String(var45, var45.length > 1 && var45[0] == -1 && var45[1] == -2 ? StandardCharsets.UTF_16LE : StandardCharsets.ISO_8859_1);
-          Matcher var51 = Pattern.compile(
-              "NpcStatus\\[\"Gold\"\\](?:\\.(Basis|Increment|EliteRate|NamedRate|ChampionRate|BossRate)|\\[\"([^\"]+)\"\\])\\s*=\\s*([0-9.eE+-]+)\\s*;"
-            )
-            .matcher(var48);
-
-          try (PreparedStatement var54 = var4.prepareStatement("INSERT OR IGNORE INTO monster_loot_gold VALUES(?,?)")) {
-            while (var51.find()) {
-              var54.setString(1, var51.group(1) == null ? var51.group(2) : var51.group(1));
-              var54.setDouble(2, Double.parseDouble(var51.group(3)));
-              var54.addBatch();
-            }
-
-            var54.executeBatch();
-          }
-
-          NodeList var55 = QuestRulesDao.document(var3.resolve("Rank/Ranks.xml")).getElementsByTagName("item");
-          int var58 = 0;
-
-          try (PreparedStatement var61 = var4.prepareStatement("INSERT OR IGNORE INTO monster_loot_rank VALUES(?,?,?)")) {
-            for (int var64 = 0; var64 < var55.getLength(); var64++) {
-              Element var65 = (Element)var55.item(var64);
-              if (var65.getAttribute("type").equals("Apple::Sdb::Rank")) {
-                QuestRulesDao.Value var16 = QuestRulesDao.read(var65);
-                var61.setString(1, var16.value("Id"));
-                var61.setInt(2, var58++);
-                var61.setInt(3, (int)var16.number("ItemDropCount", 1L));
-                var61.addBatch();
-              }
-            }
-
-            var61.executeBatch();
-          }
-
-          var5.execute("INSERT INTO monster_loot_import VALUES('enabled-cn-v1')");
-          var4.commit();
-        } catch (Exception var35) {
-          var4.rollback();
-          throw var35;
         }
       }
-    } catch (Exception var38) {
-      throw new IllegalStateException("Migrate CN monster loot failed", var38);
+
+      insertMonsterLootNpc.executeBatch();
+    }
+
+    importCanonicalNpcDefinitions(connection, statement, localPath, orderedLookup);
+  }
+
+  private static void importCanonicalNpcDefinitions(
+      Connection connection, Statement statement, Path localPath, LinkedHashMap orderedLookup)
+      throws Exception {
+    orderedLookup.clear();
+
+    try (ResultSet localRows =
+        statement.executeQuery(
+            "SELECT Id,src_file FROM Npc WHERE COALESCE(_parent_type,'')='' ORDER BY row_id")) {
+      while (localRows.next()) {
+        orderedLookup.putIfAbsent(localRows.getString(1), localRows.getString(2));
+      }
+    }
+
+    try (PreparedStatement insertMonsterLootNpcDefinition =
+        connection.prepareStatement(
+            "INSERT OR IGNORE INTO monster_loot_npc_definition VALUES(?,?,?)")) {
+      for (String currentText :
+          (java.lang.Iterable<String>)
+              (java.lang.Iterable<?>) (new LinkedHashSet(orderedLookup.values()))) {
+        NodeList localNodeList =
+            QuestRulesDao.document(localPath.resolve(currentText)).getElementsByTagName("item");
+
+        for (int localIndex = 0; localIndex < localNodeList.getLength(); localIndex++) {
+          Element element2 = (Element) localNodeList.item(localIndex);
+          if (!(element2.getAttribute("type").equals("Apple::Sdb::Npc"))) {
+            continue;
+          }
+
+          String value2 = QuestRulesDao.read(element2).value("Id");
+          if (currentText.equals(orderedLookup.get(value2))) {
+            insertMonsterLootNpcDefinition.setString(1, value2);
+            insertMonsterLootNpcDefinition.setString(2, QuestRulesDao.xml(element2));
+            insertMonsterLootNpcDefinition.setString(3, currentText);
+            insertMonsterLootNpcDefinition.addBatch();
+          }
+        }
+      }
+
+      insertMonsterLootNpcDefinition.executeBatch();
+    }
+  }
+
+  private static void importNativeMonsterGoldRates(Connection connection, Path currentPath)
+      throws Exception {
+    byte[] allBytes =
+        Files.readAllBytes(currentPath.resolve("Common/Script/Formula/NpcStatus.lua"));
+    String localText =
+        new String(
+            allBytes,
+            allBytes.length > 1 && allBytes[0] == -1 && allBytes[1] == -2
+                ? StandardCharsets.UTF_16LE
+                : StandardCharsets.ISO_8859_1);
+    Matcher matcher =
+        Pattern.compile(
+                ("NpcStatus\\[\"Gold\"\\](?:\\.(Basis|Increment|EliteRate|NamedRate|Champ"
+                    + "ionRate|BossRate)|\\[\"([^\"]+)\"\\])\\s*=\\s*([0-9.eE+-]+)\\s*;"))
+            .matcher(localText);
+
+    try (PreparedStatement insertMonsterLootGold =
+        connection.prepareStatement("INSERT OR IGNORE INTO monster_loot_gold VALUES(?,?)")) {
+      while (matcher.find()) {
+        insertMonsterLootGold.setString(
+            1, matcher.group(1) == null ? matcher.group(2) : matcher.group(1));
+        insertMonsterLootGold.setDouble(2, Double.parseDouble(matcher.group(3)));
+        insertMonsterLootGold.addBatch();
+      }
+
+      insertMonsterLootGold.executeBatch();
+    }
+  }
+
+  private static void importMonsterRanks(Connection connection, Path localPath) throws Exception {
+    NodeList nodeList2 =
+        QuestRulesDao.document(localPath.resolve("Rank/Ranks.xml")).getElementsByTagName("item");
+    int number = 0;
+
+    try (PreparedStatement insertMonsterLootRank =
+        connection.prepareStatement("INSERT OR IGNORE INTO monster_loot_rank VALUES(?,?,?)")) {
+      for (int index2 = 0; index2 < nodeList2.getLength(); index2++) {
+        Element element3 = (Element) nodeList2.item(index2);
+        if (element3.getAttribute("type").equals("Apple::Sdb::Rank")) {
+          QuestRulesDao.Value value3 = QuestRulesDao.read(element3);
+          insertMonsterLootRank.setString(1, value3.value("Id"));
+          insertMonsterLootRank.setInt(2, number++);
+          insertMonsterLootRank.setInt(3, (int) value3.number("ItemDropCount", 1L));
+          insertMonsterLootRank.addBatch();
+        }
+      }
+
+      insertMonsterLootRank.executeBatch();
     }
   }
 }

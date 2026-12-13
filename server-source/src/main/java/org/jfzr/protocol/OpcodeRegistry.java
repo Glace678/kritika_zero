@@ -16,8 +16,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Reporting distinguishes distinct numbers from catalog names; a formula match is not native wire certification.
- * The source CSV's historical counts do not describe the bundled edition (1,614 names, 1,596 numbers).
+ * Reporting distinguishes distinct numbers from catalog names; a formula match is not native wire
+ * certification. The source CSV's historical counts do not describe the bundled edition (1,614
+ * names, 1,596 numbers).
  */
 public final class OpcodeRegistry {
   private static final Logger log = LoggerFactory.getLogger(OpcodeRegistry.class);
@@ -26,16 +27,19 @@ public final class OpcodeRegistry {
   private final Map<String, Integer> byName = new HashMap<>();
   private final Set<String> unverified = new HashSet<>();
 
-  public OpcodeRegistry() {
-  }
+  public OpcodeRegistry() {}
 
   public static OpcodeRegistry load() {
     InputStream source = OpcodeRegistry.class.getResourceAsStream("/opcodes.csv");
-    if (source == null) throw new IllegalStateException("Missing bundled opcode catalog");
-    try (BufferedReader rows = new BufferedReader(new InputStreamReader(source, StandardCharsets.UTF_8))) {
+    if (source == null) {
+      throw new IllegalStateException("Missing bundled opcode catalog");
+    }
+
+    try (BufferedReader rows =
+        new BufferedReader(new InputStreamReader(source, StandardCharsets.UTF_8))) {
       return parse(rows);
-    } catch (IOException e) {
-      throw new IllegalStateException("Cannot load bundled opcode catalog", e);
+    } catch (IOException ioException) {
+      throw new IllegalStateException("Cannot load bundled opcode catalog", ioException);
     }
   }
 
@@ -46,28 +50,52 @@ public final class OpcodeRegistry {
     while ((row = rows.readLine()) != null) {
       line++;
       row = row.trim();
-      if (row.isEmpty() || row.startsWith("#")) continue;
+      if (row.isEmpty() || row.startsWith("#")) {
+        continue;
+      }
+
       String[] fields = row.split(",", 5);
-      if (fields.length < 2 || fields[1].trim().isEmpty()) throw new IOException("Missing name at line " + line);
+      if (fields.length < 2 || fields[1].trim().isEmpty()) {
+        throw new IOException("Missing name at line " + line);
+      }
+
       String name = fields[1].trim();
       String text = fields[0].trim();
       if (text.isEmpty() || text.equalsIgnoreCase("TBD")) {
         result.byName.putIfAbsent(name, -1);
       } else {
         int id;
-        try { id = Integer.decode(text); }
-        catch (NumberFormatException e) { throw new IOException("Invalid catalog number at line " + line, e); }
-        if (id < 0 || id > 65535) throw new IOException("Catalog number out of range at line " + line);
+        try {
+          id = Integer.decode(text);
+        } catch (NumberFormatException numberFormatException) {
+          throw new IOException("Invalid catalog number at line " + line, numberFormatException);
+        }
+        if (id < 0 || id > 65535) {
+          throw new IOException("Catalog number out of range at line " + line);
+        }
+
         Integer prev = result.byName.put(name, id);
-        if (prev != null && prev >= 0 && prev != id) throw new IOException("Inconsistent catalog name at line " + line);
+        if (prev != null && prev >= 0 && prev != id) {
+          throw new IOException("Inconsistent catalog name at line " + line);
+        }
+
         result.aliases.computeIfAbsent(id, k -> new LinkedHashSet<>()).add(name);
-        result.byId.put(id, name); // historical display label only; does not select a protocol variant
+        result.byId.put(
+            id, name); // Historical display label only. Does not select a protocol variant.
       }
       String status = fields.length > 3 ? fields[3].trim() : "";
-      if (!"verified".equalsIgnoreCase(status) && !"formula-verified".equalsIgnoreCase(status)) result.unverified.add(name);
+      if (!"verified".equalsIgnoreCase(status) && !"formula-verified".equalsIgnoreCase(status)) {
+        result.unverified.add(name);
+      }
     }
-    if (result.byId.isEmpty()) throw new IOException("No numbered entries in catalog");
-    log.info("Opcode catalog: {} names, {} distinct numeric identifiers", result.byName.size(), result.byId.size());
+    if (result.byId.isEmpty()) {
+      throw new IOException("No numbered entries in catalog");
+    }
+
+    log.info(
+        "Opcode catalog: {} names, {} distinct numeric identifiers",
+        result.byName.size(),
+        result.byId.size());
     return result;
   }
 
@@ -76,16 +104,18 @@ public final class OpcodeRegistry {
     return Collections.unmodifiableSet(aliases.getOrDefault(id, Set.of()));
   }
 
-  public String nameOf(int var1) {
-    return this.byId.get(var1);
+  public String nameOf(int nameOfIndex) {
+    return this.byId.get(nameOfIndex);
   }
 
-  public int opcodeOf(String var1) {
-    return this.byName.getOrDefault(var1, -1);
+  public int opcodeOf(String opcodeOfKey) {
+    return this.byName.getOrDefault(opcodeOfKey, -1);
   }
 
-  public boolean isVerified(String var1) {
-    return !this.unverified.contains(var1) && this.byName.containsKey(var1) && this.byName.get(var1) >= 0;
+  public boolean isVerified(String isVerifiedKey) {
+    return !this.unverified.contains(isVerifiedKey)
+        && this.byName.containsKey(isVerifiedKey)
+        && this.byName.get(isVerifiedKey) >= 0;
   }
 
   public Map<Integer, String> all() {
@@ -96,7 +126,7 @@ public final class OpcodeRegistry {
     return this.byName.size();
   }
 
-  public boolean contains(int var1) {
-    return this.byId.containsKey(var1);
+  public boolean contains(int containsIndex) {
+    return this.byId.containsKey(containsIndex);
   }
 }

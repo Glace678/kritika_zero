@@ -15,133 +15,203 @@ public final class ProgressionSync {
   public static final int XP_QUEST_CAUSE = 3;
   public static final int XP_NPC_CAUSE = 1;
 
-  private ProgressionSync() {
-  }
+  private ProgressionSync() {}
 
-  public static byte[] playerInfo(String var0, int var1, long var2, long var4, int var6) {
-    if (var1 == 1) {
+  public static byte[] playerInfo(
+      String playerInfoKey,
+      int playerInfoIndex,
+      long playerInfoId,
+      long inputPlayerInfoId,
+      int inputPlayerInfoIndex) {
+    if (playerInfoIndex == 1) {
       throw new IllegalArgumentException("XP requires ExpReportData JSON; use experience()");
     } else {
       return new PacketWriter()
-        .bytes(RoleListBuilder.wstr(var0))
-        .u32((long)var1)
-        .bytes(RoleListBuilder.wstr(Long.toString(var2)))
-        .bytes(RoleListBuilder.wstr(Long.toString(var4)))
-        .u32((long)var6)
-        .toByteArray();
+          .bytes(RoleListBuilder.wstr(playerInfoKey))
+          .u32((long) playerInfoIndex)
+          .bytes(RoleListBuilder.wstr(Long.toString(playerInfoId)))
+          .bytes(RoleListBuilder.wstr(Long.toString(inputPlayerInfoId)))
+          .u32((long) inputPlayerInfoIndex)
+          .toByteArray();
     }
   }
 
-  public static byte[] experience(String var0, long var1, long var3, int var5) {
+  public static byte[] experience(
+      String experienceKey, long experienceId, long inputExperienceId, int experienceIndex) {
     return new PacketWriter()
-      .bytes(RoleListBuilder.wstr(var0))
-      .u32(1L)
-      .bytes(RoleListBuilder.wstr(Long.toString(var1)))
-      .bytes(RoleListBuilder.wstr(ExpReportCodec.encode(var3)))
-      .u32((long)var5)
-      .toByteArray();
+        .bytes(RoleListBuilder.wstr(experienceKey))
+        .u32(1L)
+        .bytes(RoleListBuilder.wstr(Long.toString(experienceId)))
+        .bytes(RoleListBuilder.wstr(ExpReportCodec.encode(inputExperienceId)))
+        .u32((long) experienceIndex)
+        .toByteArray();
   }
 
-  public static boolean isCapturedExperience(GameContext var0, Session var1, Packet var2) {
-    if (var2.opcode() == 9317 && var1.characterId() > 0) {
-      PacketReader var3 = new PacketReader(var2.body());
-      String var4 = QuestCodec.readString(var3);
-      if (var3.u32() != 1L) {
+  public static boolean isCapturedExperience(
+      GameContext gameContext, Session clientSession, Packet packet) {
+    if (packet.opcode() == 9317 && clientSession.characterId() > 0) {
+      PacketReader packetReader = new PacketReader(packet.body());
+      String string = QuestCodec.readString(packetReader);
+      if (packetReader.u32() != 1L) {
         return false;
       } else {
-        CharacterDao.Character var5 = var0.characters().findById((long)var1.characterId());
-        return var5 != null && var5.name().equals(var4);
+        CharacterDao.Character character =
+            gameContext.characters().findById((long) clientSession.characterId());
+        return character != null && character.name().equals(string);
       }
     } else {
       return false;
     }
   }
 
-  public static Packet rewrite(GameContext var0, Session var1, Packet var2) {
-    if (var2.opcode() == 15724) {
-      PacketReader var11 = new PacketReader(var2.body());
-      String var12 = QuestCodec.readString(var11);
-      String var13 = QuestCodec.readString(var11);
-      CharacterDao.Character var14 = var0.characters().findByLoginAndName(var12, var13);
-      if (var14 == null) {
-        return var2;
+  public static Packet rewrite(GameContext gameContext, Session clientSession, Packet packet) {
+    if (packet.opcode() == 15724) {
+      return rewriteDynamicProgression(gameContext, packet);
+    }
+    if (packet.opcode() == 9317 && clientSession.characterId() > 0) {
+      return rewriteProgressionNotice(gameContext, clientSession, packet);
+    }
+    return packet;
+  }
+
+  private static Packet rewriteDynamicProgression(GameContext gameContext, Packet packet) {
+    PacketReader packetReader = new PacketReader(packet.body());
+    String string = QuestCodec.readString(packetReader);
+    String currentString = QuestCodec.readString(packetReader);
+    CharacterDao.Character character =
+        gameContext.characters().findByLoginAndName(string, currentString);
+    if (character == null) {
+      return packet;
+    } else {
+      int position = packetReader.position();
+      if (packet.body().length < position + 12) {
+        throw new IllegalArgumentException("Short DynamicPlayerInfo");
       } else {
-        int var15 = var11.position();
-        if (var2.body().length < var15 + 12) {
-          throw new IllegalArgumentException("Short DynamicPlayerInfo");
-        } else {
-          byte[] var16 = (byte[])var2.body().clone();
-          put32(var16, var15 + 4, (long)var14.level());
-          put32(var16, var15 + 8, var14.exp());
-          return new Packet(var2.opcode(), var16);
-        }
+        byte[] clone = (byte[]) packet.body().clone();
+        put32(clone, position + 4, (long) character.level());
+        put32(clone, position + 8, character.exp());
+        return new Packet(packet.opcode(), clone);
       }
-    } else if (var2.opcode() == 9317 && var1.characterId() > 0) {
-      PacketReader var3 = new PacketReader(var2.body());
-      String var4 = QuestCodec.readString(var3);
-      int var5 = (int)var3.u32();
-      if (var5 >= 0 && var5 <= 2) {
-        CharacterDao.Character var6 = var0.characters().findById((long)var1.characterId());
-        if (var6 != null && var6.name().equals(var4)) {
-          QuestCodec.readString(var3);
-          QuestCodec.readString(var3);
-          int var7 = (int)var3.u32();
-          CharacterProgressionDao.State var8 = var0.progression().state(var6.id());
-          long var9 = var5 == 0 ? (long)var8.level() : (var5 == 1 ? var8.exp() : (long)var8.skillPoints());
-          return var5 == 1 ? var2 : new Packet(var2.opcode(), playerInfo(var4, var5, var9, var9, var7));
+    }
+  }
+
+  private static Packet rewriteProgressionNotice(
+      GameContext gameContext, Session clientSession, Packet packet) {
+    PacketReader currentPacketReader = new PacketReader(packet.body());
+    String localString = QuestCodec.readString(currentPacketReader);
+    int u32 = (int) currentPacketReader.u32();
+    if (u32 >= 0 && u32 <= 2) {
+      CharacterDao.Character currentCharacter =
+          gameContext.characters().findById((long) clientSession.characterId());
+      if (currentCharacter != null && currentCharacter.name().equals(localString)) {
+        QuestCodec.readString(currentPacketReader);
+        QuestCodec.readString(currentPacketReader);
+        int currentU32 = (int) currentPacketReader.u32();
+        CharacterProgressionDao.State state =
+            gameContext.progression().state(currentCharacter.id());
+        long identifier;
+        if (u32 == 0) {
+          identifier = (long) state.level();
         } else {
-          return var2;
+          if (u32 == 1) {
+            identifier = state.exp();
+          } else {
+            identifier = (long) state.skillPoints();
+          }
         }
+
+        return u32 == 1
+            ? packet
+            : new Packet(
+                packet.opcode(), playerInfo(localString, u32, identifier, identifier, currentU32));
       } else {
-        return var2;
+        return packet;
       }
     } else {
-      return var2;
+      return packet;
     }
   }
 
-  public static void afterPacket(GameContext var0, Session var1, Packet var2) {
-    if (var2.opcode() == 7641 && var1.characterId() > 0) {
-      CharacterDao.Character var3 = var0.characters().findById((long)var1.characterId());
-      if (var3 != null) {
-        CharacterProgressionDao.State var4 = var0.progression().state((long)var1.characterId());
-        var0.sendRaw(var1, new Packet(9317, playerInfo(var3.name(), 2, (long)var4.skillPoints(), (long)var4.skillPoints(), 0)));
-        SkillGrowthSync.publish(var0, var1);
-      }
-    }
-  }
-
-  public static void publish(GameContext var0, Session var1, CharacterProgressionDao.Change var2) {
-    publish(var0, var1, var2, 3);
-  }
-
-  public static void publish(GameContext var0, Session var1, CharacterProgressionDao.Change var2, int var3) {
-    CharacterDao.Character var4 = var0.characters().findById((long)var1.characterId());
-    if (var4 != null) {
-      CharacterProgressionDao.State var5 = var2.before();
-      CharacterProgressionDao.State var6 = var2.after();
-      if (var6.level() != var5.level()) {
-        var0.sendRaw(var1, new Packet(9317, playerInfo(var4.name(), 0, (long)var6.level(), (long)var5.level(), 0)));
-      }
-
-      if (var2.applied() && var2.amount() > 0L) {
-        var0.sendRaw(var1, new Packet(9317, experience(var4.name(), var6.exp(), var2.amount(), var3)));
-      }
-
-      var0.sendRaw(var1, new Packet(9317, playerInfo(var4.name(), 2, (long)var6.skillPoints(), (long)var5.skillPoints(), 0)));
-      if (var6.level() != var5.level()) {
-        if (org.jfzr.game.StarterQuestSync.eligibleTransition(var0,var1)) new org.jfzr.game.QuestSync(var0).restore(var1);
-        SkillGrowthSync.publish(var0, var1);
-        InventoryCapacitySync.publish(var0, var1);
-        ActorEquipmentStatusSync.publish(var0, var1);
-        StageLicenseSync.publish(var0, var1);
+  public static void afterPacket(GameContext gameContext, Session clientSession, Packet packet) {
+    if (packet.opcode() == 7641 && clientSession.characterId() > 0) {
+      CharacterDao.Character character =
+          gameContext.characters().findById((long) clientSession.characterId());
+      if (character != null) {
+        CharacterProgressionDao.State state =
+            gameContext.progression().state((long) clientSession.characterId());
+        gameContext.sendRaw(
+            clientSession,
+            new Packet(
+                9317,
+                playerInfo(
+                    character.name(),
+                    2,
+                    (long) state.skillPoints(),
+                    (long) state.skillPoints(),
+                    0)));
+        SkillGrowthSync.publish(gameContext, clientSession);
       }
     }
   }
 
-  private static void put32(byte[] var0, int var1, long var2) {
-    for (int var4 = 0; var4 < 4; var4++) {
-      var0[var1 + var4] = (byte)((int)(var2 >>> 8 * var4));
+  public static void publish(
+      GameContext gameContext, Session clientSession, CharacterProgressionDao.Change change) {
+    publish(gameContext, clientSession, change, 3);
+  }
+
+  public static void publish(
+      GameContext gameContext,
+      Session clientSession,
+      CharacterProgressionDao.Change change,
+      int publishIndex) {
+    CharacterDao.Character character =
+        gameContext.characters().findById((long) clientSession.characterId());
+    if (character != null) {
+      CharacterProgressionDao.State state = change.before();
+      CharacterProgressionDao.State currentState = change.after();
+      if (currentState.level() != state.level()) {
+        gameContext.sendRaw(
+            clientSession,
+            new Packet(
+                9317,
+                playerInfo(
+                    character.name(), 0, (long) currentState.level(), (long) state.level(), 0)));
+      }
+
+      if (change.applied() && change.amount() > 0L) {
+        gameContext.sendRaw(
+            clientSession,
+            new Packet(
+                9317,
+                experience(character.name(), currentState.exp(), change.amount(), publishIndex)));
+      }
+
+      gameContext.sendRaw(
+          clientSession,
+          new Packet(
+              9317,
+              playerInfo(
+                  character.name(),
+                  2,
+                  (long) currentState.skillPoints(),
+                  (long) state.skillPoints(),
+                  0)));
+      if (currentState.level() != state.level()) {
+        if (org.jfzr.game.StarterQuestSync.eligibleTransition(gameContext, clientSession)) {
+          new org.jfzr.game.QuestSync(gameContext).restore(clientSession);
+        }
+
+        SkillGrowthSync.publish(gameContext, clientSession);
+        InventoryCapacitySync.publish(gameContext, clientSession);
+        ActorEquipmentStatusSync.publish(gameContext, clientSession);
+        StageLicenseSync.publish(gameContext, clientSession);
+      }
+    }
+  }
+
+  private static void put32(byte[] payload, int put32Index, long put32Id) {
+    for (int index = 0; index < 4; index++) {
+      payload[put32Index + index] = (byte) ((int) (put32Id >>> 8 * index));
     }
   }
 }

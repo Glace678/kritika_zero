@@ -10,54 +10,56 @@ import org.jfzr.data.Database;
 public final class PopStageDao {
   private final Database db;
 
-  public PopStageDao(Database var1) {
-    this.db = var1;
+  public PopStageDao(Database inputDb) {
+    this.db = inputDb;
   }
 
-  public List<String> selectableStages(int var1) {
-    ArrayList var2 = new ArrayList();
+  public List<String> selectableStages(int selectableStagesIndex) {
+    ArrayList entries = new ArrayList();
 
     try {
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement(
-          "SELECT DISTINCT Id, IFNULL(RecommandLevel,'') FROM StageInfo WHERE IFNULL(StageType,'')='STAGE' ORDER BY row_id"
-        );
-        ResultSet var5 = var4.executeQuery();
-      ) {
-        while (var5.next()) {
-          String var6 = var5.getString(1);
-          if (var6 != null && !var6.isBlank() && levelInRange(var5.getString(2), var1)) {
-            var2.add(var6);
+      try (Connection connection = this.db.open();
+          PreparedStatement findStageInfo =
+              connection.prepareStatement(
+                  "SELECT DISTINCT Id, IFNULL(RecommandLevel,'') FROM StageInfo WHERE IFNULL(StageType,'')='STAGE' ORDER BY row_id");
+          ResultSet rows = findStageInfo.executeQuery(); ) {
+        while (rows.next()) {
+          String text = rows.getString(1);
+          if (text != null
+              && !text.isBlank()
+              && levelInRange(rows.getString(2), selectableStagesIndex)) {
+            entries.add(text);
           }
         }
       }
 
-      return var2;
-    } catch (Exception var14) {
-      throw new IllegalStateException("\u67e5\u53ef\u8fdb\u5165\u5173\u5361\u5931\u8d25: level=" + var1, var14);
+      return entries;
+    } catch (Exception failure) {
+      throw new IllegalStateException(
+          "\u67e5\u53ef\u8fdb\u5165\u5173\u5361\u5931\u8d25: level=" + selectableStagesIndex,
+          failure);
     }
   }
 
-  private static boolean levelInRange(String var0, int var1) {
-    if (var0 != null && !var0.isBlank()) {
-      int var2 = var0.indexOf(40);
-      int var3 = var0.lastIndexOf(41);
-      if (var2 >= 0 && var3 > var2) {
-        String[] var4 = var0.substring(var2 + 1, var3).split(",");
-        if (var4.length < 2) {
-          return true;
-        } else {
-          try {
-            int var5 = Integer.parseInt(var4[0].trim());
-            int var6 = Integer.parseInt(var4[1].trim());
-            return var1 >= var5 && var1 <= var6;
-          } catch (NumberFormatException var7) {
-            return true;
-          }
-        }
-      } else {
+  private static boolean levelInRange(String levelInRangeKey, int levelInRangeIndex) {
+    if (!(levelInRangeKey != null && !levelInRangeKey.isBlank())) {
+      return true;
+    }
+
+    int indexOf = levelInRangeKey.indexOf(40);
+    int lastIndexOf = levelInRangeKey.lastIndexOf(41);
+    if (indexOf >= 0 && lastIndexOf > indexOf) {
+      String[] split = levelInRangeKey.substring(indexOf + 1, lastIndexOf).split(",");
+      if (split.length < 2) {
         return true;
+      } else {
+        try {
+          int number = Integer.parseInt(split[0].trim());
+          int currentNumber = Integer.parseInt(split[1].trim());
+          return levelInRangeIndex >= number && levelInRangeIndex <= currentNumber;
+        } catch (NumberFormatException numberFormatException) {
+          return true;
+        }
       }
     } else {
       return true;

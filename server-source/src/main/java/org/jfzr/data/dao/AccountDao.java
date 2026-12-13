@@ -10,99 +10,117 @@ import org.jfzr.data.Database;
 public final class AccountDao {
   private final Database db;
 
-  public AccountDao(Database var1) {
-    this.db = var1;
+  public AccountDao(Database inputDb) {
+    this.db = inputDb;
   }
 
   public Account findOrCreate(String login, String password) {
-    try (Connection c = db.open()) {
-      Account existing = findByLogin(c, login);
-      if (existing != null) return existing;
-      try (PreparedStatement insert = c.prepareStatement(
-          "INSERT INTO account(login,password_hash,publisher) VALUES(?,?,'tencent') ON CONFLICT(login) DO NOTHING")) {
+    try (Connection connection = db.open()) {
+      Account existing = findByLogin(connection, login);
+      if (existing != null) {
+        return existing;
+      }
+
+      try (PreparedStatement insert =
+          connection.prepareStatement(
+              "INSERT INTO account(login,password_hash,publisher) VALUES(?,?,'tencent') ON CONFLICT(login) DO NOTHING")) {
         insert.setString(1, login);
         insert.setString(2, sha256(password == null ? "" : password));
         insert.executeUpdate();
       }
-      Account stored = findByLogin(c, login);
-      if (stored == null) throw new IllegalStateException("Account was not stored");
+      Account stored = findByLogin(connection, login);
+      if (stored == null) {
+        throw new IllegalStateException("Account was not stored");
+      }
+
       return stored;
     } catch (Exception failure) {
       throw new IllegalStateException("Account lookup or creation failed", failure);
     }
   }
 
-  private static Account findByLogin(Connection c, String login) throws java.sql.SQLException {
-    try (PreparedStatement select = c.prepareStatement(
-        "SELECT id,login,publisher,banned,cash_point FROM account WHERE login=?")) {
+  private static Account findByLogin(Connection connection, String login)
+      throws java.sql.SQLException {
+    try (PreparedStatement select =
+        connection.prepareStatement(
+            "SELECT id,login,publisher,banned,cash_point FROM account WHERE login=?")) {
       select.setString(1, login);
-      try (ResultSet r = select.executeQuery()) {
-        return r.next() ? new Account(r.getLong(1), r.getString(2), r.getString(3), r.getInt(4) != 0, r.getInt(5)) : null;
+      try (ResultSet rows = select.executeQuery()) {
+        return rows.next()
+            ? new Account(
+                rows.getLong(1),
+                rows.getString(2),
+                rows.getString(3),
+                rows.getInt(4) != 0,
+                rows.getInt(5))
+            : null;
       }
     }
   }
 
-  public void touchLogin(long var1) {
+  public void touchLogin(long touchLoginId) {
     try {
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement("UPDATE account SET last_login_at = datetime('now') WHERE id = ?");
-      ) {
-        var4.setLong(1, var1);
-        var4.executeUpdate();
+      try (Connection connection = this.db.open();
+          PreparedStatement updateAccount =
+              connection.prepareStatement(
+                  "UPDATE account SET last_login_at = datetime('now') WHERE id = ?"); ) {
+        updateAccount.setLong(1, touchLoginId);
+        updateAccount.executeUpdate();
       }
-    } catch (Exception var11) {
-      throw new IllegalStateException("\u66f4\u65b0\u767b\u5f55\u65f6\u95f4\u5931\u8d25: " + var1, var11);
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException(
+          "\u66f4\u65b0\u767b\u5f55\u65f6\u95f4\u5931\u8d25: " + touchLoginId, currentFailure);
     }
   }
 
-  public int cashPoint(long var1) {
+  public int cashPoint(long cashPointId) {
     try {
-      int var6;
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement("SELECT cash_point FROM account WHERE id = ?");
-      ) {
-        var4.setLong(1, var1);
+      int number;
+      try (Connection connection = this.db.open();
+          PreparedStatement findAccount =
+              connection.prepareStatement("SELECT cash_point FROM account WHERE id = ?"); ) {
+        findAccount.setLong(1, cashPointId);
 
-        try (ResultSet var5 = var4.executeQuery()) {
-          var6 = var5.next() ? var5.getInt(1) : 0;
+        try (ResultSet rows = findAccount.executeQuery()) {
+          number = rows.next() ? rows.getInt(1) : 0;
         }
       }
 
-      return var6;
-    } catch (Exception var14) {
-      throw new IllegalStateException("\u8bfb\u70b9\u5238\u5931\u8d25: " + var1, var14);
+      return number;
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException(
+          "\u8bfb\u70b9\u5238\u5931\u8d25: " + cashPointId, currentFailure);
     }
   }
 
-  public void adjustCashPoint(long var1, int var3) {
+  public void adjustCashPoint(long adjustCashPointId, int adjustCashPointIndex) {
     try {
-      try (
-        Connection var4 = this.db.open();
-        PreparedStatement var5 = var4.prepareStatement("UPDATE account SET cash_point = MAX(0, cash_point + ?) WHERE id = ?");
-      ) {
-        var5.setInt(1, var3);
-        var5.setLong(2, var1);
-        var5.executeUpdate();
+      try (Connection connection = this.db.open();
+          PreparedStatement updateAccount =
+              connection.prepareStatement(
+                  "UPDATE account SET cash_point = MAX(0, cash_point + ?) WHERE id = ?"); ) {
+        updateAccount.setInt(1, adjustCashPointIndex);
+        updateAccount.setLong(2, adjustCashPointId);
+        updateAccount.executeUpdate();
       }
-    } catch (Exception var12) {
-      throw new IllegalStateException("\u8c03\u6574\u70b9\u5238\u5931\u8d25: " + var1, var12);
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException(
+          "\u8c03\u6574\u70b9\u5238\u5931\u8d25: " + adjustCashPointId, currentFailure);
     }
   }
 
-  private static String sha256(String var0) throws Exception {
-    MessageDigest var1 = MessageDigest.getInstance("SHA-256");
-    byte[] var2 = var1.digest(var0.getBytes(StandardCharsets.UTF_8));
-    StringBuilder var3 = new StringBuilder(var2.length * 2);
+  private static String sha256(String sha256Key) throws Exception {
+    MessageDigest messageDigest = MessageDigest.getInstance("SHA-256");
+    byte[] digest = messageDigest.digest(sha256Key.getBytes(StandardCharsets.UTF_8));
+    StringBuilder textBuilder = new StringBuilder(digest.length * 2);
 
-    for (byte var7 : var2) {
-      var3.append(String.format("%02x", var7));
+    for (byte flag : digest) {
+      textBuilder.append(String.format("%02x", flag));
     }
 
-    return var3.toString();
+    return textBuilder.toString();
   }
 
-  public static record Account(long id, String login, String publisher, boolean banned, int cashPoint) {
-  }
+  public static record Account(
+      long id, String login, String publisher, boolean banned, int cashPoint) {}
 }

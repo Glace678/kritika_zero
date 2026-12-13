@@ -20,264 +20,297 @@ public final class CashProductCodec {
   public static final int TAG_APPLE_DATETIME = hash16("Apple::DateTime");
   public static final long SALE_PERIOD_NONE = 271389657600000000L;
 
-  public CashProductCodec() {
-  }
+  public CashProductCodec() {}
 
-  public static int hash16(String var0) {
-    int var1 = 0;
+  public static int hash16(String index) {
+    int number = 0;
 
-    for (int var2 = 0; var2 < var0.length(); var2++) {
-      var1 = (var0.charAt(var2) % 31 + var1 * 31) % 64000000;
+    for (int currentIndex = 0; currentIndex < index.length(); currentIndex++) {
+      number = (index.charAt(currentIndex) % 31 + number * 31) % 64000000;
     }
 
-    return var1 & 65535;
+    return number & 65535;
   }
 
-  public static CashProductCodec.Element decode(byte[] var0, int var1, int[] var2) {
-    CashProductCodec.Element var3 = new CashProductCodec.Element();
-    int var4 = var1 + 2;
-    var3.oidProduct = (long)i32r(var0, var4) & 4294967295L;
-    var4 += 4;
-    var4 = str(var0, var4, var1x -> var3.productId = var1x);
-    var4 = str(var0, var4, var1x -> var3.productName = var1x);
-    var3.count = i32r(var0, var4);
-    var4 += 4;
-    var3.usableClass = i32r(var0, var4);
-    var4 += 4;
-    var3.price = i32r(var0, var4);
-    var4 += 4;
-    var3.discountPrice = i32r(var0, var4);
-    var4 += 4;
-    var3.category = i32r(var0, var4);
-    var4 += 4;
-    var4 += 8;
-    var4 += 8;
-    var3.expireProduct = i32r(var0, var4);
-    var4 += 4;
-    var3.kpointLimit = i32r(var0, var4);
-    var4 += 4;
-    var3.accountMaxQuantity = i32r(var0, var4);
-    var4 += 4;
-    var3.purchaseInterval = i32r(var0, var4);
-    var4 += 4;
-    var4 += 2;
-    var4 += 2;
-    long var5 = 0L;
+  public static CashProductCodec.Element decode(byte[] payload, int decodeIndex, int[] numbers) {
+    CashProductCodec.Element element = new CashProductCodec.Element();
+    int number = decodeIndex + 2;
+    element.oidProduct = (long) i32r(payload, number) & 4294967295L;
+    number += 4;
+    number = str(payload, number, decodeKey -> element.productId = decodeKey);
+    number = str(payload, number, inputDecodeKey -> element.productName = inputDecodeKey);
+    element.count = i32r(payload, number);
+    number += 4;
+    element.usableClass = i32r(payload, number);
+    number += 4;
+    element.price = i32r(payload, number);
+    number += 4;
+    element.discountPrice = i32r(payload, number);
+    number += 4;
+    element.category = i32r(payload, number);
+    number += 4;
+    number += 8;
+    number += 8;
+    element.expireProduct = i32r(payload, number);
+    number += 4;
+    element.kpointLimit = i32r(payload, number);
+    number += 4;
+    element.accountMaxQuantity = i32r(payload, number);
+    number += 4;
+    element.purchaseInterval = i32r(payload, number);
+    number += 4;
+    number += 2;
+    number += 2;
+    long currentSalePeriodMicros = 0L;
 
-    for (int var7 = 7; var7 >= 0; var7--) {
-      var5 = var5 << 8 | (long)var0[var4 + var7] & 255L;
+    for (int index = 7; index >= 0; index--) {
+      currentSalePeriodMicros =
+          currentSalePeriodMicros << 8 | (long) payload[number + index] & 255L;
     }
 
-    var3.salePeriodMicros = var5;
-    var4 += 8;
-    var3.refundable = var0[var4++] != 0;
-    var3.presentable = var0[var4++] != 0;
-    var3.cashUsable = var0[var4++] != 0;
-    var3.kpointUsable = var0[var4++] != 0;
-    var3.mileageUsable = var0[var4++] != 0;
-    var3.goldUsable = var0[var4++] != 0;
-    var3.relationSortDesc = var0[var4++] != 0;
-    var3.productType = i32r(var0, var4);
-    var4 += 4;
-    var3.productTag = i32r(var0, var4);
-    var4 += 4;
-    var3.limitProductCount = i32r(var0, var4);
-    var4 += 4;
-    var3.soldCount = i32r(var0, var4);
-    var4 += 4;
-    var3.orderCategory = i32r(var0, var4);
-    var4 += 4;
-    var4 = str(var0, var4, var1x -> var3.limitWeek = var1x);
-    var4 = str(var0, var4, var1x -> var3.limitTime = var1x);
-    var3.buyableVip = var0[var4++] != 0;
-    if (var2 != null) {
-      var2[0] = var4 - var1;
+    element.salePeriodMicros = currentSalePeriodMicros;
+    number += 8;
+    element.refundable = payload[number++] != 0;
+    element.presentable = payload[number++] != 0;
+    element.cashUsable = payload[number++] != 0;
+    element.kpointUsable = payload[number++] != 0;
+    element.mileageUsable = payload[number++] != 0;
+    element.goldUsable = payload[number++] != 0;
+    element.relationSortDesc = payload[number++] != 0;
+    element.productType = i32r(payload, number);
+    number += 4;
+    element.productTag = i32r(payload, number);
+    number += 4;
+    element.limitProductCount = i32r(payload, number);
+    number += 4;
+    element.soldCount = i32r(payload, number);
+    number += 4;
+    element.orderCategory = i32r(payload, number);
+    number += 4;
+    number = str(payload, number, localDecodeKey -> element.limitWeek = localDecodeKey);
+    number = str(payload, number, decodeKey2 -> element.limitTime = decodeKey2);
+    element.buyableVip = payload[number++] != 0;
+    if (numbers != null) {
+      numbers[0] = number - decodeIndex;
     }
 
-    return var3;
+    return element;
   }
 
-  private static int i32r(byte[] var0, int var1) {
-    return var0[var1] & 0xFF | (var0[var1 + 1] & 0xFF) << 8 | (var0[var1 + 2] & 0xFF) << 16 | (var0[var1 + 3] & 0xFF) << 24;
+  private static int i32r(byte[] payload, int i32RIndex) {
+    return payload[i32RIndex] & 0xFF
+        | (payload[i32RIndex + 1] & 0xFF) << 8
+        | (payload[i32RIndex + 2] & 0xFF) << 16
+        | (payload[i32RIndex + 3] & 0xFF) << 24;
   }
 
-  private static int str(byte[] var0, int var1, CashProductCodec.StrSink var2) {
-    int var3 = var0[var1] & 255 | (var0[var1 + 1] & 255) << 8;
-    String var4 = new String(var0, var1 + 2, var3 * 2, StandardCharsets.UTF_16LE);
-    var2.set(var4.replace("\u0000", ""));
-    return var1 + 2 + var3 * 2;
+  private static int str(byte[] payload, int strIndex, CashProductCodec.StrSink strSink) {
+    int number = payload[strIndex] & 255 | (payload[strIndex + 1] & 255) << 8;
+    String text = new String(payload, strIndex + 2, number * 2, StandardCharsets.UTF_16LE);
+    strSink.set(text.replace("\u0000", ""));
+    return strIndex + 2 + number * 2;
   }
 
-  public static void writeElement(ByteArrayOutputStream var0, CashProductCodec.Element var1) {
-    u16(var0, 39297);
-    i32(var0, (int)var1.oidProduct);
-    wstr(var0, var1.productId);
-    wstr(var0, var1.productName);
-    i32(var0, var1.count);
-    i32(var0, var1.usableClass);
-    i32(var0, var1.price);
-    i32(var0, var1.discountPrice);
-    i32(var0, var1.category);
-    u16(var0, 135);
-    u16(var0, 14652);
-    i32(var0, var1.packageCount);
-    u16(var0, 1308);
-    u16(var0, 14652);
-    i32(var0, var1.relationCount);
-    i32(var0, var1.expireProduct);
-    i32(var0, var1.kpointLimit);
-    i32(var0, var1.accountMaxQuantity);
-    i32(var0, var1.purchaseInterval);
-    u16(var0, TAG_SALE_PERIOD);
-    u16(var0, TAG_APPLE_DATETIME);
-    long var2 = var1.salePeriodMicros;
+  public static void writeElement(
+      ByteArrayOutputStream payloadStream, CashProductCodec.Element element) {
+    u16(payloadStream, 39297);
+    i32(payloadStream, (int) element.oidProduct);
+    wstr(payloadStream, element.productId);
+    wstr(payloadStream, element.productName);
+    i32(payloadStream, element.count);
+    i32(payloadStream, element.usableClass);
+    i32(payloadStream, element.price);
+    i32(payloadStream, element.discountPrice);
+    i32(payloadStream, element.category);
+    u16(payloadStream, 135);
+    u16(payloadStream, 14652);
+    i32(payloadStream, element.packageCount);
+    u16(payloadStream, 1308);
+    u16(payloadStream, 14652);
+    i32(payloadStream, element.relationCount);
+    i32(payloadStream, element.expireProduct);
+    i32(payloadStream, element.kpointLimit);
+    i32(payloadStream, element.accountMaxQuantity);
+    i32(payloadStream, element.purchaseInterval);
+    u16(payloadStream, TAG_SALE_PERIOD);
+    u16(payloadStream, TAG_APPLE_DATETIME);
+    long identifier = element.salePeriodMicros;
 
-    for (int var4 = 0; var4 < 8; var4++) {
-      var0.write((int)(var2 >>> 8 * var4 & 255L));
+    for (int index = 0; index < 8; index++) {
+      payloadStream.write((int) (identifier >>> 8 * index & 255L));
     }
 
-    b(var0, var1.refundable);
-    b(var0, var1.presentable);
-    b(var0, var1.cashUsable);
-    b(var0, var1.kpointUsable);
-    b(var0, var1.mileageUsable);
-    b(var0, var1.goldUsable);
-    b(var0, var1.relationSortDesc);
-    i32(var0, var1.productType);
-    i32(var0, var1.productTag);
-    i32(var0, var1.limitProductCount);
-    i32(var0, var1.soldCount);
-    i32(var0, var1.orderCategory);
-    wstr(var0, var1.limitWeek);
-    wstr(var0, var1.limitTime);
-    b(var0, var1.buyableVip);
+    b(payloadStream, element.refundable);
+    b(payloadStream, element.presentable);
+    b(payloadStream, element.cashUsable);
+    b(payloadStream, element.kpointUsable);
+    b(payloadStream, element.mileageUsable);
+    b(payloadStream, element.goldUsable);
+    b(payloadStream, element.relationSortDesc);
+    i32(payloadStream, element.productType);
+    i32(payloadStream, element.productTag);
+    i32(payloadStream, element.limitProductCount);
+    i32(payloadStream, element.soldCount);
+    i32(payloadStream, element.orderCategory);
+    wstr(payloadStream, element.limitWeek);
+    wstr(payloadStream, element.limitTime);
+    b(payloadStream, element.buyableVip);
   }
 
-  public static void writeProductList(ByteArrayOutputStream var0, List<CashProductCodec.Element> var1) {
-    u16(var0, 7344);
-    u16(var0, 14652);
-    i32(var0, var1 == null ? 0 : var1.size());
-    if (var1 != null) {
-      for (int var2 = 0; var2 < var1.size(); var2++) {
-        u16(var0, hash16("item_" + var2));
-        writeElement(var0, (CashProductCodec.Element)var1.get(var2));
+  public static void writeProductList(
+      ByteArrayOutputStream payloadStream, List<CashProductCodec.Element> elementList) {
+    u16(payloadStream, 7344);
+    u16(payloadStream, 14652);
+    i32(payloadStream, elementList == null ? 0 : elementList.size());
+    if (elementList != null) {
+      for (int index = 0; index < elementList.size(); index++) {
+        u16(payloadStream, hash16("item_" + index));
+        writeElement(payloadStream, (CashProductCodec.Element) elementList.get(index));
       }
     }
   }
 
-  public static byte[] productList(int var0, List<CashProductCodec.Element> var1, String var2, int var3) {
-    ByteArrayOutputStream var4 = new ByteArrayOutputStream(256);
-    i32(var4, var0);
-    writeProductList(var4, var1);
-    wstr(var4, var2);
-    i32(var4, var3);
-    return var4.toByteArray();
+  public static byte[] productList(
+      int productListIndex,
+      List<CashProductCodec.Element> elementList,
+      String productListKey,
+      int inputProductListIndex) {
+    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(256);
+    i32(payloadStream, productListIndex);
+    writeProductList(payloadStream, elementList);
+    wstr(payloadStream, productListKey);
+    i32(payloadStream, inputProductListIndex);
+    return payloadStream.toByteArray();
   }
 
-  public static byte[] newProductList(int var0, List<CashProductCodec.Element> var1, int var2) {
-    ByteArrayOutputStream var3 = new ByteArrayOutputStream(256);
-    i32(var3, var0);
-    writeProductList(var3, var1);
-    i32(var3, var2);
-    return var3.toByteArray();
+  public static byte[] newProductList(
+      int newProductListIndex,
+      List<CashProductCodec.Element> elementList,
+      int inputNewProductListIndex) {
+    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(256);
+    i32(payloadStream, newProductListIndex);
+    writeProductList(payloadStream, elementList);
+    i32(payloadStream, inputNewProductListIndex);
+    return payloadStream.toByteArray();
   }
 
-  public static long salePeriodFromDb(String var0, String var1) {
-    String var2 = var1 != null && !var1.trim().isEmpty() ? var1.trim() : (var0 != null ? var0.trim() : "");
-    if (var2.isEmpty()) {
+  public static long salePeriodFromDb(String salePeriodFromDbKey, String inputSalePeriodFromDbKey) {
+    String text;
+    if (inputSalePeriodFromDbKey != null && !inputSalePeriodFromDbKey.trim().isEmpty()) {
+      text = inputSalePeriodFromDbKey.trim();
+    } else {
+      if (salePeriodFromDbKey != null) {
+        text = salePeriodFromDbKey.trim();
+      } else {
+        text = "";
+      }
+    }
+
+    if (text.isEmpty()) {
       return 271389657600000000L;
     } else {
-      LocalDateTime var3 = null;
+      LocalDateTime localDateTime = null;
 
-      for (String var7 : new String[]{"yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd"}) {
+      for (String currentText : new String[] {"yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd"}) {
         try {
-          var3 = LocalDateTime.parse(var2, DateTimeFormatter.ofPattern(var7));
+          localDateTime = LocalDateTime.parse(text, DateTimeFormatter.ofPattern(currentText));
           break;
-        } catch (Exception var9) {
+        } catch (Exception failure) {
         }
       }
 
-      return var3 == null ? 271389657600000000L : ChronoUnit.MICROS.between(FeatureConfig.MEMBERSHIP_EPOCH, var3);
+      return localDateTime == null
+          ? 271389657600000000L
+          : ChronoUnit.MICROS.between(FeatureConfig.MEMBERSHIP_EPOCH, localDateTime);
     }
   }
 
-  private static void u16(ByteArrayOutputStream var0, int var1) {
-    var0.write(var1 & 0xFF);
-    var0.write(var1 >>> 8 & 0xFF);
+  private static void u16(ByteArrayOutputStream payloadStream, int u16Index) {
+    payloadStream.write(u16Index & 0xFF);
+    payloadStream.write(u16Index >>> 8 & 0xFF);
   }
 
-  private static void i32(ByteArrayOutputStream var0, int var1) {
-    var0.write(var1 & 0xFF);
-    var0.write(var1 >>> 8 & 0xFF);
-    var0.write(var1 >>> 16 & 0xFF);
-    var0.write(var1 >>> 24 & 0xFF);
+  private static void i32(ByteArrayOutputStream payloadStream, int i32Index) {
+    payloadStream.write(i32Index & 0xFF);
+    payloadStream.write(i32Index >>> 8 & 0xFF);
+    payloadStream.write(i32Index >>> 16 & 0xFF);
+    payloadStream.write(i32Index >>> 24 & 0xFF);
   }
 
-  private static void b(ByteArrayOutputStream var0, boolean var1) {
-    var0.write(var1 ? 1 : 0);
+  private static void b(ByteArrayOutputStream payloadStream, boolean enabled) {
+    payloadStream.write(enabled ? 1 : 0);
   }
 
-  private static void wstr(ByteArrayOutputStream var0, String var1) {
-    if (var1 == null) {
-      var1 = "";
+  private static void wstr(ByteArrayOutputStream payloadStream, String wstrKey) {
+    if (wstrKey == null) {
+      wstrKey = "";
     }
 
-    String var2 = var1 + "\u0000";
-    byte[] var3 = var2.getBytes(StandardCharsets.UTF_16LE);
-    u16(var0, var2.length());
-    var0.write(var3, 0, var3.length);
+    String text = wstrKey + "\u0000";
+    byte[] payload = text.getBytes(StandardCharsets.UTF_16LE);
+    u16(payloadStream, text.length());
+    payloadStream.write(payload, 0, payload.length);
   }
 
-  public static void main(String[] var0) throws Exception {
-    GameBatch.Frame var1 = GameBatch.byIdx(7);
-    if (var1 == null) {
+  public static void main(String[] arguments) throws Exception {
+    GameBatch.Frame frame = GameBatch.byIdx(7);
+    if (frame == null) {
       System.out.println("SKIP: \u5e27\u5e93 #7 \u7f3a\u5931");
     } else {
-      byte[] var2 = var1.body();
-      byte var3 = 10;
-      int[] var4 = new int[1];
-      CashProductCodec.Element var5 = decode(var2, var3, var4);
-      System.out.println("decoded \u5143\u7d20\u957f\u5ea6=" + var4[0] + "B");
-      ByteArrayOutputStream var6 = new ByteArrayOutputStream(256);
-      writeElement(var6, var5);
-      byte[] var7 = var6.toByteArray();
-      int var8 = 0;
+      byte[] body = frame.body();
+      byte flag = 10;
+      int[] numbers = new int[1];
+      CashProductCodec.Element element = decode(body, flag, numbers);
+      System.out.println("decoded \u5143\u7d20\u957f\u5ea6=" + numbers[0] + "B");
+      ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(256);
+      writeElement(payloadStream, element);
+      byte[] toByteArray = payloadStream.toByteArray();
+      int number = 0;
 
-      for (int var9 = var3 + 4; var9 + 1 < var2.length; var9++) {
-        if ((var2[var9] & 255) == 99 && (var2[var9 + 1] & 255) == 83) {
-          var8 = var9 - var3;
+      for (int index = flag + 4; index + 1 < body.length; index++) {
+        if ((body[index] & 255) == 99 && (body[index + 1] & 255) == 83) {
+          number = index - flag;
           break;
         }
       }
 
-      if (var8 <= 0) {
-        var8 = 162 - var3;
+      if (number <= 0) {
+        number = 162 - flag;
       }
 
-      int var13 = -1;
+      int currentNumber = -1;
 
-      for (int var10 = 0; var10 < var8 && var10 < var7.length; var10++) {
-        if (var2[var3 + var10] != var7[var10]) {
-          var13 = var10;
+      for (int currentIndex = 0;
+          currentIndex < number && currentIndex < toByteArray.length;
+          currentIndex++) {
+        if (body[flag + currentIndex] != toByteArray[currentIndex]) {
+          currentNumber = currentIndex;
           break;
         }
       }
 
-      System.out.println("mine=" + var7.length + "B  ref \u524d\u7f00=" + var8 + "B");
-      if (var13 < 0) {
-        System.out.println("PASS: \u524d " + var8 + " \u5b57\u8282\u4e0e\u5b98\u65b9 #7 \u9010\u5b57\u8282\u4e00\u81f4");
+      System.out.println("mine=" + toByteArray.length + "B  ref \u524d\u7f00=" + number + "B");
+      if (currentNumber < 0) {
+        System.out.println(
+            "PASS: \u524d "
+                + number
+                + " \u5b57\u8282\u4e0e\u5b98\u65b9 #7 \u9010\u5b57\u8282\u4e00\u81f4");
       } else {
-        System.out.println("FAIL: \u9996\u4e2a\u4e0d\u4e00\u81f4\u5728\u5143\u7d20\u504f\u79fb 0x" + Integer.toHexString(var13));
-        StringBuilder var14 = new StringBuilder();
-        StringBuilder var11 = new StringBuilder();
+        System.out.println(
+            "FAIL: \u9996\u4e2a\u4e0d\u4e00\u81f4\u5728\u5143\u7d20\u504f\u79fb 0x"
+                + Integer.toHexString(currentNumber));
+        StringBuilder textBuilder = new StringBuilder();
+        StringBuilder currentTextBuilder = new StringBuilder();
 
-        for (int var12 = Math.max(0, var13 - 8); var12 < var13 + 8 && var12 < Math.min(var8, var7.length); var12++) {
-          var14.append(String.format("%02x ", var2[var3 + var12] & 255));
-          var11.append(String.format("%02x ", var7[var12] & 255));
+        for (int localIndex = Math.max(0, currentNumber - 8);
+            localIndex < currentNumber + 8 && localIndex < Math.min(number, toByteArray.length);
+            localIndex++) {
+          textBuilder.append(String.format("%02x ", body[flag + localIndex] & 255));
+          currentTextBuilder.append(String.format("%02x ", toByteArray[localIndex] & 255));
         }
 
-        System.out.println("  ref : " + var14);
-        System.out.println("  mine: " + var11);
+        System.out.println("  ref : " + textBuilder);
+        System.out.println("  mine: " + currentTextBuilder);
       }
     }
   }
@@ -314,11 +347,10 @@ public final class CashProductCodec {
     public boolean buyableVip;
     public long salePeriodMicros;
 
-    public Element() {
-    }
+    public Element() {}
   }
 
   private interface StrSink {
-    void set(String var1);
+    void set(String setKey);
   }
 }

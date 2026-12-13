@@ -128,10 +128,11 @@ public final class GameHandler implements StageHandler {
   private static final int OP_CHANGE_STATUS = 2522;
   private static final int F_CHANGE_HP_RESULT = 59254;
   private static final long ALL_LOAD_END_DELAY_MS = 50L;
-  private static final long TUTORIAL_A_FALLBACK_MS = Long.getLong("jfzr.tutorialAFallbackMs", 30000L);
-  @Deprecated
-  private static final long TUTORIAL_A_DELAY_MS = 1500L;
-  private static final long JOIN_VILLAGE_FALLBACK_MS = Long.getLong("jfzr.joinVillageFallbackMs", 45000L);
+  private static final long TUTORIAL_A_FALLBACK_MS =
+      Long.getLong("jfzr.tutorialAFallbackMs", 30000L);
+  @Deprecated private static final long TUTORIAL_A_DELAY_MS = 1500L;
+  private static final long JOIN_VILLAGE_FALLBACK_MS =
+      Long.getLong("jfzr.joinVillageFallbackMs", 45000L);
   private static final long JOIN_VILLAGE_DELAY_MS = Long.getLong("jfzr.joinVillageDelayMs", 6000L);
   private final GameContext ctx;
   private final FeatureHandler features;
@@ -140,13 +141,20 @@ public final class GameHandler implements StageHandler {
   private final QuestSync questSync;
   private final StageSettlementSync stageSettlement;
   private static final int CREATE_DEFAULT_LEVEL = 1;
-  private static final boolean EXTRA_SWITCH_FRAMES = Boolean.parseBoolean(System.getProperty("jfzr.extraSwitchFrames", "true"));
-  private static final boolean SWITCH_LOAD_END = Boolean.parseBoolean(System.getProperty("jfzr.switchLoadEnd", "true"));
-  private static final boolean SECTOR_SWITCH_ENABLED = Boolean.parseBoolean(System.getProperty("jfzr.sectorSwitch", "true"));
-  private static final boolean WARP_UPLINK_LOG = Boolean.parseBoolean(System.getProperty("jfzr.warpUplinkLog", "true"));
-  private static final boolean OFFICIAL_ONLY = Boolean.parseBoolean(System.getProperty("jfzr.officialOnly", "false"));
-  private static final boolean FCAA_PROBE = Boolean.parseBoolean(System.getProperty("jfzr.fcaaProbe", "false"));
-  private static final long FCAA_PROBE_INTERVAL_MS = Long.getLong("jfzr.fcaaProbeIntervalMs", 5000L);
+  private static final boolean EXTRA_SWITCH_FRAMES =
+      Boolean.parseBoolean(System.getProperty("jfzr.extraSwitchFrames", "true"));
+  private static final boolean SWITCH_LOAD_END =
+      Boolean.parseBoolean(System.getProperty("jfzr.switchLoadEnd", "true"));
+  private static final boolean SECTOR_SWITCH_ENABLED =
+      Boolean.parseBoolean(System.getProperty("jfzr.sectorSwitch", "true"));
+  private static final boolean WARP_UPLINK_LOG =
+      Boolean.parseBoolean(System.getProperty("jfzr.warpUplinkLog", "true"));
+  private static final boolean OFFICIAL_ONLY =
+      Boolean.parseBoolean(System.getProperty("jfzr.officialOnly", "false"));
+  private static final boolean FCAA_PROBE =
+      Boolean.parseBoolean(System.getProperty("jfzr.fcaaProbe", "false"));
+  private static final long FCAA_PROBE_INTERVAL_MS =
+      Long.getLong("jfzr.fcaaProbeIntervalMs", 5000L);
   private static final int OP_CREATE_NPC = 27988;
   private static final int OP_QUEST_ACCEPT = 1202;
   private static final int OP_LOCATION_CONDITION = 54906;
@@ -160,35 +168,40 @@ public final class GameHandler implements StageHandler {
   private static final int QUEST_STATE_CONTAINER_TAG = 52878;
   private static final int NPC_FRAME_SERIAL_OFF = 58;
 
-  private final org.jfzr.net.aoi.SpatialAoiGrid.Scenes aoi=Boolean.getBoolean("jfzr.p9.aoi")
-      ?new org.jfzr.net.aoi.SpatialAoiGrid.Scenes():null;
+  private final org.jfzr.net.aoi.SpatialAoiGrid.Scenes aoi =
+      Boolean.getBoolean("jfzr.p9.aoi") ? new org.jfzr.net.aoi.SpatialAoiGrid.Scenes() : null;
 
   private final org.jfzr.admin.SqliteWriteBatchEngine endgameLane;
-  public GameHandler(GameContext var1) {
-    this(var1,null);
+
+  public GameHandler(GameContext inputCtx) {
+    this(inputCtx, null);
   }
 
-  public GameHandler(GameContext var1,org.jfzr.admin.SqliteWriteBatchEngine lane) {
-    this.endgameLane=lane;
-    this.ctx = var1;
-    this.features = var1.features();
-    this.inventoryActions = new InventoryActions(var1);
-    this.equipmentActions = new EquipmentActions(var1);
-    this.questSync = new QuestSync(var1);
-    this.stageSettlement = new StageSettlementSync(var1);
+  public GameHandler(GameContext inputCtx, org.jfzr.admin.SqliteWriteBatchEngine lane) {
+    this.endgameLane = lane;
+    this.ctx = inputCtx;
+    this.features = inputCtx.features();
+    this.inventoryActions = new InventoryActions(inputCtx);
+    this.equipmentActions = new EquipmentActions(inputCtx);
+    this.questSync = new QuestSync(inputCtx);
+    this.stageSettlement = new StageSettlementSync(inputCtx);
   }
 
-  private void sendCapturedPacket(Session var1, Packet var2) {
-    if (var2.opcode() != 54262) {
-      if (!QuestCodec.ownsSnapshotOpcode(var2.opcode())) {
-        if (var2.opcode() != 59898) {
-          if (var2.opcode() == 61962 && var1.currentStage() != null) {
-            var2 = new Packet(
-              var2.opcode(), RoleListBuilder.replaceAllWStrings(var2.body(), this.ctx.stageInfos().setting("capture_stage"), var1.currentStage())
-            );
+  private void sendCapturedPacket(Session clientSession, Packet packet) {
+    if (packet.opcode() != 54262) {
+      if (!QuestCodec.ownsSnapshotOpcode(packet.opcode())) {
+        if (packet.opcode() != 59898) {
+          if (packet.opcode() == 61962 && clientSession.currentStage() != null) {
+            packet =
+                new Packet(
+                    packet.opcode(),
+                    RoleListBuilder.replaceAllWStrings(
+                        packet.body(),
+                        this.ctx.stageInfos().setting("capture_stage"),
+                        clientSession.currentStage()));
           }
 
-          this.ctx.sendPacket(var1, var2);
+          this.ctx.sendPacket(clientSession, packet);
         }
       }
     }
@@ -200,344 +213,322 @@ public final class GameHandler implements StageHandler {
   }
 
   @Override
-  public void onConnect(Session var1) {
+  public void onConnect(Session clientSession) {
     // The gateway handoff binds this connection; accepting a TCP socket is not authentication.
-    this.ctx.sendWhoAreYou(var1, 2);
+    this.ctx.sendWhoAreYou(clientSession, 2);
   }
 
   @Override
-  public void onPacket(Session var1, Packet var2) {
-    if (var1.account().isEmpty()) {
-      if (var2.opcode() != 46725 || !this.ctx.loginFrames().claimSwitch(var1, var2.body())) {
+  public void onPacket(Session clientSession, Packet packet) {
+    if (clientSession.account().isEmpty()) {
+      if (packet.opcode() != 46725
+          || !this.ctx.loginFrames().claimSwitch(clientSession, packet.body())) {
         log.warn("[Game] Invalid or expired channel transfer");
-        var1.channel().close();
+        clientSession.channel().close();
         return;
       }
-    } else if (var2.opcode() == 46725) {
-      var1.channel().close();
+    } else if (packet.opcode() == 46725) {
+      clientSession.channel().close();
       return;
     }
-    try (GameBatch.Scope var3 = GameBatch.forSession(this.ctx, var1)) {
-      this.handlePacket(var1, var2);
+    try (GameBatch.Scope scope = GameBatch.forSession(this.ctx, clientSession)) {
+      this.handlePacket(clientSession, packet);
     }
   }
 
-  private void handlePacket(Session var1, Packet var2) {
-    if (org.jfzr.feature.Phase9GameplayRouter.handle(this.ctx, var1, var2, endgameLane)) return;
-    if (org.jfzr.feature.P4FeatureRouter.handle(this.ctx, var1, var2)) return;
-    if(!var1.villageEntry()&&org.jfzr.protocol.LootPositionCodec.supports(var2.opcode()))var1.stageRoom().combat().observeMotion(var1,var2);
-    VillageReturnSync.notePosition(var1, var2);
-    if(aoi!=null)aoi.update(var1);
-    MonsterLootSync.notePosition(var1, var2);
-    if (org.jfzr.game.EnhanceSync.handle(this.ctx,var1,var2)) return;
-    if (org.jfzr.game.TownShopSync.handle(this.ctx,var1,var2)) return;
-    if (org.jfzr.economy.EconomyPacketRouter.tryHandle(this.ctx, var1, var2)) return;
-    if (!SessionSelectionSync.onPacket(this.ctx, var1, var2)) {
-      if (!MailInboxSync.onPacket(this.ctx, var1, var2)) {
-        if (!TownTravelSync.onPacket(this.ctx, var1, var2)) {
-          if (!new GuildHandler(this.ctx).handle(var1, var2.opcode(), var2.body())) {
-            if (var2.opcode() == 50784) {
-              if (var2.bodyLength() == 0 || var2.bodyLength() == 3) {
-                var tower=var1.stageRoom().combat().tower();if(tower==null)StageServiceNpcSync.publish(this.ctx,var1);else tower.publishService(this.ctx,var1);
-              }
-            } else if (!new SkillActions(this.ctx).onPacket(var1, var2)) {
-              if (!this.equipmentActions.onPacket(var1, var2)) {
-                if (!var1.keepAliveStarted()) {
-                  var1.keepAliveStarted(true);
-                  this.ctx.startKeepAlive(var1);
-                }
+  private void handlePacket(Session clientSession, Packet packet) {
+    if (org.jfzr.feature.Phase9GameplayRouter.handle(
+        this.ctx, clientSession, packet, endgameLane)) {
+      return;
+    }
 
-                if (FCAA_PROBE && var2.opcode() == 4985) {
-                  long var3 = System.currentTimeMillis();
-                  if (var3 - var1.diagnosticProbeMillis() >= FCAA_PROBE_INTERVAL_MS) {
-                    var1.diagnosticProbeMillis(var3);
-                    byte[] var5 = FcaaProbe.build();
-                    this.ctx.sendRaw(var1, var5);
-                    log.info(
-                      "[Game] \u2605FCAA \u63a2\u9488\u5df2\u4e0b\u53d1\uff08{}\uff09\u2014\u2014 \u8bf7\u5728 x64dbg \u65ad\u70b9 008FF5AA/0043A9B7 \u89c2\u6d4b",
-                      FcaaProbe.describe(var5)
-                    );
-                  }
-                }
+    if (org.jfzr.feature.P4FeatureRouter.handle(this.ctx, clientSession, packet)) {
+      return;
+    }
 
-                this.dumpUplink(var2.opcode(), var2.body());
+    if (!clientSession.villageEntry()
+        && org.jfzr.protocol.LootPositionCodec.supports(packet.opcode())) {
+      clientSession.stageRoom().combat().observeMotion(clientSession, packet);
+    }
 
-                try {
-                  switch (var2.opcode()) {
-                    case 141:
-                      this.questSync.giveUp(var1, var2.body());
-                      break;
-                    case 312:
-                      this.questSync.complete(var1, var2.body());
-                      StageLicenseSync.publish(this.ctx, var1);
-                      break;
-                    case 1202:
-                      this.questSync.accept(var1, var2.body());
-                      StageLicenseSync.publish(this.ctx, var1);
-                      break;
-                    case 2522:
-                    case 29041:
-                      this.onCombatRecordOnly(var1, var2);
-                      break;
-                    case 2828:
-                      this.onSyncProgress(var1, var2);
-                      break;
-                    case 3174:
-                      log.info("[move] \u2605C2S 0x0C66 Move len={} body={}", var2.bodyLength(), Hex.toHex(var2.body(), 0, var2.bodyLength()));
-                      this.features.onMoveItem(var1, var2);
-                      break;
-                    case 4761:
-                      this.onRequestSwitchChannel(var1, var2);
-                      break;
-                    case 5827:
-                      if (!this.features.onUplink(var1, var2)) {
-                        this.onCombatRecordOnly(var1, var2);
-                      }
-                      break;
-                    case 6941:
-                      this.onStageReward(var1, var2);
-                      break;
-                    case 13090:
-                      this.questSync.completedList(var1);
-                      break;
-                    case 14686:
-                      this.onDeletePlayer(var1, var2);
-                      break;
-                    case 15289:
-                      PromotionTrialSync.createNpc(this.ctx, var1, var2.body());
-                      break;
-                    case 15295:
-                      this.onStageClear(var1, var2);
-                      break;
-                    case 33474: // ToServer::StageSystem::GetChaosTowerRandomBuff; only an earned floor can issue a draw.
-                      var1.stageRoom().combat().claimTowerBuff(var2.body());break;
-                    case 43422:
-                      if(var1.stageRoom().combat().useSkill(var1,var2.body()))
-                        this.ctx.sendPacket(var1,new Packet(8730,org.jfzr.protocol.StatusBundleCodec.build(var1.playerSerial(),java.util.Map.of("Mp",var1.combatPlayerMp()))));
-                      break;
-                    case 49002: // Type, Count, DefenderSerial, AttackerSerial: presentation activity only.
-                    case 16108:
-                      this.onCombatRecordOnly(var1, var2);
-                      break;
-                    case 16273:
-                    case 23526:
-                    case 25353:
-                    case 32119:
-                    case 38279:
-                    case 39909:
-                    case 47580:
-                    case 49569:
-                    case 49933:
-                    case 60853:
-                      this.features.onUplink(var1,var2);
-                      break;
-                    case 48993:
-                      org.jfzr.game.ReviveSync.handle(this.ctx,var1,var2.body());
-                      break;
-                    case 22987:
-                      this.onRequestAdditionalNpcPop(var1, var2);
-                      break;
-                    case 26069:
-                      this.onEnterPopStageWarpGate(var1, var2);
-                      break;
-                    case 26550:
-                    case 43086:
-                      StageLicenseSync.publish(this.ctx, var1);
-                      break;
-                    case 26606:
-                      this.onStageEnter(var1, var2);
-                      break;
-                    case 27262:
-                      this.onRestorePlayer(var1, var2);
-                      break;
-                    case 30099:
-                      this.onCashProductList(var1, var2);
-                      break;
-                    case 30122:
-                      this.onStepInWarpGate(var1, var2);
-                      break;
-                    case 33371:
-                      MonsterLootSync.pickup(this.ctx, var1, var2.body());
-                      break;
-                    case 35926:
-                      this.onDestroyActors(var1, var2);
-                      break;
-                    case 36015:
-                      this.onSelectPlayer(var1, var2);
-                      break;
-                    case 36188:
-                    case 36915:
-                      this.onStageLoaded(var1, var2);
-                      break;
-                    case 37951:
-                      this.onReturnVillage(var1, var2);
-                      break;
-                    case 38875:
-                      this.ctx.loginFrames().clearInputCommandReset(var1, var2);
-                      break;
-                    case 42680:
-                      this.onProjectileHit(var1, var2);
-                      break;
-                    case 43611:
-                      this.onRequestServerTime(var1, var2);
-                      break;
-                    case 45342:
-                      PackageUseService.open(this.ctx, var1, var2);
-                      break;
-                    case 46725:
-                      this.onSwitchChannel(var1, var2);
-                      break;
-                    case 48017:
-                      this.questSync.completedForNpc(var1, var2.body());
-                      break;
-                    case 48065:
-                      this.features.onUseItem(var1, var2);
-                      break;
-                    case 48859:
-                      this.onSecondPassword(var1, var2);
-                      break;
-                    case 51026:
-                      this.questSync.completeBatch(var1, var2.body());
-                      break;
-                    case 51357:
-                    case 58586:
-                      this.inventoryActions.handle(var1, var2);
-                      break;
-                    case 52247:
-                      this.onCreatePlayer(var1, var2);
-                      break;
-                    case 53327:
-                      this.onGuideReport(var1, var2);
-                      break;
-                    case 53775:
-                      this.onStageEnterMid(var1, var2);
-                      break;
-                    case 54906:
-                      this.onLocationConditionAchieve(var1, var2);
-                      break;
-                    case 55123:
-                      this.onChangeSector(var1, var2);
-                      break;
-                    case 57398:
-                      DyePointService.purchase(this.ctx, var1, var2);
-                      break;
-                    case 58300:
-                      this.onListPlayers(var1, var2);
-                      break;
-                    case 61406:
-                      this.questSync.updateNotice(var1, var2.body());
-                      break;
-                    case 65175:
-                      this.onStageLoadRequest(var1, var2);
-                      break;
-                    case 65242:
-                      this.onSkillBarChange(var1, var2);
-                      break;
-                    default:
-                      int var9 = var2.opcode();
-                      if (ClientUplinkTable.known(var9)) {
-                        int var10 = ClientUplinkTable.disposition(var9);
-                        log.info(
-                          "[Game] \u5df2\u767b\u8bb0\u4e0a\u884c op=0x{} [{}] \u5904\u7f6e={} len={} body={}",
-                          new Object[]{
-                            Integer.toHexString(var9).toUpperCase(),
-                            ClientUplinkTable.name(var9),
-                            var10 == 1 ? "\u9700\u5e94\u7b54" : "\u53ea\u8bb0\u5f55",
-                            var2.bodyLength(),
-                            Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 48))
-                          }
-                        );
-                        log.debug("[Game]   \u5907\u6ce8: {}", ClientUplinkTable.note(var9));
-                      } else {
-                        this.ctx.recordUnhandledOpcode(var9);
-                        this.dumpUplink(var9, var2.body());
-                        log.info(
-                          "[Game] \u672a\u5b9e\u73b0 op=0x{} len={} body={}",
-                          new Object[]{Integer.toHexString(var9).toUpperCase(), var2.bodyLength(), Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 80))}
-                        );
-                      }
-                  }
-                } catch (Throwable var8) {
-                  log.error(
-                    "[Game] \u2605\u5904\u7406 op=0x{} \u629b\u5f02\u5e38\uff08\u5df2\u541e\u6389\uff0c\u4fdd\u6301\u8fde\u63a5\uff09: {}",
-                    Integer.toHexString(var2.opcode()).toUpperCase(),
-                    var8.toString()
-                  );
-                  log.error("[Game]   \u5b8c\u6574\u5e27 hex={}", Hex.toHex(var2.body(), 0, var2.bodyLength()));
+    VillageReturnSync.notePosition(clientSession, packet);
+    if (aoi != null) {
+      aoi.update(clientSession);
+    }
 
-                  for (StackTraceElement var7 : var8.getStackTrace()) {
-                    log.error("[Game]     at {}", var7);
-                  }
-                }
-              }
-            }
-          }
+    MonsterLootSync.notePosition(clientSession, packet);
+    if (org.jfzr.game.EnhanceSync.handle(this.ctx, clientSession, packet)) {
+      return;
+    }
+
+    if (org.jfzr.game.TownShopSync.handle(this.ctx, clientSession, packet)) {
+      return;
+    }
+
+    if (org.jfzr.economy.EconomyPacketRouter.tryHandle(this.ctx, clientSession, packet)) {
+      return;
+    }
+
+    if (SessionSelectionSync.onPacket(this.ctx, clientSession, packet)) {
+      return;
+    }
+    if (MailInboxSync.onPacket(this.ctx, clientSession, packet)) {
+      return;
+    }
+    if (TownTravelSync.onPacket(this.ctx, clientSession, packet)) {
+      return;
+    }
+    if (new GuildHandler(this.ctx).handle(clientSession, packet.opcode(), packet.body())) {
+      return;
+    }
+    if (packet.opcode() == 50784) {
+      if (packet.bodyLength() == 0 || packet.bodyLength() == 3) {
+        var tower = clientSession.stageRoom().combat().tower();
+        if (tower == null) {
+          StageServiceNpcSync.publish(this.ctx, clientSession);
+        } else {
+          tower.publishService(this.ctx, clientSession);
         }
       }
+      return;
+    }
+    if (new SkillActions(this.ctx).onPacket(clientSession, packet)) {
+      return;
+    }
+    if (this.equipmentActions.onPacket(clientSession, packet)) {
+      return;
+    }
+    if (!clientSession.keepAliveStarted()) {
+      clientSession.keepAliveStarted(true);
+      this.ctx.startKeepAlive(clientSession);
+    }
+
+    if (FCAA_PROBE && packet.opcode() == 4985) {
+      long currentTimeMillis = System.currentTimeMillis();
+      if (currentTimeMillis - clientSession.diagnosticProbeMillis() >= FCAA_PROBE_INTERVAL_MS) {
+        clientSession.diagnosticProbeMillis(currentTimeMillis);
+        byte[] build = FcaaProbe.build();
+        this.ctx.sendRaw(clientSession, build);
+        log.info(
+            "[Game] ★FCAA 探针已下发（{}）—— 请在 x64dbg 断点 008FF5AA/0043A9B7 观测",
+            FcaaProbe.describe(build));
+      }
+    }
+
+    this.dumpUplink(packet.opcode(), packet.body());
+
+    dispatchRegisteredUplink(clientSession, packet);
+  }
+
+  private void dispatchRegisteredUplink(Session clientSession, Packet packet) {
+    try {
+      routeKnownGameUplink(clientSession, packet);
+    } catch (Throwable failure) {
+      log.error(
+          "[Game] ★处理 op=0x{} 抛异常（已吞掉，保持连接）: {}",
+          Integer.toHexString(packet.opcode()).toUpperCase(),
+          failure.toString());
+      log.error(
+          "[Game]   \u5b8c\u6574\u5e27 hex={}", Hex.toHex(packet.body(), 0, packet.bodyLength()));
+
+      for (StackTraceElement stackTraceElement : failure.getStackTrace()) {
+        log.error("[Game]     at {}", stackTraceElement);
+      }
     }
   }
 
-  private void onSwitchChannel(Session var1, Packet var2) {
+  private void routeKnownGameUplink(Session clientSession, Packet packet) throws Exception {
+    switch (packet.opcode()) {
+      case 141 -> this.questSync.giveUp(clientSession, packet.body());
+      case 312 -> completeAndPublishLicenses(clientSession, packet);
+      case 1202 -> acceptAndPublishLicenses(clientSession, packet);
+      case 2522, 29041 -> this.onCombatRecordOnly(clientSession, packet);
+      case 2828 -> this.onSyncProgress(clientSession, packet);
+      case 3174 -> moveInventoryItem(clientSession, packet);
+      case 4761 -> this.onRequestSwitchChannel(clientSession, packet);
+      case 5827 -> recordIfUnhandled(clientSession, packet);
+      case 6941 -> this.onStageReward(clientSession, packet);
+      case 13090 -> this.questSync.completedList(clientSession);
+      case 14686 -> this.onDeletePlayer(clientSession, packet);
+      case 15289 -> PromotionTrialSync.createNpc(this.ctx, clientSession, packet.body());
+      case 15295 -> this.onStageClear(clientSession, packet);
+      // Only an earned floor can issue a draw.
+      case 33474 -> clientSession.stageRoom().combat().claimTowerBuff(packet.body());
+      case 43422 -> applySkillAndPublishMana(clientSession, packet);
+      // Presentation activity only.
+      case 49002, 16108 -> this.onCombatRecordOnly(clientSession, packet);
+      case 16273, 23526, 25353, 32119, 38279, 39909, 47580, 49569, 49933, 60853 ->
+          this.features.onUplink(clientSession, packet);
+      case 48993 -> org.jfzr.game.ReviveSync.handle(this.ctx, clientSession, packet.body());
+      case 22987 -> this.onRequestAdditionalNpcPop(clientSession, packet);
+      case 26069 -> this.onEnterPopStageWarpGate(clientSession, packet);
+      case 26550, 43086 -> StageLicenseSync.publish(this.ctx, clientSession);
+      case 26606 -> this.onStageEnter(clientSession, packet);
+      case 27262 -> this.onRestorePlayer(clientSession, packet);
+      case 30099 -> this.onCashProductList(clientSession, packet);
+      case 30122 -> this.onStepInWarpGate(clientSession, packet);
+      case 33371 -> MonsterLootSync.pickup(this.ctx, clientSession, packet.body());
+      case 35926 -> this.onDestroyActors(clientSession, packet);
+      case 36015 -> this.onSelectPlayer(clientSession, packet);
+      case 36188, 36915 -> this.onStageLoaded(clientSession, packet);
+      case 37951 -> this.onReturnVillage(clientSession, packet);
+      case 38875 -> this.ctx.loginFrames().clearInputCommandReset(clientSession, packet);
+      case 42680 -> this.onProjectileHit(clientSession, packet);
+      case 43611 -> this.onRequestServerTime(clientSession, packet);
+      case 45342 -> PackageUseService.open(this.ctx, clientSession, packet);
+      case 46725 -> this.onSwitchChannel(clientSession, packet);
+      case 48017 -> this.questSync.completedForNpc(clientSession, packet.body());
+      case 48065 -> this.features.onUseItem(clientSession, packet);
+      case 48859 -> this.onSecondPassword(clientSession, packet);
+      case 51026 -> this.questSync.completeBatch(clientSession, packet.body());
+      case 51357, 58586 -> this.inventoryActions.handle(clientSession, packet);
+      case 52247 -> this.onCreatePlayer(clientSession, packet);
+      case 53327 -> this.onGuideReport(clientSession, packet);
+      case 53775 -> this.onStageEnterMid(clientSession, packet);
+      case 54906 -> this.onLocationConditionAchieve(clientSession, packet);
+      case 55123 -> this.onChangeSector(clientSession, packet);
+      case 57398 -> DyePointService.purchase(this.ctx, clientSession, packet);
+      case 58300 -> this.onListPlayers(clientSession, packet);
+      case 61406 -> this.questSync.updateNotice(clientSession, packet.body());
+      case 65175 -> this.onStageLoadRequest(clientSession, packet);
+      case 65242 -> this.onSkillBarChange(clientSession, packet);
+      default -> noteUnroutedInput(packet);
+    }
+  }
+
+  private void completeAndPublishLicenses(Session clientSession, Packet packet) throws Exception {
+    this.questSync.complete(clientSession, packet.body());
+    StageLicenseSync.publish(this.ctx, clientSession);
+  }
+
+  private void acceptAndPublishLicenses(Session clientSession, Packet packet) throws Exception {
+    this.questSync.accept(clientSession, packet.body());
+    StageLicenseSync.publish(this.ctx, clientSession);
+  }
+
+  private void moveInventoryItem(Session clientSession, Packet packet) throws Exception {
+    log.info(
+        "[move] \u2605C2S 0x0C66 Move len={} body={}",
+        packet.bodyLength(),
+        Hex.toHex(packet.body(), 0, packet.bodyLength()));
+    this.features.onMoveItem(clientSession, packet);
+  }
+
+  private void recordIfUnhandled(Session clientSession, Packet packet) throws Exception {
+    if (!this.features.onUplink(clientSession, packet)) {
+      this.onCombatRecordOnly(clientSession, packet);
+    }
+  }
+
+  private void applySkillAndPublishMana(Session clientSession, Packet packet) throws Exception {
+    if (clientSession.stageRoom().combat().useSkill(clientSession, packet.body())) {
+      this.ctx.sendPacket(
+          clientSession,
+          new Packet(
+              8730,
+              org.jfzr.protocol.StatusBundleCodec.build(
+                  clientSession.playerSerial(),
+                  java.util.Map.of("Mp", clientSession.combatPlayerMp()))));
+    }
+  }
+
+  private void noteUnroutedInput(Packet packet) throws Exception {
+
+    int opcode = packet.opcode();
+    if (ClientUplinkTable.known(opcode)) {
+      int disposition = ClientUplinkTable.disposition(opcode);
+      log.info(
+          "[Game] \u5df2\u767b\u8bb0\u4e0a\u884c op=0x{} [{}] \u5904\u7f6e={} len={} body={}",
+          new Object[] {
+            Integer.toHexString(opcode).toUpperCase(),
+            ClientUplinkTable.name(opcode),
+            disposition == 1 ? "\u9700\u5e94\u7b54" : "\u53ea\u8bb0\u5f55",
+            packet.bodyLength(),
+            Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 48))
+          });
+      log.debug("[Game]   \u5907\u6ce8: {}", ClientUplinkTable.note(opcode));
+    } else {
+      this.ctx.recordUnhandledOpcode(opcode);
+      this.dumpUplink(opcode, packet.body());
+      log.info(
+          "[Game] \u672a\u5b9e\u73b0 op=0x{} len={} body={}",
+          new Object[] {
+            Integer.toHexString(opcode).toUpperCase(),
+            packet.bodyLength(),
+            Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 80))
+          });
+    }
+  }
+
+  private void onSwitchChannel(Session clientSession, Packet packet) {
     log.info("[Game] Accepted channel handoff");
 
-    for (int var3 = 1; var3 <= 5; var3++) {
-      GameBatch.Frame var4 = new ServerFrameCatalog(this.ctx).frame(var1, var3);
-      if (var4 == null) {
-        log.warn("[Game]   \u5f15\u5bfc\u5e27 #{} \u7f3a\u5931", var3);
+    for (int index = 1; index <= 5; index++) {
+      GameBatch.Frame currentFrame = new ServerFrameCatalog(this.ctx).frame(clientSession, index);
+      if (currentFrame == null) {
+        log.warn("[Game]   \u5f15\u5bfc\u5e27 #{} \u7f3a\u5931", index);
       } else {
-        this.sendCapturedPacket(var1, new Packet(var4.opcode(), var4.body()));
+        this.sendCapturedPacket(
+            clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
       }
     }
 
-    log.info("[Game] \u5f15\u5bfc\u5e27\u5df2\u4e0b\u53d1\uff08\u542b 0xBF8A SwitchChannel \u786e\u8ba4\uff09");
-    this.registerAvailableQuests(var1, false);
-  }
-
-  private void onRequestSwitchChannel(Session var1, Packet var2) {
-    String var3 = PlayerManagement.readLeadingWString(var2.body());
     log.info(
-      "[Game] \u2605RequestSwitchChannel(\u5f00\u59cb\u6e38\u620f) channelId='{}' body={} \u2192 \u56de 0xBF8A \u5207\u9891\u9053\u786e\u8ba4",
-      var3,
-      Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 60))
-    );
-    GameBatch.Frame var4 = new ServerFrameCatalog(this.ctx).frame(var1, 4);
-    if (var4 == null) {
-      log.warn("[Game]   \u5f15\u5bfc\u5e27 #4 (0xBF8A) \u7f3a\u5931\uff0c\u65e0\u6cd5\u5e94\u7b54");
+        "[Game] \u5f15\u5bfc\u5e27\u5df2\u4e0b\u53d1\uff08\u542b 0xBF8A SwitchChannel"
+            + " \u786e\u8ba4\uff09");
+    this.registerAvailableQuests(clientSession, false);
+  }
+
+  private void onRequestSwitchChannel(Session clientSession, Packet packet) {
+    String leadingWString = PlayerManagement.readLeadingWString(packet.body());
+    log.info(
+        "[Game] ★RequestSwitchChannel(开始游戏) channelId='{}' body={} → 回 0xBF8A 切频道确认",
+        leadingWString,
+        Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 60)));
+    GameBatch.Frame currentFrame = new ServerFrameCatalog(this.ctx).frame(clientSession, 4);
+    if (currentFrame == null) {
+      log.warn(
+          "[Game]   \u5f15\u5bfc\u5e27 #4 (0xBF8A) \u7f3a\u5931\uff0c\u65e0\u6cd5\u5e94\u7b54");
     } else {
-      this.sendCapturedPacket(var1, new Packet(var4.opcode(), var4.body()));
+      this.sendCapturedPacket(
+          clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
       log.info(
-        "[Game]   \u5df2\u56de 0xBF8A SwitchChannel ({}B) \u2014\u2014 \u5ba2\u6237\u7aef\u5e94\u89e3\u9664 Lock \u5e76\u8fdb\u5165\u9891\u9053",
-        var4.body().length
-      );
-      if (var1.enter151Pending()) {
-        log.info("[Game]   \u2605\u68c0\u6d4b\u5230 SDB \u5c31\u7eea\uff080x1299\uff09\u21d2 \u653e\u884c\u6302\u8d26\u7684 #151 JoinVillage");
-        this.sendEnter151IfPending(var1);
+          "[Game]   已回 0xBF8A SwitchChannel ({}B) —— 客户端应解除 Lock 并进入频道",
+          currentFrame.body().length);
+      if (clientSession.enter151Pending()) {
+        log.info("[Game]   ★检测到 SDB 就绪（0x1299）⇒ 放行挂账的 #151 JoinVillage");
+        this.sendEnter151IfPending(clientSession);
       }
     }
   }
 
-  private void onSecondPassword(Session var1, Packet var2) {
+  private void onSecondPassword(Session clientSession, Packet packet) {
     log.info("[Game] RequestSecondPasswordState \u2192 \u56de #6 0xEF98");
-    GameBatch.Frame var3 = new ServerFrameCatalog(this.ctx).frame(var1, 6);
-    if (var3 != null) {
-      this.sendCapturedPacket(var1, new Packet(var3.opcode(), var3.body()));
+    GameBatch.Frame currentFrame = new ServerFrameCatalog(this.ctx).frame(clientSession, 6);
+    if (currentFrame != null) {
+      this.sendCapturedPacket(
+          clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
     }
   }
 
-  private void onCashProductList(Session var1, Packet var2) {
-    log.info("[Game] RequestDirectPurchaseProductInfoList(0x7593) \u2192 \u56de 0xB775 \u5546\u54c1\u8868 + 0xAF3A \u8d26\u53f7\u53d8\u66f4");
-    GameBatch.Frame var3 = new ServerFrameCatalog(this.ctx).frame(var1, 7);
-    if (var3 == null) {
+  private void onCashProductList(Session clientSession, Packet packet) {
+    log.info("[Game] RequestDirectPurchaseProductInfoList(0x7593) → 回 0xB775 商品表 + 0xAF3A 账号变更");
+    GameBatch.Frame currentFrame = new ServerFrameCatalog(this.ctx).frame(clientSession, 7);
+    if (currentFrame == null) {
       log.warn("[Game]   \u5e27\u5e93 #7 (0xB775) \u7f3a\u5931\uff0c\u65e0\u6cd5\u5e94\u7b54");
     } else {
-      this.ctx.sendPacket(var1, new Packet(var3.opcode(), var3.body()));
-      log.info("[Game]   \u5df2\u56de 0xB775 ({}B)", var3.body().length);
-      if (!var1.vipFrameSent()) {
-        var1.vipFrameSent(true);
-        GameBatch.Frame var4 = new ServerFrameCatalog(this.ctx).frame(var1, 156);
-        if (var4 != null) {
-          this.sendCapturedPacket(var1, new Packet(var4.opcode(), var4.body()));
-          log.info("[Game]   \u5df2\u56de 0xAF3A OnAccountChangeInfos ({}B) \u2014\u2014 VIP/\u8d26\u53f7\u53d8\u66f4", var4.body().length);
+      this.ctx.sendPacket(clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
+      log.info("[Game]   \u5df2\u56de 0xB775 ({}B)", currentFrame.body().length);
+      if (!clientSession.vipFrameSent()) {
+        clientSession.vipFrameSent(true);
+        GameBatch.Frame localFrame = new ServerFrameCatalog(this.ctx).frame(clientSession, 156);
+        if (localFrame != null) {
+          this.sendCapturedPacket(
+              clientSession, new Packet(localFrame.opcode(), localFrame.body()));
+          log.info(
+              "[Game]   \u5df2\u56de 0xAF3A OnAccountChangeInfos ({}B) \u2014\u2014"
+                  + " VIP/\u8d26\u53f7\u53d8\u66f4",
+              localFrame.body().length);
         } else {
           log.warn("[Game]   \u5e27\u5e93 #156 (0xAF3A) \u7f3a\u5931");
         }
@@ -545,631 +536,910 @@ public final class GameHandler implements StageHandler {
     }
   }
 
-  private void onListPlayers(Session var1, Packet var2) {
-    var1.characterId(-1);
-    var1.equipmentSnapshot(null);
-    var1.equipmentPublishedRevision(null);
-    var1.actorStatusPublishedRevision(null);
-    var1.actorStatusValues(Map.of());
-    var1.identityFrameSent(false);
-    String var3 = var1.account();
+  private void onListPlayers(Session clientSession, Packet packet) {
+    clientSession.characterId(-1);
+    clientSession.equipmentSnapshot(null);
+    clientSession.equipmentPublishedRevision(null);
+    clientSession.actorStatusPublishedRevision(null);
+    clientSession.actorStatusValues(Map.of());
+    clientSession.identityFrameSent(false);
+    String currentAccount = clientSession.account();
     log.info(
-      "[Game] \u2605ListPlayers \u6536\u5230 account='{}' body={} \u2192 \u672c\u5730\u6784\u9020\u89d2\u8272\u5217\u8868",
-      var3,
-      Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 40))
-    );
-    this.pushRoleList(var1, var3);
+        "[Game] ★ListPlayers 收到 account='{}' body={} → 本地构造角色列表",
+        currentAccount,
+        Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 40)));
+    this.pushRoleList(clientSession, currentAccount);
   }
 
-  private void pushRoleList(Session var1, String var2) {
-    var1.equipmentListRevisions().clear();
-    List<CharacterDao.Character> var3 = var2.isEmpty() ? List.of() : this.ctx.characters().listByLogin(var2);
-    List<CharacterDao.Character> var4 = var3.stream().filter(var2x -> !this.ctx.characters().isDeleteExpired(var2, var2x.name())).toList();
-    log.info("[Game] \u5e93\u4e2d\u89d2\u8272 {} \u4e2a: {}", var4.size(), var4.stream().map(CharacterDao.Character::name).toList());
-    int var5 = Integer.getInteger("jfzr.roleListMax", 0);
-    if (var5 > 0 && var4.size() > var5) {
-      log.info(
-        "[Game]   \u2605\u89d2\u8272\u5217\u8868\u6309 jfzr.roleListMax={} \u622a\u65ad\uff1a{} \u2192 {}\uff08\u5176\u4f59\u89c6\u4e3a\u526f\u89d2\u8272\uff0c\u4e0d\u53d1\u7ed9\u5ba2\u6237\u7aef UI\uff09",
-        new Object[]{var5, var4.size(), var5}
-      );
-      var4 = var4.stream().limit((long)var5).toList();
-    }
-
-    for (int var6 = 8; var6 <= 12; var6++) {
-      GameBatch.Frame var7 = new ServerFrameCatalog(this.ctx).frame(var1, var6);
-      if (var7 != null) {
-        this.sendCapturedPacket(var1, new Packet(var7.opcode(), var7.body()));
-      }
-    }
-
-    GameBatch.Frame var17 = new ServerFrameCatalog(this.ctx).frame(var1, 13);
-    if (var17 != null) {
-      byte[] var18 = RoleListBuilder.wstr(var2);
-      this.sendCapturedPacket(var1, new Packet(var17.opcode(), var18));
-    }
-
-    RoleBusinessFrames var19 = new RoleBusinessFrames(this.ctx);
-
-    for (CharacterDao.Character var9 : (java.lang.Iterable<CharacterDao.Character>)(java.lang.Iterable<?>)(var4)) {
-      RoleBusinessFrames.Snapshot var10 = var19.listSnapshot(var2, var9, true);
-      var1.equipmentSnapshot(var10.equipment());
-      List<Packet> var11 = var19.listFive(var10);
-
-      for (int var15 : new int[]{15240, 15724, 56648, 16326, 48117}) {
-        Packet var16 = var11.stream().filter(var1x -> var1x.opcode() == var15).findFirst().orElseThrow();
-        this.ctx.sendPacket(var1, var16);
-      }
-
-      var1.equipmentListRevisions().put(var9.id(), var10.equipment().revision());
-    }
-
-    for (int var20 = 29; var20 <= 30; var20++) {
-      GameBatch.Frame var22 = new ServerFrameCatalog(this.ctx).frame(var1, var20);
-      if (var22 != null) {
-        this.sendCapturedPacket(var1, new Packet(var22.opcode(), var22.body()));
-      }
-    }
-
-    log.info("[Game] \u89d2\u8272\u5217\u8868\u672c\u5730\u6784\u9020\u5b8c\u6210\uff08\u89d2\u8272 {} \u4e2a\uff09", var4.size());
-    List var21 = LoginTailFrames.build(this.ctx, var1);
-
-    for (LoginTailFrames.Item var25 : (java.lang.Iterable<LoginTailFrames.Item>)(java.lang.Iterable<?>)(var21)) {
-      this.sendCapturedPacket(var1, new Packet(var25.opcode(), var25.body()));
-    }
-
-    log.info("[Game] business login tail sent: {}", var21.size());
-    CharacterDao.Character var24 = this.charOf(var1);
-    var1.equipmentSnapshot(var24 == null ? null : this.ctx.equipment().snapshot(var24.id()));
-    this.startEquipmentWatch(var1);
-  }
-
-  private void onCreatePlayer(Session var1, Packet var2) {
-    String var3 = var1.account();
-    byte[] var4 = var2.body();
-    String var5 = PlayerManagement.readLeadingWString(var4);
-    int var6 = PlayerManagement.parseClassType(var4, var5);
-    int var7 = PlayerManagement.parsePlayerGender(var4, var5);
-    int[] var8 = PlayerManagement.parseAppearance(var4, var5);
-    int[] var9 = PlayerManagement.parseAppearanceColors(var4, var5);
-    PlayerManagement.Customizing var10 = PlayerManagement.parseCustomizing(var4, var5);
-    if (var10 == null) {
-      this.ctx.sendPacket(var1, new Packet(1230, CreateReplyBuilder.buildNg(6)));
-    } else {
-      String var11 = var6 > 0 ? this.ctx.classCodeOf(var6) : null;
-      log.info(
-        "[Game] \u2605CreatePlayer \u8d26\u53f7='{}' \u89d2\u8272\u540d='{}' ClassType={} ({}) \u6027\u522b={} bodyLen={} body={}",
-        new Object[]{var3, var5, var6, var11, var7 == 1 ? "\u7537" : (var7 == 2 ? "\u5973" : "?"), var4.length, Hex.toHex(var4, 0, Math.min(var4.length, 96))}
-      );
-      if (var8 != null) {
-        log.info("[Game]   \u5916\u89c2\u90e8\u4ef6 hash={}", Arrays.toString(var8));
-      }
-
-      if (var9 != null) {
-        log.info("[Game]   \u914d\u8272(c1,c2)={}", Arrays.toString(var9));
-      }
-
-      if (var5 != null && !var5.isBlank()) {
-        if (this.ctx.characters().nameExists(var3, var5)) {
-          log.warn("[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u89d2\u8272\u540d '{}' \u5df2\u5b58\u5728", var5);
-          this.ctx.sendPacket(var1, new Packet(1230, CreateReplyBuilder.buildNg(6)));
-        } else {
-          byte var12 = 8;
-          if (var12 > 0 && this.ctx.characters().countVisible(var3) >= var12) {
-            log.warn("[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u89d2\u8272\u6570\u5df2\u8fbe\u4e0a\u9650 {}", var12);
-            this.ctx.sendPacket(var1, new Packet(1230, CreateReplyBuilder.buildNg(6)));
-          } else if (var6 <= 0) {
-            log.warn("[Game]   \u521b\u5efa\u88ab\u62d2\uff1aClassType \u89e3\u6790\u5931\u8d25");
-            this.ctx.sendPacket(var1, new Packet(1230, CreateReplyBuilder.buildNg(6)));
-          } else {
-            int var13 = this.ctx.characters().nextFreeSlot(var3);
-            if (var13 < 0) {
-              log.warn("[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u65e0\u7a7a\u95f2\u69fd\u4f4d");
-              this.ctx.sendPacket(var1, new Packet(1230, CreateReplyBuilder.buildNg(6)));
-            } else {
-              CharacterDao.Character var14 = this.ctx.characters().create(var3, var13, var5, var6, 1, var8, var9);
-              if (var14 == null) {
-                log.error("[Game]   \u521b\u5efa\u843d\u5e93\u5931\u8d25\uff1a\u8d26\u53f7='{}' \u89d2\u8272\u540d='{}'", var3, var5);
-                this.ctx.sendPacket(var1, new Packet(1230, CreateReplyBuilder.buildNg(6)));
-              } else {
-                if (var7 > 0) {
-                  this.ctx.characters().updateGender(var14.id(), var7);
-                }
-
-                this.ctx.equipment().ensureDefaults(var14.id(), var6);
-                this.ctx.classSkills().ensureInitialSkills(var14.id(), var11);
-                new RoleBusinessFrames(this.ctx).saveCustomizing(var14.id(), var10);
-                byte[] var15 = CreateReplyBuilder.buildOk(this.ctx, var3, var14);
-                if (var15 == null) {
-                  log.error(
-                    "[Game]   0x04CE \u6a21\u677f\u4e0d\u53ef\u7528\uff08{}\uff09\u2014\u2014 \u9000\u5316\u4e3a\u5931\u8d25\u77ed\u5e94\u7b54\uff0c\u907f\u514d\u5ba2\u6237\u7aef\u8bfb\u7a7f\u5d29\u6e83",
-                    CreateReplyBuilder.source()
-                  );
-                  var15 = CreateReplyBuilder.buildNg(6);
-                }
-
-                this.ctx.sendPacket(var1, new Packet(1230, var15));
-                log.info(
-                  "[Game] \u2714 \u89d2\u8272\u5df2\u521b\u5efa slot={} id={} \u540d\u5b57='{}' ClassType={} \u7b49\u7ea7={} \u5e94\u7b54={}B",
-                  new Object[]{var13, var14.id(), var5, var6, 1, var15.length}
-                );
-                this.pushRoleList(var1, var3);
-              }
-            }
-          }
-        }
-      } else {
-        log.warn("[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u8bf7\u6c42\u91cc\u89e3\u6790\u4e0d\u51fa\u89d2\u8272\u540d");
-        this.ctx.sendPacket(var1, new Packet(1230, CreateReplyBuilder.buildNg(6)));
-      }
-    }
-  }
-
-  private void onDeletePlayer(Session var1, Packet var2) {
-    String var3 = var1.account();
-    String var4 = PlayerManagement.readLeadingWString(var2.body());
+  private void pushRoleList(Session clientSession, String loginId) {
+    clientSession.equipmentListRevisions().clear();
+    List<CharacterDao.Character> characterList =
+        loginId.isEmpty() ? List.of() : this.ctx.characters().listByLogin(loginId);
+    List<CharacterDao.Character> visibleCharacters =
+        characterList.stream()
+            .filter(
+                inputCharacter ->
+                    !this.ctx.characters().isDeleteExpired(loginId, inputCharacter.name()))
+            .toList();
     log.info(
-      "[Game] \u2605DeletePlayer \u8d26\u53f7='{}' \u89d2\u8272\u540d='{}' body={}",
-      new Object[]{var3, var4, Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 80))}
-    );
-    CharacterDao.Character var5 = var4 != null && !var4.isBlank() ? this.ctx.characters().findByName(var3, var4) : null;
-    if (var5 == null) {
-      log.warn("[Game]   \u5220\u9664\u5931\u8d25\uff1a\u89d2\u8272\u4e0d\u5b58\u5728\u6216\u89e3\u6790\u4e0d\u51fa\u540d\u5b57");
-      this.replyDelete(var1, false, (CharacterDao.Character)null);
-    } else {
-      boolean var6 = this.ctx.characters().isDeletePending(var3, var4);
-      boolean var7 = var6 || this.ctx.characters().markDeleted(var3, var4);
+        "[Game] \u5e93\u4e2d\u89d2\u8272 {} \u4e2a: {}",
+        visibleCharacters.size(),
+        visibleCharacters.stream().map(CharacterDao.Character::name).toList());
+    int roleListLimit = Integer.getInteger("jfzr.roleListMax", 0);
+    if (roleListLimit > 0 && visibleCharacters.size() > roleListLimit) {
       log.info(
-        "[Game] \u2714 \u89d2\u8272 '{}' {}",
-        var4,
-        var6
-          ? "\u5df2\u5728\u5220\u9664\u51b7\u9759\u671f\u5185\uff08\u5e42\u7b49\uff0c\u4e0d\u5237\u65b0\u622a\u6b62\u65f6\u523b\uff09"
-          : "\u8fdb\u5165\u5220\u9664\u51b7\u9759\u671f 72h"
-      );
-      this.replyDelete(var1, var7, var5);
-      if (var7) {
-        this.pushRoleList(var1, var3);
-      }
-    }
-  }
-
-  private void replyDelete(Session var1, boolean var2, CharacterDao.Character var3) {
-    ByteArrayOutputStream var4 = new ByteArrayOutputStream(32);
-    writeU32(var4, var2 ? 0 : 1);
-    var4.writeBytes(new PacketWriter().fieldTag("BlockExpiration").fieldTag("Apple::DateTime").u64(0L).toByteArray());
-    if (var2 && var3 != null && var3.name() != null) {
-      var4.writeBytes(RoleListBuilder.wstr(var3.name()));
+          "[Game]   ★角色列表按 jfzr.roleListMax={} 截断：{} → {}（其余视为副角色，不发给客户端 UI）",
+          new Object[] {roleListLimit, visibleCharacters.size(), roleListLimit});
+      visibleCharacters = visibleCharacters.stream().limit((long) roleListLimit).toList();
     }
 
-    byte[] var5 = var4.toByteArray();
-    this.ctx.sendPacket(var1, new Packet(43570, var5));
-    log.info("[Game]   \u4e0b\u53d1 DeletePlayer \u5e94\u7b54 result={} op=0xAA32 bodyLen={}", var2 ? "OK" : "NG", var5.length);
-  }
-
-  private void onRestorePlayer(Session var1, Packet var2) {
-    String var3 = var1.account();
-    String var4 = PlayerManagement.readLeadingWString(var2.body());
-    log.info("[Game] \u2605RestorePlayer(\u64a4\u9500\u5220\u9664) \u8d26\u53f7='{}' \u89d2\u8272\u540d='{}'", var3, var4);
-    CharacterDao.Character var5 = var4 != null && !var4.isBlank() ? this.ctx.characters().findByName(var3, var4) : null;
-    if (var5 == null) {
-      log.warn("[Game]   \u64a4\u9500\u5931\u8d25\uff1a\u89d2\u8272\u4e0d\u5b58\u5728");
-      this.replyRestore(var1, false, var4);
-    } else {
-      boolean var6 = this.ctx.characters().restore(var3, var4);
-      log.info(
-        "[Game] \u2714 \u64a4\u9500\u5220\u9664 '{}' {}",
-        var4,
-        var6 ? "\u6210\u529f\uff0c\u89d2\u8272\u6062\u590d\u6b63\u5e38" : "\uff08\u672c\u5c31\u4e0d\u5728\u51b7\u9759\u671f\uff0c\u5e42\u7b49 OK\uff09"
-      );
-      this.replyRestore(var1, true, var4);
-      this.pushRoleList(var1, var3);
-    }
-  }
-
-  private void replyRestore(Session var1, boolean var2, String var3) {
-    ByteArrayOutputStream var4 = new ByteArrayOutputStream(32);
-    writeU32(var4, var2 ? 0 : 1);
-    var4.writeBytes(RoleListBuilder.wstr(var3 == null ? "" : var3));
-    byte[] var5 = var4.toByteArray();
-    this.ctx.sendPacket(var1, new Packet(11629, var5));
-    log.info("[Game]   \u4e0b\u53d1 RestorePlayer \u5e94\u7b54 result={} op=0x2D6D bodyLen={}", var2 ? "OK" : "NG", var5.length);
-  }
-
-  private static void writeU32(ByteArrayOutputStream var0, int var1) {
-    var0.write(var1 & 0xFF);
-    var0.write(var1 >>> 8 & 0xFF);
-    var0.write(var1 >>> 16 & 0xFF);
-    var0.write(var1 >>> 24 & 0xFF);
-  }
-
-  private void onStageEnterMid(Session var1, Packet var2) {
-    StartStagePacket.Result var3 = StartStagePacket.parse(var2.body());
-    StageLicenseDao.Stage var4 = DungeonEntry.authorize(this.ctx, var1, var3);
-    if (var4 != null) {
-      var combat=var1.stageRoom().combat();
-      if(combat.tower()!=null && org.jfzr.combat.ChaosTower.ID.equals(var4.id()) && !var3.restart())return;
-      org.jfzr.combat.ChaosTower route=org.jfzr.combat.ChaosTower.ID.equals(var4.id())
-          ?org.jfzr.combat.ChaosTower.create(this.ctx.database(),java.nio.file.Path.of(this.ctx.config().effectiveResourceRoot()),var3.difficulty(),java.util.concurrent.ThreadLocalRandom.current()):null;
-      this.sendEnter151IfPending(var1);
-      boolean var5 = var3.firstEntry();
-      boolean var6 = var1.tutorialASent();
-      boolean var7 = var1.villageEntry();
-      boolean var8 = !var3.gateName().isBlank();
-      boolean var9 = var7 && "STAGE".equals(var4.type());
-      String var10 = var1.currentStage();
-      String var11 = var7 ? var10 : null;
-      StageLicenseDao.ReturnPoint var12 = var9 ? VillageReturnSync.departure(var1) : null;
-      if ("STAGE".equals(var4.type())) {
-        var1.pendingVillageReturn(null);
-      }
-
-      var1.resetQuestActors();
-      var1.loadRound(0);
-      var1.identityFrameSent(false);
-      var1.tutorialASent(false);
-      var1.round1TailSent(false);
-      var1.postEnterSent(false);
-      var1.currentStage(var4.id());
-      var1.villageEntry("VILLAGE".equals(var4.type()));
-      if (var1.villageEntry()) {
-        var1.villageASent(false);
-        var1.villageCSent(false);
-      }
-      var1.dungeonDifficulty(var3.difficulty());
-      var1.nextStageEntry(var6 && !var7 && !Objects.equals(var10, var4.id()));
-      if (!var1.villageEntry() && (var9 || var5 || var3.restart() || !Objects.equals(var10, var4.id()))) {
-        this.ctx.stageLicenses().recordEntry((long)var1.characterId(), var4.id(), this.ctx.stageLicenses().difficulty(var3.difficulty()), var11, var12);
-      }
-
-      log.info(
-        "[dungeon-entry] selected stage={} difficulty={} first={} fromVillage={} gate={} previous={}",
-        new Object[]{var4.id(), var3.difficulty(), var5, var7, var3.gateName(), var10}
-      );
-      boolean var13 = route!=null || var9 || var5 || var3.restart() || !var1.currentStage().equals(var1.sectorResetStage());
-      if (var13) {
-        if (!var1.villageEntry()) {
-          var1.dungeonRunId(UUID.randomUUID().toString());
-          var1.dungeonRunStartedAtMillis(System.currentTimeMillis());
-        }
-
-        var1.sectorResetStage(var1.currentStage());
-        var1.stageRoom().combat().resetSectorClear();
-        log.info(
-          "[Game]   \u2605\u8fdb\u5165\u5173\u5361 {} \u21d2 \u5df2\u91cd\u7f6e\u6e05\u573a/\u602a\u7269 Serial \u72b6\u6001\uff08\u6bb5\u4e0b\u53d1\u524d\uff09",
-          var1.currentStage()
-        );
-      }
-
-      combat.tower(route);
-      if(route!=null){var1.clearedSectors().clear();var1.clearWaveAckCounts();var1.monsterDeathOpenedDoor(false);var1.pendingSectorName(null);var1.pendingSectorTail(null);var1.pendingLoadEndBody(null);}
-      combat.setCurrentSector(var1,route==null?this.ctx.stageInfos().startingSector(var1.currentStage()):route.source().sector());
-      var1.combatBossSector(route==null?this.ctx.stageInfos().bossSector(var1.currentStage(),var1.combatSector()):route.last());
-      if (var1.villageEntry()) {
-        for (int var17 : this.ctx.stageInfos().sequence("village.data")) {
-          this.sendBusinessReference(var1, var17);
-        }
-      } else {
-        this.sendStageData(var1, var3);
-      }
-
-      log.info("[Game] stage data generated from current business state stage={} difficulty={}", var1.currentStage(), var1.dungeonDifficulty());
-    }
-  }
-
-  private boolean sendTutorialASegment(Session var1, String var2) {
-    if (var1.tutorialASent()) {
-      return false;
-    } else {
-      var1.tutorialASent(true);
-      CharacterDao.Character var3 = this.charOf(var1);
-      this.sendIdentityFrame(var1, var3);
-      StageBusinessFrames var4 = new StageBusinessFrames(this.ctx);
-      var tower=var1.stageRoom().combat().tower();
-      if(tower!=null){for(Packet npc:tower.spawn(var1,false))this.ctx.sendPacket(var1,npc);
-        this.ctx.sendPacket(var1,var4.loadEnd(var1));this.sendSetEquipment(var1,var3,"tower equipment");return true;}
-      boolean var5 = false;
-      boolean var6 = false;
-      boolean var7 = false;
-      boolean var8 = false;
-      int var9 = 0;
-
-      for (int var13 : this.stageSegment(var1, "actor")) {
-        int var14 = ServerFrameCatalog.opcodeAt(var13);
-        if (var14 != 38903 && var14 != 56143 && var14 != 5389) {
-          if (var14 == 27988) {
-            if (!var6) {
-              for (Packet var30 : var4.fixedNpcs(var1)) {
-                this.ctx.sendPacket(var1, var30);
-                var9++;
-              }
-
-              var6 = true;
-            }
-          } else if (var14 == 63236) {
-            if (!var5) {
-              for (Packet var29 : var4.baseNpcs(var1)) {
-                this.ctx.sendPacket(var1, var29);
-                var9++;
-              }
-
-              var5 = true;
-            }
-          } else if (var14 != 40805) {
-            this.sendBusinessReference(var1, var13);
-          } else {
-            if (!var6) {
-              for (Packet var27 : var4.fixedNpcs(var1)) {
-                this.ctx.sendPacket(var1, var27);
-                var9++;
-              }
-
-              var6 = true;
-            }
-
-            if (!var5) {
-              for (Packet var28 : var4.baseNpcs(var1)) {
-                this.ctx.sendPacket(var1, var28);
-                var9++;
-              }
-
-              var5 = true;
-            }
-
-            this.ctx.sendPacket(var1, var4.loadEnd(var1));
-            var8 = true;
-          }
-        } else {
-          if (!var7 && !var1.combatBossSector()) {
-            for (Packet var16 : var4.questTail(var1)) {
-              this.ctx.sendPacket(var1, var16);
-            }
-          }
-
-          var7 = true;
-        }
-      }
-
-      if (!var7 && !var1.combatBossSector()) {
-        for (Packet var20 : var4.questTail(var1)) {
-          this.ctx.sendPacket(var1, var20);
-        }
-      }
-
-      if (!var6) {
-        for (Packet var21 : var4.fixedNpcs(var1)) {
-          this.ctx.sendPacket(var1, var21);
-          var9++;
-        }
-      }
-
-      if (!var5) {
-        for (Packet var22 : var4.baseNpcs(var1)) {
-          this.ctx.sendPacket(var1, var22);
-          var9++;
-        }
-      }
-
-      if (!var8) {
-        this.ctx.sendPacket(var1, var4.loadEnd(var1));
-      }
-
-      this.sendSetEquipment(var1, var3, "stage actor equipment");
-      log.info("[Game] stage actor business packets: stage={} sector={} NPCs={}", new Object[]{var1.currentStage(), var1.combatSector(), var9});
-      return true;
-    }
-  }
-
-  private void sendEnter151IfPending(Session var1) {
-    if (var1.enter151Pending()) {
-      CharacterDao.Character var2 = var1.characterId() > 0 ? this.ctx.characters().findById((long)var1.characterId()) : null;
-      GameHandler.EntryRoute var3 = this.resolveEntryRoute(var2);
-      String var4 = var3.stage();
-      String var5 = var3.sector();
-      var1.villageEntry(var3.village());
-      if (var2 != null && var3.village() && var4 != null && !var4.isBlank()) {
-        try {
-          this.ctx.progress().recordVillageEnter(var2.id(), var4);
-          log.info("[Game]   \u767b\u5f55\u5df2\u786e\u8ba4\u6240\u5728\u57ce\u9547\uff1achar={} village={}", var2.id(), var4);
-        } catch (RuntimeException var7) {
-          log.warn("[Game]   \u767b\u5f55\u5199\u57ce\u9547\u5931\u8d25: {}", var7.getMessage());
-        }
-      }
-
-      Packet var6 = new StageBusinessFrames(this.ctx).joinVillage(var1, var4, var5, !var3.village(), false, false);
-      this.ctx.sendPacket(var1, var6);
-      var1.enter151Pending(false);
-      log.info("[Game] released business JoinVillage stage={} sector={} firstPlay={}", new Object[]{var4, var5, !var3.village()});
-      this.restoreInventoryAfterEntry(var1);
-    }
-  }
-
-  private boolean isOldCharacter(Session var1) {
-    CharacterDao.Character var2 = var1.characterId() > 0 ? this.ctx.characters().findById((long)var1.characterId()) : null;
-    if (var2 == null) {
-      return false;
-    } else {
-      CharacterProgressDao.Progress var3 = this.ctx.progress().find(var2.id());
-      return var3 != null && var3.tutorialDone();
-    }
-  }
-
-  private boolean sendSetEquipment(Session var1, CharacterDao.Character var2, String var3) {
-    if (var2 == null) {
-      return false;
-    } else {
-      var1.equipmentSnapshot(this.ctx.equipment().snapshot(var2.id()));
-      this.sendCapturedPacket(var1, new ServerFrameCatalog(this.ctx).equipment(var1, var2));
-      return true;
-    }
-  }
-
-  private void startEquipmentWatch(Session var1) {
-    if (!var1.equipmentWatchStarted()) {
-      var1.equipmentWatchStarted(true);
-      ScheduledFuture var2 = var1.channel().eventLoop().scheduleWithFixedDelay(() -> {
-        if (var1.channel().isActive() && !var1.gate().isOpen()) {
-          try {
-            if (var1.characterId() <= 0) {
-              this.refreshListEquipment(var1);
-              return;
-            }
-
-            CharacterDao.Character var2x = this.charOf(var1);
-            if (var2x == null) {
-              return;
-            }
-
-            EquipmentSnapshot var3 = this.ctx.equipment().snapshot(var2x.id());
-            EquipmentSnapshot var4 = var1.equipmentSnapshot();
-            if (var3.revision().equals(var1.equipmentPublishedRevision())) {
-              if (var1.identityFrameSent()) {
-                ActorEquipmentStatusSync.publish(this.ctx, var1);
-              }
-
-              return;
-            }
-
-            var1.equipmentSnapshot(var3);
-
-            try {
-              RoleBusinessFrames var5 = new RoleBusinessFrames(this.ctx);
-              RoleBusinessFrames.Snapshot var6 = var5.snapshot(var1.account(), var2x, var1.villageEntry());
-              this.ctx.sendPacket(var1, var5.byOpcode(var6, 48117));
-              this.ctx.sendPacket(var1, var5.byOpcode(var6, 56648));
-              if (var1.identityFrameSent() && var1.playerSerial() != 0) {
-                this.ctx.sendPacket(var1, new ServerFrameCatalog(this.ctx).equipment(var1, var2x));
-              }
-
-              var1.equipmentPublishedRevision(var3.revision());
-              log.info("[Equipment] refreshed character={} revision={}", var2x.id(), var3.revision());
-            } catch (RuntimeException var7) {
-              var1.equipmentSnapshot(var4);
-              throw var7;
-            }
-          } catch (RuntimeException var8) {
-            log.error("[Equipment] refresh failed for character {}: {}", var1.characterId(), var8.getMessage());
-          }
-        }
-      }, 1L, Boolean.getBoolean("jfzr.p9.eco") ? 3L : 1L, TimeUnit.SECONDS);
-      var1.channel().closeFuture().addListener(var1x -> var2.cancel(false));
-    }
-  }
-
-  private void refreshListEquipment(Session var1) {
-    for (CharacterDao.Character var3 : this.ctx.characters().listByLogin(var1.account())) {
-      String var4 = var1.equipmentListRevisions().get(var3.id());
-      if (var4 != null) {
-        EquipmentSnapshot var5 = this.ctx.equipment().snapshot(var3.id());
-        if (!var4.equals(var5.revision())) {
-          var1.equipmentSnapshot(var5);
-
-          try {
-            RoleBusinessFrames var6 = new RoleBusinessFrames(this.ctx);
-            RoleBusinessFrames.Snapshot var7 = var6.snapshot(var1.account(), var3, true);
-            this.ctx.sendPacket(var1, var6.byOpcode(var7, 48117));
-            this.ctx.sendPacket(var1, var6.byOpcode(var7, 56648));
-            var1.equipmentListRevisions().put(var3.id(), var5.revision());
-            log.info("[Equipment] list refreshed character={} revision={}", var3.id(), var5.revision());
-          } finally {
-            var1.equipmentSnapshot(null);
-          }
-        }
+    for (int index = 8; index <= 12; index++) {
+      GameBatch.Frame currentFrame = new ServerFrameCatalog(this.ctx).frame(clientSession, index);
+      if (currentFrame != null) {
+        this.sendCapturedPacket(
+            clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
       }
     }
-  }
 
-  private void onSkillBarChange(Session var1, Packet var2) {
-    SkillBarChangePacket.Result var3 = SkillBarChangePacket.parse(var2.body());
-    if (var3 == null) {
-      log.warn("[Game] !0xFEDA \u6280\u80fd\u680f\u4f4d\u5305\u7ed3\u6784\u4e0d\u5408\u6cd5 ({}B)", new Object[]{var2.bodyLength()});
-    } else {
-      int var4 = var1.characterId();
-      if (var4 <= 0) {
-        log.warn("[Game] !0xFEDA \u65e0\u5f53\u524d\u89d2\u8272\uff0c\u5ffd\u7565 slot={}", new Object[]{var3.slot()});
-      } else if (var3.empty()) {
-        String var7 = this.ctx.classSkills().clearSlotAt((long)var4, var3.slot());
-        byte[] var6 = QuickSlotBuilder.build(var3.slot(), "SKILL", null);
-        if (var6 != null) {
-          this.ctx.sendPacket(var1, new Packet(6267, var6));
-          log.info(
-            "[Game]   \u26050x187B \u7f6e\u7a7a\u5e94\u7b54 slot={} (\u539f\u6280\u80fd={}) ({}B)",
-            new Object[]{var3.slot(), var7 == null ? "(\u7a7a)" : var7, var6.length}
-          );
-        } else {
-          log.warn("[Game] !0x187B \u7f6e\u7a7a\u5e94\u7b54\u6784\u5efa\u5931\u8d25 slot={}", var3.slot());
-        }
-      } else {
-        this.ctx.classSkills().setSlotOrder((long)var4, var3.name(), var3.slot());
-        log.info(
-          "[Game]   \u26050xFEDA \u6280\u80fd\u680f\u4f4d {} <- {} (\u89d2\u8272 {})",
-          new Object[]{var3.outsideBar() ? "\u680f\u5916" : var3.slot(), var3.name(), var4}
-        );
-        if (var3.outsideBar()) {
-          log.info("[Game]   \u26050xFEDA {} \u5df2\u79fb\u51fa\u6280\u80fd\u680f", var3.name());
-        } else {
-          byte[] var5 = QuickSlotBuilder.build(var3.slot(), "SKILL", var3.name());
-          if (var5 == null) {
-            log.warn("[Game] !0x187B \u5e94\u7b54\u6784\u5efa\u5931\u8d25 slot={} skill={}", new Object[]{var3.slot(), var3.name()});
-          } else {
-            this.ctx.sendPacket(var1, new Packet(6267, var5));
-            log.info("[Game]   \u26050x187B \u5feb\u6377\u680f\u5e94\u7b54 slot={} skill={} ({}B)", new Object[]{var3.slot(), var3.name(), var5.length});
-          }
-        }
+    GameBatch.Frame loginFrame = new ServerFrameCatalog(this.ctx).frame(clientSession, 13);
+    if (loginFrame != null) {
+      byte[] loginPayload = RoleListBuilder.wstr(loginId);
+      this.sendCapturedPacket(clientSession, new Packet(loginFrame.opcode(), loginPayload));
+    }
+
+    RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(this.ctx);
+
+    for (CharacterDao.Character currentCharacter :
+        (java.lang.Iterable<CharacterDao.Character>)
+            (java.lang.Iterable<?>) (visibleCharacters)) {
+      RoleBusinessFrames.Snapshot currentSnapshot =
+          roleBusinessFrames.listSnapshot(loginId, currentCharacter, true);
+      clientSession.equipmentSnapshot(currentSnapshot.equipment());
+      List<Packet> packetList = roleBusinessFrames.listFive(currentSnapshot);
+
+      for (int opcode : new int[] {15240, 15724, 56648, 16326, 48117}) {
+        Packet packet =
+            packetList.stream()
+                .filter(inputPacket -> inputPacket.opcode() == opcode)
+                .findFirst()
+                .orElseThrow();
+        this.ctx.sendPacket(clientSession, packet);
+      }
+
+      clientSession
+          .equipmentListRevisions()
+          .put(currentCharacter.id(), currentSnapshot.equipment().revision());
+    }
+
+    for (int currentIndex = 29; currentIndex <= 30; currentIndex++) {
+      GameBatch.Frame frame2 = new ServerFrameCatalog(this.ctx).frame(clientSession, currentIndex);
+      if (frame2 != null) {
+        this.sendCapturedPacket(clientSession, new Packet(frame2.opcode(), frame2.body()));
       }
     }
+
+    log.info(
+        "[Game] \u89d2\u8272\u5217\u8868\u672c\u5730\u6784\u9020\u5b8c\u6210\uff08\u89d2\u8272 {}"
+            + " \u4e2a\uff09",
+        visibleCharacters.size());
+    finishRoleList(clientSession);
   }
 
-  private void sendSkillSlotFrame(Session var1, long var2) {
-    CharacterDao.Character var4 = this.ctx.characters().findById(var2);
-    if (var4 != null) {
-      RoleBusinessFrames var5 = new RoleBusinessFrames(this.ctx);
-      this.ctx.sendPacket(var1, var5.byOpcode(var5.snapshot(var1.account(), var4, var1.villageEntry()), 58553));
+  private void finishRoleList(Session clientSession) {
+    var entries = LoginTailFrames.build(this.ctx, clientSession);
+
+    for (LoginTailFrames.Item item : entries) {
+      this.sendCapturedPacket(clientSession, new Packet(item.opcode(), item.body()));
     }
+
+    log.info("[Game] business login tail sent: {}", entries.size());
+    CharacterDao.Character localCharacter = this.charOf(clientSession);
+    clientSession.equipmentSnapshot(
+        localCharacter == null ? null : this.ctx.equipment().snapshot(localCharacter.id()));
+    this.startEquipmentWatch(clientSession);
   }
 
-  private void onGuideReport(Session var1, Packet var2) {
-    TutorialProgressSync.Report report = TutorialProgressSync.parseReport(var2.body());
-    if (report == null) {
-      log.warn("[tutorial-state] rejected malformed 0xD04F report len={}", var2.bodyLength());
+  private void onCreatePlayer(Session clientSession, Packet packet) {
+    String loginName = clientSession.account();
+    byte[] creationBytes = packet.body();
+    String requestedName = PlayerManagement.readLeadingWString(creationBytes);
+    int classType = PlayerManagement.parseClassType(creationBytes, requestedName);
+    int playerGender = PlayerManagement.parsePlayerGender(creationBytes, requestedName);
+    int[] appearance = PlayerManagement.parseAppearance(creationBytes, requestedName);
+    int[] appearanceColors = PlayerManagement.parseAppearanceColors(creationBytes, requestedName);
+    PlayerManagement.Customizing customizing =
+        PlayerManagement.parseCustomizing(creationBytes, requestedName);
+    if (customizing == null) {
+      this.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
       return;
     }
-    String var3 = report.playerId();
-    String var5 = report.tutorialId();
-    log.info("[Game] \u2605GuideReport(0xD04F) \u89d2\u8272='{}' \u5f15\u5bfc\u952e='{}'", var3, var5);
-    CharacterDao.Character var6 = this.charOf(var1);
-    if (var6 != null && var6.name().equals(var3) && !var5.isBlank() && var5.length() <= 1023) {
-      this.ctx.tutorials().report(var6.id(), var5);
-      if ("TutorialStage".equals(var5)) {
-        if (var1.villageEntry()) {
-          for (Packet var8 : new StageBusinessFrames(this.ctx).questTail(var1)) {
-            this.ctx.sendPacket(var1, var8);
+    String classCode = classType > 0 ? this.ctx.classCodeOf(classType) : null;
+    logCreationRequest(
+        loginName,
+        requestedName,
+        classType,
+        classCode,
+        playerGender,
+        creationBytes,
+        appearance,
+        appearanceColors);
+    int nextFreeSlot = availableCreationSlot(clientSession, loginName, requestedName, classType);
+    if (nextFreeSlot < 0) {
+      return;
+    }
+    createAtFreeSlot(
+        clientSession,
+        loginName,
+        nextFreeSlot,
+        requestedName,
+        classType,
+        playerGender,
+        classCode,
+        appearance,
+        appearanceColors,
+        customizing);
+  }
+
+  private static void logCreationRequest(
+      String loginName,
+      String requestedName,
+      int classType,
+      String classCode,
+      int playerGender,
+      byte[] creationBytes,
+      int[] appearance,
+      int[] appearanceColors) {
+    String genderLabel;
+    if (playerGender == 1) {
+      genderLabel = "\u7537";
+    } else {
+      if (playerGender == 2) {
+        genderLabel = "\u5973";
+      } else {
+        genderLabel = "?";
+      }
+    }
+    log.info(
+        "[Game] ★CreatePlayer 账号='{}' 角色名='{}' ClassType={} ({}) 性别={} bodyLen={} body={}",
+        new Object[] {
+          loginName,
+          requestedName,
+          classType,
+          classCode,
+          genderLabel,
+          creationBytes.length,
+          Hex.toHex(creationBytes, 0, Math.min(creationBytes.length, 96))
+        });
+    if (appearance != null) {
+      log.info("[Game]   \u5916\u89c2\u90e8\u4ef6 hash={}", Arrays.toString(appearance));
+    }
+
+    if (appearanceColors != null) {
+      log.info("[Game]   \u914d\u8272(c1,c2)={}", Arrays.toString(appearanceColors));
+    }
+  }
+
+  private void createAtFreeSlot(
+      Session clientSession,
+      String loginName,
+      int nextFreeSlot,
+      String requestedName,
+      int classType,
+      int playerGender,
+      String classCode,
+      int[] appearance,
+      int[] appearanceColors,
+      PlayerManagement.Customizing customizing) {
+    CharacterDao.Character currentCharacter =
+        this.ctx
+            .characters()
+            .create(
+                loginName, nextFreeSlot, requestedName, classType, 1, appearance, appearanceColors);
+    if (currentCharacter == null) {
+      log.error(
+          "[Game]   \u521b\u5efa\u843d\u5e93\u5931\u8d25\uff1a\u8d26\u53f7='{}'"
+              + " \u89d2\u8272\u540d='{}'",
+          loginName,
+          requestedName);
+      this.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+      return;
+    }
+    if (playerGender > 0) {
+      this.ctx.characters().updateGender(currentCharacter.id(), playerGender);
+    }
+
+    this.ctx.equipment().ensureDefaults(currentCharacter.id(), classType);
+    this.ctx.classSkills().ensureInitialSkills(currentCharacter.id(), classCode);
+    new RoleBusinessFrames(this.ctx).saveCustomizing(currentCharacter.id(), customizing);
+    byte[] payload = CreateReplyBuilder.buildOk(this.ctx, loginName, currentCharacter);
+    if (payload == null) {
+      log.error("[Game]   0x04CE 模板不可用（{}）—— 退化为失败短应答，避免客户端读穿崩溃", CreateReplyBuilder.source());
+      payload = CreateReplyBuilder.buildNg(6);
+    }
+
+    this.ctx.sendPacket(clientSession, new Packet(1230, payload));
+    log.info(
+        "[Game] ✔ 角色已创建 slot={} id={} 名字='{}' ClassType={} 等级={} 应答={}B",
+        new Object[] {
+          nextFreeSlot, currentCharacter.id(), requestedName, classType, 1, payload.length
+        });
+    this.pushRoleList(clientSession, loginName);
+  }
+
+  private int availableCreationSlot(
+      Session clientSession, String loginName, String requestedName, int classType) {
+    if (requestedName == null || requestedName.isBlank()) {
+      log.warn(
+          "[Game]  "
+              + " \u521b\u5efa\u88ab\u62d2\uff1a\u8bf7\u6c42\u91cc\u89e3\u6790\u4e0d\u51fa\u89d2\u8272\u540d");
+      this.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+      return -1;
+    }
+    if (this.ctx.characters().nameExists(loginName, requestedName)) {
+      log.warn(
+          "[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u89d2\u8272\u540d '{}' \u5df2\u5b58\u5728",
+          requestedName);
+      this.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+      return -1;
+    }
+    byte maxCharacters = 8;
+    if (maxCharacters > 0 && this.ctx.characters().countVisible(loginName) >= maxCharacters) {
+      log.warn(
+          "[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u89d2\u8272\u6570\u5df2\u8fbe\u4e0a\u9650"
+              + " {}",
+          maxCharacters);
+      this.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+      return -1;
+    }
+    if (classType <= 0) {
+      log.warn("[Game]   \u521b\u5efa\u88ab\u62d2\uff1aClassType \u89e3\u6790\u5931\u8d25");
+      this.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+      return -1;
+    }
+    int nextFreeSlot = this.ctx.characters().nextFreeSlot(loginName);
+    if (nextFreeSlot < 0) {
+      log.warn("[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u65e0\u7a7a\u95f2\u69fd\u4f4d");
+      this.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+      return -1;
+    }
+    return nextFreeSlot;
+  }
+
+  private void onDeletePlayer(Session clientSession, Packet packet) {
+    String currentAccount = clientSession.account();
+    String leadingWString = PlayerManagement.readLeadingWString(packet.body());
+    log.info(
+        "[Game] \u2605DeletePlayer \u8d26\u53f7='{}' \u89d2\u8272\u540d='{}' body={}",
+        new Object[] {
+          currentAccount,
+          leadingWString,
+          Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 80))
+        });
+    CharacterDao.Character currentCharacter =
+        leadingWString != null && !leadingWString.isBlank()
+            ? this.ctx.characters().findByName(currentAccount, leadingWString)
+            : null;
+    if (currentCharacter == null) {
+      log.warn("[Game]   删除失败：角色不存在或解析不出名字");
+      this.replyDelete(clientSession, false, (CharacterDao.Character) null);
+    } else {
+      boolean isDeletePending =
+          this.ctx.characters().isDeletePending(currentAccount, leadingWString);
+      boolean enabled =
+          isDeletePending || this.ctx.characters().markDeleted(currentAccount, leadingWString);
+      log.info(
+          "[Game] \u2714 \u89d2\u8272 '{}' {}",
+          leadingWString,
+          isDeletePending
+              ? "已在删除冷静期内（幂等，不刷新截止时刻）"
+              : "\u8fdb\u5165\u5220\u9664\u51b7\u9759\u671f 72h");
+      this.replyDelete(clientSession, enabled, currentCharacter);
+      if (enabled) {
+        this.pushRoleList(clientSession, currentAccount);
+      }
+    }
+  }
+
+  private void replyDelete(
+      Session clientSession, boolean enabled, CharacterDao.Character inputCharacter) {
+    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(32);
+    writeU32(payloadStream, enabled ? 0 : 1);
+    payloadStream.writeBytes(
+        new PacketWriter()
+            .fieldTag("BlockExpiration")
+            .fieldTag("Apple::DateTime")
+            .u64(0L)
+            .toByteArray());
+    if (enabled && inputCharacter != null && inputCharacter.name() != null) {
+      payloadStream.writeBytes(RoleListBuilder.wstr(inputCharacter.name()));
+    }
+
+    byte[] toByteArray = payloadStream.toByteArray();
+    this.ctx.sendPacket(clientSession, new Packet(43570, toByteArray));
+    log.info(
+        "[Game]   \u4e0b\u53d1 DeletePlayer \u5e94\u7b54 result={} op=0xAA32 bodyLen={}",
+        enabled ? "OK" : "NG",
+        toByteArray.length);
+  }
+
+  private void onRestorePlayer(Session clientSession, Packet packet) {
+    String currentAccount = clientSession.account();
+    String leadingWString = PlayerManagement.readLeadingWString(packet.body());
+    log.info(
+        "[Game] \u2605RestorePlayer(\u64a4\u9500\u5220\u9664) \u8d26\u53f7='{}'"
+            + " \u89d2\u8272\u540d='{}'",
+        currentAccount,
+        leadingWString);
+    CharacterDao.Character currentCharacter =
+        leadingWString != null && !leadingWString.isBlank()
+            ? this.ctx.characters().findByName(currentAccount, leadingWString)
+            : null;
+    if (currentCharacter == null) {
+      log.warn("[Game]   \u64a4\u9500\u5931\u8d25\uff1a\u89d2\u8272\u4e0d\u5b58\u5728");
+      this.replyRestore(clientSession, false, leadingWString);
+    } else {
+      boolean restore = this.ctx.characters().restore(currentAccount, leadingWString);
+      log.info(
+          "[Game] \u2714 \u64a4\u9500\u5220\u9664 '{}' {}",
+          leadingWString,
+          restore
+              ? "\u6210\u529f\uff0c\u89d2\u8272\u6062\u590d\u6b63\u5e38"
+              : "\uff08\u672c\u5c31\u4e0d\u5728\u51b7\u9759\u671f\uff0c\u5e42\u7b49 OK\uff09");
+      this.replyRestore(clientSession, true, leadingWString);
+      this.pushRoleList(clientSession, currentAccount);
+    }
+  }
+
+  private void replyRestore(Session clientSession, boolean enabled, String characterName) {
+    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(32);
+    writeU32(payloadStream, enabled ? 0 : 1);
+    payloadStream.writeBytes(RoleListBuilder.wstr(characterName == null ? "" : characterName));
+    byte[] toByteArray = payloadStream.toByteArray();
+    this.ctx.sendPacket(clientSession, new Packet(11629, toByteArray));
+    log.info(
+        "[Game]   \u4e0b\u53d1 RestorePlayer \u5e94\u7b54 result={} op=0x2D6D bodyLen={}",
+        enabled ? "OK" : "NG",
+        toByteArray.length);
+  }
+
+  private static void writeU32(ByteArrayOutputStream payloadStream, int offset) {
+    payloadStream.write(offset & 0xFF);
+    payloadStream.write(offset >>> 8 & 0xFF);
+    payloadStream.write(offset >>> 16 & 0xFF);
+    payloadStream.write(offset >>> 24 & 0xFF);
+  }
+
+  private void onStageEnterMid(Session clientSession, Packet packet) {
+    StartStagePacket.Result request = StartStagePacket.parse(packet.body());
+    StageLicenseDao.Stage currentStage = DungeonEntry.authorize(this.ctx, clientSession, request);
+    if (currentStage != null) {
+      var combat = clientSession.stageRoom().combat();
+      if (combat.tower() != null
+          && org.jfzr.combat.ChaosTower.ID.equals(currentStage.id())
+          && !request.restart()) {
+        return;
+      }
+
+      org.jfzr.combat.ChaosTower route =
+          org.jfzr.combat.ChaosTower.ID.equals(currentStage.id())
+              ? org.jfzr.combat.ChaosTower.create(
+                  this.ctx.database(),
+                  java.nio.file.Path.of(this.ctx.config().effectiveResourceRoot()),
+                  request.difficulty(),
+                  java.util.concurrent.ThreadLocalRandom.current())
+              : null;
+      this.sendEnter151IfPending(clientSession);
+      boolean reset = prepareStageEntry(clientSession, currentStage, request, route);
+      if (reset) {
+        if (!clientSession.villageEntry()) {
+          clientSession.dungeonRunId(UUID.randomUUID().toString());
+          clientSession.dungeonRunStartedAtMillis(System.currentTimeMillis());
+        }
+
+        clientSession.sectorResetStage(clientSession.currentStage());
+        clientSession.stageRoom().combat().resetSectorClear();
+        log.info("[Game]   ★进入关卡 {} ⇒ 已重置清场/怪物 Serial 状态（段下发前）", clientSession.currentStage());
+      }
+      configureStageSector(clientSession, combat, route);
+      if (clientSession.villageEntry()) {
+        for (int number : this.ctx.stageInfos().sequence("village.data")) {
+          this.sendBusinessReference(clientSession, number);
+        }
+      } else {
+        this.sendStageData(clientSession, request);
+      }
+
+      log.info(
+          "[Game] stage data generated from current business state stage={} difficulty={}",
+          clientSession.currentStage(),
+          clientSession.dungeonDifficulty());
+    }
+  }
+
+  private boolean prepareStageEntry(
+      Session clientSession,
+      StageLicenseDao.Stage currentStage,
+      StartStagePacket.Result request,
+      org.jfzr.combat.ChaosTower route) {
+    boolean firstEntry = request.firstEntry();
+    boolean tutorialASent = clientSession.tutorialASent();
+    boolean villageEntry = clientSession.villageEntry();
+    boolean usesGate = !request.gateName().isBlank();
+    boolean leavingVillage = villageEntry && "STAGE".equals(currentStage.type());
+    String previousStage = clientSession.currentStage();
+    String departureStage = villageEntry ? previousStage : null;
+    StageLicenseDao.ReturnPoint returnPoint =
+        leavingVillage ? VillageReturnSync.departure(clientSession) : null;
+    if ("STAGE".equals(currentStage.type())) {
+      clientSession.pendingVillageReturn(null);
+    }
+
+    clientSession.resetQuestActors();
+    clientSession.loadRound(0);
+    clientSession.identityFrameSent(false);
+    clientSession.tutorialASent(false);
+    clientSession.round1TailSent(false);
+    clientSession.postEnterSent(false);
+    clientSession.currentStage(currentStage.id());
+    clientSession.villageEntry("VILLAGE".equals(currentStage.type()));
+    if (clientSession.villageEntry()) {
+      clientSession.villageASent(false);
+      clientSession.villageCSent(false);
+    }
+    clientSession.dungeonDifficulty(request.difficulty());
+    clientSession.nextStageEntry(
+        tutorialASent && !villageEntry && !Objects.equals(previousStage, currentStage.id()));
+    if (!clientSession.villageEntry()
+        && (leavingVillage
+            || firstEntry
+            || request.restart()
+            || !Objects.equals(previousStage, currentStage.id()))) {
+      this.ctx
+          .stageLicenses()
+          .recordEntry(
+              (long) clientSession.characterId(),
+              currentStage.id(),
+              this.ctx.stageLicenses().difficulty(request.difficulty()),
+              departureStage,
+              returnPoint);
+    }
+
+    log.info(
+        "[dungeon-entry] selected stage={} difficulty={} first={} fromVillage={} gate={}"
+            + " previous={}",
+        new Object[] {
+          currentStage.id(),
+          request.difficulty(),
+          firstEntry,
+          villageEntry,
+          request.gateName(),
+          previousStage
+        });
+    return route != null
+        || leavingVillage
+        || firstEntry
+        || request.restart()
+        || !clientSession.currentStage().equals(clientSession.sectorResetStage());
+  }
+
+  private void configureStageSector(
+      Session clientSession,
+      org.jfzr.protocol.StageCombatState combat,
+      org.jfzr.combat.ChaosTower route) {
+    combat.tower(route);
+    if (route != null) {
+      clientSession.clearedSectors().clear();
+      clientSession.clearWaveAckCounts();
+      clientSession.monsterDeathOpenedDoor(false);
+      clientSession.pendingSectorName(null);
+      clientSession.pendingSectorTail(null);
+      clientSession.pendingLoadEndBody(null);
+    }
+    combat.setCurrentSector(
+        clientSession,
+        route == null
+            ? this.ctx.stageInfos().startingSector(clientSession.currentStage())
+            : route.source().sector());
+    clientSession.combatBossSector(
+        route == null
+            ? this.ctx
+                .stageInfos()
+                .bossSector(clientSession.currentStage(), clientSession.combatSector())
+            : route.last());
+  }
+
+  private boolean sendTutorialASegment(Session clientSession, String unusedActorName) {
+    if (clientSession.tutorialASent()) {
+      return false;
+    }
+    clientSession.tutorialASent(true);
+    CharacterDao.Character currentCharacter = this.charOf(clientSession);
+    this.sendIdentityFrame(clientSession, currentCharacter);
+    StageBusinessFrames stageBusinessFrames = new StageBusinessFrames(this.ctx);
+    var tower = clientSession.stageRoom().combat().tower();
+    if (tower != null) {
+      for (Packet npc : tower.spawn(clientSession, false)) {
+        this.ctx.sendPacket(clientSession, npc);
+      }
+
+      this.ctx.sendPacket(clientSession, stageBusinessFrames.loadEnd(clientSession));
+      this.sendSetEquipment(clientSession, currentCharacter, "tower equipment");
+      return true;
+    }
+    int npcCount = sendStandardActors(clientSession, stageBusinessFrames);
+    this.sendSetEquipment(clientSession, currentCharacter, "stage actor equipment");
+    log.info(
+        "[Game] stage actor business packets: stage={} sector={} NPCs={}",
+        new Object[] {clientSession.currentStage(), clientSession.combatSector(), npcCount});
+    return true;
+  }
+
+  private int sendStandardActors(Session clientSession, StageBusinessFrames frames) {
+    boolean fixedSent = false;
+    boolean baseSent = false;
+    boolean questSent = false;
+    boolean loadSent = false;
+    int count = 0;
+    for (int index : stageSegment(clientSession, "actor")) {
+      int opcode = ServerFrameCatalog.opcodeAt(index);
+      if (opcode == 38903 || opcode == 56143 || opcode == 5389) {
+        if (!questSent && !clientSession.combatBossSector()) {
+          publishActors(clientSession, frames.questTail(clientSession));
+        }
+        questSent = true;
+        continue;
+      }
+
+      // A load-end must never overtake a missing actor group, even on sparse schedules.
+      if ((opcode == 27988 || opcode == 40805) && !fixedSent) {
+        count += publishActors(clientSession, frames.fixedNpcs(clientSession));
+        fixedSent = true;
+      }
+      if ((opcode == 63236 || opcode == 40805) && !baseSent) {
+        count += publishActors(clientSession, frames.baseNpcs(clientSession));
+        baseSent = true;
+      }
+      if (opcode == 40805) {
+        this.ctx.sendPacket(clientSession, frames.loadEnd(clientSession));
+        loadSent = true;
+      } else if (opcode != 27988 && opcode != 63236) {
+        this.sendBusinessReference(clientSession, index);
+      }
+    }
+
+    if (!questSent && !clientSession.combatBossSector()) {
+      publishActors(clientSession, frames.questTail(clientSession));
+    }
+    if (!fixedSent) {
+      count += publishActors(clientSession, frames.fixedNpcs(clientSession));
+    }
+    if (!baseSent) {
+      count += publishActors(clientSession, frames.baseNpcs(clientSession));
+    }
+    if (!loadSent) {
+      this.ctx.sendPacket(clientSession, frames.loadEnd(clientSession));
+    }
+    return count;
+  }
+
+  private int publishActors(Session clientSession, List<Packet> packets) {
+    int count = 0;
+    for (Packet actorPacket : packets) {
+      this.ctx.sendPacket(clientSession, actorPacket);
+      count++;
+    }
+    return count;
+  }
+
+  private void sendEnter151IfPending(Session clientSession) {
+    if (clientSession.enter151Pending()) {
+      CharacterDao.Character currentCharacter =
+          clientSession.characterId() > 0
+              ? this.ctx.characters().findById((long) clientSession.characterId())
+              : null;
+      GameHandler.EntryRoute entryRoute = this.resolveEntryRoute(currentCharacter);
+      String currentStage = entryRoute.stage();
+      String currentSector = entryRoute.sector();
+      clientSession.villageEntry(entryRoute.village());
+      if (currentCharacter != null
+          && entryRoute.village()
+          && currentStage != null
+          && !currentStage.isBlank()) {
+        try {
+          this.ctx.progress().recordVillageEnter(currentCharacter.id(), currentStage);
+          log.info(
+              "[Game]   \u767b\u5f55\u5df2\u786e\u8ba4\u6240\u5728\u57ce\u9547\uff1achar={}"
+                  + " village={}",
+              currentCharacter.id(),
+              currentStage);
+        } catch (RuntimeException runtimeException) {
+          log.warn(
+              "[Game]   \u767b\u5f55\u5199\u57ce\u9547\u5931\u8d25: {}",
+              runtimeException.getMessage());
+        }
+      }
+
+      Packet packet =
+          new StageBusinessFrames(this.ctx)
+              .joinVillage(
+                  clientSession, currentStage, currentSector, !entryRoute.village(), false, false);
+      this.ctx.sendPacket(clientSession, packet);
+      clientSession.enter151Pending(false);
+      log.info(
+          "[Game] released business JoinVillage stage={} sector={} firstPlay={}",
+          new Object[] {currentStage, currentSector, !entryRoute.village()});
+      this.restoreInventoryAfterEntry(clientSession);
+    }
+  }
+
+  private boolean isOldCharacter(Session clientSession) {
+    CharacterDao.Character currentCharacter =
+        clientSession.characterId() > 0
+            ? this.ctx.characters().findById((long) clientSession.characterId())
+            : null;
+    if (currentCharacter == null) {
+      return false;
+    } else {
+      CharacterProgressDao.Progress progress = this.ctx.progress().find(currentCharacter.id());
+      return progress != null && progress.tutorialDone();
+    }
+  }
+
+  private boolean sendSetEquipment(
+      Session clientSession, CharacterDao.Character character, String unusedReason) {
+    if (character == null) {
+      return false;
+    } else {
+      clientSession.equipmentSnapshot(this.ctx.equipment().snapshot(character.id()));
+      this.sendCapturedPacket(
+          clientSession, new ServerFrameCatalog(this.ctx).equipment(clientSession, character));
+      return true;
+    }
+  }
+
+  private void startEquipmentWatch(Session clientSession) {
+    if (!clientSession.equipmentWatchStarted()) {
+      clientSession.equipmentWatchStarted(true);
+      ScheduledFuture scheduledFuture =
+          clientSession
+              .channel()
+              .eventLoop()
+              .scheduleWithFixedDelay(
+                  () -> checkEquipment(clientSession),
+                  1L,
+                  Boolean.getBoolean("jfzr.p9.eco") ? 3L : 1L,
+                  TimeUnit.SECONDS);
+      clientSession.channel().closeFuture().addListener(future -> scheduledFuture.cancel(false));
+    }
+  }
+
+  private void checkEquipment(Session clientSession) {
+    if (clientSession.channel().isActive() && !clientSession.gate().isOpen()) {
+      try {
+        refreshCharacterEquipment(clientSession);
+      } catch (RuntimeException currentRuntimeException) {
+        log.error(
+            "[Equipment] refresh failed for character {}: {}",
+            clientSession.characterId(),
+            currentRuntimeException.getMessage());
+      }
+    }
+  }
+
+  private void refreshCharacterEquipment(Session clientSession) {
+    if (clientSession.characterId() <= 0) {
+      this.refreshListEquipment(clientSession);
+      return;
+    }
+
+    CharacterDao.Character currentCharacter = this.charOf(clientSession);
+    if (currentCharacter == null) {
+      return;
+    }
+
+    EquipmentSnapshot equipmentSnapshot = this.ctx.equipment().snapshot(currentCharacter.id());
+    EquipmentSnapshot currentEquipmentSnapshot = clientSession.equipmentSnapshot();
+    if (equipmentSnapshot.revision().equals(clientSession.equipmentPublishedRevision())) {
+      if (clientSession.identityFrameSent()) {
+        ActorEquipmentStatusSync.publish(this.ctx, clientSession);
+      }
+
+      return;
+    }
+
+    clientSession.equipmentSnapshot(equipmentSnapshot);
+
+    try {
+      RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(this.ctx);
+      RoleBusinessFrames.Snapshot currentSnapshot =
+          roleBusinessFrames.snapshot(
+              clientSession.account(), currentCharacter, clientSession.villageEntry());
+      this.ctx.sendPacket(clientSession, roleBusinessFrames.byOpcode(currentSnapshot, 48117));
+      this.ctx.sendPacket(clientSession, roleBusinessFrames.byOpcode(currentSnapshot, 56648));
+      if (clientSession.identityFrameSent() && clientSession.playerSerial() != 0) {
+        this.ctx.sendPacket(
+            clientSession,
+            new ServerFrameCatalog(this.ctx).equipment(clientSession, currentCharacter));
+      }
+
+      clientSession.equipmentPublishedRevision(equipmentSnapshot.revision());
+      log.info(
+          "[Equipment] refreshed character={} revision={}",
+          currentCharacter.id(),
+          equipmentSnapshot.revision());
+    } catch (RuntimeException runtimeException) {
+      clientSession.equipmentSnapshot(currentEquipmentSnapshot);
+      throw runtimeException;
+    }
+  }
+
+  private void refreshListEquipment(Session clientSession) {
+    for (CharacterDao.Character currentCharacter :
+        this.ctx.characters().listByLogin(clientSession.account())) {
+      refreshVisibleRole(clientSession, currentCharacter);
+    }
+  }
+
+  private void refreshVisibleRole(Session clientSession, CharacterDao.Character currentCharacter) {
+    String knownRevision = clientSession.equipmentListRevisions().get(currentCharacter.id());
+    if (knownRevision != null) {
+      EquipmentSnapshot equipmentSnapshot = this.ctx.equipment().snapshot(currentCharacter.id());
+      if (!knownRevision.equals(equipmentSnapshot.revision())) {
+        clientSession.equipmentSnapshot(equipmentSnapshot);
+
+        try {
+          RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(this.ctx);
+          RoleBusinessFrames.Snapshot currentSnapshot =
+              roleBusinessFrames.snapshot(clientSession.account(), currentCharacter, true);
+          this.ctx.sendPacket(clientSession, roleBusinessFrames.byOpcode(currentSnapshot, 48117));
+          this.ctx.sendPacket(clientSession, roleBusinessFrames.byOpcode(currentSnapshot, 56648));
+          clientSession
+              .equipmentListRevisions()
+              .put(currentCharacter.id(), equipmentSnapshot.revision());
+          log.info(
+              "[Equipment] list refreshed character={} revision={}",
+              currentCharacter.id(),
+              equipmentSnapshot.revision());
+        } finally {
+          clientSession.equipmentSnapshot(null);
+        }
+      }
+    }
+  }
+
+  private void onSkillBarChange(Session clientSession, Packet packet) {
+    SkillBarChangePacket.Result currentResult = SkillBarChangePacket.parse(packet.body());
+    if (currentResult == null) {
+      log.warn(
+          "[Game] !0xFEDA \u6280\u80fd\u680f\u4f4d\u5305\u7ed3\u6784\u4e0d\u5408\u6cd5 ({}B)",
+          new Object[] {packet.bodyLength()});
+    } else {
+      int characterId = clientSession.characterId();
+      if (characterId <= 0) {
+        log.warn(
+            "[Game] !0xFEDA \u65e0\u5f53\u524d\u89d2\u8272\uff0c\u5ffd\u7565 slot={}",
+            new Object[] {currentResult.slot()});
+      } else if (currentResult.empty()) {
+        String clearSlotAt =
+            this.ctx.classSkills().clearSlotAt((long) characterId, currentResult.slot());
+        byte[] build = QuickSlotBuilder.build(currentResult.slot(), "SKILL", null);
+        if (build != null) {
+          this.ctx.sendPacket(clientSession, new Packet(6267, build));
+          log.info(
+              "[Game]   \u26050x187B \u7f6e\u7a7a\u5e94\u7b54 slot={} (\u539f\u6280\u80fd={})"
+                  + " ({}B)",
+              new Object[] {
+                currentResult.slot(), clearSlotAt == null ? "(\u7a7a)" : clearSlotAt, build.length
+              });
+        } else {
+          log.warn(
+              "[Game] !0x187B \u7f6e\u7a7a\u5e94\u7b54\u6784\u5efa\u5931\u8d25 slot={}",
+              currentResult.slot());
+        }
+      } else {
+        this.ctx
+            .classSkills()
+            .setSlotOrder((long) characterId, currentResult.name(), currentResult.slot());
+        log.info(
+            "[Game]   \u26050xFEDA \u6280\u80fd\u680f\u4f4d {} <- {} (\u89d2\u8272 {})",
+            new Object[] {
+              currentResult.outsideBar() ? "\u680f\u5916" : currentResult.slot(),
+              currentResult.name(),
+              characterId
+            });
+        if (currentResult.outsideBar()) {
+          log.info(
+              "[Game]   \u26050xFEDA {} \u5df2\u79fb\u51fa\u6280\u80fd\u680f",
+              currentResult.name());
+        } else {
+          byte[] currentBuild =
+              QuickSlotBuilder.build(currentResult.slot(), "SKILL", currentResult.name());
+          if (currentBuild == null) {
+            log.warn(
+                "[Game] !0x187B \u5e94\u7b54\u6784\u5efa\u5931\u8d25 slot={} skill={}",
+                new Object[] {currentResult.slot(), currentResult.name()});
+          } else {
+            this.ctx.sendPacket(clientSession, new Packet(6267, currentBuild));
+            log.info(
+                "[Game]   \u26050x187B \u5feb\u6377\u680f\u5e94\u7b54 slot={} skill={} ({}B)",
+                new Object[] {currentResult.slot(), currentResult.name(), currentBuild.length});
+          }
+        }
+      }
+    }
+  }
+
+  private void sendSkillSlotFrame(Session clientSession, long sendSkillSlotFrameId) {
+    CharacterDao.Character currentCharacter = this.ctx.characters().findById(sendSkillSlotFrameId);
+    if (currentCharacter != null) {
+      RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(this.ctx);
+      this.ctx.sendPacket(
+          clientSession,
+          roleBusinessFrames.byOpcode(
+              roleBusinessFrames.snapshot(
+                  clientSession.account(), currentCharacter, clientSession.villageEntry()),
+              58553));
+    }
+  }
+
+  private void onGuideReport(Session clientSession, Packet packet) {
+    TutorialProgressSync.Report report = TutorialProgressSync.parseReport(packet.body());
+    if (report == null) {
+      log.warn("[tutorial-state] rejected malformed 0xD04F report len={}", packet.bodyLength());
+      return;
+    }
+    String playerId = report.playerId();
+    String tutorialId = report.tutorialId();
+    log.info(
+        "[Game] \u2605GuideReport(0xD04F) \u89d2\u8272='{}' \u5f15\u5bfc\u952e='{}'",
+        playerId,
+        tutorialId);
+    CharacterDao.Character currentCharacter = this.charOf(clientSession);
+    if (currentCharacter != null
+        && currentCharacter.name().equals(playerId)
+        && !tutorialId.isBlank()
+        && tutorialId.length() <= 1023) {
+      this.ctx.tutorials().report(currentCharacter.id(), tutorialId);
+      if ("TutorialStage".equals(tutorialId)) {
+        if (clientSession.villageEntry()) {
+          for (Packet currentPacket : new StageBusinessFrames(this.ctx).questTail(clientSession)) {
+            this.ctx.sendPacket(clientSession, currentPacket);
           }
 
           log.info("[Game] TutorialStage village route restored persisted quest state");
           return;
         }
 
-        if (var1.characterId() > 0) {
-          this.ctx.characters().findById((long)var1.characterId());
+        if (clientSession.characterId() > 0) {
+          this.ctx.characters().findById((long) clientSession.characterId());
         } else {
-          Object var7 = null;
+          Object currentValue = null;
         }
 
-        log.info("[Game]   TutorialStage \u2192 \u8eab\u4efd\u5e27+A \u6bb5\u6539\u4e3a\u7b49 0xFE97(\u8f6e1) \u4e0b\u53d1\uff08\u65e0\u515c\u5e95\uff09");
+        log.info("[Game]   TutorialStage → 身份帧+A 段改为等 0xFE97(轮1) 下发（无兜底）");
       } else {
-        this.ctx.sendPacket(var1, new Packet(62966, TutorialProgressSync.reportBody(var3, var5)));
-        log.info("[tutorial-state] char={} old={} reported marker={} persisted and acknowledged", new Object[]{var6.id(), this.isOldCharacter(var1), var5});
+        this.ctx.sendPacket(
+            clientSession,
+            new Packet(62966, TutorialProgressSync.reportBody(playerId, tutorialId)));
+        log.info(
+            "[tutorial-state] char={} old={} reported marker={} persisted and acknowledged",
+            new Object[] {currentCharacter.id(), this.isOldCharacter(clientSession), tutorialId});
       }
     } else {
       log.warn("[tutorial-state] rejected report for unmatched character or invalid marker");
     }
   }
 
-  private static String firstWStringFrom(byte[] var0, int var1) {
-    if (var0 != null && var1 + 2 <= var0.length) {
+  private static String firstWStringFrom(byte[] payload, int firstWStringFromIndex) {
+    if (payload != null && firstWStringFromIndex + 2 <= payload.length) {
       try {
-        int var2 = var0[var1] & 255 | (var0[var1 + 1] & 255) << 8;
-        return var2 > 0 && var1 + 2 + var2 * 2 <= var0.length ? new String(var0, var1 + 2, var2 * 2, StandardCharsets.UTF_16LE).replace("\u0000", "") : "";
-      } catch (RuntimeException var3) {
+        int number =
+            payload[firstWStringFromIndex] & 255 | (payload[firstWStringFromIndex + 1] & 255) << 8;
+        return number > 0 && firstWStringFromIndex + 2 + number * 2 <= payload.length
+            ? new String(payload, firstWStringFromIndex + 2, number * 2, StandardCharsets.UTF_16LE)
+                .replace("\u0000", "")
+            : "";
+      } catch (RuntimeException runtimeException) {
         return "";
       }
     } else {
@@ -1177,524 +1447,674 @@ public final class GameHandler implements StageHandler {
     }
   }
 
-  private void onLocationConditionAchieve(Session var1, Packet var2) {
+  private void onLocationConditionAchieve(Session clientSession, Packet packet) {
     log.info(
-      "[Game] LocationConditionAchieve(0xD67A) \u4f4d\u7f6e\u6761\u4ef6\u8fbe\u6210\u4e0a\u62a5 len={}\uff08\u65e0\u9700\u5e94\u7b54\uff0c\u4ec5\u8bb0\u5f55\uff09",
-      var2.bodyLength()
-    );
+        "[Game] LocationConditionAchieve(0xD67A) 位置条件达成上报 len={}（无需应答，仅记录）", packet.bodyLength());
   }
 
-  private void onRequestServerTime(Session var1, Packet var2) {
-    this.ctx.sendPacket(var1, new StageBusinessFrames(this.ctx).clock());
+  private void onRequestServerTime(Session clientSession, Packet packet) {
+    this.ctx.sendPacket(clientSession, new StageBusinessFrames(this.ctx).clock());
   }
 
-  private void onStageLoadRequest(Session var1, Packet var2) {
-    log.info("[Game] \u2605StageLoadRequest(0xFE97) \u6536\u5230 \u2192 \u56de\u8fdb\u56fe\u52a0\u8f7d\u6bb5");
-    var1.gate().close(var1, (var1x, var2x, var3x) -> this.ctx.sendRaw(var1x, new Packet(var2x, var3x)), "0xFE97 LoadEnd");
-    boolean var3 = false;
-    int[] var4 = var1.pendingSectorTail();
-    if (var4 != null && var4.length >= 6) {
-      var1.pendingSectorTail((int[])null);
-      int var5 = 0;
-      if (var4[4] == 1) {
-        var5 += this.sendSynthesizedSpawns(var1);
-      }
+  private void onStageLoadRequest(Session clientSession, Packet packet) {
+    log.info(
+        "[Game] \u2605StageLoadRequest(0xFE97) \u6536\u5230 \u2192"
+            + " \u56de\u8fdb\u56fe\u52a0\u8f7d\u6bb5");
+    clientSession
+        .gate()
+        .close(
+            clientSession,
+            (targetSession, opcode, payload) ->
+                this.ctx.sendRaw(targetSession, new Packet(opcode, payload)),
+            "0xFE97 LoadEnd");
+    boolean sentTail = flushPendingSector(clientSession);
+    schedulePendingLoadEnd(clientSession);
+    CharacterDao.Character currentCharacter =
+        clientSession.characterId() > 0
+            ? this.ctx.characters().findById((long) clientSession.characterId())
+            : null;
+    String actorName = this.currentName(clientSession);
+    if (clientSession.villageEntry()) {
+      if (!clientSession.villageASent()) {
+        clientSession.villageASent(true);
+        StageBusinessFrames currentStageBusinessFrames = new StageBusinessFrames(this.ctx);
+        this.ctx.sendPacket(clientSession, currentStageBusinessFrames.clock());
 
-      StageBusinessFrames var6 = new StageBusinessFrames(this.ctx);
-
-      for (Packet var8 : var1.stageRoom().combat().tower()==null?var6.fixedNpcs(var1):java.util.List.<Packet>of()) {
-        this.ctx.sendPacket(var1, var8);
-        var5++;
-      }
-
-      if (var1.stageRoom().combat().tower()==null&&!var1.combatBossSector()) {
-        for (Packet var17 : var6.questTail(var1)) {
-          this.ctx.sendPacket(var1, var17);
-          var5++;
-        }
-      }
-
-      log.info(
-        "[Game]   \u2605\u6362\u533a\u5c3e\u5e27 #{}-#{} + #{}-#{} \u5df2\u53d1 {} \u5e27\uff08\u5b98\u65b9\u5728 0xFE97 \u540e 35ms \u53d1\uff09",
-        new Object[]{var4[0], var4[1], var4[2], var4[3], var5}
-      );
-      var3 = true;
-      String var15 = var1.pendingReopenGate();
-      if (var15 != null && !var15.isBlank() && var15.equals(var1.combatSector())) {
-        var1.pendingReopenGate(null);
-        this.sendWarpGateOpen(var1, "\u8fd4\u56de\u5df2\u6e05\u6247\u533a " + var15);
-      }
-    }
-
-    byte[] var11 = var1.pendingLoadEndBody();
-    if (var11 != null) {
-      var1.pendingLoadEndBody((byte[])null);
-      long var12 = Long.getLong("jfzr.changeSectorLoadEndDelayMs", 35L);
-      var1.channel()
-        .eventLoop()
-        .schedule(
-          () -> {
-            if (var1.channel().isActive()) {
-              this.ctx.sendPacket(var1, new Packet(31622, var11));
-              log.info(
-                "[Game]   \u2605\u5df2\u4e0b\u53d1 0x7B86 ChangeSectorLoadEnd\uff08\u5ef6\u8fdf {}ms\uff0c\u5b98\u65b9=0xFE97 \u540e 35ms\uff0c\u4ec5 1 \u6b21\uff09len={}",
-                var12,
-                var11.length
-              );
-              var1.changeSectorLoadEndSent(true);
-            }
-          },
-          var12,
-          TimeUnit.MILLISECONDS
-        );
-    }
-
-    CharacterDao.Character var13 = var1.characterId() > 0 ? this.ctx.characters().findById((long)var1.characterId()) : null;
-    String var16 = this.currentName(var1);
-    if (var1.villageEntry()) {
-      if (!var1.villageASent()) {
-        var1.villageASent(true);
-        StageBusinessFrames var18 = new StageBusinessFrames(this.ctx);
-        this.ctx.sendPacket(var1, var18.clock());
-
-        for (Packet var10 : var18.questTail(var1)) {
-          this.ctx.sendPacket(var1, var10);
+        for (Packet packet2 : currentStageBusinessFrames.questTail(clientSession)) {
+          this.ctx.sendPacket(clientSession, packet2);
         }
 
-        this.sendIdentityFrame(var1, var13);
-        this.sendSetEquipment(var1, var13, "village actor equipment");
-        if (var13 != null) {
-          var1.equipmentSnapshot(this.ctx.equipment().snapshot(var13.id()));
-          this.ctx.sendPacket(var1, new Packet(56648, EquipmentBuilder.build(var1.account(), var13.name(), var1.equipmentSnapshot())));
+        this.sendIdentityFrame(clientSession, currentCharacter);
+        this.sendSetEquipment(clientSession, currentCharacter, "village actor equipment");
+        if (currentCharacter != null) {
+          clientSession.equipmentSnapshot(this.ctx.equipment().snapshot(currentCharacter.id()));
+          this.ctx.sendPacket(
+              clientSession,
+              new Packet(
+                  56648,
+                  EquipmentBuilder.build(
+                      clientSession.account(),
+                      currentCharacter.name(),
+                      clientSession.equipmentSnapshot())));
         }
 
-        this.sendActualOtherPlayers(var1);
+        this.sendActualOtherPlayers(clientSession);
         log.info("[Game] village actor business state created");
       }
     } else {
-      int var19 = var1.nextLoadRound();
-      if (var19 == 1) {
-        boolean var20 = this.sendTutorialASegment(var1, var16);
-        log.info("[Game]   \u2605\u8f6e1\uff08\u9996\u4e2a 0xFE97=92%\uff09\u21d2 \u6559\u7a0b\u5173\u8fdb\u56fe\u6bb5\u4e0b\u53d1={}", var20);
-      } else if (var19 == 2) {
-        if (var3) {
+      int nextLoadRound = clientSession.nextLoadRound();
+      if (nextLoadRound == 1) {
+        boolean currentSendTutorialASegment = this.sendTutorialASegment(clientSession, actorName);
+        log.info("[Game]   ★轮1（首个 0xFE97=92%）⇒ 教程关进图段下发={}", currentSendTutorialASegment);
+      } else if (nextLoadRound == 2) {
+        if (sentTail) {
           log.info(
-            "[Game]   \u2605\u8f6e{}\uff08ChangeSector \u91cd\u722c\uff09\u21d2 \u5c3e\u5e27 #219-233 \u5df2\u7531 pendingSectorTail \u53d1\u8fc7\uff0c\u8df3\u8fc7\uff08\u9632\u91cd\u590d\uff09",
-            var19
-          );
+              "[Game]   ★轮{}（ChangeSector 重爬）⇒ 尾帧 #219-233 已由 pendingSectorTail 发过，跳过（防重复）",
+              nextLoadRound);
         } else {
-          log.info("[Game] repeated LoadEnd without a pending target does not resurrect an earlier sector (round={})", var19);
+          log.info(
+              "[Game] repeated LoadEnd without a pending target does not resurrect an earlier"
+                  + " sector (round={})",
+              nextLoadRound);
         }
       } else {
+        log.warn("[Game]   ★轮{}：客户端重复 0xFE97（异常重爬），本端不再下发任何段", nextLoadRound);
+      }
+    }
+  }
+
+  private boolean flushPendingSector(Session clientSession) {
+    boolean sentTail = false;
+    int[] sectorTail = clientSession.pendingSectorTail();
+    if (sectorTail != null && sectorTail.length >= 6) {
+      clientSession.pendingSectorTail((int[]) null);
+      int number = 0;
+      if (sectorTail[4] == 1) {
+        number += this.sendSynthesizedSpawns(clientSession);
+      }
+
+      StageBusinessFrames stageBusinessFrames = new StageBusinessFrames(this.ctx);
+
+      for (Packet currentPacket :
+          clientSession.stageRoom().combat().tower() == null
+              ? stageBusinessFrames.fixedNpcs(clientSession)
+              : java.util.List.<Packet>of()) {
+        this.ctx.sendPacket(clientSession, currentPacket);
+        number++;
+      }
+
+      if (clientSession.stageRoom().combat().tower() == null && !clientSession.combatBossSector()) {
+        for (Packet localPacket : stageBusinessFrames.questTail(clientSession)) {
+          this.ctx.sendPacket(clientSession, localPacket);
+          number++;
+        }
+      }
+
+      log.info(
+          "[Game]   ★换区尾帧 #{}-#{} + #{}-#{} 已发 {} 帧（官方在 0xFE97 后 35ms 发）",
+          new Object[] {sectorTail[0], sectorTail[1], sectorTail[2], sectorTail[3], number});
+      sentTail = true;
+      String pendingReopenGate = clientSession.pendingReopenGate();
+      if (pendingReopenGate != null
+          && !pendingReopenGate.isBlank()
+          && pendingReopenGate.equals(clientSession.combatSector())) {
+        clientSession.pendingReopenGate(null);
+        this.sendWarpGateOpen(
+            clientSession, "\u8fd4\u56de\u5df2\u6e05\u6247\u533a " + pendingReopenGate);
+      }
+    }
+    return sentTail;
+  }
+
+  private void schedulePendingLoadEnd(Session clientSession) {
+    byte[] pendingLoadEndBody = clientSession.pendingLoadEndBody();
+    if (pendingLoadEndBody != null) {
+      clientSession.pendingLoadEndBody((byte[]) null);
+      long delayMillis = Long.getLong("jfzr.changeSectorLoadEndDelayMs", 35L);
+      clientSession
+          .channel()
+          .eventLoop()
+          .schedule(
+              () -> {
+                if (clientSession.channel().isActive()) {
+                  this.ctx.sendPacket(clientSession, new Packet(31622, pendingLoadEndBody));
+                  log.info(
+                      "[Game]   ★已下发 0x7B86 ChangeSectorLoadEnd（延迟 {}ms，官方=0xFE97 后 35ms，仅 1"
+                          + " 次）len={}",
+                      delayMillis,
+                      pendingLoadEndBody.length);
+                  clientSession.changeSectorLoadEndSent(true);
+                }
+              },
+              delayMillis,
+              TimeUnit.MILLISECONDS);
+    }
+  }
+
+  private void resetDungeonStateOnReturnVillage(Session clientSession) {
+    String text = clientSession == null ? null : clientSession.currentStage();
+    clientSession.leaveStageRoom();
+    clientSession.clearWaveAckCounts();
+    clientSession.pendingSectorTail(null);
+    clientSession.pendingSectorName(null);
+    clientSession.changeSectorLoadEndSent(false);
+    clientSession.combatBossSector(false);
+    clientSession.sectorResetStage(null);
+    clientSession.clearedSectors().clear();
+    log.info("[Game]   ★返回城镇 ⇒ 已重置副本状态（原 stage={}；当前按【全部副本】处理，特定副本豁免待补充）", text);
+  }
+
+  private void onReturnVillage(Session clientSession, Packet packet) {
+    log.info(
+        "[Game] \u2605ReturnVillage(0x943F) \u6536\u5230 body={}",
+        Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 40)));
+    MonsterExperienceSync.drain(this.ctx, clientSession);
+    this.resetDungeonStateOnReturnVillage(clientSession);
+    CharacterDao.Character currentCharacter =
+        clientSession.characterId() > 0
+            ? this.ctx.characters().findById((long) clientSession.characterId())
+            : null;
+    String text = returnVillageFor(currentCharacter);
+
+    StageLicenseDao.ReturnPoint returnPoint =
+        currentCharacter == null
+            ? null
+            : this.ctx.stageLicenses().latestOriginPoint(currentCharacter.id(), text);
+    String currentText =
+        returnPoint == null ? this.ctx.stageInfos().startingSector(text) : returnPoint.sector();
+    clientSession.pendingVillageReturn(returnPoint);
+    log.info(
+        "[dungeon-return] \u56de\u57ce\u76ee\u7684\u5730={} \uff08\u6765\u6e90={}\uff09",
+        text,
+        currentCharacter == null
+            ? "\u914d\u7f6e\u9ed8\u8ba4"
+            : "origin_village/current_village \u94fe");
+    if (currentCharacter != null) {
+      try {
+        boolean currentState = this.ctx.tutorials().state(currentCharacter.id()).tutorialDone();
+        this.ctx.progress().recordVillageEnter(currentCharacter.id(), text);
+        if (!currentState) {
+          TutorialProgressSync.publishCompletion(this.ctx, clientSession, currentCharacter.name());
+        }
+      } catch (RuntimeException localRuntimeException) {
         log.warn(
-          "[Game]   \u2605\u8f6e{}\uff1a\u5ba2\u6237\u7aef\u91cd\u590d 0xFE97\uff08\u5f02\u5e38\u91cd\u722c\uff09\uff0c\u672c\u7aef\u4e0d\u518d\u4e0b\u53d1\u4efb\u4f55\u6bb5",
-          var19
-        );
+            "[Game]   \u8bb0\u5f55\u56de\u6751\u5931\u8d25: {}",
+            localRuntimeException.getMessage());
       }
     }
-  }
 
-  private void resetDungeonStateOnReturnVillage(Session var1) {
-    String var2 = var1 == null ? null : var1.currentStage();
-    var1.leaveStageRoom();
-    var1.clearWaveAckCounts();
-    var1.pendingSectorTail(null);
-    var1.pendingSectorName(null);
-    var1.changeSectorLoadEndSent(false);
-    var1.combatBossSector(false);
-    var1.sectorResetStage(null);
-    var1.clearedSectors().clear();
+    clientSession.dungeonRunId(null);
+    clientSession.dungeonRunStartedAtMillis(0L);
+    clientSession.villageEntry(true);
+    clientSession.resetQuestActors();
+    clientSession.villageASent(false);
+    clientSession.villageCSent(false);
+    clientSession.identityFrameSent(false);
+    clientSession.currentStage(text);
+    clientSession.combatSector(currentText);
+    byte[] success = VillageReturnCodec.success(text, currentText, System.currentTimeMillis());
+    this.ctx.sendPacket(clientSession, new Packet(11111, success));
     log.info(
-      "[Game]   \u2605\u8fd4\u56de\u57ce\u9547 \u21d2 \u5df2\u91cd\u7f6e\u526f\u672c\u72b6\u6001\uff08\u539f stage={}\uff1b\u5f53\u524d\u6309\u3010\u5168\u90e8\u526f\u672c\u3011\u5904\u7406\uff0c\u7279\u5b9a\u526f\u672c\u8c41\u514d\u5f85\u8865\u5145\uff09",
-      var2
-    );
+        "[dungeon-return] 0x2B67 ReturnVillage village={} sector={} bytes={} acknowledges=0x943F",
+        new Object[] {text, currentText, success.length});
   }
 
-  private void onReturnVillage(Session var1, Packet var2) {
-    log.info("[Game] \u2605ReturnVillage(0x943F) \u6536\u5230 body={}", Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 40)));
-    MonsterExperienceSync.drain(this.ctx, var1);
-    this.resetDungeonStateOnReturnVillage(var1);
-    CharacterDao.Character var3 = var1.characterId() > 0 ? this.ctx.characters().findById((long)var1.characterId()) : null;
-    String var4 = null;
-    if (var3 != null) {
+  private String returnVillageFor(CharacterDao.Character currentCharacter) {
+    String village = null;
+    if (currentCharacter != null) {
       try {
-        var4 = this.ctx.stageLicenses().latestOriginVillage(var3.id());
-      } catch (RuntimeException var10) {
-        log.warn("[Game]   \u8bfb\u53d6\u56de\u57ce\u6765\u6e90\u57ce\u9547\u5931\u8d25: {}", var10.getMessage());
+        village = this.ctx.stageLicenses().latestOriginVillage(currentCharacter.id());
+      } catch (RuntimeException runtimeException) {
+        log.warn(
+            "[Game]   \u8bfb\u53d6\u56de\u57ce\u6765\u6e90\u57ce\u9547\u5931\u8d25: {}",
+            runtimeException.getMessage());
       }
 
-      if (var4 == null || var4.isBlank()) {
+      if (village == null || village.isBlank()) {
         try {
-          CharacterProgressDao.Progress var5 = this.ctx.progress().find(var3.id());
-          if (var5 != null && var5.currentVillage() != null && !var5.currentVillage().isBlank()) {
-            var4 = var5.currentVillage();
+          CharacterProgressDao.Progress progress = this.ctx.progress().find(currentCharacter.id());
+          if (progress != null
+              && progress.currentVillage() != null
+              && !progress.currentVillage().isBlank()) {
+            village = progress.currentVillage();
           }
-        } catch (RuntimeException var9) {
-          log.warn("[Game]   \u8bfb\u53d6\u6700\u540e\u6240\u5728\u57ce\u9547\u5931\u8d25: {}", var9.getMessage());
+        } catch (RuntimeException currentRuntimeException) {
+          log.warn(
+              "[Game]   \u8bfb\u53d6\u6700\u540e\u6240\u5728\u57ce\u9547\u5931\u8d25: {}",
+              currentRuntimeException.getMessage());
         }
       }
     }
 
-    if (var4 == null || var4.isBlank()) {
-      var4 = this.ctx.stageInfos().setting("default_village");
+    if (village == null || village.isBlank()) {
+      village = this.ctx.stageInfos().setting("default_village");
+    }
+    return village;
+  }
+
+  private void onStageReward(Session clientSession, Packet packet) {
+    var tower = clientSession.stageRoom().combat().tower();
+    if (tower != null) {
+      tower.reserveServiceSlot(clientSession);
     }
 
-    StageLicenseDao.ReturnPoint var11 = var3 == null ? null : this.ctx.stageLicenses().latestOriginPoint(var3.id(), var4);
-    String var6 = var11 == null ? this.ctx.stageInfos().startingSector(var4) : var11.sector();
-    var1.pendingVillageReturn(var11);
+    this.stageSettlement.claim(clientSession, packet.body());
+    if (tower != null) {
+      tower.publishService(this.ctx, clientSession);
+    }
+  }
+
+  private void onStageClear(Session clientSession, Packet packet) {
     log.info(
-      "[dungeon-return] \u56de\u57ce\u76ee\u7684\u5730={} \uff08\u6765\u6e90={}\uff09",
-      var4,
-      var3 == null ? "\u914d\u7f6e\u9ed8\u8ba4" : "origin_village/current_village \u94fe"
-    );
-    if (var3 != null) {
+        "[Game] \u2605StageClear(0x3BBF) \u6536\u5230 len={} body={}",
+        packet.bodyLength(),
+        Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 60)));
+    CharacterDao.Character currentCharacter =
+        clientSession.characterId() > 0
+            ? this.ctx.characters().findById((long) clientSession.characterId())
+            : null;
+    if (currentCharacter != null) {
+      CharacterProgressDao.Progress progress = this.ctx.progress().find(currentCharacter.id());
+
       try {
-        boolean var7 = this.ctx.tutorials().state(var3.id()).tutorialDone();
-        this.ctx.progress().recordVillageEnter(var3.id(), var4);
-        if (!var7) {
-          TutorialProgressSync.publishCompletion(this.ctx, var1, var3.name());
-        }
-      } catch (RuntimeException var8) {
-        log.warn("[Game]   \u8bb0\u5f55\u56de\u6751\u5931\u8d25: {}", var8.getMessage());
+        log.info("[Game]   ★通关：教程关结束时机已改为「角色第一次进入村庄」（此处不再标记 tutorial_done）");
+      } catch (RuntimeException runtimeException) {
+        log.warn(
+            "[Game]   \u901a\u5173\u8bb0\u5f55\u5931\u8d25: {}", runtimeException.getMessage());
       }
     }
 
-    var1.dungeonRunId(null);
-    var1.dungeonRunStartedAtMillis(0L);
-    var1.villageEntry(true);
-    var1.resetQuestActors();
-    var1.villageASent(false);
-    var1.villageCSent(false);
-    var1.identityFrameSent(false);
-    var1.currentStage(var4);
-    var1.combatSector(var6);
-    byte[] var12 = VillageReturnCodec.success(var4, var6, System.currentTimeMillis());
-    this.ctx.sendPacket(var1, new Packet(11111, var12));
-    log.info("[dungeon-return] 0x2B67 ReturnVillage village={} sector={} bytes={} acknowledges=0x943F", new Object[]{var4, var6, var12.length});
-  }
-
-  private void onStageReward(Session var1, Packet var2) {
-    var tower=var1.stageRoom().combat().tower();if(tower!=null)tower.reserveServiceSlot(var1);
-    this.stageSettlement.claim(var1,var2.body());
-    if(tower!=null)tower.publishService(this.ctx,var1);
-  }
-
-  private void onStageClear(Session var1, Packet var2) {
-    log.info("[Game] \u2605StageClear(0x3BBF) \u6536\u5230 len={} body={}", var2.bodyLength(), Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 60)));
-    CharacterDao.Character var3 = var1.characterId() > 0 ? this.ctx.characters().findById((long)var1.characterId()) : null;
-    if (var3 != null) {
-      CharacterProgressDao.Progress var4 = this.ctx.progress().find(var3.id());
-
-      try {
-        log.info(
-          "[Game]   \u2605\u901a\u5173\uff1a\u6559\u7a0b\u5173\u7ed3\u675f\u65f6\u673a\u5df2\u6539\u4e3a\u300c\u89d2\u8272\u7b2c\u4e00\u6b21\u8fdb\u5165\u6751\u5e84\u300d\uff08\u6b64\u5904\u4e0d\u518d\u6807\u8bb0 tutorial_done\uff09"
-        );
-      } catch (RuntimeException var6) {
-        log.warn("[Game]   \u901a\u5173\u8bb0\u5f55\u5931\u8d25: {}", var6.getMessage());
-      }
-    }
-
-    byte[] var7 = var2.body();
-    this.ctx.sendPacket(var1, new Packet(8773, var7 == null ? new byte[0] : var7));
-    log.info("[Game]   StageClear \u2192 \u5df2\u56de 0x2245 \u5e94\u7b54 ({}B)", var7 == null ? 0 : var7.length);
+    byte[] currentBody = packet.body();
+    this.ctx.sendPacket(
+        clientSession, new Packet(8773, currentBody == null ? new byte[0] : currentBody));
+    log.info(
+        "[Game]   StageClear \u2192 \u5df2\u56de 0x2245 \u5e94\u7b54 ({}B)",
+        currentBody == null ? 0 : currentBody.length);
   }
 
   private static byte[] buildAllLoadEndBody() {
-    byte[] var0 = new byte[14];
-    int var1 = (int)(System.currentTimeMillis() & 4294967295L);
-    var0[0] = (byte)(var1 & 0xFF);
-    var0[1] = (byte)(var1 >>> 8 & 0xFF);
-    var0[2] = (byte)(var1 >>> 16 & 0xFF);
-    var0[3] = (byte)(var1 >>> 24 & 0xFF);
-    return var0;
+    byte[] buffer = new byte[14];
+    int number = (int) (System.currentTimeMillis() & 4294967295L);
+    buffer[0] = (byte) (number & 0xFF);
+    buffer[1] = (byte) (number >>> 8 & 0xFF);
+    buffer[2] = (byte) (number >>> 16 & 0xFF);
+    buffer[3] = (byte) (number >>> 24 & 0xFF);
+    return buffer;
   }
 
-  private static byte[] joinVillageBody(String var0, String var1) {
-    ByteArrayOutputStream var2 = new ByteArrayOutputStream(64);
-    var2.writeBytes(RoleListBuilder.wstr(var0));
-    var2.writeBytes(RoleListBuilder.wstr(var1));
-    return var2.toByteArray();
+  private static byte[] joinVillageBody(String firstField, String secondField) {
+    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(64);
+    payloadStream.writeBytes(RoleListBuilder.wstr(firstField));
+    payloadStream.writeBytes(RoleListBuilder.wstr(secondField));
+    return payloadStream.toByteArray();
   }
 
-  private void onStageLoaded(Session var1, Packet var2) {
-    if (var1.combatSector() == null) {
-      var1.stageRoom().combat().setCurrentSector(var1, this.ctx.stageInfos().startingSector(var1.currentStage()));
+  private void onStageLoaded(Session clientSession, Packet packet) {
+    if (clientSession.combatSector() == null) {
+      clientSession
+          .stageRoom()
+          .combat()
+          .setCurrentSector(
+              clientSession, this.ctx.stageInfos().startingSector(clientSession.currentStage()));
     }
 
-    log.info("[Game] \u2605StageLoaded(0x{}) \u6536\u5230 \u2192 \u56de\u540e\u7eed\u6bb5", Integer.toHexString(var2.opcode()).toUpperCase());
-    if (!var1.availableAllScanned()) {
-      var1.availableAllScanned(true);
-      this.registerAvailableQuests(var1, true);
-      this.acceptFirstMainQuestIfNeeded(var1);
+    log.info(
+        "[Game] \u2605StageLoaded(0x{}) \u6536\u5230 \u2192 \u56de\u540e\u7eed\u6bb5",
+        Integer.toHexString(packet.opcode()).toUpperCase());
+    if (!clientSession.availableAllScanned()) {
+      clientSession.availableAllScanned(true);
+      this.registerAvailableQuests(clientSession, true);
+      this.acceptFirstMainQuestIfNeeded(clientSession);
     } else {
-      this.registerAvailableQuests(var1, false);
+      this.registerAvailableQuests(clientSession, false);
     }
 
-    var1.gate().close(var1, (var1x, var2x, var3x) -> this.ctx.sendRaw(var1x, new Packet(var2x, var3x)), "0x9033 ActorsLoaded");
-    boolean var3 = var1.pendingSectorName() != null;
-    if (var3) {
-      this.sendSectorFrames(var1, "post");
-      var1.pendingSectorName(null);
+    clientSession
+        .gate()
+        .close(
+            clientSession,
+            (inputClientSession, onStageLoadedIndex, payload) ->
+                this.ctx.sendRaw(inputClientSession, new Packet(onStageLoadedIndex, payload)),
+            "0x9033 ActorsLoaded");
+    boolean changedSector = clientSession.pendingSectorName() != null;
+    if (changedSector) {
+      this.sendSectorFrames(clientSession, "post");
+      clientSession.pendingSectorName(null);
     }
+    flushDeferredSectorLoad(clientSession);
+    if (clientSession.villageEntry()) {
+      publishVillageTail(clientSession);
+    } else {
+      completeDungeonLoad(clientSession, packet, changedSector);
+    }
+    this.questSync.restore(clientSession);
+  }
 
-    byte[] var4 = var1.pendingLoadEndBody();
-    if (var4 != null) {
-      var1.pendingLoadEndBody((byte[])null);
-      if (var1.changeSectorLoadEndSent()) {
-        log.info("[Game]   \uff080x7B86 \u5df2\u7531 0xFE97 \u8def\u5f84\u4e0b\u53d1\uff0c\u515c\u5e95\u8def\u5f84\u8df3\u8fc7\uff0c\u9632\u91cd\u590d\uff09");
+  private void flushDeferredSectorLoad(Session clientSession) {
+    byte[] pendingLoadEndBody = clientSession.pendingLoadEndBody();
+    if (pendingLoadEndBody != null) {
+      clientSession.pendingLoadEndBody((byte[]) null);
+      if (clientSession.changeSectorLoadEndSent()) {
+        log.info("[Game]   （0x7B86 已由 0xFE97 路径下发，兜底路径跳过，防重复）");
       } else {
-        long var5 = Long.getLong("jfzr.changeSectorLoadEndDelayMs", 35L);
-        var1.channel()
-          .eventLoop()
-          .schedule(
-            () -> {
-              if (var1.channel().isActive()) {
-                this.ctx.sendPacket(var1, new Packet(31622, var4));
-                var1.changeSectorLoadEndSent(true);
-                log.info(
-                  "[Game]   \u2605\u5df2\u4e0b\u53d1 0x7B86\uff08\u515c\u5e95\u8def\u5f84\uff0c\u5ef6\u8fdf {}ms\uff0c\u4ec5 1 \u6b21\uff09len={}",
-                  var5,
-                  var4.length
-                );
-              }
-            },
-            var5,
-            TimeUnit.MILLISECONDS
-          );
+        long delayMillis = Long.getLong("jfzr.changeSectorLoadEndDelayMs", 35L);
+        clientSession
+            .channel()
+            .eventLoop()
+            .schedule(
+                () -> {
+                  if (clientSession.channel().isActive()) {
+                    this.ctx.sendPacket(clientSession, new Packet(31622, pendingLoadEndBody));
+                    clientSession.changeSectorLoadEndSent(true);
+                    log.info(
+                        "[Game]   ★已下发 0x7B86（兜底路径，延迟 {}ms，仅 1 次）len={}",
+                        delayMillis,
+                        pendingLoadEndBody.length);
+                  }
+                },
+                delayMillis,
+                TimeUnit.MILLISECONDS);
       }
     }
+  }
 
-    if (var1.villageEntry()) {
-      if (var1.villageCSent()) {
-        log.info("[Game]   \u6751\u5e84 C \u6bb5\u5df2\u53d1\u8fc7\uff0c\u8df3\u8fc7");
-      } else {
-        var1.villageCSent(true);
-        String var9 = this.currentName(var1);
-        int var6 = 0;
+  private void publishVillageTail(Session clientSession) {
+    if (clientSession.villageCSent()) {
+      log.info("[Game]   \u6751\u5e84 C \u6bb5\u5df2\u53d1\u8fc7\uff0c\u8df3\u8fc7");
+      return;
+    }
+    clientSession.villageCSent(true);
+    String currentCurrentName = this.currentName(clientSession);
+    int number = 0;
 
-        try (var batch = this.ctx.writeBatch(var1)) {
-          for (Packet var8 : new StageBusinessFrames(this.ctx).fixedNpcs(var1)) {
-            this.ctx.sendPacket(var1, var8);
-            var6++;
-          }
+    try (var batch = this.ctx.writeBatch(clientSession)) {
+      for (Packet currentPacket : new StageBusinessFrames(this.ctx).fixedNpcs(clientSession)) {
+        this.ctx.sendPacket(clientSession, currentPacket);
+        number++;
+      }
 
-          // Dedicated VillageLoadEnd (0x305A / 12378) sender matching schedule #702 (suppressed in TRACK4_OMIT).
-          this.ctx.sendPacket(var1, new Packet(F_VILLAGE_LOAD_END, new byte[0]));
-          log.info("[Game]   \u2605\u5df2\u4e0b\u53d1 0x305A VillageLoadEnd (0B) \u2014\u2014 \u901a\u77e5\u5ba2\u6237\u7aef\u5173\u95ed\u57ce\u9547\u52a0\u8f7d\u9875");
+      // Dedicated VillageLoadEnd (0x305A / 12378) sender matching schedule #702 (suppressed in
+      // TRACK4_OMIT).
+      this.ctx.sendPacket(clientSession, new Packet(F_VILLAGE_LOAD_END, new byte[0]));
+      log.info("[Game]   ★已下发 0x305A VillageLoadEnd (0B) —— 通知客户端关闭城镇加载页");
 
-          ServerFrameCatalog villageCatalog = new ServerFrameCatalog(this.ctx);
-          for (int var13 = 653; var13 <= 738; var13++) {
-            int var14 = ServerFrameCatalog.opcodeAt(var13);
-            if (var14 != 27988 && var14 != 24299 && var14 != 3872) {
-              GameBatch.Frame refFrame = villageCatalog.frame(var1, var13);
-              if (refFrame != null) {
-                this.sendCapturedPacket(var1, new Packet(refFrame.opcode(), refFrame.body()));
-              }
-            }
-          }
+      sendVillageReferences(clientSession);
+    }
+
+    log.info("[Game]   已回【村庄 C 段】{} 帧（#653-738：CreateNpc×49 + 村庄系统）", number);
+  }
+
+  private void sendVillageReferences(Session clientSession) {
+    ServerFrameCatalog villageCatalog = new ServerFrameCatalog(this.ctx);
+    for (int index = 653; index <= 738; index++) {
+      int opcodeAt = ServerFrameCatalog.opcodeAt(index);
+      if (opcodeAt != 27988 && opcodeAt != 24299 && opcodeAt != 3872) {
+        GameBatch.Frame refFrame = villageCatalog.frame(clientSession, index);
+        if (refFrame != null) {
+          this.sendCapturedPacket(clientSession, new Packet(refFrame.opcode(), refFrame.body()));
         }
-
-        log.info("[Game]   \u5df2\u56de\u3010\u6751\u5e84 C \u6bb5\u3011{} \u5e27\uff08#653-738\uff1aCreateNpc\u00d749 + \u6751\u5e84\u7cfb\u7edf\uff09", var6);
       }
+    }
+  }
+
+  private void completeDungeonLoad(Session clientSession, Packet packet, boolean changedSector) {
+    if (!clientSession.round1TailSent() && !changedSector) {
+      clientSession.round1TailSent(true);
+      this.questSync.recordEntry(clientSession);
+      byte flag = 0;
+      this.sendStageFrames(clientSession, "entry_post");
+      log.info(
+          "[Game]   ★轮1 尾段 #188-218 已下发 {} 帧（含 #217 0x9A08 ChangeSector→Sector02）",
+          Integer.valueOf(flag));
     } else {
-      if (!var1.round1TailSent() && !var3) {
-        var1.round1TailSent(true);
-        this.questSync.recordEntry(var1);
-        byte var10 = 0;
-        this.sendStageFrames(var1, "entry_post");
-        log.info(
-          "[Game]   \u2605\u8f6e1 \u5c3e\u6bb5 #188-218 \u5df2\u4e0b\u53d1 {} \u5e27\uff08\u542b #217 0x9A08 ChangeSector\u2192Sector02\uff09",
-          Integer.valueOf(var10)
-        );
-      } else {
-        log.info("[Game]   \u8f6e1 \u5c3e\u6bb5\u5df2\u53d1\u8fc7\uff0c\u8df3\u8fc7");
-      }
+      log.info("[Game]   \u8f6e1 \u5c3e\u6bb5\u5df2\u53d1\u8fc7\uff0c\u8df3\u8fc7");
+    }
 
-      var1.channel()
+    clientSession
+        .channel()
         .eventLoop()
         .schedule(
-          () -> {
-            if (var1.channel().isActive()) {
-              byte[] var2x = buildAllLoadEndBody();
-              this.ctx.sendPacket(var1, new Packet(5623, var2x));
-              MonsterLootSync.restore(this.ctx, var1);
-              log.info(
-                "[Game]   \u2605\u5df2\u56de 0x15F7 AllLoadEnd ({}B) \u2014\u2014 \u5ba2\u6237\u7aef\u5e94\u5199 100 \u5e76\u5207\u9875\u8fdb\u56fe",
-                var2x.length
-              );
-            }
-          },
-          50L,
-          TimeUnit.MILLISECONDS
-        );
-      log.info("[Game]   0x9033 ActorsLoaded \u5df2\u6536 \u21d2 \u6392\u7a0b 0x15F7 AllLoadEnd\uff08+{}ms\uff09", 50L);
-      if (var1.postEnterSent()) {
-        log.info("[Game]   \u8fdb\u56fe\u540e\u73a9\u6cd5\u5e27\u5df2\u8865\u53d1\u8fc7\uff0c\u8df3\u8fc7");
-      } else {
-        var1.postEnterSent(true);
-        String var11 = var1.currentStage();
-        String var12 = var1.combatSector();
-        var1.channel()
-          .eventLoop()
-          .schedule(
             () -> {
-              if (var1.channel().isActive() && Objects.equals(var11, var1.currentStage()) && Objects.equals(var12, var1.combatSector())) {
-                boolean var5x = false;
-                boolean var6x = false;
-                this.sendStageFrames(var1, "entry_delayed");
+              if (clientSession.channel().isActive()) {
+                byte[] allLoadEndBody = buildAllLoadEndBody();
+                this.ctx.sendPacket(clientSession, new Packet(5623, allLoadEndBody));
+                MonsterLootSync.restore(this.ctx, clientSession);
                 log.info(
-                  "[Game]   \u2605\u8fdb\u56fe\u540e\u73a9\u6cd5\u5e27 #234-279 \u5df2\u8865\u53d1 {} \u5e27\uff08ChangeSector \u5df2\u6539\u5199\u6247\u533a\uff09",
-                  var2
-                );
+                    "[Game]   ★已回 0x15F7 AllLoadEnd ({}B) —— 客户端应写 100 并切页进图",
+                    allLoadEndBody.length);
               }
             },
-            2000L,
-            TimeUnit.MILLISECONDS
-          );
-      }
+            50L,
+            TimeUnit.MILLISECONDS);
+    log.info(
+        "[Game]   0x9033 ActorsLoaded \u5df2\u6536 \u21d2 \u6392\u7a0b 0x15F7"
+            + " AllLoadEnd\uff08+{}ms\uff09",
+        50L);
+    if (clientSession.postEnterSent()) {
+      log.info(
+          "[Game]  "
+              + " \u8fdb\u56fe\u540e\u73a9\u6cd5\u5e27\u5df2\u8865\u53d1\u8fc7\uff0c\u8df3\u8fc7");
+    } else {
+      clientSession.postEnterSent(true);
+      String currentStage = clientSession.currentStage();
+      String combatSector = clientSession.combatSector();
+      clientSession
+          .channel()
+          .eventLoop()
+          .schedule(
+              () -> {
+                if (clientSession.channel().isActive()
+                    && Objects.equals(currentStage, clientSession.currentStage())
+                    && Objects.equals(combatSector, clientSession.combatSector())) {
+                  boolean currentEnabled = false;
+                  boolean localEnabled = false;
+                  this.sendStageFrames(clientSession, "entry_delayed");
+                  log.info("[Game]   ★进图后玩法帧 #234-279 已补发 {} 帧（ChangeSector 已改写扇区）", packet);
+                }
+              },
+              2000L,
+              TimeUnit.MILLISECONDS);
     }
-
-    this.questSync.restore(var1);
   }
 
-  private void onRequestAdditionalNpcPop(Session var1, Packet var2) {
-    if(!var1.villageEntry()&&var1.stageRoom().combat().tower()!=null)return; // queued tower waves are driven by authoritative clears
-    byte[] var3 = var2.body();
-    int var4 = var3 != null && var3.length >= 4 ? CombatHandler.readU32Static(var3, 0) : -1;
-    int var5 = var3 != null && var3.length >= 8 ? CombatHandler.readU32Static(var3, 4) : -1;
-    log.info("[Game] \u2605RequestAdditionalNpcPop(0x59CB) \u7ec4={} InfoIndex={} len={}", new Object[]{var4, var5, var2.bodyLength()});
-    String var6 = var1.currentStage();
-    if (var6 == null || var6.isBlank()) {
-      CharacterDao.Character var7 = this.charOf(var1);
-      var6 = var7 == null ? null : this.ctx.defaultStageOf(var7.classId());
+  private void onRequestAdditionalNpcPop(Session clientSession, Packet packet) {
+    if (!clientSession.villageEntry() && clientSession.stageRoom().combat().tower() != null) {
+      return;
+    }
+    // queued tower waves are driven by authoritative clears
+    byte[] currentBody = packet.body();
+    int groupIndex =
+        currentBody != null && currentBody.length >= 4
+            ? CombatHandler.readU32Static(currentBody, 0)
+            : -1;
+    int infoIndex =
+        currentBody != null && currentBody.length >= 8
+            ? CombatHandler.readU32Static(currentBody, 4)
+            : -1;
+    log.info(
+        "[Game] \u2605RequestAdditionalNpcPop(0x59CB) \u7ec4={} InfoIndex={} len={}",
+        new Object[] {groupIndex, infoIndex, packet.bodyLength()});
+    String currentStage = clientSession.currentStage();
+    if (currentStage == null || currentStage.isBlank()) {
+      CharacterDao.Character currentCharacter = this.charOf(clientSession);
+      currentStage =
+          currentCharacter == null ? null : this.ctx.defaultStageOf(currentCharacter.classId());
     }
 
-    if (var6 != null && !var6.isBlank()) {
-      String var18 = var1.combatSector();
-      if (var18 == null || var18.isBlank()) {
-        var18 = this.ctx.stageInfos().startingSector(var6);
+    if (currentStage != null && !currentStage.isBlank()) {
+      String combatSector = clientSession.combatSector();
+      if (combatSector == null || combatSector.isBlank()) {
+        combatSector = this.ctx.stageInfos().startingSector(currentStage);
       }
 
-      WaveSpawner.WaveGroup var8 = this.ctx.stageInfos().waveGroup(var6, var18, var4);
-      if (var8 == null) {
-        log.warn("[Game]   \u6ce2\u6b21\u7ec4{} \u5728 {} / {} \u7684 XML \u4e2d\u4e0d\u5b58\u5728\uff0c\u4ec5\u56de\u6267", new Object[]{var4, var6, var18});
+      WaveSpawner.WaveGroup waveGroup =
+          this.ctx.stageInfos().waveGroup(currentStage, combatSector, groupIndex);
+      if (waveGroup == null) {
+        log.warn(
+            "[Game]   波次组{} 在 {} / {} 的 XML 中不存在，仅回执",
+            new Object[] {groupIndex, currentStage, combatSector});
       } else {
-        List var9;
-        if (!var8.hasWeights()) {
-          var9 = var8.pools.get(0);
-          log.info("[Game]   \u7ec4{} \u5355\u6c60\u5168\u5237 {} \u6761", var4, var9.size());
-        } else {
-          double var10 = ThreadLocalRandom.current().nextDouble();
-          double var12 = 0.0;
-          int var14 = var8.pools.size() - 1;
-
-          for (int var15 = 0; var15 < var8.pools.size(); var15++) {
-            double var16 = var8.pools.get(var15).get(0).rate;
-            var12 += var16;
-            if (var10 < var12) {
-              var14 = var15;
-              break;
-            }
-          }
-
-          var9 = var8.pools.get(var14);
-          log.info(
-            "[Game]   \u7ec4{} \u52a0\u6743\u62bd\u7b7e r={} \u2192 \u6c60{} ({} \u6761)", new Object[]{var4, String.format("%.3f", var10), var14, var9.size()}
-          );
-        }
-
-        int var20 = var1.stageRoom().combat().nextWaveSerial();
-        int var11 = 0;
-
-        for (WaveSpawner.WaveNpc var13 : (java.lang.Iterable<WaveSpawner.WaveNpc>)(java.lang.Iterable<?>)(var9)) {
-          byte[] var24 = WaveSpawner.buildCreateNpc(var13, var20, var1.stageRoom().combat().playerSerial());
-          this.ctx.sendPacket(var1, new Packet(27988, var24));
-          var1.stageRoom().combat().onNativeBossReplacement(var20, var8.destroyedNpcId);
-          var1.stageRoom().combat().noteWaveSerial(var20);
-          log.info(
-            "[Game]     \u26050x6D54 CreateNpc {} action={} serial={} pos=({},{}) dir=({},{},{}) Hp={} Scale=({},{},{})",
-            new Object[]{var13.npcId, var13.action, var20, var13.x, var13.z, var13.dx, var13.dy, var13.dz, var13.hp, var13.sx, var13.sy, var13.sz}
-          );
-          var20 = var1.stageRoom().combat().nextWaveSerial();
-          var11++;
-        }
-
-        log.info(
-          "[Game]   \u7ec4{} \u5df2\u4e0b\u53d1 {} \u4e2a 0x6D54 CreateNpc\uff08\u975e 0xF704 \u2014\u2014 \u9644\u52a0\u6761\u76ee\u4e0d\u5728\u57fa\u7840\u6ce8\u518c\u8868\uff09",
-          var4,
-          var11
-        );
+        emitAdditionalWave(clientSession, waveGroup, groupIndex);
       }
-
-      boolean var19 = true;
-      if (var8 != null && var8.repeatCount > 1) {
-        int var21 = var1.waveAckCount(var4) + 1;
-        var1.waveAckCount(var4, var21);
-        if (var21 < var8.repeatCount) {
-          var19 = false;
-        }
-      }
-
-      PacketWriter var22 = new PacketWriter();
-      var22.u32((long)var4 & 4294967295L);
-      var22.u32(var19 ? 1L : 0L);
-      this.ctx.sendPacket(var1, new Packet(63724, var22.toByteArray()));
-      log.info(
-        "[Game]   \u2605\u5df2\u56de 0xF8EC [{}][{}] \u2014\u2014 {}{}",
-        new Object[]{
-          var4,
-          var19 ? 1 : 0,
-          var19 ? "\u2605\u672b\u8f6e\uff08\u8be5\u7ec4\u5b8c\u6210\uff09" : "\u975e\u672b\u8f6e",
-          var8 == null ? "" : "  (Count=" + var8.repeatCount + " \u5df2\u56de " + var1.waveAckCount(var4) + " \u6b21)"
-        }
-      );
+      acknowledgeWave(clientSession, groupIndex, waveGroup);
     } else {
       throw new IllegalStateException("Missing current stage");
     }
   }
 
-  private CharacterDao.Character charOf(Session var1) {
+  private List<WaveSpawner.WaveNpc> selectPool(WaveSpawner.WaveGroup waveGroup, int groupIndex) {
+    List<WaveSpawner.WaveNpc> entries;
+    if (!waveGroup.hasWeights()) {
+      entries = waveGroup.pools.get(0);
+      log.info("[Game]   \u7ec4{} \u5355\u6c60\u5168\u5237 {} \u6761", groupIndex, entries.size());
+    } else {
+      double draw = ThreadLocalRandom.current().nextDouble();
+      double cumulativeRate = 0.0;
+      int poolIndex = waveGroup.pools.size() - 1;
+
+      for (int index = 0; index < waveGroup.pools.size(); index++) {
+        double rate = waveGroup.pools.get(index).get(0).rate;
+        cumulativeRate += rate;
+        if (draw < cumulativeRate) {
+          poolIndex = index;
+          break;
+        }
+      }
+
+      entries = waveGroup.pools.get(poolIndex);
+      log.info(
+          "[Game]   \u7ec4{} \u52a0\u6743\u62bd\u7b7e r={} \u2192 \u6c60{} ({} \u6761)",
+          new Object[] {groupIndex, String.format("%.3f", draw), poolIndex, entries.size()});
+    }
+    return entries;
+  }
+
+  private void emitAdditionalWave(
+      Session clientSession, WaveSpawner.WaveGroup waveGroup, int groupIndex) {
+    var entries = selectPool(waveGroup, groupIndex);
+    int nextWaveSerial = clientSession.stageRoom().combat().nextWaveSerial();
+    int spawnCount = 0;
+
+    for (WaveSpawner.WaveNpc waveNpc : entries) {
+      byte[] createNpc =
+          WaveSpawner.buildCreateNpc(
+              waveNpc, nextWaveSerial, clientSession.stageRoom().combat().playerSerial());
+      this.ctx.sendPacket(clientSession, new Packet(27988, createNpc));
+      clientSession
+          .stageRoom()
+          .combat()
+          .onNativeBossReplacement(nextWaveSerial, waveGroup.destroyedNpcId);
+      clientSession.stageRoom().combat().noteWaveSerial(nextWaveSerial);
+      log.info(
+          "[Game]     ★0x6D54 CreateNpc {} action={} serial={} pos=({},{}) dir=({},{},{}) Hp={}"
+              + " Scale=({},{},{})",
+          new Object[] {
+            waveNpc.npcId,
+            waveNpc.action,
+            nextWaveSerial,
+            waveNpc.x,
+            waveNpc.z,
+            waveNpc.dx,
+            waveNpc.dy,
+            waveNpc.dz,
+            waveNpc.hp,
+            waveNpc.sx,
+            waveNpc.sy,
+            waveNpc.sz
+          });
+      nextWaveSerial = clientSession.stageRoom().combat().nextWaveSerial();
+      spawnCount++;
+    }
+
+    log.info(
+        "[Game]   组{} 已下发 {} 个 0x6D54 CreateNpc（非 0xF704 —— 附加条目不在基础注册表）", groupIndex, spawnCount);
+  }
+
+  private void acknowledgeWave(
+      Session clientSession, int groupIndex, WaveSpawner.WaveGroup waveGroup) {
+    boolean finished = true;
+    if (waveGroup != null && waveGroup.repeatCount > 1) {
+      int ackCount = clientSession.waveAckCount(groupIndex) + 1;
+      clientSession.waveAckCount(groupIndex, ackCount);
+      if (ackCount < waveGroup.repeatCount) {
+        finished = false;
+      }
+    }
+
+    PacketWriter packetWriter = new PacketWriter();
+    packetWriter.u32((long) groupIndex & 4294967295L);
+    packetWriter.u32(finished ? 1L : 0L);
+    this.ctx.sendPacket(clientSession, new Packet(63724, packetWriter.toByteArray()));
+    log.info(
+        "[Game]   \u2605\u5df2\u56de 0xF8EC [{}][{}] \u2014\u2014 {}{}",
+        new Object[] {
+          groupIndex,
+          finished ? 1 : 0,
+          finished
+              ? "\u2605\u672b\u8f6e\uff08\u8be5\u7ec4\u5b8c\u6210\uff09"
+              : "\u975e\u672b\u8f6e",
+          waveGroup == null
+              ? ""
+              : "  (Count="
+                  + waveGroup.repeatCount
+                  + " \u5df2\u56de "
+                  + clientSession.waveAckCount(groupIndex)
+                  + " \u6b21)"
+        });
+  }
+
+  private CharacterDao.Character charOf(Session clientSession) {
     try {
-      return var1.characterId() > 0 ? this.ctx.characters().findById((long)var1.characterId()) : null;
-    } catch (RuntimeException var3) {
+      return clientSession.characterId() > 0
+          ? this.ctx.characters().findById((long) clientSession.characterId())
+          : null;
+    } catch (RuntimeException runtimeException) {
       return null;
     }
   }
 
-  private void onEnterPopStageWarpGate(Session var1, Packet var2) {
-    CharacterDao.Character var3 = this.charOf(var1);
-    String var4 = readGateName(var2.body());
+  private void onEnterPopStageWarpGate(Session clientSession, Packet packet) {
+    CharacterDao.Character currentCharacter = this.charOf(clientSession);
+    String gateName = readGateName(packet.body());
     log.info(
-      "[Game] \u2605EnterPopStageWarpGate(0x65D5) \u8e0f\u5165\u526f\u672c\u9009\u62e9\u4f20\u9001\u95e8 \u95e8\u540d='{}' \u89d2\u8272={} len={} body={}",
-      new Object[]{var4, var3 == null ? "?" : var3.name(), var2.bodyLength(), Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 40))}
-    );
-    if (var3 != null) {
-      if (!var4.isBlank()) {
-        VillageReturnSync.enterGate(var1);
-        log.info("[dungeon-return] stage-list gate={} pre-gate report={}", var4, var1.gateReturnPoint());
+        "[Game] ★EnterPopStageWarpGate(0x65D5) 踏入副本选择传送门 门名='{}' 角色={} len={} body={}",
+        new Object[] {
+          gateName,
+          currentCharacter == null ? "?" : currentCharacter.name(),
+          packet.bodyLength(),
+          Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 40))
+        });
+    if (currentCharacter != null) {
+      if (!gateName.isBlank()) {
+        VillageReturnSync.enterGate(clientSession);
+        log.info(
+            "[dungeon-return] stage-list gate={} pre-gate report={}",
+            gateName,
+            clientSession.gateReturnPoint());
       }
 
-      StageLicenseSync.publish(this.ctx, var1);
+      StageLicenseSync.publish(this.ctx, clientSession);
     }
   }
 
-  private static String readGateName(byte[] var0) {
-    if (var0 != null && var0.length >= 4) {
-      for (int var1 = 0; var1 + 2 <= var0.length; var1++) {
-        int var2 = var0[var1] & 255 | (var0[var1 + 1] & 255) << 8;
-        int var3 = var1 + 2 + var2;
-        if (var2 > 1 && var3 <= var0.length) {
-          String var4 = new String(var0, var1 + 2, var2, StandardCharsets.US_ASCII);
-          if (var4.startsWith("StageStartWarpGate") || var4.startsWith("Warp")) {
-            return var4.replace("\u0000", "");
+  private static String readGateName(byte[] payload) {
+    if (payload != null && payload.length >= 4) {
+      for (int index = 0; index + 2 <= payload.length; index++) {
+        int number = payload[index] & 255 | (payload[index + 1] & 255) << 8;
+        int currentNumber = index + 2 + number;
+        if (number > 1 && currentNumber <= payload.length) {
+          String text = new String(payload, index + 2, number, StandardCharsets.US_ASCII);
+          if (text.startsWith("StageStartWarpGate") || text.startsWith("Warp")) {
+            return text.replace("\u0000", "");
           }
         }
 
-        int var6 = var1 + 2 + var2 * 2;
-        if (var2 > 1 && var6 <= var0.length) {
-          String var5 = new String(var0, var1 + 2, var2 * 2 - 2, StandardCharsets.UTF_16LE);
-          if (var5.startsWith("StageStartWarpGate") || var5.startsWith("Warp")) {
-            return var5;
+        int localNumber = index + 2 + number * 2;
+        if (number > 1 && localNumber <= payload.length) {
+          String currentText =
+              new String(payload, index + 2, number * 2 - 2, StandardCharsets.UTF_16LE);
+          if (currentText.startsWith("StageStartWarpGate") || currentText.startsWith("Warp")) {
+            return currentText;
           }
         }
       }
@@ -1705,567 +2125,797 @@ public final class GameHandler implements StageHandler {
     }
   }
 
-  private void onStepInWarpGate(Session var1, Packet var2) {
-    byte[] var3 = var2.body();
-    String var4 = "";
-    if (var3 != null) {
-      byte var5 = 15;
-      if (var3.length >= var5 + 2) {
-        int var6 = var3[var5] & 255 | (var3[var5 + 1] & 255) << 8;
-        if (var6 > 0 && var5 + 2 + var6 * 2 <= var3.length) {
-          var4 = new String(var3, var5 + 2, var6 * 2, StandardCharsets.UTF_16LE).replace("\u0000", "");
+  private void onStepInWarpGate(Session clientSession, Packet packet) {
+    byte[] currentBody = packet.body();
+    String text = "";
+    if (currentBody != null) {
+      byte flag = 15;
+      if (currentBody.length >= flag + 2) {
+        int number = currentBody[flag] & 255 | (currentBody[flag + 1] & 255) << 8;
+        if (number > 0 && flag + 2 + number * 2 <= currentBody.length) {
+          text =
+              new String(currentBody, flag + 2, number * 2, StandardCharsets.UTF_16LE)
+                  .replace("\u0000", "");
         }
       }
     }
 
     if (WARP_UPLINK_LOG) {
       log.info(
-        "[Game] \u2605StepInWarpGate(0x75AA) \u8e0f\u5165\u4f20\u9001\u95e8 \u95e8\u540d='{}' len={} body={}",
-        new Object[]{var4, var2.bodyLength(), Hex.toHex(var3, 0, Math.min(var2.bodyLength(), 48))}
-      );
-      log.info(
-        "[Game]   \uff08\u6b63\u5f0f\u7aef\u4e0d\u5355\u72ec\u5e94\u7b54 0x75AA\uff1b\u6362\u533a\u5e94\u7b54\u4e3a\u968f\u540e\u7684 0x9A08\u3002\u672c\u7aef\u5207\u56fe\u5f00\u5173={}\uff09",
-        SECTOR_SWITCH_ENABLED
-      );
+          "[Game] \u2605StepInWarpGate(0x75AA) \u8e0f\u5165\u4f20\u9001\u95e8 \u95e8\u540d='{}'"
+              + " len={} body={}",
+          new Object[] {
+            text, packet.bodyLength(), Hex.toHex(currentBody, 0, Math.min(packet.bodyLength(), 48))
+          });
+      log.info("[Game]   （正式端不单独应答 0x75AA；换区应答为随后的 0x9A08。本端切图开关={}）", SECTOR_SWITCH_ENABLED);
     }
   }
 
-  private void onChangeSector(Session var1, Packet var2) {
+  private void onChangeSector(Session clientSession, Packet packet) {
     if (SECTOR_SWITCH_ENABLED) {
-      String var3 = var1.currentStage();
-      String var4 = var1.combatSector();
-      String var5 = firstWString(var2.body());
-      if (var3 != null && var4 != null) {
-        var room=var1.stageRoom().combat();var tower=room.tower();
-        if(tower!=null){
-          if(!room.towerMayAdvance()||!tower.advance(var5))return;
-          room.resetSectorClear();room.setCurrentSector(var1,tower.source().sector());room.resetWaveSerials();var1.clearWaveAckCounts();
-          var1.combatBossSector(tower.last());var1.monsterDeathOpenedDoor(false);var1.changeSectorLoadEndSent(false);
-          float[] pos=tower.center();var1.scenePosition(pos);var1.gate().open("Tower floor transition");
-          this.ctx.sendPacket(var1,tower.geometry(var1));
-          this.ctx.sendPacket(var1,new StageBusinessFrames(this.ctx).clock());
-          var1.pendingSectorName(tower.source().sector());var1.pendingSectorTail(new int[]{1,0,1,0,1,-1});
-          var1.pendingLoadEndBody(CombatHandler.buildChangeSectorLoadEnd(var1.playerSerial(),pos[0],pos[1],pos[2],0,0,1));return;
+      String currentStage = clientSession.currentStage();
+      String combatSector = clientSession.combatSector();
+      String gateName = firstWString(packet.body());
+      if (currentStage != null && combatSector != null) {
+        var room = clientSession.stageRoom().combat();
+        var tower = room.tower();
+        if (tower != null) {
+          if (!room.towerMayAdvance() || !tower.advance(gateName)) {
+            return;
+          }
+
+          room.resetSectorClear();
+          room.setCurrentSector(clientSession, tower.source().sector());
+          room.resetWaveSerials();
+          clientSession.clearWaveAckCounts();
+          clientSession.combatBossSector(tower.last());
+          clientSession.monsterDeathOpenedDoor(false);
+          clientSession.changeSectorLoadEndSent(false);
+          float[] pos = tower.center();
+          clientSession.scenePosition(pos);
+          clientSession.gate().open("Tower floor transition");
+          this.ctx.sendPacket(clientSession, tower.geometry(clientSession));
+          this.ctx.sendPacket(clientSession, new StageBusinessFrames(this.ctx).clock());
+          clientSession.pendingSectorName(tower.source().sector());
+          clientSession.pendingSectorTail(new int[] {1, 0, 1, 0, 1, -1});
+          clientSession.pendingLoadEndBody(
+              CombatHandler.buildChangeSectorLoadEnd(
+                  clientSession.playerSerial(), pos[0], pos[1], pos[2], 0, 0, 1));
+          return;
         }
-        StageInfoDao.Destination var6 = this.ctx.stageInfos().destination(var3, var4, var5);
-        if (var6 != null && var3.equals(var6.stageId())) {
-          StageSegmentSynthesizer.TransferPlan var7;
-          try (Connection var8 = this.ctx.database().open()) {
-            var7 = StageSegmentSynthesizer.sectorTransfer(var8, this.ctx.stageInfos(), var3, var6.sectorId());
-          } catch (SQLException var13) {
-            throw new IllegalStateException("Read sector business content failed", var13);
-          }
-
-          if (var7 != null) {
-            float[] var14 = this.ctx.stageInfos().spawn(var6);
-            boolean var9 = var1.clearedSectors().contains(var3 + "/" + var6.sectorId());
-            if (var9) {
-              var1.pendingReopenGate(var6.sectorId());
-            }
-
-            this.questSync.drainDeaths(var1);
-            MonsterExperienceSync.drain(this.ctx, var1);
-            var1.stageRoom().combat().resetSectorClear();
-            var1.stageRoom().combat().setCurrentSector(var1, var6.sectorId());
-            var1.combatBossSector(var7.boss());
-            var1.baseNpcIds(this.ctx.stageInfos().baseNpcs(var3, var6.sectorId()));
-            var1.stageRoom().combat().resetWaveSerials();
-            var1.clearWaveAckCounts();
-            this.sendSectorFrames(var1, "pre");
-            var1.changeSectorLoadEndSent(false);
-            var1.gate().open("ChangeSector(0xD753)");
-            if (EXTRA_SWITCH_FRAMES) {
-              this.sendIdentityFrameAt(var1, this.charOf(var1), var14[0], var14[1], var14[2]);
-            }
-
-            var1.scenePosition(new float[]{var14[0], var14[1], var14[2]});
-            var1.sceneDirection(new float[]{var14[3], 0.0F, var14[4]});
-            this.sendSetEquipment(var1, this.charOf(var1), "sector equipment");
-            StageBusinessFrames var10 = new StageBusinessFrames(this.ctx);
-            this.ctx.sendPacket(var1, var10.changeSector(var1, var6));
-            this.ctx.sendPacket(var1, var10.clock());
-            var1.pendingSectorName(var6.sectorId());
-            var1.pendingSectorTail(var7.pendingTail(var9));
-            var1.pendingLoadEndBody(CombatHandler.buildChangeSectorLoadEnd(var1.playerSerial(), var14[0], var14[1], var14[2], var14[3], 0.0F, var14[4]));
-            log.info("[Game] business portal {}/{}/{} -> {}/{} cleared={}", new Object[]{var3, var4, var5, var3, var6.sectorId(), var9});
-          }
+        StageInfoDao.Destination destination =
+            this.ctx.stageInfos().destination(currentStage, combatSector, gateName);
+        if (destination != null && currentStage.equals(destination.stageId())) {
+          useSectorLink(clientSession, currentStage, combatSector, gateName, destination);
         } else {
-          log.warn("[Game] No same-stage portal link: {}/{}/{}", new Object[]{var3, var4, var5});
+          log.warn(
+              "[Game] No same-stage portal link: {}/{}/{}",
+              new Object[] {currentStage, combatSector, gateName});
         }
       }
     }
   }
 
-  private void sendStageFrames(Session var1, String var2) {
-    if ("data".equals(var2)) {
-      this.sendStageData(var1, null);
+  private void useSectorLink(
+      Session clientSession,
+      String currentStage,
+      String combatSector,
+      String gateName,
+      StageInfoDao.Destination destination) {
+    StageSegmentSynthesizer.TransferPlan transferPlan;
+    try (Connection currentConnection = this.ctx.database().open()) {
+      transferPlan =
+          StageSegmentSynthesizer.sectorTransfer(
+              currentConnection, this.ctx.stageInfos(), currentStage, destination.sectorId());
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read sector business content failed", sqlFailure);
+    }
+
+    if (transferPlan != null) {
+      enterLinkedSector(
+          clientSession, currentStage, combatSector, gateName, destination, transferPlan);
+    }
+  }
+
+  private void enterLinkedSector(
+      Session clientSession,
+      String currentStage,
+      String combatSector,
+      String gateName,
+      StageInfoDao.Destination destination,
+      StageSegmentSynthesizer.TransferPlan transferPlan) {
+    float[] spawn = this.ctx.stageInfos().spawn(destination);
+    boolean wasCleared =
+        clientSession.clearedSectors().contains(currentStage + "/" + destination.sectorId());
+    if (wasCleared) {
+      clientSession.pendingReopenGate(destination.sectorId());
+    }
+
+    this.questSync.drainDeaths(clientSession);
+    MonsterExperienceSync.drain(this.ctx, clientSession);
+    clientSession.stageRoom().combat().resetSectorClear();
+    clientSession.stageRoom().combat().setCurrentSector(clientSession, destination.sectorId());
+    clientSession.combatBossSector(transferPlan.boss());
+    clientSession.baseNpcIds(this.ctx.stageInfos().baseNpcs(currentStage, destination.sectorId()));
+    clientSession.stageRoom().combat().resetWaveSerials();
+    clientSession.clearWaveAckCounts();
+    this.sendSectorFrames(clientSession, "pre");
+    clientSession.changeSectorLoadEndSent(false);
+    clientSession.gate().open("ChangeSector(0xD753)");
+    if (EXTRA_SWITCH_FRAMES) {
+      this.sendIdentityFrameAt(
+          clientSession, this.charOf(clientSession), spawn[0], spawn[1], spawn[2]);
+    }
+
+    clientSession.scenePosition(new float[] {spawn[0], spawn[1], spawn[2]});
+    clientSession.sceneDirection(new float[] {spawn[3], 0.0F, spawn[4]});
+    this.sendSetEquipment(clientSession, this.charOf(clientSession), "sector equipment");
+    StageBusinessFrames stageBusinessFrames = new StageBusinessFrames(this.ctx);
+    this.ctx.sendPacket(
+        clientSession, stageBusinessFrames.changeSector(clientSession, destination));
+    this.ctx.sendPacket(clientSession, stageBusinessFrames.clock());
+    clientSession.pendingSectorName(destination.sectorId());
+    clientSession.pendingSectorTail(transferPlan.pendingTail(wasCleared));
+    clientSession.pendingLoadEndBody(
+        CombatHandler.buildChangeSectorLoadEnd(
+            clientSession.playerSerial(), spawn[0], spawn[1], spawn[2], spawn[3], 0.0F, spawn[4]));
+    logTransfer(currentStage, combatSector, gateName, destination, wasCleared);
+  }
+
+  private static void logTransfer(
+      String currentStage,
+      String combatSector,
+      String gateName,
+      StageInfoDao.Destination destination,
+      boolean wasCleared) {
+    log.info(
+        "[Game] business portal {}/{}/{} -> {}/{} cleared={}",
+        new Object[] {
+          currentStage, combatSector, gateName, currentStage, destination.sectorId(), wasCleared
+        });
+  }
+
+  private void sendStageFrames(Session clientSession, String segmentKind) {
+    if ("data".equals(segmentKind)) {
+      this.sendStageData(clientSession, null);
     } else {
-      StageInfoDao.Segment var3 = this.ctx.stageInfos().frameSegment(var1.currentStage(), var2);
-      if (var3 != null) {
-        this.sendConfiguredFrames(var1, var3);
+      StageInfoDao.Segment segment =
+          this.ctx.stageInfos().frameSegment(clientSession.currentStage(), segmentKind);
+      if (segment != null) {
+        this.sendConfiguredFrames(clientSession, segment);
       }
     }
   }
 
-  private void sendStageData(Session var1, StartStagePacket.Result var2) {
-    StageBusinessFrames var3 = new StageBusinessFrames(this.ctx);
-    var tower=var1.stageRoom().combat().tower();
-    if(tower!=null){
-      var ch=this.charOf(var1);var1.stageRoom().combat().bindCombat(this.ctx.database(),java.nio.file.Path.of(this.ctx.config().effectiveResourceRoot()),
-          var1,tower.level(),ch.level(),this.ctx.stageLicenses().difficulty(var1.dungeonDifficulty()));
-      this.ctx.sendPacket(var1,tower.start(var1,var2));this.ctx.sendPacket(var1,tower.geometry(var1));this.ctx.sendPacket(var1,var3.miscs(var1));this.ctx.sendPacket(var1,var3.clock());return;
+  private void sendStageData(Session clientSession, StartStagePacket.Result inputResult) {
+    StageBusinessFrames stageBusinessFrames = new StageBusinessFrames(this.ctx);
+    var tower = clientSession.stageRoom().combat().tower();
+    if (tower != null) {
+      var ch = this.charOf(clientSession);
+      clientSession
+          .stageRoom()
+          .combat()
+          .bindCombat(
+              this.ctx.database(),
+              java.nio.file.Path.of(this.ctx.config().effectiveResourceRoot()),
+              clientSession,
+              tower.level(),
+              ch.level(),
+              this.ctx.stageLicenses().difficulty(clientSession.dungeonDifficulty()));
+      this.ctx.sendPacket(clientSession, tower.start(clientSession, inputResult));
+      this.ctx.sendPacket(clientSession, tower.geometry(clientSession));
+      this.ctx.sendPacket(clientSession, stageBusinessFrames.miscs(clientSession));
+      this.ctx.sendPacket(clientSession, stageBusinessFrames.clock());
+      return;
     }
-    StageInfoDao.Segment var4 = this.ctx.stageInfos().frameSegment(var1.currentStage(), "data");
-    if (var4 != null) {
-      for (int var8 = var4.lo(); var8 <= var4.hi(); var8++) {
-        int var9 = ServerFrameCatalog.opcodeAt(var8);
-        if (var9 == 36249) {
-          this.ctx.sendPacket(var1, var2 == null ? var3.start(var1) : var3.start(var1, var2));
-        } else if (var9 == 7263) {
-          this.ctx.sendPacket(var1, var3.miscs(var1));
-        } else if (var9 == 60229) {
-          this.ctx.sendPacket(var1, var3.clock());
-        } else if (var9 != 38903 && var9 != 56143 && var9 != 5389) {
-          this.sendBusinessReference(var1, var8);
+    StageInfoDao.Segment segment =
+        this.ctx.stageInfos().frameSegment(clientSession.currentStage(), "data");
+    if (segment != null) {
+      for (int index = segment.lo(); index <= segment.hi(); index++) {
+        int opcodeAt = ServerFrameCatalog.opcodeAt(index);
+        if (opcodeAt == 36249) {
+          this.ctx.sendPacket(
+              clientSession,
+              inputResult == null
+                  ? stageBusinessFrames.start(clientSession)
+                  : stageBusinessFrames.start(clientSession, inputResult));
+        } else if (opcodeAt == 7263) {
+          this.ctx.sendPacket(clientSession, stageBusinessFrames.miscs(clientSession));
+        } else if (opcodeAt == 60229) {
+          this.ctx.sendPacket(clientSession, stageBusinessFrames.clock());
+        } else if (opcodeAt != 38903 && opcodeAt != 56143 && opcodeAt != 5389) {
+          this.sendBusinessReference(clientSession, index);
         }
       }
     } else {
-      for (Packet var7 : var2 == null ? var3.entryData(var1) : var3.entryData(var1, var2)) {
-        this.ctx.sendPacket(var1, var7);
+      for (Packet packet :
+          inputResult == null
+              ? stageBusinessFrames.entryData(clientSession)
+              : stageBusinessFrames.entryData(clientSession, inputResult)) {
+        this.ctx.sendPacket(clientSession, packet);
       }
     }
   }
 
-  private void sendSectorFrames(Session var1, String var2) {
-    if ("clock".equals(var2)) {
-      this.ctx.sendPacket(var1, new StageBusinessFrames(this.ctx).clock());
+  private void sendSectorFrames(Session clientSession, String segmentKind) {
+    if ("clock".equals(segmentKind)) {
+      this.ctx.sendPacket(clientSession, new StageBusinessFrames(this.ctx).clock());
     } else {
-      StageInfoDao.Segment var3 = this.ctx.stageInfos().sectorSegment(var1.currentStage(), var1.combatSector(), var2);
-      if (var3 != null) {
-        this.sendConfiguredFrames(var1, var3);
+      StageInfoDao.Segment segment =
+          this.ctx
+              .stageInfos()
+              .sectorSegment(
+                  clientSession.currentStage(), clientSession.combatSector(), segmentKind);
+      if (segment != null) {
+        this.sendConfiguredFrames(clientSession, segment);
       }
     }
   }
 
-  private void sendConfiguredFrames(Session var1, StageInfoDao.Segment var2) {
-    for (int var3 = var2.lo(); var3 <= var2.hi(); var3++) {
-      this.sendBusinessReference(var1, var3);
+  private void sendConfiguredFrames(Session clientSession, StageInfoDao.Segment segment) {
+    for (int index = segment.lo(); index <= segment.hi(); index++) {
+      this.sendBusinessReference(clientSession, index);
     }
   }
 
-  private void sendBusinessReference(Session var1, int var2) {
-    GameBatch.Frame var3 = new ServerFrameCatalog(this.ctx).frame(var1, var2);
-    if (var3 != null) {
-      this.sendCapturedPacket(var1, new Packet(var3.opcode(), var3.body()));
+  private void sendBusinessReference(Session clientSession, int sendBusinessReferenceIndex) {
+    GameBatch.Frame currentFrame =
+        new ServerFrameCatalog(this.ctx).frame(clientSession, sendBusinessReferenceIndex);
+    if (currentFrame != null) {
+      this.sendCapturedPacket(
+          clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
     }
   }
 
-  private void sendActualOtherPlayers(Session var1) {
-    RoleBusinessFrames var2 = new RoleBusinessFrames(this.ctx);
-    ArrayList var3 = new ArrayList();
+  private void sendActualOtherPlayers(Session clientSession) {
+    RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(this.ctx);
+    ArrayList entries = new ArrayList();
 
-    for (Session var5 : aoi==null ? this.ctx.sessions().byStage(Stage.GAME)
-        : aoi.candidates(var1,this.ctx.sessions())) {
-      if (var5 != var1
-        && var5.channel().isActive()
-        && var5.identityFrameSent()
-        && var5.characterId() > 0
-        && (var5.stageRoom()==var1.stageRoom() || var5.villageEntry() && var1.villageEntry())
-        && Objects.equals(var5.currentStage(), var1.currentStage())
-        && Objects.equals(var5.combatSector(), var1.combatSector())) {
-        RoleBusinessFrames.Scene var6 = var5.sceneIdentity();
-        float[] var7 = var5.scenePosition();
-        float[] var8 = var5.sceneDirection();
-        if (var6 != null && var7 != null && var8 != null && var6.actorSerial() == var5.playerSerial()) {
-          CharacterDao.Character var9 = this.ctx.characters().findById((long)var5.characterId());
-          if (var9 != null) {
-            RoleBusinessFrames.Scene var10 = new RoleBusinessFrames.Scene(
-              var6.actorSerial(),
-              var6.objectType(),
-              var6.collisionGroup(),
-              var6.team(),
-              var7[0],
-              var7[1],
-              var7[2],
-              var8[0],
-              var8[1],
-              var8[2],
-              var6.sx(),
-              var6.sy(),
-              var6.sz(),
-              var6.randomSeed(),
-              var6.stageMaster(),
-              var6.village()
-            );
-            this.ctx.sendPacket(var1, var2.otherPlayer(var2.snapshot(var5.account(), var9, var5.villageEntry()), var10));
-            var3.add(
-              Map.of(
-                "Value",
+    for (Session currentClientSession :
+        aoi == null
+            ? this.ctx.sessions().byStage(Stage.GAME)
+            : aoi.candidates(clientSession, this.ctx.sessions())) {
+      if (currentClientSession != clientSession
+          && currentClientSession.channel().isActive()
+          && currentClientSession.identityFrameSent()
+          && currentClientSession.characterId() > 0
+          && (currentClientSession.stageRoom() == clientSession.stageRoom()
+              || currentClientSession.villageEntry() && clientSession.villageEntry())
+          && Objects.equals(currentClientSession.currentStage(), clientSession.currentStage())
+          && Objects.equals(currentClientSession.combatSector(), clientSession.combatSector())) {
+        RoleBusinessFrames.Scene scene = currentClientSession.sceneIdentity();
+        float[] floatArray = currentClientSession.scenePosition();
+        float[] currentFloatArray = currentClientSession.sceneDirection();
+        if (scene != null
+            && floatArray != null
+            && currentFloatArray != null
+            && scene.actorSerial() == currentClientSession.playerSerial()) {
+          CharacterDao.Character currentCharacter =
+              this.ctx.characters().findById((long) currentClientSession.characterId());
+          if (currentCharacter != null) {
+            RoleBusinessFrames.Scene currentScene = sceneAt(scene, floatArray, currentFloatArray);
+            this.ctx.sendPacket(
+                clientSession,
+                roleBusinessFrames.otherPlayer(
+                    roleBusinessFrames.snapshot(
+                        currentClientSession.account(),
+                        currentCharacter,
+                        currentClientSession.villageEntry()),
+                    currentScene));
+            entries.add(
                 Map.of(
-                  "Serial",
-                  Integer.toUnsignedLong(var5.playerSerial()),
-                  "Direction",
-                  Map.<String, Float>of("X", var8[0], "Z", var8[2]),
-                  "Position",
-                  Map.<String, Float>of("X", var7[0], "Y", var7[1], "Z", var7[2])
-                )
-              )
-            );
+                    "Value",
+                    Map.of(
+                        "Serial",
+                        Integer.toUnsignedLong(currentClientSession.playerSerial()),
+                        "Direction",
+                        Map.<String, Float>of("X", currentFloatArray[0], "Z", currentFloatArray[2]),
+                        "Position",
+                        Map.<String, Float>of(
+                            "X", floatArray[0], "Y", floatArray[1], "Z", floatArray[2]))));
           }
         }
       }
     }
 
-    if (!var3.isEmpty()) {
-      this.ctx.sendPacket(var1, new Packet(3872, StageLifecycleNativeCodec.encode(3872, Map.of("Positions", var3))));
+    if (!entries.isEmpty()) {
+      this.ctx.sendPacket(
+          clientSession,
+          new Packet(3872, StageLifecycleNativeCodec.encode(3872, Map.of("Positions", entries))));
     }
   }
 
-  private void sendConfiguredStageAuxiliary(Session var1, String var2) {
-    StageInfoDao.Segment var3 = this.ctx.stageInfos().frameSegment(var1.currentStage(), var2);
-    if (var3 != null) {
-      for (int var4 = var3.lo(); var4 <= var3.hi(); var4++) {
-        int var5 = ServerFrameCatalog.opcodeAt(var4);
-        if (!Set.of(36249, 60229, 7263, 38903, 56143, 5389, 19427, 63236, 27988, 40805).contains(var5)) {
-          this.sendBusinessReference(var1, var4);
+  private static RoleBusinessFrames.Scene sceneAt(
+      RoleBusinessFrames.Scene scene, float[] position, float[] direction) {
+    return new RoleBusinessFrames.Scene(
+        scene.actorSerial(),
+        scene.objectType(),
+        scene.collisionGroup(),
+        scene.team(),
+        position[0],
+        position[1],
+        position[2],
+        direction[0],
+        direction[1],
+        direction[2],
+        scene.sx(),
+        scene.sy(),
+        scene.sz(),
+        scene.randomSeed(),
+        scene.stageMaster(),
+        scene.village());
+  }
+
+  private void sendConfiguredStageAuxiliary(Session clientSession, String text) {
+    StageInfoDao.Segment segment =
+        this.ctx.stageInfos().frameSegment(clientSession.currentStage(), text);
+    if (segment != null) {
+      for (int index = segment.lo(); index <= segment.hi(); index++) {
+        int opcodeAt = ServerFrameCatalog.opcodeAt(index);
+        if (!Set.of(36249, 60229, 7263, 38903, 56143, 5389, 19427, 63236, 27988, 40805)
+            .contains(opcodeAt)) {
+          this.sendBusinessReference(clientSession, index);
         }
       }
     }
   }
 
-  private void onDestroyActors(Session var1, Packet var2) {
-    int[] var3 = var1.stageRoom().combat().isBossSector(var1) && var1.stageRoom().combat().settlementDone() ? var1.stageRoom().combat().aliveSerials() : new int[0];
-    byte[] var4 = CombatHandler.buildDestroyActorsReply(var2.body(), var3);
-    if (var3.length > 0) {
-      var1.stageRoom().combat().markDestroyed(var3);
-      log.info(
-        "[Game]   \u2605\u9886\u4e3b\u533a\u5269\u4f59\u5c0f\u602a {} \u53ea\u5df2\u5e76\u5165 BOSS \u9500\u6bc1\u5e94\u7b54\uff1a{}",
-        var3.length,
-        Arrays.toString(var3)
-      );
+  private void onDestroyActors(Session clientSession, Packet packet) {
+    int[] numbers =
+        clientSession.stageRoom().combat().isBossSector(clientSession)
+                && clientSession.stageRoom().combat().settlementDone()
+            ? clientSession.stageRoom().combat().aliveSerials()
+            : new int[0];
+    byte[] destroyActorsReply = CombatHandler.buildDestroyActorsReply(packet.body(), numbers);
+    if (numbers.length > 0) {
+      clientSession.stageRoom().combat().markDestroyed(numbers);
+      log.info("[Game]   ★领主区剩余小怪 {} 只已并入 BOSS 销毁应答：{}", numbers.length, Arrays.toString(numbers));
     }
 
     if (OFFICIAL_ONLY) {
-      if (var4 != null) {
-        log.info("[combat] \uff08Phase 1\uff1a\u8df3\u8fc7\u81ea\u52a0\u5e27 0xF7C0 DestroyActors \u5e94\u7b54 {}B\uff09", var4.length);
+      if (destroyActorsReply != null) {
+        log.info("[combat] （Phase 1：跳过自加帧 0xF7C0 DestroyActors 应答 {}B）", destroyActorsReply.length);
       }
-    } else if (var4 != null) {
-      this.ctx.sendPacket(var1, new Packet(63424, var4));
+    } else if (destroyActorsReply != null) {
+      this.ctx.sendPacket(clientSession, new Packet(63424, destroyActorsReply));
     }
 
-    boolean var5 = false;
-    byte[] var6 = var2.body();
-    int var7 = var6 != null && var6.length >= 12 ? CombatHandler.readU32Static(var6, 4) : 0;
-    int var8 = var6 != null ? Math.max(0, (var6.length - 8 - 8 - 3) / 4) : 0;
+    boolean enabled = false;
+    byte[] currentBody = packet.body();
+    int index =
+        currentBody != null && currentBody.length >= 12
+            ? CombatHandler.readU32Static(currentBody, 4)
+            : 0;
+    int currentIndex = currentBody != null ? Math.max(0, (currentBody.length - 8 - 8 - 3) / 4) : 0;
 
-    for (int var9 = 0; var9 < Math.min(var7, var8); var9++) {
-      if (var1.stageRoom().combat().onActorDestroyed(var1, CombatHandler.readU32Static(var6, 8 + var9 * 4))) {
-        var5 = true;
+    for (int localIndex = 0; localIndex < Math.min(index, currentIndex); localIndex++) {
+      if (clientSession
+          .stageRoom()
+          .combat()
+          .onActorDestroyed(
+              clientSession, CombatHandler.readU32Static(currentBody, 8 + localIndex * 4))) {
+        enabled = true;
       }
     }
 
-    this.questSync.drainDeaths(var1);
-    MonsterLootSync.drain(this.ctx, var1);
-    MonsterExperienceSync.drain(this.ctx, var1);
-    if (var1.monsterDeathOpenedDoor()) {
-      var1.monsterDeathOpenedDoor(false);
-      var5 = true;
+    this.questSync.drainDeaths(clientSession);
+    MonsterLootSync.drain(this.ctx, clientSession);
+    MonsterExperienceSync.drain(this.ctx, clientSession);
+    if (clientSession.monsterDeathOpenedDoor()) {
+      clientSession.monsterDeathOpenedDoor(false);
+      enabled = true;
     }
 
-    if (var5) {
-      if (var1.stageRoom().combat().isBossSector(var1)) {
-        log.info("[combat] \u2605\u9886\u4e3b\u533a\u6e05\u573a \u21d2 \u4e0d\u53d1\u9001\u56de\u9000\u95e8\uff1b\u4e0b\u53d1\u7ed3\u7b97\uff080xBA2A\uff09");
+    if (enabled) {
+      if (clientSession.stageRoom().combat().isBossSector(clientSession)) {
+        log.info("[combat] ★领主区清场 ⇒ 不发送回退门；下发结算（0xBA2A）");
       } else if (OFFICIAL_ONLY) {
-        log.info("[combat] \uff08Phase 1\uff1a\u8df3\u8fc7\u81ea\u52a0\u5e27 0x3D5E SectorClear + 0x43D1 EnableWarpGate\uff09");
+        log.info("[combat] （Phase 1：跳过自加帧 0x3D5E SectorClear + 0x43D1 EnableWarpGate）");
       } else {
-        this.sendWarpGateOpen(var1, "0x8C56");
+        this.sendWarpGateOpen(clientSession, "0x8C56");
       }
     }
 
-    this.sendStageClearSettlement(var1);
+    this.sendStageClearSettlement(clientSession);
   }
 
-  private void onProjectileHit(Session var1, Packet var2) {
-    org.jfzr.combat.CombatFeedbackSync.start(this.ctx,var1);
-    int var3 = var1.stageRoom().combat().onHitReport(var1, var2.body(), (var2x, var3x) -> this.ctx.sendPacket(var1, new Packet(var2x, var3x)));
-    org.jfzr.combat.CombatFeedbackSync.flush(this.ctx,var1);
-    this.questSync.drainDeaths(var1);
-    MonsterLootSync.drain(this.ctx, var1);
-    MonsterExperienceSync.drain(this.ctx, var1);
-    var1.combatHits(var1.combatHits() + var3);
+  private void onProjectileHit(Session clientSession, Packet packet) {
+    org.jfzr.combat.CombatFeedbackSync.start(this.ctx, clientSession);
+    int onHitReport =
+        clientSession
+            .stageRoom()
+            .combat()
+            .onHitReport(
+                clientSession,
+                packet.body(),
+                (number, payload) ->
+                    this.ctx.sendPacket(clientSession, new Packet(number, payload)));
+    org.jfzr.combat.CombatFeedbackSync.flush(this.ctx, clientSession);
+    this.questSync.drainDeaths(clientSession);
+    MonsterLootSync.drain(this.ctx, clientSession);
+    MonsterExperienceSync.drain(this.ctx, clientSession);
+    clientSession.combatHits(clientSession.combatHits() + onHitReport);
     log.info(
-      "[combat] 0xA6B8 \u547d\u4e2d\u4e0a\u62a5 len={} \u2192 \u4e0b\u53d1 0xE776 {} \u6b21\uff08\u7d2f\u8ba1 {}\uff09",
-      new Object[]{var2.bodyLength(), var3, var1.combatHits()}
-    );
-    if (var1.monsterDeathOpenedDoor()) {
-      var1.monsterDeathOpenedDoor(false);
-      this.sendWarpGateOpen(var1, "0xE776 HP\u5f52\u96f6");
+        "[combat] 0xA6B8 命中上报 len={} → 下发 0xE776 {} 次（累计 {}）",
+        new Object[] {packet.bodyLength(), onHitReport, clientSession.combatHits()});
+    if (clientSession.monsterDeathOpenedDoor()) {
+      clientSession.monsterDeathOpenedDoor(false);
+      this.sendWarpGateOpen(clientSession, "0xE776 HP\u5f52\u96f6");
     }
 
-    if(var1.stageRoom().combat().towerWaveDue()){
-      for(Packet mob:var1.stageRoom().combat().tower().spawn(var1,true))this.ctx.sendPacket(var1,mob);
+    if (clientSession.stageRoom().combat().towerWaveDue()) {
+      for (Packet mob : clientSession.stageRoom().combat().tower().spawn(clientSession, true)) {
+        this.ctx.sendPacket(clientSession, mob);
+      }
     }
-    this.sendStageClearSettlement(var1);
+    this.sendStageClearSettlement(clientSession);
   }
 
-  private void sendStageClearSettlement(Session var1) {
-    var state = var1.stageRoom().combat();
+  private void sendStageClearSettlement(Session clientSession) {
+    var state = clientSession.stageRoom().combat();
     long claim = state.reserveSettlement();
-    if (claim < 0) return;
+    if (claim < 0) {
+      return;
+    }
+
     var tower = state.tower();
     if (tower != null) {
-      try { tower.prepareSettlement(this.ctx, var1); }
-      catch (RuntimeException ex) {
+      try {
+        tower.prepareSettlement(this.ctx, clientSession);
+      } catch (RuntimeException ex) {
         state.retrySettlement(claim);
         log.warn("[tower] reward preparation deferred; current settlement remains pending", ex);
         return;
       }
     }
-    this.questSync.stageEvent(var1, true);
-    this.stageSettlement.open(var1);
+    this.questSync.stageEvent(clientSession, true);
+    this.stageSettlement.open(clientSession);
   }
 
-  private void sendWarpGateOpen(Session var1, String var2) {
+  private void sendWarpGateOpen(Session clientSession, String trigger) {
     if (OFFICIAL_ONLY) {
-      log.info("[Game] \uff08Phase 1\uff1a\u8df3\u8fc7\u81ea\u52a0\u5e27 0x3D5E/0x43D1\uff0c\u89e6\u53d1={}\uff09", var2);
+      log.info(
+          "[Game] \uff08Phase 1\uff1a\u8df3\u8fc7\u81ea\u52a0\u5e27"
+              + " 0x3D5E/0x43D1\uff0c\u89e6\u53d1={}\uff09",
+          trigger);
     } else {
-      this.ctx.sendPacket(var1, new Packet(15710, CombatHandler.buildSectorClear(0, "", false)));
-      this.ctx.sendPacket(var1, new Packet(17361, CombatHandler.buildEnableWarpGate(CombatHandler.WARP_GATE_RESULT)));
-      String var3 = var1.currentStage();
-      if (var3 != null
-        && !this.ctx.stageInfos().sectors(var3).isEmpty()
-        && this.ctx.stageInfos().sectors(var3).stream().allMatch(var2x -> var1.clearedSectors().contains(var3 + "/" + var2x))) {
-        this.questSync.stageEvent(var1, true);
+      this.ctx.sendPacket(
+          clientSession, new Packet(15710, CombatHandler.buildSectorClear(0, "", false)));
+      this.ctx.sendPacket(
+          clientSession,
+          new Packet(17361, CombatHandler.buildEnableWarpGate(CombatHandler.WARP_GATE_RESULT)));
+      String currentStage = clientSession.currentStage();
+      if (currentStage != null
+          && !this.ctx.stageInfos().sectors(currentStage).isEmpty()
+          && this.ctx.stageInfos().sectors(currentStage).stream()
+              .allMatch(
+                  sectorId ->
+                      clientSession
+                          .clearedSectors()
+                          .contains(currentStage + "/" + sectorId))) {
+        this.questSync.stageEvent(clientSession, true);
       }
 
-      log.info("[Game] \u2605\u2605\u2605\u5df2\u4e0b\u53d1 0x3D5E SectorClear + 0x43D1 EnableWarpGate\uff08\u5f00\u95e8\uff0c\u89e6\u53d1={}\uff09", var2);
+      log.info(
+          "[Game] ★★★已下发 0x3D5E SectorClear + 0x43D1 EnableWarpGate（开门，触发={}）",
+          trigger);
     }
   }
 
-  private void onCombatRecordOnly(Session var1, Packet var2) {
-    log.info("[combat] 0x{} \u4e0a\u62a5 len={}\uff08\u4ec5\u8bb0\u5f55\uff09", Integer.toHexString(var2.opcode()).toUpperCase(), var2.bodyLength());
+  private void onCombatRecordOnly(Session clientSession, Packet packet) {
+    log.info(
+        "[combat] 0x{} \u4e0a\u62a5 len={}\uff08\u4ec5\u8bb0\u5f55\uff09",
+        Integer.toHexString(packet.opcode()).toUpperCase(),
+        packet.bodyLength());
   }
 
-  private void onPlayerStatusDelta(Session var1, Packet var2) {
-    var1.stageRoom().combat().onPlayerStatusDelta(
-      var1, "0x" + Integer.toHexString(var2.opcode()).toUpperCase(), (var2x, var3) -> this.ctx.sendPacket(var1, new Packet(var2x, var3))
-    );
+  private void onPlayerStatusDelta(Session clientSession, Packet packet) {
+    clientSession
+        .stageRoom()
+        .combat()
+        .onPlayerStatusDelta(
+            clientSession,
+            "0x" + Integer.toHexString(packet.opcode()).toUpperCase(),
+            (number, payload) -> this.ctx.sendPacket(clientSession, new Packet(number, payload)));
   }
 
-  private void onSyncProgress(Session var1, Packet var2) {
-    byte[] var3 = var2.body();
-    int var4 = var3 != null && var3.length >= 4 ? readU32(var3, 0) : 0;
-    int var5 = var4 >= 92 ? 100 : var4;
-    String var6 = this.currentName(var1);
-    if (var6 == null || var6.isEmpty()) {
-      var6 = var1.account();
+  private void onSyncProgress(Session clientSession, Packet packet) {
+    byte[] currentBody = packet.body();
+    int number = currentBody != null && currentBody.length >= 4 ? readU32(currentBody, 0) : 0;
+    int currentNumber = number >= 92 ? 100 : number;
+    String currentCurrentName = this.currentName(clientSession);
+    if (currentCurrentName == null || currentCurrentName.isEmpty()) {
+      currentCurrentName = clientSession.account();
     }
 
-    byte[] var7 = RoleListBuilder.buildSyncProgress(var6, var5);
-    this.ctx.sendPacket(var1, new Packet(4456, var7));
-    log.info("[Game] \u2605SyncProgress(0x0B0C) \u4e0a\u62a5={} \u2192 \u56de 0x1168 value={} PlayerId='{}'", new Object[]{var4, var5, var6});
+    byte[] syncProgress = RoleListBuilder.buildSyncProgress(currentCurrentName, currentNumber);
+    this.ctx.sendPacket(clientSession, new Packet(4456, syncProgress));
+    log.info(
+        "[Game] \u2605SyncProgress(0x0B0C) \u4e0a\u62a5={} \u2192 \u56de 0x1168 value={}"
+            + " PlayerId='{}'",
+        new Object[] {number, currentNumber, currentCurrentName});
   }
 
-  private float[] stageStartPosition(CharacterDao.Character var1, Session var2) {
-    if(var2!=null&&!var2.villageEntry()&&var2.stageRoom().combat().tower()!=null)return var2.stageRoom().combat().tower().center();
+  private float[] stageStartPosition(CharacterDao.Character inputCharacter, Session clientSession) {
+    if (clientSession != null
+        && !clientSession.villageEntry()
+        && clientSession.stageRoom().combat().tower() != null) {
+      return clientSession.stageRoom().combat().tower().center();
+    }
+
     try {
-      if (var1 != null && var2 != null) {
-        float[] var3 = VillageReturnSync.destination(var2, var1.id());
-        if (var3 != null) {
-          return var3;
+      if (inputCharacter != null && clientSession != null) {
+        float[] floatArray = VillageReturnSync.destination(clientSession, inputCharacter.id());
+        if (floatArray != null) {
+          return floatArray;
         }
       }
 
-      String var5 = var2 != null && var2.currentStage() != null && !var2.currentStage().isBlank() ? var2.currentStage() : this.resolveEntryRoute(var1).stage();
-      return var5 != null && !var5.isEmpty() ? this.ctx.stageInfos().startingPosition(var5) : null;
-    } catch (Exception var4) {
-      log.warn("[Game]   \u8bfb\u53d6\u9636\u6bb5\u8d77\u59cb\u5750\u6807\u5931\u8d25: {}", var4.getMessage());
+      String text =
+          clientSession != null
+                  && clientSession.currentStage() != null
+                  && !clientSession.currentStage().isBlank()
+              ? clientSession.currentStage()
+              : this.resolveEntryRoute(inputCharacter).stage();
+      return text != null && !text.isEmpty() ? this.ctx.stageInfos().startingPosition(text) : null;
+    } catch (Exception failure) {
+      log.warn(
+          "[Game]   \u8bfb\u53d6\u9636\u6bb5\u8d77\u59cb\u5750\u6807\u5931\u8d25: {}",
+          failure.getMessage());
       return null;
     }
   }
 
-  private byte[] buildIdentityBody(Session var1, CharacterDao.Character var2, float[] var3) {
-    if (var2 == null) {
+  private byte[] buildIdentityBody(
+      Session clientSession, CharacterDao.Character inputCharacter, float[] floatArray) {
+    if (inputCharacter == null) {
       return null;
     } else {
-      RoleBusinessFrames var4 = new RoleBusinessFrames(this.ctx);
-      RoleBusinessFrames.Scene var5 = var4.scene(var1, var3);
-      var1.sceneIdentity(var5);
-      var1.scenePosition(new float[]{var5.x(), var5.y(), var5.z()});
-      var1.sceneDirection(new float[]{var5.dx(), var5.dy(), var5.dz()});
-      return var4.scenePlayer(var4.snapshot(var1.account(), var2, var1.villageEntry()), var5).body();
+      RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(this.ctx);
+      RoleBusinessFrames.Scene scene = roleBusinessFrames.scene(clientSession, floatArray);
+      clientSession.sceneIdentity(scene);
+      clientSession.scenePosition(new float[] {scene.x(), scene.y(), scene.z()});
+      clientSession.sceneDirection(new float[] {scene.dx(), scene.dy(), scene.dz()});
+      return roleBusinessFrames
+          .scenePlayer(
+              roleBusinessFrames.snapshot(
+                  clientSession.account(), inputCharacter, clientSession.villageEntry()),
+              scene)
+          .body();
     }
   }
 
-  private void sendIdentityFrameAt(Session var1, CharacterDao.Character var2, float var3, float var4, float var5) {
-    byte[] var6 = this.buildIdentityBody(var1, var2, new float[]{var3, var4, var5});
-    if (var6 != null) {
-      int var7 = var6.length >= 8 ? readU32(var6, 4) : 494673;
-      var1.playerSerial(var7);
-      this.ctx.sendPacket(var1, new Packet(7641, var6));
+  private void sendIdentityFrameAt(
+      Session clientSession,
+      CharacterDao.Character inputCharacter,
+      float amount,
+      float inputAmount,
+      float localAmount) {
+    byte[] identityBody =
+        this.buildIdentityBody(
+            clientSession, inputCharacter, new float[] {amount, inputAmount, localAmount});
+    if (identityBody != null) {
+      int number = identityBody.length >= 8 ? readU32(identityBody, 4) : 494673;
+      clientSession.playerSerial(number);
+      this.ctx.sendPacket(clientSession, new Packet(7641, identityBody));
       log.info(
-        "[Game]   \u2605\u5207\u56fe\u91cd\u5efa\u8eab\u4efd\u5e27 0x1DD9 ({}B) PlayerSerial={} pos=({},{},{})",
-        new Object[]{var6.length, var7, var3, var4, var5}
-      );
+          "[Game]   \u2605\u5207\u56fe\u91cd\u5efa\u8eab\u4efd\u5e27 0x1DD9 ({}B) PlayerSerial={}"
+              + " pos=({},{},{})",
+          new Object[] {identityBody.length, number, amount, inputAmount, localAmount});
     }
   }
 
-  private void sendIdentityFrame(Session var1, CharacterDao.Character var2) {
-    if (var1.identityFrameSent()) {
+  private boolean publishFirstIdentity(
+      Session clientSession, CharacterDao.Character inputCharacter) {
+    if (clientSession.identityFrameSent()) {
       log.info("[Game]   \u8eab\u4efd\u5e27(0x1DD9)\u5df2\u53d1\u8fc7\uff0c\u8df3\u8fc7");
-    } else {
-      var1.identityFrameSent(true);
-      float[] var3 = this.stageStartPosition(var2, var1);
-      byte[] var4 = this.buildIdentityBody(var1, var2, var3);
-      if (var4 != null) {
-        int var5 = var4.length >= 8 ? readU32(var4, 4) : 494673;
-        var1.playerSerial(var5);
-        if (FeatureConfig.GOLD_EARLY && var1.characterId() > 0) {
-          long var6 = this.features.db().gold((long)var1.characterId());
-          GoldSender.send(this.ctx, var1, var6);
-          log.info("[gold] \u2605\u63d0\u524d\u4e0b\u53d1\uff08\u8eab\u4efd\u5e27\u4e4b\u524d\uff09gold={}", var6);
+      return false;
+    }
+    clientSession.identityFrameSent(true);
+    float[] stagePosition = this.stageStartPosition(inputCharacter, clientSession);
+    byte[] identityBody = this.buildIdentityBody(clientSession, inputCharacter, stagePosition);
+    if (identityBody == null) {
+      return false;
+    }
+    publishIdentity(clientSession, identityBody, stagePosition);
+    return true;
+  }
+
+  private void sendIdentityFrame(Session clientSession, CharacterDao.Character inputCharacter) {
+    if (!publishFirstIdentity(clientSession, inputCharacter)) {
+      return;
+    }
+    if (FeatureConfig.PIC_SCAN) {
+      for (int index = 5; index <= 9; index++) {
+        try {
+          Thread.sleep(300L);
+        } catch (InterruptedException interruptedException) {
         }
 
-        this.ctx.sendPacket(var1, new Packet(7641, var4));
-        if (var1.villageEntry()) {
-          var1.pendingVillageReturn(null);
-        }
-
-        if (var3 != null) {
-          log.info("[Game]   \u8eab\u4efd\u5e27\u5750\u6807\u6539\u5199 \u2192 X={} Y={} Z={}", new Object[]{var3[0], var3[1], var3[2]});
-        }
-
-        log.info("[Game]   \u2605\u8eab\u4efd\u5e27 0x1DD9 CreatePlayer \u5df2\u524d\u7f6e\u4e0b\u53d1 ({}B) PlayerSerial={}", new Object[]{var4.length, var5});
-
-
-        if (FeatureConfig.PIC_SCAN) {
-          for (int var14 = 5; var14 <= 9; var14++) {
-            try {
-              Thread.sleep(300L);
-            } catch (InterruptedException var12) {
-            }
-
-            GoldSender.sendField(this.ctx, var1, var14, (long)var14 * 1000L + 5L);
-            log.info("[pic] \u2605\u626b\u63cf\u7c7b\u578b {}", var14);
-          }
-        }
-
-        if (FeatureConfig.PIC_TYPE >= 0) {
-          GoldSender.sendField(this.ctx, var1, FeatureConfig.PIC_TYPE, FeatureConfig.PIC_VALUE);
-        }
-
-        if (FeatureConfig.PIC_TRUNC > 0) {
-          CharacterDao.Character var15 = this.ctx.characters().findById((long)var1.characterId());
-          Packet var7 = var15 == null
-            ? null
-            : NativeScalarCodec.encode(
-              9317, Map.of("PlayerId", var15.name(), "Type", 3, "Value", Long.toString(var15.gold()), "OldValue", Long.toString(var15.gold()), "CauseEnum", 0)
-            );
-          if (var7 != null) {
-            byte[] var8 = Arrays.copyOf(var7.body(), Math.min(FeatureConfig.PIC_TRUNC, var7.body().length));
-            this.ctx.sendPacket(var1, new Packet(var7.opcode(), var8));
-            log.info("[pic] \u2605\u622a\u65ad\u63a2\u9488 0x2465 {}B", var8.length);
-          }
-        }
-
-        if (FeatureConfig.GOLD_PROBE >= 0) {
-          GoldSender.send(this.ctx, var1, (long)FeatureConfig.GOLD_PROBE);
-        } else if (FeatureConfig.GOLD_PROBE == -2) {
-          GoldSender.sendVerbatim(this.ctx, var1);
-        } else if (FeatureConfig.REVIVE_SCAN) {
-          for (int var16 = 0; var16 < 10; var16++) {
-            GoldSender.sendField(this.ctx, var1, var16, (long)(1000 + var16));
-          }
-        } else if (FeatureConfig.REVIVE_DB && var1.characterId() > 0) {
-          long var18 = DailyGrants.onLogin(this.ctx, var1, this.features.service(), this.features.db(), var1.accountId(), (long)var1.characterId());
-          long var19 = this.features.db().reviveStone((long)var1.characterId());
-          GoldSender.sendField(this.ctx, var1, 7, var19);
-          GoldSender.sendField(this.ctx, var1, 6, var18);
-          log.info("[revive] \u2605\u5df2\u4e0b\u53d1 \u666e\u901a={} \u6bcf\u65e5={}", var19, var18);
-          long var10 = this.features.db().gold((long)var1.characterId());
-          if (FeatureConfig.GOLD_SEND) {
-            GoldSender.send(this.ctx, var1, var10);
-          }
-        } else if (FeatureConfig.GOLD_DB && var1.characterId() > 0) {
-          long var17 = this.features.db().gold((long)var1.characterId());
-          if (FeatureConfig.GOLD_SEND) {
-            GoldSender.send(this.ctx, var1, var17);
-          }
-        }
-
-        if (FeatureConfig.INV_F5D7_INGAME) {
-          log.info("[inventory] Legacy captured reward probe disabled; settlement emits only committed run rewards");
-        }
+        GoldSender.sendField(this.ctx, clientSession, index, (long) index * 1000L + 5L);
+        log.info("[pic] \u2605\u626b\u63cf\u7c7b\u578b {}", index);
       }
+    }
+
+    if (FeatureConfig.PIC_TYPE >= 0) {
+      GoldSender.sendField(
+          this.ctx, clientSession, FeatureConfig.PIC_TYPE, FeatureConfig.PIC_VALUE);
+    }
+
+    if (FeatureConfig.PIC_TRUNC > 0) {
+      CharacterDao.Character currentCharacter =
+          this.ctx.characters().findById((long) clientSession.characterId());
+      Packet packet =
+          currentCharacter == null
+              ? null
+              : NativeScalarCodec.encode(
+                  9317,
+                  Map.of(
+                      "PlayerId",
+                      currentCharacter.name(),
+                      "Type",
+                      3,
+                      "Value",
+                      Long.toString(currentCharacter.gold()),
+                      "OldValue",
+                      Long.toString(currentCharacter.gold()),
+                      "CauseEnum",
+                      0));
+      if (packet != null) {
+        byte[] payload =
+            Arrays.copyOf(packet.body(), Math.min(FeatureConfig.PIC_TRUNC, packet.body().length));
+        this.ctx.sendPacket(clientSession, new Packet(packet.opcode(), payload));
+        log.info("[pic] \u2605\u622a\u65ad\u63a2\u9488 0x2465 {}B", payload.length);
+      }
+    }
+
+    if (FeatureConfig.GOLD_PROBE >= 0) {
+      GoldSender.send(this.ctx, clientSession, (long) FeatureConfig.GOLD_PROBE);
+    } else if (FeatureConfig.GOLD_PROBE == -2) {
+      GoldSender.sendVerbatim(this.ctx, clientSession);
+    } else if (FeatureConfig.REVIVE_SCAN) {
+      for (int currentIndex = 0; currentIndex < 10; currentIndex++) {
+        GoldSender.sendField(this.ctx, clientSession, currentIndex, (long) (1000 + currentIndex));
+      }
+    } else if (FeatureConfig.REVIVE_DB && clientSession.characterId() > 0) {
+      sendLoginBenefits(clientSession);
+    } else if (FeatureConfig.GOLD_DB && clientSession.characterId() > 0) {
+      long gold2 = this.features.db().gold((long) clientSession.characterId());
+      if (FeatureConfig.GOLD_SEND) {
+        GoldSender.send(this.ctx, clientSession, gold2);
+      }
+    }
+
+    if (FeatureConfig.INV_F5D7_INGAME) {
+      log.info(
+          "[inventory] Legacy captured reward probe disabled; settlement emits only committed"
+              + " run rewards");
     }
   }
 
-  private static int readU16(byte[] var0, int var1) {
-    return var0[var1] & 0xFF | (var0[var1 + 1] & 0xFF) << 8;
+  private void publishIdentity(Session clientSession, byte[] identityBody, float[] floatArray) {
+    int number = identityBody.length >= 8 ? readU32(identityBody, 4) : 494673;
+    clientSession.playerSerial(number);
+    if (FeatureConfig.GOLD_EARLY && clientSession.characterId() > 0) {
+      long currentGold = this.features.db().gold((long) clientSession.characterId());
+      GoldSender.send(this.ctx, clientSession, currentGold);
+      log.info(
+          "[gold]"
+              + " \u2605\u63d0\u524d\u4e0b\u53d1\uff08\u8eab\u4efd\u5e27\u4e4b\u524d\uff09gold={}",
+          currentGold);
+    }
+
+    this.ctx.sendPacket(clientSession, new Packet(7641, identityBody));
+    if (clientSession.villageEntry()) {
+      clientSession.pendingVillageReturn(null);
+    }
+
+    if (floatArray != null) {
+      log.info(
+          "[Game]   \u8eab\u4efd\u5e27\u5750\u6807\u6539\u5199 \u2192 X={} Y={} Z={}",
+          new Object[] {floatArray[0], floatArray[1], floatArray[2]});
+    }
+
+    log.info(
+        "[Game]   ★身份帧 0x1DD9 CreatePlayer 已前置下发 ({}B) PlayerSerial={}",
+        new Object[] {identityBody.length, number});
   }
 
-  private void markTutorialDone(Session var1) {
-    CharacterDao.Character var2 = this.charOf(var1);
-    if (var2 != null) {
+  private void sendLoginBenefits(Session clientSession) {
+    long onLogin =
+        DailyGrants.onLogin(
+            this.ctx,
+            clientSession,
+            this.features.service(),
+            this.features.db(),
+            clientSession.accountId(),
+            (long) clientSession.characterId());
+    long reviveStone = this.features.db().reviveStone((long) clientSession.characterId());
+    GoldSender.sendField(this.ctx, clientSession, 7, reviveStone);
+    GoldSender.sendField(this.ctx, clientSession, 6, onLogin);
+    log.info(
+        "[revive] \u2605\u5df2\u4e0b\u53d1 \u666e\u901a={} \u6bcf\u65e5={}", reviveStone, onLogin);
+    long localGold = this.features.db().gold((long) clientSession.characterId());
+    if (FeatureConfig.GOLD_SEND) {
+      GoldSender.send(this.ctx, clientSession, localGold);
+    }
+  }
+
+  private static int readU16(byte[] payload, int offset) {
+    return payload[offset] & 0xFF | (payload[offset + 1] & 0xFF) << 8;
+  }
+
+  private void markTutorialDone(Session clientSession) {
+    CharacterDao.Character currentCharacter = this.charOf(clientSession);
+    if (currentCharacter != null) {
       try {
-        CharacterProgressDao.Progress var3 = this.ctx.progress().find(var2.id());
-        log.info(
-          "[Game]   \u2605\u6559\u7a0b\u94fe\u7ed3\u675f\uff08\u89d2\u8272 {}\uff09\uff1a\u7ed3\u675f\u65f6\u673a\u5df2\u6539\u4e3a\u300c\u7b2c\u4e00\u6b21\u8fdb\u5165\u6751\u5e84\u300d\uff0c\u6b64\u5904\u4e0d\u518d\u6807\u8bb0",
-          var2.name()
-        );
-      } catch (RuntimeException var4) {
-        log.warn("[Game]   \u6559\u7a0b\u5b8c\u6210\u6807\u8bb0\u5931\u8d25: {}", var4.getMessage());
+        CharacterProgressDao.Progress progress = this.ctx.progress().find(currentCharacter.id());
+        log.info("[Game]   ★教程链结束（角色 {}）：结束时机已改为「第一次进入村庄」，此处不再标记", currentCharacter.name());
+      } catch (RuntimeException runtimeException) {
+        log.warn(
+            "[Game]   \u6559\u7a0b\u5b8c\u6210\u6807\u8bb0\u5931\u8d25: {}",
+            runtimeException.getMessage());
       }
     }
   }
 
-  private int sendSynthesizedSpawns(Session var1) {
-    int var2 = 0;
+  private int sendSynthesizedSpawns(Session clientSession) {
+    int number = 0;
 
-    var route=var1.stageRoom().combat().tower();
-    for (Packet var4 : route!=null?route.spawn(var1,false):new StageBusinessFrames(this.ctx).baseNpcs(var1)) {
-      this.ctx.sendPacket(var1, var4);
-      var2++;
+    var route = clientSession.stageRoom().combat().tower();
+    for (Packet packet :
+        route != null
+            ? route.spawn(clientSession, false)
+            : new StageBusinessFrames(this.ctx).baseNpcs(clientSession)) {
+      this.ctx.sendPacket(clientSession, packet);
+      number++;
     }
 
-    return var2;
+    return number;
   }
 
-  private int[] stageSegment(Session var1, String var2) {
-    String var3 = var1 != null && var1.currentStage() != null && !var1.currentStage().isBlank()
-      ? var1.currentStage()
-      : this.ctx.stageInfos().setting("capture_stage");
+  private int[] stageSegment(Session clientSession, String segmentKind) {
+    String stageId =
+        clientSession != null
+                && clientSession.currentStage() != null
+                && !clientSession.currentStage().isBlank()
+            ? clientSession.currentStage()
+            : this.ctx.stageInfos().setting("capture_stage");
 
     try {
-      StageInfoDao.Segment var4 = this.ctx.stageInfos().frameSegment(var3, var2);
-      if (var4 != null) {
-        log.info("[Game]   \u2605\u5e27\u6bb5\u53d6\u81ea\u5e93: {} / {} = #{}-#{}", new Object[]{var3, var2, var4.lo(), var4.hi()});
-        return seqRange(var4.lo(), var4.hi());
+      StageInfoDao.Segment segment = this.ctx.stageInfos().frameSegment(stageId, segmentKind);
+      if (segment != null) {
+        log.info(
+            "[Game]   \u2605\u5e27\u6bb5\u53d6\u81ea\u5e93: {} / {} = #{}-#{}",
+            new Object[] {stageId, segmentKind, segment.lo(), segment.hi()});
+        return seqRange(segment.lo(), segment.hi());
       }
-    } catch (RuntimeException var5) {
-      log.warn("[Game]   \u5e27\u6bb5\u5e93\u67e5\u8be2\u5931\u8d25: {}", var5.getMessage());
+    } catch (RuntimeException runtimeException) {
+      log.warn(
+          "[Game]   \u5e27\u6bb5\u5e93\u67e5\u8be2\u5931\u8d25: {}", runtimeException.getMessage());
     }
 
-    int[] var6 = this.synthesizedSegment(var1, var3, var2);
-    if (var6 != null) {
+    int[] synthesizedFrames = this.synthesizedSegment(clientSession, stageId, segmentKind);
+    if (synthesizedFrames != null) {
       log.info(
-        "[Game]   \u2605\u5e27\u6bb5\u5408\u6210: {} / {} = {} \u5e27\uff08\u516c\u5171\u5e27 + \u672c\u5173\u5361 PopInfo \u5185\u5bb9\uff09",
-        new Object[]{var3, var2, var6.length}
-      );
-      return var6;
+          "[Game]   ★帧段合成: {} / {} = {} 帧（公共帧 + 本关卡 PopInfo 内容）",
+          new Object[] {stageId, segmentKind, synthesizedFrames.length});
+      return synthesizedFrames;
     } else {
-      throw new IllegalStateException("No verified database frame binding: " + var3 + "/" + var2);
+      throw new IllegalStateException(
+          "No verified database frame binding: " + stageId + "/" + segmentKind);
     }
   }
 
-  private int[] synthesizedSegment(Session var1, String var2, String var3) {
-    if (var2 != null && !var2.isBlank()) {
-      if (!StageSegmentSynthesizer.requiresCapturedScene(var2)) {
-        if ("data".equals(var3)) {
+  private int[] synthesizedSegment(
+      Session clientSession, String stageId, String segmentKind) {
+    if (stageId != null && !stageId.isBlank()) {
+      if (!StageSegmentSynthesizer.requiresCapturedScene(stageId)) {
+        if ("data".equals(segmentKind)) {
           return StageSegmentSynthesizer.dataFrames();
         }
 
-        if ("actor".equals(var3)) {
+        if ("actor".equals(segmentKind)) {
           return StageSegmentSynthesizer.actorFrames();
         }
       }
@@ -2276,74 +2926,105 @@ public final class GameHandler implements StageHandler {
     }
   }
 
-  private StageInfoDao.Segment stageSeg(Session var1, String var2) {
-    String var3 = var1 != null && var1.currentStage() != null && !var1.currentStage().isBlank()
-      ? var1.currentStage()
-      : this.ctx.stageInfos().setting("capture_stage");
-    return this.ctx.stageInfos().frameSegment(var3, var2);
+  private StageInfoDao.Segment stageSeg(Session clientSession, String segmentKind) {
+    String stageId =
+        clientSession != null
+                && clientSession.currentStage() != null
+                && !clientSession.currentStage().isBlank()
+            ? clientSession.currentStage()
+            : this.ctx.stageInfos().setting("capture_stage");
+    return this.ctx.stageInfos().frameSegment(stageId, segmentKind);
   }
 
-  private int[] stageSegmentOrNull(Session var1, String var2) {
-    StageInfoDao.Segment var3 = this.stageSeg(var1, var2);
-    return var3 == null ? null : seqRange(var3.lo(), var3.hi());
+  private int[] stageSegmentOrNull(Session clientSession, String segmentKind) {
+    StageInfoDao.Segment segment = this.stageSeg(clientSession, segmentKind);
+    return segment == null ? null : seqRange(segment.lo(), segment.hi());
   }
 
-  private static int[] seqRange(int var0, int var1) {
-    int[] var2 = new int[Math.max(0, var1 - var0 + 1)];
+  private static int[] seqRange(int first, int last) {
+    int[] frameIndices = new int[Math.max(0, last - first + 1)];
 
-    for (int var3 = 0; var3 < var2.length; var3++) {
-      var2[var3] = var0 + var3;
+    for (int offset = 0; offset < frameIndices.length; offset++) {
+      frameIndices[offset] = first + offset;
     }
 
-    return var2;
+    return frameIndices;
   }
 
-  private static int readU32(byte[] var0, int var1) {
-    return var0[var1] & 0xFF | (var0[var1 + 1] & 0xFF) << 8 | (var0[var1 + 2] & 0xFF) << 16 | (var0[var1 + 3] & 0xFF) << 24;
+  private static int readU32(byte[] payload, int offset) {
+    return payload[offset] & 0xFF
+        | (payload[offset + 1] & 0xFF) << 8
+        | (payload[offset + 2] & 0xFF) << 16
+        | (payload[offset + 3] & 0xFF) << 24;
   }
 
-  private String currentName(Session var1) {
-    CharacterDao.Character var2 = var1.characterId() > 0 ? this.ctx.characters().findById((long)var1.characterId()) : null;
-    return var2 != null ? var2.name() : null;
+  private String currentName(Session clientSession) {
+    CharacterDao.Character currentCharacter =
+        clientSession.characterId() > 0
+            ? this.ctx.characters().findById((long) clientSession.characterId())
+            : null;
+    return currentCharacter != null ? currentCharacter.name() : null;
   }
 
-  private GameHandler.EntryRoute resolveEntryRoute(CharacterDao.Character var1) {
-    String var2 = this.ctx.stageInfos().setting("default_village");
-    CharacterProgressDao.Progress var3 = null;
-    if (var1 != null) {
-      var3 = this.ctx.progress().find(var1.id());
-      if (var3 != null && var3.currentVillage() != null && !var3.currentVillage().isBlank()) {
-        var2 = var3.currentVillage();
+  private GameHandler.EntryRoute resolveEntryRoute(CharacterDao.Character inputCharacter) {
+    String setting = this.ctx.stageInfos().setting("default_village");
+    CharacterProgressDao.Progress progress = null;
+    if (inputCharacter != null) {
+      progress = this.ctx.progress().find(inputCharacter.id());
+      if (progress != null
+          && progress.currentVillage() != null
+          && !progress.currentVillage().isBlank()) {
+        setting = progress.currentVillage();
       }
     }
 
-    String var4 = System.getProperty("jfzr.entryRoute", "tutorial");
-    if ("village".equalsIgnoreCase(var4)) {
-      log.info("[Game]   \u8fdb\u573a\u8def\u7ebf=village\uff08\u5f3a\u5236\uff09\u2192 {}", var2);
-      return new GameHandler.EntryRoute(var2, this.ctx.stageInfos().startingSector(var2), true);
+    String property = System.getProperty("jfzr.entryRoute", "tutorial");
+    if ("village".equalsIgnoreCase(property)) {
+      log.info(
+          "[Game]   \u8fdb\u573a\u8def\u7ebf=village\uff08\u5f3a\u5236\uff09\u2192 {}", setting);
+      return new GameHandler.EntryRoute(
+          setting, this.ctx.stageInfos().startingSector(setting), true);
     } else {
-      String var5 = var3 != null && var3.tutorialStage() != null && !var3.tutorialStage().isBlank()
-        ? var3.tutorialStage()
-        : (var1 != null ? this.ctx.defaultStageOf(var1.classId()) : null);
-      if (!"stage".equalsIgnoreCase(var4) && var3 != null && var3.tutorialDone() || var5 != null && !var5.isBlank()) {
-        if ("stage".equalsIgnoreCase(var4)) {
-          log.info("[Game]   \u8fdb\u573a\u8def\u7ebf=stage\uff08\u5f3a\u5236\uff09\u2192 {}", var5);
-          return new GameHandler.EntryRoute(var5, this.ctx.stageInfos().startingSector(var5), false);
+      String text;
+      if (progress != null
+          && progress.tutorialStage() != null
+          && !progress.tutorialStage().isBlank()) {
+        text = progress.tutorialStage();
+      } else {
+        if (inputCharacter != null) {
+          text = this.ctx.defaultStageOf(inputCharacter.classId());
         } else {
-          boolean var6 = var3 != null && var3.tutorialDone();
-          if (!var6) {
+          text = null;
+        }
+      }
+
+      if (!"stage".equalsIgnoreCase(property) && progress != null && progress.tutorialDone()
+          || text != null && !text.isBlank()) {
+        if ("stage".equalsIgnoreCase(property)) {
+          log.info(
+              "[Game]   \u8fdb\u573a\u8def\u7ebf=stage\uff08\u5f3a\u5236\uff09\u2192 {}", text);
+          return new GameHandler.EntryRoute(
+              text, this.ctx.stageInfos().startingSector(text), false);
+        } else {
+          boolean enabled = progress != null && progress.tutorialDone();
+          if (!enabled) {
             log.info(
-              "[Game]   \u8fdb\u573a\u8def\u7ebf=tutorial\uff08\u6559\u7a0b\u672a\u5b8c\u6210\uff09\u2192 \u5173\u5361 {}\uff08\u89d2\u8272 '{}' classId={} tutorial_stage={}\uff09",
-              new Object[]{var5, var1 == null ? "?" : var1.name(), var1 == null ? -1 : var1.classId(), var3 == null ? "NULL" : var3.tutorialStage()}
-            );
-            return new GameHandler.EntryRoute(var5, this.ctx.stageInfos().startingSector(var5), false);
+                "[Game]   进场路线=tutorial（教程未完成）→ 关卡 {}（角色 '{}' classId={} tutorial_stage={}）",
+                new Object[] {
+                  text,
+                  inputCharacter == null ? "?" : inputCharacter.name(),
+                  inputCharacter == null ? -1 : inputCharacter.classId(),
+                  progress == null ? "NULL" : progress.tutorialStage()
+                });
+            return new GameHandler.EntryRoute(
+                text, this.ctx.stageInfos().startingSector(text), false);
           } else {
             log.info(
-              "[Game]   \u8fdb\u573a\u8def\u7ebf=tutorial\uff08\u6559\u7a0b\u5df2\u5b8c\u6210\uff09\u2192 \u57ce\u9547 {}\uff08\u89d2\u8272 '{}'\uff09",
-              var2,
-              var1 == null ? "?" : var1.name()
-            );
-            return new GameHandler.EntryRoute(var2, this.ctx.stageInfos().startingSector(var2), true);
+                "[Game]   进场路线=tutorial（教程已完成）→ 城镇 {}（角色 '{}'）",
+                setting,
+                inputCharacter == null ? "?" : inputCharacter.name());
+            return new GameHandler.EntryRoute(
+                setting, this.ctx.stageInfos().startingSector(setting), true);
           }
         }
       } else {
@@ -2352,136 +3033,180 @@ public final class GameHandler implements StageHandler {
     }
   }
 
-  private void registerAvailableQuests(Session var1, boolean var2) {
-    this.questSync.registerStageAvailable(var1, var2);
+  private void registerAvailableQuests(Session clientSession, boolean enabled) {
+    this.questSync.registerStageAvailable(clientSession, enabled);
   }
 
   private void acceptFirstMainQuestIfNeeded(Session session) {
-    if (org.jfzr.game.StarterQuestSync.eligibleTransition(this.ctx,session)) this.questSync.restore(session);
+    if (org.jfzr.game.StarterQuestSync.eligibleTransition(this.ctx, session)) {
+      this.questSync.restore(session);
+    }
   }
 
-  private void onStageEnter(Session var1, Packet var2) {
+  private void onStageEnter(Session clientSession, Packet packet) {
     log.info(
-      "[Game] \u2605StageEnter(\u8fdb\u5173) \u6536\u5230 body={} \u2192 \u56de 0xA425 JoinVillage", Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 40))
-    );
-    CharacterDao.Character var3 = var1.characterId() > 0 ? this.ctx.characters().findById((long)var1.characterId()) : null;
-    if (var3 == null) {
-      log.warn("[Game]   \u8fdb\u5173\u5931\u8d25\uff1asession \u65e0\u6709\u6548\u89d2\u8272\uff08characterId={}\uff09", var1.characterId());
+        "[Game] \u2605StageEnter(\u8fdb\u5173) \u6536\u5230 body={} \u2192 \u56de 0xA425"
+            + " JoinVillage",
+        Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 40)));
+    CharacterDao.Character currentCharacter =
+        clientSession.characterId() > 0
+            ? this.ctx.characters().findById((long) clientSession.characterId())
+            : null;
+    if (currentCharacter == null) {
+      log.warn("[Game]   进关失败：session 无有效角色（characterId={}）", clientSession.characterId());
     }
 
-    GameHandler.EntryRoute var4 = this.resolveEntryRoute(var3);
-    String var5 = var4.stage();
-    String var6 = var4.sector();
-    if (var4.village() && var3 != null) {
+    GameHandler.EntryRoute entryRoute = this.resolveEntryRoute(currentCharacter);
+    String currentStage = entryRoute.stage();
+    String currentSector = entryRoute.sector();
+    if (entryRoute.village() && currentCharacter != null) {
       try {
-        boolean var7 = this.ctx.tutorials().state(var3.id()).tutorialDone();
-        this.ctx.progress().recordVillageEnter(var3.id(), var5);
-        if (!var7) {
-          TutorialProgressSync.publishCompletion(this.ctx, var1, var3.name());
+        boolean currentState = this.ctx.tutorials().state(currentCharacter.id()).tutorialDone();
+        this.ctx.progress().recordVillageEnter(currentCharacter.id(), currentStage);
+        if (!currentState) {
+          TutorialProgressSync.publishCompletion(this.ctx, clientSession, currentCharacter.name());
         }
-      } catch (RuntimeException var8) {
-        log.warn("[Game]   \u8bb0\u5f55\u8fdb\u6751\u5931\u8d25: {}", var8.getMessage());
+      } catch (RuntimeException runtimeException) {
+        log.warn(
+            "[Game]   \u8bb0\u5f55\u8fdb\u6751\u5931\u8d25: {}", runtimeException.getMessage());
       }
     }
 
-    var1.villageEntry(var4.village());
-    var1.currentStage(var5);
+    clientSession.villageEntry(entryRoute.village());
+    clientSession.currentStage(currentStage);
     log.info(
-      "[Game]   \u8fdb\u573a\u8def\u7ebf = {}\uff08stage={} sector={}\uff09",
-      new Object[]{var4.village() ? "\u8001\u89d2\u8272\u8fdb\u6751" : "\u6559\u7a0b\u5173", var5, var6}
-    );
-    var1.entrySector(var6);
-    var1.enter151Pending(true);
+        "[Game]   \u8fdb\u573a\u8def\u7ebf = {}\uff08stage={} sector={}\uff09",
+        new Object[] {
+          entryRoute.village() ? "\u8001\u89d2\u8272\u8fdb\u6751" : "\u6559\u7a0b\u5173",
+          currentStage,
+          currentSector
+        });
+    clientSession.entrySector(currentSector);
+    clientSession.enter151Pending(true);
     log.info(
-      "[Game]   #151 0xA425 \u7acb\u5373\u653e\u884c\uff08\u5b98\u65b9\u65f6\u5e8f\uff1aJoinVillage\u2192124ms\u2192StartStage\uff09stage={} sector={}",
-      var5,
-      var6
-    );
-    this.sendEnter151IfPending(var1);
+        "[Game]   #151 0xA425 立即放行（官方时序：JoinVillage→124ms→StartStage）stage={} sector={}",
+        currentStage,
+        currentSector);
+    this.sendEnter151IfPending(clientSession);
   }
 
-  private void onSelectPlayer(Session var1, Packet var2) {
-    String var3 = firstWString(var2.body());
+  private void onSelectPlayer(Session clientSession, Packet packet) {
+    String currentFirstWString = firstWString(packet.body());
     log.info(
-      "[Game] \u2605SelectPlayer \u6536\u5230 len={} \u89d2\u8272\u540d='{}' body={}",
-      new Object[]{var2.bodyLength(), var3, Hex.toHex(var2.body(), 0, Math.min(var2.bodyLength(), 80))}
-    );
-    if (var3.isEmpty() || var1.account().isEmpty()) return;
+        "[Game] \u2605SelectPlayer \u6536\u5230 len={} \u89d2\u8272\u540d='{}' body={}",
+        new Object[] {
+          packet.bodyLength(),
+          currentFirstWString,
+          Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 80))
+        });
+    if (currentFirstWString.isEmpty() || clientSession.account().isEmpty()) {
+      return;
+    }
+
     {
-      CharacterDao.Character var4 = this.ctx.characters().findByLoginAndName(var1.account(), var3);
-      if (var4 != null) {
-        var1.characterId((int)var4.id());
-        this.ctx.classSkills().ensureInitialSkills(var4.id(), this.ctx.classCodeOf(var4.classId()));
-        var1.equipmentSnapshot(this.ctx.equipment().snapshot(var4.id()));
-        var1.equipmentPublishedRevision(null);
-        var1.actorStatusPublishedRevision(null);
-        var1.actorStatusValues(Map.of());
-        this.startEquipmentWatch(var1);
+      CharacterDao.Character currentCharacter =
+          this.ctx.characters().findByLoginAndName(clientSession.account(), currentFirstWString);
+      if (currentCharacter != null) {
+        clientSession.characterId((int) currentCharacter.id());
+        this.ctx
+            .classSkills()
+            .ensureInitialSkills(
+                currentCharacter.id(), this.ctx.classCodeOf(currentCharacter.classId()));
+        clientSession.equipmentSnapshot(this.ctx.equipment().snapshot(currentCharacter.id()));
+        clientSession.equipmentPublishedRevision(null);
+        clientSession.actorStatusPublishedRevision(null);
+        clientSession.actorStatusValues(Map.of());
+        this.startEquipmentWatch(clientSession);
         log.info(
-          "[Game] \u2713 \u8eab\u4efd\u95ed\u73af\uff1a\u5e93\u4e2d\u89d2\u8272 id={} name='{}' classId={} level={}",
-          new Object[]{var4.id(), var4.name(), var4.classId(), var4.level()}
-        );
+            "[Game] ✓ 身份闭环：库中角色 id={} name='{}' classId={} level={}",
+            new Object[] {
+              currentCharacter.id(),
+              currentCharacter.name(),
+              currentCharacter.classId(),
+              currentCharacter.level()
+            });
       } else {
         log.warn(
-          "[Game] \u26a0 \u8eab\u4efd\u672a\u95ed\u73af\uff1a\u5e93\u4e2d\u6ca1\u6709\u89d2\u8272 name='{}'\uff08\u8d26\u53f7={}\uff09 \u2014\u2014 \u5ba2\u6237\u7aef\u53ef\u80fd\u56e0\u8eab\u4efd\u4e0d\u4e00\u81f4\u800c\u91cd\u7f6e\u8fde\u63a5\u3002\u53ef\u7528 --seed-characters \u8865\u89d2\u8272\u3002",
-          var3,
-          var1.account()
-        );
+            "[Game] ⚠ 身份未闭环：库中没有角色 name='{}'（账号={}） —— 客户端可能因身份不一致而重置连接。可用 --seed-characters 补角色。",
+            currentFirstWString,
+            clientSession.account());
         return;
       }
     }
 
-    if (var1.characterId() > 0) {
-      ServerFrameCatalog var9 = new ServerFrameCatalog(this.ctx).readOnlyBurst(var1);
+    if (clientSession.characterId() > 0) {
+      ServerFrameCatalog serverFrameCatalog =
+          new ServerFrameCatalog(this.ctx).readOnlyBurst(clientSession);
 
-      for (int var5 = 59; var5 <= 147; var5++) {
-        if (var5 != 146) {
-          if (var5 == 62) {
-            CharacterDao.Character var6 = this.ctx.characters().findById((long)var1.characterId());
-
-            try(var connection=this.ctx.database().open()) {
-              for (int var7=0;var7<13;var7++) {
-                int capacity=InventoryCapacityDao.capacity(connection,var6.id(),var7);
-                this.ctx.sendPacket(var1,new Packet(63012,InventoryBuilder.build(var1.account(),var6.name(),var7,List.of(),capacity)));
-              }
-            } catch(Exception e) {throw new IllegalStateException("Unable to snapshot inventory capacities",e);}
+      for (int index = 59; index <= 147; index++) {
+        if (index != 146) {
+          if (index == 62) {
+            sendInventoryCapacities(clientSession);
           }
 
-          GameBatch.Frame var10 = var9.frame(var1, var5);
-          if (var10 != null) {
-            this.sendCapturedPacket(var1, new Packet(var10.opcode(), var10.body()));
+          GameBatch.Frame currentFrame = serverFrameCatalog.frame(clientSession, index);
+          if (currentFrame != null) {
+            this.sendCapturedPacket(
+                clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
           }
         }
       }
 
-      var1.pendingInventoryRestore(var1.characterId());
-      if (var1.equipmentSnapshot() != null) {
-        var1.equipmentPublishedRevision(var1.equipmentSnapshot().revision());
+      clientSession.pendingInventoryRestore(clientSession.characterId());
+      if (clientSession.equipmentSnapshot() != null) {
+        clientSession.equipmentPublishedRevision(clientSession.equipmentSnapshot().revision());
       }
     }
   }
 
-  private void restoreInventoryAfterEntry(Session var1) {
-    int var2 = var1.pendingInventoryRestore();
-    if (var2 > 0) {
-      var1.pendingInventoryRestore(0);
-      if (var2 == var1.characterId()) {
-        InventoryTemplateSender.sendAll(this.ctx, this.features.db(), var1, (long)var2);
+  private void sendInventoryCapacities(Session clientSession) {
+    CharacterDao.Character localCharacter =
+        this.ctx.characters().findById((long) clientSession.characterId());
+
+    try (var connection = this.ctx.database().open()) {
+      for (int currentIndex = 0; currentIndex < 13; currentIndex++) {
+        int capacity = InventoryCapacityDao.capacity(connection, localCharacter.id(), currentIndex);
+        this.ctx.sendPacket(
+            clientSession,
+            new Packet(
+                63012,
+                InventoryBuilder.build(
+                    clientSession.account(),
+                    localCharacter.name(),
+                    currentIndex,
+                    List.of(),
+                    capacity)));
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Unable to snapshot inventory capacities", failure);
+    }
+  }
+
+  private void restoreInventoryAfterEntry(Session clientSession) {
+    int pendingInventoryRestore = clientSession.pendingInventoryRestore();
+    if (pendingInventoryRestore > 0) {
+      clientSession.pendingInventoryRestore(0);
+      if (pendingInventoryRestore == clientSession.characterId()) {
+        InventoryTemplateSender.sendAll(
+            this.ctx, this.features.db(), clientSession, (long) pendingInventoryRestore);
         if (FeatureConfig.INV_TABLE_LOGIN) {
-          this.features.pushInventory(var1);
+          this.features.pushInventory(clientSession);
         }
 
-        BackpackSender.sendAll(this.ctx, this.features.db(), var1, (long)var2);
+        BackpackSender.sendAll(
+            this.ctx, this.features.db(), clientSession, (long) pendingInventoryRestore);
       }
     }
   }
 
-  private static String firstWString(byte[] var0) {
-    if (var0 != null && var0.length >= 4) {
+  private static String firstWString(byte[] payload) {
+    if (payload != null && payload.length >= 4) {
       try {
-        int var1 = var0[0] & 255 | (var0[1] & 255) << 8;
-        return var1 > 0 && 2 + var1 * 2 <= var0.length ? new String(var0, 2, var1 * 2, StandardCharsets.UTF_16LE).replace("\u0000", "") : "";
-      } catch (RuntimeException var2) {
+        int number = payload[0] & 255 | (payload[1] & 255) << 8;
+        return number > 0 && 2 + number * 2 <= payload.length
+            ? new String(payload, 2, number * 2, StandardCharsets.UTF_16LE).replace("\u0000", "")
+            : "";
+      } catch (RuntimeException runtimeException) {
         return "";
       }
     } else {
@@ -2490,64 +3215,100 @@ public final class GameHandler implements StageHandler {
   }
 
   @Override
-  public void onDisconnect(Session var1) {
-    if(aoi!=null && var1!=null)aoi.forget(var1);
-    if (var1 != null) var1.leaveStageRoom();
-    log.info("[Game] \u65ad\u5f00 {}", var1);
-    if (var1 != null && var1.characterId() > 0) {
+  public void onDisconnect(Session clientSession) {
+    if (aoi != null && clientSession != null) {
+      aoi.forget(clientSession);
+    }
+
+    if (clientSession != null) {
+      clientSession.leaveStageRoom();
+    }
+
+    log.info("[Game] \u65ad\u5f00 {}", clientSession);
+    if (clientSession != null && clientSession.characterId() > 0) {
       try {
-        this.ctx.progress().touchVillageOnExit((long)var1.characterId(), var1.currentStage(), var1.villageEntry());
+        this.ctx
+            .progress()
+            .touchVillageOnExit(
+                (long) clientSession.characterId(),
+                clientSession.currentStage(),
+                clientSession.villageEntry());
         log.info(
-          "[Game]   \u9000\u51fa\u5df2\u56fa\u5316\u57ce\u9547\uff1achar={} \u5f53\u524d={} inVillage={}",
-          new Object[]{var1.characterId(), var1.currentStage(), var1.villageEntry()}
-        );
-      } catch (RuntimeException var3) {
-        log.warn("[Game]   \u9000\u51fa\u5199\u57ce\u9547\u5931\u8d25: {}", var3.getMessage());
+            "[Game]   \u9000\u51fa\u5df2\u56fa\u5316\u57ce\u9547\uff1achar={} \u5f53\u524d={}"
+                + " inVillage={}",
+            new Object[] {
+              clientSession.characterId(),
+              clientSession.currentStage(),
+              clientSession.villageEntry()
+            });
+      } catch (RuntimeException runtimeException) {
+        log.warn(
+            "[Game]   \u9000\u51fa\u5199\u57ce\u9547\u5931\u8d25: {}",
+            runtimeException.getMessage());
       }
     }
   }
 
-  private void dumpUplink(int var1, byte[] var2) {
-    if (!Boolean.getBoolean("jfzr.diagnostics.frames") || org.jfzr.protocol.FramePrivacy.sensitive(var1)) return;
+  private void dumpUplink(int dumpUplinkIndex, byte[] payload) {
+    if (!Boolean.getBoolean("jfzr.diagnostics.frames")
+        || org.jfzr.protocol.FramePrivacy.sensitive(dumpUplinkIndex)) {
+      return;
+    }
+
     try {
-      Path var3 = Paths.get("docs", "uplink_dump");
-      Files.createDirectories(var3);
-      Path var4 = var3.resolve("uplink.jsonl");
-      StringBuilder var5 = new StringBuilder(64 + var2.length * 2);
-      var5.append("{\"op\":\"0x").append(Integer.toHexString(var1).toUpperCase()).append("\",\"len\":").append(var2.length).append(",\"hex\":\"");
+      Path path = Paths.get("docs", "uplink_dump");
+      Files.createDirectories(path);
+      Path currentPath = path.resolve("uplink.jsonl");
+      StringBuilder textBuilder = new StringBuilder(64 + payload.length * 2);
+      textBuilder
+          .append("{\"op\":\"0x")
+          .append(Integer.toHexString(dumpUplinkIndex).toUpperCase())
+          .append("\",\"len\":")
+          .append(payload.length)
+          .append(",\"hex\":\"");
 
-      for (byte var9 : var2) {
-        var5.append(String.format("%02x", var9 & 255));
+      for (byte flag : payload) {
+        textBuilder.append(String.format("%02x", flag & 255));
       }
 
-      var5.append("\"}\n");
-      Files.write(var4, var5.toString().getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-    } catch (Throwable var10) {
+      textBuilder.append("\"}\n");
+      Files.write(
+          currentPath,
+          textBuilder.toString().getBytes(StandardCharsets.UTF_8),
+          StandardOpenOption.CREATE,
+          StandardOpenOption.APPEND);
+    } catch (Throwable failure) {
     }
   }
 
-  private void sendTransferSkillLevels(Session var1, CharacterDao.Character var2, String var3) {
-    if (var2 != null && var3 != null) {
-      List var4 = this.ctx.classSkills().transferSkillIds(var2.id(), var3);
-      if (var4.isEmpty()) {
-        log.info("[Game]   0x1AA5 \u65e0\u8f6c\u804c\u6280\u80fd\u9700\u8981\u901a\u77e5\uff08class={}\uff09", var3);
+  private void sendTransferSkillLevels(
+      Session clientSession,
+      CharacterDao.Character character,
+      String classCode) {
+    if (character != null && classCode != null) {
+      List skillIds =
+          this.ctx.classSkills().transferSkillIds(character.id(), classCode);
+      if (skillIds.isEmpty()) {
+        log.info(
+            "[Game]   0x1AA5"
+                + " \u65e0\u8f6c\u804c\u6280\u80fd\u9700\u8981\u901a\u77e5\uff08class={}\uff09",
+            classCode);
       } else {
-        int var5 = 0;
+        int sentCount = 0;
 
-        for (String var7 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var4)) {
-          byte[] var8 = ActorInventoryNativeCodec.skillLevel(var7, 1, var1.playerSerial(), 0, false);
-          this.sendCapturedPacket(var1, new Packet(6821, var8));
-          var5++;
+        for (String skillId : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (skillIds)) {
+          byte[] skillLevel =
+              ActorInventoryNativeCodec.skillLevel(skillId, 1, clientSession.playerSerial(), 0, false);
+          this.sendCapturedPacket(clientSession, new Packet(6821, skillLevel));
+          sentCount++;
         }
 
         log.info(
-          "[Game]   \u26050x1AA5 \u8f6c\u804c\u6280\u80fd\u7b49\u7ea7\u901a\u77e5 {} \u6761\uff08class={}\uff09\uff1a{}",
-          new Object[]{var5, var3, String.join("/", var4)}
-        );
+            "[Game]   ★0x1AA5 转职技能等级通知 {} 条（class={}）：{}",
+            new Object[] {sentCount, classCode, String.join("/", skillIds)});
       }
     }
   }
 
-  private static record EntryRoute(String stage, String sector, boolean village) {
-  }
+  private static record EntryRoute(String stage, String sector, boolean village) {}
 }

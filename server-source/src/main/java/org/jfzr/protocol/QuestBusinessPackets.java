@@ -7,166 +7,219 @@ import java.util.Map;
 import org.jfzr.data.dao.QuestDao;
 
 public final class QuestBusinessPackets {
-  private QuestBusinessPackets() {
-  }
+  private QuestBusinessPackets() {}
 
-  public static Map<String, Object> condition(QuestDao.Active var0) {
-    LinkedHashMap var1 = new LinkedHashMap();
+  public static Map<String, Object> condition(QuestDao.Active inputActive) {
+    LinkedHashMap orderedLookup = new LinkedHashMap();
 
-    for (String var3 : List.of(
-      "RemainUseItems",
-      "RemainPvpConditions",
-      "RemainStageIds",
-      "RemainEnhance",
-      "RemainEquips",
-      "RemainStatus",
-      "RemainBuffs",
-      "RemainGeneralConditions",
-      "RemainGuildSiegeConditions",
-      "RemainRaidConditions",
-      "RemainStageConditions",
-      "RemainAutoBattleConditions"
-    )) {
-      var1.put(var3, List.of());
+    for (String text :
+        List.of(
+            "RemainUseItems",
+            "RemainPvpConditions",
+            "RemainStageIds",
+            "RemainEnhance",
+            "RemainEquips",
+            "RemainStatus",
+            "RemainBuffs",
+            "RemainGeneralConditions",
+            "RemainGuildSiegeConditions",
+            "RemainRaidConditions",
+            "RemainStageConditions",
+            "RemainAutoBattleConditions")) {
+      orderedLookup.put(text, List.of());
     }
 
-    ArrayList var11 = new ArrayList();
+    orderedLookup.put("RemainKillNpcInfos", remainingKillObjectives(inputActive));
+    addStageConditions(orderedLookup, inputActive);
+    LinkedHashMap localOrderedLookup = new LinkedHashMap();
 
-    for (QuestDao.Objective var4 : var0.objectives()) {
-      if (var4.remaining() < 0 || var4.required() < var4.remaining()) {
+    for (String text2 :
+        List.of(
+            "InheritEnhanceCount",
+            "OverrideItemBaseStatusCount",
+            "ItemBaseStatusChangeCount",
+            "UseRuneCount",
+            "UseDestroyPreventItemCount",
+            "AttemptEnhanceCount")) {
+      localOrderedLookup.put(text2, Long.valueOf(0L));
+    }
+
+    orderedLookup.put("RemainItemTransform", localOrderedLookup);
+    return Map.of(
+        "Id",
+        inputActive.questId(),
+        "Conditions",
+        inputActive.objectives().isEmpty() ? 0L : 512L,
+        "Completable",
+        "COMPLETABLE".equals(inputActive.state()) ? 1L : 0L,
+        "IsImmediateCompletable",
+        0L,
+        "RemainCondition",
+        orderedLookup,
+        "OidActiveCondition",
+        0L);
+  }
+
+  private static List<Map<String, Object>> remainingKillObjectives(QuestDao.Active inputActive) {
+    List<Map<String, Object>> entries = new ArrayList<>();
+
+    for (QuestDao.Objective objective : inputActive.objectives()) {
+      if (objective.remaining() < 0 || objective.required() < objective.remaining()) {
         throw new IllegalArgumentException("Invalid persisted quest count");
       }
 
-      LinkedHashMap var5 = new LinkedHashMap();
-      var5.put("Type", var4.type());
-      var5.put("Key", var4.key());
-      var5.put("Value", Long.valueOf((long)var4.remaining()));
+      LinkedHashMap currentOrderedLookup = new LinkedHashMap();
+      currentOrderedLookup.put("Type", objective.type());
+      currentOrderedLookup.put("Key", objective.key());
+      currentOrderedLookup.put("Value", Long.valueOf((long) objective.remaining()));
 
-      for (String var7 : List.of("BackAttackCount", "SpecialAttackUseCount", "DeadlySkillUseCount", "SummonNpcHuntingCount")) {
-        var5.put(var7, Long.valueOf(0L));
+      for (String currentText :
+          List.of(
+              "BackAttackCount",
+              "SpecialAttackUseCount",
+              "DeadlySkillUseCount",
+              "SummonNpcHuntingCount")) {
+        currentOrderedLookup.put(currentText, Long.valueOf(0L));
       }
 
-      var5.put("SkillUsageCounts", List.of());
-      var5.put("NpcKillBySkill", List.of());
-      ArrayList var16 = new ArrayList();
-      if (var4.approvedStages() != null && !var4.approvedStages().isBlank()) {
-        for (String var10 : var4.approvedStages().split("\\|", -1)) {
-          if (var10.isBlank() || var10.indexOf(0) >= 0) {
+      currentOrderedLookup.put("SkillUsageCounts", List.of());
+      currentOrderedLookup.put("NpcKillBySkill", List.of());
+      ArrayList currentEntries = new ArrayList();
+      if (objective.approvedStages() != null && !objective.approvedStages().isBlank()) {
+        for (String localText : objective.approvedStages().split("\\|", -1)) {
+          if (localText.isBlank() || localText.indexOf(0) >= 0) {
             throw new IllegalArgumentException("Invalid persisted quest stage");
           }
 
-          var16.add(Map.of("Value", var10));
+          currentEntries.add(Map.of("Value", localText));
         }
       }
 
-      var5.put("Stages", var16);
-      var11.add(Map.of("Value", var5));
+      currentOrderedLookup.put("Stages", currentEntries);
+      entries.add(Map.of("Value", currentOrderedLookup));
     }
 
-    var1.put("RemainKillNpcInfos", var11);
-    var1.put(
-      "RemainStageConditions",
-      var0.stages()
-        .stream()
-        .map(
-          var0x -> Map.of(
-              "Key",
-              var0x.stage(),
-              "Value",
-              Map.<String, Object>of("StageId", var0x.stage(), "ClearCount", (long)var0x.clear(), "EnterCount", (long)var0x.enter())
-            )
-        )
-        .toList()
-    );
-    LinkedHashMap var13 = new LinkedHashMap();
-
-    for (String var15 : List.of(
-      "InheritEnhanceCount", "OverrideItemBaseStatusCount", "ItemBaseStatusChangeCount", "UseRuneCount", "UseDestroyPreventItemCount", "AttemptEnhanceCount"
-    )) {
-      var13.put(var15, Long.valueOf(0L));
-    }
-
-    var1.put("RemainItemTransform", var13);
-    return Map.of(
-      "Id",
-      var0.questId(),
-      "Conditions",
-      var0.objectives().isEmpty() ? 0L : 512L,
-      "Completable",
-      "COMPLETABLE".equals(var0.state()) ? 1L : 0L,
-      "IsImmediateCompletable",
-      0L,
-      "RemainCondition",
-      var1,
-      "OidActiveCondition",
-      0L
-    );
+    return entries;
   }
 
-  public static byte[] active(String var0, QuestDao.Active var1, boolean var2) {
-    LinkedHashMap var3 = new LinkedHashMap();
-    var3.put("QuestId", var1.questId());
-    var3.put("State", Long.valueOf(var2 ? 1L : 3L));
-    var3.put("ConditionType", Long.valueOf(0L));
-    var3.put("AcceptState", condition(var1));
-    if (!var2) {
-      var3.put("Changes", List.of());
-    }
-
-    return QuestStateNativeCodec.encode(59898, Map.of("PlayerId", var0, "ChangedQuests", List.of(Map.of("Value", var3)), "IsDirectClear", 0L));
+  private static void addStageConditions(
+      Map<String, Object> orderedLookup, QuestDao.Active inputActive) {
+    orderedLookup.put(
+        "RemainStageConditions",
+        inputActive.stages().stream()
+            .map(
+                stageObjective ->
+                    Map.of(
+                        "Key",
+                        stageObjective.stage(),
+                        "Value",
+                        Map.<String, Object>of(
+                            "StageId",
+                            stageObjective.stage(),
+                            "ClearCount",
+                            (long) stageObjective.clear(),
+                            "EnterCount",
+                            (long) stageObjective.enter())))
+            .toList());
   }
 
-  public static byte[] ready(String var0, QuestDao.Active var1) {
-    QuestDao.Active var2 = new QuestDao.Active(var1.questId(), var1.state(), List.of());
-    LinkedHashMap var3 = new LinkedHashMap<>(condition(var2));
-    var3.put("Conditions", Long.valueOf(var1.objectives().isEmpty() ? 0L : 512L));
+  public static byte[] active(String activeKey, QuestDao.Active inputActive, boolean enabled) {
+    LinkedHashMap orderedLookup = new LinkedHashMap();
+    orderedLookup.put("QuestId", inputActive.questId());
+    orderedLookup.put("State", Long.valueOf(enabled ? 1L : 3L));
+    orderedLookup.put("ConditionType", Long.valueOf(0L));
+    orderedLookup.put("AcceptState", condition(inputActive));
+    if (!enabled) {
+      orderedLookup.put("Changes", List.of());
+    }
+
     return QuestStateNativeCodec.encode(
-      59898,
-      Map.of(
-        "PlayerId",
-        var0,
-        "ChangedQuests",
-        List.of(Map.of("Value", Map.of("QuestId", var1.questId(), "State", 1L, "ConditionType", 0L, "AcceptState", var3))),
-        "IsDirectClear",
-        0L
-      )
-    );
+        59898,
+        Map.of(
+            "PlayerId",
+            activeKey,
+            "ChangedQuests",
+            List.of(Map.of("Value", orderedLookup)),
+            "IsDirectClear",
+            0L));
   }
 
-  public static byte[] login(String var0, String var1, QuestDao.Snapshot var2) {
-    LinkedHashMap var3 = new LinkedHashMap();
-    var3.put("AccountId", var0);
-    var3.put("PlayerId", var1);
-    ArrayList var4 = new ArrayList();
-
-    for (QuestDao.Active var6 : var2.active()) {
-      var4.add(Map.of("Key", var6.questId(), "Value", condition(var6)));
-    }
-
-    var3.put("AcceptedQuests", var4);
-    var3.put("QuestsOnNoticeList", var2.notices().stream().map(var0x -> Map.of("Value", var0x)).toList());
-
-    for (String var8 : List.of("CraftsOnNoticeList", "UpgradesOnNoticeList", "AcceptedPvpMissions")) {
-      var3.put(var8, List.of());
-    }
-
-    return encodeLogin(var3);
+  public static byte[] ready(String readyKey, QuestDao.Active inputActive) {
+    QuestDao.Active currentActive =
+        new QuestDao.Active(inputActive.questId(), inputActive.state(), List.of());
+    LinkedHashMap orderedLookup = new LinkedHashMap<>(condition(currentActive));
+    orderedLookup.put("Conditions", Long.valueOf(inputActive.objectives().isEmpty() ? 0L : 512L));
+    return QuestStateNativeCodec.encode(
+        59898,
+        Map.of(
+            "PlayerId",
+            readyKey,
+            "ChangedQuests",
+            List.of(
+                Map.of(
+                    "Value",
+                    Map.of(
+                        "QuestId",
+                        inputActive.questId(),
+                        "State",
+                        1L,
+                        "ConditionType",
+                        0L,
+                        "AcceptState",
+                        orderedLookup))),
+            "IsDirectClear",
+            0L));
   }
 
-  public static byte[] encodeLogin(Map<String, Object> var0) {
-    NativeWireCodec.Wire var1 = new NativeWireCodec.Wire(null, var0);
-    var1.string("AccountId");
-    var1.string("PlayerId");
-    var1.list("AcceptedQuests", 52878, var0x -> {
-      var0x.string("Key");
-      var0x.object("Value", "item_second_" + var0x.index, OpcodeHash.hash16("Apple::ActiveCondition"), QuestStateNativeCodec::activeCondition);
-    });
+  public static byte[] login(String loginKey, String inputLoginKey, QuestDao.Snapshot snapshot) {
+    LinkedHashMap orderedLookup = new LinkedHashMap();
+    orderedLookup.put("AccountId", loginKey);
+    orderedLookup.put("PlayerId", inputLoginKey);
+    ArrayList entries = new ArrayList();
 
-    for (String var3 : List.of("QuestsOnNoticeList", "CraftsOnNoticeList", "UpgradesOnNoticeList", "AcceptedPvpMissions")) {
-      var1.strings(var3);
+    for (QuestDao.Active currentActive : snapshot.active()) {
+      entries.add(Map.of("Key", currentActive.questId(), "Value", condition(currentActive)));
     }
 
-    var1.finish();
-    return var1.out.toByteArray();
+    orderedLookup.put("AcceptedQuests", entries);
+    orderedLookup.put(
+        "QuestsOnNoticeList",
+        snapshot.notices().stream().map(localLoginKey -> Map.of("Value", localLoginKey)).toList());
+
+    for (String text :
+        List.of("CraftsOnNoticeList", "UpgradesOnNoticeList", "AcceptedPvpMissions")) {
+      orderedLookup.put(text, List.of());
+    }
+
+    return encodeLogin(orderedLookup);
+  }
+
+  public static byte[] encodeLogin(Map<String, Object> lookup) {
+    NativeWireCodec.Wire wire = new NativeWireCodec.Wire(null, lookup);
+    wire.string("AccountId");
+    wire.string("PlayerId");
+    wire.list(
+        "AcceptedQuests",
+        52878,
+        inputWire -> {
+          inputWire.string("Key");
+          inputWire.object(
+              "Value",
+              "item_second_" + inputWire.index,
+              OpcodeHash.hash16("Apple::ActiveCondition"),
+              QuestStateNativeCodec::activeCondition);
+        });
+
+    for (String text :
+        List.of(
+            "QuestsOnNoticeList",
+            "CraftsOnNoticeList",
+            "UpgradesOnNoticeList",
+            "AcceptedPvpMissions")) {
+      wire.strings(text);
+    }
+
+    wire.finish();
+    return wire.out.toByteArray();
   }
 }

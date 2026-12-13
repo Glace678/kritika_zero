@@ -11,88 +11,137 @@ import org.jfzr.data.Database;
 public final class StageCombatPowerCalculator {
   private final Database db;
 
-  public StageCombatPowerCalculator(Database var1) {
-    this.db = var1;
+  public StageCombatPowerCalculator(Database inputDb) {
+    this.db = inputDb;
   }
 
-  public float calculate(String var1, int var2, Map<String, Double> var3) {
-    try {
-      float var28;
-      try (Connection var4 = this.db.open()) {
-        HashMap var5 = new HashMap();
-
-        try (
-          Statement var6 = var4.createStatement();
-          ResultSet var7 = var6.executeQuery("SELECT key,value FROM stage_combat_power_setting");
-        ) {
-          while (var7.next()) {
-            var5.put(var7.getString(1), var7.getDouble(2));
-          }
-        }
-
-        String var44;
-        try (PreparedStatement var45 = var4.prepareStatement("SELECT BaseStatusId FROM ClassInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
-          var45.setString(1, var1);
-
-          try (ResultSet var8 = var45.executeQuery()) {
-            if (!var8.next()) {
-              throw new IllegalArgumentException("Unknown combat power class");
-            }
-
-            var44 = var8.getString(1);
-          }
-        }
-
-        double var46;
-        try (PreparedStatement var9 = var4.prepareStatement("SELECT required_rating FROM stage_combat_power_critical_requirement WHERE level=?")) {
-          var9.setInt(1, var2);
-
-          try (ResultSet var10 = var9.executeQuery()) {
-            if (!var10.next()) {
-              throw new IllegalArgumentException("Missing critical rating requirement for level" + var2);
-            }
-
-            var46 = var10.getDouble(1);
-          }
-        }
-
-        float var47 = setting(var5, "percent");
-        float var48 = var44 != null && !var44.isBlank() ? value(var3, var44) : 0.0F;
-        int var11 = (int)(value(var3, "AttackPower") * setting(var5, "attack_factor"));
-        float var12 = var48 / setting(var5, "primary_step");
-        float var13 = (float)Math.floor((double)var12);
-        float var14 = (float)((double)var13 * (Double)var5.get("primary_step_bonus") + (double)var48 * (Double)var5.get("primary_linear"));
-        int var15 = var11 + (int)((double)var14 * (double)var11);
-        float var16 = value(var3, "AttackSpeed") * var47;
-        double var17 = (Double)var5.get("critical_BaseProbability")
-          + ((double)((int)value(var3, "CriticalRating")) - var46) / var46 * (Double)var5.get("critical_DeltaPerValueDiff");
-        var17 = Math.max((Double)var5.get("critical_Min"), Math.min((Double)var5.get("critical_Max"), var17));
-        float var19 = (float)(Math.max(0.0, var17 + (double)value(var3, "CriticalBonusRate")) * (double)var47);
-        float var20 = value(var3, "CriticalDamageRate") * var47;
-        float var21 = value(var3, "CriticalDamageRatePlusToMonster") * var47;
-        float var22 = value(var3, "DamagePlusRate") * var47;
-        float var23 = var20 + var21;
-        double var24 = ((double)var23 - (double)var47) * (double)var19 / (double)var47 + (double)var47;
-        double var26 = ((double)var22 + (double)var47) / (double)var47;
-        var28 = (float)(var24 * (double)var15 * ((double)var16 / (double)var47) / (double)var47 * var26);
-      }
-
-      return var28;
-    } catch (Exception var43) {
-      throw new IllegalStateException("Calculate native combat power failed", var43);
+  public float calculate(String classId, int characterLevel, Map<String, Double> characterStats) {
+    try (Connection connection = db.open()) {
+      Map<String, Double> combatSettings = loadSettings(connection);
+      String primaryStatusId = loadPrimaryStatusId(connection, classId);
+      double requiredCriticalRating = loadRequiredCriticalRating(connection, characterLevel);
+      return combineCombatFactors(
+          combatSettings, characterStats, primaryStatusId, requiredCriticalRating);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Calculate native combat power failed", failure);
     }
   }
 
-  private static float value(Map<String, Double> var0, String var1) {
-    return var0.getOrDefault(var1, 0.0).floatValue();
+  private static Map<String, Double> loadSettings(Connection connection)
+      throws java.sql.SQLException {
+    Map<String, Double> settings = new HashMap<>();
+
+    try (Statement statement = connection.createStatement();
+        ResultSet rows =
+            statement.executeQuery("SELECT key,value FROM stage_combat_power_setting"); ) {
+      while (rows.next()) {
+        settings.put(rows.getString(1), rows.getDouble(2));
+      }
+    }
+    return settings;
   }
 
-  private static float setting(Map<String, Double> var0, String var1) {
-    Double var2 = (Double)var0.get(var1);
-    if (var2 != null && Double.isFinite(var2)) {
-      return var2.floatValue();
+  private static String loadPrimaryStatusId(Connection connection, String classId)
+      throws java.sql.SQLException {
+    try (PreparedStatement findClassInfo =
+        connection.prepareStatement(
+            "SELECT BaseStatusId FROM ClassInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
+      findClassInfo.setString(1, classId);
+
+      try (ResultSet currentRows = findClassInfo.executeQuery()) {
+        if (!currentRows.next()) {
+          throw new IllegalArgumentException("Unknown combat power class");
+        }
+
+        return currentRows.getString(1);
+      }
+    }
+  }
+
+  private static double loadRequiredCriticalRating(Connection connection, int characterLevel)
+      throws java.sql.SQLException {
+    try (PreparedStatement findStageCombatPowerCriticalRequirement =
+        connection.prepareStatement(
+            "SELECT required_rating FROM stage_combat_power_critical_requirement WHERE level=?")) {
+      findStageCombatPowerCriticalRequirement.setInt(1, characterLevel);
+
+      try (ResultSet localRows = findStageCombatPowerCriticalRequirement.executeQuery()) {
+        if (!localRows.next()) {
+          throw new IllegalArgumentException(
+              "Missing critical rating requirement for level" + characterLevel);
+        }
+
+        return localRows.getDouble(1);
+      }
+    }
+  }
+
+  private static float combineCombatFactors(
+      Map<String, Double> combatSettings,
+      Map<String, Double> characterStats,
+      String primaryStatusId,
+      double requiredCriticalRating) {
+    float percentScale = setting(combatSettings, "percent");
+    float primaryStatus =
+        primaryStatusId != null && !primaryStatusId.isBlank()
+            ? value(characterStats, primaryStatusId)
+            : 0.0F;
+    int baseAttack =
+        (int) (value(characterStats, "AttackPower") * setting(combatSettings, "attack_factor"));
+    float primarySteps = primaryStatus / setting(combatSettings, "primary_step");
+    float wholePrimarySteps = (float) Math.floor((double) primarySteps);
+    float primaryStepBonus =
+        (float)
+            ((double) wholePrimarySteps * (Double) combatSettings.get("primary_step_bonus")
+                + (double) primaryStatus * (Double) combatSettings.get("primary_linear"));
+    int primaryAdjustedAttack =
+        baseAttack + (int) ((double) primaryStepBonus * (double) baseAttack);
+    float scaledAttackSpeed = value(characterStats, "AttackSpeed") * percentScale;
+    double criticalBaseProbability =
+        (Double) combatSettings.get("critical_BaseProbability")
+            + ((double) ((int) value(characterStats, "CriticalRating")) - requiredCriticalRating)
+                / requiredCriticalRating
+                * (Double) combatSettings.get("critical_DeltaPerValueDiff");
+    criticalBaseProbability =
+        Math.max(
+            (Double) combatSettings.get("critical_Min"),
+            Math.min((Double) combatSettings.get("critical_Max"), criticalBaseProbability));
+    float scaledCriticalProbability =
+        (float)
+            (Math.max(
+                    0.0,
+                    criticalBaseProbability + (double) value(characterStats, "CriticalBonusRate"))
+                * (double) percentScale);
+    float generalCriticalDamage = value(characterStats, "CriticalDamageRate") * percentScale;
+    float monsterCriticalDamage =
+        value(characterStats, "CriticalDamageRatePlusToMonster") * percentScale;
+    float scaledDamageBonus = value(characterStats, "DamagePlusRate") * percentScale;
+    float combinedCriticalDamage = generalCriticalDamage + monsterCriticalDamage;
+    double expectedCriticalFactor =
+        ((double) combinedCriticalDamage - (double) percentScale)
+                * (double) scaledCriticalProbability
+                / (double) percentScale
+            + (double) percentScale;
+    double damageFactor =
+        ((double) scaledDamageBonus + (double) percentScale) / (double) percentScale;
+    return (float)
+        (expectedCriticalFactor
+            * (double) primaryAdjustedAttack
+            * ((double) scaledAttackSpeed / (double) percentScale)
+            / (double) percentScale
+            * damageFactor);
+  }
+
+  private static float value(Map<String, Double> lookup, String valueKey) {
+    return lookup.getOrDefault(valueKey, 0.0).floatValue();
+  }
+
+  private static float setting(Map<String, Double> lookup, String settingKey) {
+    Double doubleValue = (Double) lookup.get(settingKey);
+    if (doubleValue != null && Double.isFinite(doubleValue)) {
+      return doubleValue.floatValue();
     } else {
-      throw new IllegalStateException("Missing combat power setting" + var1);
+      throw new IllegalStateException("Missing combat power setting" + settingKey);
     }
   }
 }

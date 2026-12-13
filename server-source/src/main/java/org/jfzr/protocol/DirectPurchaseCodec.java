@@ -7,74 +7,87 @@ import java.util.Objects;
 public final class DirectPurchaseCodec {
   public static final int OPCODE = 46965;
 
-  private DirectPurchaseCodec() {
+  private DirectPurchaseCodec() {}
+
+  public static byte[] encode(Map<String, Object> lookup) {
+    NativeWireCodec.Wire wire = new NativeWireCodec.Wire(null, lookup);
+    schema(wire);
+    wire.finish();
+    return wire.out.toByteArray();
   }
 
-  public static byte[] encode(Map<String, Object> var0) {
-    NativeWireCodec.Wire var1 = new NativeWireCodec.Wire(null, var0);
-    schema(var1);
-    var1.finish();
-    return var1.out.toByteArray();
+  public static NativeWireCodec.Decoded decode(byte[] payload) {
+    NativeWireCodec.Wire wire = new NativeWireCodec.Wire(Objects.requireNonNull(payload), null);
+    schema(wire);
+    wire.finish();
+    return new NativeWireCodec.Decoded(46965, wire.values, wire.fields);
   }
 
-  public static NativeWireCodec.Decoded decode(byte[] var0) {
-    NativeWireCodec.Wire var1 = new NativeWireCodec.Wire(Objects.requireNonNull(var0), null);
-    schema(var1);
-    var1.finish();
-    return new NativeWireCodec.Decoded(46965, var1.values, var1.fields);
+  private static void schema(NativeWireCodec.Wire wire) {
+    wire.objects("ProductList", "Apple::CashProduct", DirectPurchaseCodec::product);
   }
 
-  private static void schema(NativeWireCodec.Wire var0) {
-    var0.objects("ProductList", "Apple::CashProduct", DirectPurchaseCodec::product);
-  }
+  private static void product(NativeWireCodec.Wire wire) {
+    wire.i32("OidProduct");
+    wire.string("ProductId");
+    wire.string("ProductName");
 
-  private static void product(NativeWireCodec.Wire var0) {
-    var0.i32("OidProduct");
-    var0.string("ProductId");
-    var0.string("ProductName");
-
-    for (String var2 : List.of("Count", "UsableClass", "Price", "DiscountPrice")) {
-      var0.i32(var2);
+    for (String text : List.of("Count", "UsableClass", "Price", "DiscountPrice")) {
+      wire.i32(text);
     }
 
-    var0.u32("Category");
-    var0.objects("PackageList", "Apple::CashPackageProduct", var0x -> {
-      var0x.i32("OidProduct");
-      var0x.string("ProductId");
-      var0x.string("ProductName");
-      var0x.string("Grade");
-      var0x.i32("ExpireProduct");
-      var0x.i32("Count");
-    });
-    var0.objects("RelationList", "Apple::CashRelationProductSimple", var0x -> {
-      var0x.i32("OidProduct");
-      var0x.string("ProductId");
-      var0x.string("ProductName");
+    wire.u32("Category");
+    wire.objects(
+        "PackageList",
+        "Apple::CashPackageProduct",
+        inputWire -> {
+          inputWire.i32("OidProduct");
+          inputWire.string("ProductId");
+          inputWire.string("ProductName");
+          inputWire.string("Grade");
+          inputWire.i32("ExpireProduct");
+          inputWire.i32("Count");
+        });
+    wire.objects(
+        "RelationList",
+        "Apple::CashRelationProductSimple",
+        localWire -> {
+          localWire.i32("OidProduct");
+          localWire.string("ProductId");
+          localWire.string("ProductName");
 
-      for (String var2x : List.of("ExpireProduct", "Count", "Price", "DiscountPrice", "DiscountRate")) {
-        var0x.i32(var2x);
-      }
-    });
+          for (String currentText :
+              List.of("ExpireProduct", "Count", "Price", "DiscountPrice", "DiscountRate")) {
+            localWire.i32(currentText);
+          }
+        });
 
-    for (String var5 : List.of("ExpireProduct", "KpointLimit", "AccountMaxQuantity", "PurchaseInterval")) {
-      var0.i32(var5);
+    for (String localText :
+        List.of("ExpireProduct", "KpointLimit", "AccountMaxQuantity", "PurchaseInterval")) {
+      wire.i32(localText);
     }
 
-    var0.date("SalePeriod");
+    wire.date("SalePeriod");
 
-    for (String var6 : List.of(
-      "IsRefundable", "IsPresentable", "IsCashUsable", "IsKPointUsable", "IsMileageUsable", "IsGoldUsable", "IsRelationProductSortDesc"
-    )) {
-      var0.bool8(var6);
+    for (String text2 :
+        List.of(
+            "IsRefundable",
+            "IsPresentable",
+            "IsCashUsable",
+            "IsKPointUsable",
+            "IsMileageUsable",
+            "IsGoldUsable",
+            "IsRelationProductSortDesc")) {
+      wire.bool8(text2);
     }
 
-    var0.u32("ProductType");
-    var0.u32("ProductTag");
-    var0.i32("LimitProductCount");
-    var0.i32("SoldCount");
-    var0.u32("OrderCategory");
-    var0.string("LimitWeek");
-    var0.string("LimitTime");
-    var0.bool8("IsBuyableVip");
+    wire.u32("ProductType");
+    wire.u32("ProductTag");
+    wire.i32("LimitProductCount");
+    wire.i32("SoldCount");
+    wire.u32("OrderCategory");
+    wire.string("LimitWeek");
+    wire.string("LimitTime");
+    wire.bool8("IsBuyableVip");
   }
 }

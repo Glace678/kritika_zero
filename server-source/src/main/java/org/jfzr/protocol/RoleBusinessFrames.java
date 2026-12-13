@@ -35,660 +35,921 @@ import org.jfzr.session.Session;
 public final class RoleBusinessFrames {
   private final GameContext ctx;
 
-  public RoleBusinessFrames(GameContext var1) {
-    this.ctx = Objects.requireNonNull(var1);
+  public RoleBusinessFrames(GameContext gameContext) {
+    this.ctx = Objects.requireNonNull(gameContext);
   }
 
-  public static boolean supports(int var0) {
-    return Set.of(15240, 15724, 56648, 2862, 3064).contains(var0) || RolePartialNativeCodec.OPCODES.contains(var0);
+  public static boolean supports(int supportsIndex) {
+    return Set.of(15240, 15724, 56648, 2862, 3064).contains(supportsIndex)
+        || RolePartialNativeCodec.OPCODES.contains(supportsIndex);
   }
 
-  public RoleBusinessFrames.Scene scene(Session var1, float[] var2) {
-    if (var1 != null && var1.characterId() > 0 && var2 != null && var2.length == 3) {
-      int var3 = this.ctx.sessions().sceneSerial(var1);
-
-      HashMap var4 = new HashMap();
-
-      try (
-        Connection var6 = this.ctx.database().open();
-        Statement var7 = var6.createStatement();
-        ResultSet var8 = var7.executeQuery("SELECT key,value FROM role_protocol_scene_rule");
-      ) {
-        while (var8.next()) {
-          var4.put(var8.getString(1), var8.getString(2));
-        }
-      } catch (SQLException var24) {
-        throw new IllegalStateException("Read player scene rules failed", var24);
-      }
-
-      float[] var26 = new float[]{Float.parseFloat(rule(var4, "scale_x")), Float.parseFloat(rule(var4, "scale_y")), Float.parseFloat(rule(var4, "scale_z"))};
-
-      try (
-        Connection var27 = this.ctx.database().open();
-        PreparedStatement var28 = var27.prepareStatement(
-          "SELECT ci.Scale FROM game_character ch JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE ch.id=? ORDER BY ci.row_id LIMIT 1"
-        );
-      ) {
-        var28.setLong(1, (long)var1.characterId());
-
-        try (ResultSet var29 = var28.executeQuery()) {
-          if (!var29.next()) {
-            throw new IllegalArgumentException("Unknown scene character");
-          }
-
-          String var9 = var29.getString(1);
-          if (var9 != null && !var9.isBlank()) {
-            double[] var10 = SdbSectorReader.parseVec(var9);
-            if (var10 == null || var10.length != 3) {
-              throw new IllegalStateException("Invalid ClassInfo.Scale");
-            }
-
-            var26 = new float[]{(float)var10[0], (float)var10[1], (float)var10[2]};
-          }
-        }
-      } catch (SQLException var20) {
-        throw new IllegalStateException("Read class scene scale failed", var20);
-      }
-
-      return new RoleBusinessFrames.Scene(
-        var3,
-        Integer.parseUnsignedInt(rule(var4, "object_type")),
-        Integer.parseUnsignedInt(rule(var4, "collision_group")),
-        rule(var4, "team"),
-        var2[0],
-        var2[1],
-        var2[2],
-        Float.parseFloat(rule(var4, "direction_x")),
-        Float.parseFloat(rule(var4, "direction_y")),
-        Float.parseFloat(rule(var4, "direction_z")),
-        var26[0],
-        var26[1],
-        var26[2],
-        ThreadLocalRandom.current().nextInt(),
-        true,
-        var1.villageEntry()
-      );
-    } else {
+  public RoleBusinessFrames.Scene scene(Session clientSession, float[] floatArray) {
+    if (clientSession == null
+        || clientSession.characterId() <= 0
+        || floatArray == null
+        || floatArray.length != 3) {
       throw new IllegalArgumentException("Missing scene character/position");
     }
+    int sceneSerial = this.ctx.sessions().sceneSerial(clientSession);
+    Map<String, String> lookup = sceneRules();
+    float[] currentFloatArray =
+        new float[] {
+          Float.parseFloat(rule(lookup, "scale_x")),
+          Float.parseFloat(rule(lookup, "scale_y")),
+          Float.parseFloat(rule(lookup, "scale_z"))
+        };
+
+    currentFloatArray = sceneClassScale(clientSession, currentFloatArray);
+    return new RoleBusinessFrames.Scene(
+        sceneSerial,
+        Integer.parseUnsignedInt(rule(lookup, "object_type")),
+        Integer.parseUnsignedInt(rule(lookup, "collision_group")),
+        rule(lookup, "team"),
+        floatArray[0],
+        floatArray[1],
+        floatArray[2],
+        Float.parseFloat(rule(lookup, "direction_x")),
+        Float.parseFloat(rule(lookup, "direction_y")),
+        Float.parseFloat(rule(lookup, "direction_z")),
+        currentFloatArray[0],
+        currentFloatArray[1],
+        currentFloatArray[2],
+        ThreadLocalRandom.current().nextInt(),
+        true,
+        clientSession.villageEntry());
   }
 
-  private static String rule(Map<String, String> var0, String var1) {
-    String var2 = (String)var0.get(var1);
-    if (var2 != null && !var2.isBlank()) {
-      return var2;
+  private Map<String, String> sceneRules() {
+    Map<String, String> lookup = new HashMap<>();
+
+    try (Connection connection = this.ctx.database().open();
+        Statement statement = connection.createStatement();
+        ResultSet rows =
+            statement.executeQuery("SELECT key,value FROM role_protocol_scene_rule"); ) {
+      while (rows.next()) {
+        lookup.put(rows.getString(1), rows.getString(2));
+      }
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read player scene rules failed", sqlFailure);
+    }
+
+    return lookup;
+  }
+
+  private float[] sceneClassScale(Session clientSession, float[] currentFloatArray) {
+    try (Connection currentConnection = this.ctx.database().open();
+        PreparedStatement findGameCharacter =
+            currentConnection.prepareStatement(
+                "SELECT ci.Scale FROM game_character ch JOIN ClassInfo ci ON CAST(ci.ClassType AS"
+                    + " INTEGER)=ch.class_id WHERE ch.id=? ORDER BY ci.row_id LIMIT 1"); ) {
+      findGameCharacter.setLong(1, (long) clientSession.characterId());
+
+      try (ResultSet currentRows = findGameCharacter.executeQuery()) {
+        if (!currentRows.next()) {
+          throw new IllegalArgumentException("Unknown scene character");
+        }
+
+        String text = currentRows.getString(1);
+        if (text != null && !text.isBlank()) {
+          double[] amounts = SdbSectorReader.parseVec(text);
+          if (amounts == null || amounts.length != 3) {
+            throw new IllegalStateException("Invalid ClassInfo.Scale");
+          }
+
+          currentFloatArray =
+              new float[] {(float) amounts[0], (float) amounts[1], (float) amounts[2]};
+        }
+      }
+    } catch (SQLException currentSqlFailure) {
+      throw new IllegalStateException("Read class scene scale failed", currentSqlFailure);
+    }
+
+    return currentFloatArray;
+  }
+
+  private static String rule(Map<String, String> lookup, String ruleKey) {
+    String text = (String) lookup.get(ruleKey);
+    if (text != null && !text.isBlank()) {
+      return text;
     } else {
-      throw new IllegalStateException("Missing player scene rule " + var1);
+      throw new IllegalStateException("Missing player scene rule " + ruleKey);
     }
   }
 
-  public RoleBusinessFrames.Snapshot snapshot(String var1, CharacterDao.Character var2, boolean var3) {
-    return this.snapshot(var1, var2, var3, true);
+  public RoleBusinessFrames.Snapshot snapshot(
+      String snapshotKey, CharacterDao.Character inputCharacter, boolean enabled) {
+    return this.snapshot(snapshotKey, inputCharacter, enabled, true);
   }
 
-  public RoleBusinessFrames.Snapshot listSnapshot(String var1, CharacterDao.Character var2, boolean var3) {
-    return this.snapshot(var1, var2, var3, false);
+  public RoleBusinessFrames.Snapshot listSnapshot(
+      String listSnapshotKey, CharacterDao.Character inputCharacter, boolean enabled) {
+    return this.snapshot(listSnapshotKey, inputCharacter, enabled, false);
   }
 
-  private RoleBusinessFrames.Snapshot snapshot(String var1, CharacterDao.Character var2, boolean var3, boolean var4) {
-    Objects.requireNonNull(var2);
-    if (var1 != null && !var1.isBlank()) {
-      String var5 = this.ctx.classCodeOf(var2.classId());
-      EquipmentSnapshot var6 = this.ctx.equipment().snapshot(var2.id());
-      Map var7 = this.ctx.playerStatuses().calculate(var5, var2.level(), var6).values();
-      VipEffectsDao.Active var8 = new VipEffectsDao(this.ctx.database()).activeForCharacter(var2.id());
-
-      try {
-        RoleBusinessFrames.Snapshot var26;
-        try (Connection var9 = this.ctx.database().open()) {
-          long var10 = ensureIdentity(var9, var2.id());
-          Map var12 = metadata(var9, var2.id());
-
-          String var13;
-          String var14;
-          int var15;
-          try (PreparedStatement var16 = var9.prepareStatement(
-              "SELECT ActionListId,StageDefaultActionId,VillageDefaultActionId,DefaultCustomizing_SelectedSkinColorIndex FROM ClassInfo WHERE Id=? ORDER BY row_id LIMIT 1"
-            )) {
-            var16.setString(1, var5);
-
-            try (ResultSet var17 = var16.executeQuery()) {
-              if (!var17.next()) {
-                throw new IllegalStateException("Missing class definition " + var5);
-              }
-
-              var13 = var17.getString(1);
-              var14 = var17.getString(var3 ? 3 : 2);
-              var15 = var17.getInt(4);
-            }
-          }
-
-          Map var34 = this.customizing(var9, var2, var15);
-          Map var35 = configured(var9, var2.id(), "Dynamic", RoleProtocolDefaults.dynamic());
-          var35.put("GameLv", (long)var2.level());
-          var35.put("GameXp", var2.exp());
-          var35.put("Gold", var2.gold());
-          var35.put("SlotIndex", (long)var2.slot());
-          var35.putAll(GuildSync.dynamic(this.ctx, var2.id()));
-          var35.put("ResurrectionStoneCount", var12.get("revive_stone"));
-          var35.put("ResurrectionStoneCount_Daily", var12.get("revive_stone_daily"));
-          var35.put("ResurrectionStoneCount_PcCafe", var12.get("revive_stone_pccafe"));
-          var35.put("IsVip", var8.membership() ? 1L : 0L);
-          var35.put("InventoryExpandLevel", (long)new InventoryCapacityDao(this.ctx.database()).state(var2.id()).wireLevel());
-          SessionValuesDao.Fatigue var18 = new SessionValuesDao(this.ctx.database()).fatigue(var2.id(), var8);
-          var35.put("Fatigue", (long)var18.base());
-          var35.put("MembershipFatigue", (long)var18.membership());
-          var35.put("SpentFatigue", (long)var18.spent());
-          CharacterProgressDao.Progress var19 = this.ctx.progress().find(var2.id());
-          if (var19 != null) {
-            var35.put("RecentBaseVillageId", Objects.toString(var19.currentVillage(), ""));
-          }
-
-          var35.put("ResetDaily", date(var12.get("daily_time")));
-          var35.put("LastUpdateTime", date(var12.get("updated_at")));
-          CharacterProgressionDao.State var20 = this.ctx.progression().state(var2.id());
-          var35.put("GameSps", List.of(m("Value", (long)var20.skillPoints()), m("Value", 0L)));
-          long var21 = (long)new StageCombatPowerCalculator(this.ctx.database()).calculate(var5, var2.level(), var7);
-          var35.put("VillageDps", var21);
-          var35.put("MaxVillageDps", var21);
-          Map var23 = m(
-            "PlayerName",
-            var2.name(),
-            "PlayerSerial",
-            var10,
-            "PlayerGender",
-            gender(((Number)var12.get("gender")).intValue()),
-            "ClassType",
-            var5,
-            "CreatedDateTime",
-            date(var12.get("created_at")),
-            "DeletedDateTime",
-            date(var12.get("delete_at")),
-            "IsDeleted",
-            var12.get("delete_at") == null ? 0L : 1L
-          );
-          Map var24 = configured(var9, var2.id(), "Etc", RoleProtocolDefaults.etc());
-          var24.put("CustomizingData", var34);
-          if (this.ctx.database().solo().enabled()) {
-            var24.put("VisibleAvatar", org.jfzr.feature.WearPreferences.avatar(this.ctx.database(), var2.id()));
-            var35.put("HiddenEquipments", org.jfzr.feature.WearPreferences.hidden(this.ctx.database(), var2.id()));
-          }
-          TreeSet var25 = new TreeSet<>(this.ctx.tutorials().state(var2.id()).markers());
-          var25.addAll(this.ctx.features().db().suppressedTutorialNotices());
-          var24.put("Tutorials", var25.stream().map(var0 -> m("Value", var0)).toList());
-          var26 = new RoleBusinessFrames.Snapshot(
-            var1,
-            var2,
-            var6,
-            var5,
-            var13,
-            var14,
-            var10,
-            var23,
-            var35,
-            var34,
-            var7,
-            var4 ? this.skills(var2.id(), var5) : List.of(),
-            this.groups(var9, var6),
-            var24,
-            var8
-          );
-        }
-
-        return var26;
-      } catch (SQLException var33) {
-        throw new IllegalStateException("Read role business snapshot failed", var33);
-      }
-    } else {
+  private RoleBusinessFrames.Snapshot snapshot(
+      String snapshotKey,
+      CharacterDao.Character inputCharacter,
+      boolean enabled,
+      boolean inputEnabled) {
+    Objects.requireNonNull(inputCharacter);
+    if (snapshotKey == null || snapshotKey.isBlank()) {
       throw new IllegalArgumentException("Missing account");
     }
+    String classCodeOf = this.ctx.classCodeOf(inputCharacter.classId());
+    EquipmentSnapshot equipmentSnapshot = this.ctx.equipment().snapshot(inputCharacter.id());
+    Map lookup =
+        this.ctx
+            .playerStatuses()
+            .calculate(classCodeOf, inputCharacter.level(), equipmentSnapshot)
+            .values();
+    VipEffectsDao.Active active =
+        new VipEffectsDao(this.ctx.database()).activeForCharacter(inputCharacter.id());
+
+    try (Connection connection = this.ctx.database().open()) {
+      return readSnapshot(
+          connection,
+          snapshotKey,
+          inputCharacter,
+          enabled,
+          inputEnabled,
+          classCodeOf,
+          equipmentSnapshot,
+          lookup,
+          active);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read role business snapshot failed", sqlFailure);
+    }
   }
 
-  public List<Packet> listFive(RoleBusinessFrames.Snapshot var1) {
+  private record ClassPresentation(String actionList, String defaultAction, int skinIndex) {}
+
+  private RoleBusinessFrames.Snapshot readSnapshot(
+      Connection connection,
+      String snapshotKey,
+      CharacterDao.Character inputCharacter,
+      boolean enabled,
+      boolean inputEnabled,
+      String classCodeOf,
+      EquipmentSnapshot equipmentSnapshot,
+      Map<String, Double> lookup,
+      VipEffectsDao.Active active)
+      throws SQLException {
+    long currentEnsureIdentity = ensureIdentity(connection, inputCharacter.id());
+    Map<String, Object> currentLookup = metadata(connection, inputCharacter.id());
+    ClassPresentation appearance = classPresentation(connection, classCodeOf, enabled);
+    Map<String, Object> localLookup =
+        this.customizing(connection, inputCharacter, appearance.skinIndex());
+    Map<String, Object> lookup2 =
+        dynamicValues(connection, inputCharacter, classCodeOf, lookup, currentLookup, active);
+    Map<String, Object> lookup3 =
+        staticValues(inputCharacter, classCodeOf, currentEnsureIdentity, currentLookup);
+    Map<String, Object> lookup4 = extraValues(connection, inputCharacter, localLookup, lookup2);
+    return new RoleBusinessFrames.Snapshot(
+        snapshotKey,
+        inputCharacter,
+        equipmentSnapshot,
+        classCodeOf,
+        appearance.actionList(),
+        appearance.defaultAction(),
+        currentEnsureIdentity,
+        lookup3,
+        lookup2,
+        localLookup,
+        lookup,
+        inputEnabled ? this.skills(inputCharacter.id(), classCodeOf) : List.of(),
+        this.groups(connection, equipmentSnapshot),
+        lookup4,
+        active);
+  }
+
+  private static ClassPresentation classPresentation(
+      Connection connection, String classCodeOf, boolean enabled) throws SQLException {
+    try (PreparedStatement findClassInfo =
+        connection.prepareStatement(
+            "SELECT"
+                + " ActionListId,StageDefaultActionId,VillageDefaultActionId,"
+                + "DefaultCustomizing_SelectedSkinColorIndex"
+                + " FROM ClassInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
+      findClassInfo.setString(1, classCodeOf);
+
+      try (ResultSet rows = findClassInfo.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalStateException("Missing class definition " + classCodeOf);
+        }
+
+        return new ClassPresentation(
+            rows.getString(1), rows.getString(enabled ? 3 : 2), rows.getInt(4));
+      }
+    }
+  }
+
+  private Map<String, Object> dynamicValues(
+      Connection connection,
+      CharacterDao.Character inputCharacter,
+      String classCodeOf,
+      Map<String, Double> lookup,
+      Map<String, Object> currentLookup,
+      VipEffectsDao.Active active)
+      throws SQLException {
+    Map<String, Object> lookup2 =
+        configured(connection, inputCharacter.id(), "Dynamic", RoleProtocolDefaults.dynamic());
+    lookup2.put("GameLv", (long) inputCharacter.level());
+    lookup2.put("GameXp", inputCharacter.exp());
+    lookup2.put("Gold", inputCharacter.gold());
+    lookup2.put("SlotIndex", (long) inputCharacter.slot());
+    lookup2.putAll(GuildSync.dynamic(this.ctx, inputCharacter.id()));
+    lookup2.put("ResurrectionStoneCount", currentLookup.get("revive_stone"));
+    lookup2.put("ResurrectionStoneCount_Daily", currentLookup.get("revive_stone_daily"));
+    lookup2.put("ResurrectionStoneCount_PcCafe", currentLookup.get("revive_stone_pccafe"));
+    lookup2.put("IsVip", active.membership() ? 1L : 0L);
+    lookup2.put(
+        "InventoryExpandLevel",
+        (long)
+            new InventoryCapacityDao(this.ctx.database()).state(inputCharacter.id()).wireLevel());
+    SessionValuesDao.Fatigue fatigue =
+        new SessionValuesDao(this.ctx.database()).fatigue(inputCharacter.id(), active);
+    lookup2.put("Fatigue", (long) fatigue.base());
+    lookup2.put("MembershipFatigue", (long) fatigue.membership());
+    lookup2.put("SpentFatigue", (long) fatigue.spent());
+    CharacterProgressDao.Progress progress = this.ctx.progress().find(inputCharacter.id());
+    if (progress != null) {
+      lookup2.put("RecentBaseVillageId", Objects.toString(progress.currentVillage(), ""));
+    }
+
+    lookup2.put("ResetDaily", date(currentLookup.get("daily_time")));
+    lookup2.put("LastUpdateTime", date(currentLookup.get("updated_at")));
+    CharacterProgressionDao.State state = this.ctx.progression().state(inputCharacter.id());
+    lookup2.put("GameSps", List.of(m("Value", (long) state.skillPoints()), m("Value", 0L)));
+    long identifier =
+        (long)
+            new StageCombatPowerCalculator(this.ctx.database())
+                .calculate(classCodeOf, inputCharacter.level(), lookup);
+    lookup2.put("VillageDps", identifier);
+    lookup2.put("MaxVillageDps", identifier);
+    return lookup2;
+  }
+
+  private static Map<String, Object> staticValues(
+      CharacterDao.Character inputCharacter,
+      String classCodeOf,
+      long currentEnsureIdentity,
+      Map<String, Object> currentLookup) {
+    return m(
+        "PlayerName",
+        inputCharacter.name(),
+        "PlayerSerial",
+        currentEnsureIdentity,
+        "PlayerGender",
+        gender(((Number) currentLookup.get("gender")).intValue()),
+        "ClassType",
+        classCodeOf,
+        "CreatedDateTime",
+        date(currentLookup.get("created_at")),
+        "DeletedDateTime",
+        date(currentLookup.get("delete_at")),
+        "IsDeleted",
+        currentLookup.get("delete_at") == null ? 0L : 1L);
+  }
+
+  private Map<String, Object> extraValues(
+      Connection connection,
+      CharacterDao.Character inputCharacter,
+      Map<String, Object> localLookup,
+      Map<String, Object> lookup2)
+      throws SQLException {
+    Map<String, Object> lookup4 =
+        configured(connection, inputCharacter.id(), "Etc", RoleProtocolDefaults.etc());
+    lookup4.put("CustomizingData", localLookup);
+    if (this.ctx.database().solo().enabled()) {
+      lookup4.put(
+          "VisibleAvatar",
+          org.jfzr.feature.WearPreferences.avatar(this.ctx.database(), inputCharacter.id()));
+      lookup2.put(
+          "HiddenEquipments",
+          org.jfzr.feature.WearPreferences.hidden(this.ctx.database(), inputCharacter.id()));
+    }
+    TreeSet sortedMembers =
+        new TreeSet<>(this.ctx.tutorials().state(inputCharacter.id()).markers());
+    sortedMembers.addAll(this.ctx.features().db().suppressedTutorialNotices());
+    lookup4.put(
+        "Tutorials", sortedMembers.stream().map(inputValue -> m("Value", inputValue)).toList());
+    return lookup4;
+  }
+
+  public List<Packet> listFive(RoleBusinessFrames.Snapshot inputSnapshot) {
     return List.of(
-      new Packet(15240, this.staticBytes(var1)),
-      new Packet(15724, RoleDynamicNativeCodec.encode(identity(var1, "DynamicInfo", var1.dynamicInfo))),
-      new Packet(56648, EquipmentBuilder.build(var1.account, var1.character.name(), var1.equipment)),
-      new Packet(48117, RolePartialNativeCodec.encode(48117, identity(var1, "EquipItems", var1.equipmentGroups, "EquipmentSets", List.of()))),
-      new Packet(16326, RolePartialNativeCodec.encode(16326, withIdentity(var1, var1.etc)))
-    );
+        new Packet(15240, this.staticBytes(inputSnapshot)),
+        new Packet(
+            15724,
+            RoleDynamicNativeCodec.encode(
+                identity(inputSnapshot, "DynamicInfo", inputSnapshot.dynamicInfo))),
+        new Packet(
+            56648,
+            EquipmentBuilder.build(
+                inputSnapshot.account, inputSnapshot.character.name(), inputSnapshot.equipment)),
+        new Packet(
+            48117,
+            RolePartialNativeCodec.encode(
+                48117,
+                identity(
+                    inputSnapshot,
+                    "EquipItems",
+                    inputSnapshot.equipmentGroups,
+                    "EquipmentSets",
+                    List.of()))),
+        new Packet(
+            16326,
+            RolePartialNativeCodec.encode(16326, withIdentity(inputSnapshot, inputSnapshot.etc))));
   }
 
-  public Packet byOpcode(RoleBusinessFrames.Snapshot var1, int var2) {
-    switch (var2) {
+  public Packet byOpcode(RoleBusinessFrames.Snapshot inputSnapshot, int byOpcodeIndex) {
+    switch (byOpcodeIndex) {
       case 15240:
-        return new Packet(var2, this.staticBytes(var1));
+        return new Packet(byOpcodeIndex, this.staticBytes(inputSnapshot));
       case 15724:
-        return new Packet(var2, RoleDynamicNativeCodec.encode(identity(var1, "DynamicInfo", var1.dynamicInfo)));
+        return new Packet(
+            byOpcodeIndex,
+            RoleDynamicNativeCodec.encode(
+                identity(inputSnapshot, "DynamicInfo", inputSnapshot.dynamicInfo)));
       case 16326:
-        return new Packet(var2, RolePartialNativeCodec.encode(var2, withIdentity(var1, var1.etc)));
+        return new Packet(
+            byOpcodeIndex,
+            RolePartialNativeCodec.encode(
+                byOpcodeIndex, withIdentity(inputSnapshot, inputSnapshot.etc)));
       case 48117:
-        return new Packet(var2, RolePartialNativeCodec.encode(var2, identity(var1, "EquipItems", var1.equipmentGroups, "EquipmentSets", List.of())));
+        return new Packet(
+            byOpcodeIndex,
+            RolePartialNativeCodec.encode(
+                byOpcodeIndex,
+                identity(
+                    inputSnapshot,
+                    "EquipItems",
+                    inputSnapshot.equipmentGroups,
+                    "EquipmentSets",
+                    List.of())));
       case 56648:
-        return new Packet(var2, EquipmentBuilder.build(var1.account, var1.character.name(), var1.equipment));
+        return new Packet(
+            byOpcodeIndex,
+            EquipmentBuilder.build(
+                inputSnapshot.account, inputSnapshot.character.name(), inputSnapshot.equipment));
       default:
-        if (var2 == 2862) {
-          return new Packet(var2, QuestBusinessPackets.login(var1.account, var1.character.name(), this.ctx.quests().snapshot(var1.character.id())));
-        } else if (var2 == 3064) {
-          return new Packet(var2, StageLicenseCodec.partial(var1.account, var1.character.name(), this.ctx.stageLicenses().refresh(var1.character.id())));
+        if (byOpcodeIndex == 2862) {
+          return new Packet(
+              byOpcodeIndex,
+              QuestBusinessPackets.login(
+                  inputSnapshot.account,
+                  inputSnapshot.character.name(),
+                  this.ctx.quests().snapshot(inputSnapshot.character.id())));
+        } else if (byOpcodeIndex == 3064) {
+          return new Packet(
+              byOpcodeIndex,
+              StageLicenseCodec.partial(
+                  inputSnapshot.account,
+                  inputSnapshot.character.name(),
+                  this.ctx.stageLicenses().refresh(inputSnapshot.character.id())));
         } else {
           return new Packet(
-            var2,
-            RolePartialNativeCodec.encode(
-              var2,
-              withIdentity(
-                var1,
-                switch (var2) {
-                  case 8002 -> m("SelectedTitles", this.selectedTitleValues(var1));
-                  case 16947 -> m(
-                  "DailyTodoAchievement", m("DayPoint", 0L, "WeekPoint", 0L, "WeekReward", 0L, "UserResetCount", 0L, "IsWeeklyRewardReceived", 0L)
-                );
-                  case 31904 -> m("Contracts", List.of(), "ItemEffectPeriods", List.of());
-                  case 39371 -> m("TitleActiveCondition", List.of(), "CurrentPage", 0L, "TotalPage", 0L);
-                  case 53848 -> m("Buffs", m("List", List.of(), "NextSerial", 0L));
-                  case 53959 -> m("Skills", var1.skills);
-                  case 58553 -> m("QuickSlots", this.quickSlots(var1), "AvatarQuickSlots", List.of(), "DamageFontInfo", List.of());
-                  case 62307 -> m(
-                  "Friends",
-                  List.of(),
-                  "MyRankInfo",
-                  m("RankValue1", 0L, "RankValue2", 0L, "LastUpdateDate", RoleProtocolDefaults.micros(LocalDateTime.now())),
-                  "SentRequests",
-                  List.of(),
-                  "ReceivedRequests",
-                  List.of(),
-                  "BlockingFriends",
-                  List.of()
-                );
-                  default -> RolePartialNativeCodec.emptyValues(var2);
-                }
-              )
-            )
-          );
+              byOpcodeIndex,
+              RolePartialNativeCodec.encode(
+                  byOpcodeIndex,
+                  withIdentity(inputSnapshot, partialOpcodeFields(inputSnapshot, byOpcodeIndex))));
         }
     }
   }
 
-  private byte[] staticBytes(RoleBusinessFrames.Snapshot var1) {
-    Map var2 = var1.staticInfo;
+  private Map<String, Object> partialOpcodeFields(
+      RoleBusinessFrames.Snapshot inputSnapshot, int byOpcodeIndex) {
+    return switch (byOpcodeIndex) {
+      case 8002 -> m("SelectedTitles", this.selectedTitleValues(inputSnapshot));
+      case 16947 ->
+          m(
+              "DailyTodoAchievement",
+              m(
+                  "DayPoint",
+                  0L,
+                  "WeekPoint",
+                  0L,
+                  "WeekReward",
+                  0L,
+                  "UserResetCount",
+                  0L,
+                  "IsWeeklyRewardReceived",
+                  0L));
+      case 31904 -> m("Contracts", List.of(), "ItemEffectPeriods", List.of());
+      case 39371 -> m("TitleActiveCondition", List.of(), "CurrentPage", 0L, "TotalPage", 0L);
+      case 53848 -> m("Buffs", m("List", List.of(), "NextSerial", 0L));
+      case 53959 -> m("Skills", inputSnapshot.skills);
+      case 58553 ->
+          m(
+              "QuickSlots",
+              this.quickSlots(inputSnapshot),
+              "AvatarQuickSlots",
+              List.of(),
+              "DamageFontInfo",
+              List.of());
+      case 62307 ->
+          m(
+              "Friends",
+              List.of(),
+              "MyRankInfo",
+              m(
+                  "RankValue1",
+                  0L,
+                  "RankValue2",
+                  0L,
+                  "LastUpdateDate",
+                  RoleProtocolDefaults.micros(LocalDateTime.now())),
+              "SentRequests",
+              List.of(),
+              "ReceivedRequests",
+              List.of(),
+              "BlockingFriends",
+              List.of());
+      default -> RolePartialNativeCodec.emptyValues(byOpcodeIndex);
+    };
+  }
+
+  private byte[] staticBytes(RoleBusinessFrames.Snapshot inputSnapshot) {
+    Map lookup = inputSnapshot.staticInfo;
     return RoleStaticCodec.encode(
-      new RoleStaticCodec.Partial(
-        var1.account,
-        new RoleStaticCodec.StaticInfo(
-          var1.character.name(),
-          var1.playerSerial,
-          (String)var2.get("PlayerGender"),
-          var1.classCode,
-          (Long)var2.get("CreatedDateTime"),
-          (Long)var2.get("DeletedDateTime"),
-          ((Number)var2.get("IsDeleted")).longValue() != 0L
-        )
-      )
-    );
+        new RoleStaticCodec.Partial(
+            inputSnapshot.account,
+            new RoleStaticCodec.StaticInfo(
+                inputSnapshot.character.name(),
+                inputSnapshot.playerSerial,
+                (String) lookup.get("PlayerGender"),
+                inputSnapshot.classCode,
+                (Long) lookup.get("CreatedDateTime"),
+                (Long) lookup.get("DeletedDateTime"),
+                ((Number) lookup.get("IsDeleted")).longValue() != 0L)));
   }
 
-  public Packet scenePlayer(RoleBusinessFrames.Snapshot var1, RoleBusinessFrames.Scene var2) {
-    Map var3 = m(
-      "Serial",
-      Integer.toUnsignedLong(var2.actorSerial),
-      "ActionListId",
-      var1.actionList,
-      "ActorId",
-      var1.character.name(),
-      "Position",
-      vec(var2.x, var2.y, var2.z),
-      "Direction",
-      vec(var2.dx, var2.dy, var2.dz),
-      "Scale",
-      vec(var2.sx, var2.sy, var2.sz),
-      "ObjectType",
-      Integer.toUnsignedLong(var2.objectType),
-      "Buffs",
-      m("List", List.of(), "NextSerial", 0L),
-      "DefaultActionId",
-      var1.defaultAction,
-      "RandomSeed",
-      Integer.toUnsignedLong(var2.randomSeed),
-      "Team",
-      var2.team,
-      "Level",
-      (long)var1.character.level(),
-      "CollisionGroup",
-      Integer.toUnsignedLong(var2.collisionGroup),
-      "IsControllable",
-      1L,
-      "Hp",
-      maximum(var1, "MaxHp"),
-      "MaxHp",
-      maximum(var1, "MaxHp"),
-      "IsDead",
-      0L,
-      "Mp",
-      maximum(var1, "MaxMp"),
-      "MaxMp",
-      maximum(var1, "MaxMp"),
-      "PlayerSerial",
-      var1.playerSerial,
-      "ClassType",
-      var1.classCode,
-      "CustomizingData",
-      var1.customizing,
-      "TierAttackPower",
-      0L,
-      "IsAwaken",
-      0L,
-      "AwakeningPoints",
-      var1.dynamicInfo.get("AwakeningPoints"),
-      "GameSps",
-      var1.dynamicInfo.get("GameSps"),
-      "GameOverClockSps",
-      var1.dynamicInfo.get("GameOverClockSps"),
-      "SelectedTitleIds",
-      this.selectedTitleIds(var1),
-      "PetSerials",
-      List.of(),
-      "VehicleHash",
-      0L,
-      "VehicleSerial",
-      0L,
-      "BaseStatusSkillLevel",
-      this.mastery(var1.character.id()),
-      "IsOvercome",
-      0L,
-      "CatalapisExModeUseCount",
-      0L,
-      "IsBaseStatusChangedByBuff",
-      0L,
-      "TransformNpcHash",
-      0L
-    );
-    Map var4 = this.businessStatuses(var1);
-    Map var5 = m(
-      "Player",
-      var3,
-      "Status",
-      var4,
-      "Skills",
-      var1.skills,
-      "MinimumEquipRenderInfos",
-      this.render(var1),
-      "IsStageMaster",
-      var2.stageMaster ? 1L : 0L,
-      "BenefitType",
-      0L,
-      "SelectedSkillTabIndex",
-      var1.dynamicInfo.get("SelectedSkillTabIndex"),
-      "IsMembership",
-      var1.vip.membership() ? 1L : 0L,
-      "SubAvatarSlots",
-      List.of(),
-      "ImprintingSlots",
-      List.of(),
-      "ItemEffectPeriods",
-      List.of(),
-      "AvatarSetVisualEffectInfos",
-      List.of(),
-      "VipStep",
-      RoleLifecycleValues.sceneVipStep(this.ctx.database(), var1.vip.step()),
-      "GraduateMentorName",
-      ""
-    );
-    return new Packet(7641, RoleScenePlayerNativeCodec.encode(var5));
+  public Packet scenePlayer(
+      RoleBusinessFrames.Snapshot inputSnapshot, RoleBusinessFrames.Scene inputScene) {
+    Map<String, Object> lookup = new LinkedHashMap<>();
+    putScenePose(lookup, inputSnapshot, inputScene);
+    putSceneProgression(lookup, inputSnapshot, inputScene);
+
+    Map currentLookup = this.businessStatuses(inputSnapshot);
+    Map localLookup =
+        m(
+            "Player",
+            lookup,
+            "Status",
+            currentLookup,
+            "Skills",
+            inputSnapshot.skills,
+            "MinimumEquipRenderInfos",
+            this.render(inputSnapshot),
+            "IsStageMaster",
+            inputScene.stageMaster ? 1L : 0L,
+            "BenefitType",
+            0L,
+            "SelectedSkillTabIndex",
+            inputSnapshot.dynamicInfo.get("SelectedSkillTabIndex"),
+            "IsMembership",
+            inputSnapshot.vip.membership() ? 1L : 0L,
+            "SubAvatarSlots",
+            List.of(),
+            "ImprintingSlots",
+            List.of(),
+            "ItemEffectPeriods",
+            List.of(),
+            "AvatarSetVisualEffectInfos",
+            List.of(),
+            "VipStep",
+            RoleLifecycleValues.sceneVipStep(this.ctx.database(), inputSnapshot.vip.step()),
+            "GraduateMentorName",
+            "");
+    return new Packet(7641, RoleScenePlayerNativeCodec.encode(localLookup));
   }
 
-  public Packet otherPlayer(RoleBusinessFrames.Snapshot var1, RoleBusinessFrames.Scene var2) {
-    Map var3 = m(
-      "Serial",
-      Integer.toUnsignedLong(var2.actorSerial),
-      "ActorId",
-      var1.character.name(),
-      "Position",
-      vec(var2.x, var2.y, var2.z),
-      "Direction",
-      m("X", var2.dx, "Z", var2.dz),
-      "ObjectType",
-      Integer.toUnsignedLong(var2.objectType),
-      "Level",
-      (long)var1.character.level(),
-      "MaxHp",
-      maximum(var1, "MaxHp"),
-      "MaxMp",
-      maximum(var1, "MaxMp"),
-      "ClassType",
-      var1.classCode,
-      "OidPlayer",
-      var1.playerSerial,
-      "PetSerials",
-      List.of(),
-      "VehicleHash",
-      0L,
-      "VehicleSerial",
-      0L,
-      "CustomizingData",
-      var1.customizing,
-      "SelectedTitleIds",
-      this.selectedTitleIds(var1),
-      "IsOvercome",
-      0L,
-      "TransformNpcHash",
-      0L
-    );
-    ArrayList var4 = new ArrayList();
-    var1.statuses
-      .forEach((var1x, var2x) -> var4.add(m("Value", m("Key", Integer.toUnsignedLong(StatusBundleCodec.statusKey(var1x)), "Value", Double.toString(var2x)))));
-    Map var5 = m(
-      "Player",
-      var3,
-      "Status",
-      var4,
-      "MinimumEquipRenderInfos",
-      this.render(var1),
-      "BenefitType",
-      0L,
-      "IsMembership",
-      var1.vip.membership() ? 1L : 0L,
-      "DisableWeaponInVillage",
-      0L,
-      "HiddenEquipments",
-      var1.dynamicInfo.get("HiddenEquipments"),
-      "SubAvatarSlots",
-      List.of(),
-      "NameDecoboard",
-      0L,
-      "SpeechBubble",
-      0L,
-      "AvatarSetVisualEffectInfos",
-      List.of(),
-      "VipStep",
-      RoleLifecycleValues.sceneVipStep(this.ctx.database(), var1.vip.step()),
-      "GraduateMentorName",
-      ""
-    );
-    return new Packet(24299, RoleOtherPlayerNativeCodec.encode(var5));
+  private void putScenePose(Map<String, Object> lookup, Snapshot inputSnapshot, Scene inputScene) {
+    lookup.putAll(
+        m(
+            "Serial",
+            Integer.toUnsignedLong(inputScene.actorSerial),
+            "ActionListId",
+            inputSnapshot.actionList,
+            "ActorId",
+            inputSnapshot.character.name(),
+            "Position",
+            vec(inputScene.x, inputScene.y, inputScene.z),
+            "Direction",
+            vec(inputScene.dx, inputScene.dy, inputScene.dz),
+            "Scale",
+            vec(inputScene.sx, inputScene.sy, inputScene.sz),
+            "ObjectType",
+            Integer.toUnsignedLong(inputScene.objectType),
+            "Buffs",
+            m("List", List.of(), "NextSerial", 0L),
+            "DefaultActionId",
+            inputSnapshot.defaultAction,
+            "RandomSeed",
+            Integer.toUnsignedLong(inputScene.randomSeed),
+            "Team",
+            inputScene.team,
+            "Level",
+            (long) inputSnapshot.character.level(),
+            "CollisionGroup",
+            Integer.toUnsignedLong(inputScene.collisionGroup),
+            "IsControllable",
+            1L,
+            "Hp",
+            maximum(inputSnapshot, "MaxHp"),
+            "MaxHp",
+            maximum(inputSnapshot, "MaxHp"),
+            "IsDead",
+            0L,
+            "Mp",
+            maximum(inputSnapshot, "MaxMp"),
+            "MaxMp",
+            maximum(inputSnapshot, "MaxMp")));
   }
 
-  public Packet created(RoleBusinessFrames.Snapshot var1) {
-    QuestDao.Snapshot var2 = this.ctx.quests().snapshot(var1.character.id());
-    if (var2.active().isEmpty() && var2.completed().isEmpty()) {
-      Map var3 = m(
-        "StaticInfo",
-        var1.staticInfo,
-        "DynamicInfo",
-        var1.dynamicInfo,
-        "Skills",
-        var1.skills,
-        "QuickSlots",
-        this.quickSlots(var1),
-        "Licenses",
-        List.of(),
-        "EquipItems",
-        var1.equipmentGroups,
-        "SubAvatarSlots",
-        List.of(),
-        "VisibleAvatars",
-        var1.etc.get("VisibleAvatar"),
-        "Inventories",
-        RoleLifecycleValues.emptyInventories(this.ctx.database()),
-        "PlayerBankItemLockInfos",
-        List.of(),
-        "AvatarBankItemLockInfos",
-        List.of(),
-        "StashItemLockInfos",
-        List.of(),
-        "Buffs",
-        m("List", List.of(), "NextSerial", 0L),
-        "AcceptedQuests",
-        List.of(),
-        "PartyAcceptedQuests",
-        List.of(),
-        "QuestsOnNoticeList",
-        List.of(),
-        "CraftsOnNoticeList",
-        List.of(),
-        "UpgradesOnNoticeList",
-        List.of(),
-        "CompletedQuests",
-        List.of(),
-        "TitleSubGroupRewardStatus",
-        List.of(),
-        "TitleSubGroupStepReward",
-        List.of(),
-        "TitleSubGroupStepRewardEventOption",
-        List.of(),
-        "ActiveTitles",
-        List.of(),
-        "SelectedTitles",
-        this.selectedTitleValues(var1),
-        "Tutorials",
-        var1.etc.get("Tutorials"),
-        "CustomizingData",
-        var1.customizing,
-        "EquipmentSets",
-        List.of(),
-        "Friends",
-        List.of(),
-        "SentRequests",
-        List.of(),
-        "ReceivedRequests",
-        List.of(),
-        "MyRankInfo",
-        m("RankValue1", 0L, "RankValue2", 0L, "LastUpdateDate", RoleProtocolDefaults.micros(LocalDateTime.now())),
-        "BlockingFriends",
-        List.of(),
-        "StageLimits",
-        List.of(),
-        "VolatileEventInfo",
-        var1.etc.get("VolatileEventInfo"),
-        "RebuyItems",
-        List.of(),
-        "AcceptedPvpMissions",
-        List.of(),
-        "AcceptedDailyToDoList",
-        List.of(),
-        "CompletedDailyToDoList",
-        List.of(),
-        "DailyTodoAchievement",
-        m("DayPoint", 0L, "WeekPoint", 0L, "WeekReward", 0L, "UserResetCount", 0L, "IsWeeklyRewardReceived", 0L),
-        "EventMissions",
-        List.of(),
-        "Abilities",
-        List.of(),
-        "RecoveredFatigues",
-        List.of(),
-        "LimitedNpcShopItems",
-        List.of(),
-        "AccountLimitedNpcShopItems",
-        List.of(),
-        "TitleStepRewardItems",
-        List.of(),
-        "DailyItemUseCounts",
-        List.of(),
-        "Contracts",
-        List.of(),
-        "ItemEffectPeriods",
-        List.of(),
-        "Imprintings",
-        List.of(),
-        "ImprintingSlots",
-        List.of(),
-        "ActiveForces",
-        List.of(),
-        "PlantInfos",
-        List.of(),
-        "CrestInfos",
-        List.of(),
-        "CustomHudOffsets",
-        List.of(),
-        "EquipSouls",
-        List.of(),
-        "AffixBoard",
-        List.of(),
-        "AffixReward",
-        List.of(),
-        "Tolerances",
-        List.of(),
-        "ToleranceMaterials",
-        List.of(),
-        "MentorInfo",
-        absentMentor(),
-        "AvatarQuickSlots",
-        List.of(),
-        "DamageFontInfo",
-        List.of(),
-        "PetStorageInfos",
-        List.of()
-      );
+  private void putSceneProgression(
+      Map<String, Object> lookup, Snapshot inputSnapshot, Scene inputScene) {
+    lookup.putAll(
+        m(
+            "PlayerSerial",
+            inputSnapshot.playerSerial,
+            "ClassType",
+            inputSnapshot.classCode,
+            "CustomizingData",
+            inputSnapshot.customizing,
+            "TierAttackPower",
+            0L,
+            "IsAwaken",
+            0L,
+            "AwakeningPoints",
+            inputSnapshot.dynamicInfo.get("AwakeningPoints"),
+            "GameSps",
+            inputSnapshot.dynamicInfo.get("GameSps"),
+            "GameOverClockSps",
+            inputSnapshot.dynamicInfo.get("GameOverClockSps"),
+            "SelectedTitleIds",
+            this.selectedTitleIds(inputSnapshot),
+            "PetSerials",
+            List.of(),
+            "VehicleHash",
+            0L,
+            "VehicleSerial",
+            0L,
+            "BaseStatusSkillLevel",
+            this.mastery(inputSnapshot.character.id()),
+            "IsOvercome",
+            0L,
+            "CatalapisExModeUseCount",
+            0L,
+            "IsBaseStatusChangedByBuff",
+            0L,
+            "TransformNpcHash",
+            0L));
+  }
 
-      for (String var5 : List.of(
-        "MarketAccountUsage",
-        "MarketCharacterUsage",
-        "CashExchangeAccountUsage",
-        "CashExchangeCharacterUsage",
-        "MailAccountUsage",
-        "MailCharacterUsage",
-        "GoldTradeAccountUsage",
-        "GoldTradeCharacterUsage",
-        "PersonalTradeUsage",
-        "ItemLockCount",
-        "IsExistOldSkills"
-      )) {
-        var3.put(var5, var1.etc.get(var5));
+  public Packet otherPlayer(
+      RoleBusinessFrames.Snapshot inputSnapshot, RoleBusinessFrames.Scene inputScene) {
+    Map<String, Object> lookup = new LinkedHashMap<>();
+    putOtherPlayerPose(lookup, inputSnapshot, inputScene);
+
+    ArrayList entries = new ArrayList();
+    inputSnapshot.statuses.forEach(
+        (otherPlayerKey, doubleValue) ->
+            entries.add(
+                m(
+                    "Value",
+                    m(
+                        "Key",
+                        Integer.toUnsignedLong(StatusBundleCodec.statusKey(otherPlayerKey)),
+                        "Value",
+                        Double.toString(doubleValue)))));
+    Map currentLookup =
+        m(
+            "Player",
+            lookup,
+            "Status",
+            entries,
+            "MinimumEquipRenderInfos",
+            this.render(inputSnapshot),
+            "BenefitType",
+            0L,
+            "IsMembership",
+            inputSnapshot.vip.membership() ? 1L : 0L,
+            "DisableWeaponInVillage",
+            0L,
+            "HiddenEquipments",
+            inputSnapshot.dynamicInfo.get("HiddenEquipments"),
+            "SubAvatarSlots",
+            List.of(),
+            "NameDecoboard",
+            0L,
+            "SpeechBubble",
+            0L,
+            "AvatarSetVisualEffectInfos",
+            List.of(),
+            "VipStep",
+            RoleLifecycleValues.sceneVipStep(this.ctx.database(), inputSnapshot.vip.step()),
+            "GraduateMentorName",
+            "");
+    return new Packet(24299, RoleOtherPlayerNativeCodec.encode(currentLookup));
+  }
+
+  private void putOtherPlayerPose(
+      Map<String, Object> lookup, Snapshot inputSnapshot, Scene inputScene) {
+    lookup.putAll(
+        m(
+            "Serial",
+            Integer.toUnsignedLong(inputScene.actorSerial),
+            "ActorId",
+            inputSnapshot.character.name(),
+            "Position",
+            vec(inputScene.x, inputScene.y, inputScene.z),
+            "Direction",
+            m("X", inputScene.dx, "Z", inputScene.dz),
+            "ObjectType",
+            Integer.toUnsignedLong(inputScene.objectType),
+            "Level",
+            (long) inputSnapshot.character.level(),
+            "MaxHp",
+            maximum(inputSnapshot, "MaxHp"),
+            "MaxMp",
+            maximum(inputSnapshot, "MaxMp"),
+            "ClassType",
+            inputSnapshot.classCode,
+            "OidPlayer",
+            inputSnapshot.playerSerial,
+            "PetSerials",
+            List.of(),
+            "VehicleHash",
+            0L,
+            "VehicleSerial",
+            0L,
+            "CustomizingData",
+            inputSnapshot.customizing,
+            "SelectedTitleIds",
+            this.selectedTitleIds(inputSnapshot),
+            "IsOvercome",
+            0L,
+            "TransformNpcHash",
+            0L));
+  }
+
+  public Packet created(RoleBusinessFrames.Snapshot inputSnapshot) {
+    QuestDao.Snapshot currentSnapshot = this.ctx.quests().snapshot(inputSnapshot.character.id());
+    if (currentSnapshot.active().isEmpty() && currentSnapshot.completed().isEmpty()) {
+      Map<String, Object> lookup = new LinkedHashMap<>();
+      putNewRoleInventory(lookup, inputSnapshot);
+      putNewRoleQuestAndSocialFields(lookup, inputSnapshot);
+      putNewRoleMissionAndUsageFields(lookup, inputSnapshot);
+      putNewRoleLateGameFields(lookup, inputSnapshot);
+
+      for (String text :
+          List.of(
+              "MarketAccountUsage",
+              "MarketCharacterUsage",
+              "CashExchangeAccountUsage",
+              "CashExchangeCharacterUsage",
+              "MailAccountUsage",
+              "MailCharacterUsage",
+              "GoldTradeAccountUsage",
+              "GoldTradeCharacterUsage",
+              "PersonalTradeUsage",
+              "ItemLockCount",
+              "IsExistOldSkills")) {
+        lookup.put(text, inputSnapshot.etc.get(text));
       }
 
-      return new Packet(1230, RolePlayerInfoNativeCodec.encode(m("Result", 0L, "BlockExpiration", 0L, "Player", var3)));
+      return new Packet(
+          1230,
+          RolePlayerInfoNativeCodec.encode(
+              m("Result", 0L, "BlockExpiration", 0L, "Player", lookup)));
     } else {
-      throw new IllegalArgumentException("CreatePlayer success requires a fresh character, not an existing role history");
+      throw new IllegalArgumentException(
+          "CreatePlayer success requires a fresh character, not an existing role history");
     }
+  }
+
+  private void putNewRoleInventory(Map<String, Object> lookup, Snapshot inputSnapshot) {
+    lookup.putAll(
+        m(
+            "StaticInfo",
+            inputSnapshot.staticInfo,
+            "DynamicInfo",
+            inputSnapshot.dynamicInfo,
+            "Skills",
+            inputSnapshot.skills,
+            "QuickSlots",
+            this.quickSlots(inputSnapshot),
+            "Licenses",
+            List.of(),
+            "EquipItems",
+            inputSnapshot.equipmentGroups,
+            "SubAvatarSlots",
+            List.of(),
+            "VisibleAvatars",
+            inputSnapshot.etc.get("VisibleAvatar"),
+            "Inventories",
+            RoleLifecycleValues.emptyInventories(this.ctx.database()),
+            "PlayerBankItemLockInfos",
+            List.of(),
+            "AvatarBankItemLockInfos",
+            List.of(),
+            "StashItemLockInfos",
+            List.of(),
+            "Buffs",
+            m("List", List.of(), "NextSerial", 0L)));
+  }
+
+  private void putNewRoleQuestAndSocialFields(Map<String, Object> lookup, Snapshot inputSnapshot) {
+    lookup.putAll(
+        m(
+            "AcceptedQuests",
+            List.of(),
+            "PartyAcceptedQuests",
+            List.of(),
+            "QuestsOnNoticeList",
+            List.of(),
+            "CraftsOnNoticeList",
+            List.of(),
+            "UpgradesOnNoticeList",
+            List.of(),
+            "CompletedQuests",
+            List.of(),
+            "TitleSubGroupRewardStatus",
+            List.of(),
+            "TitleSubGroupStepReward",
+            List.of(),
+            "TitleSubGroupStepRewardEventOption",
+            List.of(),
+            "ActiveTitles",
+            List.of(),
+            "SelectedTitles",
+            this.selectedTitleValues(inputSnapshot),
+            "Tutorials",
+            inputSnapshot.etc.get("Tutorials"),
+            "CustomizingData",
+            inputSnapshot.customizing,
+            "EquipmentSets",
+            List.of(),
+            "Friends",
+            List.of(),
+            "SentRequests",
+            List.of(),
+            "ReceivedRequests",
+            List.of(),
+            "MyRankInfo",
+            m(
+                "RankValue1",
+                0L,
+                "RankValue2",
+                0L,
+                "LastUpdateDate",
+                RoleProtocolDefaults.micros(LocalDateTime.now())),
+            "BlockingFriends",
+            List.of(),
+            "StageLimits",
+            List.of(),
+            "VolatileEventInfo",
+            inputSnapshot.etc.get("VolatileEventInfo"),
+            "RebuyItems",
+            List.of()));
+  }
+
+  private void putNewRoleMissionAndUsageFields(Map<String, Object> lookup, Snapshot inputSnapshot) {
+    lookup.putAll(
+        m(
+            "AcceptedPvpMissions",
+            List.of(),
+            "AcceptedDailyToDoList",
+            List.of(),
+            "CompletedDailyToDoList",
+            List.of(),
+            "DailyTodoAchievement",
+            m(
+                "DayPoint",
+                0L,
+                "WeekPoint",
+                0L,
+                "WeekReward",
+                0L,
+                "UserResetCount",
+                0L,
+                "IsWeeklyRewardReceived",
+                0L),
+            "EventMissions",
+            List.of(),
+            "Abilities",
+            List.of(),
+            "RecoveredFatigues",
+            List.of(),
+            "LimitedNpcShopItems",
+            List.of(),
+            "AccountLimitedNpcShopItems",
+            List.of(),
+            "TitleStepRewardItems",
+            List.of(),
+            "DailyItemUseCounts",
+            List.of()));
+  }
+
+  private void putNewRoleLateGameFields(Map<String, Object> lookup, Snapshot inputSnapshot) {
+    lookup.putAll(
+        m(
+            "Contracts",
+            List.of(),
+            "ItemEffectPeriods",
+            List.of(),
+            "Imprintings",
+            List.of(),
+            "ImprintingSlots",
+            List.of(),
+            "ActiveForces",
+            List.of(),
+            "PlantInfos",
+            List.of(),
+            "CrestInfos",
+            List.of(),
+            "CustomHudOffsets",
+            List.of(),
+            "EquipSouls",
+            List.of(),
+            "AffixBoard",
+            List.of(),
+            "AffixReward",
+            List.of(),
+            "Tolerances",
+            List.of(),
+            "ToleranceMaterials",
+            List.of(),
+            "MentorInfo",
+            absentMentor(),
+            "AvatarQuickSlots",
+            List.of(),
+            "DamageFontInfo",
+            List.of(),
+            "PetStorageInfos",
+            List.of()));
   }
 
   private static Map<String, Object> absentMentor() {
-    long var0 = RoleProtocolDefaults.micros(LocalDateTime.of(1900, 1, 1, 0, 0));
-    long var2 = RoleProtocolDefaults.micros(LocalDateTime.of(9999, 12, 31, 0, 0));
+    long micros = RoleProtocolDefaults.micros(LocalDateTime.of(1900, 1, 1, 0, 0));
+    long currentMicros = RoleProtocolDefaults.micros(LocalDateTime.of(9999, 12, 31, 0, 0));
     return m(
-      "Type",
-      "NONE",
-      "MentorPoint",
-      0L,
-      "MenteePoint",
-      0L,
-      "TodayPoint",
-      0L,
-      "ReservedPoint",
-      0L,
-      "GraduateCount",
-      0L,
-      "IsGraduated",
-      0L,
-      "GraduateMentorName",
-      "",
-      "PenaltyExpireDateTime",
-      var0,
-      "GraduateDateTime",
-      var2,
-      "OpponentInfo",
-      m("OidPlayer", 0L, "CharacterName", "", "ClassName", "", "VillageDps", 0L, "Level", 0L, "Viability", 0L, "Point", 0L, "OnLine", 0L, "IsOvercome", 0L),
-      "Enrollment",
-      m(
+        "Type",
+        "NONE",
+        "MentorPoint",
+        0L,
+        "MenteePoint",
+        0L,
+        "TodayPoint",
+        0L,
+        "ReservedPoint",
+        0L,
+        "GraduateCount",
+        0L,
+        "IsGraduated",
+        0L,
+        "GraduateMentorName",
+        "",
+        "PenaltyExpireDateTime",
+        micros,
+        "GraduateDateTime",
+        currentMicros,
+        "OpponentInfo",
+        absentMentorOpponent(),
+        "Enrollment",
+        absentMentorEnrollment(micros),
+        "ApplyRequestInfos",
+        List.of(),
+        "BreakRequest",
+        m("OidRequest", 0L, "OidPlayer", 0L, "ExpireDate", currentMicros));
+  }
+
+  private static Map<String, Object> absentMentorOpponent() {
+    return m(
+        "OidPlayer",
+        0L,
+        "CharacterName",
+        "",
+        "ClassName",
+        "",
+        "VillageDps",
+        0L,
+        "Level",
+        0L,
+        "Viability",
+        0L,
+        "Point",
+        0L,
+        "OnLine",
+        0L,
+        "IsOvercome",
+        0L);
+  }
+
+  private static Map<String, Object> absentMentorEnrollment(long micros) {
+    return m(
         "OidRegist",
         0L,
         "OidPlayer",
@@ -710,507 +971,585 @@ public final class RoleBusinessFrames {
         "IsOverCome",
         0L,
         "ExpiredTime",
-        var0
-      ),
-      "ApplyRequestInfos",
-      List.of(),
-      "BreakRequest",
-      m("OidRequest", 0L, "OidPlayer", 0L, "ExpireDate", var2)
-    );
+        micros);
   }
 
-  private List<Map<String, Object>> skills(long var1, String var3) {
-    ClassSkillDao.SkillState var4 = this.ctx.classSkills().stateOf(var1, var3);
-    ArrayList var5 = new ArrayList();
+  private List<Map<String, Object>> skills(long skillsId, String skillsKey) {
+    ClassSkillDao.SkillState skillState = this.ctx.classSkills().stateOf(skillsId, skillsKey);
+    ArrayList entries = new ArrayList();
 
-    try (Connection var6 = this.ctx.database().open()) {
-      for (int var7 = 0; var7 < var4.ids().size(); var7++) {
-        String var8 = var4.ids().get(var7);
-        var5.add(m("Value", SkillInstanceDao.value(var6, var1, var8, var4.levels().get(var7))));
+    try (Connection connection = this.ctx.database().open()) {
+      for (int currentIndex = 0; currentIndex < skillState.ids().size(); currentIndex++) {
+        String text = skillState.ids().get(currentIndex);
+        entries.add(
+            m(
+                "Value",
+                SkillInstanceDao.value(
+                    connection, skillsId, text, skillState.levels().get(currentIndex))));
       }
-    } catch (Exception var11) {
-      throw new IllegalStateException("Read stable skill instances failed", var11);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Read stable skill instances failed", failure);
     }
 
-    return RoleProtocolDefaults.skillSetKeys().stream().map(var1x -> m("Key", (long)var1x.intValue(), "Value", var1x == 0 ? var5 : List.of())).toList();
+    return RoleProtocolDefaults.skillSetKeys().stream()
+        .map(
+            number ->
+                m("Key", (long) number.intValue(), "Value", number == 0 ? entries : List.of()))
+        .toList();
   }
 
-  private List<Map<String, Object>> quickSlots(RoleBusinessFrames.Snapshot var1) {
-    ArrayList var2 = new ArrayList();
+  private List<Map<String, Object>> quickSlots(RoleBusinessFrames.Snapshot inputSnapshot) {
+    ArrayList entries = new ArrayList();
     new QuickSlotDao(this.ctx.database())
-      .entries(var1.character.id())
-      .forEach((var1x, var2x) -> var2.add(m("Key", (long)var1x.intValue(), "Value", m("QuickSlotType", var2x.type(), "Command", var2x.command()))));
-    return List.of(m("Value", var2), m("Value", List.of()));
+        .entries(inputSnapshot.character.id())
+        .forEach(
+            (number, entry) ->
+                entries.add(
+                    m(
+                        "Key",
+                        (long) number.intValue(),
+                        "Value",
+                        m("QuickSlotType", entry.type(), "Command", entry.command()))));
+    return List.of(m("Value", entries), m("Value", List.of()));
   }
 
-  private long mastery(long var1) {
+  private long mastery(long masteryId) {
     try {
-      long var6;
-      try (
-        Connection var3 = this.ctx.database().open();
-        PreparedStatement var4 = var3.prepareStatement(
-          "SELECT COALESCE(MAX(cs.level),0) FROM character_skill cs JOIN skill_level_growth_rule g ON g.skill_id=cs.skill_id WHERE cs.character_id=?"
-        );
-      ) {
-        var4.setLong(1, var1);
+      long identifier;
+      try (Connection connection = this.ctx.database().open();
+          PreparedStatement findCharacterSkill =
+              connection.prepareStatement(
+                  "SELECT COALESCE(MAX(cs.level),0) FROM character_skill cs JOIN"
+                      + " skill_level_growth_rule g ON g.skill_id=cs.skill_id WHERE"
+                      + " cs.character_id=?"); ) {
+        findCharacterSkill.setLong(1, masteryId);
 
-        try (ResultSet var5 = var4.executeQuery()) {
-          var6 = var5.next() ? var5.getLong(1) : 0L;
+        try (ResultSet rows = findCharacterSkill.executeQuery()) {
+          identifier = rows.next() ? rows.getLong(1) : 0L;
         }
       }
 
-      return var6;
-    } catch (SQLException var14) {
+      return identifier;
+    } catch (SQLException sqlFailure) {
       return 0L;
     }
   }
 
-  private Map<String, Object> businessStatuses(RoleBusinessFrames.Snapshot var1) {
-    LinkedHashMap var2 = new LinkedHashMap();
+  private Map<String, Object> businessStatuses(RoleBusinessFrames.Snapshot inputSnapshot) {
+    Map<String, EncryptedStatusNativeCodec.StatusValue> orderedLookup = new LinkedHashMap<>();
 
-    try (
-      Connection var3 = this.ctx.database().open();
-      PreparedStatement var4 = var3.prepareStatement("SELECT status_type FROM role_protocol_status_type WHERE status_key=?");
-    ) {
-      try (
-        Statement var5 = var3.createStatement();
-        ResultSet var6 = var5.executeQuery("SELECT status_key,status_type,value FROM role_protocol_actor_status_default ORDER BY status_key");
-      ) {
-        while (var6.next()) {
-          String var7 = var6.getString(1);
-          String var8 = var6.getString(2);
-          String var9 = var6.getString(3);
-          EncryptedStatusNativeCodec.Kind var10 = kind(var8);
-          Object var11;
-          if (var10 == EncryptedStatusNativeCodec.Kind.STRING) {
-            var11 = var9;
-          } else if (var10 == EncryptedStatusNativeCodec.Kind.BOOL) {
-            var11 = !var9.equals("0");
-          } else if (var10 == EncryptedStatusNativeCodec.Kind.FLOAT) {
-            var11 = Float.parseFloat(var9);
-          } else {
-            var11 = (long)Double.parseDouble(var9);
-          }
-
-          var2.put(var7, EncryptedStatusNativeCodec.StatusValue.named(var7, var10, var11));
-        }
-      }
-
-      try (PreparedStatement var28 = var3.prepareStatement(
-          "SELECT status_key,status_type,value FROM class_actor_status_default WHERE class_id=? ORDER BY status_key"
-        )) {
-        var28.setString(1, var1.classCode);
-
-        try (ResultSet var30 = var28.executeQuery()) {
-          while (var30.next()) {
-            String var32 = var30.getString(1);
-            String var34 = var30.getString(2);
-            String var36 = var30.getString(3);
-            EncryptedStatusNativeCodec.Kind var38 = kind(var34);
-            Object var40;
-            if (var38 == EncryptedStatusNativeCodec.Kind.VECTOR) {
-              double[] var12 = SdbSectorReader.parseVec(var36);
-              if (var12 == null || var12.length != 3) {
-                throw new IllegalStateException("Invalid class vector status " + var32);
-              }
-
-              var40 = new EncryptedStatusNativeCodec.Vec3((float)var12[0], (float)var12[1], (float)var12[2]);
-            } else if (var38 == EncryptedStatusNativeCodec.Kind.STRING) {
-              var40 = var36;
-            } else if (var38 == EncryptedStatusNativeCodec.Kind.BOOL) {
-              var40 = var36.equalsIgnoreCase("true") || var36.equals("1");
-            } else if (var38 == EncryptedStatusNativeCodec.Kind.FLOAT) {
-              var40 = Float.parseFloat(var36);
-            } else {
-              var40 = (long)Double.parseDouble(var36);
-            }
-
-            var2.put(var32, EncryptedStatusNativeCodec.StatusValue.named(var32, var38, var40));
-          }
-        }
-      }
-
-      for (Entry var31 : var1.statuses.entrySet()) {
-        var4.setString(1, (String)var31.getKey());
-
-        try (ResultSet var33 = var4.executeQuery()) {
-          if (!var33.next()) {
-            throw new IllegalStateException("Missing numeric status metadata " + (String)var31.getKey());
-          }
-
-          String var35 = var33.getString(1);
-
-          EncryptedStatusNativeCodec.Kind var37 = switch (var35) {
-            case "Float" -> EncryptedStatusNativeCodec.Kind.FLOAT;
-            case "Int64" -> EncryptedStatusNativeCodec.Kind.INT64;
-            case "Int" -> EncryptedStatusNativeCodec.Kind.INT;
-            default -> throw new IllegalArgumentException("Non-numeric calculated status " + var35);
-          };
-          Object var39;
-          if (var37 == EncryptedStatusNativeCodec.Kind.FLOAT) {
-            var39 = ((Double)var31.getValue()).floatValue();
-          } else {
-            var39 = ((Double)var31.getValue()).longValue();
-          }
-
-          var2.put((String)var31.getKey(), EncryptedStatusNativeCodec.StatusValue.named((String)var31.getKey(), var37, var39));
-        }
-      }
-    } catch (SQLException var27) {
-      throw new IllegalStateException("Read status metadata failed", var27);
+    try (Connection connection = this.ctx.database().open();
+        PreparedStatement findRoleProtocolStatusType =
+            connection.prepareStatement(
+                "SELECT status_type FROM role_protocol_status_type WHERE status_key=?"); ) {
+      readActorStatusDefaults(connection, orderedLookup);
+      readClassStatusDefaults(connection, inputSnapshot, orderedLookup);
+      readCalculatedStatuses(findRoleProtocolStatusType, inputSnapshot, orderedLookup);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read status metadata failed", sqlFailure);
     }
 
-    return (Map<String, Object>)EncryptedStatusNativeCodec.business(var2.values()).get("Status");
+    return (Map<String, Object>)
+        EncryptedStatusNativeCodec.business(orderedLookup.values()).get("Status");
   }
 
-  private static EncryptedStatusNativeCodec.Kind kind(String var0) {
-    return switch (var0) {
+  private static void readActorStatusDefaults(
+      Connection connection, Map<String, EncryptedStatusNativeCodec.StatusValue> orderedLookup)
+      throws SQLException {
+    try (Statement statement = connection.createStatement();
+        ResultSet rows =
+            statement.executeQuery(
+                "SELECT status_key,status_type,value FROM role_protocol_actor_status_default"
+                    + " ORDER BY status_key"); ) {
+      while (rows.next()) {
+        String text = rows.getString(1);
+        String currentText = rows.getString(2);
+        String localText = rows.getString(3);
+        EncryptedStatusNativeCodec.Kind currentKind = kind(currentText);
+        Object currentValue;
+        if (currentKind == EncryptedStatusNativeCodec.Kind.STRING) {
+          currentValue = localText;
+        } else if (currentKind == EncryptedStatusNativeCodec.Kind.BOOL) {
+          currentValue = !localText.equals("0");
+        } else if (currentKind == EncryptedStatusNativeCodec.Kind.FLOAT) {
+          currentValue = Float.parseFloat(localText);
+        } else {
+          currentValue = (long) Double.parseDouble(localText);
+        }
+
+        orderedLookup.put(
+            text, EncryptedStatusNativeCodec.StatusValue.named(text, currentKind, currentValue));
+      }
+    }
+  }
+
+  private static void readClassStatusDefaults(
+      Connection connection,
+      Snapshot inputSnapshot,
+      Map<String, EncryptedStatusNativeCodec.StatusValue> orderedLookup)
+      throws SQLException {
+    try (PreparedStatement findClassActorStatusDefault =
+        connection.prepareStatement(
+            "SELECT status_key,status_type,value FROM class_actor_status_default WHERE class_id=?"
+                + " ORDER BY status_key")) {
+      findClassActorStatusDefault.setString(1, inputSnapshot.classCode);
+
+      try (ResultSet currentRows = findClassActorStatusDefault.executeQuery()) {
+        while (currentRows.next()) {
+          String text2 = currentRows.getString(1);
+          String text3 = currentRows.getString(2);
+          String text4 = currentRows.getString(3);
+          EncryptedStatusNativeCodec.Kind localKind = kind(text3);
+          Object localValue = parseClassStatusValue(text2, text4, localKind);
+          orderedLookup.put(
+              text2, EncryptedStatusNativeCodec.StatusValue.named(text2, localKind, localValue));
+        }
+      }
+    }
+  }
+
+  private static Object parseClassStatusValue(
+      String text2, String text4, EncryptedStatusNativeCodec.Kind localKind) {
+    Object localValue;
+    if (localKind == EncryptedStatusNativeCodec.Kind.VECTOR) {
+      double[] amounts = SdbSectorReader.parseVec(text4);
+      if (amounts == null || amounts.length != 3) {
+        throw new IllegalStateException("Invalid class vector status " + text2);
+      }
+
+      localValue =
+          new EncryptedStatusNativeCodec.Vec3(
+              (float) amounts[0], (float) amounts[1], (float) amounts[2]);
+    } else if (localKind == EncryptedStatusNativeCodec.Kind.STRING) {
+      localValue = text4;
+    } else if (localKind == EncryptedStatusNativeCodec.Kind.BOOL) {
+      localValue = text4.equalsIgnoreCase("true") || text4.equals("1");
+    } else if (localKind == EncryptedStatusNativeCodec.Kind.FLOAT) {
+      localValue = Float.parseFloat(text4);
+    } else {
+      localValue = (long) Double.parseDouble(text4);
+    }
+
+    return localValue;
+  }
+
+  private static void readCalculatedStatuses(
+      PreparedStatement findRoleProtocolStatusType,
+      Snapshot inputSnapshot,
+      Map<String, EncryptedStatusNativeCodec.StatusValue> orderedLookup)
+      throws SQLException {
+    for (Entry entry : inputSnapshot.statuses.entrySet()) {
+      findRoleProtocolStatusType.setString(1, (String) entry.getKey());
+
+      try (ResultSet localRows = findRoleProtocolStatusType.executeQuery()) {
+        if (!localRows.next()) {
+          throw new IllegalStateException(
+              "Missing numeric status metadata " + (String) entry.getKey());
+        }
+
+        String text5 = localRows.getString(1);
+
+        EncryptedStatusNativeCodec.Kind kind2 =
+            switch (text5) {
+              case "Float" -> EncryptedStatusNativeCodec.Kind.FLOAT;
+              case "Int64" -> EncryptedStatusNativeCodec.Kind.INT64;
+              case "Int" -> EncryptedStatusNativeCodec.Kind.INT;
+              default ->
+                  throw new IllegalArgumentException("Non-numeric calculated status " + text5);
+            };
+        Object value2;
+        if (kind2 == EncryptedStatusNativeCodec.Kind.FLOAT) {
+          value2 = ((Double) entry.getValue()).floatValue();
+        } else {
+          value2 = ((Double) entry.getValue()).longValue();
+        }
+
+        orderedLookup.put(
+            (String) entry.getKey(),
+            EncryptedStatusNativeCodec.StatusValue.named((String) entry.getKey(), kind2, value2));
+      }
+    }
+  }
+
+  private static EncryptedStatusNativeCodec.Kind kind(String kindKey) {
+    return switch (kindKey) {
       case "String" -> EncryptedStatusNativeCodec.Kind.STRING;
       case "Bool" -> EncryptedStatusNativeCodec.Kind.BOOL;
       case "Float" -> EncryptedStatusNativeCodec.Kind.FLOAT;
       case "Int" -> EncryptedStatusNativeCodec.Kind.INT;
       case "Int64" -> EncryptedStatusNativeCodec.Kind.INT64;
       case "Vector" -> EncryptedStatusNativeCodec.Kind.VECTOR;
-      default -> throw new IllegalArgumentException("Unsupported status initializer type " + var0);
+      default ->
+          throw new IllegalArgumentException("Unsupported status initializer type " + kindKey);
     };
   }
 
-  private List<Map<String, Object>> render(RoleBusinessFrames.Snapshot var1) {
-    ArrayList var2 = new ArrayList();
+  private List<Map<String, Object>> render(RoleBusinessFrames.Snapshot inputSnapshot) {
+    ArrayList entries = new ArrayList();
 
-    for (EquipmentSnapshot.Item var4 : var1.equipment.items()) {
-      var2.add(
-        m(
-          "Key",
-          m("Tab", 0L, "Slot", (long)var1.equipment.slotIndex(var4.slot())),
-          "Value",
+    for (EquipmentSnapshot.Item item : inputSnapshot.equipment.items()) {
+      entries.add(
           m(
-            "ItemId",
-            var4.definitionId(),
-            "OptionId",
-            "",
-            "EnhanceLevel",
-            (long)var4.enhanceLevel(),
-            "Durability",
-            var4.durability(),
-            "IsVisible",
-            1L,
-            "IsBroken",
-            var4.durability() <= 0.0F ? 1L : 0L,
-            "GradeId",
-            var4.grade(),
-            "GivenName",
-            "",
-            "ChannelColors",
-            List.of(),
-            "PetInfoId",
-            "",
-            "PetExp",
-            0L
-          )
-        )
-      );
+              "Key",
+              m("Tab", 0L, "Slot", (long) inputSnapshot.equipment.slotIndex(item.slot())),
+              "Value",
+              m(
+                  "ItemId",
+                  item.definitionId(),
+                  "OptionId",
+                  "",
+                  "EnhanceLevel",
+                  (long) item.enhanceLevel(),
+                  "Durability",
+                  item.durability(),
+                  "IsVisible",
+                  1L,
+                  "IsBroken",
+                  item.durability() <= 0.0F ? 1L : 0L,
+                  "GradeId",
+                  item.grade(),
+                  "GivenName",
+                  "",
+                  "ChannelColors",
+                  List.of(),
+                  "PetInfoId",
+                  "",
+                  "PetExp",
+                  0L)));
     }
 
-    return var2;
+    return entries;
   }
 
-  private List<Map<String, Object>> groups(Connection var1, EquipmentSnapshot var2) throws SQLException {
-    ArrayList var3 = new ArrayList();
+  private List<Map<String, Object>> groups(
+      Connection connection, EquipmentSnapshot equipmentSnapshot) throws SQLException {
+    ArrayList entries = new ArrayList();
 
-    try (
-      Statement var4 = var1.createStatement();
-      ResultSet var5 = var4.executeQuery("SELECT tab_index,slot_count FROM role_protocol_equipment_group ORDER BY tab_index");
-    ) {
-      while (var5.next()) {
-        int var6 = var5.getInt(1);
-        int var7 = var5.getInt(2);
-        if (var6 != var3.size()) {
+    try (Statement statement = connection.createStatement();
+        ResultSet rows =
+            statement.executeQuery(
+                "SELECT tab_index,slot_count FROM role_protocol_equipment_group ORDER BY"
+                    + " tab_index"); ) {
+      while (rows.next()) {
+        int number = rows.getInt(1);
+        int currentNumber = rows.getInt(2);
+        if (number != entries.size()) {
           throw new IllegalStateException("Non-contiguous equipment groups");
         }
 
-        if (var6 >= RoleProtocolDefaults.equipmentGroupSlots().size() || var7 < RoleProtocolDefaults.equipmentGroupSlots().get(var6)) {
-          throw new IllegalStateException("Equipment group lacks native client slots: " + var6 + " count=" + var7);
+        if (number >= RoleProtocolDefaults.equipmentGroupSlots().size()
+            || currentNumber < RoleProtocolDefaults.equipmentGroupSlots().get(number)) {
+          throw new IllegalStateException(
+              "Equipment group lacks native client slots: " + number + " count=" + currentNumber);
         }
 
-        ArrayList var8 = new ArrayList();
-
-        for (int var9 = 0; var9 < var7; var9++) {
-          var8.add(m("Item", InventoryItemBusiness.empty()));
-        }
-
-        if (var6 == 0) {
-          for (EquipmentSnapshot.Item var10 : var2.items()) {
-            int var11 = var2.slotIndex(var10.slot());
-            if (var11 >= var7) {
-              throw new IllegalStateException("Equipment group lacks slot " + var11);
-            }
-
-            var8.set(var11, m("Item", InventoryItemBusiness.equipped(var10)));
-          }
-        }
-
-        var3.add(m("Value", var8));
+        List<Map<String, Object>> currentEntries =
+            equipmentGroupSlots(equipmentSnapshot, number, currentNumber);
+        entries.add(m("Value", currentEntries));
       }
     }
 
-    if (var3.size() != RoleProtocolDefaults.equipmentGroupSlots().size()) {
+    if (entries.size() != RoleProtocolDefaults.equipmentGroupSlots().size()) {
       throw new IllegalStateException("Missing role equipment groups");
     } else {
-      return var3;
+      return entries;
     }
   }
 
-  private Map<String, Object> customizing(Connection var1, CharacterDao.Character var2, int var3) throws SQLException {
-    try (PreparedStatement var4 = var1.prepareStatement("SELECT skin_index FROM character_protocol_customizing_state WHERE character_id=?")) {
-      var4.setLong(1, var2.id());
+  private static List<Map<String, Object>> equipmentGroupSlots(
+      EquipmentSnapshot equipmentSnapshot, int number, int currentNumber) {
+    List<Map<String, Object>> currentEntries = new ArrayList<>();
 
-      try (ResultSet var5 = var4.executeQuery()) {
-        if (var5.next()) {
-          var3 = var5.getInt(1);
+    for (int currentIndex = 0; currentIndex < currentNumber; currentIndex++) {
+      currentEntries.add(m("Item", InventoryItemBusiness.empty()));
+    }
+
+    if (number == 0) {
+      for (EquipmentSnapshot.Item item : equipmentSnapshot.items()) {
+        int slotIndex = equipmentSnapshot.slotIndex(item.slot());
+        if (slotIndex >= currentNumber) {
+          throw new IllegalStateException("Equipment group lacks slot " + slotIndex);
+        }
+
+        currentEntries.set(slotIndex, m("Item", InventoryItemBusiness.equipped(item)));
+      }
+    }
+
+    return currentEntries;
+  }
+
+  private Map<String, Object> customizing(
+      Connection connection, CharacterDao.Character inputCharacter, int customizingIndex)
+      throws SQLException {
+    try (PreparedStatement findCharacterProtocolCustomizingState =
+        connection.prepareStatement(
+            "SELECT skin_index FROM character_protocol_customizing_state WHERE character_id=?")) {
+      findCharacterProtocolCustomizingState.setLong(1, inputCharacter.id());
+
+      try (ResultSet rows = findCharacterProtocolCustomizingState.executeQuery()) {
+        if (rows.next()) {
+          customizingIndex = rows.getInt(1);
         }
       }
     }
 
-    ArrayList var17 = new ArrayList();
+    ArrayList entries = new ArrayList();
 
-    try (PreparedStatement var18 = var1.prepareStatement(
-        "SELECT part_type,mesh_index,color1_index,color2_index FROM character_protocol_customizing WHERE character_id=? ORDER BY CASE part_type WHEN 'HEAD' THEN 0 WHEN 'UPPER' THEN 1 WHEN 'LOWER' THEN 2 WHEN 'HAND' THEN 3 WHEN 'FOOT' THEN 4 WHEN 'FACE' THEN 5 WHEN 'EYE' THEN 6 END"
-      )) {
-      var18.setLong(1, var2.id());
+    try (PreparedStatement findCharacterProtocolCustomizing =
+        connection.prepareStatement(
+            "SELECT part_type,mesh_index,color1_index,color2_index FROM"
+                + " character_protocol_customizing WHERE character_id=? ORDER BY CASE part_type"
+                + " WHEN 'HEAD' THEN 0 WHEN 'UPPER' THEN 1 WHEN 'LOWER' THEN 2 WHEN 'HAND' THEN 3"
+                + " WHEN 'FOOT' THEN 4 WHEN 'FACE' THEN 5 WHEN 'EYE' THEN 6 END")) {
+      findCharacterProtocolCustomizing.setLong(1, inputCharacter.id());
 
-      try (ResultSet var6 = var18.executeQuery()) {
-        while (var6.next()) {
-          var17.add(
-            m(
-              "Value",
+      try (ResultSet currentRows = findCharacterProtocolCustomizing.executeQuery()) {
+        while (currentRows.next()) {
+          entries.add(
               m(
-                "PartType",
-                var6.getString(1),
-                "SelectedMeshInfoIndex",
-                (long)((byte)var6.getInt(2)),
-                "SelectedPart1ColorIndex",
-                (long)((byte)var6.getInt(3)),
-                "SelectedPart2ColorIndex",
-                (long)((byte)var6.getInt(4))
-              )
-            )
-          );
+                  "Value",
+                  m(
+                      "PartType",
+                      currentRows.getString(1),
+                      "SelectedMeshInfoIndex",
+                      (long) ((byte) currentRows.getInt(2)),
+                      "SelectedPart1ColorIndex",
+                      (long) ((byte) currentRows.getInt(3)),
+                      "SelectedPart2ColorIndex",
+                      (long) ((byte) currentRows.getInt(4)))));
         }
       }
     }
 
-    return m("CustomizingPartDatas", var17, "SelectedSkinColorIndex", (long)var3);
+    return m("CustomizingPartDatas", entries, "SelectedSkinColorIndex", (long) customizingIndex);
   }
 
-  public void saveCustomizing(long var1, List<Map<String, Object>> var3) {
+  public void saveCustomizing(long saveCustomizingId, List<Map<String, Object>> entries) {
     try {
-      try (
-        Connection var4 = this.ctx.database().open();
-        PreparedStatement var5 = var4.prepareStatement(
-          "INSERT INTO character_protocol_customizing VALUES(?,?,?,?,?,?) ON CONFLICT(character_id,part_type) DO UPDATE SET mesh_index=excluded.mesh_index,color1_index=excluded.color1_index,color2_index=excluded.color2_index,source=excluded.source"
-        );
-      ) {
-        var4.setAutoCommit(false);
+      try (Connection connection = this.ctx.database().open();
+          PreparedStatement insertCharacterProtocolCustomizing =
+              connection.prepareStatement(
+                  "INSERT INTO character_protocol_customizing VALUES(?,?,?,?,?,?) ON"
+                      + " CONFLICT(character_id,part_type) DO UPDATE SET"
+                      + " mesh_index=excluded.mesh_index,color1_index=excluded.color1_index,"
+                      + "color2_index=excluded.color2_index,source=excluded.source"); ) {
+        connection.setAutoCommit(false);
 
-        for (Map var7 : var3) {
-          var5.setLong(1, var1);
-          var5.setString(2, (String)var7.get("PartType"));
-          var5.setInt(3, ((Number)var7.get("SelectedMeshInfoIndex")).intValue());
-          var5.setInt(4, ((Number)var7.get("SelectedPart1ColorIndex")).intValue());
-          var5.setInt(5, ((Number)var7.get("SelectedPart2ColorIndex")).intValue());
-          var5.setString(6, "verified create request customizing indices");
-          var5.addBatch();
+        for (Map lookup : entries) {
+          insertCharacterProtocolCustomizing.setLong(1, saveCustomizingId);
+          insertCharacterProtocolCustomizing.setString(2, (String) lookup.get("PartType"));
+          insertCharacterProtocolCustomizing.setInt(
+              3, ((Number) lookup.get("SelectedMeshInfoIndex")).intValue());
+          insertCharacterProtocolCustomizing.setInt(
+              4, ((Number) lookup.get("SelectedPart1ColorIndex")).intValue());
+          insertCharacterProtocolCustomizing.setInt(
+              5, ((Number) lookup.get("SelectedPart2ColorIndex")).intValue());
+          insertCharacterProtocolCustomizing.setString(
+              6, "verified create request customizing indices");
+          insertCharacterProtocolCustomizing.addBatch();
         }
 
-        var5.executeBatch();
-        var4.commit();
+        insertCharacterProtocolCustomizing.executeBatch();
+        connection.commit();
       }
-    } catch (SQLException var12) {
-      throw new IllegalStateException("Save role customizing failed", var12);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Save role customizing failed", sqlFailure);
     }
   }
 
-  public void saveCustomizing(long var1, PlayerManagement.Customizing var3) {
-    this.saveCustomizing(var1, var3.parts());
+  public void saveCustomizing(
+      long saveCustomizingId, PlayerManagement.Customizing inputCustomizing) {
+    this.saveCustomizing(saveCustomizingId, inputCustomizing.parts());
 
     try {
-      try (
-        Connection var4 = this.ctx.database().open();
-        PreparedStatement var5 = var4.prepareStatement(
-          "INSERT INTO character_protocol_customizing_state VALUES(?,?,'verified create request') ON CONFLICT(character_id) DO UPDATE SET skin_index=excluded.skin_index,source=excluded.source"
-        );
-      ) {
-        var5.setLong(1, var1);
-        var5.setInt(2, var3.skinIndex());
-        var5.executeUpdate();
+      try (Connection connection = this.ctx.database().open();
+          PreparedStatement insertCharacterProtocolCustomizingState =
+              connection.prepareStatement(
+                  "INSERT INTO character_protocol_customizing_state VALUES(?,?,'verified create"
+                      + " request') ON CONFLICT(character_id) DO UPDATE SET"
+                      + " skin_index=excluded.skin_index,source=excluded.source"); ) {
+        insertCharacterProtocolCustomizingState.setLong(1, saveCustomizingId);
+        insertCharacterProtocolCustomizingState.setInt(2, inputCustomizing.skinIndex());
+        insertCharacterProtocolCustomizingState.executeUpdate();
       }
-    } catch (SQLException var12) {
-      throw new IllegalStateException("Save customizing skin index failed", var12);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Save customizing skin index failed", sqlFailure);
     }
   }
 
-  private static long ensureIdentity(Connection var0, long var1) throws SQLException {
-    try (PreparedStatement var3 = var0.prepareStatement(
-        "INSERT OR IGNORE INTO character_protocol_identity(character_id,player_serial,source) VALUES(?,?,'persistent character primary key, distinct from scene actor')"
-      )) {
-      var3.setLong(1, var1);
-      var3.setLong(2, var1);
-      var3.executeUpdate();
+  private static long ensureIdentity(Connection connection, long ensureIdentityId)
+      throws SQLException {
+    try (PreparedStatement insertCharacterProtocolIdentity =
+        connection.prepareStatement(
+            "INSERT OR IGNORE INTO character_protocol_identity(character_id,player_serial,source)"
+                + " VALUES(?,?,'persistent character primary key, distinct from scene actor')")) {
+      insertCharacterProtocolIdentity.setLong(1, ensureIdentityId);
+      insertCharacterProtocolIdentity.setLong(2, ensureIdentityId);
+      insertCharacterProtocolIdentity.executeUpdate();
     }
 
-    long var5;
-    try (PreparedStatement var13 = var0.prepareStatement("SELECT player_serial FROM character_protocol_identity WHERE character_id=?")) {
-      var13.setLong(1, var1);
+    long identifier;
+    try (PreparedStatement findCharacterProtocolIdentity =
+        connection.prepareStatement(
+            "SELECT player_serial FROM character_protocol_identity WHERE character_id=?")) {
+      findCharacterProtocolIdentity.setLong(1, ensureIdentityId);
 
-      try (ResultSet var4 = var13.executeQuery()) {
-        if (!var4.next()) {
+      try (ResultSet rows = findCharacterProtocolIdentity.executeQuery()) {
+        if (!rows.next()) {
           throw new IllegalStateException("Missing player identity");
         }
 
-        var5 = var4.getLong(1);
+        identifier = rows.getLong(1);
       }
     }
 
-    return var5;
+    return identifier;
   }
 
-  private static Map<String, Object> metadata(Connection var0, long var1) throws SQLException {
-    LinkedHashMap var13;
-    try (PreparedStatement var3 = var0.prepareStatement(
-        "SELECT gender,created_at,updated_at,delete_at,revive_stone,revive_stone_daily,revive_stone_pccafe,daily_time FROM game_character WHERE id=?"
-      )) {
-      var3.setLong(1, var1);
+  private static Map<String, Object> metadata(Connection connection, long metadataId)
+      throws SQLException {
+    LinkedHashMap orderedLookup;
+    try (PreparedStatement findGameCharacter =
+        connection.prepareStatement(
+            "SELECT"
+                + " gender,created_at,updated_at,delete_at,revive_stone,revive_stone_daily,"
+                + "revive_stone_pccafe,daily_time"
+                + " FROM game_character WHERE id=?")) {
+      findGameCharacter.setLong(1, metadataId);
 
-      try (ResultSet var4 = var3.executeQuery()) {
-        if (!var4.next()) {
+      try (ResultSet rows = findGameCharacter.executeQuery()) {
+        if (!rows.next()) {
           throw new IllegalArgumentException("Unknown character");
         }
 
-        LinkedHashMap var5 = new LinkedHashMap();
+        LinkedHashMap currentOrderedLookup = new LinkedHashMap();
 
-        for (String var7 : List.of("created_at", "updated_at", "delete_at", "daily_time")) {
-          var5.put(var7, var4.getString(var7));
+        for (String text : List.of("created_at", "updated_at", "delete_at", "daily_time")) {
+          currentOrderedLookup.put(text, rows.getString(text));
         }
 
-        for (String var14 : List.of("gender", "revive_stone", "revive_stone_daily", "revive_stone_pccafe")) {
-          var5.put(var14, Long.valueOf(var4.getLong(var14)));
+        for (String currentText :
+            List.of("gender", "revive_stone", "revive_stone_daily", "revive_stone_pccafe")) {
+          currentOrderedLookup.put(currentText, Long.valueOf(rows.getLong(currentText)));
         }
 
-        var13 = var5;
+        orderedLookup = currentOrderedLookup;
       }
     }
 
-    return var13;
+    return orderedLookup;
   }
 
-  private static Map<String, Object> configured(Connection var0, long var1, String var3, Map<String, Object> var4) throws SQLException {
-    for (String var6 : List.of(
-      "SELECT field_path,value_type,value FROM role_protocol_default WHERE scope=? ORDER BY field_path",
-      "SELECT field_path,value_type,value FROM character_protocol_value WHERE scope=? AND character_id=? ORDER BY field_path"
-    )) {
-      try (PreparedStatement var7 = var0.prepareStatement(var6)) {
-        var7.setString(1, var3);
-        if (var6.contains("character_id")) {
-          var7.setLong(2, var1);
-        }
-
-        try (ResultSet var8 = var7.executeQuery()) {
-          while (var8.next()) {
-            String var10001 = var8.getString(1);
-            String var9 = var8.getString(2);
-
-            set(var4, var10001, switch (var9) {
-              case "string" -> var8.getString(3);
-              case "float" -> Float.parseFloat(var8.getString(3));
-              case "integer" -> Long.parseLong(var8.getString(3));
-              default -> throw new IllegalStateException("Unknown role scalar type");
-            });
-          }
-        }
-      }
+  private static Map<String, Object> configured(
+      Connection connection, long configuredId, String configuredKey, Map<String, Object> lookup)
+      throws SQLException {
+    for (String text :
+        List.of(
+            "SELECT field_path,value_type,value FROM role_protocol_default WHERE scope=? ORDER BY"
+                + " field_path",
+            "SELECT field_path,value_type,value FROM character_protocol_value WHERE scope=? AND"
+                + " character_id=? ORDER BY field_path")) {
+      applyRoleConfiguration(connection, configuredId, configuredKey, lookup, text);
     }
 
-    return var4;
+    return lookup;
   }
 
-  private static void set(Map<String, Object> var0xx, String var1, Object var2) {
-    String[] var3 = var1.split("\\.");
-
-    for (int var4 = 0; var4 < var3.length - 1; var4++) {
-      if (!(var0xx.get(var3[var4]) instanceof Map child)) {
-        throw new IllegalArgumentException("Unknown role scalar path " + var1);
+  private static void applyRoleConfiguration(
+      Connection connection,
+      long configuredId,
+      String configuredKey,
+      Map<String, Object> lookup,
+      String text)
+      throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement(text)) {
+      statement.setString(1, configuredKey);
+      if (text.contains("character_id")) {
+        statement.setLong(2, configuredId);
       }
-      var0xx = child;
+
+      try (ResultSet rows = statement.executeQuery()) {
+        while (rows.next()) {
+          String currentText = rows.getString(1);
+          String localText = rows.getString(2);
+
+          set(
+              lookup,
+              currentText,
+              switch (localText) {
+                case "string" -> rows.getString(3);
+                case "float" -> Float.parseFloat(rows.getString(3));
+                case "integer" -> Long.parseLong(rows.getString(3));
+                default -> throw new IllegalStateException("Unknown role scalar type");
+              });
+        }
+      }
+    }
+  }
+
+  private static void set(Map<String, Object> lookup, String setKey, Object inputValue) {
+    String[] split = setKey.split("\\.");
+
+    for (int currentIndex = 0; currentIndex < split.length - 1; currentIndex++) {
+      if (!(lookup.get(split[currentIndex]) instanceof Map child)) {
+        throw new IllegalArgumentException("Unknown role scalar path " + setKey);
+      }
+      lookup = child;
     }
 
-    if (!var0xx.containsKey(var3[var3.length - 1])) {
-      throw new IllegalArgumentException("Unknown role scalar " + var1);
+    if (!lookup.containsKey(split[split.length - 1])) {
+      throw new IllegalArgumentException("Unknown role scalar " + setKey);
     } else {
-      var0xx.put(var3[var3.length - 1], var2);
+      lookup.put(split[split.length - 1], inputValue);
     }
   }
 
-  private static Map<String, Object> identity(RoleBusinessFrames.Snapshot var0, Object... var1) {
-    Map var2 = m("AccountId", var0.account, "PlayerId", var0.character.name());
-    var2.putAll(m(var1));
-    return var2;
+  private static Map<String, Object> identity(
+      RoleBusinessFrames.Snapshot inputSnapshot, Object... arguments) {
+    Map lookup = m("AccountId", inputSnapshot.account, "PlayerId", inputSnapshot.character.name());
+    lookup.putAll(m(arguments));
+    return lookup;
   }
 
-  private static Map<String, Object> withIdentity(RoleBusinessFrames.Snapshot var0, Map<String, Object> var1) {
-    Map var2 = identity(var0);
-    var2.putAll(var1);
-    return var2;
+  private static Map<String, Object> withIdentity(
+      RoleBusinessFrames.Snapshot inputSnapshot, Map<String, Object> lookup) {
+    Map currentLookup = identity(inputSnapshot);
+    currentLookup.putAll(lookup);
+    return currentLookup;
   }
 
-  private static Map<String, Object> vec(float var0, float var1, float var2) {
-    return m("X", var0, "Y", var1, "Z", var2);
+  private static Map<String, Object> vec(float amount, float inputAmount, float localAmount) {
+    return m("X", amount, "Y", inputAmount, "Z", localAmount);
   }
 
-  private static Map<String, Object> m(Object... var0) {
-    return RoleProtocolDefaults.map(var0);
+  private static Map<String, Object> m(Object... arguments) {
+    return RoleProtocolDefaults.map(arguments);
   }
 
-  private static long maximum(RoleBusinessFrames.Snapshot var0, String var1) {
-    Double var2 = var0.statuses.get(var1);
-    if (var2 != null && Double.isFinite(var2) && !(var2 < 0.0)) {
-      return var2.longValue();
+  private static long maximum(RoleBusinessFrames.Snapshot inputSnapshot, String maximumKey) {
+    Double doubleValue = inputSnapshot.statuses.get(maximumKey);
+    if (doubleValue != null && Double.isFinite(doubleValue) && !(doubleValue < 0.0)) {
+      return doubleValue.longValue();
     } else {
-      throw new IllegalStateException("Missing final actor " + var1);
+      throw new IllegalStateException("Missing final actor " + maximumKey);
     }
   }
 
-  private static String gender(int var0) {
-    return switch (var0) {
+  private static String gender(int genderIndex) {
+    return switch (genderIndex) {
       case 1 -> "MALE";
       case 2 -> "FEMALE";
       default -> "UNKNOWN";
     };
   }
 
-  private static long date(Object var0) {
-    return var0 != null && !var0.toString().isBlank() ? RoleProtocolDefaults.micros(LocalDateTime.parse(var0.toString().replace(' ', 'T'))) : 0L;
+  private static long date(Object inputValue) {
+    return inputValue != null && !inputValue.toString().isBlank()
+        ? RoleProtocolDefaults.micros(LocalDateTime.parse(inputValue.toString().replace(' ', 'T')))
+        : 0L;
   }
 
   public static record Scene(
-    int actorSerial,
-    int objectType,
-    int collisionGroup,
-    String team,
-    float x,
-    float y,
-    float z,
-    float dx,
-    float dy,
-    float dz,
-    float sx,
-    float sy,
-    float sz,
-    int randomSeed,
-    boolean stageMaster,
-    boolean village
-  ) {
-    public Scene(
       int actorSerial,
       int objectType,
       int collisionGroup,
@@ -1226,11 +1565,27 @@ public final class RoleBusinessFrames {
       float sz,
       int randomSeed,
       boolean stageMaster,
-      boolean village
-    ) {
+      boolean village) {
+    public Scene(
+        int actorSerial,
+        int objectType,
+        int collisionGroup,
+        String team,
+        float x,
+        float y,
+        float z,
+        float dx,
+        float dy,
+        float dz,
+        float sx,
+        float sy,
+        float sz,
+        int randomSeed,
+        boolean stageMaster,
+        boolean village) {
       if (actorSerial != 0 && team != null && !team.isBlank()) {
-        for (float var20 : new float[]{x, y, z, dx, dy, dz, sx, sy, sz}) {
-          if (!Float.isFinite(var20)) {
+        for (float amount : new float[] {x, y, z, dx, dy, dz, sx, sy, sz}) {
+          if (!Float.isFinite(amount)) {
             throw new IllegalArgumentException("Invalid scene vector");
           }
         }
@@ -1257,10 +1612,10 @@ public final class RoleBusinessFrames {
     }
   }
 
-
   private List<Map<String, Object>> selectedTitleIds(Snapshot role) {
     var data = new ArrayList<>(RoleProtocolDefaults.emptySelectedTitleIds());
-    for (var title : org.jfzr.feature.TitleSelection.selected(this.ctx.database(), role.character.id())) {
+    for (var title :
+        org.jfzr.feature.TitleSelection.selected(this.ctx.database(), role.character.id())) {
       data.set(title.slot(), m("Value", title.id()));
     }
     return data;
@@ -1268,32 +1623,48 @@ public final class RoleBusinessFrames {
 
   private List<Map<String, Object>> selectedTitleValues(Snapshot role) {
     var data = new ArrayList<>(RoleProtocolDefaults.emptySelectedTitles());
-    for (var title : org.jfzr.feature.TitleSelection.selected(this.ctx.database(), role.character.id())) {
-      var status = new java.util.TreeMap<>(title.status()).entrySet().stream()
-          .map(e -> m("Key", e.getKey(), "Value", e.getValue())).toList();
-      data.set(title.slot(), m("Value", m("TitleId", title.id(), "OidTitle", title.oid(), "Status", status,
-          "EventOptions", List.of(), "PeriodOption", m("Status", List.of(), "EventOptions", List.of(), "ExpirationTime", 0L),
-          "ExpirationTime", 271389657600000000L)));
+    for (var title :
+        org.jfzr.feature.TitleSelection.selected(this.ctx.database(), role.character.id())) {
+      var status =
+          new java.util.TreeMap<>(title.status())
+              .entrySet().stream()
+                  .map(entry -> m("Key", entry.getKey(), "Value", entry.getValue()))
+                  .toList();
+      data.set(
+          title.slot(),
+          m(
+              "Value",
+              m(
+                  "TitleId",
+                  title.id(),
+                  "OidTitle",
+                  title.oid(),
+                  "Status",
+                  status,
+                  "EventOptions",
+                  List.of(),
+                  "PeriodOption",
+                  m("Status", List.of(), "EventOptions", List.of(), "ExpirationTime", 0L),
+                  "ExpirationTime",
+                  271389657600000000L)));
     }
     return data;
   }
 
   public static record Snapshot(
-    String account,
-    CharacterDao.Character character,
-    EquipmentSnapshot equipment,
-    String classCode,
-    String actionList,
-    String defaultAction,
-    long playerSerial,
-    Map<String, Object> staticInfo,
-    Map<String, Object> dynamicInfo,
-    Map<String, Object> customizing,
-    Map<String, Double> statuses,
-    List<Map<String, Object>> skills,
-    List<Map<String, Object>> equipmentGroups,
-    Map<String, Object> etc,
-    VipEffectsDao.Active vip
-  ) {
-  }
+      String account,
+      CharacterDao.Character character,
+      EquipmentSnapshot equipment,
+      String classCode,
+      String actionList,
+      String defaultAction,
+      long playerSerial,
+      Map<String, Object> staticInfo,
+      Map<String, Object> dynamicInfo,
+      Map<String, Object> customizing,
+      Map<String, Double> statuses,
+      List<Map<String, Object>> skills,
+      List<Map<String, Object>> equipmentGroups,
+      Map<String, Object> etc,
+      VipEffectsDao.Active vip) {}
 }

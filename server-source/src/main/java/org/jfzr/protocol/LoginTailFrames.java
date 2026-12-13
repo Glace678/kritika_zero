@@ -7,48 +7,51 @@ import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 
 public final class LoginTailFrames {
-  private static final int[] REFERENCES = new int[]{32, 33, 34, 35, 36, 37, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 51, 53, 55, 57, 58};
+  private static final int[] REFERENCES =
+      new int[] {
+        32, 33, 34, 35, 36, 37, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 51, 53, 55, 57, 58
+      };
 
-  private LoginTailFrames() {
-  }
+  private LoginTailFrames() {}
 
-  public static List<LoginTailFrames.Item> build(String var0) {
+  public static List<LoginTailFrames.Item> build(String buildKey) {
     return build(GameBatch.context(), GameBatch.session());
   }
 
-  public static List<LoginTailFrames.Item> build(GameContext var0, Session var1) {
-    ServerFrameCatalog var2 = new ServerFrameCatalog(var0).readOnlyBurst(var1);
-    ArrayList var3 = new ArrayList();
+  public static List<LoginTailFrames.Item> build(GameContext gameContext, Session clientSession) {
+    ServerFrameCatalog serverFrameCatalog =
+        new ServerFrameCatalog(gameContext).readOnlyBurst(clientSession);
+    ArrayList entries = new ArrayList();
 
-    for (int var7 : REFERENCES) {
-      GameBatch.Frame var8 = var2.frame(var1, var7);
-      if (var8 != null) {
-        var3.add(new LoginTailFrames.Item(var7, var8.opcode(), var8.body(), var8.name()));
+    for (int number : REFERENCES) {
+      GameBatch.Frame frame = serverFrameCatalog.frame(clientSession, number);
+      if (frame != null) {
+        entries.add(new LoginTailFrames.Item(number, frame.opcode(), frame.body(), frame.name()));
       }
     }
 
-    return List.copyOf(var3);
+    return List.copyOf(entries);
   }
 
-  public static byte[] adapt(int var0, byte[] var1, String var2) {
-    if (var0 == 59898) {
-      return QuestCodec.playerOwned(var1, var2);
-    } else if (var0 == 39455) {
-      LinkedHashMap var3 = new LinkedHashMap<>(NativeScalarCodec.decode(new Packet(var0, var1)));
-      if (var3.containsKey("PlayerId")) {
-        var3.put("PlayerId", var2);
+  public static byte[] adapt(int adaptIndex, byte[] payload, String adaptKey) {
+    if (adaptIndex == 59898) {
+      return QuestCodec.playerOwned(payload, adaptKey);
+    } else if (adaptIndex == 39455) {
+      LinkedHashMap orderedLookup =
+          new LinkedHashMap<>(NativeScalarCodec.decode(new Packet(adaptIndex, payload)));
+      if (orderedLookup.containsKey("PlayerId")) {
+        orderedLookup.put("PlayerId", adaptKey);
       }
 
-      return NativeScalarCodec.encode(var0, var3).body();
+      return NativeScalarCodec.encode(adaptIndex, orderedLookup).body();
     } else {
-      return var1 == null ? new byte[0] : (byte[])var1.clone();
+      return payload == null ? new byte[0] : (byte[]) payload.clone();
     }
   }
 
   public static byte[] timeTail() {
-    return new byte[]{95, 68, 70, 0};
+    return new byte[] {95, 68, 70, 0};
   }
 
-  public static record Item(int idx, int opcode, byte[] body, String name) {
-  }
+  public static record Item(int idx, int opcode, byte[] body, String name) {}
 }

@@ -3,16 +3,15 @@ package org.jfzr.util;
 public final class InventoryTabIndex {
   public static final int TAB_COUNT = 13;
 
-  private InventoryTabIndex() {
-  }
+  private InventoryTabIndex() {}
 
-  public static int of(String var0) {
-    if (var0 == null) {
+  public static int of(String ofKey) {
+    if (ofKey == null) {
       return 12;
     } else {
-      String var1 = var0.trim().toUpperCase();
+      String text = ofKey.trim().toUpperCase();
 
-      return switch (var1) {
+      return switch (text) {
         case "EQUIPMENT_TAB" -> 0;
         case "CONSUME_TAB" -> 1;
         case "JEWEL_TAB" -> 2;

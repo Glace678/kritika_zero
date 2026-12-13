@@ -1,0 +1,529 @@
+{
+  "files": 30,
+  "total": {
+    "nested_ternaries": 0,
+    "packed_lines": 0,
+    "decompiler_names": 0,
+    "control_bodies": 0,
+    "business_initials": 0,
+    "nested_lists": 0,
+    "syntax": 0,
+    "platform_bytes": 0,
+    "powershell_grammar": 0,
+    "long_functions": 0,
+    "excess_depth": 0,
+    "long_code_lines": 0
+  },
+  "by_path": {
+    "server-source/src/main/java/org/jfzr/physics/navigation/BilinearWaterTile.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/ConstrainedDelaunay.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/ConstraintRecovery.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/ExactPredicates.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/ExhaustiveTriangulation.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/Expansion.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/Funnel.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/MutableTriangulation.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/NavigationMesh.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/PathSafety.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/Planar.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/Point2.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/RingValidation.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/ShortestPath.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/TerrainNavigation.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/main/java/org/jfzr/physics/navigation/WaterNavigation.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/test/java/Phase10NavigationAdaptiveResourceRegression.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/test/java/Phase10NavigationAdversarialRegression.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/test/java/Phase10NavigationBenchmark.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/test/java/Phase10NavigationFallbackRegression.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/test/java/Phase10NavigationMapRegression.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/test/java/Phase10NavigationParetoOracle.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/test/java/Phase10NavigationPredicateOracle.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/test/java/Phase10NavigationRegression.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/test/java/Phase10NavigationResourceRegression.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "server-source/src/test/java/Phase10NavigationWholeTerrainRegression.java": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "tools/p10_navigation_full_terrain.py": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "tools/p10_navigation_maps.py": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "tools/p10_navigation_overview.py": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    },
+    "tools/p10_navigation_zones.py": {
+      "counts": {
+        "nested_ternaries": 0,
+        "packed_lines": 0,
+        "decompiler_names": 0,
+        "control_bodies": 0,
+        "business_initials": 0,
+        "nested_lists": 0,
+        "syntax": 0,
+        "platform_bytes": 0,
+        "powershell_grammar": 0,
+        "long_functions": 0,
+        "excess_depth": 0,
+        "long_code_lines": 0
+      },
+      "rows": {}
+    }
+  }
+}

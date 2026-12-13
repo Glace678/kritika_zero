@@ -6,249 +6,386 @@ import java.util.Map;
 public final class RolePlayerInfoNativeCodec {
   public static final int OPCODE = 1230;
 
-  private RolePlayerInfoNativeCodec() {
+  private RolePlayerInfoNativeCodec() {}
+
+  private static int hash(String hashKey) {
+    return NativeWireCodec.hash(hashKey);
   }
 
-  private static int hash(String var0) {
-    return NativeWireCodec.hash(var0);
+  private static void empty(NativeWireCodec.Wire wire, String emptyKey, int emptyIndex) {
+    NativeItemCodec.empty(wire, emptyKey, emptyIndex);
   }
 
-  private static void empty(NativeWireCodec.Wire var0, String var1, int var2) {
-    NativeItemCodec.empty(var0, var1, var2);
+  private static void ints(NativeWireCodec.Wire wire, String... parts) {
+    RoleDynamicNativeCodec.ints(wire, parts);
   }
 
-  private static void ints(NativeWireCodec.Wire var0, String... var1) {
-    RoleDynamicNativeCodec.ints(var0, var1);
+  public static NativeWireCodec.Decoded decode(byte[] payload) {
+    NativeWireCodec.Wire wire = new NativeWireCodec.Wire(payload, null);
+    result(wire);
+    wire.finish();
+    return new NativeWireCodec.Decoded(1230, wire.values, wire.fields);
   }
 
-  public static NativeWireCodec.Decoded decode(byte[] var0) {
-    NativeWireCodec.Wire var1 = new NativeWireCodec.Wire(var0, null);
-    result(var1);
-    var1.finish();
-    return new NativeWireCodec.Decoded(1230, var1.values, var1.fields);
+  public static byte[] encode(Map<String, Object> lookup) {
+    NativeWireCodec.Wire wire = new NativeWireCodec.Wire(null, lookup);
+    result(wire);
+    wire.finish();
+    return wire.out.toByteArray();
   }
 
-  public static byte[] encode(Map<String, Object> var0) {
-    NativeWireCodec.Wire var1 = new NativeWireCodec.Wire(null, var0);
-    result(var1);
-    var1.finish();
-    return var1.out.toByteArray();
-  }
-
-  private static void result(NativeWireCodec.Wire var0) {
-    long var1 = var0.u32("Result");
-    var0.date("BlockExpiration");
-    if (var1 == 0L) {
-      var0.object("Player", "Player", hash("Apple::PlayerInfo"), RolePlayerInfoNativeCodec::schema);
+  private static void result(NativeWireCodec.Wire wire) {
+    long u32 = wire.u32("Result");
+    wire.date("BlockExpiration");
+    if (u32 == 0L) {
+      wire.object("Player", "Player", hash("Apple::PlayerInfo"), RolePlayerInfoNativeCodec::schema);
     }
   }
 
-  static void staticInfo(NativeWireCodec.Wire var0) {
-    var0.string("PlayerName");
-    var0.u64("PlayerSerial");
-    var0.string("PlayerGender");
-    var0.string("ClassType");
-    var0.date("CreatedDateTime");
-    var0.date("DeletedDateTime");
-    var0.bool8("IsDeleted");
+  static void staticInfo(NativeWireCodec.Wire wire) {
+    wire.string("PlayerName");
+    wire.u64("PlayerSerial");
+    wire.string("PlayerGender");
+    wire.string("ClassType");
+    wire.date("CreatedDateTime");
+    wire.date("DeletedDateTime");
+    wire.bool8("IsDeleted");
   }
 
-  static void skills(NativeWireCodec.Wire var0) {
-    var0.list("Skills", 52878, var0x -> {
-      var0x.u32("Key");
-      var0x.list("Value", "item_second_" + var0x.index, 14652, var0xx -> var0xx.object("Value", "item_" + var0xx.index, hash("Apple::Skill"), var0xxx -> {
-          var0xxx.string("Id");
-          var0xxx.u32("Level");
-          NativeItemCodec.events(var0xxx, "EventOptions");
-          var0xxx.u32("BonusPoint");
-          var0xxx.u64("OidSkill");
-          var0xxx.f32("BonusCooldown");
-          var0xxx.i32("CatalapisConsumeCount");
-          var0xxx.i16("UseOverClockPoint");
-        }));
-    });
-  }
-
-  static void quickSlots(NativeWireCodec.Wire var0) {
-    var0.list("QuickSlots", 14652, var0x -> var0x.list("Value", "item_" + var0x.index, 52878, var0xx -> {
-        var0xx.u32("Key");
-        var0xx.object("Value", "item_second_" + var0xx.index, hash("Apple::QuickSlot"), var0xxx -> {
-          var0xxx.string("QuickSlotType");
-          var0xxx.string("Command");
+  static void skills(NativeWireCodec.Wire wire) {
+    wire.list(
+        "Skills",
+        52878,
+        inputWire -> {
+          inputWire.u32("Key");
+          inputWire.list(
+              "Value",
+              "item_second_" + inputWire.index,
+              14652,
+              localWire ->
+                  localWire.object(
+                      "Value",
+                      "item_" + localWire.index,
+                      hash("Apple::Skill"),
+                      wire2 -> {
+                        wire2.string("Id");
+                        wire2.u32("Level");
+                        NativeItemCodec.events(wire2, "EventOptions");
+                        wire2.u32("BonusPoint");
+                        wire2.u64("OidSkill");
+                        wire2.f32("BonusCooldown");
+                        wire2.i32("CatalapisConsumeCount");
+                        wire2.i16("UseOverClockPoint");
+                      }));
         });
-      }));
   }
 
-  static void itemGroups(NativeWireCodec.Wire var0, String var1) {
-    var0.list(var1, 14652, var0x -> var0x.list("Value", "item_" + var0x.index, 14652, var0xx -> {
-        var0xx.constant("$fieldTag", 2, (long)hash("item_" + var0xx.index));
-        var0xx.node("Item", NativeItemCodec::schema);
-      }));
+  static void quickSlots(NativeWireCodec.Wire wire) {
+    wire.list(
+        "QuickSlots",
+        14652,
+        inputWire ->
+            inputWire.list(
+                "Value",
+                "item_" + inputWire.index,
+                52878,
+                localWire -> {
+                  localWire.u32("Key");
+                  localWire.object(
+                      "Value",
+                      "item_second_" + localWire.index,
+                      hash("Apple::QuickSlot"),
+                      wire2 -> {
+                        wire2.string("QuickSlotType");
+                        wire2.string("Command");
+                      });
+                }));
   }
 
-  static void subAvatars(NativeWireCodec.Wire var0) {
-    var0.list("SubAvatarSlots", 52878, var0x -> {
-      var0x.i32("Key");
-      var0x.list("Value", "item_second_" + var0x.index, 14652, var0xx -> var0xx.string("Value"));
-    });
+  static void itemGroups(NativeWireCodec.Wire wire, String itemGroupsKey) {
+    wire.list(
+        itemGroupsKey,
+        14652,
+        inputWire ->
+            inputWire.list(
+                "Value",
+                "item_" + inputWire.index,
+                14652,
+                localWire -> {
+                  localWire.constant("$fieldTag", 2, (long) hash("item_" + localWire.index));
+                  localWire.node("Item", NativeItemCodec::schema);
+                }));
   }
 
-  static void buffs(NativeWireCodec.Wire var0) {
-    var0.objects("List", "Apple::BuffInstance", var0x -> {
-      var0x.string("BuffId");
-
-      for (String var2 : List.of("Level", "Serial", "CasterSerial", "CasterOwnerSerial", "TargetSerial")) {
-        var0x.u32(var2);
-      }
-
-      var0x.date("EndTime");
-      var0x.f32("Duration");
-      var0x.u32("RandomSeed");
-    });
-    var0.u32("NextSerial");
+  static void subAvatars(NativeWireCodec.Wire wire) {
+    wire.list(
+        "SubAvatarSlots",
+        52878,
+        inputWire -> {
+          inputWire.i32("Key");
+          inputWire.list(
+              "Value",
+              "item_second_" + inputWire.index,
+              14652,
+              localWire -> localWire.string("Value"));
+        });
   }
 
-  static void itemEffects(NativeWireCodec.Wire var0) {
-    var0.list("ItemEffectPeriods", 52878, var0x -> {
-      var0x.u32("Key");
-      var0x.object("Value", "item_second_" + var0x.index, hash("Apple::ItemEffectPeriodInfo"), var0xx -> {
-        var0xx.u32("ItemSdbHash");
-        var0xx.date("ExpirationTime");
-      });
-    });
+  static void buffs(NativeWireCodec.Wire wire) {
+    wire.objects(
+        "List",
+        "Apple::BuffInstance",
+        inputWire -> {
+          inputWire.string("BuffId");
+
+          for (String text :
+              List.of("Level", "Serial", "CasterSerial", "CasterOwnerSerial", "TargetSerial")) {
+            inputWire.u32(text);
+          }
+
+          inputWire.date("EndTime");
+          inputWire.f32("Duration");
+          inputWire.u32("RandomSeed");
+        });
+    wire.u32("NextSerial");
   }
 
-  static void rank(NativeWireCodec.Wire var0) {
-    var0.i64("RankValue1");
-    var0.i64("RankValue2");
-    var0.date("LastUpdateDate");
+  static void itemEffects(NativeWireCodec.Wire wire) {
+    wire.list(
+        "ItemEffectPeriods",
+        52878,
+        inputWire -> {
+          inputWire.u32("Key");
+          inputWire.object(
+              "Value",
+              "item_second_" + inputWire.index,
+              hash("Apple::ItemEffectPeriodInfo"),
+              localWire -> {
+                localWire.u32("ItemSdbHash");
+                localWire.date("ExpirationTime");
+              });
+        });
   }
 
-  static void daily(NativeWireCodec.Wire var0) {
-    ints(var0, "DayPoint", "WeekPoint", "WeekReward", "UserResetCount");
-    var0.bool8("IsWeeklyRewardReceived");
+  static void rank(NativeWireCodec.Wire wire) {
+    wire.i64("RankValue1");
+    wire.i64("RankValue2");
+    wire.date("LastUpdateDate");
   }
 
-  static void schema(NativeWireCodec.Wire var0) {
-    var0.object("StaticInfo", "StaticInfo", hash("Apple::StaticPlayerInfo"), RolePlayerInfoNativeCodec::staticInfo);
-    var0.object("DynamicInfo", "DynamicInfo", hash("Apple::DynamicPlayerInfo"), RoleDynamicNativeCodec::schema);
-    skills(var0);
-    quickSlots(var0);
-    NativeItemCodec.stringMap(var0, "Licenses");
-    itemGroups(var0, "EquipItems");
-    subAvatars(var0);
-    var0.list("VisibleAvatars", 52878, var0x -> {
-      var0x.i32("Key");
-      var0x.list("Value", "item_second_" + var0x.index, 52878, var0xx -> {
-        var0xx.i32("Key");
-        var0xx.bool8("Value");
-      });
-    });
-    itemGroups(var0, "Inventories");
-
-    for (String var2 : List.of("PlayerBankItemLockInfos", "AvatarBankItemLockInfos", "StashItemLockInfos")) {
-      empty(var0, var2, 52878);
-    }
-
-    var0.object("Buffs", "Buffs", hash("Apple::BuffContainer"), RolePlayerInfoNativeCodec::buffs);
-
-    for (String var10 : List.of("AcceptedQuests", "PartyAcceptedQuests")) {
-      empty(var0, var10, 52878);
-    }
-
-    for (String var11 : List.of("QuestsOnNoticeList", "CraftsOnNoticeList", "UpgradesOnNoticeList")) {
-      var0.strings(var11);
-    }
-
-    for (String var12 : List.of("CompletedQuests", "TitleSubGroupRewardStatus", "TitleSubGroupStepReward", "TitleSubGroupStepRewardEventOption", "ActiveTitles")) {
-      empty(var0, var12, 52878);
-    }
-
-    var0.objects("SelectedTitles", "Apple::Title", RolePartialNativeCodec::title);
-    var0.strings("Tutorials");
-    var0.object("CustomizingData", "CustomizingData", hash("Apple::CustomizingData"), RoleOtherPlayerNativeCodec::customizing);
-    empty(var0, "EquipmentSets", 52878);
-
-    for (String var13 : List.of("Friends", "SentRequests", "ReceivedRequests")) {
-      empty(var0, var13, 14652);
-    }
-
-    var0.object("MyRankInfo", "MyRankInfo", hash("Apple::RankInfo"), RolePlayerInfoNativeCodec::rank);
-    empty(var0, "BlockingFriends", 14652);
-    empty(var0, "StageLimits", 52878);
-    var0.object("VolatileEventInfo", "VolatileEventInfo", hash("Apple::VolatileEventInfo"), var0x -> {
-      var0x.strings("OnTimeEventIds");
-      var0x.strings("EffectiveEventIds");
-    });
-    empty(var0, "RebuyItems", 14652);
-    var0.strings("AcceptedPvpMissions");
-    empty(var0, "AcceptedDailyToDoList", 52878);
-    empty(var0, "CompletedDailyToDoList", 52878);
-    var0.object("DailyTodoAchievement", "DailyTodoAchievement", hash("Apple::Sdb::DailyTodoAchievement"), RolePlayerInfoNativeCodec::daily);
-    empty(var0, "EventMissions", 14652);
-    RoleDynamicNativeCodec.intMap(var0, "Abilities");
-    ints(var0, "MarketAccountUsage", "MarketCharacterUsage", "CashExchangeAccountUsage", "CashExchangeCharacterUsage", "MailAccountUsage", "MailCharacterUsage");
-    RoleDynamicNativeCodec.intMap(var0, "RecoveredFatigues");
-    ints(var0, "GoldTradeAccountUsage", "GoldTradeCharacterUsage", "PersonalTradeUsage", "ItemLockCount");
-    var0.bool8("IsExistOldSkills");
-
-    for (String var14 : List.of("LimitedNpcShopItems", "AccountLimitedNpcShopItems", "TitleStepRewardItems", "DailyItemUseCounts", "Contracts")) {
-      empty(var0, var14, 52878);
-    }
-
-    itemEffects(var0);
-
-    for (String var15 : List.of("Imprintings", "ImprintingSlots", "ActiveForces", "PlantInfos", "CrestInfos", "CustomHudOffsets")) {
-      empty(var0, var15, 52878);
-    }
-
-    empty(var0, "EquipSouls", 14652);
-
-    for (String var16 : List.of("AffixBoard", "AffixReward", "Tolerances", "ToleranceMaterials")) {
-      empty(var0, var16, 52878);
-    }
-
-    var0.object("MentorInfo", "MentorInfo", hash("Apple::MentorInfo"), RolePlayerInfoNativeCodec::mentor);
-    empty(var0, "AvatarQuickSlots", 52878);
-    empty(var0, "DamageFontInfo", 52878);
-    empty(var0, "PetStorageInfos", 14652);
+  static void daily(NativeWireCodec.Wire wire) {
+    ints(wire, "DayPoint", "WeekPoint", "WeekReward", "UserResetCount");
+    wire.bool8("IsWeeklyRewardReceived");
   }
 
-  private static void mentor(NativeWireCodec.Wire var0) {
-    var0.string("Type");
-    ints(var0, "MentorPoint", "MenteePoint", "TodayPoint", "ReservedPoint", "GraduateCount");
-    var0.bool8("IsGraduated");
-    var0.string("GraduateMentorName");
-    var0.date("PenaltyExpireDateTime");
-    var0.object("OpponentInfo", "OpponentInfo", hash("Apple::MentorInfo::OpponentInfo"), var0x -> {
-      var0x.u64("OidPlayer");
-      var0x.string("CharacterName");
-      var0x.string("ClassName");
-      var0x.i64("VillageDps");
-      ints(var0x, "Level", "Viability", "Point");
-      var0x.bool8("OnLine");
-      var0x.bool8("IsOvercome");
-    });
-    var0.object("Enrollment", "Enrollment", hash("Apple::MentorInfo::EnrollmentInfo"), var0x -> {
-      var0x.u64("OidRegist");
-      var0x.u64("OidPlayer");
+  static void schema(NativeWireCodec.Wire wire) {
+    visitIdentityAndOwnedItems(wire);
+    visitQuestsTitlesAndSocialState(wire);
+    visitDailyGoalsAndTradeLimits(wire);
+    visitLateGameCollections(wire);
+  }
 
-      for (String var2 : List.of("ClassType", "CharacterName", "Title", "Message")) {
-        var0x.string(var2);
-      }
+  private static void visitIdentityAndOwnedItems(NativeWireCodec.Wire wire) {
+    wire.object(
+        "StaticInfo",
+        "StaticInfo",
+        hash("Apple::StaticPlayerInfo"),
+        RolePlayerInfoNativeCodec::staticInfo);
+    wire.object(
+        "DynamicInfo",
+        "DynamicInfo",
+        hash("Apple::DynamicPlayerInfo"),
+        RoleDynamicNativeCodec::schema);
+    skills(wire);
+    quickSlots(wire);
+    NativeItemCodec.stringMap(wire, "Licenses");
+    itemGroups(wire, "EquipItems");
+    subAvatars(wire);
+    wire.list(
+        "VisibleAvatars",
+        52878,
+        inputWire -> {
+          inputWire.i32("Key");
+          inputWire.list(
+              "Value",
+              "item_second_" + inputWire.index,
+              52878,
+              localWire -> {
+                localWire.i32("Key");
+                localWire.bool8("Value");
+              });
+        });
+    itemGroups(wire, "Inventories");
 
-      var0x.i32("Level");
-      var0x.i16("TimeType");
-      var0x.i64("VillageDps");
-      var0x.bool8("IsOverCome");
-      var0x.date("ExpiredTime");
-    });
-    empty(var0, "ApplyRequestInfos", 52878);
-    var0.object("BreakRequest", "BreakRequest", hash("Apple::MentorInfo::BreakRequestInfo"), var0x -> {
-      var0x.u64("OidRequest");
-      var0x.u64("OidPlayer");
-      var0x.date("ExpireDate");
-    });
-    var0.date("GraduateDateTime");
+    for (String text :
+        List.of("PlayerBankItemLockInfos", "AvatarBankItemLockInfos", "StashItemLockInfos")) {
+      empty(wire, text, 52878);
+    }
+
+    wire.object("Buffs", "Buffs", hash("Apple::BuffContainer"), RolePlayerInfoNativeCodec::buffs);
+  }
+
+  private static void visitQuestsTitlesAndSocialState(NativeWireCodec.Wire wire) {
+    for (String currentText : List.of("AcceptedQuests", "PartyAcceptedQuests")) {
+      empty(wire, currentText, 52878);
+    }
+
+    for (String localText :
+        List.of("QuestsOnNoticeList", "CraftsOnNoticeList", "UpgradesOnNoticeList")) {
+      wire.strings(localText);
+    }
+
+    for (String text2 :
+        List.of(
+            "CompletedQuests",
+            "TitleSubGroupRewardStatus",
+            "TitleSubGroupStepReward",
+            "TitleSubGroupStepRewardEventOption",
+            "ActiveTitles")) {
+      empty(wire, text2, 52878);
+    }
+
+    wire.objects("SelectedTitles", "Apple::Title", RolePartialNativeCodec::title);
+    wire.strings("Tutorials");
+    wire.object(
+        "CustomizingData",
+        "CustomizingData",
+        hash("Apple::CustomizingData"),
+        RoleOtherPlayerNativeCodec::customizing);
+    empty(wire, "EquipmentSets", 52878);
+
+    for (String text3 : List.of("Friends", "SentRequests", "ReceivedRequests")) {
+      empty(wire, text3, 14652);
+    }
+
+    wire.object(
+        "MyRankInfo", "MyRankInfo", hash("Apple::RankInfo"), RolePlayerInfoNativeCodec::rank);
+    empty(wire, "BlockingFriends", 14652);
+    empty(wire, "StageLimits", 52878);
+  }
+
+  private static void visitDailyGoalsAndTradeLimits(NativeWireCodec.Wire wire) {
+    wire.object(
+        "VolatileEventInfo",
+        "VolatileEventInfo",
+        hash("Apple::VolatileEventInfo"),
+        wire2 -> {
+          wire2.strings("OnTimeEventIds");
+          wire2.strings("EffectiveEventIds");
+        });
+    empty(wire, "RebuyItems", 14652);
+    wire.strings("AcceptedPvpMissions");
+    empty(wire, "AcceptedDailyToDoList", 52878);
+    empty(wire, "CompletedDailyToDoList", 52878);
+    wire.object(
+        "DailyTodoAchievement",
+        "DailyTodoAchievement",
+        hash("Apple::Sdb::DailyTodoAchievement"),
+        RolePlayerInfoNativeCodec::daily);
+    empty(wire, "EventMissions", 14652);
+    RoleDynamicNativeCodec.intMap(wire, "Abilities");
+    ints(
+        wire,
+        "MarketAccountUsage",
+        "MarketCharacterUsage",
+        "CashExchangeAccountUsage",
+        "CashExchangeCharacterUsage",
+        "MailAccountUsage",
+        "MailCharacterUsage");
+    RoleDynamicNativeCodec.intMap(wire, "RecoveredFatigues");
+    ints(
+        wire,
+        "GoldTradeAccountUsage",
+        "GoldTradeCharacterUsage",
+        "PersonalTradeUsage",
+        "ItemLockCount");
+    wire.bool8("IsExistOldSkills");
+  }
+
+  private static void visitLateGameCollections(NativeWireCodec.Wire wire) {
+    for (String text4 :
+        List.of(
+            "LimitedNpcShopItems",
+            "AccountLimitedNpcShopItems",
+            "TitleStepRewardItems",
+            "DailyItemUseCounts",
+            "Contracts")) {
+      empty(wire, text4, 52878);
+    }
+
+    itemEffects(wire);
+
+    for (String text5 :
+        List.of(
+            "Imprintings",
+            "ImprintingSlots",
+            "ActiveForces",
+            "PlantInfos",
+            "CrestInfos",
+            "CustomHudOffsets")) {
+      empty(wire, text5, 52878);
+    }
+
+    empty(wire, "EquipSouls", 14652);
+
+    for (String text6 : List.of("AffixBoard", "AffixReward", "Tolerances", "ToleranceMaterials")) {
+      empty(wire, text6, 52878);
+    }
+
+    wire.object(
+        "MentorInfo", "MentorInfo", hash("Apple::MentorInfo"), RolePlayerInfoNativeCodec::mentor);
+    empty(wire, "AvatarQuickSlots", 52878);
+    empty(wire, "DamageFontInfo", 52878);
+    empty(wire, "PetStorageInfos", 14652);
+  }
+
+  private static void mentor(NativeWireCodec.Wire wire) {
+    wire.string("Type");
+    ints(wire, "MentorPoint", "MenteePoint", "TodayPoint", "ReservedPoint", "GraduateCount");
+    wire.bool8("IsGraduated");
+    wire.string("GraduateMentorName");
+    wire.date("PenaltyExpireDateTime");
+    wire.object(
+        "OpponentInfo",
+        "OpponentInfo",
+        hash("Apple::MentorInfo::OpponentInfo"),
+        inputWire -> {
+          inputWire.u64("OidPlayer");
+          inputWire.string("CharacterName");
+          inputWire.string("ClassName");
+          inputWire.i64("VillageDps");
+          ints(inputWire, "Level", "Viability", "Point");
+          inputWire.bool8("OnLine");
+          inputWire.bool8("IsOvercome");
+        });
+    wire.object(
+        "Enrollment",
+        "Enrollment",
+        hash("Apple::MentorInfo::EnrollmentInfo"),
+        localWire -> {
+          localWire.u64("OidRegist");
+          localWire.u64("OidPlayer");
+
+          for (String text : List.of("ClassType", "CharacterName", "Title", "Message")) {
+            localWire.string(text);
+          }
+
+          localWire.i32("Level");
+          localWire.i16("TimeType");
+          localWire.i64("VillageDps");
+          localWire.bool8("IsOverCome");
+          localWire.date("ExpiredTime");
+        });
+    empty(wire, "ApplyRequestInfos", 52878);
+    wire.object(
+        "BreakRequest",
+        "BreakRequest",
+        hash("Apple::MentorInfo::BreakRequestInfo"),
+        wire2 -> {
+          wire2.u64("OidRequest");
+          wire2.u64("OidPlayer");
+          wire2.date("ExpireDate");
+        });
+    wire.date("GraduateDateTime");
   }
 }

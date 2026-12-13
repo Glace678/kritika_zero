@@ -4,22 +4,26 @@ import java.util.ArrayList;
 import java.util.List;
 
 public final class LoginBatch {
-  private LoginBatch() {
-  }
+  private LoginBatch() {}
 
   public static List<LoginBatch.Frame> load() {
-    ArrayList var0 = new ArrayList();
+    ArrayList entries = new ArrayList();
 
-    for (int var1 = 1; var1 <= 17; var1++) {
-      Packet var2 = GameBatch.context().loginFrames().byIndex(GameBatch.session(), var1);
-      var0.add(new LoginBatch.Frame(var1, var2.opcode(), var2.body(), "server login business protocol"));
+    for (int index = 1; index <= 17; index++) {
+      Packet packet = GameBatch.context().loginFrames().byIndex(GameBatch.session(), index);
+      entries.add(
+          new LoginBatch.Frame(
+              index, packet.opcode(), packet.body(), "server login business protocol"));
     }
 
-    return List.copyOf(var0);
+    return List.copyOf(entries);
   }
 
-  public static LoginBatch.Frame byOpcode(int var0) {
-    return load().stream().filter(var1 -> var1.opcode() == var0).findFirst().orElse(null);
+  public static LoginBatch.Frame byOpcode(int byOpcodeIndex) {
+    return load().stream()
+        .filter(frame -> frame.opcode() == byOpcodeIndex)
+        .findFirst()
+        .orElse(null);
   }
 
   public static record Frame(int idx, int opcode, byte[] body, String name) {

@@ -1,0 +1,594 @@
+{
+  "environment": {
+    "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "java_benchmark_vm": "-XX:ActiveProcessorCount=2 -Xbatch -XX:-TieredCompilation -XX:CompileThreshold=500",
+    "cpp_benchmark_flags": "-std=c++20 -O2 -ffp-contract=off"
+  },
+  "input_sha256": [
+    "19acbfb4f2a17b2e677911a8374f8a73d930f52b8f292dc27e2b74eae6e2b331",
+    "d51125836badd8039a13e53ce70ff5f95817f08474d24ac862c2b918044abdfe",
+    "6a39c521212da7d8c47094456fccadf344f154b5f9ce7007eb76e5db1ee79743"
+  ],
+  "statistic": "paired linear P99 / tree P99; median across reports, never pooled percentiles",
+  "n10000_all_medians_reach_30": false,
+  "n10000_all_repeats_reach_30": false,
+  "rows": [
+    {
+      "n": 100,
+      "language": "java",
+      "workload": "local",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 0.549,
+      "median_linear_us": 2.26,
+      "ratios": [
+        3.91743119266055,
+        4.116575591985427,
+        4.366288492706645
+      ],
+      "median_ratio": 4.116575591985427,
+      "min_ratio": 3.91743119266055,
+      "max_ratio": 4.366288492706645,
+      "runs_at_least_30": 0
+    },
+    {
+      "n": 1000,
+      "language": "java",
+      "workload": "local",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 1.151,
+      "median_linear_us": 79.948,
+      "ratios": [
+        68.98930481283422,
+        59.75186846038863,
+        76.73935708079931
+      ],
+      "median_ratio": 68.98930481283422,
+      "min_ratio": 59.75186846038863,
+      "max_ratio": 76.73935708079931,
+      "runs_at_least_30": 3
+    },
+    {
+      "n": 10000,
+      "language": "java",
+      "workload": "local",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 27.116,
+      "median_linear_us": 766.405,
+      "ratios": [
+        15.326282155934416,
+        32.624084794823766,
+        38.46902197964302
+      ],
+      "median_ratio": 32.624084794823766,
+      "min_ratio": 15.326282155934416,
+      "max_ratio": 38.46902197964302,
+      "runs_at_least_30": 2
+    },
+    {
+      "n": 50000,
+      "language": "java",
+      "workload": "local",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 54.478,
+      "median_linear_us": 3690.118,
+      "ratios": [
+        56.57347417480491,
+        79.1184388255646,
+        72.63697272293403
+      ],
+      "median_ratio": 72.63697272293403,
+      "min_ratio": 56.57347417480491,
+      "max_ratio": 79.1184388255646,
+      "runs_at_least_30": 3
+    },
+    {
+      "n": 100,
+      "language": "java",
+      "workload": "local",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 1.38,
+      "median_linear_us": 3.384,
+      "ratios": [
+        2.389130434782609,
+        2.7714987714987713,
+        5.631759329779132
+      ],
+      "median_ratio": 2.7714987714987713,
+      "min_ratio": 2.389130434782609,
+      "max_ratio": 5.631759329779132,
+      "runs_at_least_30": 0
+    },
+    {
+      "n": 1000,
+      "language": "java",
+      "workload": "local",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 2.802,
+      "median_linear_us": 88.97,
+      "ratios": [
+        31.75231977159172,
+        29.79885310983679,
+        48.83372859025033
+      ],
+      "median_ratio": 31.75231977159172,
+      "min_ratio": 29.79885310983679,
+      "max_ratio": 48.83372859025033,
+      "runs_at_least_30": 2
+    },
+    {
+      "n": 10000,
+      "language": "java",
+      "workload": "local",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 29.139,
+      "median_linear_us": 1000.706,
+      "ratios": [
+        208.6916881443299,
+        37.61563540272488,
+        31.5163139329806
+      ],
+      "median_ratio": 37.61563540272488,
+      "min_ratio": 31.5163139329806,
+      "max_ratio": 208.6916881443299,
+      "runs_at_least_30": 3
+    },
+    {
+      "n": 50000,
+      "language": "java",
+      "workload": "local",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 34.223,
+      "median_linear_us": 3369.364,
+      "ratios": [
+        98.4532039856237,
+        168.74416253916908,
+        58.45396196022551
+      ],
+      "median_ratio": 98.4532039856237,
+      "min_ratio": 58.45396196022551,
+      "max_ratio": 168.74416253916908,
+      "runs_at_least_30": 3
+    },
+    {
+      "n": 100,
+      "language": "java",
+      "workload": "long",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 1.788,
+      "median_linear_us": 1.877,
+      "ratios": [
+        1.0720511330621731,
+        1.0497762863534676,
+        0.945230998509687
+      ],
+      "median_ratio": 1.0497762863534676,
+      "min_ratio": 0.945230998509687,
+      "max_ratio": 1.0720511330621731,
+      "runs_at_least_30": 0
+    },
+    {
+      "n": 1000,
+      "language": "java",
+      "workload": "long",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 2.766,
+      "median_linear_us": 134.938,
+      "ratios": [
+        60.53746074472857,
+        38.471800433839476,
+        56.289393519800605
+      ],
+      "median_ratio": 56.289393519800605,
+      "min_ratio": 38.471800433839476,
+      "max_ratio": 60.53746074472857,
+      "runs_at_least_30": 3
+    },
+    {
+      "n": 10000,
+      "language": "java",
+      "workload": "long",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 12.387,
+      "median_linear_us": 696.652,
+      "ratios": [
+        76.06680110915049,
+        56.24057479615726,
+        18.066408627279145
+      ],
+      "median_ratio": 56.24057479615726,
+      "min_ratio": 18.066408627279145,
+      "max_ratio": 76.06680110915049,
+      "runs_at_least_30": 2
+    },
+    {
+      "n": 50000,
+      "language": "java",
+      "workload": "long",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 130.345,
+      "median_linear_us": 3984.739,
+      "ratios": [
+        32.1755801910315,
+        49.817955642237386,
+        30.006841095492522
+      ],
+      "median_ratio": 32.1755801910315,
+      "min_ratio": 30.006841095492522,
+      "max_ratio": 49.817955642237386,
+      "runs_at_least_30": 3
+    },
+    {
+      "n": 100,
+      "language": "java",
+      "workload": "long",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 1.379,
+      "median_linear_us": 2.939,
+      "ratios": [
+        2.127272727272727,
+        2.0074455899198167,
+        2.131254532269761
+      ],
+      "median_ratio": 2.127272727272727,
+      "min_ratio": 2.0074455899198167,
+      "max_ratio": 2.131254532269761,
+      "runs_at_least_30": 0
+    },
+    {
+      "n": 1000,
+      "language": "java",
+      "workload": "long",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 4.026,
+      "median_linear_us": 101.525,
+      "ratios": [
+        28.797069051167412,
+        6.394469988033004,
+        26.14489687995769
+      ],
+      "median_ratio": 26.14489687995769,
+      "min_ratio": 6.394469988033004,
+      "max_ratio": 28.797069051167412,
+      "runs_at_least_30": 0
+    },
+    {
+      "n": 10000,
+      "language": "java",
+      "workload": "long",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 27.56,
+      "median_linear_us": 706.164,
+      "ratios": [
+        63.84234854445319,
+        25.62278664731495,
+        80.81933404940924
+      ],
+      "median_ratio": 63.84234854445319,
+      "min_ratio": 25.62278664731495,
+      "max_ratio": 80.81933404940924,
+      "runs_at_least_30": 2
+    },
+    {
+      "n": 50000,
+      "language": "java",
+      "workload": "long",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 106.487,
+      "median_linear_us": 4176.694,
+      "ratios": [
+        36.953064312067035,
+        61.59381249264792,
+        43.65234253946492
+      ],
+      "median_ratio": 43.65234253946492,
+      "min_ratio": 36.953064312067035,
+      "max_ratio": 61.59381249264792,
+      "runs_at_least_30": 3
+    },
+    {
+      "n": 100,
+      "language": "cpp",
+      "workload": "local",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 0.77,
+      "median_linear_us": 4.138,
+      "ratios": [
+        3.3162983425414363,
+        51.08374384236453,
+        5.374025974025974
+      ],
+      "median_ratio": 5.374025974025974,
+      "min_ratio": 3.3162983425414363,
+      "max_ratio": 51.08374384236453,
+      "runs_at_least_30": 1
+    },
+    {
+      "n": 1000,
+      "language": "cpp",
+      "workload": "local",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 1.235,
+      "median_linear_us": 159.936,
+      "ratios": [
+        91.98686371100165,
+        126.53164556962025,
+        130.58056680161943
+      ],
+      "median_ratio": 126.53164556962025,
+      "min_ratio": 91.98686371100165,
+      "max_ratio": 130.58056680161943,
+      "runs_at_least_30": 3
+    },
+    {
+      "n": 10000,
+      "language": "cpp",
+      "workload": "local",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 31.734,
+      "median_linear_us": 923.989,
+      "ratios": [
+        23.164518335350134,
+        462.4736091298146,
+        29.116688725026783
+      ],
+      "median_ratio": 29.116688725026783,
+      "min_ratio": 23.164518335350134,
+      "max_ratio": 462.4736091298146,
+      "runs_at_least_30": 1
+    },
+    {
+      "n": 50000,
+      "language": "cpp",
+      "workload": "local",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 91.069,
+      "median_linear_us": 4165.76,
+      "ratios": [
+        44.62078351836037,
+        85.14991375254822,
+        45.742898241992336
+      ],
+      "median_ratio": 45.742898241992336,
+      "min_ratio": 44.62078351836037,
+      "max_ratio": 85.14991375254822,
+      "runs_at_least_30": 3
+    },
+    {
+      "n": 100,
+      "language": "cpp",
+      "workload": "local",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 0.917,
+      "median_linear_us": 15.83,
+      "ratios": [
+        2.977855477855478,
+        16.68071654373024,
+        31.600872410032714
+      ],
+      "median_ratio": 16.68071654373024,
+      "min_ratio": 2.977855477855478,
+      "max_ratio": 31.600872410032714,
+      "runs_at_least_30": 1
+    },
+    {
+      "n": 1000,
+      "language": "cpp",
+      "workload": "local",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 1.54,
+      "median_linear_us": 195.341,
+      "ratios": [
+        126.8448051948052,
+        107.1789090909091,
+        235.00957243139757
+      ],
+      "median_ratio": 126.8448051948052,
+      "min_ratio": 107.1789090909091,
+      "max_ratio": 235.00957243139757,
+      "runs_at_least_30": 3
+    },
+    {
+      "n": 10000,
+      "language": "cpp",
+      "workload": "local",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 34.231,
+      "median_linear_us": 977.094,
+      "ratios": [
+        40.4840933656627,
+        262.75422138836774,
+        16.20818127529693
+      ],
+      "median_ratio": 40.4840933656627,
+      "min_ratio": 16.20818127529693,
+      "max_ratio": 262.75422138836774,
+      "runs_at_least_30": 2
+    },
+    {
+      "n": 50000,
+      "language": "cpp",
+      "workload": "local",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 67.487,
+      "median_linear_us": 2609.791,
+      "ratios": [
+        37.80626825609853,
+        36.46945962186107,
+        58.729666454280085
+      ],
+      "median_ratio": 37.80626825609853,
+      "min_ratio": 36.46945962186107,
+      "max_ratio": 58.729666454280085,
+      "runs_at_least_30": 3
+    },
+    {
+      "n": 100,
+      "language": "cpp",
+      "workload": "long",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 1.947,
+      "median_linear_us": 21.866,
+      "ratios": [
+        1.9043701799485862,
+        12.200407955124936,
+        11.230611196712891
+      ],
+      "median_ratio": 11.230611196712891,
+      "min_ratio": 1.9043701799485862,
+      "max_ratio": 12.200407955124936,
+      "runs_at_least_30": 0
+    },
+    {
+      "n": 1000,
+      "language": "cpp",
+      "workload": "long",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 3.88,
+      "median_linear_us": 375.179,
+      "ratios": [
+        89.24333967649858,
+        116.6354084581035,
+        71.60618556701031
+      ],
+      "median_ratio": 89.24333967649858,
+      "min_ratio": 71.60618556701031,
+      "max_ratio": 116.6354084581035,
+      "runs_at_least_30": 3
+    },
+    {
+      "n": 10000,
+      "language": "cpp",
+      "workload": "long",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 56.909,
+      "median_linear_us": 1207.094,
+      "ratios": [
+        19.575343798650753,
+        27.30072052401747,
+        20.177177599325237
+      ],
+      "median_ratio": 20.177177599325237,
+      "min_ratio": 19.575343798650753,
+      "max_ratio": 27.30072052401747,
+      "runs_at_least_30": 0
+    },
+    {
+      "n": 50000,
+      "language": "cpp",
+      "workload": "long",
+      "clock": "wall",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 117.524,
+      "median_linear_us": 3823.801,
+      "ratios": [
+        32.53634151322283,
+        30.212326002833017,
+        54.02862966651465
+      ],
+      "median_ratio": 32.53634151322283,
+      "min_ratio": 30.212326002833017,
+      "max_ratio": 54.02862966651465,
+      "runs_at_least_30": 3
+    },
+    {
+      "n": 100,
+      "language": "cpp",
+      "workload": "long",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 2.113,
+      "median_linear_us": 4.716,
+      "ratios": [
+        2.2276806802078415,
+        1.8277330809275911,
+        13.25380228136882
+      ],
+      "median_ratio": 2.2276806802078415,
+      "min_ratio": 1.8277330809275911,
+      "max_ratio": 13.25380228136882,
+      "runs_at_least_30": 0
+    },
+    {
+      "n": 1000,
+      "language": "cpp",
+      "workload": "long",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 4.031,
+      "median_linear_us": 215.367,
+      "ratios": [
+        85.26420243115852,
+        54.26228269085412,
+        33.5830304945489
+      ],
+      "median_ratio": 54.26228269085412,
+      "min_ratio": 33.5830304945489,
+      "max_ratio": 85.26420243115852,
+      "runs_at_least_30": 3
+    },
+    {
+      "n": 10000,
+      "language": "cpp",
+      "workload": "long",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 61.278,
+      "median_linear_us": 1672.8,
+      "ratios": [
+        22.70417835877079,
+        27.298541075100363,
+        24.688839111803663
+      ],
+      "median_ratio": 24.688839111803663,
+      "min_ratio": 22.70417835877079,
+      "max_ratio": 27.298541075100363,
+      "runs_at_least_30": 0
+    },
+    {
+      "n": 50000,
+      "language": "cpp",
+      "workload": "long",
+      "clock": "cpu",
+      "measured_per_repeat": 3840,
+      "median_tree_us": 113.005,
+      "median_linear_us": 4962.019,
+      "ratios": [
+        38.74367743396344,
+        39.880279633644534,
+        55.30157789226359
+      ],
+      "median_ratio": 39.880279633644534,
+      "min_ratio": 38.74367743396344,
+      "max_ratio": 55.30157789226359,
+      "runs_at_least_30": 3
+    }
+  ]
+}

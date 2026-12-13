@@ -9,28 +9,56 @@ import org.jfzr.session.Session;
 public final class GameBatch {
   private static final ThreadLocal<GameBatch.Request> CURRENT = new ThreadLocal<>();
 
-  private GameBatch() {
-  }
+  private GameBatch() {}
 
-  public static GameBatch.Scope forSession(GameContext var0, Session var1) {
-    GameBatch.Request var2 = CURRENT.get();
-    CURRENT.set(new GameBatch.Request(Objects.requireNonNull(var0), Objects.requireNonNull(var1), new ServerFrameCatalog(var0),new java.util.HashMap<>()));
-    return new GameBatch.Scope(var2);
+  public static GameBatch.Scope forSession(GameContext gameContext, Session inputPrevious) {
+    GameBatch.Request currentRequest = CURRENT.get();
+    CURRENT.set(
+        new GameBatch.Request(
+            Objects.requireNonNull(gameContext),
+            Objects.requireNonNull(inputPrevious),
+            new ServerFrameCatalog(gameContext),
+            new java.util.HashMap<>()));
+    return new GameBatch.Scope(currentRequest);
   }
 
   /** Registered only by the authoritative role snapshot. Lives solely in the current request. */
-  public static void registerWardrobe(GameContext ctx,long cid){
-    var r=CURRENT.get();if(r==null||r.context()!=ctx||org.jfzr.feature.SoloGuildProgress.catalog(ctx.database())==null)return;
-    var items=org.jfzr.feature.Phase3Gear.worn(ctx.database(),cid);
-    if(items.isEmpty()){r.wardrobe().values().removeIf(w->w.character()==cid);return;}
-    var ch=ctx.characters().findById(cid);
-    if(ch!=null)r.wardrobe().put(ch.name(),new RoleListBuilder.Wardrobe(cid,items));
+  public static void registerWardrobe(GameContext ctx, long cid) {
+    var currentRequest = CURRENT.get();
+    if (currentRequest == null
+        || currentRequest.context() != ctx
+        || org.jfzr.feature.SoloGuildProgress.catalog(ctx.database()) == null) {
+      return;
+    }
+
+    var items = org.jfzr.feature.Phase3Gear.worn(ctx.database(), cid);
+    if (items.isEmpty()) {
+      currentRequest
+          .wardrobe()
+          .values()
+          .removeIf(inputWardrobe -> inputWardrobe.character() == cid);
+      return;
+    }
+    var ch = ctx.characters().findById(cid);
+    if (ch != null) {
+      currentRequest.wardrobe().put(ch.name(), new RoleListBuilder.Wardrobe(cid, items));
+    }
   }
-  static byte[] appearance(int op,byte[] body){
-    if(op!=48117&&op!=16326&&op!=56648&&op!=7641&&op!=24299)return body;
-    var r=CURRENT.get();if(r==null||r.wardrobe().isEmpty())return body;
-    return RoleListBuilder.withWardrobe(r.context(),r.wardrobe(),op,body);
+
+  static byte[] appearance(int op, byte[] body) {
+    if (op != 48117 && op != 16326 && op != 56648 && op != 7641 && op != 24299) {
+      return body;
+    }
+
+    var currentRequest = CURRENT.get();
+    if (currentRequest == null || currentRequest.wardrobe().isEmpty()) {
+      return body;
+    }
+
+    return RoleListBuilder.withWardrobe(
+        currentRequest.context(), currentRequest.wardrobe(), op, body);
   }
+
   static GameContext context() {
     return request().context;
   }
@@ -40,55 +68,69 @@ public final class GameBatch {
   }
 
   private static GameBatch.Request request() {
-    GameBatch.Request var0 = CURRENT.get();
-    if (var0 == null) {
+    GameBatch.Request currentRequest = CURRENT.get();
+    if (currentRequest == null) {
       throw new IllegalStateException("Frame operations require an active server/session scope");
     } else {
-      return var0;
+      return currentRequest;
     }
   }
 
   public static List<GameBatch.Frame> load() {
-    GameBatch.Request var0 = request();
-    ServerFrameCatalog var1 = var0.catalog.readOnlyBurst(var0.session);
-    ArrayList var2 = new ArrayList();
+    GameBatch.Request currentRequest = request();
+    ServerFrameCatalog serverFrameCatalog =
+        currentRequest.catalog.readOnlyBurst(currentRequest.session);
+    ArrayList entries = new ArrayList();
 
-    for (ServerFrameCatalog.Definition var4 : ServerFrameCatalog.metadata()) {
-      int var5 = var4.opcode();
-      if (var5 != 36249 && var5 != 40805 && var5 != 7641 && var5 != 39432) {
-        GameBatch.Frame var6 = var1.frame(var0.session, var4.referenceId());
-        if (var6 != null) {
-          var2.add(var6);
+    for (ServerFrameCatalog.Definition definition : ServerFrameCatalog.metadata()) {
+      int currentOpcode = definition.opcode();
+      if (currentOpcode != 36249
+          && currentOpcode != 40805
+          && currentOpcode != 7641
+          && currentOpcode != 39432) {
+        GameBatch.Frame frame =
+            serverFrameCatalog.frame(currentRequest.session, definition.referenceId());
+        if (frame != null) {
+          entries.add(frame);
         }
       }
     }
 
-    return List.copyOf(var2);
+    return List.copyOf(entries);
   }
 
   public static List<GameBatch.Frame> all() {
     return new ArrayList<>(load());
   }
 
-  public static GameBatch.Frame byIdx(int var0) {
-    GameBatch.Request var1 = request();
-    return ServerFrameCatalog.opcodeAt(var0) < 0 ? byOpcode(var0) : var1.catalog.frame(var1.session, var0);
+  public static GameBatch.Frame byIdx(int byIdxIndex) {
+    GameBatch.Request currentRequest = request();
+    return ServerFrameCatalog.opcodeAt(byIdxIndex) < 0
+        ? byOpcode(byIdxIndex)
+        : currentRequest.catalog.frame(currentRequest.session, byIdxIndex);
   }
 
-  public static GameBatch.Frame byOpcode(int var0) {
-    GameBatch.Request var1 = request();
-    Packet var2 = var1.catalog.packet(var1.session, var0);
-    if (var2 == null) {
+  public static GameBatch.Frame byOpcode(int byOpcodeIndex) {
+    GameBatch.Request currentRequest = request();
+    Packet packet = currentRequest.catalog.packet(currentRequest.session, byOpcodeIndex);
+    if (packet == null) {
       return null;
     } else {
-      int var3=Indices.BY_OPCODE.getOrDefault(var0,0);
-      return new GameBatch.Frame(var3, var0, var2.body(), "server business protocol");
+      int number = Indices.BY_OPCODE.getOrDefault(byOpcodeIndex, 0);
+      return new GameBatch.Frame(number, byOpcodeIndex, packet.body(), "server business protocol");
     }
   }
 
   private static final class Indices {
-    static final java.util.Map<Integer,Integer> BY_OPCODE=build();
-    static java.util.Map<Integer,Integer> build(){var m=new java.util.HashMap<Integer,Integer>();for(var d:ServerFrameCatalog.metadata())m.putIfAbsent(d.opcode(),d.referenceId());return java.util.Map.copyOf(m);}
+    static final java.util.Map<Integer, Integer> BY_OPCODE = build();
+
+    static java.util.Map<Integer, Integer> build() {
+      var lookup = new java.util.HashMap<Integer, Integer>();
+      for (var definition : ServerFrameCatalog.metadata()) {
+        lookup.putIfAbsent(definition.opcode(), definition.referenceId());
+      }
+      return java.util.Map.copyOf(lookup);
+    }
   }
 
   public static record Frame(int idx, int opcode, byte[] body, String name) {
@@ -97,14 +139,17 @@ public final class GameBatch {
     }
   }
 
-  private static record Request(GameContext context, Session session, ServerFrameCatalog catalog,java.util.Map<String,RoleListBuilder.Wardrobe> wardrobe) {
-  }
+  private static record Request(
+      GameContext context,
+      Session session,
+      ServerFrameCatalog catalog,
+      java.util.Map<String, RoleListBuilder.Wardrobe> wardrobe) {}
 
   public static final class Scope implements AutoCloseable {
     private final GameBatch.Request previous;
 
-    private Scope(GameBatch.Request var1) {
-      this.previous = var1;
+    private Scope(GameBatch.Request inputPrevious) {
+      this.previous = inputPrevious;
     }
 
     @Override

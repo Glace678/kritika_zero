@@ -12,154 +12,116 @@ import org.slf4j.LoggerFactory;
 public final class GameplayMigration {
   private static final Logger log = LoggerFactory.getLogger(GameplayMigration.class);
 
-  private GameplayMigration() {
+  private GameplayMigration() {}
+
+  public static void apply(Database database) {
+    apply(database, ServerConfig.load().resourceRoot());
   }
 
-  public static void apply(Database var0) {
-    apply(var0, ServerConfig.load().resourceRoot());
-  }
-
-  public static void apply(Database var0, String var1) {
-    try (InputStream var2 = GameplayMigration.class.getResourceAsStream("/gameplay_defaults.sql")) {
-      if (var2 == null) {
+  public static void apply(Database database, String resourceRoot) {
+    try (InputStream input =
+        GameplayMigration.class.getResourceAsStream("/gameplay_defaults.sql")) {
+      if (input == null) {
         throw new IllegalStateException("Missing gameplay_defaults.sql");
       }
 
-      String var3 = new String(var2.readAllBytes(), StandardCharsets.UTF_8);
+      String schemaSql = new String(input.readAllBytes(), StandardCharsets.UTF_8);
 
-      try (
-        Connection var4 = var0.open();
-        Statement var5 = var4.createStatement();
-      ) {
-        var4.setAutoCommit(false);
+      try (Connection connection = database.open();
+          Statement statement = connection.createStatement(); ) {
+        connection.setAutoCommit(false);
 
         try {
-          for (String var7 : Database.splitStatements(var3)) {
-            var5.execute(var7);
+          for (String text : Database.splitStatements(schemaSql)) {
+            statement.execute(text);
           }
 
-          try (
-            InputStream var31 = GameplayMigration.class.getResourceAsStream("/stage_difficulty_enum.tsv");
-            PreparedStatement var35 = var4.prepareStatement("INSERT OR IGNORE INTO stage_difficulty_enum(name,wire_value,source) VALUES(?,?,?)");
-          ) {
-            if (var31 == null) {
-              throw new IllegalStateException("Missing native stage difficulty enum");
-            }
+          seedStageDifficulty(connection);
 
-            for (String var11 : new String(var31.readAllBytes(), StandardCharsets.UTF_8).split("\\R")) {
-              if (!var11.isBlank() && !var11.startsWith("#") && !var11.startsWith("name\t")) {
-                String[] var12 = var11.split("\t", 3);
-                if (var12.length != 3) {
-                  throw new IllegalArgumentException("Invalid difficulty enum resource row");
-                }
+          ensureTextColumn(connection, "character_progress", "tutorial_end_at");
+          ensureTextColumn(connection, "character_quest", "quest_type");
+          ensureTextColumn(connection, "character_quest_history", "quest_type");
 
-                var35.setString(1, var12[0]);
-                var35.setInt(2, Integer.parseInt(var12[1]));
-                var35.setString(3, var12[2]);
-                var35.executeUpdate();
-              }
-            }
-          }
-
-          ensureTextColumn(var4, "character_progress", "tutorial_end_at");
-          ensureTextColumn(var4, "character_quest", "quest_type");
-          ensureTextColumn(var4, "character_quest_history", "quest_type");
-
-          boolean needQuestCat = true;
-          try (Statement var32 = var4.createStatement()) {
-            var32.execute("CREATE TABLE IF NOT EXISTS quest_category_zh(category TEXT PRIMARY KEY, zh TEXT NOT NULL)");
-            try (var rs = var32.executeQuery("SELECT COUNT(*) FROM quest_category_zh")) {
-              if (rs.next() && rs.getLong(1) > 0) needQuestCat = false;
-            }
-          }
-
-          if (needQuestCat) {
-            // Resolve the locale fallback once per distinct category, not once per quest row.
-            try (PreparedStatement var33 = var4.prepareStatement(
-                "WITH categories(Category) AS MATERIALIZED (SELECT DISTINCT Category FROM Quest WHERE Category IS NOT NULL AND Category<>?4) INSERT OR REPLACE INTO quest_category_zh(category, zh) SELECT d.Category, COALESCE((SELECT l.zh FROM locale_text l WHERE l.key=?1||d.Category LIMIT 1),(SELECT l.zh FROM locale_text l WHERE l.key LIKE ?2||SUBSTR(d.Category,1,6)||?3 LIMIT 1),d.Category) FROM categories d"
-              )) {
-              var33.setString(1, "UiAs.Enum.QuestCategory.QuestCategory.");
-              var33.setString(2, "UiAs.Enum.QuestCategory.QuestCategory.");
-              var33.setString(3, "%");
-              var33.setString(4, "");
-              var33.executeUpdate();
-            }
-          }
-
-          String var34 = "(SELECT z.zh FROM Quest d LEFT JOIN quest_category_zh z ON z.category=d.Category WHERE d.Id=%s ORDER BY CASE WHEN d.src_file='Quest/Quest_CN.xml' THEN 0 WHEN d.src_file='Quest/Quest.xml' THEN 1 ELSE 2 END, d.row_id LIMIT 1)";
-
-          try (Statement var36 = var4.createStatement()) {
-            var36.execute("UPDATE character_quest SET quest_type = " + String.format(var34, "character_quest.quest_id") + " WHERE quest_type IS NULL");
-            var36.execute("UPDATE character_quest_history SET quest_type = " + String.format(var34, "character_quest_history.quest_id") + " WHERE quest_type IS NULL");
-          }
-
-          registerSector01ReturnSegments(var4);
-          var4.commit();
-        } catch (Exception var26) {
-          var4.rollback();
-          throw var26;
+          reconcileQuestTypeLabels(connection);
+          registerSector01ReturnSegments(connection);
+          connection.commit();
+        } catch (Exception failure) {
+          connection.rollback();
+          throw failure;
         }
       }
-    } catch (Exception var30) {
-      throw new IllegalStateException("Gameplay configuration migration failed", var30);
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Gameplay configuration migration failed", currentFailure);
     }
 
-    StageLicenseRulesImporter.apply(var0, var1);
-    ProgressionMigration.apply(var0, var1);
-    QuestRulesMigration.apply(var0, var1);
-    GuideQuestRulesMigration.apply(var0, var1);
-    QuestAuxiliaryMigration.apply(var0, var1);
-    PromotionMigration.apply(var0, var1);
-    SkillGrowthMigration.apply(var0);
-    DirectPurchaseMigration.apply(var0);
-    InventoryCapacityMigration.apply(var0);
-    PetInventoryMigration.apply(var0);
-    EquipmentActionMigration.apply(var0);
-    VipEffectsMigration.apply(var0, var1);
-    ConsumableMigration.apply(var0, var1);
-    StageCombatPowerMigration.apply(var0, var1);
-    StageSettlementMigration.apply(var0, var1);
-    NpcVitalMigration.apply(var0, var1);
-    MonsterLootMigration.apply(var0, var1);
-    MonsterLootCatalogMigration.apply(var0, var1);
-    LoginProtocolMigration.apply(var0, var1);
-    InputCommandMigration.apply(var0, var1);
-    SessionValuesMigration.apply(var0, var1);
-    DungeonReturnMigration.apply(var0);
-    LoginConfigurationMigration.apply(var0, var1);
-    RoleProtocolMigration.apply(var0, var1);
-    ClassActorStatusMigration.apply(var0, var1);
-    MonsterExperienceMigration.apply(var0, var1);
-    StageProgressMigration.apply(var0, var1);
-    SkillActionsMigration.apply(var0);
-    LoginLifecycleMigration.apply(var0);
-    GuildMigration.apply(var0, var1);
-    LauncherMigration.apply(var0);
-    ensureHotQueryIndexes(var0);
+    StageLicenseRulesImporter.apply(database, resourceRoot);
+    ProgressionMigration.apply(database, resourceRoot);
+    QuestRulesMigration.apply(database, resourceRoot);
+    GuideQuestRulesMigration.apply(database, resourceRoot);
+    QuestAuxiliaryMigration.apply(database, resourceRoot);
+    PromotionMigration.apply(database, resourceRoot);
+    SkillGrowthMigration.apply(database);
+    DirectPurchaseMigration.apply(database);
+    InventoryCapacityMigration.apply(database);
+    PetInventoryMigration.apply(database);
+    EquipmentActionMigration.apply(database);
+    VipEffectsMigration.apply(database, resourceRoot);
+    ConsumableMigration.apply(database, resourceRoot);
+    StageCombatPowerMigration.apply(database, resourceRoot);
+    StageSettlementMigration.apply(database, resourceRoot);
+    NpcVitalMigration.apply(database, resourceRoot);
+    MonsterLootMigration.apply(database, resourceRoot);
+    MonsterLootCatalogMigration.apply(database, resourceRoot);
+    LoginProtocolMigration.apply(database, resourceRoot);
+    InputCommandMigration.apply(database, resourceRoot);
+    SessionValuesMigration.apply(database, resourceRoot);
+    DungeonReturnMigration.apply(database);
+    LoginConfigurationMigration.apply(database, resourceRoot);
+    RoleProtocolMigration.apply(database, resourceRoot);
+    ClassActorStatusMigration.apply(database, resourceRoot);
+    MonsterExperienceMigration.apply(database, resourceRoot);
+    StageProgressMigration.apply(database, resourceRoot);
+    SkillActionsMigration.apply(database);
+    LoginLifecycleMigration.apply(database);
+    GuildMigration.apply(database, resourceRoot);
+    LauncherMigration.apply(database);
+    ensureHotQueryIndexes(database);
   }
 
   private static void ensureHotQueryIndexes(Database db) {
-    String[][] specs = new String[][]{
-      {"class_skill", "idx_class_skill_code_src", "class_code,source,sort_idx"},
-      {"Skill", "idx_skill_owner_class", "OwnerClassType"},
-      {"StageInfo", "idx_stageinfo_type", "StageType"},
-      {"Npc", "idx_npc_rank", "Rank"}
-    };
-    try (Connection c = db.open(); Statement st = c.createStatement()) {
+    String[][] specs =
+        new String[][] {
+          {"class_skill", "idx_class_skill_code_src", "class_code,source,sort_idx"},
+          {"Skill", "idx_skill_owner_class", "OwnerClassType"},
+          {"StageInfo", "idx_stageinfo_type", "StageType"},
+          {"Npc", "idx_npc_rank", "Rank"}
+        };
+    try (Connection connection = db.open();
+        Statement st = connection.createStatement()) {
       for (String[] sp : specs) {
-        try (var trs = st.executeQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='" + sp[0] + "'")) {
-          if (!trs.next()) continue;
+        try (var trs =
+            st.executeQuery(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='" + sp[0] + "'")) {
+          if (!trs.next()) {
+            continue;
+          }
         }
         var cols = new java.util.HashSet<String>();
         try (var prs = st.executeQuery("PRAGMA table_info(\"" + sp[0] + "\")")) {
-          while (prs.next()) cols.add(prs.getString("name"));
+          while (prs.next()) {
+            cols.add(prs.getString("name"));
+          }
         }
         boolean ok = true;
         for (String col : sp[2].split(",")) {
-          if (!cols.contains(col)) { ok = false; break; }
+          if (!cols.contains(col)) {
+            ok = false;
+            break;
+          }
         }
         if (ok) {
-          st.execute("CREATE INDEX IF NOT EXISTS " + sp[1] + " ON \"" + sp[0] + "\"(" + sp[2] + ")");
+          st.execute(
+              "CREATE INDEX IF NOT EXISTS " + sp[1] + " ON \"" + sp[0] + "\"(" + sp[2] + ")");
         }
       }
     } catch (Exception ignored) {
@@ -167,46 +129,132 @@ public final class GameplayMigration {
     }
   }
 
-  private static void registerSector01ReturnSegments(Connection var0) {
-    Object[][] var1 = new Object[][]{
-      {"Ep01Stage01", "Sector01", "pre", 213, 216},
-      {"Ep01Stage01", "Sector01", "change", 217, 217},
-      {"Ep01Stage01", "Sector01", "clock", 218, 218},
-      {"Ep01Stage01", "Sector01", "spawn", 178, 187},
-      {"Ep01Stage01", "Sector01", "tail", 165, 167},
-      {"Ep01Stage02", "Sector01", "pre", 448, 449},
-      {"Ep01Stage02", "Sector01", "change", 450, 450},
-      {"Ep01Stage02", "Sector01", "clock", 451, 451},
-      {"Ep01Stage02", "Sector01", "spawn", 374, 384},
-      {"Ep01Stage02", "Sector01", "tail", 346, 348}
-    };
-    int var2 = 0;
+  private static void registerSector01ReturnSegments(Connection connection) {
+    Object[][] objectArray =
+        new Object[][] {
+          {"Ep01Stage01", "Sector01", "pre", 213, 216},
+          {"Ep01Stage01", "Sector01", "change", 217, 217},
+          {"Ep01Stage01", "Sector01", "clock", 218, 218},
+          {"Ep01Stage01", "Sector01", "spawn", 178, 187},
+          {"Ep01Stage01", "Sector01", "tail", 165, 167},
+          {"Ep01Stage02", "Sector01", "pre", 448, 449},
+          {"Ep01Stage02", "Sector01", "change", 450, 450},
+          {"Ep01Stage02", "Sector01", "clock", 451, 451},
+          {"Ep01Stage02", "Sector01", "spawn", 374, 384},
+          {"Ep01Stage02", "Sector01", "tail", 346, 348}
+        };
+    int segmentCount = 0;
 
-    for (Object[] var6 : var1) {
-      try (PreparedStatement var7 = var0.prepareStatement(
-          "INSERT OR REPLACE INTO sector_frame_segment(stage_id,sector_id,kind,frame_lo,frame_hi,source) VALUES(?,?,?,?,?,?)"
-        )) {
-        var7.setString(1, (String)var6[0]);
-        var7.setString(2, (String)var6[1]);
-        var7.setString(3, (String)var6[2]);
-        var7.setInt(4, (Integer)var6[3]);
-        var7.setInt(5, (Integer)var6[4]);
-        var7.setString(6, "derived-sector01-return");
-        var7.executeUpdate();
-        var2++;
-      } catch (Exception var12) {
-        log.warn("[Migrate] \u767b\u8bb0 Sector01 \u6bb5\u5931\u8d25 {}/{}: {}", new Object[]{var6[0], var6[1], var12.toString()});
+    for (Object[] arguments : objectArray) {
+      try (PreparedStatement insertSectorFrameSegment =
+          connection.prepareStatement(
+              ("INSERT OR REPLACE INTO sector_frame_segment(stage_id,sector_id,kind,fra"
+                  + "me_lo,frame_hi,source) VALUES(?,?,?,?,?,?)"))) {
+        insertSectorFrameSegment.setString(1, (String) arguments[0]);
+        insertSectorFrameSegment.setString(2, (String) arguments[1]);
+        insertSectorFrameSegment.setString(3, (String) arguments[2]);
+        insertSectorFrameSegment.setInt(4, (Integer) arguments[3]);
+        insertSectorFrameSegment.setInt(5, (Integer) arguments[4]);
+        insertSectorFrameSegment.setString(6, "derived-sector01-return");
+        insertSectorFrameSegment.executeUpdate();
+        segmentCount++;
+      } catch (Exception failure) {
+        log.warn(
+            "[Migrate] \u767b\u8bb0 Sector01 \u6bb5\u5931\u8d25 {}/{}: {}",
+            new Object[] {arguments[0], arguments[1], failure.toString()});
       }
     }
 
-    log.info("[Migrate] \u5df2\u767b\u8bb0 Sector01\uff08\u8fd4\u56de\u8d77\u59cb\u6247\u533a\uff09\u6bb5\u7ed1\u5b9a {} \u884c", var2);
+    log.info(
+        ("[Migrate] \u5df2\u767b\u8bb0 Sector01\uff08\u8fd4\u56de\u8d77\u59cb"
+            + "\u6247\u533a\uff09\u6bb5\u7ed1\u5b9a {} \u884c"),
+        segmentCount);
   }
 
   // Both identifiers are internal literals, never configuration or network data.
-  private static void ensureTextColumn(Connection c, String table, String column) throws java.sql.SQLException {
-    try (Statement s = c.createStatement(); var columns = s.executeQuery("PRAGMA table_info(" + table + ")")) {
-      while (columns.next()) if (column.equalsIgnoreCase(columns.getString("name"))) return;
+  private static void ensureTextColumn(Connection connection, String table, String column)
+      throws java.sql.SQLException {
+    try (Statement statement = connection.createStatement();
+        var columns = statement.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (columns.next()) {
+        if (column.equalsIgnoreCase(columns.getString("name"))) {
+          return;
+        }
+      }
     }
-    try (Statement s = c.createStatement()) { s.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " TEXT"); }
+    try (Statement alterTable = connection.createStatement()) {
+      alterTable.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " TEXT");
+    }
+  }
+
+  private static void seedStageDifficulty(Connection connection) throws Exception {
+    try (InputStream difficultyTsv =
+            GameplayMigration.class.getResourceAsStream("/stage_difficulty_enum.tsv");
+        PreparedStatement insertStageDifficultyEnum =
+            connection.prepareStatement(
+                "INSERT OR IGNORE INTO stage_difficulty_enum(name,wire_value,source) VALUES(?,?,?)"); ) {
+      if (difficultyTsv == null) {
+        throw new IllegalStateException("Missing native stage difficulty enum");
+      }
+
+      for (String enumRow :
+          new String(difficultyTsv.readAllBytes(), StandardCharsets.UTF_8).split("\\R")) {
+        if (!(!enumRow.isBlank()
+            && !enumRow.startsWith("#")
+            && !enumRow.startsWith("name\t"))) {
+          continue;
+        }
+
+        String[] columns = enumRow.split("\t", 3);
+        if (columns.length != 3) {
+          throw new IllegalArgumentException("Invalid difficulty enum resource row");
+        }
+
+        insertStageDifficultyEnum.setString(1, columns[0]);
+        insertStageDifficultyEnum.setInt(2, Integer.parseInt(columns[1]));
+        insertStageDifficultyEnum.setString(3, columns[2]);
+        insertStageDifficultyEnum.executeUpdate();
+      }
+    }
+  }
+
+  private static void reconcileQuestTypeLabels(Connection connection) throws Exception {
+    boolean needQuestCat = true;
+    try (Statement categoryDdl = connection.createStatement()) {
+      categoryDdl.execute(
+          "CREATE TABLE IF NOT EXISTS quest_category_zh(category TEXT PRIMARY KEY, zh TEXT NOT NULL)");
+      try (var rs = categoryDdl.executeQuery("SELECT COUNT(*) FROM quest_category_zh")) {
+        if (rs.next() && rs.getLong(1) > 0) {
+          needQuestCat = false;
+        }
+      }
+    }
+
+    if (needQuestCat) {
+      // Resolve the locale fallback once per distinct category, not once per quest row.
+      try (PreparedStatement insertQuest =
+          connection.prepareStatement(
+              "WITH categories(Category) AS MATERIALIZED (SELECT DISTINCT Category FROM Quest WHERE Category IS NOT NULL AND Category<>?4) INSERT OR REPLACE INTO quest_category_zh(category, zh) SELECT d.Category, COALESCE((SELECT l.zh FROM locale_text l WHERE l.key=?1||d.Category LIMIT 1),(SELECT l.zh FROM locale_text l WHERE l.key LIKE ?2||SUBSTR(d.Category,1,6)||?3 LIMIT 1),d.Category) FROM categories d")) {
+        insertQuest.setString(1, "UiAs.Enum.QuestCategory.QuestCategory.");
+        insertQuest.setString(2, "UiAs.Enum.QuestCategory.QuestCategory.");
+        insertQuest.setString(3, "%");
+        insertQuest.setString(4, "");
+        insertQuest.executeUpdate();
+      }
+    }
+
+    String localizedTitleSql =
+        "(SELECT z.zh FROM Quest d LEFT JOIN quest_category_zh z ON z.category=d.Category WHERE d.Id=%s ORDER BY CASE WHEN d.src_file='Quest/Quest_CN.xml' THEN 0 WHEN d.src_file='Quest/Quest.xml' THEN 1 ELSE 2 END, d.row_id LIMIT 1)";
+
+    try (Statement backfillLabels = connection.createStatement()) {
+      backfillLabels.execute(
+          "UPDATE character_quest SET quest_type = "
+              + String.format(localizedTitleSql, "character_quest.quest_id")
+              + " WHERE quest_type IS NULL");
+      backfillLabels.execute(
+          "UPDATE character_quest_history SET quest_type = "
+              + String.format(localizedTitleSql, "character_quest_history.quest_id")
+              + " WHERE quest_type IS NULL");
+    }
   }
 }

@@ -10,58 +10,111 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.Phase8EconomyCodec;
 import org.jfzr.session.Session;
 
-/** Application entry point for a verified local UI selector. Never derive item identity or a grant from client data. */
+/**
+ * Application entry point for a verified local UI selector. Never derive item identity or a grant
+ * from client data.
+ */
 public final class DisassembleSync {
-    private static final Map<GameContext,SalvageFormulas> FORMULAS=new WeakHashMap<>();
-    private static synchronized SalvageFormulas readFormulas(GameContext ctx)throws IOException {
-        var existing=FORMULAS.get(ctx);if(existing!=null)return existing;
-        var built=new SalvageFormulas(Path.of(ctx.config().effectiveResourceRoot()));FORMULAS.put(ctx,built);return built;
+  private static final Map<GameContext, SalvageFormulas> FORMULAS = new WeakHashMap<>();
+
+  private static synchronized SalvageFormulas readFormulas(GameContext ctx) throws IOException {
+    var existing = FORMULAS.get(ctx);
+    if (existing != null) {
+      return existing;
     }
-    public static DisassembleService.Result apply(GameContext ctx,Session s,List<DisassembleService.Slot> slots)throws Exception{
-        int owner=EconomySession.owner(ctx,s,true);
-        var result=new DisassembleService(ctx.database(),readFormulas(ctx),ThreadLocalRandom.current()).execute(owner,slots);
-        if(EconomySession.same(s,owner)){
-            for(var loc:result.removed())ctx.sendPacket(s,new Packet(60812,BackpackSender.buildEmpty(loc.tab(),loc.index())));
-            EconomySession.grants(ctx,s,result.grants());
-            GoldSender.send(ctx,s,result.wallet());
-        }
-        return result;
+
+    var built = new SalvageFormulas(Path.of(ctx.config().effectiveResourceRoot()));
+    FORMULAS.put(ctx, built);
+    return built;
+  }
+
+  public static DisassembleService.Result apply(
+      GameContext ctx, Session clientSession, List<DisassembleService.Slot> slots)
+      throws Exception {
+    int owner = EconomySession.owner(ctx, clientSession, true);
+    var result =
+        new DisassembleService(ctx.database(), readFormulas(ctx), ThreadLocalRandom.current())
+            .execute(owner, slots);
+    if (EconomySession.same(clientSession, owner)) {
+      for (var loc : result.removed()) {
+        ctx.sendPacket(
+            clientSession, new Packet(60812, BackpackSender.buildEmpty(loc.tab(), loc.index())));
+      }
+
+      EconomySession.grants(ctx, clientSession, result.grants());
+      GoldSender.send(ctx, clientSession, result.wallet());
     }
-    /** Native 0x6F6B -> 0x4BD5 + 0xBDF0 handler (exact JFZR.exe ItemTransformSystem state machine). */
-    public static DisassembleService.Result applyNative(GameContext ctx,Session s,Phase8EconomyCodec.DisassemblyRequest req)throws Exception{
-        if(req.disassemblyType()!=Phase8EconomyCodec.DISASSEMBLY_EQUIPMENT){
-            throw new IllegalArgumentException("Only equipment disassembly (type 0) is supported locally");
-        }
-        int owner=EconomySession.owner(ctx,s,true);
-        // Capture item metadata before deletion so 0x4BD5 EachResultItems carries accurate OriginalItemId & Grade.
-        var beforeMap=new HashMap<DisassembleService.Slot,String[]>();
-        try(var c=ctx.database().open();var q=c.prepareStatement(
-            "SELECT tab,slot_index,item_id,COALESCE(grade,'') FROM character_inventory WHERE character_id=? AND equipped=0")){
-            q.setLong(1,owner);try(var r=q.executeQuery()){
-                while(r.next())beforeMap.put(new DisassembleService.Slot(r.getInt(1),r.getInt(2)),new String[]{r.getString(3),r.getString(4)});
-            }
-        }
-        var slots=req.items().stream().map(e->new DisassembleService.Slot(e.tabCategory(),e.slotIndex())).toList();
-        var result=apply(ctx,s,slots);
-        if(EconomySession.same(s,owner)){
-            var totalMap=new LinkedHashMap<String,Integer>();
-            for(var g:result.grants())totalMap.merge(g.item().itemId(),g.added(),Math::addExact);
-            var totalYields=totalMap.entrySet().stream()
-                .map(e->new Phase8EconomyCodec.DisassemblyYield(e.getKey(),e.getValue())).toList();
-            var eachList=new ArrayList<Phase8EconomyCodec.DisassemblyEach>();
-            var slotIndexes=new ArrayList<Integer>();
-            for(int i=0;i<slots.size();i++){
-                var sl=slots.get(i);
-                slotIndexes.add(sl.index());
-                var meta=beforeMap.get(sl);
-                String origId=meta!=null&&meta[0]!=null?meta[0]:"";
-                String grade=meta!=null&&meta[1]!=null?meta[1]:"";
-                eachList.add(new Phase8EconomyCodec.DisassemblyEach(origId,1,grade,i==0?totalYields:List.of()));
-            }
-            ctx.sendPacket(s,Phase8EconomyCodec.disassemblyResult(0,totalYields,eachList,req.disassemblyType(),slotIndexes));
-            ctx.sendPacket(s,Phase8EconomyCodec.disassemblyFinished(true));
-        }
-        return result;
+    return result;
+  }
+
+  /**
+   * Native 0x6F6B -> 0x4BD5 + 0xBDF0 handler (exact JFZR.exe ItemTransformSystem state machine).
+   */
+  public static DisassembleService.Result applyNative(
+      GameContext ctx, Session clientSession, Phase8EconomyCodec.DisassemblyRequest req)
+      throws Exception {
+    if (req.disassemblyType() != Phase8EconomyCodec.DISASSEMBLY_EQUIPMENT) {
+      throw new IllegalArgumentException(
+          "Only equipment disassembly (type 0) is supported locally");
     }
-    private DisassembleSync(){}
+    int owner = EconomySession.owner(ctx, clientSession, true);
+    // Capture item metadata before deletion so 0x4BD5 EachResultItems carries accurate
+    // OriginalItemId & Grade.
+    var beforeMap = new HashMap<DisassembleService.Slot, String[]>();
+    try (var connection = ctx.database().open();
+        var findCharacterInventory =
+            connection.prepareStatement(
+                "SELECT tab,slot_index,item_id,COALESCE(grade,'') FROM character_inventory WHERE character_id=? AND equipped=0")) {
+      findCharacterInventory.setLong(1, owner);
+      try (var rows = findCharacterInventory.executeQuery()) {
+        while (rows.next()) {
+          beforeMap.put(
+              new DisassembleService.Slot(rows.getInt(1), rows.getInt(2)),
+              new String[] {rows.getString(3), rows.getString(4)});
+        }
+      }
+    }
+    var slots =
+        req.items().stream()
+            .map(
+                disassembleEntry ->
+                    new DisassembleService.Slot(
+                        disassembleEntry.tabCategory(), disassembleEntry.slotIndex()))
+            .toList();
+    var result = apply(ctx, clientSession, slots);
+    if (EconomySession.same(clientSession, owner)) {
+      var totalMap = new LinkedHashMap<String, Integer>();
+      for (var inventoryChange : result.grants()) {
+        totalMap.merge(inventoryChange.item().itemId(), inventoryChange.added(), Math::addExact);
+      }
+
+      var totalYields =
+          totalMap.entrySet().stream()
+              .map(
+                  inputEntry ->
+                      new Phase8EconomyCodec.DisassemblyYield(
+                          inputEntry.getKey(), inputEntry.getValue()))
+              .toList();
+      var eachList = new ArrayList<Phase8EconomyCodec.DisassemblyEach>();
+      var slotIndexes = new ArrayList<Integer>();
+      for (int i = 0; i < slots.size(); i++) {
+        var sl = slots.get(i);
+        slotIndexes.add(sl.index());
+        var meta = beforeMap.get(sl);
+        String origId = meta != null && meta[0] != null ? meta[0] : "";
+        String grade = meta != null && meta[1] != null ? meta[1] : "";
+        eachList.add(
+            new Phase8EconomyCodec.DisassemblyEach(
+                origId, 1, grade, i == 0 ? totalYields : List.of()));
+      }
+      ctx.sendPacket(
+          clientSession,
+          Phase8EconomyCodec.disassemblyResult(
+              0, totalYields, eachList, req.disassemblyType(), slotIndexes));
+      ctx.sendPacket(clientSession, Phase8EconomyCodec.disassemblyFinished(true));
+    }
+    return result;
+  }
+
+  private DisassembleSync() {}
 }

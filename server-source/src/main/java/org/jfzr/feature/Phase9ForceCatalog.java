@@ -14,185 +14,303 @@ import org.w3c.dom.Element;
 import static org.jfzr.feature.Phase9Endgame.*;
 
 /**
- * Resolve both SDB IDs and the earlier local console's numeric IDs to ONE persisted R1 key.
- * XML is read from the installed resource directory only, before starting the SQL transaction.
- * Compact SQL projections alone lose 4 of 5 nested status vectors.
+ * Resolve both SDB IDs and the earlier local console's numeric IDs to ONE persisted R1 key. XML is
+ * read from the installed resource directory only, before starting the SQL transaction. Compact SQL
+ * projections alone lose 4 of 5 nested status vectors.
  */
 final class Phase9ForceCatalog {
-    record Stat(String name,int cap,double scale) {}
-    record Step(double weight,int lo,int hi) {}
-    record Pick(Stat stat,double weight,List<Step> branches) {}
-    record Option(String id,int count,List<Pick> choices) {}
-    record Force(String id,int stage,long cost,Map<String,Stat> stats) {
-        int key(){return (int)OpcodeHash.hash(id);}
-    }
-    record Band(String key,float floor,float ceiling){}
-    private final Map<Integer,Force> forces=new HashMap<>();
-    private final Map<Integer,Option> options=new HashMap<>();
-    private final Map<Integer,List<Band>> cubes=new HashMap<>();
-    private static final Map<Path,Phase9ForceCatalog> CACHE=new ConcurrentHashMap<>();
+  record Stat(String name, int cap, double scale) {}
 
-    static Phase9ForceCatalog from(String root){
-        Path path=Path.of(root).toAbsolutePath().normalize().resolve("Common/Database");
-        return CACHE.computeIfAbsent(path,dir->{
-            try{return new Phase9ForceCatalog(dir);}
-            catch(Exception bad){throw new IllegalArgumentException("Malformed P9 force definitions",bad);}
+  record Step(double weight, int lo, int hi) {}
+
+  record Pick(Stat stat, double weight, List<Step> branches) {}
+
+  record Option(String id, int count, List<Pick> choices) {}
+
+  record Force(String id, int stage, long cost, Map<String, Stat> stats) {
+    int key() {
+      return (int) OpcodeHash.hash(id);
+    }
+  }
+
+  record Band(String key, float floor, float ceiling) {}
+
+  private final Map<Integer, Force> forces = new HashMap<>();
+  private final Map<Integer, Option> options = new HashMap<>();
+  private final Map<Integer, List<Band>> cubes = new HashMap<>();
+  private static final Map<Path, Phase9ForceCatalog> CACHE = new ConcurrentHashMap<>();
+
+  static Phase9ForceCatalog from(String root) {
+    Path path = Path.of(root).toAbsolutePath().normalize().resolve("Common/Database");
+    return CACHE.computeIfAbsent(
+        path,
+        dir -> {
+          try {
+            return new Phase9ForceCatalog(dir);
+          } catch (Exception bad) {
+            throw new IllegalArgumentException("Malformed P9 force definitions", bad);
+          }
         });
+  }
+
+  private static List<Element> children(Element element, String key) {
+    var rows = new ArrayList<Element>();
+    for (var node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (node instanceof Element currentElement && currentElement.getTagName().equals(key)) {
+        rows.add(currentElement);
+      }
     }
-    private static List<Element> children(Element e,String key){
-        var rows=new ArrayList<Element>();
-        for(var n=e.getFirstChild();n!=null;n=n.getNextSibling())
-            if(n instanceof Element a && a.getTagName().equals(key))rows.add(a);
-        return rows;
-    }
-    private static Element child(Element e,String key){
-        var rows=children(e,key);require(rows.size()==1);return rows.getFirst();
-    }
-    private static List<Element> items(Element e,String key){return children(child(e,key),"item");}
-    private static String field(Element e,String key){return child(e,key).getAttribute("value");}
-    private static int number(Element e,String key){return Integer.parseInt(field(e,key));}
-    private static Element file(Path dir,String name)throws Exception{
-        Path path=dir.resolve(name+".xml");
-        require(Files.isRegularFile(path) && Files.size(path)<8_000_000);
-        return child(QuestRulesDao.document(path).getDocumentElement(),name);
-    }
-    private static String[] range(String value){
-        require(value.startsWith("(") && value.endsWith(")"));
-        var fields=value.substring(1,value.length()-1).strip().split("\\s*,\\s*");
-        require(fields.length==2);
-        return fields;
-    }
-    private static <T> void add(Map<Integer,T> map,String key,T entry){
-        require(map.putIfAbsent((int)OpcodeHash.hash(key),entry)==null);
-        require(map.putIfAbsent(ItemHash.of(key),entry)==null);
-    }
-    private Phase9ForceCatalog(Path dir)throws Exception{
-        if(!Files.exists(dir.resolve("ForceInfo.xml")) && !Files.exists(dir.resolve("ForceOptionInfo.xml"))
-                && !Files.exists(dir.resolve("PowerOfChaosInfo.xml"))){
-            // Existing minimal developer fixtures predate these three tables. No synthetic stat claims.
-            for(int i=1;i<=7;i++){
-                String id="Force0"+i;
-                add(forces,id,new Force(id,i,0,Map.of()));
-                for(String suffix:List.of("_LOW","_MIDDLE","_HIGH"))
-                    add(options,id+suffix,new Option(id+suffix,0,List.of()));
-            }
-            return;
+
+    return rows;
+  }
+
+  private static Element child(Element element, String key) {
+    var rows = children(element, key);
+    require(rows.size() == 1);
+    return rows.getFirst();
+  }
+
+  private static List<Element> items(Element element, String key) {
+    return children(child(element, key), "item");
+  }
+
+  private static String field(Element element, String key) {
+    return child(element, key).getAttribute("value");
+  }
+
+  private static int number(Element element, String key) {
+    return Integer.parseInt(field(element, key));
+  }
+
+  private static Element file(Path dir, String name) throws Exception {
+    Path path = dir.resolve(name + ".xml");
+    require(Files.isRegularFile(path) && Files.size(path) < 8_000_000);
+    return child(QuestRulesDao.document(path).getDocumentElement(), name);
+  }
+
+  private static String[] range(String value) {
+    require(value.startsWith("(") && value.endsWith(")"));
+    var fields = value.substring(1, value.length() - 1).strip().split("\\s*,\\s*");
+    require(fields.length == 2);
+    return fields;
+  }
+
+  private static <T> void add(Map<Integer, T> map, String key, T entry) {
+    require(map.putIfAbsent((int) OpcodeHash.hash(key), entry) == null);
+    require(map.putIfAbsent(ItemHash.of(key), entry) == null);
+  }
+
+  private Phase9ForceCatalog(Path dir) throws Exception {
+    if (!Files.exists(dir.resolve("ForceInfo.xml"))
+        && !Files.exists(dir.resolve("ForceOptionInfo.xml"))
+        && !Files.exists(dir.resolve("PowerOfChaosInfo.xml"))) {
+      // Existing minimal developer fixtures predate these three tables. No synthetic stat claims.
+      for (int i = 1; i <= 7; i++) {
+        String id = "Force0" + i;
+        add(forces, id, new Force(id, i, 0, Map.of()));
+        for (String suffix : List.of("_LOW", "_MIDDLE", "_HIGH")) {
+          add(options, id + suffix, new Option(id + suffix, 0, List.of()));
         }
-        int stage=0;
-        String expected="Force01";
-        for(var row:children(file(dir,"ForceInfo"),"item")){
-            String id=field(row,"Id");
-            require(id.equals(expected) && id.equals("Force0"+(++stage)));
-            expected=field(row,"NextForceId");
-            var stats=new HashMap<String,Stat>();
-            for(var item:items(row,"ForceStatuses")){
-                String key=field(item,"key");
-                var meta=child(item,"value");
-                int cap=number(meta,"MaxValue");
-                var decimals=children(meta,"NumberPointType");
-                String point=decimals.isEmpty()?"":field(meta,"NumberPointType");
-                double scale=switch(point){case ""->1; case "POINT2"->.01; default->throw new IllegalArgumentException(point);};
-                require(cap>0 && cap<1_000_000 && stats.put(key,new Stat(key,cap,scale))==null);
-            }
-            int cost=number(row,"UnlockGold");
-            require(cost>=0 && !stats.isEmpty());
-            add(forces,id,new Force(id,stage,cost,Map.copyOf(stats)));
+      }
+      return;
+    }
+    int stage = 0;
+    String expected = "Force01";
+    for (var row : children(file(dir, "ForceInfo"), "item")) {
+      String id = field(row, "Id");
+      require(id.equals(expected) && id.equals("Force0" + (++stage)));
+      expected = field(row, "NextForceId");
+      var stats = new HashMap<String, Stat>();
+      for (var item : items(row, "ForceStatuses")) {
+        String key = field(item, "key");
+        var meta = child(item, "value");
+        int cap = number(meta, "MaxValue");
+        var decimals = children(meta, "NumberPointType");
+        String point = decimals.isEmpty() ? "" : field(meta, "NumberPointType");
+        double scale =
+            switch (point) {
+              case "" -> 1;
+              case "POINT2" -> .01;
+              default -> throw new IllegalArgumentException(point);
+            };
+        require(cap > 0 && cap < 1_000_000 && stats.put(key, new Stat(key, cap, scale)) == null);
+      }
+      int cost = number(row, "UnlockGold");
+      require(cost >= 0 && !stats.isEmpty());
+      add(forces, id, new Force(id, stage, cost, Map.copyOf(stats)));
+    }
+    require(stage == 7 && expected.isEmpty());
+    for (var row : children(file(dir, "ForceOptionInfo"), "item")) {
+      addOption(row);
+    }
+
+    require(options.size() == 42);
+    var table = file(dir, "PowerOfChaosInfo");
+    require(number(table, "MaxCubeCount") == 5);
+    for (var group : items(table, "RandomCubeStatus")) {
+      addCube(group);
+    }
+
+    require(cubes.size() == 5);
+  }
+
+  private void addCube(Element group) {
+    int index = number(group, "key") - 1;
+    require(index >= 0 && index < 5);
+    var bands = new ArrayList<Band>();
+    for (var row : items(group, "value")) {
+      var first =
+          items(row, "Range").stream()
+              .filter(element -> field(element, "key").equals("MIDDLE"))
+              .findFirst()
+              .orElseThrow();
+      String[] limits = range(field(first, "value"));
+      float lo = Float.parseFloat(limits[0]), hi = Float.parseFloat(limits[1]);
+      require(lo <= hi && Float.isFinite(lo + hi));
+      bands.add(new Band(field(row, "Id"), lo, hi));
+    }
+    require(!bands.isEmpty() && cubes.put(index, List.copyOf(bands)) == null);
+  }
+
+  private void addOption(Element row) {
+    String id = field(row, "Id");
+    int count = number(row, "MaxSelectStatusCount");
+    String parent = id.substring(0, id.indexOf('_'));
+    var force = resolve(ItemHash.of(parent));
+    require(force.id.equals(parent));
+    var choices = new ArrayList<Pick>();
+    for (var entry : items(row, "StatusInfos")) {
+      var stat = force.stats.get(field(entry, "StatusId"));
+      require(stat != null);
+      double weight = Double.parseDouble(field(entry, "Probability"));
+      require(weight > 0 && weight <= 1);
+      var details = items(entry, "DetailStatusInfos");
+      require(details.size() == 1);
+      var bounds = range(field(details.getFirst(), "Range"));
+      require(bounds[0].equals("0") && bounds[1].equals("100"));
+      var steps = new ArrayList<Step>();
+      for (var chance : items(details.getFirst(), "FluctuationProbabilities")) {
+        var values = range(field(chance, "Value"));
+        int lo = Integer.parseInt(values[0]), hi = Integer.parseInt(values[1]);
+        double probability = Double.parseDouble(field(chance, "Probability"));
+        require(
+            lo <= hi && lo >= -1_000_000 && hi < 1_000_000 && probability > 0 && probability <= 1);
+        steps.add(new Step(probability, lo, hi));
+      }
+      require(Math.abs(steps.stream().mapToDouble(Step::weight).sum() - 1) < 1e-5);
+      choices.add(new Pick(stat, weight, List.copyOf(steps)));
+    }
+    require(
+        count > 0
+            && count <= choices.size()
+            && Math.abs(choices.stream().mapToDouble(Pick::weight).sum() - 1) < 1e-5);
+    add(options, id, new Option(id, count, List.copyOf(choices)));
+  }
+
+  Force resolve(int hash) {
+    var force = forces.get(hash);
+    require(force != null);
+    return force;
+  }
+
+  Option resolve(Force force, int hash) {
+    var option = options.get(hash);
+    require(option != null && option.id.startsWith(force.id + "_"));
+    return option;
+  }
+
+  private static <T> T draw(List<T> list, java.util.function.ToDoubleFunction<T> weight) {
+    double target = ThreadLocalRandom.current().nextDouble(list.stream().mapToDouble(weight).sum());
+    for (var item : list) {
+      if ((target -= weight.applyAsDouble(item)) < 0) {
+        return item;
+      }
+    }
+
+    return list.getLast();
+  }
+
+  void roll(Connection connection, long owner, Force force, Option option, Phase9ResponseData out)
+      throws Exception {
+    // Reroll replaces the unsaved selection. Never leak a discarded zero-valued option into the
+    // saved set.
+    exec(
+        connection,
+        "DELETE FROM p9_force_stats WHERE owner=? AND k=? AND applied=0",
+        owner,
+        force.key());
+    var prior = new TreeMap<String, Integer>();
+    try (var findP =
+        connection.prepareStatement(
+            "SELECT name,applied FROM p9_force_stats WHERE owner=? AND k=?")) {
+      findP.setLong(1, owner);
+      findP.setInt(2, force.key());
+      try (var currentRows = findP.executeQuery()) {
+        while (currentRows.next()) {
+          prior.put(currentRows.getString(1), currentRows.getInt(2));
         }
-        require(stage==7 && expected.isEmpty());
-        for(var row:children(file(dir,"ForceOptionInfo"),"item"))addOption(row);
-        require(options.size()==42);
-        var table=file(dir,"PowerOfChaosInfo");require(number(table,"MaxCubeCount")==5);
-        for(var group:items(table,"RandomCubeStatus"))addCube(group);
-        require(cubes.size()==5);
+      }
     }
-    private void addCube(Element group){
-        int index=number(group,"key")-1;require(index>=0 && index<5);
-        var bands=new ArrayList<Band>();
-        for(var row:items(group,"value")){
-            var first=items(row,"Range").stream().filter(x->field(x,"key").equals("MIDDLE")).findFirst().orElseThrow();
-            String[] limits=range(field(first,"value"));
-            float lo=Float.parseFloat(limits[0]),hi=Float.parseFloat(limits[1]);
-            require(lo<=hi && Float.isFinite(lo+hi));
-            bands.add(new Band(field(row,"Id"),lo,hi));
-        }
-        require(!bands.isEmpty() && cubes.put(index,List.copyOf(bands))==null);
+    for (var entry : prior.entrySet()) {
+      var stat = force.stats.get(entry.getKey());
+      require(stat != null);
+      require(entry.getValue() >= 0 && entry.getValue() <= stat.cap);
+      out.currentForce.put(stat.name, (float) (entry.getValue() * stat.scale));
     }
-    private void addOption(Element row){
-        String id=field(row,"Id");int count=number(row,"MaxSelectStatusCount");
-        String parent=id.substring(0,id.indexOf('_'));
-        var force=resolve(ItemHash.of(parent));
-        require(force.id.equals(parent));
-        var choices=new ArrayList<Pick>();
-        for(var entry:items(row,"StatusInfos")){
-            var stat=force.stats.get(field(entry,"StatusId"));require(stat!=null);
-            double weight=Double.parseDouble(field(entry,"Probability"));require(weight>0 && weight<=1);
-            var details=items(entry,"DetailStatusInfos");require(details.size()==1);
-            var bounds=range(field(details.getFirst(),"Range"));
-            require(bounds[0].equals("0") && bounds[1].equals("100"));
-            var steps=new ArrayList<Step>();
-            for(var chance:items(details.getFirst(),"FluctuationProbabilities")){
-                var values=range(field(chance,"Value"));
-                int lo=Integer.parseInt(values[0]),hi=Integer.parseInt(values[1]);
-                double probability=Double.parseDouble(field(chance,"Probability"));
-                require(lo<=hi && lo>=-1_000_000 && hi<1_000_000 && probability>0 && probability<=1);
-                steps.add(new Step(probability,lo,hi));
-            }
-            require(Math.abs(steps.stream().mapToDouble(Step::weight).sum()-1)<1e-5);
-            choices.add(new Pick(stat,weight,List.copyOf(steps)));
-        }
-        require(count>0 && count<=choices.size() && Math.abs(choices.stream().mapToDouble(Pick::weight).sum()-1)<1e-5);
-        add(options,id,new Option(id,count,List.copyOf(choices)));
+    var next = new TreeMap<>(prior);
+    var pool = new ArrayList<>(option.choices);
+    for (int i = 0; i < option.count; i++) {
+      var picked = draw(pool, Pick::weight);
+      pool.remove(picked);
+      var stat = picked.stat;
+      var step = draw(picked.branches, Step::weight);
+      int delta = ThreadLocalRandom.current().nextInt(step.lo, step.hi + 1);
+      next.put(stat.name, Math.clamp(prior.getOrDefault(stat.name, 0) + delta, 0, stat.cap));
     }
-    Force resolve(int hash){
-        var force=forces.get(hash);require(force!=null);return force;
+    for (var entry : next.entrySet()) {
+      var stat = force.stats.get(entry.getKey());
+      exec(
+          connection,
+          "INSERT INTO p9_force_stats(owner,k,name,applied,pending) VALUES(?,?,?,0,?)"
+              + " ON CONFLICT(owner,k,name) DO UPDATE SET pending=excluded.pending",
+          owner,
+          force.key(),
+          stat.name,
+          entry.getValue());
+      out.forceOptions.put(stat.name, (float) (entry.getValue() * stat.scale));
     }
-    Option resolve(Force force,int hash){
-        var option=options.get(hash);require(option!=null && option.id.startsWith(force.id+"_"));return option;
+  }
+
+  void activate(Connection connection, long owner, int index, boolean locked) throws Exception {
+    var bands = cubes.get(index);
+    if (bands == null) {
+      return;
     }
-    private static <T> T draw(List<T> list,java.util.function.ToDoubleFunction<T> weight){
-        double target=ThreadLocalRandom.current().nextDouble(list.stream().mapToDouble(weight).sum());
-        for(var item:list)if((target-=weight.applyAsDouble(item))<0)return item;
-        return list.getLast();
+
+    if (locked
+        && one(
+                connection,
+                "SELECT COUNT(*) FROM p9_cube_roll WHERE owner=? AND slot=?",
+                owner,
+                index)
+            > 0) {
+      return;
     }
-    void roll(Connection c,long owner,Force force,Option option,Phase9ResponseData out)throws Exception{
-        // Reroll replaces the unsaved selection. Never leak a discarded zero-valued option into the saved set.
-        exec(c,"DELETE FROM p9_force_stats WHERE owner=? AND k=? AND applied=0",owner,force.key());
-        var prior=new TreeMap<String,Integer>();
-        try(var q=c.prepareStatement("SELECT name,applied FROM p9_force_stats WHERE owner=? AND k=?")){
-            q.setLong(1,owner);q.setInt(2,force.key());
-            try(var r=q.executeQuery()){while(r.next())prior.put(r.getString(1),r.getInt(2));}
-        }
-        for(var entry:prior.entrySet()){
-            var stat=force.stats.get(entry.getKey());require(stat!=null);
-            require(entry.getValue()>=0 && entry.getValue()<=stat.cap);
-            out.currentForce.put(stat.name,(float)(entry.getValue()*stat.scale));
-        }
-        var next=new TreeMap<>(prior);
-        var pool=new ArrayList<>(option.choices);
-        for(int i=0;i<option.count;i++){
-            var picked=draw(pool,Pick::weight);pool.remove(picked);
-            var stat=picked.stat;
-            var step=draw(picked.branches,Step::weight);
-            int delta=ThreadLocalRandom.current().nextInt(step.lo,step.hi+1);
-            next.put(stat.name,Math.clamp(prior.getOrDefault(stat.name,0)+delta,0,stat.cap));
-        }
-        for(var entry:next.entrySet()){
-            var stat=force.stats.get(entry.getKey());
-            exec(c,"INSERT INTO p9_force_stats(owner,k,name,applied,pending) VALUES(?,?,?,0,?)"
-                    +" ON CONFLICT(owner,k,name) DO UPDATE SET pending=excluded.pending",
-                    owner,force.key(),stat.name,entry.getValue());
-            out.forceOptions.put(stat.name,(float)(entry.getValue()*stat.scale));
-        }
+
+    var rng = ThreadLocalRandom.current();
+    var band = bands.get(rng.nextInt(bands.size()));
+    float value = band.floor + (band.ceiling - band.floor) * rng.nextFloat();
+    if (band.ceiling >= 1 && (int) band.floor == band.floor && (int) band.ceiling == band.ceiling) {
+      value = rng.nextInt((int) band.floor, (int) band.ceiling + 1);
     }
-    void activate(Connection c,long owner,int index,boolean locked)throws Exception{
-        var bands=cubes.get(index);
-        if(bands==null)return;
-        if(locked && one(c,"SELECT COUNT(*) FROM p9_cube_roll WHERE owner=? AND slot=?",owner,index)>0)return;
-        var rng=ThreadLocalRandom.current();var band=bands.get(rng.nextInt(bands.size()));
-        float value=band.floor+(band.ceiling-band.floor)*rng.nextFloat();
-        if(band.ceiling>=1 && (int)band.floor==band.floor && (int)band.ceiling==band.ceiling)
-            value=rng.nextInt((int)band.floor,(int)band.ceiling+1);
-        exec(c,"INSERT INTO p9_cube_roll VALUES(?,?,?,?) ON CONFLICT(owner,slot)"
-                +" DO UPDATE SET name=excluded.name,value=excluded.value",owner,index,band.key,value);
-    }
+
+    exec(
+        connection,
+        "INSERT INTO p9_cube_roll VALUES(?,?,?,?) ON CONFLICT(owner,slot)"
+            + " DO UPDATE SET name=excluded.name,value=excluded.value",
+        owner,
+        index,
+        band.key,
+        value);
+  }
 }

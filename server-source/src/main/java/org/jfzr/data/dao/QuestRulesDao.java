@@ -25,106 +25,120 @@ import org.xml.sax.InputSource;
 public final class QuestRulesDao {
   private final Database db;
   public static final QuestRulesDao.Value EMPTY = new QuestRulesDao.Value("", "", "", List.of());
-  private static final java.util.concurrent.ConcurrentHashMap<String, QuestRulesDao.Value> PARSED_VALUES = new java.util.concurrent.ConcurrentHashMap<>(2560);
-  private static final ThreadLocal<javax.xml.parsers.DocumentBuilder> BUILDERS = ThreadLocal.withInitial(() -> {
-    try {
-      return factory().newDocumentBuilder();
-    } catch (Exception e) {
-      throw new IllegalStateException("Cannot initialize XML builder", e);
-    }
-  });
+  private static final java.util.concurrent.ConcurrentHashMap<String, QuestRulesDao.Value>
+      PARSED_VALUES = new java.util.concurrent.ConcurrentHashMap<>(2560);
+  private static final ThreadLocal<javax.xml.parsers.DocumentBuilder> BUILDERS =
+      ThreadLocal.withInitial(
+          () -> {
+            try {
+              return factory().newDocumentBuilder();
+            } catch (Exception failure) {
+              throw new IllegalStateException("Cannot initialize XML builder", failure);
+            }
+          });
 
-  public QuestRulesDao(Database var1) {
-    this.db = var1;
+  public QuestRulesDao(Database inputDb) {
+    this.db = inputDb;
   }
 
-  public QuestRulesDao.Rule find(String var1) {
+  public QuestRulesDao.Rule find(String findKey) {
     try {
-      QuestRulesDao.Rule var3;
-      try (Connection var2 = this.db.open()) {
-        var3 = find(var2, var1);
+      QuestRulesDao.Rule currentRule;
+      try (Connection connection = this.db.open()) {
+        currentRule = find(connection, findKey);
       }
 
-      return var3;
-    } catch (Exception var7) {
-      throw new IllegalStateException("Read quest rule failed: " + var1, var7);
+      return currentRule;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Read quest rule failed: " + findKey, failure);
     }
   }
 
-  public static QuestRulesDao.Rule find(Connection var0, String var1) throws Exception {
-    QuestRulesDao.Rule var5;
-    try (PreparedStatement var2 = var0.prepareStatement("SELECT category,level,definition_xml FROM quest_rule_definition WHERE quest_id=?")) {
-      var2.setString(1, var1);
+  public static QuestRulesDao.Rule find(Connection connection, String findKey) throws Exception {
+    QuestRulesDao.Rule currentRule;
+    try (PreparedStatement findQuestRuleDefinition =
+        connection.prepareStatement(
+            "SELECT category,level,definition_xml FROM quest_rule_definition WHERE quest_id=?")) {
+      findQuestRuleDefinition.setString(1, findKey);
 
-      try (ResultSet var3 = var2.executeQuery()) {
-        if (!var3.next()) {
+      try (ResultSet rows = findQuestRuleDefinition.executeQuery()) {
+        if (!rows.next()) {
           return null;
         }
 
-        var5 = new QuestRulesDao.Rule(var1, var3.getString(1), var3.getInt(2), parse(var3.getString(3)));
+        currentRule =
+            new QuestRulesDao.Rule(
+                findKey, rows.getString(1), rows.getInt(2), parse(rows.getString(3)));
       }
     }
 
-    return var5;
+    return currentRule;
   }
 
   public List<String> ids() {
     try {
-      ArrayList var5;
-      try (
-        Connection var1 = this.db.open();
-        Statement var2 = var1.createStatement();
-        ResultSet var3 = var2.executeQuery("SELECT quest_id FROM quest_rule_definition ORDER BY level,quest_id");
-      ) {
-        ArrayList var4 = new ArrayList();
+      ArrayList entries;
+      try (Connection connection = this.db.open();
+          Statement statement = connection.createStatement();
+          ResultSet rows =
+              statement.executeQuery(
+                  "SELECT quest_id FROM quest_rule_definition ORDER BY level,quest_id"); ) {
+        ArrayList currentEntries = new ArrayList();
 
-        while (var3.next()) {
-          var4.add(var3.getString(1));
+        while (rows.next()) {
+          currentEntries.add(rows.getString(1));
         }
 
-        var5 = var4;
+        entries = currentEntries;
       }
 
-      return var5;
-    } catch (Exception var12) {
-      throw new IllegalStateException("Read quest ids failed", var12);
+      return entries;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Read quest ids failed", failure);
     }
   }
 
-  public static QuestRulesDao.Value read(Element var0) {
-    ArrayList var1 = new ArrayList();
+  public static QuestRulesDao.Value read(Element element) {
+    ArrayList entries = new ArrayList();
 
-    for (Node var3 = var0.getFirstChild(); var3 != null; var3 = var3.getNextSibling()) {
-      if (var3 instanceof Element var2) {
-        var1.add(read(var2));
+    for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (node instanceof Element currentElement) {
+        entries.add(read(currentElement));
       }
     }
 
-    return new QuestRulesDao.Value(var0.getTagName(), var0.getAttribute("type"), var0.getAttribute("value"), List.copyOf(var1));
+    return new QuestRulesDao.Value(
+        element.getTagName(),
+        element.getAttribute("type"),
+        element.getAttribute("value"),
+        List.copyOf(entries));
   }
 
-  public static Document document(Path var0) throws Exception {
-    return factory().newDocumentBuilder().parse(var0.toFile());
+  public static Document document(Path path) throws Exception {
+    return factory().newDocumentBuilder().parse(path.toFile());
   }
 
-  public static Document documentText(String var0) throws Exception {
-    return factory().newDocumentBuilder().parse(new InputSource(new StringReader(var0)));
+  public static Document documentText(String documentTextKey) throws Exception {
+    return factory().newDocumentBuilder().parse(new InputSource(new StringReader(documentTextKey)));
   }
 
-  public static QuestRulesDao.Value parse(String var0) throws Exception {
+  public static QuestRulesDao.Value parse(String parseKey) throws Exception {
     if (PARSED_VALUES.size() > 8192) {
       PARSED_VALUES.clear();
     }
     try {
-      return PARSED_VALUES.computeIfAbsent(var0, xml -> {
-        try {
-          javax.xml.parsers.DocumentBuilder builder = BUILDERS.get();
-          builder.reset();
-          return read(builder.parse(new InputSource(new StringReader(xml))).getDocumentElement());
-        } catch (Exception e) {
-          throw new IllegalStateException(e);
-        }
-      });
+      return PARSED_VALUES.computeIfAbsent(
+          parseKey,
+          xml -> {
+            try {
+              javax.xml.parsers.DocumentBuilder builder = BUILDERS.get();
+              builder.reset();
+              return read(
+                  builder.parse(new InputSource(new StringReader(xml))).getDocumentElement());
+            } catch (Exception failure) {
+              throw new IllegalStateException(failure);
+            }
+          });
     } catch (IllegalStateException wrapped) {
       if (wrapped.getCause() instanceof Exception cause) {
         throw cause;
@@ -133,23 +147,26 @@ public final class QuestRulesDao {
     }
   }
 
-  public static String xml(Element var0) throws Exception {
-    TransformerFactory var1 = TransformerFactory.newInstance();
-    var1.setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "");
-    var1.setAttribute("http://javax.xml.XMLConstants/property/accessExternalStylesheet", "");
-    Transformer var2 = var1.newTransformer();
-    var2.setOutputProperty("omit-xml-declaration", "yes");
-    StringWriter var3 = new StringWriter();
-    var2.transform(new DOMSource(var0), new StreamResult(var3));
-    return var3.toString();
+  public static String xml(Element element) throws Exception {
+    TransformerFactory transformerFactory = TransformerFactory.newInstance();
+    transformerFactory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "");
+    transformerFactory.setAttribute(
+        "http://javax.xml.XMLConstants/property/accessExternalStylesheet", "");
+    Transformer transformer = transformerFactory.newTransformer();
+    transformer.setOutputProperty("omit-xml-declaration", "yes");
+    StringWriter stringWriter = new StringWriter();
+    transformer.transform(new DOMSource(element), new StreamResult(stringWriter));
+    return stringWriter.toString();
   }
 
   private static DocumentBuilderFactory factory() throws Exception {
-    DocumentBuilderFactory var0 = DocumentBuilderFactory.newInstance();
-    var0.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-    var0.setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "");
-    var0.setAttribute("http://javax.xml.XMLConstants/property/accessExternalSchema", "");
-    return var0;
+    DocumentBuilderFactory documentBuilderFactory = DocumentBuilderFactory.newInstance();
+    documentBuilderFactory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+    documentBuilderFactory.setAttribute(
+        "http://javax.xml.XMLConstants/property/accessExternalDTD", "");
+    documentBuilderFactory.setAttribute(
+        "http://javax.xml.XMLConstants/property/accessExternalSchema", "");
+    return documentBuilderFactory;
   }
 
   public static record Rule(String id, String category, int level, QuestRulesDao.Value root) {
@@ -161,43 +178,50 @@ public final class QuestRulesDao {
       return this.root.child("CompleteCondition");
     }
 
-    public QuestRulesDao.Value reward(String var1) {
-      return this.root.child(var1.equals("ACCEPT") ? "AcceptReward" : "CompleteReward");
+    public QuestRulesDao.Value reward(String inputKey) {
+      return this.root.child(inputKey.equals("ACCEPT") ? "AcceptReward" : "CompleteReward");
     }
   }
 
-  public static record Value(String name, String type, String text, List<QuestRulesDao.Value> children) {
-    public QuestRulesDao.Value child(String var1) {
-      return this.children.stream().filter(var1x -> var1x.name.equals(var1)).findFirst().orElse(QuestRulesDao.EMPTY);
+  public static record Value(
+      String name, String type, String text, List<QuestRulesDao.Value> children) {
+    public QuestRulesDao.Value child(String childKey) {
+      return this.children.stream()
+          .filter(inputValue -> inputValue.name.equals(childKey))
+          .findFirst()
+          .orElse(QuestRulesDao.EMPTY);
     }
 
-    public String value(String var1) {
-      return this.child(var1).text;
+    public String value(String valueKey) {
+      return this.child(valueKey).text;
     }
 
     public List<String> strings() {
-      return this.children.stream().map(QuestRulesDao.Value::text).filter(var0 -> !var0.isBlank()).toList();
+      return this.children.stream()
+          .map(QuestRulesDao.Value::text)
+          .filter(stringsKey -> !stringsKey.isBlank())
+          .toList();
     }
 
     public Map<String, String> pairs() {
-      LinkedHashMap var1 = new LinkedHashMap();
+      LinkedHashMap orderedLookup = new LinkedHashMap();
 
-      for (QuestRulesDao.Value var3 : this.children) {
-        if (var3.type.equals("pair")) {
-          var1.put(var3.value("key"), var3.value("value"));
+      for (QuestRulesDao.Value currentValue : this.children) {
+        if (currentValue.type.equals("pair")) {
+          orderedLookup.put(currentValue.value("key"), currentValue.value("value"));
         }
       }
 
-      return var1;
+      return orderedLookup;
     }
 
     public boolean empty() {
       return this.text.isBlank() && this.children.isEmpty();
     }
 
-    public long number(String var1, long var2) {
-      String var4 = this.value(var1);
-      return var4.isBlank() ? var2 : Long.parseLong(var4);
+    public long number(String numberKey, long numberId) {
+      String currentValue = this.value(numberKey);
+      return currentValue.isBlank() ? numberId : Long.parseLong(currentValue);
     }
   }
 }

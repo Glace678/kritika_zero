@@ -39,626 +39,908 @@ public final class QuestSync {
   private final GameContext context;
   private final QuestRulesDao rules;
   private final QuestRuntimeDao runtime;
-  private final Map<Session, QuestSync.PendingStateChanges> pendingStateChanges = Collections.synchronizedMap(new WeakHashMap<>());
+  private final Map<Session, QuestSync.PendingStateChanges> pendingStateChanges =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
-  public QuestSync(GameContext var1) {
-    this.context = var1;
-    this.rules = new QuestRulesDao(var1.database());
-    this.runtime = var1.stageQuestRuntime();
+  public QuestSync(GameContext inputContext) {
+    this.context = inputContext;
+    this.rules = new QuestRulesDao(inputContext.database());
+    this.runtime = inputContext.stageQuestRuntime();
   }
 
   public void registerStageAvailable(Session session, boolean firstStageLoad) {
     var role = this.character(session);
-    if (role == null) return;
+    if (role == null) {
+      return;
+    }
+
     try {
       String stage = session.currentStage();
-      if (!firstStageLoad && (stage == null || stage.isBlank())) return;
+      if (!firstStageLoad && (stage == null || stage.isBlank())) {
+        return;
+      }
+
       boolean indexed = this.runtime.hasStageIndex();
-      List<String> candidates = firstStageLoad
-          ? (indexed ? List.of() : this.context.quests().allQuestIds())
-          : this.context.quests().questsOfStage(stage);
+      List<String> candidates;
+      if (firstStageLoad) {
+        if (indexed) {
+          candidates = List.of();
+        } else {
+          candidates = this.context.quests().allQuestIds();
+        }
+
+      } else {
+        candidates = this.context.quests().questsOfStage(stage);
+      }
+
       long start = System.nanoTime();
-      int added = indexed ? this.runtime.registerStageAvailable(role.id(), candidates, firstStageLoad)
-          : this.runtime.registerAvailable(role.id(), candidates);
+      int added =
+          indexed
+              ? this.runtime.registerStageAvailable(role.id(), candidates, firstStageLoad)
+              : this.runtime.registerAvailable(role.id(), candidates);
       if (org.jfzr.net.WireDiagnostics.metrics()) {
-        log.info("[phase4] quest availability indexed={} first={} inserted={} ns={}",
-            indexed, firstStageLoad, added, System.nanoTime() - start);
+        log.info(
+            "[phase4] quest availability indexed={} first={} inserted={} ns={}",
+            indexed,
+            firstStageLoad,
+            added,
+            System.nanoTime() - start);
       }
     } catch (RuntimeException failure) {
       log.warn("[quest] Stage availability update failed: {}", failure.getMessage());
     }
   }
 
-  public static void beforeActor(GameContext var0, Session var1) {
-    if (var1.characterId() > 0) {
-      QuestDao.Snapshot var2 = var0.quests().snapshot((long)var1.characterId());
-      String var3 = var2.completed().stream().anyMatch(var1x -> var1x.questId().equals(var2.mainQuestId())) ? var2.mainQuestId() : "";
-      var0.sendRaw(var1, new Packet(38903, RoleListBuilder.wstr(var3)));
-      var0.sendRaw(var1, new Packet(5389, QuestCodec.completed(var2.completed())));
+  public static void beforeActor(GameContext gameContext, Session clientSession) {
+    if (clientSession.characterId() > 0) {
+      QuestDao.Snapshot currentSnapshot =
+          gameContext.quests().snapshot((long) clientSession.characterId());
+      String displayedMainQuestId =
+          currentSnapshot.completed().stream()
+                  .anyMatch(
+                      completedQuest ->
+                          completedQuest.questId().equals(currentSnapshot.mainQuestId()))
+              ? currentSnapshot.mainQuestId()
+              : "";
+      gameContext.sendRaw(clientSession, new Packet(38903, RoleListBuilder.wstr(displayedMainQuestId)));
+      gameContext.sendRaw(
+          clientSession, new Packet(5389, QuestCodec.completed(currentSnapshot.completed())));
     }
   }
 
-  public void accept(Session var1, byte[] var2) {
-    CharacterDao.Character var3 = this.character(var1);
-    if (var3 != null) {
-      String var4;
+  public void accept(Session clientSession, byte[] payload) {
+    CharacterDao.Character currentCharacter = this.character(clientSession);
+    if (currentCharacter != null) {
+      String requestedQuestId;
       try {
-        var4 = this.requestId(var2);
-      } catch (RuntimeException var12) {
-        log.warn("[quest] Invalid accept: {}", var12.getMessage());
+        requestedQuestId = this.requestId(payload);
+      } catch (RuntimeException runtimeException) {
+        log.warn("[quest] Invalid accept: {}", runtimeException.getMessage());
         return;
       }
 
-      QuestDao.Def var5 = this.context.quests().definition(var4);
-      if (var5 != null && this.npcPresent(var1, var5.acceptNpc(), var4)) {
+      QuestDao.Def def = this.context.quests().definition(requestedQuestId);
+      if (def != null && this.npcPresent(clientSession, def.acceptNpc(), requestedQuestId)) {
         try {
-          QuestRuntimeDao.Outcome var6 = this.runtime.accept(var3.id(), var4);
-          if (!var6.ok()) {
-            this.acceptFailure(var1, var4, acceptFailureText(var6.code()));
-            this.restore(var1);
+          QuestRuntimeDao.Outcome currentOutcome = this.runtime.accept(currentCharacter.id(), requestedQuestId);
+          if (!currentOutcome.ok()) {
+            this.acceptFailure(clientSession, requestedQuestId, acceptFailureText(currentOutcome.code()));
+            this.restore(clientSession);
             log.warn(
-              "[quest] Accept rejected character={} player={} level={} class={} quest={} state={} code={}",
-              new Object[]{
-                var3.id(),
-                var3.name(),
-                var3.level(),
-                this.context.classCodeOf(var3.classId()),
-                var4,
-                this.context.quests().stateOf(var3.id(), var4),
-                var6.code()
-              }
-            );
+                "[quest] Accept rejected character={} player={} level={} class={} quest={} state={}"
+                    + " code={}",
+                new Object[] {
+                  currentCharacter.id(),
+                  currentCharacter.name(),
+                  currentCharacter.level(),
+                  this.context.classCodeOf(currentCharacter.classId()),
+                  requestedQuestId,
+                  this.context.quests().stateOf(currentCharacter.id(), requestedQuestId),
+                  currentOutcome.code()
+                });
             return;
           }
 
-          this.publishReward(var1, var6);
-          this.runtime.refresh(var3.id());
-          QuestDao.Snapshot var7 = this.context.quests().snapshot(var3.id());
-          boolean var8 = this.isPromotion(var4);
-          boolean var9 = !var8 && !"Ep01Stage02_002".equals(var4);
-          if (!var8 && !var9) {
-            this.publishMainAndStates(var1, var7);
-          }
-
-          for (QuestDao.Active var11 : var7.active()) {
-            if (var11.questId().equals(var4)) {
-              if (var8) {
-                if (var6.changed()) {
-                  this.publishPromotionAccepted(var1, var3.name(), var11);
-                }
-              } else if (var9) {
-                if (var6.changed()) {
-                  this.publishOrdinaryActive(var1, var3.name(), var11);
-                }
-              } else {
-                if (var6.changed() && "COMPLETABLE".equals(var11.state())) {
-                  this.publishActive(var1, var3.name(), new QuestDao.Active(var4, "ACCEPTED", var11.objectives(), var11.stages()), true);
-                }
-
-                this.publishActive(var1, var3.name(), var11, true);
-                if (var6.changed()) {
-                  this.publishActive(var1, var3.name(), var11, false);
-                }
-
-                this.sendAcceptanceMarks(var1, var3.name(), var4);
-              }
-            }
-          }
-
-          if (var8 || var9) {
-            this.publishMainAndStates(var1, var7);
-          }
-
-          this.publishLists(var1, var7);
-          log.info("[quest] accept character={} quest={} changed={}", new Object[]{var3.id(), var4, var6.changed()});
-        } catch (RuntimeException var13) {
-          this.acceptFailure(
-            var1,
-            var4,
-            "\u4efb\u52a1\u63a5\u53d6\u914d\u7f6e\u5904\u7406\u5931\u8d25\uff0c\u8bf7\u8054\u7cfb\u7ba1\u7406\u5458\u6838\u5bf9\u4efb\u52a1\u5956\u52b1"
-          );
-          log.error("[quest] Accept failed quest={}", var4, var13);
+          publishAcceptedQuest(clientSession, currentCharacter, requestedQuestId, currentOutcome);
+        } catch (RuntimeException currentRuntimeException) {
+          this.acceptFailure(clientSession, requestedQuestId, "任务接取配置处理失败，请联系管理员核对任务奖励");
+          log.error("[quest] Accept failed quest={}", requestedQuestId, currentRuntimeException);
         }
       } else {
         this.acceptFailure(
-          var1, var4, var5 == null ? "\u4efb\u52a1\u914d\u7f6e\u4e0d\u5b58\u5728" : "\u8bf7\u5728\u4efb\u52a1\u53d1\u5e03\u8005\u5904\u63a5\u53d6"
-        );
-        log.warn("[quest] Accept NPC mismatch quest={}", var4);
+            clientSession,
+            requestedQuestId,
+            def == null
+                ? "\u4efb\u52a1\u914d\u7f6e\u4e0d\u5b58\u5728"
+                : "\u8bf7\u5728\u4efb\u52a1\u53d1\u5e03\u8005\u5904\u63a5\u53d6");
+        log.warn("[quest] Accept NPC mismatch quest={}", requestedQuestId);
       }
     }
   }
 
-  private void acceptFailure(Session var1, String var2, String var3) {
-    this.context.sendPacket(var1, new Packet(3695, RoleListBuilder.wstr(var3 + "\uff08" + var2 + "\uff09")));
+  private void publishAcceptedQuest(
+      Session clientSession,
+      CharacterDao.Character currentCharacter,
+      String text,
+      QuestRuntimeDao.Outcome currentOutcome) {
+    this.publishReward(clientSession, currentOutcome);
+    this.runtime.refresh(currentCharacter.id());
+    QuestDao.Snapshot currentSnapshot = this.context.quests().snapshot(currentCharacter.id());
+    boolean currentIsPromotion = this.isPromotion(text);
+    boolean enabled = !currentIsPromotion && !"Ep01Stage02_002".equals(text);
+    if (!currentIsPromotion && !enabled) {
+      this.publishMainAndStates(clientSession, currentSnapshot);
+    }
+
+    for (QuestDao.Active active : currentSnapshot.active()) {
+      if (active.questId().equals(text)) {
+        publishMatchedAcceptance(
+            clientSession,
+            currentCharacter,
+            text,
+            currentOutcome,
+            currentIsPromotion,
+            enabled,
+            active);
+      }
+    }
+
+    if (currentIsPromotion || enabled) {
+      this.publishMainAndStates(clientSession, currentSnapshot);
+    }
+
+    this.publishLists(clientSession, currentSnapshot);
+    log.info(
+        "[quest] accept character={} quest={} changed={}",
+        new Object[] {currentCharacter.id(), text, currentOutcome.changed()});
   }
 
-  private static String acceptFailureText(String var0) {
-    String[] var1 = var0.split("\\|", -1);
-    String var2 = var1.length > 1 ? var1[1] : "";
-    String var3 = var1[0];
+  private void publishMatchedAcceptance(
+      Session clientSession,
+      CharacterDao.Character currentCharacter,
+      String text,
+      QuestRuntimeDao.Outcome currentOutcome,
+      boolean currentIsPromotion,
+      boolean enabled,
+      QuestDao.Active active) {
+    if (currentIsPromotion) {
+      if (currentOutcome.changed()) {
+        this.publishPromotionAccepted(clientSession, currentCharacter.name(), active);
+      }
+    } else if (enabled) {
+      if (currentOutcome.changed()) {
+        this.publishOrdinaryActive(clientSession, currentCharacter.name(), active);
+      }
+    } else {
+      if (currentOutcome.changed() && "COMPLETABLE".equals(active.state())) {
+        this.publishActive(
+            clientSession,
+            currentCharacter.name(),
+            new QuestDao.Active(text, "ACCEPTED", active.objectives(), active.stages()),
+            true);
+      }
 
-    return switch (var3) {
+      this.publishActive(clientSession, currentCharacter.name(), active, true);
+      if (currentOutcome.changed()) {
+        this.publishActive(clientSession, currentCharacter.name(), active, false);
+      }
+
+      this.sendAcceptanceMarks(clientSession, currentCharacter.name(), text);
+    }
+  }
+
+  private void acceptFailure(
+      Session clientSession, String acceptFailureKey, String inputAcceptFailureKey) {
+    this.context.sendPacket(
+        clientSession,
+        new Packet(
+            3695,
+            RoleListBuilder.wstr(inputAcceptFailureKey + "\uff08" + acceptFailureKey + "\uff09")));
+  }
+
+  private static String acceptFailureText(String acceptFailureTextKey) {
+    String[] split = acceptFailureTextKey.split("\\|", -1);
+    String failureDetail = split.length > 1 ? split[1] : "";
+    String currentText = split[0];
+
+    return switch (currentText) {
       case "QUEST_LIMIT" -> "\u5df2\u63a5\u4efb\u52a1\u6570\u91cf\u8fbe\u5230\u4e0a\u9650";
-      case "INVENTORY_FULL" -> "\u63a5\u53d6\u5956\u52b1\u6240\u9700\u80cc\u5305\u7a7a\u95f4\u4e0d\u8db3";
-      case "ACCEPT_LEVEL_REQUIRED" -> "\u5f53\u524d\u89d2\u8272\u7b49\u7ea7\u4e3a"
-      + var2
-      + "\uff0c\u4efb\u52a1\u8981\u6c42\u7b49\u7ea7\u8303\u56f4"
-      + (var1.length > 2 ? var1[2] : "");
-      case "CLASS_REQUIRED" -> "\u5f53\u524d\u804c\u4e1a\u4e0d\u7b26\u5408\u8be5\u4efb\u52a1\u6761\u4ef6\uff1a" + var2;
-      case "PRECEDING_QUEST_REQUIRED", "PRECEDING_QUEST_OR_REQUIRED" -> "\u5c1a\u672a\u5b8c\u6210\u524d\u7f6e\u4efb\u52a1\uff1a" + var2;
-      case "QUEST_ALREADY_COMPLETED", "QUEST_CYCLE_COMPLETED" -> "\u8be5\u4efb\u52a1\u5df2\u5b8c\u6210\uff0c\u4e0d\u80fd\u91cd\u590d\u63a5\u53d6";
-      case "EXCLUSIVE_QUEST_COMPLETED", "EXCLUSIVE_QUEST_ACTIVE" -> "\u4e0e\u5f53\u524d\u4efb\u52a1\u4e92\u65a5\uff1a" + var2;
-      case "ACCEPT_ITEM_REQUIRED" -> "\u63a5\u53d6\u6240\u9700\u7269\u54c1\u4e0d\u8db3\uff1a" + var2;
-      case "ACCEPT_LICENSE_REQUIRED" -> "\u5c1a\u672a\u53d6\u5f97\u4efb\u52a1\u6240\u9700\u526f\u672c\u8bb8\u53ef\uff1a" + var2;
-      case "ACCEPT_CONDITION_UNSUPPORTED" -> "\u8be5\u4efb\u52a1\u63a5\u53d6\u6761\u4ef6\u5c1a\u672a\u5b9e\u73b0\uff1a" + var2;
-      case "QUEST_STATE_INVALID" -> "\u5f53\u524d\u4efb\u52a1\u72b6\u6001\u65e0\u6cd5\u63a5\u53d6\uff1a" + var2;
-      default -> "\u4efb\u52a1\u63a5\u53d6\u5931\u8d25\uff1a" + var0;
+      case "INVENTORY_FULL" ->
+          "\u63a5\u53d6\u5956\u52b1\u6240\u9700\u80cc\u5305\u7a7a\u95f4\u4e0d\u8db3";
+      case "ACCEPT_LEVEL_REQUIRED" ->
+          "\u5f53\u524d\u89d2\u8272\u7b49\u7ea7\u4e3a"
+              + failureDetail
+              + "\uff0c\u4efb\u52a1\u8981\u6c42\u7b49\u7ea7\u8303\u56f4"
+              + (split.length > 2 ? split[2] : "");
+      case "CLASS_REQUIRED" ->
+          "\u5f53\u524d\u804c\u4e1a\u4e0d\u7b26\u5408\u8be5\u4efb\u52a1\u6761\u4ef6\uff1a" + failureDetail;
+      case "PRECEDING_QUEST_REQUIRED", "PRECEDING_QUEST_OR_REQUIRED" ->
+          "\u5c1a\u672a\u5b8c\u6210\u524d\u7f6e\u4efb\u52a1\uff1a" + failureDetail;
+      case "QUEST_ALREADY_COMPLETED", "QUEST_CYCLE_COMPLETED" ->
+          "\u8be5\u4efb\u52a1\u5df2\u5b8c\u6210\uff0c\u4e0d\u80fd\u91cd\u590d\u63a5\u53d6";
+      case "EXCLUSIVE_QUEST_COMPLETED", "EXCLUSIVE_QUEST_ACTIVE" ->
+          "\u4e0e\u5f53\u524d\u4efb\u52a1\u4e92\u65a5\uff1a" + failureDetail;
+      case "ACCEPT_ITEM_REQUIRED" ->
+          "\u63a5\u53d6\u6240\u9700\u7269\u54c1\u4e0d\u8db3\uff1a" + failureDetail;
+      case "ACCEPT_LICENSE_REQUIRED" ->
+          "\u5c1a\u672a\u53d6\u5f97\u4efb\u52a1\u6240\u9700\u526f\u672c\u8bb8\u53ef\uff1a" + failureDetail;
+      case "ACCEPT_CONDITION_UNSUPPORTED" ->
+          "\u8be5\u4efb\u52a1\u63a5\u53d6\u6761\u4ef6\u5c1a\u672a\u5b9e\u73b0\uff1a" + failureDetail;
+      case "QUEST_STATE_INVALID" ->
+          "\u5f53\u524d\u4efb\u52a1\u72b6\u6001\u65e0\u6cd5\u63a5\u53d6\uff1a" + failureDetail;
+      default -> "\u4efb\u52a1\u63a5\u53d6\u5931\u8d25\uff1a" + acceptFailureTextKey;
     };
   }
 
-  public void restore(Session var1) {
-    CharacterDao.Character var2 = this.character(var1);
-    if (var2 != null) {
-      HashSet var3 = new HashSet<>(this.runtime.refresh(var2.id()));
-      QuestSync.PendingStateChanges var4 = this.pendingStateChanges.remove(var1);
-      if (var4 != null && var4.character() == var2.id()) {
-        var3.addAll(var4.quests());
+  public void restore(Session clientSession) {
+    CharacterDao.Character currentCharacter = this.character(clientSession);
+    if (currentCharacter != null) {
+      HashSet members = new HashSet<>(this.runtime.refresh(currentCharacter.id()));
+      QuestSync.PendingStateChanges currentPendingStateChanges =
+          this.pendingStateChanges.remove(clientSession);
+      if (currentPendingStateChanges != null
+          && currentPendingStateChanges.character() == currentCharacter.id()) {
+        members.addAll(currentPendingStateChanges.quests());
       }
 
-      QuestDao.Snapshot var5 = this.context.quests().snapshot(var2.id());
-      this.publishMainAndStates(var1, var5);
-      boolean var6 = false;
+      QuestDao.Snapshot currentSnapshot = this.context.quests().snapshot(currentCharacter.id());
+      this.publishMainAndStates(clientSession, currentSnapshot);
+      boolean enabled = false;
 
-      for (QuestDao.Active var8 : var5.active()) {
-        if (this.rules.find(var8.questId()) != null) {
-          if (this.isPromotion(var8.questId())) {
-            this.publishPromotionAccepted(var1, var2.name(), var8);
-          } else if (!"Ep01Stage02_002".equals(var8.questId())) {
-            if (var3.contains(var8.questId()) && "COMPLETABLE".equals(var8.state())) {
-              this.context.sendPacket(var1, new Packet(59898, QuestCodec.genericActive(var2.name(), var8, true)));
-            } else if (var3.contains(var8.questId()) && "ACCEPTED".equals(var8.state())) {
-              var6 = true;
-            }
-          } else {
-            this.publishActive(var1, var2.name(), var8, true);
-          }
+      for (QuestDao.Active active : currentSnapshot.active()) {
+        if (publishRestoredActive(clientSession, currentCharacter, members, active)) {
+          enabled = true;
         }
       }
 
-      if (var6) {
-        this.context.sendPacket(var1, new Packet(2862, QuestCodec.loginAccepted(var1.account(), var2.name(), var5)));
+      if (enabled) {
+        this.context.sendPacket(
+            clientSession,
+            new Packet(
+                2862,
+                QuestCodec.loginAccepted(
+                    clientSession.account(), currentCharacter.name(), currentSnapshot)));
       }
 
-      this.publishLists(var1, var5);
-      QuestAuxiliarySync.publish(this.context, var1);
+      this.publishLists(clientSession, currentSnapshot);
+      QuestAuxiliarySync.publish(this.context, clientSession);
     }
   }
 
-  public void updateNotice(Session var1, byte[] var2) {
-    CharacterDao.Character var3 = this.character(var1);
-    if (var3 != null) {
+  private boolean publishRestoredActive(
+      Session clientSession,
+      CharacterDao.Character currentCharacter,
+      HashSet members,
+      QuestDao.Active active) {
+    if (this.rules.find(active.questId()) != null) {
+      if (this.isPromotion(active.questId())) {
+        this.publishPromotionAccepted(clientSession, currentCharacter.name(), active);
+      } else if (!"Ep01Stage02_002".equals(active.questId())) {
+        if (members.contains(active.questId()) && "COMPLETABLE".equals(active.state())) {
+          this.context.sendPacket(
+              clientSession,
+              new Packet(59898, QuestCodec.genericActive(currentCharacter.name(), active, true)));
+        } else if (members.contains(active.questId()) && "ACCEPTED".equals(active.state())) {
+          return true;
+        }
+      } else {
+        this.publishActive(clientSession, currentCharacter.name(), active, true);
+      }
+    }
+    return false;
+  }
+
+  public void updateNotice(Session clientSession, byte[] payload) {
+    CharacterDao.Character currentCharacter = this.character(clientSession);
+    if (currentCharacter != null) {
       try {
-        QuestCodec.NoticeChange var4 = QuestCodec.readNoticeChange(var2);
-        List var5 = this.context.quests().snapshot(var3.id()).notices();
-        ArrayList<String> var6 = new ArrayList<>(var5);
-        var6.removeAll(var4.deleted());
+        QuestCodec.NoticeChange noticeChange = QuestCodec.readNoticeChange(payload);
+        List entries = this.context.quests().snapshot(currentCharacter.id()).notices();
+        ArrayList<String> currentEntries = new ArrayList<>(entries);
+        currentEntries.removeAll(noticeChange.deleted());
 
-        for (String var8 : var4.added()) {
-          if (!var6.contains(var8)) {
-            var6.add(var8);
+        for (String addedQuestId : noticeChange.added()) {
+          if (!currentEntries.contains(addedQuestId)) {
+            currentEntries.add(addedQuestId);
           }
         }
 
-        var6.removeIf(var1x -> {
-          QuestDao.Def var2x = this.context.quests().definition(var1x);
-          return var2x != null && "MAIN".equals(var2x.category());
-        });
-        this.context.quests().replaceNoticeList(var3.id(), var6);
-        if (!var5.equals(var6)) {
-          this.context.sendPacket(var1, new Packet(15742, QuestCodec.notice(var6)));
+        currentEntries.removeIf(
+            updateNoticeKey -> {
+              QuestDao.Def def = this.context.quests().definition(updateNoticeKey);
+              return def != null && "MAIN".equals(def.category());
+            });
+        this.context.quests().replaceNoticeList(currentCharacter.id(), currentEntries);
+        if (!entries.equals(currentEntries)) {
+          this.context.sendPacket(
+              clientSession, new Packet(15742, QuestCodec.notice(currentEntries)));
         }
-      } catch (IllegalArgumentException var9) {
-        log.warn("[quest] Notice change rejected: {}", var9.getMessage());
+      } catch (IllegalArgumentException illegalArgumentException) {
+        log.warn("[quest] Notice change rejected: {}", illegalArgumentException.getMessage());
       }
     }
   }
 
-  public void drainDeaths(Session var1) {
-    List var2 = var1.takeQuestDeaths();
-    CharacterDao.Character var3 = this.character(var1);
-    if (var3 != null && !var2.isEmpty() && !var1.villageEntry()) {
-      LinkedHashSet var4 = new LinkedHashSet();
-      HashMap var5 = new HashMap();
+  public void drainDeaths(Session clientSession) {
+    List entries = clientSession.takeQuestDeaths();
+    CharacterDao.Character currentCharacter = this.character(clientSession);
+    if (currentCharacter == null || entries.isEmpty() || clientSession.villageEntry()) {
+      return;
+    }
+    LinkedHashSet members = new LinkedHashSet();
+    HashMap lookup = new HashMap();
 
-      for (QuestDao.Active var7 : this.context.quests().snapshot(var3.id()).active()) {
-        if ("ACCEPTED".equals(var7.state()) && this.runtime.allowsDifficulty(var7.questId(), var1.dungeonDifficulty())) {
-          var5.put(var7.questId(), var7.objectives());
-          this.context.quests().initializeObjectives(var3.id(), var7.questId());
+    for (QuestDao.Active active : this.context.quests().snapshot(currentCharacter.id()).active()) {
+      if ("ACCEPTED".equals(active.state())
+          && this.runtime.allowsDifficulty(active.questId(), clientSession.dungeonDifficulty())) {
+        lookup.put(active.questId(), active.objectives());
+        this.context.quests().initializeObjectives(currentCharacter.id(), active.questId());
 
-          for (String var9 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var2)) {
-            if (this.context.quests().recordKill(var3.id(), var7.questId(), var1.currentStage(), var9)) {
-              var4.add(var7.questId());
-            }
+        for (String text : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (entries)) {
+          if (this.context
+              .quests()
+              .recordKill(
+                  currentCharacter.id(), active.questId(), clientSession.currentStage(), text)) {
+            members.add(active.questId());
           }
         }
       }
+    }
 
-      this.runtime.refresh(var3.id());
-      if (!var4.isEmpty()) {
-        QuestDao.Snapshot var11 = this.context.quests().snapshot(var3.id());
+    this.runtime.refresh(currentCharacter.id());
+    if (!members.isEmpty()) {
+      QuestDao.Snapshot currentSnapshot = this.context.quests().snapshot(currentCharacter.id());
 
-        for (QuestDao.Active var13 : var11.active()) {
-          if (var4.contains(var13.questId())) {
-            if (var13.questId().equals("Ep01Stage02_002")) {
-              this.context.sendPacket(var1, new Packet(59898, QuestCodec.active(var3.name(), var13, true, this.frameFor(var13, true))));
-              if ("COMPLETABLE".equals(var13.state())) {
-                this.publishActive(var1, var3.name(), var13, true);
-              }
-            } else if (this.isPromotion(var13.questId())) {
-              this.publishActive(var1, var3.name(), var13, true);
-            } else {
-              List<QuestDao.Objective> var14 = (List<QuestDao.Objective>)var5.get(var13.questId());
-              List var10 = var13.objectives()
-                .stream()
-                .filter(
-                  var1x -> var14.stream()
-                      .noneMatch(var1xx -> var1xx.type().equals(var1x.type()) && var1xx.key().equals(var1x.key()) && var1xx.remaining() == var1x.remaining())
-                )
-                .toList();
-              this.context.sendPacket(var1, new Packet(59898, QuestCodec.genericNpcProgress(var3.name(), var13, var10)));
-              if ("COMPLETABLE".equals(var13.state())) {
-                this.context.sendPacket(var1, new Packet(59898, QuestCodec.genericActive(var3.name(), var13, true)));
-              }
-            }
-          }
+      for (QuestDao.Active currentActive : currentSnapshot.active()) {
+        if (members.contains(currentActive.questId())) {
+          publishDeathQuestProgress(clientSession, currentCharacter, currentActive, lookup);
         }
+      }
 
-        this.publishState(var1, var11);
-        log.info("[quest] kills character={} stage={} changed={}", new Object[]{var3.id(), var1.currentStage(), var4});
+      this.publishState(clientSession, currentSnapshot);
+      log.info(
+          "[quest] kills character={} stage={} changed={}",
+          new Object[] {currentCharacter.id(), clientSession.currentStage(), members});
+    }
+  }
+
+  private void publishDeathQuestProgress(
+      Session clientSession,
+      CharacterDao.Character currentCharacter,
+      QuestDao.Active currentActive,
+      Map lookup) {
+    if (currentActive.questId().equals("Ep01Stage02_002")) {
+      this.context.sendPacket(
+          clientSession,
+          new Packet(
+              59898,
+              QuestCodec.active(
+                  currentCharacter.name(),
+                  currentActive,
+                  true,
+                  this.frameFor(currentActive, true))));
+      if ("COMPLETABLE".equals(currentActive.state())) {
+        this.publishActive(clientSession, currentCharacter.name(), currentActive, true);
+      }
+    } else if (this.isPromotion(currentActive.questId())) {
+      this.publishActive(clientSession, currentCharacter.name(), currentActive, true);
+    } else {
+      List<QuestDao.Objective> objectiveList =
+          (List<QuestDao.Objective>) lookup.get(currentActive.questId());
+      List currentEntries =
+          currentActive.objectives().stream()
+              .filter(
+                  objective ->
+                      objectiveList.stream()
+                          .noneMatch(
+                              candidate ->
+                                  candidate.type().equals(objective.type())
+                                      && candidate.key().equals(objective.key())
+                                      && candidate.remaining() == objective.remaining()))
+              .toList();
+      this.context.sendPacket(
+          clientSession,
+          new Packet(
+              59898,
+              QuestCodec.genericNpcProgress(
+                  currentCharacter.name(), currentActive, currentEntries)));
+      if ("COMPLETABLE".equals(currentActive.state())) {
+        this.context.sendPacket(
+            clientSession,
+            new Packet(
+                59898, QuestCodec.genericActive(currentCharacter.name(), currentActive, true)));
       }
     }
   }
 
-  public void complete(Session var1, byte[] var2) {
-    CharacterDao.Character var3 = this.character(var1);
-    if (var3 != null) {
-      QuestCodec.CompletionRequest var4;
+  public void complete(Session clientSession, byte[] payload) {
+    CharacterDao.Character currentCharacter = this.character(clientSession);
+    if (currentCharacter != null) {
+      QuestCodec.CompletionRequest completionRequest;
       try {
-        var4 = QuestCodec.readCompletion(var2);
-      } catch (RuntimeException var9) {
-        log.warn("[quest] Invalid submission: {}", var9.getMessage());
+        completionRequest = QuestCodec.readCompletion(payload);
+      } catch (RuntimeException runtimeException) {
+        log.warn("[quest] Invalid submission: {}", runtimeException.getMessage());
         return;
       }
 
-      String var5 = var4.questId();
-      QuestDao.Def var6 = this.context.quests().definition(var5);
-      if (var6 == null) {
-        this.completionFailure(var1, var5, 3);
-      } else if (!this.npcPresent(var1, var6.completeNpc(), var5)) {
-        this.completionFailure(var1, var5, 20);
-        log.warn("[quest] Submission requires NPC {}", var6.completeNpc());
-      } else if (var4.direct()) {
-        this.completionFailure(var1, var5, 18);
+      String questId = completionRequest.questId();
+      QuestDao.Def def = this.context.quests().definition(questId);
+      if (def == null) {
+        this.completionFailure(clientSession, questId, 3);
+      } else if (!this.npcPresent(clientSession, def.completeNpc(), questId)) {
+        this.completionFailure(clientSession, questId, 20);
+        log.warn("[quest] Submission requires NPC {}", def.completeNpc());
+      } else if (completionRequest.direct()) {
+        this.completionFailure(clientSession, questId, 18);
       } else {
-        QuestRuntimeDao.Outcome var7;
+        QuestRuntimeDao.Outcome currentOutcome;
         try {
-          var7 = this.runtime.complete(var3.id(), var5, var4.selectedItem(), false);
+          currentOutcome =
+              this.runtime.complete(
+                  currentCharacter.id(), questId, completionRequest.selectedItem(), false);
         } catch (RuntimeException ex) {
-          this.completionFailure(var1, var5, 3);
-          log.error("[quest] Submission failed quest={}", var5, ex);
+          this.completionFailure(clientSession, questId, 3);
+          log.error("[quest] Submission failed quest={}", questId, ex);
           return;
         }
-        if (!var7.ok()) {
-          this.completionFailure(var1, var5, var7.code().equals("INVENTORY_FULL") ? 17 : (var7.code().equals("INVALID_SELECTION") ? 5 : 3));
-          this.restore(var1);
-          log.warn("[quest] Submission rejected quest={} code={}", var5, var7.code());
+        if (!currentOutcome.ok()) {
+          int failureCode = completionFailureCode(currentOutcome.code());
+          this.completionFailure(clientSession, questId, failureCode);
+          this.restore(clientSession);
+          log.warn("[quest] Submission rejected quest={} code={}", questId, currentOutcome.code());
           return;
         }
 
-        this.deliverCompletion(var1, var5, var7, false);
-        log.info("[quest] submitted character={} quest={}", var3.id(), var5);
+        this.deliverCompletion(clientSession, questId, currentOutcome, false);
+        log.info("[quest] submitted character={} quest={}", currentCharacter.id(), questId);
       }
     }
   }
 
-  public void completeBatch(Session var1, byte[] var2) {
-    CharacterDao.Character var3 = this.character(var1);
-    if (var3 != null) {
-      String var4;
+  private static int completionFailureCode(String outcome) {
+    if (outcome.equals("INVENTORY_FULL")) {
+      return 17;
+    }
+    if (outcome.equals("INVALID_SELECTION")) {
+      return 5;
+    }
+    return 3;
+  }
+
+  public void completeBatch(Session clientSession, byte[] payload) {
+    CharacterDao.Character currentCharacter = this.character(clientSession);
+    if (currentCharacter != null) {
+      String requestedQuestId;
       try {
-        var4 = this.requestId(var2);
-      } catch (RuntimeException var9) {
-        this.context.sendPacket(var1, new Packet(2179, QuestCodec.batchResult("", 2)));
+        requestedQuestId = this.requestId(payload);
+      } catch (RuntimeException runtimeException) {
+        this.context.sendPacket(clientSession, new Packet(2179, QuestCodec.batchResult("", 2)));
         return;
       }
 
-      if (!var1.villageEntry()) {
-        this.context.sendPacket(var1, new Packet(2179, QuestCodec.batchResult(var4, 8)));
-      } else if (this.context.quests().completedHistory(var3.id()).contains(var4)) {
-        this.restore(var1);
-        this.context.sendPacket(var1, new Packet(2179, QuestCodec.batchResult(var4, 1)));
+      if (!clientSession.villageEntry()) {
+        this.context.sendPacket(clientSession, new Packet(2179, QuestCodec.batchResult(requestedQuestId, 8)));
+      } else if (this.context.quests().completedHistory(currentCharacter.id()).contains(requestedQuestId)) {
+        this.restore(clientSession);
+        this.context.sendPacket(clientSession, new Packet(2179, QuestCodec.batchResult(requestedQuestId, 1)));
       } else {
-        QuestRuntimeDao.Outcome var5;
+        QuestRuntimeDao.Outcome currentOutcome;
         try {
-          var5 = this.runtime.complete(var3.id(), var4, "", true);
+          currentOutcome = this.runtime.complete(currentCharacter.id(), requestedQuestId, "", true);
         } catch (RuntimeException ex) {
-          this.context.sendPacket(var1, new Packet(2179, QuestCodec.batchResult(var4, 7)));
-          log.error("[quest] Batch failed quest={}", var4, ex);
+          this.context.sendPacket(clientSession, new Packet(2179, QuestCodec.batchResult(requestedQuestId, 7)));
+          log.error("[quest] Batch failed quest={}", requestedQuestId, ex);
           return;
         }
-        if (!var5.ok()) {
-          CharacterPromotionDao var6 = new CharacterPromotionDao(this.context.database());
-          boolean var7 = var5.code().equals("INELIGIBLE") && var6.blocksMain(var3.id(), var4);
-          int var8 = !var7 && !var5.code().equals("LEVEL_REQUIRED") ? (var5.code().equals("INELIGIBLE") ? 6 : 7) : 5;
-          this.context.sendPacket(var1, new Packet(2179, QuestCodec.batchResult(var4, var8)));
-          if (var7) {
-            this.context.sendPacket(var1, new Packet(3695, RoleListBuilder.wstr(var6.requiredMessage())));
+        if (!currentOutcome.ok()) {
+          CharacterPromotionDao characterPromotionDao =
+              new CharacterPromotionDao(this.context.database());
+          boolean enabled =
+              currentOutcome.code().equals("INELIGIBLE")
+                  && characterPromotionDao.blocksMain(currentCharacter.id(), requestedQuestId);
+          int failureCode = batchFailureCode(enabled, currentOutcome.code());
+
+          this.context.sendPacket(
+              clientSession, new Packet(2179, QuestCodec.batchResult(requestedQuestId, failureCode)));
+          if (enabled) {
+            this.context.sendPacket(
+                clientSession,
+                new Packet(3695, RoleListBuilder.wstr(characterPromotionDao.requiredMessage())));
           }
 
-          log.warn("[quest] Batch rejected quest={} code={} promotionRequired={}", new Object[]{var4, var5.code(), var7});
+          log.warn(
+              "[quest] Batch rejected quest={} code={} promotionRequired={}",
+              new Object[] {requestedQuestId, currentOutcome.code(), enabled});
           return;
         }
 
-        this.deliverCompletion(var1, var4, var5, true);
-        log.info("[quest] Batch completed character={} quest={}", var3.id(), var4);
+        this.deliverCompletion(clientSession, requestedQuestId, currentOutcome, true);
+        log.info("[quest] Batch completed character={} quest={}", currentCharacter.id(), requestedQuestId);
       }
     }
+  }
+
+  private static int batchFailureCode(boolean promotionRequired, String outcome) {
+    if (promotionRequired || outcome.equals("LEVEL_REQUIRED")) {
+      return 5;
+    }
+    if (outcome.equals("INELIGIBLE")) {
+      return 6;
+    }
+    return 7;
   }
 
   // A committed reward must not turn into a rejection if one downstream notification fails.
-  private void deliverCompletion(Session session, String quest, QuestRuntimeDao.Outcome outcome, boolean batch) {
+  private void deliverCompletion(
+      Session session, String quest, QuestRuntimeDao.Outcome outcome, boolean batch) {
     afterCommit(quest, "reward", () -> this.publishReward(session, outcome));
     afterCommit(quest, "successors", () -> this.refreshSuccessors(session, quest));
     afterCommit(quest, "completion", () -> this.publishCompletion(session, quest, batch));
     afterCommit(quest, "snapshot", () -> this.restore(session));
-    if (batch) afterCommit(quest, "receipt", () ->
-        this.context.sendPacket(session, new Packet(2179, QuestCodec.batchResult(quest, 1))));
+    if (batch) {
+      afterCommit(
+          quest,
+          "receipt",
+          () ->
+              this.context.sendPacket(session, new Packet(2179, QuestCodec.batchResult(quest, 1))));
+    }
   }
 
   static void afterCommit(String quest, String step, Runnable delivery) {
     try {
       delivery.run();
     } catch (RuntimeException ex) {
-      log.warn("[quest] {} not delivered for committed quest {}; reconnect will restore persisted state", step, quest, ex);
+      log.warn(
+          "[quest] {} not delivered for committed quest {}; reconnect will restore persisted state",
+          step,
+          quest,
+          ex);
     }
   }
 
-  public void giveUp(Session var1, byte[] var2) {
-    CharacterDao.Character var3 = this.character(var1);
-    if (var3 != null) {
-      String var4;
+  public void giveUp(Session clientSession, byte[] payload) {
+    CharacterDao.Character currentCharacter = this.character(clientSession);
+    if (currentCharacter != null) {
+      String requestedQuestId;
       try {
-        var4 = this.requestId(var2);
-      } catch (RuntimeException var6) {
-        log.warn("[quest] Invalid give-up", var6);
+        requestedQuestId = this.requestId(payload);
+      } catch (RuntimeException runtimeException) {
+        log.warn("[quest] Invalid give-up", runtimeException);
         return;
       }
 
-      if (this.runtime.giveUp(var3.id(), var4)) {
-        this.context.sendPacket(var1, new Packet(59898, QuestCodec.removed(var3.name(), var4, false, Instant.EPOCH)));
-        this.restore(var1);
+      if (this.runtime.giveUp(currentCharacter.id(), requestedQuestId)) {
+        this.context.sendPacket(
+            clientSession,
+            new Packet(
+                59898, QuestCodec.removed(currentCharacter.name(), requestedQuestId, false, Instant.EPOCH)));
+        this.restore(clientSession);
       }
     }
   }
 
-  public void completedList(Session var1) {
-    CharacterDao.Character var2 = this.character(var1);
-    if (var2 != null) {
-      this.context.sendPacket(var1, new Packet(5389, QuestCodec.completed(this.context.quests().snapshot(var2.id()).completed())));
+  public void completedList(Session clientSession) {
+    CharacterDao.Character currentCharacter = this.character(clientSession);
+    if (currentCharacter != null) {
+      this.context.sendPacket(
+          clientSession,
+          new Packet(
+              5389,
+              QuestCodec.completed(
+                  this.context.quests().snapshot(currentCharacter.id()).completed())));
     }
   }
 
-  public void completedForNpc(Session var1, byte[] var2) {
-    CharacterDao.Character var3 = this.character(var1);
-    if (var3 != null) {
+  public void completedForNpc(Session clientSession, byte[] payload) {
+    CharacterDao.Character currentCharacter = this.character(clientSession);
+    if (currentCharacter != null) {
       try {
-        NpcQuestHistoryCodec.Request var4 = NpcQuestHistoryCodec.read(var2);
-        if (!var1.hasQuestNpc(var4.npcId())) {
-          log.warn("[quest] NPC history requires a registered actor npc={}", var4.npcId());
+        NpcQuestHistoryCodec.Request request = NpcQuestHistoryCodec.read(payload);
+        if (!clientSession.hasQuestNpc(request.npcId())) {
+          log.warn("[quest] NPC history requires a registered actor npc={}", request.npcId());
           return;
         }
 
-        List<QuestDao.Completed> var5 = this.context.quests().snapshot(var3.id()).completed();
-        this.context.sendPacket(var1, new Packet(3104, NpcQuestHistoryCodec.reply(var4, var5)));
+        List<QuestDao.Completed> currentCompletedList =
+            this.context.quests().snapshot(currentCharacter.id()).completed();
+        this.context.sendPacket(
+            clientSession,
+            new Packet(3104, NpcQuestHistoryCodec.reply(request, currentCompletedList)));
         log.info(
-          "[quest] NPC history character={} npc={} requested={} completed={}",
-          new Object[]{
-            var3.id(), var4.npcId(), var4.hashes().size(), var5.stream().filter(var1x -> var4.hashes().contains(ItemHash.of(var1x.questId()))).count()
-          }
-        );
-      } catch (RuntimeException var6) {
-        log.warn("[quest] NPC history rejected: {}", var6.getMessage());
+            "[quest] NPC history character={} npc={} requested={} completed={}",
+            new Object[] {
+              currentCharacter.id(),
+              request.npcId(),
+              request.hashes().size(),
+              currentCompletedList.stream()
+                  .filter(
+                      completedQuest ->
+                          request.hashes().contains(ItemHash.of(completedQuest.questId())))
+                  .count()
+            });
+      } catch (RuntimeException runtimeException) {
+        log.warn("[quest] NPC history rejected: {}", runtimeException.getMessage());
       }
     }
   }
 
-  public void stageEvent(Session var1, boolean var2) {
-    if (var1.characterId() > 0 && !var1.villageEntry()) {
-      this.recordStageEvent(var1, var2);
-      this.restore(var1);
+  public void stageEvent(Session clientSession, boolean enabled) {
+    if (clientSession.characterId() > 0 && !clientSession.villageEntry()) {
+      this.recordStageEvent(clientSession, enabled);
+      this.restore(clientSession);
     }
   }
 
-  public void recordEntry(Session var1) {
-    if (var1.characterId() > 0 && !var1.villageEntry()) {
-      this.recordStageEvent(var1, false);
+  public void recordEntry(Session clientSession) {
+    if (clientSession.characterId() > 0 && !clientSession.villageEntry()) {
+      this.recordStageEvent(clientSession, false);
     }
   }
 
-  private void recordStageEvent(Session var1, boolean var2) {
-    long var3 = (long)var1.characterId();
-    HashSet var5 = new HashSet();
+  private void recordStageEvent(Session clientSession, boolean enabled) {
+    long characterId = (long) clientSession.characterId();
+    HashSet members = new HashSet();
 
-    for (QuestDao.Active var7 : this.context.quests().snapshot(var3).active()) {
-      if ("COMPLETABLE".equals(var7.state())) {
-        var5.add(var7.questId());
+    for (QuestDao.Active active : this.context.quests().snapshot(characterId).active()) {
+      if ("COMPLETABLE".equals(active.state())) {
+        members.add(active.questId());
       }
     }
 
-    this.runtime.stageEvent(var3, var1.currentStage(), var1.dungeonDifficulty(), var2,
-      var1.dungeonRunId(),var2?var1.stageRoom().metrics().questEvidence():null);
-    LinkedHashSet var10 = new LinkedHashSet();
-    QuestSync.PendingStateChanges var11 = this.pendingStateChanges.get(var1);
-    if (var11 != null && var11.character() == var3) {
-      var10.addAll(var11.quests());
+    this.runtime.stageEvent(
+        characterId,
+        clientSession.currentStage(),
+        clientSession.dungeonDifficulty(),
+        enabled,
+        clientSession.dungeonRunId(),
+        enabled ? clientSession.stageRoom().metrics().questEvidence() : null);
+    LinkedHashSet currentMembers = new LinkedHashSet();
+    QuestSync.PendingStateChanges currentPendingStateChanges =
+        this.pendingStateChanges.get(clientSession);
+    if (currentPendingStateChanges != null
+        && currentPendingStateChanges.character() == characterId) {
+      currentMembers.addAll(currentPendingStateChanges.quests());
     }
 
-    for (QuestDao.Active var9 : this.context.quests().snapshot(var3).active()) {
-      if ("COMPLETABLE".equals(var9.state()) != var5.contains(var9.questId()) && !"Ep01Stage02_002".equals(var9.questId()) && !this.isPromotion(var9.questId())
-        )
-       {
-        var10.add(var9.questId());
+    for (QuestDao.Active currentActive : this.context.quests().snapshot(characterId).active()) {
+      if ("COMPLETABLE".equals(currentActive.state()) != members.contains(currentActive.questId())
+          && !"Ep01Stage02_002".equals(currentActive.questId())
+          && !this.isPromotion(currentActive.questId())) {
+        currentMembers.add(currentActive.questId());
       }
     }
 
-    if (!var10.isEmpty()) {
-      this.pendingStateChanges.put(var1, new QuestSync.PendingStateChanges(var3, Set.copyOf(var10)));
+    if (!currentMembers.isEmpty()) {
+      this.pendingStateChanges.put(
+          clientSession,
+          new QuestSync.PendingStateChanges(characterId, Set.copyOf(currentMembers)));
     }
   }
 
-  private void refreshSuccessors(Session var1, String var2) {
-    CharacterDao.Character var3 = this.character(var1);
-    if (var3 != null) {
-      ArrayList var4 = new ArrayList<>(this.context.quests().questsPrecedingOf(var2));
-      var4.addAll(this.rules.ids());
-      this.runtime.registerAvailable(var3.id(), var4);
-      StageLicenseSync.publish(this.context, var1);
+  private void refreshSuccessors(Session clientSession, String refreshSuccessorsKey) {
+    CharacterDao.Character currentCharacter = this.character(clientSession);
+    if (currentCharacter != null) {
+      ArrayList entries =
+          new ArrayList<>(this.context.quests().questsPrecedingOf(refreshSuccessorsKey));
+      entries.addAll(this.rules.ids());
+      this.runtime.registerAvailable(currentCharacter.id(), entries);
+      StageLicenseSync.publish(this.context, clientSession);
     }
   }
 
-  private void publishCompletion(Session var1, String var2, boolean var3) {
-    CharacterDao.Character var4 = this.character(var1);
-    QuestDao.Snapshot var5 = this.context.quests().snapshot(var4.id());
-    this.publishMainAndStates(var1, var5);
-    if (var3) {
-      QuestDao.Active var6 = new QuestDao.Active(var2, "ACCEPTED", List.of());
-      this.context.sendPacket(var1, new Packet(59898, QuestCodec.genericActive(var4.name(), var6, true)));
+  private void publishCompletion(
+      Session clientSession, String publishCompletionKey, boolean enabled) {
+    CharacterDao.Character currentCharacter = this.character(clientSession);
+    QuestDao.Snapshot currentSnapshot = this.context.quests().snapshot(currentCharacter.id());
+    this.publishMainAndStates(clientSession, currentSnapshot);
+    if (enabled) {
+      QuestDao.Active active = new QuestDao.Active(publishCompletionKey, "ACCEPTED", List.of());
+      this.context.sendPacket(
+          clientSession,
+          new Packet(59898, QuestCodec.genericActive(currentCharacter.name(), active, true)));
     }
 
-    this.context.sendPacket(var1, new Packet(59898, QuestCodec.removed(var4.name(), var2, true, Instant.now())));
+    this.context.sendPacket(
+        clientSession,
+        new Packet(
+            59898,
+            QuestCodec.removed(
+                currentCharacter.name(), publishCompletionKey, true, Instant.now())));
   }
 
-  private void publishReward(Session var1, QuestRuntimeDao.Outcome var2) {
-    ClassPromotionSync.publish(this.context, var1, var2.promotion());
+  private void publishReward(Session clientSession, QuestRuntimeDao.Outcome inputOutcome) {
+    ClassPromotionSync.publish(this.context, clientSession, inputOutcome.promotion());
 
-    for (RewardInventory.Removed var4 : var2.removed()) {
-      byte[] var5 = var4.after() == null
-        ? BackpackSender.buildDelete(var4.before(), var4.before().count())
-        : BackpackSender.buildDefinition(var4.after(), var4.after().count());
-      this.context.sendPacket(var1, new Packet(60812, var5));
+    for (RewardInventory.Removed removed : inputOutcome.removed()) {
+      byte[] after =
+          removed.after() == null
+              ? BackpackSender.buildDelete(removed.before(), removed.before().count())
+              : BackpackSender.buildDefinition(removed.after(), removed.after().count());
+      this.context.sendPacket(clientSession, new Packet(60812, after));
     }
 
-    for (FeatureDb.InventoryChange var8 : var2.items()) {
-      this.context.sendPacket(var1, new Packet(60812, BackpackSender.buildAcquired(var8)));
+    for (FeatureDb.InventoryChange inventoryChange : inputOutcome.items()) {
+      this.context.sendPacket(
+          clientSession, new Packet(60812, BackpackSender.buildAcquired(inventoryChange)));
     }
 
-    if (var2.progression() != null) {
-      CharacterProgressionDao.Change var7 = var2.progression();
-      if (var2.promotion() != null) {
-        CharacterProgressionDao.State var9 = this.context.progression().state((long)var1.characterId());
-        var7 = new CharacterProgressionDao.Change(var7.applied(), var7.before(), var9, var7.amount());
+    if (inputOutcome.progression() != null) {
+      CharacterProgressionDao.Change currentChange = inputOutcome.progression();
+      if (inputOutcome.promotion() != null) {
+        CharacterProgressionDao.State currentState =
+            this.context.progression().state((long) clientSession.characterId());
+        currentChange =
+            new CharacterProgressionDao.Change(
+                currentChange.applied(),
+                currentChange.before(),
+                currentState,
+                currentChange.amount());
       }
 
-      ProgressionSync.publish(this.context, var1, var7);
+      ProgressionSync.publish(this.context, clientSession, currentChange);
     }
 
-    if (var2.gold() != var2.oldGold()) {
-      this.context.sendRaw(var1, new Packet(9317, ProgressionSync.playerInfo(this.character(var1).name(), 3, var2.gold(), var2.oldGold(), 8)));
+    if (inputOutcome.gold() != inputOutcome.oldGold()) {
+      this.context.sendRaw(
+          clientSession,
+          new Packet(
+              9317,
+              ProgressionSync.playerInfo(
+                  this.character(clientSession).name(),
+                  3,
+                  inputOutcome.gold(),
+                  inputOutcome.oldGold(),
+                  8)));
     }
 
-    QuestAuxiliarySync.publish(this.context, var1);
+    QuestAuxiliarySync.publish(this.context, clientSession);
   }
 
-  private void completionFailure(Session var1, String var2, int var3) {
-    this.context.sendPacket(var1, new Packet(46427, QuestCodec.completionResult(var2, var3)));
+  private void completionFailure(
+      Session clientSession, String completionFailureKey, int completionFailureIndex) {
+    this.context.sendPacket(
+        clientSession,
+        new Packet(
+            46427, QuestCodec.completionResult(completionFailureKey, completionFailureIndex)));
   }
 
-  private boolean npcPresent(Session var1, String var2, String var3) {
-    return var2 == null || var2.isBlank() || var1.hasQuestNpc(var2);
+  private boolean npcPresent(
+      Session clientSession, String npcPresentKey, String inputNpcPresentKey) {
+    return npcPresentKey == null
+        || npcPresentKey.isBlank()
+        || clientSession.hasQuestNpc(npcPresentKey);
   }
 
-  private boolean isPromotion(String var1) {
-    QuestRulesDao.Rule var2 = this.rules.find(var1);
-    return var2 != null && !var2.reward("COMPLETE").value("ChangeClass").isBlank();
+  private boolean isPromotion(String isPromotionKey) {
+    QuestRulesDao.Rule rule = this.rules.find(isPromotionKey);
+    return rule != null && !rule.reward("COMPLETE").value("ChangeClass").isBlank();
   }
 
-  private void publishPromotionAccepted(Session var1, String var2, QuestDao.Active var3) {
-    QuestDao.Active var4 = new QuestDao.Active(var3.questId(), "ACCEPTED", var3.objectives(), var3.stages());
-    this.context.sendPacket(var1, new Packet(59898, QuestCodec.genericActive(var2, var4, false)));
-    if ("COMPLETABLE".equals(var3.state())) {
-      this.context.sendPacket(var1, new Packet(59898, QuestCodec.genericActive(var2, var3, true)));
+  private void publishPromotionAccepted(
+      Session clientSession, String publishPromotionAcceptedKey, QuestDao.Active active) {
+    QuestDao.Active currentActive =
+        new QuestDao.Active(active.questId(), "ACCEPTED", active.objectives(), active.stages());
+    this.context.sendPacket(
+        clientSession,
+        new Packet(
+            59898, QuestCodec.genericActive(publishPromotionAcceptedKey, currentActive, false)));
+    if ("COMPLETABLE".equals(active.state())) {
+      this.context.sendPacket(
+          clientSession,
+          new Packet(59898, QuestCodec.genericActive(publishPromotionAcceptedKey, active, true)));
     }
   }
 
-  private void publishOrdinaryActive(Session var1, String var2, QuestDao.Active var3) {
-    QuestDao.Active var4 = new QuestDao.Active(var3.questId(), "ACCEPTED", var3.objectives(), var3.stages());
-    this.context.sendPacket(var1, new Packet(59898, QuestCodec.genericActive(var2, var4, false)));
-    if ("COMPLETABLE".equals(var3.state())) {
-      this.context.sendPacket(var1, new Packet(59898, QuestCodec.genericActive(var2, var3, true)));
+  private void publishOrdinaryActive(
+      Session clientSession, String publishOrdinaryActiveKey, QuestDao.Active active) {
+    QuestDao.Active currentActive =
+        new QuestDao.Active(active.questId(), "ACCEPTED", active.objectives(), active.stages());
+    this.context.sendPacket(
+        clientSession,
+        new Packet(
+            59898, QuestCodec.genericActive(publishOrdinaryActiveKey, currentActive, false)));
+    if ("COMPLETABLE".equals(active.state())) {
+      this.context.sendPacket(
+          clientSession,
+          new Packet(59898, QuestCodec.genericActive(publishOrdinaryActiveKey, active, true)));
     }
   }
 
-  private void publishActive(Session var1, String var2, QuestDao.Active var3, boolean var4) {
-    int var5 = this.frameFor(var3, false);
-    this.context.sendPacket(var1, new Packet(59898, var4 ? QuestCodec.activeSnapshot(var2, var3, var5) : QuestCodec.active(var2, var3, false, var5)));
+  private void publishActive(
+      Session clientSession, String publishActiveKey, QuestDao.Active active, boolean enabled) {
+    int currentFrameFor = this.frameFor(active, false);
+    this.context.sendPacket(
+        clientSession,
+        new Packet(
+            59898,
+            enabled
+                ? QuestCodec.activeSnapshot(publishActiveKey, active, currentFrameFor)
+                : QuestCodec.active(publishActiveKey, active, false, currentFrameFor)));
   }
 
-  private int frameFor(QuestDao.Active var1, boolean var2) {
-    String var3 = var2 ? "progress" : ("COMPLETABLE".equals(var1.state()) ? "ready" : "accept");
-    QuestDao.Segment var4 = this.context.quests().frameSegment(var1.questId(), var3);
-    if (var4 == null) {
-      return var2 ? 481 : ("COMPLETABLE".equals(var1.state()) ? 483 : 385);
-    } else if (var4.lo() != var4.hi()) {
-      throw new IllegalStateException("Invalid quest template: " + var3);
+  private int frameFor(QuestDao.Active active, boolean enabled) {
+    String segmentKind;
+    if (enabled) {
+      segmentKind = "progress";
     } else {
-      return var4.lo();
+      if ("COMPLETABLE".equals(active.state())) {
+        segmentKind = "ready";
+      } else {
+        segmentKind = "accept";
+      }
+    }
+
+    QuestDao.Segment segment = this.context.quests().frameSegment(active.questId(), segmentKind);
+    if (segment == null) {
+      if (enabled) {
+        return 481;
+      } else {
+        if ("COMPLETABLE".equals(active.state())) {
+          return 483;
+        } else {
+          return 385;
+        }
+      }
+
+    } else if (segment.lo() != segment.hi()) {
+      throw new IllegalStateException("Invalid quest template: " + segmentKind);
+    } else {
+      return segment.lo();
     }
   }
 
-  private void publishState(Session var1, QuestDao.Snapshot var2) {
-    this.publishMainAndStates(var1, var2);
-    this.publishLists(var1, var2);
+  private void publishState(Session clientSession, QuestDao.Snapshot inputSnapshot) {
+    this.publishMainAndStates(clientSession, inputSnapshot);
+    this.publishLists(clientSession, inputSnapshot);
   }
 
-  private void publishMainAndStates(Session var1, QuestDao.Snapshot var2) {
-    if (!var2.mainQuestId().isBlank()) {
-      this.context.sendPacket(var1, new Packet(38903, RoleListBuilder.wstr(var2.mainQuestId())));
+  private void publishMainAndStates(Session clientSession, QuestDao.Snapshot inputSnapshot) {
+    if (!inputSnapshot.mainQuestId().isBlank()) {
+      this.context.sendPacket(
+          clientSession, new Packet(38903, RoleListBuilder.wstr(inputSnapshot.mainQuestId())));
     }
 
-    this.context.sendPacket(var1, new Packet(4227, QuestCodec.states(var2.states())));
+    this.context.sendPacket(
+        clientSession, new Packet(4227, QuestCodec.states(inputSnapshot.states())));
   }
 
-  private void publishLists(Session var1, QuestDao.Snapshot var2) {
-    this.context.sendPacket(var1, new Packet(15742, QuestCodec.notice(var2.notices())));
-    this.context.sendPacket(var1, new Packet(5389, QuestCodec.completed(var2.completed())));
-    QuestSceneSync.publish(this.context, var1);
+  private void publishLists(Session clientSession, QuestDao.Snapshot inputSnapshot) {
+    this.context.sendPacket(
+        clientSession, new Packet(15742, QuestCodec.notice(inputSnapshot.notices())));
+    this.context.sendPacket(
+        clientSession, new Packet(5389, QuestCodec.completed(inputSnapshot.completed())));
+    QuestSceneSync.publish(this.context, clientSession);
   }
 
-  private void sendAcceptanceMarks(Session var1, String var2, String var3) {
-    QuestDao.Segment var4 = this.context.quests().frameSegment(var3, "marks");
-    if (var4 != null) {
-      for (int var5 = var4.lo(); var5 <= var4.hi(); var5++) {
-        GameBatch.Frame var6 = new ServerFrameCatalog(this.context).frame(var1, var5);
-        if (var6 != null && var6.opcode() != 54262) {
-          this.context.sendPacket(var1, new Packet(var6.opcode(), var6.body()));
+  private void sendAcceptanceMarks(
+      Session clientSession, String sendAcceptanceMarksKey, String inputSendAcceptanceMarksKey) {
+    QuestDao.Segment segment =
+        this.context.quests().frameSegment(inputSendAcceptanceMarksKey, "marks");
+    if (segment != null) {
+      for (int index = segment.lo(); index <= segment.hi(); index++) {
+        GameBatch.Frame frame = new ServerFrameCatalog(this.context).frame(clientSession, index);
+        if (frame != null && frame.opcode() != 54262) {
+          this.context.sendPacket(clientSession, new Packet(frame.opcode(), frame.body()));
         }
       }
     }
   }
 
-  private CharacterDao.Character character(Session var1) {
-    return var1.characterId() > 0 ? this.context.characters().findById((long)var1.characterId()) : null;
+  private CharacterDao.Character character(Session clientSession) {
+    return clientSession.characterId() > 0
+        ? this.context.characters().findById((long) clientSession.characterId())
+        : null;
   }
 
-  private String requestId(byte[] var1) {
-    String var2 = QuestCodec.readString(new PacketReader(var1));
-    if (this.rules.find(var2) == null) {
-      throw new IllegalArgumentException("Unknown quest " + var2);
+  private String requestId(byte[] payload) {
+    String string = QuestCodec.readString(new PacketReader(payload));
+    if (this.rules.find(string) == null) {
+      throw new IllegalArgumentException("Unknown quest " + string);
     } else {
-      return var2;
+      return string;
     }
   }
 
-  private static record PendingStateChanges(long character, Set<String> quests) {
-  }
+  private static record PendingStateChanges(long character, Set<String> quests) {}
 }

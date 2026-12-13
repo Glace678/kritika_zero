@@ -7,44 +7,42 @@ import java.util.HashSet;
 import java.util.List;
 
 public final class DungeonReturnMigration {
-  private DungeonReturnMigration() {
-  }
+  private DungeonReturnMigration() {}
 
-  public static void apply(Database var0) {
-    try {
-      try (
-        Connection var1 = var0.open();
-        Statement var2 = var1.createStatement();
-      ) {
-        var1.setAutoCommit(false);
+  public static void apply(Database database) {
+    try (Connection connection = database.open();
+        Statement statement = connection.createStatement(); ) {
+      connection.setAutoCommit(false);
 
-        try {
-          HashSet var3 = new HashSet();
+      try {
+        HashSet members = new HashSet();
 
-          try (ResultSet var4 = var2.executeQuery("PRAGMA table_info(character_dungeon_entry)")) {
-            while (var4.next()) {
-              var3.add(var4.getString("name"));
-            }
+        try (ResultSet rows =
+            statement.executeQuery("PRAGMA table_info(character_dungeon_entry)")) {
+          while (rows.next()) {
+            members.add(rows.getString("name"));
           }
-
-          if (var3.isEmpty()) {
-            throw new IllegalStateException("Dungeon-entry schema must exist before return-point migration");
-          }
-
-          for (String var5 : List.of("origin_sector TEXT", "origin_x REAL", "origin_y REAL", "origin_z REAL")) {
-            if (!var3.contains(var5.split(" ")[0])) {
-              var2.execute("ALTER TABLE character_dungeon_entry ADD COLUMN " + var5);
-            }
-          }
-
-          var1.commit();
-        } catch (Exception var11) {
-          var1.rollback();
-          throw var11;
         }
+
+        if (members.isEmpty()) {
+          throw new IllegalStateException(
+              "Dungeon-entry schema must exist before return-point migration");
+        }
+
+        for (String text :
+            List.of("origin_sector TEXT", "origin_x REAL", "origin_y REAL", "origin_z REAL")) {
+          if (!members.contains(text.split(" ")[0])) {
+            statement.execute("ALTER TABLE character_dungeon_entry ADD COLUMN " + text);
+          }
+        }
+
+        connection.commit();
+      } catch (Exception failure) {
+        connection.rollback();
+        throw failure;
       }
-    } catch (Exception var14) {
-      throw new IllegalStateException("Migrate dungeon return coordinates failed", var14);
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Migrate dungeon return coordinates failed", currentFailure);
     }
   }
 }

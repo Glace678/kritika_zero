@@ -15,118 +15,126 @@ public final class InventoryDao {
   public static final int SLOT_COUNT = 32;
   private final Database db;
 
-  public InventoryDao(Database var1) {
-    this.db = var1;
+  public InventoryDao(Database inputDb) {
+    this.db = inputDb;
   }
 
-  public List<InventoryDao.Item> listByCharacter(long var1) {
-    ArrayList var3 = new ArrayList();
+  public List<InventoryDao.Item> listByCharacter(long listByCharacterId) {
+    ArrayList entries = new ArrayList();
 
     try {
-      try (
-        Connection var4 = this.db.open();
-        PreparedStatement var5 = var4.prepareStatement(
-          "SELECT id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, grade, durability, stack_count, equipped FROM character_inventory WHERE character_id = ? ORDER BY slot_index"
-        );
-      ) {
-        var5.setLong(1, var1);
+      try (Connection connection = this.db.open();
+          PreparedStatement findCharacterInventory =
+              connection.prepareStatement(
+                  "SELECT id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, grade, durability, stack_count, equipped FROM character_inventory WHERE character_id = ? ORDER BY slot_index"); ) {
+        findCharacterInventory.setLong(1, listByCharacterId);
 
-        try (ResultSet var6 = var5.executeQuery()) {
-          while (var6.next()) {
-            var3.add(
-              new InventoryDao.Item(
-                var6.getLong("id"),
-                var6.getLong("character_id"),
-                var6.getInt("slot_key"),
-                var6.getInt("slot_index"),
-                var6.getLong("item_serial"),
-                var6.getLong("item_serial_hi"),
-                var6.getString("item_id"),
-                var6.getLong("item_row_id"),
-                var6.getString("grade"),
-                var6.getDouble("durability"),
-                var6.getInt("stack_count"),
-                var6.getInt("equipped") != 0
-              )
-            );
+        try (ResultSet rows = findCharacterInventory.executeQuery()) {
+          while (rows.next()) {
+            entries.add(
+                new InventoryDao.Item(
+                    rows.getLong("id"),
+                    rows.getLong("character_id"),
+                    rows.getInt("slot_key"),
+                    rows.getInt("slot_index"),
+                    rows.getLong("item_serial"),
+                    rows.getLong("item_serial_hi"),
+                    rows.getString("item_id"),
+                    rows.getLong("item_row_id"),
+                    rows.getString("grade"),
+                    rows.getDouble("durability"),
+                    rows.getInt("stack_count"),
+                    rows.getInt("equipped") != 0));
           }
         }
       }
 
-      return var3;
-    } catch (Exception var15) {
-      throw new IllegalStateException("\u67e5\u8be2\u80cc\u5305\u5931\u8d25: " + var1, var15);
+      return entries;
+    } catch (Exception failure) {
+      throw new IllegalStateException(
+          "\u67e5\u8be2\u80cc\u5305\u5931\u8d25: " + listByCharacterId, failure);
     }
   }
 
-  public InventoryDao.Item at(long var1, int var3) {
-    for (InventoryDao.Item var5 : this.listByCharacter(var1)) {
-      if (var5.slotIndex() == var3) {
-        return var5;
+  public InventoryDao.Item at(long atId, int atIndex) {
+    for (InventoryDao.Item item : this.listByCharacter(atId)) {
+      if (item.slotIndex() == atIndex) {
+        return item;
       }
     }
 
     return null;
   }
 
-  public void clear(long var1) {
+  public void clear(long clearId) {
     try {
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement("DELETE FROM character_inventory WHERE character_id = ?");
-      ) {
-        var4.setLong(1, var1);
-        var4.executeUpdate();
+      try (Connection connection = this.db.open();
+          PreparedStatement deleteCharacterInventory =
+              connection.prepareStatement(
+                  "DELETE FROM character_inventory WHERE character_id = ?"); ) {
+        deleteCharacterInventory.setLong(1, clearId);
+        deleteCharacterInventory.executeUpdate();
       }
-    } catch (Exception var11) {
-      throw new IllegalStateException("\u6e05\u7a7a\u80cc\u5305\u5931\u8d25: " + var1, var11);
+    } catch (Exception failure) {
+      throw new IllegalStateException("\u6e05\u7a7a\u80cc\u5305\u5931\u8d25: " + clearId, failure);
     }
   }
 
-  public void put(long var1, int var3, long var4, long var6, String var8, long var9, String var11, double var12, int var14) {
+  public void put(
+      long putId,
+      int putIndex,
+      long inputPutId,
+      long localPutId,
+      String putKey,
+      long putId2,
+      String inputPutKey,
+      double amount,
+      int inputPutIndex) {
     try {
-      try (Connection var15 = this.db.open()) {
-        try (PreparedStatement var16 = var15.prepareStatement("DELETE FROM character_inventory WHERE character_id = ? AND slot_index = ?")) {
-          var16.setLong(1, var1);
-          var16.setInt(2, var3);
-          var16.executeUpdate();
+      try (Connection connection = this.db.open()) {
+        try (PreparedStatement deleteCharacterInventory =
+            connection.prepareStatement(
+                "DELETE FROM character_inventory WHERE character_id = ? AND slot_index = ?")) {
+          deleteCharacterInventory.setLong(1, putId);
+          deleteCharacterInventory.setInt(2, putIndex);
+          deleteCharacterInventory.executeUpdate();
         }
 
-        try (PreparedStatement var26 = var15.prepareStatement(
-            "INSERT INTO character_inventory (character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, grade, durability, stack_count, equipped) VALUES (?,?,?,?,?,?,?,?,?,?,0)"
-          )) {
-          var26.setLong(1, var1);
-          var26.setInt(2, 21346 + var3);
-          var26.setInt(3, var3);
-          var26.setLong(4, var4);
-          var26.setLong(5, var6);
-          var26.setString(6, var8);
-          var26.setLong(7, var9);
-          var26.setString(8, var11);
-          var26.setDouble(9, var12);
-          var26.setInt(10, var14);
-          var26.executeUpdate();
+        try (PreparedStatement insertCharacterInventory =
+            connection.prepareStatement(
+                "INSERT INTO character_inventory (character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, grade, durability, stack_count, equipped) VALUES (?,?,?,?,?,?,?,?,?,?,0)")) {
+          insertCharacterInventory.setLong(1, putId);
+          insertCharacterInventory.setInt(2, 21346 + putIndex);
+          insertCharacterInventory.setInt(3, putIndex);
+          insertCharacterInventory.setLong(4, inputPutId);
+          insertCharacterInventory.setLong(5, localPutId);
+          insertCharacterInventory.setString(6, putKey);
+          insertCharacterInventory.setLong(7, putId2);
+          insertCharacterInventory.setString(8, inputPutKey);
+          insertCharacterInventory.setDouble(9, amount);
+          insertCharacterInventory.setInt(10, inputPutIndex);
+          insertCharacterInventory.executeUpdate();
         }
       }
-    } catch (Exception var25) {
-      throw new IllegalStateException("\u5199\u5165\u80cc\u5305\u5931\u8d25: " + var1 + "/" + var3, var25);
+    } catch (Exception failure) {
+      throw new IllegalStateException(
+          "\u5199\u5165\u80cc\u5305\u5931\u8d25: " + putId + "/" + putIndex, failure);
     }
   }
 
   public static record Item(
-    long id,
-    long characterId,
-    int slotKey,
-    int slotIndex,
-    long serial,
-    long serialHi,
-    String itemId,
-    long rowId,
-    String grade,
-    double durability,
-    int stackCount,
-    boolean equipped
-  ) {
+      long id,
+      long characterId,
+      int slotKey,
+      int slotIndex,
+      long serial,
+      long serialHi,
+      String itemId,
+      long rowId,
+      String grade,
+      double durability,
+      int stackCount,
+      boolean equipped) {
     public long serial64() {
       return this.serialHi << 32 | this.serial & 4294967295L;
     }

@@ -15,57 +15,94 @@ import org.jfzr.session.Session;
 
 public final class StageServiceNpcSync {
 
-  private StageServiceNpcSync() {
-  }
+  private StageServiceNpcSync() {}
 
-  public static void publish(GameContext var0, Session var1) {
-    if (var1.characterId() > 0 && !var1.villageEntry() && var1.dungeonRunId() != null) {
-      StageSettlementDao.Run var2 = new StageSettlementDao(var0.database()).find((long)var1.characterId(), var1.dungeonRunId());
-      if (var2 != null && var2.chosenIndex() != null) {
-        String var3 = var1.characterId() + ":" + var1.dungeonRunId() + ":" + var1.combatSector();
-        if (!var3.equals(var1.lastServiceNpcKey())) {
-          try {
-            try (
-              Connection var4 = var0.database().open();
-              PreparedStatement var5 = var4.prepareStatement(
-                "SELECT COALESCE(NULLIF(s.OverrideQuickServiceNpcPosition,''),t.QuickServiceNpcPosition),s.SectorCenterPosition FROM Sector s JOIN StageInfo t ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT) WHERE t.Id=? AND s.Id=? ORDER BY t.row_id,s.row_id LIMIT 1"
-              );
-            ) {
-              var5.setString(1, var1.currentStage());
-              var5.setString(2, var1.combatSector());
-
-              try (ResultSet var6 = var5.executeQuery()) {
-                if (!var6.next()) {
-                  throw new IllegalStateException("Missing settlement sector");
-                }
-
-                double[] var7 = SdbSectorReader.parseVec(var6.getString(1));
-                if (var7 == null || var7.length != 2) {
-                  double[] var8 = SdbSectorReader.parseVec(var6.getString(2));
-                  if (var8 == null || var8.length != 3) {
-                    throw new IllegalStateException("Missing service NPC geometry: " + var1.currentStage());
-                  }
-
-                  var7 = new double[]{var8[0], var8[2]};
-                }
-
-                String var18 = var0.stageInfos().optionalSetting("stage.quick_service_npc");
-                if (var18 == null || var18.isBlank()) return;
-                NpcClassifier.markQuestNpcs(List.of(var18));
-                int var9 = var1.stageRoom().combat().nextWaveSerial();
-                NpcSpawnCodec.CreateNpc var10 = NpcSpawnCodec.wave(
-                  var18, "", var9, var1.playerSerial(), (float)var7[0], (float)var7[1], 0.0F, 0.0F, 1.0F, 1L, 1.0F, 1.0F, 1.0F
-                );
-                var1.questNpc(var9, var18);
-                var0.sendPacket(var1, new Packet(27988, NpcSpawnCodec.encode(var10)));
-                var1.lastServiceNpcKey(var3);
-              }
-            }
-          } catch (SQLException var17) {
-            throw new IllegalStateException("Read settlement service NPC failed", var17);
-          }
+  public static void publish(GameContext gameContext, Session clientSession) {
+    if (clientSession.characterId() > 0
+        && !clientSession.villageEntry()
+        && clientSession.dungeonRunId() != null) {
+      StageSettlementDao.Run run =
+          new StageSettlementDao(gameContext.database())
+              .find((long) clientSession.characterId(), clientSession.dungeonRunId());
+      if (run != null && run.chosenIndex() != null) {
+        String serviceNpcKey =
+            clientSession.characterId()
+                + ":"
+                + clientSession.dungeonRunId()
+                + ":"
+                + clientSession.combatSector();
+        if (!serviceNpcKey.equals(clientSession.lastServiceNpcKey())) {
+          publishSettledNpc(gameContext, clientSession, serviceNpcKey);
         }
       }
     }
+  }
+
+  private static void publishSettledNpc(
+      GameContext gameContext, Session clientSession, String serviceNpcKey) {
+    try {
+      try (Connection connection = gameContext.database().open();
+          PreparedStatement findSector =
+              connection.prepareStatement(
+                  "SELECT"
+                      + " COALESCE(NULLIF(s.OverrideQuickServiceNpcPosition,''),"
+                      + "t.QuickServiceNpcPosition),s.SectorCenterPosition"
+                      + " FROM Sector s JOIN StageInfo t ON s._parent_table='StageInfo' AND"
+                      + " s._parent_row_id=CAST(t.row_id AS TEXT) WHERE t.Id=? AND s.Id=? ORDER BY"
+                      + " t.row_id,s.row_id LIMIT 1"); ) {
+        findSector.setString(1, clientSession.currentStage());
+        findSector.setString(2, clientSession.combatSector());
+
+        try (ResultSet rows = findSector.executeQuery()) {
+          if (!rows.next()) {
+            throw new IllegalStateException("Missing settlement sector");
+          }
+
+          double[] position = readServicePosition(rows, clientSession.currentStage());
+
+          String optionalSetting =
+              gameContext.stageInfos().optionalSetting("stage.quick_service_npc");
+          if (optionalSetting == null || optionalSetting.isBlank()) {
+            return;
+          }
+
+          NpcClassifier.markQuestNpcs(List.of(optionalSetting));
+          int nextWaveSerial = clientSession.stageRoom().combat().nextWaveSerial();
+          NpcSpawnCodec.CreateNpc createNpc =
+              NpcSpawnCodec.wave(
+                  optionalSetting,
+                  "",
+                  nextWaveSerial,
+                  clientSession.playerSerial(),
+                  (float) position[0],
+                  (float) position[1],
+                  0.0F,
+                  0.0F,
+                  1.0F,
+                  1L,
+                  1.0F,
+                  1.0F,
+                  1.0F);
+          clientSession.questNpc(nextWaveSerial, optionalSetting);
+          gameContext.sendPacket(clientSession, new Packet(27988, NpcSpawnCodec.encode(createNpc)));
+          clientSession.lastServiceNpcKey(serviceNpcKey);
+        }
+      }
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read settlement service NPC failed", sqlFailure);
+    }
+  }
+
+  private static double[] readServicePosition(ResultSet rows, String stageId) throws SQLException {
+    double[] position = SdbSectorReader.parseVec(rows.getString(1));
+    if (position == null || position.length != 2) {
+      double[] currentAmounts = SdbSectorReader.parseVec(rows.getString(2));
+      if (currentAmounts == null || currentAmounts.length != 3) {
+        throw new IllegalStateException("Missing service NPC geometry: " + stageId);
+      }
+
+      position = new double[] {currentAmounts[0], currentAmounts[2]};
+    }
+    return position;
   }
 }

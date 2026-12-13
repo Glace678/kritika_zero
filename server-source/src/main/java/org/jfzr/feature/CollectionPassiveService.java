@@ -3,7 +3,6 @@ package org.jfzr.feature;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import org.xml.sax.InputSource;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -24,6 +23,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
+import org.xml.sax.InputSource;
 
 /**
  * Authoritative account-wide passive collection bonuses parsed directly from native CN SDB
@@ -39,19 +39,117 @@ public final class CollectionPassiveService {
     TRANSFORM("TransformCollectionInfo_CN.xml");
 
     public final String fileName;
-    Category(String fileName) { this.fileName = fileName; }
+
+    Category(String fileName) {
+      this.fileName = fileName;
+    }
   }
 
-  public record Entry(Category category, String id, Set<String> targetItems, Map<String, Double> rewardStatus) {}
+  public record Entry(
+      Category category, String id, Set<String> targetItems, Map<String, Double> rewardStatus) {}
 
   private static final Map<Path, Map<String, Entry>> CATALOG_CACHE = new ConcurrentHashMap<>();
 
   private CollectionPassiveService() {}
 
   public static Map<String, Entry> catalog(String resourceRoot) {
-    if (resourceRoot == null || resourceRoot.isBlank()) return Map.of();
+    if (resourceRoot == null || resourceRoot.isBlank()) {
+      return Map.of();
+    }
+
     Path key = Path.of(resourceRoot).toAbsolutePath().normalize();
     return CATALOG_CACHE.computeIfAbsent(key, CollectionPassiveService::loadCatalog);
+  }
+
+  private static void appendCollectionStatus(Element item, Map<String, Double> status) {
+    Element reward = firstChild(item, "RewardStatus");
+    if (reward == null) {
+      return;
+    }
+    for (Node rn = reward.getFirstChild(); rn != null; rn = rn.getNextSibling()) {
+      if (!(rn instanceof Element pair) || !"item".equals(pair.getTagName())) {
+        continue;
+      }
+
+      String currentChildAttr = childAttr(pair, "key");
+      String localChildAttr = childAttr(pair, "value");
+      if (currentChildAttr != null
+          && !currentChildAttr.isBlank()
+          && localChildAttr != null
+          && !localChildAttr.isBlank()) {
+        try {
+          double d = Double.parseDouble(localChildAttr.trim());
+          if (Double.isFinite(d) && d != 0.0) {
+            status.merge(currentChildAttr, d, Double::sum);
+          }
+
+        } catch (NumberFormatException ignored) {
+        }
+      }
+    }
+  }
+
+  private static Entry readCollectionEntry(Element item, Category cat, String id) {
+    Set<String> targets = new LinkedHashSet<>();
+    Element targetList = firstChild(item, "TargetItemIds");
+    if (targetList != null) {
+      for (Node tn = targetList.getFirstChild(); tn != null; tn = tn.getNextSibling()) {
+        if (tn instanceof Element te && "item".equals(te.getTagName())) {
+          String attribute = te.getAttribute("value");
+          if (attribute != null && !attribute.isBlank()) {
+            targets.add(attribute);
+          }
+        }
+      }
+    }
+    Map<String, Double> status = new LinkedHashMap<>();
+    appendCollectionStatus(item, status);
+    return new Entry(cat, id, Set.copyOf(targets), Map.copyOf(status));
+  }
+
+  private static void readCollectionCategory(
+      org.w3c.dom.Document doc, Category cat, Map<String, Entry> out) {
+    var collections = doc.getElementsByTagName("Collections");
+    for (int cIdx = 0; cIdx < collections.getLength(); cIdx++) {
+      Node colNode = collections.item(cIdx);
+      for (Node child = colNode.getFirstChild(); child != null; child = child.getNextSibling()) {
+        if (!(child instanceof Element item) || !"item".equals(item.getTagName())) {
+          continue;
+        }
+
+        String id = childAttr(item, "Id");
+        if (id == null || id.isBlank()) {
+          continue;
+        }
+
+        Entry definition = readCollectionEntry(item, cat, id);
+        String fullKey = cat.name() + ":" + id;
+        out.put(fullKey, definition);
+      }
+    }
+  }
+
+  private static String readCollectionXml(Path xmlPath) throws Exception {
+    byte[] raw = Files.readAllBytes(xmlPath);
+    String text;
+    if ((raw.length >= 2 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xFE)) {
+      text = new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16LE);
+    } else {
+      if ((raw.length >= 3
+          && (raw[0] & 0xFF) == 0xEF
+          && (raw[1] & 0xFF) == 0xBB
+          && (raw[2] & 0xFF) == 0xBF)) {
+        text = new String(raw, 3, raw.length - 3, StandardCharsets.UTF_8);
+      } else {
+        text = new String(raw, StandardCharsets.UTF_8);
+      }
+    }
+
+    int lt = text.indexOf('<');
+    if (lt > 0) {
+      text = text.substring(lt);
+    }
+    return text;
   }
 
   private static Map<String, Entry> loadCatalog(Path root) {
@@ -62,57 +160,19 @@ public final class CollectionPassiveService {
       dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
       dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
       dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-    } catch (Exception ignored) {}
+    } catch (Exception ignored) {
+    }
 
     for (Category cat : Category.values()) {
       Path xmlPath = dbDir.resolve(cat.fileName);
-      if (!Files.isRegularFile(xmlPath)) continue;
+      if (!Files.isRegularFile(xmlPath)) {
+        continue;
+      }
+
       try {
-        byte[] raw = Files.readAllBytes(xmlPath);
-        String text = (raw.length >= 2 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xFE)
-            ? new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16LE)
-            : (raw.length >= 3 && (raw[0] & 0xFF) == 0xEF && (raw[1] & 0xFF) == 0xBB && (raw[2] & 0xFF) == 0xBF)
-                ? new String(raw, 3, raw.length - 3, StandardCharsets.UTF_8)
-                : new String(raw, StandardCharsets.UTF_8);
-        int lt = text.indexOf('<');
-        if (lt > 0) text = text.substring(lt);
+        String text = readCollectionXml(xmlPath);
         var doc = dbf.newDocumentBuilder().parse(new InputSource(new StringReader(text)));
-        var collections = doc.getElementsByTagName("Collections");
-        for (int cIdx = 0; cIdx < collections.getLength(); cIdx++) {
-          Node colNode = collections.item(cIdx);
-          for (Node child = colNode.getFirstChild(); child != null; child = child.getNextSibling()) {
-            if (!(child instanceof Element item) || !"item".equals(item.getTagName())) continue;
-            String id = childAttr(item, "Id");
-            if (id == null || id.isBlank()) continue;
-            Set<String> targets = new LinkedHashSet<>();
-            Element targetList = firstChild(item, "TargetItemIds");
-            if (targetList != null) {
-              for (Node tn = targetList.getFirstChild(); tn != null; tn = tn.getNextSibling()) {
-                if (tn instanceof Element te && "item".equals(te.getTagName())) {
-                  String v = te.getAttribute("value");
-                  if (v != null && !v.isBlank()) targets.add(v);
-                }
-              }
-            }
-            Map<String, Double> status = new LinkedHashMap<>();
-            Element reward = firstChild(item, "RewardStatus");
-            if (reward != null) {
-              for (Node rn = reward.getFirstChild(); rn != null; rn = rn.getNextSibling()) {
-                if (!(rn instanceof Element pair) || !"item".equals(pair.getTagName())) continue;
-                String k = childAttr(pair, "key");
-                String v = childAttr(pair, "value");
-                if (k != null && !k.isBlank() && v != null && !v.isBlank()) {
-                  try {
-                    double d = Double.parseDouble(v.trim());
-                    if (Double.isFinite(d) && d != 0.0) status.merge(k, d, Double::sum);
-                  } catch (NumberFormatException ignored) {}
-                }
-              }
-            }
-            String fullKey = cat.name() + ":" + id;
-            out.put(fullKey, new Entry(cat, id, Set.copyOf(targets), Map.copyOf(status)));
-          }
-        }
+        readCollectionCategory(doc, cat, out);
       } catch (Exception ex) {
         log.warn("[collection] failed reading {}: {}", xmlPath.getFileName(), ex.getMessage());
       }
@@ -121,25 +181,37 @@ public final class CollectionPassiveService {
   }
 
   private static Element firstChild(Element parent, String tag) {
-    for (Node n = parent.getFirstChild(); n != null; n = n.getNextSibling()) {
-      if (n instanceof Element e && tag.equals(e.getTagName())) return e;
+    for (Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (node instanceof Element element && tag.equals(element.getTagName())) {
+        return element;
+      }
     }
     return null;
   }
 
   private static String childAttr(Element parent, String tag) {
-    Element e = firstChild(parent, tag);
-    return e == null ? null : e.getAttribute("value");
+    Element element = firstChild(parent, tag);
+    return element == null ? null : element.getAttribute("value");
   }
 
   /** Idempotently unlocks a verified SDB collection for an account inside a BEGIN IMMEDIATE txn. */
-  public static boolean unlock(Database db, String resourceRoot, long accountId, Category category, String collectionId) {
-    if (accountId <= 0 || category == null || collectionId == null || collectionId.isBlank()) return false;
+  public static boolean unlock(
+      Database db, String resourceRoot, long accountId, Category category, String collectionId) {
+    if (accountId <= 0 || category == null || collectionId == null || collectionId.isBlank()) {
+      return false;
+    }
+
     String key = category.name() + ":" + collectionId;
-    if (!catalog(resourceRoot).containsKey(key)) return false;
-    try (Connection c = db.open(); WriteTxn tx = new WriteTxn(c);
-         PreparedStatement ps = c.prepareStatement(
-             "INSERT OR IGNORE INTO p4_account_collection(account_id,category,collection_id) VALUES(?,?,?)")) {
+    if (!catalog(resourceRoot).containsKey(key)) {
+      return false;
+    }
+
+    try (Connection connection = db.open();
+        WriteTxn tx = new WriteTxn(connection);
+        PreparedStatement ps =
+            connection.prepareStatement(
+                "INSERT OR IGNORE INTO p4_account_collection(account_id,category,collection_id)"
+                    + " VALUES(?,?,?)")) {
       ps.setLong(1, accountId);
       ps.setString(2, category.name());
       ps.setString(3, collectionId);
@@ -153,16 +225,22 @@ public final class CollectionPassiveService {
 
   /** Returns all unlocked collection keys ("CATEGORY:id") for the account owning characterId. */
   public static List<String> unlockedForCharacter(Database db, long characterId) {
-    if (characterId <= 0) return List.of();
+    if (characterId <= 0) {
+      return List.of();
+    }
+
     var out = new java.util.ArrayList<String>();
-    try (Connection c = db.open();
-         PreparedStatement ps = c.prepareStatement(
-             "SELECT col.category, col.collection_id FROM p4_account_collection col "
-                 + "JOIN game_character ch ON ch.account_id = col.account_id "
-                 + "WHERE ch.id = ? ORDER BY col.category, col.collection_id")) {
+    try (Connection connection = db.open();
+        PreparedStatement ps =
+            connection.prepareStatement(
+                "SELECT col.category, col.collection_id FROM p4_account_collection col "
+                    + "JOIN game_character ch ON ch.account_id = col.account_id "
+                    + "WHERE ch.id = ? ORDER BY col.category, col.collection_id")) {
       ps.setLong(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) out.add(rs.getString(1) + ":" + rs.getString(2));
+        while (rs.next()) {
+          out.add(rs.getString(1) + ":" + rs.getString(2));
+        }
       }
     } catch (SQLException ex) {
       // Table may not exist in older minimal test fixtures.
@@ -171,18 +249,33 @@ public final class CollectionPassiveService {
     return out;
   }
 
-  /** Aggregates authoritative passive status bonuses for all unlocked collections on this character's account. */
+  /**
+   * Aggregates authoritative passive status bonuses for all unlocked collections on this
+   * character's account.
+   */
   public static Map<String, Double> bonuses(Database db, String resourceRoot, long characterId) {
-    if (db == null || !db.solo().enabled() || characterId <= 0) return Map.of();
+    if (db == null || !db.solo().enabled() || characterId <= 0) {
+      return Map.of();
+    }
+
     List<String> unlocked = unlockedForCharacter(db, characterId);
-    if (unlocked.isEmpty()) return Map.of();
+    if (unlocked.isEmpty()) {
+      return Map.of();
+    }
+
     Map<String, Entry> cat = catalog(resourceRoot);
-    if (cat.isEmpty()) return Map.of();
+    if (cat.isEmpty()) {
+      return Map.of();
+    }
+
     Map<String, Double> totals = new HashMap<>();
     for (String key : unlocked) {
       Entry entry = cat.get(key);
-      if (entry == null) continue;
-      entry.rewardStatus().forEach((k, v) -> totals.merge(k, v, Double::sum));
+      if (entry == null) {
+        continue;
+      }
+
+      entry.rewardStatus().forEach((bonusesKey, v) -> totals.merge(bonusesKey, v, Double::sum));
     }
     return totals;
   }

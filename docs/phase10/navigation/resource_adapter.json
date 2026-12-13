@@ -1,0 +1,53 @@
+{
+  "datasetSha256": "605ba091c6b6e81751f8567df968850cf683dc4b686a783b21eb4856883fd079",
+  "maps": 3,
+  "zones": 1736,
+  "missingIndexedMaps": [
+    "Guild01_Lv70_St02_03",
+    "Rg02_St01_04",
+    "Rg02_St01_05",
+    "Rg03_St03_040507",
+    "Rg05_St01_0405",
+    "Rg05_St0B_02",
+    "Rg05_St0B_0304",
+    "Rg05_St0B_0507",
+    "Rg05_St0B_0608",
+    "Rg06_St03_0102",
+    "Rg06_St03_03",
+    "Rg06_St05_03",
+    "Rg06_St05_04",
+    "Rg06_St05_05",
+    "Rg06_St05_06",
+    "Rg08_Br06_0102",
+    "RgBr_St03_0102",
+    "RgBr_St13_0102",
+    "RgEx_St04_03",
+    "RgSd_St10_01"
+  ],
+  "results": [
+    {
+      "map": "Rg05_St03_06",
+      "resourceZones": 749,
+      "faces": 1498,
+      "wadeableZoneCenters": 3,
+      "blockedZoneCenters": 746,
+      "certifiedLocalRadiusRoutes": 3
+    },
+    {
+      "map": "Rg05_St0B_01",
+      "resourceZones": 328,
+      "faces": 656,
+      "wadeableZoneCenters": 79,
+      "blockedZoneCenters": 249,
+      "certifiedLocalRadiusRoutes": 3
+    },
+    {
+      "map": "Rg08_Adv02_0405",
+      "resourceZones": 659,
+      "faces": 1318,
+      "wadeableZoneCenters": 98,
+      "blockedZoneCenters": 561,
+      "certifiedLocalRadiusRoutes": 3
+    }
+  ]
+}

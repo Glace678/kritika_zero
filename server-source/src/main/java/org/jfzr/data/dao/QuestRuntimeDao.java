@@ -3,20 +3,21 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.Map.Entry;
+import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.FeatureDb;
@@ -36,214 +37,215 @@ public final class QuestRuntimeDao {
   /** Only the long-lived stage service opts into the startup immutable rule snapshot. */
   public QuestRuntimeDao(Database db, boolean prewarm) {
     this.db = db;
-    this.availability = prewarm && Boolean.parseBoolean(System.getProperty("jfzr.phase4.questIndex", "true"))
-        ? AvailabilityIndex.load(db) : null;
+    this.availability =
+        prewarm && Boolean.parseBoolean(System.getProperty("jfzr.phase4.questIndex", "true"))
+            ? AvailabilityIndex.load(db)
+            : null;
   }
 
   public boolean hasStageIndex() {
     return this.availability != null;
   }
 
-  private static QuestRuntimeDao.Role role(Connection var0, long var1) throws Exception {
-    QuestRuntimeDao.Role var5;
-    try (PreparedStatement var3 = var0.prepareStatement(
-        "SELECT ch.level,ci.Id,ci.EquipCategories,ch.gold FROM game_character ch JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE ch.id=? LIMIT 1"
-      )) {
-      var3.setLong(1, var1);
+  private static QuestRuntimeDao.Role role(Connection inputConnection, long roleId)
+      throws Exception {
+    QuestRuntimeDao.Role currentRole;
+    try (PreparedStatement findGameCharacter =
+        inputConnection.prepareStatement(
+            "SELECT ch.level,ci.Id,ci.EquipCategories,ch.gold FROM game_character ch JOIN ClassInfo"
+                + " ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE ch.id=? LIMIT 1")) {
+      findGameCharacter.setLong(1, roleId);
 
-      try (ResultSet var4 = var3.executeQuery()) {
-        if (!var4.next()) {
+      try (ResultSet currentRows = findGameCharacter.executeQuery()) {
+        if (!currentRows.next()) {
           throw new IllegalArgumentException("Unknown quest character");
         }
 
-        var5 = new QuestRuntimeDao.Role(var4.getInt(1), var4.getString(2), var4.getString(3), var4.getLong(4));
+        currentRole =
+            new QuestRuntimeDao.Role(
+                currentRows.getInt(1),
+                currentRows.getString(2),
+                currentRows.getString(3),
+                currentRows.getLong(4));
       }
     }
 
-    return var5;
+    return currentRole;
   }
 
-  private static boolean hasHistory(Connection var0, long var1, String var3) throws Exception {
-    return number(var0, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id=?", var1, var3) > 0L;
+  private static boolean hasHistory(
+      Connection inputConnection, long hasHistoryId, String hasHistoryKey) throws Exception {
+    return number(
+            inputConnection,
+            "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id=?",
+            hasHistoryId,
+            hasHistoryKey)
+        > 0L;
   }
 
-  private static String cycle(Connection var0, long var1, QuestRulesDao.Rule var3) throws Exception {
-    String var4 = var3.category();
+  private static String cycle(
+      Connection inputConnection, long cycleId, QuestRulesDao.Rule inputRule) throws Exception {
+    String currentCategory = inputRule.category();
 
-    return switch (var4) {
+    return switch (currentCategory) {
       case "DAILY", "LIMIT_DAILY" -> DailyGrants.businessDay().toString();
       case "WEEKLY" -> DailyGrants.businessDay().with(DayOfWeek.MONDAY).toString();
-      case "REPEAT" -> Long.toString(
-      number(var0, "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=? AND quest_id=? AND event='COMPLETE'", var1, var3.id())
-    );
+      case "REPEAT" ->
+          Long.toString(
+              number(
+                  inputConnection,
+                  "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=? AND"
+                      + " quest_id=? AND event='COMPLETE'",
+                  cycleId,
+                  inputRule.id()));
       default -> "once";
     };
   }
 
   /** Missing optional bounds mean unrestricted; malformed bounds never grant a quest. */
   private static double[] questLevelBounds(String text) {
-    if (text == null || text.isBlank()) return null;
+    if (text == null || text.isBlank()) {
+      return null;
+    }
+
     double[] bounds = SdbSectorReader.parseVec(text);
-    if (bounds == null || bounds.length != 2 || bounds[0] > bounds[1]) return new double[0];
+    if (bounds == null || bounds.length != 2 || bounds[0] > bounds[1]) {
+      return new double[0];
+    }
+
     return bounds;
   }
 
-  private static boolean eligible(Connection var0, long var1, QuestRulesDao.Rule var3, boolean var4) throws Exception {
-    return eligibilityFailure(var0, var1, var3, var4).isEmpty();
+  private static boolean eligible(
+      Connection inputConnection, long eligibleId, QuestRulesDao.Rule inputRule, boolean enabled)
+      throws Exception {
+    return eligibilityFailure(inputConnection, eligibleId, inputRule, enabled).isEmpty();
   }
 
-  private static String eligibilityFailure(Connection var0, long var1, QuestRulesDao.Rule var3, boolean var4) throws Exception {
-    if (var3 == null) {
+  private static String eligibilityFailure(
+      Connection inputConnection,
+      long eligibilityFailureId,
+      QuestRulesDao.Rule inputRule,
+      boolean enabled)
+      throws Exception {
+    if (inputRule == null) {
       return "UNKNOWN_QUEST";
-    } else {
-      QuestRuntimeDao.Role var5 = role(var0, var1);
-      QuestRulesDao.Value var6 = var3.accept();
-      List var7 = var6.child("Classes").strings();
-      if (!var7.isEmpty() && !var7.contains(var5.classCode())) {
-        return "CLASS_REQUIRED|" + var5.classCode();
+    }
+
+    QuestRuntimeDao.Role currentRole = role(inputConnection, eligibilityFailureId);
+    QuestRulesDao.Value currentValue = inputRule.accept();
+    List entries = currentValue.child("Classes").strings();
+    if (!entries.isEmpty() && !entries.contains(currentRole.classCode())) {
+      return "CLASS_REQUIRED|" + currentRole.classCode();
+    }
+
+    double[] amounts = questLevelBounds(currentValue.value("Level"));
+    if (amounts != null && amounts.length == 0) {
+      return "UNSUPPORTED_LEVEL_RANGE";
+    }
+
+    if (amounts == null
+        || !((double) currentRole.level() < amounts[0])
+            && (enabled || !((double) currentRole.level() > amounts[1]))) {
+      if ("once".equals(cycle(inputConnection, eligibilityFailureId, inputRule))
+          && hasHistory(inputConnection, eligibilityFailureId, inputRule.id())) {
+        return "QUEST_ALREADY_COMPLETED";
+      } else if (number(
+              inputConnection,
+              "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=? AND"
+                  + " quest_id=? AND event='COMPLETE' AND cycle=?",
+              eligibilityFailureId,
+              inputRule.id(),
+              cycle(inputConnection, eligibilityFailureId, inputRule))
+          > 0L) {
+        return "QUEST_CYCLE_COMPLETED";
       } else {
-        double[] var8 = questLevelBounds(var6.value("Level"));
-        if (var8 != null && var8.length == 0) return "UNSUPPORTED_LEVEL_RANGE";
-        if (var8 == null || !((double)var5.level() < var8[0]) && (var4 || !((double)var5.level() > var8[1]))) {
-          if ("once".equals(cycle(var0, var1, var3)) && hasHistory(var0, var1, var3.id())) {
-            return "QUEST_ALREADY_COMPLETED";
-          } else if (number(
-              var0,
-              "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=? AND quest_id=? AND event='COMPLETE' AND cycle=?",
-              var1,
-              var3.id(),
-              cycle(var0, var1, var3)
-            )
-            > 0L) {
-            return "QUEST_CYCLE_COMPLETED";
-          } else {
-            for (String var10 : var6.child("PrecedingQuests").strings()) {
-              if (!hasHistory(var0, var1, var10)) {
-                return "PRECEDING_QUEST_REQUIRED|" + var10;
-              }
-            }
-
-            List var13 = var6.child("PrecedingQuestsTypeOr").strings();
-            if (!var13.isEmpty()) {
-              boolean var14 = false;
-
-              for (String var12 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var13)) {
-                var14 |= hasHistory(var0, var1, var12);
-              }
-
-              if (!var14) {
-                return "PRECEDING_QUEST_OR_REQUIRED|" + String.join(",", var13);
-              }
-            }
-
-            for (String var20 : var6.child("InacceptableWhenCompleted").strings()) {
-              if (hasHistory(var0, var1, var20)) {
-                return "EXCLUSIVE_QUEST_COMPLETED|" + var20;
-              }
-            }
-
-            for (String var21 : var6.child("InacceptableQuests").strings()) {
-              if (hasHistory(var0, var1, var21)
-                || number(var0, "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND quest_id=? AND state IN ('ACCEPTED','COMPLETABLE')", var1, var21)
-                  > 0L) {
-                return "EXCLUSIVE_QUEST_ACTIVE|" + var21;
-              }
-            }
-
-            for (Entry var22 : var6.child("Items").pairs().entrySet()) {
-              if (RewardInventory.count(var0, var1, (String)var22.getKey()) < Long.parseLong((String)var22.getValue())) {
-                return "ACCEPT_ITEM_REQUIRED|" + (String)var22.getKey() + "|" + (String)var22.getValue();
-              }
-            }
-
-            for (Entry var23 : var6.child("Licenses").pairs().entrySet()) {
-              if (number(
-                  var0,
-                  "SELECT COUNT(*) FROM character_stage_license WHERE character_id=? AND stage_id=? AND difficulty=?",
-                  var1,
-                  var23.getKey(),
-                  var23.getValue()
-                )
-                == 0L) {
-                return "ACCEPT_LICENSE_REQUIRED|" + (String)var23.getKey() + "|" + (String)var23.getValue();
-              }
-            }
-
-            for (QuestRulesDao.Value var24 : var6.children()) {
-              if (!Set.of(
-                    "Classes", "Level", "Items", "Licenses", "PrecedingQuests", "PrecedingQuestsTypeOr", "InacceptableQuests", "InacceptableWhenCompleted"
-                  )
-                  .contains(var24.name())
-                && meaningful(var24)) {
-                return "ACCEPT_CONDITION_UNSUPPORTED|" + var24.name();
-              }
-            }
-
-            return "";
-          }
-        } else {
-          return "ACCEPT_LEVEL_REQUIRED|" + var5.level() + "|" + var6.value("Level");
+        String precedingFailure =
+            questHistoryFailure(inputConnection, eligibilityFailureId, currentValue);
+        if (!precedingFailure.isEmpty()) {
+          return precedingFailure;
         }
+        return questRequirementsFailure(inputConnection, eligibilityFailureId, currentValue);
       }
+    } else {
+      return "ACCEPT_LEVEL_REQUIRED|" + currentRole.level() + "|" + currentValue.value("Level");
     }
   }
 
-  public int registerAvailable(long var1, List<String> var3) {
+  public int registerAvailable(long registerAvailableId, List<String> entries) {
+    try (Connection currentConnection = this.db.open();
+        Statement currentStatement = currentConnection.createStatement(); ) {
+      int currentNumber =
+          registerEligibleQuests(currentStatement, entries, currentConnection, registerAvailableId);
+
+      return currentNumber;
+    } catch (Exception localFailure) {
+      throw new IllegalStateException("Refresh quest eligibility failed", localFailure);
+    }
+  }
+
+  private int registerEligibleQuests(
+      Statement currentStatement,
+      List<String> entries,
+      Connection currentConnection,
+      long registerAvailableId)
+      throws Exception {
+    int currentNumber;
+
+    currentStatement.execute("PRAGMA busy_timeout=5000");
+    currentStatement.execute("BEGIN IMMEDIATE");
+    int localNumber = 0;
+
     try {
-      int var21;
-      try (
-        Connection var4 = this.db.open();
-        Statement var5 = var4.createStatement();
-      ) {
-        var5.execute("PRAGMA busy_timeout=5000");
-        var5.execute("BEGIN IMMEDIATE");
-        int var6 = 0;
-
-        try {
-          for (String var8 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(new LinkedHashSet(var3))) {
-            QuestRulesDao.Rule var9 = QuestRulesDao.find(var4, var8);
-            if (eligible(var4, var1, var9, false)) {
-              try (PreparedStatement var10 = var4.prepareStatement(
-                  "INSERT OR IGNORE INTO character_quest(character_id,quest_id,state,source,on_notice,quest_type) VALUES(?,?,'AVAILABLE','quest-runtime',0,(SELECT zh FROM quest_category_zh WHERE category=?))"
-                )) {
-                var10.setLong(1, var1);
-                var10.setString(2, var8);
-                var10.setString(3, var9.category());
-                var6 += var10.executeUpdate();
-              }
-            }
+      for (String currentText :
+          (java.lang.Iterable<String>) (java.lang.Iterable<?>) (new LinkedHashSet(entries))) {
+        QuestRulesDao.Rule currentRule = QuestRulesDao.find(currentConnection, currentText);
+        if (eligible(currentConnection, registerAvailableId, currentRule, false)) {
+          try (PreparedStatement insertCharacterQuest =
+              currentConnection.prepareStatement(
+                  "INSERT OR IGNORE INTO"
+                      + " character_quest(character_id,quest_id,state,source,on_notice,quest_type)"
+                      + " VALUES(?,?,'AVAILABLE','quest-runtime',0,(SELECT zh FROM"
+                      + " quest_category_zh WHERE category=?))")) {
+            insertCharacterQuest.setLong(1, registerAvailableId);
+            insertCharacterQuest.setString(2, currentText);
+            insertCharacterQuest.setString(3, currentRule.category());
+            localNumber += insertCharacterQuest.executeUpdate();
           }
-
-          var5.execute("COMMIT");
-          var21 = var6;
-        } catch (Exception var17) {
-          var5.execute("ROLLBACK");
-          throw var17;
         }
       }
 
-      return var21;
-    } catch (Exception var20) {
-      throw new IllegalStateException("Refresh quest eligibility failed", var20);
+      currentStatement.execute("COMMIT");
+      currentNumber = localNumber;
+    } catch (Exception currentFailure) {
+      currentStatement.execute("ROLLBACK");
+      throw currentFailure;
     }
+    return currentNumber;
   }
 
   /**
-   * Register stage-available quests in original ID/request order. The catalog is fixed for
-   * the lifetime of this runtime (import/migrations complete before listeners are started).
-   * Role, history, active state, current reward cycle and inventory are still live in one
-   * write transaction; an index hit is never authority to grant a quest or its rewards.
+   * Register stage-available quests in original ID/request order. The catalog is fixed for the
+   * lifetime of this runtime (import/migrations complete before listeners are started). Role,
+   * history, active state, current reward cycle and inventory are still live in one write
+   * transaction; an index hit is never authority to grant a quest or its rewards.
    */
   public int registerStageAvailable(long owner, List<String> ids, boolean everywhere) {
     if (this.availability == null) {
-      if (everywhere) throw new IllegalStateException("Whole-stage registration requires an index");
+      if (everywhere) {
+        throw new IllegalStateException("Whole-stage registration requires an index");
+      }
+
       return this.registerAvailable(owner, ids);
     }
-    if (!everywhere && ids.isEmpty()) return 0;
-    try (var c = this.db.open()) {
-      Role role = role(c, owner);
+    if (!everywhere && ids.isEmpty()) {
+      return 0;
+    }
+
+    try (var currentConnection = this.db.open()) {
+      Role role = role(currentConnection, owner);
       BitSet eligible = this.availability.forRole(role);
-      var state = new AvailabilityState(c, owner);
+      var state = new AvailabilityState(currentConnection, owner);
       var pending = new ArrayList<AcceptRule>();
       if (everywhere) {
         eligible.and(this.availability.listedQuests);
@@ -258,15 +260,20 @@ public final class QuestRuntimeDao {
           }
         }
       }
-      if (pending.isEmpty()) return 0;
-      try (var tx = new org.jfzr.feature.WriteTxn(c)) {
-        // Re-check live state inside IMMEDIATE transaction so concurrent mutations remain linearizable.
-        var liveState = new AvailabilityState(c, owner);
+      if (pending.isEmpty()) {
+        return 0;
+      }
+
+      try (var tx = new org.jfzr.feature.WriteTxn(currentConnection)) {
+        // Re-check live state inside IMMEDIATE transaction so concurrent mutations remain
+        // linearizable.
+        var liveState = new AvailabilityState(currentConnection, owner);
         var confirmed = new ArrayList<AcceptRule>(pending.size());
         for (AcceptRule rule : pending) {
           collectCandidate(confirmed, liveState, rule);
         }
-        int inserted = confirmed.isEmpty() ? 0 : insertAvailable(c, owner, confirmed);
+        int inserted =
+            confirmed.isEmpty() ? 0 : insertAvailable(currentConnection, owner, confirmed);
         tx.commit();
         return inserted;
       }
@@ -275,27 +282,36 @@ public final class QuestRuntimeDao {
     }
   }
 
-  private static void collectCandidate(List<AcceptRule> pending, AvailabilityState state, AcceptRule rule)
-      throws Exception {
-    if (!state.existing.contains(rule.id()) && state.eligible(rule)) pending.add(rule);
+  private static void collectCandidate(
+      List<AcceptRule> pending, AvailabilityState state, AcceptRule rule) throws Exception {
+    if (!state.existing.contains(rule.id()) && state.eligible(rule)) {
+      pending.add(rule);
+    }
   }
 
-  private static int insertAvailable(Connection connection, long owner, List<AcceptRule> pending) throws Exception {
+  private static int insertAvailable(Connection connection, long owner, List<AcceptRule> pending)
+      throws Exception {
     final int batchSize = 200; // At most 401 bound parameters, including the owner.
     int inserted = 0;
     for (int offset = 0; offset < pending.size(); offset += batchSize) {
       int count = Math.min(batchSize, pending.size() - offset);
       var values = new StringBuilder();
       for (int i = 0; i < count; i++) {
-        if (i > 0) values.append(',');
+        if (i > 0) {
+          values.append(',');
+        }
+
         values.append("(?,?,").append(i).append(')');
       }
-      try (var insert = connection.prepareStatement("""
-          INSERT OR IGNORE INTO character_quest(character_id,quest_id,state,source,on_notice,quest_type)
-          SELECT ?,d.column1,'AVAILABLE','quest-runtime',0,
-            (SELECT zh FROM quest_category_zh WHERE category=d.column2)
-          FROM (VALUES %s) d ORDER BY d.column3
-          """.formatted(values))) {
+      try (var insert =
+          connection.prepareStatement(
+              """
+              INSERT OR IGNORE INTO character_quest(character_id,quest_id,state,source,on_notice,quest_type)
+              SELECT ?,d.column1,'AVAILABLE','quest-runtime',0,
+                (SELECT zh FROM quest_category_zh WHERE category=d.column2)
+              FROM (VALUES %s) d ORDER BY d.column3
+              """
+                  .formatted(values))) {
         insert.setLong(1, owner);
         for (int i = 0; i < count; i++) {
           var rule = pending.get(offset + i);
@@ -327,8 +343,13 @@ public final class QuestRuntimeDao {
       for (int i = 0; i < snapshot.size(); i++) {
         AcceptRule rule = snapshot.get(i);
         byId.put(rule.id(), i);
-        if (rule.classes().isEmpty()) this.unrestricted.set(i);
-        else for (String classCode : rule.classes()) byClass.computeIfAbsent(classCode, ignored -> new BitSet()).set(i);
+        if (rule.classes().isEmpty()) {
+          this.unrestricted.set(i);
+        } else {
+          for (String classCode : rule.classes()) {
+            byClass.computeIfAbsent(classCode, ignored -> new BitSet()).set(i);
+          }
+        }
       }
       this.byId = Map.copyOf(byId);
       this.byClass = Map.copyOf(byClass);
@@ -341,7 +362,9 @@ public final class QuestRuntimeDao {
         var matches = new BitSet(this.rules.size());
         for (int i = 0; i < this.rules.size(); i++) {
           AcceptRule rule = this.rules.get(i);
-          if (!(level + BUCKET_WIDTH - 1 < rule.min() || level > rule.max())) matches.set(i);
+          if (!(level + BUCKET_WIDTH - 1 < rule.min() || level > rule.max())) {
+            matches.set(i);
+          }
         }
         buckets.add(matches);
       }
@@ -349,13 +372,21 @@ public final class QuestRuntimeDao {
     }
 
     private BitSet forRole(Role role) {
-      var result = (BitSet)this.unrestricted.clone();
+      var result = (BitSet) this.unrestricted.clone();
       BitSet specific = role.classCode() == null ? null : this.byClass.get(role.classCode());
-      if (specific != null) result.or(specific);
+      if (specific != null) {
+        result.or(specific);
+      }
+
       int level = role.level();
-      if (level >= 0 && level < INDEXED_LEVELS) result.and(this.byLevelBucket.get(level / BUCKET_WIDTH));
+      if (level >= 0 && level < INDEXED_LEVELS) {
+        result.and(this.byLevelBucket.get(level / BUCKET_WIDTH));
+      }
+
       for (int i = result.nextSetBit(0); i >= 0; i = result.nextSetBit(i + 1)) {
-        if (!this.rules.get(i).acceptsLevel(level)) result.clear(i);
+        if (!this.rules.get(i).acceptsLevel(level)) {
+          result.clear(i);
+        }
       }
       return result;
     }
@@ -364,49 +395,90 @@ public final class QuestRuntimeDao {
       long start = System.nanoTime();
       var rules = new ArrayList<AcceptRule>();
       var listed = new BitSet();
-      try (var c = db.open(); var statement = c.createStatement()) {
+      try (var currentConnection = db.open();
+          var statement = currentConnection.createStatement()) {
         var listedIds = new HashSet<String>(4096);
         try (var qRows = statement.executeQuery("SELECT DISTINCT Id FROM Quest")) {
-          while (qRows.next()) listedIds.add(qRows.getString(1));
+          while (qRows.next()) {
+            listedIds.add(qRows.getString(1));
+          }
         }
-        try (var rows = statement.executeQuery("SELECT quest_id,category,level,definition_xml FROM quest_rule_definition ORDER BY quest_id")) {
+        try (var rows =
+            statement.executeQuery(
+                "SELECT quest_id,category,level,definition_xml FROM quest_rule_definition ORDER BY"
+                    + " quest_id")) {
           while (rows.next()) {
             String qid = rows.getString(1);
-            var rule = new QuestRulesDao.Rule(qid, rows.getString(2),
-                rows.getInt(3), QuestRulesDao.parse(rows.getString(4)));
-            if (listedIds.contains(qid)) listed.set(rules.size());
+            var rule =
+                new QuestRulesDao.Rule(
+                    qid, rows.getString(2), rows.getInt(3), QuestRulesDao.parse(rows.getString(4)));
+            if (listedIds.contains(qid)) {
+              listed.set(rules.size());
+            }
+
             rules.add(AcceptRule.from(rule));
           }
         }
         var result = new AvailabilityIndex(rules, listed);
-        log.info("[phase4] quest index ready rules={} listed={} ns={}",
-            rules.size(), listed.cardinality(), System.nanoTime() - start);
+        log.info(
+            "[phase4] quest index ready rules={} listed={} ns={}",
+            rules.size(),
+            listed.cardinality(),
+            System.nanoTime() - start);
         return result;
       } catch (Exception incomplete) {
-        log.warn("[phase4] quest index unavailable; using existing registration: {}", incomplete.toString());
+        log.warn(
+            "[phase4] quest index unavailable; using existing registration: {}",
+            incomplete.toString());
         return null;
       }
     }
   }
 
-  private static final Set<String> KNOWN_ACCEPT_FIELDS = Set.of("Classes", "Level", "Items", "Licenses",
-      "PrecedingQuests", "PrecedingQuestsTypeOr", "InacceptableQuests", "InacceptableWhenCompleted");
+  private static final Set<String> KNOWN_ACCEPT_FIELDS =
+      Set.of(
+          "Classes",
+          "Level",
+          "Items",
+          "Licenses",
+          "PrecedingQuests",
+          "PrecedingQuestsTypeOr",
+          "InacceptableQuests",
+          "InacceptableWhenCompleted");
 
-  private record AcceptRule(String id, String category, Set<String> classes, double min, double max,
-      List<String> all, List<String> any, List<String> exclusiveActive, List<String> exclusiveCompleted,
-      Map<String, String> items, Map<String, String> licenses, boolean supported) {
+  private record AcceptRule(
+      String id,
+      String category,
+      Set<String> classes,
+      double min,
+      double max,
+      List<String> all,
+      List<String> any,
+      List<String> exclusiveActive,
+      List<String> exclusiveCompleted,
+      Map<String, String> items,
+      Map<String, String> licenses,
+      boolean supported) {
     static AcceptRule from(QuestRulesDao.Rule rule) {
       var accept = rule.accept();
       var bounds = questLevelBounds(accept.value("Level"));
       boolean validLevel = bounds == null || bounds.length == 2;
-      return new AcceptRule(rule.id(), rule.category(), Set.copyOf(accept.child("Classes").strings()),
+      return new AcceptRule(
+          rule.id(),
+          rule.category(),
+          Set.copyOf(accept.child("Classes").strings()),
           bounds == null || !validLevel ? Double.NEGATIVE_INFINITY : bounds[0],
           bounds == null || !validLevel ? Double.POSITIVE_INFINITY : bounds[1],
-          accept.child("PrecedingQuests").strings(), accept.child("PrecedingQuestsTypeOr").strings(),
-          accept.child("InacceptableQuests").strings(), accept.child("InacceptableWhenCompleted").strings(),
+          accept.child("PrecedingQuests").strings(),
+          accept.child("PrecedingQuestsTypeOr").strings(),
+          accept.child("InacceptableQuests").strings(),
+          accept.child("InacceptableWhenCompleted").strings(),
           java.util.Collections.unmodifiableMap(accept.child("Items").pairs()),
           java.util.Collections.unmodifiableMap(accept.child("Licenses").pairs()),
-          validLevel && accept.children().stream().noneMatch(field -> !KNOWN_ACCEPT_FIELDS.contains(field.name()) && meaningful(field)));
+          validLevel
+              && accept.children().stream()
+                  .noneMatch(
+                      field -> !KNOWN_ACCEPT_FIELDS.contains(field.name()) && meaningful(field)));
     }
 
     boolean acceptsLevel(int level) {
@@ -426,8 +498,8 @@ public final class QuestRuntimeDao {
     private final Map<String, Long> itemCounts = new HashMap<>();
     private final Set<LicenseKey> licenses = new HashSet<>();
 
-    private AvailabilityState(Connection c, long owner) throws Exception {
-      this.connection = c;
+    private AvailabilityState(Connection inputConnection, long owner) throws Exception {
+      this.connection = inputConnection;
       this.owner = owner;
       this.loadQuests();
       this.loadRewards();
@@ -440,31 +512,44 @@ public final class QuestRuntimeDao {
         statement.setLong(1, this.owner);
         return statement;
       } catch (Exception failure) {
-        try { statement.close(); } catch (Exception close) { failure.addSuppressed(close); }
+        try {
+          statement.close();
+        } catch (Exception close) {
+          failure.addSuppressed(close);
+        }
         throw failure;
       }
     }
 
     private void loadQuests() throws Exception {
-      try (var q = this.forOwner("SELECT quest_id FROM character_quest_history WHERE character_id=?");
-           var rows = q.executeQuery()) {
-        while (rows.next()) this.history.add(rows.getString(1));
+      try (var findCharacterQuestHistory =
+              this.forOwner("SELECT quest_id FROM character_quest_history WHERE character_id=?");
+          var rows = findCharacterQuestHistory.executeQuery()) {
+        while (rows.next()) {
+          this.history.add(rows.getString(1));
+        }
       }
-      try (var q = this.forOwner("SELECT quest_id,state FROM character_quest WHERE character_id=?");
-           var rows = q.executeQuery()) {
+      try (var findCharacterQuest =
+              this.forOwner("SELECT quest_id,state FROM character_quest WHERE character_id=?");
+          var rows = findCharacterQuest.executeQuery()) {
         while (rows.next()) {
           String id = rows.getString(1);
           String state = rows.getString(2);
           this.existing.add(id);
-          if ("ACCEPTED".equals(state) || "COMPLETABLE".equals(state)) this.active.add(id);
+          if ("ACCEPTED".equals(state) || "COMPLETABLE".equals(state)) {
+            this.active.add(id);
+          }
         }
       }
     }
 
     private void loadRewards() throws Exception {
-      try (var q = this.forOwner("""
-          SELECT quest_id,cycle FROM character_quest_reward_event WHERE character_id=? AND event='COMPLETE'
-          """); var rows = q.executeQuery()) {
+      try (var findCharacterQuestRewardEvent =
+              this.forOwner(
+                  """
+                  SELECT quest_id,cycle FROM character_quest_reward_event WHERE character_id=? AND event='COMPLETE'
+                  """);
+          var rows = findCharacterQuestRewardEvent.executeQuery()) {
         while (rows.next()) {
           String id = rows.getString(1);
           this.cycles.computeIfAbsent(id, ignored -> new HashSet<>()).add(rows.getString(2));
@@ -474,36 +559,67 @@ public final class QuestRuntimeDao {
     }
 
     private void loadLicenses() throws Exception {
-      try (var q = this.forOwner("SELECT stage_id,difficulty FROM character_stage_license WHERE character_id=?");
-           var rows = q.executeQuery()) {
-        while (rows.next()) this.licenses.add(new LicenseKey(rows.getString(1), rows.getString(2)));
+      try (var findCharacterStageLicense =
+              this.forOwner(
+                  "SELECT stage_id,difficulty FROM character_stage_license WHERE character_id=?");
+          var rows = findCharacterStageLicense.executeQuery()) {
+        while (rows.next()) {
+          this.licenses.add(new LicenseKey(rows.getString(1), rows.getString(2)));
+        }
       }
     }
 
     private boolean eligible(AcceptRule rule) throws Exception {
-      if (!rule.supported()) return false;
-      String cycle = switch (rule.category()) {
-        case "DAILY", "LIMIT_DAILY" -> this.day.toString();
-        case "WEEKLY" -> this.day.with(DayOfWeek.MONDAY).toString();
-        case "REPEAT" -> Long.toString(this.cycleCount.getOrDefault(rule.id(), 0L));
-        default -> "once";
-      };
-      if ("once".equals(cycle) && this.history.contains(rule.id())) return false;
-      if (this.cycles.getOrDefault(rule.id(), Set.of()).contains(cycle)) return false;
-      if (!this.history.containsAll(rule.all())) return false;
-      if (!rule.any().isEmpty() && rule.any().stream().noneMatch(this.history::contains)) return false;
-      if (rule.exclusiveCompleted().stream().anyMatch(this.history::contains)) return false;
-      if (rule.exclusiveActive().stream().anyMatch(id -> this.history.contains(id) || this.active.contains(id))) return false;
+      if (!rule.supported()) {
+        return false;
+      }
+
+      String cycle =
+          switch (rule.category()) {
+            case "DAILY", "LIMIT_DAILY" -> this.day.toString();
+            case "WEEKLY" -> this.day.with(DayOfWeek.MONDAY).toString();
+            case "REPEAT" -> Long.toString(this.cycleCount.getOrDefault(rule.id(), 0L));
+            default -> "once";
+          };
+      if ("once".equals(cycle) && this.history.contains(rule.id())) {
+        return false;
+      }
+
+      if (this.cycles.getOrDefault(rule.id(), Set.of()).contains(cycle)) {
+        return false;
+      }
+
+      if (!this.history.containsAll(rule.all())) {
+        return false;
+      }
+
+      if (!rule.any().isEmpty() && rule.any().stream().noneMatch(this.history::contains)) {
+        return false;
+      }
+
+      if (rule.exclusiveCompleted().stream().anyMatch(this.history::contains)) {
+        return false;
+      }
+
+      if (rule.exclusiveActive().stream()
+          .anyMatch(id -> this.history.contains(id) || this.active.contains(id))) {
+        return false;
+      }
+
       for (var req : rule.items().entrySet()) {
         Long have = this.itemCounts.get(req.getKey());
         if (have == null) {
           have = RewardInventory.count(this.connection, this.owner, req.getKey());
           this.itemCounts.put(req.getKey(), have);
         }
-        if (have < Long.parseLong(req.getValue())) return false;
+        if (have < Long.parseLong(req.getValue())) {
+          return false;
+        }
       }
       for (var req : rule.licenses().entrySet()) {
-        if (!this.licenses.contains(new LicenseKey(req.getKey(), req.getValue()))) return false;
+        if (!this.licenses.contains(new LicenseKey(req.getKey(), req.getValue()))) {
+          return false;
+        }
       }
       return true;
     }
@@ -511,603 +627,567 @@ public final class QuestRuntimeDao {
 
   private record LicenseKey(String stage, String difficulty) {}
 
-  public QuestRuntimeDao.Outcome accept(long var1, String var3) {
-    return this.mutate(var1, var3, "", false, true);
+  public QuestRuntimeDao.Outcome accept(long acceptId, String acceptKey) {
+    return this.mutate(acceptId, acceptKey, "", false, true);
   }
 
-  public QuestRuntimeDao.Outcome complete(long var1, String var3, String var4, boolean var5) {
-    return this.mutate(var1, var3, var4, var5, false);
+  public QuestRuntimeDao.Outcome complete(
+      long completeId, String completeKey, String inputCompleteKey, boolean enabled) {
+    return this.mutate(completeId, completeKey, inputCompleteKey, enabled, false);
   }
 
-  private QuestRuntimeDao.Outcome mutate(long var1, String var3, String var4, boolean var5, boolean var6) {
-    try {
-      QuestRuntimeDao.Outcome var71;
-      try (
-        Connection var7 = this.db.open();
-        Statement var8 = var7.createStatement();
-      ) {
-        var8.execute("PRAGMA busy_timeout=5000");
-        var8.execute("BEGIN IMMEDIATE");
+  private QuestRuntimeDao.Outcome mutate(
+      long mutateId,
+      String mutateKey,
+      String inputMutateKey,
+      boolean enabled,
+      boolean inputEnabled) {
+    try (Connection currentConnection = this.db.open();
+        Statement currentStatement = currentConnection.createStatement(); ) {
 
-        try {
-          QuestRulesDao.Rule var9 = QuestRulesDao.find(var7, var3);
-          if (var9 == null) {
-            var8.execute("ROLLBACK");
-            return QuestRuntimeDao.Outcome.fail("UNKNOWN_QUEST");
-          }
+      currentStatement.execute("PRAGMA busy_timeout=5000");
+      currentStatement.execute("BEGIN IMMEDIATE");
 
-          String var51 = state(var7, var1, var3);
-          QuestRuntimeDao.Role var11 = role(var7, var1);
-          String var12 = var6 ? "ACCEPT" : "COMPLETE";
-          String var13 = cycle(var7, var1, var9);
-          if (var6) {
-            if (Set.of("ACCEPTED", "COMPLETABLE").contains(var51)) {
-              var8.execute("ROLLBACK");
-              return new QuestRuntimeDao.Outcome("OK", false, List.of(), List.of(), null, var11.gold(), var11.gold(), null);
-            }
+      return mutateInTransaction(
+          currentConnection,
+          currentStatement,
+          mutateId,
+          mutateKey,
+          inputMutateKey,
+          enabled,
+          inputEnabled);
 
-            String var14 = eligibilityFailure(var7, var1, var9, false);
-            if (!var14.isEmpty()) {
-              var8.execute("ROLLBACK");
-              return QuestRuntimeDao.Outcome.fail(var14);
-            }
-
-            if (!Set.of("", "AVAILABLE", "GIVEN_UP").contains(var51)) {
-              var8.execute("ROLLBACK");
-              return QuestRuntimeDao.Outcome.fail("QUEST_STATE_INVALID|" + var51);
-            }
-
-            if (number(var7, "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND state IN ('ACCEPTED','COMPLETABLE')", var1)
-              >= (long)setting(var7, "quest.max_accepted")) {
-              var8.execute("ROLLBACK");
-              return QuestRuntimeDao.Outcome.fail("QUEST_LIMIT");
-            }
-
-            setAccepted(var7, var1, var9);
-            initialize(var7, var1, var9);
-          } else if (var5) {
-            if (!var9.category().equals("MAIN") || var9.level() > var11.level() - setting(var7, "quest.batch_main_level_gap")) {
-              var8.execute("ROLLBACK");
-              return QuestRuntimeDao.Outcome.fail("LEVEL_REQUIRED");
-            }
-
-            if (!eligible(var7, var1, var9, true)) {
-              var8.execute("ROLLBACK");
-              return QuestRuntimeDao.Outcome.fail("INELIGIBLE");
-            }
-
-            if (!Set.of("ACCEPTED", "COMPLETABLE").contains(var51)) {
-              setAccepted(var7, var1, var9);
-              initialize(var7, var1, var9);
-            }
-
-            if (var4 == null || var4.isBlank()) {
-              var4 = selectReward(var7, var9.reward(var12), var11);
-            }
-          } else {
-            if (!Set.of("ACCEPTED", "COMPLETABLE").contains(var51)) {
-              var8.execute("ROLLBACK");
-              return QuestRuntimeDao.Outcome.fail("NOT_ACTIVE");
-            }
-
-            initialize(var7, var1, var9);
-            if (!ready(var7, var1, var9)) {
-              var8.execute("ROLLBACK");
-              return QuestRuntimeDao.Outcome.fail("NOT_COMPLETABLE");
-            }
-          }
-
-          QuestRulesDao.Value var56 = var9.reward(var12);
-          Map var61 = var56.child("SelectableItems").pairs();
-          var4 = var4 == null ? "" : var4;
-          if (!var61.isEmpty() && !var61.containsKey(var4)) {
-            var8.execute("ROLLBACK");
-            return QuestRuntimeDao.Outcome.fail("INVALID_SELECTION");
-          }
-
-          if (var61.isEmpty() && !var4.isBlank()) {
-            var8.execute("ROLLBACK");
-            return QuestRuntimeDao.Outcome.fail("INVALID_SELECTION");
-          }
-
-          ArrayList var16 = new ArrayList();
-          ArrayList var17 = new ArrayList();
-
-          int var18;
-          try (PreparedStatement var19 = var7.prepareStatement(
-              "INSERT OR IGNORE INTO character_quest_reward_event(character_id,quest_id,event,cycle,selected_item) VALUES(?,?,?,?,?)"
-            )) {
-            var19.setLong(1, var1);
-            var19.setString(2, var3);
-            var19.setString(3, var12);
-            var19.setString(4, var13);
-            var19.setString(5, var4);
-            var18 = var19.executeUpdate();
-          }
-
-          CharacterProgressionDao.Change var64 = null;
-          CharacterPromotionDao.Change var20 = null;
-          long var21 = var11.gold();
-          if (var18 != 0) {
-            // Some CN definitions repeat the same collectible in both lists; consume once,
-            // not twice. Ordinary equipment held as a prerequisite is not a collectible.
-            var removals=new java.util.LinkedHashMap<>(var56.child("ItemsToRemove").pairs());
-            if(!var6){
-              var needs=var9.complete().child("Items").pairs();
-              for(var drop:var9.root().child("QuestItemDropInfos").children()){
-                String id=drop.value("ItemId");
-                if(needs.containsKey(id))removals.merge(id,needs.get(id),
-                  (x,y)->Integer.toString(Math.max(Integer.parseInt(x),Integer.parseInt(y))));
-              }
-            }
-            for (Entry var24 : removals.entrySet()) {
-              int var25 = Integer.parseInt((String)var24.getValue());
-              if (var5 && var9.complete().child("Items").pairs().containsKey(var24.getKey())) {
-                var25 = (int)Math.min((long)var25, RewardInventory.count(var7, var1, (String)var24.getKey()));
-              }
-
-              if (var25 > 0) {
-                var17.addAll(RewardInventory.remove(var7, var1, (String)var24.getKey(), var25));
-              }
-            }
-
-            for (Entry var72 : var56.child("ItemsToGive").pairs().entrySet()) {
-              var16.addAll(RewardInventory.give(var7, var1, (String)var72.getKey(), Integer.parseInt((String)var72.getValue())));
-            }
-
-            if (!var4.isBlank()) {
-              var16.addAll(RewardInventory.give(var7, var1, var4, Integer.parseInt((String)var61.get(var4))));
-            }
-
-            if (!var6) {
-              long var66 = var56.number("BonusExp", 0L);
-              long var67;
-              long var75 = 0L;
-
-              try (PreparedStatement var27 = var7.prepareStatement("SELECT exp,gold FROM quest_reward_by_level WHERE level=?")) {
-                var27.setInt(1, var9.level());
-
-                try (ResultSet var28 = var27.executeQuery()) {
-                  if (!var28.next()) {
-                    throw new IllegalStateException("Missing quest reward level " + var9.level());
-                  }
-
-                  var67 = Math.addExact(var66, var28.getLong(1));
-                  var75 = var28.getLong(2);
-                }
-              }
-
-              String var78 = var56.value("ExpRate");
-              if (!var78.isBlank() && Double.parseDouble(var78) > 0.0) {
-                var67 = (long)((double)CharacterProgressionDao.required(var7, var11.level()) * Double.parseDouble(var78));
-              }
-
-              var64 = CharacterProgressionDao.grant(var7, var1, "quest:" + var3 + ":" + var13, var67, "quest");
-              var21 = Math.addExact(var21, Math.addExact(var75, var56.number("Gold", 0L)));
-              if (var21 > 2147483647L) {
-                throw new IllegalStateException("Quest gold exceeds native range");
-              }
-
-              try (PreparedStatement var79 = var7.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
-                var79.setLong(1, var21);
-                var79.setLong(2, var1);
-                var79.executeUpdate();
-              }
-            }
-
-            grantLicenses(var7, var1, var9, var12);
-            QuestAuxiliaryDao.grant(var7, var1, var3, var56);
-            if (!var6) {
-              var20 = CharacterPromotionDao.grant(var7, var1, var9);
-            }
-
-            for (QuestRulesDao.Value var73 : var56.children()) {
-              if (!Set.of(
-                    "ItemsToGive",
-                    "ItemsToRemove",
-                    "SelectableItems",
-                    "LicensesToGive",
-                    "LicensesToRemove",
-                    "BonusExp",
-                    "Gold",
-                    "ExpRate",
-                    "Title",
-                    "TierAttackPower",
-                    "UnlockBasicEquipSlots",
-                    "ChangeClass"
-                  )
-                  .contains(var73.name())
-                && meaningful(var73)) {
-                throw new UnsupportedOperationException("Unimplemented quest reward: " + var73.name() + " for " + var3);
-              }
-            }
-          }
-
-          if (!var6) {
-            try (PreparedStatement var69 = var7.prepareStatement(
-                "INSERT INTO character_quest_history(character_id,quest_id,state,reward,accepted_at,completed_at,submitted_at,source,quest_type) SELECT character_id,quest_id,'COMPLETED',?,accepted_at,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?,quest_type FROM character_quest WHERE character_id=? AND quest_id=? ON CONFLICT(character_id,quest_id) DO UPDATE SET reward=excluded.reward,completed_at=excluded.completed_at,submitted_at=excluded.submitted_at,source=excluded.source"
-              )) {
-              var69.setString(1, var4);
-              var69.setString(2, var5 ? "quest-batch-0xC752" : "quest-submit-0x0138");
-              var69.setLong(3, var1);
-              var69.setString(4, var3);
-              if (var69.executeUpdate() != 1) {
-                throw new IllegalStateException("No active quest to archive");
-              }
-            }
-
-            for (String var74 : List.of("character_quest_objective", "character_quest_counter", "character_quest")) {
-              try (PreparedStatement var77 = var7.prepareStatement("DELETE FROM " + var74 + " WHERE character_id=? AND quest_id=?")) {
-                var77.setLong(1, var1);
-                var77.setString(2, var3);
-                var77.executeUpdate();
-              }
-            }
-          } else {
-            refresh(var7, var1, var9);
-          }
-
-          var8.execute("COMMIT");
-          var71 = new QuestRuntimeDao.Outcome("OK", true, List.copyOf(var16), List.copyOf(var17), var64, var11.gold(), var21, var20);
-        } catch (RewardInventory.Full var45) {
-          var8.execute("ROLLBACK");
-          return QuestRuntimeDao.Outcome.fail("INVENTORY_FULL");
-        } catch (Exception var46) {
-          var8.execute("ROLLBACK");
-          throw var46;
-        }
-      }
-
-      return var71;
-    } catch (Exception var49) {
-      throw new IllegalStateException("Quest transaction failed: " + var3, var49);
+    } catch (Exception localFailure) {
+      throw new IllegalStateException("Quest transaction failed: " + mutateKey, localFailure);
     }
   }
 
-  private static String selectReward(Connection var0, QuestRulesDao.Value var1, QuestRuntimeDao.Role var2) throws Exception {
-    for (String var4 : var1.child("SelectableItems").pairs().keySet()) {
-      String var7;
-      try (PreparedStatement var5 = var0.prepareStatement("SELECT EquipInfo_EquipCategory FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
-        var5.setString(1, var4);
+  private static String selectReward(
+      Connection inputConnection, QuestRulesDao.Value inputValue, QuestRuntimeDao.Role inputRole)
+      throws Exception {
+    for (String currentText : inputValue.child("SelectableItems").pairs().keySet()) {
+      String localText;
+      try (PreparedStatement findItemInfo =
+          inputConnection.prepareStatement(
+              "SELECT EquipInfo_EquipCategory FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
+        findItemInfo.setString(1, currentText);
 
-        try (ResultSet var6 = var5.executeQuery()) {
-          if (!var6.next()
-            || var6.getString(1) != null && !var6.getString(1).isBlank() && !Arrays.asList(var2.categories().split("\\|")).contains(var6.getString(1))) {
+        try (ResultSet currentRows = findItemInfo.executeQuery()) {
+          if (!currentRows.next()
+              || currentRows.getString(1) != null
+                  && !currentRows.getString(1).isBlank()
+                  && !Arrays.asList(inputRole.categories().split("\\|"))
+                      .contains(currentRows.getString(1))) {
             continue;
           }
 
-          var7 = var4;
+          localText = currentText;
         }
       }
 
-      return var7;
+      return localText;
     }
 
     return "";
   }
 
-  private static void setAccepted(Connection var0, long var1, QuestRulesDao.Rule var3) throws Exception {
-    try (PreparedStatement var4 = var0.prepareStatement(
-        "INSERT INTO character_quest(character_id,quest_id,state,state_num,accepted_at,source,on_notice,quest_type) VALUES(?,?,'ACCEPTED',3,CURRENT_TIMESTAMP,'quest-runtime',0,(SELECT zh FROM quest_category_zh WHERE category=?)) ON CONFLICT(character_id,quest_id) DO UPDATE SET state='ACCEPTED',state_num=3,accepted_at=CURRENT_TIMESTAMP,completed_at=NULL,source='quest-runtime'"
-      )) {
-      var4.setLong(1, var1);
-      var4.setString(2, var3.id());
-      var4.setString(3, var3.category());
-      var4.executeUpdate();
+  private static void setAccepted(
+      Connection inputConnection, long setAcceptedId, QuestRulesDao.Rule inputRule)
+      throws Exception {
+    try (PreparedStatement insertCharacterQuest =
+        inputConnection.prepareStatement(
+            "INSERT INTO"
+                + " character_quest(character_id,quest_id,state,state_num,accepted_at,source,on_notice,quest_type)"
+                + " VALUES(?,?,'ACCEPTED',3,CURRENT_TIMESTAMP,'quest-runtime',0,(SELECT zh FROM"
+                + " quest_category_zh WHERE category=?)) ON CONFLICT(character_id,quest_id) DO"
+                + " UPDATE SET"
+                + (" state='ACCEPTED',state_num=3,accepted_at=CURRENT_TIMESTAMP,completed_a"
+                    + "t=NULL,source='quest-runtime'"))) {
+      insertCharacterQuest.setLong(1, setAcceptedId);
+      insertCharacterQuest.setString(2, inputRule.id());
+      insertCharacterQuest.setString(3, inputRule.category());
+      insertCharacterQuest.executeUpdate();
     }
 
-    if (!var3.category().equals("MAIN")
-      && number(var0, "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND on_notice<>0 AND state IN ('ACCEPTED','COMPLETABLE')", var1) < 8L) {
-      try (PreparedStatement var11 = var0.prepareStatement(
-          "UPDATE character_quest SET on_notice=1,notice_order=(SELECT COALESCE(MAX(notice_order),-1)+1 FROM character_quest WHERE character_id=?) WHERE character_id=? AND quest_id=?"
-        )) {
-        var11.setLong(1, var1);
-        var11.setLong(2, var1);
-        var11.setString(3, var3.id());
-        var11.executeUpdate();
+    if (!inputRule.category().equals("MAIN")
+        && number(
+                inputConnection,
+                "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND on_notice<>0 AND"
+                    + " state IN ('ACCEPTED','COMPLETABLE')",
+                setAcceptedId)
+            < 8L) {
+      try (PreparedStatement updateCharacterQuest =
+          inputConnection.prepareStatement(
+              "UPDATE character_quest SET on_notice=1,notice_order=(SELECT"
+                  + " COALESCE(MAX(notice_order),-1)+1 FROM character_quest WHERE character_id=?)"
+                  + " WHERE character_id=? AND quest_id=?")) {
+        updateCharacterQuest.setLong(1, setAcceptedId);
+        updateCharacterQuest.setLong(2, setAcceptedId);
+        updateCharacterQuest.setString(3, inputRule.id());
+        updateCharacterQuest.executeUpdate();
       }
     }
   }
 
-  private static void grantLicenses(Connection var0, long var1, QuestRulesDao.Rule var3, String var4) throws Exception {
-    for (Entry var6 : var3.reward(var4).child("LicensesToGive").pairs().entrySet()) {
-      try (PreparedStatement var7 = var0.prepareStatement(
-          "INSERT OR IGNORE INTO character_stage_license(character_id,stage_id,difficulty,oid,license_type,source) VALUES(?,?,?,(SELECT COALESCE(MAX(oid),0)+1 FROM character_stage_license),0,?)"
-        )) {
-        var7.setLong(1, var1);
-        var7.setString(2, (String)var6.getKey());
-        var7.setString(3, (String)var6.getValue());
-        var7.setString(4, "quest:" + var3.id());
-        var7.executeUpdate();
+  private static void grantLicenses(
+      Connection inputConnection,
+      long grantLicensesId,
+      QuestRulesDao.Rule inputRule,
+      String grantLicensesKey)
+      throws Exception {
+    for (Entry currentEntry :
+        inputRule.reward(grantLicensesKey).child("LicensesToGive").pairs().entrySet()) {
+      try (PreparedStatement insertCharacterStageLicense =
+          inputConnection.prepareStatement(
+              "INSERT OR IGNORE INTO"
+                  + " character_stage_license(character_id,stage_id,difficulty,oid,license_type,source)"
+                  + " VALUES(?,?,?,(SELECT COALESCE(MAX(oid),0)+1 FROM"
+                  + " character_stage_license),0,?)")) {
+        insertCharacterStageLicense.setLong(1, grantLicensesId);
+        insertCharacterStageLicense.setString(2, (String) currentEntry.getKey());
+        insertCharacterStageLicense.setString(3, (String) currentEntry.getValue());
+        insertCharacterStageLicense.setString(4, "quest:" + inputRule.id());
+        insertCharacterStageLicense.executeUpdate();
       }
     }
 
-    for (String var15 : var3.reward(var4).child("LicensesToRemove").strings()) {
-      try (PreparedStatement var16 = var0.prepareStatement("DELETE FROM character_stage_license WHERE character_id=? AND stage_id=?")) {
-        var16.setLong(1, var1);
-        var16.setString(2, var15);
-        var16.executeUpdate();
+    for (String currentText :
+        inputRule.reward(grantLicensesKey).child("LicensesToRemove").strings()) {
+      try (PreparedStatement deleteCharacterStageLicense =
+          inputConnection.prepareStatement(
+              "DELETE FROM character_stage_license WHERE character_id=? AND stage_id=?")) {
+        deleteCharacterStageLicense.setLong(1, grantLicensesId);
+        deleteCharacterStageLicense.setString(2, currentText);
+        deleteCharacterStageLicense.executeUpdate();
       }
     }
   }
 
-  public List<String> refresh(long var1) {
-    try {
-      ArrayList var22;
-      try (
-        Connection var3 = this.db.open();
-        Statement var4 = var3.createStatement();
-      ) {
-        var4.execute("BEGIN IMMEDIATE");
-        ArrayList var5 = new ArrayList();
+  public List<String> refresh(long refreshId) {
+    try (Connection currentConnection = this.db.open();
+        Statement currentStatement = currentConnection.createStatement(); ) {
+      ArrayList entries;
 
-        try {
-          ArrayList var6 = new ArrayList();
+      currentStatement.execute("BEGIN IMMEDIATE");
+      ArrayList currentEntries = new ArrayList();
 
-          try (PreparedStatement var7 = var3.prepareStatement(
-              "SELECT quest_id FROM character_quest WHERE character_id=? AND state IN ('ACCEPTED','COMPLETABLE')"
-            )) {
-            var7.setLong(1, var1);
+      try {
+        ArrayList localEntries = readTrackedQuestIds(currentConnection, refreshId);
 
-            try (ResultSet var8 = var7.executeQuery()) {
-              while (var8.next()) {
-                var6.add(var8.getString(1));
-              }
-            }
+        for (String currentText :
+            (java.lang.Iterable<String>) (java.lang.Iterable<?>) (localEntries)) {
+          QuestRulesDao.Rule currentRule = QuestRulesDao.find(currentConnection, currentText);
+          if (!(currentRule != null)) {
+            continue;
           }
 
-          for (String var23 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var6)) {
-            QuestRulesDao.Rule var9 = QuestRulesDao.find(var3, var23);
-            if (var9 != null) {
-              initialize(var3, var1, var9);
-              if (refresh(var3, var1, var9)) {
-                var5.add(var23);
-              }
-            }
+          initialize(currentConnection, refreshId, currentRule);
+          if (refresh(currentConnection, refreshId, currentRule)) {
+            currentEntries.add(currentText);
           }
+        }
 
-          var4.execute("COMMIT");
-          var22 = var5;
-        } catch (Exception var17) {
-          var4.execute("ROLLBACK");
-          throw var17;
+        currentStatement.execute("COMMIT");
+        entries = currentEntries;
+      } catch (Exception currentFailure) {
+        currentStatement.execute("ROLLBACK");
+        throw currentFailure;
+      }
+
+      return entries;
+    } catch (Exception localFailure) {
+      throw new IllegalStateException("Refresh quest conditions failed", localFailure);
+    }
+  }
+
+  private ArrayList readTrackedQuestIds(Connection currentConnection, long refreshId)
+      throws Exception {
+    ArrayList localEntries = new ArrayList();
+
+    try (PreparedStatement findCharacterQuest =
+        currentConnection.prepareStatement(
+            "SELECT quest_id FROM character_quest WHERE character_id=? AND state IN"
+                + " ('ACCEPTED','COMPLETABLE')")) {
+      findCharacterQuest.setLong(1, refreshId);
+
+      try (ResultSet currentRows = findCharacterQuest.executeQuery()) {
+        while (currentRows.next()) {
+          localEntries.add(currentRows.getString(1));
+        }
+      }
+    }
+    return localEntries;
+  }
+
+  private static void initialize(
+      Connection inputConnection, long initializeId, QuestRulesDao.Rule inputRule)
+      throws Exception {
+    try (PreparedStatement insertCharacterQuestObjective =
+        inputConnection.prepareStatement(
+            "INSERT OR IGNORE INTO character_quest_objective VALUES(?,?,?,?,?,?,?)")) {
+      for (QuestRulesDao.Value currentValue :
+          inputRule.complete().child("NpcConditions").children()) {
+        String localValue = currentValue.value("Type");
+        if (!localValue.isBlank() && !localValue.equals("NONE")) {
+          insertCharacterQuestObjective.setLong(1, initializeId);
+          insertCharacterQuestObjective.setString(2, inputRule.id());
+          insertCharacterQuestObjective.setString(3, localValue.toUpperCase(Locale.ROOT));
+          insertCharacterQuestObjective.setString(4, currentValue.value("Key"));
+          int currentNumber = (int) currentValue.number("Value", 0L);
+          insertCharacterQuestObjective.setInt(5, currentNumber);
+          insertCharacterQuestObjective.setInt(6, currentNumber);
+          insertCharacterQuestObjective.setString(
+              7, String.join("|", currentValue.child("ApprovedStages").strings()));
+          insertCharacterQuestObjective.addBatch();
         }
       }
 
-      return var22;
-    } catch (Exception var20) {
-      throw new IllegalStateException("Refresh quest conditions failed", var20);
+      insertCharacterQuestObjective.executeBatch();
+    }
+
+    for (QuestRulesDao.Value value2 : inputRule.complete().child("StageConditions").children()) {
+      QuestRulesDao.Value value3 = value2.child("value");
+      String value4 = value2.value("key");
+      if (!value3.child("Multikills").children().isEmpty()
+          || !value3.child("GotHitBySpecificNpcs").children().isEmpty()) {
+        counter(inputConnection, initializeId, inputRule.id(), "PERFORMANCE", value4, 1);
+      }
+      if (value3.number("EnterCount", 0L) > 0L) {
+        counter(
+            inputConnection,
+            initializeId,
+            inputRule.id(),
+            "ENTER",
+            value4,
+            (int) value3.number("EnterCount", 0L));
+      }
+
+      if (value3.number("ClearCount", 0L) > 0L || truth(value3.value("ClearAllSector"))) {
+        counter(
+            inputConnection,
+            initializeId,
+            inputRule.id(),
+            "CLEAR",
+            value4,
+            (int) value3.number("ClearCount", 1L));
+      }
+    }
+
+    if (inputRule.complete().number("StageEnterCount", 0L) > 0L) {
+      counter(
+          inputConnection,
+          initializeId,
+          inputRule.id(),
+          "ENTER",
+          "*",
+          (int) inputRule.complete().number("StageEnterCount", 0L));
     }
   }
 
-  private static void initialize(Connection var0, long var1, QuestRulesDao.Rule var3) throws Exception {
-    try (PreparedStatement var4 = var0.prepareStatement("INSERT OR IGNORE INTO character_quest_objective VALUES(?,?,?,?,?,?,?)")) {
-      for (QuestRulesDao.Value var6 : var3.complete().child("NpcConditions").children()) {
-        String var7 = var6.value("Type");
-        if (!var7.isBlank() && !var7.equals("NONE")) {
-          var4.setLong(1, var1);
-          var4.setString(2, var3.id());
-          var4.setString(3, var7.toUpperCase(Locale.ROOT));
-          var4.setString(4, var6.value("Key"));
-          int var8 = (int)var6.number("Value", 0L);
-          var4.setInt(5, var8);
-          var4.setInt(6, var8);
-          var4.setString(7, String.join("|", var6.child("ApprovedStages").strings()));
-          var4.addBatch();
-        }
-      }
-
-      var4.executeBatch();
-    }
-
-    for (QuestRulesDao.Value var12 : var3.complete().child("StageConditions").children()) {
-      QuestRulesDao.Value var13 = var12.child("value");
-      String var14 = var12.value("key");
-      if(!var13.child("Multikills").children().isEmpty()||!var13.child("GotHitBySpecificNpcs").children().isEmpty()){
-        counter(var0,var1,var3.id(),"PERFORMANCE",var14,1);
-      }
-      if (var13.number("EnterCount", 0L) > 0L) {
-        counter(var0, var1, var3.id(), "ENTER", var14, (int)var13.number("EnterCount", 0L));
-      }
-
-      if (var13.number("ClearCount", 0L) > 0L || truth(var13.value("ClearAllSector"))) {
-        counter(var0, var1, var3.id(), "CLEAR", var14, (int)var13.number("ClearCount", 1L));
-      }
-    }
-
-    if (var3.complete().number("StageEnterCount", 0L) > 0L) {
-      counter(var0, var1, var3.id(), "ENTER", "*", (int)var3.complete().number("StageEnterCount", 0L));
+  private static void counter(
+      Connection inputConnection,
+      long counterId,
+      String counterKey,
+      String inputCounterKey,
+      String localCounterKey,
+      int counterIndex)
+      throws Exception {
+    try (PreparedStatement insertCharacterQuestCounter =
+        inputConnection.prepareStatement(
+            "INSERT OR IGNORE INTO character_quest_counter VALUES(?,?,?,?,?,?)")) {
+      insertCharacterQuestCounter.setLong(1, counterId);
+      insertCharacterQuestCounter.setString(2, counterKey);
+      insertCharacterQuestCounter.setString(3, inputCounterKey);
+      insertCharacterQuestCounter.setString(4, localCounterKey);
+      insertCharacterQuestCounter.setInt(5, counterIndex);
+      insertCharacterQuestCounter.setInt(6, counterIndex);
+      insertCharacterQuestCounter.executeUpdate();
     }
   }
 
-  private static void counter(Connection var0, long var1, String var3, String var4, String var5, int var6) throws Exception {
-    try (PreparedStatement var7 = var0.prepareStatement("INSERT OR IGNORE INTO character_quest_counter VALUES(?,?,?,?,?,?)")) {
-      var7.setLong(1, var1);
-      var7.setString(2, var3);
-      var7.setString(3, var4);
-      var7.setString(4, var5);
-      var7.setInt(5, var6);
-      var7.setInt(6, var6);
-      var7.executeUpdate();
+  /**
+   * The starter quest is granted after the native level requirement. Its first objective can be an
+   * enemy already defeated in the SAME tutorial. Import only recorded, server-granted, eligible
+   * kills in that exact run; never grant a free kill from a client clear or from somebody else's
+   * run.
+   */
+  public void reconcileStarterTutorial(
+      long character, String quest, String run, String stage, int wireDifficulty) {
+    if (run == null || stage == null || run.isBlank() || stage.isBlank()) {
+      return;
     }
-  }
 
-  /** The starter quest is granted after the native level requirement. Its first objective can be
-   * an enemy already defeated in the SAME tutorial. Import only recorded, server-granted, eligible
-   * kills in that exact run; never grant a free kill from a client clear or from somebody else's run. */
-  public void reconcileStarterTutorial(long character,String quest,String run,String stage,int wireDifficulty) {
-    if(run==null||stage==null||run.isBlank()||stage.isBlank())return;
-    try(var c=this.db.open();var tx=c.createStatement()){
+    try (var currentConnection = this.db.open();
+        var tx = currentConnection.createStatement()) {
       tx.execute("BEGIN IMMEDIATE");
       try {
-        var rule=QuestRulesDao.find(c,quest);
-        if(rule==null||!difficulty(c,rule,wireDifficulty)){tx.execute("COMMIT");return;}
-        try(var q=c.prepareStatement("UPDATE character_quest_objective AS o SET remaining_count=MIN(remaining_count,MAX(0,required_count-(SELECT COUNT(*) FROM monster_exp_death d WHERE d.character_id=o.character_id AND d.run_id=? AND d.stage_id=? AND d.npc_id=o.condition_key AND d.reason='GRANTED' AND d.amount>0))) WHERE character_id=? AND quest_id=? AND condition_type='ID' AND instr('|'||approved_stages||'|','|'||?||'|')>0 AND EXISTS(SELECT 1 FROM game_character ch JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id JOIN character_quest cq ON cq.character_id=ch.id AND cq.quest_id=ci.DefaultQuest WHERE ch.id=o.character_id AND ci.DefaultQuest=o.quest_id AND cq.state IN ('ACCEPTED','COMPLETABLE'))")){
-          q.setString(1,run);q.setString(2,stage);q.setLong(3,character);q.setString(4,quest);q.setString(5,stage);q.executeUpdate();
+        var rule = QuestRulesDao.find(currentConnection, quest);
+        if (rule == null || !difficulty(currentConnection, rule, wireDifficulty)) {
+          tx.execute("COMMIT");
+          return;
         }
-        refresh(c,character,rule);tx.execute("COMMIT");
-      }catch(Exception e){tx.execute("ROLLBACK");throw e;}
-    }catch(Exception e){throw new IllegalStateException("Could not reconcile real starter tutorial progress",e);}
-  }
-
-  public void stageEvent(long var1, String var3, int var4, boolean var5) {stageEvent(var1,var3,var4,var5,null,null);}
-  public void stageEvent(long var1,String var3,int var4,boolean var5,String run,org.jfzr.balance.RunMetrics.QuestEvidence evidence) {
-    try {
-      try (
-        Connection var6 = this.db.open();
-        Statement var7 = var6.createStatement();
-      ) {
-        var7.execute("BEGIN IMMEDIATE");
-
-        try {
-          ArrayList var8 = new ArrayList();
-
-          try (PreparedStatement var9 = var6.prepareStatement("SELECT quest_id FROM character_quest WHERE character_id=? AND state='ACCEPTED'")) {
-            var9.setLong(1, var1);
-
-            try (ResultSet var10 = var9.executeQuery()) {
-              while (var10.next()) {
-                var8.add(var10.getString(1));
-              }
-            }
-          }
-
-          for (String var28 : (java.lang.Iterable<String>)(java.lang.Iterable<?>)(var8)) {
-            QuestRulesDao.Rule var11 = QuestRulesDao.find(var6, var28);
-            if (var11 != null && difficulty(var6, var11, var4)) {
-              if(run!=null && !run.isBlank()){
-                var7.execute("CREATE TABLE IF NOT EXISTS p3_quest_stage_event(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,quest_id TEXT NOT NULL,event TEXT NOT NULL,PRIMARY KEY(character_id,run_id,quest_id,event))");
-                try(var q=var6.prepareStatement("INSERT OR IGNORE INTO p3_quest_stage_event VALUES(?,?,?,?)")){
-                  q.setLong(1,var1);q.setString(2,run);q.setString(3,var28);q.setString(4,var5?"CLEAR":"ENTER");
-                  if(q.executeUpdate()==0)continue;
-                }
-              }
-              initialize(var6, var1, var11);
-              if(var5&&evidence!=null){
-                for(var spec:var11.complete().child("StageConditions").children()){
-                  if(!spec.value("key").equals(var3))continue;
-                  var requirement=spec.child("value");boolean met=true;
-                  for(var entry:requirement.child("Multikills").pairs().entrySet()){
-                    long size=Long.parseLong(entry.getKey()),count=Long.parseLong(entry.getValue());
-                    met &= size>0&&count>0&&evidence.groupsAtLeast(size)>=count;
-                  }
-                  for(var h:requirement.child("GotHitBySpecificNpcs").children()){
-                    // Only an all-NPC cap is evidenced by these counters (one such MAIN in CN).
-                    met &= h.value("Type").equalsIgnoreCase("NONE")&&h.value("Key").isBlank()&&evidence.hits()<h.number("GotHitCount",0);
-                  }
-                  if(met)try(var q=var6.prepareStatement("UPDATE character_quest_counter SET remaining_count=0 WHERE character_id=? AND quest_id=? AND kind='PERFORMANCE' AND target=?")){
-                    q.setLong(1,var1);q.setString(2,var28);q.setString(3,var3);q.executeUpdate();
-                  }
-                }
-              }
-
-              try (PreparedStatement var12 = var6.prepareStatement(
-                  "UPDATE character_quest_counter SET remaining_count=MAX(0,remaining_count-1) WHERE character_id=? AND quest_id=? AND kind=? AND target IN (?,?)"
-                )) {
-                var12.setLong(1, var1);
-                var12.setString(2, var28);
-                var12.setString(3, var5 ? "CLEAR" : "ENTER");
-                var12.setString(4, var3);
-                var12.setString(5, "*");
-                var12.executeUpdate();
-              }
-
-              refresh(var6, var1, var11);
-            }
-          }
-
-          var7.execute("COMMIT");
-        } catch (Exception var23) {
-          var7.execute("ROLLBACK");
-          throw var23;
+        try (var updateCharacterQuestObjective =
+            currentConnection.prepareStatement(
+                "UPDATE character_quest_objective AS o SET"
+                    + " remaining_count=MIN(remaining_count,MAX(0,required_count-(SELECT COUNT(*)"
+                    + " FROM monster_exp_death d WHERE d.character_id=o.character_id AND d.run_id=?"
+                    + " AND d.stage_id=? AND d.npc_id=o.condition_key AND d.reason='GRANTED' AND"
+                    + " d.amount>0))) WHERE character_id=? AND quest_id=? AND condition_type='ID'"
+                    + " AND instr('|'||approved_stages||'|','|'||?||'|')>0 AND EXISTS(SELECT 1 FROM"
+                    + " game_character ch JOIN ClassInfo ci ON CAST(ci.ClassType AS"
+                    + " INTEGER)=ch.class_id JOIN character_quest cq ON cq.character_id=ch.id AND"
+                    + " cq.quest_id=ci.DefaultQuest WHERE ch.id=o.character_id AND"
+                    + " ci.DefaultQuest=o.quest_id AND cq.state IN ('ACCEPTED','COMPLETABLE'))")) {
+          updateCharacterQuestObjective.setString(1, run);
+          updateCharacterQuestObjective.setString(2, stage);
+          updateCharacterQuestObjective.setLong(3, character);
+          updateCharacterQuestObjective.setString(4, quest);
+          updateCharacterQuestObjective.setString(5, stage);
+          updateCharacterQuestObjective.executeUpdate();
         }
+        refresh(currentConnection, character, rule);
+        tx.execute("COMMIT");
+      } catch (Exception currentFailure) {
+        tx.execute("ROLLBACK");
+        throw currentFailure;
       }
-    } catch (Exception var26) {
-      throw new IllegalStateException("Record quest stage event failed", var26);
+    } catch (Exception localFailure) {
+      throw new IllegalStateException(
+          "Could not reconcile real starter tutorial progress", localFailure);
     }
   }
 
-  public boolean allowsDifficulty(String var1, int var2) {
-    try {
-      boolean var5;
-      try (Connection var3 = this.db.open()) {
-        var5 = allowsDifficulty(var3,var1,var2);
-      }
+  public void stageEvent(
+      long stageEventId, String stageEventKey, int stageEventIndex, boolean enabled) {
+    stageEvent(stageEventId, stageEventKey, stageEventIndex, enabled, null, null);
+  }
 
-      return var5;
-    } catch (Exception var8) {
-      throw new IllegalStateException("Read quest minimum difficulty failed", var8);
+  public void stageEvent(
+      long stageEventId,
+      String stageEventKey,
+      int stageEventIndex,
+      boolean enabled,
+      String run,
+      org.jfzr.balance.RunMetrics.QuestEvidence evidence) {
+    try (Connection currentConnection = this.db.open();
+        Statement currentStatement = currentConnection.createStatement(); ) {
+      currentStatement.execute("BEGIN IMMEDIATE");
+
+      try {
+        ArrayList entries = new ArrayList();
+
+        readAcceptedStageQuests(currentConnection, stageEventId, entries);
+
+        for (String currentText : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (entries)) {
+          QuestRulesDao.Rule currentRule = QuestRulesDao.find(currentConnection, currentText);
+          if (!(currentRule != null
+              && difficulty(currentConnection, currentRule, stageEventIndex))) {
+            continue;
+          }
+
+          if (run != null
+              && !run.isBlank()
+              && !recordStageEventOnce(
+                  currentConnection, currentStatement, stageEventId, run, currentText, enabled)) {
+            continue;
+          }
+          applyVerifiedStageObjectives(
+              currentConnection,
+              stageEventId,
+              currentRule,
+              enabled,
+              evidence,
+              stageEventKey,
+              currentText);
+        }
+
+        currentStatement.execute("COMMIT");
+      } catch (Exception currentFailure) {
+        currentStatement.execute("ROLLBACK");
+        throw currentFailure;
+      }
+    } catch (Exception localFailure) {
+      throw new IllegalStateException("Record quest stage event failed", localFailure);
     }
   }
 
-  public static boolean allowsDifficulty(Connection c,String quest,int wire) throws Exception {
-    var rule=QuestRulesDao.find(c,quest);
-    return rule!=null && difficulty(c,rule,wire);
+  private void applyVerifiedStageObjectives(
+      Connection currentConnection,
+      long stageEventId,
+      QuestRulesDao.Rule currentRule,
+      boolean enabled,
+      org.jfzr.balance.RunMetrics.QuestEvidence evidence,
+      String stageEventKey,
+      String currentText)
+      throws Exception {
+    initialize(currentConnection, stageEventId, currentRule);
+    if (enabled && evidence != null) {
+      for (var spec : currentRule.complete().child("StageConditions").children()) {
+        if (!spec.value("key").equals(stageEventKey)) {
+          continue;
+        }
+
+        var requirement = spec.child("value");
+        boolean met = true;
+        for (var entry : requirement.child("Multikills").pairs().entrySet()) {
+          long size = Long.parseLong(entry.getKey()), count = Long.parseLong(entry.getValue());
+          met &= size > 0 && count > 0 && evidence.groupsAtLeast(size) >= count;
+        }
+        for (var currentValue : requirement.child("GotHitBySpecificNpcs").children()) {
+          // Only an all-NPC cap is evidenced by these counters (one such MAIN in CN).
+          met &=
+              currentValue.value("Type").equalsIgnoreCase("NONE")
+                  && currentValue.value("Key").isBlank()
+                  && evidence.hits() < currentValue.number("GotHitCount", 0);
+        }
+        if (met) {
+          try (var updateCharacterQuestCounter =
+              currentConnection.prepareStatement(
+                  "UPDATE character_quest_counter SET remaining_count=0 WHERE"
+                      + " character_id=? AND quest_id=? AND kind='PERFORMANCE' AND"
+                      + " target=?")) {
+            updateCharacterQuestCounter.setLong(1, stageEventId);
+            updateCharacterQuestCounter.setString(2, currentText);
+            updateCharacterQuestCounter.setString(3, stageEventKey);
+            updateCharacterQuestCounter.executeUpdate();
+          }
+        }
+      }
+    }
+
+    try (PreparedStatement currentUpdateCharacterQuestCounter =
+        currentConnection.prepareStatement(
+            "UPDATE character_quest_counter SET remaining_count=MAX(0,remaining_count-1)"
+                + " WHERE character_id=? AND quest_id=? AND kind=? AND target IN (?,?)")) {
+      currentUpdateCharacterQuestCounter.setLong(1, stageEventId);
+      currentUpdateCharacterQuestCounter.setString(2, currentText);
+      currentUpdateCharacterQuestCounter.setString(3, enabled ? "CLEAR" : "ENTER");
+      currentUpdateCharacterQuestCounter.setString(4, stageEventKey);
+      currentUpdateCharacterQuestCounter.setString(5, "*");
+      currentUpdateCharacterQuestCounter.executeUpdate();
+    }
+
+    refresh(currentConnection, stageEventId, currentRule);
   }
 
-  private static boolean difficulty(Connection var0, QuestRulesDao.Rule var1, int var2) throws Exception {
-    String var3 = var1.complete().value("MinimumDifficulty");
-    if (var3.isBlank()) {
+  public boolean allowsDifficulty(String allowsDifficultyKey, int allowsDifficultyIndex) {
+    try {
+      boolean enabled;
+      try (Connection currentConnection = this.db.open()) {
+        enabled = allowsDifficulty(currentConnection, allowsDifficultyKey, allowsDifficultyIndex);
+      }
+
+      return enabled;
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Read quest minimum difficulty failed", currentFailure);
+    }
+  }
+
+  public static boolean allowsDifficulty(Connection inputConnection, String quest, int wire)
+      throws Exception {
+    var rule = QuestRulesDao.find(inputConnection, quest);
+    return rule != null && difficulty(inputConnection, rule, wire);
+  }
+
+  private static boolean difficulty(
+      Connection inputConnection, QuestRulesDao.Rule inputRule, int difficultyIndex)
+      throws Exception {
+    String currentValue = inputRule.complete().value("MinimumDifficulty");
+    if (currentValue.isBlank()) {
       return true;
     } else {
-      boolean var6;
-      try (PreparedStatement var4 = var0.prepareStatement("SELECT wire_value FROM stage_difficulty_enum WHERE name=?")) {
-        var4.setString(1, var3);
+      boolean enabled;
+      try (PreparedStatement findStageDifficultyEnum =
+          inputConnection.prepareStatement(
+              "SELECT wire_value FROM stage_difficulty_enum WHERE name=?")) {
+        findStageDifficultyEnum.setString(1, currentValue);
 
-        try (ResultSet var5 = var4.executeQuery()) {
-          var6 = var5.next() && var2 >= var5.getInt(1);
+        try (ResultSet currentRows = findStageDifficultyEnum.executeQuery()) {
+          enabled = currentRows.next() && difficultyIndex >= currentRows.getInt(1);
         }
       }
 
-      return var6;
+      return enabled;
     }
   }
 
-  static boolean refresh(Connection var0, long var1, QuestRulesDao.Rule var3) throws Exception {
-    boolean var4 = ready(var0, var1, var3);
+  static boolean refresh(Connection inputConnection, long refreshId, QuestRulesDao.Rule inputRule)
+      throws Exception {
+    boolean currentReady = ready(inputConnection, refreshId, inputRule);
 
-    boolean var7;
-    try (PreparedStatement var5 = var0.prepareStatement(
-        "UPDATE character_quest SET state=?,state_num=?,updated_at=CURRENT_TIMESTAMP WHERE character_id=? AND quest_id=? AND state IN ('ACCEPTED','COMPLETABLE') AND state<>?"
-      )) {
-      String var6 = var4 ? "COMPLETABLE" : "ACCEPTED";
-      var5.setString(1, var6);
-      var5.setInt(2, var4 ? 1 : 3);
-      var5.setLong(3, var1);
-      var5.setString(4, var3.id());
-      var5.setString(5, var6);
-      var7 = var5.executeUpdate() > 0;
+    boolean enabled;
+    try (PreparedStatement updateCharacterQuest =
+        inputConnection.prepareStatement(
+            "UPDATE character_quest SET state=?,state_num=?,updated_at=CURRENT_TIMESTAMP WHERE"
+                + " character_id=? AND quest_id=? AND state IN ('ACCEPTED','COMPLETABLE') AND"
+                + " state<>?")) {
+      String currentText = currentReady ? "COMPLETABLE" : "ACCEPTED";
+      updateCharacterQuest.setString(1, currentText);
+      updateCharacterQuest.setInt(2, currentReady ? 1 : 3);
+      updateCharacterQuest.setLong(3, refreshId);
+      updateCharacterQuest.setString(4, inputRule.id());
+      updateCharacterQuest.setString(5, currentText);
+      enabled = updateCharacterQuest.executeUpdate() > 0;
     }
 
-    return var7;
+    return enabled;
   }
 
-  private static boolean ready(Connection var0, long var1, QuestRulesDao.Rule var3) throws Exception {
-    List var4 = var3.complete().child("Classes").strings();
-    if (!var4.isEmpty() && !var4.contains(role(var0, var1).classCode())) {
+  private static boolean ready(
+      Connection inputConnection, long readyId, QuestRulesDao.Rule inputRule) throws Exception {
+    List entries = inputRule.complete().child("Classes").strings();
+    if (!entries.isEmpty() && !entries.contains(role(inputConnection, readyId).classCode())) {
       return false;
-    } else if (number(var0, "SELECT COUNT(*) FROM character_quest_objective WHERE character_id=? AND quest_id=? AND remaining_count>0", var1, var3.id()) > 0L) {
+    } else if (number(
+            inputConnection,
+            "SELECT COUNT(*) FROM character_quest_objective WHERE character_id=? AND quest_id=? AND"
+                + " remaining_count>0",
+            readyId,
+            inputRule.id())
+        > 0L) {
       return false;
-    } else if (number(var0, "SELECT COUNT(*) FROM character_quest_counter WHERE character_id=? AND quest_id=? AND remaining_count>0", var1, var3.id()) > 0L) {
+    } else if (number(
+            inputConnection,
+            "SELECT COUNT(*) FROM character_quest_counter WHERE character_id=? AND quest_id=? AND"
+                + " remaining_count>0",
+            readyId,
+            inputRule.id())
+        > 0L) {
       return false;
     } else {
-      for (Entry var6 : var3.complete().child("Items").pairs().entrySet()) {
-        if (RewardInventory.count(var0, var1, (String)var6.getKey()) < Long.parseLong((String)var6.getValue())) {
+      for (Entry currentEntry : inputRule.complete().child("Items").pairs().entrySet()) {
+        if (RewardInventory.count(inputConnection, readyId, (String) currentEntry.getKey())
+            < Long.parseLong((String) currentEntry.getValue())) {
           return false;
         }
       }
 
-      for (QuestRulesDao.Value var11 : var3.complete().children()) {
-        if (!Set.of("MinimumDifficulty", "Classes", "Items", "NpcConditions", "StageConditions", "StageEnterCount", "IsAllowExpirableItems")
-            .contains(var11.name())
-          && meaningful(var11)) {
+      for (QuestRulesDao.Value currentValue : inputRule.complete().children()) {
+        if (!Set.of(
+                    "MinimumDifficulty",
+                    "Classes",
+                    "Items",
+                    "NpcConditions",
+                    "StageConditions",
+                    "StageEnterCount",
+                    "IsAllowExpirableItems")
+                .contains(currentValue.name())
+            && meaningful(currentValue)) {
           return false;
         }
       }
 
-      for (QuestRulesDao.Value var12 : var3.complete().child("StageConditions").children()) {
-        for (QuestRulesDao.Value var8 : var12.child("value").children()) {
-          if (!Set.of("EnterCount", "ClearCount", "ClearAllSector","Multikills","GotHitBySpecificNpcs").contains(var8.name()) && meaningful(var8)) {
+      for (QuestRulesDao.Value localValue :
+          inputRule.complete().child("StageConditions").children()) {
+        for (QuestRulesDao.Value value2 : localValue.child("value").children()) {
+          if (!Set.of(
+                      "EnterCount",
+                      "ClearCount",
+                      "ClearAllSector",
+                      "Multikills",
+                      "GotHitBySpecificNpcs")
+                  .contains(value2.name())
+              && meaningful(value2)) {
             return false;
           }
         }
@@ -1119,185 +1199,1011 @@ public final class QuestRuntimeDao {
 
   /**
    * Add only quest items named by the active CN definition, for this NPC/rank, stage and
-   * difficulty. The caller already owns the same IMMEDIATE transaction as the death record.
-   * Count only unclaimed drops in this reachable sector: abandoning an old run must not stall a quest.
+   * difficulty. The caller already owns the same IMMEDIATE transaction as the death record. Count
+   * only unclaimed drops in this reachable sector: abandoning an old run must not stall a quest.
    */
-  static void appendCollectibles(Connection c,long owner,String run,String sector,String stage,
-      String difficulty,String npc,String rank,List<MonsterLootDao.Item> drops,java.util.random.RandomGenerator rng) throws Exception {
-    var active=activeItemRules(c,owner);
-    if(active.isEmpty())return;
-    int wire=(int)number(c,"SELECT wire_value FROM stage_difficulty_enum WHERE name=?",difficulty);
-    if(wire<=0)return;
-    var planned=new java.util.HashMap<String,Integer>();
-    for(var d:drops) planned.merge(d.id(),d.count(),Integer::sum);
-    var awarded=new java.util.HashSet<String>();
-    for(var rule:active){
-      if(!difficulty(c,rule,wire))continue;
-      var needed=rule.complete().child("Items").pairs();
-      for(var drop:rule.root().child("QuestItemDropInfos").children()){
-        var id=drop.value("ItemId");
-        var stages=drop.child("Stages").strings();
-        String kind=drop.value("Type"),key=drop.value("Key");
-        if(!needed.containsKey(id)||awarded.contains(id)||(!stages.isEmpty()&&!stages.contains(stage)))continue;
-        if(!(("ID".equalsIgnoreCase(kind)&&npc.equals(key))||("RANK".equalsIgnoreCase(kind)&&rank.equalsIgnoreCase(key))))continue;
-        long deficit=Long.parseLong(needed.get(id))-RewardInventory.count(c,owner,id)-planned.getOrDefault(id,0)
-          -number(c,"SELECT COALESCE(sum(quantity),0) FROM monster_ground_loot WHERE character_id=? AND run_id=? AND sector_id=? AND item_id=? AND state='GROUND'",owner,run,sector,id);
-        double probability=Double.parseDouble(drop.value("Probability"));
-        if(deficit<=0||!Double.isFinite(probability)||probability<=0||probability>1||probability<1&&rng.nextDouble()>=probability)continue;
-        try(var q=c.prepareStatement("SELECT grade FROM ItemInfo i JOIN inventory_tab_map t ON t.code=i.InventoryTab AND t.code<>'PENDING' WHERE i.Id=? ORDER BY i.row_id LIMIT 1")){
-          q.setString(1,id);try(var rows=q.executeQuery()){
-            if(!rows.next())continue; // missing original item is not a licence to invent an ID
-            drops.add(new MonsterLootDao.Item(id,1,0,java.util.Objects.toString(rows.getString(1),""),Map.of()));
-            awarded.add(id);
-          }
-        }
+  static void appendCollectibles(
+      Connection inputConnection,
+      long owner,
+      String run,
+      String sector,
+      String stage,
+      String difficulty,
+      String npc,
+      String rank,
+      List<MonsterLootDao.Item> drops,
+      java.util.random.RandomGenerator rng)
+      throws Exception {
+    var active = activeItemRules(inputConnection, owner);
+    if (active.isEmpty()) {
+      return;
+    }
+
+    int wire =
+        (int)
+            number(
+                inputConnection,
+                "SELECT wire_value FROM stage_difficulty_enum WHERE name=?",
+                difficulty);
+    if (wire <= 0) {
+      return;
+    }
+
+    var planned = new java.util.HashMap<String, Integer>();
+    for (var currentItem : drops) {
+      planned.merge(currentItem.id(), currentItem.count(), Integer::sum);
+    }
+
+    var awarded = new java.util.HashSet<String>();
+    for (var rule : active) {
+      if (!difficulty(inputConnection, rule, wire)) {
+        continue;
       }
+
+      var needed = rule.complete().child("Items").pairs();
+      appendRuleCollectibles(
+          inputConnection,
+          new QuestDropContext(owner, run, sector, stage, npc, rank),
+          drops,
+          rng,
+          planned,
+          awarded,
+          rule,
+          needed);
     }
   }
 
-  private static List<QuestRulesDao.Rule> activeItemRules(Connection c,long owner) throws Exception {
-    var result=new ArrayList<QuestRulesDao.Rule>();
-    try(var q=c.prepareStatement("""
-      SELECT d.quest_id,d.category,d.level,d.definition_xml FROM character_quest a
-      JOIN quest_rule_definition d ON d.quest_id=a.quest_id
-      WHERE a.character_id=? AND a.state IN ('ACCEPTED','COMPLETABLE')
-      AND instr(d.definition_xml,'<Items type=')>0 ORDER BY d.quest_id
-      """)){
-      q.setLong(1,owner);try(var rows=q.executeQuery()){
-        while(rows.next()){
-          var r=new QuestRulesDao.Rule(rows.getString(1),rows.getString(2),rows.getInt(3),QuestRulesDao.parse(rows.getString(4)));
-          if(!r.complete().child("Items").children().isEmpty())result.add(r);
+  private static List<QuestRulesDao.Rule> activeItemRules(Connection inputConnection, long owner)
+      throws Exception {
+    var result = new ArrayList<QuestRulesDao.Rule>();
+    try (var findCharacterQuest =
+        inputConnection.prepareStatement(
+            """
+            SELECT d.quest_id,d.category,d.level,d.definition_xml FROM character_quest a
+            JOIN quest_rule_definition d ON d.quest_id=a.quest_id
+            WHERE a.character_id=? AND a.state IN ('ACCEPTED','COMPLETABLE')
+            AND instr(d.definition_xml,'<Items type=')>0 ORDER BY d.quest_id
+            """)) {
+      findCharacterQuest.setLong(1, owner);
+      try (var rows = findCharacterQuest.executeQuery()) {
+        while (rows.next()) {
+          var currentRule =
+              new QuestRulesDao.Rule(
+                  rows.getString(1),
+                  rows.getString(2),
+                  rows.getInt(3),
+                  QuestRulesDao.parse(rows.getString(4)));
+          if (!currentRule.complete().child("Items").children().isEmpty()) {
+            result.add(currentRule);
+          }
         }
       }
     }
     return result;
   }
 
-  static void refreshInventoryItem(Connection c,long owner,String id) throws Exception {
-    for(var rule:activeItemRules(c,owner))if(rule.complete().child("Items").pairs().containsKey(id))refresh(c,owner,rule);
+  static void refreshInventoryItem(Connection inputConnection, long owner, String id)
+      throws Exception {
+    for (var rule : activeItemRules(inputConnection, owner)) {
+      if (rule.complete().child("Items").pairs().containsKey(id)) {
+        refresh(inputConnection, owner, rule);
+      }
+    }
   }
 
-  public boolean giveUp(long var1, String var3) {
-    try {
-      int var23;
-      try (
-        Connection var4 = this.db.open();
-        Statement var5 = var4.createStatement();
-      ) {
-        var5.execute("BEGIN IMMEDIATE");
+  public boolean giveUp(long giveUpId, String giveUpKey) {
+    try (Connection currentConnection = this.db.open();
+        Statement currentStatement = currentConnection.createStatement(); ) {
+      currentStatement.execute("BEGIN IMMEDIATE");
 
-        try {
-          QuestRulesDao.Rule var6 = QuestRulesDao.find(var4, var3);
-          if (var6 != null && !truth(var6.root().value("CannotGiveUp")) && !truth(var6.root().value("UnableToGiveUp"))) {
-            try (PreparedStatement var8 = var4.prepareStatement(
-                "UPDATE character_quest SET state='AVAILABLE',state_num=NULL,on_notice=0,notice_order=NULL,updated_at=CURRENT_TIMESTAMP WHERE character_id=? AND quest_id=? AND state IN ('ACCEPTED','COMPLETABLE')"
-              )) {
-              var8.setLong(1, var1);
-              var8.setString(2, var3);
-              var23 = var8.executeUpdate();
-            }
+      try {
+        QuestRulesDao.Rule currentRule = QuestRulesDao.find(currentConnection, giveUpKey);
+        if (currentRule != null
+            && !truth(currentRule.root().value("CannotGiveUp"))
+            && !truth(currentRule.root().value("UnableToGiveUp"))) {
+          int currentNumber = resetAbandonedQuest(currentConnection, giveUpId, giveUpKey);
 
-            if (var23 > 0) {
-              for (String var9 : List.of("character_quest_objective", "character_quest_counter")) {
-                try (PreparedStatement var10 = var4.prepareStatement("DELETE FROM " + var9 + " WHERE character_id=? AND quest_id=?")) {
-                  var10.setLong(1, var1);
-                  var10.setString(2, var3);
-                  var10.executeUpdate();
-                }
-              }
-            }
-
-            var5.execute("COMMIT");
-            return var23 > 0;
+          if (currentNumber > 0) {
+            clearQuestProgressForAbandon(currentConnection, giveUpId, giveUpKey);
           }
 
-          var5.execute("ROLLBACK");
-          var23 = 0;
-        } catch (Exception var19) {
-          var5.execute("ROLLBACK");
-          throw var19;
-        }
-      }
-
-      return var23 != 0;
-    } catch (Exception var22) {
-      throw new IllegalStateException("Give up quest failed", var22);
-    }
-  }
-
-  private static String state(Connection var0, long var1, String var3) throws Exception {
-    String var6;
-    try (PreparedStatement var4 = var0.prepareStatement("SELECT state FROM character_quest WHERE character_id=? AND quest_id=?")) {
-      var4.setLong(1, var1);
-      var4.setString(2, var3);
-
-      try (ResultSet var5 = var4.executeQuery()) {
-        var6 = var5.next() ? var5.getString(1) : "";
-      }
-    }
-
-    return var6;
-  }
-
-  private static int setting(Connection var0, String var1) throws Exception {
-    int var4;
-    try (PreparedStatement var2 = var0.prepareStatement("SELECT value FROM gameplay_setting WHERE key=?")) {
-      var2.setString(1, var1);
-
-      try (ResultSet var3 = var2.executeQuery()) {
-        if (!var3.next()) {
-          throw new IllegalStateException("Missing " + var1);
+          currentStatement.execute("COMMIT");
+          return currentNumber > 0;
         }
 
-        var4 = Integer.parseInt(var3.getString(1));
+        currentStatement.execute("ROLLBACK");
+        return false;
+      } catch (Exception currentFailure) {
+        currentStatement.execute("ROLLBACK");
+        throw currentFailure;
+      }
+    } catch (Exception localFailure) {
+      throw new IllegalStateException("Give up quest failed", localFailure);
+    }
+  }
+
+  private static String state(Connection inputConnection, long stateId, String stateKey)
+      throws Exception {
+    String currentText;
+    try (PreparedStatement findCharacterQuest =
+        inputConnection.prepareStatement(
+            "SELECT state FROM character_quest WHERE character_id=? AND quest_id=?")) {
+      findCharacterQuest.setLong(1, stateId);
+      findCharacterQuest.setString(2, stateKey);
+
+      try (ResultSet currentRows = findCharacterQuest.executeQuery()) {
+        currentText = currentRows.next() ? currentRows.getString(1) : "";
       }
     }
 
-    return var4;
+    return currentText;
   }
 
-  private static long number(Connection var0, String var1, Object... var2) throws Exception {
-    long var5;
-    try (PreparedStatement var3 = var0.prepareStatement(var1)) {
-      for (int var4 = 0; var4 < var2.length; var4++) {
-        var3.setObject(var4 + 1, var2[var4]);
-      }
+  private static int setting(Connection inputConnection, String settingKey) throws Exception {
+    int currentNumber;
+    try (PreparedStatement findGameplaySetting =
+        inputConnection.prepareStatement("SELECT value FROM gameplay_setting WHERE key=?")) {
+      findGameplaySetting.setString(1, settingKey);
 
-      try (ResultSet var11 = var3.executeQuery()) {
-        var5 = var11.next() ? var11.getLong(1) : 0L;
+      try (ResultSet currentRows = findGameplaySetting.executeQuery()) {
+        if (!currentRows.next()) {
+          throw new IllegalStateException("Missing " + settingKey);
+        }
+
+        currentNumber = Integer.parseInt(currentRows.getString(1));
       }
     }
 
-    return var5;
+    return currentNumber;
   }
 
-  private static boolean truth(String var0) {
-    return var0.equalsIgnoreCase("true") || var0.equals("1");
+  private static long number(Connection inputConnection, String numberKey, Object... arguments)
+      throws Exception {
+    long identifier;
+    try (PreparedStatement currentStatement = inputConnection.prepareStatement(numberKey)) {
+      for (int currentIndex = 0; currentIndex < arguments.length; currentIndex++) {
+        currentStatement.setObject(currentIndex + 1, arguments[currentIndex]);
+      }
+
+      try (ResultSet currentRows = currentStatement.executeQuery()) {
+        identifier = currentRows.next() ? currentRows.getLong(1) : 0L;
+      }
+    }
+
+    return identifier;
   }
 
-  private static boolean meaningful(QuestRulesDao.Value var0) {
-    return !var0.children().isEmpty() || !Set.of("", "0", "false", "NONE", "(0, 0)", "(0,0)").contains(var0.text());
+  private static boolean truth(String truthKey) {
+    return truthKey.equalsIgnoreCase("true") || truthKey.equals("1");
+  }
+
+  private static boolean meaningful(QuestRulesDao.Value inputValue) {
+    return !inputValue.children().isEmpty()
+        || !Set.of("", "0", "false", "NONE", "(0, 0)", "(0,0)").contains(inputValue.text());
   }
 
   public static record Outcome(
-    String code,
-    boolean changed,
-    List<FeatureDb.InventoryChange> items,
-    List<RewardInventory.Removed> removed,
-    CharacterProgressionDao.Change progression,
-    long oldGold,
-    long gold,
-    CharacterPromotionDao.Change promotion
-  ) {
+      String code,
+      boolean changed,
+      List<FeatureDb.InventoryChange> items,
+      List<RewardInventory.Removed> removed,
+      CharacterProgressionDao.Change progression,
+      long oldGold,
+      long gold,
+      CharacterPromotionDao.Change promotion) {
     public boolean ok() {
       return this.code.equals("OK");
     }
 
-    static QuestRuntimeDao.Outcome fail(String var0) {
-      return new QuestRuntimeDao.Outcome(var0, false, List.of(), List.of(), null, 0L, 0L, null);
+    static QuestRuntimeDao.Outcome fail(String failKey) {
+      return new QuestRuntimeDao.Outcome(failKey, false, List.of(), List.of(), null, 0L, 0L, null);
     }
   }
 
-  private static record Role(int level, String classCode, String categories, long gold) {
+  private static record Role(int level, String classCode, String categories, long gold) {}
+
+  private static String questHistoryFailure(
+      Connection inputConnection, long eligibilityFailureId, QuestRulesDao.Value currentValue)
+      throws Exception {
+    for (String currentText : currentValue.child("PrecedingQuests").strings()) {
+      if (!hasHistory(inputConnection, eligibilityFailureId, currentText)) {
+        return "PRECEDING_QUEST_REQUIRED|" + currentText;
+      }
+    }
+
+    List currentEntries = currentValue.child("PrecedingQuestsTypeOr").strings();
+    if (!currentEntries.isEmpty()) {
+      boolean currentEnabled = false;
+
+      for (String localText :
+          (java.lang.Iterable<String>) (java.lang.Iterable<?>) (currentEntries)) {
+        currentEnabled |= hasHistory(inputConnection, eligibilityFailureId, localText);
+      }
+
+      if (!currentEnabled) {
+        return "PRECEDING_QUEST_OR_REQUIRED|" + String.join(",", currentEntries);
+      }
+    }
+
+    for (String text2 : currentValue.child("InacceptableWhenCompleted").strings()) {
+      if (hasHistory(inputConnection, eligibilityFailureId, text2)) {
+        return "EXCLUSIVE_QUEST_COMPLETED|" + text2;
+      }
+    }
+
+    for (String text3 : currentValue.child("InacceptableQuests").strings()) {
+      if (hasHistory(inputConnection, eligibilityFailureId, text3)
+          || number(
+                  inputConnection,
+                  "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND quest_id=?"
+                      + " AND state IN ('ACCEPTED','COMPLETABLE')",
+                  eligibilityFailureId,
+                  text3)
+              > 0L) {
+        return "EXCLUSIVE_QUEST_ACTIVE|" + text3;
+      }
+    }
+
+    return "";
+  }
+
+  private static String questRequirementsFailure(
+      Connection inputConnection, long eligibilityFailureId, QuestRulesDao.Value currentValue)
+      throws Exception {
+    for (Entry currentEntry : currentValue.child("Items").pairs().entrySet()) {
+      if (RewardInventory.count(
+              inputConnection, eligibilityFailureId, (String) currentEntry.getKey())
+          < Long.parseLong((String) currentEntry.getValue())) {
+        return "ACCEPT_ITEM_REQUIRED|"
+            + (String) currentEntry.getKey()
+            + "|"
+            + (String) currentEntry.getValue();
+      }
+    }
+
+    for (Entry localEntry : currentValue.child("Licenses").pairs().entrySet()) {
+      if (number(
+              inputConnection,
+              "SELECT COUNT(*) FROM character_stage_license WHERE character_id=? AND"
+                  + " stage_id=? AND difficulty=?",
+              eligibilityFailureId,
+              localEntry.getKey(),
+              localEntry.getValue())
+          == 0L) {
+        return "ACCEPT_LICENSE_REQUIRED|"
+            + (String) localEntry.getKey()
+            + "|"
+            + (String) localEntry.getValue();
+      }
+    }
+
+    for (QuestRulesDao.Value localValue : currentValue.children()) {
+      if (!Set.of(
+                  "Classes",
+                  "Level",
+                  "Items",
+                  "Licenses",
+                  "PrecedingQuests",
+                  "PrecedingQuestsTypeOr",
+                  "InacceptableQuests",
+                  "InacceptableWhenCompleted")
+              .contains(localValue.name())
+          && meaningful(localValue)) {
+        return "ACCEPT_CONDITION_UNSUPPORTED|" + localValue.name();
+      }
+    }
+
+    return "";
+  }
+
+  private static QuestRuntimeDao.Outcome prepareQuestAcceptance(
+      Connection currentConnection,
+      Statement currentStatement,
+      long mutateId,
+      QuestRulesDao.Rule currentRule,
+      QuestRuntimeDao.Role currentRole,
+      String currentState)
+      throws Exception {
+    if (Set.of("ACCEPTED", "COMPLETABLE").contains(currentState)) {
+      currentStatement.execute("ROLLBACK");
+      return new QuestRuntimeDao.Outcome(
+          "OK", false, List.of(), List.of(), null, currentRole.gold(), currentRole.gold(), null);
+    }
+
+    String currentEligibilityFailure =
+        eligibilityFailure(currentConnection, mutateId, currentRule, false);
+    if (!currentEligibilityFailure.isEmpty()) {
+      currentStatement.execute("ROLLBACK");
+      return QuestRuntimeDao.Outcome.fail(currentEligibilityFailure);
+    }
+
+    if (!Set.of("", "AVAILABLE", "GIVEN_UP").contains(currentState)) {
+      currentStatement.execute("ROLLBACK");
+      return QuestRuntimeDao.Outcome.fail("QUEST_STATE_INVALID|" + currentState);
+    }
+
+    if (number(
+            currentConnection,
+            "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND state IN"
+                + " ('ACCEPTED','COMPLETABLE')",
+            mutateId)
+        >= (long) setting(currentConnection, "quest.max_accepted")) {
+      currentStatement.execute("ROLLBACK");
+      return QuestRuntimeDao.Outcome.fail("QUEST_LIMIT");
+    }
+
+    setAccepted(currentConnection, mutateId, currentRule);
+    initialize(currentConnection, mutateId, currentRule);
+
+    return null;
+  }
+
+  private static QuestRuntimeDao.Outcome prepareBatchCompletion(
+      Connection currentConnection,
+      Statement currentStatement,
+      long mutateId,
+      QuestRulesDao.Rule currentRule,
+      QuestRuntimeDao.Role currentRole,
+      String currentState)
+      throws Exception {
+    if (!currentRule.category().equals("MAIN")
+        || currentRule.level()
+            > currentRole.level() - setting(currentConnection, "quest.batch_main_level_gap")) {
+      currentStatement.execute("ROLLBACK");
+      return QuestRuntimeDao.Outcome.fail("LEVEL_REQUIRED");
+    }
+
+    if (!eligible(currentConnection, mutateId, currentRule, true)) {
+      currentStatement.execute("ROLLBACK");
+      return QuestRuntimeDao.Outcome.fail("INELIGIBLE");
+    }
+
+    if (!Set.of("ACCEPTED", "COMPLETABLE").contains(currentState)) {
+      setAccepted(currentConnection, mutateId, currentRule);
+      initialize(currentConnection, mutateId, currentRule);
+    }
+
+    return null;
+  }
+
+  private static QuestRuntimeDao.Outcome prepareNormalCompletion(
+      Connection currentConnection,
+      Statement currentStatement,
+      long mutateId,
+      QuestRulesDao.Rule currentRule,
+      String currentState)
+      throws Exception {
+    if (!Set.of("ACCEPTED", "COMPLETABLE").contains(currentState)) {
+      currentStatement.execute("ROLLBACK");
+      return QuestRuntimeDao.Outcome.fail("NOT_ACTIVE");
+    }
+
+    initialize(currentConnection, mutateId, currentRule);
+    if (!ready(currentConnection, mutateId, currentRule)) {
+      currentStatement.execute("ROLLBACK");
+      return QuestRuntimeDao.Outcome.fail("NOT_COMPLETABLE");
+    }
+
+    return null;
+  }
+
+  private static void archiveCompletedQuest(
+      Connection currentConnection,
+      long mutateId,
+      String mutateKey,
+      String inputMutateKey,
+      boolean enabled)
+      throws Exception {
+    try (PreparedStatement insertCharacterQuestHistory =
+        currentConnection.prepareStatement(
+            "INSERT INTO"
+                + (" character_quest_history(character_id,quest_id,state,reward,accepted_at"
+                    + ",completed_at,submitted_at,source,quest_type)")
+                + " SELECT"
+                + (" character_id,quest_id,'COMPLETED',?,accepted_at,CURRENT_TIMESTAMP,CURR"
+                    + "ENT_TIMESTAMP,?,quest_type")
+                + " FROM character_quest WHERE character_id=? AND quest_id=? ON"
+                + " CONFLICT(character_id,quest_id) DO UPDATE SET"
+                + (" reward=excluded.reward,completed_at=excluded.completed_at,submitted_at"
+                    + "=excluded.submitted_at,source=excluded.source"))) {
+      insertCharacterQuestHistory.setString(1, inputMutateKey);
+      insertCharacterQuestHistory.setString(
+          2, enabled ? "quest-batch-0xC752" : "quest-submit-0x0138");
+      insertCharacterQuestHistory.setLong(3, mutateId);
+      insertCharacterQuestHistory.setString(4, mutateKey);
+      if (insertCharacterQuestHistory.executeUpdate() != 1) {
+        throw new IllegalStateException("No active quest to archive");
+      }
+    }
+
+    for (String localText :
+        List.of("character_quest_objective", "character_quest_counter", "character_quest")) {
+      try (PreparedStatement localStatement =
+          currentConnection.prepareStatement(
+              "DELETE FROM " + localText + " WHERE character_id=? AND quest_id=?")) {
+        localStatement.setLong(1, mutateId);
+        localStatement.setString(2, mutateKey);
+        localStatement.executeUpdate();
+      }
+    }
+  }
+
+  private static QuestGrant applyConfiguredQuestReward(
+      Connection currentConnection,
+      long mutateId,
+      String mutateKey,
+      String inputMutateKey,
+      boolean enabled,
+      boolean inputEnabled,
+      QuestRulesDao.Rule currentRule,
+      QuestRuntimeDao.Role currentRole,
+      String currentText,
+      String currentCycle,
+      QuestRulesDao.Value currentValue,
+      Map lookup,
+      List entries,
+      List currentEntries)
+      throws Exception {
+    CharacterProgressionDao.Change change = null;
+    CharacterPromotionDao.Change currentChange = null;
+    long currentGold = currentRole.gold();
+    removeQuestRewardItems(
+        currentConnection,
+        mutateId,
+        enabled,
+        inputEnabled,
+        currentRule,
+        currentValue,
+        currentEntries);
+    for (Entry localEntry : currentValue.child("ItemsToGive").pairs().entrySet()) {
+      entries.addAll(
+          RewardInventory.give(
+              currentConnection,
+              mutateId,
+              (String) localEntry.getKey(),
+              Integer.parseInt((String) localEntry.getValue())));
+    }
+
+    if (!inputMutateKey.isBlank()) {
+      entries.addAll(
+          RewardInventory.give(
+              currentConnection,
+              mutateId,
+              inputMutateKey,
+              Integer.parseInt((String) lookup.get(inputMutateKey))));
+    }
+
+    if (!inputEnabled) {
+      QuestCredit credit =
+          creditCompletionReward(
+              currentConnection,
+              mutateId,
+              mutateKey,
+              currentRule,
+              currentRole,
+              currentCycle,
+              currentValue,
+              currentGold);
+      change = credit.change();
+      currentGold = credit.currentGold();
+    }
+
+    grantLicenses(currentConnection, mutateId, currentRule, currentText);
+    QuestAuxiliaryDao.grant(currentConnection, mutateId, mutateKey, currentValue);
+    if (!inputEnabled) {
+      currentChange = CharacterPromotionDao.grant(currentConnection, mutateId, currentRule);
+    }
+
+    verifyKnownQuestRewards(currentValue, mutateKey);
+    return new QuestGrant(change, currentChange, currentGold);
+  }
+
+  private static void removeQuestRewardItems(
+      Connection currentConnection,
+      long mutateId,
+      boolean enabled,
+      boolean inputEnabled,
+      QuestRulesDao.Rule currentRule,
+      QuestRulesDao.Value currentValue,
+      List currentEntries)
+      throws Exception {
+    // Some CN definitions repeat the same collectible in both lists; consume once,
+    // not twice. Ordinary equipment held as a prerequisite is not a collectible.
+    var removals = new java.util.LinkedHashMap<>(currentValue.child("ItemsToRemove").pairs());
+    if (!inputEnabled) {
+      var needs = currentRule.complete().child("Items").pairs();
+      for (var drop : currentRule.root().child("QuestItemDropInfos").children()) {
+        String id = drop.value("ItemId");
+        if (needs.containsKey(id)) {
+          removals.merge(
+              id,
+              needs.get(id),
+              (localMutateKey, mutateKey2) ->
+                  Integer.toString(
+                      Math.max(Integer.parseInt(localMutateKey), Integer.parseInt(mutateKey2))));
+        }
+      }
+    }
+    for (Entry currentEntry : removals.entrySet()) {
+      int localNumber = Integer.parseInt((String) currentEntry.getValue());
+      if (enabled
+          && currentRule.complete().child("Items").pairs().containsKey(currentEntry.getKey())) {
+        localNumber =
+            (int)
+                Math.min(
+                    (long) localNumber,
+                    RewardInventory.count(
+                        currentConnection, mutateId, (String) currentEntry.getKey()));
+      }
+
+      if (localNumber > 0) {
+        currentEntries.addAll(
+            RewardInventory.remove(
+                currentConnection, mutateId, (String) currentEntry.getKey(), localNumber));
+      }
+    }
+  }
+
+  private static QuestCredit creditCompletionReward(
+      Connection currentConnection,
+      long mutateId,
+      String mutateKey,
+      QuestRulesDao.Rule currentRule,
+      QuestRuntimeDao.Role currentRole,
+      String currentCycle,
+      QuestRulesDao.Value currentValue,
+      long currentGold)
+      throws Exception {
+    long number2 = currentValue.number("BonusExp", 0L);
+    long identifier;
+    long currentIdentifier = 0L;
+
+    try (PreparedStatement findQuestRewardByLevel =
+        currentConnection.prepareStatement(
+            "SELECT exp,gold FROM quest_reward_by_level WHERE level=?")) {
+      findQuestRewardByLevel.setInt(1, currentRule.level());
+
+      try (ResultSet currentRows = findQuestRewardByLevel.executeQuery()) {
+        if (!currentRows.next()) {
+          throw new IllegalStateException("Missing quest reward level " + currentRule.level());
+        }
+
+        identifier = Math.addExact(number2, currentRows.getLong(1));
+        currentIdentifier = currentRows.getLong(2);
+      }
+    }
+
+    String localValue = currentValue.value("ExpRate");
+    if (!localValue.isBlank() && Double.parseDouble(localValue) > 0.0) {
+      identifier =
+          (long)
+              ((double) CharacterProgressionDao.required(currentConnection, currentRole.level())
+                  * Double.parseDouble(localValue));
+    }
+
+    CharacterProgressionDao.Change change =
+        CharacterProgressionDao.grant(
+            currentConnection,
+            mutateId,
+            "quest:" + mutateKey + ":" + currentCycle,
+            identifier,
+            "quest");
+    currentGold =
+        Math.addExact(
+            currentGold, Math.addExact(currentIdentifier, currentValue.number("Gold", 0L)));
+    if (currentGold > 2147483647L) {
+      throw new IllegalStateException("Quest gold exceeds native range");
+    }
+
+    try (PreparedStatement updateGameCharacter =
+        currentConnection.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
+      updateGameCharacter.setLong(1, currentGold);
+      updateGameCharacter.setLong(2, mutateId);
+      updateGameCharacter.executeUpdate();
+    }
+    return new QuestCredit(change, currentGold);
+  }
+
+  private record QuestGrant(
+      CharacterProgressionDao.Change change,
+      CharacterPromotionDao.Change currentChange,
+      long currentGold) {}
+
+  private record QuestCredit(CharacterProgressionDao.Change change, long currentGold) {}
+
+  private static boolean recordStageEventOnce(
+      Connection currentConnection,
+      Statement currentStatement,
+      long stageEventId,
+      String run,
+      String currentText,
+      boolean enabled)
+      throws Exception {
+    currentStatement.execute(
+        "CREATE TABLE IF NOT EXISTS p3_quest_stage_event(character_id INTEGER NOT"
+            + " NULL,run_id TEXT NOT NULL,quest_id TEXT NOT NULL,event TEXT NOT"
+            + " NULL,PRIMARY KEY(character_id,run_id,quest_id,event))");
+    try (var insertP =
+        currentConnection.prepareStatement(
+            "INSERT OR IGNORE INTO p3_quest_stage_event VALUES(?,?,?,?)")) {
+      insertP.setLong(1, stageEventId);
+      insertP.setString(2, run);
+      insertP.setString(3, currentText);
+      insertP.setString(4, enabled ? "CLEAR" : "ENTER");
+      return insertP.executeUpdate() != 0;
+    }
+  }
+
+  private static void appendRuleCollectibles(
+      Connection inputConnection,
+      QuestDropContext context,
+      List<MonsterLootDao.Item> drops,
+      java.util.random.RandomGenerator rng,
+      Map<String, Integer> planned,
+      Set<String> awarded,
+      QuestRulesDao.Rule rule,
+      Map<String, String> needed)
+      throws Exception {
+    long owner = context.owner();
+    String run = context.run(), sector = context.sector(), stage = context.stage();
+    String npc = context.npc(), rank = context.rank();
+
+    for (var drop : rule.root().child("QuestItemDropInfos").children()) {
+      var id = drop.value("ItemId");
+      var stages = drop.child("Stages").strings();
+      String kind = drop.value("Type"), key = drop.value("Key");
+      if (!needed.containsKey(id)
+          || awarded.contains(id)
+          || (!stages.isEmpty() && !stages.contains(stage))) {
+        continue;
+      }
+
+      if (!(("ID".equalsIgnoreCase(kind) && npc.equals(key))
+          || ("RANK".equalsIgnoreCase(kind) && rank.equalsIgnoreCase(key)))) {
+        continue;
+      }
+
+      long deficit =
+          Long.parseLong(needed.get(id))
+              - RewardInventory.count(inputConnection, owner, id)
+              - planned.getOrDefault(id, 0)
+              - number(
+                  inputConnection,
+                  "SELECT COALESCE(sum(quantity),0) FROM monster_ground_loot WHERE character_id=?"
+                      + " AND run_id=? AND sector_id=? AND item_id=? AND state='GROUND'",
+                  owner,
+                  run,
+                  sector,
+                  id);
+      double probability = Double.parseDouble(drop.value("Probability"));
+      if (deficit <= 0
+          || !Double.isFinite(probability)
+          || probability <= 0
+          || probability > 1
+          || probability < 1 && rng.nextDouble() >= probability) {
+        continue;
+      }
+
+      appendDefinedCollectible(inputConnection, id, drops, awarded);
+    }
+  }
+
+  private static void appendDefinedCollectible(
+      Connection inputConnection, String id, List<MonsterLootDao.Item> drops, Set<String> awarded)
+      throws SQLException {
+    try (var findItemInfo =
+        inputConnection.prepareStatement(
+            "SELECT grade FROM ItemInfo i JOIN inventory_tab_map t ON t.code=i.InventoryTab AND"
+                + " t.code<>'PENDING' WHERE i.Id=? ORDER BY i.row_id LIMIT 1")) {
+      findItemInfo.setString(1, id);
+      try (var rows = findItemInfo.executeQuery()) {
+        if (!rows.next()) {
+          return;
+        }
+        // missing original item is not a licence to invent an ID
+        drops.add(
+            new MonsterLootDao.Item(
+                id, 1, 0, java.util.Objects.toString(rows.getString(1), ""), Map.of()));
+        awarded.add(id);
+      }
+    }
+  }
+
+  private record QuestDropContext(
+      long owner, String run, String sector, String stage, String npc, String rank) {}
+
+  private static void clearQuestProgressForAbandon(
+      Connection currentConnection, long giveUpId, String giveUpKey) throws SQLException {
+    for (String currentText : List.of("character_quest_objective", "character_quest_counter")) {
+      try (PreparedStatement localStatement =
+          currentConnection.prepareStatement(
+              "DELETE FROM " + currentText + " WHERE character_id=? AND quest_id=?")) {
+        localStatement.setLong(1, giveUpId);
+        localStatement.setString(2, giveUpKey);
+        localStatement.executeUpdate();
+      }
+    }
+  }
+
+  private static int registerRewardEvent(
+      Connection currentConnection,
+      long mutateId,
+      String mutateKey,
+      String currentText,
+      String currentCycle,
+      String inputMutateKey)
+      throws Exception {
+    int currentNumber;
+    try (PreparedStatement insertCharacterQuestRewardEvent =
+        currentConnection.prepareStatement(
+            "INSERT OR IGNORE INTO"
+                + " character_quest_reward_event(character_id,quest_id,event,cycle,selected_item)"
+                + " VALUES(?,?,?,?,?)")) {
+      insertCharacterQuestRewardEvent.setLong(1, mutateId);
+      insertCharacterQuestRewardEvent.setString(2, mutateKey);
+      insertCharacterQuestRewardEvent.setString(3, currentText);
+      insertCharacterQuestRewardEvent.setString(4, currentCycle);
+      insertCharacterQuestRewardEvent.setString(5, inputMutateKey);
+      currentNumber = insertCharacterQuestRewardEvent.executeUpdate();
+    }
+
+    return currentNumber;
+  }
+
+  private static QuestPreparation prepareCurrentQuestAction(
+      Connection currentConnection,
+      Statement currentStatement,
+      long mutateId,
+      QuestRulesDao.Rule currentRule,
+      QuestRuntimeDao.Role currentRole,
+      String currentState,
+      String currentText,
+      boolean enabled,
+      boolean inputEnabled,
+      String inputMutateKey)
+      throws Exception {
+    QuestRuntimeDao.Outcome preparationFailure;
+    if (inputEnabled) {
+      preparationFailure =
+          prepareQuestAcceptance(
+              currentConnection,
+              currentStatement,
+              mutateId,
+              currentRule,
+              currentRole,
+              currentState);
+    } else if (enabled) {
+      preparationFailure =
+          prepareBatchCompletion(
+              currentConnection,
+              currentStatement,
+              mutateId,
+              currentRule,
+              currentRole,
+              currentState);
+      if (preparationFailure == null && (inputMutateKey == null || inputMutateKey.isBlank())) {
+        inputMutateKey =
+            selectReward(currentConnection, currentRule.reward(currentText), currentRole);
+      }
+    } else {
+      preparationFailure =
+          prepareNormalCompletion(
+              currentConnection, currentStatement, mutateId, currentRule, currentState);
+    }
+    return new QuestPreparation(preparationFailure, inputMutateKey);
+  }
+
+  private record QuestPreparation(QuestRuntimeDao.Outcome failure, String selection) {}
+
+  private static void verifyKnownQuestRewards(QuestRulesDao.Value currentValue, String mutateKey) {
+    for (QuestRulesDao.Value value2 : currentValue.children()) {
+      if (!Set.of(
+                  "ItemsToGive",
+                  "ItemsToRemove",
+                  "SelectableItems",
+                  "LicensesToGive",
+                  "LicensesToRemove",
+                  "BonusExp",
+                  "Gold",
+                  "ExpRate",
+                  "Title",
+                  "TierAttackPower",
+                  "UnlockBasicEquipSlots",
+                  "ChangeClass")
+              .contains(value2.name())
+          && meaningful(value2)) {
+        throw new UnsupportedOperationException(
+            "Unimplemented quest reward: " + value2.name() + " for " + mutateKey);
+      }
+    }
+  }
+
+  private static int resetAbandonedQuest(
+      Connection currentConnection, long giveUpId, String giveUpKey) throws SQLException {
+    try (PreparedStatement updateCharacterQuest =
+        currentConnection.prepareStatement(
+            "UPDATE character_quest SET"
+                + (" state='AVAILABLE',state_num=NULL,on_notice=0,notice_order=NULL,updated"
+                    + "_at=CURRENT_TIMESTAMP")
+                + " WHERE character_id=? AND quest_id=? AND state IN"
+                + " ('ACCEPTED','COMPLETABLE')")) {
+      updateCharacterQuest.setLong(1, giveUpId);
+      updateCharacterQuest.setString(2, giveUpKey);
+      return updateCharacterQuest.executeUpdate();
+    }
+  }
+
+  private static void readAcceptedStageQuests(
+      Connection currentConnection, long stageEventId, ArrayList entries) throws SQLException {
+    try (PreparedStatement findCharacterQuest =
+        currentConnection.prepareStatement(
+            "SELECT quest_id FROM character_quest WHERE character_id=? AND state='ACCEPTED'")) {
+      findCharacterQuest.setLong(1, stageEventId);
+
+      try (ResultSet currentRows = findCharacterQuest.executeQuery()) {
+        while (currentRows.next()) {
+          entries.add(currentRows.getString(1));
+        }
+      }
+    }
+  }
+
+  private QuestRuntimeDao.Outcome commitQuestReward(
+      Connection currentConnection,
+      Statement currentStatement,
+      long mutateId,
+      String mutateKey,
+      String inputMutateKey,
+      boolean enabled,
+      boolean inputEnabled,
+      QuestRulesDao.Rule currentRule,
+      QuestRuntimeDao.Role currentRole,
+      String currentText,
+      String currentCycle,
+      QuestRulesDao.Value currentValue,
+      Map lookup)
+      throws Exception {
+    ArrayList entries = new ArrayList();
+    ArrayList currentEntries = new ArrayList();
+
+    int currentNumber =
+        registerRewardEvent(
+            currentConnection, mutateId, mutateKey, currentText, currentCycle, inputMutateKey);
+    QuestGrant grant =
+        currentNumber == 0
+            ? new QuestGrant(null, null, currentRole.gold())
+            : applyConfiguredQuestReward(
+                currentConnection,
+                mutateId,
+                mutateKey,
+                inputMutateKey,
+                enabled,
+                inputEnabled,
+                currentRule,
+                currentRole,
+                currentText,
+                currentCycle,
+                currentValue,
+                lookup,
+                entries,
+                currentEntries);
+
+    if (!inputEnabled) {
+      archiveCompletedQuest(currentConnection, mutateId, mutateKey, inputMutateKey, enabled);
+    } else {
+      refresh(currentConnection, mutateId, currentRule);
+    }
+
+    currentStatement.execute("COMMIT");
+    return new QuestRuntimeDao.Outcome(
+        "OK",
+        true,
+        List.copyOf(entries),
+        List.copyOf(currentEntries),
+        grant.change(),
+        currentRole.gold(),
+        grant.currentGold(),
+        grant.currentChange());
+  }
+
+  private QuestRuntimeDao.Outcome mutateInTransaction(
+      Connection currentConnection,
+      Statement currentStatement,
+      long mutateId,
+      String mutateKey,
+      String inputMutateKey,
+      boolean enabled,
+      boolean inputEnabled)
+      throws Exception {
+    try {
+      QuestRulesDao.Rule currentRule = QuestRulesDao.find(currentConnection, mutateKey);
+      if (currentRule == null) {
+        currentStatement.execute("ROLLBACK");
+        return QuestRuntimeDao.Outcome.fail("UNKNOWN_QUEST");
+      }
+
+      String currentState = state(currentConnection, mutateId, mutateKey);
+      QuestRuntimeDao.Role currentRole = role(currentConnection, mutateId);
+      String currentText = inputEnabled ? "ACCEPT" : "COMPLETE";
+      String currentCycle = cycle(currentConnection, mutateId, currentRule);
+      QuestPreparation preparation =
+          prepareCurrentQuestAction(
+              currentConnection,
+              currentStatement,
+              mutateId,
+              currentRule,
+              currentRole,
+              currentState,
+              currentText,
+              enabled,
+              inputEnabled,
+              inputMutateKey);
+      QuestRuntimeDao.Outcome preparationFailure = preparation.failure();
+      inputMutateKey = preparation.selection();
+      if (preparationFailure != null) {
+        return preparationFailure;
+      }
+
+      return commitSelectedQuestReward(
+          currentConnection,
+          currentStatement,
+          mutateId,
+          mutateKey,
+          inputMutateKey,
+          enabled,
+          inputEnabled,
+          currentRule,
+          currentRole,
+          currentText,
+          currentCycle);
+    } catch (RewardInventory.Full full) {
+      currentStatement.execute("ROLLBACK");
+      return QuestRuntimeDao.Outcome.fail("INVENTORY_FULL");
+    } catch (Exception currentFailure) {
+      currentStatement.execute("ROLLBACK");
+      throw currentFailure;
+    }
+  }
+
+  private QuestRuntimeDao.Outcome commitSelectedQuestReward(
+      Connection currentConnection,
+      Statement currentStatement,
+      long mutateId,
+      String mutateKey,
+      String inputMutateKey,
+      boolean enabled,
+      boolean inputEnabled,
+      QuestRulesDao.Rule currentRule,
+      QuestRuntimeDao.Role currentRole,
+      String currentText,
+      String currentCycle)
+      throws Exception {
+    QuestRulesDao.Value currentValue = currentRule.reward(currentText);
+    Map lookup = currentValue.child("SelectableItems").pairs();
+    inputMutateKey = inputMutateKey == null ? "" : inputMutateKey;
+    if (!lookup.isEmpty() && !lookup.containsKey(inputMutateKey)) {
+      currentStatement.execute("ROLLBACK");
+      return QuestRuntimeDao.Outcome.fail("INVALID_SELECTION");
+    }
+
+    if (lookup.isEmpty() && !inputMutateKey.isBlank()) {
+      currentStatement.execute("ROLLBACK");
+      return QuestRuntimeDao.Outcome.fail("INVALID_SELECTION");
+    }
+
+    return commitQuestReward(
+        currentConnection,
+        currentStatement,
+        mutateId,
+        mutateKey,
+        inputMutateKey,
+        enabled,
+        inputEnabled,
+        currentRule,
+        currentRole,
+        currentText,
+        currentCycle,
+        currentValue,
+        lookup);
   }
 }

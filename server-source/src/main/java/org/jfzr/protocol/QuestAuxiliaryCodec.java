@@ -5,42 +5,45 @@ import java.util.TreeMap;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
 
 public final class QuestAuxiliaryCodec {
-  private QuestAuxiliaryCodec() {
+  private QuestAuxiliaryCodec() {}
+
+  public static byte[] activeTitle(QuestAuxiliaryDao.Title title) {
+    PacketWriter packetWriter =
+        new PacketWriter()
+            .u32(0L)
+            .bytes(RoleListBuilder.wstr(title.group()))
+            .bytes(RoleListBuilder.wstr(title.subgroup()))
+            .fieldTag("Title")
+            .fieldTag("Apple::Title")
+            .bytes(RoleListBuilder.wstr(title.id()))
+            .u64(title.oid());
+    status(packetWriter, title.status());
+    empty(packetWriter, "EventOptions", "array");
+    packetWriter.fieldTag("PeriodOption").fieldTag("Apple::Title::PeriodOptionInfo");
+    status(packetWriter, Map.of());
+    empty(packetWriter, "EventOptions", "array");
+    date(packetWriter, 0L);
+    date(packetWriter, 271389657600000000L);
+    return packetWriter.toByteArray();
   }
 
-  public static byte[] activeTitle(QuestAuxiliaryDao.Title var0) {
-    PacketWriter var1 = new PacketWriter()
-      .u32(0L)
-      .bytes(RoleListBuilder.wstr(var0.group()))
-      .bytes(RoleListBuilder.wstr(var0.subgroup()))
-      .fieldTag("Title")
-      .fieldTag("Apple::Title")
-      .bytes(RoleListBuilder.wstr(var0.id()))
-      .u64(var0.oid());
-    status(var1, var0.status());
-    empty(var1, "EventOptions", "array");
-    var1.fieldTag("PeriodOption").fieldTag("Apple::Title::PeriodOptionInfo");
-    status(var1, Map.of());
-    empty(var1, "EventOptions", "array");
-    date(var1, 0L);
-    date(var1, 271389657600000000L);
-    return var1.toByteArray();
+  public static byte[] unlocked(int unlockedIndex) {
+    return new PacketWriter().u32(0L).u32(0L).u16(unlockedIndex).toByteArray();
   }
 
-  public static byte[] unlocked(int var0) {
-    return new PacketWriter().u32(0L).u32(0L).u16(var0).toByteArray();
+  private static void status(PacketWriter packetWriter, Map<String, Float> lookup) {
+    packetWriter.fieldTag("Status").fieldTag("associative_array").u32((long) lookup.size());
+    new TreeMap<String, Float>(lookup)
+        .forEach(
+            (statusKey, floatValue) ->
+                packetWriter.bytes(RoleListBuilder.wstr(statusKey)).f32(floatValue));
   }
 
-  private static void status(PacketWriter var0, Map<String, Float> var1) {
-    var0.fieldTag("Status").fieldTag("associative_array").u32((long)var1.size());
-    new TreeMap<String, Float>(var1).forEach((var1x, var2) -> var0.bytes(RoleListBuilder.wstr(var1x)).f32(var2));
+  private static void empty(PacketWriter packetWriter, String emptyKey, String inputEmptyKey) {
+    packetWriter.fieldTag(emptyKey).fieldTag(inputEmptyKey).u32(0L);
   }
 
-  private static void empty(PacketWriter var0, String var1, String var2) {
-    var0.fieldTag(var1).fieldTag(var2).u32(0L);
-  }
-
-  private static void date(PacketWriter var0, long var1) {
-    var0.fieldTag("ExpirationTime").fieldTag("Apple::DateTime").u64(var1);
+  private static void date(PacketWriter packetWriter, long dateId) {
+    packetWriter.fieldTag("ExpirationTime").fieldTag("Apple::DateTime").u64(dateId);
   }
 }

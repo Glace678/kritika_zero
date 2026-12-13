@@ -1,0 +1,96 @@
+{
+  "affinity": "Linux logical CPU 8; no exclusive core",
+  "unit": "microseconds",
+  "observations": 1800,
+  "missed": 13,
+  "pooled_mean_us": 334.00074133333334,
+  "forks": [
+    {
+      "case": "64x64_paced_60hz",
+      "warmup": 4000,
+      "samples": 600,
+      "elapsed_to_final_completion_s": 9.983782381,
+      "wall_ticks_per_s": 60.097463777,
+      "completion_span_ticks_per_s": 60.00087345,
+      "missed_deadlines": 0,
+      "mass_drift": 0.0,
+      "snapshot_checksum": 1007.604495523039,
+      "service_us": {
+        "mean": 319.548582,
+        "p50": 232.435,
+        "p99": 2403.385,
+        "max": 4387.273
+      },
+      "release_to_complete_us": {
+        "mean": 566.046098,
+        "p50": 376.153,
+        "p99": 5140.347,
+        "max": 16397.749
+      },
+      "release_jitter_us": {
+        "mean": 246.497517,
+        "p50": 125.97,
+        "p99": 2266.027,
+        "max": 16179.851
+      }
+    },
+    {
+      "case": "64x64_paced_60hz",
+      "warmup": 4000,
+      "samples": 600,
+      "elapsed_to_final_completion_s": 9.984578231,
+      "wall_ticks_per_s": 60.092673533,
+      "completion_span_ticks_per_s": 60.011482581,
+      "missed_deadlines": 7,
+      "mass_drift": 0.0,
+      "snapshot_checksum": 1007.604495523039,
+      "service_us": {
+        "mean": 355.404672,
+        "p50": 243.988,
+        "p99": 1985.086,
+        "max": 21320.847
+      },
+      "release_to_complete_us": {
+        "mean": 1123.263058,
+        "p50": 380.584,
+        "p99": 20892.094,
+        "max": 82063.226
+      },
+      "release_jitter_us": {
+        "mean": 767.858387,
+        "p50": 117.225,
+        "p99": 17074.874,
+        "max": 65405.569
+      }
+    },
+    {
+      "case": "64x64_paced_60hz",
+      "warmup": 4000,
+      "samples": 600,
+      "elapsed_to_final_completion_s": 9.983656127,
+      "wall_ticks_per_s": 60.098223774,
+      "completion_span_ticks_per_s": 60.001215949,
+      "missed_deadlines": 6,
+      "mass_drift": 0.0,
+      "snapshot_checksum": 1007.604495523039,
+      "service_us": {
+        "mean": 327.04897,
+        "p50": 218.107,
+        "p99": 1890.041,
+        "max": 15255.139
+      },
+      "release_to_complete_us": {
+        "mean": 952.98508,
+        "p50": 341.219,
+        "p99": 15607.849,
+        "max": 68335.227
+      },
+      "release_jitter_us": {
+        "mean": 625.93611,
+        "p50": 113.036,
+        "p99": 14042.267,
+        "max": 68101.566
+      }
+    }
+  ]
+}

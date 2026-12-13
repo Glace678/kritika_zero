@@ -15,45 +15,59 @@ import org.slf4j.LoggerFactory;
 public final class TutorialProgressSync {
   private static final Logger log = LoggerFactory.getLogger(TutorialProgressSync.class);
 
-  private TutorialProgressSync() {
-  }
+  private TutorialProgressSync() {}
 
-  public static Packet rewrite(GameContext var0, Session var1, Packet var2) {
-    if (var2.opcode() == 16326 && !var1.account().isBlank()) {
+  public static Packet rewrite(GameContext gameContext, Session clientSession, Packet packet) {
+    if (packet.opcode() == 16326 && !clientSession.account().isBlank()) {
       try {
-        PacketReader var3 = new PacketReader(var2.body());
-        QuestCodec.readString(var3);
-        String var4 = QuestCodec.readString(var3);
-        CharacterDao.Character var5 = var0.characters().findByLoginAndName(var1.account(), var4);
-        if (var5 == null) {
-          return var2;
+        PacketReader packetReader = new PacketReader(packet.body());
+        QuestCodec.readString(packetReader);
+        String currentString = QuestCodec.readString(packetReader);
+        CharacterDao.Character character =
+            gameContext.characters().findByLoginAndName(clientSession.account(), currentString);
+        if (character == null) {
+          return packet;
         } else {
-          CharacterTutorialDao.State var6 = var0.tutorials().state(var5.id());
-          byte[] var7 = TutorialNoticeCodec.synchronize(var2.body(), var6.managed(), var6.markers());
+          CharacterTutorialDao.State currentState = gameContext.tutorials().state(character.id());
+          byte[] synchronize =
+              TutorialNoticeCodec.synchronize(
+                  packet.body(), currentState.managed(), currentState.markers());
           log.info(
-            "[tutorial-state] char={} name={} tutorialDone={} markers={} snapshot before selection/loading",
-            new Object[]{var5.id(), var4, var6.tutorialDone(), var6.markers()}
-          );
-          return new Packet(var2.opcode(), var7);
+              "[tutorial-state] char={} name={} tutorialDone={} markers={} snapshot before"
+                  + " selection/loading",
+              new Object[] {
+                character.id(), currentString, currentState.tutorialDone(), currentState.markers()
+              });
+          return new Packet(packet.opcode(), synchronize);
         }
-      } catch (IndexOutOfBoundsException | IllegalArgumentException var8) {
-        log.warn("[tutorial-state] unsupported snapshot preserved: {}", var8.getMessage());
-        return var2;
+      } catch (IndexOutOfBoundsException | IllegalArgumentException runtimeException) {
+        log.warn(
+            "[tutorial-state] unsupported snapshot preserved: {}", runtimeException.getMessage());
+        return packet;
       }
     } else {
-      return var2;
+      return packet;
     }
   }
 
-  public static void publishCompletion(GameContext var0, Session var1, String var2) {
-    for (String var4 : var0.tutorials().derivedMarkers((long)var1.characterId())) {
-      var0.sendPacket(var1, new Packet(62966, reportBody(var2, var4)));
-      log.info("[tutorial-state] char={} completed marker={} synchronized on first village entry", var1.characterId(), var4);
+  public static void publishCompletion(
+      GameContext gameContext, Session clientSession, String publishCompletionKey) {
+    for (String currentText :
+        gameContext.tutorials().derivedMarkers((long) clientSession.characterId())) {
+      gameContext.sendPacket(
+          clientSession, new Packet(62966, reportBody(publishCompletionKey, currentText)));
+      log.info(
+          "[tutorial-state] char={} completed marker={} synchronized on first village entry",
+          clientSession.characterId(),
+          currentText);
     }
   }
 
-  public static byte[] reportBody(String var0, String var1) {
-    return new PacketWriter().bytes(RoleListBuilder.wstr(var0)).bytes(RoleListBuilder.wstr(var1)).toByteArray();
+  public static byte[] reportBody(String reportBodyKey, String inputReportBodyKey) {
+    return new PacketWriter()
+        .bytes(RoleListBuilder.wstr(reportBodyKey))
+        .bytes(RoleListBuilder.wstr(inputReportBodyKey))
+        .toByteArray();
   }
 
   public static Report parseReport(byte[] body) {
@@ -93,6 +107,5 @@ public final class TutorialProgressSync {
     return text;
   }
 
-  public static record Report(String playerId, String tutorialId) {
-  }
+  public static record Report(String playerId, String tutorialId) {}
 }

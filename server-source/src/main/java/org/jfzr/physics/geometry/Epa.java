@@ -1,0 +1,281 @@
+package org.jfzr.physics.geometry;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * EPA brackets penetration depth in metres by the nearest inner face and parallel
+ * support plane. Normal is outward for A-B; use -normal * upperDepth for separation.
+ * Every hull update checks the single silhouette loop, manifold edge orientation and Euler.
+ * Never turn a seeding failure or exhausted refinement budget into a zero-depth result.
+ */
+public final class Epa {
+    private static final int MAX_EXPANSIONS = 256;
+    private static final double SEED_MARGIN = 1e-14;
+
+    public enum State {
+        CONVERGED, SEPARATED, NO_INTERIOR_SEED, UNRESOLVED
+    }
+
+    public record Result(State state, double lowerDepth, double upperDepth, Vec3 normal,
+                         int expansions, int vertexCount, int edgeCount, int faceCount) {
+    }
+
+    private record Edge(int from, int to) {
+        Edge reverse() {
+            return new Edge(to, from);
+        }
+    }
+
+    private record Face(int first, int second, int third, Vec3 normal, double distance) {
+        List<Edge> edges() {
+            return List.of(new Edge(first, second), new Edge(second, third), new Edge(third, first));
+        }
+    }
+
+    private record Topology(int vertices, int edges, int faces) {
+    }
+
+    private Epa() {
+    }
+
+    public static Result penetration(Gjk.Support support, Gjk.Result gjk, double tolerance) {
+        if (!(tolerance > 0) || !Double.isFinite(tolerance)) {
+            throw new IllegalArgumentException("invalid penetration tolerance");
+        }
+        if (gjk.lowerBound() > 0) {
+            return new Result(State.SEPARATED, 0, 0, gjk.normal(), 0, 0, 0, 0);
+        }
+        List<Vec3> seed = seed(support, gjk.simplex());
+        if (seed == null) {
+            return new Result(State.NO_INTERIOR_SEED, 0, Double.POSITIVE_INFINITY, Vec3.ZERO, 0, 0, 0, 0);
+        }
+        Hull hull = new Hull(seed);
+        return hull.refine(support, tolerance);
+    }
+
+    private static List<Vec3> seed(Gjk.Support support, List<Vec3> gjkSimplex) {
+        List<Vec3> vertices = new ArrayList<>(gjkSimplex);
+        List<Vec3> found = tetraWithNewTip(vertices);
+        if (found != null) {
+            return found;
+        }
+        for (Vec3 direction : seedDirections(gjkSimplex)) {
+            Vec3 corner = support.sample(direction);
+            if (vertices.contains(corner)) {
+                continue;
+            }
+            vertices.add(corner);
+            found = tetraWithNewTip(vertices);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    private static List<Vec3> seedDirections(List<Vec3> simplex) {
+        List<Vec3> directions = new ArrayList<>();
+        if (simplex.size() >= 3) {
+            Vec3 anchor = simplex.getFirst();
+            Vec3 normal = simplex.get(1).minus(anchor).cross(simplex.get(2).minus(anchor));
+            if (normal.normSquared() > 0) {
+                directions.add(normal);
+                directions.add(normal.times(-1));
+            }
+        }
+        for (int x = -1; x <= 1; x++) {
+            for (int y = -1; y <= 1; y++) {
+                for (int z = -1; z <= 1; z++) {
+                    if (x != 0 || y != 0 || z != 0) {
+                        directions.add(new Vec3(x, y, z));
+                    }
+                }
+            }
+        }
+        return directions;
+    }
+
+    private static List<Vec3> tetraWithNewTip(List<Vec3> vertices) {
+        int tip = vertices.size() - 1;
+        Vec3 fourth = vertices.get(tip);
+        for (int first = 0; first < tip; first++) {
+            for (int second = first + 1; second < tip; second++) {
+                for (int third = second + 1; third < tip; third++) {
+                    Vec3 anchor = vertices.get(first);
+                    Vec3 secondPoint = vertices.get(second);
+                    Vec3 thirdPoint = vertices.get(third);
+                    double margin = SimplexProjection.interiorMargin(anchor, secondPoint, thirdPoint, fourth);
+                    if (margin > SEED_MARGIN
+                            && SimplexProjection.containsOriginStrictly(anchor, secondPoint, thirdPoint, fourth)) {
+                        return List.of(anchor, secondPoint, thirdPoint, fourth);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static final class Hull {
+        private final List<Vec3> vertices;
+        private List<Face> faces;
+        private Topology topology;
+        private int expansions;
+
+        Hull(List<Vec3> seed) {
+            vertices = new ArrayList<>(seed);
+            faces = List.of(outwardFace(0, 1, 2), outwardFace(0, 1, 3),
+                    outwardFace(0, 2, 3), outwardFace(1, 2, 3));
+            topology = verifyTopology(faces);
+        }
+
+        Result refine(Gjk.Support support, double tolerance) {
+            for (int iteration = 0; iteration <= MAX_EXPANSIONS; iteration++) {
+                Face nearest = faces.stream().min(Comparator.comparingDouble(Face::distance)).orElseThrow();
+                Vec3 point = support.sample(nearest.normal);
+                double upper = Math.max(nearest.distance, point.dot(nearest.normal));
+                if (upper - nearest.distance <= tolerance) {
+                    return result(State.CONVERGED, nearest, upper);
+                }
+                if (iteration == MAX_EXPANSIONS || vertices.contains(point) || !expand(point)) {
+                    return result(State.UNRESOLVED, nearest, upper);
+                }
+            }
+            throw new AssertionError("unreachable EPA iteration guard");
+        }
+
+        private boolean expand(Vec3 point) {
+            Set<Edge> horizon = new LinkedHashSet<>();
+            List<Face> kept = new ArrayList<>();
+            for (Face face : faces) {
+                if (isVisible(face, point)) {
+                    addBoundary(horizon, face);
+                } else {
+                    kept.add(face);
+                }
+            }
+            if (!isSingleLoop(horizon)) {
+                return false;
+            }
+            int tip = vertices.size();
+            vertices.add(point);
+            if (!completeExpansion(horizon, kept, tip)) {
+                vertices.removeLast();
+                return false;
+            }
+            expansions++;
+            return true;
+        }
+
+        private boolean isVisible(Face face, Vec3 point) {
+            return Orient3.sign(vertices.get(face.first), vertices.get(face.second), vertices.get(face.third),
+                    point) > 0;
+        }
+
+        private boolean completeExpansion(Set<Edge> horizon, List<Face> kept, int tip) {
+            for (Edge edge : horizon) {
+                Face added = face(edge.from, edge.to, tip);
+                if (added == null || added.distance <= 0) {
+                    return false;
+                }
+                kept.add(added);
+            }
+            Topology candidate = verifyTopology(kept);
+            if (candidate == null) {
+                return false;
+            }
+            topology = candidate;
+            faces = kept;
+            return true;
+        }
+
+        private Face outwardFace(int first, int second, int third) {
+            Face face = face(first, second, third);
+            if (face == null) {
+                throw new IllegalArgumentException("degenerate EPA seed");
+            }
+            if (face.distance < 0) {
+                return face(first, third, second);
+            }
+            return face;
+        }
+
+        private Face face(int first, int second, int third) {
+            Vec3 anchor = vertices.get(first);
+            Vec3 normal = vertices.get(second).minus(anchor).cross(vertices.get(third).minus(anchor));
+            if (!(normal.normSquared() > 0)) {
+                return null;
+            }
+            Vec3 unit = normal.normalized();
+            return new Face(first, second, third, unit, unit.dot(anchor));
+        }
+
+        private Result result(State state, Face face, double upper) {
+            return new Result(state, face.distance, upper, face.normal,
+                    expansions, topology.vertices, topology.edges, topology.faces);
+        }
+    }
+
+    private static void addBoundary(Set<Edge> horizon, Face face) {
+        for (Edge edge : face.edges()) {
+            if (!horizon.remove(edge.reverse())) {
+                horizon.add(edge);
+            }
+        }
+    }
+
+    private static boolean isSingleLoop(Set<Edge> horizon) {
+        if (horizon.size() < 3) {
+            return false;
+        }
+        Map<Integer, Integer> edges = new HashMap<>();
+        Set<Integer> ends = new HashSet<>();
+        for (Edge edge : horizon) {
+            if (edges.put(edge.from, edge.to) != null || !ends.add(edge.to)) {
+                return false;
+            }
+        }
+        int start = horizon.iterator().next().from;
+        int cursor = start;
+        for (int visited = 1; visited <= horizon.size(); visited++) {
+            Integer next = edges.get(cursor);
+            if (next == null) {
+                return false;
+            }
+            cursor = next;
+            if (cursor == start) {
+                return visited == horizon.size();
+            }
+        }
+        return false;
+    }
+
+    private static Topology verifyTopology(List<Face> faces) {
+        Set<Integer> vertices = new HashSet<>();
+        Set<Edge> directed = new HashSet<>();
+        for (Face face : faces) {
+            for (Edge edge : face.edges()) {
+                if (!directed.add(edge)) {
+                    return null;
+                }
+                vertices.add(edge.from);
+            }
+        }
+        for (Edge edge : directed) {
+            if (!directed.contains(edge.reverse())) {
+                return null;
+            }
+        }
+        int edges = directed.size() / 2;
+        if (vertices.size() - edges + faces.size() != 2) {
+            return null;
+        }
+        return new Topology(vertices.size(), edges, faces.size());
+    }
+}

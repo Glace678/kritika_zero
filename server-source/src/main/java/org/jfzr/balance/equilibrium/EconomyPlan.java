@@ -1,0 +1,354 @@
+package org.jfzr.balance.equilibrium;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Advises on one fixed, 12–15 hour solo career scenario; does not mutate the server.
+ * Rates are currency budgets divided by each band’s native expected inflow (gold).
+ * Momentum at the deterministic worst case is reserved for necessities and gear; elective
+ * spending is deferred until all mandatory costs for the band have been paid.
+ */
+public final class EconomyPlan {
+    public static final double INFLATION_LIMIT = 0.05;
+    public static final double ESSENTIAL_SHOP_SHARE = 0.15;
+    private static final double TARGET_NET_SHARE = 0.0325;
+    private static final double PRIMAL_CERTIFICATE_LIMIT = 1e-10;
+    private static final int[] LOOT_PITY_CEILINGS = {8, 9, 10, 10};
+    private static final int LOWEST_LOOT_PITY = 5;
+    private static final double NATURAL_HIT_QUOTA = 0.40;
+    private static final double MINIMUM_DROP =
+        1.0 - Math.pow(1.0 - NATURAL_HIT_QUOTA, 1.0 / (LOWEST_LOOT_PITY - 1));
+    private static final double MAXIMUM_DROP = 0.24;
+    private static final double MAXIMUM_PAYOUT_MULTIPLIER = 2.5;
+    private static final int VARIABLES_PER_BAND = Decision.values().length * 2;
+    private static final int VARIABLES = CareerInputs.BRACKETS * VARIABLES_PER_BAND;
+    private static final int CUT_LIMIT = 32;
+
+    private enum Decision {
+        INFLOW, SHOP, ENHANCE, REPAIR, DROP_RATE, LOOT_PITY
+    }
+
+    public record Anchor(int band, CareerInputs.Gear gear, EnhancementChain chain,
+                         EnhancementChain.Moments moments,
+                         double sourceGold, double minimumPayoutRatio, double lowerTotalPayoutRatio,
+                         int clears, int stones, int seconds,
+                         int worstAttempts, int worstEnhancementGold, double preferredRepair,
+                         double preferredShop) {
+    }
+
+    public record Band(Anchor anchor, double inflow, double shop, double enhance, double repair,
+                       double dropRate, int lootPity) {
+        public double payoutMultiplier() {
+            return inflow / anchor.sourceGold();
+        }
+
+        public double feeMultiplier() {
+            return enhance / anchor.moments().gold();
+        }
+
+        public double plannedSink() {
+            return shop + repair + enhance + anchor.gear().salvageGold();
+        }
+
+        public double guaranteedNetMandatory() {
+            return anchor.minimumPayoutRatio() * inflow - repair - ESSENTIAL_SHOP_SHARE * shop
+                - feeMultiplier() * anchor.worstEnhancementGold() - anchor.gear().salvageGold();
+        }
+    }
+
+    public record LinearAudit(double[][] matrix, double[] bounds, double[] objective) {
+    }
+
+    public record Plan(List<Band> bands, RevisedSimplex.Solution certificate, LinearAudit audit, int seconds,
+                       int tailRiskCuts) {
+    }
+
+    private static final class Program {
+        private final List<double[]> matrix = new ArrayList<>();
+        private final List<Double> bounds = new ArrayList<>();
+        private final double[] objective = new double[VARIABLES];
+
+        void add(double maximum, double[] coefficients) {
+            if (coefficients.length != VARIABLES) {
+                throw new IllegalArgumentException("Wrong decision vector size");
+            }
+            matrix.add(coefficients);
+            bounds.add(maximum);
+        }
+
+        void between(int index, double lower, double upper) {
+            add(upper, unit(index, 1));
+            add(-lower, unit(index, -1));
+        }
+
+        void absoluteDeviation(int index, int deviation, double target, double weight) {
+            double[] positive = unit(index, 1);
+            positive[deviation] = -1;
+            add(target, positive);
+            double[] negative = unit(index, -1);
+            negative[deviation] = -1;
+            add(-target, negative);
+            objective[deviation] = -weight;
+        }
+
+        LinearAudit audit() {
+            double[][] rows = matrix.stream().map(double[]::clone).toArray(double[][]::new);
+            double[] rightHandSide = bounds.stream().mapToDouble(Double::doubleValue).toArray();
+            return new LinearAudit(rows, rightHandSide, objective.clone());
+        }
+
+        RevisedSimplex.Solution optimize() {
+            LinearAudit inputs = audit();
+            return RevisedSimplex.maximize(inputs.matrix(), inputs.bounds(), inputs.objective());
+        }
+
+        private static double[] unit(int index, double coefficient) {
+            double[] row = new double[VARIABLES];
+            row[index] = coefficient;
+            return row;
+        }
+    }
+
+    private EconomyPlan() {
+    }
+
+    public static Plan solve(CareerInputs inputs, int configuredLootPity, int configuredOwnBias) {
+        Program program = new Program();
+        List<Anchor> anchors = new ArrayList<>();
+        int seconds = 0;
+        int stoneLiquidity = 0;
+        for (int band = 0; band < CareerInputs.BRACKETS; band++) {
+            Anchor anchor = buildAnchor(inputs, band);
+            anchors.add(anchor);
+            seconds = Math.addExact(seconds, anchor.seconds());
+            int guaranteedStones = anchor.stones() + anchor.gear().salvageStones();
+            stoneLiquidity = Math.addExact(stoneLiquidity, guaranteedStones);
+            stoneLiquidity -= anchor.worstAttempts();
+            if (stoneLiquidity < 0) {
+                throw new IllegalArgumentException("Guaranteed stone reserve runs out before a milestone");
+            }
+            addBand(program, anchor, configuredLootPity, configuredOwnBias);
+        }
+        if (seconds < 12 * 3600 || seconds > 15 * 3600) {
+            throw new IllegalArgumentException("Fixed route is outside the 12–15 hour solo target");
+        }
+        addGlobalInflation(program, anchors);
+        return optimizeWithTailCuts(program, anchors, seconds);
+    }
+
+    private static Plan optimizeWithTailCuts(Program program, List<Anchor> anchors, int seconds) {
+        List<double[]> goldLaws = anchors.stream().map(anchor -> anchor.chain().distributions().gold()).toList();
+        int cuts = 0;
+        for (int iteration = 0; iteration < CUT_LIMIT; iteration++) {
+            RevisedSimplex.Solution solution = certifiedSolution(program);
+            List<Band> bands = new ArrayList<>();
+            int activeCuts = 0;
+            for (Anchor anchor : anchors) {
+                Band band = decode(anchor, solution.primal());
+                checkBand(band);
+                bands.add(band);
+                Tail tail = evaluateTail(band, goldLaws.get(anchor.band()));
+                if (tail.expectedNetShare() > INFLATION_LIMIT + 2e-12) {
+                    addTailCut(program, band, tail);
+                    activeCuts++;
+                }
+            }
+            if (activeCuts == 0) {
+                return new Plan(List.copyOf(bands), solution, program.audit(), seconds, cuts);
+            }
+            cuts += activeCuts;
+        }
+        throw new ArithmeticException("Economy risk cut guard reached");
+    }
+
+    private static RevisedSimplex.Solution certifiedSolution(Program program) {
+        RevisedSimplex.Solution solution = program.optimize();
+        if (solution.status() != RevisedSimplex.Status.OPTIMAL
+            || solution.kkt() >= PRIMAL_CERTIFICATE_LIMIT) {
+            String diagnostic = "Economy optimization failed: " + solution.status() + ", KKT=" + solution.kkt();
+            throw new ArithmeticException(diagnostic);
+        }
+        return solution;
+    }
+
+    private record Tail(double activeMass, double activeGold, double expectedNetShare) {
+    }
+
+    public static double upperExpectedNetShare(Band band, double[] enhancementGoldPmf) {
+        return evaluateTail(band, enhancementGoldPmf).expectedNetShare();
+    }
+
+    private static Tail evaluateTail(Band band, double[] enhancementGoldPmf) {
+        double lowerPayout = band.anchor().lowerTotalPayoutRatio() * band.inflow();
+        double fixedSpending = band.shop() + band.repair() + band.anchor().gear().salvageGold();
+        double minimumFixedShortfall = fixedSpending - lowerPayout;
+        double feeMultiplier = band.feeMultiplier();
+        double activeMass = 0;
+        double activeGold = 0;
+        for (int gold = 0; gold < enhancementGoldPmf.length; gold++) {
+            if (minimumFixedShortfall + feeMultiplier * gold > 0.0) {
+                activeMass += enhancementGoldPmf[gold];
+                activeGold += enhancementGoldPmf[gold] * gold;
+            }
+        }
+        double upperElectiveShortfall = minimumFixedShortfall * activeMass + feeMultiplier * activeGold;
+        double expectedNet = band.inflow() - band.plannedSink() + upperElectiveShortfall;
+        return new Tail(activeMass, activeGold, expectedNet / band.inflow());
+    }
+
+    private static void addTailCut(Program program, Band band, Tail tail) {
+        Anchor anchor = band.anchor();
+        double mass = tail.activeMass();
+        double[] cut = new double[VARIABLES];
+        int bracket = anchor.band();
+        cut[index(bracket, Decision.INFLOW)] = 1.0 - INFLATION_LIMIT - mass * anchor.lowerTotalPayoutRatio();
+        cut[index(bracket, Decision.SHOP)] = mass - 1;
+        cut[index(bracket, Decision.REPAIR)] = mass - 1;
+        cut[index(bracket, Decision.ENHANCE)] = tail.activeGold() / anchor.moments().gold() - 1;
+        double salvage = anchor.gear().salvageGold() / anchor.sourceGold();
+        program.add((1 - mass) * salvage, cut);
+    }
+
+    private static Anchor buildAnchor(CareerInputs inputs, int band) {
+        CareerInputs.Gear gear = inputs.equipment().get(band);
+        EnhancementChain chain = new EnhancementChain(gear.level(), gear.target(), EnhancementChain.UNFORCED_PITY);
+        EnhancementChain.Moments moments = chain.analyze();
+        List<CareerInputs.Clear> clears = inputs.clearsInBand(band);
+        double source = 0;
+        double minimumRatio = 1;
+        double lowerPayout = 0;
+        int stones = 0;
+        int seconds = 0;
+        for (CareerInputs.Clear clear : clears) {
+            double baseline = clear.expectedGold();
+            if (!(baseline > 0.0)) {
+                throw new IllegalArgumentException("No baseline gold at " + clear.stage());
+            }
+            source += baseline;
+            double lower = clear.goldAt(clear.low());
+            lowerPayout += lower;
+            minimumRatio = Math.min(minimumRatio, lower / baseline);
+            stones = Math.addExact(stones, clear.stones());
+            seconds = Math.addExact(seconds, clear.seconds());
+        }
+        if (clears.size() < LOWEST_LOOT_PITY) {
+            throw new IllegalArgumentException("Insufficient clears before gear milestone");
+        }
+        int worstGold = worstEnhancementGold(chain);
+        double repair = 2.4 * gear.repairFixtureGold() * clears.size();
+        double shop = 0.30 * source;
+        return new Anchor(band, gear, chain, moments, source, minimumRatio, lowerPayout / source,
+            clears.size(), stones, seconds, chain.states().size(), worstGold, repair, shop);
+    }
+
+    private static int worstEnhancementGold(EnhancementChain chain) {
+        int gold = 0;
+        // Every reachable attempt has positive probability of being visited along the all-failure prefix.
+        for (EnhancementChain.State state : chain.states()) {
+            gold += chain.fee(state.level());
+        }
+        return gold;
+    }
+
+    private static void addBand(Program program, Anchor anchor, int configuredLootPity, int configuredOwnBias) {
+        int band = anchor.band();
+        double source = anchor.sourceGold();
+        double salvage = anchor.gear().salvageGold() / source;
+        double enhance = anchor.moments().gold() / source;
+        double repair = anchor.preferredRepair() / source;
+        double shop = anchor.preferredShop() / source;
+        double preferredInflow = (shop + enhance + repair + salvage) / (1 - TARGET_NET_SHARE);
+        double minimumInflow = Math.max(preferredInflow * 0.74, (enhance + repair + salvage) * 0.9);
+        double maxInflow = Math.min(MAXIMUM_PAYOUT_MULTIPLIER, preferredInflow * 1.50);
+        double naturalRate = 0.055 * configuredOwnBias / 100.0;
+        int upperPity = Math.min(LOOT_PITY_CEILINGS[band], anchor.clears());
+        program.between(index(band, Decision.INFLOW), minimumInflow, maxInflow);
+        program.between(index(band, Decision.SHOP), shop * 0.5, shop * 2.0);
+        program.between(index(band, Decision.ENHANCE), enhance * 0.85, enhance * 1.2);
+        program.between(index(band, Decision.REPAIR), repair * 0.9, repair * 1.1);
+        program.between(index(band, Decision.DROP_RATE), MINIMUM_DROP, MAXIMUM_DROP);
+        program.between(index(band, Decision.LOOT_PITY), LOWEST_LOOT_PITY, upperPity);
+        favor(program, band, Decision.INFLOW, preferredInflow, 1.0);
+        favor(program, band, Decision.SHOP, shop, 0.9);
+        favor(program, band, Decision.ENHANCE, enhance, 3.0);
+        favor(program, band, Decision.REPAIR, repair, 2.0);
+        favor(program, band, Decision.DROP_RATE, naturalRate, 0.5);
+        favor(program, band, Decision.LOOT_PITY, configuredLootPity, 0.02);
+        addBandInflation(program, anchor, salvage);
+        addLiquidity(program, anchor, salvage);
+    }
+
+    private static void addBandInflation(Program program, Anchor anchor, double salvage) {
+        double[] sinkFloor = new double[VARIABLES];
+        double[] sinkCeiling = new double[VARIABLES];
+        inflationRows(anchor.band(), 1, sinkFloor, sinkCeiling);
+        program.add(salvage, sinkFloor);
+        program.add(-salvage, sinkCeiling);
+    }
+
+    private static void addGlobalInflation(Program program, List<Anchor> anchors) {
+        double source = anchors.stream().mapToDouble(Anchor::sourceGold).sum();
+        double salvage = 0;
+        double[] sinkFloor = new double[VARIABLES];
+        double[] sinkCeiling = new double[VARIABLES];
+        for (Anchor anchor : anchors) {
+            inflationRows(anchor.band(), anchor.sourceGold() / source, sinkFloor, sinkCeiling);
+            salvage += anchor.gear().salvageGold() / source;
+        }
+        program.add(salvage, sinkFloor);
+        program.add(-salvage, sinkCeiling);
+    }
+
+    private static void inflationRows(int band, double scale, double[] floor, double[] ceiling) {
+        floor[index(band, Decision.INFLOW)] = (1 - INFLATION_LIMIT) * scale;
+        ceiling[index(band, Decision.INFLOW)] = -(1 + INFLATION_LIMIT) * scale;
+        for (Decision sink : List.of(Decision.SHOP, Decision.ENHANCE, Decision.REPAIR)) {
+            floor[index(band, sink)] = -scale;
+            ceiling[index(band, sink)] = scale;
+        }
+    }
+
+    private static void addLiquidity(Program program, Anchor anchor, double salvage) {
+        int band = anchor.band();
+        double[] solvency = new double[VARIABLES];
+        solvency[index(band, Decision.INFLOW)] = -anchor.minimumPayoutRatio();
+        solvency[index(band, Decision.SHOP)] = ESSENTIAL_SHOP_SHARE;
+        solvency[index(band, Decision.REPAIR)] = 1.0;
+        solvency[index(band, Decision.ENHANCE)] = anchor.worstEnhancementGold() / anchor.moments().gold();
+        program.add(-salvage, solvency);
+    }
+
+    private static int index(int band, Decision decision) {
+        return band * VARIABLES_PER_BAND + decision.ordinal();
+    }
+
+    private static void favor(Program program, int band, Decision decision, double target, double weight) {
+        int index = index(band, decision);
+        program.absoluteDeviation(index, index + Decision.values().length, target, weight);
+    }
+
+    private static Band decode(Anchor anchor, double[] values) {
+        int band = anchor.band();
+        double source = anchor.sourceGold();
+        double pity = values[index(band, Decision.LOOT_PITY)];
+        int wholePity = (int) Math.rint(pity);
+        if (Math.abs(pity - wholePity) > PRIMAL_CERTIFICATE_LIMIT) {
+            throw new ArithmeticException("Nonintegral loot pity cannot be emitted");
+        }
+        double inflow = source * values[index(band, Decision.INFLOW)];
+        double shop = source * values[index(band, Decision.SHOP)];
+        double enhance = source * values[index(band, Decision.ENHANCE)];
+        double repair = source * values[index(band, Decision.REPAIR)];
+        return new Band(anchor, inflow, shop, enhance, repair, values[index(band, Decision.DROP_RATE)], wholePity);
+    }
+
+    private static void checkBand(Band band) {
+        double residual = Math.abs(band.inflow() - band.plannedSink()) / band.inflow();
+        double naturalChance = 1.0 - Math.pow(1.0 - band.dropRate(), band.lootPity() - 1);
+        if (residual > INFLATION_LIMIT + PRIMAL_CERTIFICATE_LIMIT || band.guaranteedNetMandatory() < -1e-7
+            || naturalChance < NATURAL_HIT_QUOTA - PRIMAL_CERTIFICATE_LIMIT) {
+            throw new ArithmeticException("Decoded solution violates budget, risk, or natural gear chance");
+        }
+    }
+}

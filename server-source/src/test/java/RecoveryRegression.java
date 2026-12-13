@@ -7,49 +7,61 @@ import org.jfzr.protocol.*;
 
 /** Checks bugs that compiling alone cannot detect in recovered source. */
 public class RecoveryRegression {
-  /** Isolated SQL regression. Starting at +15 here exercises a bounded case and is not a TCP playthrough. */
-  private static void enhancementPityAndRollback(org.jfzr.balance.SoloBalance policy) throws Exception {
-    Path dir=Files.createTempDirectory("local-gear-blessing-");Path file=dir.resolve("synthetic.db");
+  /**
+   * Isolated SQL regression. Starting at +15 here exercises a bounded case and is not a TCP
+   * playthrough.
+   */
+  private static void enhancementPityAndRollback(org.jfzr.balance.SoloBalance policy)
+      throws Exception {
+    Path dir = Files.createTempDirectory("local-gear-blessing-");
+    Path file = dir.resolve("synthetic.db");
     try {
-      var db=new org.jfzr.data.Database(file.toString(),policy);
-      try(var c=db.open();var q=c.createStatement()){
-        q.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER NOT NULL)");
-        q.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id INTEGER NOT NULL,tab INTEGER,slot_index INTEGER,item_row_id INTEGER,item_id TEXT,stack_count INTEGER,equipped INTEGER,enhance_level INTEGER)");
-        q.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,ItemLevel INTEGER,EquipInfo_EquipPart TEXT,EnhanceInfo_Enable TEXT)");
-        q.execute("CREATE TABLE solo_enhance_blessing(instance_id INTEGER PRIMARY KEY,character_id INTEGER,misses INTEGER)");
-        q.execute("INSERT INTO ItemInfo VALUES(1,75,'MAIN_WEAPON','true')");
-        q.execute("INSERT INTO game_character VALUES(1,1000000)");
-        q.execute("INSERT INTO character_inventory VALUES(101,1,0,0,1,'SyntheticBlade',1,0,15),(102,1,3,1,2,'Event_Bind_EnhanceStone',20,0,0)");
+      var db = new org.jfzr.data.Database(file.toString(), policy);
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        statement.execute(
+            "CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER NOT NULL)");
+        statement.execute(
+            "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id "
+                + "INTEGER NOT NULL,tab INTEGER,slot_index INTEGER,item_row_id "
+                + "INTEGER,item_id TEXT,stack_count INTEGER,equipped "
+                + "INTEGER,enhance_level INTEGER)");
+        statement.execute(
+            "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,ItemLevel "
+                + "INTEGER,EquipInfo_EquipPart TEXT,EnhanceInfo_Enable TEXT)");
+        statement.execute(
+            "CREATE TABLE solo_enhance_blessing(instance_id INTEGER PRIMARY "
+                + "KEY,character_id INTEGER,misses INTEGER)");
+        statement.execute("INSERT INTO ItemInfo VALUES(1,75,'MAIN_WEAPON','true')");
+        statement.execute("INSERT INTO game_character VALUES(1,1000000)");
+        statement.execute(
+            "INSERT INTO character_inventory "
+                + "VALUES(101,1,0,0,1,'SyntheticBlade',1,0,15),(102,1,3,1,2,'Event_Bind_EnhanceStone',20,0,0)");
       }
-      final String mat=org.jfzr.balance.EnhanceService.MATERIAL;
-      var alwaysWorst=new Random(1){@Override public int nextInt(int b){return b-1;}};
-      var svc=new org.jfzr.balance.EnhanceService(db,alwaysWorst);
-      int tries=0;long gold=1000000;
-      for(;tries<12;){
-        var a=svc.apply(1,0,0,1,mat);tries++;
-        if(a.item()!=101||a.fee()!=1285||a.gold()!=gold-a.fee()||a.materialTab()!=3||a.materialSlot()!=1)throw new AssertionError("identity, currency or material");
-        gold=a.gold();
-        if(a.improved()){
-          if(a.level()!=16||a.losses()!=0||tries!=8)throw new AssertionError("deterministic +15 guarantee");
-          break;
-        }
-        if(a.level()!=15||a.losses()!=tries)throw new AssertionError("a failure destroyed, demoted, or reset the item");
+      final String mat = org.jfzr.balance.EnhanceService.MATERIAL;
+      var alwaysWorst =
+          new Random(1) {
+            @Override
+            public int nextInt(int b) {
+              return b - 1;
+            }
+          };
+      var svc = new org.jfzr.balance.EnhanceService(db, alwaysWorst);
+      int tries = exerciseEnhancementGuarantee(svc, mat);
+
+      verifyEnhancementRollback(db, svc, mat, tries);
+      System.out.println(
+          "PASS: isolated +15 gear: 7 non-destructive failures, guaranteed next "
+              + "success, exact gold/materials and rejected purchase rollback");
+    } finally {
+      for (String currentText :
+          List.of("synthetic.db-wal", "synthetic.db-shm", "synthetic.db-journal", "synthetic.db")) {
+        Files.deleteIfExists(dir.resolve(currentText));
       }
-      if(tries!=8)throw new AssertionError("worst-case guarantee missing");
-      try(var c=db.open();var q=c.createStatement()){
-        try(var row=q.executeQuery("SELECT stack_count FROM character_inventory WHERE id=102 AND character_id=1")){
-          if(!row.next()||row.getInt(1)!=20-tries)throw new AssertionError("material debited incorrectly");
-        }
-        q.execute("UPDATE game_character SET gold=0 WHERE id=1");
-      }
-      boolean refused=false;try{svc.apply(1,0,0,1,mat);}catch(IllegalArgumentException expected){refused=true;}
-      if(!refused)throw new AssertionError("unfunded enhancement was accepted");
-      try(var c=db.open();var q=c.createStatement();var row=q.executeQuery("SELECT gear.enhance_level,m.stack_count,ch.gold,b.misses FROM character_inventory gear JOIN character_inventory m ON m.id=102 JOIN game_character ch ON ch.id=gear.character_id JOIN solo_enhance_blessing b ON b.instance_id=gear.id WHERE gear.id=101")){
-        if(!row.next()||row.getInt(1)!=16||row.getInt(2)!=12||row.getLong(3)!=0||row.getInt(4)!=0)throw new AssertionError("rejected operation was not atomic");
-      }
-      System.out.println("PASS: isolated +15 gear: 7 non-destructive failures, guaranteed next success, exact gold/materials and rejected purchase rollback");
-    } finally {for(String n:List.of("synthetic.db-wal","synthetic.db-shm","synthetic.db-journal","synthetic.db"))Files.deleteIfExists(dir.resolve(n));Files.deleteIfExists(dir);}
+      Files.deleteIfExists(dir);
+    }
   }
+
   private static void auditConfigRegression(Path dir) throws Exception {
     String priorConfig = System.getProperty("jfzr.config");
     String priorRoot = System.getProperty("jfzr.resourceRoot");
@@ -62,73 +74,117 @@ public class RecoveryRegression {
         org.jfzr.config.ServerConfig.load();
         throw new AssertionError("explicit missing config silently replaced");
       } catch (IllegalStateException expected) {
-        if (!(expected.getCause() instanceof NoSuchFileException)) throw expected;
+        if (!(expected.getCause() instanceof NoSuchFileException)) {
+          throw expected;
+        }
       }
       Files.writeString(config, "resource.root=unused");
       System.setProperty("jfzr.resourceRoot", dir.toString());
       var selected = org.jfzr.config.ServerConfig.load();
-      if (!dir.toString().equals(selected.resourceRoot()) || !selected.resourceRoot().equals(selected.effectiveResourceRoot())) {
+      if (!dir.toString().equals(selected.resourceRoot())
+          || !selected.resourceRoot().equals(selected.effectiveResourceRoot())) {
         throw new AssertionError("preflight and gameplay disagree on the resource tree");
       }
       if (org.jfzr.config.ServerConfig.load().autoAdvanceEnabled()) {
         throw new AssertionError("incomplete configuration enabled automatic advancement");
       }
     } finally {
-      if (priorRoot == null) System.clearProperty("jfzr.resourceRoot"); else System.setProperty("jfzr.resourceRoot", priorRoot);
-      if (priorConfig == null) System.clearProperty("jfzr.config"); else System.setProperty("jfzr.config", priorConfig);
-      if (priorAdvance == null) System.clearProperty("jfzr.gateway.auto.advance"); else System.setProperty("jfzr.gateway.auto.advance", priorAdvance);
+      if (priorRoot == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", priorRoot);
+      }
+
+      if (priorConfig == null) {
+        System.clearProperty("jfzr.config");
+      } else {
+        System.setProperty("jfzr.config", priorConfig);
+      }
+
+      if (priorAdvance == null) {
+        System.clearProperty("jfzr.gateway.auto.advance");
+      } else {
+        System.setProperty("jfzr.gateway.auto.advance", priorAdvance);
+      }
     }
   }
 
   private static void auditFirstLogin(org.jfzr.data.Database db) throws Exception {
-    try (var c = db.open(); var s = c.createStatement()) {
-      s.execute("CREATE TABLE account(id INTEGER PRIMARY KEY,login TEXT UNIQUE NOT NULL,password_hash TEXT,"
-          + "publisher TEXT,banned INTEGER DEFAULT 0,cash_point INTEGER DEFAULT 0)");
+    try (var connection = db.open();
+        var statement = connection.createStatement()) {
+      statement.execute(
+          "CREATE TABLE account(id INTEGER PRIMARY KEY,login TEXT UNIQUE NOT NULL,password_hash TEXT,"
+              + "publisher TEXT,banned INTEGER DEFAULT 0,cash_point INTEGER DEFAULT 0)");
       // Model the competing winner between the first lookup and the insert deterministically.
-      s.execute("CREATE TRIGGER other_creator BEFORE INSERT ON account WHEN NEW.login='fixture-race' BEGIN "
-          + "INSERT INTO account(login,publisher,banned,cash_point) VALUES(NEW.login,'winner',1,77); END");
+      statement.execute(
+          "CREATE TRIGGER other_creator BEFORE INSERT ON account WHEN NEW.login='fixture-race' BEGIN "
+              + "INSERT INTO account(login,publisher,banned,cash_point) VALUES(NEW.login,'winner',1,77); END");
     }
     var dao = new org.jfzr.data.dao.AccountDao(db);
     var row = dao.findOrCreate("fixture-race", "");
-    if (row.id() < 1 || !row.banned() || row.cashPoint() != 77 || !"winner".equals(row.publisher())) {
+    if (row.id() < 1
+        || !row.banned()
+        || row.cashPoint() != 77
+        || !"winner".equals(row.publisher())) {
       throw new AssertionError("first login must return the actually stored account");
     }
     var callers = java.util.concurrent.Executors.newFixedThreadPool(4);
     try {
       var gate = new java.util.concurrent.CyclicBarrier(4);
-      java.util.concurrent.Callable<Long> first = () -> {
-        gate.await(2, java.util.concurrent.TimeUnit.SECONDS);
-        return dao.findOrCreate("fixture-concurrent", "").id();
-      };
+      java.util.concurrent.Callable<Long> first =
+          () -> {
+            gate.await(2, java.util.concurrent.TimeUnit.SECONDS);
+            return dao.findOrCreate("fixture-concurrent", "").id();
+          };
       var ids = new HashSet<Long>();
-      for (var f : callers.invokeAll(java.util.Collections.nCopies(4, first))) ids.add(f.get());
-      if (ids.size() != 1 || ids.contains(0L)) throw new AssertionError("concurrent logins diverged");
+      for (var currentFuture : callers.invokeAll(java.util.Collections.nCopies(4, first))) {
+        ids.add(currentFuture.get());
+      }
+
+      if (ids.size() != 1 || ids.contains(0L)) {
+        throw new AssertionError("concurrent logins diverged");
+      }
+
     } finally {
       callers.shutdownNow();
     }
-    System.out.println("PASS: conflicting account insert and four concurrent ordinary first logins");
+    System.out.println(
+        "PASS: conflicting account insert and four concurrent ordinary first logins");
   }
 
-  private static void auditResourceUpdate(org.jfzr.data.Database db, Path dir, Path general) throws Exception {
-    try (var c = db.open(); var s = c.createStatement()) {
-      s.execute("CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT)");
-      s.execute("CREATE TABLE Quest(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT)");
-      s.execute("CREATE TABLE gameplay_import_state(source TEXT PRIMARY KEY,stamp TEXT)");
-      s.execute("CREATE TABLE stage_difficulty_rule(stage_id,difficulty,rule_value,source)");
-      s.execute("CREATE TABLE quest_stage_license_reward(quest_id,event,stage_id,difficulty,source)");
-      s.execute("CREATE TABLE stage_default_license(class_code,stage_id,difficulty,source,UNIQUE(class_code,stage_id,difficulty))");
+  private static void auditResourceUpdate(org.jfzr.data.Database db, Path dir, Path general)
+      throws Exception {
+    try (var connection = db.open();
+        var statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT)");
+      statement.execute("CREATE TABLE Quest(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT)");
+      statement.execute("CREATE TABLE gameplay_import_state(source TEXT PRIMARY KEY,stamp TEXT)");
+      statement.execute(
+          "CREATE TABLE stage_difficulty_rule(stage_id,difficulty,rule_value,source)");
+      statement.execute(
+          "CREATE TABLE quest_stage_license_reward(quest_id,event,stage_id,difficulty,source)");
+      statement.execute(
+          "CREATE TABLE "
+              + "stage_default_license(class_code,stage_id,difficulty,source,"
+              + "UNIQUE(class_code,stage_id,difficulty))");
     }
-    String entries = "<root><DefaultLicenses><item><StageId value='FixtureA'/><Difficulty value='NORMAL'/>"
-        + "</item></DefaultLicenses></root>";
+    String entries =
+        "<root><DefaultLicenses><item><StageId value='FixtureA'/><Difficulty value='NORMAL'/>"
+            + "</item></DefaultLicenses></root>";
     Files.writeString(general, entries);
     var stamp = Files.getLastModifiedTime(general);
     org.jfzr.data.StageLicenseRulesImporter.apply(db, dir.toString());
     Files.writeString(general, entries.replace("FixtureA", "FixtureB"));
     Files.setLastModifiedTime(general, stamp);
     org.jfzr.data.StageLicenseRulesImporter.apply(db, dir.toString());
-    try (var c = db.open(); var s = c.createStatement();
-         var r = s.executeQuery("SELECT count(*) FROM stage_default_license WHERE stage_id='FixtureB'")) {
-      if (!r.next() || r.getInt(1) != 1) throw new AssertionError("same-size, same-mtime new rule not imported");
+    try (var currentConnection = db.open();
+        var currentStatement = currentConnection.createStatement();
+        var currentRows =
+            currentStatement.executeQuery(
+                "SELECT count(*) FROM stage_default_license WHERE stage_id='FixtureB'")) {
+      if (!currentRows.next() || currentRows.getInt(1) != 1) {
+        throw new AssertionError("same-size, same-mtime new rule not imported");
+      }
     }
   }
 
@@ -138,8 +194,12 @@ public class RecoveryRegression {
       var accounts = new org.jfzr.data.dao.AccountDao(db);
       long owner = accounts.findOrCreate("fixture-owner", "").id();
       var characters = new org.jfzr.data.dao.CharacterDao(db);
-      var role = characters.create("fixture-owner", 0, "FixtureRole", 1, 7, new int[]{4}, new int[]{8});
-      if (role == null || role.level() != 7 || role.partHash()[0] != 4 || role.partColor()[0] != 8) {
+      var role =
+          characters.create("fixture-owner", 0, "FixtureRole", 1, 7, new int[] {4}, new int[] {8});
+      if (role == null
+          || role.level() != 7
+          || role.partHash()[0] != 4
+          || role.partColor()[0] != 8) {
         throw new AssertionError("character and appearance not committed together");
       }
       if (characters.create(owner, 1, "FixtureRole", 1) != null
@@ -150,187 +210,161 @@ public class RecoveryRegression {
       var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
       try {
         var gate = new java.util.concurrent.CyclicBarrier(2);
-        var results = pool.invokeAll(List.<java.util.concurrent.Callable<Boolean>>of(
-            () -> { gate.await(3, java.util.concurrent.TimeUnit.SECONDS); return characters.create(owner, 1, "FixtureTwin", 1) != null; },
-            () -> { gate.await(3, java.util.concurrent.TimeUnit.SECONDS); return characters.create(owner, 2, "FixtureTwin", 1) != null; }));
-        if (results.get(0).get().equals(results.get(1).get()) || characters.listByAccount(owner).size() != 2) {
-          throw new AssertionError("concurrent character creation did not choose exactly one winner");
+        var results =
+            pool.invokeAll(
+                List.<java.util.concurrent.Callable<Boolean>>of(
+                    () -> {
+                      gate.await(3, java.util.concurrent.TimeUnit.SECONDS);
+                      return characters.create(owner, 1, "FixtureTwin", 1) != null;
+                    },
+                    () -> {
+                      gate.await(3, java.util.concurrent.TimeUnit.SECONDS);
+                      return characters.create(owner, 2, "FixtureTwin", 1) != null;
+                    }));
+        if (results.get(0).get().equals(results.get(1).get())
+            || characters.listByAccount(owner).size() != 2) {
+          throw new AssertionError(
+              "concurrent character creation did not choose exactly one winner");
         }
-      } finally { pool.shutdownNow(); }
-      System.out.println("PASS: one-step character and appearance creation; name and slot collisions do not commit");
+      } finally {
+        pool.shutdownNow();
+      }
+      System.out.println(
+          "PASS: one-step character and appearance creation; name and slot collisions do not commit");
     }
   }
 
   private static void auditResourceEdges(Path nativeResource, Path dir) throws Exception {
-    var bounds = org.jfzr.data.dao.QuestRuntimeDao.class.getDeclaredMethod("questLevelBounds", String.class);
+    var bounds =
+        org.jfzr.data.dao.QuestRuntimeDao.class.getDeclaredMethod("questLevelBounds", String.class);
     bounds.setAccessible(true);
-    var accepted = (double[])bounds.invoke(null, "(1,75)");
-    if (!Arrays.equals(accepted, new double[]{1,75}) || bounds.invoke(null, "") != null) {
+    var accepted = (double[]) bounds.invoke(null, "(1,75)");
+    if (!Arrays.equals(accepted, new double[] {1, 75}) || bounds.invoke(null, "") != null) {
       throw new AssertionError("optional native quest level range");
     }
     for (String invalid : List.of("(1)", "(1,)", "(75,1)", "(NaN,75)", "(1,Infinity)", "(1,2,3)")) {
-      if (((double[])bounds.invoke(null, invalid)).length != 0) throw new AssertionError("quest accepted invalid range");
+      if (((double[]) bounds.invoke(null, invalid)).length != 0) {
+        throw new AssertionError("quest accepted invalid range");
+      }
     }
-    if (!Arrays.equals(org.jfzr.protocol.SdbSectorReader.parseVec("(1,-2.5,3)"), new double[]{1,-2.5,3})) {
+    if (!Arrays.equals(
+        org.jfzr.protocol.SdbSectorReader.parseVec("(1,-2.5,3)"), new double[] {1, -2.5, 3})) {
       throw new AssertionError("ordinary three-dimensional geometry changed");
     }
 
     var nativePricing = new org.jfzr.economy.SalvageFormulas(nativeResource);
     Path root = Files.createDirectory(dir.resolve("bom-pricing"));
-    Path f = Files.createDirectories(root.resolve("Common/Script/Formula"));
-    for (String name : List.of("PriceTable.lua", "GetPrice.lua", "GetDisassembleFee.lua", "GetDisassembleOutputId.lua")) {
-      byte[] src = Files.readAllBytes(nativeResource.resolve("Common/Script/Formula").resolve(name));
-      try (var out = Files.newOutputStream(f.resolve(name))) {
-        out.write(new byte[]{(byte)0xef,(byte)0xbb,(byte)0xbf}); out.write(src);
+    Path currentPath = Files.createDirectories(root.resolve("Common/Script/Formula"));
+    for (String name :
+        List.of(
+            "PriceTable.lua",
+            "GetPrice.lua",
+            "GetDisassembleFee.lua",
+            "GetDisassembleOutputId.lua")) {
+      byte[] src =
+          Files.readAllBytes(nativeResource.resolve("Common/Script/Formula").resolve(name));
+      try (var out = Files.newOutputStream(currentPath.resolve(name))) {
+        out.write(new byte[] {(byte) 0xef, (byte) 0xbb, (byte) 0xbf});
+        out.write(src);
       }
     }
     var bomPricing = new org.jfzr.economy.SalvageFormulas(root);
-    for (int level : new int[]{1,15,45,75}) for (String grade : List.of("LOW","MIDDLE","HIGH","RARE")) {
-      if (nativePricing.equipmentPrice(level,grade) != bomPricing.equipmentPrice(level,grade)) {
-        throw new AssertionError("BOM changed the installed formula price");
+    for (int level : new int[] {1, 15, 45, 75}) {
+      for (String grade : List.of("LOW", "MIDDLE", "HIGH", "RARE")) {
+        if (nativePricing.equipmentPrice(level, grade) != bomPricing.equipmentPrice(level, grade)) {
+          throw new AssertionError("BOM changed the installed formula price");
+        }
       }
     }
+
     auditLoadingTimeout();
     auditCreatingAppearance();
     auditReviewFixes(dir);
-    System.out.println("PASS: optional quest ranges, finite geometry, native formula BOM parity and two loading windows");
+    System.out.println(
+        "PASS: optional quest ranges, finite geometry, native formula BOM parity and two loading windows");
   }
 
   private static void auditReviewFixes(Path dir) throws Exception {
-    // 1. InventoryItemMetadataSync + EquipmentCodec: invalid persisted grade preserves original grade (no NPE)
-    //    AND positive enhanceLevel is preserved in rewritten 0xED8C packet.
-    Map<String, Object> itemMap = org.jfzr.protocol.NativeItemCodec.basic(
-        org.jfzr.protocol.ItemHash.of("TEST_SWORD"), 42L, 1, "RARE", 90.0f, 100.0f, Map.of("AttackPower", 50.0f), 0L, 0L);
-    byte[] packetBody = org.jfzr.protocol.ActorInventoryNativeCodec.encode(60812, Map.of(
-        "TabIndex", 0L, "ItemInfo", itemMap, "SlotIndex", 1L,
-        "DeltaStackCount", 0L, "ChangeReason", 0L, "OldItemId", ""));
-    var invalidGradeMeta = new org.jfzr.data.dao.EquipmentDao.InventoryMetadata(
-        "X".repeat(70), 65.5f, Map.of("AttackPower", 88.0f), 12);
-    byte[] patched = org.jfzr.protocol.InventoryItemMetadataSync.applyMetadata(packetBody, invalidGradeMeta);
-    var view = org.jfzr.protocol.EquipmentCodec.readInventoryItem(patched);
-    if (!"RARE".equals(view.grade()) || Math.abs(view.durability() - 65.5f) > 0.001f
-        || org.jfzr.protocol.EquipmentCodec.itemEnhanceLevel(patched, 6) != 12) {
-      throw new AssertionError("InventoryItemMetadataSync failed null-grade fallback or enhanceLevel preservation");
-    }
-    var nulGradeMeta = new org.jfzr.data.dao.EquipmentDao.InventoryMetadata(
-        "BAD\u0000GRADE", 70.0f, Map.of("AttackPower", 90.0f), 7);
-    byte[] patchedNul = org.jfzr.protocol.InventoryItemMetadataSync.applyMetadata(packetBody, nulGradeMeta);
-    if (!"RARE".equals(org.jfzr.protocol.EquipmentCodec.readInventoryItem(patchedNul).grade())
-        || org.jfzr.protocol.EquipmentCodec.itemEnhanceLevel(patchedNul, 6) != 7) {
-      throw new AssertionError("InventoryItemMetadataSync failed NUL-grade fallback");
-    }
+    verifyInventoryRewrite();
 
-    // 2. EquipmentDao.inventoryMetadata(Connection, ...) must NOT acquire EquipmentDao monitor
-    //    (prevents AB-BA deadlock when called inside SQLite BEGIN IMMEDIATE by RebuyWire / BuyBackSync).
-    try (var lockDb = new org.jfzr.data.Database(dir.resolve("dao-lock-order.sqlite").toString())) {
-      lockDb.applySchema();
-      try (var initConn = lockDb.open(); var st = initConn.createStatement()) {
-        st.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY, character_id INTEGER, tab INTEGER, item_id TEXT, grade TEXT, durability REAL, equipped INTEGER, enhance_level INTEGER)");
-        st.execute("CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ItemLevel INTEGER, EquipInfo_EquipPart TEXT, src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT)");
-        st.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
-      }
-      var dao = new org.jfzr.data.dao.EquipmentDao(lockDb);
-      var locked = new java.util.concurrent.CountDownLatch(1);
-      var release = new java.util.concurrent.CountDownLatch(1);
-      Thread holder = new Thread(() -> {
-        synchronized (dao) {
-          locked.countDown();
-          try { release.await(5, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
-        }
-      }, "dao-monitor-holder");
-      holder.start();
-      if (!locked.await(2, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("monitor holder did not start");
-      var pool = java.util.concurrent.Executors.newSingleThreadExecutor();
-      try {
-        var future = pool.submit(() -> {
-          try (var c = lockDb.open(); var tx = new org.jfzr.feature.WriteTxn(c)) {
-            var meta = dao.inventoryMetadata(c, 1L, 999L, 0, 12345);
-            tx.commit();
-            return meta == null;
-          }
-        });
-        if (!Boolean.TRUE.equals(future.get(2, java.util.concurrent.TimeUnit.SECONDS))) {
-          throw new AssertionError("unexpected metadata row in empty fixture");
-        }
-      } finally {
-        release.countDown();
-        pool.shutdownNow();
-        holder.join(2000);
-      }
-    }
+    verifyInventoryLockOrder(dir);
 
-    // 3. SalvageFormulas supports solo overlay Lua syntax (table literals, local function, tonumber, tostring).
-    Path overlayRoot = Files.createDirectory(dir.resolve("overlay-lua-pricing"));
-    Path overlayFormulas = Files.createDirectories(overlayRoot.resolve("Common/Script/Formula"));
-    Files.writeString(overlayFormulas.resolve("PriceTable.lua"),
-        "ItemPriceRateByGrade = {}; EquipmentPrice = {}; CommonItemPrice = {};\n"
-        + "ItemPriceRateByGrade[\"LOW\"] = 1; ItemPriceRateByGrade[\"RARE\"] = 2; ItemPriceRateByGrade[\"LEGENDARY\"] = 2.5;\n"
-        + "EquipmentPrice[65] = 1000; CommonItemPrice[1] = 5; CommonItemPrice[65] = 300;\n", StandardCharsets.UTF_8);
-    Files.writeString(overlayFormulas.resolve("GetPrice.lua"),
-        "local grades={MIDDLE=2,HIGH=3,RARE=4,LEGENDARY=5}\n"
-        + "local categories={COMMON=1,EQUIPMENT=2}\n"
-        + "function GetSellPrice(itemLevel,itemGrade,priceCategory)\n"
-        + "  local level=math.max(1,math.min(150,math.floor(tonumber(itemLevel) or 1)))\n"
-        + "  return level*(grades[string.upper(tostring(itemGrade or \"\"))] or 1)*(categories[string.upper(tostring(priceCategory or \"\"))] or 0)\n"
-        + "end\n", StandardCharsets.UTF_8);
-    Files.writeString(overlayFormulas.resolve("GetDisassembleFee.lua"),
-        "local function has(id, fragment) return string.find(id, fragment) ~= nil end\n"
-        + "local function tier(id, a) if has(id, \"_1\") then return a end end\n"
-        + "function GetDisassembleFee(id, level, grade)\n"
-        + "  local u = tier(id, 10)\n"
-        + "  if u then return math.floor(CommonItemPrice[1]) * u end\n"
-        + "  return math.max(1, math.floor(EquipmentPrice[level] * 0.3))\n"
-        + "end\n", StandardCharsets.UTF_8);
-    Files.writeString(overlayFormulas.resolve("GetDisassembleOutputId.lua"),
-        "function GetDisassembleOutputId(id, level, grade, tab, part) return \"Shard_\" .. grade end\n", StandardCharsets.UTF_8);
-    var parsedOverlay = new org.jfzr.economy.SalvageFormulas(overlayRoot);
-    if (parsedOverlay.equipmentPrice(15, "RARE") != 120.0 || parsedOverlay.equipmentPrice(10, "LOW") != 20.0) {
-      throw new AssertionError("overlay GetSellPrice evaluation mismatch");
-    }
-    var q1 = parsedOverlay.quote("Box_1", 65, "RARE", "EQUIPMENT_TAB", "MAIN_WEAPON", new java.util.Random(1));
-    var q2 = parsedOverlay.quote("Sword", 65, "RARE", "EQUIPMENT_TAB", "MAIN_WEAPON", new java.util.Random(1));
-    if (q1.fee() != 50 || q2.fee() != 300 || !"Shard_RARE".equals(q1.outputKey())) {
-      throw new AssertionError("overlay GetDisassembleFee evaluation mismatch: " + q1 + " / " + q2);
-    }
-    System.out.println("PASS: inventory grade/enhance preservation, EquipmentDao lock-order freedom, and overlay Lua formulas");
+    verifyOverlayLuaPricing(dir);
+    System.out.println(
+        "PASS: inventory grade/enhance preservation, EquipmentDao lock-order freedom, and overlay Lua formulas");
   }
 
   private static void auditCreatingAppearance() {
     String name = "LocalFixture";
-    var out = new PacketWriter().bytes(RoleListBuilder.wstr(name)).u32(1).u32(12)
-        .fieldTag("CustomizingData").fieldTag("Apple::CustomizingData").fieldTag("CustomizingPartDatas")
-        .u16(14652).u32(2);
+    var out =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr(name))
+            .u32(1)
+            .u32(12)
+            .fieldTag("CustomizingData")
+            .fieldTag("Apple::CustomizingData")
+            .fieldTag("CustomizingPartDatas")
+            .u16(14652)
+            .u32(2);
     String[] parts = {"EYE", "HEAD"};
-    for (int i=0; i<parts.length; i++) {
-      out.fieldTag("item_"+i).fieldTag("Apple::CustomizingData::CustomizingPartData")
-          .bytes(RoleListBuilder.wstr(parts[i])).u8(8+i).u8(2+i).u8(4+i);
+    for (int i = 0; i < parts.length; i++) {
+      out.fieldTag("item_" + i)
+          .fieldTag("Apple::CustomizingData::CustomizingPartData")
+          .bytes(RoleListBuilder.wstr(parts[i]))
+          .u8(8 + i)
+          .u8(2 + i)
+          .u8(4 + i);
     }
     byte[] body = out.u32(7).toByteArray();
-    if (PlayerManagement.parseClassType(body,name)!=12
-        || !Arrays.equals(PlayerManagement.parseAppearance(body,name),new int[]{9,0,0,0,0,0,8})
-        || !Arrays.equals(PlayerManagement.parseAppearanceColors(body,name),new int[]{0x503,0,0,0,0,0,0x402})) {
-      throw new AssertionError("native mesh/color must identify the actual selected part, not an item tag");
+    if (PlayerManagement.parseClassType(body, name) != 12
+        || !Arrays.equals(
+            PlayerManagement.parseAppearance(body, name), new int[] {9, 0, 0, 0, 0, 0, 8})
+        || !Arrays.equals(
+            PlayerManagement.parseAppearanceColors(body, name),
+            new int[] {0x503, 0, 0, 0, 0, 0, 0x402})) {
+      throw new AssertionError(
+          "native mesh/color must identify the actual selected part, not an item tag");
     }
-    var ui=PlayerManagement.parseCustomizing(body,name);
-    if (ui==null || ui.skinIndex()!=7) throw new AssertionError("native skin changed");
-    System.out.println("PASS: native character creation retains distinct mesh and color selections");
+    var ui = PlayerManagement.parseCustomizing(body, name);
+    if (ui == null || ui.skinIndex() != 7) {
+      throw new AssertionError("native skin changed");
+    }
+
+    System.out.println(
+        "PASS: native character creation retains distinct mesh and color selections");
   }
 
   private static void auditLoadingTimeout() throws Exception {
     var gate = new org.jfzr.protocol.LoadingGate();
-    if (org.jfzr.protocol.LoadingGate.MODE != org.jfzr.protocol.LoadingGate.Mode.SUSPEND) return;
+    if (org.jfzr.protocol.LoadingGate.MODE != org.jfzr.protocol.LoadingGate.Mode.SUSPEND) {
+      return;
+    }
+
     int op = org.jfzr.protocol.LoadingGate.GATED_OPS.iterator().next();
-    var session = new org.jfzr.session.Session("test-only",null,null);
+    var session = new org.jfzr.session.Session("test-only", null, null);
     var opened = gate.getClass().getDeclaredField("openedAt");
     opened.setAccessible(true);
     var observed = new java.util.ArrayList<Integer>();
-    org.jfzr.protocol.LoadingGate.Sender sink = (s,o,b) -> observed.add((int)b[0]);
-    if (!gate.open("stage-1") || !gate.intercept(op,new byte[]{1})) throw new AssertionError("open stage");
-    opened.setLong(gate,0);
-    if (gate.close(session,sink,"expired")!=0 || !observed.isEmpty()) throw new AssertionError("expired flush");
-    gate.open("stage-2"); gate.intercept(op,new byte[]{2}); opened.setLong(gate,0);
-    if (!gate.open("stage-3") || !gate.intercept(op,new byte[]{3}) || gate.close(session,sink,"ready")!=1
-        || !observed.equals(List.of(3))) throw new AssertionError("stage loaded an earlier window");
+    org.jfzr.protocol.LoadingGate.Sender sink =
+        (clientSession, o, inputPayload) -> observed.add((int) inputPayload[0]);
+    if (!gate.open("stage-1") || !gate.intercept(op, new byte[] {1})) {
+      throw new AssertionError("open stage");
+    }
+
+    opened.setLong(gate, 0);
+    if (gate.close(session, sink, "expired") != 0 || !observed.isEmpty()) {
+      throw new AssertionError("expired flush");
+    }
+
+    gate.open("stage-2");
+    gate.intercept(op, new byte[] {2});
+    opened.setLong(gate, 0);
+    if (!gate.open("stage-3")
+        || !gate.intercept(op, new byte[] {3})
+        || gate.close(session, sink, "ready") != 1
+        || !observed.equals(List.of(3))) {
+      throw new AssertionError("stage loaded an earlier window");
+    }
   }
 
   private static void auditMigrationRegression(Path nativeResource) throws Exception {
@@ -346,30 +380,53 @@ public class RecoveryRegression {
       auditFirstLogin(db);
       org.jfzr.data.StageCombatPowerMigration.apply(db, nativeResource.toString());
       org.jfzr.data.StageCombatPowerMigration.apply(db, nativeResource.toString());
-      try (var c = db.open(); var s = c.createStatement();
-           var rs = s.executeQuery("SELECT (SELECT COUNT(*) FROM stage_combat_power_import_state),"
-               + "(SELECT value FROM stage_combat_power_setting WHERE key='primary_linear'),"
-               + "(SELECT value FROM stage_combat_power_setting WHERE key='primary_step_bonus'),"
-               + "(SELECT COUNT(*) FROM stage_combat_power_critical_requirement)")) {
-        if (!rs.next() || rs.getInt(1) != 1 || rs.getDouble(2) != (double) 5e-4F
-            || rs.getDouble(3) != (double) 0.03F || rs.getInt(4) == 0) throw new AssertionError("cold combat curve");
+      try (var connection = db.open();
+          var statement = connection.createStatement();
+          var rs =
+              statement.executeQuery(
+                  "SELECT (SELECT COUNT(*) FROM stage_combat_power_import_state),"
+                      + "(SELECT value FROM stage_combat_power_setting WHERE key='primary_linear'),"
+                      + "(SELECT value FROM stage_combat_power_setting WHERE key='primary_step_bonus'),"
+                      + "(SELECT COUNT(*) FROM stage_combat_power_critical_requirement)")) {
+        if (!rs.next()
+            || rs.getInt(1) != 1
+            || rs.getDouble(2) != (double) 5e-4F
+            || rs.getDouble(3) != (double) 0.03F
+            || rs.getInt(4) == 0) {
+          throw new AssertionError("cold combat curve");
+        }
       }
       Path formulas = Files.createDirectories(dir.resolve("Common/Script/Formula"));
-      Path general = Files.createDirectories(dir.resolve("Common/Database")).resolve("GeneralInfo_CN.xml");
-      Files.writeString(general, "<root><GeneralInfo><StageLevelDiffExpRates/>"
-          + "<StageLevelDiffExpRateLimit value='(0,1)'/><StageLevelDiffExpLimit value='(1,1000)'/>"
-          + "<DeadPlayerGetExpRate value='1'/></GeneralInfo></root>");
-      Files.writeString(formulas.resolve("NpcStatus.lua"), "\ufeffNpcStatus[\"Exp\"][1] = 47;\n", StandardCharsets.UTF_16LE);
+      Path general =
+          Files.createDirectories(dir.resolve("Common/Database")).resolve("GeneralInfo_CN.xml");
+      Files.writeString(
+          general,
+          "<root><GeneralInfo><StageLevelDiffExpRates/>"
+              + "<StageLevelDiffExpRateLimit value='(0,1)'/><StageLevelDiffExpLimit value='(1,1000)'/>"
+              + "<DeadPlayerGetExpRate value='1'/></GeneralInfo></root>");
+      Files.writeString(
+          formulas.resolve("NpcStatus.lua"),
+          "\ufeffNpcStatus[\"Exp\"][1] = 47;\n",
+          StandardCharsets.UTF_16LE);
       org.jfzr.data.MonsterExperienceMigration.apply(db, dir.toString());
-      try (var c = db.open(); var s = c.createStatement();
-           var rs = s.executeQuery("SELECT base_exp FROM monster_exp_curve WHERE level=1")) {
-        if (!rs.next() || rs.getLong(1) != 47 || rs.next()) throw new AssertionError("UTF-16 level XP");
+      try (var currentConnection = db.open();
+          var currentStatement = currentConnection.createStatement();
+          var rs =
+              currentStatement.executeQuery(
+                  "SELECT base_exp FROM monster_exp_curve WHERE level=1")) {
+        if (!rs.next() || rs.getLong(1) != 47 || rs.next()) {
+          throw new AssertionError("UTF-16 level XP");
+        }
       }
       auditResourceUpdate(db, dir, general);
-      System.out.println("PASS: same-size resource update, safe config defaults, cold combat import/restart and UTF-16 NPC experience");
+      System.out.println(
+          "PASS: same-size resource update, safe config defaults, cold combat "
+              + "import/restart and UTF-16 NPC experience");
     } finally {
       try (var paths = Files.walk(dir)) {
-        for (Path file : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(file);
+        for (Path file : paths.sorted(Comparator.reverseOrder()).toList()) {
+          Files.delete(file);
+        }
       }
     }
   }
@@ -377,87 +434,74 @@ public class RecoveryRegression {
   private static void auditSdbAndLocale(Path dir) throws Exception {
     var catalog = Files.createDirectory(dir.resolve("sdb"));
     var xml = catalog.resolve("one.xml");
-    String item = "<root><item type='Game::Sample'><Id value='one'/><NewField value='7'/></item></root>";
+    String item =
+        "<root><item type='Game::Sample'><Id value='one'/><NewField value='7'/></item></root>";
     Files.writeString(xml, item);
-    try (var db = new org.jfzr.data.Database(dir.resolve("catalog.sqlite").toString()); var c = db.open(); var q = c.createStatement()) {
-      q.execute("CREATE TABLE Sample(row_id INTEGER PRIMARY KEY,src_file,_parent_type,_parent_row_id,_ordinal,Id)");
-      q.execute("INSERT INTO Sample VALUES(1,'elsewhere.xml','Game::Parent','9','0','original')");
-      var importer = new org.jfzr.data.sdb.SdbImporter(db);
-      importer.importAll(catalog); importer.importAll(catalog);
-      try (var r = q.executeQuery("SELECT count(*),max(NewField) FROM Sample")) {
-        if (!r.next() || r.getInt(1) != 2 || !"7".equals(r.getString(2))) throw new AssertionError("catalog idempotence/columns");
-      }
-      Files.writeString(xml, item.replace("one", "updated"));
-      try { importer.importAll(catalog); throw new AssertionError("changed input must not silently renumber static rows"); }
-      catch (IllegalStateException expected) { if (expected.getCause() == null) throw expected; }
-      Files.writeString(xml, item);
-      Files.writeString(catalog.resolve("two.xml"), item.substring(0, item.length() - 5));
-      try { importer.importAll(catalog); throw new AssertionError("invalid source must not be published as successful"); }
-      catch (IllegalStateException expected) { if (expected.getCause() == null) throw expected; }
-      try (var r = q.executeQuery("SELECT count(*) FROM Sample")) {
-        if (!r.next() || r.getInt(1) != 2) throw new AssertionError("partial import");
-      }
-      Files.delete(catalog.resolve("two.xml"));
-      Files.writeString(catalog.resolve("fields.xml"), "<root><item type='Game::Extra'><Name-X value='first'/>"
-          + "<Name_X value='second'/><Alias value='a'/></item><item type='Game::extra'><alias value='b'/></item></root>");
-      String mixed = "<?xml version='1.0' encoding='utf-8'?><root><item type='Game::MixedBOM'><Id value='read'/></item></root>";
-      byte[] encoded = ("\ufeff" + mixed).getBytes(StandardCharsets.UTF_16LE);
-      Files.write(catalog.resolve("mixed.xml"), encoded);
-      importer.importAll(catalog); importer.importAll(catalog);
-      try (var r=q.executeQuery("SELECT Name_X,Name_X_2,Alias,alias_2 FROM Extra ORDER BY row_id")) {
-        if (!r.next() || !"first".equals(r.getString(1)) || !"second".equals(r.getString(2)) || !"a".equals(r.getString(3))
-            || !r.next() || !"b".equals(r.getString(4)) || r.next()) throw new AssertionError("mapped source fields lost or merged");
-      }
+    try (var db = new org.jfzr.data.Database(dir.resolve("catalog.sqlite").toString());
+        var connection = db.open();
+        var statement = connection.createStatement()) {
+      verifySdbImport(db, statement, catalog, xml, item);
       var links = new org.jfzr.data.sdb.RelationBuilder(db);
-      Method refresh = links.getClass().getDeclaredMethod("buildParentTable", int[].class);
-      refresh.setAccessible(true); refresh.invoke(links, new int[2]);
-      q.execute("UPDATE Sample SET _parent_table='curated' WHERE Id='original'");
-      q.execute("INSERT INTO Sample(src_file,_parent_type,_parent_row_id,Id) VALUES('another.xml','Game::Parent','9','new')");
-      refresh.invoke(links, new int[2]);
-      try (var r = q.executeQuery("SELECT Id,_parent_table FROM Sample WHERE Id IN ('original','new') ORDER BY Id")) {
-        if (!r.next() || !"Parent".equals(r.getString(2)) || !r.next() || !"curated".equals(r.getString(2)))
-          throw new AssertionError("incremental parent mappings");
-      }
-      Method view = links.getClass().getDeclaredMethod("replaceView", java.sql.Connection.class, String.class, String.class);
-      view.setAccessible(true);
-      view.invoke(null, c, "local_view", "CREATE VIEW local_view AS SELECT 7 AS x");
-      try { view.invoke(null,c,"local_view","CREATE VIEW local_view AS"); throw new AssertionError("invalid view"); }
-      catch (java.lang.reflect.InvocationTargetException e) { if (!(e.getCause() instanceof java.sql.SQLException)) throw e; }
-      try (var r = q.executeQuery("SELECT x FROM local_view")) {
-        if (!r.next() || r.getInt(1)!=7) throw new AssertionError("previous working view lost");
-      }
-      var alter = org.jfzr.data.GameplayMigration.class.getDeclaredMethod("ensureTextColumn",java.sql.Connection.class,String.class,String.class);
-      alter.setAccessible(true); alter.invoke(null,c,"Sample","new_col"); alter.invoke(null,c,"Sample","new_col");
-      try { alter.invoke(null,c,"missing_table","new_col"); throw new AssertionError("missing table hidden"); }
-      catch (java.lang.reflect.InvocationTargetException e) { if (!(e.getCause() instanceof java.sql.SQLException)) throw e; }
+      verifySdbParentLinks(links, statement);
+      verifySdbDdl(links, connection, statement);
     }
     var root = Files.createDirectory(dir.resolve("locale"));
-    var file = Files.createDirectories(root.resolve("Common/Database")).resolve("FontConfig_zh-Hans.txt");
+    var file =
+        Files.createDirectories(root.resolve("Common/Database")).resolve("FontConfig_zh-Hans.txt");
     org.jfzr.data.Locale.preloadAsync(root.toString());
     org.jfzr.data.Locale.size(); // waits for deliberately missing first load
-    Files.writeString(file,"tr \"test.key\" = \"fixture translation\"\n");
+    Files.writeString(file, "tr \"test.key\" = \"fixture translation\"\n");
     org.jfzr.data.Locale.load(root.toString());
-    if (!"fixture translation".equals(org.jfzr.data.Locale.zh("test.key"))) throw new AssertionError("locale retry");
-    System.out.println("PASS: SDB idempotence, safe schema growth, atomic import/views, incremental links, DDL errors and locale retry");
+    if (!"fixture translation".equals(org.jfzr.data.Locale.zh("test.key"))) {
+      throw new AssertionError("locale retry");
+    }
+
+    System.out.println(
+        "PASS: SDB idempotence, safe schema growth, atomic import/views, "
+            + "incremental links, DDL errors and locale retry");
   }
 
   private static void auditInputDefaults(Path dir) throws Exception {
-    try (var db = new org.jfzr.data.Database(dir.resolve("input-defaults.sqlite").toString()); var c = db.open(); var q = c.createStatement()) {
-      q.execute("CREATE TABLE account_protocol_option(id INTEGER PRIMARY KEY,json_value TEXT,source TEXT,updated_at TEXT)");
+    try (var db = new org.jfzr.data.Database(dir.resolve("input-defaults.sqlite").toString());
+        var connection = db.open();
+        var statement = connection.createStatement()) {
+      statement.execute(
+          "CREATE TABLE account_protocol_option(id INTEGER PRIMARY KEY,json_value"
+              + " TEXT,source TEXT,updated_at TEXT)");
       var known = "native 00B977A0 + OptionController SetDefaultCommands";
-      try (var add = c.prepareStatement("INSERT INTO account_protocol_option VALUES(?,?,?,NULL)")) {
-        var rows = List.of("{}", "{\"IC\":{\"Commands\":[]}}", "{\"IC\":{\"Commands\":[2]}}", "{\"IC\":1}", "malformed");
-        for (int i=0;i<rows.size();i++) {
-          add.setInt(1,i);add.setString(2,rows.get(i));add.setString(3,known);add.executeUpdate();
+      try (var add =
+          connection.prepareStatement("INSERT INTO account_protocol_option VALUES(?,?,?,NULL)")) {
+        var rows =
+            List.of(
+                "{}",
+                "{\"IC\":{\"Commands\":[]}}",
+                "{\"IC\":{\"Commands\":[2]}}",
+                "{\"IC\":1}",
+                "malformed");
+        for (int i = 0; i < rows.size(); i++) {
+          add.setInt(1, i);
+          add.setString(2, rows.get(i));
+          add.setString(3, known);
+          add.executeUpdate();
         }
       }
-      Method normalize = org.jfzr.data.InputCommandMigration.class.getDeclaredMethod("normalizeMissingCommands",java.sql.Connection.class,String.class);
-      normalize.setAccessible(true); normalize.invoke(null,c,"[7]");
-      try (var r=q.executeQuery("SELECT id,json_value,source FROM account_protocol_option ORDER BY id")) {
-        for(int i=0;i<5;i++) {
-          if (!r.next()) throw new AssertionError("missing setting");
-          boolean changed=!known.equals(r.getString(3));
-          if (changed!=(i<2) || (changed&&!r.getString(2).contains("[7]"))) throw new AssertionError("setting "+i);
+      Method normalize =
+          org.jfzr.data.InputCommandMigration.class.getDeclaredMethod(
+              "normalizeMissingCommands", java.sql.Connection.class, String.class);
+      normalize.setAccessible(true);
+      normalize.invoke(null, connection, "[7]");
+      try (var currentRows =
+          statement.executeQuery(
+              "SELECT id,json_value,source FROM account_protocol_option ORDER BY id")) {
+        for (int i = 0; i < 5; i++) {
+          if (!currentRows.next()) {
+            throw new AssertionError("missing setting");
+          }
+
+          boolean changed = !known.equals(currentRows.getString(3));
+          if (changed != (i < 2) || (changed && !currentRows.getString(2).contains("[7]"))) {
+            throw new AssertionError("setting " + i);
+          }
         }
       }
     }
@@ -465,51 +509,30 @@ public class RecoveryRegression {
 
   private static void auditStageCatalog(Path dir) throws Exception {
     try (var db = new org.jfzr.data.Database(dir.resolve("stage-catalog.sqlite").toString())) {
-      try (var c = db.open(); var stmt = c.createStatement()) {
-        for (String ddl : List.of("game_character(id,level,class_id)", "ClassInfo(row_id,Id,ClassType)",
-            "stage_default_license(class_code,stage_id,difficulty,source)", "gameplay_setting(key,value)",
-            "StageInfo(row_id,Id,StageType,MinimumLevelToGetLicense,OpenAllDifficultiesByLevelUp)",
-            "stage_difficulty_rule(stage_id,difficulty)", "stage_difficulty_enum(name,wire_value)",
-            "quest_stage_license_reward(stage_id,difficulty,quest_id,event)", "character_quest_history(character_id,quest_id)",
-            "character_quest(character_id,quest_id,state)",
-            "character_stage_license(character_id,stage_id,difficulty,oid,license_type,source,PRIMARY KEY(character_id,stage_id,difficulty))")) {
-          stmt.execute("CREATE TABLE " + ddl);
-        }
-        stmt.execute("INSERT INTO game_character VALUES(101,1,1),(102,75,1)");
-        stmt.execute("INSERT INTO ClassInfo VALUES(1,'fixture',1)");
-        stmt.execute("INSERT INTO gameplay_setting VALUES('stage_license.level_unlock','true')");
-        stmt.execute("INSERT INTO StageInfo VALUES(1,'all','STAGE','75','true'),(2,'first','STAGE','75',NULL)");
-        stmt.execute("INSERT INTO stage_difficulty_enum VALUES('NORMAL',0),('HARD',1),('EXPERT',2)");
-        stmt.execute("INSERT INTO stage_difficulty_rule SELECT Id,name FROM StageInfo CROSS JOIN stage_difficulty_enum");
-      }
+      createStageCatalog(db);
       var dao = new org.jfzr.data.dao.StageLicenseDao(db);
-      if (!dao.refresh(101).isEmpty()) throw new AssertionError("early level unlock");
-      var queue = java.util.concurrent.Executors.newFixedThreadPool(4);
-      var barrier = new java.util.concurrent.CyclicBarrier(4);
-      try {
-        var futures = new ArrayList<java.util.concurrent.Future<?>>();
-        for (int i = 0; i < 4; i++) futures.add(queue.submit(() -> { barrier.await(); return dao.refresh(102); }));
-        for (var f : futures) f.get(8, java.util.concurrent.TimeUnit.SECONDS);
-      } finally { queue.shutdownNow(); }
-      try (var c = db.open(); var st = c.createStatement();
-           var rs = st.executeQuery("SELECT stage_id,difficulty FROM character_stage_license ORDER BY stage_id,difficulty")) {
+      if (!dao.refresh(101).isEmpty()) {
+        throw new AssertionError("early level unlock");
+      }
+
+      refreshStageLicensesConcurrently(dao);
+      try (var currentConnection = db.open();
+          var st = currentConnection.createStatement();
+          var rs =
+              st.executeQuery(
+                  "SELECT stage_id,difficulty FROM character_stage_license ORDER BY stage_id,difficulty")) {
         var actual = new ArrayList<String>();
-        while (rs.next()) actual.add(rs.getString(1) + ":" + rs.getString(2));
-        if (!actual.equals(List.of("all:EXPERT","all:HARD","all:NORMAL","first:NORMAL"))) throw new AssertionError(actual);
+        while (rs.next()) {
+          actual.add(rs.getString(1) + ":" + rs.getString(2));
+        }
+
+        if (!actual.equals(List.of("all:EXPERT", "all:HARD", "all:NORMAL", "first:NORMAL"))) {
+          throw new AssertionError(actual);
+        }
       }
-      var settlement = new org.jfzr.data.dao.StageSettlementDao(db, new java.util.Random(42));
-      var value = org.jfzr.data.dao.QuestRulesDao.parse("<item><RandomDropInfo><DropCount value='1'/>"
-          + "<DropInfos><item><Probability value='1'/><Id value='synthetic'/><DropCount value='(0,0)'/>"
-          + "</item></DropInfos></RandomDropInfo></item>");
-      var sample = settlement.getClass().getDeclaredMethod("sample", java.sql.Connection.class,
-          org.jfzr.data.dao.QuestRulesDao.Value.class, String.class, int.class, String.class, String.class, int.class, long.class);
-      sample.setAccessible(true);
-      try (var c = db.open()) {
-        var reward = (org.jfzr.data.dao.StageSettlementDao.Reward) sample.invoke(settlement, c, value,
-            "fixture", 1, "NORMAL", "NORMAL", 0, 102L);
-        if (!"NONE".equals(reward.kind()) || reward.count() != 0) throw new AssertionError("zero quantity card");
-      }
-      System.out.println("PASS: four concurrent license refreshes; threshold, all difficulties, single unlock, zero-item card");
+      verifyZeroQuantityStageReward(db);
+      System.out.println(
+          "PASS: four concurrent license refreshes; threshold, all difficulties, single unlock, zero-item card");
     }
   }
 
@@ -519,105 +542,84 @@ public class RecoveryRegression {
     Method choose = type.getDeclaredMethod("choose", List.class);
     range.setAccessible(true);
     choose.setAccessible(true);
-    if (!Arrays.equals((int[]) range.invoke(null, "17"), new int[]{17, 17})
-        || !Arrays.equals((int[]) range.invoke(null, "(2,4)"), new int[]{2, 4})) {
+    if (!Arrays.equals((int[]) range.invoke(null, "17"), new int[] {17, 17})
+        || !Arrays.equals((int[]) range.invoke(null, "(2,4)"), new int[] {2, 4})) {
       throw new AssertionError("ordinary drop range");
     }
     for (String bad : List.of("-1", "1000001", "NaN", "(0,Infinity)")) {
-      try { range.invoke(null, bad); throw new AssertionError("expected rejected drop bound"); }
-      catch (java.lang.reflect.InvocationTargetException e) {
-        if (!(e.getCause() instanceof IllegalArgumentException)) throw e;
+      try {
+        range.invoke(null, bad);
+        throw new AssertionError("expected rejected drop bound");
+      } catch (java.lang.reflect.InvocationTargetException invocationTargetException) {
+        if (!(invocationTargetException.getCause() instanceof IllegalArgumentException)) {
+          throw invocationTargetException;
+        }
       }
     }
-    var dao = new org.jfzr.data.dao.MonsterLootDao(null, new java.util.Random() {
-      @Override public double nextDouble() { return Math.nextDown(1.0); }
-    });
+    var dao =
+        new org.jfzr.data.dao.MonsterLootDao(
+            null,
+            new java.util.Random() {
+              @Override
+              public double nextDouble() {
+                return Math.nextDown(1.0);
+              }
+            });
     if ((int) choose.invoke(dao, List.of(Double.MIN_VALUE, 0.0)) != 0
         || (int) choose.invoke(dao, List.of(0.0, 2.0, 0.0)) != 1) {
       throw new AssertionError("positive weight only");
     }
-    try { choose.invoke(dao, List.of(Double.MAX_VALUE, Double.MAX_VALUE)); throw new AssertionError(); }
-    catch (java.lang.reflect.InvocationTargetException e) {
-      if (!(e.getCause() instanceof IllegalArgumentException)) throw e;
+    try {
+      choose.invoke(dao, List.of(Double.MAX_VALUE, Double.MAX_VALUE));
+      throw new AssertionError();
+    } catch (java.lang.reflect.InvocationTargetException currentInvocationTargetException) {
+      if (!(currentInvocationTargetException.getCause() instanceof IllegalArgumentException)) {
+        throw currentInvocationTargetException;
+      }
     }
     System.out.println("PASS: ordinary loot ranges, config limits and zero-weight tails");
   }
 
   private static int ledgerValue(org.jfzr.data.Database db, String sql) throws Exception {
-    try (var c = db.open(); var q = c.createStatement(); var r = q.executeQuery(sql)) {
-      if (!r.next()) throw new AssertionError("No fixture result");
-      return r.getInt(1);
+    try (var connection = db.open();
+        var statement = connection.createStatement();
+        var currentRows = statement.executeQuery(sql)) {
+      if (!currentRows.next()) {
+        throw new AssertionError("No fixture result");
+      }
+
+      return currentRows.getInt(1);
     }
   }
 
   private static void auditCommerce(Path dir) throws Exception {
     var db = new org.jfzr.data.Database(dir.resolve("ledger.db").toString());
     try (db) {
-      try (var c = db.open(); var q = c.createStatement()) {
-        for (String sql : List.of(
-            "CREATE TABLE account(id INTEGER PRIMARY KEY,cash_point INTEGER)",
-            "CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,revive_stone_daily INTEGER,revive_daily_date TEXT,daily_time TEXT)",
-            "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY,item_row_id INTEGER,item_id TEXT,category TEXT,price_point INTEGER,on_shelf INTEGER,purchase_limit INTEGER,memo TEXT)",
-            "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,vip_point INTEGER DEFAULT 0,vip_step INTEGER DEFAULT 1,last_daily_grant TEXT,noble_ticket_expire TEXT,membership_expire TEXT,updated_at TEXT)",
-            "CREATE TABLE character_cash_storage(character_id INTEGER,item_row_id INTEGER,item_id TEXT,product_id TEXT,status TEXT,tab TEXT,slot_index INTEGER,stack_count INTEGER)",
-            "CREATE TABLE cash_purchase_log(account_id INTEGER,character_id INTEGER,product_id TEXT,price_point INTEGER,cash_point_after INTEGER,result TEXT)",
-            "INSERT INTO account VALUES(1,12)",
-            "INSERT INTO game_character VALUES(7,1,1,NULL,NULL)",
-            "INSERT INTO cash_product VALUES('gear',15,'fixture','GEAR',3,1,1,NULL),('month',0,'fixture','MEMBERSHIP',4,1,0,'30')",
-            "CREATE TRIGGER fixture_disk_error BEFORE INSERT ON character_cash_storage BEGIN SELECT RAISE(ABORT,'fixture storage offline'); END")) {
-          q.execute(sql);
-        }
-      }
-      try (var c = db.open(); var q = c.createStatement()) {
-        q.execute("ALTER TABLE game_character ADD COLUMN level INTEGER DEFAULT 43");
-        q.execute("CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Level TEXT,IsStageLevelByPlayer TEXT)");
-        q.execute("INSERT INTO StageInfo VALUES(1,'scaled','30','true'),(2,'fixed','30',NULL)");
-        q.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY,value TEXT)");
-      }
-      var stages = new org.jfzr.data.dao.StageInfoDao(db);
-      if (stages.effectiveStageLevel("scaled",7)!=43 || stages.effectiveStageLevel("fixed",7)!=30
-          || stages.optionalSetting("stage.quick_service_npc")!=null) throw new AssertionError("incorrect stage source");
-      try { stages.effectiveStageLevel("scaled",14); throw new AssertionError("Scaled unknown role accepted"); }
-      catch (IllegalStateException expected) { /* missing character must not become a level-0 role */ }
+      createCommerceFixtures(db);
       var dao = new org.jfzr.feature.FeatureDb(db);
       var service = new org.jfzr.feature.FeatureService(dao);
       try {
         service.purchase(1, 7, "gear");
         throw new AssertionError("Expected delivery failure");
       } catch (IllegalStateException expected) {
-        if (!(expected.getCause() instanceof java.sql.SQLException)) throw expected;
+        if (!(expected.getCause() instanceof java.sql.SQLException)) {
+          throw expected;
+        }
       }
-      if (dao.cashPoint(1) != 12 || ledgerValue(db, "SELECT count(*) FROM cash_purchase_log") != 0)
+      if (dao.cashPoint(1) != 12
+          || ledgerValue(db, "SELECT count(*) FROM cash_purchase_log") != 0) {
         throw new AssertionError("Failed delivery charged or recorded");
-      try (var c=db.open(); var q=c.createStatement()) { q.execute("DROP TRIGGER fixture_disk_error"); }
-      try (var workers = java.util.concurrent.Executors.newFixedThreadPool(4)) {
-        var gate = new java.util.concurrent.CountDownLatch(1);
-        var a = workers.submit(() -> { gate.await(); return service.purchase(1,7,"gear"); });
-        var b = workers.submit(() -> { gate.await(); return service.purchase(1,7,"gear"); });
-        gate.countDown();
-        if (a.get().ok() == b.get().ok() || dao.cashPoint(1) != 9
-            || ledgerValue(db, "SELECT COUNT(*) FROM character_cash_storage") != 1)
-          throw new AssertionError("Exactly one ordinary capped purchase expected");
-        var vipGate = new java.util.concurrent.CountDownLatch(1);
-        var daily1 = workers.submit(() -> { vipGate.await(); return service.dailyVip(1); });
-        var daily2 = workers.submit(() -> { vipGate.await(); return service.dailyVip(1); });
-        var month = workers.submit(() -> { vipGate.await(); return service.purchase(1,7,"month"); });
-        vipGate.countDown();
-        if (daily1.get() == daily2.get() || !month.get().ok() || dao.cashPoint(1) != 5
-            || ledgerValue(db, "SELECT COUNT(*) FROM cash_purchase_log") != 2
-            || ledgerValue(db, "SELECT vip_point FROM account_vip WHERE membership_expire IS NOT NULL AND account_id=1")
-                != org.jfzr.feature.FeatureConfig.DAILY_VIP_POINT) throw new AssertionError("Daily grant and renewal overlap");
       }
-      var before = java.time.LocalDateTime.parse("2026-06-15T05:59:59");
-      var at = before.plusSeconds(1);
-      if (dao.dailyRevival(7,before) != 3) throw new AssertionError("Missing prior business day allotment");
-      try (var c=db.open(); var q=c.createStatement()) { q.execute("UPDATE game_character SET revive_stone_daily=1 WHERE id=7"); }
-      if (dao.dailyRevival(7,before) != 1 || dao.dailyRevival(7,at) != 3)
-        throw new AssertionError("Business day did not roll precisely at 06:00");
-      try (var c=db.open(); var q=c.createStatement()) { q.execute("UPDATE game_character SET revive_stone_daily=2 WHERE id=7"); }
-      if (dao.dailyRevival(7,before)!=2 || dao.dailyRevival(7,at)!=2)
-        throw new AssertionError("Delayed or repeated same-day callback re-granted");
-      System.out.println("PASS: checkout rollback, parallel capped purchase, independent VIP renewal/daily grant, 06:00 rollover");
+
+      try (var localConnection = db.open();
+          var localStatement = localConnection.createStatement()) {
+        localStatement.execute("DROP TRIGGER fixture_disk_error");
+      }
+      verifyConcurrentCheckout(db, dao, service);
+      verifyDailyRevivalRollover(db, dao);
+      System.out.println(
+          "PASS: checkout rollback, parallel capped purchase, independent VIP "
+              + "renewal/daily grant, 06:00 rollover");
     }
   }
 
@@ -625,165 +627,117 @@ public class RecoveryRegression {
     Path root = Files.createTempDirectory("npc-catalog-fixture-");
     try {
       Path files = Files.createDirectories(root.resolve("Common/Database/NpcList"));
-      String xml = "<root><item type='Apple::Sdb::Npc'><Id type='wstring' value='First'/>"
-          + "<Other type='wstring' value='Second'/><Scale type='float3' value='(9,9,9)'/>"
-          + "<Nested><item type='Other'><Hp type='int' value='100'/></item></Nested></item>"
-          + "<item type='Apple::Sdb::Npc'><Id type='wstring' value='Second'/><AiScript type='wstring' value='AI_Object'/>"
-          + "<Scale type='float3' value='(2,3,4)'/><Hp type='int' value='71'/></item>"
-          + "<item type='Apple::Sdb::NamedNpc'><Id type='wstring' value='Alias'/>"
-          + "<BaseNpcId type='wstring' value='Second'/><Ignorable type='bool' value='true'/></item></root>";
+      String xml =
+          "<root><item type='Apple::Sdb::Npc'><Id type='wstring' value='First'/>"
+              + "<Other type='wstring' value='Second'/><Scale type='float3' value='(9,9,9)'/>"
+              + "<Nested><item type='Other'><Hp type='int' value='100'/></item></Nested></item>"
+              + "<item type='Apple::Sdb::Npc'><Id type='wstring' "
+              + "value='Second'/><AiScript type='wstring' value='AI_Object'/>"
+              + "<Scale type='float3' value='(2,3,4)'/><Hp type='int' value='71'/></item>"
+              + "<item type='Apple::Sdb::NamedNpc'><Id type='wstring' value='Alias'/>"
+              + "<BaseNpcId type='wstring' value='Second'/><Ignorable type='bool' value='true'/></item></root>";
       Files.writeString(files.resolve("fixture.xml"), xml);
-      WaveSpawner.bindResourceRoot(root.toString()); NpcClassifier.bindResourceRoot(root.toString());
-      if (!Arrays.equals(WaveSpawner.scaleOf("Second"),new float[]{2,3,4}) || WaveSpawner.hpOf("Second") != 71
-          || !"NEUTRAL".equals(NpcClassifier.kindName("Second")) || !"FRIENDLY".equals(NpcClassifier.kindName("Alias"))
-          || WaveSpawner.npcSeg("nonexistent") != null) throw new AssertionError("NPC attributes must use the owner's direct Id");
-      System.out.println("PASS: exact NPC XML owner, nested unrelated item, named alias and unchanged absent-ID fallback");
+      WaveSpawner.bindResourceRoot(root.toString());
+      NpcClassifier.bindResourceRoot(root.toString());
+      if (!Arrays.equals(WaveSpawner.scaleOf("Second"), new float[] {2, 3, 4})
+          || WaveSpawner.hpOf("Second") != 71
+          || !"NEUTRAL".equals(NpcClassifier.kindName("Second"))
+          || !"FRIENDLY".equals(NpcClassifier.kindName("Alias"))
+          || WaveSpawner.npcSeg("nonexistent") != null) {
+        throw new AssertionError("NPC attributes must use the owner's direct Id");
+      }
+
+      System.out.println(
+          "PASS: exact NPC XML owner, nested unrelated item, named alias and unchanged absent-ID fallback");
     } finally {
-      WaveSpawner.bindResourceRoot(restoredRoot); NpcClassifier.bindResourceRoot(restoredRoot);
-      try (var files=Files.walk(root)) { for(var file:files.sorted(Comparator.reverseOrder()).toList()) Files.delete(file); }
+      WaveSpawner.bindResourceRoot(restoredRoot);
+      NpcClassifier.bindResourceRoot(restoredRoot);
+      try (var files = Files.walk(root)) {
+        for (var file : files.sorted(Comparator.reverseOrder()).toList()) {
+          Files.delete(file);
+        }
+      }
     }
   }
 
   private static void savedPolicyContracts() throws Exception {
     Path root = Files.createTempDirectory("saved-config-fixture-");
-    var properties = new java.util.Properties(); properties.setProperty("singleplayer.rebalance.enabled","true");
-    try (var db = new org.jfzr.data.Database(root.resolve("fixture.db").toString(), org.jfzr.balance.SoloBalance.from(properties));
-         var c=db.open();var sql=c.createStatement()) {
-      sql.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY,value TEXT,source TEXT)");
-      if (org.jfzr.launcher.ExperiencePolicy.get(c)!=3) throw new AssertionError("missing saved default");
-      sql.execute("INSERT INTO gameplay_setting VALUES('progression.experience_multiplier','old setting','fixture')");
-      if (org.jfzr.launcher.ExperiencePolicy.get(c)!=3) throw new AssertionError("invalid saved setting stalled normal play");
-      try (var r=sql.executeQuery("SELECT value FROM gameplay_setting")) {
-        if (!r.next() || !"old setting".equals(r.getString(1))) throw new AssertionError("read rewrote the local setting");
-      }
-      org.jfzr.launcher.ExperiencePolicy.set(c,7);
-      if (org.jfzr.launcher.ExperiencePolicy.get(c)!=7) throw new AssertionError("corrected configuration ignored");
-      db.applySchema();
-      sql.execute("INSERT INTO account(id,login) VALUES(1,'fixture')");
-      sql.execute("INSERT INTO game_character(id,account_id,slot_index,name) VALUES(1,1,0,'Fixture')");
-      sql.execute("INSERT INTO character_quest(character_id,quest_id,state) VALUES(1,'fixture','ACCEPTED')");
-      var dao=new org.jfzr.data.dao.QuestDao(db);
-      var put=dao.getClass().getDeclaredMethod("insertObjectives",java.sql.Connection.class,long.class,String.class,List.class,boolean.class);
-      put.setAccessible(true);var valid=List.of(new org.jfzr.data.dao.QuestDao.Objective("kills","a",3,3,"stage"));
-      put.invoke(dao,c,1L,"fixture",valid,false); put.invoke(dao,c,1L,"fixture",valid,false);
-      try { put.invoke(dao,c,1L,"fixture",List.of(new org.jfzr.data.dao.QuestDao.Objective("kills","b",0,0,"stage")),false);
-        throw new AssertionError("invalid objective silently discarded"); }
-      catch (java.lang.reflect.InvocationTargetException ex) { if (!(ex.getCause() instanceof java.sql.SQLException)) throw ex; }
-      try(var r=sql.executeQuery("SELECT count(*),sum(required_count) FROM character_quest_objective")) {
-        if (!r.next()||r.getInt(1)!=1||r.getInt(2)!=3) throw new AssertionError("objective duplicate semantics changed");
-      }
-      sql.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY,character_id,slot_index,tab,item_id,item_row_id,stack_count,equipped,item_serial)");
-      sql.execute("CREATE TABLE IF NOT EXISTS character_equipment(character_id,slot,instance_id)");
-      sql.execute("CREATE TABLE IF NOT EXISTS p3_worn(character_id INTEGER,instance INTEGER)");
-      sql.execute("INSERT INTO character_inventory(id,character_id,slot_index,tab,item_id,item_row_id,stack_count,equipped,item_serial) "
-          + "VALUES(11,1,0,0,'fixture-gear',10,1,1,11),(12,1,1,0,'fixture-gear',10,1,0,12)");
-      sql.execute("INSERT INTO p3_worn(character_id,instance) VALUES(1,11)");
-      var gear=org.jfzr.data.dao.EquipmentDao.class.getDeclaredMethod("replacementInstance",java.sql.Connection.class,long.class,String.class,String.class);
-      gear.setAccessible(true);
-      if (!gear.invoke(null,c,1L,"fixture-gear","MAIN_WEAPON").equals(12L)) throw new AssertionError("wardrobe-owned instance selected as replacement");
-      Path evidence=Files.createDirectory(root.resolve("logs"));
-      Files.writeString(evidence.resolve("fixture.log"),"start\ncheck\ndone\n");
-      var check=org.jfzr.data.ConsumableMigration.class.getDeclaredMethod("adjacentEvidence",Path.class,String.class,String.class,String.class);
-      check.setAccessible(true);
-      if (!check.invoke(null,evidence,"fixture.log","check","done").equals(true)
-          || !check.invoke(null,evidence,"fixture.log","start","done").equals(false)) throw new AssertionError("adjacent local log evidence changed");
-      sql.execute("UPDATE game_character SET level=3 WHERE id=1");
-      var mail=new org.jfzr.economy.MailService(db);
-      if (mail.list(1).size()!=1) throw new AssertionError("first milestone not delivered");
-      var worker=java.util.concurrent.Executors.newSingleThreadExecutor();
-      try (var held=new org.jfzr.feature.WriteTxn(c)) {
-        if(worker.submit(()->mail.list(1)).get(2,java.util.concurrent.TimeUnit.SECONDS).size()!=1)
-          throw new AssertionError("existing mail could not be listed through read-only snapshot");
-      } finally { worker.shutdownNow(); }
-      sql.execute("CREATE TABLE Skill(row_id INTEGER PRIMARY KEY,Id TEXT,IsCatalapisSkill TEXT)");
-      sql.execute("INSERT INTO Skill VALUES(1,'FixtureSkill','false')");
-      sql.execute("CREATE TABLE character_protocol_skill(character_id,skill_id,catalapis_consume_count,PRIMARY KEY(character_id,skill_id))");
-      try { new org.jfzr.data.dao.SkillInstanceDao(db).value(1,"FixtureSkill",1); throw new AssertionError("missing skill catalog was accepted"); }
-      catch (IllegalStateException expected) { }
-      try (var r=sql.executeQuery("SELECT count(*) FROM character_protocol_skill")) {
-        if (!r.next() || r.getInt(1)!=0) throw new AssertionError("partial skill identity was committed");
-      }
-      var local=Class.forName("org.jfzr.LocalControl").getDeclaredConstructor(String.class,Runnable.class);
-      local.setAccessible(true);var state=root.resolve("state.json");
-      try (var first=(AutoCloseable)local.newInstance(state.toString(),(Runnable)()->{})) {
-        try { local.newInstance(state.toString(),(Runnable)()->{}); throw new AssertionError("two owners for one control file"); }
-        catch(java.lang.reflect.InvocationTargetException ex){if(!(ex.getCause() instanceof java.io.IOException))throw ex;}
-        if (!Files.isRegularFile(state)) throw new AssertionError("first owner's control state was lost");
-      }
-      try (var second=(AutoCloseable)local.newInstance(state.toString(),(Runnable)()->{})) {
-        if (!Files.isRegularFile(state)) throw new AssertionError("control lock not reusable");
-      }
-      sql.execute("CREATE TABLE IF NOT EXISTS p3_dye(instance,channel,color)");
-      sql.execute("INSERT INTO p3_dye VALUES(11,2,71),(11,0,35),(12,0,12)");
-      var colors=org.jfzr.feature.AvatarDyes.palettes(db,List.of(11L,12L,13L,11L));
-      if(!colors.get(11L).equals(Map.of(0,35,2,71)) || !colors.get(12L).equals(Map.of(0,12)) || colors.containsKey(13L))
-        throw new AssertionError("wardrobe palette crossed item boundaries");
-      var split=org.jfzr.data.Database.class.getDeclaredMethod("splitStatements",String.class);split.setAccessible(true);
-      String script="CREATE TABLE token_log(v TEXT); CREATE TEMP TRIGGER mark AFTER INSERT ON token_log "
-          + "WHEN NEW.v='in' BEGIN INSERT INTO token_log VALUES('a;--b'); /* ; */ "
-          + "INSERT INTO token_log VALUES(CASE WHEN 1 THEN 'after' ELSE 'x' END); END; -- two on one line\n"
-          + "INSERT INTO token_log VALUES('in');";
-      var statements=(List<?>)split.invoke(null,script);
-      if(statements.size()!=3) throw new AssertionError("trigger body split incorrectly");
-      for(Object st:statements) sql.execute((String)st);
-      try(var rows=sql.executeQuery("SELECT group_concat(v,',') FROM token_log")) {
-        if(!rows.next()||!"in,a;--b,after".equals(rows.getString(1))) throw new AssertionError("SQL literal or trigger damaged");
-      }
-      var combatType=org.jfzr.protocol.StageCombatState.class;
-      var newCombat=combatType.getDeclaredConstructor();newCombat.setAccessible(true);
-      var room=newCombat.newInstance();
-      var pending=combatType.getDeclaredField("settlementRequested"); pending.setAccessible(true);
-      var settled=combatType.getDeclaredField("settleSent"); settled.setAccessible(true);
-      settled.setBoolean(room,true);pending.setBoolean(room,true);long first=room.reserveSettlement();
-      if(first<0||room.reserveSettlement()!=-1)throw new AssertionError("settlement reserved twice");
-      room.retrySettlement(first);long second=room.reserveSettlement();
-      if(second<=first)throw new AssertionError("failed preparation not reservable again");
-      room.retrySettlement(first);
-      if(room.reserveSettlement()!=-1)throw new AssertionError("stale settlement callback revived current run");
-      var schedule=org.jfzr.feature.DailyTimer.class.getDeclaredMethod("schedule",Runnable.class);schedule.setAccessible(true);
-      Runnable stop=(Runnable)schedule.invoke(null,(Runnable)()->{ throw new AssertionError("not the daily boundary"); });
-      stop.run();stop.run();
-      System.out.println("PASS: stored policy read without mutation, quest objective validation and daily timer close");
+    var properties = new java.util.Properties();
+    properties.setProperty("singleplayer.rebalance.enabled", "true");
+    try (var db =
+            new org.jfzr.data.Database(
+                root.resolve("fixture.db").toString(),
+                org.jfzr.balance.SoloBalance.from(properties));
+        var connection = db.open();
+        var sql = connection.createStatement()) {
+      verifySavedExperiencePolicy(connection, sql);
+
+      verifyQuestObjectives(db, connection, sql);
+      verifyWardrobeReplacementAndEvidence(root, connection, sql);
+
+      verifyMailboxSnapshotAndSkillAtomicity(db, connection, sql);
+      verifyLocalControlLock(root);
+      verifyWardrobePalettesAndSqlScript(db, sql);
+      verifyCombatReservationAndDailyTimer();
+      System.out.println(
+          "PASS: stored policy read without mutation, quest objective validation and daily timer close");
     } finally {
-      try (var entries=Files.walk(root)) { for(var path:entries.sorted(Comparator.reverseOrder()).toList()) Files.delete(path); }
+      try (var entries = Files.walk(root)) {
+        for (var path : entries.sorted(Comparator.reverseOrder()).toList()) {
+          Files.delete(path);
+        }
+      }
     }
   }
 
   private static void valueAndCatalogContracts() throws Exception {
     var hp = org.jfzr.data.dao.NpcVitalDao.class.getDeclaredMethod("configuredLife", double.class);
     hp.setAccessible(true);
-    if (!hp.invoke(null, 0.25).equals(1L) || !hp.invoke(null, 10.75).equals(10L)) throw new AssertionError("NPC life");
-    try { hp.invoke(null, 0x1p63); throw new AssertionError("out-of-range catalog HP accepted"); }
-    catch (java.lang.reflect.InvocationTargetException ex) { if (!(ex.getCause() instanceof IllegalStateException)) throw ex; }
-    var pages = org.jfzr.feature.FeatureHandler.class.getDeclaredMethod("catalogOffset", int.class, int.class);
+    if (!hp.invoke(null, 0.25).equals(1L) || !hp.invoke(null, 10.75).equals(10L)) {
+      throw new AssertionError("NPC life");
+    }
+
+    try {
+      hp.invoke(null, 0x1p63);
+      throw new AssertionError("out-of-range catalog HP accepted");
+    } catch (java.lang.reflect.InvocationTargetException ex) {
+      if (!(ex.getCause() instanceof IllegalStateException)) {
+        throw ex;
+      }
+    }
+    var pages =
+        org.jfzr.feature.FeatureHandler.class.getDeclaredMethod(
+            "catalogOffset", int.class, int.class);
     pages.setAccessible(true);
-    if (!pages.invoke(null, 0, 200).equals(0) || !pages.invoke(null,17,200).equals(3200)
-        || !pages.invoke(null, Integer.MAX_VALUE, 200).equals(-1)) throw new AssertionError("catalog page boundaries");
+    if (!pages.invoke(null, 0, 200).equals(0)
+        || !pages.invoke(null, 17, 200).equals(3200)
+        || !pages.invoke(null, Integer.MAX_VALUE, 200).equals(-1)) {
+      throw new AssertionError("catalog page boundaries");
+    }
+
     String prev = System.getProperty("jfzr.loginbatch.reply.indices");
     try {
-      System.setProperty("jfzr.loginbatch.reply.indices","1,17,1");
-      if (!org.jfzr.config.ServerConfig.load().replyIndices().equals(List.of(1,17,1))) throw new AssertionError("ordered replies");
-      System.setProperty("jfzr.loginbatch.reply.indices","1,18");
-      try { org.jfzr.config.ServerConfig.load().replyIndices(); throw new AssertionError("bad login configuration accepted"); }
-      catch (IllegalArgumentException expected) { }
+      System.setProperty("jfzr.loginbatch.reply.indices", "1,17,1");
+      if (!org.jfzr.config.ServerConfig.load().replyIndices().equals(List.of(1, 17, 1))) {
+        throw new AssertionError("ordered replies");
+      }
+
+      System.setProperty("jfzr.loginbatch.reply.indices", "1,18");
+      try {
+        org.jfzr.config.ServerConfig.load().replyIndices();
+        throw new AssertionError("bad login configuration accepted");
+      } catch (IllegalArgumentException expected) {
+      }
     } finally {
-      if (prev == null) System.clearProperty("jfzr.loginbatch.reply.indices"); else System.setProperty("jfzr.loginbatch.reply.indices",prev);
+      if (prev == null) {
+        System.clearProperty("jfzr.loginbatch.reply.indices");
+      } else {
+        System.setProperty("jfzr.loginbatch.reply.indices", prev);
+      }
     }
-    var loop = new io.netty.channel.embedded.EmbeddedChannel();
-    var schedule=org.jfzr.combat.CombatFeedbackSync.class.getDeclaredMethod("schedule", io.netty.util.concurrent.EventExecutor.class,
-        java.util.function.BooleanSupplier.class, Runnable.class, Runnable.class);
-    schedule.setAccessible(true);var done=new java.util.concurrent.atomic.AtomicInteger();
-    try {
-      schedule.invoke(null, loop.eventLoop(), (java.util.function.BooleanSupplier)()->true,
-          (Runnable)()->{ throw new IllegalStateException("test-only delivery exception"); }, (Runnable)done::incrementAndGet);
-      loop.runScheduledPendingTasks(); loop.runPendingTasks();
-      if (done.get()!=1) throw new AssertionError("periodic release missing after publish exception");
-      schedule.invoke(null, loop.eventLoop(), (java.util.function.BooleanSupplier)()->false,
-          (Runnable)()->{ throw new AssertionError("inactive channel delivered"); }, (Runnable)done::incrementAndGet);
-      loop.runScheduledPendingTasks(); loop.runPendingTasks();
-      if (done.get()!=2) throw new AssertionError("retired schedule not released");
-    } finally { loop.finishAndReleaseAll(); }
-    System.out.println("PASS: bounded catalog arithmetic and replies; periodic combat feedback release");
+    verifyCombatFeedbackScheduling();
+    System.out.println(
+        "PASS: bounded catalog arithmetic and replies; periodic combat feedback release");
   }
 
   private static void lifecycleContracts() throws Exception {
@@ -794,141 +748,1213 @@ public class RecoveryRegression {
     try {
       var users = new ArrayList<org.jfzr.session.Session>();
       for (int i = 0; i < 4; i++) {
-        var session = new org.jfzr.session.Session("scene-" + i, channel, org.jfzr.session.Stage.GAME);
+        var session =
+            new org.jfzr.session.Session("scene-" + i, channel, org.jfzr.session.Stage.GAME);
         sessions.add(session);
         users.add(session);
       }
       try (var threads = java.util.concurrent.Executors.newFixedThreadPool(3)) {
         var assigned = new HashSet<Integer>();
         var result = new ArrayList<java.util.concurrent.Future<Integer>>();
-        for (var owner : users.subList(0, 3)) result.add(threads.submit(() -> sessions.sceneSerial(owner)));
-        for (var future : result) assigned.add(future.get());
-        if (!assigned.equals(Set.of(1, 2, 3))) throw new AssertionError("active sessions require unique serials");
+        for (var owner : users.subList(0, 3)) {
+          result.add(threads.submit(() -> sessions.sceneSerial(owner)));
+        }
+
+        for (var future : result) {
+          assigned.add(future.get());
+        }
+
+        if (!assigned.equals(Set.of(1, 2, 3))) {
+          throw new AssertionError("active sessions require unique serials");
+        }
       }
       int live = users.get(1).playerSerial();
-      if (sessions.sceneSerial(users.get(1)) != live) throw new AssertionError("active serial changed");
-      try { sessions.sceneSerial(users.get(3)); throw new AssertionError("full namespace was reused"); }
-      catch (IllegalStateException expected) { }
+      if (sessions.sceneSerial(users.get(1)) != live) {
+        throw new AssertionError("active serial changed");
+      }
+
+      try {
+        sessions.sceneSerial(users.get(3));
+        throw new AssertionError("full namespace was reused");
+      } catch (IllegalStateException expected) {
+      }
       sessions.remove(users.get(1));
-      if (sessions.sceneSerial(users.get(3)) != live) throw new AssertionError("released serial not reusable after wrap");
-    } finally { channel.finishAndReleaseAll(); }
-    var after = org.jfzr.game.QuestSync.class.getDeclaredMethod("afterCommit", String.class, String.class, Runnable.class);
+      if (sessions.sceneSerial(users.get(3)) != live) {
+        throw new AssertionError("released serial not reusable after wrap");
+      }
+
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+    var after =
+        org.jfzr.game.QuestSync.class.getDeclaredMethod(
+            "afterCommit", String.class, String.class, Runnable.class);
     after.setAccessible(true);
     var notifications = new ArrayList<String>();
-    after.invoke(null, "fixture", "reward", (Runnable) () -> { notifications.add("first"); throw new IllegalStateException("test observer"); });
+    after.invoke(
+        null,
+        "fixture",
+        "reward",
+        (Runnable)
+            () -> {
+              notifications.add("first");
+              throw new IllegalStateException("test observer");
+            });
     after.invoke(null, "fixture", "snapshot", (Runnable) () -> notifications.add("snapshot"));
-    if (!notifications.equals(List.of("first", "snapshot"))) throw new AssertionError("post-commit notifications retried or suppressed");
-    System.out.println("PASS: concurrent live scene leases, wrap and safe reuse; committed quest notification isolation");
+    if (!notifications.equals(List.of("first", "snapshot"))) {
+      throw new AssertionError("post-commit notifications retried or suppressed");
+    }
+
+    System.out.println(
+        "PASS: concurrent live scene leases, wrap and safe reuse; committed quest notification isolation");
   }
 
   public static void main(String[] args) throws Exception {
-    try (var rows = new java.io.BufferedReader(new java.io.StringReader("1,A,C2S,verified\n1,B,S2C,unverified"))) {
-      var names = OpcodeRegistry.parse(rows);
-      if (!names.namesOf(1).equals(Set.of("A","B")) || !names.nameOf(1).equals("B") || names.isVerified("B"))
-        throw new AssertionError("catalog alias metadata");
-    }
-    try (var rows = new java.io.BufferedReader(new java.io.StringReader("1,A,S2C,verified\nnot-a-number,B"))) {
-      try { OpcodeRegistry.parse(rows); throw new AssertionError("partial catalog escaped"); }
-      catch (java.io.IOException expected) { }
-    }
-    var catalog = OpcodeRegistry.load();
-    if (catalog.all().keySet().stream().mapToInt(k -> catalog.namesOf(k).size()).sum() != catalog.size())
-      throw new AssertionError("not every bundled name survived");
+    verifyOpcodeRegistry();
+
     lifecycleContracts();
     valueAndCatalogContracts();
     savedPolicyContracts();
     exactNpcXmlOwner(args[0]);
-    for (double hp : new double[]{0, 0.55, 0.85, 1, 1.75, 42}) {
+    for (double hp : new double[] {0, 0.55, 0.85, 1, 1.75, 42}) {
       byte[] published = org.jfzr.protocol.CombatHandler.buildChangeHpResult(7, hp, true, true, 3);
-      long value = java.nio.ByteBuffer.wrap(published).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(4);
-      if (value != (hp > 0 ? Math.max(1L, (long)hp) : 0L)) throw new AssertionError("living fractional HP published as dead");
+      long value =
+          java.nio.ByteBuffer.wrap(published).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(4);
+      if (value != (hp > 0 ? Math.max(1L, (long) hp) : 0L)) {
+        throw new AssertionError("living fractional HP published as dead");
+      }
     }
     System.out.println("PASS: only zero authoritative HP is encoded as dead in integer HP frames");
     auditLootBounds();
     auditMigrationRegression(Path.of(args[0]));
+    int parsed = verifyLuaAndNestedValues(args[0]);
+
+    verifyOwnedFrameCryptor();
+
+    verifyTransferAndRoomIsolation();
+
+    verifyRunScoreAndBalance(args[0]);
+    verifyConcurrentSchemas();
+    WhoAreYou.selfCheck();
+    WorldStatusPush.selfCheck();
+    verifyTutorialWire();
+    System.out.println(
+        "PASS: Lua quoting/comments ("
+            + parsed
+            + " real formula scripts), nested scalar update, Sbox, handshake, "
+            + "WorldInfo and 0xD04F tutorial vectors");
+  }
+
+  private static int exerciseEnhancementGuarantee(org.jfzr.balance.EnhanceService svc, String mat)
+      throws Exception {
+    int tries = 0;
+    long gold = 1000000;
+    for (; tries < 12; ) {
+      var attempt = svc.apply(1, 0, 0, 1, mat);
+      tries++;
+      if (attempt.item() != 101
+          || attempt.fee() != 1285
+          || attempt.gold() != gold - attempt.fee()
+          || attempt.materialTab() != 3
+          || attempt.materialSlot() != 1) {
+        throw new AssertionError("identity, currency or material");
+      }
+
+      gold = attempt.gold();
+      if (attempt.improved()) {
+        if (attempt.level() != 16 || attempt.losses() != 0 || tries != 8) {
+          throw new AssertionError("deterministic +15 guarantee");
+        }
+
+        break;
+      }
+      if (attempt.level() != 15 || attempt.losses() != tries) {
+        throw new AssertionError("a failure destroyed, demoted, or reset the item");
+      }
+    }
+    if (tries != 8) {
+      throw new AssertionError("worst-case guarantee missing");
+    }
+    return tries;
+  }
+
+  private static void verifyEnhancementRollback(
+      org.jfzr.data.Database db, org.jfzr.balance.EnhanceService svc, String mat, int tries)
+      throws Exception {
+    try (var currentConnection = db.open();
+        var currentStatement = currentConnection.createStatement()) {
+      try (var row =
+          currentStatement.executeQuery(
+              "SELECT stack_count FROM character_inventory WHERE id=102 AND character_id=1")) {
+        if (!row.next() || row.getInt(1) != 20 - tries) {
+          throw new AssertionError("material debited incorrectly");
+        }
+      }
+      currentStatement.execute("UPDATE game_character SET gold=0 WHERE id=1");
+    }
+    boolean refused = false;
+    try {
+      svc.apply(1, 0, 0, 1, mat);
+    } catch (IllegalArgumentException expected) {
+      refused = true;
+    }
+    if (!refused) {
+      throw new AssertionError("unfunded enhancement was accepted");
+    }
+
+    try (var localConnection = db.open();
+        var localStatement = localConnection.createStatement();
+        var row =
+            localStatement.executeQuery(
+                "SELECT gear.enhance_level,m.stack_count,ch.gold,b.misses FROM "
+                    + "character_inventory gear JOIN character_inventory m ON m.id=102 JOIN "
+                    + "game_character ch ON ch.id=gear.character_id JOIN "
+                    + "solo_enhance_blessing b ON b.instance_id=gear.id WHERE gear.id=101")) {
+      if (!row.next()
+          || row.getInt(1) != 16
+          || row.getInt(2) != 12
+          || row.getLong(3) != 0
+          || row.getInt(4) != 0) {
+        throw new AssertionError("rejected operation was not atomic");
+      }
+    }
+  }
+
+  private static void verifyInventoryRewrite() throws Exception {
+    // 1. InventoryItemMetadataSync + EquipmentCodec: invalid persisted grade preserves original
+    // grade (no NPE)
+    //    AND positive enhanceLevel is preserved in rewritten 0xED8C packet.
+    Map<String, Object> itemMap =
+        org.jfzr.protocol.NativeItemCodec.basic(
+            org.jfzr.protocol.ItemHash.of("TEST_SWORD"),
+            42L,
+            1,
+            "RARE",
+            90.0f,
+            100.0f,
+            Map.of("AttackPower", 50.0f),
+            0L,
+            0L);
+    byte[] packetBody =
+        org.jfzr.protocol.ActorInventoryNativeCodec.encode(
+            60812,
+            Map.of(
+                "TabIndex",
+                0L,
+                "ItemInfo",
+                itemMap,
+                "SlotIndex",
+                1L,
+                "DeltaStackCount",
+                0L,
+                "ChangeReason",
+                0L,
+                "OldItemId",
+                ""));
+    var invalidGradeMeta =
+        new org.jfzr.data.dao.EquipmentDao.InventoryMetadata(
+            "X".repeat(70), 65.5f, Map.of("AttackPower", 88.0f), 12);
+    byte[] patched =
+        org.jfzr.protocol.InventoryItemMetadataSync.applyMetadata(packetBody, invalidGradeMeta);
+    var view = org.jfzr.protocol.EquipmentCodec.readInventoryItem(patched);
+    if (!"RARE".equals(view.grade())
+        || Math.abs(view.durability() - 65.5f) > 0.001f
+        || org.jfzr.protocol.EquipmentCodec.itemEnhanceLevel(patched, 6) != 12) {
+      throw new AssertionError(
+          "InventoryItemMetadataSync failed null-grade fallback or enhanceLevel preservation");
+    }
+    var nulGradeMeta =
+        new org.jfzr.data.dao.EquipmentDao.InventoryMetadata(
+            "BAD\u0000GRADE", 70.0f, Map.of("AttackPower", 90.0f), 7);
+    byte[] patchedNul =
+        org.jfzr.protocol.InventoryItemMetadataSync.applyMetadata(packetBody, nulGradeMeta);
+    if (!"RARE".equals(org.jfzr.protocol.EquipmentCodec.readInventoryItem(patchedNul).grade())
+        || org.jfzr.protocol.EquipmentCodec.itemEnhanceLevel(patchedNul, 6) != 7) {
+      throw new AssertionError("InventoryItemMetadataSync failed NUL-grade fallback");
+    }
+  }
+
+  private static void verifyInventoryLockOrder(Path dir) throws Exception {
+    // 2. EquipmentDao.inventoryMetadata(Connection, ...) must NOT acquire EquipmentDao monitor
+    //    (prevents AB-BA deadlock when called inside SQLite BEGIN IMMEDIATE by RebuyWire /
+    // BuyBackSync).
+    try (var lockDb = new org.jfzr.data.Database(dir.resolve("dao-lock-order.sqlite").toString())) {
+      lockDb.applySchema();
+      try (var initConn = lockDb.open();
+          var st = initConn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY,"
+                + " character_id INTEGER, tab INTEGER, item_id TEXT, grade TEXT, "
+                + "durability REAL, equipped INTEGER, enhance_level INTEGER)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id "
+                + "TEXT, ItemLevel INTEGER, EquipInfo_EquipPart TEXT, src_file TEXT, "
+                + "EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
+      }
+      var dao = new org.jfzr.data.dao.EquipmentDao(lockDb);
+      var locked = new java.util.concurrent.CountDownLatch(1);
+      var release = new java.util.concurrent.CountDownLatch(1);
+      Thread holder =
+          new Thread(
+              () -> {
+                synchronized (dao) {
+                  locked.countDown();
+                  try {
+                    release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                  } catch (InterruptedException ignored) {
+                  }
+                }
+              },
+              "dao-monitor-holder");
+      holder.start();
+      if (!locked.await(2, java.util.concurrent.TimeUnit.SECONDS)) {
+        throw new AssertionError("monitor holder did not start");
+      }
+
+      var pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+      try {
+        var future =
+            pool.submit(
+                () -> {
+                  try (var connection = lockDb.open();
+                      var tx = new org.jfzr.feature.WriteTxn(connection)) {
+                    var meta = dao.inventoryMetadata(connection, 1L, 999L, 0, 12345);
+                    tx.commit();
+                    return meta == null;
+                  }
+                });
+        if (!Boolean.TRUE.equals(future.get(2, java.util.concurrent.TimeUnit.SECONDS))) {
+          throw new AssertionError("unexpected metadata row in empty fixture");
+        }
+      } finally {
+        release.countDown();
+        pool.shutdownNow();
+        holder.join(2000);
+      }
+    }
+  }
+
+  private static void verifyOverlayLuaPricing(Path dir) throws Exception {
+    // 3. SalvageFormulas supports solo overlay Lua syntax (table literals, local function,
+    // tonumber, tostring).
+    Path overlayRoot = Files.createDirectory(dir.resolve("overlay-lua-pricing"));
+    Path overlayFormulas = Files.createDirectories(overlayRoot.resolve("Common/Script/Formula"));
+    Files.writeString(
+        overlayFormulas.resolve("PriceTable.lua"),
+        "ItemPriceRateByGrade = {}; EquipmentPrice = {}; CommonItemPrice = {};\n"
+            + "ItemPriceRateByGrade[\"LOW\"] = 1; ItemPriceRateByGrade[\"RARE\"] = 2;"
+            + " ItemPriceRateByGrade[\"LEGENDARY\"] = 2.5;\n"
+            + "EquipmentPrice[65] = 1000; CommonItemPrice[1] = 5; CommonItemPrice[65] = 300;\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        overlayFormulas.resolve("GetPrice.lua"),
+        "local grades={MIDDLE=2,HIGH=3,RARE=4,LEGENDARY=5}\n"
+            + "local categories={COMMON=1,EQUIPMENT=2}\n"
+            + "function GetSellPrice(itemLevel,itemGrade,priceCategory)\n"
+            + "  local level=math.max(1,math.min(150,math.floor(tonumber(itemLevel) or 1)))\n"
+            + "  return level*(grades[string.upper(tostring(itemGrade or \"\"))] or "
+            + "1)*(categories[string.upper(tostring(priceCategory or \"\"))] or 0)\n"
+            + "end\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        overlayFormulas.resolve("GetDisassembleFee.lua"),
+        "local function has(id, fragment) return string.find(id, fragment) ~= nil end\n"
+            + "local function tier(id, a) if has(id, \"_1\") then return a end end\n"
+            + "function GetDisassembleFee(id, level, grade)\n"
+            + "  local u = tier(id, 10)\n"
+            + "  if u then return math.floor(CommonItemPrice[1]) * u end\n"
+            + "  return math.max(1, math.floor(EquipmentPrice[level] * 0.3))\n"
+            + "end\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        overlayFormulas.resolve("GetDisassembleOutputId.lua"),
+        "function GetDisassembleOutputId(id, level, grade, tab, part) return \"Shard_\" .. grade end\n",
+        StandardCharsets.UTF_8);
+    var parsedOverlay = new org.jfzr.economy.SalvageFormulas(overlayRoot);
+    if (parsedOverlay.equipmentPrice(15, "RARE") != 120.0
+        || parsedOverlay.equipmentPrice(10, "LOW") != 20.0) {
+      throw new AssertionError("overlay GetSellPrice evaluation mismatch");
+    }
+    var q1 =
+        parsedOverlay.quote(
+            "Box_1", 65, "RARE", "EQUIPMENT_TAB", "MAIN_WEAPON", new java.util.Random(1));
+    var q2 =
+        parsedOverlay.quote(
+            "Sword", 65, "RARE", "EQUIPMENT_TAB", "MAIN_WEAPON", new java.util.Random(1));
+    if (q1.fee() != 50 || q2.fee() != 300 || !"Shard_RARE".equals(q1.outputKey())) {
+      throw new AssertionError("overlay GetDisassembleFee evaluation mismatch: " + q1 + " / " + q2);
+    }
+  }
+
+  private static void verifySdbImport(
+      org.jfzr.data.Database db, java.sql.Statement statement, Path catalog, Path xml, String item)
+      throws Exception {
+    statement.execute(
+        "CREATE TABLE Sample(row_id INTEGER PRIMARY KEY,src_file,_parent_type,_parent_row_id,_ordinal,Id)");
+    statement.execute(
+        "INSERT INTO Sample VALUES(1,'elsewhere.xml','Game::Parent','9','0','original')");
+    var importer = new org.jfzr.data.sdb.SdbImporter(db);
+    importer.importAll(catalog);
+    importer.importAll(catalog);
+    try (var currentRows = statement.executeQuery("SELECT count(*),max(NewField) FROM Sample")) {
+      if (!currentRows.next()
+          || currentRows.getInt(1) != 2
+          || !"7".equals(currentRows.getString(2))) {
+        throw new AssertionError("catalog idempotence/columns");
+      }
+    }
+    Files.writeString(xml, item.replace("one", "updated"));
+    try {
+      importer.importAll(catalog);
+      throw new AssertionError("changed input must not silently renumber static rows");
+    } catch (IllegalStateException expected) {
+      if (expected.getCause() == null) {
+        throw expected;
+      }
+    }
+    Files.writeString(xml, item);
+    Files.writeString(catalog.resolve("two.xml"), item.substring(0, item.length() - 5));
+    try {
+      importer.importAll(catalog);
+      throw new AssertionError("invalid source must not be published as successful");
+    } catch (IllegalStateException expected) {
+      if (expected.getCause() == null) {
+        throw expected;
+      }
+    }
+    try (var localRows = statement.executeQuery("SELECT count(*) FROM Sample")) {
+      if (!localRows.next() || localRows.getInt(1) != 2) {
+        throw new AssertionError("partial import");
+      }
+    }
+    Files.delete(catalog.resolve("two.xml"));
+    Files.writeString(
+        catalog.resolve("fields.xml"),
+        "<root><item type='Game::Extra'><Name-X value='first'/>"
+            + "<Name_X value='second'/><Alias value='a'/></item><item "
+            + "type='Game::extra'><alias value='b'/></item></root>");
+    String mixed =
+        "<?xml version='1.0' encoding='utf-8'?><root><item type='Game::MixedBOM'><Id value='read'/></item></root>";
+    byte[] encoded = ("\ufeff" + mixed).getBytes(StandardCharsets.UTF_16LE);
+    Files.write(catalog.resolve("mixed.xml"), encoded);
+    importer.importAll(catalog);
+    importer.importAll(catalog);
+    try (var rows2 =
+        statement.executeQuery("SELECT Name_X,Name_X_2,Alias,alias_2 FROM Extra ORDER BY row_id")) {
+      if (!rows2.next()
+          || !"first".equals(rows2.getString(1))
+          || !"second".equals(rows2.getString(2))
+          || !"a".equals(rows2.getString(3))
+          || !rows2.next()
+          || !"b".equals(rows2.getString(4))
+          || rows2.next()) {
+        throw new AssertionError("mapped source fields lost or merged");
+      }
+    }
+  }
+
+  private static void verifySdbParentLinks(
+      org.jfzr.data.sdb.RelationBuilder links, java.sql.Statement statement) throws Exception {
+    Method refresh = links.getClass().getDeclaredMethod("buildParentTable", int[].class);
+    refresh.setAccessible(true);
+    refresh.invoke(links, new int[2]);
+    statement.execute("UPDATE Sample SET _parent_table='curated' WHERE Id='original'");
+    statement.execute(
+        "INSERT INTO Sample(src_file,_parent_type,_parent_row_id,Id) "
+            + "VALUES('another.xml','Game::Parent','9','new')");
+    refresh.invoke(links, new int[2]);
+    try (var rows3 =
+        statement.executeQuery(
+            "SELECT Id,_parent_table FROM Sample WHERE Id IN ('original','new') ORDER BY Id")) {
+      if (!rows3.next()
+          || !"Parent".equals(rows3.getString(2))
+          || !rows3.next()
+          || !"curated".equals(rows3.getString(2))) {
+        throw new AssertionError("incremental parent mappings");
+      }
+    }
+  }
+
+  private static void verifySdbDdl(
+      org.jfzr.data.sdb.RelationBuilder links,
+      java.sql.Connection connection,
+      java.sql.Statement statement)
+      throws Exception {
+    Method view =
+        links
+            .getClass()
+            .getDeclaredMethod(
+                "replaceView", java.sql.Connection.class, String.class, String.class);
+    view.setAccessible(true);
+    view.invoke(null, connection, "local_view", "CREATE VIEW local_view AS SELECT 7 AS x");
+    try {
+      view.invoke(null, connection, "local_view", "CREATE VIEW local_view AS");
+      throw new AssertionError("invalid view");
+    } catch (java.lang.reflect.InvocationTargetException invocationTargetException) {
+      if (!(invocationTargetException.getCause() instanceof java.sql.SQLException)) {
+        throw invocationTargetException;
+      }
+    }
+    try (var rows4 = statement.executeQuery("SELECT x FROM local_view")) {
+      if (!rows4.next() || rows4.getInt(1) != 7) {
+        throw new AssertionError("previous working view lost");
+      }
+    }
+    var alter =
+        org.jfzr.data.GameplayMigration.class.getDeclaredMethod(
+            "ensureTextColumn", java.sql.Connection.class, String.class, String.class);
+    alter.setAccessible(true);
+    alter.invoke(null, connection, "Sample", "new_col");
+    alter.invoke(null, connection, "Sample", "new_col");
+    try {
+      alter.invoke(null, connection, "missing_table", "new_col");
+      throw new AssertionError("missing table hidden");
+    } catch (java.lang.reflect.InvocationTargetException currentInvocationTargetException) {
+      if (!(currentInvocationTargetException.getCause() instanceof java.sql.SQLException)) {
+        throw currentInvocationTargetException;
+      }
+    }
+  }
+
+  private static void createStageCatalog(org.jfzr.data.Database db) throws Exception {
+    try (var connection = db.open();
+        var stmt = connection.createStatement()) {
+      for (String ddl :
+          List.of(
+              "game_character(id,level,class_id)",
+              "ClassInfo(row_id,Id,ClassType)",
+              "stage_default_license(class_code,stage_id,difficulty,source)",
+              "gameplay_setting(key,value)",
+              "StageInfo(row_id,Id,StageType,MinimumLevelToGetLicense,OpenAllDifficultiesByLevelUp)",
+              "stage_difficulty_rule(stage_id,difficulty)",
+              "stage_difficulty_enum(name,wire_value)",
+              "quest_stage_license_reward(stage_id,difficulty,quest_id,event)",
+              "character_quest_history(character_id,quest_id)",
+              "character_quest(character_id,quest_id,state)",
+              "character_stage_license(character_id,stage_id,difficulty,oid,license_type,source,PRIMARY"
+                  + " KEY(character_id,stage_id,difficulty))")) {
+        stmt.execute("CREATE TABLE " + ddl);
+      }
+      stmt.execute("INSERT INTO game_character VALUES(101,1,1),(102,75,1)");
+      stmt.execute("INSERT INTO ClassInfo VALUES(1,'fixture',1)");
+      stmt.execute("INSERT INTO gameplay_setting VALUES('stage_license.level_unlock','true')");
+      stmt.execute(
+          "INSERT INTO StageInfo VALUES(1,'all','STAGE','75','true'),(2,'first','STAGE','75',NULL)");
+      stmt.execute("INSERT INTO stage_difficulty_enum VALUES('NORMAL',0),('HARD',1),('EXPERT',2)");
+      stmt.execute(
+          "INSERT INTO stage_difficulty_rule SELECT Id,name FROM StageInfo CROSS JOIN stage_difficulty_enum");
+    }
+  }
+
+  private static void refreshStageLicensesConcurrently(org.jfzr.data.dao.StageLicenseDao dao)
+      throws Exception {
+    var queue = java.util.concurrent.Executors.newFixedThreadPool(4);
+    var barrier = new java.util.concurrent.CyclicBarrier(4);
+    try {
+      var futures = new ArrayList<java.util.concurrent.Future<?>>();
+      for (int i = 0; i < 4; i++) {
+        futures.add(
+            queue.submit(
+                () -> {
+                  barrier.await();
+                  return dao.refresh(102);
+                }));
+      }
+
+      for (var currentFuture : futures) {
+        currentFuture.get(8, java.util.concurrent.TimeUnit.SECONDS);
+      }
+
+    } finally {
+      queue.shutdownNow();
+    }
+  }
+
+  private static void verifyZeroQuantityStageReward(org.jfzr.data.Database db) throws Exception {
+    var settlement = new org.jfzr.data.dao.StageSettlementDao(db, new java.util.Random(42));
+    var value =
+        org.jfzr.data.dao.QuestRulesDao.parse(
+            "<item><RandomDropInfo><DropCount value='1'/>"
+                + "<DropInfos><item><Probability value='1'/><Id value='synthetic'/><DropCount value='(0,0)'/>"
+                + "</item></DropInfos></RandomDropInfo></item>");
+    var sample =
+        settlement
+            .getClass()
+            .getDeclaredMethod(
+                "sample",
+                java.sql.Connection.class,
+                org.jfzr.data.dao.QuestRulesDao.Value.class,
+                String.class,
+                int.class,
+                String.class,
+                String.class,
+                int.class,
+                long.class);
+    sample.setAccessible(true);
+    try (var localConnection = db.open()) {
+      var reward =
+          (org.jfzr.data.dao.StageSettlementDao.Reward)
+              sample.invoke(
+                  settlement, localConnection, value, "fixture", 1, "NORMAL", "NORMAL", 0, 102L);
+      if (!"NONE".equals(reward.kind()) || reward.count() != 0) {
+        throw new AssertionError("zero quantity card");
+      }
+    }
+  }
+
+  private static void createCommerceFixtures(org.jfzr.data.Database db) throws Exception {
+    try (var connection = db.open();
+        var statement = connection.createStatement()) {
+      for (String sql :
+          List.of(
+              "CREATE TABLE account(id INTEGER PRIMARY KEY,cash_point INTEGER)",
+              "CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id "
+                  + "INTEGER,revive_stone_daily INTEGER,revive_daily_date TEXT,daily_time "
+                  + "TEXT)",
+              "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY,item_row_id "
+                  + "INTEGER,item_id TEXT,category TEXT,price_point INTEGER,on_shelf "
+                  + "INTEGER,purchase_limit INTEGER,memo TEXT)",
+              "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,vip_point "
+                  + "INTEGER DEFAULT 0,vip_step INTEGER DEFAULT 1,last_daily_grant "
+                  + "TEXT,noble_ticket_expire TEXT,membership_expire TEXT,updated_at TEXT)",
+              "CREATE TABLE character_cash_storage(character_id INTEGER,item_row_id "
+                  + "INTEGER,item_id TEXT,product_id TEXT,status TEXT,tab TEXT,slot_index "
+                  + "INTEGER,stack_count INTEGER)",
+              "CREATE TABLE cash_purchase_log(account_id INTEGER,character_id "
+                  + "INTEGER,product_id TEXT,price_point INTEGER,cash_point_after "
+                  + "INTEGER,result TEXT)",
+              "INSERT INTO account VALUES(1,12)",
+              "INSERT INTO game_character VALUES(7,1,1,NULL,NULL)",
+              "INSERT INTO cash_product "
+                  + "VALUES('gear',15,'fixture','GEAR',3,1,1,NULL),('month',0,'fixture','MEMBERSHIP',4,1,0,'30')",
+              "CREATE TRIGGER fixture_disk_error BEFORE INSERT ON "
+                  + "character_cash_storage BEGIN SELECT RAISE(ABORT,'fixture storage "
+                  + "offline'); END")) {
+        statement.execute(sql);
+      }
+    }
+    try (var currentConnection = db.open();
+        var currentStatement = currentConnection.createStatement()) {
+      currentStatement.execute("ALTER TABLE game_character ADD COLUMN level INTEGER DEFAULT 43");
+      currentStatement.execute(
+          "CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Level TEXT,IsStageLevelByPlayer TEXT)");
+      currentStatement.execute(
+          "INSERT INTO StageInfo VALUES(1,'scaled','30','true'),(2,'fixed','30',NULL)");
+      currentStatement.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY,value TEXT)");
+    }
+    var stages = new org.jfzr.data.dao.StageInfoDao(db);
+    if (stages.effectiveStageLevel("scaled", 7) != 43
+        || stages.effectiveStageLevel("fixed", 7) != 30
+        || stages.optionalSetting("stage.quick_service_npc") != null) {
+      throw new AssertionError("incorrect stage source");
+    }
+
+    try {
+      stages.effectiveStageLevel("scaled", 14);
+      throw new AssertionError("Scaled unknown role accepted");
+    } catch (IllegalStateException expected) {
+      /* missing character must not become a level-0 role */
+    }
+  }
+
+  private static void verifyConcurrentCheckout(
+      org.jfzr.data.Database db,
+      org.jfzr.feature.FeatureDb dao,
+      org.jfzr.feature.FeatureService service)
+      throws Exception {
+    try (var workers = java.util.concurrent.Executors.newFixedThreadPool(4)) {
+      var gate = new java.util.concurrent.CountDownLatch(1);
+      var currentFuture =
+          workers.submit(
+              () -> {
+                gate.await();
+                return service.purchase(1, 7, "gear");
+              });
+      var localFuture =
+          workers.submit(
+              () -> {
+                gate.await();
+                return service.purchase(1, 7, "gear");
+              });
+      gate.countDown();
+      if (currentFuture.get().ok() == localFuture.get().ok()
+          || dao.cashPoint(1) != 9
+          || ledgerValue(db, "SELECT COUNT(*) FROM character_cash_storage") != 1) {
+        throw new AssertionError("Exactly one ordinary capped purchase expected");
+      }
+
+      var vipGate = new java.util.concurrent.CountDownLatch(1);
+      var daily1 =
+          workers.submit(
+              () -> {
+                vipGate.await();
+                return service.dailyVip(1);
+              });
+      var daily2 =
+          workers.submit(
+              () -> {
+                vipGate.await();
+                return service.dailyVip(1);
+              });
+      var month =
+          workers.submit(
+              () -> {
+                vipGate.await();
+                return service.purchase(1, 7, "month");
+              });
+      vipGate.countDown();
+      if (daily1.get() == daily2.get()
+          || !month.get().ok()
+          || dao.cashPoint(1) != 5
+          || ledgerValue(db, "SELECT COUNT(*) FROM cash_purchase_log") != 2
+          || ledgerValue(
+                  db,
+                  "SELECT vip_point FROM account_vip WHERE membership_expire IS NOT NULL AND account_id=1")
+              != org.jfzr.feature.FeatureConfig.DAILY_VIP_POINT) {
+        throw new AssertionError("Daily grant and renewal overlap");
+      }
+    }
+  }
+
+  private static void verifyDailyRevivalRollover(
+      org.jfzr.data.Database db, org.jfzr.feature.FeatureDb dao) throws Exception {
+    var before = java.time.LocalDateTime.parse("2026-06-15T05:59:59");
+    var at = before.plusSeconds(1);
+    if (dao.dailyRevival(7, before) != 3) {
+      throw new AssertionError("Missing prior business day allotment");
+    }
+
+    try (var connection2 = db.open();
+        var statement2 = connection2.createStatement()) {
+      statement2.execute("UPDATE game_character SET revive_stone_daily=1 WHERE id=7");
+    }
+    if (dao.dailyRevival(7, before) != 1 || dao.dailyRevival(7, at) != 3) {
+      throw new AssertionError("Business day did not roll precisely at 06:00");
+    }
+
+    try (var connection3 = db.open();
+        var statement3 = connection3.createStatement()) {
+      statement3.execute("UPDATE game_character SET revive_stone_daily=2 WHERE id=7");
+    }
+    if (dao.dailyRevival(7, before) != 2 || dao.dailyRevival(7, at) != 2) {
+      throw new AssertionError("Delayed or repeated same-day callback re-granted");
+    }
+  }
+
+  private static void verifySavedExperiencePolicy(
+      java.sql.Connection connection, java.sql.Statement sql) throws Exception {
+    sql.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY,value TEXT,source TEXT)");
+    if (org.jfzr.launcher.ExperiencePolicy.get(connection) != 3) {
+      throw new AssertionError("missing saved default");
+    }
+
+    sql.execute(
+        "INSERT INTO gameplay_setting VALUES('progression.experience_multiplier','old setting','fixture')");
+    if (org.jfzr.launcher.ExperiencePolicy.get(connection) != 3) {
+      throw new AssertionError("invalid saved setting stalled normal play");
+    }
+
+    try (var currentRows = sql.executeQuery("SELECT value FROM gameplay_setting")) {
+      if (!currentRows.next() || !"old setting".equals(currentRows.getString(1))) {
+        throw new AssertionError("read rewrote the local setting");
+      }
+    }
+    org.jfzr.launcher.ExperiencePolicy.set(connection, 7);
+    if (org.jfzr.launcher.ExperiencePolicy.get(connection) != 7) {
+      throw new AssertionError("corrected configuration ignored");
+    }
+  }
+
+  private static void verifyQuestObjectives(
+      org.jfzr.data.Database db, java.sql.Connection connection, java.sql.Statement sql)
+      throws Exception {
+    db.applySchema();
+    sql.execute("INSERT INTO account(id,login) VALUES(1,'fixture')");
+    sql.execute(
+        "INSERT INTO game_character(id,account_id,slot_index,name) VALUES(1,1,0,'Fixture')");
+    sql.execute(
+        "INSERT INTO character_quest(character_id,quest_id,state) VALUES(1,'fixture','ACCEPTED')");
+    var dao = new org.jfzr.data.dao.QuestDao(db);
+    var put =
+        dao.getClass()
+            .getDeclaredMethod(
+                "insertObjectives",
+                java.sql.Connection.class,
+                long.class,
+                String.class,
+                List.class,
+                boolean.class);
+    put.setAccessible(true);
+    var valid = List.of(new org.jfzr.data.dao.QuestDao.Objective("kills", "a", 3, 3, "stage"));
+    put.invoke(dao, connection, 1L, "fixture", valid, false);
+    put.invoke(dao, connection, 1L, "fixture", valid, false);
+    try {
+      put.invoke(
+          dao,
+          connection,
+          1L,
+          "fixture",
+          List.of(new org.jfzr.data.dao.QuestDao.Objective("kills", "b", 0, 0, "stage")),
+          false);
+      throw new AssertionError("invalid objective silently discarded");
+    } catch (java.lang.reflect.InvocationTargetException ex) {
+      if (!(ex.getCause() instanceof java.sql.SQLException)) {
+        throw ex;
+      }
+    }
+    try (var localRows =
+        sql.executeQuery("SELECT count(*),sum(required_count) FROM character_quest_objective")) {
+      if (!localRows.next() || localRows.getInt(1) != 1 || localRows.getInt(2) != 3) {
+        throw new AssertionError("objective duplicate semantics changed");
+      }
+    }
+  }
+
+  private static void verifyWardrobeReplacementAndEvidence(
+      Path root, java.sql.Connection connection, java.sql.Statement sql) throws Exception {
+    sql.execute(
+        "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY "
+            + "KEY,character_id,slot_index,tab,item_id,item_row_id,stack_count,equipped,item_serial)");
+    sql.execute("CREATE TABLE IF NOT EXISTS character_equipment(character_id,slot,instance_id)");
+    sql.execute("CREATE TABLE IF NOT EXISTS p3_worn(character_id INTEGER,instance INTEGER)");
+    sql.execute(
+        "INSERT INTO "
+            + "character_inventory(id,character_id,slot_index,tab,item_id,item_row_id,"
+            + "stack_count,equipped,item_serial) "
+            + "VALUES(11,1,0,0,'fixture-gear',10,1,1,11),(12,1,1,0,'fixture-gear',10,1,0,12)");
+    sql.execute("INSERT INTO p3_worn(character_id,instance) VALUES(1,11)");
+    var gear =
+        org.jfzr.data.dao.EquipmentDao.class.getDeclaredMethod(
+            "replacementInstance",
+            java.sql.Connection.class,
+            long.class,
+            String.class,
+            String.class);
+    gear.setAccessible(true);
+    if (!gear.invoke(null, connection, 1L, "fixture-gear", "MAIN_WEAPON").equals(12L)) {
+      throw new AssertionError("wardrobe-owned instance selected as replacement");
+    }
+
+    Path evidence = Files.createDirectory(root.resolve("logs"));
+    Files.writeString(evidence.resolve("fixture.log"), "start\ncheck\ndone\n");
+    var check =
+        org.jfzr.data.ConsumableMigration.class.getDeclaredMethod(
+            "adjacentEvidence", Path.class, String.class, String.class, String.class);
+    check.setAccessible(true);
+    if (!check.invoke(null, evidence, "fixture.log", "check", "done").equals(true)
+        || !check.invoke(null, evidence, "fixture.log", "start", "done").equals(false)) {
+      throw new AssertionError("adjacent local log evidence changed");
+    }
+  }
+
+  private static void verifyMailboxSnapshotAndSkillAtomicity(
+      org.jfzr.data.Database db, java.sql.Connection connection, java.sql.Statement sql)
+      throws Exception {
+    sql.execute("UPDATE game_character SET level=3 WHERE id=1");
+    var mail = new org.jfzr.economy.MailService(db);
+    if (mail.list(1).size() != 1) {
+      throw new AssertionError("first milestone not delivered");
+    }
+
+    var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+    try (var held = new org.jfzr.feature.WriteTxn(connection)) {
+      if (worker.submit(() -> mail.list(1)).get(2, java.util.concurrent.TimeUnit.SECONDS).size()
+          != 1) {
+        throw new AssertionError("existing mail could not be listed through read-only snapshot");
+      }
+
+    } finally {
+      worker.shutdownNow();
+    }
+    sql.execute("CREATE TABLE Skill(row_id INTEGER PRIMARY KEY,Id TEXT,IsCatalapisSkill TEXT)");
+    sql.execute("INSERT INTO Skill VALUES(1,'FixtureSkill','false')");
+    sql.execute(
+        "CREATE TABLE "
+            + "character_protocol_skill(character_id,skill_id,catalapis_consume_count,PRIMARY"
+            + " KEY(character_id,skill_id))");
+    try {
+      new org.jfzr.data.dao.SkillInstanceDao(db).value(1, "FixtureSkill", 1);
+      throw new AssertionError("missing skill catalog was accepted");
+    } catch (IllegalStateException expected) {
+    }
+    try (var rows2 = sql.executeQuery("SELECT count(*) FROM character_protocol_skill")) {
+      if (!rows2.next() || rows2.getInt(1) != 0) {
+        throw new AssertionError("partial skill identity was committed");
+      }
+    }
+  }
+
+  private static void verifyLocalControlLock(Path root) throws Exception {
+    var local =
+        Class.forName("org.jfzr.LocalControl").getDeclaredConstructor(String.class, Runnable.class);
+    local.setAccessible(true);
+    var state = root.resolve("state.json");
+    try (var first = (AutoCloseable) local.newInstance(state.toString(), (Runnable) () -> {})) {
+      try {
+        local.newInstance(state.toString(), (Runnable) () -> {});
+        throw new AssertionError("two owners for one control file");
+      } catch (java.lang.reflect.InvocationTargetException ex) {
+        if (!(ex.getCause() instanceof java.io.IOException)) {
+          throw ex;
+        }
+      }
+      if (!Files.isRegularFile(state)) {
+        throw new AssertionError("first owner's control state was lost");
+      }
+    }
+    try (var second = (AutoCloseable) local.newInstance(state.toString(), (Runnable) () -> {})) {
+      if (!Files.isRegularFile(state)) {
+        throw new AssertionError("control lock not reusable");
+      }
+    }
+  }
+
+  private static void verifyWardrobePalettesAndSqlScript(
+      org.jfzr.data.Database db, java.sql.Statement sql) throws Exception {
+    sql.execute("CREATE TABLE IF NOT EXISTS p3_dye(instance,channel,color)");
+    sql.execute("INSERT INTO p3_dye VALUES(11,2,71),(11,0,35),(12,0,12)");
+    var colors = org.jfzr.feature.AvatarDyes.palettes(db, List.of(11L, 12L, 13L, 11L));
+    if (!colors.get(11L).equals(Map.of(0, 35, 2, 71))
+        || !colors.get(12L).equals(Map.of(0, 12))
+        || colors.containsKey(13L)) {
+      throw new AssertionError("wardrobe palette crossed item boundaries");
+    }
+
+    var split = org.jfzr.data.Database.class.getDeclaredMethod("splitStatements", String.class);
+    split.setAccessible(true);
+    String script =
+        "CREATE TABLE token_log(v TEXT); CREATE TEMP TRIGGER mark AFTER INSERT ON token_log "
+            + "WHEN NEW.v='in' BEGIN INSERT INTO token_log VALUES('a;--b'); /* ; */ "
+            + "INSERT INTO token_log VALUES(CASE WHEN 1 THEN 'after' ELSE 'x' END); END; -- two on one line\n"
+            + "INSERT INTO token_log VALUES('in');";
+    var statements = (List<?>) split.invoke(null, script);
+    if (statements.size() != 3) {
+      throw new AssertionError("trigger body split incorrectly");
+    }
+
+    for (Object st : statements) {
+      sql.execute((String) st);
+    }
+
+    try (var rows = sql.executeQuery("SELECT group_concat(v,',') FROM token_log")) {
+      if (!rows.next() || !"in,a;--b,after".equals(rows.getString(1))) {
+        throw new AssertionError("SQL literal or trigger damaged");
+      }
+    }
+  }
+
+  private static void verifyCombatReservationAndDailyTimer() throws Exception {
+    var combatType = org.jfzr.protocol.StageCombatState.class;
+    var newCombat = combatType.getDeclaredConstructor();
+    newCombat.setAccessible(true);
+    var room = newCombat.newInstance();
+    var pending = combatType.getDeclaredField("settlementRequested");
+    pending.setAccessible(true);
+    var settled = combatType.getDeclaredField("settleSent");
+    settled.setAccessible(true);
+    settled.setBoolean(room, true);
+    pending.setBoolean(room, true);
+    long first = room.reserveSettlement();
+    if (first < 0 || room.reserveSettlement() != -1) {
+      throw new AssertionError("settlement reserved twice");
+    }
+
+    room.retrySettlement(first);
+    long second = room.reserveSettlement();
+    if (second <= first) {
+      throw new AssertionError("failed preparation not reservable again");
+    }
+
+    room.retrySettlement(first);
+    if (room.reserveSettlement() != -1) {
+      throw new AssertionError("stale settlement callback revived current run");
+    }
+
+    var schedule = org.jfzr.feature.DailyTimer.class.getDeclaredMethod("schedule", Runnable.class);
+    schedule.setAccessible(true);
+    Runnable stop =
+        (Runnable)
+            schedule.invoke(
+                null,
+                (Runnable)
+                    () -> {
+                      throw new AssertionError("not the daily boundary");
+                    });
+    stop.run();
+    stop.run();
+  }
+
+  private static void verifyCombatFeedbackScheduling() throws Exception {
+    var loop = new io.netty.channel.embedded.EmbeddedChannel();
+    var schedule =
+        org.jfzr.combat.CombatFeedbackSync.class.getDeclaredMethod(
+            "schedule",
+            io.netty.util.concurrent.EventExecutor.class,
+            java.util.function.BooleanSupplier.class,
+            Runnable.class,
+            Runnable.class);
+    schedule.setAccessible(true);
+    var done = new java.util.concurrent.atomic.AtomicInteger();
+    try {
+      schedule.invoke(
+          null,
+          loop.eventLoop(),
+          (java.util.function.BooleanSupplier) () -> true,
+          (Runnable)
+              () -> {
+                throw new IllegalStateException("test-only delivery exception");
+              },
+          (Runnable) done::incrementAndGet);
+      loop.runScheduledPendingTasks();
+      loop.runPendingTasks();
+      if (done.get() != 1) {
+        throw new AssertionError("periodic release missing after publish exception");
+      }
+
+      schedule.invoke(
+          null,
+          loop.eventLoop(),
+          (java.util.function.BooleanSupplier) () -> false,
+          (Runnable)
+              () -> {
+                throw new AssertionError("inactive channel delivered");
+              },
+          (Runnable) done::incrementAndGet);
+      loop.runScheduledPendingTasks();
+      loop.runPendingTasks();
+      if (done.get() != 2) {
+        throw new AssertionError("retired schedule not released");
+      }
+
+    } finally {
+      loop.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyOpcodeRegistry() throws Exception {
+    try (var rows =
+        new java.io.BufferedReader(
+            new java.io.StringReader("1,A,C2S,verified\n1,B,S2C,unverified"))) {
+      var names = OpcodeRegistry.parse(rows);
+      if (!names.namesOf(1).equals(Set.of("A", "B"))
+          || !names.nameOf(1).equals("B")
+          || names.isVerified("B")) {
+        throw new AssertionError("catalog alias metadata");
+      }
+    }
+    try (var rows =
+        new java.io.BufferedReader(new java.io.StringReader("1,A,S2C,verified\nnot-a-number,B"))) {
+      try {
+        OpcodeRegistry.parse(rows);
+        throw new AssertionError("partial catalog escaped");
+      } catch (java.io.IOException expected) {
+      }
+    }
+    var catalog = OpcodeRegistry.load();
+    if (catalog.all().keySet().stream().mapToInt(k -> catalog.namesOf(k).size()).sum()
+        != catalog.size()) {
+      throw new AssertionError("not every bundled name survived");
+    }
+  }
+
+  private static int verifyLuaAndNestedValues(String resourceRoot) throws Exception {
     Class<?> calculator = Class.forName("org.jfzr.game.PlayerStatusCalculator");
     Method strip = calculator.getDeclaredMethod("stripComments", String.class);
     strip.setAccessible(true);
     String text = "actor:SetInt(\"MaxHp\", 10) -- comment\nlocal a='a\\\"--b'\n--[=[x\ny]=]\n";
-    String result = (String)strip.invoke(null,text);
-    if (result.length()!=text.length() || result.contains("comment") || !result.contains("\"MaxHp\"") || !result.contains("a\\\"--b")) throw new AssertionError("Lua scanner");
-    Path scripts = Path.of(args[0], "Common/Script/Formula");
-    int parsed=0;
-    for (Path script : Files.list(scripts).filter(p->p.toString().endsWith(".lua")).toList()) {
+    String result = (String) strip.invoke(null, text);
+    if (result.length() != text.length()
+        || result.contains("comment")
+        || !result.contains("\"MaxHp\"")
+        || !result.contains("a\\\"--b")) {
+      throw new AssertionError("Lua scanner");
+    }
+
+    Path scripts = Path.of(resourceRoot, "Common/Script/Formula");
+    int parsed = 0;
+    for (Path script :
+        Files.list(scripts).filter(inputPath -> inputPath.toString().endsWith(".lua")).toList()) {
       String input = new String(Files.readAllBytes(script), StandardCharsets.ISO_8859_1);
-      String output = (String)strip.invoke(null,input);
-      if (input.length()!=output.length()) throw new AssertionError(script);
+      String output = (String) strip.invoke(null, input);
+      if (input.length() != output.length()) {
+        throw new AssertionError(script);
+      }
+
       parsed++;
     }
-    Method set = RoleBusinessFrames.class.getDeclaredMethod("set",Map.class,String.class,Object.class);
+    Method set =
+        RoleBusinessFrames.class.getDeclaredMethod("set", Map.class, String.class, Object.class);
     set.setAccessible(true);
-    Map<String,Object> inner=new HashMap<>(Map.of("Value",1L));
-    Map<String,Object> outer=new HashMap<>(Map.of("Child",inner));
-    set.invoke(null,outer,"Child.Value",7L);
-    if (!inner.get("Value").equals(7L) || outer.containsKey("Value")) throw new AssertionError("nested scalar setter");
-    byte[] payload=new byte[4096]; new Random(1).nextBytes(payload);
-    var enc=SboxCryptor.forServerDownlink(0xF8F2F2F8);
-    var dec=SboxCryptor.forClientUplink(0xF8F2F2F8);
-    if (!Arrays.equals(payload,dec.decode(enc.encode(payload,0,payload.length),0,payload.length))) throw new AssertionError("Sbox");
-    byte[] owned=FrameCodec.packetBuffer(21984,0x1234,payload);
-    byte[] originalWire=owned.clone(); var encOld=SboxCryptor.forServerDownlink(721);
-    var encNew=SboxCryptor.forServerDownlink(721);var decNew=SboxCryptor.forClientUplink(721);
-    byte[] expectedBody=encOld.encode(owned,4,owned.length-4);
-    encNew.encodeInPlace(owned,4,owned.length-4);
-    if(!Arrays.equals(Arrays.copyOfRange(owned,4,owned.length),expectedBody)||!Arrays.equals(Arrays.copyOfRange(owned,0,4),Arrays.copyOf(originalWire,4))) throw new AssertionError("owned frame encryption mismatch");
-    decNew.decodeInPlace(owned,4,owned.length-4);
-    if(!Arrays.equals(owned,originalWire) || (owned[4]&255)!=0x34 || (owned[5]&255)!=0x12) throw new AssertionError("owned frame layout/round trip");
-    var tick=new java.util.concurrent.atomic.AtomicLong(100);
-    var transfers=new org.jfzr.session.AccountRegistry(java.time.Duration.ofNanos(10),2,tick::get);
-    var first=transfers.issue("Local","SyntheticA");var second=transfers.issue("Local","SyntheticB");
-    if(transfers.claim("Local","SyntheticB",first)||!transfers.claim("Local","SyntheticA",first)||transfers.claim("Local","SyntheticA",first))throw new AssertionError("ticket ownership/single use");
-    tick.addAndGet(10);if(transfers.claim("Local","SyntheticB",second))throw new AssertionError("expired ticket");
-    var sessions=java.util.stream.IntStream.range(0,3).mapToObj(i->new org.jfzr.session.Session("qa"+i,null,org.jfzr.session.Stage.GAME)).toList();
-    java.util.stream.IntStream.range(0,3).parallel().forEach(i->{var st=sessions.get(i).stageRoom().combat();st.setBossSerial(77+i);st.setCurrentSectorQuiet(sessions.get(i),"Sector0"+(i+1));});
-    if(sessions.get(0).stageRoom()==sessions.get(1).stageRoom())throw new AssertionError("room alias");
-    sessions.get(0).leaveStageRoom();if(sessions.get(0).stageRoom().combat().bossSerial()!=0||sessions.get(1).stageRoom().combat().bossSerial()!=78||sessions.get(2).stageRoom().combat().bossSerial()!=79)throw new AssertionError("release isolation");
-    var m=new org.jfzr.balance.RunMetrics();var weights=org.jfzr.balance.RunMetrics.Weights.load(Path.of(args[0]));
-    m.kill(1);m.kill(100_000_000);m.hitTaken(true);var resultMetric=m.snapshot(weights);
-    if(resultMetric.kills()!=2||resultMetric.deaths()!=1||resultMetric.score()!=110||!resultMetric.tier().equals("SS"))throw new AssertionError("local scoring formula");
-    m.reset();if(m.snapshot(weights).score()!=0)throw new AssertionError("new run counter reset");
-    var rules=org.jfzr.balance.SoloBalance.from(new java.util.Properties());
-    if(rules.bonus("A",1,true).cash()!=48||org.jfzr.balance.SoloBalance.VANILLA.bonus("SS",150,true).gold()!=0||Math.abs(rules.equipment("AttackPower",5,100)-115)>.00001)throw new AssertionError("solo/vanilla separation");
+    Map<String, Object> inner = new HashMap<>(Map.of("Value", 1L));
+    Map<String, Object> outer = new HashMap<>(Map.of("Child", inner));
+    set.invoke(null, outer, "Child.Value", 7L);
+    if (!inner.get("Value").equals(7L) || outer.containsKey("Value")) {
+      throw new AssertionError("nested scalar setter");
+    }
+    return parsed;
+  }
+
+  private static void verifyOwnedFrameCryptor() throws Exception {
+    byte[] payload = new byte[4096];
+    new Random(1).nextBytes(payload);
+    var enc = SboxCryptor.forServerDownlink(0xF8F2F2F8);
+    var dec = SboxCryptor.forClientUplink(0xF8F2F2F8);
+    if (!Arrays.equals(
+        payload, dec.decode(enc.encode(payload, 0, payload.length), 0, payload.length))) {
+      throw new AssertionError("Sbox");
+    }
+
+    byte[] owned = FrameCodec.packetBuffer(21984, 0x1234, payload);
+    byte[] originalWire = owned.clone();
+    var encOld = SboxCryptor.forServerDownlink(721);
+    var encNew = SboxCryptor.forServerDownlink(721);
+    var decNew = SboxCryptor.forClientUplink(721);
+    byte[] expectedBody = encOld.encode(owned, 4, owned.length - 4);
+    encNew.encodeInPlace(owned, 4, owned.length - 4);
+    if (!Arrays.equals(Arrays.copyOfRange(owned, 4, owned.length), expectedBody)
+        || !Arrays.equals(Arrays.copyOfRange(owned, 0, 4), Arrays.copyOf(originalWire, 4))) {
+      throw new AssertionError("owned frame encryption mismatch");
+    }
+
+    decNew.decodeInPlace(owned, 4, owned.length - 4);
+    if (!Arrays.equals(owned, originalWire)
+        || (owned[4] & 255) != 0x34
+        || (owned[5] & 255) != 0x12) {
+      throw new AssertionError("owned frame layout/round trip");
+    }
+  }
+
+  private static void verifyTransferAndRoomIsolation() throws Exception {
+    var tick = new java.util.concurrent.atomic.AtomicLong(100);
+    var transfers =
+        new org.jfzr.session.AccountRegistry(java.time.Duration.ofNanos(10), 2, tick::get);
+    var first = transfers.issue("Local", "SyntheticA");
+    var second = transfers.issue("Local", "SyntheticB");
+    if (transfers.claim("Local", "SyntheticB", first)
+        || !transfers.claim("Local", "SyntheticA", first)
+        || transfers.claim("Local", "SyntheticA", first)) {
+      throw new AssertionError("ticket ownership/single use");
+    }
+
+    tick.addAndGet(10);
+    if (transfers.claim("Local", "SyntheticB", second)) {
+      throw new AssertionError("expired ticket");
+    }
+
+    var sessions =
+        java.util.stream.IntStream.range(0, 3)
+            .mapToObj(
+                i -> new org.jfzr.session.Session("qa" + i, null, org.jfzr.session.Stage.GAME))
+            .toList();
+    java.util.stream.IntStream.range(0, 3)
+        .parallel()
+        .forEach(
+            i -> {
+              var st = sessions.get(i).stageRoom().combat();
+              st.setBossSerial(77 + i);
+              st.setCurrentSectorQuiet(sessions.get(i), "Sector0" + (i + 1));
+            });
+    if (sessions.get(0).stageRoom() == sessions.get(1).stageRoom()) {
+      throw new AssertionError("room alias");
+    }
+
+    sessions.get(0).leaveStageRoom();
+    if (sessions.get(0).stageRoom().combat().bossSerial() != 0
+        || sessions.get(1).stageRoom().combat().bossSerial() != 78
+        || sessions.get(2).stageRoom().combat().bossSerial() != 79) {
+      throw new AssertionError("release isolation");
+    }
+  }
+
+  private static void verifyRunScoreAndBalance(String resourceRoot) throws Exception {
+    var runMetrics = new org.jfzr.balance.RunMetrics();
+    var weights = org.jfzr.balance.RunMetrics.Weights.load(Path.of(resourceRoot));
+    runMetrics.kill(1);
+    runMetrics.kill(100_000_000);
+    runMetrics.hitTaken(true);
+    var resultMetric = runMetrics.snapshot(weights);
+    if (resultMetric.kills() != 2
+        || resultMetric.deaths() != 1
+        || resultMetric.score() != 110
+        || !resultMetric.tier().equals("SS")) {
+      throw new AssertionError("local scoring formula");
+    }
+
+    runMetrics.reset();
+    if (runMetrics.snapshot(weights).score() != 0) {
+      throw new AssertionError("new run counter reset");
+    }
+
+    var rules = org.jfzr.balance.SoloBalance.from(new java.util.Properties());
+    if (rules.bonus("A", 1, true).cash() != 48
+        || org.jfzr.balance.SoloBalance.VANILLA.bonus("SS", 150, true).gold() != 0
+        || Math.abs(rules.equipment("AttackPower", 5, 100) - 115) > .00001) {
+      throw new AssertionError("solo/vanilla separation");
+    }
+
     enhancementPityAndRollback(rules);
-    var immutableSchemas=new java.util.HashMap<Integer,byte[]>();
-    for(int op: NativeStructuredCodec.opcodes()) immutableSchemas.put(op,NativeStructuredCodec.encode(op,NativeStructuredCodec.absentState(op)));
-    java.util.stream.IntStream.range(0,4).parallel().forEach(i->{
-      for(int turn=0;turn<4;turn++)for(var e:immutableSchemas.entrySet()){
-        int op=e.getKey();var body=NativeStructuredCodec.encode(op,NativeStructuredCodec.absentState(op));
-        if(!Arrays.equals(body,e.getValue()))throw new AssertionError("schema concurrency");
-        NativeStructuredCodec.decode(op,body);
-      }
-    });
-    WhoAreYou.selfCheck();
-    WorldStatusPush.selfCheck();
+  }
+
+  private static void verifyConcurrentSchemas() throws Exception {
+    var immutableSchemas = new java.util.HashMap<Integer, byte[]>();
+    for (int op : NativeStructuredCodec.opcodes()) {
+      immutableSchemas.put(
+          op, NativeStructuredCodec.encode(op, NativeStructuredCodec.absentState(op)));
+    }
+
+    java.util.stream.IntStream.range(0, 4)
+        .parallel()
+        .forEach(
+            i -> {
+              for (int turn = 0; turn < 4; turn++) {
+                for (var entry : immutableSchemas.entrySet()) {
+                  int op = entry.getKey();
+                  var body =
+                      NativeStructuredCodec.encode(op, NativeStructuredCodec.absentState(op));
+                  if (!Arrays.equals(body, entry.getValue())) {
+                    throw new AssertionError("schema concurrency");
+                  }
+
+                  NativeStructuredCodec.decode(op, body);
+                }
+              }
+            });
+  }
+
+  private static void verifyTutorialWire() throws Exception {
     // 0xD04F ToServer::TutorialSystem::SetTutorial wire layout (JFZR.exe 0x020D34A0):
     // PlayerId (wstring) + TutorialId (wstring) + optional 3-byte client uplink trailer.
     byte[] liveEmpty = HexFormat.of().parseHex("06006e6d1f758259a668615f00000100000011e975");
     var emptyReport = org.jfzr.game.TutorialProgressSync.parseReport(liveEmpty);
-    if (emptyReport == null || !emptyReport.playerId().equals("\u6d6e\u751f\u5982\u68a6\u5f61") || !emptyReport.tutorialId().isEmpty()) {
+    if (emptyReport == null
+        || !emptyReport.playerId().equals("\u6d6e\u751f\u5982\u68a6\u5f61")
+        || !emptyReport.tutorialId().isEmpty()) {
       throw new AssertionError("0xD04F empty wstring decode");
     }
-    byte[] validWithTrailer = new PacketWriter()
-      .bytes(RoleListBuilder.wstr("\u6d6e\u751f\u5982\u68a6\u5f61"))
-      .bytes(RoleListBuilder.wstr("Tutorial_NewSkillPopup"))
-      .u8(0x11).u8(0xAA).u8(0x55)
-      .toByteArray();
+    byte[] validWithTrailer =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr("\u6d6e\u751f\u5982\u68a6\u5f61"))
+            .bytes(RoleListBuilder.wstr("Tutorial_NewSkillPopup"))
+            .u8(0x11)
+            .u8(0xAA)
+            .u8(0x55)
+            .toByteArray();
     var validReport = org.jfzr.game.TutorialProgressSync.parseReport(validWithTrailer);
-    if (validReport == null || !validReport.playerId().equals("\u6d6e\u751f\u5982\u68a6\u5f61") || !validReport.tutorialId().equals("Tutorial_NewSkillPopup")) {
+    if (validReport == null
+        || !validReport.playerId().equals("\u6d6e\u751f\u5982\u68a6\u5f61")
+        || !validReport.tutorialId().equals("Tutorial_NewSkillPopup")) {
       throw new AssertionError("0xD04F valid report decode");
     }
     byte[] badTrailer = Arrays.copyOf(validWithTrailer, validWithTrailer.length + 1);
     if (org.jfzr.game.TutorialProgressSync.parseReport(badTrailer) != null) {
       throw new AssertionError("0xD04F trailing garbage must be rejected");
     }
-    byte[] badNoNull = new PacketWriter().u16(1).u16(0x0041).bytes(RoleListBuilder.wstr("X")).toByteArray();
+    byte[] badNoNull =
+        new PacketWriter().u16(1).u16(0x0041).bytes(RoleListBuilder.wstr("X")).toByteArray();
     if (org.jfzr.game.TutorialProgressSync.parseReport(badNoNull) != null) {
       throw new AssertionError("0xD04F missing terminator must be rejected");
     }
-    System.out.println("PASS: Lua quoting/comments ("+parsed+" real formula scripts), nested scalar update, Sbox, handshake, WorldInfo and 0xD04F tutorial vectors");
   }
 }

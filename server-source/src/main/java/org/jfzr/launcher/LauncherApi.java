@@ -33,13 +33,18 @@ public final class LauncherApi implements AutoCloseable {
   private final ConcurrentMap<String, LauncherApi.Credential> tickets = new ConcurrentHashMap<>();
   private final ConcurrentMap<String, String> localLaunches = new ConcurrentHashMap<>();
 
-  public LauncherApi(GameContext var1) throws Exception {
-    this.ctx = var1;
-    this.secret = Files.readString(Path.of(System.getProperty("jfzr.launcher.key", "data/launcher.key"))).trim();
+  public LauncherApi(GameContext inputCtx) throws Exception {
+    this.ctx = inputCtx;
+    this.secret =
+        Files.readString(Path.of(System.getProperty("jfzr.launcher.key", "data/launcher.key")))
+            .trim();
     if (this.secret.length() < 40) {
       throw new IllegalStateException("Invalid launcher control key");
     } else {
-      this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", Integer.getInteger("jfzr.launcher.port", 39039)), 8);
+      this.server =
+          HttpServer.create(
+              new InetSocketAddress("127.0.0.1", Integer.getInteger("jfzr.launcher.port", 39039)),
+              8);
       this.server.setExecutor(this.executor);
       this.server.createContext("/api/", this::handle);
       active = this;
@@ -47,20 +52,22 @@ public final class LauncherApi implements AutoCloseable {
     }
   }
 
-  public static boolean accept(String var0, String var1) {
-    LauncherApi var2 = active;
-    if (var2 == null) {
+  public static boolean accept(String acceptKey, String inputAcceptKey) {
+    LauncherApi launcherApi = active;
+    if (launcherApi == null) {
       return !Boolean.getBoolean("jfzr.launcher.enabled");
     } else {
-      String key = var1.replace("\u0000", "");
-      LauncherApi.Credential var3 = var2.tickets.get(key);
-      if (var3 != null && var3.expires() > System.currentTimeMillis() && var3.account().equals(var0)
-          && var2.tickets.remove(key, var3)) {
-        var2.localLaunches.remove(var0, key);
+      String key = inputAcceptKey.replace("\u0000", "");
+      LauncherApi.Credential credential = launcherApi.tickets.get(key);
+      if (credential != null
+          && credential.expires() > System.currentTimeMillis()
+          && credential.account().equals(acceptKey)
+          && launcherApi.tickets.remove(key, credential)) {
+        launcherApi.localLaunches.remove(acceptKey, key);
 
         try {
-          return var2.accountsEnabled(var0);
-        } catch (Exception var5) {
+          return launcherApi.accountsEnabled(acceptKey);
+        } catch (Exception failure) {
           return false;
         }
       } else {
@@ -69,209 +76,257 @@ public final class LauncherApi implements AutoCloseable {
     }
   }
 
-  public static boolean acceptNativeLogon(String var0, String var1, boolean var2) {
-    LauncherApi var3 = active;
-    if (var3 == null) {
+  public static boolean acceptNativeLogon(
+      String acceptNativeLogonKey, String inputAcceptNativeLogonKey, boolean enabled) {
+    LauncherApi launcherApi = active;
+    if (launcherApi == null) {
       return !Boolean.getBoolean("jfzr.launcher.enabled");
-    } else if (!var1.isEmpty()) {
-      return accept(var0, var1);
-    } else if (!var2) {
+    } else if (!inputAcceptNativeLogonKey.isEmpty()) {
+      return accept(acceptNativeLogonKey, inputAcceptNativeLogonKey);
+    } else if (!enabled) {
       return false;
     } else {
-      String var4 = var3.localLaunches.remove(var0);
-      return var4 != null && accept(var0, var4);
+      String text = launcherApi.localLaunches.remove(acceptNativeLogonKey);
+      return text != null && accept(acceptNativeLogonKey, text);
     }
   }
 
-  private String issue(ConcurrentMap<String, LauncherApi.Credential> var1, String var2, long var3) {
-    long var5 = System.currentTimeMillis();
-    var1.entrySet().removeIf(var2x -> ((LauncherApi.Credential)var2x.getValue()).expires() < var5);
-    if (var1.size() > 4096) {
-      throw new IllegalArgumentException("\u767b\u5f55\u8bf7\u6c42\u8fc7\u591a\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5");
+  private String issue(
+      ConcurrentMap<String, LauncherApi.Credential> concurrentMap, String issueKey, long issueId) {
+    long currentTimeMillis = System.currentTimeMillis();
+    concurrentMap
+        .entrySet()
+        .removeIf(
+            entry -> ((LauncherApi.Credential) entry.getValue()).expires() < currentTimeMillis);
+    if (concurrentMap.size() > 4096) {
+      throw new IllegalArgumentException("登录请求过多，请稍后重试");
     } else {
-      byte[] var7 = new byte[32];
-      new SecureRandom().nextBytes(var7);
-      String var8 = HexFormat.of().formatHex(var7);
-      var1.put(var8, new LauncherApi.Credential(var2, var5 + var3));
-      return var8;
+      byte[] buffer = new byte[32];
+      new SecureRandom().nextBytes(buffer);
+      String formatHex = HexFormat.of().formatHex(buffer);
+      concurrentMap.put(
+          formatHex, new LauncherApi.Credential(issueKey, currentTimeMillis + issueId));
+      return formatHex;
     }
   }
 
-  private void handle(HttpExchange var1) {
+  private void handle(HttpExchange httpExchange) {
     try {
       try {
-        String var2 = var1.getRequestURI().getPath();
-        if (var1.getRequestHeaders().containsKey("Origin")) {
-          reply(var1, 403, "error", "\u62d2\u7edd\u6d4f\u89c8\u5668\u8de8\u7ad9\u8bf7\u6c42");
-          return;
-        }
-
-        if (!MessageDigest.isEqual(
-          this.secret.getBytes(StandardCharsets.UTF_8),
-          Objects.toString(var1.getRequestHeaders().getFirst("X-JFZR-Control"), "").getBytes(StandardCharsets.UTF_8)
-        )) {
-          reply(var1, 403, "error", "\u542f\u52a8\u5668\u51ed\u636e\u65e0\u6548");
-          return;
-        }
-
-        if (var2.equals("/api/status") && var1.getRequestMethod().equals("GET")) {
-          try (Connection var27 = this.ctx.database().open()) {
-            reply(var1, 200, "status", "ready", "multiplier", ExperiencePolicy.get(var27), "pid", ProcessHandle.current().pid());
-            return;
-          }
-        }
-
-        if (!var1.getRequestMethod().equals("POST")) {
-          reply(var1, 405, "error", "\u9700\u8981 POST \u8bf7\u6c42");
-          return;
-        }
-
-        byte[] var3 = var1.getRequestBody().readNBytes(4097);
-        if (var3.length > 4096) {
-          reply(var1, 413, "error", "\u8bf7\u6c42\u8fc7\u5927");
-          return;
-        }
-
-        HashMap<String, String> var4 = new HashMap<>();
-
-        for (String var8 : new String(var3, StandardCharsets.UTF_8).split("&")) {
-          String[] var9 = var8.split("=", 2);
-          if (var9.length == 2) {
-            var4.put(URLDecoder.decode(var9[0], StandardCharsets.UTF_8), URLDecoder.decode(var9[1], StandardCharsets.UTF_8));
-          }
-        }
-
-        LauncherAccounts var28 = new LauncherAccounts(this.ctx.database());
-        switch (var2) {
-          case "/api/register":
-            var28.register(var4.getOrDefault("account", ""), var4.getOrDefault("password", ""));
-            reply(var1, 200, "message", "\u6ce8\u518c\u6210\u529f\uff0c\u8bf7\u767b\u5f55");
-            return;
-          case "/api/login":
-            String var32 = var4.getOrDefault("account", "");
-            if (var28.authenticate(var32, var4.getOrDefault("password", ""))) {
-              reply(var1, 200, "session", this.issue(this.sessions, var32, 86400000L), "account", var32);
-              return;
-            }
-
-            reply(var1, 401, "error", "\u8d26\u53f7\u6216\u5bc6\u7801\u9519\u8bef\uff0c\u6216\u8d26\u53f7\u5df2\u505c\u7528");
-            return;
-          case "/api/ticket":
-            LauncherApi.Credential var31 = this.sessions.get(var4.getOrDefault("session", ""));
-            if (var31 != null && var31.expires() >= System.currentTimeMillis() && this.accountsEnabled(var31.account())) {
-              String var34 = this.issue(this.tickets, var31.account(), 300000L);
-              this.localLaunches.entrySet().removeIf(var1x -> !this.tickets.containsKey(var1x.getValue()));
-              String var10 = this.localLaunches.put(var31.account(), var34);
-              if (var10 != null) {
-                this.tickets.remove(var10);
-              }
-
-              reply(var1, 200, "ticket", var34);
-              return;
-            }
-
-            reply(var1, 401, "error", "\u767b\u5f55\u5df2\u8fc7\u671f\uff0c\u8bf7\u91cd\u65b0\u767b\u5f55");
-            return;
-          case "/api/experience":
-            int var30 = Integer.parseInt(var4.getOrDefault("multiplier", "0"));
-
-            try (Connection var33 = this.ctx.database().open()) {
-              ExperiencePolicy.set(var33, var30);
-            }
-
-            reply(var1, 200, "multiplier", var30);
-            return;
-          case "/api/shutdown":
-            reply(var1, 200, "message", "\u670d\u52a1\u7aef\u6b63\u5728\u5173\u95ed");
-            Thread.ofPlatform().start(() -> {
-              try {
-                Thread.sleep(250L);
-              } catch (InterruptedException var1x) {
-              }
-
-              System.exit(0);
-            });
-            return;
-          default:
-            reply(var1, 404, "error", "\u63a5\u53e3\u4e0d\u5b58\u5728");
-        }
-      } catch (IllegalArgumentException var24) {
-        safeReply(var1, 400, var24.getMessage());
-      } catch (Exception var25) {
-        LoggerFactory.getLogger(LauncherApi.class).error("Launcher API failed", var25);
-        safeReply(var1, 500, "\u670d\u52a1\u7aef\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u67e5\u770b\u65e5\u5fd7");
+        route(httpExchange);
+      } catch (IllegalArgumentException illegalArgumentException) {
+        safeReply(httpExchange, 400, illegalArgumentException.getMessage());
+      } catch (Exception failure) {
+        LoggerFactory.getLogger(LauncherApi.class).error("Launcher API failed", failure);
+        safeReply(httpExchange, 500, "服务端操作失败，请查看日志");
       }
     } finally {
-      var1.close();
+      httpExchange.close();
     }
   }
 
-  private boolean accountsEnabled(String var1) throws Exception {
-    boolean var5;
-    try (
-      Connection var2 = this.ctx.database().open();
-      PreparedStatement var3 = var2.prepareStatement("SELECT banned FROM account WHERE login=?");
-    ) {
-      var3.setString(1, var1);
+  private void route(HttpExchange httpExchange) throws Exception {
+    String path = httpExchange.getRequestURI().getPath();
+    if (httpExchange.getRequestHeaders().containsKey("Origin")) {
+      reply(httpExchange, 403, "error", "拒绝浏览器跨站请求");
+      return;
+    }
 
-      try (ResultSet var4 = var3.executeQuery()) {
-        var5 = var4.next() && var4.getInt(1) == 0;
+    if (!MessageDigest.isEqual(
+        this.secret.getBytes(StandardCharsets.UTF_8),
+        Objects.toString(httpExchange.getRequestHeaders().getFirst("X-JFZR-Control"), "")
+            .getBytes(StandardCharsets.UTF_8))) {
+      reply(httpExchange, 403, "error", "启动器凭据无效");
+      return;
+    }
+
+    if (path.equals("/api/status") && httpExchange.getRequestMethod().equals("GET")) {
+      try (Connection connection = this.ctx.database().open()) {
+        reply(
+            httpExchange,
+            200,
+            "status",
+            "ready",
+            "multiplier",
+            ExperiencePolicy.get(connection),
+            "pid",
+            ProcessHandle.current().pid());
+        return;
       }
     }
 
-    return var5;
+    if (!httpExchange.getRequestMethod().equals("POST")) {
+      reply(httpExchange, 405, "error", "需要 POST 请求");
+      return;
+    }
+
+    byte[] nBytes = httpExchange.getRequestBody().readNBytes(4097);
+    if (nBytes.length > 4096) {
+      reply(httpExchange, 413, "error", "请求过大");
+      return;
+    }
+
+    HashMap<String, String> lookup = new HashMap<>();
+
+    for (String text : new String(nBytes, StandardCharsets.UTF_8).split("&")) {
+      String[] split = text.split("=", 2);
+      if (split.length == 2) {
+        lookup.put(
+            URLDecoder.decode(split[0], StandardCharsets.UTF_8),
+            URLDecoder.decode(split[1], StandardCharsets.UTF_8));
+      }
+    }
+
+    handlePost(httpExchange, path, lookup);
   }
 
-  private static String quote(String var0) {
-    StringBuilder var1 = new StringBuilder("\"");
+  private void handlePost(HttpExchange httpExchange, String path, HashMap<String, String> lookup)
+      throws Exception {
+    LauncherAccounts launcherAccounts = new LauncherAccounts(this.ctx.database());
+    switch (path) {
+      case "/api/register":
+        launcherAccounts.register(
+            lookup.getOrDefault("account", ""), lookup.getOrDefault("password", ""));
+        reply(httpExchange, 200, "message", "注册成功，请登录");
+        return;
+      case "/api/login":
+        String currentAccount = lookup.getOrDefault("account", "");
+        if (launcherAccounts.authenticate(currentAccount, lookup.getOrDefault("password", ""))) {
+          reply(
+              httpExchange,
+              200,
+              "session",
+              this.issue(this.sessions, currentAccount, 86400000L),
+              "account",
+              currentAccount);
+          return;
+        }
 
-    for (char var5 : var0.toCharArray()) {
-      switch (var5) {
+        reply(httpExchange, 401, "error", "账号或密码错误，或账号已停用");
+        return;
+      case "/api/ticket":
+        replyWithTicket(httpExchange, lookup);
+        return;
+      case "/api/experience":
+        int currentMultiplier = Integer.parseInt(lookup.getOrDefault("multiplier", "0"));
+
+        try (Connection currentConnection = this.ctx.database().open()) {
+          ExperiencePolicy.set(currentConnection, currentMultiplier);
+        }
+
+        reply(httpExchange, 200, "multiplier", currentMultiplier);
+        return;
+      case "/api/shutdown":
+        reply(httpExchange, 200, "message", "服务端正在关闭");
+        Thread.ofPlatform()
+            .start(
+                () -> {
+                  try {
+                    Thread.sleep(250L);
+                  } catch (InterruptedException interruptedException) {
+                  }
+
+                  System.exit(0);
+                });
+        return;
+      default:
+        reply(httpExchange, 404, "error", "接口不存在");
+    }
+  }
+
+  private void replyWithTicket(HttpExchange httpExchange, HashMap<String, String> lookup)
+      throws Exception {
+    LauncherApi.Credential credential = this.sessions.get(lookup.getOrDefault("session", ""));
+    if (credential != null
+        && credential.expires() >= System.currentTimeMillis()
+        && this.accountsEnabled(credential.account())) {
+      String currentIssue = this.issue(this.tickets, credential.account(), 300000L);
+      this.localLaunches.entrySet().removeIf(entry -> !this.tickets.containsKey(entry.getValue()));
+      String currentText = this.localLaunches.put(credential.account(), currentIssue);
+      if (currentText != null) {
+        this.tickets.remove(currentText);
+      }
+
+      reply(httpExchange, 200, "ticket", currentIssue);
+      return;
+    }
+
+    reply(httpExchange, 401, "error", "登录已过期，请重新登录");
+    return;
+  }
+
+  private boolean accountsEnabled(String accountsEnabledKey) throws Exception {
+    boolean enabled;
+    try (Connection connection = this.ctx.database().open();
+        PreparedStatement findAccount =
+            connection.prepareStatement("SELECT banned FROM account WHERE login=?"); ) {
+      findAccount.setString(1, accountsEnabledKey);
+
+      try (ResultSet rows = findAccount.executeQuery()) {
+        enabled = rows.next() && rows.getInt(1) == 0;
+      }
+    }
+
+    return enabled;
+  }
+
+  private static String quote(String quoteKey) {
+    StringBuilder textBuilder = new StringBuilder("\"");
+
+    for (char character : quoteKey.toCharArray()) {
+      switch (character) {
         case '\t':
-          var1.append("\\t");
+          textBuilder.append("\\t");
           break;
         case '\n':
-          var1.append("\\n");
+          textBuilder.append("\\n");
           break;
         case '\r':
-          var1.append("\\r");
+          textBuilder.append("\\r");
           break;
         case '"':
-          var1.append("\\\"");
+          textBuilder.append("\\\"");
           break;
         case '\\':
-          var1.append("\\\\");
+          textBuilder.append("\\\\");
           break;
         default:
-          if (var5 < ' ') {
-            var1.append(String.format("\\u%04x", Integer.valueOf(var5)));
+          if (character < ' ') {
+            textBuilder.append(String.format("\\u%04x", Integer.valueOf(character)));
           } else {
-            var1.append(var5);
+            textBuilder.append(character);
           }
       }
     }
 
-    return var1.append('"').toString();
+    return textBuilder.append('"').toString();
   }
 
-  private static void reply(HttpExchange var0, int var1, Object... var2) throws Exception {
-    StringJoiner var3 = new StringJoiner(",", "{", "}");
+  private static void reply(HttpExchange httpExchange, int replyIndex, Object... arguments)
+      throws Exception {
+    StringJoiner stringJoiner = new StringJoiner(",", "{", "}");
 
-    for (byte var4 = 0; var4 < var2.length; var4 += 2) {
-      var3.add(quote(var2[var4].toString()) + ":" + (var2[var4 + 1] instanceof Number ? var2[var4 + 1] : quote(var2[var4 + 1].toString())));
+    for (byte flag = 0; flag < arguments.length; flag += 2) {
+      stringJoiner.add(
+          quote(arguments[flag].toString())
+              + ":"
+              + (arguments[flag + 1] instanceof Number
+                  ? arguments[flag + 1]
+                  : quote(arguments[flag + 1].toString())));
     }
 
-    byte[] var5 = var3.toString().getBytes(StandardCharsets.UTF_8);
-    var0.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
-    var0.getResponseHeaders().set("Cache-Control", "no-store");
-    var0.sendResponseHeaders(var1, (long)var5.length);
-    var0.getResponseBody().write(var5);
+    byte[] payload = stringJoiner.toString().getBytes(StandardCharsets.UTF_8);
+    httpExchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+    httpExchange.getResponseHeaders().set("Cache-Control", "no-store");
+    httpExchange.sendResponseHeaders(replyIndex, (long) payload.length);
+    httpExchange.getResponseBody().write(payload);
   }
 
-  private static void safeReply(HttpExchange var0, int var1, String var2) {
+  private static void safeReply(
+      HttpExchange httpExchange, int safeReplyIndex, String safeReplyKey) {
     try {
-      reply(var0, var1, "error", Objects.toString(var2, "\u65e0\u6548\u8bf7\u6c42"));
-    } catch (Exception var4) {
+      reply(httpExchange, safeReplyIndex, "error", Objects.toString(safeReplyKey, "无效请求"));
+    } catch (Exception failure) {
     }
   }
 
@@ -285,6 +340,5 @@ public final class LauncherApi implements AutoCloseable {
     this.localLaunches.clear();
   }
 
-  private static record Credential(String account, long expires) {
-  }
+  private static record Credential(String account, long expires) {}
 }

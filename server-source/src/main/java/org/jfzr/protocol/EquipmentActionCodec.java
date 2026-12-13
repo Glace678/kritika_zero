@@ -6,26 +6,30 @@ public final class EquipmentActionCodec {
   public static final int EQUIP_RESULT = 52575;
   public static final int UNEQUIP_RESULT = 17932;
 
-  private EquipmentActionCodec() {
-  }
+  private EquipmentActionCodec() {}
 
-  public static EquipmentActionCodec.Request read(byte[] var0) {
-    PacketReader var1 = new PacketReader(var0);
-    String var2 = QuestCodec.readString(var1);
-    int var3 = var1.u16();
-    String var4 = QuestCodec.readString(var1);
-    int var5 = var1.u16();
-    if (var1.remaining() != 0 && var1.remaining() != 3) {
+  public static EquipmentActionCodec.Request read(byte[] payload) {
+    PacketReader packetReader = new PacketReader(payload);
+    String string = QuestCodec.readString(packetReader);
+    int u16 = packetReader.u16();
+    String currentString = QuestCodec.readString(packetReader);
+    int currentU16 = packetReader.u16();
+    if (packetReader.remaining() != 0 && packetReader.remaining() != 3) {
       throw new IllegalArgumentException("Unexpected equip request footer");
     } else {
-      return new EquipmentActionCodec.Request(var2, var3, var4, var5);
+      return new EquipmentActionCodec.Request(string, u16, currentString, currentU16);
     }
   }
 
-  public static byte[] result(int var0) {
-    return new PacketWriter().u32((long)var0).fieldTag("BlockExpiration").u16(30425).u64(0L).toByteArray();
+  public static byte[] result(int resultIndex) {
+    return new PacketWriter()
+        .u32((long) resultIndex)
+        .fieldTag("BlockExpiration")
+        .u16(30425)
+        .u64(0L)
+        .toByteArray();
   }
 
-  public static record Request(String equipTab, int equipSlot, String inventoryTab, int inventorySlot) {
-  }
+  public static record Request(
+      String equipTab, int equipSlot, String inventoryTab, int inventorySlot) {}
 }

@@ -10,89 +10,164 @@ import javax.crypto.*;
 import javax.crypto.spec.*;
 
 final class AdminAuth {
-    enum Role { SUPER_ADMIN, GM_OPERATOR, VIEWER }
-    record Login(String user,Role role,String csrf,long expires,String address) {}
-    record Issued(String token,Login profile){}
-    private record Throttle(int n,long after){}
-    static final class Denied extends RuntimeException{
-        final int status;
-        Denied(int status){super("access_denied");this.status=status;}
-    }
-    private static final SecureRandom RANDOM=new SecureRandom();
-    private final byte[] signing=bytes(32);
-    private final Map<String,Login> active=new ConcurrentHashMap<>();
-    private final Map<String,Throttle> attempts=new LinkedHashMap<>();
-    private final Map<String,Credential> credentials=new HashMap<>();
-    private record Credential(Role role,String salt,String hash){}
+  enum Role {
+    SUPER_ADMIN,
+    GM_OPERATOR,
+    VIEWER
+  }
 
-    private final Semaphore loginSlots=new Semaphore(3);
-    private final String dummySalt=random(16);
-    private final String dummyHash=random(32);
-    private static byte[] bytes(int count){byte[] b=new byte[count];RANDOM.nextBytes(b);return b;}
-    static String enc(byte[] bytes){return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);}
-    static String random(int length){return enc(bytes(length));}
-    static String hash(char[] secret,String salt)throws Exception{
-        PBEKeySpec key=new PBEKeySpec(secret,Base64.getUrlDecoder().decode(salt),600000,256);
-        try{return enc(SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(key).getEncoded());}
-        finally{key.clearPassword();Arrays.fill(secret,'\0');}
+  record Login(String user, Role role, String csrf, long expires, String address) {}
+
+  record Issued(String token, Login profile) {}
+
+  private record Throttle(int n, long after) {}
+
+  static final class Denied extends RuntimeException {
+    final int status;
+
+    Denied(int status) {
+      super("access_denied");
+      this.status = status;
     }
-    AdminAuth(Map<String,char[]> secrets)throws Exception{
-        try{
-            for(var e:secrets.entrySet()){
-                var secret=e.getValue();
-                check(secret!=null && secret.length>=18 && secret.length<=128,"password_18_to_128");
-                var role=switch(e.getKey()){
-                    case "admin" -> Role.SUPER_ADMIN;
-                    case "operator" -> Role.GM_OPERATOR;
-                    case "viewer" -> Role.VIEWER;
-                    default -> throw new IllegalArgumentException("unknown_login");
-                };
-                String salt=random(16);
-                credentials.put(e.getKey(),new Credential(role,salt,hash(secret,salt)));
-            }
-            check(!credentials.isEmpty(),"no_console_password");
-        }finally{secrets.values().forEach(p->Arrays.fill(p,(char)0));}
+  }
+
+  private static final SecureRandom RANDOM = new SecureRandom();
+  private final byte[] signing = bytes(32);
+  private final Map<String, Login> active = new ConcurrentHashMap<>();
+  private final Map<String, Throttle> attempts = new LinkedHashMap<>();
+  private final Map<String, Credential> credentials = new HashMap<>();
+
+  private record Credential(Role role, String salt, String hash) {}
+
+  private final Semaphore loginSlots = new Semaphore(3);
+  private final String dummySalt = random(16);
+  private final String dummyHash = random(32);
+
+  private static byte[] bytes(int count) {
+    byte[] buffer = new byte[count];
+    RANDOM.nextBytes(buffer);
+    return buffer;
+  }
+
+  static String enc(byte[] bytes) {
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+  }
+
+  static String random(int length) {
+    return enc(bytes(length));
+  }
+
+  static String hash(char[] secret, String salt) throws Exception {
+    PBEKeySpec key = new PBEKeySpec(secret, Base64.getUrlDecoder().decode(salt), 600000, 256);
+    try {
+      return enc(
+          SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(key).getEncoded());
+    } finally {
+      key.clearPassword();
+      Arrays.fill(secret, '\0');
     }
-    private String mac(String data)throws GeneralSecurityException{
-        Mac h=Mac.getInstance("HmacSHA256");h.init(new SecretKeySpec(signing,"HmacSHA256"));
-        return enc(h.doFinal(data.getBytes(StandardCharsets.UTF_8)));
+  }
+
+  AdminAuth(Map<String, char[]> secrets) throws Exception {
+    try {
+      for (var entry : secrets.entrySet()) {
+        var secret = entry.getValue();
+        check(secret != null && secret.length >= 18 && secret.length <= 128, "password_18_to_128");
+        var role =
+            switch (entry.getKey()) {
+              case "admin" -> Role.SUPER_ADMIN;
+              case "operator" -> Role.GM_OPERATOR;
+              case "viewer" -> Role.VIEWER;
+              default -> throw new IllegalArgumentException("unknown_login");
+            };
+        String salt = random(16);
+        credentials.put(entry.getKey(), new Credential(role, salt, hash(secret, salt)));
+      }
+      check(!credentials.isEmpty(), "no_console_password");
+    } finally {
+      secrets.values().forEach(charArray -> Arrays.fill(charArray, (char) 0));
     }
-    private static boolean equal(String a,String b){
-        return b!=null && MessageDigest.isEqual(a.getBytes(StandardCharsets.UTF_8),b.getBytes(StandardCharsets.UTF_8));
+  }
+
+  private String mac(String data) throws GeneralSecurityException {
+    Mac currentMac = Mac.getInstance("HmacSHA256");
+    currentMac.init(new SecretKeySpec(signing, "HmacSHA256"));
+    return enc(currentMac.doFinal(data.getBytes(StandardCharsets.UTF_8)));
+  }
+
+  private static boolean equal(String equalKey, String inputEqualKey) {
+    return inputEqualKey != null
+        && MessageDigest.isEqual(
+            equalKey.getBytes(StandardCharsets.UTF_8),
+            inputEqualKey.getBytes(StandardCharsets.UTF_8));
+  }
+
+  Issued login(String address, String user, char[] password) throws Exception {
+    synchronized (attempts) {
+      var limit = attempts.get(address);
+      if (limit != null && limit.after > System.nanoTime()) {
+        throw new Denied(429);
+      }
     }
-    Issued login(String address,String user,char[] password)throws Exception{
-        synchronized(attempts){
-            var limit=attempts.get(address);
-            if(limit!=null && limit.after>System.nanoTime())throw new Denied(429);
+    if (!loginSlots.tryAcquire()) {
+      throw new Denied(429);
+    }
+
+    try {
+      check(user.length() <= 40 && password.length <= 128, "credentials");
+      var row = credentials.getOrDefault(user, new Credential(Role.VIEWER, dummySalt, dummyHash));
+      if (!equal(hash(password, row.salt), row.hash) || !credentials.containsKey(user)) {
+        synchronized (attempts) {
+          if (attempts.size() >= 1024) {
+            attempts.remove(attempts.keySet().iterator().next());
+          }
+
+          int n = Math.min(7, attempts.getOrDefault(address, new Throttle(0, 0)).n + 1);
+          attempts.put(address, new Throttle(n, System.nanoTime() + 250_000_000L * (1L << n)));
         }
-        if(!loginSlots.tryAcquire())throw new Denied(429);
-        try{
-            check(user.length()<=40 && password.length<=128,"credentials");
-            var row=credentials.getOrDefault(user,new Credential(Role.VIEWER,dummySalt,dummyHash));
-            if(!equal(hash(password,row.salt),row.hash) || !credentials.containsKey(user)){
-                synchronized(attempts){
-                    if(attempts.size()>=1024)attempts.remove(attempts.keySet().iterator().next());
-                    int n=Math.min(7,attempts.getOrDefault(address,new Throttle(0,0)).n+1);
-                    attempts.put(address,new Throttle(n,System.nanoTime()+250_000_000L*(1L<<n)));
-                }
-                throw new Denied(401);
-            }
-            synchronized(attempts){attempts.remove(address);}
-            active.values().removeIf(token->token.expires()<=now());
-            if(active.size()>=512)throw new Denied(429);
-            String id=random(32);
-            var session=new Login(user,row.role,random(24),now()+1800,address);
-            active.put(id,session);return new Issued(id+"."+mac(id),session);
-        }finally{Arrays.fill(password,'\0');loginSlots.release();}
+        throw new Denied(401);
+      }
+      synchronized (attempts) {
+        attempts.remove(address);
+      }
+      active.values().removeIf(token -> token.expires() <= now());
+      if (active.size() >= 512) {
+        throw new Denied(429);
+      }
+
+      String id = random(32);
+      var session = new Login(user, row.role, random(24), now() + 1800, address);
+      active.put(id, session);
+      return new Issued(id + "." + mac(id), session);
+    } finally {
+      Arrays.fill(password, '\0');
+      loginSlots.release();
     }
-    Login validate(String token,String address,String csrf,boolean write)throws Exception{
-        if(token==null || token.length()!=87 || token.charAt(43)!='.')throw new Denied(401);
-        String id=token.substring(0,43);
-        if(!equal(mac(id),token.substring(44)))throw new Denied(401);
-        Login user=active.get(id);
-        if(user==null || user.expires<=now() || !user.address.equals(address))throw new Denied(401);
-        if(write && !equal(user.csrf,csrf))throw new Denied(403);
-        return user;
+  }
+
+  Login validate(String token, String address, String csrf, boolean write) throws Exception {
+    if (token == null || token.length() != 87 || token.charAt(43) != '.') {
+      throw new Denied(401);
     }
-    void logout(String token){active.remove(token.substring(0,43));}
+
+    String id = token.substring(0, 43);
+    if (!equal(mac(id), token.substring(44))) {
+      throw new Denied(401);
+    }
+
+    Login user = active.get(id);
+    if (user == null || user.expires <= now() || !user.address.equals(address)) {
+      throw new Denied(401);
+    }
+
+    if (write && !equal(user.csrf, csrf)) {
+      throw new Denied(403);
+    }
+
+    return user;
+  }
+
+  void logout(String token) {
+    active.remove(token.substring(0, 43));
+  }
 }

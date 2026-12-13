@@ -5,40 +5,37 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 
 public final class LauncherMigration {
-  private LauncherMigration() {
-  }
+  private LauncherMigration() {}
 
-  public static void apply(Database var0) {
-    try {
-      try (
-        Connection var1 = var0.open();
-        Statement var2 = var1.createStatement();
-      ) {
-        var1.setAutoCommit(false);
-        var2.execute("INSERT OR IGNORE INTO gameplay_setting(key,value,source) VALUES('progression.experience_multiplier','3','ISSUE-081 launcher default')");
-        add(var1, "base_amount", "INTEGER");
-        add(var1, "multiplier", "INTEGER");
-        var1.commit();
-      }
-    } catch (Exception var9) {
-      throw new IllegalStateException("Launcher migration failed", var9);
+  public static void apply(Database database) {
+    try (Connection connection = database.open();
+        Statement statement = connection.createStatement(); ) {
+      connection.setAutoCommit(false);
+      statement.execute(
+          "INSERT OR IGNORE INTO gameplay_setting(key,value,source)"
+              + " VALUES('progression.experience_multiplier','3','ISSUE-081 launcher default')");
+      add(connection, "base_amount", "INTEGER");
+      add(connection, "multiplier", "INTEGER");
+      connection.commit();
+    } catch (Exception failure) {
+      throw new IllegalStateException("Launcher migration failed", failure);
     }
   }
 
-  private static void add(Connection var0, String var1, String var2) throws Exception {
-    try (
-      Statement var3 = var0.createStatement();
-      ResultSet var4 = var3.executeQuery("PRAGMA table_info(character_exp_event)");
-    ) {
-      while (var4.next()) {
-        if (var4.getString("name").equals(var1)) {
+  private static void add(Connection connection, String addKey, String inputAddKey)
+      throws Exception {
+    try (Statement statement = connection.createStatement();
+        ResultSet rows = statement.executeQuery("PRAGMA table_info(character_exp_event)"); ) {
+      while (rows.next()) {
+        if (rows.getString("name").equals(addKey)) {
           return;
         }
       }
     }
 
-    try (Statement var13 = var0.createStatement()) {
-      var13.execute("ALTER TABLE character_exp_event ADD COLUMN " + var1 + " " + var2);
+    try (Statement currentStatement = connection.createStatement()) {
+      currentStatement.execute(
+          "ALTER TABLE character_exp_event ADD COLUMN " + addKey + " " + inputAddKey);
     }
   }
 }

@@ -17,98 +17,151 @@ public final class Locale {
   private static volatile String deferredRoot;
   private static volatile java.util.concurrent.CountDownLatch loadingLatch;
 
-  private Locale() {
-  }
+  private Locale() {}
 
   public static synchronized void preloadAsync(String root) {
-    if (loaded || loadingLatch != null) return;
-    // Live sessions read localized, imported database columns. Defer the 292k-entry map until explicitly queried (~45 MiB saved).
+    if (loaded || loadingLatch != null) {
+      return;
+    }
+
+    // Live sessions read localized, imported database columns. Defer the 292k-entry map until
+    // explicitly queried (~45 MiB saved).
     deferredRoot = root;
   }
 
   private static void awaitLoaded() {
     String root = deferredRoot;
-    if (!loaded && root != null) load(root);
-    var latch = loadingLatch;
-    if (latch == null) return;
-    boolean interrupted = false;
-    for (;;) {
-      try { latch.await(); break; }
-      catch (InterruptedException ignored) { interrupted = true; }
+    if (!loaded && root != null) {
+      load(root);
     }
-    if (interrupted) Thread.currentThread().interrupt();
+
+    var latch = loadingLatch;
+    if (latch == null) {
+      return;
+    }
+
+    boolean interrupted = false;
+    for (; ; ) {
+      try {
+        latch.await();
+        break;
+      } catch (InterruptedException ignored) {
+        interrupted = true;
+      }
+    }
+    if (interrupted) {
+      Thread.currentThread().interrupt();
+    }
   }
 
   public static void load(String root) {
-    for (;;) {
+    for (; ; ) {
       synchronized (Locale.class) {
-        if (loaded) return;
-        if (loadingLatch == null) { loadSync(root); deferredRoot = null; return; }
+        if (loaded) {
+          return;
+        }
+
+        if (loadingLatch == null) {
+          loadSync(root);
+          deferredRoot = null;
+          return;
+        }
       }
       awaitLoaded();
     }
   }
 
-  private static void loadSync(String var0) {
-    if (!loaded) {
-      Path var1 = Path.of(var0).resolve("Common").resolve("Database").resolve("FontConfig_zh-Hans.txt");
-      if (!Files.isRegularFile(var1)) {
-        log.warn(
-          "\u4e2d\u6587\u672c\u5730\u5316\u6587\u4ef6\u4e0d\u5b58\u5728: {} \u2014\u2014 \u4e2d\u6587\u540d\u5c06\u4e0d\u53ef\u7528", var1.toAbsolutePath()
-        );
-      } else {
-        long var2 = System.currentTimeMillis();
-        int var4 = 0;
-        Map<String, String> parsed = new java.util.HashMap<>(400_000);
-
-        String var6;
-        try (BufferedReader var5 = new BufferedReader(new InputStreamReader(Files.newInputStream(var1), StandardCharsets.UTF_8), 1048576)) {
-          while ((var6 = var5.readLine()) != null) {
-            if (var6.length() >= 8 && var6.startsWith("tr ")) {
-              int var7 = var6.indexOf(34);
-              int var8 = var6.indexOf(34, var7 + 1);
-              if (var7 >= 0 && var8 >= 0) {
-                int var9 = var6.indexOf(61, var8);
-                if (var9 >= 0) {
-                  int var10 = var6.indexOf(34, var9);
-                  if (var10 >= 0) {
-                    int var11 = var6.lastIndexOf(34);
-                    if (var11 > var10) {
-                      String var12 = var6.substring(var7 + 1, var8);
-                      String var13 = var6.substring(var10 + 1, var11).replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\");
-                      if (!var12.isEmpty()) {
-                        parsed.put(var12, var13);
-                        var4++;
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        } catch (Exception var16) {
-          log.error("\u52a0\u8f7d\u4e2d\u6587\u672c\u5730\u5316\u5931\u8d25: {}", var16.toString());
-          return;
-        }
-
-        MAP = Collections.unmodifiableMap(parsed);
-        loaded = true;
-        log.info(
-          "\u4e2d\u6587\u672c\u5730\u5316\u8f7d\u5165 {} \u6761 \u2190 {} ({} ms)",
-          new Object[]{var4, var1.toAbsolutePath(), System.currentTimeMillis() - var2}
-        );
-      }
+  private static void loadSync(String resourceRoot) {
+    if (loaded) {
+      return;
     }
+    Path localizedFile =
+        Path.of(resourceRoot)
+            .resolve("Common")
+            .resolve("Database")
+            .resolve("FontConfig_zh-Hans.txt");
+    if (!Files.isRegularFile(localizedFile)) {
+      log.warn(
+          ("\u4e2d\u6587\u672c\u5730\u5316\u6587\u4ef6\u4e0d\u5b58\u5728: {} "
+              + "\u2014\u2014 \u4e2d\u6587\u540d\u5c06\u4e0d\u53ef\u7528"),
+          localizedFile.toAbsolutePath());
+      return;
+    }
+    parseLocalizationText(localizedFile);
   }
 
-  public static String zh(String var0) {
+  private static void parseLocalizationText(Path localizedFile) {
+    long startedAt = System.currentTimeMillis();
+    int currentEntries = 0;
+    Map<String, String> parsed = new java.util.HashMap<>(400_000);
+
+    String line;
+    try (BufferedReader reader =
+        new BufferedReader(
+            new InputStreamReader(Files.newInputStream(localizedFile), StandardCharsets.UTF_8),
+            1048576)) {
+      while ((line = reader.readLine()) != null) {
+        if (appendTranslation(line, parsed)) {
+          currentEntries++;
+        }
+      }
+    } catch (Exception readFailure) {
+      log.error(
+          "\u52a0\u8f7d\u4e2d\u6587\u672c\u5730\u5316\u5931\u8d25: {}", readFailure.toString());
+      return;
+    }
+
+    MAP = Collections.unmodifiableMap(parsed);
+    loaded = true;
+    log.info(
+        "\u4e2d\u6587\u672c\u5730\u5316\u8f7d\u5165 {} \u6761 \u2190 {} ({} ms)",
+        new Object[] {
+          currentEntries, localizedFile.toAbsolutePath(), System.currentTimeMillis() - startedAt
+        });
+  }
+
+  private static boolean appendTranslation(String line, Map<String, String> parsed) {
+    if (!(line.length() >= 8 && line.startsWith("tr "))) {
+      return false;
+    }
+    int keyStart = line.indexOf(34);
+    int keyEnd = line.indexOf(34, keyStart + 1);
+    if (!(keyStart >= 0 && keyEnd >= 0)) {
+      return false;
+    }
+    int equalsPosition = line.indexOf(61, keyEnd);
+    if (equalsPosition < 0) {
+      return false;
+    }
+    int valueStart = line.indexOf(34, equalsPosition);
+    if (valueStart < 0) {
+      return false;
+    }
+    int valueEnd = line.lastIndexOf(34);
+    if (valueEnd <= valueStart) {
+      return false;
+    }
+    String key = line.substring(keyStart + 1, keyEnd);
+    String translation =
+        line.substring(valueStart + 1, valueEnd)
+            .replace("\\n", "\n")
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\");
+    if (key.isEmpty()) {
+      return false;
+    }
+    parsed.put(key, translation);
+    return true;
+  }
+
+  public static String zh(String key) {
     awaitLoaded();
-    return var0 != null && !var0.isEmpty() ? MAP.get(var0) : null;
+    return key != null && !key.isEmpty() ? MAP.get(key) : null;
   }
 
-  public static String zhOr(String var0, String var1) {
-    String var2 = zh(var0);
-    return var2 != null ? var2 : var1;
+  public static String zhOr(String key, String fallback) {
+    String translation = zh(key);
+    return translation != null ? translation : fallback;
   }
 
   public static Map<String, String> entries() {

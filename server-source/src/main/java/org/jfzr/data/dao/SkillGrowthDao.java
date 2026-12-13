@@ -11,115 +11,134 @@ import org.jfzr.data.Database;
 public final class SkillGrowthDao {
   private final Database db;
 
-  public SkillGrowthDao(Database var1) {
-    this.db = var1;
+  public SkillGrowthDao(Database inputDb) {
+    this.db = inputDb;
   }
 
-  public static int level(int var0, int var1, int var2, int var3, int var4, int var5) {
-    if (var1 < 1 || var2 < 0 || var3 < 1 || var4 < 1 || var5 < 1) {
+  public static int level(
+      int levelIndex,
+      int inputLevelIndex,
+      int localLevelIndex,
+      int levelIndex2,
+      int levelIndex3,
+      int levelIndex4) {
+    if (inputLevelIndex < 1
+        || localLevelIndex < 0
+        || levelIndex2 < 1
+        || levelIndex3 < 1
+        || levelIndex4 < 1) {
       throw new IllegalArgumentException("Invalid skill growth definition");
-    } else if (var0 < var1) {
+    } else if (levelIndex < inputLevelIndex) {
       return 0;
     } else {
-      int var6 = var2 == 0 ? var3 : (var0 - var1) / var2 + 1;
-      return Math.min(var6, Math.min(var5, Math.min(var3, var4)));
+      int number =
+          localLevelIndex == 0 ? levelIndex2 : (levelIndex - inputLevelIndex) / localLevelIndex + 1;
+      return Math.min(number, Math.min(levelIndex4, Math.min(levelIndex2, levelIndex3)));
     }
   }
 
-  private static Map<String, Integer> targets(Connection var0, long var1) throws Exception {
-    LinkedHashMap var3 = new LinkedHashMap();
+  private static Map<String, Integer> targets(Connection connection, long targetsId)
+      throws Exception {
+    LinkedHashMap orderedLookup = new LinkedHashMap();
 
-    try (PreparedStatement var4 = var0.prepareStatement(
-        "SELECT s.Id,ch.level,s.SkillDetailInfo_MinLevelToLearn,s.SkillDetailInfo_LearnInterval,s.SkillDetailInfo_MaxLevel,s.SkillDetailInfo_AutoLearnSkillLevel,s.SkillDetailInfo_LimitedLevel FROM skill_level_growth_rule rule JOIN Skill s ON s.Id=rule.skill_id JOIN game_character ch ON ch.id=? JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE rule.enabled=1 AND (s.OwnerClassType=ci.Id OR ('|'||s.UsableClassTypeList||'|') LIKE ('%|'||ci.Id||'|%')) AND s.SkillType='PASSIVE' AND CAST(s.SkillDetailInfo_SpToLearn AS INTEGER)=0 ORDER BY s.Id"
-      )) {
-      var4.setLong(1, var1);
+    try (PreparedStatement findSkillLevelGrowthRule =
+        connection.prepareStatement(
+            "SELECT s.Id,ch.level,s.SkillDetailInfo_MinLevelToLearn,s.SkillDetailInfo_LearnInterval,s.SkillDetailInfo_MaxLevel,s.SkillDetailInfo_AutoLearnSkillLevel,s.SkillDetailInfo_LimitedLevel FROM skill_level_growth_rule rule JOIN Skill s ON s.Id=rule.skill_id JOIN game_character ch ON ch.id=? JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE rule.enabled=1 AND (s.OwnerClassType=ci.Id OR ('|'||s.UsableClassTypeList||'|') LIKE ('%|'||ci.Id||'|%')) AND s.SkillType='PASSIVE' AND CAST(s.SkillDetailInfo_SpToLearn AS INTEGER)=0 ORDER BY s.Id")) {
+      findSkillLevelGrowthRule.setLong(1, targetsId);
 
-      try (ResultSet var5 = var4.executeQuery()) {
-        while (var5.next()) {
-          int var6 = var5.getInt(5);
-          int var7 = var5.getInt(7);
-          if (var5.wasNull() || var7 == 0) {
-            var7 = var6;
+      try (ResultSet rows = findSkillLevelGrowthRule.executeQuery()) {
+        while (rows.next()) {
+          int number = rows.getInt(5);
+          int currentNumber = rows.getInt(7);
+          if (rows.wasNull() || currentNumber == 0) {
+            currentNumber = number;
           }
 
-          int var8 = level(var5.getInt(2), var5.getInt(3), var5.getInt(4), var6, var5.getInt(6), var7);
-          if (var8 > 0) {
-            var3.put(var5.getString(1), var8);
+          int currentLevel =
+              level(
+                  rows.getInt(2),
+                  rows.getInt(3),
+                  rows.getInt(4),
+                  number,
+                  rows.getInt(6),
+                  currentNumber);
+          if (currentLevel > 0) {
+            orderedLookup.put(rows.getString(1), currentLevel);
           }
         }
       }
     }
 
-    return var3;
+    return orderedLookup;
   }
 
-  public static void synchronize(Connection var0, long var1) throws Exception {
-    for (Entry var4 : targets(var0, var1).entrySet()) {
-      Integer var5 = null;
+  public static void synchronize(Connection connection, long synchronizeId) throws Exception {
+    for (Entry entry : targets(connection, synchronizeId).entrySet()) {
+      Integer number = null;
 
-      try (PreparedStatement var6 = var0.prepareStatement("SELECT level FROM character_skill WHERE character_id=? AND skill_id=?")) {
-        var6.setLong(1, var1);
-        var6.setString(2, (String)var4.getKey());
+      try (PreparedStatement findCharacterSkill =
+          connection.prepareStatement(
+              "SELECT level FROM character_skill WHERE character_id=? AND skill_id=?")) {
+        findCharacterSkill.setLong(1, synchronizeId);
+        findCharacterSkill.setString(2, (String) entry.getKey());
 
-        try (ResultSet var7 = var6.executeQuery()) {
-          if (var7.next()) {
-            var5 = var7.getInt(1);
+        try (ResultSet rows = findCharacterSkill.executeQuery()) {
+          if (rows.next()) {
+            number = rows.getInt(1);
           }
         }
       }
 
-      if (var5 == null || var5 < (Integer)var4.getValue()) {
-        try (PreparedStatement var18 = var0.prepareStatement(
-            "INSERT INTO character_skill(character_id,skill_id,level,source,created_at,updated_at) VALUES(?,?,?,'skill-auto-growth',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP) ON CONFLICT(character_id,skill_id) DO UPDATE SET level=excluded.level,updated_at=CURRENT_TIMESTAMP"
-          )) {
-          var18.setLong(1, var1);
-          var18.setString(2, (String)var4.getKey());
-          var18.setInt(3, (Integer)var4.getValue());
-          var18.executeUpdate();
+      if (number == null || number < (Integer) entry.getValue()) {
+        try (PreparedStatement insertCharacterSkill =
+            connection.prepareStatement(
+                "INSERT INTO character_skill(character_id,skill_id,level,source,created_at,updated_at) VALUES(?,?,?,'skill-auto-growth',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP) ON CONFLICT(character_id,skill_id) DO UPDATE SET level=excluded.level,updated_at=CURRENT_TIMESTAMP")) {
+          insertCharacterSkill.setLong(1, synchronizeId);
+          insertCharacterSkill.setString(2, (String) entry.getKey());
+          insertCharacterSkill.setInt(3, (Integer) entry.getValue());
+          insertCharacterSkill.executeUpdate();
         }
 
-        try (PreparedStatement var19 = var0.prepareStatement(
-            "INSERT INTO character_skill_growth_event(character_id,skill_id,old_level,new_level) VALUES(?,?,?,?)"
-          )) {
-          var19.setLong(1, var1);
-          var19.setString(2, (String)var4.getKey());
-          if (var5 == null) {
-            var19.setNull(3, 4);
+        try (PreparedStatement insertCharacterSkillGrowthEvent =
+            connection.prepareStatement(
+                "INSERT INTO character_skill_growth_event(character_id,skill_id,old_level,new_level) VALUES(?,?,?,?)")) {
+          insertCharacterSkillGrowthEvent.setLong(1, synchronizeId);
+          insertCharacterSkillGrowthEvent.setString(2, (String) entry.getKey());
+          if (number == null) {
+            insertCharacterSkillGrowthEvent.setNull(3, 4);
           } else {
-            var19.setInt(3, var5);
+            insertCharacterSkillGrowthEvent.setInt(3, number);
           }
 
-          var19.setInt(4, (Integer)var4.getValue());
-          var19.executeUpdate();
+          insertCharacterSkillGrowthEvent.setInt(4, (Integer) entry.getValue());
+          insertCharacterSkillGrowthEvent.executeUpdate();
         }
       }
     }
   }
 
-  public Map<String, Integer> learned(long var1) {
+  public Map<String, Integer> learned(long learnedId) {
     try {
-      LinkedHashMap var16;
-      try (
-        Connection var3 = this.db.open();
-        PreparedStatement var4 = var3.prepareStatement(
-          "SELECT cs.skill_id,cs.level FROM character_skill cs JOIN skill_level_growth_rule rule ON rule.skill_id=cs.skill_id WHERE cs.character_id=? AND rule.enabled=1 ORDER BY cs.skill_id"
-        );
-      ) {
-        LinkedHashMap var5 = new LinkedHashMap();
-        var4.setLong(1, var1);
+      LinkedHashMap orderedLookup;
+      try (Connection connection = this.db.open();
+          PreparedStatement findCharacterSkill =
+              connection.prepareStatement(
+                  "SELECT cs.skill_id,cs.level FROM character_skill cs JOIN skill_level_growth_rule rule ON rule.skill_id=cs.skill_id WHERE cs.character_id=? AND rule.enabled=1 ORDER BY cs.skill_id"); ) {
+        LinkedHashMap currentOrderedLookup = new LinkedHashMap();
+        findCharacterSkill.setLong(1, learnedId);
 
-        try (ResultSet var6 = var4.executeQuery()) {
-          while (var6.next()) {
-            var5.put(var6.getString(1), var6.getInt(2));
+        try (ResultSet rows = findCharacterSkill.executeQuery()) {
+          while (rows.next()) {
+            currentOrderedLookup.put(rows.getString(1), rows.getInt(2));
           }
         }
 
-        var16 = var5;
+        orderedLookup = currentOrderedLookup;
       }
 
-      return var16;
-    } catch (Exception var15) {
-      throw new IllegalStateException("Read automatic skill levels failed", var15);
+      return orderedLookup;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Read automatic skill levels failed", failure);
     }
   }
 }

@@ -18,14 +18,15 @@ public final class DailyGrants {
   private static final DateTimeFormatter FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
   public static final int DAILY_REVIVE = 3;
 
-  private DailyGrants() {
-  }
+  private DailyGrants() {}
 
   public static LocalDate businessDay() {
     return businessDay(now());
   }
 
-  static LocalDateTime now() { return ZonedDateTime.now(ZONE).toLocalDateTime(); }
+  static LocalDateTime now() {
+    return ZonedDateTime.now(ZONE).toLocalDateTime();
+  }
 
   static LocalDate businessDay(LocalDateTime stamp) {
     LocalDate date = stamp.toLocalDate();
@@ -41,18 +42,22 @@ public final class DailyGrants {
     }
   }
 
-  public static void accountLevel(FeatureService var0, FeatureDb var1, long var2) {
-    if (var2 > 0L && var0 != null && var1 != null) {
+  public static void accountLevel(
+      FeatureService featureService, FeatureDb featureDb, long accountLevelId) {
+    if (accountLevelId > 0L && featureService != null && featureDb != null) {
       try {
         LocalDateTime stamp = now();
-        accountLevel(var0, var1, var2, stamp);
-      } catch (RuntimeException var5) {
-        log.warn("[daily] \u8d26\u53f7\u7ea7(\u767b\u5f55\u671f)\u5904\u7406\u5931\u8d25: {}", var5.getMessage());
+        accountLevel(featureService, featureDb, accountLevelId, stamp);
+      } catch (RuntimeException runtimeException) {
+        log.warn(
+            "[daily] \u8d26\u53f7\u7ea7(\u767b\u5f55\u671f)\u5904\u7406\u5931\u8d25: {}",
+            runtimeException.getMessage());
       }
     }
   }
 
-  private static void accountLevel(FeatureService service, FeatureDb db, long account, LocalDateTime stamp) {
+  private static void accountLevel(
+      FeatureService service, FeatureDb db, long account, LocalDateTime stamp) {
     LocalDate recorded = recordedDay(db.dailyTime("account", account));
     if (recorded == null || recorded.isBefore(businessDay(stamp))) {
       service.dailyVip(account, stamp);
@@ -60,15 +65,27 @@ public final class DailyGrants {
     }
   }
 
-  public static long onLogin(GameContext ctx, Session session, FeatureService service, FeatureDb db, long owner, long role) {
+  public static long onLogin(
+      GameContext ctx,
+      Session session,
+      FeatureService service,
+      FeatureDb db,
+      long owner,
+      long role) {
     LocalDateTime stamp = now();
     try {
       long account = owner > 0 ? owner : db.accountIdOf(role);
-      if (account > 0) accountLevel(service, db, account, stamp);
+      if (account > 0) {
+        accountLevel(service, db, account, stamp);
+      }
+
     } catch (RuntimeException ex) {
       log.warn("[daily] account grant failed", ex);
     }
-    if (role <= 0) return 0;
+    if (role <= 0) {
+      return 0;
+    }
+
     return db.dailyRevival(role, stamp);
   }
 }

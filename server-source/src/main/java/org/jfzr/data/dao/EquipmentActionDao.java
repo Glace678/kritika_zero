@@ -16,218 +16,288 @@ public final class EquipmentActionDao {
   private static final Pattern LEVEL = Pattern.compile("\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
   private final Database db;
 
-  public EquipmentActionDao(Database var1) {
-    this.db = var1;
+  public EquipmentActionDao(Database inputDb) {
+    this.db = inputDb;
   }
 
-  public EquipmentActionDao.Change change(long var1, EquipmentActionCodec.Request var3, boolean var4) {
-    try {
-      EquipmentActionDao.Change var43;
-      try (
-        Connection var5 = this.db.open();
-        Statement var6 = var5.createStatement();
-      ) {
-        var6.execute("PRAGMA busy_timeout=5000");
-        var6.execute("BEGIN IMMEDIATE");
+  public EquipmentActionDao.Change change(
+      long changeId, EquipmentActionCodec.Request request, boolean enabled) {
+    try (Connection connection = this.db.open();
+        Statement statement = connection.createStatement(); ) {
+      EquipmentActionDao.Change currentChange =
+          completeRequestedEquipmentChange(statement, connection, request, changeId, enabled);
 
-        try {
-          String var7;
-          String var8;
-          int var9;
-          try (PreparedStatement var10 = var5.prepareStatement(
-              "SELECT m.slot,m.required_unlock,t.tab_value FROM equipment_slot_map m JOIN inventory_tab_map t ON t.code=m.inventory_tab WHERE m.equip_tab=? AND m.slot_index=? AND m.tab_index=0 AND m.inventory_tab=? AND t.scope='ROLE' AND t.code='EQUIPMENT_TAB' AND m.enabled=1"
-            )) {
-            var10.setString(1, var3.equipTab());
-            var10.setInt(2, var3.equipSlot());
-            var10.setString(3, var3.inventoryTab());
-
-            try (ResultSet var11 = var10.executeQuery()) {
-              if (!var11.next()) {
-                throw new IllegalArgumentException("Unsupported equipment location");
-              }
-
-              var7 = var11.getString(1);
-              var8 = var11.getString(2);
-              var9 = var11.getInt(3);
-            }
-          }
-
-          if (var8 != null && !var8.isBlank() && !unlocked(var5, var1, var8)) {
-            throw new IllegalArgumentException("Equipment slot is locked");
-          }
-
-          int var37 = InventoryCapacityDao.capacity(var5, var1, var9);
-          if (var3.inventorySlot() < 0 || var3.inventorySlot() >= var37) {
-            throw new IllegalArgumentException("Inventory slot is locked");
-          }
-
-          FeatureDb.InvRow var38 = bag(var5, var1, var9, var3.inventorySlot());
-          Long var12 = null;
-
-          try (PreparedStatement var13 = var5.prepareStatement("SELECT instance_id FROM character_equipment WHERE character_id=? AND slot=?")) {
-            var13.setLong(1, var1);
-            var13.setString(2, var7);
-
-            try (ResultSet var14 = var13.executeQuery()) {
-              if (var14.next()) {
-                var12 = var14.getLong(1);
-              }
-            }
-          }
-
-          if (var4) {
-            if (var38 == null || var38.count() != 1) {
-              throw new IllegalArgumentException("No single equipment instance at source");
-            }
-
-            validate(var5, var1, var38, var7);
-            if (var12 != null) {
-              moveToBag(var5, var1, var12, var9, var3.inventorySlot());
-            }
-
-            try (PreparedStatement var40 = var5.prepareStatement(
-                "UPDATE character_inventory SET equipped=1,slot_index=-1,slot_key=0 WHERE id=? AND character_id=? AND equipped=0"
-              )) {
-              var40.setLong(1, var38.id());
-              var40.setLong(2, var1);
-              if (var40.executeUpdate() != 1) {
-                throw new IllegalStateException("Equipment source changed");
-              }
-            }
-
-            try (PreparedStatement var41 = var5.prepareStatement(
-                "INSERT INTO character_equipment(character_id,slot,equip_id,instance_id,source) VALUES(?,?,?,?,'inventory-equip') ON CONFLICT(character_id,slot) DO UPDATE SET equip_id=excluded.equip_id,instance_id=excluded.instance_id,source=excluded.source,updated_at=CURRENT_TIMESTAMP"
-              )) {
-              var41.setLong(1, var1);
-              var41.setString(2, var7);
-              var41.setLong(3, var38.itemRowId());
-              var41.setLong(4, var38.id());
-              var41.executeUpdate();
-            }
-          } else {
-            if (var12 == null || var12 <= 0L || var38 != null) {
-              throw new IllegalArgumentException("Unequip requires an equipped instance and an empty destination");
-            }
-
-            moveToBag(var5, var1, var12, var9, var3.inventorySlot());
-
-            try (PreparedStatement var39 = var5.prepareStatement("DELETE FROM character_equipment WHERE character_id=? AND slot=? AND instance_id=?")) {
-              var39.setLong(1, var1);
-              var39.setString(2, var7);
-              var39.setLong(3, var12);
-              if (var39.executeUpdate() != 1) {
-                throw new IllegalStateException("Equipment changed");
-              }
-            }
-          }
-
-          FeatureDb.InvRow var42 = bag(var5, var1, var9, var3.inventorySlot());
-          var6.execute("COMMIT");
-          var43 = new EquipmentActionDao.Change(var4, var7, var9, var3.inventorySlot(), var42, var4 ? var38.id() : 0L);
-        } catch (Exception var33) {
-          var6.execute("ROLLBACK");
-          throw var33;
-        }
-      }
-
-      return var43;
-    } catch (Exception var36) {
-      throw new IllegalStateException("Equipment change rolled back", var36);
+      return currentChange;
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Equipment change rolled back", currentFailure);
     }
   }
 
-  private static void validate(Connection var0, long var1, FeatureDb.InvRow var3, String var4) throws Exception {
-    try (PreparedStatement var5 = var0.prepareStatement(
-        "SELECT i.EquipInfo_EquipPart,i.EquipInfo_EquipCategory,i.EquipInfo_LimitLevel,i.StatusCondition_key,ch.level,ci.EquipCategories FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id JOIN game_character ch ON ch.id=v.character_id JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE v.id=? AND v.character_id=?"
-      )) {
-      var5.setLong(1, var3.id());
-      var5.setLong(2, var1);
+  private EquipmentActionDao.Change completeRequestedEquipmentChange(
+      Statement statement,
+      Connection connection,
+      EquipmentActionCodec.Request request,
+      long changeId,
+      boolean enabled)
+      throws Exception {
+    EquipmentActionDao.Change currentChange;
 
-      try (ResultSet var6 = var5.executeQuery()) {
-        if (var6.next() && var4.equals(var6.getString(1))) {
-          String var7 = var6.getString(6);
-          String var8 = var6.getString(2);
-          if (var8 == null || var8.isBlank() || var7 != null && Arrays.asList(var7.split("\\|")).contains(var8)) {
-            String var9 = var6.getString(3);
-            if (var9 != null && !var9.isBlank()) {
-              Matcher var10 = LEVEL.matcher(var9);
-              if (!var10.matches()) {
-                throw new IllegalArgumentException("Unsupported equipment level rule");
-              }
+    statement.execute("PRAGMA busy_timeout=5000");
+    statement.execute("BEGIN IMMEDIATE");
 
-              if (var6.getInt(5) < Integer.parseInt(var10.group(1)) || var6.getInt(5) > Integer.parseInt(var10.group(2))) {
-                throw new IllegalArgumentException("Equipment level requirement");
-              }
-            }
+    try {
+      String text;
+      String currentText;
+      int number;
+      try (PreparedStatement findEquipmentSlotMap =
+          connection.prepareStatement(
+              "SELECT m.slot,m.required_unlock,t.tab_value FROM equipment_slot_map m JOIN inventory_tab_map t ON t.code=m.inventory_tab WHERE m.equip_tab=? AND m.slot_index=? AND m.tab_index=0 AND m.inventory_tab=? AND t.scope='ROLE' AND t.code='EQUIPMENT_TAB' AND m.enabled=1")) {
+        findEquipmentSlotMap.setString(1, request.equipTab());
+        findEquipmentSlotMap.setInt(2, request.equipSlot());
+        findEquipmentSlotMap.setString(3, request.inventoryTab());
 
-            if (var6.getString(4) != null && !var6.getString(4).isBlank()) {
-              throw new IllegalArgumentException("Equipment has an unsupported nonempty status condition");
-            }
-          } else {
-            throw new IllegalArgumentException("Equipment category is not allowed for this class");
+        try (ResultSet rows = findEquipmentSlotMap.executeQuery()) {
+          if (!rows.next()) {
+            throw new IllegalArgumentException("Unsupported equipment location");
           }
-        } else {
+
+          text = rows.getString(1);
+          currentText = rows.getString(2);
+          number = rows.getInt(3);
+        }
+      }
+
+      if (currentText != null
+          && !currentText.isBlank()
+          && !unlocked(connection, changeId, currentText)) {
+        throw new IllegalArgumentException("Equipment slot is locked");
+      }
+
+      FeatureDb.InvRow invRow =
+          validateEquipmentChangeSource(connection, changeId, number, request, text, enabled);
+
+      FeatureDb.InvRow currentInvRow = bag(connection, changeId, number, request.inventorySlot());
+      statement.execute("COMMIT");
+      currentChange =
+          new EquipmentActionDao.Change(
+              enabled,
+              text,
+              number,
+              request.inventorySlot(),
+              currentInvRow,
+              enabled ? invRow.id() : 0L);
+    } catch (Exception failure) {
+      statement.execute("ROLLBACK");
+      throw failure;
+    }
+    return currentChange;
+  }
+
+  private FeatureDb.InvRow validateEquipmentChangeSource(
+      Connection connection,
+      long changeId,
+      int number,
+      EquipmentActionCodec.Request request,
+      String text,
+      boolean enabled)
+      throws Exception {
+    int capacity = InventoryCapacityDao.capacity(connection, changeId, number);
+    if (request.inventorySlot() < 0 || request.inventorySlot() >= capacity) {
+      throw new IllegalArgumentException("Inventory slot is locked");
+    }
+
+    FeatureDb.InvRow invRow = bag(connection, changeId, number, request.inventorySlot());
+    Long identifier = null;
+
+    try (PreparedStatement findCharacterEquipment =
+        connection.prepareStatement(
+            "SELECT instance_id FROM character_equipment WHERE character_id=? AND slot=?")) {
+      findCharacterEquipment.setLong(1, changeId);
+      findCharacterEquipment.setString(2, text);
+
+      try (ResultSet currentRows = findCharacterEquipment.executeQuery()) {
+        if (currentRows.next()) {
+          identifier = currentRows.getLong(1);
+        }
+      }
+    }
+
+    if (enabled) {
+      if (invRow == null || invRow.count() != 1) {
+        throw new IllegalArgumentException("No single equipment instance at source");
+      }
+
+      validate(connection, changeId, invRow, text);
+      if (identifier != null) {
+        moveToBag(connection, changeId, identifier, number, request.inventorySlot());
+      }
+
+      try (PreparedStatement updateCharacterInventory =
+          connection.prepareStatement(
+              "UPDATE character_inventory SET equipped=1,slot_index=-1,slot_key=0 WHERE id=? AND character_id=? AND equipped=0")) {
+        updateCharacterInventory.setLong(1, invRow.id());
+        updateCharacterInventory.setLong(2, changeId);
+        if (updateCharacterInventory.executeUpdate() != 1) {
+          throw new IllegalStateException("Equipment source changed");
+        }
+      }
+
+      try (PreparedStatement insertCharacterEquipment =
+          connection.prepareStatement(
+              "INSERT INTO character_equipment(character_id,slot,equip_id,instance_id,source) VALUES(?,?,?,?,'inventory-equip') ON CONFLICT(character_id,slot) DO UPDATE SET equip_id=excluded.equip_id,instance_id=excluded.instance_id,source=excluded.source,updated_at=CURRENT_TIMESTAMP")) {
+        insertCharacterEquipment.setLong(1, changeId);
+        insertCharacterEquipment.setString(2, text);
+        insertCharacterEquipment.setLong(3, invRow.itemRowId());
+        insertCharacterEquipment.setLong(4, invRow.id());
+        insertCharacterEquipment.executeUpdate();
+      }
+    } else {
+      if (identifier == null || identifier <= 0L || invRow != null) {
+        throw new IllegalArgumentException(
+            "Unequip requires an equipped instance and an empty destination");
+      }
+
+      moveToBag(connection, changeId, identifier, number, request.inventorySlot());
+
+      try (PreparedStatement deleteCharacterEquipment =
+          connection.prepareStatement(
+              "DELETE FROM character_equipment WHERE character_id=? AND slot=? AND instance_id=?")) {
+        deleteCharacterEquipment.setLong(1, changeId);
+        deleteCharacterEquipment.setString(2, text);
+        deleteCharacterEquipment.setLong(3, identifier);
+        if (deleteCharacterEquipment.executeUpdate() != 1) {
+          throw new IllegalStateException("Equipment changed");
+        }
+      }
+    }
+    return invRow;
+  }
+
+  private static void validate(
+      Connection connection, long validateId, FeatureDb.InvRow invRow, String validateKey)
+      throws Exception {
+    try (PreparedStatement findCharacterInventory =
+        connection.prepareStatement(
+            "SELECT i.EquipInfo_EquipPart,i.EquipInfo_EquipCategory,i.EquipInfo_LimitLevel,i.StatusCondition_key,ch.level,ci.EquipCategories FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id JOIN game_character ch ON ch.id=v.character_id JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE v.id=? AND v.character_id=?")) {
+      findCharacterInventory.setLong(1, invRow.id());
+      findCharacterInventory.setLong(2, validateId);
+
+      try (ResultSet rows = findCharacterInventory.executeQuery()) {
+        if (!(rows.next() && validateKey.equals(rows.getString(1)))) {
           throw new IllegalArgumentException("Equipment part mismatch");
         }
+
+        String text = rows.getString(6);
+        String currentText = rows.getString(2);
+        if (currentText == null
+            || currentText.isBlank()
+            || text != null && Arrays.asList(text.split("\\|")).contains(currentText)) {
+          validateEquipmentLevelRange(rows);
+          if (rows.getString(4) != null && !rows.getString(4).isBlank()) {
+            throw new IllegalArgumentException(
+                "Equipment has an unsupported nonempty status condition");
+          }
+        } else {
+          throw new IllegalArgumentException("Equipment category is not allowed for this class");
+        }
       }
     }
   }
 
-  private static FeatureDb.InvRow bag(Connection var0, long var1, int var3, int var4) throws Exception {
-    FeatureDb.InvRow var8;
-    try (PreparedStatement var5 = var0.prepareStatement(
-        "SELECT id,item_row_id,item_id,stack_count,option_choice FROM character_inventory WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0"
-      )) {
-      var5.setLong(1, var1);
-      var5.setInt(2, var3);
-      var5.setInt(3, var4);
+  private static FeatureDb.InvRow bag(
+      Connection connection, long bagId, int bagIndex, int inputBagIndex) throws Exception {
+    FeatureDb.InvRow invRow;
+    try (PreparedStatement findCharacterInventory =
+        connection.prepareStatement(
+            "SELECT id,item_row_id,item_id,stack_count,option_choice FROM character_inventory WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0")) {
+      findCharacterInventory.setLong(1, bagId);
+      findCharacterInventory.setInt(2, bagIndex);
+      findCharacterInventory.setInt(3, inputBagIndex);
 
-      try (ResultSet var6 = var5.executeQuery()) {
-        if (!var6.next()) {
+      try (ResultSet rows = findCharacterInventory.executeQuery()) {
+        if (!rows.next()) {
           return null;
         }
 
-        FeatureDb.InvRow var13 = new FeatureDb.InvRow(var6.getLong(1), var4, var3, var6.getLong(2), var6.getString(3), var6.getInt(4), false, var6.getString(5));
-        if (var6.next()) {
+        FeatureDb.InvRow currentInvRow =
+            new FeatureDb.InvRow(
+                rows.getLong(1),
+                inputBagIndex,
+                bagIndex,
+                rows.getLong(2),
+                rows.getString(3),
+                rows.getInt(4),
+                false,
+                rows.getString(5));
+        if (rows.next()) {
           throw new IllegalStateException("Duplicate bag slot");
         }
 
-        var8 = var13;
+        invRow = currentInvRow;
       }
     }
 
-    return var8;
+    return invRow;
   }
 
-  private static void moveToBag(Connection var0, long var1, long var3, int var5, int var6) throws Exception {
-    try (PreparedStatement var7 = var0.prepareStatement(
-        "UPDATE character_inventory SET equipped=0,tab=?,slot_index=?,slot_key=? WHERE id=? AND character_id=? AND equipped=1"
-      )) {
-      var7.setInt(1, var5);
-      var7.setInt(2, var6);
-      var7.setInt(3, SlotKey.of(var6));
-      var7.setLong(4, var3);
-      var7.setLong(5, var1);
-      if (var7.executeUpdate() != 1) {
+  private static void moveToBag(
+      Connection connection,
+      long moveToBagId,
+      long inputMoveToBagId,
+      int moveToBagIndex,
+      int inputMoveToBagIndex)
+      throws Exception {
+    try (PreparedStatement updateCharacterInventory =
+        connection.prepareStatement(
+            "UPDATE character_inventory SET equipped=0,tab=?,slot_index=?,slot_key=? WHERE id=? AND character_id=? AND equipped=1")) {
+      updateCharacterInventory.setInt(1, moveToBagIndex);
+      updateCharacterInventory.setInt(2, inputMoveToBagIndex);
+      updateCharacterInventory.setInt(3, SlotKey.of(inputMoveToBagIndex));
+      updateCharacterInventory.setLong(4, inputMoveToBagId);
+      updateCharacterInventory.setLong(5, moveToBagId);
+      if (updateCharacterInventory.executeUpdate() != 1) {
         throw new IllegalStateException("Equipped instance missing");
       }
     }
   }
 
-  private static boolean unlocked(Connection var0, long var1, String var3) throws Exception {
-    boolean var6;
-    try (PreparedStatement var4 = var0.prepareStatement("SELECT 1 FROM character_quest_equip_unlock WHERE character_id=? AND equip_part=? LIMIT 1")) {
-      var4.setLong(1, var1);
-      var4.setString(2, var3);
+  private static boolean unlocked(Connection connection, long unlockedId, String unlockedKey)
+      throws Exception {
+    boolean enabled;
+    try (PreparedStatement findCharacterQuestEquipUnlock =
+        connection.prepareStatement(
+            "SELECT 1 FROM character_quest_equip_unlock WHERE character_id=? AND equip_part=? LIMIT 1")) {
+      findCharacterQuestEquipUnlock.setLong(1, unlockedId);
+      findCharacterQuestEquipUnlock.setString(2, unlockedKey);
 
-      try (ResultSet var5 = var4.executeQuery()) {
-        var6 = var5.next();
+      try (ResultSet rows = findCharacterQuestEquipUnlock.executeQuery()) {
+        enabled = rows.next();
       }
     }
 
-    return var6;
+    return enabled;
   }
 
-  public static record Change(boolean equip, String slot, int tab, int bagSlot, FeatureDb.InvRow bagItem, long equippedInstance) {
+  public static record Change(
+      boolean equip,
+      String slot,
+      int tab,
+      int bagSlot,
+      FeatureDb.InvRow bagItem,
+      long equippedInstance) {}
+
+  private static void validateEquipmentLevelRange(ResultSet rows) throws Exception {
+    String localText = rows.getString(3);
+    if (localText != null && !localText.isBlank()) {
+      Matcher matcher = LEVEL.matcher(localText);
+      if (!matcher.matches()) {
+        throw new IllegalArgumentException("Unsupported equipment level rule");
+      }
+
+      if (rows.getInt(5) < Integer.parseInt(matcher.group(1))
+          || rows.getInt(5) > Integer.parseInt(matcher.group(2))) {
+        throw new IllegalArgumentException("Equipment level requirement");
+      }
+    }
   }
 }

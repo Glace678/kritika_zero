@@ -11,238 +11,479 @@ import org.jfzr.protocol.NpcClassifier;
 public final class MonsterExperienceDao {
   private final Database db;
 
-  public MonsterExperienceDao(Database var1) {
-    this.db = var1;
+  public MonsterExperienceDao(Database inputDb) {
+    this.db = inputDb;
   }
 
-  public MonsterExperienceDao.Reward death(long var1, String var3, String var4, String var5, int var6, String var7, double var8, boolean var10) {
-    if (var1 > 0L && var3 != null && !var3.isBlank() && var4 != null && var5 != null && var7 != null && Double.isFinite(var8) && !(var8 < 0.0)) {
-      try {
-        MonsterExperienceDao.Reward var63;
-        try (
-          Connection var11 = this.db.open();
-          Statement var12 = var11.createStatement();
-        ) {
-          var12.execute("PRAGMA busy_timeout=5000");
-          var12.execute("BEGIN IMMEDIATE");
-
-          try {
-            try (PreparedStatement var13 = var11.prepareStatement(
-                "SELECT 1 FROM monster_exp_death WHERE character_id=? AND run_id=? AND stage_id=? AND sector_id=? AND npc_serial=?"
-              )) {
-              identity(var13, var1, var3, var4, var5, var6);
-
-              try (ResultSet var14 = var13.executeQuery()) {
-                if (var14.next()) {
-                  var12.execute("COMMIT");
-                  return new MonsterExperienceDao.Reward(false, 0L, "REPLAY", null);
-                }
-              }
-            }
-
-            CharacterProgressionDao.State var55 = CharacterProgressionDao.state(var11, var1);
-
-            int var56;
-            boolean var57;
-            try (PreparedStatement var16 = var11.prepareStatement(
-                "SELECT Level,IsStageLevelByPlayer,EnableGiveExpWhenNpcDie FROM StageInfo WHERE Id=? AND StageType='STAGE' ORDER BY row_id LIMIT 1"
-              )) {
-              var16.setString(1, var4);
-
-              try (ResultSet var17 = var16.executeQuery()) {
-                if (!var17.next()) {
-                  throw new IllegalArgumentException("Unknown XP stage");
-                }
-
-                var56 = "true".equalsIgnoreCase(var17.getString(2)) ? var55.level() : var17.getInt(1);
-                var57 = flag(var17.getString(3), setting(var11, "stage_default_give_exp"));
-              }
-            }
-
-            QuestRulesDao.Value var58 = MonsterLootDao.npcDefinition(var11, var7);
-            if (var58.empty()) {
-              throw new IllegalArgumentException("Missing XP NPC definition: " + var7);
-            }
-
-            int var59 = (int)var58.number("Level", 0L);
-            if (var59 <= 0) {
-              var59 = Math.max(1, var56 + (int)var58.number("DeltaLevel", 0L));
-            }
-
-            String var18 = "GRANTED";
-            long var19 = 0L;
-            if (!var57) {
-              var18 = "STAGE_DISABLED";
-            } else if (NpcClassifier.kindOf(var7) != NpcClassifier.Kind.HOSTILE || var58.value("RaceId").equals("Destructibleobject")) {
-              var18 = "NOT_HOSTILE";
-            } else if (!flag(var58.value("GiveExpWhenDie"), setting(var11, "npc_default_give_exp"))) {
-              var18 = "NPC_DISABLED";
-            } else {
-              String var23 = var58.child("DefaultStatus").pairs().get("Exp");
-              double var21;
-              if (var23 != null) {
-                var21 = Double.parseDouble(var23);
-              } else {
-                try (PreparedStatement var24 = var11.prepareStatement("SELECT base_exp FROM monster_exp_curve WHERE level=?")) {
-                  var24.setInt(1, var59);
-
-                  try (ResultSet var25 = var24.executeQuery()) {
-                    if (!var25.next()) {
-                      throw new IllegalStateException("Missing NPC XP level " + var59);
-                    }
-
-                    var21 = (double)var25.getLong(1);
-                  }
-                }
-
-                String var64 = var58.value("Rank");
-                if (var64.isBlank()) {
-                  var64 = "NORMAL";
-                }
-
-                var21 *= multiplier(var11, "CLASS", var58.value("ClassType")) * multiplier(var11, "RANK", var64);
-              }
-
-              if (!Double.isFinite(var21) || var21 < 0.0) {
-                throw new IllegalStateException("Invalid NPC XP value");
-              }
-
-              var21 = Math.floor(var21);
-              int var65 = var56 - var55.level();
-
-              double var66;
-              try (PreparedStatement var27 = var11.prepareStatement(
-                  "SELECT slope,intercept FROM monster_exp_level_diff WHERE ? BETWEEN min_difference AND max_difference"
-                )) {
-                var27.setInt(1, var65);
-
-                try (ResultSet var28 = var27.executeQuery()) {
-                  if (!var28.next()) {
-                    throw new IllegalStateException("Missing XP level-difference rule");
-                  }
-
-                  var66 = var28.getDouble(1) * (double)var65 + var28.getDouble(2);
-                  if (var28.next()) {
-                    throw new IllegalStateException("Overlapping XP level-difference rules");
-                  }
-                }
-              }
-
-              var66 = Math.max(number(var11, "rate_min"), Math.min(number(var11, "rate_max"), var66));
-              double var68 = var21 * var66 * (1.0 + var8) * (var10 ? number(var11, "dead_player_rate") : 1.0);
-              if (!Double.isFinite(var68) || var68 < 0.0) {
-                throw new IllegalStateException("Invalid final monster XP");
-              }
-
-              if (var68 > 0.0) {
-                var19 = (long)Math.max(number(var11, "grant_min"), Math.min(number(var11, "grant_max"), Math.floor(var68)));
-              }
-
-              if (var19 == 0L) {
-                var18 = "ZERO_REWARD";
-              }
-            }
-
-            if (db.solo().enabled() && var19>0 && !var10)
-              var19=org.jfzr.balance.SoloProgressionPolicy.dueOnKill(var11,var1,var55.level(),var56,var19,db.solo().world());
-            CharacterProgressionDao.Change var62 = var19 == 0L
-              ? null
-              : CharacterProgressionDao.grant(var11, var1, "monster:" + var3 + ":" + var4 + ":" + var5 + ":" + var6, var19, "MONSTER:" + var7);
-            if (var62 != null) {
-              var19 = var62.amount();
-            }
-
-            try (PreparedStatement var22 = var11.prepareStatement(
-                "INSERT INTO monster_exp_death(character_id,run_id,stage_id,sector_id,npc_serial,npc_id,npc_level,amount,reason) VALUES(?,?,?,?,?,?,?,?,?)"
-              )) {
-              identity(var22, var1, var3, var4, var5, var6);
-              var22.setString(6, var7);
-              var22.setInt(7, var59);
-              var22.setLong(8, var19);
-              var22.setString(9, var18);
-              var22.executeUpdate();
-            }
-
-            var12.execute("COMMIT");
-            var63 = new MonsterExperienceDao.Reward(true, var19, var18, var62);
-          } catch (Exception var51) {
-            var12.execute("ROLLBACK");
-            throw var51;
-          }
-        }
-
-        return var63;
-      } catch (Exception var54) {
-        throw new IllegalStateException("Grant configured monster experience failed: " + var4 + "/" + var7, var54);
-      }
-    } else {
+  public MonsterExperienceDao.Reward death(
+      long deathId,
+      String deathKey,
+      String inputDeathKey,
+      String localDeathKey,
+      int deathIndex,
+      String deathKey2,
+      double inputAmount,
+      boolean enabled) {
+    if (!(deathId > 0L
+        && deathKey != null
+        && !deathKey.isBlank()
+        && inputDeathKey != null
+        && localDeathKey != null
+        && deathKey2 != null
+        && Double.isFinite(inputAmount)
+        && !(inputAmount < 0.0))) {
       throw new IllegalArgumentException("Invalid monster XP identity/bonus");
+    }
+
+    try (Connection connection = this.db.open();
+        Statement statement = connection.createStatement(); ) {
+
+      statement.execute("PRAGMA busy_timeout=5000");
+      statement.execute("BEGIN IMMEDIATE");
+
+      return grantXpInTransaction(
+          connection,
+          statement,
+          deathId,
+          deathKey,
+          inputDeathKey,
+          localDeathKey,
+          deathIndex,
+          deathKey2,
+          inputAmount,
+          enabled);
+
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException(
+          "Grant configured monster experience failed: " + inputDeathKey + "/" + deathKey2,
+          currentFailure);
     }
   }
 
-  private static void identity(PreparedStatement var0, long var1, String var3, String var4, String var5, int var6) throws SQLException {
-    var0.setLong(1, var1);
-    var0.setString(2, var3);
-    var0.setString(3, var4);
-    var0.setString(4, var5);
-    var0.setInt(5, var6);
+  private static void identity(
+      PreparedStatement statement,
+      long identityId,
+      String identityKey,
+      String inputIdentityKey,
+      String localIdentityKey,
+      int identityIndex)
+      throws SQLException {
+    statement.setLong(1, identityId);
+    statement.setString(2, identityKey);
+    statement.setString(3, inputIdentityKey);
+    statement.setString(4, localIdentityKey);
+    statement.setInt(5, identityIndex);
   }
 
-  private static boolean flag(String var0, String var1) {
-    String var2 = var0 != null && !var0.isBlank() ? var0 : var1;
-    if (var2.equalsIgnoreCase("true") || var2.equals("1")) {
+  private static boolean flag(String flagKey, String inputFlagKey) {
+    String text = flagKey != null && !flagKey.isBlank() ? flagKey : inputFlagKey;
+    if (text.equalsIgnoreCase("true") || text.equals("1")) {
       return true;
-    } else if (!var2.equalsIgnoreCase("false") && !var2.equals("0")) {
-      throw new IllegalArgumentException("Invalid configured boolean: " + var2);
+    } else if (!text.equalsIgnoreCase("false") && !text.equals("0")) {
+      throw new IllegalArgumentException("Invalid configured boolean: " + text);
     } else {
       return false;
     }
   }
 
-  private static String setting(Connection var0, String var1) throws SQLException {
-    String var4;
-    try (PreparedStatement var2 = var0.prepareStatement("SELECT value FROM monster_exp_setting WHERE key=?")) {
-      var2.setString(1, var1);
+  private static String setting(Connection connection, String settingKey) throws SQLException {
+    String text;
+    try (PreparedStatement findMonsterExpSetting =
+        connection.prepareStatement("SELECT value FROM monster_exp_setting WHERE key=?")) {
+      findMonsterExpSetting.setString(1, settingKey);
 
-      try (ResultSet var3 = var2.executeQuery()) {
-        if (!var3.next()) {
-          throw new IllegalStateException("Missing monster XP setting " + var1);
+      try (ResultSet rows = findMonsterExpSetting.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalStateException("Missing monster XP setting " + settingKey);
         }
 
-        var4 = var3.getString(1);
+        text = rows.getString(1);
       }
     }
 
-    return var4;
+    return text;
   }
 
-  private static double number(Connection var0, String var1) throws SQLException {
-    double var2 = Double.parseDouble(setting(var0, var1));
-    if (!Double.isFinite(var2)) {
+  private static double number(Connection connection, String numberKey) throws SQLException {
+    double doubleValue = Double.parseDouble(setting(connection, numberKey));
+    if (!Double.isFinite(doubleValue)) {
       throw new IllegalStateException("Nonfinite XP setting");
     } else {
-      return var2;
+      return doubleValue;
     }
   }
 
-  private static double multiplier(Connection var0, String var1, String var2) throws SQLException {
-    double var5;
-    try (PreparedStatement var3 = var0.prepareStatement("SELECT multiplier FROM monster_exp_multiplier WHERE kind=? AND name=?")) {
-      var3.setString(1, var1);
-      var3.setString(2, var2);
+  private static double multiplier(
+      Connection connection, String multiplierKey, String inputMultiplierKey) throws SQLException {
+    double currentAmount;
+    try (PreparedStatement findMonsterExpMultiplier =
+        connection.prepareStatement(
+            "SELECT multiplier FROM monster_exp_multiplier WHERE kind=? AND name=?")) {
+      findMonsterExpMultiplier.setString(1, multiplierKey);
+      findMonsterExpMultiplier.setString(2, inputMultiplierKey);
 
-      try (ResultSet var4 = var3.executeQuery()) {
-        if (!var4.next()) {
-          throw new IllegalStateException("Missing monster XP multiplier " + var1 + "/" + var2);
+      try (ResultSet rows = findMonsterExpMultiplier.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalStateException(
+              "Missing monster XP multiplier " + multiplierKey + "/" + inputMultiplierKey);
         }
 
-        var5 = var4.getDouble(1);
+        currentAmount = rows.getDouble(1);
       }
     }
 
-    return var5;
+    return currentAmount;
   }
 
-  public static record Reward(boolean applied, long amount, String reason, CharacterProgressionDao.Change progression) {
+  public static record Reward(
+      boolean applied, long amount, String reason, CharacterProgressionDao.Change progression) {}
+
+  private static long calculateMonsterExperience(
+      Connection connection,
+      QuestRulesDao.Value currentValue,
+      int localNumber,
+      int currentNumber,
+      int playerLevel,
+      double inputAmount,
+      boolean enabled)
+      throws SQLException {
+    long identifier = 0L;
+    String exp = currentValue.child("DefaultStatus").pairs().get("Exp");
+    double currentAmount;
+    if (exp != null) {
+      currentAmount = Double.parseDouble(exp);
+    } else {
+      try (PreparedStatement findMonsterExpCurve =
+          connection.prepareStatement("SELECT base_exp FROM monster_exp_curve WHERE level=?")) {
+        findMonsterExpCurve.setInt(1, localNumber);
+
+        try (ResultSet localRows = findMonsterExpCurve.executeQuery()) {
+          if (!localRows.next()) {
+            throw new IllegalStateException("Missing NPC XP level " + localNumber);
+          }
+
+          currentAmount = (double) localRows.getLong(1);
+        }
+      }
+
+      String localValue = currentValue.value("Rank");
+      if (localValue.isBlank()) {
+        localValue = "NORMAL";
+      }
+
+      currentAmount *=
+          multiplier(connection, "CLASS", currentValue.value("ClassType"))
+              * multiplier(connection, "RANK", localValue);
+    }
+
+    if (!Double.isFinite(currentAmount) || currentAmount < 0.0) {
+      throw new IllegalStateException("Invalid NPC XP value");
+    }
+
+    currentAmount = Math.floor(currentAmount);
+    int number2 = currentNumber - playerLevel;
+
+    double localAmount;
+    try (PreparedStatement findMonsterExpLevelDiff =
+        connection.prepareStatement(
+            "SELECT slope,intercept FROM monster_exp_level_diff WHERE ? BETWEEN min_difference AND max_difference")) {
+      findMonsterExpLevelDiff.setInt(1, number2);
+
+      try (ResultSet rows2 = findMonsterExpLevelDiff.executeQuery()) {
+        if (!rows2.next()) {
+          throw new IllegalStateException("Missing XP level-difference rule");
+        }
+
+        localAmount = rows2.getDouble(1) * (double) number2 + rows2.getDouble(2);
+        if (rows2.next()) {
+          throw new IllegalStateException("Overlapping XP level-difference rules");
+        }
+      }
+    }
+
+    localAmount =
+        Math.max(
+            number(connection, "rate_min"), Math.min(number(connection, "rate_max"), localAmount));
+    double amount2 =
+        currentAmount
+            * localAmount
+            * (1.0 + inputAmount)
+            * (enabled ? number(connection, "dead_player_rate") : 1.0);
+    if (!Double.isFinite(amount2) || amount2 < 0.0) {
+      throw new IllegalStateException("Invalid final monster XP");
+    }
+
+    if (amount2 > 0.0) {
+      identifier =
+          (long)
+              Math.max(
+                  number(connection, "grant_min"),
+                  Math.min(number(connection, "grant_max"), Math.floor(amount2)));
+    }
+
+    return identifier;
   }
+
+  private static boolean commitXpReplay(
+      Connection connection,
+      Statement statement,
+      long deathId,
+      String deathKey,
+      String inputDeathKey,
+      String localDeathKey,
+      int deathIndex)
+      throws SQLException {
+    try (PreparedStatement findMonsterExpDeath =
+        connection.prepareStatement(
+            "SELECT 1 FROM monster_exp_death WHERE character_id=? AND run_id=? AND stage_id=? AND sector_id=? AND npc_serial=?")) {
+      identity(findMonsterExpDeath, deathId, deathKey, inputDeathKey, localDeathKey, deathIndex);
+
+      try (ResultSet rows = findMonsterExpDeath.executeQuery()) {
+        if (rows.next()) {
+          statement.execute("COMMIT");
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static StageXpRules readStageXpRules(
+      Connection connection, String inputDeathKey, CharacterProgressionDao.State state)
+      throws SQLException {
+    try (PreparedStatement findStageInfo =
+        connection.prepareStatement(
+            "SELECT Level,IsStageLevelByPlayer,EnableGiveExpWhenNpcDie FROM StageInfo WHERE Id=? AND StageType='STAGE' ORDER BY row_id LIMIT 1")) {
+      findStageInfo.setString(1, inputDeathKey);
+
+      try (ResultSet currentRows = findStageInfo.executeQuery()) {
+        if (!currentRows.next()) {
+          throw new IllegalArgumentException("Unknown XP stage");
+        }
+
+        int currentNumber =
+            "true".equalsIgnoreCase(currentRows.getString(2))
+                ? state.level()
+                : currentRows.getInt(1);
+        boolean currentEnabled =
+            flag(currentRows.getString(3), setting(connection, "stage_default_give_exp"));
+        return new StageXpRules(currentNumber, currentEnabled);
+      }
+    }
+  }
+
+  private record StageXpRules(int level, boolean enabled) {}
+
+  private static void persistMonsterXpDeath(
+      Connection connection,
+      long deathId,
+      String deathKey,
+      String inputDeathKey,
+      String localDeathKey,
+      int deathIndex,
+      String deathKey2,
+      int localNumber,
+      long identifier,
+      String text)
+      throws SQLException {
+    try (PreparedStatement insertMonsterExpDeath =
+        connection.prepareStatement(
+            "INSERT INTO monster_exp_death(character_id,run_id,stage_id,sector_id,npc_serial,npc_id,npc_level,amount,reason) VALUES(?,?,?,?,?,?,?,?,?)")) {
+      identity(insertMonsterExpDeath, deathId, deathKey, inputDeathKey, localDeathKey, deathIndex);
+      insertMonsterExpDeath.setString(6, deathKey2);
+      insertMonsterExpDeath.setInt(7, localNumber);
+      insertMonsterExpDeath.setLong(8, identifier);
+      insertMonsterExpDeath.setString(9, text);
+      insertMonsterExpDeath.executeUpdate();
+    }
+  }
+
+  private static XpEligibility evaluateXpEligibility(
+      Connection connection,
+      boolean currentEnabled,
+      String deathKey2,
+      QuestRulesDao.Value currentValue,
+      int localNumber,
+      int currentNumber,
+      int playerLevel,
+      double inputAmount,
+      boolean enabled)
+      throws SQLException {
+    String text = "GRANTED";
+    long identifier = 0L;
+    if (!currentEnabled) {
+      text = "STAGE_DISABLED";
+    } else if (NpcClassifier.kindOf(deathKey2) != NpcClassifier.Kind.HOSTILE
+        || currentValue.value("RaceId").equals("Destructibleobject")) {
+      text = "NOT_HOSTILE";
+    } else if (!flag(
+        currentValue.value("GiveExpWhenDie"), setting(connection, "npc_default_give_exp"))) {
+      text = "NPC_DISABLED";
+    } else {
+      identifier =
+          calculateMonsterExperience(
+              connection,
+              currentValue,
+              localNumber,
+              currentNumber,
+              playerLevel,
+              inputAmount,
+              enabled);
+      if (identifier == 0L) {
+        text = "ZERO_REWARD";
+      }
+    }
+
+    return new XpEligibility(identifier, text);
+  }
+
+  private record XpEligibility(long amount, String reason) {}
+
+  private AppliedXp applyMonsterXp(
+      Connection connection,
+      long deathId,
+      String deathKey,
+      String inputDeathKey,
+      String localDeathKey,
+      int deathIndex,
+      String deathKey2,
+      boolean enabled,
+      int currentNumber,
+      int playerLevel,
+      long identifier)
+      throws Exception {
+    if (db.solo().enabled() && identifier > 0 && !enabled) {
+      identifier =
+          org.jfzr.balance.SoloProgressionPolicy.dueOnKill(
+              connection, deathId, playerLevel, currentNumber, identifier, db.solo().world());
+    }
+
+    CharacterProgressionDao.Change change =
+        identifier == 0L
+            ? null
+            : CharacterProgressionDao.grant(
+                connection,
+                deathId,
+                "monster:"
+                    + deathKey
+                    + ":"
+                    + inputDeathKey
+                    + ":"
+                    + localDeathKey
+                    + ":"
+                    + deathIndex,
+                identifier,
+                "MONSTER:" + deathKey2);
+    if (change != null) {
+      identifier = change.amount();
+    }
+
+    return new AppliedXp(identifier, change);
+  }
+
+  private record AppliedXp(long amount, CharacterProgressionDao.Change change) {}
+
+  private MonsterExperienceDao.Reward grantXpInTransaction(
+      Connection connection,
+      Statement statement,
+      long deathId,
+      String deathKey,
+      String inputDeathKey,
+      String localDeathKey,
+      int deathIndex,
+      String deathKey2,
+      double inputAmount,
+      boolean enabled)
+      throws Exception {
+    try {
+      if (commitXpReplay(
+          connection, statement, deathId, deathKey, inputDeathKey, localDeathKey, deathIndex)) {
+        return new MonsterExperienceDao.Reward(false, 0L, "REPLAY", null);
+      }
+
+      EvaluatedMonsterXp evaluated =
+          evaluateMonsterDeathXp(
+              connection, deathId, inputDeathKey, deathKey2, inputAmount, enabled);
+      XpEligibility eligibility = evaluated.eligibility();
+      int localNumber = evaluated.npcLevel();
+      int currentNumber = evaluated.stageLevel();
+      String text = eligibility.reason();
+      long identifier = eligibility.amount();
+      AppliedXp applied =
+          applyMonsterXp(
+              connection,
+              deathId,
+              deathKey,
+              inputDeathKey,
+              localDeathKey,
+              deathIndex,
+              deathKey2,
+              enabled,
+              currentNumber,
+              evaluated.playerLevel(),
+              identifier);
+      identifier = applied.amount();
+      CharacterProgressionDao.Change change = applied.change();
+      persistMonsterXpDeath(
+          connection,
+          deathId,
+          deathKey,
+          inputDeathKey,
+          localDeathKey,
+          deathIndex,
+          deathKey2,
+          localNumber,
+          identifier,
+          text);
+
+      statement.execute("COMMIT");
+      return new MonsterExperienceDao.Reward(true, identifier, text, change);
+    } catch (Exception failure) {
+      statement.execute("ROLLBACK");
+      throw failure;
+    }
+  }
+
+  private static EvaluatedMonsterXp evaluateMonsterDeathXp(
+      Connection connection,
+      long deathId,
+      String inputDeathKey,
+      String deathKey2,
+      double inputAmount,
+      boolean enabled)
+      throws Exception {
+    CharacterProgressionDao.State state = CharacterProgressionDao.state(connection, deathId);
+
+    int currentNumber;
+    boolean currentEnabled;
+    StageXpRules rules = readStageXpRules(connection, inputDeathKey, state);
+    currentNumber = rules.level();
+    currentEnabled = rules.enabled();
+
+    QuestRulesDao.Value currentValue = MonsterLootDao.npcDefinition(connection, deathKey2);
+    if (currentValue.empty()) {
+      throw new IllegalArgumentException("Missing XP NPC definition: " + deathKey2);
+    }
+
+    int localNumber = (int) currentValue.number("Level", 0L);
+    if (localNumber <= 0) {
+      localNumber = Math.max(1, currentNumber + (int) currentValue.number("DeltaLevel", 0L));
+    }
+
+    XpEligibility eligibility =
+        evaluateXpEligibility(
+            connection,
+            currentEnabled,
+            deathKey2,
+            currentValue,
+            localNumber,
+            currentNumber,
+            state.level(),
+            inputAmount,
+            enabled);
+    return new EvaluatedMonsterXp(eligibility, localNumber, currentNumber, state.level());
+  }
+
+  private record EvaluatedMonsterXp(
+      XpEligibility eligibility, int npcLevel, int stageLevel, int playerLevel) {}
 }

@@ -6,39 +6,37 @@ import java.sql.Connection;
 import java.sql.Statement;
 
 public final class EquipmentActionMigration {
-  private EquipmentActionMigration() {
-  }
+  private EquipmentActionMigration() {}
 
-  public static void apply(Database var0) {
+  public static void apply(Database database) {
     try {
-      try (
-        Connection var1 = var0.open();
-        Statement var2 = var1.createStatement();
-      ) {
-        var1.setAutoCommit(false);
-        var2.execute(
-          "CREATE TABLE IF NOT EXISTS equipment_slot_map(slot TEXT PRIMARY KEY,equip_tab TEXT NOT NULL,tab_index INTEGER NOT NULL,slot_index INTEGER NOT NULL,inventory_tab TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 0,required_unlock TEXT,UNIQUE(tab_index,slot_index))"
-        );
+      try (Connection connection = database.open();
+          Statement statement = connection.createStatement(); ) {
+        connection.setAutoCommit(false);
+        statement.execute(
+            "CREATE TABLE IF NOT EXISTS equipment_slot_map(slot TEXT PRIMARY KEY,equip_tab TEXT NOT NULL,tab_index INTEGER NOT NULL,slot_index INTEGER NOT NULL,inventory_tab TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 0,required_unlock TEXT,UNIQUE(tab_index,slot_index))");
 
         try {
-          var2.execute("ALTER TABLE equipment_slot_map ADD COLUMN required_unlock TEXT");
-        } catch (Exception var9) {
+          statement.execute("ALTER TABLE equipment_slot_map ADD COLUMN required_unlock TEXT");
+        } catch (Exception failure) {
         }
 
-        try (InputStream var3 = EquipmentActionMigration.class.getResourceAsStream("/equipment_slot_defaults.sql")) {
-          if (var3 == null) {
+        try (InputStream input =
+            EquipmentActionMigration.class.getResourceAsStream("/equipment_slot_defaults.sql")) {
+          if (input == null) {
             throw new IllegalStateException("Missing equipment slot definitions");
           }
 
-          for (String var5 : Database.splitStatements(new String(var3.readAllBytes(), StandardCharsets.UTF_8))) {
-            var2.execute(var5);
+          for (String text :
+              Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
+            statement.execute(text);
           }
         }
 
-        var1.commit();
+        connection.commit();
       }
-    } catch (Exception var13) {
-      throw new IllegalStateException("Equipment slot migration failed", var13);
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException("Equipment slot migration failed", currentFailure);
     }
   }
 }

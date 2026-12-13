@@ -21,18 +21,26 @@ public final class SessionManager {
   }
 
   SessionManager(int maxSceneSerial) {
-    if (maxSceneSerial < 1 || maxSceneSerial >= 500_000) throw new IllegalArgumentException("invalid scene serial limit");
+    if (maxSceneSerial < 1 || maxSceneSerial >= 500_000) {
+      throw new IllegalArgumentException("invalid scene serial limit");
+    }
+
     this.maxSceneSerial = maxSceneSerial;
   }
 
   /** A serial belongs to this server and stays stable throughout its active character selection. */
   public synchronized int sceneSerial(Session owner) {
     int assigned = owner.playerSerial();
-    if (assigned != 0) return assigned;
+    if (assigned != 0) {
+      return assigned;
+    }
+
     var live = new java.util.HashSet<Integer>();
     for (Session session : sessions.values()) {
       int serial = session.playerSerial();
-      if (serial > 0) live.add(serial);
+      if (serial > 0) {
+        live.add(serial);
+      }
     }
     for (int tries = 0; tries < maxSceneSerial; tries++) {
       int candidate = nextSceneSerial;
@@ -49,26 +57,33 @@ public final class SessionManager {
     return Long.toHexString(this.sequence.incrementAndGet());
   }
 
-  public void add(Session var1) {
-    this.sessions.put(var1.id(), var1);
-    log.info("\u8fde\u63a5\u5efa\u7acb {} (\u5f53\u524d {} \u6761)", var1, this.sessions.size());
+  public void add(Session clientSession) {
+    this.sessions.put(clientSession.id(), clientSession);
+    log.info(
+        "\u8fde\u63a5\u5efa\u7acb {} (\u5f53\u524d {} \u6761)",
+        clientSession,
+        this.sessions.size());
   }
 
-  public void remove(Session var1) {
-    this.sessions.remove(var1.id());
-    log.info("\u8fde\u63a5\u5173\u95ed {} {} (\u5269\u4f59 {} \u6761)", new Object[]{var1, var1.stats(), this.sessions.size()});
+  public void remove(Session clientSession) {
+    this.sessions.remove(clientSession.id());
+    log.info(
+        "\u8fde\u63a5\u5173\u95ed {} {} (\u5269\u4f59 {} \u6761)",
+        new Object[] {clientSession, clientSession.stats(), this.sessions.size()});
   }
 
-  public Session get(String var1) {
-    return this.sessions.get(var1);
+  public Session get(String getKey) {
+    return this.sessions.get(getKey);
   }
 
   public Collection<Session> all() {
     return List.copyOf(this.sessions.values());
   }
 
-  public List<Session> byStage(Stage var1) {
-    return this.sessions.values().stream().filter(var1x -> var1x.stage() == var1).toList();
+  public List<Session> byStage(Stage stage) {
+    return this.sessions.values().stream()
+        .filter(clientSession -> clientSession.stage() == stage)
+        .toList();
   }
 
   public int size() {

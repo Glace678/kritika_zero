@@ -5,67 +5,73 @@ import java.util.ArrayList;
 import java.util.List;
 
 public final class WorldNoticeCodec {
-  private WorldNoticeCodec() {
-  }
+  private WorldNoticeCodec() {}
 
-  public static byte[] encode(WorldNoticeCodec.Notice var0) {
-    if (var0.type() >= 0L && var0.type() <= 4294967295L) {
-      PacketWriter var1 = new PacketWriter().u32(var0.type());
-      LoginProtocolCodec.wide(var1, var0.playerId());
-      var1.u32((long)var0.level());
-      LoginProtocolCodec.wide(var1, var0.targetItemName());
-      LoginProtocolCodec.strings(var1, "ResultItemNames", var0.resultItemNames());
-      return var1.u64(var0.linkItemRdbSerial()).u32((long)var0.gold()).toByteArray();
+  public static byte[] encode(WorldNoticeCodec.Notice inputNotice) {
+    if (inputNotice.type() >= 0L && inputNotice.type() <= 4294967295L) {
+      PacketWriter packetWriter = new PacketWriter().u32(inputNotice.type());
+      LoginProtocolCodec.wide(packetWriter, inputNotice.playerId());
+      packetWriter.u32((long) inputNotice.level());
+      LoginProtocolCodec.wide(packetWriter, inputNotice.targetItemName());
+      LoginProtocolCodec.strings(packetWriter, "ResultItemNames", inputNotice.resultItemNames());
+      return packetWriter
+          .u64(inputNotice.linkItemRdbSerial())
+          .u32((long) inputNotice.gold())
+          .toByteArray();
     } else {
       throw new IllegalArgumentException("notice type");
     }
   }
 
-  public static WorldNoticeCodec.Notice decode(byte[] var0) {
-    PacketReader var1 = new PacketReader(var0);
+  public static WorldNoticeCodec.Notice decode(byte[] payload) {
+    PacketReader packetReader = new PacketReader(payload);
 
     try {
-      long var2 = var1.u32();
-      String var4 = wide(var1);
-      int var5 = (int)var1.u32();
-      String var6 = wide(var1);
-      if (var1.u16() == OpcodeHash.hash16("ResultItemNames") && var1.u16() == OpcodeHash.hash16("array")) {
-        long var7 = var1.u32();
-        if (var7 > (long)(var1.remaining() / 4)) {
+      long u32 = packetReader.u32();
+      String currentWide = wide(packetReader);
+      int currentU32 = (int) packetReader.u32();
+      String localWide = wide(packetReader);
+      if (packetReader.u16() == OpcodeHash.hash16("ResultItemNames")
+          && packetReader.u16() == OpcodeHash.hash16("array")) {
+        long localU32 = packetReader.u32();
+        if (localU32 > (long) (packetReader.remaining() / 4)) {
           throw new IllegalArgumentException("notice array size");
         } else {
-          ArrayList var9 = new ArrayList();
+          ArrayList entries = new ArrayList();
 
-          for (int var10 = 0; (long)var10 < var7; var10++) {
-            var9.add(wide(var1));
+          for (int index = 0; (long) index < localU32; index++) {
+            entries.add(wide(packetReader));
           }
 
-          long var14 = var1.u64();
-          int var12 = (int)var1.u32();
-          if (var1.remaining() != 0) {
+          long u64 = packetReader.u64();
+          int u322 = (int) packetReader.u32();
+          if (packetReader.remaining() != 0) {
             throw new IllegalArgumentException("unread notice bytes");
           } else {
-            return new WorldNoticeCodec.Notice(var2, var4, var5, var6, var9, var14, var12);
+            return new WorldNoticeCodec.Notice(
+                u32, currentWide, currentU32, localWide, entries, u64, u322);
           }
         }
       } else {
         throw new IllegalArgumentException("notice array tags");
       }
-    } catch (IndexOutOfBoundsException var13) {
-      throw new IllegalArgumentException("truncated notice", var13);
+    } catch (IndexOutOfBoundsException indexOutOfBoundsException) {
+      throw new IllegalArgumentException("truncated notice", indexOutOfBoundsException);
     }
   }
 
-  private static String wide(PacketReader var0) {
-    int var1 = var0.u16();
-    if (var1 >= 1 && var1 * 2 <= var0.remaining()) {
-      byte[] var2 = var0.bytes(var1 * 2);
-      if (var2[var2.length - 1] == 0 && var2[var2.length - 2] == 0) {
-        String var3 = new String(var2, 0, var2.length - 2, StandardCharsets.UTF_16LE);
-        if (var3.indexOf(0) >= 0) {
+  private static String wide(PacketReader packetReader) {
+    int u16 = packetReader.u16();
+    if (u16 >= 1 && u16 * 2 <= packetReader.remaining()) {
+      byte[] currentBytes = packetReader.bytes(u16 * 2);
+      if (currentBytes[currentBytes.length - 1] == 0
+          && currentBytes[currentBytes.length - 2] == 0) {
+        String text =
+            new String(currentBytes, 0, currentBytes.length - 2, StandardCharsets.UTF_16LE);
+        if (text.indexOf(0) >= 0) {
           throw new IllegalArgumentException("notice embedded NUL");
         } else {
-          return var3;
+          return text;
         }
       } else {
         throw new IllegalArgumentException("notice string terminator");
@@ -75,8 +81,22 @@ public final class WorldNoticeCodec {
     }
   }
 
-  public static record Notice(long type, String playerId, int level, String targetItemName, List<String> resultItemNames, long linkItemRdbSerial, int gold) {
-    public Notice(long type, String playerId, int level, String targetItemName, List<String> resultItemNames, long linkItemRdbSerial, int gold) {
+  public static record Notice(
+      long type,
+      String playerId,
+      int level,
+      String targetItemName,
+      List<String> resultItemNames,
+      long linkItemRdbSerial,
+      int gold) {
+    public Notice(
+        long type,
+        String playerId,
+        int level,
+        String targetItemName,
+        List<String> resultItemNames,
+        long linkItemRdbSerial,
+        int gold) {
       resultItemNames = List.copyOf(resultItemNames);
       this.type = type;
       this.playerId = playerId;
