@@ -82,9 +82,21 @@ public final class RepairAndOptionService {
             EconomyTransaction.change(c,"UPDATE character_inventory SET durability=? WHERE id=? AND character_id=?",next,instance,owner);return next;});
     }
     public Repair repair(long owner,Long selected)throws Exception{
+        return repairScope(owner,selected,false);
+    }
+    /** Repairs ALL worn and bag equipment (0xD1E1 IsEquipmentRepair == 0). */
+    public Repair repairAll(long owner)throws Exception{
+        return repairScope(owner,null,true);
+    }
+    private Repair repairScope(long owner,Long selected,boolean includeBag)throws Exception{
         return EconomyTransaction.write(db,c->{var items=new ArrayList<Gear>();
             if(selected!=null){items.add(one(c,owner,selected));}
-            else try(var q=c.prepareStatement(GEAR+" AND e.slot IS NOT NULL AND CAST(i.EquipInfo_MaxDurability AS REAL)>0 ORDER BY v.id")){q.setLong(1,owner);try(var r=q.executeQuery()){while(r.next())items.add(gear(r));}}
+            else{
+                String filter=includeBag
+                    ? " AND CAST(i.EquipInfo_MaxDurability AS REAL)>0 ORDER BY v.id"
+                    : " AND e.slot IS NOT NULL AND CAST(i.EquipInfo_MaxDurability AS REAL)>0 ORDER BY v.id";
+                try(var q=c.prepareStatement(GEAR+filter)){q.setLong(1,owner);try(var r=q.executeQuery()){while(r.next())items.add(gear(r));}}
+            }
             var changed=new ArrayList<Gear>();int fee=0;for(var g:items){fee=Math.addExact(fee,repairFee(g));if(g.current<g.max)changed.add(g);}
             long wallet=EconomyTransaction.gold(c,owner,-(long)fee);
             for(var g:changed)if(EconomyTransaction.change(c,"UPDATE character_inventory SET durability=? WHERE id=? AND character_id=? AND durability=?",g.max,g.id,owner,g.current)!=1)throw new SQLException("Repair target changed");

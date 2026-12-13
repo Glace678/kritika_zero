@@ -38,6 +38,7 @@ public final class P4FeatureRouter {
             }
             return DailyMissionSync.tryHandle(context, session, packet)
                 || TitleSelectionSync.handle(context, session, packet)
+                || Phase8GameplayRouter.handle(context, session, packet)
                 || P4ReadOnlyQueries.handle(context, session, packet);
         } catch (IllegalArgumentException | IndexOutOfBoundsException denied) {
             LOG.debug("Rejected P4 local feature request opcode={} length={}", opcode, packet.bodyLength());

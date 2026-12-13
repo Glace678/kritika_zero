@@ -10,16 +10,19 @@ import org.jfzr.session.Session;
 /** Explicit query responses; does not alter scheduled frame omissions or infer unsupported shapes. */
 final class P4ReadOnlyQueries {
     private record Shape(int length, int response) {}
-    private static final Map<Integer, Shape> SHAPES = Map.of(
-        0xa135, new Shape(-1, 0xcd04),
-        0x2f1a, new Shape(0, 0x8515),
-        0x7c2a, new Shape(1, 0xc2cc),
-        0xd84b, new Shape(0, 0xc6f4),
-        0xa6b6, new Shape(0, 0x07f6),
-        0x2427, new Shape(0, 0x5d87),
-        0x1803, new Shape(0, 0x54ef),
-        0xadd9, new Shape(4, 0x3fd1),
-        0xcea8, new Shape(0, 0x9f7a));
+    private static final Map<Integer, Shape> SHAPES = Map.ofEntries(
+        Map.entry(0xa135, new Shape(-1, 0xcd04)),
+        Map.entry(0x2f1a, new Shape(0, 0x8515)),
+        Map.entry(0x7c2a, new Shape(1, 0xc2cc)),
+        Map.entry(0xd84b, new Shape(0, 0xc6f4)),
+        Map.entry(0xa6b6, new Shape(0, 0x07f6)),
+        Map.entry(0x2427, new Shape(0, 0x5d87)),
+        Map.entry(0x1803, new Shape(0, 0x54ef)),
+        Map.entry(0xadd9, new Shape(4, 0x3fd1)),
+        Map.entry(0xcea8, new Shape(0, 0x9f7a)),
+        // Auto-sent by JFZR.exe RankSystem::VillageLoadEnd (@ 0x01a21520) on every village load:
+        Map.entry(0xc356, new Shape(0, 0xd479)),
+        Map.entry(0x4bb9, new Shape(1, 0x9ed3)));
 
     private P4ReadOnlyQueries() {}
 
@@ -48,6 +51,14 @@ final class P4ReadOnlyQueries {
             return emptyPair(shape.response(), "TopRankersName");
         }
         byte[] payload = NativeRequestEnvelope.payload(packet, shape.length(), shape.length());
+        if (packet.opcode() == 0xc356) {
+            return org.jfzr.protocol.Phase8EconomyCodec.worldBossInfoEmpty();
+        }
+        if (packet.opcode() == 0x4bb9) {
+            int isSync = payload[0] & 255;
+            if (isSync > 1) throw new IllegalArgumentException("Invalid WorldBoss IsSync flag");
+            return org.jfzr.protocol.Phase8EconomyCodec.worldBossRewardEmpty();
+        }
         if (packet.opcode() == 0x2f1a) {
             // The pinned 0x8515 writer uses a pair<wstring,wstring>, not a vector.
             return emptyPair(shape.response(), "PrevFinalPlayerIds");

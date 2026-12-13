@@ -59,5 +59,27 @@ public final class CraftingSync {
         if(EconomySession.same(s,owner)){for(var g:result.repaired())changed(c,s,owner,g.id(),g.worn());GoldSender.send(c,s,result.wallet());}
         return result;
     }
+    public static RepairAndOptionService.Repair repairAll(GameContext c,Session s)throws Exception{
+        int owner=EconomySession.owner(c,s,true);var result=items(c).repairAll(owner);
+        if(EconomySession.same(s,owner)){for(var g:result.repaired())changed(c,s,owner,g.id(),g.worn());GoldSender.send(c,s,result.wallet());}
+        return result;
+    }
+    /** Resolves bag equipment (tab, slot) and a catalyst (either by consume-tab slot or itemId), executes reidentify,
+     *  publishes inventory/gold updates, and returns the updated InvRow for 0x3234 RequestedItem. */
+    public static FeatureDb.InvRow reidentifyBag(GameContext c,Session s,int targetTab,int targetSlot,Integer catalystSlot,String catalystItemId)throws Exception{
+        int owner=EconomySession.owner(c,s,true);
+        var inv=new FeatureDb(c.database()).inventory(owner);
+        var target=inv.stream().filter(i->!i.equipped()&&i.tab()==targetTab&&i.slot()==targetSlot).findFirst()
+            .orElseThrow(()->new IllegalArgumentException("Target equipment not found in bag"));
+        var catalyst=inv.stream().filter(i->!i.equipped()&&i.count()>0&&(
+                (catalystSlot!=null&&i.tab()==1&&i.slot()==catalystSlot)||
+                (catalystItemId!=null&&!catalystItemId.isBlank()&&catalystItemId.equals(i.itemId()))
+            )).findFirst()
+            .orElseThrow(()->new IllegalArgumentException("Reidentify catalyst not found in bag"));
+        var result=items(c).identify(owner,target.id(),catalyst.id(),ThreadLocalRandom.current().nextLong());
+        publishIdentification(c,s,owner,result);
+        return new FeatureDb(c.database()).inventory(owner).stream()
+            .filter(i->i.id()==target.id()).findFirst().orElse(target);
+    }
     private CraftingSync(){}
 }

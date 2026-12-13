@@ -14,7 +14,10 @@ public final class EnhanceSync {
     int tab,slot,stone;String material;
     try{
       var r=new PacketReader(b);tab=(int)r.u32();slot=(int)r.u32();
-      if(r.u16()!=OpcodeHash.hash16("RuneIndexes")||r.u16()!=14652||r.u32()!=0)return true; // supported path uses no paid rune
+      int runeTag=r.u16(), runeKind=r.u16();
+      // JFZR.exe (0x0143c590) serializes RuneIndexes as std::map<uint32,int32> (associative_array=52878);
+      // accept 14652 (array) only for backward compatibility with older unit fixtures.
+      if(runeTag!=OpcodeHash.hash16("RuneIndexes")||(runeKind!=52878&&runeKind!=14652)||r.u32()!=0)return true; // supported path uses no paid rune
       stone=(int)r.u32();r.u32();r.u32();if(r.u8()!=0)return true;
       material=QuestCodec.readString(r);if(r.u8()!=0 || r.remaining()!=0&&r.remaining()!=3)return true;
     }catch(IndexOutOfBoundsException|IllegalArgumentException ex){return true;}

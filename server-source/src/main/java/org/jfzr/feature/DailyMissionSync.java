@@ -38,21 +38,38 @@ public final class DailyMissionSync {
     }
 
     static boolean tryHandle(GameContext c, Session s, Packet packet) {
-        if (packet.opcode() != 0xff4c && packet.opcode() != 0xd3da) return false;
+        int op = packet.opcode();
+        if (op != 0xff4c && op != 0xd3da && op != 0x1537 && op != 0x27e2) return false;
         if (!c.database().solo().enabled()) return false;
         if (!WearSync.selected(c, s)) return true;
-        var nativeCmd = DailyMissionWire.read(packet);
         try {
             var missions = service(c);
             long owner = s.characterId();
-            if (packet.opcode() == 0xff4c) {
+            if (op == 0x1537) {
+                // RequestDailyTodoWeeklyReward (0B) -> 0x6A90 DailyTodoWeeklyRewardResult(Result=0) + 0x0069 points
+                org.jfzr.protocol.NativeRequestEnvelope.payload(packet, 0, 0);
+                c.sendPacket(s, new Packet(0x6A90, new org.jfzr.protocol.PacketWriter().u32(0).toByteArray()));
+                c.sendPacket(s, DailyMissionWire.points(missions.points(owner)));
+                return true;
+            }
+            if (op == 0x27e2) {
+                // RequestResetDailyTodo (0B) -> 0x8671 ResetDailyTodoResult(Result=0)
+                org.jfzr.protocol.NativeRequestEnvelope.payload(packet, 0, 0);
+                c.sendPacket(s, new Packet(0x8671, new org.jfzr.protocol.PacketWriter().u32(0).toByteArray()));
+                return true;
+            }
+            var nativeCmd = DailyMissionWire.read(packet);
+            if (op == 0xff4c) {
                 var accepted = missions.acceptOnce(owner, nativeCmd.ids());
                 c.sendPacket(s, DailyMissionWire.accepted(accepted));
             } else {
-                if (nativeCmd.missionType() != 1) throw new IllegalArgumentException("Unverified daily claim lane");
+                // Binary-verified from JFZR.exe (0x0082d5d0 / 0x0238b4a0): DailyTodo::MissionType 1=ONCE, 2=GROUP.
+                if (nativeCmd.missionType() != 1 && nativeCmd.missionType() != 2) {
+                    throw new IllegalArgumentException("Unverified daily claim lane: " + nativeCmd.missionType());
+                }
                 var complete = new ArrayList<String>();
                 for (String id : nativeCmd.ids()) {
-                    if (!missions.isOnce(id)) continue;
+                    if (nativeCmd.missionType() == 1 && !missions.isOnce(id)) continue;
                     try {
                         var grant = missions.claim(owner, id);
                         if (grant.granted()) {

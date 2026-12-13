@@ -100,12 +100,31 @@ public final class SkillCast {
             all.replaceAll((k,v)->List.copyOf(v));return Map.copyOf(all);
         });return table.getOrDefault(skill,List.of());
     }
-    /** Native writer: SkillHash, Param, SelectedSkillTabIndex, MaxDt. Do not use client time or numerical Params. */
-    private static Integer read(byte[] body){
-        if(body==null||(body.length!=18&&body.length!=21))return null;
-        var b=ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN);int id=b.getInt();
-        if(Short.toUnsignedInt(b.getShort())!=OpcodeHash.hash16("Param")||Short.toUnsignedInt(b.getShort())!=OpcodeHash.hash16("associative_array")||b.getInt()!=0||b.getShort()!=0||!Float.isFinite(b.getFloat()))return null;
-        return id;
+    /** Native writer (0x014a3e80): SkillHash(i32), Param(map<wstring,wstring>), SelectedSkillTabIndex(i16), MaxDt(f32).
+     *  Parses non-empty Param maps (AoE/targeted skills) and Skill Tab 0..3 while still ignoring client MaxDt & numerical Params. */
+    static Integer read(byte[] body){
+        if(body==null||body.length<18||body.length>2048)return null;
+        try{
+            var r=new PacketReader(body);
+            int id=(int)r.u32();
+            if(r.u16()!=OpcodeHash.hash16("Param")||r.u16()!=OpcodeHash.hash16("associative_array"))return null;
+            long count=r.u32();
+            if(count>16||count*4>r.remaining())return null;
+            for(int i=0;i<count;i++){
+                QuestCodec.readString(r);
+                QuestCodec.readString(r);
+            }
+            int skillTab=r.u16();
+            if(skillTab>3)return null;
+            float maxDt=Float.intBitsToFloat((int)r.u32());
+            if(!Float.isFinite(maxDt))return null;
+            int rem=r.remaining();
+            if(rem==0)return id;
+            if(rem==3){r.u8();if(r.u16()==0x55aa)return id;}
+            return null;
+        }catch(IndexOutOfBoundsException|IllegalArgumentException ex){
+            return null;
+        }
     }
     private static String named(String v){return v.isBlank()?"":v.substring(0,1)+v.substring(1).toLowerCase(Locale.ROOT);}
     public boolean start(Database db,Path root,Session s,byte[] body,long now) {

@@ -14,8 +14,13 @@ public final class MailSync {
     private static final long UNIX=ChronoUnit.MICROS.between(LocalDateTime.of(1400,1,1,0,0),LocalDateTime.of(1970,1,1,0,0));
     private static final long NO_LOCK=ChronoUnit.MICROS.between(LocalDateTime.of(1400,1,1,0,0),LocalDateTime.of(1900,1,1,0,0));
     public static boolean handle(GameContext ctx,Session s,Packet p){
-        boolean listing=p.opcode()==0xF150;
-        if((!listing&&p.opcode()!=0x9CCC)||!ctx.database().solo().enabled())return false;
+        int op=p.opcode();
+        if((op!=0xF150&&op!=0x9CCC&&op!=0x59D4)||!ctx.database().solo().enabled())return false;
+        if(op==0x59D4){
+            handleSend(ctx,s,p);
+            return true;
+        }
+        boolean listing=op==0xF150;
         int expected=listing?0:8;
         int owner;
         byte[] payload;
@@ -35,6 +40,42 @@ public final class MailSync {
             }
         }catch(Exception e){throw new IllegalStateException("Local mailbox listing failed",e);}
         return true;
+    }
+    /** Native 0x59D4 -> 0xE628 local character-to-character mail delivery (text + optional gold transfer). */
+    private static void handleSend(GameContext ctx,Session s,Packet p){
+        try{
+            int senderId=EconomySession.owner(ctx,s,true);
+            var req=Phase8EconomyCodec.readMailSend(p);
+            if(req.receiverId()==null||req.receiverId().isBlank()||req.title()==null||req.title().isBlank()
+                ||req.gold()<0||req.gold()>Integer.MAX_VALUE||req.dia()!=0||req.quartz()!=0||!req.items().isEmpty()){
+                ctx.sendPacket(s,Phase8EconomyCodec.mailSendResult(1));
+                return;
+            }
+            long recipientId=-1;
+            try(var c=ctx.database().open();var q=c.prepareStatement(
+                "SELECT id FROM game_character WHERE name=? AND delete_at IS NULL LIMIT 1")){
+                q.setString(1,req.receiverId().trim());
+                try(var r=q.executeQuery()){if(r.next())recipientId=r.getLong(1);}
+            }
+            if(recipientId<=0||recipientId==senderId){
+                ctx.sendPacket(s,Phase8EconomyCodec.mailSendResult(1));
+                return;
+            }
+            long walletAfter=EconomyTransaction.write(ctx.database(),c->{
+                long w=req.gold()>0?EconomyTransaction.gold(c,senderId,-req.gold()):EconomyTransaction.gold(c,senderId,0);
+                return w;
+            });
+            String key="p8-mail:"+senderId+":"+System.nanoTime();
+            new MailService(ctx.database()).deliver(recipientId,key,req.title().trim(),req.message()==null?"":req.message(),(int)req.gold(),"",0);
+            if(EconomySession.same(s,senderId)){
+                if(req.gold()>0)org.jfzr.feature.GoldSender.send(ctx,s,walletAfter);
+                ctx.sendPacket(s,Phase8EconomyCodec.mailSendResult(0));
+            }
+        }catch(IllegalArgumentException bad){
+            ctx.sendPacket(s,Phase8EconomyCodec.mailSendResult(1));
+        }catch(Exception e){
+            throw new IllegalStateException("Local mail send failed",e);
+        }
     }
     public static byte[] headers(List<MailService.Message> rows){
         var w=new PacketWriter().u32(0).fieldTag("List").u16(14652).u32(rows.size());int index=0;

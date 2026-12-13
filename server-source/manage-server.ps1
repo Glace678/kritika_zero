@@ -56,7 +56,16 @@ while ((Get-Date) -lt $deadline) {
     $process.Refresh()
     if ($process.HasExited) { throw ('Server exited. Read ' + (Join-Path $logRoot 'console-error.log')) }
     $ready = Send-Control 'PING'
-    if ($ready) { Write-Output ('READY PID=' + $ready.pid + ' WS=3333 GW=3332 GAME=3331'); exit 0 }
+    if ($ready) {
+        $pMap = @{ worldstatus = 23333; gateway = 23332; game = 23331 }
+        $cfgFile = Join-Path $serRoot 'config.properties'
+        if (Test-Path -LiteralPath $cfgFile) {
+            foreach ($line in Get-Content -LiteralPath $cfgFile -Encoding UTF8) {
+                if ($line.Trim() -match '^port\.(worldstatus|gateway|game)\s*=\s*(\d+)$') { $pMap[$Matches[1]] = [int]$Matches[2] }
+            }
+        }
+        Write-Output ('READY PID=' + $ready.pid + ' WS=' + $pMap.worldstatus + ' GW=' + $pMap.gateway + ' GAME=' + $pMap.game); exit 0
+    }
     Start-Sleep -Milliseconds 500
 }
 throw 'Startup did not finish in 120 seconds. Inspect server-source/logs before retrying.'
