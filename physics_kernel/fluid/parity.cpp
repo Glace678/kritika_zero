@@ -3,6 +3,10 @@
 #include <bit>
 #include <cstdint>
 #include <iostream>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace {
 
@@ -78,6 +82,9 @@ void caseRun(int caseIndex, std::ostream& out) {
 } // namespace
 
 int main() {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     for (int caseIndex = 0; caseIndex < FIXTURES; caseIndex++) {
         caseRun(caseIndex, std::cout);
     }

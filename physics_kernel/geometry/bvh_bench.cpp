@@ -9,6 +9,10 @@
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 namespace pg = phase10::geometry;
 using Clock = std::chrono::steady_clock;
@@ -128,6 +132,36 @@ double micros(Clock::duration elapsed) {
     return std::chrono::duration<double, std::micro>(elapsed).count();
 }
 
+#ifdef _WIN32
+double calibrateCycleNanos() {
+    ULONG64 startCycles = 0;
+    ULONG64 endCycles = 0;
+    auto startWall = Clock::now();
+    QueryThreadCycleTime(GetCurrentThread(), &startCycles);
+    volatile std::uint64_t sink = 0;
+    while (std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - startWall).count() < 25) {
+        sink += 1;
+    }
+    QueryThreadCycleTime(GetCurrentThread(), &endCycles);
+    auto wallNanos = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - startWall).count();
+    if (endCycles <= startCycles) {
+        return 1.0;
+    }
+    return static_cast<double>(wallNanos) / static_cast<double>(endCycles - startCycles);
+}
+
+std::int64_t now(bool cpuClock) {
+    if (cpuClock) {
+        static const double nanosPerCycle = calibrateCycleNanos();
+        ULONG64 cycles = 0;
+        if (!QueryThreadCycleTime(GetCurrentThread(), &cycles)) {
+            throw std::runtime_error("current-thread CPU cycle clock is unavailable");
+        }
+        return static_cast<std::int64_t>(static_cast<double>(cycles) * nanosPerCycle);
+    }
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+}
+#else
 std::int64_t now(bool cpuClock) {
     if (cpuClock) {
         timespec stamp{};
@@ -138,6 +172,7 @@ std::int64_t now(bool cpuClock) {
     }
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
 }
+#endif
 
 Timings measure(const pg::SahBvh& tree, pg::SahBvh::Workspace& workspace,
                 const std::vector<pg::Sweep>& sweeps, bool cpuClock) {

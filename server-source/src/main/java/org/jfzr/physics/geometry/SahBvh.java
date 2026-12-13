@@ -92,11 +92,11 @@ public final class SahBvh {
         }
         List<Node> built = new ArrayList<>();
         stackCapacity = build(built);
-        nodeBounds = new double[Math.multiplyExact(built.size(), 6)];
+        nodeBounds = new double[Math.multiplyExact(built.size(), 8)];
         nodeLinks = new long[built.size()];
         flattenTiles(built);
 
-        leafBounds = new double[Math.multiplyExact(primitives.length, 6)];
+        leafBounds = new double[Math.multiplyExact(primitives.length, 8)];
         leafIds = new int[primitives.length];
         for (int index = 0; index < primitives.length; index++) {
             Primitive primitive = primitives[index];
@@ -163,7 +163,7 @@ public final class SahBvh {
     }
 
     private static void storeBounds(double[] destination, int index, Bounds3 bounds) {
-        int offset = index * 6;
+        int offset = index << 3;
         destination[offset] = bounds.min().x();
         destination[offset + 1] = bounds.max().x();
         destination[offset + 2] = bounds.min().y();
@@ -320,7 +320,7 @@ public final class SahBvh {
         if (nodeLinks.length == 0) {
             return new Hit(-1, sweep.duration(), 0, 0);
         }
-        return traverse(sweep, workspace, null);
+        return traverseNearest(sweep, workspace);
     }
 
     /** Enumerates all broad-phase hits; the visitor must not reenter with the same workspace. */
@@ -329,11 +329,11 @@ public final class SahBvh {
             throw new IllegalArgumentException("missing candidate visitor");
         }
         if (nodeLinks.length != 0) {
-            traverse(sweep, workspace, visitor);
+            traverseCandidates(sweep, workspace, visitor);
         }
     }
 
-    private Hit traverse(Sweep sweep, Workspace workspace, CandidateVisitor visitor) {
+    private Hit traverseNearest(Sweep sweep, Workspace workspace) {
         if (workspace.nodes.length < stackCapacity) {
             throw new IllegalArgumentException("workspace is too small for this tree");
         }
@@ -342,11 +342,9 @@ public final class SahBvh {
         int[] stackNodes = workspace.nodes;
         double[] stackEntries = workspace.entries;
         double limit = sweep.duration();
-        double rootEntry = slabs.entry(nodeBounds, 0, limit);
-        if (!(rootEntry <= limit)) {
+        if (!(slabs.entry(nodeBounds, 0, limit) <= limit)) {
             return new Hit(-1, limit, 1, 0);
         }
-
         int stackSize = 0;
         int node = 0;
         int winner = -1;
@@ -356,12 +354,10 @@ public final class SahBvh {
             long link = nodeLinks[node];
             int left = (int) link;
             int right = (int) (link >>> 32);
-            // Negative low word marks a leaf; its complement is the first primitive.
             if (left >= 0) {
                 double leftEntry = slabs.entry(nodeBounds, left, limit);
                 double rightEntry = slabs.entry(nodeBounds, right, limit);
                 nodeTests += 2;
-                // Test both children once, then travel directly into the nearer one.
                 boolean leftFirst = leftEntry <= rightEntry;
                 double farEntry = leftFirst ? rightEntry : leftEntry;
                 if (farEntry <= limit) {
@@ -378,18 +374,16 @@ public final class SahBvh {
                 primitiveTests += right - start;
                 for (int index = start; index < right; index++) {
                     double entry = slabs.entry(leafBounds, index, limit);
-                    int id = leafIds[index];
-                    if (visitor != null) {
-                        emitCandidate(visitor, id, entry, limit);
+                    if (entry > limit) {
                         continue;
                     }
-                    if (entry < limit || (entry == limit && (winner < 0 || id < winner))) {
+                    int id = leafIds[index];
+                    if (entry < limit || winner < 0 || id < winner) {
                         limit = entry;
                         winner = id;
                     }
                 }
             }
-            // Discard deferred nodes made unreachable by a nearer primitive hit.
             do {
                 if (stackSize == 0) {
                     return new Hit(winner, limit, nodeTests, primitiveTests);
@@ -400,10 +394,47 @@ public final class SahBvh {
         }
     }
 
-    private static void emitCandidate(CandidateVisitor visitor, int primitiveId,
-                                      double entryTime, double limit) {
-        if (entryTime <= limit) {
-            visitor.accept(primitiveId);
+    private void traverseCandidates(Sweep sweep, Workspace workspace, CandidateVisitor visitor) {
+        if (workspace.nodes.length < stackCapacity) {
+            throw new IllegalArgumentException("workspace is too small for this tree");
+        }
+        SweepSlabs slabs = workspace.slabs;
+        slabs.reset(sweep);
+        int[] stackNodes = workspace.nodes;
+        double limit = sweep.duration();
+        if (!(slabs.entry(nodeBounds, 0, limit) <= limit)) {
+            return;
+        }
+        int stackSize = 0;
+        int node = 0;
+        for (;;) {
+            long link = nodeLinks[node];
+            int left = (int) link;
+            int right = (int) (link >>> 32);
+            if (left >= 0) {
+                double leftEntry = slabs.entry(nodeBounds, left, limit);
+                double rightEntry = slabs.entry(nodeBounds, right, limit);
+                boolean leftFirst = leftEntry <= rightEntry;
+                double farEntry = leftFirst ? rightEntry : leftEntry;
+                if (farEntry <= limit) {
+                    stackNodes[stackSize++] = leftFirst ? right : left;
+                }
+                double nearEntry = leftFirst ? leftEntry : rightEntry;
+                if (nearEntry <= limit) {
+                    node = leftFirst ? left : right;
+                    continue;
+                }
+            } else {
+                for (int index = ~left; index < right; index++) {
+                    if (slabs.entry(leafBounds, index, limit) <= limit) {
+                        visitor.accept(leafIds[index]);
+                    }
+                }
+            }
+            if (stackSize == 0) {
+                return;
+            }
+            node = stackNodes[--stackSize];
         }
     }
 
@@ -412,86 +443,141 @@ public final class SahBvh {
         private double originX;
         private double originY;
         private double originZ;
-        private double halfExtentX;
-        private double halfExtentY;
-        private double halfExtentZ;
+        private double halfX;
+        private double halfY;
+        private double halfZ;
         private double velocityX;
         private double velocityY;
         private double velocityZ;
+        private boolean singleAxis;
+        private int stat1Offset;
+        private int stat2Offset;
+        private int moveNearOffset;
+        private int moveFarOffset;
+        private double stat1Half;
+        private double stat1Origin;
+        private double stat2Half;
+        private double stat2Origin;
+        private double moveNearHalf;
+        private double moveFarHalf;
+        private double moveOrigin;
+        private double moveVelocity;
 
         void reset(Sweep sweep) {
             originX = sweep.origin().x();
             originY = sweep.origin().y();
             originZ = sweep.origin().z();
-            halfExtentX = sweep.halfExtent().x();
-            halfExtentY = sweep.halfExtent().y();
-            halfExtentZ = sweep.halfExtent().z();
+            halfX = sweep.halfExtent().x();
+            halfY = sweep.halfExtent().y();
+            halfZ = sweep.halfExtent().z();
             velocityX = sweep.velocity().x();
             velocityY = sweep.velocity().y();
             velocityZ = sweep.velocity().z();
+            configureSingleAxis();
+        }
+
+        private void configureSingleAxis() {
+            if (velocityX != 0 && velocityY == 0 && velocityZ == 0) {
+                setSingleAxis(2, halfY, originY, 4, halfZ, originZ, 0, halfX, originX, velocityX);
+            } else if (velocityX == 0 && velocityY != 0 && velocityZ == 0) {
+                setSingleAxis(0, halfX, originX, 4, halfZ, originZ, 2, halfY, originY, velocityY);
+            } else if (velocityX == 0 && velocityY == 0 && velocityZ != 0) {
+                setSingleAxis(0, halfX, originX, 2, halfY, originY, 4, halfZ, originZ, velocityZ);
+            } else {
+                singleAxis = false;
+            }
+        }
+
+        private void setSingleAxis(int s1, double h1, double o1, int s2, double h2, double o2,
+                                   int m0, double hm, double om, double vm) {
+            singleAxis = true;
+            stat1Offset = s1;
+            stat1Half = h1;
+            stat1Origin = o1;
+            stat2Offset = s2;
+            stat2Half = h2;
+            stat2Origin = o2;
+            boolean positive = vm > 0;
+            moveNearOffset = positive ? m0 : m0 + 1;
+            moveFarOffset = positive ? m0 + 1 : m0;
+            moveNearHalf = positive ? -hm : hm;
+            moveFarHalf = -moveNearHalf;
+            moveOrigin = om;
+            moveVelocity = vm;
         }
 
         double entry(double[] bounds, int index, double limit) {
-            int offset = index * 6;
-            // Test stationary slabs without divisions, preserving the original arithmetic order.
-            double xLow = bounds[offset] - halfExtentX - originX;
-            double xHigh = bounds[offset + 1] + halfExtentX - originX;
-            if (velocityX == 0 && (xLow > 0 || xHigh < 0)) {
-                return Double.POSITIVE_INFINITY;
+            if (singleAxis) {
+                return entrySingleAxis(bounds, index, limit);
             }
-            double yLow = bounds[offset + 2] - halfExtentY - originY;
-            double yHigh = bounds[offset + 3] + halfExtentY - originY;
-            if (velocityY == 0 && (yLow > 0 || yHigh < 0)) {
-                return Double.POSITIVE_INFINITY;
-            }
-            double zLow = bounds[offset + 4] - halfExtentZ - originZ;
-            double zHigh = bounds[offset + 5] + halfExtentZ - originZ;
-            if (velocityZ == 0 && (zLow > 0 || zHigh < 0)) {
-                return Double.POSITIVE_INFINITY;
-            }
+            return entryMultiAxis(bounds, index, limit);
+        }
 
-            // A disjoint partial interval cannot be repaired by any remaining axis.
-            double entry = 0;
-            double exit = limit;
-            if (velocityX != 0) {
-                double first = (velocityX > 0 ? xLow : xHigh) / velocityX;
-                double last = (velocityX > 0 ? xHigh : xLow) / velocityX;
-                if (first > entry) {
-                    entry = first;
-                }
-                if (last < exit) {
-                    exit = last;
-                }
-                if (entry > exit) {
-                    return Double.POSITIVE_INFINITY;
-                }
+        private double entrySingleAxis(double[] bounds, int index, double limit) {
+            int offset = index << 3;
+            int s1 = offset + stat1Offset;
+            if (bounds[s1] - stat1Half - stat1Origin > 0 || bounds[s1 + 1] + stat1Half - stat1Origin < 0) {
+                return Double.POSITIVE_INFINITY;
             }
-            if (velocityY != 0) {
-                double first = (velocityY > 0 ? yLow : yHigh) / velocityY;
-                double last = (velocityY > 0 ? yHigh : yLow) / velocityY;
-                if (first > entry) {
-                    entry = first;
-                }
-                if (last < exit) {
-                    exit = last;
-                }
-                if (entry > exit) {
-                    return Double.POSITIVE_INFINITY;
-                }
+            int s2 = offset + stat2Offset;
+            if (bounds[s2] - stat2Half - stat2Origin > 0 || bounds[s2 + 1] + stat2Half - stat2Origin < 0) {
+                return Double.POSITIVE_INFINITY;
             }
-            if (velocityZ != 0) {
-                double first = (velocityZ > 0 ? zLow : zHigh) / velocityZ;
-                double last = (velocityZ > 0 ? zHigh : zLow) / velocityZ;
-                if (first > entry) {
-                    entry = first;
-                }
-                if (last < exit) {
-                    exit = last;
-                }
-            }
+            double first = (bounds[offset + moveNearOffset] + moveNearHalf - moveOrigin) / moveVelocity;
+            double last = (bounds[offset + moveFarOffset] + moveFarHalf - moveOrigin) / moveVelocity;
+            double entry = first > 0 ? first : 0;
+            double exit = last < limit ? last : limit;
             return entry > exit ? Double.POSITIVE_INFINITY : entry;
         }
 
+        private double entryMultiAxis(double[] bounds, int index, double limit) {
+            int offset = index << 3;
+            double entry = 0;
+            double exit = limit;
+            double xLow = bounds[offset] - halfX - originX;
+            double xHigh = bounds[offset + 1] + halfX - originX;
+            if (velocityX == 0) {
+                if (xLow > 0 || xHigh < 0) {
+                    return Double.POSITIVE_INFINITY;
+                }
+            } else {
+                double first = (velocityX > 0 ? xLow : xHigh) / velocityX;
+                double last = (velocityX > 0 ? xHigh : xLow) / velocityX;
+                entry = first > entry ? first : entry;
+                exit = last < exit ? last : exit;
+                if (entry > exit) {
+                    return Double.POSITIVE_INFINITY;
+                }
+            }
+            double yLow = bounds[offset + 2] - halfY - originY;
+            double yHigh = bounds[offset + 3] + halfY - originY;
+            if (velocityY == 0) {
+                if (yLow > 0 || yHigh < 0) {
+                    return Double.POSITIVE_INFINITY;
+                }
+            } else {
+                double first = (velocityY > 0 ? yLow : yHigh) / velocityY;
+                double last = (velocityY > 0 ? yHigh : yLow) / velocityY;
+                entry = first > entry ? first : entry;
+                exit = last < exit ? last : exit;
+                if (entry > exit) {
+                    return Double.POSITIVE_INFINITY;
+                }
+            }
+            double zLow = bounds[offset + 4] - halfZ - originZ;
+            double zHigh = bounds[offset + 5] + halfZ - originZ;
+            if (velocityZ == 0) {
+                if (zLow > 0 || zHigh < 0) {
+                    return Double.POSITIVE_INFINITY;
+                }
+                return entry;
+            }
+            double first = (velocityZ > 0 ? zLow : zHigh) / velocityZ;
+            double last = (velocityZ > 0 ? zHigh : zLow) / velocityZ;
+            entry = first > entry ? first : entry;
+            exit = last < exit ? last : exit;
+            return entry > exit ? Double.POSITIVE_INFINITY : entry;
+        }
     }
 
     public Hit nearestLinear(Sweep sweep) {
