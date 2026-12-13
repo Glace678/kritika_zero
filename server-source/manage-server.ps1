@@ -5,13 +5,41 @@ $serRoot = Split-Path -Parent $PSScriptRoot
 $stateFile = Join-Path $PSScriptRoot 'run\control.json'
 $logRoot = Join-Path $PSScriptRoot 'logs'
 
+function Read-ControlState([string]$Path) {
+    $raw = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8)
+    if (Get-Command ConvertFrom-Json -ErrorAction SilentlyContinue) {
+        return ($raw | ConvertFrom-Json)
+    }
+    # Windows 7 PowerShell 2.0 fallback (no ConvertFrom-Json cmdlet)
+    $pm = [Regex]::Match($raw, '"port"\s*:\s*(\d+)')
+    $tm = [Regex]::Match($raw, '"token"\s*:\s*"([^"]+)"')
+    $im = [Regex]::Match($raw, '"pid"\s*:\s*(\d+)')
+    if (-not ($pm.Success -and $tm.Success -and $im.Success)) { return $null }
+    return (New-Object PSObject -Property @{ port = [int]$pm.Groups[1].Value; token = $tm.Groups[1].Value; pid = [int]$im.Groups[1].Value })
+}
+
+function Test-SupportsZgc() {
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return $true }
+    try {
+        $reg = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        $build = 0
+        if ($null -ne $reg.CurrentBuildNumber -and [int]::TryParse([string]$reg.CurrentBuildNumber, [ref]$build)) {
+            return ($build -ge 17134)
+        }
+    } catch {}
+    $v = [Environment]::OSVersion.Version
+    return ($v.Major -gt 10 -or ($v.Major -eq 10 -and $v.Build -ge 17134))
+}
+
 function Send-Control([string]$Verb) {
     if (-not (Test-Path -LiteralPath $stateFile)) { return $null }
-    $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+    $state = Read-ControlState $stateFile
+    if ($null -eq $state) { return $null }
     $tcp = New-Object Net.Sockets.TcpClient
     try {
-        $connect = $tcp.ConnectAsync('127.0.0.1', [int]$state.port)
-        if (-not $connect.Wait(1500)) { return $null }
+        $ar = $tcp.BeginConnect('127.0.0.1', [int]$state.port, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne(1500, $false)) { return $null }
+        $tcp.EndConnect($ar)
         $stream = $tcp.GetStream()
         $stream.ReadTimeout = 2000
         $bytes = [Text.Encoding]::ASCII.GetBytes($Verb + ' ' + $state.token + "`n")
@@ -52,7 +80,12 @@ $classpath = '"server-source/build/server.jar' + [IO.Path]::PathSeparator + 'app
 $jar = Join-Path $PSScriptRoot 'build\server.jar'
 if (-not (Test-Path -LiteralPath $jar)) { throw 'Build server-source first: python build.py' }
 New-Item -ItemType Directory -Force -Path $logRoot | Out-Null
-$memory = @('-XX:+UseZGC','-Xms48m','-Xmx512m','-XX:ZUncommitDelay=30','-XX:ActiveProcessorCount=4','-Dio.netty.allocator.numHeapArenas=2','-Dio.netty.allocator.numDirectArenas=2')
+if (Test-SupportsZgc) {
+    $memory = @('-XX:+UseZGC','-Xms48m','-Xmx512m','-XX:ZUncommitDelay=30','-XX:ActiveProcessorCount=4','-Dio.netty.allocator.numHeapArenas=2','-Dio.netty.allocator.numDirectArenas=2')
+} else {
+    # Windows 7 SP1 / Windows 8 / Windows 8.1 / Windows 10 < 1803: ZGC requires Win10 1803+, use low-pause G1GC safely.
+    $memory = @('-XX:+UseG1GC','-XX:MaxGCPauseMillis=10','-Xms48m','-Xmx384m','-XX:ActiveProcessorCount=4','-XX:MinHeapFreeRatio=10','-XX:MaxHeapFreeRatio=30','-Dio.netty.allocator.numHeapArenas=2','-Dio.netty.allocator.numDirectArenas=2')
+}
 if ($Eco) { $memory=@('-Xms24m','-Xmx160m','-XX:+UseSerialGC','-XX:TieredStopAtLevel=1','-XX:ActiveProcessorCount=2','-XX:MinHeapFreeRatio=5','-XX:MaxHeapFreeRatio=20','-XX:-ShrinkHeapInSteps','-XX:PerfDataSamplingInterval=5000','-XX:ReservedCodeCacheSize=48m','-Djfzr.p9.eco=true','-Dio.netty.allocator.numHeapArenas=1','-Dio.netty.allocator.numDirectArenas=1') }
 $generatedPassword = $null
 if ($Aoi) { $memory += '-Djfzr.p9.aoi=true' }
