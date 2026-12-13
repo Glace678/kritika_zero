@@ -137,6 +137,16 @@ public final class GatewayHandler implements StageHandler {
         return;
       }
 
+      String remoteIp = (var1.channel() != null && var1.channel().remoteAddress() instanceof InetSocketAddress isa)
+          ? isa.getAddress().getHostAddress() : "";
+      var activeBan = org.jfzr.fairplay.FairPlayBanStore.activeBan(this.ctx.database(), var4, 0, remoteIp);
+      if (activeBan != null) {
+        log.warn("[FairPlay] rejected suspended login account={} ip={} banId={} reason={}",
+            var4, remoteIp, activeBan.get("id"), activeBan.get("reason"));
+        var1.channel().close();
+        return;
+      }
+
       var1.account(var4);
 
       var1.accountId(hashAccount(var4));

@@ -452,10 +452,22 @@ public final class StageCombatState {
             var event=org.jfzr.fairplay.CombatConsistencyValidator.damage(var13,ceiling);
             if(!event.allowedEvent()){
               long owner=var0.characterId();
-              var scorer=integrity.computeIfAbsent(owner,unused->new org.jfzr.fairplay.FairPlayEnforcementEngine(
-                      org.jfzr.fairplay.FairPlayEnforcementEngine.Policy.standard()));
-              org.jfzr.fairplay.SessionObservations.add(combatDb,scorer.assess(owner,
-                      Math.max(0,System.nanoTime()/1_000_000L),event));
+              var policy=new org.jfzr.fairplay.FairPlayEnforcementEngine.Policy(
+                      org.jfzr.admin.ServerTuning.factor(combatDb,"observe"),
+                      org.jfzr.admin.ServerTuning.factor(combatDb,"correct"),
+                      org.jfzr.admin.ServerTuning.factor(combatDb,"quarantine"),
+                      org.jfzr.admin.ServerTuning.factor(combatDb,"suspend"),30000);
+              var scorer=integrity.computeIfAbsent(owner,unused->new org.jfzr.fairplay.FairPlayEnforcementEngine(policy));
+              scorer.configure(policy);
+              var decision=scorer.assess(owner,Math.max(0,System.nanoTime()/1_000_000L),event);
+              boolean enforce=Boolean.getBoolean("jfzr.p9.fairplayEnforce")
+                      && org.jfzr.admin.ServerTuning.factor(combatDb,"enforce")>=0.5;
+              try {
+                long banId=org.jfzr.fairplay.FairPlayBanStore.enforceDecision(combatDb,null,decision,var0.account(),"",enforce);
+                if(banId>0 && var0.channel()!=null)var0.channel().close();
+              } catch (Exception ignored) {
+                org.jfzr.fairplay.SessionObservations.add(combatDb,decision);
+              }
               continue;
             }
           }

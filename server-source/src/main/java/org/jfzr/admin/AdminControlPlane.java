@@ -23,11 +23,13 @@ public final class AdminControlPlane implements AutoCloseable {
         Object run(SqliteWriteBatchEngine engine,AdminAuth.Login user,Map<String,String> input,boolean post)throws Exception;
     }
     private final Rehearsal fixture;
+    private final LiveGmOperator gm;
     private final HttpServer server;
     private final SqliteWriteBatchEngine engine;
     private final AdminAuth auth;
     private final ConsoleData data;
-    private final Cidr allowed=Cidr.parse("127.0.0.1/32");
+    private final Cidr allowed;
+    private final String bindHost;
     private final Semaphore inFlight=new Semaphore(48),streams=new Semaphore(12);
     private final ExecutorService tasks=Executors.newVirtualThreadPerTaskExecutor();
     private volatile boolean closed;
@@ -38,8 +40,12 @@ public final class AdminControlPlane implements AutoCloseable {
             throws Exception{
         int port=Integer.getInteger("jfzr.p9.adminPort",0);
         if(port==0)return null;
-        check(port>=1024 && port<=65535 && System.getProperty("jfzr.p9.adminBind","127.0.0.1")
-                .equals("127.0.0.1"),"local_control_only");
+        String bind=System.getProperty("jfzr.p9.adminBind","127.0.0.1").strip();
+        boolean writes=Boolean.getBoolean("jfzr.p9.adminWrite");
+        String allowCidr=System.getProperty("jfzr.p9.adminAllow",
+                "127.0.0.1".equals(bind)?"127.0.0.1/32":"0.0.0.0/0").strip();
+        check(port>=1024 && port<=65535,"port_range");
+        check("127.0.0.1".equals(bind) || "0.0.0.0".equals(bind) || bind.matches("\\d+\\.\\d+\\.\\d+\\.\\d+"),"bind_host");
         var secrets=new HashMap<String,char[]>();
         for(String name:List.of("admin","operator","viewer")){
             var value=System.getenv("P9_"+name.toUpperCase(Locale.ROOT)+"_PASSWORD");
@@ -47,28 +53,36 @@ public final class AdminControlPlane implements AutoCloseable {
         }
         if(secrets.isEmpty() && System.console()!=null){
             String temporary=AdminAuth.random(24);
-            System.console().printf("Local read-only console password (expires at stop): %s%n",temporary);
+            System.console().printf("Local %s console password (expires at stop): %s%n",
+                    writes?"read-write GM":"read-only",temporary);
             secrets.put("admin",temporary.toCharArray());
         }
-        return new AdminControlPlane(db,sessions,port,secrets,null,observed);
+        return new AdminControlPlane(db,sessions,port,secrets,null,observed,writes,bind,allowCidr);
     }
     public AdminControlPlane(Database db,SessionManager sessions,int port,Map<String,char[]> secrets)throws Exception{
         this(db,sessions,port,secrets,null);
     }
+    public AdminControlPlane(Database db,SessionManager sessions,int port,Map<String,char[]> secrets,boolean writes)throws Exception{
+        this(db,sessions,port,secrets,null,null,writes,"127.0.0.1","127.0.0.1/32");
+    }
     AdminControlPlane(Database db,SessionManager sessions,int port,Map<String,char[]> secrets,Rehearsal lab)throws Exception{
-        this(db,sessions,port,secrets,lab,null);
+        this(db,sessions,port,secrets,lab,null,false,"127.0.0.1","127.0.0.1/32");
     }
     private AdminControlPlane(Database db,SessionManager sessions,int port,Map<String,char[]> secrets,Rehearsal lab,
-                              SqliteWriteBatchEngine observed)throws Exception{
+                              SqliteWriteBatchEngine observed,boolean writes,String bind,String allowCidr)throws Exception{
         check(lab==null || port==0,"ephemeral_only");
+        check(lab==null || !writes,"lab_or_live_only");
         fixture=lab;
+        bindHost=bind;
+        allowed="0.0.0.0/0".equals(allowCidr)?new Cidr(0,0):Cidr.parse(allowCidr);
         auth=new AdminAuth(secrets);
         engine=new SqliteWriteBatchEngine(db,8,3);
-        data=new ConsoleData(db,sessions,engine,observed);
+        gm=writes?new LiveGmOperator(db,sessions,engine):null;
+        data=new ConsoleData(db,sessions,engine,observed,gm);
         try{
-            server=HttpServer.create(new InetSocketAddress("127.0.0.1",port),24);
+            server=HttpServer.create(new InetSocketAddress(bind,port),24);
             server.setExecutor(tasks);server.createContext("/",this::handle);server.start();
-        }catch(Exception err){engine.close();tasks.shutdownNow();throw err;}
+        }catch(Exception err){if(gm!=null)gm.close();engine.close();tasks.shutdownNow();throw err;}
     }
     public int port(){return server.getAddress().getPort();}
     private static Map<String,String> parse(String text){
@@ -121,7 +135,10 @@ public final class AdminControlPlane implements AutoCloseable {
         String addr=x.getRemoteAddress().getAddress().getHostAddress();
         var headers=x.getRequestHeaders();
         String host=headers.getFirst("Host"),origin=headers.getFirst("Origin");
-        if(!allowed.contains(addr) || !Set.of("127.0.0.1:"+port(),"localhost:"+port()).contains(host)
+        boolean hostOk="127.0.0.1".equals(bindHost)
+                ? Set.of("127.0.0.1:"+port(),"localhost:"+port()).contains(host)
+                : (host!=null && host.endsWith(":"+port()) && !host.contains("/") && !host.contains("@"));
+        if(!allowed.contains(addr) || !hostOk
                 || origin!=null && !origin.equals("http://"+host))throw new AdminAuth.Denied(403);
         String path=x.getRequestURI().getRawPath();boolean post=x.getRequestMethod().equals("POST");
         if(!post && !x.getRequestMethod().equals("GET"))throw new AdminAuth.Denied(405);
@@ -147,6 +164,11 @@ public final class AdminControlPlane implements AutoCloseable {
         if(fixture!=null && path.equals("/api/lab")){
             reply(x,200,fixture.run(engine,user,post?body(x):Map.of(),post));return;
         }
+        if(post && gm!=null && path.equals("/api/gm")){
+            var res=gm.execute(user,body(x));
+            data.record(user.user(),"gm:"+res.getOrDefault("action","op"));
+            reply(x,200,res);return;
+        }
         if(post)throw new AdminAuth.Denied(403);
         switch(path){
             case "/api/session" -> profile(x,user);
@@ -161,8 +183,9 @@ public final class AdminControlPlane implements AutoCloseable {
         }
     }
     private void profile(HttpExchange x,AdminAuth.Login login)throws IOException{
+        String mode=fixture!=null?"isolated-fixture":(gm!=null?"read-write":"read-only");
         reply(x,200,Map.of("user",login.user(),"role",login.role(),"csrf",login.csrf(),
-                "expires",login.expires(),"mode",fixture==null?"read-only":"isolated-fixture"));
+                "expires",login.expires(),"mode",mode));
     }
     private void stream(HttpExchange x,String token,String addr)throws Exception{
         if(!streams.tryAcquire())throw new AdminAuth.Denied(429);
@@ -178,6 +201,7 @@ public final class AdminControlPlane implements AutoCloseable {
         }finally{streams.release();}
     }
     @Override public void close()throws Exception{
-        closed=true;server.stop(0);tasks.shutdownNow();tasks.awaitTermination(4,TimeUnit.SECONDS);engine.close();
+        closed=true;server.stop(0);tasks.shutdownNow();tasks.awaitTermination(4,TimeUnit.SECONDS);
+        if(gm!=null)gm.close();engine.close();
     }
 }

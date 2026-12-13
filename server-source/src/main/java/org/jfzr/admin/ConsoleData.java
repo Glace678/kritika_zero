@@ -14,15 +14,16 @@ final class ConsoleData {
     private final Database db;
     private final SessionManager sessions;
     private final SqliteWriteBatchEngine sql,observed;
+    private final LiveGmOperator gm;
     private final Semaphore verifying=new Semaphore(1);
     private final Deque<Map<String,Object>> history=new ArrayDeque<>();
     private final Map<Session,long[]> prior=new IdentityHashMap<>();
     private long sequence,lastTime;
     private String previous="0".repeat(64);
     private Map<String,Object> metrics=Map.of();
-    ConsoleData(Database db,SessionManager sessions,SqliteWriteBatchEngine sql,SqliteWriteBatchEngine gameplay){
+    ConsoleData(Database db,SessionManager sessions,SqliteWriteBatchEngine sql,SqliteWriteBatchEngine gameplay,LiveGmOperator gm){
         this.observed=gameplay==null?sql:gameplay;
-        this.db=db;this.sessions=sessions;this.sql=sql;
+        this.db=db;this.sessions=sessions;this.sql=sql;this.gm=gm;
     }
     synchronized void record(String actor,String action)throws Exception{
         var row=new LinkedHashMap<String,Object>();
@@ -32,10 +33,18 @@ final class ConsoleData {
         history.addFirst(row);
     }
     private static long rss(){
-        try(var lines=Files.lines(Path.of("/proc/self/status"))){
-            return lines.filter(x->x.startsWith("VmRSS:")).mapToLong(x->Long.parseLong(x.split("\\s+")[1])/1024)
-                    .findFirst().orElse(-1);
-        }catch(Exception ex){return -1;}
+        Path proc=Path.of("/proc/self/status");
+        if(Files.isReadable(proc)){
+            try(var lines=Files.lines(proc)){
+                return lines.filter(x->x.startsWith("VmRSS:")).mapToLong(x->Long.parseLong(x.split("\\s+")[1])/1024)
+                        .findFirst().orElse(-1);
+            }catch(Exception ex){return -1;}
+        }
+        // Windows fallback: report JVM committed heap + non-heap footprint in MiB
+        var mem=ManagementFactory.getMemoryMXBean();
+        long committed=Math.max(0,mem.getHeapMemoryUsage().getCommitted())
+                +Math.max(0,mem.getNonHeapMemoryUsage().getCommitted());
+        return committed>>20;
     }
     synchronized Map<String,Object> sample(){
         long at=System.nanoTime();
@@ -118,7 +127,15 @@ final class ConsoleData {
             }
             case "tuning" -> ServerTuning.DEFAULT.keySet().stream().sorted()
                     .map(k->Map.of("key",k,"default",ServerTuning.factor(db,k))).toList();
-            case "audit" -> {synchronized(this){yield List.copyOf(history);}}
+            case "audit" -> {
+                if(gm!=null)yield gm.recentAudit();
+                synchronized(this){yield List.copyOf(history);}
+            }
+            case "bans" -> gm!=null?gm.bans("true".equalsIgnoreCase(query.getOrDefault("active","false"))):
+                    sql.read(c->scalar(c,"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_fairplay_bans'")==0
+                            ?List.of():org.jfzr.fairplay.FairPlayBanStore.list(c,false));
+            case "catalog" -> gm!=null?gm.searchCatalog(query.getOrDefault("q","")):List.of();
+            case "mail" -> gm!=null?gm.recentMail(query.containsKey("owner")?number(query,"owner",0,Integer.MAX_VALUE):0):List.of();
             case "backups" -> backups();
             case "inspect" -> {
                 if(role!=AdminAuth.Role.SUPER_ADMIN)throw new AdminAuth.Denied(403);

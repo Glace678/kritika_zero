@@ -1,0 +1,468 @@
+package org.jfzr.admin;
+
+import static org.jfzr.admin.AdminSupport.*;
+import java.sql.*;
+import java.util.*;
+import org.jfzr.data.Database;
+import org.jfzr.data.SaveGuardianService;
+import org.jfzr.fairplay.FairPlayBanStore;
+import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
+
+/**
+ * Production opt-in GM operational write engine (-AdminWrite).
+ * Every mutation is RBAC-checked, parameterized, transactional, logged to an append-only
+ * SHA-256 audit chain (p9_admin_audit_log), and paired with a rollback token where applicable.
+ */
+final class LiveGmOperator {
+    private static final String AUDIT_SELECT =
+            "SELECT id,at,actor,role,action,target,before_json,after_json,rollback_token,previous,digest "
+            + "FROM p9_admin_audit_log";
+    private final Database db;
+    private final SessionManager sessions;
+    private final SqliteWriteBatchEngine sql;
+    private final ServerTuning tuning = new ServerTuning();
+    private final java.util.concurrent.atomic.AtomicLong mailSeq = new java.util.concurrent.atomic.AtomicLong();
+
+    LiveGmOperator(Database db, SessionManager sessions, SqliteWriteBatchEngine sql) throws Exception {
+        this.db = db;
+        this.sessions = sessions;
+        this.sql = sql;
+        initSchemaAndLoadRates();
+        ServerTuning.bind(db, tuning);
+    }
+
+    void close() {
+        ServerTuning.remove(db);
+    }
+
+    private void initSchemaAndLoadRates() throws Exception {
+        sql.write(true, c -> {
+            ensureSchema(c);
+            FairPlayBanStore.ensureSchema(c);
+            for (var r : rows(c, "SELECT key,value FROM p9_server_live_config")) {
+                String k = String.valueOf(r.get("key"));
+                double v = ((Number) r.get("value")).doubleValue();
+                if (ServerTuning.DEFAULT.containsKey(k)) {
+                    try {
+                        tuning.validate(k, v);
+                        tuning.values.put(k, v);
+                    } catch (IllegalArgumentException ignored) {}
+                }
+            }
+            return null;
+        });
+    }
+
+    static void ensureSchema(Connection c) throws SQLException {
+        update(c, "CREATE TABLE IF NOT EXISTS p9_server_live_config("
+                + "key TEXT PRIMARY KEY, value REAL NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL)");
+        update(c, "CREATE TABLE IF NOT EXISTS p9_admin_audit_log("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "at INTEGER NOT NULL, actor TEXT NOT NULL, role TEXT NOT NULL,"
+                + "action TEXT NOT NULL, target TEXT NOT NULL,"
+                + "before_json TEXT NOT NULL, after_json TEXT NOT NULL,"
+                + "rollback_token TEXT, previous TEXT NOT NULL, digest TEXT UNIQUE NOT NULL)");
+        for (String op : List.of("UPDATE", "DELETE")) {
+            update(c, "CREATE TRIGGER IF NOT EXISTS p9_gm_audit_no_" + op + " BEFORE " + op
+                    + " ON p9_admin_audit_log BEGIN SELECT RAISE(ABORT,'append-only audit'); END");
+        }
+        update(c, "CREATE TABLE IF NOT EXISTS p9_admin_announcements("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, actor TEXT NOT NULL, message TEXT NOT NULL)");
+    }
+
+    private static String auditDigest(long at, String actor, String role, String action, String target,
+                                      String beforeJson, String afterJson, String token, String prev) throws Exception {
+        return sha(json(List.of(at, actor, role, action, target, beforeJson, afterJson,
+                token == null ? "" : token, prev)));
+    }
+
+    private static long appendAudit(Connection c, AdminAuth.Login user, String action, String target,
+                                    Object beforeObj, Object afterObj, String rollbackToken) throws Exception {
+        var last = rows(c, "SELECT digest FROM p9_admin_audit_log ORDER BY id DESC LIMIT 1");
+        String prev = last.isEmpty() ? "0".repeat(64) : String.valueOf(last.getFirst().get("digest"));
+        long at = now();
+        String bJson = json(beforeObj);
+        String aJson = json(afterObj);
+        String dig = auditDigest(at, user.user(), user.role().name(), action, target, bJson, aJson, rollbackToken, prev);
+        update(c, "INSERT INTO p9_admin_audit_log(at,actor,role,action,target,before_json,after_json,"
+                + "rollback_token,previous,digest) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                at, user.user(), user.role().name(), action, target, bJson, aJson, rollbackToken, prev, dig);
+        return scalar(c, "SELECT last_insert_rowid()");
+    }
+
+    static boolean verifyAuditChain(Connection c) throws Exception {
+        ensureSchema(c);
+        String prev = "0".repeat(64);
+        for (var r : rows(c, AUDIT_SELECT + " ORDER BY id")) {
+            if (!prev.equals(r.get("previous"))) return false;
+            String tok = r.get("rollback_token") == null ? "" : String.valueOf(r.get("rollback_token"));
+            String expected = auditDigest(((Number) r.get("at")).longValue(),
+                    String.valueOf(r.get("actor")), String.valueOf(r.get("role")),
+                    String.valueOf(r.get("action")), String.valueOf(r.get("target")),
+                    String.valueOf(r.get("before_json")), String.valueOf(r.get("after_json")), tok, prev);
+            if (!expected.equals(r.get("digest"))) return false;
+            prev = expected;
+        }
+        return true;
+    }
+
+    List<Map<String, Object>> recentAudit() throws Exception {
+        return sql.read(c -> {
+            if (scalar(c, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_admin_audit_log'") == 0) {
+                return List.of();
+            }
+            return rows(c, "SELECT id,at AS time,actor,role,action AS event,target,rollback_token,digest,previous "
+                    + "FROM p9_admin_audit_log ORDER BY id DESC LIMIT 200");
+        });
+    }
+
+    List<Map<String, Object>> bans(boolean activeOnly) throws Exception {
+        return sql.read(c -> FairPlayBanStore.list(c, activeOnly));
+    }
+
+    List<Map<String, Object>> searchCatalog(String query) throws Exception {
+        String q = query == null ? "" : query.strip();
+        check(q.length() <= 60, "search_too_long");
+        return sql.read(c -> {
+            if (scalar(c, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ItemInfo'") == 0) {
+                return List.of();
+            }
+            boolean hasCn = scalar(c, "SELECT COUNT(*) FROM pragma_table_info('ItemInfo') WHERE name='Name_cn'") > 0;
+            if (hasCn) {
+                return rows(c, "SELECT Id AS id, COALESCE(Name_cn, Name, Id) AS name, Grade AS grade, ItemLevel AS level "
+                        + "FROM ItemInfo WHERE instr(lower(Id), lower(?))>0 OR instr(lower(COALESCE(Name_cn,'')), lower(?))>0 "
+                        + "ORDER BY Id LIMIT 50", q, q);
+            }
+            return rows(c, "SELECT Id AS id, COALESCE(Name, Id) AS name, Grade AS grade, ItemLevel AS level "
+                    + "FROM ItemInfo WHERE instr(lower(Id), lower(?))>0 ORDER BY Id LIMIT 50", q);
+        });
+    }
+
+    List<Map<String, Object>> recentMail(long owner) throws Exception {
+        return sql.read(c -> {
+            if (scalar(c, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='track2_mail'") == 0) {
+                return List.of();
+            }
+            if (owner > 0) {
+                return rows(c, "SELECT id,owner,milestone,title,message,sent_at,gold,item,quantity,is_read,claimed,deleted "
+                        + "FROM track2_mail WHERE owner=? ORDER BY id DESC LIMIT 100", owner);
+            }
+            return rows(c, "SELECT id,owner,milestone,title,message,sent_at,gold,item,quantity,is_read,claimed,deleted "
+                    + "FROM track2_mail WHERE milestone<0 ORDER BY id DESC LIMIT 100");
+        });
+    }
+
+    Map<String, Object> execute(AdminAuth.Login user, Map<String, String> args) throws Exception {
+        if (user.role() == AdminAuth.Role.VIEWER) throw new AdminAuth.Denied(403);
+        String action = text(args, "action", 32);
+        return switch (action) {
+            case "rates" -> updateRate(user, args);
+            case "edit_character" -> editCharacter(user, args);
+            case "send_mail" -> sendMail(user, args);
+            case "recall_mail" -> recallMail(user, args);
+            case "kick" -> kickSession(user, args);
+            case "mute" -> muteCharacter(user, args);
+            case "ban" -> banTarget(user, args);
+            case "unban" -> unbanTarget(user, args);
+            case "broadcast" -> broadcastNotice(user, args);
+            case "backup" -> {
+                if (user.role() != AdminAuth.Role.SUPER_ADMIN) throw new AdminAuth.Denied(403);
+                yield triggerBackup(user);
+            }
+            case "rollback" -> {
+                if (user.role() != AdminAuth.Role.SUPER_ADMIN) throw new AdminAuth.Denied(403);
+                yield rollbackByToken(user, args);
+            }
+            default -> throw new IllegalArgumentException("unknown_gm_action");
+        };
+    }
+
+    private Map<String, Object> updateRate(AdminAuth.Login user, Map<String, String> args) throws Exception {
+        String key = text(args, "key", 32);
+        double value = Double.parseDouble(args.getOrDefault("value", "NaN"));
+        tuning.validate(key, value);
+        double before = tuning.values.getOrDefault(key, ServerTuning.DEFAULT.get(key));
+        String tok = "rb_rate_" + AdminAuth.random(12);
+        long auditId = sql.write(true, c -> {
+            ensureSchema(c);
+            update(c, "INSERT INTO p9_server_live_config(key,value,updated_at,updated_by) VALUES(?,?,?,?) "
+                    + "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,"
+                    + "updated_by=excluded.updated_by", key, value, now(), user.user());
+            return appendAudit(c, user, "rates", key,
+                    Map.of("key", key, "value", before), Map.of("key", key, "value", value), tok);
+        });
+        tuning.values.put(key, value);
+        return Map.of("ok", true, "action", "rates", "key", key, "before", before, "value", value,
+                "auditId", auditId, "rollbackToken", tok);
+    }
+
+    private Map<String, Object> editCharacter(AdminAuth.Login user, Map<String, String> args) throws Exception {
+        long charId = number(args, "id", 1, Integer.MAX_VALUE);
+        String tok = "rb_char_" + AdminAuth.random(12);
+        return sql.write(true, c -> {
+            ensureSchema(c);
+            var existing = rows(c, "SELECT g.id,g.account_id,g.name,g.level,g.exp,g.gold,"
+                    + "COALESCE(a.cash_point,0) AS cash_point "
+                    + "FROM game_character g LEFT JOIN account a ON a.id=g.account_id "
+                    + "WHERE g.id=? AND g.delete_at IS NULL", charId);
+            check(!existing.isEmpty(), "character_not_found");
+            var before = new LinkedHashMap<>(existing.getFirst());
+            boolean hasVipTable = scalar(c, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='character_vip'") > 0;
+            long vipBefore = 0;
+            if (hasVipTable) {
+                var vRows = rows(c, "SELECT vip_step FROM character_vip WHERE character_id=?", charId);
+                if (!vRows.isEmpty() && vRows.getFirst().get("vip_step") != null) {
+                    vipBefore = ((Number) vRows.getFirst().get("vip_step")).longValue();
+                }
+                before.put("vip_step", vipBefore);
+            }
+
+            long level = args.containsKey("level") && !args.get("level").isBlank()
+                    ? number(args, "level", 1, 100) : ((Number) before.get("level")).longValue();
+            long exp = args.containsKey("exp") && !args.get("exp").isBlank()
+                    ? number(args, "exp", 0, 2_000_000_000L) : ((Number) before.get("exp")).longValue();
+            long gold = args.containsKey("gold") && !args.get("gold").isBlank()
+                    ? number(args, "gold", 0, 2_000_000_000L) : ((Number) before.get("gold")).longValue();
+            long cash = args.containsKey("cash_point") && !args.get("cash_point").isBlank()
+                    ? number(args, "cash_point", 0, 100_000_000L) : ((Number) before.get("cash_point")).longValue();
+            long vip = args.containsKey("vip_step") && !args.get("vip_step").isBlank()
+                    ? number(args, "vip_step", 0, 15) : vipBefore;
+
+            check(update(c, "UPDATE game_character SET level=?,exp=?,gold=? WHERE id=?", level, exp, gold, charId) == 1,
+                    "character_update_failed");
+            long accId = ((Number) before.get("account_id")).longValue();
+            update(c, "UPDATE account SET cash_point=? WHERE id=?", cash, accId);
+            if (hasVipTable && args.containsKey("vip_step") && !args.get("vip_step").isBlank()) {
+                if (update(c, "UPDATE character_vip SET vip_step=? WHERE character_id=?", vip, charId) == 0) {
+                    update(c, "INSERT INTO character_vip(character_id,vip_step) VALUES(?,?)", charId, vip);
+                }
+            }
+            var after = new LinkedHashMap<String, Object>();
+            after.put("id", charId); after.put("account_id", accId); after.put("level", level);
+            after.put("exp", exp); after.put("gold", gold); after.put("cash_point", cash);
+            if (hasVipTable) after.put("vip_step", vip);
+            long auditId = appendAudit(c, user, "edit_character", "char:" + charId, before, after, tok);
+            return Map.of("ok", true, "action", "edit_character", "character", after,
+                    "auditId", auditId, "rollbackToken", tok);
+        });
+    }
+
+    private Map<String, Object> sendMail(AdminAuth.Login user, Map<String, String> args) throws Exception {
+        long owner = number(args, "owner", 0, Integer.MAX_VALUE); // 0 = all active characters
+        String rawTitle = args.getOrDefault("title", "GM 发放奖励").strip();
+        final String title = rawTitle.isEmpty() ? "GM 发放奖励" : rawTitle;
+        check(title.length() <= 80, "title");
+        String rawMsg = args.getOrDefault("message", "来自自建服管理员发放").strip();
+        final String message = rawMsg.isEmpty() ? "来自自建服管理员发放" : rawMsg;
+        check(message.length() <= 300, "message");
+        long gold = number(args, "gold", 0, 1_000_000_000L);
+        String item = args.getOrDefault("item", "").strip();
+        check(item.length() <= 80 && item.codePoints().noneMatch(Character::isISOControl), "item");
+        long qty = item.isEmpty() ? 0 : number(args, "qty", 1, 9999);
+        check(gold > 0 || !item.isEmpty(), "empty_mail_attachment");
+
+        return sql.write(true, c -> {
+            ensureSchema(c);
+            update(c, "CREATE TABLE IF NOT EXISTS track2_mail("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, milestone INTEGER NOT NULL,"
+                    + "title TEXT NOT NULL, message TEXT NOT NULL, sent_at INTEGER NOT NULL,"
+                    + "gold INTEGER NOT NULL DEFAULT 0, item TEXT NOT NULL DEFAULT '',"
+                    + "quantity INTEGER NOT NULL DEFAULT 0, is_read INTEGER NOT NULL DEFAULT 0,"
+                    + "claimed INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0)");
+            List<Long> recipients = new ArrayList<>();
+            if (owner == 0) {
+                for (var r : rows(c, "SELECT id FROM game_character WHERE delete_at IS NULL ORDER BY id LIMIT 1000")) {
+                    recipients.add(((Number) r.get("id")).longValue());
+                }
+            } else {
+                check(scalar(c, "SELECT COUNT(*) FROM game_character WHERE id=? AND delete_at IS NULL", owner) == 1,
+                        "recipient_not_found");
+                recipients.add(owner);
+            }
+            check(!recipients.isEmpty(), "no_recipients");
+            long at = now();
+            long batchMilestone = -(at * 1000L + mailSeq.incrementAndGet());
+            List<Long> mailIds = new ArrayList<>();
+            for (long rid : recipients) {
+                update(c, "INSERT INTO track2_mail(owner,milestone,title,message,sent_at,gold,item,quantity)"
+                        + " VALUES(?,?,?,?,?,?,?,?)", rid, batchMilestone, title, message, at, gold, item, qty);
+                mailIds.add(scalar(c, "SELECT last_insert_rowid()"));
+            }
+            long auditId = appendAudit(c, user, "send_mail", owner == 0 ? "all:" + recipients.size() : "char:" + owner,
+                    Map.of("recipients", recipients.size()),
+                    Map.of("mailIds", mailIds, "gold", gold, "item", item, "qty", qty, "title", title), null);
+            return Map.of("ok", true, "action", "send_mail", "sentCount", mailIds.size(),
+                    "mailIds", mailIds, "auditId", auditId);
+        });
+    }
+
+    private Map<String, Object> recallMail(AdminAuth.Login user, Map<String, String> args) throws Exception {
+        long mailId = number(args, "mail_id", 1, Integer.MAX_VALUE);
+        return sql.write(true, c -> {
+            ensureSchema(c);
+            int n = update(c, "UPDATE track2_mail SET deleted=1 WHERE id=? AND claimed=0 AND deleted=0 AND milestone<0",
+                    mailId);
+            check(n == 1, "mail_not_recallable");
+            long auditId = appendAudit(c, user, "recall_mail", "mail:" + mailId,
+                    Map.of("deleted", 0), Map.of("deleted", 1), null);
+            return Map.of("ok", true, "action", "recall_mail", "mailId", mailId, "auditId", auditId);
+        });
+    }
+
+    private Map<String, Object> kickSession(AdminAuth.Login user, Map<String, String> args) throws Exception {
+        String targetType = args.getOrDefault("target_type", "CHARACTER").trim().toUpperCase(Locale.ROOT);
+        String targetValue = text(args, "target_value", 96);
+        int kicked = FairPlayBanStore.kickMatching(sessions, targetType, targetValue);
+        long auditId = sql.write(true, c -> {
+            ensureSchema(c);
+            return appendAudit(c, user, "kick", targetType + ":" + targetValue,
+                    Map.of("connected", kicked > 0), Map.of("kicked", kicked), null);
+        });
+        return Map.of("ok", true, "action", "kick", "kicked", kicked, "auditId", auditId);
+    }
+
+    private Map<String, Object> muteCharacter(AdminAuth.Login user, Map<String, String> args) throws Exception {
+        long charId = number(args, "id", 1, Integer.MAX_VALUE);
+        long seconds = number(args, "seconds", 0, 86400 * 30);
+        long prev = tuning.mutes.getOrDefault(charId, 0L);
+        long until = seconds == 0 ? 0L : now() + seconds;
+        if (until == 0) tuning.mutes.remove(charId); else tuning.mutes.put(charId, until);
+        long auditId = sql.write(true, c -> {
+            ensureSchema(c);
+            return appendAudit(c, user, "mute", "char:" + charId,
+                    Map.of("mute_until", prev), Map.of("mute_until", until), null);
+        });
+        return Map.of("ok", true, "action", "mute", "characterId", charId, "muteUntil", until, "auditId", auditId);
+    }
+
+    private Map<String, Object> banTarget(AdminAuth.Login user, Map<String, String> args) throws Exception {
+        String targetType = text(args, "target_type", 16).toUpperCase(Locale.ROOT);
+        String targetValue = text(args, "target_value", 96);
+        long duration = number(args, "duration", 0, 315_360_000L);
+        String reason = args.getOrDefault("reason", "GM 停权处理").strip();
+        if (reason.isEmpty()) reason = "GM 停权处理";
+        check(reason.length() <= 200, "reason");
+        String finalReason = reason;
+        long banId = sql.write(true, c -> {
+            ensureSchema(c);
+            long id = FairPlayBanStore.ban(c, targetType, targetValue, duration, finalReason, user.user());
+            appendAudit(c, user, "ban", targetType + ":" + targetValue,
+                    Map.of("active", 0), Map.of("banId", id, "duration", duration, "reason", finalReason), null);
+            return id;
+        });
+        int kicked = FairPlayBanStore.kickMatching(sessions, targetType, targetValue);
+        return Map.of("ok", true, "action", "ban", "banId", banId, "kicked", kicked,
+                "targetType", targetType, "targetValue", targetValue);
+    }
+
+    private Map<String, Object> unbanTarget(AdminAuth.Login user, Map<String, String> args) throws Exception {
+        long banId = number(args, "ban_id", 1, Integer.MAX_VALUE);
+        return sql.write(true, c -> {
+            ensureSchema(c);
+            boolean ok = FairPlayBanStore.unban(c, banId, user.user());
+            check(ok, "ban_not_active");
+            long auditId = appendAudit(c, user, "unban", "ban:" + banId,
+                    Map.of("active", 1), Map.of("active", 0), null);
+            return Map.of("ok", true, "action", "unban", "banId", banId, "auditId", auditId);
+        });
+    }
+
+    private Map<String, Object> broadcastNotice(AdminAuth.Login user, Map<String, String> args) throws Exception {
+        String msg = text(args, "message", 240);
+        int online = sessions.size();
+        long auditId = sql.write(true, c -> {
+            ensureSchema(c);
+            update(c, "INSERT INTO p9_admin_announcements(at,actor,message) VALUES(?,?,?)", now(), user.user(), msg);
+            return appendAudit(c, user, "broadcast", "online:" + online,
+                    Map.of(), Map.of("message", msg, "sessions", online), null);
+        });
+        return Map.of("ok", true, "action", "broadcast", "message", msg, "sessions", online, "auditId", auditId);
+    }
+
+    private Map<String, Object> triggerBackup(AdminAuth.Login user) throws Exception {
+        String manifest;
+        try (var guard = new SaveGuardianService(db.file(), Integer.getInteger("jfzr.p9.keep", 5))) {
+            manifest = guard.snapshot().getFileName().toString();
+        }
+        long auditId = sql.write(true, c -> {
+            ensureSchema(c);
+            return appendAudit(c, user, "backup", manifest, Map.of(), Map.of("manifest", manifest), null);
+        });
+        return Map.of("ok", true, "action", "backup", "manifest", manifest, "auditId", auditId);
+    }
+
+    private Map<String, Object> rollbackByToken(AdminAuth.Login user, Map<String, String> args) throws Exception {
+        String token = text(args, "token", 64);
+        return sql.write(true, c -> {
+            ensureSchema(c);
+            var hit = rows(c, "SELECT id,action,target,before_json FROM p9_admin_audit_log "
+                    + "WHERE rollback_token=? ORDER BY id DESC LIMIT 1", token);
+            check(!hit.isEmpty(), "rollback_token_not_found");
+            var row = hit.getFirst();
+            String act = String.valueOf(row.get("action"));
+            String beforeJson = String.valueOf(row.get("before_json"));
+            Map<String, String> flat = parseSimpleFlatJson(beforeJson);
+            if ("rates".equals(act)) {
+                String k = flat.get("key");
+                double v = Double.parseDouble(flat.get("value"));
+                tuning.validate(k, v);
+                update(c, "INSERT INTO p9_server_live_config(key,value,updated_at,updated_by) VALUES(?,?,?,?) "
+                        + "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,"
+                        + "updated_by=excluded.updated_by", k, v, now(), user.user());
+                tuning.values.put(k, v);
+            } else if ("edit_character".equals(act)) {
+                long charId = Long.parseLong(flat.get("id"));
+                long accId = Long.parseLong(flat.get("account_id"));
+                long level = Long.parseLong(flat.get("level"));
+                long exp = Long.parseLong(flat.get("exp"));
+                long gold = Long.parseLong(flat.get("gold"));
+                long cash = Long.parseLong(flat.get("cash_point"));
+                update(c, "UPDATE game_character SET level=?,exp=?,gold=? WHERE id=?", level, exp, gold, charId);
+                update(c, "UPDATE account SET cash_point=? WHERE id=?", cash, accId);
+                if (flat.containsKey("vip_step")
+                        && scalar(c, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='character_vip'") > 0) {
+                    update(c, "UPDATE character_vip SET vip_step=? WHERE character_id=?",
+                            Long.parseLong(flat.get("vip_step")), charId);
+                }
+            } else {
+                throw new IllegalArgumentException("action_not_rollbackable");
+            }
+            long auditId = appendAudit(c, user, "rollback", token,
+                    Map.of("sourceAuditId", row.get("id")), flat, null);
+            return Map.of("ok", true, "action", "rollback", "rolledBackAction", act, "restored", flat, "auditId", auditId);
+        });
+    }
+
+    /** Parses our own flat JSON object strings emitted by AdminSupport.json(Map). */
+    private static Map<String, String> parseSimpleFlatJson(String s) {
+        var out = new LinkedHashMap<String, String>();
+        if (s == null) return out;
+        String trimmed = s.trim();
+        if (trimmed.length() < 2 || trimmed.charAt(0) != '{' || trimmed.charAt(trimmed.length() - 1) != '}') {
+            return out;
+        }
+        String inner = trimmed.substring(1, trimmed.length() - 1);
+        int i = 0, n = inner.length();
+        while (i < n) {
+            while (i < n && (inner.charAt(i) == ' ' || inner.charAt(i) == ',')) i++;
+            if (i >= n || inner.charAt(i) != '"') break;
+            int kStart = ++i;
+            while (i < n && inner.charAt(i) != '"') { if (inner.charAt(i) == '\\') i++; i++; }
+            String key = inner.substring(kStart, i++);
+            while (i < n && inner.charAt(i) != ':') i++;
+            i++;
+            while (i < n && inner.charAt(i) == ' ') i++;
+            if (i < n && inner.charAt(i) == '"') {
+                int vStart = ++i;
+                while (i < n && inner.charAt(i) != '"') { if (inner.charAt(i) == '\\') i++; i++; }
+                out.put(key, inner.substring(vStart, i++));
+            } else {
+                int vStart = i;
+                while (i < n && inner.charAt(i) != ',' && inner.charAt(i) != '}') i++;
+                out.put(key, inner.substring(vStart, i).trim());
+            }
+        }
+        return out;
+    }
+}

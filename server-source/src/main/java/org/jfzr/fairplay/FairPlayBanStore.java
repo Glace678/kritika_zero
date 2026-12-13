@@ -1,0 +1,176 @@
+package org.jfzr.fairplay;
+
+import static org.jfzr.admin.AdminSupport.*;
+import java.net.InetSocketAddress;
+import java.sql.*;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.data.Database;
+import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
+
+/**
+ * Persistent ban ledger and optional live enforcement bridge for self-hosted community servers.
+ * Enforces ACCOUNT / CHARACTER / IP suspensions cleanly at login and during live sessions.
+ */
+public final class FairPlayBanStore {
+    private static final Set<String> VALID_TYPES = Set.of("ACCOUNT", "CHARACTER", "IP");
+    private static final Set<Database> INITIALIZED = Collections.newSetFromMap(
+            Collections.synchronizedMap(new WeakHashMap<>()));
+
+    private FairPlayBanStore() {}
+
+    public static void ensureSchema(Connection c) throws SQLException {
+        update(c, "CREATE TABLE IF NOT EXISTS p9_fairplay_bans("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "created_at INTEGER NOT NULL,"
+                + "expires_at INTEGER NOT NULL,"
+                + "target_type TEXT NOT NULL,"
+                + "target_value TEXT NOT NULL,"
+                + "reason TEXT NOT NULL,"
+                + "actor TEXT NOT NULL,"
+                + "active INTEGER NOT NULL DEFAULT 1,"
+                + "unbanned_at INTEGER,"
+                + "unbanned_by TEXT)");
+        update(c, "CREATE INDEX IF NOT EXISTS idx_p9_fp_bans_lookup "
+                + "ON p9_fairplay_bans(active, target_type, target_value)");
+        FairPlayEnforcementEngine.createJournal(c);
+    }
+
+    private static void initOnce(Database db) throws SQLException {
+        if (INITIALIZED.contains(db)) return;
+        try (var c = db.open()) {
+            ensureSchema(c);
+        }
+        INITIALIZED.add(db);
+    }
+
+    public static long ban(Connection c, String targetType, String targetValue, long durationSeconds,
+                           String reason, String actor) throws SQLException {
+        ensureSchema(c);
+        String type = targetType == null ? "" : targetType.trim().toUpperCase(Locale.ROOT);
+        check(VALID_TYPES.contains(type), "ban_target_type");
+        String val = targetValue == null ? "" : targetValue.trim();
+        check(!val.isEmpty() && val.length() <= 128, "ban_target_value");
+        check(durationSeconds >= 0 && durationSeconds <= 315_360_000L, "ban_duration");
+        String why = (reason == null || reason.isBlank()) ? "gm_action" : reason.trim();
+        if (why.length() > 200) why = why.substring(0, 200);
+        String who = (actor == null || actor.isBlank()) ? "system" : actor.trim();
+        long at = now();
+        long expires = durationSeconds == 0 ? 0L : at + durationSeconds;
+        update(c, "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active)"
+                + " VALUES(?,?,?,?,?,?,1)", at, expires, type, val, why, who);
+        return scalar(c, "SELECT last_insert_rowid()");
+    }
+
+    public static boolean unban(Connection c, long banId, String actor) throws SQLException {
+        ensureSchema(c);
+        String who = (actor == null || actor.isBlank()) ? "system" : actor.trim();
+        return update(c, "UPDATE p9_fairplay_bans SET active=0,unbanned_at=?,unbanned_by=? WHERE id=? AND active=1",
+                now(), who, banId) == 1;
+    }
+
+    public static Map<String, Object> activeBan(Database db, String account, long characterId, String ip) {
+        if (db == null) return null;
+        try {
+            initOnce(db);
+            long t = now();
+            try (var c = db.open()) {
+                if (account != null && !account.isBlank()) {
+                    var hit = rows(c, "SELECT id,target_type,target_value,reason,expires_at,actor FROM p9_fairplay_bans "
+                            + "WHERE active=1 AND target_type='ACCOUNT' AND target_value=? "
+                            + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1", account.trim(), t);
+                    if (!hit.isEmpty()) return hit.getFirst();
+                }
+                if (characterId > 0) {
+                    var hit = rows(c, "SELECT id,target_type,target_value,reason,expires_at,actor FROM p9_fairplay_bans "
+                            + "WHERE active=1 AND target_type='CHARACTER' AND target_value=? "
+                            + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
+                            Long.toString(characterId), t);
+                    if (!hit.isEmpty()) return hit.getFirst();
+                }
+                if (ip != null && !ip.isBlank()) {
+                    var hit = rows(c, "SELECT id,target_type,target_value,reason,expires_at,actor FROM p9_fairplay_bans "
+                            + "WHERE active=1 AND target_type='IP' AND target_value=? "
+                            + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1", ip.trim(), t);
+                    if (!hit.isEmpty()) return hit.getFirst();
+                }
+            }
+        } catch (Exception ignored) {
+            // Never crash login path on transient read issue
+        }
+        return null;
+    }
+
+    public static boolean isBanned(Database db, String account, long characterId, String ip) {
+        return activeBan(db, account, characterId, ip) != null;
+    }
+
+    public static List<Map<String, Object>> list(Connection c, boolean activeOnly) throws SQLException {
+        if (scalar(c, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_fairplay_bans'") == 0) {
+            return List.of();
+        }
+        long t = now();
+        if (activeOnly) {
+            return rows(c, "SELECT id,created_at,expires_at,target_type,target_value,reason,actor,active "
+                    + "FROM p9_fairplay_bans WHERE active=1 AND (expires_at=0 OR expires_at>?) "
+                    + "ORDER BY id DESC LIMIT 200", t);
+        }
+        return rows(c, "SELECT id,created_at,expires_at,target_type,target_value,reason,actor,active,"
+                + "unbanned_at,unbanned_by FROM p9_fairplay_bans ORDER BY id DESC LIMIT 200");
+    }
+
+    public static int kickMatching(SessionManager sessions, String targetType, String targetValue) {
+        if (sessions == null || targetType == null || targetValue == null) return 0;
+        String type = targetType.trim().toUpperCase(Locale.ROOT);
+        String val = targetValue.trim();
+        int kicked = 0;
+        for (Session s : sessions.all()) {
+            boolean match = switch (type) {
+                case "ACCOUNT" -> val.equalsIgnoreCase(Objects.toString(s.account(), ""));
+                case "CHARACTER" -> Long.toString(s.characterId()).equals(val);
+                case "IP" -> s.channel() != null
+                        && s.channel().remoteAddress() instanceof InetSocketAddress isa
+                        && val.equals(isa.getAddress().getHostAddress());
+                default -> false;
+            };
+            if (match && s.channel() != null) {
+                s.channel().close();
+                kicked++;
+            }
+        }
+        return kicked;
+    }
+
+    /**
+     * Records evidence to the append-only journal and, when enforcement is enabled,
+     * disconnects quarantined/suspended actors and persists a timed/permanent ban.
+     */
+    public static long enforceDecision(Database db, SessionManager sessions,
+                                       FairPlayEnforcementEngine.Decision decision,
+                                       String account, String ip, boolean enforceActive) throws Exception {
+        if (decision == null || decision.signal().allowedEvent()) return 0;
+        SessionObservations.add(db, decision);
+        long banId = 0;
+        try (var c = db.open()) {
+            ensureSchema(c);
+            FairPlayEnforcementEngine.journal(c, decision);
+            if (enforceActive && (decision.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE
+                    || decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND)) {
+                boolean permanent = decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND;
+                long duration = permanent ? 0L : 1800L; // 30m quarantine vs permanent auto-suspend
+                String targetType = (account != null && !account.isBlank()) ? "ACCOUNT" : "CHARACTER";
+                String targetVal = (account != null && !account.isBlank())
+                        ? account.trim() : Long.toString(decision.owner());
+                String reason = "fairplay:" + decision.signal().kind().name()
+                        + " score=" + String.format(Locale.ROOT, "%.1f", decision.score());
+                banId = ban(c, targetType, targetVal, duration, reason, "fairplay-engine");
+                kickMatching(sessions, targetType, targetVal);
+                if (decision.owner() > 0 && "ACCOUNT".equals(targetType)) {
+                    kickMatching(sessions, "CHARACTER", Long.toString(decision.owner()));
+                }
+            }
+        }
+        return banId;
+    }
+}

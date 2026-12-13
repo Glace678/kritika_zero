@@ -10,13 +10,15 @@ const tabs=[
  ['tuning','参数参考','RULES','策略默认值。不代表已经覆盖线上倍率。'],
  ['world','活跃场景','INSTANCES','按在线角色列出当前场景和已收到的帧数。'],
  ['backups','备份校验','SAVE GUARDIAN','单击“逐块复核”可校验存档的全部分块和拼接摘要，不会重建、覆盖存档或执行数据库体检。'],
- ['audit','访问审计','ACCESS LOG','当前启动周期的访问摘要链。最多保留 500 条。'],
- ['patches','补丁清单','DISTRIBUTION','由启动参数指定的本机清单。SHA-256 用于下载后核对。']
+ ['audit','访问审计','ACCESS LOG','持久化或当前周期的操作摘要链。读写模式下支持按回滚令牌一键撤销。'],
+ ['patches','补丁清单','DISTRIBUTION','由启动参数指定的本机清单。SHA-256 用于下载后核对。'],
+ ['bans','封禁列表','SUSPENSIONS','查看生效及历史停权记录。读写模式下支持封禁与一键解封。']
 ];
 const fields={id:'编号',account_id:'账号 ID',level:'等级',gold:'金币',name:'角色名',exp:'经验',class_id:'职业 ID',
- stage:'场景',rx:'接收 B',tx:'发送 B',frames:'帧数',key:'参数',default:'参考值',time:'时间',actor:'操作员',event:'事件',
- digest:'摘要',previous:'前序',slot_index:'槽位',item_id:'物品',stack_count:'数量',equipped:'穿戴',enhance_level:'强化',
- sha256:'复原数据 SHA-256',blocks:'分块数',payloadVerified:'逐块校验',manifest:'清单',indexVerified:'索引校验',size:'字节',bytes:'字节'};
+ stage:'场景',rx:'接收 B',tx:'发送 B',frames:'帧数',key:'参数',default:'当前值',time:'时间',actor:'操作员',role:'角色权限',event:'事件',
+ target:'目标',rollback_token:'回滚令牌',digest:'摘要',previous:'前序',slot_index:'槽位',item_id:'物品',stack_count:'数量',equipped:'穿戴',enhance_level:'强化',
+ sha256:'复原数据 SHA-256',blocks:'分块数',payloadVerified:'逐块校验',manifest:'清单',indexVerified:'索引校验',size:'字节',bytes:'字节',
+ target_type:'类型',target_value:'目标标识',reason:'原因',active:'生效',created_at:'创建时间',expires_at:'到期时间',unbanned_by:'解封人'};
 const stats=[['online','在线角色','人'],['framesPerSec','报文速率','帧/s'],['heapMiB','JVM 堆','MiB'],['rssMiB','常驻内存','MiB'],
  ['rxPerSec','入站','B/s'],['txPerSec','出站','B/s'],['queue','写入队列','项'],['errors','写入错误','次']];
 let lastRevision,which=0,epoch=0,session,source,samples=[],dataRows=[],tail=0;
@@ -82,22 +84,25 @@ async function view(key=tabs[which][0],args=''){
  if(request!==epoch)return;dataRows=d.rows;
  if(key==='live'){hud(dataRows[0]);await signals(request);}
  else if(key==='fairplay'){
-    $('#note').textContent='本次读取 '+dataRows.length+' 条记录 · 分级只作复核建议，不自动停权';
+    $('#note').textContent='本次读取 '+dataRows.length+' 条记录'+(session?.mode==='read-write'?' · 可在下方执行停权或查看封禁列表':' · 分级只作复核建议，不自动停权');
     evidence(dataRows,100);
- }else {table(dataRows,key==='inventory');await laboratory(key,request);}
+    renderLiveGmPanel(key,request);
+ }else {table(dataRows,key==='inventory');await laboratory(key,request);renderLiveGmPanel(key,request);}
  if(request!==epoch)return;
  $('#updated').textContent='更新于 '+new Date(d.at*1000).toLocaleTimeString();
  }catch(ex){if(request===epoch)$('#note').textContent=ex.message;}
 }
 function select(i){
- which=i;const tab=tabs[i];$('#title').textContent=tab[1];$('#section').textContent='0'+(i+1)+'　/　'+tab[2];
+ which=i;const tab=tabs[i];$('#title').textContent=tab[1];$('#section').textContent=(i<9?'0':'')+(i+1)+'　/　'+tab[2];
  $('#tip').textContent=tab[3];$('#filter').hidden=i!==2;$('#filter input').value='';
  for(const key of ['#cards','#charts','#grid','#signals','#lab'])$(key).replaceChildren();
  document.querySelectorAll('nav button').forEach((n,j)=>n.setAttribute('aria-current',j===i?'page':'false'));view();
 }
 function enter(info){
  lastRevision=undefined;session=info;$('#login').hidden=true;$('#app').hidden=$('#leave').hidden=false;
- $('#identity').textContent=info.user+' · '+info.role;$('#mode').textContent=info.mode==='isolated-fixture'?'仅限演练 · 临时样例库':'本机连接 · 只读';state('正在连接');
+ $('#identity').textContent=info.user+' · '+info.role;
+ $('#mode').textContent=info.mode==='isolated-fixture'?'仅限演练 · 临时样例库':(info.mode==='read-write'?'自建服 · GM 读写模式':'本机连接 · 只读');
+ state('正在连接');
  for(const [i,b] of Array.from(document.querySelectorAll('nav button')).entries())
  b.hidden=info.role==='VIEWER'&&![0,4,5,8].includes(i);
  select(0);source?.close();source=new EventSource('/api/events');
@@ -113,7 +118,7 @@ function enter(info){
  source.onerror=()=>{state('尝试重连');if(Date.now()>=info.expires*1000)exit();};
 }
 for(const [i,t] of tabs.entries()){
- const b=el('button');b.append(el('small','0'+(i+1)),el('span',t[1]));b.onclick=()=>select(i);$('nav').append(b);
+ const b=el('button');b.append(el('small',(i<9?'0':'')+(i+1)),el('span',t[1]));b.onclick=()=>select(i);$('nav').append(b);
 }
 $('#login').onsubmit=async e=>{
  e.preventDefault();$('#reason').textContent='';$('#login button').disabled=true;
@@ -213,5 +218,75 @@ async function laboratory(key,id){
      const args=new FormData(form);args.set('action',mode.value);args.set('revision',d.revision);
      await api('lab',args);if(id===epoch)await view();
    }catch(error){state.textContent='操作未确认，刷新后核对版本和审计记录。';}
+ };
+}
+
+function renderLiveGmPanel(key,id){
+ if(session?.mode!=='read-write'||session.role==='VIEWER')return;
+ const host=$('#lab');host.replaceChildren();
+ const isAdmin=session.role==='SUPER_ADMIN';
+ const specs={
+  players:[['kick','踢出在线会话'],['mute','禁言 / 解禁'],['ban','封禁账号/角色/IP']],
+  characters:[['edit_character','编辑角色属性'],['send_mail','GM 发放邮件/道具'],['recall_mail','撤回未领邮件'],['mute','禁言 / 解禁'],['ban','封禁']],
+  fairplay:[['ban','封禁异常目标'],['unban','解封停权记录']],
+  bans:[['ban','新增封禁'],['unban','按编号一键解封']],
+  tuning:[['rates','热更新倍率 / 阈值']],
+  world:[['broadcast','全服系统公告']],
+  backups:isAdmin?[['backup','立即执行在线 WAL 备份']]:[],
+  audit:isAdmin?[['rollback','按令牌一键回滚']]:[]
+ };
+ const choices=specs[key];
+ if(!choices||!choices.length)return;
+ const status=el('p','GM 实时管理（所有变更记录至不可篡改 SHA-256 审计链）');
+ const form=el('form'),act=el('select'),box=el('div'),btn=el('button','执行 GM 操作','primary');
+ for(const [v,t] of choices)act.add(new Option(t,v));
+ function addField(name,label,val,type='text',opts=null){
+   const l=el('label',label);
+   const c=opts?el('select'):el('input');c.name=name;
+   if(opts){for(const [k,v] of opts)c.add(new Option(v,k));}
+   else{c.type=type;if(val!=null)c.value=String(val);}
+   l.append(c);box.append(l);
+ }
+ function rebuild(){
+   box.replaceChildren();
+   const r0=dataRows[0]||{};
+   switch(act.value){
+    case 'edit_character':
+     addField('id','角色 ID',r0.id||1,'number');addField('level','等级',r0.level||'','number');
+     addField('gold','金币',r0.gold||'','number');addField('cash_point','点券','','number');addField('vip_step','VIP','','number');break;
+    case 'send_mail':
+     addField('owner','角色 ID (0=全服)',r0.id||0,'number');addField('title','标题','GM 发放奖励');
+     addField('message','正文','自建服管理员发放');addField('gold','金币',0,'number');
+     addField('item','物品 ID','');addField('qty','数量',1,'number');break;
+    case 'recall_mail':addField('mail_id','邮件 ID','','number');break;
+    case 'kick':
+     addField('target_type','类型',null,'text',[['CHARACTER','角色 ID'],['ACCOUNT','账号名'],['IP','IP 地址']]);
+     addField('target_value','目标标识',r0.id||'');break;
+    case 'mute':addField('id','角色 ID',r0.id||1,'number');addField('seconds','秒数 (0=解禁)',300,'number');break;
+    case 'ban':
+     addField('target_type','类型',null,'text',[['ACCOUNT','账号名'],['CHARACTER','角色 ID'],['IP','IP 地址']]);
+     addField('target_value','目标标识',r0.owner||r0.id||'');
+     addField('duration','时长秒 (0=永久)',3600,'number');addField('reason','原因','公平性校验/GM 处置');break;
+    case 'unban':addField('ban_id','封禁编号 ID',r0.id||'','number');break;
+    case 'rates':
+     addField('key','参数名',null,'text',[['experience','经验倍率'],['gold','金币倍率'],['drop','掉落倍率'],
+      ['enhance','强化倍率'],['raid','团本系数'],['water','水域开关(0/1)'],['fishing','垂钓开关(0/1)'],
+      ['fatigue','无限疲劳(0/1)'],['enforce','公平性自动处置(0/1)'],['observe','观察阈值'],['correct','校正阈值'],['quarantine','隔离阈值'],['suspend','停权阈值']]);
+     addField('value','新数值',r0.default||1,'text');break;
+    case 'broadcast':addField('message','全服公告内容','服务器运行正常，祝游戏愉快！');break;
+    case 'backup':box.append(el('small','点击将通过 SaveGuardian 在线创建去重 WAL 校验快照。'));break;
+    case 'rollback':addField('token','回滚令牌 (rb_...)','');break;
+   }
+ }
+ form.append(act,box,btn);host.append(status,form);act.onchange=rebuild;rebuild();
+ form.onsubmit=async e=>{
+   e.preventDefault();if(id!==epoch)return;btn.disabled=true;
+   try{
+     const fd=new FormData(form);fd.set('action',act.value);
+     const res=await api('gm',fd);
+     status.textContent='执行成功：'+JSON.stringify(res);
+     if(id===epoch)setTimeout(()=>view(),300);
+   }catch(err){status.textContent='执行失败：'+err.message;}
+   finally{btn.disabled=false;}
  };
 }

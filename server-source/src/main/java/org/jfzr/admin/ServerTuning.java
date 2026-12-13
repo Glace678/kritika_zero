@@ -29,6 +29,6 @@ public final class ServerTuning {
             AdminSupport.check(copy.get("observe")>0 && copy.get("observe")<copy.get("correct")
                     && copy.get("correct")<copy.get("quarantine") && copy.get("quarantine")<copy.get("suspend")
                     && copy.get("suspend")<=1000,"threshold_order");
-        }else AdminSupport.check(v>=.1 && v<=5,"multiplier");
+        }else AdminSupport.check(v>=.1 && v<=100,"multiplier");
     }
 }

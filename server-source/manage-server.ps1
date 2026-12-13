@@ -1,5 +1,5 @@
 param([ValidateSet('Start','Stop','Status')][string]$Action = 'Start',[switch]$Eco,[switch]$Phase9,[switch]$Aoi,[switch]$CheckDamage,[switch]$Guard,[string]$NavFile,
-    [ValidateRange(0,65535)][int]$AdminPort=0,[ValidateSet("127.0.0.1")][string]$AdminBind="127.0.0.1")
+    [ValidateRange(0,65535)][int]$AdminPort=0,[string]$AdminBind="127.0.0.1",[string]$AdminAllow="",[switch]$AdminWrite,[switch]$FairPlayEnforce)
 $ErrorActionPreference = 'Stop'
 $serRoot = Split-Path -Parent $PSScriptRoot
 $stateFile = Join-Path $PSScriptRoot 'run\control.json'
@@ -68,7 +68,10 @@ if ($AdminPort) {
         [Array]::Clear($bytes,0,$bytes.Length)
     }
     $memory += @("-Djfzr.p9.adminPort=$AdminPort","-Djfzr.p9.adminBind=$AdminBind")
+    if ($AdminAllow) { $memory += "-Djfzr.p9.adminAllow=$AdminAllow" }
+    if ($AdminWrite) { $memory += '-Djfzr.p9.adminWrite=true' }
 }
+if ($FairPlayEnforce) { $memory += '-Djfzr.p9.fairplayEnforce=true' }
 if ($Guard) { $memory += '-Djfzr.p9.guardian=true' }
 if ($Phase9) { $memory += @('-Djfzr.p9.endgame=true','-Djfzr.p9.raid=true') }
 if ($NavFile) {
@@ -92,7 +95,8 @@ if ($windowsHost) { $launch.WindowStyle = 'Hidden' }
 try {
     if ($generatedPassword) {
         $env:P9_ADMIN_PASSWORD=$generatedPassword
-        [Console]::WriteLine('Read-only / admin / password this boot: ' + $generatedPassword)
+        $modeLabel = if ($AdminWrite) { 'Read-Write GM' } else { 'Read-only' }
+        [Console]::WriteLine($modeLabel + ' / admin / password this boot: ' + $generatedPassword)
     }
     $process = Start-Process @launch
 } finally {
