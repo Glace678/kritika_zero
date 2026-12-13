@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kritika · 运行中心</title><meta name="theme-color" content="#101518">
+<link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/mark.svg">
+<link rel="stylesheet" href="/app.css"><script defer src="/app.js"></script>
+</head>
+<body>
+<header><img src="/mark.svg" alt="" width="36" height="36"><b>Kritika</b><span class="sub">运行中心</span>
+<span class="grow"></span><span id="state">未连接</span><span id="identity"></span>
+<button id="leave" hidden>退出</button></header>
+<main>
+<form id="login"><div class="caps">PRIVATE SERVER　/　09</div><h1>连接本机服务器</h1>
+<p>使用本次启动设置的凭据。浏览器只缓存程序界面，不保存游戏数据。</p>
+<label>操作员<input name="user" value="admin" autocomplete="username" required maxlength="40"></label>
+<label>访问口令<input name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
+<button class="primary">连接</button><div role="alert" id="reason"></div></form>
+<section id="app" hidden>
+<nav aria-label="运维面板"></nav><article>
+<div class="row"><div><div class="caps" id="section"></div><h1 id="title"></h1></div>
+<div class="grow"></div><button id="refresh">刷新</button></div>
+<div id="tip"></div>
+<div id="cards"></div><div id="charts"></div>
+<div id="signals"></div><div id="lab"></div>
+<form id="filter" hidden><input type="search" aria-label="角色或关键词"><button>查询</button></form>
+<p id="note" aria-live="polite"></p><div id="grid" tabindex="0"></div>
+<footer><span id="updated"></span><span id="mode"></span></footer>
+</article></section>
+</main>
+</body></html>

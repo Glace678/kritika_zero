@@ -78,7 +78,11 @@ public final class StageCombatState {
     geometry.observe(s,p,now);
     if (!physics.enabled()) return;
     var point=geometry.acceptedPosition(now);
-    if (point!=null) physics.observe(s.playerSerial(),s.currentStage(),point,now);
+    if (point!=null && combatDb!=null) {
+      var sector=org.jfzr.physics.StagePreloadCache.get(combatDb).get(s.currentStage(),sectorOf(s));
+      if (sector!=null) physics.observe(s.playerSerial(),sector.map(),point,now);
+      else physics.remove(s.playerSerial());
+    }
   }
   public synchronized boolean useSkill(Session s,byte[] body){
     return combatDb!=null&&casts.start(combatDb,combatResources,s,body,System.nanoTime());
@@ -88,6 +92,8 @@ public final class StageCombatState {
   public org.jfzr.combat.ToughnessEngine toughness(){return toughness;}
   private NpcCombatStatsResolver formulas;
   private DamageFormulaEngine damageEngine;
+  private final Map<Long,org.jfzr.fairplay.FairPlayEnforcementEngine> integrity=new java.util.HashMap<>();
+  private static final boolean CHECK_DAMAGE=Boolean.getBoolean("jfzr.p9.checkDamage");
   private org.jfzr.feature.SoloRaidDirector.Rule soloRaid;
   private long raidStarted;
   private String boundRun, boundStage;
@@ -110,6 +116,7 @@ public final class StageCombatState {
     roleLevel = Math.max(1,level);
     if (formulas != null && java.util.Objects.equals(boundRun,s.dungeonRunId())
         && java.util.Objects.equals(boundStage,s.currentStage()) && boundDifficulty==s.dungeonDifficulty()) return;
+    if (physics.enabled()) org.jfzr.physics.StagePreloadCache.get(db);
     combatDb=db;combatResources=resources;casts.reset();modifiers.clear();geometry.reset();physics.clear();
     var balanceProfile = org.jfzr.balance.SingleplayerBalanceProfile.resolve(db.solo());
     toughness.configure(db,resources,tower!=null?"NORMAL":difficulty,balanceProfile);
@@ -432,10 +439,25 @@ public final class StageCombatState {
               npc.actor().stats().getOrDefault("CounterWindow",0d)>0,false);
           double var13=damageEngine.roll(fromPlayer?player:npc.actor(),fromPlayer?npc.actor():player,
               attack,rng.nextDouble(),rng.nextDouble()).amount();
-          if(fromPlayer)var13*=toughness.multiplier(npcSerial,now);
+          double adjustment=fromPlayer?toughness.multiplier(npcSerial,now):1;
+          if(fromPlayer)var13*=adjustment;
           if (fromPlayer && soloRaid != null && "BOSS".equals(npc.actor().rank())) {
             double ratio = var0.combatMonsterHp(npcSerial) / (double)npc.maxHp();
-            var13 *= soloRaid.phaseSupport(Math.clamp(ratio,0,1),Math.max(0,System.nanoTime()-raidStarted)/1_000_000_000L);
+            double bonus=soloRaid.phaseSupport(Math.clamp(ratio,0,1),Math.max(0,System.nanoTime()-raidStarted)/1_000_000_000L);
+            var13 *= bonus;adjustment *= bonus;
+          }
+          if(CHECK_DAMAGE && combatDb!=null && var0.characterId()>0) {
+            var ceiling=org.jfzr.fairplay.CombatConsistencyValidator.ceiling(damageEngine,
+                    fromPlayer?player:npc.actor(),target,attack,adjustment);
+            var event=org.jfzr.fairplay.CombatConsistencyValidator.damage(var13,ceiling);
+            if(!event.allowedEvent()){
+              long owner=var0.characterId();
+              var scorer=integrity.computeIfAbsent(owner,unused->new org.jfzr.fairplay.FairPlayEnforcementEngine(
+                      org.jfzr.fairplay.FairPlayEnforcementEngine.Policy.standard()));
+              org.jfzr.fairplay.SessionObservations.add(combatDb,scorer.assess(owner,
+                      Math.max(0,System.nanoTime()/1_000_000L),event));
+              continue;
+            }
           }
           double hpBefore=var0.combatPlayerHp();
           double var15 = damageTarget(var0, var10, var11, var13);

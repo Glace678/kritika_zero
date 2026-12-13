@@ -132,7 +132,15 @@ public final class Bootstrap {
         ArrayList<TcpService> var4 = new ArrayList<>();
         var4.add(new TcpService(var1.bindAddress(), var1.worldStatusPort(), Stage.WORLD_STATUS, new WorldStatusHandler(var3), var3));
         var4.add(new TcpService(var1.bindAddress(), var1.gatewayPort(), Stage.GATEWAY, new GatewayHandler(var3), var3));
-        var4.add(new TcpService(var1.bindAddress(), var1.gamePort(), Stage.GAME, new GameHandler(var3), var3));
+        org.jfzr.admin.SqliteWriteBatchEngine lane;
+        try {
+          lane = Boolean.getBoolean("jfzr.p9.endgame") && var3.database().solo().enabled()
+              ? new org.jfzr.admin.SqliteWriteBatchEngine(var3.database(),5,2) : null;
+        } catch (Exception failure) {
+          var3.close();
+          throw failure;
+        }
+        var4.add(new TcpService(var1.bindAddress(), var1.gamePort(), Stage.GAME, new GameHandler(var3,lane), var3));
 
         LauncherApi var17;
         try {
@@ -142,6 +150,7 @@ public final class Bootstrap {
           var17 = Boolean.getBoolean("jfzr.launcher.enabled") ? new LauncherApi(var3) : null;
         } catch (Exception var13) {
           var4.forEach(TcpService::close);
+          releaseLane(lane);
           var3.close();
           throw var13;
         }
@@ -156,6 +165,7 @@ public final class Bootstrap {
             var17.close();
           }
 
+          releaseLane(lane);
           var3.close();
           var20.countDown();
         };
@@ -164,14 +174,30 @@ public final class Bootstrap {
           "\u670d\u52a1\u7aef\u5c31\u7eea\u3002\u5ba2\u6237\u7aef systemconfig \u8bf7\u6307\u5411 gateway={}:{}", var1.advertiseHost(), var1.gatewayPort()
         );
         log.info("\u5f53\u524d opcode \u5f85\u5b9e\u73b0\u6e05\u5355: {}", var3.unhandledOpcodes());
+        if (Boolean.getBoolean("jfzr.p9.heapInfo")) {
+          // Same DiagnosticCommand operation as jcmd GC.heap_info, without opening a diagnostics listener.
+          var commands = java.lang.management.ManagementFactory.getPlatformMBeanServer();
+          var object = new javax.management.ObjectName("com.sun.management:type=DiagnosticCommand");
+          Object info = commands.invoke(object, "gcHeapInfo", new Object[]{new String[0]},
+                  new String[]{String[].class.getName()});
+          log.info("P9_HEAP {}", info);
+        }
         String controlFile = System.getProperty("jfzr.control.file", "");
-        try (LocalControl control = controlFile.isBlank() ? null : new LocalControl(controlFile, var20::countDown)) {
+        try (var console = org.jfzr.admin.AdminControlPlane.configured(var3.database(), var3.sessions(),lane);
+             LocalControl control = controlFile.isBlank() ? null : new LocalControl(controlFile, var20::countDown)) {
           var20.await();
         } finally {
           cleanup.run();
         }
       }
     }
+  }
+
+  private static void releaseLane(org.jfzr.admin.SqliteWriteBatchEngine lane) {
+    if (lane==null)return;
+    try { lane.close(); }
+    catch(InterruptedException e){ Thread.currentThread().interrupt();log.warn("P9 shutdown interrupted",e); }
+    catch(Exception e){ log.warn("P9 lane close",e); }
   }
 
   private static void preflight(ServerConfig config) throws Exception {

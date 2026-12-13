@@ -3,6 +3,7 @@ package org.jfzr.feature;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
+import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.physics.ServerPhysicsWorld;
 import org.jfzr.protocol.OpcodeHash;
@@ -10,12 +11,17 @@ import org.jfzr.protocol.OpcodeHash;
 /** Offline economy. Never trusts an account id, item price, NPC drop, current time or zone from an uplink. */
 public final class Phase9Endgame {
     public record Offer(long id, String item, long price, int remaining) {}
-    private final Database db;
-    private final long who;
+    final Database db;
+    final long who;
     private final String root;
     private final java.time.Clock clock;
 
+    private final SqliteWriteBatchEngine lane;
     public Phase9Endgame(Database db, long who, String root, java.time.Clock clock) {
+        this(db,who,root,clock,null);
+    }
+    public Phase9Endgame(Database db,long who,String root,java.time.Clock clock,SqliteWriteBatchEngine lane){
+        this.lane=lane;
         if (who <= 0 || !db.solo().enabled()) throw new IllegalArgumentException("A solo character is required");
         this.db = db;
         this.who = who;
@@ -23,8 +29,17 @@ public final class Phase9Endgame {
         this.clock = clock;
     }
 
-    private interface Tx<T> { T apply(Connection c) throws Exception; }
-    private <T> T write(Tx<T> op) throws Exception {
+    interface Tx<T> { T apply(Connection c) throws Exception; }
+    <T> T read(Tx<T> op) throws Exception {
+        if(lane!=null)return lane.read(op::apply);
+        try(var c=db.open()){return op.apply(c);}
+    }
+    <T> T write(Tx<T> op) throws Exception {
+        // Critical gameplay mutations never wait for the timer and never acknowledge before commit.
+        if(lane!=null)return lane.write(true,c->{
+            require(one(c,"SELECT count(*) FROM game_character WHERE id=?",who)==1);
+            return op.apply(c);
+        });
         try (Connection c = db.open(); var tx = new WriteTxn(c)) {
             require(one(c,"SELECT count(*) FROM game_character WHERE id=?",who)==1);
             T result = op.apply(c);
@@ -37,14 +52,14 @@ public final class Phase9Endgame {
         if (!b) throw new IllegalArgumentException("Invalid or out-of-order endgame action");
     }
 
-    private static int exec(Connection c, String sql, Object... args) throws SQLException {
+    static int exec(Connection c, String sql, Object... args) throws SQLException {
         try (var q = c.prepareStatement(sql)) {
             for (int i=0; i<args.length; i++) q.setObject(i+1,args[i]);
             return q.executeUpdate();
         }
     }
 
-    private static long one(Connection c, String sql, Object... args) throws SQLException {
+    static long one(Connection c, String sql, Object... args) throws SQLException {
         try (var q = c.prepareStatement(sql)) {
             for (int i=0; i<args.length; i++) q.setObject(i+1,args[i]);
             try (var rows = q.executeQuery()) {
@@ -74,20 +89,21 @@ public final class Phase9Endgame {
                 "CREATE TABLE IF NOT EXISTS p9_orders(owner INTEGER,nonce TEXT,oid INTEGER,n INTEGER,"
                     +"PRIMARY KEY(owner,nonce))"
             )) q.execute(sql);
+            Phase9Expansion.install(q);
             tx.commit();
         }
     }
 
-    private void gold(Connection c,long delta) throws Exception {
+    void gold(Connection c,long delta) throws Exception {
         require(exec(c, "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+? BETWEEN 0 AND 2147483647",
             delta,who,delta)==1);
     }
-    private void credit(Connection c, String name, int count) throws Exception {
+    void credit(Connection c, String name, int count) throws Exception {
         require(count > 0);
         exec(c,"INSERT INTO p9_goods VALUES(?,?,?) ON CONFLICT(owner,item) DO UPDATE SET n=n+excluded.n",
                 who,name,count);
     }
-    private void consume(Connection c, String name, int count) throws Exception {
+    void consume(Connection c, String name, int count) throws Exception {
         require(count>0 && exec(c,"UPDATE p9_goods SET n=n-? WHERE owner=? AND item=? AND n>=?",
                 count,who,name,count)==1);
     }
@@ -126,42 +142,45 @@ public final class Phase9Endgame {
         });
     }
 
+    Phase9ForceCatalog forces(){return Phase9ForceCatalog.from(root);}
     public void unlock(int hash) throws Exception {
-        int stage=0;
-        for (int i=1;i<=7;i++) if (OpcodeHash.hash("Force0"+i)==hash) stage=i;
-        require(stage!=0);
-        final int step=stage;
+        var entry=forces().resolve(hash);
         write(c->{
+            int step=entry.stage();
             require(one(c,"SELECT level FROM game_character WHERE id=?",who)>=step*5);
-            if (step>1) require(one(c,"SELECT count(*) FROM p9_force WHERE owner=? AND k=?",who,
-                OpcodeHash.hash("Force0"+(step-1)))==1);
-            return exec(c,"INSERT OR IGNORE INTO p9_force(owner,k) VALUES(?,?)",who,hash);
+            if(step>1)require(one(c,"SELECT count(*) FROM p9_force WHERE owner=? AND k=?",who,
+                    OpcodeHash.hash("Force0"+(step-1)))==1);
+            int inserted=exec(c,"INSERT OR IGNORE INTO p9_force(owner,k) VALUES(?,?)",who,entry.key());
+            if(inserted==1 && entry.cost()>0)gold(c,-entry.cost());
+            return inserted;
         });
     }
-    public void activate(int hash, int cube) throws Exception {
-        require(cube>=0 && cube<3);
+    public void activate(int hash,int cube)throws Exception {
+        require(cube>=0 && cube<5);
+        int key=forces().resolve(hash).key();
         write(c->{
             exec(c,"UPDATE p9_force SET cube=-1 WHERE owner=? AND cube=?",who,cube);
-            require(exec(c,"UPDATE p9_force SET cube=? WHERE owner=? AND k=?",cube,who,hash)==1);
+            require(exec(c,"UPDATE p9_force SET cube=? WHERE owner=? AND k=?",cube,who,key)==1);
             return true;
         });
     }
-    public void change(int hash,int opt) throws Exception {
-        boolean valid=false;
-        for (int n=1;n<=7;n++) {
-            String id="Force0"+n;
-            if (OpcodeHash.hash(id)==hash)
-                for (var suffix : List.of("_LOW","_MIDDLE","_HIGH")) valid |= OpcodeHash.hash(id+suffix)==opt;
-        }
-        require(valid);
+    public void change(int hash,int opt)throws Exception {change(hash,opt,new Phase9ResponseData());}
+    void change(int hash,int opt,Phase9ResponseData out)throws Exception {
+        var catalog=forces();
+        var entry=catalog.resolve(hash);
+        var option=catalog.resolve(entry,opt);
         write(c->{
-            require(exec(c,"UPDATE p9_force SET opt=? WHERE owner=? AND k=? AND cube>=0",opt,who,hash)==1);
+            require(exec(c,"UPDATE p9_force SET opt=? WHERE owner=? AND k=? AND cube>=0",
+                    OpcodeHash.hash(option.id()),who,entry.key())==1);
+            catalog.roll(c,who,entry,option,out);
             return true;
         });
     }
-    public void save(int hash) throws Exception {
+    public void save(int hash)throws Exception {
+        int key=forces().resolve(hash).key();
         write(c->{
-            require(exec(c,"UPDATE p9_force SET saved=opt WHERE owner=? AND k=? AND cube>=0",who,hash)==1);
+            require(exec(c,"UPDATE p9_force SET saved=opt WHERE owner=? AND k=? AND cube>=0 AND opt<>0",who,key)==1);
+            exec(c,"UPDATE p9_force_stats SET applied=pending WHERE owner=? AND k=?",who,key);
             return true;
         });
     }
@@ -178,7 +197,7 @@ public final class Phase9Endgame {
         });
     }
 
-    private long now() { return clock.instant().getEpochSecond(); }
+    long now() { return clock.instant().getEpochSecond(); }
     public void prepare(ServerPhysicsWorld world,int actor,long nanos) throws Exception {
         require(world!=null && world.canFish(actor,nanos));
         write(c->exec(c,"INSERT INTO p9_fishing VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE SET"
@@ -210,6 +229,7 @@ public final class Phase9Endgame {
         write(c->{
             require(exec(c,"DELETE FROM p9_garden WHERE owner=? AND slot=? AND ready<=?",who,slot,now())==1);
             credit(c,"P9_Essence",2);
+            exec(c,"INSERT INTO p9_traits VALUES(?,'harvests',1) ON CONFLICT(owner,k) DO UPDATE SET v=v+1",who);
             gold(c,35);
             return true;
         });
@@ -245,6 +265,14 @@ public final class Phase9Endgame {
         return write(c->{
             long epoch=now()/1800;
             List<Offer> items=new ArrayList<>();
+            try(var old=c.prepareStatement("SELECT oid,item,price,stock FROM p9_market WHERE epoch=? ORDER BY oid")){
+                old.setLong(1,epoch);
+                try(var rows=old.executeQuery()){
+                    while(rows.next())items.add(new Offer(rows.getLong(1),rows.getString(2),rows.getLong(3),rows.getInt(4)));
+                }
+            }
+            // Rotation is atomic. A committed nonempty page is authoritative until the next epoch.
+            if(!items.isEmpty())return List.copyOf(items);
             try (var q=c.prepareStatement("WITH products AS (SELECT DISTINCT Id,"
                     +" CASE WHEN Id GLOB 'Avatar_*' THEN 1 WHEN Id GLOB 'Material_*' THEN 2 ELSE 3 END AS kind"
                     +" FROM ItemInfo WHERE Id='Event_Bind_EnhanceStone' OR Id GLOB 'Material_*' OR Id GLOB 'Avatar_*'),"

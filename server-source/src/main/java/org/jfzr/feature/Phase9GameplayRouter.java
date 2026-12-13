@@ -8,22 +8,29 @@ import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
 
 /**
- * Deliberately opt-in: complete primitive layouts from the supplied schema only. A vector is
- * not assumed to be length-prefixed, and an unknown nested structure is never skipped.
+ * Opt-in local service. Parse and validate the entire typed C2S message before beginning any mutation.
  */
 public final class Phase9GameplayRouter {
     private static final Set<Integer> SUPPORTED = Set.of(
         0x12A6,0xE990,0x1259,0xE6AA,0x389B,0x5A69,0x1893,0x402B,0xCB98,0x848B,0x4C03,0xC84E);
+    private static final boolean SAMPLE=Boolean.getBoolean("jfzr.p9.dispatchTiming");
+    private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(Phase9GameplayRouter.class);
     private Phase9GameplayRouter() {}
 
     public static boolean handle(GameContext ctx, Session s, Packet p) {
-        if (!Boolean.getBoolean("jfzr.p9.endgame") || !SUPPORTED.contains(p.opcode())
+        return handle(ctx,s,p,null);
+    }
+    public static boolean handle(GameContext ctx, Session s, Packet p,org.jfzr.admin.SqliteWriteBatchEngine lane) {
+        if (!Boolean.getBoolean("jfzr.p9.endgame") || !Phase9Wire.supports(p.opcode())
                 || !ctx.database().solo().enabled()) return false;
         if (!WearSync.selected(ctx,s)) return true;
         try {
-            var game=new Phase9Endgame(ctx.database(),s.characterId(),ctx.config().resourceRoot(),Clock.systemUTC());
+            var game=new Phase9Endgame(ctx.database(),s.characterId(),ctx.config().resourceRoot(),Clock.systemUTC(),lane);
             var world=s.stageRoom()==null ? null : s.stageRoom().combat().physics();
-            Packet reply=dispatch(game,p,world,s.playerSerial(),System.nanoTime());
+            long started=System.nanoTime();
+            Packet reply=dispatch(game,p,world,s.playerSerial(),started);
+            // Disabled by default. Measure decode + business + commit + encode, no identifiers or packet bytes.
+            if(SAMPLE)LOG.info("P9_DISPATCH op={} nanos={}",p.opcode(),System.nanoTime()-started);
             if (reply!=null) ctx.sendPacket(s,reply);
         } catch (IllegalArgumentException | IndexOutOfBoundsException malformed) {
             org.slf4j.LoggerFactory.getLogger(Phase9GameplayRouter.class).debug("Rejected P9 opcode {}",p.opcode());
@@ -41,7 +48,32 @@ public final class Phase9GameplayRouter {
 
     public static Packet dispatch(Phase9Endgame game, Packet p, ServerPhysicsWorld world, int actor, long nanos)
             throws Exception {
-        if (!SUPPORTED.contains(p.opcode())) throw new IllegalArgumentException("No verified layout");
+        var request=Phase9Wire.decode(p);
+        if(SUPPORTED.contains(p.opcode())){
+            Packet reply;
+            try {
+                reply=original(game,p,world,actor,nanos);
+            } catch(IllegalArgumentException rejected) {
+                Phase9Expansion.observe(game,p.opcode(),false);
+                if(p.opcode()==0xE6AA)return null; // No response exists, including on a refused save.
+                throw rejected;
+            }
+            boolean accepted=reply==null || reply.body()[0]==0;
+            Phase9Expansion.observe(game,p.opcode(),accepted);
+            return reply;
+        }
+        int status=0,value=0;
+        var handler=new Phase9Expansion(game);
+        try {
+            value=handler.execute(request,world,actor,nanos);
+        } catch(IllegalArgumentException rejected){status=1;}
+        Phase9Expansion.observe(game,p.opcode(),status==0);
+        return Phase9Replies.encode(game,request,actor,status,value,
+                status==0?handler.data:new Phase9ResponseData());
+    }
+
+    private static Packet original(Phase9Endgame game,Packet p,ServerPhysicsWorld world,int actor,long nanos)
+            throws Exception {
         PacketReader r=new PacketReader(NativeRequestEnvelope.payload(p,0,4200));
         switch (p.opcode()) {
             case 0x12A6: {
@@ -102,7 +134,7 @@ public final class Phase9GameplayRouter {
                 case 0x389B -> result(0xAE3A,1,v,0);
                 case 0x4C03 -> harvest(1,v);
                 case 0xC84E -> result(0x4D7B,1,v);
-                default -> null;
+                default -> throw rejected;
             };
         }
     }

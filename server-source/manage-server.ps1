@@ -1,4 +1,5 @@
-param([ValidateSet('Start','Stop','Status')][string]$Action = 'Start',[switch]$Eco,[switch]$Phase9,[switch]$Guard,[string]$NavFile)
+param([ValidateSet('Start','Stop','Status')][string]$Action = 'Start',[switch]$Eco,[switch]$Phase9,[switch]$Aoi,[switch]$CheckDamage,[switch]$Guard,[string]$NavFile,
+    [ValidateRange(0,65535)][int]$AdminPort=0,[ValidateSet("127.0.0.1")][string]$AdminBind="127.0.0.1")
 $ErrorActionPreference = 'Stop'
 $serRoot = Split-Path -Parent $PSScriptRoot
 $stateFile = Join-Path $PSScriptRoot 'run\control.json'
@@ -41,12 +42,33 @@ if ($Action -eq 'Stop') {
     throw 'Server is still stopping; inspect the log. No unrelated process was terminated.'
 }
 if ($running) { Write-Output ('Already running. PID=' + $running.pid); exit 0 }
-$java = Join-Path $serRoot 'runtime\bin\java.exe'
+$windowsHost = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+if ($windowsHost) {
+    $java = Join-Path $serRoot 'runtime\bin\java.exe'
+} else {
+    $java = (Get-Command java -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+}
+$classpath = '"server-source/build/server.jar' + [IO.Path]::PathSeparator + 'app/lib/*"'
 $jar = Join-Path $PSScriptRoot 'build\server.jar'
 if (-not (Test-Path -LiteralPath $jar)) { throw 'Build server-source first: python build.py' }
 New-Item -ItemType Directory -Force -Path $logRoot | Out-Null
 $memory = @('-Xms256m','-Xmx1024m')
-if ($Eco) { $memory=@('-Xms96m','-Xmx256m','-XX:+UseSerialGC','-Djfzr.p9.eco=true') }
+if ($Eco) { $memory=@('-Xms24m','-Xmx192m','-XX:+UseSerialGC','-XX:TieredStopAtLevel=1','-XX:ActiveProcessorCount=2','-XX:MinHeapFreeRatio=5','-XX:MaxHeapFreeRatio=20','-XX:-ShrinkHeapInSteps','-XX:PerfDataSamplingInterval=5000','-XX:ReservedCodeCacheSize=48m','-Djfzr.p9.eco=true','-Dio.netty.allocator.numHeapArenas=1','-Dio.netty.allocator.numDirectArenas=1') }
+$generatedPassword = $null
+if ($Aoi) { $memory += '-Djfzr.p9.aoi=true' }
+if ($CheckDamage) { $memory += '-Djfzr.p9.checkDamage=true' }
+if ($AdminPort) {
+    if ($AdminPort -lt 1024) {throw 'AdminPort must be >= 1024'}
+    if (-not $env:P9_ADMIN_PASSWORD -and -not $env:P9_OPERATOR_PASSWORD -and -not $env:P9_VIEWER_PASSWORD) {
+        if ([Console]::IsOutputRedirected) {throw 'Set a one-time P9_ADMIN_PASSWORD before unattended startup.'}
+        $bytes=New-Object byte[] 24
+        $rng=[Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+        $generatedPassword=[Convert]::ToBase64String($bytes)
+        [Array]::Clear($bytes,0,$bytes.Length)
+    }
+    $memory += @("-Djfzr.p9.adminPort=$AdminPort","-Djfzr.p9.adminBind=$AdminBind")
+}
 if ($Guard) { $memory += '-Djfzr.p9.guardian=true' }
 if ($Phase9) { $memory += @('-Djfzr.p9.endgame=true','-Djfzr.p9.raid=true') }
 if ($NavFile) {
@@ -57,9 +79,28 @@ if ($NavFile) {
 $arguments = $memory + @('-Dfile.encoding=UTF-8',
     '--enable-native-access=ALL-UNNAMED','-Djfzr.config=config.properties',
     '-Djfzr.log.dir=server-source/logs','-Djfzr.control.file=server-source/run/control.json',
-    '-cp','"server-source/build/server.jar;app/lib/*"','org.jfzr.Bootstrap')
-$process = Start-Process -FilePath $java -ArgumentList $arguments -WorkingDirectory $serRoot -WindowStyle Hidden -PassThru `
-    -RedirectStandardOutput (Join-Path $logRoot 'console.log') -RedirectStandardError (Join-Path $logRoot 'console-error.log')
+    '-cp',$classpath,'org.jfzr.Bootstrap')
+$launch = @{
+    FilePath=$java
+    ArgumentList=$arguments
+    WorkingDirectory=$serRoot
+    PassThru=$true
+    RedirectStandardOutput=(Join-Path $logRoot 'console.log')
+    RedirectStandardError=(Join-Path $logRoot 'console-error.log')
+}
+if ($windowsHost) { $launch.WindowStyle = 'Hidden' }
+try {
+    if ($generatedPassword) {
+        $env:P9_ADMIN_PASSWORD=$generatedPassword
+        [Console]::WriteLine('Read-only / admin / password this boot: ' + $generatedPassword)
+    }
+    $process = Start-Process @launch
+} finally {
+    if ($generatedPassword) {
+        Remove-Item Env:P9_ADMIN_PASSWORD -ErrorAction SilentlyContinue
+        $generatedPassword=$null
+    }
+}
 $deadline = (Get-Date).AddSeconds(120)
 while ((Get-Date) -lt $deadline) {
     $process.Refresh()

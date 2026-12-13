@@ -15,6 +15,10 @@ public final class ServerPhysicsWorld {
     private static final Vec HULL=new Vec(.2,.35,.2);
     public ServerPhysicsWorld(boolean enabled,List<Box> obstacles,List<WaterZoneInteractionService.Zone> zones,
                               boolean drag, Consumer<WaterZoneInteractionService.Event> listener) {
+        this(enabled,obstacles,new WaterZoneInteractionService.Grid(zones),drag,listener);
+    }
+    private ServerPhysicsWorld(boolean enabled,List<Box> obstacles,WaterZoneInteractionService.Grid zones,
+                               boolean drag,Consumer<WaterZoneInteractionService.Event> listener) {
         this.enabled=enabled;
         this.solids=List.copyOf(obstacles);
         this.water=new WaterZoneInteractionService(zones,drag,event->{
@@ -23,17 +27,30 @@ public final class ServerPhysicsWorld {
             listener.accept(event);
         });
     }
+    private record Nav(Path path,java.nio.file.attribute.FileTime time,long size,WaterZoneInteractionService.Grid grid) {}
+    private static Nav cached;
+    private static synchronized WaterZoneInteractionService.Grid lookup(Path path) throws Exception {
+        Path file=path.toRealPath();
+        var time=java.nio.file.Files.getLastModifiedTime(file);
+        long size=java.nio.file.Files.size(file);
+        if(cached==null || !file.equals(cached.path) || !time.equals(cached.time) || size!=cached.size)
+            cached=new Nav(file,time,size,new WaterZoneInteractionService.Grid(WaterZoneInteractionService.load(file)));
+        return cached.grid;
+    }
     public static ServerPhysicsWorld configured() {
         if (!Boolean.getBoolean("jfzr.p9.physics")) return new ServerPhysicsWorld(false,List.of(),List.of(),false,e->{});
         String path=System.getProperty("jfzr.p9.waterNav","");
         try {
-            var zones=path.isBlank()?List.<WaterZoneInteractionService.Zone>of():
-                    WaterZoneInteractionService.load(Path.of(path));
+            var zones=path.isBlank()?new WaterZoneInteractionService.Grid(List.of()):lookup(Path.of(path));
             return new ServerPhysicsWorld(true,List.of(),zones,Boolean.getBoolean("jfzr.p9.drag"),
                     event->org.slf4j.LoggerFactory.getLogger(ServerPhysicsWorld.class).debug("water {}",event));
         } catch (Exception ex) {
             throw new IllegalArgumentException("invalid p9 water nav",ex);
         }
+    }
+    /** Collision query without moving a body or publishing a water interaction. */
+    public boolean blocked(Vec origin,Vec target) {
+        return enabled && SweptColliderCCD.first(origin,target.minus(origin),HULL,solids)!=null;
     }
     public boolean enabled() { return enabled; }
     public synchronized Response observe(int actor,String map,Vec target,long now) {

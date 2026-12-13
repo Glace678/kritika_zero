@@ -27,7 +27,7 @@ def run(jar,eco,duration,resource,source_db):
             # Schema plus allowlisted static definitions only: no account rows, player data, live writes, triggers or secrets.
             uri=source_db.resolve().as_uri()+'?immutable=1&mode=ro'
             with contextlib.closing(sqlite3.connect(uri,uri=True)) as original, \
-                    contextlib.closing(sqlite3.connect(work/'scratch.db')) as target:
+                    contextlib.closing(sqlite3.connect(work/'scratch.db',uri=True)) as target:
                 query="SELECT sql FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"
                 for (definition,) in original.execute(query):
                     if definition and definition.lower().startswith('create table'):
@@ -56,8 +56,9 @@ def run(jar,eco,duration,resource,source_db):
         cfg=work/'local.properties'
         cfg.write_text('bind.address=127.0.0.1\nport.worldstatus=%d\nport.gateway=%d\nport.game=%d\n'%tuple(ports)
                        +f'db.path={work}/scratch.db\nresource.root={resource}\n',encoding='utf8')
-        opts=(['-Xms96m','-Xmx256m','-XX:+UseSerialGC','-Djfzr.p9.eco=true']
+        opts=(['-Xms24m','-Xmx192m','-XX:+UseSerialGC','-XX:TieredStopAtLevel=1','-XX:ActiveProcessorCount=2','-XX:MinHeapFreeRatio=5','-XX:MaxHeapFreeRatio=20','-XX:-ShrinkHeapInSteps','-XX:PerfDataSamplingInterval=5000','-XX:ReservedCodeCacheSize=48m','-Djfzr.p9.eco=true','-Dio.netty.allocator.numHeapArenas=1','-Dio.netty.allocator.numDirectArenas=1']
               if eco else ['-Xms256m','-Xmx1024m'])
+        if os.getenv('P9_DUMP_HEAP'):opts.append('-Djfzr.p9.heapInfo=true')
         command=['java',*opts,'-Djava.io.tmpdir='+str(work),'-Djfzr.config='+str(cfg),
                  '-Djfzr.log.dir='+str(work),'-Djfzr.control.file='+str(work/'control.json'),'-cp',
                  str(jar.resolve())+os.pathsep+str(SER/'app/lib/*'),'org.jfzr.Bootstrap']
@@ -70,14 +71,24 @@ def run(jar,eco,duration,resource,source_db):
                         raise RuntimeError((work/'output').read_text(errors='replace')[-4500:])
                     time.sleep(.1)
                 time.sleep(4)
+                if os.getenv('P9_JCMD'):
+                    # Diagnostic-only runs kept separate from paired measurements.
+                    profile=subprocess.run([os.environ['P9_JCMD'],str(proc.pid),'GC.heap_info'],
+                            capture_output=True,text=True,timeout=15)
+                    print("heap_info",profile.returncode,profile.stdout,profile.stderr,flush=True)
+                if os.getenv('P9_DUMP_HEAP'):
+                    print((work/'output').read_text(errors='replace').split('P9_HEAP ')[-1][:530], flush=True)
                 before=snapshot(proc.pid)
-                time.sleep(duration)
+                readings=[]
+                for sample in range(duration):
+                    time.sleep(max(0,before[0]+sample+1-time.monotonic()))
+                    readings.append(snapshot(proc.pid)[2])
                 after=snapshot(proc.pid)
                 delta=after[0]-before[0]
                 same=before[3].keys() & after[3].keys()
                 switch=sum(after[3][i]-before[3][i] for i in same)
                 return dict(flags=opts,elapsed=delta,cpu_percent=100*(after[1]-before[1])/delta,
-                            rss_MiB=after[2],stable_threads=len(same),voluntary_switches=switch,
+                            rss_MiB=after[2],rss_peak_mib=max(readings),rss_samples=readings,stable_threads=len(same),voluntary_switches=switch,
                             switch_per_second=switch/delta)
             finally:
                 if proc.poll() is None:

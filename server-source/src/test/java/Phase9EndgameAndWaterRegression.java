@@ -28,7 +28,7 @@ public final class Phase9EndgameAndWaterRegression {
         throw new AssertionError("Should reject "+(count+1));
     }
 
-    private static Packet request(int op,byte[] payload) {
+    static Packet request(int op,byte[] payload) {
         byte[] b=Arrays.copyOf(payload,payload.length+3);
         int crc=0;
         var header=new PacketWriter().u16(FrameCodec.HEADER_LEN+b.length).u16(FrameCodec.HASH_NETSTREAM).u16(op);
@@ -40,7 +40,7 @@ public final class Phase9EndgameAndWaterRegression {
         return new Packet(op,b);
     }
 
-    private static void prepare(Path dir, Database db) throws Exception {
+    static void prepare(Path dir, Database db) throws Exception {
         Path sdb=Files.createDirectories(dir.resolve("Common/Database"));
         Files.writeString(sdb.resolve("PetCollectionInfo_CN.xml"),"""
             <allm><Collections><item><Id value="Pet1"/><TargetItemIds><item value="Pup"/></TargetItemIds>
@@ -209,6 +209,7 @@ public final class Phase9EndgameAndWaterRegression {
             lifecycle(dir,db,new TestClock());
         }
         guard(file);
+        count+=Phase9RoundTwoRegression.run();
         System.out.println("Phase9EndgameAndWaterRegression PASS assertions="+count);
     }
 }

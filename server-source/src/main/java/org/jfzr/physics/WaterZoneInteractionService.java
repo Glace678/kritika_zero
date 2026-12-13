@@ -26,6 +26,15 @@ public final class WaterZoneInteractionService {
             return inside;
         }
         public double depth(Vec p) {
+            // R2 exports exact terrain cells in SW, SE, NE, NW order.
+            if (vertices.size()==4) {
+                Vec a=vertices.get(0), b=vertices.get(1), c=vertices.get(2), d=vertices.get(3);
+                if (a.z()==b.z() && b.x()==c.x() && c.z()==d.z() && d.x()==a.x()
+                        && c.x()>a.x() && c.z()>a.z()) {
+                    double u=(p.x()-a.x())/(c.x()-a.x()), v=(p.z()-a.z())/(c.z()-a.z());
+                    return (1-v)*((1-u)*a.y()+u*b.y()) + v*((1-u)*d.y()+u*c.y());
+                }
+            }
             double numerator=0,denominator=0;
             for (Vec v:vertices) {
                 double d=Math.max(1e-10,Math.pow(v.x()-p.x(),2)+Math.pow(v.z()-p.z(),2));
@@ -42,12 +51,43 @@ public final class WaterZoneInteractionService {
     }
     public record Event(int serial, String state, String effect, Vec point, double depth, double energy) {}
     public record Sample(Vec point, Vec velocity, long time, long emitted, Zone zone) {}
-    private final List<Zone> zones;
+    public static final class Grid {
+        private final Map<String,Map<Long,List<Zone>>> buckets=new HashMap<>();
+        public Grid(List<Zone> zones) {
+            for(Zone z:zones) {
+                var map=buckets.computeIfAbsent(z.map(),k->new HashMap<>());
+                int x0=Integer.MAX_VALUE,x1=Integer.MIN_VALUE,z0=Integer.MAX_VALUE,z1=Integer.MIN_VALUE;
+                for(Vec v:z.vertices()){
+                    int x=cell(v.x()), y=cell(v.z());
+                    x0=Math.min(x0,x);x1=Math.max(x1,x);z0=Math.min(z0,y);z1=Math.max(z1,y);
+                }
+                if((1L+x1-x0)*(1L+z1-z0)>16384)throw new IllegalArgumentException("navigation area too large");
+                for(int x=x0;x<=x1;x++)for(int y=z0;y<=z1;y++)
+                    map.computeIfAbsent(key(x,y),k->new ArrayList<>()).add(z);
+            }
+        }
+        private static int cell(double v){
+            if(Math.abs(v)>1e7)throw new IllegalArgumentException("navigation range");
+            return (int)Math.floor(v/4);
+        }
+        private static long key(int x,int y){return ((long)x<<32) | Integer.toUnsignedLong(y);}
+        Zone at(String id,Vec p){
+            var m=buckets.get(id);
+            if(m==null || Math.abs(p.x())>1e7 || Math.abs(p.z())>1e7)return null;
+            var bucket=m.get(key(cell(p.x()),cell(p.z())));
+            if(bucket!=null)for(Zone z:bucket)if(z.wade(p))return z;
+            return null;
+        }
+    }
+    private final Grid grid;
     private final Map<Integer, Sample> observations=new HashMap<>();
     private final Consumer<Event> publish;
     private final boolean drag;
     public WaterZoneInteractionService(List<Zone> zones,boolean drag,Consumer<Event> publish) {
-        this.zones=List.copyOf(zones);
+        this(new Grid(zones),drag,publish);
+    }
+    WaterZoneInteractionService(Grid grid,boolean drag,Consumer<Event> publish) {
+        this.grid=grid;
         this.drag=drag;
         this.publish=Objects.requireNonNull(publish);
     }
@@ -89,10 +129,10 @@ public final class WaterZoneInteractionService {
         if (old!=null && now<=old.time) return old;
         double seconds=old==null ? 0 : (now-old.time)*1e-9;
         Vec velocity=old==null || seconds>2 ? Vec.ZERO : point.minus(old.point).scale(1./seconds);
-        Zone zone=zones.stream().filter(z->z.map.equals(map) && z.wade(point)).findFirst().orElse(null);
+        Zone zone=grid.at(map,point);
         long last=old==null ? 0 : old.emitted;
         double depth=zone==null?0:zone.depth(point);
-        boolean arriving=zone!=null && (old==null || old.zone!=zone);
+        boolean arriving=zone!=null && (old==null || old.zone==null || !zone.map.equals(old.zone.map));
         boolean leaving=zone==null && old!=null && old.zone!=null;
         boolean moving=velocity.planar()>.15 || velocity.y()<-3.5;
         long interval=velocity.planar()<3.5 ? 390_000_000L : 175_000_000L;

@@ -17,6 +17,9 @@ import org.xml.sax.InputSource;
 public final class SoloRaidDirector {
     private SoloRaidDirector() {}
 
+    /** Offline assists, never a declaration that a native switch was pressed. */
+    public enum Assist { PLATES, SPLIT_DAMAGE, RELAY, INTERRUPT, LINK, ESCORT, ENRAGE, STANDARD }
+    public record Resolution(int allies, double share, double window, double resistance) {}
     public record Rule(String region, int step, int members, int seconds) {
         public Rule {
             if (members < 1 || members > 16 || seconds < 1 || step < 1)
@@ -33,10 +36,47 @@ public final class SoloRaidDirector {
         public double share(double damage, int required, boolean playerOnPoint) {
             return damage / Math.max(1, occupied(required, playerOnPoint));
         }
+        public Assist assist() {
+            return switch(region) {
+                case "RgRd01" -> Assist.PLATES;
+                case "RgRd02" -> Assist.SPLIT_DAMAGE;
+                case "RgRd03" -> Assist.RELAY;
+                case "RgRd04" -> Assist.INTERRUPT;
+                case "RgRd05" -> Assist.LINK;
+                case "RgRd06" -> Assist.ESCORT;
+                case "RgRd07" -> Assist.ENRAGE;
+                default -> Assist.STANDARD;
+            };
+        }
+        public Resolution resolve(int required,boolean onPoint,double incoming,double window) {
+            if (!(window>0 && incoming>=0 && Double.isFinite(window+incoming)))throw new IllegalArgumentException();
+            int helpers=occupied(required,onPoint);
+            if(!onPoint)return new Resolution(0,incoming,window,1);
+            return switch(assist()){
+                case PLATES -> new Resolution(helpers-1,incoming,window,1);
+                case SPLIT_DAMAGE -> new Resolution(helpers-1,share(incoming,required,true),window,1);
+                case RELAY -> new Resolution(0,incoming,window*Math.sqrt(helpers),1);
+                case INTERRUPT -> new Resolution(0,incoming,window*1.35,1./Math.sqrt(helpers));
+                case LINK -> new Resolution(helpers-1,share(incoming,required,true),window*1.15,1);
+                case ESCORT -> new Resolution(0,incoming*.75,window*1.25,.85);
+                case ENRAGE -> new Resolution(0,incoming,window*1.2,.8);
+                default -> new Resolution(0,incoming,window,1);
+            };
+        }
         public double phaseSupport(double bossHealth, long elapsedSeconds) {
             if (elapsedSeconds < 0 || !(bossHealth >= 0 && bossHealth <= 1)) throw new IllegalArgumentException();
             double behind = bossHealth - Math.max(0, 1.0 - (double)elapsedSeconds / seconds);
-            return 1.0 + Math.clamp(behind, 0, .45) + (bossHealth <= .25 ? .12 : 0);
+            double assistance=switch(assist()){
+                case PLATES -> .03*(members-1)/members;
+                case SPLIT_DAMAGE -> bossHealth<=.5?.05:0;
+                case RELAY -> step>1?.08:0;
+                case INTERRUPT -> behind>0?.10:0;
+                case LINK -> bossHealth<=.75?.06:0;
+                case ESCORT -> elapsedSeconds>seconds/2?.09:0;
+                case ENRAGE -> bossHealth<=.25?.20:0;
+                default -> 0;
+            };
+            return 1.0 + Math.clamp(behind, 0, .45) + (bossHealth <= .25 ? .12 : 0) + assistance;
         }
     }
 

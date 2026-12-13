@@ -868,6 +868,10 @@ public final class Session {
     this.txFrames.incrementAndGet();
   }
 
+  public long receivedBytes() { return this.rxBytes.get(); }
+  public long sentBytes() { return this.txBytes.get(); }
+  public long receivedFrames() { return this.rxFrames.get(); }
+
   public String stats() {
     return String.format("rx=%dB/%d\u5e27 tx=%dB/%d\u5e27", this.rxBytes.get(), this.rxFrames.get(), this.txBytes.get(), this.txFrames.get());
   }

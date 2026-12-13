@@ -14,6 +14,7 @@ public final class Locale {
   private static final Logger log = LoggerFactory.getLogger(Locale.class);
   private static volatile Map<String, String> MAP = Map.of();
   private static volatile boolean loaded;
+  private static volatile String deferredRoot;
   private static volatile java.util.concurrent.CountDownLatch loadingLatch;
 
   private Locale() {
@@ -21,6 +22,11 @@ public final class Locale {
 
   public static synchronized void preloadAsync(String root) {
     if (loaded || loadingLatch != null) return;
+    // Live sessions read localized, imported database columns. Only a locale user needs this table.
+    if (Boolean.getBoolean("jfzr.p9.eco")) {
+      deferredRoot = root;
+      return;
+    }
     var latch = new java.util.concurrent.CountDownLatch(1);
     loadingLatch = latch;
     Thread worker = new Thread(() -> {
@@ -32,6 +38,8 @@ public final class Locale {
   }
 
   private static void awaitLoaded() {
+    String root = deferredRoot;
+    if (!loaded && root != null) load(root);
     var latch = loadingLatch;
     if (latch == null) return;
     boolean interrupted = false;
@@ -46,7 +54,7 @@ public final class Locale {
     for (;;) {
       synchronized (Locale.class) {
         if (loaded) return;
-        if (loadingLatch == null) { loadSync(root); return; }
+        if (loadingLatch == null) { loadSync(root); deferredRoot = null; return; }
       }
       awaitLoaded();
     }

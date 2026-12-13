@@ -1,0 +1,34 @@
+package org.jfzr.admin;
+
+import java.util.*;
+import java.util.concurrent.*;
+import org.jfzr.data.Database;
+
+/** Values are scoped to a Database and remain neutral unless the opt-in admin plane is active. */
+public final class ServerTuning {
+    private static final Map<Database,ServerTuning> ACTIVE=Collections.synchronizedMap(new WeakHashMap<>());
+    static final Map<String,Double> DEFAULT=Map.ofEntries(Map.entry("experience",1.),Map.entry("gold",1.),
+            Map.entry("drop",1.),Map.entry("enhance",1.),Map.entry("raid",1.),Map.entry("water",1.),
+            Map.entry("fishing",1.),Map.entry("fatigue",0.),Map.entry("observe",30.),Map.entry("correct",60.),
+            Map.entry("quarantine",85.),Map.entry("suspend",100.),Map.entry("enforce",1.));
+    final Map<String,Double> values=new ConcurrentHashMap<>(DEFAULT);
+    final Map<Long,Long> mutes=new ConcurrentHashMap<>();
+    public static boolean silenced(Database db,long role){
+        var t=ACTIVE.get(db);return t!=null && t.mutes.getOrDefault(role,0L)>AdminSupport.now();
+    }
+    public static double factor(Database db,String name){
+        var v=ACTIVE.get(db);return v==null?DEFAULT.getOrDefault(name,1.):v.values.getOrDefault(name,1.);
+    }
+    static void bind(Database db,ServerTuning tuning){ACTIVE.put(db,tuning);}
+    static void remove(Database db){ACTIVE.remove(db);}
+    void validate(String key,double v){
+        AdminSupport.check(DEFAULT.containsKey(key) && Double.isFinite(v),"setting");
+        if(List.of("water","fishing","fatigue","enforce").contains(key))AdminSupport.check(v==0 || v==1,"toggle");
+        else if(List.of("observe","correct","quarantine","suspend").contains(key)){
+            var copy=new HashMap<>(values);copy.put(key,v);
+            AdminSupport.check(copy.get("observe")>0 && copy.get("observe")<copy.get("correct")
+                    && copy.get("correct")<copy.get("quarantine") && copy.get("quarantine")<copy.get("suspend")
+                    && copy.get("suspend")<=1000,"threshold_order");
+        }else AdminSupport.check(v>=.1 && v<=5,"multiplier");
+    }
+}

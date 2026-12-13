@@ -138,6 +138,38 @@ public final class SaveGuardianService implements AutoCloseable {
         }
     }
 
+    /** Verify exactly one sealed snapshot, with no installation, temporary file or live DB access. */
+    public record Inspection(int blocks,long bytes,String sha256){}
+    public static Inspection inspect(Path database,String name)throws Exception{
+        if(!name.matches("[0-9]{16}-[0-9a-f]{64}[.]idx"))throw new IllegalArgumentException("snapshot_id");
+        Path root=database.resolveSibling(database.getFileName()+".guard");
+        if(!Files.isDirectory(root,LinkOption.NOFOLLOW_LINKS))throw new IllegalArgumentException("snapshot_root");
+        Path manifest=root.resolve(name);
+        byte[] index=checkedRead(manifest,16_777_216);
+        if(!name.endsWith(hash(index)+".idx"))throw new IllegalArgumentException("snapshot_index");
+        String[] ids=new String(index,java.nio.charset.StandardCharsets.US_ASCII).split("\n",-1);
+        long size=0;
+        var digest=MessageDigest.getInstance("SHA-256");
+        var format=java.util.regex.Pattern.compile("[0-9a-f]{64}");
+        for(int i=0;i<ids.length;i++){
+            if(!format.matcher(ids[i]).matches())throw new IllegalArgumentException("snapshot_entry");
+            byte[] block=checkedRead(root.resolve(ids[i]+".blk"),CHUNK);
+            if((i+1<ids.length && block.length!=CHUNK) || !ids[i].equals(hash(block)))
+                throw new IllegalArgumentException("snapshot_block");
+            digest.update(block);size+=block.length;
+        }
+        if(!Files.isRegularFile(manifest,LinkOption.NOFOLLOW_LINKS))throw new IllegalArgumentException("rotated");
+        return new Inspection(ids.length,size,HexFormat.of().formatHex(digest.digest()));
+    }
+    private static byte[] checkedRead(Path file,int maximum)throws java.io.IOException{
+        if(!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))throw new IllegalArgumentException("missing_chunk");
+        try(var in=Files.newInputStream(file,LinkOption.NOFOLLOW_LINKS)){
+            byte[] bytes=in.readNBytes(maximum+1);
+            if(bytes.length==0 || bytes.length>maximum)throw new IllegalArgumentException("snapshot_size");
+            return bytes;
+        }
+    }
+
     private List<String> verifyIndex(Path manifest) throws Exception {
         if (Files.isSymbolicLink(manifest) || Files.size(manifest) > 16_777_216
                 || !manifest.toString().endsWith(hash(Files.readAllBytes(manifest)) + ".idx"))

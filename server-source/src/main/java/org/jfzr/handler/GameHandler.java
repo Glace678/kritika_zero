@@ -160,7 +160,16 @@ public final class GameHandler implements StageHandler {
   private static final int QUEST_STATE_CONTAINER_TAG = 52878;
   private static final int NPC_FRAME_SERIAL_OFF = 58;
 
+  private final org.jfzr.net.aoi.SpatialAoiGrid.Scenes aoi=Boolean.getBoolean("jfzr.p9.aoi")
+      ?new org.jfzr.net.aoi.SpatialAoiGrid.Scenes():null;
+
+  private final org.jfzr.admin.SqliteWriteBatchEngine endgameLane;
   public GameHandler(GameContext var1) {
+    this(var1,null);
+  }
+
+  public GameHandler(GameContext var1,org.jfzr.admin.SqliteWriteBatchEngine lane) {
+    this.endgameLane=lane;
     this.ctx = var1;
     this.features = var1.features();
     this.inventoryActions = new InventoryActions(var1);
@@ -214,10 +223,11 @@ public final class GameHandler implements StageHandler {
   }
 
   private void handlePacket(Session var1, Packet var2) {
-    if (org.jfzr.feature.Phase9GameplayRouter.handle(this.ctx, var1, var2)) return;
+    if (org.jfzr.feature.Phase9GameplayRouter.handle(this.ctx, var1, var2, endgameLane)) return;
     if (org.jfzr.feature.P4FeatureRouter.handle(this.ctx, var1, var2)) return;
     if(!var1.villageEntry()&&org.jfzr.protocol.LootPositionCodec.supports(var2.opcode()))var1.stageRoom().combat().observeMotion(var1,var2);
     VillageReturnSync.notePosition(var1, var2);
+    if(aoi!=null)aoi.update(var1);
     MonsterLootSync.notePosition(var1, var2);
     if (org.jfzr.game.EnhanceSync.handle(this.ctx,var1,var2)) return;
     if (org.jfzr.game.TownShopSync.handle(this.ctx,var1,var2)) return;
@@ -1854,7 +1864,8 @@ public final class GameHandler implements StageHandler {
     RoleBusinessFrames var2 = new RoleBusinessFrames(this.ctx);
     ArrayList var3 = new ArrayList();
 
-    for (Session var5 : this.ctx.sessions().byStage(Stage.GAME)) {
+    for (Session var5 : aoi==null ? this.ctx.sessions().byStage(Stage.GAME)
+        : aoi.candidates(var1,this.ctx.sessions())) {
       if (var5 != var1
         && var5.channel().isActive()
         && var5.identityFrameSent()
@@ -2480,6 +2491,7 @@ public final class GameHandler implements StageHandler {
 
   @Override
   public void onDisconnect(Session var1) {
+    if(aoi!=null && var1!=null)aoi.forget(var1);
     if (var1 != null) var1.leaveStageRoom();
     log.info("[Game] \u65ad\u5f00 {}", var1);
     if (var1 != null && var1.characterId() > 0) {
