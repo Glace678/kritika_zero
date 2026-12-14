@@ -392,6 +392,9 @@ public final class GameHandler implements StageHandler {
       case 61406 -> this.questSync.updateNotice(clientSession, packet.body());
       case 65175 -> this.onStageLoadRequest(clientSession, packet);
       case 65242 -> this.onSkillBarChange(clientSession, packet);
+      // P12: structured combat report decode; record semantics, no reply frames.
+      case 1201, 12148, 18750, 36796 ->
+          org.jfzr.feature.P12CombatReports.handle(this.ctx, clientSession, packet);
       default -> noteUnroutedInput(packet);
     }
   }

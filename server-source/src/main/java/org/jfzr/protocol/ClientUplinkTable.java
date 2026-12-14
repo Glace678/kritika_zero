@@ -350,5 +350,688 @@ public final class ClientUplinkTable {
     put(48911, 0, "ToServer::BuffSystem::_AddBuffFloor", "P12 record-only add buff floor");
     put(4372, 0, "ToServer::BuffSystem::ChangeBuffFloorEffect", "P12 record-only change buff floor effect");
     put(32596, 0, "ToServer::DeadlySkillSystem::DeadlySkillFullGaugeChanged", "P12 record-only deadly gauge full");
+    put(18750, 0, "ToServer::StatusSystem::Damage", "P12 structured record, no reply");
+    put(36796, 0, "ToServer::StatusSystem::Heal", "P12 structured record, no reply");
+    put(12148, 0, "ToServer::StatusSystem::ChangeHpResults", "P12 record, no reply");
+    put(1201, 0, "ToServer::StatusSystem::ChangeMpResults", "P12 record, no reply");
+    put(
+        843,
+        0,
+        "ToServer::AutoBattleSystem::SelectCard",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        11970,
+        0,
+        "ToServer::AutoBattleSystem::CardPositioningEnded",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        12808,
+        0,
+        "ToServer::AutoBattleSystem::SelectCardFinished",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        18721,
+        0,
+        "ToServer::AutoBattleSystem::GetRoomList",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        24930,
+        0,
+        "ToServer::AutoBattleSystem::KickPlayer",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        28663,
+        0,
+        "ToServer::AutoBattleSystem::TeleportToVillage",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        36605,
+        0,
+        "ToServer::AutoBattleSystem::LeaveRoom",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        37576,
+        0,
+        "ToServer::AutoBattleSystem::ChangeCardPosition",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        41942,
+        0,
+        "ToServer::AutoBattleSystem::ChangeReadyState",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        52768,
+        0,
+        "ToServer::AutoBattleSystem::CreateRoom",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        53537,
+        0,
+        "ToServer::AutoBattleSystem::StartNextRound",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        55083,
+        0,
+        "ToServer::AutoBattleSystem::BattleCountDownEnded",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        56781,
+        0,
+        "ToServer::AutoBattleSystem::EndBattle",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        60202,
+        0,
+        "ToServer::AutoBattleSystem::JoinRoom",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        60251,
+        0,
+        "ToServer::AutoBattleSystem::StartingCountDownEnded",
+        "P12 exempt_absent_feature: no auto-battle channels offlin...");
+    put(
+        12450,
+        0,
+        "ToServer::BettingSystem::RequestBetting",
+        "P12 exempt_absent_feature: no offline bookmaker events; u...");
+    put(
+        43863,
+        0,
+        "ToServer::BettingSystem::RequestBettingReward",
+        "P12 exempt_absent_feature: no offline bookmaker events; u...");
+    put(
+        48361,
+        0,
+        "ToServer::BettingSystem::GetBettingInfo",
+        "P12 exempt_absent_feature: no offline bookmaker events; u...");
+    put(
+        53555,
+        0,
+        "ToServer::BettingSystem::RequestGuildCompetitionBettingInfo",
+        "P12 exempt_absent_feature: no offline bookmaker events; u...");
+    put(
+        7705,
+        0,
+        "ToServer::GuildExpeditionSystem::RequestMyGuildExpeditionStageRecordList",
+        "P12 exempt_absent_feature: no offline guild expedition; p...");
+    put(
+        10099,
+        0,
+        "ToServer::GuildExpeditionSystem::RequestGuildExpeditionMyRankList",
+        "P12 exempt_absent_feature: no offline guild expedition; p...");
+    put(
+        28261,
+        0,
+        "ToServer::GuildExpeditionSystem::RequestGuildExpeditionMyRankInfo",
+        "P12 exempt_absent_feature: no offline guild expedition; p...");
+    put(
+        54874,
+        0,
+        "ToServer::GuildExpeditionSystem::RequestGuildExpeditionStageTopRecordList",
+        "P12 exempt_absent_feature: no offline guild expedition; p...");
+    put(
+        7511,
+        0,
+        "ToServer::LuckyNumbersSystem::ChangeMyLuckyNumber",
+        "P12 exempt_absent_feature: no offline draw events; preced...");
+    put(
+        9292,
+        0,
+        "ToServer::LuckyNumbersSystem::Draw",
+        "P12 exempt_absent_feature: no offline draw events; preced...");
+    put(
+        17099,
+        0,
+        "ToServer::LuckyNumbersSystem::DrawLuckyLantern",
+        "P12 exempt_absent_feature: no offline draw events; preced...");
+    put(
+        22515,
+        0,
+        "ToServer::LuckyNumbersSystem::LuckyNumbersEventExpired",
+        "P12 exempt_absent_feature: no offline draw events; preced...");
+    put(
+        23004,
+        0,
+        "ToServer::LuckyNumbersSystem::GetLuckyNumbersRankInfo",
+        "P12 exempt_absent_feature: no offline draw events; preced...");
+    put(
+        49502,
+        0,
+        "ToServer::LuckyNumbersSystem::FixAffixBoard",
+        "P12 exempt_absent_feature: no offline draw events; preced...");
+    put(
+        51751,
+        0,
+        "ToServer::LuckyNumbersSystem::GetLuckyLanternRankInfo",
+        "P12 exempt_absent_feature: no offline draw events; preced...");
+    put(
+        52546,
+        0,
+        "ToServer::LuckyNumbersSystem::RerollAffixBoard",
+        "P12 exempt_absent_feature: no offline draw events; preced...");
+    put(
+        671,
+        0,
+        "ToServer::PartyMiniGameSystem::Start",
+        "P12 exempt_absent_feature: mini-game parties need other p...");
+    put(
+        25534,
+        0,
+        "ToServer::PartyMiniGameSystem::Action",
+        "P12 exempt_absent_feature: mini-game parties need other p...");
+    put(
+        29585,
+        0,
+        "ToServer::PartyMiniGameSystem::GoalEventStage",
+        "P12 exempt_absent_feature: mini-game parties need other p...");
+    put(
+        32907,
+        0,
+        "ToServer::PartyMiniGameSystem::AutoMatching",
+        "P12 exempt_absent_feature: mini-game parties need other p...");
+    put(
+        33384,
+        0,
+        "ToServer::PartyMiniGameSystem::Ready",
+        "P12 exempt_absent_feature: mini-game parties need other p...");
+    put(
+        34343,
+        0,
+        "ToServer::PartyMiniGameSystem::SelectMode",
+        "P12 exempt_absent_feature: mini-game parties need other p...");
+    put(
+        47213,
+        0,
+        "ToServer::PartyMiniGameSystem::EndEventStage",
+        "P12 exempt_absent_feature: mini-game parties need other p...");
+    put(
+        2095,
+        0,
+        "ToServer::PartySystem::RequestCreateParty",
+        "P12 exempt_absent_feature: parties need other players; so...");
+    put(
+        8931,
+        0,
+        "ToServer::PartySystem::ChangePartyEnterWaitingState",
+        "P12 exempt_absent_feature: parties need other players; so...");
+    put(12927, 0, "ToServer::PartySystem::Invite", "P12 exempt_absent_feature: parties need other players; so...");
+    put(
+        16483,
+        0,
+        "ToServer::PartySystem::RequestMyPartyInfo",
+        "P12 exempt_absent_feature: parties need other players; so...");
+    put(
+        16967,
+        0,
+        "ToServer::PartySystem::StartPartyEnterWaiting",
+        "P12 exempt_absent_feature: parties need other players; so...");
+    put(17232, 0, "ToServer::PartySystem::Accept", "P12 exempt_absent_feature: parties need other players; so...");
+    put(
+        28376,
+        0,
+        "ToServer::PartySystem::RequestChangePartyInfo",
+        "P12 exempt_absent_feature: parties need other players; so...");
+    put(
+        28619,
+        0,
+        "ToServer::PartySystem::RequestJoinParty",
+        "P12 exempt_absent_feature: parties need other players; so...");
+    put(
+        30674,
+        0,
+        "ToServer::PartySystem::AcceptJoinParty",
+        "P12 exempt_absent_feature: parties need other players; so...");
+    put(
+        33170,
+        0,
+        "ToServer::PartySystem::RequestPlayerListForInvite",
+        "P12 exempt_absent_feature: parties need other players; so...");
+    put(34420, 0, "ToServer::PartySystem::Kick", "P12 exempt_absent_feature: parties need other players; so...");
+    put(
+        34578,
+        0,
+        "ToServer::PartySystem::ChangeLeader",
+        "P12 exempt_absent_feature: parties need other players; so...");
+    put(
+        41259,
+        0,
+        "ToServer::PartySystem::CancelPartyEnterWaiting",
+        "P12 exempt_absent_feature: parties need other players; so...");
+    put(
+        49178,
+        0,
+        "ToServer::PartySystem::RequestPartyInfoList",
+        "P12 exempt_absent_feature: parties need other players; so...");
+    put(
+        50081,
+        0,
+        "ToServer::PartySystem::RequestPartyInfo",
+        "P12 exempt_absent_feature: parties need other players; so...");
+    put(
+        59905,
+        0,
+        "ToServer::PartySystem::StepInWarpGate",
+        "P12 exempt_absent_feature: parties need other players; so...");
+    put(61622, 0, "ToServer::PartySystem::Leave", "P12 exempt_absent_feature: parties need other players; so...");
+    put(
+        859,
+        0,
+        "ToServer::PvpSystem::CancelPvpTournamentPreliminaryMatching",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        1438,
+        0,
+        "ToServer::PvpSystem::RequestEntrySelect",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        2076,
+        0,
+        "ToServer::PvpSystem::RequestEntrySelectTimeOut",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        2176,
+        0,
+        "ToServer::PvpSystem::RequestLeaveRoom",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        2863,
+        0,
+        "ToServer::PvpSystem::RequestPvpTournamentParticipationInfo",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        2907,
+        0,
+        "ToServer::PvpSystem::RequestCreatePvpItem",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        4211,
+        0,
+        "ToServer::PvpSystem::RequestKick",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        4318,
+        0,
+        "ToServer::PvpSystem::RequestPvpTournamentRankingInfo",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        4838,
+        0,
+        "ToServer::PvpSystem::JoinGuildSiegeEntry",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        5245,
+        0,
+        "ToServer::PvpSystem::GetGuildSiegeBattleResult",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        6421,
+        0,
+        "ToServer::PvpSystem::RequestChangingLeader",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(8429, 0, "ToServer::PvpSystem::GiveUpPvp", "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        9794,
+        0,
+        "ToServer::PvpSystem::RefreshCurrentGuildSiegeState",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        9969,
+        0,
+        "ToServer::PvpSystem::RequestTeamBattleRoundStart",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        12788,
+        0,
+        "ToServer::PvpSystem::KickGuildSiegeEntry",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        14294,
+        0,
+        "ToServer::PvpSystem::RequestJoinRoom",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        14546,
+        0,
+        "ToServer::PvpSystem::RequestRoomList",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        16448,
+        0,
+        "ToServer::PvpSystem::JoinChannel",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        17069,
+        0,
+        "ToServer::PvpSystem::RequestJoinedRoomInfoForWatch",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        17367,
+        0,
+        "ToServer::PvpSystem::RequestPlayerListForInvite",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        20844,
+        0,
+        "ToServer::PvpSystem::RequestEntryShow",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        23311,
+        0,
+        "ToServer::PvpSystem::RequestAddScore",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        23727,
+        0,
+        "ToServer::PvpSystem::RequestPvpTournamentFinalsInfo",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        24768,
+        0,
+        "ToServer::PvpSystem::RequestPvpTournamentMatchList",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        26678,
+        0,
+        "ToServer::PvpSystem::RequestPvpTournamentRankingList",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        26775,
+        0,
+        "ToServer::PvpSystem::RequestPvpRankList",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(27587, 0, "ToServer::PvpSystem::StartPvp", "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        28515,
+        0,
+        "ToServer::PvpSystem::CancelApplyPvpTournament",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        29689,
+        0,
+        "ToServer::PvpSystem::RequestRevive",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        31865,
+        0,
+        "ToServer::PvpSystem::RequestReady",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        33935,
+        0,
+        "ToServer::PvpSystem::RequestMvp",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        34710,
+        0,
+        "ToServer::PvpSystem::RequestJoinChannel",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        34971,
+        0,
+        "ToServer::PvpSystem::JoinPvpTournamentFinalsRoom",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        35799,
+        0,
+        "ToServer::PvpSystem::RequestChangeRoomInfo",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        36066,
+        0,
+        "ToServer::PvpSystem::RequestChannelList",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        37369,
+        0,
+        "ToServer::PvpSystem::RequestChangeListType",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        38105,
+        0,
+        "ToServer::PvpSystem::JoinPvpTournamentPreliminaryMatching",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        38422,
+        0,
+        "ToServer::PvpSystem::ReturnChannel",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        41150,
+        0,
+        "ToServer::PvpSystem::RequestReturnRoom",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        42803,
+        0,
+        "ToServer::PvpSystem::LeaveGuildSiegeEntry",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        42917,
+        0,
+        "ToServer::PvpSystem::RequestScoreBoard",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        43304,
+        0,
+        "ToServer::PvpSystem::ChangeSlowDestroyRatio",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        44213,
+        0,
+        "ToServer::PvpSystem::RequestInvitePlayer",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        46393,
+        0,
+        "ToServer::PvpSystem::RequestReturnChannel",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        50283,
+        0,
+        "ToServer::PvpSystem::ApplyPvpTournament",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        51073,
+        0,
+        "ToServer::PvpSystem::JoinGuildSiege",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        53624,
+        0,
+        "ToServer::PvpSystem::RequestCreateRoom",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        57082,
+        0,
+        "ToServer::PvpSystem::RequestPvpTournamentParticipationReward",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        57358,
+        0,
+        "ToServer::PvpSystem::RequestPvpTournamentFinalsRoomInfo",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        59605,
+        0,
+        "ToServer::PvpSystem::RequestSlotClose",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        60404,
+        0,
+        "ToServer::PvpSystem::CountdownEnd",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        61961,
+        0,
+        "ToServer::PvpSystem::WinSubstage",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        62466,
+        0,
+        "ToServer::PvpSystem::RequestTrial",
+        "P12 exempt_absent_feature: pvp needs opponents; uplink pr...");
+    put(
+        6847,
+        0,
+        "ToServer::RaidSystem::RefreshWorldBoss",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        13914,
+        0,
+        "ToServer::RaidSystem::RaidFail",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        17278,
+        0,
+        "ToServer::RaidSystem::UpdateAllRaidStageState",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        17460,
+        0,
+        "ToServer::RaidSystem::UnregisterJoinRaidRequester",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        18177,
+        0,
+        "ToServer::RaidSystem::KickMemberFromRaid",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        18702,
+        0,
+        "ToServer::RaidSystem::InviteJoinRaidRequester",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        21343,
+        0,
+        "ToServer::RaidSystem::LeaveWaitingVillage",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        21853,
+        0,
+        "ToServer::RaidSystem::AutoJoinDelayMember",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        22405,
+        0,
+        "ToServer::RaidSystem::RequestJoinRaidList",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        22512,
+        0,
+        "ToServer::RaidSystem::UpdateRaidMemberInfo",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        22947,
+        0,
+        "ToServer::RaidSystem::EditRaid",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        26714,
+        0,
+        "ToServer::RaidSystem::CreateRaid",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        27466,
+        0,
+        "ToServer::RaidSystem::AnswerJoinRaidRequester",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        29246,
+        0,
+        "ToServer::RaidSystem::CancelKickMemberFromRaid",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        34139,
+        0,
+        "ToServer::RaidSystem::SetRaidParty",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        37624,
+        0,
+        "ToServer::RaidSystem::RequestJoinRaid",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        38896,
+        0,
+        "ToServer::RaidSystem::AnswerKickMemberFromRaid",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        41248,
+        0,
+        "ToServer::RaidSystem::JoinWaitingVillage",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        41335,
+        0,
+        "ToServer::RaidSystem::RequestRaidList",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        47891,
+        0,
+        "ToServer::RaidSystem::RegisterJoinRaidList",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        50425,
+        0,
+        "ToServer::RaidSystem::RequestStartRaid",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        51811,
+        0,
+        "ToServer::RaidSystem::LeaveRaid",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        54748,
+        0,
+        "ToServer::RaidSystem::ChangeLeader",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        55759,
+        0,
+        "ToServer::RaidSystem::RemoveTimeoutMembers",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        58656,
+        0,
+        "ToServer::RaidSystem::RegisterJoinRaidRequester",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        61963,
+        0,
+        "ToServer::RaidSystem::RequestRaidSimpleInfo",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        64728,
+        0,
+        "ToServer::RaidSystem::ChangeRaidReadyState",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        64838,
+        0,
+        "ToServer::RaidSystem::AnswerJoinRaid",
+        "P12 exempt_absent_feature: raids need a party; solo offli...");
+    put(
+        16654,
+        0,
+        "ToServer::TradeSystem::PutGold",
+        "P12 exempt_absent_feature: trade needs a partner; solo of...");
+    put(
+        20485,
+        0,
+        "ToServer::TradeSystem::SecondConfirm",
+        "P12 exempt_absent_feature: trade needs a partner; solo of...");
+    put(
+        32683,
+        0,
+        "ToServer::TradeSystem::PutItem",
+        "P12 exempt_absent_feature: trade needs a partner; solo of...");
+    put(37344, 0, "ToServer::TradeSystem::Cancel", "P12 exempt_absent_feature: trade needs a partner; solo of...");
+    put(42545, 0, "ToServer::TradeSystem::Answer", "P12 exempt_absent_feature: trade needs a partner; solo of...");
+    put(
+        54652,
+        0,
+        "ToServer::TradeSystem::FirstConfirm",
+        "P12 exempt_absent_feature: trade needs a partner; solo of...");
+    put(64968, 0, "ToServer::TradeSystem::Begin", "P12 exempt_absent_feature: trade needs a partner; solo of...");
   }
 }
