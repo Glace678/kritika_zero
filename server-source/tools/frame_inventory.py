@@ -29,7 +29,7 @@ FRAME_HEADER = (
 
 
 def rows(path):
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         if line and not line.startswith("#"):
             yield line.split("\t")
 
@@ -69,10 +69,10 @@ def catalog_routes(source):
 
 
 def selected_roles():
-    source = (PROTOCOL / "RolePartialNativeCodec.java").read_text()
+    source = (PROTOCOL / "RolePartialNativeCodec.java").read_text(encoding="utf-8")
     declarations = re.search(r"OPCODES\s*=\s*Set\.of\((.*?)\);", source, re.S)[1]
     role = set(map(int, re.findall(r"\d+", declarations)))
-    helpers = (PROTOCOL / "RoleBusinessFrames.java").read_text()
+    helpers = (PROTOCOL / "RoleBusinessFrames.java").read_text(encoding="utf-8")
     supports = helpers.split("boolean supports(", 1)[1].split("}", 1)[0]
     role.update(map(int, re.findall(r"\d+", supports.split("Set.of(", 1)[1].split(")", 1)[0])))
     return role
@@ -114,7 +114,7 @@ def classify_ordinary(opcode, native, scalar, structured, explicit, suppressed, 
     if structured is not None:
         return "structured absent-state shape; values require business review"
     if opcode == 7641 and native.endswith("::StageSystem::CreatePlayer"):
-        sender = (SRC / "java/org/jfzr/handler/GameHandler.java").read_text()
+        sender = (SRC / "java/org/jfzr/handler/GameHandler.java").read_text(encoding="utf-8")
         if re.search(r"\bnew\s+Packet\(\s*7641\s*,", sender):
             return "dedicated actor-appearance sender outside the catalog"
     return "not classified; requires manual review"
@@ -173,7 +173,7 @@ def scheduled_rows(schedule, scalar, structured, source, policy, evidence):
 
 
 def uplink_rows():
-    script = (PROTOCOL / "ClientUplinkTable.java").read_text()
+    script = (PROTOCOL / "ClientUplinkTable.java").read_text(encoding="utf-8")
     registries = re.findall(r'\bput\(\s*(\d+)\s*,\s*([01])\s*,\s*"([^"]+)"', script)
     assert registries and len(registries) == len({entry[0] for entry in registries})
     return [
@@ -214,7 +214,7 @@ def generate(destination):
     schedule = list(rows(RESOURCES / "server_frame_schedule.tsv"))
     assert len({entry[0] for entry in schedule}) == len(schedule)
     scalar, structured = schemas()
-    source = (PROTOCOL / "ServerFrameCatalog.java").read_text()
+    source = (PROTOCOL / "ServerFrameCatalog.java").read_text(encoding="utf-8")
     policy, evidence = policy_evidence(source)
     scheduled = list(scheduled_rows(schedule, scalar, structured, source, policy, evidence))
     emit(destination / "scheduled-frames.tsv", FRAME_HEADER, scheduled)
@@ -222,7 +222,7 @@ def generate(destination):
     header = ("opcode", "table_disposition", "declared_name", "scope")
     emit(destination / "registered-uplinks.tsv", header, uplinks)
     result = summarize(schedule, scheduled, uplinks, evidence)
-    (destination / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
+    (destination / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result))
 
 
