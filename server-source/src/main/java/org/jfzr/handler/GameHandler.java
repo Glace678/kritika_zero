@@ -395,7 +395,11 @@ public final class GameHandler implements StageHandler {
       // P12: structured combat report decode; record semantics, no reply frames.
       case 1201, 12148, 18750, 36796 ->
           org.jfzr.feature.P12CombatReports.handle(this.ctx, clientSession, packet);
-      default -> noteUnroutedInput(packet);
+      default -> {
+        if (!org.jfzr.feature.P12WaveRouter.tryHandle(this.ctx, clientSession, packet)) {
+          noteUnroutedInput(packet);
+        }
+      }
     }
   }
 

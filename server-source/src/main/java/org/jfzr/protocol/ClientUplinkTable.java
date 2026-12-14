@@ -1033,5 +1033,14 @@ public final class ClientUplinkTable {
         "ToServer::TradeSystem::FirstConfirm",
         "P12 exempt_absent_feature: trade needs a partner; solo of...");
     put(64968, 0, "ToServer::TradeSystem::Begin", "P12 exempt_absent_feature: trade needs a partner; solo of...");
+    put(2123, 0, "ToServer::DevEnvSystem::UiMemoryProfile", "P12 dev_env_telemetry");
+    put(3041, 0, "ToServer::DevEnvSystem::TotalMemoryProfile", "P12 dev_env_telemetry");
+    put(3224, 0, "ToServer::DevEnvSystem::Cheat", "P12 dev_env_telemetry");
+    put(5721, 0, "ToServer::DevEnvSystem::LuaAndSoundMemoryProfile", "P12 dev_env_telemetry");
+    put(7390, 0, "ToServer::DevEnvSystem::FileBufferMemoryProfile", "P12 dev_env_telemetry");
+    put(21955, 0, "ToServer::DevEnvSystem::RequestWatchMode", "P12 dev_env_telemetry");
+    put(35026, 0, "ToServer::DevEnvSystem::CheatOptionList", "P12 dev_env_telemetry");
+    put(45274, 0, "ToServer::DevEnvSystem::CheatCommandList", "P12 dev_env_telemetry");
+    put(49955, 0, "ToServer::DevEnvSystem::CacheMemoryProfile", "P12 dev_env_telemetry");
   }
 }
