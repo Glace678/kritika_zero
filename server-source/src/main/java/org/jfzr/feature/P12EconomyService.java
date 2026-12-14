@@ -178,7 +178,9 @@ public final class P12EconomyService {
           P12StockSaveBridge.unregisterCashExchangeGoldAtomic(stateDao, characterId, orderId);
       if (stock.rejected()) {
         overrides.put("Result", 1);
-      } else if (!stock.applied()) {
+      } else if (stock.applied()) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      } else {
         stateDao.updateCashExchangeStatus(orderId, characterId, "CANCELLED");
       }
       overrides.put("OidCashExchange", orderId);
@@ -210,13 +212,19 @@ public final class P12EconomyService {
     long salePrice = 10L;
     if (body != null && body.length >= 4) {
       PacketReader reader = new PacketReader(body);
-      long parsedGold = reader.u32();
-      if (parsedGold > 0L) {
-        goldAmount = parsedGold;
+      int parsedGold = (int) reader.u32();
+      if (parsedGold <= 0) {
+        overrides.put("Result", 1);
+        return true;
       }
+      goldAmount = parsedGold;
       if (body.length >= 8) {
-        long parsedPrice = reader.u32();
-        salePrice = parsedPrice > 0L ? parsedPrice : Math.max(1L, goldAmount / 100L);
+        int parsedPrice = (int) reader.u32();
+        if (parsedPrice < 0) {
+          overrides.put("Result", 1);
+          return true;
+        }
+        salePrice = parsedPrice > 0 ? parsedPrice : Math.max(1L, goldAmount / 100L);
       } else {
         salePrice = Math.max(1L, goldAmount / 100L);
       }
@@ -227,6 +235,9 @@ public final class P12EconomyService {
     if (stock.rejected()) {
       overrides.put("Result", 1);
       return true;
+    }
+    if (stock.applied()) {
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     }
     long orderId =
         stock.applied()
@@ -257,8 +268,14 @@ public final class P12EconomyService {
     if (body != null && body.length >= 16) {
       PacketReader reader = new PacketReader(body);
       orderSerial = reader.u64();
-      goldAmount = reader.u32();
-      cashAmount = reader.u32();
+      int parsedGold = (int) reader.u32();
+      int parsedCash = (int) reader.u32();
+      if (parsedGold < 0 || parsedCash < 0) {
+        overrides.put("Result", 1);
+        return true;
+      }
+      goldAmount = parsedGold;
+      cashAmount = parsedCash;
     } else if (body != null && body.length >= 8) {
       orderSerial = new PacketReader(body).u64();
     }
@@ -267,6 +284,7 @@ public final class P12EconomyService {
         P12StockSaveBridge.buyCashExchangeGoldAtomic(
             stateDao, characterId, orderSerial, idemKey, cashAmount);
     if (stock.applied()) {
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       overrides.put("Result", 0);
       return true;
     }
@@ -274,10 +292,11 @@ public final class P12EconomyService {
       overrides.put("Result", 1);
       return true;
     }
-    boolean claimed = stateDao.claimIdempotencyKey(characterId, idemKey, "CashExchange.BuyGold");
-    if (claimed && orderSerial > 0L) {
-      stateDao.matchCashExchangeOrder(orderSerial);
+    if (orderSerial > 0L && stateDao.tryMatchExistingCashExchangeOrder(orderSerial) < 0) {
+      overrides.put("Result", 1);
+      return true;
     }
+    boolean claimed = stateDao.claimIdempotencyKey(characterId, idemKey, "CashExchange.BuyGold");
     overrides.put("Result", claimed ? 0 : 1);
     return true;
   }
@@ -298,7 +317,9 @@ public final class P12EconomyService {
         overrides.put("Result", 1);
         return true;
       }
-      if (!stock.applied()) {
+      if (stock.applied()) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      } else {
         stateDao.insertBettingTicket(characterId, 1, bettingType, stake);
       }
       overrides.put("Result", 0);
@@ -311,6 +332,9 @@ public final class P12EconomyService {
         overrides.put("IsSucceeded", false);
         overrides.put("Result", 1);
         return true;
+      }
+      if (stock.applied()) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       }
       overrides.put("IsSucceeded", true);
       stateDao.putPreference(characterId, "betting_last_reward", "CLAIMED");

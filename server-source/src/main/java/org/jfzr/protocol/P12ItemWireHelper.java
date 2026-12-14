@@ -41,6 +41,7 @@ public final class P12ItemWireHelper {
   public static final int FLAG_STAR_ENGRAVE = 0x0020;
   public static final int PROVEN_ITEM_FLAGS =
       FLAG_EXTEND | FLAG_PERIOD_OPTION | FLAG_TIER_ENCHANT | FLAG_TALISMAN | FLAG_STAR_ENGRAVE;
+  public static final int PROVEN_EXTEND_FLAGS = 4979695;
 
   private static final int ARRAY_TAG = P12BinaryWireCodec.ARRAY_TYPE_TAG;
   private static final int MAP_TAG = P12BinaryWireCodec.MAP_TYPE_TAG;
@@ -483,9 +484,10 @@ public final class P12ItemWireHelper {
 
   private static void writeStarEngraveBody(PacketWriter writer, StarEngraveData data) {
     writer.u32(Integer.toUnsignedLong(data.level()));
-    writer.u16(OpcodeHash.hash16("Pieces")).u16(MAP_TAG).u32(data.pieces().size());
+    Map<Integer, PieceInfo> pieces = data.pieces() == null ? Map.of() : data.pieces();
+    writer.u16(OpcodeHash.hash16("Pieces")).u16(MAP_TAG).u32(pieces.size());
     int index = 0;
-    for (Map.Entry<Integer, PieceInfo> entry : data.pieces().entrySet()) {
+    for (Map.Entry<Integer, PieceInfo> entry : pieces.entrySet()) {
       writer.u32(Integer.toUnsignedLong(entry.getKey()));
       writer.u16(P12BinaryWireCodec.mapValueTag16(index)).u16(TYPE_STAR_ENGRAVE);
       writer.u8(entry.getValue().active() ? 1 : 0);
@@ -509,6 +511,9 @@ public final class P12ItemWireHelper {
 
   private static void writeExtendDataBody(PacketWriter writer, ExtendData ext) {
     int flags = ext.flags();
+    if ((flags & ~PROVEN_EXTEND_FLAGS) != 0) {
+      throw new IllegalArgumentException("Unproven Item::ExtendData optional flags: " + flags);
+    }
     writer.u32(Integer.toUnsignedLong(flags)).u32(Integer.toUnsignedLong(ext.version()));
     if ((flags & 1) != 0) {
       writer.u32(Integer.toUnsignedLong(ext.unbindCount()));
@@ -573,6 +578,9 @@ public final class P12ItemWireHelper {
   private static ExtendData readTaggedExtend(PacketReader reader) {
     expectHeader(reader, "ExtendInfo", TYPE_EXTEND_DATA);
     int flags = (int) reader.u32();
+    if ((flags & ~PROVEN_EXTEND_FLAGS) != 0) {
+      throw new IllegalArgumentException("Unproven Item::ExtendData optional flags: " + flags);
+    }
     int version = (int) reader.u32();
     int unbind = (flags & 1) != 0 ? (int) reader.u32() : 0;
     int reid = (flags & 2) != 0 ? (int) reader.u32() : 0;
@@ -601,9 +609,10 @@ public final class P12ItemWireHelper {
 
   private static void writeIncreaseStatusList(
       PacketWriter writer, String fieldName, List<IncreaseStatus> items) {
-    writer.u16(OpcodeHash.hash16(fieldName)).u16(ARRAY_TAG).u32(items.size());
-    for (int index = 0; index < items.size(); index++) {
-      IncreaseStatus elem = items.get(index);
+    List<IncreaseStatus> safe = items == null ? List.of() : items;
+    writer.u16(OpcodeHash.hash16(fieldName)).u16(ARRAY_TAG).u32(safe.size());
+    for (int index = 0; index < safe.size(); index++) {
+      IncreaseStatus elem = safe.get(index);
       writer.u16(P12BinaryWireCodec.itemTag16(index)).u16(TYPE_INCREASE_STATUS);
       writeWstr(writer, elem.id());
       writeWstr(writer, elem.increaseType());
@@ -623,9 +632,10 @@ public final class P12ItemWireHelper {
 
   private static void writeEventOptions(
       PacketWriter writer, String fieldName, List<EventOption> items) {
-    writer.u16(OpcodeHash.hash16(fieldName)).u16(ARRAY_TAG).u32(items.size());
-    for (int index = 0; index < items.size(); index++) {
-      EventOption opt = items.get(index);
+    List<EventOption> safe = items == null ? List.of() : items;
+    writer.u16(OpcodeHash.hash16(fieldName)).u16(ARRAY_TAG).u32(safe.size());
+    for (int index = 0; index < safe.size(); index++) {
+      EventOption opt = safe.get(index);
       writer.u16(P12BinaryWireCodec.itemTag16(index)).u16(TYPE_EVENT_OPTION);
       writer.u32(Integer.toUnsignedLong(opt.hash()));
       writeWstr(writer, opt.skillId());
@@ -661,9 +671,10 @@ public final class P12ItemWireHelper {
   }
 
   private static void writeEssences(PacketWriter writer, String fieldName, List<EssenceData> list) {
-    writer.u16(OpcodeHash.hash16(fieldName)).u16(ARRAY_TAG).u32(list.size());
-    for (int index = 0; index < list.size(); index++) {
-      EssenceData elem = list.get(index);
+    List<EssenceData> safe = list == null ? List.of() : list;
+    writer.u16(OpcodeHash.hash16(fieldName)).u16(ARRAY_TAG).u32(safe.size());
+    for (int index = 0; index < safe.size(); index++) {
+      EssenceData elem = safe.get(index);
       writer.u16(P12BinaryWireCodec.itemTag16(index)).u16(TYPE_ESSENCE_DATA);
       writeWstr(writer, elem.id());
       writer.u32(Integer.toUnsignedLong(elem.limitMinLevelMinus()));
@@ -683,9 +694,10 @@ public final class P12ItemWireHelper {
 
   private static void writeEnchantsMap(
       PacketWriter writer, String fieldName, Map<Integer, EnchantData> map) {
-    writer.u16(OpcodeHash.hash16(fieldName)).u16(MAP_TAG).u32(map.size());
+    Map<Integer, EnchantData> safe = map == null ? Map.of() : map;
+    writer.u16(OpcodeHash.hash16(fieldName)).u16(MAP_TAG).u32(safe.size());
     int index = 0;
-    for (Map.Entry<Integer, EnchantData> entry : map.entrySet()) {
+    for (Map.Entry<Integer, EnchantData> entry : safe.entrySet()) {
       writer.u32(Integer.toUnsignedLong(entry.getKey()));
       writer.u16(P12BinaryWireCodec.mapValueTag16(index)).u16(TYPE_ENCHANT_DATA);
       writeEnchantDataBody(writer, entry.getValue());
@@ -705,8 +717,9 @@ public final class P12ItemWireHelper {
   }
 
   static void writeStringList(PacketWriter writer, String fieldName, List<String> values) {
-    writer.u16(OpcodeHash.hash16(fieldName)).u16(ARRAY_TAG).u32(values.size());
-    for (String text : values) {
+    List<String> safe = values == null ? List.of() : values;
+    writer.u16(OpcodeHash.hash16(fieldName)).u16(ARRAY_TAG).u32(safe.size());
+    for (String text : safe) {
       writeWstr(writer, text);
     }
   }
@@ -721,8 +734,9 @@ public final class P12ItemWireHelper {
   }
 
   static void writeStringMap(PacketWriter writer, String fieldName, Map<String, String> values) {
-    writer.u16(OpcodeHash.hash16(fieldName)).u16(MAP_TAG).u32(values.size());
-    for (Map.Entry<String, String> entry : values.entrySet()) {
+    Map<String, String> safe = values == null ? Map.of() : values;
+    writer.u16(OpcodeHash.hash16(fieldName)).u16(MAP_TAG).u32(safe.size());
+    for (Map.Entry<String, String> entry : safe.entrySet()) {
       writeWstr(writer, entry.getKey());
       writeWstr(writer, entry.getValue());
     }
@@ -739,8 +753,9 @@ public final class P12ItemWireHelper {
 
   static void writeStringFloatMap(
       PacketWriter writer, String fieldName, Map<String, Float> values) {
-    writer.u16(OpcodeHash.hash16(fieldName)).u16(MAP_TAG).u32(values.size());
-    for (Map.Entry<String, Float> entry : values.entrySet()) {
+    Map<String, Float> safe = values == null ? Map.of() : values;
+    writer.u16(OpcodeHash.hash16(fieldName)).u16(MAP_TAG).u32(safe.size());
+    for (Map.Entry<String, Float> entry : safe.entrySet()) {
       writeWstr(writer, entry.getKey());
       writer.f32(entry.getValue());
     }
@@ -757,8 +772,9 @@ public final class P12ItemWireHelper {
 
   static void writeStringIntMap(
       PacketWriter writer, String fieldName, Map<String, Integer> values) {
-    writer.u16(OpcodeHash.hash16(fieldName)).u16(MAP_TAG).u32(values.size());
-    for (Map.Entry<String, Integer> entry : values.entrySet()) {
+    Map<String, Integer> safe = values == null ? Map.of() : values;
+    writer.u16(OpcodeHash.hash16(fieldName)).u16(MAP_TAG).u32(safe.size());
+    for (Map.Entry<String, Integer> entry : safe.entrySet()) {
       writeWstr(writer, entry.getKey());
       writer.u32(Integer.toUnsignedLong(entry.getValue()));
     }
@@ -774,8 +790,9 @@ public final class P12ItemWireHelper {
   }
 
   static void writeIntIntMap(PacketWriter writer, String fieldName, Map<Integer, Integer> values) {
-    writer.u16(OpcodeHash.hash16(fieldName)).u16(MAP_TAG).u32(values.size());
-    for (Map.Entry<Integer, Integer> entry : values.entrySet()) {
+    Map<Integer, Integer> safe = values == null ? Map.of() : values;
+    writer.u16(OpcodeHash.hash16(fieldName)).u16(MAP_TAG).u32(safe.size());
+    for (Map.Entry<Integer, Integer> entry : safe.entrySet()) {
       writer.u32(Integer.toUnsignedLong(entry.getKey()));
       writer.u32(Integer.toUnsignedLong(entry.getValue()));
     }
@@ -812,7 +829,11 @@ public final class P12ItemWireHelper {
     if (raw[raw.length - 1] != 0 || raw[raw.length - 2] != 0) {
       throw new IllegalArgumentException("Unterminated wide string");
     }
-    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+    String decoded = new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+    if (decoded.indexOf('\0') >= 0) {
+      throw new IllegalArgumentException("Embedded NUL in wide string");
+    }
+    return decoded;
   }
 
   static boolean readBool(PacketReader reader) {

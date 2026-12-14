@@ -109,19 +109,28 @@ public final class P12ContentCatalogDao {
       return Optional.empty();
     }
     try (Connection connection = this.database.open()) {
-      if (tableExists(connection, "p12_content_item_price")) {
-        Optional<ItemPriceRecord> fromContent = queryContentItem(connection, itemId);
-        if (fromContent.isPresent()) {
-          return fromContent;
-        }
-      }
-      if (tableExists(connection, "ItemInfo")) {
-        return queryStockItem(connection, itemId);
-      }
-      return Optional.empty();
+      return findItemPriceInConnection(connection, itemId);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query item price for " + itemId, failure);
     }
+  }
+
+  /** Queries item pricing on an existing SQLite connection (safe inside write transactions). */
+  public static Optional<ItemPriceRecord> findItemPriceInConnection(
+      Connection connection, String itemId) throws SQLException {
+    if (connection == null || itemId == null || itemId.isBlank()) {
+      return Optional.empty();
+    }
+    if (tableExists(connection, "p12_content_item_price")) {
+      Optional<ItemPriceRecord> fromContent = queryContentItem(connection, itemId);
+      if (fromContent.isPresent()) {
+        return fromContent;
+      }
+    }
+    if (tableExists(connection, "ItemInfo")) {
+      return queryStockItem(connection, itemId);
+    }
+    return Optional.empty();
   }
 
   public OptionalLong findExpRequired(int level) {

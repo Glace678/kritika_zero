@@ -5,7 +5,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -26,6 +30,7 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
  */
 public final class P12StockSaveBridge {
   public static final String STOCK_SYNC_FLAG = "jfzr.p12.stockSync";
+  public static final String STOCK_GOLD_SYNC_KEY = "_p12StockGoldSync";
   private static final long PET_ADOPT_GOLD_COST = 500L;
   private static final long JEWEL_UPGRADE_GOLD_COST = 250L;
   private static final AtomicLong UID_SEQUENCE =
@@ -49,6 +54,11 @@ public final class P12StockSaveBridge {
     }
   }
 
+  /** One item entry decoded from binary {@code 0xFA1F ShopSystem::SellItems}. */
+  public record SellItemRequest(int tabCategory, int slotIndex, int count) {}
+
+  private record OwnedRow(long rowId, int tab, int slotIndex, long canonicalUid) {}
+
   public static boolean isEnabled() {
     return P12WaveRouter.isEnabled()
         && Boolean.parseBoolean(System.getProperty(STOCK_SYNC_FLAG, "false"));
@@ -57,6 +67,12 @@ public final class P12StockSaveBridge {
   /** Resolves a real 64-bit stock inventory UID from {@code (character_id, slot_index)}. */
   public static long resolveStockItemUidBySlot(
       P12WaveStateDao stateDao, int characterId, int slotIndex) {
+    return resolveStockItemUidBySlot(stateDao, characterId, -1, slotIndex);
+  }
+
+  /** Resolves a real 64-bit stock inventory UID from {@code (character_id, tab, slot_index)}. */
+  public static long resolveStockItemUidBySlot(
+      P12WaveStateDao stateDao, int characterId, int tabIndex, int slotIndex) {
     if (!isEnabled() || stateDao == null || characterId <= 0 || slotIndex < 0) {
       return -1L;
     }
@@ -64,12 +80,21 @@ public final class P12StockSaveBridge {
       if (!hasStockTable(connection, "character_inventory")) {
         return -1L;
       }
+      boolean filterTab = tabIndex >= 0 && hasColumn(connection, "character_inventory", "tab");
       String sql =
-          "SELECT id, item_serial, COALESCE(item_serial_hi, 0) FROM character_inventory "
-              + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 1";
+          filterTab
+              ? "SELECT id, item_serial, COALESCE(item_serial_hi, 0) FROM character_inventory "
+                  + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 1"
+              : "SELECT id, item_serial, COALESCE(item_serial_hi, 0) FROM character_inventory "
+                  + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 1";
       try (PreparedStatement statement = connection.prepareStatement(sql)) {
         statement.setInt(1, characterId);
-        statement.setInt(2, slotIndex);
+        if (filterTab) {
+          statement.setInt(2, tabIndex);
+          statement.setInt(3, slotIndex);
+        } else {
+          statement.setInt(2, slotIndex);
+        }
         try (ResultSet rows = statement.executeQuery()) {
           if (rows.next()) {
             long serial64 = (rows.getLong(3) << 32) | (rows.getLong(2) & 0xFFFFFFFFL);
@@ -139,8 +164,11 @@ public final class P12StockSaveBridge {
                 || !hasStockCharacter(connection, characterId)) {
               return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
             }
-            if (goldAmount <= 0L) {
-              throw new BusinessRejectionException("Gold amount must be positive");
+            if (goldAmount <= 0L
+                || goldAmount > Integer.MAX_VALUE
+                || !Float.isFinite(rate)
+                || rate <= 0.0F) {
+              throw new BusinessRejectionException("Invalid gold amount or exchange rate");
             }
             long nextGold = adjustCharacterWallet(connection, characterId, -goldAmount, 0L)[0];
             long orderId = insertExchangeOrder(connection, characterId, goldAmount, rate, nowMillis);
@@ -307,13 +335,25 @@ public final class P12StockSaveBridge {
    */
   public static StockActionResult sellInventoryItemAtomic(
       P12WaveStateDao stateDao, int characterId, int slotIndex) {
-    if (!isEnabled() || stateDao == null || characterId <= 0 || slotIndex < 0) {
+    if (slotIndex < 0) {
       return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
     }
-    if (!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)) {
+    return sellInventoryItemsAtomic(
+        stateDao, characterId, List.of(new SellItemRequest(-1, slotIndex, 0)));
+  }
+
+  /**
+   * Atomically sells one or more unequipped inventory slots decoded from {@code 0xFA1F SellItems}
+   * on the same SQLite write connection without opening nested connections.
+   */
+  public static StockActionResult sellInventoryItemsAtomic(
+      P12WaveStateDao stateDao, int characterId, List<SellItemRequest> items) {
+    if (!isEnabled() || stateDao == null || characterId <= 0) {
+      return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
+    }
+    if (items == null || items.isEmpty() || !P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
-    P12ContentCatalogDao catalogDao = new P12ContentCatalogDao(stateDao.database());
     long nowMillis = System.currentTimeMillis();
     try {
       return stateDao.runAtomic(
@@ -324,7 +364,7 @@ public final class P12StockSaveBridge {
                 || !hasStockCharacter(connection, characterId)) {
               return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
             }
-            return executeInventorySaleInTx(connection, catalogDao, characterId, slotIndex, nowMillis);
+            return executeInventoryBatchSaleInTx(connection, characterId, items, nowMillis);
           });
     } catch (BusinessRejectionException rejected) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
@@ -376,10 +416,18 @@ public final class P12StockSaveBridge {
     }
     long netDiaToB = diaA - (diaA / 20L);
     long netDiaToA = diaB - (diaB / 20L);
-    long deltaGoldA = Math.subtractExact(goldB, goldA);
-    long deltaGoldB = Math.subtractExact(goldA, goldB);
-    long deltaDiaA = Math.subtractExact(netDiaToA, diaA);
-    long deltaDiaB = Math.subtractExact(netDiaToB, diaB);
+    long deltaGoldA;
+    long deltaGoldB;
+    long deltaDiaA;
+    long deltaDiaB;
+    try {
+      deltaGoldA = Math.subtractExact(goldB, goldA);
+      deltaGoldB = Math.subtractExact(goldA, goldB);
+      deltaDiaA = Math.subtractExact(netDiaToA, diaA);
+      deltaDiaB = Math.subtractExact(netDiaToB, diaB);
+    } catch (ArithmeticException overflow) {
+      throw new BusinessRejectionException("Trade currency delta overflow");
+    }
     long[] walletA = readCharacterWallet(connection, partyA);
     long[] walletB = readCharacterWallet(connection, partyB);
     if (walletA[0] < goldA || walletA[1] < diaA || walletB[0] < goldB || walletB[1] < diaB) {
@@ -410,14 +458,15 @@ public final class P12StockSaveBridge {
     if (!hasStockTable(connection, "character_inventory")) {
       throw new BusinessRejectionException("character_inventory missing for item trade");
     }
+    boolean hasTab = hasColumn(connection, "character_inventory", "tab");
     Set<Long> beforeUidsA = loadCharacterInventoryUids(connection, partyA);
     Set<Long> beforeUidsB = loadCharacterInventoryUids(connection, partyB);
-    for (Long uid : itemsA) {
-      transferSingleItemInTx(connection, partyA, partyB, uid);
-    }
-    for (Long uid : itemsB) {
-      transferSingleItemInTx(connection, partyB, partyA, uid);
-    }
+    List<OwnedRow> outA = resolveOutgoingRows(connection, partyA, itemsA, hasTab);
+    List<OwnedRow> outB = resolveOutgoingRows(connection, partyB, itemsB, hasTab);
+    Map<Integer, Integer> slotsForA = planRecipientSlots(connection, partyB, outB, outA, hasTab);
+    Map<Integer, Integer> slotsForB = planRecipientSlots(connection, partyA, outA, outB, hasTab);
+    executePlannedMoves(connection, partyA, partyB, outA, slotsForA);
+    executePlannedMoves(connection, partyB, partyA, outB, slotsForB);
     Set<Long> afterUidsA = loadCharacterInventoryUids(connection, partyA);
     Set<Long> afterUidsB = loadCharacterInventoryUids(connection, partyB);
     if (!P12EconomyService.verifyUidConservation(beforeUidsA, beforeUidsB, afterUidsA, afterUidsB)) {
@@ -425,49 +474,99 @@ public final class P12StockSaveBridge {
     }
   }
 
-  private static void transferSingleItemInTx(
-      Connection connection, int fromCharId, int toCharId, long itemUid) throws SQLException {
-    long rowId = findOwnedUnequippedRowId(connection, fromCharId, itemUid);
-    if (rowId <= 0L) {
-      throw new BusinessRejectionException("Escrowed item UID not owned unequipped: " + itemUid);
+  private static List<OwnedRow> resolveOutgoingRows(
+      Connection connection, int ownerId, Set<Long> itemUids, boolean hasTab) throws SQLException {
+    List<OwnedRow> resolved = new ArrayList<>(itemUids.size());
+    Set<Long> seenRows = new HashSet<>();
+    for (Long uid : itemUids) {
+      OwnedRow row = findOwnedUnequippedRow(connection, ownerId, uid, hasTab);
+      if (row == null || !seenRows.add(row.rowId())) {
+        throw new BusinessRejectionException("Escrowed item UID not owned unequipped: " + uid);
+      }
+      resolved.add(row);
     }
-    int targetSlot = findFreeInventorySlot(connection, toCharId);
-    if (targetSlot < 0) {
-      throw new BusinessRejectionException("Recipient inventory full: " + toCharId);
+    return resolved;
+  }
+
+  private static Map<Integer, Integer> planRecipientSlots(
+      Connection connection,
+      int recipientId,
+      List<OwnedRow> recipientOutgoing,
+      List<OwnedRow> incoming,
+      boolean hasTab)
+      throws SQLException {
+    Set<Long> vacatedIds = new HashSet<>(recipientOutgoing.size() * 2);
+    for (OwnedRow out : recipientOutgoing) {
+      vacatedIds.add(out.rowId());
     }
+    Map<Integer, Set<Integer>> usedByTab = new HashMap<>();
+    Map<Integer, Integer> assignments = new HashMap<>(incoming.size() * 2);
+    for (int index = 0; index < incoming.size(); index++) {
+      int tabKey = hasTab ? incoming.get(index).tab() : 0;
+      Set<Integer> used = usedByTab.get(tabKey);
+      if (used == null) {
+        used = loadUsedSlots(connection, recipientId, tabKey, hasTab, vacatedIds);
+        usedByTab.put(tabKey, used);
+      }
+      int freeSlot = nextUnusedSlot(used);
+      if (freeSlot < 0) {
+        throw new BusinessRejectionException("Recipient inventory full: " + recipientId);
+      }
+      used.add(freeSlot);
+      assignments.put(index, freeSlot);
+    }
+    return assignments;
+  }
+
+  private static void executePlannedMoves(
+      Connection connection,
+      int fromCharId,
+      int toCharId,
+      List<OwnedRow> rows,
+      Map<Integer, Integer> targetSlots)
+      throws SQLException {
     String updateSql =
         "UPDATE character_inventory SET character_id = ?, slot_index = ?, slot_key = ? "
             + "WHERE id = ? AND character_id = ? AND equipped = 0";
-    try (PreparedStatement statement = connection.prepareStatement(updateSql)) {
-      statement.setInt(1, toCharId);
-      statement.setInt(2, targetSlot);
-      statement.setInt(3, InventoryDao.SLOT_KEY_BASE + targetSlot);
-      statement.setLong(4, rowId);
-      statement.setInt(5, fromCharId);
-      if (statement.executeUpdate() != 1) {
-        throw new BusinessRejectionException("Concurrent inventory modification on row " + rowId);
+    for (int index = 0; index < rows.size(); index++) {
+      OwnedRow row = rows.get(index);
+      int targetSlot = targetSlots.get(index);
+      try (PreparedStatement statement = connection.prepareStatement(updateSql)) {
+        statement.setInt(1, toCharId);
+        statement.setInt(2, targetSlot);
+        statement.setInt(3, InventoryDao.SLOT_KEY_BASE + targetSlot);
+        statement.setLong(4, row.rowId());
+        statement.setInt(5, fromCharId);
+        if (statement.executeUpdate() != 1) {
+          throw new BusinessRejectionException(
+              "Concurrent inventory modification on row " + row.rowId());
+        }
       }
     }
   }
 
-  private static long findOwnedUnequippedRowId(
-      Connection connection, int characterId, long itemUid) throws SQLException {
+  private static OwnedRow findOwnedUnequippedRow(
+      Connection connection, int characterId, long itemUid, boolean hasTab) throws SQLException {
     String sql =
-        "SELECT id, item_serial, COALESCE(item_serial_hi, 0) FROM character_inventory "
-            + "WHERE character_id = ? AND equipped = 0";
+        hasTab
+            ? "SELECT id, item_serial, COALESCE(item_serial_hi, 0), COALESCE(tab, 0), slot_index "
+                + "FROM character_inventory WHERE character_id = ? AND equipped = 0"
+            : "SELECT id, item_serial, COALESCE(item_serial_hi, 0), 0, slot_index "
+                + "FROM character_inventory WHERE character_id = ? AND equipped = 0";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       try (ResultSet rows = statement.executeQuery()) {
         while (rows.next()) {
           long rowId = rows.getLong(1);
           long serial64 = (rows.getLong(3) << 32) | (rows.getLong(2) & 0xFFFFFFFFL);
-          if (serial64 == itemUid || rowId == itemUid) {
-            return rowId;
+          long canonicalUid = serial64 != 0L ? serial64 : rowId;
+          if (canonicalUid == itemUid) {
+            return new OwnedRow(rowId, rows.getInt(4), rows.getInt(5), canonicalUid);
           }
         }
       }
     }
-    return -1L;
+    return null;
   }
 
   private static Set<Long> loadCharacterInventoryUids(Connection connection, int characterId)
@@ -488,18 +587,33 @@ public final class P12StockSaveBridge {
     return uids;
   }
 
-  private static int findFreeInventorySlot(Connection connection, int characterId)
+  private static Set<Integer> loadUsedSlots(
+      Connection connection, int characterId, int tab, boolean hasTab, Set<Long> excludeRowIds)
       throws SQLException {
     Set<Integer> used = new HashSet<>();
-    String sql = "SELECT slot_index FROM character_inventory WHERE character_id = ? AND equipped = 0";
+    String sql =
+        hasTab
+            ? "SELECT id, slot_index FROM character_inventory "
+                + "WHERE character_id = ? AND tab = ? AND equipped = 0"
+            : "SELECT id, slot_index FROM character_inventory "
+                + "WHERE character_id = ? AND equipped = 0";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
+      if (hasTab) {
+        statement.setInt(2, tab);
+      }
       try (ResultSet rows = statement.executeQuery()) {
         while (rows.next()) {
-          used.add(rows.getInt(1));
+          if (!excludeRowIds.contains(rows.getLong(1))) {
+            used.add(rows.getInt(2));
+          }
         }
       }
     }
+    return used;
+  }
+
+  private static int nextUnusedSlot(Set<Integer> used) {
     for (int slot = 0; slot < InventoryDao.SLOT_COUNT; slot++) {
       if (!used.contains(slot)) {
         return slot;
@@ -508,48 +622,139 @@ public final class P12StockSaveBridge {
     return -1;
   }
 
-  private static StockActionResult executeInventorySaleInTx(
-      Connection connection,
-      P12ContentCatalogDao catalogDao,
-      int characterId,
-      int slotIndex,
-      long nowMillis)
+  private static StockActionResult executeInventoryBatchSaleInTx(
+      Connection connection, int characterId, List<SellItemRequest> items, long nowMillis)
       throws SQLException {
+    boolean hasTab = hasColumn(connection, "character_inventory", "tab");
+    long totalGold = 0L;
+    for (SellItemRequest req : items) {
+      long pieceGold = executeSingleSlotSaleInTx(connection, characterId, req, hasTab);
+      try {
+        totalGold = Math.addExact(totalGold, pieceGold);
+      } catch (ArithmeticException overflow) {
+        throw new BusinessRejectionException("Batch sale gold overflow");
+      }
+    }
+    long nextGold = adjustCharacterWallet(connection, characterId, totalGold, 0L)[0];
+    incrementProgressionInTx(
+        connection, characterId, "shop_batch_sells", "SOLD", items.size(), nowMillis);
+    return new StockActionResult(Outcome.COMMITTED, totalGold, nextGold);
+  }
+
+  private static long executeSingleSlotSaleInTx(
+      Connection connection, int characterId, SellItemRequest req, boolean hasTab)
+      throws SQLException {
+    if (req == null || req.slotIndex() < 0 || req.count() < 0) {
+      throw new BusinessRejectionException("Invalid sell slot request");
+    }
+    boolean filterTab = hasTab && req.tabCategory() >= 0;
     String selectSql =
-        "SELECT id, item_id, COALESCE(stack_count, 1) FROM character_inventory "
-            + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 1";
+        filterTab
+            ? "SELECT id, item_id, COALESCE(stack_count, 1) FROM character_inventory "
+                + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 1"
+            : "SELECT id, item_id, COALESCE(stack_count, 1) FROM character_inventory "
+                + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 1";
     long rowId;
     String itemId;
     int stackCount;
     try (PreparedStatement query = connection.prepareStatement(selectSql)) {
       query.setInt(1, characterId);
-      query.setInt(2, slotIndex);
+      if (filterTab) {
+        query.setInt(2, req.tabCategory());
+        query.setInt(3, req.slotIndex());
+      } else {
+        query.setInt(2, req.slotIndex());
+      }
       try (ResultSet rows = query.executeQuery()) {
         if (!rows.next()) {
-          throw new BusinessRejectionException("No sellable unequipped item at slot " + slotIndex);
+          throw new BusinessRejectionException(
+              "No sellable unequipped item at slot " + req.slotIndex());
         }
         rowId = rows.getLong(1);
         itemId = rows.getString(2);
         stackCount = Math.max(1, rows.getInt(3));
       }
     }
-    Optional<P12ContentCatalogDao.ItemPriceRecord> priceRec = catalogDao.findItemPrice(itemId);
+    int sellCount = req.count() > 0 ? req.count() : stackCount;
+    if (sellCount > stackCount) {
+      throw new BusinessRejectionException("Sell count exceeds stack size");
+    }
+    long unitPrice = resolveSafeSellPriceInTx(connection, itemId);
+    long slotGold;
+    try {
+      slotGold = Math.multiplyExact(unitPrice, (long) sellCount);
+    } catch (ArithmeticException overflow) {
+      throw new BusinessRejectionException("Sale price arithmetic overflow");
+    }
+    applyInventoryDeductionInTx(connection, characterId, rowId, stackCount, sellCount);
+    return slotGold;
+  }
+
+  private static long resolveSafeSellPriceInTx(Connection connection, String itemId)
+      throws SQLException {
+    Optional<P12ContentCatalogDao.ItemPriceRecord> priceRec =
+        P12ContentCatalogDao.findItemPriceInConnection(connection, itemId);
     if (priceRec.isEmpty() || !priceRec.get().canSell() || priceRec.get().sellPrice() <= 0L) {
       throw new BusinessRejectionException("Item not sellable in catalog: " + itemId);
     }
-    long totalGold = Math.multiplyExact(priceRec.get().sellPrice(), (long) stackCount);
-    try (PreparedStatement delete =
-        connection.prepareStatement(
-            "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND equipped = 0")) {
+    long unitPrice = priceRec.get().sellPrice();
+    if (itemId != null && itemId.startsWith("P12_Pet_") && unitPrice > PET_ADOPT_GOLD_COST) {
+      throw new BusinessRejectionException("Synthetic pet sell arbitrage blocked");
+    }
+    if (itemId != null && itemId.startsWith("Jewel_Tier_") && unitPrice > JEWEL_UPGRADE_GOLD_COST) {
+      throw new BusinessRejectionException("Synthetic jewel sell arbitrage blocked");
+    }
+    return unitPrice;
+  }
+
+  private static void applyInventoryDeductionInTx(
+      Connection connection, int characterId, long rowId, int stackCount, int sellCount)
+      throws SQLException {
+    if (sellCount < stackCount) {
+      String updateSql =
+          "UPDATE character_inventory SET stack_count = stack_count - ? "
+              + "WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count >= ?";
+      try (PreparedStatement update = connection.prepareStatement(updateSql)) {
+        update.setInt(1, sellCount);
+        update.setLong(2, rowId);
+        update.setInt(3, characterId);
+        update.setInt(4, sellCount);
+        if (update.executeUpdate() != 1) {
+          throw new BusinessRejectionException("Concurrent stack modification on row " + rowId);
+        }
+      }
+      return;
+    }
+    cleanupEquipmentAuxTablesInTx(connection, characterId, rowId);
+    String deleteSql =
+        "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND equipped = 0";
+    try (PreparedStatement delete = connection.prepareStatement(deleteSql)) {
       delete.setLong(1, rowId);
       delete.setInt(2, characterId);
       if (delete.executeUpdate() != 1) {
         throw new BusinessRejectionException("Item already sold or moved");
       }
     }
-    long nextGold = adjustCharacterWallet(connection, characterId, totalGold, 0L)[0];
-    incrementProgressionInTx(connection, characterId, "shop_batch_sells", "SOLD", 1, nowMillis);
-    return new StockActionResult(Outcome.COMMITTED, totalGold, nextGold);
+  }
+
+  private static void cleanupEquipmentAuxTablesInTx(
+      Connection connection, int characterId, long rowId) throws SQLException {
+    if (hasStockTable(connection, "equipment_instance_status")) {
+      try (PreparedStatement clean =
+          connection.prepareStatement("DELETE FROM equipment_instance_status WHERE instance_id = ?")) {
+        clean.setLong(1, rowId);
+        clean.executeUpdate();
+      }
+    }
+    if (hasStockTable(connection, "solo_enhance_blessing")) {
+      try (PreparedStatement clean =
+          connection.prepareStatement(
+              "DELETE FROM solo_enhance_blessing WHERE instance_id = ? AND character_id = ?")) {
+        clean.setLong(1, rowId);
+        clean.setInt(2, characterId);
+        clean.executeUpdate();
+      }
+    }
   }
 
   private static long upgradeOrGrantJewelInTx(Connection connection, int characterId, int tier)
@@ -587,7 +792,8 @@ public final class P12StockSaveBridge {
       String grade,
       int stackCount)
       throws SQLException {
-    int freeSlot = findFreeInventorySlot(connection, characterId);
+    boolean hasTab = hasColumn(connection, "character_inventory", "tab");
+    int freeSlot = nextUnusedSlot(loadUsedSlots(connection, characterId, 0, hasTab, Set.of()));
     if (freeSlot < 0) {
       throw new BusinessRejectionException("Inventory full for character " + characterId);
     }
@@ -684,11 +890,23 @@ public final class P12StockSaveBridge {
 
   private static long resolveDiaCost(
       P12WaveStateDao.CashExchangeOrderRow order, long declaredDiaCost) {
-    if (declaredDiaCost > 0L) {
-      return declaredDiaCost;
+    if (declaredDiaCost < 0L) {
+      throw new BusinessRejectionException("Negative declared dia cost");
     }
-    double rate = order.exchangeRate() > 0.0F ? order.exchangeRate() : 100.0;
-    return Math.max(1L, (long) Math.ceil((double) order.goldAmount() / rate));
+    float rawRate = order.exchangeRate();
+    if (!Float.isFinite(rawRate) || rawRate <= 0.0F) {
+      throw new BusinessRejectionException("Invalid stored exchange rate");
+    }
+    double computed = Math.ceil((double) order.goldAmount() / (double) rawRate);
+    if (!Double.isFinite(computed) || computed < 1.0 || computed > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Order dia cost out of bounds");
+    }
+    long requiredDia = (long) computed;
+    if (declaredDiaCost > 0L && declaredDiaCost < requiredDia) {
+      throw new BusinessRejectionException(
+          "Declared dia " + declaredDiaCost + " below authoritative price " + requiredDia);
+    }
+    return requiredDia;
   }
 
   private static void writeCommittedEscrowRow(
@@ -915,6 +1133,22 @@ public final class P12StockSaveBridge {
     } catch (SQLException failure) {
       return "";
     }
+  }
+
+  private static boolean hasColumn(Connection connection, String tableName, String columnName)
+      throws SQLException {
+    if (!"character_inventory".equals(tableName)) {
+      throw new IllegalArgumentException("Unsupported PRAGMA table: " + tableName);
+    }
+    try (Statement statement = connection.createStatement();
+        ResultSet rows = statement.executeQuery("PRAGMA table_info(character_inventory)")) {
+      while (rows.next()) {
+        if (columnName.equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private static boolean hasStockTable(Connection connection, String tableName) throws SQLException {

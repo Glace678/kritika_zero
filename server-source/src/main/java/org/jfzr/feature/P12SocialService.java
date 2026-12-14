@@ -565,7 +565,9 @@ public final class P12SocialService {
       overrides.put("Result", 1);
       return;
     }
-    if (stockOutcome != P12StockSaveBridge.Outcome.COMMITTED) {
+    if (stockOutcome == P12StockSaveBridge.Outcome.COMMITTED) {
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    } else {
       persistEscrow(stateDao, outcome);
     }
     long exchangedDia = Math.max(beforeSnap.dia(), beforeSnap.partnerDia());
@@ -581,15 +583,21 @@ public final class P12SocialService {
       String tradeId,
       byte[] body,
       Map<String, Object> overrides) {
-    long rawGold = body != null && body.length >= 4 ? new PacketReader(body).u32() : 0L;
-    long rawDia = 0L;
+    int rawGold = body != null && body.length >= 4 ? (int) new PacketReader(body).u32() : 0;
+    int rawDia = 0;
     if (body != null && body.length >= 8) {
       PacketReader reader = new PacketReader(body);
       reader.u32();
-      rawDia = reader.u32();
+      rawDia = (int) reader.u32();
     }
-    long safeGold = Math.min(Integer.MAX_VALUE, Math.max(0L, rawGold));
-    long safeDia = Math.min(Integer.MAX_VALUE, Math.max(0L, rawDia));
+    if (rawGold < 0 || rawDia < 0) {
+      overrides.put("Result", 1);
+      overrides.put("Gold", 0);
+      overrides.put("Dia", 0);
+      return;
+    }
+    long safeGold = rawGold;
+    long safeDia = rawDia;
     TradeEscrowState[] snapshot = new TradeEscrowState[1];
     TRADES_BY_ID.computeIfPresent(
         tradeId,
@@ -807,7 +815,8 @@ public final class P12SocialService {
     if (body.length >= 16) {
       int itemTab = P12FriendMentorService.readIntAt(body, 4) & 0xFFFF;
       int itemSlot = P12FriendMentorService.readIntAt(body, 8) & 0xFFFF;
-      long stockUid = P12StockSaveBridge.resolveStockItemUidBySlot(stateDao, characterId, itemSlot);
+      long stockUid =
+          P12StockSaveBridge.resolveStockItemUidBySlot(stateDao, characterId, itemTab, itemSlot);
       if (stockUid > 0L) {
         return stockUid;
       }

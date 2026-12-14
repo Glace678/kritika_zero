@@ -194,6 +194,9 @@ public final class P12ConditionalS2cCodec {
   public record ProjectileData(ActorData actor, Map<String, Object> statusBody) {}
 
   public static Packet encodeActionSync(int s2cOpcode, ActionSyncData data) {
+    if (data == null) {
+      throw new IllegalArgumentException("ActionSyncData must not be null");
+    }
     PacketWriter writer = new PacketWriter();
     switch (s2cOpcode) {
       case OP_PASSIVE_ACTION_SYNC -> writePassiveAction(writer, data);
@@ -229,6 +232,9 @@ public final class P12ConditionalS2cCodec {
   }
 
   public static Packet encodeDropItem(DropItemData data) {
+    if (data == null || data.actor() == null) {
+      throw new IllegalArgumentException("DropItemData and actor must not be null");
+    }
     PacketWriter writer = new PacketWriter();
     writer.u16(OpcodeHash.hash16("Item")).u16(TYPE_ACTOR);
     writeActorBody(writer, data.actor());
@@ -259,6 +265,9 @@ public final class P12ConditionalS2cCodec {
   }
 
   public static Packet encodeChangeBankItemLock(BankItemLockData data) {
+    if (data == null) {
+      throw new IllegalArgumentException("BankItemLockData must not be null");
+    }
     PacketWriter writer = new PacketWriter();
     writer.u32(Integer.toUnsignedLong(data.slot()));
     P12ItemWireHelper.writeTaggedItem(writer, "ChangedItem", data.changedItem());
@@ -276,6 +285,9 @@ public final class P12ConditionalS2cCodec {
   }
 
   public static Packet encodeItemResult(int s2cOpcode, ItemResultData data) {
+    if (data == null) {
+      throw new IllegalArgumentException("ItemResultData must not be null");
+    }
     PacketWriter writer = new PacketWriter();
     switch (s2cOpcode) {
       case OP_CHANGE_EVENT_OPTION_RESULT, OP_ITEM_UNBIND_RESULT -> {
@@ -337,6 +349,9 @@ public final class P12ConditionalS2cCodec {
   }
 
   public static Packet encodeRollDice(RollDiceData data) {
+    if (data == null) {
+      throw new IllegalArgumentException("RollDiceData must not be null");
+    }
     PacketWriter writer = new PacketWriter();
     List<DiceRollEntry> entries = data.diceResults() == null ? List.of() : data.diceResults();
     writer.u16(OpcodeHash.hash16("DiceResult")).u16(P12BinaryWireCodec.ARRAY_TYPE_TAG).u32(entries.size());
@@ -368,6 +383,9 @@ public final class P12ConditionalS2cCodec {
   }
 
   public static Packet encodeItemCombine(ItemCombineData data) {
+    if (data == null) {
+      throw new IllegalArgumentException("ItemCombineData must not be null");
+    }
     PacketWriter writer = new PacketWriter();
     writer.u32(Integer.toUnsignedLong(data.result()));
     P12ItemWireHelper.writeTaggedItem(writer, "OutputItem", data.outputItem());
@@ -399,6 +417,9 @@ public final class P12ConditionalS2cCodec {
   }
 
   public static Packet encodeCreateProjectile(ProjectileData data) {
+    if (data == null || data.actor() == null) {
+      throw new IllegalArgumentException("ProjectileData and actor must not be null");
+    }
     PacketWriter writer = new PacketWriter();
     writer.u16(OpcodeHash.hash16("Projectile")).u16(TYPE_ACTOR);
     writeActorBody(writer, data.actor());

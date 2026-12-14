@@ -1,3 +1,7 @@
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
+import io.netty.channel.socket.nio.NioSocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -13,6 +17,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12ContentCatalogDao;
@@ -186,6 +191,76 @@ public final class P12DeepeningRegression {
     expectThrows(
         () -> P12ItemWireHelper.readItemBody(new PacketReader(badFlagBytes)),
         "Unproven Apple::Item flag bit 0x0010 rejected");
+    verifyExtendAndNullWireGuards();
+  }
+
+  private static void verifyExtendAndNullWireGuards() {
+    P12ItemWireHelper.ExtendData badExt =
+        new P12ItemWireHelper.ExtendData(
+            0x0400, 1, 0, 0, 0, 0L, 0, List.of(), 0, "", "", Map.of(), Map.of(), 0L, false, false,
+            "", 0, 0, List.of());
+    P12ItemWireHelper.ItemData badExtItem =
+        new P12ItemWireHelper.ItemData(
+            123, 1L, 1, "RARE", 100.0F, null, null, null, null, null, null, 0, null, null, null,
+            null, null, false, false, false, true, 0, false, 0L, "", "UNDEFINED", 0L, badExt, null,
+            false, "", "", null, 100.0F, false, "NONE", null);
+    expectThrows(
+        () -> P12ItemWireHelper.writeItemBody(new PacketWriter(), badExtItem),
+        "Unproven ExtendData flag 0x0400 rejected on write");
+    byte[] badExtWire =
+        new PacketWriter()
+            .u16(P12ItemWireHelper.TYPE_ITEM)
+            .u16(P12ItemWireHelper.FLAG_EXTEND)
+            .u32(123)
+            .u64(1L)
+            .u32(1)
+            .bytes(RoleListBuilder.wstr("RARE"))
+            .f32(100.0F)
+            .bytes(buildMinimalExtendWirePrefix(0x0400))
+            .toByteArray();
+    expectThrows(
+        () -> P12ItemWireHelper.readItemBody(new PacketReader(badExtWire)),
+        "Unproven ExtendData flag 0x0400 rejected on read");
+    P12ItemWireHelper.ItemData nullCollections =
+        new P12ItemWireHelper.ItemData(
+            124, 2L, 1, "RARE", 100.0F, null, null, null, null, null, null, 0, null, null, null,
+            null, null, false, false, false, true, 0, false, 0L, "", "UNDEFINED", 0L, null, null,
+            false, "", "", null, 100.0F, false, "NONE", null);
+    PacketWriter safeWriter = new PacketWriter();
+    P12ItemWireHelper.writeItemBody(safeWriter, nullCollections);
+    check(
+        P12ItemWireHelper.readItemBody(new PacketReader(safeWriter.toByteArray())).serial() == 2L,
+        "Null optional collections serialize cleanly");
+    expectThrows(
+        () -> P12ConditionalS2cCodec.encodeDropItem(null),
+        "Null DropItemData throws IllegalArgumentException");
+  }
+
+  private static byte[] buildMinimalExtendWirePrefix(int badExtendFlags) {
+    PacketWriter pw = new PacketWriter();
+    pw.u16(OpcodeHash.hash16("Status")).u16(P12BinaryWireCodec.MAP_TYPE_TAG).u32(0);
+    pw.u16(OpcodeHash.hash16("EnhanceFactors")).u16(P12BinaryWireCodec.MAP_TYPE_TAG).u32(0);
+    pw.u16(OpcodeHash.hash16("IncreaseStatusList")).u16(P12BinaryWireCodec.ARRAY_TYPE_TAG).u32(0);
+    pw.u16(OpcodeHash.hash16("Categories")).u16(P12BinaryWireCodec.MAP_TYPE_TAG).u32(0);
+    pw.u16(OpcodeHash.hash16("EventOptions")).u16(P12BinaryWireCodec.ARRAY_TYPE_TAG).u32(0);
+    pw.u16(OpcodeHash.hash16("SpecialEventOptions")).u16(P12BinaryWireCodec.ARRAY_TYPE_TAG).u32(0);
+    pw.u32(0);
+    pw.u16(OpcodeHash.hash16("IdentifiedOptions")).u16(P12BinaryWireCodec.ARRAY_TYPE_TAG).u32(0);
+    pw.u16(OpcodeHash.hash16("Essences")).u16(P12BinaryWireCodec.ARRAY_TYPE_TAG).u32(0);
+    pw.u16(OpcodeHash.hash16("Enchants")).u16(P12BinaryWireCodec.MAP_TYPE_TAG).u32(0);
+    pw.u8(0).u8(0).u8(0).u8(1).u32(0).u8(0);
+    pw.u16(OpcodeHash.hash16("ItemLockExpirationTime"))
+        .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
+        .u64(0L);
+    pw.bytes(RoleListBuilder.wstr("")).bytes(RoleListBuilder.wstr("UNDEFINED"));
+    pw.u16(OpcodeHash.hash16("ExpirationTime"))
+        .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
+        .u64(0L);
+    pw.u16(OpcodeHash.hash16("ExtendInfo"))
+        .u16(P12ItemWireHelper.TYPE_EXTEND_DATA)
+        .u32(Integer.toUnsignedLong(badExtendFlags))
+        .u32(1);
+    return pw.toByteArray();
   }
 
   private static P12ItemWireHelper.ItemData buildFull5BitItem() {
@@ -352,6 +427,7 @@ public final class P12DeepeningRegression {
         verifyStockCashExchangeAndBetting(database);
         verifyStockShopInventoryAndArbitrageBlock(database);
         verifyStockConcurrencyAndMasterRollback(database);
+        verifyDeepAuditHardeningCases();
       } finally {
         System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "false");
       }
@@ -379,6 +455,7 @@ public final class P12DeepeningRegression {
       statement.execute(
           "CREATE TABLE character_inventory ("
               + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+              + "tab INTEGER NOT NULL DEFAULT 0, "
               + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
               + "item_serial INTEGER NOT NULL, item_serial_hi INTEGER DEFAULT 0, "
               + "item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 0, grade TEXT DEFAULT 'NORMAL', "
@@ -510,6 +587,22 @@ public final class P12DeepeningRegression {
             sink.get(0).body());
     long orderId = ((Number) reg.get("CashExchangeSerial")).longValue();
     check(orderId > 0L && queryWallet(database, 101)[0] == 39000L, "RegisterGold escrowed 5000");
+
+    sink.clear();
+    byte[] underpayBody = new PacketWriter().u64(orderId).u32(5000).u32(1).toByteArray();
+    P12WaveRouter.dispatch(
+        database,
+        bob,
+        new Packet(P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD, underpayBody),
+        sink::add);
+    Map<String, Object> underpay =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD),
+            sink.get(0).body());
+    check(((Number) underpay.get("Result")).intValue() == 1, "1-Dia underpay exploit rejected");
+    check(
+        queryWallet(database, 102)[0] == 36000L && queryWallet(database, 102)[1] == 690L,
+        "Underpay rejection leaves buyer wallet untouched");
 
     sink.clear();
     byte[] buyBody = new PacketWriter().u64(orderId).u32(5000).u32(50).toByteArray();
@@ -645,6 +738,309 @@ public final class P12DeepeningRegression {
       check(!P12StockSaveBridge.isEnabled(), "Master jfzr.p12.waves=false also disables stockSync");
     } finally {
       System.setProperty("jfzr.p12.waves", "true");
+    }
+  }
+
+  private static void verifyDeepAuditHardeningCases() throws Exception {
+    verifyFreshDbRejectedRunAtomicDoesNotPoisonSchema();
+    verifyFullBagSwapMultiTabAndBinarySellItems();
+    verifyNegativeCurrencyAndRateRejection();
+    verifyRouterEventLoopTerminationRaceSafety();
+  }
+
+  private static void verifyFreshDbRejectedRunAtomicDoesNotPoisonSchema() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-p12-ddl-");
+    Path dbPath = tempDir.resolve("ddl-fresh.db");
+    Database freshDb = new Database(dbPath.toString());
+    try {
+      try (Connection connection = freshDb.open();
+          Statement statement = connection.createStatement()) {
+        statement.execute(
+            "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER, "
+                + "slot_index INTEGER, name TEXT, gold INTEGER, dia INTEGER, "
+                + "updated_at TEXT DEFAULT (datetime('now')))");
+        statement.execute(
+            "INSERT INTO game_character (id, account_id, slot_index, name, gold, dia) "
+                + "VALUES (1, 1, 0, 'Poor', 10, 0)");
+      }
+      P12WaveStateDao freshDao = new P12WaveStateDao(freshDb);
+      P12StockSaveBridge.StockActionResult rej =
+          P12StockSaveBridge.registerCashExchangeGoldAtomic(freshDao, 1, 999999L, 100.0F);
+      check(rej.rejected(), "Insufficient funds first runAtomic rejects cleanly");
+      double[] stats = freshDao.loadCashExchangeSummary(1, true);
+      check(stats[0] == 0.0, "DDL committed before rollback so subsequent reads succeed");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(freshDb);
+      freshDb.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static void verifyFullBagSwapMultiTabAndBinarySellItems() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-p12-fullbag-");
+    Path dbPath = tempDir.resolve("fullbag.db");
+    Database fullDb = new Database(dbPath.toString());
+    try {
+      seedFullBagAndMultiTabDb(fullDb);
+      Session fullA = makeSession(10, 100, "FullA");
+      Session fullB = makeSession(20, 200, "FullB");
+      List<Packet> sink = new ArrayList<>();
+      byte[] tab0Slot0 = new PacketWriter().u32(0).u32(0).u32(0).u32(1).toByteArray();
+      P12WaveRouter.dispatch(
+          fullDb, fullA, new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("FullB")), p -> {});
+      byte[] acceptZero = new PacketWriter().u32(0).toByteArray();
+      P12WaveRouter.dispatch(
+          fullDb,
+          fullB,
+          new Packet(P12SocialService.OP_TRADE_ANSWER, acceptZero),
+          p -> {});
+      P12WaveRouter.dispatch(
+          fullDb, fullA, new Packet(P12SocialService.OP_TRADE_PUT_ITEM, tab0Slot0), p -> {});
+      P12WaveRouter.dispatch(
+          fullDb, fullB, new Packet(P12SocialService.OP_TRADE_PUT_ITEM, tab0Slot0), p -> {});
+      P12WaveRouter.dispatch(
+          fullDb, fullA, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), p -> {});
+      P12WaveRouter.dispatch(
+          fullDb, fullB, new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]), sink::add);
+      int commitRes =
+          ((Number)
+                  P12BinaryWireCodec.decodeReply(
+                          P12BinaryWireCodec.route(P12SocialService.OP_TRADE_SECOND_CONFIRM),
+                          sink.get(0).body())
+                      .get("Result"))
+              .intValue();
+      check(commitRes == 0, "Full 32/32 1:1 bilateral item swap commits");
+      check(
+          queryUids(fullDb, 10).contains(2000L) && queryUids(fullDb, 20).contains(1000L),
+          "Full-bag swap conserved all 65 UIDs");
+      verifyMultiTabPutItemAndBinarySellItems(fullDb, fullA);
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(fullDb);
+      P12EconomyService.clearArbitrageCache(fullDb);
+      fullDb.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static void seedFullBagAndMultiTabDb(Database fullDb) throws Exception {
+    P12ContentCatalogDao.applyContentSchema(fullDb);
+    try (Connection connection = fullDb.open();
+        Statement statement = connection.createStatement()) {
+      statement.execute(
+          "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER, "
+              + "slot_index INTEGER, name TEXT, gold INTEGER, dia INTEGER, "
+              + "updated_at TEXT DEFAULT (datetime('now')))");
+      statement.execute(
+          "CREATE TABLE character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+              + "character_id INTEGER, tab INTEGER NOT NULL DEFAULT 0, slot_key INTEGER, "
+              + "slot_index INTEGER, item_serial INTEGER, item_serial_hi INTEGER DEFAULT 0, "
+              + "item_id TEXT, item_row_id INTEGER DEFAULT 0, grade TEXT DEFAULT 'NORMAL', "
+              + "durability REAL DEFAULT 100, stack_count INTEGER DEFAULT 1, "
+              + "equipped INTEGER DEFAULT 0, enhance_level INTEGER DEFAULT 0)");
+      statement.execute(
+          "INSERT INTO game_character (id, account_id, slot_index, name, gold, dia) "
+              + "VALUES (10, 1, 0, 'FullA', 1000, 0), (20, 2, 0, 'FullB', 1000, 0)");
+      for (int slot = 0; slot < 32; slot++) {
+        statement.execute(
+            "INSERT INTO character_inventory (character_id, tab, slot_key, slot_index, "
+                + "item_serial, item_id) VALUES (10, 0, "
+                + (21346 + slot)
+                + ", "
+                + slot
+                + ", "
+                + (1000 + slot)
+                + ", 'ItemA_"
+                + slot
+                + "')");
+        statement.execute(
+            "INSERT INTO character_inventory (character_id, tab, slot_key, slot_index, "
+                + "item_serial, item_id) VALUES (20, 0, "
+                + (21346 + slot)
+                + ", "
+                + slot
+                + ", "
+                + (2000 + slot)
+                + ", 'ItemB_"
+                + slot
+                + "')");
+      }
+      statement.execute(
+          "INSERT INTO character_inventory (character_id, tab, slot_key, slot_index, "
+              + "item_serial, item_id, stack_count) VALUES (10, 1, 21346, 0, 9999, 'Potion_HP', 5)");
+      statement.execute(
+          "INSERT INTO p12_content_item_price "
+              + "(item_id, source_xml, grade, item_level, sell_price, buy_price, can_sell) "
+              + "VALUES ('Potion_HP', 'Item.xml', 'NORMAL', 1, 250, 1000, 1)");
+    }
+  }
+
+  private static void verifyMultiTabPutItemAndBinarySellItems(Database fullDb, Session fullA)
+      throws Exception {
+    P12WaveRouter.dispatch(
+        fullDb, fullA, new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("FullB")), p -> {});
+    byte[] tab1Slot0 = new PacketWriter().u32(0).u32(1).u32(0).u32(1).toByteArray();
+    P12WaveRouter.dispatch(
+        fullDb, fullA, new Packet(P12SocialService.OP_TRADE_PUT_ITEM, tab1Slot0), p -> {});
+    check(
+        P12SocialService.currentTrade(10).itemsA().equals(Set.of(9999L)),
+        "Tab=1 PutItem resolves exact tab=1 UID 9999 instead of tab=0 item");
+    P12WaveRouter.dispatch(
+        fullDb, fullA, new Packet(P12SocialService.OP_TRADE_CANCEL, new byte[0]), p -> {});
+
+    int sellItemType =
+        OpcodeHash.hash16("Apple::Protocol::ToServer::ShopSystem::SellItems::Item");
+    byte[] partialSell =
+        new PacketWriter()
+            .u32(0x12345678L)
+            .u16(OpcodeHash.hash16("Items"))
+            .u16(P12BinaryWireCodec.ARRAY_TYPE_TAG)
+            .u32(1)
+            .u16(P12BinaryWireCodec.itemTag16(0))
+            .u16(sellItemType)
+            .u32(1)
+            .u32(0)
+            .u32(2)
+            .toByteArray();
+    P12WaveRouter.dispatch(
+        fullDb, fullA, new Packet(P12InventoryTransformService.OP_SHOP_SELL_ITEMS, partialSell), p -> {});
+    check(
+        queryWallet(fullDb, 10)[0] == 1500L && countInventory(fullDb, 10) == 33,
+        "Binary 0xFA1F partial stack sell (2 of 5) credits +500 and keeps 3 remaining");
+    byte[] finalSell =
+        new PacketWriter()
+            .u32(0x12345678L)
+            .u16(OpcodeHash.hash16("Items"))
+            .u16(P12BinaryWireCodec.ARRAY_TYPE_TAG)
+            .u32(1)
+            .u16(P12BinaryWireCodec.itemTag16(0))
+            .u16(sellItemType)
+            .u32(1)
+            .u32(0)
+            .u32(3)
+            .toByteArray();
+    P12WaveRouter.dispatch(
+        fullDb, fullA, new Packet(P12InventoryTransformService.OP_SHOP_SELL_ITEMS, finalSell), p -> {});
+    check(
+        queryWallet(fullDb, 10)[0] == 2250L && countInventory(fullDb, 10) == 32,
+        "Binary 0xFA1F final stack sell (3 of 3) credits +750 and deletes row");
+  }
+
+  private static void verifyNegativeCurrencyAndRateRejection() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-p12-neg-");
+    Path dbPath = tempDir.resolve("neg.db");
+    Database negDb = new Database(dbPath.toString());
+    try {
+      try (Connection connection = negDb.open();
+          Statement statement = connection.createStatement()) {
+        statement.execute(
+            "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER, "
+                + "slot_index INTEGER, name TEXT, gold INTEGER, dia INTEGER, "
+                + "updated_at TEXT DEFAULT (datetime('now')))");
+        statement.execute(
+            "INSERT INTO game_character (id, account_id, slot_index, name, gold, dia) "
+                + "VALUES (50, 1, 0, 'Evil', 10000, 100)");
+      }
+      Session evil = makeSession(50, 500, "Evil");
+      List<Packet> sink = new ArrayList<>();
+      P12WaveRouter.dispatch(
+          negDb, evil, new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Victim")), p -> {});
+      byte[] negGoldBody = new PacketWriter().u32(0xFFFFFFFFL).u32(0xFFFFFFFFL).toByteArray();
+      P12WaveRouter.dispatch(
+          negDb, evil, new Packet(P12SocialService.OP_TRADE_PUT_GOLD, negGoldBody), sink::add);
+      Map<String, Object> putRes =
+          P12BinaryWireCodec.decodeReply(
+              P12BinaryWireCodec.route(P12SocialService.OP_TRADE_PUT_GOLD), sink.get(0).body());
+      check(
+          ((Number) putRes.get("Result")).intValue() == 1
+              && ((Number) putRes.get("Gold")).intValue() == 0,
+          "Negative i32 PutGold rejected instead of clamping to MAX_VALUE");
+      P12WaveRouter.dispatch(
+          negDb, evil, new Packet(P12SocialService.OP_TRADE_CANCEL, new byte[0]), p -> {});
+      P12WaveStateDao negDao = new P12WaveStateDao(negDb);
+      check(
+          P12StockSaveBridge.registerCashExchangeGoldAtomic(negDao, 50, 1000L, Float.POSITIVE_INFINITY)
+              .rejected(),
+          "Infinite CashExchange rate rejected");
+      check(
+          P12StockSaveBridge.registerCashExchangeGoldAtomic(negDao, 50, 1000L, Float.NaN).rejected(),
+          "NaN CashExchange rate rejected");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(negDb);
+      negDb.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static void verifyRouterEventLoopTerminationRaceSafety() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-p12-loop-");
+    Path dbPath = tempDir.resolve("loop.db");
+    Database loopDb = new Database(dbPath.toString());
+    try {
+      for (int cycle = 0; cycle < 6; cycle++) {
+        runSingleEventLoopRolloverCycle(loopDb, cycle);
+      }
+      check(
+          P12WaveRouter.batchEngineFor(loopDb) == null,
+          "Engine cleanly shut down after all rollover cycles");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(loopDb);
+      loopDb.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static void runSingleEventLoopRolloverCycle(Database loopDb, int cycle) throws Exception {
+    EventLoopGroup groupA = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+    EventLoopGroup groupB = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+    try {
+      NioSocketChannel chA = new NioSocketChannel();
+      NioSocketChannel chB = new NioSocketChannel();
+      groupA.register(chA).sync();
+      groupB.register(chB).sync();
+      Session sessA = new Session("loopA-" + cycle, chA, null);
+      sessA.characterId(1);
+      Session sessB = new Session("loopB-" + cycle, chB, null);
+      sessB.characterId(2);
+      chA.eventLoop()
+          .submit(
+              () ->
+                  P12WaveRouter.dispatch(
+                      loopDb,
+                      sessA,
+                      new Packet(P12ProgressionMiscService.OP_ROLL_DICE, new byte[0]),
+                      p -> {}))
+          .sync();
+      Future<?> stopA = groupA.shutdownGracefully(0, 20, TimeUnit.MILLISECONDS);
+      chB.eventLoop()
+          .submit(
+              () ->
+                  P12WaveRouter.dispatch(
+                      loopDb,
+                      sessB,
+                      new Packet(P12ProgressionMiscService.OP_ROLL_DICE, new byte[0]),
+                      p -> {}))
+          .sync();
+      stopA.get();
+      check(
+          P12WaveRouter.batchEngineFor(loopDb) != null,
+          "Router keeps live engine across concurrent rollover cycle " + cycle);
+    } finally {
+      if (!groupA.isTerminated()) {
+        groupA.shutdownGracefully(0, 50, TimeUnit.MILLISECONDS).sync();
+      }
+      groupB.shutdownGracefully(0, 50, TimeUnit.MILLISECONDS).sync();
     }
   }
 

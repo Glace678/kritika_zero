@@ -141,22 +141,36 @@ public final class P12WaveRouter {
     SqliteWriteBatchEngine batchEngine = resolveSharedBatchEngine(context.database(), channel);
     boolean canBatch =
         channel != null && channel.eventLoop() != null && channel.eventLoop().inEventLoop();
+    AtomicBoolean stockWalletDirty = new AtomicBoolean();
+    boolean handled;
     if (canBatch) {
       try (WriteBatchScope ignored = context.writeBatch(clientSession)) {
-        return dispatch(
+        handled =
+            dispatchInternal(
+                context.database(),
+                batchEngine,
+                clientSession,
+                packet,
+                reply -> context.sendPacket(clientSession, reply),
+                stockWalletDirty);
+        if (stockWalletDirty.get()) {
+          GoldSender.sendVerbatim(context, clientSession);
+        }
+      }
+      return handled;
+    }
+    handled =
+        dispatchInternal(
             context.database(),
             batchEngine,
             clientSession,
             packet,
-            reply -> context.sendPacket(clientSession, reply));
-      }
+            reply -> context.sendPacket(clientSession, reply),
+            stockWalletDirty);
+    if (stockWalletDirty.get()) {
+      GoldSender.sendVerbatim(context, clientSession);
     }
-    return dispatch(
-        context.database(),
-        batchEngine,
-        clientSession,
-        packet,
-        reply -> context.sendPacket(clientSession, reply));
+    return handled;
   }
 
   public static boolean dispatch(
@@ -170,6 +184,16 @@ public final class P12WaveRouter {
       Session clientSession,
       Packet packet,
       Consumer<Packet> replySink) {
+    return dispatchInternal(database, explicitBatchEngine, clientSession, packet, replySink, null);
+  }
+
+  private static boolean dispatchInternal(
+      Database database,
+      SqliteWriteBatchEngine explicitBatchEngine,
+      Session clientSession,
+      Packet packet,
+      Consumer<Packet> replySink,
+      AtomicBoolean stockWalletDirty) {
     if (!isEnabled() || database == null || clientSession == null || packet == null) {
       return false;
     }
@@ -186,6 +210,10 @@ public final class P12WaveRouter {
     int characterId = Math.max(0, clientSession.characterId());
     Map<String, Object> overrides =
         P12WaveHandlers.applyBusinessLogic(stateDao, clientSession, routeSchema, packet);
+    if (stockWalletDirty != null
+        && Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY))) {
+      stockWalletDirty.set(true);
+    }
     stateDao.recordHit(
         characterId,
         routeSchema.wave(),
@@ -234,10 +262,8 @@ public final class P12WaveRouter {
   private static SqliteWriteBatchEngine resolveSharedBatchEngine(
       Database database, Channel channel) {
     SqliteWriteBatchEngine fast = FAST_ENGINES.get(database);
-    if (fast != null) {
-      if (channel != null && channel.eventLoop() != null) {
-        attachGroupShutdownFast(database, channel);
-      }
+    EventExecutorGroup owner = resolveOwnerGroup(channel);
+    if (fast != null && (owner == null || owner.isTerminated() || isGroupHooked(database, owner))) {
       return fast;
     }
     installJvmShutdownHook();
@@ -263,18 +289,9 @@ public final class P12WaveRouter {
     }
   }
 
-  private static void attachGroupShutdownFast(Database database, Channel channel) {
-    EventExecutorGroup owner = resolveOwnerGroup(channel);
-    if (owner == null || owner.isTerminated()) {
-      return;
-    }
+  private static boolean isGroupHooked(Database database, EventExecutorGroup owner) {
     Set<EventExecutorGroup> known = HOOKED_GROUPS.get(database);
-    if (known != null && known.contains(owner)) {
-      return;
-    }
-    synchronized (BATCH_LOCK) {
-      attachGroupShutdownLocked(database, channel);
-    }
+    return known != null && known.contains(owner);
   }
 
   private static EventExecutorGroup resolveOwnerGroup(Channel channel) {
@@ -322,6 +339,9 @@ public final class P12WaveRouter {
   }
 
   private static void attachGroupShutdownLocked(Database database, Channel channel) {
+    if (!FAST_ENGINES.containsKey(database)) {
+      return;
+    }
     EventExecutorGroup trackedGroup = resolveOwnerGroup(channel);
     if (trackedGroup == null || trackedGroup.isTerminated()) {
       return;

@@ -1,8 +1,12 @@
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.OpcodeHash;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
@@ -19,6 +23,10 @@ public final class P12InventoryTransformService {
   public static final int OP_SHOP_TELEPORT_VILLAGE = 0x5C02;
   public static final int OP_SHOP_ADOPT_PET = 0xAFE6;
   public static final int OP_SHOP_SELL_ITEMS = 0xFA1F;
+  private static final int TAG_ITEMS = OpcodeHash.hash16("Items");
+  private static final int TYPE_SELL_ITEM =
+      OpcodeHash.hash16("Apple::Protocol::ToServer::ShopSystem::SellItems::Item");
+  private static final int MAX_SELL_BATCH = 256;
 
   public static final int OP_MAKE_JEWEL_SOCKET = 0x0459;
   public static final int OP_RESTORE_PET_SHAPE = 0x0EC0;
@@ -94,6 +102,9 @@ public final class P12InventoryTransformService {
         overrides.put("Result", 1);
         return;
       }
+      if (stock.applied()) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      }
       int adopted =
           stock.applied()
               ? (int) stock.secondaryValue()
@@ -103,14 +114,16 @@ public final class P12InventoryTransformService {
       return;
     }
     if (opcode == OP_SHOP_SELL_ITEMS) {
-      int slotIndex = packet.bodyLength() >= 4 ? readInt(packet.body(), 0) : 0;
+      List<P12StockSaveBridge.SellItemRequest> items = decodeSellItemsRequests(packet.body());
       P12StockSaveBridge.StockActionResult stock =
-          P12StockSaveBridge.sellInventoryItemAtomic(stateDao, characterId, slotIndex);
+          P12StockSaveBridge.sellInventoryItemsAtomic(stateDao, characterId, items);
       if (stock.rejected()) {
         overrides.put("Result", 1);
         return;
       }
-      if (!stock.applied()) {
+      if (stock.applied()) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      } else {
         stateDao.incrementProgressionLevel(characterId, "shop_batch_sells", "SOLD", 1);
       }
       return;
@@ -134,6 +147,9 @@ public final class P12InventoryTransformService {
       if (stock.rejected()) {
         overrides.put("Result", 1);
         return;
+      }
+      if (stock.applied()) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       }
       int tier =
           stock.applied()
@@ -212,12 +228,12 @@ public final class P12InventoryTransformService {
     if (opcode == OP_UNLOCK_EQUIP_SLOT) {
       byte[] body = packet.body();
       int tab = 0;
-      if (body.length >= 10) {
+      if (body != null && body.length >= 10) {
         tab = readInt(body, 6);
-      } else if (body.length >= 4) {
+      } else if (body != null && body.length >= 4) {
         tab = readInt(body, 0);
       }
-      int slot = body.length >= 12 ? readI16(body, 10) : 0;
+      int slot = body != null && body.length >= 12 ? readI16(body, 10) : 0;
       overrides.put("TabIndex", tab);
       overrides.put("SlotIndex", slot);
       stateDao.incrementProgressionLevel(characterId, "unlocked_equip_slots", "UNLOCKED", 1);
@@ -281,6 +297,47 @@ public final class P12InventoryTransformService {
       return true;
     }
     return false;
+  }
+
+  /**
+   * Decodes {@code 0xFA1F ShopSystem::SellItems} per {@code JFZR.exe@0x0165D2D0}:
+   * {@code FixedNpcHash(u32) + Items(array of SellItems::Item[TabCategory(u32), SlotIndex(u32),
+   * Count(i32)])}, with compact 4-byte {@code slotIndex} fallback for legacy synthetic callers.
+   */
+  private static List<P12StockSaveBridge.SellItemRequest> decodeSellItemsRequests(byte[] body) {
+    if (body == null || body.length < 4) {
+      return List.of();
+    }
+    if (body.length < 12) {
+      return List.of(new P12StockSaveBridge.SellItemRequest(-1, readInt(body, 0), 0));
+    }
+    PacketReader reader = new PacketReader(body);
+    reader.u32();
+    int itemsTag = reader.u16();
+    int itemsType = reader.u16();
+    if (itemsTag != TAG_ITEMS || itemsType != P12BinaryWireCodec.ARRAY_TYPE_TAG) {
+      return List.of(new P12StockSaveBridge.SellItemRequest(-1, readInt(body, 0), 0));
+    }
+    long count = reader.u32();
+    if (count <= 0L || count > MAX_SELL_BATCH || count * 16L > reader.remaining()) {
+      return List.of();
+    }
+    List<P12StockSaveBridge.SellItemRequest> requests = new ArrayList<>((int) count);
+    for (int index = 0; index < count; index++) {
+      int elemTag = reader.u16();
+      int elemType = reader.u16();
+      if (elemTag != P12BinaryWireCodec.itemTag16(index) || elemType != TYPE_SELL_ITEM) {
+        return List.of();
+      }
+      int tab = (int) reader.u32();
+      int slot = (int) reader.u32();
+      int qty = (int) reader.u32();
+      if (tab < 0 || slot < 0 || qty <= 0) {
+        return List.of();
+      }
+      requests.add(new P12StockSaveBridge.SellItemRequest(tab, slot, qty));
+    }
+    return List.copyOf(requests);
   }
 
   private static int readInt(byte[] body, int offset) {

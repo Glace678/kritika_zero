@@ -181,16 +181,14 @@ public final class P12WaveStateDao {
    * Executes a multi-statement mutation atomically inside a single SQLite write transaction.
    * Under {@link SqliteWriteBatchEngine}, runs inside the single-writer {@code SAVEPOINT}; under
    * standalone {@link Database}, acquires an explicit {@link WriteTxn} ({@code BEGIN IMMEDIATE}).
+   * Schema DDL is committed prior to entering the rollbackable transaction so a business rejection
+   * can never roll back {@code CREATE TABLE} while leaving {@code INITIALIZED_DATABASES} marked.
    */
   public <T> T runAtomic(boolean immediate, SqlWriteWork<T> work) {
+    ensureSchemaCommitted();
     if (this.batchEngine != null) {
       try {
-        return this.batchEngine.write(
-            immediate,
-            connection -> {
-              ensureSchemaOnce(connection);
-              return work.execute(connection);
-            });
+        return this.batchEngine.write(immediate, work::execute);
       } catch (BusinessRejectionException rejected) {
         throw rejected;
       } catch (Exception failure) {
@@ -202,7 +200,6 @@ public final class P12WaveStateDao {
     }
     try (Connection connection = this.database.open();
         WriteTxn transaction = new WriteTxn(connection)) {
-      ensureSchemaOnce(connection);
       T result = work.execute(connection);
       transaction.commit();
       return result;
@@ -211,6 +208,13 @@ public final class P12WaveStateDao {
     } catch (SQLException failure) {
       throw new IllegalStateException("P12 atomic SQLite write failed", failure);
     }
+  }
+
+  private void ensureSchemaCommitted() {
+    if (INITIALIZED_DATABASES.contains(this.database)) {
+      return;
+    }
+    runWrite(true, connection -> null);
   }
 
   /** Waits until all previously queued asynchronous WAL audit writes are committed. */
@@ -660,6 +664,44 @@ public final class P12WaveStateDao {
             statement.setLong(3, orderId);
             statement.setInt(4, characterId);
             return statement.executeUpdate() > 0;
+          }
+        });
+  }
+
+  /**
+   * Atomically transitions a LISTED exchange order to MATCHED regardless of buyer characterId.
+   *
+   * @return {@code 1} if matched, {@code -1} if the order exists but is no longer LISTED, or
+   *     {@code 0} if no row exists with {@code orderId}.
+   */
+  public int tryMatchExistingCashExchangeOrder(long orderId) {
+    long nowMillis = System.currentTimeMillis();
+    String statusSql = "SELECT status FROM p12_cash_exchange_order WHERE order_id = ?";
+    String updateSql =
+        "UPDATE p12_cash_exchange_order SET status = 'MATCHED', updated_at = ? "
+            + "WHERE order_id = ? AND status = 'LISTED'";
+    return runAtomic(
+        true,
+        connection -> {
+          String status = null;
+          try (PreparedStatement query = connection.prepareStatement(statusSql)) {
+            query.setLong(1, orderId);
+            try (ResultSet rows = query.executeQuery()) {
+              if (rows.next()) {
+                status = rows.getString(1);
+              }
+            }
+          }
+          if (status == null) {
+            return 0;
+          }
+          if (!"LISTED".equals(status)) {
+            return -1;
+          }
+          try (PreparedStatement update = connection.prepareStatement(updateSql)) {
+            update.setLong(1, nowMillis);
+            update.setLong(2, orderId);
+            return update.executeUpdate() == 1 ? 1 : -1;
           }
         });
   }
