@@ -181,9 +181,8 @@ public final class P12ProgressionMiscService {
     }
     if (opcode == OP_UPGRADE_ABILITY) {
       int nextLevel =
-          parseIntOrZero(stateDao.getPreference(characterId, "ability_level", "0")) + 1;
+          stateDao.incrementProgressionLevel(characterId, "ability_level", "UPGRADED", 1);
       stateDao.putPreference(characterId, "ability_level", Integer.toString(nextLevel));
-      stateDao.upsertProgressionState(characterId, "ability_level", "UPGRADED", nextLevel);
       overrides.put("Level", nextLevel);
       overrides.put("AbilityPoint", Math.max(0, 100 - nextLevel));
       return;
@@ -331,14 +330,6 @@ public final class P12ProgressionMiscService {
     values.put("TotalPoint", Math.max(0L, totalPoint));
     values.put("CompleteMissionId", missionId == null ? "" : missionId);
     return P12BinaryWireCodec.encodeS2c(S2C_SUBMISSION_COMPLETE, values);
-  }
-
-  private static int parseIntOrZero(String text) {
-    try {
-      return Integer.parseInt(text);
-    } catch (NumberFormatException ignored) {
-      return 0;
-    }
   }
 
   private static boolean readTrailingBoolAfterWideString(byte[] body, boolean fallback) {

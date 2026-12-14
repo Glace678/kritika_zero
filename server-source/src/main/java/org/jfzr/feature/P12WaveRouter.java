@@ -5,11 +5,10 @@ import io.netty.util.concurrent.EventExecutorGroup;
 import io.netty.util.internal.ThreadExecutorMap;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -29,28 +28,32 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Symbol table:
  * C2S = client-to-server uplink opcode; S2C = server-to-client reply opcode;
- * Rollback flag = {@code -Djfzr.p12.waves=false} restores 100% legacy behavior with zero writes.
+ * Rollback flag = {@code -Djfzr.p12.waves=false} restores 100% legacy behavior with zero writes;
+ * Stock sync flag = {@code -Djfzr.p12.stockSync=true} enables atomic stock save integration.
  *
  * <p>Runtime persistence: lazily manages a shared per-{@link Database}
- * {@link SqliteWriteBatchEngine} (5 ms WAL coalesce window, 2 read-only WAL readers) and attaches
- * Netty event-loop termination + JVM shutdown hooks for clean flush before {@link Database#close}.
- *
- * <p>Compliance boundary: SecuritySystem (5 opcodes) and AntiHackingSystem (3 opcodes) are
- * strictly excluded per PROJECT_SPEC.md section 4.2 and rejected prior to route lookup.
+ * {@link SqliteWriteBatchEngine} (5 ms WAL coalesce window, 2 read-only WAL readers) and a cached
+ * {@link P12WaveStateDao} via a lock-free fast-path registry, attaching Netty event-loop
+ * termination + JVM shutdown hooks for clean flush before {@link Database#close}.
  */
 public final class P12WaveRouter {
   private static final Logger log = LoggerFactory.getLogger(P12WaveRouter.class);
   private static final String FLAG_KEY = "jfzr.p12.waves";
   private static final int BATCH_WINDOW_MS = 5;
   private static final int BATCH_READER_COUNT = 2;
-  private static final Set<Integer> REDLINE_OPCODES =
-      Set.of(0x0019, 0x764E, 0xA528, 0x35DF, 0x38F0, 0xA14C, 0xD9D9, 0xDCE6);
+  private static final int MAX_OPCODE_SLOTS = 65536;
+  private static final int[] REDLINE_LIST = {
+    0x0019, 0x764E, 0xA528, 0x35DF, 0x38F0, 0xA14C, 0xD9D9, 0xDCE6
+  };
+  private static final boolean[] REDLINE_TABLE = buildRedlineTable();
 
   private static final Object BATCH_LOCK = new Object();
-  private static final Map<Database, SqliteWriteBatchEngine> SHARED_BATCH_ENGINES =
-      new IdentityHashMap<>();
+  private static final ConcurrentHashMap<Database, SqliteWriteBatchEngine> FAST_ENGINES =
+      new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<Database, P12WaveStateDao> FAST_DAOS =
+      new ConcurrentHashMap<>();
   private static final Map<Database, Set<EventExecutorGroup>> HOOKED_GROUPS =
-      new IdentityHashMap<>();
+      new ConcurrentHashMap<>();
   private static final AtomicBoolean SHUTDOWN_HOOK_INSTALLED = new AtomicBoolean();
 
   private P12WaveRouter() {}
@@ -59,12 +62,39 @@ public final class P12WaveRouter {
     return Boolean.parseBoolean(System.getProperty(FLAG_KEY, "true"));
   }
 
+  public static boolean isRedlineOpcode(int opcode) {
+    return opcode >= 0 && opcode < MAX_OPCODE_SLOTS && REDLINE_TABLE[opcode];
+  }
+
   public static SqliteWriteBatchEngine batchEngineFor(Database database) {
     if (database == null) {
       return null;
     }
+    SqliteWriteBatchEngine toClose = null;
+    SqliteWriteBatchEngine current;
     synchronized (BATCH_LOCK) {
-      return SHARED_BATCH_ENGINES.get(database);
+      Set<EventExecutorGroup> groups = HOOKED_GROUPS.get(database);
+      if (groups != null && !groups.isEmpty()) {
+        groups.removeIf(EventExecutorGroup::isTerminated);
+        if (groups.isEmpty()) {
+          toClose = FAST_ENGINES.remove(database);
+          FAST_DAOS.remove(database);
+          HOOKED_GROUPS.remove(database);
+        }
+      }
+      current = FAST_ENGINES.get(database);
+    }
+    closeQuietly(toClose);
+    return current;
+  }
+
+  public static void flushBatchEngine(Database database) {
+    if (database == null) {
+      return;
+    }
+    P12WaveStateDao dao = FAST_DAOS.get(database);
+    if (dao != null) {
+      dao.flush();
     }
   }
 
@@ -74,8 +104,9 @@ public final class P12WaveRouter {
     }
     SqliteWriteBatchEngine engine;
     synchronized (BATCH_LOCK) {
+      engine = FAST_ENGINES.remove(database);
+      FAST_DAOS.remove(database);
       HOOKED_GROUPS.remove(database);
-      engine = SHARED_BATCH_ENGINES.remove(database);
     }
     closeQuietly(engine);
   }
@@ -83,12 +114,14 @@ public final class P12WaveRouter {
   public static void shutdownAllBatchEngines() {
     List<SqliteWriteBatchEngine> engines;
     synchronized (BATCH_LOCK) {
-      if (SHARED_BATCH_ENGINES.isEmpty()) {
+      if (FAST_ENGINES.isEmpty()) {
         HOOKED_GROUPS.clear();
+        FAST_DAOS.clear();
         return;
       }
-      engines = new ArrayList<>(SHARED_BATCH_ENGINES.values());
-      SHARED_BATCH_ENGINES.clear();
+      engines = new ArrayList<>(FAST_ENGINES.values());
+      FAST_ENGINES.clear();
+      FAST_DAOS.clear();
       HOOKED_GROUPS.clear();
     }
     for (SqliteWriteBatchEngine engine : engines) {
@@ -101,7 +134,7 @@ public final class P12WaveRouter {
       return false;
     }
     int opcode = packet.opcode();
-    if (REDLINE_OPCODES.contains(opcode) || !P12BinaryWireCodec.supportsC2s(opcode)) {
+    if (isRedlineOpcode(opcode) || !P12BinaryWireCodec.supportsC2s(opcode)) {
       return false;
     }
     Channel channel = clientSession.channel();
@@ -140,18 +173,16 @@ public final class P12WaveRouter {
     if (!isEnabled() || database == null || clientSession == null || packet == null) {
       return false;
     }
-    if (REDLINE_OPCODES.contains(packet.opcode())) {
+    int opcode = packet.opcode();
+    if (isRedlineOpcode(opcode)) {
       return false;
     }
-    P12BinaryWireCodec.RouteSchema routeSchema = P12BinaryWireCodec.route(packet.opcode());
+    P12BinaryWireCodec.RouteSchema routeSchema = P12BinaryWireCodec.route(opcode);
     if (routeSchema == null) {
       return false;
     }
-    SqliteWriteBatchEngine effectiveEngine =
-        explicitBatchEngine != null
-            ? explicitBatchEngine
-            : resolveSharedBatchEngine(database, clientSession.channel());
-    P12WaveStateDao stateDao = new P12WaveStateDao(database, effectiveEngine);
+    P12WaveStateDao stateDao =
+        resolveStateDao(database, explicitBatchEngine, clientSession.channel());
     int characterId = Math.max(0, clientSession.characterId());
     Map<String, Object> overrides =
         P12WaveHandlers.applyBusinessLogic(stateDao, clientSession, routeSchema, packet);
@@ -165,32 +196,62 @@ public final class P12WaveRouter {
     if (routeSchema.emitsReply() && replySink != null) {
       Packet replyPacket = P12BinaryWireCodec.encodeReply(routeSchema, overrides);
       replySink.accept(replyPacket);
-      log.debug(
-          "[p12-w{}] {} 0x{} -> 0x{} ({}B)",
-          new Object[] {
-            routeSchema.wave(),
-            routeSchema.systemName(),
-            Integer.toHexString(routeSchema.c2sOpcode()).toUpperCase(),
-            Integer.toHexString(routeSchema.s2cOpcode()).toUpperCase(),
-            replyPacket.bodyLength()
-          });
+      if (log.isDebugEnabled()) {
+        log.debug(
+            "[p12-w{}] {} 0x{} -> 0x{} ({}B)",
+            new Object[] {
+              routeSchema.wave(),
+              routeSchema.systemName(),
+              Integer.toHexString(routeSchema.c2sOpcode()).toUpperCase(),
+              Integer.toHexString(routeSchema.s2cOpcode()).toUpperCase(),
+              replyPacket.bodyLength()
+            });
+      }
     }
     return true;
   }
 
+  private static P12WaveStateDao resolveStateDao(
+      Database database, SqliteWriteBatchEngine explicitEngine, Channel channel) {
+    if (explicitEngine != null) {
+      SqliteWriteBatchEngine shared = FAST_ENGINES.get(database);
+      if (shared == explicitEngine) {
+        P12WaveStateDao cached = FAST_DAOS.get(database);
+        if (cached != null) {
+          return cached;
+        }
+      }
+      return new P12WaveStateDao(database, explicitEngine);
+    }
+    SqliteWriteBatchEngine shared = resolveSharedBatchEngine(database, channel);
+    P12WaveStateDao cached = FAST_DAOS.get(database);
+    if (cached != null && shared != null) {
+      return cached;
+    }
+    return new P12WaveStateDao(database, shared);
+  }
+
   private static SqliteWriteBatchEngine resolveSharedBatchEngine(
       Database database, Channel channel) {
+    SqliteWriteBatchEngine fast = FAST_ENGINES.get(database);
+    if (fast != null) {
+      if (channel != null && channel.eventLoop() != null) {
+        attachGroupShutdownFast(database, channel);
+      }
+      return fast;
+    }
     installJvmShutdownHook();
     synchronized (BATCH_LOCK) {
-      SqliteWriteBatchEngine existing = SHARED_BATCH_ENGINES.get(database);
+      SqliteWriteBatchEngine existing = FAST_ENGINES.get(database);
       if (existing != null) {
-        attachGroupShutdown(database, channel);
+        attachGroupShutdownLocked(database, channel);
         return existing;
       }
       try {
         SqliteWriteBatchEngine created = createOffLoopBatchEngine(database);
-        SHARED_BATCH_ENGINES.put(database, created);
-        attachGroupShutdown(database, channel);
+        FAST_ENGINES.put(database, created);
+        FAST_DAOS.put(database, new P12WaveStateDao(database, created));
+        attachGroupShutdownLocked(database, channel);
         log.info(
             "[p12] Shared SqliteWriteBatchEngine initialized (window={}ms, readers={}, db={})",
             new Object[] {BATCH_WINDOW_MS, BATCH_READER_COUNT, database.file().getFileName()});
@@ -200,6 +261,28 @@ public final class P12WaveRouter {
         return null;
       }
     }
+  }
+
+  private static void attachGroupShutdownFast(Database database, Channel channel) {
+    EventExecutorGroup owner = resolveOwnerGroup(channel);
+    if (owner == null || owner.isTerminated()) {
+      return;
+    }
+    Set<EventExecutorGroup> known = HOOKED_GROUPS.get(database);
+    if (known != null && known.contains(owner)) {
+      return;
+    }
+    synchronized (BATCH_LOCK) {
+      attachGroupShutdownLocked(database, channel);
+    }
+  }
+
+  private static EventExecutorGroup resolveOwnerGroup(Channel channel) {
+    if (channel == null || channel.eventLoop() == null) {
+      return null;
+    }
+    EventExecutorGroup owner = channel.eventLoop().parent();
+    return owner != null ? owner : channel.eventLoop();
   }
 
   private static SqliteWriteBatchEngine createOffLoopBatchEngine(Database database)
@@ -238,21 +321,13 @@ public final class P12WaveRouter {
     return created.get();
   }
 
-  private static void attachGroupShutdown(Database database, Channel channel) {
-    if (channel == null || channel.eventLoop() == null) {
+  private static void attachGroupShutdownLocked(Database database, Channel channel) {
+    EventExecutorGroup trackedGroup = resolveOwnerGroup(channel);
+    if (trackedGroup == null || trackedGroup.isTerminated()) {
       return;
     }
-    EventExecutorGroup owner = channel.eventLoop().parent();
-    if (owner == null) {
-      owner = channel.eventLoop();
-    }
-    if (owner.isTerminated()) {
-      return;
-    }
-    EventExecutorGroup trackedGroup = owner;
     Set<EventExecutorGroup> groups =
-        HOOKED_GROUPS.computeIfAbsent(
-            database, ignored -> Collections.newSetFromMap(new IdentityHashMap<>()));
+        HOOKED_GROUPS.computeIfAbsent(database, ignored -> ConcurrentHashMap.newKeySet());
     if (!groups.add(trackedGroup)) {
       return;
     }
@@ -268,8 +343,9 @@ public final class P12WaveRouter {
       if (groups != null) {
         groups.remove(terminatedGroup);
         if (groups.isEmpty()) {
+          toClose = FAST_ENGINES.remove(database);
+          FAST_DAOS.remove(database);
           HOOKED_GROUPS.remove(database);
-          toClose = SHARED_BATCH_ENGINES.remove(database);
         }
       }
     }
@@ -281,6 +357,14 @@ public final class P12WaveRouter {
       Runtime.getRuntime()
           .addShutdownHook(new Thread(P12WaveRouter::shutdownAllBatchEngines, "p12-wal-shutdown"));
     }
+  }
+
+  private static boolean[] buildRedlineTable() {
+    boolean[] table = new boolean[MAX_OPCODE_SLOTS];
+    for (int opcode : REDLINE_LIST) {
+      table[opcode] = true;
+    }
+    return table;
   }
 
   private static void closeQuietly(SqliteWriteBatchEngine engine) {

@@ -117,8 +117,13 @@ public final class P12EconomyService {
 
   /** Builds directed GOLD <-> ITEM conversion edges from real runtime NPC shop pricing tables. */
   public static List<PriceEdge> buildRuntimeShopPriceEdges(P12ContentCatalogDao catalogDao) {
-    List<P12ContentCatalogDao.ShopOfferPrice> offers = catalogDao.loadRuntimeNpcShopOffers();
-    if (offers.isEmpty()) {
+    return buildRuntimeShopPriceEdges(catalogDao.loadRuntimeNpcShopOffers());
+  }
+
+  /** Builds directed GOLD <-> ITEM conversion edges from an already-loaded shop offer snapshot. */
+  public static List<PriceEdge> buildRuntimeShopPriceEdges(
+      List<P12ContentCatalogDao.ShopOfferPrice> offers) {
+    if (offers == null || offers.isEmpty()) {
       return List.of();
     }
     List<PriceEdge> edges = new ArrayList<>(offers.size() * 2);
@@ -137,11 +142,11 @@ public final class P12EconomyService {
 
   /**
    * Executes non-tautological Bellman-Ford negative-weight cycle detection against actual
-   * runtime NPC shop buy/sell pricing tables in the provided catalog DAO.
+   * runtime NPC shop buy/sell pricing tables in a single database read.
    */
   public static ArbitrageAuditResult auditRuntimeShopArbitrage(P12ContentCatalogDao catalogDao) {
     List<P12ContentCatalogDao.ShopOfferPrice> offers = catalogDao.loadRuntimeNpcShopOffers();
-    List<PriceEdge> edges = buildRuntimeShopPriceEdges(catalogDao);
+    List<PriceEdge> edges = buildRuntimeShopPriceEdges(offers);
     boolean hasCycle = !edges.isEmpty() && hasNegativeWeightArbitrageCycle(edges);
     return new ArbitrageAuditResult(offers.size(), hasCycle);
   }
@@ -169,7 +174,13 @@ public final class P12EconomyService {
     }
     if (opcode == OP_CASH_EXCHANGE_UNREGISTER) {
       long orderId = readPositiveLongOrDefault(packet.body(), 1L);
-      stateDao.updateCashExchangeStatus(orderId, characterId, "CANCELLED");
+      P12StockSaveBridge.StockActionResult stock =
+          P12StockSaveBridge.unregisterCashExchangeGoldAtomic(stateDao, characterId, orderId);
+      if (stock.rejected()) {
+        overrides.put("Result", 1);
+      } else if (!stock.applied()) {
+        stateDao.updateCashExchangeStatus(orderId, characterId, "CANCELLED");
+      }
       overrides.put("OidCashExchange", orderId);
       return true;
     }
@@ -211,7 +222,16 @@ public final class P12EconomyService {
       }
     }
     float rate = salePrice > 0L ? (float) ((double) goldAmount / (double) salePrice) : 1.0F;
-    long orderId = stateDao.insertCashExchangeOrder(characterId, goldAmount, rate, "LISTED");
+    P12StockSaveBridge.StockActionResult stock =
+        P12StockSaveBridge.registerCashExchangeGoldAtomic(stateDao, characterId, goldAmount, rate);
+    if (stock.rejected()) {
+      overrides.put("Result", 1);
+      return true;
+    }
+    long orderId =
+        stock.applied()
+            ? stock.primaryId()
+            : stateDao.insertCashExchangeOrder(characterId, goldAmount, rate, "LISTED");
     String seller = clientSession.account() == null ? "" : clientSession.account();
     overrides.put("CashExchangeSerial", orderId);
     overrides.put("SellerId", seller);
@@ -243,9 +263,20 @@ public final class P12EconomyService {
       orderSerial = new PacketReader(body).u64();
     }
     String idemKey = "buy_gold:" + orderSerial + ":" + goldAmount + ":" + cashAmount;
+    P12StockSaveBridge.StockActionResult stock =
+        P12StockSaveBridge.buyCashExchangeGoldAtomic(
+            stateDao, characterId, orderSerial, idemKey, cashAmount);
+    if (stock.applied()) {
+      overrides.put("Result", 0);
+      return true;
+    }
+    if (stock.rejected()) {
+      overrides.put("Result", 1);
+      return true;
+    }
     boolean claimed = stateDao.claimIdempotencyKey(characterId, idemKey, "CashExchange.BuyGold");
     if (claimed && orderSerial > 0L) {
-      stateDao.updateCashExchangeStatus(orderSerial, characterId, "MATCHED");
+      stateDao.matchCashExchangeOrder(orderSerial);
     }
     overrides.put("Result", claimed ? 0 : 1);
     return true;
@@ -261,11 +292,26 @@ public final class P12EconomyService {
       byte[] body = packet.body();
       int bettingType = body != null && body.length >= 4 ? (int) new PacketReader(body).u32() : 1;
       long stake = readBettingStake(body);
-      stateDao.insertBettingTicket(characterId, 1, bettingType, stake);
+      P12StockSaveBridge.StockActionResult stock =
+          P12StockSaveBridge.placeBettingStakeAtomic(stateDao, characterId, 1, bettingType, stake);
+      if (stock.rejected()) {
+        overrides.put("Result", 1);
+        return true;
+      }
+      if (!stock.applied()) {
+        stateDao.insertBettingTicket(characterId, 1, bettingType, stake);
+      }
       overrides.put("Result", 0);
       return true;
     }
     if (opcode == OP_BETTING_REWARD) {
+      P12StockSaveBridge.StockActionResult stock =
+          P12StockSaveBridge.claimBettingRewardAtomic(stateDao, characterId);
+      if (stock.rejected()) {
+        overrides.put("IsSucceeded", false);
+        overrides.put("Result", 1);
+        return true;
+      }
       overrides.put("IsSucceeded", true);
       stateDao.putPreference(characterId, "betting_last_reward", "CLAIMED");
       return true;
@@ -353,8 +399,8 @@ public final class P12EconomyService {
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_CASHSHOP_EXPAND_SOUL) {
-      int current = parseIntOrDefault(stateDao.getPreference(characterId, "soul_capacity", "16"), 16);
-      int expanded = current + 8;
+      int added = stateDao.incrementProgressionLevel(characterId, "soul_capacity_delta", "EXP", 8);
+      int expanded = 16 + added;
       stateDao.putPreference(characterId, "soul_capacity", Integer.toString(expanded));
       stateDao.grantEntitlement(characterId, "soul_capacity_expand", 1, 0L);
       overrides.put("SoulCapacity", (long) expanded);
@@ -467,7 +513,9 @@ public final class P12EconomyService {
     }
     int vertexCount = assets.size();
     for (int step = 0; step < vertexCount - 1; step++) {
-      relaxAllEdges(edges, distance);
+      if (!relaxAllEdges(edges, distance)) {
+        return false;
+      }
     }
     return relaxAllEdges(edges, distance);
   }
@@ -517,13 +565,5 @@ public final class P12EconomyService {
     }
     long rawStake = reader.u32();
     return rawStake > 0L && rawStake <= 10000000L ? rawStake : 100L;
-  }
-
-  private static int parseIntOrDefault(String text, int fallback) {
-    try {
-      return Integer.parseInt(text);
-    } catch (NumberFormatException ignored) {
-      return fallback;
-    }
   }
 }

@@ -232,7 +232,7 @@
     },
     "after": {
       "scope": "server-source/src/**/*.java",
-      "files": 485,
+      "files": 489,
       "ternary_rows": 0,
       "ternary_files": 0,
       "packed_rows_all": 0,
@@ -88462,7 +88462,7 @@
     }
   },
   "after": {
-    "files": 570,
+    "files": 574,
     "total": {
       "nested_ternaries": 0,
       "packed_lines": 0,
@@ -92385,6 +92385,24 @@
         },
         "rows": {}
       },
+      "server-source/src/main/java/org/jfzr/feature/P12StockSaveBridge.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
       "server-source/src/main/java/org/jfzr/feature/P12WaveHandlers.java": {
         "counts": {
           "nested_ternaries": 0,
@@ -95337,6 +95355,42 @@
         },
         "rows": {}
       },
+      "server-source/src/main/java/org/jfzr/protocol/P12ConditionalS2cCodec.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
+      "server-source/src/main/java/org/jfzr/protocol/P12ItemWireHelper.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
       "server-source/src/main/java/org/jfzr/protocol/PackageUseCodec.java": {
         "counts": {
           "nested_ternaries": 0,
@@ -96778,6 +96832,24 @@
         "rows": {}
       },
       "server-source/src/test/java/P12CombatReportRegression.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
+      "server-source/src/test/java/P12DeepeningRegression.java": {
         "counts": {
           "nested_ternaries": 0,
           "packed_lines": 0,

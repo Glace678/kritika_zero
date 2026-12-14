@@ -88,13 +88,31 @@ public final class P12InventoryTransformService {
     }
     if (opcode == OP_SHOP_ADOPT_PET) {
       int itemHash = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 1001;
-      int adopted = stateDao.incrementProgressionLevel(characterId, "pets_adopted", "ADOPTED", 1);
+      P12StockSaveBridge.StockActionResult stock =
+          P12StockSaveBridge.adoptPetFromShopAtomic(stateDao, characterId, itemHash);
+      if (stock.rejected()) {
+        overrides.put("Result", 1);
+        return;
+      }
+      int adopted =
+          stock.applied()
+              ? (int) stock.secondaryValue()
+              : stateDao.incrementProgressionLevel(characterId, "pets_adopted", "ADOPTED", 1);
       overrides.put("ItemHash", itemHash);
       overrides.put("IsJackpot", adopted % 10 == 0);
       return;
     }
     if (opcode == OP_SHOP_SELL_ITEMS) {
-      stateDao.incrementProgressionLevel(characterId, "shop_batch_sells", "SOLD", 1);
+      int slotIndex = packet.bodyLength() >= 4 ? readInt(packet.body(), 0) : 0;
+      P12StockSaveBridge.StockActionResult stock =
+          P12StockSaveBridge.sellInventoryItemAtomic(stateDao, characterId, slotIndex);
+      if (stock.rejected()) {
+        overrides.put("Result", 1);
+        return;
+      }
+      if (!stock.applied()) {
+        stateDao.incrementProgressionLevel(characterId, "shop_batch_sells", "SOLD", 1);
+      }
       return;
     }
     if (opcode == OP_SHOP_TELEPORT_VILLAGE) {
@@ -111,7 +129,16 @@ public final class P12InventoryTransformService {
       return;
     }
     if (opcode == OP_UPGRADE_JEWEL_ITEM) {
-      int tier = stateDao.incrementProgressionLevel(characterId, "jewel_upgrade_count", "UP", 1);
+      P12StockSaveBridge.StockActionResult stock =
+          P12StockSaveBridge.upgradeJewelItemAtomic(stateDao, characterId);
+      if (stock.rejected()) {
+        overrides.put("Result", 1);
+        return;
+      }
+      int tier =
+          stock.applied()
+              ? (int) stock.secondaryValue()
+              : stateDao.incrementProgressionLevel(characterId, "jewel_upgrade_count", "UP", 1);
       overrides.put("OutputJewelId", "Jewel_Tier_" + Math.min(10, tier));
       overrides.put("StackCount", 1L);
       return;

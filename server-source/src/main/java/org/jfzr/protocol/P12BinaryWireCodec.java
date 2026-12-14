@@ -22,32 +22,63 @@ import java.util.Set;
  *
  * <p>All schemas are loaded from {@code /p12_wire_schemas.tsv} and {@code /p12_s2c_catalog.tsv},
  * extracted directly from {@code bin32/JFZR.exe} Serialize machine code and RTTI vtables.
+ * O(1) zero-boxing opcode tables and precomputed indexed field keys avoid hot-path allocations.
  */
 public final class P12BinaryWireCodec {
   public static final int ARRAY_TYPE_TAG = 14652;
   public static final int MAP_TYPE_TAG = 52878;
   public static final int DATETIME_TYPE_TAG = 30425;
+  private static final int MAX_OPCODE_SLOTS = 65536;
+  private static final int MAX_CONTAINER_ELEMENTS = 65535;
+  private static final int CACHED_ITEM_TAGS = 64;
   private static final int EXPECTED_ROUTE_COLUMNS = 10;
   private static final int EXPECTED_S2C_COLUMNS = 8;
+
+  private static final int[] ITEM_TAG_CACHE = buildItemTagCache("item_");
+  private static final int[] MAP_KEY_TAG_CACHE = buildItemTagCache("item_first_");
+  private static final int[] MAP_VAL_TAG_CACHE = buildItemTagCache("item_second_");
+
   private static final Map<Integer, RouteSchema> ROUTES = loadRoutes();
   private static final Map<Integer, S2cSchema> S2C_CATALOG = loadS2cCatalog();
+  private static final RouteSchema[] ROUTE_TABLE = buildRouteTable(ROUTES);
+  private static final S2cSchema[] S2C_TABLE = buildS2cTable(S2C_CATALOG);
 
   private P12BinaryWireCodec() {}
 
-  public record FieldSpec(String name, String type, int tag16, int type16) {}
+  public record FieldSpec(String name, String type, int tag16, int type16, String indexedKey) {
+    public FieldSpec(String name, String type, int tag16, int type16) {
+      this(name, type, tag16, type16, name + "_0");
+    }
+  }
 
   /**
    * Optional typed payload for emitting non-empty binary array or associative-array containers.
-   * Each element carries its already-encoded binary body matching JFZR item_N / item_first_N wire.
+   * Matches {@code AllM::Net::StreamWriter}: object elements ({@code type16 > 0}) write
+   * {@code item_N / item_first_N / item_second_N} plus {@code type16}; scalar elements
+   * ({@code type16 == 0}) write raw element bytes without field/type tags.
    */
   public record ContainerPayload(
-      List<byte[]> arrayItems, List<Map.Entry<byte[], byte[]>> mapEntries, int elemType16) {
+      List<byte[]> arrayItems,
+      List<Map.Entry<byte[], byte[]>> mapEntries,
+      int elemType16,
+      int keyType16,
+      int valueType16) {
+    public ContainerPayload(
+        List<byte[]> arrayItems, List<Map.Entry<byte[], byte[]>> mapEntries, int elemType16) {
+      this(arrayItems, mapEntries, elemType16, 0, 0);
+    }
+
     public static ContainerPayload arrayOf(List<byte[]> items, int elementType16) {
-      return new ContainerPayload(List.copyOf(items), List.of(), elementType16);
+      return new ContainerPayload(List.copyOf(items), List.of(), elementType16, 0, 0);
     }
 
     public static ContainerPayload mapOf(List<Map.Entry<byte[], byte[]>> entries) {
-      return new ContainerPayload(List.of(), List.copyOf(entries), 0);
+      return new ContainerPayload(List.of(), List.copyOf(entries), 0, 0, 0);
+    }
+
+    public static ContainerPayload mapOf(
+        List<Map.Entry<byte[], byte[]>> entries, int keyType16, int valueType16) {
+      return new ContainerPayload(List.of(), List.copyOf(entries), 0, keyType16, valueType16);
     }
   }
 
@@ -78,11 +109,14 @@ public final class P12BinaryWireCodec {
       List<FieldSpec> fields) {}
 
   public static boolean supportsC2s(int c2sOpcode) {
-    return ROUTES.containsKey(c2sOpcode);
+    return c2sOpcode >= 0 && c2sOpcode < MAX_OPCODE_SLOTS && ROUTE_TABLE[c2sOpcode] != null;
   }
 
   public static RouteSchema route(int c2sOpcode) {
-    return ROUTES.get(c2sOpcode);
+    if (c2sOpcode < 0 || c2sOpcode >= MAX_OPCODE_SLOTS) {
+      return null;
+    }
+    return ROUTE_TABLE[c2sOpcode];
   }
 
   public static Map<Integer, RouteSchema> allRoutes() {
@@ -94,15 +128,41 @@ public final class P12BinaryWireCodec {
   }
 
   public static boolean supportsS2c(int s2cOpcode) {
-    return S2C_CATALOG.containsKey(s2cOpcode);
+    return s2cOpcode >= 0 && s2cOpcode < MAX_OPCODE_SLOTS && S2C_TABLE[s2cOpcode] != null;
+  }
+
+  /** Returns true if the S2C opcode is backed by either the unconditional or conditional codec. */
+  public static boolean supportsAnyS2c(int s2cOpcode) {
+    return supportsS2c(s2cOpcode) || P12ConditionalS2cCodec.supports(s2cOpcode);
   }
 
   public static S2cSchema s2cSchema(int s2cOpcode) {
-    return S2C_CATALOG.get(s2cOpcode);
+    if (s2cOpcode < 0 || s2cOpcode >= MAX_OPCODE_SLOTS) {
+      return null;
+    }
+    return S2C_TABLE[s2cOpcode];
   }
 
   public static Map<Integer, S2cSchema> allS2cSchemas() {
     return S2C_CATALOG;
+  }
+
+  public static int itemTag16(int index) {
+    return index >= 0 && index < CACHED_ITEM_TAGS
+        ? ITEM_TAG_CACHE[index]
+        : OpcodeHash.hash16("item_" + index);
+  }
+
+  public static int mapKeyTag16(int index) {
+    return index >= 0 && index < CACHED_ITEM_TAGS
+        ? MAP_KEY_TAG_CACHE[index]
+        : OpcodeHash.hash16("item_first_" + index);
+  }
+
+  public static int mapValueTag16(int index) {
+    return index >= 0 && index < CACHED_ITEM_TAGS
+        ? MAP_VAL_TAG_CACHE[index]
+        : OpcodeHash.hash16("item_second_" + index);
   }
 
   public static Packet encodeReply(RouteSchema routeSchema, Map<String, Object> overrides) {
@@ -113,7 +173,7 @@ public final class P12BinaryWireCodec {
   }
 
   public static Packet encodeS2c(int s2cOpcode, Map<String, Object> overrides) {
-    S2cSchema schema = S2C_CATALOG.get(s2cOpcode);
+    S2cSchema schema = s2cSchema(s2cOpcode);
     if (schema == null) {
       throw new IllegalArgumentException("Unknown P12 S2C catalog opcode: " + s2cOpcode);
     }
@@ -128,7 +188,7 @@ public final class P12BinaryWireCodec {
   }
 
   public static Map<String, Object> decodeS2c(int s2cOpcode, byte[] body) {
-    S2cSchema schema = S2C_CATALOG.get(s2cOpcode);
+    S2cSchema schema = s2cSchema(s2cOpcode);
     if (schema == null) {
       throw new IllegalArgumentException("Unknown P12 S2C catalog opcode: " + s2cOpcode);
     }
@@ -139,13 +199,17 @@ public final class P12BinaryWireCodec {
       int s2cOpcode, List<FieldSpec> fields, Map<String, Object> overrides) {
     PacketWriter writer = new PacketWriter();
     Map<String, Object> values = overrides == null ? Collections.emptyMap() : overrides;
-    int fieldIndex = 0;
-    for (FieldSpec fieldSpec : fields) {
-      String indexedKey = fieldSpec.name() + "_" + fieldIndex;
-      Object supplied =
-          values.containsKey(indexedKey) ? values.get(indexedKey) : values.get(fieldSpec.name());
+    boolean hasOverrides = !values.isEmpty();
+    for (int index = 0; index < fields.size(); index++) {
+      FieldSpec fieldSpec = fields.get(index);
+      Object supplied = null;
+      if (hasOverrides) {
+        supplied = values.get(fieldSpec.indexedKey());
+        if (supplied == null) {
+          supplied = values.get(fieldSpec.name());
+        }
+      }
       writeField(writer, fieldSpec, supplied);
-      fieldIndex++;
     }
     return new Packet(s2cOpcode, writer.toByteArray());
   }
@@ -153,15 +217,14 @@ public final class P12BinaryWireCodec {
   private static Map<String, Object> decodeFields(
       int s2cOpcode, List<FieldSpec> fields, byte[] body) {
     PacketReader reader = new PacketReader(body);
-    LinkedHashMap<String, Object> decoded = new LinkedHashMap<>();
-    int fieldIndex = 0;
-    for (FieldSpec fieldSpec : fields) {
+    LinkedHashMap<String, Object> decoded = new LinkedHashMap<>(fields.size() * 2);
+    for (int index = 0; index < fields.size(); index++) {
+      FieldSpec fieldSpec = fields.get(index);
       Object value = readField(reader, fieldSpec);
       String key = decoded.containsKey(fieldSpec.name())
-          ? fieldSpec.name() + "_" + fieldIndex
+          ? fieldSpec.indexedKey()
           : fieldSpec.name();
       decoded.put(key, value);
-      fieldIndex++;
     }
     if (reader.remaining() != 0) {
       throw new IllegalArgumentException(
@@ -171,8 +234,7 @@ public final class P12BinaryWireCodec {
   }
 
   private static void writeField(PacketWriter writer, FieldSpec fieldSpec, Object supplied) {
-    String fieldType = fieldSpec.type();
-    switch (fieldType) {
+    switch (fieldSpec.type()) {
       case "bool" -> writer.u8(asBoolean(supplied) ? 1 : 0);
       case "u8", "i8" -> writer.u8((int) asLong(supplied));
       case "u16", "i16" -> writer.u16((int) asLong(supplied));
@@ -189,7 +251,7 @@ public final class P12BinaryWireCodec {
       case "array" -> writeArrayField(writer, fieldSpec, supplied);
       case "map" -> writeMapField(writer, fieldSpec, supplied);
       case "struct_hdr" -> writer.u16(fieldSpec.tag16()).u16(fieldSpec.type16());
-      default -> throw new IllegalArgumentException("Unsupported P12 wire type: " + fieldType);
+      default -> throw new IllegalArgumentException("Unsupported P12 wire type: " + fieldSpec.type());
     }
   }
 
@@ -199,9 +261,8 @@ public final class P12BinaryWireCodec {
       List<byte[]> items = payload.arrayItems();
       writer.u32(items.size());
       for (int index = 0; index < items.size(); index++) {
-        writer.u16(OpcodeHash.hash16("item_" + index));
         if (payload.elemType16() > 0) {
-          writer.u16(payload.elemType16());
+          writer.u16(itemTag16(index)).u16(payload.elemType16());
         }
         writer.bytes(items.get(index));
       }
@@ -217,9 +278,13 @@ public final class P12BinaryWireCodec {
       writer.u32(entries.size());
       for (int index = 0; index < entries.size(); index++) {
         Map.Entry<byte[], byte[]> entry = entries.get(index);
-        writer.u16(OpcodeHash.hash16("item_first_" + index));
+        if (payload.keyType16() > 0) {
+          writer.u16(mapKeyTag16(index)).u16(payload.keyType16());
+        }
         writer.bytes(entry.getKey());
-        writer.u16(OpcodeHash.hash16("item_second_" + index));
+        if (payload.valueType16() > 0) {
+          writer.u16(mapValueTag16(index)).u16(payload.valueType16());
+        }
         writer.bytes(entry.getValue());
       }
       return;
@@ -228,8 +293,7 @@ public final class P12BinaryWireCodec {
   }
 
   private static Object readField(PacketReader reader, FieldSpec fieldSpec) {
-    String fieldType = fieldSpec.type();
-    return switch (fieldType) {
+    return switch (fieldSpec.type()) {
       case "bool" -> readBool(reader);
       case "u8", "i8" -> reader.u8();
       case "u16", "i16" -> reader.u16();
@@ -246,7 +310,7 @@ public final class P12BinaryWireCodec {
       case "array" -> readContainerHeader(reader, fieldSpec.tag16(), ARRAY_TYPE_TAG);
       case "map" -> readContainerHeader(reader, fieldSpec.tag16(), MAP_TYPE_TAG);
       case "struct_hdr" -> readStructHeader(reader, fieldSpec.tag16(), fieldSpec.type16());
-      default -> throw new IllegalArgumentException("Unsupported P12 wire type: " + fieldType);
+      default -> throw new IllegalArgumentException("Unsupported P12 wire type: " + fieldSpec.type());
     };
   }
 
@@ -332,28 +396,30 @@ public final class P12BinaryWireCodec {
     return count;
   }
 
-  /** Decodes a single-field non-empty array S2C body with fixed-size elements. */
+  /** Decodes a single-field non-empty array S2C body with fixed-size scalar or object elements. */
   public static List<byte[]> decodeFixedArrayS2c(
       int s2cOpcode, byte[] body, int elemByteSize, boolean hasElemType16) {
-    S2cSchema schema = S2C_CATALOG.get(s2cOpcode);
-    if (schema == null || schema.fields().size() != 1 || !"array".equals(schema.fields().get(0).type())) {
+    S2cSchema schema = s2cSchema(s2cOpcode);
+    if (schema == null
+        || schema.fields().size() != 1
+        || !"array".equals(schema.fields().get(0).type())) {
       throw new IllegalArgumentException("Opcode is not a single-array S2C: " + s2cOpcode);
+    }
+    if (elemByteSize < 0) {
+      throw new IllegalArgumentException("Negative element size: " + elemByteSize);
     }
     FieldSpec field = schema.fields().get(0);
     PacketReader reader = new PacketReader(body);
-    int actualTag = reader.u16();
-    int actualType = reader.u16();
-    if (actualTag != field.tag16() || actualType != ARRAY_TYPE_TAG) {
+    if (reader.u16() != field.tag16() || reader.u16() != ARRAY_TYPE_TAG) {
       throw new IllegalArgumentException("Array container header mismatch");
     }
-    long count = reader.u32();
-    List<byte[]> items = new ArrayList<>((int) count);
+    int count = validateElementCount(reader.u32(), reader.remaining(), elemByteSize + (hasElemType16 ? 4 : 0));
+    List<byte[]> items = new ArrayList<>(count);
     for (int index = 0; index < count; index++) {
-      int itemTag = reader.u16();
-      if (itemTag != OpcodeHash.hash16("item_" + index)) {
-        throw new IllegalArgumentException("Array item tag mismatch at index " + index);
-      }
       if (hasElemType16) {
+        if (reader.u16() != itemTag16(index)) {
+          throw new IllegalArgumentException("Array item tag mismatch at index " + index);
+        }
         reader.u16();
       }
       items.add(reader.bytes(elemByteSize));
@@ -364,29 +430,57 @@ public final class P12BinaryWireCodec {
     return List.copyOf(items);
   }
 
-  /** Decodes a single-field non-empty map S2C body with fixed-size key and value entries. */
+  /** Decodes a single-field non-empty map S2C body with fixed-size scalar key/value entries. */
   public static List<Map.Entry<byte[], byte[]>> decodeFixedMapS2c(
       int s2cOpcode, byte[] body, int keyByteSize, int valByteSize) {
-    S2cSchema schema = S2C_CATALOG.get(s2cOpcode);
-    if (schema == null || schema.fields().size() != 1 || !"map".equals(schema.fields().get(0).type())) {
+    return decodeFixedMapS2c(s2cOpcode, body, keyByteSize, valByteSize, false, false);
+  }
+
+  /** Decodes a single-field non-empty map S2C body with optional object key/value tags. */
+  public static List<Map.Entry<byte[], byte[]>> decodeFixedMapS2c(
+      int s2cOpcode,
+      byte[] body,
+      int keyByteSize,
+      int valByteSize,
+      boolean hasKeyType16,
+      boolean hasValType16) {
+    S2cSchema schema = s2cSchema(s2cOpcode);
+    if (schema == null
+        || schema.fields().size() != 1
+        || !"map".equals(schema.fields().get(0).type())) {
       throw new IllegalArgumentException("Opcode is not a single-map S2C: " + s2cOpcode);
+    }
+    if (keyByteSize < 0 || valByteSize < 0) {
+      throw new IllegalArgumentException("Negative map entry size");
     }
     FieldSpec field = schema.fields().get(0);
     PacketReader reader = new PacketReader(body);
-    int actualTag = reader.u16();
-    int actualType = reader.u16();
-    if (actualTag != field.tag16() || actualType != MAP_TYPE_TAG) {
+    if (reader.u16() != field.tag16() || reader.u16() != MAP_TYPE_TAG) {
       throw new IllegalArgumentException("Map container header mismatch");
     }
-    long count = reader.u32();
-    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>((int) count);
+    int entryOverhead = 0;
+    if (hasKeyType16) {
+      entryOverhead += 4;
+    }
+    if (hasValType16) {
+      entryOverhead += 4;
+    }
+    int count =
+        validateElementCount(reader.u32(), reader.remaining(), keyByteSize + valByteSize + entryOverhead);
+    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(count);
     for (int index = 0; index < count; index++) {
-      if (reader.u16() != OpcodeHash.hash16("item_first_" + index)) {
-        throw new IllegalArgumentException("Map key tag mismatch at index " + index);
+      if (hasKeyType16) {
+        if (reader.u16() != mapKeyTag16(index)) {
+          throw new IllegalArgumentException("Map key tag mismatch at index " + index);
+        }
+        reader.u16();
       }
       byte[] key = reader.bytes(keyByteSize);
-      if (reader.u16() != OpcodeHash.hash16("item_second_" + index)) {
-        throw new IllegalArgumentException("Map value tag mismatch at index " + index);
+      if (hasValType16) {
+        if (reader.u16() != mapValueTag16(index)) {
+          throw new IllegalArgumentException("Map value tag mismatch at index " + index);
+        }
+        reader.u16();
       }
       byte[] value = reader.bytes(valByteSize);
       entries.add(Map.entry(key, value));
@@ -395,6 +489,17 @@ public final class P12BinaryWireCodec {
       throw new IllegalArgumentException("Unread map bytes remaining=" + reader.remaining());
     }
     return List.copyOf(entries);
+  }
+
+  private static int validateElementCount(long count, int remainingBytes, int minBytesPerItem) {
+    if (count < 0L || count > MAX_CONTAINER_ELEMENTS) {
+      throw new IllegalArgumentException("Container element count out of bounds: " + count);
+    }
+    if (minBytesPerItem > 0 && count * (long) minBytesPerItem > remainingBytes) {
+      throw new IllegalArgumentException(
+          "Container element count exceeds remaining bytes: count=" + count);
+    }
+    return (int) count;
   }
 
   private static String readStructHeader(PacketReader reader, int expectedTag, int expectedType) {
@@ -442,6 +547,36 @@ public final class P12BinaryWireCodec {
       return text;
     }
     return "";
+  }
+
+  private static int[] buildItemTagCache(String prefix) {
+    int[] cache = new int[CACHED_ITEM_TAGS];
+    for (int index = 0; index < CACHED_ITEM_TAGS; index++) {
+      cache[index] = OpcodeHash.hash16(prefix + index);
+    }
+    return cache;
+  }
+
+  private static RouteSchema[] buildRouteTable(Map<Integer, RouteSchema> routeMap) {
+    RouteSchema[] table = new RouteSchema[MAX_OPCODE_SLOTS];
+    for (RouteSchema schema : routeMap.values()) {
+      int opcode = schema.c2sOpcode();
+      if (opcode >= 0 && opcode < MAX_OPCODE_SLOTS) {
+        table[opcode] = schema;
+      }
+    }
+    return table;
+  }
+
+  private static S2cSchema[] buildS2cTable(Map<Integer, S2cSchema> s2cMap) {
+    S2cSchema[] table = new S2cSchema[MAX_OPCODE_SLOTS];
+    for (S2cSchema schema : s2cMap.values()) {
+      int opcode = schema.s2cOpcode();
+      if (opcode >= 0 && opcode < MAX_OPCODE_SLOTS) {
+        table[opcode] = schema;
+      }
+    }
+    return table;
   }
 
   private static Map<Integer, RouteSchema> loadRoutes() {
@@ -523,14 +658,19 @@ public final class P12BinaryWireCodec {
     }
     String[] tokens = rawSpec.split(";");
     List<FieldSpec> list = new ArrayList<>(tokens.length);
-    for (String token : tokens) {
+    for (int index = 0; index < tokens.length; index++) {
+      String token = tokens[index];
       String[] parts = token.split("\\|", -1);
       if (parts.length != 4) {
         throw new IllegalArgumentException("Malformed P12 field spec: " + token);
       }
       list.add(
           new FieldSpec(
-              parts[0], parts[1], Integer.parseInt(parts[2]), Integer.parseInt(parts[3])));
+              parts[0],
+              parts[1],
+              Integer.parseInt(parts[2]),
+              Integer.parseInt(parts[3]),
+              parts[0] + "_" + index));
     }
     return List.copyOf(list);
   }

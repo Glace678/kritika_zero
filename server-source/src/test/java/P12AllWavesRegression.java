@@ -112,8 +112,9 @@ public final class P12AllWavesRegression {
             Map.of(
                 "Results",
                 P12BinaryWireCodec.ContainerPayload.arrayOf(
-                    List.of(new PacketWriter().u32(1).u32(0).toByteArray()), 0)));
-    List<byte[]> arrItems = P12BinaryWireCodec.decodeFixedArrayS2c(0x421A, nonEmptyArr.body(), 8, false);
+                    List.of(new PacketWriter().u32(1).u32(0).toByteArray()),
+                    OpcodeHash.hash16("pair"))));
+    List<byte[]> arrItems = P12BinaryWireCodec.decodeFixedArrayS2c(0x421A, nonEmptyArr.body(), 8, true);
     check(arrItems.size() == 1, "typed non-empty array decode yields 1 item");
     PacketReader elemReader = new PacketReader(arrItems.get(0));
     check(elemReader.u32() == 1L && elemReader.u32() == 0L, "non-empty array element payload matches");

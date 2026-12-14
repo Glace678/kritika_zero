@@ -10,8 +10,10 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.CompletableFuture;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
 
 /**
  * Isolated SQLite WAL persistence DAO for Phase 12 Waves 1-5 business state.
@@ -157,9 +159,69 @@ public final class P12WaveStateDao {
     return this.batchEngine != null;
   }
 
+  /** Row projection for CashExchange orders matched/cancelled atomically. */
+  public record CashExchangeOrderRow(
+      long orderId, int sellerCharacterId, long goldAmount, float exchangeRate) {}
+
+  /** Business rejection exception that triggers SQLite savepoint/tx rollback without WAL error. */
+  public static final class BusinessRejectionException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    public BusinessRejectionException(String message) {
+      super(message);
+    }
+  }
+
   @FunctionalInterface
-  private interface SqlWriteWork<T> {
+  public interface SqlWriteWork<T> {
     T execute(Connection connection) throws SQLException;
+  }
+
+  /**
+   * Executes a multi-statement mutation atomically inside a single SQLite write transaction.
+   * Under {@link SqliteWriteBatchEngine}, runs inside the single-writer {@code SAVEPOINT}; under
+   * standalone {@link Database}, acquires an explicit {@link WriteTxn} ({@code BEGIN IMMEDIATE}).
+   */
+  public <T> T runAtomic(boolean immediate, SqlWriteWork<T> work) {
+    if (this.batchEngine != null) {
+      try {
+        return this.batchEngine.write(
+            immediate,
+            connection -> {
+              ensureSchemaOnce(connection);
+              return work.execute(connection);
+            });
+      } catch (BusinessRejectionException rejected) {
+        throw rejected;
+      } catch (Exception failure) {
+        if (failure.getCause() instanceof BusinessRejectionException rejected) {
+          throw rejected;
+        }
+        throw new IllegalStateException("P12 atomic WAL write failed", failure);
+      }
+    }
+    try (Connection connection = this.database.open();
+        WriteTxn transaction = new WriteTxn(connection)) {
+      ensureSchemaOnce(connection);
+      T result = work.execute(connection);
+      transaction.commit();
+      return result;
+    } catch (BusinessRejectionException rejected) {
+      throw rejected;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("P12 atomic SQLite write failed", failure);
+    }
+  }
+
+  /** Waits until all previously queued asynchronous WAL audit writes are committed. */
+  public void flush() {
+    if (this.batchEngine != null) {
+      try {
+        this.batchEngine.write(true, connection -> null);
+      } catch (Exception failure) {
+        throw new IllegalStateException("P12 WAL flush failed", failure);
+      }
+    }
   }
 
   private <T> T runRead(SqlWriteWork<T> work) {
@@ -202,6 +264,21 @@ public final class P12WaveStateDao {
     }
   }
 
+  private void runWriteAsync(SqlWriteWork<Void> work) {
+    if (this.batchEngine != null) {
+      CompletableFuture<Void> queued =
+          this.batchEngine.submit(
+              false,
+              connection -> {
+                ensureSchemaOnce(connection);
+                return work.execute(connection);
+              });
+      queued.exceptionally(ignored -> null);
+      return;
+    }
+    runWrite(false, work);
+  }
+
   private void ensureSchemaOnce(Connection connection) throws SQLException {
     if (INITIALIZED_DATABASES.contains(this.database)) {
       return;
@@ -239,8 +316,7 @@ public final class P12WaveStateDao {
             + "ON CONFLICT(character_id, c2s_opcode) DO UPDATE SET "
             + "hit_count = hit_count + 1, last_body_bytes = excluded.last_body_bytes, "
             + "updated_at = excluded.updated_at";
-    runWrite(
-        false,
+    runWriteAsync(
         connection -> {
           try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
             statement.setInt(1, characterId);
@@ -264,7 +340,7 @@ public final class P12WaveStateDao {
             + "ON CONFLICT(character_id, pref_key) DO UPDATE SET "
             + "pref_value = excluded.pref_value, updated_at = excluded.updated_at";
     runWrite(
-        false,
+        true,
         connection -> {
           try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
             statement.setInt(1, characterId);
@@ -344,7 +420,7 @@ public final class P12WaveStateDao {
             + "mode = excluded.mode, minigame_score = excluded.minigame_score, "
             + "state = excluded.state, updated_at = excluded.updated_at";
     runWrite(
-        false,
+        true,
         connection -> {
           try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
             statement.setString(1, partyId);
@@ -371,7 +447,7 @@ public final class P12WaveStateDao {
             + "state_value = excluded.state_value, level_value = excluded.level_value, "
             + "updated_at = excluded.updated_at";
     runWrite(
-        false,
+        true,
         connection -> {
           try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
             statement.setInt(1, characterId);
@@ -400,7 +476,7 @@ public final class P12WaveStateDao {
     String selectSql =
         "SELECT level_value FROM p12_progression_state WHERE character_id = ? AND state_key = ?";
     return runWrite(
-        false,
+        true,
         connection -> {
           try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
             statement.setInt(1, characterId);
@@ -588,6 +664,40 @@ public final class P12WaveStateDao {
         });
   }
 
+  /** Atomically transitions a LISTED exchange order to MATCHED regardless of buyer characterId. */
+  public CashExchangeOrderRow matchCashExchangeOrder(long orderId) {
+    long nowMillis = System.currentTimeMillis();
+    String selectSql =
+        "SELECT order_id, character_id, gold_amount, exchange_rate "
+            + "FROM p12_cash_exchange_order WHERE order_id = ? AND status = 'LISTED'";
+    String updateSql =
+        "UPDATE p12_cash_exchange_order SET status = 'MATCHED', updated_at = ? "
+            + "WHERE order_id = ? AND status = 'LISTED'";
+    return runAtomic(
+        true,
+        connection -> {
+          CashExchangeOrderRow orderRow = null;
+          try (PreparedStatement query = connection.prepareStatement(selectSql)) {
+            query.setLong(1, orderId);
+            try (ResultSet rows = query.executeQuery()) {
+              if (rows.next()) {
+                orderRow =
+                    new CashExchangeOrderRow(
+                        rows.getLong(1), rows.getInt(2), rows.getLong(3), rows.getFloat(4));
+              }
+            }
+          }
+          if (orderRow == null) {
+            return null;
+          }
+          try (PreparedStatement update = connection.prepareStatement(updateSql)) {
+            update.setLong(1, nowMillis);
+            update.setLong(2, orderId);
+            return update.executeUpdate() == 1 ? orderRow : null;
+          }
+        });
+  }
+
   public long insertBettingTicket(int characterId, int roundId, int optionId, long stake) {
     if (stake <= 0L) {
       throw new IllegalArgumentException("Betting stake must be positive");
@@ -685,7 +795,7 @@ public final class P12WaveStateDao {
             + "score = excluded.score, stage_cleared = excluded.stage_cleared, "
             + "updated_at = excluded.updated_at";
     runWrite(
-        false,
+        true,
         connection -> {
           try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
             statement.setInt(1, characterId);
@@ -710,7 +820,7 @@ public final class P12WaveStateDao {
             + "losses = excluded.losses, room_state = excluded.room_state, "
             + "updated_at = excluded.updated_at";
     runWrite(
-        false,
+        true,
         connection -> {
           try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
             statement.setInt(1, characterId);
@@ -735,7 +845,7 @@ public final class P12WaveStateDao {
             + "stage_id = excluded.stage_id, status = excluded.status, "
             + "clear_count = excluded.clear_count, updated_at = excluded.updated_at";
     runWrite(
-        false,
+        true,
         connection -> {
           try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
             statement.setInt(1, characterId);
@@ -760,7 +870,7 @@ public final class P12WaveStateDao {
     String selectSql =
         "SELECT progress_value FROM p12_event_progress WHERE character_id = ? AND event_key = ?";
     return runWrite(
-        false,
+        true,
         connection -> {
           try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
             statement.setInt(1, characterId);
@@ -790,7 +900,7 @@ public final class P12WaveStateDao {
             + "relation_type = excluded.relation_type, memo = excluded.memo, "
             + "updated_at = excluded.updated_at";
     runWrite(
-        false,
+        true,
         connection -> {
           try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
             statement.setInt(1, characterId);
@@ -808,7 +918,7 @@ public final class P12WaveStateDao {
     String deleteSql =
         "DELETE FROM p12_friend_relation WHERE character_id = ? AND target_name = ?";
     runWrite(
-        false,
+        true,
         connection -> {
           try (PreparedStatement statement = connection.prepareStatement(deleteSql)) {
             statement.setInt(1, characterId);

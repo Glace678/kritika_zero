@@ -127,7 +127,7 @@ public final class P12EventSessionService {
       return;
     }
     if (opcode == OP_CREATE_SECURITY_KB) {
-      int seed = Math.abs((int) (System.nanoTime() ^ characterId));
+      int seed = (int) (System.nanoTime() ^ characterId) & 0x7FFFFFFF;
       overrides.put("Seed", seed);
       stateDao.putPreference(characterId, "sec_kb_seed", Integer.toString(seed));
       return;
