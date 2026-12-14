@@ -232,7 +232,7 @@
     },
     "after": {
       "scope": "server-source/src/**/*.java",
-      "files": 470,
+      "files": 480,
       "ternary_rows": 0,
       "ternary_files": 0,
       "packed_rows_all": 0,
@@ -88462,7 +88462,7 @@
     }
   },
   "after": {
-    "files": 555,
+    "files": 565,
     "total": {
       "nested_ternaries": 0,
       "packed_lines": 0,
@@ -90837,6 +90837,24 @@
         },
         "rows": {}
       },
+      "server-source/src/main/java/org/jfzr/data/dao/P12WaveStateDao.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
       "server-source/src/main/java/org/jfzr/data/dao/PopStageDao.java": {
         "counts": {
           "nested_ternaries": 0,
@@ -92188,6 +92206,114 @@
         "rows": {}
       },
       "server-source/src/main/java/org/jfzr/feature/InventoryTemplateSender.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
+      "server-source/src/main/java/org/jfzr/feature/P12CombatReports.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
+      "server-source/src/main/java/org/jfzr/feature/P12EconomyService.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
+      "server-source/src/main/java/org/jfzr/feature/P12ProgressionMiscService.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
+      "server-source/src/main/java/org/jfzr/feature/P12SocialService.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
+      "server-source/src/main/java/org/jfzr/feature/P12WaveHandlers.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
+      "server-source/src/main/java/org/jfzr/feature/P12WaveRouter.java": {
         "counts": {
           "nested_ternaries": 0,
           "packed_lines": 0,
@@ -95103,6 +95229,24 @@
         },
         "rows": {}
       },
+      "server-source/src/main/java/org/jfzr/protocol/P12BinaryWireCodec.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
       "server-source/src/main/java/org/jfzr/protocol/PackageUseCodec.java": {
         "counts": {
           "nested_ternaries": 0,
@@ -96508,6 +96652,42 @@
         "rows": {}
       },
       "server-source/src/test/java/LiveGmAndBanRegression.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
+      "server-source/src/test/java/P12AllWavesRegression.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
+      "server-source/src/test/java/P12CombatReportRegression.java": {
         "counts": {
           "nested_ternaries": 0,
           "packed_lines": 0,

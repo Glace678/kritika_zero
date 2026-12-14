@@ -7,58 +7,152 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 
 /**
  * Isolated SQLite WAL persistence DAO for Phase 12 Waves 1-5 business state.
  *
- * <p>Schema tables ({@code p12_wave_audit_log}, {@code p12_player_preferences},
- * {@code p12_friend_relation}, {@code p12_cash_exchange_order}) are created idempotently
- * via {@code CREATE TABLE IF NOT EXISTS} so stock saves remain 100% untouched.
+ * <p>Supports optional {@link SqliteWriteBatchEngine} single-writer batching for atomic WAL commits
+ * and falls back cleanly to standalone transactional {@link Database} connections. All tables are
+ * created idempotently via {@code CREATE TABLE IF NOT EXISTS} without altering stock save schemas.
  */
 public final class P12WaveStateDao {
+  private static final String[] SCHEMA_DDL = {
+    "CREATE TABLE IF NOT EXISTS p12_wave_audit_log ("
+        + "character_id INTEGER NOT NULL,"
+        + "wave INTEGER NOT NULL,"
+        + "system_name TEXT NOT NULL,"
+        + "c2s_opcode INTEGER NOT NULL,"
+        + "s2c_opcode INTEGER NOT NULL,"
+        + "hit_count INTEGER NOT NULL DEFAULT 1,"
+        + "last_body_bytes INTEGER NOT NULL DEFAULT 0,"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, c2s_opcode))",
+    "CREATE TABLE IF NOT EXISTS p12_player_preferences ("
+        + "character_id INTEGER NOT NULL,"
+        + "pref_key TEXT NOT NULL,"
+        + "pref_value TEXT NOT NULL,"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, pref_key))",
+    "CREATE TABLE IF NOT EXISTS p12_friend_relation ("
+        + "character_id INTEGER NOT NULL,"
+        + "target_name TEXT NOT NULL,"
+        + "relation_type TEXT NOT NULL,"
+        + "memo TEXT NOT NULL DEFAULT '',"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, target_name))",
+    "CREATE TABLE IF NOT EXISTS p12_cash_exchange_order ("
+        + "order_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + "character_id INTEGER NOT NULL,"
+        + "gold_amount INTEGER NOT NULL CHECK(gold_amount >= 0),"
+        + "exchange_rate REAL NOT NULL DEFAULT 1.0,"
+        + "status TEXT NOT NULL,"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS p12_idempotency_ledger ("
+        + "character_id INTEGER NOT NULL,"
+        + "idem_key TEXT NOT NULL,"
+        + "operation TEXT NOT NULL,"
+        + "result_code INTEGER NOT NULL DEFAULT 0,"
+        + "created_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, idem_key))",
+    "CREATE TABLE IF NOT EXISTS p12_betting_ticket ("
+        + "ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + "character_id INTEGER NOT NULL,"
+        + "round_id INTEGER NOT NULL,"
+        + "option_id INTEGER NOT NULL,"
+        + "stake INTEGER NOT NULL CHECK(stake > 0),"
+        + "status TEXT NOT NULL,"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS p12_lucky_numbers ("
+        + "ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + "character_id INTEGER NOT NULL,"
+        + "round_id INTEGER NOT NULL,"
+        + "numbers_csv TEXT NOT NULL,"
+        + "status TEXT NOT NULL,"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS p12_trade_escrow ("
+        + "trade_id TEXT PRIMARY KEY,"
+        + "initiator_id INTEGER NOT NULL,"
+        + "partner_id INTEGER NOT NULL,"
+        + "gold_a INTEGER NOT NULL CHECK(gold_a >= 0),"
+        + "gold_b INTEGER NOT NULL CHECK(gold_b >= 0),"
+        + "items_a TEXT NOT NULL DEFAULT '',"
+        + "items_b TEXT NOT NULL DEFAULT '',"
+        + "state TEXT NOT NULL,"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS p12_guild_competition ("
+        + "character_id INTEGER NOT NULL,"
+        + "mode TEXT NOT NULL,"
+        + "score INTEGER NOT NULL DEFAULT 0,"
+        + "stage_cleared INTEGER NOT NULL DEFAULT 0,"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, mode))",
+    "CREATE TABLE IF NOT EXISTS p12_pvp_match ("
+        + "character_id INTEGER PRIMARY KEY,"
+        + "mode TEXT NOT NULL,"
+        + "rating INTEGER NOT NULL DEFAULT 1000,"
+        + "wins INTEGER NOT NULL DEFAULT 0,"
+        + "losses INTEGER NOT NULL DEFAULT 0,"
+        + "room_state TEXT NOT NULL,"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS p12_autobattle_session ("
+        + "character_id INTEGER PRIMARY KEY,"
+        + "stage_id TEXT NOT NULL,"
+        + "status TEXT NOT NULL,"
+        + "clear_count INTEGER NOT NULL DEFAULT 0,"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS p12_event_progress ("
+        + "character_id INTEGER NOT NULL,"
+        + "event_key TEXT NOT NULL,"
+        + "progress_value INTEGER NOT NULL DEFAULT 0,"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, event_key))"
+  };
+
   private final Database database;
+  private final SqliteWriteBatchEngine batchEngine;
 
   public P12WaveStateDao(Database inputDatabase) {
+    this(inputDatabase, null);
+  }
+
+  public P12WaveStateDao(Database inputDatabase, SqliteWriteBatchEngine inputBatchEngine) {
     this.database = inputDatabase;
+    this.batchEngine = inputBatchEngine;
+  }
+
+  @FunctionalInterface
+  private interface SqlWriteWork<T> {
+    T execute(Connection connection) throws SQLException;
+  }
+
+  private <T> T runWrite(boolean immediate, SqlWriteWork<T> work) {
+    if (this.batchEngine != null) {
+      try {
+        return this.batchEngine.write(
+            immediate,
+            connection -> {
+              ensureSchema(connection);
+              return work.execute(connection);
+            });
+      } catch (Exception failure) {
+        throw new IllegalStateException("P12 WAL batch write failed", failure);
+      }
+    }
+    try (Connection connection = this.database.open()) {
+      ensureSchema(connection);
+      return work.execute(connection);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("P12 SQLite write failed", failure);
+    }
   }
 
   public void ensureSchema(Connection connection) throws SQLException {
     try (Statement statement = connection.createStatement()) {
-      statement.execute(
-          "CREATE TABLE IF NOT EXISTS p12_wave_audit_log ("
-              + "character_id INTEGER NOT NULL,"
-              + "wave INTEGER NOT NULL,"
-              + "system_name TEXT NOT NULL,"
-              + "c2s_opcode INTEGER NOT NULL,"
-              + "s2c_opcode INTEGER NOT NULL,"
-              + "hit_count INTEGER NOT NULL DEFAULT 1,"
-              + "last_body_bytes INTEGER NOT NULL DEFAULT 0,"
-              + "updated_at INTEGER NOT NULL,"
-              + "PRIMARY KEY (character_id, c2s_opcode))");
-      statement.execute(
-          "CREATE TABLE IF NOT EXISTS p12_player_preferences ("
-              + "character_id INTEGER NOT NULL,"
-              + "pref_key TEXT NOT NULL,"
-              + "pref_value TEXT NOT NULL,"
-              + "updated_at INTEGER NOT NULL,"
-              + "PRIMARY KEY (character_id, pref_key))");
-      statement.execute(
-          "CREATE TABLE IF NOT EXISTS p12_friend_relation ("
-              + "character_id INTEGER NOT NULL,"
-              + "target_name TEXT NOT NULL,"
-              + "relation_type TEXT NOT NULL,"
-              + "memo TEXT NOT NULL DEFAULT '',"
-              + "updated_at INTEGER NOT NULL,"
-              + "PRIMARY KEY (character_id, target_name))");
-      statement.execute(
-          "CREATE TABLE IF NOT EXISTS p12_cash_exchange_order ("
-              + "order_id INTEGER PRIMARY KEY AUTOINCREMENT,"
-              + "character_id INTEGER NOT NULL,"
-              + "gold_amount INTEGER NOT NULL CHECK(gold_amount >= 0),"
-              + "exchange_rate REAL NOT NULL DEFAULT 1.0,"
-              + "status TEXT NOT NULL,"
-              + "updated_at INTEGER NOT NULL)");
+      for (String ddl : SCHEMA_DDL) {
+        statement.execute(ddl);
+      }
     }
   }
 
@@ -78,21 +172,21 @@ public final class P12WaveStateDao {
             + "ON CONFLICT(character_id, c2s_opcode) DO UPDATE SET "
             + "hit_count = hit_count + 1, last_body_bytes = excluded.last_body_bytes, "
             + "updated_at = excluded.updated_at";
-    try (Connection connection = this.database.open()) {
-      ensureSchema(connection);
-      try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
-        statement.setInt(1, characterId);
-        statement.setInt(2, wave);
-        statement.setString(3, systemName);
-        statement.setInt(4, c2sOpcode);
-        statement.setInt(5, s2cOpcode);
-        statement.setInt(6, bodyBytes);
-        statement.setLong(7, nowMillis);
-        statement.executeUpdate();
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to persist P12 audit log", failure);
-    }
+    runWrite(
+        false,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+            statement.setInt(1, characterId);
+            statement.setInt(2, wave);
+            statement.setString(3, systemName);
+            statement.setInt(4, c2sOpcode);
+            statement.setInt(5, s2cOpcode);
+            statement.setInt(6, bodyBytes);
+            statement.setLong(7, nowMillis);
+            statement.executeUpdate();
+          }
+          return null;
+        });
   }
 
   public void putPreference(int characterId, String prefKey, String prefValue) {
@@ -102,18 +196,18 @@ public final class P12WaveStateDao {
             + "VALUES (?, ?, ?, ?) "
             + "ON CONFLICT(character_id, pref_key) DO UPDATE SET "
             + "pref_value = excluded.pref_value, updated_at = excluded.updated_at";
-    try (Connection connection = this.database.open()) {
-      ensureSchema(connection);
-      try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
-        statement.setInt(1, characterId);
-        statement.setString(2, prefKey);
-        statement.setString(3, prefValue);
-        statement.setLong(4, nowMillis);
-        statement.executeUpdate();
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to persist P12 preference", failure);
-    }
+    runWrite(
+        false,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, prefKey);
+            statement.setString(3, prefValue);
+            statement.setLong(4, nowMillis);
+            statement.executeUpdate();
+          }
+          return null;
+        });
   }
 
   public String getPreference(int characterId, String prefKey, String fallback) {
@@ -136,6 +230,258 @@ public final class P12WaveStateDao {
     return fallback;
   }
 
+  /** Atomically claims an idempotency key; returns true only on the first call for that key. */
+  public boolean claimIdempotencyKey(int characterId, String idemKey, String operation) {
+    long nowMillis = System.currentTimeMillis();
+    String insertSql =
+        "INSERT OR IGNORE INTO p12_idempotency_ledger "
+            + "(character_id, idem_key, operation, result_code, created_at) VALUES (?, ?, ?, 0, ?)";
+    return runWrite(
+        true,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(insertSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, idemKey);
+            statement.setString(3, operation);
+            statement.setLong(4, nowMillis);
+            return statement.executeUpdate() == 1;
+          }
+        });
+  }
+
+  public long insertCashExchangeOrder(int characterId, long goldAmount, float rate, String status) {
+    long safeGold = Math.max(0L, goldAmount);
+    long nowMillis = System.currentTimeMillis();
+    String insertSql =
+        "INSERT INTO p12_cash_exchange_order "
+            + "(character_id, gold_amount, exchange_rate, status, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?)";
+    return runWrite(
+        true,
+        connection -> {
+          try (PreparedStatement statement =
+              connection.prepareStatement(insertSql, Statement.RETURN_GENERATED_KEYS)) {
+            statement.setInt(1, characterId);
+            statement.setLong(2, safeGold);
+            statement.setFloat(3, rate);
+            statement.setString(4, status);
+            statement.setLong(5, nowMillis);
+            statement.executeUpdate();
+            try (ResultSet keys = statement.getGeneratedKeys()) {
+              return keys.next() ? keys.getLong(1) : 0L;
+            }
+          }
+        });
+  }
+
+  public boolean updateCashExchangeStatus(long orderId, int characterId, String newStatus) {
+    long nowMillis = System.currentTimeMillis();
+    String updateSql =
+        "UPDATE p12_cash_exchange_order SET status = ?, updated_at = ? "
+            + "WHERE order_id = ? AND character_id = ?";
+    return runWrite(
+        true,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(updateSql)) {
+            statement.setString(1, newStatus);
+            statement.setLong(2, nowMillis);
+            statement.setLong(3, orderId);
+            statement.setInt(4, characterId);
+            return statement.executeUpdate() > 0;
+          }
+        });
+  }
+
+  public long insertBettingTicket(int characterId, int roundId, int optionId, long stake) {
+    if (stake <= 0L) {
+      throw new IllegalArgumentException("Betting stake must be positive");
+    }
+    long nowMillis = System.currentTimeMillis();
+    String insertSql =
+        "INSERT INTO p12_betting_ticket "
+            + "(character_id, round_id, option_id, stake, status, updated_at) "
+            + "VALUES (?, ?, ?, ?, 'PLACED', ?)";
+    return runWrite(
+        true,
+        connection -> {
+          try (PreparedStatement statement =
+              connection.prepareStatement(insertSql, Statement.RETURN_GENERATED_KEYS)) {
+            statement.setInt(1, characterId);
+            statement.setInt(2, roundId);
+            statement.setInt(3, optionId);
+            statement.setLong(4, stake);
+            statement.setLong(5, nowMillis);
+            statement.executeUpdate();
+            try (ResultSet keys = statement.getGeneratedKeys()) {
+              return keys.next() ? keys.getLong(1) : 0L;
+            }
+          }
+        });
+  }
+
+  public long insertLuckyNumbers(int characterId, int roundId, String numbersCsv) {
+    long nowMillis = System.currentTimeMillis();
+    String insertSql =
+        "INSERT INTO p12_lucky_numbers "
+            + "(character_id, round_id, numbers_csv, status, updated_at) "
+            + "VALUES (?, ?, ?, 'PICKED', ?)";
+    return runWrite(
+        true,
+        connection -> {
+          try (PreparedStatement statement =
+              connection.prepareStatement(insertSql, Statement.RETURN_GENERATED_KEYS)) {
+            statement.setInt(1, characterId);
+            statement.setInt(2, roundId);
+            statement.setString(3, numbersCsv);
+            statement.setLong(4, nowMillis);
+            statement.executeUpdate();
+            try (ResultSet keys = statement.getGeneratedKeys()) {
+              return keys.next() ? keys.getLong(1) : 0L;
+            }
+          }
+        });
+  }
+
+  public void upsertTradeEscrow(
+      String tradeId,
+      int initiatorId,
+      int partnerId,
+      long goldA,
+      long goldB,
+      String itemsA,
+      String itemsB,
+      String state) {
+    long nowMillis = System.currentTimeMillis();
+    String upsertSql =
+        "INSERT INTO p12_trade_escrow "
+            + "(trade_id, initiator_id, partner_id, gold_a, gold_b, items_a, items_b, state, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            + "ON CONFLICT(trade_id) DO UPDATE SET "
+            + "gold_a = excluded.gold_a, gold_b = excluded.gold_b, "
+            + "items_a = excluded.items_a, items_b = excluded.items_b, "
+            + "state = excluded.state, updated_at = excluded.updated_at";
+    runWrite(
+        true,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+            statement.setString(1, tradeId);
+            statement.setInt(2, initiatorId);
+            statement.setInt(3, partnerId);
+            statement.setLong(4, Math.max(0L, goldA));
+            statement.setLong(5, Math.max(0L, goldB));
+            statement.setString(6, itemsA);
+            statement.setString(7, itemsB);
+            statement.setString(8, state);
+            statement.setLong(9, nowMillis);
+            statement.executeUpdate();
+          }
+          return null;
+        });
+  }
+
+  public void upsertGuildCompetition(int characterId, String mode, int score, int stageCleared) {
+    long nowMillis = System.currentTimeMillis();
+    String upsertSql =
+        "INSERT INTO p12_guild_competition (character_id, mode, score, stage_cleared, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id, mode) DO UPDATE SET "
+            + "score = excluded.score, stage_cleared = excluded.stage_cleared, "
+            + "updated_at = excluded.updated_at";
+    runWrite(
+        false,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, mode);
+            statement.setInt(3, score);
+            statement.setInt(4, stageCleared);
+            statement.setLong(5, nowMillis);
+            statement.executeUpdate();
+          }
+          return null;
+        });
+  }
+
+  public void upsertPvpMatch(
+      int characterId, String mode, int rating, int wins, int losses, String roomState) {
+    long nowMillis = System.currentTimeMillis();
+    String upsertSql =
+        "INSERT INTO p12_pvp_match (character_id, mode, rating, wins, losses, room_state, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id) DO UPDATE SET "
+            + "mode = excluded.mode, rating = excluded.rating, wins = excluded.wins, "
+            + "losses = excluded.losses, room_state = excluded.room_state, "
+            + "updated_at = excluded.updated_at";
+    runWrite(
+        false,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, mode);
+            statement.setInt(3, rating);
+            statement.setInt(4, wins);
+            statement.setInt(5, losses);
+            statement.setString(6, roomState);
+            statement.setLong(7, nowMillis);
+            statement.executeUpdate();
+          }
+          return null;
+        });
+  }
+
+  public void upsertAutoBattle(int characterId, String stageId, String status, int clearCount) {
+    long nowMillis = System.currentTimeMillis();
+    String upsertSql =
+        "INSERT INTO p12_autobattle_session (character_id, stage_id, status, clear_count, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id) DO UPDATE SET "
+            + "stage_id = excluded.stage_id, status = excluded.status, "
+            + "clear_count = excluded.clear_count, updated_at = excluded.updated_at";
+    runWrite(
+        false,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, stageId);
+            statement.setString(3, status);
+            statement.setInt(4, clearCount);
+            statement.setLong(5, nowMillis);
+            statement.executeUpdate();
+          }
+          return null;
+        });
+  }
+
+  public int incrementEventProgress(int characterId, String eventKey, int delta) {
+    long nowMillis = System.currentTimeMillis();
+    String upsertSql =
+        "INSERT INTO p12_event_progress (character_id, event_key, progress_value, updated_at) "
+            + "VALUES (?, ?, ?, ?) "
+            + "ON CONFLICT(character_id, event_key) DO UPDATE SET "
+            + "progress_value = progress_value + excluded.progress_value, "
+            + "updated_at = excluded.updated_at";
+    String selectSql =
+        "SELECT progress_value FROM p12_event_progress WHERE character_id = ? AND event_key = ?";
+    return runWrite(
+        false,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, eventKey);
+            statement.setInt(3, delta);
+            statement.setLong(4, nowMillis);
+            statement.executeUpdate();
+          }
+          try (PreparedStatement query = connection.prepareStatement(selectSql)) {
+            query.setInt(1, characterId);
+            query.setString(2, eventKey);
+            try (ResultSet rows = query.executeQuery()) {
+              return rows.next() ? rows.getInt(1) : delta;
+            }
+          }
+        });
+  }
+
   public void upsertFriendRelation(
       int characterId, String targetName, String relationType, String memo) {
     long nowMillis = System.currentTimeMillis();
@@ -146,34 +492,34 @@ public final class P12WaveStateDao {
             + "ON CONFLICT(character_id, target_name) DO UPDATE SET "
             + "relation_type = excluded.relation_type, memo = excluded.memo, "
             + "updated_at = excluded.updated_at";
-    try (Connection connection = this.database.open()) {
-      ensureSchema(connection);
-      try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
-        statement.setInt(1, characterId);
-        statement.setString(2, targetName);
-        statement.setString(3, relationType);
-        statement.setString(4, memo);
-        statement.setLong(5, nowMillis);
-        statement.executeUpdate();
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to persist P12 friend relation", failure);
-    }
+    runWrite(
+        false,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, targetName);
+            statement.setString(3, relationType);
+            statement.setString(4, memo);
+            statement.setLong(5, nowMillis);
+            statement.executeUpdate();
+          }
+          return null;
+        });
   }
 
   public void deleteFriendRelation(int characterId, String targetName) {
     String deleteSql =
         "DELETE FROM p12_friend_relation WHERE character_id = ? AND target_name = ?";
-    try (Connection connection = this.database.open()) {
-      ensureSchema(connection);
-      try (PreparedStatement statement = connection.prepareStatement(deleteSql)) {
-        statement.setInt(1, characterId);
-        statement.setString(2, targetName);
-        statement.executeUpdate();
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to delete P12 friend relation", failure);
-    }
+    runWrite(
+        false,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(deleteSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, targetName);
+            statement.executeUpdate();
+          }
+          return null;
+        });
   }
 
   public Map<String, String> loadFriendRelations(int characterId) {
@@ -215,5 +561,42 @@ public final class P12WaveStateDao {
       throw new IllegalStateException("Failed to count P12 wave hits", failure);
     }
     return 0;
+  }
+
+  public int countTableRows(String tableName, int characterId) {
+    String selectSql =
+        switch (tableName) {
+          case "p12_cash_exchange_order" ->
+              "SELECT COUNT(*) FROM p12_cash_exchange_order WHERE character_id = ?";
+          case "p12_betting_ticket" ->
+              "SELECT COUNT(*) FROM p12_betting_ticket WHERE character_id = ?";
+          case "p12_lucky_numbers" ->
+              "SELECT COUNT(*) FROM p12_lucky_numbers WHERE character_id = ?";
+          case "p12_trade_escrow" ->
+              "SELECT COUNT(*) FROM p12_trade_escrow WHERE initiator_id = ? OR partner_id = ?";
+          case "p12_guild_competition" ->
+              "SELECT COUNT(*) FROM p12_guild_competition WHERE character_id = ?";
+          case "p12_pvp_match" ->
+              "SELECT COUNT(*) FROM p12_pvp_match WHERE character_id = ?";
+          case "p12_autobattle_session" ->
+              "SELECT COUNT(*) FROM p12_autobattle_session WHERE character_id = ?";
+          case "p12_event_progress" ->
+              "SELECT COUNT(*) FROM p12_event_progress WHERE character_id = ?";
+          default -> throw new IllegalArgumentException("Unsupported P12 table: " + tableName);
+        };
+    try (Connection connection = this.database.open()) {
+      ensureSchema(connection);
+      try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
+        statement.setInt(1, characterId);
+        if ("p12_trade_escrow".equals(tableName)) {
+          statement.setInt(2, characterId);
+        }
+        try (ResultSet rows = statement.executeQuery()) {
+          return rows.next() ? rows.getInt(1) : 0;
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to count rows in " + tableName, failure);
+    }
   }
 }
