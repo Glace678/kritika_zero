@@ -137,7 +137,7 @@ public final class P12CombatReports {
       return;
     }
     log.info(
-        "[p12] 0x8FBC Heal deltaHp={} showUi={} tailBytes={}",
+        "[p12] 0x8FBC Heal serial={} deltaHp={} showUi={} tailBytes={}",
         new Object[] {report.serial(), report.deltaHp(), report.showUi(), report.tailBytes()});
   }
 }

@@ -139,9 +139,13 @@ public final class P12BinaryWireCodec {
       int s2cOpcode, List<FieldSpec> fields, Map<String, Object> overrides) {
     PacketWriter writer = new PacketWriter();
     Map<String, Object> values = overrides == null ? Collections.emptyMap() : overrides;
+    int fieldIndex = 0;
     for (FieldSpec fieldSpec : fields) {
-      Object supplied = values.get(fieldSpec.name());
+      String indexedKey = fieldSpec.name() + "_" + fieldIndex;
+      Object supplied =
+          values.containsKey(indexedKey) ? values.get(indexedKey) : values.get(fieldSpec.name());
       writeField(writer, fieldSpec, supplied);
+      fieldIndex++;
     }
     return new Packet(s2cOpcode, writer.toByteArray());
   }
@@ -320,7 +324,77 @@ public final class P12BinaryWireCodec {
     if (actualTag != expectedTag || actualType != expectedType) {
       throw new IllegalArgumentException("Container header mismatch");
     }
-    return reader.u32();
+    long count = reader.u32();
+    if (count > 0L) {
+      throw new IllegalArgumentException(
+          "Non-empty container requires typed element decoder (count=" + count + ")");
+    }
+    return count;
+  }
+
+  /** Decodes a single-field non-empty array S2C body with fixed-size elements. */
+  public static List<byte[]> decodeFixedArrayS2c(
+      int s2cOpcode, byte[] body, int elemByteSize, boolean hasElemType16) {
+    S2cSchema schema = S2C_CATALOG.get(s2cOpcode);
+    if (schema == null || schema.fields().size() != 1 || !"array".equals(schema.fields().get(0).type())) {
+      throw new IllegalArgumentException("Opcode is not a single-array S2C: " + s2cOpcode);
+    }
+    FieldSpec field = schema.fields().get(0);
+    PacketReader reader = new PacketReader(body);
+    int actualTag = reader.u16();
+    int actualType = reader.u16();
+    if (actualTag != field.tag16() || actualType != ARRAY_TYPE_TAG) {
+      throw new IllegalArgumentException("Array container header mismatch");
+    }
+    long count = reader.u32();
+    List<byte[]> items = new ArrayList<>((int) count);
+    for (int index = 0; index < count; index++) {
+      int itemTag = reader.u16();
+      if (itemTag != OpcodeHash.hash16("item_" + index)) {
+        throw new IllegalArgumentException("Array item tag mismatch at index " + index);
+      }
+      if (hasElemType16) {
+        reader.u16();
+      }
+      items.add(reader.bytes(elemByteSize));
+    }
+    if (reader.remaining() != 0) {
+      throw new IllegalArgumentException("Unread array bytes remaining=" + reader.remaining());
+    }
+    return List.copyOf(items);
+  }
+
+  /** Decodes a single-field non-empty map S2C body with fixed-size key and value entries. */
+  public static List<Map.Entry<byte[], byte[]>> decodeFixedMapS2c(
+      int s2cOpcode, byte[] body, int keyByteSize, int valByteSize) {
+    S2cSchema schema = S2C_CATALOG.get(s2cOpcode);
+    if (schema == null || schema.fields().size() != 1 || !"map".equals(schema.fields().get(0).type())) {
+      throw new IllegalArgumentException("Opcode is not a single-map S2C: " + s2cOpcode);
+    }
+    FieldSpec field = schema.fields().get(0);
+    PacketReader reader = new PacketReader(body);
+    int actualTag = reader.u16();
+    int actualType = reader.u16();
+    if (actualTag != field.tag16() || actualType != MAP_TYPE_TAG) {
+      throw new IllegalArgumentException("Map container header mismatch");
+    }
+    long count = reader.u32();
+    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>((int) count);
+    for (int index = 0; index < count; index++) {
+      if (reader.u16() != OpcodeHash.hash16("item_first_" + index)) {
+        throw new IllegalArgumentException("Map key tag mismatch at index " + index);
+      }
+      byte[] key = reader.bytes(keyByteSize);
+      if (reader.u16() != OpcodeHash.hash16("item_second_" + index)) {
+        throw new IllegalArgumentException("Map value tag mismatch at index " + index);
+      }
+      byte[] value = reader.bytes(valByteSize);
+      entries.add(Map.entry(key, value));
+    }
+    if (reader.remaining() != 0) {
+      throw new IllegalArgumentException("Unread map bytes remaining=" + reader.remaining());
+    }
+    return List.copyOf(entries);
   }
 
   private static String readStructHeader(PacketReader reader, int expectedTag, int expectedType) {

@@ -5,8 +5,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 
@@ -110,6 +113,8 @@ public final class P12WaveStateDao {
         + "PRIMARY KEY (character_id, event_key))"
   };
 
+  private static final Set<Database> INITIALIZED_DATABASES =
+      Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
   private final Database database;
   private final SqliteWriteBatchEngine batchEngine;
 
@@ -133,7 +138,7 @@ public final class P12WaveStateDao {
         return this.batchEngine.write(
             immediate,
             connection -> {
-              ensureSchema(connection);
+              ensureSchemaOnce(connection);
               return work.execute(connection);
             });
       } catch (Exception failure) {
@@ -141,10 +146,23 @@ public final class P12WaveStateDao {
       }
     }
     try (Connection connection = this.database.open()) {
-      ensureSchema(connection);
+      ensureSchemaOnce(connection);
       return work.execute(connection);
     } catch (SQLException failure) {
       throw new IllegalStateException("P12 SQLite write failed", failure);
+    }
+  }
+
+  private void ensureSchemaOnce(Connection connection) throws SQLException {
+    if (INITIALIZED_DATABASES.contains(this.database)) {
+      return;
+    }
+    synchronized (this.database) {
+      if (INITIALIZED_DATABASES.contains(this.database)) {
+        return;
+      }
+      ensureSchema(connection);
+      INITIALIZED_DATABASES.add(this.database);
     }
   }
 
@@ -214,7 +232,7 @@ public final class P12WaveStateDao {
     String selectSql =
         "SELECT pref_value FROM p12_player_preferences WHERE character_id = ? AND pref_key = ?";
     try (Connection connection = this.database.open()) {
-      ensureSchema(connection);
+      ensureSchemaOnce(connection);
       try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
         statement.setInt(1, characterId);
         statement.setString(2, prefKey);
@@ -528,7 +546,7 @@ public final class P12WaveStateDao {
         "SELECT target_name, relation_type FROM p12_friend_relation "
             + "WHERE character_id = ? ORDER BY target_name";
     try (Connection connection = this.database.open()) {
-      ensureSchema(connection);
+      ensureSchemaOnce(connection);
       try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
         statement.setInt(1, characterId);
         try (ResultSet rows = statement.executeQuery()) {
@@ -547,7 +565,7 @@ public final class P12WaveStateDao {
     String countSql =
         "SELECT COUNT(*) FROM p12_wave_audit_log WHERE character_id = ? AND wave = ?";
     try (Connection connection = this.database.open()) {
-      ensureSchema(connection);
+      ensureSchemaOnce(connection);
       try (PreparedStatement statement = connection.prepareStatement(countSql)) {
         statement.setInt(1, characterId);
         statement.setInt(2, wave);
@@ -585,7 +603,7 @@ public final class P12WaveStateDao {
           default -> throw new IllegalArgumentException("Unsupported P12 table: " + tableName);
         };
     try (Connection connection = this.database.open()) {
-      ensureSchema(connection);
+      ensureSchemaOnce(connection);
       try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
         statement.setInt(1, characterId);
         if ("p12_trade_escrow".equals(tableName)) {

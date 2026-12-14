@@ -73,15 +73,7 @@ public final class P12EconomyService {
       return true;
     }
     if (opcode == OP_CASH_EXCHANGE_REGISTER) {
-      long goldAmount = readPositiveLongOrDefault(packet.body(), 1000L);
-      long orderId = stateDao.insertCashExchangeOrder(characterId, goldAmount, 1.0F, "LISTED");
-      String seller = clientSession.account() == null ? "" : clientSession.account();
-      overrides.put("CashExchangeSerial", orderId);
-      overrides.put("SellerId", seller);
-      overrides.put("Gold", goldAmount);
-      overrides.put("Cash", Math.max(1L, goldAmount / 100L));
-      overrides.put("ExchangeRate", 1.0F);
-      return true;
+      return handleCashExchangeRegister(stateDao, characterId, clientSession, packet, overrides);
     }
     if (opcode == OP_CASH_EXCHANGE_UNREGISTER) {
       long orderId = readPositiveLongOrDefault(packet.body(), 1L);
@@ -97,11 +89,68 @@ public final class P12EconomyService {
       return true;
     }
     if (opcode == OP_CASH_EXCHANGE_BUY_GOLD) {
-      String idemKey = "buy_gold:" + packet.bodyLength() + ":" + System.nanoTime();
-      stateDao.claimIdempotencyKey(characterId, idemKey, "CashExchange.BuyGold");
-      return true;
+      return handleCashExchangeBuyGold(stateDao, characterId, packet, overrides);
     }
     return false;
+  }
+
+  private static boolean handleCashExchangeRegister(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    byte[] body = packet.body();
+    long goldAmount = 1000L;
+    long salePrice = 10L;
+    if (body != null && body.length >= 4) {
+      PacketReader reader = new PacketReader(body);
+      long parsedGold = reader.u32();
+      if (parsedGold > 0L) {
+        goldAmount = parsedGold;
+      }
+      if (body.length >= 8) {
+        long parsedPrice = reader.u32();
+        salePrice = parsedPrice > 0L ? parsedPrice : Math.max(1L, goldAmount / 100L);
+      } else {
+        salePrice = Math.max(1L, goldAmount / 100L);
+      }
+    }
+    float rate = salePrice > 0L ? (float) ((double) goldAmount / (double) salePrice) : 1.0F;
+    long orderId = stateDao.insertCashExchangeOrder(characterId, goldAmount, rate, "LISTED");
+    String seller = clientSession.account() == null ? "" : clientSession.account();
+    overrides.put("CashExchangeSerial", orderId);
+    overrides.put("SellerId", seller);
+    overrides.put("Gold", goldAmount);
+    overrides.put("Cash", salePrice);
+    overrides.put("ExchangeRate", rate);
+    return true;
+  }
+
+  private static boolean handleCashExchangeBuyGold(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Packet packet,
+      Map<String, Object> overrides) {
+    byte[] body = packet.body();
+    long orderSerial = 0L;
+    long goldAmount = 0L;
+    long cashAmount = 0L;
+    if (body != null && body.length >= 16) {
+      PacketReader reader = new PacketReader(body);
+      orderSerial = reader.u64();
+      goldAmount = reader.u32();
+      cashAmount = reader.u32();
+    } else if (body != null && body.length >= 8) {
+      orderSerial = new PacketReader(body).u64();
+    }
+    String idemKey = "buy_gold:" + orderSerial + ":" + goldAmount + ":" + cashAmount;
+    boolean claimed = stateDao.claimIdempotencyKey(characterId, idemKey, "CashExchange.BuyGold");
+    if (claimed && orderSerial > 0L) {
+      stateDao.updateCashExchangeStatus(orderSerial, characterId, "MATCHED");
+    }
+    overrides.put("Result", claimed ? 0 : 1);
+    return true;
   }
 
   private static boolean handleBettingAndLucky(
@@ -111,9 +160,10 @@ public final class P12EconomyService {
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if (opcode == OP_BETTING_REQUEST) {
-      int optionId = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 1;
-      long stake = packet.bodyLength() >= 8 ? Math.max(1L, readSecondU32(packet.body())) : 100L;
-      stateDao.insertBettingTicket(characterId, 1, optionId, stake);
+      byte[] body = packet.body();
+      int bettingType = body != null && body.length >= 4 ? (int) new PacketReader(body).u32() : 1;
+      long stake = readBettingStake(body);
+      stateDao.insertBettingTicket(characterId, 1, bettingType, stake);
       overrides.put("Result", 0);
       return true;
     }
@@ -261,10 +311,23 @@ public final class P12EconomyService {
     return fallback;
   }
 
-  private static long readSecondU32(byte[] body) {
+  private static long readBettingStake(byte[] body) {
+    if (body == null || body.length < 8) {
+      return 100L;
+    }
     PacketReader reader = new PacketReader(body);
     reader.u32();
-    return reader.u32();
+    if (body.length >= 12) {
+      int tag16 = reader.u16();
+      int type16 = reader.u16();
+      if (type16 == 14652 && tag16 > 0) {
+        long count = reader.u32();
+        return Math.max(1L, Math.min(100000L, count == 0L ? 100L : count * 100L));
+      }
+      return 100L;
+    }
+    long rawStake = reader.u32();
+    return rawStake > 0L && rawStake <= 10000000L ? rawStake : 100L;
   }
 
   private static int parseIntOrDefault(String text, int fallback) {

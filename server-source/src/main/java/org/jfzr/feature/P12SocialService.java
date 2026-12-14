@@ -33,6 +33,12 @@ public final class P12SocialService {
   public static final int OP_PARTY_MINIGAME_START = 0x029F;
   public static final int OP_GUILD_COMP_RECORD = 0x0DE3;
   public static final int OP_GUILD_EXPED_RECORD = 0x1E19;
+  public static final int OP_GUILD_STAGE_CLEAR_RANK = 0x7C10;
+  public static final int OP_GUILD_WITHDRAW_SIEGE = 0x47C9;
+  public static final int OP_GUILD_DISTRIBUTE_DIA = 0xDABA;
+  public static final int OP_PVP_CREATE_ROOM = 0xD178;
+  public static final int OP_PVP_JOIN_ROOM = 0x37D6;
+  public static final int OP_PVP_KICK = 0x1073;
 
   private static final ConcurrentHashMap<Integer, TradeEscrowState> ACTIVE_TRADES =
       new ConcurrentHashMap<>();
@@ -100,26 +106,33 @@ public final class P12SocialService {
       stateDao.putPreference(characterId, "friend_apply_deny", Boolean.toString(deny));
       return;
     }
-    String targetName = tryReadLeadingWideString(packet.body());
+    if (opcode == OP_RESPONSE_ADD_FRIEND) {
+      handleResponseAddFriend(stateDao, characterId, packet, overrides);
+      return;
+    }
+    String targetName = tryReadWideStringAt(packet.body(), 0);
     if (targetName.isEmpty()) {
       return;
     }
-    overrides.put("TargetPlayerId", targetName);
-    overrides.put("CharacterName", targetName);
-    overrides.put("ClassName", "Warrior");
-    overrides.put("Level", 1L);
-    overrides.put("OidFriend_Apply", (long) Math.abs(targetName.hashCode()));
-    overrides.put("OidFriend_Block", (long) Math.abs(targetName.hashCode()));
-    overrides.put("OidAccount", (long) Math.max(1, characterId));
-    overrides.put("OnLine", true);
-    if (opcode == OP_ADD_FRIEND || opcode == OP_RESPONSE_ADD_FRIEND) {
+    populateFriendIdentity(characterId, targetName, overrides);
+    if (opcode == OP_ADD_FRIEND) {
       stateDao.upsertFriendRelation(characterId, targetName, "FRIEND", "");
       return;
     }
-    if (opcode == OP_ADD_BLOCKING || opcode == OP_CHANGE_BLOCKING) {
-      String memo = tryReadSecondWideString(packet.body());
+    if (opcode == OP_ADD_BLOCKING) {
+      String memo = tryReadWideStringAt(packet.body(), nextWideStringOffset(packet.body(), 0));
       overrides.put("Memo", memo);
       stateDao.upsertFriendRelation(characterId, targetName, "BLOCKED", memo);
+      return;
+    }
+    if (opcode == OP_CHANGE_BLOCKING) {
+      int secondOff = nextWideStringOffset(packet.body(), 0);
+      String changeType = tryReadWideStringAt(packet.body(), secondOff);
+      int thirdOff = nextWideStringOffset(packet.body(), secondOff);
+      String changeValue = tryReadWideStringAt(packet.body(), thirdOff);
+      overrides.put("ChangeType", changeType);
+      overrides.put("Memo", changeValue);
+      stateDao.upsertFriendRelation(characterId, targetName, "BLOCKED", changeValue);
       return;
     }
     if (opcode == OP_DELETE_FRIEND || opcode == OP_DELETE_BLOCKING) {
@@ -127,10 +140,40 @@ public final class P12SocialService {
       return;
     }
     if (opcode == OP_CHANGE_MEMO) {
-      String memo = tryReadSecondWideString(packet.body());
+      String memo = tryReadWideStringAt(packet.body(), nextWideStringOffset(packet.body(), 0));
       overrides.put("Memo", memo);
       stateDao.upsertFriendRelation(characterId, targetName, "FRIEND", memo);
     }
+  }
+
+  private static void handleResponseAddFriend(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    byte[] body = packet.body();
+    int responseType = body != null && body.length >= 4 ? (int) new PacketReader(body).u32() : 0;
+    overrides.put("Type", responseType);
+    String targetName = tryReadWideStringAt(body, 4);
+    if (targetName.isEmpty()) {
+      return;
+    }
+    populateFriendIdentity(characterId, targetName, overrides);
+    if (responseType == 0) {
+      stateDao.deleteFriendRelation(characterId, targetName);
+    } else {
+      stateDao.upsertFriendRelation(characterId, targetName, "FRIEND", "");
+    }
+  }
+
+  private static void populateFriendIdentity(
+      int characterId, String targetName, Map<String, Object> overrides) {
+    long stableId = targetName.hashCode() & 0x7FFFFFFFL;
+    overrides.put("TargetPlayerId", targetName);
+    overrides.put("CharacterName", targetName);
+    overrides.put("ClassName", "Warrior");
+    overrides.put("Level", 1L);
+    overrides.put("OidFriend_Apply", stableId);
+    overrides.put("OidFriend_Block", stableId);
+    overrides.put("OidAccount", (long) Math.max(1, characterId));
+    overrides.put("OnLine", true);
   }
 
   private static void handleTrade(
@@ -142,9 +185,9 @@ public final class P12SocialService {
     int opcode = packet.opcode();
     String actorName = clientSession.account() == null ? "Player" : clientSession.account();
     if (opcode == OP_TRADE_BEGIN) {
-      String target = tryReadLeadingWideString(packet.body());
+      String target = tryReadWideStringAt(packet.body(), 0);
       String safeTarget = target.isEmpty() ? "Partner" : target;
-      String tradeId = "tr-" + characterId + "-" + Math.abs(safeTarget.hashCode());
+      String tradeId = "tr-" + characterId + "-" + (safeTarget.hashCode() & 0x7FFFFFFFL);
       TradeEscrowState escrow = new TradeEscrowState(tradeId, characterId, safeTarget, 0L, 0L, "OPEN");
       ACTIVE_TRADES.put(characterId, escrow);
       stateDao.upsertTradeEscrow(tradeId, characterId, 0, 0L, 0L, "", "", "OPEN");
@@ -157,29 +200,33 @@ public final class P12SocialService {
             characterId,
             key -> new TradeEscrowState("tr-" + key, key, "Partner", 0L, 0L, "OPEN"));
     if (opcode == OP_TRADE_PUT_GOLD) {
-      int gold = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 0;
-      long safeGold = Math.max(0L, gold);
-      TradeEscrowState updated =
-          new TradeEscrowState(
-              existing.tradeId(), characterId, existing.targetName(), safeGold, existing.dia(), "ESCROW");
-      ACTIVE_TRADES.put(characterId, updated);
-      stateDao.upsertTradeEscrow(updated.tradeId(), characterId, 0, safeGold, 0L, "", "", "ESCROW");
-      overrides.put("Gold", (int) safeGold);
-      overrides.put("Dia", 0);
+      handleTradePutGold(stateDao, characterId, existing, packet.body(), overrides);
       return;
     }
     if (opcode == OP_TRADE_FIRST_CONFIRM) {
       TradeEscrowState locked =
           new TradeEscrowState(
-              existing.tradeId(), characterId, existing.targetName(), existing.gold(), existing.dia(), "LOCKED");
+              existing.tradeId(),
+              characterId,
+              existing.targetName(),
+              existing.gold(),
+              existing.dia(),
+              "LOCKED");
       ACTIVE_TRADES.put(characterId, locked);
-      stateDao.upsertTradeEscrow(locked.tradeId(), characterId, 0, locked.gold(), 0L, "", "", "LOCKED");
+      stateDao.upsertTradeEscrow(
+          locked.tradeId(), characterId, 0, locked.gold(), locked.dia(), "", "", "LOCKED");
       overrides.put("Confirmer", actorName);
       return;
     }
     if (opcode == OP_TRADE_SECOND_CONFIRM) {
+      if (!"LOCKED".equals(existing.status())) {
+        overrides.put("Result", 1);
+        overrides.put("Confirmer", actorName);
+        return;
+      }
       ACTIVE_TRADES.remove(characterId);
-      stateDao.upsertTradeEscrow(existing.tradeId(), characterId, 0, existing.gold(), 0L, "", "", "COMMITTED");
+      stateDao.upsertTradeEscrow(
+          existing.tradeId(), characterId, 0, existing.gold(), existing.dia(), "", "", "COMMITTED");
       overrides.put("Confirmer", actorName);
       return;
     }
@@ -187,6 +234,31 @@ public final class P12SocialService {
       ACTIVE_TRADES.remove(characterId);
       stateDao.upsertTradeEscrow(existing.tradeId(), characterId, 0, 0L, 0L, "", "", "ROLLED_BACK");
     }
+  }
+
+  private static void handleTradePutGold(
+      P12WaveStateDao stateDao,
+      int characterId,
+      TradeEscrowState existing,
+      byte[] body,
+      Map<String, Object> overrides) {
+    long rawGold = body != null && body.length >= 4 ? new PacketReader(body).u32() : 0L;
+    long rawDia = 0L;
+    if (body != null && body.length >= 8) {
+      PacketReader reader = new PacketReader(body);
+      reader.u32();
+      rawDia = reader.u32();
+    }
+    long safeGold = Math.min(Integer.MAX_VALUE, Math.max(0L, rawGold));
+    long safeDia = Math.min(Integer.MAX_VALUE, Math.max(0L, rawDia));
+    TradeEscrowState updated =
+        new TradeEscrowState(
+            existing.tradeId(), characterId, existing.targetName(), safeGold, safeDia, "ESCROW");
+    ACTIVE_TRADES.put(characterId, updated);
+    stateDao.upsertTradeEscrow(
+        updated.tradeId(), characterId, 0, safeGold, safeDia, "", "", "ESCROW");
+    overrides.put("Gold", (int) safeGold);
+    overrides.put("Dia", (int) safeDia);
   }
 
   private static void handleGuild(
@@ -203,14 +275,27 @@ public final class P12SocialService {
     overrides.put("GuildName", "AetherGuild");
     overrides.put("RatingPoint", score);
     overrides.put("VictoryGuild", "AetherGuild");
+    int opcode = packet.opcode();
+    if (opcode == OP_GUILD_STAGE_CLEAR_RANK) {
+      overrides.put("Result", "SUCCESS");
+    } else if (opcode == OP_GUILD_WITHDRAW_SIEGE || opcode == OP_GUILD_DISTRIBUTE_DIA) {
+      overrides.put("Result", "OK");
+    }
   }
 
   private static void handlePvp(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    String state = "ACTIVE_" + Integer.toHexString(packet.opcode()).toUpperCase();
+    int opcode = packet.opcode();
+    String state = "ACTIVE_" + Integer.toHexString(opcode).toUpperCase();
     PVP_ROOM_STATE.put(characterId, state);
     stateDao.upsertPvpMatch(characterId, "ARENA", 1200, 1, 0, state);
-    overrides.put("Result", 0);
+    if (opcode == OP_PVP_CREATE_ROOM || opcode == OP_PVP_KICK) {
+      overrides.put("Result", "SUCCESS");
+    } else if (opcode == OP_PVP_JOIN_ROOM) {
+      overrides.put("Result", "OK");
+    } else {
+      overrides.put("Result", 0);
+    }
   }
 
   private static void handlePartyAndRaid(
@@ -234,30 +319,23 @@ public final class P12SocialService {
     overrides.put("OidPlayer", (long) Math.max(1, characterId));
   }
 
-  private static String tryReadLeadingWideString(byte[] body) {
-    if (body == null || body.length < 4) {
+  private static String tryReadWideStringAt(byte[] body, int offset) {
+    if (body == null || offset < 0 || offset + 4 > body.length) {
       return "";
     }
-    int codeUnits = (body[0] & 0xFF) | ((body[1] & 0xFF) << 8);
-    if (codeUnits < 1 || 2 + codeUnits * 2 > body.length) {
+    int codeUnits = (body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8);
+    if (codeUnits < 1 || offset + 2 + codeUnits * 2 > body.length) {
       return "";
     }
-    return new String(body, 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
+    return new String(body, offset + 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
   }
 
-  private static String tryReadSecondWideString(byte[] body) {
-    if (body == null || body.length < 8) {
-      return "";
+  private static int nextWideStringOffset(byte[] body, int offset) {
+    if (body == null || offset < 0 || offset + 2 > body.length) {
+      return -1;
     }
-    int firstUnits = (body[0] & 0xFF) | ((body[1] & 0xFF) << 8);
-    int offset = 2 + firstUnits * 2;
-    if (firstUnits < 1 || offset + 4 > body.length) {
-      return "";
-    }
-    int secondUnits = (body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8);
-    if (secondUnits < 1 || offset + 2 + secondUnits * 2 > body.length) {
-      return "";
-    }
-    return new String(body, offset + 2, (secondUnits - 1) * 2, StandardCharsets.UTF_16LE);
+    int codeUnits = (body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8);
+    int next = offset + 2 + codeUnits * 2;
+    return codeUnits >= 1 && next <= body.length ? next : -1;
   }
 }

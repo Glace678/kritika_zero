@@ -90,10 +90,12 @@ public final class P12ProgressionMiscService {
       return;
     }
     if (opcode == OP_SET_AGGRO_TARGET) {
-      String target = tryReadLeadingWideString(packet.body());
+      byte[] body = packet.body();
+      String target = tryReadLeadingWideString(body);
+      boolean isSet = readTrailingBoolAfterWideString(body, !target.isEmpty());
       overrides.put("PlayerId", target);
-      overrides.put("IsSet", !target.isEmpty());
-      stateDao.putPreference(characterId, "aggro_target", target);
+      overrides.put("IsSet", isSet);
+      stateDao.putPreference(characterId, "aggro_target", isSet ? target : "");
       return;
     }
     if (opcode == OP_UPGRADE_ABILITY) {
@@ -179,8 +181,14 @@ public final class P12ProgressionMiscService {
       return true;
     }
     if (opcode == OP_DELETE_SECOND_PWD) {
-      stateDao.putPreference(characterId, "second_pwd_hash", "");
-      overrides.put("Result", 0);
+      String stored = stateDao.getPreference(characterId, "second_pwd_hash", "");
+      String raw = tryReadLeadingWideString(packet.body());
+      String candidate = sha256Hex("p12:" + characterId + ":" + raw);
+      boolean matched = stored.isEmpty() || stored.equals(candidate);
+      if (matched) {
+        stateDao.putPreference(characterId, "second_pwd_hash", "");
+      }
+      overrides.put("Result", matched ? 0 : 1);
       return true;
     }
     return false;
@@ -236,6 +244,18 @@ public final class P12ProgressionMiscService {
     } catch (NumberFormatException ignored) {
       return 0;
     }
+  }
+
+  private static boolean readTrailingBoolAfterWideString(byte[] body, boolean fallback) {
+    if (body == null || body.length < 2) {
+      return fallback;
+    }
+    int codeUnits = (body[0] & 0xFF) | ((body[1] & 0xFF) << 8);
+    int boolOffset = 2 + codeUnits * 2;
+    if (codeUnits < 1 || boolOffset >= body.length) {
+      return fallback;
+    }
+    return (body[boolOffset] & 0xFF) != 0;
   }
 
   private static String tryReadLeadingWideString(byte[] body) {
