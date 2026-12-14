@@ -1,7 +1,8 @@
 package org.jfzr.feature;
 
 import io.netty.channel.Channel;
-import io.netty.util.concurrent.EventExecutor;
+import io.netty.util.concurrent.EventExecutorGroup;
+import io.netty.util.internal.ThreadExecutorMap;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -10,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
@@ -47,8 +49,8 @@ public final class P12WaveRouter {
   private static final Object BATCH_LOCK = new Object();
   private static final Map<Database, SqliteWriteBatchEngine> SHARED_BATCH_ENGINES =
       new IdentityHashMap<>();
-  private static final Set<EventExecutor> HOOKED_LOOPS =
-      Collections.newSetFromMap(new IdentityHashMap<>());
+  private static final Map<Database, Set<EventExecutorGroup>> HOOKED_GROUPS =
+      new IdentityHashMap<>();
   private static final AtomicBoolean SHUTDOWN_HOOK_INSTALLED = new AtomicBoolean();
 
   private P12WaveRouter() {}
@@ -72,6 +74,7 @@ public final class P12WaveRouter {
     }
     SqliteWriteBatchEngine engine;
     synchronized (BATCH_LOCK) {
+      HOOKED_GROUPS.remove(database);
       engine = SHARED_BATCH_ENGINES.remove(database);
     }
     closeQuietly(engine);
@@ -81,11 +84,12 @@ public final class P12WaveRouter {
     List<SqliteWriteBatchEngine> engines;
     synchronized (BATCH_LOCK) {
       if (SHARED_BATCH_ENGINES.isEmpty()) {
+        HOOKED_GROUPS.clear();
         return;
       }
       engines = new ArrayList<>(SHARED_BATCH_ENGINES.values());
       SHARED_BATCH_ENGINES.clear();
-      HOOKED_LOOPS.clear();
+      HOOKED_GROUPS.clear();
     }
     for (SqliteWriteBatchEngine engine : engines) {
       closeQuietly(engine);
@@ -180,14 +184,13 @@ public final class P12WaveRouter {
     synchronized (BATCH_LOCK) {
       SqliteWriteBatchEngine existing = SHARED_BATCH_ENGINES.get(database);
       if (existing != null) {
-        attachLoopShutdown(database, channel);
+        attachGroupShutdown(database, channel);
         return existing;
       }
       try {
-        SqliteWriteBatchEngine created =
-            new SqliteWriteBatchEngine(database, BATCH_WINDOW_MS, BATCH_READER_COUNT);
+        SqliteWriteBatchEngine created = createOffLoopBatchEngine(database);
         SHARED_BATCH_ENGINES.put(database, created);
-        attachLoopShutdown(database, channel);
+        attachGroupShutdown(database, channel);
         log.info(
             "[p12] Shared SqliteWriteBatchEngine initialized (window={}ms, readers={}, db={})",
             new Object[] {BATCH_WINDOW_MS, BATCH_READER_COUNT, database.file().getFileName()});
@@ -199,22 +202,78 @@ public final class P12WaveRouter {
     }
   }
 
-  private static void attachLoopShutdown(Database database, Channel channel) {
+  private static SqliteWriteBatchEngine createOffLoopBatchEngine(Database database)
+      throws SQLException {
+    if (ThreadExecutorMap.currentExecutor() == null) {
+      return new SqliteWriteBatchEngine(database, BATCH_WINDOW_MS, BATCH_READER_COUNT);
+    }
+    AtomicReference<SqliteWriteBatchEngine> created = new AtomicReference<>();
+    AtomicReference<Throwable> error = new AtomicReference<>();
+    Thread initThread =
+        Thread.ofPlatform()
+            .name("p12-wal-init")
+            .daemon(true)
+            .start(
+                () -> {
+                  try {
+                    created.set(
+                        new SqliteWriteBatchEngine(database, BATCH_WINDOW_MS, BATCH_READER_COUNT));
+                  } catch (Throwable failure) {
+                    error.set(failure);
+                  }
+                });
+    try {
+      initThread.join();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new SQLException("Interrupted initializing SqliteWriteBatchEngine", interrupted);
+    }
+    Throwable failure = error.get();
+    if (failure instanceof SQLException sqlEx) {
+      throw sqlEx;
+    }
+    if (failure != null) {
+      throw new SQLException("Failed to initialize off-loop SqliteWriteBatchEngine", failure);
+    }
+    return created.get();
+  }
+
+  private static void attachGroupShutdown(Database database, Channel channel) {
     if (channel == null || channel.eventLoop() == null) {
       return;
     }
-    EventExecutor loop = channel.eventLoop();
-    if (!HOOKED_LOOPS.add(loop)) {
+    EventExecutorGroup owner = channel.eventLoop().parent();
+    if (owner == null) {
+      owner = channel.eventLoop();
+    }
+    if (owner.isTerminated()) {
       return;
     }
-    loop.terminationFuture()
-        .addListener(
-            ignored -> {
-              synchronized (BATCH_LOCK) {
-                HOOKED_LOOPS.remove(loop);
-              }
-              shutdownBatchEngine(database);
-            });
+    EventExecutorGroup trackedGroup = owner;
+    Set<EventExecutorGroup> groups =
+        HOOKED_GROUPS.computeIfAbsent(
+            database, ignored -> Collections.newSetFromMap(new IdentityHashMap<>()));
+    if (!groups.add(trackedGroup)) {
+      return;
+    }
+    trackedGroup
+        .terminationFuture()
+        .addListener(ignored -> onGroupTerminated(database, trackedGroup));
+  }
+
+  private static void onGroupTerminated(Database database, EventExecutorGroup terminatedGroup) {
+    SqliteWriteBatchEngine toClose = null;
+    synchronized (BATCH_LOCK) {
+      Set<EventExecutorGroup> groups = HOOKED_GROUPS.get(database);
+      if (groups != null) {
+        groups.remove(terminatedGroup);
+        if (groups.isEmpty()) {
+          HOOKED_GROUPS.remove(database);
+          toClose = SHARED_BATCH_ENGINES.remove(database);
+        }
+      }
+    }
+    closeQuietly(toClose);
   }
 
   private static void installJvmShutdownHook() {

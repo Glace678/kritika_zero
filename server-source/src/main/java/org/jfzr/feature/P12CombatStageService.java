@@ -166,8 +166,9 @@ public final class P12CombatStageService {
       int caster = body.length >= 12 ? readInt(body, 8) : playerSerial;
       int owner = body.length >= 16 ? readInt(body, 12) : playerSerial;
       int hash = body.length >= 20 ? readInt(body, 16) : 1001;
-      int level = body.length >= 22 ? readU16(body, 20) : 1;
+      int level = body.length >= 22 ? readI16(body, 20) : 1;
       float duration = body.length >= 26 ? readFloat(body, 22) : 10.0F;
+      int randomSeed = body.length >= 30 ? readInt(body, 26) : 0;
       ACTIVE_BUFF_HASH.put(characterId, hash);
       stateDao.upsertProgressionState(characterId, "last_buff_hash", Integer.toString(hash), level);
       overrides.put("Serial", serial);
@@ -177,6 +178,7 @@ public final class P12CombatStageService {
       overrides.put("Hash", hash);
       overrides.put("Level", level);
       overrides.put("Duration", duration);
+      overrides.put("RandomSeed", randomSeed);
       return;
     }
     if (opcode == OP_BUFF_IMMUNE) {
@@ -184,11 +186,12 @@ public final class P12CombatStageService {
       int caster = body.length >= 8 ? readInt(body, 4) : playerSerial;
       int hash = body.length >= 12 ? readInt(body, 8) : 1;
       int level = body.length >= 16 ? readInt(body, 12) : 1;
+      int dupCount = body.length >= 20 ? readInt(body, 16) : 1;
       overrides.put("TargetSerial", target);
       overrides.put("CasterSerial", caster);
       overrides.put("Hash", hash);
       overrides.put("Level", level);
-      overrides.put("DuplicationCount", 1);
+      overrides.put("DuplicationCount", dupCount);
       stateDao.incrementProgressionLevel(characterId, "buff_immune_hits", Integer.toString(hash), 1);
     }
   }
@@ -304,11 +307,15 @@ public final class P12CombatStageService {
       return true;
     }
     if (opcode == OP_ROLE_COMBAT_SELECT) {
-      String stageId = tryReadWideString(packet.body());
+      byte[] body = packet.body();
+      String stageId = tryReadWideStringAt(body, 0);
       String safeStage = stageId.isEmpty() ? "Ep01Stage01" : stageId;
+      int diffOffset = nextWideStringOffset(body, 0);
+      int difficulty =
+          diffOffset > 0 && diffOffset + 4 <= body.length ? readInt(body, diffOffset) : 1;
       overrides.put("StageId", safeStage);
-      overrides.put("DifficultyType", 1);
-      stateDao.upsertProgressionState(characterId, "role_combat_stage", safeStage, 1);
+      overrides.put("DifficultyType", difficulty);
+      stateDao.upsertProgressionState(characterId, "role_combat_stage", safeStage, difficulty);
       return true;
     }
     if (opcode == OP_ROLE_COMBAT_CANCEL) {
@@ -382,10 +389,20 @@ public final class P12CombatStageService {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    if (opcode == OP_JOIN_TEST_VILLAGE || opcode == OP_JOIN_TEST_STAGE) {
-      String target = tryReadWideString(packet.body());
-      String key = opcode == OP_JOIN_TEST_VILLAGE ? "last_test_village" : "last_test_stage";
-      stateDao.upsertProgressionState(characterId, key, target.isEmpty() ? "Village01" : target, 1);
+    if (opcode == OP_JOIN_TEST_VILLAGE) {
+      String target = tryReadWideStringAt(packet.body(), 0);
+      stateDao.upsertProgressionState(
+          characterId, "last_test_village", target.isEmpty() ? "Village01" : target, 1);
+      return;
+    }
+    if (opcode == OP_JOIN_TEST_STAGE) {
+      byte[] body = packet.body();
+      int stageHash = body.length >= 4 ? readInt(body, 0) : 0;
+      String sectorId = tryReadWideStringAt(body, 4);
+      int diffOff = nextWideStringOffset(body, 4);
+      int difficulty = diffOff > 0 && diffOff + 4 <= body.length ? readInt(body, diffOff) : 1;
+      String label = sectorId.isEmpty() ? "Stage_" + stageHash : sectorId;
+      stateDao.upsertProgressionState(characterId, "last_test_stage", label, difficulty);
       return;
     }
     if (opcode == OP_REQUEST_RECHALLENGE || opcode == OP_TELEPORT_GUIDE_POPUP) {
@@ -435,19 +452,36 @@ public final class P12CombatStageService {
     return (body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8);
   }
 
+  private static int readI16(byte[] body, int offset) {
+    return (short) readU16(body, offset);
+  }
+
   private static float readFloat(byte[] body, int offset) {
     float parsed = Float.intBitsToFloat(readInt(body, offset));
     return Float.isFinite(parsed) ? parsed : 0.0F;
   }
 
   private static String tryReadWideString(byte[] body) {
-    if (body == null || body.length < 4) {
+    return tryReadWideStringAt(body, 0);
+  }
+
+  private static String tryReadWideStringAt(byte[] body, int offset) {
+    if (body == null || offset < 0 || offset + 4 > body.length) {
       return "";
     }
-    int codeUnits = readU16(body, 0);
-    if (codeUnits < 1 || 2 + codeUnits * 2 > body.length) {
+    int codeUnits = readU16(body, offset);
+    if (codeUnits < 1 || offset + 2 + codeUnits * 2 > body.length) {
       return "";
     }
-    return new String(body, 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
+    return new String(body, offset + 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static int nextWideStringOffset(byte[] body, int offset) {
+    if (body == null || offset < 0 || offset + 2 > body.length) {
+      return -1;
+    }
+    int codeUnits = readU16(body, offset);
+    int next = offset + 2 + codeUnits * 2;
+    return codeUnits >= 1 && next <= body.length ? next : -1;
   }
 }

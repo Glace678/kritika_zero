@@ -176,16 +176,23 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_CHANGE_BASE_STATUS) {
-      String statusId = tryReadLeadingWideString(packet.body());
+      String statusId = tryReadWideStringAt(packet.body(), 12);
       String safeId = statusId.isEmpty() ? "STR" : statusId;
       overrides.put("ChangedBaseStatusId", safeId);
       stateDao.upsertProgressionState(characterId, "base_status_id", safeId, 1);
       return true;
     }
     if (opcode == OP_UNLOCK_EQUIP_SLOT) {
-      int tab = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 0;
+      byte[] body = packet.body();
+      int tab = 0;
+      if (body.length >= 10) {
+        tab = readInt(body, 6);
+      } else if (body.length >= 4) {
+        tab = readInt(body, 0);
+      }
+      int slot = body.length >= 12 ? readI16(body, 10) : 0;
       overrides.put("TabIndex", tab);
-      overrides.put("SlotIndex", 0);
+      overrides.put("SlotIndex", slot);
       stateDao.incrementProgressionLevel(characterId, "unlocked_equip_slots", "UNLOCKED", 1);
       return true;
     }
@@ -219,19 +226,24 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_REQUEST_RENAME || opcode == OP_CHANGE_EQUIP_NAME) {
-      String name = tryReadLeadingWideString(packet.body());
+      String name = tryReadWideStringAt(packet.body(), 6);
       String safeName = name.isEmpty() ? account : name;
       overrides.put("AlterationName", safeName);
       overrides.put("GivenName", safeName);
-      overrides.put("Serial", (long) Math.max(1, characterId));
+      overrides.put("Serial", Math.max(1, characterId));
       stateDao.upsertProgressionState(characterId, "last_custom_name", safeName, 1);
       return true;
     }
-    if (opcode == OP_CHANGE_PET_STAT_PCT || opcode == OP_SET_AUTO_PET_FOOD) {
-      String foodId = tryReadLeadingWideString(packet.body());
+    if (opcode == OP_CHANGE_PET_STAT_PCT) {
       overrides.put("NewPercentage", 100);
-      overrides.put("PetFoodItemId", foodId.isEmpty() ? "PetFood_Basic" : foodId);
-      stateDao.upsertProgressionState(characterId, "auto_pet_food", foodId, 100);
+      stateDao.upsertProgressionState(characterId, "pet_stat_percentage", "UPDATED", 100);
+      return true;
+    }
+    if (opcode == OP_SET_AUTO_PET_FOOD) {
+      String foodId = tryReadWideStringAt(packet.body(), 0);
+      String safeFood = foodId.isEmpty() ? "PetFood_Basic" : foodId;
+      overrides.put("PetFoodItemId", safeFood);
+      stateDao.upsertProgressionState(characterId, "auto_pet_food", safeFood, 100);
       return true;
     }
     if (opcode == OP_SEND_PARCEL_BOX || opcode == OP_SUMMON_NPC_PREPARE || opcode == OP_EXP_SUPPORT_ITEM) {
@@ -244,14 +256,29 @@ public final class P12InventoryTransformService {
     return false;
   }
 
+  private static int readInt(byte[] body, int offset) {
+    return (body[offset] & 0xFF)
+        | ((body[offset + 1] & 0xFF) << 8)
+        | ((body[offset + 2] & 0xFF) << 16)
+        | ((body[offset + 3] & 0xFF) << 24);
+  }
+
+  private static int readI16(byte[] body, int offset) {
+    return (short) ((body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8));
+  }
+
   private static String tryReadLeadingWideString(byte[] body) {
-    if (body == null || body.length < 4) {
+    return tryReadWideStringAt(body, 0);
+  }
+
+  private static String tryReadWideStringAt(byte[] body, int offset) {
+    if (body == null || offset < 0 || offset + 4 > body.length) {
       return "";
     }
-    int codeUnits = (body[0] & 0xFF) | ((body[1] & 0xFF) << 8);
-    if (codeUnits < 1 || 2 + codeUnits * 2 > body.length) {
+    int codeUnits = (body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8);
+    if (codeUnits < 1 || offset + 2 + codeUnits * 2 > body.length) {
       return "";
     }
-    return new String(body, 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
+    return new String(body, offset + 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
   }
 }

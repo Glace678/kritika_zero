@@ -92,13 +92,18 @@ public final class P12EventSessionService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    String tutorialId = tryReadLeadingWideString(packet.body());
+    byte[] body = packet.body();
+    String first = tryReadWideStringAt(body, 0);
+    int secondOff = nextWideStringOffset(body, 0);
+    String second = secondOff > 0 ? tryReadWideStringAt(body, secondOff) : "";
     String account = clientSession.account() == null ? "" : clientSession.account();
+    String playerId = !second.isEmpty() ? first : account;
+    String tutorialId = !second.isEmpty() ? second : first;
+    String safeTutorial = tutorialId.isEmpty() ? "TUTORIAL_MAIN" : tutorialId;
     stateDao.putPreference(characterId, "tutorial_removed", "true");
-    stateDao.upsertProgressionState(
-        characterId, "tutorial_done", tutorialId.isEmpty() ? "ALL" : tutorialId, 1);
-    overrides.put("PlayerId", account);
-    overrides.put("TutorialId", tutorialId.isEmpty() ? "TUTORIAL_MAIN" : tutorialId);
+    stateDao.upsertProgressionState(characterId, "tutorial_done", safeTutorial, 1);
+    overrides.put("PlayerId", playerId);
+    overrides.put("TutorialId", safeTutorial);
   }
 
   private static void handlePreventLeaving(
@@ -249,13 +254,7 @@ public final class P12EventSessionService {
       return true;
     }
     if (opcode == OP_BINGO_DATA || opcode == OP_EVENT_BINGO_USE || opcode == OP_EVENT_RESET_BOARD) {
-      int count = stateDao.incrementEventProgress(characterId, "bingo_opens", 1);
-      overrides.put("EventId", "P12_BINGO_DEFAULT");
-      overrides.put("BoardNumber", Math.max(1, count));
-      overrides.put("SelectedNumber", 7);
-      overrides.put("UseCheck", true);
-      overrides.put("BingoState", 1);
-      return true;
+      return handleEventBingo(stateDao, characterId, opcode, packet.body(), overrides);
     }
     if (opcode == OP_EVENT_FATIGUE) {
       overrides.put("IsActive", true);
@@ -263,6 +262,37 @@ public final class P12EventSessionService {
       return true;
     }
     return false;
+  }
+
+  private static boolean handleEventBingo(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      byte[] body,
+      Map<String, Object> overrides) {
+    int count = stateDao.incrementEventProgress(characterId, "bingo_opens", 1);
+    if (opcode == OP_BINGO_DATA) {
+      overrides.put("EventId", "P12_BINGO_DEFAULT");
+      overrides.put("StackBingoCount", count);
+      return true;
+    }
+    if (opcode == OP_EVENT_BINGO_USE) {
+      int selected = body != null && body.length >= 4 ? readIntAt(body, 0) : 7;
+      int tabIndex = body != null && body.length >= 8 ? readIntAt(body, 4) : 0;
+      int slotIndex = body != null && body.length >= 10 ? readI16At(body, 8) : 0;
+      overrides.put("TabIndex", tabIndex);
+      overrides.put("SlotIndex", slotIndex);
+      overrides.put("SelectedNumber", selected);
+      overrides.put("BingoStackCount", count);
+      return true;
+    }
+    int boardOff = nextWideStringOffset(body, 0);
+    int boardNum =
+        boardOff > 0 && body != null && boardOff + 4 <= body.length
+            ? readIntAt(body, boardOff)
+            : Math.max(1, count);
+    overrides.put("BoardNumber", boardNum);
+    return true;
   }
 
   private static boolean handleEventGachaAndMinigames(
@@ -299,18 +329,33 @@ public final class P12EventSessionService {
       overrides.put("BuildingFloorCount", Math.max(1, score / 10));
       return true;
     }
-    if (opcode == OP_EVENT_EVOLVE_KRIPET
-        || opcode == OP_EVENT_KRIPET_EXP
-        || opcode == OP_EVENT_LUCKY_DRAW
-        || opcode == OP_EVENT_PRESENT_READY) {
+    if (opcode == OP_EVENT_EVOLVE_KRIPET || opcode == OP_EVENT_KRIPET_EXP) {
       int exp = stateDao.incrementEventProgress(characterId, "kripet_exp", 50);
       int idx = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 0;
       overrides.put("Index", idx);
       overrides.put("PetIndex", idx);
       overrides.put("ResultExp", exp);
       overrides.put("MaxExp", 1000);
-      overrides.put("EventId", "P12_LUCKY_EVENT");
-      overrides.put("ReceiveCount", 1);
+      return true;
+    }
+    if (opcode == OP_EVENT_LUCKY_DRAW) {
+      byte[] body = packet.body();
+      String eventId = tryReadWideStringAt(body, 0);
+      int cntOff = nextWideStringOffset(body, 0);
+      int draws =
+          cntOff > 0 && body != null && cntOff + 4 <= body.length ? readIntAt(body, cntOff) : 1;
+      String safeEvent = eventId.isEmpty() ? "P12_LUCKY_EVENT" : eventId;
+      stateDao.incrementEventProgress(characterId, "lucky_draw:" + safeEvent, Math.max(1, draws));
+      overrides.put("EventId", safeEvent);
+      return true;
+    }
+    if (opcode == OP_EVENT_PRESENT_READY) {
+      byte[] body = packet.body();
+      long targetOid = body != null && body.length >= 8 ? readLongAt(body, 0) : 0L;
+      int recvCount = body != null && body.length >= 12 ? readIntAt(body, 8) : 1;
+      stateDao.incrementEventProgress(characterId, "event_present_ready", Math.max(1, recvCount));
+      overrides.put("TargetOidPlayer", targetOid);
+      overrides.put("ReceiveCount", recvCount);
       return true;
     }
     return false;
@@ -340,6 +385,23 @@ public final class P12EventSessionService {
     } catch (NoSuchAlgorithmException failure) {
       throw new IllegalStateException("SHA-256 unavailable", failure);
     }
+  }
+
+  private static int readIntAt(byte[] body, int offset) {
+    return (body[offset] & 0xFF)
+        | ((body[offset + 1] & 0xFF) << 8)
+        | ((body[offset + 2] & 0xFF) << 16)
+        | ((body[offset + 3] & 0xFF) << 24);
+  }
+
+  private static int readI16At(byte[] body, int offset) {
+    return (short) ((body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8));
+  }
+
+  private static long readLongAt(byte[] body, int offset) {
+    long lo = Integer.toUnsignedLong(readIntAt(body, offset));
+    long hi = Integer.toUnsignedLong(readIntAt(body, offset + 4));
+    return lo | (hi << 32);
   }
 
   private static String tryReadLeadingWideString(byte[] body) {

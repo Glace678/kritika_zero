@@ -387,9 +387,37 @@ public final class P12WaveStateDao {
 
   public int incrementProgressionLevel(
       int characterId, String stateKey, String stateValue, int delta) {
-    int nextLevel = loadProgressionLevel(characterId, stateKey, 0) + delta;
-    upsertProgressionState(characterId, stateKey, stateValue, nextLevel);
-    return nextLevel;
+    long nowMillis = System.currentTimeMillis();
+    String safeValue = stateValue == null ? "" : stateValue;
+    String upsertSql =
+        "INSERT INTO p12_progression_state "
+            + "(character_id, state_key, state_value, level_value, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
+            + "state_value = excluded.state_value, "
+            + "level_value = level_value + excluded.level_value, "
+            + "updated_at = excluded.updated_at";
+    String selectSql =
+        "SELECT level_value FROM p12_progression_state WHERE character_id = ? AND state_key = ?";
+    return runWrite(
+        false,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, stateKey);
+            statement.setString(3, safeValue);
+            statement.setInt(4, delta);
+            statement.setLong(5, nowMillis);
+            statement.executeUpdate();
+          }
+          try (PreparedStatement query = connection.prepareStatement(selectSql)) {
+            query.setInt(1, characterId);
+            query.setString(2, stateKey);
+            try (ResultSet rows = query.executeQuery()) {
+              return rows.next() ? rows.getInt(1) : delta;
+            }
+          }
+        });
   }
 
   public int loadProgressionLevel(int characterId, String stateKey, int fallback) {
@@ -625,6 +653,7 @@ public final class P12WaveStateDao {
             + "(trade_id, initiator_id, partner_id, gold_a, gold_b, items_a, items_b, state, updated_at) "
             + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
             + "ON CONFLICT(trade_id) DO UPDATE SET "
+            + "partner_id = excluded.partner_id, "
             + "gold_a = excluded.gold_a, gold_b = excluded.gold_b, "
             + "items_a = excluded.items_a, items_b = excluded.items_b, "
             + "state = excluded.state, updated_at = excluded.updated_at";

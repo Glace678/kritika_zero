@@ -205,10 +205,17 @@ public final class P12ProgressionMiscService {
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_PRESS_INTERACTIVE_NPC || opcode == OP_RELEASE_INTERACTIVE_NPC) {
-      int npcSerial = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 1;
+      byte[] body = packet.body();
+      int npcSerial = body != null && body.length >= 4 ? (int) new PacketReader(body).u32() : 1;
+      int justTime = 1;
+      if (opcode == OP_RELEASE_INTERACTIVE_NPC && body != null && body.length >= 8) {
+        PacketReader reader = new PacketReader(body);
+        reader.u32();
+        justTime = (int) reader.u32();
+      }
       overrides.put("NpcSerial", npcSerial);
       overrides.put("ActivateOwner", clientSession.playerSerial());
-      overrides.put("JustTimeResult", 1);
+      overrides.put("JustTimeResult", justTime);
       stateDao.upsertProgressionState(characterId, "interactive_npc", "USED", npcSerial);
       return;
     }
@@ -257,8 +264,19 @@ public final class P12ProgressionMiscService {
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if ("SpecialAttackSystem".equals(systemName)) {
-      int targetSerial = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 1;
-      overrides.put("Serial", clientSession.playerSerial());
+      byte[] body = packet.body();
+      int serial = clientSession.playerSerial();
+      int targetSerial = 1;
+      if (opcode == OP_SPECIAL_ATTACK_START) {
+        targetSerial = body != null && body.length >= 4 ? (int) new PacketReader(body).u32() : 1;
+      } else if (body != null && body.length >= 8) {
+        PacketReader reader = new PacketReader(body);
+        serial = (int) reader.u32();
+        targetSerial = (int) reader.u32();
+      } else if (body != null && body.length >= 4) {
+        targetSerial = (int) new PacketReader(body).u32();
+      }
+      overrides.put("Serial", serial);
       overrides.put("TargetSerial", targetSerial);
       stateDao.incrementProgressionLevel(characterId, "special_attacks", "USED", 1);
       return;

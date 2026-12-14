@@ -160,25 +160,65 @@ public final class P12FriendMentorService {
       Packet packet,
       Map<String, Object> overrides) {
     String actor = clientSession.account() == null ? "" : clientSession.account();
+    if (opcode == OP_RESP_ADD_BEST_FRIEND) {
+      return handleResponseAddBestFriend(stateDao, characterId, actor, packet.body(), overrides);
+    }
     if (opcode == OP_ADD_BEST_FRIEND
-        || opcode == OP_RESP_ADD_BEST_FRIEND
         || opcode == OP_CANCEL_BEST_FRIEND
         || opcode == OP_SEARCH_ACCOUNT) {
-      String target = tryReadWideStringAt(packet.body(), 0);
+      byte[] body = packet.body();
+      String target = tryReadWideStringAt(body, 0);
       String safeTarget = target.isEmpty() ? "BestAlly" : target;
-      long targetOid = safeTarget.hashCode() & 0x7FFFFFFFL;
+      int oidOff = nextWideStringOffset(body, 0);
+      long targetOid =
+          opcode == OP_ADD_BEST_FRIEND && oidOff > 0 && oidOff + 8 <= body.length
+              ? readLongAt(body, oidOff)
+              : (safeTarget.hashCode() & 0x7FFFFFFFL);
       overrides.put("TargetAccountId", safeTarget);
       overrides.put("TargetOidAccount", targetOid);
       overrides.put("RequesterAccountId", actor);
       overrides.put("RequesterOidAccount", (long) Math.max(1, characterId));
-      overrides.put("AcceptType", 1);
       if (opcode == OP_CANCEL_BEST_FRIEND) {
         stateDao.deleteFriendRelation(characterId, safeTarget);
-      } else if (opcode != OP_SEARCH_ACCOUNT) {
+      } else if (opcode == OP_ADD_BEST_FRIEND) {
         stateDao.upsertFriendRelation(characterId, safeTarget, "BEST_FRIEND", "");
       }
       return true;
     }
+    return handleBestFriendMemoAndPresents(stateDao, characterId, actor, opcode, packet, overrides);
+  }
+
+  private static boolean handleResponseAddBestFriend(
+      P12WaveStateDao stateDao,
+      int characterId,
+      String actor,
+      byte[] body,
+      Map<String, Object> overrides) {
+    int acceptType = body != null && body.length >= 4 ? readIntAt(body, 0) : 1;
+    long targetOid = body != null && body.length >= 12 ? readLongAt(body, 4) : 0L;
+    String target = tryReadWideStringAt(body, 12);
+    String safeTarget = target.isEmpty() ? "BestAlly" : target;
+    long resolvedOid = targetOid != 0L ? targetOid : (safeTarget.hashCode() & 0x7FFFFFFFL);
+    overrides.put("AcceptType", acceptType);
+    overrides.put("TargetAccountId", safeTarget);
+    overrides.put("TargetOidAccount", resolvedOid);
+    overrides.put("RequesterAccountId", actor);
+    overrides.put("RequesterOidAccount", (long) Math.max(1, characterId));
+    if (acceptType == 0) {
+      stateDao.deleteFriendRelation(characterId, safeTarget);
+    } else {
+      stateDao.upsertFriendRelation(characterId, safeTarget, "BEST_FRIEND", "");
+    }
+    return true;
+  }
+
+  private static boolean handleBestFriendMemoAndPresents(
+      P12WaveStateDao stateDao,
+      int characterId,
+      String actor,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
     if (opcode == OP_UPDATE_BEST_MEMO) {
       String target = tryReadWideStringAt(packet.body(), 0);
       String memo = tryReadWideStringAt(packet.body(), nextWideStringOffset(packet.body(), 0));
@@ -188,17 +228,27 @@ public final class P12FriendMentorService {
       stateDao.upsertFriendRelation(characterId, safeTarget, "BEST_FRIEND", memo);
       return true;
     }
-    if (opcode == OP_SEND_BEST_PRESENT
-        || opcode == OP_RECV_BEST_PRESENT
-        || opcode == OP_BEST_STACK_INFO
-        || opcode == OP_BEST_STACK_COMPLETE) {
-      String target = tryReadWideStringAt(packet.body(), 0);
+    if (opcode == OP_SEND_BEST_PRESENT || opcode == OP_RECV_BEST_PRESENT) {
+      String target =
+          opcode == OP_RECV_BEST_PRESENT ? tryReadWideStringAt(packet.body(), 0) : "";
       int gifts = stateDao.incrementEventProgress(characterId, "best_friend_gifts", 1);
       overrides.put("TargetAccountId", target.isEmpty() ? "BestAlly" : target);
       overrides.put("RequesterAccountId", actor);
       overrides.put("GiftCount", gifts);
-      overrides.put("BestFriendStackCount", gifts);
-      overrides.put("RewardStackCount", gifts);
+      return true;
+    }
+    if (opcode == OP_BEST_STACK_INFO || opcode == OP_BEST_STACK_COMPLETE) {
+      byte[] body = packet.body();
+      String eventId = tryReadWideStringAt(body, 0);
+      int countOff = nextWideStringOffset(body, 0);
+      int requestedStack =
+          opcode == OP_BEST_STACK_COMPLETE && countOff > 0 && countOff + 4 <= body.length
+              ? readIntAt(body, countOff)
+              : 0;
+      String key = eventId.isEmpty() ? "best_friend_stack" : "best_friend_stack:" + eventId;
+      int stackCount = stateDao.incrementEventProgress(characterId, key, 1);
+      overrides.put("BestFriendStackCount", stackCount);
+      overrides.put("RewardStackCount", requestedStack > 0 ? requestedStack : stackCount);
       return true;
     }
     return false;
@@ -259,6 +309,19 @@ public final class P12FriendMentorService {
     overrides.put("OidFriend_Block", stableId);
     overrides.put("OidAccount", (long) Math.max(1, characterId));
     overrides.put("OnLine", true);
+  }
+
+  static int readIntAt(byte[] body, int offset) {
+    return (body[offset] & 0xFF)
+        | ((body[offset + 1] & 0xFF) << 8)
+        | ((body[offset + 2] & 0xFF) << 16)
+        | ((body[offset + 3] & 0xFF) << 24);
+  }
+
+  static long readLongAt(byte[] body, int offset) {
+    long lo = Integer.toUnsignedLong(readIntAt(body, offset));
+    long hi = Integer.toUnsignedLong(readIntAt(body, offset + 4));
+    return lo | (hi << 32);
   }
 
   static String tryReadWideStringAt(byte[] body, int offset) {

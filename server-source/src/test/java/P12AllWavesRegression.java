@@ -1,3 +1,6 @@
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.nio.NioSocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -9,6 +12,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12ContentCatalogDao;
@@ -118,8 +122,10 @@ public final class P12AllWavesRegression {
 
   private static void verifyNewlyUnlockedBinarySchemas() {
     int[] unlocked = {
-      0x27C8, 0x5244, 0x976E, 0x180A, 0x2F5A, 0x358E, 0x9A3A, 0x5C6E, 0x6C70, 0x5538, 0xA1D7, 0xAF4D
+      0x27C8, 0x5244, 0x976E, 0x180A, 0x2F5A, 0x358E, 0x9A3A, 0x5C6E, 0x6C70, 0x5538, 0xA1D7,
+      0xAF4D, 0x3D6C
     };
+    check(P12BinaryWireCodec.allS2cSchemas().size() >= 905, "expected >= 905 S2C catalog entries");
     for (int s2cOpcode : unlocked) {
       check(
           P12BinaryWireCodec.supportsS2c(s2cOpcode),
@@ -333,14 +339,36 @@ public final class P12AllWavesRegression {
       statement.execute(
           "CREATE TABLE SellItem (row_id INTEGER, Id TEXT, OutputItemId TEXT, Price_Gold TEXT, OutputItemStackCount TEXT)");
       statement.execute(
+          "CREATE TABLE character_exp_curve (level INTEGER PRIMARY KEY, required_exp INTEGER, source TEXT)");
+      statement.execute(
+          "CREATE TABLE ExpInfo (Level TEXT, ExpRange TEXT)");
+      statement.execute(
+          "CREATE TABLE Quest (Id TEXT, Level TEXT, CompleteReward_Gold TEXT, CompleteReward_Title TEXT)");
+      statement.execute(
+          "CREATE TABLE ClassInfo (Id TEXT, ClassType TEXT, ClassName TEXT)");
+      statement.execute(
           "INSERT INTO ItemInfo VALUES ('Unique_Sword', 'RARE', '60', '500', 'true')");
       statement.execute(
           "INSERT INTO SellItem VALUES (1, '1', 'Unique_Sword', '25000', '1')");
+      statement.execute(
+          "INSERT INTO character_exp_curve VALUES (1, 10, 'ExpTable.xml#0')");
+      statement.execute(
+          "INSERT INTO ExpInfo VALUES ('15', '(504,529)')");
+      statement.execute(
+          "INSERT INTO Quest VALUES ('Pvp_Medal_001', '1', '100000', 'ArenaChamp')");
+      statement.execute(
+          "INSERT INTO ClassInfo VALUES ('WARRIOR', '1', 'Class.Warrior')");
       P12ContentCatalogDao stockDao = new P12ContentCatalogDao(sdb);
       P12EconomyService.ArbitrageAuditResult stockAudit =
           P12EconomyService.auditRuntimeShopArbitrage(stockDao);
       check(stockAudit.offersAudited() == 1 && !stockAudit.arbitrageDetected(), "Stock SellItem audit");
       check(stockDao.findItemPrice("Unique_Sword").orElseThrow().sellPrice() == 500L, "Stock ItemInfo");
+      check(stockDao.findExpRequired(1).orElse(0L) == 10L, "Stock character_exp_curve.required_exp");
+      check(stockDao.findExpRequired(15).orElse(0L) == 504L, "Stock ExpInfo.ExpRange fallback");
+      P12ContentCatalogDao.QuestRewardRecord quest =
+          stockDao.findQuestReward("Pvp_Medal_001").orElseThrow();
+      check(quest.rewardGold() == 100000L && "ArenaChamp".equals(quest.rewardTitle()), "Stock Quest reward");
+      check("WARRIOR".equals(stockDao.findClassGrowth(1).orElseThrow().classId()), "Stock ClassInfo");
     } finally {
       sdb.close();
       Files.deleteIfExists(sdbPath);
@@ -351,7 +379,7 @@ public final class P12AllWavesRegression {
   }
 
   private static void verifyLiveTradeUidConservationAndSocial(
-      Database database, Session clientSession) {
+      Database database, Session clientSession) throws Exception {
     P12WaveStateDao stateDao = new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
     int characterId = clientSession.characterId();
     List<Packet> sink = new ArrayList<>();
@@ -409,6 +437,85 @@ public final class P12AllWavesRegression {
     check(((Number) commitReply.get("DiaToGive")).intValue() == 95, "Trade DiaToGive=95 after 5% fee");
     check("COMMITTED".equals(stateDao.loadTradeEscrowState(tradeId)), "Escrow DB state COMMITTED");
     check(P12SocialService.currentTrade(characterId) == null, "Committed trade removed from active map");
+    verifyBilateralLiveTradeAndAtomicProgression(database, stateDao);
+  }
+
+  private static void verifyBilateralLiveTradeAndAtomicProgression(
+      Database database, P12WaveStateDao stateDao) throws Exception {
+    Session peerA = makeSession(7101, 42101, "LiveAlice");
+    Session peerB = makeSession(7102, 42102, "LiveBob");
+    List<Packet> sink = new ArrayList<>();
+    P12WaveRouter.dispatch(
+        database,
+        peerA,
+        new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("LiveBob")),
+        sink::add);
+    P12WaveRouter.dispatch(
+        database,
+        peerB,
+        new Packet(P12SocialService.OP_TRADE_ANSWER, new PacketWriter().u32(0).toByteArray()),
+        sink::add);
+    byte[] putA1 = new PacketWriter().u32(0).u32(0).u32(5).u32(1).toByteArray();
+    byte[] putA2 = new PacketWriter().u32(1).u32(0).u32(7).u32(1).toByteArray();
+    byte[] putB1 = new PacketWriter().u32(0).u32(1).u32(3).u32(1).toByteArray();
+    P12WaveRouter.dispatch(
+        database, peerA, new Packet(P12SocialService.OP_TRADE_PUT_ITEM, putA1), sink::add);
+    P12WaveRouter.dispatch(
+        database, peerA, new Packet(P12SocialService.OP_TRADE_PUT_ITEM, putA2), sink::add);
+    P12WaveRouter.dispatch(
+        database, peerB, new Packet(P12SocialService.OP_TRADE_PUT_ITEM, putB1), sink::add);
+    byte[] goldA = new PacketWriter().u32(5000).u32(200).toByteArray();
+    byte[] goldB = new PacketWriter().u32(2500).u32(0).toByteArray();
+    P12WaveRouter.dispatch(
+        database, peerA, new Packet(P12SocialService.OP_TRADE_PUT_GOLD, goldA), sink::add);
+    P12WaveRouter.dispatch(
+        database, peerB, new Packet(P12SocialService.OP_TRADE_PUT_GOLD, goldB), sink::add);
+    P12SocialService.TradeEscrowState sharedA = P12SocialService.currentTrade(7101);
+    P12SocialService.TradeEscrowState sharedB = P12SocialService.currentTrade(7102);
+    check(
+        sharedA != null && sharedB != null && sharedA.tradeId().equals(sharedB.tradeId()),
+        "Bilateral trade shared");
+    check(
+        sharedA.itemsA().size() == 2 && sharedA.itemsB().size() == 1,
+        "Bilateral 16B PutItem non-colliding UIDs");
+    check(sharedA.gold() == 5000L && sharedA.partnerGold() == 2500L, "Bilateral gold escrow tracked");
+    String sharedId = sharedA.tradeId();
+    P12WaveRouter.dispatch(
+        database, peerA, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), sink::add);
+    sink.clear();
+    P12WaveRouter.dispatch(
+        database, peerB, new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]), sink::add);
+    Map<String, Object> commit =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12SocialService.OP_TRADE_SECOND_CONFIRM), sink.get(0).body());
+    check(((Number) commit.get("Result")).intValue() == 0, "Bilateral trade committed cleanly");
+    check("COMMITTED".equals(stateDao.loadTradeEscrowState(sharedId)), "Bilateral DB state COMMITTED");
+    check(stateDao.countTableRows("p12_trade_escrow", 7102) >= 1, "Bilateral partner_id persisted in DB");
+    check(
+        P12SocialService.currentTrade(7101) == null && P12SocialService.currentTrade(7102) == null,
+        "Both peers cleared");
+    verifyAtomicProgressionIncrements(stateDao);
+  }
+
+  private static void verifyAtomicProgressionIncrements(P12WaveStateDao stateDao) throws Exception {
+    ExecutorService racePool = Executors.newFixedThreadPool(8);
+    List<Future<?>> tasks = new ArrayList<>();
+    for (int worker = 0; worker < 8; worker++) {
+      tasks.add(
+          racePool.submit(
+              () -> {
+                for (int step = 0; step < 20; step++) {
+                  stateDao.incrementProgressionLevel(7101, "atomic_prog_race", "OK", 1);
+                }
+              }));
+    }
+    for (Future<?> task : tasks) {
+      task.get();
+    }
+    racePool.shutdown();
+    check(
+        stateDao.loadProgressionLevel(7101, "atomic_prog_race", 0) == 160,
+        "Atomic incrementProgressionLevel 0 lost updates across 8 threads");
   }
 
   private static void verifyDeepenedWave1To5Domains(Database database, Session clientSession) {
@@ -447,6 +554,184 @@ public final class P12AllWavesRegression {
     verifyEnumResult(database, clientSession, P12SocialService.OP_PVP_KICK, "SUCCESS");
     verifyEnumResult(database, clientSession, P12SocialService.OP_GUILD_STAGE_CLEAR_RANK, "SUCCESS");
     verifySecondPwdLifecycle(database, clientSession, stateDao);
+    verifyBinaryC2sWireDecoders(database, clientSession, stateDao);
+  }
+
+  private static void verifyBinaryC2sWireDecoders(
+      Database database, Session clientSession, P12WaveStateDao stateDao) {
+    List<Packet> sink = new ArrayList<>();
+    byte[] buffBody =
+        new PacketWriter()
+            .u32(1)
+            .u32(2)
+            .u32(3)
+            .u32(4)
+            .u32(555)
+            .u16(7)
+            .f32(12.5F)
+            .u32(999)
+            .toByteArray();
+    P12WaveRouter.dispatch(
+        database, clientSession, new Packet(P12CombatStageService.OP_BUFF_ADD, buffBody), sink::add);
+    Map<String, Object> decBuff =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12CombatStageService.OP_BUFF_ADD), sink.get(0).body());
+    check(((Number) decBuff.get("RandomSeed")).intValue() == 999, "0xBB4E AddBuff RandomSeed decoded");
+
+    sink.clear();
+    byte[] renameBody =
+        new PacketWriter()
+            .u32(0)
+            .u16(2)
+            .bytes(RoleListBuilder.wstr("BladeKing"))
+            .u8(1)
+            .toByteArray();
+    P12WaveRouter.dispatch(
+        database,
+        clientSession,
+        new Packet(P12InventoryTransformService.OP_REQUEST_RENAME, renameBody),
+        sink::add);
+    Map<String, Object> decRename =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12InventoryTransformService.OP_REQUEST_RENAME), sink.get(0).body());
+    check("BladeKing".equals(decRename.get("AlterationName")), "0x9479 RequestRename offset-6 wstring decoded");
+    verifyBinaryC2sWireDecodersInventory(database, clientSession, stateDao);
+  }
+
+  private static void verifyBinaryC2sWireDecodersInventory(
+      Database database, Session clientSession, P12WaveStateDao stateDao) {
+    List<Packet> sink = new ArrayList<>();
+    byte[] unlBody = new PacketWriter().u32(1).u16(2).u32(3).u16(7).toByteArray();
+    P12WaveRouter.dispatch(
+        database,
+        clientSession,
+        new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, unlBody),
+        sink::add);
+    Map<String, Object> decUnl =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT), sink.get(0).body());
+    check(
+        ((Number) decUnl.get("TabIndex")).intValue() == 3 && ((Number) decUnl.get("SlotIndex")).intValue() == 7,
+        "0x5722 UnlockEquipSlot offset-6/10 decoded");
+
+    sink.clear();
+    byte[] baseBody =
+        new PacketWriter().u32(0).u16(1).u32(0).u16(2).bytes(RoleListBuilder.wstr("AGI")).toByteArray();
+    P12WaveRouter.dispatch(
+        database,
+        clientSession,
+        new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, baseBody),
+        sink::add);
+    Map<String, Object> decBase =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12InventoryTransformService.OP_CHANGE_BASE_STATUS), sink.get(0).body());
+    check("AGI".equals(decBase.get("ChangedBaseStatusId")), "0xEF6B ChangeBaseStatus offset-12 decoded");
+    verifyBinaryC2sWireDecodersWave3To5(database, clientSession, stateDao);
+  }
+
+  private static void verifyBinaryC2sWireDecodersWave3To5(
+      Database database, Session clientSession, P12WaveStateDao stateDao) {
+    List<Packet> sink = new ArrayList<>();
+    byte[] bfBody = new PacketWriter().u32(2).u64(998877L).bytes(RoleListBuilder.wstr("BestPal")).toByteArray();
+    P12WaveRouter.dispatch(
+        database, clientSession, new Packet(P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, bfBody), sink::add);
+    Map<String, Object> decBf =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND), sink.get(0).body());
+    check(
+        ((Number) decBf.get("AcceptType")).intValue() == 2
+            && ((Number) decBf.get("TargetOidAccount")).longValue() == 998877L
+            && "BestPal".equals(decBf.get("TargetAccountId")),
+        "0xA682 ResponseAddBestFriend offsets 0/4/12 decoded");
+
+    sink.clear();
+    byte[] tutBody =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr("HeroA"))
+            .bytes(RoleListBuilder.wstr("TUT_COMBAT_01"))
+            .toByteArray();
+    P12WaveRouter.dispatch(
+        database, clientSession, new Packet(P12EventSessionService.OP_REMOVE_TUTORIAL, tutBody), sink::add);
+    Map<String, Object> decTut =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12EventSessionService.OP_REMOVE_TUTORIAL), sink.get(0).body());
+    check("TUT_COMBAT_01".equals(decTut.get("TutorialId")), "0x136A RemoveTutorial second wstring decoded");
+
+    sink.clear();
+    byte[] presentBody = new PacketWriter().u64(556677L).u32(3).toByteArray();
+    P12WaveRouter.dispatch(
+        database,
+        clientSession,
+        new Packet(P12EventSessionService.OP_EVENT_PRESENT_READY, presentBody),
+        sink::add);
+    Map<String, Object> decPres =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PRESENT_READY), sink.get(0).body());
+    check(
+        ((Number) decPres.get("TargetOidPlayer")).longValue() == 556677L
+            && ((Number) decPres.get("ReceiveCount")).intValue() == 3,
+        "0x1E9B EventPresentReady i64+u32 decoded");
+
+    byte[] stageBody = new PacketWriter().u32(101).bytes(RoleListBuilder.wstr("Sector02")).u32(2).toByteArray();
+    P12WaveRouter.dispatch(
+        database, clientSession, new Packet(P12CombatStageService.OP_JOIN_TEST_STAGE, stageBody), p -> {});
+    check(
+        "Sector02".equals(stateDao.loadProgressionValue(clientSession.characterId(), "last_test_stage", "")),
+        "0xACDF JoinTestStage offset-4 SectorId decoded");
+  }
+
+  private static void verifyMultiLoopBatchEngineLifecycle() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-p12-multiloop-");
+    Path dbPath = tempDir.resolve("multiloop.db");
+    Database loopDb = new Database(dbPath.toString());
+    EventLoopGroup group1 = new NioEventLoopGroup(1);
+    EventLoopGroup group2 = new NioEventLoopGroup(1);
+    try {
+      NioSocketChannel channelOne = new NioSocketChannel();
+      NioSocketChannel channelTwo = new NioSocketChannel();
+      group1.register(channelOne).sync();
+      group2.register(channelTwo).sync();
+      Session sessionOne = new Session("loop-1", channelOne, null);
+      sessionOne.characterId(8101);
+      sessionOne.account("LoopOne");
+      Session sessionTwo = new Session("loop-2", channelTwo, null);
+      sessionTwo.characterId(8102);
+      sessionTwo.account("LoopTwo");
+      channelOne
+          .eventLoop()
+          .submit(() -> P12WaveRouter.dispatch(loopDb, sessionOne, new Packet(0x4214, new byte[0]), p -> {}))
+          .sync();
+      channelTwo
+          .eventLoop()
+          .submit(() -> P12WaveRouter.dispatch(loopDb, sessionTwo, new Packet(0x4214, new byte[0]), p -> {}))
+          .sync();
+      SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(loopDb);
+      check(shared != null, "Multi-loop shared batch engine active");
+      group1.shutdownGracefully(0, 100, TimeUnit.MILLISECONDS).sync();
+      check(
+          P12WaveRouter.batchEngineFor(loopDb) == shared,
+          "Group1 shutdown preserves engine while group2 active");
+      channelTwo
+          .eventLoop()
+          .submit(() -> P12WaveRouter.dispatch(loopDb, sessionTwo, new Packet(0x4214, new byte[0]), p -> {}))
+          .sync();
+      check(shared.errors() == 0L, "Group2 dispatches with 0 errors after group1 exit");
+      group2.shutdownGracefully(0, 100, TimeUnit.MILLISECONDS).sync();
+      check(P12WaveRouter.batchEngineFor(loopDb) == null, "Engine closes cleanly once all groups terminate");
+    } finally {
+      if (!group1.isTerminated()) {
+        group1.shutdownGracefully(0, 100, TimeUnit.MILLISECONDS).sync();
+      }
+      if (!group2.isTerminated()) {
+        group2.shutdownGracefully(0, 100, TimeUnit.MILLISECONDS).sync();
+      }
+      P12WaveRouter.shutdownBatchEngine(loopDb);
+      loopDb.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
   }
 
   private static void verifyEnumResult(
@@ -592,6 +877,7 @@ public final class P12AllWavesRegression {
       verifyLiveTradeUidConservationAndSocial(database, clientSession);
       verifyDeepenedWave1To5Domains(database, clientSession);
       verifyConcurrentMalformedFuzzAndPushes(database);
+      verifyMultiLoopBatchEngineLifecycle();
       verifyRollbackAndRedline(database, clientSession);
       System.out.println("{\"p12AllWavesAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {

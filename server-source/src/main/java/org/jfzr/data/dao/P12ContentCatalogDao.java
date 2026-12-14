@@ -130,24 +130,20 @@ public final class P12ContentCatalogDao {
     }
     try (Connection connection = this.database.open()) {
       if (tableExists(connection, "p12_content_exp_curve")) {
-        OptionalLong fromContent = querySingleLong(
-            connection,
-            "SELECT exp_required FROM p12_content_exp_curve WHERE level = ? LIMIT 1",
-            level);
+        OptionalLong fromContent =
+            querySingleLong(
+                connection,
+                "SELECT exp_required FROM p12_content_exp_curve WHERE level = ? LIMIT 1",
+                level);
         if (fromContent.isPresent()) {
           return fromContent;
         }
       }
-      if (tableExists(connection, "character_exp_curve")) {
-        OptionalLong fromCurve = querySingleLong(
-            connection,
-            "SELECT exp_required FROM character_exp_curve WHERE level = ? LIMIT 1",
-            level);
-        if (fromCurve.isPresent()) {
-          return fromCurve;
-        }
+      OptionalLong fromCurve = queryStockExpCurve(connection, level);
+      if (fromCurve.isPresent()) {
+        return fromCurve;
       }
-      return OptionalLong.empty();
+      return queryStockExpInfo(connection, level);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query exp curve for level " + level, failure);
     }
@@ -322,17 +318,98 @@ public final class P12ContentCatalogDao {
 
   private static Optional<QuestRewardRecord> queryStockQuest(Connection connection, String questId)
       throws SQLException {
+    boolean hasGold = hasColumn(connection, "Quest", "CompleteReward_Gold");
+    boolean hasTitle = hasColumn(connection, "Quest", "CompleteReward_Title");
     String selectSql =
-        "SELECT Id, COALESCE(CAST(Level AS INTEGER), 1) FROM Quest WHERE Id = ? LIMIT 1";
+        hasGold && hasTitle
+            ? "SELECT Id, COALESCE(CAST(Level AS INTEGER), 1), "
+                + "COALESCE(CompleteReward_Gold, '0'), COALESCE(CompleteReward_Title, '') "
+                + "FROM Quest WHERE Id = ? LIMIT 1"
+            : "SELECT Id, COALESCE(CAST(Level AS INTEGER), 1) FROM Quest WHERE Id = ? LIMIT 1";
     try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
       statement.setString(1, questId);
       try (ResultSet rows = statement.executeQuery()) {
         if (rows.next()) {
-          return Optional.of(new QuestRewardRecord(rows.getString(1), rows.getInt(2), 0L, ""));
+          long gold = hasGold && hasTitle ? Math.max(0L, parseLongSafe(rows.getString(3))) : 0L;
+          String title = hasGold && hasTitle ? rows.getString(4) : "";
+          return Optional.of(new QuestRewardRecord(rows.getString(1), rows.getInt(2), gold, title));
         }
       }
     }
     return Optional.empty();
+  }
+
+  private static OptionalLong queryStockExpCurve(Connection connection, int level)
+      throws SQLException {
+    if (!tableExists(connection, "character_exp_curve")) {
+      return OptionalLong.empty();
+    }
+    if (hasColumn(connection, "character_exp_curve", "required_exp")) {
+      return querySingleLong(
+          connection,
+          "SELECT required_exp FROM character_exp_curve WHERE level = ? LIMIT 1",
+          level);
+    }
+    if (hasColumn(connection, "character_exp_curve", "exp_required")) {
+      return querySingleLong(
+          connection,
+          "SELECT exp_required FROM character_exp_curve WHERE level = ? LIMIT 1",
+          level);
+    }
+    return OptionalLong.empty();
+  }
+
+  private static OptionalLong queryStockExpInfo(Connection connection, int level)
+      throws SQLException {
+    if (!tableExists(connection, "ExpInfo")) {
+      return OptionalLong.empty();
+    }
+    String selectSql =
+        "SELECT ExpRange FROM ExpInfo WHERE CAST(Level AS INTEGER) = ? LIMIT 1";
+    try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
+      statement.setInt(1, level);
+      try (ResultSet rows = statement.executeQuery()) {
+        if (rows.next()) {
+          long parsed = parseExpRangeLower(rows.getString(1));
+          if (parsed > 0L) {
+            return OptionalLong.of(parsed);
+          }
+        }
+      }
+    }
+    return OptionalLong.empty();
+  }
+
+  private static long parseExpRangeLower(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return 0L;
+    }
+    String cleaned = raw.trim();
+    if (cleaned.startsWith("(") && cleaned.endsWith(")")) {
+      cleaned = cleaned.substring(1, cleaned.length() - 1);
+    }
+    int comma = cleaned.indexOf(',');
+    String first = comma >= 0 ? cleaned.substring(0, comma) : cleaned;
+    return Math.max(0L, parseLongSafe(first));
+  }
+
+  private static boolean hasColumn(Connection connection, String tableName, String columnName)
+      throws SQLException {
+    String sql =
+        switch (tableName) {
+          case "character_exp_curve" -> "PRAGMA table_info(character_exp_curve)";
+          case "Quest" -> "PRAGMA table_info(Quest)";
+          default -> throw new IllegalArgumentException("Unsupported PRAGMA table: " + tableName);
+        };
+    try (Statement statement = connection.createStatement();
+        ResultSet rows = statement.executeQuery(sql)) {
+      while (rows.next()) {
+        if (columnName.equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private static Optional<ClassGrowthRecord> queryContentClass(
