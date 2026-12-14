@@ -317,5 +317,38 @@ public final class ClientUplinkTable {
         0,
         "ToServer::AutoBattleSystem::GetAutoBattleChannelList",
         "\u5355\u673a\u65e0\u81ea\u52a8\u6218\u6597\u9891\u9053");
+    put(2408, 0, "ToServer::ActionSystem::RebirthPositionSyncPacket", "P12 record-only rebirth position sync");
+    put(26505, 0, "ToServer::ActionSystem::StartAirSyncPacket", "P12 record-only air sync, no solo broadcast");
+    put(55910, 0, "ToServer::ActionSystem::ReserveAirSyncPacket", "P12 record-only reserved air sync");
+    put(46357, 0, "ToServer::ActionSystem::CancelAirSyncPacket", "P12 record-only cancel air sync");
+    put(43186, 0, "ToServer::ActionSystem::PositionSyncPacket", "P12 record-only position report");
+    put(
+      55286,
+      0,
+      "ToServer::ActionSystem::InternalVillageActionSyncPacket",
+      "P12 record-only village action sync");
+    put(13521, 0, "ToServer::ActionSystem::_HitEventOptionSyncPacket", "P12 record-only hit event option sync");
+    put(23207, 0, "ToServer::ActionSystem::EventOptionSyncPacket", "P12 record-only event option sync");
+    put(47072, 0, "ToServer::ActionSystem::FallingActors", "P12 record-only falling actors report");
+    put(63800, 0, "ToServer::ActionSystem::ProjectileSerialBound", "P12 record-only projectile serial bound");
+    put(56416, 0, "ToServer::ActionSystem::DestroyProjectile", "P12 record-only destroy projectile");
+    put(
+      3165,
+      0,
+      "ToServer::StageSystem::LocalPlayerDead",
+      "P12 record-only death notice; revive flow is ReviveSync");
+    put(27871, 0, "ToServer::StageSystem::RenewSector", "P12 record-only sector renewal notice");
+    put(60248, 0, "ToServer::StageSystem::StageFail", "P12 record-only stage failure notice");
+    put(42293, 0, "ToServer::StageSystem::RequestUpdateDps", "P12 record-only dps update");
+    put(27432, 0, "ToServer::StageSystem::StopScoreCountingForPopupItem", "P12 record-only popup score stop");
+    put(59922, 0, "ToServer::StageSystem::RequestSwitchOnForPopupItem", "P12 record-only popup switch report");
+    put(1345, 0, "ToServer::BuffSystem::DetachAll", "P12 record-only detach all buffs");
+    put(5544, 0, "ToServer::BuffSystem::DetachById", "P12 record-only detach buff by id");
+    put(30711, 0, "ToServer::BuffSystem::Detach", "P12 record-only detach buff");
+    put(61218, 0, "ToServer::BuffSystem::DetachByCategory", "P12 record-only detach buffs by category");
+    put(64824, 0, "ToServer::BuffSystem::RemoveBuffFloor", "P12 record-only remove buff floor");
+    put(48911, 0, "ToServer::BuffSystem::_AddBuffFloor", "P12 record-only add buff floor");
+    put(4372, 0, "ToServer::BuffSystem::ChangeBuffFloorEffect", "P12 record-only change buff floor effect");
+    put(32596, 0, "ToServer::DeadlySkillSystem::DeadlySkillFullGaugeChanged", "P12 record-only deadly gauge full");
   }
 }
