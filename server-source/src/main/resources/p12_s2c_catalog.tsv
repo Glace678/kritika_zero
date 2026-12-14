@@ -8,9 +8,13 @@
 10667	5	(Root)	PartialListPlayersOldSkillsAndQuickSlots	combat_event	0x145f310	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;OldSkills|array|23468|14652;OldSkillQuickSlots|map|50898|52878
 15240	5	(Root)	PartialListPlayersStaticInfo	server_state_push	0x145dc30	none	AccountId|wstring|0|0;StaticInfo|struct_hdr|64638|25276;PlayerName|wstring|0|0;PlayerSerial|i64|0|0;PlayerGender|wstring|0|0;ClassType|wstring|0|0;CreatedDateTime|date_time|58343|30425;DeletedDateTime|date_time|42008|30425;IsDeleted|bool|0|0
 15349	5	(Root)	PartialListBlockRequestInfo	server_state_push	0x145dec0	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;BlockRequest|struct_hdr|9986|54829;List|map|36095|52878
+16326	5	(Root)	PartialListPlayersEtc	server_state_push	0x1467c90	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;TitleSubGroupRewardStatus|map|3004|52878;TitleSubGroupStepReward|map|4854|52878;TitleSubGroupStepRewardEventOption|map|24892|52878;Tutorials|array|12279|14652;SecondCharacterXpBonusLimitLevel|u32|0|0;EnableSecondCharacterXpBonus|bool|0|0;CustomizingData|struct_hdr|41549|16305;CustomizingPartDatas|array|11413|14652;SelectedSkinColorIndex|u32|0|0;SubAvatarSlots|map|24827|52878;StageLimits|map|4857|52878;VolatileEventInfo|struct_hdr|55150|31698;OnTimeEventIds|array|10764|14652;EffectiveEventIds|array|13959|14652;MarketAccountUsage|u32|0|0;MarketCharacterUsage|u32|0|0;CashExchangeAccountUsage|u32|0|0;CashExchangeCharacterUsage|u32|0|0;MailAccountUsage|u32|0|0;MailCharacterUsage|u32|0|0;RecoveredFatigues|map|42578|52878;GoldTradeAccountUsage|u32|0|0;GoldTradeCharacterUsage|u32|0|0;PersonalTradeUsage|u32|0|0;VisibleAvatar|map|43662|52878;DailyItemUseCounts|map|27007|52878;PlayerBankItemLockInfos|map|57160|52878;AvatarBankItemLockInfos|map|2000|52878;StashItemLockInfos|map|29552|52878;ItemLockCount|u32|0|0;IsExistOldSkills|bool|0|0
 16464	5	(Root)	PartialListPlayersCompletedQuestsByPage	combat_event	0x145ebf0	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;CompletedQuests|map|12287|52878;CurrentPage|u32|0|0;TotalPage|u32|0|0
 16947	5	(Root)	PartialListPlayersDailyTodoAchievement	timer_or_system_push	0x145de20	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;DailyTodoAchievement|struct_hdr|52303|30598;DayPoint|u32|0|0;WeekPoint|u32|0|0;WeekReward|u32|0|0;UserResetCount|u32|0|0;IsWeeklyRewardReceived|bool|0|0
+21030	5	(Root)	PartialListPlayersImprintings	combat_event	0x1465190	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;Imprintings|map|5980|52878;ImprintingSlots|map|2525|52878
 21441	5	(Root)	_SimplePlayerInfo	combat_event	0x015E0D00	0x00b906c0	Result|i32|0|0;PlayerId|wstring|0|0;Level|u32|0|0;ClassType|i32|0|0;OidPlayer|i64|0|0;IsOvercome|bool|0|0
+31705	5	(Root)	PartialListBestFriendInfo	server_state_push	0x145f1e0	none	AccountId|wstring|0|0;SpecialBestFriend|struct_hdr|22495|22223;OidAccount|i64|0|0;AccountId|wstring|0|0;AcceptType|i32|0|0;GiftCount|u32|0|0;Memo|wstring|0|0;IsOnLine|bool|0|0;BestFriends|array|13042|14652
+31904	5	(Root)	PartialListPlayersContracts	server_state_push	0x1469240	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;Contracts|map|4291|52878;ItemEffectPeriods|map|11470|52878
 32568	5	(Root)	PartialListPlayersEventMissions	timer_or_system_push	0x145f160	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;EventMissions|array|56068|14652;AffixBoard|map|11350|52878;AffixReward|map|44898|52878
 36974	5	(Root)	BeginPartialListPlayers	server_state_push	0x145db60	none	AccountId|wstring|0|0
 39371	5	(Root)	PartialListPlayersTitleActiveConditionByPage	server_state_push	0x145f000	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;TitleActiveCondition|map|15260|52878;CurrentPage|u32|0|0;TotalPage|u32|0|0
@@ -19,7 +23,7 @@
 44294	5	(Root)	GeneralResult	server_state_push	0x015E0CA0	none	ResultType|wstring|0|0;Result|wstring|0|0;Param|wstring|0|0
 45706	5	(Root)	PartialListPlayersForce	server_state_push	0x145f380	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;ActiveForces|map|51632|52878
 48117	5	(Root)	PartialListPlayersEquipInfo	server_state_push	0x145ef80	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;EquipItems|array|2768|14652;EquipmentSets|map|6498|52878
-53848	5	(Root)	PartialListPlayersBuffs	combat_event	0x145dd80	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;Buffs|struct_hdr|27106|28627;List|array|36095|14652;List|array|36095|14652;NextSerial|i32|0|0
+53848	5	(Root)	PartialListPlayersBuffs	combat_event	0x145dd80	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;Buffs|struct_hdr|27106|28627;List|array|36095|14652;NextSerial|i32|0|0
 53959	5	(Root)	PartialListPlayersSkills	combat_event	0x145ee20	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;Skills|map|44227|52878
 54015	5	(Root)	PartialListPlayersAcceptedDailyTodoList	timer_or_system_push	0x145f080	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;AcceptedDailyToDoList|map|41146|52878;CurrentPage|u32|0|0;TotalPage|u32|0|0
 54275	5	(Root)	PartialListPlayersCompletedDailyTodoList	combat_event	0x145f100	none	AccountId|wstring|0|0;PlayerId|wstring|0|0;CompletedDailyToDoList|map|21429|52878
@@ -85,6 +89,7 @@
 44009	4	ActorSystem	EventOptionChangePacket	timer_or_system_push	0x0157F900	0x01ebf150	Serial|i32|0|0;OldEventOptionSerials|array|16248|14652;NewEventOptions|array|11910|14652
 44250	4	ActorSystem	EquipAbilities	c2s_direct_reply	0x0157FCE0	0x01f13db0	Result|i32|0|0;EquipAbilityInfos|array|47245|14652
 44267	4	ActorSystem	SkillBonusChange	combat_event	0x0157E110	0x01ee6a30	SkillId|wstring|0|0;BonusPoint|u32|0|0
+44877	4	ActorSystem	SetNpcRenderInfos	server_state_push	0x0157ED60	0x01ebc040	CompressedNpcRenderInfos|struct_hdr|44975|39913;Buffer|array|45249|14652;CompressSize|i32|0|0;UncompressSize|i32|0|0;Propertices0|i8|0|0;Propertices1|i8|0|0;Propertices2|i8|0|0;Propertices3|i8|0|0;Propertices4|i8|0|0
 50513	4	ActorSystem	SummonPracticeNpc	c2s_direct_reply	0x0157E680	0x01f14550	Result|i32|0|0
 53308	4	ActorSystem	UpgradeAbility	c2s_direct_reply	0x0157E770	0x01f13b70	Result|i32|0|0;EffectId|wstring|0|0;Level|u32|0|0;AbilityPoint|u32|0|0
 53607	4	ActorSystem	SortSelectSlot	c2s_direct_reply	0x0157FAA0	0x01f3b810	Result|i32|0|0;SelectSlotList|array|57435|14652
@@ -129,6 +134,7 @@
 63397	2	BankSystem	SetBankPageItems	server_state_push	0x016008E0	0x00b51690	BankCategory|i32|0|0;Page|u32|0|0;PageCapacity|u32|0|0;Items|array|38690|14652;IsEndPacket|bool|0|0
 167	2	BettingSystem	OnNoticeBettingRewardStatus	combat_event	0x015A2610	0x00a853c0	IsAcquireable|bool|0|0
 7924	2	BettingSystem	RequestBettingRewardResult	c2s_direct_reply	0x015A2590	0x00a85250	IsSucceeded|bool|0|0
+23662	2	BettingSystem	RequestActivatedBettingListResult	c2s_direct_reply	0x015A2DA0	0x00a88130	ActivatedBettingList|array|30701|14652
 54611	2	BettingSystem	RequestBettingResult	c2s_direct_reply	0x015A2720	0x00a85100	Result|i32|0|0
 59159	2	BettingSystem	GetBettingInfo	c2s_direct_reply	0x015A2C20	0x00a87210	Type|i32|0|0;TotalTicketCount|u32|0|0;MyBettedTicketCount|u32|0|0;MyBettableTicketCount|u32|0|0;BettingState|i32|0|0;BettingCaseList|array|38225|14652;WinCaseIndex|i64|0|0;WinCasePlayerId|wstring|0|0;ShowWinPlayerId|wstring|0|0;IsWin|bool|0|0;MyBettingTicketCount|u32|0|0;RewardRate|f64|0|0;RewardTicketCount|u32|0|0;ReturnTicketCount|u32|0|0;RewardTicketFeeCount|u32|0|0
 64971	2	BettingSystem	GuildCompetitionBettingInfo	c2s_direct_reply	0x015A2D60	0x00a88ad0	Infos|array|57575|14652
@@ -233,8 +239,8 @@
 62560	4	CollectionSystem	IdentifySoul	c2s_direct_reply	0x020C2110	0x01961620	Result|i32|0|0;IdentifiedSouls|array|16486|14652
 20261	4	ContractSystem	SetItemEffectPeriodResult	server_state_push	0x015C6580	0x00ac4a00	SetType|i32|0|0;ItemHash|i32|0|0;Expiration|date_time|20336|30425;Result|i32|0|0;PlayerId|wstring|0|0;UseEffectType|i32|0|0
 32853	4	ContractSystem	SetContractResult	server_state_push	0x015C6430	0x00ac4350	Result|i32|0|0;SetType|i32|0|0;Contract|struct_hdr|50611|8399;ExpirationTime|date_time|38558|30425;UseEffect|i32|0|0;PlusValue|i32|0|0;Duration|i32|0|0;ExtraSP|i32|0|0;EffectLimit|wstring|0|0
-22010	5	CustomizingSystem	ConfirmItemCustomizing	server_state_push	0x015FC8C0	0x00b37aa0	Result|i32|0|0;CustomizingData|struct_hdr|41549|16305;CustomizingPartDatas|array|11413|14652;CustomizingPartDatas|array|11413|14652;SelectedSkinColorIndex|u32|0|0;PlayerId|wstring|0|0
-26282	5	CustomizingSystem	ChangeCustomizingData	server_state_push	0x015FC830	0x00b356c0	PlayerId|wstring|0|0;CustomizingData|struct_hdr|41549|16305;CustomizingPartDatas|array|11413|14652;CustomizingPartDatas|array|11413|14652;SelectedSkinColorIndex|u32|0|0
+22010	5	CustomizingSystem	ConfirmItemCustomizing	server_state_push	0x015FC8C0	0x00b37aa0	Result|i32|0|0;CustomizingData|struct_hdr|41549|16305;CustomizingPartDatas|array|11413|14652;SelectedSkinColorIndex|u32|0|0;PlayerId|wstring|0|0
+26282	5	CustomizingSystem	ChangeCustomizingData	server_state_push	0x015FC830	0x00b356c0	PlayerId|wstring|0|0;CustomizingData|struct_hdr|41549|16305;CustomizingPartDatas|array|11413|14652;SelectedSkinColorIndex|u32|0|0
 3672	4	DailyTodoSystem	ActiveDailyTodoChanged	timer_or_system_push	0x020CE1E0	0x0197d550	PlayerId|wstring|0|0;ChangeConditions|array|12906|14652
 5819	4	DailyTodoSystem	SelectBattlePassRoyalPlayer	c2s_direct_reply	0x020CDCA0	0x01980750	Result|u32|0|0;RoyalPlayerSerial|i64|0|0
 10421	4	DailyTodoSystem	RewardBattlePass	c2s_direct_reply	0x020CDBE0	0x01977790	Grade|u32|0|0;Level|u32|0|0;Result|u32|0|0
@@ -245,6 +251,7 @@
 63838	4	DailyTodoSystem	SyncBattlePass	aoi_broadcast	0x020CE030	0x01977250	Info|struct_hdr|16655|17110;Bp|u32|0|0;Grade|u32|0|0;RewardedLevel|map|65431|52878;RoyalOidPlayer|i64|0|0;SeasonExpiry|date_time|34328|30425
 19958	1	DeadlySkillSystem	DeadlySkillModeChangePacket	c2s_direct_reply	0x020D3CE0	0x01bbfb70	Serial|i32|0|0;Activated|bool|0|0;GaugeData|struct_hdr|34534|65354;FullGauge|u32|0|0;GaugeIndex|u32|0|0;Point|u32|0|0;MaxPoint|u32|0|0
 32596	1	DeadlySkillSystem	DeadlySkillFullGaugeChanged	c2s_direct_reply	0x020D3C20	0x01bd0f60	Serial|i32|0|0;OldFullGauge|u32|0|0;NewFullGauge|u32|0|0
+3202	5	DevEnvSystem	SaveFile	server_state_push	0x020DB030	0x01c8c5e0	Path|wstring|0|0;CompressedAsciiContent|struct_hdr|45802|39913;Buffer|array|45249|14652;CompressSize|i32|0|0;UncompressSize|i32|0|0;Propertices0|i8|0|0;Propertices1|i8|0|0;Propertices2|i8|0|0;Propertices3|i8|0|0;Propertices4|i8|0|0
 3695	5	DevEnvSystem	PopupMessage	server_state_push	0x020DAE90	0x01c8c4b0	Message|wstring|0|0
 14821	5	DevEnvSystem	CheatOptionList	c2s_direct_reply	0x020DB260	0x01c90270	CommandName|wstring|0|0;IsServerCommand|bool|0|0;OptionList|array|59125|14652
 15310	5	DevEnvSystem	ChangeParallelMazePointByCheat	server_state_push	0x020DAED0	0x01c8bbc0	ParallelMazePoint|u32|0|0
@@ -277,10 +284,12 @@
 25823	5	EventSystem	BingoDataResult	c2s_direct_reply	0x01590B70	0x01b378f0	Result|i32|0|0;EventId|wstring|0|0;BoardNumber|array|4114|14652;UseCheck|array|14593|14652;BingoState|array|29442|14652;StackBingoCount|u32|0|0;RewardedBingoCount|array|8559|14652
 25879	5	EventSystem	SyncGachaBoardResetCount	aoi_broadcast	0x0158DF20	0x01ac9b80	Count|u32|0|0
 26267	5	EventSystem	RouletteTicketArrived	server_state_push	0x0158DC40	0x01af2310	EMPTY
+27760	5	EventSystem	SetEventInfos	timer_or_system_push	0x0158F0E0	0x01ad66a0	CompressedSetEventInfos|struct_hdr|61005|39913;Buffer|array|45249|14652;CompressSize|i32|0|0;UncompressSize|i32|0|0;Propertices0|i8|0|0;Propertices1|i8|0|0;Propertices2|i8|0|0;Propertices3|i8|0|0;Propertices4|i8|0|0
 29671	5	EventSystem	PuzzleEventInfo	c2s_direct_reply	0x0158F7E0	0x01b4bcb0	Result|i32|0|0;PuzzleInfo|struct_hdr|1614|43626;BoardInfos|map|3999|52878;LastUpdateTime|date_time|50607|30425
 31396	5	EventSystem	CreateRecommendFriendResult	c2s_direct_reply	0x0158E0B0	0x01b18e60	Result|i32|0|0
 32397	5	EventSystem	UseKriPetExpCard	c2s_direct_reply	0x0158EC20	0x01b3b970	Result|i32|0|0;PetIndex|u32|0|0;ResultExp|u32|0|0;MaxExp|u32|0|0
 32954	5	EventSystem	SyncLuckyDrawRewardInfo	aoi_broadcast	0x01590F50	0x01afb760	LuckyDrawRewardCounts|map|62948|52878
+36626	5	EventSystem	SetPeriodEventInfos	timer_or_system_push	0x0158F160	0x01ad68f0	CompressedPeriodEventInfos|struct_hdr|44143|39913;Buffer|array|45249|14652;CompressSize|i32|0|0;UncompressSize|i32|0|0;Propertices0|i8|0|0;Propertices1|i8|0|0;Propertices2|i8|0|0;Propertices3|i8|0|0;Propertices4|i8|0|0;PeriodEventElapsedDay|u32|0|0
 37658	5	EventSystem	CompleteAttendReward	combat_event	0x0158DB40	0x01b184b0	AttendCount|u32|0|0
 38215	5	EventSystem	OnPuzzleAttendanceEventInfo	timer_or_system_push	0x0158DD00	0x01b1adf0	EventId|wstring|0|0;IsPossible|bool|0|0;PuzzleAttendanceCount|u32|0|0
 40576	5	EventSystem	ResetBingoRecord	timer_or_system_push	0x0158DC00	0x01af2230	EMPTY
@@ -296,6 +305,7 @@
 52185	5	EventSystem	RequestPowerRankingEventRankListResult	c2s_direct_reply	0x01590CF0	0x01b3be30	Result|i32|0|0;TopRanks|array|21170|14652;NearRanks|array|37440|14652
 52275	5	EventSystem	BingoItemUseResult	c2s_direct_reply	0x01590C10	0x01b38620	Result|i32|0|0;TabIndex|i32|0|0;SlotIndex|i16|0|0;SelectedNumber|u32|0|0;UseCheck|array|14593|14652;BingoState|array|29442|14652;BingoStackCount|u32|0|0
 52702	5	EventSystem	RequestSetRewardEventPresentReadyResult	c2s_direct_reply	0x0158E530	0x01b1c340	Result|i32|0|0;TargetOidPlayer|i64|0|0;ReceiveCount|u32|0|0
+53381	5	EventSystem	SetEventNoticeInfos	timer_or_system_push	0x0158F200	0x01ad6b40	CompressedEventNoticeInfos|struct_hdr|32244|39913;Buffer|array|45249|14652;CompressSize|i32|0|0;UncompressSize|i32|0|0;Propertices0|i8|0|0;Propertices1|i8|0|0;Propertices2|i8|0|0;Propertices3|i8|0|0;Propertices4|i8|0|0
 55541	5	EventSystem	RequestFatigueEventResult	c2s_direct_reply	0x0158E2E0	0x01b39580	Result|i32|0|0;IsActive|bool|0|0
 56107	5	EventSystem	EvolveKriPet	c2s_direct_reply	0x0158EB40	0x01b3a9e0	Result|i32|0|0;Index|u32|0|0
 56111	5	EventSystem	PickGachaBoard	c2s_direct_reply	0x0158FA10	0x01b3cc30	Result|i32|0|0;OpenedCell|struct_hdr|21933|59843;Index|u32|0|0;RewardLevel|u32|0|0;IsOpened|bool|0|0;ItemId|wstring|0|0;ItemStackCount|u32|0|0
@@ -330,6 +340,7 @@
 6416	3	FriendSystem	ResponseAddBestFriend	c2s_direct_reply	0x02095670	0x01b8dfa0	Result|i32|0|0;AcceptType|i32|0|0;TargetAccountId|wstring|0|0;TargetOidAccount|i64|0|0;RequesterAccountId|wstring|0|0;RequesterOidAccount|i64|0|0
 19208	3	FriendSystem	DeleteMentorInfo	c2s_direct_reply	0x02095A80	0x01b87970	Result|i32|0|0;OidApply|i64|0|0;OidRegist|i64|0|0
 21369	3	FriendSystem	RequestDeleteBlockingInfo	c2s_direct_reply	0x02095400	0x01b84910	Result|i32|0|0;CharacterName|wstring|0|0
+21816	3	FriendSystem	BestFriendList	server_state_push	0x02097290	0x01b6e5a0	Result|i32|0|0;SpecialBestFriend|struct_hdr|22495|22223;OidAccount|i64|0|0;AccountId|wstring|0|0;AcceptType|i32|0|0;GiftCount|u32|0|0;Memo|wstring|0|0;IsOnLine|bool|0|0;BestFriends|array|13042|14652
 23344	3	FriendSystem	RequestChangeBlockingInfo	c2s_direct_reply	0x02095F30	0x01b84b00	Result|i32|0|0;ChangeType|wstring|0|0;BlockingInfo|struct_hdr|26341|25601;OidFriend_Block|i64|0|0;OidPlayer|i64|0|0;CharacterName|wstring|0|0;ClassName|wstring|0|0;Level|u32|0|0;Memo|wstring|0|0
 24248	3	FriendSystem	GetMentorApplyList	c2s_direct_reply	0x02097460	0x01b9edf0	Result|i32|0|0;ApplyInfos|array|16407|14652;Page|u16|0|0;PageSize|u16|0|0;TotalPageCount|u32|0|0
 28296	3	FriendSystem	RequestBestFriendStackEventInfoResult	c2s_direct_reply	0x02097340	0x01b9e570	Result|i32|0|0;BestFriendStackCount|u32|0|0;RewardStackList|array|17465|14652
@@ -371,6 +382,7 @@
 6252	3	GuildSystem	RequestChangeGuildId	c2s_direct_reply	0x1664200	0x01ac1be0	GuildId|wstring|0|0;BlockExpiration|date_time|38047|30425;Result|i32|0|0
 7897	3	GuildSystem	ApplicantLevelChanged	server_state_push	0x16625a0	0x01aaa240	GuildId|wstring|0|0;PlayerId|wstring|0|0;IntValue|u32|0|0
 9902	3	GuildSystem	MemberInfoInit	server_state_push	0x1662f70	0x01aa8a20	GuildId|wstring|0|0;PlayerId|wstring|0|0;ChangeName|i32|0|0;ChangeValue|wstring|0|0
+10184	3	GuildSystem	RequestCreate	c2s_direct_reply	0x16638c0	0x01abf1f0	Result|i32|0|0;GuildId|wstring|0|0;BlockExpiration|date_time|38047|30425;MyGuild|struct_hdr|21896|38329;PublicData|struct_hdr|62965|59139;OidGuild|i64|0|0;GuildId|wstring|0|0;Promotion|wstring|0|0;GuildMasterId|wstring|0|0;NumberOfGuildMember|u32|0|0;MaxNumberOfGuildMember|u32|0|0;Level|u32|0|0;TitleOfNotice|wstring|0|0;ContentOfNotice|wstring|0|0;ModifiedDateTimeOfNotice|date_time|50584|30425;NoticeWriterId|wstring|0|0;MemberList|array|65178|14652;StageClearRecords|map|23381|52878;Skills|array|44227|14652;UsedSp|u32|0|0;Xp|u32|0|0;Dia|u32|0|0;SkillExpirationTime|date_time|15121|30425;IsNoviceGuild|bool|0|0;GuildCompetition|struct_hdr|12876|21940;RatingPoint|u32|0|0;WarPoint|u32|0|0;Siege|struct_hdr|33103|2085;Point|u32|0|0;AttackWinCount|u32|0|0;DefenceWinCount|u32|0|0;WeeklyDonateWarPoint|u32|0|0;WeeklyDonateWarPointTime|date_time|54120|30425;GuildManagementAuthorityList|map|1899|52878;Buffs|map|27106|52878;HasSiegeZones|array|27862|14652
 10235	3	GuildSystem	GuildCompetitionApplyResult	c2s_direct_reply	0x1663200	0x01aabd80	Result|i32|0|0
 10534	3	GuildSystem	MemberInfoChanged	server_state_push	0x1662fe0	0x01aa8f60	GuildId|wstring|0|0;PlayerId|wstring|0|0;ChangeName|i32|0|0;ChangeValue|wstring|0|0;CauseEnum|u32|0|0
 10664	3	GuildSystem	RequestLeave	c2s_direct_reply	0x1663c30	0x019eca70	GuildId|wstring|0|0;Result|i32|0|0;BlockExpiration|date_time|38047|30425;IsNoviceGuild|bool|0|0
@@ -383,6 +395,7 @@
 19434	3	GuildSystem	DonateSiegePoint_	c2s_direct_reply	0x1663480	0x01c62460	Result|i32|0|0
 20526	3	GuildSystem	ResetGuildSkill	c2s_direct_reply	0x16630d0	none	Result|i32|0|0
 20878	3	GuildSystem	GuildMemberMemoList	server_state_push	0x1667d90	0x01ac07e0	Step|i32|0|0;MemoList|map|55578|52878
+21060	3	GuildSystem	RequestMyGuildInfo	c2s_direct_reply	0x1663790	0x01a897c0	Result|i32|0|0;MyGuild|struct_hdr|21896|38329;PublicData|struct_hdr|62965|59139;OidGuild|i64|0|0;GuildId|wstring|0|0;Promotion|wstring|0|0;GuildMasterId|wstring|0|0;NumberOfGuildMember|u32|0|0;MaxNumberOfGuildMember|u32|0|0;Level|u32|0|0;TitleOfNotice|wstring|0|0;ContentOfNotice|wstring|0|0;ModifiedDateTimeOfNotice|date_time|50584|30425;NoticeWriterId|wstring|0|0;MemberList|array|65178|14652;StageClearRecords|map|23381|52878;Skills|array|44227|14652;UsedSp|u32|0|0;Xp|u32|0|0;Dia|u32|0|0;SkillExpirationTime|date_time|15121|30425;IsNoviceGuild|bool|0|0;GuildCompetition|struct_hdr|12876|21940;RatingPoint|u32|0|0;WarPoint|u32|0|0;Siege|struct_hdr|33103|2085;Point|u32|0|0;AttackWinCount|u32|0|0;DefenceWinCount|u32|0|0;WeeklyDonateWarPoint|u32|0|0;WeeklyDonateWarPointTime|date_time|54120|30425;GuildManagementAuthorityList|map|1899|52878;Buffs|map|27106|52878;HasSiegeZones|array|27862|14652
 21371	3	GuildSystem	MemberKicked	server_state_push	0x1662530	0x019ecab0	GuildId|wstring|0|0;ExpelleeId|wstring|0|0;MemberCountOfGuild|u32|0|0;IsNoviceGuild|bool|0|0
 23277	3	GuildSystem	RewardGuildBoss	server_state_push	0x1663150	0x01aab970	Result|i32|0|0
 24556	3	GuildSystem	RequestList	c2s_direct_reply	0x16679f0	0x01abed50	Result|i32|0|0;GuildList|array|1492|14652
@@ -400,6 +413,7 @@
 35936	3	GuildSystem	GetGuildCompetitionRecordInfo	c2s_direct_reply	0x1668090	0x01ac6b70	MyGuildScore|struct_hdr|36204|60566;GuildName|wstring|0|0;RatingPoint|u32|0|0;CompetitionInfo|map|27984|52878;IsNoOpponent|bool|0|0;Histories|array|16212|14652;VictoryGuild|wstring|0|0
 37745	3	GuildSystem	RequestChangePR	c2s_direct_reply	0x1663e60	0x01abfd20	Result|i32|0|0;BlockReason|wstring|0|0;BlockExpiration|date_time|38047|30425
 38447	3	GuildSystem	RequestChangeMemberMemo	c2s_direct_reply	0x1663cf0	0x01abf8d0	Result|i32|0|0;TargetId|wstring|0|0;TargetOidPlayer|i64|0|0;Memo|wstring|0|0;BlockExpiration|date_time|38047|30425
+38766	3	GuildSystem	UpdateManagementAuthority	c2s_direct_reply	0x16722c0	0x01a83440	ManagementAuthorityList|map|53856|52878
 40300	3	GuildSystem	WithdrawSiegeZone	c2s_direct_reply	0x1662a70	0x01c63390	Result|wstring|0|0
 40384	3	GuildSystem	RequestChangeTitleOfMember	server_state_push	0x1662e70	none	Result|i32|0|0
 41093	3	GuildSystem	RequestChangeGuildMemberInfoResult	c2s_direct_reply	0x1664030	0x01ac1f30	RequesterId|wstring|0|0;Result|i32|0|0;BlockReason|wstring|0|0;BlockExpiration|date_time|38047|30425
@@ -431,6 +445,7 @@
 65071	3	GuildSystem	ReceiveSiegeReward	c2s_direct_reply	0x1663500	0x01c63150	Result|i32|0|0
 30357	4	ImprintingSystem	UnlockedImprintingSlot	combat_event	0x018457D0	0x0197e0e0	UnlockedImprintingSlotTypes|array|16414|14652
 35900	4	ImprintingSystem	MakeImprintingResult	combat_event	0x01845520	0x01eb92f0	Result|i32|0|0;MadeImprintingId|wstring|0|0;MadeImprintingGrade|i32|0|0;AddedImprintingCoinCount|u32|0|0
+45869	4	ImprintingSystem	UpdateImprintingInfos	combat_event	0x01846F20	0x01eb0b80	Imprintings|map|5980|52878;ImprintingSlots|map|2525|52878
 49345	4	ImprintingSystem	RequestToUnequipImprintingResult	c2s_direct_reply	0x01845450	0x01eb4e80	RequestPlayerSerial|i32|0|0;Result|i32|0|0;TargetImprintingSlotType|i32|0|0
 56220	4	ImprintingSystem	RequestImprintingComposeResult	c2s_direct_reply	0x01845610	0x01eb53f0	Result|i32|0|0;ComposeImprintingId|wstring|0|0;ComposeImprintingGrade|i32|0|0;ComposeCount|u32|0|0;NowImprintingCoinCount|u32|0|0
 57002	4	ImprintingSystem	RequestImprintingDisassemblyResult	c2s_direct_reply	0x01845590	0x01eb5140	Result|i32|0|0;DisassemblyImprintingId|wstring|0|0;DisassemblyImprintingGrade|i32|0|0;DisassemblyCount|u32|0|0;NowImprintingCoinCount|u32|0|0
@@ -443,6 +458,7 @@
 7327	2	InventorySystem	OnEquipAvatarDyeChange	server_state_push	0x017E2590	0x01dede00	PlayerSerial|i32|0|0;DyeChangeInfos|array|45604|14652
 7711	2	InventorySystem	EquipAvatarQuickSlot	c2s_direct_reply	0x017DF740	0x01d9fe10	Result|i32|0|0
 7715	2	InventorySystem	AddKPointResult	server_state_push	0x017DEBB0	0x01d9d400	Result|i32|0|0
+12122	2	InventorySystem	GetOtherPlayerDetailInfo	c2s_direct_reply	0x017E0910	0x01de5b80	Result|i32|0|0;PlayerId|wstring|0|0;OtherPlayerInfo|struct_hdr|28515|40601;Serial|i32|0|0;ClassType|wstring|0|0;GameLevel|u32|0|0;TierAttackPower|u32|0|0;AttackPowerForSecond|f32|0|0;Tolerances|map|30407|52878;DefaultStatusData|map|26817|52878;EquipInfo|map|61345|52878;CustomizingData|struct_hdr|41549|16305;CustomizingPartDatas|array|11413|14652;SelectedSkinColorIndex|u32|0|0;AvatarVisibleInfo|map|12457|52878;IsPcCafe|bool|0|0;UnlockedEquipSlotList|map|26732|52878;SelectedTitles|array|24536|14652;TitleSubGroupRewardStatus|map|3004|52878;TitleSubGroupStepRewardStatus|map|12009|52878;TitleSubGroupStepRewardEventOptions|map|46682|52878;Viability|f32|0|0;NameDisplayType|wstring|0|0;NameDisplayColor|i32|0|0;TotalAttackPower|f32|0|0;IncreasedAttackPowerRateByBaseStatus|f32|0|0;VipPoint|u32|0|0;CurrentVipStep|i32|0|0;IsOvercome|bool|0|0;OverPower|u32|0|0
 14079	2	InventorySystem	RequestRenameResult	c2s_direct_reply	0x017E0C60	0x01dc5d30	Result|i32|0|0;AlterationName|wstring|0|0;BlockExpiration|date_time|38047|30425
 14184	2	InventorySystem	UseClassChangeItemResult	c2s_direct_reply	0x017DF010	0x01d9e5c0	Result|i32|0|0
 15741	2	InventorySystem	DeletePetCollection	server_state_push	0x017E2680	0x01d431f0	Items|array|38690|14652
@@ -471,6 +487,7 @@
 41224	2	InventorySystem	PlayMiniSlotGameResult	c2s_direct_reply	0x017DED70	0x01d9db40	ValidateResult|i32|0|0;Result|i32|0|0
 41419	2	InventorySystem	SummonNpcPrepareByItem	c2s_direct_reply	0x017DF6D0	0x01d9fa30	Result|i32|0|0;PlayerId|wstring|0|0;TabIndex|i32|0|0;SlotIndex|i16|0|0
 42595	2	InventorySystem	ChangePetStatusPercentageResult	c2s_direct_reply	0x017DF630	0x01d9f8a0	Result|i32|0|0;NewPercentage|u32|0|0
+42639	2	InventorySystem	SetOtherPlayerEquipment	aoi_broadcast	0x017F0430	0x01bcf160	PlayerId|wstring|0|0;Serial|i32|0|0;EquipRenderInfo|map|17592|52878;SubAvatarSlots|map|24827|52878;AvatarSetVisualEffectInfos|array|33066|14652
 43227	2	InventorySystem	ChargeCatalapisResult	c2s_direct_reply	0x017DF190	0x01d9eb80	Result|i32|0|0
 44201	2	InventorySystem	NofityIndividualDropItemPickUp	combat_event	0x017E0FC0	0x01dc72a0	PlayerSerial|i32|0|0;ItemIdHash|i32|0|0;ItemInfo|struct_hdr|36483|65145;ItemId|wstring|0|0;PrefixOptionName|wstring|0|0;GradeId|wstring|0|0;IsSealed|bool|0|0
 45568	2	InventorySystem	AddPetCollection	server_state_push	0x017DE6E0	0x01d9f040	ItemIdHash|i32|0|0;ItemRdbSerial|i64|0|0
@@ -597,6 +614,7 @@
 2917	3	PvpSystem	ApplyPvpTournament	c2s_direct_reply	0x014B1B70	0x01c1e2e0	Result|i32|0|0
 3542	3	PvpSystem	CreateRoomFailed	server_state_push	0x014B27F0	0x01c1b9e0	Result|i32|0|0;BlockExpiration|date_time|38047|30425
 4160	3	PvpSystem	JoinGuildSiegeEntry	c2s_direct_reply	0x014B1F80	0x01bcc150	Result|i32|0|0;RoomNumber|i32|0|0;IsWatch|i32|0|0
+6154	3	PvpSystem	PvpRankListResult	c2s_direct_reply	0x014C6ED0	0x01c1db80	Result|i32|0|0;TopRankList|array|21731|14652;MyRankList|array|15353|14652;ListCount|u32|0|0;PvpRecordInfos|map|53545|52878;PvpGradeInfo|struct_hdr|22172|21432;PvpGradeNumber|u32|0|0;BattlePoint|u32|0|0;BattlePointOnline|u32|0|0;PvpRankUpdataTime|date_time|18285|30425
 6755	3	PvpSystem	ReturnChannelResult	c2s_direct_reply	0x014B1850	0x019a2500	Result|i32|0|0;SelectedPlayerId|wstring|0|0;ChannelId|wstring|0|0;ChannelNumber|u32|0|0;IsPcCafe|bool|0|0;PcCafeCrm|wstring|0|0;ChannelTitle|wstring|0|0;PasswordRandomNumber|i64|0|0
 9413	3	PvpSystem	AllCountdownEnd	c2s_direct_reply	0x014B1330	0x01bc25e0	EMPTY
 11099	3	PvpSystem	UpdateGuildSiegeStep	server_state_push	0x014B1F00	0x01c3dde0	Step|i32|0|0
@@ -663,6 +681,7 @@
 2179	4	QuestSystem	CompleteBatchMainQuests	c2s_direct_reply	0x01611760	0x01d2f1c0	Result|i32|0|0;QuestId|wstring|0|0
 3104	4	QuestSystem	RequestCompletedQuestListForSingleNpc	c2s_direct_reply	0x01612600	0x01d2bc10	NpcId|wstring|0|0;CompletedQuests|map|12287|52878
 3297	4	QuestSystem	RequestQuestAcceptingItemFailed	server_state_push	0x016116E0	0x01d0f740	ResultType|i32|0|0
+4227	4	QuestSystem	SetQuestStates	server_state_push	0x016166A0	0x01d2ba20	QuestStates|map|57287|52878
 5389	4	QuestSystem	RequestCompletedQuestList	c2s_direct_reply	0x016125C0	0x01d2f170	CompletedQuests|map|12287|52878
 6240	4	QuestSystem	RegetAcceptRewardFailed	server_state_push	0x01611590	0x01ce0520	EMPTY
 7263	4	QuestSystem	SetMiscs	server_state_push	0x01612650	none	Miscs|map|10345|52878
@@ -677,7 +696,7 @@
 56860	4	QuestSystem	AcceptQuestResult	server_state_push	0x016118F0	0x01d0e6f0	Result|i32|0|0;QuestId|wstring|0|0;BlockExpiration|date_time|38047|30425
 59898	4	QuestSystem	ActiveQuestChanged	server_state_push	0x01612440	0x00b55f00	PlayerId|wstring|0|0;ChangedQuests|array|46536|14652;IsDirectClear|bool|0|0
 1074	3	RaidSystem	SetRaidInfo	server_state_push	0x01813C70	0x019c3fd0	RaidInfo|struct_hdr|23418|801;Serial|i32|0|0;LeaderOidAccount|i64|0|0;Members|array|27739|14652;Title|wstring|0|0;RaidState|i32|0|0;RegionId|wstring|0|0;WaitingVillageId|wstring|0|0;IsRecruit|bool|0|0;StepNumber|u32|0|0;ClearLimitTime|date_time|45820|30425;StageInfos|map|2695|52878;ProgressPoint|u32|0|0
-1140	3	RaidSystem	RaidStageClear	combat_event	0x0181DBD0	0x019ca250	StageId|wstring|0|0;ClearCount|u32|0|0;StageState|i32|0|0;ProgressPoint|u32|0|0;NewClearLimitTime|date_time|27806|30425;ChangeStateStageList|array|9021|14652;StageStateStartTime|date_time|22719|30425;RaidState|i32|0|0;StepNumber|u32|0|0;StageRewardInfos|array|54487|14652;AddPatternBuffs|array|44531|14652;AddPatternBuffs|array|44531|14652;ClearParty|u32|0|0;ClearPlayerId|wstring|0|0
+1140	3	RaidSystem	RaidStageClear	combat_event	0x0181DBD0	0x019ca250	StageId|wstring|0|0;ClearCount|u32|0|0;StageState|i32|0|0;ProgressPoint|u32|0|0;NewClearLimitTime|date_time|27806|30425;ChangeStateStageList|array|9021|14652;StageStateStartTime|date_time|22719|30425;RaidState|i32|0|0;StepNumber|u32|0|0;StageRewardInfos|array|54487|14652;AddPatternBuffs|array|44531|14652;ClearParty|u32|0|0;ClearPlayerId|wstring|0|0
 1334	3	RaidSystem	RequestJoinRaidList	c2s_direct_reply	0x01814F70	0x019c6b80	Result|i32|0|0;Requesters|array|52536|14652
 2645	3	RaidSystem	LeaveWaitingVillage	c2s_direct_reply	0x01812D70	0x019b6790	Result|i32|0|0;RaidSerial|i32|0|0;OidPlayer|i64|0|0
 4324	3	RaidSystem	AutoJoinDelayMember	c2s_direct_reply	0x01812BF0	0x019b5e80	Result|i32|0|0;RaidSerial|i32|0|0;OidPlayer|i64|0|0
@@ -687,6 +706,7 @@
 10862	3	RaidSystem	RaidFail	c2s_direct_reply	0x01812900	0x01998590	IsSuccess|bool|0|0
 12549	3	RaidSystem	UpdateRaidStageState	combat_event	0x01813F60	0x019c68a0	StageId|wstring|0|0;ChangeStageState|i32|0|0;StageStateStartTime|date_time|22719|30425
 12843	3	RaidSystem	KickMemberFromRaid	c2s_direct_reply	0x01813140	0x019c76e0	Result|i32|0|0;OidPlayer|i64|0|0
+13710	3	RaidSystem	InviteJoinRaidRequester	c2s_direct_reply	0x01813990	0x019c3b70	RaidSerial|i32|0|0;Result|i32|0|0;ConditionResult|i32|0|0;Inviter|struct_hdr|1483|62467;PlayerId|wstring|0|0;OidPlayer|i64|0|0;OidAccount|i64|0|0;ClassType|i32|0|0;Level|u32|0|0;VillageDps|u64|0|0;IsOvercome|bool|0|0;OverPower|u32|0|0;RegionId|wstring|0|0;CurrentStep|u32|0|0
 20484	3	RaidSystem	ChangeRaidPlayCount	server_state_push	0x018128A0	0x019a1010	RegionId|wstring|0|0;PlayCount|u32|0|0;IsReset|bool|0|0
 21388	3	RaidSystem	CancelKickMemberFromRaid	c2s_direct_reply	0x01813350	0x01998750	Result|i32|0|0;OidPlayer|i64|0|0
 21479	3	RaidSystem	ChangeRaidReadyState	c2s_direct_reply	0x01813020	0x019b6ea0	Result|i32|0|0;MemberState|i32|0|0;OidPlayer|i64|0|0
@@ -698,6 +718,7 @@
 27799	3	RaidSystem	StartRaid	server_state_push	0x01814E40	0x019c4740	Result|i32|0|0;FailPlayerIds|array|64249|14652;ClearLimitTime|date_time|45820|30425;RaidStageInfos|map|30898|52878
 32363	3	RaidSystem	AddRaidPatternBuffs	combat_event	0x01815070	0x019c8350	AddPatternBuffs|array|44531|14652
 36122	3	RaidSystem	UpdateRaidMemberInfo	c2s_direct_reply	0x01815030	0x0198bc30	UpdateMemberInfos|array|31522|14652
+39482	3	RaidSystem	RequestJoinRaid	c2s_direct_reply	0x018136E0	0x019c2940	RaidSerial|i32|0|0;Result|i32|0|0;ConditionResult|i32|0|0;Requester|struct_hdr|42654|62467;PlayerId|wstring|0|0;OidPlayer|i64|0|0;OidAccount|i64|0|0;ClassType|i32|0|0;Level|u32|0|0;VillageDps|u64|0|0;IsOvercome|bool|0|0;OverPower|u32|0|0;RegionId|wstring|0|0;CurrentStep|u32|0|0
 45231	3	RaidSystem	UnregisterJoinRaidRequester	c2s_direct_reply	0x01812AB0	0x019b5280	Result|i32|0|0
 46760	3	RaidSystem	CreateRaid	c2s_direct_reply	0x018134F0	0x019c2340	Result|i32|0|0;ConditionResult|i32|0|0;RaidInfo|struct_hdr|23418|801;Serial|i32|0|0;LeaderOidAccount|i64|0|0;Members|array|27739|14652;Title|wstring|0|0;RaidState|i32|0|0;RegionId|wstring|0|0;WaitingVillageId|wstring|0|0;IsRecruit|bool|0|0;StepNumber|u32|0|0;ClearLimitTime|date_time|45820|30425;StageInfos|map|2695|52878;ProgressPoint|u32|0|0;AccountId|wstring|0|0;BlockReason|wstring|0|0;BlockExpiration|date_time|38047|30425
 49629	3	RaidSystem	RemoveTimeoutMembers	c2s_direct_reply	0x01814DF0	0x019b5af0	RaidSerial|i32|0|0;TimeoutMembers|array|3672|14652
@@ -721,6 +742,7 @@
 33101	3	RankSystem	VipRankListResult	c2s_direct_reply	0x0182A1A0	0x01a3dc10	Result|i32|0|0;TopRanks|array|21170|14652;MyRank|struct_hdr|31738|18207;RankNumber|u32|0|0;PlayerName|wstring|0|0;UseCashAmount|u32|0|0;RequestTime|date_time|46207|30425
 37402	3	RankSystem	GetWorldBossGuildRank	c2s_direct_reply	0x0182A710	0x01a403c0	Result|i32|0|0;PageIndex|u32|0|0;PageCount|u32|0|0;TotalCount|u32|0|0;Ranks|array|59689|14652
 38810	3	RankSystem	GetWorldBossIndividualRank	c2s_direct_reply	0x0182A610	0x01a3fb50	Result|i32|0|0;PageIndex|u32|0|0;PageCount|u32|0|0;TotalCount|u32|0|0;Ranks|array|59689|14652
+41431	3	RankSystem	GetWorldBossResult	c2s_direct_reply	0x01827DB0	0x01a492a0	FinishData|struct_hdr|51999|1221;Index|u32|0|0;Level|u32|0|0;HpPercent|u32|0|0;Player|struct_hdr|22370|41688;PlayerName|wstring|0|0;ClassType|i32|0|0;IsOvercome|bool|0|0;UpdateTime|date_time|61304|30425;Individual|struct_hdr|10074|50329;Rank|u32|0|0;TotalRank|u32|0|0;Contribute|u64|0|0;Guild|struct_hdr|60245|50329;Rank|u32|0|0;TotalRank|u32|0|0;Contribute|u64|0|0
 43161	3	RankSystem	MyDpsStageRankListResult	c2s_direct_reply	0x01829DD0	0x01a3c5d0	Result|i32|0|0;ClassType|i32|0|0;StageGroupId|wstring|0|0;RankList|array|26380|14652;MyInfo|struct_hdr|38012|21824;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;PlayerLevel|u32|0|0;StageGroupId|wstring|0|0;ClassType|i32|0|0;DpsInStage|u64|0|0;IsOvercome|bool|0|0
 45543	3	RankSystem	KirenosPastRankListResult	c2s_direct_reply	0x0182A150	0x01a3d500	Ranks|array|59689|14652;MaxPage|u32|0|0
 45629	3	RankSystem	KirenosTop100RankListResult	c2s_direct_reply	0x01829FB0	0x01a3ce20	Result|i32|0|0;RankList|array|26380|14652;MyInfo|struct_hdr|38012|26202;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;KnightsLevel|u32|0|0;ClassType|i32|0|0;KnightsDps|u64|0|0;GuildName|wstring|0|0;DpsUpdatedDateTime|date_time|64177|30425;IsOvercome|bool|0|0;UpdateDateTime|date_time|22279|30425;PageIndex|u32|0|0;PageCount|u32|0|0
@@ -766,6 +788,7 @@
 42998	5	SessionSystem	ChangeLimitedNpcShopItem	server_state_push	0x01420490	0x00c61e10	ShopId|wstring|0|0;SellItem|struct_hdr|57767|5230;SellItemId|u32|0|0;Count|u32|0|0;FirstOrderTime|date_time|20492|30425;IsAccount|bool|0|0
 43596	5	SessionSystem	ValidateCaptcha	c2s_direct_reply	0x0141FA10	0x00c630c0	Result|i32|0|0;FailCount|u32|0|0;RemainSeconds|u32|0|0;NewCaptchaKey|wstring|0|0
 44353	5	SessionSystem	SetShutDownInfo	server_state_push	0x0141EFC0	0x00c5c5b0	Shutdown|i32|0|0;KickTime|i32|0|0
+44858	5	SessionSystem	OnAccountChangeInfos	server_state_push	0x01432320	0x00c73a50	AccountId|wstring|0|0;ChangeInfos|map|10070|52878
 45016	5	SessionSystem	RequestDeleteSecondPassword	c2s_direct_reply	0x0141F500	0x00c615d0	RetryCount|u32|0|0;Result|i32|0|0
 46420	5	SessionSystem	PlayerOption	server_state_push	0x0141F710	0x00baba60	OidPlayer|i64|0|0;PlayerId|wstring|0|0;CompressedOption|string|0|0;Result|i32|0|0
 47724	5	SessionSystem	OnChangeAccountMileage	server_state_push	0x0141F780	0x00c618f0	OldMileage|u32|0|0;NewMileage|u32|0|0;ChangeType|i32|0|0
@@ -818,13 +841,14 @@
 25298	1	StageSystem	UpdateDpsResult	c2s_direct_reply	0x01438E00	0x01e69920	TotalDamage|u64|0|0;Second|f32|0|0
 25839	1	StageSystem	RequestArenaClearCountResult	c2s_direct_reply	0x01438C20	none	ClearCount|u32|0|0
 27408	1	StageSystem	WatchLoadEnd	server_state_push	0x014387D0	0x0091e9a0	StartPosition|vec3f|0|0;StartDirection|vec3f|0|0
-27988	1	StageSystem	CreateNpc	server_state_push	0x0143CC30	0x00b5d080	NpcId|wstring|0|0;TeamId|wstring|0|0;DefaultActionId|wstring|0|0;LocationId|wstring|0|0;Serial|i32|0|0;MasterSerial|i32|0|0;RequestSerial|i32|0|0;OwnerSerial|i32|0|0;Hp|u64|0|0;Mp|u32|0|0;MaxHp|u64|0|0;MaxMp|u32|0|0;RandomSeed|i32|0|0;Level|i32|0|0;MiscIndex|i32|0|0;Position|vec2f|0|0;Direction|vec3f|0|0;Scale|vec3f|0|0;DropItemWhenDie|bool|0|0;GiveExpWhenDie|bool|0|0;RequestFromClient|bool|0|0;RequestFromPlayer|bool|0|0;AttachEffectWhenCreated|bool|0|0;IsControllable|bool|0|0;IsStageObject|bool|0|0;IsStageFailObject|bool|0|0;UninfluencedByQuest|bool|0|0;IsIntrusionNpcDropItem|bool|0|0;IsCreateByClient|bool|0|0;Status|struct_hdr|64627|38510;StringContainer|array|17233|14652;FloatContainer|array|16293|14652;IntContainer|array|8018|14652;BoolContainer|array|30904|14652;VectorContainer|array|43615|14652;Int64Container|array|30324|14652;KeyDataContainer|array|61367|14652;StatusBundle|map|18230|52878;Buffs|struct_hdr|27106|28627;List|array|36095|14652;List|array|36095|14652;NextSerial|i32|0|0
+27988	1	StageSystem	CreateNpc	server_state_push	0x0143CC30	0x00b5d080	NpcId|wstring|0|0;TeamId|wstring|0|0;DefaultActionId|wstring|0|0;LocationId|wstring|0|0;Serial|i32|0|0;MasterSerial|i32|0|0;RequestSerial|i32|0|0;OwnerSerial|i32|0|0;Hp|u64|0|0;Mp|u32|0|0;MaxHp|u64|0|0;MaxMp|u32|0|0;RandomSeed|i32|0|0;Level|i32|0|0;MiscIndex|i32|0|0;Position|vec2f|0|0;Direction|vec3f|0|0;Scale|vec3f|0|0;DropItemWhenDie|bool|0|0;GiveExpWhenDie|bool|0|0;RequestFromClient|bool|0|0;RequestFromPlayer|bool|0|0;AttachEffectWhenCreated|bool|0|0;IsControllable|bool|0|0;IsStageObject|bool|0|0;IsStageFailObject|bool|0|0;UninfluencedByQuest|bool|0|0;IsIntrusionNpcDropItem|bool|0|0;IsCreateByClient|bool|0|0;Status|struct_hdr|64627|38510;StringContainer|array|17233|14652;FloatContainer|array|16293|14652;IntContainer|array|8018|14652;BoolContainer|array|30904|14652;VectorContainer|array|43615|14652;Int64Container|array|30324|14652;KeyDataContainer|array|61367|14652;StatusBundle|map|18230|52878;Buffs|struct_hdr|27106|28627;List|array|36095|14652;NextSerial|i32|0|0
 28149	1	StageSystem	RenewPractice	c2s_direct_reply	0x01438BE0	0x01bb8290	EMPTY
 28868	1	StageSystem	ListAccountStageLimit	c2s_direct_reply	0x0143D9B0	0x01ea0e40	Index|u32|0|0;DailyList|map|46330|52878;WeeklyList|map|10497|52878
 29709	1	StageSystem	StartEventStage	c2s_direct_reply	0x01438D80	0x019dead0	IsValidationPass|bool|0|0
 30236	1	StageSystem	PopStageSchedule	combat_event	0x0143D540	0x01e8ea20	StartPopStageList|map|1200|52878;EndPopStageList|map|49097|52878
 31193	1	StageSystem	NotifyFailBuffIgnored	aoi_broadcast	0x01438EE0	0x01e422b0	EMPTY
 31622	1	StageSystem	ChangeSectorLoadEnd	server_state_push	0x014385B0	0x00b56130	Serial|i32|0|0;Position|vec3f|0|0;Direction|vec3f|0|0
+32430	1	StageSystem	SetPopStageInfos	combat_event	0x0143A0C0	0x01e745b0	CompressedSetPopStageInfos|struct_hdr|53112|39913;Buffer|array|45249|14652;CompressSize|i32|0|0;UncompressSize|i32|0|0;Propertices0|i8|0|0;Propertices1|i8|0|0;Propertices2|i8|0|0;Propertices3|i8|0|0;Propertices4|i8|0|0
 32883	1	StageSystem	MonsterWaveRankList	c2s_direct_reply	0x0143D610	0x01e81cd0	TotalRankCount|u32|0|0;Top100RankList|array|59783|14652;MyRank|struct_hdr|31738|12713;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;Level|u32|0|0;AttackPowerForSecond|u64|0|0;Point|u32|0|0;IsOvercome|bool|0|0;Result|i32|0|0;PageIndex|u32|0|0;PageCount|u32|0|0;UpdateDateTime|date_time|22279|30425;IsMyRank|bool|0|0;ClassType|i32|0|0
 33183	1	StageSystem	SwitchOnForPopupItemResult	c2s_direct_reply	0x0143D8D0	0x01e83fd0	RewardItems|array|35186|14652
 35291	1	StageSystem	RoleChangeReadyResult	c2s_direct_reply	0x014393A0	0x01e6aae0	Result|i32|0|0;ActorSerial|i32|0|0;IsReady|bool|0|0

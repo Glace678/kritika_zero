@@ -110,7 +110,29 @@ public final class P12WaveStateDao {
         + "event_key TEXT NOT NULL,"
         + "progress_value INTEGER NOT NULL DEFAULT 0,"
         + "updated_at INTEGER NOT NULL,"
-        + "PRIMARY KEY (character_id, event_key))"
+        + "PRIMARY KEY (character_id, event_key))",
+    "CREATE TABLE IF NOT EXISTS p12_cashshop_entitlement ("
+        + "character_id INTEGER NOT NULL,"
+        + "product_key TEXT NOT NULL,"
+        + "quantity INTEGER NOT NULL DEFAULT 1,"
+        + "expires_at INTEGER NOT NULL DEFAULT 0,"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, product_key))",
+    "CREATE TABLE IF NOT EXISTS p12_party_roster ("
+        + "party_id TEXT PRIMARY KEY,"
+        + "leader_id INTEGER NOT NULL,"
+        + "members_csv TEXT NOT NULL DEFAULT '',"
+        + "mode TEXT NOT NULL DEFAULT 'PARTY',"
+        + "minigame_score INTEGER NOT NULL DEFAULT 0,"
+        + "state TEXT NOT NULL DEFAULT 'OPEN',"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS p12_progression_state ("
+        + "character_id INTEGER NOT NULL,"
+        + "state_key TEXT NOT NULL,"
+        + "state_value TEXT NOT NULL DEFAULT '',"
+        + "level_value INTEGER NOT NULL DEFAULT 0,"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, state_key))"
   };
 
   private static final Set<Database> INITIALIZED_DATABASES =
@@ -127,9 +149,36 @@ public final class P12WaveStateDao {
     this.batchEngine = inputBatchEngine;
   }
 
+  public Database database() {
+    return this.database;
+  }
+
+  public boolean usesBatchEngine() {
+    return this.batchEngine != null;
+  }
+
   @FunctionalInterface
   private interface SqlWriteWork<T> {
     T execute(Connection connection) throws SQLException;
+  }
+
+  private <T> T runRead(SqlWriteWork<T> work) {
+    if (this.batchEngine != null) {
+      if (!INITIALIZED_DATABASES.contains(this.database)) {
+        runWrite(true, connection -> null);
+      }
+      try {
+        return this.batchEngine.read(work::execute);
+      } catch (Exception failure) {
+        throw new IllegalStateException("P12 WAL batch read failed", failure);
+      }
+    }
+    try (Connection connection = this.database.open()) {
+      ensureSchemaOnce(connection);
+      return work.execute(connection);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("P12 SQLite read failed", failure);
+    }
   }
 
   private <T> T runWrite(boolean immediate, SqlWriteWork<T> work) {
@@ -231,21 +280,222 @@ public final class P12WaveStateDao {
   public String getPreference(int characterId, String prefKey, String fallback) {
     String selectSql =
         "SELECT pref_value FROM p12_player_preferences WHERE character_id = ? AND pref_key = ?";
-    try (Connection connection = this.database.open()) {
-      ensureSchemaOnce(connection);
-      try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
-        statement.setInt(1, characterId);
-        statement.setString(2, prefKey);
-        try (ResultSet rows = statement.executeQuery()) {
-          if (rows.next()) {
-            return rows.getString(1);
+    return runRead(
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, prefKey);
+            try (ResultSet rows = statement.executeQuery()) {
+              return rows.next() ? rows.getString(1) : fallback;
+            }
           }
-        }
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to query P12 preference", failure);
-    }
-    return fallback;
+        });
+  }
+
+  public int grantEntitlement(
+      int characterId, String productKey, int quantityDelta, long expiresAt) {
+    long nowMillis = System.currentTimeMillis();
+    int safeDelta = Math.max(1, quantityDelta);
+    String upsertSql =
+        "INSERT INTO p12_cashshop_entitlement "
+            + "(character_id, product_key, quantity, expires_at, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id, product_key) DO UPDATE SET "
+            + "quantity = quantity + excluded.quantity, "
+            + "expires_at = MAX(expires_at, excluded.expires_at), "
+            + "updated_at = excluded.updated_at";
+    String selectSql =
+        "SELECT quantity FROM p12_cashshop_entitlement WHERE character_id = ? AND product_key = ?";
+    return runWrite(
+        true,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, productKey);
+            statement.setInt(3, safeDelta);
+            statement.setLong(4, Math.max(0L, expiresAt));
+            statement.setLong(5, nowMillis);
+            statement.executeUpdate();
+          }
+          try (PreparedStatement query = connection.prepareStatement(selectSql)) {
+            query.setInt(1, characterId);
+            query.setString(2, productKey);
+            try (ResultSet rows = query.executeQuery()) {
+              return rows.next() ? rows.getInt(1) : safeDelta;
+            }
+          }
+        });
+  }
+
+  public void upsertPartyRoster(
+      String partyId,
+      int leaderId,
+      String membersCsv,
+      String mode,
+      int minigameScore,
+      String state) {
+    long nowMillis = System.currentTimeMillis();
+    String upsertSql =
+        "INSERT INTO p12_party_roster "
+            + "(party_id, leader_id, members_csv, mode, minigame_score, state, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            + "ON CONFLICT(party_id) DO UPDATE SET "
+            + "leader_id = excluded.leader_id, members_csv = excluded.members_csv, "
+            + "mode = excluded.mode, minigame_score = excluded.minigame_score, "
+            + "state = excluded.state, updated_at = excluded.updated_at";
+    runWrite(
+        false,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+            statement.setString(1, partyId);
+            statement.setInt(2, leaderId);
+            statement.setString(3, membersCsv);
+            statement.setString(4, mode);
+            statement.setInt(5, minigameScore);
+            statement.setString(6, state);
+            statement.setLong(7, nowMillis);
+            statement.executeUpdate();
+          }
+          return null;
+        });
+  }
+
+  public void upsertProgressionState(
+      int characterId, String stateKey, String stateValue, int levelValue) {
+    long nowMillis = System.currentTimeMillis();
+    String upsertSql =
+        "INSERT INTO p12_progression_state "
+            + "(character_id, state_key, state_value, level_value, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
+            + "state_value = excluded.state_value, level_value = excluded.level_value, "
+            + "updated_at = excluded.updated_at";
+    runWrite(
+        false,
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, stateKey);
+            statement.setString(3, stateValue == null ? "" : stateValue);
+            statement.setInt(4, levelValue);
+            statement.setLong(5, nowMillis);
+            statement.executeUpdate();
+          }
+          return null;
+        });
+  }
+
+  public int incrementProgressionLevel(
+      int characterId, String stateKey, String stateValue, int delta) {
+    int nextLevel = loadProgressionLevel(characterId, stateKey, 0) + delta;
+    upsertProgressionState(characterId, stateKey, stateValue, nextLevel);
+    return nextLevel;
+  }
+
+  public int loadProgressionLevel(int characterId, String stateKey, int fallback) {
+    String selectSql =
+        "SELECT level_value FROM p12_progression_state WHERE character_id = ? AND state_key = ?";
+    return runRead(
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, stateKey);
+            try (ResultSet rows = statement.executeQuery()) {
+              return rows.next() ? rows.getInt(1) : fallback;
+            }
+          }
+        });
+  }
+
+  public String loadProgressionValue(int characterId, String stateKey, String fallback) {
+    String selectSql =
+        "SELECT state_value FROM p12_progression_state WHERE character_id = ? AND state_key = ?";
+    return runRead(
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, stateKey);
+            try (ResultSet rows = statement.executeQuery()) {
+              return rows.next() ? rows.getString(1) : fallback;
+            }
+          }
+        });
+  }
+
+  public double[] loadCashExchangeSummary(int characterId, boolean allCharacters) {
+    String selectSql =
+        allCharacters
+            ? "SELECT COUNT(*), COALESCE(SUM(gold_amount), 0), COALESCE(MIN(exchange_rate), 1.0), "
+                + "COALESCE(MAX(exchange_rate), 1.0), COALESCE(AVG(exchange_rate), 1.0) "
+                + "FROM p12_cash_exchange_order WHERE status = 'LISTED'"
+            : "SELECT COUNT(*), COALESCE(SUM(gold_amount), 0), COALESCE(MIN(exchange_rate), 1.0), "
+                + "COALESCE(MAX(exchange_rate), 1.0), COALESCE(AVG(exchange_rate), 1.0) "
+                + "FROM p12_cash_exchange_order WHERE character_id = ? AND status = 'LISTED'";
+    return runRead(
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
+            if (!allCharacters) {
+              statement.setInt(1, characterId);
+            }
+            try (ResultSet rows = statement.executeQuery()) {
+              if (rows.next()) {
+                return new double[] {
+                  rows.getDouble(1),
+                  rows.getDouble(2),
+                  rows.getDouble(3),
+                  rows.getDouble(4),
+                  rows.getDouble(5)
+                };
+              }
+            }
+          }
+          return new double[] {0.0, 0.0, 1.0, 1.0, 1.0};
+        });
+  }
+
+  public int loadEventProgress(int characterId, String eventKey) {
+    String selectSql =
+        "SELECT progress_value FROM p12_event_progress WHERE character_id = ? AND event_key = ?";
+    return runRead(
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
+            statement.setInt(1, characterId);
+            statement.setString(2, eventKey);
+            try (ResultSet rows = statement.executeQuery()) {
+              return rows.next() ? rows.getInt(1) : 0;
+            }
+          }
+        });
+  }
+
+  public int[] loadPvpStats(int characterId) {
+    String selectSql =
+        "SELECT rating, wins, losses FROM p12_pvp_match WHERE character_id = ?";
+    return runRead(
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
+            statement.setInt(1, characterId);
+            try (ResultSet rows = statement.executeQuery()) {
+              if (rows.next()) {
+                return new int[] {rows.getInt(1), rows.getInt(2), rows.getInt(3)};
+              }
+            }
+          }
+          return new int[] {1200, 0, 0};
+        });
+  }
+
+  public String loadTradeEscrowState(String tradeId) {
+    String selectSql = "SELECT state FROM p12_trade_escrow WHERE trade_id = ?";
+    return runRead(
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
+            statement.setString(1, tradeId);
+            try (ResultSet rows = statement.executeQuery()) {
+              return rows.next() ? rows.getString(1) : "";
+            }
+          }
+        });
   }
 
   /** Atomically claims an idempotency key; returns true only on the first call for that key. */
@@ -541,44 +791,37 @@ public final class P12WaveStateDao {
   }
 
   public Map<String, String> loadFriendRelations(int characterId) {
-    LinkedHashMap<String, String> relations = new LinkedHashMap<>();
     String selectSql =
         "SELECT target_name, relation_type FROM p12_friend_relation "
             + "WHERE character_id = ? ORDER BY target_name";
-    try (Connection connection = this.database.open()) {
-      ensureSchemaOnce(connection);
-      try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
-        statement.setInt(1, characterId);
-        try (ResultSet rows = statement.executeQuery()) {
-          while (rows.next()) {
-            relations.put(rows.getString(1), rows.getString(2));
+    return runRead(
+        connection -> {
+          LinkedHashMap<String, String> relations = new LinkedHashMap<>();
+          try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
+            statement.setInt(1, characterId);
+            try (ResultSet rows = statement.executeQuery()) {
+              while (rows.next()) {
+                relations.put(rows.getString(1), rows.getString(2));
+              }
+            }
           }
-        }
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to load P12 friend relations", failure);
-    }
-    return relations;
+          return relations;
+        });
   }
 
   public int countHitsForWave(int characterId, int wave) {
     String countSql =
         "SELECT COUNT(*) FROM p12_wave_audit_log WHERE character_id = ? AND wave = ?";
-    try (Connection connection = this.database.open()) {
-      ensureSchemaOnce(connection);
-      try (PreparedStatement statement = connection.prepareStatement(countSql)) {
-        statement.setInt(1, characterId);
-        statement.setInt(2, wave);
-        try (ResultSet rows = statement.executeQuery()) {
-          if (rows.next()) {
-            return rows.getInt(1);
+    return runRead(
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(countSql)) {
+            statement.setInt(1, characterId);
+            statement.setInt(2, wave);
+            try (ResultSet rows = statement.executeQuery()) {
+              return rows.next() ? rows.getInt(1) : 0;
+            }
           }
-        }
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to count P12 wave hits", failure);
-    }
-    return 0;
+        });
   }
 
   public int countTableRows(String tableName, int characterId) {
@@ -600,21 +843,27 @@ public final class P12WaveStateDao {
               "SELECT COUNT(*) FROM p12_autobattle_session WHERE character_id = ?";
           case "p12_event_progress" ->
               "SELECT COUNT(*) FROM p12_event_progress WHERE character_id = ?";
+          case "p12_cashshop_entitlement" ->
+              "SELECT COUNT(*) FROM p12_cashshop_entitlement WHERE character_id = ?";
+          case "p12_party_roster" ->
+              "SELECT COUNT(*) FROM p12_party_roster WHERE leader_id = ?";
+          case "p12_progression_state" ->
+              "SELECT COUNT(*) FROM p12_progression_state WHERE character_id = ?";
+          case "p12_idempotency_ledger" ->
+              "SELECT COUNT(*) FROM p12_idempotency_ledger WHERE character_id = ?";
           default -> throw new IllegalArgumentException("Unsupported P12 table: " + tableName);
         };
-    try (Connection connection = this.database.open()) {
-      ensureSchemaOnce(connection);
-      try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
-        statement.setInt(1, characterId);
-        if ("p12_trade_escrow".equals(tableName)) {
-          statement.setInt(2, characterId);
-        }
-        try (ResultSet rows = statement.executeQuery()) {
-          return rows.next() ? rows.getInt(1) : 0;
-        }
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to count rows in " + tableName, failure);
-    }
+    return runRead(
+        connection -> {
+          try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
+            statement.setInt(1, characterId);
+            if ("p12_trade_escrow".equals(tableName)) {
+              statement.setInt(2, characterId);
+            }
+            try (ResultSet rows = statement.executeQuery()) {
+              return rows.next() ? rows.getInt(1) : 0;
+            }
+          }
+        });
   }
 }

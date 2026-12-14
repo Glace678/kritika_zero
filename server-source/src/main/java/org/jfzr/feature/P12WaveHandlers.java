@@ -51,18 +51,21 @@ public final class P12WaveHandlers {
     int characterId = Math.max(0, clientSession.characterId());
     populateCommonIdentity(overrides, clientSession);
     switch (routeSchema.wave()) {
-      case 1 -> P12ProgressionMiscService.handleWave1(stateDao, characterId, packet, overrides);
+      case 1 ->
+          P12CombatStageService.handleWave1(
+              stateDao, characterId, clientSession, routeSchema.systemName(), packet, overrides);
       case 2 ->
-          P12EconomyService.handleWave2(stateDao, characterId, clientSession, packet, overrides);
+          P12EconomyService.handleWave2(
+              stateDao, characterId, clientSession, routeSchema.systemName(), packet, overrides);
       case 3 ->
           P12SocialService.handleWave3(
               stateDao, characterId, clientSession, routeSchema.systemName(), packet, overrides);
       case 4 ->
           P12ProgressionMiscService.handleWave4(
-              stateDao, characterId, routeSchema.systemName(), packet, overrides);
+              stateDao, characterId, clientSession, routeSchema.systemName(), packet, overrides);
       default ->
-          P12ProgressionMiscService.handleWave5(
-              stateDao, characterId, clientSession, packet, overrides);
+          P12EventSessionService.handleWave5(
+              stateDao, characterId, clientSession, routeSchema.systemName(), packet, overrides);
     }
     return overrides;
   }

@@ -232,7 +232,7 @@
     },
     "after": {
       "scope": "server-source/src/**/*.java",
-      "files": 480,
+      "files": 485,
       "ternary_rows": 0,
       "ternary_files": 0,
       "packed_rows_all": 0,
@@ -88462,7 +88462,7 @@
     }
   },
   "after": {
-    "files": 565,
+    "files": 570,
     "total": {
       "nested_ternaries": 0,
       "packed_lines": 0,
@@ -90837,6 +90837,24 @@
         },
         "rows": {}
       },
+      "server-source/src/main/java/org/jfzr/data/dao/P12ContentCatalogDao.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
       "server-source/src/main/java/org/jfzr/data/dao/P12WaveStateDao.java": {
         "counts": {
           "nested_ternaries": 0,
@@ -92241,7 +92259,79 @@
         },
         "rows": {}
       },
+      "server-source/src/main/java/org/jfzr/feature/P12CombatStageService.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
       "server-source/src/main/java/org/jfzr/feature/P12EconomyService.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
+      "server-source/src/main/java/org/jfzr/feature/P12EventSessionService.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
+      "server-source/src/main/java/org/jfzr/feature/P12FriendMentorService.java": {
+        "counts": {
+          "nested_ternaries": 0,
+          "packed_lines": 0,
+          "decompiler_names": 0,
+          "control_bodies": 0,
+          "business_initials": 0,
+          "nested_lists": 0,
+          "syntax": 0,
+          "platform_bytes": 0,
+          "powershell_grammar": 0,
+          "token_spacing": 0,
+          "long_functions": 0,
+          "excess_depth": 0,
+          "long_code_lines": 0
+        },
+        "rows": {}
+      },
+      "server-source/src/main/java/org/jfzr/feature/P12InventoryTransformService.java": {
         "counts": {
           "nested_ternaries": 0,
           "packed_lines": 0,

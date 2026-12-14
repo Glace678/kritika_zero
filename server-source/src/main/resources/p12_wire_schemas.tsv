@@ -173,7 +173,7 @@
 39415	13531	3	GuildSystem	IsBossStageStartable	IsBossStageStartable	reply	0x1662880	0x01aab840	Startable|bool|0|0
 45667	0	3	GuildSystem	RequestContributionRank	NONE	stateful_ack	none	none	NONE
 51133	19434	3	GuildSystem	DonateSiegePoint_	DonateSiegePoint_	reply	0x1663480	0x01c62460	Result|i32|0|0
-51738	0	3	GuildSystem	UpdateManagementAuthority	NONE	stateful_ack	none	none	NONE
+51738	38766	3	GuildSystem	UpdateManagementAuthority	UpdateManagementAuthority	reply	0x16722c0	0x01a83440	ManagementAuthorityList|map|53856|52878
 52981	30977	3	GuildSystem	GetGuildCompetitionMatchInfo	GetGuildCompetitionMatchInfo	reply	0x1667e40	0x01ac4a80	MyGuildRounds|map|44206|52878;OpponentGuildRounds|map|1021|52878;IsNoOpponent|bool|0|0;Stages|array|51638|14652
 53896	6252	3	GuildSystem	RequestChangeGuildId	RequestChangeGuildId	reply	0x1664200	0x01ac1be0	GuildId|wstring|0|0;BlockExpiration|date_time|38047|30425;Result|i32|0|0
 55994	24910	3	GuildSystem	DistributeDia	DistributeDia	reply	0x1662ab0	0x01c63600	Result|wstring|0|0
@@ -215,7 +215,7 @@
 45975	0	2	InventorySystem	ChangeEventOption	NONE	stateful_ack	none	none	NONE
 48337	0	2	InventorySystem	UseItemById	NONE	stateful_ack	none	none	NONE
 50258	57877	2	InventorySystem	RequestSetAutoConsumePetFood	RequestSetAutoConsumePetFood	reply	0x017DEE20	0x01d9dd10	Result|i32|0|0;PetFoodItemId|wstring|0|0
-51198	0	2	InventorySystem	GetOtherPlayerDetailInfo	NONE	stateful_ack	none	none	NONE
+51198	12122	2	InventorySystem	GetOtherPlayerDetailInfo	GetOtherPlayerDetailInfo	reply	0x017E0910	0x01de5b80	Result|i32|0|0;PlayerId|wstring|0|0;OtherPlayerInfo|struct_hdr|28515|40601;Serial|i32|0|0;ClassType|wstring|0|0;GameLevel|u32|0|0;TierAttackPower|u32|0|0;AttackPowerForSecond|f32|0|0;Tolerances|map|30407|52878;DefaultStatusData|map|26817|52878;EquipInfo|map|61345|52878;CustomizingData|struct_hdr|41549|16305;CustomizingPartDatas|array|11413|14652;SelectedSkinColorIndex|u32|0|0;AvatarVisibleInfo|map|12457|52878;IsPcCafe|bool|0|0;UnlockedEquipSlotList|map|26732|52878;SelectedTitles|array|24536|14652;TitleSubGroupRewardStatus|map|3004|52878;TitleSubGroupStepRewardStatus|map|12009|52878;TitleSubGroupStepRewardEventOptions|map|46682|52878;Viability|f32|0|0;NameDisplayType|wstring|0|0;NameDisplayColor|i32|0|0;TotalAttackPower|f32|0|0;IncreasedAttackPowerRateByBaseStatus|f32|0|0;VipPoint|u32|0|0;CurrentVipStep|i32|0|0;IsOvercome|bool|0|0;OverPower|u32|0|0
 51242	16773	2	InventorySystem	SendParcelBox	SendParcelBox	reply	0x017DF4A0	0x01da0100	Result|i32|0|0;PlayerId|wstring|0|0
 55100	0	2	InventorySystem	ReidentifyAllInOne	NONE	stateful_ack	none	none	NONE
 56645	0	2	InventorySystem	UsePetFood	NONE	stateful_ack	none	none	NONE
@@ -274,7 +274,7 @@
 39188	48806	3	RankSystem	ReceiveKirenosReward	ReceiveKirenosReward	reply	0x01827440	0x01a311f0	Result|i32|0|0
 40771	45629	3	RankSystem	RequestKirenosTop100RankList	KirenosTop100RankListResult	reply	0x01829FB0	0x01a3ce20	Result|i32|0|0;RankList|array|26380|14652;MyInfo|struct_hdr|38012|26202;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;KnightsLevel|u32|0|0;ClassType|i32|0|0;KnightsDps|u64|0|0;GuildName|wstring|0|0;DpsUpdatedDateTime|date_time|64177|30425;IsOvercome|bool|0|0;UpdateDateTime|date_time|22279|30425;PageIndex|u32|0|0;PageCount|u32|0|0
 42273	51209	3	RankSystem	RequestKirenosMyRankList	KirenosMyRankListResult	reply	0x0182A0B0	0x01a3d230	Result|i32|0|0;RankList|array|26380|14652;MyInfo|struct_hdr|38012|26202;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;KnightsLevel|u32|0|0;ClassType|i32|0|0;KnightsDps|u64|0|0;GuildName|wstring|0|0;DpsUpdatedDateTime|date_time|64177|30425;IsOvercome|bool|0|0
-45072	0	3	RankSystem	GetWorldBossResult	NONE	stateful_ack	none	none	NONE
+45072	41431	3	RankSystem	GetWorldBossResult	GetWorldBossResult	reply	0x01827DB0	0x01a492a0	FinishData|struct_hdr|51999|1221;Index|u32|0|0;Level|u32|0|0;HpPercent|u32|0|0;Player|struct_hdr|22370|41688;PlayerName|wstring|0|0;ClassType|i32|0|0;IsOvercome|bool|0|0;UpdateTime|date_time|61304|30425;Individual|struct_hdr|10074|50329;Rank|u32|0|0;TotalRank|u32|0|0;Contribute|u64|0|0;Guild|struct_hdr|60245|50329;Rank|u32|0|0;TotalRank|u32|0|0;Contribute|u64|0|0
 47354	45543	3	RankSystem	RequestKirenosPastRankList	KirenosPastRankListResult	reply	0x0182A150	0x01a3d500	Ranks|array|59689|14652;MaxPage|u32|0|0
 49141	54578	3	RankSystem	RequestGuildBossRankList	GuildBossRankListResult	reply	0x0182A270	0x01a3dea0	Result|i32|0|0;GuildRanks|array|2804|14652;MemberRanks|array|19182|14652
 56242	32260	3	RankSystem	RequestTop100DpsRankList	Top100DpsRankListResult	reply	0x01829CC0	0x01a3c0e0	Result|i32|0|0;ClassType|i32|0|0;RankList|array|26380|14652;MyInfo|struct_hdr|38012|26202;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;PlayerLevel|u32|0|0;ClassType|i32|0|0;Dps|u64|0|0;GuildName|wstring|0|0;CreatedDateTime|date_time|58343|30425;IsOvercome|bool|0|0;UpdateDateTime|date_time|22279|30425;PageIndex|u32|0|0;PageCount|u32|0|0
@@ -418,7 +418,7 @@
 23727	17375	3	PvpSystem	RequestPvpTournamentFinalsInfo	RequestPvpTournamentFinalsInfo	reply	0x014B4B50	0x01c3bd40	PlayerInfos|array|50885|14652;Round|u32|0|0
 24768	45162	3	PvpSystem	RequestPvpTournamentMatchList	RequestPvpTournamentMatchList	reply	0x014B4B00	0x01c3af10	FinalsTournamentInfo|map|57463|52878;IsPrevMatchList|bool|0|0
 26678	59027	3	PvpSystem	RequestPvpTournamentRankingList	RequestPvpTournamentRankingList	reply	0x014B4C60	0x01c3d270	FinalPlayerList|map|63033|52878;PrevRankList|array|16800|14652;TotalCount|u32|0|0;RankingListType|i32|0|0
-26775	0	3	PvpSystem	RequestPvpRankList	NONE	stateful_ack	none	none	NONE
+26775	6154	3	PvpSystem	RequestPvpRankList	PvpRankListResult	reply	0x014C6ED0	0x01c1db80	Result|i32|0|0;TopRankList|array|21731|14652;MyRankList|array|15353|14652;ListCount|u32|0|0;PvpRecordInfos|map|53545|52878;PvpGradeInfo|struct_hdr|22172|21432;PvpGradeNumber|u32|0|0;BattlePoint|u32|0|0;BattlePointOnline|u32|0|0;PvpRankUpdataTime|date_time|18285|30425
 27587	11257	3	PvpSystem	StartPvp	StartPvp	reply	0x014B2470	0x0091e990	StageHash|i32|0|0;TimeStamp|i32|0|0;SpecialStageType|i32|0|0;Result|i32|0|0;BlockExpiration|date_time|38047|30425
 28515	14109	3	PvpSystem	CancelApplyPvpTournament	CancelApplyPvpTournament	reply	0x014B1BF0	0x01c1e630	Result|i32|0|0
 29689	11438	3	PvpSystem	RequestRevive	ReviveResult	reply	0x014B1910	0x01c36410	Result|i32|0|0;RevivePlayerId|wstring|0|0;RevivePositionIndex|u32|0|0
@@ -451,7 +451,7 @@
 17278	64411	3	RaidSystem	UpdateAllRaidStageState	UpdateAllRaidStageState	reply	0x0181DF10	0x019c64c0	ChangeStateStageList|array|9021|14652;StageStateStartTime|date_time|22719|30425
 17460	45231	3	RaidSystem	UnregisterJoinRaidRequester	UnregisterJoinRaidRequester	reply	0x01812AB0	0x019b5280	Result|i32|0|0
 18177	12843	3	RaidSystem	KickMemberFromRaid	KickMemberFromRaid	reply	0x01813140	0x019c76e0	Result|i32|0|0;OidPlayer|i64|0|0
-18702	0	3	RaidSystem	InviteJoinRaidRequester	NONE	stateful_ack	none	none	NONE
+18702	13710	3	RaidSystem	InviteJoinRaidRequester	InviteJoinRaidRequester	reply	0x01813990	0x019c3b70	RaidSerial|i32|0|0;Result|i32|0|0;ConditionResult|i32|0|0;Inviter|struct_hdr|1483|62467;PlayerId|wstring|0|0;OidPlayer|i64|0|0;OidAccount|i64|0|0;ClassType|i32|0|0;Level|u32|0|0;VillageDps|u64|0|0;IsOvercome|bool|0|0;OverPower|u32|0|0;RegionId|wstring|0|0;CurrentStep|u32|0|0
 21343	2645	3	RaidSystem	LeaveWaitingVillage	LeaveWaitingVillage	reply	0x01812D70	0x019b6790	Result|i32|0|0;RaidSerial|i32|0|0;OidPlayer|i64|0|0
 21853	4324	3	RaidSystem	AutoJoinDelayMember	AutoJoinDelayMember	reply	0x01812BF0	0x019b5e80	Result|i32|0|0;RaidSerial|i32|0|0;OidPlayer|i64|0|0
 22405	1334	3	RaidSystem	RequestJoinRaidList	RequestJoinRaidList	reply	0x01814F70	0x019c6b80	Result|i32|0|0;Requesters|array|52536|14652
@@ -461,7 +461,7 @@
 27466	7108	3	RaidSystem	AnswerJoinRaidRequester	AnswerJoinRaidRequester	reply	0x01813A80	0x019c34e0	Result|i32|0|0;AddedMember|struct_hdr|30205|35970;OidAccount|i64|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;MemberState|i32|0|0;LogoutTime|date_time|9145|30425;ClassType|i32|0|0;Level|u32|0|0;VillageDps|u64|0|0;IsJoinWaitingVillage|bool|0|0;IsOvercome|bool|0|0;PartyType|u32|0|0;OverPower|u32|0|0;IsPayment|bool|0|0;AcceptedOidPlayer|i64|0|0;RaidSerial|i32|0|0;AnswerType|i32|0|0;AnswerPlayerId|wstring|0|0
 29246	21388	3	RaidSystem	CancelKickMemberFromRaid	CancelKickMemberFromRaid	reply	0x01813350	0x01998750	Result|i32|0|0;OidPlayer|i64|0|0
 34139	22158	3	RaidSystem	SetRaidParty	SetRaidParty	reply	0x01812E30	0x019c4340	Result|i32|0|0;NewPartyType|u32|0|0;OidPlayer|i64|0|0
-37624	0	3	RaidSystem	RequestJoinRaid	NONE	stateful_ack	none	none	NONE
+37624	39482	3	RaidSystem	RequestJoinRaid	RequestJoinRaid	reply	0x018136E0	0x019c2940	RaidSerial|i32|0|0;Result|i32|0|0;ConditionResult|i32|0|0;Requester|struct_hdr|42654|62467;PlayerId|wstring|0|0;OidPlayer|i64|0|0;OidAccount|i64|0|0;ClassType|i32|0|0;Level|u32|0|0;VillageDps|u64|0|0;IsOvercome|bool|0|0;OverPower|u32|0|0;RegionId|wstring|0|0;CurrentStep|u32|0|0
 38896	5834	3	RaidSystem	AnswerKickMemberFromRaid	AnswerKickMemberFromRaid	reply	0x01813230	0x019c7c90	Result|i32|0|0;VoteResult|i32|0|0;OidPlayer|i64|0|0
 41248	8593	3	RaidSystem	JoinWaitingVillage	JoinWaitingVillage	reply	0x01812CB0	0x019b63d0	Result|i32|0|0;RaidSerial|i32|0|0;OidPlayer|i64|0|0
 41335	27334	3	RaidSystem	RequestRaidList	RequestRaidList	reply	0x01814F00	0x019c4c70	IsSuccess|bool|0|0;RaidListInfo|array|37753|14652;CurrentPage|u32|0|0;TotalPage|i32|0|0

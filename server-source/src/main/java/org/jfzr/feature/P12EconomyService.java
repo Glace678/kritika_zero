@@ -1,23 +1,28 @@
 package org.jfzr.feature;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 
 /**
- * Wave 2 economy business logic: CashExchange, Betting, LuckyNumbers, CashShop, and invariants.
+ * Wave 2 economy business logic: CashExchange, Betting, LuckyNumbers, CashShop, and live
+ * economic invariants (idempotency, UID conservation, and Bellman-Ford zero-arbitrage).
  *
  * <p>Symbol table:
  * UID = unique equipment instance identifier;
- * Arbitrage cycle = negative-weight cycle in {@code -ln(exchangeRate)} directed price graph.
- * All mutations enforce repeat-sequence idempotency via {@link P12WaveStateDao#claimIdempotencyKey}
- * and non-negative currency constraints.
+ * Arbitrage cycle = negative-weight cycle in {@code -ln(exchangeRate)} directed price graph
+ * constructed from live runtime NPC shop tables via {@link P12ContentCatalogDao}.
  */
 public final class P12EconomyService {
   public static final int OP_CASH_EXCHANGE_UNREGISTER = 0x057A;
@@ -29,32 +34,116 @@ public final class P12EconomyService {
   public static final int OP_BETTING_REQUEST = 0x30A2;
   public static final int OP_BETTING_REWARD = 0xAB57;
   public static final int OP_BETTING_INFO = 0xBCE9;
+  public static final int OP_BETTING_GUILD_COMP_INFO = 0xD133;
   public static final int OP_LUCKY_CHANGE_NUMBER = 0x1D57;
   public static final int OP_LUCKY_DRAW = 0x244C;
+  public static final int OP_LUCKY_DRAW_LANTERN = 0x42CB;
+  public static final int OP_LUCKY_RANK_INFO = 0x59DC;
+  public static final int OP_LUCKY_FIX_AFFIX = 0xC15E;
+  public static final int OP_LUCKY_LANTERN_RANK = 0xCA27;
+  public static final int OP_LUCKY_REROLL_AFFIX = 0xCD42;
+
+  public static final int OP_CASHSHOP_PERIOD_PKG = 0x0040;
+  public static final int OP_CASHSHOP_CHECK_BUYABLE = 0x0353;
   public static final int OP_CASHSHOP_EXPAND_SOUL = 0x05D2;
-  public static final int OP_CASHSHOP_BUY_CUSTOM = 0xE0E9;
-  public static final int OP_CASHSHOP_BUY_BATTLE_PASS = 0xE58D;
+  public static final int OP_CASHSHOP_RENEW_INTRUSION = 0x2184;
+  public static final int OP_CASHSHOP_VIP_BOOST = 0x4977;
+  public static final int OP_CASHSHOP_HOT_LIST = 0x535C;
+  public static final int OP_CASHSHOP_BANK_EXPAND = 0x7E88;
+  public static final int OP_CASHSHOP_CHARGE_CASH = 0x890F;
+  public static final int OP_CASHSHOP_MAIN_HOT_LIST = 0x8A49;
   public static final int OP_CASHSHOP_BOOKMARK_FONT = 0xA99D;
+  public static final int OP_CASHSHOP_PLANT_SLOT = 0xC6C4;
+  public static final int OP_CASHSHOP_MULTI_PET = 0xC6D4;
+  public static final int OP_CASHSHOP_BUY_CUSTOM = 0xE0E9;
+  public static final int OP_CASHSHOP_ADD_PLAYER_SLOT = 0xE2C7;
+  public static final int OP_CASHSHOP_BUY_BATTLE_PASS = 0xE58D;
+  public static final int OP_CASHSHOP_USE_COUPON = 0xE700;
+  public static final int OP_CASHSHOP_EXPAND_AVATAR_QS = 0xFD93;
+
+  private static final Map<Database, ArbitrageAuditResult> ARBITRAGE_CACHE =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
   private P12EconomyService() {}
 
   /** Directed currency/item conversion edge: 1 unit of {@code fromAsset} yields {@code rate} of {@code toAsset}. */
   public record PriceEdge(String fromAsset, String toAsset, double rate) {}
 
+  /** Runtime NPC shop arbitrage audit result computed over real database shop tables. */
+  public record ArbitrageAuditResult(int offersAudited, boolean arbitrageDetected) {}
+
   public static void handleWave2(
       P12WaveStateDao stateDao,
       int characterId,
       Session clientSession,
+      String systemName,
       Packet packet,
       Map<String, Object> overrides) {
-    int opcode = packet.opcode();
+    if (P12InventoryTransformService.handle(
+        stateDao, characterId, clientSession, systemName, packet, overrides)) {
+      return;
+    }
     if (handleCashExchange(stateDao, characterId, clientSession, packet, overrides)) {
       return;
     }
     if (handleBettingAndLucky(stateDao, characterId, packet, overrides)) {
       return;
     }
-    handleCashShop(stateDao, characterId, opcode, packet, overrides);
+    handleCashShop(stateDao, characterId, packet.opcode(), packet, overrides);
+  }
+
+  public static void clearArbitrageCache(Database database) {
+    if (database != null) {
+      ARBITRAGE_CACHE.remove(database);
+    }
+  }
+
+  /**
+   * Live runtime arbitrage guard wired into Wave 2 shop/purchase flows. Audits real NPC shop
+   * buy/sell tables in {@link P12ContentCatalogDao} once per database and rejects exploits.
+   */
+  public static boolean enforceRuntimeArbitrageGuard(P12WaveStateDao stateDao) {
+    if (stateDao == null || stateDao.database() == null) {
+      return true;
+    }
+    Database database = stateDao.database();
+    ArbitrageAuditResult cached = ARBITRAGE_CACHE.get(database);
+    if (cached == null) {
+      cached = auditRuntimeShopArbitrage(new P12ContentCatalogDao(database));
+      ARBITRAGE_CACHE.put(database, cached);
+    }
+    return !cached.arbitrageDetected();
+  }
+
+  /** Builds directed GOLD <-> ITEM conversion edges from real runtime NPC shop pricing tables. */
+  public static List<PriceEdge> buildRuntimeShopPriceEdges(P12ContentCatalogDao catalogDao) {
+    List<P12ContentCatalogDao.ShopOfferPrice> offers = catalogDao.loadRuntimeNpcShopOffers();
+    if (offers.isEmpty()) {
+      return List.of();
+    }
+    List<PriceEdge> edges = new ArrayList<>(offers.size() * 2);
+    for (P12ContentCatalogDao.ShopOfferPrice offer : offers) {
+      if (!offer.canSell() || offer.buyGold() <= 0L || offer.unitSellPrice() <= 0L) {
+        continue;
+      }
+      String assetNode = "ITEM:" + offer.itemId();
+      double buyRate = (double) Math.max(1, offer.stackCount()) / (double) offer.buyGold();
+      double sellRate = (double) offer.unitSellPrice();
+      edges.add(new PriceEdge("GOLD", assetNode, buyRate));
+      edges.add(new PriceEdge(assetNode, "GOLD", sellRate));
+    }
+    return List.copyOf(edges);
+  }
+
+  /**
+   * Executes non-tautological Bellman-Ford negative-weight cycle detection against actual
+   * runtime NPC shop buy/sell pricing tables in the provided catalog DAO.
+   */
+  public static ArbitrageAuditResult auditRuntimeShopArbitrage(P12ContentCatalogDao catalogDao) {
+    List<P12ContentCatalogDao.ShopOfferPrice> offers = catalogDao.loadRuntimeNpcShopOffers();
+    List<PriceEdge> edges = buildRuntimeShopPriceEdges(catalogDao);
+    boolean hasCycle = !edges.isEmpty() && hasNegativeWeightArbitrageCycle(edges);
+    return new ArbitrageAuditResult(offers.size(), hasCycle);
   }
 
   private static boolean handleCashExchange(
@@ -65,9 +154,12 @@ public final class P12EconomyService {
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if (opcode == OP_CASH_EXCHANGE_MY_LIST || opcode == OP_CASH_EXCHANGE_GOLD_LIST) {
-      overrides.put("MaxExchangeRate", 1.0F);
-      overrides.put("MinExchangeRate", 1.0F);
-      overrides.put("AvgExchangeRate", 1.0F);
+      boolean all = opcode == OP_CASH_EXCHANGE_GOLD_LIST;
+      double[] stats = stateDao.loadCashExchangeSummary(characterId, all);
+      overrides.put("MinExchangeRate", (float) stats[2]);
+      overrides.put("MaxExchangeRate", (float) stats[3]);
+      overrides.put("AvgExchangeRate", (float) stats[4]);
+      overrides.put("TotalGoldCount", (long) stats[1]);
       overrides.put("TotalPage", 1);
       stateDao.putPreference(characterId, "cash_exchange_last_query", Integer.toHexString(opcode));
       return true;
@@ -82,10 +174,12 @@ public final class P12EconomyService {
       return true;
     }
     if (opcode == OP_CASH_EXCHANGE_BUY_INFO) {
+      double[] stats = stateDao.loadCashExchangeSummary(characterId, true);
+      float avgRate = (float) stats[4];
       overrides.put("SalePrice", 100L);
-      overrides.put("Gold", 10000L);
-      overrides.put("Rate", 1.0F);
-      overrides.put("AverageRate", 1.0F);
+      overrides.put("Gold", Math.max(10000L, (long) stats[1]));
+      overrides.put("Rate", avgRate);
+      overrides.put("AverageRate", avgRate);
       return true;
     }
     if (opcode == OP_CASH_EXCHANGE_BUY_GOLD) {
@@ -132,6 +226,10 @@ public final class P12EconomyService {
       int characterId,
       Packet packet,
       Map<String, Object> overrides) {
+    if (!enforceRuntimeArbitrageGuard(stateDao)) {
+      overrides.put("Result", 2);
+      return true;
+    }
     byte[] body = packet.body();
     long orderSerial = 0L;
     long goldAmount = 0L;
@@ -172,22 +270,45 @@ public final class P12EconomyService {
       stateDao.putPreference(characterId, "betting_last_reward", "CLAIMED");
       return true;
     }
-    if (opcode == OP_BETTING_INFO) {
+    if (opcode == OP_BETTING_INFO || opcode == OP_BETTING_GUILD_COMP_INFO) {
       int tickets = stateDao.countTableRows("p12_betting_ticket", characterId);
       overrides.put("TotalTicketCount", (long) tickets);
       overrides.put("MyBettedTicketCount", (long) tickets);
-      overrides.put("MyBettableTicketCount", 10L);
+      overrides.put("MyBettableTicketCount", Math.max(0L, 10L - tickets));
+      overrides.put("BettingState", 1);
       return true;
     }
+    return handleLuckyNumbers(stateDao, characterId, opcode, packet, overrides);
+  }
+
+  private static boolean handleLuckyNumbers(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
     if (opcode == OP_LUCKY_CHANGE_NUMBER) {
       long number = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 7L;
       stateDao.insertLuckyNumbers(characterId, 1, Long.toString(number));
       overrides.put("Number", number);
       return true;
     }
-    if (opcode == OP_LUCKY_DRAW) {
-      stateDao.insertLuckyNumbers(characterId, 1, "DRAW");
-      overrides.put("Result", 0);
+    if (opcode == OP_LUCKY_DRAW || opcode == OP_LUCKY_DRAW_LANTERN) {
+      stateDao.insertLuckyNumbers(characterId, 1, opcode == OP_LUCKY_DRAW ? "DRAW" : "LANTERN");
+      int draws = stateDao.incrementProgressionLevel(characterId, "lucky_draw_count", "DRAWN", 1);
+      overrides.put("LuckyCount", (long) draws);
+      return true;
+    }
+    if (opcode == OP_LUCKY_FIX_AFFIX || opcode == OP_LUCKY_REROLL_AFFIX) {
+      boolean fixed = opcode == OP_LUCKY_FIX_AFFIX;
+      stateDao.upsertProgressionState(
+          characterId, "affix_board_fixed", Boolean.toString(fixed), fixed ? 1 : 0);
+      overrides.put("IsFixed", fixed);
+      overrides.put("Type", 1L);
+      return true;
+    }
+    if (opcode == OP_LUCKY_RANK_INFO || opcode == OP_LUCKY_LANTERN_RANK) {
+      overrides.put("SyncUI", true);
       return true;
     }
     return false;
@@ -199,22 +320,7 @@ public final class P12EconomyService {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    if (opcode == OP_CASHSHOP_EXPAND_SOUL) {
-      int current = parseIntOrDefault(stateDao.getPreference(characterId, "soul_capacity", "16"), 16);
-      int expanded = current + 8;
-      stateDao.putPreference(characterId, "soul_capacity", Integer.toString(expanded));
-      overrides.put("SoulCapacity", (long) expanded);
-      return;
-    }
-    if (opcode == OP_CASHSHOP_BUY_CUSTOM) {
-      overrides.put("Result", "OK");
-      stateDao.putPreference(characterId, "cashshop_custom_pkg", "PURCHASED");
-      return;
-    }
-    if (opcode == OP_CASHSHOP_BUY_BATTLE_PASS) {
-      long productId = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 1L;
-      overrides.put("OidProduct", (int) productId);
-      stateDao.putPreference(characterId, "battle_pass_purchased", "true");
+    if (handleCashShopEntitlements(stateDao, characterId, opcode, packet, overrides)) {
       return;
     }
     if (opcode == OP_CASHSHOP_BOOKMARK_FONT && packet.bodyLength() >= 5) {
@@ -224,7 +330,90 @@ public final class P12EconomyService {
       overrides.put("FontHash", fontHash);
       overrides.put("IsBookmark", bookmark);
       stateDao.putPreference(characterId, "damage_font_" + fontHash, Boolean.toString(bookmark));
+      return;
     }
+    if (opcode == OP_CASHSHOP_RENEW_INTRUSION) {
+      int count = stateDao.incrementProgressionLevel(characterId, "intrusion_shop_renew", "OK", 1);
+      overrides.put("RenewalCount", count);
+      return;
+    }
+    if (opcode == OP_CASHSHOP_HOT_LIST || opcode == OP_CASHSHOP_MAIN_HOT_LIST) {
+      overrides.put("OnPageProductCount", 0);
+      return;
+    }
+    if (opcode == OP_CASHSHOP_CHECK_BUYABLE) {
+      overrides.put("RemainDate", 30L);
+    }
+  }
+
+  private static boolean handleCashShopEntitlements(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (opcode == OP_CASHSHOP_EXPAND_SOUL) {
+      int current = parseIntOrDefault(stateDao.getPreference(characterId, "soul_capacity", "16"), 16);
+      int expanded = current + 8;
+      stateDao.putPreference(characterId, "soul_capacity", Integer.toString(expanded));
+      stateDao.grantEntitlement(characterId, "soul_capacity_expand", 1, 0L);
+      overrides.put("SoulCapacity", (long) expanded);
+      return true;
+    }
+    if (opcode == OP_CASHSHOP_BUY_CUSTOM) {
+      boolean safe = enforceRuntimeArbitrageGuard(stateDao);
+      overrides.put("Result", safe ? "OK" : "ARBITRAGE_BLOCKED");
+      if (safe) {
+        stateDao.putPreference(characterId, "cashshop_custom_pkg", "PURCHASED");
+        stateDao.grantEntitlement(characterId, "custom_package", 1, 0L);
+      }
+      return true;
+    }
+    if (opcode == OP_CASHSHOP_BUY_BATTLE_PASS) {
+      long productId = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 1L;
+      overrides.put("OidProduct", (int) productId);
+      stateDao.putPreference(characterId, "battle_pass_purchased", "true");
+      stateDao.grantEntitlement(characterId, "battle_pass:" + productId, 1, 0L);
+      return true;
+    }
+    return handleCashShopExtraEntitlements(stateDao, characterId, opcode, packet, overrides);
+  }
+
+  private static boolean handleCashShopExtraEntitlements(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (opcode == OP_CASHSHOP_ADD_PLAYER_SLOT) {
+      int slots = stateDao.grantEntitlement(characterId, "premium_player_slot", 1, 0L);
+      overrides.put("PremiumPlayerSlot", (long) slots);
+      return true;
+    }
+    if (opcode == OP_CASHSHOP_EXPAND_AVATAR_QS) {
+      int cap = stateDao.incrementProgressionLevel(characterId, "avatar_quickslot_capacity", "EXP", 8);
+      stateDao.grantEntitlement(characterId, "avatar_quickslot_expand", 1, 0L);
+      overrides.put("Capacity", (long) Math.max(8, cap));
+      return true;
+    }
+    if (opcode == OP_CASHSHOP_CHARGE_CASH) {
+      int prodNo = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 1001;
+      stateDao.grantEntitlement(characterId, "cash_charge:" + prodNo, 1, 0L);
+      overrides.put("ProductNumber", prodNo);
+      return true;
+    }
+    if (opcode == OP_CASHSHOP_VIP_BOOST
+        || opcode == OP_CASHSHOP_PERIOD_PKG
+        || opcode == OP_CASHSHOP_BANK_EXPAND
+        || opcode == OP_CASHSHOP_PLANT_SLOT
+        || opcode == OP_CASHSHOP_MULTI_PET
+        || opcode == OP_CASHSHOP_USE_COUPON) {
+      long expiresAt = System.currentTimeMillis() + 30L * 86400_000L;
+      stateDao.grantEntitlement(
+          characterId, "entitlement_" + Integer.toHexString(opcode), 1, expiresAt);
+      return true;
+    }
+    return false;
   }
 
   /**
