@@ -26,7 +26,42 @@ final class StageListRegression {
       UniversalStageCatalog catalog, Path output, BiConsumer<String, Integer> counts) throws Exception {
     var test = new StageListRegression(catalog, counts);
     test.manifest(output);
+    test.dependencyRows(output);
     test.negatives();
+  }
+
+  private void dependencyRows(Path output) throws Exception {
+    var rows = new StringBuilder();
+    var digest = java.security.MessageDigest.getInstance("SHA-256");
+    for (var identity : nativeIds.values()) {
+      String stage = identity.id();
+      for (var area : identity.graph().sectors().keySet()) {
+        String head = stage + "\t" + area + "\t";
+        var graph = catalog.references().nativeWaves(stage, area).dependencies();
+        int depth = 0;
+        for (var layer : graph.layers()) {
+          for (var node : layer) {
+            rows.append("node\t").append(head).append(key(node)).append('\t').append(depth).append('\n');
+          }
+          depth++;
+        }
+        for (var node : graph.blocked()) {
+          rows.append("node\t").append(head).append(key(node)).append("\t-1\n");
+        }
+        for (var edge : graph.edges()) {
+          byte[] actor = edge.npc().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+          String hash = actor.length == 0 ? "-" : java.util.HexFormat.of().formatHex(digest.digest(actor));
+          rows.append("edge\t").append(head).append(edge.source()).append('\t').append(key(edge.producer()))
+              .append('\t').append(key(edge.consumer())).append('\t').append(hash).append('\t')
+              .append(edge.killCounter() ? 1 : 0).append('\n');
+        }
+      }
+    }
+    Files.writeString(output.resolve("native_dag.tsv"), rows);
+  }
+
+  private static String key(StageGraph.Key key) {
+    return key == null ? "-" : key.group() + ":" + key.info();
   }
 
   private void manifest(Path output) throws Exception {
@@ -99,6 +134,7 @@ final class StageListRegression {
       var trigger = xml.triggers().get(key);
       boolean match = index.matches(trigger);
       compare("whole_trigger", match);
+      compare("first_projection", index.matchesProjection(trigger));
       if (match) {
         triggerNegative(index, trigger);
       }

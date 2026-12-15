@@ -39,6 +39,7 @@ public final class StageRoomIntegrationRegression {
   private final String actor;
   private final long owner;
   private final int character;
+  private final org.jfzr.data.dao.CharacterDao.Character selected;
 
   private StageRoomIntegrationRegression(GameContext context) {
     this.context = context;
@@ -48,6 +49,9 @@ public final class StageRoomIntegrationRegression {
     var role = context.characters().create(owner, 0, "测试" + actor.substring(14, 21), 1);
     require(role != null, "fixture role creation");
     character = Math.toIntExact(role.id());
+    selected = context.characters().findByLoginAndName(actor, role.name());
+    require(selected != null && selected.accountId() == owner && selected.id() == character,
+        "fixture role is not owned by this synthetic login");
   }
 
   public static void main(String[] args) throws Exception {
@@ -73,7 +77,22 @@ public final class StageRoomIntegrationRegression {
       suite.quest();
       suite.invalidatedTimer();
       suite.executorComparison();
+      suite.registryProjection();
       System.out.println("ROOM_INTEGRATION passed=true channel=embedded hp_input=synthetic native_checksum=true");
+    }
+  }
+
+  private void registryProjection() throws Exception {
+    var channel = new EmbeddedChannel();
+    try {
+      var session = new Session("local-index-fixture", channel, Stage.GAME);
+      session.account(actor);
+      session.accountId(owner);
+      session.selectCharacter(selected);
+      session.playerSerial(character);
+      StageRegistryRegression.room(context, session);
+    } finally {
+      channel.finishAndReleaseAll();
     }
   }
 
@@ -81,7 +100,8 @@ public final class StageRoomIntegrationRegression {
     var session = new Session("local-wave-fixture", channel, Stage.GAME);
     session.account(actor);
     session.accountId(owner);
-    session.characterId(character);
+    session.selectCharacter(selected);
+    require(session.characterId() == character, "fixture seat did not bind");
     session.currentStage(stage);
     session.combatSector(sector);
     session.dungeonRunId(UUID.randomUUID().toString());

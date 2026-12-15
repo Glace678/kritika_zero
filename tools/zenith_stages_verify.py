@@ -13,6 +13,8 @@ import subprocess
 from zenith_records import quantiles, timing
 from zenith_stages_oracle import inspect
 from zenith_stages_binary import native_manifest
+from zenith_stages_graph import write_graphs
+import zenith_stages_binding as binding
 
 ROOT = Path(__file__).resolve().parents[1]
 JAVA_TEST = ROOT / "server-source/src/test/java/org/jfzr/world/stage"
@@ -111,7 +113,9 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     expected, subdirectories = inspect(args.resources)
     save(output / "independent.json", expected)
-    native = native_manifest(args.resources)
+    tools = binding.tests()
+    graphs = {}
+    native = native_manifest(args.resources, graphs)
     save(output / "independent-native.json", native)
     native_hashes = {}
     frozen_jar = digest(args.jar)
@@ -134,7 +138,10 @@ def main():
     summaries = {name: timing(runs) for name, runs in results.items()}
     if not all(summary["passed"] for summary in summaries.values()):
         raise ValueError("Invalid process/timing distributions")
-    evidence = dict(stages=dict(expected=sorted(expected), parsed=sorted(actual), failures=[], skipped=[]),
+    graph_report = write_graphs(output, graphs, native, manifests)
+    save(output / "binding.json", binding.bind(args.jar, tools))
+    evidence = dict(native_graphs=graph_report, binding_sha256=digest(output / "binding.json"),
+                    stages=dict(expected=sorted(expected), parsed=sorted(actual), failures=[], skipped=[]),
                     stage_directories=subdirectories, parsed_sha256=manifests,
                     native_semantic_sha256=native_hashes, native_rows=len(native),
                     counts=statistics, test_jar_sha256=frozen_jar, timing=summaries)

@@ -51,6 +51,10 @@ def prepare(server, role, profile, case):
                       and wstr(profile["code"]) in body
                       and struct.unpack_from("<I", body, 4)[0] == role.serial), None)
     require(self_body and role.serial, "self missing from first scene")
+    from zenith_combat_clear import player_scalars
+    actor = player_scalars(self_body, role, profile["code"])
+    require(actor and actor["level"] == row[0][1], "unbound initial actor resource data")
+    profile["actor"] = actor
     profile.update(role_level=row[0][1], serial=role.serial, self_digest=sha256(self_body).hexdigest(),
                    selected_main=main_slot(server, role), selected_gear=equipped(server, role))
     return peer, frames
@@ -108,8 +112,10 @@ class Observation:
                        unconfirmed=[], ambient=[], healing=[], stops=[])
         self.maximum = profile["panel"]["MaxMp"]
         require(self.maximum is not None and self.maximum > 0, "missing MaxMp")
-        self.mana = self.maximum
-        self.basis = "max_mp_reference"
+        actor = profile["actor"]
+        require(actor["serial"] == role.serial and actor["cap"] == self.maximum, "actor cap differs")
+        self.mana = actor["mp"]
+        self.basis = "actor_0x1dd9"
         self.ready = {}
         self.next_input = 0
         self.gate = False

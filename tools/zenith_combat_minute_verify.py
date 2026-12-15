@@ -50,6 +50,9 @@ def verify_entities(root, run):
 def verify_spawns(role, allowed, origins, source):
     for event in role["spawns"]:
         npc = event["npc"]
+        if fixed_actor(source, role, event):
+            allowed["fixed:" + npc] = False
+            continue
         if npc not in allowed:
             allowed[npc] = is_hostile(source, npc)
         require(event["hostile"] == (allowed[npc] and event["born"] > 0), "untrusted target")
@@ -58,6 +61,21 @@ def verify_spawns(role, allowed, origins, source):
             if room not in origins:
                 origins[room] = spawn_slots(source, room)
             require(origins[room].get(event["slot"]) == npc, "spawn name differs from sector")
+
+
+def fixed_actor(source, role, event):
+    # StageBusinessFrames.fixedNpcs sends zero-vital quest actors on the same 0x6D54 as real waves.
+    if event["kind"] != "wave" or event["cap"] != 0 or event["born"] != 0:
+        return False
+    sql = """SELECT f.row_id FROM FixedNpc f JOIN FixedNpcInfo d ON d.Id=f.Id
+             JOIN Sector s ON f._parent_table='Sector' AND f._parent_row_id=s.row_id
+             JOIN StageInfo t ON s._parent_table='StageInfo' AND s._parent_row_id=t.row_id
+             WHERE t.Id=? AND s.Id=? AND f.Id=? AND t.src_file=f.src_file"""
+    rows = source.execute(sql, (role["stage"], event["sector"], event["npc"])).fetchall()
+    if not rows:
+        return False
+    require(len(rows) == 1 and not event["hostile"], "fixed actor is not an eligible enemy")
+    return True
 
 
 def spawn_slots(source, room):
@@ -282,11 +300,31 @@ def verify_cast(role, sample, command, catalog, needs, cooldowns):
     return debit
 
 
+def initial_actor(role):
+    from gameplay_e2e import op_hash16
+    actor = role["actor"]
+    scalar = bytes.fromhex(actor["scalar"])
+    require(len(scalar) == 44 and actor["owner_matches"], "bad 0x1DD9 actor packet")
+    level, tag = struct.unpack_from("<IH", scalar)
+    hp, hp_cap = struct.unpack_from("<qq", scalar, 11)
+    mana, cap = struct.unpack_from("<ii", scalar, 28)
+    require(level == role["role_level"] == actor["level"] and tag == op_hash16("CollisionGroup"),
+            "different 0x1DD9 actor level or collision marker")
+    require(max(scalar[10], scalar[27]) <= 1 and 0 < hp == actor["hp"] <= hp_cap, "invalid health")
+    require(0 <= mana == actor["mp"] <= cap == actor["cap"] == role["panel"]["MaxMp"],
+            "unexpected initial 0x1DD9 resources")
+    require(actor["serial"] == role["serial"] and actor["at_ns"] <= role["begin_ns"], "wrong 0x1DD9 actor")
+    if "self_digest" in role:
+        require(actor["sha256"] == role["self_digest"], "different selected actor bytes")
+    return mana
+
+
 def observe_mana(role, commands, catalog, needs):
     cooldowns = {}
-    first = role["panel"]["MaxMp"]
+    actor = "actor" in role
+    expected_max = role["panel"]["MaxMp"]
+    first = initial_actor(role) if actor else expected_max
     budget = first
-    expected_max = first
     spent, free, charges = 0, Counter(), Counter()
     previous = role["begin_ns"] - 1
     events = [item for item in role["events"] if "maximum" in item]
@@ -308,10 +346,11 @@ def observe_mana(role, commands, catalog, needs):
         stats[cast["skill"]] += 1
         budget = cast["after"]
         previous = cast["ack_ns"]
-    require(role["casts"][0]["baseline"] == "max_mp_reference", "first cast baseline not labeled")
+    source = "actor_0x1dd9" if actor else "max_mp_reference"
+    require(role["casts"][0]["baseline"] == source, "first cast baseline not labeled")
     return dict(confirmed=len(commands), paid=sum(charges.values()), free=sum(free.values()),
                 paid_skills=dict(charges), zero_cost_skills=dict(free), debits=spent,
-                first_reference=first, final_ack=budget, ambient=len(role["ambient"]))
+                first_reference=first, first_source=source, final_ack=budget, ambient=len(role["ambient"]))
 
 
 def observe_hp(role, hits):
@@ -363,6 +402,7 @@ def validate(run, catalog, equipment, flags):
     require(not run["rejections"] and not any(n for k, n in run["alerts"].items() if k != " WARN "),
             "server refusal or exception")
     roles = run["roles"]
+    require(all(("actor" in row) == ("actor_source" in run) for row in roles), "incomplete actor evidence")
     require(0 < len(roles) == len(set(run["keys"])) and set(run["keys"]) <= set(catalog["classes"]),
             "empty, duplicate or unknown class")
     require(sorted(run["keys"]) == [item["number"] for item in roles], "roster mismatch")
@@ -409,6 +449,11 @@ def corruptions(run):
     yield "duplicated_roster", ("keys",), run["keys"] + [role["number"]]
     yield "post_window_contact", contact + ("received_ns",), role["end_ns"] + 1
     yield "unobserved_reference", sample + ("baseline",), "prior_ack"
+    if "actor" in role:
+        yield "bad_initial_actor", first + ("actor", "serial"), -1
+        yield "mutated_initial_mp", first + ("actor", "mp"), role["actor"]["mp"] + 1
+        yield "unbound_actor_payload", first + ("actor", "sha256"), "00" * 32
+        yield "unbound_actor_resource", first + ("actor", "scalar"), "00" * 44
     yield "false_mp_replenishment", sample + ("before",), cast0["before"] + 1
     yield "unmatched_zero_cost", sample + ("projected_cost",), cast0["projected_cost"] + 1
     yield "invalid_mp_receipt", sample + ("reply",), "00" * 24
@@ -483,12 +528,15 @@ def main():
     producers = originals if originals.is_dir() else Path(__file__).resolve().parent
     for key, name in (("observer", "observe"), ("opening_module", "opening")):
         require(file_hash(producers / ("zenith_combat_" + name + ".py")) == run[key], "producer changed")
+    if "actor_source" in run:
+        require(file_hash(producers / "zenith_combat_clear.py") == run["actor_source"], "actor parser changed")
     verified_npcs = verify_entities(root, run)
     report = validate(run, catalog, equipment, flags)
     report["npc_classification"] = verified_npcs
     report["reviewer_sha256"] = file_hash(Path(__file__))
     report["notes"] = [
-        "First MP basis is displayed MaxMp; subsequent debits use prior MP receipts.",
+        ("First MP basis is the selected actor's 0x1DD9 current MP; later debits use previous receipts."
+         if "actor_source" in run else "First MP basis is displayed MaxMp; later debits use previous receipts."),
         "An unverified script condition means accepted here, not guaranteed by native animation or script.",
         "Raw server damage includes overkill. Actual HP loss uses paired HP receipts and server logs.",
         "Tutorial stages are different; first-entry panels and levels are not normalized.",

@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 
 from zenith_records import quantiles, timing
+import zenith_stages_binding as binding
 from zenith_stages_verify import JAVA_TEST, ROOT, digest, save
 
 ENTRY = "org.jfzr.world.stage.StageRoomIntegrationRegression"
@@ -54,12 +55,13 @@ def run(args, output, work):
     with path.open("wb") as log:
         subprocess.run(command, cwd=work, check=True, stdout=log, stderr=subprocess.STDOUT)
     labels = ("SCRIPT_OBJECT ", "PORTAL ", "LOCATION ", "OPENING_BOSS ", "TWO_STEP ", "QUEST_GATE ",
-              "TIME_GATE ", "EXECUTOR_COMPARISON ", "ROOM_INTEGRATION ")
+              "TIME_GATE ", "EXECUTOR_COMPARISON ", "INDEXED_F704 stage=RgEx_Village04 ",
+              "INDEXED_F704 stage=Ep01Stage01 ", "TOWER_PROJECTION ", "ROOM_INTEGRATION ")
     lines = path.read_text(encoding="utf-8").splitlines()
     summary = [line for line in lines if line.startswith(labels)]
     if len(summary) != len(labels) or "passed=true" not in summary[-1]:
         raise AssertionError("Incomplete stage room regression")
-    if tuple(line.split()[0] + " " for line in summary) != labels:
+    if not all(line.startswith(tag) for line, tag in zip(summary, labels, strict=True)):
         raise AssertionError("Missing or repeated case in " + str(path))
     print("\n".join(summary), flush=True)
     return dispatch(lines), summary
@@ -95,6 +97,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     receipts = {}
     raw = defaultdict(list)
+    tools = binding.tests()
     jar_hash = digest(args.jar)
     for index in range(args.runs):
         target = output / ("cold-%02d" % (index + 1))
@@ -106,13 +109,14 @@ def main():
         receipts[target.name] = dict(summary=summary, log_sha256=digest(target / "integration.log"))
         for name, record in samples.items():
             raw[name].append(record)
+    save(output / "binding.json", binding.bind(args.jar, tools))
     distributions = {name: timing(records) for name, records in raw.items()}
     if not all(result["passed"] for result in distributions.values()):
         raise ValueError("Incomplete independent dispatch trials")
     save(output / "raw_ns.json", raw)
     save(output / "room.json", dict(test_jar_sha256=jar_hash, channel="embedded", hp_input="synthetic",
                                     timing_scope="checked_request_through_local_drain", trials=receipts,
-                                    timing=distributions))
+                                    binding_sha256=digest(output / "binding.json"), timing=distributions))
 
 
 if __name__ == "__main__":

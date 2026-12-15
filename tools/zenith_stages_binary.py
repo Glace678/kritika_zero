@@ -8,9 +8,12 @@ from pathlib import Path
 import sqlite3
 import struct
 
+from zenith_stages_graph import Trace
+
 
 class Cursor:
-    def __init__(self, blob):
+    def __init__(self, blob, trace=None):
+        self.trace = trace
         self.blob = memoryview(blob)
         self.position = 0
         self.hash = sha256()
@@ -48,13 +51,15 @@ class Cursor:
         return [self.text() for _ in range(self.count())]
 
     def record(self, *columns):
+        if self.trace is not None:
+            self.trace.record(*columns)
         for field in columns:
             self.hash.update(str(field).encode("utf-8") + b"\0")
         self.hash.update(b"\n")
 
 
-def fingerprint(blob, key):
-    head = Cursor(blob)
+def fingerprint(blob, key, trace=None):
+    head = Cursor(blob, trace)
     kind, name = head.text(), head.text()
     computed = 0
     for part, in struct.iter_unpack("<H", name.encode("utf-16-le")):
@@ -237,7 +242,7 @@ def events(cur):
     return signals, specific, cur.text()
 
 
-def native_manifest(resources: Path):
+def native_manifest(resources: Path, graphs=None):
     relative = Path("Common/Database/Sdb/StageList.db")
     source = resources / relative
     if not source.is_file():
@@ -246,10 +251,13 @@ def native_manifest(resources: Path):
     results = {}
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         for key, blob in connection.execute("SELECT Hash,SerializedBinary FROM StageList"):
-            name, digest = fingerprint(blob, key)
+            trace = Trace() if graphs is not None else None
+            name, digest = fingerprint(blob, key, trace)
             if name in results:
                 raise ValueError("Duplicate native stage ID: " + name)
             results[name] = digest
+            if trace is not None:
+                graphs[name] = trace.graph
     if not results:
         raise ValueError("Missing native stage rows")
     return results

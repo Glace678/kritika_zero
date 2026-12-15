@@ -34,8 +34,17 @@ final class StageTestDatabase implements AutoCloseable {
       sql.execute("CREATE TEMP TABLE Sector AS SELECT row_id, _parent_table, _parent_row_id, Id, "
           + "SectorPath FROM reference.Sector");
       sql.execute("CREATE TEMP TABLE PopInfo AS SELECT _parent_table, _parent_type, _parent_row_id, "
-          + "_ordinal, NpcId, Position, Direction, LocationId, TeamId, DefaultActionId FROM reference.PopInfo "
-          + "WHERE _parent_table='Sector'");
+          + "_ordinal, NpcId, Position, Direction, LocationId, TeamId, DefaultActionId FROM reference.PopInfo");
+      sql.execute("CREATE TEMP TABLE AdditionalNpcPopInfosType AS SELECT row_id, _ordinal, _parent_table, "
+          + "_parent_row_id, _parent_type FROM reference.AdditionalNpcPopInfosType");
+      sql.execute("CREATE TEMP TABLE AdditionalNpcPopInfo AS SELECT row_id, _ordinal, _parent_table, "
+          + "_parent_row_id, _parent_type, Repeat_Count, Repeat_Interval, Condition_DestroyedNpcId "
+          + "FROM reference.AdditionalNpcPopInfo");
+      sql.execute("CREATE TEMP TABLE PopGroupInfo AS SELECT row_id, _ordinal, _parent_table, "
+          + "_parent_row_id, _parent_type, RateValue FROM reference.PopGroupInfo");
+      sql.execute("CREATE INDEX temp.wave_group_parent ON AdditionalNpcPopInfosType(_parent_row_id)");
+      sql.execute("CREATE INDEX temp.wave_info_parent ON AdditionalNpcPopInfo(_parent_table,_parent_row_id)");
+      sql.execute("CREATE INDEX temp.wave_pool_parent ON PopGroupInfo(_parent_row_id)");
       sql.execute("CREATE TABLE gameplay_setting AS SELECT key,value FROM reference.gameplay_setting "
           + "WHERE key='warp_spawn_margin'");
       sql.execute("CREATE TEMP TABLE LocationConditionInfo AS SELECT * FROM reference.LocationConditionInfo");

@@ -125,7 +125,7 @@ def headroom(work):
     available = fs.f_bavail * fs.f_frsize
     memory = Path("/proc/meminfo").read_text(encoding="utf-8").splitlines()
     free = next(int(line.split()[1]) * 1024 for line in memory if line.startswith("MemAvailable:"))
-    require(available >= 2_500_000_000 and free >= 2_000_000_000, "resource margin too low")
+    require(available >= 4608 * 1024 * 1024 and free >= 2_000_000_000, "resource margin too low")
     return dict(available_bytes=available, mem_available_bytes=free, heap_limit_mib=512, concurrent_entry_limit=2)
 
 
@@ -141,6 +141,7 @@ def run(root, work, jar, keys, workers, opening26, observe60):
     record["headroom"] = headroom(work)
     if observe60:
         record["observer"] = file_hash(directory / "zenith_combat_observe.py")
+        record["actor_source"] = file_hash(directory / "zenith_combat_clear.py")
     if opening26 or observe60:
         record["opening_module"] = file_hash(directory / "zenith_combat_opening.py")
     instance = None

@@ -74,7 +74,13 @@ public final class NpcCombatStatsResolver {
   private Optional<Stats> read(String id) {
     String sql =
         """
-             WITH choices AS (
+             SELECT n.ClassType,c.rank,n.Level,n.DeltaLevel,n.RaceId,
+                    COALESCE(od.absolute_hp,d.absolute_hp) AS absolute,
+                    COALESCE(od.hp_rate,d.hp_rate,1) AS hp_factor,
+                    COALESCE(od.little_hp,d.little_hp,0) AS little,
+                    COALESCE(r.hp_rate,1) AS race_hp, n.src_file, c.base,
+                    (SELECT src_file FROM RaceInfo WHERE Id=n.RaceId ORDER BY row_id LIMIT 1) AS race_source, n.Unhitable
+             FROM (
                SELECT n.row_id AS rid,n.Id AS base,n.Rank AS rank,0 AS priority
                  FROM Npc n WHERE n.Id=? AND COALESCE(n._parent_type,'')=''
                UNION ALL
@@ -82,14 +88,7 @@ public final class NpcCombatStatsResolver {
                  FROM NamedNpc a JOIN Npc n ON n.Id=a.BaseNpcId AND COALESCE(n._parent_type,'')='' WHERE a.Id=?
                UNION ALL
                SELECT n.row_id,n.Id,n.Rank,2 FROM Npc n WHERE n.Id=?
-             )
-             SELECT n.ClassType,c.rank,n.Level,n.DeltaLevel,n.RaceId,
-                    COALESCE(od.absolute_hp,d.absolute_hp) AS absolute,
-                    COALESCE(od.hp_rate,d.hp_rate,1) AS hp_factor,
-                    COALESCE(od.little_hp,d.little_hp,0) AS little,
-                    COALESCE(r.hp_rate,1) AS race_hp, n.src_file, c.base,
-                    (SELECT src_file FROM RaceInfo WHERE Id=n.RaceId ORDER BY row_id LIMIT 1) AS race_source, n.Unhitable
-             FROM choices c JOIN Npc n ON n.row_id=c.rid
+             ) c JOIN Npc n ON n.row_id=c.rid
              LEFT JOIN npc_vital_default od ON od.npc_id=?
              LEFT JOIN npc_vital_default d ON d.npc_id=c.base
              LEFT JOIN npc_vital_race r ON r.race_id=n.RaceId ORDER BY c.priority,n.row_id LIMIT 1
