@@ -704,6 +704,10 @@ public final class P12DeepeningRegression {
 
   private static void verifyStockConcurrencyAndMasterRollback(Database database) throws Exception {
     Session alice = makeSession(101, 1010, "Alice");
+    alice.accountId(1L);
+    String effectId = "DoubleSlash_Increase_Skill_Damage";
+    new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database))
+        .upsertProgressionState(101, "ability_points", effectId, 40);
     ExecutorService pool = Executors.newFixedThreadPool(8);
     List<Future<?>> tasks = new ArrayList<>();
     for (int worker = 0; worker < 8; worker++) {
@@ -714,7 +718,7 @@ public final class P12DeepeningRegression {
                   P12WaveRouter.dispatch(
                       database,
                       alice,
-                      new Packet(P12ProgressionMiscService.OP_UPGRADE_ABILITY, new byte[0]),
+                      new Packet(P12ProgressionMiscService.OP_UPGRADE_ABILITY, RoleListBuilder.wstr(effectId)),
                       p -> {});
                 }
               }));

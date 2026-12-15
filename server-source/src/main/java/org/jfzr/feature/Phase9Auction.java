@@ -1,9 +1,17 @@
+/*
+ * 【模块职责】对照真实材料目录完成挂牌和查询，委托单账本处理玩家拍卖托管。
+ * 【上游入口与下游输出】由 Phase9Expansion.trade 接收 0x7373、0x9E6C、0x3356；返回玩家订单结果。
+ * 【线程模型与不变量】使用原 P9 写连接；完整库存模式不再把已售材料记入影子货物表。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】新增材料资格时复测 ZenithLedgerRegression 以及 Phase9RoundTwoRegression。
+ */
 package org.jfzr.feature;
 
 import static org.jfzr.feature.Phase9Endgame.*;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.protocol.Phase9Wire.Request;
+import org.jfzr.economy.zenith.AuctionEscrow;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.util.InventoryTabIndex;
 
 /** Prices and quantities come only from the local exchange. No payment or external service. */
@@ -66,6 +74,25 @@ final class Phase9Auction {
     }
   }
 
+  static boolean usesStock(Connection connection) throws SQLException {
+    return AuctionEscrow.useStock(connection);
+  }
+
+  int stockTrade(Connection connection, Request request) throws Exception {
+    try {
+      int opcode = request.shape().opcode();
+      if (opcode == 0x7373) {
+        return register(connection, request);
+      }
+      long oid = request.oid(0);
+      require(oid < 0 && oid != Long.MIN_VALUE && (opcode == 0x9E6C || opcode == 0x3356));
+      boolean cancel = opcode == 0x9E6C;
+      return AuctionEscrow.settle(connection, owner, -oid, cancel ? 0 : request.i(1), now, cancel);
+    } catch (BusinessRejectionException rejected) {
+      throw new IllegalArgumentException("Auction settlement refused", rejected);
+    }
+  }
+
   int register(Connection connection, Request request) throws Exception {
     int n = request.i(5), period = request.i(4);
     long price = request.oid(3);
@@ -75,6 +102,10 @@ final class Phase9Auction {
         currentEntry.qty() >= n
             && one(connection, "SELECT count(*) FROM p9_trades WHERE owner=? AND qty>0", owner)
                 < 32);
+    long duration = new long[] {86400, 172800, 259200}[period];
+    if (usesStock(connection)) {
+      return AuctionEscrow.register(connection, owner, currentEntry.row(), n, price, Math.addExact(now, duration));
+    }
     // Name is display metadata, never inventory authority. Restrict listings to fungible unbound
     // materials.
     if (n == currentEntry.qty()) {
@@ -98,7 +129,6 @@ final class Phase9Auction {
                   currentEntry.qty())
               == 1);
     }
-    long duration = new long[] {86400, 172800, 259200}[period];
     return exec(
         connection,
         "INSERT INTO p9_trades(owner,item,qty,price,expires) VALUES(?,?,?,?,?)",

@@ -1,3 +1,7 @@
+// 【模块职责】执行第十二期兼容路由，区分离线编解码和线上权威回执。
+// 【上游入口与下游输出】由 GameHandler 派发，写入 P12WaveStateDao，真实网络只发有依据的业务结果。
+// 【线程模型与不变量】事件循环不共享可变包体；拒发仍记审计，不把未知战局改写为胜利。
+// 【安全修改指南（供人类与轻量 AI 阅读）】修改消息结算时复测 P12AllWavesRegression 和无结果的在线回包。
 package org.jfzr.feature;
 
 import io.netty.channel.Channel;
@@ -221,6 +225,12 @@ public final class P12WaveRouter {
         routeSchema.c2sOpcode(),
         routeSchema.s2cOpcode(),
         packet.bodyLength());
+    // Offline schema inspection serializes even an empty request. A live client must never see
+    // unverified outcomes of a match where the native reply has no explicit failure field.
+    boolean unresolved = Boolean.TRUE.equals(overrides.get("zenith.suppressUnresolvedReply"));
+    if (unresolved && clientSession.channel() != null) {
+      return true;
+    }
     if (routeSchema.emitsReply() && replySink != null) {
       Packet replyPacket = P12BinaryWireCodec.encodeReply(routeSchema, overrides);
       replySink.accept(replyPacket);

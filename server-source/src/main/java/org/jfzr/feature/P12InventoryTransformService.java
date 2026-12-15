@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】处理背包、商店与道具请求，批量出售按真实页签、槽和数量结算。
+ * 【上游入口与下游输出】P12EconomyService 分发 0xFA1F 至库存事务，0xC452 校验已持有宠物食品后才返回 0xE215。
+ * 【线程模型与不变量】网络线程解析完整请求，库存和设置检查交给 WAL；损坏数组不得降级为单槽出售。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】新增食物先核实静态分类，运行 ZenithLedgerRegression 的误售与异主反例。
+ */
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;
@@ -5,6 +11,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.zenith.EconomyEnvelope;
+import org.jfzr.economy.zenith.PetFoodSelection;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -72,7 +80,7 @@ public final class P12InventoryTransformService {
       return true;
     }
     if ("ShopSystem".equals(systemName)) {
-      handleShop(stateDao, characterId, packet, overrides);
+      handleShop(stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if ("ItemTransformSystem".equals(systemName)) {
@@ -87,7 +95,8 @@ public final class P12InventoryTransformService {
   }
 
   private static void handleShop(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao, int characterId, Session clientSession,
+      Packet packet, Map<String, Object> overrides) {
     int opcode = packet.opcode();
     boolean shopSafe = P12EconomyService.enforceRuntimeArbitrageGuard(stateDao);
     if (!shopSafe) {
@@ -114,7 +123,14 @@ public final class P12InventoryTransformService {
       return;
     }
     if (opcode == OP_SHOP_SELL_ITEMS) {
-      List<P12StockSaveBridge.SellItemRequest> items = decodeSellItemsRequests(packet.body());
+      if (clientSession.channel() != null && P12StockSaveBridge.isEnabled()
+          && !P12StockSaveBridge.hasStockOwner(stateDao, characterId)) {
+        overrides.put("Result", 1);
+        return;
+      }
+      int minimum = clientSession.channel() == null ? 4 : 28;
+      byte[] payload = EconomyEnvelope.body(clientSession, packet, minimum, 12 + MAX_SELL_BATCH * 16);
+      List<P12StockSaveBridge.SellItemRequest> items = decodeSellItemsRequests(payload);
       P12StockSaveBridge.StockActionResult stock =
           P12StockSaveBridge.sellInventoryItemsAtomic(stateDao, characterId, items);
       if (stock.rejected()) {
@@ -283,10 +299,15 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_SET_AUTO_PET_FOOD) {
-      String foodId = tryReadWideStringAt(packet.body(), 0);
-      String safeFood = foodId.isEmpty() ? "PetFood_Basic" : foodId;
-      overrides.put("PetFoodItemId", safeFood);
-      stateDao.upsertProgressionState(characterId, "auto_pet_food", safeFood, 100);
+      byte[] payload = EconomyEnvelope.body(clientSession, packet, 6, 516);
+      String foodId = tryReadWideStringAt(payload, 0);
+      if (foodId.isEmpty() || payload.length != foodId.length() * 2 + 4
+          || readI16(payload, payload.length - 2) != 0 || !PetFoodSelection.select(stateDao, characterId, foodId)) {
+        overrides.put("Result", 1);
+        overrides.put("PetFoodItemId", "");
+      } else {
+        overrides.put("PetFoodItemId", foodId);
+      }
       return true;
     }
     if (opcode == OP_SEND_PARCEL_BOX || opcode == OP_SUMMON_NPC_PREPARE || opcode == OP_EXP_SUPPORT_ITEM) {
@@ -308,18 +329,21 @@ public final class P12InventoryTransformService {
     if (body == null || body.length < 4) {
       return List.of();
     }
-    if (body.length < 12) {
+    if (body.length == 4) {
       return List.of(new P12StockSaveBridge.SellItemRequest(-1, readInt(body, 0), 0));
+    }
+    if (body.length < 28) {
+      return List.of();
     }
     PacketReader reader = new PacketReader(body);
     reader.u32();
     int itemsTag = reader.u16();
     int itemsType = reader.u16();
     if (itemsTag != TAG_ITEMS || itemsType != P12BinaryWireCodec.ARRAY_TYPE_TAG) {
-      return List.of(new P12StockSaveBridge.SellItemRequest(-1, readInt(body, 0), 0));
+      return List.of();
     }
     long count = reader.u32();
-    if (count <= 0L || count > MAX_SELL_BATCH || count * 16L > reader.remaining()) {
+    if (count <= 0L || count > MAX_SELL_BATCH || count * 16L != reader.remaining()) {
       return List.of();
     }
     List<P12StockSaveBridge.SellItemRequest> requests = new ArrayList<>((int) count);

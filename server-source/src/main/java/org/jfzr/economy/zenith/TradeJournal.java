@@ -1,0 +1,121 @@
+/*
+ * 【模块职责】核对双方封单、全额入托管、净额出托管和钻石手续费，禁止重复结算。
+ * 【上游入口与下游输出】交易 0x5005 调用，读取 p12_trade_escrow 并在钱包写回后核对双录流水。
+ * 【线程模型与不变量】同一写事务下两方都先足额出资，托管尾数必须严格为零。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整税率时同时修改付款与余额验证，运行 ZenithLedgerRegression 交换及拒绝用例。
+ */
+package org.jfzr.economy.zenith;
+
+import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.player;
+import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.Set;
+import java.util.Map;
+import java.util.stream.Collectors;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.feature.P12SocialService.TradeEscrowState;
+
+public final class TradeJournal {
+  private final UnifiedGameLedgerRepository ledger;
+  private final String escrow;
+  private final TradeEscrowState trade;
+  private final Map<Long, Integer> quantities;
+
+  public TradeJournal(Connection connection, TradeEscrowState before, TradeEscrowState after,
+      Map<Long, Integer> quantities)
+      throws SQLException {
+    boolean empty = before.itemsA().isEmpty() && before.itemsB().isEmpty() && before.gold() == 0
+        && before.partnerGold() == 0 && before.dia() == 0 && before.partnerDia() == 0;
+    if (empty || !matches(before, after)) {
+      throw new BusinessRejectionException("Settlement does not correspond to locked offer");
+    }
+    String query = """
+        SELECT count(*) FROM p12_trade_escrow WHERE trade_id=? AND state='LOCKED'
+          AND initiator_id=? AND partner_id=? AND gold_a=? AND gold_b=? AND items_a=? AND items_b=?
+        """;
+    if (scalar(connection, query, before.tradeId(), before.initiatorId(), before.partnerId(),
+        before.gold(), before.partnerGold(), ids(before.itemsA()), ids(before.itemsB())) != 1) {
+      throw new BusinessRejectionException("Offer not locked or changed");
+    }
+    trade = before;
+    this.quantities = quantities;
+    escrow = "trade:" + before.tradeId();
+    ledger = new UnifiedGameLedgerRepository(connection, 0x5005, escrow);
+  }
+
+  public static String ids(Set<Long> values) {
+    return values.stream().sorted().map(String::valueOf).collect(Collectors.joining(","));
+  }
+
+  private static boolean matches(TradeEscrowState before, TradeEscrowState after) {
+    return "LOCKED".equals(before.status()) && "COMMITTED".equals(after.status())
+        && before.tradeId().equals(after.tradeId())
+        && before.initiatorId() == after.initiatorId() && before.partnerId() == after.partnerId()
+        && before.itemsA().equals(after.itemsB()) && before.itemsB().equals(after.itemsA())
+        && before.gold() == after.partnerGold() && before.partnerGold() == after.gold()
+        && before.dia() == after.partnerDia() && before.partnerDia() == after.dia()
+        && before.initiatorId() != before.partnerId();
+  }
+
+  public void wallet(
+      Connection connection, long[] walletA, long[] walletB, long[] afterA, long[] afterB)
+      throws SQLException {
+    StockIdentity.assertWallet(connection, trade.initiatorId(), afterA[0], afterA[1]);
+    StockIdentity.assertWallet(connection, trade.partnerId(), afterB[0], afterB[1]);
+    settle("GOLD", trade.gold(), trade.partnerGold(), walletA[0], walletB[0], afterA[0], afterB[0]);
+    settle("DIA", trade.dia(), trade.partnerDia(), walletA[1], walletB[1], afterA[1], afterB[1]);
+  }
+
+  private void settle(
+      String asset, long a, long b, long startA, long startB, long endA, long endB) throws SQLException {
+    String source = player(trade.initiatorId());
+    String partner = player(trade.partnerId());
+    long netA = "DIA".equals(asset) ? a - a / 20 : a;
+    long netB = "DIA".equals(asset) ? b - b / 20 : b;
+    if (startA - a + netB != endA || startB - b + netA != endB) {
+      throw new BusinessRejectionException("Unbalanced trade");
+    }
+    if (a > 0) {
+      ledger.transfer(source, escrow, asset, 0, a, startA - a, a);
+    }
+    if (b > 0) {
+      ledger.transfer(partner, escrow, asset, 0, b, startB - b, a + b);
+    }
+    long fees = a + b - netA - netB;
+    if (netA > 0) {
+      ledger.transfer(escrow, partner, asset, 0, netA, netB + fees, endB);
+    }
+    if (netB > 0) {
+      ledger.transfer(escrow, source, asset, 0, netB, fees, endA);
+    }
+    if (fees > 0) {
+      ledger.fee(escrow, fees);
+    }
+  }
+
+  public void move(Connection connection, long from, long to, long row, long uid) throws SQLException {
+    String sql = "SELECT item_id,stack_count FROM character_inventory WHERE id=? AND character_id=?";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, row);
+      statement.setLong(2, to);
+      try (var result = statement.executeQuery()) {
+        if (!result.next()) {
+          throw new BusinessRejectionException("Missing transferred item");
+        }
+        String definition = result.getString(1);
+        int qty = result.getInt(2);
+        if (quantities != null && quantities.getOrDefault(uid, -1) != qty) {
+          throw new BusinessRejectionException("Trade quantity no longer matches the offered stack");
+        }
+        StockIdentity.assertStack(connection, to, uid, definition, qty);
+        ledger.transfer(player(from), player(to), UnifiedGameLedgerRepository.item(definition), uid, qty, 0, qty);
+      }
+    }
+    if (StockIdentity.table(connection, "solo_enhance_blessing")) {
+      UnifiedGameLedgerRepository.update(connection,
+          "UPDATE solo_enhance_blessing SET character_id=? WHERE instance_id=? AND character_id=?", to, row, from);
+    }
+  }
+}

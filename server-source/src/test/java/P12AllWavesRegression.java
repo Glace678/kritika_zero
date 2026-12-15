@@ -67,6 +67,118 @@ public final class P12AllWavesRegression {
     return clientSession;
   }
 
+  // 仅为隔离回归建立真实类型的公开身份投影，不载入存档或帐号凭证。
+  private static void seedFriendDirectory(Database database) throws Exception {
+    try (Connection connection = database.open();
+        Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT NOT NULL UNIQUE)");
+      statement.execute("CREATE TABLE character_tutorial_state(character_id INTEGER NOT NULL,"
+          + "tutorial_id TEXT NOT NULL,PRIMARY KEY(character_id,tutorial_id))");
+      statement.execute("INSERT INTO character_tutorial_state VALUES(7001,'TUT_COMBAT_01')");
+      statement.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,"
+          + "name TEXT,level INTEGER,delete_at TEXT)");
+      statement.execute("INSERT INTO account VALUES (42014002,'AetherTester'),(998877,'BestPal'),"
+          + "(998878,'SoulMate'),(998879,'AetherAlly'),(998880,'Spammer')");
+      statement.execute("INSERT INTO game_character VALUES (7001,42014002,'AetherTester',39,NULL),"
+          + "(7002,998877,'BestPal',33,NULL),(7003,998878,'SoulMate',34,NULL),"
+          + "(7004,998879,'AetherAlly',35,NULL),(7005,998880,'Spammer',36,NULL)");
+    }
+  }
+
+  private static void verifyFriendDirectory(Path path) throws Exception {
+    try (Database directory = new Database(path.toString())) {
+      try {
+        seedFriendDirectory(directory);
+        Session actor = makeSession(7001, 42001, "AetherTester");
+        actor.accountId(42014002L);
+        verifyFriendIdentities(directory, actor);
+        verifyTutorialIdentity(directory, actor);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(directory);
+      }
+    } finally {
+      Files.deleteIfExists(path);
+      Files.deleteIfExists(Path.of(path + "-wal"));
+      Files.deleteIfExists(Path.of(path + "-shm"));
+    }
+  }
+
+  private static void verifyTutorialIdentity(Database database, Session clientSession) {
+    List<Packet> sink = new ArrayList<>();
+    byte[] tutBody =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr("AetherTester"))
+            .bytes(RoleListBuilder.wstr("TUT_COMBAT_01"))
+            .toByteArray();
+    P12WaveRouter.dispatch(
+        database, clientSession, new Packet(P12EventSessionService.OP_REMOVE_TUTORIAL, tutBody), sink::add);
+    Map<String, Object> decTut =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12EventSessionService.OP_REMOVE_TUTORIAL), sink.get(0).body());
+    check("TUT_COMBAT_01".equals(decTut.get("TutorialId")), "0x136A RemoveTutorial second wstring decoded");
+  }
+
+  private static void verifyFriendIdentities(Database database, Session clientSession) {
+    int characterId = clientSession.characterId();
+    List<Packet> sink = new ArrayList<>();
+    P12WaveRouter.dispatch(
+        database,
+        clientSession,
+        new Packet(
+            P12SocialService.OP_ADD_FRIEND,
+            new PacketWriter()
+                .bytes(RoleListBuilder.wstr("AetherAlly"))
+                .bytes(RoleListBuilder.wstr("AetherTester"))
+                .toByteArray()),
+        sink::add);
+    Map<String, Object> addFriend =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12SocialService.OP_ADD_FRIEND), sink.get(0).body());
+    String expectedApplyHdr =
+        OpcodeHash.hash16("FriendApply") + ":" + OpcodeHash.hash16("Apple::FriendApplyInfo");
+    check(expectedApplyHdr.equals(addFriend.get("FriendApply")), "AddFriend Apple::FriendApplyInfo");
+    check("AetherAlly".equals(addFriend.get("CharacterName")), "FriendApplyInfo CharacterName set");
+
+    sink.clear();
+    P12WaveRouter.dispatch(
+        database,
+        clientSession,
+        new Packet(P12SocialService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Spammer")),
+        sink::add);
+    Map<String, Object> block =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12SocialService.OP_ADD_BLOCKING), sink.get(0).body());
+    String expectedBlockHdr =
+        OpcodeHash.hash16("BlockingInfo") + ":" + OpcodeHash.hash16("Apple::BlockingInfo");
+    check(expectedBlockHdr.equals(block.get("BlockingInfo")), "BlockingInfo struct header");
+
+    sink.clear();
+    P12WaveStateDao stateDao = new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+    P12WaveRouter.dispatch(
+        database,
+        clientSession,
+        new Packet(
+            P12FriendMentorService.OP_ADD_BEST_FRIEND,
+            new PacketWriter().bytes(RoleListBuilder.wstr("SoulMate")).u64(998878L).toByteArray()),
+        sink::add);
+    check(
+        "BEST_FRIEND".equals(stateDao.loadFriendRelations(characterId).get("SoulMate")),
+        "Wave 3 BestFriend persisted");
+
+    sink.clear();
+    byte[] bfBody = new PacketWriter().u32(2).u64(998877L).bytes(RoleListBuilder.wstr("BestPal")).toByteArray();
+    P12WaveRouter.dispatch(
+        database, clientSession, new Packet(P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, bfBody), sink::add);
+    Map<String, Object> decBf =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND), sink.get(0).body());
+    check(
+        ((Number) decBf.get("AcceptType")).intValue() == 2
+            && ((Number) decBf.get("TargetOidAccount")).longValue() == 998877L
+            && "BestPal".equals(decBf.get("TargetAccountId")),
+        "0xA682 ResponseAddBestFriend offsets 0/4/12 decoded");
+  }
+
   private static void verifyAll482Routes(Database database, Session clientSession) {
     int replyCount = 0;
     int statefulCount = 0;
@@ -143,33 +255,6 @@ public final class P12AllWavesRegression {
 
   private static void verifyBinaryFixedStructs(Database database, Session clientSession) {
     List<Packet> sink = new ArrayList<>();
-    P12WaveRouter.dispatch(
-        database,
-        clientSession,
-        new Packet(P12SocialService.OP_ADD_FRIEND, RoleListBuilder.wstr("AetherAlly")),
-        sink::add);
-    Map<String, Object> addFriend =
-        P12BinaryWireCodec.decodeReply(
-            P12BinaryWireCodec.route(P12SocialService.OP_ADD_FRIEND), sink.get(0).body());
-    String expectedApplyHdr =
-        OpcodeHash.hash16("FriendApply") + ":" + OpcodeHash.hash16("Apple::FriendApplyInfo");
-    check(expectedApplyHdr.equals(addFriend.get("FriendApply")), "AddFriend Apple::FriendApplyInfo");
-    check("AetherAlly".equals(addFriend.get("CharacterName")), "FriendApplyInfo CharacterName set");
-
-    sink.clear();
-    P12WaveRouter.dispatch(
-        database,
-        clientSession,
-        new Packet(P12SocialService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Spammer")),
-        sink::add);
-    Map<String, Object> block =
-        P12BinaryWireCodec.decodeReply(
-            P12BinaryWireCodec.route(P12SocialService.OP_ADD_BLOCKING), sink.get(0).body());
-    String expectedBlockHdr =
-        OpcodeHash.hash16("BlockingInfo") + ":" + OpcodeHash.hash16("Apple::BlockingInfo");
-    check(expectedBlockHdr.equals(block.get("BlockingInfo")), "BlockingInfo struct header");
-
-    sink.clear();
     P12WaveRouter.dispatch(
         database,
         clientSession,
@@ -535,15 +620,6 @@ public final class P12AllWavesRegression {
     P12WaveRouter.dispatch(
         database,
         clientSession,
-        new Packet(P12FriendMentorService.OP_ADD_BEST_FRIEND, RoleListBuilder.wstr("SoulMate")),
-        sink::add);
-    check(
-        "BEST_FRIEND".equals(stateDao.loadFriendRelations(characterId).get("SoulMate")),
-        "Wave 3 BestFriend persisted");
-
-    P12WaveRouter.dispatch(
-        database,
-        clientSession,
         new Packet(P12SocialService.OP_PARTY_MINIGAME_START, new byte[0]),
         sink::add);
     check(stateDao.countTableRows("p12_party_roster", characterId) >= 1, "Wave 3 party roster persisted");
@@ -633,32 +709,6 @@ public final class P12AllWavesRegression {
   private static void verifyBinaryC2sWireDecodersWave3To5(
       Database database, Session clientSession, P12WaveStateDao stateDao) {
     List<Packet> sink = new ArrayList<>();
-    byte[] bfBody = new PacketWriter().u32(2).u64(998877L).bytes(RoleListBuilder.wstr("BestPal")).toByteArray();
-    P12WaveRouter.dispatch(
-        database, clientSession, new Packet(P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, bfBody), sink::add);
-    Map<String, Object> decBf =
-        P12BinaryWireCodec.decodeReply(
-            P12BinaryWireCodec.route(P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND), sink.get(0).body());
-    check(
-        ((Number) decBf.get("AcceptType")).intValue() == 2
-            && ((Number) decBf.get("TargetOidAccount")).longValue() == 998877L
-            && "BestPal".equals(decBf.get("TargetAccountId")),
-        "0xA682 ResponseAddBestFriend offsets 0/4/12 decoded");
-
-    sink.clear();
-    byte[] tutBody =
-        new PacketWriter()
-            .bytes(RoleListBuilder.wstr("HeroA"))
-            .bytes(RoleListBuilder.wstr("TUT_COMBAT_01"))
-            .toByteArray();
-    P12WaveRouter.dispatch(
-        database, clientSession, new Packet(P12EventSessionService.OP_REMOVE_TUTORIAL, tutBody), sink::add);
-    Map<String, Object> decTut =
-        P12BinaryWireCodec.decodeReply(
-            P12BinaryWireCodec.route(P12EventSessionService.OP_REMOVE_TUTORIAL), sink.get(0).body());
-    check("TUT_COMBAT_01".equals(decTut.get("TutorialId")), "0x136A RemoveTutorial second wstring decoded");
-
-    sink.clear();
     byte[] presentBody = new PacketWriter().u64(556677L).u32(3).toByteArray();
     P12WaveRouter.dispatch(
         database,
@@ -871,6 +921,7 @@ public final class P12AllWavesRegression {
     Database database = new Database(dbPath.toString());
     try {
       Session clientSession = makeSession(7001, 42001, "AetherTester");
+      verifyFriendDirectory(tempDir.resolve("friends.db"));
       verifyAll482Routes(database, clientSession);
       verifyAll904S2cCatalog();
       verifyBinaryFixedStructs(database, clientSession);

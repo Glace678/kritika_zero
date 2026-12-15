@@ -1,6 +1,12 @@
+// 【模块职责】注册原有角色设置、每日任务、称号及只读查询。
+// 【上游入口与下游输出】游戏分派表 → 选定操作；handle 仅供原测试与旧调用点兼容。
+// 【线程模型与不变量】注册阶段绑定一次，事件阶段同一编号只执行一个处理器。
+// 【安全修改指南（供人类与轻量 AI 阅读）】更改编号先校验原始线格式，运行 ZenithDispatchRegression 与 Phase8PlayabilityRegression。
 package org.jfzr.feature;
 
 import org.jfzr.game.GameContext;
+import org.jfzr.gateway.RequestGroup;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
 import org.jfzr.protocol.EquipmentVisibilityUplink;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -13,37 +19,60 @@ public final class P4FeatureRouter {
 
   private P4FeatureRouter() {}
 
-  public static boolean handle(GameContext context, Session session, Packet packet) {
-    int opcode = packet.opcode();
-    try {
-      if (opcode == 0xf969) {
-        context.loginFrames().updateAccountOption(session, packet);
-        return true;
-      }
-      if (opcode == 0x80ea) {
-        context.sendPacket(session, context.loginFrames().requestedAccountOption(session, packet));
-        return true;
-      }
-      if (opcode == 0x78a0) {
-        if (WearSync.selected(context, session)) {
-          WearPreferences.setHidden(
-              context.database(), session.characterId(), EquipmentVisibilityUplink.decode(packet));
-          var player = context.characters().findById(session.characterId());
-          var frames = new org.jfzr.protocol.RoleBusinessFrames(context);
-          var snapshot = frames.snapshot(session.account(), player, session.villageEntry());
-          context.sendPacket(session, frames.byOpcode(snapshot, 15724));
-          WearSync.publish(context, session);
-        }
-        return true;
-      }
-      return DailyMissionSync.tryHandle(context, session, packet)
-          || TitleSelectionSync.handle(context, session, packet)
-          || Phase8GameplayRouter.handle(context, session, packet)
-          || P4ReadOnlyQueries.handle(context, session, packet);
-    } catch (IllegalArgumentException | IndexOutOfBoundsException denied) {
-      LOG.debug(
-          "Rejected P4 local feature request opcode={} length={}", opcode, packet.bodyLength());
-      return true;
+  private static final class Local {
+    private static final RequestGroup.Compatibility INDEX = new RequestGroup.Compatibility();
+
+    static {
+      register(INDEX);
     }
+  }
+
+  public static boolean handle(GameContext context, Session session, Packet packet) {
+    return Local.INDEX.run(context, session, packet);
+  }
+
+  public static void register(RequestGroup.Registrar target) {
+    target.bind("gateway.settings", Scope.ALL, guarded(P4FeatureRouter::settings), 0xf969, 0x80ea);
+    target.bind("character.visibility", Scope.ALL, guarded(P4FeatureRouter::visibility), 0x78a0);
+    target.bind("progression.daily", Scope.SOLO, guarded(DailyMissionSync::tryHandle),
+        0xff4c, 0xd3da, 0x1537, 0x27e2);
+    target.bind("progression.title", Scope.SOLO, guarded(TitleSelectionSync::handle), 0x746b, 0x0641);
+    target.bind("progression.gameplay", Scope.SOLO, guarded(Phase8GameplayRouter::handle),
+        0x1089, 0x4df6, 0x1f72, 0x60ed, 0x31ba, 0x2d1e, 0xd823, 0xde4f, 0x1c9a);
+    target.bind("social.queries", Scope.SOLO, guarded(P4ReadOnlyQueries::handle),
+        P4ReadOnlyQueries.verifiedOpcodes());
+  }
+
+  private static RequestGroup.Request guarded(RequestGroup.Request request) {
+    return (context, session, packet) -> {
+      try {
+        return request.handle(context, session, packet);
+      } catch (IllegalArgumentException | IndexOutOfBoundsException denied) {
+        LOG.debug("Rejected local request opcode={} length={}", packet.opcode(), packet.bodyLength());
+        return true;
+      }
+    };
+  }
+
+  private static boolean settings(GameContext context, Session session, Packet packet) {
+    if (packet.opcode() == 0xf969) {
+      context.loginFrames().updateAccountOption(session, packet);
+    } else {
+      context.sendPacket(session, context.loginFrames().requestedAccountOption(session, packet));
+    }
+    return true;
+  }
+
+  private static boolean visibility(GameContext context, Session session, Packet packet) {
+    if (WearSync.selected(context, session)) {
+      WearPreferences.setHidden(
+          context.database(), session.characterId(), EquipmentVisibilityUplink.decode(packet));
+      var player = context.characters().findById(session.characterId());
+      var frames = new org.jfzr.protocol.RoleBusinessFrames(context);
+      var snapshot = frames.snapshot(session.account(), player, session.villageEntry());
+      context.sendPacket(session, frames.byOpcode(snapshot, 15724));
+      WearSync.publish(context, session);
+    }
+    return true;
   }
 }

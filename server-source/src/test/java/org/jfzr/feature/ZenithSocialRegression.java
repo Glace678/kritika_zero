@@ -1,0 +1,462 @@
+/*
+ * 【模块职责】回归真实好友、活动、养成和房间入口的正例、业务拒绝与跨表回滚。
+ * 【上游入口与下游输出】仅创建临时合成 SQLite，调用 P12WaveRouter 并解码 S2C，输出断言汇总。
+ * 【线程模型与不变量】并发用例复用单个 WAL；测试绝不打开已有角色库或向外部服务发送数据。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】将 jfzr.resourceRoot 指向只读 Resource 后执行本类 main。
+ */
+package org.jfzr.feature;
+
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.session.Session;
+import org.jfzr.social.community.SocialBody;
+
+public final class ZenithSocialRegression {
+  private static final long FIRST = 4294967353L;
+  private static final long SECOND = 4294967371L;
+  private static final String EFFECT = "DoubleSlash_Increase_Skill_Damage";
+  private static final byte[] EMPTY = new byte[0];
+  private final AtomicInteger checks = new AtomicInteger();
+  private final Database db;
+  private final P12WaveStateDao dao;
+  private final Session alice = actor(101, FIRST, "Alice");
+  private final Session bob = actor(102, SECOND, "Bob");
+  private final Session casey = actor(103, 1030L, "Casey");
+
+  private ZenithSocialRegression(Database db) throws Exception {
+    this.db = db;
+    db.applySchema();
+    try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,"
+          + "character_id INTEGER, item_id TEXT, stack_count INTEGER)");
+      statement.execute("INSERT INTO character_inventory VALUES(8,101,'sentinel',7)");
+      statement.execute("INSERT INTO account(id,login) VALUES(4294967353,'Alice'),"
+          + "(4294967371,'Bob'),(1030,'Casey')");
+      statement.execute("INSERT INTO game_character(id,account_id,slot_index,name,level) VALUES"
+          + "(101,4294967353,0,'Wind',47),(102,4294967371,0,'Snow',33),"
+          + "(103,1030,0,'Rain',59),(104,4294967353,1,'Breeze',36)");
+    }
+    ack(alice, 0x72DA, new byte[] {0});
+    dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+  }
+
+  private static Session actor(int id, long owner, String login) {
+    Session session = new Session("synthetic-" + id, null, null);
+    session.characterId(id);
+    session.accountId(owner);
+    session.account(login);
+    session.playerSerial(id + 800);
+    return session;
+  }
+
+  private void check(boolean condition, String context) {
+    if (!condition) {
+      throw new AssertionError(context);
+    }
+    checks.incrementAndGet();
+  }
+
+  private String scalar(String sql) throws Exception {
+    try (Connection connection = db.open();
+        Statement statement = connection.createStatement();
+        ResultSet row = statement.executeQuery(sql)) {
+      check(row.next(), "query returned no result: " + sql);
+      return row.getString(1);
+    }
+  }
+
+  private List<Packet> dispatch(Session session, int opcode, byte[] request) {
+    List<Packet> frames = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(db, session, new Packet(opcode, request), frames::add);
+    check(handled, "route not reached " + opcode);
+    return frames;
+  }
+
+  private void ack(Session session, int opcode, byte[] request) {
+    check(dispatch(session, opcode, request).isEmpty(), "unexpected reply " + opcode);
+  }
+
+  private byte[] raw(Session session, int opcode, byte[] request) {
+    List<Packet> frames = dispatch(session, opcode, request);
+    check(frames.size() == 1, "reply count " + opcode);
+    Packet packet = frames.getFirst();
+    check(packet.opcode() == P12BinaryWireCodec.route(opcode).s2cOpcode(), "reply opcode " + opcode);
+    return packet.body();
+  }
+
+  private Map<String, Object> reply(Session session, int opcode, byte[] request) {
+    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), raw(session, opcode, request));
+  }
+
+  private Map<String, Object> expect(Session session, int opcode, byte[] request, boolean success) {
+    Map<String, Object> result = reply(session, opcode, request);
+    Object value = result.get("Result");
+    boolean accepted = value instanceof Boolean flag ? flag : ((Number) value).intValue() == 0;
+    check(accepted == success, "wrong business status for 0x" + Integer.toHexString(opcode) + ": " + result);
+    return result;
+  }
+
+  private static long number(Map<String, Object> values, String key) {
+    return ((Number) values.get(key)).longValue();
+  }
+
+  private static byte[] wide(String text) {
+    return RoleListBuilder.wstr(text);
+  }
+
+  private static byte[] pair(String first, String second) {
+    return new PacketWriter().bytes(wide(first)).bytes(wide(second)).toByteArray();
+  }
+
+  private static byte[] target(String account, long oid) {
+    return new PacketWriter().bytes(wide(account)).u64(oid).toByteArray();
+  }
+
+  private void missingFriends() {
+    for (int opcode : new int[] {0xD2A3, 0xA682, 0x65EF, 0xD41F, 0xC172, 0x5CC9, 0x4FB4, 0x0E4C}) {
+      expect(alice, opcode, EMPTY, false);
+    }
+    byte[] valid = target("Bob", SECOND);
+    for (int length = 1; length < valid.length; length++) {
+      expect(alice, 0xD2A3, Arrays.copyOf(valid, length), false);
+    }
+    expect(alice, 0xD2A3, Arrays.copyOf(valid, valid.length + 1), false);
+    expect(alice, 0xD2A3, target("Bob", FIRST), false);
+    expect(alice, 0xD2A3, target("Alice", FIRST), false);
+    expect(alice, 0xD2A3, target("", SECOND), false);
+    expect(alice, 0xD2A3, target("  ", SECOND), false);
+    expect(alice, 0xD2A3, target("Bo\0b", SECOND), false);
+    expect(alice, 0xD41F, new PacketWriter().u16(2).u16(0xd800).u16(0).toByteArray(), false);
+    expect(alice, 0xD41F, new PacketWriter().u16(2).u16(66).u16(1).toByteArray(), false);
+    expect(alice, 0xD41F, wide("nobody"), false);
+    expect(alice, 0xC172, pair("Bob", "memo"), false);
+    expect(alice, 0x0E4C, wide("Snow"), false);
+    expect(alice, 0x0E4C, pair("Snow", "Rain"), false);
+    check(dao.loadFriendRelations(101).isEmpty(), "malformed requests must not invent relationships");
+    check(dao.loadEventProgress(101, "best_friend_gifts") == 0, "empty recipient credited");
+  }
+
+  private void friends() throws Exception {
+    var found = expect(alice, 0xD41F, wide("Bob"), true);
+    check(number(found, "TargetOidAccount") == SECOND, "search returned wrong account");
+    ack(bob, 0x72DA, new byte[] {1});
+    ack(bob, 0x72DA, new byte[] {2});
+    ack(bob, 0x72DA, new byte[] {0, 0});
+    expect(alice, 0x0E4C, pair("Snow", "Wind"), false);
+    expect(alice, 0xD2A3, target("Bob", SECOND), false);
+    check(dao.loadFriendRelations(101).isEmpty(), "refusal option had no effect");
+    ack(bob, 0x72DA, new byte[] {0});
+    var friend = expect(alice, 0x0E4C, pair("Snow", "Wind"), true);
+    check(number(friend, "OidPlayer") == 102 && number(friend, "Level") == 33, "character lookup");
+    check(number(friend, "OidAccount") == SECOND, "target OID was truncated");
+    var add = expect(alice, 0xD2A3, target("Bob", SECOND), true);
+    check(number(add, "RequesterOidAccount") == FIRST, "actor is not a character serial");
+    expect(alice, 0x5CC9, EMPTY, false);
+    byte[] accept = new PacketWriter().u32(2).u64(FIRST).bytes(wide("Alice")).toByteArray();
+    expect(bob, 0xA682, accept, true);
+    expect(alice, 0xC172, pair("Bob", "你好🌙"), true);
+    check("你好🌙".equals(scalar("SELECT memo FROM p12_friend_relation WHERE target_name='Bob'")), "memo");
+    expect(alice, 0xC172, wide("Bob"), false);
+    check("你好🌙".equals(scalar("SELECT memo FROM p12_friend_relation WHERE target_name='Bob'")), "memo loss");
+    check(number(expect(alice, 0x5CC9, EMPTY, true), "GiftCount") == 1, "outgoing count");
+    expect(bob, 0x4FB4, wide("Alice"), true);
+    expect(bob, 0x4FB4, wide("Alice"), false);
+    check(dao.loadEventProgress(102, "best_friend_gifts") == 1, "duplicate receipt");
+    expect(alice, 0xD2A3, target("Casey", 1030), true);
+    expect(alice, 0x5CC9, EMPTY, false);
+    expect(alice, 0x65EF, EMPTY, false);
+    check(dao.loadFriendRelations(101).size() == 3, "ambiguous cancellation");
+    var removed = expect(bob, 0x65EF, EMPTY, true);
+    check("Alice".equals(removed.get("TargetAccountId")), "empty-body cancellation lost target");
+    check(dao.loadFriendRelations(102).isEmpty(), "target not removed");
+    expect(alice, 0x5CC9, wide("Bob"), false);
+  }
+
+  private List<Packet> embeddedTutorial(Session online, byte[] body) {
+    List<Packet> frames = new ArrayList<>();
+    check(P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), online,
+        new Packet(0x136A, body), frames::add), "tutorial not handled");
+    return frames;
+  }
+
+  private void tutorial() throws Exception {
+    try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE IF NOT EXISTS character_tutorial_state(character_id INTEGER NOT NULL,"
+          + "tutorial_id TEXT NOT NULL,PRIMARY KEY(character_id,tutorial_id))");
+      statement.execute("INSERT INTO character_tutorial_state(character_id,tutorial_id) VALUES"
+          + "(101,'TutorialDone'),(102,'Foreign')");
+    }
+    var live = new EmbeddedChannel();
+    try {
+      Session online = new Session("local-tutorial", live, null);
+      online.characterId(101);
+      online.accountId(FIRST);
+      online.account("Alice");
+      for (byte[] invalid : List.of(EMPTY, pair("Snow", "TutorialDone"), pair("Wind", "Foreign"),
+          pair("Wind", "Absent"), pair("Wind", ""), wide("Wind"), pair("Wind", "x".repeat(1024)))) {
+        check(embeddedTutorial(online, invalid).isEmpty(), "invalid tutorial acknowledged");
+      }
+      var frames = embeddedTutorial(online, pair("Wind", "TutorialDone"));
+      check(frames.size() == 1, "known tutorial did not produce one acknowledgement");
+      var known = P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(0x136A), frames.getFirst().body());
+      check("Wind".equals(known.get("PlayerId")), "tutorial owner");
+      check("TutorialDone".equals(known.get("TutorialId")), "tutorial marker");
+    } finally {
+      live.finishAndReleaseAll();
+    }
+    check("2".equals(scalar("SELECT count(*) FROM character_tutorial_state")), "marker count changed");
+    check("1".equals(scalar("SELECT count(*) FROM character_tutorial_state WHERE character_id=101"
+        + " AND tutorial_id='TutorialDone'")), "marker lost");
+    check("0".equals(scalar("SELECT count(*) FROM p12_progression_state WHERE state_key='tutorial_done'")),
+        "unverified tutorial progress written");
+  }
+
+  private void events() throws Exception {
+    expect(alice, 0x6008, EMPTY, false);
+    expect(alice, 0x6008, wide("record"), false);
+    for (int bad : new int[] {0, -1, Integer.MIN_VALUE}) {
+      byte[] invalid = new PacketWriter().bytes(wide("record")).u32(bad).toByteArray();
+      expect(alice, 0x6008, invalid, false);
+    }
+    check(dao.loadEventProgress(101, "lucky_draw:record") == 0, "invalid event incremented");
+    byte[] complete = new PacketWriter().bytes(wide("record")).u32(3).toByteArray();
+    var event = expect(alice, 0x6008, complete, true);
+    check("record".equals(event.get("EventId")), "event identity");
+    check(dao.loadEventProgress(101, "lucky_draw:record") == 3, "event delta");
+    byte[] overflow = new PacketWriter().bytes(wide("record")).u32(Integer.MAX_VALUE).toByteArray();
+    expect(alice, 0x6008, overflow, false);
+    check(dao.loadEventProgress(101, "lucky_draw:record") == 3, "event overflow changed progress");
+    expect(alice, 0x1E9B, new PacketWriter().u64(102).toByteArray(), false);
+    expect(alice, 0x1E9B, new PacketWriter().u64(102).u32(2).toByteArray(), true);
+    check(dao.loadEventProgress(101, "event_present_ready") == 2, "present count");
+    expect(alice, 0x8E56, EMPTY, false);
+    expect(alice, 0x8E56, wide("Campus"), true);
+    var second = expect(actor(104, FIRST, "Alice"), 0x8E56, wide("Campus"), true);
+    check(number(second, "AccountAttendCount") == 1, "same-day duplicate attendance");
+    check("1".equals(scalar("SELECT count(*) FROM p14_school_attendance")), "account scope");
+    expect(alice, 0x15A9, EMPTY, false);
+    dao.upsertProgressionState(101, "special_time_attack_state", "READY", 1);
+    ack(alice, 0xE2DB, EMPTY);
+    expect(alice, 0x15A9, EMPTY, false);
+    check("EXPIRED".equals(dao.loadProgressionValue(101, "special_time_attack_state", "")), "expiry");
+    ack(alice, 0xE5F2, new PacketWriter().u16(1).toByteArray());
+    ack(alice, 0xE5F2, new PacketWriter().u16(65535).toByteArray());
+    check(dao.loadProgressionLevel(101, "skill_tab_index", -1) == 1, "invalid tab persisted");
+    check(dao.getPreference(101, "skill_tab_index", "").isEmpty(), "duplicate preference path");
+  }
+
+  private void ability() {
+    expect(alice, 0x3BAC, wide(EFFECT), false);
+    dao.upsertProgressionState(101, "ability_points", EFFECT, 2);
+    expect(alice, 0x3BAC, EMPTY, false);
+    expect(alice, 0x3BAC, wide(""), false);
+    expect(alice, 0x3BAC, wide("other"), false);
+    expect(actor(101, SECOND, "Bob"), 0x3BAC, wide(EFFECT), false);
+    check(dao.loadProgressionLevel(101, "ability_points", -1) == 2, "unbound spend");
+    var level = expect(alice, 0x3BAC, wide(EFFECT), true);
+    check(number(level, "AbilityPoint") == 1 && number(level, "Level") == 1, "wrong ability receipt");
+    dao.upsertProgressionState(101, "ability_level", EFFECT, Integer.MAX_VALUE);
+    expect(alice, 0x3BAC, wide(EFFECT), false);
+    check(dao.loadProgressionLevel(101, "ability_points", -1) == 1, "late failure charged");
+    check(dao.loadProgressionLevel(101, "ability:" + EFFECT, -1) == 1, "late failure upgraded");
+    dao.upsertProgressionState(101, "ability_level", EFFECT, 1);
+    expect(alice, 0x3BAC, wide(EFFECT), true);
+    expect(alice, 0x3BAC, wide(EFFECT), false);
+    check(dao.loadProgressionLevel(101, "ability_level", -1) == 2, "overspend");
+  }
+
+  private static byte[] create(String stage, int cost) {
+    return new PacketWriter().bytes(wide("Duel")).u32(cost).bytes(wide("")).bytes(wide(stage)).toByteArray();
+  }
+
+  private static byte[] join(int room) {
+    return new PacketWriter().u32(room).bytes(wide("")).toByteArray();
+  }
+
+  private static byte[] card(String id, boolean select) {
+    return new PacketWriter().bytes(wide(id)).u8(select ? 1 : 0).toByteArray();
+  }
+
+  private void roomList(int room) {
+    byte[] request = new PacketWriter().u32(1).u32(10).u32(0).u8(1).toByteArray();
+    byte[] answer = raw(bob, 0x4921, request);
+    SocialBody body = new SocialBody(new Packet(0x94EB, answer));
+    check(body.number() == 0 && body.u16() == 14635 && body.u16() == 14652, "room list header");
+    check(body.number() == 1 && body.u16() == P12BinaryWireCodec.itemTag16(0), "single room");
+    check(body.u16() == 34721 && !body.bit() && !body.bit(), "room flags");
+    check(body.number() == room && body.number() == 0, "room id and cost");
+    check(body.id().equals("Duel") && body.id().equals("RgCd01_St01"), "room metadata");
+    check(body.u16() == 6481 && body.u16() == 694, "host tag");
+    check("Wind".equals(body.id()) && body.number() == 47, "actual host identity");
+    check(body.u16() == 13817 && body.u16() == 694, "empty seat tag");
+    check(body.text().isEmpty() && body.number() == 0, "invented guest");
+    check(body.number() == 1 && body.number() == 1, "page counts");
+    body.done();
+  }
+
+  private void selections() throws Exception {
+    String seven = "Card_Growth_Ep03_DeadWalker";
+    String five = "Card_Rg08Ed_Dragon_A";
+    String three = "Card_Growth_Ep01_GoblinKuyan";
+    expect(alice, 0x034B, card(three, true), false);
+    expect(alice, 0xA3D6, new byte[] {1}, true);
+    expect(bob, 0xA3D6, new byte[] {1}, true);
+    expect(alice, 0x034B, card("unknown", true), false);
+    expect(alice, 0x034B, card("Card_Cordis_Rg07_2_KoredisOgre", true), false);
+    var debit = expect(alice, 0x034B, card(seven, true), true);
+    check(number(debit, "BattleCost") == 8, "expected 15 - 7");
+    expect(alice, 0x034B, card(seven, true), false);
+    var debit2 = expect(alice, 0x034B, card(five, true), true);
+    check(number(debit2, "BattleCost") == 3, "expected 8 - 5");
+    expect(alice, 0x034B, card("Card_Rg08Ed_Dragon_B", true), false);
+    var debit3 = expect(alice, 0x034B, card(three, true), true);
+    check(number(debit3, "BattleCost") == 0, "full budget");
+    var refund = expect(alice, 0x034B, card(five, false), true);
+    check(number(refund, "BattleCost") == 5, "exact refund");
+    expect(alice, 0x034B, card(five, false), false);
+    expect(bob, 0x034B, card(five, true), true);
+    verifyBoard(alice, 2, 0, true);
+    verifyBoard(bob, 1, 2, false);
+    expect(alice, 0x034B, card(five, true), false);
+    ack(alice, 0x92C8, new PacketWriter().u32(8).u32(2).bytes(wide(seven)).toByteArray());
+    ack(alice, 0x92C8, new PacketWriter().u32(2).u32(0).bytes(wide(seven)).toByteArray());
+    check("0".equals(scalar("SELECT pos_x FROM p14_auto_card WHERE card_id='" + seven + "'")), "bad move");
+    ack(alice, 0x92C8, new PacketWriter().u32(7).u32(2).bytes(wide(seven)).toByteArray());
+    check("7".equals(scalar("SELECT pos_x FROM p14_auto_card WHERE card_id='" + seven + "'")), "move lost");
+    ack(alice, 0x2EC2, EMPTY);
+    ack(bob, 0x2EC2, EMPTY);
+  }
+
+  private void verifyBoard(Session player, int own, int rival, boolean owner) {
+    SocialBody body = new SocialBody(new Packet(0x7358, raw(player, 0x3208, EMPTY)));
+    check(body.u16() == 57788 && body.u16() == 52878, "own positions header");
+    positions(body, own);
+    check(body.u16() == 24159 && body.u16() == 52878, "other positions header");
+    positions(body, rival);
+    check(body.bit() == owner, "incorrect room ownership");
+    check(body.bit() == (rival > 0), "wrong selection readiness");
+    body.done();
+  }
+
+  private void positions(SocialBody body, int expected) {
+    check(body.number() == expected, "position count");
+    for (int index = 0; index < expected; index++) {
+      check(body.u16() == P12BinaryWireCodec.mapKeyTag16(index) && body.u16() == 45978, "position key");
+      int x = body.number();
+      int y = body.number();
+      check(x >= 0 && x < 8 && y >= 0 && y < 3 && body.id().startsWith("Card_"), "position record");
+    }
+  }
+
+  private void unresolvedEnd() throws Exception {
+    var live = new EmbeddedChannel();
+    try {
+      Session online = new Session("local-channel", live, null);
+      online.characterId(101);
+      online.accountId(FIRST);
+      online.account("Alice");
+      List<Packet> emitted = new ArrayList<>();
+      boolean handled = P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), online,
+          new Packet(0xDDCD, EMPTY), emitted::add);
+      check(handled && emitted.isEmpty(), "unconfirmed winner published");
+      P12WaveRouter.flushBatchEngine(db);
+      check("1".equals(scalar("SELECT hit_count FROM p12_wave_audit_log WHERE c2s_opcode=56781"
+          + " AND character_id=101")), "rejection not audited");
+    } finally {
+      live.finishAndReleaseAll();
+    }
+    check("0".equals(scalar("SELECT sum(clear_count) FROM p12_autobattle_session")), "false clear");
+    check(dao.loadProgressionLevel(101, "autobattle_clears", 0) == 0, "false progress");
+    check("1".equals(scalar("SELECT count(*) FROM character_inventory")), "unearned item");
+    check("7".equals(scalar("SELECT stack_count FROM character_inventory WHERE id=8")), "lost material");
+  }
+
+  private void race(int number) throws Exception {
+    List<Future<Map<String, Object>>> futures = new ArrayList<>();
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      for (Session player : List.of(bob, casey)) {
+        futures.add(pool.submit(() -> reply(player, 0xEB2A, join(number))));
+      }
+      int accepted = 0;
+      for (var future : futures) {
+        if (number(future.get(), "Result") == 0) {
+          accepted++;
+        }
+      }
+      check(accepted == 1, "two guests won one seat");
+    }
+    check("2".equals(scalar("SELECT count(*) FROM p14_auto_seat")), "room overbooked");
+  }
+
+  private void rooms() throws Exception {
+    expect(alice, 0xCE20, EMPTY, false);
+    expect(alice, 0xCE20, create("missing", 0), false);
+    expect(alice, 0xCE20, create("RgCd01_St01", 1), false);
+    var open = expect(alice, 0xCE20, create("RgCd01_St01", 0), true);
+    int room = (int) number(open, "RoomNumber");
+    check(room > 0, "bad room id");
+    expect(alice, 0xCE20, create("RgCd01_St02", 0), false);
+    expect(actor(104, FIRST, "Alice"), 0xEB2A, join(room), false);
+    roomList(room);
+    var guest = expect(bob, 0xEB2A, join(room), true);
+    check(number(guest, "OwnerLevel") == 47 && "Wind".equals(guest.get("OwnerPlayerId")), "joined self");
+    expect(casey, 0xEB2A, join(room), false);
+    selections();
+    unresolvedEnd();
+    expect(bob, 0x6162, wide("Wind"), false);
+    expect(alice, 0x6162, wide("Snow"), true);
+    check("0".equals(scalar("SELECT count(*) FROM p14_auto_card")), "cards retained after kick");
+    race(room);
+    expect(alice, 0x8EFD, EMPTY, true);
+    check("0".equals(scalar("SELECT count(*) FROM p14_auto_room")), "owner left ghost room");
+    check("0".equals(scalar("SELECT count(*) FROM p14_auto_seat")), "owner left ghost seats");
+  }
+
+  private void run() throws Exception {
+    missingFriends();
+    friends();
+    tutorial();
+    events();
+    ability();
+    rooms();
+    P12WaveRouter.flushBatchEngine(db);
+    check(P12WaveRouter.batchEngineFor(db).errors() == 0, "unexpected SQL error");
+    check("ok".equals(scalar("PRAGMA quick_check")), "DB consistency");
+    check("0".equals(scalar("SELECT count(*) FROM pragma_foreign_key_check")), "dangling references");
+    System.out.println("{\"assertions\":" + checks.get() + ",\"result\":\"PASS\"}");
+  }
+
+  public static void main(String[] args) throws Exception {
+    Path temporary = Files.createTempDirectory("zenith-social-");
+    Path path = temporary.resolve("synthetic.db");
+    try (Database db = new Database(path.toString())) {
+      try {
+        new ZenithSocialRegression(db).run();
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      Files.deleteIfExists(path);
+      Files.deleteIfExists(Path.of(path + "-wal"));
+      Files.deleteIfExists(Path.of(path + "-shm"));
+      Files.deleteIfExists(temporary);
+    }
+  }
+}

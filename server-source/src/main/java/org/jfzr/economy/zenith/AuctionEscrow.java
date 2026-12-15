@@ -1,0 +1,232 @@
+/*
+ * 【模块职责】保留玩家拍卖行的真实堆叠身份、数量及整数单价，成交和撤单直接归入角色背包。
+ * 【上游入口与下游输出】Phase9Auction 转交 0x7373、负订单号 0x3356、0x9E6C；同步 p9_trades、主表与复式账。
+ * 【线程模型与不变量】沿用 P9 写事务；整堆 UID 不变，部分成交登记父子关系，写入失败时托管、双方钱包一起还原。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】仅支持已有资格判定的无绑定材料，增加品类前需扩展快照和复原测试。
+ */
+package org.jfzr.economy.zenith;
+
+import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.item;
+import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.player;
+import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;
+import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.update;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.BitSet;
+import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.util.SlotKey;
+
+public final class AuctionEscrow {
+  private record Stock(long uid, String definition, int qty, long catalog, String grade,
+      double durability, int tab, int slot) {}
+
+  private record Lot(long oid, long seller, long price, long expires, Stock stock) {
+    String account() {
+      return "auction:" + oid;
+    }
+  }
+
+  private AuctionEscrow() {}
+
+  private static void require(boolean ok) {
+    if (!ok) {
+      throw new IllegalArgumentException("Invalid or expired player listing");
+    }
+  }
+
+  public static boolean useStock(Connection connection) throws SQLException {
+    if (!UnifiedGameLedgerRepository.enabled()) {
+      return false;
+    }
+    if (StockIdentity.hasIdentityColumns(connection)) {
+      return true;
+    }
+    // Earlier offline stores have no native row identity at all. A partial stock migration must fail.
+    long nativeColumns = scalar(connection, """
+        SELECT count(*) FROM pragma_table_info('character_inventory')
+        WHERE name IN ('item_serial_hi','slot_key','item_row_id')
+        """);
+    require(nativeColumns == 0);
+    return false;
+  }
+
+  public static int register(Connection connection, long owner, long rowId, int units, long price, long expires)
+      throws SQLException {
+    LedgerSchema.install(connection);
+    var stock = loadMaterial(connection, owner, rowId);
+    require(units >= 1 && units <= 12 && units <= stock.qty() && price >= 1 && price <= 1_000_000);
+    long order = scalar(connection, """
+        INSERT INTO p9_trades(owner,item,qty,price,expires) VALUES(?,?,?,?,?) RETURNING oid
+        """, owner, stock.definition(), units, price, expires);
+    var ledger = new UnifiedGameLedgerRepository(connection, 0x7373, "auction:lock:" + order);
+    int remainder = stock.qty() - units;
+    long escrowUid = remainder == 0 ? stock.uid() : ledger.split(stock.uid(), units);
+    if (remainder == 0) {
+      require(update(connection, """
+          DELETE FROM character_inventory WHERE character_id=? AND id=? AND stack_count=? AND equipped=0
+          """, owner, rowId, units) == 1);
+    } else {
+      require(update(connection, """
+          UPDATE character_inventory SET stack_count=?
+          WHERE character_id=? AND id=? AND stack_count=? AND equipped=0
+          """, remainder, owner, rowId, stock.qty()) == 1);
+    }
+    StockIdentity.assertStack(connection, owner, stock.uid(), stock.definition(), remainder);
+    require(update(connection, """
+        INSERT INTO economy_auction_escrow(oid,seller,item_uid,item_id,qty,price,expires,
+          item_row_id,grade,durability,origin_uid,tab,origin_slot)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """, order, owner, escrowUid, stock.definition(), units, price, expires, stock.catalog(),
+        stock.grade(), stock.durability(), stock.uid(), stock.tab(), stock.slot()) == 1);
+    StockIdentity.verify(connection, escrowUid, 1);
+    ledger.transfer(player(owner), "auction:" + order, item(stock.definition()),
+        escrowUid, units, remainder, units);
+    return 1;
+  }
+
+  private static Stock loadMaterial(Connection connection, long owner, long rowId) throws SQLException {
+    long uid = StockIdentity.owned(connection, owner, rowId);
+    String sql = """
+        SELECT v.item_id,v.stack_count,v.item_row_id,v.grade,v.durability,v.tab,v.slot_index
+        FROM character_inventory v JOIN ItemInfo i ON v.item_row_id=i.row_id AND i.Id=v.item_id
+        WHERE v.character_id=? AND v.id=? AND v.equipped=0 AND v.tab=3 AND v.slot_index>=0
+          AND typeof(v.stack_count)='integer' AND v.stack_count BETWEEN 1 AND CAST(i.MaxStackCount AS INTEGER)
+          AND v.enhance_level=0 AND v.expire_time IS NULL AND v.option_choice IS NULL
+          AND i.InventoryTab='MATERIAL_TAB' AND i.Id GLOB 'Material_*' AND i.BindType='NONE'
+          AND length(i.MarketCategory)>0 AND i.MarketCategory!='NONE'
+          AND v.grade IS NOT NULL AND v.durability IS NOT NULL
+        """;
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, owner);
+      statement.setLong(2, rowId);
+      try (var rows = statement.executeQuery()) {
+        require(rows.next());
+        var result = new Stock(uid, rows.getString(1), rows.getInt(2), rows.getLong(3),
+            rows.getString(4), rows.getDouble(5), rows.getInt(6), rows.getInt(7));
+        require(!rows.next() && Double.isFinite(result.durability()) && result.durability() >= 0);
+        return result;
+      }
+    }
+  }
+
+  public static int settle(Connection connection, long who, long order, int requested, long now, boolean cancel)
+      throws Exception {
+    require(order > 0);
+    LedgerSchema.install(connection);
+    var lot = loadLot(connection, order);
+    var stock = lot.stock();
+    StockIdentity.verify(connection, stock.uid(), 1);
+    int units = cancel ? stock.qty() : requested;
+    require(units >= 1 && units <= stock.qty() && units <= 12);
+    require(cancel == (who == lot.seller()) && (cancel || now < lot.expires()));
+    String key = "auction:release:" + order + ":" + stock.qty();
+    var ledger = new UnifiedGameLedgerRepository(connection, cancel ? 0x9E6C : 0x3356, key);
+    int remaining = stock.qty() - units;
+    long uid = remaining == 0 ? stock.uid() : ledger.split(stock.uid(), units);
+    release(connection, lot, remaining);
+    StockIdentity.verify(connection, uid, 0);
+    if (!cancel) {
+      pay(connection, ledger, who, lot.seller(), Math.multiplyExact(lot.price(), units));
+    }
+    place(connection, who, stock, uid, units);
+    StockIdentity.assertStack(connection, who, uid, stock.definition(), units);
+    if (remaining > 0) {
+      StockIdentity.verify(connection, stock.uid(), 1);
+    }
+    ledger.transfer(lot.account(), player(who), item(stock.definition()), uid, units, remaining, units);
+    return units;
+  }
+
+  private static Lot loadLot(Connection connection, long order) throws SQLException {
+    String sql = """
+        SELECT e.seller,e.price,e.expires,e.item_uid,e.item_id,e.qty,e.item_row_id,e.grade,
+               e.durability,e.tab,e.origin_slot
+        FROM economy_auction_escrow e JOIN p9_trades t ON e.oid=t.oid AND e.seller=t.owner
+        WHERE e.oid=? AND e.qty=t.qty AND e.item_id=t.item AND e.price=t.price AND e.expires=t.expires
+        """;
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, order);
+      try (var rows = statement.executeQuery()) {
+        require(rows.next());
+        var stock = new Stock(rows.getLong(4), rows.getString(5), rows.getInt(6), rows.getLong(7),
+            rows.getString(8), rows.getDouble(9), rows.getInt(10), rows.getInt(11));
+        return new Lot(order, rows.getLong(1), rows.getLong(2), rows.getLong(3), stock);
+      }
+    }
+  }
+
+  private static void release(Connection connection, Lot lot, int left) throws SQLException {
+    int prior = lot.stock().qty();
+    if (left > 0) {
+      require(update(connection, "UPDATE p9_trades SET qty=? WHERE oid=? AND qty=?", left, lot.oid(), prior) == 1);
+      require(update(connection,
+          "UPDATE economy_auction_escrow SET qty=? WHERE oid=? AND qty=?", left, lot.oid(), prior) == 1);
+    } else {
+      require(update(connection, "DELETE FROM p9_trades WHERE oid=? AND qty=?", lot.oid(), prior) == 1);
+      require(update(connection, "DELETE FROM economy_auction_escrow WHERE oid=? AND qty=?", lot.oid(), prior) == 1);
+    }
+  }
+
+  private static void pay(
+      Connection connection, UnifiedGameLedgerRepository ledger, long buyer, long seller, long cost)
+      throws SQLException {
+    require(cost > 0 && cost <= Integer.MAX_VALUE);
+    String sql = """
+        UPDATE game_character SET gold=gold+?1 WHERE id=?2 AND typeof(gold)='integer'
+          AND gold BETWEEN 0 AND 2147483647 AND gold+?1 BETWEEN 0 AND 2147483647 RETURNING gold
+        """;
+    long buyerBalance = scalar(connection, sql, -cost, buyer);
+    long sellerBalance = scalar(connection, sql, cost, seller);
+    String posted = "SELECT gold FROM game_character WHERE id=?";
+    require(scalar(connection, posted, buyer) == buyerBalance);
+    require(scalar(connection, posted, seller) == sellerBalance);
+    ledger.transfer(player(buyer), player(seller), "GOLD", 0, cost, buyerBalance, sellerBalance);
+  }
+
+  private static void place(Connection connection, long owner, Stock stock, long uid, int units) throws Exception {
+    long limit = scalar(connection, """
+        SELECT CAST(coalesce(MaxPossessionLimit,0) AS INTEGER) FROM ItemInfo WHERE row_id=? AND Id=?
+          AND BindType='NONE' AND InventoryTab='MATERIAL_TAB' AND CAST(MaxStackCount AS INTEGER)>=?
+        """, stock.catalog(), stock.definition(), units);
+    long held = scalar(connection, """
+        SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=? AND item_id=?
+        """, owner, stock.definition());
+    require(held >= 0 && (limit == 0 || held <= limit - units));
+    int slot = freeSlot(connection, owner, stock);
+    require(update(connection, """
+        INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,
+          item_id,item_row_id,grade,durability,stack_count,equipped,tab)
+        VALUES(?,?,?,?,?,?,?,?,?,?,0,?)
+        """, owner, SlotKey.of(slot), slot, uid & 0xFFFFFFFFL, uid >>> 32, stock.definition(),
+        stock.catalog(), stock.grade(), stock.durability(), units, stock.tab()) == 1);
+  }
+
+  private static int freeSlot(Connection connection, long owner, Stock stock) throws Exception {
+    int capacity = InventoryDao.SLOT_COUNT;
+    if (StockIdentity.table(connection, "inventory_tab_map")) {
+      capacity = InventoryCapacityDao.capacity(connection, owner, stock.tab());
+    }
+    require(capacity > 0 && capacity <= 4096);
+    var taken = new BitSet(capacity);
+    String sql = "SELECT slot_index FROM character_inventory WHERE character_id=? AND tab=? AND equipped=0";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, owner);
+      statement.setInt(2, stock.tab());
+      try (var rows = statement.executeQuery()) {
+        while (rows.next()) {
+          int slot = rows.getInt(1);
+          require(slot >= 0 && slot < capacity && !taken.get(slot));
+          taken.set(slot);
+        }
+      }
+    }
+    if (stock.slot() >= 0 && stock.slot() < capacity && !taken.get(stock.slot())) {
+      return stock.slot();
+    }
+    int first = taken.nextClearBit(0);
+    require(first < capacity);
+    return first;
+  }
+}

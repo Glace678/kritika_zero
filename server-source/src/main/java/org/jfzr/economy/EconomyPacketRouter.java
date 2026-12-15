@@ -1,7 +1,13 @@
+// 【模块职责】集中声明经济、邮件、仓库入口，交易正文仍按原授权校验。
+// 【上游入口与下游输出】启动阶段登记单一目标；换图单独调用 beforeStage 清理回购会话。
+// 【线程模型与不变量】注册后不可变；不跨会话复用库存和事务。
+// 【安全修改指南（供人类与轻量 AI 阅读）】新增交易必须登记编号并验证失败回滚、满包和重复请求。
 package org.jfzr.economy;
 
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.game.GameContext;
+import org.jfzr.gateway.RequestGroup;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
 
@@ -28,38 +34,36 @@ public final class EconomyPacketRouter {
 
   private static final String REJECT = "本地交易未执行，请检查物品、条件及背包空间。";
 
+  private static final class Local {
+    private static final RequestGroup.Compatibility INDEX = new RequestGroup.Compatibility();
+
+    static {
+      register(INDEX);
+    }
+  }
+
+  public static void register(RequestGroup.Registrar target) {
+    target.bind("character.mail", Scope.SOLO, MailSync::handle, 0xf150, 0x9ccc, 0x59d4);
+    target.bind("character.bank", Scope.SOLO, BankSync::handle,
+        0xe8df, 0xa1f5, 0xbd4d, 0x8d61, 0x6258, 0x61e5, 0xc9d5, 0xe2a8, 0xe060, 0x1996);
+    target.bind("economy.order", Scope.SOLO, EconomyPacketRouter::transaction,
+        CRAFT, REPAIR, CLAIM, DELETE, 0xbf00, 0x6f6b, 0x2845, 0xca0c, 0xdaff, 0x39ca, 0x328c);
+  }
+
+  public static void beforeStage(Session session) {
+    RebuyWire.clear(session);
+  }
+
   public static boolean tryHandle(GameContext ctx, Session clientSession, Packet packet) {
-    if (MailSync.handle(ctx, clientSession, packet)) {
-      return true;
-    }
-
-    if (BankSync.handle(ctx, clientSession, packet)) {
-      return true;
-    }
-
-    if (!ctx.database().solo().enabled()) {
-      return false;
-    }
-
     int op = packet.opcode();
-    if (op == 0xD20F || op == 0x67EE) {
-      RebuyWire.clear(clientSession);
+    if ((op == 0xd20f || op == 0x67ee) && ctx.database().solo().enabled()) {
+      beforeStage(clientSession);
     }
+    return Local.INDEX.run(ctx, clientSession, packet);
+  }
 
-    if (op != CRAFT
-        && op != REPAIR
-        && op != CLAIM
-        && op != DELETE
-        && op != 0xBF00
-        && op != 0x6F6B
-        && op != 0x2845
-        && op != 0xCA0C
-        && op != 0xDAFF
-        && op != 0x39CA
-        && op != 0x328C) {
-      return false;
-    }
-
+  private static boolean transaction(GameContext ctx, Session clientSession, Packet packet) {
+    int op = packet.opcode();
     if (packet.bodyLength() > 4096) {
       return true;
     }

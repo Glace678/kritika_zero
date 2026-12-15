@@ -1,0 +1,103 @@
+/*
+ * 【模块职责】校验好友、活动与对战请求中带终止符的宽字符串及定长小端字段。
+ * 【上游入口与下游输出】P12 各领域服务传入 Packet；返回解码值，拒绝时仅设置有线协议允许的字段。
+ * 【线程模型与不变量】游标只属于一个请求；每次读前验长度，完整消费后才允许改变业务状态。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改动字段顺序前核对原始线表，运行 ZenithSocialRegression。
+ */
+package org.jfzr.social.community;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+
+public final class SocialBody {
+  private final PacketReader reader;
+
+  public SocialBody(Packet packet) {
+    reader = new PacketReader(packet.body());
+  }
+
+  public static void require(boolean valid, String reason) {
+    if (!valid) {
+      throw new BusinessRejectionException(reason);
+    }
+  }
+
+  public void done() {
+    require(reader.remaining() == 0, "extra fields");
+  }
+
+  public boolean bit() {
+    require(reader.remaining() >= 1, "missing flag");
+    int value = reader.u8();
+    require(value <= 1, "invalid boolean");
+    return value == 1;
+  }
+
+  public int u16() {
+    require(reader.remaining() >= 2, "missing uint16");
+    return reader.u16();
+  }
+
+  public int number() {
+    require(reader.remaining() >= 4, "missing int32");
+    return (int) reader.u32();
+  }
+
+  public int positive() {
+    int value = number();
+    require(value > 0, "expected a positive int32");
+    return value;
+  }
+
+  public long oid() {
+    require(reader.remaining() >= 8, "missing int64");
+    long value = reader.u64();
+    require(value > 0, "invalid identity");
+    return value;
+  }
+
+  public String id() {
+    String value = text();
+    require(!value.isBlank() && value.equals(value.strip()), "missing or padded identity");
+    require(value.chars().noneMatch(Character::isISOControl), "control character in identity");
+    return value;
+  }
+
+  public String text() {
+    int units = u16();
+    require(units > 0 && reader.remaining() >= units * 2, "incomplete wstring");
+    byte[] value = reader.bytes((units - 1) * 2);
+    require(reader.u16() == 0, "unterminated wstring");
+    try {
+      String text = StandardCharsets.UTF_16LE.newDecoder().decode(ByteBuffer.wrap(value)).toString();
+      require(text.indexOf(0) < 0, "embedded terminator");
+      return text;
+    } catch (CharacterCodingException malformed) {
+      throw new BusinessRejectionException("malformed UTF-16");
+    }
+  }
+
+  public static void reject(Packet packet, Map<String, Object> reply) {
+    var route = P12BinaryWireCodec.route(packet.opcode());
+    reply.put("Result", 1);
+    if (route == null || !route.emitsReply()) {
+      return;
+    }
+    for (var field : route.fields()) {
+      if ("Result".equals(field.name())) {
+        if ("bool".equals(field.type())) {
+          reply.put("Result", false);
+        }
+        return;
+      }
+    }
+    // 例如 0x29F0 只有胜者字段，没有错误码，不能借用默认零值冒充中立战果。
+    reply.put("zenith.suppressUnresolvedReply", true);
+  }
+}

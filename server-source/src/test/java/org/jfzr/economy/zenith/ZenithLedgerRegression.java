@@ -1,0 +1,300 @@
+/*
+ * 【模块职责】验证真实交易、拍卖、点券和出售入口能提交且能在末端失败时完整还原。
+ * 【上游入口与下游输出】从 LedgerFixture 新库发 P12/P9 二进制请求，独立读取主角色、库存、托管与复式账。
+ * 【线程模型与不变量】并发买家只有一人获胜；负对照故意拒绝最后一条写入，不以回包成功代替业务核对。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】使用 tools/zenith_ledger_verify.py；只允许临时合成库存。
+ */
+package org.jfzr.economy.zenith;
+
+import static org.jfzr.economy.zenith.LedgerFixture.ints;
+import static org.jfzr.economy.zenith.LedgerFixture.sale;
+
+import java.sql.SQLException;
+import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import org.jfzr.balance.EnhanceService;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12SocialService;
+import org.jfzr.feature.P12StockSaveBridge;
+import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.feature.WriteTxn;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
+
+public final class ZenithLedgerRegression {
+  private static final String JOURNAL = "SELECT count(*) FROM economy_double_entry_journal";
+
+  private ZenithLedgerRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    try (var fx = new LedgerFixture()) {
+      fx.check(P12StockSaveBridge.isEnabled(), "stock bridge disabled by default");
+      firstRollback(fx);
+      trade(fx);
+      cash(fx);
+      concurrentBuy(fx);
+      saleAndFood(fx);
+      auctions(fx);
+      enhancement(fx);
+      immutable(fx);
+      fx.audit();
+      System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
+          fx.checks(), fx.value(JOURNAL));
+    }
+  }
+
+  private static void firstRollback(LedgerFixture fx) throws Exception {
+    try (var tx = new WriteTxn(fx.observer)) {
+      var ledger = new UnifiedGameLedgerRepository(fx.observer, 0xFA1F, "rollback");
+      ledger.grant(1, "shop", "GOLD", 0L, 100, 100);
+      tx.rollback();
+    }
+    fx.check(!StockIdentity.table(fx.observer, "economy_double_entry_journal"), "first DDL rollback");
+    System.setProperty("jfzr.ledger.legacyFallback", "true");
+    try {
+      fx.check(!P12StockSaveBridge.isEnabled(), "legacy switch");
+      fx.check(!UnifiedGameLedgerRepository.enabled(), "ledger switch");
+    } finally {
+      System.clearProperty("jfzr.ledger.legacyFallback");
+    }
+  }
+
+  private static void trade(LedgerFixture fx) throws Exception {
+    for (int slot = 0; slot < 32; slot++) {
+      fx.insert(1, 0, slot, (1L << 32) + slot + 1, 3, 1);
+      fx.insert(2, 0, slot, (2L << 32) + slot + 1, 3, 1);
+    }
+    fx.insert(1, 1, 0, 901, 2, 5);
+    fx.insert(2, 1, 0, 902, 2, 2);
+    fx.dispatch(fx.alice, 0xFDC8, RoleListBuilder.wstr("LedgerBob"));
+    fx.dispatch(fx.bob, 0xA631, ints(0));
+    fx.dispatch(fx.alice, 0x7FAB, ints(0, 0, 31, 1));
+    fx.dispatch(fx.bob, 0x7FAB, ints(0, 0, 31, 1));
+    fx.dispatch(fx.alice, 0x7FAB, ints(1, 1, 0, 5));
+    fx.dispatch(fx.bob, 0x7FAB, ints(1, 1, 0, 2));
+    fx.dispatch(fx.alice, 0x410E, ints(90, 100));
+    fx.dispatch(fx.bob, 0x410E, ints(40, 20));
+    fx.dispatch(fx.alice, 0xD57C, ints());
+    var before = P12SocialService.currentTrade(1);
+    fx.check(fx.result(fx.alice, 0x5005, ints()) != 0, "same-party approval");
+    fx.check(fx.result(fx.bob, 0x5005, ints()) == 0, "valid second approval");
+    fx.wallet(1, 999950, 9919);
+    fx.wallet(2, 1000050, 10075);
+    fx.check(fx.value("SELECT count(*) FROM character_inventory") == 66, "full inventories preserved");
+    fx.check(fx.value("""
+        SELECT count(*) FROM character_inventory
+        WHERE tab=0 AND slot_index=31 AND character_id+item_serial_hi=3 AND item_serial=32
+        """) == 2, "slot swap retained both high words");
+    StockIdentity.assertStack(fx.observer, 2, 901, "Potion", 5);
+    StockIdentity.assertStack(fx.observer, 1, 902, "Potion", 2);
+    fx.check(fx.value("SELECT balance FROM economy_system_account WHERE account='system:trade_fee'") == 6,
+        "both fee legs");
+    fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0x5005") == 26, "two wallets and four stacks");
+    replay(fx, before);
+  }
+
+  private static void replay(LedgerFixture fx, P12SocialService.TradeEscrowState before) throws Exception {
+    var dao = new P12WaveStateDao(fx.db, P12WaveRouter.batchEngineFor(fx.db));
+    var after = new P12SocialService.TradeEscrowState(
+        before.tradeId(), 1, 2, before.targetName(), 40, 20, 90, 100,
+        before.itemsB(), before.itemsA(), "COMMITTED");
+    var outcome = P12StockSaveBridge.commitBilateralTradeAtomic(dao, before, after,
+        TradeJournal.ids(after.itemsA()), TradeJournal.ids(after.itemsB()));
+    fx.check(outcome == P12StockSaveBridge.Outcome.REJECTED, "replay must reject");
+    fx.wallet(1, 999950, 9919);
+    fx.wallet(2, 1000050, 10075);
+    fx.check(fx.value(JOURNAL) == 26, "no ledger drift");
+  }
+
+  private static long register(LedgerFixture fx, int gold, int dia) {
+    var reply = fx.dispatch(fx.alice, 0xBB33, ints(gold, dia, 24));
+    return ((Number) reply.get("CashExchangeSerial")).longValue();
+  }
+
+  private static byte[] bid(long order, int gold, int dia) {
+    return new PacketWriter().u64(order).u32(gold).u32(dia).toByteArray();
+  }
+
+  private static void cash(LedgerFixture fx) throws Exception {
+    long order = register(fx, 10, 3);
+    fx.check(order > 0, "integer order");
+    fx.wallet(1, 999940, 9919);
+    fx.check(fx.value("SELECT dia FROM economy_cash_escrow WHERE order_id=?", order) == 3,
+        "float rounding must not raise 3 to 4");
+    fx.check(fx.result(fx.bob, 0xCB21, bid(order, 9, 3)) == 1, "wrong gold amount");
+    fx.check(fx.result(fx.bob, 0xCB21, bid(order, 10, 2)) == 1, "underpayment");
+    fx.check(fx.result(fx.bob, 0xCB21, bid(order, 10, 4)) == 1, "overpayment");
+    fx.check(fx.result(fx.alice, 0xCB21, bid(order, 10, 3)) == 1, "self-buy");
+    fx.check(fx.result(fx.bob, 0xCB21, bid(order, 10, 3)) == 0, "matched quote");
+    fx.check(fx.result(fx.bob, 0xCB21, bid(order, 10, 3)) == 1, "replay");
+    fx.wallet(1, 999940, 9922);
+    fx.wallet(2, 1000060, 10072);
+    long other = register(fx, 500, 7);
+    byte[] withdraw = new PacketWriter().u64(other).toByteArray();
+    fx.check(fx.result(fx.bob, 0x057A, withdraw) == 1, "wrong seller");
+    fx.check(fx.result(fx.alice, 0x057A, withdraw) == 0, "refund");
+    fx.check(fx.result(fx.alice, 0x057A, withdraw) == 1, "no duplicate refund");
+    fx.check(fx.result(fx.alice, 0x057A, new byte[0]) == 1, "cannot default to order one");
+    fx.check(fx.result(fx.alice, 0xBB33, ints(-3, 5, 24)) == 1, "negative registration");
+    fx.check(fx.result(fx.alice, 0xBB33, ints(3, 0, 24)) == 1, "invalid zero quote");
+    fx.wallet(1, 999940, 9922);
+  }
+
+  private static void concurrentBuy(LedgerFixture fx) throws Exception {
+    long order = register(fx, 75, 5);
+    var dao = new P12WaveStateDao(fx.db);
+    var start = new CountDownLatch(1);
+    try (var pool = Executors.newFixedThreadPool(4)) {
+      var requests = new java.util.ArrayList<java.util.concurrent.Future<Boolean>>();
+      for (int i = 0; i < 4; i++) {
+        String key = "buyer:" + i;
+        requests.add(pool.submit(() -> {
+          start.await();
+          return P12StockSaveBridge.buyCashExchangeGoldAtomic(dao, 2, order, key, 5).applied();
+        }));
+      }
+      start.countDown();
+      int completed = 0;
+      for (var request : requests) {
+        if (request.get()) {
+          completed++;
+        }
+      }
+      fx.check(completed == 1, "concurrent buyers");
+    }
+    fx.wallet(1, 999865, 9927);
+    fx.wallet(2, 1000135, 10067);
+  }
+
+  private static void saleAndFood(LedgerFixture fx) throws Exception {
+    long entries = fx.value(JOURNAL);
+    byte[] valid = sale(1, 0, 2, 1);
+    fx.dispatch(fx.bob, 0xFA1F, Arrays.copyOf(valid, valid.length + 1));
+    fx.dispatch(fx.bob, 0xFA1F, Arrays.copyOf(valid, 9));
+    fx.dispatch(fx.bob, 0xFA1F, sale(1, 0, 1, 2));
+    fx.dispatch(fx.bob, 0xFA1F, ints(0));
+    fx.dispatch(fx.bob, 0xFA1F, sale(1, 0, -1, 1));
+    fx.check(fx.value(JOURNAL) == entries, "malformed and ambiguous sales");
+    fx.dispatch(fx.bob, 0xFA1F, valid);
+    fx.wallet(2, 1000635, 10067);
+    StockIdentity.assertStack(fx.observer, 2, 901, "Potion", 3);
+    fx.check(fx.value(JOURNAL) == entries + 4, "sale legs");
+    fx.insert(3, 0, 0, 901, 3, 1);
+    fx.dispatch(fx.bob, 0xFA1F, valid);
+    fx.check(fx.value(JOURNAL) == entries + 4, "conflicting uid owned by third character");
+    fx.exec("DELETE FROM character_inventory WHERE character_id=3");
+    fx.insert(1, 9, 2, 903, 5, 1);
+    fx.check(fx.result(fx.alice, 0xC452, ints()) == 1, "absent food");
+    fx.check(fx.result(fx.bob, 0xC452, RoleListBuilder.wstr(LedgerFixture.FOOD)) == 1, "wrong owner");
+    fx.check(fx.result(fx.alice, 0xC452, RoleListBuilder.wstr("Blade")) == 1, "wrong class");
+    fx.check(fx.result(fx.alice, 0xC452, RoleListBuilder.wstr(LedgerFixture.FOOD)) == 0, "owned food");
+    fx.check(fx.value("""
+        SELECT count(*) FROM p12_progression_state
+        WHERE state_key='auto_pet_food' AND character_id=1 AND state_value=?
+        """, LedgerFixture.FOOD) == 1, "food identity");
+  }
+
+  private static void auctions(LedgerFixture fx) throws Exception {
+    fx.insert(1, 3, 8, 1042, 1, 8);
+    fx.check(fx.market(fx.marketA, 0x7373, "ignore", 3, 8, 90L, 0, 5) == 0, "register stack slice");
+    long order = fx.value("SELECT oid FROM p9_trades");
+    long escrow = fx.value("SELECT item_uid FROM economy_auction_escrow WHERE oid=?", order);
+    fx.check(escrow != 1042, "split has own identity");
+    fx.check(fx.market(fx.marketA, 0x3356, -order, 1) == 1, "self purchase");
+    fx.check(fx.market(fx.marketB, 0x9E6C, -order) == 1, "wrong owner cancellation");
+    fx.check(fx.market(fx.marketB, 0x3356, -order, 2) == 0, "material purchase");
+    fx.wallet(1, 1000045, 9927);
+    fx.wallet(2, 1000455, 10067);
+    fx.check(fx.value("SELECT qty FROM p9_trades WHERE oid=?", order) == 3, "remaining order");
+    fx.check(fx.value("SELECT sum(stack_count) FROM character_inventory WHERE character_id=2 AND tab=3") == 2,
+        "buyer receives stock");
+    fx.check(fx.value("SELECT count(*) FROM p9_goods") == 0, "no shadow credits");
+    fx.check(fx.market(fx.marketA, 0x9E6C, -order) == 0, "return remainder");
+    fx.check(fx.market(fx.marketA, 0x9E6C, -order) == 1, "repeat withdrawal");
+    StockIdentity.assertStack(fx.observer, 1, escrow, LedgerFixture.MATERIAL, 3);
+    fx.check(fx.value("SELECT count(*) FROM economy_uid_split") == 2, "lineage for both splits");
+    fx.check(fx.market(fx.marketA, 0x7373, "ignored", 3, 8, 75L, 0, 3) == 0, "whole listing");
+    long entire = fx.value("SELECT oid FROM p9_trades");
+    fx.check(fx.market(fx.marketB, 0x3356, -entire, 3) == 0, "whole sale");
+    StockIdentity.assertStack(fx.observer, 2, 1042, LedgerFixture.MATERIAL, 3);
+    fx.check(fx.value("SELECT sum(stack_count) FROM character_inventory WHERE item_row_id=1") == 8,
+        "conserved units");
+    fx.check(fx.value("SELECT count(*) FROM economy_auction_escrow") == 0, "no escrow after sale");
+    fx.check(fx.value("SELECT count(*) FROM economy_uid_split") == 2, "whole UID unchanged");
+  }
+
+  private static void enhancement(LedgerFixture fx) throws Exception {
+    long row = fx.value("SELECT id FROM character_inventory WHERE character_id=1 AND tab=0 AND slot_index=0");
+    fx.exec("UPDATE character_inventory SET enhance_level=14 WHERE id=?", row);
+    fx.insert(1, 3, 20, 8005, 4, 19);
+    var alwaysMiss = new java.util.Random(0) {
+      @Override
+      public double nextDouble() {
+        return Math.nextDown(1.0);
+      }
+    };
+    long prior = fx.value("SELECT gold FROM game_character WHERE id=1");
+    var service = new EnhanceService(fx.db, alwaysMiss);
+    for (int i = 1; i <= 18; i++) {
+      var result = service.apply(1, 0, 0, 20, EnhanceService.MATERIAL);
+      fx.check(result.level() == (i == 18 ? 15 : 14), "bounded level");
+      fx.check(result.losses() == (i == 18 ? 0 : i), "full pity count");
+      fx.check(result.item() == row && result.improved() == (i == 18), "same equipment");
+      prior -= result.fee();
+      fx.check(result.gold() == prior, "fee applied");
+    }
+    fx.check(fx.value("SELECT misses FROM economy_enhance_pity WHERE instance_id=?", row) == 0, "reset pity");
+    fx.exec("""
+        CREATE TRIGGER late_failure BEFORE INSERT ON economy_double_entry_journal
+        WHEN NEW.reason_opcode=0xE61E AND NEW.pair_no=2 AND NEW.side=1
+        BEGIN SELECT RAISE(ABORT,'expected late failure'); END
+        """);
+    long rows = fx.value(JOURNAL);
+    try {
+      service.apply(1, 0, 0, 20, EnhanceService.MATERIAL);
+      throw new AssertionError("late failure did not abort");
+    } catch (SQLException expected) {
+      fx.check(expected.getMessage().contains("expected late failure"), "expected trigger");
+    }
+    fx.exec("DROP TRIGGER late_failure");
+    fx.check(fx.value(JOURNAL) == rows && fx.value("SELECT gold FROM game_character WHERE id=1") == prior,
+        "failed enhancement restored funds and journal");
+    StockIdentity.assertStack(fx.observer, 1, 8005, EnhanceService.MATERIAL, 1);
+  }
+
+  private static void immutable(LedgerFixture fx) throws Exception {
+    String[] rejected = {
+        "DELETE FROM economy_double_entry_journal",
+        "UPDATE economy_double_entry_journal SET balance_after=0",
+        """
+        INSERT OR REPLACE INTO economy_double_entry_journal
+        SELECT tx_id,timestamp_ms,source_account,sink_account,asset_type,item_uid,delta_amount,
+               reason_opcode,balance_after+1,pair_no,side FROM economy_double_entry_journal LIMIT 1
+        """,
+        "UPDATE economy_ledger_tx SET timestamp_ms=0",
+        "DELETE FROM economy_uid_split"
+    };
+    for (String sql : rejected) {
+      try {
+        fx.exec(sql);
+        throw new AssertionError("mutable system records");
+      } catch (SQLException expected) {
+        fx.check(expected.getMessage().contains("Immutable economy record"),
+            "immutability trigger: " + expected.getMessage());
+      }
+    }
+    try (var tx = new WriteTxn(fx.observer)) {
+      fx.exec("""
+          INSERT INTO economy_double_entry_journal
+          SELECT tx_id,timestamp_ms,source_account,sink_account,asset_type,item_uid,delta_amount,
+                 reason_opcode,balance_after,9999,side
+          FROM economy_double_entry_journal WHERE side=-1 LIMIT 1
+          """);
+      tx.commit();
+      throw new AssertionError("orphan entry committed");
+    } catch (SQLException expected) {
+      fx.check(expected.getMessage().contains("FOREIGN KEY"), "deferred credit/debit constraint");
+    }
+  }
+}

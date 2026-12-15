@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】把交易、点券兑换与批量出售落入角色主存档及复式账本。
+ * 【上游入口与下游输出】P12 服务调用；0x5005、0xFA1F、0xBB33、0x057A、0xCB21 同步变更角色、库存、托管和流水。
+ * 【线程模型与不变量】沿用 runAtomic 的 IMMEDIATE 或 SAVEPOINT；失败整单回滚，UID 不能分身。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改动槽位或税率后运行 ZenithLedgerRegression 及 P12DeepeningRegression。
+ */
 package org.jfzr.feature;
 
 import java.sql.Connection;
@@ -14,6 +20,11 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.economy.zenith.CashEscrow;
+import org.jfzr.economy.zenith.StockIdentity;
+import org.jfzr.economy.zenith.TradeJournal;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.util.SlotKey;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -22,7 +33,7 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
  * Feature-flagged, rollback-safe atomic bridge between Phase 12 Waves 1-5 economy/inventory/trade
  * mutations and stock save tables ({@code game_character}, {@code character_inventory}).
  *
- * <p>Controlled by {@code -Djfzr.p12.stockSync=true} (default {@code false}) and automatically
+ * <p>Enabled by default unless stock sync or the main ledger is disabled, and automatically
  * disabled whenever {@code -Djfzr.p12.waves=false}. Every stock mutation executes inside the same
  * SQLite transaction ({@link P12WaveStateDao#runAtomic}) as the corresponding {@code p12_*} ledger
  * write, enforcing non-negative wallet CAS, 1-to-1 equipment UID conservation, and live
@@ -61,7 +72,23 @@ public final class P12StockSaveBridge {
 
   public static boolean isEnabled() {
     return P12WaveRouter.isEnabled()
-        && Boolean.parseBoolean(System.getProperty(STOCK_SYNC_FLAG, "false"));
+        && UnifiedGameLedgerRepository.enabled()
+        && Boolean.parseBoolean(System.getProperty(STOCK_SYNC_FLAG, "true"));
+  }
+
+  static boolean hasStockOwner(P12WaveStateDao dao, int character) {
+    if (!isEnabled()) {
+      return false;
+    }
+    try (var connection = dao.database().open()) {
+      return hasStockTable(connection, "game_character") && hasStockCharacter(connection, character);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Could not verify selected stock character", failure);
+    }
+  }
+
+  private static boolean explicitStockSync() {
+    return isEnabled() && Boolean.getBoolean(STOCK_SYNC_FLAG);
   }
 
   /** Resolves a real 64-bit stock inventory UID from {@code (character_id, slot_index)}. */
@@ -84,9 +111,9 @@ public final class P12StockSaveBridge {
       String sql =
           filterTab
               ? "SELECT id, item_serial, COALESCE(item_serial_hi, 0) FROM character_inventory "
-                  + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 1"
+                  + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 2"
               : "SELECT id, item_serial, COALESCE(item_serial_hi, 0) FROM character_inventory "
-                  + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 1";
+                  + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 2";
       try (PreparedStatement statement = connection.prepareStatement(sql)) {
         statement.setInt(1, characterId);
         if (filterTab) {
@@ -98,7 +125,8 @@ public final class P12StockSaveBridge {
         try (ResultSet rows = statement.executeQuery()) {
           if (rows.next()) {
             long serial64 = (rows.getLong(3) << 32) | (rows.getLong(2) & 0xFFFFFFFFL);
-            return serial64 != 0L ? serial64 : rows.getLong(1);
+            long uid = serial64 != 0L ? serial64 : rows.getLong(1);
+            return rows.next() ? -1L : uid;
           }
         }
       }
@@ -119,25 +147,35 @@ public final class P12StockSaveBridge {
       P12SocialService.TradeEscrowState afterCommit,
       String itemsACsvAfter,
       String itemsBCsvAfter) {
+    return commitBilateralTradeAtomic(stateDao, beforeCommit, afterCommit, itemsACsvAfter, itemsBCsvAfter, null);
+  }
+
+  static Outcome commitBilateralTradeAtomic(
+      P12WaveStateDao stateDao,
+      P12SocialService.TradeEscrowState beforeCommit,
+      P12SocialService.TradeEscrowState afterCommit,
+      String itemsACsvAfter, String itemsBCsvAfter, Map<Long, Integer> quantities) {
     if (!isEnabled() || stateDao == null) {
       return Outcome.NOT_APPLICABLE;
     }
     int partyA = beforeCommit.initiatorId();
     int partyB = beforeCommit.partnerId();
-    if (partyA <= 0 || partyB <= 0 || partyA == partyB) {
-      return Outcome.NOT_APPLICABLE;
-    }
     try {
       return stateDao.runAtomic(
           true,
           connection -> {
-            if (!hasStockTable(connection, "game_character")
-                || !hasStockCharacter(connection, partyA)
-                || !hasStockCharacter(connection, partyB)) {
+            if (!hasStockTable(connection, "game_character")) {
               return Outcome.NOT_APPLICABLE;
             }
-            applyBilateralWalletSwap(connection, partyA, partyB, beforeCommit);
-            applyBilateralInventorySwap(connection, partyA, partyB, beforeCommit);
+            if (partyA <= 0 || partyB <= 0 || partyA == partyB
+                || !hasStockCharacter(connection, partyA) || !hasStockCharacter(connection, partyB)
+                || !TradeJournal.ids(afterCommit.itemsA()).equals(itemsACsvAfter)
+                || !TradeJournal.ids(afterCommit.itemsB()).equals(itemsBCsvAfter)) {
+              throw new BusinessRejectionException("Invalid trade identity or missing participant");
+            }
+            var journal = new TradeJournal(connection, beforeCommit, afterCommit, quantities);
+            applyBilateralWalletSwap(connection, partyA, partyB, beforeCommit, journal);
+            applyBilateralInventorySwap(connection, partyA, partyB, beforeCommit, journal);
             writeCommittedEscrowRow(connection, afterCommit, itemsACsvAfter, itemsBCsvAfter);
             return Outcome.COMMITTED;
           });
@@ -149,6 +187,23 @@ public final class P12StockSaveBridge {
   /** Atomically escrows seller gold from {@code game_character} into a LISTED exchange order. */
   public static StockActionResult registerCashExchangeGoldAtomic(
       P12WaveStateDao stateDao, int characterId, long goldAmount, float rate) {
+    if (!Float.isFinite(rate) || rate <= 0 || goldAmount <= 0 || goldAmount > Integer.MAX_VALUE) {
+      return new StockActionResult(Outcome.REJECTED, 0L, 0L);
+    }
+    // Only for older server-side callers. Reject ambiguous non-integral quotations.
+    double quotient = (double) goldAmount / rate;
+    if (quotient != Math.rint(quotient)) {
+      return new StockActionResult(Outcome.REJECTED, 0L, 0L);
+    }
+    return registerQuotedGoldAtomic(stateDao, characterId, goldAmount, (long) quotient);
+  }
+
+  public static StockActionResult registerQuotedGoldAtomic(
+      P12WaveStateDao stateDao, int characterId, long goldAmount, long salePrice) {
+    if (salePrice <= 0L || salePrice > Integer.MAX_VALUE) {
+      return new StockActionResult(Outcome.REJECTED, 0L, 0L);
+    }
+    float rate = (float) ((double) goldAmount / salePrice);
     if (!isEnabled() || stateDao == null || characterId <= 0) {
       return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
     }
@@ -160,9 +215,11 @@ public final class P12StockSaveBridge {
       return stateDao.runAtomic(
           true,
           connection -> {
-            if (!hasStockTable(connection, "game_character")
-                || !hasStockCharacter(connection, characterId)) {
+            if (!hasStockTable(connection, "game_character")) {
               return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
+            }
+            if (!hasStockCharacter(connection, characterId)) {
+              throw new BusinessRejectionException("Unknown stock owner");
             }
             if (goldAmount <= 0L
                 || goldAmount > Integer.MAX_VALUE
@@ -172,6 +229,7 @@ public final class P12StockSaveBridge {
             }
             long nextGold = adjustCharacterWallet(connection, characterId, -goldAmount, 0L)[0];
             long orderId = insertExchangeOrder(connection, characterId, goldAmount, rate, nowMillis);
+            new CashEscrow(orderId, characterId, goldAmount, salePrice).register(connection, nextGold);
             return new StockActionResult(Outcome.COMMITTED, orderId, nextGold);
           });
     } catch (BusinessRejectionException rejected) {
@@ -190,15 +248,19 @@ public final class P12StockSaveBridge {
       return stateDao.runAtomic(
           true,
           connection -> {
-            if (!hasStockTable(connection, "game_character")
-                || !hasStockCharacter(connection, characterId)) {
+            if (!hasStockTable(connection, "game_character")) {
               return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
+            }
+            if (!hasStockCharacter(connection, characterId)) {
+              throw new BusinessRejectionException("Unknown stock owner");
             }
             long refundGold = cancelListedOrderInTx(connection, orderId, characterId, nowMillis);
             if (refundGold <= 0L) {
               throw new BusinessRejectionException("Order not LISTED for seller");
             }
+            var quote = CashEscrow.withdraw(connection, orderId, characterId, refundGold);
             long nextGold = adjustCharacterWallet(connection, characterId, refundGold, 0L)[0];
+            quote.cancel(connection, nextGold);
             return new StockActionResult(Outcome.COMMITTED, orderId, nextGold);
           });
     } catch (BusinessRejectionException rejected) {
@@ -209,6 +271,12 @@ public final class P12StockSaveBridge {
   /** Atomically matches a LISTED exchange order, settling gold and dia across buyer and seller. */
   public static StockActionResult buyCashExchangeGoldAtomic(
       P12WaveStateDao stateDao, int buyerId, long orderId, String idemKey, long declaredDiaCost) {
+    return buyQuotedGoldAtomic(stateDao, buyerId, orderId, idemKey, -1L, declaredDiaCost);
+  }
+
+  static StockActionResult buyQuotedGoldAtomic(
+      P12WaveStateDao stateDao, int buyerId, long orderId, String idemKey,
+      long declaredGold, long declaredDiaCost) {
     if (!isEnabled() || stateDao == null || buyerId <= 0 || orderId <= 0L) {
       return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
     }
@@ -220,9 +288,11 @@ public final class P12StockSaveBridge {
       return stateDao.runAtomic(
           true,
           connection -> {
-            if (!hasStockTable(connection, "game_character")
-                || !hasStockCharacter(connection, buyerId)) {
+            if (!hasStockTable(connection, "game_character")) {
               return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
+            }
+            if (!hasStockCharacter(connection, buyerId)) {
+              throw new BusinessRejectionException("Unknown stock owner");
             }
             if (!claimIdemInTx(connection, buyerId, idemKey, "CashExchange.BuyGold", nowMillis)) {
               throw new BusinessRejectionException("Duplicate BuyGold idempotency key");
@@ -232,8 +302,14 @@ public final class P12StockSaveBridge {
             if (order == null) {
               throw new BusinessRejectionException("Exchange order unavailable");
             }
-            long diaCost = resolveDiaCost(order, declaredDiaCost);
-            applyExchangeSettlement(connection, buyerId, order, diaCost);
+            var quote = CashEscrow.withdraw(connection, orderId, order.sellerCharacterId(), order.goldAmount());
+            if (buyerId == quote.seller() || declaredDiaCost != quote.dia()
+                || (declaredGold != -1L && declaredGold != quote.gold())) {
+              throw new BusinessRejectionException("Order terms do not match the seller quote");
+            }
+            long[] buyer = adjustCharacterWallet(connection, buyerId, quote.gold(), -quote.dia());
+            long[] seller = adjustCharacterWallet(connection, quote.seller(), 0L, quote.dia());
+            quote.match(connection, buyerId, buyer, seller);
             return new StockActionResult(Outcome.COMMITTED, order.orderId(), order.goldAmount());
           });
     } catch (BusinessRejectionException rejected) {
@@ -244,7 +320,7 @@ public final class P12StockSaveBridge {
   /** Atomically deducts betting stake from {@code game_character.gold} and records the ticket. */
   public static StockActionResult placeBettingStakeAtomic(
       P12WaveStateDao stateDao, int characterId, int roundId, int optionId, long stake) {
-    if (!isEnabled() || stateDao == null || characterId <= 0) {
+    if (!explicitStockSync() || stateDao == null || characterId <= 0) {
       return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
     }
     if (!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao) || stake <= 0L) {
@@ -272,7 +348,7 @@ public final class P12StockSaveBridge {
   /** Atomically marks one PLACED betting ticket CLAIMED and credits bounded non-arbitrage payout. */
   public static StockActionResult claimBettingRewardAtomic(
       P12WaveStateDao stateDao, int characterId) {
-    if (!isEnabled() || stateDao == null || characterId <= 0) {
+    if (!explicitStockSync() || stateDao == null || characterId <= 0) {
       return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
     }
     long nowMillis = System.currentTimeMillis();
@@ -299,7 +375,7 @@ public final class P12StockSaveBridge {
   /** Atomically charges gold and grants an adopted pet item with a unique UID in inventory. */
   public static StockActionResult adoptPetFromShopAtomic(
       P12WaveStateDao stateDao, int characterId, int itemHash) {
-    if (!isEnabled() || stateDao == null || characterId <= 0) {
+    if (!explicitStockSync() || stateDao == null || characterId <= 0) {
       return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
     }
     if (!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)) {
@@ -351,7 +427,8 @@ public final class P12StockSaveBridge {
     if (!isEnabled() || stateDao == null || characterId <= 0) {
       return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
     }
-    if (items == null || items.isEmpty() || !P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)) {
+    if (items == null || items.isEmpty() || items.size() > 256
+        || !P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
     long nowMillis = System.currentTimeMillis();
@@ -359,10 +436,11 @@ public final class P12StockSaveBridge {
       return stateDao.runAtomic(
           true,
           connection -> {
-            if (!hasStockTable(connection, "game_character")
-                || !hasStockTable(connection, "character_inventory")
-                || !hasStockCharacter(connection, characterId)) {
+            if (!hasStockTable(connection, "game_character")) {
               return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
+            }
+            if (!hasStockTable(connection, "character_inventory") || !hasStockCharacter(connection, characterId)) {
+              throw new BusinessRejectionException("Missing inventory owner or stock schema");
             }
             return executeInventoryBatchSaleInTx(connection, characterId, items, nowMillis);
           });
@@ -374,7 +452,7 @@ public final class P12StockSaveBridge {
   /** Atomically charges gold and upgrades/grants a jewel item in {@code character_inventory}. */
   public static StockActionResult upgradeJewelItemAtomic(
       P12WaveStateDao stateDao, int characterId) {
-    if (!isEnabled() || stateDao == null || characterId <= 0) {
+    if (!explicitStockSync() || stateDao == null || characterId <= 0) {
       return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
     }
     if (!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)) {
@@ -405,7 +483,7 @@ public final class P12StockSaveBridge {
       Connection connection,
       int partyA,
       int partyB,
-      P12SocialService.TradeEscrowState beforeCommit)
+      P12SocialService.TradeEscrowState beforeCommit, TradeJournal journal)
       throws SQLException {
     long goldA = beforeCommit.gold();
     long goldB = beforeCommit.partnerGold();
@@ -433,22 +511,16 @@ public final class P12StockSaveBridge {
     if (walletA[0] < goldA || walletA[1] < diaA || walletB[0] < goldB || walletB[1] < diaB) {
       throw new BusinessRejectionException("Insufficient currency for bilateral trade");
     }
-    int first = Math.min(partyA, partyB);
-    int second = Math.max(partyA, partyB);
-    if (first == partyA) {
-      adjustCharacterWallet(connection, first, deltaGoldA, deltaDiaA);
-      adjustCharacterWallet(connection, second, deltaGoldB, deltaDiaB);
-    } else {
-      adjustCharacterWallet(connection, first, deltaGoldB, deltaDiaB);
-      adjustCharacterWallet(connection, second, deltaGoldA, deltaDiaA);
-    }
+    long[] afterA = adjustCharacterWallet(connection, partyA, deltaGoldA, deltaDiaA);
+    long[] afterB = adjustCharacterWallet(connection, partyB, deltaGoldB, deltaDiaB);
+    journal.wallet(connection, walletA, walletB, afterA, afterB);
   }
 
   private static void applyBilateralInventorySwap(
       Connection connection,
       int partyA,
       int partyB,
-      P12SocialService.TradeEscrowState beforeCommit)
+      P12SocialService.TradeEscrowState beforeCommit, TradeJournal journal)
       throws SQLException {
     Set<Long> itemsA = beforeCommit.itemsA();
     Set<Long> itemsB = beforeCommit.itemsB();
@@ -465,8 +537,10 @@ public final class P12StockSaveBridge {
     List<OwnedRow> outB = resolveOutgoingRows(connection, partyB, itemsB, hasTab);
     Map<Integer, Integer> slotsForA = planRecipientSlots(connection, partyB, outB, outA, hasTab);
     Map<Integer, Integer> slotsForB = planRecipientSlots(connection, partyA, outA, outB, hasTab);
-    executePlannedMoves(connection, partyA, partyB, outA, slotsForA);
-    executePlannedMoves(connection, partyB, partyA, outB, slotsForB);
+    stageOutgoing(connection, partyA, outA);
+    stageOutgoing(connection, partyB, outB);
+    executePlannedMoves(connection, partyA, partyB, outA, slotsForA, journal);
+    executePlannedMoves(connection, partyB, partyA, outB, slotsForB, journal);
     Set<Long> afterUidsA = loadCharacterInventoryUids(connection, partyA);
     Set<Long> afterUidsB = loadCharacterInventoryUids(connection, partyB);
     if (!P12EconomyService.verifyUidConservation(beforeUidsA, beforeUidsB, afterUidsA, afterUidsB)) {
@@ -518,12 +592,35 @@ public final class P12StockSaveBridge {
     return assignments;
   }
 
+  private static void stageOutgoing(Connection connection, int owner, List<OwnedRow> outgoing)
+      throws SQLException {
+    // Reserve private negative slots only inside this transaction, before either recipient is filled.
+    String sql = """
+        UPDATE character_inventory SET slot_index=?,slot_key=?
+        WHERE id=? AND character_id=? AND equipped=0 AND slot_index=?
+        """;
+    try (var statement = connection.prepareStatement(sql)) {
+      int reserved = Integer.MIN_VALUE;
+      for (var row : outgoing) {
+        StockIdentity.verify(connection, row.canonicalUid(), 1);
+        statement.setInt(1, reserved);
+        statement.setInt(2, reserved++);
+        statement.setLong(3, row.rowId());
+        statement.setInt(4, owner);
+        statement.setInt(5, row.slotIndex());
+        if (row.slotIndex() < 0 || statement.executeUpdate() != 1) {
+          throw new BusinessRejectionException("Invalid outgoing slot");
+        }
+      }
+    }
+  }
+
   private static void executePlannedMoves(
       Connection connection,
       int fromCharId,
       int toCharId,
       List<OwnedRow> rows,
-      Map<Integer, Integer> targetSlots)
+      Map<Integer, Integer> targetSlots, TradeJournal journal)
       throws SQLException {
     String updateSql =
         "UPDATE character_inventory SET character_id = ?, slot_index = ?, slot_key = ? "
@@ -534,13 +631,14 @@ public final class P12StockSaveBridge {
       try (PreparedStatement statement = connection.prepareStatement(updateSql)) {
         statement.setInt(1, toCharId);
         statement.setInt(2, targetSlot);
-        statement.setInt(3, InventoryDao.SLOT_KEY_BASE + targetSlot);
+        statement.setInt(3, SlotKey.of(targetSlot));
         statement.setLong(4, row.rowId());
         statement.setInt(5, fromCharId);
         if (statement.executeUpdate() != 1) {
           throw new BusinessRejectionException(
               "Concurrent inventory modification on row " + row.rowId());
         }
+        journal.move(connection, fromCharId, toCharId, row.rowId(), row.canonicalUid());
       }
     }
   }
@@ -580,7 +678,9 @@ public final class P12StockSaveBridge {
       try (ResultSet rows = statement.executeQuery()) {
         while (rows.next()) {
           long serial64 = (rows.getLong(3) << 32) | (rows.getLong(2) & 0xFFFFFFFFL);
-          uids.add(serial64 != 0L ? serial64 : rows.getLong(1));
+          if (!uids.add(serial64 != 0L ? serial64 : rows.getLong(1))) {
+            throw new BusinessRejectionException("Duplicate stock item identity");
+          }
         }
       }
     }
@@ -626,34 +726,41 @@ public final class P12StockSaveBridge {
       Connection connection, int characterId, List<SellItemRequest> items, long nowMillis)
       throws SQLException {
     boolean hasTab = hasColumn(connection, "character_inventory", "tab");
+    var journal = new UnifiedGameLedgerRepository(connection, 0xFA1F, null);
+    Set<Long> touched = new HashSet<>();
     long totalGold = 0L;
     for (SellItemRequest req : items) {
-      long pieceGold = executeSingleSlotSaleInTx(connection, characterId, req, hasTab);
+      long pieceGold = executeSingleSlotSaleInTx(connection, characterId, req, hasTab, journal, touched);
       try {
         totalGold = Math.addExact(totalGold, pieceGold);
       } catch (ArithmeticException overflow) {
         throw new BusinessRejectionException("Batch sale gold overflow");
       }
     }
-    long nextGold = adjustCharacterWallet(connection, characterId, totalGold, 0L)[0];
+    long[] after = adjustCharacterWallet(connection, characterId, totalGold, 0L);
+    StockIdentity.assertWallet(connection, characterId, after[0], after[1]);
+    long nextGold = after[0];
+    journal.grant(characterId, "shop", "GOLD", 0, totalGold, nextGold);
     incrementProgressionInTx(
         connection, characterId, "shop_batch_sells", "SOLD", items.size(), nowMillis);
     return new StockActionResult(Outcome.COMMITTED, totalGold, nextGold);
   }
 
   private static long executeSingleSlotSaleInTx(
-      Connection connection, int characterId, SellItemRequest req, boolean hasTab)
+      Connection connection, int characterId, SellItemRequest req, boolean hasTab,
+      UnifiedGameLedgerRepository journal, Set<Long> touched)
       throws SQLException {
-    if (req == null || req.slotIndex() < 0 || req.count() < 0) {
+    if (req == null || req.slotIndex() < 0 || req.count() < 0 || req.tabCategory() < -1
+        || req.tabCategory() >= 0 && (!hasTab || req.count() == 0)) {
       throw new BusinessRejectionException("Invalid sell slot request");
     }
     boolean filterTab = hasTab && req.tabCategory() >= 0;
     String selectSql =
         filterTab
-            ? "SELECT id, item_id, COALESCE(stack_count, 1) FROM character_inventory "
-                + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 1"
-            : "SELECT id, item_id, COALESCE(stack_count, 1) FROM character_inventory "
-                + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 1";
+            ? "SELECT id, item_id, stack_count FROM character_inventory "
+                + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 2"
+            : "SELECT id, item_id, stack_count FROM character_inventory "
+                + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 2";
     long rowId;
     String itemId;
     int stackCount;
@@ -672,7 +779,11 @@ public final class P12StockSaveBridge {
         }
         rowId = rows.getLong(1);
         itemId = rows.getString(2);
-        stackCount = Math.max(1, rows.getInt(3));
+        long quantity = rows.getLong(3);
+        if (quantity < 1 || quantity > Integer.MAX_VALUE || rows.next() || !touched.add(rowId)) {
+          throw new BusinessRejectionException("Ambiguous sale or invalid stack count");
+        }
+        stackCount = (int) quantity;
       }
     }
     int sellCount = req.count() > 0 ? req.count() : stackCount;
@@ -686,7 +797,11 @@ public final class P12StockSaveBridge {
     } catch (ArithmeticException overflow) {
       throw new BusinessRejectionException("Sale price arithmetic overflow");
     }
+    long uid = StockIdentity.owned(connection, characterId, rowId);
     applyInventoryDeductionInTx(connection, characterId, rowId, stackCount, sellCount);
+    StockIdentity.assertStack(connection, characterId, uid, itemId, stackCount - sellCount);
+    journal.consume(characterId, "shop", UnifiedGameLedgerRepository.item(itemId),
+        uid, sellCount, stackCount - sellCount);
     return slotGold;
   }
 
@@ -726,6 +841,10 @@ public final class P12StockSaveBridge {
       return;
     }
     cleanupEquipmentAuxTablesInTx(connection, characterId, rowId);
+    try (var clear = connection.prepareStatement("DELETE FROM economy_enhance_pity WHERE instance_id=?")) {
+      clear.setLong(1, rowId);
+      clear.executeUpdate();
+    }
     String deleteSql =
         "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND equipped = 0";
     try (PreparedStatement delete = connection.prepareStatement(deleteSql)) {
@@ -822,7 +941,10 @@ public final class P12StockSaveBridge {
 
   private static long[] readCharacterWallet(Connection connection, int characterId)
       throws SQLException {
-    String sql = "SELECT gold, dia FROM game_character WHERE id = ?";
+    String sql = """
+        SELECT gold,dia FROM game_character WHERE id=? AND typeof(gold)='integer' AND typeof(dia)='integer'
+          AND gold BETWEEN 0 AND 2147483647 AND dia BETWEEN 0 AND 2147483647
+        """;
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       try (ResultSet rows = statement.executeQuery()) {
@@ -862,51 +984,6 @@ public final class P12StockSaveBridge {
       }
     }
     return new long[] {nextGold, nextDia};
-  }
-
-  private static void applyExchangeSettlement(
-      Connection connection,
-      int buyerId,
-      P12WaveStateDao.CashExchangeOrderRow order,
-      long diaCost)
-      throws SQLException {
-    if (order.sellerCharacterId() == buyerId) {
-      adjustCharacterWallet(connection, buyerId, order.goldAmount(), 0L);
-      return;
-    }
-    if (!hasStockCharacter(connection, order.sellerCharacterId())) {
-      adjustCharacterWallet(connection, buyerId, order.goldAmount(), -diaCost);
-      return;
-    }
-    int first = Math.min(buyerId, order.sellerCharacterId());
-    if (first == buyerId) {
-      adjustCharacterWallet(connection, buyerId, order.goldAmount(), -diaCost);
-      adjustCharacterWallet(connection, order.sellerCharacterId(), 0L, diaCost);
-    } else {
-      adjustCharacterWallet(connection, order.sellerCharacterId(), 0L, diaCost);
-      adjustCharacterWallet(connection, buyerId, order.goldAmount(), -diaCost);
-    }
-  }
-
-  private static long resolveDiaCost(
-      P12WaveStateDao.CashExchangeOrderRow order, long declaredDiaCost) {
-    if (declaredDiaCost < 0L) {
-      throw new BusinessRejectionException("Negative declared dia cost");
-    }
-    float rawRate = order.exchangeRate();
-    if (!Float.isFinite(rawRate) || rawRate <= 0.0F) {
-      throw new BusinessRejectionException("Invalid stored exchange rate");
-    }
-    double computed = Math.ceil((double) order.goldAmount() / (double) rawRate);
-    if (!Double.isFinite(computed) || computed < 1.0 || computed > Integer.MAX_VALUE) {
-      throw new BusinessRejectionException("Order dia cost out of bounds");
-    }
-    long requiredDia = (long) computed;
-    if (declaredDiaCost > 0L && declaredDiaCost < requiredDia) {
-      throw new BusinessRejectionException(
-          "Declared dia " + declaredDiaCost + " below authoritative price " + requiredDia);
-    }
-    return requiredDia;
   }
 
   private static void writeCommittedEscrowRow(

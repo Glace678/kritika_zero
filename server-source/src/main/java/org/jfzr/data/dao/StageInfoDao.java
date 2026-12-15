@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】以已绑定的关卡图查询关卡、双下标波次及扇区；数据库保留村庄、路线和角色等级信息。
+ * 【上游入口与下游输出】启动关联只读目录，StageBusinessFrames、StageWaveRuntime 和关卡切换按同一快照查询。
+ * 【线程模型与不变量】目录只读，依赖会话的 SQL 使用短连接；相同触发组的多个子项不可合并。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整目录和数据库映射先跑 UniversalStageRegression，勿绕过入口执照。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
@@ -9,9 +15,13 @@ import java.util.List;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.SdbSectorReader;
 import org.jfzr.protocol.WaveSpawner;
+import org.jfzr.world.stage.StageGraph;
+import org.jfzr.world.stage.StagePortals;
+import org.jfzr.world.stage.UniversalStageCatalog;
 
 public final class StageInfoDao {
   private final Database db;
+  private final WaveSpawner.View waveView;
 
   public String stageByRowId(long inputDb) {
     try {
@@ -34,7 +44,57 @@ public final class StageInfoDao {
   }
 
   public StageInfoDao(Database inputDb) {
+    this(inputDb, WaveSpawner.view());
+  }
+
+  public StageInfoDao(Database inputDb, WaveSpawner.View waveView) {
     this.db = inputDb;
+    this.waveView = java.util.Objects.requireNonNull(waveView);
+  }
+
+  public UniversalStageCatalog catalog() {
+    return waveView.catalog();
+  }
+
+  /** 0xF704 只携带序号；数据库场景和客户端序列必须逐一相符，不能在错位时继续生成。 */
+  public List<SdbSectorReader.Pop> verifiedInitial(Connection connection, String stage, String sector) {
+    long row = SdbSectorReader.sectorRowId(connection, stage, sector);
+    if (row < 0) {
+      throw new IllegalArgumentException("Missing stage registration: " + stage + "/" + sector);
+    }
+    var source = catalog().stage(stage);
+    if (source == null) {
+      return List.copyOf(SdbSectorReader.popInfos(connection, row));
+    }
+    var area = source.sectors().get(sector);
+    if (area == null || !area.map().equals(scenePath(connection, row))) {
+      throw new IllegalStateException("Scene mismatch: " + stage + "/" + sector);
+    }
+    var rows = SdbSectorReader.popInfos(connection, row);
+    if (rows.size() != area.initial().size()) {
+      throw new IllegalStateException("Initial population mismatch: " + stage + "/" + sector);
+    }
+    var validated = new ArrayList<SdbSectorReader.Pop>(rows.size());
+    for (var entry : area.initial()) {
+      var registered = rows.get(entry.ordinal());
+      if (registered.ordinal() != entry.ordinal() || !entry.npc().equals(registered.npcId())) {
+        throw new IllegalStateException("Initial actor mismatch: " + stage + "/" + sector + "/" + entry.ordinal());
+      }
+      validated.add(new SdbSectorReader.Pop(entry.ordinal(), entry.npc(), entry.sourcePosition(),
+          entry.sourceDirection(), entry.location(), entry.team()));
+    }
+    return List.copyOf(validated);
+  }
+
+  private static String scenePath(Connection connection, long row) {
+    try (var statement = connection.prepareStatement("SELECT SectorPath FROM Sector WHERE row_id=?")) {
+      statement.setLong(1, row);
+      try (var result = statement.executeQuery()) {
+        return result.next() ? result.getString(1) : null;
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read registered map failed", failure);
+    }
   }
 
   public int stageLevel(String stageLevelKey) {
@@ -193,6 +253,17 @@ public final class StageInfoDao {
 
   public StageInfoDao.Destination destination(
       String destinationKey, String inputDestinationKey, String localDestinationKey) {
+    return destination(destinationKey, inputDestinationKey, localDestinationKey, null);
+  }
+
+  public Destination destination(
+      String destinationKey, String inputDestinationKey, String localDestinationKey,
+      StageGraph.Endpoint incoming) {
+    var stage = catalog().stage(destinationKey);
+    if (stage != null) {
+      var target = StagePortals.destination(stage, inputDestinationKey, localDestinationKey, incoming);
+      return target == null ? null : new Destination(target.stage(), target.sector(), target.gate());
+    }
     try {
       StageInfoDao.Destination currentDestination;
       try (Connection connection = this.db.open();
@@ -285,6 +356,15 @@ public final class StageInfoDao {
   }
 
   public float[] spawn(StageInfoDao.Destination inputDestination) {
+    var stage = catalog().stage(inputDestination.stageId());
+    if (stage != null) {
+      var sector = stage.sectors().get(inputDestination.sectorId());
+      if (sector == null) {
+        throw new IllegalArgumentException("Unknown portal sector: " + inputDestination);
+      }
+      return StagePortals.spawn(
+          sector, inputDestination.gateId(), Double.parseDouble(setting("warp_spawn_margin")));
+    }
     try {
       float[] floatArray;
       try (Connection connection = this.db.open();
@@ -354,6 +434,11 @@ public final class StageInfoDao {
   }
 
   public List<String> baseNpcs(String baseNpcsKey, String inputBaseNpcsKey) {
+    var stage = catalog().stage(baseNpcsKey);
+    if (stage != null) {
+      var area = stage.sectors().get(inputBaseNpcsKey);
+      return area == null ? List.of() : area.initial().stream().map(StageGraph.Population::npc).toList();
+    }
     try {
       List entries;
       try (Connection connection = this.db.open()) {
@@ -371,6 +456,11 @@ public final class StageInfoDao {
   }
 
   public boolean bossSector(String bossSectorKey, String inputBossSectorKey) {
+    var stage = catalog().stage(bossSectorKey);
+    if (stage != null) {
+      var sector = stage.sectors().get(inputBossSectorKey);
+      return sector != null && sector.boss();
+    }
     try {
       boolean enabled;
       try (Connection connection = this.db.open();
@@ -426,6 +516,21 @@ public final class StageInfoDao {
   }
 
   public boolean bossNpc(String bossNpcKey, String inputBossNpcKey, String localBossNpcKey) {
+    var stage = catalog().stage(bossNpcKey);
+    if (stage != null) {
+      var sector = stage.sectors().get(inputBossNpcKey);
+      if (sector == null || !bossNpc(localBossNpcKey)) {
+        return false;
+      }
+      for (var trigger : sector.triggers().values()) {
+        if (localBossNpcKey.equals(trigger.condition().destroyed())
+            && trigger.pools().stream().flatMap(pool -> pool.population().stream())
+                .anyMatch(pop -> bossNpc(pop.npc()))) {
+          return false;
+        }
+      }
+      return true;
+    }
     if (!this.bossNpc(localBossNpcKey)) {
       return false;
     } else {
@@ -451,47 +556,12 @@ public final class StageInfoDao {
     }
   }
 
-  public WaveSpawner.WaveGroup waveGroup(
-      String waveGroupKey, String inputWaveGroupKey, int waveGroupIndex) {
-    try (Connection connection = this.db.open()) {
-      WaveSpawner.WaveGroup currentWaveGroup;
-
-      long sectorRowId = SdbSectorReader.sectorRowId(connection, waveGroupKey, inputWaveGroupKey);
-
-      try (PreparedStatement findAdditionalNpcPopInfosType =
-          connection.prepareStatement(
-              "SELECT i.row_id,i.Repeat_Count,i.Repeat_Interval,i.Condition_DestroyedNpcId FROM AdditionalNpcPopInfosType t JOIN AdditionalNpcPopInfo i ON i._parent_table='AdditionalNpcPopInfosType' AND i._parent_row_id=CAST(t.row_id AS TEXT) WHERE t._parent_table='Sector' AND t._parent_row_id=? AND CAST(t._ordinal AS INTEGER)=? ORDER BY CAST(i._ordinal AS INTEGER),i.row_id LIMIT 1")) {
-        findAdditionalNpcPopInfosType.setString(1, Long.toString(sectorRowId));
-        findAdditionalNpcPopInfosType.setInt(2, waveGroupIndex);
-
-        try (ResultSet rows = findAdditionalNpcPopInfosType.executeQuery()) {
-          if (!rows.next()) {
-            return null;
-          }
-
-          long identifier = rows.getLong(1);
-          WaveSpawner.WaveGroup localWaveGroup =
-              new WaveSpawner.WaveGroup(
-                  waveGroupIndex, rows.getInt(2), rows.getDouble(3), rows.getString(4));
-
-          appendWavePools(connection, identifier, localWaveGroup);
-
-          currentWaveGroup = localWaveGroup.pools.isEmpty() ? null : localWaveGroup;
-        }
-      }
-
-      return currentWaveGroup;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Read wave definition failed", failure);
-    }
+  public WaveSpawner.WaveGroup waveGroup(String stage, String sector, int group) {
+    return waveGroup(stage, sector, group, 0);
   }
 
-  private static float[] npcScale(Connection conn, String npcId) {
-    float[] configuredScale = configuredNpcScale(conn, npcId);
-    if (configuredScale != null) {
-      return configuredScale;
-    }
-    return WaveSpawner.scaleOf(npcId);
+  public WaveSpawner.WaveGroup waveGroup(String stage, String sector, int group, int info) {
+    return waveView.group(stage, sector, group, info);
   }
 
   public String nextStage(String nextStageKey) {
@@ -525,6 +595,10 @@ public final class StageInfoDao {
   }
 
   public List<String> sectors(String sectorsKey) {
+    var stage = catalog().stage(sectorsKey);
+    if (stage != null) {
+      return List.copyOf(stage.sectors().keySet());
+    }
     ArrayList<String> entries = new ArrayList<>();
     if (!(sectorsKey != null && !sectorsKey.isBlank())) {
       return entries;
@@ -552,6 +626,10 @@ public final class StageInfoDao {
   }
 
   public String startingSector(String startingSectorKey) {
+    var stage = catalog().stage(startingSectorKey);
+    if (stage != null) {
+      return stage.start();
+    }
     if (startingSectorKey != null && !startingSectorKey.isBlank()) {
       try {
         String text;
@@ -633,113 +711,5 @@ public final class StageInfoDao {
     public Segment(int number, int inputNumber) {
       this(number, inputNumber, null);
     }
-  }
-
-  private static float[] parseNpcScale(String scaleText) {
-    double[] vec = SdbSectorReader.parseVec(scaleText);
-    if (vec != null
-        && vec.length == 3
-        && Double.isFinite(vec[0])
-        && Double.isFinite(vec[1])
-        && Double.isFinite(vec[2])
-        && vec[0] > 0.0
-        && vec[1] > 0.0
-        && vec[2] > 0.0) {
-      return new float[] {(float) vec[0], (float) vec[1], (float) vec[2]};
-    }
-
-    return null;
-  }
-
-  private static float[] configuredNpcScale(Connection conn, String npcId) {
-    if (npcId == null || npcId.isBlank()) {
-      return null;
-    }
-    String sql =
-        "SELECT Scale FROM ("
-            + "SELECT Scale, 0 AS prio, row_id FROM Npc WHERE Id=? AND Scale IS NOT NULL AND Scale<>'' "
-            + "UNION ALL "
-            + "SELECT n.Scale, 1 AS prio, a.row_id FROM NamedNpc a JOIN Npc n ON n.Id=a.BaseNpcId WHERE a.Id=? AND n.Scale IS NOT NULL AND n.Scale<>''"
-            + ") ORDER BY prio, row_id LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, npcId);
-      ps.setString(2, npcId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          float[] scale = parseNpcScale(rs.getString(1));
-          if (scale != null) {
-            return scale;
-          }
-        }
-      }
-    } catch (SQLException ignored) {
-    }
-    return null;
-  }
-
-  private static void appendWavePools(
-      Connection connection, long identifier, WaveSpawner.WaveGroup localWaveGroup)
-      throws SQLException {
-    try (PreparedStatement findPopGroupInfo =
-        connection.prepareStatement(
-            "SELECT row_id,RateValue FROM PopGroupInfo WHERE _parent_table='AdditionalNpcPopInfo' AND _parent_row_id=? ORDER BY CAST(_ordinal AS INTEGER),row_id")) {
-      findPopGroupInfo.setString(1, Long.toString(identifier));
-
-      try (ResultSet currentRows = findPopGroupInfo.executeQuery()) {
-        while (currentRows.next()) {
-          ArrayList entries = new ArrayList();
-
-          appendWavePoolNpcs(connection, currentRows, entries);
-
-          if (!entries.isEmpty()) {
-            localWaveGroup.pools.add(entries);
-          }
-        }
-      }
-    }
-  }
-
-  private static void appendWavePoolNpcs(
-      Connection connection, ResultSet currentRows, ArrayList<WaveSpawner.WaveNpc> entries)
-      throws SQLException {
-    try (PreparedStatement findPopInfo =
-        connection.prepareStatement(
-            "SELECT NpcId,Position,Direction,DefaultActionId FROM PopInfo WHERE _parent_table='PopGroupInfo' AND _parent_row_id=? ORDER BY CAST(_ordinal AS INTEGER),row_id")) {
-      findPopInfo.setString(1, Long.toString(currentRows.getLong(1)));
-
-      try (ResultSet localRows = findPopInfo.executeQuery()) {
-        while (localRows.next()) {
-          entries.add(readWaveNpc(connection, currentRows, localRows));
-        }
-      }
-    }
-  }
-
-  private static WaveSpawner.WaveNpc readWaveNpc(
-      Connection connection, ResultSet currentRows, ResultSet localRows) throws SQLException {
-    String text = localRows.getString(1);
-    double[] amounts = SdbSectorReader.parseVec(localRows.getString(2));
-    double[] currentAmounts = SdbSectorReader.parseVec(localRows.getString(3));
-    if (amounts == null
-        || amounts.length != 2
-        || currentAmounts == null
-        || currentAmounts.length != 3) {
-      throw new IllegalStateException("Invalid wave geometry");
-    }
-
-    float[] floatArray = npcScale(connection, text);
-    return new WaveSpawner.WaveNpc(
-        text,
-        (float) amounts[0],
-        (float) amounts[1],
-        (float) currentAmounts[0],
-        (float) currentAmounts[1],
-        (float) currentAmounts[2],
-        currentRows.getDouble(2),
-        localRows.getString(4),
-        floatArray[0],
-        floatArray[1],
-        floatArray[2],
-        WaveSpawner.hpOf(text));
   }
 }

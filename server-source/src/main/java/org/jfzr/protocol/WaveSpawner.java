@@ -1,397 +1,242 @@
+/*
+ * 【模块职责】把完整 Stage 图中的波次池投影成客户端 0x6D54 实体，保留动作、阵营、位置、方向及护送对象标志。
+ * 【上游入口与下游输出】GameContext 绑定资源根，StageInfoDao 解析双下标；StageWaveRuntime 按房间状态选池。
+ * 【线程模型与不变量】启动时一次发布目录及外观快照；不同数据库保有原快照；不缓存任何房间存活或重放状态。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】新增字段对照 NpcSpawnCodec，运行 tools/zenith_stages_verify.py 全量回读。
+ */
 package org.jfzr.protocol;
 
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Stream;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import org.jfzr.world.stage.StageGraph;
+import org.jfzr.world.stage.UniversalStageCatalog;
 
 public final class WaveSpawner {
-  private static final Logger log = LoggerFactory.getLogger(WaveSpawner.class);
-  private static volatile String RES_ROOT =
-      org.jfzr.config.ServerConfig.load().effectiveResourceRoot();
-  private static final Map<String, List<WaveSpawner.WaveGroup>> CACHE = new LinkedHashMap<>();
-
-  public static synchronized void bindResourceRoot(String root) {
-    String normalized = Path.of(root).toAbsolutePath().normalize().toString();
-    if (!normalized.equals(RES_ROOT)) {
-      RES_ROOT = normalized;
-      CACHE.clear();
-    }
-  }
+  private static final Pattern SCALE = Pattern.compile("<Scale type=\"float3\" value=\"\\(([^)]+)\\)\"");
+  private static final Pattern LIFE = Pattern.compile(
+      "<(?:MaxHp|MaxHP|Hp) type=\"(?:float|int|uint32|int64)\" value=\"([^\"]+)\"");
+  private static volatile View current;
 
   private WaveSpawner() {}
 
-  public static synchronized List<WaveSpawner.WaveGroup> groups(
-      String groupsKey, String inputTriggeredIndex) {
-    String text = groupsKey + "/" + inputTriggeredIndex;
-    if (CACHE.containsKey(text)) {
-      return CACHE.get(text);
-    } else {
-      List currentEntries = parse(groupsKey, inputTriggeredIndex);
-      CACHE.put(text, currentEntries);
-      return currentEntries;
+  public static synchronized void bindResourceRoot(String root) {
+    Path path = Path.of(root).toAbsolutePath().normalize();
+    if (current == null || !path.equals(current.catalog().root())) {
+      current = new View(UniversalStageCatalog.load(path));
     }
   }
 
-  private static List<WaveSpawner.WaveGroup> parse(String parseKey, String inputTriggeredIndex) {
-    ArrayList currentEntries = new ArrayList();
-
-    try {
-      Matcher matcher = Pattern.compile("^(Ep[0-9]{2})(Stage[0-9][0-9A-Z])$").matcher(parseKey);
-      if (!matcher.matches()) {
-        log.warn("[wave] \u65e0\u6cd5\u4ece {} \u63a8\u51fa\u5730\u56fe\u8def\u5f84", parseKey);
-        return currentEntries;
-      }
-
-      Path path =
-          Path.of(
-              RES_ROOT, "Common", "Database", "Stage", matcher.group(1), matcher.group(2) + ".xml");
-      if (!Files.isRegularFile(path)) {
-        log.warn("[wave] \u5730\u56fe XML \u4e0d\u5b58\u5728: {}", path);
-        return currentEntries;
-      }
-
-      byte[] allBytes = Files.readAllBytes(path);
-      String text =
-          allBytes.length >= 2 && (allBytes[0] & 255) == 255 && (allBytes[1] & 255) == 254
-              ? new String(allBytes, StandardCharsets.UTF_16LE)
-              : new String(allBytes, StandardCharsets.UTF_8);
-      int indexOf = text.indexOf("<Id type=\"wstring\" value=\"" + inputTriggeredIndex + "\"");
-      if (indexOf < 0) {
-        log.warn("[wave] XML \u4e2d\u627e\u4e0d\u5230\u6247\u533a {}", inputTriggeredIndex);
-        return currentEntries;
-      }
-
-      int currentIndexOf = text.indexOf("<Id type=\"wstring\" value=\"Sector", indexOf + 10);
-      String currentText =
-          text.substring(indexOf, currentIndexOf > indexOf ? currentIndexOf : text.length());
-      int localIndexOf = currentText.indexOf("<AdditionalNpcPopInfos");
-      if (localIndexOf < 0) {
-        log.info("[wave] {} / {} \u65e0\u9644\u52a0\u7ec4", parseKey, inputTriggeredIndex);
-        return currentEntries;
-      }
-
-      int indexOf2 = currentText.indexOf("</AdditionalNpcPopInfos>", localIndexOf);
-      String localText =
-          currentText.substring(
-              localIndexOf, indexOf2 > localIndexOf ? indexOf2 + 25 : currentText.length());
-      parseAdditionalGroups(parseKey, inputTriggeredIndex, localText, currentEntries);
-    } catch (Exception failure) {
-      log.warn(
-          "[wave] \u89e3\u6790 {} / {} \u5931\u8d25: {}",
-          new Object[] {parseKey, inputTriggeredIndex, failure.toString()});
+  public static View view() {
+    var selected = current;
+    if (selected == null) {
+      bindResourceRoot(org.jfzr.config.ServerConfig.load().effectiveResourceRoot());
+      selected = current;
     }
-
-    return currentEntries;
+    return selected;
   }
 
-  private static void parseAdditionalGroups(
-      String parseKey,
-      String inputTriggeredIndex,
-      String localText,
-      List<WaveGroup> currentEntries) {
-    ArrayList localEntries = new ArrayList();
-    int number = 0;
-
-    while ((number =
-            localText.indexOf(
-                "<item type=\"Apple::Sdb::SectorInfo::AdditionalNpcPopInfo\">", number))
-        >= 0) {
-      localEntries.add(number);
-      number += "<item type=\"Apple::Sdb::SectorInfo::AdditionalNpcPopInfo\">".length();
-    }
-
-    localEntries.add(localText.length());
-
-    for (int index = 0; index + 1 < localEntries.size(); index++) {
-      String text2 =
-          localText.substring(
-              (Integer) localEntries.get(index), (Integer) localEntries.get(index + 1));
-      WaveGroup waveGroup = parseWaveGroup(index, text2);
-      if (!waveGroup.pools.isEmpty()) {
-        currentEntries.add(waveGroup);
-      }
-
-      log.info(
-          "[wave] {} / {} \u7ec4{}: Count={} Interval={}s \u89e6\u53d1'{}' \u6c60\u6570={}"
-              + " \u603b\u6570={}",
-          new Object[] {
-            parseKey,
-            inputTriggeredIndex,
-            index,
-            waveGroup.repeatCount,
-            waveGroup.interval,
-            waveGroup.destroyedNpcId,
-            waveGroup.pools.size(),
-            waveGroup.pools.stream().mapToInt(List::size).sum()
-          });
-    }
+  public static List<WaveGroup> groups(String stage, String sector) {
+    return view().groups(stage, sector);
   }
 
-  private static WaveGroup parseWaveGroup(int index, String text2) {
-    int currentIntOf = intOf(text2, "<Count type=\"int\" value=\"(-?\\d+)\"");
-    double currentDblOf = dblOf(text2, "<Interval type=\"float\" value=\"([-0-9.]+)\"");
-    String currentStrOf = strOf(text2, "<DestroyedNpcId type=\"wstring\" value=\"([^\"]*)\"");
-    WaveSpawner.WaveGroup waveGroup =
-        new WaveSpawner.WaveGroup(index, currentIntOf, currentDblOf, currentStrOf);
-    ArrayList entries2 = new ArrayList();
-    int currentNumber = 0;
+  private record Traits(float sx, float sy, float sz, long explicitHp) {}
 
-    while ((currentNumber =
-            text2.indexOf(
-                "<item type=\"Apple::Sdb::SectorInfo::AdditionalNpcPopInfo::PopGroupInfo\">",
-                currentNumber))
-        >= 0) {
-      entries2.add(currentNumber);
-      currentNumber +=
-          "<item type=\"Apple::Sdb::SectorInfo::AdditionalNpcPopInfo::PopGroupInfo\">".length();
-    }
+  private record Identity(String stage, String sector, StageGraph.Key key) {}
 
-    entries2.add(text2.length());
+  public static final class View {
+    private final UniversalStageCatalog catalog;
+    private final Map<Identity, WaveGroup> waves;
 
-    for (int currentIndex = 0; currentIndex + 1 < entries2.size(); currentIndex++) {
-      String text3 =
-          text2.substring(
-              (Integer) entries2.get(currentIndex), (Integer) entries2.get(currentIndex + 1));
-      double localDblOf = dblOf(text3, "<RateValue type=\"float\" value=\"([-0-9.]+)\"");
-      List entries3 = entries(text3, localDblOf);
-      if (!entries3.isEmpty()) {
-        waveGroup.pools.add(entries3);
-      }
-    }
-
-    return waveGroup;
-  }
-
-  private static List<WaveSpawner.WaveNpc> entries(String entriesKey, double inputTriggeredIndex) {
-    ArrayList currentEntries = new ArrayList();
-    Matcher matcher =
-        Pattern.compile(
-                "<Position type=\"float2\""
-                    + " value=\"\\(([-0-9.]+),([-0-9.]+)\\)\"\\s*/>\\s*<Direction type=\"float3\""
-                    + " value=\"\\(([-0-9.]+),([-0-9.]+),([-0-9.]+)\\)\"\\s*/>\\s*<NpcId"
-                    + " type=\"wstring\" value=\"([^\"]+)\"\\s*/>\\s*(?:<DefaultActionId"
-                    + " type=\"wstring\" value=\"([^\"]*)\"\\s*/>)?")
-            .matcher(entriesKey);
-
-    while (matcher.find()) {
-      String group = matcher.group(6);
-      String currentGroup = matcher.group(7) == null ? "" : matcher.group(7);
-      float[] floatArray = scaleOf(group);
-      long currentHpOf = hpOf(group);
-      currentEntries.add(
-          new WaveSpawner.WaveNpc(
-              group,
-              Float.parseFloat(matcher.group(1)),
-              Float.parseFloat(matcher.group(2)),
-              Float.parseFloat(matcher.group(3)),
-              Float.parseFloat(matcher.group(4)),
-              Float.parseFloat(matcher.group(5)),
-              inputTriggeredIndex,
-              currentGroup,
-              floatArray[0],
-              floatArray[1],
-              floatArray[2],
-              currentHpOf));
-    }
-
-    return currentEntries;
-  }
-
-  private static int intOf(String intOfKey, String inputTriggeredIndex) {
-    Matcher matcher = Pattern.compile(inputTriggeredIndex).matcher(intOfKey);
-    return matcher.find() ? Integer.parseInt(matcher.group(1)) : -1;
-  }
-
-  private static double dblOf(String dblOfKey, String inputTriggeredIndex) {
-    Matcher matcher = Pattern.compile(inputTriggeredIndex).matcher(dblOfKey);
-    return matcher.find() ? Double.parseDouble(matcher.group(1)) : 0.0;
-  }
-
-  private static String strOf(String strOfKey, String inputTriggeredIndex) {
-    Matcher matcher = Pattern.compile(inputTriggeredIndex).matcher(strOfKey);
-    return matcher.find() ? matcher.group(1) : "";
-  }
-
-  /** Direct scalar XML fields of the identified definition, shared with the clear classifier. */
-  public static String npcSeg(String id) {
-    return NpcXmlCatalog.segment(RES_ROOT, id);
-  }
-
-  public static float[] scaleOf(String scaleOfKey) {
-    String currentNpcSeg = npcSeg(scaleOfKey);
-    if (currentNpcSeg == null) {
-      return new float[] {1.0F, 1.0F, 1.0F};
-    } else {
-      Matcher matcher =
-          Pattern.compile(
-                  "<Scale type=\"float3\" value=\"\\(\\s*([-0-9.]+)\\s*,\\s*"
-                      + "([-0-9.]+)\\s*,\\s*([-0-9.]+)\\s*\\)\"")
-              .matcher(currentNpcSeg);
-      return matcher.find()
-          ? new float[] {
-            Float.parseFloat(matcher.group(1)),
-            Float.parseFloat(matcher.group(2)),
-            Float.parseFloat(matcher.group(3))
+    public View(UniversalStageCatalog catalog) {
+      this.catalog = catalog;
+      var visuals = new HashMap<String, Traits>();
+      var compiled = new HashMap<Identity, WaveGroup>();
+      for (var stage : catalog.records()) {
+        if (catalog.ambiguousIds().contains(stage.id())) {
+          continue;
+        }
+        for (var sector : stage.sectors().values()) {
+          for (var trigger : sector.triggers().values()) {
+            var id = new Identity(stage.id(), sector.id(), trigger.key());
+            compiled.put(id, project(stage, trigger, visuals));
           }
-          : new float[] {1.0F, 1.0F, 1.0F};
+        }
+      }
+      waves = Map.copyOf(compiled);
+    }
+
+    public UniversalStageCatalog catalog() {
+      return catalog;
+    }
+
+    public List<WaveGroup> groups(String stage, String sector) {
+      var definition = catalog.sector(stage, sector);
+      if (definition == null) {
+        return List.of();
+      }
+      return definition.triggers().keySet().stream()
+          .map(key -> waves.get(new Identity(stage, sector, key))).toList();
+    }
+
+    public WaveGroup group(String stage, String sector, int group, int info) {
+      var trigger = catalog.trigger(stage, sector, group, info);
+      if (trigger == null) {
+        return null;
+      }
+      return waves.get(new Identity(stage, sector, trigger.key()));
+    }
+
+    private WaveGroup project(StageGraph stage, StageGraph.Trigger trigger, Map<String, Traits> visuals) {
+      var pools = new ArrayList<List<WaveNpc>>();
+      for (var pool : trigger.pools()) {
+        var entries = new ArrayList<WaveNpc>();
+        for (var spawn : pool.population()) {
+          var traits = visuals.computeIfAbsent(spawn.npc(), id -> readTraits(catalog.root().toString(), id));
+          entries.add(new WaveNpc(spawn, stage, pool.weight(), traits));
+        }
+        pools.add(List.copyOf(entries));
+      }
+      return new WaveGroup(trigger, pools);
     }
   }
 
-  public static long hpOf(String hpOfKey) {
-    String currentNpcSeg = npcSeg(hpOfKey);
-    if (currentNpcSeg != null) {
-      for (String text : new String[] {"MaxHp", "MaxHP", "Hp"}) {
-        Matcher matcher =
-            Pattern.compile("<" + text + " type=\"(?:float|int|uint32|int64)\" value=\"([0-9.]+)\"")
-                .matcher(currentNpcSeg);
-        if (matcher.find()) {
-          return (long) Double.parseDouble(matcher.group(1));
+  /** 仅解析 NpcXmlCatalog 已隔离过的直属标量，不用文本截取关卡或扇区。 */
+  public static String npcSeg(String id) {
+    return NpcXmlCatalog.segment(view().catalog().root().toString(), id);
+  }
+
+  private static Traits readTraits(String root, String npc) {
+    String segment = NpcXmlCatalog.segment(root, npc);
+    float[] scale = {1f, 1f, 1f};
+    long hp = 0L;
+    if (segment != null) {
+      var transform = SCALE.matcher(segment);
+      if (transform.find()) {
+        String[] vector = transform.group(1).split(",", -1);
+        if (vector.length != 3) {
+          throw new IllegalArgumentException("Invalid NPC scale: " + npc);
+        }
+        for (int index = 0; index < vector.length; index++) {
+          scale[index] = Float.parseFloat(vector[index].strip());
+          if (!Float.isFinite(scale[index])) {
+            throw new IllegalArgumentException("Nonfinite NPC scale: " + npc);
+          }
+        }
+      }
+      var life = LIFE.matcher(segment);
+      if (life.find()) {
+        double value = Double.parseDouble(life.group(1));
+        if (value > 0 && value < 0x1p63) {
+          hp = (long) value;
         }
       }
     }
+    return new Traits(scale[0], scale[1], scale[2], hp);
+  }
 
-    return hpOfKey == null || !hpOfKey.startsWith("Goblin") && !hpOfKey.startsWith("BigHugeTroll")
-        ? 270L
-        : Long.getLong("jfzr.waveBossHp", 11076L);
+  public static float[] scaleOf(String id) {
+    var traits = readTraits(view().catalog().root().toString(), id);
+    return new float[] {traits.sx(), traits.sy(), traits.sz()};
+  }
+
+  /** 未声明独立生命值时留零；正式出站按 NpcVitalSync / StageCombatState.bindSpawn 填入房间公式值。 */
+  public static long hpOf(String id) {
+    return readTraits(view().catalog().root().toString(), id).explicitHp();
   }
 
   public static byte[] buildCreateNpc(
-      String createNpcKey,
-      String inputTriggeredIndex,
-      int inputRepeatCount,
-      int inputInterval,
-      float inputDx,
-      float inputDestroyedNpcId,
-      float inputDz,
-      float inputRate,
-      float amount,
-      long createNpcId,
-      float inputSy,
-      float inputSz,
-      float inputHp) {
+      String npc, String action, int serial, int owner, float x, float z,
+      float dx, float dy, float dz, long hp, float sx, float sy, float sz) {
     return NpcSpawnCodec.encode(
-        NpcSpawnCodec.wave(
-            createNpcKey,
-            inputTriggeredIndex,
-            inputRepeatCount,
-            inputInterval,
-            inputDx,
-            inputDestroyedNpcId,
-            inputDz,
-            inputRate,
-            amount,
-            createNpcId,
-            inputSy,
-            inputSz,
-            inputHp));
+        NpcSpawnCodec.wave(npc, action, serial, owner, x, z, dx, dy, dz, hp, sx, sy, sz));
   }
 
-  public static byte[] buildCreateNpc(
-      WaveSpawner.WaveNpc waveNpc, int inputTriggeredIndex, int inputRepeatCount) {
-    return buildCreateNpc(
-        waveNpc.npcId,
-        waveNpc.action,
-        inputTriggeredIndex,
-        inputRepeatCount,
-        waveNpc.x,
-        waveNpc.z,
-        waveNpc.dx,
-        waveNpc.dy,
-        waveNpc.dz,
-        waveNpc.hp,
-        waveNpc.sx,
-        waveNpc.sy,
-        waveNpc.sz);
+  public static byte[] buildCreateNpc(WaveNpc npc, int serial, int owner) {
+    var base = NpcSpawnCodec.wave(
+        npc.npcId, npc.action, serial, owner, npc.x, npc.z, npc.dx, npc.dy,
+        npc.dz, npc.hp, npc.sx, npc.sy, npc.sz);
+    var flags = base.flags();
+    return NpcSpawnCodec.encode(new NpcSpawnCodec.CreateNpc(
+        npc.npcId, npc.team, npc.action, npc.location, serial, base.masterSerial(),
+        base.requestSerial(), owner, base.hp(), base.mp(), base.maxHp(), base.maxMp(),
+        base.randomSeed(), base.level(), base.miscIndex(), base.position(), base.direction(), base.scale(),
+        new NpcSpawnCodec.Flags(
+            flags.dropItemWhenDie(), flags.giveExpWhenDie(), flags.requestFromClient(),
+            flags.requestFromPlayer(), flags.attachEffectWhenCreated(), flags.controllable(),
+            npc.stageObject, npc.stageFailObject, flags.uninfluencedByQuest(),
+            flags.intrusionNpcDropItem(), flags.createByClient()),
+        base.statusBundle(), base.buffs()));
   }
 
   public static final class WaveGroup {
     public final int triggeredIndex;
+    public final int infoIndex;
     public final int repeatCount;
     public final double interval;
     public final String destroyedNpcId;
-    public final List<List<WaveSpawner.WaveNpc>> pools = new ArrayList<>();
+    public final List<List<WaveNpc>> pools;
+    public final StageGraph.Trigger trigger;
 
-    public WaveGroup(
-        int inputTriggeredIndex,
-        int inputRepeatCount,
-        double inputInterval,
-        String inputDestroyedNpcId) {
-      this.triggeredIndex = inputTriggeredIndex;
-      this.repeatCount = inputRepeatCount;
-      this.interval = inputInterval;
-      this.destroyedNpcId = inputDestroyedNpcId;
+    private WaveGroup(StageGraph.Trigger trigger, List<List<WaveNpc>> pools) {
+      this.trigger = trigger;
+      this.triggeredIndex = trigger.key().group();
+      this.infoIndex = trigger.key().info();
+      this.repeatCount = trigger.repeats();
+      this.interval = trigger.intervalNanos() / 1_000_000_000d;
+      this.destroyedNpcId = trigger.condition().destroyed();
+      this.pools = List.copyOf(pools);
     }
 
     public boolean hasWeights() {
-      return this.pools.size() > 1;
+      return pools.size() > 1;
     }
   }
 
   public static final class WaveNpc {
-    public final String npcId;
-    public final float x;
-    public final float z;
-    public final float dx;
-    public final float dy;
-    public final float dz;
+    public final String npcId, action, team, location;
+    public final float x, z, dx, dy, dz, sx, sy, sz;
     public final double rate;
-    public final String action;
-    public final float sx;
-    public final float sy;
-    public final float sz;
     public final long hp;
+    public final boolean stageObject, stageFailObject;
 
-    public WaveNpc(
-        String inputNpcId,
-        float entryValue,
-        float inputEntryValue,
-        float inputDx,
-        float inputDy,
-        float inputDz,
-        double inputRate,
-        String text,
-        float inputSx,
-        float inputSy,
-        float inputSz,
-        long inputHp) {
-      this.npcId = inputNpcId;
-      this.x = entryValue;
-      this.z = inputEntryValue;
-      this.dx = inputDx;
-      this.dy = inputDy;
-      this.dz = inputDz;
-      this.rate = inputRate;
-      this.action = text == null ? "" : text;
-      this.sx = inputSx;
-      this.sy = inputSy;
-      this.sz = inputSz;
-      this.hp = inputHp;
+    private WaveNpc(StageGraph.Population pop, StageGraph stage, double rate, Traits traits) {
+      this(pop.npc(), (float) pop.position().x(), (float) pop.position().z(),
+          (float) pop.direction().x(), (float) pop.direction().y(), (float) pop.direction().z(),
+          rate, pop.action(), traits.sx(), traits.sy(), traits.sz(), traits.explicitHp(),
+          pop.team(), pop.location(), stage.stageObjects().contains(pop.npc()),
+          stage.defendedObjects().containsKey(pop.npc()));
     }
 
-    @Override
-    public String toString() {
-      return this.npcId
-          + "@("
-          + this.x
-          + ","
-          + this.z
-          + ")dir("
-          + this.dx
-          + ","
-          + this.dy
-          + ","
-          + this.dz
-          + ")r="
-          + this.rate;
+    public WaveNpc(
+        String id, float x, float z, float dx, float dy, float dz, double rate, String action,
+        float sx, float sy, float sz, long hp) {
+      this(id, x, z, dx, dy, dz, rate, action, sx, sy, sz, hp, "NPC", "", true, false);
+    }
+
+    private WaveNpc(
+        String id, float x, float z, float dx, float dy, float dz, double rate, String action,
+        float sx, float sy, float sz, long hp, String team, String location,
+        boolean stageObject, boolean stageFailObject) {
+      this.npcId = id;
+      this.x = x;
+      this.z = z;
+      this.dx = dx;
+      this.dy = dy;
+      this.dz = dz;
+      this.rate = rate;
+      this.action = action == null ? "" : action;
+      this.sx = sx;
+      this.sy = sy;
+      this.sz = sz;
+      this.hp = hp;
+      this.team = team;
+      this.location = location;
+      this.stageObject = stageObject;
+      this.stageFailObject = stageFailObject;
     }
   }
 }

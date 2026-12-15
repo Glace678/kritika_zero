@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】对经授权角色执行整批装备分解，按服务端配方发放材料并登记真实 UID 的双录账。
+ * 【上游入口与下游输出】0x6F6B 经 DisassembleSync 到 execute，只有事务提交后才允许发布库存和钱包。
+ * 【线程模型与不变量】写锁内核查未穿戴、唯一槽和完整配方，任一奖励失败将同时撤销装备删除、手续费和账本。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】保留原生分解上限和公式，扩展奖励前运行 ZenithLedgerProperties。
+ */
 package org.jfzr.economy;
 
 import java.sql.*;
@@ -7,6 +13,9 @@ import java.util.regex.Pattern;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.FeatureDb;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.zenith.DisassemblyJournal;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 
 /**
  * Executes an all-or-nothing command for the authenticated role. ID and recipe never come from a
@@ -20,7 +29,7 @@ public final class DisassembleService {
 
   private static final Pattern RANGE = Pattern.compile("\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
 
-  private record Input(long id, String key, int fee, Slot slot) {}
+  private record Input(long id, String definition, String key, int fee, Slot slot) {}
 
   private final Database db;
   private final SalvageFormulas formulas;
@@ -42,11 +51,11 @@ public final class DisassembleService {
       throw new IllegalArgumentException("Duplicate salvage slot");
     }
 
-    return EconomyTransaction.write(
-        db,
-        connection -> {
-          return disassembleLocked(connection, owner, slots);
-        });
+    try {
+      return EconomyTransaction.write(db, connection -> disassembleLocked(connection, owner, slots));
+    } catch (BusinessRejectionException rejected) {
+      throw new IllegalArgumentException("Unconfirmed salvage item identity", rejected);
+    }
   }
 
   private Result disassembleLocked(Connection connection, long owner, List<Slot> slots)
@@ -68,7 +77,28 @@ public final class DisassembleService {
       rewards.merge("Event_Bind_EnhanceStone", slots.size(), Math::addExact);
     }
 
+    DisassemblyJournal journal = null;
+    if (UnifiedGameLedgerRepository.enabled()) {
+      journal = new DisassemblyJournal(connection, owner);
+      for (var input : inputs) {
+        journal.capture(input.id(), input.definition());
+      }
+      journal.beforeRewards(rewards);
+    }
     long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
+    // 先分配材料，防止旧版分配器把刚销毁的最大序列号重新分配给新材料。
+    List<FeatureDb.InventoryChange> grants = new ArrayList<>();
+    for (var entry : rewards.entrySet()) {
+      grants.addAll(RewardInventory.give(connection, owner, entry.getKey(), entry.getValue()));
+    }
+    consumeEquipment(connection, owner, inputs);
+    if (journal != null) {
+      journal.settle(fee, wallet, rewards, grants);
+    }
+    return new Result(wallet, fee, slots, List.copyOf(grants));
+  }
+
+  private static void consumeEquipment(Connection connection, long owner, List<Input> inputs) throws SQLException {
     for (Input currentInput : inputs) {
       if (EconomyTransaction.change(
               connection,
@@ -87,12 +117,6 @@ public final class DisassembleService {
           currentInput.id,
           owner);
     }
-    List<FeatureDb.InventoryChange> grants = new ArrayList<>();
-    for (var entry : rewards.entrySet()) {
-      grants.addAll(RewardInventory.give(connection, owner, entry.getKey(), entry.getValue()));
-    }
-
-    return new Result(wallet, fee, slots, List.copyOf(grants));
   }
 
   private void accumulateOutputs(Connection connection, Input input, Map<String, Integer> rewards)
@@ -157,7 +181,7 @@ public final class DisassembleService {
                 rows.getString(5),
                 rows.getString(6),
                 rng);
-        var in = new Input(rows.getLong(1), quote.outputKey(), quote.fee(), slot);
+        var in = new Input(rows.getLong(1), rows.getString(2), quote.outputKey(), quote.fee(), slot);
         if (rows.next()) {
           throw new IllegalArgumentException("Ambiguous occupied slot");
         }

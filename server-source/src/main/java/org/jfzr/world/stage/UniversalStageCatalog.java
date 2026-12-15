@@ -1,0 +1,185 @@
+/*
+ * 【模块职责】从整棵 Stage 目录编译强类型索引，保留重名原件，不允许按枚举顺序覆盖身份。
+ * 【上游入口与下游输出】WaveSpawner 在服务启动时加载；StageInfoDao 按关卡、扇区、触发组与子索引查询。
+ * 【线程模型与不变量】全部文件成功才发布不可变快照；按源路径留存哈希，空资源包与编译失败绝不混淆。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】扩展语料后运行 tools/zenith_stages_verify.py，对照全目录和逐文件回执。
+ */
+package org.jfzr.world.stage;
+
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+public final class UniversalStageCatalog {
+  public record Source(String path, String encoding, String sha256, String family, int records) {}
+
+  private final Path root;
+  private final List<Source> files;
+  private final List<StageGraph> all;
+  private final Map<String, StageGraph> unique;
+  private final Set<String> ambiguous;
+  private final StageReferences references;
+  private final int directories;
+
+  private UniversalStageCatalog(Builder builder) {
+    root = builder.root;
+    files = List.copyOf(builder.sources);
+    all = List.copyOf(builder.records);
+    unique = StageGraph.ordered(builder.unique);
+    ambiguous = Set.copyOf(builder.ambiguous);
+    references = builder.references;
+    directories = builder.directories;
+  }
+
+  public static UniversalStageCatalog load(Path resources) {
+    Path root = resources.toAbsolutePath().normalize();
+    String explicit = System.getProperty("jfzr.stageListDb");
+    if (explicit != null && !explicit.isBlank()) {
+      return load(root, Path.of(explicit));
+    }
+    Path local = root.resolve("Common/Database/Sdb/StageList.db");
+    Path client = root.resolveSibling("kritika_test/resource/Common/Database/Sdb/StageList.db");
+    if (Files.isRegularFile(local)) {
+      return load(root, local);
+    }
+    return load(root, Files.isRegularFile(client) ? client : null);
+  }
+
+  public static UniversalStageCatalog load(Path resources, Path binary) {
+    var root = resources.toAbsolutePath().normalize();
+    var builder = new Builder(root);
+    var directory = root.resolve("Common/Database/Stage");
+    if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
+      if (binary != null) {
+        throw new IllegalArgumentException("StageList supplied without Stage XML directory");
+      }
+      return new UniversalStageCatalog(builder);
+    }
+    try {
+      var xml = new StageXml();
+      builder.scan(directory, xml);
+      builder.references.link(root, xml, builder.unique, binary);
+      return new UniversalStageCatalog(builder);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Could not compile stage catalog at " + directory, failure);
+    }
+  }
+
+  private static final class Builder {
+    final Path root;
+    final List<Source> sources = new ArrayList<>();
+    final List<StageGraph> records = new ArrayList<>();
+    final Set<String> ambiguous = new LinkedHashSet<>();
+    final Map<String, StageGraph> unique = new LinkedHashMap<>();
+    final StageReferences references = new StageReferences();
+    int directories;
+
+    Builder(Path root) {
+      this.root = root;
+    }
+
+    void scan(Path directory, StageXml xml) throws Exception {
+      try (var stream = Files.walk(directory)) {
+        for (var file : stream.sorted().toList()) {
+          if (Files.isSymbolicLink(file)) {
+            throw new IllegalArgumentException("Symbolic link in Stage tree: " + file);
+          }
+          if (Files.isDirectory(file)) {
+            if (!file.equals(directory)) {
+              directories++;
+            }
+          } else if (file.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml")) {
+            loadFile(file, directory, xml);
+          }
+        }
+      }
+      if (sources.isEmpty()) {
+        throw new IllegalArgumentException("Stage directory contains no XML definitions");
+      }
+    }
+
+    void loadFile(Path file, Path directory, StageXml xml) {
+      String source = directory.relativize(file).toString().replace('\\', '/');
+      try {
+        var parsed = xml.parse(file);
+        var rootNode = parsed.root();
+        String family = rootNode.getTagName();
+        int count = 0;
+        if ("Stage".equals(family)) {
+          for (var row : StageXml.children(rootNode, "item")) {
+            add(StageGraphReader.read(source, row));
+            count++;
+          }
+          if (count == 0) {
+            throw new IllegalArgumentException("No stage record");
+          }
+        } else {
+          references.auxiliary(source, rootNode);
+          count = references.auxiliary().get(source).ids().size();
+        }
+        sources.add(new Source(source, parsed.codec(), parsed.digest(), family, count));
+      } catch (Exception failure) {
+        throw new IllegalArgumentException("Invalid stage document " + source, failure);
+      }
+    }
+
+    void add(StageGraph graph) {
+      records.add(graph);
+      if (ambiguous.contains(graph.id()) || unique.putIfAbsent(graph.id(), graph) != null) {
+        unique.remove(graph.id());
+        ambiguous.add(graph.id());
+      }
+    }
+  }
+
+  public Path root() {
+    return root;
+  }
+
+  public List<Source> sources() {
+    return files;
+  }
+
+  public int directoryCount() {
+    return directories;
+  }
+
+  public List<StageGraph> records() {
+    return all;
+  }
+
+  public StageReferences references() {
+    return references;
+  }
+
+  public Set<String> ambiguousIds() {
+    return ambiguous;
+  }
+
+  public StageGraph stage(String id) {
+    if (id == null || id.isBlank()) {
+      return null;
+    }
+    if (ambiguous.contains(id)) {
+      throw new IllegalArgumentException("Ambiguous stage ID: " + id);
+    }
+    return unique.get(id);
+  }
+
+  public StageGraph.Sector sector(String stage, String sector) {
+    StageGraph graph = stage(stage);
+    return graph == null ? null : graph.sectors().get(sector);
+  }
+
+  public StageGraph.Trigger trigger(String stage, String sector, int group, int info) {
+    var definition = sector(stage, sector);
+    return definition == null ? null : definition.trigger(group, info);
+  }
+}

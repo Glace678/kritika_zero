@@ -1,0 +1,111 @@
+/*
+ * 【模块职责】把扇区内初始怪和每个抽选池的生产者编译成分层触发图；分开标识潜在外部来源和纯环。
+ * 【上游入口与下游输出】StageGraphReader 输入原始生成表；给运行态与审计提供依赖顺序、缺失 ID 和环内节点。
+ * 【线程模型与不变量】启动时构图；上一层生产的 ID 才可支撑下一层，不把同一波的产物作为自己的前提。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】依赖可达仅代表存在候选，运行中仍须核对真实死亡；跑 StageWaveRegression。
+ */
+package org.jfzr.world.stage;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.jfzr.world.stage.StageGraph.Key;
+import org.jfzr.world.stage.StageGraph.Population;
+import org.jfzr.world.stage.StageGraph.Trigger;
+
+public record WaveDependencies(
+    List<List<Key>> layers,
+    List<Edge> edges,
+    Set<Key> blocked,
+    Set<String> missingDestroyedIds,
+    Set<String> missingKillIds) {
+  public enum Source { INITIAL, WAVE, EXTERNAL }
+
+  public record Edge(Source source, Key producer, Key consumer, String npc, boolean killCounter) {}
+
+  public WaveDependencies {
+    layers = layers.stream().map(List::copyOf).toList();
+    edges = List.copyOf(edges);
+    blocked = Set.copyOf(blocked);
+    missingDestroyedIds = Set.copyOf(missingDestroyedIds);
+    missingKillIds = Set.copyOf(missingKillIds);
+  }
+
+  static WaveDependencies build(List<Population> initial, Map<Key, Trigger> triggers) {
+    var known = new LinkedHashMap<String, Key>();
+    initial.forEach(pop -> known.put(pop.npc(), null));
+    var all = new LinkedHashSet<>(known.keySet());
+    triggers.values().forEach(trigger -> produced(trigger, all));
+    var missing = new LinkedHashSet<String>();
+    var killMissing = new LinkedHashSet<String>();
+    for (var trigger : triggers.values()) {
+      var condition = trigger.condition();
+      if (!condition.destroyed().isEmpty() && !all.contains(condition.destroyed())) {
+        missing.add(condition.destroyed());
+      }
+      for (String id : condition.killTargets()) {
+        if (!all.contains(id)) {
+          killMissing.add(id);
+        }
+      }
+    }
+    var pending = new LinkedHashMap<>(triggers);
+    var layers = new ArrayList<List<Key>>();
+    var edges = new ArrayList<Edge>();
+    while (!pending.isEmpty()) {
+      var layer = pending.values().stream().filter(t -> reachable(t, known)).toList();
+      if (layer.isEmpty()) {
+        break;
+      }
+      layers.add(layer.stream().map(Trigger::key).toList());
+      layer.forEach(trigger -> link(known, edges, trigger));
+      for (var trigger : layer) {
+        var ids = new LinkedHashSet<String>();
+        produced(trigger, ids);
+        for (var id : ids) {
+          if (!known.containsKey(id)) {
+            known.put(id, trigger.key());
+          }
+        }
+        pending.remove(trigger.key());
+      }
+    }
+    pending.values().forEach(trigger -> link(known, edges, trigger));
+    return new WaveDependencies(layers, edges, pending.keySet(), missing, killMissing);
+  }
+
+  private static void produced(Trigger trigger, Set<String> ids) {
+    for (var pool : trigger.pools()) {
+      pool.population().forEach(pop -> ids.add(pop.npc()));
+    }
+  }
+
+  private static boolean reachable(Trigger trigger, Map<String, Key> known) {
+    var condition = trigger.condition();
+    if (!condition.destroyed().isEmpty() && !known.containsKey(condition.destroyed())) {
+      return false;
+    }
+    return condition.killCount() <= 0 || condition.killTargets().stream().anyMatch(known::containsKey);
+  }
+
+  private static void link(Map<String, Key> known, List<Edge> edges, Trigger trigger) {
+    var condition = trigger.condition();
+    if (!condition.destroyed().isEmpty()) {
+      edges.add(edge(known, trigger.key(), condition.destroyed(), false));
+    }
+    for (var id : condition.killTargets()) {
+      edges.add(edge(known, trigger.key(), id, true));
+    }
+  }
+
+  private static Edge edge(Map<String, Key> known, Key target, String npc, boolean kill) {
+    if (!known.containsKey(npc)) {
+      return new Edge(Source.EXTERNAL, null, target, npc, kill);
+    }
+    Key producer = known.get(npc);
+    return new Edge(producer == null ? Source.INITIAL : Source.WAVE, producer, target, npc, kill);
+  }
+}

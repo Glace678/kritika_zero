@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】分派本地 P9 扩展业务，玩家拍卖的库存分支委托 Phase9Auction。
+ * 【上游入口与下游输出】Phase9GameplayRouter 调用 execute；trade 处理 0x7373、0x9E6C 和负号玩家订单 0x3356。
+ * 【线程模型与不变量】沿用 game.write 事务；同一业务禁止开嵌套写连接。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】更改交易委托后运行 Phase9EndgameAndWaterRegression 和 ZenithLedgerRegression。
+ */
 package org.jfzr.feature;
 
 import static org.jfzr.feature.Phase9Endgame.*;
@@ -464,6 +470,9 @@ final class Phase9Expansion {
   }
 
   private int trade(Connection connection, Phase9Wire.Request request) throws Exception {
+    if (Phase9Auction.usesStock(connection)) {
+      return new Phase9Auction(game).stockTrade(connection, request);
+    }
     if (request.shape().opcode() == 0x7373) {
       return new Phase9Auction(game).register(connection, request);
     }

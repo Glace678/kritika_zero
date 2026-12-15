@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】处理交易所查询、金币托管和撮合；真实订单使用整数报价。
+ * 【上游入口与下游输出】P12WaveHandlers 分发 0xBB33、0x057A、0xCB21，经 P12StockSaveBridge 变更角色钱包。
+ * 【线程模型与不变量】先验证请求再交给单写事务；浮点汇率只供展示，所有成交必须匹配已托管金额。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用 ZenithLedgerRegression 复测精确报价、过量与不足、撤回及竞争成交。
+ */
 package org.jfzr.feature;
 
 import java.util.ArrayList;
@@ -9,6 +15,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
+import org.jfzr.economy.zenith.EconomyEnvelope;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
@@ -146,8 +153,26 @@ public final class P12EconomyService {
    */
   public static ArbitrageAuditResult auditRuntimeShopArbitrage(P12ContentCatalogDao catalogDao) {
     List<P12ContentCatalogDao.ShopOfferPrice> offers = catalogDao.loadRuntimeNpcShopOffers();
+    return auditShopSnapshot(offers);
+  }
+
+  // 全量 Bellman-Ford 之外，NPC 直接回售环使用整数比较，不让相对误差吞掉大额订单的一金币利润。
+  public static ArbitrageAuditResult auditShopSnapshot(List<P12ContentCatalogDao.ShopOfferPrice> offers) {
     List<PriceEdge> edges = buildRuntimeShopPriceEdges(offers);
     boolean hasCycle = !edges.isEmpty() && hasNegativeWeightArbitrageCycle(edges);
+    Map<String, Long> highestSell = new HashMap<>();
+    for (var offer : offers) {
+      if (offer.canSell() && offer.unitSellPrice() > 0) {
+        highestSell.merge(offer.itemId(), offer.unitSellPrice(), Math::max);
+      }
+    }
+    for (var offer : offers) {
+      if (offer.buyGold() > 0 && offer.stackCount() > 0
+          && highestSell.getOrDefault(offer.itemId(), 0L) > offer.buyGold() / offer.stackCount()) {
+        hasCycle = true;
+        break;
+      }
+    }
     return new ArbitrageAuditResult(offers.size(), hasCycle);
   }
 
@@ -158,6 +183,13 @@ public final class P12EconomyService {
       Packet packet,
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
+    boolean mutation = opcode == OP_CASH_EXCHANGE_REGISTER || opcode == OP_CASH_EXCHANGE_BUY_GOLD
+        || opcode == OP_CASH_EXCHANGE_UNREGISTER;
+    if (mutation && clientSession.channel() != null && P12StockSaveBridge.isEnabled()
+        && !P12StockSaveBridge.hasStockOwner(stateDao, characterId)) {
+      overrides.put("Result", 1);
+      return true;
+    }
     if (opcode == OP_CASH_EXCHANGE_MY_LIST || opcode == OP_CASH_EXCHANGE_GOLD_LIST) {
       boolean all = opcode == OP_CASH_EXCHANGE_GOLD_LIST;
       double[] stats = stateDao.loadCashExchangeSummary(characterId, all);
@@ -166,14 +198,18 @@ public final class P12EconomyService {
       overrides.put("AvgExchangeRate", (float) stats[4]);
       overrides.put("TotalGoldCount", (long) stats[1]);
       overrides.put("TotalPage", 1);
-      stateDao.putPreference(characterId, "cash_exchange_last_query", Integer.toHexString(opcode));
       return true;
     }
     if (opcode == OP_CASH_EXCHANGE_REGISTER) {
       return handleCashExchangeRegister(stateDao, characterId, clientSession, packet, overrides);
     }
     if (opcode == OP_CASH_EXCHANGE_UNREGISTER) {
-      long orderId = readPositiveLongOrDefault(packet.body(), 1L);
+      byte[] body = EconomyEnvelope.body(clientSession, packet, 8, 8);
+      long orderId = body == null ? 0L : new PacketReader(body).u64();
+      if (orderId <= 0L) {
+        overrides.put("Result", 1);
+        return true;
+      }
       P12StockSaveBridge.StockActionResult stock =
           P12StockSaveBridge.unregisterCashExchangeGoldAtomic(stateDao, characterId, orderId);
       if (stock.rejected()) {
@@ -196,7 +232,7 @@ public final class P12EconomyService {
       return true;
     }
     if (opcode == OP_CASH_EXCHANGE_BUY_GOLD) {
-      return handleCashExchangeBuyGold(stateDao, characterId, packet, overrides);
+      return handleCashExchangeBuyGold(stateDao, characterId, clientSession, packet, overrides);
     }
     return false;
   }
@@ -207,31 +243,22 @@ public final class P12EconomyService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    byte[] body = packet.body();
-    long goldAmount = 1000L;
-    long salePrice = 10L;
-    if (body != null && body.length >= 4) {
-      PacketReader reader = new PacketReader(body);
-      int parsedGold = (int) reader.u32();
-      if (parsedGold <= 0) {
-        overrides.put("Result", 1);
-        return true;
-      }
-      goldAmount = parsedGold;
-      if (body.length >= 8) {
-        int parsedPrice = (int) reader.u32();
-        if (parsedPrice < 0) {
-          overrides.put("Result", 1);
-          return true;
-        }
-        salePrice = parsedPrice > 0 ? parsedPrice : Math.max(1L, goldAmount / 100L);
-      } else {
-        salePrice = Math.max(1L, goldAmount / 100L);
-      }
+    int length = clientSession.channel() == null && packet.bodyLength() == 8 ? 8 : 12;
+    byte[] body = EconomyEnvelope.body(clientSession, packet, length, length);
+    if (body == null) {
+      overrides.put("Result", 1);
+      return true;
     }
-    float rate = salePrice > 0L ? (float) ((double) goldAmount / (double) salePrice) : 1.0F;
+    var reader = new PacketReader(body);
+    long goldAmount = (int) reader.u32();
+    long salePrice = (int) reader.u32();
+    if (goldAmount <= 0 || salePrice <= 0 || reader.remaining() == 4 && (int) reader.u32() < 0) {
+      overrides.put("Result", 1);
+      return true;
+    }
+    float rate = (float) ((double) goldAmount / salePrice);
     P12StockSaveBridge.StockActionResult stock =
-        P12StockSaveBridge.registerCashExchangeGoldAtomic(stateDao, characterId, goldAmount, rate);
+        P12StockSaveBridge.registerQuotedGoldAtomic(stateDao, characterId, goldAmount, salePrice);
     if (stock.rejected()) {
       overrides.put("Result", 1);
       return true;
@@ -255,34 +282,29 @@ public final class P12EconomyService {
   private static boolean handleCashExchangeBuyGold(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
+    byte[] body = EconomyEnvelope.body(clientSession, packet, 16, 16);
+    if (body == null) {
+      overrides.put("Result", 1);
+      return true;
+    }
+    var reader = new PacketReader(body);
+    long orderSerial = reader.u64();
+    int goldAmount = (int) reader.u32();
+    int cashAmount = (int) reader.u32();
+    if (orderSerial <= 0 || goldAmount <= 0 || cashAmount <= 0) {
+      overrides.put("Result", 1);
+      return true;
+    }
     if (!enforceRuntimeArbitrageGuard(stateDao)) {
       overrides.put("Result", 2);
       return true;
     }
-    byte[] body = packet.body();
-    long orderSerial = 0L;
-    long goldAmount = 0L;
-    long cashAmount = 0L;
-    if (body != null && body.length >= 16) {
-      PacketReader reader = new PacketReader(body);
-      orderSerial = reader.u64();
-      int parsedGold = (int) reader.u32();
-      int parsedCash = (int) reader.u32();
-      if (parsedGold < 0 || parsedCash < 0) {
-        overrides.put("Result", 1);
-        return true;
-      }
-      goldAmount = parsedGold;
-      cashAmount = parsedCash;
-    } else if (body != null && body.length >= 8) {
-      orderSerial = new PacketReader(body).u64();
-    }
-    String idemKey = "buy_gold:" + orderSerial + ":" + goldAmount + ":" + cashAmount;
-    P12StockSaveBridge.StockActionResult stock =
-        P12StockSaveBridge.buyCashExchangeGoldAtomic(
-            stateDao, characterId, orderSerial, idemKey, cashAmount);
+    String idemKey = "buy_gold:" + orderSerial;
+    var stock = P12StockSaveBridge.buyQuotedGoldAtomic(
+        stateDao, characterId, orderSerial, idemKey, goldAmount, cashAmount);
     if (stock.applied()) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       overrides.put("Result", 0);
@@ -555,21 +577,6 @@ public final class P12EconomyService {
       }
     }
     return improved;
-  }
-
-  private static long readPositiveLongOrDefault(byte[] body, long fallback) {
-    if (body == null) {
-      return fallback;
-    }
-    if (body.length >= 8) {
-      long value = new PacketReader(body).u64();
-      return value > 0L ? value : fallback;
-    }
-    if (body.length >= 4) {
-      long value = new PacketReader(body).u32();
-      return value > 0L ? value : fallback;
-    }
-    return fallback;
   }
 
   private static long readBettingStake(byte[] body) {

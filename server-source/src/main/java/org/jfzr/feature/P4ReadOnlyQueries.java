@@ -1,3 +1,7 @@
+// 【模块职责】只读查询声明与原应答契约。
+// 【上游入口与下游输出】P4FeatureRouter 读取不泄露内部映射的编号副本。
+// 【线程模型与不变量】静态不可变；只有初始化阶段创建编号数组。
+// 【安全修改指南（供人类与轻量 AI 阅读）】保持请求长度和应答包不变，并跑查询负例。
 package org.jfzr.feature;
 
 import java.util.Map;
@@ -29,6 +33,10 @@ final class P4ReadOnlyQueries {
           Map.entry(0x4bb9, new Shape(1, 0x9ed3)));
 
   private P4ReadOnlyQueries() {}
+
+  static int[] verifiedOpcodes() {
+    return SHAPES.keySet().stream().mapToInt(Integer::intValue).toArray();
+  }
 
   static boolean handle(GameContext context, Session session, Packet packet) {
     if (!SHAPES.containsKey(packet.opcode()) || !context.database().solo().enabled()) {

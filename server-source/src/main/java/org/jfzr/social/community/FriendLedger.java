@@ -1,0 +1,188 @@
+/*
+ * 【模块职责】在同一事务中核验好友关系、拒绝申请选项与双向赠礼计数。
+ * 【上游入口与下游输出】FriendRequests 读写 p12_friend_relation、p12_player_preferences 与 p12_event_progress。
+ * 【线程模型与不变量】仅使用上层 DAO 的事务连接。一次领取必须对应一条尚未领取的发送记录，不生成物品。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改关系类型或收件规则后运行 ZenithSocialRegression。
+ */
+package org.jfzr.social.community;
+
+import static org.jfzr.social.community.SocialBody.require;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+
+final class FriendLedger {
+  static final String BEST = "BEST_FRIEND";
+  static final String FRIEND = "FRIEND";
+  static final String BLOCKED = "BLOCKED";
+
+  private final Connection connection;
+  private final CommunityIdentity actor;
+
+  FriendLedger(Connection connection, CommunityIdentity actor) {
+    this.connection = connection;
+    this.actor = actor;
+  }
+
+  void denyInvites(boolean deny) throws SQLException {
+    String sql = """
+        INSERT INTO p12_player_preferences(character_id,pref_key,pref_value,updated_at)
+        VALUES(?,'friend_apply_deny',?,?)
+        ON CONFLICT(character_id,pref_key) DO UPDATE SET
+        pref_value=excluded.pref_value,updated_at=excluded.updated_at
+        """;
+    change(sql, actor.characterId(), Boolean.toString(deny), System.currentTimeMillis());
+  }
+
+  void requireInvitationsAllowed(long accountId, int characterId) throws SQLException {
+    String sql = """
+        SELECT 1 FROM game_character ch JOIN p12_player_preferences pref ON ch.id=pref.character_id
+        WHERE ch.account_id=? AND ch.delete_at IS NULL AND (?=0 OR ch.id=?)
+          AND pref.pref_key='friend_apply_deny' AND pref.pref_value='true'
+        LIMIT 1
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, accountId);
+      statement.setInt(2, characterId);
+      statement.setInt(3, characterId);
+      try (ResultSet rows = statement.executeQuery()) {
+        require(!rows.next(), "recipient disabled friend applications");
+      }
+    }
+  }
+
+  long save(String name, String kind) throws SQLException {
+    String sql = """
+        INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at)
+        VALUES(?,?,?,'',?)
+        ON CONFLICT(character_id,target_name) DO UPDATE SET
+          relation_type=excluded.relation_type,updated_at=excluded.updated_at,
+          memo=CASE WHEN relation_type=excluded.relation_type THEN memo ELSE '' END
+        WHERE relation_type=excluded.relation_type OR excluded.relation_type='BLOCKED'
+        RETURNING rowid
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, actor.characterId());
+      statement.setString(2, name);
+      statement.setString(3, kind);
+      statement.setLong(4, System.currentTimeMillis());
+      try (ResultSet rows = statement.executeQuery()) {
+        require(rows.next(), "conflicting relationship");
+        return rows.getLong(1);
+      }
+    }
+  }
+
+  void remove(String name, String kind) throws SQLException {
+    String sql = """
+        DELETE FROM p12_friend_relation WHERE character_id=? AND target_name=? AND relation_type=?
+        """;
+    change(sql, actor.characterId(), name, kind);
+  }
+
+  long memo(String name, String kind, String value) throws SQLException {
+    String sql = """
+        UPDATE p12_friend_relation SET memo=?,updated_at=?
+        WHERE character_id=? AND target_name=? AND relation_type=? RETURNING rowid
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setString(1, value);
+      statement.setLong(2, System.currentTimeMillis());
+      statement.setInt(3, actor.characterId());
+      statement.setString(4, name);
+      statement.setString(5, kind);
+      try (ResultSet rows = statement.executeQuery()) {
+        require(rows.next(), "no matching relationship to annotate");
+        return rows.getLong(1);
+      }
+    }
+  }
+
+  String uniqueBest() throws SQLException {
+    String sql = """
+        SELECT target_name FROM p12_friend_relation
+        WHERE character_id=? AND relation_type='BEST_FRIEND' LIMIT 2
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, actor.characterId());
+      try (ResultSet rows = statement.executeQuery()) {
+        require(rows.next(), "no best friend");
+        String name = rows.getString(1);
+        require(!name.isBlank() && !rows.next(), "ambiguous best friend");
+        return name;
+      }
+    }
+  }
+
+  private int reciprocal(String kind, String target, long account, int targetCharacter) throws SQLException {
+    String sql = """
+        SELECT peer.character_id FROM p12_friend_relation me
+        JOIN p12_friend_relation peer ON peer.target_name=? AND peer.relation_type=me.relation_type
+        JOIN game_character ch ON ch.id=peer.character_id AND ch.delete_at IS NULL
+        WHERE me.character_id=? AND me.target_name=? AND me.relation_type=?
+          AND ch.account_id=? AND (?=0 OR ch.id=?) LIMIT 2
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setString(1, BEST.equals(kind) ? actor.login() : actor.name());
+      statement.setInt(2, actor.characterId());
+      statement.setString(3, target);
+      statement.setString(4, kind);
+      statement.setLong(5, account);
+      statement.setInt(6, targetCharacter);
+      statement.setInt(7, targetCharacter);
+      try (ResultSet rows = statement.executeQuery()) {
+        require(rows.next(), "friendship is not reciprocal");
+        int receiver = rows.getInt(1);
+        require(!rows.next(), "ambiguous recipient");
+        return receiver;
+      }
+    }
+  }
+
+  int gift(String target, long account, int targetCharacter, boolean receive) throws SQLException {
+    boolean best = targetCharacter == 0;
+    int peer = reciprocal(best ? BEST : FRIEND, target, account, targetCharacter);
+    String prefix = best ? "best_friend_pending:" : "friend_pending:";
+    if (receive) {
+      String update = """
+          UPDATE p12_event_progress SET progress_value=progress_value-1,updated_at=?
+          WHERE character_id=? AND event_key=? AND progress_value>0
+          """;
+      change(update, System.currentTimeMillis(), actor.characterId(), prefix + peer);
+    } else {
+      increment(peer, prefix + actor.characterId());
+    }
+    return increment(actor.characterId(), best ? "best_friend_gifts" : "friend_presents");
+  }
+
+  private int increment(int characterId, String key) throws SQLException {
+    String sql = """
+        INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at)
+        VALUES(?,?,1,?)
+        ON CONFLICT(character_id,event_key) DO UPDATE SET
+          progress_value=progress_value+1,updated_at=excluded.updated_at
+        WHERE progress_value>=0 AND progress_value<2147483647
+        RETURNING progress_value
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, key);
+      statement.setLong(3, System.currentTimeMillis());
+      try (ResultSet rows = statement.executeQuery()) {
+        require(rows.next(), "gift count overflow");
+        return rows.getInt(1);
+      }
+    }
+  }
+
+  private void change(String sql, Object... arguments) throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      for (int index = 0; index < arguments.length; index++) {
+        statement.setObject(index + 1, arguments[index]);
+      }
+      require(statement.executeUpdate() == 1, "unmatched social operation");
+    }
+  }
+}

@@ -1,9 +1,20 @@
+/*
+ * 【模块职责】处理普通装备安全强化；目标 +1 至 +15 采用按期望求根的线性 PRD 与硬保底。
+ * 【上游入口与下游输出】EnhanceSync 接收 0xE61E，主表、强化进度及双录提交后才发布 0x18AE。
+ * 【线程模型与不变量】同一 IMMEDIATE 事务先核对所有权再扣费；失败不掉级、不销毁装备，已超 +15 的旧装备保持旧规则。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更综合成功率须调整 EnhancementPrd，执行 ZenithPrdOracle 及主库回滚测试。
+ */
 package org.jfzr.balance;
 
 import java.sql.*;
 import java.util.Set;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.zenith.EnhancementJournal;
+import org.jfzr.economy.zenith.EnhancementPrd;
+import org.jfzr.economy.zenith.StockIdentity;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 
 /**
  * Solo normal weapon/armor only; no destruction, hidden level loss, or cash catalysts. A complete
@@ -64,6 +75,9 @@ public final class EnhanceService {
         return applyLocked(connection, tx, id, tab, slot, stoneSlot, worn);
       } catch (Exception ex) {
         tx.execute("ROLLBACK");
+        if (ex instanceof BusinessRejectionException) {
+          throw new IllegalArgumentException("Stock identity rejected", ex);
+        }
         throw ex;
       }
     }
@@ -80,14 +94,26 @@ public final class EnhanceService {
       throw new IllegalArgumentException("Insufficient gold");
     }
 
-    boolean improved =
-        random.nextInt(10000) < SoloEconomy.enhanceChance(target.enhancement(), misses);
+    EnhancementJournal journal = null;
+    if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(connection)) {
+      journal = new EnhancementJournal(connection, id, target.item(), material.item(), material.quantity());
+      misses = journal.prior(target.enhancement(), misses);
+    }
+    boolean improved;
+    if (journal != null && target.enhancement() < 15) {
+      improved = random.nextDouble() < EnhancementPrd.profile(target.enhancement()).chance(misses);
+    } else {
+      improved = random.nextInt(10000) < SoloEconomy.enhanceChance(target.enhancement(), misses);
+    }
     int next = improved ? target.enhancement() + 1 : target.enhancement();
-    int blessing = improved ? 0 : Math.min(10, misses + 1);
+    int blessing = improved ? 0 : misses + 1;
     debitGold(connection, id, fee);
     consumeMaterial(connection, id, material.item(), material.quantity());
     updateEnhancement(connection, id, target.item(), target.enhancement(), next);
-    saveBlessing(connection, id, target.item(), blessing);
+    saveBlessing(connection, id, target.item(), Math.min(10, blessing));
+    if (journal != null) {
+      journal.apply(next, blessing, fee, target.gold() - fee);
+    }
     tx.execute("COMMIT");
     return new Attempt(
         target.item(),

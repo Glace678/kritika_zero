@@ -1,0 +1,197 @@
+// 【模块职责】逐一验证 65536 编号 × 4 开关组合的入口、冲突、隔离与分派开销。
+// 【上游入口与下游输出】冻结旧入口声明与真实 GameHandler 表交叉验证；另可写出逐号表给双向协议审计。
+// 【线程模型与不变量】单进程无网络、无库、无玩家数据；计时只含查表，不等价于完整业务。
+// 【安全修改指南（供人类与轻量 AI 阅读）】新增绑定须检查旧归属、载荷重叠和开关兼容；不得把二进制登记冒充业务成功。
+package org.jfzr.handler;
+
+import java.io.BufferedWriter;
+import java.lang.management.ManagementFactory;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.BitSet;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher.Preparation;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher.Target;
+import org.jfzr.protocol.P12BinaryWireCodec;
+
+public final class ZenithDispatchRegression {
+  // Independent frozen op sets from the previous handler precedence, not extracted from the new index.
+  private static final BitSet ALWAYS = codes(
+      0x008d, 0x0138, 0x04b1, 0x04b2, 0x09da, 0x0b0c, 0x0c66, 0x1080, 0x1299, 0x15d5,
+      0x1687, 0x16c3, 0x1b1d, 0x2878, 0x2ac8, 0x2f74, 0x3322, 0x37b0, 0x395e, 0x3bb9,
+      0x3bbf, 0x3eec, 0x3f34, 0x3f91, 0x461b, 0x493e, 0x51d3, 0x59cb, 0x5be6, 0x6309,
+      0x63dd, 0x65d5, 0x67b6, 0x67ee, 0x6a7e, 0x6f91, 0x7171, 0x7593, 0x75aa, 0x7672,
+      0x78a0, 0x7d77, 0x80ea, 0x81e7, 0x825b, 0x82c2, 0x8c56, 0x8caf, 0x8d5c, 0x8fbc,
+      0x9033, 0x943f, 0x9587, 0x96c4, 0x97db, 0x9be5, 0x9cc7, 0xa02f, 0xa605, 0xa6b8,
+      0xa84e, 0xa99e, 0xaa2e, 0xaa5b, 0xb11e, 0xb41a, 0xb566, 0xb685, 0xb9dc, 0xbb91,
+      0xbbc1, 0xbe87, 0xbedb, 0xbf61, 0xbf6a, 0xc1a1, 0xc269, 0xc30d, 0xc43a, 0xc660,
+      0xc752, 0xc89d, 0xcc17, 0xd04f, 0xd102, 0xd20f, 0xd559, 0xd67a, 0xd753, 0xe036,
+      0xe3bc, 0xe417, 0xe4da, 0xe61e, 0xe760, 0xedb5, 0xee28, 0xefde, 0xf150, 0xf395,
+      0xf707, 0xf8f0, 0xf969, 0xfe97, 0xfeda, 0xff23);
+  private static final BitSet SOLO = codes(
+      0x0641, 0x1089, 0x1537, 0x1803, 0x1996, 0x1c9a, 0x1f72, 0x2427, 0x27e2, 0x2845,
+      0x28f6, 0x2d1e, 0x2f1a, 0x3096, 0x31ba, 0x328c, 0x39ca, 0x4bb9, 0x4df6, 0x59d4,
+      0x60ed, 0x61e5, 0x6258, 0x6f6b, 0x746b, 0x7c2a, 0x8d61, 0x9ccc, 0xa135, 0xa1f5,
+      0xa6b6, 0xadd9, 0xbd4d, 0xbf00, 0xc356, 0xc9d5, 0xca0c, 0xcea8, 0xd1e1, 0xd3da,
+      0xd823, 0xd84b, 0xdaff, 0xde4f, 0xe060, 0xe2a8, 0xe4e4, 0xe8df, 0xff4c);
+  private static final BitSet EXPANSION = codes(
+      0x0ba8, 0x0c24, 0x1192, 0x1259, 0x12a6, 0x135b, 0x1893, 0x1cdc, 0x2267, 0x24fc,
+      0x31e4, 0x3356, 0x3894, 0x389b, 0x38e8, 0x3913, 0x3c1b, 0x402b, 0x4496, 0x4498,
+      0x4c03, 0x4c4b, 0x4fbb, 0x544f, 0x54c1, 0x5a69, 0x5b01, 0x5d37, 0x632f, 0x70e6,
+      0x70f6, 0x7151, 0x7373, 0x848b, 0x9077, 0x9510, 0x9631, 0x9d6a, 0x9e6c, 0xaa10,
+      0xb1ca, 0xb4d4, 0xb5e2, 0xb7e4, 0xc50f, 0xc84e, 0xcb98, 0xccef, 0xd652, 0xdf8a,
+      0xe292, 0xe6aa, 0xe990, 0xe9f1, 0xf077, 0xf3b8, 0xfca0);
+  private static final BitSet DENY = codes(
+      0x0019, 0x764e, 0xa528, 0x35df, 0x38f0, 0xa14c, 0xd9d9, 0xdce6);
+  private static final int SPACE = 65536;
+  private static final UnifiedOpcodeDispatcher<GameHandler> INDEX = GameHandler.buildRoutes();
+  private static volatile int digest;
+
+  private static BitSet codes(int... numbers) {
+    BitSet set = new BitSet();
+    for (int n : numbers) {
+      if (set.get(n)) {
+        throw new AssertionError("duplicate reference");
+      }
+      set.set(n);
+    }
+    return set;
+  }
+
+  private static void reject(Runnable action) {
+    try {
+      action.run();
+      throw new AssertionError("unsafe registration accepted");
+    } catch (IllegalArgumentException | IllegalStateException expected) {
+      if (expected.getMessage() == null) {
+        throw new AssertionError(expected);
+      }
+    }
+  }
+
+  private static void checkBuilder() {
+    var builder = new UnifiedOpcodeDispatcher.Builder<GameHandler>(DENY::get);
+    UnifiedOpcodeDispatcher.Action<GameHandler> guard = (h, s, p) -> {
+      throw new AssertionError("construction must not invoke an action");
+    };
+    reject(() -> builder.game("outside", guard, -1));
+    reject(() -> builder.game("outside", guard, SPACE));
+    reject(() -> builder.game("forbidden", guard, 0x19));
+    builder.game("first", guard, 2);
+    reject(() -> builder.game("duplicate", guard, 2));
+    builder.register(Scope.SOLO, "solo", Preparation.POSITION, guard, 3);
+    builder.register(Scope.VANILLA, "vanilla", Preparation.POSITION, guard, 3);
+    reject(() -> builder.register(Scope.ENDGAME, "overlap", Preparation.POSITION, guard, 3));
+    var fallback = new Target<>("original", Preparation.POSITION, guard);
+    var snapshot = builder.freeze(n -> false, fallback, fallback);
+    builder.game("late", guard, 4);
+    if (snapshot.resolve(4, false, true) != fallback) {
+      throw new AssertionError("table changed after freeze");
+    }
+    if (INDEX.resolve(-1, false, false) != null || INDEX.resolve(SPACE, false, false) != null) {
+      throw new AssertionError("out-of-range alias");
+    }
+  }
+
+  private static String expected(int op, boolean solo, boolean expansion) {
+    if (DENY.get(op)) {
+      return "isolated";
+    }
+    if (ALWAYS.get(op) || solo && (SOLO.get(op) || expansion && EXPANSION.get(op))) {
+      return "direct";
+    }
+    if (P12BinaryWireCodec.supportsC2s(op)) {
+      return "binary";
+    }
+    return "unregistered";
+  }
+
+  private static String actual(Target<GameHandler> target) {
+    if (target.preparation() == Preparation.ISOLATED) {
+      if (target.action() != null) {
+        throw new AssertionError("isolated request is executable");
+      }
+      return "isolated";
+    }
+    if (target.action() == null) {
+      throw new AssertionError("handler missing");
+    }
+    if (target.name().equals("binary") || target.name().equals("unregistered")) {
+      return target.name();
+    }
+    return "direct";
+  }
+
+  private static void verifyMode(boolean solo, boolean expansion, BufferedWriter out) throws Exception {
+    int direct = 0;
+    int schema = 0;
+    int isolated = 0;
+    for (int op = 0; op < SPACE; op++) {
+      var target = INDEX.resolve(op, solo, expansion);
+      String kind = actual(target);
+      if (!expected(op, solo, expansion).equals(kind)) {
+        throw new AssertionError("different route: " + op + " " + target.name());
+      }
+      if ("direct".equals(kind)) {
+        direct++;
+      } else if ("binary".equals(kind)) {
+        schema++;
+      } else if ("isolated".equals(kind)) {
+        isolated++;
+      }
+      if (out != null && !"unregistered".equals(kind)) {
+        out.write(op + "\t" + solo + "\t" + expansion + "\t" + target.name() + "\t" + target.preparation() + "\n");
+      }
+    }
+    System.out.printf("solo=%b expansion=%b direct=%d binary=%d isolated=%d%n",
+        solo, expansion, direct, schema, isolated);
+  }
+
+  private static void sweep(int times) {
+    int value = 0;
+    int op = 271;
+    for (int i = 0; i < times; i++) {
+      op = (op * 25173 + 13849) & 65535;
+      var target = INDEX.resolve(op, (i & 4) == 0, (i & 8) != 0);
+      value += target.name().length();
+    }
+    digest = value;
+  }
+
+  private static void measure() {
+    var platform = ManagementFactory.getThreadMXBean();
+    if (!(platform instanceof com.sun.management.ThreadMXBean heap)
+        || !heap.isThreadAllocatedMemorySupported()) {
+      System.out.println("allocation meter unavailable");
+      return;
+    }
+    heap.setThreadAllocatedMemoryEnabled(true);
+    long tid = Thread.currentThread().threadId();
+    sweep(2_000_000);
+    int count = 8_388_608;
+    long allocated = heap.getThreadAllocatedBytes(tid);
+    long start = System.nanoTime();
+    sweep(count);
+    long elapsed = System.nanoTime() - start;
+    long used = heap.getThreadAllocatedBytes(tid) - allocated;
+    System.out.printf("lookup-only count=%d allocated=%d ns=%d guard=%d%n", count, used, elapsed, digest);
+    if (used > 0) {
+      throw new AssertionError("unexpected lookup allocation");
+    }
+  }
+
+  public static void main(String[] args) throws Exception {
+    checkBuilder();
+    if (args.length != 1) {
+      throw new IllegalArgumentException("provide a new report path");
+    }
+    try (var file = Files.newBufferedWriter(Path.of(args[0]), java.nio.file.StandardOpenOption.CREATE_NEW)) {
+      verifyMode(false, false, file);
+      verifyMode(false, true, file);
+      verifyMode(true, false, file);
+      verifyMode(true, true, file);
+    }
+    measure();
+  }
+}

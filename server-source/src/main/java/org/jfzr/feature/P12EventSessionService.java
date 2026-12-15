@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】隔离活动、教学、会话设置及限时挑战的上行处理。
+ * 【上游入口与下游输出】P12WaveHandlers 将 0x8E56、0x6008 等交给 EventRequests，返回原协议回执。
+ * 【线程模型与不变量】活动校验完成后才提交 WAL；查询不创建奖励，缺少标识不猜默认活动。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】核对 C2S 字段后运行 ZenithSocialRegression；会话认证另行维护。
+ */
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;
@@ -8,6 +14,9 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
+import org.jfzr.progression.social.EventRequests;
+import org.jfzr.social.community.SocialBody;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 
 /**
  * Wave 5 domain logic: EventSystem (41 routes), SessionSystem (20 routes), PreventLeavingSystem
@@ -70,50 +79,30 @@ public final class P12EventSessionService {
       handleSession(stateDao, characterId, opcode, packet, overrides);
       return;
     }
-    if ("TutorialSystem".equals(systemName)) {
-      handleTutorial(stateDao, characterId, clientSession, packet, overrides);
-      return;
-    }
-    if ("PreventLeavingSystem".equals(systemName)) {
-      handlePreventLeaving(stateDao, characterId, opcode);
-      return;
-    }
-    if ("EventSystem".equals(systemName)) {
-      handleEvent(stateDao, characterId, opcode, packet, overrides);
-      return;
-    }
-    stateDao.putPreference(
-        characterId, "root_sync_" + Integer.toHexString(opcode), "SYNCED");
-  }
-
-  private static void handleTutorial(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Session clientSession,
-      Packet packet,
-      Map<String, Object> overrides) {
-    byte[] body = packet.body();
-    String first = tryReadWideStringAt(body, 0);
-    int secondOff = nextWideStringOffset(body, 0);
-    String second = secondOff > 0 ? tryReadWideStringAt(body, secondOff) : "";
-    String account = clientSession.account() == null ? "" : clientSession.account();
-    String playerId = !second.isEmpty() ? first : account;
-    String tutorialId = !second.isEmpty() ? second : first;
-    String safeTutorial = tutorialId.isEmpty() ? "TUTORIAL_MAIN" : tutorialId;
-    stateDao.putPreference(characterId, "tutorial_removed", "true");
-    stateDao.upsertProgressionState(characterId, "tutorial_done", safeTutorial, 1);
-    overrides.put("PlayerId", playerId);
-    overrides.put("TutorialId", safeTutorial);
-  }
-
-  private static void handlePreventLeaving(
-      P12WaveStateDao stateDao, int characterId, int opcode) {
-    if (opcode == OP_PREVENT_LEAVING_REWARD) {
-      stateDao.incrementEventProgress(characterId, "special_time_attack", 1);
-      return;
-    }
-    if (opcode == OP_PREVENT_LEAVING_EXPIRE) {
-      stateDao.putPreference(characterId, "special_time_attack_state", "EXPIRED");
+    try {
+      SocialBody.require(characterId > 0 && characterId == clientSession.characterId(), "missing actor");
+      if ("TutorialSystem".equals(systemName)) {
+        EventRequests.tutorial(stateDao, characterId, clientSession, packet, overrides);
+        return;
+      }
+      if ("PreventLeavingSystem".equals(systemName)) {
+        EventRequests.timeAttack(stateDao, characterId, packet);
+        return;
+      }
+      if ("EventSystem".equals(systemName)) {
+        if (opcode == OP_SCHOOL_ATTENDANCE_V1 || opcode == OP_SCHOOL_ATTENDANCE_V2) {
+          EventRequests.school(stateDao, characterId, clientSession, packet, overrides);
+          return;
+        }
+        handleEvent(stateDao, characterId, opcode, packet, overrides);
+        return;
+      }
+      // 两种 SimplePlayerInfo 均为单个 PlayerId 上报，非角色选择、授权或授奖命令。
+      SocialBody body = new SocialBody(packet);
+      body.id();
+      body.done();
+    } catch (BusinessRejectionException rejected) {
+      SocialBody.reject(packet, overrides);
     }
   }
 
@@ -236,16 +225,15 @@ public final class P12EventSessionService {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    if (opcode == OP_SCHOOL_ATTENDANCE_V2 || opcode == OP_SCHOOL_ATTENDANCE_V1) {
-      int updated = stateDao.incrementEventProgress(characterId, "school_attend_v2", 1);
-      stateDao.putPreference(characterId, "school_attend_v2", Integer.toString(updated));
-      overrides.put("AccountAttendCount", updated);
-      overrides.put("EventId", "P12_SCHOOL_EVENT");
+    if (opcode == OP_EVENT_CONTINUOUS_ATTEND || opcode == OP_EVENT_ATTEND_COUNT) {
+      new SocialBody(packet).done();
+      int days = stateDao.loadEventProgress(characterId, "continuous_attend");
+      overrides.put("ContinuousAttendCount", days);
+      overrides.put("AttendCount", days);
+      overrides.put("AttendRoulettePosition", stateDao.loadEventProgress(characterId, "attendance_position"));
       return true;
     }
-    if (opcode == OP_EVENT_ATTEND_ROULETTE
-        || opcode == OP_EVENT_CONTINUOUS_ATTEND
-        || opcode == OP_EVENT_ATTEND_COUNT) {
+    if (opcode == OP_EVENT_ATTEND_ROULETTE) {
       int days = stateDao.incrementEventProgress(characterId, "continuous_attend", 1);
       overrides.put("ContinuousAttendCount", days);
       overrides.put("AttendCount", days);
@@ -338,24 +326,8 @@ public final class P12EventSessionService {
       overrides.put("MaxExp", 1000);
       return true;
     }
-    if (opcode == OP_EVENT_LUCKY_DRAW) {
-      byte[] body = packet.body();
-      String eventId = tryReadWideStringAt(body, 0);
-      int cntOff = nextWideStringOffset(body, 0);
-      int draws =
-          cntOff > 0 && body != null && cntOff + 4 <= body.length ? readIntAt(body, cntOff) : 1;
-      String safeEvent = eventId.isEmpty() ? "P12_LUCKY_EVENT" : eventId;
-      stateDao.incrementEventProgress(characterId, "lucky_draw:" + safeEvent, Math.max(1, draws));
-      overrides.put("EventId", safeEvent);
-      return true;
-    }
-    if (opcode == OP_EVENT_PRESENT_READY) {
-      byte[] body = packet.body();
-      long targetOid = body != null && body.length >= 8 ? readLongAt(body, 0) : 0L;
-      int recvCount = body != null && body.length >= 12 ? readIntAt(body, 8) : 1;
-      stateDao.incrementEventProgress(characterId, "event_present_ready", Math.max(1, recvCount));
-      overrides.put("TargetOidPlayer", targetOid);
-      overrides.put("ReceiveCount", recvCount);
+    if (opcode == OP_EVENT_LUCKY_DRAW || opcode == OP_EVENT_PRESENT_READY) {
+      EventRequests.recordEvent(stateDao, characterId, packet, overrides);
       return true;
     }
     return false;
@@ -396,12 +368,6 @@ public final class P12EventSessionService {
 
   private static int readI16At(byte[] body, int offset) {
     return (short) ((body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8));
-  }
-
-  private static long readLongAt(byte[] body, int offset) {
-    long lo = Integer.toUnsignedLong(readIntAt(body, offset));
-    long hi = Integer.toUnsignedLong(readIntAt(body, offset + 4));
-    return lo | (hi << 32);
   }
 
   private static String tryReadLeadingWideString(byte[] body) {

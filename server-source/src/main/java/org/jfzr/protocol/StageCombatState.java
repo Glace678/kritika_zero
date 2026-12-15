@@ -1,3 +1,7 @@
+// 【模块职责】维护单房间的战斗生命、命中与清场状态。
+// 【上游入口与下游输出】来自房间进图、0x1DD9、0xF704、0x6D54 与 0xA6B8，输出权威 0xE776。
+// 【线程模型与不变量】房间同步访问；无来源的怪物血量与波次所有者不能进入结算。
+// 【安全修改指南（供人类与轻量 AI 阅读）】校验缺失数据时运行 ZenithIdentityRegression 和 gameplay_e2e.py。
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;
@@ -33,8 +37,6 @@ public final class StageCombatState {
   private static final int HIT_REC = 109;
   private static final boolean ENABLED =
       !"false".equalsIgnoreCase(System.getProperty("jfzr.combat", "true"));
-  private static final double MONSTER_MAX_HP =
-      Double.parseDouble(System.getProperty("jfzr.combatMonsterMaxHp", "100"));
   private static final boolean SHOW_UI =
       !"false".equalsIgnoreCase(System.getProperty("jfzr.combatShowUi", "true"));
   private static final long CHANGE_HP_INFO_HASH =
@@ -57,14 +59,9 @@ public final class StageCombatState {
   private volatile boolean settlementRequested;
   private volatile boolean bossDead;
   public static final int WARP_GATE_RESULT = Integer.getInteger("jfzr.warpGateResult", 0);
-  private static final int[][] WAVE_INDICES =
-      new int[][] {{10, 11, 12}, {13, 14}, {15, 16, 17, 18, 19}};
-  private static final double[] WAVE0_RATES = new double[] {0.4, 0.3, 0.3};
-  private final AtomicInteger WAVE_SERIAL =
-      new AtomicInteger(Integer.getInteger("jfzr.waveSerialStart", 505800));
   private final Map<Integer, byte[]> WAVE_LAST_BODIES = new ConcurrentHashMap<>();
   private volatile byte[] WAVE_LAST_F8EC;
-  private volatile int WAVE_LAST_PLAYER = 494673;
+  private volatile int waveOwner;
   private final AtomicInteger WAVE_SERIAL_SEQ =
       new AtomicInteger(Integer.getInteger("jfzr.waveSerialStart", 505800));
   private final Set<Integer> WAVE_SPAWNED = ConcurrentHashMap.newKeySet();
@@ -333,6 +330,7 @@ public final class StageCombatState {
     int localPlayerSerial = readU32(frameBody, 4);
     if (localPlayerSerial != 0 && localPlayerSerial != playerSerial) {
       playerSerial = localPlayerSerial;
+      waveOwner = localPlayerSerial;
       log.info("[combat] ★身份帧(0x1DD9 帧{}) 采到本机玩家 Serial={}", frameIndex, localPlayerSerial);
     }
   }
@@ -549,6 +547,26 @@ public final class StageCombatState {
     return SECTOR_ALIVE.size();
   }
 
+  /** 同一场景中独立序号的零血死亡；不消耗任务、经验或掉落队列，不接收视觉销毁代替死亡。 */
+  public synchronized Map<String, Integer> defeatedWaveNpcCounts(Session clientSession) {
+    if (clientSession == null || clientSession.stageRoom().combat() != this || formulas == null
+        || boundRun == null || !boundRun.equals(clientSession.dungeonRunId())
+        || !java.util.Objects.equals(boundStage, clientSession.currentStage())
+        || boundDifficulty != clientSession.dungeonDifficulty()) {
+      return Map.of();
+    }
+    var counts = new java.util.HashMap<String, Integer>();
+    for (var serial : DESTROYED.keySet()) {
+      if (MONSTER_SERIALS.containsKey(serial) && clientSession.combatMonsterHp(serial) == 0d) {
+        String npc = clientSession.questNpcId(serial);
+        if (npc != null && !npc.isBlank()) {
+          counts.merge(npc, 1, Integer::sum);
+        }
+      }
+    }
+    return Map.copyOf(counts);
+  }
+
   public synchronized int pendingAliveCount() {
     return PENDING_ALIVE.size();
   }
@@ -599,7 +617,7 @@ public final class StageCombatState {
   public static double[] npcHp(String inputNpcId) {
     long hpOf = WaveSpawner.hpOf(inputNpcId);
     if (hpOf <= 0L) {
-      hpOf = 270L;
+      return null;
     }
 
     return new double[] {(double) hpOf, (double) hpOf};
@@ -880,12 +898,15 @@ public final class StageCombatState {
 
   public synchronized double monsterMaxHp(int inputNpcSerial) {
     Double maximumHealth = MONSTER_MAX_HP_MAP.get(inputNpcSerial);
-    return maximumHealth != null && maximumHealth > 0.0 ? maximumHealth : MONSTER_MAX_HP;
+    if (maximumHealth == null || !Double.isFinite(maximumHealth) || maximumHealth <= 0) {
+      return -1.0;
+    }
+    return maximumHealth;
   }
 
   private double damageTarget(
       Session clientSession, int targetSerial, int attackerSerial, double inputDamage) {
-    if (targetSerial == 0) {
+    if (targetSerial == 0 || !Double.isFinite(inputDamage) || inputDamage <= 0) {
       return -1.0;
     } else if (!clientSession.isTrialMentor(targetSerial)
         && (!clientSession.isTrialMentor(attackerSerial)
@@ -1357,6 +1378,10 @@ public final class StageCombatState {
     if (tower != null) {
       return checkTowerClear(clientSession, livingCount, classifiedCount);
     }
+    if (clientSession != null && clientSession.stageRoom().waves().needsClearCheck(clientSession)
+        && clientSession.stageRoom().waves().blocksClear(clientSession, defeatedWaveNpcCounts(clientSession))) {
+      return false;
+    }
     if (isBossSector(clientSession)) {
       return checkBossClear(livingCount);
     }
@@ -1529,34 +1554,34 @@ public final class StageCombatState {
     }
     int u32 = readU32(payload, 0);
     int currentU32 = readU32(payload, 4);
-    if (candidates == null || candidates.isEmpty()) {
-      return planLegacyTableWave(entries, u32, currentU32);
+    if (candidates == null || candidates.isEmpty() || waveOwner == 0 || formulas == null) {
+      return List.of();
     }
     SdbSectorReader.WaveGroup waveGroup = findAdditionalWave(candidates, u32, currentU32);
     if (waveGroup == null) {
       log.info("[combat] ★0x59CB 组={} 在 DB 波次表中不存在，仅回执", u32);
       return entries;
     }
-    spawnWave(entries, selectAdditionalWaveEntries(waveGroup, u32));
-    replyF8ec(u32, currentU32);
+    var selected = selectAdditionalWaveEntries(waveGroup, u32);
+    if (!selected.isEmpty() && spawnWave(entries, selected)) {
+      replyF8ec(u32, currentU32);
+    }
     return entries;
   }
 
   private static SdbSectorReader.WaveGroup findAdditionalWave(
       List<SdbSectorReader.WaveGroup> candidates, int triggerIndex, int infoIndex) {
-    SdbSectorReader.WaveGroup fallback = null;
-    for (SdbSectorReader.WaveGroup currentWaveGroup : candidates) {
-      if (currentWaveGroup.triggerIndex() != triggerIndex) {
+    SdbSectorReader.WaveGroup match = null;
+    for (var group : candidates) {
+      if (group.triggerIndex() != triggerIndex || group.infoIndex() != infoIndex) {
         continue;
       }
-      if (currentWaveGroup.infoIndex() == infoIndex) {
-        return currentWaveGroup;
+      if (match != null) {
+        return null;
       }
-      if (fallback == null) {
-        fallback = currentWaveGroup;
-      }
+      match = group;
     }
-    return fallback;
+    return match;
   }
 
   private static List<SdbSectorReader.WaveEntry> selectAdditionalWaveEntries(
@@ -1596,44 +1621,6 @@ public final class StageCombatState {
     return selectedEntries;
   }
 
-  private List<int[]> planLegacyTableWave(List<int[]> entries, int u32, int currentU32) {
-    log.warn(
-        "[combat] 0x59CB \u7ec4={} \u65e0 DB"
-            + " \u6ce2\u6b21\u8868\uff0c\u56de\u9000\u5185\u7f6e\u8868",
-        u32);
-    if (u32 < 0 || u32 >= WAVE_INDICES.length) {
-      return entries;
-    }
-    int[] waveIndices = WAVE_INDICES[u32];
-    List<SdbSectorReader.WaveEntry> entries2 = new ArrayList<>();
-    if (u32 == 0) {
-      double currentNextDouble = ThreadLocalRandom.current().nextDouble();
-      double currentWeightSum = 0.0;
-      int selectedIndex = waveIndices.length - 1;
-
-      for (int currentCandidateIndex = 0;
-          currentCandidateIndex < waveIndices.length;
-          currentCandidateIndex++) {
-        currentWeightSum += WAVE0_RATES[currentCandidateIndex];
-        if (currentNextDouble < currentWeightSum) {
-          selectedIndex = currentCandidateIndex;
-          break;
-        }
-      }
-
-      entries2.add(
-          new SdbSectorReader.WaveEntry(waveIndices[selectedIndex], "?", WAVE0_RATES[selectedIndex], null));
-    } else {
-      for (int currentNumber : waveIndices) {
-        entries2.add(new SdbSectorReader.WaveEntry(currentNumber, "?", 1.0, null));
-      }
-    }
-
-    spawnWave(entries, entries2);
-    replyF8ec(u32, currentU32);
-    return entries;
-  }
-
   private static boolean hasWeights(List<SdbSectorReader.WaveEntry> candidates) {
     for (SdbSectorReader.WaveEntry waveEntry : candidates) {
       if (waveEntry.rate() < 1.0) {
@@ -1644,20 +1631,23 @@ public final class StageCombatState {
     return false;
   }
 
-  private void spawnWave(List<int[]> candidates, List<SdbSectorReader.WaveEntry> actors) {
-    for (SdbSectorReader.WaveEntry waveEntry : actors) {
-      int incrementAndGet = WAVE_SERIAL.incrementAndGet();
-      WAVE_LAST_BODIES.put(
-          incrementAndGet,
-          buildCreatePopInfoNpc(
-              waveEntry.registryIndex(), incrementAndGet, WAVE_LAST_PLAYER, 270L, 270L));
-      candidates.add(new int[] {63236, waveEntry.registryIndex()});
-      log.info(
-          "[combat]   \u2605\u6ce2\u6b21\u5efa\u602a regIdx={} serial={} npc={} rate={}",
-          new Object[] {
-            waveEntry.registryIndex(), incrementAndGet, waveEntry.npcId(), waveEntry.rate()
-          });
+  private boolean spawnWave(List<int[]> packets, List<SdbSectorReader.WaveEntry> actors) {
+    var health = new ArrayList<Long>();
+    for (var actor : actors) {
+      var definition = formulas.get(actor.npcId());
+      if (definition.isEmpty() || definition.get().maxHp() <= 0 || actor.registryIndex() < 0) {
+        return false;
+      }
+      health.add(definition.get().maxHp());
     }
+    for (int i = 0; i < actors.size(); i++) {
+      int serial = nextWaveSerial();
+      int index = actors.get(i).registryIndex();
+      long maximum = health.get(i);
+      WAVE_LAST_BODIES.put(serial, buildCreatePopInfoNpc(index, serial, waveOwner, maximum, maximum));
+      packets.add(new int[] {63236, index});
+    }
+    return true;
   }
 
   private void replyF8ec(int actorSerial, int replyCode) {
@@ -1668,64 +1658,15 @@ public final class StageCombatState {
   }
 
   public synchronized List<int[]> planAdditionalNpcPop(byte[] payload) {
-    List<int[]> entries = new ArrayList<>();
-    if (payload == null || payload.length < 12) {
-      log.info("[combat] 0x59CB \u8fc7\u77ed len={}", payload == null ? 0 : payload.length);
-      return entries;
+    if (combatDb == null || boundStage == null) {
+      return List.of();
     }
-    int u32 = readU32(payload, 0);
-    int currentU32 = readU32(payload, 4);
-    if (u32 < 0 || u32 >= WAVE_INDICES.length) {
-      log.info(
-          "[combat] ★0x59CB RequestAdditionalNpcPop 组={} InfoIndex={} 超出已建模范围，仅回执",
-          u32,
-          currentU32);
-      return entries;
+    try (var connection = combatDb.open()) {
+      var groups = SdbSectorReader.waveGroups(connection, boundStage, FALLBACK_SECTOR.get());
+      return planAdditionalNpcPop(payload, groups);
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException("Cannot read the room wave catalog", failure);
     }
-    int[] waveIndices = WAVE_INDICES[u32];
-    int[] numbers;
-    if (u32 == 0) {
-      double nextDouble = ThreadLocalRandom.current().nextDouble();
-      double weightSum = 0.0;
-      int selectedIndex = waveIndices.length - 1;
-
-      for (int candidateIndex = 0; candidateIndex < waveIndices.length; candidateIndex++) {
-        weightSum += WAVE0_RATES[candidateIndex];
-        if (nextDouble < weightSum) {
-          selectedIndex = candidateIndex;
-          break;
-        }
-      }
-
-      numbers = new int[] {waveIndices[selectedIndex]};
-      log.info(
-          "[combat] ★0x59CB 组0 加权抽签 r={} → 注册表下标 {}",
-          String.format("%.3f", nextDouble),
-          waveIndices[selectedIndex]);
-    } else {
-      numbers = waveIndices;
-      log.info("[combat] \u26050x59CB \u7ec4{} \u5168\u5237 {} \u6761", u32, waveIndices.length);
-    }
-
-    for (int registryIndex : numbers) {
-      int incrementAndGet = WAVE_SERIAL.incrementAndGet();
-      entries.add(new int[] {63236, 0});
-      entries.set(entries.size() - 1, new int[] {63236, 0});
-      WAVE_LAST_BODIES.put(
-          incrementAndGet,
-          buildCreatePopInfoNpc(registryIndex, incrementAndGet, WAVE_LAST_PLAYER, 270L, 270L));
-      log.info(
-          "[combat]   \u2605\u6ce2\u6b21\u5efa\u602a \u6ce8\u518c\u8868\u4e0b\u6807={} serial={}"
-              + " MaxHp=270",
-          registryIndex,
-          incrementAndGet);
-    }
-
-    PacketWriter packetWriter = new PacketWriter();
-    packetWriter.u32((long) u32 & 4294967295L);
-    packetWriter.u32((long) currentU32 & 4294967295L);
-    WAVE_LAST_F8EC = packetWriter.toByteArray();
-    return entries;
   }
 
   public synchronized int nextWaveSerial() {
@@ -1757,11 +1698,11 @@ public final class StageCombatState {
   }
 
   public synchronized void setWavePlayer(int actorSerial) {
-    WAVE_LAST_PLAYER = actorSerial;
+    waveOwner = actorSerial;
   }
 
   public synchronized int wavePlayerSerial() {
-    return WAVE_LAST_PLAYER;
+    return waveOwner;
   }
 
   public static byte[] buildCreatePopInfoNpc(

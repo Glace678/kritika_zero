@@ -1,6 +1,11 @@
+/*
+ * 【模块职责】将养成、自动对战和角色操作分派给实际业务入口，保留旧波次接口。
+ * 【上游入口与下游输出】P12WaveHandlers → 0x3BAC 绑定效果点账本、对战房间和其他既有业务。
+ * 【线程模型与不变量】扣点升级使用同一事务；选择完成和战斗结束通知不能自行生成通关记录。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】先核对路由与静态配置，运行 ZenithSocialRegression。
+ */
 package org.jfzr.feature;
 
-import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -8,7 +13,13 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.RoleProtocolDefaults;
+import org.jfzr.progression.social.AbilityLedger;
+import org.jfzr.social.community.CommunityIdentity;
+import org.jfzr.social.community.SocialBody;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.session.Session;
+import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
 
 /**
  * Wave 4 progression business logic plus binary-verified push S2C builders for push-only systems.
@@ -104,7 +115,11 @@ public final class P12ProgressionMiscService {
       return;
     }
     if ("ActorSystem".equals(systemName)) {
-      handleActor(stateDao, characterId, clientSession, packet, overrides);
+      try {
+        handleActor(stateDao, characterId, clientSession, packet, overrides);
+      } catch (BusinessRejectionException rejected) {
+        SocialBody.reject(packet, overrides);
+      }
       return;
     }
     if ("DailyTodoSystem".equals(systemName)) {
@@ -131,36 +146,8 @@ public final class P12ProgressionMiscService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    int opcode = packet.opcode();
-    String account = clientSession.account() == null ? "Player" : clientSession.account();
-    String status =
-        switch (opcode) {
-          case OP_AUTOBATTLE_CREATE -> "ROOM_OPEN";
-          case OP_AUTOBATTLE_JOIN -> "JOINED";
-          case OP_AUTOBATTLE_READY -> "READY";
-          case OP_AUTOBATTLE_SELECT_CARD -> "CARD_SELECT";
-          case OP_AUTOBATTLE_FINISH, OP_AUTOBATTLE_END -> "COMPLETED";
-          case OP_AUTOBATTLE_LEAVE -> "LEFT";
-          default -> "RUNNING";
-        };
-    int clears =
-        (opcode == OP_AUTOBATTLE_FINISH || opcode == OP_AUTOBATTLE_END)
-            ? stateDao.incrementProgressionLevel(characterId, "autobattle_clears", status, 1)
-            : stateDao.loadProgressionLevel(characterId, "autobattle_clears", 0);
-    AUTOBATTLE_STATE.put(characterId, status);
-    stateDao.upsertAutoBattle(characterId, "AutoBattleArena", status, clears);
-    overrides.put("Result", 0);
-    overrides.put("RoomNumber", Math.max(1, characterId));
-    overrides.put("OwnerPlayerId", account);
-    overrides.put("OwnerLevel", 60L);
-    overrides.put("BattleCost", 10L);
-    overrides.put("IsRoomOwner", true);
-    overrides.put("IsCanBattle", true);
-    overrides.put("CurrentRound", Math.max(1, clears));
-    overrides.put("WonTeamType", 1);
-    overrides.put("WonTeamPlayerId", account);
-    overrides.put("MaxPageCount", 1);
-    overrides.put("CurrentPageCount", 1);
+    // 兼容旧诊断查询；所有可变状态与判定只读取当前 DAO 的事务快照。
+    AUTOBATTLE_STATE.putAll(AutoBattleRooms.apply(stateDao, characterId, clientSession, packet, overrides));
   }
 
   private static void handleActor(
@@ -171,25 +158,30 @@ public final class P12ProgressionMiscService {
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if (opcode == OP_SET_AGGRO_TARGET) {
-      byte[] body = packet.body();
-      String target = tryReadLeadingWideString(body);
-      boolean isSet = readTrailingBoolAfterWideString(body, !target.isEmpty());
-      overrides.put("PlayerId", target);
+      SocialBody body = new SocialBody(packet);
+      String target = body.id();
+      boolean isSet = body.bit();
+      body.done();
+      var combat = clientSession.stageRoom().combat();
+      SocialBody.require(clientSession.playerSerial() > 0, "no player in scene");
+      SocialBody.require(combat.playerSerial() == clientSession.playerSerial(), "outside bound room");
+      CommunityIdentity actor = stateDao.runAtomic(
+          true, connection -> CommunityIdentity.owner(connection, clientSession));
+      SocialBody.require(actor.characterId() == characterId && actor.name().equals(target), "unbound player");
+      overrides.put("PlayerId", actor.name());
       overrides.put("IsSet", isSet);
-      stateDao.putPreference(characterId, "aggro_target", isSet ? target : "");
       return;
     }
     if (opcode == OP_UPGRADE_ABILITY) {
-      int nextLevel =
-          stateDao.incrementProgressionLevel(characterId, "ability_level", "UPGRADED", 1);
-      stateDao.putPreference(characterId, "ability_level", Integer.toString(nextLevel));
-      overrides.put("Level", nextLevel);
-      overrides.put("AbilityPoint", Math.max(0, 100 - nextLevel));
+      AbilityLedger.upgrade(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
-    if (opcode == OP_CHANGE_SKILL_TAB && packet.bodyLength() >= 2) {
-      int tabIndex = new PacketReader(packet.body()).u16();
-      stateDao.putPreference(characterId, "skill_tab_index", Integer.toString(tabIndex));
+    if (opcode == OP_CHANGE_SKILL_TAB) {
+      SocialBody body = new SocialBody(packet);
+      int tabIndex = body.u16();
+      body.done();
+      SocialBody.require(characterId > 0 && RoleProtocolDefaults.skillSetKeys().contains(tabIndex),
+          "unknown skill tab");
       stateDao.upsertProgressionState(characterId, "skill_tab_index", "TAB", tabIndex);
       return;
     }
@@ -332,26 +324,4 @@ public final class P12ProgressionMiscService {
     return P12BinaryWireCodec.encodeS2c(S2C_SUBMISSION_COMPLETE, values);
   }
 
-  private static boolean readTrailingBoolAfterWideString(byte[] body, boolean fallback) {
-    if (body == null || body.length < 2) {
-      return fallback;
-    }
-    int codeUnits = (body[0] & 0xFF) | ((body[1] & 0xFF) << 8);
-    int boolOffset = 2 + codeUnits * 2;
-    if (codeUnits < 1 || boolOffset >= body.length) {
-      return fallback;
-    }
-    return (body[boolOffset] & 0xFF) != 0;
-  }
-
-  private static String tryReadLeadingWideString(byte[] body) {
-    if (body == null || body.length < 4) {
-      return "";
-    }
-    int codeUnits = (body[0] & 0xFF) | ((body[1] & 0xFF) << 8);
-    if (codeUnits < 1 || 2 + codeUnits * 2 > body.length) {
-      return "";
-    }
-    return new String(body, 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
-  }
 }

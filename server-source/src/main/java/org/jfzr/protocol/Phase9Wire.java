@@ -1,3 +1,7 @@
+// 【模块职责】按上行编号索引既有终局线格式。
+// 【上游入口与下游输出】Phase9GameplayRouter → 既有逐字段读取器。
+// 【线程模型与不变量】同一结构由有序清单和原始整型数组共享；运行时无编号装箱。
+// 【安全修改指南（供人类与轻量 AI 阅读）】禁止改包长或字段顺序，回归全部终局兼容开关。
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;
@@ -15,10 +19,14 @@ public final class Phase9Wire {
 
   private static final Map<Integer, Shape> INDEX = new LinkedHashMap<>();
 
+  private static final Shape[] BY_OPCODE = new Shape[1 << 16];
+
   private static void add(int op, String system, String name, String format, int response) {
-    if (INDEX.put(op, new Shape(op, system, name, format, response)) != null) {
+    Shape shape = new Shape(op, system, name, format, response);
+    if (INDEX.put(op, shape) != null) {
       throw new IllegalStateException("duplicate P9 opcode");
     }
+    BY_OPCODE[op] = shape;
   }
 
   static {
@@ -86,7 +94,7 @@ public final class Phase9Wire {
   }
 
   public static boolean supports(int op) {
-    return INDEX.containsKey(op);
+    return op >= 0 && op < BY_OPCODE.length && BY_OPCODE[op] != null;
   }
 
   public record Trace(int tab, int slot, int count) {}
@@ -126,8 +134,8 @@ public final class Phase9Wire {
   }
 
   public static Request parse(int op, byte[] bytes) {
-    Shape shape = INDEX.get(op);
-    valid(shape != null && bytes.length <= 16384);
+    valid(supports(op) && bytes.length <= 16384);
+    Shape shape = BY_OPCODE[op];
     var packetReader = new PacketReader(bytes);
     var fields = new ArrayList<Object>();
     try {

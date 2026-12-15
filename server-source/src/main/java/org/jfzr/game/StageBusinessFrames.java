@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】根据配置与当前场景生成进图、首批角色、扇区切换等原生业务帧。
+ * 【上游入口与下游输出】GameHandler 选定关卡；StageInfoDao 校对场景及索引，房间绑定波次后发送角色。
+ * 【线程模型与不变量】在本房间的事件循环内完成生成；缺失序号、玩家身份或不匹配场景不得进入波次。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更实体字段时同步跑 UniversalStageRegression 与首批实帧测试。
+ */
 package org.jfzr.game;
 
 import java.sql.Connection;
@@ -119,6 +125,7 @@ public final class StageBusinessFrames {
           if (enabled) {
             // GameHandler already opened a new run, cleared room HP/deaths and selected the
             // starting sector. Clear repeats and delayed gate/loot state that used to survive.
+            clientSession.stageRoom().transfers().cancel();
             clientSession.clearedSectors().clear();
             clientSession.clearWaveAckCounts();
             clientSession.monsterDeathOpenedDoor(false);
@@ -372,17 +379,19 @@ public final class StageBusinessFrames {
   public List<Packet> baseNpcs(Session clientSession) {
     String currentStage = this.stage(clientSession);
     String currentSector = this.sector(clientSession);
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<Packet>();
+    if (clientSession.combatSector() == null || clientSession.combatSector().isBlank()) {
+      clientSession.combatSector(currentSector);
+    }
     // First-play auto-entry may synthesize the first sector without a start request.
     bindCombat(
         clientSession,
         this.context.stageInfos().effectiveStageLevel(currentStage, clientSession.characterId()));
     try {
-      List currentEntries;
+      List<Packet> currentEntries;
       try (Connection connection = this.context.database().open()) {
         List<SdbSectorReader.Pop> popList =
-            SdbSectorReader.popInfos(
-                connection, requireSector(connection, currentStage, currentSector));
+            context.stageInfos().verifiedInitial(connection, currentStage, currentSector);
         clientSession.baseNpcIds(popList.stream().map(SdbSectorReader.Pop::npcId).toList());
         clientSession.combatBossSector(
             this.context.stageInfos().bossSector(currentStage, currentSector));
@@ -420,7 +429,7 @@ public final class StageBusinessFrames {
 
         currentEntries = List.copyOf(entries);
       }
-
+      clientSession.stageRoom().waves().bind(clientSession, context.stageInfos().catalog(), System.nanoTime());
       return currentEntries;
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Read stage base NPCs failed", sqlFailure);
@@ -454,7 +463,7 @@ public final class StageBusinessFrames {
             scenery.dx(),
             scenery.dy(),
             scenery.dz(),
-            270L,
+            0L,
             scenery.sx(),
             scenery.sy(),
             scenery.sz());
@@ -484,10 +493,10 @@ public final class StageBusinessFrames {
     return new Packet(27988, NpcSpawnCodec.encode(createNpc));
   }
 
-  private static Packet buildPopPacket(int index, int baseSerial, int playerSerial) {
+  public static Packet buildPopPacket(int index, int baseSerial, int playerSerial) {
     NpcSpawnCodec.CreatePopInfoNpc createPopInfoNpc =
         NpcSpawnCodec.decodeCreatePopInfoNpc(
-                CombatHandler.buildCreatePopInfoNpc(index, baseSerial, playerSerial, 270L, 270L))
+                CombatHandler.buildCreatePopInfoNpc(index, baseSerial, playerSerial, 0L, 0L))
             .value();
     return new Packet(
         63236,

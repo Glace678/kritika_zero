@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】依据真实扇区场景和刷怪配置生成分段转场计划，支持只有可启动波次而无首批怪的扇区。
+ * 【上游入口与下游输出】DungeonEntry 和 GameHandler 调用，向转场过程返回演员数及尾帧索引。
+ * 【线程模型与不变量】调用方提供独立连接；没有合法初始波次的空扇区不可用，缺场景也不可用。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】扩展纯波次时同步验证条件和注册表，跑 UniversalStageRegression。
+ */
 package org.jfzr.game;
 
 import java.sql.Connection;
@@ -27,17 +33,18 @@ public final class StageSegmentSynthesizer {
       StageInfoDao stageInfoDao,
       String canSynthesizeKey,
       String inputCanSynthesizeKey) {
-    return configuredPopCount(connection, canSynthesizeKey, inputCanSynthesizeKey) > 0;
+    return configuredPopCount(connection, stageInfoDao, canSynthesizeKey, inputCanSynthesizeKey) >= 0;
   }
 
-  private static int configuredPopCount(Connection connection, String stage, String sector) {
+  private static int configuredPopCount(
+      Connection connection, StageInfoDao dao, String stage, String sector) {
     if (stage == null || stage.isBlank() || sector == null || sector.isBlank()) {
-      return 0;
+      return -1;
     }
 
     long id = SdbSectorReader.sectorRowId(connection, stage, sector);
     if (id < 0) {
-      return 0;
+      return -1;
     }
 
     try (PreparedStatement findSector =
@@ -45,16 +52,27 @@ public final class StageSegmentSynthesizer {
       findSector.setLong(1, id);
       try (ResultSet rows = findSector.executeQuery()) {
         if (!rows.next() || rows.getString(1) == null || rows.getString(1).isBlank()) {
-          return 0;
+          return -1;
         }
       }
     } catch (java.sql.SQLException sqlFailure) {
       throw new IllegalStateException("Read configured sector scene failed", sqlFailure);
     }
-    var pops = SdbSectorReader.popInfos(connection, id);
+    var graph = dao.catalog().stage(stage);
+    var pops = graph == null ? SdbSectorReader.popInfos(connection, id)
+        : dao.verifiedInitial(connection, stage, sector);
+    if (pops.isEmpty()) {
+      if (graph == null || !graph.sectors().containsKey(sector)) {
+        return -1;
+      }
+      var area = graph.sectors().get(sector);
+      boolean canStart = area.triggers().values().stream().anyMatch(trigger ->
+          trigger.condition().canStartEmpty() && trigger.hasCapacity(0, graph.maxActive()));
+      return canStart ? 0 : -1;
+    }
     for (var pop : pops) {
       if (pop.npcId() == null || pop.npcId().isBlank()) {
-        return 0;
+        return -1;
       }
     }
 
@@ -83,8 +101,8 @@ public final class StageSegmentSynthesizer {
       StageInfoDao stageInfoDao,
       String sectorTransferKey,
       String inputSectorTransferKey) {
-    int count = configuredPopCount(connection, sectorTransferKey, inputSectorTransferKey);
-    if (count == 0) {
+    int count = configuredPopCount(connection, stageInfoDao, sectorTransferKey, inputSectorTransferKey);
+    if (count < 0) {
       return null;
     }
 

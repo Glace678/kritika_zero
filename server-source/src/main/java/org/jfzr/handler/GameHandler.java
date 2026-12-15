@@ -1,3 +1,7 @@
+// 【模块职责】单表直接分派游戏会话、物品、任务及副本上行，验证场景所有权。
+// 【上游入口与下游输出】从 GameContext 与角色快照生成 0x1DD9；将 0x59CB 委派房间波次引擎。
+// 【线程模型与不变量】会话事件循环串行，身份包与房间序号必须一致才发布状态。
+// 【安全修改指南（供人类与轻量 AI 阅读）】修改身份或关卡入口后跑 ZenithIdentityRegression 和 gameplay_e2e.py。
 package org.jfzr.handler;
 
 import io.netty.util.concurrent.ScheduledFuture;
@@ -60,6 +64,21 @@ import org.jfzr.protocol.CreateReplyBuilder;
 import org.jfzr.protocol.EquipmentBuilder;
 import org.jfzr.protocol.FcaaProbe;
 import org.jfzr.protocol.GameBatch;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher.Preparation;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher.Target;
+import org.jfzr.economy.EconomyPacketRouter;
+import org.jfzr.protocol.GuildCodec;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.Phase9Wire;
+import org.jfzr.feature.P4FeatureRouter;
+import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.feature.P12CombatReports;
+import org.jfzr.feature.Phase9GameplayRouter;
+import org.jfzr.game.EnhanceSync;
+import org.jfzr.game.TownShopSync;
+import org.jfzr.game.ReviveSync;
 import org.jfzr.protocol.InventoryBuilder;
 import org.jfzr.protocol.LoginTailFrames;
 import org.jfzr.protocol.NativeScalarCodec;
@@ -68,11 +87,9 @@ import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.PlayerManagement;
 import org.jfzr.protocol.PromotionTrialSync;
 import org.jfzr.protocol.QuestCodec;
-import org.jfzr.protocol.QuickSlotBuilder;
 import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.ServerFrameCatalog;
-import org.jfzr.protocol.SkillBarChangePacket;
 import org.jfzr.protocol.StageLifecycleNativeCodec;
 import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.protocol.TutorialStages;
@@ -139,6 +156,8 @@ public final class GameHandler implements StageHandler {
   private final InventoryActions inventoryActions;
   private final EquipmentActions equipmentActions;
   private final QuestSync questSync;
+  private final GuildHandler guild;
+  private final SkillActions skills;
   private final StageSettlementSync stageSettlement;
   private static final int CREATE_DEFAULT_LEVEL = 1;
   private static final boolean EXTRA_SWITCH_FRAMES =
@@ -184,6 +203,8 @@ public final class GameHandler implements StageHandler {
     this.inventoryActions = new InventoryActions(inputCtx);
     this.equipmentActions = new EquipmentActions(inputCtx);
     this.questSync = new QuestSync(inputCtx);
+    this.guild = new GuildHandler(inputCtx);
+    this.skills = new SkillActions(inputCtx);
     this.stageSettlement = new StageSettlementSync(inputCtx);
   }
 
@@ -236,68 +257,196 @@ public final class GameHandler implements StageHandler {
     }
   }
 
-  private void handlePacket(Session clientSession, Packet packet) {
-    if (org.jfzr.feature.Phase9GameplayRouter.handle(
-        this.ctx, clientSession, packet, endgameLane)) {
+  private static final UnifiedOpcodeDispatcher<GameHandler> UPLINKS = buildRoutes();
+
+  static UnifiedOpcodeDispatcher<GameHandler> buildRoutes() {
+    var index = new UnifiedOpcodeDispatcher.Builder<GameHandler>(P12WaveRouter::isRedlineOpcode);
+    bindFeatures(index);
+    bindSessions(index);
+    bindProgression(index);
+    bindCombat(index);
+    bindInventory(index);
+    return index.freeze(
+        P12BinaryWireCodec::supportsC2s,
+        new Target<>("binary", Preparation.SESSION, GameHandler::binaryRequest),
+        new Target<>("unregistered", Preparation.SESSION, (h, s, p) -> h.noteUnroutedInput(p)));
+  }
+
+  private static void bindFeatures(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
+    P4FeatureRouter.register((name, scope, request, codes) ->
+        index.register(scope, name, Preparation.IMMEDIATE,
+            (h, s, p) -> h.requireDispatch(request.handle(h.ctx, s, p), p), codes));
+    EconomyPacketRouter.register((name, scope, request, codes) ->
+        index.register(scope, name, Preparation.POSITION,
+            (h, s, p) -> h.requireDispatch(request.handle(h.ctx, s, p), p), codes));
+    for (var shape : Phase9Wire.shapes()) {
+      index.register(Scope.ENDGAME, "endgame." + shape.system(), Preparation.IMMEDIATE,
+          GameHandler::endgameRequest, shape.opcode());
+    }
+    index.register(Scope.VANILLA, "character.mail", Preparation.POSITION,
+        (h, s, p) -> MailInboxSync.onPacket(h.ctx, s, p), 0xf150);
+    index.positioned("town.travel", (h, s, p) -> TownTravelSync.onPacket(h.ctx, s, p), 60968, 59232);
+    index.positioned("town.service", GameHandler::serviceRequest, 50784);
+    index.positioned("social.guild", (h, s, p) -> h.guild.handle(s, p.opcode(), p.body()),
+        GuildCodec.REQUESTS.stream().mapToInt(Integer::intValue).toArray());
+    index.game("feature.request", (h, s, p) -> h.features.onUplink(s, p),
+        16273, 23526, 25353, 32119, 38279, 39909, 47580, 49569, 49933, 60853);
+    index.game("feature.observe", GameHandler::recordIfUnhandled, 5827);
+  }
+
+  private static void bindSessions(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
+    index.positioned("gateway.switch", GameHandler::requestChannel, 4761);
+    index.positioned("gateway.selection", (h, s, p) -> SessionSelectionSync.onPacket(h.ctx, s, p),
+        53506, 63239);
+    index.game("gateway.enter", GameHandler::onSwitchChannel, 46725);
+    index.game("gateway.list", GameHandler::onListPlayers, 58300);
+    index.game("gateway.create", GameHandler::onCreatePlayer, 52247);
+    index.game("gateway.select", GameHandler::onSelectPlayer, 36015);
+    index.game("gateway.restore", GameHandler::onRestorePlayer, 27262);
+    index.game("gateway.delete", GameHandler::onDeletePlayer, 14686);
+    index.game("gateway.clock", GameHandler::onRequestServerTime, 43611);
+    index.game("gateway.confirm", GameHandler::onSecondPassword, 48859);
+    index.game("gateway.command", (h, s, p) -> h.ctx.loginFrames().clearInputCommandReset(s, p), 38875);
+  }
+
+  private static void bindProgression(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
+    index.game("quest.abandon", (h, s, p) -> h.questSync.giveUp(s, p.body()), 141);
+    index.game("quest.complete", GameHandler::completeAndPublishLicenses, 312);
+    index.game("quest.accept", GameHandler::acceptAndPublishLicenses, 1202);
+    index.game("quest.progress", GameHandler::onSyncProgress, 2828);
+    index.game("quest.completed", (h, s, p) -> h.questSync.completedList(s), 13090);
+    index.game("quest.npc", (h, s, p) -> h.questSync.completedForNpc(s, p.body()), 48017);
+    index.game("quest.batch", (h, s, p) -> h.questSync.completeBatch(s, p.body()), 51026);
+    index.game("quest.notice", (h, s, p) -> h.questSync.updateNotice(s, p.body()), 61406);
+    index.game("quest.place", GameHandler::onLocationConditionAchieve, 54906);
+    index.game("quest.guide", GameHandler::onGuideReport, 53327);
+    index.game("quest.promotion", (h, s, p) -> PromotionTrialSync.createNpc(h.ctx, s, p.body()), 15289);
+  }
+
+  private static void bindCombat(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
+    index.game("stage.reward", GameHandler::onStageReward, 6941);
+    index.game("stage.clear", GameHandler::onStageClear, 15295);
+    index.game("stage.tower", (h, s, p) -> s.stageRoom().combat().claimTowerBuff(p.body()), 33474);
+    index.game("stage.wave", GameHandler::onRequestAdditionalNpcPop, 22987);
+    index.game("stage.warp", GameHandler::onEnterPopStageWarpGate, 26069);
+    index.game("stage.license", (h, s, p) -> StageLicenseSync.publish(h.ctx, s), 26550, 43086);
+    index.game("stage.enter", GameHandler::onStageEnter, 26606);
+    index.game("stage.gate", GameHandler::onStepInWarpGate, 30122);
+    index.game("stage.destroy", GameHandler::onDestroyActors, 35926);
+    index.game("stage.loaded", GameHandler::onStageLoaded, 36188, 36915);
+    index.game("stage.return", GameHandler::onReturnVillage, 37951);
+    index.game("stage.restart", GameHandler::onStageEnterMid, 53775);
+    index.game("stage.sector", GameHandler::onChangeSector, 55123);
+    index.game("stage.load", GameHandler::onStageLoadRequest, 65175);
+    index.game("combat.report", (h, s, p) -> P12CombatReports.handle(h.ctx, s, p),
+        1201, 12148, 18750, 36796);
+    index.game("combat.presentation", GameHandler::onCombatRecordOnly, 2522, 29041, 49002, 16108);
+    index.game("combat.cast", GameHandler::applySkillAndPublishMana, 43422);
+    index.game("combat.revive", (h, s, p) -> ReviveSync.handle(h.ctx, s, p.body()), 48993);
+    index.game("combat.contact", GameHandler::onProjectileHit, 42680);
+  }
+
+  private static void bindInventory(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
+    index.positioned("character.skill", (h, s, p) -> h.skills.onPacket(s, p), 65242, 63728, 62357);
+    index.positioned("character.equipment", (h, s, p) -> h.equipmentActions.onPacket(s, p),
+        0xb566, 50234, 43566);
+    index.positioned("character.consumable", GameHandler::consumeOrReset, 0xbbc1);
+    index.positioned("economy.enhance", (h, s, p) -> EnhanceSync.handle(h.ctx, s, p), 0xe61e);
+    index.positioned("economy.shop", (h, s, p) -> TownShopSync.handle(h.ctx, s, p), 0x2878, 0xbe87);
+    index.game("inventory.move", GameHandler::moveInventoryItem, 3174);
+    index.game("inventory.pickup", (h, s, p) -> MonsterLootSync.pickup(h.ctx, s, p.body()), 33371);
+    index.game("inventory.package", (h, s, p) -> PackageUseService.open(h.ctx, s, p), 45342);
+    index.game("inventory.change", (h, s, p) -> h.inventoryActions.handle(s, p), 51357, 58586);
+    index.game("economy.catalog", GameHandler::onCashProductList, 30099);
+    index.game("economy.dye", (h, s, p) -> DyePointService.purchase(h.ctx, s, p), 57398);
+  }
+
+  private void handlePacket(Session session, Packet packet) {
+    int op = packet.opcode();
+    boolean solo = ctx.database().solo().enabled();
+    boolean expansion = solo && Phase9Wire.supports(op) && Boolean.getBoolean("jfzr.p9.endgame");
+    var target = UPLINKS.resolve(op, solo, expansion);
+    if (target == null || target.preparation() == Preparation.ISOLATED) {
       return;
     }
-
-    if (org.jfzr.feature.P4FeatureRouter.handle(this.ctx, clientSession, packet)) {
-      return;
+    try {
+      if (target.preparation() != Preparation.IMMEDIATE) {
+        notePosition(session, packet);
+      }
+      if (solo && (op == 0xd20f || op == 0x67ee)) {
+        EconomyPacketRouter.beforeStage(session);
+      }
+      if (target.preparation() == Preparation.SESSION) {
+        prepareSession(session, packet);
+      }
+      target.action().run(this, session, packet);
+    } catch (RuntimeException failure) {
+      if (target.preparation() != Preparation.SESSION) {
+        throw failure;
+      }
+      logRouteFailure(packet, target, failure);
+    } catch (Exception failure) {
+      logRouteFailure(packet, target, failure);
     }
+  }
 
+  private void logRouteFailure(Packet packet, Target<GameHandler> target, Exception failure) {
+    log.error("[Game] route={} op={} size={}", target.name(), packet.opcodeHex(), packet.bodyLength(), failure);
+  }
+
+  private void notePosition(Session clientSession, Packet packet) {
     if (!clientSession.villageEntry()
         && org.jfzr.protocol.LootPositionCodec.supports(packet.opcode())) {
       clientSession.stageRoom().combat().observeMotion(clientSession, packet);
     }
-
     VillageReturnSync.notePosition(clientSession, packet);
     if (aoi != null) {
       aoi.update(clientSession);
     }
-
     MonsterLootSync.notePosition(clientSession, packet);
-    if (org.jfzr.game.EnhanceSync.handle(this.ctx, clientSession, packet)) {
-      return;
-    }
+  }
 
-    if (org.jfzr.game.TownShopSync.handle(this.ctx, clientSession, packet)) {
-      return;
+  private void requestChannel(Session session, Packet packet) throws Exception {
+    if (!SessionSelectionSync.onPacket(ctx, session, packet)) {
+      prepareSession(session, packet);
+      onRequestSwitchChannel(session, packet);
     }
+  }
 
-    if (org.jfzr.economy.EconomyPacketRouter.tryHandle(this.ctx, clientSession, packet)) {
-      return;
+  private void consumeOrReset(Session session, Packet packet) throws Exception {
+    if (!skills.onPacket(session, packet)) {
+      prepareSession(session, packet);
+      features.onUseItem(session, packet);
     }
+  }
 
-    if (SessionSelectionSync.onPacket(this.ctx, clientSession, packet)) {
+  private void serviceRequest(Session session, Packet packet) {
+    if (packet.bodyLength() != 0 && packet.bodyLength() != 3) {
       return;
     }
-    if (MailInboxSync.onPacket(this.ctx, clientSession, packet)) {
-      return;
+    var tower = session.stageRoom().combat().tower();
+    if (tower == null) {
+      StageServiceNpcSync.publish(ctx, session);
+    } else {
+      tower.publishService(ctx, session);
     }
-    if (TownTravelSync.onPacket(this.ctx, clientSession, packet)) {
-      return;
+  }
+
+  private void endgameRequest(Session session, Packet packet) throws Exception {
+    requireDispatch(Phase9GameplayRouter.handle(ctx, session, packet, endgameLane), packet);
+  }
+
+  private void binaryRequest(Session session, Packet packet) throws Exception {
+    requireDispatch(P12WaveRouter.tryHandle(ctx, session, packet), packet);
+  }
+
+  private void requireDispatch(boolean handled, Packet packet) throws Exception {
+    if (!handled) {
+      noteUnroutedInput(packet);
     }
-    if (new GuildHandler(this.ctx).handle(clientSession, packet.opcode(), packet.body())) {
-      return;
-    }
-    if (packet.opcode() == 50784) {
-      if (packet.bodyLength() == 0 || packet.bodyLength() == 3) {
-        var tower = clientSession.stageRoom().combat().tower();
-        if (tower == null) {
-          StageServiceNpcSync.publish(this.ctx, clientSession);
-        } else {
-          tower.publishService(this.ctx, clientSession);
-        }
-      }
-      return;
-    }
-    if (new SkillActions(this.ctx).onPacket(clientSession, packet)) {
-      return;
-    }
-    if (this.equipmentActions.onPacket(clientSession, packet)) {
-      return;
-    }
+  }
+
+  private void prepareSession(Session clientSession, Packet packet) {
     if (!clientSession.keepAliveStarted()) {
       clientSession.keepAliveStarted(true);
       this.ctx.startKeepAlive(clientSession);
@@ -316,91 +465,6 @@ public final class GameHandler implements StageHandler {
     }
 
     this.dumpUplink(packet.opcode(), packet.body());
-
-    dispatchRegisteredUplink(clientSession, packet);
-  }
-
-  private void dispatchRegisteredUplink(Session clientSession, Packet packet) {
-    try {
-      routeKnownGameUplink(clientSession, packet);
-    } catch (Throwable failure) {
-      log.error(
-          "[Game] ★处理 op=0x{} 抛异常（已吞掉，保持连接）: {}",
-          Integer.toHexString(packet.opcode()).toUpperCase(),
-          failure.toString());
-      log.error(
-          "[Game]   \u5b8c\u6574\u5e27 hex={}", Hex.toHex(packet.body(), 0, packet.bodyLength()));
-
-      for (StackTraceElement stackTraceElement : failure.getStackTrace()) {
-        log.error("[Game]     at {}", stackTraceElement);
-      }
-    }
-  }
-
-  private void routeKnownGameUplink(Session clientSession, Packet packet) throws Exception {
-    switch (packet.opcode()) {
-      case 141 -> this.questSync.giveUp(clientSession, packet.body());
-      case 312 -> completeAndPublishLicenses(clientSession, packet);
-      case 1202 -> acceptAndPublishLicenses(clientSession, packet);
-      case 2522, 29041 -> this.onCombatRecordOnly(clientSession, packet);
-      case 2828 -> this.onSyncProgress(clientSession, packet);
-      case 3174 -> moveInventoryItem(clientSession, packet);
-      case 4761 -> this.onRequestSwitchChannel(clientSession, packet);
-      case 5827 -> recordIfUnhandled(clientSession, packet);
-      case 6941 -> this.onStageReward(clientSession, packet);
-      case 13090 -> this.questSync.completedList(clientSession);
-      case 14686 -> this.onDeletePlayer(clientSession, packet);
-      case 15289 -> PromotionTrialSync.createNpc(this.ctx, clientSession, packet.body());
-      case 15295 -> this.onStageClear(clientSession, packet);
-      // Only an earned floor can issue a draw.
-      case 33474 -> clientSession.stageRoom().combat().claimTowerBuff(packet.body());
-      case 43422 -> applySkillAndPublishMana(clientSession, packet);
-      // Presentation activity only.
-      case 49002, 16108 -> this.onCombatRecordOnly(clientSession, packet);
-      case 16273, 23526, 25353, 32119, 38279, 39909, 47580, 49569, 49933, 60853 ->
-          this.features.onUplink(clientSession, packet);
-      case 48993 -> org.jfzr.game.ReviveSync.handle(this.ctx, clientSession, packet.body());
-      case 22987 -> this.onRequestAdditionalNpcPop(clientSession, packet);
-      case 26069 -> this.onEnterPopStageWarpGate(clientSession, packet);
-      case 26550, 43086 -> StageLicenseSync.publish(this.ctx, clientSession);
-      case 26606 -> this.onStageEnter(clientSession, packet);
-      case 27262 -> this.onRestorePlayer(clientSession, packet);
-      case 30099 -> this.onCashProductList(clientSession, packet);
-      case 30122 -> this.onStepInWarpGate(clientSession, packet);
-      case 33371 -> MonsterLootSync.pickup(this.ctx, clientSession, packet.body());
-      case 35926 -> this.onDestroyActors(clientSession, packet);
-      case 36015 -> this.onSelectPlayer(clientSession, packet);
-      case 36188, 36915 -> this.onStageLoaded(clientSession, packet);
-      case 37951 -> this.onReturnVillage(clientSession, packet);
-      case 38875 -> this.ctx.loginFrames().clearInputCommandReset(clientSession, packet);
-      case 42680 -> this.onProjectileHit(clientSession, packet);
-      case 43611 -> this.onRequestServerTime(clientSession, packet);
-      case 45342 -> PackageUseService.open(this.ctx, clientSession, packet);
-      case 46725 -> this.onSwitchChannel(clientSession, packet);
-      case 48017 -> this.questSync.completedForNpc(clientSession, packet.body());
-      case 48065 -> this.features.onUseItem(clientSession, packet);
-      case 48859 -> this.onSecondPassword(clientSession, packet);
-      case 51026 -> this.questSync.completeBatch(clientSession, packet.body());
-      case 51357, 58586 -> this.inventoryActions.handle(clientSession, packet);
-      case 52247 -> this.onCreatePlayer(clientSession, packet);
-      case 53327 -> this.onGuideReport(clientSession, packet);
-      case 53775 -> this.onStageEnterMid(clientSession, packet);
-      case 54906 -> this.onLocationConditionAchieve(clientSession, packet);
-      case 55123 -> this.onChangeSector(clientSession, packet);
-      case 57398 -> DyePointService.purchase(this.ctx, clientSession, packet);
-      case 58300 -> this.onListPlayers(clientSession, packet);
-      case 61406 -> this.questSync.updateNotice(clientSession, packet.body());
-      case 65175 -> this.onStageLoadRequest(clientSession, packet);
-      case 65242 -> this.onSkillBarChange(clientSession, packet);
-      // P12: structured combat report decode; record semantics, no reply frames.
-      case 1201, 12148, 18750, 36796 ->
-          org.jfzr.feature.P12CombatReports.handle(this.ctx, clientSession, packet);
-      default -> {
-        if (!org.jfzr.feature.P12WaveRouter.tryHandle(this.ctx, clientSession, packet)) {
-          noteUnroutedInput(packet);
-        }
-      }
-    }
   }
 
   private void completeAndPublishLicenses(Session clientSession, Packet packet) throws Exception {
@@ -938,6 +1002,7 @@ public final class GameHandler implements StageHandler {
       this.sendEnter151IfPending(clientSession);
       boolean reset = prepareStageEntry(clientSession, currentStage, request, route);
       if (reset) {
+        clientSession.stageRoom().transfers().cancel();
         if (!clientSession.villageEntry()) {
           clientSession.dungeonRunId(UUID.randomUUID().toString());
           clientSession.dungeonRunStartedAtMillis(System.currentTimeMillis());
@@ -1314,68 +1379,6 @@ public final class GameHandler implements StageHandler {
     }
   }
 
-  private void onSkillBarChange(Session clientSession, Packet packet) {
-    SkillBarChangePacket.Result currentResult = SkillBarChangePacket.parse(packet.body());
-    if (currentResult == null) {
-      log.warn(
-          "[Game] !0xFEDA \u6280\u80fd\u680f\u4f4d\u5305\u7ed3\u6784\u4e0d\u5408\u6cd5 ({}B)",
-          new Object[] {packet.bodyLength()});
-    } else {
-      int characterId = clientSession.characterId();
-      if (characterId <= 0) {
-        log.warn(
-            "[Game] !0xFEDA \u65e0\u5f53\u524d\u89d2\u8272\uff0c\u5ffd\u7565 slot={}",
-            new Object[] {currentResult.slot()});
-      } else if (currentResult.empty()) {
-        String clearSlotAt =
-            this.ctx.classSkills().clearSlotAt((long) characterId, currentResult.slot());
-        byte[] build = QuickSlotBuilder.build(currentResult.slot(), "SKILL", null);
-        if (build != null) {
-          this.ctx.sendPacket(clientSession, new Packet(6267, build));
-          log.info(
-              "[Game]   \u26050x187B \u7f6e\u7a7a\u5e94\u7b54 slot={} (\u539f\u6280\u80fd={})"
-                  + " ({}B)",
-              new Object[] {
-                currentResult.slot(), clearSlotAt == null ? "(\u7a7a)" : clearSlotAt, build.length
-              });
-        } else {
-          log.warn(
-              "[Game] !0x187B \u7f6e\u7a7a\u5e94\u7b54\u6784\u5efa\u5931\u8d25 slot={}",
-              currentResult.slot());
-        }
-      } else {
-        this.ctx
-            .classSkills()
-            .setSlotOrder((long) characterId, currentResult.name(), currentResult.slot());
-        log.info(
-            "[Game]   \u26050xFEDA \u6280\u80fd\u680f\u4f4d {} <- {} (\u89d2\u8272 {})",
-            new Object[] {
-              currentResult.outsideBar() ? "\u680f\u5916" : currentResult.slot(),
-              currentResult.name(),
-              characterId
-            });
-        if (currentResult.outsideBar()) {
-          log.info(
-              "[Game]   \u26050xFEDA {} \u5df2\u79fb\u51fa\u6280\u80fd\u680f",
-              currentResult.name());
-        } else {
-          byte[] currentBuild =
-              QuickSlotBuilder.build(currentResult.slot(), "SKILL", currentResult.name());
-          if (currentBuild == null) {
-            log.warn(
-                "[Game] !0x187B \u5e94\u7b54\u6784\u5efa\u5931\u8d25 slot={} skill={}",
-                new Object[] {currentResult.slot(), currentResult.name()});
-          } else {
-            this.ctx.sendPacket(clientSession, new Packet(6267, currentBuild));
-            log.info(
-                "[Game]   \u26050x187B \u5feb\u6377\u680f\u5e94\u7b54 slot={} skill={} ({}B)",
-                new Object[] {currentResult.slot(), currentResult.name(), currentBuild.length});
-          }
-        }
-      }
-    }
-  }
-
   private void sendSkillSlotFrame(Session clientSession, long sendSkillSlotFrameId) {
     CharacterDao.Character currentCharacter = this.ctx.characters().findById(sendSkillSlotFrameId);
     if (currentCharacter != null) {
@@ -1560,6 +1563,7 @@ public final class GameHandler implements StageHandler {
       log.info(
           "[Game]   ★换区尾帧 #{}-#{} + #{}-#{} 已发 {} 帧（官方在 0xFE97 后 35ms 发）",
           new Object[] {sectorTail[0], sectorTail[1], sectorTail[2], sectorTail[3], number});
+      clientSession.stageRoom().transfers().tailSent(clientSession);
       sentTail = true;
       String pendingReopenGate = clientSession.pendingReopenGate();
       if (pendingReopenGate != null
@@ -1787,6 +1791,7 @@ public final class GameHandler implements StageHandler {
     if (changedSector) {
       this.sendSectorFrames(clientSession, "post");
       clientSession.pendingSectorName(null);
+      clientSession.stageRoom().transfers().actorsLoaded(clientSession);
     }
     flushDeferredSectorLoad(clientSession);
     if (clientSession.villageEntry()) {
@@ -1925,149 +1930,7 @@ public final class GameHandler implements StageHandler {
   }
 
   private void onRequestAdditionalNpcPop(Session clientSession, Packet packet) {
-    if (!clientSession.villageEntry() && clientSession.stageRoom().combat().tower() != null) {
-      return;
-    }
-    // queued tower waves are driven by authoritative clears
-    byte[] currentBody = packet.body();
-    int groupIndex =
-        currentBody != null && currentBody.length >= 4
-            ? CombatHandler.readU32Static(currentBody, 0)
-            : -1;
-    int infoIndex =
-        currentBody != null && currentBody.length >= 8
-            ? CombatHandler.readU32Static(currentBody, 4)
-            : -1;
-    log.info(
-        "[Game] \u2605RequestAdditionalNpcPop(0x59CB) \u7ec4={} InfoIndex={} len={}",
-        new Object[] {groupIndex, infoIndex, packet.bodyLength()});
-    String currentStage = clientSession.currentStage();
-    if (currentStage == null || currentStage.isBlank()) {
-      CharacterDao.Character currentCharacter = this.charOf(clientSession);
-      currentStage =
-          currentCharacter == null ? null : this.ctx.defaultStageOf(currentCharacter.classId());
-    }
-
-    if (currentStage != null && !currentStage.isBlank()) {
-      String combatSector = clientSession.combatSector();
-      if (combatSector == null || combatSector.isBlank()) {
-        combatSector = this.ctx.stageInfos().startingSector(currentStage);
-      }
-
-      WaveSpawner.WaveGroup waveGroup =
-          this.ctx.stageInfos().waveGroup(currentStage, combatSector, groupIndex);
-      if (waveGroup == null) {
-        log.warn(
-            "[Game]   波次组{} 在 {} / {} 的 XML 中不存在，仅回执",
-            new Object[] {groupIndex, currentStage, combatSector});
-      } else {
-        emitAdditionalWave(clientSession, waveGroup, groupIndex);
-      }
-      acknowledgeWave(clientSession, groupIndex, waveGroup);
-    } else {
-      throw new IllegalStateException("Missing current stage");
-    }
-  }
-
-  private List<WaveSpawner.WaveNpc> selectPool(WaveSpawner.WaveGroup waveGroup, int groupIndex) {
-    List<WaveSpawner.WaveNpc> entries;
-    if (!waveGroup.hasWeights()) {
-      entries = waveGroup.pools.get(0);
-      log.info("[Game]   \u7ec4{} \u5355\u6c60\u5168\u5237 {} \u6761", groupIndex, entries.size());
-    } else {
-      double draw = ThreadLocalRandom.current().nextDouble();
-      double cumulativeRate = 0.0;
-      int poolIndex = waveGroup.pools.size() - 1;
-
-      for (int index = 0; index < waveGroup.pools.size(); index++) {
-        double rate = waveGroup.pools.get(index).get(0).rate;
-        cumulativeRate += rate;
-        if (draw < cumulativeRate) {
-          poolIndex = index;
-          break;
-        }
-      }
-
-      entries = waveGroup.pools.get(poolIndex);
-      log.info(
-          "[Game]   \u7ec4{} \u52a0\u6743\u62bd\u7b7e r={} \u2192 \u6c60{} ({} \u6761)",
-          new Object[] {groupIndex, String.format("%.3f", draw), poolIndex, entries.size()});
-    }
-    return entries;
-  }
-
-  private void emitAdditionalWave(
-      Session clientSession, WaveSpawner.WaveGroup waveGroup, int groupIndex) {
-    var entries = selectPool(waveGroup, groupIndex);
-    int nextWaveSerial = clientSession.stageRoom().combat().nextWaveSerial();
-    int spawnCount = 0;
-
-    for (WaveSpawner.WaveNpc waveNpc : entries) {
-      byte[] createNpc =
-          WaveSpawner.buildCreateNpc(
-              waveNpc, nextWaveSerial, clientSession.stageRoom().combat().playerSerial());
-      this.ctx.sendPacket(clientSession, new Packet(27988, createNpc));
-      clientSession
-          .stageRoom()
-          .combat()
-          .onNativeBossReplacement(nextWaveSerial, waveGroup.destroyedNpcId);
-      clientSession.stageRoom().combat().noteWaveSerial(nextWaveSerial);
-      log.info(
-          "[Game]     ★0x6D54 CreateNpc {} action={} serial={} pos=({},{}) dir=({},{},{}) Hp={}"
-              + " Scale=({},{},{})",
-          new Object[] {
-            waveNpc.npcId,
-            waveNpc.action,
-            nextWaveSerial,
-            waveNpc.x,
-            waveNpc.z,
-            waveNpc.dx,
-            waveNpc.dy,
-            waveNpc.dz,
-            waveNpc.hp,
-            waveNpc.sx,
-            waveNpc.sy,
-            waveNpc.sz
-          });
-      nextWaveSerial = clientSession.stageRoom().combat().nextWaveSerial();
-      spawnCount++;
-    }
-
-    log.info(
-        "[Game]   组{} 已下发 {} 个 0x6D54 CreateNpc（非 0xF704 —— 附加条目不在基础注册表）", groupIndex, spawnCount);
-  }
-
-  private void acknowledgeWave(
-      Session clientSession, int groupIndex, WaveSpawner.WaveGroup waveGroup) {
-    boolean finished = true;
-    if (waveGroup != null && waveGroup.repeatCount > 1) {
-      int ackCount = clientSession.waveAckCount(groupIndex) + 1;
-      clientSession.waveAckCount(groupIndex, ackCount);
-      if (ackCount < waveGroup.repeatCount) {
-        finished = false;
-      }
-    }
-
-    PacketWriter packetWriter = new PacketWriter();
-    packetWriter.u32((long) groupIndex & 4294967295L);
-    packetWriter.u32(finished ? 1L : 0L);
-    this.ctx.sendPacket(clientSession, new Packet(63724, packetWriter.toByteArray()));
-    log.info(
-        "[Game]   \u2605\u5df2\u56de 0xF8EC [{}][{}] \u2014\u2014 {}{}",
-        new Object[] {
-          groupIndex,
-          finished ? 1 : 0,
-          finished
-              ? "\u2605\u672b\u8f6e\uff08\u8be5\u7ec4\u5b8c\u6210\uff09"
-              : "\u975e\u672b\u8f6e",
-          waveGroup == null
-              ? ""
-              : "  (Count="
-                  + waveGroup.repeatCount
-                  + " \u5df2\u56de "
-                  + clientSession.waveAckCount(groupIndex)
-                  + " \u6b21)"
-        });
+    clientSession.stageRoom().waves().handle(this.ctx, clientSession, packet);
   }
 
   private CharacterDao.Character charOf(Session clientSession) {
@@ -2190,8 +2053,13 @@ public final class GameHandler implements StageHandler {
                   clientSession.playerSerial(), pos[0], pos[1], pos[2], 0, 0, 1));
           return;
         }
+        var waves = clientSession.stageRoom().waves();
+        if (!waves.mayTransfer(clientSession, room, currentStage, combatSector)) {
+          return;
+        }
         StageInfoDao.Destination destination =
-            this.ctx.stageInfos().destination(currentStage, combatSector, gateName);
+            this.ctx.stageInfos().destination(currentStage, combatSector, gateName,
+                clientSession.stageRoom().transfers().previous(clientSession, gateName));
         if (destination != null && currentStage.equals(destination.stageId())) {
           useSectorLink(clientSession, currentStage, combatSector, gateName, destination);
         } else {
@@ -2263,6 +2131,7 @@ public final class GameHandler implements StageHandler {
     this.ctx.sendPacket(clientSession, stageBusinessFrames.clock());
     clientSession.pendingSectorName(destination.sectorId());
     clientSession.pendingSectorTail(transferPlan.pendingTail(wasCleared));
+    clientSession.stageRoom().transfers().begin(clientSession, combatSector, gateName, destination);
     clientSession.pendingLoadEndBody(
         CombatHandler.buildChangeSectorLoadEnd(
             clientSession.playerSerial(), spawn[0], spawn[1], spawn[2], spawn[3], 0.0F, spawn[4]));
@@ -2680,15 +2549,18 @@ public final class GameHandler implements StageHandler {
     } else {
       RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(this.ctx);
       RoleBusinessFrames.Scene scene = roleBusinessFrames.scene(clientSession, floatArray);
+      var snapshot =
+          roleBusinessFrames.snapshot(
+              clientSession.account(), inputCharacter, clientSession.villageEntry());
+      byte[] body = roleBusinessFrames.scenePlayer(snapshot, scene).body();
+      if (!org.jfzr.gateway.SceneOwnership.matches(scene.actorSerial(), body)) {
+        log.warn("[Game] 0x1DD9 refused: encoded serial does not match room owner");
+        return null;
+      }
       clientSession.sceneIdentity(scene);
       clientSession.scenePosition(new float[] {scene.x(), scene.y(), scene.z()});
       clientSession.sceneDirection(new float[] {scene.dx(), scene.dy(), scene.dz()});
-      return roleBusinessFrames
-          .scenePlayer(
-              roleBusinessFrames.snapshot(
-                  clientSession.account(), inputCharacter, clientSession.villageEntry()),
-              scene)
-          .body();
+      return body;
     }
   }
 
@@ -2702,7 +2574,7 @@ public final class GameHandler implements StageHandler {
         this.buildIdentityBody(
             clientSession, inputCharacter, new float[] {amount, inputAmount, localAmount});
     if (identityBody != null) {
-      int number = identityBody.length >= 8 ? readU32(identityBody, 4) : 494673;
+      int number = readU32(identityBody, 4);
       clientSession.playerSerial(number);
       this.ctx.sendPacket(clientSession, new Packet(7641, identityBody));
       log.info(
@@ -2718,13 +2590,13 @@ public final class GameHandler implements StageHandler {
       log.info("[Game]   \u8eab\u4efd\u5e27(0x1DD9)\u5df2\u53d1\u8fc7\uff0c\u8df3\u8fc7");
       return false;
     }
-    clientSession.identityFrameSent(true);
     float[] stagePosition = this.stageStartPosition(inputCharacter, clientSession);
     byte[] identityBody = this.buildIdentityBody(clientSession, inputCharacter, stagePosition);
     if (identityBody == null) {
       return false;
     }
     publishIdentity(clientSession, identityBody, stagePosition);
+    clientSession.identityFrameSent(true);
     return true;
   }
 
@@ -2737,6 +2609,8 @@ public final class GameHandler implements StageHandler {
         try {
           Thread.sleep(300L);
         } catch (InterruptedException interruptedException) {
+          Thread.currentThread().interrupt();
+          return;
         }
 
         GoldSender.sendField(this.ctx, clientSession, index, (long) index * 1000L + 5L);
@@ -2801,7 +2675,7 @@ public final class GameHandler implements StageHandler {
   }
 
   private void publishIdentity(Session clientSession, byte[] identityBody, float[] floatArray) {
-    int number = identityBody.length >= 8 ? readU32(identityBody, 4) : 494673;
+    int number = readU32(identityBody, 4);
     clientSession.playerSerial(number);
     if (FeatureConfig.GOLD_EARLY && clientSession.characterId() > 0) {
       long currentGold = this.features.db().gold((long) clientSession.characterId());
@@ -3256,9 +3130,9 @@ public final class GameHandler implements StageHandler {
     }
   }
 
-  private void dumpUplink(int dumpUplinkIndex, byte[] payload) {
+  private void dumpUplink(int dumpUnifiedOpcodeDispatcher, byte[] payload) {
     if (!Boolean.getBoolean("jfzr.diagnostics.frames")
-        || org.jfzr.protocol.FramePrivacy.sensitive(dumpUplinkIndex)) {
+        || org.jfzr.protocol.FramePrivacy.sensitive(dumpUnifiedOpcodeDispatcher)) {
       return;
     }
 
@@ -3269,7 +3143,7 @@ public final class GameHandler implements StageHandler {
       StringBuilder textBuilder = new StringBuilder(64 + payload.length * 2);
       textBuilder
           .append("{\"op\":\"0x")
-          .append(Integer.toHexString(dumpUplinkIndex).toUpperCase())
+          .append(Integer.toHexString(dumpUnifiedOpcodeDispatcher).toUpperCase())
           .append("\",\"len\":")
           .append(payload.length)
           .append(",\"hex\":\"");
@@ -3284,7 +3158,8 @@ public final class GameHandler implements StageHandler {
           textBuilder.toString().getBytes(StandardCharsets.UTF_8),
           StandardOpenOption.CREATE,
           StandardOpenOption.APPEND);
-    } catch (Throwable failure) {
+    } catch (java.io.IOException | SecurityException failure) {
+      log.warn("[Game] Failed to record local diagnostics: {}", failure.getClass().getSimpleName());
     }
   }
 

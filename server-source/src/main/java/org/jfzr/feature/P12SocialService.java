@@ -1,10 +1,17 @@
+/*
+ * 【模块职责】为本地社交与交易分发会话请求，交易需双方确认且封单与库存一致。
+ * 【上游入口与下游输出】0xFDC8 建单、0xD57C 锁定、0x5005 经 P12StockSaveBridge 成交或拒绝。
+ * 【线程模型与不变量】按交易号原子变更内存状态，主库结算需再次比对持久化锁单；重启不复用交易号。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改动交易状态机后运行 ZenithLedgerRegression 与 P12AllWavesRegression。
+ */
 package org.jfzr.feature;
 
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.UUID;
+import org.jfzr.economy.zenith.TradeWire;
 import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
@@ -68,7 +75,9 @@ public final class P12SocialService {
       new ConcurrentHashMap<>();
   private static final ConcurrentHashMap<Integer, PartyRosterState> PARTY_ROSTERS =
       new ConcurrentHashMap<>();
-  private static final AtomicLong TRADE_SEQ = new AtomicLong(1L);
+  private static final ConcurrentHashMap<String, Integer> FIRST_APPROVER = new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<String, ConcurrentHashMap<Long, Integer>> QUANTITIES =
+      new ConcurrentHashMap<>();
 
   private P12SocialService() {}
 
@@ -222,6 +231,8 @@ public final class P12SocialService {
   }
 
   private static void removeTradeIndex(TradeEscrowState escrow) {
+    FIRST_APPROVER.remove(escrow.tradeId());
+    QUANTITIES.remove(escrow.tradeId());
     if (escrow.initiatorId() > 0) {
       CHAR_TO_TRADE.remove(escrow.initiatorId(), escrow.tradeId());
     }
@@ -258,7 +269,8 @@ public final class P12SocialService {
       TRADES_BY_ID.computeIfPresent(
           pendingId,
           (id, invited) -> {
-            if (invited.initiatorId() == partyId) {
+            if (invited.initiatorId() == partyId || invited.partnerId() != 0
+                || "LOCKED".equals(invited.status())) {
               return invited;
             }
             TradeEscrowState joined =
@@ -311,9 +323,23 @@ public final class P12SocialService {
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
     String actorName = clientSession.account() == null ? "Player" : clientSession.account();
+    boolean live = clientSession.channel() != null && P12StockSaveBridge.isEnabled();
+    if (live) {
+      packet = TradeWire.decode(clientSession, packet);
+      actorName = P12StockSaveBridge.resolveCharacterName(stateDao, characterId);
+      if (packet == null || actorName.isBlank() || !P12StockSaveBridge.hasStockOwner(stateDao, characterId)) {
+        overrides.put("Result", 1);
+        return;
+      }
+    }
     int partyId = resolvePartyId(characterId, actorName);
     if (opcode == OP_TRADE_BEGIN) {
       handleTradeBegin(stateDao, partyId, actorName, packet.body(), overrides);
+      return;
+    }
+    if (live && currentTrade(partyId) == null
+        && (opcode != OP_TRADE_ANSWER || !PENDING_BY_TARGET.containsKey(actorName))) {
+      overrides.put("Result", 1);
       return;
     }
     String tradeId = resolveTradeIdForSession(stateDao, partyId, actorName);
@@ -322,14 +348,16 @@ public final class P12SocialService {
       return;
     }
     if (opcode == OP_TRADE_PUT_ITEM) {
-      handleTradePutItem(stateDao, partyId, tradeId, packet.body());
+      boolean strict = live || P12StockSaveBridge.hasStockOwner(stateDao, partyId);
+      handleTradePutItem(stateDao, partyId, tradeId, packet.body(), strict, overrides);
       return;
     }
     if (opcode == OP_TRADE_PUT_GOLD) {
       handleTradePutGold(stateDao, partyId, tradeId, packet.body(), overrides);
       return;
     }
-    handleTradeConfirmOrCancel(stateDao, actorName, tradeId, opcode, overrides);
+    boolean strict = live || P12StockSaveBridge.hasStockOwner(stateDao, partyId);
+    handleTradeConfirmOrCancel(stateDao, actorName, tradeId, opcode, partyId, strict, overrides);
   }
 
   private static void handleTradeBegin(
@@ -344,8 +372,7 @@ public final class P12SocialService {
     }
     String target = P12FriendMentorService.tryReadWideStringAt(body, 0);
     String safeTarget = target.isEmpty() ? "Partner" : target;
-    String tradeId =
-        "tr-" + partyId + "-" + (safeTarget.hashCode() & 0x7FFFFFFFL) + "-" + TRADE_SEQ.getAndIncrement();
+    String tradeId = "tr-" + partyId + "-" + UUID.randomUUID();
     TradeEscrowState escrow =
         new TradeEscrowState(
             tradeId, partyId, 0, safeTarget, 0L, 0L, 0L, 0L, Set.of(), Set.of(), "OPEN");
@@ -364,6 +391,9 @@ public final class P12SocialService {
     TRADES_BY_ID.computeIfPresent(
         tradeId,
         (id, existing) -> {
+          if ("LOCKED".equals(existing.status())) {
+            return existing;
+          }
           if (answerResult != 0) {
             removeTradeIndex(existing);
             snapshot[0] = withStatus(existing, "ROLLED_BACK");
@@ -379,21 +409,31 @@ public final class P12SocialService {
   }
 
   private static void handleTradePutItem(
-      P12WaveStateDao stateDao, int partyId, String tradeId, byte[] body) {
-    long itemUid = readItemUid(stateDao, body, partyId);
+      P12WaveStateDao stateDao, int partyId, String tradeId, byte[] body, boolean strict,
+      Map<String, Object> overrides) {
+    long itemUid = readItemUid(stateDao, body, partyId, strict);
     if (itemUid <= 0L) {
+      overrides.put("Result", 1);
       return;
     }
     TradeEscrowState[] snapshot = new TradeEscrowState[1];
     TRADES_BY_ID.computeIfPresent(
         tradeId,
         (id, existing) -> {
+          if ("LOCKED".equals(existing.status())) {
+            overrides.put("Result", 1);
+            return existing;
+          }
           boolean isPartner = existing.partnerId() != 0 && partyId == existing.partnerId();
           if (isPartner && existing.itemsA().contains(itemUid)) {
             return existing;
           }
           if (!isPartner && existing.itemsB().contains(itemUid)) {
             return existing;
+          }
+          if (strict) {
+            int quantity = P12FriendMentorService.readIntAt(body, 12);
+            QUANTITIES.computeIfAbsent(id, unused -> new ConcurrentHashMap<>()).put(itemUid, quantity);
           }
           TradeEscrowState updated = appendEscrowItem(existing, isPartner, itemUid);
           snapshot[0] = updated;
@@ -436,12 +476,18 @@ public final class P12SocialService {
       String actorName,
       String tradeId,
       int opcode,
+      int partyId, boolean strict,
       Map<String, Object> overrides) {
     if (opcode == OP_TRADE_FIRST_CONFIRM) {
       TradeEscrowState[] locked = new TradeEscrowState[1];
       TRADES_BY_ID.computeIfPresent(
           tradeId,
           (id, existing) -> {
+            if (strict && (existing.partnerId() < 1 || "LOCKED".equals(existing.status()))) {
+              overrides.put("Result", 1);
+              return existing;
+            }
+            FIRST_APPROVER.put(id, partyId);
             locked[0] = withStatus(existing, "LOCKED");
             return locked[0];
           });
@@ -452,7 +498,7 @@ public final class P12SocialService {
       return;
     }
     if (opcode == OP_TRADE_SECOND_CONFIRM) {
-      commitAtomicTrade(stateDao, actorName, tradeId, overrides);
+      commitAtomicTrade(stateDao, actorName, tradeId, partyId, strict, overrides);
       return;
     }
     if (opcode == OP_TRADE_CANCEL) {
@@ -487,20 +533,29 @@ public final class P12SocialService {
   private static void commitAtomicTrade(
       P12WaveStateDao stateDao,
       String actorName,
-      String tradeId,
+      String tradeId, int partyId, boolean strict,
       Map<String, Object> overrides) {
     overrides.put("Confirmer", actorName);
+    Map<Long, Integer> quantities = QUANTITIES.get(tradeId);
     TradeEscrowState[] beforeSnap = new TradeEscrowState[1];
     TradeEscrowState[] outcome = new TradeEscrowState[1];
     int[] resultCode = {1};
     TRADES_BY_ID.computeIfPresent(
         tradeId,
-        (id, existing) -> evaluateTradeCommit(existing, beforeSnap, outcome, resultCode));
+        (id, existing) -> {
+          Integer first = FIRST_APPROVER.get(id);
+          if (strict && (first == null || first == partyId
+              || partyId != existing.partnerId() && partyId != existing.initiatorId())) {
+            return existing;
+          }
+          return evaluateTradeCommit(existing, beforeSnap, outcome, resultCode);
+        });
     if (outcome[0] == null) {
       overrides.put("Result", resultCode[0]);
       return;
     }
-    finalizeTradeCommit(stateDao, beforeSnap[0], outcome[0], resultCode[0], overrides);
+    finalizeTradeCommit(stateDao, beforeSnap[0], outcome[0], resultCode[0], overrides,
+        quantities == null ? Map.of() : Map.copyOf(quantities));
   }
 
   private static TradeEscrowState evaluateTradeCommit(
@@ -547,7 +602,8 @@ public final class P12SocialService {
       TradeEscrowState beforeSnap,
       TradeEscrowState outcome,
       int resultCode,
-      Map<String, Object> overrides) {
+      Map<String, Object> overrides,
+      Map<Long, Integer> quantities) {
     if (resultCode != 0 || beforeSnap == null) {
       persistEscrow(stateDao, outcome);
       overrides.put("Result", resultCode);
@@ -559,7 +615,7 @@ public final class P12SocialService {
             beforeSnap,
             outcome,
             joinUids(outcome.itemsA()),
-            joinUids(outcome.itemsB()));
+            joinUids(outcome.itemsB()), quantities);
     if (stockOutcome == P12StockSaveBridge.Outcome.REJECTED) {
       persistEscrow(stateDao, withStatus(beforeSnap, "ROLLED_BACK"));
       overrides.put("Result", 1);
@@ -602,6 +658,10 @@ public final class P12SocialService {
     TRADES_BY_ID.computeIfPresent(
         tradeId,
         (id, existing) -> {
+          if ("LOCKED".equals(existing.status())) {
+            overrides.put("Result", 1);
+            return existing;
+          }
           boolean isPartner = existing.partnerId() != 0 && partyId == existing.partnerId();
           long nextGoldA = isPartner ? existing.gold() : safeGold;
           long nextGoldB = isPartner ? safeGold : existing.partnerGold();
@@ -808,7 +868,19 @@ public final class P12SocialService {
     return uids.stream().sorted().map(String::valueOf).collect(Collectors.joining(","));
   }
 
-  private static long readItemUid(P12WaveStateDao stateDao, byte[] body, int characterId) {
+  private static long readItemUid(P12WaveStateDao stateDao, byte[] body, int characterId, boolean strict) {
+    if (strict) {
+      if (body == null || body.length != 16 || P12FriendMentorService.readIntAt(body, 12) <= 0) {
+        return -1;
+      }
+      int tab = P12FriendMentorService.readIntAt(body, 4);
+      int slot = P12FriendMentorService.readIntAt(body, 8);
+      if (tab < 0 || tab > 65535 || slot < 0 || slot > 4095) {
+        return -1;
+      }
+      return P12StockSaveBridge.resolveStockItemUidBySlot(stateDao, characterId, tab, slot);
+    }
+    // Isolated compatibility mode without any stock owner has no inventory to mutate.
     if (body == null) {
       return (long) characterId * 100L + 1L;
     }

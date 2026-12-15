@@ -1,0 +1,217 @@
+/*
+ * 【模块职责】将单份 AllM StageInfo 结构编译为场景图，兼容直接式旧波次与包含多个 Info 的分组式波次。
+ * 【上游入口与下游输出】UniversalStageCatalog 传入独立文件；返回 StageGraph，保留门端点、刷怪条件和实体身份。
+ * 【线程模型与不变量】逐文件构造，不跨扇区借用字段；重复坐标与 SdbImporter 同样取首项，异常首批坐标仅保留原文。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】新增触发种类必须显式解码、验证状态机，并重跑 tools/zenith_stages_verify.py。
+ */
+package org.jfzr.world.stage;
+
+import static org.jfzr.world.stage.StageXml.*;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import org.jfzr.world.stage.StageGraph.*;
+import org.w3c.dom.Element;
+
+final class StageGraphReader {
+  private StageGraphReader() {}
+
+  static StageGraph read(String source, Element stage) {
+    if (!"Apple::Sdb::StageInfo".equals(stage.getAttribute("type"))) {
+      throw new IllegalArgumentException("Unexpected stage type in " + source);
+    }
+    var sectors = new LinkedHashMap<String, Sector>();
+    for (var element : rows(stage, "Sectors")) {
+      var sector = readSector(element);
+      if (sectors.putIfAbsent(sector.id(), sector) != null) {
+        throw new IllegalArgumentException("Duplicate sector in " + source);
+      }
+    }
+    var difficulties = new LinkedHashSet<String>();
+    for (var pair : rows(stage, "DifficultyInfos")) {
+      difficulties.add(required(pair, "key"));
+    }
+    var random = child(stage, "RandomSector");
+    int limit = flag(random, "Enable") ? number(random, "MaxRandomSectorSize", -1) : 0;
+    if (limit < 0 || limit > sectors.size()) {
+      throw new IllegalArgumentException("Invalid random route size in " + source);
+    }
+    var attack = child(stage, "TimeAttack");
+    var decrease = field(child(attack, "FailEffect"), "DropCountDecreaseRate");
+    var rules = failures(stage);
+    return new StageGraph(
+        source, required(stage, "Id"), required(stage, "StageType"), field(stage, "StageSelectUIType"),
+        number(stage, "Level", 0), required(stage, "StartingSectorId"), limit,
+        number(stage, "MaxMonsterCountInSector", -1), number(attack, "Seconds", 0),
+        decrease.isEmpty() ? 0 : decimal(decrease), rules.playerDeaths(),
+        strings(stage, "StageObjectNpcs"), rules.defended(), rules.deadlines(),
+        difficulties, sectors, readLinks(stage));
+  }
+
+  private record Failures(int playerDeaths, Map<String, Integer> defended, Map<String, Long> deadlines) {}
+
+  private static Failures failures(Element stage) {
+    int deaths = 0;
+    var defended = new LinkedHashMap<String, Integer>();
+    var deadlines = new LinkedHashMap<String, Long>();
+    for (var npc : strings(stage, "StageFailObjectNpcs")) {
+      defended.put(npc, 1);
+    }
+    for (var rule : rows(stage, "FailConditions")) {
+      String type = required(rule, "Type");
+      switch (type) {
+        case "NPC_DIE" -> {
+          for (var pair : rows(rule, "Params")) {
+            if ("Npc".equals(field(pair, "key"))) {
+              defended.put(required(pair, "value"), Integer.parseInt(required(rule, "Count")));
+            }
+          }
+        }
+        case "PLAYER_DIE" -> deaths = Integer.parseInt(required(rule, "Count"));
+        case "SECTOR_TIME" -> readDeadlines(rule, deadlines);
+        default -> throw new IllegalArgumentException("Unknown stage failure condition: " + type);
+      }
+    }
+    return new Failures(deaths, defended, deadlines);
+  }
+
+  private static void readDeadlines(Element rule, Map<String, Long> deadlines) {
+    for (var pair : rows(rule, "SectorFailDateTime")) {
+      var value = child(pair, "value");
+      long minutes = Long.parseLong(required(value, "Minute"));
+      long seconds = Long.parseLong(required(value, "Second"));
+      if (minutes < 0 || seconds < 0 || seconds >= 60) {
+        throw new IllegalArgumentException("Invalid sector deadline");
+      }
+      long duration = Math.addExact(Math.multiplyExact(minutes, 60L), seconds);
+      deadlines.put(required(pair, "key"), Math.multiplyExact(duration, 1_000_000_000L));
+    }
+  }
+
+  private static List<Link> readLinks(Element stage) {
+    var links = new ArrayList<Link>();
+    for (var pair : rows(stage, "WarpGateLinkInfos")) {
+      var endpoints = new ArrayList<Endpoint>();
+      for (var gate : rows(pair, "Warpgates")) {
+        endpoints.add(new Endpoint(
+            required(gate, "StageId"), required(gate, "SectorId"), required(gate, "WarpGateId")));
+      }
+      links.add(new Link(endpoints));
+    }
+    return links;
+  }
+
+  private static Sector readSector(Element element) {
+    if (!"Apple::Sdb::Sector".equals(element.getAttribute("type"))) {
+      throw new IllegalArgumentException("Unexpected sector type");
+    }
+    var gates = new LinkedHashMap<String, Gate>();
+    for (var gate : rows(element, "WarpGates")) {
+      String id = required(gate, "Id");
+      String radius = field(gate, "Radius");
+      Double size = radius.isEmpty() ? null : decimal(radius);
+      var entry = new Gate(id, point(required(gate, "Position")), vector(required(gate, "Direction")), size);
+      if ((size != null && size < 0) || gates.putIfAbsent(id, entry) != null) {
+        throw new IllegalArgumentException("Invalid or duplicate gate: " + id);
+      }
+    }
+    var center = components(required(element, "SectorCenterPosition"));
+    if (center.length != 3 && (center.length != 2 || !gates.isEmpty())) {
+      throw new IllegalArgumentException("Invalid sector center");
+    }
+    var escort = field(element, "SectorEscortPosition");
+    var initial = populations(element, true);
+    var triggers = readGroups(element);
+    return new Sector(
+        required(element, "Id"), required(element, "SectorPath"), flag(element, "IsBossSector"),
+        center.length == 3 ? center[1] : null, escort.isEmpty() ? null : vector(escort),
+        gates, initial, triggers, WaveDependencies.build(initial, triggers));
+  }
+
+  private static Map<Key, Trigger> readGroups(Element sector) {
+    var result = new LinkedHashMap<Key, Trigger>();
+    int ordinal = 0;
+    for (var group : rows(sector, "AdditionalNpcPopInfos")) {
+      String type = group.getAttribute("type");
+      boolean direct = "Apple::Sdb::SectorInfo::AdditionalNpcPopInfo".equals(type);
+      if (!direct && !"Apple::Sdb::SectorInfo::AdditionalNpcPopInfosType".equals(type)) {
+        throw new IllegalArgumentException("Unknown additional spawn structure: " + type);
+      }
+      List<Element> infos = direct ? List.of(group) : rows(group, "Infos");
+      if (infos.isEmpty()) {
+        throw new IllegalArgumentException("Wave group has no infos");
+      }
+      int infoIndex = 0;
+      for (var info : infos) {
+        var key = new Key(ordinal, infoIndex++);
+        result.put(key, trigger(key, group, info, direct));
+      }
+      ordinal++;
+    }
+    return result;
+  }
+
+  private static Trigger trigger(Key key, Element group, Element info, boolean direct) {
+    var pools = new ArrayList<Pool>();
+    for (var pool : rows(info, "PopGroupInfos")) {
+      pools.add(new Pool(decimal(required(pool, "RateValue")), populations(pool, false)));
+    }
+    String selection = field(child(info, "PopGroupSelect"), "SelectType");
+    if (!selection.isEmpty() && !"RANDOM_NOT_DUPLICATION".equals(selection)) {
+      throw new IllegalArgumentException("Unknown pool selection: " + selection);
+    }
+    var repeat = child(info, "Repeat");
+    if (!direct) {
+      required(repeat, "Interval");
+    }
+    return new Trigger(
+        key, direct ? 1 : Integer.parseInt(required(repeat, "Count")), nanos(repeat, "Interval", false),
+        flag(info, "IgnoreMaxMonsterCountInSector"), flag(group, "IgnoreCountSafetyLock"),
+        !selection.isEmpty(), condition(info), pools);
+  }
+
+  private static Condition condition(Element info) {
+    var values = child(info, "Condition");
+    String event = field(values, "StartEventTypeOfActivateDelay");
+    int kills = number(values, "KillCount", 0);
+    int limit = Integer.parseInt(required(values, "MaxNpcCount"));
+    if (kills < 0 || limit < -1
+        || (kills > 0 && !"MULTIPLE".equals(field(values, "KillCountConditionPassType")))) {
+      throw new IllegalArgumentException("Unsupported kill or active-count condition");
+    }
+    return new Condition(
+        nanos(values, "ActivateDelay", true), nanos(values, "MinSectorTime", true), limit,
+        field(values, "AdditionalNpcPopQuestId"), field(values, "DestroyedNpcId"),
+        field(child(info, "EndCondition"), "DestroyedNpcId"), "NONE".equals(event) ? "" : event,
+        kills, strings(values, "KillCountTargetNpcIds"),
+        flag(values, "NotifyKillCountToUi"), flag(values, "NotifyActivateDelayToUi"));
+  }
+
+  private static List<Population> populations(Element group, boolean initial) {
+    var population = new ArrayList<Population>();
+    for (var row : rows(group, "PopInfos")) {
+      if (!"Apple::Sdb::SectorInfo::PopInfo".equals(row.getAttribute("type"))) {
+        throw new IllegalArgumentException("Unexpected spawn record");
+      }
+      String raw = required(row, "Position");
+      String direction = required(row, "Direction");
+      var values = components(raw);
+      Point position = null;
+      if (values.length == 2) {
+        position = new Point(values[0], values[1]);
+      } else if (!initial || values.length != 3 || values[1] != 0) {
+        throw new IllegalArgumentException("Invalid spawn position: " + raw);
+      }
+      String team = field(row, "TeamId");
+      population.add(new Population(
+          population.size(), required(row, "NpcId"), field(row, "DefaultActionId"),
+          team.isEmpty() ? "NPC" : team, field(row, "LocationId"),
+          raw, direction, position, vector(direction),
+          children(row, "Position").size() > 1 || children(row, "Direction").size() > 1));
+    }
+    return List.copyOf(population);
+  }
+}
