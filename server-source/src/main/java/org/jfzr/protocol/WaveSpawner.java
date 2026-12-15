@@ -47,19 +47,27 @@ public final class WaveSpawner {
 
   private record Identity(String stage, String sector, StageGraph.Key key) {}
 
+  private record LocationKey(String stage, String sector, String event) {}
+
   public static final class View {
     private final UniversalStageCatalog catalog;
     private final Map<Identity, WaveGroup> waves;
+    private final Map<LocationKey, List<WaveNpc>> locations;
 
     public View(UniversalStageCatalog catalog) {
       this.catalog = catalog;
       var visuals = new HashMap<String, Traits>();
       var compiled = new HashMap<Identity, WaveGroup>();
+      var events = new HashMap<LocationKey, List<WaveNpc>>();
       for (var stage : catalog.records()) {
         if (catalog.ambiguousIds().contains(stage.id())) {
           continue;
         }
         for (var sector : stage.sectors().values()) {
+          for (var event : sector.locations()) {
+            var key = new LocationKey(stage.id(), sector.id(), event.id());
+            events.put(key, projectActors(stage, event.actors(), 1.0, visuals));
+          }
           for (var trigger : sector.triggers().values()) {
             var id = new Identity(stage.id(), sector.id(), trigger.key());
             compiled.put(id, project(stage, trigger, visuals));
@@ -67,6 +75,7 @@ public final class WaveSpawner {
         }
       }
       waves = Map.copyOf(compiled);
+      locations = Map.copyOf(events);
     }
 
     public UniversalStageCatalog catalog() {
@@ -90,17 +99,26 @@ public final class WaveSpawner {
       return waves.get(new Identity(stage, sector, trigger.key()));
     }
 
+    public List<WaveNpc> location(String stage, String sector, String event) {
+      return locations.getOrDefault(new LocationKey(stage, sector, event), List.of());
+    }
+
     private WaveGroup project(StageGraph stage, StageGraph.Trigger trigger, Map<String, Traits> visuals) {
       var pools = new ArrayList<List<WaveNpc>>();
       for (var pool : trigger.pools()) {
-        var entries = new ArrayList<WaveNpc>();
-        for (var spawn : pool.population()) {
-          var traits = visuals.computeIfAbsent(spawn.npc(), id -> readTraits(catalog.root().toString(), id));
-          entries.add(new WaveNpc(spawn, stage, pool.weight(), traits));
-        }
-        pools.add(List.copyOf(entries));
+        pools.add(projectActors(stage, pool.population(), pool.weight(), visuals));
       }
       return new WaveGroup(trigger, pools);
+    }
+
+    private List<WaveNpc> projectActors(
+        StageGraph stage, List<StageGraph.Population> actors, double weight, Map<String, Traits> visuals) {
+      var entries = new ArrayList<WaveNpc>();
+      for (var spawn : actors) {
+        var traits = visuals.computeIfAbsent(spawn.npc(), id -> readTraits(catalog.root().toString(), id));
+        entries.add(new WaveNpc(spawn, stage, weight, traits));
+      }
+      return List.copyOf(entries);
     }
   }
 

@@ -9,15 +9,13 @@ package org.jfzr.game;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.util.List;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.protocol.SdbSectorReader;
 import org.jfzr.protocol.ServerFrameCatalog;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import org.jfzr.protocol.WaveSpawner;
+import org.jfzr.world.stage.UniversalStageCatalog;
 
 public final class StageSegmentSynthesizer {
-  private static final Logger log = LoggerFactory.getLogger(StageSegmentSynthesizer.class);
   public static final int FRAME_START_STAGE = 343;
   public static final int FRAME_SET_MISCS = 344;
   public static final int FRAME_SERVER_TIME = 345;
@@ -65,11 +63,7 @@ public final class StageSegmentSynthesizer {
       if (graph == null || !graph.sectors().containsKey(sector)) {
         return -1;
       }
-      var area = graph.sectors().get(sector);
-      boolean canStart = area.triggers().values().stream().anyMatch(trigger ->
-          trigger.key().info() == 0 && trigger.condition().canStartEmpty()
-              && trigger.hasCapacity(0, graph.maxActive()));
-      return canStart ? 0 : -1;
+      return graph.sectors().get(sector).canStartWithWaves(graph.maxActive()) ? 0 : -1;
     }
     for (var pop : pops) {
       if (pop.npcId() == null || pop.npcId().isBlank()) {
@@ -85,8 +79,28 @@ public final class StageSegmentSynthesizer {
     return sectorRowId < 0L ? 0 : SdbSectorReader.popInfos(connection, sectorRowId).size();
   }
 
-  public static boolean requiresCapturedScene(String requiresCapturedSceneKey) {
-    return false;
+  public static boolean requiresCapturedScene(String stage) {
+    var catalog = WaveSpawner.view().catalog();
+    if (stage == null || stage.isBlank() || catalog.ambiguousIds().contains(stage)) {
+      return true;
+    }
+    var graph = catalog.stage(stage);
+    return graph == null || !businessScene(catalog, stage, graph.start());
+  }
+
+  /** 注册检查仍由入口与真实发怪执行；此处只拦截缺失或需要独立随机路线的公共帧回退。 */
+  public static boolean businessScene(UniversalStageCatalog catalog, String stage, String sector) {
+    if (stage == null || catalog.ambiguousIds().contains(stage)) {
+      return false;
+    }
+    var graph = catalog.stage(stage);
+    if (graph == null || graph.randomLimit() > 0) {
+      return false;
+    }
+    String id = sector == null || sector.isBlank() ? graph.start() : sector;
+    var area = graph.sectors().get(id);
+    return area != null && !area.map().isBlank()
+        && (!area.initial().isEmpty() || area.canStartWithWaves(graph.maxActive()));
   }
 
   public static int[] dataFrames() {
@@ -107,46 +121,40 @@ public final class StageSegmentSynthesizer {
       return null;
     }
 
-    {
-      int number = -1;
-      int currentNumber = -1;
-      int localNumber = 1;
-      int number2 = 0;
+    var references = TransferReferences.INSTANCE;
+    if (references.change() < 0 || references.clock() < 0) {
+      return null;
+    }
+    boolean boss = stageInfoDao.bossSector(sectorTransferKey, inputSectorTransferKey);
+    if (!boss && references.tail() < 0) {
+      return null;
+    }
+    int first = boss ? 1 : references.tail();
+    int last = boss ? 0 : first + 2;
+    return new TransferPlan(references.change(), references.clock(), first, last, count, boss);
+  }
 
-      for (ServerFrameCatalog.Definition definition : ServerFrameCatalog.metadata()) {
-        if (number < 0 && definition.opcode() == 39432) {
-          number = definition.referenceId();
+  private record TransferReferences(int change, int clock, int tail) {
+    static final TransferReferences INSTANCE = resolve();
+
+    private static TransferReferences resolve() {
+      int change = -1;
+      int clock = -1;
+      int tail = -1;
+      for (var entry : ServerFrameCatalog.metadata()) {
+        int reference = entry.referenceId();
+        if (change < 0 && entry.opcode() == 0x9A08) {
+          change = reference;
         }
-
-        if (currentNumber < 0 && definition.opcode() == 60229) {
-          currentNumber = definition.referenceId();
+        if (clock < 0 && entry.opcode() == 60229) {
+          clock = reference;
+        }
+        if (tail < 0 && entry.opcode() == 38903 && ServerFrameCatalog.opcodeAt(reference + 1) == 56143
+            && ServerFrameCatalog.opcodeAt(reference + 2) == 5389) {
+          tail = reference;
         }
       }
-
-      if (number < 0) {
-        return null;
-      } else {
-        boolean bossSector = stageInfoDao.bossSector(sectorTransferKey, inputSectorTransferKey);
-        if (!bossSector) {
-          for (ServerFrameCatalog.Definition currentDefinition : ServerFrameCatalog.metadata()) {
-            int referenceId = currentDefinition.referenceId();
-            if (currentDefinition.opcode() == 38903
-                && ServerFrameCatalog.opcodeAt(referenceId + 1) == 56143
-                && ServerFrameCatalog.opcodeAt(referenceId + 2) == 5389) {
-              localNumber = referenceId;
-              number2 = referenceId + 2;
-              break;
-            }
-          }
-
-          if (localNumber > number2) {
-            return null;
-          }
-        }
-
-        return new StageSegmentSynthesizer.TransferPlan(
-            number, currentNumber, localNumber, number2, count, bossSector);
-      }
+      return new TransferReferences(change, clock, tail);
     }
   }
 

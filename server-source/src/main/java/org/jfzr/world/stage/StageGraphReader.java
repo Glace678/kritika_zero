@@ -125,10 +125,38 @@ final class StageGraphReader {
     var escort = field(element, "SectorEscortPosition");
     var initial = populations(element, true);
     var triggers = readGroups(element);
+    var locations = locationEffects(element);
     return new Sector(
         required(element, "Id"), required(element, "SectorPath"), flag(element, "IsBossSector"),
         center.length == 3 ? center[1] : null, escort.isEmpty() ? null : vector(escort),
-        gates, initial, triggers, WaveDependencies.build(initial, triggers));
+        gates, initial, triggers, locations, WaveDependencies.build(initial, triggers, locations));
+  }
+
+  private static List<StageGraph.LocationEffect> locationEffects(Element sector) {
+    var result = new ArrayList<StageGraph.LocationEffect>();
+    var ids = new LinkedHashSet<String>();
+    for (var row : rows(sector, "SectorSpecificEvents")) {
+      String id = required(row, "Id");
+      var condition = child(row, "Condition");
+      var zones = rows(condition, "LocationConditions");
+      var reward = child(row, "Achieve");
+      if (!ids.add(id) || !"ENTER_LOCATION".equals(required(condition, "SpecificConditionType"))
+          || zones.size() != 1 || !rows(reward, "Buffs").isEmpty()) {
+        throw new IllegalArgumentException("Unsupported sector location event: " + id);
+      }
+      var zone = zones.getFirst();
+      var actors = new ArrayList<Population>();
+      for (var item : rows(reward, "CreateMonsterInfos")) {
+        String position = required(item, "Position");
+        String direction = required(item, "Direction");
+        actors.add(new Population(actors.size(), required(item, "NpcId"), field(item, "DefaultActionId"),
+            "NPC", "", position, direction, point(position), vector(direction), false));
+      }
+      result.add(new StageGraph.LocationEffect(id,
+          point(required(zone, "Position")), point(required(zone, "Range")),
+          number(zone, "UserCount", -1), number(condition, "MonsterCount", -1), actors));
+    }
+    return List.copyOf(result);
   }
 
   private static Map<Key, Trigger> readGroups(Element sector) {

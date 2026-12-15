@@ -58,6 +58,11 @@ final class StageCorpusFingerprint {
       }
       area.initial().forEach(this::population);
       area.triggers().values().forEach(this::trigger);
+      for (var event : area.locations()) {
+        line("location", event.id(), bits(event.center().x()), bits(event.center().z()),
+            bits(event.range().x()), bits(event.range().z()), event.users(), event.monsters());
+        event.actors().forEach(this::population);
+      }
     }
   }
 

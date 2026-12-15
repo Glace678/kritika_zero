@@ -22,6 +22,10 @@ final class QuestReferenceRegression {
 
   private QuestReferenceRegression() {}
 
+  static QuestReferenceIndex.Trust trust() {
+    return new QuestReferenceIndex.Trust(QUEST_SHA, DIALOG_SHA, MISSION_SHA);
+  }
+
   static void verify(Database database, Path resource, Path sdb, Path scratch) throws Exception {
     Path root = resource.resolve("Common/Database");
     require(QuestReferenceIndex.configured(root).isEmpty(), "default should not select the binary catalog");

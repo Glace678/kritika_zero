@@ -1,3 +1,7 @@
+// 【模块职责】查询角色动作族与武器模板，按职业唯一解析新手装备。
+// 【上游入口与下游输出】由 ClassInfo 与 ItemInfo 生成展示 ID 与原生 UID，和创建角色使用同一入口。
+// 【线程模型与不变量】静态数据库与服务端生命周期绑定，只读定义，不分配实际道具。
+// 【安全修改指南（供人类与轻量 AI 阅读）】模板变更需复跑 ZenithStarterWeaponRegression 并检查新建角色佩戴槽。
 package org.jfzr.protocol;
 
 import java.sql.Connection;
@@ -10,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.StarterWeapon;
 
 public final class RoleTemplates {
   private static volatile Database database;
@@ -80,53 +85,30 @@ public final class RoleTemplates {
     }
   }
 
-  public static int defaultWeaponItemId(String defaultWeaponItemIdKey) {
-    try {
-      int number;
-      try (Connection connection = database().open();
-          PreparedStatement findClassDefaultEquipment =
-              connection.prepareStatement(
-                  "SELECT MIN(i.row_id) FROM class_default_equipment d JOIN ItemInfo i ON i.Id=d.item_id WHERE d.class_code=? AND d.slot='MAIN_WEAPON'"); ) {
-        findClassDefaultEquipment.setString(1, defaultWeaponItemIdKey);
-
-        try (ResultSet rows = findClassDefaultEquipment.executeQuery()) {
-          number = rows.next() ? rows.getInt(1) : 0;
-        }
-      }
-
-      return number;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Read default weapon definition failed", sqlFailure);
+  private static StarterWeapon startingWeapon(String classCode) {
+    try (Connection connection = database().open()) {
+      return StarterWeapon.byCode(connection, classCode);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read default weapon definition failed", failure);
     }
+  }
+
+  public static int defaultWeaponItemId(String classCode) {
+    StarterWeapon weapon = startingWeapon(classCode);
+    return weapon == null ? 0 : weapon.itemRow();
   }
 
   public static String classCodeOf(byte[] payload) {
     return RoleStaticCodec.decode(payload).staticInfo().classType();
   }
 
-  public static int[] weaponUidForClass(String weaponUidForClassKey) {
-    try {
-      int[] numbers;
-      try (Connection connection = database().open();
-          PreparedStatement findClassDefaultEquipment =
-              connection.prepareStatement(
-                  "SELECT item_id FROM class_default_equipment WHERE class_code=? AND slot='MAIN_WEAPON'"); ) {
-        findClassDefaultEquipment.setString(1, weaponUidForClassKey);
-
-        try (ResultSet rows = findClassDefaultEquipment.executeQuery()) {
-          if (!rows.next()) {
-            return null;
-          }
-
-          int number = ItemHash.of(rows.getString(1));
-          numbers = new int[] {number & 65535, number >>> 16, 0};
-        }
-      }
-
-      return numbers;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Read weapon prototype failed", sqlFailure);
+  public static int[] weaponUidForClass(String classCode) {
+    StarterWeapon weapon = startingWeapon(classCode);
+    if (weapon == null) {
+      return null;
     }
+    int hash = ItemHash.of(weapon.itemId());
+    return new int[] {hash & 65535, hash >>> 16, 0};
   }
 
   public static String weaponUidHex(int[] numbers) {

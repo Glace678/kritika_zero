@@ -18,6 +18,7 @@ import time
 import readability_lint
 import zenith_source_audit
 import zenith_quest_guards
+import zenith_quest_locale
 import zenith_quest_provenance
 import zenith_quest_receipt
 
@@ -133,6 +134,34 @@ def memory_receipt(work):
     return {name: int(value) for name, value in counts.items()}
 
 
+def auxiliary_receipt(work):
+    tables = {}
+    for row in (work / "sdb.log").read_text(encoding="utf-8").splitlines():
+        if not row.startswith("auxiliaryTable="):
+            continue
+        fields = dict(part.split("=", 1) for part in row.split())
+        key = fields.pop("auxiliaryTable")
+        counts = {name: int(count) for name, count in fields.items()}
+        if key in tables or counts["fields"] + counts["padding"] != counts["bytes"]:
+            raise ValueError("Inconsistent auxiliary table evidence")
+        tables[key] = counts
+    if set(tables) != {"CinematicDialogInfo", "SubMissionInfo"}:
+        raise ValueError("Missing dialog or mission round trip")
+    return tables
+
+
+def promotions_receipt(rows):
+    header, = [row for row in rows if row.startswith("promotionClasses=")]
+    fields = dict(part.split("=", 1) for part in header.split())
+    counts = {name: int(fields[name]) for name in ("promotionClasses", "templates", "promotionEdges")}
+    for key in ("missingExplicitTarget", "templateTargetSpellingMismatch", "missingLocalNpc"):
+        counts[key] = fields[key].split(",")
+    if fields["sourceOnly"] != "true":
+        raise ValueError("Expected static promotion cross-check without runtime claims")
+    counts["scope"] = "Static exact keys only; other routes not excluded. Not a successful promotion."
+    return counts
+
+
 def component_receipt(args, work):
     expected = sorted("Quest/" + path.name for path in (args.resource / "Common/Database/Quest").glob("*.xml"))
     rows = (work / "corpus.log").read_text(encoding="utf-8").splitlines()
@@ -151,6 +180,8 @@ def component_receipt(args, work):
         "sources": metadata,
         "quest_list_imported": False,
         "quest_list_memory": memory_receipt(work),
+        "auxiliary_roundtrip": auxiliary_receipt(work),
+        "promotion_structure": promotions_receipt(rows),
         "scope": "XML rules in SQLite; QuestList.db in read-only memory only; no authority over rewards",
     }
 
@@ -227,6 +258,9 @@ def main():
     binary = ["org.jfzr.world.quest.QuestSdbRegression", str(args.resource), str(args.sdb)]
     doctor_series(work, args.doctor_runs, java + corpus, report)
     report["sdb"] = run(work, "sdb", java + binary)
+    language = zenith_quest_locale.run_checks(args, work, java, run, report, sha256, PRODUCTION)
+    save(work / "quest-locale.json", language)
+    report["localeSha256"] = sha256(work / "quest-locale.json")
     if shutil.disk_usage(work).free <= args.seed.stat().st_size + 512 * 1024 * 1024:
         raise RuntimeError("Need space for one private test database and journal")
     completion = ["org.jfzr.world.quest.QuestCompletionRegression", str(args.resource),

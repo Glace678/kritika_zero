@@ -41,10 +41,15 @@ public final class StageReferences {
     }
   }
 
-  public record Maze(String id, int seconds, int openingPoints, List<Branch> branches, Set<Integer> steps) {
+  public record Maze(
+      String id, int seconds, int openingPoints, List<Branch> branches,
+      Set<Integer> steps, ParallelMazeRules rules) {
     public Maze {
       branches = List.copyOf(branches);
       steps = Set.copyOf(steps);
+      if (seconds <= 0 || openingPoints <= 0 || branches.isEmpty() || !steps.equals(rules.levels().keySet())) {
+        throw new IllegalArgumentException("Invalid maze step or branch configuration");
+      }
     }
 
     public Branch draw(int step, RandomGenerator random) {
@@ -110,7 +115,8 @@ public final class StageReferences {
       readGold(xml.parse(rewards).root());
     }
     if (Files.isRegularFile(parallel)) {
-      maze = readMaze(xml.parse(parallel).root(), graphs);
+      var info = xml.parse(parallel).root();
+      maze = readMaze(info, graphs, ParallelMazeReader.read(info, database, xml));
     }
     if (stageList != null) {
       readBinary(stageList);
@@ -139,7 +145,8 @@ public final class StageReferences {
     }
   }
 
-  private static Maze readMaze(Element info, Map<String, StageGraph> graphs) {
+  private static Maze readMaze(
+      Element info, Map<String, StageGraph> graphs, ParallelMazeRules rules) {
     var options = new ArrayList<Branch>();
     var levels = new java.util.LinkedHashSet<Integer>();
     for (var row : rows(info, "StepInfos")) {
@@ -152,18 +159,20 @@ public final class StageReferences {
       var stage = graphs.get(required(row, "StageId"));
       String boss = required(row, "BossSectorId");
       var excluded = strings(row, "ExceptedSectorIds");
-      if (stage == null || !stage.sectors().containsKey(boss) || excluded.contains(boss)) {
-        continue;
+      if (stage == null || !stage.sectors().containsKey(boss) || excluded.contains(boss)
+          || !stage.sectors().keySet().containsAll(excluded)) {
+        throw new IllegalArgumentException("Unresolved maze candidate: " + required(row, "StageId"));
       }
       var sectors = stage.sectors().keySet().stream()
           .filter(id -> !excluded.contains(id) && !id.equals(boss)).toList();
-      if (!sectors.isEmpty()) {
-        options.add(new Branch(stage.id(), boss, sectors, excluded));
+      if (sectors.isEmpty()) {
+        throw new IllegalArgumentException("Maze candidate has no ordinary room: " + stage.id());
       }
+      options.add(new Branch(stage.id(), boss, sectors, excluded));
     }
     int seconds = Math.multiplyExact(Integer.parseInt(required(info, "StageClearLimitMinutes")), 60);
     return new Maze(required(info, "StageId"), seconds,
-        Integer.parseInt(required(info, "BossSectorOpenPoint")), options, levels);
+        Integer.parseInt(required(info, "BossSectorOpenPoint")), options, levels, rules);
   }
 
   private void readBinary(Path source) throws Exception {

@@ -75,6 +75,7 @@ public final class QuestSdbRegression {
   private static void verifyDialog(Path root, Path directory, UniversalQuestUniverse universe) throws Exception {
     var binary = QuestCinematics.binary(directory);
     var xml = QuestCinematics.xml(root);
+    QuestSdbRoundTrip.compareScripts(directory, binary);
     var delta = QuestCinematics.compare(xml, binary);
     int lines = binary.values().stream().mapToInt(List::size).sum();
     int variants = binary.values().stream().flatMap(List::stream).mapToInt(row -> row.variants().size()).sum();
@@ -122,6 +123,7 @@ public final class QuestSdbRegression {
   private static void verifyMissions(Path database, Path directory) throws Exception {
     var xml = QuestSubMissions.xml(database);
     var binary = QuestSubMissions.binary(directory);
+    QuestSdbRoundTrip.compareMissions(directory, binary);
     require(xml.size() == 301 && xml.equals(binary), "sub-mission data mismatch");
     var stages = QuestSubMissions.stages(database, binary);
     int fixed = 0;

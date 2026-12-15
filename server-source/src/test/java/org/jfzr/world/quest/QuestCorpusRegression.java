@@ -49,6 +49,7 @@ public final class QuestCorpusRegression {
     try (var reference = DriverManager.getConnection(url); var isolated = new Database(file.toString())) {
       checkAgainst(reference, catalog, "staticOnly");
       verifyDifficulty(reference, catalog);
+      QuestPromotionCoverage.verify(reference, catalog, Path.of(args[3]));
       createFixture(isolated, reference);
       migration(isolated, root, catalog);
       runtime(isolated, catalog);

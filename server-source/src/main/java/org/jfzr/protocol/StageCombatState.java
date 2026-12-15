@@ -547,6 +547,28 @@ public final class StageCombatState {
     return SECTOR_ALIVE.size();
   }
 
+  /** 仅清理已到期的非战斗脚本对象；不置死亡标志、不产生任务、击杀、掉落、开门或结算回调。 */
+  public synchronized boolean retireScriptedActor(
+      Session owner, org.jfzr.world.stage.StageObjectPermit permit) {
+    if (owner == null || permit == null || owner.stageRoom().combat() != this || formulas == null
+        || boundRun == null || !boundRun.equals(owner.dungeonRunId()) || owner.playerSerial() != playerSerial
+        || !java.util.Objects.equals(boundStage, owner.currentStage())
+        || boundDifficulty != owner.dungeonDifficulty() || !permit.authorizes(owner)) {
+      return false;
+    }
+    int serial = permit.serial();
+    if (serial == playerSerial || serial == bossSerial || owner.isTrialMentor(serial)
+        || !permit.npc().equals(owner.questNpcId(serial)) || DESTROYED.containsKey(serial)
+        || opponents.containsKey(serial) || SECTOR_ALIVE.containsKey(serial) || PENDING_ALIVE.containsKey(serial)
+        || MONSTER_SERIALS.remove(serial) == null) {
+      return false;
+    }
+    MONSTER_MAX_HP_MAP.remove(serial);
+    toughness.remove(serial);
+    physics.remove(serial);
+    return true;
+  }
+
   /** 同一场景中独立序号的零血死亡；不消耗任务、经验或掉落队列，不接收视觉销毁代替死亡。 */
   public synchronized Map<String, Integer> defeatedWaveNpcCounts(Session clientSession) {
     if (clientSession == null || clientSession.stageRoom().combat() != this || formulas == null

@@ -26,8 +26,15 @@ public final class StageWaveEngine {
   /** elapsedNanos 与 eventNanos 都是进入本扇区以来的时间，不接受客户端传来的时钟。 */
   public record Facts(
       long elapsedNanos, int active, long playerDeaths, Map<String, Integer> defeated,
-      boolean questActive, Map<String, Long> eventNanos) {
+      boolean questActive, Map<String, Long> eventNanos, Set<String> scripted) {
+    public Facts(
+        long elapsedNanos, int active, long playerDeaths, Map<String, Integer> defeated,
+        boolean questActive, Map<String, Long> eventNanos) {
+      this(elapsedNanos, active, playerDeaths, defeated, questActive, eventNanos, Set.of());
+    }
+
     public Facts {
+      scripted = Set.copyOf(scripted);
       defeated = Map.copyOf(defeated);
       eventNanos = Map.copyOf(eventNanos);
       if (active < 0 || playerDeaths < 0 || defeated.values().stream().anyMatch(n -> n < 0)) {
@@ -81,7 +88,11 @@ public final class StageWaveEngine {
   /** 只在当前组前沿检查有限的必经波次。可选任务、外部事件和无穷增援不会单独锁死传送门。 */
   record Front(Condition condition, Map<String, Integer> usedKills) {
     boolean pending(Map<String, Integer> deaths) {
-      return !ended(condition, deaths) && hasDeath(condition, deaths)
+      return pending(deaths, Set.of());
+    }
+
+    boolean pending(Map<String, Integer> deaths, Set<String> scripted) {
+      return !ended(condition, deaths, scripted) && destroyed(condition, deaths, scripted)
           && available(condition, deaths, usedKills) >= condition.killCount();
     }
   }
@@ -187,7 +198,7 @@ public final class StageWaveEngine {
       return Reason.CLOCK;
     }
     var condition = trigger.condition();
-    if (ended(condition, facts.defeated())) {
+    if (ended(condition, facts.defeated(), facts.scripted())) {
       return Reason.ENDED;
     }
     if (!condition.quest().isEmpty() && !facts.questActive()) {
@@ -199,7 +210,7 @@ public final class StageWaveEngine {
         return Reason.EVENT;
       }
     }
-    if (!hasDeath(condition, facts.defeated())) {
+    if (!destroyed(condition, facts.defeated(), facts.scripted())) {
       return Reason.DESTROYED;
     }
     if (available(condition, facts.defeated(), state.usedKills()) < condition.killCount()) {
@@ -216,14 +227,17 @@ public final class StageWaveEngine {
     return Reason.NO_CAPACITY;
   }
 
-  private static boolean ended(Condition condition, Map<String, Integer> deaths) {
-    return !condition.endDestroyed().isEmpty() && deaths.getOrDefault(condition.endDestroyed(), 0) > 0;
+  private static boolean ended(Condition condition, Map<String, Integer> deaths, Set<String> scripted) {
+    String name = condition.endDestroyed();
+    return !name.isEmpty() && (deaths.getOrDefault(name, 0) > 0 || scripted.contains(name));
   }
 
-  private static boolean hasDeath(Condition condition, Map<String, Integer> deaths) {
-    return condition.destroyed().isEmpty() || deaths.getOrDefault(condition.destroyed(), 0) > 0;
+  private static boolean destroyed(Condition condition, Map<String, Integer> deaths, Set<String> scripted) {
+    String name = condition.destroyed();
+    return name.isEmpty() || deaths.getOrDefault(name, 0) > 0 || scripted.contains(name);
   }
 
+  /** 仅真实死亡可消耗击杀额度；自销毁不参与此计算。 */
   private static long available(
       Condition condition, Map<String, Integer> deaths, Map<String, Integer> used) {
     long remaining = 0;

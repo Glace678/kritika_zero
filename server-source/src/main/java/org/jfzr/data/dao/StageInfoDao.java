@@ -15,6 +15,8 @@ import java.util.List;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.SdbSectorReader;
 import org.jfzr.protocol.WaveSpawner;
+import org.jfzr.world.stage.ParallelMazeRules;
+import org.jfzr.world.stage.StageActionCatalog;
 import org.jfzr.world.stage.StageGraph;
 import org.jfzr.world.stage.StagePortals;
 import org.jfzr.world.stage.UniversalStageCatalog;
@@ -22,6 +24,7 @@ import org.jfzr.world.stage.UniversalStageCatalog;
 public final class StageInfoDao {
   private final Database db;
   private final WaveSpawner.View waveView;
+  private volatile StageActionCatalog actions;
 
   public String stageByRowId(long inputDb) {
     try {
@@ -56,6 +59,20 @@ public final class StageInfoDao {
     return waveView.catalog();
   }
 
+  public StageActionCatalog scriptedActions(Connection connection) {
+    StageActionCatalog found = actions;
+    if (found != null) {
+      return found;
+    }
+    try {
+      found = StageActionCatalog.compile(connection, catalog());
+      actions = found;
+      return found;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Cannot verify scripted stage objects", failure);
+    }
+  }
+
   /** 0xF704 只携带序号；数据库场景和客户端序列必须逐一相符，不能在错位时继续生成。 */
   public List<SdbSectorReader.Pop> verifiedInitial(Connection connection, String stage, String sector) {
     long row = SdbSectorReader.sectorRowId(connection, stage, sector);
@@ -84,6 +101,69 @@ public final class StageInfoDao {
           entry.sourceDirection(), entry.location(), entry.team()));
     }
     return List.copyOf(validated);
+  }
+
+  /** 只生成候选，不消费入场费；调用者还须核验关卡授权、步数解锁和票券事务。 */
+  public ParallelMazeRules.Route verifiedMazeBranch(Connection connection, int step, int branch) {
+    var maze = catalog().references().maze();
+    if (maze == null || !maze.steps().contains(step) || branch < 0 || branch >= maze.branches().size()) {
+      throw new IllegalArgumentException("Unknown maze step or candidate");
+    }
+    var source = maze.branches().get(branch);
+    var stage = catalog().stage(source.sourceStage());
+    var available = new ArrayList<StageGraph.Sector>();
+    for (var sector : source.available()) {
+      if (source.excluded().contains(sector) || verifiedInitial(connection, stage.id(), sector).isEmpty()) {
+        throw new IllegalStateException("Unverified maze sector: " + stage.id() + "/" + sector);
+      }
+      available.add(stage.sectors().get(sector));
+    }
+    if (verifiedInitial(connection, stage.id(), source.boss()).isEmpty()) {
+      throw new IllegalStateException("Missing maze boss content: " + source.boss());
+    }
+    return new ParallelMazeRules.Route(maze, step, stage.id(), available, stage.sectors().get(source.boss()));
+  }
+
+  /** 位置来自房间已核实的服务端落点，不从上行取坐标；必须同时命中 XML 与只读 SQL 的内矩形。 */
+  public List<WaveSpawner.WaveNpc> verifiedLocation(
+      Connection connection, String stage, String sector, StageGraph.LocationEffect event,
+      double x, double z) throws Exception {
+    var area = catalog().sector(stage, sector);
+    if (area == null || !area.locations().contains(event) || event.monsters() != 0 || !event.contains(x, z)) {
+      return List.of();
+    }
+    if (!QuestSceneDao.locationsAt(connection, stage, sector, x, z).contains(event.id())) {
+      throw new IllegalStateException("Location registration mismatch: " + stage + "/" + sector);
+    }
+    String sql = """
+        SELECT m._ordinal,m.NpcId,m.Position,m.Direction,coalesce(m.DefaultActionId,'')
+        FROM CreateMonsterInfo m JOIN SectorSpecificEventInfo e
+          ON m._parent_table='SectorSpecificEventInfo' AND CAST(m._parent_row_id AS INTEGER)=e.row_id
+        WHERE e._parent_table='Sector' AND CAST(e._parent_row_id AS INTEGER)=? AND e.Id=?
+        ORDER BY CAST(m._ordinal AS INTEGER),m.row_id
+        """;
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, SdbSectorReader.sectorRowId(connection, stage, sector));
+      query.setString(2, event.id());
+      try (var rows = query.executeQuery()) {
+        for (var actor : event.actors()) {
+          if (!rows.next() || rows.getInt(1) != actor.ordinal() || !actor.npc().equals(rows.getString(2))
+              || !actor.sourcePosition().equals(rows.getString(3))
+              || !actor.sourceDirection().equals(rows.getString(4))
+              || !actor.action().equals(rows.getString(5))) {
+            throw new IllegalStateException("Location actor registration mismatch: " + event.id());
+          }
+        }
+        if (rows.next()) {
+          throw new IllegalStateException("Unexpected location actor: " + event.id());
+        }
+      }
+    }
+    var result = waveView.location(stage, sector, event.id());
+    if (result.size() != event.actors().size()) {
+      throw new IllegalStateException("Missing compiled event actor: " + event.id());
+    }
+    return result;
   }
 
   private static String scenePath(Connection connection, long row) {

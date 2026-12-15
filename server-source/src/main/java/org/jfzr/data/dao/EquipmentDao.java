@@ -1,3 +1,7 @@
+// 【模块职责】管理拥有者装备实例与状态快照，初始武器与角色模板使用相同定义。
+// 【上游入口与下游输出】角色创建时校验等级、职业和主武器，再落库并准备对应实例。
+// 【线程模型与不变量】一次写事务内只补空槽，不给既有装备换武器，保留原始玩家数据。
+// 【安全修改指南（供人类与轻量 AI 阅读）】修改后运行 ZenithStarterWeaponRegression 与真实选角双人协议测试。
 package org.jfzr.data.dao;
 
 import java.io.InputStream;
@@ -149,6 +153,14 @@ public final class EquipmentDao {
   }
 
   public String defaultEquipment(int defaultEquipmentIndex, String defaultEquipmentKey) {
+    if ("MAIN_WEAPON".equals(defaultEquipmentKey)) {
+      try (Connection connection = this.db.open()) {
+        StarterWeapon weapon = StarterWeapon.byType(connection, defaultEquipmentIndex);
+        return weapon == null ? null : weapon.itemId();
+      } catch (java.sql.SQLException failure) {
+        throw new IllegalStateException("Read starting weapon failed", failure);
+      }
+    }
     try {
       String text;
       try (Connection connection = this.db.open();
@@ -183,15 +195,17 @@ public final class EquipmentDao {
     try (Connection connection = this.db.open();
         org.jfzr.feature.WriteTxn tx = new org.jfzr.feature.WriteTxn(connection)) {
 
-      try (PreparedStatement insertCharacterEquipment =
-          connection.prepareStatement(
-              "INSERT OR IGNORE INTO character_equipment(character_id,slot,equip_id,source) SELECT"
-                  + " ?,d.slot,i.row_id,'new-character' FROM class_default_equipment d JOIN"
-                  + " ItemInfo i ON i.Id=d.item_id WHERE d.class_type=? AND"
-                  + " d.slot='MAIN_WEAPON'")) {
-        insertCharacterEquipment.setLong(1, ensureDefaultsId);
-        insertCharacterEquipment.setInt(2, ensureDefaultsIndex);
-        insertCharacterEquipment.executeUpdate();
+      StarterWeapon weapon = StarterWeapon.byType(connection, ensureDefaultsIndex);
+      if (weapon != null) {
+        String grant = "INSERT OR IGNORE INTO character_equipment(character_id,slot,equip_id,source)"
+            + " SELECT id,'MAIN_WEAPON',?,'new-character' FROM game_character"
+            + " WHERE id=? AND class_id=? AND level=1";
+        try (var statement = connection.prepareStatement(grant)) {
+          statement.setInt(1, weapon.itemRow());
+          statement.setLong(2, ensureDefaultsId);
+          statement.setInt(3, ensureDefaultsIndex);
+          statement.executeUpdate();
+        }
       }
 
       this.prepareInstances(connection, ensureDefaultsId);

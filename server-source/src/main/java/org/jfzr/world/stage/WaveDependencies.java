@@ -22,7 +22,7 @@ public record WaveDependencies(
     Set<Key> blocked,
     Set<String> missingDestroyedIds,
     Set<String> missingKillIds) {
-  public enum Source { INITIAL, WAVE, SEQUENCE, EXTERNAL }
+  public enum Source { INITIAL, LOCATION, WAVE, SEQUENCE, EXTERNAL }
 
   public record Edge(Source source, Key producer, Key consumer, String npc, boolean killCounter) {}
 
@@ -35,8 +35,22 @@ public record WaveDependencies(
   }
 
   static WaveDependencies build(List<Population> initial, Map<Key, Trigger> triggers) {
+    return build(initial, triggers, List.of());
+  }
+
+  static WaveDependencies build(
+      List<Population> initial, Map<Key, Trigger> triggers, List<StageGraph.LocationEffect> locations) {
     var known = new LinkedHashMap<String, Key>();
     initial.forEach(pop -> known.put(pop.npc(), null));
+    var conditional = new LinkedHashSet<String>();
+    for (var location : locations) {
+      for (var actor : location.actors()) {
+        if (!known.containsKey(actor.npc())) {
+          conditional.add(actor.npc());
+          known.put(actor.npc(), null);
+        }
+      }
+    }
     var all = new LinkedHashSet<>(known.keySet());
     triggers.values().forEach(trigger -> produced(trigger, all));
     var missing = new LinkedHashSet<String>();
@@ -62,7 +76,7 @@ public record WaveDependencies(
         break;
       }
       layers.add(layer.stream().map(Trigger::key).toList());
-      layer.forEach(trigger -> link(known, edges, trigger));
+      layer.forEach(trigger -> link(known, conditional, edges, trigger));
       for (var trigger : layer) {
         var ids = new LinkedHashSet<String>();
         produced(trigger, ids);
@@ -74,7 +88,7 @@ public record WaveDependencies(
         pending.remove(trigger.key());
       }
     }
-    pending.values().forEach(trigger -> link(known, edges, trigger));
+    pending.values().forEach(trigger -> link(known, conditional, edges, trigger));
     return new WaveDependencies(layers, edges, pending.keySet(), missing, killMissing);
   }
 
@@ -100,7 +114,8 @@ public record WaveDependencies(
     return condition.killCount() <= 0 || condition.killTargets().stream().anyMatch(known::containsKey);
   }
 
-  private static void link(Map<String, Key> known, List<Edge> edges, Trigger trigger) {
+  private static void link(
+      Map<String, Key> known, Set<String> conditional, List<Edge> edges, Trigger trigger) {
     var key = trigger.key();
     if (key.info() > 0) {
       var previous = new Key(key.group(), key.info() - 1);
@@ -108,14 +123,18 @@ public record WaveDependencies(
     }
     var condition = trigger.condition();
     if (!condition.destroyed().isEmpty()) {
-      edges.add(edge(known, trigger.key(), condition.destroyed(), false));
+      edges.add(edge(known, conditional, trigger.key(), condition.destroyed(), false));
     }
     for (var id : condition.killTargets()) {
-      edges.add(edge(known, trigger.key(), id, true));
+      edges.add(edge(known, conditional, trigger.key(), id, true));
     }
   }
 
-  private static Edge edge(Map<String, Key> known, Key target, String npc, boolean kill) {
+  private static Edge edge(
+      Map<String, Key> known, Set<String> conditional, Key target, String npc, boolean kill) {
+    if (conditional.contains(npc)) {
+      return new Edge(Source.LOCATION, null, target, npc, kill);
+    }
     if (!known.containsKey(npc)) {
       return new Edge(Source.EXTERNAL, null, target, npc, kill);
     }

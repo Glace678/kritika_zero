@@ -51,7 +51,8 @@ def run(args, output, work):
     path = output / "integration.log"
     with path.open("wb") as log:
         subprocess.run(command, cwd=work, check=True, stdout=log, stderr=subprocess.STDOUT)
-    labels = ("PORTAL ", "OPENING_BOSS ", "TWO_STEP ", "QUEST_GATE ", "TIME_GATE ", "ROOM_INTEGRATION ")
+    labels = ("SCRIPT_OBJECT ", "PORTAL ", "LOCATION ", "OPENING_BOSS ", "TWO_STEP ", "QUEST_GATE ",
+              "TIME_GATE ", "ROOM_INTEGRATION ")
     summary = [line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith(labels)]
     if len(summary) != len(labels) or "passed=true" not in summary[-1]:
         raise AssertionError("Incomplete stage room regression")

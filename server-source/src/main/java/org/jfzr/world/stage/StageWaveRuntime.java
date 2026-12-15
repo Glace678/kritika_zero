@@ -7,12 +7,15 @@
 package org.jfzr.world.stage;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.data.dao.QuestDao;
+import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.StageCombatState;
@@ -32,16 +35,23 @@ public final class StageWaveRuntime {
     }
   }
 
-  private record ClearSnapshot(Binding binding, List<StageWaveEngine.Front> fronts) {}
+  private record ClearSnapshot(
+      Binding binding, List<StageWaveEngine.Front> fronts, Set<String> scripted, boolean waiting) {
+    boolean guarded() {
+      return waiting || !fronts.isEmpty();
+    }
+  }
 
   private volatile ClearSnapshot snapshot;
   private final Map<Key, ScheduledFuture<?>> pending = new HashMap<>();
   private final Map<String, Long> events = new HashMap<>();
+  private final HashSet<String> emittedLocations = new HashSet<>();
   private StageWaveEngine engine;
+  private StageObjectTimeline objects;
 
   public boolean needsClearCheck(Session session) {
     var current = snapshot;
-    return current != null && !current.fronts().isEmpty() && session != null
+    return current != null && current.guarded() && session != null
         && session.stageRoom().waves() == this && current.binding().matches(session);
   }
 
@@ -51,8 +61,11 @@ public final class StageWaveRuntime {
         || !current.binding().matches(session)) {
       return false;
     }
+    if (current.waiting()) {
+      return true;
+    }
     for (var front : current.fronts()) {
-      if (front.pending(deaths)) {
+      if (front.pending(deaths, current.scripted())) {
         return true;
       }
     }
@@ -78,7 +91,7 @@ public final class StageWaveRuntime {
     if (session.clearedSectors().contains(stage + "/" + sector)) {
       return session.stageRoom() == room && state == snapshot && state.binding().matches(session);
     }
-    if (!state.fronts().isEmpty() && blocksClear(session, combat.defeatedWaveNpcCounts(session))) {
+    if (state.guarded() && blocksClear(session, combat.defeatedWaveNpcCounts(session))) {
       return false;
     }
     if (combat.sectorAliveCount() > 0 || combat.pendingAliveCount() > 0) {
@@ -111,7 +124,35 @@ public final class StageWaveRuntime {
     var bound = new Binding(session, session.characterId(), session.playerSerial(), run,
         session.dungeonDifficulty(), stage.id(), session.combatSector(), stage, now);
     engine = new StageWaveEngine(stage, bound.sector());
-    snapshot = new ClearSnapshot(bound, engine.fronts());
+    refresh(bound);
+  }
+
+  private void refresh(Binding bound) {
+    Set<String> retired = objects == null ? Set.of() : objects.scripted();
+    snapshot = new ClearSnapshot(bound, engine.fronts(), retired, objects != null && objects.waiting());
+  }
+
+  /** 只登记实际生成的原生对象，按索引生成后又被任务场景替代的对象不获得许可。 */
+  public void registerScripts(Session owner, StageActionCatalog scripts, List<Packet> packets) {
+    var state = snapshot;
+    if (state == null || objects != null || !state.binding().matches(owner)
+        || owner.stageRoom().waves() != this || !owner.channel().eventLoop().inEventLoop()) {
+      return;
+    }
+    var bound = state.binding();
+    objects = new StageObjectTimeline(owner, scripts, () -> current(bound), () -> refresh(bound));
+    objects.register(bound.definition().sectors().get(bound.sector()), packets);
+    refresh(bound);
+  }
+
+  /** 回调捕捉本次实际生成的时间线；早于核实完成或之后重开的房间不能沿用。 */
+  public Runnable onAllLoaded(Session owner) {
+    var expected = objects;
+    return () -> {
+      if (expected != null && objects == expected && owner.stageRoom().waves() == this) {
+        expected.loaded();
+      }
+    };
   }
 
   public void reset(Session session) {
@@ -124,11 +165,16 @@ public final class StageWaveRuntime {
   private void invalidate() {
     snapshot = null;
     engine = null;
+    if (objects != null) {
+      objects.cancel();
+      objects = null;
+    }
     for (var task : pending.values()) {
       task.cancel(false);
     }
     pending.clear();
     events.clear();
+    emittedLocations.clear();
   }
 
   private boolean current(Binding bound) {
@@ -162,6 +208,85 @@ public final class StageWaveRuntime {
     return events.putIfAbsent(name, elapsed) == null;
   }
 
+  /** 只重算已确认的门或初始出生点；会话内的展示坐标只能否决，不能单独构成判定。 */
+  public int serverLanding(GameContext context, Session session) {
+    var state = snapshot;
+    if (state == null || state.binding().owner() != session || !current(state.binding())) {
+      return 0;
+    }
+    var bound = state.binding();
+    var locations = bound.definition().sectors().get(bound.sector()).locations();
+    if (locations.isEmpty() || emittedLocations.size() == locations.size()) {
+      return 0;
+    }
+    var target = session.stageRoom().transfers().confirmedTarget(session);
+    float[] expected;
+    if (target != null) {
+      var destination = new StageInfoDao.Destination(target.stage(), target.sector(), target.gate());
+      expected = context.stageInfos().spawn(destination);
+    } else if (bound.sector().equals(bound.definition().start())) {
+      expected = context.stageInfos().startingPosition(bound.stage());
+    } else {
+      return 0;
+    }
+    var scene = session.scenePosition();
+    if (scene == null || scene.length < 3 || expected == null || expected.length < 3
+        || scene[0] != expected[0] || scene[1] != expected[1] || scene[2] != expected[2]) {
+      return 0;
+    }
+    return authoritativeLocation(context, session, expected[0], expected[2]);
+  }
+
+  /** 仅接收服务端形成的坐标，不能由移动上报、0xD67A 自报名称或净荷直接调用。 */
+  int authoritativeLocation(GameContext context, Session session, double x, double z) {
+    var state = snapshot;
+    if (state == null || state.binding().owner() != session || !current(state.binding())) {
+      return 0;
+    }
+    var bound = state.binding();
+    if (context.stageInfos().catalog().stage(bound.stage()) != bound.definition()) {
+      return 0;
+    }
+    int delivered = 0;
+    for (var event : bound.definition().sectors().get(bound.sector()).locations()) {
+      if (event.contains(x, z) && !emittedLocations.contains(event.id())) {
+        delivered += location(context, bound, event, x, z);
+      }
+    }
+    return delivered;
+  }
+
+  private int location(
+      GameContext context, Binding bound, StageGraph.LocationEffect event, double x, double z) {
+    List<WaveSpawner.WaveNpc> actors;
+    try (var connection = context.database().open()) {
+      actors = context.stageInfos().verifiedLocation(connection, bound.stage(), bound.sector(), event, x, z);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Cannot verify sector location event " + event.id(), failure);
+    }
+    if (actors.isEmpty() || !current(bound) || !emittedLocations.add(event.id())) {
+      return 0;
+    }
+    try (var batch = context.writeBatch(bound.owner())) {
+      for (var actor : actors) {
+        emit(context, bound, actor, null);
+      }
+      return actors.size();
+    } catch (RuntimeException failure) {
+      invalidate();
+      bound.owner().channel().close();
+      throw failure;
+    }
+  }
+
+  public int confirmedLocationCount(Session session) {
+    var state = snapshot;
+    if (state == null || state.binding().owner() != session || !current(state.binding())) {
+      return 0;
+    }
+    return emittedLocations.size();
+  }
+
   public void handle(GameContext context, Session session, Packet request) {
     var key = StageWaveProtocol.request(request);
     var state = snapshot;
@@ -189,7 +314,7 @@ public final class StageWaveRuntime {
     boolean quest = questActive(context, bound.character(), group.trigger.condition().quest());
     var facts = new StageWaveEngine.Facts(
         System.nanoTime() - bound.started(), alive, session.stageRoom().metrics().deathCount(),
-        combat.defeatedWaveNpcCounts(session), quest, events);
+        combat.defeatedWaveNpcCounts(session), quest, events, snapshot.scripted());
     var plan = engine.plan(key, facts, () -> ThreadLocalRandom.current().nextDouble());
     if (plan.retryAfterNanos() > 0) {
       schedule(context, bound, key, plan.retryAfterNanos());
@@ -223,24 +348,34 @@ public final class StageWaveRuntime {
     pending.put(key, next);
   }
 
+  private void emit(GameContext context, Binding bound, WaveSpawner.WaveNpc npc, String predecessor) {
+    var session = bound.owner();
+    var combat = session.stageRoom().combat();
+    int serial = combat.nextWaveSerial();
+    byte[] payload = WaveSpawner.buildCreateNpc(npc, serial, bound.player());
+    context.sendPacket(session, new Packet(0x6D54, payload));
+    if (!session.channel().isActive() || !npc.npcId.equals(session.questNpcId(serial))) {
+      throw new IllegalStateException("Additional actor was not registered in the owning room");
+    }
+    if (predecessor != null) {
+      combat.onNativeBossReplacement(serial, predecessor);
+    }
+    combat.noteWaveSerial(serial);
+    if (objects != null) {
+      objects.emitted(serial, npc.npcId, npc.action);
+    }
+  }
+
   private void publish(
       GameContext context, Binding bound, WaveSpawner.WaveGroup group, StageWaveEngine.Decision plan) {
     var session = bound.owner();
-    var combat = session.stageRoom().combat();
     var entries = group.pools.get(plan.pool());
     engine.commit(plan);
     try (var batch = context.writeBatch(session)) {
       for (var npc : entries) {
-        int serial = combat.nextWaveSerial();
-        byte[] payload = WaveSpawner.buildCreateNpc(npc, serial, bound.player());
-        context.sendPacket(session, new Packet(0x6D54, payload));
-        if (!session.channel().isActive() || !npc.npcId.equals(session.questNpcId(serial))) {
-          throw new IllegalStateException("Additional actor was not registered in the owning room");
-        }
-        combat.onNativeBossReplacement(serial, group.destroyedNpcId);
-        combat.noteWaveSerial(serial);
+        emit(context, bound, npc, group.destroyedNpcId);
       }
-      snapshot = new ClearSnapshot(bound, engine.fronts());
+      refresh(bound);
       context.sendPacket(session, StageWaveProtocol.success(group.trigger.key()));
     } catch (RuntimeException failure) {
       invalidate();

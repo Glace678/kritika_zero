@@ -81,6 +81,8 @@ def verify(directory, expected, subdirectories, native):
         raise ValueError("StageList semantic manifest differs: " + str(differences[:8]))
     samples = sample_sets(directory)
     required = {"catalog_and_wave_view": 1, "initial_registration": counts["registered_sectors"],
+                "maze_route_verification": counts["maze_branches"], "script_action_compile": 1,
+                "location_verification": counts["location_events"],
                 "wave_lookup": counts["triggers"], "wave_encode_decode": counts["wave_frames"],
                 "initial_encode_decode": counts["initial_frames"]}
     if required != {name: len(item["samples_ns"]) for name, item in samples.items()}:

@@ -10,6 +10,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 import org.jfzr.data.dao.QuestRulesDao.Value;
 import org.jfzr.world.quest.QuestCinematics.Line;
 
@@ -41,11 +43,22 @@ public final class QuestSceneIndex {
 
   private final Map<Event, List<Link>> links;
   private final Map<String, List<Line>> scripts;
+  private final Set<String> scriptClasses;
 
   private QuestSceneIndex(Map<Event, List<Link>> entries, Map<String, List<Line>> scripts) {
     entries.replaceAll((event, values) -> List.copyOf(values));
     this.links = Map.copyOf(entries);
-    this.scripts = Map.copyOf(scripts);
+    this.scripts = scripts.entrySet().stream()
+        .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, entry -> List.copyOf(entry.getValue())));
+    this.scriptClasses = links().stream()
+        .filter(link -> link.status() == Status.MATCHED)
+        .map(Link::scriptId).distinct().flatMap(id -> this.scripts.get(id).stream())
+        .flatMap(line -> line.variants().stream()).map(QuestCinematics.Variant::classId)
+        .filter(id -> !id.isBlank()).collect(Collectors.toUnmodifiableSet());
+  }
+
+  public Set<String> scriptClasses() {
+    return scriptClasses;
   }
 
   public static QuestSceneIndex build(UniversalQuestUniverse universe,

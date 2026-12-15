@@ -25,6 +25,13 @@ class GuardedRule:
     alternatives: frozenset[str]
     conditions: frozenset[str]
     rewards: frozenset[str]
+    accept_classes: frozenset[str] = frozenset()
+    complete_classes: frozenset[str] = frozenset()
+
+    def permits_fixed_class(self, profession):
+        accepts = not self.accept_classes or profession in self.accept_classes
+        completes = not self.complete_classes or profession in self.complete_classes
+        return accepts and completes
 
 
 def label(node, values):
@@ -77,8 +84,8 @@ def unsupported(root, allowed, path, name):
     return frozenset(result)
 
 
-def predecessors(root, key):
-    values = (entry.get("value", "") for entry in root.findall("AcceptCondition/" + key + "/*"))
+def condition_strings(root, key, phase="AcceptCondition"):
+    values = (entry.get("value", "") for entry in root.findall(phase + "/" + key + "/*"))
     return frozenset(value for value in values if value.strip())
 
 
@@ -89,10 +96,11 @@ def guarded_rule(category, definition, allowed):
     conditions |= unsupported(root, allowed, "CompleteCondition/StageConditions/*/value/*", "stage")
     rewards = unsupported(root, allowed, "AcceptReward/*", "rewards")
     rewards |= unsupported(root, allowed, "CompleteReward/*", "rewards")
-    return GuardedRule(
-        category, predecessors(root, "PrecedingQuests"), predecessors(root, "PrecedingQuestsTypeOr"),
-        conditions, rewards,
-    )
+    required = condition_strings(root, "PrecedingQuests")
+    alternatives = condition_strings(root, "PrecedingQuestsTypeOr")
+    accept = condition_strings(root, "Classes")
+    complete = condition_strings(root, "Classes", "CompleteCondition")
+    return GuardedRule(category, required, alternatives, conditions, rewards, accept, complete)
 
 
 def read_rules(seed, guards):
@@ -137,6 +145,33 @@ def negative_controls():
         rules[key] = GuardedRule("TEST", frozenset(required), frozenset(options), empty, empty)
     if reached(rules, set()) != {"A", "D", "E"} or reached(rules, {"E"}) != {"A"}:
         raise ValueError("AND/OR fixed-point self-test failed")
+    restricted = GuardedRule("TEST", empty, empty, empty, empty, frozenset("AB"), frozenset("BC"))
+    for profession in ("A", "B", "C", "D"):
+        if restricted.permits_fixed_class(profession) != (profession == "B"):
+            raise ValueError("Acceptance and completion must both allow this fixed class")
+
+
+def fixed_class_view(seed, rules, omitted, unfiltered):
+    with closing(sqlite3.connect(seed.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        db.execute("PRAGMA query_only=ON")
+        professions = tuple(db.execute("SELECT CAST(ClassType AS INTEGER), Id FROM ClassInfo ORDER BY 1"))
+    if [number for number, _ in professions] != list(range(1, 33)):
+        raise ValueError("Review ClassInfo identities")
+    union = set()
+    counts = {}
+    for number, profession in professions:
+        excluded = {key for key, entry in rules.items() if not entry.permits_fixed_class(profession)}
+        eligible = reached(rules, omitted | excluded)
+        if not eligible <= unfiltered:
+            raise ValueError("Fixed-class result exceeded its base population")
+        union.update(eligible)
+        counts[number] = {"class": profession, "count": len(eligible)}
+    return {
+        "scope": "Fixed class filter at accept and complete, without promotion, level or actual play.",
+        "byClassType": counts,
+        "union": len(union),
+        "excludedForEveryFixedClass": sorted(unfiltered - union),
+    }
 
 
 def categories(rules, direct, reachable):
@@ -190,6 +225,7 @@ def report(seed: Path, source: Path):
         "reachedAfterConditionFilter": len(possible),
         "unsupportedRewards": len(rewards),
         "reachedAfterBothFilters": len(both),
+        "fixedClassProjection": fixed_class_view(seed, rules, set(why) | set(rewards), both),
         "byCategoryConditions": categories(rules, set(why), possible),
         "conditionFields": projections(rules, why, possible),
         "rewardFieldCounts": dict(Counter(tag for tags in rewards.values() for tag in tags)),

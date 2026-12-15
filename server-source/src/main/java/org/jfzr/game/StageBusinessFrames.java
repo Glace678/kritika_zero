@@ -383,7 +383,9 @@ public final class StageBusinessFrames {
         this.context.stageInfos().effectiveStageLevel(currentStage, clientSession.characterId()));
     try {
       List<Packet> currentEntries;
+      org.jfzr.world.stage.StageActionCatalog actions;
       try (Connection connection = this.context.database().open()) {
+        actions = this.context.stageInfos().scriptedActions(connection);
         List<SdbSectorReader.Pop> popList =
             context.stageInfos().verifiedInitial(connection, currentStage, currentSector);
         clientSession.baseNpcIds(popList.stream().map(SdbSectorReader.Pop::npcId).toList());
@@ -424,6 +426,7 @@ public final class StageBusinessFrames {
         currentEntries = List.copyOf(entries);
       }
       clientSession.stageRoom().waves().bind(clientSession, context.stageInfos().catalog(), System.nanoTime());
+      clientSession.stageRoom().waves().registerScripts(clientSession, actions, currentEntries);
       return currentEntries;
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Read stage base NPCs failed", sqlFailure);

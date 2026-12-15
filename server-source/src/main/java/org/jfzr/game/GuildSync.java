@@ -1,3 +1,7 @@
+// 【模块职责】构造公会成员快照与公会同步帧。
+// 【上游入口与下游输出】读取公会和活跃会话的快照；将成员资料交给公会编码器。
+// 【线程模型与不变量】不同连接在同一时刻可能仍处选角阶段，尚无地图时发送空串，绝不改写会话。
+// 【安全修改指南（供人类与轻量 AI 阅读）】修改线字段后复跑 ZenithGuildStageRegression 和并行选角进图回归。
 package org.jfzr.game;
 
 import java.time.LocalDateTime;
@@ -128,6 +132,14 @@ public final class GuildSync {
         List.of());
   }
 
+  static String memberStage(Session clientSession) {
+    if (clientSession == null) {
+      return "";
+    }
+    // Another event loop can be between selecting a character and entering a scene.
+    return java.util.Objects.toString(clientSession.currentStage(), "");
+  }
+
   public static Map<String, Object> member(GameContext gameContext, GuildDao.Member inputMember) {
     Session clientSession =
         gameContext.sessions().all().stream()
@@ -165,7 +177,7 @@ public final class GuildSync {
             "ChannelId",
             clientSession == null ? "" : "local-game",
             "CurrentStageId",
-            clientSession == null ? "" : clientSession.currentStage(),
+            memberStage(clientSession),
             "ReceivedSiegeReward",
             List.of(),
             "AttendedSiege",

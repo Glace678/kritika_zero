@@ -87,6 +87,14 @@ def area_rows(area):
         rows = [group] if direct else group.findall("Infos/item")
         for second, info in enumerate(rows):
             yield from trigger(group, info, first, second, direct)
+    for event in area.findall("SectorSpecificEvents/item"):
+        zone = event.find("Condition/LocationConditions/item")
+        yield ("location", field(event, "Id"), *vector(field(zone, "Position")),
+               *vector(field(zone, "Range")), int(field(zone, "UserCount")),
+               int(field(event, "Condition/MonsterCount")))
+        for index, actor in enumerate(event.findall("Achieve/CreateMonsterInfos/item")):
+            yield ("actor", index, field(actor, "NpcId"), field(actor, "DefaultActionId"), "NPC", "",
+                   field(actor, "Position"), field(actor, "Direction"), False)
 
 
 def time_limits(rule):

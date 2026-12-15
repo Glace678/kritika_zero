@@ -63,7 +63,9 @@ public final class StageRoomIntegrationRegression {
     }
     try (var context = GameContext.create(config)) {
       var suite = new StageRoomIntegrationRegression(context);
+      suite.scriptObject();
       suite.portal();
+      suite.location();
       suite.openingBoss();
       suite.twoStep();
       suite.quest();
@@ -152,6 +154,61 @@ public final class StageRoomIntegrationRegression {
     return npc;
   }
 
+  private void scriptObject() throws Exception {
+    var channel = new EmbeddedChannel();
+    try {
+      var session = enter(channel, "RgEvent_SideCharacter2Tutorial01", "Sector01");
+      var room = session.stageRoom();
+      var combat = room.combat();
+      String guide = "Tutorial_GuideView";
+      int serial = combat.baseSerial(0);
+      require(guide.equals(session.questNpcId(serial)), "wrong guide actor");
+      require(!room.waves().mayTransfer(session, combat, session.currentStage(), session.combatSector()),
+          "premature guide transfer");
+      rejected(send(session, 0, 0, false), 0);
+      var program = guideProgram(session, guide);
+      handler.onPacket(session, StageRequestFixture.checked(0x8D5C, new byte[16]));
+      channel.advanceTimeBy(51, TimeUnit.MILLISECONDS);
+      channel.runScheduledPendingTasks();
+      require(single(drain(channel), 0x15F7).bodyLength() == 14, "missing native all-loaded body");
+      long start = System.nanoTime();
+      require(!combat.onActorDestroyed(session, serial), "visual guide destruction");
+      rejected(send(session, 0, 0, true), 0);
+      channel.advanceTimeBy(10, TimeUnit.SECONDS);
+      channel.runScheduledPendingTasks();
+      require(combat.monsterSerials().containsKey(serial), "event-loop clock overrode real server time");
+      rejected(send(session, 0, 0, true), 0);
+      long remaining = program.nanos() - (System.nanoTime() - start);
+      if (remaining > 0) {
+        TimeUnit.NANOSECONDS.sleep(remaining);
+      }
+      channel.advanceTimeBy(10, TimeUnit.SECONDS);
+      channel.runScheduledPendingTasks();
+      long elapsed = System.nanoTime() - start;
+      require(elapsed >= program.nanos() && !combat.monsterSerials().containsKey(serial), "guide not retired");
+      require(combat.defeatedWaveNpcCounts(session).isEmpty() && session.takeLootDeaths().isEmpty()
+          && session.takeExperienceDeaths().isEmpty() && session.takeQuestDeaths().isEmpty(), "credited script");
+      var frames = send(session, 0, 0, true);
+      single(frames, 0xF8EC);
+      require(frames.stream().filter(frame -> frame.opcode() == 0x6D54).count() == 8, "missing first party");
+      rejected(send(session, 0, 0, false), 1);
+      System.out.println("SCRIPT_OBJECT elapsed_ns=" + elapsed + " action_rows=" + program.rows()
+          + " entities=8 kills=0 rewards=0 replay=denied");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private StageActionCatalog.Program guideProgram(Session session, String guide) throws Exception {
+    try (var db = context.database().open()) {
+      var program = context.stageInfos().scriptedActions(db).get(
+          session.currentStage(), session.combatSector(), guide, "TutorialMove_SC2_01");
+      require(program != null && program.rows().equals(List.of(103019L, 103025L))
+          && program.nanos() == 9_200_000_000L, "unverified guide timetable");
+      return program;
+    }
+  }
+
   private void portal() {
     var channel = new EmbeddedChannel();
     try {
@@ -190,6 +247,67 @@ public final class StageRoomIntegrationRegression {
     } finally {
       channel.finishAndReleaseAll();
     }
+  }
+
+  private void location() {
+    var channel = new EmbeddedChannel();
+    try {
+      var session = enter(channel, "Rg08_St03", "Sector05");
+      var room = session.stageRoom();
+      var waves = room.waves();
+      var area = context.stageInfos().catalog().sector(session.currentStage(), session.combatSector());
+      var event = area.locations().getFirst();
+      double x = event.center().x();
+      double z = event.center().z();
+      session.scenePosition(new float[] {(float) x, 0, (float) z});
+      handler.onPacket(session, StageRequestFixture.checked(0xD67A, new byte[0]));
+      require(waves.confirmedLocationCount(session) == 0 && waves.serverLanding(context, session) == 0,
+          "self-reported event created a monster");
+      require(drain(channel).stream().noneMatch(packet -> packet.opcode() == 0x6D54), "untrusted location");
+      require(waves.authoritativeLocation(context, session, x + event.range().x(), z) == 0, "outside rectangle");
+      require(waves.authoritativeLocation(context, session, x, z) == 1, "registered event not activated");
+      var frames = drain(channel);
+      var actor = NpcSpawnCodec.decodeCreateNpc(single(frames, 0x6D54).body()).value();
+      require(actor.ownerSerial() == session.playerSerial() && "Rg08_CheckObject".equals(actor.npcId())
+          && actor.npcId().equals(session.questNpcId(actor.serial())), "missing location actor");
+      require(waves.authoritativeLocation(context, session, x, z) == 0
+          && waves.confirmedLocationCount(session) == 1,
+          "duplicated location");
+      require(drain(channel).isEmpty() && frames.stream().noneMatch(packet -> packet.opcode() == 0xF8EC),
+          "location emitted a wave acknowledgement");
+      locationWave(session, actor);
+      session.leaveStageRoom();
+      require(waves.authoritativeLocation(context, session, x, z) == 0, "old room emitted a location actor");
+      System.out.println(
+          "LOCATION trusted_input=synthetic reported=denied outside=denied entities=1 replay=denied summons=3");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private void locationWave(Session session, NpcSpawnCodec.CreateNpc source) {
+    var combat = session.stageRoom().combat();
+    rejected(send(session, 0, 0, false), 0);
+    session.combatMonsterHp(source.serial(), 0);
+    require(!combat.onMonsterDeath(session, source.serial()), "location actor prematurely cleared sector");
+    require(combat.defeatedWaveNpcCounts(session).getOrDefault(source.npcId(), 0) == 1,
+        "location actor has no death credit");
+    var packets = send(session, 0, 0, true);
+    var ack = single(packets, 0xF8EC);
+    var created = new java.util.HashSet<Integer>();
+    for (var packet : packets) {
+      if (packet.opcode() != 0x6D54) {
+        continue;
+      }
+      var npc = NpcSpawnCodec.decodeCreateNpc(packet.body()).value();
+      require(npc.serial() != source.serial() && created.add(npc.serial())
+          && "Rg08_GolemSummoner".equals(npc.npcId()) && npc.ownerSerial() == session.playerSerial()
+          && npc.hp() > 0 && npc.npcId().equals(session.questNpcId(npc.serial()))
+          && packets.indexOf(packet) < packets.indexOf(ack), "invalid location-dependent wave");
+    }
+    require(created.size() == 3 && session.stageRoom().waves().blocksClear(
+        session, combat.defeatedWaveNpcCounts(session)), "second round must remain pending");
+    require(send(session, 0, 0, false).isEmpty(), "second round emitted before its two-second interval");
   }
 
   private void openingBoss() {

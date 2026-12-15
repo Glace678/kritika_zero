@@ -55,14 +55,48 @@ public final class UniversalStageRegression {
       check.documents(output);
       check.references();
       check.timedMissions();
+      check.mazeRoutes();
+      check.scriptedObjects();
       StageListRegression.run(check.catalog, output, check::add);
       for (var stage : check.catalog.records()) {
         check.stage(stage);
       }
       check.rejectDrift();
+      check.sceneFallback();
       StageWaveRegression.run(check.catalog, check.dao);
       check.report(output);
     }
+  }
+
+  private void scriptedObjects() throws Exception {
+    long start = System.nanoTime();
+    var actions = dao.scriptedActions(connection);
+    sample("script_action_compile", System.nanoTime() - start);
+    require(actions.size() == 8, "unexpected scripted branches " + actions.size());
+    var stage = "RgEvent_SideCharacter2Tutorial01";
+    var guide = "Tutorial_GuideView";
+    var timings = Map.of(
+        "TutorialMove_SC2_01", 9_200_000_000L, "TutorialMove_SC2_02", 4_200_000_000L,
+        "TutorialSkillCombo_Sc2_01", 3_200_000_000L, "TutorialBossBattle_Sc2_01", 2_200_000_000L);
+    for (var item : timings.entrySet()) {
+      var program = actions.get(stage, "Sector01", guide, item.getKey());
+      require(program != null && program.nanos() == item.getValue() && program.rows().getLast() == 103025L,
+          "incorrect guide duration");
+      require(actions.get(stage, "Sector02", guide, item.getKey()) == null, "wrong sector");
+      add("script_guide_programs", 1);
+    }
+    for (int level : List.of(15, 30, 45, 65)) {
+      var event = actions.get("Event_Destruction_2015_" + level, "Sector01",
+          "Anniversary_Object_Order", "Order_Clear");
+      require(event != null && event.rows().equals(List.of(108659L, 108665L))
+          && event.nanos() == 3_200_000_000L, "invalid event object");
+      add("script_event_programs", 1);
+    }
+    require(StageActionCatalog.resolve(connection, "Action/Object/Region01/Tutorial_NpcCheck.xml",
+        "Tutorial_NpcPopUp01", "SelfDestroy") == null, "self-loop accepted");
+    require(StageActionCatalog.resolve(connection, "Action/Npc/Tutorial/Tutorial_GuideView.xml",
+        guide, "not_declared") == null, "unknown sequence accepted");
+    add("script_programs", actions.size());
   }
 
   private void report(Path output) throws Exception {
@@ -140,6 +174,64 @@ public final class UniversalStageRegression {
     }
   }
 
+  private void mazeRoutes() throws Exception {
+    var maze = catalog.references().maze();
+    var rules = maze.rules();
+    add("maze_rules", rules.ranks().size());
+    add("maze_kinds", rules.kinds().size());
+    var points = new java.util.HashSet<String>();
+    for (var rank : rules.ranks().values()) {
+      require(rank.points() != null && rank.points().value() > 0, "unresolved maze point");
+      points.add(rank.points().item());
+      if (rank.cost() > 0 && rank.cost() != rank.points().value()) {
+        add("maze_cost_differs_from_reward", 1);
+      }
+    }
+    add("maze_point_items", points.size());
+    var random = new Random(1459);
+    var keys = maze.steps().stream().sorted().toList();
+    for (int index = 0; index < maze.branches().size(); index++) {
+      int step = keys.get(index % keys.size());
+      long start = System.nanoTime();
+      var route = dao.verifiedMazeBranch(connection, step, index);
+      sample("maze_route_verification", System.nanoTime() - start);
+      var branch = maze.branches().get(index);
+      require(route.requirements().equals(rules.levels().get(step)), "maze ticket mismatch");
+      require(branch.boss().equals(route.next(maze.openingPoints(), random).id()), "maze boss gate");
+      require(branch.available().contains(route.next(maze.openingPoints() - 1, random).id()), "early boss");
+      require(route.choices().stream().noneMatch(area -> branch.excluded().contains(area.id())), "excluded");
+      long limit = maze.seconds() * 1_000_000_000L;
+      require(route.rewardRate(limit) == 1 && route.rewardRate(limit + 1) == rules.timeoutRate(), "maze time");
+      add("maze_scene_choices", route.choices().size());
+      add("maze_excluded", branch.excluded().size());
+    }
+    mazeRolls(maze, random);
+  }
+
+  private void mazeRolls(StageReferences.Maze maze, Random random) throws Exception {
+    var rules = maze.rules();
+    for (int invalid : new int[] {0, 101, 1000, 1021}) {
+      try {
+        dao.verifiedMazeBranch(connection, invalid, 0);
+        throw new AssertionError("invented maze step");
+      } catch (IllegalArgumentException expected) {
+        add("maze_rejected_steps", 1);
+      }
+    }
+    for (var key : maze.steps()) {
+      require(!rules.levels().get(key).items().isEmpty(), "missing ticket requirement");
+      var group = rules.drawGroup(random);
+      int spent = 0;
+      for (var draw : group) {
+        require(draw.rank().cost() > 0 && draw.rank().weight() > 0, "invalid sampled rank");
+        require(rules.buffs().containsAll(draw.buffs()), "unregistered maze buff");
+        spent = Math.addExact(spent, draw.rank().cost());
+      }
+      require(rules.budget().contains(spent), "maze budget");
+      add("maze_budget_draws", 1);
+    }
+  }
+
   private void timedMissions() {
     var missions = catalog.references().missions();
     require(missions.xmlRows() > 0 && missions.binaryRows() == missions.xmlRows(), "mission input coverage");
@@ -198,11 +290,35 @@ public final class UniversalStageRegression {
       if (unique) {
         initialTable(stage, area);
         portals(stage, area);
+        locationEvents(stage, area);
       }
       for (var pop : area.initial()) {
         initial(pop);
       }
       triggers(stage, area);
+    }
+  }
+
+  private void locationEvents(StageGraph stage, StageGraph.Sector area) throws Exception {
+    for (var event : area.locations()) {
+      add("location_events", 1);
+      double x = event.center().x();
+      double z = event.center().z();
+      long start = System.nanoTime();
+      var actors = dao.verifiedLocation(connection, stage.id(), area.id(), event, x, z);
+      sample("location_verification", System.nanoTime() - start);
+      require(actors.size() == event.actors().size() && !actors.isEmpty(), "missing event actors");
+      require(!event.contains(Double.NaN, z) && !event.contains(x, Double.POSITIVE_INFINITY), "nonfinite");
+      require(dao.verifiedLocation(connection, stage.id(), area.id(), event, x + event.range().x(), z)
+          .isEmpty(), "outside location");
+      require(dao.verifiedLocation(connection, stage.id(), area.id(), event, x, z - event.range().z())
+          .isEmpty(), "outside location Z");
+      for (int i = 0; i < actors.size(); i++) {
+        var data = WaveSpawner.buildCreateNpc(actors.get(i), i + 1, 77);
+        var actor = NpcSpawnCodec.decodeCreateNpc(data).value();
+        require(actor.ownerSerial() == 77 && actor.npcId().equals(event.actors().get(i).npc()), "event owner");
+        add("location_actor_frames", 1);
+      }
     }
   }
 
@@ -220,6 +336,12 @@ public final class UniversalStageRegression {
     add("registered_initial", rows.size());
     add("registered_sectors", 1);
     boolean usable = StageSegmentSynthesizer.canSynthesize(connection, dao, id, area.id());
+    boolean fallback = StageSegmentSynthesizer.businessScene(catalog, id, area.id());
+    require(fallback == (usable && stage.randomLimit() == 0), "unproven common-frame fallback");
+    add(fallback ? "verified_scene_fallback" : "blocked_scene_fallback", 1);
+    if (usable && stage.randomLimit() > 0) {
+      add("waiting_for_random_route", 1);
+    }
     if (!rows.isEmpty()) {
       require(usable, "nonempty sector excluded");
     } else {
@@ -231,6 +353,18 @@ public final class UniversalStageRegression {
       }
     }
     add(usable ? "usable_registered_sectors" : "unusable_registered_sectors", 1);
+  }
+
+  private void sceneFallback() {
+    require(StageSegmentSynthesizer.businessScene(catalog, "Ep01Stage01", null), "first-play entry lost");
+    require(!StageSegmentSynthesizer.requiresCapturedScene("Ep01Stage01"), "positive scene rejected");
+    require(!StageSegmentSynthesizer.businessScene(catalog, "Ep01Stage01", "Missing"), "invented sector");
+    require(!StageSegmentSynthesizer.businessScene(catalog, "NotRegistered", "Sector01"), "invented stage");
+    require(!StageSegmentSynthesizer.businessScene(catalog, "ParalleMaze_Rank", "Sector01"), "invented maze");
+    require(StageSegmentSynthesizer.requiresCapturedScene("NotRegistered"), "unbound legacy entry");
+    for (var id : catalog.ambiguousIds()) {
+      require(!StageSegmentSynthesizer.businessScene(catalog, id, "Sector01"), "ambiguous fallback");
+    }
   }
 
   private void initial(StageGraph.Population pop) throws Exception {
@@ -277,6 +411,10 @@ public final class UniversalStageRegression {
     var deps = area.dependencies();
     add("blocked_dag_triggers", deps.blocked().size());
     add("orphan_destroyed_ids", deps.missingDestroyedIds().size());
+    long confirmed = deps.edges().stream()
+        .filter(edge -> edge.source() == WaveDependencies.Source.LOCATION && !edge.killCounter()).count();
+    add("location_destroyed_edges", confirmed);
+    add("orphans_without_location_graph", deps.missingDestroyedIds().size() + confirmed);
     add("orphan_kill_ids", deps.missingKillIds().size());
     verifySequence(area);
     int scheduled = deps.layers().stream().mapToInt(List::size).sum();

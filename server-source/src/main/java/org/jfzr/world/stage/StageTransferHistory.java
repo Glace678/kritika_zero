@@ -33,12 +33,14 @@ public final class StageTransferHistory {
   }
 
   private LoadEnd pending;
+  private LoadEnd completion;
   private Crossing crossing;
   private boolean tail;
   private boolean actors;
 
   public void cancel() {
     pending = null;
+    completion = null;
     crossing = null;
     tail = false;
     actors = false;
@@ -85,6 +87,29 @@ public final class StageTransferHistory {
     }, Math.max(0L, delayMillis), TimeUnit.MILLISECONDS);
   }
 
+  /** 全员加载完成只属于这次房间与扇区；等待期间换图或重开时连同脚本计时一并撤销。 */
+  public void deferAllLoaded(Session session, long delayMillis, Runnable send) {
+    if (!owned(session)) {
+      return;
+    }
+    var marker = new LoadEnd(session, session.characterId(), session.playerSerial(), session.dungeonRunId(),
+        session.dungeonDifficulty(), session.currentStage(), session.combatSector());
+    var loaded = session.stageRoom().waves().onAllLoaded(session);
+    completion = marker;
+    session.channel().eventLoop().schedule(() -> {
+      if (completion != marker) {
+        return;
+      }
+      completion = null;
+      if (owned(session) && marker.current(session)) {
+        send.run();
+        if (owned(session) && marker.current(session)) {
+          loaded.run();
+        }
+      }
+    }, Math.max(0L, delayMillis), TimeUnit.MILLISECONDS);
+  }
+
   public void begin(
       Session session, String fromSector, String fromGate, StageInfoDao.Destination destination) {
     cancel();
@@ -124,9 +149,17 @@ public final class StageTransferHistory {
     }
   }
 
-  public Endpoint previous(Session session, String gate) {
+  public Endpoint confirmedTarget(Session session) {
     if (!matches(session) || !tail || !actors || session.pendingSectorName() != null
-        || session.pendingSectorTail() != null || !crossing.target().gate().equals(gate)) {
+        || session.pendingSectorTail() != null) {
+      return null;
+    }
+    return crossing.target();
+  }
+
+  public Endpoint previous(Session session, String gate) {
+    var target = confirmedTarget(session);
+    if (target == null || !target.gate().equals(gate)) {
       return null;
     }
     return crossing.origin();

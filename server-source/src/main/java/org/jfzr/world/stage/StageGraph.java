@@ -57,6 +57,22 @@ public record StageGraph(
     }
   }
 
+  public record LocationEffect(
+      String id, Point center, Point range, int users, int monsters, List<Population> actors) {
+    public LocationEffect {
+      actors = List.copyOf(actors);
+      if (id.isBlank() || users < 1 || monsters < 0 || range.x() <= 0 || range.z() <= 0 || actors.isEmpty()) {
+        throw new IllegalArgumentException("Invalid sector location effect");
+      }
+    }
+
+    /** 与 QuestSceneDao 一致，仅采用半幅内矩形；不能把一个位置判定当作多人同时到达。 */
+    public boolean contains(double x, double z) {
+      return users == 1 && Double.isFinite(x) && Double.isFinite(z)
+          && Math.abs(x - center.x()) <= range.x() / 2 && Math.abs(z - center.z()) <= range.z() / 2;
+    }
+  }
+
   public record Sector(
       String id,
       String map,
@@ -66,11 +82,20 @@ public record StageGraph(
       Map<String, Gate> gates,
       List<Population> initial,
       Map<Key, Trigger> triggers,
+      List<LocationEffect> locations,
       WaveDependencies dependencies) {
+    public Sector(
+        String id, String map, boolean boss, Double centerY, Vector escort,
+        Map<String, Gate> gates, List<Population> initial, Map<Key, Trigger> triggers,
+        WaveDependencies dependencies) {
+      this(id, map, boss, centerY, escort, gates, initial, triggers, List.of(), dependencies);
+    }
+
     public Sector {
       gates = ordered(gates);
       initial = List.copyOf(initial);
       triggers = ordered(triggers);
+      locations = List.copyOf(locations);
     }
 
     public Trigger trigger(int group, int info) {
@@ -78,9 +103,13 @@ public record StageGraph(
     }
 
     public boolean canStartWithWaves() {
+      return canStartWithWaves(Integer.MAX_VALUE);
+    }
+
+    public boolean canStartWithWaves(int maximum) {
       for (var trigger : triggers.values()) {
         if (trigger.key().info() == 0 && trigger.condition().canStartEmpty()
-            && trigger.hasCapacity(0, Integer.MAX_VALUE)) {
+            && trigger.hasCapacity(0, maximum)) {
           return true;
         }
       }

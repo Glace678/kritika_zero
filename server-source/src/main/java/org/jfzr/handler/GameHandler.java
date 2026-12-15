@@ -1464,8 +1464,9 @@ public final class GameHandler implements StageHandler {
   }
 
   private void onLocationConditionAchieve(Session clientSession, Packet packet) {
-    log.info(
-        "[Game] LocationConditionAchieve(0xD67A) 位置条件达成上报 len={}（无需应答，仅记录）", packet.bodyLength());
+    int confirmed = clientSession.stageRoom().waves().confirmedLocationCount(clientSession);
+    log.debug("[Game] 0xD67A 客户端提示 len={}，本区服务端已证实的位置事件数={}",
+        packet.bodyLength(), confirmed);
   }
 
   private void onRequestServerTime(Session clientSession, Packet packet) {
@@ -1570,6 +1571,7 @@ public final class GameHandler implements StageHandler {
           "[Game]   ★换区尾帧 #{}-#{} + #{}-#{} 已发 {} 帧（官方在 0xFE97 后 35ms 发）",
           new Object[] {sectorTail[0], sectorTail[1], sectorTail[2], sectorTail[3], number});
       clientSession.stageRoom().transfers().tailSent(clientSession);
+      clientSession.stageRoom().waves().serverLanding(this.ctx, clientSession);
       sentTail = true;
       String pendingReopenGate = clientSession.pendingReopenGate();
       if (pendingReopenGate != null
@@ -1793,6 +1795,7 @@ public final class GameHandler implements StageHandler {
       publishVillageTail(clientSession);
     } else {
       completeDungeonLoad(clientSession, packet, changedSector);
+      clientSession.stageRoom().waves().serverLanding(this.ctx, clientSession);
     }
     this.questSync.restore(clientSession);
   }
@@ -1853,22 +1856,12 @@ public final class GameHandler implements StageHandler {
       log.info("[Game]   \u8f6e1 \u5c3e\u6bb5\u5df2\u53d1\u8fc7\uff0c\u8df3\u8fc7");
     }
 
-    clientSession
-        .channel()
-        .eventLoop()
-        .schedule(
-            () -> {
-              if (clientSession.channel().isActive()) {
-                byte[] allLoadEndBody = buildAllLoadEndBody();
-                this.ctx.sendPacket(clientSession, new Packet(5623, allLoadEndBody));
-                MonsterLootSync.restore(this.ctx, clientSession);
-                log.info(
-                    "[Game]   ★已回 0x15F7 AllLoadEnd ({}B) —— 客户端应写 100 并切页进图",
-                    allLoadEndBody.length);
-              }
-            },
-            50L,
-            TimeUnit.MILLISECONDS);
+    clientSession.stageRoom().transfers().deferAllLoaded(clientSession, 50L, () -> {
+      byte[] allLoadEndBody = buildAllLoadEndBody();
+      this.ctx.sendPacket(clientSession, new Packet(5623, allLoadEndBody));
+      MonsterLootSync.restore(this.ctx, clientSession);
+      log.info("[Game] 已回 0x15F7 AllLoadEnd ({}B)", allLoadEndBody.length);
+    });
     log.info(
         "[Game]   0x9033 ActorsLoaded \u5df2\u6536 \u21d2 \u6392\u7a0b 0x15F7"
             + " AllLoadEnd\uff08+{}ms\uff09",
@@ -2765,21 +2758,15 @@ public final class GameHandler implements StageHandler {
 
   private int[] synthesizedSegment(
       Session clientSession, String stageId, String segmentKind) {
-    if (stageId != null && !stageId.isBlank()) {
-      if (!StageSegmentSynthesizer.requiresCapturedScene(stageId)) {
-        if ("data".equals(segmentKind)) {
-          return StageSegmentSynthesizer.dataFrames();
-        }
-
-        if ("actor".equals(segmentKind)) {
-          return StageSegmentSynthesizer.actorFrames();
-        }
-      }
-
-      return null;
-    } else {
+    if (clientSession == null || !Objects.equals(stageId, clientSession.currentStage())
+        || !StageSegmentSynthesizer.businessScene(
+            this.ctx.stageInfos().catalog(), stageId, clientSession.combatSector())) {
       return null;
     }
+    if ("data".equals(segmentKind)) {
+      return StageSegmentSynthesizer.dataFrames();
+    }
+    return "actor".equals(segmentKind) ? StageSegmentSynthesizer.actorFrames() : null;
   }
 
   private StageInfoDao.Segment stageSeg(Session clientSession, String segmentKind) {
