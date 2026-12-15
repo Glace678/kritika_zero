@@ -23,6 +23,7 @@ DEBT = re.compile(
 PRODUCTION = {
     "server-source/src/main/java", "kritika_client_toolkit", "native_runtime_bridge",
     "engine_physics_next", "gm_app", "model_viewer_upgrade", "vfx_engine_next", "zenith",
+    "kritika_test/tools", "cross_platform_runtimes",
 }
 
 

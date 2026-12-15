@@ -2513,7 +2513,7 @@ public final class GameHandler implements StageHandler {
       var snapshot =
           roleBusinessFrames.snapshot(
               clientSession.account(), inputCharacter, clientSession.villageEntry());
-      byte[] body = roleBusinessFrames.scenePlayer(snapshot, scene).body();
+      byte[] body = roleBusinessFrames.scenePlayer(snapshot, scene, clientSession).body();
       if (!org.jfzr.gateway.SceneOwnership.matches(scene.actorSerial(), body)) {
         log.warn("[Game] 0x1DD9 refused: encoded serial does not match room owner");
         return null;
@@ -2943,7 +2943,7 @@ public final class GameHandler implements StageHandler {
       CharacterDao.Character currentCharacter =
           this.ctx.characters().findByLoginAndName(clientSession.account(), currentFirstWString);
       if (currentCharacter != null) {
-        clientSession.characterId((int) currentCharacter.id());
+        clientSession.selectCharacter(currentCharacter);
         this.ctx
             .classSkills()
             .ensureInitialSkills(

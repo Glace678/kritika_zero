@@ -182,19 +182,30 @@ public final class StageRoomIntegrationRegression {
     require(db.statementCacheHits() == before, "control unexpectedly reused Netty statements");
     var group = new DefaultEventLoopGroup(1);
     var loop = group.next();
+    var afterLeaseCleanup = new java.util.concurrent.CountDownLatch(1);
     try {
       loop.submit(() -> {
         require(loop.inEventLoop() && ThreadExecutorMap.currentExecutor() == loop, "worker not bound");
-        measureOpening("loop_");
+        var previous = StageDispatchSampler.target;
+        try {
+          StageDispatchSampler.target = Thread.currentThread();
+          measureOpening("loop_");
+        } finally {
+          StageDispatchSampler.target = previous;
+        }
       }).get(90, TimeUnit.SECONDS);
       long hits = db.statementCacheHits() - before;
       require(hits > 0 && db.openLeaseCounts()[0] == 0, "missing reuse or open lease on worker");
+      // shutdown Future 的完成可能早于已登记的终止监听器执行。排在数据库清理监听器之后等待同一事件。
+      loop.terminationFuture().addListener(done -> afterLeaseCleanup.countDown());
       System.out.println("EXECUTOR_COMPARISON profiles=2 requests_per_profile=16 statement_hits=" + hits);
     } finally {
       group.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
     }
+    require(afterLeaseCleanup.await(5, TimeUnit.SECONDS), "executor cleanup listener timed out");
     int[] leases = db.openLeaseCounts();
-    require(leases[0] == 0 && leases[1] == 0 && leases[2] == 0, "executor left stale database state");
+    require(leases[0] == 0 && leases[1] == 0 && leases[2] == 0,
+        "executor left stale database state " + java.util.Arrays.toString(leases));
   }
 
   private void measureOpening(String profile) {

@@ -61,6 +61,7 @@ public final class StageReferences {
   }
 
   private final Map<String, Identity> binary = new LinkedHashMap<>();
+  private final Map<SectorId, StageListWaves> binaryWaves = new LinkedHashMap<>();
   private final Map<SectorId, Timing> times = new LinkedHashMap<>();
   private final Map<Gold, StageGraph.Point> gold = new LinkedHashMap<>();
   private final Map<String, Map<String, Double>> difficulties = new LinkedHashMap<>();
@@ -189,6 +190,10 @@ public final class StageReferences {
       while (rows.next()) {
         var item = StageListReader.read(rows.getLong(1), rows.getBytes(2));
         putUnique(binary, item.id(), item);
+        for (var area : item.graph().sectors().values()) {
+          var key = new SectorId(item.id(), area.id());
+          putUnique(binaryWaves, key, StageListWaves.compile(area));
+        }
       }
     }
   }
@@ -205,6 +210,10 @@ public final class StageReferences {
 
   public Map<String, Identity> binary() {
     return java.util.Collections.unmodifiableMap(binary);
+  }
+
+  public StageListWaves nativeWaves(String stage, String sector) {
+    return binaryWaves.get(new SectorId(stage, sector));
   }
 
   public Map<SectorId, Timing> times() {

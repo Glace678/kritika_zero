@@ -68,13 +68,24 @@ final class StageListRegression {
       count.accept("native_infos", group.entries().size());
       group.entries().forEach(this::waves);
     }
+    var index = catalog.references().nativeWaves(stage, area.id());
+    var dag = index.dependencies();
+    var reachable = dag.layers().stream().mapToInt(java.util.List::size).sum();
+    UniversalStageRegression.require(reachable + dag.blocked().size() == index.infos().size(),
+        "native trigger not accounted for");
+    count.accept("native_trigger_reachable", reachable);
+    count.accept("native_trigger_blocked", dag.blocked().size());
+    count.accept("native_trigger_missing_ids", dag.missingDestroyedIds().size() + dag.missingKillIds().size());
+    dag.edges().forEach(edge -> count.accept("native_edge_" + edge.source(), 1));
     if (catalog.ambiguousIds().contains(stage)) {
       count.accept("native_ambiguous_sectors", 1);
+      count.accept("native_ambiguous_triggers", index.infos().size());
       return;
     }
     var xml = catalog.sector(stage, area.id());
     if (xml == null) {
       count.accept("native_only_sectors", 1);
+      count.accept("native_only_triggers", index.infos().size());
       return;
     }
     count.accept("native_common_sectors", 1);
@@ -84,6 +95,29 @@ final class StageListRegression {
     compare("initial_ids", area.initial().stream().map(StageListGraph.Actor::npc).toList()
         .equals(xml.initial().stream().map(StageGraph.Population::npc).toList()));
     compare("wave_ids", sameWaves(area, xml));
+    for (var key : index.infos().keySet()) {
+      var trigger = xml.triggers().get(key);
+      boolean match = index.matches(trigger);
+      compare("whole_trigger", match);
+      if (match) {
+        triggerNegative(index, trigger);
+      }
+    }
+  }
+
+  private void triggerNegative(StageListWaves index, StageGraph.Trigger source) {
+    var flipped = new StageGraph.Trigger(source.key(), source.repeats(), source.intervalNanos(),
+        !source.ignoreSectorLimit(), source.ignoreCountSafetyLock(), source.withoutReplacement(),
+        source.condition(), source.pools());
+    var changed = new java.util.ArrayList<>(source.pools());
+    var original = changed.getFirst();
+    changed.set(0, new StageGraph.Pool(original.weight() * 1.25, original.population()));
+    var alternate = new StageGraph.Trigger(source.key(), source.repeats(), source.intervalNanos(),
+        source.ignoreSectorLimit(), source.ignoreCountSafetyLock(), source.withoutReplacement(),
+        source.condition(), changed);
+    UniversalStageRegression.require(!index.matches(flipped) && !index.matches(alternate),
+        "same NPC names incorrectly masked a changed flag or weight");
+    count.accept("native_trigger_negatives", 2);
   }
 
   private void waves(StageListGraph.Info entry) {

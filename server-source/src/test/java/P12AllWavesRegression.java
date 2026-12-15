@@ -1,3 +1,8 @@
+// 【模块职责】在临时库验证 P12 的 482 条历史路由及目录权限、会话、道具和 SDB 硬边界。
+// 【上游入口与下游输出】main 创建隔离 Database 和 Session；逐条调用 verifyAll482Routes 等测试，输出断言总数。
+// 【线程模型与不变量】每组测试独占临时库，异步消息在关闭会话与事件循环前必须可回收；不读取玩家存档。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改路由或好友权限时补正反两例，以 java -ea P12AllWavesRegression 复查事件和计数。
+
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioSocketChannel;

@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】将所属角色和场景快照编码为业务协议，区分角色当前资源与面板上限。
+ * 【上游入口与下游输出】角色选择、换区和回城调用；本人 0x1DD9 仅使用已绑定连接的 MP。
+ * 【线程模型与不变量】实际余额由连接事件循环维护；编码只读，不回填战斗值或存档。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】复核 0、首次入场、换角色、换账号与重登；不得混用角色和场景序号。
+ */
 package org.jfzr.protocol;
 
 import java.sql.Connection;
@@ -487,8 +493,26 @@ public final class RoleBusinessFrames {
 
   public Packet scenePlayer(
       RoleBusinessFrames.Snapshot inputSnapshot, RoleBusinessFrames.Scene inputScene) {
+    return encodeScenePlayer(inputSnapshot, inputScene, maximum(inputSnapshot, "MaxMp"));
+  }
+
+  /** Only the owning connection can provide current MP; status MaxMp remains the panel cap. */
+  public Packet scenePlayer(Snapshot snapshot, Scene scene, Session owner) {
+    double current = owner.sceneMp(snapshot.account(), snapshot.character(), scene.actorSerial());
+    return encodeScenePlayer(snapshot, scene, displayedMp(current, maximum(snapshot, "MaxMp")));
+  }
+
+  static long displayedMp(double current, long cap) {
+    if (cap < 0 || cap > Integer.MAX_VALUE || !Double.isFinite(current)
+        || (current < 0.0 && current != -1.0)) {
+      throw new IllegalArgumentException("Invalid scene MP");
+    }
+    return current == -1.0 ? cap : (long) Math.min(current, cap);
+  }
+
+  private Packet encodeScenePlayer(Snapshot inputSnapshot, Scene inputScene, long currentMp) {
     Map<String, Object> lookup = new LinkedHashMap<>();
-    putScenePose(lookup, inputSnapshot, inputScene);
+    putScenePose(lookup, inputSnapshot, inputScene, currentMp);
     putSceneProgression(lookup, inputSnapshot, inputScene);
 
     Map currentLookup = this.businessStatuses(inputSnapshot);
@@ -525,7 +549,8 @@ public final class RoleBusinessFrames {
     return new Packet(7641, RoleScenePlayerNativeCodec.encode(localLookup));
   }
 
-  private void putScenePose(Map<String, Object> lookup, Snapshot inputSnapshot, Scene inputScene) {
+  private void putScenePose(
+      Map<String, Object> lookup, Snapshot inputSnapshot, Scene inputScene, long currentMp) {
     lookup.putAll(
         m(
             "Serial",
@@ -563,7 +588,7 @@ public final class RoleBusinessFrames {
             "IsDead",
             0L,
             "Mp",
-            maximum(inputSnapshot, "MaxMp"),
+            currentMp,
             "MaxMp",
             maximum(inputSnapshot, "MaxMp")));
   }

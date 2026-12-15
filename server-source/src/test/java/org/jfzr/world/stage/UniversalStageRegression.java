@@ -59,6 +59,7 @@ public final class UniversalStageRegression {
       check.scriptedObjects();
       StageFailureRegression.run(check.catalog, check::add);
       StageListRegression.run(check.catalog, output, check::add);
+      StageGaugeRegression.run(output, check::add);
       for (var stage : check.catalog.records()) {
         check.stage(stage);
       }

@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】按房间的难度和数据库绑定权威韧性定义，仅共享内容一致的 NPC 静态 XML 解析结果。
+ * 【上游入口与下游输出】ToughnessEngine.configure 新建房间视图，注册 NPC 时先查本库身份和覆盖表。
+ * 【线程模型与不变量】弱键对应当前资源根，值不反向引用数据库；全局锁内不访问文件或数据库。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】别共享角色、目标或查询结果。切换库、根或内容后跑 StageGaugeRegression。
+ */
 package org.jfzr.combat;
 
 import java.nio.file.*;
@@ -9,6 +15,13 @@ import org.w3c.dom.Element;
 
 /** Read-only SDB definitions. UI gauge icons are NOT evidence of combat damage coefficients. */
 final class ToughnessCatalog {
+  private record Definition(String digest, Map<String, Map<String, String>> statuses) {}
+
+  private record Shared(Path root, ConcurrentHashMap<Path, Definition> definitions) {}
+
+  private static final Map<Database, Shared> ACTIVE = new WeakHashMap<>();
+  private final Shared shared;
+  private final Database owner;
   private final Path root;
   private final Map<Integer, Double> units;
   private final Set<String> armorTypes;
@@ -17,8 +30,17 @@ final class ToughnessCatalog {
   private final Map<String, Map<String, String>> npcs = new ConcurrentHashMap<>();
 
   ToughnessCatalog(Path resource) {
-    root = resource.toAbsolutePath().normalize().resolve("Common/Database");
+    this(null, resource);
+  }
+
+  ToughnessCatalog(Database db, Path resource) {
+    owner = db;
     try {
+      Path base = resource.toRealPath();
+      root = base.resolve("Common/Database").toRealPath();
+      if (!root.startsWith(base)) {
+        throw new IllegalArgumentException("Toughness definitions escape resource root");
+      }
       Map<Integer, Double> levels = new TreeMap<>();
       var table = CombatXml.load(root.resolve("NpcGaugeUnitValueByLevelInfo.xml"));
       var list = table.getElementsByTagName("item");
@@ -56,8 +78,23 @@ final class ToughnessCatalog {
         }
       }
       iconBounds = Map.copyOf(icons);
+      shared = bind(db, root);
     } catch (Exception ex) {
       throw new IllegalStateException("Invalid toughness SDB", ex);
+    }
+  }
+
+  private static Shared bind(Database db, Path root) {
+    if (db == null) {
+      return new Shared(root, new ConcurrentHashMap<>());
+    }
+    synchronized (ACTIVE) {
+      Shared current = ACTIVE.get(db);
+      if (current == null || !current.root().equals(root)) {
+        current = new Shared(root, new ConcurrentHashMap<>());
+        ACTIVE.put(db, current);
+      }
+      return current;
     }
   }
 
@@ -87,6 +124,12 @@ final class ToughnessCatalog {
   }
 
   Map<String, String> npc(Database db, String id) {
+    if (owner == null) {
+      return loadNpc(db, id);
+    }
+    if (db != owner) {
+      throw new IllegalArgumentException("Toughness catalog belongs to another database");
+    }
     return npcs.computeIfAbsent(id, key -> loadNpc(db, key));
   }
 
@@ -126,7 +169,7 @@ final class ToughnessCatalog {
     Map<String, String> result =
         new LinkedHashMap<>(
             files
-                .computeIfAbsent(path, ToughnessCatalog::readStatuses)
+                .computeIfAbsent(path, this::verifiedStatuses)
                 .getOrDefault(base, Map.of()));
     if (variant != null && variantSource != null) {
       Path overlay = root.resolve(variantSource).normalize();
@@ -136,10 +179,52 @@ final class ToughnessCatalog {
 
       result.putAll(
           files
-              .computeIfAbsent(overlay, ToughnessCatalog::readStatuses)
+              .computeIfAbsent(overlay, this::verifiedStatuses)
               .getOrDefault(variant, Map.of()));
     }
     return Map.copyOf(result);
+  }
+
+  private Map<String, Map<String, String>> verifiedStatuses(Path path) {
+    try {
+      Path source = path.toRealPath();
+      if (!source.startsWith(root)) {
+        throw new IllegalArgumentException("Resolved NPC definition escapes resource root");
+      }
+      // 每房每文件只核对一次内容；即使替换后保持了原大小、时间戳，也不复用旧版。
+      String stamp = digest(source);
+      var prior = shared.definitions().get(source);
+      if (prior != null && stamp.equals(prior.digest())) {
+        return prior.statuses();
+      }
+      return shared.definitions().compute(source, (file, old) -> refresh(file, stamp, old)).statuses();
+    } catch (java.io.IOException ex) {
+      throw new IllegalStateException("Cannot resolve NPC definition", ex);
+    }
+  }
+
+  private static Definition refresh(Path source, String stamp, Definition previous) {
+    if (previous != null && stamp.equals(previous.digest())) {
+      return previous;
+    }
+    var statuses = readStatuses(source);
+    if (!stamp.equals(digest(source))) {
+      throw new IllegalStateException("NPC definition changed during parse");
+    }
+    return new Definition(stamp, statuses);
+  }
+
+  private static String digest(Path source) {
+    try (var stream = Files.newInputStream(source)) {
+      var hash = java.security.MessageDigest.getInstance("SHA-256");
+      byte[] block = new byte[16 * 1024];
+      for (int size = stream.read(block); size != -1; size = stream.read(block)) {
+        hash.update(block, 0, size);
+      }
+      return HexFormat.of().formatHex(hash.digest());
+    } catch (java.io.IOException | java.security.NoSuchAlgorithmException ex) {
+      throw new IllegalStateException("Cannot verify NPC definition", ex);
+    }
   }
 
   private static Map<String, Map<String, String>> readStatuses(Path path) {

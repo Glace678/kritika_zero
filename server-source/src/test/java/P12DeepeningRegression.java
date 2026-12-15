@@ -1,3 +1,8 @@
+// 【模块职责】验证 P12 原生物品帧位掩码、多人交易及旧存档同步开关的回滚语义。
+// 【上游入口与下游输出】main 送入合法与截断帧；使用临时种子库验证 UID、货币与背包变化，输出断言计数。
+// 【线程模型与不变量】并发事件循环独立关闭；主账失败时从库、背包和余额不能残留部分写入。
+// 【安全修改指南（供人类与轻量 AI 阅读）】协议变化时先比对旧线序，再用 java -ea P12DeepeningRegression 复查满包、失败及重试。
+
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.nio.NioIoHandler;

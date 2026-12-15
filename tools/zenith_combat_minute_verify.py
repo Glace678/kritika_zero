@@ -25,24 +25,189 @@ SECOND = 1_000_000_000
 
 
 def target_flags(root):
+    from zenith_combat_catalog import Resources
+    from zenith_combat_frames import extra_skill_fields
     db = root / "runs/static-only.db"
+    resources = Resources(root / "runtime/Resource/Common/Database")
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as source:
-        return dict(source.execute("SELECT Id, NeedTarget FROM Skill WHERE src_file LIKE 'Skill/%'"))
+        skills = extra_skill_fields(resources, source)
+        rows = source.execute("""SELECT Id,SkillDetailInfo_ConsumeMp FROM Skill
+                                 WHERE src_file LIKE 'Skill/%'""")
+        for name, raw in rows:
+            skills[name]["mana_raw"] = raw
+        return skills
+
+
+def verify_entities(root, run):
+    db = root / "runs/static-only.db"
+    allowed, origins = {}, {}
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as source:
+        for role in run["roles"]:
+            verify_spawns(role, allowed, origins, source)
+    return allowed
+
+
+def verify_spawns(role, allowed, origins, source):
+    for event in role["spawns"]:
+        npc = event["npc"]
+        if npc not in allowed:
+            allowed[npc] = is_hostile(source, npc)
+        require(event["hostile"] == (allowed[npc] and event["born"] > 0), "untrusted target")
+        if event["kind"] == "pop":
+            room = role["stage"], event["sector"]
+            if room not in origins:
+                origins[room] = spawn_slots(source, room)
+            require(origins[room].get(event["slot"]) == npc, "spawn name differs from sector")
+
+
+def spawn_slots(source, room):
+    sql = """SELECT CAST(p._ordinal AS INTEGER),p.NpcId FROM PopInfo p
+             JOIN Sector s ON p._parent_row_id=s.row_id
+             JOIN StageInfo t ON s._parent_row_id=t.row_id
+             WHERE t.Id=? AND s.Id=? AND p._parent_type='Apple::Sdb::Sector'"""
+    pairs = source.execute(sql, room).fetchall()
+    mapped = dict(pairs)
+    require(len(mapped) == len(pairs), "ambiguous spawn slot")
+    return mapped
+
+
+def is_hostile(source, npc):
+    sql = """SELECT RaceId,Ignorable,AiScript,HpGaugeLine FROM (
+               SELECT n.RaceId,n.Ignorable,n.AiScript,n.HpGaugeLine,0 AS priority,n.row_id
+               FROM Npc n WHERE n.Id=?
+               UNION ALL
+               SELECT n.RaceId,COALESCE(a.Ignorable,n.Ignorable),n.AiScript,n.HpGaugeLine,1 AS priority,n.row_id
+               FROM NamedNpc a JOIN Npc n ON n.Id=a.BaseNpcId WHERE a.Id=?
+             ) ORDER BY priority,row_id LIMIT 1"""
+    row = source.execute(sql, (npc, npc)).fetchone()
+    require(row, "NPC definition not found")
+    race, ignored, script, gauge = row
+    return (race != "Destructibleobject" and str(ignored).lower() not in ("1", "true")
+            and (script not in ("AI_Dummy", "AI_Object") or bool(gauge)))
+
+
+def zero_or_conditional(role, catalog, flags):
+    free = {}
+    scripts = {}
+    for entry in role["casts"]:
+        key = entry["skill"]
+        fields = flags[key]
+        raw = fields["mana_raw"]
+        require(float(raw) == catalog["skills"][key]["mana"], "static cost differs")
+        if entry["projected_cost"] == 0:
+            require(float(raw) == 0, "unexplained zero-cost acknowledgement")
+            free[key] = dict(source=catalog["skills"][key]["file"], consume_mp=raw)
+        if fields["SkillActivateCondition/Enable"].lower() == "true":
+            scripts[key] = fields["SkillActivateCondition/ScriptFuncName"]
+    return dict(zero_cost_sources=free, script_conditions_not_evaluated=scripts)
+
+
+def verify_targeting(role):
+    remaining = [item["born"] for item in role["spawns"]]
+    for cast in role["casts"]:
+        room = cast["sector"]
+        choices = []
+        for index, event in enumerate(role["spawns"]):
+            if event["sector"] != room or not event["hostile"] or event["at_ns"] > cast["sent_ns"]:
+                continue
+            if remaining[index] > 0:
+                choices.append((remaining[index], -event["actor"], index))
+        require(len(choices) == cast["target_count"], "unexplained target count")
+        require(bool(choices) == cast["target_requested"] == ("contact" in cast), "invented target")
+        if choices:
+            _, _, selected = max(choices)
+            require(selected == cast["contact"]["birth"], "not highest HP among visible enemies")
+            remaining[selected] = cast["contact"]["after"]
+
+
+def verify_progression(role):
+    from gameplay_e2e import wstr
+    requests = role["requests"]
+    waves = [e for e in role["events"] if "wave_request" in e]
+    starts = 1 if role["number"] == 26 else 0
+    list_wave = [event for event in requests if event["opcode"] == "0x59cb"]
+    require(len(list_wave) == len(waves) + starts, "unpaired wave request")
+    for record, command in zip(waves, list_wave[starts:], strict=True):
+        body = bytes.fromhex(record["wave_request"])
+        require(len(body) == 8 and digest(body) == command["payload_sha256"], "wave payload changed")
+        require(record["opcode"] == "0xf8ec" and record["payload"] == record["wave_request"],
+                "wave reply differs")
+    keys = [event for event in role["events"] if "gate_request" in event]
+    transfers = [event for event in requests if event["opcode"] == "0xd753"]
+    sectors = role["sectors"]
+    require(len(keys) == len(transfers) == len(sectors) - 1 and sectors[0]["id"] == "Sector01",
+            "incorrect sector history")
+    for index, (move, command) in enumerate(zip(keys, transfers, strict=True)):
+        origin = sectors[index]["at_ns"]
+        gate = move["gate_request"]
+        require(command["payload_sha256"] == digest(wstr(gate)) and move["confirmed"], "wrong gate")
+        require(move["destination"] == sectors[index + 1]["id"], "wrong destination")
+        request = command["sent_ns"]
+        require(any("gate" in e and origin <= e["at_ns"] < request for e in role["events"]),
+                "sector transfer without gate")
+    return dict(waves_admitted=len(list_wave), transitions=len(transfers))
+
+
+def verify_window(role):
+    events = role["events"]
+    settlement = [x["at_ns"] for x in events if x.get("settled")]
+    last = role["casts"][-1]
+    if settlement:
+        require(last["sent_ns"] < min(settlement) <= role["end_ns"], "input after settlement")
+    tail = role["end_ns"] - last["ack_ns"]
+    contacts = [cast["contact"] for cast in role["casts"] if "contact" in cast]
+    require(all(hit["received_ns"] <= role["end_ns"] for hit in contacts), "post-window HP")
+    for earlier, later in zip(role["casts"], role["casts"][1:]):
+        ready = earlier["ack_ns"] + 2 * SECOND
+        received = earlier.get("contact", {}).get("received_ns", earlier["ack_ns"])
+        require(later["sent_ns"] >= ready and later["sent_ns"] > received, "overlap or unsafely short spacing")
+    return dict(settled=bool(settlement), tail_after_last_mp_ns=tail, last_hp_ms=(
+                (contacts[-1]["received_ns"] - role["begin_ns"]) / 1e6 if contacts else None))
+
+
+def verify_entrance(role):
+    if role["number"] != 26:
+        return
+    evidence = role["entrance"]
+    definition = evidence["definition"]
+    delay = definition["action_seconds"] + definition["next_seconds"]
+    require(definition["guide"] == definition["first_wave_condition"] == "Tutorial_GuideView"
+            and definition["next_action"] == "SelfDestroy" and abs(delay - 9.2) < 1e-8, "guide changed")
+    require(not evidence["spontaneous_hp"] and evidence["observed_ns"] >= round(delay * SECOND), "guide wait")
+    request = evidence["first_request"]
+    require(request == "00" * 8 and evidence["first_reply"] == dict(opcode="0xf8ec", payload=request),
+            "unconfirmed opening")
+    initial = [spawn for spawn in role["spawns"] if spawn["at_ns"] <= role["begin_ns"]]
+    require(sum(item["hostile"] for item in initial) == evidence["eligible"] > 0, "invalid wave size")
+    require(evidence["wave_packets"] == [item["raw"] for item in initial if item["kind"] == "wave"],
+            "unexpected opening enemies")
+    command = next(row for row in role["requests"] if row["opcode"] == "0x59cb")
+    require(command["payload_sha256"] == digest(bytes.fromhex(request))
+            and role["stage_ns"] + evidence["observed_ns"] <= command["sent_ns"] < role["begin_ns"],
+            "premature opening request")
 
 
 def positive_panel(role):
     needed = ("MaxMp", "MaxHp", "AttackPower", "AttackSpeed")
     fields = {}
+    maxima = []
+    initial = False
     for data in role["panel_raw"]:
         raw = bytes.fromhex(data)
         owner, group, array, size = struct.unpack_from("<IHHI", raw)
         require((owner, group, array, len(raw)) == (role["serial"], 18230, 52878, 12 + 12 * size),
                 "panel not owned or truncated")
-        fields.update(struct.iter_unpack("<Id", raw[12:]))
+        changes = dict(struct.iter_unpack("<Id", raw[12:]))
+        fields.update(changes)
+        maximum = changes.get(sdbm("maxmp"))
+        if maximum is not None and (not maxima or maximum != maxima[-1]):
+            maxima.append(maximum)
         if all(fields.get(sdbm(key.lower())) == role["panel"][key] for key in needed):
             require(all(role["panel"][key] > 0 for key in needed), "missing combat stat")
-            return
-    raise ValueError("initial displayed stats missing")
+            initial = True
+    require(initial, "initial displayed stats missing")
+    recorded = [role["panel"]["MaxMp"]] + [e["maximum"] for e in role["events"] if "maximum" in e]
+    require(maxima == recorded, "maximum MP changed without a corresponding 0x221A")
 
 
 def check_births(role):
@@ -97,7 +262,7 @@ def verify_cast(role, sample, command, catalog, needs, cooldowns):
     require(skill in catalog["classes"][number]["candidates"] and 0 < sample["level"] <= declared["maximum"],
             "skill not available to actor")
     require([skill, sample["level"], sample["source"]] in role["learned"], "skill not learned")
-    require(sample["target_requested"] or needs[skill] == "false", "missing mandatory target")
+    require(sample["target_requested"] or needs[skill]["NeedTarget"] == "false", "missing mandatory target")
     data = struct.pack("<IHHIHf", sdbm(skill), op_hash16("Param"), op_hash16("associative_array"), 0, 0, 0.)
     require(bytes.fromhex(sample["request"]) == data and command["payload_sha256"] == digest(data),
             "unsigned evidence pairing mismatch")
@@ -173,6 +338,7 @@ def check_minute(role, catalog, equipment, flags, owner_hits):
     require(role["stage_ns"] <= role["begin_ns"] and role["end_ns"] <= role["finished_ns"], "bad endpoints")
     span = role["end_ns"] - role["begin_ns"]
     require(span >= 60 * SECOND, "shortened observation window")
+    verify_entrance(role)
     check_actor(role, catalog, equipment)
     gear = check_gear(role, equipment)
     positive_panel(role)
@@ -180,12 +346,16 @@ def check_minute(role, catalog, equipment, flags, owner_hits):
     require(len(commands) > 0 and len(commands) == len(role["casts"]), "missing input or response")
     mana = observe_mana(role, commands, catalog, flags)
     hp = observe_hp(role, owner_hits)
+    verify_targeting(role)
+    gates = verify_progression(role)
+    timing = verify_window(role)
+    notes = zero_or_conditional(role, catalog, flags)
     return dict(number=role["number"], code=role["code"], path=role["path"], starter_row=gear["row"],
                 level=role["role_level"], attack=role["panel"]["AttackPower"], duration_ns=span,
                 first_ms=(commands[0]["sent_ns"] - role["begin_ns"]) / 1e6,
                 last_ms=(commands[-1]["sent_ns"] - role["begin_ns"]) / 1e6,
                 stage=role["stage"], sectors=[x["id"] for x in role["sectors"]], inputs=len(commands),
-                events=role["events"], stops=role["stops"], **mana, **hp)
+                events=role["events"], stops=role["stops"], **timing, **gates, **notes, **mana, **hp)
 
 
 def validate(run, catalog, equipment, flags):
@@ -193,6 +363,8 @@ def validate(run, catalog, equipment, flags):
     require(not run["rejections"] and not any(n for k, n in run["alerts"].items() if k != " WARN "),
             "server refusal or exception")
     roles = run["roles"]
+    require(0 < len(roles) == len(set(run["keys"])) and set(run["keys"]) <= set(catalog["classes"]),
+            "empty, duplicate or unknown class")
     require(sorted(run["keys"]) == [item["number"] for item in roles], "roster mismatch")
     by_owner = defaultdict(list)
     for hit in run["hits"]:
@@ -208,12 +380,86 @@ def validate(run, catalog, equipment, flags):
     for field in ("inputs", "confirmed", "paid", "free", "debits", "hp_receipts", "hp_decreases",
                   "actual_hp_loss", "wire_hp_loss", "server_amount_including_overkill", "air_casts"):
         totals[field] = sum(row[field] for row in result)
-    return dict(count=len(result), roles=result, totals=totals,
+    scripts = set()
+    for row in result:
+        scripts.update(row["script_conditions_not_evaluated"])
+    script_uses = sum(sum(row["paid_skills"].get(name, 0) + row["zero_cost_skills"].get(name, 0)
+                          for name in scripts) for row in result)
+    return dict(count=len(result), roles=result, totals=totals, full_roster=len(roles) == 32,
+                settled=sum(row["settled"] for row in result),
+                observed_no_cost_only=[row["number"] for row in result if not row["paid"]],
+                unverified_script_skills=sorted(set(scripts)), unverified_script_inputs=script_uses,
+                last_input_ms_range=[min(r["last_ms"] for r in result), max(r["last_ms"] for r in result)],
+                rejections=run["rejections"], unconfirmed=sum(len(r["unconfirmed"]) for r in roles),
                 partitions=dict(Counter(row["path"] for row in result)),
                 shortest_ns=min(row["duration_ns"] for row in result),
                 longest_ns=max(row["duration_ns"] for row in result),
                 largest_target=max(row["maximum_target_hp"] for row in result),
                 interpretation="independent tutorial observation windows, not continuous rotation or boss DPS")
+
+
+def corruptions(run):
+    role = run["roles"][0]
+    cast0 = role["casts"][0]
+    first = ("roles", 0)
+    sample = first + ("casts", 0)
+    contact = sample + ("contact",)
+    yield "window_under_sixty_seconds", first + ("end_ns",), role["begin_ns"] + 60 * SECOND - 1
+    yield "cast_not_authorized", first + ("learned",), []
+    yield "duplicated_roster", ("keys",), run["keys"] + [role["number"]]
+    yield "post_window_contact", contact + ("received_ns",), role["end_ns"] + 1
+    yield "unobserved_reference", sample + ("baseline",), "prior_ack"
+    yield "false_mp_replenishment", sample + ("before",), cast0["before"] + 1
+    yield "unmatched_zero_cost", sample + ("projected_cost",), cast0["projected_cost"] + 1
+    yield "invalid_mp_receipt", sample + ("reply",), "00" * 24
+    yield "different_skill_request", sample + ("request",), "00" * 18
+    yield "changed_target_hp", contact + ("after",), cast0["contact"]["after"] + 1
+    yield "wrong_damage_actor", ("hits", 0, "serial"), -1
+    yield "missing_damage_trace", ("hits",), run["hits"][:-1]
+    yield "unconfirmed_skill", first + ("unconfirmed",), [{"kind": "mp_missing_or_mismatch"}]
+    yield "connection_reset", ("alerts", "Connection reset"), 1
+    yield "missing_mp_cap", first + ("panel_raw",), []
+    yield "wrong_visible_target_count", sample + ("target_count",), cast0["target_count"] + 1
+    yield "invented_visible_enemy", sample + ("target_requested",), False
+    yield "enemy_guide", first + ("spawns", cast0["contact"]["birth"], "npc"), "Tutorial_GuideView"
+    if len(run["roles"]) > 1:
+        other = run["roles"][1]["casts"][0]
+        yield "cross_role_mp", sample + ("reply",), other["reply"]
+        yield "cross_role_hp", contact + ("reply",), other["contact"]["reply"]
+    for index, item in enumerate(run["roles"]):
+        if item["number"] == 26:
+            yield "guide_wait_short", ("roles", index, "entrance", "observed_ns"), 9 * SECOND
+            yield "missing_wave", ("roles", index, "entrance", "wave_packets"), []
+        if item["number"] == 15:
+            yield "invented_promotion", ("roles", index, "path"), "trial"
+
+
+def negative_checks(run, catalog, gear, flags):
+    rejected = []
+    for reason, path, value in corruptions(run):
+        altered = deepcopy(run)
+        current = altered
+        for field in path[:-1]:
+            current = current[field]
+        current[path[-1]] = value
+        try:
+            validate(altered, catalog, gear, flags)
+        except ValueError:
+            rejected.append(reason)
+        else:
+            raise ValueError("admitted false evidence: " + reason)
+    role = run["roles"][0]
+    sample = role["casts"][0]
+    first = next(row for row in role["requests"] if row["opcode"] == "0xa99e")
+    future = {sample["skill"]: sample["sent_ns"] + 1}
+    try:
+        verify_cast(role, sample, first, catalog, flags, future)
+    except ValueError as exc:
+        require("cooldown" in str(exc), "test did not reach reuse check")
+        rejected.append("cooldown_one_ns_short")
+    else:
+        raise ValueError("admitted premature reuse")
+    return rejected
 
 
 def main():
@@ -237,7 +483,18 @@ def main():
     producers = originals if originals.is_dir() else Path(__file__).resolve().parent
     for key, name in (("observer", "observe"), ("opening_module", "opening")):
         require(file_hash(producers / ("zenith_combat_" + name + ".py")) == run[key], "producer changed")
+    verified_npcs = verify_entities(root, run)
     report = validate(run, catalog, equipment, flags)
+    report["npc_classification"] = verified_npcs
+    report["reviewer_sha256"] = file_hash(Path(__file__))
+    report["notes"] = [
+        "First MP basis is displayed MaxMp; subsequent debits use prior MP receipts.",
+        "An unverified script condition means accepted here, not guaranteed by native animation or script.",
+        "Raw server damage includes overkill. Actual HP loss uses paired HP receipts and server logs.",
+        "Tutorial stages are different; first-entry panels and levels are not normalized.",
+        "A 60-second window can include no target, insufficient mana, cooldown, or time after settlement."
+    ]
+    report["negative_checks"] = negative_checks(run, catalog, equipment, flags)
     report.update(pid=run["pid"], jar=run["jar"], evidence_sha256=file_hash(work / "combat.json"),
                   cleanup=cleanup, headroom=run["headroom"], alerts=run["alerts"])
     print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))

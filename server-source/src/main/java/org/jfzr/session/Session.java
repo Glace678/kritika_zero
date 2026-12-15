@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.crypto.CryptorFactory;
 import org.jfzr.crypto.ICryptor;
 import org.jfzr.crypto.IdentityCryptor;
+import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.protocol.LoadingGate;
@@ -79,6 +80,12 @@ public final class Session {
   private volatile boolean postEnterSent;
   private volatile boolean round1TailSent;
   private volatile double combatPlayerMp = -1.0;
+  // One authenticated selection per connection. Slots come from CharacterDao, not client payloads.
+  private record ManaSeat(int character, double balance) {}
+
+  private final ManaSeat[] roleMana = new ManaSeat[CharacterDao.MAX_ROLE_PER_ACCOUNT];
+  private long manaOwnerId = -1L;
+  private int selectedManaSlot = -1;
 
   public double combatPlayerMp() {
     return combatPlayerMp;
@@ -433,6 +440,9 @@ public final class Session {
   }
 
   public void accountId(long inputAccountId) {
+    if (this.accountId != inputAccountId) {
+      discardAccountMana();
+    }
     this.accountId = inputAccountId;
   }
 
@@ -441,7 +451,67 @@ public final class Session {
   }
 
   public void account(String accountName) {
-    this.account = accountName == null ? "" : accountName;
+    String next = accountName == null ? "" : accountName;
+    if (!this.account.equals(next)) {
+      discardAccountMana();
+    }
+    this.account = next;
+  }
+
+  /** Called only after findByLoginAndName confirmed an owned character. */
+  public void selectCharacter(CharacterDao.Character role) {
+    if (account.isBlank() || role == null || role.accountId() <= 0
+        || role.id() <= 0 || role.id() > Integer.MAX_VALUE
+        || role.slot() < 0 || role.slot() >= roleMana.length) {
+      throw new IllegalArgumentException("Invalid character seat");
+    }
+    if (manaOwnerId > 0 && role.accountId() != manaOwnerId) {
+      throw new IllegalStateException("Character account changed without a new login");
+    }
+    int id = Math.toIntExact(role.id());
+    if (selectedManaSlot >= 0 && characterId == id) {
+      if (role.slot() != selectedManaSlot) {
+        throw new IllegalStateException("Selected character changed slot");
+      }
+      return;
+    }
+    for (int index = 0; index < roleMana.length; index++) {
+      ManaSeat old = roleMana[index];
+      if (old != null && old.character() == id && index != role.slot()) {
+        throw new IllegalStateException("Inconsistent character slot");
+      }
+    }
+    characterId(id);
+    manaOwnerId = role.accountId();
+    selectedManaSlot = role.slot();
+    ManaSeat seat = roleMana[selectedManaSlot];
+    // A different character occupying a recycled slot must not inherit the previous balance.
+    combatPlayerMp = seat != null && seat.character() == id ? seat.balance() : -1.0;
+  }
+
+  /** Read-only projection: a newly registered actor has no combat balance until the first cast. */
+  public double sceneMp(String login, CharacterDao.Character role, int serial) {
+    if (role == null || !account.equals(login) || selectedManaSlot < 0
+        || role.slot() != selectedManaSlot || role.id() != characterId
+        || role.accountId() != manaOwnerId || serial <= 0 || serial != playerSerial) {
+      throw new IllegalArgumentException("Unbound scene actor");
+    }
+    return combatPlayerMp;
+  }
+
+  private void rememberSelectedMana() {
+    if (selectedManaSlot >= 0 && characterId > 0) {
+      roleMana[selectedManaSlot] = new ManaSeat(characterId, combatPlayerMp);
+    }
+    selectedManaSlot = -1;
+    combatPlayerMp = -1.0;
+  }
+
+  private void discardAccountMana() {
+    java.util.Arrays.fill(roleMana, null);
+    manaOwnerId = -1L;
+    selectedManaSlot = -1;
+    combatPlayerMp = -1.0;
   }
 
   public int characterId() {
@@ -450,6 +520,7 @@ public final class Session {
 
   public void characterId(int inputCharacterId) {
     if (this.characterId != inputCharacterId) {
+      rememberSelectedMana();
       leaveStageRoom();
       this.dungeonRunId = null;
       this.dungeonRunStartedAtMillis = 0L;

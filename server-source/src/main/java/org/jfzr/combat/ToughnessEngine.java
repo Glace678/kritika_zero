@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】维护单房间目标的韧性、破防、免疫和验证状态；不把计时器或角色属性放进静态表缓存。
+ * 【上游入口与下游输出】StageCombatState 按房间绑定数据库与资源，向战斗反馈提供只读快照。
+ * 【线程模型与不变量】实例锁保护目标和调度代次；换库、停用或配置失败均不得沿用先前目录。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整绑定时跑 StageGaugeRegression、ToughnessRegression 和关卡回归。
+ */
 package org.jfzr.combat;
 
 import java.nio.file.Path;
@@ -133,13 +139,13 @@ public final class ToughnessEngine {
       String difficulty,
       org.jfzr.balance.SingleplayerBalanceProfile profile) {
     reset();
-    database = db;
+    catalog = null;
+    database = null;
     policy = Policy.fromProfile(profile);
     this.difficulty = Objects.requireNonNull(difficulty);
     if (policy.enabled() && db.solo().enabled()) {
-      catalog = new ToughnessCatalog(resources);
-    } else {
-      catalog = null;
+      catalog = new ToughnessCatalog(db, resources);
+      database = db;
     }
   }
 

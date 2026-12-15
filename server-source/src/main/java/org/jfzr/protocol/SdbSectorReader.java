@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】把 SQL 扇区、门和两类增援父子表还原成原生注册顺序，供旧索引帧与塔投影查阅。
+ * 【上游入口与下游输出】按已验证的关卡/扇区读取本地定义；0x59CB 的运行条件由 StageWaveRuntime 判定。
+ * 【线程模型与不变量】沿用调用方连接，无共享游标；增援序号紧随初始条目，直挂与分组都保留组号。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】不能把整池打散成独立触发。变更查询后跑 StageRegistryRegression。
+ */
 package org.jfzr.protocol;
 
 import java.sql.Connection;
@@ -154,12 +160,20 @@ public final class SdbSectorReader {
     }
     int currentPopCount = popCount(connection, currentSectorRowId);
     int number = currentPopCount;
-    String text =
-        "SELECT t.row_id, t._ordinal, i.row_id, i._ordinal, i.Repeat_Count, i.Repeat_Interval, i.Condition_DestroyedNpcId FROM AdditionalNpcPopInfosType t JOIN AdditionalNpcPopInfo i ON i._parent_table='AdditionalNpcPopInfosType' AND i._parent_row_id = CAST(t.row_id AS TEXT) AND i._parent_type = "
-            + q("Apple::Sdb::SectorInfo::AdditionalNpcPopInfosType")
-            + " WHERE t._parent_table='Sector' AND t._parent_row_id = ? AND t._parent_type = "
-            + q("Apple::Sdb::Sector")
-            + " ORDER BY CAST(t._ordinal AS INTEGER), CAST(i._ordinal AS INTEGER)";
+    String text = """
+        SELECT * FROM (
+          SELECT t.row_id, t._ordinal AS triggerIndex, i.row_id, i._ordinal AS infoIndex,
+            i.Repeat_Count, i.Repeat_Interval, i.Condition_DestroyedNpcId
+          FROM AdditionalNpcPopInfosType t JOIN AdditionalNpcPopInfo i
+            ON i._parent_table='AdditionalNpcPopInfosType' AND i._parent_row_id=CAST(t.row_id AS TEXT)
+            AND i._parent_type='Apple::Sdb::SectorInfo::AdditionalNpcPopInfosType'
+          WHERE t._parent_table='Sector' AND t._parent_row_id=?1 AND t._parent_type='Apple::Sdb::Sector'
+          UNION ALL
+          SELECT NULL, i._ordinal, i.row_id, 0, 1, '0', i.Condition_DestroyedNpcId
+          FROM AdditionalNpcPopInfo i
+          WHERE i._parent_table='Sector' AND i._parent_row_id=?1 AND i._parent_type='Apple::Sdb::Sector'
+        ) ORDER BY CAST(triggerIndex AS INTEGER), CAST(infoIndex AS INTEGER)
+        """;
 
     try (var statement = bound(connection, text, currentSectorRowId);
         ResultSet rows = statement.executeQuery(); ) {

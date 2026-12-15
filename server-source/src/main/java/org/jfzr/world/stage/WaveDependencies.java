@@ -24,6 +24,8 @@ public record WaveDependencies(
     Set<String> missingKillIds) {
   public enum Source { INITIAL, LOCATION, WAVE, SEQUENCE, EXTERNAL }
 
+  private record Rule(Key key, String destroyed, int killCount, Set<String> killTargets, List<String> actors) {}
+
   public record Edge(Source source, Key producer, Key consumer, String npc, boolean killCounter) {}
 
   public WaveDependencies {
@@ -51,12 +53,39 @@ public record WaveDependencies(
         }
       }
     }
+    var rules = new LinkedHashMap<Key, Rule>();
+    for (var trigger : triggers.values()) {
+      var actors = trigger.pools().stream().flatMap(pool -> pool.population().stream())
+          .map(Population::npc).toList();
+      var value = trigger.condition();
+      rules.put(trigger.key(), new Rule(trigger.key(), value.destroyed(), value.killCount(),
+          value.killTargets(), actors));
+    }
+    return compose(known, conditional, rules);
+  }
+
+  static WaveDependencies nativeRows(
+      List<StageListGraph.Actor> initial, Map<Key, StageListGraph.Info> infos) {
+    var known = new LinkedHashMap<String, Key>();
+    initial.forEach(actor -> known.put(actor.npc(), null));
+    var rules = new LinkedHashMap<Key, Rule>();
+    for (var item : infos.entrySet()) {
+      var info = item.getValue();
+      var actors = info.pools().stream().flatMap(pool -> pool.actors().stream())
+          .map(StageListGraph.Actor::npc).toList();
+      rules.put(item.getKey(), new Rule(item.getKey(), info.destroyed(), info.threshold(),
+          Set.copyOf(info.targets()), actors));
+    }
+    return compose(known, Set.of(), rules);
+  }
+
+  private static WaveDependencies compose(
+      Map<String, Key> known, Set<String> conditional, Map<Key, Rule> triggers) {
     var all = new LinkedHashSet<>(known.keySet());
-    triggers.values().forEach(trigger -> produced(trigger, all));
+    triggers.values().forEach(trigger -> all.addAll(trigger.actors()));
     var missing = new LinkedHashSet<String>();
     var killMissing = new LinkedHashSet<String>();
-    for (var trigger : triggers.values()) {
-      var condition = trigger.condition();
+    for (var condition : triggers.values()) {
       if (!condition.destroyed().isEmpty() && !all.contains(condition.destroyed())) {
         missing.add(condition.destroyed());
       }
@@ -75,12 +104,10 @@ public record WaveDependencies(
       if (layer.isEmpty()) {
         break;
       }
-      layers.add(layer.stream().map(Trigger::key).toList());
+      layers.add(layer.stream().map(Rule::key).toList());
       layer.forEach(trigger -> link(known, conditional, edges, trigger));
       for (var trigger : layer) {
-        var ids = new LinkedHashSet<String>();
-        produced(trigger, ids);
-        for (var id : ids) {
+        for (String id : trigger.actors()) {
           if (!known.containsKey(id)) {
             known.put(id, trigger.key());
           }
@@ -92,13 +119,7 @@ public record WaveDependencies(
     return new WaveDependencies(layers, edges, pending.keySet(), missing, killMissing);
   }
 
-  private static void produced(Trigger trigger, Set<String> ids) {
-    for (var pool : trigger.pools()) {
-      pool.population().forEach(pop -> ids.add(pop.npc()));
-    }
-  }
-
-  private static boolean ordered(Key key, Map<Key, Trigger> pending, Map<Key, Trigger> complete) {
+  private static boolean ordered(Key key, Map<Key, Rule> pending, Map<Key, Rule> complete) {
     if (key.info() == 0) {
       return true;
     }
@@ -106,8 +127,7 @@ public record WaveDependencies(
     return complete.containsKey(previous) && !pending.containsKey(previous);
   }
 
-  private static boolean reachable(Trigger trigger, Map<String, Key> known) {
-    var condition = trigger.condition();
+  private static boolean reachable(Rule condition, Map<String, Key> known) {
     if (!condition.destroyed().isEmpty() && !known.containsKey(condition.destroyed())) {
       return false;
     }
@@ -115,17 +135,16 @@ public record WaveDependencies(
   }
 
   private static void link(
-      Map<String, Key> known, Set<String> conditional, List<Edge> edges, Trigger trigger) {
+      Map<String, Key> known, Set<String> conditional, List<Edge> edges, Rule trigger) {
     var key = trigger.key();
     if (key.info() > 0) {
       var previous = new Key(key.group(), key.info() - 1);
       edges.add(new Edge(Source.SEQUENCE, previous, key, "", false));
     }
-    var condition = trigger.condition();
-    if (!condition.destroyed().isEmpty()) {
-      edges.add(edge(known, conditional, trigger.key(), condition.destroyed(), false));
+    if (!trigger.destroyed().isEmpty()) {
+      edges.add(edge(known, conditional, trigger.key(), trigger.destroyed(), false));
     }
-    for (var id : condition.killTargets()) {
+    for (var id : trigger.killTargets()) {
       edges.add(edge(known, conditional, trigger.key(), id, true));
     }
   }
