@@ -1,6 +1,6 @@
 /*
  * 【模块职责】按账号核对角色的前置、互斥、等级职业与收集品缺口，只解释现状，不修存档。
- * 【上游入口与下游输出】离线 CLI 读 game_character、ClassInfo、character_quest/history、背包与规则，输出诊断。
+ * 【上游入口与下游输出】离线 CLI 读 game_character、ClassInfo、character_quest/history、目标、背包与规则，输出诊断。
  * 【线程模型与不变量】只读连接一次快照；先验证归属。缺道具不等于丢失，不发道具、经验、许可或任务。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改条件后跑 QuestCorpusRegression，覆盖跨账号拒绝、背包过滤和零写入。
  */
@@ -26,7 +26,8 @@ public final class QuestDeadlockDoctor {
   public enum Code {
     UNKNOWN_RULE, UNKNOWN_HISTORY, BLOCKED_DEFINITION, MISSING_ALL, MISSING_ANY,
     EXCLUSIVE_HISTORY, EXCLUSIVE_ACTIVE, COMPLETED_ONCE, CLASS_CHANGED, LEVEL_OUTSIDE_ACCEPTANCE,
-    COLLECTION_PENDING, COMPLETABLE_ITEM_SHORTFALL, UNSUPPORTED_SUMMON_OBJECTIVE
+    COLLECTION_PENDING, COMPLETABLE_ITEM_SHORTFALL, UNSUPPORTED_SUMMON_OBJECTIVE,
+    UNSUPPORTED_NPC_STAGE, UNVERIFIED_NPC_TYPE, LEGACY_EMPTY_NPC_STAGE
   }
 
   public record Finding(Code code, String quest, String requirement, long shortage) {}
@@ -57,9 +58,30 @@ public final class QuestDeadlockDoctor {
       query.execute("PRAGMA query_only=ON");
       connection.setAutoCommit(false);
       State state = readState(connection, account, character);
-      var result = diagnose(UniversalQuestUniverse.read(connection), state);
+      var graph = UniversalQuestUniverse.read(connection);
+      var findings = new ArrayList<>(diagnose(graph, state).findings());
+      inspectNpcScope(connection, character, graph, state, findings);
+      var result = new Report(state.active().size(), state.history().size(), findings);
       connection.rollback();
       return result;
+    }
+  }
+
+  private static void inspectNpcScope(Connection db, long owner, UniversalQuestUniverse graph,
+      State state, List<Finding> findings) throws Exception {
+    for (String id : new TreeSet<>(state.active().keySet())) {
+      var node = graph.nodes().get(id);
+      if (node == null) {
+        continue;
+      }
+      String obstacle = QuestNpcScope.problem(db, owner, node.rule());
+      if (!obstacle.isEmpty()) {
+        Code code = obstacle.equals(QuestNpcScope.STAGE) ? Code.UNSUPPORTED_NPC_STAGE : Code.UNVERIFIED_NPC_TYPE;
+        findings.add(new Finding(code, id, obstacle, 0));
+      } else if (QuestNpcScope.hasBlankLegacyStage(db, owner, node.rule())) {
+        String root = node.rule().root().child("StageIds").strings().getFirst();
+        findings.add(new Finding(Code.LEGACY_EMPTY_NPC_STAGE, id, root, 0));
+      }
     }
   }
 

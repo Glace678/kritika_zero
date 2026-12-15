@@ -1,7 +1,7 @@
 /*
- * 【模块职责】读取任务定义与目标，维护旧任务的进度、追踪和历史；召唤讨伐仅作独立只读目标。
+ * 【模块职责】读取任务定义和旧进度；未经确认的召唤、关卡或旧目标类型不发货。
  * 【上游入口与下游输出】QuestSync 调用本类读 Quest、NpcCondition 和 character_quest 系列表。
- * 【线程模型与不变量】使用既有事务边界；普通击杀只更新 ID 目标，未核实的召唤目标不可入账或核销。
+ * 【线程模型与不变量】使用既有事务边界；普通击杀只更新已核实的 ID 目标，保留受限关卡及旧冲突行。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更条件时跑 QuestSummonRegression 和同包交付回归，不猜空值。
  */
 package org.jfzr.data.dao;
@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
+import org.jfzr.world.quest.QuestNpcScope;
 import org.jfzr.world.quest.QuestSummonRequirement;
 
 public final class QuestDao {
@@ -766,7 +767,28 @@ public final class QuestDao {
   }
 
   private static boolean unresolved(List<QuestDao.Objective> goals) {
-    return goals.stream().anyMatch(goal -> goal.summon() != null);
+    for (var goal : goals) {
+      if (goal.summon() != null) {
+        return true;
+      }
+      if ("ID".equals(goal.type()) && (goal.approvedStages() == null || goal.approvedStages().isBlank())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean unsafeAlias(
+      Connection connection, long owner, String quest, List<QuestDao.Objective> goals) throws Exception {
+    if (goals.stream().noneMatch(goal -> "Id".equals(goal.type()))) {
+      return false;
+    }
+    var rule = QuestRulesDao.find(connection, quest);
+    if (rule == null || !QuestNpcScope.problem(connection, owner, rule).isEmpty()) {
+      return true;
+    }
+    return goals.stream().filter(goal -> "Id".equals(goal.type()))
+        .anyMatch(goal -> !QuestNpcScope.matchesAlias(rule, goal.key(), goal.required(), goal.approvedStages()));
   }
 
   public List<QuestDao.Objective> killConditions(QuestDao.Def def) {
@@ -817,6 +839,10 @@ public final class QuestDao {
       tx.execute("BEGIN IMMEDIATE");
 
       try {
+        if (unsafeAlias(connection, acceptId, def.questId(), entries)) {
+          tx.execute("ROLLBACK");
+          return false;
+        }
         int number;
         try (PreparedStatement updateCharacterQuest =
             connection.prepareStatement(
@@ -889,7 +915,8 @@ public final class QuestDao {
                   + "ON CONFLICT(character_id,quest_id,condition_type,condition_key) DO NOTHING")) {
         insertCharacterQuestObjective.setLong(1, insertObjectivesId);
         insertCharacterQuestObjective.setString(2, insertObjectivesKey);
-        insertCharacterQuestObjective.setString(3, objective.type());
+        String kind = "Id".equals(objective.type()) ? "ID" : objective.type();
+        insertCharacterQuestObjective.setString(3, kind);
         insertCharacterQuestObjective.setString(4, objective.key());
         insertCharacterQuestObjective.setInt(5, objective.required());
         insertCharacterQuestObjective.setInt(6, enabled ? 0 : objective.required());
@@ -915,7 +942,8 @@ public final class QuestDao {
           String text =
               readStoredQuestState(connection, initializeObjectivesId, initializeObjectivesKey);
 
-          if ("ACCEPTED".equals(text) || "COMPLETABLE".equals(text)) {
+          boolean active = "ACCEPTED".equals(text) || "COMPLETABLE".equals(text);
+          if (active && !unsafeAlias(connection, initializeObjectivesId, initializeObjectivesKey, entries)) {
             this.insertObjectives(
                 connection,
                 initializeObjectivesId,
@@ -1052,6 +1080,12 @@ public final class QuestDao {
       tx.execute("BEGIN IMMEDIATE");
 
       try {
+        var rule = QuestRulesDao.find(connection, recordKillKey);
+        if (rule != null
+            && !QuestNpcScope.permits(connection, recordKillId, rule, inputRecordKillKey, localRecordKillKey)) {
+          tx.execute("ROLLBACK");
+          return false;
+        }
         int number = 0;
 
         try (PreparedStatement updateCharacterQuestObjective =
@@ -1074,7 +1108,6 @@ public final class QuestDao {
         if (number > 0) {
           // A kill can be only one of several simultaneous objectives. Never publish a
           // COMPLETABLE state before the inventory, difficulty and stage predicates agree.
-          var rule = QuestRulesDao.find(connection, recordKillKey);
           if (rule != null && QuestSummonRequirement.unresolved(rule)) {
             tx.execute("ROLLBACK");
             return false;
@@ -1099,7 +1132,8 @@ public final class QuestDao {
 
   public boolean submit(long submitId, String submitKey) {
     var definition = this.definition(submitKey);
-    if (definition != null && unresolved(killConditions(definition))) {
+    var objectives = definition == null ? List.<QuestDao.Objective>of() : killConditions(definition);
+    if (unresolved(objectives)) {
       return false;
     }
     try (Connection connection = this.db.open();
@@ -1109,6 +1143,10 @@ public final class QuestDao {
       tx.execute("BEGIN IMMEDIATE");
 
       try {
+        if (unsafeAlias(connection, submitId, submitKey, objectives)) {
+          tx.execute("ROLLBACK");
+          return false;
+        }
         int number;
         try (PreparedStatement insertCharacterQuestHistory =
             connection.prepareStatement(

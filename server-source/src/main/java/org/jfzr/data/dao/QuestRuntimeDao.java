@@ -1,5 +1,5 @@
 /*
- * 【模块职责】管理任务接取、条件进度、交付和奖励事务。独立召唤讨伐在有权威事件前只读。
+ * 【模块职责】管理任务接取、条件进度、交付和奖励事务。召唤事实未核实、关卡未定和旧目标冲突时不结算。
  * 【上游入口与下游输出】QuestSync 与开场任务调用；读取 QuestRulesDao 并写入既有任务与奖励表。
  * 【线程模型与不变量】沿用当前连接和事务；接取、单交、批交在发奖前共同核验，刷新不改旧召唤进度。
  * 【安全修改指南（供人类与轻量 AI 阅读）】不可用普通死亡补齐召唤条件；跑 QuestSummonRegression 和 0x0138 回归。
@@ -28,6 +28,7 @@ import org.jfzr.data.Database;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.protocol.SdbSectorReader;
+import org.jfzr.world.quest.QuestNpcScope;
 import org.jfzr.world.quest.QuestSummonRequirement;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -829,6 +830,9 @@ public final class QuestRuntimeDao {
   private static void initialize(
       Connection inputConnection, long initializeId, QuestRulesDao.Rule inputRule)
       throws Exception {
+    if (!QuestNpcScope.problem(inputConnection, initializeId, inputRule).isEmpty()) {
+      return;
+    }
     try (PreparedStatement insertCharacterQuestObjective =
         inputConnection.prepareStatement(
             "INSERT OR IGNORE INTO character_quest_objective VALUES(?,?,?,?,?,?,?)")) {
@@ -843,8 +847,8 @@ public final class QuestRuntimeDao {
           int currentNumber = (int) currentValue.number("Value", 0L);
           insertCharacterQuestObjective.setInt(5, currentNumber);
           insertCharacterQuestObjective.setInt(6, currentNumber);
-          insertCharacterQuestObjective.setString(
-              7, String.join("|", currentValue.child("ApprovedStages").strings()));
+          String approved = String.join("|", currentValue.child("ApprovedStages").strings());
+          insertCharacterQuestObjective.setString(7, QuestNpcScope.stages(inputRule, currentValue, approved));
           insertCharacterQuestObjective.addBatch();
         }
       }
@@ -1120,7 +1124,8 @@ public final class QuestRuntimeDao {
 
   static boolean refresh(Connection inputConnection, long refreshId, QuestRulesDao.Rule inputRule)
       throws Exception {
-    if (QuestSummonRequirement.unresolved(inputRule)) {
+    if (QuestSummonRequirement.unresolved(inputRule)
+        || !QuestNpcScope.problem(inputConnection, refreshId, inputRule).isEmpty()) {
       return false;
     }
     boolean currentReady = ready(inputConnection, refreshId, inputRule);
@@ -1145,7 +1150,8 @@ public final class QuestRuntimeDao {
 
   private static boolean ready(
       Connection inputConnection, long readyId, QuestRulesDao.Rule inputRule) throws Exception {
-    if (QuestSummonRequirement.unresolved(inputRule)) {
+    if (QuestSummonRequirement.unresolved(inputRule)
+        || !QuestNpcScope.problem(inputConnection, readyId, inputRule).isEmpty()) {
       return false;
     }
     List entries = inputRule.complete().child("Classes").strings();
@@ -1975,11 +1981,11 @@ public final class QuestRuntimeDao {
       boolean inputEnabled,
       String inputMutateKey)
       throws Exception {
-    if (QuestSummonRequirement.unresolved(currentRule)) {
+    String obstacle = QuestSummonRequirement.unresolved(currentRule)
+        ? QuestSummonRequirement.FIELD : QuestNpcScope.problem(currentConnection, mutateId, currentRule);
+    if (!obstacle.isEmpty()) {
       currentStatement.execute("ROLLBACK");
-      String refusal = inputEnabled
-          ? "ACCEPT_CONDITION_UNSUPPORTED|" + QuestSummonRequirement.FIELD
-          : "NOT_COMPLETABLE";
+      String refusal = inputEnabled ? "ACCEPT_CONDITION_UNSUPPORTED|" + obstacle : "NOT_COMPLETABLE";
       return new QuestPreparation(QuestRuntimeDao.Outcome.fail(refusal), inputMutateKey);
     }
 

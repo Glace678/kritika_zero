@@ -1,0 +1,158 @@
+/*
+ * 【模块职责】统一普通 NPC 目标的限定关与 ID 写法；保留原 XML 的缺省、空数组及旧冲突三种含义。
+ * 【上游入口与下游输出】两个任务 DAO 和只读医生读取原规则、Quest/NpcCondition 及当前任务的已存行。
+ * 【线程模型与不变量】仅用调用方事务查询；不增删历史目标，不将缺关卡推为不限关，不处理独立召唤次数。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改形状先复验两种初始化顺序、旧 Id 冲突、空关卡与普通目标反例。
+ */
+package org.jfzr.world.quest;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import org.jfzr.data.dao.QuestRulesDao.Rule;
+import org.jfzr.data.dao.QuestRulesDao.Value;
+
+public final class QuestNpcScope {
+  public static final String STAGE = "ApprovedStages";
+  public static final String TYPE = "NpcConditionType";
+  private static final String NPC = "Apple::StaticDatabase::Quest::Condition::NpcCondition";
+
+  private QuestNpcScope() {}
+
+  private static boolean scalar(String value) {
+    return !value.isBlank() && value.indexOf('|') < 0 && value.indexOf(0) < 0;
+  }
+
+  private static String singleStage(Value array) {
+    if (!array.type().equals("array") || array.children().size() != 1) {
+      return "";
+    }
+    Value stage = array.children().getFirst();
+    boolean valid = stage.name().equals("item") && stage.type().equals("wstring")
+        && stage.children().isEmpty() && scalar(stage.text());
+    return valid ? stage.text() : "";
+  }
+
+  private static boolean ordinary(Value goal) {
+    return goal.type().equals(NPC) && goal.name().equals("item") && goal.child("Type").type().equals(TYPE)
+        && goal.child("Key").type().equals("wstring") && scalar(goal.value("Key"))
+        && goal.child("Value").type().equals("uint32") && goal.value("Value").matches("[1-9][0-9]*");
+  }
+
+  // An omitted field is not an explicitly empty array. Only a single authored root stage may be inherited.
+  public static String stages(Rule rule, Value goal, String configured) {
+    if (!configured.isEmpty() || !goal.value("Type").equals("ID") || !goal.child(STAGE).name().isEmpty()
+        || goal.children().size() != 3 || !ordinary(goal)) {
+      return configured;
+    }
+    return singleStage(rule.root().child("StageIds"));
+  }
+
+  public static String problem(Connection db, long owner, Rule rule) throws SQLException {
+    for (Value goal : rule.complete().child("NpcConditions").children()) {
+      String type = goal.value("Type");
+      if (type.equals("ID") && goal.child(STAGE).strings().isEmpty() && stages(rule, goal, "").isEmpty()) {
+        return STAGE;
+      }
+      if (type.equals("Id") && (!verifiedAlias(db, rule, goal) || storedAlias(db, owner, rule, goal))) {
+        return TYPE;
+      }
+    }
+    return "";
+  }
+
+  private static boolean verifiedAlias(Connection db, Rule rule, Value goal) throws SQLException {
+    String stage = singleStage(goal.child(STAGE));
+    String key = goal.value("Key");
+    if (goal.children().size() != 4 || !ordinary(goal) || stage.isEmpty()
+        || !rule.root().child("StageIds").strings().contains(stage)) {
+      return false;
+    }
+    long count = rule.complete().child("NpcConditions").children().stream()
+        .filter(other -> key.equals(other.value("Key"))).count();
+    if (count != 1) {
+      return false;
+    }
+    String sql = """
+        SELECT n.Type,n.Value,n.ApprovedStages,n.src_file,q.src_file,r.source,q.StageIds
+        FROM NpcCondition n JOIN Quest q ON n._parent_row_id=CAST(q.row_id AS TEXT)
+        JOIN quest_rule_definition r ON r.quest_id=q.Id
+        WHERE n._parent_table='Quest' AND n.Key=? AND q.row_id=(
+          SELECT row_id FROM Quest WHERE Id=? ORDER BY CASE
+          WHEN src_file='Quest/Quest_CN.xml' THEN 0 WHEN src_file='Quest/Quest.xml' THEN 1
+          ELSE 2 END,row_id LIMIT 1)
+        """;
+    try (var query = db.prepareStatement(sql)) {
+      query.setString(1, key);
+      query.setString(2, rule.id());
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        String origin = rows.getString(5);
+        String roots = String.join("|", rule.root().child("StageIds").strings());
+        return origin != null && !origin.isBlank() && origin.equals(rows.getString(4))
+            && origin.equals(rows.getString(6)) && roots.equals(rows.getString(7))
+            && "Id".equals(rows.getString(1)) && goal.value("Value").equals(rows.getString(2))
+            && stage.equals(rows.getString(3)) && !rows.next();
+      }
+    }
+  }
+
+  private static boolean storedAlias(Connection db, long owner, Rule rule, Value goal) throws SQLException {
+    String sql = "SELECT 1 FROM character_quest_objective WHERE character_id=? AND quest_id=? "
+        + "AND condition_type='Id' AND condition_key=?";
+    try (var query = db.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      query.setString(2, rule.id());
+      query.setString(3, goal.value("Key"));
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  public static boolean matchesAlias(Rule rule, String key, int required, String stage) {
+    return rule.complete().child("NpcConditions").children().stream().anyMatch(goal ->
+        goal.value("Type").equals("Id") && key.equals(goal.value("Key"))
+            && Integer.toString(required).equals(goal.value("Value"))
+            && singleStage(goal.child(STAGE)).equals(stage));
+  }
+
+  public static boolean permits(Connection db, long owner, Rule rule, String stage, String key)
+      throws SQLException {
+    if (!problem(db, owner, rule).isEmpty()) {
+      return false;
+    }
+    for (Value goal : rule.complete().child("NpcConditions").children()) {
+      if (!goal.value("Key").equals(key)) {
+        continue;
+      }
+      String inherited = stages(rule, goal, "");
+      if (!inherited.isEmpty() && !inherited.equals(stage)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  public static boolean hasBlankLegacyStage(Connection db, long owner, Rule rule) throws SQLException {
+    for (Value goal : rule.complete().child("NpcConditions").children()) {
+      if (stages(rule, goal, "").isEmpty()) {
+        continue;
+      }
+      String sql = "SELECT 1 FROM character_quest_objective WHERE character_id=? AND quest_id=? "
+          + "AND condition_type='ID' AND condition_key=? AND approved_stages=''";
+      try (var query = db.prepareStatement(sql)) {
+        query.setLong(1, owner);
+        query.setString(2, rule.id());
+        query.setString(3, goal.value("Key"));
+        try (var rows = query.executeQuery()) {
+          if (rows.next()) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+}

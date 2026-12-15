@@ -86,11 +86,16 @@ public final class DamageFormulaEngine {
    * commented out. Preserve the native always-contact policy rather than injecting extra misses.
    */
   public double hitChance(Actor actor, Actor inputActor) {
-    return tables.rating("HitRating", (long) actor.get("HitRating", 0), inputActor.level)
+    double chance =
+        tables.rating("HitRating", (long) actor.get("HitRating", 0), inputActor.level)
         - (tables.rating("EvadeRating", (long) inputActor.get("EvadeRating", 0), actor.level)
             + inputActor.get("EvadeRatingProbabilityBonus", 0)
             - actor.get("ReduceDefenderEvadeRatingProbability", 0))
         + actor.get("MinusGrazeRate", 0);
+    if (!Double.isFinite(chance)) {
+      throw new ArithmeticException("Hit chance out of range");
+    }
+    return chance;
   }
 
   /** VerifyHitType stance and server-owned protection checks, independent of the graze curve. */
@@ -308,7 +313,7 @@ public final class DamageFormulaEngine {
     double preGuard = Math.max(1, amount * multiplier * reductionFactor);
     double guardFactor = attack.guard ? .01 : 1;
     double result = preGuard * guardFactor;
-    if (!Double.isFinite(result) || result > Long.MAX_VALUE) {
+    if (!Double.isFinite(result) || result >= 0x1p63) {
       throw new ArithmeticException("Damage out of range");
     }
 

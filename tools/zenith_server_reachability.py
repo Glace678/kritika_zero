@@ -151,14 +151,14 @@ assert all((row['cp'] for row in types.values()))
 
 def ancestors(k):
     seen = []
-    todo = [k]
-    while todo:
-        a = todo.pop(0)
+    lineage = c.deque([k])
+    while lineage:
+        a = lineage.popleft()
         if a in seen:
             continue
         seen.append(a)
         if a in types:
-            todo.extend([x for x in [types[a]['sup'], *types[a]['ifaces']] if x])
+            lineage.extend([x for x in [types[a]['sup'], *types[a]['ifaces']] if x])
     return seen
 family = {k: ancestors(k) for k in cls}
 
@@ -270,9 +270,9 @@ exact[root].extend(((-1, 'launcher_initialization', t) for t in initializer(root
 
 def walk(mode):
     reached = {root: None}
-    todo = c.deque([root])
-    while todo:
-        a = todo.popleft()
+    frontier = c.deque([root])
+    while frontier:
+        a = frontier.popleft()
         nexts = exact[a].copy()
         for off, why, ref, d in virt[a]:
             if d:
@@ -290,7 +290,7 @@ def walk(mode):
         for off, why, target in nexts:
             if target not in reached:
                 reached[target] = (a, off, why)
-                todo.append(target)
+                frontier.append(target)
     return reached
 tiers = {name: walk(name) for name in ['direct', 'dynamic', 'cha', 'installed']}
 
