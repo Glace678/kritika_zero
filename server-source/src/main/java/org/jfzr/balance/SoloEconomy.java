@@ -1,3 +1,8 @@
+// 【模块职责】计算单机出售回收价、强化费用和连续失败下的概率。
+// 【上游入口与下游输出】TownShopSync 和 EnhanceService 取业务数值，EnhancementChain 只消费相同规则作离线分析。
+// 【线程模型与不变量】纯计算、不写账；强化概率为万分单位，成交与材料扣除由调用方提交。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改费率需同时检查实际强化和 EnhancementChain 的失败、保底分布。
+
 package org.jfzr.balance;
 
 /** Symmetric with the small, independently written local client overlay. */

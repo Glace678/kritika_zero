@@ -1,3 +1,8 @@
+// 【模块职责】管理混沌塔层路线、刷波、服务入口及终层结算衔接。
+// 【上游入口与下游输出】GameHandler 创建，StageCombatState 消费路径与刷波；读取塔规则及 Sector、StageInfo。
+// 【线程模型与不变量】配置按资源根缓存；层、波及已领取标记由当前副本实例持有。
+// 【安全修改指南（供人类与轻量 AI 阅读）】楼层奖励从 RewardId 查 RewardTable，不挪用章节奖励；改后复核实际原生进塔与终层回执。
+
 package org.jfzr.combat;
 
 import java.nio.file.*;

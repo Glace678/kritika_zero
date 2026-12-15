@@ -1,3 +1,8 @@
+// 【模块职责】把已通关塔层的配置奖励登记为可翻牌结算。
+// 【上游入口与下游输出】ChaosTower 进入结算；校验当前关卡与 run_id 后写 stage_settlement_run、stage_settlement_reward。
+// 【线程模型与不变量】结算事务按角色与 run_id 去重，奖励物品必须能在 ItemInfo 找到。
+// 【安全修改指南（供人类与轻量 AI 阅读）】只沿原塔层 RewardId 下发，保持事务回滚与重入不增发的回归。
+
 package org.jfzr.combat;
 
 import java.sql.*;

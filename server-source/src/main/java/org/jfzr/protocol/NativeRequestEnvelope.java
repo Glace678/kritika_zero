@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】提取有原生应用层校验尾的负载，不处理身份认证。
+ * 【上游入口与下游输出】P4ReadOnlyQueries 等入口传入 Packet，检查帧头、序号和两字节校验。
+ * 【线程模型与不变量】校验表只初始化一次，返回负载副本；业务方另验会话权限。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改校验时跑 WorldBossWireRegression 和 ZenithCastBoundaryRegression 的负例。
+ */
 package org.jfzr.protocol;
 
 import java.util.Arrays;

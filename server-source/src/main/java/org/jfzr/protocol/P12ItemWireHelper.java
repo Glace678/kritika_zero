@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】处理原生物品子结构与依标志出现的强化、刻印等附加字段。
+ * 【上游入口与下游输出】P12ConditionalS2cCodec 使用本类读写物品；Apple::Item 类型标签为 24720。
+ * 【线程模型与不变量】每次只处理当前物品，保留 UID、字段顺序和标志关联；不碰背包存储。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改子结构跑 P12DeepeningRegression，核对附加字段有无的两种布局。
+ */
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

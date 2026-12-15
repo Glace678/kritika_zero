@@ -1,3 +1,8 @@
+// 【模块职责】按原资源文件和实体 ID 提取怪物自身与种族属性增幅。
+// 【上游入口与下游输出】FormulaTables 建索引，NPC 属性解析使用 Npc.IncreaseStatusRate 与 RaceInfo.StatusIncreaseRate。
+// 【线程模型与不变量】并发缓存按资源路径和来源类型区分；路径不得离开数据库资源目录。
+// 【安全修改指南（供人类与轻量 AI 阅读）】只扩有明确来源的属性键；测试同 ID 跨文件以及 NPC、Race 不串读。
+
 package org.jfzr.combat;
 
 import java.nio.file.Path;

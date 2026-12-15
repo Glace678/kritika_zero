@@ -1,3 +1,8 @@
+// 【模块职责】读取战斗资源 XML 并提取直接子元素及 value 属性。
+// 【上游入口与下游输出】SkillCast、ChaosTower 和 TowerBuffs 等加载器调用；返回 DOM/字段值，不访问数据库。
+// 【线程模型与不变量】每次解析独立构造解析器；按 BOM 解码，禁止外部 DTD 和 Schema。
+// 【安全修改指南（供人类与轻量 AI 阅读）】嵌套 item/value 不等价于同名直子节点；改后用原 Skill 与 StageBuff 文件复核。
+
 package org.jfzr.combat;
 
 import java.io.StringReader;

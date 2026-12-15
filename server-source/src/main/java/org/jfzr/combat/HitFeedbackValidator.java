@@ -1,3 +1,8 @@
+// 【模块职责】给技能段、目标及普攻回执去重，并提供姿态、距离辅助判定。
+// 【上游入口与下游输出】ToughnessEngine 申领命中组合；EncounterGeometry 读取角度和位移判定结果。
+// 【线程模型与不变量】同步维护定长历史，普通与技能分别记退休序号；房间重置才清理两组状态。
+// 【安全修改指南（供人类与轻量 AI 阅读）】不能以客户端报文次数代替合法命中；修改保留 ToughnessRegression 重复回执用例。
+
 package org.jfzr.combat;
 
 import java.util.*;

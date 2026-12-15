@@ -1,3 +1,8 @@
+// 【模块职责】按关卡阶段约束击杀及结算经验，并追踪任务经验解锁游标。
+// 【上游入口与下游输出】MonsterExperienceDao 和 StageSettlementDao 调用，读取 gameplay_setting 与角色经验事件，更新 solo_quest_cursor。
+// 【线程模型与不变量】使用调用方连接；游标推进须与相关经验操作一起提交，启用起点由 solo_track3_epoch 限制。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改经验条件同时覆盖重复触发、旧事件和等级上限，不补发未证经验。
+
 package org.jfzr.balance;
 
 import java.sql.*;

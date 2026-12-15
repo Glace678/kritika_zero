@@ -1,3 +1,8 @@
+// 【模块职责】计算单机强化升级、失败与保底的吸收链及成本分布。
+// 【上游入口与下游输出】从 SoloEconomy 获取概率和费用；给 EconomyPlan 和 CareerMonteCarlo 返回矩与分布。
+// 【线程模型与不变量】成功推进并清失败数，失败保留当前强化级；概率统一为万分单位。
+// 【安全修改指南（供人类与轻量 AI 阅读）】若改降级或销毁，先扩状态空间，并重算尾部概率与解析矩。
+
 package org.jfzr.balance.equilibrium;
 
 import java.util.ArrayList;

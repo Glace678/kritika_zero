@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】处理关卡载入参数、村庄位置、状态束、清关和选奖布局。
+ * 【上游入口与下游输出】NativeWireCodec 按登记 opcode 委托；0x8D99 是载入参数，0x6AAD 携带状态束。
+ * 【线程模型与不变量】包体回读按 schema 消耗完整字段；不改房间、背包或奖励账本。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】新增字段时同步编码和回读；用 zenith_native_journey.py 检查进图与结算。
+ */
 package org.jfzr.protocol;
 
 import java.util.List;

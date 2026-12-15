@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】读取任务定义与目标，维护旧任务的进度、追踪和历史；召唤讨伐仅作独立只读目标。
+ * 【上游入口与下游输出】QuestSync 调用本类读 Quest、NpcCondition 和 character_quest 系列表。
+ * 【线程模型与不变量】使用既有事务边界；普通击杀只更新 ID 目标，未核实的召唤目标不可入账或核销。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更条件时跑 QuestSummonRegression 和同包交付回归，不猜空值。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
@@ -11,8 +17,10 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
+import org.jfzr.world.quest.QuestSummonRequirement;
 
 public final class QuestDao {
   public static final String AVAILABLE = "AVAILABLE";
@@ -737,43 +745,70 @@ public final class QuestDao {
     }
   }
 
-  public List<QuestDao.Objective> killConditions(QuestDao.Def def) {
-    ArrayList entries = new ArrayList();
-
-    try {
-      List currentEntries;
-      try (Connection connection = this.db.open();
-          PreparedStatement findNpcCondition =
-              connection.prepareStatement(
-                  "SELECT Type, Key, Value, ApprovedStages FROM NpcCondition WHERE"
-                      + " _parent_table='Quest' AND _parent_row_id=? ORDER BY CAST(_ordinal AS"
-                      + " INTEGER), row_id"); ) {
-        findNpcCondition.setString(1, Long.toString(def.rowId()));
-
-        try (ResultSet currentRows = findNpcCondition.executeQuery()) {
-          while (currentRows.next()) {
-            int number = Integer.parseInt(currentRows.getString(3));
-            entries.add(
-                new QuestDao.Objective(
-                    currentRows.getString(1),
-                    currentRows.getString(2),
-                    number,
-                    number,
-                    currentRows.getString(4) == null ? def.stageIds() : currentRows.getString(4)));
-          }
+  private static Optional<QuestSummonRequirement> summon(
+      Connection connection, QuestDao.Def definition, ResultSet row) throws java.sql.SQLException {
+    if (row.getString(3) != null || row.getString(1) != null || row.getString(2) != null) {
+      return Optional.empty();
+    }
+    // Older schemas need no extra column to read an ordinary objective.
+    String sql = "SELECT SummonNpcHuntingCount FROM NpcCondition WHERE row_id=? "
+        + "AND _parent_table='Quest' AND _parent_row_id=? AND Type IS NULL AND Key IS NULL AND Value IS NULL";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, row.getLong(5));
+      query.setString(2, Long.toString(definition.rowId()));
+      try (var result = query.executeQuery()) {
+        if (!result.next()) {
+          throw new IllegalStateException("Missing NPC condition row");
         }
+        return QuestSummonRequirement.read(result.getString(1), row.getString(4));
+      }
+    }
+  }
 
-        currentEntries = List.copyOf(entries);
+  private static boolean unresolved(List<QuestDao.Objective> goals) {
+    return goals.stream().anyMatch(goal -> goal.summon() != null);
+  }
+
+  public List<QuestDao.Objective> killConditions(QuestDao.Def def) {
+    var entries = new ArrayList<QuestDao.Objective>();
+
+    try (Connection connection = this.db.open();
+        PreparedStatement findNpcCondition =
+            connection.prepareStatement(
+                "SELECT Type, Key, Value, ApprovedStages, row_id FROM NpcCondition WHERE"
+                    + " _parent_table='Quest' AND _parent_row_id=? ORDER BY CAST(_ordinal AS"
+                    + " INTEGER), row_id")) {
+      findNpcCondition.setString(1, Long.toString(def.rowId()));
+
+      try (ResultSet currentRows = findNpcCondition.executeQuery()) {
+        while (currentRows.next()) {
+          var special = summon(connection, def, currentRows);
+          if (special.isPresent()) {
+            entries.add(new QuestDao.Objective(special.get()));
+            continue;
+          }
+          int number = Integer.parseInt(currentRows.getString(3));
+          entries.add(
+              new QuestDao.Objective(
+                  currentRows.getString(1),
+                  currentRows.getString(2),
+                  number,
+                  number,
+                  currentRows.getString(4) == null ? def.stageIds() : currentRows.getString(4)));
+        }
       }
 
-      return currentEntries;
+      return List.copyOf(entries);
     } catch (Exception failure) {
       throw new IllegalStateException("Read quest objectives: " + def.questId(), failure);
     }
   }
 
   public boolean accept(long acceptId, QuestDao.Def def) {
-    List entries = this.killConditions(def);
+    var entries = this.killConditions(def);
+    if (unresolved(entries)) {
+      return false;
+    }
 
     try (Connection connection = this.db.open();
         Statement tx = connection.createStatement()) {
@@ -867,7 +902,10 @@ public final class QuestDao {
   public void initializeObjectives(long initializeObjectivesId, String initializeObjectivesKey) {
     QuestDao.Def def = this.definition(initializeObjectivesKey);
     if (def != null) {
-      List entries = this.killConditions(def);
+      var entries = this.killConditions(def);
+      if (unresolved(entries)) {
+        return;
+      }
 
       try (Connection connection = this.db.open();
           Statement tx = connection.createStatement()) {
@@ -1037,6 +1075,10 @@ public final class QuestDao {
           // A kill can be only one of several simultaneous objectives. Never publish a
           // COMPLETABLE state before the inventory, difficulty and stage predicates agree.
           var rule = QuestRulesDao.find(connection, recordKillKey);
+          if (rule != null && QuestSummonRequirement.unresolved(rule)) {
+            tx.execute("ROLLBACK");
+            return false;
+          }
           if (rule != null) {
             QuestRuntimeDao.refresh(connection, recordKillId, rule);
           }
@@ -1056,6 +1098,10 @@ public final class QuestDao {
   }
 
   public boolean submit(long submitId, String submitKey) {
+    var definition = this.definition(submitKey);
+    if (definition != null && unresolved(killConditions(definition))) {
+      return false;
+    }
     try (Connection connection = this.db.open();
         Statement tx = connection.createStatement()) {
       boolean enabled;
@@ -1070,7 +1116,8 @@ public final class QuestDao {
                     + (" character_quest_history(character_id,quest_id,state,accepted_at,comple"
                         + "ted_at,submitted_at,source,quest_type)")
                     + " SELECT"
-                    + " character_id,quest_id,'COMPLETED',accepted_at,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'quest-submit-0x0138',(SELECT"
+                    + " character_id,quest_id,'COMPLETED',accepted_at,CURRENT_TIMESTAMP,"
+                    + "CURRENT_TIMESTAMP,'quest-submit-0x0138',(SELECT"
                     + " z.zh FROM Quest d LEFT JOIN quest_category_zh z ON z.category=d.Category"
                     + " WHERE d.Id=quest_id ORDER BY CASE WHEN d.src_file='Quest/Quest_CN.xml'"
                     + " THEN 0 WHEN d.src_file='Quest/Quest.xml' THEN 1 ELSE 2 END, d.row_id"
@@ -1145,7 +1192,16 @@ public final class QuestDao {
       String classes) {}
 
   public static record Objective(
-      String type, String key, int required, int remaining, String approvedStages) {}
+      String type, String key, int required, int remaining, String approvedStages,
+      QuestSummonRequirement summon) {
+    public Objective(String type, String key, int required, int remaining, String approvedStages) {
+      this(type, key, required, remaining, approvedStages, null);
+    }
+
+    private Objective(QuestSummonRequirement target) {
+      this(null, null, target.count(), target.count(), target.approvedStage(), target);
+    }
+  }
 
   public static record Segment(int lo, int hi) {}
 
@@ -1229,6 +1285,14 @@ public final class QuestDao {
     }
   }
 
+  private static Integer optionalLevelBound(String text) {
+    try {
+      return Integer.valueOf(text.trim());
+    } catch (NumberFormatException malformed) {
+      return null;
+    }
+  }
+
   private static QuestDao.AcceptCondition decodeAcceptCondition(ResultSet currentRows)
       throws java.sql.SQLException {
     Integer number = null;
@@ -1238,15 +1302,8 @@ public final class QuestDao {
       String currentText = text.substring(text.indexOf(40) + 1, text.lastIndexOf(41));
       String[] split = currentText.split(",");
       if (split.length >= 2) {
-        try {
-          number = Integer.valueOf(split[0].trim());
-        } catch (Exception failure) {
-        }
-
-        try {
-          currentNumber = Integer.valueOf(split[1].trim());
-        } catch (Exception currentFailure) {
-        }
+        number = optionalLevelBound(split[0]);
+        currentNumber = optionalLevelBound(split[1]);
       }
     }
 

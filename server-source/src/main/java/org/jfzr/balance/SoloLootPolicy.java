@@ -1,3 +1,8 @@
+// 【模块职责】按角色、原生装备与品质条件抽取普通装备或套装候选。
+// 【上游入口与下游输出】StageSettlementDao 调用；读取游戏角色属性、ItemInfo 与拥有情况，返回装备候选。
+// 【线程模型与不变量】目录缓存经 volatile 发布；随机源与结算连接外传，抽中不等于入账。
+// 【安全修改指南（供人类与轻量 AI 阅读）】等级、职业、已有部位过滤依据原目录；变动后跑 WorldBalanceAudit 保底及回滚子例。
+
 package org.jfzr.balance;
 
 import java.sql.*;

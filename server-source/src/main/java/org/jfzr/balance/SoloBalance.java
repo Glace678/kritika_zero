@@ -1,3 +1,8 @@
+// 【模块职责】读取单机总开关及附加货币、装备增益规则。
+// 【上游入口与下游输出】ServerConfig 构造，Database 与 StageSettlementDao 为装备及结算读取规则。
+// 【线程模型与不变量】配置为值记录；奖励及装备函数不落库，实际收支由调用方负责。
+// 【安全修改指南（供人类与轻量 AI 阅读）】保持关闭档不叠加额外奖励；配置变更用 Phase4BalanceAndFeatureChecks 验证。
+
 package org.jfzr.balance;
 
 import java.util.Properties;

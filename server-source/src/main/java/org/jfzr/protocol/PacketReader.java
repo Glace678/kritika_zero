@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】按游标顺序读小端数值、定长字节和带前缀字符串。
+ * 【上游入口与下游输出】NativeWireCodec 与各业务解析器按自身布局调用，不查表或决定消息类型。
+ * 【线程模型与不变量】实例只在一次解析中使用；游标单位是字节，不能跨线程共用。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整读数或字符串时跑 Phase8PlayabilityRegression 与 WorldBossWireRegression。
+ */
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

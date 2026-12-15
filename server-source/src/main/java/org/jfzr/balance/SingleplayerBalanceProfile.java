@@ -1,3 +1,8 @@
+// 【模块职责】集中校验单机战斗曲线、反馈、难度以及经济费用档位。
+// 【上游入口与下游输出】StageCombatState、DamageFormulaEngine 与 ToughnessEngine 解析 SoloBalance 和可选 UTF-8 热配置。
+// 【线程模型与不变量】以 AtomicReference 发布完整档位；当前调用读取不可变配置，不共享半成品。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改费率、暴击或护甲时先核对单位及上下界，再跑 Phase4BalanceAndFeatureChecks。
+
 package org.jfzr.balance;
 
 import java.io.IOException;

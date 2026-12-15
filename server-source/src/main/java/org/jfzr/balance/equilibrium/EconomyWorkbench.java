@@ -1,3 +1,8 @@
+// 【模块职责】运行离线经济模型，输出建议、随机验证报告和线性规划证据。
+// 【上游入口与下游输出】CLI 读场景及部署配置并调用 EconomyPlan、CareerMonteCarlo；不注册游戏入口。
+// 【线程模型与不变量】输出用 CREATE_NEW，不覆盖旧结果；固定种子仅用于模拟复验。
+// 【安全修改指南（供人类与轻量 AI 阅读）】验证配置时用新输出目录；模拟报告不能自动写进生产配置。
+
 package org.jfzr.balance.equilibrium;
 
 import java.io.BufferedWriter;

@@ -1,3 +1,8 @@
+// 【模块职责】计算房间内限时、按来源记录的属性增量。
+// 【上游入口与下游输出】ChaosTower 经 TowerBuffs 写入，StageCombatState 将仍有效的增量叠加到基础属性。
+// 【线程模型与不变量】房间实例持有；同源替换不累加，已过期增量不参与计算。
+// 【安全修改指南（供人类与轻量 AI 阅读）】增量键从 StatusDeltaInfo 对照；核验同源重复、过期以及重置三种情况。
+
 package org.jfzr.combat;
 
 import java.util.*;

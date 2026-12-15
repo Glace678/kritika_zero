@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】分别计算字段标签与原生消息 opcode。
+ * 【上游入口与下游输出】PacketWriter.fieldTag 用 hash16；完整消息名经 MD5 文本再取 16 位。
+ * 【线程模型与不变量】纯计算不分派；标签和消息名的入口不是同一算法步骤。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改算法后跑 Phase4TransportRegression 与 WorldBossWireRegression 的原生标签校验。
+ */
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

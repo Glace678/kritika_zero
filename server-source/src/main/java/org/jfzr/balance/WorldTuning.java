@@ -1,3 +1,8 @@
+// 【模块职责】承载单机章节经验节奏、等级边界与装备保底阈值。
+// 【上游入口与下游输出】SoloBalance 载入属性配置；SoloLootPolicy、SoloProgressionPolicy 与 WorldBalanceAudit 读取数值。
+// 【线程模型与不变量】值记录不写库存；构造校验限制，默认档和显式配置均经同一入口。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整区间后用 WorldBalanceAudit 检查边界与章节节奏。
+
 package org.jfzr.balance;
 
 import java.util.Properties;

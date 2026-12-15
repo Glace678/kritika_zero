@@ -1,3 +1,8 @@
+// 【模块职责】将职业生涯离线场景整理为等级区间、奖励和装备样本。
+// 【上游入口与下游输出】EconomyWorkbench 读取两份 TSV；EconomyPlan 与 CareerMonteCarlo 消费类型化快照。
+// 【线程模型与不变量】输入快照不连接存档；金按原生单位、时长按场景秒数。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改区间需检查四段是否连续到 Lv70，不以脚本秒数代替实机时间。
+
 package org.jfzr.balance.equilibrium;
 
 import java.io.BufferedReader;

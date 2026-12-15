@@ -1,3 +1,8 @@
+// 【模块职责】给离线单机生涯各区间分配入账、强化、维修与必需开销。
+// 【上游入口与下游输出】EconomyWorkbench 传入 CareerInputs；调用 EnhancementChain 和 RevisedSimplex 后供模拟消费。
+// 【线程模型与不变量】不发布到服务端；比率以各区间原生预期流入为分母，必需花费先于可选开销。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改变上限或预算时需重算 LP 证书及最坏情况可用余额。
+
 package org.jfzr.balance.equilibrium;
 
 import java.util.ArrayList;

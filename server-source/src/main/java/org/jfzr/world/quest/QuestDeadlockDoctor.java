@@ -26,7 +26,7 @@ public final class QuestDeadlockDoctor {
   public enum Code {
     UNKNOWN_RULE, UNKNOWN_HISTORY, BLOCKED_DEFINITION, MISSING_ALL, MISSING_ANY,
     EXCLUSIVE_HISTORY, EXCLUSIVE_ACTIVE, COMPLETED_ONCE, CLASS_CHANGED, LEVEL_OUTSIDE_ACCEPTANCE,
-    COLLECTION_PENDING, COMPLETABLE_ITEM_SHORTFALL
+    COLLECTION_PENDING, COMPLETABLE_ITEM_SHORTFALL, UNSUPPORTED_SUMMON_OBJECTIVE
   }
 
   public record Finding(Code code, String quest, String requirement, long shortage) {}
@@ -155,6 +155,11 @@ public final class QuestDeadlockDoctor {
       inspectPrerequisites(node, state, findings);
       inspectRole(node, state, findings);
       inspectInventory(node, state, findings);
+      QuestSummonRequirement.find(node.rule()).ifPresent(target -> {
+        String detail = QuestSummonRequirement.FIELD + "=" + target.count()
+            + ";ApprovedStages=" + target.approvedStage();
+        findings.add(new Finding(Code.UNSUPPORTED_SUMMON_OBJECTIVE, id, detail, 0));
+      });
     }
     return new Report(state.active().size(), state.history().size(), findings);
   }

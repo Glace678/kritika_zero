@@ -1,3 +1,8 @@
+// 【模块职责】安装单机商店目录视图并计算存储容量。
+// 【上游入口与下游输出】FeatureDb 调用安装，从原商品和 inventory_tab_map 筛选可列商品。
+// 【线程模型与不变量】在调用者提供的 SQLite 连接执行 DDL，容量计算不写库存。
+// 【安全修改指南（供人类与轻量 AI 阅读）】新增商品分类先确认原货架与非 PENDING 背包映射，用 WorldBalanceAudit 复核。
+
 package org.jfzr.balance;
 
 import java.sql.*;

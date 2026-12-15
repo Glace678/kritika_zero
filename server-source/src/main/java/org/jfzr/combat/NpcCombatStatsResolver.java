@@ -1,3 +1,7 @@
+// 【模块职责】按房间等级、难度和怪物模板计算最大生命、攻防等属性。
+// 【上游入口与下游输出】StageCombatState 和 ChaosTower 用服务端的怪物 ID 读取 Npc、NamedNpc 和种族修正，结果供战斗与韧性使用。
+// 【线程模型与不变量】每个房间单独缓存；先关闭 SQLite 读连接，再读模型修正。固定血量不重复乘通用倍率。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整 hitPoints 前区分固定等级和塔层强制等级，复跑 Phase4BalanceAndFeatureChecks、StageGaugeRegression。
 package org.jfzr.combat;
 
 import java.sql.*;

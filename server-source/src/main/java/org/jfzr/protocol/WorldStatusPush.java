@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】构造世界状态服务的原生首次状态通知。
+ * 【上游入口与下游输出】GameContext 在世界状态路径组装 0xFF6D，启动时调用 selfCheck。
+ * 【线程模型与不变量】只编码网关可见状态，不签发会话；字符串和尾字段长度由原布局决定。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改字段后跑 Phase4TransportRegression 与禅式旅程登录前置检查。
+ */
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

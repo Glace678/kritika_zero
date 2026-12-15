@@ -1,3 +1,8 @@
+// 【模块职责】对生涯方案运行镜像随机样本并估计费用、尝试次数和方差。
+// 【上游入口与下游输出】EconomyWorkbench 传入 CareerInputs、EconomyPlan 与种子；输出各阶段统计。
+// 【线程模型与不变量】镜像对共享同一随机流，不同对相互独立；控制变量使用已知矩。
+// 【安全修改指南（供人类与轻量 AI 阅读）】更换转移规则须更新解析矩和控制变量，比较重复种子的误差及方差报告。
+
 package org.jfzr.balance.equilibrium;
 
 import java.util.ArrayList;

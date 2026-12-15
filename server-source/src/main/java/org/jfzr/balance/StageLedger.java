@@ -1,3 +1,8 @@
+// 【模块职责】记录一次副本结算的原生值、实际钱包差额与分录。
+// 【上游入口与下游输出】StageSettlementDao 在领取事务内调用；读取 StageInfo、难度和钱包，写 p3_stage_ledger 与 p3_stage_posting。
+// 【线程模型与不变量】同一连接的 BEGIN IMMEDIATE 内记录；结算失败应随主事务回滚。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整经验或货币字段需同时验证守恒、重复领取和事务回滚。
+
 package org.jfzr.balance;
 
 import java.math.BigDecimal;

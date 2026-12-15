@@ -1,3 +1,8 @@
+// 【模块职责】把混沌塔楼层候选增益解析为允许执行的数值和持续时间。
+// 【上游入口与下游输出】ChaosTower 提供楼层配置，读取 StageBuff.xml、StatusDeltaInfo.xml，结果写入房间 CombatModifiers。
+// 【线程模型与不变量】候选配置仅构造时填充；本局已领取集合由塔实例传入，单层仅尝试一次。
+// 【安全修改指南（供人类与轻量 AI 阅读）】条件脚本和非零起始时间不冒充立即数值增益；复核取样、重复与过期回归。
+
 package org.jfzr.combat;
 
 import java.nio.file.Path;

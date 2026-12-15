@@ -1,3 +1,8 @@
+// 【模块职责】从攻击段与双方属性计算命中概率、伤害、暴击及背击结果。
+// 【上游入口与下游输出】StageCombatState 传入 Actor、Attack 和随机值；读取 FormulaTables 与单机档位，不修改 HP。
+// 【线程模型与不变量】不持有房间战斗状态；几何与动作实例的证据由调用者提供。
+// 【安全修改指南（供人类与轻量 AI 阅读）】HandShot 等段倍率只是上游技能候选，不证明原生发射或碰撞；改公式跑 Phase4BalanceAndFeatureChecks。
+
 package org.jfzr.combat;
 
 import java.util.Map;

@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】为字段随条件出现的原生下行消息提供专用编解码。
+ * 【上游入口与下游输出】P12BinaryWireCodec 把条件包转交本类；例如 0x3EEC 行为或 0x927A 掉落。
+ * 【线程模型与不变量】每包单独推进游标，依标志读写字段；不发掉落、不提交技能。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更标志与字段顺序后跑 P12DeepeningRegression 的原生包回读。
+ */
 package org.jfzr.protocol;
 
 import java.util.ArrayList;

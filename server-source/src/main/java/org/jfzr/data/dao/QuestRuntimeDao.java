@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】管理任务接取、条件进度、交付和奖励事务。独立召唤讨伐在有权威事件前只读。
+ * 【上游入口与下游输出】QuestSync 与开场任务调用；读取 QuestRulesDao 并写入既有任务与奖励表。
+ * 【线程模型与不变量】沿用当前连接和事务；接取、单交、批交在发奖前共同核验，刷新不改旧召唤进度。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】不可用普通死亡补齐召唤条件；跑 QuestSummonRegression 和 0x0138 回归。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
@@ -22,6 +28,7 @@ import org.jfzr.data.Database;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.protocol.SdbSectorReader;
+import org.jfzr.world.quest.QuestSummonRequirement;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -1113,6 +1120,9 @@ public final class QuestRuntimeDao {
 
   static boolean refresh(Connection inputConnection, long refreshId, QuestRulesDao.Rule inputRule)
       throws Exception {
+    if (QuestSummonRequirement.unresolved(inputRule)) {
+      return false;
+    }
     boolean currentReady = ready(inputConnection, refreshId, inputRule);
 
     boolean enabled;
@@ -1135,6 +1145,9 @@ public final class QuestRuntimeDao {
 
   private static boolean ready(
       Connection inputConnection, long readyId, QuestRulesDao.Rule inputRule) throws Exception {
+    if (QuestSummonRequirement.unresolved(inputRule)) {
+      return false;
+    }
     List entries = inputRule.complete().child("Classes").strings();
     if (!entries.isEmpty() && !entries.contains(role(inputConnection, readyId).classCode())) {
       return false;
@@ -1962,6 +1975,14 @@ public final class QuestRuntimeDao {
       boolean inputEnabled,
       String inputMutateKey)
       throws Exception {
+    if (QuestSummonRequirement.unresolved(currentRule)) {
+      currentStatement.execute("ROLLBACK");
+      String refusal = inputEnabled
+          ? "ACCEPT_CONDITION_UNSUPPORTED|" + QuestSummonRequirement.FIELD
+          : "NOT_COMPLETABLE";
+      return new QuestPreparation(QuestRuntimeDao.Outcome.fail(refusal), inputMutateKey);
+    }
+
     QuestRuntimeDao.Outcome preparationFailure;
     if (inputEnabled) {
       preparationFailure =

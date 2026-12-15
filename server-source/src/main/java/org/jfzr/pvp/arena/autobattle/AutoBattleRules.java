@@ -9,11 +9,16 @@ package org.jfzr.pvp.arena.autobattle;
 import static org.jfzr.social.community.SocialBody.require;
 
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.ThreadLocalRandom;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -30,21 +35,66 @@ record AutoBattleRules(
     Map<String, Card> cards, List<String> stages, String randomStage,
     int budget, int maxCards, int maxFirstCost, int width, int height) {
   private static final Logger LOG = LoggerFactory.getLogger(AutoBattleRules.class);
-  private static volatile AutoBattleRules loaded;
+  private record Source(String root, String config) {}
+  private record Loaded(Source source, Path file, AutoBattleRules rules) {}
+
+  private static volatile Loaded loaded;
 
   record Card(int cost, String npc, String attackType) {}
 
   static AutoBattleRules configured() {
-    AutoBattleRules current = loaded;
-    if (current != null) {
-      return current;
+    Source requested = source();
+    Loaded current = loaded;
+    if (current != null && current.source().equals(requested)) {
+      return current.rules();
     }
     synchronized (AutoBattleRules.class) {
-      if (loaded == null) {
-        Path root = Path.of(ServerConfig.load().resourceRoot());
-        loaded = read(root.resolve("Common").resolve("Database").resolve("AutoBattleInfo.xml"));
+      current = loaded;
+      if (current != null && current.source().equals(requested)) {
+        return current.rules();
       }
-      return loaded;
+      Path file = catalogFile(requested);
+      AutoBattleRules rules = current != null && current.file().equals(file) ? current.rules() : read(file);
+      loaded = new Loaded(requested, file, rules);
+      return rules;
+    }
+  }
+
+  private static Source source() {
+    Properties properties = System.getProperties();
+    synchronized (properties) {
+      String root = properties.getProperty("jfzr.resourceRoot");
+      if (root != null && !root.isBlank()) {
+        return new Source(root, null);
+      }
+      root = properties.getProperty("jfzr.resource.root");
+      if (root != null && !root.isBlank()) {
+        return new Source(root.trim(), null);
+      }
+      String config = properties.getProperty("jfzr.config");
+      return new Source(null, config == null || config.isBlank() ? null : config);
+    }
+  }
+
+  private static Path catalogFile(Source source) {
+    try {
+      String root = source.root();
+      if (root == null) {
+        var properties = new Properties();
+        try (var input = source.config() == null ? ServerConfig.class.getResourceAsStream("/config.properties")
+            : Files.newInputStream(Path.of(source.config()))) {
+          if (input == null) {
+            throw new IOException("Missing server configuration");
+          }
+          properties.load(new InputStreamReader(input, StandardCharsets.UTF_8));
+        }
+        root = properties.getProperty("resource.root", "../Resource").trim();
+      }
+      Path folder = Path.of(root.isBlank() ? "../Resource" : root);
+      return folder.resolve("Common/Database/AutoBattleInfo.xml").toRealPath();
+    } catch (IOException | InvalidPathException failure) {
+      LOG.warn("Cannot resolve AutoBattleInfo.xml: {}", failure.getClass().getSimpleName());
+      throw new BusinessRejectionException("bad auto battle catalog source");
     }
   }
 

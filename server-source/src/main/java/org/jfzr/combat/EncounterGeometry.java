@@ -1,3 +1,8 @@
+// 【模块职责】维护房间内已接受的位置及怪物朝向，供背击判定。
+// 【上游入口与下游输出】StageCombatState 提交移动包与怪物姿态；SdbSectorReader 提供出生位置。
+// 【线程模型与不变量】位置、移动信用和观察时刻按房间维护，切场调用 reset。
+// 【安全修改指南（供人类与轻量 AI 阅读）】纵向路径仅受 useVerticalTravel 开关控制；改后复核 FairPlayValidatorRegression。
+
 package org.jfzr.combat;
 
 import java.sql.*;

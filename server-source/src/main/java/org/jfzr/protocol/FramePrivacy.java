@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】标识不能写入普通诊断日志的敏感协议包体。
+ * 【上游入口与下游输出】ConnectionHandler 与 GameContext 记录帧时调用；包括 0xB685 登录交接等包。
+ * 【线程模型与不变量】仅决定日志表现，不改变真正收发；敏感帧不能退化为可读十六进制。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】加敏感字段时核对两处上游日志；跑 Phase4TransportRegression 后检查私有日志。
+ */
 package org.jfzr.protocol;
 
 public final class FramePrivacy {

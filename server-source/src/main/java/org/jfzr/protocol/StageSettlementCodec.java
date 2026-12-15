@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】编解码清关报告、翻牌索引、奖励通知和嵌套物品。
+ * 【上游入口与下游输出】GameHandler 接 0x1B1D 并用结算服务的结果发包；MonsterLootSync 复用物品结构。
+ * 【线程模型与不变量】编解码不发奖，不代替 DAO 幂等；四张卡与容器标签须保持有据。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整字段后跑 zenith_native_journey.py，并检查奖品结构仍可完整回读。
+ */
 package org.jfzr.protocol;
 
 import java.nio.ByteBuffer;

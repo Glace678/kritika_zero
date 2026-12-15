@@ -1,3 +1,8 @@
+// 【模块职责】读取已核对的技能破韧类别。
+// 【上游入口与下游输出】ToughnessEngine 查询包内 p6-verified-skill-tags.tsv；返回 EX、GRAB、CRASH 或普通技能类别。
+// 【线程模型与不变量】类初始化建不可变映射；重复 ID 和未知类别不静默接收。
+// 【安全修改指南（供人类与轻量 AI 阅读）】新增标签要有原始动作或表关联，再跑 ToughnessRegression，不据技能名称猜测。
+
 package org.jfzr.combat;
 
 import java.io.*;

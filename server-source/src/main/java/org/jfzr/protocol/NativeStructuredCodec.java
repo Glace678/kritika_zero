@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】按结构化模式递归读写嵌套对象、容器、标量和日期。
+ * 【上游入口与下游输出】读取 native_structured_schema.xml；P4 查询与 CombatFeedbackSync 使用，世界领主 0xD479 在表内。
+ * 【线程模型与不变量】模式只初始化一次；每包用独立游标，空态只代表序列化默认值。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】新增字段需改模式并用 WorldBossWireRegression 或 ToughnessRegression 回读对应包。
+ */
 package org.jfzr.protocol;
 
 import java.io.InputStream;

@@ -1,3 +1,8 @@
+// 【模块职责】把怪物破韧状态快照编码为面板与状态标志。
+// 【上游入口与下游输出】GameHandler 启动和冲刷；从 ToughnessEngine 取快照，发 S2C 0x221A 与 0x6AAD。
+// 【线程模型与不变量】发布回 Netty 会话事件循环；旧房引擎和城镇会话不得发送更新。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改状态字段先核对 NativeStructuredCodec 字段，再跑 ToughnessRegression。
+
 package org.jfzr.combat;
 
 import java.util.*;

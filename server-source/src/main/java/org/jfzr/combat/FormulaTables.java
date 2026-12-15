@@ -1,3 +1,8 @@
+// 【模块职责】提取原生 NPC 曲线、命中相关刻度和副本难度倍率。
+// 【上游入口与下游输出】StageCombatState 与 ChaosTower 加载；静态读取 NpcStatus.lua、RequiredValueTable.lua 和 StageDifficultySettings.xml。
+// 【线程模型与不变量】规范化资源根后同步建缓存；构造后只读，不执行 Lua。
+// 【安全修改指南（供人类与轻量 AI 阅读）】更改关键曲线时保留必备根键；复核 Phase4BalanceAndFeatureChecks 的难度与伤害。
+
 package org.jfzr.combat;
 
 import java.io.IOException;
