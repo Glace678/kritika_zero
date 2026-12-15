@@ -1,3 +1,8 @@
+// 【模块职责】在现有管理存储中明确分离脱机只读审计观察。
+// 【上游入口与下游输出】observeOnly 使用调用方只读快照和 ReviewFamily.Report，仅返回现有记录数与报告。
+// 【线程模型与不变量】该观察方法不做迁移、账号查找、写日志或执行处分。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改脱机观察需保留 SELECT 及空表边界，禁止接入处分调用。
+
 package org.jfzr.fairplay;
 
 import static org.jfzr.admin.AdminSupport.*;

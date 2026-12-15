@@ -1,3 +1,8 @@
+// 【模块职责】保存角色装备槽是否隐藏的持久偏好。
+// 【上游入口与下游输出】P4FeatureRouter、EquipmentVisibilityUplink 与 RoleListBuilder 使用 p4_hidden_equipment。
+// 【线程模型与不变量】选择器按角色持久化，即使槽空或更换装备仍保留。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改映射先测空槽、复穿与切角不串状态。
+
 package org.jfzr.feature;
 
 import java.sql.Connection;

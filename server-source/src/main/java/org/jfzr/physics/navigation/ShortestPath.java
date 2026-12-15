@@ -1,3 +1,8 @@
+// 【模块职责】求整域可见图上的同质度量点路径。
+// 【上游入口与下游输出】TerrainNavigation 提供网格边界，PathSafety 检验可见边。
+// 【线程模型与不变量】可见性与 Euclidean 权重不同；离线式复杂度，不冒充局部实时引导。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改搜索前复测跨洞不可达及多走廊竞争。
+
 package org.jfzr.physics.navigation;
 
 import java.util.ArrayList;

@@ -1,3 +1,8 @@
+// 【模块职责】计算受击后的动量分配、滞空与速度推进。
+// 【上游入口与下游输出】impact 接收质量和破韧状态，tick 对 Motion 进行离散推进。
+// 【线程模型与不变量】输入输出是值对象，不共享房间状态。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改步长先验证时间、护甲吸收和顶点边界。
+
 package org.jfzr.physics;
 
 public final class KnockbackLaunchSolver {

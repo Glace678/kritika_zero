@@ -1,3 +1,8 @@
+// 【模块职责】在固定地床上推进浅水深度和水平守恒动量。
+// 【上游入口与下游输出】NavTerrain 构造格块，WaterInteraction 输入作用，房间读取场值。
+// 【线程模型与不变量】块实例线程封闭；共享网格面的质量通量相反，水深与动量不可混加。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改 HLL 或时间步先复核静水平衡、守恒和薄水。
+
 package org.jfzr.physics.fluid;
 
 import java.util.Arrays;

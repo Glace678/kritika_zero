@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】编解码任务列表、通知、条件状态与活跃任务变化。
+ * 【上游入口与下游输出】QuestSync 发送 0xE9FA 活跃任务变化，QuestLoginSync 复用登录任务快照编码。
+ * 【线程模型与不变量】只读 DAO 快照；协议字段不写完成标记，字符串以原生长度单位读写。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】新增字段同步 QuestBusinessPackets，跑 QuestGuideWire 与 zenith_native_journey.py。
+ */
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

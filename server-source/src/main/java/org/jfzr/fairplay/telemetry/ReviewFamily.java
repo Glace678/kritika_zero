@@ -1,3 +1,8 @@
+// 【模块职责】对预声明的一组匿名流汇总双尾校正结果。
+// 【上游入口与下游输出】FairPlayEnforcementEngine 的脱机入口提交 SequentialMonitor 集合，输出统计报告。
+// 【线程模型与不变量】全流全尾都入分母；默认依赖场景使用 BY 校正，不挑阳性。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改门槛前保留多重检验反例，复核计数不是处罚建议。
+
 package org.jfzr.fairplay.telemetry;
 
 import java.util.List;

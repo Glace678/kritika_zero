@@ -1,3 +1,8 @@
+// 【模块职责】将观察信号分类，并另提供无身份的脱机遥测复核。
+// 【上游入口与下游输出】reviewTelemetry 只接匿名 SequentialMonitor，返回 ReviewFamily 报告。
+// 【线程模型与不变量】复核结果与业务判定分开，不增加普通策略分数或修改请求是否接受。
+// 【安全修改指南（供人类与轻量 AI 阅读）】保留观察和执行接口隔离；仅用匿名离线样本确认本边界。
+
 package org.jfzr.fairplay;
 
 import java.util.*;

@@ -1,3 +1,8 @@
+// 【模块职责】按表面积代价构建静态包围盒树并查首次候选。
+// 【上游入口与下游输出】StaticConvexScene、LegacySweptScene 传入 AABB 与独立查询工作区。
+// 【线程模型与不变量】树不可变；工作区不能并发共享，并列按原 ID。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改分割须在全量扫描旁路验证不漏、同时间并列不漂移。
+
 package org.jfzr.physics.geometry;
 
 import java.util.ArrayDeque;

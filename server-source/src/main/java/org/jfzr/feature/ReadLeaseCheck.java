@@ -1,3 +1,8 @@
+// 【模块职责】离线验证数据库读取租约的句柄寿命及快照隔离。
+// 【上游入口与下游输出】CLI 要求新测试库，用事件执行器及 WriteTxn 操作合成表 n。
+// 【线程模型与不变量】旧 Statement、ResultSet 在租约结束后不能继续使用；测试自己关闭资源。
+// 【安全修改指南（供人类与轻量 AI 阅读）】仅用新 scratch 库，保留读写交错与失效句柄断言。
+
 package org.jfzr.feature;
 
 import io.netty.util.concurrent.DefaultEventExecutorGroup;

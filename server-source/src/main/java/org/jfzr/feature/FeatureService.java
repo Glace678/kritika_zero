@@ -1,3 +1,8 @@
+// 【模块职责】编排本地购买、仓储领取及会员奖励。
+// 【上游入口与下游输出】FeatureHandler 提交账户、角色及商品，FeatureDb 和账本返回结果。
+// 【线程模型与不变量】不从客户端价格生成扣款；仓储领取以数据库结果为准。
+// 【安全修改指南（供人类与轻量 AI 阅读）】回归已领、容量不足与钱包失败，禁止造默认成功。
+
 package org.jfzr.feature;
 
 import java.time.LocalDateTime;

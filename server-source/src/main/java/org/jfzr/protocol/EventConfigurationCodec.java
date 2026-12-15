@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】组装登录时下发的活动、弹出关卡和 NPC 渲染配置。
+ * 【上游入口与下游输出】LoginBusinessFrames 依据业务帧索引调用 eventInfos、popStageInfos 等编码。
+ * 【线程模型与不变量】只处理本次目录快照；列表尺寸和压缩属性应匹配内容，不启动活动。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整配置布局后跑 Phase4LocalChecks 与 zenith_native_journey.py。
+ */
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

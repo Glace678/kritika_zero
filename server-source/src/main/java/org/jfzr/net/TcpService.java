@@ -1,3 +1,7 @@
+// 【模块职责】创建并管理服务器的 Netty TCP 监听及处理器管线。
+// 【上游入口与下游输出】启动层提供监听参数和事件循环组，服务安装 ConnectionHandler。
+// 【线程模型与不变量】区分共享组与服务所有权，关闭不应误释放其他监听资源。
+// 【安全修改指南（供人类与轻量 AI 阅读）】用本机回环验证启动、连接及正常关闭。
 package org.jfzr.net;
 
 import io.netty.bootstrap.ServerBootstrap;

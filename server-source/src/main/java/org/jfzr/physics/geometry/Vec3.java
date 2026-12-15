@@ -1,3 +1,8 @@
+// 【模块职责】提供连续凸体算法所用的不可变三维向量。
+// 【上游入口与下游输出】Gjk、Bounds3、Convex 与协议坐标适配调用基本运算。
+// 【线程模型与不变量】具体读数和单位由调用方保留，不携带角色身份。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改归一化先核验零向量与退化面处理。
+
 package org.jfzr.physics.geometry;
 
 /** Three-vector arithmetic. Positions use metres; unit directions are dimensionless. */

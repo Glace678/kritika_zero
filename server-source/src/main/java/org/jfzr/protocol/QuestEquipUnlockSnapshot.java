@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】把任务已解锁装备槽合入角色动态快照。
+ * 【上游入口与下游输出】GameContext 出站处理 0x3D6C，取 DAO 已保存的槽位后替换对应区段。
+ * 【线程模型与不变量】只更新当前包体，不授予解锁；原容器之外字段须原样保留。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改容器时跑 QuestEmptyRewardRegression 与重登角色快照检查。
+ */
 package org.jfzr.protocol;
 
 import java.util.ArrayList;

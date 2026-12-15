@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】为快捷栏、技能事件和转职后的重置边界创建数据表。
+ * 【上游入口与下游输出】GameplayMigration 建 character_item_quick_slot 等，并在 character_class_change 后记录技能重置标记。
+ * 【线程模型与不变量】触发器与历史补条由同一事务安装；失败回滚，已有标记不覆盖。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用合成转职记录验证触发器与已有历史，不能实际重置玩家技能。
+ */
 package org.jfzr.data;
 
 import java.sql.Connection;

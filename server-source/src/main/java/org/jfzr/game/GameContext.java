@@ -1,3 +1,8 @@
+// 【模块职责】组装游戏会话的数据库入口和服务对象，集中发布协议帧。
+// 【上游入口与下游输出】GatewayHandler 和 GameHandler 消费角色、进度与副本 DAO；按帧名识别协议。
+// 【线程模型与不变量】数据库延迟初始化受同步保护，跨线程写回会话事件循环并可合并批次。
+// 【安全修改指南（供人类与轻量 AI 阅读）】新增帧同步时保留已有会话顺序和批次边界，复跑 Phase4TransportRegression。
+
 package org.jfzr.game;
 
 import io.netty.buffer.Unpooled;

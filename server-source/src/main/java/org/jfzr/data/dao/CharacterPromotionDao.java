@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】校验转职并在调用方事务内搬迁等级技能与职业。
+ * 【上游入口与下游输出】QuestRuntimeDao 授予转职，PromotionTrialSync 查询导师，ClassPromotionSync 消费 Change。
+ * 【线程模型与不变量】grant 复用调用连接，人物变更与技能/SP 备份不能分开提交。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】测跨职业族的非法目标及重放，不把本地 NPC 存在当成已转职。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

@@ -1,3 +1,8 @@
+// 【模块职责】根据原店铺配方扣材料或金币并生成产物。
+// 【上游入口与下游输出】CraftingSync 调用；静态资源核对配方、ItemInfo 与背包标签，经角色和 FixedNpcInfo 查店铺。
+// 【线程模型与不变量】配方表初始化后使用；投入与产出同事务，装备初始强化在同次创建中设置。
+// 【安全修改指南（供人类与轻量 AI 阅读）】新配方需覆盖材料不足、多件与背包满回滚。
+
 package org.jfzr.economy;
 
 import java.nio.file.Path;

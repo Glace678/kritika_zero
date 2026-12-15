@@ -1,3 +1,8 @@
+// 【模块职责】处理已知的 P9 本地原生报文并选择业务及回复。
+// 【上游入口与下游输出】GameHandler 接入，Phase9Wire 解包，Phase9Endgame 执行并经 Phase9Replies 编码。
+// 【线程模型与不变量】功能受本地开关限制，必须先解析完整包再进入事务。
+// 【安全修改指南（供人类与轻量 AI 阅读）】未知嵌套结构不补造；改入口核对不完整包、负例及合法回执。
+
 package org.jfzr.feature;
 
 import java.time.Clock;

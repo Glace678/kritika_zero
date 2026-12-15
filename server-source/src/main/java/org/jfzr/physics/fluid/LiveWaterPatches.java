@@ -1,3 +1,8 @@
+// 【模块职责】按房间运动样本驱动有界浅水计算块。
+// 【上游入口与下游输出】WaterZoneInteractionService 提交时钟、位置和冲量，读取水面法向与反应。
+// 【线程模型与不变量】由房间线程调用；容量、推进时长和工作量受限，无后台计时器。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改块回收或推进预算，测试离开重入与并行房间隔离。
+
 package org.jfzr.physics.fluid;
 
 import java.util.ArrayList;

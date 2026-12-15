@@ -1,3 +1,8 @@
+// 【模块职责】估计两凸体 Minkowski 差到原点的距离夹界。
+// 【上游入口与下游输出】ConservativeAdvancement 驱动距离查询，Epa 消费结果和支持映射。
+// 【线程模型与不变量】单纯形上界与分离平面下界分开；到预算不自动证接触。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改收敛判定需同时覆盖远离、重叠与细长体。
+
 package org.jfzr.physics.geometry;
 
 import java.util.ArrayList;

@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】编解码全服通知中的类型、角色、物品名称列表和序号。
+ * 【上游入口与下游输出】当前未见生产发器；编解码使用 LoginProtocolCodec 的字符串表示。
+ * 【线程模型与不变量】只处理消息包体，不广播或发放通知中的物品，类型限无符号 32 位。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】重新接线前核对实际 opcode 与接收链，先跑 Phase4LocalChecks。
+ */
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

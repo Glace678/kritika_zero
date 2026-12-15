@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】初始化直购商品目录。
+ * 【上游入口与下游输出】GameplayMigration 应用 direct_purchase_business_defaults.sql，写 direct_purchase_product。
+ * 【线程模型与不变量】建表和种子同事务，已有种子来源则跳过。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】空库和重复启动对照；不执行购买或扣款。
+ */
 package org.jfzr.data;
 
 import java.io.InputStream;

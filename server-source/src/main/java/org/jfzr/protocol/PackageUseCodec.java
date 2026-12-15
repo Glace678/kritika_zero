@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】解析物品包开启请求，编码奖品和结果展示。
+ * 【上游入口与下游输出】PackageUseService 在结算后构造 0xE727，实际奖品以已有服务返回为准。
+ * 【线程模型与不变量】只组包；不抽奖、不写库存、不决定领取成功。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改多项奖励字段后跑 Phase8PlayabilityRegression，核对开包与库存一致。
+ */
 package org.jfzr.protocol;
 
 import java.util.LinkedHashMap;

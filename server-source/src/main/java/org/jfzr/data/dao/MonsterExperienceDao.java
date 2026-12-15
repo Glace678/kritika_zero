@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】计算怪物死亡事件的经验并记录同一事件只获一次。
+ * 【上游入口与下游输出】MonsterExperienceSync 提供角色、副本、扇区和实体身份，查询经验曲线及倍率。
+ * 【线程模型与不变量】BEGIN IMMEDIATE 内绑定死亡记录与角色经验，同一键重放不得重复发放。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】以虚拟角色测非法身份、缺公式和重复死亡，不能只测正向经验值。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

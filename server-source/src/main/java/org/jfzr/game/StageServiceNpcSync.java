@@ -1,3 +1,8 @@
+// 【模块职责】按副本当前状态发布服务 NPC 出生通知。
+// 【上游入口与下游输出】GameHandler 或 StageSettlementSync 触发，使用房间及配置，发 0x6D54。
+// 【线程模型与不变量】服务角色与房间关联；发布不生成怪物击杀、经验或奖励。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改出生点要核对当前 sector 配置及重复发布。
+
 package org.jfzr.game;
 
 import java.sql.Connection;

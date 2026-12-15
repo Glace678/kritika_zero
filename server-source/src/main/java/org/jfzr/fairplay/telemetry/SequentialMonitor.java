@@ -1,3 +1,8 @@
+// 【模块职责】为单条匿名观测流累计有限时期的顺序统计。
+// 【上游入口与下游输出】ObservationStream 提交职业读数和冻结校准，ReviewFamily 读取 Trace。
+// 【线程模型与不变量】Wald 停止后不可复启，Page 独立运行；更新预算须新时期。
+// 【安全修改指南（供人类与轻量 AI 阅读）】检查 TELEMETRY_PROOF.md 的误差账，不将似然指数转为玩家罚分。
+
 package org.jfzr.fairplay.telemetry;
 
 import java.util.ArrayList;

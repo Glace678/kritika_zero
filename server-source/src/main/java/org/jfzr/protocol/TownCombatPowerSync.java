@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】把城镇角色的当前战力写入原生展示字段。
+ * 【上游入口与下游输出】GameContext 发送与改写城镇快照，必要时发布 0x140C 的战力显示。
+ * 【线程模型与不变量】展示不充当战斗攻防输入；只修改可定位的字段，不写装备或属性来源。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改偏移后跑 p4_feature_completion_e2e.py，核对更换装备后的城镇显示。
+ */
 package org.jfzr.protocol;
 
 import java.util.Arrays;

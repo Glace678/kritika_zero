@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】载入怪物经验曲线、倍率与等级差边界。
+ * 【上游入口与下游输出】GameplayMigration 读 NpcStatus.lua 和 GeneralInfo_CN.xml，供 MonsterExperienceDao 查询。
+ * 【线程模型与不变量】规则和来源一次提交，死亡登记复合键不等于授权发奖。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】验证空曲线、错误区间和重跑，不拿默认经验掩盖缺表。
+ */
 package org.jfzr.data;
 
 import java.nio.charset.StandardCharsets;

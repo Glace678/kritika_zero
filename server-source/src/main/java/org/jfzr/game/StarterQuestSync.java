@@ -1,3 +1,8 @@
+// 【模块职责】判断新角色默认任务是否可在入口过渡中自动接受。
+// 【上游入口与下游输出】GameHandler 触发；连接 game_character、ClassInfo 等判断，再走 QuestRuntimeDao。
+// 【线程模型与不变量】仍使用正常接受事务的角色、等级及前置验证；不由入口重复授予。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更默认任务时覆盖已有任务、历史完成与合法初次进入。
+
 package org.jfzr.game;
 
 import java.sql.SQLException;

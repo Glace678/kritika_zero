@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】压缩及解包原生 raw LZMA 字节，不替上层写封包。
+ * 【上游入口与下游输出】为 EventConfigurationCodec 提供压缩器；Phase4LocalChecks 回读属性与原始长度。
+ * 【线程模型与不变量】单次处理不共享流状态；字典、属性和 64 MiB 输出上限必须配套。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改属性或终止规则后跑 Phase4LocalChecks，再核对事件配置原字节。
+ */
 package org.jfzr.protocol;
 
 import java.io.ByteArrayInputStream;

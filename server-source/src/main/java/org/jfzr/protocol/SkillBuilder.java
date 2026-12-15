@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】从职业技能定义重组技能列表、热键与技能专精投影。
+ * 【上游入口与下游输出】GameContext 启动时绑定 ClassSkillDao，角色包编码器调用重建方法。
+ * 【线程模型与不变量】当前包必须绑定正确职业，复用目录不等同复用某位角色的已学技能。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改职业映射后跑 p4_feature_completion_e2e.py 的技能快照与重登。
+ */
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

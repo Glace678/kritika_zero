@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】初始化任务附属奖励结构与称号目录。
+ * 【上游入口与下游输出】GameplayMigration 应用 quest_auxiliary_defaults.sql，从 TitleInfo_CN.xml 导入 quest_title_definition。
+ * 【线程模型与不变量】结构、称号与 quest-title-v1 标记一并提交，异常回滚。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用合成称号 XML 检查缺文件与重复来源，不授予真实称号。
+ */
 package org.jfzr.data;
 
 import java.io.InputStream;

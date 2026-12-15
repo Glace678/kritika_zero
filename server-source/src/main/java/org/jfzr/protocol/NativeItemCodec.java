@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】编解码原生物品及可复用的嵌入前缀。
+ * 【上游入口与下游输出】MailSync、BankSync 和 RebuyWire 处理不同容器时复用同一物品结构。
+ * 【线程模型与不变量】前缀返回精确已用字节；只读写当前物品，UID 不可重新分配。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改布局后跑 Phase8PlayabilityRegression，覆盖仓库和邮件物品表示。
+ */
 package org.jfzr.protocol;
 
 import java.util.Collections;

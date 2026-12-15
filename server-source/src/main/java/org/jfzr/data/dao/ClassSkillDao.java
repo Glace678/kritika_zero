@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】提供职业技能目录、角色拥有技能及快捷栏顺序。
+ * 【上游入口与下游输出】GameContext、SkillBuilder 和 RoleBusinessFrames 读取 class_skill 与 character_skill。
+ * 【线程模型与不变量】初始化使用 BEGIN IMMEDIATE，既有快捷栏状态不能当作未初始化。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用已有手动槽、重复初始化和无匹配职业回归。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

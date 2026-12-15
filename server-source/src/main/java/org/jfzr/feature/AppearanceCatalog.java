@@ -1,3 +1,8 @@
+// 【模块职责】从资源目录提取时装、染色及套装显示的静态数据。
+// 【上游入口与下游输出】独立加载资源配置，供 AvatarDyes、SoloGuildProgress 查询。
+// 【线程模型与不变量】目录载入后供查询，不负责装备归属和扣点。
+// 【安全修改指南（供人类与轻量 AI 阅读）】增加配色前核对通道 ID、颜色定义及缺项处理。
+
 package org.jfzr.feature;
 
 import java.nio.file.*;

@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】根据当前角色装备与属性发布角色状态束。
+ * 【上游入口与下游输出】GameContext.afterPacket、WearSync 等入口触发；状态束使用 0x221A。
+ * 【线程模型与不变量】使用当前会话角色和玩家序号；状态刷新不授予装备或修改库存。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改状态映射后跑 p4_feature_completion_e2e.py 并对照穿戴前后属性。
+ */
 package org.jfzr.protocol;
 
 import java.util.LinkedHashMap;

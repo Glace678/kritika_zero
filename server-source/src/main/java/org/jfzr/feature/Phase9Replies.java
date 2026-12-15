@@ -1,3 +1,8 @@
+// 【模块职责】组合 P9 请求结果与本地只读状态，生成回复正文。
+// 【上游入口与下游输出】Phase9GameplayRouter 调用；角色选择等数据读 p9_selection，并交复合序列化器。
+// 【线程模型与不变量】状态按同一角色读取；输出不是服务执行或已记账证明。
+// 【安全修改指南（供人类与轻量 AI 阅读）】检查过期时间、空列表和失败码，勿用默认回复掩盖业务缺口。
+
 package org.jfzr.feature;
 
 import static org.jfzr.feature.Phase9Payloads.*;

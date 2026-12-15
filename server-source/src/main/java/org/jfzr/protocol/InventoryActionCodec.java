@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】解析库存排序与移除请求，并编码结果。
+ * 【上游入口与下游输出】InventoryActions 通过本类读取槽位及列表；是否允许排序和移除由业务校验。
+ * 【线程模型与不变量】编解码不移动或删除物品；长度、页签及索引须保留原始布局。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整布局后跑 p4_feature_completion_e2e.py 并核对排序和拒绝。
+ */
 package org.jfzr.protocol;
 
 import java.util.ArrayList;

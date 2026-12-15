@@ -1,3 +1,8 @@
+// 【模块职责】在登录业务帧中投影当前会员层级与到期属性。
+// 【上游入口与下游输出】LoginBusinessFrames 调用；读取 FeatureDb 会员状态，现有登录路径分开处理账户等级发放。
+// 【线程模型与不变量】替换仅作用于可识别结构，补丁失败保留原正文。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改位宽或时区需验证原帧保持及实际账户状态，不补造购买。
+
 package org.jfzr.feature;
 
 import java.io.ByteArrayOutputStream;

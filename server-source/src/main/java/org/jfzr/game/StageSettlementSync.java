@@ -1,3 +1,8 @@
+// 【模块职责】展示副本结算并处理翻牌及已领取回执。
+// 【上游入口与下游输出】GameHandler 调度，StageSettlementDao 登记和领取后发布奖励、背包及角色进度。
+// 【线程模型与不变量】按当次 run 与角色读取；未提交的背包或奖励变化不得先发布。
+// 【安全修改指南（供人类与轻量 AI 阅读）】验证背包满、同一卡重试与事务回滚，勿用任意奖励填缺项。
+
 package org.jfzr.game;
 
 import java.sql.Connection;

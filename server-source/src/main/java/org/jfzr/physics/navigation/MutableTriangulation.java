@@ -1,3 +1,8 @@
+// 【模块职责】维护构建时三角面与边的双向关联。
+// 【上游入口与下游输出】ConstraintRecovery、ExhaustiveTriangulation 与构建器执行局部拓扑更新。
+// 【线程模型与不变量】面正向，每边至多两邻面；任何修改必须更新两侧索引。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改翻边和删面须检查关联一致与重边。
+
 package org.jfzr.physics.navigation;
 
 import java.util.ArrayDeque;

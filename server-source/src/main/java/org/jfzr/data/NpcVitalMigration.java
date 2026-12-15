@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】装载 NPC 生命公式、种族和默认状态。
+ * 【上游入口与下游输出】GameplayMigration 从 NPC 索引及 Common 下原表导入 npc_vital_default 和生命曲线。
+ * 【线程模型与不变量】在一事务写规则和 npc-life-v1 标记，解析拒绝越界源。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】反测恶意相对路径和缺文件，不能将默认 HP 当某次实体的血量。
+ */
 package org.jfzr.data;
 
 import java.nio.charset.StandardCharsets;

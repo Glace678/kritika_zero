@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】向当前角色补发已学习技能的等级快照。
+ * 【上游入口与下游输出】ClassPromotionSync 和 ProgressionSync 调用；读取 SkillGrowthDao 与 promotion.skill_tab_index，发 0x1AA5。
+ * 【线程模型与不变量】核对当前角色和非零角色序号；只发布存档，不改变等级。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整页签映射后用 p4_feature_completion_e2e.py 验证已有技能重登。
+ */
 package org.jfzr.protocol;
 
 import org.jfzr.data.dao.SkillGrowthDao;

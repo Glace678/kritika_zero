@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】合成教程完成状态、管理项和已报告标记。
+ * 【上游入口与下游输出】TutorialProgressSync 经 GameContext 读 character_progress 与 tutorial_progress_marker、character_tutorial_state。
+ * 【线程模型与不变量】状态以同一连接事务读取，报告重复插入不产生第二条。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】验证非法标记及初次/重复报告，不等同于完成教程。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

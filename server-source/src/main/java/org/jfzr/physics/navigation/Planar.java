@@ -1,3 +1,8 @@
+// 【模块职责】提供点排序、共线线段和严格相交基础判定。
+// 【上游入口与下游输出】MutableTriangulation 与 RingValidation 调用 ExactPredicates 的方向符号。
+// 【线程模型与不变量】确定排序及严格相交与端点相接必须区分。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改相交前测试共线端点、重叠和真正横穿。
+
 package org.jfzr.physics.navigation;
 
 import java.util.Comparator;

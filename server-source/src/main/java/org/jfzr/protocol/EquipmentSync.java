@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】把当前装备快照转换为在线装备变更和已捕获包的投影。
+ * 【上游入口与下游输出】EquipmentActions 与 EnhanceSync 使用 0x4BE3 装备变化；GameContext 出站调用 rewrite。
+ * 【线程模型与不变量】只使用会话当前装备快照，不更改库存；UID、槽位和角色绑定须一致。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改派发结构后跑 p4_feature_completion_e2e.py，核对装备、强化与重登。
+ */
 package org.jfzr.protocol;
 
 import java.util.List;

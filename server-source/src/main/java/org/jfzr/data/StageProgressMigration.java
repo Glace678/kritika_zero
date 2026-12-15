@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】建立清关历史结构并导入快捷 NPC 设置。
+ * 【上游入口与下游输出】GameplayMigration 读取 GeneralInfo_CN.xml 的中国区快捷服务 NPC，写 gameplay_setting。
+ * 【线程模型与不变量】表和规则一次提交，指定资源中定义数量不符则回滚。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】验证缺定义或重复定义；建表不代表任何角色已通关。
+ */
 package org.jfzr.data;
 
 import java.nio.file.Path;

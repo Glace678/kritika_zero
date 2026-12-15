@@ -1,3 +1,8 @@
+// 【模块职责】重写并发布玩家引导标记与完成通知。
+// 【上游入口与下游输出】GameContext 和 GameHandler 调用，使用角色引导状态，0xF5F6 发送完成标记。
+// 【线程模型与不变量】通知与对应角色绑定；已完成的持久标记不是本次新事件。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更标记要对照 TutorialNoticeCodec，并复测初次进城和回登。
+
 package org.jfzr.game;
 
 import org.jfzr.data.dao.CharacterDao;

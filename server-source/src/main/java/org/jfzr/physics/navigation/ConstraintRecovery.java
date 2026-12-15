@@ -1,3 +1,8 @@
+// 【模块职责】用局部翻边恢复必须出现在网格中的约束段。
+// 【上游入口与下游输出】ConstrainedDelaunay 提供 MutableTriangulation 与已受保护边。
+// 【线程模型与不变量】翻边限合法凸四边形，不翻受保护边；结果仍可能未恢复。
+// 【安全修改指南（供人类与轻量 AI 阅读）】不要用删除相交边跳过校验，测停滞和显式交点。
+
 package org.jfzr.physics.navigation;
 
 import java.util.ArrayDeque;

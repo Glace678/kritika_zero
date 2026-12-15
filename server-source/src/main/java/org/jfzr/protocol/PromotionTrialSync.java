@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】核实转职试炼召唤请求并生成导师实体包。
+ * 【上游入口与下游输出】GameHandler 的 0x3BB9 进入 createNpc，已验证情况下发 0x6D54。
+ * 【线程模型与不变量】按当前试炼、角色、扇区和既有召唤记录判断；不要把导师当清场怪。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改请求或生成布局前后跑 StageRoomIntegrationRegression 和实际转职链。
+ */
 package org.jfzr.protocol;
 
 import java.util.Arrays;

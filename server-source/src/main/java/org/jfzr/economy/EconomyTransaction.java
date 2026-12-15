@@ -1,3 +1,8 @@
+// 【模块职责】封装本地点数及库存操作的 SQLite 即时写事务。
+// 【上游入口与下游输出】经济服务将命令交给 write；钱包辅助方法读写 game_character.gold。
+// 【线程模型与不变量】先取得 BEGIN IMMEDIATE，再执行命令；异常回滚，不含网络 IO。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整钱包边界时覆盖余额不足、溢出和中途失败。
+
 package org.jfzr.economy;
 
 import java.sql.*;

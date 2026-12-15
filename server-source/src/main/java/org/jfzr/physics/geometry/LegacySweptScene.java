@@ -1,3 +1,8 @@
+// 【模块职责】用静态 BVH 缩小原有轴对齐扫掠的候选集合。
+// 【上游入口与下游输出】ServerPhysicsWorld 查询，SweptColliderCCD 保留最终时点、法向和并列规则。
+// 【线程模型与不变量】宽相可多报，原列表 ID 次序不因树遍历改变。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改索引同一输入对照旧扫掠，覆盖零时出界并列。
+
 package org.jfzr.physics.geometry;
 
 import java.util.ArrayList;

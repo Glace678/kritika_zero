@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】组装技能和物品快捷槽的原生表示。
+ * 【上游入口与下游输出】SkillActions、SkillResetSync 复用编码，区分 SKILL 和 ITEM。
+ * 【线程模型与不变量】只编码当前绑定；不能把清空快捷槽视作卸装或删除包内物品。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改槽类型后跑 p4_feature_completion_e2e.py 的快捷槽和重登。
+ */
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

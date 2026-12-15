@@ -1,3 +1,8 @@
+// 【模块职责】集中声明物品、商店和显示帧使用的本机启动参数。
+// 【上游入口与下游输出】FeatureHandler、BackpackSender 等读取静态系统属性。
+// 【线程模型与不变量】类加载时确定静态取值；参数不代表玩家授权或业务真值。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改默认值先核对原生结构与关闭开关的回归。
+
 package org.jfzr.feature;
 
 import java.time.LocalDate;

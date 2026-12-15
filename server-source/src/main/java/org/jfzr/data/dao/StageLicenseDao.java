@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】管理副本执照、难度和入场返回地点。
+ * 【上游入口与下游输出】DungeonEntry 检查 allowed，StageLicenseSync 刷新名单，VillageReturnSync 读取落点。
+ * 【线程模型与不变量】refresh 在同一事务应用默认执照与查询；碰撞的关卡哈希不默选。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】测无执照、含糊哈希及空返回点，不启动真实账号关卡。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

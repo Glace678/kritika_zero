@@ -1,3 +1,8 @@
+// 【模块职责】处理技能学习、技能栏与重置入口中的本地操作。
+// 【上游入口与下游输出】GameHandler 传请求，SkillActionCodec 解包，SkillLearningDao 服务学习并返回 SP 变化。
+// 【线程模型与不变量】当前角色所属和完整请求是前置；先提交学习再展示技能。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改学习规则要对照合法槽位、前置和现金点以外的 SP 来源。
+
 package org.jfzr.feature;
 
 import java.util.ArrayList;

@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】读取武器的组件 UID 和静态属性。
+ * 【上游入口与下游输出】GameContext 的武器数据入口查询 weapon_uid_map 与 weapon_attr_map。
+ * 【线程模型与不变量】每次取独立连接，找不到映射返回 null，属性按键排序。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】测未知物品与多个候选时的选取顺序，不生成未经配置的 UID。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

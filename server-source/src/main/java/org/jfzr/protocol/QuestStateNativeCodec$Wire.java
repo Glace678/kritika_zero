@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】维护旧任务包编解码游标与字段记录。
+ * 【上游入口与下游输出】受旧 $Structure 回调驱动并记入 $Field，现 QuestStateNativeCodec 使用 NativeWireCodec。
+ * 【线程模型与不变量】实例属于单包，嵌套对象共享偏移但保持局部字段上下文。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改边界前复查实际用途，以 javac 和 QuestGuideWire 验证现有任务路径。
+ */
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

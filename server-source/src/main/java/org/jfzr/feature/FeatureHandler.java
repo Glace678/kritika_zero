@@ -1,3 +1,8 @@
+// 【模块职责】协调本地商店、会员、仓储、扩容等原生功能请求。
+// 【上游入口与下游输出】GameHandler 调用，校验当前会话后调用 FeatureService 与 FeatureDb。
+// 【线程模型与不变量】会话网络发布与后台定时诊断分开管理，关闭时停止后台任务。
+// 【安全修改指南（供人类与轻量 AI 阅读）】扩功能前核对对应 opcode、购买限制和到账失败分支。
+
 package org.jfzr.feature;
 
 import java.io.ByteArrayOutputStream;

@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】读取和更新角色 VIP 状态行。
+ * 【上游入口与下游输出】当前主源码未见外部调用；find 与 upsert 对应 character_vip 的角色键。
+ * 【线程模型与不变量】调用分别租借连接，缺记录返回 null，单条 UPSERT 保存。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用缺记录、重复修改及跨角色数据测试，不推定 VIP 生效边界。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

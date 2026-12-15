@@ -1,3 +1,8 @@
+// 【模块职责】保存房间内已接受的运动样本并查询静态碰撞与水体。
+// 【上游入口与下游输出】StageCombatState 调用；使用地图碰撞索引及本房间流体观察。
+// 【线程模型与不变量】静态地形可共享，演员历史与流体记录按房间隔离。
+// 【安全修改指南（供人类与轻量 AI 阅读）】流体反应不作命中许可；改碰撞跑 PhysicsAuthorityRegressionTest。
+
 package org.jfzr.physics;
 
 import java.nio.file.Path;

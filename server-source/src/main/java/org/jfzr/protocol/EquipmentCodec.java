@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】读写装备物品、穿戴容器及原生库存元数据。
+ * 【上游入口与下游输出】StageSettlementSync 与 MonsterLootSync 复用 Weapon/ItemView；EquipmentSync 改写装备投影。
+ * 【线程模型与不变量】每次只编解码传入包；保持物品序号高低位和模板 ID，不能重新绑定物品。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改物品字段先跑 RecoveryRegression，再跑 zenith_native_journey.py 拾取检查。
+ */
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

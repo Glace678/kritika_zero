@@ -1,3 +1,8 @@
+// 【模块职责】分流 P12 Wave1 的动作、Buff、角色选择和副本状态。
+// 【上游入口与下游输出】P12WaveHandlers 调用；依据会话、权威阶段及对应数据解码业务。
+// 【线程模型与不变量】只有已成立上游条件才更新；候选动作不等于命中或通关。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更只能沿原生阶段与字段证据，保留未完成和拒绝分支。
+
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;

@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】准备并查询副本结算、回执以及奖励卡领取。
+ * 【上游入口与下游输出】StageSettlementSync 和 TowerSettlement 传角色与 run/卡号，输出 Run、Claim 或回执字节。
+ * 【线程模型与不变量】写路径使用 BEGIN IMMEDIATE，持久键绑定角色和运行，异关复用不允许。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】测试同一运行重放和越界卡号；回执存在不等于新的战斗胜利。
+ */
 package org.jfzr.data.dao;
 
 import java.security.SecureRandom;

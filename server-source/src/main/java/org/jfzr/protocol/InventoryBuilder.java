@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】拼装原生背包物品列表及位置快照。
+ * 【上游入口与下游输出】GameHandler 与 FeatureHandler 调用 build；编码已读出的物品及页签位置。
+ * 【线程模型与不变量】每次处理一个库存快照；不发物品、不分配新序号，保持条目与位置配对。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改列表结构后跑 p4_feature_completion_e2e.py 与重登库存检查。
+ */
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

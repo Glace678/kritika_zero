@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】组装弹出副本列表和可进入关卡结果的历史原生布局。
+ * 【上游入口与下游输出】独立构建器含 rawPayload 与 LZ4 字面量编码；当前未见生产调用。
+ * 【线程模型与不变量】只根据传入条目组包，不授予许可证，也不把可用列表当获准开局。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】重新接线需核对 ServerFrameCatalog 的真实帧并跑进关回归。
+ */
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

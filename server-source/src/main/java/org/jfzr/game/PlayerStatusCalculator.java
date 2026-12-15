@@ -1,3 +1,8 @@
+// 【模块职责】汇总角色基础、成长与装备等数值，用于属性状态投影。
+// 【上游入口与下游输出】GameContext 与 ActorEquipmentStatusSync 调用；从 DefaultStatusData 等来源读取属性规则。
+// 【线程模型与不变量】计算入口同步，输出当前计算的数值和修订标识，不作为发奖入口。
+// 【安全修改指南（供人类与轻量 AI 阅读）】扩属性键时先核对规则单位和来源，验证穿脱装备的状态差异。
+
 package org.jfzr.game;
 
 import java.nio.charset.StandardCharsets;

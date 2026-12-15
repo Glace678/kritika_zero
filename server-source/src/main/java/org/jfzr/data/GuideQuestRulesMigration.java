@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】导入启用 GUIDE 任务。
+ * 【上游入口与下游输出】GameplayMigration 读 QuestList.xml 并核对 Quest 索引，写 quest_rule_definition。
+ * 【线程模型与不变量】导入和来源标记同事务，空目录报错。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】测试越界路径、索引缺项和无启用引导。
+ */
 package org.jfzr.data;
 
 import java.nio.file.Path;

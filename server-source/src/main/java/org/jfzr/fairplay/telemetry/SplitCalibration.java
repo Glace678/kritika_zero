@@ -1,3 +1,8 @@
+// 【模块职责】用独立样本冻结按职业分组的测量区间与秩。
+// 【上游入口与下游输出】Trainer 构建校准表；SequentialMonitor 读取创新量、间隔及两类速率。
+// 【线程模型与不变量】各列单位独立，线上行不训练自身，本期快照只读。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更列或分位需验证异常输入和秩计算，不导入真实玩家标识。
+
 package org.jfzr.fairplay.telemetry;
 
 import java.util.Arrays;

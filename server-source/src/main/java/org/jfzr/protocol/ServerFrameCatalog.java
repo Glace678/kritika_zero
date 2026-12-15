@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】把服务器帧调度表转换为按索引生成的业务帧。
+ * 【上游入口与下游输出】读 server_frame_schedule.tsv；GameHandler、QuestSync 与 StageSegmentSynthesizer 使用。
+ * 【线程模型与不变量】定义表只初始化一次；每次生成要以当前 Session 和角色投影为准。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改调度或生成映射后跑 zenith_native_journey.py，检查进图、回城及重登。
+ */
 package org.jfzr.protocol;
 
 import java.io.IOException;

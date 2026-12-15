@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】把真实背包容量同步到玩家信息与快照字段。
+ * 【上游入口与下游输出】GameContext 与 FeatureHandler 调用 InventoryCapacityDao；0x2465 的属性键 41 表示容量级别。
+ * 【线程模型与不变量】只改当前角色匹配的展示；不会购买扩容或移动物品。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改字段后跑 p4_feature_completion_e2e.py 并核对重登的容量。
+ */
 package org.jfzr.protocol;
 
 import org.jfzr.data.dao.CharacterDao;

@@ -1,3 +1,8 @@
+// 【模块职责】定义凸形支持映射、支撑局部半径和刚体运动。
+// 【上游入口与下游输出】Gjk 与 ConservativeAdvancement 制作 Minkowski 差和运动查询。
+// 【线程模型与不变量】支持点使用局部坐标，半径须包住所有绕枢轴的点。
+// 【安全修改指南（供人类与轻量 AI 阅读）】加入形状需同时证明支持和保守半径，不只验证绘制。
+
 package org.jfzr.physics.geometry;
 
 import java.util.List;

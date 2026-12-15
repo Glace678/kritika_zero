@@ -1,3 +1,8 @@
+// 【模块职责】按技能学习账本回滚角色技能与返还实际花费 SP。
+// 【上游入口与下游输出】SkillActions 与消耗品路径调用；读取 character_skill_spending 和上次重置游标。
+// 【线程模型与不变量】处理对应角色账本；默认技能和未花费点数不凭等级退款。
+// 【安全修改指南（供人类与轻量 AI 阅读）】复核二次使用、异常顺序及物品和 SP 一次性事务。
+
 package org.jfzr.feature;
 
 import java.sql.*;

@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】载入简体中文文本供游戏查询。
+ * 【上游入口与下游输出】启动端装载 FontConfig_zh-Hans.txt，OpcodeHash 和 NpcXmlCatalog 查询。
+ * 【线程模型与不变量】同步和后台加载协调，volatile MAP 发布不可变映射。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】测未知键、缺文件和并发查找，保留调用方约定回退。
+ */
 package org.jfzr.data;
 
 import java.io.BufferedReader;

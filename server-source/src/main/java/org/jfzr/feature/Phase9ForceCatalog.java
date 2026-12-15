@@ -1,3 +1,8 @@
+// 【模块职责】将原始属性强化规则映射为同一持久 R1 键。
+// 【上游入口与下游输出】Phase9Endgame、Phase9Expansion 读取 XML 容量、绝对值和概率分支。
+// 【线程模型与不变量】原生 ID 与早期本地数值别名归一，配置记录供只读比较。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更键或概率先验证重复 ID 和上限，不用近似名称合并。
+
 package org.jfzr.feature;
 
 import java.nio.file.Files;

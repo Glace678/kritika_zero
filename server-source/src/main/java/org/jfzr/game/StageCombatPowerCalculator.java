@@ -1,3 +1,8 @@
+// 【模块职责】根据职业、等级和角色属性计算副本推荐战斗力投影。
+// 【上游入口与下游输出】ServerFrameCatalog、GuildSync、TownCombatPowerSync 调用，读取职业基值与战力权重表。
+// 【线程模型与不变量】每次对传入属性计算；显示战力不代替实际伤害或进入许可。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改评分需用相同面板对照各显示入口，并核对暴击评级单位。
+
 package org.jfzr.game;
 
 import java.sql.Connection;

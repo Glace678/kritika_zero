@@ -1,3 +1,8 @@
+// 【模块职责】从中文植物资源文件读取可引用的植物 ID。
+// 【上游入口与下游输出】Phase9Endgame 通过资源根加载 PlantInfo_CN.xml，用于本地种植规则。
+// 【线程模型与不变量】配置缓存并发共享，不记录种植者或完成时间。
+// 【安全修改指南（供人类与轻量 AI 阅读）】补植物需有原始资源行，读取失败不得当成已种植。
+
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;

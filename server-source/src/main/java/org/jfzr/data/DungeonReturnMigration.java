@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】补齐副本登记的返回坐标列。
+ * 【上游入口与下游输出】GameplayMigration 检查 character_dungeon_entry 表结构再加列。
+ * 【线程模型与不变量】单个事务提交；缺表时报错回滚。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】合成库验证缺表和部分列存在，不查真实角色落点。
+ */
 package org.jfzr.data;
 
 import java.sql.Connection;

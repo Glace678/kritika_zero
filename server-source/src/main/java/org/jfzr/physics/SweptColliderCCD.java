@@ -1,3 +1,8 @@
+// 【模块职责】求移动轴对齐盒与障碍首次相交。
+// 【上游入口与下游输出】ServerPhysicsWorld 和 LegacySweptScene 提交原点、位移、半径与 Box 列表。
+// 【线程模型与不变量】纯查询；命中含时间和法向，候选索引不能取代此判决。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改容差先测跨越、切边和出边起步。
+
 package org.jfzr.physics;
 
 import java.util.List;

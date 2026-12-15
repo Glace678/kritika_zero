@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】读取角色与背包容量并执行扩容购买。
+ * 【上游入口与下游输出】FeatureHandler 调 purchase，InventoryCapacitySync 用 State 显示等级与格数。
+ * 【线程模型与不变量】BEGIN IMMEDIATE 内验证账号拥有者和请求标识，扣款与扩容记录同事务。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用重复请求、错误拥有者和余额不足的合成库验证。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

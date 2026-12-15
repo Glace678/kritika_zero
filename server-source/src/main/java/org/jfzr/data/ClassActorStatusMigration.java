@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】导入职业初始状态与来源摘要。
+ * 【上游入口与下游输出】GameplayMigration 从 ClassInfo.src_file 读 DefaultStatus，写 class_actor_status_default。
+ * 【线程模型与不变量】默认值与来源标记一次提交，已有路径不重导，未知类型保留 String。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用合成 XML 检查二次导入和路径越界，路径标记不是热更新。
+ */
 package org.jfzr.data;
 
 import java.nio.file.Files;

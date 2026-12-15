@@ -1,3 +1,8 @@
+// 【模块职责】派发装备操作并呈现实际装备和背包变化。
+// 【上游入口与下游输出】GameHandler 使用 EquipmentActions 的原生请求入口。
+// 【线程模型与不变量】按当前角色查装备，不用显示槽代替归属；回执跟随结果。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改穿脱接口覆盖非法槽、切角和已装备实例。
+
 package org.jfzr.feature;
 
 import org.jfzr.data.dao.CharacterDao;

@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】按权威 NPC 生命配置重写关卡生成帧的生命槽位。
+ * 【上游入口与下游输出】GameContext 与 StageBusinessFrames 在发 0xF704、0x6D54 之前调用，并经 NpcVitalDao 获取定义。
+ * 【线程模型与不变量】只改当前回包的生命字段；初始按索引识别，显式波次按 NPC ID 识别。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更偏移后跑 StageRoomIntegrationRegression、ToughnessRegression。
+ */
 package org.jfzr.protocol;
 
 import java.nio.ByteBuffer;

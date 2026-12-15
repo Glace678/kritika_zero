@@ -1,3 +1,8 @@
+// 【模块职责】解析原生礼包使用，核对来源并发布消耗及到账物品。
+// 【上游入口与下游输出】GameHandler 转入 PackageUseCodec，ConsumableUseDao 返回所消耗物品和发放结果。
+// 【线程模型与不变量】包来源须唯一并属于当前角色；文本提示不替代真实库存变化。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改礼包类型先确认来源证据，复核不支持、重复和背包满。
+
 package org.jfzr.feature;
 
 import java.util.List;

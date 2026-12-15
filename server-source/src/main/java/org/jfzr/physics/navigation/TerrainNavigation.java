@@ -1,3 +1,8 @@
+// 【模块职责】将已证地形和水格转换为带表面的导航网。
+// 【上游入口与下游输出】ServerPhysicsWorld 等按地图输入 Zone 与已验证干地，供导航查询。
+// 【线程模型与不变量】在内存构建，缺水区不能默认是干地。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改取格来源须验证多格水面及缺样不连通。
+
 package org.jfzr.physics.navigation;
 
 import java.util.ArrayList;

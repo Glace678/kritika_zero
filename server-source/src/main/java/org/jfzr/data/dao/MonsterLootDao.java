@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】生成、查询并领取当前扇区的怪物掉落。
+ * 【上游入口与下游输出】MonsterLootSync 传入角色、运行与扇区，消费 Ground 和 Claim。
+ * 【线程模型与不变量】死亡和拾取入口各用 BEGIN IMMEDIATE，掉落行的角色、运行及扇区不能混用。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用重复死亡、他人掉落及无活动配置的反例，不写真实背包。
+ */
 package org.jfzr.data.dao;
 
 import java.security.SecureRandom;

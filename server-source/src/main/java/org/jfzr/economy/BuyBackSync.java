@@ -1,3 +1,8 @@
+// 【模块职责】连接商人回购服务与背包、钱包显示。
+// 【上游入口与下游输出】读取 BuyBackService 提供的报价和恢复回执，再从 character_inventory 回读物品。
+// 【线程模型与不变量】按当前角色使用票据；无已恢复物品时不发布伪造定义。
+// 【安全修改指南（供人类与轻量 AI 阅读）】检查恢复后的格位、数量、装备选项和余额，不根据前端报价复算。
+
 package org.jfzr.economy;
 
 import java.sql.SQLException;

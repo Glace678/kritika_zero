@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】在场景载入期间暂存按配置门控的出站包。
+ * 【上游入口与下游输出】Session 持有实例；GameHandler 开关窗口，GameContext 的 intercept 决定是否延后发送。
+ * 【线程模型与不变量】队列属于当前会话；开关、刷新、丢弃必须保持顺序，不跨角色保留。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改时序后跑 StageRoomIntegrationRegression 与 zenith_native_journey.py 的切区回读。
+ */
 package org.jfzr.protocol;
 
 import java.util.ArrayList;

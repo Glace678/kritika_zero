@@ -1,3 +1,8 @@
+// 【模块职责】保存不重叠浮点展开以给几何行列式判符。
+// 【上游入口与下游输出】ExactPredicates 传入数值组合，按展开本身求符号。
+// 【线程模型与不变量】按绝对量有序加项；不得先舍入求和后再判符。
+// 【安全修改指南（供人类与轻量 AI 阅读）】更改误差拆分前复测指数边界和消去。
+
 package org.jfzr.physics.navigation;
 
 import java.util.Arrays;

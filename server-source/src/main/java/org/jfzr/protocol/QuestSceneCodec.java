@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】编码场景任务标记及绑定在 NPC 上的任务外观。
+ * 【上游入口与下游输出】QuestSceneSync 调用 marks 发送 0xD3F6，使用已选角色的任务标记集合。
+ * 【线程模型与不变量】每包单独生成，不改任务或 NPC 实体；保留字段标签与用途。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改后在 zenith_native_journey.py 检查实际任务场景回执。
+ */
 package org.jfzr.protocol;
 
 import java.util.Arrays;

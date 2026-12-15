@@ -1,3 +1,8 @@
+// 【模块职责】维护原装备标签映射和状态修订追踪。
+// 【上游入口与下游输出】FeatureSchema 安装相关结构，RoleListBuilder、GameBatch 与 PlayerStatusCalculator 读取。
+// 【线程模型与不变量】装备状态变动由 SQLite 触发器推进修订；投影不是新装备。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改标签或触发器后覆盖穿脱、洗练和角色隔离。
+
 package org.jfzr.feature;
 
 import java.sql.*;

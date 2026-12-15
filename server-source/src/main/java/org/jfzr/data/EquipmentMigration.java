@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】初始化装备实例数据结构并同步历史物品别名与等级属性。
+ * 【上游入口与下游输出】GameContext 启动调用 apply，结合原物品表、职业默认装备和 ItemStatusByLevel.xml。
+ * 【线程模型与不变量】同一连接事务写入装备结构、投影和迁移来源记录。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用合成装备库测试同一旧别名及缺等级来源，禁止直接在真实存档运行。
+ */
 package org.jfzr.data;
 
 import java.io.InputStream;

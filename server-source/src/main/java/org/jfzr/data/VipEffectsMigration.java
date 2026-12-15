@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】导入 VIP 各阶段和等级的状态修正。
+ * 【上游入口与下游输出】GameplayMigration 读取 VipInfo.xml，输出 vip_effect_status，供 VipEffectsDao 查询。
+ * 【线程模型与不变量】表、状态与导入标记事务化，已存在标记走提交后返回。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用缺 VipInfos、缺 StepLevel 或坏状态验证，不改变角色 VIP。
+ */
 package org.jfzr.data;
 
 import java.nio.file.Path;

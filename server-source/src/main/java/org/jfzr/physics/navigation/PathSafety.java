@@ -1,3 +1,8 @@
+// 【模块职责】核对路径在线段域内部及与障碍的净空距离。
+// 【上游入口与下游输出】ShortestPath 和 WaterNavigation 用网格、候选线段及半径做验证。
+// 【线程模型与不变量】精确有理算术判覆盖；恰切允许，不将其当额外余量。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改判定须测试切边和跨孔线段，勿用采样近似取代。
+
 package org.jfzr.physics.navigation;
 
 import java.math.BigDecimal;

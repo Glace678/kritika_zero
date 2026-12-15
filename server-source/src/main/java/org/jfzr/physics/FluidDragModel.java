@@ -1,3 +1,8 @@
+// 【模块职责】估算浅水对速度的衰减与可视效果分类。
+// 【上游入口与下游输出】WaterZoneInteractionService 传入速度、深度、阻尼和时间，返回速度或能量。
+// 【线程模型与不变量】无可变状态；模型结果不改变有效坐标。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改阻尼先复核深度为零和衰减方向。
+
 package org.jfzr.physics;
 
 public final class FluidDragModel {

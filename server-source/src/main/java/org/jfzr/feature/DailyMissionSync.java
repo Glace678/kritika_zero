@@ -1,3 +1,8 @@
+// 【模块职责】连接日常任务的副本事件与原生任务展示。
+// 【上游入口与下游输出】战斗结算转入 stageCleared；使用 DailyMissionService 持久进度。
+// 【线程模型与不变量】只把符合已解析条件的真实事件转为进度，不跳过未知规则。
+// 【安全修改指南（供人类与轻量 AI 阅读）】新增场景回执要验证事件归属与同日重放。
+
 package org.jfzr.feature;
 
 import java.io.IOException;

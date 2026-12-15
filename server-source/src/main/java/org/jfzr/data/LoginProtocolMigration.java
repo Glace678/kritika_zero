@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】填充登录与区服基础协议配置。
+ * 【上游入口与下游输出】GameplayMigration 写 login_protocol_config，限定修正 local-game 的旧默认标题。
+ * 【线程模型与不变量】建表、种子和标题更新同事务，自定义标题不覆盖。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】合成库测两次运行或回滚，不读登录存档。
+ */
 package org.jfzr.data;
 
 import java.sql.Connection;

@@ -1,3 +1,8 @@
+// 【模块职责】编码本地市场查询、订单统计等已知回复字段。
+// 【上游入口与下游输出】Phase9Replies 提供请求模型、状态与 Phase9Auction.View。
+// 【线程模型与不变量】只编码不撮合、不改报价和余额；状态与查询到的视图分离。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更字段时核对时间单位、分页和空结果。
+
 package org.jfzr.feature;
 
 import org.jfzr.protocol.*;

@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】校验技能学习请求并事务化修改技能等级和 SP。
+ * 【上游入口与下游输出】SkillActions 传入 SkillActionCodec.Request，消费 Change 或拒绝结果。
+ * 【线程模型与不变量】BEGIN IMMEDIATE 内定价与扣点，技能写入和剩余点数一起提交。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】合成库验证未启用标签页、负配置 SP 成本、余额不足和多项回滚。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

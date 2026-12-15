@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】编解码地面掉落、拾取请求及移除实体包。
+ * 【上游入口与下游输出】MonsterLootSync 用 0x75A0 下发掉落、读取 0x825B，并用 0xC8AD 回拾取结果。
+ * 【线程模型与不变量】只编解码；物品归属、实际入包和重复拾取由业务与事务层决定。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改结构时跑 zenith_native_journey.py 的拾取闭环，核对所有者、序号和子物品。
+ */
 package org.jfzr.protocol;
 
 import java.util.ArrayList;

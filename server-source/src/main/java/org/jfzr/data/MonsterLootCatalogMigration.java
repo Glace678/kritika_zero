@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】按中国区活动清单同步类别掉落和归档停用规则。
+ * 【上游入口与下游输出】GameplayMigration 通过 DBList.xml 和 NpcDropInfoList 找活动文件。
+ * 【线程模型与不变量】归档、受限删除、导入与标记同事务，原 XML 完全匹配才归档。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】测非 CN 类别、路径越界与本地改动保留，不进行发奖。
+ */
 package org.jfzr.data;
 
 import java.nio.file.Path;

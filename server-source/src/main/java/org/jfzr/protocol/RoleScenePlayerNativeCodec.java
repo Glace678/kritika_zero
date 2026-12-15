@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】定义场景角色快照的原生字段。
+ * 【上游入口与下游输出】RoleBusinessFrames 与 RoleListBuilder 输出 0x1DD9，并复用角色身份和动态段。
+ * 【线程模型与不变量】单包投影不决定房间中的真实角色位置；序号、角色名和外观须同源。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改字段后跑 zenith_native_journey.py 的进图与切区过程。
+ */
 package org.jfzr.protocol;
 
 import java.util.List;

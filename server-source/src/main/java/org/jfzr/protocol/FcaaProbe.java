@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】为显式开启的本地诊断生成一个探针包体。
+ * 【上游入口与下游输出】GameHandler.prepareSession 在诊断开关与间隔允许时调用 build/describe。
+ * 【线程模型与不变量】只产生诊断字节，不判断玩家认证、场景完成或其他业务结果。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改格式后与 FrameCodec 的附加流解析核对，跑 Phase4TransportRegression。
+ */
 package org.jfzr.protocol;
 
 public final class FcaaProbe {

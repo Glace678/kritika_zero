@@ -1,3 +1,8 @@
+// 【模块职责】将持久副本许可重投影为列表和单项变更。
+// 【上游入口与下游输出】GameHandler、QuestSync、StageSettlementSync 触发，读取 StageLicenseDao，发布 0x53F6 和 0x907E。
+// 【线程模型与不变量】按会话角色读取许可；重写展示帧不会自行授予新许可。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改列表前比对实际持久值，覆盖等级锁、空许可和刷新。
+
 package org.jfzr.game;
 
 import java.util.LinkedHashMap;

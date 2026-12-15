@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】保存登录账号的客户端选项并确认重置标记。
+ * 【上游入口与下游输出】LoginBusinessFrames 提供已认证账号和 JSON，写 account_protocol_option。
+ * 【线程模型与不变量】使用调用传入连接及事务封装；写前检验账号和原生 JSON 对象形状。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】合成库测无账号、非法 JSON 和已删除账号，不放宽更新范围。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

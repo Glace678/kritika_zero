@@ -1,3 +1,8 @@
+// 【模块职责】按时间及涉水长度在采样门户图求非支配路线。
+// 【上游入口与下游输出】TerrainNavigation 供网格及深水材料；PathSafety 核查正半径净空。
+// 【线程模型与不变量】结果只保证采样图，地速、阻尼和最大深度须单位一致。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改权重或采样后复核非支配性，勿宣称连续全局最优。
+
 package org.jfzr.physics.navigation;
 
 import java.util.ArrayList;

@@ -1,3 +1,8 @@
+// 【模块职责】将房间已记录的击杀转换为当前角色经验更新。
+// 【上游入口与下游输出】GameHandler 触发 drain，经怪物经验 DAO 和 ProgressionSync 持久化并发布。
+// 【线程模型与不变量】消费房间击杀记录，不由客户端报告数直接加经验。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更经验表或击杀条件后，覆盖重复冲刷与升级回执。
+
 package org.jfzr.game;
 
 import java.util.List;

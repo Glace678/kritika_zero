@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】读取任务附属解锁并按会话去重发布。
+ * 【上游入口与下游输出】QuestSync 调用，经 QuestAuxiliaryDao 发称号、槽位及 TierAttackPower 通知。
+ * 【线程模型与不变量】保持会话邻接调用；已发布集合按角色键去重，不把通知当成首次授予。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改键或字段后跑 QuestEmptyRewardRegression、zenith_native_journey.py。
+ */
 package org.jfzr.protocol;
 
 import java.util.Collection;

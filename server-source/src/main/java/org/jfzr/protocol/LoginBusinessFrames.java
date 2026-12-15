@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】构造网关登录、账户选项、频道列表及交接业务帧。
+ * 【上游入口与下游输出】GatewayHandler 从 GameContext 的 loginFrames 获取按编号或 opcode 生成的 Packet。
+ * 【线程模型与不变量】每个请求绑定当前会话；频道交接不能拿其他账户的角色投影。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】修改后跑 Phase4TransportRegression 连同 p4_feature_completion_e2e.py 的账户选项。
+ */
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

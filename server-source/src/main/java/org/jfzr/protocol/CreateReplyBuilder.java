@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】组装创建角色的成功、失败及角色信息包体。
+ * 【上游入口与下游输出】GameContext 启动绑定；GameHandler 创角业务完成后发 0x04CE。
+ * 【线程模型与不变量】只组回包，不创建角色或授予职业；角色名、外观与持久化结果要对应。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整格式后跑 zenith_native_journey.py 的原生建角与选角。
+ */
 package org.jfzr.protocol;
 
 import java.sql.Connection;

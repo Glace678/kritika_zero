@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】计算自动技能等级并按规则同步角色的学习记录。
+ * 【上游入口与下游输出】CharacterProgressionDao 和 ClassSkillDao 调 synchronize，SkillGrowthSync 读取 learned。
+ * 【线程模型与不变量】同步在调用方连接中写等级与成长事件，本类不独立提交同步。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】回归非法档位和重复同步，不应重复登记没有提升的等级。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

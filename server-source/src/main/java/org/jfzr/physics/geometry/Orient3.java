@@ -1,3 +1,8 @@
+// 【模块职责】计算三维有向体积行列式的符号。
+// 【上游入口与下游输出】SimplexProjection 与 Epa 用于四面体朝向与拓扑。
+// 【线程模型与不变量】误差界未决时用展开算术；符号不是距离。
+// 【安全修改指南（供人类与轻量 AI 阅读）】禁止把退化面用随意阈值改成正向。
+
 package org.jfzr.physics.geometry;
 
 import java.util.Arrays;

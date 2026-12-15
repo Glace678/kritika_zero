@@ -1,3 +1,8 @@
+// 【模块职责】估计已授权运动样本的匿名位置偏差。
+// 【上游入口与下游输出】ObservationStream 消费创新量；输入服务器动力学及位置，不回写游戏坐标。
+// 【线程模型与不变量】房间线程管理状态；协方差秩条件失败时不发布预测。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改协方差需保留线性诊断和模型不匹配反例。
+
 package org.jfzr.fairplay.telemetry;
 
 import java.util.Optional;

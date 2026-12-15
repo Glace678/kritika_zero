@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】按配置计算并提交经验、等级和技能点变更。
+ * 【上游入口与下游输出】QuestSync 等传经验事件，联合 game_character、character_progression 和事件表。
+ * 【线程模型与不变量】自管入口 BEGIN IMMEDIATE；带 Connection 重载沿用外层事务和幂等键。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用同键相同或不同经验、缺曲线和 32 位界限验证，不写真实存档。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

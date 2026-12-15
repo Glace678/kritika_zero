@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】读取和授予任务附属称号、永久状态与装备部位解锁。
+ * 【上游入口与下游输出】QuestRuntimeDao 发放，QuestAuxiliarySync 和 QuestEquipUnlockSnapshot 读当前权益。
+ * 【线程模型与不变量】grant 沿用外层事务；未核实装备部位、坏 TierAttackPower 和未知称号不发。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用缺称号表和未知枚举作反例，避免只验证 XML 解析。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

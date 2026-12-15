@@ -1,3 +1,8 @@
+// 【模块职责】将已选角色的称号交互转入本地持久状态并刷新输出。
+// 【上游入口与下游输出】P4FeatureRouter 分发，校验原生结构后调用 TitleSelection。
+// 【线程模型与不变量】显示刷新的前置是合法角色及选择回执，不以槽位 ID 推断领取。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更后核验空槽、错误角色与持有称号切换。
+
 package org.jfzr.feature;
 
 import org.jfzr.data.dao.QuestAuxiliaryDao;

@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】编解码登记的公会请求和原生公会回包。
+ * 【上游入口与下游输出】GameHandler 用 REQUESTS 登记，GuildHandler 与 GuildSync 调用具体编码。
+ * 【线程模型与不变量】本类不写公会关系；请求范围和类型必须由调用方及业务另外验证。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改字段后跑 ZenithGuildStageRegression 和 ZenithSocialRegression。
+ */
 package org.jfzr.protocol;
 
 import java.util.Arrays;

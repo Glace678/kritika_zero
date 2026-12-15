@@ -1,3 +1,8 @@
+// 【模块职责】发布制作、鉴定和修理引起的背包、装备变化。
+// 【上游入口与下游输出】EconomyPacketRouter 调用 CraftingService 和 RepairAndOptionService，再发送 0xED8C 等更新。
+// 【线程模型与不变量】业务服务成败先于会话通知；刷新以结算后记录为准。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改背包更新需覆盖鉴定前后、整包修理与目标不存在。
+
 package org.jfzr.economy;
 
 import java.nio.file.Path;

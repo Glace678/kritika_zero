@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】把支持的场景位置上报读成坐标观测，不授予位置权威。
+ * 【上游入口与下游输出】EncounterGeometry、MonsterLootSync 和 VillageReturnSync 消费位置样本；0x1E82 有专用同步布局。
+ * 【线程模型与不变量】每框独立；尾部长度必须已知，解码成功不意味着坐标可信。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整输入布局后跑 ZenithCastBoundaryRegression 与关卡回村回归。
+ */
 package org.jfzr.protocol;
 
 import java.util.ArrayList;

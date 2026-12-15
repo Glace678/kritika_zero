@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】管理归属账号的角色槽、角色资料及延迟删除状态。
+ * 【上游入口与下游输出】GameContext 等按账号加载角色；创建写 game_character，删除与恢复更新 delete_at。
+ * 【线程模型与不变量】每次入口使用自己的连接，创建 SQL 排斥同账号槽位或名字已存在。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用虚拟角色测重复槽、删除期与恢复；不得连接真实档。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

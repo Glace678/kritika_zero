@@ -1,3 +1,8 @@
+// 【模块职责】同步本地公会经验成长并读取公会外观目录。
+// 【上游入口与下游输出】FeatureSchema 安装；由 character_fatigue 和成员关系推进 p3_guild_xp。
+// 【线程模型与不变量】经验基于实际差额和成员映射；同角色重复唤醒不应额外增长。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改触发器测重复增量、成员退出和他会公会隔离。
+
 package org.jfzr.feature;
 
 import java.sql.*;

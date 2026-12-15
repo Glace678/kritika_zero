@@ -1,3 +1,8 @@
+// 【模块职责】对外环、洞及内部约束构建受限 Delaunay 网格。
+// 【上游入口与下游输出】TerrainNavigation 或几何调用方提交环边；返回 NavigationMesh。
+// 【线程模型与不变量】输入交点必须明确分段，内外靠跨边奇偶判断。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改插入或筛域时保留孔洞与共线约束回归。
+
 package org.jfzr.physics.navigation;
 
 import java.util.ArrayDeque;

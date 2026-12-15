@@ -1,3 +1,8 @@
+// 【模块职责】提供本地可选的数据库诊断输出。
+// 【上游入口与下游输出】FeatureHandler 按 FeatureConfig 开关启动独立工作线程，使用固定诊断表。
+// 【线程模型与不变量】启用状态通过原子标记约束，不接入原生游戏请求。
+// 【安全修改指南（供人类与轻量 AI 阅读）】只用本地合成库验证，勿扩展读取范围或触碰线上处分。
+
 package org.jfzr.feature;
 
 import java.io.IOException;

@@ -1,3 +1,8 @@
+// 【模块职责】拒绝影响三角化的无效多边形边界与洞环。
+// 【上游入口与下游输出】ConstrainedDelaunay 调用，输出可保护的边界边集合。
+// 【线程模型与不变量】外环简单，洞不能接触、嵌套或越界。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改验证必须保留精确相交判定和非法套洞测试。
+
 package org.jfzr.physics.navigation;
 
 import java.util.ArrayList;

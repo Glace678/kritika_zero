@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】编解码原生完整角色信息。
+ * 【上游入口与下游输出】CreateReplyBuilder 与 RoleBusinessFrames 生成 0x04CE，供新角及角色资料布局使用。
+ * 【线程模型与不变量】从同一角色快照读字段；不创建角色、装备或库存。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改字段后跑 zenith_native_journey.py 与 p4_feature_completion_e2e.py 的建角。
+ */
 package org.jfzr.protocol;
 
 import java.util.List;

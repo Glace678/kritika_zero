@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】向 P12 供应静态道具价格、商店、经验、任务奖励和职业数据。
+ * 【上游入口与下游输出】P12EconomyService 与 P12StockSaveBridge 消费目录记录或原目录查询。
+ * 【线程模型与不变量】读方法租借连接或接收外层连接，可选结果明确区分不存在。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】验证 P12 投影缺失与原目录回落，不把价格查询当作经济变更。
+ */
 package org.jfzr.data.dao;
 
 import java.io.IOException;

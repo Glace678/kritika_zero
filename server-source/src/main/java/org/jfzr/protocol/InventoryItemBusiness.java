@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】将数据库库存行与穿戴快照转换为原生物品字段。
+ * 【上游入口与下游输出】BackpackSender、BankSync、RebuyWire、EconomyPacketRouter 复用；启动时绑定 EquipmentDao。
+ * 【线程模型与不变量】保持物品 UID 与定义行标识，不从展示推导归属或增加物品。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改属性投影后跑 RecoveryRegression 与 p4_feature_completion_e2e.py。
+ */
 package org.jfzr.protocol;
 
 import java.sql.Connection;

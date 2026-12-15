@@ -1,3 +1,8 @@
+// 【模块职责】将当前角色装备外观及可见性同步给会话。
+// 【上游入口与下游输出】ActorEquipmentStatusSync、DyePointService 和装备操作调用，使用 RoleBusinessFrames。
+// 【线程模型与不变量】校验登录账号和角色匹配，不为外观刷新写入持有关系。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改显示路径须复核染色、隐藏与换角色后不泄露旧数据。
+
 package org.jfzr.feature;
 
 import org.jfzr.game.GameContext;

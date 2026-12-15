@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】初始化副本战力判定使用的临界值曲线。
+ * 【上游入口与下游输出】GameplayMigration 读 RequiredValueTable.lua，将常数和需求曲线写 stage_combat_power 表。
+ * 【线程模型与不变量】曲线、设置与来源版本在同一事务；缺常量或曲线则失败。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用缺曲线及重复标记验证，不用猜值填补不完整计算。
+ */
 package org.jfzr.data;
 
 import java.nio.charset.StandardCharsets;

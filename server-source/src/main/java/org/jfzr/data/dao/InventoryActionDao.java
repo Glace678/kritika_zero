@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】处理库存重排与删除。
+ * 【上游入口与下游输出】InventoryActions 提供角色、包裹以及槽数据，更新 character_inventory。
+ * 【线程模型与不变量】同一事务验证槽上限并提交行更新，重复槽或行变化拒绝。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用重复槽、越界与残余数量反例；不要绕过容量校验。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

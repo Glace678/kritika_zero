@@ -1,3 +1,8 @@
+// 【模块职责】解析银行操作并发布余额、页列表和移动回执。
+// 【上游入口与下游输出】EconomyPacketRouter 分发给 BankService，更新银行及背包。
+// 【线程模型与不变量】使用当前会话角色，服务确认后才发成功；读取不改变转账结果。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改操作码须对照原生结构，测试非法格与成功的源、目标数量。
+
 package org.jfzr.economy;
 
 import java.time.LocalDateTime;

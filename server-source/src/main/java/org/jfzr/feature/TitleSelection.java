@@ -1,3 +1,8 @@
+// 【模块职责】按角色持有称号及槽位记录选择，并合并称号属性。
+// 【上游入口与下游输出】TitleSelectionSync 和 PlayerStatusCalculator 调用；读取 quest_title_definition 与持有记录。
+// 【线程模型与不变量】只能选择本角色已持有项；p4_selected_title 保存槽位，不另授予称号。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改槽位及属性时覆盖重复选择、移除和他角色持有。
+
 package org.jfzr.feature;
 
 import java.sql.Connection;

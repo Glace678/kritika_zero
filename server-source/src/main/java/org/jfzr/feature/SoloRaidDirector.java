@@ -1,3 +1,8 @@
+// 【模块职责】仅为原 RaidInfo 指定地图计算本地单人辅助规则。
+// 【上游入口与下游输出】StageCombatState 读取占点、协助与数值调整，得到 Resolution。
+// 【线程模型与不变量】按已证地图及参与人数处理，不生成虚拟角色或命中。
+// 【安全修改指南（供人类与轻量 AI 阅读）】校验地图和占点来源，不能在非 Raid 地图默认启用。
+
 package org.jfzr.feature;
 
 import java.nio.file.Files;

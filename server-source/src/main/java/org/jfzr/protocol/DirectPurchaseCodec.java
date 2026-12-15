@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】编码和回读原生直购商品目录。
+ * 【上游入口与下游输出】DirectPurchaseDao.catalog 经此编码，ShopBusinessFrames 以 0xB775 发出。
+ * 【线程模型与不变量】目录只读；价格和商品来自调用方整表，不产生订单或扣款。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改字段后跑 p4_feature_completion_e2e.py 的登录和直购目录回读。
+ */
 package org.jfzr.protocol;
 
 import java.util.List;

@@ -1,3 +1,8 @@
+// 【模块职责】保存村庄出发坐标并判断返回点是否仍匹配。
+// 【上游入口与下游输出】GameHandler 将原生移动报告交给 LootPositionCodec；向副本入口提供 ReturnPoint。
+// 【线程模型与不变量】按当前玩家串号、角色、村庄和 sector 对齐；切换位置不沿用他人记录。
+// 【安全修改指南（供人类与轻量 AI 阅读）】修改入门或回城路径时测试不同角色、不同 sector 和缺坐标。
+
 package org.jfzr.game;
 
 import org.jfzr.data.dao.StageLicenseDao;

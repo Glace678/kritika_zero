@@ -1,3 +1,8 @@
+// 【模块职责】有界读取本地 Database 根内的 SDB XML。
+// 【上游入口与下游输出】DailyMissionRules、DailyMissionService 与 TitleSelection 请求指定资源并读取元素。
+// 【线程模型与不变量】不修改资源，检查真实路径和输入长度，拒绝外部 DTD。
+// 【安全修改指南（供人类与轻量 AI 阅读）】新增读表路径先确认目录和编码，验证缺表与越界输入。
+
 package org.jfzr.feature;
 
 import java.io.IOException;

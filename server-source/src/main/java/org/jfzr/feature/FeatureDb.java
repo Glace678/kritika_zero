@@ -1,3 +1,8 @@
+// 【模块职责】为本地功能集中读取和持久化账号、仓库及物品状态。
+// 【上游入口与下游输出】FeatureService 和同步层调用；访问 account、character_cash_storage、采购日志等。
+// 【线程模型与不变量】操作使用数据库连接，写入以结算事务为界；展示会员不替代资格校验。
+// 【安全修改指南（供人类与轻量 AI 阅读）】新增查询要绑定账号或角色，复核物品与余额差额。
+
 package org.jfzr.feature;
 
 import java.sql.Connection;

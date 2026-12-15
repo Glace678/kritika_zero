@@ -1,3 +1,8 @@
+// 【模块职责】按原配方和装备配置的元素边界读取 SDB XML。
+// 【上游入口与下游输出】CraftingService 与 RepairAndOptionService 使用直接子元素和键值字段。
+// 【线程模型与不变量】解析器每次构建；真实路径必须在 Database 根内，禁止外部文档。
+// 【安全修改指南（供人类与轻量 AI 阅读）】不要扁平化重复 item；改后覆核非法重复字段和有效配方。
+
 package org.jfzr.economy;
 
 import java.nio.file.*;

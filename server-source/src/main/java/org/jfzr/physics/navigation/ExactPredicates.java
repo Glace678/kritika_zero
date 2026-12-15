@@ -1,3 +1,8 @@
+// 【模块职责】返回有限二进制浮点坐标的转向、圆内行列式符号。
+// 【上游入口与下游输出】Planar 与三角化使用快速误差过滤，不确定时调用 Expansion。
+// 【线程模型与不变量】仅符号可靠；要求标准舍入且不能重排计算。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改过滤常数须复测近共线和近共圆实例。
+
 package org.jfzr.physics.navigation;
 
 import java.math.BigDecimal;

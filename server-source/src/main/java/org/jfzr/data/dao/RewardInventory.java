@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】为奖励与消耗流程增减拥有者的未装备库存。
+ * 【上游入口与下游输出】QuestSync、TownShopSync 和 MailService 等传入连接，得到变更前后行。
+ * 【线程模型与不变量】不自行提交；持有上限、堆叠与空槽检查须与外层交易一并回滚。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用满包、缺物和已装备反例，调用方不能忽略余量异常。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

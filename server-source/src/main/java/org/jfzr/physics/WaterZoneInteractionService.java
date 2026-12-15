@@ -1,3 +1,8 @@
+// 【模块职责】按地图索引水区，采样水深并记录房间交互。
+// 【上游入口与下游输出】ServerPhysicsWorld 输入已接受坐标；NavTerrain 和 LiveWaterPatches 提供局部水面。
+// 【线程模型与不变量】可共享水区定义，不能共享活跃动量；只做观察反应。
+// 【安全修改指南（供人类与轻量 AI 阅读）】补水区先核实地图与采样，不把浪高当碰撞依据。
+
 package org.jfzr.physics;
 
 import java.io.IOException;

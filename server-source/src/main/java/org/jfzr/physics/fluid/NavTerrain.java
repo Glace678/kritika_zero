@@ -1,3 +1,8 @@
+// 【模块职责】把地图水区和格点地床转换为浅水计算窗口。
+// 【上游入口与下游输出】WaterZoneInteractionService 加载导航地形，LiveWaterPatches 取层及格窗口。
+// 【线程模型与不变量】缺格作为反射固体；同图不同水面高程独立分层。
+// 【安全修改指南（供人类与轻量 AI 阅读）】不从缺格推断干地，核对同图分层和缺格边界。
+
 package org.jfzr.physics.fluid;
 
 import java.io.IOException;

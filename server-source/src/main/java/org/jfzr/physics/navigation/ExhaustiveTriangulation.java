@@ -1,3 +1,8 @@
+// 【模块职责】在局部翻边停滞时生成已有平面约束的离线三角化。
+// 【上游入口与下游输出】ConstrainedDelaunay 提供排序顶点和必留边；返回网格构建体。
+// 【线程模型与不变量】保护已有边并用有向半边追踪面；代价不适合普通在线路径。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改候选枚举核对最大平面图和洞边可追踪性。
+
 package org.jfzr.physics.navigation;
 
 import java.util.ArrayList;

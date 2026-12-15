@@ -1,3 +1,8 @@
+// 【模块职责】在单个格内界定双线性地床与水深范围。
+// 【上游入口与下游输出】TerrainNavigation 使用已知 Zone 和实际世界坐标进行细化。
+// 【线程模型与不变量】四角给出极值，深度边界向外舍入，不推断邻格。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改采样先用格边与极值回归验证保守性。
+
 package org.jfzr.physics.navigation;
 
 import java.math.BigDecimal;

@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】将简体译文和可解析引用写入静态目录镜像。
+ * 【上游入口与下游输出】Bootstrap 或 ServerEntry 触发 localizeAll，填 locale_text 和表中的本地化列。
+ * 【线程模型与不变量】字典和工作表分阶段提交，不能把单表成功当全局一次事务。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用合成表验证缺译文、无匹配列及重复运行，只在自有静态库测试。
+ */
 package org.jfzr.data.sdb;
 
 import java.sql.Connection;

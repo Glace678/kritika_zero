@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】集中处理角色局部变化的各个原生布局。
+ * 【上游入口与下游输出】RoleBusinessFrames、RoleListBuilder 生成局部字段，RolePlayerInfoNativeCodec 复用其结构。
+ * 【线程模型与不变量】只按消息声明的字段修改快照；缺失字段不是清除装备或数值的指令。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改 schema 后跑 p4_feature_completion_e2e.py 的角色状态对照。
+ */
 package org.jfzr.protocol;
 
 import java.util.LinkedHashMap;

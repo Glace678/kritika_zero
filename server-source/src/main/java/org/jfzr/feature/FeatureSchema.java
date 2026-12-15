@@ -1,3 +1,8 @@
+// 【模块职责】为本地功能安装所需 SQLite 结构并核查商品目录。
+// 【上游入口与下游输出】Database 初始化调用；检查库存列和 cash_product 等目录结构。
+// 【线程模型与不变量】迁移访问指定连接；目录摘要不表示实际商品已被购买。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更结构前验证新库与既有库重复运行，不对真实存档试写。
+
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;

@@ -1,3 +1,8 @@
+// 【模块职责】从数据库缓存关卡分区的预加载描述。
+// 【上游入口与下游输出】StageCombatState 通过数据库拿索引，按关卡与分区取记录。
+// 【线程模型与不变量】缓存入口同步；读取不改变当前房间。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改映射后运行 StagePreloadRegression，覆盖缺分区与重复启动。
+
 package org.jfzr.physics;
 
 import java.util.*;

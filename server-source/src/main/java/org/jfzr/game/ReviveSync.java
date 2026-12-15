@@ -1,3 +1,8 @@
+// 【模块职责】把原生复活请求与当前角色的可用资源、复活回执相连。
+// 【上游入口与下游输出】GameHandler 调用，ReviveCodec 解包，ReviveDao 返回允许结果后同步。
+// 【线程模型与不变量】检查角色、当前目标及场景等前置；不替未确认请求发放复活资源。
+// 【安全修改指南（供人类与轻量 AI 阅读）】更改方式前验证无资源、错误目标及正常扣除后的同步。
+
 package org.jfzr.game;
 
 import org.jfzr.data.dao.ConsumableUseDao$Resources;

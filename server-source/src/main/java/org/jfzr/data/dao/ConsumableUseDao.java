@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】事务化处理使用消耗品和礼包开封。
+ * 【上游入口与下游输出】ConsumableUseService 与 PackageUseService 传入拥有者和道具，返回 Outcome。
+ * 【线程模型与不变量】BEGIN IMMEDIATE 内绑定库存槽、条件、冷却和消耗，失败回滚。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】测槽冲突、类型不支持以及条件不足，不能跳过专用开包流程。
+ */
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

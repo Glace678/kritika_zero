@@ -1,3 +1,8 @@
+// 【模块职责】给单人档的终局模式计算入口限制及进度周期。
+// 【上游入口与下游输出】读原 Raid、ParallelMaze 等目录，输出 CatalogSummary 与 EntryDecision。
+// 【线程模型与不变量】配置随资源根缓存，策略结果不承诺真实关卡已开启。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改组队或周期条件先证明原目录和模式支持，测试关闭单人档。
+
 package org.jfzr.feature;
 
 import java.io.StringReader;
