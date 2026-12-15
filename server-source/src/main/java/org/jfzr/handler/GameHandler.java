@@ -1486,13 +1486,12 @@ public final class GameHandler implements StageHandler {
             "0xFE97 LoadEnd");
     boolean sentTail = flushPendingSector(clientSession);
     schedulePendingLoadEnd(clientSession);
-    CharacterDao.Character currentCharacter =
-        clientSession.characterId() > 0
-            ? this.ctx.characters().findById((long) clientSession.characterId())
-            : null;
-    String actorName = this.currentName(clientSession);
     if (clientSession.villageEntry()) {
       if (!clientSession.villageASent()) {
+        CharacterDao.Character currentCharacter =
+            clientSession.characterId() > 0
+                ? this.ctx.characters().findById((long) clientSession.characterId())
+                : null;
         clientSession.villageASent(true);
         StageBusinessFrames currentStageBusinessFrames = new StageBusinessFrames(this.ctx);
         this.ctx.sendPacket(clientSession, currentStageBusinessFrames.clock());
@@ -1521,19 +1520,13 @@ public final class GameHandler implements StageHandler {
     } else {
       int nextLoadRound = clientSession.nextLoadRound();
       if (nextLoadRound == 1) {
+        String actorName = this.currentName(clientSession);
         boolean currentSendTutorialASegment = this.sendTutorialASegment(clientSession, actorName);
         log.info("[Game]   ★轮1（首个 0xFE97=92%）⇒ 教程关进图段下发={}", currentSendTutorialASegment);
+      } else if (sentTail) {
+        log.info("[Game] ChangeSector completed the pending tail once (round={})", nextLoadRound);
       } else if (nextLoadRound == 2) {
-        if (sentTail) {
-          log.info(
-              "[Game]   ★轮{}（ChangeSector 重爬）⇒ 尾帧 #219-233 已由 pendingSectorTail 发过，跳过（防重复）",
-              nextLoadRound);
-        } else {
-          log.info(
-              "[Game] repeated LoadEnd without a pending target does not resurrect an earlier"
-                  + " sector (round={})",
-              nextLoadRound);
-        }
+        log.info("[Game] repeated LoadEnd without a pending target (round={})", nextLoadRound);
       } else {
         log.warn("[Game]   ★轮{}：客户端重复 0xFE97（异常重爬），本端不再下发任何段", nextLoadRound);
       }

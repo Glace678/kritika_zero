@@ -66,6 +66,7 @@ public final class StageReferences {
   private final Map<String, Map<String, Double>> difficulties = new LinkedHashMap<>();
   private final Map<String, Auxiliary> auxiliary = new LinkedHashMap<>();
   private Maze maze;
+  private Path actionList;
   private SpecialTimeAttackCatalog missions;
 
   void auxiliary(String source, Element root) {
@@ -105,6 +106,8 @@ public final class StageReferences {
   void link(Path root, StageXml xml, Map<String, StageGraph> graphs, Path stageList) throws Exception {
     Path database = root.resolve("Common/Database");
     missions = SpecialTimeAttackCatalog.load(database, stageList, xml);
+    actionList = stageList == null
+        ? database.resolve("Sdb/ActionList.db") : stageList.resolveSibling("ActionList.db");
     Path clear = database.resolve("StageClearTimeInfo.xml");
     Path rewards = database.resolve("StageRewardGoldInfo.xml");
     Path parallel = database.resolve("ParallelMazeInfo.xml");
@@ -194,6 +197,10 @@ public final class StageReferences {
     if (destination.putIfAbsent(key, value) != null) {
       throw new IllegalArgumentException("Duplicate stage reference: " + key);
     }
+  }
+
+  Path actionList() {
+    return actionList;
   }
 
   public Map<String, Identity> binary() {

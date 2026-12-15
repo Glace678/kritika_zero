@@ -30,12 +30,27 @@ public final class StageActionCatalog {
 
   private final Map<Key, Program> programs;
 
-  private StageActionCatalog(Map<Key, Program> programs) {
+  private final StageActionWitness.Results witness;
+
+  private StageActionCatalog(Map<Key, Program> programs, StageActionWitness.Results witness) {
+    this.witness = witness;
     this.programs = Map.copyOf(programs);
   }
 
   public Program get(String stage, String sector, String npc, String action) {
     return programs.get(new Key(stage, sector, npc, action));
+  }
+
+  public int nativePrograms() {
+    return witness.verified();
+  }
+
+  public int nativeRows() {
+    return witness.rows();
+  }
+
+  public int rejectedPrograms() {
+    return witness.rejected();
   }
 
   public int size() {
@@ -45,7 +60,7 @@ public final class StageActionCatalog {
   public static StageActionCatalog compile(Connection db, UniversalStageCatalog stages) throws Exception {
     Path manifest = stages.root().resolve("Common/Database/ActionList.xml");
     if (!Files.isRegularFile(manifest)) {
-      return new StageActionCatalog(Map.of());
+      return new StageActionCatalog(Map.of(), new StageActionWitness.Results(0, 0, 0));
     }
     var owners = owners(db, sources(manifest));
     var programs = new HashMap<Key, Program>();
@@ -60,7 +75,8 @@ public final class StageActionCatalog {
         }
       }
     }
-    return new StageActionCatalog(programs);
+    var witness = StageActionWitness.check(db, stages.references().actionList(), programs);
+    return new StageActionCatalog(programs, witness);
   }
 
   private static Map<String, String> sources(Path manifest) throws Exception {

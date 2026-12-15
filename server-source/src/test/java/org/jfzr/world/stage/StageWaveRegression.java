@@ -44,6 +44,7 @@ final class StageWaveRegression {
     protocol();
     timing();
     conditions();
+    scripted();
     pools();
     negativeDefinitions();
     transfers(catalog, dao);
@@ -189,6 +190,16 @@ final class StageWaveRegression {
     var more = new Facts(3 * SECOND, 0, 0, Map.of("altar", 1, "a", 3, "b", 1), true, event);
     engine.commit(engine.plan(NEXT, more, () -> .5));
     require(engine.completed(NEXT) == 1, "new credits not usable");
+  }
+
+  private static void scripted() {
+    var condition = new Condition(0, 0, -1, "", "note", "", "", 1, Set.of("note"), false, false);
+    var engine = engine(trigger(FIRST, 1, 0, condition, false));
+    var facts = new Facts(0, 0, 0, Map.of(), false, Map.of(), Set.of("note"));
+    denied(engine, FIRST, facts, Reason.KILLS);
+    require(!engine.fronts().getFirst().pending(Map.of(), Set.of("note")), "scripted object counted as a kill");
+    var actual = new Facts(0, 0, 0, Map.of("note", 1), false, Map.of());
+    require(engine.plan(FIRST, actual, () -> 0).ready(), "genuine kill rejected");
   }
 
   private static void pools() {

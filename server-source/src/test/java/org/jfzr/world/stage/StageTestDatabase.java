@@ -34,7 +34,7 @@ final class StageTestDatabase implements AutoCloseable {
       sql.execute("CREATE TEMP TABLE Sector AS SELECT row_id, _parent_table, _parent_row_id, Id, "
           + "SectorPath FROM reference.Sector");
       sql.execute("CREATE TEMP TABLE PopInfo AS SELECT _parent_table, _parent_type, _parent_row_id, "
-          + "_ordinal, NpcId, Position, Direction, LocationId, TeamId FROM reference.PopInfo "
+          + "_ordinal, NpcId, Position, Direction, LocationId, TeamId, DefaultActionId FROM reference.PopInfo "
           + "WHERE _parent_table='Sector'");
       sql.execute("CREATE TABLE gameplay_setting AS SELECT key,value FROM reference.gameplay_setting "
           + "WHERE key='warp_spawn_margin'");
@@ -47,6 +47,7 @@ final class StageTestDatabase implements AutoCloseable {
           + "PlayTime,NextActionId FROM reference.ActionInfo WHERE src_file IN "
           + "(SELECT src_file FROM reference.ActionInfo WHERE Id='SelfDestroy')");
       sql.execute("CREATE INDEX temp.action_script ON ActionInfo(Id,src_file)");
+      sql.execute("CREATE INDEX temp.action_row ON ActionInfo(row_id)");
       sql.execute("DETACH DATABASE reference");
       sql.execute("CREATE INDEX temp.stage_identity ON StageInfo(Id)");
       sql.execute("CREATE INDEX temp.sector_parent ON Sector(_parent_row_id, Id)");

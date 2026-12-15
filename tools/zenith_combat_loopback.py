@@ -1,6 +1,6 @@
 # 【模块职责】在新的静态空库副本上运行 32 职业 Bootstrap 合成角色回环，留存生命周期和业务回执。
 # 【上游入口与下游输出】P14_ROOT、隔离构建号、全新运行名；输出 combat.json、catalog.json、回收清单。
-# 【线程模型与不变量】单个 512 MiB 本机测试 JVM，最多两条独立串行角色流。错误、超时和缺失证据均保留。
+# 【线程模型与不变量】单个 512 MiB 本机测试 JVM，最多两路进场、四路计时。错误、超时和缺失证据均保留。
 # 【安全修改指南（供人类与轻量 AI 阅读）】不接受 URL、账号、外部 Jar 或数据库参数。严禁复用旧目录。
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+from threading import BoundedSemaphore
 
 from zenith_combat_catalog import file_hash, require, static_catalog
 
@@ -100,8 +101,14 @@ def run_roles(server, catalog, record, workers, path):
         record["roles"].append(opening(server, catalog, roster, 26))
         server.verify_log()
         return
+    worker = one
+    extra = ()
+    if record["observe60"]:
+        from zenith_combat_observe import one_minute
+        worker = one_minute
+        extra = (BoundedSemaphore(2),)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        jobs = [pool.submit(one, server, catalog, roster, key) for key in record["keys"]]
+        jobs = [pool.submit(worker, server, catalog, roster, key, *extra) for key in record["keys"]]
         for job in as_completed(jobs):
             item = job.result()
             record["roles"].append(item)
@@ -113,7 +120,16 @@ def run_roles(server, catalog, record, workers, path):
     server.verify_log()
 
 
-def run(root, work, jar, keys, workers, opening26):
+def headroom(work):
+    fs = os.statvfs(work)
+    available = fs.f_bavail * fs.f_frsize
+    memory = Path("/proc/meminfo").read_text(encoding="utf-8").splitlines()
+    free = next(int(line.split()[1]) * 1024 for line in memory if line.startswith("MemAvailable:"))
+    require(available >= 2_500_000_000 and free >= 2_000_000_000, "resource margin too low")
+    return dict(available_bytes=available, mem_available_bytes=free, heap_limit_mib=512, concurrent_entry_limit=2)
+
+
+def run(root, work, jar, keys, workers, opening26, observe60):
     local_server = qa(root, work)
     directory = Path(__file__).resolve().parent
     seed = root / "runs/static-only.db"
@@ -121,7 +137,11 @@ def run(root, work, jar, keys, workers, opening26):
     record = dict(jar=file_hash(jar), keys=keys, workers=workers, roles=[], opening26=opening26,
                   script=file_hash(directory / "zenith_combat_journey.py"),
                   source=file_hash(directory / "zenith_combat_catalog.py"), runner=file_hash(Path(__file__)))
-    if opening26:
+    record["observe60"] = observe60
+    record["headroom"] = headroom(work)
+    if observe60:
+        record["observer"] = file_hash(directory / "zenith_combat_observe.py")
+    if opening26 or observe60:
         record["opening_module"] = file_hash(directory / "zenith_combat_opening.py")
     instance = None
     try:
@@ -154,10 +174,13 @@ def main():
     parser = argparse.ArgumentParser(description="Local-only 32-class QA, using a verified static-only copy.")
     parser.add_argument("build", help="combat-build-NN under runs/social")
     parser.add_argument("tag", help="fresh combat-<letters><NN> under runs/social")
-    parser.add_argument("--workers", choices=(1, 2), type=int, default=2)
+    parser.add_argument("--workers", choices=(1, 2, 3, 4), type=int, default=2)
     parser.add_argument("--classes", nargs="+", type=int, default=list(range(1, 33)))
     parser.add_argument("--opening26", action="store_true", help="observe natural first wave for class 26 only")
+    parser.add_argument("--observe60", action="store_true", help="observe the original tutorial for 60 seconds")
     args = parser.parse_args()
+    require(not (args.opening26 and args.observe60), "choose one mode")
+    require(args.observe60 or args.workers <= 2, "extra workers only for timed windows")
     if args.opening26:
         args.classes = [26]
         args.workers = 1
@@ -177,7 +200,7 @@ def main():
     os.umask(0o077)
     work.mkdir(mode=0o700)
     os.environ["JAVA_TOOL_OPTIONS"] = os.environ.get("JAVA_TOOL_OPTIONS", "") + " -Djfzr.castDiagnostics=true"
-    run(root, work, jar, args.classes, args.workers, args.opening26)
+    run(root, work, jar, args.classes, args.workers, args.opening26, args.observe60)
 
 
 if __name__ == "__main__":

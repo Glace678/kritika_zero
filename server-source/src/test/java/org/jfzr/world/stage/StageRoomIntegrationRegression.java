@@ -9,7 +9,9 @@ package org.jfzr.world.stage;
 import static org.jfzr.world.stage.UniversalStageRegression.require;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.DefaultEventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.util.internal.ThreadExecutorMap;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
@@ -70,6 +72,7 @@ public final class StageRoomIntegrationRegression {
       suite.twoStep();
       suite.quest();
       suite.invalidatedTimer();
+      suite.executorComparison();
       System.out.println("ROOM_INTEGRATION passed=true channel=embedded hp_input=synthetic native_checksum=true");
     }
   }
@@ -118,13 +121,29 @@ public final class StageRoomIntegrationRegression {
   }
 
   private List<Packet> send(Session session, int group, int info, boolean extended) {
+    return send(session, group, info, extended, "");
+  }
+
+  private List<Packet> send(Session session, int group, int info, boolean extended, String profile) {
     var body = ByteBuffer.allocate(extended ? 9 : 8).order(ByteOrder.LITTLE_ENDIAN);
     body.putInt(group).putInt(info);
     if (extended) {
       body.put((byte) 1);
     }
-    handler.onPacket(session, StageRequestFixture.checked(0x59CB, body.array()));
-    return drain((EmbeddedChannel) session.channel());
+    var packet = StageRequestFixture.checked(0x59CB, body.array());
+    long start = System.nanoTime();
+    handler.onPacket(session, packet);
+    var frames = drain((EmbeddedChannel) session.channel());
+    long elapsed = System.nanoTime() - start;
+    String kind = "deferred_or_invalid";
+    if (frames.stream().anyMatch(frame -> frame.opcode() == 0xF8EC)) {
+      kind = "published";
+    } else if (frames.stream().anyMatch(frame -> frame.opcode() == 0x211C)) {
+      kind = "rejected";
+    }
+    long pid = ProcessHandle.current().pid();
+    System.out.println("LOCAL_DISPATCH " + pid + " " + profile + kind + " " + elapsed);
+    return frames;
   }
 
   private static Packet single(List<Packet> frames, int opcode) {
@@ -154,6 +173,46 @@ public final class StageRoomIntegrationRegression {
     return npc;
   }
 
+  /** 同一合法、无须合成死亡的开场，分别从普通测试线程和真实 Netty 工作线程重建独立房间。 */
+  private void executorComparison() throws Exception {
+    require(ThreadExecutorMap.currentExecutor() == null, "control thread has a mapped Netty executor");
+    var db = context.database();
+    long before = db.statementCacheHits();
+    measureOpening("unbound_");
+    require(db.statementCacheHits() == before, "control unexpectedly reused Netty statements");
+    var group = new DefaultEventLoopGroup(1);
+    var loop = group.next();
+    try {
+      loop.submit(() -> {
+        require(loop.inEventLoop() && ThreadExecutorMap.currentExecutor() == loop, "worker not bound");
+        measureOpening("loop_");
+      }).get(90, TimeUnit.SECONDS);
+      long hits = db.statementCacheHits() - before;
+      require(hits > 0 && db.openLeaseCounts()[0] == 0, "missing reuse or open lease on worker");
+      System.out.println("EXECUTOR_COMPARISON profiles=2 requests_per_profile=16 statement_hits=" + hits);
+    } finally {
+      group.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+    int[] leases = db.openLeaseCounts();
+    require(leases[0] == 0 && leases[1] == 0 && leases[2] == 0, "executor left stale database state");
+  }
+
+  private void measureOpening(String profile) {
+    var runs = new java.util.HashSet<String>();
+    for (int i = 0; i < 16; i++) {
+      var channel = new EmbeddedChannel();
+      try {
+        var session = enter(channel, "RgAd_St04", "Sector02");
+        require(runs.add(session.dungeonRunId()) && session.baseNpcIds().isEmpty(), "reused comparison room");
+        var actor = accepted(session, send(session, 0, 0, true, profile), 0);
+        require(actor.npcId().equals("Past_Bryce") && actor.hp() > 0, "opening changed with executor");
+        session.leaveStageRoom();
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+  }
+
   private void scriptObject() throws Exception {
     var channel = new EmbeddedChannel();
     try {
@@ -167,6 +226,7 @@ public final class StageRoomIntegrationRegression {
           "premature guide transfer");
       rejected(send(session, 0, 0, false), 0);
       var program = guideProgram(session, guide);
+      forgedPermit(session, program, serial);
       handler.onPacket(session, StageRequestFixture.checked(0x8D5C, new byte[16]));
       channel.advanceTimeBy(51, TimeUnit.MILLISECONDS);
       channel.runScheduledPendingTasks();
@@ -186,6 +246,7 @@ public final class StageRoomIntegrationRegression {
       channel.runScheduledPendingTasks();
       long elapsed = System.nanoTime() - start;
       require(elapsed >= program.nanos() && !combat.monsterSerials().containsKey(serial), "guide not retired");
+      require(session.questNpcId(serial) == null && !session.hasQuestNpc(guide), "expired guide still visible");
       require(combat.defeatedWaveNpcCounts(session).isEmpty() && session.takeLootDeaths().isEmpty()
           && session.takeExperienceDeaths().isEmpty() && session.takeQuestDeaths().isEmpty(), "credited script");
       var frames = send(session, 0, 0, true);
@@ -196,6 +257,23 @@ public final class StageRoomIntegrationRegression {
           + " entities=8 kills=0 rewards=0 replay=denied");
     } finally {
       channel.finishAndReleaseAll();
+    }
+  }
+
+  private void forgedPermit(Session session, StageActionCatalog.Program program, int serial) throws Exception {
+    try (var db = context.database().open()) {
+      var catalog = context.stageInfos().scriptedActions(db);
+      var other = new StageObjectTimeline(session, catalog, () -> true, () -> {
+        throw new AssertionError("unexpected script activation");
+      });
+      var permit = new StageObjectPermit(other, serial, program, System.nanoTime() - program.nanos());
+      var combat = session.stageRoom().combat();
+      require(!combat.retireScriptedActor(session, permit), "unregistered timeline accepted");
+      synchronized (combat) {
+        require(!session.expireScriptObject(permit), "expired actor outside its generation");
+      }
+      require(program.npc().equals(session.questNpcId(serial)) && combat.monsterSerials().containsKey(serial),
+          "rejected expiry removed actor");
     }
   }
 

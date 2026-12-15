@@ -242,6 +242,12 @@ def main():
         data.update(pid=server.proc.pid, jar_sha256=sha(server.jar.read_bytes()),
                     client_kind="loopback_qa_not_windows")
     server.verify_log()
+    log = (server.logs / "server.log").read_text(encoding="utf-8")
+    traces = [line for line in log.splitlines() if "ChangeSector completed the pending tail once" in line]
+    require(len(traces) == data["doors"] == 4, "Missing or repeated transferred load tail")
+    require(sum("round=3)" in line for line in traces) == 2, "Third load of either dungeon was misclassified")
+    require(not any(" WARN " in row and "0xFE97" in row for row in log.splitlines()), "False duplicate")
+    data["transfer_tails"] = len(traces)
     data.update(zero_server_errors=True)
     (server.work / "journey.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({k: data[k] for k in ("pid", "stages", "hits", "doors", "pickups", "zero_server_errors")}))

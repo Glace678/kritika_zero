@@ -57,6 +57,7 @@ public final class UniversalStageRegression {
       check.timedMissions();
       check.mazeRoutes();
       check.scriptedObjects();
+      StageFailureRegression.run(check.catalog, check::add);
       StageListRegression.run(check.catalog, output, check::add);
       for (var stage : check.catalog.records()) {
         check.stage(stage);
@@ -73,6 +74,12 @@ public final class UniversalStageRegression {
     var actions = dao.scriptedActions(connection);
     sample("script_action_compile", System.nanoTime() - start);
     require(actions.size() == 8, "unexpected scripted branches " + actions.size());
+    require(actions.nativeRows() == 8 && actions.nativePrograms() == 8 && actions.rejectedPrograms() == 0,
+        "script action witness drift");
+    add("script_native_programs", actions.nativePrograms());
+    add("script_native_rows", actions.nativeRows());
+    add("script_native_rejected", actions.rejectedPrograms());
+    add("script_native_negative", StageScriptWitnessRegression.run(catalog.references().actionList()));
     var stage = "RgEvent_SideCharacter2Tutorial01";
     var guide = "Tutorial_GuideView";
     var timings = Map.of(
@@ -97,6 +104,35 @@ public final class UniversalStageRegression {
     require(StageActionCatalog.resolve(connection, "Action/Npc/Tutorial/Tutorial_GuideView.xml",
         guide, "not_declared") == null, "unknown sequence accepted");
     add("script_programs", actions.size());
+    rejectScriptDrift();
+  }
+
+  private void rejectScriptDrift() throws Exception {
+    var cases = List.of(
+        "UPDATE temp.ActionInfo SET PlayTime='0' WHERE row_id=103019",
+        "UPDATE temp.ActionInfo SET PlayTime='0.0000000001' WHERE row_id=103019",
+        "UPDATE temp.ActionInfo SET PlayTime='NaN' WHERE row_id=103019",
+        "UPDATE temp.ActionInfo SET PlayTime='-0.2' WHERE row_id=103025",
+        "UPDATE temp.ActionInfo SET NextActionId='TutorialMove_SC2_01' WHERE row_id=103019",
+        "UPDATE temp.ActionInfo SET SpeedDependency='MOVE_SPEED' WHERE row_id=103019",
+        "UPDATE temp.ActionInfo SET ActionType='ALL' WHERE row_id=103025",
+        "UPDATE temp.ActionInfo SET src_file='Action/Other.xml' WHERE row_id=103025",
+        "INSERT INTO temp.ActionInfo SELECT * FROM temp.ActionInfo WHERE row_id=103025");
+    try (var change = connection.createStatement()) {
+      for (String intervention : cases) {
+        change.execute("SAVEPOINT script_intervention");
+        try {
+          require(change.executeUpdate(intervention) == 1, "inconclusive action intervention");
+          var result = StageActionCatalog.resolve(connection, "Action/Npc/Tutorial/Tutorial_GuideView.xml",
+              "Tutorial_GuideView", "TutorialMove_SC2_01");
+          require(result == null, "accepted modified script: " + intervention);
+          add("script_negative", 1);
+        } finally {
+          change.execute("ROLLBACK TO script_intervention");
+          change.execute("RELEASE script_intervention");
+        }
+      }
+    }
   }
 
   private void report(Path output) throws Exception {
@@ -495,13 +531,21 @@ public final class UniversalStageRegression {
         .findFirst().orElseThrow();
     var sector = example.sectors().values().stream().filter(s -> !s.initial().isEmpty()).findFirst().orElseThrow();
     try (var mutate = connection.createStatement()) {
-      mutate.executeUpdate("UPDATE temp.PopInfo SET NpcId='invalid-actor' WHERE _ordinal='0'");
-      try {
-        dao.verifiedInitial(connection, example.id(), sector.id());
-        throw new AssertionError("initial registry drift accepted");
-      } catch (IllegalStateException expected) {
-        require(expected.getMessage().contains("actor mismatch"), "wrong registry rejection");
-        add("registration_negative", 1);
+      var changes = List.of("NpcId='invalid-actor'", "DefaultActionId='wrong-script'", "_ordinal=NULL",
+          "Direction='(0,0,0)'", "Position='(unknown)'", "LocationId='wrong-spot'", "TeamId='wrong-team'");
+      for (String change : changes) {
+        mutate.execute("SAVEPOINT isolated_drift");
+        mutate.executeUpdate("UPDATE temp.PopInfo SET " + change + " WHERE _ordinal='0'");
+        try {
+          dao.verifiedInitial(connection, example.id(), sector.id());
+          throw new AssertionError("initial registry drift accepted: " + change);
+        } catch (IllegalStateException expected) {
+          require(expected.getMessage().contains("actor mismatch"), "wrong registry rejection");
+          add("registration_negative", 1);
+        } finally {
+          mutate.execute("ROLLBACK TO isolated_drift");
+          mutate.execute("RELEASE isolated_drift");
+        }
       }
       mutate.executeUpdate("UPDATE temp.Sector SET SectorPath='invalid-scene'");
       try {

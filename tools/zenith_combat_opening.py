@@ -79,6 +79,7 @@ def wait_for_front(role, peer, entry, record):
                 break
         arrivals.extend(poll(role, time.monotonic() + 2.5))
     record["waves"] = parse_spawn_npcs(arrivals)
+    record["wave_packets"] = [body.hex() for code, body in arrivals if code == 0x6D54]
     return list(mobs(role, arrivals, entry["stage"]))
 
 

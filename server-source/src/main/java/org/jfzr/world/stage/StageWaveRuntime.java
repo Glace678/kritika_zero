@@ -38,7 +38,9 @@ public final class StageWaveRuntime {
   private record ClearSnapshot(
       Binding binding, List<StageWaveEngine.Front> fronts, Set<String> scripted, boolean waiting) {
     boolean guarded() {
-      return waiting || !fronts.isEmpty();
+      var graph = binding.definition();
+      return waiting || !fronts.isEmpty() || !graph.defendedObjects().isEmpty()
+          || graph.fatalPlayerDeaths() > 0 || graph.sectorDeadlines().containsKey(binding.sector());
     }
   }
 
@@ -61,7 +63,10 @@ public final class StageWaveRuntime {
         || !current.binding().matches(session)) {
       return false;
     }
-    if (current.waiting()) {
+    var bound = current.binding();
+    var failure = StageWaveEngine.failure(bound.definition(), bound.sector(), System.nanoTime() - bound.started(),
+        session.stageRoom().metrics().deathCount(), deaths);
+    if (failure != StageWaveEngine.Reason.READY || current.waiting()) {
       return true;
     }
     for (var front : current.fronts()) {
@@ -89,6 +94,15 @@ public final class StageWaveRuntime {
       return false;
     }
     if (session.clearedSectors().contains(stage + "/" + sector)) {
+      // 已在时限内清场不因观察、拾取而再次超时；保护对象和本局死亡限额仍须有效。
+      var graph = state.binding().definition();
+      if (graph.fatalPlayerDeaths() > 0 || !graph.defendedObjects().isEmpty()) {
+        var reason = StageWaveEngine.failure(graph, sector, 0, room.metrics().deathCount(),
+            combat.defeatedWaveNpcCounts(session));
+        if (reason != StageWaveEngine.Reason.READY) {
+          return false;
+        }
+      }
       return session.stageRoom() == room && state == snapshot && state.binding().matches(session);
     }
     if (state.guarded() && blocksClear(session, combat.defeatedWaveNpcCounts(session))) {
@@ -127,9 +141,14 @@ public final class StageWaveRuntime {
     refresh(bound);
   }
 
+  boolean owns(StageObjectTimeline timeline) {
+    return timeline != null && objects == timeline;
+  }
+
   private void refresh(Binding bound) {
     Set<String> retired = objects == null ? Set.of() : objects.scripted();
-    snapshot = new ClearSnapshot(bound, engine.fronts(), retired, objects != null && objects.waiting());
+    var fronts = engine.fronts();
+    snapshot = new ClearSnapshot(bound, fronts, retired, objects != null && objects.waiting(fronts));
   }
 
   /** 只登记实际生成的原生对象，按索引生成后又被任务场景替代的对象不获得许可。 */

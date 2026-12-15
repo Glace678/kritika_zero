@@ -87,20 +87,39 @@ public final class StageInfoDao {
     if (area == null || !area.map().equals(scenePath(connection, row))) {
       throw new IllegalStateException("Scene mismatch: " + stage + "/" + sector);
     }
-    var rows = SdbSectorReader.popInfos(connection, row);
-    if (rows.size() != area.initial().size()) {
-      throw new IllegalStateException("Initial population mismatch: " + stage + "/" + sector);
-    }
-    var validated = new ArrayList<SdbSectorReader.Pop>(rows.size());
-    for (var entry : area.initial()) {
-      var registered = rows.get(entry.ordinal());
-      if (registered.ordinal() != entry.ordinal() || !entry.npc().equals(registered.npcId())) {
-        throw new IllegalStateException("Initial actor mismatch: " + stage + "/" + sector + "/" + entry.ordinal());
+    String sql = """
+        SELECT _ordinal,NpcId,Position,Direction,coalesce(DefaultActionId,''),
+               coalesce(LocationId,''),coalesce(nullif(TeamId,''),'NPC')
+        FROM PopInfo WHERE _parent_row_id=? AND _parent_table='Sector'
+          AND _parent_type='Apple::Sdb::Sector' ORDER BY CAST(_ordinal AS INTEGER)
+        """;
+    var validated = new ArrayList<SdbSectorReader.Pop>(area.initial().size());
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, row);
+      try (var rows = query.executeQuery()) {
+        for (var entry : area.initial()) {
+          if (!rows.next() || !sameActor(rows, entry)) {
+            String id = stage + "/" + sector + "/" + entry.ordinal();
+            throw new IllegalStateException("Initial actor mismatch: " + id);
+          }
+          validated.add(new SdbSectorReader.Pop(entry.ordinal(), entry.npc(), entry.sourcePosition(),
+              entry.sourceDirection(), entry.location(), entry.team()));
+        }
+        if (rows.next()) {
+          throw new IllegalStateException("Initial population mismatch: " + stage + "/" + sector);
+        }
       }
-      validated.add(new SdbSectorReader.Pop(entry.ordinal(), entry.npc(), entry.sourcePosition(),
-          entry.sourceDirection(), entry.location(), entry.team()));
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot verify initial actors: " + stage + "/" + sector, failure);
     }
     return List.copyOf(validated);
+  }
+
+  private static boolean sameActor(ResultSet rows, StageGraph.Population actor) throws SQLException {
+    return Integer.toString(actor.ordinal()).equals(rows.getString(1))
+        && actor.npc().equals(rows.getString(2)) && actor.sourcePosition().equals(rows.getString(3))
+        && actor.sourceDirection().equals(rows.getString(4)) && actor.action().equals(rows.getString(5))
+        && actor.location().equals(rows.getString(6)) && actor.team().equals(rows.getString(7));
   }
 
   /** 只生成候选，不消费入场费；调用者还须核验关卡授权、步数解锁和票券事务。 */
@@ -147,7 +166,8 @@ public final class StageInfoDao {
       query.setString(2, event.id());
       try (var rows = query.executeQuery()) {
         for (var actor : event.actors()) {
-          if (!rows.next() || rows.getInt(1) != actor.ordinal() || !actor.npc().equals(rows.getString(2))
+          if (!rows.next() || !Integer.toString(actor.ordinal()).equals(rows.getString(1))
+              || !actor.npc().equals(rows.getString(2))
               || !actor.sourcePosition().equals(rows.getString(3))
               || !actor.sourceDirection().equals(rows.getString(4))
               || !actor.action().equals(rows.getString(5))) {

@@ -560,9 +560,11 @@ public final class StageCombatState {
     if (serial == playerSerial || serial == bossSerial || owner.isTrialMentor(serial)
         || !permit.npc().equals(owner.questNpcId(serial)) || DESTROYED.containsKey(serial)
         || opponents.containsKey(serial) || SECTOR_ALIVE.containsKey(serial) || PENDING_ALIVE.containsKey(serial)
-        || MONSTER_SERIALS.remove(serial) == null) {
+        || !MONSTER_SERIALS.containsKey(serial) || !owner.expireScriptObject(permit)) {
       return false;
     }
+    MONSTER_SERIALS.remove(serial);
+    SERIAL_REGIDX.remove(serial);
     MONSTER_MAX_HP_MAP.remove(serial);
     toughness.remove(serial);
     physics.remove(serial);

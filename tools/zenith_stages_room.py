@@ -3,6 +3,7 @@
 # 【线程模型与不变量】不监听网络，不改种子；生产校验尾仅用于自有嵌入式频道，临时库运行后释放。
 # 【安全修改指南（供人类与轻量 AI 阅读）】禁止用真实玩家库。只允许 static-only.db 且三张角色表均为空。
 import argparse
+from collections import defaultdict
 from contextlib import closing
 import os
 from pathlib import Path
@@ -11,7 +12,8 @@ import sqlite3
 import subprocess
 import tempfile
 
-from zenith_stages_verify import JAVA_TEST, ROOT
+from zenith_records import quantiles, timing
+from zenith_stages_verify import JAVA_TEST, ROOT, digest, save
 
 ENTRY = "org.jfzr.world.stage.StageRoomIntegrationRegression"
 
@@ -52,22 +54,65 @@ def run(args, output, work):
     with path.open("wb") as log:
         subprocess.run(command, cwd=work, check=True, stdout=log, stderr=subprocess.STDOUT)
     labels = ("SCRIPT_OBJECT ", "PORTAL ", "LOCATION ", "OPENING_BOSS ", "TWO_STEP ", "QUEST_GATE ",
-              "TIME_GATE ", "ROOM_INTEGRATION ")
-    summary = [line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith(labels)]
+              "TIME_GATE ", "EXECUTOR_COMPARISON ", "ROOM_INTEGRATION ")
+    lines = path.read_text(encoding="utf-8").splitlines()
+    summary = [line for line in lines if line.startswith(labels)]
     if len(summary) != len(labels) or "passed=true" not in summary[-1]:
         raise AssertionError("Incomplete stage room regression")
-    print("\n".join(summary))
+    if tuple(line.split()[0] + " " for line in summary) != labels:
+        raise AssertionError("Missing or repeated case in " + str(path))
+    print("\n".join(summary), flush=True)
+    return dispatch(lines), summary
+
+
+def dispatch(lines):
+    groups = defaultdict(list)
+    processes = set()
+    for line in lines:
+        if line.startswith("LOCAL_DISPATCH "):
+            _, pid, kind, raw = line.split()
+            processes.add(int(pid))
+            groups[kind].append(int(raw))
+    expected = {"rejected", "published", "deferred_or_invalid", "loop_published", "unbound_published"}
+    if any(len(groups[name]) != 16 for name in ("loop_published", "unbound_published")):
+        raise ValueError("Paired opening profiles are incomplete")
+    if len(processes) != 1 or set(groups) != expected:
+        raise ValueError("Incomplete local dispatch observation")
+    pid = processes.pop()
+    return {name: dict(pid=pid, samples_ns=group, percentiles_ns=quantiles(group))
+            for name, group in groups.items()}
 
 
 def main():
     parser = argparse.ArgumentParser()
     for key in ("resources", "seed", "jar", "output"):
         parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
+    if args.runs < 3:
+        parser.error("At least three cold processes are required")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    with tempfile.TemporaryDirectory(prefix="private-room-", dir=output) as folder:
-        run(args, output, Path(folder))
+    receipts = {}
+    raw = defaultdict(list)
+    jar_hash = digest(args.jar)
+    for index in range(args.runs):
+        target = output / ("cold-%02d" % (index + 1))
+        target.mkdir()
+        with tempfile.TemporaryDirectory(prefix="private-room-", dir=target) as folder:
+            samples, summary = run(args, target, Path(folder))
+        if digest(args.jar) != jar_hash:
+            raise ValueError("JAR changed during isolated room verification")
+        receipts[target.name] = dict(summary=summary, log_sha256=digest(target / "integration.log"))
+        for name, record in samples.items():
+            raw[name].append(record)
+    distributions = {name: timing(records) for name, records in raw.items()}
+    if not all(result["passed"] for result in distributions.values()):
+        raise ValueError("Incomplete independent dispatch trials")
+    save(output / "raw_ns.json", raw)
+    save(output / "room.json", dict(test_jar_sha256=jar_hash, channel="embedded", hp_input="synthetic",
+                                    timing_scope="checked_request_through_local_drain", trials=receipts,
+                                    timing=distributions))
 
 
 if __name__ == "__main__":

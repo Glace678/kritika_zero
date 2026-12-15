@@ -39,8 +39,21 @@ final class StageObjectTimeline {
     return Set.copyOf(scripted);
   }
 
-  boolean waiting() {
-    return !initial.isEmpty() || !timers.isEmpty();
+  boolean waiting(List<StageWaveEngine.Front> fronts) {
+    if (initial.isEmpty() && timers.isEmpty()) {
+      return false;
+    }
+    for (var front : fronts) {
+      String required = front.condition().destroyed();
+      if (scripted.contains(required) || required.isEmpty()) {
+        continue;
+      }
+      if (initial.values().stream().anyMatch(program -> required.equals(program.npc()))
+          || timers.values().stream().anyMatch(token -> required.equals(token.npc()))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private StageActionCatalog.Program find(String npc, String action) {
@@ -95,7 +108,8 @@ final class StageObjectTimeline {
   }
 
   boolean current(Session session, StageObjectPermit token) {
-    return session == owner && timers.get(token.serial()) == token && owner.channel().eventLoop().inEventLoop()
+    return session == owner && owner.channel().eventLoop().inEventLoop()
+        && owner.stageRoom().waves().owns(this) && timers.get(token.serial()) == token
         && current.getAsBoolean() && token.npc().equals(owner.questNpcId(token.serial()));
   }
 

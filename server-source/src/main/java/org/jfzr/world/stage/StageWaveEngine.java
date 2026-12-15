@@ -134,18 +134,23 @@ public final class StageWaveEngine {
   }
 
   public Reason failure(Facts facts) {
-    if (facts.elapsedNanos() < 0) {
+    return failure(stage, sector.id(), facts.elapsedNanos(), facts.playerDeaths(), facts.defeated());
+  }
+
+  static Reason failure(
+      StageGraph stage, String sector, long elapsed, long playerDeaths, Map<String, Integer> defeated) {
+    if (elapsed < 0) {
       return Reason.CLOCK;
     }
-    Long limit = stage.sectorDeadlines().get(sector.id());
-    if (limit != null && facts.elapsedNanos() >= limit) {
+    Long limit = stage.sectorDeadlines().get(sector);
+    if (limit != null && elapsed >= limit) {
       return Reason.DEADLINE;
     }
-    if (stage.fatalPlayerDeaths() > 0 && facts.playerDeaths() >= stage.fatalPlayerDeaths()) {
+    if (stage.fatalPlayerDeaths() > 0 && playerDeaths >= stage.fatalPlayerDeaths()) {
       return Reason.PLAYER_DEATHS;
     }
     for (var rule : stage.defendedObjects().entrySet()) {
-      if (facts.defeated().getOrDefault(rule.getKey(), 0) >= rule.getValue()) {
+      if (defeated.getOrDefault(rule.getKey(), 0) >= rule.getValue()) {
         return Reason.PROTECTED_ACTOR;
       }
     }

@@ -25,6 +25,7 @@ final class StageTransferRegression {
   static void run(UniversalStageCatalog catalog) {
     protocol();
     deferred();
+    allLoaded();
     var channel = new EmbeddedChannel();
     try {
       var session = StageWaveRegression.session(channel, STAGE, AREA);
@@ -38,7 +39,7 @@ final class StageTransferRegression {
       require(waves.mayTransfer(session, room.combat(), STAGE, AREA), "confirmed sector blocked");
       session.dungeonRunId("crossing-last-run");
       require(!waves.mayTransfer(session, room.combat(), STAGE, AREA), "stale cleared set");
-      System.out.println("TRANSFER_GUARDS callbacks=7 readers=2 reads=4000 rebinds=2000");
+      System.out.println("TRANSFER_GUARDS callbacks=7 all_loaded=8 readers=2 reads=4000 rebinds=2000");
     } finally {
       channel.finishAndReleaseAll();
     }
@@ -95,6 +96,40 @@ final class StageTransferRegression {
       session.leaveStageRoom();
       advance(channel);
       require(sent.get() == 1 && !session.changeSectorLoadEndSent(), "stale pending tail");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void allLoaded() {
+    var channel = new EmbeddedChannel();
+    try {
+      var session = StageWaveRegression.session(channel, STAGE, AREA);
+      var history = session.stageRoom().transfers();
+      var sent = new AtomicInteger();
+      history.deferAllLoaded(session, 35, sent::incrementAndGet);
+      history.cancel();
+      history.deferAllLoaded(session, 35, sent::incrementAndGet);
+      history.deferAllLoaded(session, 35, sent::incrementAndGet);
+      advance(channel);
+      require(sent.get() == 1, "duplicate all-loaded message");
+      history.deferAllLoaded(session, 35, sent::incrementAndGet);
+      session.dungeonRunId("replacement");
+      advance(channel);
+      history.deferAllLoaded(session, 35, sent::incrementAndGet);
+      session.combatSector("Sector02");
+      advance(channel);
+      history.deferAllLoaded(session, 35, sent::incrementAndGet);
+      history.resetRun(session);
+      advance(channel);
+      history.deferAllLoaded(session, 35, sent::incrementAndGet);
+      session.characterId(82);
+      advance(channel);
+      history = session.stageRoom().transfers();
+      history.deferAllLoaded(session, 35, sent::incrementAndGet);
+      session.leaveStageRoom();
+      advance(channel);
+      require(sent.get() == 1, "old loading callback survived cancellation or room replacement");
     } finally {
       channel.finishAndReleaseAll();
     }

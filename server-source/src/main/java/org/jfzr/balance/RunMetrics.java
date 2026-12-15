@@ -1,3 +1,9 @@
+/*
+ * 【模块职责】根据本局真实击杀、连击、受击和死亡累计独立计数，计算服务端评分与任务证据。
+ * 【上游入口与下游输出】Session 与 StageCombatState 记录事件；复活、波次、塔和普通关卡使用对应读口。
+ * 【线程模型与不变量】写操作及复合快照保持同一把锁；死亡单值单独发布，不能拼装成复合快照。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整计数需重跑 StageFailureRegression 并核对重置与并发快照。
+ */
 package org.jfzr.balance;
 
 import java.nio.charset.StandardCharsets;
@@ -46,13 +52,15 @@ public final class RunMetrics {
   public record Snapshot(
       long kills, long hitsTaken, long deaths, long score, String tier, String nativeRank) {}
 
-  private long kills, hits, deaths, chainGroups, multiGroups, lastKill;
+  private long kills, hits, chainGroups, multiGroups, lastKill;
+  private volatile long deaths;
   private long currentMulti;
   private final java.util.Map<Long, Long> endedMultis = new java.util.HashMap<>();
 
   public synchronized void reset() {
-    kills = hits = deaths = chainGroups = multiGroups = lastKill = currentMulti = 0;
+    kills = hits = chainGroups = multiGroups = lastKill = currentMulti = 0;
     endedMultis.clear();
+    deaths = 0;
   }
 
   public record QuestEvidence(long hits, java.util.Map<Long, Long> groupSizes) {
@@ -90,7 +98,8 @@ public final class RunMetrics {
     lastKill = now;
   }
 
-  public synchronized long deathCount() {
+  /** 单值供波次与复活校验读取；结算、评分与任务仍在原锁内取复合快照。 */
+  public long deathCount() {
     return deaths;
   }
 
