@@ -13,6 +13,7 @@ import time
 from gameplay_e2e import build_hit, item_hash, op_hash16, parse_spawn_npcs, read_wstr, wstr
 from track4_promotion_and_perf_e2e import first_sector
 from zenith_combat_catalog import Resources, require
+from zenith_combat_cues import await_marker
 from zenith_combat_journey import (RegisteredJourney, Signed, candidates, debit, equipped, fixture, main_slot,
                                    metric, orderly_close, poll, promote)
 from zenith_combat_opening import definition, wait_for_front
@@ -247,6 +248,7 @@ class Observation:
             self.profile["unconfirmed"].append(dict(skill=name, kind="mp_missing_or_mismatch"))
             self.blocked = True
         elif target is not None:
+            await_marker(self, sample, target)
             self.contact(sample, target)
 
     def contact(self, sample, target):

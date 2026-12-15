@@ -1,0 +1,108 @@
+/*
+ * 【模块职责】把世界领主已验查询接到每服资源真值，并保留没有权威活动时的原生空回执。
+ * 【上游入口与下游输出】P4 先校验角色所有权及请求形状；这里仅给已关闭的活动视图编码。
+ * 【线程模型与不变量】每服资源只读弱缓存，单次后台初始化不阻塞场景频道；无余额、排行或参赛状态。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】不可将静态时间到点视为开赛；不可猜 32 位 BossHp 缩放或发奖结果。
+ */
+package org.jfzr.world.zenithboss;
+
+import java.nio.file.Path;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Optional;
+import java.util.WeakHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.Phase8EconomyCodec;
+import org.slf4j.LoggerFactory;
+
+public final class WorldBossQueries {
+  public static final int INFO = 0xc356;
+  public static final int REWARD = 0x4bb9;
+  private static final ZoneOffset SERVER_CALENDAR = ZoneOffset.ofHours(8);
+  private static final WeakHashMap<GameContext, Source> SOURCES = new WeakHashMap<>();
+
+  private record Source(Path path, FutureTask<Optional<WorldBossCatalog>> read) {}
+
+  public enum Disposition { LOADING, NO_CATALOG, DISABLED, UNSCHEDULED, SCHEDULED_NOT_AUTHORIZED }
+
+  public record ReadView(
+      Disposition disposition, Optional<WorldBossCatalog.Window> schedule) {}
+
+  private WorldBossQueries() {}
+
+  public static Packet info(GameContext context) {
+    var view = readView(context, Instant.now());
+    return unavailable(INFO, view);
+  }
+
+  public static Packet reward(GameContext context) {
+    // Both verified IsSync shapes are reads here; no proof of native reward claim or Result enum.
+    var view = readView(context, Instant.now());
+    return unavailable(REWARD, view);
+  }
+
+  private static Packet unavailable(int request, ReadView view) {
+    return switch (view.disposition()) {
+      case LOADING, NO_CATALOG, DISABLED, UNSCHEDULED, SCHEDULED_NOT_AUTHORIZED -> request == INFO
+          ? Phase8EconomyCodec.worldBossInfoEmpty() : Phase8EconomyCodec.worldBossRewardEmpty();
+    };
+  }
+
+  public static ReadView readView(GameContext context, Instant now) {
+    var load = find(context);
+    if (!load.isDone()) {
+      return new ReadView(Disposition.LOADING, Optional.empty());
+    }
+    if (load.isCancelled()) {
+      return new ReadView(Disposition.NO_CATALOG, Optional.empty());
+    }
+    try {
+      return readView(load.get(), now);
+    } catch (InterruptedException failure) {
+      Thread.currentThread().interrupt();
+      return new ReadView(Disposition.NO_CATALOG, Optional.empty());
+    } catch (ExecutionException failure) {
+      throw new IllegalStateException("World boss catalog initialization failed", failure.getCause());
+    }
+  }
+
+  static ReadView readView(Optional<WorldBossCatalog> source, Instant now) {
+    if (source.isEmpty()) {
+      return new ReadView(Disposition.NO_CATALOG, Optional.empty());
+    }
+    if (!source.get().enabled()) {
+      return new ReadView(Disposition.DISABLED, Optional.empty());
+    }
+    var window = source.get().scheduledWindow(now, SERVER_CALENDAR);
+    if (window.isEmpty() || !window.get().contains(now)) {
+      return new ReadView(Disposition.UNSCHEDULED, window);
+    }
+    return new ReadView(Disposition.SCHEDULED_NOT_AUTHORIZED, window);
+  }
+
+  private static FutureTask<Optional<WorldBossCatalog>> find(GameContext owner) {
+    Path path = Path.of(owner.config().effectiveResourceRoot()).toAbsolutePath().normalize();
+    synchronized (SOURCES) {
+      Source cached = SOURCES.get(owner);
+      if (cached == null || !cached.path().equals(path)) {
+        cached = new Source(path, new FutureTask<>(() -> read(path)));
+        Thread.ofVirtual().name("world-boss-catalog").start(cached.read());
+        SOURCES.put(owner, cached);
+      }
+      return cached.read();
+    }
+  }
+
+  private static Optional<WorldBossCatalog> read(Path resources) {
+    try {
+      return WorldBossCatalog.load(resources);
+    } catch (IllegalArgumentException invalid) {
+      LoggerFactory.getLogger(WorldBossQueries.class)
+          .warn("World boss catalog unavailable; preserving native inactive responses: {}", invalid.getMessage());
+      return Optional.empty();
+    }
+  }
+}

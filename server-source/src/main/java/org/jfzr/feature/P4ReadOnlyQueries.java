@@ -10,6 +10,7 @@ import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.jfzr.world.zenithboss.WorldBossQueries;
 
 /**
  * Explicit query responses; does not alter scheduled frame omissions or infer unsupported shapes.
@@ -29,8 +30,8 @@ final class P4ReadOnlyQueries {
           Map.entry(0xadd9, new Shape(4, 0x3fd1)),
           Map.entry(0xcea8, new Shape(0, 0x9f7a)),
           // Auto-sent by JFZR.exe RankSystem::VillageLoadEnd (@ 0x01a21520) on every village load:
-          Map.entry(0xc356, new Shape(0, 0xd479)),
-          Map.entry(0x4bb9, new Shape(1, 0x9ed3)));
+          Map.entry(WorldBossQueries.INFO, new Shape(0, 0xd479)),
+          Map.entry(WorldBossQueries.REWARD, new Shape(1, 0x9ed3)));
 
   private P4ReadOnlyQueries() {}
 
@@ -44,13 +45,13 @@ final class P4ReadOnlyQueries {
     }
 
     if (WearSync.selected(context, session)) {
-      Packet response = response(packet);
+      Packet response = response(context, packet);
       context.sendPacket(session, response);
     }
     return true;
   }
 
-  static Packet response(Packet packet) {
+  private static Packet response(GameContext context, Packet packet) {
     var shape = SHAPES.get(packet.opcode());
     if (shape == null) {
       throw new IllegalArgumentException("No verified query contract");
@@ -73,16 +74,16 @@ final class P4ReadOnlyQueries {
       return emptyPair(shape.response(), "TopRankersName");
     }
     byte[] payload = NativeRequestEnvelope.payload(packet, shape.length(), shape.length());
-    if (packet.opcode() == 0xc356) {
-      return org.jfzr.protocol.Phase8EconomyCodec.worldBossInfoEmpty();
+    if (packet.opcode() == WorldBossQueries.INFO) {
+      return WorldBossQueries.info(context);
     }
-    if (packet.opcode() == 0x4bb9) {
+    if (packet.opcode() == WorldBossQueries.REWARD) {
       int isSync = payload[0] & 255;
       if (isSync > 1) {
         throw new IllegalArgumentException("Invalid WorldBoss IsSync flag");
       }
 
-      return org.jfzr.protocol.Phase8EconomyCodec.worldBossRewardEmpty();
+      return WorldBossQueries.reward(context);
     }
     if (packet.opcode() == 0x2f1a) {
       // The pinned 0x8515 writer uses a pair<wstring,wstring>, not a vector.

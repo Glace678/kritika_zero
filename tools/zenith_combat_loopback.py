@@ -135,7 +135,7 @@ def headroom(work):
     return dict(available_bytes=available, mem_available_bytes=free, heap_limit_mib=512, concurrent_entry_limit=2)
 
 
-def run(root, work, jar, keys, workers, opening26, observe60, dual=False, trace=False):
+def run(root, work, jar, keys, workers, opening26, observe60, dual=False, trace=False, cues=False):
     local_server = qa(root, work)
     directory = Path(__file__).resolve().parent
     seed = root / "runs/static-only.db"
@@ -162,9 +162,18 @@ def run(root, work, jar, keys, workers, opening26, observe60, dual=False, trace=
         catalog = static_catalog(root)
         save(work / "catalog.json", catalog)
         record["catalog"] = file_hash(work / "catalog.json")
+        if cues:
+            from zenith_combat_cues import cue_table
+            require(trace and observe60, "source timing requires skill pairing")
+            marks = cue_table(root, catalog)
+            save(work / "cues.json", marks)
+            record["cue_table"] = file_hash(work / "cues.json")
+            record["cue_module"] = file_hash(directory / "zenith_combat_cues.py")
         record["seed"] = clone(seed, private, catalog["seed_sha256"])
         instance = local_server(jar, seed, root / "runtime/Resource", work, clone=False)
         with instance as server:
+            if cues:
+                server.practice_cues = marks
             run_roles(server, catalog, record, workers, work / "combat.json")
         record["exit"] = instance.proc.returncode
         if trace:
@@ -198,7 +207,9 @@ def main():
     parser.add_argument("--observe60", action="store_true", help="observe the original tutorial for 60 seconds")
     parser.add_argument("--dual-trials", action="store_true", help="use the registered overlap trials only")
     parser.add_argument("--trace-contacts", action="store_true", help="inspect optional QA contact evidence")
+    parser.add_argument("--source-cues", action="store_true", help="wait for unambiguous launch markers")
     args = parser.parse_args()
+    require(not args.source_cues or args.trace_contacts, "source timing requires contact evidence")
     if args.trace_contacts:
         require(args.observe60 and not args.opening26 and re.fullmatch(r"combat-minute\d{2}", args.tag),
                 "contact evidence requires a timed observation")
@@ -228,7 +239,7 @@ def main():
     if args.trace_contacts:
         os.environ["JAVA_TOOL_OPTIONS"] += " -Djfzr.qa.practiceContacts=true"
     run(root, work, jar, args.classes, args.workers, args.opening26, args.observe60,
-        args.dual_trials, args.trace_contacts)
+        args.dual_trials, args.trace_contacts, args.source_cues)
 
 
 if __name__ == "__main__":

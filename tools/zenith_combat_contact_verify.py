@@ -21,7 +21,7 @@ from zenith_combat_verify import check_evidence, load, source_rows
 SECOND = 1_000_000_000
 
 
-def journal(path):
+def read_events(path):
     rows = path.read_text(encoding="ascii").splitlines()
     size = len(rows) - 2
     require(0 < size <= 2048 and rows[0] == "local-contacts-v1\t" + str(size)
@@ -45,7 +45,12 @@ def journal(path):
                                   amount=float(fields[5]), after=float(fields[6]))
         else:
             require(fields[0] == "B" and len(fields) == 4, "unknown observation")
-            basic.append(line)
+            basic.append(dict(now=int(fields[1]), amount=float(fields[2]), after=float(fields[3])))
+    return windows, damage, basic
+
+
+def journal(path):
+    windows, damage, basic = read_events(path)
     require(not basic, "ordinary hit cannot be attributed to the selected skill")
     return windows, damage
 
