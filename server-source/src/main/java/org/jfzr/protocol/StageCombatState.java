@@ -905,6 +905,8 @@ public final class StageCombatState {
       byte[] healthReply =
           buildChangeHpResult(targetSerial, remainingHealth, true, SHOW_UI, attackerSerial);
       sendPacket.accept(59254, healthReply);
+      org.jfzr.practice.zenith.PracticeContacts.delivered(
+          clientSession, fromPlayer, skill, now, authoritativeDamage, remainingHealth);
       if (targetSerial == clientSession.playerSerial() && hpBefore != 0 && remainingHealth == 0.0) {
         sendPacket.accept(ReviveCodec.PLAYER_DEAD, ReviveCodec.dead(targetSerial));
       }

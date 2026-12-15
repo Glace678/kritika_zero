@@ -96,6 +96,12 @@ def run_roles(server, catalog, record, workers, path):
     from zenith_combat_journey import start_catalog, one
     record["pid"] = server.proc.pid
     roster = start_catalog(server, catalog)
+    if record.get("contact_trace"):
+        with (server.work / "synthetic-observer").open("x", encoding="ascii") as stamp:
+            stamp.write("private-empty-roster")
+    if "dual_rules" in record:
+        from zenith_combat_dual import trials
+        roster = trials(server, record["keys"], roster)
     if record["opening26"]:
         from zenith_combat_opening import opening
         record["roles"].append(opening(server, catalog, roster, 26))
@@ -129,7 +135,7 @@ def headroom(work):
     return dict(available_bytes=available, mem_available_bytes=free, heap_limit_mib=512, concurrent_entry_limit=2)
 
 
-def run(root, work, jar, keys, workers, opening26, observe60):
+def run(root, work, jar, keys, workers, opening26, observe60, dual=False, trace=False):
     local_server = qa(root, work)
     directory = Path(__file__).resolve().parent
     seed = root / "runs/static-only.db"
@@ -138,6 +144,13 @@ def run(root, work, jar, keys, workers, opening26, observe60):
                   script=file_hash(directory / "zenith_combat_journey.py"),
                   source=file_hash(directory / "zenith_combat_catalog.py"), runner=file_hash(Path(__file__)))
     record["observe60"] = observe60
+    if trace:
+        require(observe60 and not opening26 and work.name.startswith("combat-minute"), "invalid trace mode")
+        record["contact_trace"] = True
+    if dual:
+        require(observe60 and not opening26 and keys == [19, 20, 21], "only overlapping promotions")
+        record["dual_rules"] = file_hash(directory / "zenith_combat_dual.py")
+        record["dual_sources"] = file_hash(directory / "zenith_combat_paths.py")
     record["headroom"] = headroom(work)
     if observe60:
         record["observer"] = file_hash(directory / "zenith_combat_observe.py")
@@ -154,6 +167,10 @@ def run(root, work, jar, keys, workers, opening26, observe60):
         with instance as server:
             run_roles(server, catalog, record, workers, work / "combat.json")
         record["exit"] = instance.proc.returncode
+        if trace:
+            output = work / "practice-contacts.tsv"
+            require(output.is_file() and not output.is_symlink(), "missing completed contact journal")
+            record["journal"] = file_hash(output)
         record["verified_log"] = True
     except Exception as problem:
         record["failed"] = type(problem).__name__
@@ -179,7 +196,14 @@ def main():
     parser.add_argument("--classes", nargs="+", type=int, default=list(range(1, 33)))
     parser.add_argument("--opening26", action="store_true", help="observe natural first wave for class 26 only")
     parser.add_argument("--observe60", action="store_true", help="observe the original tutorial for 60 seconds")
+    parser.add_argument("--dual-trials", action="store_true", help="use the registered overlap trials only")
+    parser.add_argument("--trace-contacts", action="store_true", help="inspect optional QA contact evidence")
     args = parser.parse_args()
+    if args.trace_contacts:
+        require(args.observe60 and not args.opening26 and re.fullmatch(r"combat-minute\d{2}", args.tag),
+                "contact evidence requires a timed observation")
+    if args.dual_trials:
+        require(args.observe60 and not args.opening26 and args.classes == [19, 20, 21], "invalid overlap request")
     require(not (args.opening26 and args.observe60), "choose one mode")
     require(args.observe60 or args.workers <= 2, "extra workers only for timed windows")
     if args.opening26:
@@ -201,7 +225,10 @@ def main():
     os.umask(0o077)
     work.mkdir(mode=0o700)
     os.environ["JAVA_TOOL_OPTIONS"] = os.environ.get("JAVA_TOOL_OPTIONS", "") + " -Djfzr.castDiagnostics=true"
-    run(root, work, jar, args.classes, args.workers, args.opening26, args.observe60)
+    if args.trace_contacts:
+        os.environ["JAVA_TOOL_OPTIONS"] += " -Djfzr.qa.practiceContacts=true"
+    run(root, work, jar, args.classes, args.workers, args.opening26, args.observe60,
+        args.dual_trials, args.trace_contacts)
 
 
 if __name__ == "__main__":

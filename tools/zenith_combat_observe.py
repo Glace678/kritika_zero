@@ -230,6 +230,7 @@ class Observation:
                       projected_cost=debit(source, self.maximum), sector=self.sector,
                       target_count=len(self.active), target_requested=target is not None)
         self.profile["casts"].append(sample)
+        sample["write_ns"] = time.monotonic_ns()
         self.peer.send(0xA99E, body)
         sample["sent_ns"] = self.peer.trace[-1]["sent_ns"]
         for op, data in self.receive(min(self.end, time.monotonic_ns() + 3 * SECOND)):
@@ -252,6 +253,7 @@ class Observation:
         require(target["actor"] in self.active and target["before"] > 0, "inactive target")
         hit = sample["contact"] = dict(target)
         body = build_hit(target["actor"], self.serial, 1)
+        hit["write_ns"] = time.monotonic_ns()
         self.peer.send(0xA6B8, body)
         hit.update(sent_ns=self.peer.trace[-1]["sent_ns"], request=body.hex())
         for op, data in self.receive(min(self.end, time.monotonic_ns() + 3 * SECOND)):

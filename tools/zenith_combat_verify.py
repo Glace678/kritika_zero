@@ -66,12 +66,17 @@ def check_gear(role, expected):
     return gear
 
 
-def check_actor(role, catalog, expected):
+def check_actor(role, catalog, expected, *, dual_trial=False):
     from gameplay_e2e import build_create_player, wstr
     from local_qa import fixture_name
     number, base = role["number"], role["base"]
     cls = catalog["classes"][number]
     allowed = "create" if cls["direct"] else "trial"
+    if dual_trial:
+        from zenith_combat_dual import confirm
+        require(cls["direct"] and number in (19, 20, 21) and base == 18, "unregistered dual class")
+        confirm(role)
+        allowed = "trial"
     if number == 15:
         allowed = "synthetic_identity"
     require(role["path"] == allowed and role["code"] == cls["code"], "incorrect class path")

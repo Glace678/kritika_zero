@@ -469,6 +469,8 @@ public final class SkillCast {
     long cd = (long) Math.ceil(definition.cooldown * 1e9);
     ready.put(definition.id, now + cd);
     until = now + (long) (Math.clamp(definition.hits * .3 + .5, .8, 6) * 1e9);
+    org.jfzr.practice.zenith.PracticeContacts.opened(
+        clientSession, contacts, lv, now, until, cd, mp, cost, lastMp, mapped);
     return true;
   }
 }

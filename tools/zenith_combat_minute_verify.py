@@ -371,14 +371,14 @@ def observe_hp(role, hits):
                 target_names=sorted({x["contact"]["npc"] for x in contacts}))
 
 
-def check_minute(role, catalog, equipment, flags, owner_hits):
+def check_minute(role, catalog, equipment, flags, owner_hits, *, dual_trial=False):
     require(role.get("phase") == "observed" and not role.get("failure"), "role observation incomplete")
     require(not role["unconfirmed"] and role["all_mp_match"], "unconfirmed input")
     require(role["stage_ns"] <= role["begin_ns"] and role["end_ns"] <= role["finished_ns"], "bad endpoints")
     span = role["end_ns"] - role["begin_ns"]
     require(span >= 60 * SECOND, "shortened observation window")
     verify_entrance(role)
-    check_actor(role, catalog, equipment)
+    check_actor(role, catalog, equipment, dual_trial=dual_trial)
     gear = check_gear(role, equipment)
     positive_panel(role)
     commands = [x for x in role["requests"] if x["opcode"] == "0xa99e"]
@@ -406,6 +406,11 @@ def validate(run, catalog, equipment, flags):
     require(0 < len(roles) == len(set(run["keys"])) and set(run["keys"]) <= set(catalog["classes"]),
             "empty, duplicate or unknown class")
     require(sorted(run["keys"]) == [item["number"] for item in roles], "roster mismatch")
+    dual = "dual_rules" in run
+    require(dual == ("dual_sources" in run), "incomplete dual rules")
+    if dual:
+        require(run["keys"] == [19, 20, 21] and run["roster_size"] == run["trials"] == 3,
+                "expected all registered alternate journeys")
     by_owner = defaultdict(list)
     for hit in run["hits"]:
         by_owner[hit["serial"]].append(hit)
@@ -414,7 +419,7 @@ def validate(run, catalog, equipment, flags):
     require(serials == set(by_owner), "unmatched server damage trace")
     result = []
     for role in roles:
-        row = check_minute(role, catalog, equipment, flags, by_owner[role["serial"]])
+        row = check_minute(role, catalog, equipment, flags, by_owner[role["serial"]], dual_trial=dual)
         result.append(row)
     totals = {}
     for field in ("inputs", "confirmed", "paid", "free", "debits", "hp_receipts", "hp_decreases",
@@ -467,6 +472,15 @@ def corruptions(run):
     yield "wrong_visible_target_count", sample + ("target_count",), cast0["target_count"] + 1
     yield "invented_visible_enemy", sample + ("target_requested",), False
     yield "enemy_guide", first + ("spawns", cast0["contact"]["birth"], "npc"), "Tutorial_GuideView"
+    if "dual_rules" in run:
+        yield "invented_direct_create", first + ("path",), "create"
+        yield "wrong_origin_class", first + ("base",), 1
+        yield "wrong_trainer", first + ("trial", "trainer"), ""
+        yield "wrong_trial_quest", first + ("trial", "quest"), run["roles"][1]["trial"]["quest"]
+        yield "fabricated_grant", first + ("trial", "grants"), 0
+        yield "absent_class_notice", first + ("trial", "confirmation"), ""
+        yield "wrong_completion", first + ("trial", "requests", -1, "payload_sha256"), "00" * 32
+        yield "missing_transfer", ("trials",), 2
     if len(run["roles"]) > 1:
         other = run["roles"][1]["casts"][0]
         yield "cross_role_mp", sample + ("reply",), other["reply"]
@@ -530,6 +544,9 @@ def main():
         require(file_hash(producers / ("zenith_combat_" + name + ".py")) == run[key], "producer changed")
     if "actor_source" in run:
         require(file_hash(producers / "zenith_combat_clear.py") == run["actor_source"], "actor parser changed")
+    if "dual_rules" in run:
+        for key, name in (("dual_rules", "dual"), ("dual_sources", "paths")):
+            require(file_hash(producers / ("zenith_combat_" + name + ".py")) == run[key], "dual module changed")
     verified_npcs = verify_entities(root, run)
     report = validate(run, catalog, equipment, flags)
     report["npc_classification"] = verified_npcs
