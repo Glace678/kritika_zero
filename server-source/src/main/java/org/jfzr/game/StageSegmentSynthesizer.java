@@ -67,7 +67,8 @@ public final class StageSegmentSynthesizer {
       }
       var area = graph.sectors().get(sector);
       boolean canStart = area.triggers().values().stream().anyMatch(trigger ->
-          trigger.condition().canStartEmpty() && trigger.hasCapacity(0, graph.maxActive()));
+          trigger.key().info() == 0 && trigger.condition().canStartEmpty()
+              && trigger.hasCapacity(0, graph.maxActive()));
       return canStart ? 0 : -1;
     }
     for (var pop : pops) {

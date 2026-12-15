@@ -27,13 +27,13 @@ public final class QuestCorpusRegression {
   private static final String VERSION = "'quest-enabled-catalog-v2'";
   private static final String BROKEN = "TitleC_1_9_Quest";
   private static final String COLLECTION = "Ep01Stage03_009";
-  private static final String TOKEN = "Ep01Stage03_009_QuestItem_001";
+  private static final String COLLECTION_ITEM_ID = "Ep01Stage03_009_QuestItem_001";
 
   private QuestCorpusRegression() {}
 
   public static void main(String[] args) throws Exception {
-    if (args.length != 3) {
-      throw new IllegalArgumentException("Expected Resource root, static-only seed and scratch directory");
+    if (args.length != 4) {
+      throw new IllegalArgumentException("Expected Resource root, static-only seed, scratch directory and Sdb");
     }
     Path root = Path.of(args[0]).toRealPath();
     Path seed = Path.of(args[1]).toRealPath();
@@ -48,16 +48,57 @@ public final class QuestCorpusRegression {
     String url = "jdbc:sqlite:" + seed.toUri().toASCIIString() + "?mode=ro&immutable=1";
     try (var reference = DriverManager.getConnection(url); var isolated = new Database(file.toString())) {
       checkAgainst(reference, catalog, "staticOnly");
+      verifyDifficulty(reference, catalog);
       createFixture(isolated, reference);
       migration(isolated, root, catalog);
       runtime(isolated, catalog);
       diagnosis(isolated, file);
+      QuestDoctorSnapshots.verify(isolated, file, catalog);
+      QuestReferenceRegression.verify(isolated, root, Path.of(args[3]), scratch);
       System.out.println("questRegression=passed syntheticOnly=true distinctFromGameplay=true");
     } finally {
       Files.deleteIfExists(file);
       Files.deleteIfExists(Path.of(file + "-wal"));
       Files.deleteIfExists(Path.of(file + "-shm"));
     }
+  }
+
+  private static void verifyDifficulty(Connection reference, QuestXmlCorpus.Snapshot catalog) throws Exception {
+    var wires = new java.util.TreeSet<Integer>();
+    var byName = new java.util.TreeMap<String, Integer>();
+    String query = "SELECT name,wire_value FROM stage_difficulty_enum";
+    try (var statement = reference.createStatement(); var rows = statement.executeQuery(query)) {
+      while (rows.next()) {
+        String key = rows.getString(1);
+        if (!key.endsWith("_END") && !"UNDEFINED".equals(key)) {
+          byName.put(key, rows.getInt(2));
+          wires.add(rows.getInt(2));
+        }
+      }
+    }
+    var histogram = new java.util.TreeMap<String, Integer>();
+    int below = 0;
+    for (var row : catalog.enabled().values()) {
+      String id = row.rule().id();
+      String name = row.rule().complete().value("MinimumDifficulty");
+      histogram.merge(name.isBlank() ? "UNSPECIFIED" : name, 1, Integer::sum);
+      if (name.isBlank()) {
+        for (int wire : List.of(wires.first(), byName.get("NORMAL"), wires.last())) {
+          require(QuestRuntimeDao.allowsDifficulty(reference, id, wire), "Unexpected minimum " + id);
+        }
+        continue;
+      }
+      int wire = byName.get(name);
+      int previous = wires.lower(wire);
+      int next = wires.higher(wire);
+      require(!QuestRuntimeDao.allowsDifficulty(reference, id, previous), "Too low " + id);
+      require(QuestRuntimeDao.allowsDifficulty(reference, id, wire), "Exact minimum " + id);
+      require(QuestRuntimeDao.allowsDifficulty(reference, id, next), "Above minimum " + id);
+      below++;
+    }
+    require(below == 1961 && histogram.get("UNSPECIFIED") == 106, "Difficulty coverage");
+    System.out.printf("daoDifficultyChecks=%d rejectedBelow=%d byMinimum=%s%n",
+        catalog.enabled().size() * 3, below, histogram);
   }
 
   private static void checkCatalog(QuestXmlCorpus.Snapshot catalog) {
@@ -251,13 +292,13 @@ public final class QuestCorpusRegression {
       sql.execute("INSERT INTO character_quest VALUES(81,'" + COLLECTION + "','ACCEPTED')");
       sql.execute("INSERT INTO character_quest VALUES(81,'" + BROKEN + "','ACCEPTED')");
       sql.execute("INSERT INTO character_quest VALUES(81,'gone','GIVEN_UP'),(82,'foreign','ACCEPTED')");
-      sql.execute("INSERT INTO character_inventory VALUES(82,'" + TOKEN + "',5,0,0)");
-      sql.execute("INSERT INTO character_inventory VALUES(81,'" + TOKEN + "',5,1,0)");
-      sql.execute("INSERT INTO character_inventory VALUES(81,'" + TOKEN + "',5,0,-1)");
+      sql.execute("INSERT INTO character_inventory VALUES(82,'" + COLLECTION_ITEM_ID + "',5,0,0)");
+      sql.execute("INSERT INTO character_inventory VALUES(81,'" + COLLECTION_ITEM_ID + "',5,1,0)");
+      sql.execute("INSERT INTO character_inventory VALUES(81,'" + COLLECTION_ITEM_ID + "',5,0,-1)");
       long before = number(connection, "PRAGMA data_version");
       var report = QuestDeadlockDoctor.inspect(file, 31, 81);
       require(report.inProgress() == 2 && report.history() == 0, "owner scope");
-      require(report.findings().stream().anyMatch(finding -> finding.requirement().equals(TOKEN)
+      require(report.findings().stream().anyMatch(finding -> finding.requirement().equals(COLLECTION_ITEM_ID)
           && finding.shortage() == 1), "ownership, slot and equipment filter");
       boolean rejected = false;
       try {

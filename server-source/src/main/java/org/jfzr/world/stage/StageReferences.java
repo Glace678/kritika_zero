@@ -1,16 +1,13 @@
 /*
  * 【模块职责】将关卡与客户端 StageList 二进制身份、标准时间、奖励区间、普通/无尽难度和迷宫候选表关联。
  * 【上游入口与下游输出】UniversalStageCatalog 启动编译；只读外部定义，提供策划对照，不向角色表写奖励。
- * 【线程模型与不变量】本地只读 SQLite 采用 mode=ro 与 immutable，校验两个前导宽串及每条主键；不推测其余字段。
+ * 【线程模型与不变量】本地只读 SQLite 采用 mode=ro 与 immutable，核对主键与全部扇区结构；不替换在线定义。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改引用规则后跑 tools/zenith_stages_verify.py，核对实际命中和未解引用。
  */
 package org.jfzr.world.stage;
 
 import static org.jfzr.world.stage.StageXml.*;
 
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
@@ -20,11 +17,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.random.RandomGenerator;
-import org.jfzr.protocol.ItemHash;
 import org.w3c.dom.Element;
 
 public final class StageReferences {
-  public record Identity(int hash, String type, String id) {}
+  public record Identity(int hash, String type, String id, StageListGraph graph) {}
 
   public record SectorId(String stage, String sector) {}
 
@@ -65,6 +61,7 @@ public final class StageReferences {
   private final Map<String, Map<String, Double>> difficulties = new LinkedHashMap<>();
   private final Map<String, Auxiliary> auxiliary = new LinkedHashMap<>();
   private Maze maze;
+  private SpecialTimeAttackCatalog missions;
 
   void auxiliary(String source, Element root) {
     var ids = new ArrayList<String>();
@@ -102,6 +99,7 @@ public final class StageReferences {
 
   void link(Path root, StageXml xml, Map<String, StageGraph> graphs, Path stageList) throws Exception {
     Path database = root.resolve("Common/Database");
+    missions = SpecialTimeAttackCatalog.load(database, stageList, xml);
     Path clear = database.resolve("StageClearTimeInfo.xml");
     Path rewards = database.resolve("StageRewardGoldInfo.xml");
     Path parallel = database.resolve("ParallelMazeInfo.xml");
@@ -177,31 +175,10 @@ public final class StageReferences {
         var query = connection.prepareStatement("SELECT Hash, SerializedBinary FROM StageList ORDER BY Hash");
         var rows = query.executeQuery()) {
       while (rows.next()) {
-        var bytes = ByteBuffer.wrap(rows.getBytes(2)).order(ByteOrder.LITTLE_ENDIAN);
-        String type = readString(bytes);
-        String id = readString(bytes);
-        long key = rows.getLong(1);
-        if (key != ItemHash.of(id) || type.isBlank()) {
-          throw new IllegalArgumentException("StageList key or type mismatch: " + id);
-        }
-        putUnique(binary, id, new Identity((int) key, type, id));
+        var item = StageListReader.read(rows.getLong(1), rows.getBytes(2));
+        putUnique(binary, item.id(), item);
       }
     }
-  }
-
-  private static String readString(ByteBuffer bytes) throws Exception {
-    int units = bytes.getInt();
-    if (units <= 1 || units > bytes.remaining() / 2) {
-      throw new IllegalArgumentException("Invalid native UTF-16 length");
-    }
-    int length = (units - 1) * 2;
-    String result = StandardCharsets.UTF_16LE.newDecoder()
-          .decode(bytes.slice(bytes.position(), length)).toString();
-    bytes.position(bytes.position() + length);
-    if (bytes.getShort() != 0 || result.indexOf('\0') >= 0) {
-      throw new IllegalArgumentException("Invalid native UTF-16 terminator");
-    }
-    return result;
   }
 
   private static <K, V> void putUnique(Map<K, V> destination, K key, V value) {
@@ -228,6 +205,10 @@ public final class StageReferences {
 
   public Map<String, Auxiliary> auxiliary() {
     return java.util.Collections.unmodifiableMap(auxiliary);
+  }
+
+  public SpecialTimeAttackCatalog missions() {
+    return missions;
   }
 
   public Maze maze() {

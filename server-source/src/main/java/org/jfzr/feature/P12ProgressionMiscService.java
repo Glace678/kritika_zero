@@ -146,8 +146,13 @@ public final class P12ProgressionMiscService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    // 兼容旧诊断查询；所有可变状态与判定只读取当前 DAO 的事务快照。
-    AUTOBATTLE_STATE.putAll(AutoBattleRooms.apply(stateDao, characterId, clientSession, packet, overrides));
+    try {
+      Packet decoded = SocialBody.businessPacket(clientSession, packet);
+      // 兼容旧诊断查询；所有可变状态与判定只读取当前 DAO 的事务快照。
+      AUTOBATTLE_STATE.putAll(AutoBattleRooms.apply(stateDao, characterId, clientSession, decoded, overrides));
+    } catch (BusinessRejectionException rejected) {
+      SocialBody.reject(packet, overrides);
+    }
   }
 
   private static void handleActor(
@@ -157,6 +162,9 @@ public final class P12ProgressionMiscService {
       Packet packet,
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
+    if (opcode == OP_SET_AGGRO_TARGET || opcode == OP_UPGRADE_ABILITY || opcode == OP_CHANGE_SKILL_TAB) {
+      packet = SocialBody.businessPacket(clientSession, packet);
+    }
     if (opcode == OP_SET_AGGRO_TARGET) {
       SocialBody body = new SocialBody(packet);
       String target = body.id();

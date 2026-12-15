@@ -79,7 +79,8 @@ public record StageGraph(
 
     public boolean canStartWithWaves() {
       for (var trigger : triggers.values()) {
-        if (trigger.condition().canStartEmpty() && trigger.hasCapacity(0, Integer.MAX_VALUE)) {
+        if (trigger.key().info() == 0 && trigger.condition().canStartEmpty()
+            && trigger.hasCapacity(0, Integer.MAX_VALUE)) {
           return true;
         }
       }

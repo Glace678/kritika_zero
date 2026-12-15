@@ -14,9 +14,13 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
 import org.jfzr.data.dao.QuestRulesDao;
+import org.jfzr.world.quest.QuestReferenceIndex;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.w3c.dom.Element;
 
 public final class QuestRulesMigration {
+  private static final Logger LOG = LoggerFactory.getLogger(QuestRulesMigration.class);
   private static final String LEGACY_KEY = "quest-runtime-v1";
 
   private QuestRulesMigration() {}
@@ -27,6 +31,7 @@ public final class QuestRulesMigration {
       root = Path.of(resourceRoot);
     }
     Path source = root.toAbsolutePath().normalize().resolve("Common/Database");
+    warmReference(source);
     try (Connection connection = database.open()) {
       connection.setAutoCommit(false);
       try {
@@ -48,6 +53,19 @@ public final class QuestRulesMigration {
       }
     } catch (Exception failure) {
       throw new IllegalStateException("Import complete quest rules failed", failure);
+    }
+  }
+
+  private static void warmReference(Path source) {
+    try {
+      var selected = QuestReferenceIndex.configured(source);
+      if (selected.isPresent()) {
+        var snapshot = selected.get();
+        LOG.info("Quest reference only: files={} inMemory={} differences={}",
+            snapshot.verifiedFiles(), snapshot.binaryQuests().size(), snapshot.differences());
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Cannot verify explicitly selected quest reference", failure);
     }
   }
 

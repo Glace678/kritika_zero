@@ -22,11 +22,16 @@ public record CommunityIdentity(int characterId, long accountId, String login, S
       """;
 
   public static CommunityIdentity owner(Connection connection, Session session) throws SQLException {
-    require(session.characterId() > 0 && session.accountId() > 0, "no selected identity");
-    require(!session.account().isBlank(), "missing actor");
+    int selected = session.characterId();
+    String boundLogin = session.account();
+    require(selected > 0 && !boundLogin.isBlank(), "missing selected identity");
     requireDirectory(connection);
-    CommunityIdentity actor = unique(connection, PERSON + " ch.id=?", session.characterId());
-    require(actor.accountId == session.accountId() && actor.login.equals(session.account()), "wrong owner");
+    // LoginBusinessFrames 的公开归属查询以已绑定登录名取 account.id；
+    // Session.accountId 是协议值，并非这个库主键。角色、登录名、有效帐号必须同时对应。
+    long ownerId = account(connection, boundLogin);
+    CommunityIdentity actor = unique(connection, PERSON + " ch.id=?", selected);
+    require(actor.accountId == ownerId && actor.login.equals(boundLogin), "wrong owner");
+    require(session.characterId() == selected && session.account().equals(boundLogin), "selection changed");
     return actor;
   }
 
@@ -44,7 +49,8 @@ public record CommunityIdentity(int characterId, long accountId, String login, S
   }
 
   static long account(Connection connection, String login) throws SQLException {
-    try (PreparedStatement statement = connection.prepareStatement("SELECT id FROM account WHERE login=?")) {
+    try (PreparedStatement statement = connection.prepareStatement(
+        "SELECT id FROM account WHERE login=? AND banned=0")) {
       statement.setString(1, login);
       try (ResultSet rows = statement.executeQuery()) {
         require(rows.next(), "account not found");

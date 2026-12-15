@@ -121,8 +121,32 @@ public final class ZenithSocialLoopback {
         direction, sequence, opcode, hex);
   }
 
+  // 与仓内 P4 合成回环样本相同，仅构造本测试内的普通业务帧。
+  static byte[] businessWire(int opcode, byte[] payload, int sequence) {
+    switch (opcode) {
+      case 0x136A, 0xDDCD, 0xD41F, 0xD2A3, 0x3BAC, 0xCE20 -> {
+        byte[] body = java.util.Arrays.copyOf(payload, payload.length + 3);
+        body[payload.length] = (byte) sequence;
+        byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+        int checksum = 0;
+        for (int offset = 0; offset < frame.length - 2; offset++) {
+          checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+          for (int bit = 0; bit < Byte.SIZE; bit++) {
+            int polynomial = (checksum & 32768) == 0 ? 0 : 0x8005;
+            checksum = (checksum << 1 ^ polynomial) & 65535;
+          }
+        }
+        body[payload.length + 1] = (byte) (checksum >>> 8);
+        body[payload.length + 2] = (byte) checksum;
+        return body;
+      }
+      default -> throw new IllegalArgumentException("outside the synthetic social cases");
+    }
+  }
+
   private void send(int opcode, byte[] payload) throws IOException {
-    byte[] bytes = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, payload);
+    byte[] wire = businessWire(opcode, payload, requests);
+    byte[] bytes = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, wire);
     socket.getOutputStream().write(bytes);
     trace("C2S", ++requests, opcode, bytes);
   }

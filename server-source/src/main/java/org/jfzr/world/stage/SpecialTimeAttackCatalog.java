@@ -1,0 +1,197 @@
+/*
+ * 【模块职责】核对 PreventLeave 限时任务的 XML、SDBM 主键、原生二进制字段及五级后继图。
+ * 【上游入口与下游输出】StageReferences 编译；给已核实的角色等级、任务起点与实际关卡事件返回候选，不发奖。
+ * 【线程模型与不变量】装载后只读；任务的小时窗口和扇区秒表分离，不把 UI 分类推断成已证实的 StageTab。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】新增任务种类先对照原始双源，禁止用客户端自报任务、时限或领奖状态。
+ */
+package org.jfzr.world.stage;
+
+import static org.jfzr.world.stage.StageXml.*;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import org.jfzr.protocol.ItemHash;
+import org.w3c.dom.Element;
+
+public final class SpecialTimeAttackCatalog {
+  public enum Mission { START_STAGE, CLEAR_STAGE, FATIGUE, ENHANCE, MARKET, FISHING, AUTOHUNTING }
+
+  public record Award(String id, int count) {
+    public Award {
+      if (id.isBlank() || count < 1) {
+        throw new IllegalArgumentException("Invalid special time-attack award");
+      }
+    }
+  }
+
+  public record Condition(
+      Mission mission, List<String> stages, List<String> tabs, int spentFatigue, int hours,
+      int tier, int minimumLevel, int maximumLevel) {
+    public Condition {
+      stages = List.copyOf(stages);
+      tabs = List.copyOf(tabs);
+      if (hours <= 0 || tier <= 0 || minimumLevel < 1 || maximumLevel < minimumLevel || spentFatigue < 0) {
+        throw new IllegalArgumentException("Invalid special time-attack window or range");
+      }
+    }
+
+    public boolean eligible(int roleLevel) {
+      return roleLevel >= minimumLevel && roleLevel <= maximumLevel;
+    }
+
+    public boolean inWindow(long elapsedNanos) {
+      return elapsedNanos >= 0 && elapsedNanos < TimeUnit.HOURS.toNanos(hours);
+    }
+
+    public boolean matchesStage(
+        Mission action, StageGraph stage, String confirmedTab, int roleLevel, long elapsedNanos) {
+      if (action != mission || stage == null || !eligible(roleLevel) || !inWindow(elapsedNanos)) {
+        return false;
+      }
+      if (action != Mission.START_STAGE && action != Mission.CLEAR_STAGE) {
+        return false;
+      }
+      if (!stages.isEmpty() && !stages.contains(stage.id())) {
+        return false;
+      }
+      return tabs.isEmpty() || confirmedTab != null && tabs.contains(confirmedTab);
+    }
+  }
+
+  public record Rule(
+      String id, String name, String description, String group, List<String> next, Condition condition,
+      List<Award> buffs, List<Award> items) {
+    public Rule {
+      next = List.copyOf(next);
+      buffs = List.copyOf(buffs);
+      items = List.copyOf(items);
+    }
+  }
+
+  private final Map<String, Rule> rules;
+  private final int binaryRows;
+  private final int xmlRows;
+
+  private SpecialTimeAttackCatalog(Map<String, Rule> source, int xml, int binary) {
+    rules = StageGraph.ordered(source);
+    binaryRows = binary;
+    xmlRows = xml;
+    for (var rule : rules.values()) {
+      for (var successor : rule.next()) {
+        var next = rules.get(successor);
+        if (next == null || next.condition().tier() != rule.condition().tier() + 1) {
+          throw new IllegalArgumentException("Broken time-attack successor: " + successor);
+        }
+      }
+    }
+  }
+
+  public Map<String, Rule> rules() {
+    return rules;
+  }
+
+  public int binaryRows() {
+    return binaryRows;
+  }
+
+  public int xmlRows() {
+    return xmlRows;
+  }
+
+  public List<Rule> eligibleNext(String currentRule, int level) {
+    var rule = rules.get(currentRule);
+    if (rule == null) {
+      throw new IllegalArgumentException("Unregistered time-attack rule");
+    }
+    return rule.next().stream().map(rules::get).filter(row -> row.condition().eligible(level)).toList();
+  }
+
+  static SpecialTimeAttackCatalog load(Path root, Path stageList, StageXml parser) throws Exception {
+    Path source = root.resolve("PreventLeave/SpecialTimeAttackInfo.xml");
+    Path packed = stageList == null ? root.resolve("Sdb/SpecialTimeAttackInfo.db")
+        : stageList.resolveSibling("SpecialTimeAttackInfo.db");
+    var xml = new LinkedHashMap<String, Rule>();
+    var binary = new LinkedHashMap<String, Rule>();
+    if (Files.isRegularFile(source)) {
+      for (var row : children(parser.parse(source).root(), "item")) {
+        insert(xml, rule(row));
+      }
+      if (xml.isEmpty()) {
+        throw new IllegalArgumentException("Empty SpecialTimeAttackInfo XML");
+      }
+    }
+    if (Files.isRegularFile(packed)) {
+      binary(packed, binary);
+      if (binary.isEmpty() || !xml.isEmpty() && !xml.equals(binary)) {
+        throw new IllegalArgumentException("SpecialTimeAttackInfo sources disagree");
+      }
+    }
+    return new SpecialTimeAttackCatalog(xml.isEmpty() ? binary : xml, xml.size(), binary.size());
+  }
+
+  private static void insert(Map<String, Rule> table, Rule row) {
+    if (table.putIfAbsent(row.id(), row) != null) {
+      throw new IllegalArgumentException("Duplicate special time-attack ID: " + row.id());
+    }
+  }
+
+  private static Rule rule(Element row) {
+    var condition = child(row, "Condition");
+    var levels = components(required(condition, "LevelRange"));
+    if (levels.length != 2 || levels[0] != (int) levels[0] || levels[1] != (int) levels[1]) {
+      throw new IllegalArgumentException("Invalid mission level range");
+    }
+    String cost = field(condition, "SpentFatigue");
+    var gate = new Condition(Mission.valueOf(required(condition, "MissionType")), values(condition, "StageIds"),
+        values(condition, "StageTabTypes"), cost.isBlank() ? 0 : Integer.parseInt(cost),
+        Integer.parseInt(required(condition, "LimitHour")),
+        Integer.parseInt(required(condition, "TimeAttackLevel")),
+        (int) levels[0], (int) levels[1]);
+    var reward = child(row, "Reward");
+    return new Rule(required(row, "Id"), required(row, "Name"), required(row, "Desc"),
+        required(row, "TimeAttackGroup"), values(row, "NextTimeAttackList"), gate,
+        awards(reward, "RewardBuffs", "BuffId", "BuffLevel"),
+        awards(reward, "RewardItems", "ItemId", "ItemCount"));
+  }
+
+  private static List<String> values(Element row, String tag) {
+    return rows(row, tag).stream().map(item -> item.getAttribute("value").strip()).toList();
+  }
+
+  private static List<Award> awards(Element row, String table, String id, String count) {
+    return rows(row, table).stream()
+        .map(item -> new Award(required(item, id), Integer.parseInt(required(item, count)))).toList();
+  }
+
+  private static void binary(Path file, Map<String, Rule> result) throws Exception {
+    String uri = file.toAbsolutePath().normalize().toUri().toASCIIString();
+    try (var db = DriverManager.getConnection("jdbc:sqlite:" + uri + "?mode=ro&immutable=1");
+        var query = db.prepareStatement("SELECT Hash, SerializedBinary FROM SpecialTimeAttackInfo ORDER BY Hash");
+        var rows = query.executeQuery()) {
+      while (rows.next()) {
+        var input = new StageListInput(rows.getBytes(2));
+        var id = input.key();
+        input.require(ItemHash.of(id) == rows.getLong(1), "Timed mission hash mismatch");
+        var rule = new Rule(id, input.key(), input.key(), input.key(), input.array(4096, input::key),
+            readCondition(input), readAwards(input), readAwards(input));
+        input.zero(input.remaining());
+        insert(result, rule);
+      }
+    }
+  }
+
+  private static Condition readCondition(StageListInput input) {
+    return new Condition(Mission.valueOf(input.key()), input.array(4096, input::key),
+        input.array(4096, input::key), input.integer(), input.integer(), input.integer(),
+        input.integer(), input.integer());
+  }
+
+  private static List<Award> readAwards(StageListInput input) {
+    return input.array(4096, () -> new Award(input.key(), input.integer()));
+  }
+}

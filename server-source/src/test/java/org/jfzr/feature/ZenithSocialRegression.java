@@ -9,18 +9,22 @@ package org.jfzr.feature;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterTutorialDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.game.TutorialProgressSync;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -129,6 +133,18 @@ public final class ZenithSocialRegression {
     return new PacketWriter().bytes(wide(account)).u64(oid).toByteArray();
   }
 
+  private void selectedIdentity() {
+    Session selected = new Session("selected-game-synthetic", null, null);
+    selected.characterId(101);
+    selected.account("Alice");
+    var found = expect(selected, 0xD41F, wide("Bob"), true);
+    check(number(found, "TargetOidAccount") == SECOND, "public identity lookup without a gateway hash");
+    expect(actor(101, FIRST, "Bob"), 0xD41F, wide("Casey"), false);
+    expect(actor(101, FIRST, ""), 0xD41F, wide("Casey"), false);
+    expect(actor(102, FIRST, "Alice"), 0xD41F, wide("Casey"), false);
+    expect(actor(999, FIRST, "Alice"), 0xD41F, wide("Casey"), false);
+  }
+
   private void missingFriends() {
     for (int opcode : new int[] {0xD2A3, 0xA682, 0x65EF, 0xD41F, 0xC172, 0x5CC9, 0x4FB4, 0x0E4C}) {
       expect(alice, opcode, EMPTY, false);
@@ -192,7 +208,8 @@ public final class ZenithSocialRegression {
   private List<Packet> embeddedTutorial(Session online, byte[] body) {
     List<Packet> frames = new ArrayList<>();
     check(P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), online,
-        new Packet(0x136A, body), frames::add), "tutorial not handled");
+        new Packet(0x136A, ZenithSocialLoopback.businessWire(0x136A, body, 0)), frames::add),
+        "tutorial not handled");
     return frames;
   }
 
@@ -213,6 +230,10 @@ public final class ZenithSocialRegression {
           pair("Wind", "Absent"), pair("Wind", ""), wide("Wind"), pair("Wind", "x".repeat(1024)))) {
         check(embeddedTutorial(online, invalid).isEmpty(), "invalid tutorial acknowledged");
       }
+      List<Packet> raw = new ArrayList<>();
+      check(P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), online,
+          new Packet(0x136A, pair("Wind", "TutorialDone")), raw::add), "bare request was not routed");
+      check(raw.isEmpty(), "bare payload should be internal only");
       var frames = embeddedTutorial(online, pair("Wind", "TutorialDone"));
       check(frames.size() == 1, "known tutorial did not produce one acknowledgement");
       var known = P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(0x136A), frames.getFirst().body());
@@ -226,6 +247,76 @@ public final class ZenithSocialRegression {
         + " AND tutorial_id='TutorialDone'")), "marker lost");
     check("0".equals(scalar("SELECT count(*) FROM p12_progression_state WHERE state_key='tutorial_done'")),
         "unverified tutorial progress written");
+  }
+
+  private void pairedTutorialEvidence() throws Exception {
+    // 与本地 QA fixture_name(6301) 和原 TutorialInfo.xml 首关移动标记逐字对应。
+    String owner = "本地试验庚丁甲乙";
+    String marker = "Ep01Stage01_001";
+    byte[] body = TutorialProgressSync.reportBody(owner, marker);
+    String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(body));
+    try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
+      statement.execute("INSERT INTO account(id,login) VALUES(1,'p14qa_north'),(2,'p14qa_south')");
+      statement.execute("INSERT INTO game_character(id,account_id,slot_index,name,level) VALUES"
+          + "(1,1,0,'本地试验庚丁甲乙',1),(2,2,0,'本地试验庚丁甲丙',1)");
+    }
+    var live = new EmbeddedChannel();
+    try {
+      Session session = new Session("selected-tutorial-fixture", live, null);
+      session.characterId(1);
+      session.account("p14qa_north");
+      String sql = "SELECT count(*) FROM character_tutorial_state "
+          + "WHERE character_id=1 AND tutorial_id='Ep01Stage01_001'";
+      String before = scalar(sql);
+      check(embeddedTutorial(session, body).isEmpty(), "unreported guide was acknowledged");
+      String rejected = scalar(sql);
+      check("0".equals(before) && before.equals(rejected), "unreported guide was persisted");
+      var report = TutorialProgressSync.parseReport(body);
+      check(report != null && report.playerId().equals(owner) && report.tutorialId().equals(marker),
+          "original tutorial report decode");
+      new CharacterTutorialDao(db).report(session.characterId(), report.tutorialId());
+      String after = scalar(sql);
+      check("1".equals(after), "reported marker was not persisted");
+      var replies = embeddedTutorial(session, body);
+      check(replies.size() == 1 && replies.getFirst().opcode() == 0x23BB, "expected one tutorial reply");
+      check(Arrays.equals(replies.getFirst().body(), body), "tutorial body differs from native report");
+      String confirmed = scalar(sql);
+      check(confirmed.equals(after), "reader changed authoritative state");
+      System.out.printf("{\"tutorial_business_sha256\":\"%s\",\"counts\":[%s,%s,%s,%s]}%n",
+          hash, before, rejected, after, confirmed);
+    } finally {
+      live.finishAndReleaseAll();
+    }
+  }
+
+  private void pairedApplicationEvidence() throws Exception {
+    Session north = actor(1, 1L, "p14qa_north");
+    Session south = actor(2, 2L, "p14qa_south");
+    byte[] request = target("p14qa_south", 2L);
+    String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(request));
+    String sql = "SELECT count(*) FROM p12_friend_relation WHERE relation_type='BEST_FRIEND' "
+        + "AND character_id=1 AND target_name='p14qa_south'";
+    String before = scalar(sql);
+    ack(south, 0x72DA, new byte[] {1});
+    expect(north, 0xD2A3, request, false);
+    String denied = scalar(sql);
+    check(before.equals("0") && denied.equals(before), "declined request created a row");
+    ack(south, 0x72DA, new byte[] {0});
+    var application = expect(north, 0xD2A3, request, true);
+    String after = scalar(sql);
+    check(after.equals("1") && number(application, "TargetOidAccount") == 2L, "wrong target directory");
+    check(number(application, "RequesterOidAccount") == 1L, "wrong sender directory");
+    byte[] response = new PacketWriter().u32(2).u64(1L).bytes(wide("p14qa_north")).toByteArray();
+    expect(south, 0xA682, response, true);
+    check("BEST_FRIEND".equals(dao.loadFriendRelations(2).get("p14qa_north")), "reciprocal row");
+    System.out.printf("{\"friend_business_sha256\":\"%s\",\"counts\":[%s,%s,%s]}%n", hash, before, denied, after);
+    var firstVisit = expect(north, 0xD634, EMPTY, true);
+    var repeat = expect(north, 0xD634, EMPTY, true);
+    check(number(firstVisit, "AccountAttendCount") == 1 && number(repeat, "AccountAttendCount") == 1,
+        "same-day account double counted");
+    check("1".equals(scalar("SELECT count(*) FROM p14_school_attendance WHERE account_id=1"
+        + " AND event_id=''")), "basic attendance must belong to the account");
+    check("2".equals(scalar("SELECT count(*) FROM p14_school_attendance")), "attendance crossed accounts");
   }
 
   private void events() throws Exception {
@@ -374,7 +465,7 @@ public final class ZenithSocialRegression {
       online.account("Alice");
       List<Packet> emitted = new ArrayList<>();
       boolean handled = P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), online,
-          new Packet(0xDDCD, EMPTY), emitted::add);
+          new Packet(0xDDCD, ZenithSocialLoopback.businessWire(0xDDCD, EMPTY, 0)), emitted::add);
       check(handled && emitted.isEmpty(), "unconfirmed winner published");
       P12WaveRouter.flushBatchEngine(db);
       check("1".equals(scalar("SELECT hit_count FROM p12_wave_audit_log WHERE c2s_opcode=56781"
@@ -430,10 +521,13 @@ public final class ZenithSocialRegression {
   }
 
   private void run() throws Exception {
+    selectedIdentity();
     missingFriends();
     friends();
     tutorial();
     events();
+    pairedTutorialEvidence();
+    pairedApplicationEvidence();
     ability();
     rooms();
     P12WaveRouter.flushBatchEngine(db);

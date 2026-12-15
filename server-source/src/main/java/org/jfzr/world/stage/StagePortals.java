@@ -6,10 +6,36 @@
  */
 package org.jfzr.world.stage;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import org.jfzr.protocol.NativeRequestEnvelope;
+import org.jfzr.protocol.Packet;
 import org.jfzr.world.stage.StageGraph.Endpoint;
 
 public final class StagePortals {
   private StagePortals() {}
+
+  /** 只接受单个已终止的原生门名，不折叠嵌入的 NUL，也不忽略额外参数。 */
+  public static String requestedGate(Packet request) {
+    if (request == null || request.opcode() != 0xD753 || request.body() == null) {
+      return null;
+    }
+    try {
+      byte[] fields = NativeRequestEnvelope.payload(request, 6, 514);
+      var data = ByteBuffer.wrap(fields).order(ByteOrder.LITTLE_ENDIAN);
+      int units = Short.toUnsignedInt(data.getShort());
+      if (units < 2 || units * 2 != data.remaining() || data.getShort(data.limit() - 2) != 0) {
+        return null;
+      }
+      data.limit(data.limit() - 2);
+      String id = StandardCharsets.UTF_16LE.newDecoder().decode(data).toString();
+      return id.isBlank() || id.indexOf('\0') >= 0 ? null : id;
+    } catch (IllegalArgumentException | CharacterCodingException invalid) {
+      return null;
+    }
+  }
 
   public static boolean contains(StageGraph stage, Endpoint endpoint) {
     if (!stage.id().equals(endpoint.stage())) {

@@ -47,6 +47,7 @@ final class StageWaveRegression {
     pools();
     negativeDefinitions();
     transfers(catalog, dao);
+    StageTransferRegression.run(catalog);
     System.out.println("WAVE_REGRESSION conditions, timing, ownership, transfer and replay passed");
   }
 
@@ -96,6 +97,11 @@ final class StageWaveRegression {
     for (int length : List.of(8, 9)) {
       var bytes = ByteBuffer.allocate(length).order(ByteOrder.LITTLE_ENDIAN).putInt(7).putInt(42).array();
       require(key.equals(StageWaveProtocol.fields(bytes)), "request field order");
+      var checked = StageRequestFixture.checked(0x59CB, bytes);
+      require(key.equals(StageWaveProtocol.request(checked)), "native packet rejected");
+      byte[] altered = checked.body().clone();
+      altered[altered.length - 1] ^= 1;
+      require(StageWaveProtocol.request(new Packet(0x59CB, altered)) == null, "damaged trailer accepted");
       if (length == 9) {
         bytes[8] = 1;
         require(key.equals(StageWaveProtocol.fields(bytes)), "native bool");
@@ -273,6 +279,7 @@ final class StageWaveRegression {
     try {
       var session = session(channel, to.stage(), to.sector());
       var room = session.stageRoom();
+      room.waves().bind(session, dao.catalog(), System.nanoTime());
       var history = room.transfers();
       var target = new StageInfoDao.Destination(to.stage(), to.sector(), to.gate());
       session.pendingSectorName(to.sector());
@@ -293,6 +300,7 @@ final class StageWaveRegression {
       session.pendingSectorTail(null);
       history.actorsLoaded(session);
       history.tailSent(session);
+      session.clearedSectors().add(to.stage() + "/" + to.sector());
       require(room.waves().mayTransfer(session, room.combat(), to.stage(), to.sector()), "valid return rejected");
       var prior = history.previous(session, to.gate());
       var actual = dao.destination(to.stage(), to.sector(), to.gate(), prior);

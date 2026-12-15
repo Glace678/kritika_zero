@@ -6,6 +6,8 @@
  */
 package org.jfzr.world.stage;
 
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.session.Session;
 import org.jfzr.world.stage.StageGraph.Endpoint;
@@ -21,19 +23,66 @@ public final class StageTransferHistory {
     }
   }
 
+  private record LoadEnd(
+      Session owner, int character, int player, String run, int difficulty, String stage, String sector) {
+    boolean current(Session session) {
+      return owner == session && character == session.characterId() && player == session.playerSerial()
+          && difficulty == session.dungeonDifficulty() && Objects.equals(run, session.dungeonRunId())
+          && Objects.equals(stage, session.currentStage()) && Objects.equals(sector, session.combatSector());
+    }
+  }
+
+  private LoadEnd pending;
   private Crossing crossing;
   private boolean tail;
   private boolean actors;
 
   public void cancel() {
+    pending = null;
     crossing = null;
     tail = false;
     actors = false;
   }
 
+  public void resetRun(Session session) {
+    if (!owned(session)) {
+      throw new IllegalStateException("Reset requires the owning room event loop");
+    }
+    cancel();
+    session.stageRoom().waves().reset(session);
+    session.clearedSectors().clear();
+    session.clearWaveAckCounts();
+    session.monsterDeathOpenedDoor(false);
+    session.pendingSectorName(null);
+    session.pendingSectorTail(null);
+    session.pendingReopenGate(null);
+    session.pendingLoadEndBody(null);
+    session.changeSectorLoadEndSent(false);
+  }
+
   private boolean owned(Session session) {
     return session.stageRoom().transfers() == this && session.channel().isActive()
         && session.channel().eventLoop().inEventLoop();
+  }
+
+  /** 以对象身份标记一次回调；即使来回走到同一门或同名楼层也不能复活旧回调。 */
+  public void deferLoadEnd(Session session, long delayMillis, Runnable send) {
+    if (!owned(session) || session.changeSectorLoadEndSent()) {
+      return;
+    }
+    var marker = new LoadEnd(session, session.characterId(), session.playerSerial(), session.dungeonRunId(),
+        session.dungeonDifficulty(), session.currentStage(), session.combatSector());
+    pending = marker;
+    session.channel().eventLoop().schedule(() -> {
+      if (pending != marker) {
+        return;
+      }
+      pending = null;
+      if (owned(session) && marker.current(session) && !session.changeSectorLoadEndSent()) {
+        send.run();
+        session.changeSectorLoadEndSent(true);
+      }
+    }, Math.max(0L, delayMillis), TimeUnit.MILLISECONDS);
   }
 
   public void begin(

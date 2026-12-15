@@ -492,7 +492,13 @@ public final class GameHandler implements StageHandler {
   }
 
   private void applySkillAndPublishMana(Session clientSession, Packet packet) throws Exception {
-    if (clientSession.stageRoom().combat().useSkill(clientSession, packet.body())) {
+    final byte[] payload;
+    try {
+      payload = org.jfzr.protocol.NativeRequestEnvelope.payload(packet, 18, 2048);
+    } catch (IllegalArgumentException malformedFrame) {
+      return;
+    }
+    if (clientSession.stageRoom().combat().useSkill(clientSession, payload)) {
       this.ctx.sendPacket(
           clientSession,
           new Packet(
@@ -1002,7 +1008,7 @@ public final class GameHandler implements StageHandler {
       this.sendEnter151IfPending(clientSession);
       boolean reset = prepareStageEntry(clientSession, currentStage, request, route);
       if (reset) {
-        clientSession.stageRoom().transfers().cancel();
+        clientSession.stageRoom().transfers().resetRun(clientSession);
         if (!clientSession.villageEntry()) {
           clientSession.dungeonRunId(UUID.randomUUID().toString());
           clientSession.dungeonRunStartedAtMillis(System.currentTimeMillis());
@@ -1582,23 +1588,10 @@ public final class GameHandler implements StageHandler {
     if (pendingLoadEndBody != null) {
       clientSession.pendingLoadEndBody((byte[]) null);
       long delayMillis = Long.getLong("jfzr.changeSectorLoadEndDelayMs", 35L);
-      clientSession
-          .channel()
-          .eventLoop()
-          .schedule(
-              () -> {
-                if (clientSession.channel().isActive()) {
-                  this.ctx.sendPacket(clientSession, new Packet(31622, pendingLoadEndBody));
-                  log.info(
-                      "[Game]   ★已下发 0x7B86 ChangeSectorLoadEnd（延迟 {}ms，官方=0xFE97 后 35ms，仅 1"
-                          + " 次）len={}",
-                      delayMillis,
-                      pendingLoadEndBody.length);
-                  clientSession.changeSectorLoadEndSent(true);
-                }
-              },
-              delayMillis,
-              TimeUnit.MILLISECONDS);
+      clientSession.stageRoom().transfers().deferLoadEnd(clientSession, delayMillis, () -> {
+        this.ctx.sendPacket(clientSession, new Packet(31622, pendingLoadEndBody));
+        log.info("[Game] 0x7B86 ChangeSectorLoadEnd delay={}ms len={}", delayMillis, pendingLoadEndBody.length);
+      });
     }
   }
 
@@ -1608,6 +1601,8 @@ public final class GameHandler implements StageHandler {
     clientSession.clearWaveAckCounts();
     clientSession.pendingSectorTail(null);
     clientSession.pendingSectorName(null);
+    clientSession.pendingLoadEndBody(null);
+    clientSession.pendingReopenGate(null);
     clientSession.changeSectorLoadEndSent(false);
     clientSession.combatBossSector(false);
     clientSession.sectorResetStage(null);
@@ -1803,31 +1798,7 @@ public final class GameHandler implements StageHandler {
   }
 
   private void flushDeferredSectorLoad(Session clientSession) {
-    byte[] pendingLoadEndBody = clientSession.pendingLoadEndBody();
-    if (pendingLoadEndBody != null) {
-      clientSession.pendingLoadEndBody((byte[]) null);
-      if (clientSession.changeSectorLoadEndSent()) {
-        log.info("[Game]   （0x7B86 已由 0xFE97 路径下发，兜底路径跳过，防重复）");
-      } else {
-        long delayMillis = Long.getLong("jfzr.changeSectorLoadEndDelayMs", 35L);
-        clientSession
-            .channel()
-            .eventLoop()
-            .schedule(
-                () -> {
-                  if (clientSession.channel().isActive()) {
-                    this.ctx.sendPacket(clientSession, new Packet(31622, pendingLoadEndBody));
-                    clientSession.changeSectorLoadEndSent(true);
-                    log.info(
-                        "[Game]   ★已下发 0x7B86（兜底路径，延迟 {}ms，仅 1 次）len={}",
-                        delayMillis,
-                        pendingLoadEndBody.length);
-                  }
-                },
-                delayMillis,
-                TimeUnit.MILLISECONDS);
-      }
-    }
+    schedulePendingLoadEnd(clientSession);
   }
 
   private void publishVillageTail(Session clientSession) {
@@ -2025,8 +1996,8 @@ public final class GameHandler implements StageHandler {
     if (SECTOR_SWITCH_ENABLED) {
       String currentStage = clientSession.currentStage();
       String combatSector = clientSession.combatSector();
-      String gateName = firstWString(packet.body());
-      if (currentStage != null && combatSector != null) {
+      String gateName = org.jfzr.world.stage.StagePortals.requestedGate(packet);
+      if (currentStage != null && combatSector != null && gateName != null) {
         var room = clientSession.stageRoom().combat();
         var tower = room.tower();
         if (tower != null) {
@@ -2041,6 +2012,7 @@ public final class GameHandler implements StageHandler {
           clientSession.combatBossSector(tower.last());
           clientSession.monsterDeathOpenedDoor(false);
           clientSession.changeSectorLoadEndSent(false);
+          clientSession.stageRoom().transfers().cancel();
           float[] pos = tower.center();
           clientSession.scenePosition(pos);
           clientSession.gate().open("Tower floor transition");
@@ -2111,6 +2083,9 @@ public final class GameHandler implements StageHandler {
     clientSession.stageRoom().combat().resetSectorClear();
     clientSession.stageRoom().combat().setCurrentSector(clientSession, destination.sectorId());
     clientSession.combatBossSector(transferPlan.boss());
+    if (wasCleared) {
+      clientSession.stageRoom().waves().bind(clientSession, this.ctx.stageInfos().catalog(), System.nanoTime());
+    }
     clientSession.baseNpcIds(this.ctx.stageInfos().baseNpcs(currentStage, destination.sectorId()));
     clientSession.stageRoom().combat().resetWaveSerials();
     clientSession.clearWaveAckCounts();

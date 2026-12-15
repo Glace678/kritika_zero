@@ -54,6 +54,8 @@ public final class UniversalStageRegression {
       check.sample("catalog_and_wave_view", load);
       check.documents(output);
       check.references();
+      check.timedMissions();
+      StageListRegression.run(check.catalog, output, check::add);
       for (var stage : check.catalog.records()) {
         check.stage(stage);
       }
@@ -138,6 +140,41 @@ public final class UniversalStageRegression {
     }
   }
 
+  private void timedMissions() {
+    var missions = catalog.references().missions();
+    require(missions.xmlRows() > 0 && missions.binaryRows() == missions.xmlRows(), "mission input coverage");
+    add("timed_mission_xml", missions.xmlRows());
+    add("timed_mission_sdb", missions.binaryRows());
+    for (var rule : missions.rules().values()) {
+      var gate = rule.condition();
+      long limit = java.util.concurrent.TimeUnit.HOURS.toNanos(gate.hours());
+      require(!gate.inWindow(-1) && gate.inWindow(0) && gate.inWindow(limit - 1)
+          && !gate.inWindow(limit), "mission deadline");
+      require(gate.eligible(gate.minimumLevel()) && gate.eligible(gate.maximumLevel())
+          && !gate.eligible(gate.minimumLevel() - 1) && !gate.eligible(gate.maximumLevel() + 1), "mission level");
+      add("timed_mission_edges", rule.next().size());
+      add("timed_mission_buffs", rule.buffs().size());
+      add("timed_mission_items", rule.items().size());
+      if (!rule.next().isEmpty()) {
+        var next = missions.eligibleNext(rule.id(), gate.minimumLevel());
+        require(!next.isEmpty() && next.stream().allMatch(row -> rule.next().contains(row.id())), "mission edge");
+      }
+      for (String stage : gate.stages()) {
+        var graph = catalog.stage(stage);
+        require(gate.matchesStage(gate.mission(), graph, null, gate.maximumLevel(), 0), "missing mission stage");
+        require(!gate.matchesStage(gate.mission(), graph, null, gate.maximumLevel(), limit), "late mission stage");
+        add("timed_exact_stage_refs", 1);
+      }
+      if (!gate.tabs().isEmpty()) {
+        var example = catalog.records().getFirst();
+        require(!gate.matchesStage(gate.mission(), example, null, gate.maximumLevel(), 0), "invented tab");
+        require(gate.matchesStage(gate.mission(), example, gate.tabs().getFirst(), gate.maximumLevel(), 0),
+            "confirmed tab gate");
+        add("timed_tab_refs", gate.tabs().size());
+      }
+    }
+  }
+
   private void stage(StageGraph stage) throws Exception {
     add("stages", 1);
     add("sectors", stage.sectors().size());
@@ -149,6 +186,13 @@ public final class UniversalStageRegression {
     }
     if (stage.sectors().isEmpty()) {
       add("no_sectors", 1);
+    }
+    if (stage.timeAttackSeconds() > 0) {
+      var clock = new StageWaveEngine(stage, stage.start());
+      long end = stage.timeAttackSeconds() * 1_000_000_000L;
+      require(clock.overtimeDecrease(end) == 0 && clock.overtimeDecrease(end + 1) == stage.overtimeDropDecrease(),
+          "confused map timeout and day-long missions");
+      add("timed_maps", 1);
     }
     for (var area : stage.sectors().values()) {
       if (unique) {
@@ -234,6 +278,7 @@ public final class UniversalStageRegression {
     add("blocked_dag_triggers", deps.blocked().size());
     add("orphan_destroyed_ids", deps.missingDestroyedIds().size());
     add("orphan_kill_ids", deps.missingKillIds().size());
+    verifySequence(area);
     int scheduled = deps.layers().stream().mapToInt(List::size).sum();
     require(scheduled + deps.blocked().size() == area.triggers().size(), "lost DAG nodes");
     for (var trigger : area.triggers().values()) {
@@ -256,6 +301,28 @@ public final class UniversalStageRegression {
           require(Double.compare(npc.rate, original.weight()) == 0, "pool weight mismatch");
           wave(stage, npc, original.population().get(i));
         }
+      }
+    }
+  }
+
+  private void verifySequence(StageGraph.Sector area) {
+    var deps = area.dependencies();
+    var order = new HashMap<StageGraph.Key, Integer>();
+    for (int step = 0; step < deps.layers().size(); step++) {
+      for (var key : deps.layers().get(step)) {
+        require(order.putIfAbsent(key, step) == null && !deps.blocked().contains(key), "duplicate DAG node");
+      }
+    }
+    for (var edge : deps.edges()) {
+      if (edge.source() != WaveDependencies.Source.SEQUENCE) {
+        continue;
+      }
+      add("sequence_edges", 1);
+      require(edge.producer().group() == edge.consumer().group()
+          && edge.producer().info() + 1 == edge.consumer().info(), "invalid subtrigger ordering");
+      if (!deps.blocked().contains(edge.consumer())) {
+        require(order.containsKey(edge.producer()) && order.get(edge.producer()) < order.get(edge.consumer()),
+            "out-of-order subtrigger");
       }
     }
   }

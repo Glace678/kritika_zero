@@ -69,16 +69,19 @@ public final class StageWaveRuntime {
       return false;
     }
     var state = snapshot;
-    if (state == null || session.villageEntry() || session.clearedSectors().contains(stage + "/" + sector)) {
+    if (session.villageEntry()) {
       return true;
     }
-    if (!state.binding().matches(session) || combat.playerSerial() != state.binding().player()) {
+    if (state == null || !state.binding().matches(session) || combat.playerSerial() != state.binding().player()) {
       return false;
+    }
+    if (session.clearedSectors().contains(stage + "/" + sector)) {
+      return session.stageRoom() == room && state == snapshot && state.binding().matches(session);
     }
     if (!state.fronts().isEmpty() && blocksClear(session, combat.defeatedWaveNpcCounts(session))) {
       return false;
     }
-    if (combat.waveSpawnedCount() > 0 && (combat.sectorAliveCount() > 0 || combat.pendingAliveCount() > 0)) {
+    if (combat.sectorAliveCount() > 0 || combat.pendingAliveCount() > 0) {
       return false;
     }
     return session.stageRoom() == room && snapshot == state && state.binding().matches(session);
@@ -111,6 +114,13 @@ public final class StageWaveRuntime {
     snapshot = new ClearSnapshot(bound, engine.fronts());
   }
 
+  public void reset(Session session) {
+    if (session.stageRoom().waves() != this || !session.channel().eventLoop().inEventLoop()) {
+      throw new IllegalStateException("Reset requires the owning room event loop");
+    }
+    invalidate();
+  }
+
   private void invalidate() {
     snapshot = null;
     engine = null;
@@ -127,6 +137,7 @@ public final class StageWaveRuntime {
     if (state == null || state.binding() != bound || !bound.matches(session)
         || session.stageRoom().waves() != this || !session.channel().isActive()
         || !session.channel().eventLoop().inEventLoop()
+        || session.pendingSectorName() != null || session.pendingSectorTail() != null
         || session.clearedSectors().contains(bound.stage() + "/" + bound.sector())
         || (session.gate() != null && session.gate().isOpen())) {
       return false;

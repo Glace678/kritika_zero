@@ -125,13 +125,7 @@ public final class StageBusinessFrames {
           if (enabled) {
             // GameHandler already opened a new run, cleared room HP/deaths and selected the
             // starting sector. Clear repeats and delayed gate/loot state that used to survive.
-            clientSession.stageRoom().transfers().cancel();
-            clientSession.clearedSectors().clear();
-            clientSession.clearWaveAckCounts();
-            clientSession.monsterDeathOpenedDoor(false);
-            clientSession.pendingSectorName(null);
-            clientSession.pendingLoadEndBody(null);
-            clientSession.changeSectorLoadEndSent(false);
+            clientSession.stageRoom().transfers().resetRun(clientSession);
           }
           Map lookup =
               startFields(

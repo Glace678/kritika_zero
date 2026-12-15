@@ -1,5 +1,5 @@
 # 【模块职责】从当前服务源码冷编译并复验任务规则、只读诊断、支线和演出数据。
-# 【上游入口与下游输出】参数为 Resource、Sdb、static-only.db、工作目录；只在新子目录写类和证据。
+# 【上游入口与下游输出】参数为 Resource、Sdb、static-only.db、工作目录；对新建临时副本做 0x0138 业务测试。
 # 【线程模型与不变量】串行运行 JDK 21，单 JVM 内存上限 512 MiB；不启动服务、不读取玩家库、不打包资源。
 # 【安全修改指南（供人类与轻量 AI 阅读）】先运行 python tools/zenith_quest_verify.py --help，新增案例需保留证据摘要。
 
@@ -17,6 +17,9 @@ import time
 
 import readability_lint
 import zenith_source_audit
+import zenith_quest_guards
+import zenith_quest_provenance
+import zenith_quest_receipt
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,9 +32,11 @@ TESTS = SOURCE / "test" / "java" / PACKAGE
 def options():
     parser = argparse.ArgumentParser(description="Compile isolated quest checks; never supply a live database.")
     parser.add_argument("--resource", type=Path, required=True, help="Resource root containing Common/Database")
-    parser.add_argument("--sdb", type=Path, required=True, help="Directory containing the three static .db files")
+    parser.add_argument("--sdb", type=Path, required=True, help="Static Sdb directory including NpcList.db")
     parser.add_argument("--seed", type=Path, required=True, help="Read-only static-only.db with no player rows")
     parser.add_argument("--work", type=Path, required=True, help="Parent for a fresh private run directory")
+    parser.add_argument("--doctor-runs", type=int, choices=(1, 3), default=1,
+                        help="Repeat corpus/diagnosis in one or three independent JVMs")
     args = parser.parse_args()
     for name in ("resource", "sdb", "seed"):
         setattr(args, name, getattr(args, name).resolve(strict=True))
@@ -53,7 +58,7 @@ def sha256(path):
 
 
 def owned_files():
-    files = [Path(__file__).resolve()]
+    files = sorted(Path(__file__).resolve().parent.glob("zenith_quest*.py"))
     for base in (PRODUCTION / PACKAGE, TESTS):
         files.extend(sorted(base.glob("*.java")))
     for name in ("QuestCatalogMigration", "QuestRulesMigration"):
@@ -119,6 +124,15 @@ def compile_server(work, classes, dependencies):
     return result
 
 
+def memory_receipt(work):
+    rows = (work / "sdb.log").read_text(encoding="utf-8").splitlines()
+    sections = [row for row in rows if row.startswith("questRoundTrip=")]
+    if len(sections) != 1:
+        raise RuntimeError("Missing or ambiguous binary verification")
+    counts = dict(field.split("=", 1) for field in sections[0].split())
+    return {name: int(value) for name, value in counts.items()}
+
+
 def component_receipt(args, work):
     expected = sorted("Quest/" + path.name for path in (args.resource / "Common/Database/Quest").glob("*.xml"))
     rows = (work / "corpus.log").read_text(encoding="utf-8").splitlines()
@@ -136,8 +150,52 @@ def component_receipt(args, work):
         "quests": {"expected": expected, "parsed": parsed, "failures": failures, "skipped": []},
         "sources": metadata,
         "quest_list_imported": False,
-        "scope": "XML enabled rules imported; QuestList.db prefix parsed but opaque bodies not imported",
+        "quest_list_memory": memory_receipt(work),
+        "scope": "XML rules in SQLite; QuestList.db in read-only memory only; no authority over rewards",
     }
+
+
+def doctor_profile(path):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    raw, = [row.partition("=")[2] for row in lines if row.startswith("doctorWarmSamplesNs=")]
+    samples = json.loads(raw)
+    summary, = [row for row in lines if row.startswith("doctorWarmPid=")]
+    full, = [row for row in lines if row.startswith("doctorFullInspectNs=")]
+    fields = {}
+    for entry in (summary + " " + full).split():
+        key, raw = entry.split("=", 1)
+        fields[key] = json.loads(raw)
+    ordered = sorted(samples)
+    expected = {"parentCases": 50, "itemCases": 50, "foreignRejected": 100, "syntheticRoles": 100,
+                "extraWrites": 0, "login": False, "repairs": 0, "observations": 1000}
+    if any(fields[key] != value for key, value in expected.items()):
+        raise RuntimeError("Read-only doctor controls changed")
+    if len(samples) != fields["observations"] or any(type(value) is not int or value <= 0 for value in samples):
+        raise RuntimeError("Invalid diagnosis samples")
+    for name, percentile in (("p50ns", 50), ("p95ns", 95), ("p99ns", 99), ("maxns", 100)):
+        if ordered[(len(samples) * percentile - 1) // 100] != fields[name]:
+            raise RuntimeError("Inconsistent doctor percentile")
+    return {
+        "summary": fields, "samplesNs": samples, "atLeast2ms": sum(ns >= 2_000_000 for ns in samples),
+        "logSha256": sha256(path),
+    }
+
+
+def doctor_series(work, count, command, evidence):
+    series = []
+    for run_index in range(count):
+        name = "corpus" if run_index == 0 else f"corpus-{run_index + 1}"
+        evidence[name] = run(work, name, command)
+        series.append(doctor_profile(work / (name + ".log")))
+    if len({row["summary"]["doctorWarmPid"] for row in series}) != count:
+        raise RuntimeError("Reused doctor PID")
+    save(work / "quest-doctor.json", {
+        "scope": "One synthetic SQLite schema per process; no login, no repair, no game client.",
+        "fullInspect": "Open read-only connection and rebuild all rules with JVM/XML caches already warm.",
+        "warm": "One open read transaction and preloaded graph; timings include owner, SQL and diagnosis.",
+        "runs": series,
+    })
+    evidence["doctorSha256"] = sha256(work / "quest-doctor.json")
 
 
 def main():
@@ -146,8 +204,15 @@ def main():
     classes = work / "classes"
     classes.mkdir()
     print(f"Evidence: {work}", flush=True)
-    report = {"gateScope": "static-source-and-synthetic-diagnosis-only", "formalAcceptance": False}
+    report = {"gateScope": "static-source-and-isolated-quest-business", "formalAcceptance": False}
     report["ownedFiles"] = audit(work)
+    guard_source = PRODUCTION / "org/jfzr/data/dao/QuestRuntimeDao.java"
+    save(work / "quest-guards.json", zenith_quest_guards.report(args.seed, guard_source))
+    report["guardSha256"] = sha256(work / "quest-guards.json")
+    provenance = zenith_quest_provenance.report(args.resource, args.sdb, args.seed)
+    save(work / "quest-provenance.json", provenance)
+    report["provenanceSha256"] = sha256(work / "quest-provenance.json")
+    report["staticOnlySha256"] = sha256(args.seed)
     libraries = sorted((ROOT / "app/lib").glob("*.jar"))
     dependencies = os.pathsep.join(str(path) for path in libraries)
     report["libraries"] = {path.name: sha256(path) for path in libraries}
@@ -157,10 +222,19 @@ def main():
         jdk("java"), "-Xmx512m", "-Dfile.encoding=UTF-8", f"-Djava.io.tmpdir={work}",
         f"-Djfzr.log.dir={work / 'logs'}", "-cp", classpath,
     ]
-    corpus = ["org.jfzr.world.quest.QuestCorpusRegression", str(args.resource), str(args.seed), str(work)]
+    corpus = ["org.jfzr.world.quest.QuestCorpusRegression", str(args.resource), str(args.seed),
+              str(work), str(args.sdb)]
     binary = ["org.jfzr.world.quest.QuestSdbRegression", str(args.resource), str(args.sdb)]
-    report["corpus"] = run(work, "corpus", java + corpus)
+    doctor_series(work, args.doctor_runs, java + corpus, report)
     report["sdb"] = run(work, "sdb", java + binary)
+    if shutil.disk_usage(work).free <= args.seed.stat().st_size + 512 * 1024 * 1024:
+        raise RuntimeError("Need space for one private test database and journal")
+    completion = ["org.jfzr.world.quest.QuestCompletionRegression", str(args.resource),
+                  str(args.seed), str(work)]
+    report["completion"] = run(work, "completion", java + completion)
+    report["rollback"] = run(work, "rollback", java + completion + ["--rollback"])
+    save(work / "quest-completion.json", zenith_quest_receipt.report(work, args.seed))
+    report["completionSha256"] = sha256(work / "quest-completion.json")
     save(work / "quest-component.json", component_receipt(args, work))
     report["componentSha256"] = sha256(work / "quest-component.json")
     save(work / "evidence.json", report)

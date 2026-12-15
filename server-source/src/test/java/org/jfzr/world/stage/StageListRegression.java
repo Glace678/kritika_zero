@@ -1,0 +1,150 @@
+/*
+ * 【模块职责】逐个核对原生关卡图与在线 XML 的交点、缺口和差异，不把同名直接判为同版。
+ * 【上游入口与下游输出】UniversalStageRegression 提供真实目录和独立输出；生成每行申明边界和语义摘要。
+ * 【线程模型与不变量】只读不可变装载结果；跨版本差异按来源分类，不改原库、不写客户端、不自动推断门。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】新增语义字段时同步独立 Python 校验和负例，禁止删异常行换取一致。
+ */
+package org.jfzr.world.stage;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.function.BiConsumer;
+
+final class StageListRegression {
+  private final UniversalStageCatalog catalog;
+  private final Map<String, StageReferences.Identity> nativeIds;
+  private final BiConsumer<String, Integer> count;
+
+  private StageListRegression(UniversalStageCatalog value, BiConsumer<String, Integer> counts) {
+    catalog = value;
+    nativeIds = catalog.references().binary();
+    count = counts;
+  }
+
+  static void run(
+      UniversalStageCatalog catalog, Path output, BiConsumer<String, Integer> counts) throws Exception {
+    var test = new StageListRegression(catalog, counts);
+    test.manifest(output);
+    test.negatives();
+  }
+
+  private void manifest(Path output) throws Exception {
+    try (var writer = Files.newBufferedWriter(output.resolve("native.tsv"))) {
+      for (var row : nativeIds.values()) {
+        var graph = row.graph();
+        String fingerprint = StageListFingerprint.compute(row);
+        writer.write(String.join("\t", row.id(), graph.sourceSha256(), Integer.toString(graph.decodedBytes()),
+            Integer.toString(graph.remainingBytes()), fingerprint) + "\n");
+        count.accept("native_prefix_bytes", graph.decodedBytes());
+        count.accept("native_tail_bytes", graph.remainingBytes());
+        count.accept("native_links", graph.links().size());
+        graph.links().forEach(link -> link.endpoints().forEach(this::endpoint));
+        graph.sectors().values().forEach(area -> sector(row.id(), area));
+      }
+    }
+  }
+
+  private void endpoint(StageGraph.Endpoint end) {
+    var target = nativeIds.get(end.stage());
+    var area = target == null ? null : target.graph().sectors().get(end.sector());
+    if (area == null || !area.gates().containsKey(end.gate())) {
+      count.accept("native_unresolved_endpoints", 1);
+    } else {
+      count.accept("native_resolved_endpoints", 1);
+    }
+  }
+
+  private void sector(String stage, StageListGraph.Sector area) {
+    count.accept("native_sectors", 1);
+    count.accept("native_gates", area.gates().size());
+    count.accept("native_start_gates", area.startGates().size());
+    count.accept("native_initial", area.initial().size());
+    count.accept("native_groups", area.groups().size());
+    count.accept("native_fishing", area.details().fishing());
+    count.accept("native_fixed", area.details().fixed());
+    count.accept("native_specific", area.details().specific());
+    for (var group : area.groups()) {
+      count.accept("native_infos", group.entries().size());
+      group.entries().forEach(this::waves);
+    }
+    if (catalog.ambiguousIds().contains(stage)) {
+      count.accept("native_ambiguous_sectors", 1);
+      return;
+    }
+    var xml = catalog.sector(stage, area.id());
+    if (xml == null) {
+      count.accept("native_only_sectors", 1);
+      return;
+    }
+    count.accept("native_common_sectors", 1);
+    compare("map", area.map().equals(xml.map()));
+    compare("boss", area.boss() == xml.boss());
+    compare("gate_ids", area.gates().keySet().equals(xml.gates().keySet()));
+    compare("initial_ids", area.initial().stream().map(StageListGraph.Actor::npc).toList()
+        .equals(xml.initial().stream().map(StageGraph.Population::npc).toList()));
+    compare("wave_ids", sameWaves(area, xml));
+  }
+
+  private void waves(StageListGraph.Info entry) {
+    count.accept("native_pools", entry.pools().size());
+    for (var pool : entry.pools()) {
+      count.accept("native_wave_objects", pool.actors().size());
+    }
+  }
+
+  private static boolean sameWaves(StageListGraph.Sector area, StageGraph.Sector xml) {
+    int checked = 0;
+    for (int g = 0; g < area.groups().size(); g++) {
+      var entries = area.groups().get(g).entries();
+      for (int j = 0; j < entries.size(); j++) {
+        if (!samePools(entries.get(j), xml.trigger(g, j))) {
+          return false;
+        }
+        checked++;
+      }
+    }
+    return xml.triggers().size() == checked;
+  }
+
+  private static boolean samePools(StageListGraph.Info entry, StageGraph.Trigger xml) {
+    if (xml == null || entry.pools().size() != xml.pools().size()) {
+      return false;
+    }
+    for (int k = 0; k < entry.pools().size(); k++) {
+      var raw = entry.pools().get(k).actors().stream().map(StageListGraph.Actor::npc).toList();
+      var ids = xml.pools().get(k).population().stream().map(StageGraph.Population::npc).toList();
+      if (!raw.equals(ids)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private void compare(String field, boolean equal) {
+    count.accept("native_" + field + (equal ? "_match" : "_drift"), 1);
+  }
+
+  private void negatives() {
+    reject(() -> new StageListInput(new byte[] {2}).bool());
+    reject(() -> new StageListInput(new byte[] {2, 0, 0, 0, 65, 0}).string());
+    reject(() -> new StageListInput(new byte[] {2, 0, 0, 0, 65, 0, 1, 0}).string());
+    reject(() -> new StageListInput(new byte[] {2, 0, 0, 0, 0, (byte) 216, 0, 0}).string());
+    reject(() -> new StageListInput(new byte[] {2, 0, 0, 0, 0, 0, 0, 0}).string());
+    reject(() -> new StageListInput(new byte[] {0, 0, (byte) 128, 127}).number());
+    reject(() -> new StageListInput(new byte[] {0, 0, (byte) 192, 127}).number());
+    reject(() -> new StageListInput(new byte[] {-1, -1, -1, -1}).count(1));
+    reject(() -> new StageListInput(new byte[] {2, 0, 0, 0, 1, 2}).count(1));
+    reject(() -> new StageListInput(new byte[] {1}).zero(1));
+    reject(() -> new StageListInput(new byte[] {0}).fixed(Integer.MAX_VALUE));
+  }
+
+  private void reject(Runnable operation) {
+    try {
+      operation.run();
+      throw new AssertionError("Native structural negative control unexpectedly accepted");
+    } catch (IllegalArgumentException expected) {
+      count.accept("native_negative_controls", 1);
+    }
+  }
+}

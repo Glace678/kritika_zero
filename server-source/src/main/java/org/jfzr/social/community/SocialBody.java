@@ -11,15 +11,33 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.session.Session;
 
 public final class SocialBody {
   private final PacketReader reader;
 
   public SocialBody(Packet packet) {
     reader = new PacketReader(packet.body());
+  }
+
+  // 仅 Java 内部调用接收已解码业务体；真实通道不接受无信封的回退格式。
+  public static Packet businessPacket(Session session, Packet packet) {
+    require(session != null && session.characterId() > 0, "missing selected actor");
+    require(packet.body() != null, "missing application payload");
+    if (session.channel() == null) {
+      return packet;
+    }
+    require(!session.account().isBlank(), "unbound session");
+    try {
+      byte[] payload = NativeRequestEnvelope.payload(packet, 0, 65526);
+      return new Packet(packet.opcode(), payload);
+    } catch (IllegalArgumentException invalid) {
+      throw new BusinessRejectionException("invalid native request envelope");
+    }
   }
 
   public static void require(boolean valid, String reason) {

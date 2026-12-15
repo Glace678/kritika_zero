@@ -22,7 +22,7 @@ public record WaveDependencies(
     Set<Key> blocked,
     Set<String> missingDestroyedIds,
     Set<String> missingKillIds) {
-  public enum Source { INITIAL, WAVE, EXTERNAL }
+  public enum Source { INITIAL, WAVE, SEQUENCE, EXTERNAL }
 
   public record Edge(Source source, Key producer, Key consumer, String npc, boolean killCounter) {}
 
@@ -56,7 +56,8 @@ public record WaveDependencies(
     var layers = new ArrayList<List<Key>>();
     var edges = new ArrayList<Edge>();
     while (!pending.isEmpty()) {
-      var layer = pending.values().stream().filter(t -> reachable(t, known)).toList();
+      var layer = pending.values().stream()
+          .filter(t -> ordered(t.key(), pending, triggers) && reachable(t, known)).toList();
       if (layer.isEmpty()) {
         break;
       }
@@ -83,6 +84,14 @@ public record WaveDependencies(
     }
   }
 
+  private static boolean ordered(Key key, Map<Key, Trigger> pending, Map<Key, Trigger> complete) {
+    if (key.info() == 0) {
+      return true;
+    }
+    Key previous = new Key(key.group(), key.info() - 1);
+    return complete.containsKey(previous) && !pending.containsKey(previous);
+  }
+
   private static boolean reachable(Trigger trigger, Map<String, Key> known) {
     var condition = trigger.condition();
     if (!condition.destroyed().isEmpty() && !known.containsKey(condition.destroyed())) {
@@ -92,6 +101,11 @@ public record WaveDependencies(
   }
 
   private static void link(Map<String, Key> known, List<Edge> edges, Trigger trigger) {
+    var key = trigger.key();
+    if (key.info() > 0) {
+      var previous = new Key(key.group(), key.info() - 1);
+      edges.add(new Edge(Source.SEQUENCE, previous, key, "", false));
+    }
     var condition = trigger.condition();
     if (!condition.destroyed().isEmpty()) {
       edges.add(edge(known, trigger.key(), condition.destroyed(), false));

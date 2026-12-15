@@ -71,13 +71,14 @@ public final class P12AllWavesRegression {
   private static void seedFriendDirectory(Database database) throws Exception {
     try (Connection connection = database.open();
         Statement statement = connection.createStatement()) {
-      statement.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT NOT NULL UNIQUE)");
+      statement.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT NOT NULL UNIQUE,"
+          + "banned INTEGER NOT NULL DEFAULT 0)");
       statement.execute("CREATE TABLE character_tutorial_state(character_id INTEGER NOT NULL,"
           + "tutorial_id TEXT NOT NULL,PRIMARY KEY(character_id,tutorial_id))");
       statement.execute("INSERT INTO character_tutorial_state VALUES(7001,'TUT_COMBAT_01')");
       statement.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,"
           + "name TEXT,level INTEGER,delete_at TEXT)");
-      statement.execute("INSERT INTO account VALUES (42014002,'AetherTester'),(998877,'BestPal'),"
+      statement.execute("INSERT INTO account(id,login) VALUES (42014002,'AetherTester'),(998877,'BestPal'),"
           + "(998878,'SoulMate'),(998879,'AetherAlly'),(998880,'Spammer')");
       statement.execute("INSERT INTO game_character VALUES (7001,42014002,'AetherTester',39,NULL),"
           + "(7002,998877,'BestPal',33,NULL),(7003,998878,'SoulMate',34,NULL),"

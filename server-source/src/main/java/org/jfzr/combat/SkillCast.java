@@ -1,3 +1,7 @@
+// 【模块职责】读取已校验的技能体，核实已学等级、施法窗口与 MP。
+// 【上游入口与下游输出】由房间传入去除一次校验尾帧的 0xA99E 正文；返回本次施法是否生效。
+// 【线程模型与不变量】每个战斗角色独有冷却表，拒绝无归属和不完整的请求，拒绝过程不得扣蓝。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改协议时先跑 ZenithCastBoundaryRegression、Phase8PlayabilityRegression 和双向 TCP 施法复验。
 package org.jfzr.combat;
 
 import java.nio.*;
@@ -283,6 +287,15 @@ public final class SkillCast {
    * Skill Tab 0..3 while still ignoring client MaxDt & numerical Params.
    */
   static Integer read(byte[] body) {
+    // Kept only for the direct Phase 8 decoder fixture, never for production ingress.
+    return read(body, true);
+  }
+
+  static Integer readPayload(byte[] body) {
+    return read(body, false);
+  }
+
+  private static Integer read(byte[] body, boolean includeFixtureTrailer) {
     if (body == null || body.length < 18 || body.length > 2048) {
       return null;
     }
@@ -319,7 +332,7 @@ public final class SkillCast {
         return id;
       }
 
-      if (rem == 3) {
+      if (includeFixtureTrailer && rem == 3) {
         packetReader.u8();
         if (packetReader.u16() == 0x55aa) {
           return id;
@@ -346,7 +359,7 @@ public final class SkillCast {
       return reject("dead or unbound actor");
     }
 
-    Integer hash = read(body);
+    Integer hash = readPayload(body);
     Definition definition = hash == null ? null : load(root).get(hash);
     if (definition == null) {
       return reject("unknown skill or unsupported wire shape");

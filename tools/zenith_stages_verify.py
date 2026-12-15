@@ -12,6 +12,7 @@ import subprocess
 
 from zenith_records import quantiles, timing
 from zenith_stages_oracle import inspect
+from zenith_stages_binary import native_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 JAVA_TEST = ROOT / "server-source/src/test/java/org/jfzr/world/stage"
@@ -66,13 +67,18 @@ def launch(args, output):
         yield directory
 
 
-def verify(directory, expected, subdirectories):
+def verify(directory, expected, subdirectories, native):
     actual = table(directory / "parsed.tsv")
     failures = sorted(k for k in expected.keys() | actual.keys() if expected.get(k) != actual.get(k))
     counts = {name: int(value) for name, (value,) in table(directory / "counts.tsv").items()}
     if failures or counts["directories"] != subdirectories or counts["xml"] != len(expected):
         save(directory / "mismatches.json", failures)
         raise ValueError("Stage corpus differs: " + str(failures[:8]))
+    parsed = table(directory / "native.tsv")
+    differences = sorted(k for k in parsed.keys() | native.keys() if native.get(k) != parsed.get(k))
+    if differences or counts["binary_ids"] != len(native):
+        save(directory / "native-mismatches.json", differences)
+        raise ValueError("StageList semantic manifest differs: " + str(differences[:8]))
     samples = sample_sets(directory)
     required = {"catalog_and_wave_view": 1, "initial_registration": counts["registered_sectors"],
                 "wave_lookup": counts["triggers"], "wave_encode_decode": counts["wave_frames"],
@@ -103,18 +109,24 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     expected, subdirectories = inspect(args.resources)
     save(output / "independent.json", expected)
+    native = native_manifest(args.resources)
+    save(output / "independent-native.json", native)
+    native_hashes = {}
     frozen_jar = digest(args.jar)
     results = defaultdict(list)
     statistics = {}
     manifests = {}
     for directory in launch(args, output):
-        actual, counts, samples = verify(directory, expected, subdirectories)
+        actual, counts, samples = verify(directory, expected, subdirectories, native)
         if statistics and counts != statistics:
             raise ValueError("Cross-process corpus drift")
         statistics = counts
         manifests[directory.name] = digest(directory / "parsed.tsv")
+        native_hashes[directory.name] = digest(directory / "native.tsv")
         for name, run in samples.items():
             results[name].append(run)
+    if len(set(native_hashes.values())) != 1:
+        raise ValueError("Native StageList manifests changed")
     if len(set(manifests.values())) != 1 or frozen_jar != digest(args.jar):
         raise ValueError("Stage inputs changed during verification")
     summaries = {name: timing(runs) for name, runs in results.items()}
@@ -122,6 +134,7 @@ def main():
         raise ValueError("Invalid process/timing distributions")
     evidence = dict(stages=dict(expected=sorted(expected), parsed=sorted(actual), failures=[], skipped=[]),
                     stage_directories=subdirectories, parsed_sha256=manifests,
+                    native_semantic_sha256=native_hashes, native_rows=len(native),
                     counts=statistics, test_jar_sha256=frozen_jar, timing=summaries)
     save(output / "stage_corpus.json", evidence)
     save(output / "raw_ns.json", results)

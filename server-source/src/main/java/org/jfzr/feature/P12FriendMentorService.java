@@ -9,9 +9,11 @@ package org.jfzr.feature;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.FriendRequests;
+import org.jfzr.social.community.SocialBody;
 
 /**
  * Wave 3 FriendSystem domain logic covering Friend, Blocking, BestFriend, Present, and Mentor
@@ -61,7 +63,12 @@ public final class P12FriendMentorService {
       Packet packet,
       Map<String, Object> overrides) {
     if (!handleMentor(stateDao, characterId, clientSession, packet.opcode(), packet, overrides)) {
-      FriendRequests.apply(stateDao, characterId, clientSession, packet, overrides);
+      try {
+        Packet decoded = SocialBody.businessPacket(clientSession, packet);
+        FriendRequests.apply(stateDao, characterId, clientSession, decoded, overrides);
+      } catch (BusinessRejectionException rejected) {
+        SocialBody.reject(packet, overrides);
+      }
     }
   }
 

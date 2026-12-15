@@ -81,6 +81,9 @@ public final class P12EventSessionService {
     }
     try {
       SocialBody.require(characterId > 0 && characterId == clientSession.characterId(), "missing actor");
+      if (!"EventSystem".equals(systemName) || needsEventBody(opcode)) {
+        packet = SocialBody.businessPacket(clientSession, packet);
+      }
       if ("TutorialSystem".equals(systemName)) {
         EventRequests.tutorial(stateDao, characterId, clientSession, packet, overrides);
         return;
@@ -104,6 +107,15 @@ public final class P12EventSessionService {
     } catch (BusinessRejectionException rejected) {
       SocialBody.reject(packet, overrides);
     }
+  }
+
+  private static boolean needsEventBody(int opcode) {
+    return switch (opcode) {
+      case OP_SCHOOL_ATTENDANCE_V1, OP_SCHOOL_ATTENDANCE_V2,
+          OP_EVENT_CONTINUOUS_ATTEND, OP_EVENT_ATTEND_COUNT,
+          OP_EVENT_LUCKY_DRAW, OP_EVENT_PRESENT_READY -> true;
+      default -> false;
+    };
   }
 
   private static void handleSession(
