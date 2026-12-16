@@ -88,6 +88,34 @@ public final class PlayerStatusCalculator {
     this.formulaRoot = path.resolve("Common/Script/Formula");
   }
 
+  /**
+   * 战斗域使用同一面板快照。旧数据只有 AttackPower；仅两条明确的分项都存在时合并。
+   * 百分比只叠在主面板，固定追加与阶位值放在百分比之后。不增删任何客户端面板字段。
+   */
+  public static double zenithPower(Map<String, Double> stats) {
+    double base = finiteStat(stats, "AttackPower", 0);
+    double physical = finiteStat(stats, "PhysicalAttackPower", 0);
+    double magical = finiteStat(stats, "MagicAttackPower", 0);
+    if (physical > 0 && magical > 0) {
+      base = Math.max(physical, magical) + 0.15 * Math.min(physical, magical);
+    }
+    double rate = finiteStat(stats, "DamagePlusRate", 0);
+    double tier = finiteStat(stats, "TierAttackPower", 0) * finiteStat(stats, "TierAdjustmentRate", 1);
+    double effective = base * (1 + rate) + tier + finiteStat(stats, "DamagePlus", 0);
+    if (!Double.isFinite(effective) || effective <= 0) {
+      throw new ArithmeticException("Zenith effective attack power");
+    }
+    return effective;
+  }
+
+  private static double finiteStat(Map<String, Double> stats, String key, double fallback) {
+    double value = stats.getOrDefault(key, fallback);
+    if (!Double.isFinite(value)) {
+      throw new IllegalArgumentException("Non-finite player attribute " + key);
+    }
+    return value;
+  }
+
   public synchronized PlayerStatusCalculator.Result calculate(
       String calculateKey, int calculateIndex, EquipmentSnapshot equipmentSnapshot) {
     if (calculateIndex < 1 || equipmentSnapshot == null) {

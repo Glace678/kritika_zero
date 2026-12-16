@@ -212,7 +212,7 @@ public final class StageCombatState {
             tower != null ? "NORMAL" : difficulty,
             tower != null,
             balanceProfile);
-    damageEngine = new DamageFormulaEngine(data, balanceProfile);
+    damageEngine = new DamageFormulaEngine(data, balanceProfile, Boolean.getBoolean("jfzr.p14.zenithDamage"));
     soloRaid =
         db.solo().enabled()
                 && Boolean.getBoolean("jfzr.p9.raid")
@@ -778,7 +778,11 @@ public final class StageCombatState {
                 rng.nextDouble(),
                 rng.nextDouble())
             .amount();
-    double adjustment = fromPlayer ? toughness.multiplier(npcSerial, now) : 1;
+    // 新公式已把破韧并入战术区，绝不再乘一次老脆弱系数。
+    double adjustment = 1;
+    if (fromPlayer && !damageEngine.usesZenith()) {
+      adjustment = toughness.multiplier(npcSerial, now);
+    }
     if (fromPlayer) {
       authoritativeDamage *= adjustment;
     }
@@ -828,7 +832,13 @@ public final class StageCombatState {
         skill == null ? "" : skill.physical(),
         toughness.armored(npcSerial, now, npc.actor().stats().getOrDefault("SuperArmor", 0d) > 0),
         npc.actor().stats().getOrDefault("CounterWindow", 0d) > 0,
-        false);
+        false,
+        damageEngine.usesZenith() && isBroken(npcSerial, now));
+  }
+
+  private boolean isBroken(int npcSerial, long now) {
+    var gauge = toughness.snapshot(npcSerial, now);
+    return gauge != null && gauge.broken();
   }
 
   private boolean projectileDamageAllowed(

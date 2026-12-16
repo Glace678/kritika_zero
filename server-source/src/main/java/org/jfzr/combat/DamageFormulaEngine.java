@@ -40,7 +40,20 @@ public final class DamageFormulaEngine {
       String physical,
       boolean superArmor,
       boolean counter,
-      boolean reduce) {
+      boolean reduce,
+      boolean postureBroken) {
+    public Attack(
+        double powerRate,
+        boolean backAttack,
+        boolean guard,
+        String elemental,
+        String physical,
+        boolean superArmor,
+        boolean counter,
+        boolean reduce) {
+      this(powerRate, backAttack, guard, elemental, physical, superArmor, counter, reduce, false);
+    }
+
     public Attack(double power, boolean back, boolean guard) {
       this(power, back, guard, "", "", false, false, false);
     }
@@ -67,6 +80,7 @@ public final class DamageFormulaEngine {
     return u;
   }
 
+  private final boolean zenith;
   private final FormulaTables tables;
   private final org.jfzr.balance.SingleplayerBalanceProfile profile;
 
@@ -77,8 +91,21 @@ public final class DamageFormulaEngine {
   public DamageFormulaEngine(
       FormulaTables formulaTables,
       org.jfzr.balance.SingleplayerBalanceProfile singleplayerBalanceProfile) {
+    this(formulaTables, singleplayerBalanceProfile, false);
+  }
+
+  /** 新结算按房间绑定，旧构造与关闭单机重平衡的角色不改变既有公式。 */
+  public DamageFormulaEngine(
+      FormulaTables formulaTables,
+      org.jfzr.balance.SingleplayerBalanceProfile balance,
+      boolean useZenith) {
     tables = Objects.requireNonNull(formulaTables);
-    profile = Objects.requireNonNull(singleplayerBalanceProfile);
+    profile = Objects.requireNonNull(balance);
+    zenith = useZenith && profile.active();
+  }
+
+  public boolean usesZenith() {
+    return zenith;
   }
 
   /**
@@ -241,6 +268,12 @@ public final class DamageFormulaEngine {
     double power = actor.get("AttackPower", 0);
     if (power <= 0) {
       throw new IllegalArgumentException("Missing authoritative attack power");
+    }
+
+    if (zenith && actor.player) {
+      draw(spreadDraw);
+      var result = ZenithImpact.evaluate(tables, actor, inputActor, attack, draw(criticalDraw));
+      return new Damage(result.amount(), result.critical(), attack.backAttack());
     }
 
     double armor = Math.max(0, inputActor.get("Armor", 0)),
