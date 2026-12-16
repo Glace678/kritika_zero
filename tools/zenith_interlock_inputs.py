@@ -12,6 +12,7 @@ from zenith_checkpoint import require, verify_lint
 from zenith_source_audit import LANGUAGES, PRODUCTION
 from zenith_hot_profiles import profile
 from zenith_ktssr_profile import profile as ktssr_profile
+from zenith_village_profile import profile as village_profile
 from zenith_wal_profile import profile as wal_profile
 from zenith_windows_imports import inspect
 
@@ -80,7 +81,7 @@ def compatibility(snapshot):
     return builds
 
 
-def create(snapshot, recheck, out, inventory=None, jar=None, software_ktssr=False):
+def create(snapshot, recheck, out, inventory=None, jar=None, software_ktssr=False, village=False):
     sources = {s: fingerprint(snapshot / s) for s in ("server", "client")}
     replay = read_json(recheck / "checkpoint.json")
     require(sources == replay["source"], "unrelated check")
@@ -104,6 +105,13 @@ def create(snapshot, recheck, out, inventory=None, jar=None, software_ktssr=Fals
         require(not (extra.keys() & runs.keys()), "would overwrite WAL timing")
         runs.update(extra)
         timing_proof.update(raw)
+    if village:
+        require(jar is not None, "village tests require the exact verified JAR")
+        venue = out.resolve() / "village"
+        extra, raw = village_profile(snapshot / "server", venue, jar.resolve(strict=True), replay)
+        require(not (extra.keys() & runs.keys()), "would overwrite AOI timing")
+        runs.update(extra)
+        timing_proof.update(raw)
     if software_ktssr:
         extra, raw = ktssr_profile(snapshot / "client", out.resolve() / "ktssr")
         require(not (extra.keys() & runs.keys()), "would overwrite KTSSR timing")
@@ -123,8 +131,11 @@ def main():
     parser.add_argument("--jar", type=Path, help="Run three private write/checkpoint trials on the pinned JAR.")
     parser.add_argument("--software-ktssr", action="store_true",
                         help="Render 720p and 1080p inputs at 4K with EGL software; not GPU performance.")
+    parser.add_argument("--village", action="store_true",
+                        help="Test village frames and contention with the pinned JAR and an empty database.")
     args = parser.parse_args()
-    create(args.snapshot.resolve(), args.recheck, args.output, args.inventory, args.jar, args.software_ktssr)
+    create(args.snapshot.resolve(), args.recheck, args.output, args.inventory, args.jar,
+           args.software_ktssr, args.village)
 
 
 if __name__ == "__main__":

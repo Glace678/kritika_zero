@@ -1,0 +1,252 @@
+// 【模块职责】只向已经收到另一角色创建帧的本村观察者推送可合并的位置更新，关卡与战斗事件保持原路。
+// 【上游入口与下游输出】GameHandler 传入场景创建回执及原解码器确认后的位置，输出原生村庄位置帧。
+// 【线程模型与不变量】短锁保护网格和入队标志；编码和发送回到观察者自己的事件循环，离村或换角即失效。
+// 【安全修改指南（供人类与轻量 AI 阅读）】禁止从裸包直接改网格。无米制换算或未收到角色创建时不得扩展可见集。
+package org.jfzr.net.aoi;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
+import java.util.function.LongSupplier;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.RoleBusinessFrames;
+import org.jfzr.protocol.StageLifecycleNativeCodec;
+import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
+import org.jfzr.session.Stage;
+
+public final class VillagePositionStream {
+  private static final int CAPACITY = 512;
+  private static final long SECOND = 1_000_000_000L;
+  private final SessionManager sessions;
+  private final BiConsumer<Session, Packet> send;
+  private final LongSupplier clock;
+  private final double unitsPerMetre;
+  private final long origin;
+  private final TieredInterestGrid grid = new TieredInterestGrid(CAPACITY);
+  private final IdentityHashMap<Session, Seat> active = new IdentityHashMap<>();
+  private final Seat[] members = new Seat[CAPACITY];
+  private final int[] selected = new int[CAPACITY];
+
+  private static final class Seat {
+    final Session session;
+    final int slot;
+    final int character;
+    final RoleBusinessFrames.Scene identity;
+    final String village;
+    final String sector;
+    boolean scheduled;
+    float[] position;
+    float[] direction;
+    Frame frame;
+
+    Seat(Session session, int slot) {
+      this.session = session;
+      this.slot = slot;
+      this.character = session.characterId();
+      this.identity = session.sceneIdentity();
+      this.village = session.currentStage();
+      this.sector = session.combatSector();
+    }
+
+    boolean current(SessionManager registry) {
+      return session.channel().isActive() && registry.get(session.id()) == session
+          && session.stage() == Stage.GAME && session.villageEntry() && session.identityFrameSent()
+          && character > 0 && session.characterId() == character
+          && identity != null && identity.village() && identity == session.sceneIdentity()
+          && identity.actorSerial() == session.playerSerial()
+          && village != null && !village.isBlank() && village.equals(session.currentStage())
+          && sector != null && !sector.isBlank() && sector.equals(session.combatSector());
+    }
+  }
+
+  private record Frame(Seat owner, Map<String, Object> values) {}
+
+  public static VillagePositionStream configured(GameContext context) {
+    String scale = System.getProperty("jfzr.p14.aoi.unitsPerMetre");
+    if (scale == null) {
+      return null;
+    }
+    return new VillagePositionStream(context.sessions(), context::sendPacket, System::nanoTime,
+        Double.parseDouble(scale));
+  }
+
+  VillagePositionStream(SessionManager registry, BiConsumer<Session, Packet> sink,
+      LongSupplier clock, double scale) {
+    if (!Double.isFinite(scale) || scale <= 0) {
+      throw new IllegalArgumentException("a positive world-units-per-metre scale is required");
+    }
+    sessions = registry;
+    send = sink;
+    this.clock = clock;
+    unitsPerMetre = scale;
+    origin = clock.getAsLong();
+  }
+
+  static long tick(long elapsed) {
+    return (elapsed / SECOND) * 60 + (elapsed % SECOND) * 60 / SECOND;
+  }
+
+  static long delay(long elapsed) {
+    long phase = (elapsed % SECOND) * 60 % SECOND;
+    return (SECOND - phase + 59) / 60;
+  }
+
+  public static Map<String, Object> entry(int serial, float[] position, float[] direction) {
+    Map<String, Float> facing = Map.of("X", direction[0], "Z", direction[2]);
+    Map<String, Float> point = Map.of("X", position[0], "Y", position[1], "Z", position[2]);
+    return Map.of("Value", Map.of("Serial", Integer.toUnsignedLong(serial),
+        "Direction", facing, "Position", point));
+  }
+
+  public synchronized void forget(Session session) {
+    Seat seat = active.remove(session);
+    if (seat != null) {
+      grid.forget(seat.slot);
+      members[seat.slot] = null;
+    }
+  }
+
+  private Seat existing(Session session) {
+    Seat current = active.get(session);
+    if (current != null && !current.current(sessions)) {
+      forget(session);
+      return null;
+    }
+    return current;
+  }
+
+  private Seat ensure(Session session) {
+    Seat seat = existing(session);
+    if (seat != null) {
+      return seat;
+    }
+    for (int slot = 0; slot < members.length; slot++) {
+      if (members[slot] == null) {
+        return register(session, slot);
+      }
+    }
+    return null;
+  }
+
+  private Seat register(Session session, int slot) {
+    Seat seat = new Seat(session, slot);
+    if (!seat.current(sessions) || !refresh(seat)) {
+      return null;
+    }
+    members[slot] = seat;
+    active.put(session, seat);
+    return seat;
+  }
+
+  private boolean refresh(Seat seat) {
+    float[] position = seat.session.scenePosition();
+    float[] direction = seat.session.sceneDirection();
+    if (position == null || direction == null) {
+      forget(seat.session);
+      return false;
+    }
+    if (Arrays.equals(position, seat.position) && Arrays.equals(direction, seat.direction)) {
+      return false;
+    }
+    double x = position[0] / unitsPerMetre;
+    double z = position[2] / unitsPerMetre;
+    if (!TieredInterestGrid.usable(x, z) || !seat.current(sessions)) {
+      forget(seat.session);
+      return false;
+    }
+    grid.place(seat.slot, seat.village, seat.sector, x, z);
+    seat.position = position;
+    seat.direction = direction;
+    seat.frame = new Frame(seat, entry(seat.identity.actorSerial(), position, direction));
+    return true;
+  }
+
+  public synchronized void introduced(Session viewer, Session peer, RoleBusinessFrames.Scene published,
+      float[] publishedPosition, float[] publishedDirection) {
+    Seat actor = ensure(peer);
+    Seat receiver = ensure(viewer);
+    if (actor == null || receiver == null || actor.identity != published) {
+      return;
+    }
+    long now = tick(clock.getAsLong() - origin);
+    if (!grid.introduce(receiver.slot, actor.slot, now)) {
+      return;
+    }
+    if (!Arrays.equals(publishedPosition, actor.position)
+        || !Arrays.equals(publishedDirection, actor.direction)) {
+      grid.invalidate(receiver.slot, actor.slot);
+      wake(receiver);
+    }
+  }
+
+  public synchronized void changed(Session session) {
+    Seat actor = existing(session);
+    if (actor == null || !refresh(actor)) {
+      return;
+    }
+    for (Seat viewer : members) {
+      if (viewer != null && (viewer == actor || grid.follows(viewer.slot, actor.slot))) {
+        wake(viewer);
+      }
+    }
+  }
+
+  private void wake(Seat viewer) {
+    if (viewer.scheduled || !grid.watching(viewer.slot)) {
+      return;
+    }
+    viewer.scheduled = true;
+    try {
+      long wait = delay(clock.getAsLong() - origin);
+      viewer.session.channel().eventLoop().schedule(() -> dispatch(viewer), wait, TimeUnit.NANOSECONDS);
+    } catch (RejectedExecutionException closedLoop) {
+      forget(viewer.session);
+    }
+  }
+
+  private synchronized List<Frame> poll(Seat viewer) {
+    if (existing(viewer.session) != viewer) {
+      return List.of();
+    }
+    viewer.scheduled = false;
+    int count = grid.drain(viewer.slot, tick(clock.getAsLong() - origin), selected);
+    if (grid.deferred(viewer.slot)) {
+      wake(viewer);
+    }
+    if (count == 0) {
+      return List.of();
+    }
+    List<Frame> batch = new ArrayList<>(count);
+    for (int index = 0; index < count; index++) {
+      Seat peer = members[selected[index]];
+      if (peer != null && existing(peer.session) == peer) {
+        batch.add(peer.frame);
+      }
+    }
+    return batch;
+  }
+
+  private void dispatch(Seat viewer) {
+    List<Frame> batch = poll(viewer);
+    if (batch.isEmpty() || !viewer.current(sessions)) {
+      return;
+    }
+    List<Map<String, Object>> updates = new ArrayList<>(batch.size());
+    for (Frame item : batch) {
+      if (item.owner().current(sessions)) {
+        updates.add(item.values());
+      }
+    }
+    if (!updates.isEmpty() && viewer.current(sessions)) {
+      byte[] payload = StageLifecycleNativeCodec.encode(3872, Map.of("Positions", updates));
+      send.accept(viewer.session, new Packet(3872, payload));
+    }
+  }
+}

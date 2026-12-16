@@ -56,6 +56,7 @@ import org.jfzr.game.StageSettlementSync;
 import org.jfzr.game.TownTravelSync;
 import org.jfzr.game.TutorialProgressSync;
 import org.jfzr.game.VillageReturnSync;
+import org.jfzr.net.aoi.VillagePositionStream;
 import org.jfzr.protocol.ActorEquipmentStatusSync;
 import org.jfzr.protocol.ActorInventoryNativeCodec;
 import org.jfzr.protocol.ClientUplinkTable;
@@ -191,6 +192,7 @@ public final class GameHandler implements StageHandler {
       Boolean.getBoolean("jfzr.p9.aoi") ? new org.jfzr.net.aoi.SpatialAoiGrid.Scenes() : null;
 
   private final org.jfzr.admin.SqliteWriteBatchEngine endgameLane;
+  private final VillagePositionStream villagePositions;
 
   public GameHandler(GameContext inputCtx) {
     this(inputCtx, null);
@@ -198,6 +200,7 @@ public final class GameHandler implements StageHandler {
 
   public GameHandler(GameContext inputCtx, org.jfzr.admin.SqliteWriteBatchEngine lane) {
     this.endgameLane = lane;
+    this.villagePositions = VillagePositionStream.configured(inputCtx);
     this.ctx = inputCtx;
     this.features = inputCtx.features();
     this.inventoryActions = new InventoryActions(inputCtx);
@@ -400,6 +403,9 @@ public final class GameHandler implements StageHandler {
       clientSession.stageRoom().combat().observeMotion(clientSession, packet);
     }
     VillageReturnSync.notePosition(clientSession, packet);
+    if (villagePositions != null && org.jfzr.protocol.LootPositionCodec.supports(packet.opcode())) {
+      villagePositions.changed(clientSession);
+    }
     if (aoi != null) {
       aoi.update(clientSession);
     }
@@ -2239,17 +2245,8 @@ public final class GameHandler implements StageHandler {
                         currentCharacter,
                         currentClientSession.villageEntry()),
                     currentScene));
-            entries.add(
-                Map.of(
-                    "Value",
-                    Map.of(
-                        "Serial",
-                        Integer.toUnsignedLong(currentClientSession.playerSerial()),
-                        "Direction",
-                        Map.<String, Float>of("X", currentFloatArray[0], "Z", currentFloatArray[2]),
-                        "Position",
-                        Map.<String, Float>of(
-                            "X", floatArray[0], "Y", floatArray[1], "Z", floatArray[2]))));
+            entries.add(VillagePositionStream.entry(scene.actorSerial(), floatArray, currentFloatArray));
+            subscribePosition(clientSession, currentClientSession, scene, floatArray, currentFloatArray);
           }
         }
       }
@@ -2259,6 +2256,13 @@ public final class GameHandler implements StageHandler {
       this.ctx.sendPacket(
           clientSession,
           new Packet(3872, StageLifecycleNativeCodec.encode(3872, Map.of("Positions", entries))));
+    }
+  }
+
+  private void subscribePosition(
+      Session viewer, Session actor, RoleBusinessFrames.Scene scene, float[] position, float[] direction) {
+    if (villagePositions != null) {
+      villagePositions.introduced(viewer, actor, scene, position, direction);
     }
   }
 
@@ -3052,6 +3056,9 @@ public final class GameHandler implements StageHandler {
 
   @Override
   public void onDisconnect(Session clientSession) {
+    if (villagePositions != null && clientSession != null) {
+      villagePositions.forget(clientSession);
+    }
     if (aoi != null && clientSession != null) {
       aoi.forget(clientSession);
     }
