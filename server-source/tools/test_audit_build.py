@@ -1,11 +1,14 @@
 """Regression for interrupted publication and removed resources, independent of game data."""
 
 import importlib.util
+import errno
+import os
+import subprocess
+import sys
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
-from unittest import mock
 import zipfile
 
 SPEC = importlib.util.spec_from_file_location(
@@ -38,14 +41,66 @@ class Packaging(unittest.TestCase):
                         self.assertNotIn("removed.txt", z.namelist())
                         self.assertIsNone(z.testzip())
             before = jar.read_bytes()
-            with mock.patch.object(
-                zipfile.ZipFile, "write", side_effect=OSError("simulated disk failure")
-            ):
-                with self.assertRaises(OSError):
-                    build.publish_jar(cls, res, jar, None)
-            self.assertEqual(jar.read_bytes(), before)
-            self.assertFalse(list(root.glob(".jar-stage-*")))
+            # The Python ZIP backend writes a manifest, then rejects a genuinely unrepresentable date.
+            stale = res / "z-before-zip-era.txt"
+            stale.write_bytes(b"source with original time")
+            os.utime(stale, (250_000_000, 250_000_000))
+            with self.assertRaisesRegex(ValueError, "1980"):
+                build.publish_jar(cls, res, jar, None)
+            self.assert_unchanged(root, jar, before)
+            stale.unlink()
+            # A path collision fails in the staging copy on every platform.
+            (res / "pkg").write_bytes(b"not a directory")
+            (cls / "pkg").mkdir()
+            (cls / "pkg" / "Actual.class").write_bytes(b"conflict")
+            with self.assertRaises(OSError):
+                build.publish_jar(cls, res, jar, None)
+            self.assert_unchanged(root, jar, before)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux per-child file limit")
+    def test_jar_write_exceeds_actual_file_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            classes = root / "classes"
+            classes.mkdir()
+            resources = root / "resources"
+            resources.mkdir()
+            (classes / "Ok.class").write_bytes(b"ok")
+            jar = root / "output.jar"
+            build.publish_jar(classes, resources, jar, None)
+            before = jar.read_bytes()
+            for n in range(96):
+                (resources / f"item-{n}.txt").write_bytes(b"one entry")
+            command = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--limited-jar"]
+            run = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=20)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout.strip(), "candidate exceeded 4096 bytes")
+            self.assert_unchanged(root, jar, before)
+
+    def assert_unchanged(self, root, jar, before):
+        self.assertEqual(jar.read_bytes(), before)
+        self.assertFalse(list(root.glob(".jar-stage-*")))
+
+
+def limited_jar():
+    import resource
+    import signal
+
+    # Affects only this short-lived test child. Every individual staging file is under 4096 bytes.
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+    try:
+        build.publish_jar(Path("classes"), Path("resources"), Path("output.jar"), None)
+    except OSError as error:
+        if error.errno != errno.EFBIG:
+            raise
+        print("candidate exceeded 4096 bytes")
+        return
+    raise AssertionError("Unenforced file budget")
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["--limited-jar"]:
+        limited_jar()
+    else:
+        unittest.main()

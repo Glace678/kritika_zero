@@ -9,7 +9,8 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
-from unittest import mock
+
+from jdk_discovery_probe import diagnostic
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -63,14 +64,10 @@ class OfflineTools(unittest.TestCase):
         self.assertIn("records=3 lengthMismatch=2", command.stdout)
 
     def test_missing_native_feature_compiler_message(self):
-        import p4_feature_completion_e2e as feature
-
-        with (
-            mock.patch.object(feature, "find_java", return_value=str(self.root / "bin" / "java")),
-            mock.patch.dict(os.environ, {"PATH": "", "JAVA_HOME": ""}),
-        ):
-            with self.assertRaisesRegex(ValueError, "JDK includes javac"):
-                feature.compile_helper(None)
+        kind, detail = diagnostic(self.root, "feature")
+        self.assertEqual(kind, "ValueError")
+        self.assertIn("JDK includes javac", detail)
+        self.assertFalse((self.root / "test-classes").exists())
 
     def test_windows_rotate_logs_wrapper(self):
         if os.name != "nt":
