@@ -11,6 +11,8 @@ from zenith_anti_shortcut_gatekeeper import digest, fingerprint, read_json
 from zenith_checkpoint import require, verify_lint
 from zenith_source_audit import LANGUAGES, PRODUCTION
 from zenith_hot_profiles import profile
+from zenith_ktssr_profile import profile as ktssr_profile
+from zenith_wal_profile import profile as wal_profile
 from zenith_windows_imports import inspect
 
 
@@ -78,7 +80,7 @@ def compatibility(snapshot):
     return builds
 
 
-def create(snapshot, recheck, out, inventory=None):
+def create(snapshot, recheck, out, inventory=None, jar=None, software_ktssr=False):
     sources = {s: fingerprint(snapshot / s) for s in ("server", "client")}
     replay = read_json(recheck / "checkpoint.json")
     require(sources == replay["source"], "unrelated check")
@@ -97,6 +99,16 @@ def create(snapshot, recheck, out, inventory=None):
         require(not (extra.keys() & runs.keys()), "would overwrite a timing")
         runs.update(extra)
         timing_proof.update(raw)
+    if jar is not None:
+        extra, raw = wal_profile(snapshot / "server", out.resolve() / "wal", jar.resolve(strict=True), replay)
+        require(not (extra.keys() & runs.keys()), "would overwrite WAL timing")
+        runs.update(extra)
+        timing_proof.update(raw)
+    if software_ktssr:
+        extra, raw = ktssr_profile(snapshot / "client", out.resolve() / "ktssr")
+        require(not (extra.keys() & runs.keys()), "would overwrite KTSSR timing")
+        runs.update(extra)
+        timing_proof.update(raw)
     build_index(out, "timings", sources, runs, timing_proof)
     require(sources == {s: fingerprint(snapshot / s) for s in sources}, "snapshot changed")
 
@@ -108,8 +120,11 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--inventory", type=Path,
                         help="Build and run trusted local CHD and mixer sources against a private inventory.")
+    parser.add_argument("--jar", type=Path, help="Run three private write/checkpoint trials on the pinned JAR.")
+    parser.add_argument("--software-ktssr", action="store_true",
+                        help="Render 720p and 1080p inputs at 4K with EGL software; not GPU performance.")
     args = parser.parse_args()
-    create(args.snapshot.resolve(), args.recheck, args.output, args.inventory)
+    create(args.snapshot.resolve(), args.recheck, args.output, args.inventory, args.jar, args.software_ktssr)
 
 
 if __name__ == "__main__":
