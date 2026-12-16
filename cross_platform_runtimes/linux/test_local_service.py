@@ -1,6 +1,6 @@
 # 【模块职责】验证 Linux 本地部署计划拒绝越权参数与已有目录。
-# 【上游入口与下游输出】使用合成路径和内存计划，只验证端口、路径、参数及模板。
-# 【线程模型与不变量】不启动 JVM，不建目录，不打开网络，不接触真实保存。
+# 【上游入口与下游输出】对真实临时归档、空数据和只读文件验证输入边界；服务实跑另见 system_smoke.py。
+# 【线程模型与不变量】只在独立临时目录写合成测试文件，不启动 JVM、不联网、不读取存档。
 # 【安全修改指南】端口与数据库必须继续由内部模板固定，不能加透传选项。
 
 import contextlib
@@ -10,7 +10,7 @@ import io
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+import tempfile
 
 import local_service as service
 
@@ -58,12 +58,9 @@ class PlanTests(unittest.TestCase):
         self.assertNotIn("[Install]", result)
 
     def test_exec_does_not_inherit_jvm_or_control_environment(self):
-        plan = (Path("/jdk/bin/java"), Path("/dist"), Path("/artifact/build/server.jar"),
-                Path("/runtime"), (21200, 21201, 21202), Path("/fixture/static-only.db"),
-                Path("/fixture/Resource"))
+        files = [Path(name) for name in ("/jdk/bin/java", "/dist", "/artifact/build/server.jar", "/runtime")]
         for mode in ("schema", "serve"):
-            execve = self.mock_launch(mode, plan)
-            _, argv, environment = execve.call_args.args
+            argv, environment = service.jvm_plan(mode, *files)
             self.assertEqual(argv.count("org.jfzr.ServerEntry"), 1)
             self.assertEqual(argv[argv.index("-cp") + 1].split(":")[0], "/artifact/build/server.jar")
             self.assertNotIn("/dist/app/server.jar", argv[argv.index("-cp") + 1])
@@ -72,64 +69,79 @@ class PlanTests(unittest.TestCase):
             self.assertFalse(any("admin" in flag or "control" in flag for flag in argv))
 
     def test_source_build_jar_fingerprint_and_entrypoint(self):
-        jar = Path("/fixture/build/server.jar")
-        body = io.BytesIO()
-        with zipfile.ZipFile(body, "w") as archive:
-            archive.writestr("META-INF/MANIFEST.MF", "Main-Class: org.jfzr.ServerEntry\n")
-            archive.writestr("org/jfzr/Bootstrap.class", b"fixture bytes")
-        raw = body.getvalue()
-        good = hashlib.sha256(raw).hexdigest()
-        open_zip = zipfile.ZipFile
-        opener = patch("local_service.Path.open", side_effect=lambda *_: io.BytesIO(raw))
-        with patch("local_service.existing"), opener:
-            with patch("local_service.zipfile.ZipFile", wraps=zipfile.ZipFile) as constructor:
-                constructor.side_effect = lambda _: open_zip(io.BytesIO(raw))
-                service.verify_source_jar(jar, good)
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            jar = root / "build/server.jar"
+            jar.parent.mkdir()
+            with zipfile.ZipFile(jar, "x") as archive:
+                archive.writestr("META-INF/MANIFEST.MF", "Main-Class: org.jfzr.ServerEntry\n")
+                archive.writestr("org/jfzr/Bootstrap.class", b"archive shape only")
+            good = hashlib.sha256(jar.read_bytes()).hexdigest()
+            service.verify_source_jar(jar, good)
             with self.assertRaisesRegex(ValueError, "mismatch"):
                 service.verify_source_jar(jar, "0" * 64)
-        with patch("local_service.existing"):
             with self.assertRaisesRegex(ValueError, "historical"):
                 service.verify_source_jar(jar, service.HISTORICAL_JAR)
+            moved = root / "app/server.jar"
+            moved.parent.mkdir()
+            jar.rename(moved)
             with self.assertRaisesRegex(ValueError, "source build"):
-                service.verify_source_jar(Path("/fixture/app/server.jar"), good)
+                service.verify_source_jar(moved, good)
 
     def test_catalog_constraints(self):
-        path = Path("/fixture/static-only.db")
-        with self.assertRaisesRegex(ValueError, "static catalog"):
-            service.read_seed(Path("/fixture/jfzr.db"))
-        metadata = SimpleNamespace(st_mode=0o100600, st_size=service.CATALOG_BYTES)
-        with patch("local_service.existing"), patch("local_service.Path.stat", return_value=metadata):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            path = root / "static-only.db"
+            with self.assertRaisesRegex(ValueError, "static catalog"):
+                service.read_seed(root / "jfzr.db")
+            with path.open("xb") as handle:
+                handle.truncate(service.CATALOG_BYTES)
+            path.chmod(0o600)
             with self.assertRaisesRegex(ValueError, "read-only"):
                 service.read_seed(path)
-        with patch("local_service.shutil.disk_usage", return_value=SimpleNamespace(free=service.CATALOG_BYTES)):
-            with self.assertRaisesRegex(ValueError, "space"):
-                service.staging_capacity(Path("/runtime"))
+            path.chmod(0o400)
+            (root / "static-only.db-wal").touch()
+            with self.assertRaisesRegex(ValueError, "closed"):
+                service.read_seed(path)
+        floor = service.CATALOG_BYTES + (512 << 20)
+        with self.assertRaisesRegex(ValueError, "space"):
+            service.check_capacity(floor - 1)
+        service.check_capacity(floor)
 
     def test_incomplete_resources_are_not_a_schema_seed(self):
-        with self.assertRaisesRegex(ValueError, "independent"):
-            service.verify_resources(Path("/fixture/Resource"), Path("/fixture/Resource/unsafe"))
-        with patch("local_service.existing"), patch("local_service.Path.iterdir", return_value=[]):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve() / "Resource"
+            root.mkdir()
+            with self.assertRaisesRegex(ValueError, "independent"):
+                service.verify_resources(root, root / "nested")
             with self.assertRaisesRegex(ValueError, "incomplete"):
-                service.resource_paths(Path("/fixture/Resource"))
-        with patch("local_service.resource_paths", return_value={}):
+                service.resource_paths(root)
+            for i in range(89):
+                (root / str(i)).mkdir()
+            for i in range(1392):
+                target = root / str(i % 89) / (str(i) + ".xml")
+                target.touch(mode=0o400, exist_ok=False)
+            self.assertEqual(len(service.resource_paths(root)), 1392)
             with self.assertRaisesRegex(ValueError, "digest"):
-                service.verify_resources(Path("/fixture/Resource"), Path("/separate"))
+                service.verify_resources(root, root.parent / "outside")
 
     def test_catalog_short_or_corrupted(self):
-        with patch("local_service.staging_capacity"), patch("local_service.CATALOG_BYTES", 4):
-            for content in (b"abc", b"abcd", b"abcde"):
-                opens = [io.BytesIO(content), io.BytesIO()]
-                with patch("local_service.Path.open", side_effect=opens):
-                    with self.assertRaisesRegex(ValueError, "catalog"):
-                        service.install_seed(Path("/fixture/static-only.db"), Path("/runtime/result"))
-
-    def mock_launch(self, mode, plan):
-        with patch("local_service.os.umask"), patch("local_service.Path.mkdir"):
-            with patch("local_service.Path.open"), patch("local_service.os.chdir"):
-                with patch("local_service.os.execve") as execve, patch("local_service.install_seed") as seed:
-                    service.launch(mode, plan)
-                    seed.assert_called_once_with(plan[-2], Path("/runtime/state/local.sqlite"))
-        return execve
+        expected = b"ABCD"
+        digest = hashlib.sha256(expected).hexdigest()
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            source = root / "source"
+            for index, content in enumerate((b"ABC", b"ABCDx", b"XYZW")):
+                source.write_bytes(content)
+                with self.assertRaisesRegex(ValueError, "catalog"):
+                    service.write_catalog(source, root / str(index), len(expected), digest)
+            source.write_bytes(expected)
+            destination = root / "verified"
+            service.write_catalog(source, destination, len(expected), digest)
+            self.assertEqual(destination.read_bytes(), expected)
+            with self.assertRaises(FileExistsError):
+                service.write_catalog(source, destination, len(expected), digest)
+            self.assertEqual(destination.read_bytes(), expected)
 
 
 if __name__ == "__main__":

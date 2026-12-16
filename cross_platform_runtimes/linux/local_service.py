@@ -278,16 +278,19 @@ def read_seed(path):
     return path
 
 
-def staging_capacity(parent):
-    if shutil.disk_usage(parent).free < CATALOG_BYTES + (512 << 20):
+def check_capacity(free_bytes):
+    if free_bytes < CATALOG_BYTES + (512 << 20):
         raise ValueError("insufficient space for a catalog copy and its working journal")
 
 
-def install_seed(seed, destination):
-    staging_capacity(destination.parent)
+def staging_capacity(parent):
+    check_capacity(shutil.disk_usage(parent).free)
+
+
+def write_catalog(seed, destination, size, digest):
     checksum = hashlib.sha256()
     with seed.open("rb") as source, destination.open("xb") as target:
-        remaining = CATALOG_BYTES
+        remaining = size
         while remaining:
             block = source.read(min(1 << 20, remaining))
             if not block:
@@ -295,13 +298,18 @@ def install_seed(seed, destination):
             remaining -= len(block)
             target.write(block)
             checksum.update(block)
-        if source.read(1) or checksum.hexdigest() != CATALOG_SHA256:
+        if source.read(1) or checksum.hexdigest() != digest:
             raise ValueError("static catalog changed while preparing the working copy")
         target.flush()
         os.fsync(target.fileno())
     with destination.open("rb") as copy:
-        if hashlib.file_digest(copy, "sha256").hexdigest() != CATALOG_SHA256:
+        if hashlib.file_digest(copy, "sha256").hexdigest() != digest:
             raise ValueError("catalog was not copied intact")
+
+
+def install_seed(seed, destination):
+    staging_capacity(destination.parent)
+    write_catalog(seed, destination, CATALOG_BYTES, CATALOG_SHA256)
 
 
 def make_plan(args):
@@ -340,6 +348,20 @@ def unit(args):
     return "\n".join(lines)
 
 
+def jvm_plan(mode, java, root, jar, work):
+    jars = [str(jar)]
+    jars.extend(str(root / name) for name in BUNDLE_SHA256 if name.endswith(".jar"))
+    command = [str(java), "-Xms32m", "-Xmx256m", "-XX:ActiveProcessorCount=1",
+               "-Djava.io.tmpdir=tmp", "-Duser.home=" + str(work / "home"),
+               "-Djfzr.config=local.properties", "-Djfzr.log.dir=logs",
+               "-cp", os.pathsep.join(jars), ENTRY]
+    if mode == "schema":
+        command.append("--schema-only")
+    environment = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
+                   "HOME": str(work / "home"), "TMPDIR": str(work / "tmp")}
+    return command, environment
+
+
 def launch(mode, plan):
     java, root, jar, work, ports, seed, resources = plan
     os.umask(0o077)
@@ -351,16 +373,7 @@ def launch(mode, plan):
     with config.open("x", encoding="utf-8") as output:
         output.write(properties(ports, resources))
     os.chdir(work)
-    jars = [str(jar)]
-    jars.extend(str(root / name) for name in BUNDLE_SHA256 if name.endswith(".jar"))
-    command = [str(java), "-Xms32m", "-Xmx256m", "-XX:ActiveProcessorCount=1",
-               "-Djava.io.tmpdir=tmp", "-Duser.home=" + str(work / "home"),
-               "-Djfzr.config=local.properties", "-Djfzr.log.dir=logs",
-               "-cp", os.pathsep.join(jars), ENTRY]
-    if mode == "schema":
-        command.append("--schema-only")
-    environment = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
-                   "HOME": str(work / "home"), "TMPDIR": str(work / "tmp")}
+    command, environment = jvm_plan(mode, java, root, jar, work)
     os.execve(java, command, environment)
 
 

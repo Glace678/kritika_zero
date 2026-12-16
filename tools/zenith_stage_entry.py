@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "server-source/src/test/java/org/jfzr/game"
 STATIC = "org.jfzr.game.StageEntryIndexRegression"
 FRAMES = "org.jfzr.game.StageEntryFramesRegression"
+LICENSE = "org.jfzr.game.ZenithLicenseBoundary"
 SERIES = {
     "original": 128, "sql_scaled_fresh": 256, "sql_fixed_fresh": 256,
     "sql_emit": 64, "sql_admit_emit": 64,
@@ -61,6 +62,20 @@ def prepare(args, work):
         db.execute("INSERT INTO stage_isolated_entry VALUES (1)")
         db.commit()
     return target
+
+
+def check_licenses(classes, libs, output, work):
+    # 单独的空目录和空库，不继承角色夹具，也不从命令行接收存档路径。
+    command = [
+        "java", "-ea", "-Xms256m", "-Xmx768m", "-XX:ActiveProcessorCount=2",
+        "-Djava.io.tmpdir=" + str(work), "-Djfzr.log.dir=" + str(work / "logs"),
+        "-cp", os.pathsep.join((str(classes), libs)), LICENSE,
+    ]
+    result = output / "licenses.log"
+    with result.open("xb") as log:
+        subprocess.run(command, cwd=work, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60)
+    receipt = lines(result, "ZENITH_LICENSE_BOUNDARY")
+    check(receipt == ["ZENITH_LICENSE_BOUNDARY plain=1 netty=1"], "license coverage missing")
 
 
 def execute(args, classes, libs, output, work):
@@ -106,7 +121,8 @@ def collect(output, results):
         pids.add(int(pid))
         results[label].append(dict(pid=int(pid), samples_ns=samples, percentiles_ns=quantiles(samples)))
     check(len(pids) == 1 and int(run) not in pids, "expected one fresh measurement process")
-    return dict(index_pid=int(run), stages=int(stages), sectors=int(sectors), build_ns=int(time),
+    return dict(license_plain=True, license_loop=True,
+                index_pid=int(run), stages=int(stages), sectors=int(sectors), build_ns=int(time),
                 static_pairs=fixed, random_rejected=random, no_implicit_level=scaled,
                 statement_hits=dict(statements), closed_after_decision=True)
 
@@ -122,7 +138,7 @@ def main():
     classes = work / "classes"
     classes.mkdir()
     libs = os.pathsep.join((str(args.jar.resolve(strict=True)), str(ROOT / "app/lib/*")))
-    tests = [TESTS / (name.rsplit(".", 1)[-1] + ".java") for name in (STATIC, FRAMES)]
+    tests = [TESTS / (name.rsplit(".", 1)[-1] + ".java") for name in (STATIC, FRAMES, LICENSE)]
     compile_args = ["javac", "--release", "21", "-encoding", "UTF-8", "-cp", libs, "-d", str(classes)]
     with (work / "compile.log").open("xb") as log:
         subprocess.run([*compile_args, *map(str, tests)], cwd=work, check=True, stdout=log,
@@ -133,6 +149,8 @@ def main():
     for i in range(3):
         out = work / f"trial-{i + 1}"
         out.mkdir()
+        with tempfile.TemporaryDirectory(dir=out) as folder:
+            check_licenses(classes, libs, out, Path(folder))
         with tempfile.TemporaryDirectory(dir=out) as folder:
             execute(args, classes, libs, out, Path(folder))
         rounds.append(collect(out, results))

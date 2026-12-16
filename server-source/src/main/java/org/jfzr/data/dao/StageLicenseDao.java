@@ -111,17 +111,19 @@ public final class StageLicenseDao {
                       + " FROM StageInfo s JOIN stage_difficulty_rule r ON r.stage_id=s.Id"
                       + " JOIN stage_difficulty_enum e ON e.name=r.difficulty WHERE"
                       + " s.row_id=(SELECT MIN(s2.row_id) FROM StageInfo s2 WHERE s2.Id=s.Id)"
-                      + " AND s.StageType='STAGE' ORDER BY s.row_id,e.wire_value"); ) {
+                      + " AND s.StageType='STAGE' AND s.MinimumLevelToGetLicense IS NOT NULL"
+                      + " ORDER BY s.row_id,e.wire_value"); ) {
         HashSet members = new HashSet();
 
         while (rows2.next()) {
+          // The MIN(row_id) choice still includes rows with a NULL level. Never promote a later duplicate.
+          int currentPositive = positive(rows2.getString(2));
+          if (currentPositive < 0 || number < currentPositive) {
+            continue;
+          }
           String currentText = rows2.getString(1);
-          String localText = rows2.getString(2);
-          int currentPositive = positive(localText);
           boolean allDifficulties = Boolean.parseBoolean(rows2.getString(3));
-          if (currentPositive >= 0
-              && number >= currentPositive
-              && (allDifficulties || members.add(currentText))) {
+          if (allDifficulties || members.add(currentText)) {
             currentEntries.add(
                 new String[] {currentText, rows2.getString(4), "LEVEL:" + currentPositive});
           }
