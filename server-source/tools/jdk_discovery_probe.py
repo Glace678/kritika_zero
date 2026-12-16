@@ -1,3 +1,7 @@
+# 【模块职责】在隔离解释器内复现仅安装 Java 运行时、没有 javac 的编译器发现路径。
+# 【上游入口与下游输出】功能与传输回归通过 diagnostic 调用，只返回真实发现和编译预检结果。
+# 【线程模型与不变量】每次使用独立临时目录；仅子进程切换 PATH，不启动 Java 或游戏服务。
+# 【安全修改指南（供人类与轻量 AI 阅读）】保留生产查找函数和运行时目录校验，不能改成固定结论。
 """Reproduce a runtime-only installation in a disposable interpreter without changing the host PATH.
 
 Only discovery and compiler preflight are called. Neither a Java child nor a game service is launched.

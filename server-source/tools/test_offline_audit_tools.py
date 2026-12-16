@@ -1,3 +1,7 @@
+# 【模块职责】核对 SQLite 只读检查、日志长度诊断、缺编译器提示和 Windows 轮转入口。
+# 【上游入口与下游输出】命令行运行，验证工具返回值与诊断，不启动线上服务。
+# 【线程模型与不变量】每例只用独立临时库与合成日志；未运行的平台用例必须显式跳过。
+# 【安全修改指南（供人类与轻量 AI 阅读）】缺失库不得被创建，保留预检错误提示与原件保护断言。
 """Offline diagnostics: use only temporary, synthetic log and SQLite fixtures."""
 
 from contextlib import closing

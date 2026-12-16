@@ -1,3 +1,7 @@
+# 【模块职责】检查归档只包含当前输入，写入中断不能替换旧包或遗留半成品。
+# 【上游入口与下游输出】直接运行本文件，核对归档成员、CRC、替换前后字节和暂存文件。
+# 【线程模型与不变量】夹具只写独立临时目录；限制文件大小只对子进程生效。
+# 【安全修改指南（供人类与轻量 AI 阅读）】保留过早时间戳、同名目录与实际写入超额三条失败路径。
 """Regression for interrupted publication and removed resources, independent of game data."""
 
 import importlib.util
