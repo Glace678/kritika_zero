@@ -2,7 +2,7 @@
 # 【上游入口与下游输出】zenith_stages_binary 提供顺序事件，zenith_stages_verify 对照 Java 的图边和分层。
 # 【线程模型与不变量】单进程只读，所有扇区先完成生产者分层再核对门端点，输出仅留必要标识和计数。
 # 【安全修改指南（供人类与轻量 AI 阅读）】禁止因门缺失、循环或外部生产者而删记录；结构比对不是实机通关。
-from collections import Counter
+from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 
@@ -94,26 +94,12 @@ class Trace:
         return not rule["threshold"] or any(actor in known for actor in rule["targets"])
 
     def finish(self):
-        rules = self.area["rules"]
-        todo = {row["node"]: row for row in rules}
-        if len(todo) != sum(self.area["groups"]):
-            raise ValueError("Incorrect native trigger identities")
-        known = {actor: None for actor in self.producers[None]}
-        complete = set()
-        while todo:
-            layer = [key for key, row in todo.items() if self.unlocked(row, known, complete)]
-            if not layer:
-                self.area["blocked"] = list(todo)
-                break
-            for key in layer:
-                self.link(todo.pop(key), known)
-            self.area["layers"].append(layer)
-            complete.update(layer)
-            for key in layer:
-                for actor in self.producers[key]:
-                    known.setdefault(actor, key)
-        for rule in todo.values():
-            self.link(rule, known)
+        frontier = DependencyFrontier(self.area, self.producers)
+        for layer in frontier.batches():
+            for row in layer:
+                self.link(row, frontier.known)
+        for row in frontier.pending.values():
+            self.link(row, frontier.known)
 
     def link(self, rule, known):
         if len(rule["pool_sizes"]) != rule["pool_count"]:
@@ -133,6 +119,64 @@ class Trace:
     def edge(self, source, before, after, actor, kill):
         self.area["edges"].append(dict(source=source, producer=before or "-", consumer=after,
                                        actor_sha256=actor, kill=kill))
+
+
+class DependencyFrontier:
+    """Only new producers or sequence transitions can make a blocked rule eligible."""
+
+    def __init__(self, area, producers):
+        self.area = area
+        self.producers = producers
+        self.known = {actor: None for actor in producers[None]}
+        self.complete = set()
+        self.pending = {row["node"]: row for row in area["rules"]}
+        self.position = {node: index for index, node in enumerate(self.pending)}
+        self.follow = {}
+        self.wait = defaultdict(set)
+        expected = []
+        for group, size in enumerate(area["groups"]):
+            if size < 0 or size > len(area["rules"]) - len(expected):
+                raise ValueError("Incorrect native trigger counts")
+            expected.extend(node_key((group, i)) for i in range(size))
+        if list(self.pending) != expected or len(expected) != len(area["rules"]):
+            raise ValueError("Incorrect native trigger identities")
+        for node, rule in self.pending.items():
+            self.watch(node, rule)
+
+    def watch(self, node, rule):
+        group, offset = map(int, node.split(":"))
+        if offset:
+            self.follow[node_key((group, offset - 1))] = node
+        if rule["predecessor"] != "-":
+            self.wait[rule["predecessor"]].add(node)
+        if rule["threshold"]:
+            for actor in rule["targets"]:
+                self.wait[actor].add(node)
+
+    def released(self, layer):
+        candidates = set()
+        self.complete.update(layer)
+        for key in layer:
+            if key in self.follow:
+                candidates.add(self.follow[key])
+            for actor in self.producers[key]:
+                if actor not in self.known:
+                    self.known[actor] = key
+                    candidates.update(self.wait.pop(actor, ()))
+        active = (key for key in candidates if key in self.pending)
+        return sorted(active, key=self.position.get)
+
+    def batches(self):
+        candidates = list(self.pending)
+        while candidates:
+            layer = [k for k in candidates if Trace.unlocked(self.pending[k], self.known, self.complete)]
+            if not layer:
+                break
+            # Each consumer sees only the preceding layer. Equal-depth aliases prefer corpus order.
+            self.area["layers"].append(layer)
+            yield [self.pending.pop(key) for key in layer]
+            candidates = self.released(layer)
+        self.area["blocked"] = list(self.pending)
 
 
 def graph_rows(graph):
