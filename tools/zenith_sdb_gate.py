@@ -16,11 +16,55 @@ from struct import Struct, iter_unpack
 import time
 
 
+from zenith_sdb_command import read_command
+
+
 TWO = (("Hash", "INTEGER", 1), ("SerializedBinary", "BLOB", 0))
 THREE = TWO + (("ClassId", "TEXT", 0),)
 EXTRA = {"ActionList", "ActionCommandList"}
-FIRST = {"ItemGrade", "SoundRuntimeEffects", "CinematicDialogInfo", "QuestList",
-         "SubMissionInfo", "NpcList", "SpecialTimeAttackInfo"}
+# 已逐表确认第一个带终止符的 UTF-16 字段。表名明确列入；新表不沿用其他表的推断。
+FIRST = {
+    "AdditionalStatusDeltaInfo", "AdditionalUnsealItemTypes", "ArmorGaugeInfo",
+    "AvatarDyePaletteInfo", "AvatarUpgradeInfo", "BindChangeInfo", "BuffFloorInfo", "BuffList",
+    "CapturePresetInfo", "CashOptionList", "CashOptionTableList", "CashShopCouponInfo",
+    "CategoryDropInfo", "ChangeHpInfo", "ChapterInfo", "CinematicDialogInfo", "ClassChangeItemInfo",
+    "ClassList", "ContractTableInfo", "DpsRankStageGroupInfo", "EnchantActiveTitleCombineInfo",
+    "EnchantArtifactCombineInfo", "EnchantAvatarCombineInfo", "EnchantAvatarEnhanceInfo",
+    "EnchantBlueCrystalCombineInfo", "EnchantCombineInfo", "EnchantCrestCombineInfo",
+    "EnchantEmblemCombineInfo", "EnchantEssenceCombineInfo", "EnchantEventAvatarCombineInfo",
+    "EnchantInfoList", "EnchantPetCombineInfo", "EnchantPetEquipmentCombineInfo",
+    "EnchantRedCrystalCombineInfo", "EnchantSoulCombineInfo", "EnchantTransformCombineInfo",
+    "EnhanceItemPotentialInfo", "EnhanceTableInfoList", "EquipmentSetInfoList", "EssenceInfoList",
+    "EventIntrusion", "EventMissionGroupInfo", "EventOptionGroupInfoList", "EventOptionInfoList",
+    "FixedIdentifyOptionInfo", "FixedNpcList", "FootprintEffects", "ForceInfo_KR",
+    "ForceOptionInfo_KR", "GeneralEffectList", "GradedRewardInfo", "GuildSiegeZoneInfo",
+    "ImprintingMakeInfo", "ImprintingSetInfo", "InteractiveNpcList", "IntrusionNpcGroupInfo",
+    "IntrusionStageDropInfo", "ItemBundleDropInfo", "ItemCooldownList", "ItemDisassemblyInfo",
+    "ItemDropSoundEffectOverrideByGrade", "ItemExchangeInfo", "ItemGrade", "ItemGrowthRatesInfo",
+    "ItemOptionNames", "ItemPackageInfoList", "ItemSoundCategory", "JewelCategoryInfo", "JewelInfo",
+    "LimitedNpcShopItemInfo", "MapRenderQuestInfo", "MapRenderTimeInfo", "MasteryStatusInfo",
+    "NpcDropInfoList", "NpcFootprintEffects", "NpcList", "OutlineInfo", "PetCategoryInfo", "PetInfo",
+    "PopupItemInfo", "ProjectileList", "ProjectileOverrideByTag", "QuestList", "QuizInfo",
+    "QuizTableInfo", "RaceList", "RandomEnhanceInfo", "RandomStageInfo", "RankList", "RegionList",
+    "RemoveQuestRewardInfo", "RequiredMaterialCountInfoList", "RoleCombatInfo", "ShopInfoList",
+    "SkillList", "SkillPointInfo", "SkillTooltipList", "SoulCategorySetList", "SoulList",
+    "SoundRuntimeEffects", "SpecialTimeAttackInfo", "StageDifficultySettingList", "StarEngraveInfo",
+    "StatusDeltaInfo", "StepLevelStageInfo", "SubMissionInfo", "TalismanInfo", "TitleConditionInfo",
+    "TitleGroupInfo", "TitleInfo", "TitleSubGroupInfo", "TitleSubGroupStepRewardInfo",
+    "ToughnessGaugeInfo", "UpgradeInfoList", "ValuationInfo", "VisualRuntimeEffects",
+}
+PREFIXES = {
+    "ImageBookInfo": "page_list_ending_with_id",
+    "IdentifyOptionList": "equipment_grade_part_category",
+    "ItemOptionList": "equipment_grade_part_category",
+    "FishingDropRuleInfos": "fishing_rule_bait_grade_table",
+    "FishingDropRuleExtraInfos": "fishing_extra_bait_grade",
+    "ItemList": "item_prefixed_sdbm",
+    "StaticEventInfoList": "order_prefixed_sdbm",
+    "TutorialInfo": "attempt_prefixed_sdbm",
+    "CameraMoveInfo": "camera_second_sdbm",
+    "statusIncreaseRateByPlayerCount": "difficulty_count_sdbm",
+}
 U32 = Struct("<I")
 I64 = Struct("<q")
 F64 = Struct("<d")
@@ -149,31 +193,104 @@ def contract(table):
     if table == "ActionList":
         return "class_plus_action_sdbm"
     if table == "ActionCommandList":
-        return "class_plus_prefix_observed"
-    return "unknown"
+        return "class_plus_command_sdbm"
+    return PREFIXES.get(table, "unknown")
 
 
-def compound(kind, key, blob, owner):
-    need(type(owner) is str and owner, "Missing independent ClassId column")
-    suffix, _ = identity(blob, allow_empty=True)
+def compound(kind, key, blob, owner, summary=None):
+    need(type(owner) is str and owner and "\0" not in owner, "Invalid independent ClassId column")
+    if kind == "class_plus_command_sdbm":
+        suffix, values = read_command(blob)
+        if summary is not None:
+            for metric, amount in values.items():
+                bump(summary, metric, amount)
+    else:
+        need(kind == "class_plus_action_sdbm", "Unknown action key")
+        suffix, _ = identity(blob, allow_empty=True)
     if sdbm(owner + suffix) != key:
         return "mismatch"
-    if kind == "class_plus_prefix_observed":
-        return "composite_candidate" if suffix else "composite_empty_suffix_candidate"
     return "composite_sdbm_valid" if suffix else "composite_sdbm_empty_suffix_valid"
 
 
-def key_proof(kind, key, blob, stage_keys, trailing=()):
+# 这些多段标识的表头字段并非原始 XML 的书写顺序。明确使用已验证的 ASCII 小写键，
+# 不推断非 ASCII 地区规则、空首段或其他表的格式。
+LOWER_ORDER = {
+    "equipment_grade_part_category": (1, 0, 2),
+    "fishing_rule_bait_grade_table": (0, 1, 2, 3),
+    "fishing_extra_bait_grade": (0, 1, 2),
+}
+
+
+def folded_name(kind, blob):
+    fields = []
+    offset = 0
+    order = LOWER_ORDER[kind]
+    for part in range(len(order)):
+        optional = kind == "equipment_grade_part_category" and part == 2
+        value, offset = identity(blob, offset, allow_empty=optional)
+        need(value.isascii(), "Unverified locale for case-folded key")
+        fields.append(value)
+    return "".join(fields[i] for i in order).lower()
+
+
+def book_identity(blob):
+    # 同一张封面可以用于不同图鉴；键取整本最后的 Id，不能取第一页的 Title。
+    size, pos = take(blob, 0, 4)
+    count = U32.unpack(size)[0]
+    need(0 < count <= 65536, "Unsupported number of pages")
+    seen = set()
+    for _ in range(count):
+        raw, pos = take(blob, pos, 4)
+        number = U32.unpack(raw)[0]
+        need(0 < number < 2**31 and number not in seen, "Missing or duplicate page number")
+        seen.add(number)
+        for _ in range(3):
+            _, pos = identity(blob, pos)
+    key, pos = identity(blob, pos)
+    need(not any(blob[pos:]), "Unrecognized data after book Id")
+    return key
+
+
+def identity_for(kind, blob):
+    if kind == "page_list_ending_with_id":
+        return book_identity(blob)
+    if kind in LOWER_ORDER:
+        return folded_name(kind, blob)
+    if kind == "direct_string_sdbm":
+        return identity(blob)[0]
+    if kind == "second_string_sdbm":
+        return stage_name(blob)
+    if kind == "item_prefixed_sdbm":
+        # 前两字节随条目类别变化，不是名称长度的一部分。保留原值，不推断它的业务语义。
+        return identity(blob, 2)[0]
+    if kind in {"order_prefixed_sdbm", "attempt_prefixed_sdbm"}:
+        return identity(blob, 4)[0]
+    if kind == "camera_second_sdbm":
+        _, offset = identity(blob)
+        reserved, offset = take(blob, offset, 2)
+        need(reserved == b"\0\0", "Unknown camera metadata prefix")
+        return identity(blob, offset)[0]
+    if kind == "difficulty_count_sdbm":
+        name, offset = identity(blob)
+        raw, _ = take(blob, offset, 4)
+        players = U32.unpack(raw)[0]
+        need(0 < players < 2**31, "Invalid number of players")
+        return name + str(players)
+    raise ValueError("No explicit SDB identity rule")
+
+
+def key_proof(kind, key, blob, stage_keys, trailing=(), body_stats=None):
     if kind == "unknown":
         return "unknown"
     try:
-        if kind in {"class_plus_action_sdbm", "class_plus_prefix_observed"}:
-            return compound(kind, key, blob, trailing[0])
+        if kind in {"class_plus_action_sdbm", "class_plus_command_sdbm"}:
+            need(len(trailing) == 1, "Missing owner field")
+            return compound(kind, key, blob, trailing[0], body_stats)
         if kind == "authored_integer_slot":
             return "integer_valid" if 1 <= key <= 32 else "mismatch"
         if kind == "verified_stage_reference_sdbm":
             return "sdbm_valid" if key in stage_keys and sdbm(stage_keys[key]) == key else "unmatched"
-        name = stage_name(blob) if kind == "second_string_sdbm" else identity(blob)[0]
+        name = identity_for(kind, blob)
         return "sdbm_valid" if sdbm(name) == key else "mismatch"
     except (UnicodeError, ValueError, TypeError):
         return "invalid_identity"
@@ -278,6 +395,8 @@ def check_table(db, name, schema, stage_keys):
     stats = {"rows": 0, "blob_bytes": 0, "roundtrip_rows": 0, "blocks": 0,
              "storage_type_counts": {}, "key_contract": kind, "key_counts": {}}
     digest = hashlib.sha256()
+    if kind == "class_plus_command_sdbm":
+        stats["command_roundtrip"] = {}
     query = "SELECT " + select_cols(schema) + " FROM " + sql_name(name) + " ORDER BY Hash"
     block, size, last_key = [], 0, None
     with closing(make_mem(schema)) as mem:
@@ -298,7 +417,9 @@ def check_table(db, name, schema, stage_keys):
             bump(stats, "blob_bytes", len(blob))
             for column, typ in zip(schema, pair[1], strict=True):
                 bump(stats["storage_type_counts"], column[0] + ":" + typ)
-            bump(stats["key_counts"], key_proof(kind, key, blob, stage_keys, row[2:len(schema)]))
+            suffix = row[2:len(schema)]
+            label = key_proof(kind, key, blob, stage_keys, suffix, stats.get("command_roundtrip"))
+            bump(stats["key_counts"], label)
             digest.update(U32.pack(weight))
             digest.update(pair[0])
         if block:
@@ -330,6 +451,23 @@ def check_file(path, baseline, stage_keys):
             "source_file_bytes": path.stat().st_size}
 
 
+def key_coverage(tables):
+    # 数字槽、候选组合和空表不能充当已按文本主键核过的行。全表与全库也不能按行数换算。
+    allowed = {"sdbm_valid", "composite_sdbm_valid", "composite_sdbm_empty_suffix_valid"}
+    verified = {}
+    pending = {}
+    for table, stats in sorted(tables.items()):
+        counts = stats["key_counts"]
+        confirmed = sum(total for label, total in counts.items() if label in allowed)
+        need(sum(counts.values()) == stats["rows"], "Unclassified SDB row")
+        if confirmed > 0:
+            verified[table] = confirmed
+        if confirmed != stats["rows"] or not confirmed:
+            pending[table] = {"rule": stats["key_contract"], "rows": stats["rows"] - confirmed}
+    return {"sdbm_rows": sum(verified.values()), "sdbm_complete_nonempty_tables": len(tables) - len(pending),
+            "pending_by_table": pending}
+
+
 def run(root, inventory):
     need(not (root / "Sdb").is_symlink(), "Static Sdb must not be a symlink")
     snapshot = json.loads(inventory.read_bytes())
@@ -349,12 +487,17 @@ def run(root, inventory):
         except (ValueError, OSError, sqlite3.Error, UnicodeError) as exc:
             failures[rel] = type(exc).__name__ + ": " + str(exc)
     tables = {name: table for entry in results.values() for name, table in entry["tables"].items()}
+    need(len(tables) == sum(len(x["tables"]) for x in results.values()), "Ambiguous table ownership")
     keys = {}
     for table in tables.values():
         for kind, count in table["key_counts"].items():
             bump(keys, kind, count)
     key_errors = sum(keys.get(k, 0) for k in ("mismatch", "unmatched", "invalid_identity"))
-    return {"key_contract_errors": key_errors, "process_id": os.getpid(), "files_expected": len(baseline),
+    identity_counts = key_coverage(tables)
+    replay = tables.get("ActionCommandList", {}).get("command_roundtrip", {})
+    return {"key_coverage": identity_counts, "key_contract_errors": key_errors,
+            "command_roundtrip": replay,
+            "process_id": os.getpid(), "files_expected": len(baseline),
             "files_read": len(results), "tables_read": len(tables),
             "rows": sum(t["rows"] for t in tables.values()),
             "roundtrip_rows": sum(t["roundtrip_rows"] for t in tables.values()),
@@ -386,6 +529,7 @@ def main():
     result["peak_rss_kib"] = peak_rss_kib()
     result["inventory_sha256"] = sha(args.inventory)
     result["tool_sha256"] = sha(Path(__file__))
+    result["command_codec_sha256"] = sha(Path(__file__).with_name("zenith_sdb_command.py"))
     with args.output.open("x", encoding="utf-8") as output:
         json.dump(result, output, indent=2, sort_keys=True)
         output.write("\n")

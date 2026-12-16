@@ -22,7 +22,9 @@ def read_run(directory, index):
     return row, dict(performance, sha256=sha(path))
 
 
-def main(directory):
+def verified_runs(directory):
+    if not __debug__:
+        raise ValueError("Verification requires enabled assertions")
     runs = [read_run(directory, index) for index in (1, 2, 3)]
     row = runs[0][0]
     assert all(item == row for item, _ in runs)
@@ -35,7 +37,16 @@ def main(directory):
     assert sum(row["key_counts"].values()) == row["rows"]
     assert len(row["empty_tables"]) == 6
     assert row["tool_sha256"] == sha(Path(__file__).with_name("zenith_sdb_gate.py"))
+    assert row["command_codec_sha256"] == sha(Path(__file__).with_name("zenith_sdb_command.py"))
+    commands = row["files"]["Sdb/ActionCommandList.db"]["tables"]["ActionCommandList"]
+    assert row["command_roundtrip"] == commands["command_roundtrip"]
+    assert row["command_roundtrip"]["rows"] == commands["rows"] > 0
     assert row["inventory_sha256"] == sha(directory / "inventory.json")
+    return row, runs
+
+
+def main(directory):
+    row, runs = verified_runs(directory)
     print(json.dumps({"repeats": [perf for _, perf in runs],
                       **{k: v for k, v in row.items() if k != "files"}}, sort_keys=True, indent=2))
 
