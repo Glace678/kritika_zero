@@ -53,6 +53,18 @@ public final class DuelTimeline {
     return current;
   }
 
+  /** 只返回现时两席之一的生命值，不公开环槽或持有者引用。 */
+  int health(long owner) {
+    DuelFrame frame = slot(current);
+    if (frame.left.uid == owner) {
+      return frame.left.state[HP];
+    }
+    if (frame.right.uid == owner) {
+      return frame.right.state[HP];
+    }
+    throw new IllegalArgumentException("unknown practice seat");
+  }
+
   public int snapshot(byte[] dst, int offset) {
     return history(current, dst, offset);
   }

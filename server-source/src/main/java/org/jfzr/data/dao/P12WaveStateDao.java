@@ -19,6 +19,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
+import org.jfzr.pvp.arena.PracticeRating;
 import org.jfzr.feature.WriteTxn;
 
 /**
@@ -595,7 +596,7 @@ public final class P12WaveStateDao {
               }
             }
           }
-          return new int[] {1200, 0, 0};
+          return new int[] {PracticeRating.START, 0, 0};
         });
   }
 
@@ -857,27 +858,21 @@ public final class P12WaveStateDao {
         });
   }
 
-  public void upsertPvpMatch(
-      int characterId, String mode, int rating, int wins, int losses, String roomState) {
+  public void setPvpRoomState(int characterId, String roomState) {
     long nowMillis = System.currentTimeMillis();
     String upsertSql =
         "INSERT INTO p12_pvp_match (character_id, mode, rating, wins, losses, room_state, updated_at) "
-            + "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            + "VALUES (?, 'ARENA', ?, 0, 0, ?, ?) "
             + "ON CONFLICT(character_id) DO UPDATE SET "
-            + "mode = excluded.mode, rating = excluded.rating, wins = excluded.wins, "
-            + "losses = excluded.losses, room_state = excluded.room_state, "
-            + "updated_at = excluded.updated_at";
+            + "room_state = excluded.room_state, updated_at = excluded.updated_at";
     runWrite(
         true,
         connection -> {
           try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
             statement.setInt(1, characterId);
-            statement.setString(2, mode);
-            statement.setInt(3, rating);
-            statement.setInt(4, wins);
-            statement.setInt(5, losses);
-            statement.setString(6, roomState);
-            statement.setLong(7, nowMillis);
+            statement.setInt(2, PracticeRating.START);
+            statement.setString(3, roomState);
+            statement.setLong(4, nowMillis);
             statement.executeUpdate();
           }
           return null;

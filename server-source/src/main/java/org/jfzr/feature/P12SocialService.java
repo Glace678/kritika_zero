@@ -723,21 +723,23 @@ public final class P12SocialService {
   private static void handlePvp(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     int opcode = packet.opcode();
-    int[] stats = stateDao.loadPvpStats(characterId);
-    int rating = stats[0];
-    int wins = stats[1];
-    int losses = stats[2];
+    if (opcode == OP_PVP_RANK_LIST) {
+      int rating = stateDao.loadPvpStats(characterId)[0];
+      overrides.put("ListCount", 1L);
+      overrides.put("PvpGradeNumber", 5L);
+      overrides.put("BattlePoint", (long) rating);
+      overrides.put("BattlePointOnline", (long) rating);
+      return;
+    }
     String state =
         switch (opcode) {
           case OP_PVP_CREATE_ROOM -> "ROOM_WAITING";
           case OP_PVP_JOIN_ROOM -> "ROOM_JOINED";
           default -> "ACTIVE_" + Integer.toHexString(opcode).toUpperCase();
         };
+    // 大厅事件只改变所在房间，绝不据此累计胜场或回写可能已过期的天梯分。
+    stateDao.setPvpRoomState(characterId, state);
     PVP_ROOM_STATE.put(characterId, state);
-    if (opcode == OP_PVP_CREATE_ROOM) {
-      wins = Math.max(1, wins);
-    }
-    stateDao.upsertPvpMatch(characterId, "ARENA", rating, wins, losses, state);
     if (opcode == OP_PVP_CREATE_ROOM) {
       String roomName = P12FriendMentorService.tryReadWideStringAt(packet.body(), 0);
       overrides.put("RoomName", roomName.isEmpty() ? "ArenaRoom" : roomName);
@@ -759,13 +761,6 @@ public final class P12SocialService {
           packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : Math.max(1L, characterId);
       overrides.put("RoomNumber", roomNo);
       overrides.put("Result", "OK");
-      return;
-    }
-    if (opcode == OP_PVP_RANK_LIST) {
-      overrides.put("ListCount", 1L);
-      overrides.put("PvpGradeNumber", 5L);
-      overrides.put("BattlePoint", (long) rating);
-      overrides.put("BattlePointOnline", (long) rating);
       return;
     }
     overrides.put("Result", 0);
