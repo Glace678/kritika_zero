@@ -10,6 +10,7 @@ from pathlib import Path
 from zenith_anti_shortcut_gatekeeper import digest, fingerprint, read_json
 from zenith_checkpoint import require, verify_lint
 from zenith_source_audit import LANGUAGES, PRODUCTION
+from zenith_hot_profiles import profile
 from zenith_windows_imports import inspect
 
 
@@ -77,7 +78,7 @@ def compatibility(snapshot):
     return builds
 
 
-def create(snapshot, recheck, out):
+def create(snapshot, recheck, out, inventory=None):
     sources = {s: fingerprint(snapshot / s) for s in ("server", "client")}
     replay = read_json(recheck / "checkpoint.json")
     require(sources == replay["source"], "unrelated check")
@@ -90,7 +91,13 @@ def create(snapshot, recheck, out):
     runs = read_json(snapshot / "cold/timings.json")
     cold = read_json(snapshot / "cold/receipt.json")
     require(digest(snapshot / "cold/timings.json") == cold["cold_runs"], "timer records")
-    build_index(out, "timings", sources, runs, {"timings.json": runs, "cold.json": cold})
+    timing_proof = {"timings.json": dict(runs), "cold.json": cold}
+    if inventory is not None:
+        extra, raw = profile(snapshot / "client", out.resolve() / "profiles", inventory.resolve(strict=True))
+        require(not (extra.keys() & runs.keys()), "would overwrite a timing")
+        runs.update(extra)
+        timing_proof.update(raw)
+    build_index(out, "timings", sources, runs, timing_proof)
     require(sources == {s: fingerprint(snapshot / s) for s in sources}, "snapshot changed")
 
 
@@ -99,8 +106,10 @@ def main():
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--recheck", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--inventory", type=Path,
+                        help="Build and run trusted local CHD and mixer sources against a private inventory.")
     args = parser.parse_args()
-    create(args.snapshot.resolve(), args.recheck, args.output)
+    create(args.snapshot.resolve(), args.recheck, args.output, args.inventory)
 
 
 if __name__ == "__main__":
