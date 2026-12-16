@@ -22,7 +22,9 @@ STATIC = "org.jfzr.game.StageEntryIndexRegression"
 FRAMES = "org.jfzr.game.StageEntryFramesRegression"
 SERIES = {
     "original": 128, "sql_scaled_fresh": 256, "sql_fixed_fresh": 256,
+    "sql_emit": 64, "sql_admit_emit": 64,
     "warm_scaled_fresh": 256, "warm_fixed_fresh": 256,
+    "warm_emit": 64, "warm_admit_emit": 64,
     "scaled_role": 64, "fixed_role": 64, "static": 2048,
 }
 
@@ -88,7 +90,8 @@ def collect(output, results):
     (closed,) = lines(output / "frame.log", "ENTRY_CLOSED")
     fixed, random, scaled = map(int, closed.split()[1:])
     records = lines(output / "frame.log", "ENTRY_FRAME")
-    check(len(records) == 8, "expected paired controls, including Netty")
+    check(lines(output / "frame.log", "ENTRY_SCOPED") == ["ENTRY_SCOPED 1"], "scope controls failed")
+    check(len(records) == len(SERIES), "expected paired controls, including Netty")
     statements = []
     for line in lines(output / "frame.log", "ENTRY_LOOP"):
         _, label, hits = line.split()
@@ -105,7 +108,7 @@ def collect(output, results):
     check(len(pids) == 1 and int(run) not in pids, "expected one fresh measurement process")
     return dict(index_pid=int(run), stages=int(stages), sectors=int(sectors), build_ns=int(time),
                 static_pairs=fixed, random_rejected=random, no_implicit_level=scaled,
-                statement_hits=dict(statements))
+                statement_hits=dict(statements), closed_after_decision=True)
 
 
 def main():
@@ -138,7 +141,7 @@ def main():
     check(len({r["index_pid"] for r in rounds}) == len(rounds), "reused verification process")
     summaries = {key: timing(records) for key, records in results.items()}
     check(all(r["passed"] for r in summaries.values()), "invalid sample record")
-    report = dict(scope="static and new-run Netty role frames, not full stage transition",
+    report = dict(scope="static, new-run Netty role, admission and first frame; not full stage transition",
                   full_static_seed=True, formal_acceptance=False, seed_sha256=hashes[1],
                   jar_sha256=hashes[0], counts=rounds, cold_processes=results, measurements=summaries)
     with (work / "result.json").open("x", encoding="utf-8") as out:

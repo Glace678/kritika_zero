@@ -994,8 +994,8 @@ public final class GameHandler implements StageHandler {
 
   private void onStageEnterMid(Session clientSession, Packet packet) {
     StartStagePacket.Result request = StartStagePacket.parse(packet.body());
-    StageLicenseDao.Stage currentStage = DungeonEntry.authorize(this.ctx, clientSession, request);
-    if (currentStage != null) {
+    DungeonEntry.authorize(this.ctx, clientSession, request, accepted -> {
+      StageLicenseDao.Stage currentStage = accepted.stage();
       var combat = clientSession.stageRoom().combat();
       if (combat.tower() != null
           && org.jfzr.combat.ChaosTower.ID.equals(currentStage.id())
@@ -1030,14 +1030,14 @@ public final class GameHandler implements StageHandler {
           this.sendBusinessReference(clientSession, number);
         }
       } else {
-        this.sendStageData(clientSession, request);
+        this.sendStageData(clientSession, request, accepted);
       }
 
       log.info(
           "[Game] stage data generated from current business state stage={} difficulty={}",
           clientSession.currentStage(),
           clientSession.dungeonDifficulty());
-    }
+    });
   }
 
   private boolean prepareStageEntry(
@@ -2120,7 +2120,7 @@ public final class GameHandler implements StageHandler {
 
   private void sendStageFrames(Session clientSession, String segmentKind) {
     if ("data".equals(segmentKind)) {
-      this.sendStageData(clientSession, null);
+      this.sendStageData(clientSession, null, null);
     } else {
       StageInfoDao.Segment segment =
           this.ctx.stageInfos().frameSegment(clientSession.currentStage(), segmentKind);
@@ -2130,8 +2130,9 @@ public final class GameHandler implements StageHandler {
     }
   }
 
-  private void sendStageData(Session clientSession, StartStagePacket.Result inputResult) {
-    StageBusinessFrames stageBusinessFrames = new StageBusinessFrames(this.ctx);
+  private void sendStageData(
+      Session clientSession, StartStagePacket.Result inputResult, DungeonEntry.FrameInput accepted) {
+    StageBusinessFrames stageBusinessFrames = new StageBusinessFrames(this.ctx, accepted);
     var tower = clientSession.stageRoom().combat().tower();
     if (tower != null) {
       var ch = this.charOf(clientSession);

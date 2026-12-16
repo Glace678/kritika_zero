@@ -24,7 +24,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.protocol.NativeScalarCodec;
+import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.protocol.StageLifecycleNativeCodec;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -226,6 +228,64 @@ public final class StageEntryFramesRegression {
       time(frames, actor, label + "_scaled_fresh", 256);
       enter(frames, actor, FIRST, 1);
       time(frames, actor, label + "_fixed_fresh", 256);
+      dispatchSeries(context, actor, label);
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static StartStagePacket.Result normalRequest() {
+    return new StartStagePacket.Result(ItemHash.of(FIRST), true, "", 1, false, false, true, false, 0, 0);
+  }
+
+  private static void dispatchSeries(GameContext context, Session actor, String label) {
+    long[] encoding = new long[64];
+    long[] dispatch = new long[64];
+    for (int step = -8; step < encoding.length; step++) {
+      var request = normalRequest();
+      var packet = new Packet[1];
+      var elapsed = new long[1];
+      actor.dungeonRunId(UUID.randomUUID().toString());
+      long start = System.nanoTime();
+      var destination = DungeonEntry.authorize(context, actor, request, frame -> {
+        long before = System.nanoTime();
+        packet[0] = new StageBusinessFrames(context, frame).start(actor, request);
+        elapsed[0] = System.nanoTime() - before;
+      });
+      long nanos = System.nanoTime() - start;
+      check(destination != null && destination.id().equals(FIRST) && packet[0] != null, "not admitted");
+      check(((Number) normalize(packet[0]).get("ChangeStageLevel")).intValue() == 1, "wrong admitted level");
+      if (step >= 0) {
+        dispatch[step] = nanos;
+        encoding[step] = elapsed[0];
+      }
+    }
+    String prefix = "ENTRY_FRAME " + ProcessHandle.current().pid() + " " + label;
+    System.out.println(prefix + "_emit " + Arrays.toString(encoding));
+    System.out.println(prefix + "_admit_emit " + Arrays.toString(dispatch));
+  }
+
+  private static void closeAfterDecision(GameContext context) {
+    var channel = new EmbeddedChannel();
+    try {
+      var actor = seat(context, channel, 11);
+      actor.currentStage(FIRST);
+      actor.combatSector(SECTOR);
+      actor.dungeonRunId(UUID.randomUUID().toString());
+      var request = normalRequest();
+      var reference = normalize(new StageBusinessFrames(context).start(actor, request));
+      var result = new StageBusinessFrames[1];
+      var destination = DungeonEntry.authorize(context, actor, request, frame -> {
+        var frames = new StageBusinessFrames(context, frame);
+        result[0] = frames;
+        reject(IllegalStateException.class, () -> frames.start(actor, normalRequest()));
+        context.database().close();
+        actor.dungeonRunId(UUID.randomUUID().toString());
+        check(normalize(frames.start(actor, request)).equals(reference), "admitted frame drift");
+      });
+      check(destination != null && result[0] != null, "fixture did not admit");
+      reject(IllegalStateException.class, () -> result[0].start(actor, request));
+      System.out.println("ENTRY_SCOPED 1");
     } finally {
       channel.finishAndReleaseAll();
     }
@@ -280,7 +340,7 @@ public final class StageEntryFramesRegression {
       check(contract(frames).equals(before), "live contract differs");
       onLoop(context, frames, "warm");
       verifyRoles(context, frames);
-      context.database().close();
+      closeAfterDecision(context);
       check(contract(frames).equals(before), "closed database contract differs");
       verifyStatic(frames, index, cells);
       time(frames, select(FIRST, SECTOR), "static", 2048);

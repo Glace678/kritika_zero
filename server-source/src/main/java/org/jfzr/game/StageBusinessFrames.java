@@ -40,9 +40,15 @@ import org.jfzr.session.Session;
 public final class StageBusinessFrames {
   private static final LocalDateTime EPOCH = LocalDateTime.of(1400, 1, 1, 0, 0);
   private final GameContext context;
+  private final DungeonEntry.FrameInput accepted;
 
   public StageBusinessFrames(GameContext gameContext) {
+    this(gameContext, null);
+  }
+
+  public StageBusinessFrames(GameContext gameContext, DungeonEntry.FrameInput accepted) {
     this.context = Objects.requireNonNull(gameContext);
+    this.accepted = accepted;
   }
 
   private void bindCombat(Session clientSession, int stageLevel) {
@@ -55,6 +61,11 @@ public final class StageBusinessFrames {
       return;
     }
 
+    configure(clientSession, stageLevel, role.level(),
+        context.stageLicenses().difficulty(clientSession.dungeonDifficulty()));
+  }
+
+  private void configure(Session clientSession, int stageLevel, int roleLevel, String difficulty) {
     clientSession
         .stageRoom()
         .combat()
@@ -63,8 +74,8 @@ public final class StageBusinessFrames {
             java.nio.file.Path.of(context.config().effectiveResourceRoot()),
             clientSession,
             stageLevel,
-            role.level(),
-            context.stageLicenses().difficulty(clientSession.dungeonDifficulty()));
+            roleLevel,
+            difficulty);
   }
 
   public Packet start(Session clientSession) {
@@ -72,7 +83,7 @@ public final class StageBusinessFrames {
   }
 
   public Packet start(Session clientSession, boolean enabled) {
-    return this.start(clientSession, enabled, false, 0, 0);
+    return this.start(clientSession, enabled, false, 0, 0, null);
   }
 
   public Packet start(Session clientSession, StartStagePacket.Result result) {
@@ -82,7 +93,8 @@ public final class StageBusinessFrames {
           result.restart(),
           result.intrusionItem(),
           result.parallelMazeStep(),
-          result.affixLevel());
+          result.affixLevel(),
+          result);
     } else {
       throw new IllegalArgumentException("Start request does not match the selected stage");
     }
@@ -93,13 +105,13 @@ public final class StageBusinessFrames {
       boolean enabled,
       boolean inputEnabled,
       int startIndex,
-      int inputStartIndex) {
+      int inputStartIndex,
+      StartStagePacket.Result request) {
     String currentStage = this.stage(clientSession);
     String currentSector = this.sector(clientSession);
 
     checkRoute(currentStage);
-    int effectiveStageLevel = stageLevel(currentStage, clientSession.characterId());
-    bindCombat(clientSession, effectiveStageLevel);
+    int effectiveStageLevel = bindEntry(clientSession, currentStage, request);
     if (enabled) {
       // GameHandler has opened a new run. Drop delayed gate and loot state from the old one.
       clientSession.stageRoom().transfers().resetRun(clientSession);
@@ -115,6 +127,25 @@ public final class StageBusinessFrames {
             inputStartIndex,
             effectiveStageLevel);
     return new Packet(36249, StageLifecycleNativeCodec.encode(36249, fields));
+  }
+
+  private int bindEntry(Session player, String stage, StartStagePacket.Result request) {
+    if (accepted != null) {
+      accepted.check(context, player, request);
+    }
+    StageEntryIndex index = context.stageEntryIndex();
+    if (accepted == null || index == null || player.villageEntry()) {
+      int level = stageLevel(stage, player.characterId());
+      bindCombat(player, level);
+      return level;
+    }
+    var header = index.lookup(stage);
+    if (header.playerLevel() && accepted.level() < 1) {
+      throw new IllegalStateException("Stage level requires a selected character");
+    }
+    int level = header.playerLevel() ? accepted.level() : header.level();
+    configure(player, level, accepted.level(), accepted.difficulty());
+    return level;
   }
 
   private int stageLevel(String stage, int character) {

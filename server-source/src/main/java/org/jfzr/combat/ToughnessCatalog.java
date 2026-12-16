@@ -1,5 +1,5 @@
 /*
- * 【模块职责】按房间的难度和数据库绑定权威韧性定义，仅共享内容一致的 NPC 静态 XML 解析结果。
+ * 【模块职责】按房间的难度和数据库绑定权威韧性定义，仅共享字节一致的韧性和 NPC 静态表。
  * 【上游入口与下游输出】ToughnessEngine.configure 新建房间视图，注册 NPC 时先查本库身份和覆盖表。
  * 【线程模型与不变量】弱键对应当前资源根，值不反向引用数据库；全局锁内不访问文件或数据库。
  * 【安全修改指南（供人类与轻量 AI 阅读）】别共享角色、目标或查询结果。切换库、根或内容后跑 StageGaugeRegression。
@@ -10,6 +10,7 @@ import java.nio.file.*;
 import java.sql.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.data.Database;
 import org.w3c.dom.Element;
 
@@ -17,7 +18,48 @@ import org.w3c.dom.Element;
 final class ToughnessCatalog {
   private record Definition(String digest, Map<String, Map<String, String>> statuses) {}
 
-  private record Shared(Path root, ConcurrentHashMap<Path, Definition> definitions) {}
+  /** Three small files form a single generation. Size and modification time do not identify content. */
+  private record Source(byte[] levels, byte[] types, byte[] icons) {
+    static Source read(Path root) throws java.io.IOException {
+      return new Source(
+          Files.readAllBytes(root.resolve("NpcGaugeUnitValueByLevelInfo.xml")),
+          Files.readAllBytes(root.resolve("ArmorGaugeInfo.xml")),
+          Files.readAllBytes(root.resolve("ToughnessGaugeInfo.xml")));
+    }
+
+    boolean matches(Source other) {
+      return Arrays.equals(levels, other.levels)
+          && Arrays.equals(types, other.types)
+          && Arrays.equals(icons, other.icons);
+    }
+  }
+
+  private record Tables(
+      Source content,
+      Map<Integer, Double> units,
+      Set<String> armorTypes,
+      Map<String, List<Double>> iconBounds) {}
+
+  private record Shared(
+      Path root,
+      ConcurrentHashMap<Path, Definition> definitions,
+      AtomicReference<Tables> last) {
+    Shared(Path root) {
+      this(root, new ConcurrentHashMap<>(), new AtomicReference<>());
+    }
+
+    Tables current() throws Exception {
+      var bytes = Source.read(root);
+      var cached = last.get();
+      if (cached != null && cached.content().matches(bytes)) {
+        return cached;
+      }
+      // Parse exact bytes outside ACTIVE's lock. Never publish failed or partially parsed rows.
+      var parsed = parseTables(bytes);
+      last.compareAndSet(cached, parsed);
+      return parsed;
+    }
+  }
 
   private static final Map<Database, Shared> ACTIVE = new WeakHashMap<>();
   private final Shared shared;
@@ -41,57 +83,62 @@ final class ToughnessCatalog {
       if (!root.startsWith(base)) {
         throw new IllegalArgumentException("Toughness definitions escape resource root");
       }
-      Map<Integer, Double> levels = new TreeMap<>();
-      var table = CombatXml.load(root.resolve("NpcGaugeUnitValueByLevelInfo.xml"));
-      var list = table.getElementsByTagName("item");
-      for (int i = 0; i < list.getLength(); i++) {
-        Element row = (Element) list.item(i);
-        String key = CombatXml.val(row, "key"), value = CombatXml.val(row, "value");
-        if (!key.isEmpty() && !value.isEmpty()) {
-          levels.put(Integer.parseInt(key), positive(value));
-        }
-      }
-      if (levels.isEmpty()) {
-        throw new IllegalArgumentException("No NPC gauge unit levels");
-      }
-
-      units = Map.copyOf(levels);
-      Set<String> types = new TreeSet<>();
-      var armor = CombatXml.load(root.resolve("ArmorGaugeInfo.xml")).getElementsByTagName("Id");
-      for (int i = 0; i < armor.getLength(); i++) {
-        types.add(((Element) armor.item(i)).getAttribute("value"));
-      }
-
-      armorTypes = Set.copyOf(types);
-      Map<String, List<Double>> icons = new TreeMap<>();
-      var tg =
-          CombatXml.child(
-              CombatXml.load(root.resolve("ToughnessGaugeInfo.xml")), "ToughnessGaugeInfo");
-      for (Element row : CombatXml.children(tg, "item")) {
-        List<Double> thresholds = new ArrayList<>();
-        for (Element icon : CombatXml.children(CombatXml.child(row, "ArmorIcons"), "item")) {
-          thresholds.add(positive(CombatXml.val(icon, "MaxToughnessGaugeValue")));
-        }
-
-        if (!thresholds.isEmpty()) {
-          icons.put(CombatXml.val(row, "Id"), List.copyOf(thresholds));
-        }
-      }
-      iconBounds = Map.copyOf(icons);
       shared = bind(db, root);
+      Tables tables = shared.current();
+      units = tables.units();
+      armorTypes = tables.armorTypes();
+      iconBounds = tables.iconBounds();
     } catch (Exception ex) {
       throw new IllegalStateException("Invalid toughness SDB", ex);
     }
   }
 
+  private static Tables parseTables(Source source) throws Exception {
+    Map<Integer, Double> levels = new TreeMap<>();
+    var table = CombatXml.parseBytes(source.levels());
+    var list = table.getElementsByTagName("item");
+    for (int i = 0; i < list.getLength(); i++) {
+      Element row = (Element) list.item(i);
+      String key = CombatXml.val(row, "key"), value = CombatXml.val(row, "value");
+      if (!key.isEmpty() && !value.isEmpty()) {
+        levels.put(Integer.parseInt(key), positive(value));
+      }
+    }
+    if (levels.isEmpty()) {
+      throw new IllegalArgumentException("No NPC gauge unit levels");
+    }
+
+    Set<String> types = new TreeSet<>();
+    var armor = CombatXml.parseBytes(source.types()).getElementsByTagName("Id");
+    for (int i = 0; i < armor.getLength(); i++) {
+      types.add(((Element) armor.item(i)).getAttribute("value"));
+    }
+
+    Map<String, List<Double>> icons = new TreeMap<>();
+    var tg =
+        CombatXml.child(
+            CombatXml.parseBytes(source.icons()), "ToughnessGaugeInfo");
+    for (Element row : CombatXml.children(tg, "item")) {
+      List<Double> thresholds = new ArrayList<>();
+      for (Element icon : CombatXml.children(CombatXml.child(row, "ArmorIcons"), "item")) {
+        thresholds.add(positive(CombatXml.val(icon, "MaxToughnessGaugeValue")));
+      }
+
+      if (!thresholds.isEmpty()) {
+        icons.put(CombatXml.val(row, "Id"), List.copyOf(thresholds));
+      }
+    }
+    return new Tables(source, Map.copyOf(levels), Set.copyOf(types), Map.copyOf(icons));
+  }
+
   private static Shared bind(Database db, Path root) {
     if (db == null) {
-      return new Shared(root, new ConcurrentHashMap<>());
+      return new Shared(root);
     }
     synchronized (ACTIVE) {
       Shared current = ACTIVE.get(db);
       if (current == null || !current.root().equals(root)) {
-        current = new Shared(root, new ConcurrentHashMap<>());
+        current = new Shared(root);
         ACTIVE.put(db, current);
       }
       return current;

@@ -52,6 +52,10 @@ final class CombatXml {
   }
 
   static Element load(Path path) throws Exception {
+    return parseBytes(Files.readAllBytes(path));
+  }
+
+  static Element parseBytes(byte[] document) throws Exception {
     var documentBuilderFactory = DocumentBuilderFactory.newInstance();
     documentBuilderFactory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
     documentBuilderFactory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
@@ -60,7 +64,7 @@ final class CombatXml {
     var documentBuilder = documentBuilderFactory.newDocumentBuilder();
     documentBuilder.setErrorHandler(QUIET_ERRORS);
     return documentBuilder
-        .parse(new InputSource(new StringReader(decodeBom(Files.readAllBytes(path)))))
+        .parse(new InputSource(new StringReader(decodeBom(document))))
         .getDocumentElement();
   }
 
