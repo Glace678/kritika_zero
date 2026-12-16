@@ -103,6 +103,7 @@ public final class GameContext implements AutoCloseable {
   private final ClassSkillDao classSkills;
   private final WeaponUidDao weaponUids;
   private final StageInfoDao stageInfos;
+  private volatile StageEntryIndex stageEntryIndex;
   private final QuestDao questDao;
   private volatile QuestRuntimeDao stageQuestRuntime;
   private final PopStageDao popStageDao;
@@ -306,6 +307,27 @@ public final class GameContext implements AutoCloseable {
 
   public WeaponUidDao weaponUids() {
     return this.weaponUids;
+  }
+
+  /** Static SDB only. Run after import/migrations and before accepting the first session. */
+  public synchronized void preloadStages() throws SQLException {
+    if (stageEntryIndex != null || Boolean.getBoolean("jfzr.p14.stageSqlFallback")) {
+      return;
+    }
+
+    StageEntryIndex snapshot;
+    try (var connection = database.open()) {
+      snapshot = StageEntryIndex.read(connection);
+    }
+
+    if (snapshot != null && Boolean.getBoolean("jfzr.p9.physics")) {
+      org.jfzr.physics.StagePreloadCache.get(database);
+    }
+    stageEntryIndex = snapshot;
+  }
+
+  StageEntryIndex stageEntryIndex() {
+    return stageEntryIndex;
   }
 
   public StageInfoDao stageInfos() {

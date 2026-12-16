@@ -71,6 +71,7 @@ public final class StageCombatState {
       new org.jfzr.combat.EncounterGeometry();
   private final org.jfzr.combat.CombatModifiers modifiers = new org.jfzr.combat.CombatModifiers();
   private Database combatDb;
+  private org.jfzr.physics.StagePreloadCache activePreload;
   private Path combatResources;
   private org.jfzr.combat.ChaosTower tower;
 
@@ -115,10 +116,8 @@ public final class StageCombatState {
     }
 
     var point = geometry.acceptedPosition(now);
-    if (point != null && combatDb != null) {
-      var sector =
-          org.jfzr.physics.StagePreloadCache.get(combatDb)
-              .get(clientSession.currentStage(), sectorOf(clientSession));
+    if (point != null && activePreload != null) {
+      var sector = activePreload.get(clientSession.currentStage(), sectorOf(clientSession));
       if (sector != null) {
         physics.observe(clientSession.playerSerial(), sector.map(), point, now);
       } else {
@@ -192,7 +191,7 @@ public final class StageCombatState {
     }
 
     if (physics.enabled()) {
-      org.jfzr.physics.StagePreloadCache.get(db);
+      activePreload = org.jfzr.physics.StagePreloadCache.get(db);
     }
 
     combatDb = db;

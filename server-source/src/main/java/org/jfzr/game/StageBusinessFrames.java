@@ -97,53 +97,63 @@ public final class StageBusinessFrames {
     String currentStage = this.stage(clientSession);
     String currentSector = this.sector(clientSession);
 
-    try {
-      Packet packet;
-      try (Connection connection = this.context.database().open();
-          PreparedStatement findStageInfo =
-              connection.prepareStatement(
-                  "SELECT RandomSector_Enable FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT"
-                      + " 1"); ) {
-        findStageInfo.setString(1, currentStage);
+    checkRoute(currentStage);
+    int effectiveStageLevel = stageLevel(currentStage, clientSession.characterId());
+    bindCombat(clientSession, effectiveStageLevel);
+    if (enabled) {
+      // GameHandler has opened a new run. Drop delayed gate and loot state from the old one.
+      clientSession.stageRoom().transfers().resetRun(clientSession);
+    }
+    var fields =
+        startFields(
+            clientSession,
+            currentStage,
+            currentSector,
+            enabled,
+            inputEnabled,
+            startIndex,
+            inputStartIndex,
+            effectiveStageLevel);
+    return new Packet(36249, StageLifecycleNativeCodec.encode(36249, fields));
+  }
 
-        try (ResultSet rows = findStageInfo.executeQuery()) {
-          if (!rows.next()) {
-            throw new IllegalArgumentException("Unknown configured stage: " + currentStage);
-          }
-
-          if (Boolean.parseBoolean(rows.getString(1))) {
-            throw new IllegalStateException(
-                "Random-sector stage requires an explicit persisted route plan: " + currentStage);
-          }
-
-          int effectiveStageLevel =
-              this.context
-                  .stageInfos()
-                  .effectiveStageLevel(currentStage, clientSession.characterId());
-
-          bindCombat(clientSession, effectiveStageLevel);
-          if (enabled) {
-            // GameHandler already opened a new run, cleared room HP/deaths and selected the
-            // starting sector. Clear repeats and delayed gate/loot state that used to survive.
-            clientSession.stageRoom().transfers().resetRun(clientSession);
-          }
-          Map lookup =
-              startFields(
-                  clientSession,
-                  currentStage,
-                  currentSector,
-                  enabled,
-                  inputEnabled,
-                  startIndex,
-                  inputStartIndex,
-                  effectiveStageLevel);
-          packet = new Packet(36249, StageLifecycleNativeCodec.encode(36249, lookup));
-        }
+  private int stageLevel(String stage, int character) {
+    StageEntryIndex index = context.stageEntryIndex();
+    if (index != null) {
+      var profile = index.lookup(stage);
+      if (!profile.playerLevel()) {
+        return profile.level();
       }
+    }
+    return context.stageInfos().effectiveStageLevel(stage, character);
+  }
 
-      return packet;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Read stage-start business fields failed", sqlFailure);
+  private void checkRoute(String stage) {
+    StageEntryIndex index = context.stageEntryIndex();
+    boolean random;
+    if (index != null) {
+      random = index.lookup(stage).randomSectors();
+    } else {
+      random = readRandomFlag(stage);
+    }
+    if (random) {
+      throw new IllegalStateException(
+          "Random-sector stage requires an explicit persisted route plan: " + stage);
+    }
+  }
+
+  private boolean readRandomFlag(String stage) {
+    String sql = "SELECT RandomSector_Enable FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1";
+    try (var connection = context.database().open(); var select = connection.prepareStatement(sql)) {
+      select.setString(1, stage);
+      try (var rows = select.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Unknown configured stage: " + stage);
+        }
+        return Boolean.parseBoolean(rows.getString(1));
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read stage-start business fields failed", failure);
     }
   }
 
@@ -229,22 +239,10 @@ public final class StageBusinessFrames {
       boolean localEnabled) {
     this.requireSector(joinVillageKey, inputJoinVillageKey);
 
-    try (Connection connection = this.context.database().open();
-        PreparedStatement findStageInfo =
-            connection.prepareStatement(
-                "SELECT StageType FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1"); ) {
-      findStageInfo.setString(1, joinVillageKey);
-
-      try (ResultSet rows = findStageInfo.executeQuery()) {
-        if (!rows.next()
-            || !"VILLAGE".equals(rows.getString(1))
-                && (!enabled || !"STAGE".equals(rows.getString(1)))) {
-          throw new IllegalArgumentException(
-              "JoinVillage target is not a configured town or verified first-play tutorial route");
-        }
-      }
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Read village type failed", sqlFailure);
+    String type = stageType(joinVillageKey);
+    if (!"VILLAGE".equals(type) && (!enabled || !"STAGE".equals(type))) {
+      throw new IllegalArgumentException(
+          "JoinVillage target is not a configured town or verified first-play tutorial route");
     }
 
     return NativeScalarCodec.encode(
@@ -264,6 +262,25 @@ public final class StageBusinessFrames {
             localEnabled));
   }
 
+  private String stageType(String stage) {
+    StageEntryIndex index = context.stageEntryIndex();
+    if (index != null) {
+      return index.lookup(stage).type();
+    }
+    String sql = "SELECT StageType FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1";
+    try (var connection = context.database().open(); var select = connection.prepareStatement(sql)) {
+      select.setString(1, stage);
+      try (var rows = select.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        return rows.getString(1);
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read village type failed", failure);
+    }
+  }
+
   public Packet clock() {
     long between = ChronoUnit.MICROS.between(EPOCH, LocalDateTime.now(ZoneOffset.UTC));
     return NativeScalarCodec.encode(60229, Map.of("ServerTime", between));
@@ -273,27 +290,30 @@ public final class StageBusinessFrames {
     return new Packet(7263, QuestStateNativeCodec.encode(7263, Map.of("Miscs", List.of())));
   }
 
-  public Packet loadEnd(Session clientSession) {
-    int number = 0;
-
-    try (Connection connection = this.context.database().open();
-        PreparedStatement findStageInfo =
-            connection.prepareStatement(
-                "SELECT MaxDailyPlayCount FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1"); ) {
-      findStageInfo.setString(1, this.stage(clientSession));
-
-      try (ResultSet rows = findStageInfo.executeQuery()) {
+  private String dailyLimit(String stage) {
+    StageEntryIndex index = context.stageEntryIndex();
+    if (index != null) {
+      return index.lookup(stage).dailyLimit();
+    }
+    String sql = "SELECT MaxDailyPlayCount FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1";
+    try (var connection = context.database().open(); var select = connection.prepareStatement(sql)) {
+      select.setString(1, stage);
+      try (var rows = select.executeQuery()) {
         if (!rows.next()) {
           throw new IllegalArgumentException("Unknown load-end stage");
         }
-
-        String text = rows.getString(1);
-        if (text != null && !text.isBlank()) {
-          number = Integer.parseInt(text);
-        }
+        return rows.getString(1);
       }
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Read load-end counters failed", sqlFailure);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read load-end counters failed", failure);
+    }
+  }
+
+  public Packet loadEnd(Session clientSession) {
+    int number = 0;
+    String text = dailyLimit(stage(clientSession));
+    if (text != null && !text.isBlank()) {
+      number = Integer.parseInt(text);
     }
 
     return new Packet(
@@ -378,9 +398,7 @@ public final class StageBusinessFrames {
       clientSession.combatSector(currentSector);
     }
     // First-play auto-entry may synthesize the first sector without a start request.
-    bindCombat(
-        clientSession,
-        this.context.stageInfos().effectiveStageLevel(currentStage, clientSession.characterId()));
+    bindCombat(clientSession, stageLevel(currentStage, clientSession.characterId()));
     try {
       List<Packet> currentEntries;
       org.jfzr.world.stage.StageActionCatalog actions;
@@ -804,6 +822,14 @@ public final class StageBusinessFrames {
   }
 
   private void requireSector(String requireSectorKey, String inputRequireSectorKey) {
+    StageEntryIndex index = context.stageEntryIndex();
+    if (index != null) {
+      if (index.sectorId(requireSectorKey, inputRequireSectorKey) < 0L) {
+        throw new IllegalArgumentException(
+            "Unknown stage sector: " + requireSectorKey + "/" + inputRequireSectorKey);
+      }
+      return;
+    }
     try {
       try (Connection connection = this.context.database().open()) {
         requireSector(connection, requireSectorKey, inputRequireSectorKey);

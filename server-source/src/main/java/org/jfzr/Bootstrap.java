@@ -173,6 +173,7 @@ public final class Bootstrap {
 
   private static void startListeners(ServerConfig serverConfig, GameContext gameContext)
       throws Exception {
+    gameContext.preloadStages();
     var sharedBoss = TcpService.createSharedBoss();
     var sharedWorker = TcpService.createSharedWorker();
     ArrayList<TcpService> listeners = new ArrayList<>();
