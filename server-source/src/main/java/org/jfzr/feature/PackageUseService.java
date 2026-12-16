@@ -91,7 +91,7 @@ public final class PackageUseService {
                   currentRequest.count(),
                   currentRequest.selected());
       log.info(
-          "[package-use] char={} item={} tab={} slot={} count={} selected={} code={} detail={}",
+          "[package-use] char={} item={} tab={} slot={} count={} selected={} code={} selectionReason={} detail={}",
           new Object[] {
             clientSession.characterId(),
             currentRequest.item(),
@@ -100,6 +100,7 @@ public final class PackageUseService {
             currentRequest.count(),
             currentRequest.selected(),
             outcome.code(),
+            outcome.selectionIssue(),
             outcome.detail()
           });
     } catch (RuntimeException runtimeException) {
@@ -119,13 +120,12 @@ public final class PackageUseService {
         clientSession,
         new Packet(58770, new PacketWriter().u8(outcome.ok() ? 1 : 0).toByteArray()));
     if (!outcome.ok()) {
-      boolean enabled =
-          outcome.code().equals("UNSUPPORTED_PACKAGE") && !outcome.detail().startsWith("Selected ");
+      boolean absentPackageSupport = outcome.code().equals("UNSUPPORTED_PACKAGE");
       String text;
       if (outcome.code().equals("INVENTORY_FULL")) {
         text = "\u80cc\u5305\u7a7a\u95f4\u4e0d\u8db3\uff0c\u793c\u5305\u5df2\u4fdd\u7559\u3002";
       } else {
-        if (enabled) {
+        if (absentPackageSupport) {
           text =
               "\u8be5\u793c\u5305\u6682\u4e0d\u652f\u6301\uff0c\u7269\u54c1\u5df2\u4fdd\u7559\u3002";
         } else {

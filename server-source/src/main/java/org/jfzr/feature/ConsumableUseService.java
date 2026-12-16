@@ -70,7 +70,10 @@ public final class ConsumableUseService {
     gameContext.sendPacket(
         clientSession,
         new Packet(14117, ConsumableUseCodec.reply(gameContext, clientSession, outcome)));
-    if (!outcome.ok()
+    if (outcome.selectionIssue() == ConsumableUseDao.SelectionIssue.PACKAGE_ROUTE_REQUIRED) {
+      gameContext.sendPacket(clientSession,
+          new Packet(3695, RoleListBuilder.wstr("请使用礼包选择界面，物品已保留。")));
+    } else if (!outcome.ok()
         && (outcome.code().startsWith("UNSUPPORTED")
             || outcome.code().startsWith("UNVERIFIED")
             || outcome.code().equals("UNKNOWN_RESOURCES"))) {

@@ -111,7 +111,7 @@ public final class ConsumableUseDao {
     return new ConsumableUseDao.Outcome(rejectKey, "", null, 0, List.of(), "");
   }
 
-  private static void packageItems(
+  private static SelectionIssue packageItems(
       QuestRulesDao.Value inputValue,
       String packageItemsKey,
       int index,
@@ -124,69 +124,77 @@ public final class ConsumableUseDao {
       throw new UnsupportedOperationException("Package requires a specialized opener");
     }
 
-    if (currentEnabled && !enabled) {
+    List entries =
+        inputValue.child("PackageLists").children().stream()
+            .filter(localValue -> localValue.child("RequireItemIds").empty())
+            .toList();
+    if (entries.size() != 1) {
       throw new UnsupportedOperationException(
-          "Selection package requires the client's selected item list");
-    } else if (!currentEnabled && !lookup.isEmpty()) {
-      throw new UnsupportedOperationException("Unexpected selected items on direct package");
-    } else {
-      List entries =
-          inputValue.child("PackageLists").children().stream()
-              .filter(localValue -> localValue.child("RequireItemIds").empty())
-              .toList();
-      if (entries.size() != 1) {
-        throw new UnsupportedOperationException(
-            "No unique package branch for the empty required-item key");
-      }
+          "No unique package branch for the empty required-item key");
+    }
 
-      LinkedHashMap orderedLookup = new LinkedHashMap();
-      long identifier = 0L;
+    LinkedHashMap orderedLookup = new LinkedHashMap();
+    long identifier = 0L;
 
-      for (QuestRulesDao.Value currentValue :
-          (java.lang.Iterable<QuestRulesDao.Value>) (java.lang.Iterable<?>) (entries)) {
-        if (currentValue.child("RequireItemIds").empty()
-            && currentValue.number("RequiredGold", 0L) == 0L
-            && (currentEnabled || currentValue.number("SelectionCount", 0L) == 0L)
-            && currentValue.child("LevelRange").empty()
-            && currentValue.child("RemainLockExpirationRange").empty()) {
-          if (currentEnabled) {
-            identifier = Math.addExact(identifier, currentValue.number("SelectionCount", 0L));
-          }
-
-          ArrayList currentEntries = new ArrayList();
-          ArrayList localEntries = new ArrayList();
-          double amount = 0.0;
-
-          for (QuestRulesDao.Value value2 : currentValue.child("ContainedItems").children()) {
-            amount +=
-                appendPackageCandidate(
-                    value2,
-                    packageItemsKey,
-                    currentEnabled,
-                    orderedLookup,
-                    currentEntries,
-                    localEntries);
-          }
-
-          if (currentEnabled) {
-            continue;
-          }
-
-          if (Double.isFinite(amount) && !(amount <= 0.0)) {
-            rewardRandomPackageDraws(index, inputLookup, currentEntries, localEntries, amount);
-            continue;
-          }
-
-          throw new UnsupportedOperationException("No positive package selection weight");
+    for (QuestRulesDao.Value currentValue :
+        (java.lang.Iterable<QuestRulesDao.Value>) (java.lang.Iterable<?>) (entries)) {
+      if (currentValue.child("RequireItemIds").empty()
+          && currentValue.number("RequiredGold", 0L) == 0L
+          && (currentEnabled || currentValue.number("SelectionCount", 0L) == 0L)
+          && currentValue.child("LevelRange").empty()
+          && currentValue.child("RemainLockExpirationRange").empty()) {
+        if (currentEnabled) {
+          identifier = Math.addExact(identifier, currentValue.number("SelectionCount", 0L));
         }
 
-        throw new UnsupportedOperationException("Package has extra conditions");
+        ArrayList currentEntries = new ArrayList();
+        ArrayList localEntries = new ArrayList();
+        double amount = 0.0;
+
+        for (QuestRulesDao.Value value2 : currentValue.child("ContainedItems").children()) {
+          amount +=
+              appendPackageCandidate(
+                  value2,
+                  packageItemsKey,
+                  currentEnabled,
+                  orderedLookup,
+                  currentEntries,
+                  localEntries);
+        }
+
+        if (currentEnabled) {
+          continue;
+        }
+
+        if (Double.isFinite(amount) && !(amount <= 0.0)) {
+          if (!lookup.isEmpty()) {
+            return SelectionIssue.UNEXPECTED_FOR_DIRECT;
+          }
+          rewardRandomPackageDraws(index, inputLookup, currentEntries, localEntries, amount);
+          continue;
+        }
+
+        throw new UnsupportedOperationException("No positive package selection weight");
       }
 
-      if (currentEnabled) {
-        rewardSelectedPackageItems(lookup, index, inputLookup, orderedLookup, identifier);
-      }
+      throw new UnsupportedOperationException("Package has extra conditions");
     }
+
+    if (currentEnabled) {
+      if (!enabled) {
+        return SelectionIssue.PACKAGE_ROUTE_REQUIRED;
+      }
+      return planSelectedPackageItems(lookup, index, inputLookup, orderedLookup, identifier);
+    }
+    return SelectionIssue.NONE;
+  }
+
+  public enum SelectionIssue {
+    NONE,
+    PACKAGE_ROUTE_REQUIRED,
+    UNEXPECTED_FOR_DIRECT,
+    INVALID_ITEM_OR_QUANTITY,
+    COUNT_MISMATCH
   }
 
   public static record Outcome(
@@ -195,7 +203,13 @@ public final class ConsumableUseDao {
       FeatureDb.InvRow before,
       int remaining,
       List<FeatureDb.InventoryChange> rewards,
-      String detail) {
+      String detail,
+      SelectionIssue selectionIssue) {
+    public Outcome(String code, String effect, FeatureDb.InvRow before, int remaining,
+        List<FeatureDb.InventoryChange> rewards, String detail) {
+      this(code, effect, before, remaining, rewards, detail, SelectionIssue.NONE);
+    }
+
     public boolean ok() {
       return this.code.equals("OK");
     }
@@ -538,13 +552,17 @@ public final class ConsumableUseDao {
           return reject(statement, "UNKNOWN_PACKAGE");
         }
 
-        packageItems(
+        SelectionIssue issue = packageItems(
             QuestRulesDao.parse(rows7.getString(1)),
             text2,
             localUseIndex,
             lookup,
             useKey != null,
             orderedLookup);
+        if (issue != SelectionIssue.NONE) {
+          statement.execute("ROLLBACK");
+          return new Outcome("INVALID_PACKAGE_SELECTION", "", null, 0, List.of(), "", issue);
+        }
       }
     }
 
@@ -715,37 +733,30 @@ public final class ConsumableUseDao {
     }
   }
 
-  private static void rewardSelectedPackageItems(
+  private static SelectionIssue planSelectedPackageItems(
       Map<String, Integer> lookup,
       int index,
-      Map<String, Integer> inputLookup,
-      LinkedHashMap orderedLookup,
-      long identifier) {
-    long currentIdentifier = 0L;
-    if (identifier < 1L) {
+      Map<String, Integer> pending,
+      Map<String, Integer> candidates,
+      long selectionsPerPackage) {
+    if (selectionsPerPackage < 1L) {
       throw new UnsupportedOperationException("Missing selected-item count");
     }
 
-    for (Entry currentEntry : lookup.entrySet()) {
-      Integer currentNumber = (Integer) orderedLookup.get(currentEntry.getKey());
-      if (currentNumber == null
-          || currentNumber < 1
-          || (Integer) currentEntry.getValue() < 1
-          || (Integer) currentEntry.getValue() % currentNumber != 0) {
-        throw new UnsupportedOperationException(
-            "Selected item is not a configured class candidate");
+    long choices = 0L;
+    for (var selection : lookup.entrySet()) {
+      Integer unit = candidates.get(selection.getKey());
+      Integer quantity = selection.getValue();
+      if (unit == null || unit < 1 || quantity == null || quantity < 1 || quantity % unit != 0) {
+        return SelectionIssue.INVALID_ITEM_OR_QUANTITY;
       }
-
-      currentIdentifier =
-          Math.addExact(
-              currentIdentifier, (long) ((Integer) currentEntry.getValue() / currentNumber));
-      inputLookup.merge(
-          (String) currentEntry.getKey(), (Integer) currentEntry.getValue(), Math::addExact);
+      choices = Math.addExact(choices, (long) (quantity / unit));
     }
-
-    if (currentIdentifier != Math.multiplyExact(identifier, index)) {
-      throw new UnsupportedOperationException("Selected count does not match open count");
+    if (choices != Math.multiplyExact(selectionsPerPackage, index)) {
+      return SelectionIssue.COUNT_MISMATCH;
     }
+    pending.putAll(lookup);
+    return SelectionIssue.NONE;
   }
 
   private static ItemTitle prepareConsumableEffect(
