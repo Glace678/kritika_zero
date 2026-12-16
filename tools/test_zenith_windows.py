@@ -1,14 +1,15 @@
 # 【模块职责】对实际 PE32 构建产物做只读复核，另用内存头部反例证明错误不能蒙混通过。
 # 【上游入口与下游输出】输入原生桥、Launcher、GM 的路径；校验静态导入后输出三个二进制诊断摘要。
-# 【线程模型与不变量】只在内存副本中修改版本号和位数；不启动 Windows 进程，不触碰安装路径。
+# 【线程模型与不变量】只在内存副本中修改版本、位数和物理桥符号表；不启动 Windows 进程，不触碰安装路径。
 # 【安全修改指南（供人类与轻量 AI 阅读）】工具链升级后运行 python tools/test_zenith_windows.py --bridge ... --launcher ... --gm ...。
 
 import argparse
 import json
 from pathlib import Path
 import struct
+import subprocess
 
-from zenith_windows_imports import headers, import_table, inspect, must, unknown
+from zenith_windows_imports import exported_names, headers, import_table, inspect, must, unknown
 
 
 def should_reject(check, *args):
@@ -27,6 +28,28 @@ def header_controls(data, managed):
         should_reject(headers, changed, managed)
     for end in [0, 2, 62, offset + 4, offset + 56]:
         should_reject(headers, data[:end], managed)
+
+
+def native_controls(path, receipt):
+    data = path.read_bytes()
+    offset, = struct.unpack_from("<I", data, 60)
+    for pos, change in [(8, 1), (94, 0x100), (94, 0x40)]:
+        changed = bytearray(data)
+        struct.pack_into("<H", changed, offset + pos, change)
+        should_reject(headers, changed, False)
+    command = ["i686-w64-mingw32-objdump", "-p", str(path)]
+    result = subprocess.run(command, check=True, capture_output=True, timeout=20)
+    text = result.stdout.decode("utf-8")
+    names = exported_names(text)
+    must(names == receipt["native_exports"] and len(names) == 44, "unexpected bridge exports")
+    must(path.read_bytes() == data, "bridge changed during controls")
+    for token in ("kpu_water_region", "kpu_duel_clip", "kpu_rig_create", "kpu_register_v1"):
+        must(text.count(token) == 1, "missing test symbol")
+        should_reject(exported_names, text.replace(token, "kpu_water_step"))
+    should_reject(exported_names, text.replace("kpu_mesh_part", "kpu_mesh_part@4"))
+    should_reject(exported_names, text.replace("Export RVA", "Forwarder RVA", 1))
+    should_reject(exported_names, text.split("[Ordinal/Name Pointer]", 1)[0])
+    should_reject(exported_names, text + text)
 
 
 def table_controls():
@@ -52,6 +75,7 @@ def main():
         managed = name != "bridge"
         receipts[name] = inspect(path, managed)
         header_controls(path.read_bytes(), managed)
+    native_controls(modules["bridge"], receipts["bridge"])
     print(json.dumps(receipts, indent=2, sort_keys=True))
     return int(any(r["post_xp_imports"] for r in receipts.values()))
 
