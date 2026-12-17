@@ -30,7 +30,9 @@ public final class ZenithBlessingContract {
     if (!Files.exists(folder)) {
       folder = root.resolveSibling("kritika_test/resource/Common/Database/Sdb");
     }
-    BlessingSdb.verify(folder, row, entry.changes());
+    var proof = BlessingXml.verify(root.resolve("Common/Database"), row);
+    require(entry.changes().equals(proof.changes()) && proof.visuals().size() == 1);
+    BlessingSdb.verify(folder, row, proof);
     var spell = BlessingSdb.read(folder, "SkillList", row.skill());
     var animation = BlessingSdb.read(folder, "ActionList", row.actorKey() + row.action());
     var buff = BlessingSdb.read(folder, "BuffList", row.buff());
@@ -38,7 +40,8 @@ public final class ZenithBlessingContract {
     int rejected = reject(() -> BlessingSdb.skill(changed(spell, row.ownerType()), row));
     rejected += reject(() -> BlessingSdb.action(changed(animation, "AddBuffLevel_1"), row));
     rejected += reject(() -> BlessingSdb.action(repeated(animation), row));
-    rejected += reject(() -> BlessingSdb.buff(changed(buff, row.delta()), row));
+    rejected += reject(() -> BlessingSdb.buff(changed(buff, row.delta()), row, proof.visuals()));
+    rejected += reject(() -> BlessingSdb.buff(buff, row, java.util.List.of()));
     var partial = new HashMap<>(entry.changes());
     partial.remove("CriticalDamageRatePlusToMonster");
     require(partial.size() == 1);

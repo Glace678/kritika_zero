@@ -137,9 +137,9 @@ public final class SkillBlessingBook {
       if (!row.eligible(rows)) {
         return;
       }
-      var delta = BlessingXml.verify(xml, row);
-      BlessingSdb.verify(binary, row, delta);
-      entries.put(key, new Entry(row, Map.copyOf(delta)));
+      var proof = BlessingXml.verify(xml, row);
+      BlessingSdb.verify(binary, row, proof);
+      entries.put(key, new Entry(row, proof.changes()));
     } catch (Exception mismatch) {
       LOG.warn("[blessings] discarded inconsistent row: {}", mismatch.getClass().getSimpleName());
     }

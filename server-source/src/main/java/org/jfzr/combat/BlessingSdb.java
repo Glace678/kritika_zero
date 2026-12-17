@@ -1,5 +1,5 @@
 // 【模块职责】核对 SDBM 键、技能动作列表、动作授予片段、祝福等级、属性引用和完整数值映射。
-// 【上游入口与下游输出】来自服务已筛选的静态规则与 XML，校验指定四张原表；不解析或授予无关字段。
+// 【上游入口与下游输出】来自服务已筛选的静态规则与 XML，校验指定四张原表；按结构核验完整效果，不授予无关属性。
 // 【线程模型与不变量】只读连接、按主键限长读取，不缓存 BLOB；一条引用必须只命中一次。
 // 【安全修改指南（供人类与轻量 AI 阅读）】不能把动作中出现过的单个名字当作施法依据；必须校验包含类型的整段。
 package org.jfzr.combat;
@@ -11,7 +11,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.Map;
 import org.jfzr.combat.SkillBlessingBook.Row;
 import org.jfzr.protocol.ItemHash;
@@ -21,11 +20,11 @@ final class BlessingSdb {
 
   private BlessingSdb() {}
 
-  static void verify(Path folder, Row row, Map<String, Double> delta) throws Exception {
+  static void verify(Path folder, Row row, BlessingXml.Proof proof) throws Exception {
     skill(read(folder, "SkillList", row.skill()), row);
     action(read(folder, "ActionList", row.actorKey() + row.action()), row);
-    buff(read(folder, "BuffList", row.buff()), row);
-    numbers(read(folder, "StatusDeltaInfo", row.delta()), row, delta);
+    buff(read(folder, "BuffList", row.buff()), row, proof.visuals());
+    numbers(read(folder, "StatusDeltaInfo", row.delta()), row, proof.changes());
   }
 
   static ByteBuffer read(Path folder, String table, String key) throws Exception {
@@ -79,55 +78,32 @@ final class BlessingSdb {
     unique(body, grant);
   }
 
-  static void buff(ByteBuffer body, Row row) {
-    require(wide(body).equals(row.buff()) && wide(body).equals(row.locale()));
-    require(wide(body).equals(row.buff()) && wide(body).equals("BLESS"));
-    require(wide(body).equals("NONE") && wide(body).equals("DEFAULT"));
-    require(body.getFloat() == -1 && body.get() == 1 && body.get() == 1);
-    require(body.getInt() == 6);
-    byte[] state = new byte[6];
-    body.get(state);
-    require(Arrays.equals(state, "Dummy\0".getBytes(StandardCharsets.US_ASCII)));
-    require(wide(body).equals(row.icon()) && body.getInt() == 1);
-    for (byte marker : new byte[] {0, 1, 1, 1, 0}) {
-      require(body.get() == marker);
-    }
-    require(body.getInt() == 1 && body.getInt() == 1);
-    require(body.getFloat() == 1 && body.getFloat() == (float) row.seconds());
-    require(body.getInt() == 0 && wide(body).equals(row.action()));
-    // OverrideActionId above is not StatusDeltaInfoId, even when their text is identical.
-    ByteBuffer reference = words("ALL_OBJECT_TYPE").putShort((short) 256).put(new byte[10]);
-    put(reference, row.delta());
-    body.position(unique(body, reference));
-    padding(body);
+  static void buff(ByteBuffer body, Row row, java.util.List<NativeBuff.Visual> visuals) {
+    var value = NativeBuff.decode(body, ItemHash.of(row.buff()));
+    require(value.id().equals(row.buff()));
+    var expected = new NativeBuff.Labels(row.locale(), row.buff(), "BLESS", "NONE", "DEFAULT", -1);
+    require(expected.equals(value.labels()));
+    require(value.display().equals(new NativeBuff.Display(true, true, "Dummy", row.icon())));
+    require(value.lifecycle().equals(new NativeBuff.Lifecycle(1, false, true, true, true, false)));
+    var level = new NativeBuff.Level(1, 1, (float) row.seconds(), Map.of(), row.action());
+    require(value.levels().size() == 1 && value.levels().getFirst().equals(level));
+    require(value.visuals().equals(visuals));
+    require(value.timer().equals("ICON_AND_TIMER") && value.overrides().isEmpty());
+    var limits = new NativeBuff.Limits(false, "UNKNOWN", 1, 666, "", "", "UNDEFINED", 0);
+    require(limits.equals(value.limits()));
+    // OverrideActionId and StatusDeltaInfoId may coincide; each has an independent position and contract.
+    var rules = new NativeBuff.Rules(false, false, "ALL_OBJECT_TYPE", false, "", 0, false, row.delta());
+    require(rules.equals(value.rules()));
   }
 
   static void numbers(ByteBuffer body, Row row, Map<String, Double> expected) {
-    require(wide(body).equals(row.delta()) && wide(body).equals("ADD"));
-    require(wide(body).equals("UNKNOWN") && body.getInt() == 0);
-    int count = body.getInt();
-    require(count == expected.size());
-    var actual = new HashMap<String, Double>();
-    for (int i = 0; i < count; i++) {
-      String name = wide(body);
-      double value = body.getDouble();
-      require(Double.isFinite(value) && actual.putIfAbsent(name, value) == null);
-    }
-    require(expected.equals(actual));
-    padding(body);
+    var delta = NativeDelta.decode(body, ItemHash.of(row.delta()));
+    require(delta.id().equals(row.delta()) && delta.type().equals("ADD") && delta.scope().equals("UNKNOWN"));
+    require(delta.tags().isEmpty() && expected.equals(delta.values()));
   }
 
   static String wide(ByteBuffer body) {
-    int units = body.getInt();
-    require(units >= 1 && units <= 1024);
-    var result = new StringBuilder(units - 1);
-    for (int i = 1; i < units; i++) {
-      char c = body.getChar();
-      require(c != 0 && !Character.isSurrogate(c));
-      result.append(c);
-    }
-    require(body.getChar() == 0);
-    return result.toString();
+    return NativeEffectReader.wide(body);
   }
 
   static ByteBuffer words(String... values) {
@@ -156,11 +132,6 @@ final class BlessingSdb {
     return end;
   }
 
-  private static void padding(ByteBuffer body) {
-    while (body.hasRemaining()) {
-      require(body.get() == 0);
-    }
-  }
 
   private static void require(boolean ok) {
     if (!ok) {

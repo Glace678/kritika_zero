@@ -15,14 +15,16 @@ import org.w3c.dom.Element;
 final class BlessingXml {
   private BlessingXml() {}
 
-  static Map<String, Double> verify(Path base, Row row) throws Exception {
+  record Proof(Map<String, Double> changes, List<NativeBuff.Visual> visuals) {}
+
+  static Proof verify(Path base, Row row) throws Exception {
     Element skill = find(base, row.skillFile(), "Skills", "Skill", row.skill());
     require(row.skillFile().startsWith("Skill/") && row.buffFile().startsWith("Buff/"));
     checkSkill(skill, row);
     Element buff = find(base, row.buffFile(), "Buffs", "Buff", row.buff());
     checkBuff(buff, row);
     Element status = find(base, "StatusDeltaInfo.xml", "StatusDeltaInfo", "StatusDeltaInfo", row.delta());
-    return numbers(status, row);
+    return new Proof(Map.copyOf(numbers(status, row)), visuals(buff));
   }
 
   private static Element find(Path base, String file, String collection, String type, String id)
@@ -56,6 +58,34 @@ final class BlessingXml {
     require(!choices.isEmpty() && choices.getFirst().equals(row.action()));
     require(choices.size() == choices.stream().distinct().count());
     require(String.join("|", choices).equals(row.actions()));
+  }
+
+  private static List<NativeBuff.Visual> visuals(Element buff) {
+    var groups = CombatXml.children(buff, "Effects");
+    if (groups.isEmpty()) {
+      return List.of();
+    }
+    require(groups.size() == 1);
+    var entries = CombatXml.children(groups.getFirst(), "item");
+    require(entries.size() <= 32);
+    return entries.stream().map(BlessingXml::visual).toList();
+  }
+
+  private static NativeBuff.Visual visual(Element effect) {
+    String file = only(effect, "FilePath").getAttribute("value");
+    require(!file.isBlank());
+    var flags = CombatXml.children(effect, "ApplyAnimationSpeed");
+    require(flags.size() <= 1);
+    boolean animate = true;
+    if (!flags.isEmpty()) {
+      String value = flags.getFirst().getAttribute("value");
+      require("true".equals(value) || "false".equals(value));
+      animate = Boolean.parseBoolean(value);
+    }
+    // Paths are identifiers for equality only; this reader never opens an asset.
+    return new NativeBuff.Visual(file, only(effect, "PositionType").getAttribute("value"),
+        only(effect, "DirectionType").getAttribute("value"), only(effect, "ScaleType").getAttribute("value"),
+        1, -1, -1, "ACTION_CHANGE", true, animate, false, false);
   }
 
   private static void checkBuff(Element buff, Row row) {
