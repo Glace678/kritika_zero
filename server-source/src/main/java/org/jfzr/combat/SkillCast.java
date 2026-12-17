@@ -92,19 +92,10 @@ public final class SkillCast {
   private static Map<Integer, Definition> readSkillCatalog(Path inputPath) {
     Map<Integer, Definition> ds = new HashMap<>();
     Set<Integer> ambiguous = new HashSet<>();
-    Path dir = inputPath.resolve("Common/Database/Skill");
-    if (!Files.isDirectory(dir)) {
-      return Map.of();
-    }
-
-    try (var paths = Files.walk(dir)) {
-      for (Path file :
-          paths
-              .filter(Files::isRegularFile)
-              .filter(localPath -> localPath.toString().endsWith(".xml"))
-              .sorted()
-              .toList()) {
-        readSkillFile(file, ds, ambiguous);
+    try {
+      var manifest = SkillManifest.read(inputPath);
+      for (Path file : manifest.files()) {
+        readSkillFile(file, manifest.required(), ds, ambiguous);
       }
     } catch (Exception failure) {
       throw new IllegalStateException("Cannot load local skill catalog", failure);
@@ -113,63 +104,88 @@ public final class SkillCast {
     return Map.copyOf(ds);
   }
 
-  private static void readSkillFile(Path file, Map<Integer, Definition> ds, Set<Integer> ambiguous)
+  private static void readSkillFile(
+      Path file, boolean required, Map<Integer, Definition> ds, Set<Integer> ambiguous)
       throws Exception {
-    Element skills = CombatXml.child(CombatXml.load(file), "Skills");
-    for (Element currentElement : CombatXml.children(skills, "item")) {
-      putSkill(currentElement, ds, ambiguous);
+    var lists = CombatXml.children(CombatXml.load(file), "Skills");
+    if (lists.size() > 1 || required && lists.isEmpty()) {
+      throw new IllegalStateException("Unexpected skill list count");
+    }
+    for (Element skills : lists) {
+      for (Element item : CombatXml.children(skills, "item")) {
+        putSkill(item, ds, ambiguous);
+      }
     }
   }
 
-  private static void putSkill(
-      Element currentElement, Map<Integer, Definition> ds, Set<Integer> ambiguous) {
-    if (!"ACTIVE".equals(CombatXml.val(currentElement, "SkillType"))) {
+  private static void putSkill(Element item, Map<Integer, Definition> ds, Set<Integer> ambiguous) {
+    var kinds = CombatXml.children(item, "SkillType");
+    if (kinds.stream().noneMatch(kind -> "ACTIVE".equals(kind.getAttribute("value")))) {
       return;
     }
-
-    Element localElement = CombatXml.child(currentElement, "SkillDetailInfo");
-    String id = CombatXml.val(currentElement, "Id");
-    if (id.isBlank() || localElement == null) {
+    var ids = CombatXml.children(item, "Id");
+    if (kinds.size() != 1 || ids.size() != 1) {
+      for (Element field : ids) {
+        String key = field.getAttribute("value");
+        if (!key.isBlank()) {
+          ambiguous.add(ItemHash.of(key));
+        }
+      }
       return;
     }
+    String id = ids.getFirst().getAttribute("value");
+    if (id.isBlank()) {
+      return;
+    }
+    int hash = ItemHash.of(id);
+    Definition parsed = definition(item, id);
+    // Exclude unsupported shapes too, regardless of whether they precede or follow a usable row.
+    if (parsed == null) {
+      ambiguous.add(hash);
+      return;
+    }
+    var before = ds.putIfAbsent(hash, parsed);
+    if (before != null && !before.equals(parsed)) {
+      ambiguous.add(hash);
+    }
+  }
 
+  private static String number(Element fields, String key) {
+    var values = CombatXml.children(fields, key);
+    if (values.size() != 1) {
+      throw new NumberFormatException("Missing or duplicate skill number");
+    }
+    return values.getFirst().getAttribute("value");
+  }
+
+  private static Definition definition(Element item, String id) {
+    var details = CombatXml.children(item, "SkillDetailInfo");
+    if (details.size() != 1 || CombatXml.children(item, "ElementalAttribute").size() > 1
+        || CombatXml.children(item, "PhysicalAttribute").size() > 1) {
+      return null;
+    }
+    Element fields = details.getFirst();
     try {
-      int n = Integer.parseInt(CombatXml.val(localElement, "AttackNum")),
-          m = Integer.parseInt(CombatXml.val(localElement, "MaxLevel"));
-      double a = Double.parseDouble(CombatXml.val(localElement, "AttackPowerRate")),
-          g = Double.parseDouble(CombatXml.val(localElement, "AttackPowerRatePerLevel")),
-          mp = Double.parseDouble(CombatXml.val(localElement, "ConsumeMp")),
-          cd = Double.parseDouble(CombatXml.val(localElement, "Cooldown"));
-      if (m < 1
-          || n < 1
-          || n > 256
-          || !Double.isFinite(a + g + mp + cd)
-          || a <= 0
-          || g < 0
-          || mp < 0
-          || cd < 0) {
-        return;
+      int count = Integer.parseInt(number(fields, "AttackNum"));
+      int max = Integer.parseInt(number(fields, "MaxLevel"));
+      double power = Double.parseDouble(number(fields, "AttackPowerRate"));
+      double growth = Double.parseDouble(number(fields, "AttackPowerRatePerLevel"));
+      double mp = Double.parseDouble(number(fields, "ConsumeMp"));
+      double cooldown = Double.parseDouble(number(fields, "Cooldown"));
+      if (max < 1 || count < 1 || count > 256 || power <= 0 || growth < 0 || mp < 0 || cooldown < 0
+          || !Double.isFinite(power + growth + mp + cooldown)
+          || !Double.isFinite(power + (max - 1) * growth)
+          || cooldown * 1e9 >= Long.MAX_VALUE) {
+        return null;
       }
-
-      var def =
-          new Definition(
-              id,
-              m,
-              n,
-              a,
-              g,
-              mp,
-              cd,
-              CombatXml.val(currentElement, "ElementalAttribute").toUpperCase(Locale.ROOT),
-              CombatXml.val(currentElement, "PhysicalAttribute").toUpperCase(Locale.ROOT));
-      int h = ItemHash.of(id);
-      var before = ds.putIfAbsent(h, def);
-      if (before != null && !before.equals(def)) {
-        ambiguous.add(h);
-      }
-
-    } catch (NumberFormatException ignored) {
-      /* absent or nonnumeric payload: no cast */
+      return new Definition(
+          id, max, count, power, growth, mp, cooldown,
+          CombatXml.val(item, "ElementalAttribute").toUpperCase(Locale.ROOT),
+          CombatXml.val(item, "PhysicalAttribute").toUpperCase(Locale.ROOT));
+    } catch (NumberFormatException malformed) {
+      org.slf4j.LoggerFactory.getLogger(SkillCast.class)
+          .warn("Omitting nonnumeric or ambiguous active skill: {}", Integer.toUnsignedString(ItemHash.of(id)));
+      return null;
     }
   }
 
