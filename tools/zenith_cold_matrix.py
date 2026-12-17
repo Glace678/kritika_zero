@@ -8,6 +8,7 @@ from pathlib import Path
 
 from zenith_cold_audit import claim, same
 from zenith_cold_book import ALL, authentic
+from zenith_cold_catalog import EVIDENCE, recheck
 from zenith_cold_guide import checked_guides
 from zenith_cold_inputs import digest, require
 from zenith_cold_metrics import LINT_FILES, checked_lint
@@ -61,6 +62,8 @@ def evaluate(code, context):
         return checked_lint(context.roots, context.base / "readability")
     if code == "GV-05":
         return checked_guides(context.roots, context.read("readability/freeze.json"))
+    if code == "EO-09":
+        return recheck(context)
     if code in LINKS:
         return repeat_lock(code, context)
     raise ValueError(code + ": no independent domain reading")
@@ -91,6 +94,8 @@ def measure(code, requirement, build, context):
         require(set(row["evidence_hashes"]) == expected, "different lint evidence")
     if code == "GV-05":
         require(set(row["evidence_hashes"]) == {"readability/freeze.json"}, "different navigation evidence")
+    if code == "EO-09":
+        require(set(row["evidence_hashes"]) == set(EVIDENCE), "incomplete CHD witness")
     resolved = evaluate(code, context)
     require(same(resolved, row["values"]), "values disagree with independent calculation")
     return resolved
