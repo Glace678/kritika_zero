@@ -10,6 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -92,6 +93,10 @@ public final class P12CombatStageService {
       Packet packet,
       Map<String, Object> overrides) {
     if ("ActionSystem".equals(systemName)) {
+      if (packet.opcode() == OP_RESET_COOLDOWN) {
+        practiceReset(stateDao, clientSession, packet);
+        return;
+      }
       handleAction(stateDao, characterId, packet, overrides);
       return;
     }
@@ -104,6 +109,16 @@ public final class P12CombatStageService {
       return;
     }
     handleStage(stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  private static void practiceReset(P12WaveStateDao state, Session session, Packet packet) {
+    try {
+      NativeRequestEnvelope.payload(packet, 0, 0);
+    } catch (IllegalArgumentException malformed) {
+      return;
+    }
+    // The route is one-way. The shared P12 audit counts arrivals, not successful resets.
+    session.stageRoom().combat().requestPracticeReset(state.database(), session);
   }
 
   private static void handleAction(
@@ -132,12 +147,6 @@ public final class P12CombatStageService {
 
   private static void handleCooldownControls(
       P12WaveStateDao stateDao, int characterId, int opcode, Packet packet) {
-    if (opcode == OP_RESET_COOLDOWN) {
-      stateDao.putPreference(
-          characterId, "cooldown_reset_at", Long.toString(System.currentTimeMillis()));
-      stateDao.incrementProgressionLevel(characterId, "cooldown_resets", "RESET", 1);
-      return;
-    }
     if (opcode == OP_REDUCE_COOLDOWNS) {
       stateDao.incrementProgressionLevel(characterId, "cooldown_reduces", "REDUCED", 1);
       return;

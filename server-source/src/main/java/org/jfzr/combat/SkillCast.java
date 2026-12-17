@@ -46,6 +46,9 @@ public final class SkillCast {
   private final Map<String, Long> ready = new HashMap<>();
   private double lastMp = Double.NaN;
   private int manaOwner;
+  // No flag on a client packet supplies this binding: only a learned, paid cast sets the serial.
+  private int castingSerial;
+  private PracticeResetGate practice;
   private List<Contact> contacts = List.of();
   private int next;
   private long until;
@@ -57,8 +60,24 @@ public final class SkillCast {
   }
 
   public void reset() {
+    practice = null;
+    castingSerial = 0;
     ready.clear();
     clearWindow();
+  }
+
+  public void bindPractice(Database database, Path root, Session owner) {
+    practice = new PracticeResetGate(database, root, owner);
+  }
+
+  /** The practice command must not change contacts, contact deadlines, cast IDs, HP or MP. */
+  public boolean resetPracticeCooldowns(Database db, Session actor) {
+    if (practice == null || actor == null || actor.characterId() != manaOwner
+        || actor.playerSerial() != castingSerial || ready.isEmpty() || !practice.permits(db, actor)) {
+      return false;
+    }
+    ready.clear();
+    return true;
   }
 
   public Contact take(long now) {
@@ -444,6 +463,7 @@ public final class SkillCast {
       return reject("insufficient MP " + mp + " < " + cost);
     }
 
+    castingSerial = clientSession.playerSerial();
     long acceptedCast = ++castSequence;
     var parts = new ArrayList<Contact>();
     boolean mapped =

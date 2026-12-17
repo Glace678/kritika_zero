@@ -131,6 +131,17 @@ public final class StageCombatState {
         && casts.start(combatDb, combatResources, clientSession, body, System.nanoTime());
   }
 
+  /** Only the owner's event loop can issue this command. Check the current room before touching its cast. */
+  public synchronized boolean requestPracticeReset(Database db, Session actor) {
+    if (actor == null || actor.stageRoom().combat() != this || actor.channel() == null
+        || !actor.channel().isActive() || !actor.channel().eventLoop().inEventLoop()
+        || db != combatDb || tower != null
+        || settleSent || settlementRequested || bossDead || formulas == null) {
+      return false;
+    }
+    return casts.resetPracticeCooldowns(db, actor);
+  }
+
   public synchronized void statusEffect(String source, Map<String, Double> deltas, long expires) {
     modifiers.put(source, deltas, expires);
   }
@@ -224,6 +235,7 @@ public final class StageCombatState {
     boundRun = clientSession.dungeonRunId();
     boundStage = clientSession.currentStage();
     boundDifficulty = clientSession.dungeonDifficulty();
+    casts.bindPractice(db, resources, clientSession);
     opponents.clear();
     phaseStarted.clear();
   }
