@@ -30,6 +30,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private int accLen;
   private long lastRxAtNanos;
   private boolean idleWarned;
+  private boolean disconnectDelivered;
 
   public ConnectionHandler(GameContext gameContext, Stage inputStage, StageHandler stageHandler) {
     this.ctx = gameContext;
@@ -38,6 +39,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   }
 
   public void channelActive(ChannelHandlerContext channelContext) {
+    this.disconnectDelivered = false;
     this.session = new Session(this.ctx.sessions().nextId(), channelContext.channel(), this.stage);
     this.ctx.sessions().add(this.session);
     this.acc = new byte[this.ctx.frameCodec().dumpLimit() * 4];
@@ -66,10 +68,14 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         return;
       }
 
-      byte[] rawBytes = new byte[readableBytes];
-      inputBuffer.readBytes(rawBytes);
-      log.info("[{}] 原始 {} 字节: {}", new Object[] {this.session, readableBytes, "[omitted]"});
-      this.handler.onRawData(this.session, rawBytes, readableBytes);
+      log.info("[{}] 原始 {} 字节: [omitted]", this.session, readableBytes);
+      if (this.handler instanceof StageHandler.RawObserver observer) {
+        byte[] rawBytes = new byte[readableBytes];
+        inputBuffer.readBytes(rawBytes);
+        observer.onRawData(this.session, rawBytes, readableBytes);
+      } else {
+        inputBuffer.skipBytes(readableBytes);
+      }
     } catch (Exception readFailure) {
       log.error(
           "[{}] 处理数据失败: {}", new Object[] {this.session, readFailure.toString(), readFailure});
@@ -268,7 +274,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   }
 
   public void channelInactive(ChannelHandlerContext channelContext) {
-    if (this.session != null) {
+    if (this.session != null && !this.disconnectDelivered) {
       log.info(
           "[{}] 断开 {} | {}",
           new Object[] {
@@ -278,8 +284,15 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         var counts = WriteBatchScope.counts(channelContext.channel());
         log.info("[phase4] transport frames={} flushes={}", counts.frames(), counts.flushes());
       }
-      this.handler.onDisconnect(this.session);
-      this.ctx.sessions().remove(this.session);
+      Session closing = this.session;
+      this.disconnectDelivered = true;
+      try {
+        if (this.handler instanceof StageHandler.DisconnectObserver observer) {
+          observer.onDisconnect(closing);
+        }
+      } finally {
+        this.ctx.sessions().remove(closing);
+      }
     }
   }
 

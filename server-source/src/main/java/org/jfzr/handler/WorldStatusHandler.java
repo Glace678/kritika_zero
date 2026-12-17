@@ -12,7 +12,7 @@ import org.jfzr.util.Hex;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public final class WorldStatusHandler implements StageHandler {
+public final class WorldStatusHandler implements StageHandler.RawObserver {
   private static final Logger log = LoggerFactory.getLogger(WorldStatusHandler.class);
   private final GameContext ctx;
 

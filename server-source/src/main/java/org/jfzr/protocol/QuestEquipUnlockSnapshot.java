@@ -13,13 +13,14 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 
 public final class QuestEquipUnlockSnapshot {
+  private static final int MAX_LIST_ITEMS = 4096;
+
   private QuestEquipUnlockSnapshot() {}
 
   public static Packet rewrite(GameContext gameContext, Session clientSession, Packet packet) {
@@ -34,7 +35,7 @@ public final class QuestEquipUnlockSnapshot {
       if (character == null) {
         return packet;
       } else {
-        Map lookup = new QuestAuxiliaryDao(gameContext.database()).unlocked(character.id());
+        Map<String, Integer> lookup = new QuestAuxiliaryDao(gameContext.database()).unlocked(character.id());
         byte[] currentMerge = merge(packet.body(), lookup.values());
         QuestAuxiliarySync.restoredUnlocks(clientSession, character.id(), lookup.keySet());
         return new Packet(packet.opcode(), currentMerge);
@@ -49,8 +50,9 @@ public final class QuestEquipUnlockSnapshot {
         .values()
         .forEach((number, entries) -> orderedLookup.put(number, new ArrayList<>(entries)));
     if (!inputValues.isEmpty()) {
-      List currentEntries =
-          orderedLookup.computeIfAbsent(Integer.valueOf(0), inputNumber -> new ArrayList());
+      List<Integer> currentEntries =
+          orderedLookup.computeIfAbsent(0, unused -> new ArrayList<>());
+      requireCapacity(orderedLookup.size());
 
       for (int currentNumber : inputValues) {
         if (currentNumber < 0 || currentNumber > 65535) {
@@ -58,6 +60,7 @@ public final class QuestEquipUnlockSnapshot {
         }
 
         if (!currentEntries.contains(currentNumber)) {
+          requireCapacity(currentEntries.size() + 1);
           currentEntries.add(currentNumber);
         }
       }
@@ -70,6 +73,12 @@ public final class QuestEquipUnlockSnapshot {
             .bytes(encode(orderedLookup))
             .bytes(Arrays.copyOfRange(payload, currentSpan.end(), payload.length))
             .toByteArray();
+  }
+
+  private static void requireCapacity(int size) {
+    if (size > MAX_LIST_ITEMS) {
+      throw new IllegalArgumentException("Unlock snapshot list exceeds reader capacity");
+    }
   }
 
   public static Map<Integer, List<Integer>> read(byte[] payload) {
@@ -92,19 +101,16 @@ public final class QuestEquipUnlockSnapshot {
             .u32((long) lookup.size());
     int number = 0;
 
-    for (Entry entry : lookup.entrySet()) {
+    for (var entry : lookup.entrySet()) {
       packetWriter
-          .u32((long) ((Integer) entry.getKey()).intValue())
+          .u32(entry.getKey())
           .fieldTag("item_second_" + number++)
           .fieldTag("array")
-          .u32((long) ((List) entry.getValue()).size());
-
-      for (int currentNumber :
-          (java.lang.Iterable<Integer>) (java.lang.Iterable<?>) ((List) entry.getValue())) {
-        packetWriter.u32((long) currentNumber);
+          .u32(entry.getValue().size());
+      for (int slot : entry.getValue()) {
+        packetWriter.u32(slot);
       }
     }
-
     return packetWriter.toByteArray();
   }
 
@@ -114,64 +120,73 @@ public final class QuestEquipUnlockSnapshot {
     QuestCodec.readString(packetReader);
     tag(packetReader, "DynamicInfo");
     tag(packetReader, "Apple::DynamicPlayerInfo");
-    QuestEquipUnlockSnapshot.Span currentSpan = null;
-
-    for (int position = packetReader.position(); position + 12 <= payload.length; position++) {
-      PacketReader currentPacketReader = new PacketReader(payload, position);
-      if (currentPacketReader.u16() == OpcodeHash.hash16("UnlockedEquipSlotList")
-          && currentPacketReader.u16() == OpcodeHash.hash16("associative_array")) {
-        try {
-          Span candidate = readUnlockMapCandidate(currentPacketReader, position);
-          if (candidate == null) {
-            continue;
-          }
-          if (currentSpan != null) {
-            throw new IllegalStateException("Ambiguous typed equipment-unlock map");
-          }
-          currentSpan = candidate;
-        } catch (IndexOutOfBoundsException | IllegalArgumentException runtimeException) {
-        }
+    Span found = null;
+    int firstTag = OpcodeHash.hash16("UnlockedEquipSlotList");
+    for (int offset = packetReader.position(); offset <= payload.length - 12; offset++) {
+      if ((payload[offset] & 255) != (firstTag & 255)) {
+        continue;
       }
+      Span candidate = readCandidate(new PacketReader(payload, offset), offset);
+      if (candidate == null) {
+        continue;
+      }
+      if (found != null) {
+        throw new IllegalStateException("Ambiguous typed equipment-unlock map");
+      }
+      found = candidate;
     }
-
-    if (currentSpan == null) {
+    if (found == null) {
       throw new IllegalArgumentException("Missing typed equipment-unlock map");
-    } else {
-      return currentSpan;
     }
+    return found;
   }
 
-  private static Span readUnlockMapCandidate(PacketReader currentPacketReader, int position) {
-    long u32 = currentPacketReader.u32();
-    if (u32 > 4096L || u32 * 12L > (long) currentPacketReader.remaining()) {
+  // 相同短标签可出现在其他子结构。核实容器、每个索引标签和后继字段，不靠吞异常定位。
+  private static Span readCandidate(PacketReader reader, int start) {
+    if (!mapHeader(reader, "UnlockedEquipSlotList")) {
       return null;
     }
-    LinkedHashMap orderedLookup = new LinkedHashMap();
-
-    for (int index = 0; (long) index < u32; index++) {
-      int currentU32 = (int) currentPacketReader.u32();
-      tag(currentPacketReader, "item_second_" + index);
-      tag(currentPacketReader, "array");
-      long localU32 = currentPacketReader.u32();
-      if (localU32 > 4096L || localU32 * 4L > (long) currentPacketReader.remaining()) {
-        throw new IllegalArgumentException("Invalid unlock vector");
+    long tabs = reader.u32();
+    if (tabs > MAX_LIST_ITEMS || tabs * 12 + 4 > reader.remaining()) {
+      return null;
+    }
+    Map<Integer, List<Integer>> values = new LinkedHashMap<>();
+    for (int index = 0; index < tabs; index++) {
+      if (reader.remaining() < 12) {
+        return null;
       }
-
-      ArrayList entries = new ArrayList();
-
-      for (int currentIndex = 0; (long) currentIndex < localU32; currentIndex++) {
-        entries.add((int) currentPacketReader.u32());
-      }
-
-      if (orderedLookup.putIfAbsent(currentU32, List.copyOf(entries)) != null) {
-        throw new IllegalArgumentException("Duplicate unlock tab");
+      int tab = (int) reader.u32();
+      List<Integer> slots = readSlots(reader, index);
+      if (slots == null || values.putIfAbsent(tab, slots) != null) {
+        return null;
       }
     }
+    int end = reader.position();
+    if (!mapHeader(reader, "PartyIntrusionProbabilites")) {
+      return null;
+    }
+    return new Span(start, end, Collections.unmodifiableMap(values));
+  }
 
-    int currentPosition = currentPacketReader.position();
-    tag(currentPacketReader, "PartyIntrusionProbabilites");
-    tag(currentPacketReader, "associative_array");
-    return new Span(position, currentPosition, Collections.unmodifiableMap(orderedLookup));
+  private static boolean mapHeader(PacketReader reader, String key) {
+    return reader.remaining() >= 4 && reader.u16() == OpcodeHash.hash16(key)
+        && reader.u16() == OpcodeHash.hash16("associative_array");
+  }
+
+  private static List<Integer> readSlots(PacketReader reader, int index) {
+    if (reader.remaining() < 8 || reader.u16() != OpcodeHash.hash16("item_second_" + index)
+        || reader.u16() != OpcodeHash.hash16("array")) {
+      return null;
+    }
+    long count = reader.u32();
+    if (count > MAX_LIST_ITEMS || count * 4 > reader.remaining()) {
+      return null;
+    }
+    List<Integer> slots = new ArrayList<>((int) count);
+    for (int item = 0; item < count; item++) {
+      slots.add((int) reader.u32());
+    }
+    return List.copyOf(slots);
   }
 
   private static void tag(PacketReader packetReader, String tagKey) {

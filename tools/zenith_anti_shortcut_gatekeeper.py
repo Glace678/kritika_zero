@@ -45,8 +45,12 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def frozen(evidence, filename, source):
-    index = read_json(evidence / filename)
+def frozen(evidence, filename, source, *, keep_proof=False):
+    if keep_proof:
+        from zenith_stock_rollback import load_json
+        index = load_json(evidence / filename)
+    else:
+        index = read_json(evidence / filename)
     if index["source"] != source:
         raise ValueError("source mismatch")
     proof = index["proof"]
@@ -58,12 +62,14 @@ def frozen(evidence, filename, source):
             raise ValueError("evidence must be a distinct file under evidence root")
         if digest(path) != expected:
             raise ValueError(f"evidence mismatch: {name}")
+    if keep_proof:
+        return index["data"], proof
     return index["data"]
 
 
-def inspect_receipt(evidence, filename, source, rule):
+def inspect_receipt(evidence, filename, source, rule, *, keep_proof=False):
     try:
-        data = frozen(evidence, filename, source)
+        data = frozen(evidence, filename, source, keep_proof=keep_proof)
         return rule(data)
     except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError) as exc:
         return verdict(False, record=filename, reason=f"{type(exc).__name__}: {exc}")
@@ -92,6 +98,10 @@ def audit(server, client, evidence):
     def run(name, rule):
         return inspect_receipt(evidence, name, before, rule)
 
+    def measured_rollback(pair):
+        data, proof = pair
+        return rollback(data, (evidence.resolve(), client.resolve(), proof, digest))
+
     checks = {
         "01": run("causality.json", lambda data: causal(data, candidates)),
         "02": magic,
@@ -102,7 +112,7 @@ def audit(server, client, evidence):
         "07": assess(evidence, before),
         "08": run("readability.json", lint),
         "09": run("ZENITH_146_GATES_FINAL_RECEIPT.json", clean),
-        "10": run("rollback.json", rollback),
+        "10": inspect_receipt(evidence, "rollback.json", before, measured_rollback, keep_proof=True),
     }
     after = {key: fingerprint(path) for key, path in paths.items()}
     stable = before == after

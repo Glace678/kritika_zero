@@ -22,7 +22,7 @@ import org.jfzr.util.Hex;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public final class GatewayHandler implements StageHandler {
+public final class GatewayHandler implements StageHandler.RawObserver, StageHandler.DisconnectObserver {
   private static final Logger log = LoggerFactory.getLogger(GatewayHandler.class);
   private static final int OP_LOGON = 28971;
   private static final int OP_LOGON_RESULT = 22454;

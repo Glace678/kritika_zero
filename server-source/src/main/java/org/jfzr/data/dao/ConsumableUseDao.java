@@ -527,10 +527,15 @@ public final class ConsumableUseDao {
       return reject(statement, "UNVERIFIED_EFFECT");
     }
 
-    String text2;
+    String characterClass;
+    int characterLevel;
     try (PreparedStatement currentFindGameCharacter =
         connection.prepareStatement(
-            "SELECT i.Id FROM game_character ch JOIN ClassInfo i ON CAST(i.ClassType AS INTEGER)=ch.class_id WHERE ch.id=? ORDER BY i.row_id LIMIT 1")) {
+            """
+            SELECT i.Id,ch.level FROM game_character ch
+            JOIN ClassInfo i ON CAST(i.ClassType AS INTEGER)=ch.class_id
+            WHERE ch.id=? ORDER BY i.row_id LIMIT 1
+            """)) {
       currentFindGameCharacter.setLong(1, useId);
 
       try (ResultSet rows6 = currentFindGameCharacter.executeQuery()) {
@@ -538,7 +543,8 @@ public final class ConsumableUseDao {
           return reject(statement, "NO_CHARACTER");
         }
 
-        text2 = rows6.getString(1);
+        characterClass = rows6.getString(1);
+        characterLevel = rows6.getInt(2);
       }
     }
 
@@ -552,13 +558,23 @@ public final class ConsumableUseDao {
           return reject(statement, "UNKNOWN_PACKAGE");
         }
 
-        SelectionIssue issue = packageItems(
-            QuestRulesDao.parse(rows7.getString(1)),
-            text2,
-            localUseIndex,
-            lookup,
-            useKey != null,
-            orderedLookup);
+        var rule = QuestRulesDao.parse(rows7.getString(1));
+        SelectionIssue issue;
+        if ("NORMAL".equals(rule.value("ItemPackageType"))) {
+          var plan = LevelPackage.resolve(rule, itemPackageId, characterLevel);
+          if (!plan.recognized()) {
+            return reject(statement, "UNSUPPORTED_PACKAGE");
+          }
+          if (plan.item().isEmpty()) {
+            return reject(statement, "LEVEL_LIMIT");
+          }
+          issue = lookup.isEmpty() ? SelectionIssue.NONE : SelectionIssue.UNEXPECTED_FOR_DIRECT;
+          if (issue == SelectionIssue.NONE) {
+            orderedLookup.put(plan.item(), localUseIndex);
+          }
+        } else {
+          issue = packageItems(rule, characterClass, localUseIndex, lookup, useKey != null, orderedLookup);
+        }
         if (issue != SelectionIssue.NONE) {
           statement.execute("ROLLBACK");
           return new Outcome("INVALID_PACKAGE_SELECTION", "", null, 0, List.of(), "", issue);

@@ -11,11 +11,17 @@ import org.jfzr.session.Stage;
 public interface StageHandler {
   Stage stage();
 
-  default void onConnect(Session clientSession) {}
+  void onConnect(Session clientSession);
 
-  default void onRawData(Session clientSession, byte[] payload, int onRawDataIndex) {}
+  void onPacket(Session clientSession, Packet packet);
 
-  default void onPacket(Session clientSession, Packet packet) {}
+  /** 仅明确消费原始数据的阶段参与诊断副本分配；所有阶段仍在网络层统计字节。 */
+  interface RawObserver extends StageHandler {
+    void onRawData(Session clientSession, byte[] payload, int count);
+  }
 
-  default void onDisconnect(Session clientSession) {}
+  /** 需要本地清理的阶段订阅；全局连接表由网络层统一释放。 */
+  interface DisconnectObserver extends StageHandler {
+    void onDisconnect(Session clientSession);
+  }
 }

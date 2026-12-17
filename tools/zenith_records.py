@@ -161,13 +161,11 @@ def clean(data):
     return verdict(rebuilt and not missing and not failures, missing=sorted(missing), failed=sorted(failures))
 
 
-def rollback(data):
-    stock, after = data["before"], data["after"]
-    names = set(stock)
-    proof = len(data["stock_binaries"]) == len(set(data["stock_binaries"])) == 22
-    proof = proof and set(data["stock_binaries"]) <= names and data["player_db"] in names
-    proof = proof and bool(data["resources"]) and set(data["resources"]) <= names
-    elapsed = data["rollback_ns"]
-    valid = type(elapsed) is int and 0 < elapsed < 1_000_000_000
-    changed = data["installed"] != stock and data["installed"] == data["expected_installed"]
-    return verdict(valid and proof and changed and stock == after, files=len(stock), rollback_ns=elapsed)
+def rollback(data, context=None):
+    """拒绝只提供自报的结果；由独立原始观测重算。"""
+    from zenith_stock_rollback import verify
+    try:
+        result = verify(data, context)
+    except (ValueError, TypeError, KeyError, OSError) as exc:
+        return verdict(False, reason=str(exc))
+    return verdict(True, **result)

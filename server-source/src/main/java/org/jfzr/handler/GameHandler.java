@@ -102,7 +102,7 @@ import org.jfzr.util.Hex;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public final class GameHandler implements StageHandler {
+public final class GameHandler implements StageHandler.DisconnectObserver {
   private static final int INITIAL_SKILL_LEVEL = 1;
   private static final int FIRST_SKILL_SLOT = 1;
   private static final Logger log = LoggerFactory.getLogger(GameHandler.class);
