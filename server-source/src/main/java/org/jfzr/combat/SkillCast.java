@@ -386,6 +386,11 @@ public final class SkillCast {
   }
 
   public boolean start(Database db, Path root, Session clientSession, byte[] body, long now) {
+    return start(db, root, clientSession, body, now, null);
+  }
+
+  public boolean start(Database db, Path root, Session clientSession, byte[] body, long now,
+      NativeLaunchBook launches) {
     if (clientSession == null
         || clientSession.villageEntry()
         || clientSession.characterId() <= 0
@@ -404,7 +409,7 @@ public final class SkillCast {
     }
 
     List<Double> projectile = new ArrayList<>(fromXml(root, definition.id));
-    int lv = readLearnedSkill(db, clientSession, definition, projectile);
+    int lv = readLearnedSkill(db, clientSession, definition, projectile, root, launches);
     if (lv < 1) {
       return false;
     }
@@ -420,7 +425,8 @@ public final class SkillCast {
   }
 
   private static int readLearnedSkill(
-      Database db, Session clientSession, Definition definition, List<Double> projectile) {
+      Database db, Session clientSession, Definition definition, List<Double> projectile,
+      Path root, NativeLaunchBook launches) {
     int lv;
     try (Connection connection = db.open();
         PreparedStatement findCharacterSkill =
@@ -434,12 +440,15 @@ public final class SkillCast {
           return 0;
         }
       }
-      // The shipped runtime subset has ProjectileList.xml but no Projectile/ XML files. Its SDB
-      // projection
-      // retains source-file and declaration order. Only use a complete, unambiguous segment
-      // sequence.
+      // Explicit projectile XML is authoritative when present. Otherwise, legacy SkillIds may
+      // point exclusively to conditional variants, even when their count matches AttackNum.
       if (projectile.isEmpty()) {
         appendDatabaseProjectiles(connection, definition.id, projectile);
+        if (launches != null
+            && launches.useBase(db, root, connection, clientSession, definition, lv, projectile)) {
+          // The named direct shot is neutral. Leave the base skill's per-contact rate untouched.
+          projectile.clear();
+        }
       }
 
     } catch (SQLException sqlFailure) {

@@ -128,13 +128,13 @@ public final class StageCombatState {
   }
 
   public synchronized boolean useSkill(Session clientSession, byte[] body) {
-    return useSkill(clientSession, body, null, null);
+    return useSkill(clientSession, body, null, null, null);
   }
 
-  public synchronized boolean useSkill(Session actor, byte[] body,
+  public synchronized boolean useSkill(Session actor, byte[] body, org.jfzr.combat.NativeLaunchBook launches,
       org.jfzr.combat.SkillBlessingBook book, java.util.function.Consumer<Packet> changes) {
     long now = System.nanoTime();
-    if (combatDb == null || !casts.start(combatDb, combatResources, actor, body, now)) {
+    if (combatDb == null || !casts.start(combatDb, combatResources, actor, body, now, launches)) {
       return false;
     }
     if (blessings != null && book != null && tower == null && !settleSent && !settlementRequested && !bossDead) {

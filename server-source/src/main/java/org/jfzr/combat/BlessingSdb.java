@@ -29,7 +29,8 @@ final class BlessingSdb {
   }
 
   static ByteBuffer read(Path folder, String table, String key) throws Exception {
-    require(java.util.Set.of("SkillList", "ActionList", "BuffList", "StatusDeltaInfo").contains(table));
+    require(java.util.Set.of(
+        "SkillList", "ActionList", "BuffList", "StatusDeltaInfo", "ProjectileList").contains(table));
     Path file = folder.resolve(table + ".db");
     require(Files.isRegularFile(file) && file.equals(file.toRealPath()));
     String sql = "SELECT SerializedBinary FROM " + table + " WHERE Hash=?"
@@ -116,7 +117,7 @@ final class BlessingSdb {
     padding(body);
   }
 
-  private static String wide(ByteBuffer body) {
+  static String wide(ByteBuffer body) {
     int units = body.getInt();
     require(units >= 1 && units <= 1024);
     var result = new StringBuilder(units - 1);
@@ -129,7 +130,7 @@ final class BlessingSdb {
     return result.toString();
   }
 
-  private static ByteBuffer words(String... values) {
+  static ByteBuffer words(String... values) {
     ByteBuffer result = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN);
     for (String value : values) {
       put(result, value);
@@ -142,7 +143,7 @@ final class BlessingSdb {
     target.putInt(value.length() + 1).put(value.getBytes(StandardCharsets.UTF_16LE)).putChar((char) 0);
   }
 
-  private static int unique(ByteBuffer data, ByteBuffer pattern) {
+  static int unique(ByteBuffer data, ByteBuffer pattern) {
     int length = pattern.position();
     int end = -1;
     for (int start = data.position(); start + length <= data.limit(); start++) {

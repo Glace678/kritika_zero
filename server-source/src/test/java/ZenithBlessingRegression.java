@@ -311,6 +311,7 @@ public final class ZenithBlessingRegression {
     int rejections = ZenithBlessingContract.verify(context, root, enabled);
     initialize();
     var active = bind(1, STAGE);
+    var trace = org.jfzr.combat.ZenithNativeLaunchContract.verify(context, root, enabled, active.actor());
     var peer = bind(2, STAGE);
     var controls = controls();
     sample("before", active, 0);
@@ -343,6 +344,7 @@ public final class ZenithBlessingRegression {
     }
     out.write("hits\t" + reference + "\t" + live + "\t" + restored + "\t" + enemy.maxHp() + "\n");
     out.write("controls\t" + controls.size() + "\t" + rejections + "\n");
+    out.write("launch\t" + trace + "\n");
   }
 
   private void close() {

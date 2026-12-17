@@ -57,6 +57,8 @@ CATALOGUE = {
     "AddBuffInfo": 5465,
     "Buff": 4074,
     "ClassInfo": 32,
+    "CreateProjectileIds": 1095,
+    "CreateProjectileInfo": 538,
     "DefaultStatusData": 585,
     "InventoryExpandInfo": 8,
     "NamedNpc": 531,
@@ -68,6 +70,7 @@ CATALOGUE = {
     "RaceInfo": 8,
     "Sector": 1880,
     "Skill": 995,
+    "SkillTooltipInfo": 983,
     "StageInfo": 591,
     "StatusDeltaInfo": 1567,
 }
@@ -121,6 +124,7 @@ def jvm_sources(options, work):
     files = sorted(tests.glob("Phase9*.java"))
     files.append(local / "ZenithBlessingRegression.java")
     files.append(local / "org/jfzr/combat/ZenithBlessingContract.java")
+    files.append(local / "org/jfzr/combat/ZenithNativeLaunchContract.java")
     target = work / "classes"
     target.mkdir()
     lib = options.server / "app" / "lib"
@@ -167,7 +171,7 @@ def verify(options):
     ]
     result = subprocess.run(command, cwd=options.output, check=True, stdout=subprocess.PIPE, timeout=90)
     report = json.loads(result.stdout)
-    require(report["negative_controls"] == 11, "negative controls")
+    require(report["negative_controls"] == 16, "negative controls")
     for mode in ("solo", "vanilla"):
         report[mode + "_sha256"] = digest(options.output / (mode + ".tsv"))
     return report

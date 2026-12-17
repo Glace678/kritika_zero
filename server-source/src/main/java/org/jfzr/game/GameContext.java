@@ -110,6 +110,7 @@ public final class GameContext implements AutoCloseable {
   private final EquipmentDao equipmentDao;
   private final PlayerStatusCalculator playerStatuses;
   private final org.jfzr.combat.SkillBlessingBook skillBlessings;
+  private final org.jfzr.combat.NativeLaunchBook nativeLaunches;
   private final FrameCodec frameCodec;
   private final LoginBusinessFrames loginFrames;
   private final Set<Integer> unhandledOpcodes = ConcurrentHashMap.newKeySet();
@@ -166,6 +167,8 @@ public final class GameContext implements AutoCloseable {
     InventoryItemBusiness.bind(inputDatabase, this.equipmentDao);
     this.playerStatuses = new PlayerStatusCalculator(inputDatabase, serverConfig.resourceRoot());
     this.skillBlessings = org.jfzr.combat.SkillBlessingBook.load(
+        inputDatabase, java.nio.file.Path.of(serverConfig.effectiveResourceRoot()));
+    this.nativeLaunches = org.jfzr.combat.NativeLaunchBook.load(
         inputDatabase, java.nio.file.Path.of(serverConfig.effectiveResourceRoot()));
     SkillBuilder.bindDao(this.classSkills);
     this.frameUids.ensureSchema();
@@ -347,6 +350,10 @@ public final class GameContext implements AutoCloseable {
 
   public EquipmentDao equipment() {
     return this.equipmentDao;
+  }
+
+  public org.jfzr.combat.NativeLaunchBook nativeLaunches() {
+    return nativeLaunches;
   }
 
   public org.jfzr.combat.SkillBlessingBook skillBlessings() {

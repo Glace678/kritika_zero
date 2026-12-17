@@ -505,7 +505,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return;
     }
     if (clientSession.stageRoom().combat().useSkill(
-        clientSession, payload, ctx.skillBlessings(), change -> ctx.sendPacket(clientSession, change))) {
+        clientSession, payload, ctx.nativeLaunches(), ctx.skillBlessings(),
+        change -> ctx.sendPacket(clientSession, change))) {
       this.ctx.sendPacket(
           clientSession,
           new Packet(
