@@ -1,0 +1,111 @@
+"""【模块职责】把每条验收结论绑定到审批过的条款、同轮构建、具体进程和原始证物。
+【上游入口与下游输出】九锁先完整复算其余八锁和回滚，再以进程证物核对独立验收；阈值不由回执指定。
+【线程模型与不变量】只读；严禁从 JSON 导入校验器或执行命令。没有独立判定器即缺证，不计通过。
+【安全修改指南（供人类与轻量 AI 阅读）】登记新判定器须重算设备或数值原始量，不能依赖自报布尔。
+"""
+from dataclasses import dataclass
+from pathlib import Path
+
+from zenith_cold_audit import claim, same
+from zenith_cold_book import ALL, authentic
+from zenith_cold_guide import checked_guides
+from zenith_cold_inputs import digest, require
+from zenith_cold_metrics import LINT_FILES, checked_lint
+from zenith_stock_rollback import relative
+
+
+LINKS = {
+    "GV-139": ("01", "02"),
+    "GV-140": ("03",),
+    "GV-141": ("04",),
+    "GV-142": ("05",),
+    "GV-143": ("06", "07"),
+    "GV-144": ("10",),
+}
+
+
+@dataclass(frozen=True)
+class Context:
+    base: Path
+    roots: dict
+    proof: dict
+    source: dict
+    locks: dict
+
+    def bound(self, name):
+        relative(name)
+        expected = self.proof[name]
+        path = self.base / name
+        require(path.is_absolute() and path.is_relative_to(self.base), "observation location")
+        require(path.resolve(strict=True) == path and path.is_file(), "indirect observation")
+        require(digest(path) == expected, "observation changed: " + name)
+        return path
+
+    def read(self, name):
+        return claim(self.bound(name))
+
+
+def repeat_lock(code, context):
+    readings = {}
+    for key in LINKS[code]:
+        raw = context.locks[key]
+        require(raw["passed"] is True, code + ": linked lock did not pass")
+        readings[key] = raw
+    return readings
+
+
+def evaluate(code, context):
+    if code == "GV-04":
+        for leaf in LINT_FILES:
+            context.bound("readability/" + leaf)
+        return checked_lint(context.roots, context.base / "readability")
+    if code == "GV-05":
+        return checked_guides(context.roots, context.read("readability/freeze.json"))
+    if code in LINKS:
+        return repeat_lock(code, context)
+    raise ValueError(code + ": no independent domain reading")
+
+
+def trace(row, requirement, build, context):
+    require(row["contract"] == requirement["sha256"], "wrong normative clause")
+    require(same(row["source"], context.source) and row["build"] == build, "wrong observation origin")
+    require(type(row["exit"]) is int and row["exit"] == 0 and row["measured"] is True, "nonzero or not measured")
+    for key in ("pid", "start_ns", "end_ns"):
+        require(type(row[key]) is int and row[key] > 0, "unmeasured process")
+    require(row["end_ns"] > row["start_ns"], "inverted time")
+    require(isinstance(row["values"], dict) and row["values"], "no measured values")
+    witnesses = row["evidence_hashes"]
+    require(isinstance(witnesses, dict) and witnesses, "no raw files")
+    for name, expected in witnesses.items():
+        require(not name.startswith("clean/checks/"), "circular reference")
+        path = context.bound(name)
+        require(path.stat().st_size > 0 and expected == context.proof[name], "unrelated or empty evidence")
+
+
+def measure(code, requirement, build, context):
+    row = context.read("clean/checks/" + code + ".json")
+    require(code == row["name"], "gate name mismatch")
+    trace(row, requirement, build, context)
+    if code == "GV-04":
+        expected = {"readability/" + leaf for leaf in LINT_FILES}
+        require(set(row["evidence_hashes"]) == expected, "different lint evidence")
+    if code == "GV-05":
+        require(set(row["evidence_hashes"]) == {"readability/freeze.json"}, "different navigation evidence")
+    resolved = evaluate(code, context)
+    require(same(resolved, row["values"]), "values disagree with independent calculation")
+    return resolved
+
+
+def matrix(data, context, build):
+    require(set(data) == set(ALL), "incomplete or extra checks")
+    requirements = authentic(context.read("clean/requirements.json"))
+    passed = {}
+    failed = {}
+    for code in ALL:
+        try:
+            reference = context.proof["clean/checks/" + code + ".json"]
+            require(reference == data[code], "check file not referenced by its hash")
+            passed[code] = measure(code, requirements[code], build, context)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
+            failed[code] = str(error)
+    return passed, failed

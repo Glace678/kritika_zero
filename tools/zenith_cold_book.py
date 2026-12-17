@@ -1,0 +1,56 @@
+"""【模块职责】从业主原版总纲自动定位 146 条门禁与 15 条算子约束；仅输出行号和摘要。
+【上游入口与下游输出】命令行读取用户指定的只读规范；只对正文条目计数，不将旧版概述当成标准。
+【线程模型与不变量】只处理固定摘要的 UTF-8 正文，各项必须唯一，不允许重复、漏项或大小写替换。
+【安全修改指南（供人类与轻量 AI 阅读）】规范变更时独立核对全文与索引；禁止把缺失标准映射为成功。
+"""
+from hashlib import sha256
+import re
+
+from zenith_cold_inputs import require
+from zenith_stock_rollback import seal
+
+
+ORIGINAL = "506a74e185fa440d6d773b90c165987feb1d623c9c9b79774b8d24853368423d"
+INDEX = "8d3da110c3d468ad5a416fd7ed5f514d763a23a7c5aefd74b198a1e0bb844a94"
+GATES = tuple(f"GV-{i:02d}" for i in range(1, 147))
+OPERATORS = tuple(f"EO-{i:02d}" for i in range(1, 16))
+ALL = GATES + OPERATORS
+START = re.compile(r"^\d+\. \*\*\x60EO-")
+
+
+def operator_end(lines, start):
+    end = start
+    while end < len(lines):
+        if START.match(lines[end]) or lines[end].startswith("---"):
+            break
+        end += 1
+    while not lines[end - 1].strip():
+        end -= 1
+    return end
+
+
+def entries(lines):
+    for number, text in enumerate(lines, 1):
+        if text.startswith("- \x60GV-"):
+            last = number
+        elif START.match(text):
+            last = operator_end(lines, number)
+        else:
+            continue
+        key = text.split("\x60")[1]
+        value = "\n".join(lines[number - 1:last]).encode("utf-8")
+        yield key, {"first": number, "last": last, "sha256": sha256(value).hexdigest()}
+
+
+def authentic(records):
+    require(set(ALL) == records.keys(), "expected 146 GV and 15 EO")
+    require(seal(records) == INDEX, "requirements do not match approved contract")
+    return records
+
+
+def catalog(path):
+    raw = path.read_bytes()
+    require(sha256(raw).hexdigest() == ORIGINAL, "different requirements document")
+    rows = list(entries(raw.decode("utf-8-sig").splitlines()))
+    require(tuple(key for key, value in rows) == ALL, "missing or duplicated rows")
+    return authentic(dict(rows))

@@ -147,18 +147,14 @@ def lint(data):
     return verdict(all(not p["post_xp_imports"] and p["x86"] for p in pe.values()))
 
 
-def clean(data):
-    names = {f"GV-{i:02d}" for i in range(1, 147)} | {f"EO-{i:02d}" for i in range(1, 16)}
-    gates = data["checks"]
-    missing = names - set(gates)
-    failures = []
-    for key in names & set(gates):
-        gate = gates[key]
-        if gate["exit"] != 0 or not gate["measured"] or not gate["evidence_hashes"]:
-            failures.append(key)
-    targets = {"server", "native", "bridge", "launcher", "gm", "dxil", "spirv", "msl", "essl"}
-    rebuilt = data["empty_before"] and targets <= set(data["rebuilt"])
-    return verdict(rebuilt and not missing and not failures, missing=sorted(missing), failed=sorted(failures))
+def clean(data, context=None):
+    """验收矩阵要求实际包、编译过程和独立指标；不能把纯声明作为证据。"""
+    from zenith_cold_release import release
+    from zipfile import BadZipFile
+    try:
+        return release(data, context)
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, BadZipFile) as exc:
+        return verdict(False, reason=str(exc))
 
 
 def rollback(data, context=None):

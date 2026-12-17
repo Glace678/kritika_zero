@@ -9,6 +9,7 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+from zipfile import BadZipFile
 import sys
 
 from zenith_records import (
@@ -47,8 +48,11 @@ def read_json(path):
 
 def frozen(evidence, filename, source, *, keep_proof=False):
     if keep_proof:
-        from zenith_stock_rollback import load_json
-        index = load_json(evidence / filename)
+        from zenith_stock_rollback import load_json, relative
+        receipt = evidence / filename
+        if receipt.resolve(strict=True) != receipt:
+            raise ValueError("indirect receipt")
+        index = load_json(receipt)
     else:
         index = read_json(evidence / filename)
     if index["source"] != source:
@@ -57,7 +61,11 @@ def frozen(evidence, filename, source, *, keep_proof=False):
     if not proof:
         raise ValueError("no evidence files")
     for name, expected in proof.items():
+        if keep_proof:
+            relative(name)
         path = (evidence / name).resolve()
+        if keep_proof and (path != evidence / name or not path.is_file()):
+            raise ValueError("indirect proof")
         if not path.is_relative_to(evidence) or path == (evidence / filename).resolve():
             raise ValueError("evidence must be a distinct file under evidence root")
         if digest(path) != expected:
@@ -71,7 +79,7 @@ def inspect_receipt(evidence, filename, source, rule, *, keep_proof=False):
     try:
         data = frozen(evidence, filename, source, keep_proof=keep_proof)
         return rule(data)
-    except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError) as exc:
+    except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError, BadZipFile) as exc:
         return verdict(False, record=filename, reason=f"{type(exc).__name__}: {exc}")
 
 
@@ -111,9 +119,17 @@ def audit(server, client, evidence):
         "06": run("timings.json", lambda data: categories(data, PERFORMANCE, timing)),
         "07": assess(evidence, before),
         "08": run("readability.json", lint),
-        "09": run("ZENITH_146_GATES_FINAL_RECEIPT.json", clean),
         "10": inspect_receipt(evidence, "rollback.json", before, measured_rollback, keep_proof=True),
     }
+    def measured_delivery(pair):
+        from zenith_cold_matrix import Context
+        data, proof = pair
+        context = Context(evidence.resolve(), paths, proof, before, checks.copy())
+        return clean(data, context)
+
+    final = "ZENITH_146_GATES_FINAL_RECEIPT.json"
+    checks["09"] = inspect_receipt(evidence, final, before, measured_delivery, keep_proof=True)
+    checks = dict(sorted(checks.items()))
     after = {key: fingerprint(path) for key, path in paths.items()}
     stable = before == after
     passing = [k for k, v in checks.items() if v["passed"] and stable]
