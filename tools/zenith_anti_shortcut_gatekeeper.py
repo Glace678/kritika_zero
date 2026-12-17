@@ -12,9 +12,10 @@ from pathlib import Path
 import sys
 
 from zenith_records import (
-    PERFORMANCE, PROPERTIES, categories, causal, clean, corpus, coverage,
-    invariants, lint, rollback, timing, verdict,
+    PERFORMANCE, categories, causal, clean, corpus, coverage,
+    lint, rollback, timing, verdict,
 )
+from zenith_property_proofs import assess
 from zenith_source_audit import scan_source
 
 
@@ -98,7 +99,7 @@ def audit(server, client, evidence):
         "04": run("reachability.json", coverage),
         "05": debt,
         "06": run("timings.json", lambda data: categories(data, PERFORMANCE, timing)),
-        "07": run("properties.json", lambda data: categories(data, PROPERTIES, invariants)),
+        "07": assess(evidence, before),
         "08": run("readability.json", lint),
         "09": run("ZENITH_146_GATES_FINAL_RECEIPT.json", clean),
         "10": run("rollback.json", rollback),
