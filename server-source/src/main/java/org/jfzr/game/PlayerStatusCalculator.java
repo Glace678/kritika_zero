@@ -70,6 +70,7 @@ public final class PlayerStatusCalculator {
       int level,
       String equipment,
       String formula,
+      int honorSteps,
       org.jfzr.feature.Phase3Gear.Revision state) {}
 
   private record Cached(CacheKey key, Result result) {}
@@ -128,12 +129,14 @@ public final class PlayerStatusCalculator {
           available
               ? org.jfzr.feature.Phase3Gear.revision(db, equipmentSnapshot.characterId())
               : null;
+      int honorSteps = ZenithWeaponCurve.steps(db.solo(), equipmentSnapshot);
       var ck =
           new CacheKey(
               calculateKey,
               calculateIndex,
               equipmentSnapshot.revision(),
               currentFormula.version(),
+              honorSteps,
               rev);
       var last = cached.get(equipmentSnapshot.characterId());
       if (rev != null && last != null && last.key.equals(ck)) {
@@ -141,7 +144,7 @@ public final class PlayerStatusCalculator {
       }
       var answer =
           assembleStatus(
-              calculateKey, calculateIndex, equipmentSnapshot, currentFormula, available);
+              calculateKey, calculateIndex, equipmentSnapshot, currentFormula, available, honorSteps);
       if (rev != null
           && rev.equals(
               org.jfzr.feature.Phase3Gear.revision(db, equipmentSnapshot.characterId()))) {
@@ -163,7 +166,8 @@ public final class PlayerStatusCalculator {
       int calculateIndex,
       EquipmentSnapshot equipmentSnapshot,
       Formula currentFormula,
-      boolean available)
+      boolean available,
+      int honorSteps)
       throws Exception {
     if (catalogMetadata == null) {
       catalogMetadata = java.util.Collections.unmodifiableMap(this.readMetadata());
@@ -187,13 +191,15 @@ public final class PlayerStatusCalculator {
     applyFormulaDefaults(sortedLookup, currentFormula);
 
     for (EquipmentSnapshot.Item currentItem : equipmentSnapshot.items()) {
-      applyBaseEquipmentStats(sortedLookup, lookup, localLookup, currentItem);
-      applyAdditionalEquipmentStats(sortedLookup, lookup, localLookup, currentItem);
+      int primaryRank = ZenithWeaponCurve.primaryRank(currentItem, honorSteps);
+      applyBaseEquipmentStats(sortedLookup, lookup, localLookup, currentItem, primaryRank);
+      applyAdditionalEquipmentStats(sortedLookup, lookup, localLookup, currentItem, primaryRank);
     }
 
     applyCharacterBonuses(
         sortedLookup, lookup, localLookup, members, equipmentSnapshot, vipEffectsDao, available);
     TreeMap currentSortedLookup = convertStatusWireTypes(sortedLookup, lookup, localLookup);
+    applyHonorBand(currentSortedLookup, honorSteps);
 
     String text5 =
         currentFormula.version()
@@ -209,6 +215,32 @@ public final class PlayerStatusCalculator {
             + currentSortedLookup;
     return new PlayerStatusCalculator.Result(
         currentSortedLookup, digest(text5.getBytes(StandardCharsets.UTF_8)));
+  }
+
+  private void applyHonorBand(Map<String, Double> stats, int steps) {
+    if (steps == 0) {
+      return;
+    }
+    var metadata = catalogMetadata.get("AttackPower");
+    if (metadata == null || !"Int".equalsIgnoreCase(metadata.type())) {
+      throw new IllegalStateException("Expected integral AttackPower metadata for the weapon curve");
+    }
+    double power = stats.getOrDefault("AttackPower", 0.0);
+    var projection = ZenithWeaponCurve.promote(power, steps);
+    double published = metadata.convert(projection.attack());
+    stats.put("AttackPower", published);
+    if (published >= projection.exact() || published != projection.attack()) {
+      return;
+    }
+    if (metadata.max() != null && projection.exact() > metadata.max()) {
+      return;
+    }
+    var percentage = catalogMetadata.get("DamagePlusRate");
+    if (percentage == null || !"Float".equalsIgnoreCase(percentage.type())) {
+      throw new IllegalStateException("Expected native DamagePlusRate for fractional attack");
+    }
+    double prior = stats.getOrDefault("DamagePlusRate", 0.0);
+    stats.put("DamagePlusRate", percentage.convert(projection.correctedRate(prior)));
   }
 
   private Map resolveClassGrowth(
@@ -301,7 +333,8 @@ public final class PlayerStatusCalculator {
       Map<String, Double> sortedLookup,
       Map lookup,
       Map localLookup,
-      EquipmentSnapshot.Item currentItem) {
+      EquipmentSnapshot.Item currentItem,
+      int primaryRank) {
     for (Entry currentEntry : currentItem.baseStatus().entrySet()) {
       PlayerStatusCalculator.Metadata currentMetadata =
           (PlayerStatusCalculator.Metadata) lookup.get(currentEntry.getKey());
@@ -319,7 +352,7 @@ public final class PlayerStatusCalculator {
           db.solo()
               .equipment(
                   (String) currentEntry.getKey(),
-                  currentItem.enhanceLevel(),
+                  ZenithWeaponCurve.statRank(currentItem, currentEntry.getKey(), primaryRank),
                   ((Float) currentEntry.getValue()).doubleValue()),
           Double::sum);
     }
@@ -328,7 +361,7 @@ public final class PlayerStatusCalculator {
       sortedLookup.merge(
           "AttackPower",
           db.solo()
-              .equipment("AttackPower", currentItem.enhanceLevel(), currentItem.panelAttackPower()),
+              .equipment("AttackPower", primaryRank, currentItem.panelAttackPower()),
           Double::sum);
     }
   }
@@ -337,7 +370,8 @@ public final class PlayerStatusCalculator {
       Map<String, Double> sortedLookup,
       Map lookup,
       Map localLookup,
-      EquipmentSnapshot.Item currentItem) {
+      EquipmentSnapshot.Item currentItem,
+      int primaryRank) {
     for (Entry localEntry : currentItem.status().entrySet()) {
       PlayerStatusCalculator.Metadata localMetadata =
           (PlayerStatusCalculator.Metadata) lookup.get(localEntry.getKey());
@@ -363,7 +397,7 @@ public final class PlayerStatusCalculator {
             db.solo()
                 .equipment(
                     (String) localEntry.getKey(),
-                    currentItem.enhanceLevel(),
+                    ZenithWeaponCurve.statRank(currentItem, localEntry.getKey(), primaryRank),
                     ((Float) localEntry.getValue()).doubleValue()),
             Double::sum);
       }
