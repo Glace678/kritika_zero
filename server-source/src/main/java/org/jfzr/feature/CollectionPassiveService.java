@@ -23,6 +23,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.ParserConfigurationException;
 import org.jfzr.data.Database;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,7 +52,16 @@ public final class CollectionPassiveService {
   }
 
   public record Entry(
-      Category category, String id, Set<String> targetItems, Map<String, Double> rewardStatus) {}
+      Category category,
+      String id,
+      Set<String> targetItems,
+      Map<String, Double> rewardStatus,
+      Set<String> registrations) {
+
+    public Entry(Category category, String id, Set<String> targetItems, Map<String, Double> rewardStatus) {
+      this(category, id, targetItems, rewardStatus, Set.of());
+    }
+  }
 
   private static final Map<Path, Map<String, Entry>> CATALOG_CACHE = new ConcurrentHashMap<>();
 
@@ -84,11 +94,15 @@ public final class CollectionPassiveService {
           && !localChildAttr.isBlank()) {
         try {
           double d = Double.parseDouble(localChildAttr.trim());
-          if (Double.isFinite(d) && d != 0.0) {
-            status.merge(currentChildAttr, d, Double::sum);
+          if (!Double.isFinite(d)) {
+            throw new IllegalArgumentException("Non-finite collection status");
+          }
+          if (d != 0.0) {
+            status.merge(currentChildAttr, d, CollectionPassiveService::finiteSum);
           }
 
-        } catch (NumberFormatException ignored) {
+        } catch (NumberFormatException invalid) {
+          throw new IllegalArgumentException("Invalid collection status", invalid);
         }
       }
     }
@@ -157,17 +171,33 @@ public final class CollectionPassiveService {
     return text;
   }
 
-  private static Map<String, Entry> loadCatalog(Path root) {
-    Path dbDir = root.resolve("Common/Database");
-    Map<String, Entry> out = new LinkedHashMap<>();
-    DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+  private static double finiteSum(double current, double next) {
+    double sum = current + next;
+    if (!Double.isFinite(sum)) {
+      throw new IllegalArgumentException("Collection total exceeds finite range");
+    }
+    return sum;
+  }
+
+  private static DocumentBuilderFactory definitionReader() {
+    DocumentBuilderFactory dbf = DocumentBuilderFactory.newDefaultInstance();
     try {
+      dbf.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+      dbf.setXIncludeAware(false);
+      dbf.setExpandEntityReferences(false);
       dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
       dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
       dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-    } catch (Exception ignored) {
+    } catch (ParserConfigurationException | IllegalArgumentException invalid) {
+      throw new IllegalStateException("Cannot restrict collection parser to local XML", invalid);
     }
+    return dbf;
+  }
 
+  private static Map<String, Entry> loadCatalog(Path root) {
+    Path dbDir = root.resolve("Common/Database");
+    Map<String, Entry> out = new LinkedHashMap<>();
+    DocumentBuilderFactory dbf = definitionReader();
     for (Category cat : Category.values()) {
       Path xmlPath = dbDir.resolve(cat.fileName);
       if (!Files.isRegularFile(xmlPath)) {
@@ -177,7 +207,13 @@ public final class CollectionPassiveService {
       try {
         String text = readCollectionXml(xmlPath);
         var doc = dbf.newDocumentBuilder().parse(new InputSource(new StringReader(text)));
-        readCollectionCategory(doc, cat, out);
+        if (cat == Category.CREST) {
+          out.putAll(CrestCatalogue.parse(doc));
+          continue;
+        }
+        Map<String, Entry> entries = new LinkedHashMap<>();
+        readCollectionCategory(doc, cat, entries);
+        out.putAll(entries);
       } catch (Exception ex) {
         log.warn("[collection] failed reading {}: {}", xmlPath.getFileName(), ex.getMessage());
       }
@@ -207,7 +243,8 @@ public final class CollectionPassiveService {
     }
 
     String key = category.name() + ":" + collectionId;
-    if (!catalog(resourceRoot).containsKey(key)) {
+    Entry definition = catalog(resourceRoot).get(key);
+    if (definition == null || !definition.registrations().isEmpty()) {
       return false;
     }
 
@@ -274,14 +311,25 @@ public final class CollectionPassiveService {
     }
 
     Map<String, Double> totals = new HashMap<>();
+    Set<String> registered = Set.copyOf(unlocked);
     for (String key : unlocked) {
       Entry entry = cat.get(key);
-      if (entry == null) {
+      if (entry == null || !complete(entry, registered)) {
         continue;
       }
 
-      entry.rewardStatus().forEach((bonusesKey, v) -> totals.merge(bonusesKey, v, Double::sum));
+      entry.rewardStatus().forEach(
+          (name, amount) -> totals.merge(name, amount, CollectionPassiveService::finiteSum));
     }
     return totals;
+  }
+
+  private static boolean complete(Entry entry, Set<String> registered) {
+    for (String id : entry.registrations()) {
+      if (!registered.contains(entry.category().name() + ":" + id)) {
+        return false;
+      }
+    }
+    return true;
   }
 }

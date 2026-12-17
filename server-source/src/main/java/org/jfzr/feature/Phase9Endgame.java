@@ -187,6 +187,13 @@ public final class Phase9Endgame {
     }
   }
 
+  List<CollectionPassiveService.Entry> crestGroups(String crest) {
+    return CollectionPassiveService.catalog(root).values().stream()
+        .filter(entry -> entry.category() == CollectionPassiveService.Category.CREST)
+        .filter(entry -> entry.registrations().contains(crest))
+        .toList();
+  }
+
   private CollectionPassiveService.Entry entry(String id) {
     var matches =
         CollectionPassiveService.catalog(root).values().stream()

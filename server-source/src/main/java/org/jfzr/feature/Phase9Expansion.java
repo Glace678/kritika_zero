@@ -615,8 +615,12 @@ final class Phase9Expansion {
       return 1;
     }
     if (op == 0x5B01) {
-      item = take(connection, request.i(0), 1, 1, "*Crest*");
-      data.crest = fromItem(connection, item, "CrestId");
+      if (CrestRegistration.authoritative(connection)) {
+        data.crest = CrestRegistration.register(connection, game, request.i(0));
+      } else {
+        item = take(connection, request.i(0), 1, 1, "*Crest*");
+        data.crest = fromItem(connection, item, "CrestId");
+      }
       add(connection, "crest:" + data.crest, 1);
       return 1;
     }

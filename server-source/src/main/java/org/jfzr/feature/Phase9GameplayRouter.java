@@ -66,6 +66,9 @@ public final class Phase9GameplayRouter {
 
       if (reply != null) {
         ctx.sendPacket(clientSession, reply);
+        if (inputPacket.opcode() == 0x5B01 && reply.bodyLength() > 0 && reply.body()[0] == 0) {
+          refreshCrest(ctx, clientSession, inputPacket, game.who);
+        }
       }
 
     } catch (IllegalArgumentException | IndexOutOfBoundsException malformed) {
@@ -76,6 +79,16 @@ public final class Phase9GameplayRouter {
           .error("P9 transaction failed", internal);
     }
     return true;
+  }
+
+  private static void refreshCrest(GameContext ctx, Session session, Packet input, long owner)
+      throws java.sql.SQLException {
+    if (session.characterId() != owner || !WearSync.selected(ctx, session)) {
+      return;
+    }
+    int slot = Phase9Wire.decode(input).i(0);
+    ctx.sendPacket(session, CrestRegistration.currentSlot(ctx.database(), owner, slot));
+    ActorEquipmentStatusSync.publish(ctx, session);
   }
 
   private static Packet result(int op, long... values) {
