@@ -395,6 +395,14 @@ public final class SkillCast {
     return openCastWindow(clientSession, definition, projectile, lv, now);
   }
 
+  /** Only read following a successful start; this never consumes the first contact. */
+  public Contact paidContact() {
+    if (contacts.isEmpty()) {
+      return null;
+    }
+    return contacts.getFirst();
+  }
+
   private static int readLearnedSkill(
       Database db, Session clientSession, Definition definition, List<Double> projectile) {
     int lv;

@@ -106,8 +106,7 @@ public final class ActorEquipmentStatusSync {
         return packet;
       } else {
         LinkedHashMap orderedLookup = new LinkedHashMap();
-        clientSession
-            .actorStatusValues()
+        clientSession.stageRoom().combat().panel(clientSession)
             .forEach(
                 (rewriteCapturedStatusKey, doubleValue) ->
                     orderedLookup.put(

@@ -504,7 +504,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     } catch (IllegalArgumentException malformedFrame) {
       return;
     }
-    if (clientSession.stageRoom().combat().useSkill(clientSession, payload)) {
+    if (clientSession.stageRoom().combat().useSkill(
+        clientSession, payload, ctx.skillBlessings(), change -> ctx.sendPacket(clientSession, change))) {
       this.ctx.sendPacket(
           clientSession,
           new Packet(

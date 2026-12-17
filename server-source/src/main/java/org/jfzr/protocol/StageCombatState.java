@@ -71,6 +71,7 @@ public final class StageCombatState {
       new org.jfzr.combat.EncounterGeometry();
   private final org.jfzr.combat.CombatModifiers modifiers = new org.jfzr.combat.CombatModifiers();
   private Database combatDb;
+  private org.jfzr.combat.SkillBlessings blessings;
   private org.jfzr.physics.StagePreloadCache activePreload;
   private Path combatResources;
   private org.jfzr.combat.ChaosTower tower;
@@ -127,8 +128,36 @@ public final class StageCombatState {
   }
 
   public synchronized boolean useSkill(Session clientSession, byte[] body) {
-    return combatDb != null
-        && casts.start(combatDb, combatResources, clientSession, body, System.nanoTime());
+    return useSkill(clientSession, body, null, null);
+  }
+
+  public synchronized boolean useSkill(Session actor, byte[] body,
+      org.jfzr.combat.SkillBlessingBook book, java.util.function.Consumer<Packet> changes) {
+    long now = System.nanoTime();
+    if (combatDb == null || !casts.start(combatDb, combatResources, actor, body, now)) {
+      return false;
+    }
+    if (blessings != null && book != null && tower == null && !settleSent && !settlementRequested && !bossDead) {
+      blessings.paid(combatDb, combatResources, actor, casts.paidContact(), book, now, changes);
+    }
+    return true;
+  }
+
+  public synchronized Map<String, Double> panel(Session actor) {
+    return panel(actor, System.nanoTime());
+  }
+
+  private Map<String, Double> panel(Session actor, long now) {
+    if (blessings == null) {
+      return actor.actorStatusValues();
+    }
+    return blessings.panel(actor, now);
+  }
+
+  private void clearBlessings() {
+    if (blessings != null) {
+      blessings.clear();
+    }
   }
 
   /** Only the owner's event loop can issue this command. Check the current room before touching its cast. */
@@ -208,6 +237,8 @@ public final class StageCombatState {
     combatDb = db;
     combatResources = resources;
     casts.reset();
+    clearBlessings();
+    blessings = new org.jfzr.combat.SkillBlessings(this, clientSession);
     modifiers.clear();
     geometry.reset();
     physics.clear();
@@ -734,7 +765,7 @@ public final class StageCombatState {
     }
 
     long now = System.nanoTime();
-    var stats = modifiers.apply(clientSession.actorStatusValues(), now);
+    var stats = modifiers.apply(panel(clientSession, now), now);
     if (!Double.isFinite(stats.getOrDefault("AttackPower", 0d))
         || stats.getOrDefault("AttackPower", 0d) <= 0) {
       return false;
@@ -974,6 +1005,9 @@ public final class StageCombatState {
           }
 
           clientSession.combatPlayerHp(playerHealth);
+          if (playerHealth == 0) {
+            clearBlessings();
+          }
           log.info(
               "[combat] ★★★下发 0xE776 ChangeHpResult target={} Hp={} ← 玩家被 {} 命中",
               new Object[] {targetSerial, playerHealth, attackerSerial});
@@ -1403,6 +1437,7 @@ public final class StageCombatState {
   private void noteBossDeath(int inputNpcSerial) {
     if (bossSerial != 0 && inputNpcSerial == bossSerial) {
       bossDead = true;
+      clearBlessings();
       log.info("[combat] ★★★领主区真 boss serial={} 已死亡 ⇒ 满足结算前置条件", inputNpcSerial);
     }
   }
