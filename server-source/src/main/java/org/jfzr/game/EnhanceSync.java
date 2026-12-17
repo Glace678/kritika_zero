@@ -116,8 +116,28 @@ public final class EnhanceSync {
     if (!attempt.improved()) {
       ctx.sendPacket(
           clientSession,
-          new Packet(3695, RoleListBuilder.wstr("强化未升级，装备和原等级保留。祝福次数：" + attempt.losses())));
+          new Packet(3695, RoleListBuilder.wstr(failureNotice(attempt))));
     }
+  }
+
+  private static String percent(int basisPoints) {
+    return String.format(java.util.Locale.ROOT, "%d.%02d%%", basisPoints / 100, basisPoints % 100);
+  }
+
+  /** 保留原有结果包字节布局；只有使用统一账本的未升级回执才有下一次的精确预报。 */
+  public static String failureNotice(EnhanceService.Attempt attempt) {
+    if (attempt.improved()) {
+      throw new IllegalArgumentException("No miss notice for a success");
+    }
+    String prefix = "强化未升级，装备和原等级保留。祝福次数：" + attempt.losses();
+    var pity = attempt.forecast();
+    if (pity == null) {
+      return prefix;
+    }
+    if (pity.guaranteed()) {
+      return prefix + "。匠神充能：" + percent(pity.chargeBps()) + "，下一次必定成功。";
+    }
+    return prefix + "。匠神充能：" + percent(pity.chargeBps()) + "，下次成功率：" + percent(pity.chanceBps()) + "。";
   }
 
   // Only the caller owning the authenticated session can publish this committed mutation.

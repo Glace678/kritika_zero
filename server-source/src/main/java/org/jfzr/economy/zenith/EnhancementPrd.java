@@ -15,12 +15,24 @@ public final class EnhancementPrd {
 
   public record Moment(double expectation, double derivative) {}
 
+  public record Forecast(int chanceBps, int chargeBps, boolean guaranteed) {}
+
   public record Profile(double target, int cap, double slope) {
     public double chance(int misses) {
       if (misses < 0) {
         throw new IllegalArgumentException("Negative miss count");
       }
       return misses >= cap - 1 ? 1.0 : Math.min(1.0, (misses + 1.0) * slope);
+    }
+
+    /** 客户端显示只在最终一步取整。不能把万分位反写为服务器抽取概率。 */
+    public Forecast forecast(int misses) {
+      double probability = chance(misses);
+      int charge = 10000;
+      if (misses < cap - 1) {
+        charge = (int) Math.round(10000.0 * misses / (cap - 1));
+      }
+      return new Forecast((int) Math.round(10000 * probability), charge, probability == 1.0);
     }
   }
 

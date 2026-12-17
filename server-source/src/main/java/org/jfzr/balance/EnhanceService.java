@@ -33,7 +33,14 @@ public final class EnhanceService {
       long gold,
       int materialTab,
       int materialSlot,
-      String wornSlot) {}
+      String wornSlot,
+      EnhancementPrd.Forecast forecast) {
+    public Attempt(
+        long item, int level, int losses, boolean improved, int fee, long gold,
+        int materialTab, int materialSlot, String wornSlot) {
+      this(item, level, losses, improved, fee, gold, materialTab, materialSlot, wornSlot, null);
+    }
+  }
 
   private final Database db;
   private final RandomGenerator random;
@@ -114,6 +121,10 @@ public final class EnhanceService {
     if (journal != null) {
       journal.apply(next, blessing, fee, target.gold() - fee);
     }
+    EnhancementPrd.Forecast forecast = null;
+    if (journal != null && !improved && next < 15) {
+      forecast = EnhancementPrd.profile(next).forecast(blessing);
+    }
     tx.execute("COMMIT");
     return new Attempt(
         target.item(),
@@ -124,7 +135,8 @@ public final class EnhanceService {
         target.gold() - fee,
         material.tab(),
         stoneSlot,
-        target.wornSlot());
+        target.wornSlot(),
+        forecast);
   }
 
   private record UpgradeTarget(long item, int enhancement, int level, long gold, String wornSlot) {}
