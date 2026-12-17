@@ -9,10 +9,22 @@ package org.jfzr.data;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.Statement;
 
 public final class EquipmentActionMigration {
   private EquipmentActionMigration() {}
+
+  private static boolean hasUnlockColumn(Statement statement) throws SQLException {
+    try (var columns = statement.executeQuery("PRAGMA table_info(equipment_slot_map)")) {
+      while (columns.next()) {
+        if ("required_unlock".equalsIgnoreCase(columns.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
 
   public static void apply(Database database) {
     try {
@@ -22,9 +34,8 @@ public final class EquipmentActionMigration {
         statement.execute(
             "CREATE TABLE IF NOT EXISTS equipment_slot_map(slot TEXT PRIMARY KEY,equip_tab TEXT NOT NULL,tab_index INTEGER NOT NULL,slot_index INTEGER NOT NULL,inventory_tab TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 0,required_unlock TEXT,UNIQUE(tab_index,slot_index))");
 
-        try {
+        if (!hasUnlockColumn(statement)) {
           statement.execute("ALTER TABLE equipment_slot_map ADD COLUMN required_unlock TEXT");
-        } catch (Exception failure) {
         }
 
         try (InputStream input =

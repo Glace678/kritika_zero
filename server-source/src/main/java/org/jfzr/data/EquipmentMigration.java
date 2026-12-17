@@ -1,7 +1,7 @@
 /*
  * 【模块职责】初始化装备实例数据结构并同步历史物品别名与等级属性。
  * 【上游入口与下游输出】GameContext 启动调用 apply，结合原物品表、职业默认装备和 ItemStatusByLevel.xml。
- * 【线程模型与不变量】同一连接事务写入装备结构、投影和迁移来源记录。
+ * 【线程模型与不变量】同一连接事务仅补有可靠行号的缺失装备投影；不重写现有装备或本地修正。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用合成装备库测试同一旧别名及缺等级来源，禁止直接在真实存档运行。
  */
 package org.jfzr.data;
@@ -322,56 +322,17 @@ public final class EquipmentMigration {
     }
   }
 
+  // Ignore legacy range stamps: the end points can survive inserted or missing middle rows.
+  // Preserve every existing detail (including custom values) and only join absent keyed records.
   private static void synchronizeItemDetails(Connection connection, HashMap lookup)
       throws Exception {
-    try (Statement statement3 = connection.createStatement()) {
-      String itemInfoSig = "";
-      try (ResultSet sigRs =
-          statement3.executeQuery(
-              "SELECT COALESCE(MAX(_rowid_),0)||':'||COALESCE(MIN(_rowid_),0) FROM ItemInfo")) {
-        if (sigRs.next()) {
-          itemInfoSig = sigRs.getString(1);
-        }
-
-      } catch (Exception ignored) {
-      }
-      boolean needDetailSync = needsItemDetailSync(connection, statement3, itemInfoSig);
-      if (needDetailSync) {
-        insertMissingItemDetails(statement3, lookup);
-        if (!itemInfoSig.isEmpty()) {
-          try (PreparedStatement ups =
-              connection.prepareStatement(
-                  "INSERT INTO equipment_meta(key,value) VALUES('item-detail-sync-sig',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")) {
-            ups.setString(1, itemInfoSig);
-            ups.executeUpdate();
-          }
-        }
-      }
+    if ("NULL".equals(lookup.get("row_id")) || "NULL".equals(lookup.get("Id"))
+        || "NULL".equals(lookup.get("EquipInfo_EquipPart"))) {
+      return;
     }
-  }
-
-  private static boolean needsItemDetailSync(
-      Connection connection, Statement statement3, String itemInfoSig) throws Exception {
-    boolean needDetailSync = true;
-    if (itemInfoSig.isEmpty()) {
-      return true;
+    try (Statement statement = connection.createStatement()) {
+      insertMissingItemDetails(statement, lookup);
     }
-    {
-      try (PreparedStatement mps =
-              connection.prepareStatement(
-                  "SELECT value FROM equipment_meta WHERE key='item-detail-sync-sig'");
-          ResultSet mrs = mps.executeQuery()) {
-        if (mrs.next() && itemInfoSig.equals(mrs.getString(1))) {
-          try (ResultSet hasDetail = statement3.executeQuery("SELECT 1 FROM item_detail LIMIT 1")) {
-            if (hasDetail.next()) {
-              needDetailSync = false;
-            }
-          }
-        }
-      } catch (Exception ignored) {
-      }
-    }
-    return needDetailSync;
   }
 
   private static void insertMissingItemDetails(Statement statement3, HashMap lookup)
@@ -409,7 +370,8 @@ public final class EquipmentMigration {
             + (String) lookup.get("src_file")
             + " FROM ItemInfo WHERE Id IS NOT NULL AND Id<>'' AND "
             + (String) lookup.get("EquipInfo_EquipPart")
-            + " IS NOT NULL");
+            + " IS NOT NULL AND ItemInfo.row_id IS NOT NULL"
+            + " AND NOT EXISTS (SELECT 1 FROM item_detail AS cached WHERE cached.equip_id=ItemInfo.row_id)");
   }
 
   private static void rewriteLegacyEquipmentAliases(Connection connection) throws Exception {

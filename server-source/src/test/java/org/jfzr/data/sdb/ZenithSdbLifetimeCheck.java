@@ -1,0 +1,115 @@
+/*
+ * 【模块职责】验证导入批次的收尾失败不会掩盖原错，合成 XML 回放与事务回滚可重试。
+ * 【上游入口与下游输出】直接运行 SdbImporter.importAll，并在新建空库中独立查询行和来源标记。
+ * 【线程模型与不变量】独占临时目录，真实 SQLite 事务；测试结束核对借出句柄为零。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】保留原始解析异常、后续释放异常及日志顺序；不接收游戏库路径。
+ */
+package org.jfzr.data.sdb;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.SQLException;
+import java.util.List;
+import org.jfzr.data.Database;
+
+public final class ZenithSdbLifetimeCheck {
+  private ZenithSdbLifetimeCheck() {}
+
+  private static void expect(boolean ok, String label) {
+    if (!ok) {
+      throw new AssertionError(label);
+    }
+  }
+
+  private static void allClosers() {
+    var parser = new IOException("parse");
+    var first = new SQLException("first");
+    var second = new SQLException("second");
+    var order = new StringBuilder();
+    AutoCloseable partA = () -> {
+      order.append("A");
+      throw first;
+    };
+    AutoCloseable partB = () -> {
+      order.append("B");
+      throw second;
+    };
+    AutoCloseable partC = () -> order.append("C");
+    var items = List.of(partA, partB, partC);
+    try (AutoCloseable pending = () -> SdbImporter.closeStatements(items)) {
+      throw parser;
+    } catch (Exception error) {
+      expect(error == parser && error.getSuppressed().length == 1, "parse failure hidden");
+      expect(error.getSuppressed()[0] == first, "first release failure hidden");
+      expect(first.getSuppressed().length == 1 && first.getSuppressed()[0] == second, "second lost");
+      expect(order.toString().equals("ABC"), "not all closed");
+    }
+  }
+
+  private static int count(Database db, String table) throws SQLException {
+    try (var connection = db.open();
+        var statement = connection.createStatement();
+        var row = statement.executeQuery("SELECT count(*) FROM " + table)) {
+      expect(row.next(), "empty count");
+      return row.getInt(1);
+    }
+  }
+
+  private static void apply(Database db, String ddl) throws SQLException {
+    try (var connection = db.open(); var statement = connection.createStatement()) {
+      statement.execute(ddl);
+    }
+  }
+
+  private static void checkCounts(Database db, int rows) throws SQLException {
+    expect(count(db, "ProjectionSample") == rows, "unexpected number of equipment rows");
+    expect(count(db, "sdb_source_import_state") == rows, "table and provenance disagree");
+    for (int handles : db.openLeaseCounts()) {
+      expect(handles == 0, "borrowed handles after import");
+    }
+  }
+
+  private static void importTwice(Database db, Path source) throws Exception {
+    var importer = new SdbImporter(db);
+    String doc = "<root><item type=\"Trial::ProjectionSample\"><Id value=\"sample\"/></item></root>";
+    var original = source.resolve("first.xml");
+    Files.writeString(original, doc);
+    importer.importAll(source);
+    importer.importAll(source);
+    checkCounts(db, 1);
+
+    apply(db, "CREATE TRIGGER reject_stamp BEFORE INSERT ON sdb_source_import_state "
+        + "BEGIN SELECT RAISE(ABORT,'rollback source'); END");
+    Files.writeString(source.resolve("second.xml"), doc.replace("sample", "second"));
+    try {
+      importer.importAll(source);
+      throw new AssertionError("expected provenance failure");
+    } catch (IllegalStateException failure) {
+      expect(failure.getCause() instanceof SQLException, "wrong provenance error");
+      expect(failure.getCause().getMessage().contains("rollback source"), "wrong constraint");
+    }
+    checkCounts(db, 1);
+    apply(db, "DROP TRIGGER reject_stamp");
+    importer.importAll(source);
+    checkCounts(db, 2);
+    Files.writeString(original, doc.replace("sample", "changed"));
+    try {
+      importer.importAll(source);
+      throw new AssertionError("changed source was silently reused");
+    } catch (IllegalStateException expected) {
+      expect(expected.getCause().getMessage().startsWith("Changed catalog"), "unexpected catalog error");
+    }
+    checkCounts(db, 2);
+  }
+
+  public static void main(String[] args) throws Exception {
+    expect(args.length == 1, "dedicated scratch folder required");
+    allClosers();
+    var folder = Files.createTempDirectory(Path.of(args[0]), "catalog-");
+    try (var db = new Database(folder.resolve("only.db").toString())) {
+      importTwice(db, Files.createDirectory(folder.resolve("inputs")));
+    }
+    System.out.println("SDB: stable rows 1/1/2/2, all handles returned, 2 suppressed causes preserved");
+  }
+}

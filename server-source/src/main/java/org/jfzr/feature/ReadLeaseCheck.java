@@ -25,15 +25,41 @@ public final class ReadLeaseCheck {
       old[0].executeQuery();
       throw new AssertionError("Old statement escaped");
     } catch (SQLException expected) {
+      require(old[0].isClosed() && "SQLite lease is closed".equals(expected.getMessage()));
     }
     try {
       cursor[0].next();
       throw new AssertionError("Old cursor escaped");
     } catch (SQLException expected) {
+      require(cursor[0].isClosed() && "SQLite lease is closed".equals(expected.getMessage()));
     }
     try (var missing = findN.executeQuery()) {
       require(!missing.next());
     }
+  }
+
+  private static void verifyChildClosures(Connection active) throws SQLException {
+    PreparedStatement lookup = active.prepareStatement("SELECT k FROM n WHERE k=1");
+    try (lookup) {
+      ResultSet result = lookup.executeQuery();
+      try (result) {
+        require(result.next() && result.getInt(1) == 1);
+      }
+      try {
+        result.next();
+        throw new AssertionError("Read from closed cursor");
+      } catch (SQLException expected) {
+        require(result.isClosed() && "Result set lease is closed".equals(expected.getMessage()));
+      }
+      require(!lookup.isClosed() && !active.isClosed());
+    }
+    try {
+      lookup.executeQuery();
+      throw new AssertionError("Read from closed statement");
+    } catch (SQLException expected) {
+      require(lookup.isClosed() && "Statement lease is closed".equals(expected.getMessage()));
+    }
+    require(!active.isClosed());
   }
 
   public static void main(String[] args) throws Exception {
@@ -62,6 +88,7 @@ public final class ReadLeaseCheck {
                       var findN = currentConnection.prepareStatement("SELECT k FROM n WHERE k=?")) {
                     if (v == 2) {
                       verifyExpiredHandles(old, cursor, findN);
+                      verifyChildClosures(currentConnection);
                     }
                     findN.setInt(1, v);
                     try (var rows = findN.executeQuery()) {

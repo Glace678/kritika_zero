@@ -138,7 +138,8 @@ public final class SdbImporter {
       }
       LinkedHashMap<String, PreparedStatement> orderedLookup = new LinkedHashMap<>();
       XMLStreamReader reader = createSourceReader(xmlInputFactory, sourceStream, allBytes);
-      try {
+      try (AutoCloseable statements = () -> closeStatements(orderedLookup.values());
+          AutoCloseable source = reader::close) {
         var scanner = new RecordScanner(localPath, offset);
         scanner.read(reader);
         writeSourceRows(connection, orderedLookup, scanner.entries, text);
@@ -146,8 +147,6 @@ public final class SdbImporter {
       } catch (Exception failure) {
         rollbackImport(connection, failure);
         throw failure;
-      } finally {
-        closeSourceReader(reader, orderedLookup);
       }
 
       connection.commit();
@@ -231,17 +230,22 @@ public final class SdbImporter {
     }
   }
 
-  private static void closeSourceReader(
-      XMLStreamReader reader, Map<String, PreparedStatement> orderedLookup) {
-    try {
-      reader.close();
-    } catch (Exception ignored) {
-    }
-    for (PreparedStatement statement : orderedLookup.values()) {
+  // Preserve the original parse failure while still closing every statement in the batch.
+  static void closeStatements(Iterable<? extends AutoCloseable> statements) throws Exception {
+    Exception first = null;
+    for (AutoCloseable statement : statements) {
       try {
         statement.close();
-      } catch (Exception ignored) {
+      } catch (Exception failure) {
+        if (first == null) {
+          first = failure;
+        } else if (first != failure) {
+          first.addSuppressed(failure);
+        }
       }
+    }
+    if (first != null) {
+      throw first;
     }
   }
 

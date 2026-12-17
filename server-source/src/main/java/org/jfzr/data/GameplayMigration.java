@@ -10,6 +10,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.sql.Statement;
 import org.jfzr.config.ServerConfig;
 import org.slf4j.Logger;
@@ -94,7 +95,8 @@ public final class GameplayMigration {
     ensureHotQueryIndexes(database);
   }
 
-  private static void ensureHotQueryIndexes(Database db) {
+  // Best effort: a failure in one optional index must not skip independent tables.
+  static void ensureHotQueryIndexes(Database db) {
     String[][] specs =
         new String[][] {
           {"class_skill", "idx_class_skill_code_src", "class_code,source,sort_idx"},
@@ -102,37 +104,40 @@ public final class GameplayMigration {
           {"StageInfo", "idx_stageinfo_type", "StageType"},
           {"Npc", "idx_npc_rank", "Rank"}
         };
-    try (Connection connection = db.open();
-        Statement st = connection.createStatement()) {
-      for (String[] sp : specs) {
-        try (var trs =
-            st.executeQuery(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='" + sp[0] + "'")) {
-          if (!trs.next()) {
-            continue;
-          }
-        }
-        var cols = new java.util.HashSet<String>();
-        try (var prs = st.executeQuery("PRAGMA table_info(\"" + sp[0] + "\")")) {
-          while (prs.next()) {
-            cols.add(prs.getString("name"));
-          }
-        }
-        boolean ok = true;
-        for (String col : sp[2].split(",")) {
-          if (!cols.contains(col)) {
-            ok = false;
-            break;
-          }
-        }
-        if (ok) {
-          st.execute(
-              "CREATE INDEX IF NOT EXISTS " + sp[1] + " ON \"" + sp[0] + "\"(" + sp[2] + ")");
+    try (Connection connection = db.open()) {
+      for (String[] spec : specs) {
+        try (Statement statement = connection.createStatement()) {
+          ensureIndex(statement, spec[0], spec[1], spec[2]);
+        } catch (SQLException problem) {
+          log.warn("Optional index {} not created; SQLite code {}", spec[1], problem.getErrorCode());
         }
       }
-    } catch (Exception ignored) {
-      // Optional performance indexes; never block startup on stripped test schemas.
+    } catch (SQLException problem) {
+      log.warn("Optional indexes unavailable; SQLite code {}", problem.getErrorCode());
     }
+  }
+
+  private static void ensureIndex(Statement statement, String table, String index, String columns)
+      throws SQLException {
+    // Inputs are internal constants. Ignore missing tables and partial test schemas.
+    try (var row = statement.executeQuery(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='" + table + "' COLLATE NOCASE")) {
+      if (!row.next()) {
+        return;
+      }
+    }
+    var actual = new java.util.HashSet<String>();
+    try (var rows = statement.executeQuery("PRAGMA table_info(\"" + table + "\")")) {
+      while (rows.next()) {
+        actual.add(rows.getString("name").toLowerCase(java.util.Locale.ROOT));
+      }
+    }
+    for (String name : columns.split(",")) {
+      if (!actual.contains(name.toLowerCase(java.util.Locale.ROOT))) {
+        return;
+      }
+    }
+    statement.execute("CREATE INDEX IF NOT EXISTS " + index + " ON \"" + table + "\"(" + columns + ")");
   }
 
   private static void registerSector01ReturnSegments(Connection connection) {
