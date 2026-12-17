@@ -148,7 +148,7 @@ def execute_mode(options, work, classpath, mode, solo):
     project(options.seed, profile, nonce)
     sys.path.insert(0, str(options.server / "server-source" / "tools"))
     from gameplay_e2e import build_hit
-    for number in range(2):
+    for number in range(4):
         with (root / f"hit-{number}.bin").open("xb") as handle:
             handle.write(build_hit(41001 + number, 31001, 0))
     args = [
@@ -171,7 +171,7 @@ def verify(options):
     ]
     result = subprocess.run(command, cwd=options.output, check=True, stdout=subprocess.PIPE, timeout=90)
     report = json.loads(result.stdout)
-    require(report["negative_controls"] == 16, "negative controls")
+    require(report["negative_controls"] == 22, "negative controls")
     for mode in ("solo", "vanilla"):
         report[mode + "_sha256"] = digest(options.output / (mode + ".tsv"))
     return report

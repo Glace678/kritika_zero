@@ -12,7 +12,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.PacketWriter;
@@ -22,15 +21,17 @@ import org.jfzr.session.Stage;
 public final class ZenithNativeLaunchContract {
   private final GameContext context;
   private final Path root;
+  private final boolean solo;
 
-  private ZenithNativeLaunchContract(GameContext context, Path root) {
+  private ZenithNativeLaunchContract(GameContext context, Path root, boolean enabled) {
+    this.solo = enabled;
     this.context = context;
     this.root = root;
   }
 
   public static String verify(GameContext ctx, Path root, boolean solo, Session owner) throws Exception {
     require(owner.characterId() == 1 && owner.currentStage().equals("Ep01Stage01"));
-    var suite = new ZenithNativeLaunchContract(ctx, root);
+    var suite = new ZenithNativeLaunchContract(ctx, root, solo);
     suite.addStar();
     var channel = new EmbeddedChannel();
     try {
@@ -38,7 +39,7 @@ public final class ZenithNativeLaunchContract {
       actor.account("test-blessing-owner");
       actor.accountId(10);
       actor.playerSerial(31520);
-      actor.actorStatusValues(Map.of("MaxHp", 1000d, "MaxMp", 100000d));
+      actor.actorStatusValues(Map.of("MaxHp", 1000d, "MaxMp", 100000d, "AttackSpeed", 1d));
       actor.combatPlayerHp(1000);
       actor.currentStage(owner.currentStage());
       actor.characterId(1);
@@ -93,6 +94,8 @@ public final class ZenithNativeLaunchContract {
       require(oldShot.equals(paid(actor, "HandShot", live)));
     }
     actor.currentStage("Ep01Stage01");
+    actor.actorStatusValues(Map.of("MaxHp", 1000d, "MaxMp", 100000d, "AttackSpeed", 1.25d));
+    require(shot.equals(paid(actor, "HandShot", live)));
     actor.accountId(11);
     var shotDef = SkillCast.load(root).get(ItemHash.of("HandShot"));
     try (var db = context.database().open()) {
@@ -102,6 +105,36 @@ public final class ZenithNativeLaunchContract {
       sequence.forEach(value -> outputs.add(Double.toString(value)));
     }
     return outputs;
+  }
+
+  private record Timing(long first, long pulse, long end) {}
+
+  private static Timing expected(String name) {
+    return switch (name) {
+      case "HandShot" -> new Timing(300_000_000L, 66_000_000L, 366_000_000L);
+      case "MoltenCore" -> new Timing(2_867_000_000L, 200_000_000L, 3_067_000_000L);
+      case "StarRush" -> new Timing(560_000_000L, 100_000_000L, 1_260_000_000L);
+      default -> throw new IllegalArgumentException("missing case");
+    };
+  }
+
+  private void exhausted(Session actor, byte[] body, NativeLaunchBook book, Timing proof, int hits) {
+    var endCase = new SkillCast();
+    actor.combatPlayerMp(100000);
+    long now = Long.MAX_VALUE - 90_000_000L;
+    require(endCase.start(context.database(), root, actor, body, now, book));
+    require(!endCase.start(context.database(), root, actor, body, now, book));
+    require(endCase.take(now + proof.end()) == null);
+    var delayed = new SkillCast();
+    actor.combatPlayerMp(100000);
+    require(delayed.start(context.database(), root, actor, body, now, book));
+    long last = now + proof.end() - 1;
+    require(delayed.take(last).segment() == 0);
+    if (hits > 1) {
+      require(delayed.take(last) == null && delayed.take(last + proof.pulse()) == null);
+    }
+    delayed.clearWindow();
+    require(delayed.paidContact() == null && delayed.take(last) == null);
   }
 
   private List<Double> paid(Session actor, String name, NativeLaunchBook book) {
@@ -117,12 +150,30 @@ public final class ZenithNativeLaunchContract {
     require(actor.combatPlayerMp() == balance);
     var rates = new ArrayList<Double>();
     var def = SkillCast.load(root).get(ItemHash.of(name));
-    for (int i = 0; i < def.hits(); i++) {
-      var step = caster.take(now);
-      require(step.skillId().equals(name) && step.segment() == i && step.castId() == 1);
-      rates.add(step.rate());
+    boolean timed = book != null && "Ep01Stage01".equals(actor.currentStage()) && solo
+        && actor.actorStatusValues().get("AttackSpeed") == 1.0;
+    var proof = expected(name);
+    long at = now;
+    if (timed) {
+      require(caster.paidContact() != null && caster.take(now) == null);
+      at += proof.first();
     }
-    require(caster.take(now) == null);
+    for (int i = 0; i < def.hits(); i++) {
+      if (timed) {
+        require(caster.take(at - 1) == null);
+      }
+      var step = caster.take(at);
+      require(step != null && step.skillId().equals(name) && step.segment() == i && step.castId() == 1);
+      rates.add(step.rate());
+      if (timed) {
+        require(caster.take(at) == null);
+        at += proof.pulse();
+      }
+    }
+    require(caster.take(at) == null);
+    if (timed) {
+      exhausted(actor, body, book, proof, def.hits());
+    }
     return List.copyOf(rates);
   }
 
@@ -135,7 +186,7 @@ public final class ZenithNativeLaunchContract {
     var shot = BlessingSdb.read(folder, "ProjectileList", "HandShot");
     var aura = BlessingSdb.read(folder, "ProjectileList", "MoltenCore_FireAura_Imprinting_Set_0203");
     String conditional = "MoltenCore_FireAura_Imprinting_Set_0203";
-    require(NativeLaunchSdb.direct(copy(action), "HandShot").equals(Set.of("HandShot")));
+    require(NativeLaunchSdb.direct(copy(action), "HandShot").equals(Map.of("HandShot", "0.300000")));
     NativeLaunchSdb.attack(copy(shot), "HandShot", 100, null);
     NativeLaunchSdb.attack(copy(aura), conditional, 50, "MoltenCore");
     int rejected = reject(() -> NativeLaunchSdb.direct(copy(action), "HandShot_Add"));

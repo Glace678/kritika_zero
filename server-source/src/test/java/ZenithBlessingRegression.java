@@ -134,6 +134,7 @@ public final class ZenithBlessingRegression {
     var snapshot = new EquipmentSnapshot(id, List.of(), "blessing", Map.of());
     var status = context.playerStatuses().calculate("GIGONGSA", 70, snapshot);
     var panel = new HashMap<>(status.values());
+    require(panel.getOrDefault("AttackSpeed", 0d) == 1.0, "expected unit attack speed");
     // Keep both ordinary hit trials deterministic; measure critical draws separately below.
     panel.put("CriticalRating", 0d);
     panel.put("CriticalBonusRate", 0d);
@@ -180,7 +181,7 @@ public final class ZenithBlessingRegression {
   private static void verifyGauge(Trial trial, StatusBundleCodec.Bundle bundle) {
     // The same opcode also carries scheduled gauge updates for the freshly spawned NPC.
     var keys = java.util.Set.of(ItemHash.of("MaxToughnessGauge"), ItemHash.of("CurrentToughnessGauge"));
-    require(bundle.serial() == 41001 || bundle.serial() == 41002, "unrecognized status actor");
+    require(bundle.serial() >= 41001 && bundle.serial() <= 41004, "unrecognized status actor");
     require(trial.actor().stageRoom().combat().monsterSerials().containsKey(bundle.serial()), "foreign gauge");
     require(bundle.values().keySet().equals(keys), "non-gauge property sent to NPC");
     double maximum = bundle.values().get(ItemHash.of("MaxToughnessGauge"));
@@ -267,15 +268,36 @@ public final class ZenithBlessingRegression {
     out.flush();
   }
 
-  private long hit(Trial trial, int index) throws Exception {
+  private record Impact(long decrease, long elapsed) {}
+
+  private record ContactBody(int target, byte[] payload) {}
+
+  private Impact strike(Trial trial, int index) throws Exception {
+    var prepared = prepare(trial, index);
+    long origin = System.nanoTime();
+    cast(trial, STRIKE, true);
+    long remaining = 325_000_000L - (System.nanoTime() - origin);
+    if (remaining > 0) {
+      java.util.concurrent.TimeUnit.NANOSECONDS.sleep(remaining);
+    }
+    return hit(trial, prepared, origin);
+  }
+
+  private ContactBody prepare(Trial trial, int index) throws Exception {
     var actor = trial.actor();
     int target = 41001 + index;
     var npc = new WaveSpawner.WaveNpc(NPC, 1, 0, 0, 0, 1, 1, "", 1, 1, 1, enemy.maxHp());
     var spawn = WaveSpawner.buildCreateNpc(npc, target, actor.playerSerial());
     actor.stageRoom().combat().noteFrame(actor, 1, 0x6D54, spawn);
-    cast(trial, STRIKE, true);
+    return new ContactBody(target, Files.readAllBytes(Path.of("hit-" + index + ".bin")));
+  }
+
+  private Impact hit(Trial trial, ContactBody prepared, long origin) {
+    var actor = trial.actor();
+    int target = prepared.target();
     int before = actor.combatHits();
-    var body = Files.readAllBytes(Path.of("hit-" + index + ".bin"));
+    var body = prepared.payload();
+    long elapsed = System.nanoTime() - origin;
     handler.onPacket(actor, Phase9EndgameAndWaterRegression.request(0xA6B8, body));
     require(actor.combatHits() == before + 1, "one accepted skill contact");
     var hits = drain(trial.channel()).stream().filter(p -> p.opcode() == 0xE776).toList();
@@ -286,7 +308,16 @@ public final class ZenithBlessingRegression {
     require(remaining > 0 && actor.combatMonsterHp(target) == remaining, "partial, matching real HP debit");
     long decrease = enemy.maxHp() - remaining;
     require(decrease > 0, "positive damage");
-    return decrease;
+    System.err.println("observed fixture contact: " + target + " time_ns=" + elapsed + " damage=" + decrease);
+    return new Impact(decrease, elapsed);
+  }
+
+  private void output(Impact reference, Impact live, Impact restored,
+      Impact spell, Impact ordinary) throws Exception {
+    out.write("hits\t" + reference.decrease() + "\t" + live.decrease() + "\t"
+        + restored.decrease() + "\t" + enemy.maxHp() + "\n");
+    out.write("clock\t" + reference.elapsed() + "\t" + live.elapsed() + "\t" + restored.elapsed()
+        + "\t" + spell.elapsed() + "\t" + spell.decrease() + "\t" + ordinary.decrease() + "\n");
   }
 
   private List<Trial> controls() {
@@ -315,6 +346,8 @@ public final class ZenithBlessingRegression {
     var peer = bind(2, STAGE);
     var controls = controls();
     sample("before", active, 0);
+    var detonation = prepare(active, 2);
+    var referenceFrame = prepare(active, 3);
     double start = active.actor().combatPlayerMp();
     long origin = System.nanoTime();
     cast(active, SPELL, true);
@@ -324,25 +357,28 @@ public final class ZenithBlessingRegression {
     idle(active);
     out.write("mana\t" + start + "\t" + active.actor().combatPlayerMp() + "\t" + time + "\n");
     long opened = await(active, origin, true, enabled);
+    var spell = hit(active, detonation, origin);
+    var ordinary = hit(active, referenceFrame, origin);
     sample("live", active, opened);
     for (var control : controls) {
       pump(control);
       idle(control);
     }
     idle(peer);
-    long reference = hit(peer, 0);
-    long live = hit(active, 0);
+    var reference = strike(peer, 0);
+    var live = strike(active, 0);
     if (enabled) {
-      require(live > reference, "real fire impact did not increase");
+      require(spell.decrease() > ordinary.decrease(), "delayed spell lost");
+      require(live.decrease() > reference.decrease(), "real fire impact did not increase");
     }
     long ended = await(active, origin, false, enabled);
     sample("after", active, ended);
     idle(active);
-    long restored = hit(active, 1);
+    var restored = strike(active, 1);
     if (enabled) {
-      require(restored == reference, "expired effect retained");
+      require(restored.decrease() == reference.decrease(), "expired effect retained");
     }
-    out.write("hits\t" + reference + "\t" + live + "\t" + restored + "\t" + enemy.maxHp() + "\n");
+    output(reference, live, restored, spell, ordinary);
     out.write("controls\t" + controls.size() + "\t" + rejections + "\n");
     out.write("launch\t" + trace + "\n");
   }

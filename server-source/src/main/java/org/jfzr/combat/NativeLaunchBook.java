@@ -52,7 +52,7 @@ public final class NativeLaunchBook {
               AND max(coalesce(Practice_Enable,'false'))='false')
       """;
 
-  private record Rule(int owner, long minLevel, long step, List<Double> rates) {}
+  private record Rule(int owner, long minLevel, long step, List<Double> rates, NativeLaunchClock clock) {}
 
   private final Database source;
   private final Path root;
@@ -118,14 +118,17 @@ public final class NativeLaunchBook {
     String actor = row.getString(3);
     var body = BlessingSdb.read(folder, "ActionList", actor + name);
     var shots = NativeLaunchSdb.direct(body, name);
-    require(shots.contains(name));
-    for (String id : shots) {
-      int rate = id.equals(name) ? 100 : 0;
-      verifyPrimary(conn, folder, id, rate);
+    require(shots.containsKey(name));
+    var primary = verifyPrimary(conn, folder, name, 100);
+    var clock = NativeLaunchClock.from(primary, shots.get(name), def.hits());
+    for (String id : shots.keySet()) {
+      if (!id.equals(name)) {
+        verifyPrimary(conn, folder, id, 0);
+      }
     }
     var rates = variants(conn, folder, name);
     require(rates.size() == def.hits());
-    return new Rule(owner, minimum, step, rates);
+    return new Rule(owner, minimum, step, rates, clock);
   }
 
   private static void verifyTooltip(Connection conn, String name) throws SQLException {
@@ -139,16 +142,35 @@ public final class NativeLaunchBook {
     }
   }
 
-  private static void verifyPrimary(Connection conn, Path folder, String id, int rate) throws Exception {
-    var sql = "SELECT AttackPowerRate, Type, SkillIds FROM Projectile WHERE Id=? LIMIT 2";
+  private static NativeShotProfile verifyPrimary(Connection conn, Path folder, String id, int rate)
+      throws Exception {
+    var body = BlessingSdb.read(folder, "ProjectileList", id);
+    var profile = NativeShotProfile.decode(body, ItemHash.of(id));
+    NativeLaunchSdb.attack(body, id, rate, null);
+    var sql = """
+        SELECT AttackPowerRate, Type, SkillIds, Speed, Duration, coalesce(ReHitInterval, Duration) IntervalSeconds,
+               coalesce(MaxReHitCount, '1') PulseCount, TimeToLive, ActionListId, DefaultActionId,
+               Collision_Type, Collision_Value
+          FROM Projectile WHERE Id=? LIMIT 2
+        """;
     try (var query = conn.prepareStatement(sql)) {
       query.setString(1, id);
       try (var rows = query.executeQuery()) {
         require(rows.next() && Integer.parseInt(rows.getString(1)) == rate);
-        require("ATTACK".equals(rows.getString(2)) && rows.getString(3) == null && !rows.next());
+        require("ATTACK".equals(rows.getString(2)) && rows.getString(3) == null);
+        NativeLaunchClock.verify(rows, profile);
+        require(!rows.next());
       }
     }
-    NativeLaunchSdb.attack(BlessingSdb.read(folder, "ProjectileList", id), id, rate, null);
+    return profile;
+  }
+
+  NativeLaunchClock unitClock(String name, Session actor) {
+    var rule = verified.get(name);
+    if (rule == null || actor.actorStatusValues().getOrDefault("AttackSpeed", Double.NaN) != 1.0) {
+      return null;
+    }
+    return rule.clock();
   }
 
   private static List<Double> variants(Connection conn, Path folder, String skill) throws Exception {

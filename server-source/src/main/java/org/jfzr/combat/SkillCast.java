@@ -52,11 +52,17 @@ public final class SkillCast {
   private List<Contact> contacts = List.of();
   private int next;
   private long until;
+  private long nextEligible;
+  private long pulse;
+
+  private record Learned(int level, NativeLaunchClock clock) {}
 
   public void clearWindow() {
     contacts = List.of();
     next = 0;
     until = 0;
+    nextEligible = 0;
+    pulse = 0;
   }
 
   public void reset() {
@@ -81,7 +87,13 @@ public final class SkillCast {
   }
 
   public Contact take(long now) {
-    return now < until && next < contacts.size() ? contacts.get(next++) : null;
+    if (next >= contacts.size() || now - until >= 0 || pulse > 0 && now - nextEligible < 0) {
+      return null;
+    }
+    if (pulse > 0) {
+      nextEligible = now + pulse;
+    }
+    return contacts.get(next++);
   }
 
   static Map<Integer, Definition> load(Path root) {
@@ -404,16 +416,17 @@ public final class SkillCast {
     if (definition == null) {
       return reject("unknown skill or unsupported wire shape");
     }
-    if (now < ready.getOrDefault(definition.id, Long.MIN_VALUE)) {
+    Long release = ready.get(definition.id);
+    if (release != null && now - release < 0) {
       return reject("cooldown");
     }
 
     List<Double> projectile = new ArrayList<>(fromXml(root, definition.id));
-    int lv = readLearnedSkill(db, clientSession, definition, projectile, root, launches);
-    if (lv < 1) {
+    Learned learned = readLearnedSkill(db, clientSession, definition, projectile, root, launches);
+    if (learned == null) {
       return false;
     }
-    return openCastWindow(clientSession, definition, projectile, lv, now);
+    return openCastWindow(clientSession, definition, projectile, learned, now);
   }
 
   /** Only read following a successful start; this never consumes the first contact. */
@@ -424,10 +437,11 @@ public final class SkillCast {
     return contacts.getFirst();
   }
 
-  private static int readLearnedSkill(
+  private static Learned readLearnedSkill(
       Database db, Session clientSession, Definition definition, List<Double> projectile,
       Path root, NativeLaunchBook launches) {
     int lv;
+    NativeLaunchClock clock = null;
     try (Connection connection = db.open();
         PreparedStatement findCharacterSkill =
             connection.prepareStatement(
@@ -437,7 +451,7 @@ public final class SkillCast {
       try (ResultSet rs = findCharacterSkill.executeQuery()) {
         if (!rs.next() || (lv = rs.getInt(1)) < 1 || lv > definition.max) {
           reject("not learned or invalid learned level");
-          return 0;
+          return null;
         }
       }
       // Explicit projectile XML is authoritative when present. Otherwise, legacy SkillIds may
@@ -448,13 +462,14 @@ public final class SkillCast {
             && launches.useBase(db, root, connection, clientSession, definition, lv, projectile)) {
           // The named direct shot is neutral. Leave the base skill's per-contact rate untouched.
           projectile.clear();
+          clock = launches.unitClock(definition.id, clientSession);
         }
       }
 
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Cannot read learned skill", sqlFailure);
     }
-    return lv;
+    return new Learned(lv, clock);
   }
 
   private static void appendDatabaseProjectiles(
@@ -471,8 +486,21 @@ public final class SkillCast {
     }
   }
 
+  private void setTiming(long now, int count, NativeLaunchClock clock) {
+    if (clock == null) {
+      until = now + (long) (Math.clamp(count * .3 + .5, .8, 6) * 1e9);
+      nextEligible = 0;
+      pulse = 0;
+      return;
+    }
+    nextEligible = now + clock.first();
+    pulse = clock.period();
+    until = now + clock.end();
+  }
+
   private boolean openCastWindow(
-      Session clientSession, Definition definition, List<Double> projectile, int lv, long now) {
+      Session clientSession, Definition definition, List<Double> projectile, Learned learned, long now) {
+    int lv = learned.level();
     double total = definition.rateAt(lv),
         mp = clientSession.combatPlayerMp(),
         maximum = clientSession.actorStatusValues().getOrDefault("MaxMp", 0d);
@@ -521,7 +549,7 @@ public final class SkillCast {
     next = 0;
     long cd = (long) Math.ceil(definition.cooldown * 1e9);
     ready.put(definition.id, now + cd);
-    until = now + (long) (Math.clamp(definition.hits * .3 + .5, .8, 6) * 1e9);
+    setTiming(now, definition.hits(), learned.clock());
     org.jfzr.practice.zenith.PracticeContacts.opened(
         clientSession, contacts, lv, now, until, cd, mp, cost, lastMp, mapped);
     return true;

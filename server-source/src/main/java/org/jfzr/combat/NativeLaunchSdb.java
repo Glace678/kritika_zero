@@ -7,14 +7,13 @@ package org.jfzr.combat;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 
 final class NativeLaunchSdb {
   private NativeLaunchSdb() {}
 
-  static Set<String> direct(ByteBuffer body, String expected) {
+  static Map<String, String> direct(ByteBuffer body, String expected) {
     require(BlessingSdb.wide(body).equals(expected));
     require(BlessingSdb.wide(body).equals("ALL") && BlessingSdb.wide(body).equals("ATTACK_SPEED"));
     // Supported transition into Stand. Do not search independently for a free-floating projectile name.
@@ -22,7 +21,7 @@ final class NativeLaunchSdb {
     body.position(BlessingSdb.unique(body, boundary));
     int count = body.getInt();
     require(count > 0 && count <= 128);
-    Set<String> shots = new HashSet<>();
+    var shots = new HashMap<String, String>();
     for (int i = 0; i < count; i++) {
       String kind = narrow(body);
       float start = body.getFloat();
@@ -30,12 +29,13 @@ final class NativeLaunchSdb {
       require(Float.isFinite(start) && Float.isFinite(end) && body.get() == 1);
       var params = dictionary(body);
       if ("CreateProjectile".equals(kind)) {
-        require(shots.add(unconditional(start, end, params)));
+        String shot = unconditional(start, end, params);
+        require(shots.putIfAbsent(shot, params.get("StartTime")) == null);
       } else if (!kind.equals("CreateProjectileHasBuff")) {
         require(!kind.contains("Projectile") && !params.containsKey("ProjectileId"));
       }
     }
-    return Set.copyOf(shots);
+    return Map.copyOf(shots);
   }
 
   private static String unconditional(float start, float end, Map<String, String> values) {
