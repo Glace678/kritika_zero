@@ -154,6 +154,21 @@ public final class StageCombatState {
     return blessings.panel(actor, now);
   }
 
+  public synchronized int reserveBlessingSerial(int ownerSerial) {
+    int key = nextWaveSerial();
+    if (key <= 0 || key >= 0x50000000 || key == ownerSerial || MONSTER_SERIALS.containsKey(key)
+        || WAVE_SPAWNED.contains(key) || key == bossSerial()) {
+      return 0;
+    }
+    return key;
+  }
+
+  public synchronized void observeBlessing(Database db, Session actor, Packet packet) {
+    if (db == combatDb && tower == null && !settleSent && !settlementRequested && !bossDead && blessings != null) {
+      blessings.observe(actor, packet);
+    }
+  }
+
   private void clearBlessings() {
     if (blessings != null) {
       blessings.clear();

@@ -21,8 +21,8 @@ import org.jfzr.session.Session;
  * and SectorSpecificEventSystem.
  *
  * <p>Persists combat progression, arena clear counters, cooldown policies, village DPS records,
- * and stage selection state into {@link P12WaveStateDao} while tracking active in-combat buffs
- * lock-free via {@link ConcurrentHashMap}.
+ * and stage selection state into {@link P12WaveStateDao}. Paid effects live only in a room.
+ * The client presentation packet is never an entitlement to a buff.
  */
 public final class P12CombatStageService {
   public static final int OP_VERIFY_EVENT_OPTION = 0x2765;
@@ -70,16 +70,10 @@ public final class P12CombatStageService {
 
   public static final int S2C_SECTOR_EVENT_START = 0x5C63;
 
-  private static final ConcurrentHashMap<Integer, Integer> ACTIVE_BUFF_HASH =
-      new ConcurrentHashMap<>();
   private static final ConcurrentHashMap<Integer, Long> VILLAGE_DPS_PEAK =
       new ConcurrentHashMap<>();
 
   private P12CombatStageService() {}
-
-  public static int activeBuffHash(int characterId) {
-    return ACTIVE_BUFF_HASH.getOrDefault(characterId, 0);
-  }
 
   public static long peakVillageDps(int characterId) {
     return VILLAGE_DPS_PEAK.getOrDefault(characterId, 0L);
@@ -175,24 +169,7 @@ public final class P12CombatStageService {
     byte[] body = packet.body();
     int playerSerial = clientSession.playerSerial();
     if (opcode == OP_BUFF_ADD) {
-      int serial = body.length >= 4 ? readInt(body, 0) : 1;
-      int target = body.length >= 8 ? readInt(body, 4) : playerSerial;
-      int caster = body.length >= 12 ? readInt(body, 8) : playerSerial;
-      int owner = body.length >= 16 ? readInt(body, 12) : playerSerial;
-      int hash = body.length >= 20 ? readInt(body, 16) : 1001;
-      int level = body.length >= 22 ? readI16(body, 20) : 1;
-      float duration = body.length >= 26 ? readFloat(body, 22) : 10.0F;
-      int randomSeed = body.length >= 30 ? readInt(body, 26) : 0;
-      ACTIVE_BUFF_HASH.put(characterId, hash);
-      stateDao.upsertProgressionState(characterId, "last_buff_hash", Integer.toString(hash), level);
-      overrides.put("Serial", serial);
-      overrides.put("TargetSerial", target);
-      overrides.put("CasterSerial", caster);
-      overrides.put("CasterOwnerSerial", owner);
-      overrides.put("Hash", hash);
-      overrides.put("Level", level);
-      overrides.put("Duration", duration);
-      overrides.put("RandomSeed", randomSeed);
+      processBadge(stateDao, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_BUFF_IMMUNE) {
@@ -207,6 +184,31 @@ public final class P12CombatStageService {
       overrides.put("Level", level);
       overrides.put("DuplicationCount", dupCount);
       stateDao.incrementProgressionLevel(characterId, "buff_immune_hits", Integer.toString(hash), 1);
+    }
+  }
+
+  private static void processBadge(
+      P12WaveStateDao dao, Session actor, Packet packet, Map<String, Object> overrides) {
+    int size = 30;
+    if (actor.channel() != null && dao.database().solo().enabled()) {
+      // Both::BuffSystem uses the same opcode in either direction. Never echo the client fields.
+      overrides.put("zenith.suppressUnresolvedReply", true);
+      actor.stageRoom().combat().observeBlessing(dao.database(), actor, packet);
+      return;
+    }
+    // Keep the offline codec check and the unmodified game's direct reply distinct from solo.
+    byte[] body = packet.body();
+    if (actor.channel() != null) {
+      try {
+        body = NativeRequestEnvelope.payload(packet, size, size);
+      } catch (IllegalArgumentException invalid) {
+        overrides.put("zenith.suppressUnresolvedReply", true);
+        return;
+      }
+    }
+    if (body.length == size) {
+      var route = P12BinaryWireCodec.route(packet.opcode());
+      overrides.putAll(P12BinaryWireCodec.decodeReply(route, body));
     }
   }
 
@@ -464,15 +466,6 @@ public final class P12CombatStageService {
 
   private static int readU16(byte[] body, int offset) {
     return (body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8);
-  }
-
-  private static int readI16(byte[] body, int offset) {
-    return (short) readU16(body, offset);
-  }
-
-  private static float readFloat(byte[] body, int offset) {
-    float parsed = Float.intBitsToFloat(readInt(body, offset));
-    return Float.isFinite(parsed) ? parsed : 0.0F;
   }
 
   private static String tryReadWideString(byte[] body) {

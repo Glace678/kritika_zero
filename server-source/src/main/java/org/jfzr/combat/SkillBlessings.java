@@ -41,7 +41,7 @@ public final class SkillBlessings {
   private boolean applied;
 
   private record Effect(int serial, long start, long end, Map<String, Double> changes,
-      Consumer<Packet> send) {}
+      SkillBuffBadge badge, Consumer<Packet> send) {}
 
   public SkillBlessings(StageCombatState room, Session actor) {
     this.room = room;
@@ -66,7 +66,12 @@ public final class SkillBlessings {
     // Use the nominal animation clock. No unverified client speed or timestamp is an authority.
     long start = now + (long) Math.ceil(entry.rule().delay() * 1e9);
     long end = start + (long) Math.ceil(entry.rule().seconds() * 1e9);
-    current = new Effect(serial, start, end, entry.changes(), send);
+    int key = room.reserveBlessingSerial(serial);
+    if (key <= 0) {
+      return;
+    }
+    var badge = SkillBuffBadge.issue(key, serial, run, entry.rule());
+    current = new Effect(serial, start, end, entry.changes(), badge, send);
     schedule(current, start);
   }
 
@@ -120,6 +125,23 @@ public final class SkillBlessings {
     }
   }
 
+  /** A native cue may service a due grant. It never schedules one or selects its parameters. */
+  public void observe(Session player, Packet packet) {
+    var pending = current;
+    if (pending == null || applied || actor != player || !bound(pending.serial())) {
+      return;
+    }
+    long now = System.nanoTime();
+    if (now - pending.start() < 0 || now - pending.end() >= 0 || !pending.badge().describes(packet)) {
+      return;
+    }
+    if (timer != null) {
+      timer.cancel(false);
+      timer = null;
+    }
+    tick(pending);
+  }
+
   private void tick(Effect expected) {
     synchronized (room) {
       if (current != expected) {
@@ -136,8 +158,12 @@ public final class SkillBlessings {
       }
       schedule(expected, expected.end());
       if (current == expected && !applied) {
+        Packet badge = expected.badge().attach(expected.end() - now);
         applied = true;
-        publish(expected, now);
+        expected.send().accept(badge);
+        if (current == expected && applied) {
+          publish(expected, now);
+        }
       }
     }
   }
@@ -152,6 +178,7 @@ public final class SkillBlessings {
       timer = null;
     }
     if (notify && bound(prior.serial())) {
+      prior.send().accept(prior.badge().detach());
       publish(prior, System.nanoTime());
     }
   }

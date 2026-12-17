@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from zenith_crest_panel import digest, validate_static_seed
@@ -163,6 +164,30 @@ def execute_mode(options, work, classpath, mode, solo):
     return int(markers[0])
 
 
+def native_badges(server):
+    base = server / "server-source" / "src" / "main" / "resources"
+    schema = ET.parse(base / "native_structured_schema.xml").getroot()
+    add = [("Serial", "u32"), ("TargetSerial", "u32"), ("CasterSerial", "u32"), ("CasterOwnerSerial", "u32"),
+           ("Hash", "u32"), ("Level", "u16"), ("Duration", "f32"), ("RandomSeed", "u32")]
+    drop = [("TargetSerial", "u32"), ("BuffSerial", "u32"), ("ProjectileSerialBound", "u32")]
+    table = (base / "p12_s2c_catalog.tsv").read_text(encoding="utf-8").splitlines()
+    result = {}
+    for code, name, expected in [(0xBB4E, "AddBuff", add), (0x77F7, "Detach", drop)]:
+        packets = schema.findall(f"./protocol[@opcode='{code}']")
+        require(len(packets) == 1, "native schema missing or duplicated")
+        message = packets[0]
+        require(message.get("nativeClass") == "Apple::Protocol::Both::BuffSystem::" + name, "message name")
+        actual = [(f.get("name"), f.get("type")) for f in message if f.get("kind") == "scalar"]
+        require(len(actual) == len(message) and actual == expected, "field order and width")
+        rows = [row.split("\t") for row in table if row.startswith(str(code) + "\t")]
+        require(len(rows) == 1 and rows[0][2:4] == ["BuffSystem", name], "catalogue")
+        require(int(rows[0][5], 16) == int(message.get("writer"), 16), "writer")
+        fields = [a + "|" + b.replace("u", "i") + "|0|0" for a, b in expected]
+        require(rows[0][7].split(";") == fields, "catalogue widths")
+        result[name] = {"opcode": code, "writer": rows[0][5], "reader": rows[0][6]}
+    return result
+
+
 def verify(options):
     command = [
         sys.executable, "-I", "-B", options.client / "tools" / "zenith_blessing_audit.py",
@@ -171,7 +196,8 @@ def verify(options):
     ]
     result = subprocess.run(command, cwd=options.output, check=True, stdout=subprocess.PIPE, timeout=90)
     report = json.loads(result.stdout)
-    require(report["negative_controls"] == 22, "negative controls")
+    require(report["negative_controls"] == 36, "negative controls")
+    report["badge_schemas"] = native_badges(options.server)
     for mode in ("solo", "vanilla"):
         report[mode + "_sha256"] = digest(options.output / (mode + ".tsv"))
     return report

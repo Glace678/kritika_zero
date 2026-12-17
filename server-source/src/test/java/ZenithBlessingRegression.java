@@ -50,7 +50,7 @@ public final class ZenithBlessingRegression {
   private final DamageFormulaEngine engine;
   private final List<EmbeddedChannel> channels = new ArrayList<>();
 
-  private record Trial(Session actor, EmbeddedChannel channel, Map<String, Double> base) {
+  private record Trial(Session actor, EmbeddedChannel channel, Map<String, Double> base, List<Packet> icons) {
     Map<String, Double> panel() {
       return actor.stageRoom().combat().panel(actor);
     }
@@ -99,7 +99,8 @@ public final class ZenithBlessingRegression {
     NpcClassifier.bindDatabase(context.database());
     try (var connection = context.database().open(); var sql = connection.createStatement()) {
       sql.execute("INSERT INTO account(id,login) VALUES(10,'test-blessing-owner')");
-      for (int i = 1; i <= 7; i++) {
+      // Character 8 and slot 7 belong to the independent StarRush animation control.
+      for (int i : List.of(1, 2, 3, 4, 5, 6, 7, 9)) {
         sql.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold)"
             + " VALUES(" + i + ",10," + (i - 1) + ",'proof" + i + "',4,70,0)");
       }
@@ -114,7 +115,7 @@ public final class ZenithBlessingRegression {
           SELECT count(*),count(DISTINCT character_id),count(DISTINCT skill_id)
           FROM character_skill WHERE level=1 AND skill_id IN ('MoltenCore','HandShot')
           """)) {
-        require(rows.next() && rows.getInt(1) == 12 && rows.getInt(2) == 6 && rows.getInt(3) == 2,
+        require(rows.next() && rows.getInt(1) == 14 && rows.getInt(2) == 7 && rows.getInt(3) == 2,
             "learned skills, actual rows=" + rows.getInt(1));
       }
     }
@@ -142,10 +143,11 @@ public final class ZenithBlessingRegression {
     actor.combatPlayerHp(panel.get("MaxHp"));
     actor.combatPlayerMp(panel.get("MaxMp"));
     actor.stageRoom().combat().bindCombat(context.database(), root, actor, 70, 70, "NORMAL");
-    return new Trial(actor, channel, Map.copyOf(panel));
+    return new Trial(actor, channel, Map.copyOf(panel), new ArrayList<>());
   }
 
-  private static List<Packet> drain(EmbeddedChannel channel) {
+  private static List<Packet> drain(Trial trial) {
+    var channel = trial.channel();
     var frames = new ArrayList<Packet>();
     for (ByteBuf data = channel.readOutbound(); data != null; data = channel.readOutbound()) {
       try {
@@ -155,7 +157,11 @@ public final class ZenithBlessingRegression {
         require(length == data.readableBytes() + 6, "frame size");
         byte[] body = new byte[length - 6];
         data.readBytes(body);
-        frames.add(new Packet(opcode, body));
+        var packet = new Packet(opcode, body);
+        if (opcode == 0xBB4E || opcode == 0x77F7) {
+          trial.icons().add(packet);
+        }
+        frames.add(packet);
       } finally {
         data.release();
       }
@@ -165,10 +171,14 @@ public final class ZenithBlessingRegression {
 
   private static List<StatusBundleCodec.Bundle> status(Trial trial) {
     var panels = new ArrayList<StatusBundleCodec.Bundle>();
-    for (var packet : drain(trial.channel())) {
+    for (var packet : drain(trial)) {
       if (packet.opcode() == 8730) {
         var value = StatusBundleCodec.parse(packet.body());
         if (value.serial() == trial.actor().playerSerial()) {
+          if (value.values().containsKey(StatusBundleCodec.statusKey(FIRE))) {
+            require(trial.icons().size() == 1 || trial.icons().size() == 3, "missing badge");
+            trial.icons().add(packet);
+          }
           panels.add(value);
         } else {
           verifyGauge(trial, value);
@@ -300,7 +310,7 @@ public final class ZenithBlessingRegression {
     long elapsed = System.nanoTime() - origin;
     handler.onPacket(actor, Phase9EndgameAndWaterRegression.request(0xA6B8, body));
     require(actor.combatHits() == before + 1, "one accepted skill contact");
-    var hits = drain(trial.channel()).stream().filter(p -> p.opcode() == 0xE776).toList();
+    var hits = drain(trial).stream().filter(p -> p.opcode() == 0xE776).toList();
     require(hits.size() == 1, "wire hit count");
     var bytes = ByteBuffer.wrap(hits.getFirst().body()).order(ByteOrder.LITTLE_ENDIAN);
     require(bytes.getInt() == target, "contact target");
@@ -338,6 +348,56 @@ public final class ZenithBlessingRegression {
     return List.of(practice, arena, restarted, empty, missing);
   }
 
+  private void report(Trial trial) {
+    int serial = trial.actor().playerSerial();
+    byte[] body = new PacketWriter().u32(17).u32(serial).u32(serial).u32(serial)
+        .u32(ItemHash.of("Buff_MoltenCore")).u16(1).f32(30).u32(9).toByteArray();
+    handler.onPacket(trial.actor(), Phase9EndgameAndWaterRegression.request(0xBB4E, body));
+  }
+
+  private Trial interleaved(boolean enabled, Trial peer) {
+    Trial notified = bind(9, STAGE);
+    if (enabled) {
+      report(peer);
+      idle(peer);
+      cast(notified, SPELL, true);
+      report(notified);
+      idle(notified);
+      require(peer.icons().isEmpty() && notified.icons().isEmpty(), "unearned badge");
+    }
+    return notified;
+  }
+
+  private void fireNotification(Trial trial) {
+    require(trial.panel().equals(trial.base()), "unserviced event loop");
+    double paid = trial.actor().combatPlayerMp();
+    report(trial);
+    var first = status(trial);
+    require(first.size() == 1 && trial.icons().size() == 2, "due native cue");
+    checkPanel(trial, first.getFirst(), true);
+    report(trial);
+    pump(trial);
+    require(status(trial).isEmpty() && trial.icons().size() == 2, "double activation");
+    require(paid == trial.actor().combatPlayerMp(), "notification charged extra");
+  }
+
+  private void badges(String key, Trial trial, boolean active) throws Exception {
+    var events = trial.icons();
+    String prefix = key + "\t" + trial.actor().playerSerial() + "\t";
+    if (!active) {
+      require(events.isEmpty(), "vanilla icon export");
+      out.write(prefix + "-\t-\n");
+      return;
+    }
+    var order = events.stream().map(Packet::opcode).toList();
+    require(order.equals(List.of(0xBB4E, 0x221A, 0x77F7, 0x221A)), "icon and stats must be paired");
+    byte[] attach = events.get(0).body();
+    byte[] detach = events.get(2).body();
+    require(attach.length == 30 && detach.length == 12, "native status event size");
+    var hex = java.util.HexFormat.of();
+    out.write(prefix + hex.formatHex(attach) + "\t" + hex.formatHex(detach) + "\n");
+  }
+
   private void run(boolean enabled) throws Exception {
     int rejections = ZenithBlessingContract.verify(context, root, enabled);
     initialize();
@@ -345,6 +405,7 @@ public final class ZenithBlessingRegression {
     var trace = org.jfzr.combat.ZenithNativeLaunchContract.verify(context, root, enabled, active.actor());
     var peer = bind(2, STAGE);
     var controls = controls();
+    var notified = interleaved(enabled, peer);
     sample("before", active, 0);
     var detonation = prepare(active, 2);
     var referenceFrame = prepare(active, 3);
@@ -360,9 +421,13 @@ public final class ZenithBlessingRegression {
     var spell = hit(active, detonation, origin);
     var ordinary = hit(active, referenceFrame, origin);
     sample("live", active, opened);
+    if (enabled) {
+      fireNotification(notified);
+    }
     for (var control : controls) {
       pump(control);
       idle(control);
+      require(control.icons().isEmpty(), "denied room icon");
     }
     idle(peer);
     var reference = strike(peer, 0);
@@ -373,6 +438,11 @@ public final class ZenithBlessingRegression {
     }
     long ended = await(active, origin, false, enabled);
     sample("after", active, ended);
+    if (enabled) {
+      await(notified, origin, false, true);
+    }
+    idle(notified);
+    require(peer.icons().isEmpty(), "unrelated room changed");
     idle(active);
     var restored = strike(active, 1);
     if (enabled) {
@@ -381,6 +451,8 @@ public final class ZenithBlessingRegression {
     output(reference, live, restored, spell, ordinary);
     out.write("controls\t" + controls.size() + "\t" + rejections + "\n");
     out.write("launch\t" + trace + "\n");
+    badges("timer", active, enabled);
+    badges("native", notified, enabled);
   }
 
   private void close() {
