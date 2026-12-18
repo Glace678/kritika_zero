@@ -8,6 +8,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.util.Arrays;
@@ -28,12 +29,22 @@ final class BlessingSdb {
   }
 
   static ByteBuffer read(Path folder, String table, String key) throws Exception {
-    require(java.util.Set.of(
-        "SkillList", "ActionList", "BuffList", "StatusDeltaInfo", "ProjectileList").contains(table));
+    return read(folder, table, key, null);
+  }
+
+  static ByteBuffer read(Path folder, String table, String key, String owner) throws Exception {
+    require(java.util.Set.of("SkillList", "ActionList", "BuffList", "StatusDeltaInfo",
+        "ProjectileList", "BuffFloorInfo").contains(table));
+    require(owner == null || table.equals("ActionList"));
     Path file = folder.resolve(table + ".db");
     require(Files.isRegularFile(file) && file.equals(file.toRealPath()));
+    for (String extra : java.util.List.of("-journal", "-wal", "-shm")) {
+      require(!Files.exists(Path.of(file + extra), LinkOption.NOFOLLOW_LINKS));
+    }
+    String filter = owner == null ? "" : " AND ClassId=?";
     String sql = "SELECT SerializedBinary FROM " + table + " WHERE Hash=?"
-        + " AND typeof(SerializedBinary)='blob' AND length(SerializedBinary) BETWEEN 1 AND ? LIMIT 2";
+        + " AND typeof(SerializedBinary)='blob' AND length(SerializedBinary) BETWEEN 1 AND ?"
+        + filter + " LIMIT 2";
     String uri = "jdbc:sqlite:" + file.toUri().toASCIIString() + "?mode=ro&immutable=1";
     try (var db = DriverManager.getConnection(uri); var statement = db.createStatement()) {
       statement.execute("PRAGMA query_only=1");
@@ -41,6 +52,9 @@ final class BlessingSdb {
       try (var query = db.prepareStatement(sql)) {
         query.setInt(1, ItemHash.of(key));
         query.setInt(2, MAX_BINARY);
+        if (owner != null) {
+          query.setString(3, owner);
+        }
         return uniqueRow(query);
       }
     }

@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import org.jfzr.combat.FloorCatalog;
+import org.jfzr.combat.PetFloorActions;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.Locale;
@@ -25,6 +26,13 @@ public final class ServerEntry {
         throw new IllegalArgumentException("Expected --inspect-floors <static-Sdb-directory>");
       }
       FloorCatalog.inspect(Path.of(args[1]), System.out);
+      return;
+    }
+    if (Arrays.asList(args).contains("--inspect-pet-floors")) {
+      if (args.length != 2 || !args[0].equals("--inspect-pet-floors")) {
+        throw new IllegalArgumentException("Expected --inspect-pet-floors <static-Sdb-directory>");
+      }
+      PetFloorActions.inspect(Path.of(args[1]), System.out);
       return;
     }
     if (!Arrays.asList(args).contains("--import-sdb")) {
