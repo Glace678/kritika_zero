@@ -29,6 +29,8 @@ public final class ShallowWater {
     private final double dy;
     private final double[] bed;
     private final boolean[] active;
+    private final int[] sparseXFaces;
+    private final int[] sparseYFaces;
     private final boolean symmetricHll;
     private State current;
     private final State intermediate;
@@ -87,6 +89,14 @@ public final class ShallowWater {
         } else {
             active = activeCells.clone();
         }
+        boolean sparse = sparseMask(active);
+        if (sparse) {
+            sparseXFaces = sparseFaces(1, height, width - 1);
+            sparseYFaces = sparseFaces(width, height - 1, width);
+        } else {
+            sparseXFaces = null;
+            sparseYFaces = null;
+        }
         for (double elevation : this.bed) {
             requireFinite(elevation);
         }
@@ -99,6 +109,34 @@ public final class ShallowWater {
         signalX = new double[bed.length];
         signalY = new double[bed.length];
         velocityY = new double[bed.length];
+    }
+
+    private static boolean sparseMask(boolean[] mask) {
+        if (mask == null) {
+            return false;
+        }
+        int wettable = 0;
+        for (boolean usable : mask) {
+            if (usable && ++wettable > mask.length / 4) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private int[] sparseFaces(int stride, int rows, int columns) {
+        // Preserve the dense traversal order and all active/solid wall faces.
+        int[] faces = new int[bed.length];
+        int count = 0;
+        for (int row = 0; row < rows; row++) {
+            int start = row * width;
+            for (int left = start; left < start + columns; left++) {
+                if (active[left] || active[left + stride]) {
+                    faces[count++] = left;
+                }
+            }
+        }
+        return Arrays.copyOf(faces, count);
     }
 
     public void setCell(int x, int y, double depth, double qx, double qy) {
@@ -256,6 +294,7 @@ public final class ShallowWater {
         double[] tangentVelocity = velocityX;
         double[] normalMomentum = output.qy;
         double[] tangentMomentum = output.qx;
+        int[] sparseFaces = sparseYFaces;
         if (alongX) {
             stride = 1;
             rowCount = height;
@@ -265,9 +304,15 @@ public final class ShallowWater {
             tangentVelocity = velocityY;
             normalMomentum = output.qx;
             tangentMomentum = output.qy;
+            sparseFaces = sparseXFaces;
         }
-        sweepInterior(input, output, stride, rowCount, columnCount, dtOverSpacing,
-                normalVelocity, tangentVelocity, normalMomentum, tangentMomentum, boundedSignal);
+        if (sparseFaces == null) {
+            sweepInterior(input, output, stride, rowCount, columnCount, dtOverSpacing,
+                    normalVelocity, tangentVelocity, normalMomentum, tangentMomentum, boundedSignal);
+        } else {
+            sweepSparse(input, output, sparseFaces, stride, dtOverSpacing,
+                    normalVelocity, tangentVelocity, normalMomentum, tangentMomentum, boundedSignal);
+        }
         updateWalls(input, normalVelocity, normalMomentum, stride, alongX, dtOverSpacing);
     }
 
@@ -284,6 +329,20 @@ public final class ShallowWater {
                 } else {
                     updateMaskWall(input, left, right, scale, normalVelocity, normalMomentum);
                 }
+            }
+        }
+    }
+
+    private void sweepSparse(State input, State output, int[] faces, int stride, double scale,
+            double[] normalVelocity, double[] tangentVelocity, double[] normalMomentum,
+            double[] tangentMomentum, double[] boundedSignal) {
+        for (int left : faces) {
+            int right = left + stride;
+            if (active[left] && active[right]) {
+                updateFace(input, output, left, right, scale, normalVelocity, tangentVelocity,
+                        normalMomentum, tangentMomentum, boundedSignal);
+            } else {
+                updateMaskWall(input, left, right, scale, normalVelocity, normalMomentum);
             }
         }
     }
