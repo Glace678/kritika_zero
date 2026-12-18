@@ -141,6 +141,11 @@ public final class P12WaveRouter {
     if (isRedlineOpcode(opcode) || !P12BinaryWireCodec.supportsC2s(opcode)) {
       return false;
     }
+    if (P12RaidQueries.supports(opcode)) {
+      var schema = P12BinaryWireCodec.route(opcode);
+      P12RaidQueries.respond(schema, reply -> context.sendPacket(clientSession, reply));
+      return true;
+    }
     Channel channel = clientSession.channel();
     SqliteWriteBatchEngine batchEngine = resolveSharedBatchEngine(context.database(), channel);
     boolean canBatch =
@@ -208,6 +213,10 @@ public final class P12WaveRouter {
     P12BinaryWireCodec.RouteSchema routeSchema = P12BinaryWireCodec.route(opcode);
     if (routeSchema == null) {
       return false;
+    }
+    if (P12RaidQueries.supports(opcode)) {
+      P12RaidQueries.respond(routeSchema, replySink);
+      return true;
     }
     P12WaveStateDao stateDao =
         resolveStateDao(database, explicitBatchEngine, clientSession.channel());
