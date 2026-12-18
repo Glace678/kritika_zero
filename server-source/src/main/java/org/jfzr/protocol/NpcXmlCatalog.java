@@ -13,18 +13,20 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
 import javax.xml.stream.XMLStreamReader;
 
 /** Read selected attributes from the owning record, never from a referenced/embedded NPC. */
 final class NpcXmlCatalog {
-  private record Field(String type, String value) {}
+  record Field(String type, String value) {}
 
   private record Data(
       Path directory,
       Map<String, Map<String, Field>> base,
-      Map<String, Map<String, Field>> named) {}
+      Map<String, Map<String, Field>> named,
+      ConcurrentHashMap<String, NpcSpawnTraits> spawnTraits) {}
 
   private static final Set<String> FIELDS =
       Set.of(
@@ -47,11 +49,7 @@ final class NpcXmlCatalog {
       return null;
     }
 
-    Path directory = Path.of(root, "Common", "Database", "NpcList").toAbsolutePath().normalize();
-    Data index = cached;
-    if (index == null || !index.directory.equals(directory)) {
-      index = load(directory);
-    }
+    Data index = index(root);
 
     var fields = index.base.get(id);
     if (fields == null) {
@@ -83,6 +81,37 @@ final class NpcXmlCatalog {
           .append("\" />");
     }
     return selected.toString();
+  }
+
+  private static Data index(String root) {
+    Path directory = Path.of(root, "Common", "Database", "NpcList").toAbsolutePath().normalize();
+    Data loaded = cached;
+    if (loaded != null && loaded.directory().equals(directory)) {
+      return loaded;
+    }
+    return load(directory);
+  }
+
+  /** Spawn geometry is owned by the base NPC, including when the named variant overrides Ignorable. */
+  static NpcSpawnTraits spawnTraits(String root, String id) {
+    if (id == null || id.isEmpty()) {
+      return NpcSpawnTraits.DEFAULT;
+    }
+    Data source = index(root);
+    String owner = id;
+    if (!source.base().containsKey(id)) {
+      var named = source.named().get(id);
+      if (named == null || !named.containsKey("BaseNpcId")) {
+        return NpcSpawnTraits.DEFAULT;
+      }
+      owner = named.get("BaseNpcId").value();
+    }
+    var fields = source.base().get(owner);
+    if (fields == null) {
+      return NpcSpawnTraits.DEFAULT;
+    }
+    // Cache only identities present in this immutable XML snapshot; absent IDs never grow the cache.
+    return source.spawnTraits().computeIfAbsent(owner, key -> NpcSpawnTraits.read(key, fields));
   }
 
   private static String escape(String text) {
@@ -121,7 +150,7 @@ final class NpcXmlCatalog {
             "Cannot index configured NPC definitions at " + directory, ex);
       }
     }
-    cached = new Data(directory, Map.copyOf(base), Map.copyOf(named));
+    cached = new Data(directory, Map.copyOf(base), Map.copyOf(named), new ConcurrentHashMap<>());
     return cached;
   }
 

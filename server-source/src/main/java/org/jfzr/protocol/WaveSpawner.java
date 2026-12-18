@@ -11,14 +11,10 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Pattern;
 import org.jfzr.world.stage.StageGraph;
 import org.jfzr.world.stage.UniversalStageCatalog;
 
 public final class WaveSpawner {
-  private static final Pattern SCALE = Pattern.compile("<Scale type=\"float3\" value=\"\\(([^)]+)\\)\"");
-  private static final Pattern LIFE = Pattern.compile(
-      "<(?:MaxHp|MaxHP|Hp) type=\"(?:float|int|uint32|int64)\" value=\"([^\"]+)\"");
   private static volatile View current;
 
   private WaveSpawner() {}
@@ -43,8 +39,6 @@ public final class WaveSpawner {
     return view().groups(stage, sector);
   }
 
-  private record Traits(float sx, float sy, float sz, long explicitHp) {}
-
   private record Identity(String stage, String sector, StageGraph.Key key) {}
 
   private record LocationKey(String stage, String sector, String event) {}
@@ -56,7 +50,7 @@ public final class WaveSpawner {
 
     public View(UniversalStageCatalog catalog) {
       this.catalog = catalog;
-      var visuals = new HashMap<String, Traits>();
+      var visuals = new HashMap<String, NpcSpawnTraits>();
       var compiled = new HashMap<Identity, WaveGroup>();
       var events = new HashMap<LocationKey, List<WaveNpc>>();
       for (var stage : catalog.records()) {
@@ -103,7 +97,7 @@ public final class WaveSpawner {
       return locations.getOrDefault(new LocationKey(stage, sector, event), List.of());
     }
 
-    private WaveGroup project(StageGraph stage, StageGraph.Trigger trigger, Map<String, Traits> visuals) {
+    private WaveGroup project(StageGraph stage, StageGraph.Trigger trigger, Map<String, NpcSpawnTraits> visuals) {
       var pools = new ArrayList<List<WaveNpc>>();
       for (var pool : trigger.pools()) {
         pools.add(projectActors(stage, pool.population(), pool.weight(), visuals));
@@ -112,10 +106,11 @@ public final class WaveSpawner {
     }
 
     private List<WaveNpc> projectActors(
-        StageGraph stage, List<StageGraph.Population> actors, double weight, Map<String, Traits> visuals) {
+        StageGraph stage, List<StageGraph.Population> actors, double weight, Map<String, NpcSpawnTraits> visuals) {
       var entries = new ArrayList<WaveNpc>();
       for (var spawn : actors) {
-        var traits = visuals.computeIfAbsent(spawn.npc(), id -> readTraits(catalog.root().toString(), id));
+        var traits = visuals.computeIfAbsent(spawn.npc(),
+            id -> NpcXmlCatalog.spawnTraits(catalog.root().toString(), id));
         entries.add(new WaveNpc(spawn, stage, weight, traits));
       }
       return List.copyOf(entries);
@@ -127,43 +122,14 @@ public final class WaveSpawner {
     return NpcXmlCatalog.segment(view().catalog().root().toString(), id);
   }
 
-  private static Traits readTraits(String root, String npc) {
-    String segment = NpcXmlCatalog.segment(root, npc);
-    float[] scale = {1f, 1f, 1f};
-    long hp = 0L;
-    if (segment != null) {
-      var transform = SCALE.matcher(segment);
-      if (transform.find()) {
-        String[] vector = transform.group(1).split(",", -1);
-        if (vector.length != 3) {
-          throw new IllegalArgumentException("Invalid NPC scale: " + npc);
-        }
-        for (int index = 0; index < vector.length; index++) {
-          scale[index] = Float.parseFloat(vector[index].strip());
-          if (!Float.isFinite(scale[index])) {
-            throw new IllegalArgumentException("Nonfinite NPC scale: " + npc);
-          }
-        }
-      }
-      var life = LIFE.matcher(segment);
-      if (life.find()) {
-        double value = Double.parseDouble(life.group(1));
-        if (value > 0 && value < 0x1p63) {
-          hp = (long) value;
-        }
-      }
-    }
-    return new Traits(scale[0], scale[1], scale[2], hp);
-  }
-
   public static float[] scaleOf(String id) {
-    var traits = readTraits(view().catalog().root().toString(), id);
+    var traits = NpcXmlCatalog.spawnTraits(view().catalog().root().toString(), id);
     return new float[] {traits.sx(), traits.sy(), traits.sz()};
   }
 
   /** 未声明独立生命值时留零；正式出站按 NpcVitalSync / StageCombatState.bindSpawn 填入房间公式值。 */
   public static long hpOf(String id) {
-    return readTraits(view().catalog().root().toString(), id).explicitHp();
+    return NpcXmlCatalog.spawnTraits(view().catalog().root().toString(), id).explicitHp();
   }
 
   public static byte[] buildCreateNpc(
@@ -221,7 +187,7 @@ public final class WaveSpawner {
     public final long hp;
     public final boolean stageObject, stageFailObject;
 
-    private WaveNpc(StageGraph.Population pop, StageGraph stage, double rate, Traits traits) {
+    private WaveNpc(StageGraph.Population pop, StageGraph stage, double rate, NpcSpawnTraits traits) {
       this(pop.npc(), (float) pop.position().x(), (float) pop.position().z(),
           (float) pop.direction().x(), (float) pop.direction().y(), (float) pop.direction().z(),
           rate, pop.action(), traits.sx(), traits.sy(), traits.sz(), traits.explicitHp(),

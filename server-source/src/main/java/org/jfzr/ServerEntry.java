@@ -12,6 +12,7 @@ import org.jfzr.combat.PetFloorActions;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.Locale;
+import org.jfzr.data.ReturneePolicyAudit;
 import org.jfzr.data.sdb.LocalizeImporter;
 import org.jfzr.data.sdb.RelationBuilder;
 import org.jfzr.data.sdb.SdbImporter;
@@ -33,6 +34,14 @@ public final class ServerEntry {
         throw new IllegalArgumentException("Expected --inspect-pet-floors <static-Sdb-directory>");
       }
       PetFloorActions.inspect(Path.of(args[1]), System.out);
+      return;
+    }
+    if (Arrays.asList(args).contains("--inspect-returnee")) {
+      if (args.length != 3 || !args[0].equals("--inspect-returnee")) {
+        throw new IllegalArgumentException(
+            "Expected --inspect-returnee <reviewed-ReturneeInfo.xml> <ItemList.db>");
+      }
+      ReturneePolicyAudit.inspect(Path.of(args[1]), Path.of(args[2]), System.out);
       return;
     }
     if (!Arrays.asList(args).contains("--import-sdb")) {
