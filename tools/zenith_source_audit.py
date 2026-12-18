@@ -11,7 +11,7 @@ from readability_lint import grammar
 
 LANGUAGES = {
     ".java": "java", ".cs": "c_sharp", ".cpp": "cpp", ".hpp": "cpp",
-    ".h": "cpp", ".js": "javascript",
+    ".h": "cpp", ".js": "javascript", ".mjs": "javascript",
 }
 MAGIC = {"BestAlly", "PetFood_Basic", "P12_LUCKY_EVENT"}
 MAGIC_KEYS = {"OwnerLevel": "60", "WonTeamType": "1"}

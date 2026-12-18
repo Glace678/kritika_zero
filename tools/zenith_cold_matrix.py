@@ -11,6 +11,11 @@ from zenith_cold_audit import claim, same
 from zenith_cold_book import ALL, authentic
 from zenith_cold_catalog import EVIDENCE, recheck
 import zenith_cold_contact
+import zenith_cold_face as face
+import zenith_cold_rotation
+import zenith_cold_stage as stage
+from zenith_cold_audio_basis import EVIDENCE as AUDIO, recheck as audio
+from zenith_cold_oklab import EVIDENCE as OKLAB, recheck as oklab
 import zenith_cold_ribbon
 import zenith_cold_water
 from zenith_cold_oct16 import EVIDENCE as OCT16, recheck as oct16
@@ -22,10 +27,12 @@ from zenith_stock_rollback import relative
 
 NATIVE_ORACLES = {
     "EO-01": zenith_cold_contact,
+    "EO-02": zenith_cold_rotation,
     "EO-03": zenith_cold_water,
     "EO-04": zenith_cold_ribbon,
+    face.CODE: face,
 }
-WINDOWED = ("EO-03", "EO-04")
+WINDOWED = ("EO-02", "EO-03", "EO-04", face.CODE)
 
 LINKS = {
     "GV-139": ("01", "02"),
@@ -77,12 +84,18 @@ def evaluate(code, context):
     if code == "GV-22":
         requirements = authentic(context.read("clean/requirements.json"))
         return measure_cold(context, requirements[code])
+    if code == stage.CODE:
+        return stage.evaluate(context)
     if code in NATIVE_ORACLES:
         return NATIVE_ORACLES[code].evaluate(context)
     if code == "EO-06":
         return oct16(context)
     if code == "EO-09":
         return recheck(context)
+    if code == "EO-10":
+        return oklab(context)
+    if code == "EO-11":
+        return audio(context)
     if code in LINKS:
         return repeat_lock(code, context)
     raise ValueError(code + ": no independent domain reading")
@@ -127,12 +140,20 @@ def measure(code, requirement, build, context):
         require(same(requirement, indexed), "different camera clause")
         require(set(row["evidence_hashes"]) == set(CAMERA), "incomplete native camera witness")
         capture_window(context, row)
+    if code == stage.CODE:
+        require(context.proof[stage.BUILD] == build, "wrong cold stage build")
+        require(set(row["evidence_hashes"]) == set(stage.EVIDENCE), "incomplete stage evidence")
+        stage.capture_window(context, row)
     if code in NATIVE_ORACLES:
         exact_native_witness(code, row, build, context)
     if code == "EO-06":
         require(set(row["evidence_hashes"]) == set(OCT16), "incomplete Oct16 witness")
     if code == "EO-09":
         require(set(row["evidence_hashes"]) == set(EVIDENCE), "incomplete CHD witness")
+    if code == "EO-10":
+        require(set(row["evidence_hashes"]) == set(OKLAB), "incomplete Oklab witness")
+    if code == "EO-11":
+        require(set(row["evidence_hashes"]) == set(AUDIO), "incomplete spherical audio witness")
     resolved = evaluate(code, context)
     require(same(resolved, row["values"]), "values disagree with independent calculation")
     return resolved

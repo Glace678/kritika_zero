@@ -12,7 +12,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.Set;
-import java.util.Map.Entry;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -51,7 +50,7 @@ public final class StageCombatState {
   private final Map<Integer, Boolean> DESTROYED = new ConcurrentHashMap<>();
   private final Map<Integer, Boolean> SECTOR_ALIVE = new ConcurrentHashMap<>();
   private final Map<String, Integer> SECTOR_KIND_COUNT = new ConcurrentHashMap<>();
-  private final AtomicInteger SECTOR_CLASSIFIED = new AtomicInteger();
+  private final Set<Integer> SECTOR_CLASSIFIED = new java.util.HashSet<>();
   private final AtomicReference<String> FALLBACK_SECTOR = new AtomicReference<>("Sector01");
   private volatile boolean sectorCleared;
   private volatile int bossSerial;
@@ -97,7 +96,7 @@ public final class StageCombatState {
   public synchronized boolean towerWaveDue() {
     return tower != null
         && tower.hasWave()
-        && SECTOR_CLASSIFIED.get() > 0
+        && SECTOR_CLASSIFIED.size() > 0
         && SECTOR_ALIVE.isEmpty()
         && !sectorCleared;
   }
@@ -482,7 +481,7 @@ public final class StageCombatState {
           });
     } else if (previousFrame == null) {
       log.info(
-          "[combat] 采集到波次/具名 NPC Serial={} npc={}（Npc SDB 无血量，用默认）owner={} (0x6D54 帧{})",
+          "[combat] 采集到波次/具名 NPC Serial={} npc={}（没有已核实的最大血量）owner={} (0x6D54 帧{})",
           new Object[] {currentNpcSerial, npcIdOf(frameBody), ownerSerial, frameIndex});
     }
   }
@@ -530,57 +529,51 @@ public final class StageCombatState {
     }
   }
 
-  private void registerAlive(int inputNpcSerial, String inputNpcId) {
-    if (!DESTROYED.containsKey(inputNpcSerial)) {
-      NpcClassifier.Kind kind = NpcClassifier.kindOf(inputNpcId);
-      if (kind == NpcClassifier.Kind.UNKNOWN) {
-        PENDING_ALIVE.put(inputNpcSerial, inputNpcId == null ? "" : inputNpcId);
-      } else {
-        SECTOR_KIND_COUNT.merge(kind.name(), 1, Integer::sum);
-        SECTOR_CLASSIFIED.incrementAndGet();
-        if (kind == NpcClassifier.Kind.HOSTILE) {
-          SECTOR_ALIVE.put(inputNpcSerial, Boolean.TRUE);
-          log.info(
-              "[combat] \u3000\u8ba1\u5165\u6e05\u573a\uff1aserial={} npc={} \u7c7b\u578b=HOSTILE",
-              inputNpcSerial,
-              inputNpcId);
-        } else {
-          log.info(
-              "[combat] 　不计清场：serial={} npc={} 类型={}（仅敌对怪计入门开判定）",
-              new Object[] {inputNpcSerial, inputNpcId, kind});
-        }
-      }
+  private void registerAlive(int serial, String npcId) {
+    if (DESTROYED.containsKey(serial) || SECTOR_CLASSIFIED.contains(serial)) {
+      return;
+    }
+
+    var kind = NpcClassifier.kindOf(npcId);
+    if (kind == NpcClassifier.Kind.UNKNOWN) {
+      PENDING_ALIVE.put(serial, npcId == null ? "" : npcId);
+      return;
+    }
+
+    if (classifySpawn(serial, kind)) {
+      log.info("[combat] 首次分类 serial={} npc={} 类型={}", serial, npcId, kind);
     }
   }
 
-  public synchronized int flushPendingAlive(Session clientSession) {
-    if (PENDING_ALIVE.isEmpty()) {
-      return 0;
-    } else {
-      int registered = 0;
-
-      for (Entry currentEntry : new ArrayList<>(PENDING_ALIVE.entrySet())) {
-        int pendingSerial = (Integer) currentEntry.getKey();
-        String currentNpcForSerial = npcForSerial(clientSession, pendingSerial);
-        NpcClassifier.Kind kind = NpcClassifier.kindOf(currentNpcForSerial);
-        if (kind != NpcClassifier.Kind.UNKNOWN) {
-          PENDING_ALIVE.remove(pendingSerial);
-          SECTOR_KIND_COUNT.merge(kind.name(), 1, Integer::sum);
-          SECTOR_CLASSIFIED.incrementAndGet();
-          if (kind == NpcClassifier.Kind.HOSTILE && !DESTROYED.containsKey(pendingSerial)) {
-            SECTOR_ALIVE.put(pendingSerial, Boolean.TRUE);
-          }
-
-          registered++;
-        }
-      }
-
-      if (registered > 0) {
-        log.info("[combat] ★已回填 {} 只待判怪的分类（敌对存活={}）", registered, SECTOR_ALIVE.size());
-      }
-
-      return registered;
+  // Call only while holding the enclosing room monitor. Reannouncements retain their serial.
+  private boolean classifySpawn(int serial, NpcClassifier.Kind kind) {
+    PENDING_ALIVE.remove(serial);
+    if (!SECTOR_CLASSIFIED.add(serial)) {
+      return false;
     }
+
+    SECTOR_KIND_COUNT.merge(kind.name(), 1, Integer::sum);
+    if (kind == NpcClassifier.Kind.HOSTILE && !DESTROYED.containsKey(serial)) {
+      SECTOR_ALIVE.put(serial, Boolean.TRUE);
+    }
+
+    return true;
+  }
+
+  public synchronized int flushPendingAlive(Session clientSession) {
+    int registered = 0;
+    for (int serial : List.copyOf(PENDING_ALIVE.keySet())) {
+      var kind = NpcClassifier.kindOf(npcForSerial(clientSession, serial));
+      if (kind != NpcClassifier.Kind.UNKNOWN && classifySpawn(serial, kind)) {
+        registered++;
+      }
+    }
+
+    if (registered > 0) {
+      log.info("[combat] ★已回填 {} 只待判怪的分类（敌对存活={}）", registered, SECTOR_ALIVE.size());
+    }
+
+    return registered;
   }
 
   private String npcForSerial(Session clientSession, int inputNpcSerial) {
@@ -597,7 +590,7 @@ public final class StageCombatState {
   }
 
   public synchronized int sectorClassified() {
-    return SECTOR_CLASSIFIED.get();
+    return SECTOR_CLASSIFIED.size();
   }
 
   public synchronized int sectorAliveCount() {
@@ -1462,7 +1455,7 @@ public final class StageCombatState {
     int knownNpcCount = MONSTER_SERIALS.size();
     String currentSectorOf = sectorOf(clientSession);
     int clearThreshold = tower != null ? 0 : ServerConfig.sectorClearRemain(currentSectorOf);
-    int classifiedCount = SECTOR_CLASSIFIED.get();
+    int classifiedCount = SECTOR_CLASSIFIED.size();
     log.info(
         "[combat] 清图进度[{}]：存活={} ≤ 门槛={}（已知NPC={}）{}",
         new Object[] {
@@ -1577,7 +1570,7 @@ public final class StageCombatState {
     DESTROYED.clear();
     SECTOR_ALIVE.clear();
     SECTOR_KIND_COUNT.clear();
-    SECTOR_CLASSIFIED.set(0);
+    SECTOR_CLASSIFIED.clear();
     PENDING_ALIVE.clear();
     SERIAL_REGIDX.clear();
     bossDead = false;

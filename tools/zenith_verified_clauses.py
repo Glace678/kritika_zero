@@ -11,8 +11,11 @@ import sys
 from zenith_anti_shortcut_gatekeeper import fingerprint
 from zenith_camera_cold_capture import bind
 from zenith_cold_book import read_catalog
+from zenith_cold_audio_basis import EVIDENCE as AUDIO
 from zenith_cold_contact import BUILD
 from zenith_cold_oct16 import EVIDENCE as OCT16
+from zenith_cold_oklab import EVIDENCE as OKLAB
+import zenith_cold_stage as stage
 from zenith_cold_inputs import require
 from zenith_cold_matrix import Context, NATIVE_ORACLES, evaluate, measure
 from zenith_cold_metrics import LINT_FILES
@@ -21,7 +24,10 @@ from zenith_cold_run import write
 CHECKS = {
     "GV-04": tuple("readability/" + leaf for leaf in LINT_FILES),
     "GV-05": ("readability/freeze.json",),
+    stage.CODE: (*stage.RAW_EVIDENCE, "clean/checks/" + stage.CODE + ".json"),
     "EO-06": OCT16,
+    "EO-10": OKLAB,
+    "EO-11": AUDIO,
 }
 for code, oracle in NATIVE_ORACLES.items():
     CHECKS[code] = (*oracle.RAW_EVIDENCE, "clean/checks/" + code + ".json")
@@ -36,7 +42,7 @@ def proof_check(name, index, base, roots, source):
     proof = bind(base, CHECKS[name])
     decision = Context(base, roots, proof, source, {})
     clause = index[name]
-    if name in NATIVE_ORACLES:
+    if name in NATIVE_ORACLES or name == stage.CODE:
         values = measure(name, clause, proof[BUILD], decision)
     else:
         values = evaluate(name, decision)

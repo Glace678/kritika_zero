@@ -24,6 +24,7 @@ def capture_native(code, roots, base, expected):
     require(not any(base.is_relative_to(path) for path in roots.values()), "output under source")
     observation = "clean/checks/" + code + ".json"
     require(not (base / observation).exists(), "existing receipt")
+    require(code != "EO-07", "use zenith_face_cold_capture.py for FH")
     oracle = NATIVE_ORACLES[code]
     proof = bind(base, (*oracle.COLD_FILES, INDEX))
     require(proof[BUILD] == expected, "wrong trusted cold build")
@@ -56,7 +57,7 @@ def main(fixed=None):
         cli.add_argument("--" + name, type=Path, required=True)
     cli.add_argument("--expected-build", required=True)
     if fixed is None:
-        cli.add_argument("clause", choices=tuple(NATIVE_ORACLES))
+        cli.add_argument("clause", choices=tuple(code for code in NATIVE_ORACLES if code != "EO-07"))
     args = cli.parse_args()
     code = fixed or args.clause
     roots = {name: getattr(args, name).resolve(strict=True) for name in ("server", "client")}
