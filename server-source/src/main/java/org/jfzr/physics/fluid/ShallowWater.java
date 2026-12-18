@@ -29,6 +29,7 @@ public final class ShallowWater {
     private final double dy;
     private final double[] bed;
     private final boolean[] active;
+    private final int[] sparseCells;
     private final int[] sparseXFaces;
     private final int[] sparseYFaces;
     private final boolean symmetricHll;
@@ -91,9 +92,11 @@ public final class ShallowWater {
         }
         boolean sparse = sparseMask(active);
         if (sparse) {
+            sparseCells = activeCellsInOrder();
             sparseXFaces = sparseFaces(1, height, width - 1);
             sparseYFaces = sparseFaces(width, height - 1, width);
         } else {
+            sparseCells = null;
             sparseXFaces = null;
             sparseYFaces = null;
         }
@@ -122,6 +125,17 @@ public final class ShallowWater {
             }
         }
         return true;
+    }
+
+    private int[] activeCellsInOrder() {
+        int[] cells = new int[active.length / 4];
+        int count = 0;
+        for (int index = 0; index < active.length; index++) {
+            if (active[index]) {
+                cells[count++] = index;
+            }
+        }
+        return Arrays.copyOf(cells, count);
     }
 
     private int[] sparseFaces(int stride, int rows, int columns) {
@@ -247,22 +261,33 @@ public final class ShallowWater {
 
     private double prepare(State state) {
         double maxSpeed = 0.0;
-        for (int index = 0; index < bed.length; index++) {
-            double depth = state.depth[index];
-            surface[index] = depth + bed[index];
-            velocityX[index] = 0.0;
-            velocityY[index] = 0.0;
-            if (depth > DRY_TOLERANCE) {
-                velocityX[index] = state.qx[index] / depth;
-                velocityY[index] = state.qy[index] / depth;
+        if (sparseCells != null) {
+            // Fixed solids never enter reconstruction. Their wall velocities remain zero.
+            for (int index : sparseCells) {
+                maxSpeed = Math.max(maxSpeed, prepareCell(state, index));
             }
-            double wave = Math.sqrt(GRAVITY * depth);
-            baseWave[index] = wave;
-            signalX[index] = Math.abs(velocityX[index]) + wave;
-            signalY[index] = Math.abs(velocityY[index]) + wave;
-            maxSpeed = Math.max(maxSpeed, Math.max(signalX[index], signalY[index]));
+            return maxSpeed;
+        }
+        for (int index = 0; index < bed.length; index++) {
+            maxSpeed = Math.max(maxSpeed, prepareCell(state, index));
         }
         return maxSpeed;
+    }
+
+    private double prepareCell(State state, int index) {
+        double depth = state.depth[index];
+        surface[index] = depth + bed[index];
+        velocityX[index] = 0.0;
+        velocityY[index] = 0.0;
+        if (depth > DRY_TOLERANCE) {
+            velocityX[index] = state.qx[index] / depth;
+            velocityY[index] = state.qy[index] / depth;
+        }
+        double wave = Math.sqrt(GRAVITY * depth);
+        baseWave[index] = wave;
+        signalX[index] = Math.abs(velocityX[index]) + wave;
+        signalY[index] = Math.abs(velocityY[index]) + wave;
+        return Math.max(signalX[index], signalY[index]);
     }
 
     private boolean euler(State input, State output, double dt) {

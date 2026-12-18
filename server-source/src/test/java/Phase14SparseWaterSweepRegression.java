@@ -36,6 +36,55 @@ public final class Phase14SparseWaterSweepRegression {
       }
     }
     require(Arrays.equals(actual, EXPECTED), "reference sweep bit patterns changed");
+    for (boolean symmetric : new boolean[] {true, false}) {
+      fixedMaskBoundaries(symmetric);
+    }
+    System.out.println("fixed_mask_boundaries=PASS");
+  }
+
+  private static void fixedMaskBoundaries(boolean symmetric) {
+    double[] bed = new double[16];
+    bed[1] = .001;
+    var empty = new ShallowWater(4, 4, .18, .21, bed, new boolean[16], symmetric);
+    empty.initializeLake(.22);
+    require(empty.step(.015) == .015 && empty.volume() == 0., "all-solid patch should stay empty");
+
+    ShallowWater quarter = boundaryPatch(symmetric, bed, false);
+    bed[1] = .001;
+    ShallowWater overQuarter = boundaryPatch(symmetric, bed, true);
+    for (int step = 0; step < 8; step++) {
+      double sparseDt = quarter.step(.015);
+      double denseDt = overQuarter.step(.015);
+      require(sparseDt == denseDt, "isolated dry active cell changed the timestep");
+      for (int y = 0; y < 2; y++) {
+        for (int x = 0; x < 2; x++) {
+          require(quarter.cell(x, y).equals(overQuarter.cell(x, y)), "connected water changed at mask threshold");
+        }
+      }
+    }
+    require(quarter.cell(1, 0).depth() > DRY, "dry active neighbor was skipped");
+    require(overQuarter.cell(3, 3).depth() == 0., "isolated active cell acquired water");
+  }
+
+  private static ShallowWater boundaryPatch(boolean symmetric, double[] bed, boolean overQuarter) {
+    boolean[] mask = new boolean[16];
+    for (int cell : new int[] {0, 1, 4, 5}) {
+      mask[cell] = true;
+    }
+    mask[15] = overQuarter;
+    var water = new ShallowWater(4, 4, .18, .21, bed, mask, symmetric);
+    Arrays.fill(mask, false);
+    bed[1] = .3;
+    require(water.active(1, 0) && water.cell(1, 0).elevation() == .001, "source mask or bed was not copied");
+    require(water.cell(1, 0).depth() == 0.0, "control neighbor was not dry");
+    water.setCell(0, 0, .22, .02, -.01);
+    try {
+      water.setCell(2, 0, .1, .01, 0.);
+      throw new AssertionError("fixed solid accepted water and momentum");
+    } catch (IllegalArgumentException expected) {
+      require(water.cell(2, 0).depth() == 0.0 && water.cell(2, 0).qx() == 0.0, "solid state changed");
+    }
+    return water;
   }
 
   private static String fingerprint(boolean sparse, boolean symmetric) throws Exception {
