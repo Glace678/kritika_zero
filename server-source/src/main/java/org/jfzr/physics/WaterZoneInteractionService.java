@@ -820,8 +820,7 @@ public final class WaterZoneInteractionService {
     Zone zone = grid.at(map, point);
     long last = old == null ? 0 : old.emitted;
     double depth = zone == null ? 0 : zone.depth(point);
-    boolean arriving =
-        zone != null && (old == null || old.zone == null || !zone.map.equals(old.zone.map));
+    boolean arriving = zone != null && arrivesOnWater(zone, old);
     boolean leaving = zone == null && old != null && old.zone != null;
     boolean moving = velocity.planar() > .15 || velocity.y() < -3.5;
     long interval = velocity.planar() < 3.5 ? 390_000_000L : 175_000_000L;
@@ -852,6 +851,14 @@ public final class WaterZoneInteractionService {
     var state = new Sample(point, velocity, now, last, zone);
     observations.put(actor, state);
     return state;
+  }
+
+  private boolean arrivesOnWater(Zone zone, Sample old) {
+    if (old == null || old.zone == null || !zone.map.equals(old.zone.map)) {
+      return true;
+    }
+    // The fluid patch key includes the surface elevation, not just the map name.
+    return waves != null && Double.compare(zone.y(), old.zone.y()) != 0;
   }
 
   private static String phase(boolean arriving, boolean leaving) {

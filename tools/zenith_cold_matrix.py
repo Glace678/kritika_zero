@@ -6,6 +6,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+from zenith_camera_witness_verify import EVIDENCE as CAMERA, capture_window, measure_cold
 from zenith_cold_audit import claim, same
 from zenith_cold_book import ALL, authentic
 from zenith_cold_catalog import EVIDENCE, recheck
@@ -62,6 +63,9 @@ def evaluate(code, context):
         return checked_lint(context.roots, context.base / "readability")
     if code == "GV-05":
         return checked_guides(context.roots, context.read("readability/freeze.json"))
+    if code == "GV-22":
+        requirements = authentic(context.read("clean/requirements.json"))
+        return measure_cold(context, requirements[code])
     if code == "EO-09":
         return recheck(context)
     if code in LINKS:
@@ -94,6 +98,12 @@ def measure(code, requirement, build, context):
         require(set(row["evidence_hashes"]) == expected, "different lint evidence")
     if code == "GV-05":
         require(set(row["evidence_hashes"]) == {"readability/freeze.json"}, "different navigation evidence")
+    if code == "GV-22":
+        require(context.proof["clean/build.json"] == build, "not the designated cold build")
+        indexed = authentic(context.read("clean/requirements.json"))[code]
+        require(same(requirement, indexed), "different camera clause")
+        require(set(row["evidence_hashes"]) == set(CAMERA), "incomplete native camera witness")
+        capture_window(context, row)
     if code == "EO-09":
         require(set(row["evidence_hashes"]) == set(EVIDENCE), "incomplete CHD witness")
     resolved = evaluate(code, context)

@@ -7,6 +7,7 @@
 package org.jfzr.world.quest;
 
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -50,6 +51,24 @@ public final class QuestReferenceIndex {
     }
   }
 
+  record Topology(
+      Snapshot reference, Map<String, String> sources,
+      Map<String, UniversalQuestUniverse.Prerequisites> xmlPrerequisites) {}
+
+  static Topology topology(Path source, Path directory, Trust trust) throws Exception {
+    var key = QuestSourceSnapshot.capture(source, directory, trust);
+    var graph = UniversalQuestUniverse.from(QuestXmlCorpus.read(key.source()));
+    var reference = build(key, graph);
+    if (!key.equals(QuestSourceSnapshot.capture(source, directory, trust))) {
+      throw new IllegalStateException("Quest inputs changed during topology export");
+    }
+    var sources = new HashMap<String, String>();
+    key.files().forEach((name, value) -> sources.put(name, value.digest()));
+    var prerequisites = new HashMap<String, UniversalQuestUniverse.Prerequisites>();
+    graph.nodes().forEach((id, node) -> prerequisites.put(id, node.prerequisites()));
+    return new Topology(reference, Map.copyOf(sources), Map.copyOf(prerequisites));
+  }
+
   private static final QuestReferenceIndex STARTUP = new QuestReferenceIndex();
   private QuestSourceSnapshot.Key lastKey;
   private Snapshot lastSnapshot;
@@ -80,6 +99,11 @@ public final class QuestReferenceIndex {
 
   private static Snapshot build(QuestSourceSnapshot.Key key) throws Exception {
     var graph = UniversalQuestUniverse.from(QuestXmlCorpus.read(key.source()));
+    return build(key, graph);
+  }
+
+  private static Snapshot build(QuestSourceSnapshot.Key key, UniversalQuestUniverse graph)
+      throws Exception {
     var binary = QuestSdbRules.read(key.directory());
     var differences = QuestSdbRules.differences(binary, graph);
     var xmlScripts = QuestCinematics.xml(key.source());

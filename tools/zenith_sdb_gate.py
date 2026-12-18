@@ -456,16 +456,20 @@ def key_coverage(tables):
     allowed = {"sdbm_valid", "composite_sdbm_valid", "composite_sdbm_empty_suffix_valid"}
     verified = {}
     pending = {}
+    integer_slots = 0
     for table, stats in sorted(tables.items()):
         counts = stats["key_counts"]
         confirmed = sum(total for label, total in counts.items() if label in allowed)
+        integer_slots += counts.get("integer_valid", 0)
         need(sum(counts.values()) == stats["rows"], "Unclassified SDB row")
         if confirmed > 0:
             verified[table] = confirmed
         if confirmed != stats["rows"] or not confirmed:
             pending[table] = {"rule": stats["key_contract"], "rows": stats["rows"] - confirmed}
+    pending_sdbm = sum(entry["rows"] for entry in pending.values()) - integer_slots
     return {"sdbm_rows": sum(verified.values()), "sdbm_complete_nonempty_tables": len(tables) - len(pending),
-            "pending_by_table": pending}
+            "pending_by_table": pending, "integer_slots_range_checked": integer_slots,
+            "unproven_sdbm_rows": pending_sdbm}
 
 
 def run(root, inventory):
@@ -507,6 +511,62 @@ def run(root, inventory):
             "scope": "Exact SQL values/types only in memory; not SQLite binary file/image or XML repro."}
 
 
+def count_role_swaps(blobs, slots, classes, examine):
+    rejected = ambiguous = 0
+    for number, blob in sorted(blobs.items()):
+        for wrong in sorted(slots.keys() - {number}):
+            try:
+                examine(wrong, blob, slots, classes)
+            except ValueError as exc:
+                need(str(exc) == "class model not in preload", "Unexpected swap refusal")
+                rejected += 1
+            else:
+                ambiguous += 1
+    return {"rejected_wrong_role": rejected, "ambiguous_model_membership": ambiguous}
+
+
+def class_source_files(xml_root):
+    class_files = sorted((xml_root / "Class").glob("*.xml"))
+    need(len(class_files) <= 256, "Unexpected number of authored class files")
+    files = [xml_root / "ClassList.xml", *class_files]
+    for path in files:
+        need(path.is_file() and not path.is_symlink(), "Expected regular class declaration")
+        need(0 < path.stat().st_size <= 4 << 20, "Unexpected class declaration size")
+    return {path.relative_to(xml_root).as_posix(): sha(path) for path in files}
+
+
+def class_witness(root, xml_root, client_tools, files):
+    # Only import from an explicitly selected trusted first-party client checkout.
+    original_path = sys.path.copy()
+    sys.path.insert(0, str(client_tools.resolve(strict=True)))
+    try:
+        import zenith_preload_class as client
+        from zenith_preload_store import CLASSES, PRELOAD, reader, rows
+    finally:
+        sys.path[:] = original_path
+    preload = root / "Preload.db"
+    roster = root / "Sdb/ClassList.db"
+    before = class_source_files(xml_root)
+    slots, folded = client.declarations(xml_root)
+    classes = client.read_class_rows(roster)
+    need(slots.keys() == set(range(1, 33)), "Missing or extra authored ClassType")
+    need(set(classes) == {fields[0] for fields in slots.values()}, "Class XML/SQLite roster disagrees")
+    with reader(preload, PRELOAD) as db:
+        blobs = dict(rows(db, CLASSES))
+    need(blobs.keys() == slots.keys(), "ClassPreloadingList slot set differs")
+    for number, blob in blobs.items():
+        client.examine(number, blob, slots, classes)
+    swaps = count_role_swaps(blobs, slots, classes, client.examine)
+    need(before == class_source_files(xml_root), "Authored class declarations changed")
+    for path in (preload, roster):
+        relative = path.relative_to(root).as_posix()
+        need(files[relative]["sha256"] == sha(path), "Static database changed after verification")
+    return {"integer_class_types_verified": len(blobs), "named_class_rows_verified": len(classes),
+            "xml_filename_casefolds": folded, "class_xml_sha256": before, "ordered_wrong_role_swaps": swaps,
+            "identity_authority": "ClassType integer + named ClassList + model membership; never model alone",
+            "sdbm_rows_added": 0}
+
+
 def peak_rss_kib():
     if not sys.platform.startswith("linux"):
         return None
@@ -521,10 +581,19 @@ def main():
     parser.add_argument("--inventory", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--require-formal", action="store_true")
+    parser.add_argument("--class-xml-root", type=Path, help="Original static Database directory")
+    parser.add_argument("--client-tools", type=Path, help="Trusted first-party client checkout tools directory")
     args = parser.parse_args()
+    if bool(args.class_xml_root) != bool(args.client_tools):
+        parser.error("--class-xml-root and --client-tools must be used together")
     safe_output(args.static_root, args.output)
     before = time.perf_counter_ns()
     result = run(args.static_root, args.inventory)
+    if args.class_xml_root:
+        safe_output(args.class_xml_root, args.output)
+        if not result["failures"] and not result["key_contract_errors"]:
+            result["class_type_witness"] = class_witness(
+                args.static_root, args.class_xml_root, args.client_tools, result["files"])
     result["elapsed_ns"] = time.perf_counter_ns() - before
     result["peak_rss_kib"] = peak_rss_kib()
     result["inventory_sha256"] = sha(args.inventory)

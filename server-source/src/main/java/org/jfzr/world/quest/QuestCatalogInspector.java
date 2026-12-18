@@ -15,11 +15,16 @@ public final class QuestCatalogInspector {
   private QuestCatalogInspector() {}
 
   public static void main(String[] arguments) throws Exception {
+    if (topology(arguments)) {
+      return;
+    }
     boolean localized = arguments.length == 9 && arguments[5].equals("quest");
     if (arguments.length != 5 && arguments.length != 7 && !localized) {
       throw new IllegalArgumentException("QuestCatalogInspector <Resource> <Sdb> <QuestList SHA256> "
           + "<CinematicDialogInfo SHA256> <SubMissionInfo SHA256> "
-          + "[stage <id> | quest <id> [<script ClassId> <FontConfig_zh-Hans SHA256>]]");
+          + "[stage <id> | quest <id> [<script ClassId> <FontConfig_zh-Hans SHA256>]]\n"
+          + "or export-topology <Resource> <Sdb> <three digests above> <new.sqlite>\n"
+          + "or query-topology <snapshot.sqlite> <quest-id>");
     }
     var trust = new QuestReferenceIndex.Trust(arguments[2], arguments[3], arguments[4]);
     var root = Path.of(arguments[0]).resolve("Common/Database");
@@ -32,6 +37,19 @@ public final class QuestCatalogInspector {
       var preview = QuestLocalePreview.open(index.scenes(), Path.of(arguments[0]), arguments[8]);
       localized(index, preview, arguments[6], arguments[7]);
     }
+  }
+
+  private static boolean topology(String[] args) throws Exception {
+    if (args.length == 3 && args[0].equals("query-topology")) {
+      QuestTopologyStore.query(Path.of(args[1]), args[2]);
+      return true;
+    }
+    if (args.length == 7 && args[0].equals("export-topology")) {
+      var trust = new QuestReferenceIndex.Trust(args[3], args[4], args[5]);
+      QuestTopologyStore.export(Path.of(args[1]), Path.of(args[2]), trust, Path.of(args[6]));
+      return true;
+    }
+    return false;
   }
 
   static void localized(QuestReferenceIndex.Snapshot snapshot, QuestLocalePreview preview,

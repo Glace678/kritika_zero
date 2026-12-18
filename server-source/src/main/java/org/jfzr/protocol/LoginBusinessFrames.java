@@ -12,7 +12,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -45,6 +47,7 @@ public final class LoginBusinessFrames {
   private final ServerConfig config;
   private final AccountDao accounts;
   private final IntSupplier onlinePlayers;
+  private final ZoneId returneeExpiryZone;
   private final org.jfzr.session.AccountRegistry tickets = new org.jfzr.session.AccountRegistry();
 
   public LoginBusinessFrames(GameContext gameContext) {
@@ -52,6 +55,7 @@ public final class LoginBusinessFrames {
     this.db = gameContext.database();
     this.config = gameContext.config();
     this.accounts = gameContext.accounts();
+    this.returneeExpiryZone = returneeExpiryZone(db, config);
     this.onlinePlayers = () -> gameContext.sessions().byStage(Stage.GAME).size();
   }
 
@@ -65,6 +69,7 @@ public final class LoginBusinessFrames {
     this.config = Objects.requireNonNull(serverConfig);
     this.accounts = Objects.requireNonNull(accountDao);
     this.onlinePlayers = Objects.requireNonNull(intSupplier);
+    this.returneeExpiryZone = returneeExpiryZone(db, config);
   }
 
   public Packet byIndex(Session clientSession, int byIndexIndex) {
@@ -261,11 +266,23 @@ public final class LoginBusinessFrames {
         currentRows.getInt("is_anonymity") != 0);
   }
 
-  private static LoginProtocolCodec.Returnee readReturnee(ResultSet currentRows)
-      throws SQLException {
+  private static ZoneId returneeExpiryZone(Database db, ServerConfig config) {
+    if (!db.solo().enabled() || config.frameMode() != ServerConfig.FrameMode.FRAMED
+        || !Boolean.getBoolean("jfzr.p14.hideExpiredReturneePanel")) {
+      return null;
+    }
+    return ReturneePanel.explicitZone(System.getProperty("jfzr.p14.returneeExpiryZone"));
+  }
+
+  private LoginProtocolCodec.Returnee readReturnee(ResultSet currentRows) throws SQLException {
+    boolean stored = currentRows.getInt("is_returnee") != 0;
+    String expiration = currentRows.getString("return_expiration");
+    if (returneeExpiryZone != null) {
+      stored = ReturneePanel.visible(stored, expiration, returneeExpiryZone, Instant.now());
+    }
     return new LoginProtocolCodec.Returnee(
-        currentRows.getInt("is_returnee") != 0,
-        time(currentRows.getString("return_expiration")),
+        stored,
+        time(expiration),
         currentRows.getInt("returnee_grade"),
         currentRows.getInt("yesterday_fatigue_used"),
         currentRows.getInt("return_attend_count"),

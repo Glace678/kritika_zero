@@ -99,6 +99,8 @@ class PrefixedSdbKeys(unittest.TestCase):
             metrics[name] = dict(key_counts=counts, rows=sum(counts.values()), key_contract="fixture")
         result = gate.key_coverage(metrics)
         self.assertEqual(result["sdbm_rows"], 3)
+        self.assertEqual(result["integer_slots_range_checked"], 24)
+        self.assertEqual(result["unproven_sdbm_rows"], 6)
         self.assertEqual(result["sdbm_complete_nonempty_tables"], 1)
         self.assertEqual(set(result["pending_by_table"]), set(records) - {"found"})
         metrics["integer"]["rows"] += 1
@@ -162,6 +164,24 @@ class CommandGroups(unittest.TestCase):
 class SdbGateTest(unittest.TestCase):
     def test_all_internal_controls(self):
         self.assertEqual(len(gate.controls()), 14)
+
+    def test_shared_model_does_not_prove_identity(self):
+        slots = {1: "shared", 2: "shared", 3: "unique"}
+        blobs = {1: b"shared", 2: b"shared", 3: b"unique"}
+
+        def membership(role, payload, roles, _classes):
+            if payload.decode("ascii") != roles[role]:
+                raise ValueError("class model not in preload")
+
+        counts = gate.count_role_swaps(blobs, slots, {}, membership)
+        self.assertEqual(counts, {"rejected_wrong_role": 4, "ambiguous_model_membership": 2})
+
+    def test_swap_parser_errors_are_not_membership_evidence(self):
+        def invalid_body(_role, _payload, _roles, _classes):
+            raise ValueError("non-canonical capacity")
+
+        with self.assertRaisesRegex(ValueError, "Unexpected swap refusal"):
+            gate.count_role_swaps({1: b"anything"}, {1: None, 2: None}, {}, invalid_body)
 
     def test_output_never_inside_static(self):
         with TemporaryDirectory() as name:

@@ -31,6 +31,24 @@ python3 -B zenith_sdb_action_witness.py --static-root "$STATIC_SDB" \
   (ClassId, 首字段)；额外给出 XML 已明确声明所有者别名的交集。无同对者仍未知。
   同对并不证明指令体、事件调用、战斗命中或协议业务。
 
+## 可选：用原始职业声明交叉核对整数槽
+
+`CLIENT_TOOLS` 指向已经核实、信任的客户端仓库 `tools/` 目录。
+`STATIC_XML` 指向原始 XML 的 `Common/Database`，不是客户端工具代码所在目录。
+成对传入下列参数可复用客户端实际预加载读器；无参数时仅验证整数槽范围。
+
+```sh
+python3 -B zenith_sdb_gate.py --static-root "$STATIC_SDB" \
+  --inventory "$WORK/inventory.json" --output "$WORK/class-source.json" --require-formal \
+  --class-xml-root "$STATIC_XML" --client-tools "$CLIENT_TOOLS"
+```
+
+- `integer_slots_range_checked` 与 `unproven_sdbm_rows` 独立计数；原 `pending_by_table` 仍保留。
+- `class_type_witness` 记录 XML 原件摘要及按原始 ClassType、具名 ClassList 与真实模型列表三方核实的数量。
+  不能只看模型相同反推职业。实跑 992 个有序错误职业配对，974 个拒绝，18 个共享模型不能判别。
+- 三个独立进程的结果均为 32 个同源整数槽、177 条未证 SDBM 记录，212,392 条原已验证文本键不变。
+  此见证对 SDBM 分子加 0，也不改变严格退出码 2。它不证明线上选角、装备或渲染行为。
+
 ## 第二步：复核原包，别漏掉 10 个无后缀的 SQLite 文件
 
 先完成上述三轮检查。把 `STATIC_SDB` 设为解包副本的

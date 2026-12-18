@@ -11,8 +11,9 @@ import math
 from pathlib import Path
 import struct
 
-from zenith_cold_audit import claim
-from zenith_cold_inputs import digest, require
+from zenith_cold_audit import claim, observation, same
+from zenith_cold_inputs import digest, original, require
+from zenith_cold_plan import cpu
 
 FPS = (30, 60, 144, 240)
 EVENTS = (37, 113, 271, 601)
@@ -24,6 +25,17 @@ DECAY = .58 * FREQUENCY
 BETA = math.sqrt(FREQUENCY * FREQUENCY - DECAY * DECAY)
 HEADER = struct.Struct("<8s32s32s32sBI")
 SAMPLE = struct.Struct("<4H12d")
+CAMERA = "clean/camera/"
+COLD = "clean/cold/"
+BUILD = "clean/build.json"
+NATIVE = next(step for step in cpu() if step.label == "native")
+EVIDENCE = tuple(CAMERA + name for name in (
+    "build.json", "build.log", "compiled/libkritika_physics_next.so", "runs.json",
+    "run-0.bin", "run-1.bin", "run-2.bin",
+)) + (
+    BUILD, COLD + "logs/native.json",
+    COLD + "compiled/" + NATIVE.output,
+)
 
 
 def file_at(root, suffix):
@@ -187,10 +199,13 @@ def cross_rate(paths, peaks, envelopes):
 
 
 def verify_run(path, row, nonce, build, summary, peaks, envelopes):
-    require(path.stat().st_size == row["size"] <= 1 << 20, "unexpected trace size")
+    size = path.stat().st_size
+    require(type(row["size"]) is int and HEADER.size <= size == row["size"] <= 1 << 20, "unexpected trace size")
     require(digest(path) == row["sha256"], "trace changed")
     with path.open("rb") as stream:
-        code, challenge, source, library, slot, pid = HEADER.unpack(stream.read(HEADER.size))
+        raw = stream.read(HEADER.size)
+        require(len(raw) == HEADER.size, "incomplete trace header")
+        code, challenge, source, library, slot, pid = HEADER.unpack(raw)
         require((code, challenge, slot, pid) == (b"ZCAM22V1", nonce, row["slot"], row["pid"]),
                 "wrong capture identity/challenge")
         require(source.hex() == build["source_sha256"], "sample source")
@@ -235,6 +250,53 @@ def verify(source, root, expected):
             "channel_samples": count * 4, "interior_signed_peaks": roots, "processes": len(pids),
             "frame_rates": list(FPS), "expected_challenge": expected,
             "channels": dict(zip(CHANNELS, summary)), "build": build["library_sha256"]}
+
+
+def for_clause(source, cold_receipt, contract):
+    require(set(source) == {"server", "client"}, "need frozen dual repository source")
+    values = (source["server"], source["client"], cold_receipt, contract)
+    for value in values:
+        require(len(value) == 64 and bytes.fromhex(value).hex() == value, "invalid challenge input")
+    return normalized({"purpose": "zenith-slot-v1", "clause": "GV-22", "source": source,
+                       "cold_receipt": cold_receipt, "contract": contract})
+
+
+def cold_product(context):
+    build = context.read(BUILD)
+    require(same(build["source"], context.source), "unrelated camera cold build")
+    expected = build["steps"]["native"]
+    observed = context.read(COLD + "logs/native.json")
+    observation(observed, NATIVE, 0, set())
+    require(same(expected, observed), "unrelated native build step")
+    for suffix, role in ((".out", "stdout"), (".err", "stderr")):
+        require(same(original(context.bound(COLD + "logs/native" + suffix)), observed[role]), "native log drift")
+    native = original(context.bound(COLD + "compiled/" + NATIVE.output))
+    require(same(native, observed["product"]) and native["size"] > 0, "wrong native cold product")
+    return native, observed["end_ns"]
+
+
+def measure_cold(context, requirement):
+    for name in EVIDENCE:
+        context.bound(name)
+    asset, finished = cold_product(context)
+    camera = context.base / CAMERA
+    log = context.read(CAMERA + "build.json")
+    copy = original(context.bound(CAMERA + "compiled/" + NATIVE.output))
+    require(same(asset, copy) and log["library_sha256"] == asset["sha256"], "camera library not cold product")
+    started = log["build_start_ns"]
+    require(type(started) is int and finished <= started, "capture predates cold build")
+    challenge = for_clause(context.source, context.proof[BUILD], requirement["sha256"])
+    values = verify(context.roots["client"], camera, challenge)
+    for name in EVIDENCE:
+        context.bound(name)
+    return {**values, "cold_receipt": context.proof[BUILD], "library_bytes": asset["size"]}
+
+
+def capture_window(context, row):
+    meta = context.read(CAMERA + "build.json")
+    runs = context.read(CAMERA + "runs.json")["runs"]
+    require(row["start_ns"] <= meta["build_start_ns"], "camera capture precedes recorded process")
+    require(runs and runs[-1]["end_ns"] <= row["end_ns"], "camera capture exceeds recorded process")
 
 
 def main():
