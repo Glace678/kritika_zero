@@ -973,10 +973,12 @@ public final class EquipmentDao {
         scaleStatus(connection, Math.max(1, rows.getInt("ItemLevel")), sortedLookup);
         readInstanceStatus(
             connection, inputInventoryMetadataId, sortedLookup, new TreeMap<>(), new TreeMap<>());
+        // This locally owned map also feeds the later ED8C metadata rewrite. Keep both
+        // projections deterministic without publishing mutable state or making a second copy.
         return new EquipmentDao.InventoryMetadata(
             currentGrade,
             rows.getFloat("durability"),
-            Map.copyOf(sortedLookup),
+            java.util.Collections.unmodifiableMap(sortedLookup),
             rows.getInt("enhance_level"));
       }
 
