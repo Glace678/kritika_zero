@@ -10,7 +10,7 @@ import sys
 from zipfile import BadZipFile
 
 from zenith_cold_audit import review
-from zenith_cold_book import ALL, INDEX, ORIGINAL, catalog
+from zenith_cold_book import ALL, read_catalog
 from zenith_cold_inputs import require
 from zenith_cold_run import rehearsal, write
 
@@ -43,8 +43,7 @@ def audit(roots, evidence):
 def execute(args):
     if args.mode == "index":
         return {
-            "mode": "index", "formal_acceptance": False, "original": ORIGINAL, "index": INDEX,
-            "rows": catalog(args.spec), "exit": 0,
+            "mode": "index", "formal_acceptance": False, **read_catalog(args.spec), "exit": 0,
         }
     roots = {"server": args.server.resolve(strict=True), "client": args.client.resolve(strict=True)}
     work = args.work.absolute()

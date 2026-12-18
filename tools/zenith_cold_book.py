@@ -12,6 +12,9 @@ from zenith_stock_rollback import seal
 
 ORIGINAL = "506a74e185fa440d6d773b90c165987feb1d623c9c9b79774b8d24853368423d"
 INDEX = "8d3da110c3d468ad5a416fd7ed5f514d763a23a7c5aefd74b198a1e0bb844a94"
+REVISED = "3ec5e86b57db04a7ab035293650b2187aca7fb06e6d2ba3a5cf64adee8021d16"
+REVISED_INDEX = "90d54380db9eb48db03f3ab9f1544c86253de0857046cfa34cdd24ceecfff05b"
+EDITIONS = {ORIGINAL: INDEX, REVISED: REVISED_INDEX}
 GATES = tuple(f"GV-{i:02d}" for i in range(1, 147))
 OPERATORS = tuple(f"EO-{i:02d}" for i in range(1, 16))
 ALL = GATES + OPERATORS
@@ -42,15 +45,25 @@ def entries(lines):
         yield key, {"first": number, "last": last, "sha256": sha256(value).hexdigest()}
 
 
-def authentic(records):
+def authentic(records, expected=None):
     require(set(ALL) == records.keys(), "expected 146 GV and 15 EO")
-    require(seal(records) == INDEX, "requirements do not match approved contract")
+    permitted = EDITIONS.values()
+    if expected is not None:
+        require(expected in permitted, "unknown requirements index")
+        permitted = (expected,)
+    require(seal(records) in permitted, "requirements do not match approved contract")
     return records
 
 
-def catalog(path):
+def read_catalog(path):
     raw = path.read_bytes()
-    require(sha256(raw).hexdigest() == ORIGINAL, "different requirements document")
+    original = sha256(raw).hexdigest()
+    require(original in EDITIONS, "different requirements document")
     rows = list(entries(raw.decode("utf-8-sig").splitlines()))
     require(tuple(key for key, value in rows) == ALL, "missing or duplicated rows")
-    return authentic(dict(rows))
+    index = EDITIONS[original]
+    return {"original": original, "index": index, "rows": authentic(dict(rows), index)}
+
+
+def catalog(path):
+    return read_catalog(path)["rows"]

@@ -1,0 +1,86 @@
+"""【模块职责】独立复算可单项签收的规范条款，而非用少量通过冒充整包验收。
+【上游入口与下游输出】已冻结的两个源码树、经过钉住的新旧总纲之一和私有原始证物。
+【线程模型与不变量】只读核查，复核前后源码应一致；输出新报告，不修改运行树。
+【安全修改指南（供人类与轻量 AI 阅读）】只有能重算真实证据的判定器才登记，其他门禁留在正式总闸。
+"""
+import argparse
+import json
+from pathlib import Path
+import sys
+
+from zenith_anti_shortcut_gatekeeper import fingerprint
+from zenith_camera_cold_capture import bind
+from zenith_cold_book import read_catalog
+from zenith_cold_contact import BUILD, CODE as CONTACT_CODE, RAW_EVIDENCE as CONTACT
+from zenith_cold_inputs import require
+from zenith_cold_matrix import Context, evaluate, measure
+from zenith_cold_metrics import LINT_FILES
+from zenith_cold_run import write
+
+CHECKS = {
+    "GV-04": tuple("readability/" + leaf for leaf in LINT_FILES),
+    "GV-05": ("readability/freeze.json",),
+    CONTACT_CODE: (*CONTACT, "clean/checks/" + CONTACT_CODE + ".json"),
+}
+
+
+def signature(roots):
+    require(set(roots) == {"server", "client"} and roots["server"] != roots["client"], "need two source trees")
+    return {name: fingerprint(path) for name, path in roots.items()}
+
+
+def proof_check(name, index, base, roots, source):
+    proof = bind(base, CHECKS[name])
+    decision = Context(base, roots, proof, source, {})
+    clause = index[name]
+    if name == CONTACT_CODE:
+        values = measure(name, clause, proof[BUILD], decision)
+    else:
+        values = evaluate(name, decision)
+    require(same_proof(base, proof), "witness changed during check")
+    return {"clause_sha256": clause["sha256"], "first_line": clause["first"],
+            "last_line": clause["last"], "status": "PASS_VERIFIED_LINUX",
+            "values": values, "witnesses": proof}
+
+
+def same_proof(base, sent):
+    return bind(base, tuple(sent)) == sent
+
+
+def replay(roots, spec, base, chosen):
+    require(all(not base.is_relative_to(root) for root in roots.values()), "evidence inside source")
+    require(chosen and set(chosen) <= CHECKS.keys(), "unknown independent clause")
+    doc = read_catalog(spec)
+    start = signature(roots)
+    results = {}
+    for name in chosen:
+        try:
+            results[name] = proof_check(name, doc["rows"], base, roots, start)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+            results[name] = {"status": "NOT_VERIFIED", "reason": str(error)}
+    require(start == signature(roots), "source changed during signoff")
+    passed = sorted(name for name, row in results.items() if row["status"] == "PASS_VERIFIED_LINUX")
+    return {"mode": "independent_clauses", "formal_release": False, "source": start,
+            "spec_sha256": doc["original"], "index_sha256": doc["index"],
+            "gates": results, "passed": passed, "exit": int(len(passed) != len(results))}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("server", "client", "spec", "evidence", "output"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("clauses", nargs="+", choices=tuple(CHECKS))
+    args = parser.parse_args()
+    roots = {side: getattr(args, side).resolve(strict=True) for side in ("server", "client")}
+    base = args.evidence.resolve(strict=True)
+    output = args.output.absolute()
+    require(output == output.resolve() and not any(output.is_relative_to(root) for root in roots.values()),
+            "signoff location")
+    result = replay(roots, args.spec, base, sorted(set(args.clauses)))
+    write(output, result)
+    print(json.dumps({"passed": result["passed"], "exit": result["exit"]}, ensure_ascii=False))
+    return result["exit"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
