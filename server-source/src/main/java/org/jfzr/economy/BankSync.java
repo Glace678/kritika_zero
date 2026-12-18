@@ -384,17 +384,20 @@ public final class BankSync {
       return NativeItemCodec.encode(InventoryItemBusiness.empty());
     }
 
+    float currentDurability = (float) it.durability();
     var map =
         NativeItemCodec.basic(
             ItemHash.of(it.itemId()),
             it.id(),
             it.stackCount(),
             it.grade() == null ? "" : it.grade(),
-            it.enhanceLevel(),
-            (float) it.durability(),
+            currentDurability,
+            currentDurability,
             Map.of(),
             NO_LOCK,
             NEVER);
+    // The bank row has no catalog maximum; retain the existing preview fallback.
+    map.put("EnhanceLevel", (long) it.enhanceLevel());
     return NativeItemCodec.encode(map);
   }
 
