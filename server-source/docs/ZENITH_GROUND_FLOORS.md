@@ -61,3 +61,42 @@ Windows 11 真机补证只需正常游玩：使用临时测试角色，确认主
 分别记录施放前、中心、离开、回到中心、10 秒后双方实扣血。另记治疗增量与间隔；尽量稳定暴击等变量。
 保存自有测试角色的游戏内只读日志和本地截屏，避免公开账号信息或真实存档。
 未经这些证据，不把服务器日志计数、地区近似名、静态生命期或公式输出当作原生施放成功。
+
+## Hot60：区分国服装备目录、取得与原生施放
+
+`ItemList.db` 未收录三件精确国服物品，不代表本服务端的 SQL 装备目录缺物品。
+对同一只读批准种子独立检查：`ItemInfo` 13,351 行（12,610 个唯一 ID），
+`Item/CN_Pet.xml` 455 行。下面三个 ID 在同一 SQL 源各有且只有一行，在本次客户端静态
+`ItemList.db` 各为 0。未用名字相近的其他地区物品作替换：
+
+| 精确 CN ID | SQL 宠物定义 | 国服 XML 原始取得类型 |
+| --- | --- | --- |
+| `CN_PET_Special_BabyAngel_01_Bind` | `Pet32_BabyAngel` | 原版领养池产物 |
+| `CN_PET_Special_GuardianAngel_01_Bind` | `Pet33_GuardianAngel` | 原版领养池产物 |
+| `CN_PET_Kripet_GuardianAngel` | `Pet33_GuardianAngel` | 原版特定活动进化奖励 |
+
+- 三件都是 `PET_TAB`、装备部位/类别 `PET`、Lv.1–150；两个对应 `PetInfo` 均唯一。
+  正常 `EquipmentActions → Phase3Gear` 要求所选角色确实持有一件匹配背包格的实例，
+  精确匹配 SQL row 与 ID；主宠是 tab 3/slot 0。通过后 `WearSync` 与重选角色使用同一
+  `RoleBusinessFrames → GuildSync → GameBatch → Phase3Gear.worn` 路径投影物品与宠物 ID。
+  这是源代码与静态数据相合，不是已经装备或原生客户端已经正确显示。
+- 正常取得并未建立。批准种子五类直接来源均无精确匹配：现金表、交换、NPC 售卖/制作、
+  任务掉落、任务发奖。既有商城迁移在独立空玩家副本产生 2,064 件上架商品；
+  正常及单机商品视图的这三个 ID 都是 0。原版两项领养产物和一项进化产物
+  能在国服 XML 查到，但现有兼容领养分支未消费该原版池，尚未证实进化奖励已接入。
+  不把收藏目标、升级关联或兼容余额变化当作物品持有。
+- 两项按键已定位到原版客户端自身动作通知，SQL 是两条 `EventOptionInfo`、零条普通
+  `Skill`。原生 `UseSkill` 只经普通技能定义与角色已学技能授权；
+  既有事件同步/验证入口未构成宠物领域施放。原版动作检查器是只读入口。
+  正常移动可通过 `StageCombatState.observeMotion` 更新权威几何和房间物理，
+  但未连到这两个宠物领域的进入、离开撤销或到期。未构造请求、库存或施放凭据。
+
+独立复跑下列只读静态对账。其唯一允许的数据库版本来自独立冷导出；SQLite 仅打开
+固定摘要的两个静态库（`mode=ro&immutable=1`），输出只含已指定身份、摘要与计数。
+测试通过不代表已验证实际拥有、装备、施放或 GV-81。
+
+```sh
+python -B server-source/tools/test_zenith_pet_catalog_sources.py \
+  --seed "$APPROVED_EMPTY_STATIC_SEED" --binary "$STATIC_SDB/ItemList.db" \
+  --database-root "$ORIGINAL_RESOURCE/Common/Database"
+```
