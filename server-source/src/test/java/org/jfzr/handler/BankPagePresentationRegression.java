@@ -101,7 +101,57 @@ public final class BankPagePresentationRegression {
     require(a.bankAfter().durability() == 63.5 && a.bankAfter().enhanceLevel() == 7, "first loss at deposit");
     require(b.bankAfter().durability() == 12.25 && b.bankAfter().enhanceLevel() == 11, "second loss at deposit");
     comparePages(database, bank, player, a.bankAfter(), b.bankAfter());
+    compareAfterCompaction(bank, player, a.bankAfter(), b.bankAfter());
     System.out.println("BANK_PRESENTATION PASS owner=1 pages=3 repeats=4 backpack_max=100");
+  }
+
+  private static void compareAfterCompaction(BankService bank, long player,
+      BankService.BankItem first, BankService.BankItem otherPage) throws Exception {
+    require(GameHandler.buildRoutes().resolve(0xE2A8, true, false).name().equals("character.bank"),
+        "bank rearrange registration changed");
+    var third = bank.putItem(player, 3, 3, 1, CATEGORY, 0, 29).bankAfter();
+    var before = bank.pageItems(player, CATEGORY, 0);
+    require(before.equals(List.of(first, third)), "warehouse ordering before compaction");
+    inspectCompactedFrame(before);
+    var after = bank.rearrangePage(player, CATEGORY, 0);
+    var expected = List.of(atSlot(first, 0), atSlot(third, 1));
+    require(after.equals(expected), "compact page must preserve warehouse serials, order and equipment fields");
+    require(bank.pageItems(player, CATEGORY, 0).equals(after), "compaction not persisted");
+    inspectCompactedFrame(after);
+    require(bank.rearrangePage(player, CATEGORY, 0).equals(after), "second compaction changed objects");
+    require(bank.rearrangePage(player, CATEGORY, 2).isEmpty(), "empty page gained items");
+    require(bank.pageItems(player, CATEGORY, 1).equals(List.of(otherPage)), "unrelated page changed");
+    System.out.printf("BANK_COMPACT PASS before=%d,%d after=%d,%d page1=%d unchanged=true%n",
+        first.id(), third.id(), after.get(0).id(), after.get(1).id(), otherPage.id());
+  }
+
+  private static BankService.BankItem atSlot(BankService.BankItem row, int slot) {
+    return new BankService.BankItem(row.id(), row.page(), slot, row.itemRowId(), row.itemId(),
+        row.stackCount(), row.enhanceLevel(), row.grade(), row.durability(), row.optionChoice());
+  }
+
+  private static void inspectCompactedFrame(List<BankService.BankItem> expected) {
+    byte[] body = BankSync.setBankPageItems(CATEGORY, 0, CAPACITY, expected, true).body();
+    var read = new PacketReader(body);
+    require(read.u32() == CATEGORY && read.u32() == 0 && read.u32() == CAPACITY, "warehouse page header");
+    require(read.u16() == 38690 && read.u16() == 14652 && read.u32() == CAPACITY, "native array header");
+    var occupied = new java.util.HashMap<Integer, BankService.BankItem>();
+    for (var entry : expected) {
+      occupied.put(entry.slot(), entry);
+    }
+    for (int slot = 0; slot < CAPACITY; slot++) {
+      require(read.u16() == OpcodeHash.hash16("item_" + slot), "bank slot tag");
+      var value = NativeItemCodec.decodePrefix(body, read.position());
+      var row = occupied.get(slot);
+      if (row == null) {
+        require(number(value.values(), "ItemHash").longValue() == 0, "empty slot");
+      } else {
+        require(number(value.values(), "Serial").longValue() == row.id(), "native warehouse serial");
+        expectGear(value.values(), row.enhanceLevel(), (float) row.durability());
+      }
+      read = new PacketReader(body, value.end());
+    }
+    require(read.u8() == 1 && read.position() == body.length, "unexpected trailing data");
   }
 
   private static void verifyBackpack(Database database, long player) {

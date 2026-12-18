@@ -10,6 +10,8 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.Database;
+import org.jfzr.economy.zenith.StockIdentity;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.FeatureDb;
 
 /**
@@ -315,6 +317,9 @@ public final class BankService {
             throw new IllegalArgumentException("Deposit count exceeds stack");
           }
 
+          if (count == bagBefore.count() && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
+            requireBankablePity(connection, bagBefore.id());
+          }
           BankItem existing = findSlot(connection, owner, toCategory, toPage, toSlot);
           BankItem afterBank =
               depositIntoSlot(
@@ -322,6 +327,24 @@ public final class BankService {
           FeatureDb.InvRow bagAfter = debitBag(connection, characterId, count, bagBefore);
           return new DepositResult(bagBefore, bagAfter, existing, afterBank);
         });
+  }
+
+  private static void requireBankablePity(Connection connection, long instance) throws SQLException {
+    for (String table : List.of("solo_enhance_blessing", "economy_enhance_pity")) {
+      if (StockIdentity.table(connection, table) && hasAccruedPity(connection, table, instance)) {
+        throw new IllegalArgumentException("Bank does not yet preserve accrued enhancement protection");
+      }
+    }
+  }
+
+  private static boolean hasAccruedPity(Connection connection, String table, long instance) throws SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT 1 FROM " + table + " WHERE instance_id=? AND misses>0")) {
+      query.setLong(1, instance);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
   }
 
   public WithdrawResult takeItem(
@@ -795,31 +818,26 @@ public final class BankService {
           ensureSchema(connection);
           long owner = ownerKey(connection, characterId, category);
           var existing = readPage(connection, owner, category, page);
-          EconomyTransaction.change(
-              connection,
-              "DELETE FROM p8_bank_item WHERE owner_id=? AND category=? AND page=?",
-              owner,
-              category,
-              page);
-          int nextSlot = 0;
-          for (var it : existing) {
-            EconomyTransaction.change(
-                connection,
-                "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                owner,
-                category,
-                page,
-                nextSlot++,
-                it.itemRowId(),
-                it.itemId(),
-                it.stackCount(),
-                it.enhanceLevel(),
-                it.grade(),
-                it.durability(),
-                it.optionChoice());
+          // readPage is ordered by slot. Each target is empty or already holds this same item.
+          for (int nextSlot = 0; nextSlot < existing.size(); nextSlot++) {
+            BankItem item = existing.get(nextSlot);
+            if (item.slot() != nextSlot) {
+              compactSlot(connection, owner, category, item, nextSlot);
+            }
           }
           return readPage(connection, owner, category, page);
         });
+  }
+
+  private static void compactSlot(Connection connection, long owner, int category, BankItem item, int nextSlot)
+      throws SQLException {
+    int moved = EconomyTransaction.change(
+        connection,
+        "UPDATE p8_bank_item SET slot=? WHERE id=? AND owner_id=? AND category=? AND page=? AND slot=?",
+        nextSlot, item.id(), owner, category, item.page(), item.slot());
+    if (moved != 1) {
+      throw new SQLException("Warehouse rearrangement did not move exactly one item");
+    }
   }
 
   public BankState expand(long characterId, int category) throws Exception {

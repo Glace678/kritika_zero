@@ -17,6 +17,7 @@ import java.util.List;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.GuildMigration;
+import org.jfzr.data.LauncherMigration;
 import org.jfzr.data.SessionValuesMigration;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.feature.FeatureSchema;
@@ -45,15 +46,7 @@ public final class QuestNormalPrerequisiteRegression {
   private QuestNormalPrerequisiteRegression() {}
 
   public static void main(String[] args) throws Exception {
-    need(args.length == 2, "expected reviewed-catalog.db and original Resource");
-    Path seed = Path.of(args[0]).toAbsolutePath().normalize();
-    Path resources = Path.of(args[1]).toRealPath();
-    Path database = privateDatabase(seed, resources);
-    stageApprovedSeed(seed, database);
-    System.setProperty("jfzr.db.path", database.toString());
-    System.setProperty("jfzr.resource.root", resources.toString());
-    System.setProperty("jfzr.resourceRoot", resources.toString());
-    System.setProperty("jfzr.frame.mode", "framed");
+    configure(args);
 
     try (var game = openInitial()) {
       assureRules(game);
@@ -70,6 +63,18 @@ public final class QuestNormalPrerequisiteRegression {
       reconnect(game);
     }
     System.out.println("PASS original OR second-branch / AND / no prior / persistent task frames");
+  }
+
+  static void configure(String[] args) throws Exception {
+    need(args.length == 2, "expected reviewed-catalog.db and original Resource");
+    Path seed = Path.of(args[0]).toAbsolutePath().normalize();
+    Path resources = Path.of(args[1]).toRealPath();
+    Path database = privateDatabase(seed, resources);
+    stageApprovedSeed(seed, database);
+    System.setProperty("jfzr.db.path", database.toString());
+    System.setProperty("jfzr.resource.root", resources.toString());
+    System.setProperty("jfzr.resourceRoot", resources.toString());
+    System.setProperty("jfzr.frame.mode", "framed");
   }
 
   private static Path privateDatabase(Path seed, Path resources) throws Exception {
@@ -99,7 +104,7 @@ public final class QuestNormalPrerequisiteRegression {
     need(SEED_SHA.equals(QuestXmlCorpus.digest(seed)), "unapproved static catalog digest");
   }
 
-  private static GameContext openInitial() throws Exception {
+  static GameContext openInitial() throws Exception {
     try {
       return GameContext.create(ServerConfig.load());
     } catch (IllegalStateException expected) {
@@ -114,13 +119,14 @@ public final class QuestNormalPrerequisiteRegression {
     }
   }
 
-  private static GameContext openContext() throws Exception {
+  static GameContext openContext() throws Exception {
     // This contract isolates quests. The original settlement archives required by full startup are absent.
     var config = ServerConfig.load();
     var db = new Database(config.databasePath(), config.soloBalance());
     try {
       SessionValuesMigration.apply(db, config.resourceRoot());
       GuildMigration.apply(db, config.resourceRoot());
+      LauncherMigration.apply(db);
       FeatureSchema.apply(db, config.effectiveResourceRoot());
       var constructor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
       constructor.setAccessible(true);
@@ -271,7 +277,7 @@ public final class QuestNormalPrerequisiteRegression {
     return "";
   }
 
-  private static List<Packet> drain(EmbeddedChannel channel) {
+  static List<Packet> drain(EmbeddedChannel channel) {
     var result = new ArrayList<Packet>();
     for (ByteBuf data = channel.readOutbound(); data != null; data = channel.readOutbound()) {
       try {
@@ -289,7 +295,7 @@ public final class QuestNormalPrerequisiteRegression {
     return result;
   }
 
-  private static void need(boolean value, String message) {
+  static void need(boolean value, String message) {
     if (!value) {
       throw new AssertionError(message);
     }
