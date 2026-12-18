@@ -214,21 +214,16 @@ public final class StageSettlementMigration {
       throw new IllegalArgumentException("Clear drop source escapes database root");
     }
 
-    NodeList nodeList = QuestRulesDao.document(currentPath).getElementsByTagName("item");
-
-    for (int index = 0; index < nodeList.getLength(); index++) {
-      Element currentElement = (Element) nodeList.item(index);
-      if (currentElement.getAttribute("type").equals("Apple::Sdb::ItemDropRule")) {
-        QuestRulesDao.Value currentValue = QuestRulesDao.read(currentElement);
-        if (members.contains(currentValue.value("DropRuleName"))) {
-          insertStageSettlementRule.setString(1, currentValue.value("DropRuleName"));
-          insertStageSettlementRule.setString(2, currentValue.value("Difficulty"));
-          insertStageSettlementRule.setString(3, currentValue.value("Rank"));
-          insertStageSettlementRule.setString(4, QuestRulesDao.xml(currentElement));
-          insertStageSettlementRule.setString(5, text);
-          insertStageSettlementRule.addBatch();
-        }
+    RuleSubtrees.read(currentPath, element -> {
+      QuestRulesDao.Value value = QuestRulesDao.read(element);
+      if (members.contains(value.value("DropRuleName"))) {
+        insertStageSettlementRule.setString(1, value.value("DropRuleName"));
+        insertStageSettlementRule.setString(2, value.value("Difficulty"));
+        insertStageSettlementRule.setString(3, value.value("Rank"));
+        insertStageSettlementRule.setString(4, QuestRulesDao.xml(element));
+        insertStageSettlementRule.setString(5, text);
+        insertStageSettlementRule.addBatch();
       }
-    }
+    });
   }
 }

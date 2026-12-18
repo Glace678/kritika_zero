@@ -130,30 +130,22 @@ public final class MonsterLootMigration {
           throw new IllegalArgumentException("Drop path escapes database root");
         }
 
-        NodeList nodeList = QuestRulesDao.document(path2).getElementsByTagName("item");
-
-        batchCnDropRuleFile(insertMonsterLootRule, nodeList, currentKey);
+        RuleSubtrees.read(path2, rule -> batchCnDropRule(insertMonsterLootRule, rule, currentKey));
       }
 
       insertMonsterLootRule.executeBatch();
     }
   }
 
-  private static void batchCnDropRuleFile(
-      PreparedStatement insertMonsterLootRule, NodeList nodeList, String currentKey)
+  private static void batchCnDropRule(PreparedStatement insert, Element element, String source)
       throws Exception {
-    for (int index = 0; index < nodeList.getLength(); index++) {
-      Element currentElement = (Element) nodeList.item(index);
-      if (currentElement.getAttribute("type").equals("Apple::Sdb::ItemDropRule")) {
-        QuestRulesDao.Value currentValue = QuestRulesDao.read(currentElement);
-        insertMonsterLootRule.setString(1, currentValue.value("DropRuleName"));
-        insertMonsterLootRule.setString(2, currentValue.value("Difficulty"));
-        insertMonsterLootRule.setString(3, currentValue.value("Rank"));
-        insertMonsterLootRule.setString(4, QuestRulesDao.xml(currentElement));
-        insertMonsterLootRule.setString(5, currentKey);
-        insertMonsterLootRule.addBatch();
-      }
-    }
+    QuestRulesDao.Value value = QuestRulesDao.read(element);
+    insert.setString(1, value.value("DropRuleName"));
+    insert.setString(2, value.value("Difficulty"));
+    insert.setString(3, value.value("Rank"));
+    insert.setString(4, QuestRulesDao.xml(element));
+    insert.setString(5, source);
+    insert.addBatch();
   }
 
   private static void importCanonicalLootNpcs(

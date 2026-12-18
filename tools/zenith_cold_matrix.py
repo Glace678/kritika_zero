@@ -10,12 +10,22 @@ from zenith_camera_witness_verify import EVIDENCE as CAMERA, capture_window, mea
 from zenith_cold_audit import claim, same
 from zenith_cold_book import ALL, authentic
 from zenith_cold_catalog import EVIDENCE, recheck
-from zenith_cold_contact import EVIDENCE as CONTACT, evaluate as measure_contact
+import zenith_cold_contact
+import zenith_cold_ribbon
+import zenith_cold_water
+from zenith_cold_oct16 import EVIDENCE as OCT16, recheck as oct16
 from zenith_cold_guide import checked_guides
 from zenith_cold_inputs import digest, require
 from zenith_cold_metrics import LINT_FILES, checked_lint
 from zenith_stock_rollback import relative
 
+
+NATIVE_ORACLES = {
+    "EO-01": zenith_cold_contact,
+    "EO-03": zenith_cold_water,
+    "EO-04": zenith_cold_ribbon,
+}
+WINDOWED = ("EO-03", "EO-04")
 
 LINKS = {
     "GV-139": ("01", "02"),
@@ -67,8 +77,10 @@ def evaluate(code, context):
     if code == "GV-22":
         requirements = authentic(context.read("clean/requirements.json"))
         return measure_cold(context, requirements[code])
-    if code == "EO-01":
-        return measure_contact(context)
+    if code in NATIVE_ORACLES:
+        return NATIVE_ORACLES[code].evaluate(context)
+    if code == "EO-06":
+        return oct16(context)
     if code == "EO-09":
         return recheck(context)
     if code in LINKS:
@@ -92,6 +104,14 @@ def trace(row, requirement, build, context):
         require(path.stat().st_size > 0 and expected == context.proof[name], "unrelated or empty evidence")
 
 
+def exact_native_witness(code, row, build, context):
+    oracle = NATIVE_ORACLES[code]
+    require(context.proof["clean/build.json"] == build, "not the designated native cold build")
+    require(set(row["evidence_hashes"]) == set(oracle.EVIDENCE), "incomplete native oracle witness")
+    if code in WINDOWED:
+        oracle.capture_window(context, row)
+
+
 def measure(code, requirement, build, context):
     row = context.read("clean/checks/" + code + ".json")
     require(code == row["name"], "gate name mismatch")
@@ -107,9 +127,10 @@ def measure(code, requirement, build, context):
         require(same(requirement, indexed), "different camera clause")
         require(set(row["evidence_hashes"]) == set(CAMERA), "incomplete native camera witness")
         capture_window(context, row)
-    if code == "EO-01":
-        require(context.proof["clean/build.json"] == build, "not the designated contact cold build")
-        require(set(row["evidence_hashes"]) == set(CONTACT), "incomplete contact witness")
+    if code in NATIVE_ORACLES:
+        exact_native_witness(code, row, build, context)
+    if code == "EO-06":
+        require(set(row["evidence_hashes"]) == set(OCT16), "incomplete Oct16 witness")
     if code == "EO-09":
         require(set(row["evidence_hashes"]) == set(EVIDENCE), "incomplete CHD witness")
     resolved = evaluate(code, context)
