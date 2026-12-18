@@ -1,6 +1,6 @@
 # 【模块职责】用无玩家种子复验数据库原查、入场帧、索引和关闭连接后的固定扇区读取。
 # 【上游入口与下游输出】输入静态种子、编译 JAR、资源目录；输出原始计时及每轮分布，不给整条登录链评分。
-# 【线程模型与不变量】逐进程建立全新目录。仅使用完整静态种子的私有副本，不跳过迁移或角色表空库检查。
+# 【线程模型与不变量】逐进程建立全新目录。仅使用核实无玩家的静态种子副本，不凭身份、行数或迁移成功宣称资料完整。
 # 【安全修改指南（供人类与轻量 AI 阅读）】不可指定存档库或已存在的输出目录。不要将静态帧耗时写成整局的过图时延。
 
 import argparse
@@ -15,6 +15,7 @@ import tempfile
 
 from zenith_records import quantiles, timing
 from zenith_stages_room import create_fixture
+from zenith_stages_seed import inspect_seed
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "server-source/src/test/java/org/jfzr/game"
@@ -38,18 +39,6 @@ def check(value, reason):
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
-
-
-def seed_uri(path):
-    check(path.name == "static-only.db" and path.is_file() and not path.is_symlink(), "static seed only")
-    check(path.resolve() == path.absolute(), "use a canonical static seed")
-    for suffix in ("-wal", "-shm", "-journal"):
-        check(not Path(str(path) + suffix).exists(), "detached seed only")
-    uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
-    with closing(sqlite3.connect(uri, uri=True)) as db:
-        for table in ("account", "game_character", "character_quest"):
-            check(db.execute("SELECT count(*) FROM " + table).fetchone() == (0,), "found nonempty character data")
-    return uri
 
 
 def prepare(args, work):
@@ -132,7 +121,7 @@ def main():
     for key in ("seed", "jar", "resources", "output"):
         parser.add_argument("--" + key, required=True, type=Path)
     args = parser.parse_args()
-    seed_uri(args.seed)
+    seed = inspect_seed(args.seed)
     work = args.output.resolve()
     work.mkdir(mode=0o700, parents=True, exist_ok=False)
     classes = work / "classes"
@@ -143,7 +132,7 @@ def main():
     with (work / "compile.log").open("xb") as log:
         subprocess.run([*compile_args, *map(str, tests)], cwd=work, check=True, stdout=log,
                        stderr=subprocess.STDOUT)
-    hashes = [digest(path) for path in (args.jar, args.seed)]
+    hashes = [digest(args.jar), seed["sha256"]]
     results = {key: [] for key in SERIES}
     rounds = []
     for i in range(3):
@@ -160,7 +149,7 @@ def main():
     summaries = {key: timing(records) for key, records in results.items()}
     check(all(r["passed"] for r in summaries.values()), "invalid sample record")
     report = dict(scope="static, new-run Netty role, admission and first frame; not full stage transition",
-                  full_static_seed=True, formal_acceptance=False, seed_sha256=hashes[1],
+                  seed_evidence=seed, full_static_seed=None, formal_acceptance=False, seed_sha256=hashes[1],
                   jar_sha256=hashes[0], counts=rounds, cold_processes=results, measurements=summaries)
     with (work / "result.json").open("x", encoding="utf-8") as out:
         json.dump(report, out, sort_keys=True)

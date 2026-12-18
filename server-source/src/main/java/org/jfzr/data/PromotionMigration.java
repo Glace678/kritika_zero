@@ -9,6 +9,8 @@ package org.jfzr.data;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -115,11 +117,14 @@ public final class PromotionMigration {
             .toAbsolutePath()
             .normalize()
             .resolve("Common/Database");
-    HashMap lookup = new HashMap();
-
+    var lookup = new HashMap<String, String>();
     loadSummonNpcActions(path, lookup);
+    if (lookup.isEmpty()) {
+      // Optional evidence is not a default mentor grant; retry once the local assets are present.
+      return;
+    }
 
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<String>();
 
     try (ResultSet currentRows =
         statement.executeQuery(
@@ -130,57 +135,69 @@ public final class PromotionMigration {
       }
     }
 
-    insertLocalPromotionMentors(connection, lookup, entries);
+    if (insertLocalPromotionMentors(connection, lookup, entries) == 0) {
+      // A valid but unrelated resource must not permanently suppress a later matching import.
+      return;
+    }
 
     statement.execute(
         "INSERT INTO gameplay_import_state VALUES('promotion-local-npc-v1','Canonical"
             + " promotion TRAIN stages plus proven SummonFixedNpc action states')");
   }
 
-  private static void loadSummonNpcActions(Path path, HashMap lookup) throws Exception {
-    try (Stream<Path> stream = Files.list(path.resolve("Action/QuestNpc"))) {
-      for (Path currentPath :
-          (java.lang.Iterable<Path>)
-              (java.lang.Iterable<?>)
-                  (stream.filter(inputPath -> inputPath.toString().endsWith(".xml")).toList())) {
-        NodeList nodeList = QuestRulesDao.document(currentPath).getElementsByTagName("item");
+  private static void loadSummonNpcActions(Path path, HashMap<String, String> lookup) throws Exception {
+    Path directory = path.resolve("Action/QuestNpc");
+    Stream<Path> listing;
+    try {
+      listing = Files.list(directory);
+    } catch (NoSuchFileException missing) {
+      if (Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) {
+        return;
+      }
+      throw missing;
+    }
 
-        for (int index = 0; index < nodeList.getLength(); index++) {
-          Element element = (Element) nodeList.item(index);
-          if (!(element.getAttribute("type").equals("Apple::Sdb::ActionInfo::State"))) {
+    try (listing) {
+      for (Path file : listing.filter(input -> input.toString().endsWith(".xml")).toList()) {
+        NodeList items = QuestRulesDao.document(file).getElementsByTagName("item");
+        for (int index = 0; index < items.getLength(); index++) {
+          Element element = (Element) items.item(index);
+          if (!element.getAttribute("type").equals("Apple::Sdb::ActionInfo::State")) {
             continue;
           }
 
-          QuestRulesDao.Value currentValue = QuestRulesDao.read(element);
-          if (!(currentValue.value("Id").equals("SummonFixedNpc"))) {
+          QuestRulesDao.Value state = QuestRulesDao.read(element);
+          if (!state.value("Id").equals("SummonFixedNpc")) {
             continue;
           }
 
-          String id = currentValue.child("Params").pairs().get("Id");
-          if (id != null) {
-            lookup.put(id, path.relativize(currentPath).toString());
+          String id = state.child("Params").pairs().get("Id");
+          if (id != null && !id.isBlank()) {
+            lookup.put(id, path.relativize(file).toString());
           }
         }
       }
     }
   }
 
-  private static void insertLocalPromotionMentors(
-      Connection connection, HashMap lookup, List entries) throws Exception {
-    for (String currentText : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (entries)) {
+  private static int insertLocalPromotionMentors(
+      Connection connection, HashMap<String, String> lookup, List<String> entries) throws Exception {
+    int inserted = 0;
+    for (String currentText : entries) {
       QuestRulesDao.Rule rule = QuestRulesDao.find(connection, currentText);
       String localValue = rule.root().value("AcceptNpc");
       if (lookup.containsKey(localValue) && localValue.equals(rule.root().value("CompleteNpc"))) {
         for (String localText : rule.root().child("StageIds").strings()) {
-          insertTrainStageMentor(connection, lookup, currentText, localText, localValue);
+          inserted += insertTrainStageMentor(connection, lookup, currentText, localText, localValue);
         }
       }
     }
+    return inserted;
   }
 
-  private static void insertTrainStageMentor(
+  private static int insertTrainStageMentor(
       Connection connection,
-      HashMap lookup,
+      HashMap<String, String> lookup,
       String currentText,
       String localText,
       String localValue)
@@ -193,9 +210,9 @@ public final class PromotionMigration {
       insertPromotionLocalNpc.setString(1, currentText);
       insertPromotionLocalNpc.setString(2, localText);
       insertPromotionLocalNpc.setString(3, localValue);
-      insertPromotionLocalNpc.setString(4, (String) lookup.get(localValue));
+      insertPromotionLocalNpc.setString(4, lookup.get(localValue));
       insertPromotionLocalNpc.setString(5, localText);
-      insertPromotionLocalNpc.executeUpdate();
+      return insertPromotionLocalNpc.executeUpdate();
     }
   }
 

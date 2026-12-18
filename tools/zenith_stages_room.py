@@ -15,6 +15,7 @@ import tempfile
 from zenith_records import quantiles, timing
 import zenith_stages_binding as binding
 from zenith_stages_verify import JAVA_TEST, ROOT, digest, save
+from zenith_stages_seed import inspect_seed
 
 ENTRY = "org.jfzr.world.stage.StageRoomIntegrationRegression"
 
@@ -93,6 +94,7 @@ def main():
     args = parser.parse_args()
     if args.runs < 3:
         parser.error("At least three cold processes are required")
+    seed = inspect_seed(args.seed)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     receipts = {}
@@ -109,12 +111,15 @@ def main():
         receipts[target.name] = dict(summary=summary, log_sha256=digest(target / "integration.log"))
         for name, record in samples.items():
             raw[name].append(record)
+    if digest(args.seed) != seed["sha256"]:
+        raise ValueError("Isolated seed changed during the room verification")
     save(output / "binding.json", binding.bind(args.jar, tools))
     distributions = {name: timing(records) for name, records in raw.items()}
     if not all(result["passed"] for result in distributions.values()):
         raise ValueError("Incomplete independent dispatch trials")
     save(output / "raw_ns.json", raw)
-    save(output / "room.json", dict(test_jar_sha256=jar_hash, channel="embedded", hp_input="synthetic",
+    save(output / "room.json", dict(seed_evidence=seed, test_jar_sha256=jar_hash,
+                                    channel="embedded", hp_input="synthetic",
                                     timing_scope="checked_request_through_local_drain", trials=receipts,
                                     binding_sha256=digest(output / "binding.json"), timing=distributions))
 
