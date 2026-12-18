@@ -83,6 +83,10 @@ def launch(step, roots, work, log, temp):
     if step.output:
         require(not os.path.lexists(work / step.output), "artifact reuse")
     env = environment(temp)
+    if step.label == "server":
+        # The earliest portable ZIP timestamp fixes JAR packaging; it is not a simulated game time.
+        env["SOURCE_DATE_EPOCH"] = "315532800"
+        row["source_date_epoch"] = int(env["SOURCE_DATE_EPOCH"])
     with stdout.open("xb") as out, stderr.open("xb") as err:
         row["start_ns"] = time.monotonic_ns()
         with subprocess.Popen(command, cwd=work, stdout=out, stderr=err, env=env) as process:

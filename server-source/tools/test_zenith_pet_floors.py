@@ -1,3 +1,7 @@
+# 【模块职责】用原版静态表和隔离反例验证天使宠物地面领域命令的真实诊断输出。
+# 【上游入口与下游输出】启动编译后的 ServerEntry 检查只读 SDB，逐行比对两条动作链，错误版本必须拒绝。
+# 【线程模型与不变量】用独立临时目录生成否定证物；不修改原表、游戏存档或运行中的房间。
+# 【安全修改指南】保留混合入口、缺表、未关闭旁文件和缺失领域绑定的反例；不证明客户端已能触发或治疗。
 """Check the native pet floor CLI against the original SDB and isolated refusals."""
 
 import argparse

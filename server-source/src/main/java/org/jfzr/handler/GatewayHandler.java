@@ -175,6 +175,7 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
           text,
           currentEnabled);
       this.ctx.accounts().findOrCreate(text, "");
+      this.ctx.observeReturneeLogin(clientSession);
       if (this.ctx.config().loginBatchReplayEnabled()) {
         this.replayLoginBatch(clientSession);
 

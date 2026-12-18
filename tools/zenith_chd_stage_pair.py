@@ -1,3 +1,7 @@
+# 【模块职责】固定 568 个原版关卡 XML，对照两个真实读取实现的索引查找和完整资源读取。
+# 【上游入口与下游输出】从两个已核对的客户端检出和同一私有缓存启动独立进程，输出原始分轮计时。
+# 【线程模型与不变量】只用有效摘要匹配的同一缓存；按固定种子交错采样，校验所有返回字节。
+# 【安全修改指南】不要把子集暖缓存计时当完整资源路径的几十纳秒门槛或地图首屏收益。
 """Pair two unmodified production cache readers with the same private Stage XML cache."""
 
 import argparse

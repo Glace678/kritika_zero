@@ -225,6 +225,7 @@ public final class Bootstrap {
       launcherApi =
           Boolean.getBoolean("jfzr.launcher.enabled") ? new LauncherApi(gameContext) : null;
     } catch (Exception startupFailure) {
+      gameContext.stopReturneeExitObservations();
       listeners.forEach(TcpService::close);
       TcpService.shutdownGroup(sharedBoss);
       TcpService.shutdownGroup(sharedWorker);
@@ -256,6 +257,7 @@ public final class Bootstrap {
           }
 
           log.info("收到退出信号，正在关闭 ...");
+          gameContext.stopReturneeExitObservations();
           listeners.forEach(TcpService::close);
           TcpService.shutdownGroup(sharedBoss);
           TcpService.shutdownGroup(sharedWorker);

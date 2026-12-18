@@ -96,6 +96,31 @@ public final class GameContext implements AutoCloseable {
   private final CharacterTutorialDao tutorialDao;
   private final StageLicenseDao stageLicenseDao;
   private final SessionManager sessions = new SessionManager();
+  private final ReturneeExitObserver returneeExits;
+
+  public void observeReturneeLogin(Session session) {
+    if (returneeExits != null) {
+      returneeExits.accepted(session.id(), session.account());
+    }
+  }
+
+  public void observeReturneeSelection(Session session, long owner) {
+    if (returneeExits != null) {
+      returneeExits.selected(session.id(), owner);
+    }
+  }
+
+  public void observeReturneeExit(Session session) {
+    if (returneeExits != null) {
+      returneeExits.disconnected(session.id());
+    }
+  }
+
+  public void stopReturneeExitObservations() {
+    if (returneeExits != null) {
+      returneeExits.stopAccepting();
+    }
+  }
   private final OpcodeRegistry opcodes;
   private final FrameUidDao frameUids;
   private final InventoryDao inventories;
@@ -182,6 +207,7 @@ public final class GameContext implements AutoCloseable {
                 : FrameCodec.Mode.FRAMED,
             serverConfig.frameDumpLimit());
     this.loginFrames = new LoginBusinessFrames(this);
+    this.returneeExits = ReturneeExitObserver.create(serverConfig, inputDatabase);
   }
 
   public static GameContext create(ServerConfig serverConfig) {
@@ -917,6 +943,9 @@ public final class GameContext implements AutoCloseable {
       }
     }
     this.features.close();
+    if (returneeExits != null) {
+      returneeExits.close();
+    }
     this.database.close();
   }
 }

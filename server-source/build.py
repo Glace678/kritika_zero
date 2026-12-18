@@ -1,12 +1,20 @@
-"""Build all server classes from source; no original server.jar on classpath.
+"""【模块职责】编译独立服务端源码并原子发布 JAR，显式固定时基时按稳定顺序写归档。
+【上游入口与下游输出】命令行或冷演练传入构建目录；输出日志、类文件与可运行包，不链接原版 server.jar。
+【线程模型与不变量】单次调用拥有独立构建目录；所有成员写好后才替换目标，不支持多进程共用目录。
+【安全修改指南（供人类与轻量 AI 阅读）】保留原模式和无 JDK 的 ECJ 路径；同时测试资源删除、写入中断和跨时间构建。
+
+Build all server classes from source; no original server.jar on classpath.
 
 Supports Windows and Linux:
 - Uses JDK 21+ javac/jar when available (JAVA_HOME or PATH).
 - Falls back to Eclipse ECJ (ECJ_JAR env or tools/ecj*.jar) + Python zipfile
   so JRE-only Linux environments (e.g. Debian OpenJDK 21 JRE) can compile too.
+- An explicit SOURCE_DATE_EPOCH packages the same inputs with portable ZIP metadata.
+  Leaving it unset preserves both legacy backends and their checks.
 """
 
 import argparse
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import os
 import shutil
@@ -77,7 +85,49 @@ def pack_jar_python(out_dir: Path, target: Path, main_class: str):
                 zf.write(p, rel)
 
 
-def publish_jar(classes: Path, resources: Path, target: Path, jar_bin):
+def release_stamp(value):
+    """Use UTC, clip pre-1980 inputs to ZIP's epoch, encode the DOS format's two-second resolution."""
+    if value is None:
+        return None
+    if not 1 <= len(value) <= 10 or not value.isascii() or not value.isdecimal():
+        raise ValueError("SOURCE_DATE_EPOCH must contain decimal Unix seconds")
+    seconds = int(value)
+    if seconds > 4_354_819_199:
+        raise ValueError("SOURCE_DATE_EPOCH outside ZIP timestamp range")
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    moment = epoch + timedelta(seconds=max(seconds, 315_532_800) & ~1)
+    return moment.timetuple()[:6]
+
+
+def zip_identity(name, stamp, directory):
+    entry = zipfile.ZipInfo(name, date_time=stamp)
+    entry.create_system = 3
+    if directory:
+        entry.external_attr = (0o40755 << 16) | 0x10
+    else:
+        entry.external_attr = 0o100644 << 16
+        entry.compress_type = zipfile.ZIP_DEFLATED
+    return entry
+
+
+def stable_jar(stage, candidate, stamp):
+    """Same payload bytes, Python and zlib yield one compressed JAR regardless of host mtimes or umask."""
+    main = b"Manifest-Version: 1.0\r\nMain-Class: org.jfzr.ServerEntry\r\n\r\n"
+    with zipfile.ZipFile(candidate, "x") as archive:
+        archive.writestr(zip_identity("META-INF/", stamp, True), b"")
+        archive.writestr(zip_identity("META-INF/MANIFEST.MF", stamp, False), main)
+        for path in sorted(stage.rglob("*"), key=lambda item: item.relative_to(stage).as_posix()):
+            name = path.relative_to(stage).as_posix()
+            if name.upper() in {"META-INF", "META-INF/MANIFEST.MF"}:
+                continue
+            if path.is_dir():
+                archive.writestr(zip_identity(name + "/", stamp, True), b"")
+                continue
+            with path.open("rb") as source, archive.open(zip_identity(name, stamp, False), "w") as output:
+                shutil.copyfileobj(source, output, length=1 << 20)
+
+
+def publish_jar(classes: Path, resources: Path, target: Path, jar_bin, stamp=None):
     """Package this compile and the current resource tree; leave the previous JAR intact on failure."""
     with tempfile.TemporaryDirectory(prefix=".jar-stage-", dir=target.parent) as work:
         stage = Path(work) / "entries"
@@ -87,7 +137,9 @@ def publish_jar(classes: Path, resources: Path, target: Path, jar_bin):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(cls, dest)
         candidate = Path(work) / "candidate.jar"
-        if jar_bin:
+        if stamp is not None:
+            stable_jar(stage, candidate, stamp)
+        elif jar_bin:
             subprocess.run(
                 [
                     jar_bin,
@@ -185,6 +237,7 @@ def main():
     )
     cli = ap.parse_args()
 
+    stamp = release_stamp(os.environ.get("SOURCE_DATE_EPOCH"))
     build_dir = Path(cli.build_dir).resolve()
     out, files, args_file = prepare_compile_inputs(build_dir)
     cmd, javac = compiler_command(out, args_file)
@@ -197,7 +250,7 @@ def main():
 
     resources = ROOT / "src/main/resources"
     target = build_dir / "server.jar"
-    publish_jar(out, resources, target, find_jar(javac))
+    publish_jar(out, resources, target, find_jar(javac), stamp)
     # Keep the loose classpath for local tooling. It is not the source of packaged resources.
     shutil.copytree(resources, out, dirs_exist_ok=True)
 

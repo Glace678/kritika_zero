@@ -251,6 +251,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         clientSession.channel().close();
         return;
       }
+      this.ctx.observeReturneeLogin(clientSession);
     } else if (packet.opcode() == 46725) {
       clientSession.channel().close();
       return;
@@ -2946,11 +2947,13 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return;
     }
 
+    long observedOwner;
     {
       CharacterDao.Character currentCharacter =
           this.ctx.characters().findByLoginAndName(clientSession.account(), currentFirstWString);
       if (currentCharacter != null) {
         clientSession.selectCharacter(currentCharacter);
+        observedOwner = currentCharacter.accountId();
         this.ctx
             .classSkills()
             .ensureInitialSkills(
@@ -2996,6 +2999,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       }
 
       clientSession.pendingInventoryRestore(clientSession.characterId());
+      this.ctx.observeReturneeSelection(clientSession, observedOwner);
       if (clientSession.equipmentSnapshot() != null) {
         clientSession.equipmentPublishedRevision(clientSession.equipmentSnapshot().revision());
       }

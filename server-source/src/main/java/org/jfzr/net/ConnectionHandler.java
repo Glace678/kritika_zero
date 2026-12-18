@@ -287,6 +287,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       Session closing = this.session;
       this.disconnectDelivered = true;
       try {
+        this.ctx.observeReturneeExit(closing);
         if (this.handler instanceof StageHandler.DisconnectObserver observer) {
           observer.onDisconnect(closing);
         }
