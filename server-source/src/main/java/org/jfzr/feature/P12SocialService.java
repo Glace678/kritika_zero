@@ -54,6 +54,7 @@ public final class P12SocialService {
   public static final int OP_GUILD_EXPED_RECORD = 0x1E19;
   public static final int OP_GUILD_EXPED_MY_LIST = 0x2773;
   public static final int OP_GUILD_EXPED_MY_INFO = 0x6E65;
+  private static final int OP_GUILD_EXPED_TOP_RECORD = 0xD65A;
   public static final int OP_GUILD_STAGE_CLEAR_RANK = 0x7C10;
   public static final int OP_GUILD_WITHDRAW_SIEGE = 0x47C9;
   public static final int OP_GUILD_DISTRIBUTE_DIA = 0xDABA;
@@ -700,7 +701,10 @@ public final class P12SocialService {
     String mode = "GuildExpeditionSystem".equals(systemName) ? "EXPEDITION" : "COMPETITION";
     int score =
         opcode == OP_GUILD_COMP_RECORD || opcode == OP_GUILD_EXPED_RECORD ? 100 : 50;
-    stateDao.upsertGuildCompetition(characterId, mode, score, 1);
+    // 打开查询页不是远征结算。旧版应答格式与结果码保持不变；可靠排行另行核验。
+    if (!isExpeditionRead(systemName, opcode)) {
+      stateDao.upsertGuildCompetition(characterId, mode, score, 1);
+    }
     overrides.put("GuildName", "AetherGuild");
     overrides.put("GuildId", "AetherGuild");
     overrides.put("OidGuild", (long) Math.max(1, characterId));
@@ -718,6 +722,17 @@ public final class P12SocialService {
     } else if (opcode == OP_GUILD_UPDATE_AUTH) {
       stateDao.upsertProgressionState(characterId, "guild_authority_updated", "UPDATED", 1);
     }
+  }
+
+  private static boolean isExpeditionRead(String systemName, int opcode) {
+    if (!"GuildExpeditionSystem".equals(systemName)) {
+      return false;
+    }
+    return switch (opcode) {
+      case OP_GUILD_EXPED_RECORD, OP_GUILD_EXPED_MY_LIST,
+          OP_GUILD_EXPED_MY_INFO, OP_GUILD_EXPED_TOP_RECORD -> true;
+      default -> false;
+    };
   }
 
   private static void handlePvp(
