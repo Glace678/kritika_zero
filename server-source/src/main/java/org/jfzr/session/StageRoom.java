@@ -25,6 +25,7 @@ public final class StageRoom {
   private final StageWaveSerials waveSerials;
   private final StageCombatState combat;
   private VerifiedPracticeEntry.RoomProof practice;
+  private AuthoredPracticeScene authoredScene;
   private static final boolean OBSERVE = Boolean.getBoolean("jfzr.zenith.observeStage");
   private static final long SAMPLE_NANOS = 16_666_667L;
   private StageObservation observation;
@@ -155,6 +156,23 @@ public final class StageRoom {
   public void bindPractice(VerifiedPracticeEntry.RoomProof proof) {
     requireOwnerLane();
     practice = Objects.requireNonNull(proof);
+  }
+
+  public void scheduleAuthoredPractice(org.jfzr.physics.authored.PracticeSceneBackend backend) {
+    if (backend == null || !onOwnerLane() || !available()) {
+      return;
+    }
+    if (authoredScene == null) {
+      authoredScene = new AuthoredPracticeScene(this, owner);
+    }
+    authoredScene.paid(backend);
+  }
+
+  public AuthoredPracticeScene.View authoredPracticeView() {
+    if (authoredScene == null || !onOwnerLane() || !available()) {
+      return null;
+    }
+    return authoredScene.view();
   }
 
   public VerifiedPracticeEntry.RoomProof practice() {

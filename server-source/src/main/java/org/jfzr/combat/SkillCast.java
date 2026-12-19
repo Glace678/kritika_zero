@@ -496,6 +496,21 @@ public final class SkillCast {
     }
   }
 
+  public record PaidPractice(long castId, long startNanos, long endNanos) {}
+
+  public PaidPractice paidPractice(Session actor) {
+    if (practicePlan == null || actor != practiceOwner || !PracticeDoubleSlash.current(actor)
+        || actor.playerSerial() != castingSerial || !Objects.equals(practiceRun, actor.dungeonRunId())) {
+      return null;
+    }
+    if (actor.combatPlayerHp() == 0) {
+      return null;
+    }
+    var second = practicePlan.segments().getLast();
+    return new PaidPractice(contacts.getFirst().castId(), practiceStart + second.start(),
+        practiceStart + second.end());
+  }
+
   /** Only read following a successful start; this never consumes the first contact. */
   public Contact paidContact() {
     if (contacts.isEmpty()) {

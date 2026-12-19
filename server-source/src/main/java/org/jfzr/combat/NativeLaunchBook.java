@@ -91,6 +91,10 @@ public final class NativeLaunchBook {
         && root.equals(resources.toAbsolutePath().normalize()) && PracticeDoubleSlash.matches(owner, hash);
   }
 
+  public boolean verifiedPracticeTimeline() {
+    return practice.result() != null;
+  }
+
   PracticeDoubleSlash.Verified practiceDoubleSlash() {
     return practice.result();
   }

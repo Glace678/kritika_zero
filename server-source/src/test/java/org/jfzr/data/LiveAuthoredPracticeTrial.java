@@ -1,0 +1,280 @@
+package org.jfzr.data;
+
+import io.netty.bootstrap.Bootstrap;
+import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.DefaultEventLoop;
+import io.netty.channel.local.LocalAddress;
+import io.netty.channel.local.LocalChannel;
+import io.netty.channel.local.LocalServerChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Callable;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.game.GameContext;
+import org.jfzr.game.VerifiedPracticeEntry;
+import org.jfzr.handler.GameHandler;
+import org.jfzr.physics.authored.ScenePhysics.Face;
+import org.jfzr.physics.authored.ScenePhysics.Shard;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.StatusBundleCodec;
+import org.jfzr.session.AuthoredPracticeScene;
+import org.jfzr.session.Session;
+
+public final class LiveAuthoredPracticeTrial {
+  public static void main(String[] args) throws Exception {
+    Path source = Path.of(args[0]).toRealPath();
+    Path output = Path.of(args[1]).toRealPath();
+    Path original = Path.of(args[2]).toRealPath();
+    need("46f543883b09ebea2d2de9dfe7cb9350d66c265a71ecd413ccb2831642be865e"
+        .equals(org.jfzr.world.quest.QuestXmlCorpus.digest(source)), "unapproved empty-player projection");
+    need(!output.startsWith(original) && output.getFileName().toString().startsWith("owned-loop-"),
+        "output must be private scratch");
+    try (var entries = Files.list(output)) {
+      need(entries.findAny().isEmpty(), "fresh output only");
+    }
+    Path dbFile = Files.copy(source, output.resolve("test-only.db"));
+    System.setProperty("jfzr.db.path", dbFile.toString());
+    System.setProperty("jfzr.resource.root", original.toString());
+    System.setProperty("jfzr.frame.mode", "framed");
+    try (var db = new Database(dbFile.toString())) {
+      NormalPracticeCastTrial.setup(db, original);
+    }
+    var config = ServerConfig.load();
+    var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    try (var game = ctor.newInstance(config, new Database(dbFile.toString(), config.soloBalance()));
+        var transport = new OwnedTransport(game)) {
+      transport.exercise(args[3]);
+    }
+  }
+
+  private static final class OwnedTransport implements AutoCloseable {
+    final DefaultEventLoop owner = new DefaultEventLoop();
+    final DefaultEventLoop player = new DefaultEventLoop();
+    final BlockingQueue<Session> accepted = new LinkedBlockingQueue<>();
+    final BlockingQueue<Packet> replies = new LinkedBlockingQueue<>();
+    final Channel server;
+    final Channel client;
+    final Session session;
+    final GameContext game;
+
+    OwnedTransport(GameContext game) throws Exception {
+      this.game = game;
+      var address = LocalAddress.ANY;
+      var handler = new GameHandler(game);
+      server = new ServerBootstrap().group(owner).channel(LocalServerChannel.class)
+          .childHandler(new ChannelInitializer<LocalChannel>() {
+            @Override
+            public void initChannel(LocalChannel channel) throws Exception {
+              var seat = NormalPracticeCastTrial.seat(game, channel);
+              channel.pipeline().addLast(new ChannelInboundHandlerAdapter() {
+                @Override
+                public void channelRead(ChannelHandlerContext ctx, Object message) {
+                  handler.onPacket(seat, (Packet) message);
+                }
+
+                @Override
+                public void channelInactive(ChannelHandlerContext ctx) {
+                  handler.onDisconnect(seat);
+                }
+              });
+              accepted.add(seat);
+            }
+          }).bind(address).sync().channel();
+      client = new Bootstrap().group(player).channel(LocalChannel.class)
+          .handler(new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelRead(ChannelHandlerContext ctx, Object message) {
+              unpack((ByteBuf) message);
+            }
+          }).connect(server.localAddress()).sync().channel();
+      session = accepted.poll(10, TimeUnit.SECONDS);
+      need(session != null && session.channel().eventLoop() == owner && client.eventLoop() == player
+          && !owner.inEventLoop() && !player.inEventLoop(), "distinct real lanes");
+    }
+
+    private void unpack(ByteBuf buffer) {
+      try {
+        while (buffer.isReadable()) {
+          int size = buffer.readUnsignedShortLE();
+          buffer.readUnsignedShortLE();
+          int opcode = buffer.readUnsignedShortLE();
+          byte[] body = new byte[size - 6];
+          buffer.readBytes(body);
+          replies.add(new Packet(opcode, body));
+        }
+      } finally {
+        buffer.release();
+      }
+    }
+
+    private <T> T inspect(Callable<T> query) throws Exception {
+      return owner.submit(() -> {
+        need(owner.inEventLoop() && !player.inEventLoop(), "off owner lane");
+        return query.call();
+      }).get(5, TimeUnit.SECONDS);
+    }
+
+    void exercise(String mode) throws Exception {
+      send(NormalPracticeCastTrial.start(false));
+      waitFor(0x8D99);
+      send(new Packet(0xFE97, new PacketWriter().u32(0x4ACF6D32).toByteArray()));
+      waitFor(0x1DD9);
+      waitFor(0x9F65);
+      var room = inspect(session::stageRoom);
+      long epoch = inspect(() -> room.combat().settlementEpoch());
+      String run = inspect(session::dungeonRunId);
+      need(VerifiedPracticeEntry.currentPose(session) == null, "practice proof leaked off owner lane");
+      var pose = inspect(() -> VerifiedPracticeEntry.currentPose(session));
+      need(pose != null && inspect(room::authoredPracticeView) == null, "premature output");
+      var footprint = footprint();
+      send(new Packet(0xA99E, NormalPracticeCastTrial.ordinaryCastBody()));
+      var debit = waitForDebit();
+      need(debit.serial() == session.playerSerial()
+          && debit.values().get(StatusBundleCodec.statusKey("Mp")) == 178, "real owner debit");
+      var paid = inspect(() -> room.combat().paidPractice(session, pose));
+      need(paid != null && paid.endNanos() - paid.startNanos() == 100_000_000L
+          && System.nanoTime() < paid.startNanos(), "wrong paid timeline");
+      need(inspect(room::authoredPracticeView) == null, "view before second window");
+      if (mode.equals("disconnect")) {
+        client.close().sync();
+        long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300);
+        while (inspect(session::stageRoom) == room && System.nanoTime() < end) {
+          Thread.sleep(5);
+        }
+        need(inspect(session::stageRoom) != room && System.nanoTime() < paid.startNanos(),
+            "disconnect not observed before activation");
+      }
+      var view = waitForView(room, paid.endNanos() + 100_000_000L);
+      double error = 0;
+      if (mode.equals("live")) {
+        error = verifyView(view, paid.castId());
+        need(inspect(room::authoredPracticeView) == view && inspect(() -> room.combat().settlementEpoch()) == epoch
+            && run.equals(inspect(session::dungeonRunId)), "snapshot replaced, stale epoch, or wrong run");
+      } else {
+        need(view == null && inspect(room::authoredPracticeView) == null, "control published geometry");
+      }
+      need(room.authoredPracticeView() == null && inspect(() -> room.combat().aliveSerials().length) == 0
+          && footprint().equals(footprint), "foreign-lane view, NPC mutation, or persisted rewards");
+      String totals = "pid=%d mode=%s cast=%d epoch=%d paid=12 mp=178 "
+          + "shards=%d npc=0 dbUnchanged=true volumeError=%.12e%n";
+      System.out.printf(Locale.ROOT, totals, ProcessHandle.current().pid(), mode, paid.castId(), epoch,
+          view == null ? 0 : view.localGeometry().shards().size(), error);
+    }
+
+    private AuthoredPracticeScene.View waitForView(org.jfzr.session.StageRoom room, long until) throws Exception {
+      do {
+        var view = inspect(room::authoredPracticeView);
+        if (view != null) {
+          return view;
+        }
+        Thread.sleep(8);
+      } while (System.nanoTime() < until);
+      return null;
+    }
+
+    private double verifyView(AuthoredPracticeScene.View view, long cast) {
+      need(view != null && view.castId() == cast && view.localGeometry().shards().size() == 20,
+          "missing correct 20-piece outcome");
+      double totalVolume = 0;
+      for (var shard : view.localGeometry().shards()) {
+        var edges = new HashMap<Long, Integer>();
+        double signedVolume = 0;
+        for (var face : shard.faces()) {
+          var ix = new int[] {face.a(), face.b(), face.c()};
+          for (int k = 0; k < 3; k++) {
+            int a = ix[k];
+            int b = ix[(k + 1) % 3];
+            need(a >= 0 && b >= 0 && a != b && a < shard.points().size() && b < shard.points().size(),
+                "invalid face");
+            long edge = ((long) Math.min(a, b) << 32) | Math.max(a, b);
+            edges.merge(edge, 1, Integer::sum);
+          }
+          signedVolume += determinant(shard, face) / 6;
+        }
+        need(!edges.isEmpty() && edges.values().stream().allMatch(count -> count == 2), "nonclosed shard");
+        need(Double.isFinite(signedVolume) && signedVolume > 0, "nonpositive oriented piece volume");
+        totalVolume += signedVolume;
+      }
+      double expected = 8 * .37 * .71 * .31;
+      double error = Math.abs(totalVolume - expected) / expected;
+      need(error < 1e-5, "owned native result volume mismatch");
+      return error;
+    }
+
+    private double determinant(Shard shard, Face face) {
+      var a = shard.points().get(face.a());
+      var b = shard.points().get(face.b());
+      var c = shard.points().get(face.c());
+      return a.x() * (b.y() * c.z() - b.z() * c.y())
+          + a.y() * (b.z() * c.x() - b.x() * c.z())
+          + a.z() * (b.x() * c.y() - b.y() * c.x());
+    }
+
+    private String footprint() throws Exception {
+      String text = "SELECT (SELECT count(*) FROM character_inventory), "
+          + "(SELECT gold FROM game_character WHERE id=?)";
+      try (var db = game.database().open(); var sql = db.prepareStatement(text)) {
+        sql.setInt(1, session.characterId());
+        try (var rs = sql.executeQuery()) {
+          need(rs.next(), "no isolated wallet");
+          return rs.getLong(1) + ":" + rs.getLong(2);
+        }
+      }
+    }
+
+    private void send(Packet packet) throws Exception {
+      client.writeAndFlush(packet).sync();
+    }
+
+    private StatusBundleCodec.Bundle waitForDebit() throws Exception {
+      long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+      while (System.nanoTime() < until) {
+        var packet = replies.poll(15, TimeUnit.MILLISECONDS);
+        if (packet != null && packet.opcode() == 0x221A) {
+          var bundle = StatusBundleCodec.parse(packet.body());
+          if (bundle.values().containsKey(StatusBundleCodec.statusKey("Mp"))) {
+            return bundle;
+          }
+        }
+      }
+      throw new AssertionError("no authoritative MP status frame");
+    }
+
+    private Packet waitFor(int opcode) throws Exception {
+      long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+      do {
+        var packet = replies.poll(15, TimeUnit.MILLISECONDS);
+        if (packet != null && packet.opcode() == opcode) {
+          return packet;
+        }
+      } while (System.nanoTime() < until);
+      throw new AssertionError(String.format("missing normal response 0x%04X", opcode));
+    }
+
+    @Override
+    public void close() throws Exception {
+      client.close().sync();
+      server.close().sync();
+      player.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+      owner.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  private static void need(boolean passed, String reason) {
+    if (!passed) {
+      throw new AssertionError(reason);
+    }
+  }
+}

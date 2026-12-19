@@ -61,7 +61,7 @@ public final class NormalPracticeCastTrial {
     }
   }
 
-  private static void setup(Database database, Path original) throws Exception {
+  static void setup(Database database, Path original) throws Exception {
     database.applySchema();
     try (var connection = database.open(); var statement = connection.createStatement()) {
       statement.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT");
@@ -110,7 +110,7 @@ public final class NormalPracticeCastTrial {
     org.jfzr.feature.FeatureSchema.apply(database);
   }
 
-  private static Session seat(GameContext game, EmbeddedChannel channel) throws Exception {
+  static Session seat(GameContext game, io.netty.channel.Channel channel) throws Exception {
     var account = game.accounts().findOrCreate("owned-restart-test", "");
     var role = game.characters().create(account.id(), 0, "RestartProof", 28);
     try (var db = game.database().open();
@@ -132,7 +132,7 @@ public final class NormalPracticeCastTrial {
     return session;
   }
 
-  private static Packet start(boolean restart) {
+  static Packet start(boolean restart) {
     return new Packet(0xD20F, new PacketWriter().u32(ItemHash.of(TARGET)).u32(1).u8(0)
         .bytes(RoleListBuilder.wstr("")).u8(restart ? 1 : 0).u8(0).u8(0).u8(0).u32(0).u32(0).toByteArray());
   }
@@ -229,7 +229,7 @@ public final class NormalPracticeCastTrial {
     }
   }
 
-  private static byte[] ordinaryCastBody() {
+  static byte[] ordinaryCastBody() {
     byte[] payload = new PacketWriter().u32(ItemHash.of("F_DoubleSlash")).fieldTag("Param")
         .u16(org.jfzr.protocol.Phase8EconomyCodec.MAP_TAG).u32(0).u16(0).f32(0).u8(40).toByteArray();
     var full = java.nio.ByteBuffer.allocate(6 + payload.length + 2).order(java.nio.ByteOrder.LITTLE_ENDIAN);

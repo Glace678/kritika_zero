@@ -122,6 +122,14 @@ public final class StageCombatState {
     }
   }
 
+  public synchronized org.jfzr.combat.SkillCast.PaidPractice paidPractice(
+      Session owner, org.jfzr.game.VerifiedPracticeEntry.Pose origin) {
+    if (origin == null || !geometry.stillAtPracticeOrigin(origin)) {
+      return null;
+    }
+    return casts.paidPractice(owner);
+  }
+
   public synchronized boolean useSkill(Session clientSession, byte[] body) {
     return useSkill(clientSession, body, null, null, null);
   }

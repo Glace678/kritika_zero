@@ -518,6 +518,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
               org.jfzr.protocol.StatusBundleCodec.build(
                   clientSession.playerSerial(),
                   java.util.Map.of("Mp", clientSession.combatPlayerMp()))));
+      if (ctx.authoredPractice() != null) {
+        clientSession.stageRoom().scheduleAuthoredPractice(ctx.authoredPractice());
+      }
     }
   }
 

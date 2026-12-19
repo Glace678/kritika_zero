@@ -122,6 +122,12 @@ public final class EncounterGeometry {
     }
   }
 
+  public boolean stillAtPracticeOrigin(org.jfzr.game.VerifiedPracticeEntry.Pose origin) {
+    return player == null || accepted == 0
+        || (player.x == origin.x() && player.z == origin.z() && playerHeight == origin.y()
+            && player.dx == origin.dx() && player.dz == origin.dz());
+  }
+
   public org.jfzr.physics.Vec acceptedPosition(long now) {
     return player != null && accepted == now
         ? new org.jfzr.physics.Vec(player.x, playerHeight, player.z)
