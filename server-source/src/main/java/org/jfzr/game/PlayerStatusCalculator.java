@@ -71,6 +71,7 @@ public final class PlayerStatusCalculator {
       String equipment,
       String formula,
       int honorSteps,
+      boolean zenithGrowth,
       org.jfzr.feature.Phase3Gear.Revision state) {}
 
   private record Cached(CacheKey key, Result result) {}
@@ -130,6 +131,7 @@ public final class PlayerStatusCalculator {
               ? org.jfzr.feature.Phase3Gear.revision(db, equipmentSnapshot.characterId())
               : null;
       int honorSteps = ZenithWeaponCurve.steps(db.solo(), equipmentSnapshot);
+      boolean growth = ZenithGrowth.enabled(db.solo());
       var ck =
           new CacheKey(
               calculateKey,
@@ -137,6 +139,7 @@ public final class PlayerStatusCalculator {
               equipmentSnapshot.revision(),
               currentFormula.version(),
               honorSteps,
+              growth,
               rev);
       var last = cached.get(equipmentSnapshot.characterId());
       if (rev != null && last != null && last.key.equals(ck)) {
@@ -144,7 +147,7 @@ public final class PlayerStatusCalculator {
       }
       var answer =
           assembleStatus(
-              calculateKey, calculateIndex, equipmentSnapshot, currentFormula, available, honorSteps);
+              calculateKey, calculateIndex, equipmentSnapshot, currentFormula, available, honorSteps, growth);
       if (rev != null
           && rev.equals(
               org.jfzr.feature.Phase3Gear.revision(db, equipmentSnapshot.characterId()))) {
@@ -167,7 +170,8 @@ public final class PlayerStatusCalculator {
       EquipmentSnapshot equipmentSnapshot,
       Formula currentFormula,
       boolean available,
-      int honorSteps)
+      int honorSteps,
+      boolean zenithGrowth)
       throws Exception {
     if (catalogMetadata == null) {
       catalogMetadata = java.util.Collections.unmodifiableMap(this.readMetadata());
@@ -189,6 +193,9 @@ public final class PlayerStatusCalculator {
         initializeStatusKeys(sortedLookup, lookup, localLookup, vipEffectsDao, equipmentSnapshot);
 
     applyFormulaDefaults(sortedLookup, currentFormula);
+    if (zenithGrowth) {
+      applyZenithBase(sortedLookup, currentFormula, calculateIndex);
+    }
 
     for (EquipmentSnapshot.Item currentItem : equipmentSnapshot.items()) {
       int primaryRank = ZenithWeaponCurve.primaryRank(currentItem, honorSteps);
@@ -215,6 +222,31 @@ public final class PlayerStatusCalculator {
             + currentSortedLookup;
     return new PlayerStatusCalculator.Result(
         currentSortedLookup, digest(text5.getBytes(StandardCharsets.UTF_8)));
+  }
+
+  private static void applyZenithBase(Map<String, Double> stats, Formula formula, int level) {
+    Map<String, Growth> standard = formula.classes().get("DEFAULT");
+    if (standard == null) {
+      throw new IllegalStateException("Zenith growth requires the original DEFAULT anchors");
+    }
+    var baseline = ZenithGrowth.at(level);
+    replaceStandardBase(stats, standard, "AttackPower", baseline.attack(), level);
+    replaceStandardBase(stats, standard, "MaxHp", baseline.hp(), level);
+  }
+
+  private static void replaceStandardBase(
+      Map<String, Double> stats, Map<String, Growth> standard, String key, long anchor, int level) {
+    Growth legacyBase = standard.get(key);
+    Double playerBase = stats.get(key);
+    if (legacyBase == null || playerBase == null) {
+      throw new IllegalStateException("Missing original growth entry " + key);
+    }
+    double original = legacyBase.basis() + legacyBase.increment() * (double) (level - 1);
+    double shifted = anchor + (playerBase - original);
+    if (!Double.isFinite(shifted) || shifted <= 0) {
+      throw new IllegalStateException("Invalid shifted growth entry " + key);
+    }
+    stats.put(key, shifted);
   }
 
   private void applyHonorBand(Map<String, Double> stats, int steps) {
