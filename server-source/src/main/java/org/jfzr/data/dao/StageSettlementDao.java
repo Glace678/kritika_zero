@@ -21,6 +21,8 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.random.RandomGenerator;
 import org.jfzr.balance.StageLedger;
+import org.jfzr.economy.zenith.StageGoldJournal;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.data.Database;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
@@ -914,6 +916,10 @@ public final class StageSettlementDao {
         extra.cash(),
         extra.bound(),
         bridge);
+    if (db.solo().enabled() && UnifiedGameLedgerRepository.enabled() && identifier > 0) {
+      StageGoldJournal.record(
+          connection, claimId, claimKey, walletBefore.gold(), walletAfter.gold(), identifier);
+    }
     var xpAfter = CharacterProgressionDao.state(connection, claimId);
     var xp =
         new CharacterProgressionDao.Change(
