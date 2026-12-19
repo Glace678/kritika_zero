@@ -440,7 +440,7 @@ public final class StageBusinessFrames {
       try (Connection connection = this.context.database().open()) {
         actions = this.context.stageInfos().scriptedActions(connection, currentStage, currentSector);
         List<SdbSectorReader.Pop> popList =
-            context.stageInfos().verifiedInitial(connection, currentStage, currentSector);
+            context.stageInfos().preparedInitial(connection, currentStage, currentSector);
         clientSession.baseNpcIds(popList.stream().map(SdbSectorReader.Pop::npcId).toList());
         clientSession.combatBossSector(
             this.context.stageInfos().bossSector(currentStage, currentSector));

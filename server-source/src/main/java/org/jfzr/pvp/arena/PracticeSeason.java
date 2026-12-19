@@ -28,7 +28,8 @@ public final class PracticeSeason {
   private final Set<String> finished = new HashSet<>();
   private final Map<Long, PracticeRating> ratings = new HashMap<>();
 
-  private record Verdict(long first, long second, int hpA, int hpB, String digest) {}
+  private record Verdict(
+      long first, long second, int hpA, int hpB, String digest, PracticeStyle left, PracticeStyle right) {}
 
   private static MessageDigest sha() {
     try {
@@ -44,7 +45,7 @@ public final class PracticeSeason {
     }
   }
 
-  private static Verdict replay(DataInputStream source) throws IOException {
+  private static Verdict replay(DataInputStream source, boolean style) throws IOException {
     long first = source.readLong();
     long second = source.readLong();
     int ticks = source.readInt();
@@ -52,6 +53,12 @@ public final class PracticeSeason {
     byte[] expected = new byte[32];
     source.readFully(expected);
     DuelTimeline room = new DuelTimeline(first, second);
+    PracticeStyle left = null;
+    PracticeStyle right = null;
+    if (style) {
+      left = new PracticeStyle();
+      right = new PracticeStyle();
+    }
     MessageDigest series = sha();
     MessageDigest single = sha();
     byte[] frame = new byte[DuelTimeline.BYTES];
@@ -59,11 +66,14 @@ public final class PracticeSeason {
       require(room.advance(source.readInt(), source.readInt()), "invalid input or tick");
       require(room.snapshot(frame, 0) == frame.length, "short frame");
       series.update(single.digest(frame));
+      if (style) {
+        room.observeStyle(left, right);
+      }
     }
     byte[] digest = series.digest();
     require(MessageDigest.isEqual(digest, expected), "the two implementations diverged");
     return new Verdict(first, second, room.health(first), room.health(second),
-        HexFormat.of().formatHex(digest));
+        HexFormat.of().formatHex(digest), left, right);
   }
 
   private static Result result(int ours, int theirs) {
@@ -89,6 +99,10 @@ public final class PracticeSeason {
     lines.append(game.digest);
     append(lines, game.first, game.hpA, left);
     append(lines, game.second, game.hpB, right);
+    if (game.left != null && game.right != null) {
+      lines.append('\t').append(game.left.report());
+      lines.append('\t').append(game.right.report());
+    }
     lines.append('\n');
   }
 
@@ -97,7 +111,8 @@ public final class PracticeSeason {
       AdaptivePractice.run(args[1], args[2]);
       return;
     }
-    require(args.length == 0, "binary input is read from stdin");
+    boolean style = args.length == 1 && "--style-director".equals(args[0]);
+    require(args.length == 0 || style, "binary input is read from stdin");
     DataInputStream source = new DataInputStream(new BufferedInputStream(System.in));
     require(source.readInt() == MARKER, "bad season header");
     int games = source.readInt();
@@ -105,7 +120,7 @@ public final class PracticeSeason {
     PracticeSeason season = new PracticeSeason();
     StringBuilder lines = new StringBuilder();
     for (int i = 0; i < games; i++) {
-      season.settle(replay(source), lines);
+      season.settle(replay(source, style), lines);
     }
     require(source.read() < 0, "unread season data");
     System.out.print(lines);

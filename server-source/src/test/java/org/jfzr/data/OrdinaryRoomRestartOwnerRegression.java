@@ -149,6 +149,7 @@ public final class OrdinaryRoomRestartOwnerRegression {
       need(channel.eventLoop() != peer.eventLoop(), "observer reused owner");
       var trial = new Trial(new GameHandler(game), session, inbox);
       trial.run();
+      assertPreparedWithoutStaticRead(game);
     } finally {
       if (peer != null) {
         peer.close().sync();
@@ -159,6 +160,19 @@ public final class OrdinaryRoomRestartOwnerRegression {
       owner.shutdownGracefully(0, 5, TimeUnit.SECONDS).sync();
       observer.shutdownGracefully(0, 5, TimeUnit.SECONDS).sync();
     }
+  }
+
+  private static void assertPreparedWithoutStaticRead(GameContext game) throws Exception {
+    // Both ordinary loads above went through GameHandler. A closed connection catches a static cache miss.
+    var unavailable = game.database().open();
+    unavailable.close();
+    var prepared = game.stageInfos().preparedInitial(unavailable, "Ep01Stage01", "Sector01");
+    try (var connection = game.database().open()) {
+      need(prepared.equals(game.stageInfos().verifiedInitial(connection, "Ep01Stage01", "Sector01")),
+          "reused immutable layout differs from the independently verified source");
+    }
+    need(prepared == game.stageInfos().preparedInitial(unavailable, "Ep01Stage01", "Sector01"),
+        "validated layout wasn't reused");
   }
 
   private static Session seat(GameContext game, Channel channel) {

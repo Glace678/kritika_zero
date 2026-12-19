@@ -31,9 +31,10 @@ import org.jfzr.world.stage.UniversalStageCatalog;
 public final class StageInfoDao {
   private final Database db;
   private final WaveSpawner.View waveView;
-  private record ActionScope(String stage, String sector) {}
+  private record SectorScope(String stage, String sector) {}
 
-  private final Map<ActionScope, StageActionCatalog> actions = new ConcurrentHashMap<>();
+  private final Map<SectorScope, StageActionCatalog> actions = new ConcurrentHashMap<>();
+  private final Map<SectorScope, List<SdbSectorReader.Pop>> initialLayouts = new ConcurrentHashMap<>();
   private volatile StageExplorationGuard.RouteBook exploration;
   private volatile Map<String, StartGeometry> startingPositions;
   private static final String START_GEOMETRY = """
@@ -124,13 +125,36 @@ public final class StageInfoDao {
   }
 
   public StageActionCatalog scriptedActions(Connection connection, String stage, String sector) {
-    return actions.computeIfAbsent(new ActionScope(stage, sector), scope -> {
+    return actions.computeIfAbsent(new SectorScope(stage, sector), scope -> {
       try {
         return StageActionCatalog.compileSector(connection, catalog(), scope.stage(), scope.sector());
       } catch (Exception failure) {
         throw new IllegalStateException("Cannot verify scripted stage objects: " + stage + "/" + sector, failure);
       }
     });
+  }
+
+  /**
+   * 只复用本进程已与 SQLite 静态表逐项比对的有源布阵；不缓存角色、生命、掉落或关卡世代。
+   * 配表导入是独立进程操作；重载时新 GameContext 使用新 DAO，不沿用旧布阵。
+   */
+  public List<SdbSectorReader.Pop> preparedInitial(Connection connection, String stage, String sector) {
+    if (Boolean.getBoolean("jfzr.p14.stageSqlFallback")) {
+      return verifiedInitial(connection, stage, sector);
+    }
+    var scope = new SectorScope(stage, sector);
+    var prepared = initialLayouts.get(scope);
+    if (prepared != null) {
+      return prepared;
+    }
+    var graph = catalog().stage(stage);
+    if (graph == null || !graph.sectors().containsKey(sector)) {
+      return verifiedInitial(connection, stage, sector);
+    }
+
+    var verified = verifiedInitial(connection, stage, sector);
+    var prior = initialLayouts.putIfAbsent(scope, verified);
+    return prior == null ? verified : prior;
   }
 
   /** 0xF704 只携带序号；数据库场景和客户端序列必须逐一相符，不能在错位时继续生成。 */

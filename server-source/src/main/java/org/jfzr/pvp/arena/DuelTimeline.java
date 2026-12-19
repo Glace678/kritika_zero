@@ -65,6 +65,12 @@ public final class DuelTimeline {
     throw new IllegalArgumentException("unknown practice seat");
   }
 
+  void observeStyle(PracticeStyle left, PracticeStyle right) {
+    DuelFrame frame = slot(current);
+    left.observe(current, frame.left.state[EVENT]);
+    right.observe(current, frame.right.state[EVENT]);
+  }
+
   public int snapshot(byte[] dst, int offset) {
     return history(current, dst, offset);
   }
