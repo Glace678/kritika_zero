@@ -127,7 +127,7 @@ public final class JemGuideTrial {
     }
   }
 
-  private static void installOriginalRules(Database db, Path source) throws Exception {
+  static void installOriginalRules(Database db, Path source) throws Exception {
     Path dir = source.resolve("Common/Database");
     Path qa = dir.resolve("Quest/Quest_CN.xml");
     need("83b7716864d2d9d571e4641b6050037bd5e1d8ea1fbbc5a9e873d0f98ecaf87e"

@@ -126,7 +126,27 @@ public final class StageCombatState {
     return physics;
   }
 
-  public synchronized void observeMotion(Session clientSession, Packet packet) {
+  public void observeMotion(Session clientSession, Packet packet) {
+    if (!detached) {
+      requireLiveGeometryOwner(clientSession);
+      recordMotion(clientSession, packet);
+      return;
+    }
+    synchronized (this) {
+      recordMotion(clientSession, packet);
+    }
+  }
+
+  private void requireLiveGeometryOwner(Session clientSession) {
+    if (!detached) {
+      monsterHealth.requireOwner();
+      if (clientSession == null || clientSession.stageRoom().combat() != this) {
+        throw new IllegalStateException("Room geometry requires the current room session");
+      }
+    }
+  }
+
+  private void recordMotion(Session clientSession, Packet packet) {
     long now = System.nanoTime();
     geometry.observe(clientSession, packet, now);
     if (!physics.enabled()) {
@@ -146,6 +166,7 @@ public final class StageCombatState {
 
   public synchronized org.jfzr.combat.SkillCast.PaidPractice paidPractice(
       Session owner, org.jfzr.game.VerifiedPracticeEntry.Pose origin) {
+    requireLiveGeometryOwner(owner);
     if (origin == null || !geometry.stillAtPracticeOrigin(origin)) {
       return null;
     }
@@ -262,6 +283,7 @@ public final class StageCombatState {
       int stageLevel,
       int level,
       String difficulty) {
+    requireLiveGeometryOwner(clientSession);
     roleLevel = Math.max(1, level);
     if (formulas != null
         && java.util.Objects.equals(boundRun, clientSession.dungeonRunId())
