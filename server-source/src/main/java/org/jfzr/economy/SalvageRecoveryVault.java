@@ -70,10 +70,13 @@ public final class SalvageRecoveryVault {
 
   private static List<Offer> offers(Connection connection, long owner) throws SQLException {
     var out = new ArrayList<Offer>();
-    try (var read = connection.prepareStatement("""
-        SELECT ticket,item_id,enhance_level,fee FROM p14_salvage_recovery
-        WHERE character_id=? ORDER BY ticket DESC LIMIT 64
-        """)) {
+    String kind = "";
+    if (MerchantRecoveryVault.exists(connection)) {
+      kind = " AND NOT EXISTS(SELECT 1 FROM p14_merchant_recovery m WHERE m.ticket=v.ticket)";
+    }
+    String sql = "SELECT ticket,item_id,enhance_level,fee FROM p14_salvage_recovery v"
+        + " WHERE character_id=?" + kind + " ORDER BY ticket DESC LIMIT 64";
+    try (var read = connection.prepareStatement(sql)) {
       read.setLong(1, owner);
       try (var rows = read.executeQuery()) {
         while (rows.next()) {
@@ -103,6 +106,9 @@ public final class SalvageRecoveryVault {
       throw new IllegalArgumentException("No collected salvage recovery");
     }
     SalvageVaultSnapshot.verifySchema(connection);
+    if (MerchantRecoveryVault.isMerchant(connection, id)) {
+      throw new IllegalArgumentException("Merchant recovery needs its matching purchase");
+    }
     var ticket = SalvageVaultSnapshot.stored(connection, owner, id);
     SalvageVaultSnapshot.checkDestination(connection, ticket);
     String request = "salvage-return:" + owner + ":" + id;

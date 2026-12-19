@@ -119,6 +119,10 @@ public final class BuyBackService {
         db,
         connection -> {
           Sale sale = readSale(connection, owner, vendor, ticket);
+          var linked = MerchantRecoveryVault.restoreAdvertised(connection, db, owner, vendor, ticket);
+          if (linked != null) {
+            return snapshot.capture(connection, linked);
+          }
           checkLimits(connection, owner, ticket, sale.count());
           int slot = selectDestinationSlot(connection, owner, sale.tab(), sale.preferred());
           long wallet = EconomyTransaction.gold(connection, owner, -sale.price());

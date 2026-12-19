@@ -10,6 +10,7 @@ import java.util.*;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.MerchantRecoveryVault;
 import org.jfzr.feature.*;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
@@ -240,11 +241,14 @@ public final class TownShopSync {
 
         long instance = rows2.getLong(1);
         int count = rows2.getInt(2);
-        wallet = Math.addExact(wallet, Math.multiplyExact(price, n));
+        long proceeds = Math.multiplyExact(price, n);
+        wallet = Math.addExact(wallet, proceeds);
         if (wallet > Integer.MAX_VALUE) {
           throw new IllegalArgumentException("Native gold bound");
         }
 
+        var intent = new MerchantRecoveryVault.SaleIntent(id, vendor, instance, n, proceeds);
+        var recovery = MerchantRecoveryVault.capture(connection, db, intent);
         long sale =
             org.jfzr.economy.BuyBackService.remember(connection, id, vendor, instance, n, price);
         if (db.solo().enabled()) {
@@ -252,6 +256,7 @@ public final class TownShopSync {
         }
 
         updateSoldInventory(connection, id, n, instance, count);
+        MerchantRecoveryVault.settle(connection, recovery, sale, wallet);
         return wallet;
       }
     }
