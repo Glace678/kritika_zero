@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.physics.navigation.ExpandedExplorationNav;
 import org.jfzr.protocol.SdbSectorReader;
@@ -30,7 +31,9 @@ import org.jfzr.world.stage.UniversalStageCatalog;
 public final class StageInfoDao {
   private final Database db;
   private final WaveSpawner.View waveView;
-  private volatile StageActionCatalog actions;
+  private record ActionScope(String stage, String sector) {}
+
+  private final Map<ActionScope, StageActionCatalog> actions = new ConcurrentHashMap<>();
   private volatile StageExplorationGuard.RouteBook exploration;
   private volatile Map<String, StartGeometry> startingPositions;
   private static final String START_GEOMETRY = """
@@ -120,18 +123,14 @@ public final class StageInfoDao {
     return reviewed.routeFromSpawn(stage, sector, map, x, z);
   }
 
-  public StageActionCatalog scriptedActions(Connection connection) {
-    StageActionCatalog found = actions;
-    if (found != null) {
-      return found;
-    }
-    try {
-      found = StageActionCatalog.compile(connection, catalog());
-      actions = found;
-      return found;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Cannot verify scripted stage objects", failure);
-    }
+  public StageActionCatalog scriptedActions(Connection connection, String stage, String sector) {
+    return actions.computeIfAbsent(new ActionScope(stage, sector), scope -> {
+      try {
+        return StageActionCatalog.compileSector(connection, catalog(), scope.stage(), scope.sector());
+      } catch (Exception failure) {
+        throw new IllegalStateException("Cannot verify scripted stage objects: " + stage + "/" + sector, failure);
+      }
+    });
   }
 
   /** 0xF704 只携带序号；数据库场景和客户端序列必须逐一相符，不能在错位时继续生成。 */

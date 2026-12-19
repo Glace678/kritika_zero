@@ -10,6 +10,7 @@ import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -76,6 +77,81 @@ public final class StageActionCatalog {
       }
     }
     var witness = StageActionWitness.check(db, stages.references().actionList(), programs);
+    return new StageActionCatalog(programs, witness);
+  }
+
+  public static StageActionCatalog compileSector(
+      Connection db, UniversalStageCatalog stages, String stageId, String sectorId) throws Exception {
+    var stage = stages.stage(stageId);
+    var area = stage == null ? null : stage.sectors().get(sectorId);
+    if (area == null || area.triggers().isEmpty()) {
+      return empty();
+    }
+    var targets = new HashSet<String>();
+    for (var trigger : area.triggers().values()) {
+      String name = trigger.condition().destroyed();
+      if (name != null && !name.isBlank() && !stage.defendedObjects().containsKey(name)) {
+        targets.add(name);
+      }
+    }
+    if (targets.isEmpty()) {
+      return empty();
+    }
+    var owners = sectorOwners(db, stages, targets);
+    return verifySector(db, stages, stage, area, owners);
+  }
+
+  private static StageActionCatalog empty() {
+    return new StageActionCatalog(Map.of(), new StageActionWitness.Results(0, 0, 0));
+  }
+
+  private static Map<String, String> sectorOwners(
+      Connection db, UniversalStageCatalog stages, Set<String> targets) throws Exception {
+    var owners = new HashMap<String, String>();
+    String sql = "SELECT ActionListId,RaceId,Ignorable,AiScript FROM Npc WHERE Id=?";
+    try (var query = db.prepareStatement(sql)) {
+      for (String target : targets) {
+        String actionList = eligibleOwner(query, target);
+        if (actionList != null) {
+          owners.put(target, actionList);
+        }
+      }
+    }
+    Path manifest = stages.root().resolve("Common/Database/ActionList.xml");
+    if (owners.isEmpty() || !Files.isRegularFile(manifest)) {
+      return Map.of();
+    }
+    var sources = sources(manifest);
+    owners.replaceAll((npc, actionList) -> sources.get(actionList));
+    owners.values().removeIf(source -> source == null || source.isEmpty());
+    return owners;
+  }
+
+  private static String eligibleOwner(PreparedStatement query, String target) throws SQLException {
+    query.setString(1, target);
+    try (var rows = query.executeQuery()) {
+      if (!rows.next() || !"Destructibleobject".equals(rows.getString(2))
+          || !"true".equalsIgnoreCase(rows.getString(3)) || !"AI_Object".equals(rows.getString(4))) {
+        return null;
+      }
+      String actionList = rows.getString(1);
+      return rows.next() ? null : actionList;
+    }
+  }
+
+  private static StageActionCatalog verifySector(
+      Connection db, UniversalStageCatalog stages, StageGraph stage, StageGraph.Sector area,
+      Map<String, String> owners) throws SQLException {
+    if (owners.isEmpty()) {
+      return empty();
+    }
+    var programs = new HashMap<Key, Program>();
+    compileArea(db, stage, area, owners.keySet(), owners, programs);
+    Path nativeActions = stages.references().actionList();
+    if (programs.isEmpty() || nativeActions == null || !Files.isRegularFile(nativeActions)) {
+      return empty();
+    }
+    var witness = StageActionWitness.check(db, nativeActions, programs);
     return new StageActionCatalog(programs, witness);
   }
 

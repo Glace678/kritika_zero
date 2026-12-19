@@ -438,7 +438,7 @@ public final class StageBusinessFrames {
       List<Packet> currentEntries;
       org.jfzr.world.stage.StageActionCatalog actions;
       try (Connection connection = this.context.database().open()) {
-        actions = this.context.stageInfos().scriptedActions(connection);
+        actions = this.context.stageInfos().scriptedActions(connection, currentStage, currentSector);
         List<SdbSectorReader.Pop> popList =
             context.stageInfos().verifiedInitial(connection, currentStage, currentSector);
         clientSession.baseNpcIds(popList.stream().map(SdbSectorReader.Pop::npcId).toList());
