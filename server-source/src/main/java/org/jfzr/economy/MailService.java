@@ -1,6 +1,6 @@
-// 【模块职责】维护本地里程碑邮件及其附件领取。
+// 【模块职责】维护普通角色邮件、里程碑及附件领取。
 // 【上游入口与下游输出】MailSync 调用，按角色访问 track2_mail，领取后返回钱包和物品变化。
-// 【线程模型与不变量】里程碑、已读与已领取是不同状态；附件提交和领取标志须一致。
+// 【线程模型与不变量】普通发送的扣款和收件行同一事务；附件提交和领取标志须一致。
 // 【安全修改指南（供人类与轻量 AI 阅读）】测试重复领取、错误角色和背包满，勿将打开邮件等同领取。
 
 package org.jfzr.economy;
@@ -11,7 +11,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.FeatureDb;
 
-/** Only locally generated milestone mail. There is no write/send-as-another-user API. */
+/** Local mailbox storage. The ordinary send caller verifies the active game session. */
 public final class MailService {
   public record Message(
       long id,
@@ -183,6 +183,65 @@ public final class MailService {
         });
   }
 
+  /** Ordinary game mail; called with the server-verified character, never an id from the packet. */
+  long send(long sender, String name, String title, String content, int gold) throws Exception {
+    require(sender, 1);
+    if (!db.solo().enabled()
+        || name == null
+        || name.isBlank()
+        || title == null
+        || title.isBlank()
+        || title.length() > 120
+        || title.indexOf(0) >= 0
+        || content == null
+        || content.length() > 2048
+        || content.indexOf(0) >= 0
+        || gold < 0) {
+      throw new IllegalArgumentException("Invalid ordinary mail");
+    }
+    return EconomyTransaction.write(
+        db,
+        connection -> {
+          requireActiveSender(connection, sender);
+          long recipient = activeRecipient(connection, name);
+          if (recipient == sender) {
+            throw new IllegalArgumentException("Invalid ordinary mail recipient");
+          }
+          long wallet = EconomyTransaction.gold(connection, sender, -((long) gold));
+          insertMail(connection, recipient, title, content, gold, "", 0);
+          return wallet;
+        });
+  }
+
+  private static void requireActiveSender(Connection connection, long sender) throws SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT 1 FROM game_character WHERE id=? AND delete_at IS NULL")) {
+      query.setLong(1, sender);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Invalid ordinary mail sender");
+        }
+      }
+    }
+  }
+
+  private static long activeRecipient(Connection connection, String name) throws SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT id FROM game_character WHERE name=? AND delete_at IS NULL LIMIT 2")) {
+      query.setString(1, name);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Invalid ordinary mail recipient");
+        }
+        long recipient = rows.getLong(1);
+        if (recipient <= 0 || rows.next()) {
+          throw new IllegalArgumentException("Invalid ordinary mail recipient");
+        }
+        return recipient;
+      }
+    }
+  }
+
   /**
    * Queue an authoritative local-system delivery. All retries of the same source key return the
    * original id, including after the recipient deleted the claimed mail from the UI.
@@ -229,7 +288,7 @@ public final class MailService {
           }
 
           long id =
-              insertSystemMail(
+              insertMail(
                   connection,
                   owner,
                   title,
@@ -289,7 +348,7 @@ public final class MailService {
     }
   }
 
-  private static long insertSystemMail(
+  private static long insertMail(
       Connection connection,
       long owner,
       String title,
@@ -298,8 +357,7 @@ public final class MailService {
       String item,
       int count)
       throws SQLException {
-    // Negative milestone numbers are reserved for system deliveries; original milestones are
-    // positive.
+    // Ordinary and system deliveries share negative milestones; original milestones are positive.
     try (var statement =
         connection.prepareStatement(
             """

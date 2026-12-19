@@ -92,42 +92,10 @@ public final class MailSync {
         ctx.sendPacket(clientSession, Phase8EconomyCodec.mailSendResult(1));
         return;
       }
-      long recipientId = -1;
-      try (var connection = ctx.database().open();
-          var findGameCharacter =
-              connection.prepareStatement(
-                  "SELECT id FROM game_character WHERE name=? AND delete_at IS NULL LIMIT 1")) {
-        findGameCharacter.setString(1, req.receiverId().trim());
-        try (var currentRows = findGameCharacter.executeQuery()) {
-          if (currentRows.next()) {
-            recipientId = currentRows.getLong(1);
-          }
-        }
-      }
-      if (recipientId <= 0 || recipientId == senderId) {
-        ctx.sendPacket(clientSession, Phase8EconomyCodec.mailSendResult(1));
-        return;
-      }
+      String content = req.message() == null ? "" : req.message();
       long walletAfter =
-          EconomyTransaction.write(
-              ctx.database(),
-              inputConnection -> {
-                long w =
-                    req.gold() > 0
-                        ? EconomyTransaction.gold(inputConnection, senderId, -req.gold())
-                        : EconomyTransaction.gold(inputConnection, senderId, 0);
-                return w;
-              });
-      String key = "p8-mail:" + senderId + ":" + System.nanoTime();
-      new MailService(ctx.database())
-          .deliver(
-              recipientId,
-              key,
-              req.title().trim(),
-              req.message() == null ? "" : req.message(),
-              (int) req.gold(),
-              "",
-              0);
+          new MailService(ctx.database())
+              .send(senderId, req.receiverId().trim(), req.title().trim(), content, (int) req.gold());
       if (EconomySession.same(clientSession, senderId)) {
         if (req.gold() > 0) {
           org.jfzr.feature.GoldSender.send(ctx, clientSession, walletAfter);
