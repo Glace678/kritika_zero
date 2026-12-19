@@ -18,7 +18,11 @@ final class QuestTimelineConsole {
     if (args.length == 9 && ("check-recorded-cinematic".equals(args[0])
         || "view-recorded-cinematic".equals(args[0]))) {
       var cue = QuestCinematicRecording.selection(Path.of(args[7]));
-      showSelection(recordedArgs(args, cue), console, report, cue.script());
+      if ("Ep01Stage03_009_F_WARRIOR".equals(cue.quest())) {
+        showReadingOrder(args, cue, console, report);
+      } else {
+        showSelection(recordedArgs(args, cue), console, report, cue.script());
+      }
       return true;
     }
     if (args.length == 0 || !("check-cinematic".equals(args[0]) || "view-cinematic".equals(args[0]))) {
@@ -47,6 +51,48 @@ final class QuestTimelineConsole {
       report.printf("quest=%s script=%s language=%s cues=%d startMs=%d endMs=%d readOnlyPreview=true%n",
           timeline.quest(), timeline.script(), timeline.language(), timeline.subtitles().size(),
           timeline.subtitles().getFirst().startMs(), timeline.subtitles().getLast().endMs());
+    }
+  }
+
+  private static void showReadingOrder(String[] args, QuestCinematicRecording.Selection cue,
+      Console console, PrintStream report) throws Exception {
+    boolean play = "view-recorded-cinematic".equals(args[0]);
+    if (play && console == null) {
+      throw new IllegalArgumentException("View requires a private interactive console");
+    }
+    Path resource = Path.of(args[1]);
+    var trust = new QuestReferenceIndex.Trust(args[3], args[4], args[5]);
+    var snapshot = new QuestReferenceIndex().load(resource.resolve("Common/Database"), Path.of(args[2]), trust);
+    var localized = QuestLocalePreview.open(snapshot.scenes(), resource, args[6]);
+    var event = new Event(cue.quest(), When.COMPLETED, "", "", "", "");
+    String script = QuestCinematicTimeline.verifiedScript(snapshot, event, args[8]);
+    if (!cue.script().equals(script)) {
+      throw new IllegalArgumentException("Recorded cue does not match the verified source script");
+    }
+    var rows = QuestCinematicTimeline.readingCues(snapshot.scenes(), localized, event, cue.profession(), script);
+    if (play) {
+      showReading(console, rows);
+    } else {
+      report.printf("quest=%s script=%s language=%s cues=%d%n", cue.quest(), script, args[8], rows.size());
+      report.println("readOnlyPreview=true authoredOrder=true nativeTiming=false");
+      for (var row : rows) {
+        report.printf("lane=%d authoredDurationMs=%d%n", row.lane(), row.authoredDurationMs());
+      }
+    }
+  }
+
+  private static void showReading(Console console, java.util.List<QuestCinematicTimeline.ReadingCue> rows) {
+    console.printf("原始对白顺序，仅供手动阅读，不表示原版播放时序。%n");
+    for (var row : rows) {
+      console.printf("[原槽位 %d；原行时长 %d ms]%n", row.lane(), row.authoredDurationMs());
+      if (!row.speaker().isEmpty()) {
+        console.printf("%s%n", row.speaker());
+      }
+      console.printf("%s%n", row.text());
+      String input = console.readLine("回车查看下一行，输入 q 退出本地预览：");
+      if (input == null || "q".equalsIgnoreCase(input.strip())) {
+        return;
+      }
     }
   }
 

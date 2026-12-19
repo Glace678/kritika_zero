@@ -18,6 +18,8 @@ public final class QuestCinematicTimeline {
 
   private QuestCinematicTimeline() {}
 
+  record ReadingCue(int lane, long authoredDurationMs, String speaker, String text) {}
+
   public record Subtitle(long startMs, long endMs, String speaker, String text) {}
 
   public record Timeline(String quest, String script, Event event, String language, List<Subtitle> subtitles) {
@@ -28,6 +30,12 @@ public final class QuestCinematicTimeline {
 
   public static Timeline project(QuestReferenceIndex.Snapshot source, QuestLocalePreview localized,
       Event event, String profession, String language) throws Exception {
+    String script = verifiedScript(source, event, language);
+    return new Timeline(event.quest(), script, event, language,
+        subtitles(source.scenes(), localized, event, script, profession));
+  }
+
+  static String verifiedScript(QuestReferenceIndex.Snapshot source, Event event, String language) {
     require(SUPPORTED_LANGUAGE.equals(language), "Unsupported cinematic language");
     require(source.enabled().contains(event.quest()), "Quest is not enabled");
     var matches = source.scenes().matches(event);
@@ -36,8 +44,7 @@ public final class QuestCinematicTimeline {
     var evidence = QuestTriggerEvidence.from(source).source(link);
     require(evidence.origin() == Origin.EXACT && evidence.xml() == 1 && evidence.binary() == 1,
         "Cinematic event is not a unique dual-source trigger");
-    return new Timeline(event.quest(), link.scriptId(), event, language,
-        subtitles(source.scenes(), localized, event, link.scriptId(), profession));
+    return link.scriptId();
   }
 
   private static List<Subtitle> subtitles(QuestSceneIndex index, QuestLocalePreview localized,
@@ -45,12 +52,35 @@ public final class QuestCinematicTimeline {
     var scriptLines = index.preview(event, script);
     require(!scriptLines.isEmpty() && scriptLines.size() <= MAX_CUES,
         "Unavailable or excessive subtitle timeline");
+    return ordered(scriptLines, translations(localized, event, script, profession, scriptLines));
+  }
+
+  static List<ReadingCue> readingCues(QuestSceneIndex index, QuestLocalePreview localized,
+      Event event, String profession, String script) throws Exception {
+    var scriptLines = index.preview(event, script);
+    require(scriptLines.size() == 4, "Unexpected dialogue count");
+    var translations = translations(localized, event, script, profession, scriptLines);
+    var result = new ArrayList<ReadingCue>();
+    for (int ordinal = 0; ordinal < scriptLines.size(); ordinal++) {
+      var line = scriptLines.get(ordinal);
+      long duration = Math.round(line.seconds() * 1000.0);
+      int lane = (ordinal % 2 == 0) ? 1 : 3;
+      require(line.position() == lane && duration == 4000 && line.removals().isEmpty(),
+          "Unexpected authored reading sequence");
+      var translation = translations.get(ordinal);
+      result.add(new ReadingCue(lane, duration, translation.speaker(), translation.text()));
+    }
+    return List.copyOf(result);
+  }
+
+  private static List<QuestLocalePreview.Resolved> translations(QuestLocalePreview localized, Event event,
+      String script, String profession, List<QuestCinematics.Line> scriptLines) throws Exception {
     var selection = localized.preview(event, script, profession);
     var keys = new ArrayList<QuestLocalePreview.TranslationKeys>();
     for (int ordinal = 0; ordinal < scriptLines.size(); ordinal++) {
       keys.add(QuestLocalePreview.keys(scriptLines.get(ordinal), selection.get(ordinal)));
     }
-    return ordered(scriptLines, localized.resolve(keys));
+    return localized.resolve(keys);
   }
 
   private static List<Subtitle> ordered(List<QuestCinematics.Line> scriptLines,

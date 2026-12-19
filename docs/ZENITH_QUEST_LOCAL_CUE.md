@@ -1,9 +1,9 @@
 # Private local cue after an ordinary quest completion
 
-The only current authored event is the `Information_001_Uh` ordinary village
-handoff on `F_WARRIOR`. On the normal single-request successful path, a newly
-inserted completion reward receipt must actually have committed before the
-optional metadata event is eligible. This neither changes the quest reward nor
+The current authored events are ordinary `F_WARRIOR` handoffs:
+`Information_001_Uh` at Ep02Village01 and `Ep01Stage03_009_F_WARRIOR` at
+Ep01Village01. The normal single-request path may emit the optional metadata
+event only after a newly inserted completion reward receipt commits. This neither changes the quest reward nor
 adds a packet, and no archived or batch request can emit a cue.
 
 By default both the feature and JFR event are off. A local owner who explicitly
@@ -23,7 +23,12 @@ inspector accepts `check-recorded-cinematic` or `view-recorded-cinematic` follow
 `<Resource> <Sdb> <QuestList SHA> <CinematicDialogInfo SHA> <SubMissionInfo SHA>
 <FontConfig_zh-Hans SHA> <private.jfr> <zh-Hans>`. Exactly one supported cue is
 required; the original sources and class and Chinese dictionary are verified again.
-Viewing is interactive local only, and exiting cannot reach quests or rewards.
+Record each quest completion separately. The first event has a supported
+single-lane preview. For the Kahlen handoff the inspector verifies the four
+original lines, then reports their authored order, lanes and individual
+duration fields. Manual reading does not infer how overlapping lanes play
+in the original cinematic. Viewing is interactive local only; exiting cannot
+reach quests or rewards.
 
 The isolated smoke uses the known closed empty catalog projection and two local
 Netty channels, normal game application calls and an independent read-only CLI.

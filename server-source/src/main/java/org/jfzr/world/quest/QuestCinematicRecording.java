@@ -12,6 +12,7 @@ import java.net.SocketAddress;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.Set;
 import jdk.jfr.Enabled;
 import jdk.jfr.Event;
@@ -25,14 +26,17 @@ import org.jfzr.session.Session;
 
 public final class QuestCinematicRecording {
   public static final String EVENT_TYPE = "org.jfzr.QuestCinematicCue";
-  private static final String QUEST = "Information_001_Uh";
-  private static final String SCRIPT = "CD_Ep02Stage03_004";
-  private static final String CLASS = "F_WARRIOR";
+  private static final String COMPLETED = "COMPLETED";
+  private static final Map<String, Route> ROUTES = Map.of(
+      "Information_001_Uh", new Route("CD_Ep02Stage03_004", "F_WARRIOR", "Ep02Village01"),
+      "Ep01Stage03_009_F_WARRIOR", new Route("CD_Ep01Stage03_004", "F_WARRIOR", "Ep01Village01"));
   private static final Set<String> LOOPBACK_BINDS = Set.of("127.0.0.1", "::1");
   private static final long MAX_RECORDING = 16L << 20;
   private static final int MAX_EVENTS = 50_000;
 
   private QuestCinematicRecording() {}
+
+  private record Route(String script, String profession, String village) {}
 
   @Name(EVENT_TYPE)
   @Enabled(false)
@@ -46,31 +50,32 @@ public final class QuestCinematicRecording {
 
   public static void completed(GameContext context, Session session, CharacterDao.Character role,
       String quest, boolean fresh) {
-    if (!Boolean.getBoolean("jfzr.p14.questLocalCues") || !fresh || !QUEST.equals(quest)) {
+    if (!Boolean.getBoolean("jfzr.p14.questLocalCues") || !fresh) {
       return;
     }
+    Route route = ROUTES.get(quest);
     Cue cue = new Cue();
-    if (!cue.isEnabled() || !scope(context, session, role)) {
+    if (route == null || !cue.isEnabled() || !scope(context, session, role, route.village())) {
       return;
     }
     String profession = context.classCodeOf(role.classId());
     var source = new QuestRulesDao(context.database()).find(quest);
-    if (!CLASS.equals(profession) || source == null
-        || !SCRIPT.equals(source.root().child("CinematicDialogInfo").value("OnQuestCompleted"))) {
+    if (!route.profession().equals(profession) || source == null
+        || !route.script().equals(source.root().child("CinematicDialogInfo").value("OnQuestCompleted"))) {
       return;
     }
     cue.quest = quest;
-    cue.phase = "COMPLETED";
+    cue.phase = COMPLETED;
     cue.profession = profession;
-    cue.script = SCRIPT;
+    cue.script = route.script();
     cue.commit();
   }
 
-  private static boolean scope(GameContext context, Session session, CharacterDao.Character role) {
+  private static boolean scope(GameContext context, Session session, CharacterDao.Character role, String village) {
     String owner = System.getProperty("jfzr.p14.questLocalCueOwner", "");
     if (owner.isBlank() || !owner.equals(session.account()) || session.accountId() <= 0
         || role == null || session.accountId() != role.accountId() || session.characterId() != role.id()
-        || !session.villageEntry() || !"Ep02Village01".equals(session.currentStage())
+        || !session.villageEntry() || !village.equals(session.currentStage())
         || !LOOPBACK_BINDS.contains(context.config().bindAddress())) {
       return false;
     }
@@ -114,11 +119,14 @@ public final class QuestCinematicRecording {
       if (!EVENT_TYPE.equals(row.getEventType().getName())) {
         continue;
       }
-      if (found != null || !QUEST.equals(row.getString("quest")) || !"COMPLETED".equals(row.getString("phase"))
-          || !CLASS.equals(row.getString("profession")) || !SCRIPT.equals(row.getString("script"))) {
+      String quest = row.getString("quest");
+      Route route = quest == null ? null : ROUTES.get(quest);
+      if (found != null || route == null || !COMPLETED.equals(row.getString("phase"))
+          || !route.profession().equals(row.getString("profession"))
+          || !route.script().equals(row.getString("script"))) {
         throw new IllegalArgumentException("Expected a single exact cinematic cue");
       }
-      found = new Selection(QUEST, SCRIPT, CLASS);
+      found = new Selection(quest, route.script(), route.profession());
     }
     if (found == null || recording.hasMoreEvents()) {
       throw new IllegalArgumentException("Missing cue or recording exceeds event limit");
