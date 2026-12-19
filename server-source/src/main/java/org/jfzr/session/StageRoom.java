@@ -24,6 +24,14 @@ public final class StageRoom {
   private final Session owner;
   private final StageWaveSerials waveSerials;
   private final StageCombatState combat;
+  private record EntryMarker(byte[] body, long generation, int role, int player, String run) {
+    boolean current(Session session, long entryGeneration) {
+      return generation == entryGeneration && role == session.characterId()
+          && player == session.playerSerial() && Objects.equals(run, session.dungeonRunId());
+    }
+  }
+  private EntryMarker pendingRoster;
+  private volatile StageCombatState.EntryRoster initialRoster;
   private VerifiedPracticeEntry.RoomProof practice;
   private AuthoredPracticeScene authoredScene;
   private static final boolean OBSERVE = Boolean.getBoolean("jfzr.zenith.observeStage");
@@ -70,7 +78,7 @@ public final class StageRoom {
       observation = null;
       return;
     }
-    combat.observeStage(captured.next(System.nanoTime()));
+    combat.observeStage(captured.next(System.nanoTime(), initialRoster()));
     schedule(captured);
   }
 
@@ -140,6 +148,36 @@ public final class StageRoom {
     if (onOwnerLane()) {
       waves.reset(owner);
     }
+  }
+
+  /** The normal load producer gives the exact body an owner-scoped pending observation marker. */
+  public void prepareInitialRoster(byte[] loadEndBody) {
+    if (onOwnerLane() && available() && initialRoster() == null) {
+      pendingRoster = new EntryMarker(loadEndBody, combat.sectorEntryGeneration(),
+          owner.characterId(), owner.playerSerial(), owner.dungeonRunId());
+    }
+  }
+
+  /** Commit only after the marked load frame reaches the normal local outbound write path. */
+  public void finishInitialRoster(byte[] loadEndBody) {
+    if (!onOwnerLane() || !available() || pendingRoster == null || pendingRoster.body() != loadEndBody) {
+      return;
+    }
+    var marker = pendingRoster;
+    pendingRoster = null;
+    if (marker.current(owner, combat.sectorEntryGeneration())) {
+      initialRoster = combat.captureEntryRoster(owner, marker.generation());
+    }
+  }
+
+  /** Immutable actor facts at initial actor-load time, not live death/clearance authority. */
+  public StageCombatState.EntryRoster initialRoster() {
+    var roster = initialRoster;
+    if (roster != null && owner.stageRoom() == this && owner.channel().isActive()
+        && roster.generation() == combat.sectorEntryGeneration()) {
+      return roster;
+    }
+    return null;
   }
 
   private final StageTransferHistory transfers = new StageTransferHistory();

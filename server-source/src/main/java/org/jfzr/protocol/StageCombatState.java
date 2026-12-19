@@ -11,7 +11,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -58,7 +57,7 @@ public final class StageCombatState {
   private final Map<Integer, Boolean> DESTROYED = new ConcurrentHashMap<>();
   private final Map<Integer, Boolean> SECTOR_ALIVE = new ConcurrentHashMap<>();
   private final Map<String, Integer> SECTOR_KIND_COUNT = new ConcurrentHashMap<>();
-  private final Set<Integer> SECTOR_CLASSIFIED = new java.util.HashSet<>();
+  private final Map<Integer, NpcClassifier.Kind> SECTOR_CLASSIFIED = new java.util.HashMap<>();
   private final AtomicReference<String> FALLBACK_SECTOR = new AtomicReference<>("Sector01");
   private volatile boolean sectorCleared;
   public static final int WARP_GATE_RESULT = Integer.getInteger("jfzr.warpGateResult", 0);
@@ -634,7 +633,7 @@ public final class StageCombatState {
   }
 
   private void registerAlive(int serial, String npcId) {
-    if (DESTROYED.containsKey(serial) || SECTOR_CLASSIFIED.contains(serial)) {
+    if (DESTROYED.containsKey(serial) || SECTOR_CLASSIFIED.containsKey(serial)) {
       return;
     }
 
@@ -652,7 +651,7 @@ public final class StageCombatState {
   // Call only while holding the enclosing room monitor. Reannouncements retain their serial.
   private boolean classifySpawn(int serial, NpcClassifier.Kind kind) {
     PENDING_ALIVE.remove(serial);
-    if (!SECTOR_CLASSIFIED.add(serial)) {
+    if (SECTOR_CLASSIFIED.putIfAbsent(serial, kind) != null) {
       return false;
     }
 
@@ -687,6 +686,29 @@ public final class StageCombatState {
       Integer regionIndex = SERIAL_REGIDX.get(inputNpcSerial);
       return regionIndex != null ? baseNpc(sectorOf(clientSession), regionIndex) : null;
     }
+  }
+
+  public record EntryActor(String npcId, NpcClassifier.Kind kind, boolean alive, boolean destroyed) {}
+
+  public record EntryRoster(long generation, Map<Integer, EntryActor> actors) {
+    public EntryRoster {
+      actors = Map.copyOf(actors);
+    }
+  }
+
+  /** Capture the initial registered scene under a single owner transaction, never from planned frames. */
+  public synchronized EntryRoster captureEntryRoster(Session session, long generation) {
+    requireLiveGeometryOwner(session);
+    if (detached || generation != sectorEntryGeneration) {
+      return null;
+    }
+    var actors = new java.util.HashMap<Integer, EntryActor>();
+    for (int serial : MONSTER_SERIALS.keySet()) {
+      var kind = SECTOR_CLASSIFIED.getOrDefault(serial, NpcClassifier.Kind.UNKNOWN);
+      actors.put(serial, new EntryActor(session.questNpcId(serial), kind,
+          SECTOR_ALIVE.containsKey(serial), DESTROYED.containsKey(serial)));
+    }
+    return new EntryRoster(generation, actors);
   }
 
   public synchronized Map<String, Integer> sectorKindCount() {

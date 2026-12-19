@@ -347,7 +347,7 @@ public final class StageBusinessFrames {
       number = Integer.parseInt(text);
     }
 
-    return new Packet(
+    var packet = new Packet(
         40805,
         StageLifecycleNativeCodec.encode(
             40805,
@@ -362,6 +362,10 @@ public final class StageBusinessFrames {
                     (long) number,
                     "UsedStagePlayCountTicketId",
                     ""))));
+    if (clientSession != null) {
+      clientSession.stageRoom().prepareInitialRoster(packet.body());
+    }
+    return packet;
   }
 
   public List<Packet> questTail(Session clientSession) {

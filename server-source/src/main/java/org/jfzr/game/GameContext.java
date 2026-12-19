@@ -590,6 +590,9 @@ public final class GameContext implements AutoCloseable {
             });
       }
       WriteBatchScope.write(clientSession.channel(), packetBuffer);
+      if (inputPacket.opcode() == 40805) {
+        clientSession.stageRoom().finishInitialRoster(inputPacket.body());
+      }
       ActorEquipmentStatusSync.afterPacket(this, clientSession, inputPacket);
       ProgressionSync.afterPacket(this, clientSession, inputPacket);
       GuildSync.afterPacket(this, clientSession, inputPacket);

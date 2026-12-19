@@ -18,14 +18,23 @@ public final class StageObservation {
   private final int[] ids = new int[CAPACITY * SLOTS];
   private final double[] xyz = new double[CAPACITY * 3];
   private final double[] vitals = new double[CAPACITY * SLOTS * 3];
+  private final org.jfzr.protocol.StageCombatState.EntryRoster[] initial =
+      new org.jfzr.protocol.StageCombatState.EntryRoster[CAPACITY];
   private final Row cursor = new Row();
   private long frames;
 
   public record Actor(int serial, double maximumHp, double currentHp, double observedGauge) {}
-  public record Frame(long frame, long nanos, double x, double y, double z, int enemyCount, List<Actor> actors) {}
+  public record Frame(
+      long frame, long nanos, double x, double y, double z, int enemyCount, List<Actor> actors,
+      org.jfzr.protocol.StageCombatState.EntryRoster initialRoster) {}
 
   public Row next(long now) {
+    return next(now, null);
+  }
+
+  public Row next(long now, org.jfzr.protocol.StageCombatState.EntryRoster entry) {
     cursor.index = (int) (frames++ % CAPACITY);
+    initial[cursor.index] = entry;
     timestamps[cursor.index] = now;
     Arrays.fill(ids, cursor.index * SLOTS, cursor.index * SLOTS + SLOTS, 0);
     Arrays.fill(xyz, cursor.index * 3, cursor.index * 3 + 3, Double.NaN);
@@ -51,7 +60,7 @@ public final class StageObservation {
     }
     int at = index * 3;
     return new Frame(logical + 1, timestamps[index], xyz[at], xyz[at + 1], xyz[at + 2],
-        totals[index], List.copyOf(selected));
+        totals[index], List.copyOf(selected), initial[index]);
   }
 
   public final class Row {

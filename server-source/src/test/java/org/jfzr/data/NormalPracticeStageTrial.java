@@ -165,6 +165,10 @@ public final class NormalPracticeStageTrial {
       System.out.printf("pid=%d normal=0xD20F/0x8D99/0xFE97/0x1DD9/0x9F65 pose=%s live=0%n",
           ProcessHandle.current().pid(), java.util.Arrays.toString(pose));
       var practiceRoom = session.stageRoom();
+      var entrance = practiceRoom.initialRoster();
+      need(entrance != null && entrance.actors().isEmpty()
+          && entrance.generation() == practiceRoom.combat().sectorEntryGeneration(),
+          "normal actor-load did not commit authoritative empty entry roster");
       handler.onDisconnect(session);
       need(session.stageRoom() != practiceRoom && VerifiedPracticeEntry.currentPose(session) == null,
           "owner room must detach with its verified pose");
