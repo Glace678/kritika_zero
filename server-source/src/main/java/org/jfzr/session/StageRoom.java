@@ -135,6 +135,13 @@ public final class StageRoom {
     }
   }
 
+  /** Normal owner departures cancel this room's timers before the session publishes its replacement. */
+  void retireWavesOnOwner() {
+    if (onOwnerLane()) {
+      waves.reset(owner);
+    }
+  }
+
   private final StageTransferHistory transfers = new StageTransferHistory();
 
   public StageTransferHistory transfers() {

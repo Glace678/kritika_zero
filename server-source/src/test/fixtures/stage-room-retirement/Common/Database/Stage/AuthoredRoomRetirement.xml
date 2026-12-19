@@ -1,0 +1,44 @@
+<allm>
+  <Stage type="array">
+    <item type="Apple::Sdb::StageInfo">
+      <Id value="AuthoredRoomRetirement" />
+      <StageType value="STAGE" />
+      <StartingSectorId value="Sector01" />
+      <Sectors>
+        <item type="Apple::Sdb::Sector">
+          <Id value="Sector01" />
+          <SectorPath value="/authored/sector" />
+          <SectorCenterPosition value="(0, 0)" />
+          <PopInfos>
+            <item type="Apple::Sdb::SectorInfo::PopInfo">
+              <NpcId value="AuthoredTimerGuide" />
+              <Position value="(1, 1)" />
+              <Direction value="(0, 0, 1)" />
+              <DefaultActionId value="BeginGuide" />
+            </item>
+          </PopInfos>
+          <AdditionalNpcPopInfos>
+            <item type="Apple::Sdb::SectorInfo::AdditionalNpcPopInfo">
+              <Condition>
+                <MaxNpcCount value="-1" />
+                <DestroyedNpcId value="AuthoredTimerGuide" />
+              </Condition>
+              <PopGroupInfos>
+                <item>
+                  <RateValue value="1" />
+                  <PopInfos>
+                    <item type="Apple::Sdb::SectorInfo::PopInfo">
+                      <NpcId value="AuthoredTarget" />
+                      <Position value="(2, 2)" />
+                      <Direction value="(0, 0, 1)" />
+                    </item>
+                  </PopInfos>
+                </item>
+              </PopGroupInfos>
+            </item>
+          </AdditionalNpcPopInfos>
+        </item>
+      </Sectors>
+    </item>
+  </Stage>
+</allm>

@@ -388,6 +388,8 @@ public final class Session {
 
   /** Drop our reference; never clear state that a different room/member owns. */
   public void leaveStageRoom() {
+    var departing = stageRoom;
+    departing.retireWavesOnOwner();
     this.stageRoom = new StageRoom(this);
     this.lastServiceNpcKey = null;
   }

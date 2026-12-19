@@ -790,9 +790,11 @@ public final class QuestRuntimeDao {
             continue;
           }
 
-          QuestDeadlockDoctor.repairVerifiedObjectiveType(currentConnection, refreshId, currentRule);
+          int repaired =
+              QuestDeadlockDoctor.repairVerifiedObjectiveType(currentConnection, refreshId, currentRule);
           initialize(currentConnection, refreshId, currentRule);
-          if (refresh(currentConnection, refreshId, currentRule)) {
+          boolean changed = refresh(currentConnection, refreshId, currentRule);
+          if (changed || repaired > 0) {
             currentEntries.add(currentText);
           }
         }
