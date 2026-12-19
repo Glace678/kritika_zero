@@ -1,7 +1,7 @@
 /*
- * 【模块职责】按账号核对角色的前置、互斥、等级职业与收集品缺口，只解释现状，不修存档。
+ * 【模块职责】账号归属明确的只读任务诊断；在线仅校正已验证且未推进的旧目标类型。
  * 【上游入口与下游输出】离线 CLI 读 game_character、ClassInfo、character_quest/history、目标、背包与规则，输出诊断。
- * 【线程模型与不变量】只读连接一次快照；先验证归属。缺道具不等于丢失，不发道具、经验、许可或任务。
+ * 【线程模型与不变量】离线诊断一次只读快照；在线跟随归属明确的写事务。两条路径均不发放道具、经验或许可。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改条件后跑 QuestCorpusRegression，覆盖跨账号拒绝、背包过滤和零写入。
  */
 package org.jfzr.world.quest;
@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -18,6 +19,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import org.jfzr.data.dao.QuestRulesDao.Rule;
 
 public final class QuestDeadlockDoctor {
   private static final Set<String> CYCLIC = Set.of("DAILY", "LIMIT_DAILY", "WEEKLY", "REPEAT");
@@ -65,6 +67,11 @@ public final class QuestDeadlockDoctor {
       connection.rollback();
       return result;
     }
+  }
+
+  /** Derived metadata only, called in the owner transaction; the offline inspector stays read-only. */
+  public static int repairVerifiedObjectiveType(Connection db, long owner, Rule rule) throws SQLException {
+    return QuestNpcScope.repairUntouchedAliases(db, owner, rule);
   }
 
   private static void inspectNpcScope(Connection db, long owner, UniversalQuestUniverse graph,

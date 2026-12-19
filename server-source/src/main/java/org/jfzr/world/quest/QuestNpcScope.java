@@ -120,6 +120,44 @@ public final class QuestNpcScope {
 
   private static final java.util.regex.Pattern NPC_ID = java.util.regex.Pattern.compile("[A-Za-z0-9_]+");
 
+  static int repairUntouchedAliases(Connection db, long owner, Rule rule) throws SQLException {
+    int repaired = 0;
+    for (Value goal : rule.complete().child("NpcConditions").children()) {
+      if (goal.value("Type").equals("Id") && goal.value("Value").equals("1")
+          && verifiedAlias(db, rule, goal)) {
+        repaired += repairUntouchedAlias(db, owner, rule.id(), goal);
+      }
+    }
+    return repaired;
+  }
+
+  private static int repairUntouchedAlias(Connection db, long owner, String quest, Value goal)
+      throws SQLException {
+    String sql = """
+        UPDATE character_quest_objective AS o SET condition_type='ID'
+        WHERE o.character_id=? AND o.quest_id=? AND o.condition_type='Id'
+          AND o.condition_key=? AND o.required_count=? AND o.remaining_count=o.required_count
+          AND o.approved_stages=?
+          AND EXISTS(SELECT 1 FROM character_quest q
+                     WHERE q.character_id=o.character_id AND q.quest_id=o.quest_id AND q.state='ACCEPTED')
+          AND NOT EXISTS(SELECT 1 FROM character_quest_history h
+                         WHERE h.character_id=o.character_id AND h.quest_id=o.quest_id)
+          AND NOT EXISTS(SELECT 1 FROM character_quest_reward_event e
+                         WHERE e.character_id=o.character_id AND e.quest_id=o.quest_id AND e.event='COMPLETE')
+          AND NOT EXISTS(SELECT 1 FROM character_quest_objective approved
+                         WHERE approved.character_id=o.character_id AND approved.quest_id=o.quest_id
+                           AND approved.condition_type='ID' AND approved.condition_key=o.condition_key)
+        """;
+    try (var repair = db.prepareStatement(sql)) {
+      repair.setLong(1, owner);
+      repair.setString(2, quest);
+      repair.setString(3, goal.value("Key"));
+      repair.setInt(4, 1);
+      repair.setString(5, singleStage(goal.child(STAGE)));
+      return repair.executeUpdate();
+    }
+  }
+
   public record Alternative(String key, String stages) {}
 
   /** A typed one-kill list stays one objective, with the same persisted key and allowed stages. */

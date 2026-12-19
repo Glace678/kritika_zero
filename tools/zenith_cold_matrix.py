@@ -22,6 +22,8 @@ import zenith_cold_forge
 from zenith_cold_duel_parity import EVIDENCE as DUEL, recheck as duel
 from zenith_cold_duel_gv30 import recheck as duel_gv30
 from zenith_cold_audio_basis import EVIDENCE as AUDIO, recheck as audio
+import zenith_cold_lens as lens
+import zenith_cold_shutter as shutter
 from zenith_cold_pcss import EVIDENCE as PCSS, recheck as pcss
 from zenith_cold_oklab import EVIDENCE as OKLAB, recheck as oklab
 import zenith_cold_ribbon
@@ -114,6 +116,10 @@ def evaluate(code, context):
         return oklab(context)
     if code == "EO-11":
         return audio(context)
+    if code == lens.CODE:
+        return lens.recheck(context)
+    if code == shutter.CODE:
+        return shutter.evaluate(context)
     if code == "GV-110":
         return pcss(context)
     if code == "EO-15":
@@ -194,6 +200,12 @@ def measure(code, requirement, build, context):
         require(set(row["evidence_hashes"]) == set(OKLAB), "incomplete Oklab witness")
     if code == "EO-11":
         require(set(row["evidence_hashes"]) == set(AUDIO), "incomplete spherical audio witness")
+    for oracle in (lens, shutter):
+        if code != oracle.CODE:
+            continue
+        require(context.proof["clean/build.json"] == build, "wrong frozen source build")
+        require(set(row["evidence_hashes"]) == set(oracle.EVIDENCE), "incomplete optical witness")
+        oracle.capture_window(context, row)
     if code == "GV-110":
         require(set(row["evidence_hashes"]) == set(PCSS), "incomplete contact shadow witness")
     if code in ("EO-15", "GV-30"):

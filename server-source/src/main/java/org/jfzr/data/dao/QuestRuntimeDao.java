@@ -28,6 +28,7 @@ import org.jfzr.data.Database;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.protocol.SdbSectorReader;
+import org.jfzr.world.quest.QuestDeadlockDoctor;
 import org.jfzr.world.quest.QuestNpcScope;
 import org.jfzr.world.quest.QuestSummonRequirement;
 import org.slf4j.Logger;
@@ -789,6 +790,7 @@ public final class QuestRuntimeDao {
             continue;
           }
 
+          QuestDeadlockDoctor.repairVerifiedObjectiveType(currentConnection, refreshId, currentRule);
           initialize(currentConnection, refreshId, currentRule);
           if (refresh(currentConnection, refreshId, currentRule)) {
             currentEntries.add(currentText);
