@@ -35,13 +35,37 @@ PINNED_SHA = {
 }
 
 
+MODEL_PATHS = {
+    "zenith_daylight.js": "model_viewer_upgrade/zenith_daylight.js",
+    "zenith_planck.js": "model_viewer_upgrade/zenith_planck.js",
+    "zenith_planck_curve.js": "model_viewer_upgrade/zenith_planck_curve.js",
+}
+MODEL_PINS = {
+    **PINNED_SHA,
+    "zenith_night.js": "eb7da4c8d3f341dd3f585713443d5a30ba51812578fb1e81c90b6a171f88d801",
+    "zenith_night.html": "115702d655655777c749ec2f93f251ed7647bf78531252ff60ec9382e8678a15",
+    "zenith_geometry.py": "1cafca48a95e49518942fa6a2bb81afc8a373e5b21dbefadc03b73dcfdc85999",
+    "zenith_daylight.js": "f4102a6f52263a0560142e908c3af0134eaa34d74904de2ed6a8a9b928566200",
+    "zenith_planck.js": "89e966905c2eb7b753fd160d6f4179b2f2ba99fb394297056e85965d9c485752",
+    "zenith_planck_curve.js": "143473d71fc86cee158a4b7a745df465cf0c760d8ac29947043e19d7ba1f06c6",
+    "capture": "e35abe35abe9f2b31b22cde44ab75b83de39bd486af7f7aae1caa87f49aee86b",
+}
+
+
 def digest_sources(client):
     actual = {}
-    for key, name in SOURCE_PATHS.items():
+    extras = sum((client / MODEL_PATHS[key]).is_file() for key in ("zenith_planck.js", "zenith_planck_curve.js"))
+    require(extras in (0, 2), "incomplete Planckian night-scene deployment")
+    expected = PINNED_SHA
+    paths = SOURCE_PATHS
+    if extras:
+        expected = MODEL_PINS
+        paths = {**paths, **MODEL_PATHS}
+    for key, name in paths.items():
         path = client / name
         require(path.resolve(strict=True) == path and path.is_file(), "indirect night scene source")
         actual[key] = digest(path)
-    require(actual == PINNED_SHA, "night-scene sources require independent recertification")
+    require(actual == expected, "night-scene sources require independent recertification")
     return actual
 
 
@@ -102,7 +126,11 @@ def cases(row, sources):
     require(negative["changed"] == [[lens, square], [lens, square]], "alternate shader not bound")
     for run in (positive, negative):
         served = run["served"]
-        require(served == {"night": sources["zenith_night.js"], "optics": lens}, "wrong live Workshop bytes")
+        expected = {"night": sources["zenith_night.js"], "optics": lens}
+        if "zenith_planck.js" in sources:
+            expected.update(daylight=sources["zenith_daylight.js"],
+                            planck=sources["zenith_planck.js"], curve=sources["zenith_planck_curve.js"])
+        require(served == expected, "wrong live Workshop bytes")
     inputs, error = positive["sources"]
     lamps = []
     for index in range(7):
@@ -141,7 +169,7 @@ def source_images(client):
 def verify(client, files):
     require(set(files) == set(RAW), "incomplete independent HDR triplet")
     inputs = source_images(client)
-    pinned = {key: inputs[key] for key in SOURCE_PATHS}
+    pinned = {key: value for key, value in inputs.items() if key != "controlled_square"}
     rows = []
     for key in RAW:
         path = files[key]
