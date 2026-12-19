@@ -1031,6 +1031,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         log.info("[Game]   ★进入关卡 {} ⇒ 已重置清场/怪物 Serial 状态（段下发前）", clientSession.currentStage());
       }
       configureStageSector(clientSession, combat, route);
+      accepted.bindPractice(this.ctx, clientSession, request);
       if (clientSession.villageEntry()) {
         for (int number : this.ctx.stageInfos().sequence("village.data")) {
           this.sendBusinessReference(clientSession, number);
@@ -2509,6 +2510,10 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     } else {
       RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(this.ctx);
       RoleBusinessFrames.Scene scene = roleBusinessFrames.scene(clientSession, floatArray);
+      var practice = org.jfzr.game.VerifiedPracticeEntry.currentPose(clientSession);
+      if (practice != null) {
+        scene = sceneAt(scene, practice.position(), practice.direction());
+      }
       var snapshot =
           roleBusinessFrames.snapshot(
               clientSession.account(), inputCharacter, clientSession.villageEntry());
@@ -2751,14 +2756,19 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private int[] synthesizedSegment(
       Session clientSession, String stageId, String segmentKind) {
     if (clientSession == null || !Objects.equals(stageId, clientSession.currentStage())
-        || !StageSegmentSynthesizer.businessScene(
-            this.ctx.stageInfos().catalog(), stageId, clientSession.combatSector())) {
+        || !hasSynthesizedScene(clientSession, stageId)) {
       return null;
     }
     if ("data".equals(segmentKind)) {
       return StageSegmentSynthesizer.dataFrames();
     }
     return "actor".equals(segmentKind) ? StageSegmentSynthesizer.actorFrames() : null;
+  }
+
+  private boolean hasSynthesizedScene(Session owner, String stage) {
+    return StageSegmentSynthesizer.businessScene(
+        this.ctx.stageInfos().catalog(), stage, owner.combatSector())
+        || org.jfzr.game.VerifiedPracticeEntry.currentPose(owner) != null;
   }
 
   private StageInfoDao.Segment stageSeg(Session clientSession, String segmentKind) {

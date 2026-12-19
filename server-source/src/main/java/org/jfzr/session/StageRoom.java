@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import org.jfzr.game.VerifiedPracticeEntry;
 import org.jfzr.world.stage.StageObservation;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.world.stage.StageTransferHistory;
@@ -23,6 +24,7 @@ public final class StageRoom {
   private final Session owner;
   private final StageWaveSerials waveSerials;
   private final StageCombatState combat;
+  private VerifiedPracticeEntry.RoomProof practice;
   private static final boolean OBSERVE = Boolean.getBoolean("jfzr.zenith.observeStage");
   private static final long SAMPLE_NANOS = 16_666_667L;
   private StageObservation observation;
@@ -148,6 +150,18 @@ public final class StageRoom {
     if (!onOwnerLane()) {
       throw new IllegalStateException("Room mutation requires the current room owner");
     }
+  }
+
+  public void bindPractice(VerifiedPracticeEntry.RoomProof proof) {
+    requireOwnerLane();
+    practice = Objects.requireNonNull(proof);
+  }
+
+  public VerifiedPracticeEntry.RoomProof practice() {
+    if (!onOwnerLane() || !available()) {
+      return null;
+    }
+    return practice;
   }
 
   public StageWaveSerials waveSerials() {

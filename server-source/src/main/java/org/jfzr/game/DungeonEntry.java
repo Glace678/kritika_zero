@@ -65,7 +65,7 @@ public final class DungeonEntry {
           }
 
           return deliver(gameContext, clientSession, inputResult, accepted,
-                character, currentStage, currentDifficulty);
+                character, currentStage, currentDifficulty, null);
         }
 
         if (!"STAGE".equals(currentStage.type())) {
@@ -78,10 +78,12 @@ public final class DungeonEntry {
         } else if (!inRange(currentStage.enterLevels(), character.level())) {
           text = "outside configured entry level range";
         } else {
-          if (hasEntry(gameContext, currentStage.id(), inputResult.difficulty())) {
+          var pose = practiceEntry(gameContext, clientSession, inputResult, character,
+              currentStage.id(), currentDifficulty);
+          if (pose != null || hasEntry(gameContext, currentStage.id(), inputResult.difficulty())) {
             logAuthorization(character, inputResult, currentStage, currentDifficulty);
             return deliver(gameContext, clientSession, inputResult, accepted,
-                character, currentStage, currentDifficulty);
+                character, currentStage, currentDifficulty, pose);
           }
 
           text = "no frame binding and content not synthesizable";
@@ -101,6 +103,19 @@ public final class DungeonEntry {
     return null;
   }
 
+  private static VerifiedPracticeEntry.Pose practiceEntry(
+      GameContext game, Session owner, StartStagePacket.Result request,
+      CharacterDao.Character character, String stage, String difficulty) {
+    boolean owned = owner.villageEntry() && owner.accountId() > 0 && owner.accountId() == character.accountId()
+        && !owner.shutdownRequested() && !owner.switchChannelRequested();
+    boolean ordinary = !request.restart() && !request.intrusionItem() && request.parallelMazeStep() == 0
+        && request.affixLevel() == 0 && request.gateName().isBlank() && "NORMAL".equals(difficulty);
+    if (!owned || !ordinary) {
+      return null;
+    }
+    return VerifiedPracticeEntry.authorizedPose(game, stage, "Sector01");
+  }
+
   private static StageLicenseDao.Stage deliver(
       GameContext context,
       Session session,
@@ -108,11 +123,12 @@ public final class DungeonEntry {
       Consumer<FrameInput> accepted,
       CharacterDao.Character character,
       StageLicenseDao.Stage stage,
-      String difficulty) {
+      String difficulty,
+      VerifiedPracticeEntry.Pose pose) {
     if (accepted == null) {
       return stage;
     }
-    var frame = new FrameInput(context, session, request, character, stage, difficulty);
+    var frame = new FrameInput(context, session, request, character, stage, difficulty, pose);
     try {
       accepted.accept(frame);
     } finally {
@@ -132,11 +148,13 @@ public final class DungeonEntry {
     private final long role;
     private final int level;
     private final String difficulty;
+    private final VerifiedPracticeEntry.Pose practicePose;
     private boolean active = true;
 
     private FrameInput(
         GameContext context, Session owner, StartStagePacket.Result request,
-        CharacterDao.Character character, StageLicenseDao.Stage destination, String difficulty) {
+        CharacterDao.Character character, StageLicenseDao.Stage destination, String difficulty,
+        VerifiedPracticeEntry.Pose pose) {
       this.context = context;
       this.owner = owner;
       this.request = request;
@@ -146,6 +164,14 @@ public final class DungeonEntry {
       this.role = character.id();
       this.level = character.level();
       this.difficulty = difficulty;
+      this.practicePose = pose;
+    }
+
+    public void bindPractice(GameContext game, Session player, StartStagePacket.Result packet) {
+      if (practicePose != null) {
+        check(game, player, packet);
+        VerifiedPracticeEntry.bind(player, practicePose);
+      }
     }
 
     public StageLicenseDao.Stage stage() {
