@@ -17,21 +17,28 @@ import org.jfzr.physics.authored.ScenePhysics.Vector;
 final class TrainingLabLayout {
   private static final int FIRST_TICK = 1;
   private static final int SECOND_TICK = 2;
+  private static final int CLEARANCE_TICK = 3;
+  private static final int FOLLOW_THROUGH_TICK = 4;
   private static final int ARTIST_SEED = 19593;
   private static final Rotation UPRIGHT = new Rotation(1, 0, 0, 0);
   private static final double CUT_HEIGHT = .96;
   private static final double LANE_DEPTH = 2.8;
   private static final Vector LEFT = new Vector(-1.1, CUT_HEIGHT, LANE_DEPTH);
   private static final Vector RIGHT = new Vector(1.2, CUT_HEIGHT, LANE_DEPTH);
+  private static final Vector TURN = new Vector(2.4, CUT_HEIGHT, LANE_DEPTH + .04);
+  private static final Vector FOLLOW_THROUGH = new Vector(3.8, CUT_HEIGHT, LANE_DEPTH + .04);
   private static final Geometry LAB = new Geometry(new Vector(0, .92, LANE_DEPTH), UPRIGHT,
       new Vector(.37, .71, .31), new Vector(3.2, .8, LANE_DEPTH), UPRIGHT, ARTIST_SEED);
   private static final List<Joint> RIG = List.of(
       new Joint(-1, new Vector(0, 0, 0), 0, 0),
       new Joint(0, new Vector(0, .85, 0), .12, 1.65));
-  // 作者选择一个不过阈值的第一击和一个过阈值的回扫。力度仅用于原创道具。
+  // 作者设计同一局部连续轨迹：轻触、回扫破碎、穿过已离场的道具，再命中练习关节。
+  // 这里的拍号是原创轨迹的局部采样编号，不是原版动作帧或新增战斗伤害。
   private static final List<Control> SWEEPS = List.of(
       new Control(FIRST_TICK, LEFT, RIGHT, 2),
-      new Control(SECOND_TICK, RIGHT, LEFT, 9));
+      new Control(SECOND_TICK, RIGHT, LEFT, 9),
+      new Control(CLEARANCE_TICK, LEFT, TURN, 2),
+      new Control(FOLLOW_THROUGH_TICK, TURN, FOLLOW_THROUGH, 9));
 
   private TrainingLabLayout() {}
 
@@ -41,10 +48,15 @@ final class TrainingLabLayout {
       throw new IllegalStateException("Incomplete authored scene; no room-side change");
     }
     Contact first = outcome.contacts().getFirst();
-    Contact second = outcome.contacts().getLast();
+    Contact second = outcome.contacts().get(1);
+    Contact clear = outcome.contacts().get(2);
+    Contact finalHit = outcome.contacts().getLast();
+    int pieces = outcome.shards().size();
     if (first.tick() != FIRST_TICK || second.tick() != SECOND_TICK || first.kind() != Kind.PROP
-        || second.kind() != Kind.PROP || first.fragments() != 0
-        || second.fragments() != outcome.shards().size()) {
+        || second.kind() != Kind.PROP || first.fragments() != 0 || second.fragments() != pieces
+        || clear.tick() != CLEARANCE_TICK || clear.kind() != Kind.MISS || clear.fragments() != pieces
+        || finalHit.tick() != FOLLOW_THROUGH_TICK || finalHit.kind() != Kind.RIG
+        || finalHit.joint() != 1 || finalHit.fragments() != pieces) {
       throw new IllegalStateException("Unexpected authored scene contact sequence");
     }
     return outcome;

@@ -24,6 +24,8 @@ import org.jfzr.game.GameContext;
 import org.jfzr.game.VerifiedPracticeEntry;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.physics.authored.ScenePhysics.Face;
+import org.jfzr.physics.authored.ScenePhysics.Kind;
+import org.jfzr.physics.authored.ScenePhysics.Vector;
 import org.jfzr.physics.authored.ScenePhysics.Shard;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -147,6 +149,10 @@ public final class LiveAuthoredPracticeTrial {
       need(paid != null && paid.endNanos() - paid.startNanos() == 100_000_000L
           && System.nanoTime() < paid.startNanos(), "wrong paid timeline");
       need(inspect(room::authoredPracticeView) == null, "view before second window");
+      if (mode.equals("live")) {
+        // A normal repeat within the actual original skill cooldown must not produce a second debit or result.
+        send(new Packet(0xA99E, NormalPracticeCastTrial.ordinaryCastBody()));
+      }
       if (mode.equals("disconnect")) {
         client.close().sync();
         long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300);
@@ -160,6 +166,16 @@ public final class LiveAuthoredPracticeTrial {
       double error = 0;
       if (mode.equals("live")) {
         error = verifyView(view, paid.castId());
+        need(inspect(session::combatPlayerMp) == 178, "duplicate ordinary cast paid twice");
+        var contacts = view.localGeometry().contacts();
+        String order = contacts.stream().map(hit -> hit.kind().name()).toList().toString();
+        need(order.equals("[PROP, PROP, MISS, RIG]"), "production authored outcome order changed: " + order);
+        System.out.println("contactSequence=" + order + " duplicateCastNoDebit=true");
+        for (var contact : contacts) {
+          System.out.printf(Locale.ROOT, "tick=%d joint=%d fragments=%d fraction=%.15f torque=%s angular=%s%n",
+              contact.tick(), contact.joint(), contact.fragments(), contact.fraction(),
+              contact.torque(), contact.angularDelta());
+        }
         need(inspect(room::authoredPracticeView) == view && inspect(() -> room.combat().settlementEpoch()) == epoch
             && run.equals(inspect(session::dungeonRunId)), "snapshot replaced, stale epoch, or wrong run");
       } else {
@@ -187,6 +203,7 @@ public final class LiveAuthoredPracticeTrial {
     private double verifyView(AuthoredPracticeScene.View view, long cast) {
       need(view != null && view.castId() == cast && view.localGeometry().shards().size() == 20,
           "missing correct 20-piece outcome");
+      verifyRig(view);
       double totalVolume = 0;
       for (var shard : view.localGeometry().shards()) {
         var edges = new HashMap<Long, Integer>();
@@ -211,6 +228,27 @@ public final class LiveAuthoredPracticeTrial {
       double error = Math.abs(totalVolume - expected) / expected;
       need(error < 1e-5, "owned native result volume mismatch");
       return error;
+    }
+
+    private void verifyRig(AuthoredPracticeScene.View view) {
+      var contacts = view.localGeometry().contacts();
+      need(contacts.size() == 4 && contacts.get(2).kind() == Kind.MISS, "unexpected practice follow-through");
+      var hit = contacts.getLast();
+      need(hit.kind() == Kind.RIG && hit.joint() == 1 && hit.tick() == 4 && hit.fragments() == 20,
+          "missing solver-confirmed practice joint");
+      var arm = new Vector(hit.point().x() - hit.anchor().x(), hit.point().y() - hit.anchor().y(),
+          hit.point().z() - hit.anchor().z());
+      var impulse = hit.impulse();
+      var expected = new Vector(arm.y() * impulse.z() - arm.z() * impulse.y(),
+          arm.z() * impulse.x() - arm.x() * impulse.z(), arm.x() * impulse.y() - arm.y() * impulse.x());
+      need(matchesVector(hit.torque(), expected, 1.0) && matchesVector(hit.angularDelta(), expected, 1.65)
+          && expected.y() > 0. && expected.z() < 0., "practice joint torque does not match the real cut");
+    }
+
+    private static boolean matchesVector(Vector measured, Vector expected, double scale) {
+      return Math.abs(measured.x() - expected.x() * scale) < 1e-12
+          && Math.abs(measured.y() - expected.y() * scale) < 1e-12
+          && Math.abs(measured.z() - expected.z() * scale) < 1e-12;
     }
 
     private double determinant(Shard shard, Face face) {

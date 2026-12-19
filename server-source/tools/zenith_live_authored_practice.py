@@ -58,6 +58,11 @@ def invoke(config, case, standard, optional):
     need(proof is not None and proof.group(2) == mode and " ERROR " not in record, "real room receipt absent")
     fragments = 20 if mode == "live" else 0
     need(int(proof.group(3)) == fragments and 0 <= float(proof.group(4)) < 1e-5, "invalid room fracture result")
+    sequence = "contactSequence=[PROP, PROP, MISS, RIG] duplicateCastNoDebit=true"
+    if mode == "live":
+        need(sequence in record, "missing authentic practice contact sequence")
+    else:
+        need(sequence not in record, "unexpected contact sequence in a refused room")
     unavailable = "Authored practice scene disabled during preflight" in record
     if case == "missing":
         need(unavailable, "missing optional component not verified")
