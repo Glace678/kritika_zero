@@ -16,6 +16,7 @@ from zenith_cold_duel_parity import EVIDENCE as DUEL
 import zenith_cold_duel_bound as live_duel
 from zenith_cold_audio_basis import EVIDENCE as AUDIO
 import zenith_cold_lens as lens
+import zenith_cold_workshop_gallery as gallery
 import zenith_cold_shutter as shutter
 import zenith_cold_shadow_cascades as cascades
 import zenith_cold_pad_linux as pad_linux
@@ -50,8 +51,8 @@ CHECKS = {
     **{code: DUEL for code in DUEL_CODES},
     "GV-110": PCSS,
 }
-FROZEN_OPTICS = (lens.CODE, shutter.CODE, cascades.CODE)
-for oracle in (lens, shutter, cascades):
+FROZEN_OPTICS = (lens.CODE, shutter.CODE, cascades.CODE, gallery.CODE)
+for oracle in (lens, shutter, cascades, gallery):
     CHECKS[oracle.CODE] = tuple(dict.fromkeys((BUILD, *oracle.EVIDENCE, "clean/checks/" + oracle.CODE + ".json")))
 CHECKS[pad_linux.CODE] = (*pad_linux.RAW_EVIDENCE, "clean/checks/" + pad_linux.CODE + ".json")
 for code, oracle in NATIVE_ORACLES.items():
