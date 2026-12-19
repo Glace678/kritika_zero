@@ -189,6 +189,7 @@ public final class StageCombatState {
 
   public synchronized boolean useSkill(Session actor, byte[] body, org.jfzr.combat.NativeLaunchBook launches,
       org.jfzr.combat.SkillBlessingBook book, java.util.function.Consumer<Packet> changes) {
+    requireLiveRoomOwner(actor);
     long now = System.nanoTime();
     if (combatDb == null || !casts.start(combatDb, combatResources, actor, body, now, launches)) {
       return false;
@@ -1665,16 +1666,27 @@ public final class StageCombatState {
     return reserveSettlement() >= 0;
   }
 
-  public synchronized void setCurrentSector(Session clientSession, String inputSector) {
-    setSector(clientSession, inputSector, false);
+  public void setCurrentSector(Session clientSession, String inputSector) {
+    transitionSector(clientSession, inputSector, false);
   }
 
   /** Applies a validated link or floor transition once, including entry into a same-named sector. */
-  public synchronized void enterSectorAfterGate(Session clientSession, String inputSector) {
+  public void enterSectorAfterGate(Session clientSession, String inputSector) {
     if (inputSector == null || inputSector.isBlank()) {
       throw new IllegalArgumentException("Missing destination sector");
     }
-    setSector(clientSession, inputSector, true);
+    transitionSector(clientSession, inputSector, true);
+  }
+
+  private void transitionSector(Session clientSession, String inputSector, boolean newInstance) {
+    if (!detached) {
+      requireLiveRoomOwner(clientSession);
+      setSector(clientSession, inputSector, newInstance);
+      return;
+    }
+    synchronized (this) {
+      setSector(clientSession, inputSector, newInstance);
+    }
   }
 
   private void setSector(Session clientSession, String inputSector, boolean newInstance) {
@@ -1924,7 +1936,18 @@ public final class StageCombatState {
     }
   }
 
-  public synchronized void resetSectorClear() {
+  public void resetSectorClear() {
+    if (!detached) {
+      monsterHealth.requireOwner();
+      resetSectorOnWriter();
+      return;
+    }
+    synchronized (this) {
+      resetSectorOnWriter();
+    }
+  }
+
+  private void resetSectorOnWriter() {
     waveSerials.clearSector();
     toughness.reset();
     DESTROYED.clear();

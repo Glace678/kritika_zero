@@ -17,7 +17,9 @@ import io.netty.channel.local.LocalServerChannel;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.world.stage.StageGraph;
@@ -71,29 +73,101 @@ public final class PortalRoomLifecycleRegression {
     return combat.settlementEpoch() - before;
   }
 
-  private static void trial(Channel owner, Channel observer, Portal portal, boolean legacy) {
+  private static void awaitOldBlock(AtomicReference<Thread> waiting) throws Exception {
+    long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+    while (System.nanoTime() < until) {
+      var thread = waiting.get();
+      if (thread.getState() == Thread.State.BLOCKED
+          && Arrays.stream(thread.getStackTrace()).anyMatch(frame ->
+              "org.jfzr.protocol.StageCombatState".equals(frame.getClassName())
+                  && "enterSectorAfterGate".equals(frame.getMethodName()))) {
+        return;
+      }
+      Thread.sleep(1);
+    }
+    throw new AssertionError("old owner transfer did not wait at the real entry method");
+  }
+
+  private static long heldTransfer(Session actor, String destination, boolean oldMonitor) throws Exception {
+    var combat = actor.stageRoom().combat();
+    var entering = new CountDownLatch(1);
+    var writer = new AtomicReference<Thread>();
+    io.netty.util.concurrent.Future<Long> switchSector;
+    synchronized (combat) {
+      switchSector = actor.channel().eventLoop().submit(() -> {
+        writer.set(Thread.currentThread());
+        entering.countDown();
+        return change(actor, destination, false);
+      });
+      need(entering.await(5, TimeUnit.SECONDS), "normal transfer never started");
+      if (oldMonitor) {
+        awaitOldBlock(writer);
+      } else {
+        need(switchSector.get(5, TimeUnit.SECONDS) == 1, "normal owner transfer waited for battle monitor");
+      }
+    }
+    return switchSector.get(5, TimeUnit.SECONDS);
+  }
+
+  private static void requireRejected(Runnable command) {
+    try {
+      command.run();
+    } catch (IllegalStateException expected) {
+      return;
+    }
+    throw new AssertionError("retired room or off-owner lane accepted a sector entry");
+  }
+
+  private static void trial(Channel owner, Channel observer, Portal portal, boolean legacy) throws Exception {
     var actor = new Session("authored-portal-owner", owner, Stage.GAME);
     var combat = actor.stageRoom().combat();
-    var result = owner.eventLoop().submit(() -> {
+    owner.eventLoop().submit(() -> {
       actor.currentStage(portal.dest().stage());
       actor.combatSector(portal.start());
-      long changed = change(actor, portal.dest().sector(), legacy);
-      need(changed == (legacy ? 2 : 1), "wrong number of reset publications for a real portal");
-      long same = change(actor, portal.dest().sector(), legacy);
-      need(same == 1, "same-named next instance did not reset exactly once");
-      return new long[] {changed, same};
-    }).syncUninterruptibly().getNow();
+      int old = combat.baseSerial(0);
+      need(old > 0 && combat.baseSerial(0) == old, "starting ordinal lost identity");
+    }).get(5, TimeUnit.SECONDS);
+    boolean oldMonitor = Boolean.getBoolean("fixture.sectorLegacy");
+    String destination = portal.dest().sector();
+    long changed = legacy
+        ? owner.eventLoop().submit(() -> change(actor, destination, true)).get(5, TimeUnit.SECONDS)
+        : heldTransfer(actor, destination, oldMonitor);
+    need(changed == (legacy ? 2 : 1), "wrong number of reset publications for a real portal");
+    long same = owner.eventLoop().submit(() -> {
+      long before = combat.sectorEntryGeneration();
+      int serial = combat.baseSerial(0);
+      combat.setCurrentSector(actor, destination);
+      need(combat.sectorEntryGeneration() == before && combat.baseSerial(0) == serial,
+          "ordinary same-sector repeat advanced epoch or changed ordinal");
+      long publication = change(actor, destination, legacy);
+      need(combat.baseSerial(0) > serial && combat.sectorEntryGeneration() == before + 1,
+          "fresh same-named instance reused serials or did not advance once");
+      return publication;
+    }).get(5, TimeUnit.SECONDS);
+    need(same == 1, "same-named next instance did not reset exactly once");
+    long[] result = {changed, same};
     observer.eventLoop().submit(() -> {
       need(!owner.eventLoop().inEventLoop(), "not a different event loop");
       need(combat.settlementEpoch() == result[0] + result[1] && !combat.settlementDone(),
           "observer snapshot drift");
     }).syncUninterruptibly();
+    if (!legacy && !oldMonitor) {
+      observer.eventLoop().submit(() ->
+          requireRejected(() -> combat.enterSectorAfterGate(actor, destination))).get(5, TimeUnit.SECONDS);
+      owner.eventLoop().submit(() -> {
+        actor.leaveStageRoom();
+        requireRejected(() -> combat.enterSectorAfterGate(actor, destination));
+        need(actor.stageRoom().combat().sectorEntryGeneration() == 0, "retired entry touched replacement");
+      }).get(5, TimeUnit.SECONDS);
+    }
+    System.out.printf("OWNER_SECTOR pid=%d blocked=%s oldActorEpochs=%d,%d%n",
+        ProcessHandle.current().pid(), oldMonitor, changed, same);
     System.out.println("PORTAL PASS name=" + portal.gate() + " destination=" + portal.dest()
         + " spawn=" + Arrays.toString(portal.spawn())
         + " distinctEpochs=" + result[0] + " sameEpochs=" + result[1]);
   }
 
-  public static void main(String[] args) {
+  public static void main(String[] args) throws Exception {
     var portal = originalPortal(Path.of(args[0]), Path.of(args[1]));
     boolean legacy = args.length == 3 && args[2].equals("legacy");
     var listening = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());

@@ -1987,7 +1987,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       String gateName = org.jfzr.world.stage.StagePortals.requestedGate(packet);
       if (currentStage != null && combatSector != null && gateName != null) {
         var room = clientSession.stageRoom().combat();
-        var tower = room.tower();
+        var tower = room.hasTower() ? room.tower() : null;
         if (tower != null) {
           if (!room.towerMayAdvance() || !tower.advance(gateName)) {
             return;
