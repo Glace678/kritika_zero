@@ -11,6 +11,10 @@ from zenith_cold_audit import claim, same
 from zenith_cold_book import ALL, authentic
 from zenith_cold_catalog import EVIDENCE, recheck
 import zenith_cold_contact
+import zenith_cold_ccd as ccd
+import zenith_cold_contact_corner_native as corner
+import zenith_cold_duel_gv56 as duel56
+import zenith_cold_duel_gv57 as duel57
 import zenith_cold_cotangent as cotangent
 import zenith_cold_prd
 import zenith_cold_face as face
@@ -38,6 +42,10 @@ from zenith_stock_rollback import relative
 
 
 NATIVE_ORACLES = {
+    ccd.CODE: ccd,
+    corner.CODE: corner,
+    duel56.CODE: duel56,
+    duel57.CODE: duel57,
     "EO-01": zenith_cold_contact,
     "EO-14": zenith_cold_prd,
     "GV-65": zenith_cold_forge,
@@ -47,7 +55,8 @@ NATIVE_ORACLES = {
     sweep.CODE: sweep,
     face.CODE: face,
 }
-WINDOWED = ("EO-02", "EO-03", "EO-04", face.CODE, "EO-14", "GV-65", sweep.CODE)
+WINDOWED = ("EO-02", "EO-03", "EO-04", face.CODE, "EO-14", "GV-65", sweep.CODE,
+            ccd.CODE, corner.CODE, duel56.CODE, duel57.CODE)
 
 LINKS = {
     "GV-139": ("01", "02"),

@@ -277,6 +277,32 @@ public final class QuestSync {
     };
   }
 
+  /** Observe committed inventory gains without treating them as a quest submission. */
+  public void publishInventoryQuestChanges(Session session, int owner, java.util.Set<String> grantedItems) {
+    if (grantedItems.isEmpty()) {
+      return;
+    }
+    try {
+      var role = character(session);
+      if (role == null || role.id() != owner) {
+        return;
+      }
+      for (var active : context.quests().snapshot(role.id()).active()) {
+        if (!"ACCEPTED".equals(active.state())) {
+          continue;
+        }
+        var rule = rules.find(active.questId());
+        if (rule != null && !java.util.Collections.disjoint(
+            rule.complete().child("Items").pairs().keySet(), grantedItems)) {
+          restore(session);
+          return;
+        }
+      }
+    } catch (RuntimeException notification) {
+      log.warn("[quest] Unable to publish committed inventory quest progress", notification);
+    }
+  }
+
   public void restore(Session clientSession) {
     CharacterDao.Character currentCharacter = this.character(clientSession);
     if (currentCharacter != null) {

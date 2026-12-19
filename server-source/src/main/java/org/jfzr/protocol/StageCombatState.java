@@ -44,8 +44,8 @@ public final class StageCombatState {
       "i64".equalsIgnoreCase(System.getProperty("jfzr.combatHpEncoding", "i64"));
   private volatile int playerSerial;
   private final Map<Integer, String> MONSTER_SERIALS = new ConcurrentHashMap<>();
-  private final Map<Integer, Double> MONSTER_MAX_HP_MAP = new ConcurrentHashMap<>();
-  private final Map<Integer, Double> remainingMonsterHp = new java.util.HashMap<>();
+  private final StageMonsterHealth monsterHealth;
+  private final boolean detachedHealth;
   private final Map<Integer, String> PENDING_ALIVE = new ConcurrentHashMap<>();
   private final Map<Integer, Integer> SERIAL_REGIDX = new ConcurrentHashMap<>();
   private final Map<Integer, Boolean> DESTROYED = new ConcurrentHashMap<>();
@@ -350,15 +350,31 @@ public final class StageCombatState {
       buffer.putInt(levelOffset, stats.actor().level());
     }
 
-    MONSTER_MAX_HP_MAP.put(serial, (double) stats.maxHp());
+    monsterHealth.setMaximum(serial, (double) stats.maxHp());
   }
 
   public StageCombatState() {
-    this(StageWaveSerials.offline());
+    this(StageWaveSerials.offline(), null);
   }
 
-  public StageCombatState(StageWaveSerials waveSerials) {
+  public static StageCombatState detached(StageWaveSerials waveSerials) {
+    return new StageCombatState(waveSerials, null);
+  }
+
+  public static StageCombatState live(StageWaveSerials waveSerials, Runnable requireOwner) {
+    return new StageCombatState(waveSerials, java.util.Objects.requireNonNull(requireOwner));
+  }
+
+  private StageCombatState(StageWaveSerials waveSerials, Runnable requireOwner) {
     this.waveSerials = waveSerials;
+    detachedHealth = requireOwner == null;
+    monsterHealth = new StageMonsterHealth(detachedHealth ? this::requireBattleMonitor : requireOwner);
+  }
+
+  private void requireBattleMonitor() {
+    if (!Thread.holdsLock(this)) {
+      throw new IllegalStateException("Detached room health changes require the battle monitor");
+    }
   }
 
   public synchronized int playerSerial() {
@@ -379,9 +395,11 @@ public final class StageCombatState {
         noteLocalPlayerIdentity(frameIndex, frameBody);
         break;
       case 27988:
+        monsterHealth.requireOwner();
         noteNamedNpcFrame(clientSession, frameIndex, frameBody);
         break;
       case 63236:
+        monsterHealth.requireOwner();
         noteBaseMonsterFrame(clientSession, frameIndex, frameBody);
         break;
     }
@@ -469,7 +487,7 @@ public final class StageCombatState {
     }
     // isolated, table-less legacy probe
     if (observedHealth != null) {
-      MONSTER_MAX_HP_MAP.put(currentNpcSerial, observedHealth[1]);
+      monsterHealth.setMaximum(currentNpcSerial, observedHealth[1]);
       log.info(
           "[combat] 采集到波次/具名 NPC Serial={} npc={} 类型={} Hp={} MaxHp={} owner={}"
               + " pos=({},{}) (0x6D54 帧{})",
@@ -515,7 +533,7 @@ public final class StageCombatState {
       baseMaxHp = readU64(frameBody, 20);
       baseCurrentHp = readU64(frameBody, 28);
       if (baseMaxHp > 0L) {
-        MONSTER_MAX_HP_MAP.put(spawnSerial, (double) baseMaxHp);
+        monsterHealth.setMaximum(spawnSerial, (double) baseMaxHp);
       }
 
       if (previousBinding == null) {
@@ -611,6 +629,7 @@ public final class StageCombatState {
         || boundDifficulty != owner.dungeonDifficulty() || !permit.authorizes(owner)) {
       return false;
     }
+    monsterHealth.requireOwner();
     int serial = permit.serial();
     if (serial == playerSerial || serial == bossSerial || owner.isTrialMentor(serial)
         || !permit.npc().equals(owner.questNpcId(serial)) || DESTROYED.containsKey(serial)
@@ -620,8 +639,7 @@ public final class StageCombatState {
     }
     MONSTER_SERIALS.remove(serial);
     SERIAL_REGIDX.remove(serial);
-    MONSTER_MAX_HP_MAP.remove(serial);
-    remainingMonsterHp.remove(serial);
+    monsterHealth.retire(serial);
     toughness.remove(serial);
     physics.remove(serial);
     return true;
@@ -732,6 +750,7 @@ public final class StageCombatState {
     log.info(
         "[combat] \u26050xA6B8 RequestProjectileHit count={} \u53ef\u89e3\u6790={} len={}",
         new Object[] {claimedHits, hitCount, payload.length});
+    monsterHealth.requireOwner();
     int appliedHits = 0;
 
     for (int hitIndex = 0; hitIndex < hitCount; hitIndex++) {
@@ -989,24 +1008,42 @@ public final class StageCombatState {
   }
 
   /** Remaining HP is scoped to the currently loaded sector, not to the login session. */
-  public synchronized double monsterHp(int serial) {
-    return remainingMonsterHp.getOrDefault(serial, -1.0);
-  }
-
-  public synchronized void monsterHp(int serial, double hp) {
-    remainingMonsterHp.put(serial, hp);
-  }
-
-  public synchronized void clearMonsterHp() {
-    remainingMonsterHp.clear();
-  }
-
-  public synchronized double monsterMaxHp(int inputNpcSerial) {
-    Double maximumHealth = MONSTER_MAX_HP_MAP.get(inputNpcSerial);
-    if (maximumHealth == null || !Double.isFinite(maximumHealth) || maximumHealth <= 0) {
-      return -1.0;
+  public double monsterHp(int serial) {
+    if (!detachedHealth) {
+      return monsterHealth.remaining(serial);
     }
-    return maximumHealth;
+    synchronized (this) {
+      return monsterHealth.remaining(serial);
+    }
+  }
+
+  public void monsterHp(int serial, double hp) {
+    if (!detachedHealth) {
+      monsterHealth.setRemaining(serial, hp);
+      return;
+    }
+    synchronized (this) {
+      monsterHealth.setRemaining(serial, hp);
+    }
+  }
+
+  public void clearMonsterHp() {
+    if (!detachedHealth) {
+      monsterHealth.clearRemaining();
+      return;
+    }
+    synchronized (this) {
+      monsterHealth.clearRemaining();
+    }
+  }
+
+  public double monsterMaxHp(int serial) {
+    if (!detachedHealth) {
+      return monsterHealth.maximum(serial);
+    }
+    synchronized (this) {
+      return monsterHealth.maximum(serial);
+    }
   }
 
   private double damageTarget(
@@ -1611,8 +1648,7 @@ public final class StageCombatState {
     settlementRequested = false;
     settlementVersion++;
     MONSTER_SERIALS.clear();
-    MONSTER_MAX_HP_MAP.clear();
-    remainingMonsterHp.clear();
+    monsterHealth.clearSector();
     opponents.clear();
     phaseStarted.clear();
     baseSerials.clear();

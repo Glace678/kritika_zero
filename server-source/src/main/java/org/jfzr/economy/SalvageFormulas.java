@@ -58,8 +58,11 @@ public final class SalvageFormulas {
           "PriceTable.lua", "GetPrice.lua", "GetDisassembleFee.lua", "GetDisassembleOutputId.lua");
   private final Map<String, Fn> fn;
   private final Map<String, Object> initial;
+  private final Path resourceRoot;
+  private String disassemblySource;
 
   public SalvageFormulas(Path resource) throws IOException {
+    resourceRoot = resource;
     Map<String, Fn> defs = new HashMap<>();
     List<Map.Entry<Chunk, List<Stmt>>> chunks = new ArrayList<>();
     for (String name : SCRIPTS) {
@@ -94,6 +97,35 @@ public final class SalvageFormulas {
         throw new IllegalArgumentException("Installed salvage formula is missing " + key);
       }
     }
+  }
+
+  /** Resolve a duplicate catalogue key only through the installed first-party table manifest. */
+  synchronized String disassemblySource() {
+    if (disassemblySource == null) {
+      try {
+        var root = resourceRoot.resolve("Common/Database").toRealPath();
+        var doc = org.jfzr.data.dao.QuestRulesDao.document(root.resolve("DBList.xml"));
+        var database = org.jfzr.data.dao.QuestRulesDao.read(doc.getDocumentElement())
+            .child("DatabaseList");
+        String declared = database.value("ItemDisassemblyInfoPath");
+        String prefix = "/Database/";
+        if (!declared.startsWith(prefix)) {
+          throw new IllegalArgumentException("Invalid disassembly definition path");
+        }
+        String file = declared.substring(prefix.length());
+        if (!file.matches("ItemDisassemblyInfo(?:_[A-Za-z0-9_-]+)?[.]xml")) {
+          throw new IllegalArgumentException("Unknown disassembly definition path");
+        }
+        var table = root.resolve(file);
+        if (!Files.isRegularFile(table) || !table.toRealPath().startsWith(root)) {
+          throw new IllegalArgumentException("Missing local disassembly definition");
+        }
+        disassemblySource = file;
+      } catch (Exception failure) {
+        throw new IllegalArgumentException("Ambiguous catalogue without local disassembly authority", failure);
+      }
+    }
+    return disassemblySource;
   }
 
   /** Execute the installed pure price function, preserving its level/grade branches. */

@@ -119,15 +119,47 @@ public final class DisassembleService {
     }
   }
 
+  private long selectRecipe(Connection connection, String key) throws SQLException {
+    try (var read = connection.prepareStatement("SELECT row_id FROM ItemDisassemblyInfo WHERE Id=?")) {
+      read.setString(1, key);
+      try (var rows = read.executeQuery()) {
+        long first = requireRecipeRow(rows);
+        if (!rows.next()) {
+          return first;
+        }
+      }
+    }
+    try (var read = connection.prepareStatement(
+        "SELECT row_id FROM ItemDisassemblyInfo WHERE Id=? AND src_file=?")) {
+      read.setString(1, key);
+      read.setString(2, formulas.disassemblySource());
+      try (var rows = read.executeQuery()) {
+        long selected = requireRecipeRow(rows);
+        if (rows.next()) {
+          throw new IllegalArgumentException("Ambiguous recipe in the declared disassembly source");
+        }
+        return selected;
+      }
+    }
+  }
+
+  private static long requireRecipeRow(ResultSet rows) throws SQLException {
+    if (!rows.next()) {
+      throw new IllegalArgumentException("Unmapped salvage recipe");
+    }
+    return rows.getLong(1);
+  }
+
   private void accumulateOutputs(Connection connection, Input input, Map<String, Integer> rewards)
       throws SQLException {
+    long recipe = selectRecipe(connection, input.key);
     try (var findItemDisassemblyInfo =
         connection.prepareStatement(
             """
-            SELECT o.ItemId,o.QuantityRange FROM ItemDisassemblyInfo i JOIN DisassemblyOutput o
-               ON CAST(o._parent_row_id AS INTEGER)=i.row_id AND o._parent_table='ItemDisassemblyInfo'
-            WHERE i.Id=? ORDER BY CAST(o._ordinal AS INTEGER),o.row_id""")) {
-      findItemDisassemblyInfo.setString(1, input.key);
+            SELECT ItemId,QuantityRange FROM DisassemblyOutput
+            WHERE CAST(_parent_row_id AS INTEGER)=? AND _parent_table='ItemDisassemblyInfo'
+            ORDER BY CAST(_ordinal AS INTEGER),row_id""")) {
+      findItemDisassemblyInfo.setLong(1, recipe);
       try (var rows = findItemDisassemblyInfo.executeQuery()) {
         int n = 0;
         while (rows.next()) {

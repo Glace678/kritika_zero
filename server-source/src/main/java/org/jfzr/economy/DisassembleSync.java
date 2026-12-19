@@ -10,6 +10,7 @@ import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.game.GameContext;
+import org.jfzr.game.QuestSync;
 import org.jfzr.feature.*;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.Phase8EconomyCodec;
@@ -37,6 +38,14 @@ public final class DisassembleSync {
       GameContext ctx, Session clientSession, List<DisassembleService.Slot> slots)
       throws Exception {
     int owner = EconomySession.owner(ctx, clientSession, true);
+    var result = applyAndPublishBag(ctx, clientSession, owner, slots);
+    publishQuestProgress(ctx, clientSession, owner, result);
+    return result;
+  }
+
+  private static DisassembleService.Result applyAndPublishBag(
+      GameContext ctx, Session clientSession, int owner, List<DisassembleService.Slot> slots)
+      throws Exception {
     var result =
         new DisassembleService(ctx.database(), readFormulas(ctx), ThreadLocalRandom.current())
             .execute(owner, slots);
@@ -86,7 +95,7 @@ public final class DisassembleSync {
                     new DisassembleService.Slot(
                         disassembleEntry.tabCategory(), disassembleEntry.slotIndex()))
             .toList();
-    var result = apply(ctx, clientSession, slots);
+    var result = applyAndPublishBag(ctx, clientSession, owner, slots);
     if (EconomySession.same(clientSession, owner)) {
       var totalMap = new LinkedHashMap<String, Integer>();
       for (var inventoryChange : result.grants()) {
@@ -118,7 +127,24 @@ public final class DisassembleSync {
               0, totalYields, eachList, req.disassemblyType(), slotIndexes));
       ctx.sendPacket(clientSession, Phase8EconomyCodec.disassemblyFinished(true));
     }
+    publishQuestProgress(ctx, clientSession, owner, result);
     return result;
+  }
+
+  private static void publishQuestProgress(
+      GameContext ctx, Session session, int owner, DisassembleService.Result result) {
+    if (!EconomySession.same(session, owner)) {
+      return;
+    }
+    Set<String> grantedItems = new HashSet<>();
+    for (var grant : result.grants()) {
+      if (grant.added() > 0) {
+        grantedItems.add(grant.item().itemId());
+      }
+    }
+    if (!grantedItems.isEmpty()) {
+      new QuestSync(ctx).publishInventoryQuestChanges(session, owner, grantedItems);
+    }
   }
 
   private DisassembleSync() {}

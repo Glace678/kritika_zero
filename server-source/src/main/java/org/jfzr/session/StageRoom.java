@@ -22,10 +22,13 @@ public final class StageRoom {
 
   StageRoom(Session owner) {
     this.owner = owner;
-    waveSerials = owner.channel() == null
-        ? StageWaveSerials.offline()
-        : new StageWaveSerials(this::requireWaveOwner);
-    combat = new StageCombatState(waveSerials);
+    if (owner.channel() == null) {
+      waveSerials = StageWaveSerials.offline();
+      combat = StageCombatState.detached(waveSerials);
+    } else {
+      waveSerials = new StageWaveSerials(this::requireOwnerLane);
+      combat = StageCombatState.live(waveSerials, this::requireOwnerLane);
+    }
   }
 
   /**
@@ -67,10 +70,11 @@ public final class StageRoom {
     return waves;
   }
 
-  private void requireWaveOwner() {
+  private void requireOwnerLane() {
     var channel = owner.channel();
-    if (!channel.isRegistered() || !channel.eventLoop().inEventLoop() || owner.stageRoom() != this) {
-      throw new IllegalStateException("Wave serial mutation requires the current room owner");
+    if (channel == null || !channel.isRegistered() || !channel.eventLoop().inEventLoop()
+        || owner.stageRoom() != this) {
+      throw new IllegalStateException("Room mutation requires the current room owner");
     }
   }
 
