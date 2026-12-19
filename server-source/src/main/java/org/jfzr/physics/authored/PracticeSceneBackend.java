@@ -20,6 +20,7 @@ public final class PracticeSceneBackend implements AutoCloseable {
   private static final int WAITING_ROOMS = 2;
   private static final String ACTIVE = "jfzr.p14.authoredPracticeScene";
   private static final String DEPLOYMENT = "jfzr.p14.authoredPracticeDeployment";
+  private static final String CAPTURE = "jfzr.p14.capturePaidPractice";
   private final ScenePhysics provider;
   private final ThreadPoolExecutor nativeLane;
   private final AtomicBoolean closed = new AtomicBoolean();
@@ -57,6 +58,25 @@ public final class PracticeSceneBackend implements AutoCloseable {
       return true;
     } catch (RejectedExecutionException fullOrClosing) {
       return false;
+    }
+  }
+
+  public void observe(long castId, ScenePhysics.Outcome geometry) {
+    if (closed.get() || !Boolean.getBoolean(CAPTURE)) {
+      return;
+    }
+    try {
+      nativeLane.execute(() -> capture(castId, geometry));
+    } catch (RejectedExecutionException fullOrClosing) {
+      // 诊断允许丢弃，不能阻塞房间或改变技能。
+    }
+  }
+
+  private static void capture(long castId, ScenePhysics.Outcome geometry) {
+    try {
+      PracticeSceneRecording.record(castId, geometry);
+    } catch (LinkageError | IllegalArgumentException unavailable) {
+      LOG.debug("Local authored scene recording unavailable: {}", unavailable.getClass().getSimpleName());
     }
   }
 

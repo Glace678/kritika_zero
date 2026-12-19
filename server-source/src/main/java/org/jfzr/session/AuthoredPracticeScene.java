@@ -66,18 +66,19 @@ public final class AuthoredPracticeScene {
       schedule(backend, ticket);
       return;
     }
-    if (!backend.queue(result -> room.runOnOwner(() -> publish(ticket, result)))) {
+    if (!backend.queue(result -> room.runOnOwner(() -> publish(backend, ticket, result)))) {
       expire(ticket);
     }
   }
 
-  private void publish(Ticket ticket, Outcome result) {
+  private void publish(PracticeSceneBackend backend, Ticket ticket, Outcome result) {
     boolean active = samePaidActor(ticket)
         && System.nanoTime() - ticket.cast().endNanos() < RESULT_GRACE;
     expire(ticket);
     if (active && result != null) {
       observed = ticket;
       view = new View(ticket.cast().castId(), ticket.origin(), result);
+      backend.observe(view.castId(), result);
     }
   }
 
