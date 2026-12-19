@@ -109,10 +109,47 @@ public final class InitialNpcRosterGateRegression {
     need(session.gate().open("authored-load"), "suspend loading gate required");
     game.sendPacket(session, load);
     need(roster(room) == null, "roster published while load was suspended");
-    int released = session.gate().close(session, (owner, opcode, body) ->
-        game.sendRaw(owner, new Packet(opcode, body)), "authored ready");
-    need(released == 1, "real gate did not release exactly one load end");
     return new Sent(wave, base, load);
+  }
+
+  private static void verifyCaptureBlocked(AtomicReference<Thread> running) throws Exception {
+    long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+    while (System.nanoTime() < limit) {
+      var thread = running.get();
+      if (thread.getState() == Thread.State.BLOCKED
+          && Arrays.stream(thread.getStackTrace()).anyMatch(frame ->
+              "org.jfzr.protocol.StageCombatState".equals(frame.getClassName())
+                  && "captureEntryRoster".equals(frame.getMethodName()))) {
+        return;
+      }
+      Thread.sleep(1);
+    }
+    throw new AssertionError("original gate release did not block in initial roster capture");
+  }
+
+  private static void release(GameContext game, Session session) throws Exception {
+    var started = new CountDownLatch(1);
+    var running = new AtomicReference<Thread>();
+    boolean legacy = Boolean.getBoolean("fixture.rosterLegacy");
+    io.netty.util.concurrent.Future<Integer> released;
+    synchronized (session.stageRoom().combat()) {
+      released = session.channel().eventLoop().submit(() -> {
+        running.set(Thread.currentThread());
+        started.countDown();
+        return session.gate().close(session, (owner, opcode, body) ->
+            game.sendRaw(owner, new Packet(opcode, body)), "authored ready");
+      });
+      need(started.await(5, TimeUnit.SECONDS), "real gate release did not start");
+      if (legacy) {
+        verifyCaptureBlocked(running);
+      } else {
+        need(released.get(5, TimeUnit.SECONDS) == 1 && roster(session.stageRoom()) != null,
+            "real gate release waited for unrelated room monitor");
+      }
+    }
+    need(released.get(5, TimeUnit.SECONDS) == 1, "real gate did not release exactly one load end");
+    System.out.printf("ROSTER_COMMIT_LANE pid=%d captureBlocked=%s published=true%n",
+        ProcessHandle.current().pid(), legacy);
   }
 
   private static void examine(StageRoom room) throws Exception {
@@ -288,6 +325,7 @@ public final class InitialNpcRosterGateRegression {
       var channel = connect(owner, address);
       var session = new Session("initial-roster-fixture", channel, Stage.GAME);
       var result = channel.eventLoop().submit(() -> load(game, session)).get(8, TimeUnit.SECONDS);
+      release(game, session);
       verifyNext(wire, result.wave());
       verifyNext(wire, result.base());
       verifyNext(wire, result.load());

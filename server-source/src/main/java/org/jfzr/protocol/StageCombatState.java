@@ -133,7 +133,7 @@ public final class StageCombatState {
 
   public void observeMotion(Session clientSession, Packet packet) {
     if (!detached) {
-      requireLiveGeometryOwner(clientSession);
+      requireLiveRoomOwner(clientSession);
       recordMotion(clientSession, packet);
       return;
     }
@@ -142,11 +142,11 @@ public final class StageCombatState {
     }
   }
 
-  private void requireLiveGeometryOwner(Session clientSession) {
+  private void requireLiveRoomOwner(Session clientSession) {
     if (!detached) {
       monsterHealth.requireOwner();
       if (clientSession == null || clientSession.stageRoom().combat() != this) {
-        throw new IllegalStateException("Room geometry requires the current room session");
+        throw new IllegalStateException("Room mutation requires the current room session");
       }
     }
   }
@@ -171,7 +171,7 @@ public final class StageCombatState {
 
   public synchronized org.jfzr.combat.SkillCast.PaidPractice paidPractice(
       Session owner, org.jfzr.game.VerifiedPracticeEntry.Pose origin) {
-    requireLiveGeometryOwner(owner);
+    requireLiveRoomOwner(owner);
     if (origin == null || !geometry.stillAtPracticeOrigin(origin)) {
       return null;
     }
@@ -298,7 +298,7 @@ public final class StageCombatState {
       int stageLevel,
       int level,
       String difficulty) {
-    requireLiveGeometryOwner(clientSession);
+    requireLiveRoomOwner(clientSession);
     roleLevel = Math.max(1, level);
     if (formulas != null
         && java.util.Objects.equals(boundRun, clientSession.dungeonRunId())
@@ -674,6 +674,7 @@ public final class StageCombatState {
   }
 
   public synchronized int flushPendingAlive(Session clientSession) {
+    requireLiveRoomOwner(clientSession);
     int registered = 0;
     for (int serial : List.copyOf(PENDING_ALIVE.keySet())) {
       var kind = NpcClassifier.kindOf(npcForSerial(clientSession, serial));
@@ -706,9 +707,9 @@ public final class StageCombatState {
     }
   }
 
-  /** Capture the initial registered scene under a single owner transaction, never from planned frames. */
-  public synchronized EntryRoster captureEntryRoster(Session session, long generation) {
-    requireLiveGeometryOwner(session);
+  /** Capture registered actors on their only writer lane, never from planned frames. */
+  public EntryRoster captureEntryRoster(Session session, long generation) {
+    requireLiveRoomOwner(session);
     if (detached || generation != sectorEntryGeneration) {
       return null;
     }
@@ -1350,6 +1351,9 @@ public final class StageCombatState {
   }
 
   public synchronized void markDestroyed(int[] actorSerials) {
+    if (!detached) {
+      monsterHealth.requireOwner();
+    }
     if (actorSerials != null) {
       for (int actorSerial : actorSerials) {
         SECTOR_ALIVE.remove(actorSerial);
@@ -1688,6 +1692,7 @@ public final class StageCombatState {
   }
 
   public synchronized boolean sendSectorClearProbe(Session clientSession, String reason) {
+    requireLiveRoomOwner(clientSession);
     int livingCount = SECTOR_ALIVE.size();
     int knownNpcCount = MONSTER_SERIALS.size();
     String currentSectorOf = sectorOf(clientSession);
