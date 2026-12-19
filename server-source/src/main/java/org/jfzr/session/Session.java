@@ -378,7 +378,7 @@ public final class Session {
     this.lootActorsSent.clear();
   }
 
-  private volatile StageRoom stageRoom = new StageRoom();
+  private volatile StageRoom stageRoom;
   private volatile String lastServiceNpcKey;
   private volatile long diagnosticProbeMillis;
 
@@ -388,7 +388,7 @@ public final class Session {
 
   /** Drop our reference; never clear state that a different room/member owns. */
   public void leaveStageRoom() {
-    this.stageRoom = new StageRoom();
+    this.stageRoom = new StageRoom(this);
     this.lastServiceNpcKey = null;
   }
 
@@ -412,6 +412,7 @@ public final class Session {
     this.id = inputId;
     this.channel = inputChannel;
     this.stage = inputStage;
+    this.stageRoom = new StageRoom(this);
   }
 
   public String id() {

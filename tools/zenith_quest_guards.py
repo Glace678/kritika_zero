@@ -212,7 +212,7 @@ def report(seed: Path, source: Path):
     possible = reached(rules, set(why))
     both = reached(rules, set(why) | set(rewards))
     counts = (len(rules), len(pure), len(why), len(possible))
-    if counts != (2067, 2065, 400, 1516):
+    if counts != (2067, 2065, 393, 1523):
         raise ValueError(f"Guard snapshot changed, review static sources and DAO before updating: {counts}")
     return {
         "scope": "Field guards and prerequisite shape only. No player, class, stage, award or playthrough proof.",

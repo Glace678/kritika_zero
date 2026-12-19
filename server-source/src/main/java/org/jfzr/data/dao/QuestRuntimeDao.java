@@ -886,6 +886,8 @@ public final class QuestRuntimeDao {
       }
     }
 
+    initializeChainCounters(inputConnection, initializeId, inputRule);
+
     if (inputRule.complete().number("StageEnterCount", 0L) > 0L) {
       counter(
           inputConnection,
@@ -894,6 +896,15 @@ public final class QuestRuntimeDao {
           "ENTER",
           "*",
           (int) inputRule.complete().number("StageEnterCount", 0L));
+    }
+  }
+
+  private static void initializeChainCounters(
+      Connection connection, long owner, QuestRulesDao.Rule rule) throws Exception {
+    for (var stage : rule.complete().child("StageConditions").children()) {
+      if (!stage.child("value").child("Chains").children().isEmpty()) {
+        counter(connection, owner, rule.id(), "CHAINS", stage.value("key"), 1);
+      }
     }
   }
 
@@ -1035,6 +1046,7 @@ public final class QuestRuntimeDao {
       throws Exception {
     initialize(currentConnection, stageEventId, currentRule);
     if (enabled && evidence != null) {
+      applyChainObjectives(currentConnection, stageEventId, currentRule, evidence, stageEventKey);
       for (var spec : currentRule.complete().child("StageConditions").children()) {
         if (!spec.value("key").equals(stageEventKey)) {
           continue;
@@ -1081,6 +1093,54 @@ public final class QuestRuntimeDao {
     }
 
     refresh(currentConnection, stageEventId, currentRule);
+  }
+
+  private static void applyChainObjectives(
+      Connection connection, long owner, QuestRulesDao.Rule rule,
+      org.jfzr.balance.RunMetrics.QuestEvidence evidence, String stageKey) throws SQLException {
+    for (var stage : rule.complete().child("StageConditions").children()) {
+      if (!stageKey.equals(stage.value("key"))) {
+        continue;
+      }
+      var chains = stage.child("value").child("Chains").pairs();
+      if (!matchesChains(chains, evidence)) {
+        continue;
+      }
+      try (var update = connection.prepareStatement(
+          "UPDATE character_quest_counter SET remaining_count=0"
+              + " WHERE character_id=? AND quest_id=? AND kind='CHAINS' AND target=?")) {
+        update.setLong(1, owner);
+        update.setString(2, rule.id());
+        update.setString(3, stageKey);
+        update.executeUpdate();
+      }
+    }
+  }
+
+  private static boolean chainCounterCompleted(
+      Connection connection, long owner, String quest, QuestRulesDao.Value stage) throws Exception {
+    if (stage.child("value").child("Chains").children().isEmpty()) {
+      return true;
+    }
+    String sql = "SELECT COUNT(*) FROM character_quest_counter"
+        + " WHERE character_id=? AND quest_id=? AND kind='CHAINS'"
+        + " AND target=? AND required_count=1 AND remaining_count=0";
+    return number(connection, sql, owner, quest, stage.value("key")) == 1L;
+  }
+
+  private static boolean matchesChains(
+      Map<String, String> chains, org.jfzr.balance.RunMetrics.QuestEvidence evidence) {
+    if (chains.isEmpty()) {
+      return false;
+    }
+    for (var entry : chains.entrySet()) {
+      long size = Long.parseLong(entry.getKey());
+      long count = Long.parseLong(entry.getValue());
+      if (size <= 0 || count <= 0 || evidence.chainsAtLeast(size) < count) {
+        return false;
+      }
+    }
+    return true;
   }
 
   public boolean allowsDifficulty(String allowsDifficultyKey, int allowsDifficultyIndex) {
@@ -1200,12 +1260,16 @@ public final class QuestRuntimeDao {
 
       for (QuestRulesDao.Value localValue :
           inputRule.complete().child("StageConditions").children()) {
+        if (!chainCounterCompleted(inputConnection, readyId, inputRule.id(), localValue)) {
+          return false;
+        }
         for (QuestRulesDao.Value value2 : localValue.child("value").children()) {
           if (!Set.of(
                       "EnterCount",
                       "ClearCount",
                       "ClearAllSector",
                       "Multikills",
+                      "Chains",
                       "GotHitBySpecificNpcs")
                   .contains(value2.name())
               && meaningful(value2)) {

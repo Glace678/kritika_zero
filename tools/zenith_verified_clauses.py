@@ -16,6 +16,7 @@ from zenith_cold_duel_parity import EVIDENCE as DUEL
 from zenith_cold_audio_basis import EVIDENCE as AUDIO
 import zenith_cold_lens as lens
 import zenith_cold_shutter as shutter
+import zenith_cold_pad_linux as pad_linux
 from zenith_cold_pcss import EVIDENCE as PCSS
 from zenith_cold_contact import BUILD
 import zenith_cold_cotangent as cotangent
@@ -47,6 +48,7 @@ CHECKS = {
 FROZEN_OPTICS = (lens.CODE, shutter.CODE)
 for oracle in (lens, shutter):
     CHECKS[oracle.CODE] = (BUILD, *oracle.EVIDENCE, "clean/checks/" + oracle.CODE + ".json")
+CHECKS[pad_linux.CODE] = (*pad_linux.RAW_EVIDENCE, "clean/checks/" + pad_linux.CODE + ".json")
 for code, oracle in NATIVE_ORACLES.items():
     CHECKS[code] = (*oracle.RAW_EVIDENCE, "clean/checks/" + code + ".json")
 
@@ -60,7 +62,7 @@ def proof_check(name, index, base, roots, source):
     proof = bind(base, CHECKS[name])
     decision = Context(base, roots, proof, source, {})
     clause = index[name]
-    paired = (stage.CODE, cotangent.CODE, "GV-22", orthogonal.CODE, slices.CODE, *FROZEN_OPTICS)
+    paired = (stage.CODE, cotangent.CODE, "GV-22", orthogonal.CODE, slices.CODE, pad_linux.CODE, *FROZEN_OPTICS)
     if name in NATIVE_ORACLES or name in paired:
         values = measure(name, clause, proof[BUILD], decision)
     else:

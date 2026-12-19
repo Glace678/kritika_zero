@@ -1319,6 +1319,18 @@ public final class StageCombatState {
 
   private long settlementVersion;
 
+  /** An owner-lane command may reserve only the sector epoch it observed before queueing. */
+  public synchronized long settlementEpoch() {
+    return settlementVersion;
+  }
+
+  public synchronized long reserveSettlement(long epoch) {
+    if (epoch != settlementVersion) {
+      return -1;
+    }
+    return reserveSettlement();
+  }
+
   public synchronized long reserveSettlement() {
     if (!settlementRequested) {
       return -1;

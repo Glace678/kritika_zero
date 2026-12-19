@@ -2383,8 +2383,14 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   }
 
   private void sendStageClearSettlement(Session clientSession) {
-    var state = clientSession.stageRoom().combat();
-    long claim = state.reserveSettlement();
+    var room = clientSession.stageRoom();
+    var combat = room.combat();
+    long epoch = combat.settlementEpoch();
+    room.runOnOwner(() -> settleOnOwner(clientSession, combat, epoch));
+  }
+
+  private void settleOnOwner(Session clientSession, org.jfzr.protocol.StageCombatState state, long epoch) {
+    long claim = state.reserveSettlement(epoch);
     if (claim < 0) {
       return;
     }

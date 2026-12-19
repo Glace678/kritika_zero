@@ -13,26 +13,26 @@ from zenith_cold_inputs import digest, require
 
 
 ROOT = "geometry/oct16/"
-SHA = "2afc0402ef554dead93027c372c9e5a766f9e7ac"
+SHA = "6dfd4ff86e85358ae6328429e1d22572ad7f8fe2"
 ENCODER = "zenith/mesh/oct.py"
 VIEW = "model_viewer_upgrade/zenith_view.js"
 SOURCES = {
     ENCODER: "23d670b692a0f92d65fbf78a2dbc6685605ba053fd4e939a16a3c3dd995a30f7",
-    VIEW: "db862f03a0750ce1a0d52cdf4bb5e2576d7c2b1769d53083be18bbcf459dd991",
+    VIEW: "14ff9a738aef87eb54e813fc69c9bbbdf511d982788a8a94f578900ce6395f5b",
 }
 SHADER = "81b57f5d1a22b2cac7b5a4127a32f44b93939b4234f85e6dcb2c7c3cfd326e42"
 RENDERER = "llvmpipe (LLVM 19.1.7, 256 bits)"
 RUNS = (34855, 68412, 99727)
 PINNED = {
     "check.py": "2f8235076b57e456d5580b2f998bf5c5c083a2a1c1157a72fa91ce515454249a",
-    "client-sha.txt": "2558c49d1e307f24b04098b6788f0a045552f72d1cdecc88cb026594ce1f11d8",
-    "sources.sha256": "86011e39354f585074821d507884b70837c3a5dc329073de366ffa483fd516a9",
+    "client-sha.txt": "34e02d8b4cb082e9902cb8028d34edafa77431bb0061cb8f589583aac057d163",
+    "sources.sha256": "9cdf2c5a798fcdc8eb0243986c996202d770f14eb471af95ad71fe52f3ab38c4",
     "34855/arrays.npz": "34a35518b5e0f55cabead0c4090aad9fcd1ce16c0b3bc8cec8ff466a42596e03",
     "68412/arrays.npz": "caf44f145535a30d53e25b912cb7782351f5f2daf622b7078dc353eb991b6764",
     "99727/arrays.npz": "1d1c517b153f72ab3e155b808c99e85f4df346068bd2d0eed030043cfa7964ae",
     "34855/result.json": "eea28e879832acdfd11edfb1724a7a8c108220dd32e2824335c3119f883da4ba",
-    "68412/result.json": "2b5f1ce06c291de5ea86499cd0496ffeeae3f693ebfcef064acd812de3d73077",
-    "99727/result.json": "387a0766b84a877fdf30fbf1ca85c355f83b80177f159104e3340290a4cebaac",
+    "68412/result.json": "a8782eb97efa727bc52d2ff6f57b9d0871d7c26498927f24d16c45be4bbe7115",
+    "99727/result.json": "9f67ea3b6c9804e07c1dae25753b88fee0706b81eeacfad9f3cee9dd943347b9",
 }
 EVIDENCE = tuple(ROOT + name for name in PINNED)
 

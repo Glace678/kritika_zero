@@ -1307,7 +1307,7 @@ public final class QuestDao {
             "SELECT target,MAX(CASE WHEN kind='CLEAR' THEN remaining_count ELSE 0"
                 + " END),MAX(CASE WHEN kind='ENTER' THEN remaining_count ELSE 0 END) FROM"
                 + " character_quest_counter WHERE character_id=? AND quest_id=? AND"
-                + " remaining_count>0 AND target<>'*' GROUP BY target ORDER BY target")) {
+                + " remaining_count>0 AND kind<>'CHAINS' AND target<>'*' GROUP BY target ORDER BY target")) {
       findCharacterQuestCounter.setLong(1, snapshotId);
       findCharacterQuestCounter.setString(2, currentText);
 

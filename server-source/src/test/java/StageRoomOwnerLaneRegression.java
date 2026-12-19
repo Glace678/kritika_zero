@@ -1,0 +1,165 @@
+/*
+ * 【模块职责】验证实有双事件循环下的房间归属、结算保留与换房陈旧回调。
+ * 【上游入口与下游输出】绑定同进程两个 Netty 本地通道，调用正式 StageCombatState。
+ * 【线程模型与不变量】两个独立事件循环；闩锁只用于安排换房与旧命令提交的顺序。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】不连接真实服务器、不改数据库、不替代完整结算测试。
+ */
+import io.netty.bootstrap.Bootstrap;
+import io.netty.bootstrap.ServerBootstrap;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.local.LocalIoHandler;
+import io.netty.channel.local.LocalAddress;
+import io.netty.channel.local.LocalChannel;
+import io.netty.channel.local.LocalServerChannel;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+
+public final class StageRoomOwnerLaneRegression {
+  private static void need(boolean condition, String problem) {
+    if (!condition) {
+      throw new AssertionError(problem);
+    }
+  }
+
+  private static void await(CountDownLatch signal) {
+    try {
+      need(signal.await(10, TimeUnit.SECONDS), "owner or observer did not run");
+    } catch (InterruptedException stopped) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(stopped);
+    }
+  }
+
+  private static Channel dial(MultiThreadIoEventLoopGroup group, LocalAddress address) {
+    return new Bootstrap().group(group).channel(LocalChannel.class)
+        .handler(new ChannelInboundHandlerAdapter()).connect(address).syncUninterruptibly().channel();
+  }
+
+  private static void oldRoom(Session owner, Channel observer) {
+    var room = owner.stageRoom();
+    var combat = room.combat();
+    var settled = new CountDownLatch(1);
+    var claim = new AtomicLong(-1);
+    owner.channel().eventLoop().submit(() -> {
+      room.runOnOwner(() -> {
+        need(owner.channel().eventLoop().inEventLoop(), "start not inline on owner");
+        owner.combatBossSector(true);
+        combat.setBossSerial(505701);
+        need(combat.onMonsterDeath(owner, 505701), "normal boss clear did not publish");
+      });
+      need(combat.settlementDone(), "owner start was not inline");
+    }).syncUninterruptibly();
+    observer.eventLoop().submit(() -> {
+      need(!owner.channel().eventLoop().inEventLoop(), "test observer shares owner lane");
+      need(combat.settlementDone(), "cross-thread normal observer missed boss result");
+      room.runOnOwner(() -> {
+        need(owner.channel().eventLoop().inEventLoop(), "settlement ran on observer");
+        claim.set(combat.reserveSettlement());
+        need(combat.reserveSettlement() < 0, "duplicate claim");
+        settled.countDown();
+      });
+    }).syncUninterruptibly();
+    await(settled);
+    need(claim.get() > 0, "owner did not reserve settlement");
+    owner.channel().eventLoop().submit(() -> {
+      combat.resetSectorClear();
+      combat.retrySettlement(claim.get());
+      need(combat.reserveSettlement() < 0, "stale claim revived reset");
+    }).syncUninterruptibly();
+  }
+
+  private static void newRoom(Session owner, Channel observer) {
+    var old = owner.stageRoom();
+    var entered = new CountDownLatch(1);
+    var queued = new CountDownLatch(1);
+    var stale = new AtomicInteger();
+    var transition = owner.channel().eventLoop().submit(() -> {
+      entered.countDown();
+      await(queued);
+      owner.leaveStageRoom();
+    });
+    await(entered);
+    observer.eventLoop().submit(() -> {
+      old.runOnOwner(stale::incrementAndGet);
+      queued.countDown();
+    }).syncUninterruptibly();
+    transition.syncUninterruptibly();
+    owner.channel().eventLoop().submit(() ->
+        need(stale.get() == 0, "old queued callback touched new room")).syncUninterruptibly();
+    observer.eventLoop().submit(() -> {
+      need(owner.stageRoom() != old, "new room not published");
+      need(!owner.stageRoom().combat().settlementDone(), "new room inherited old result");
+    }).syncUninterruptibly();
+    var fresh = new CountDownLatch(1);
+    owner.stageRoom().runOnOwner(fresh::countDown);
+    await(fresh);
+  }
+
+  private static void delayedAcrossSector(Session owner, Channel observer) {
+    var room = owner.stageRoom();
+    var combat = room.combat();
+    var firstSector = new AtomicLong();
+    var queued = new CountDownLatch(1);
+    var ready = new CountDownLatch(1);
+    var stale = new AtomicLong(Long.MIN_VALUE);
+    var switchSector = owner.channel().eventLoop().submit(() -> {
+      owner.combatBossSector(true);
+      combat.setBossSerial(505701);
+      need(combat.onMonsterDeath(owner, 505701), "first sector did not complete");
+      firstSector.set(combat.settlementEpoch());
+      ready.countDown();
+      await(queued);
+      combat.resetSectorClear();
+      combat.setBossSerial(505702);
+      need(combat.onMonsterDeath(owner, 505702), "second sector did not complete");
+    });
+    await(ready);
+    observer.eventLoop().submit(() -> {
+      room.runOnOwner(() -> stale.set(combat.reserveSettlement(firstSector.get())));
+      queued.countDown();
+    }).syncUninterruptibly();
+    switchSector.syncUninterruptibly();
+    owner.channel().eventLoop().submit(() -> {
+      need(stale.get() == -1, "old sector unexpectedly claimed the current settlement");
+      need(combat.reserveSettlement(combat.settlementEpoch()) >= 0, "current sector claim was consumed");
+      need(combat.reserveSettlement() < 0, "current sector claimed twice");
+    }).syncUninterruptibly();
+  }
+
+  public static void main(String[] args) {
+    var accepting = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var owners = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var observers = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var address = new LocalAddress("p14-owned-room-test");
+    try {
+      var listener = new ServerBootstrap().group(accepting).channel(LocalServerChannel.class)
+          .childHandler(new ChannelInitializer<LocalChannel>() {
+            @Override
+            protected void initChannel(LocalChannel child) {
+              child.pipeline().addLast(new ChannelInboundHandlerAdapter());
+            }
+          }).bind(address).syncUninterruptibly().channel();
+      Channel channel = dial(owners, address);
+      Channel observer = dial(observers, address);
+      var owner = new Session("authored-owner", channel, Stage.GAME);
+      oldRoom(owner, observer);
+      delayedAcrossSector(owner, observer);
+      newRoom(owner, observer);
+      channel.close().syncUninterruptibly();
+      observer.close().syncUninterruptibly();
+      listener.close().syncUninterruptibly();
+      System.out.println("PASS real LocalChannel owners/observer + boss reservation, reset & closed old room");
+    } finally {
+      owners.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      observers.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      accepting.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+  }
+}

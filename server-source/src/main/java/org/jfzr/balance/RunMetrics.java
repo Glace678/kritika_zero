@@ -54,18 +54,29 @@ public final class RunMetrics {
 
   private long kills, hits, chainGroups, multiGroups, lastKill;
   private volatile long deaths;
-  private long currentMulti;
+  private long currentMulti, currentChain;
+  private final java.util.Map<Long, Long> endedChains = new java.util.HashMap<>();
   private final java.util.Map<Long, Long> endedMultis = new java.util.HashMap<>();
 
   public synchronized void reset() {
-    kills = hits = chainGroups = multiGroups = lastKill = currentMulti = 0;
+    kills = hits = chainGroups = multiGroups = lastKill = currentMulti = currentChain = 0;
     endedMultis.clear();
+    endedChains.clear();
     deaths = 0;
   }
 
-  public record QuestEvidence(long hits, java.util.Map<Long, Long> groupSizes) {
+  public record QuestEvidence(
+      long hits, java.util.Map<Long, Long> groupSizes, java.util.Map<Long, Long> chainSizes) {
     public long groupsAtLeast(long n) {
-      return groupSizes.entrySet().stream()
+      return groupsAtLeast(groupSizes, n);
+    }
+
+    public long chainsAtLeast(long n) {
+      return groupsAtLeast(chainSizes, n);
+    }
+
+    private static long groupsAtLeast(java.util.Map<Long, Long> groups, long n) {
+      return groups.entrySet().stream()
           .filter(entry -> entry.getKey() >= n)
           .mapToLong(java.util.Map.Entry::getValue)
           .sum();
@@ -73,17 +84,26 @@ public final class RunMetrics {
   }
 
   public synchronized QuestEvidence questEvidence() {
-    var all = new java.util.HashMap<>(endedMultis);
-    if (currentMulti > 0) {
-      all.merge(currentMulti, 1L, Long::sum);
-    }
+    return new QuestEvidence(
+        hits, includingCurrent(endedMultis, currentMulti), includingCurrent(endedChains, currentChain));
+  }
 
-    return new QuestEvidence(hits, java.util.Map.copyOf(all));
+  private static java.util.Map<Long, Long> includingCurrent(
+      java.util.Map<Long, Long> ended, long current) {
+    var all = new java.util.HashMap<>(ended);
+    if (current > 0) {
+      all.merge(current, 1L, Long::sum);
+    }
+    return java.util.Map.copyOf(all);
   }
 
   public synchronized void kill(long now) {
     if (kills == 0 || now - lastKill > 3_000_000_000L) {
       chainGroups++;
+      if (currentChain > 0) {
+        endedChains.merge(currentChain, 1L, Long::sum);
+      }
+      currentChain = 0;
     }
 
     if (kills == 0 || now - lastKill > 350_000_000L) {
@@ -94,6 +114,7 @@ public final class RunMetrics {
       currentMulti = 0;
     }
     currentMulti++;
+    currentChain++;
     kills++;
     lastKill = now;
   }

@@ -1,11 +1,12 @@
 /*
  * 【模块职责】为一次房间生命期持有战斗、表现指标、波次执行器，杜绝跨人和跨局复用。
  * 【上游入口与下游输出】Session 换房时替换实例；0x59CB 路由和清场检查读取本房间的执行器。
- * 【线程模型与不变量】波次仅事件循环可写；战斗锁内只读波次的不可变快照，禁止反向锁序。
+ * 【线程模型与不变量】确切房间提供所有者事件循环边界；保留战斗锁与旧许可，锁内只读不可变波次快照。
  * 【安全修改指南（供人类与轻量 AI 阅读）】新增转场时同步检查旧回调失效，跑 StageWaveRegression。
  */
 package org.jfzr.session;
 
+import java.util.concurrent.RejectedExecutionException;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.world.stage.StageTransferHistory;
 import org.jfzr.world.stage.StageWaveRuntime;
@@ -15,6 +16,39 @@ import org.jfzr.world.stage.StageWaveRuntime;
  * outlive a single member when party support explicitly shares an instance.
  */
 public final class StageRoom {
+  private final Session owner;
+
+  StageRoom(Session owner) {
+    this.owner = owner;
+  }
+
+  /**
+   * Route a command for this exact room. A role change or closed channel makes queued work inert.
+   * This boundary does not replace battle locking or capabilities checked inside the command.
+   */
+  public void runOnOwner(Runnable task) {
+    var channel = owner.channel();
+    if (channel == null || !channel.isRegistered() || owner.stageRoom() != this) {
+      return;
+    }
+    var lane = channel.eventLoop();
+    if (lane.inEventLoop()) {
+      runIfCurrent(task);
+      return;
+    }
+    try {
+      lane.execute(() -> runIfCurrent(task));
+    } catch (RejectedExecutionException closing) {
+      return;
+    }
+  }
+
+  private void runIfCurrent(Runnable task) {
+    if (owner.channel().isActive() && owner.stageRoom() == this) {
+      task.run();
+    }
+  }
+
   private final StageTransferHistory transfers = new StageTransferHistory();
 
   public StageTransferHistory transfers() {

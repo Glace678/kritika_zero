@@ -28,17 +28,17 @@ M2 = (
 )
 VERTEX_SHADER = "af1370ec3f68668ab343c6273f4da2a32d141d5cf45709d07acb09f5f22b284e"
 SOURCES = {
-    "model_viewer_upgrade/zenith_optics.js": "a221dade0410a277a2bac594e963a2b42791f7ed9ad30f9042783e3ccc040d7b",
-    "model_viewer_upgrade/zenith_view.js": "db862f03a0750ce1a0d52cdf4bb5e2576d7c2b1769d53083be18bbcf459dd991",
-    "model_viewer_upgrade/zenith.html": "db3db9a3d1d0088fde81c9b526d541e0a85eb340d0c89215811267883d7053b4",
+    "model_viewer_upgrade/zenith_optics.js": "baf3d26927824a3d293064b51b4dbab0f5795616f1410b12238ac4d81e73b591",
+    "model_viewer_upgrade/zenith_view.js": "14ff9a738aef87eb54e813fc69c9bbbdf511d982788a8a94f578900ce6395f5b",
+    "model_viewer_upgrade/zenith.html": "9c04c52012dc8c97d38711cece1b604c0c2aeb1e5f0760cc38e78c66929297f7",
 }
 PINNED = {
-    "js-127.json": "56709c251de709c0085b08bb87a7936b1da8744f761075f4ff614a4c2982c479",
-    "js-443.json": "f14428512fa6a11a18fa33110722352de30375c407d8e1c1d96fbe1110ee2bcb",
-    "js-47.json": "624d07a159974160f111b31bee1c6ad0a2e4b25dccf5398428f194b02a0f0792",
-    "gles-127.json": "884c4b93f1916d08d1336121f16a55ac7c8a24968f4e28c35020752d0a0b3119",
-    "gles-443.json": "56921829d57f501a96541df56f10049891d5e994a0dbfbed39f8197c65e567cf",
-    "gles-47.json": "31a4f4bc2566d47a389f309874add95e8a3035036e6601d62b66c47068725b6f",
+    "js-127.json": "5f108fb9173cfa489f7bef4451375713927a2399dc240d6370ee4af21d98e0c0",
+    "js-443.json": "707d2db091dbf82e2e48eecc62783e1af37f5cb9ca5e9dd58edf21c050672206",
+    "js-47.json": "ee6e2610f9e1a364fb395b1b5607a1ce0cc59b4c1b3f6c541fc58172b656ba5c",
+    "gles-127.json": "4e67e0f4ac1db1b4294994b02920fd84a79ff3265f07e781b3fd851bb28d7565",
+    "gles-443.json": "c72dfcfcff6b35ccdd7f6180aaeedce30b2e1da4dc40904fe52b0b65045a2822",
+    "gles-47.json": "5381df8cc0d12e9f7ff1976750bb5ee7268badc8f95287e44325575a6182054a",
     "gles-127.npz": "b8e8b1fbb81e4ccf53d3cfe50ae834e806e4f10f941772baf3457b22951c1ddc",
     "gles-443.npz": "8c619fe112368f5230c731bb36cc59b559177197a0ef1e6efbf1d6cd4fe97f7b",
     "gles-47.npz": "cff6f743e7f75328f06a99d5812e2db30cca400844e00932173327c0e4367781",
