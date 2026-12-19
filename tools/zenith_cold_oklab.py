@@ -29,16 +29,16 @@ M2 = (
 VERTEX_SHADER = "af1370ec3f68668ab343c6273f4da2a32d141d5cf45709d07acb09f5f22b284e"
 SOURCES = {
     "model_viewer_upgrade/zenith_optics.js": "baf3d26927824a3d293064b51b4dbab0f5795616f1410b12238ac4d81e73b591",
-    "model_viewer_upgrade/zenith_view.js": "14ff9a738aef87eb54e813fc69c9bbbdf511d982788a8a94f578900ce6395f5b",
-    "model_viewer_upgrade/zenith.html": "9c04c52012dc8c97d38711cece1b604c0c2aeb1e5f0760cc38e78c66929297f7",
+    "model_viewer_upgrade/zenith_view.js": "40239fc50ce0c2bb81d7448961f51eb85a314d7cf0cf26421c5346b21cd635c6",
+    "model_viewer_upgrade/zenith.html": "20f1df96b317aabda17a026ec009654efee475d13365333142cb832305743633",
 }
 PINNED = {
-    "js-127.json": "5f108fb9173cfa489f7bef4451375713927a2399dc240d6370ee4af21d98e0c0",
-    "js-443.json": "707d2db091dbf82e2e48eecc62783e1af37f5cb9ca5e9dd58edf21c050672206",
-    "js-47.json": "ee6e2610f9e1a364fb395b1b5607a1ce0cc59b4c1b3f6c541fc58172b656ba5c",
-    "gles-127.json": "4e67e0f4ac1db1b4294994b02920fd84a79ff3265f07e781b3fd851bb28d7565",
-    "gles-443.json": "c72dfcfcff6b35ccdd7f6180aaeedce30b2e1da4dc40904fe52b0b65045a2822",
-    "gles-47.json": "5381df8cc0d12e9f7ff1976750bb5ee7268badc8f95287e44325575a6182054a",
+    "js-127.json": "fa4bf96fe29c48e75af6668c5737b7380ada66b23e5f8b208642c22e55f46c78",
+    "js-443.json": "cc4b973091c06334acf4fe9bf1cb3704465ebd87197919e0a50cbd90597a6ba3",
+    "js-47.json": "4c614a098018898c1bfdf267cafb4537f7f55f34ca7a16d8e1061dce7efd96ae",
+    "gles-127.json": "348314edc3027bf59653fd30c1d5e56d456cfa50a1134196cc3c8fa0243b8156",
+    "gles-443.json": "3e56d5502def6d1357b797690da900dfc1ed1176d93fe1db27d173705787ad0a",
+    "gles-47.json": "0b72db34fa2740daf80a3ff1b56d54b837d6174ef0497be116718ebb48ea5212",
     "gles-127.npz": "b8e8b1fbb81e4ccf53d3cfe50ae834e806e4f10f941772baf3457b22951c1ddc",
     "gles-443.npz": "8c619fe112368f5230c731bb36cc59b559177197a0ef1e6efbf1d6cd4fe97f7b",
     "gles-47.npz": "cff6f743e7f75328f06a99d5812e2db30cca400844e00932173327c0e4367781",

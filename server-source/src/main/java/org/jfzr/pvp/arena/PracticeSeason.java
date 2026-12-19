@@ -93,6 +93,10 @@ public final class PracticeSeason {
   }
 
   public static void main(String[] args) throws IOException {
+    if (args.length == 3 && "--adaptive".equals(args[0])) {
+      AdaptivePractice.run(args[1], args[2]);
+      return;
+    }
     require(args.length == 0, "binary input is read from stdin");
     DataInputStream source = new DataInputStream(new BufferedInputStream(System.in));
     require(source.readInt() == MARKER, "bad season header");

@@ -369,8 +369,9 @@ public final class StageWaveRuntime {
 
   private void emit(GameContext context, Binding bound, WaveSpawner.WaveNpc npc, String predecessor) {
     var session = bound.owner();
-    var combat = session.stageRoom().combat();
-    int serial = combat.nextWaveSerial();
+    var room = session.stageRoom();
+    var combat = room.combat();
+    int serial = room.waveSerials().next();
     byte[] payload = WaveSpawner.buildCreateNpc(npc, serial, bound.player());
     context.sendPacket(session, new Packet(0x6D54, payload));
     if (!session.channel().isActive() || !npc.npcId.equals(session.questNpcId(serial))) {
@@ -379,7 +380,7 @@ public final class StageWaveRuntime {
     if (predecessor != null) {
       combat.onNativeBossReplacement(serial, predecessor);
     }
-    combat.noteWaveSerial(serial);
+    room.waveSerials().emitted(serial);
     if (objects != null) {
       objects.emitted(serial, npc.npcId, npc.action);
     }

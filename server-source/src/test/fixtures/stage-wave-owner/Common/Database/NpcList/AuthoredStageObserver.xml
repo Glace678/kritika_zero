@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<NpcList>
+  <item type="Apple::Sdb::Npc">
+    <Id type="wstring" value="AuthoredStageObserver" />
+    <RaceId type="wstring" value="TestOrdinaryCreature" />
+    <AiScript type="wstring" value="AI_RecordedFixture" />
+    <Ignorable type="bool" value="false" />
+  </item>
+</NpcList>

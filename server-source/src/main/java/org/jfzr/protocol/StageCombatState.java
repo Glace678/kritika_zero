@@ -13,7 +13,6 @@ import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import org.jfzr.config.ServerConfig;
@@ -23,6 +22,7 @@ import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.data.Database;
 import java.nio.file.Path;
 import org.jfzr.session.Session;
+import org.jfzr.session.StageWaveSerials;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -62,9 +62,7 @@ public final class StageCombatState {
   private final Map<Integer, byte[]> WAVE_LAST_BODIES = new ConcurrentHashMap<>();
   private volatile byte[] WAVE_LAST_F8EC;
   private volatile int waveOwner;
-  private final AtomicInteger WAVE_SERIAL_SEQ =
-      new AtomicInteger(Integer.getInteger("jfzr.waveSerialStart", 505800));
-  private final Set<Integer> WAVE_SPAWNED = ConcurrentHashMap.newKeySet();
+  private final StageWaveSerials waveSerials;
 
   private final org.jfzr.combat.SkillCast casts = new org.jfzr.combat.SkillCast();
   private final org.jfzr.combat.EncounterGeometry geometry =
@@ -157,7 +155,7 @@ public final class StageCombatState {
   public synchronized int reserveBlessingSerial(int ownerSerial) {
     int key = nextWaveSerial();
     if (key <= 0 || key >= 0x50000000 || key == ownerSerial || MONSTER_SERIALS.containsKey(key)
-        || WAVE_SPAWNED.contains(key) || key == bossSerial()) {
+        || waveSerials.contains(key) || key == bossSerial()) {
       return 0;
     }
     return key;
@@ -355,7 +353,13 @@ public final class StageCombatState {
     MONSTER_MAX_HP_MAP.put(serial, (double) stats.maxHp());
   }
 
-  public StageCombatState() {}
+  public StageCombatState() {
+    this(StageWaveSerials.offline());
+  }
+
+  public StageCombatState(StageWaveSerials waveSerials) {
+    this.waveSerials = waveSerials;
+  }
 
   public synchronized int playerSerial() {
     return playerSerial;
@@ -1593,6 +1597,7 @@ public final class StageCombatState {
   }
 
   public synchronized void resetSectorClear() {
+    waveSerials.clearSector();
     toughness.reset();
     bossSerial = 0;
     DESTROYED.clear();
@@ -1616,7 +1621,6 @@ public final class StageCombatState {
     physics.clear();
     WAVE_LAST_BODIES.clear();
     WAVE_LAST_F8EC = null;
-    WAVE_SPAWNED.clear();
     sectorCleared = false;
     log.info("[combat] 已重置清图/怪物 Serial 状态（进入新区域，存活登记已清空）");
   }
@@ -1788,20 +1792,20 @@ public final class StageCombatState {
     }
   }
 
-  public synchronized int nextWaveSerial() {
-    return WAVE_SERIAL_SEQ.incrementAndGet();
+  public int nextWaveSerial() {
+    return waveSerials.next();
   }
 
-  public synchronized void noteWaveSerial(int actorSerial) {
-    WAVE_SPAWNED.add(actorSerial);
+  public void noteWaveSerial(int actorSerial) {
+    waveSerials.emitted(actorSerial);
   }
 
-  public synchronized int waveSpawnedCount() {
-    return WAVE_SPAWNED.size();
+  public int waveSpawnedCount() {
+    return waveSerials.publishedCount();
   }
 
-  public synchronized void resetWaveSerials() {
-    WAVE_SPAWNED.clear();
+  public void resetWaveSerials() {
+    waveSerials.clearSector();
   }
 
   public synchronized Map<Integer, byte[]> takeWaveBodies() {

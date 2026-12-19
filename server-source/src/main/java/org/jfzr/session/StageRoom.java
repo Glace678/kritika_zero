@@ -17,9 +17,15 @@ import org.jfzr.world.stage.StageWaveRuntime;
  */
 public final class StageRoom {
   private final Session owner;
+  private final StageWaveSerials waveSerials;
+  private final StageCombatState combat;
 
   StageRoom(Session owner) {
     this.owner = owner;
+    waveSerials = owner.channel() == null
+        ? StageWaveSerials.offline()
+        : new StageWaveSerials(this::requireWaveOwner);
+    combat = new StageCombatState(waveSerials);
   }
 
   /**
@@ -61,7 +67,17 @@ public final class StageRoom {
     return waves;
   }
 
-  private final StageCombatState combat = new StageCombatState();
+  private void requireWaveOwner() {
+    var channel = owner.channel();
+    if (!channel.isRegistered() || !channel.eventLoop().inEventLoop() || owner.stageRoom() != this) {
+      throw new IllegalStateException("Wave serial mutation requires the current room owner");
+    }
+  }
+
+  public StageWaveSerials waveSerials() {
+    return waveSerials;
+  }
+
   private final org.jfzr.balance.RunMetrics metrics = new org.jfzr.balance.RunMetrics();
 
   public org.jfzr.balance.RunMetrics metrics() {
