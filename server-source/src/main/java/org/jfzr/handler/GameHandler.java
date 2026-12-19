@@ -1006,7 +1006,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     DungeonEntry.authorize(this.ctx, clientSession, request, accepted -> {
       StageLicenseDao.Stage currentStage = accepted.stage();
       var combat = clientSession.stageRoom().combat();
-      if (combat.tower() != null
+      if (combat.hasTower()
           && org.jfzr.combat.ChaosTower.ID.equals(currentStage.id())
           && !request.restart()) {
         return;
@@ -1120,7 +1120,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       Session clientSession,
       org.jfzr.protocol.StageCombatState combat,
       org.jfzr.combat.ChaosTower route) {
-    combat.tower(route);
+    combat.configureEntryTower(clientSession, route);
     if (route != null) {
       clientSession.clearedSectors().clear();
       clientSession.clearWaveAckCounts();
@@ -1150,7 +1150,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     CharacterDao.Character currentCharacter = this.charOf(clientSession);
     this.sendIdentityFrame(clientSession, currentCharacter);
     StageBusinessFrames stageBusinessFrames = new StageBusinessFrames(this.ctx);
-    var tower = clientSession.stageRoom().combat().tower();
+    var combat = clientSession.stageRoom().combat();
+    var tower = combat.hasTower() ? combat.tower() : null;
     if (tower != null) {
       for (Packet npc : tower.spawn(clientSession, false)) {
         this.ctx.sendPacket(clientSession, npc);
@@ -1562,14 +1563,14 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       StageBusinessFrames stageBusinessFrames = new StageBusinessFrames(this.ctx);
 
       for (Packet currentPacket :
-          clientSession.stageRoom().combat().tower() == null
+          !clientSession.stageRoom().combat().hasTower()
               ? stageBusinessFrames.fixedNpcs(clientSession)
               : java.util.List.<Packet>of()) {
         this.ctx.sendPacket(clientSession, currentPacket);
         number++;
       }
 
-      if (clientSession.stageRoom().combat().tower() == null && !clientSession.combatBossSector()) {
+      if (!clientSession.stageRoom().combat().hasTower() && !clientSession.combatBossSector()) {
         for (Packet localPacket : stageBusinessFrames.questTail(clientSession)) {
           this.ctx.sendPacket(clientSession, localPacket);
           number++;
@@ -2125,7 +2126,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private void sendStageData(
       Session clientSession, StartStagePacket.Result inputResult, DungeonEntry.FrameInput accepted) {
     StageBusinessFrames stageBusinessFrames = new StageBusinessFrames(this.ctx, accepted);
-    var tower = clientSession.stageRoom().combat().tower();
+    var combat = clientSession.stageRoom().combat();
+    var tower = combat.hasTower() ? combat.tower() : null;
     if (tower != null) {
       var ch = this.charOf(clientSession);
       clientSession
@@ -2479,7 +2481,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private float[] stageStartPosition(CharacterDao.Character inputCharacter, Session clientSession) {
     if (clientSession != null
         && !clientSession.villageEntry()
-        && clientSession.stageRoom().combat().tower() != null) {
+        && clientSession.stageRoom().combat().hasTower()) {
       return clientSession.stageRoom().combat().tower().center();
     }
 
@@ -2711,7 +2713,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private int sendSynthesizedSpawns(Session clientSession) {
     int number = 0;
 
-    var route = clientSession.stageRoom().combat().tower();
+    var combat = clientSession.stageRoom().combat();
+    var route = combat.hasTower() ? combat.tower() : null;
     for (Packet packet :
         route != null
             ? route.spawn(clientSession, false)

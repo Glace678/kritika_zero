@@ -111,6 +111,14 @@ public final class StageCombatState {
     tower = chaosTower;
   }
 
+  /** An ordinary entry in an already ordinary room has no tower state to mutate. */
+  public void configureEntryTower(Session owner, org.jfzr.combat.ChaosTower route) {
+    requireLiveRoomOwner(owner);
+    if (detached || route != null || hasTower()) {
+      tower(route);
+    }
+  }
+
   public synchronized void claimTowerBuff(byte[] body) {
     if (towerMayAdvance() && body != null && (body.length == 0 || body.length == 3)) {
       tower.claim(modifiers, System.nanoTime());
@@ -343,7 +351,7 @@ public final class StageCombatState {
   }
 
   /** Called from a validated stage-start or a locally generated first-play entry. */
-  public synchronized void bindCombat(
+  public void bindCombat(
       Database db,
       Path resources,
       Session clientSession,
@@ -351,6 +359,22 @@ public final class StageCombatState {
       int level,
       String difficulty) {
     requireLiveRoomOwner(clientSession);
+    if (!detached && !hasTower()) {
+      bindCombatOnWriter(db, resources, clientSession, stageLevel, level, difficulty);
+      return;
+    }
+    synchronized (this) {
+      bindCombatOnWriter(db, resources, clientSession, stageLevel, level, difficulty);
+    }
+  }
+
+  private void bindCombatOnWriter(
+      Database db,
+      Path resources,
+      Session clientSession,
+      int stageLevel,
+      int level,
+      String difficulty) {
     roleLevel = Math.max(1, level);
     if (formulas != null
         && java.util.Objects.equals(boundRun, clientSession.dungeonRunId())

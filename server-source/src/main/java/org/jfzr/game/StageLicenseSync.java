@@ -56,7 +56,8 @@ public final class StageLicenseSync {
       }
 
       if (packet.opcode() == 36249 && clientSession.currentStage() != null) {
-        var tower = clientSession.stageRoom().combat().tower();
+        var combat = clientSession.stageRoom().combat();
+        var tower = combat.hasTower() ? combat.tower() : null;
         int number =
             tower == null
                 ? gameContext
