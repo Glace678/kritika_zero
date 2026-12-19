@@ -128,6 +128,12 @@ public final class EncounterGeometry {
         : null;
   }
 
+  public void inspectPosition(org.jfzr.world.stage.StageObservation.Row row) {
+    if (player != null && accepted != 0) {
+      row.position(player.x, playerHeight, player.z);
+    }
+  }
+
   public boolean behind(int serial, long now) {
     return accepted != 0 && now - accepted < 2_000_000_000L && behind(player, enemies.get(serial));
   }

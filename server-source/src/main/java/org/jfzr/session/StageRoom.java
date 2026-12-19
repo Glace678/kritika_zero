@@ -6,7 +6,11 @@
  */
 package org.jfzr.session;
 
+import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import org.jfzr.world.stage.StageObservation;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.world.stage.StageTransferHistory;
 import org.jfzr.world.stage.StageWaveRuntime;
@@ -19,6 +23,76 @@ public final class StageRoom {
   private final Session owner;
   private final StageWaveSerials waveSerials;
   private final StageCombatState combat;
+  private static final boolean OBSERVE = Boolean.getBoolean("jfzr.zenith.observeStage");
+  private static final long SAMPLE_NANOS = 16_666_667L;
+  private StageObservation observation;
+  private String observedRun;
+  private String observedSector;
+  private long observedEpoch;
+
+  public static boolean observationEnabled() {
+    return OBSERVE;
+  }
+
+  public void enableObservation() {
+    if (!OBSERVE || !onOwnerLane() || !available()) {
+      return;
+    }
+    if (observation != null && sameObservation()) {
+      return;
+    }
+    if (combat.sectorAliveCount() == 0) {
+      return;
+    }
+    observedRun = owner.dungeonRunId();
+    observedSector = owner.combatSector();
+    observedEpoch = combat.settlementEpoch();
+    observation = new StageObservation();
+    schedule(observation);
+  }
+
+  private void schedule(StageObservation captured) {
+    try {
+      owner.channel().eventLoop().schedule(() -> sample(captured), SAMPLE_NANOS, TimeUnit.NANOSECONDS);
+    } catch (RejectedExecutionException closing) {
+      observation = null;
+    }
+  }
+
+  private void sample(StageObservation captured) {
+    if (captured != observation) {
+      return;
+    }
+    if (!onOwnerLane() || !available() || !sameObservation()) {
+      observation = null;
+      return;
+    }
+    combat.observeStage(captured.next(System.nanoTime()));
+    schedule(captured);
+  }
+
+  public List<StageObservation.Frame> observation() {
+    if (!onOwnerLane() || !available() || observation == null || !sameObservation()) {
+      return List.of();
+    }
+    return observation.read();
+  }
+
+  private boolean available() {
+    return owner.channel().isActive() && !owner.shutdownRequested() && !owner.villageEntry()
+        && owner.dungeonRunId() != null && owner.combatSector() != null;
+  }
+
+  private boolean sameObservation() {
+    return combat.settlementEpoch() == observedEpoch && Objects.equals(owner.dungeonRunId(), observedRun)
+        && Objects.equals(owner.combatSector(), observedSector);
+  }
+
+  private boolean onOwnerLane() {
+    var channel = owner.channel();
+    return channel != null && channel.isRegistered() && channel.eventLoop().inEventLoop()
+        && owner.stageRoom() == this;
+  }
 
   StageRoom(Session owner) {
     this.owner = owner;
@@ -71,9 +145,7 @@ public final class StageRoom {
   }
 
   private void requireOwnerLane() {
-    var channel = owner.channel();
-    if (channel == null || !channel.isRegistered() || !channel.eventLoop().inEventLoop()
-        || owner.stageRoom() != this) {
+    if (!onOwnerLane()) {
       throw new IllegalStateException("Room mutation requires the current room owner");
     }
   }

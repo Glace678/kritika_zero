@@ -17,6 +17,7 @@ import zenith_cold_duel_bound as live_duel
 from zenith_cold_audio_basis import EVIDENCE as AUDIO
 import zenith_cold_lens as lens
 import zenith_cold_shutter as shutter
+import zenith_cold_shadow_cascades as cascades
 import zenith_cold_pad_linux as pad_linux
 from zenith_cold_pcss import EVIDENCE as PCSS
 from zenith_cold_contact import BUILD
@@ -25,6 +26,7 @@ import zenith_cold_oct16_bound as live_oct
 from zenith_cold_oct16 import EVIDENCE as OCT16
 import zenith_cold_oklab_bound as live_oklab
 from zenith_cold_oklab import EVIDENCE as OKLAB
+import zenith_cold_preliminary as preliminary
 import zenith_cold_stage as stage
 import zenith_cold_slice as slices
 import zenith_cold_orthogonality as orthogonal
@@ -36,6 +38,7 @@ from zenith_cold_run import write
 CHECKS = {
     "GV-04": tuple("readability/" + leaf for leaf in LINT_FILES),
     "GV-05": ("readability/freeze.json",),
+    preliminary.CODE: ("clean/build.json", *preliminary.EVIDENCE),
     stage.CODE: (*stage.RAW_EVIDENCE, "clean/checks/" + stage.CODE + ".json"),
     "GV-22": (*CAMERA, *BUILD_LOGS, "clean/requirements.json", "clean/checks/GV-22.json"),
     orthogonal.CODE: (*orthogonal.RAW_EVIDENCE, "clean/checks/" + orthogonal.CODE + ".json"),
@@ -47,9 +50,9 @@ CHECKS = {
     **{code: DUEL for code in DUEL_CODES},
     "GV-110": PCSS,
 }
-FROZEN_OPTICS = (lens.CODE, shutter.CODE)
-for oracle in (lens, shutter):
-    CHECKS[oracle.CODE] = (BUILD, *oracle.EVIDENCE, "clean/checks/" + oracle.CODE + ".json")
+FROZEN_OPTICS = (lens.CODE, shutter.CODE, cascades.CODE)
+for oracle in (lens, shutter, cascades):
+    CHECKS[oracle.CODE] = tuple(dict.fromkeys((BUILD, *oracle.EVIDENCE, "clean/checks/" + oracle.CODE + ".json")))
 CHECKS[pad_linux.CODE] = (*pad_linux.RAW_EVIDENCE, "clean/checks/" + pad_linux.CODE + ".json")
 for code, oracle in NATIVE_ORACLES.items():
     CHECKS[code] = (*oracle.RAW_EVIDENCE, "clean/checks/" + code + ".json")

@@ -275,6 +275,11 @@ public final class ToughnessEngine {
     return toughnessEngine;
   }
 
+  public synchronized double observedGauge(int serial) {
+    Target current = targets.get(serial);
+    return current == null ? Double.NaN : current.current;
+  }
+
   public synchronized Snapshot snapshot(int serial, long now) {
     advance(now);
     Target currentTarget = targets.get(serial);

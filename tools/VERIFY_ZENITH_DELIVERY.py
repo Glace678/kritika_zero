@@ -13,6 +13,7 @@ from zenith_cold_audit import review
 from zenith_cold_book import ALL, read_catalog
 from zenith_cold_inputs import require
 from zenith_cold_run import rehearsal, write
+import zenith_cold_preliminary as preliminary
 
 
 def parser():
@@ -20,7 +21,7 @@ def parser():
     modes = cli.add_subparsers(dest="mode", required=True)
     index = modes.add_parser("index", help="只读指定总纲，输出行号及摘要，不复制正文")
     index.add_argument("--spec", type=Path, required=True)
-    for mode in ("rehearse", "review", "audit"):
+    for mode in ("rehearse", "review", "audit", "preflight", "preflight-review"):
         action = modes.add_parser(mode)
         action.add_argument("--server", type=Path, required=True)
         action.add_argument("--client", type=Path, required=True)
@@ -48,6 +49,10 @@ def execute(args):
     roots = {"server": args.server.resolve(strict=True), "client": args.client.resolve(strict=True)}
     work = args.work.absolute()
     require(work == work.resolve(), "workspace alias")
+    if args.mode == "preflight":
+        return {"mode": args.mode, **preliminary.run(roots, work), "exit": 0}
+    if args.mode == "preflight-review":
+        return {"mode": args.mode, **preliminary.review(roots, work), "exit": 0}
     if args.mode == "audit":
         return audit(roots, work)
     if args.mode == "rehearse":

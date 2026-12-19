@@ -350,6 +350,9 @@ public final class GameContext implements AutoCloseable {
     StageEntryIndex snapshot;
     try (var connection = database.open()) {
       snapshot = StageEntryIndex.read(connection);
+      if (snapshot != null) {
+        stageInfos.preloadStartingPositions(connection);
+      }
     }
 
     if (snapshot != null && Boolean.getBoolean("jfzr.p9.physics")) {

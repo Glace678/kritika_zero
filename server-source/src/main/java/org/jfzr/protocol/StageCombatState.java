@@ -618,6 +618,27 @@ public final class StageCombatState {
     return SECTOR_CLASSIFIED.size();
   }
 
+  public synchronized void observeStage(org.jfzr.world.stage.StageObservation.Row row) {
+    monsterHealth.requireOwner();
+    geometry.inspectPosition(row);
+    int count = SECTOR_ALIVE.size();
+    row.total(count);
+    if (count > 128) {
+      return;
+    }
+    for (int serial : SECTOR_ALIVE.keySet()) {
+      row.select(serial);
+    }
+    for (int slot = 0; slot < org.jfzr.world.stage.StageObservation.SLOTS; slot++) {
+      int serial = row.serial(slot);
+      if (serial == 0) {
+        break;
+      }
+      row.values(slot, monsterHealth.maximum(serial), monsterHealth.remaining(serial),
+          toughness.observedGauge(serial));
+    }
+  }
+
   public synchronized int sectorAliveCount() {
     return SECTOR_ALIVE.size();
   }
@@ -1413,10 +1434,25 @@ public final class StageCombatState {
   }
 
   public synchronized void setCurrentSector(Session clientSession, String inputSector) {
+    setSector(clientSession, inputSector, false);
+  }
+
+  /** Applies a validated link or floor transition once, including entry into a same-named sector. */
+  public synchronized void enterSectorAfterGate(Session clientSession, String inputSector) {
+    if (inputSector == null || inputSector.isBlank()) {
+      throw new IllegalArgumentException("Missing destination sector");
+    }
+    setSector(clientSession, inputSector, true);
+  }
+
+  private void setSector(Session clientSession, String inputSector, boolean newInstance) {
     String previousSector =
         clientSession == null ? FALLBACK_SECTOR.get() : clientSession.combatSector();
-    if (inputSector != null && !inputSector.isBlank() && !inputSector.equals(previousSector)) {
+    boolean changed = inputSector != null && !inputSector.isBlank() && !inputSector.equals(previousSector);
+    if (newInstance || changed) {
       resetSectorClear();
+    }
+    if (changed) {
       log.info(
           "[combat] \u5f53\u524d\u6247\u533a {} \u2192 {}\uff08\u95e8\u69db {}\uff09",
           new Object[] {previousSector, inputSector, ServerConfig.sectorClearRemain(inputSector)});

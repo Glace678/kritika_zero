@@ -20,6 +20,7 @@ import zenith_cold_cotangent as cotangent
 import zenith_cold_prd
 import zenith_cold_face as face
 import zenith_cold_rotation
+import zenith_cold_preliminary as preliminary
 import zenith_cold_stage as stage
 import zenith_cold_slice as slices
 import zenith_cold_orthogonality as orthogonal
@@ -29,6 +30,7 @@ from zenith_cold_duel_gv30 import recheck as duel_gv30
 from zenith_cold_audio_basis import EVIDENCE as AUDIO, recheck as audio
 import zenith_cold_lens as lens
 import zenith_cold_shutter as shutter
+import zenith_cold_shadow_cascades as cascades
 import zenith_cold_pad_linux as pad_linux
 from zenith_cold_pcss import EVIDENCE as PCSS, recheck as pcss
 import zenith_cold_oklab_bound as live_oklab
@@ -125,6 +127,8 @@ def evaluate(code, context):
     if code == "GV-22":
         requirements = authentic(context.read("clean/requirements.json"))
         return measure_cold(context, requirements[code])
+    if code == preliminary.CODE:
+        return preliminary.evaluate(context)
     if code == stage.CODE:
         return stage.evaluate(context)
     if code == cotangent.CODE:
@@ -153,6 +157,8 @@ def evaluate(code, context):
         return shutter.evaluate(context)
     if code == pad_linux.CODE:
         return pad_linux.evaluate(context)
+    if code == cascades.CODE:
+        return cascades.evaluate(context)
     if code == "GV-110":
         return pcss(context)
     if code in DUEL_CODES:
@@ -259,7 +265,7 @@ def measure(code, requirement, build, context):
         checked_oklab_window(row, build, context)
     if code == "EO-11":
         require(set(row["evidence_hashes"]) == set(AUDIO), "incomplete spherical audio witness")
-    for oracle in (lens, shutter, pad_linux):
+    for oracle in (lens, shutter, pad_linux, cascades):
         if code != oracle.CODE:
             continue
         require(context.proof["clean/build.json"] == build, "wrong frozen source build")

@@ -11,7 +11,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.SdbSectorReader;
 import org.jfzr.protocol.WaveSpawner;
@@ -25,6 +27,12 @@ public final class StageInfoDao {
   private final Database db;
   private final WaveSpawner.View waveView;
   private volatile StageActionCatalog actions;
+  private volatile Map<String, StartGeometry> startingPositions;
+  private static final String START_GEOMETRY = """
+      SELECT t.Id,t.StartingPosition,t.StartingRectangle,s.SectorCenterPosition
+        FROM StageInfo t LEFT JOIN Sector s
+          ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT) AND s.Id=t.StartingSectorId
+      """;
 
   public String stageByRowId(long inputDb) {
     try {
@@ -402,57 +410,86 @@ public final class StageInfoDao {
     }
   }
 
-  public float[] startingPosition(String startingPositionKey) {
-    try (Connection connection = this.db.open();
-        PreparedStatement findStageInfo =
-            connection.prepareStatement(
-                "SELECT t.StartingPosition,t.StartingRectangle,s.SectorCenterPosition FROM StageInfo t LEFT JOIN Sector s ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT) AND s.Id=t.StartingSectorId WHERE t.Id=? ORDER BY t.row_id,s.row_id LIMIT 1"); ) {
-      float[] floatArray;
-
-      findStageInfo.setString(1, startingPositionKey);
-
-      try (ResultSet rows = findStageInfo.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalArgumentException("Unknown stage spawn: " + startingPositionKey);
-        }
-
-        double[] amounts = SdbSectorReader.parseVec(rows.getString(1));
-        if (amounts == null) {
-          double[] currentAmounts = SdbSectorReader.parseVec(rows.getString(2));
-          if (currentAmounts == null || currentAmounts.length != 4) {
-            throw new IllegalStateException(
-                "Missing configured stage spawn: " + startingPositionKey);
-          }
-
-          amounts =
-              new double[] {
-                (currentAmounts[0] + currentAmounts[2]) / 2.0,
-                (currentAmounts[1] + currentAmounts[3]) / 2.0
-              };
-        }
-
-        double[] localAmounts = SdbSectorReader.parseVec(rows.getString(3));
-        if (amounts.length != 2 || localAmounts == null || localAmounts.length != 3) {
-          throw new IllegalStateException("Invalid configured stage spawn: " + startingPositionKey);
-        }
-
-        float[] currentFloatArray =
-            new float[] {(float) amounts[0], (float) localAmounts[1], (float) amounts[1]};
-
-        for (float amount : currentFloatArray) {
-          if (!Float.isFinite(amount)) {
-            throw new IllegalStateException("Nonfinite stage spawn: " + startingPositionKey);
-          }
-        }
-
-        floatArray = currentFloatArray;
-      }
-
-      return floatArray;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException(
-          "Read configured stage spawn failed: " + startingPositionKey, sqlFailure);
+  /** Called only after trusted startup import, before live room dispatch. */
+  public void preloadStartingPositions(Connection connection) throws SQLException {
+    var stageColumns = java.util.Set.of("StartingPosition", "StartingRectangle", "StartingSectorId");
+    if (!hasColumns(connection, "StageInfo", stageColumns)
+        || !hasColumns(connection, "Sector", java.util.Set.of("SectorCenterPosition"))) {
+      return;
     }
+    var rowsByStage = new HashMap<String, StartGeometry>();
+    try (var query = connection.createStatement();
+        var rows = query.executeQuery(START_GEOMETRY + " WHERE t.Id IS NOT NULL ORDER BY t.row_id,s.row_id")) {
+      while (rows.next()) {
+        rowsByStage.putIfAbsent(rows.getString(1), startGeometry(rows));
+      }
+    }
+    startingPositions = Map.copyOf(rowsByStage);
+  }
+
+  private static boolean hasColumns(Connection connection, String table, java.util.Set<String> expected)
+      throws SQLException {
+    var known = new java.util.HashSet<String>();
+    String schema = "PRAGMA table_info(" + table + ")";
+    try (var query = connection.createStatement(); var columns = query.executeQuery(schema)) {
+      while (columns.next()) {
+        known.add(columns.getString("name"));
+      }
+    }
+    return known.containsAll(expected);
+  }
+
+  public float[] startingPosition(String stage) {
+    var snapshot = startingPositions;
+    if (snapshot != null) {
+      if (stage == null) {
+        return decodeStart(null, null);
+      }
+      return decodeStart(stage, snapshot.get(stage));
+    }
+    String sql = START_GEOMETRY + " WHERE t.Id=? ORDER BY t.row_id,s.row_id LIMIT 1";
+    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
+      query.setString(1, stage);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return decodeStart(stage, null);
+        }
+        return decodeStart(stage, startGeometry(rows));
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read configured stage spawn failed: " + stage, failure);
+    }
+  }
+
+  private static StartGeometry startGeometry(ResultSet rows) throws SQLException {
+    return new StartGeometry(rows.getString(2), rows.getString(3), rows.getString(4));
+  }
+
+  private record StartGeometry(String position, String rectangle, String sectorCenter) {}
+
+  private static float[] decodeStart(String stage, StartGeometry row) {
+    if (row == null) {
+      throw new IllegalArgumentException("Unknown stage spawn: " + stage);
+    }
+    double[] point = SdbSectorReader.parseVec(row.position());
+    if (point == null) {
+      double[] box = SdbSectorReader.parseVec(row.rectangle());
+      if (box == null || box.length != 4) {
+        throw new IllegalStateException("Missing configured stage spawn: " + stage);
+      }
+      point = new double[] {(box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0};
+    }
+    double[] center = SdbSectorReader.parseVec(row.sectorCenter());
+    if (point.length != 2 || center == null || center.length != 3) {
+      throw new IllegalStateException("Invalid configured stage spawn: " + stage);
+    }
+    float[] coordinates = new float[] {(float) point[0], (float) center[1], (float) point[1]};
+    for (float coordinate : coordinates) {
+      if (!Float.isFinite(coordinate)) {
+        throw new IllegalStateException("Nonfinite stage spawn: " + stage);
+      }
+    }
+    return coordinates;
   }
 
   public float[] spawn(StageInfoDao.Destination inputDestination) {

@@ -258,6 +258,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     }
     try (GameBatch.Scope scope = GameBatch.forSession(this.ctx, clientSession)) {
       this.handlePacket(clientSession, packet);
+      if (org.jfzr.session.StageRoom.observationEnabled()) {
+        clientSession.stageRoom().enableObservation();
+      }
     }
   }
 
@@ -1986,9 +1989,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
             return;
           }
 
-          room.resetSectorClear();
-          room.setCurrentSector(clientSession, tower.source().sector());
-          room.resetWaveSerials();
+          room.enterSectorAfterGate(clientSession, tower.source().sector());
           clientSession.clearWaveAckCounts();
           clientSession.combatBossSector(tower.last());
           clientSession.monsterDeathOpenedDoor(false);
@@ -2061,14 +2062,12 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
     this.questSync.drainDeaths(clientSession);
     MonsterExperienceSync.drain(this.ctx, clientSession);
-    clientSession.stageRoom().combat().resetSectorClear();
-    clientSession.stageRoom().combat().setCurrentSector(clientSession, destination.sectorId());
+    clientSession.stageRoom().combat().enterSectorAfterGate(clientSession, destination.sectorId());
     clientSession.combatBossSector(transferPlan.boss());
     if (wasCleared) {
       clientSession.stageRoom().waves().bind(clientSession, this.ctx.stageInfos().catalog(), System.nanoTime());
     }
     clientSession.baseNpcIds(this.ctx.stageInfos().baseNpcs(currentStage, destination.sectorId()));
-    clientSession.stageRoom().combat().resetWaveSerials();
     clientSession.clearWaveAckCounts();
     this.sendSectorFrames(clientSession, "pre");
     clientSession.changeSectorLoadEndSent(false);
