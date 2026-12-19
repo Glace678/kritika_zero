@@ -34,7 +34,13 @@ public final class EnhanceService {
       int materialTab,
       int materialSlot,
       String wornSlot,
-      EnhancementPrd.Forecast forecast) {
+      EnhancementPrd.Forecast forecast,
+      java.util.Set<String> changedQuests) {
+    public Attempt(long item, int level, int losses, boolean improved, int fee, long gold, int materialTab,
+        int materialSlot, String wornSlot, EnhancementPrd.Forecast forecast) {
+      this(item, level, losses, improved, fee, gold, materialTab, materialSlot, wornSlot, forecast,
+          java.util.Set.of());
+    }
     public Attempt(
         long item, int level, int losses, boolean improved, int fee, long gold,
         int materialTab, int materialSlot, String wornSlot) {
@@ -44,10 +50,16 @@ public final class EnhanceService {
 
   private final Database db;
   private final RandomGenerator random;
+  private final java.util.List<String> questGrades;
 
   public EnhanceService(Database db, RandomGenerator random) {
+    this(db, random, java.util.List.of());
+  }
+
+  public EnhanceService(Database db, RandomGenerator random, java.util.List<String> authoredQuestGrades) {
     this.db = db;
     this.random = random;
+    this.questGrades = java.util.List.copyOf(authoredQuestGrades);
   }
 
   public Attempt apply(long id, int tab, int slot, int stoneSlot, String stoneId)
@@ -125,6 +137,8 @@ public final class EnhanceService {
     if (journal != null && !improved && next < 15) {
       forecast = EnhancementPrd.profile(next).forecast(blessing);
     }
+    var changedQuests = org.jfzr.data.dao.QuestRuntimeDao.recordSuccessfulEnhancement(
+        connection, id, target.item(), target.enhancement(), next, questGrades);
     tx.execute("COMMIT");
     return new Attempt(
         target.item(),
@@ -136,7 +150,8 @@ public final class EnhanceService {
         material.tab(),
         stoneSlot,
         target.wornSlot(),
-        forecast);
+        forecast,
+        changedQuests);
   }
 
   private record UpgradeTarget(long item, int enhancement, int level, long gold, String wornSlot) {}

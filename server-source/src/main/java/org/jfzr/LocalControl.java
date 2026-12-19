@@ -13,6 +13,7 @@ import java.util.HexFormat;
 
 /** Loopback-only, per-run authenticated status and graceful shutdown endpoint. */
 final class LocalControl implements AutoCloseable {
+  private static final System.Logger log = System.getLogger(LocalControl.class.getName());
   private final ServerSocket server;
   private final Path state;
   private final java.nio.channels.FileChannel ownership;
@@ -60,16 +61,28 @@ final class LocalControl implements AutoCloseable {
         Files.deleteIfExists(temporary);
       }
     } catch (IOException | RuntimeException ex) {
-      if (opened != null) {
-        opened.close();
-      }
-
-      ownership.close();
+      closeAfterFailedStart(opened, ex);
       throw ex;
     }
     Thread thread = new Thread(this::serve, "local-control");
     thread.setDaemon(true);
     thread.start();
+  }
+
+  private void closeAfterFailedStart(ServerSocket opened, Throwable startupFailure) {
+    try {
+      if (opened != null) {
+        opened.close();
+      }
+    } catch (IOException cleanupFailure) {
+      startupFailure.addSuppressed(cleanupFailure);
+    }
+
+    try {
+      ownership.close();
+    } catch (IOException cleanupFailure) {
+      startupFailure.addSuppressed(cleanupFailure);
+    }
   }
 
   private void serve() {
@@ -115,19 +128,28 @@ final class LocalControl implements AutoCloseable {
     closed = true;
     try {
       server.close();
-    } catch (IOException ignored) {
+    } catch (IOException failure) {
+      warnCleanup("listener", failure);
     }
     try {
       if (Files.exists(state) && Files.readString(state).contains(token)) {
         Files.delete(state);
       }
 
-    } catch (IOException ignored) {
+    } catch (IOException failure) {
+      warnCleanup("state file", failure);
     } finally {
       try {
         ownership.close();
-      } catch (IOException ignored) {
+      } catch (IOException failure) {
+        warnCleanup("owner lock", failure);
       }
     }
+  }
+
+  private static void warnCleanup(String operation, IOException failure) {
+    // Keep the control token and local paths out of the lifecycle log.
+    log.log(System.Logger.Level.WARNING, "Local control cleanup ({0}): {1}",
+        operation, failure.getClass().getSimpleName());
   }
 }

@@ -63,12 +63,14 @@ public final class EnhanceSync {
       return true;
     }
     try {
+      int owner = clientSession.characterId();
       var attempt =
-          new EnhanceService(ctx.database(), ThreadLocalRandom.current())
-              .apply(clientSession.characterId(), tab, slot, stone, material);
-      var inv = new FeatureDb(ctx.database()).inventory(clientSession.characterId());
+          new EnhanceService(ctx.database(), ThreadLocalRandom.current(), QuestGradeOrder.forContext(ctx))
+              .apply(owner, tab, slot, stone, material);
+      var inv = new FeatureDb(ctx.database()).inventory(owner);
       publishTarget(ctx, clientSession, attempt, inv);
       publishMaterialAndResult(ctx, clientSession, attempt, inv);
+      new QuestSync(ctx).publishCommittedQuestChanges(clientSession, owner, attempt.changedQuests());
     } catch (IllegalArgumentException ex) {
       ctx.sendPacket(
           clientSession, new Packet(3695, RoleListBuilder.wstr("强化条件不满足，请检查装备、金币和强化石。")));

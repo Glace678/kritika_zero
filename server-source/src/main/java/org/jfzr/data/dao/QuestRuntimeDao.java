@@ -887,6 +887,9 @@ public final class QuestRuntimeDao {
     }
 
     initializeChainCounters(inputConnection, initializeId, inputRule);
+    if (QuestEnhancementObjective.read(inputRule) != null) {
+      counter(inputConnection, initializeId, inputRule.id(), "ENHANCE", QuestEnhancementObjective.TARGET, 1);
+    }
 
     if (inputRule.complete().number("StageEnterCount", 0L) > 0L) {
       counter(
@@ -896,6 +899,15 @@ public final class QuestRuntimeDao {
           "ENTER",
           "*",
           (int) inputRule.complete().number("StageEnterCount", 0L));
+    }
+  }
+
+  public static Set<String> recordSuccessfulEnhancement(Connection connection, long owner, long item,
+      int oldLevel, int newLevel, List<String> grades) throws SQLException {
+    try {
+      return QuestEnhancementObjective.record(connection, owner, item, oldLevel, newLevel, grades);
+    } catch (Exception failure) {
+      throw new SQLException("Refresh verified enhancement objective", failure);
     }
   }
 
@@ -1244,6 +1256,10 @@ public final class QuestRuntimeDao {
       }
 
       for (QuestRulesDao.Value currentValue : inputRule.complete().children()) {
+        if ("EnhanceItems".equals(currentValue.name())
+            && QuestEnhancementObjective.recorded(inputConnection, readyId, inputRule)) {
+          continue;
+        }
         if (!Set.of(
                     "MinimumDifficulty",
                     "Classes",
