@@ -118,6 +118,57 @@ public final class QuestNpcScope {
             && singleStage(goal.child(STAGE)).equals(stage));
   }
 
+  private static final java.util.regex.Pattern NPC_ID = java.util.regex.Pattern.compile("[A-Za-z0-9_]+");
+
+  public record Alternative(String key, String stages) {}
+
+  /** A typed one-kill list stays one objective, with the same persisted key and allowed stages. */
+  public static Alternative alternative(Rule rule, String stage, String target) {
+    if (rule == null || !npcId(target)) {
+      return new Alternative(null, null);
+    }
+    Alternative chosen = new Alternative(null, null);
+    for (Value goal : rule.complete().child("NpcConditions").children()) {
+      var result = authoredAlternative(goal, stage, target);
+      if (result.key() == null) {
+        continue;
+      }
+      if (chosen.key() != null) { // Ambiguous shapes are not expanded.
+        return new Alternative(null, null);
+      }
+      chosen = result;
+    }
+    return chosen;
+  }
+
+  private static Alternative authoredAlternative(Value goal, String stage, String target) {
+    var stages = goal.child(STAGE);
+    var names = stages.strings();
+    var key = goal.value("Key");
+    if (!goal.name().equals("item") || !goal.type().equals(NPC) || goal.children().size() != 4
+        || !goal.child("Type").type().equals(TYPE) || !goal.value("Type").equals("ID")
+        || !goal.child("Key").type().equals("wstring") || key.indexOf('|') < 0
+        || !goal.child("Value").type().equals("uint32") || !goal.value("Value").equals("1")
+        || !stages.type().equals("array") || !names.contains(stage)
+        || names.size() != stages.children().size() || names.stream().anyMatch(name -> !npcId(name))) {
+      return new Alternative(null, null);
+    }
+    for (Value item : stages.children()) {
+      if (!item.name().equals("item") || !item.type().equals("wstring") || !item.children().isEmpty()) {
+        return new Alternative(null, null);
+      }
+    }
+    var keys = java.util.Arrays.asList(key.split("\\|", -1));
+    if (!keys.contains(target) || keys.stream().anyMatch(name -> !npcId(name))) {
+      return new Alternative(null, null);
+    }
+    return new Alternative(key, String.join("|", names));
+  }
+
+  private static boolean npcId(String value) {
+    return value != null && NPC_ID.matcher(value).matches();
+  }
+
   public static boolean permits(Connection db, long owner, Rule rule, String stage, String key)
       throws SQLException {
     if (!problem(db, owner, rule).isEmpty()) {

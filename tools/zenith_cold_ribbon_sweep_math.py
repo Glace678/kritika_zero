@@ -84,9 +84,12 @@ def flanks(basis, rows):
     center, left, right = rows[:, :, :3], rows[:, :, 9:12], rows[:, :, 12:15]
     expect(length((left + right) * .5 - center) < ATOL, "left/right edges do not center on the path")
     axis = right - left
-    width = length(axis)
-    expect(width > 0., "collapsed station")
-    expect(length(axis / width[:, :, None] - rows[:, :, 6:9]) < ATOL, "real strip is not frame-aligned")
+    normal = rows[:, :, 6:9]
+    width = np.einsum("...k,...k->...", axis, normal)
+    expect(width > 0., "collapsed or reversed station")
+    scale = np.maximum(1., np.maximum(length(left), length(right)))
+    allowance = 32 * np.finfo(np.float64).eps * scale
+    expect(length(axis - width[:, :, None] * normal) <= allowance, "strip is not frame-aligned in metres")
     projection = np.swapaxes(basis, -1, -2)
     return left @ projection, right @ projection
 
@@ -116,7 +119,7 @@ def rejection(test, *args):
     raise ValueError("negative control did not fail")
 
 
-def controls(left, right, rows):
+def controls(left, right, rows, basis):
     l, r = left[:1].copy(), right[:1].copy()
     l[:, [7, 12]] = l[:, [12, 7]]
     r[:, [7, 12]] = r[:, [12, 7]]
@@ -130,6 +133,11 @@ def controls(left, right, rows):
     time = rows[:1].copy()
     time[:, 7, 15] = time[:, 8, 15]
     rejection(dynamics, time)
+    displaced = rows[:1].copy()
+    tangent = displaced[:, 7, 3:6] * 1.e-7
+    displaced[:, 7, 9:12] -= tangent
+    displaced[:, 7, 12:15] += tangent
+    rejection(flanks, basis[:1], displaced)
 
 
 def measure(path):
@@ -146,7 +154,7 @@ def measure(path):
             speed, local_roll, local_raw = dynamics(rows)
             left, right = flanks(basis, rows)
             if offset == 0:
-                controls(left, right, rows)
+                controls(left, right, rows, basis)
             split = min(split, separation(left, right))
             panel = min(panel, faces(left, right))
             minimum = min(minimum, speed)
@@ -156,7 +164,7 @@ def measure(path):
     pairs = offset * (KEY_FRAMES - 1)
     return dict(trials=offset, rate=RATE, frames_per_trial=KEY_FRAMES, adjacent_frame_pairs=pairs,
                 minimum_m_s=minimum, max_roll_deg=roll, max_normal_jump_deg=raw,
-                projected_min_partition_m2=split, projected_min_face_m2=panel, controls_rejected=4)
+                projected_min_partition_m2=split, projected_min_face_m2=panel, controls_rejected=5)
 
 
 def main():

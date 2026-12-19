@@ -14,6 +14,7 @@ from zenith_camera_witness_verify import EVIDENCE as CAMERA
 from zenith_cold_book import read_catalog
 from zenith_cold_duel_parity import EVIDENCE as DUEL
 from zenith_cold_audio_basis import EVIDENCE as AUDIO
+from zenith_cold_pcss import EVIDENCE as PCSS
 from zenith_cold_contact import BUILD
 import zenith_cold_cotangent as cotangent
 from zenith_cold_oct16 import EVIDENCE as OCT16
@@ -39,6 +40,7 @@ CHECKS = {
     "EO-11": AUDIO,
     "EO-15": DUEL,
     "GV-30": DUEL,
+    "GV-110": PCSS,
 }
 for code, oracle in NATIVE_ORACLES.items():
     CHECKS[code] = (*oracle.RAW_EVIDENCE, "clean/checks/" + code + ".json")

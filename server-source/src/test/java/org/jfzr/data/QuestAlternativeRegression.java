@@ -1,0 +1,152 @@
+/* 【模块职责】在小型全新数据库中复跑原版多目标键的实际任务业务路径。
+ * 【上游入口与下游输出】从核验过的原版任务定义走接取、击杀进度和数据库重开。
+ * 【线程模型与不变量】一个独立进程一个全新的库，逐项核对目标键与进度计数。
+ * 【安全修改指南】不接收现有 SQLite，不改变原版任务物品。只验证接取/击杀进度和重开，不冒充 TCP。
+ */
+package org.jfzr.data;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import org.jfzr.data.dao.QuestDao;
+import org.jfzr.data.dao.QuestRulesDao;
+import org.jfzr.data.dao.QuestRuntimeDao;
+import java.sql.Connection;
+
+public final class QuestAlternativeRegression {
+  private static final String FIRST = "Rg09Village01_GrowUp_042";
+  private static final String SECOND = "Rg09Village01_GrowUp_043";
+  private static final String SINGLE = "Ep01Stage03_006";
+  private static final String VILLAGE = "Rg09Village01";
+  private static final String[] NPC = {"ActionBoss_Briky", "ActionBoss_Ryvius",
+      "ActionBoss_Alisha", "ActionBoss_Warrior"};
+  private static final String[] STAGES = {"Action01_St01", "Action01_St02", "Action01_St03", "Action01_St04"};
+
+  public static void main(String[] args) throws Exception {
+    Path original = Path.of(args[0]);
+    Path scratch = Path.of(args[1]).toRealPath();
+    Path file = scratch.resolve("owned-alternatives.db");
+    Files.createFile(file);
+    try (var db = new Database(file.toString())) {
+      db.applySchema();
+      setup(db, original);
+      run(db);
+    }
+    try (var reopened = new Database(file.toString())) {
+      verify(reopened, true);
+    }
+    System.out.printf("quest alternatives OK pid=%d%n", ProcessHandle.current().pid());
+  }
+
+  private static void executeResource(Connection connection, String resource) throws Exception {
+    try (var input = QuestAlternativeRegression.class.getResourceAsStream(resource);
+        var sql = connection.createStatement()) {
+      need(input != null, "missing required test schema");
+      var text = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+      for (var statement : Database.splitStatements(text)) {
+        sql.execute(statement);
+      }
+    }
+  }
+
+  private static void setup(Database db, Path original) throws Exception {
+    try (var connection = db.open()) {
+      executeResource(connection, "/gameplay_defaults.sql");
+      executeResource(connection, "/quest_runtime_defaults.sql");
+      try (var sql = connection.createStatement()) {
+        int limit = Integer.parseInt(Files.readString(original.resolve("quest-limit.txt")).strip());
+        sql.execute("INSERT INTO gameplay_setting VALUES('quest.max_accepted','" + limit + "','QuestSetting.xml')");
+        sql.execute("ALTER TABLE character_quest ADD COLUMN quest_type TEXT");
+        sql.execute("ALTER TABLE character_quest_history ADD COLUMN quest_type TEXT");
+        sql.execute("CREATE TABLE ClassInfo(ClassType INTEGER,Id TEXT,EquipCategories TEXT)");
+        sql.execute("INSERT INTO ClassInfo VALUES(27,'F_WARRIOR','')");
+        sql.execute("CREATE TABLE Quest(Id TEXT,src_file TEXT)");
+        sql.execute("INSERT INTO Quest VALUES('" + FIRST + "','Quest/Quest_CN.xml')");
+        sql.execute("INSERT INTO Quest VALUES('" + SECOND + "','Quest/Quest_CN.xml')");
+        sql.execute("INSERT INTO Quest VALUES('" + SINGLE + "','Quest/Quest_CN.xml')");
+        sql.execute("CREATE TABLE quest_category_zh(category TEXT PRIMARY KEY,zh TEXT)");
+        sql.execute("INSERT INTO account(id,login) VALUES(1,'OwnQuestAlt')");
+        for (int i = 1; i <= 9; i++) {
+          sql.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level)"
+              + " VALUES(" + i + ",1," + i + ",'Own" + i + "',27,75)");
+        }
+        sql.execute("INSERT INTO character_quest_history(character_id,quest_id)"
+            + " SELECT id,'Rg09Village01_GrowUp_041' FROM game_character WHERE id<=4");
+        sql.execute("INSERT INTO character_quest_history(character_id,quest_id)"
+            + " SELECT id,'Rg09Village01_GrowUp_042' FROM game_character WHERE id BETWEEN 5 AND 8");
+        sql.execute("INSERT INTO character_quest(character_id,quest_id,state,source) VALUES"
+            + " (9,'Ep01Stage03_006','ACCEPTED','test-control')");
+      }
+      saveRules(connection, original);
+    }
+  }
+
+  private static void saveRules(Connection connection, Path original) throws Exception {
+    try (var insert = connection.prepareStatement("INSERT INTO quest_rule_definition VALUES(?,?,?,?,?)")) {
+      for (int index = 0; index < 3; index++) {
+        var xml = Files.readString(original.resolve("mission-" + index + ".xml"));
+        var rule = QuestRulesDao.parse(xml);
+        String expected = java.util.List.of(FIRST, SECOND, SINGLE).get(index);
+        need(rule.value("Id").equals(expected), "wrong real authored quest");
+        insert.setString(1, expected);
+        insert.setString(2, rule.value("Category"));
+        insert.setInt(3, (int) rule.number("Level", 1));
+        insert.setString(4, xml);
+        insert.setString(5, "Quest/Quest_CN.xml");
+        need(insert.executeUpdate() == 1, "missing rule");
+      }
+    }
+  }
+
+  private static void run(Database db) throws Exception {
+    var runtime = new QuestRuntimeDao(db);
+    var dao = new QuestDao(db);
+    for (int owner = 1; owner <= 8; owner++) {
+      int i = (owner - 1) % 4;
+      String quest = owner <= 4 ? FIRST : SECOND;
+      var accepted = runtime.accept(owner, quest);
+      need(accepted.ok(), accepted.code());
+      need(!dao.recordKill(owner, quest, VILLAGE, NPC[i]), "wrong stage accepted");
+      need(!dao.recordKill(owner, quest, STAGES[i], NPC[i] + "_Extra"), "prefix collided");
+      need(!dao.recordKill(owner, quest, STAGES[i], NPC[i].substring(11)), "suffix collided");
+      need(dao.recordKill(owner, quest, STAGES[i], NPC[i]),
+          "valid authored alternative ignored " + quest + "/" + NPC[i]);
+      need(!dao.recordKill(owner, quest, STAGES[i], NPC[i]), "same objective advanced again");
+    }
+    runtime.refresh(9);
+    need(!dao.recordKill(9, SINGLE, "Ep01Stage03", "Boggart_Ba_X"), "control accepted prefix");
+    need(dao.recordKill(9, SINGLE, "Ep01Stage03", "Boggart_Ba"), "ordinary exact objective broke");
+    verify(db, false);
+  }
+
+  private static void verify(Database db, boolean reopened) throws Exception {
+    var dao = new QuestDao(db);
+    String sql = "SELECT condition_key,required_count,remaining_count,approved_stages"
+        + " FROM character_quest_objective WHERE character_id=? AND quest_id=?";
+    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
+      for (int owner = 1; owner <= 8; owner++) {
+        String quest = owner <= 4 ? FIRST : SECOND;
+        query.setLong(1, owner);
+        query.setString(2, quest);
+        try (var row = query.executeQuery()) {
+          need(row.next() && row.getString(1).equals(String.join("|", NPC)), "authored key rewritten");
+          need(row.getInt(2) == 1 && row.getInt(3) == 0, "not exactly one counted objective");
+          need(row.getString(4).equals(String.join("|", STAGES)) && !row.next(), "objective scope changed");
+        }
+        need("COMPLETABLE".equals(dao.stateOf(owner, quest)), "ready state not durable");
+        if (reopened) {
+          need(!dao.recordKill(owner, quest, STAGES[0], NPC[0]), "reopened state allowed another kill");
+        }
+      }
+      try (var queryState = connection.createStatement();
+          var grants = queryState.executeQuery("SELECT count(*) FROM character_quest_reward_event WHERE event='COMPLETE'")) {
+        need(grants.next() && grants.getInt(1) == 0, "kill was treated as a reward grant");
+      }
+    }
+  }
+
+  private static void need(boolean passed, String reason) {
+    if (!passed) {
+      throw new AssertionError(reason);
+    }
+  }
+}

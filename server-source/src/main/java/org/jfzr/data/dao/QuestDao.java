@@ -9,6 +9,7 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -1086,24 +1087,9 @@ public final class QuestDao {
           tx.execute("ROLLBACK");
           return false;
         }
-        int number = 0;
-
-        try (PreparedStatement updateCharacterQuestObjective =
-            connection.prepareStatement(
-                "UPDATE character_quest_objective SET remaining_count=remaining_count-1 WHERE"
-                    + " character_id=? AND quest_id=? AND condition_type='ID' AND condition_key=?"
-                    + " AND remaining_count>0 AND (COALESCE(approved_stages,'')='' OR instr('|'"
-                    + " || approved_stages || '|','|' || ? || '|')>0) AND EXISTS(SELECT 1 FROM"
-                    + " character_quest q WHERE q.character_id=? AND q.quest_id=? AND"
-                    + " q.state='ACCEPTED')")) {
-          updateCharacterQuestObjective.setLong(1, recordKillId);
-          updateCharacterQuestObjective.setString(2, recordKillKey);
-          updateCharacterQuestObjective.setString(3, localRecordKillKey);
-          updateCharacterQuestObjective.setString(4, inputRecordKillKey);
-          updateCharacterQuestObjective.setLong(5, recordKillId);
-          updateCharacterQuestObjective.setString(6, recordKillKey);
-          number = updateCharacterQuestObjective.executeUpdate();
-        }
+        var alternative = QuestNpcScope.alternative(rule, inputRecordKillKey, localRecordKillKey);
+        int number = decrementKill(connection, recordKillId, recordKillKey,
+            inputRecordKillKey, localRecordKillKey, alternative);
 
         if (number > 0) {
           // A kill can be only one of several simultaneous objectives. Never publish a
@@ -1127,6 +1113,30 @@ public final class QuestDao {
       return enabled;
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Record quest kill failed", currentFailure);
+    }
+  }
+
+  private static int decrementKill(Connection connection, long owner, String quest, String stage,
+      String target, QuestNpcScope.Alternative alternative) throws SQLException {
+    String sql = """
+        UPDATE character_quest_objective SET remaining_count=remaining_count-1
+        WHERE character_id=? AND quest_id=? AND condition_type='ID' AND remaining_count>0
+          AND ((condition_key=? AND (COALESCE(approved_stages,'')=''
+                    OR instr('|' || approved_stages || '|','|' || ? || '|')>0))
+               OR (condition_key=? AND required_count=1 AND approved_stages=?))
+          AND EXISTS(SELECT 1 FROM character_quest q
+              WHERE q.character_id=? AND q.quest_id=? AND q.state='ACCEPTED')
+        """;
+    try (var update = connection.prepareStatement(sql)) {
+      update.setLong(1, owner);
+      update.setString(2, quest);
+      update.setString(3, target);
+      update.setString(4, stage);
+      update.setString(5, alternative.key());
+      update.setString(6, alternative.stages());
+      update.setLong(7, owner);
+      update.setString(8, quest);
+      return update.executeUpdate();
     }
   }
 

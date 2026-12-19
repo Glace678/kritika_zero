@@ -83,7 +83,7 @@ def evaluate(context):
     for slot, meta in enumerate(runs):
         last, raw = verify_run(context, slot, meta, last, seen)
         stats.append(raw)
-    return dict(cold_receipt=context.proof[BUILD], runs=stats, controls_per_process=4,
+    return dict(cold_receipt=context.proof[BUILD], runs=stats, controls_per_process=5,
                 scope="Linux native authored high-speed S ribbon; not graphical or Win11 playback")
 
 

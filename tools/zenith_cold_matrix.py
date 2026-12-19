@@ -22,6 +22,7 @@ import zenith_cold_forge
 from zenith_cold_duel_parity import EVIDENCE as DUEL, recheck as duel
 from zenith_cold_duel_gv30 import recheck as duel_gv30
 from zenith_cold_audio_basis import EVIDENCE as AUDIO, recheck as audio
+from zenith_cold_pcss import EVIDENCE as PCSS, recheck as pcss
 from zenith_cold_oklab import EVIDENCE as OKLAB, recheck as oklab
 import zenith_cold_ribbon
 import zenith_cold_ribbon_sweep as sweep
@@ -113,6 +114,8 @@ def evaluate(code, context):
         return oklab(context)
     if code == "EO-11":
         return audio(context)
+    if code == "GV-110":
+        return pcss(context)
     if code == "EO-15":
         return duel(context)
     if code == "GV-30":
@@ -191,6 +194,8 @@ def measure(code, requirement, build, context):
         require(set(row["evidence_hashes"]) == set(OKLAB), "incomplete Oklab witness")
     if code == "EO-11":
         require(set(row["evidence_hashes"]) == set(AUDIO), "incomplete spherical audio witness")
+    if code == "GV-110":
+        require(set(row["evidence_hashes"]) == set(PCSS), "incomplete contact shadow witness")
     if code in ("EO-15", "GV-30"):
         require(set(row["evidence_hashes"]) == set(DUEL), "incomplete duel parity witness")
     resolved = evaluate(code, context)
