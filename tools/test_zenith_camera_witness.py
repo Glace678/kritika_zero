@@ -12,7 +12,7 @@ import shutil
 from struct import pack_into, unpack_from
 import tempfile
 
-from zenith_camera_witness_verify import HEADER, verify
+from zenith_camera_witness_verify import FPS, HEADER, SAMPLE, verify
 
 
 def hash_file(path):
@@ -44,6 +44,17 @@ def reject(source, root, nonce, reason):
     raise AssertionError("Unexpected accepted camera witness")
 
 
+
+def replace_peaks_with_frame_ends(root, fps):
+    trace = root / "run-0.bin"
+    payload = bytearray(trace.read_bytes())
+    for index in range(HEADER.size, len(payload), SAMPLE.size):
+        row = SAMPLE.unpack_from(payload, index)
+        if row[1] == fps:
+            SAMPLE.pack_into(payload, index, *row[:12], *row[4:8])
+    trace.write_bytes(payload)
+    replace_digest(root, 0)
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("source", "evidence", "work"):
@@ -52,7 +63,9 @@ def main():
     args = parser.parse_args()
     source, root = args.source.resolve(), args.evidence.resolve()
     challenge = args.expected_challenge
-    assert verify(source, root, challenge)["processes"] == 3
+    result = verify(source, root, challenge)
+    assert result["processes"] == 3
+    assert set(result["rates"]) == {str(fps) for fps in FPS}
     with tempfile.TemporaryDirectory(dir=args.work) as temporary:
         directory = Path(temporary).resolve()
         broken = copy_run(root, directory, "wrong-fov")
@@ -68,6 +81,11 @@ def main():
         shutil.copyfile(swapped / "run-1.bin", swapped / "run-0.bin")
         replace_digest(swapped, 0)
         reject(source, swapped, challenge, "wrong capture identity")
+        for fps in FPS:
+            last_only = copy_run(root, directory, f"endpoints-{fps}")
+            replace_peaks_with_frame_ends(last_only, fps)
+            reject(source, last_only, challenge, "true_peak drift")
+            shutil.rmtree(last_only)
     stale = f"{int(challenge, 16) ^ 1:064x}"
     reject(source, root, stale, "old challenge")
     print("PASS true witness, rehashed FOV error, swapped rehashed PID/slot lane, stale challenge")

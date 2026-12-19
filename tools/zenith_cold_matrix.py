@@ -16,6 +16,10 @@ import zenith_cold_prd
 import zenith_cold_face as face
 import zenith_cold_rotation
 import zenith_cold_stage as stage
+import zenith_cold_slice as slices
+import zenith_cold_orthogonality as orthogonal
+import zenith_cold_forge
+from zenith_cold_duel_parity import EVIDENCE as DUEL, recheck as duel
 from zenith_cold_audio_basis import EVIDENCE as AUDIO, recheck as audio
 from zenith_cold_oklab import EVIDENCE as OKLAB, recheck as oklab
 import zenith_cold_ribbon
@@ -30,12 +34,13 @@ from zenith_stock_rollback import relative
 NATIVE_ORACLES = {
     "EO-01": zenith_cold_contact,
     "EO-14": zenith_cold_prd,
+    "GV-65": zenith_cold_forge,
     "EO-02": zenith_cold_rotation,
     "EO-03": zenith_cold_water,
     "EO-04": zenith_cold_ribbon,
     face.CODE: face,
 }
-WINDOWED = ("EO-02", "EO-03", "EO-04", face.CODE, "EO-14")
+WINDOWED = ("EO-02", "EO-03", "EO-04", face.CODE, "EO-14", "GV-65")
 
 LINKS = {
     "GV-139": ("01", "02"),
@@ -91,6 +96,10 @@ def evaluate(code, context):
         return stage.evaluate(context)
     if code == cotangent.CODE:
         return cotangent.evaluate(context)
+    if code == orthogonal.CODE:
+        return orthogonal.evaluate(context)
+    if code == slices.CODE:
+        return slices.evaluate(context)
     if code in NATIVE_ORACLES:
         return NATIVE_ORACLES[code].evaluate(context)
     if code == "EO-06":
@@ -101,6 +110,8 @@ def evaluate(code, context):
         return oklab(context)
     if code == "EO-11":
         return audio(context)
+    if code == "EO-15":
+        return duel(context)
     if code in LINKS:
         return repeat_lock(code, context)
     raise ValueError(code + ": no independent domain reading")
@@ -157,6 +168,16 @@ def measure(code, requirement, build, context):
         runs = context.read(cotangent.TRACE)["runs"]
         require(row["pid"] == runs[0]["pid"] and row["start_ns"] <= runs[0]["start_ns"], "geometry window")
         require(runs[-1]["end_ns"] <= row["end_ns"], "geometry exceeded observation")
+    if code == orthogonal.CODE:
+        require(context.proof["clean/build.json"] == build, "wrong rotation build")
+        require(set(row["evidence_hashes"]) == set(orthogonal.EVIDENCE), "incomplete rotation witness")
+        zenith_cold_rotation.capture_window(context, row)
+    if code == slices.CODE:
+        require(context.proof[slices.BUILD] == build, "wrong slicing build")
+        require(set(row["evidence_hashes"]) == set(slices.EVIDENCE), "incomplete slicing witness")
+        entries = context.read(slices.TRACE)["runs"]
+        require(row["pid"] == entries[0]["pid"] and row["start_ns"] <= entries[0]["start_ns"], "slice window")
+        require(entries[-1]["end_ns"] <= row["end_ns"], "slice exceeded observation")
     if code == "EO-06":
         require(set(row["evidence_hashes"]) == set(OCT16), "incomplete Oct16 witness")
     if code == "EO-09":
@@ -165,6 +186,8 @@ def measure(code, requirement, build, context):
         require(set(row["evidence_hashes"]) == set(OKLAB), "incomplete Oklab witness")
     if code == "EO-11":
         require(set(row["evidence_hashes"]) == set(AUDIO), "incomplete spherical audio witness")
+    if code == "EO-15":
+        require(set(row["evidence_hashes"]) == set(DUEL), "incomplete duel parity witness")
     resolved = evaluate(code, context)
     require(same(resolved, row["values"]), "values disagree with independent calculation")
     return resolved

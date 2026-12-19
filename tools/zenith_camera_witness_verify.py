@@ -139,7 +139,8 @@ def interval_peak(scenario, start, end, finish):
 
 
 def empty_axis():
-    keys = ("position", "velocity", "envelope", "true_peak", "missing_frame_peak")
+    keys = ("position", "velocity", "envelope", "true_peak", "missing_frame_peak",
+            "reported_peak", "sampled_envelope_max")
     return {key: 0. for key in keys}
 
 
@@ -157,6 +158,8 @@ def inspect_axis(axis, values, fixture, begin, end, summary):
         summary[key] = max(summary[key], error)
     for key in ("position", "velocity", "envelope", "true_peak"):
         require(crosschecks[key] < LIMIT, f"{CHANNELS[axis]} {key} drift at {end:.9f}s")
+    summary["reported_peak"] = max(summary["reported_peak"], abs(peak))
+    summary["sampled_envelope_max"] = max(summary["sampled_envelope_max"], amplitude)
     return (abs(peak), amplitude, interior)
 
 
@@ -198,7 +201,7 @@ def cross_rate(paths, peaks, envelopes):
         require(peaks[axis] < LIMIT and envelopes[axis] < LIMIT, "framerate drift " + CHANNELS[axis])
 
 
-def verify_run(path, row, nonce, build, summary, peaks, envelopes):
+def verify_run(path, row, nonce, build, rates, peaks, envelopes):
     size = path.stat().st_size
     require(type(row["size"]) is int and HEADER.size <= size == row["size"] <= 1 << 20, "unexpected trace size")
     require(digest(path) == row["sha256"], "trace changed")
@@ -213,7 +216,7 @@ def verify_run(path, row, nonce, build, summary, peaks, envelopes):
         count = 0
         roots = 0
         for trial in range(3):
-            paths = [path_result(stream, nonce, slot, trial, fps, summary) for fps in FPS]
+            paths = [path_result(stream, nonce, slot, trial, fps, rates[fps]) for fps in FPS]
             cross_rate(paths, peaks, envelopes)
             count += sum(item[2] for item in paths)
             roots += sum(item[3] for item in paths)
@@ -228,7 +231,7 @@ def verify(source, root, expected):
     require(runs["challenge"] == expected and len(runs["runs"]) == 3, "old challenge or missing runs")
     nonce = bytes.fromhex(expected)
     pids = set()
-    summary = [empty_axis() for _ in CHANNELS]
+    rates = {fps: [empty_axis() for _ in CHANNELS] for fps in FPS}
     peaks = [0.] * 4
     envelopes = [0.] * 4
     count = 0
@@ -240,17 +243,32 @@ def verify(source, root, expected):
         pids.add(row["pid"])
         last = row["end_ns"]
         trace = file_at(root, f"run-{slot}.bin")
-        samples, interior = verify_run(trace, row, nonce, build, summary, peaks, envelopes)
+        samples, interior = verify_run(trace, row, nonce, build, rates, peaks, envelopes)
         count += samples
         roots += interior
+    summary = combine_rates(rates)
     for axis, name in enumerate(CHANNELS):
         require(summary[axis]["missing_frame_peak"] > LIMIT, "frame-end-only counterexample missing: " + name)
         summary[axis].update(cross_rate_peak=peaks[axis], cross_rate_envelope=envelopes[axis])
     return {"scope": "Linux public camera spring, not Windows/game playback", "intervals": count,
             "channel_samples": count * 4, "interior_signed_peaks": roots, "processes": len(pids),
-            "frame_rates": list(FPS), "expected_challenge": expected,
+            "frame_rates": list(FPS), "rates": report_rates(rates), "expected_challenge": expected,
             "channels": dict(zip(CHANNELS, summary)), "build": build["library_sha256"]}
 
+
+
+def combine_rates(rates):
+    summary = [empty_axis() for _ in CHANNELS]
+    for fps in FPS:
+        for axis, observed in enumerate(rates[fps]):
+            require(observed["missing_frame_peak"] > LIMIT, f"no lost interior peak at {fps} FPS")
+            for name, value in observed.items():
+                summary[axis][name] = max(summary[axis][name], value)
+    return summary
+
+
+def report_rates(rates):
+    return {str(fps): dict(zip(CHANNELS, rates[fps])) for fps in FPS}
 
 def for_clause(source, cold_receipt, contract):
     require(set(source) == {"server", "client"}, "need frozen dual repository source")

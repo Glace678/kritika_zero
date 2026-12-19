@@ -9,14 +9,18 @@ from pathlib import Path
 import sys
 
 from zenith_anti_shortcut_gatekeeper import fingerprint
-from zenith_camera_cold_capture import bind
+from zenith_camera_cold_capture import BUILD_LOGS, bind
+from zenith_camera_witness_verify import EVIDENCE as CAMERA
 from zenith_cold_book import read_catalog
+from zenith_cold_duel_parity import EVIDENCE as DUEL
 from zenith_cold_audio_basis import EVIDENCE as AUDIO
 from zenith_cold_contact import BUILD
 import zenith_cold_cotangent as cotangent
 from zenith_cold_oct16 import EVIDENCE as OCT16
 from zenith_cold_oklab import EVIDENCE as OKLAB
 import zenith_cold_stage as stage
+import zenith_cold_slice as slices
+import zenith_cold_orthogonality as orthogonal
 from zenith_cold_inputs import require
 from zenith_cold_matrix import Context, NATIVE_ORACLES, evaluate, measure
 from zenith_cold_metrics import LINT_FILES
@@ -26,10 +30,14 @@ CHECKS = {
     "GV-04": tuple("readability/" + leaf for leaf in LINT_FILES),
     "GV-05": ("readability/freeze.json",),
     stage.CODE: (*stage.RAW_EVIDENCE, "clean/checks/" + stage.CODE + ".json"),
+    "GV-22": (*CAMERA, *BUILD_LOGS, "clean/requirements.json", "clean/checks/GV-22.json"),
+    orthogonal.CODE: (*orthogonal.RAW_EVIDENCE, "clean/checks/" + orthogonal.CODE + ".json"),
+    slices.CODE: (*slices.RAW_EVIDENCE, "clean/checks/" + slices.CODE + ".json"),
     cotangent.CODE: (*cotangent.RAW_EVIDENCE, "clean/checks/" + cotangent.CODE + ".json"),
     "EO-06": OCT16,
     "EO-10": OKLAB,
     "EO-11": AUDIO,
+    "EO-15": DUEL,
 }
 for code, oracle in NATIVE_ORACLES.items():
     CHECKS[code] = (*oracle.RAW_EVIDENCE, "clean/checks/" + code + ".json")
@@ -44,7 +52,7 @@ def proof_check(name, index, base, roots, source):
     proof = bind(base, CHECKS[name])
     decision = Context(base, roots, proof, source, {})
     clause = index[name]
-    if name in NATIVE_ORACLES or name in (stage.CODE, cotangent.CODE):
+    if name in NATIVE_ORACLES or name in (stage.CODE, cotangent.CODE, "GV-22", orthogonal.CODE, slices.CODE):
         values = measure(name, clause, proof[BUILD], decision)
     else:
         values = evaluate(name, decision)

@@ -7,6 +7,8 @@
 package org.jfzr.economy.zenith;
 
 import java.io.BufferedWriter;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.nio.charset.StandardCharsets;
@@ -16,6 +18,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.SplittableRandom;
+import java.util.zip.GZIPOutputStream;
 
 public final class ZenithPrdOracle {
   private static final MathContext MC = new MathContext(52);
@@ -30,7 +33,8 @@ public final class ZenithPrdOracle {
     var output = Path.of(args[1]);
     var random = new SplittableRandom(seed);
     int rejected = rejectInvalid();
-    try (var targets = file(output, "roots.csv"); var paths = file(output, "chains.csv")) {
+    boolean compressed = args.length == 3 && "--gzip-chains".equals(args[2]);
+    try (var targets = rootOutput(output, compressed); var paths = chainOutput(output, compressed)) {
       double[] residuals = roots(random.split(), targets);
       int[] quantile = chains(random.split(), paths);
       double reduction = 1 - (double) quantile[0] / quantile[1];
@@ -41,6 +45,21 @@ public final class ZenithPrdOracle {
           seed, ProcessHandle.current().pid(), SOLVES, residuals[0], residuals[1], rejected,
           PATHS, quantile[0], quantile[1], reduction);
     }
+  }
+
+  private static BufferedWriter rootOutput(Path output, boolean compressed) throws Exception {
+    if (compressed) {
+      return new BufferedWriter(Writer.nullWriter());
+    }
+    return file(output, "roots.csv");
+  }
+
+  private static BufferedWriter chainOutput(Path output, boolean compressed) throws Exception {
+    if (!compressed) {
+      return file(output, "chains.csv");
+    }
+    var raw = Files.newOutputStream(output.resolve("chains.csv.gz"), StandardOpenOption.CREATE_NEW);
+    return new BufferedWriter(new OutputStreamWriter(new GZIPOutputStream(raw), StandardCharsets.UTF_8));
   }
 
   private static BufferedWriter file(Path output, String name) throws Exception {

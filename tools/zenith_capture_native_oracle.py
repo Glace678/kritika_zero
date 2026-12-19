@@ -47,7 +47,7 @@ def capture_native(code, roots, base, expected):
     write(base / observation, row)
     proof.update(bind(base, (observation,)))
     measure(code, requirement, expected, context)
-    return {"scope": code + "/Linux native computation only", "source": source,
+    return {"scope": code + "/Linux scoped cold check only", "source": source,
             "proof": proof, "observation": observation}
 
 
