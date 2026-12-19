@@ -15,17 +15,32 @@ final class QuestTimelineConsole {
   private QuestTimelineConsole() {}
 
   static boolean handle(String[] args, Console console, PrintStream report) throws Exception {
+    if (args.length == 9 && ("check-recorded-cinematic".equals(args[0])
+        || "view-recorded-cinematic".equals(args[0]))) {
+      var cue = QuestCinematicRecording.selection(Path.of(args[7]));
+      showSelection(recordedArgs(args, cue), console, report, cue.script());
+      return true;
+    }
     if (args.length == 0 || !("check-cinematic".equals(args[0]) || "view-cinematic".equals(args[0]))) {
       return false;
     }
     if (args.length != 15) {
       throw new IllegalArgumentException("Expected resources, trusted digests and an exact cinematic event");
     }
+    showSelection(args, console, report, null);
+    return true;
+  }
+
+  private static void showSelection(String[] args, Console console, PrintStream report, String recordedScript)
+      throws Exception {
     boolean play = "view-cinematic".equals(args[0]);
     if (play && console == null) {
       throw new IllegalArgumentException("View requires a private interactive console; use check-cinematic");
     }
     var timeline = timeline(args);
+    if (recordedScript != null && !recordedScript.equals(timeline.script())) {
+      throw new IllegalArgumentException("Recorded cue does not match the verified source script");
+    }
     if (play) {
       show(console, timeline);
     } else {
@@ -33,7 +48,12 @@ final class QuestTimelineConsole {
           timeline.quest(), timeline.script(), timeline.language(), timeline.subtitles().size(),
           timeline.subtitles().getFirst().startMs(), timeline.subtitles().getLast().endMs());
     }
-    return true;
+  }
+
+  private static String[] recordedArgs(String[] args, QuestCinematicRecording.Selection cue) {
+    String command = args[0].replace("-recorded", "");
+    return new String[] {command, args[1], args[2], args[3], args[4], args[5], args[6],
+        cue.quest(), "COMPLETED", "-", "-", "-", "-", cue.profession(), args[8]};
   }
 
   private static QuestCinematicTimeline.Timeline timeline(String[] args) throws Exception {

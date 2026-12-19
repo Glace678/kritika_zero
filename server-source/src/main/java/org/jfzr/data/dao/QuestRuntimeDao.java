@@ -1496,7 +1496,14 @@ public final class QuestRuntimeDao {
       CharacterProgressionDao.Change progression,
       long oldGold,
       long gold,
-      CharacterPromotionDao.Change promotion) {
+      CharacterPromotionDao.Change promotion,
+      boolean freshCompletionReceipt) {
+    public Outcome(String code, boolean changed, List<FeatureDb.InventoryChange> items,
+        List<RewardInventory.Removed> removed, CharacterProgressionDao.Change progression,
+        long oldGold, long gold, CharacterPromotionDao.Change promotion) {
+      this(code, changed, items, removed, progression, oldGold, gold, promotion, false);
+    }
+
     public boolean ok() {
       return this.code.equals("OK");
     }
@@ -2217,7 +2224,8 @@ public final class QuestRuntimeDao {
         grant.change(),
         currentRole.gold(),
         grant.currentGold(),
-        grant.currentChange());
+        grant.currentChange(),
+        !inputEnabled && currentNumber > 0);
   }
 
   private QuestRuntimeDao.Outcome mutateInTransaction(

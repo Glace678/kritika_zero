@@ -556,6 +556,9 @@ public final class QuestSync {
         }
 
         this.deliverCompletion(clientSession, questId, currentOutcome, false);
+        afterCommit(questId, "local cinematic cue", () ->
+            org.jfzr.world.quest.QuestCinematicRecording.completed(
+                this.context, clientSession, currentCharacter, questId, currentOutcome.freshCompletionReceipt()));
         log.info("[quest] submitted character={} quest={}", currentCharacter.id(), questId);
       }
     }
