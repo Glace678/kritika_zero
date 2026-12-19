@@ -353,6 +353,7 @@ public final class GameContext implements AutoCloseable {
     StageEntryIndex snapshot;
     try (var connection = database.open()) {
       snapshot = StageEntryIndex.read(connection);
+      stageInfos.preloadExploration(connection);
       if (snapshot != null) {
         stageInfos.preloadStartingPositions(connection);
       }

@@ -1,0 +1,30 @@
+# Phase 14 II: server-side scoped navigation admission
+
+This is a default-off review and read-only routing surface, not a live movement change.
+The client compiler and the Java server consume the same ASCII/LF layout and pinned
+digest; the independently pinned authored-source digest is not a retail map seal.
+Only bidirectional, same-floor, orthogonal edges actually present in the shared file
+can be used. An omitted reverse edge is invalid. A deliberately disconnected component
+remains disconnected instead of being repaired across a protected gate.
+
+Startup runs the review in the ordinary stage preload before accepting player sockets
+only if `jfzr.p14.exploration.layout` is set. Required keys under that prefix are
+`layoutSha256`, `sourceSha256` (compiler input), `map` (exact XML and SQL map path),
+`stageSha256` (original server Stage XML) and `millimetresPerUnit` (explicit reviewed
+alignment; never infer from map size). SQL supplies the unique authored starting
+sector and point, and exact floor equality is required. A boss, scripted barrier
+or unknown native gate footprint prevents review. The whole named profile is refused
+if any accepted cell intersects the native portal radius plus 2.5 m and a 0.45 m
+capsule reserve. The gate path remains `GameHandler.onChangeSector` →
+`StageWaveRuntime.mayTransfer` → `StageInfoDao.destination`; the navigation proof cannot
+create a portal, clear a wave, give an item, bypass a quest or move an avatar.
+
+Run `ExplorationSharedLayoutSmoke` with the author's reviewed `author.tsv`,
+`base.tsv`, and an unused fixture root containing the output-side
+`Common/Database/Stage` directory. The test creates only its own authored XML and an
+in-memory SQL stage catalogue, uses real DAO preloading, and confirms both directions
+of the newly walkable route, an unchanged protected split, wrong-sector rejection,
+and native-gate overlap refusal. That Java check is not a native game, physics,
+TCP, original terrain/coordinate, hidden reward, or GV-07–12 result. No original
+assets are needed or included. Live enablement still requires authorized supported
+terrain geometry and coordinate registration plus a shared reviewed game consumer.

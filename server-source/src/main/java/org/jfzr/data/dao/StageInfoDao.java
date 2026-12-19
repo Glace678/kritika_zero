@@ -6,6 +6,8 @@
  */
 package org.jfzr.data.dao;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -15,11 +17,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
+import org.jfzr.physics.navigation.ExpandedExplorationNav;
 import org.jfzr.protocol.SdbSectorReader;
 import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageActionCatalog;
 import org.jfzr.world.stage.StageGraph;
+import org.jfzr.world.stage.StageExplorationGuard;
 import org.jfzr.world.stage.StagePortals;
 import org.jfzr.world.stage.UniversalStageCatalog;
 
@@ -27,6 +31,7 @@ public final class StageInfoDao {
   private final Database db;
   private final WaveSpawner.View waveView;
   private volatile StageActionCatalog actions;
+  private volatile StageExplorationGuard.RouteBook exploration;
   private volatile Map<String, StartGeometry> startingPositions;
   private static final String START_GEOMETRY = """
       SELECT t.Id,t.StartingPosition,t.StartingRectangle,s.SectorCenterPosition
@@ -65,6 +70,54 @@ public final class StageInfoDao {
 
   public UniversalStageCatalog catalog() {
     return waveView.catalog();
+  }
+
+  /** Opt-in review of the shared layout; never installs a collision overlay or moves a role. */
+  public void preloadExploration(Connection readOnly) throws SQLException {
+    String layout = System.getProperty("jfzr.p14.exploration.layout", "");
+    if (layout.isBlank()) {
+      return;
+    }
+    try {
+      var navigation = ExpandedExplorationNav.load(Path.of(layout),
+          System.getProperty("jfzr.p14.exploration.layoutSha256", ""),
+          System.getProperty("jfzr.p14.exploration.sourceSha256", ""));
+      var scope = new StageExplorationGuard.Scope(System.getProperty("jfzr.p14.exploration.map", ""),
+          System.getProperty("jfzr.p14.exploration.stageSha256", ""),
+          Double.parseDouble(System.getProperty("jfzr.p14.exploration.millimetresPerUnit", "")));
+      float[] start = explorationSpawn(readOnly, navigation.stage(), navigation.sector(), scope.map());
+      exploration = StageExplorationGuard.review(catalog(), navigation, scope, start);
+    } catch (IOException | IllegalArgumentException invalid) {
+      throw new IllegalStateException("Exploration layout was not admitted", invalid);
+    }
+  }
+
+  private static float[] explorationSpawn(Connection source, String stage, String sector, String map)
+      throws SQLException {
+    String sql = START_GEOMETRY.replace("s.SectorCenterPosition", "s.SectorCenterPosition,s.SectorPath")
+        + " WHERE t.Id=? AND t.StartingSectorId=?";
+    try (var query = source.prepareStatement(sql)) {
+      query.setString(1, stage);
+      query.setString(2, sector);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next() || !map.equals(rows.getString(5))) {
+          throw new IllegalArgumentException("Wrong original SQL entry map");
+        }
+        var geometry = startGeometry(rows);
+        if (rows.next()) {
+          throw new IllegalArgumentException("Ambiguous original SQL entry map");
+        }
+        return decodeStart(stage, geometry);
+      }
+    }
+  }
+
+  public List<Integer> explorationRouteFromSpawn(String stage, String sector, String map, double x, double z) {
+    var reviewed = exploration;
+    if (reviewed == null) {
+      return List.of();
+    }
+    return reviewed.routeFromSpawn(stage, sector, map, x, z);
   }
 
   public StageActionCatalog scriptedActions(Connection connection) {
