@@ -284,10 +284,32 @@ public final class QuestCinematicLocalJfrSmoke {
       try (var row = sql.executeQuery("SELECT quest_id FROM character_quest_reward_event WHERE event='COMPLETE'")) {
         need(row.next() && row.getString(1).equals(QUEST) && !row.next(), "expected one official completion");
       }
+      if (Boolean.getBoolean("fixture.questGoldLedger")) {
+        verifyGoldJournal(connection, id, reward.gold());
+      }
       try (var row = sql.executeQuery("SELECT 1 FROM character_inventory LIMIT 1")) {
         need(!row.next(), "wrong item award");
       }
     }
+  }
+
+  private static void verifyGoldJournal(java.sql.Connection db, long owner, long official)
+      throws Exception {
+    String query = """
+        SELECT source_account,sink_account,delta_amount,balance_after,asset_type,item_uid,tx_id
+        FROM economy_double_entry_journal WHERE reason_opcode=0x0138 ORDER BY side
+        """;
+    try (var statement = db.createStatement(); var rows = statement.executeQuery(query)) {
+      need(rows.next() && "system:quest".equals(rows.getString(1))
+          && ("character:" + owner).equals(rows.getString(2)) && rows.getLong(3) == -official
+          && "GOLD".equals(rows.getString(5)) && rows.getLong(6) == 0, "quest world debit mismatch");
+      long transaction = rows.getLong(7);
+      need(rows.next() && "system:quest".equals(rows.getString(1))
+          && ("character:" + owner).equals(rows.getString(2)) && rows.getLong(3) == official
+          && rows.getLong(4) == official && "GOLD".equals(rows.getString(5)) && rows.getLong(6) == 0
+          && rows.getLong(7) == transaction && !rows.next(), "quest player credit mismatch or duplicate");
+    }
+    System.out.println("ordinaryQuestGold=" + official + " ledgerRows=2 net=0");
   }
 
   private static void completedHistory(List<Packet> output) {

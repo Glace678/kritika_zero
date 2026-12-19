@@ -25,6 +25,8 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.economy.zenith.QuestGoldJournal;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.protocol.SdbSectorReader;
@@ -2213,6 +2215,12 @@ public final class QuestRuntimeDao {
       archiveCompletedQuest(currentConnection, mutateId, mutateKey, inputMutateKey, enabled);
     } else {
       refresh(currentConnection, mutateId, currentRule);
+    }
+
+    if (!inputEnabled && !enabled && currentNumber > 0 && grant.currentGold() > currentRole.gold()
+        && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
+      QuestGoldJournal.record(currentConnection, new QuestGoldJournal.Receipt(
+          mutateId, mutateKey, currentCycle, currentRole.gold(), grant.currentGold()));
     }
 
     currentStatement.execute("COMMIT");
