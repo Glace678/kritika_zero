@@ -1,6 +1,6 @@
 /*
  * 【模块职责】对本地陪练的三种招式计算 Fisher 自然梯度及最小熵投影。
- * 【上游入口与下游输出】仅接收上一回合实际闪避方向，给出下回合的有界概率及计算回执。
+ * 【上游入口与下游输出】陪练接收上一回合实际闪避方向；纯数值步支持核验已知初始概率。
  * 【线程模型与不变量】单练习房间顺序更新；缓冲不会改变已发布的策略。
  * 【安全修改指南】不把离线遥测解释为原游戏动作授权；修改须重新做独立线性系统对账。
  */
@@ -13,6 +13,9 @@ final class FisherPolicy {
   static final double DAMPING = 0.05;
   private static final int SIZE = 3;
   private static final double STEP = 0.45;
+  private static final double MASS_TOLERANCE = 2e-14;
+  // Preserve the mathematical floor across the few rounded log/multiply/add operations.
+  private static final double PROJECTION_FLOOR = FLOOR + 8 * Math.ulp(FLOOR);
   private double[] policy = {1.0 / 3, 1.0 / 3, 1.0 / 3};
 
   record Update(double[] before, double[][] fisher, double[] gradient, double[] delta,
@@ -23,21 +26,45 @@ final class FisherPolicy {
   }
 
   Update observe(int preferred) {
+    var next = step(policy, preferred);
+    policy = next.after().clone();
+    return next;
+  }
+
+  static Update step(double[] distribution, int preferred) {
     if (preferred < 0 || preferred >= SIZE) {
       throw new IllegalArgumentException("Unknown practice direction");
     }
-    double[] before = current();
+    if (distribution == null || distribution.length != SIZE) {
+      throw new IllegalArgumentException("Expected all three practice actions");
+    }
+    double[] before = distribution.clone();
+    checkDistribution(before);
     double[][] fisher = covariance(before);
     double[] gradient = gradient(before, preferred);
     double[] delta = solve(fisher, gradient);
     double[] candidate = softmax(before, delta);
     double mix = projectionMix(candidate);
-    policy = mixed(candidate, mix);
-    double entropy = entropy(policy);
+    double[] after = mixed(candidate, mix);
+    checkDistribution(after);
+    double entropy = entropy(after);
     if (!Double.isFinite(entropy) || entropy < FLOOR) {
       throw new IllegalStateException("Practice policy entropy underflow");
     }
-    return new Update(before, fisher, gradient, delta, mix, current(), entropy);
+    return new Update(before, fisher, gradient, delta, mix, after, entropy);
+  }
+
+  private static void checkDistribution(double[] values) {
+    double mass = 0;
+    for (double probability : values) {
+      if (!Double.isFinite(probability) || probability < 0 || probability > 1) {
+        throw new IllegalArgumentException("Invalid practice probability");
+      }
+      mass += probability;
+    }
+    if (Math.abs(mass - 1.0) > MASS_TOLERANCE) {
+      throw new IllegalArgumentException("Practice probabilities are not normalized");
+    }
   }
 
   private static double score(int outcome, int coefficient, double[] p) {
@@ -129,7 +156,10 @@ final class FisherPolicy {
   static double entropy(double[] p) {
     double h = 0;
     for (double probability : p) {
-      h -= probability * StrictMath.log(probability);
+      // The continuous extension of -p log(p) at p = 0 is zero.
+      if (probability != 0.0) {
+        h -= probability * StrictMath.log(probability);
+      }
     }
     return h;
   }
@@ -143,14 +173,14 @@ final class FisherPolicy {
   }
 
   private static double projectionMix(double[] p) {
-    if (entropy(p) >= FLOOR) {
+    if (entropy(p) >= PROJECTION_FLOOR) {
       return 0;
     }
     double low = 0;
     double high = 1;
     for (int i = 0; i < 56; i++) {
       double mid = (low + high) / 2;
-      if (entropy(mixed(p, mid)) < FLOOR) {
+      if (entropy(mixed(p, mid)) < PROJECTION_FLOOR) {
         low = mid;
       } else {
         high = mid;

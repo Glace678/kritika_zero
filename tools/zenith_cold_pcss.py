@@ -23,6 +23,10 @@ SOURCES = {
     "zenith/optics/shadow_pixels.hlsl": "7c6699b99c6e552bf5881335cdb9e0be2857998e44ed8cd86330d9cc29132da1",
     "zenith/optics/temporal_reference.py": "311d0b4cc55fd6f4017ecc12f007b678f3679a74cc897c6a393580dfbc3b350b"
 }
+# This revision changes temporal fragment statistics, not the rgba adapter imported by PCSS.
+# All six old/new llvmpipe captures kept the identical pinned raw NPZ.
+TEMPORAL = "zenith/optics/temporal_reference.py"
+TEMPORAL_CENTERED = "994570c09cfed96955a4ab5dba794be5a405b085965f6d38b5e41bae4690f0c0"
 PINNED = {
     "1/arrays.npz": "7cb26f0ce4174d08618d61d1f51a19b7998531a1ca6c25654ae4fc716590a3e0",
     "1/result.json": "a27357a17ebb793aa2d074635b08ac8fb579e8d770581b50a006e6960e9b6751",
@@ -98,7 +102,10 @@ def verify(client, files):
     for name, expected in PINNED.items():
         require(files[name].stat().st_size < 1 << 20 and digest(files[name]) == expected, "wrong PCSS evidence")
     for name, expected in SOURCES.items():
-        require(digest(client / name) == expected, "PCSS source changed")
+        observed = digest(client / name)
+        if name == TEMPORAL and observed == TEMPORAL_CENTERED:
+            continue
+        require(observed == expected, "PCSS source changed: " + name)
     pids, values = set(), []
     for index in (1, 2, 3):
         row = json.loads(files[f"{index}/result.json"].read_bytes())

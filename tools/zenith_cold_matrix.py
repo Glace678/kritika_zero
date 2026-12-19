@@ -25,6 +25,7 @@ import zenith_cold_stage as stage
 import zenith_cold_slice as slices
 import zenith_cold_orthogonality as orthogonal
 import zenith_cold_forge
+import zenith_cold_fisher_bound as fisher
 from zenith_cold_duel_parity import EVIDENCE as DUEL, recheck as duel
 from zenith_cold_duel_gv30 import recheck as duel_gv30
 from zenith_cold_audio_basis import EVIDENCE as AUDIO, recheck as audio
@@ -47,6 +48,7 @@ from zenith_stock_rollback import relative
 
 
 NATIVE_ORACLES = {
+    fisher.CODE: fisher,
     ccd.CODE: ccd,
     corner.CODE: corner,
     duel56.CODE: duel56,
@@ -60,7 +62,7 @@ NATIVE_ORACLES = {
     sweep.CODE: sweep,
     face.CODE: face,
 }
-WINDOWED = ("EO-02", "EO-03", "EO-04", face.CODE, "EO-14", "GV-65", sweep.CODE,
+WINDOWED = (fisher.CODE, "EO-02", "EO-03", "EO-04", face.CODE, "EO-14", "GV-65", sweep.CODE,
             ccd.CODE, corner.CODE, duel56.CODE, duel57.CODE)
 
 LINKS = {
