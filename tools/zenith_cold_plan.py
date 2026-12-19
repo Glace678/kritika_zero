@@ -42,7 +42,7 @@ def cpu():
     x86 = ("i686-w64-mingw32-g++", *flags, *strict, "-mno-rtd", "-msse2", "-mfpmath=sse", "-static")
     abi = (
         "-shared", "-Wl,--major-os-version,5,--minor-os-version,1,--no-insert-timestamp",
-        "-Wl,--major-subsystem-version,5,--minor-subsystem-version,1",
+        "-Wl,--major-subsystem-version,5,--minor-subsystem-version,1,--dynamicbase,--nxcompat",
     )
     dll = "zenith_physics.dll"
     yield Step("bridge", (*x86, *abi, *units, ENGINE + "zenith_bridge.def", "-o", dll), dll)

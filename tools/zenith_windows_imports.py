@@ -9,23 +9,28 @@ import struct
 import subprocess
 
 
+# Both CreateSemaphoreW and TlsFree are documented for desktop Windows XP:
+# https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-createsemaphorew
+# https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-tlsfree
 KERNEL32 = """
-CloseHandle CreateEventA CreateSemaphoreA DeleteCriticalSection DuplicateHandle EnterCriticalSection
+CloseHandle CreateEventA CreateSemaphoreA CreateSemaphoreW DeleteCriticalSection DuplicateHandle EnterCriticalSection
 FormatMessageA FreeLibrary GetCurrentProcess GetCurrentProcessId GetCurrentThread GetCurrentThreadId
 GetHandleInformation GetLastError GetModuleHandleA GetModuleHandleW GetProcAddress GetProcessAffinityMask
 GetSystemTimeAsFileTime GetThreadContext GetThreadPriority GetTickCount InitializeCriticalSection
 IsDBCSLeadByteEx IsDebuggerPresent LeaveCriticalSection LoadLibraryA LoadLibraryW LocalFree
 MultiByteToWideChar OpenProcess OutputDebugStringA QueryPerformanceCounter QueryPerformanceFrequency
 RaiseException ReleaseSemaphore ResetEvent ResumeThread SetEvent SetLastError SetProcessAffinityMask
-SetThreadContext SetThreadPriority Sleep SuspendThread TlsAlloc TlsGetValue TlsSetValue
+SetThreadContext SetThreadPriority Sleep SuspendThread TlsAlloc TlsFree TlsGetValue TlsSetValue
 TryEnterCriticalSection VirtualProtect VirtualQuery WaitForMultipleObjects WaitForSingleObject
 WideCharToMultiByte
 """
+# Exact XP SP3 system CRT exports are in this firsthand export-table capture:
+# https://xpdll.nirsoft.net/msvcrt_dll.html (_close, _write; 7.0.2600.5512)
 MSVCRT = """
 __mb_cur_max __setusermatherr _amsg_exit _beginthreadex _endthreadex _errno _hypot _initterm _iob
 _lock _setjmp3 _unlock _vsnprintf abort atoi calloc exit fprintf fputc fputs free fwrite getenv ldexp
 localeconv longjmp malloc memchr memcmp memcpy memmove memset printf realloc setlocale strchr strcmp
-strerror strlen strncmp strtoul tan vfprintf wcslen _strdup _read
+strerror strlen strncmp strtoul tan vfprintf wcslen _strdup _read _close _write
 """
 REVIEWED = {
     "kernel32.dll": frozenset(KERNEL32.split()),

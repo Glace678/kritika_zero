@@ -61,7 +61,10 @@ def table_controls():
     must(unknown(table, False) == ["kernel32.dll!GetTickCount64"], "Vista-only API")
     must(unknown({"other.dll": ["GetTickCount"]}, False), "wrong DLL")
     must(unknown({"kernel32.dll": ["Sleep"]}, True), "native mismatch")
-    must(not unknown({"kernel32.dll": ["Sleep"]}, False), "known XP import")
+    must(not unknown({"kernel32.dll": ["Sleep", "CreateSemaphoreW", "TlsFree"]}, False), "known XP imports")
+    must(not unknown({"msvcrt.dll": ["_read", "_close", "_write"]}, False), "known XP CRT exports")
+    modern = {"kernel32.dll": ["TlsFree", "GetThreadId", "CreateSemaphoreW"]}
+    must(unknown(modern, False) == ["kernel32.dll!GetThreadId"], "Vista thread import was accepted")
 
 
 def main():
