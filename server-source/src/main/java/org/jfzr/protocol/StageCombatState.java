@@ -43,6 +43,12 @@ public final class StageCombatState {
   private static final boolean HP_AS_INT =
       "i64".equalsIgnoreCase(System.getProperty("jfzr.combatHpEncoding", "i64"));
   private volatile int playerSerial;
+  // Unlike the settlement claim version, this changes only when this room resets its sector.
+  private volatile long sectorEntryGeneration;
+
+  public long sectorEntryGeneration() {
+    return sectorEntryGeneration;
+  }
   private final Map<Integer, String> MONSTER_SERIALS = new ConcurrentHashMap<>();
   private final StageMonsterHealth monsterHealth;
   private final boolean detached;
@@ -1786,6 +1792,7 @@ public final class StageCombatState {
     }
     sectorCleared = false;
     settlement.reset();
+    sectorEntryGeneration++;
     log.info("[combat] 已重置清图/怪物 Serial 状态（进入新区域，存活登记已清空）");
   }
 

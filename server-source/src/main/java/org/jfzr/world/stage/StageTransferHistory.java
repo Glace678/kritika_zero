@@ -14,20 +14,24 @@ import org.jfzr.world.stage.StageGraph.Endpoint;
 
 public final class StageTransferHistory {
   private record Crossing(
-      Session owner, int character, int player, String run, int difficulty, Endpoint origin, Endpoint target) {
+      Session owner, int character, int player, String run, int difficulty, long entry,
+      Endpoint origin, Endpoint target) {
     boolean matches(Session session) {
       return owner == session && character == session.characterId() && player == session.playerSerial()
           && run.equals(session.dungeonRunId()) && difficulty == session.dungeonDifficulty()
+          && entry == session.stageRoom().combat().sectorEntryGeneration()
           && !session.villageEntry() && target.stage().equals(session.currentStage())
           && target.sector().equals(session.combatSector());
     }
   }
 
   private record LoadEnd(
-      Session owner, int character, int player, String run, int difficulty, String stage, String sector) {
+      Session owner, int character, int player, String run, int difficulty, long entry, String stage,
+      String sector) {
     boolean current(Session session) {
       return owner == session && character == session.characterId() && player == session.playerSerial()
           && difficulty == session.dungeonDifficulty() && Objects.equals(run, session.dungeonRunId())
+          && entry == session.stageRoom().combat().sectorEntryGeneration()
           && Objects.equals(stage, session.currentStage()) && Objects.equals(sector, session.combatSector());
     }
   }
@@ -74,8 +78,7 @@ public final class StageTransferHistory {
     if (!owned(session) || session.changeSectorLoadEndSent()) {
       return;
     }
-    var marker = new LoadEnd(session, session.characterId(), session.playerSerial(), session.dungeonRunId(),
-        session.dungeonDifficulty(), session.currentStage(), session.combatSector());
+    var marker = captureLoadEnd(session);
     pending = marker;
     session.channel().eventLoop().schedule(() -> {
       if (pending != marker) {
@@ -94,8 +97,7 @@ public final class StageTransferHistory {
     if (!owned(session)) {
       return;
     }
-    var marker = new LoadEnd(session, session.characterId(), session.playerSerial(), session.dungeonRunId(),
-        session.dungeonDifficulty(), session.currentStage(), session.combatSector());
+    var marker = captureLoadEnd(session);
     var loaded = session.stageRoom().waves().onAllLoaded(session);
     completion = marker;
     session.channel().eventLoop().schedule(() -> {
@@ -119,14 +121,19 @@ public final class StageTransferHistory {
     }
 
     cancelEntryTail();
-    var marker = new LoadEnd(session, session.characterId(), session.playerSerial(), session.dungeonRunId(),
-        session.dungeonDifficulty(), session.currentStage(), session.combatSector());
+    var marker = captureLoadEnd(session);
     entryTail = session.channel().eventLoop().schedule(() -> {
       entryTail = null;
       if (owned(session) && marker.current(session)) {
         send.run();
       }
     }, Math.max(0L, delayMillis), TimeUnit.MILLISECONDS);
+  }
+
+  private static LoadEnd captureLoadEnd(Session session) {
+    long entry = session.stageRoom().combat().sectorEntryGeneration();
+    return new LoadEnd(session, session.characterId(), session.playerSerial(), session.dungeonRunId(),
+        session.dungeonDifficulty(), entry, session.currentStage(), session.combatSector());
   }
 
   private void cancelEntryTail() {
@@ -149,8 +156,9 @@ public final class StageTransferHistory {
     }
     var from = new Endpoint(destination.stageId(), fromSector, fromGate);
     var to = new Endpoint(destination.stageId(), destination.sectorId(), destination.gateId());
+    long entry = session.stageRoom().combat().sectorEntryGeneration();
     crossing = new Crossing(session, session.characterId(), session.playerSerial(), run,
-        session.dungeonDifficulty(), from, to);
+        session.dungeonDifficulty(), entry, from, to);
   }
 
   private boolean matches(Session session) {

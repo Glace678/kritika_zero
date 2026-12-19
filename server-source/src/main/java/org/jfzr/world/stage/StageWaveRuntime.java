@@ -25,12 +25,13 @@ import org.jfzr.world.stage.StageGraph.Key;
 
 public final class StageWaveRuntime {
   private record Binding(
-      Session owner, int character, int player, String run, int difficulty, String stage, String sector,
-      StageGraph definition, long started) {
+      Session owner, int character, int player, String run, int difficulty, long entry, String stage,
+      String sector, StageGraph definition, long started) {
     boolean matches(Session session) {
       return owner == session && character == session.characterId() && !session.villageEntry()
           && player == session.playerSerial() && run.equals(session.dungeonRunId())
-          && difficulty == session.dungeonDifficulty() && stage.equals(session.currentStage())
+          && difficulty == session.dungeonDifficulty()
+          && entry == session.stageRoom().combat().sectorEntryGeneration() && stage.equals(session.currentStage())
           && sector.equals(session.combatSector());
     }
   }
@@ -135,8 +136,9 @@ public final class StageWaveRuntime {
     if (stage == null || !stage.sectors().containsKey(session.combatSector())) {
       return;
     }
+    long entry = session.stageRoom().combat().sectorEntryGeneration();
     var bound = new Binding(session, session.characterId(), session.playerSerial(), run,
-        session.dungeonDifficulty(), stage.id(), session.combatSector(), stage, now);
+        session.dungeonDifficulty(), entry, stage.id(), session.combatSector(), stage, now);
     engine = new StageWaveEngine(stage, bound.sector());
     refresh(bound);
   }

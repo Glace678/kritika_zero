@@ -65,6 +65,10 @@ public final class QuestSync {
         return;
       }
 
+      if (firstStageLoad) {
+        restoreCommittedHistory(session, role);
+      }
+
       boolean indexed = this.runtime.hasStageIndex();
       List<String> candidates;
       if (firstStageLoad) {
@@ -93,6 +97,18 @@ public final class QuestSync {
       }
     } catch (RuntimeException failure) {
       log.warn("[quest] Stage availability update failed: {}", failure.getMessage());
+    }
+  }
+
+  private void restoreCommittedHistory(Session session, CharacterDao.Character owner) {
+    if (session.stage() != org.jfzr.session.Stage.GAME || !session.channel().isActive()) {
+      return;
+    }
+    try {
+      org.jfzr.world.quest.QuestHistoryRepair.restoreCommitted(
+          this.context.database(), session.characterId(), owner.accountId(), session.account());
+    } catch (Exception failure) {
+      log.warn("[quest] Historical receipt rehydration failed; leaving the current record unchanged");
     }
   }
 

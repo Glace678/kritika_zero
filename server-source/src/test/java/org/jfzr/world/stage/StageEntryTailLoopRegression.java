@@ -50,20 +50,24 @@ public final class StageEntryTailLoopRegression {
       }
 
       server.close().sync();
-      System.out.println("ENTRY_TAIL valid=1 invalidated=5 channel=netty-local scheduled_wire=false");
+      System.out.println(
+          "ENTRY_TAIL valid=2 invalidated=6 channel=netty-local callbackKinds=3 scheduled_wire=false");
     } finally {
       group.shutdownGracefully(0, 4, TimeUnit.SECONDS).sync();
     }
   }
 
   private enum Scenario {
-    UNCHANGED, RECHALLENGE, REPLACED_ROOM, ROLE_SELECTION, SECTOR_ROUND_TRIP, DISCONNECT
+    UNCHANGED, ORDINARY_DUPLICATE, RECHALLENGE, REPLACED_ROOM, ROLE_SELECTION, SECTOR_ROUND_TRIP,
+    SAME_NAMED_DESTINATION, DISCONNECT
   }
 
   private static void run(Channel client, Scenario scenario) throws Exception {
     var loop = client.eventLoop();
     var session = new Session("local-entry-tail", client, Stage.GAME);
-    var sent = new AtomicInteger();
+    var sentTail = new AtomicInteger();
+    var sentLoaded = new AtomicInteger();
+    var sentEnd = new AtomicInteger();
     loop.submit(() -> {
       session.characterId(141);
       session.playerSerial(1841);
@@ -76,20 +80,26 @@ public final class StageEntryTailLoopRegression {
         if (!loop.inEventLoop()) {
           throw new AssertionError("ran on wrong executor");
         }
-        sent.incrementAndGet();
+        sentTail.incrementAndGet();
       });
+      history.deferAllLoaded(session, WAIT_MILLIS, sentLoaded::incrementAndGet);
+      history.deferLoadEnd(session, WAIT_MILLIS, sentEnd::incrementAndGet);
       mutate(session, history, scenario);
     }).get(3, TimeUnit.SECONDS);
     loop.schedule(() -> {}, 2 * WAIT_MILLIS, TimeUnit.MILLISECONDS).get(3, TimeUnit.SECONDS);
-    int expected = scenario == Scenario.UNCHANGED ? 1 : 0;
-    if (sent.get() != expected) {
-      throw new AssertionError(scenario + " expected " + expected + " delayed callback, got " + sent.get());
+    int expected = scenario == Scenario.UNCHANGED || scenario == Scenario.ORDINARY_DUPLICATE ? 1 : 0;
+    var actual = java.util.List.of(sentTail.get(), sentLoaded.get(), sentEnd.get());
+    if (!actual.equals(java.util.List.of(expected, expected, expected))) {
+      throw new AssertionError(scenario + " expected per-callback count=" + expected + ", actual=" + actual);
     }
   }
 
   private static void mutate(Session session, StageTransferHistory history, Scenario scenario) {
     switch (scenario) {
       case UNCHANGED -> {}
+      case ORDINARY_DUPLICATE -> session.stageRoom().combat().setCurrentSector(session, "Sector01");
+      case SAME_NAMED_DESTINATION ->
+          session.stageRoom().combat().enterSectorAfterGate(session, "Sector01");
       case RECHALLENGE -> session.dungeonRunId("run-B");
       case REPLACED_ROOM -> session.leaveStageRoom();
       case ROLE_SELECTION -> session.characterId(142);
