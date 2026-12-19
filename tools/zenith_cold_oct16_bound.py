@@ -74,6 +74,19 @@ def valid_route(client):
     require("handler.reply((ROOT / filename).read_bytes(), kind)" in getter, "unresolved Oct16 HTTP serving path")
 
 
+# 和原版独立像素对账后允许的透视机位顶点程序；Oct16 解码函数的旧哈希仍须匹配。
+PERSPECTIVE_VIEW_VERTEX = "ef4b5971c9871d1c9f7b2766de8cd7ee7a87a3697e85abfa180efa761cdacff8"
+
+def reviewed_outline_use(shader):
+    supplied = sha256(shader.encode()).hexdigest() == PERSPECTIVE_VIEW_VERTEX
+    if supplied:
+        paths = ("vec3 pointWithShell = point + shell * octDirection(outlineCode);",
+                 "perspectivePreview(rotate(pointWithShell - studioOffset))",
+                 "rotate(pointWithShell);")
+        return all(path in shader for path in paths)
+    return "rotate(point + shell * octDirection(outlineCode))" in shader
+
+
 def check_view(path):
     parsed = grammar("javascript").parse(path.read_bytes()).root_node
     require(not parsed.has_error, "invalid Oct16 viewer JavaScript")
@@ -94,7 +107,7 @@ def check_view(path):
     snippets = re.findall(r"vec3 octDirection\(vec2 code\) \{[^}]+\}", shader)
     require(len(snippets) == 1 and sha256(snippets[0].encode()).hexdigest() == SHADER, "unknown Oct16 shader")
     require(re.search(r"layout\(location=2\) in vec2 outlineCode;", shader)
-            and re.search(r"rotate\(point \+ shell \* octDirection\(outlineCode\)\)", shader),
+            and reviewed_outline_use(shader),
             "unresolved Oct16 vertex use")
     return sha256(vertex.text).hexdigest()
 

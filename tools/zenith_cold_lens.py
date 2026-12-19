@@ -17,6 +17,8 @@ ROOT = "optics/thin-lens/"
 # three real Chromium reads match the pinned optical calibration. Unknown modules still fail.
 LENS_MODULE = "model_viewer_upgrade/zenith_optics.js"
 LENS_MODULE_V2 = "8a0157d91ab58bc4999e32e33bd5cc0357f08175c2e4ae05e45105fa3edbc385"
+# HDR 选项只在独立夜景启用；三次 Chromium 默认 D24 / RGBA8 原校准逐像素相同。
+LENS_MODULE_V3 = "91f791e6a2b724b8d39d5093f56cd351ae31484c2db71e96e44de4429b9decc5"
 SOURCES = {
     "model_viewer_upgrade/zenith_optics.js": "baf3d26927824a3d293064b51b4dbab0f5795616f1410b12238ac4d81e73b591",
     "tools/zenith_lens_webgl_fixture.html": "0268f2afb73defed8bd4348775782e1a88d190f10de23f5b3755eded5f7b95eb",
@@ -99,12 +101,17 @@ def measure(row, routes=ROUTES):
     return dict(focus_radii_px=radii, before=old, after=new, retained_foreground_blend=foreground)
 
 
+def reviewed_inputs(module):
+    expected = dict(SOURCES)
+    options = (SOURCES[LENS_MODULE], LENS_MODULE_V2, LENS_MODULE_V3)
+    require(module in options, "lens source changed: " + LENS_MODULE)
+    expected[LENS_MODULE] = module
+    return expected
+
+
 def verify(client, files):
     require(set(files) == set(RAW), "incomplete thin-lens witness")
-    expected_sources = dict(SOURCES)
-    module = digest(client / LENS_MODULE)
-    if module == LENS_MODULE_V2:
-        expected_sources[LENS_MODULE] = LENS_MODULE_V2
+    expected_sources = reviewed_inputs(digest(client / LENS_MODULE))
     for name, expected in expected_sources.items():
         require(digest(client / name) == expected, "lens source changed: " + name)
     routes = {**ROUTES, "/after.js": expected_sources[LENS_MODULE]}
