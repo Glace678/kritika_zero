@@ -148,7 +148,7 @@ public final class LiveAuthoredPracticeTrial {
       need(paid != null && paid.endNanos() - paid.startNanos() == 100_000_000L
           && System.nanoTime() < paid.startNanos(), "wrong paid timeline");
       need(inspect(room::authoredPracticeView) == null, "view before second window");
-      if (mode.equals("live")) {
+      if (mode.equals("live") || mode.equals("repeat")) {
         // A normal repeat within the actual original skill cooldown must not produce a second debit or result.
         send(new Packet(0xA99E, NormalPracticeCastTrial.ordinaryCastBody()));
       }
@@ -165,7 +165,7 @@ public final class LiveAuthoredPracticeTrial {
       }
       var view = waitForView(room, paid.endNanos() + 100_000_000L);
       double error = 0;
-      if (mode.equals("live")) {
+      if (mode.equals("live") || mode.equals("repeat")) {
         error = verifyView(view, paid.castId());
         need(inspect(session::combatPlayerMp) == 178, "duplicate ordinary cast paid twice");
         var contacts = view.localGeometry().contacts();
@@ -183,12 +183,46 @@ public final class LiveAuthoredPracticeTrial {
         need(view == null && inspect(room::authoredPracticeView) == null, "control published geometry");
       }
       checkPopulation(room, disconnecting);
+      if (mode.equals("repeat")) {
+        repeatAfterCooldown(room, pose, paid, epoch, run);
+      }
       need(room.authoredPracticeView() == null && footprint().equals(footprint),
           "foreign-lane view or persisted rewards");
       String totals = "pid=%d mode=%s cast=%d epoch=%d paid=12 mp=178 "
           + "shards=%d npc=0 dbUnchanged=true volumeError=%.12e%n";
       System.out.printf(Locale.ROOT, totals, ProcessHandle.current().pid(), mode, paid.castId(), epoch,
           view == null ? 0 : view.localGeometry().shards().size(), error);
+    }
+
+    private void repeatAfterCooldown(StageRoom room, VerifiedPracticeEntry.Pose pose,
+        SkillCast.PaidPractice first, long epoch, String run) throws Exception {
+      // VerifiedPracticeDoubleSlash binds the original 3 s cooldown and 0.733 s second contact arrival.
+      long ready = first.startNanos() + 2_267_000_000L;
+      while (System.nanoTime() - ready < 0) {
+        Thread.sleep(10);
+      }
+      send(new Packet(0xA99E, NormalPracticeCastTrial.ordinaryCastBody()));
+      var debit = waitForDebit();
+      need(debit.serial() == session.playerSerial()
+          && debit.values().get(StatusBundleCodec.statusKey("Mp")) == 166, "second real debit");
+      var second = inspect(() -> room.combat().paidPractice(session, pose));
+      need(second != null && second.castId() > first.castId() && second.startNanos() > first.startNanos(),
+          "second normal paid window absent");
+      need(inspect(room::authoredPracticeView) == null, "old view survived the newly paid cast");
+      var newer = waitForView(room, second.endNanos() + 100_000_000L);
+      verifyView(newer, second.castId());
+      need(inspect(room::authoredPracticeView) == newer && inspect(session::combatPlayerMp) == 166
+          && inspect(() -> room.combat().settlementEpoch()) == epoch && run.equals(inspect(session::dungeonRunId)),
+          "second view did not belong to the same real room generation");
+      client.close().sync();
+      long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500);
+      while (inspect(session::stageRoom) == room && System.nanoTime() < until) {
+        Thread.sleep(5);
+      }
+      checkPopulation(room, true);
+      need(inspect(room::authoredPracticeView) == null, "retired room retained second view");
+      System.out.printf("REPEAT_PRACTICE first=%d second=%d mana=166 pieces=20 sameEpoch=%d retired=true%n",
+          first.castId(), second.castId(), epoch);
     }
 
     private void checkPopulation(StageRoom room, boolean disconnected) throws Exception {

@@ -23,7 +23,7 @@ public final class AuthoredPracticeScene {
   private Ticket pending;
   private Ticket observed;
   private View view;
-  private long submittedCast;
+  private Ticket submitted;
 
   AuthoredPracticeScene(StageRoom room, Session owner) {
     this.room = room;
@@ -31,17 +31,21 @@ public final class AuthoredPracticeScene {
   }
 
   void paid(PracticeSceneBackend backend) {
-    if (pending != null || view != null) {
-      return;
-    }
     Pose origin = VerifiedPracticeEntry.currentPose(owner);
     PaidPractice paid = room.combat().paidPractice(owner, origin);
-    if (paid == null || paid.castId() <= submittedCast) {
+    if (paid == null || alreadySubmitted(paid)) {
       return;
     }
-    submittedCast = paid.castId();
-    pending = new Ticket(room.combat().settlementEpoch(), owner.dungeonRunId(), origin, paid);
-    schedule(backend, pending);
+    var ticket = new Ticket(room.combat().settlementEpoch(), owner.dungeonRunId(), origin, paid);
+    submitted = ticket;
+    pending = ticket;
+    observed = null;
+    view = null;
+    schedule(backend, ticket);
+  }
+
+  private boolean alreadySubmitted(PaidPractice paid) {
+    return submitted != null && sameRoom(submitted) && paid.castId() <= submitted.cast().castId();
   }
 
   private void schedule(PracticeSceneBackend backend, Ticket ticket) {
