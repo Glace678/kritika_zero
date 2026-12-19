@@ -55,6 +55,7 @@ FROZEN_OPTICS = (lens.CODE, shutter.CODE, cascades.CODE, gallery.CODE)
 for oracle in (lens, shutter, cascades, gallery):
     CHECKS[oracle.CODE] = tuple(dict.fromkeys((BUILD, *oracle.EVIDENCE, "clean/checks/" + oracle.CODE + ".json")))
 CHECKS[pad_linux.CODE] = (*pad_linux.RAW_EVIDENCE, "clean/checks/" + pad_linux.CODE + ".json")
+# Native declarations (including GV-73) require tracked independent raw evidence.
 for code, oracle in NATIVE_ORACLES.items():
     CHECKS[code] = (*oracle.RAW_EVIDENCE, "clean/checks/" + code + ".json")
 

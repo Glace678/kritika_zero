@@ -11,6 +11,7 @@ from zenith_cold_audit import claim, same
 from zenith_cold_book import ALL, authentic
 from zenith_cold_catalog import EVIDENCE, recheck
 import zenith_cold_contact
+import zenith_cold_camera_domain as camera_domain
 import zenith_cold_ccd as ccd
 import zenith_cold_contact_corner_native as corner
 import zenith_cold_duel_bound as live_duel
@@ -49,6 +50,7 @@ from zenith_stock_rollback import relative
 
 
 NATIVE_ORACLES = {
+    camera_domain.CODE: camera_domain,
     fisher.CODE: fisher,
     ccd.CODE: ccd,
     corner.CODE: corner,
@@ -64,7 +66,7 @@ NATIVE_ORACLES = {
     face.CODE: face,
 }
 WINDOWED = (fisher.CODE, "EO-02", "EO-03", "EO-04", face.CODE, "EO-14", "GV-65", sweep.CODE,
-            ccd.CODE, corner.CODE, duel56.CODE, duel57.CODE)
+            ccd.CODE, corner.CODE, duel56.CODE, duel57.CODE, camera_domain.CODE)
 
 LINKS = {
     "GV-139": ("01", "02"),
