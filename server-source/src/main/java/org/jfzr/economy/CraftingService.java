@@ -38,7 +38,6 @@ public final class CraftingService {
   public CraftingService(Database db, Path resource) throws Exception {
     this.db = db;
     Path root = resource.resolve("Common/Database");
-    var recipes = new LinkedHashMap<Key, Recipe>();
     var general =
         only(read(root, "GeneralInfo_CN.xml")).getElementsByTagName("MaxCraftAndBuyCount");
     if (general.getLength() != 1) {
@@ -46,7 +45,7 @@ public final class CraftingService {
     }
 
     maxCount = positive(((org.w3c.dom.Element) general.item(0)).getAttribute("value"));
-    readRecipeFiles(root, recipes);
+    var recipes = readRecipeBook(path -> read(root, path));
     if (recipes.isEmpty()) {
       throw new IllegalArgumentException("Missing craft catalog");
     }
@@ -55,22 +54,33 @@ public final class CraftingService {
     book = Map.copyOf(recipes);
   }
 
-  private static void readRecipeFiles(Path root, Map<Key, Recipe> recipes) throws Exception {
-    for (var ref : kids(only(read(root, "ShopInfoList.xml")), "item")) {
-      for (var shop : kids(only(read(root, file(ref))), "item")) {
-        addShopRecipes(shop, recipes);
+  @FunctionalInterface
+  interface RecipeInput {
+    org.w3c.dom.Element read(String path) throws Exception;
+
+    default void bind(Key key, String path) {}
+  }
+
+  static Map<Key, Recipe> readRecipeBook(RecipeInput input) throws Exception {
+    var recipes = new LinkedHashMap<Key, Recipe>();
+    for (var ref : kids(only(input.read("ShopInfoList.xml")), "item")) {
+      String path = file(ref);
+      for (var shop : kids(only(input.read(path)), "item")) {
+        addShopRecipes(shop, recipes, input, path);
       }
     }
+    return recipes;
   }
 
-  private static void addShopRecipes(org.w3c.dom.Element shop, Map<Key, Recipe> recipes) {
+  private static void addShopRecipes(
+      org.w3c.dom.Element shop, Map<Key, Recipe> recipes, RecipeInput input, String path) {
     String shopId = value(shop, "Id");
     for (var entry : kids(child(shop, "CraftItems"), "item")) {
-      addCraftRecipe(shopId, entry, recipes);
+      input.bind(addCraftRecipe(shopId, entry, recipes), path);
     }
   }
 
-  private static void addCraftRecipe(
+  private static Key addCraftRecipe(
       String shopId, org.w3c.dom.Element entry, Map<Key, Recipe> recipes) {
     var item = child(entry, "value");
     if (item == null || !item.getAttribute("type").equals("Apple::Sdb::ShopInfo::CraftItem")) {
@@ -115,6 +125,7 @@ public final class CraftingService {
     if (recipes.putIfAbsent(currentKey, recipe) != null) {
       throw new IllegalArgumentException("Duplicate craft ID in shop");
     }
+    return currentKey;
   }
 
   private static void verifyRecipeItems(Database db, Map<Key, Recipe> recipes) throws Exception {

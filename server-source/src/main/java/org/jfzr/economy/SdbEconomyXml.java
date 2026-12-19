@@ -7,6 +7,7 @@ package org.jfzr.economy;
 
 import java.nio.file.*;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.*;
 import java.util.regex.*;
 import javax.xml.XMLConstants;
@@ -24,15 +25,19 @@ final class SdbEconomyXml {
       throw new IOException("SDB path escapes Database");
     }
 
+    try (var in = Files.newInputStream(currentPath)) {
+      return read(in);
+    }
+  }
+
+  static Element read(InputStream in) throws Exception {
     var documentBuilderFactory = DocumentBuilderFactory.newInstance();
     documentBuilderFactory.setXIncludeAware(false);
     documentBuilderFactory.setExpandEntityReferences(false);
     documentBuilderFactory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
     documentBuilderFactory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
     documentBuilderFactory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-    try (var in = Files.newInputStream(currentPath)) {
-      return documentBuilderFactory.newDocumentBuilder().parse(in).getDocumentElement();
-    }
+    return documentBuilderFactory.newDocumentBuilder().parse(in).getDocumentElement();
   }
 
   static List<Element> kids(Element parent, String name) {
