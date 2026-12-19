@@ -106,7 +106,6 @@ public final class Session {
   private final List<Integer> experienceDeaths = new ArrayList<>();
   private final Map<Integer, float[]> lootPositions = new HashMap<>();
   private final Set<Integer> lootActorsSent = new HashSet<>();
-  private final Map<Integer, Double> combatMonsterHp = new ConcurrentHashMap<>();
   private volatile int combatHits;
   private volatile boolean playerSelected;
   private EquipmentSnapshot equipmentSnapshot;
@@ -366,7 +365,7 @@ public final class Session {
   }
 
   public void resetQuestActors() {
-    this.combatMonsterHp.clear();
+    stageRoom.combat().clearMonsterHp();
     this.questNpcs.clear();
     this.trialMentors.clear();
     this.trialSummons.clear();
@@ -738,12 +737,11 @@ public final class Session {
   }
 
   public double combatMonsterHp(int npcSerial) {
-    Double storedHp = this.combatMonsterHp.get(npcSerial);
-    return storedHp == null ? -1.0 : storedHp;
+    return stageRoom.combat().monsterHp(npcSerial);
   }
 
   public void combatMonsterHp(int npcSerial, double remainingHp) {
-    this.combatMonsterHp.put(npcSerial, remainingHp);
+    stageRoom.combat().monsterHp(npcSerial, remainingHp);
   }
 
   public int combatHits() {

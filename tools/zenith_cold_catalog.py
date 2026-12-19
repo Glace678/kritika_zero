@@ -7,7 +7,7 @@ from collections import Counter
 import json
 
 from zenith_cold_audit import claim, same
-from zenith_cold_chd import bijection
+from zenith_cold_chd import assert_nonmembers, bijection
 from zenith_cold_inputs import digest, require
 
 
@@ -69,13 +69,15 @@ def verify(files, expected):
         require(names.read(1) == b"", "unexpected trailing key")
     index = files[INDEX]
     require(index.stat().st_size <= 160 << 20, "index exceeds memory bound")
-    values = bijection(index.read_bytes(), records, len(archives))
+    data = index.read_bytes()
+    values = bijection(data, records, len(archives))
     order = values.pop("permutation_sha256")
     values.update(catalog_sha256=expected, bytes=index.stat().st_size, archives=len(archives), lookup_only=True)
     values.update(rows=sum(copies.values()), sha256=digest(index), conflicts={k: c for k, c in copies.items() if c > 1})
     require(same(values, claim(files[PROOF])), "independent traversal does not match index report")
     values["conflicts"] = len(values["conflicts"])
     values["permutation_sha256"] = order
+    values["nonmembers_rejected"] = assert_nonmembers(data, records)
     return values
 
 

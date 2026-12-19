@@ -45,6 +45,7 @@ public final class StageCombatState {
   private volatile int playerSerial;
   private final Map<Integer, String> MONSTER_SERIALS = new ConcurrentHashMap<>();
   private final Map<Integer, Double> MONSTER_MAX_HP_MAP = new ConcurrentHashMap<>();
+  private final Map<Integer, Double> remainingMonsterHp = new java.util.HashMap<>();
   private final Map<Integer, String> PENDING_ALIVE = new ConcurrentHashMap<>();
   private final Map<Integer, Integer> SERIAL_REGIDX = new ConcurrentHashMap<>();
   private final Map<Integer, Boolean> DESTROYED = new ConcurrentHashMap<>();
@@ -342,7 +343,7 @@ public final class StageCombatState {
     // ServerFrameCatalog explicitly excludes both spawn opcodes. sendRaw calls this on the
     // newly synthesized spawn body for THIS room, before encryption and delivery.
     var buffer = java.nio.ByteBuffer.wrap(scene).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-    double remaining = clientSession.combatMonsterHp(serial);
+    double remaining = monsterHp(serial);
     long shown =
         remaining < 0 ? stats.maxHp() : (long) Math.clamp(remaining, 0d, (double) stats.maxHp());
     buffer.putLong(hpOffset, shown);
@@ -616,6 +617,7 @@ public final class StageCombatState {
     MONSTER_SERIALS.remove(serial);
     SERIAL_REGIDX.remove(serial);
     MONSTER_MAX_HP_MAP.remove(serial);
+    remainingMonsterHp.remove(serial);
     toughness.remove(serial);
     physics.remove(serial);
     return true;
@@ -631,7 +633,7 @@ public final class StageCombatState {
     }
     var counts = new java.util.HashMap<String, Integer>();
     for (var serial : DESTROYED.keySet()) {
-      if (MONSTER_SERIALS.containsKey(serial) && clientSession.combatMonsterHp(serial) == 0d) {
+      if (MONSTER_SERIALS.containsKey(serial) && monsterHp(serial) == 0d) {
         String npc = clientSession.questNpcId(serial);
         if (npc != null && !npc.isBlank()) {
           counts.merge(npc, 1, Integer::sum);
@@ -762,7 +764,7 @@ public final class StageCombatState {
     var opponent = opponents.get(npcSerial);
     if (opponent == null
         || DESTROYED.containsKey(npcSerial)
-        || clientSession.combatMonsterHp(npcSerial) == 0
+        || monsterHp(npcSerial) == 0
         || clientSession.combatPlayerHp() == 0) {
       return false;
     }
@@ -839,7 +841,7 @@ public final class StageCombatState {
     }
 
     if (fromPlayer && soloRaid != null && "BOSS".equals(npc.actor().rank())) {
-      double ratio = clientSession.combatMonsterHp(npcSerial) / (double) npc.maxHp();
+      double ratio = monsterHp(npcSerial) / (double) npc.maxHp();
       double bonus =
           soloRaid.phaseSupport(
               Math.clamp(ratio, 0, 1),
@@ -982,6 +984,19 @@ public final class StageCombatState {
     return 0;
   }
 
+  /** Remaining HP is scoped to the currently loaded sector, not to the login session. */
+  public synchronized double monsterHp(int serial) {
+    return remainingMonsterHp.getOrDefault(serial, -1.0);
+  }
+
+  public synchronized void monsterHp(int serial, double hp) {
+    remainingMonsterHp.put(serial, hp);
+  }
+
+  public synchronized void clearMonsterHp() {
+    remainingMonsterHp.clear();
+  }
+
   public synchronized double monsterMaxHp(int inputNpcSerial) {
     Double maximumHealth = MONSTER_MAX_HP_MAP.get(inputNpcSerial);
     if (maximumHealth == null || !Double.isFinite(maximumHealth) || maximumHealth <= 0) {
@@ -1025,7 +1040,7 @@ public final class StageCombatState {
           return -1.0;
         }
       } else {
-        double monsterHealth = clientSession.combatMonsterHp(targetSerial);
+        double monsterHealth = monsterHp(targetSerial);
         if (monsterHealth < 0.0) {
           monsterHealth = monsterMaxHp(targetSerial);
         }
@@ -1035,7 +1050,7 @@ public final class StageCombatState {
           return -1.0;
         } else {
           double remainingHealth = Math.max(0.0, monsterHealth - inputDamage);
-          clientSession.combatMonsterHp(targetSerial, remainingHealth);
+          monsterHp(targetSerial, remainingHealth);
           String targetDescription =
               MONSTER_SERIALS.containsKey(targetSerial)
                   ? "\u602a\u7269"
@@ -1579,6 +1594,7 @@ public final class StageCombatState {
     settlementVersion++;
     MONSTER_SERIALS.clear();
     MONSTER_MAX_HP_MAP.clear();
+    remainingMonsterHp.clear();
     opponents.clear();
     phaseStarted.clear();
     baseSerials.clear();

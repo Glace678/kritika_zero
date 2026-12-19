@@ -1796,7 +1796,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     if (clientSession.villageEntry()) {
       publishVillageTail(clientSession);
     } else {
-      completeDungeonLoad(clientSession, packet, changedSector);
+      completeDungeonLoad(clientSession, changedSector);
       clientSession.stageRoom().waves().serverLanding(this.ctx, clientSession);
     }
     this.questSync.restore(clientSession);
@@ -1845,7 +1845,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     }
   }
 
-  private void completeDungeonLoad(Session clientSession, Packet packet, boolean changedSector) {
+  private void completeDungeonLoad(Session clientSession, boolean changedSector) {
     if (!clientSession.round1TailSent() && !changedSector) {
       clientSession.round1TailSent(true);
       this.questSync.recordEntry(clientSession);
@@ -1874,24 +1874,10 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
               + " \u8fdb\u56fe\u540e\u73a9\u6cd5\u5e27\u5df2\u8865\u53d1\u8fc7\uff0c\u8df3\u8fc7");
     } else {
       clientSession.postEnterSent(true);
-      String currentStage = clientSession.currentStage();
-      String combatSector = clientSession.combatSector();
-      clientSession
-          .channel()
-          .eventLoop()
-          .schedule(
-              () -> {
-                if (clientSession.channel().isActive()
-                    && Objects.equals(currentStage, clientSession.currentStage())
-                    && Objects.equals(combatSector, clientSession.combatSector())) {
-                  boolean currentEnabled = false;
-                  boolean localEnabled = false;
-                  this.sendStageFrames(clientSession, "entry_delayed");
-                  log.info("[Game]   ★进图后玩法帧 #234-279 已补发 {} 帧（ChangeSector 已改写扇区）", packet);
-                }
-              },
-              2000L,
-              TimeUnit.MILLISECONDS);
+      clientSession.stageRoom().transfers().deferEntryTail(clientSession, 2000L, () -> {
+        this.sendStageFrames(clientSession, "entry_delayed");
+        log.info("[Game] 当前房间进图后的延迟玩法帧已补发");
+      });
     }
   }
 

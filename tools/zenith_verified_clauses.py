@@ -13,6 +13,7 @@ from zenith_camera_cold_capture import bind
 from zenith_cold_book import read_catalog
 from zenith_cold_audio_basis import EVIDENCE as AUDIO
 from zenith_cold_contact import BUILD
+import zenith_cold_cotangent as cotangent
 from zenith_cold_oct16 import EVIDENCE as OCT16
 from zenith_cold_oklab import EVIDENCE as OKLAB
 import zenith_cold_stage as stage
@@ -25,6 +26,7 @@ CHECKS = {
     "GV-04": tuple("readability/" + leaf for leaf in LINT_FILES),
     "GV-05": ("readability/freeze.json",),
     stage.CODE: (*stage.RAW_EVIDENCE, "clean/checks/" + stage.CODE + ".json"),
+    cotangent.CODE: (*cotangent.RAW_EVIDENCE, "clean/checks/" + cotangent.CODE + ".json"),
     "EO-06": OCT16,
     "EO-10": OKLAB,
     "EO-11": AUDIO,
@@ -42,7 +44,7 @@ def proof_check(name, index, base, roots, source):
     proof = bind(base, CHECKS[name])
     decision = Context(base, roots, proof, source, {})
     clause = index[name]
-    if name in NATIVE_ORACLES or name == stage.CODE:
+    if name in NATIVE_ORACLES or name in (stage.CODE, cotangent.CODE):
         values = measure(name, clause, proof[BUILD], decision)
     else:
         values = evaluate(name, decision)

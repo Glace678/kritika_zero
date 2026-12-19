@@ -15,6 +15,15 @@ public final class EnhancementPrd {
 
   public record Moment(double expectation, double derivative) {}
 
+  private record Evaluation(double expectation, double remainder, double derivative) {
+    double error(double probability) {
+      // Compare E*p directly against one; rounding the reciprocal first loses a
+      // representable root or can falsely round a nonzero residual to zero.
+      double high = Math.fma(expectation, probability, -1.0);
+      return Math.fma(remainder, probability, high) / probability;
+    }
+  }
+
   public record Forecast(int chanceBps, int chargeBps, boolean guaranteed) {}
 
   public record Profile(double target, int cap, double slope) {
@@ -55,11 +64,16 @@ public final class EnhancementPrd {
 
   // E_n = 1 + max(0,1 - n C) E_(n+1), E_N = 1.  同步反推导数并补偿每一次乘加的舍入。
   public static Moment evaluate(double slope, int cap) {
+    Evaluation reading = precise(slope, cap);
+    return new Moment(reading.expectation(), reading.derivative());
+  }
+
+  private static Evaluation precise(double slope, int cap) {
     if (cap < 1 || !(slope >= 0 && slope <= 1)) {
       throw new IllegalArgumentException("Invalid PRD parameters");
     }
     if (slope == 0) {
-      return new Moment(cap, -(double) cap * (cap - 1) * (cap + 1.0) / 6);
+      return new Evaluation(cap, 0.0, -(double) cap * (cap - 1) * (cap + 1.0) / 6);
     }
     double mean = 1.0;
     double low = 0.0;
@@ -81,18 +95,17 @@ public final class EnhancementPrd {
       mean = sum + tail;
       low = tail - (mean - sum);
     }
-    return new Moment(mean, derivative);
+    return new Evaluation(mean, low, derivative);
   }
 
   public static double solve(double probability, int cap) {
-    if (cap < 1 || !(probability > 0 && probability <= 1) || probability < 1.0 / cap) {
+    if (cap < 1 || !(probability > 0 && probability <= 1) || Math.fma(probability, cap, -1.0) < 0.0) {
       throw new IllegalArgumentException("Infeasible target: a guaranteed success by N requires p >= 1/N");
     }
-    double goal = 1.0 / probability;
     if (probability == 1) {
       return 1.0;
     }
-    if (goal == cap) {
+    if (Math.fma(probability, cap, -1.0) == 0.0) {
       return 0.0;
     }
     double left = 0.0;
@@ -101,8 +114,8 @@ public final class EnhancementPrd {
     double best = slope;
     double residual = Double.POSITIVE_INFINITY;
     for (int step = 0; step < 96; step++) {
-      Moment result = evaluate(slope, cap);
-      double error = result.expectation() - goal;
+      Evaluation result = precise(slope, cap);
+      double error = result.error(probability);
       if (Math.abs(error) < residual) {
         residual = Math.abs(error);
         best = slope;

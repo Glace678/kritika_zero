@@ -192,10 +192,11 @@ public final class SdbSectorReader {
                 rows.getString(7),
                 population.entries()));
       }
-    } catch (Exception currentFailure) {
-      log.debug(
+    } catch (IllegalArgumentException | java.sql.SQLException failure) {
+      log.warn(
           "[sdb] waveGroups({}/{}) \u5931\u8d25: {}",
-          new Object[] {waveGroupsKey, inputWaveGroupsKey, currentFailure.toString()});
+          new Object[] {waveGroupsKey, inputWaveGroupsKey, failure.toString()});
+      return List.of();
     }
 
     return currentEntries;
@@ -216,12 +217,7 @@ public final class SdbSectorReader {
     try (var currentStatement = bound(connection, currentText, identifier);
         ResultSet currentRows = currentStatement.executeQuery(); ) {
       while (currentRows.next()) {
-        double amount = 1.0;
-
-        try {
-          amount = Double.parseDouble(currentRows.getString(2));
-        } catch (Exception failure) {
-        }
+        double amount = waveRate(currentRows.getString(2));
 
         localEntries.add(
             new SdbSectorReader.WaveEntry(
@@ -230,6 +226,17 @@ public final class SdbSectorReader {
     }
 
     return new WaveEntries(localEntries, number);
+  }
+
+  static double waveRate(String raw) {
+    if (raw == null || raw.isBlank()) {
+      throw new IllegalArgumentException("Missing authored wave rate");
+    }
+    double rate = Double.parseDouble(raw);
+    if (!Double.isFinite(rate) || rate < 0) {
+      throw new IllegalArgumentException("Invalid authored wave rate");
+    }
+    return rate;
   }
 
   public static record Gate(

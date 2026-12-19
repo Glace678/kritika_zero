@@ -8,9 +8,11 @@ import tempfile
 import unittest
 
 from zenith_cold_book import ALL, GATES, OPERATORS, authentic, entries
-from zenith_cold_matrix import Context, evaluate, trace
+from zenith_cold_inputs import digest
+from zenith_cold_matrix import Context, evaluate, measure, trace
 from zenith_cold_metrics import tests
 from zenith_cold_release import cold_trace
+from zenith_cold_run import write
 from zenith_records import clean
 
 
@@ -85,6 +87,19 @@ class RawEvidenceTests(unittest.TestCase):
     def test_no_unknown_domain(self):
         with self.assertRaises(ValueError):
             evaluate("GV-000", self.context)
+
+    def test_measure_uses_the_shared_trace_for_other_domains(self):
+        checks = self.root / "clean/checks"
+        checks.mkdir(parents=True)
+        name = "GV-01"
+        receipt = checks / (name + ".json")
+        expected = digest(self.file)
+        row = self.row | {"name": name, "evidence_hashes": {"sample": expected}}
+        write(receipt, row)
+        proof = {receipt.relative_to(self.root).as_posix(): digest(receipt), "sample": expected}
+        context = Context(self.root, {}, proof, self.source, {})
+        with self.assertRaisesRegex(ValueError, "no independent domain reading"):
+            measure(name, {"sha256": "current"}, "current", context)
 
     def test_linked_lock_not_green(self):
         context = Context(self.root, {}, {}, self.source, {"06": {"passed": 1}, "07": {"passed": True}})

@@ -11,6 +11,8 @@ from zenith_cold_audit import claim, same
 from zenith_cold_book import ALL, authentic
 from zenith_cold_catalog import EVIDENCE, recheck
 import zenith_cold_contact
+import zenith_cold_cotangent as cotangent
+import zenith_cold_prd
 import zenith_cold_face as face
 import zenith_cold_rotation
 import zenith_cold_stage as stage
@@ -27,12 +29,13 @@ from zenith_stock_rollback import relative
 
 NATIVE_ORACLES = {
     "EO-01": zenith_cold_contact,
+    "EO-14": zenith_cold_prd,
     "EO-02": zenith_cold_rotation,
     "EO-03": zenith_cold_water,
     "EO-04": zenith_cold_ribbon,
     face.CODE: face,
 }
-WINDOWED = ("EO-02", "EO-03", "EO-04", face.CODE)
+WINDOWED = ("EO-02", "EO-03", "EO-04", face.CODE, "EO-14")
 
 LINKS = {
     "GV-139": ("01", "02"),
@@ -86,6 +89,8 @@ def evaluate(code, context):
         return measure_cold(context, requirements[code])
     if code == stage.CODE:
         return stage.evaluate(context)
+    if code == cotangent.CODE:
+        return cotangent.evaluate(context)
     if code in NATIVE_ORACLES:
         return NATIVE_ORACLES[code].evaluate(context)
     if code == "EO-06":
@@ -146,6 +151,12 @@ def measure(code, requirement, build, context):
         stage.capture_window(context, row)
     if code in NATIVE_ORACLES:
         exact_native_witness(code, row, build, context)
+    if code == cotangent.CODE:
+        require(context.proof[cotangent.BUILD] == build, "wrong cotangent cold build")
+        require(set(row["evidence_hashes"]) == set(cotangent.EVIDENCE), "incomplete cotangent witness")
+        runs = context.read(cotangent.TRACE)["runs"]
+        require(row["pid"] == runs[0]["pid"] and row["start_ns"] <= runs[0]["start_ns"], "geometry window")
+        require(runs[-1]["end_ns"] <= row["end_ns"], "geometry exceeded observation")
     if code == "EO-06":
         require(set(row["evidence_hashes"]) == set(OCT16), "incomplete Oct16 witness")
     if code == "EO-09":

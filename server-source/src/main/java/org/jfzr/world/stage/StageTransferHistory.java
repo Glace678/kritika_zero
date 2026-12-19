@@ -34,6 +34,7 @@ public final class StageTransferHistory {
 
   private LoadEnd pending;
   private LoadEnd completion;
+  private io.netty.util.concurrent.ScheduledFuture<?> entryTail;
   private Crossing crossing;
   private boolean tail;
   private boolean actors;
@@ -41,6 +42,7 @@ public final class StageTransferHistory {
   public void cancel() {
     pending = null;
     completion = null;
+    cancelEntryTail();
     crossing = null;
     tail = false;
     actors = false;
@@ -108,6 +110,30 @@ public final class StageTransferHistory {
         }
       }
     }, Math.max(0L, delayMillis), TimeUnit.MILLISECONDS);
+  }
+
+  /** 初始进图的延迟业务帧只属于排队时的房间、角色、局和扇区。 */
+  public void deferEntryTail(Session session, long delayMillis, Runnable send) {
+    if (!owned(session)) {
+      return;
+    }
+
+    cancelEntryTail();
+    var marker = new LoadEnd(session, session.characterId(), session.playerSerial(), session.dungeonRunId(),
+        session.dungeonDifficulty(), session.currentStage(), session.combatSector());
+    entryTail = session.channel().eventLoop().schedule(() -> {
+      entryTail = null;
+      if (owned(session) && marker.current(session)) {
+        send.run();
+      }
+    }, Math.max(0L, delayMillis), TimeUnit.MILLISECONDS);
+  }
+
+  private void cancelEntryTail() {
+    if (entryTail != null) {
+      entryTail.cancel(false);
+      entryTail = null;
+    }
   }
 
   public void begin(

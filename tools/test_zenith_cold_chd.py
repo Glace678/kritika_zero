@@ -99,6 +99,7 @@ class BijectionTest(unittest.TestCase):
             facts.update(sha256=sha256(raw).hexdigest(), conflicts={}, lookup_only=True)
             paths[PROOF].write_bytes(json.dumps(facts).encode())
             self.assertEqual(verify(paths, ident)["image_size"], 1)
+            self.assertEqual(verify(paths, ident)["nonmembers_rejected"], 1)
             self.assertRaises(ValueError, verify, paths, "0" * 64)
             paths[NAMES].write_bytes(b"p/q\np/q\n")
             self.assertRaises(ValueError, verify, paths, ident)

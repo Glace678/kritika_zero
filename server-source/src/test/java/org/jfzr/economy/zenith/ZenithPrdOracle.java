@@ -121,6 +121,9 @@ public final class ZenithPrdOracle {
 
   private static double probability(SplittableRandom random, int cap, int index) {
     double minimum = 1.0 / cap;
+    if (Math.fma(minimum, cap, -1.0) < 0.0) {
+      minimum = Math.nextUp(minimum);
+    }
     return switch (index % 10) {
       case 0 -> minimum;
       case 1 -> Math.nextUp(minimum);

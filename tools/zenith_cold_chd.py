@@ -113,3 +113,25 @@ def bijection(data, records, archives):
         "exceptional_seeds": layout.overflow, "salt": layout.salt, "collisions": layout.total - image,
         "permutation_sha256": order.hexdigest(),
     }
+
+
+def assert_nonmembers(data, records):
+    layout = parse(data)
+    labels = layout.labels(data)
+    count = 0
+    for ordinal, key in enumerate(sorted(records)):
+        # Keep the actual parent path and change only the last component. An address
+        # always exists; the stored full fingerprint must still reject a nonmember.
+        parent = key.rpartition("/")[0]
+        probe = f"{parent}/p14-miss-{ordinal:08x}"
+        if not parent:
+            probe = f"p14-miss-{ordinal:08x}"
+        while probe in records:
+            probe += "x"
+        finger = reference(probe.encode("utf-8"))
+        index = layout.locate(labels, finger)
+        observed = CELL.unpack_from(data, layout.start + index * CELL.size)[0]
+        require(observed != finger, "lookup accepts a nonmember")
+        count += 1
+    require(count == layout.total, "incomplete nonmember controls")
+    return count
