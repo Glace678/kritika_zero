@@ -31,6 +31,7 @@ import zenith_cold_lens as lens
 import zenith_cold_shutter as shutter
 import zenith_cold_pad_linux as pad_linux
 from zenith_cold_pcss import EVIDENCE as PCSS, recheck as pcss
+import zenith_cold_oklab_bound as live_oklab
 from zenith_cold_oklab import EVIDENCE as OKLAB, recheck as oklab
 import zenith_cold_ribbon
 import zenith_cold_ribbon_sweep as sweep
@@ -138,6 +139,8 @@ def evaluate(code, context):
     if code == "EO-09":
         return recheck(context)
     if code == "EO-10":
+        if live_oklab.attempt(context.proof):
+            return live_oklab.evaluate(context)
         return oklab(context)
     if code == "EO-11":
         return audio(context)
@@ -194,6 +197,13 @@ def checked_duel_window(row, build, context):
         require(names == set(DUEL), "incomplete legacy duel parity witness")
 
 
+def checked_oklab_window(row, build, context):
+    if live_oklab.attempt(context.proof):
+        live_oklab.capture_window(context, row, build)
+    else:
+        require(set(row["evidence_hashes"]) == set(OKLAB), "incomplete Oklab witness")
+
+
 def measure(code, requirement, build, context):
     row = context.read("clean/checks/" + code + ".json")
     require(code == row["name"], "gate name mismatch")
@@ -236,7 +246,7 @@ def measure(code, requirement, build, context):
     if code == "EO-09":
         require(set(row["evidence_hashes"]) == set(EVIDENCE), "incomplete CHD witness")
     if code == "EO-10":
-        require(set(row["evidence_hashes"]) == set(OKLAB), "incomplete Oklab witness")
+        checked_oklab_window(row, build, context)
     if code == "EO-11":
         require(set(row["evidence_hashes"]) == set(AUDIO), "incomplete spherical audio witness")
     for oracle in (lens, shutter, pad_linux):

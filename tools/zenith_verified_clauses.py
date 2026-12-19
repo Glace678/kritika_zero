@@ -22,6 +22,7 @@ from zenith_cold_pcss import EVIDENCE as PCSS
 from zenith_cold_contact import BUILD
 import zenith_cold_cotangent as cotangent
 from zenith_cold_oct16 import EVIDENCE as OCT16
+import zenith_cold_oklab_bound as live_oklab
 from zenith_cold_oklab import EVIDENCE as OKLAB
 import zenith_cold_stage as stage
 import zenith_cold_slice as slices
@@ -59,6 +60,8 @@ def signature(roots):
 
 
 def selected_witness(name, base):
+    if name == live_oklab.CODE and live_oklab.present(base):
+        return (*live_oklab.RAW_EVIDENCE, "clean/checks/" + name + ".json"), True
     if name not in DUEL_CODES:
         return CHECKS[name], False
     candidates = [base / part for part in live_duel.RAW_EVIDENCE if part.startswith(live_duel.ROOT)]
@@ -68,12 +71,12 @@ def selected_witness(name, base):
 
 
 def proof_check(name, index, base, roots, source):
-    paths, cold_duel = selected_witness(name, base)
+    paths, cold_work = selected_witness(name, base)
     proof = bind(base, paths)
     decision = Context(base, roots, proof, source, {})
     clause = index[name]
     paired = (stage.CODE, cotangent.CODE, "GV-22", orthogonal.CODE, slices.CODE, pad_linux.CODE, *FROZEN_OPTICS)
-    if cold_duel or name in NATIVE_ORACLES or name in paired:
+    if cold_work or name in NATIVE_ORACLES or name in paired:
         values = measure(name, clause, proof[BUILD], decision)
     else:
         values = evaluate(name, decision)

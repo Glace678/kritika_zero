@@ -892,7 +892,13 @@ public final class MonsterLootDao {
       MonsterLootDao.Ground ground,
       List<FeatureDb.InventoryChange> changes,
       long beforeGold,
-      long afterGold) {}
+      long afterGold,
+      java.util.Set<String> changedQuests) {
+    Claim(int result, boolean replay, Ground ground, List<FeatureDb.InventoryChange> changes,
+        long beforeGold, long afterGold) {
+      this(result, replay, ground, changes, beforeGold, afterGold, java.util.Set.of());
+    }
+  }
 
   public static record Ground(
       long id,
@@ -983,13 +989,14 @@ public final class MonsterLootDao {
 
       markGroundItemPicked(connection, currentGround, entries);
 
+      java.util.Set<String> changedQuests = java.util.Set.of();
       if (!entries.isEmpty()) {
-        QuestRuntimeDao.refreshInventoryItem(connection, claimId, currentGround.item().id());
+        changedQuests = QuestRuntimeDao.refreshInventoryItem(connection, claimId, currentGround.item().id());
       }
 
       statement.execute("COMMIT");
       return new MonsterLootDao.Claim(
-          0, false, currentGround, List.copyOf(entries), currentGold, identifier);
+          0, false, currentGround, List.copyOf(entries), currentGold, identifier, changedQuests);
     }
 
     statement.execute("COMMIT");

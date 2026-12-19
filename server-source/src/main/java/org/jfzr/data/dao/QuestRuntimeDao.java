@@ -1367,13 +1367,16 @@ public final class QuestRuntimeDao {
     return result;
   }
 
-  static void refreshInventoryItem(Connection inputConnection, long owner, String id)
+  static Set<String> refreshInventoryItem(Connection inputConnection, long owner, String id)
       throws Exception {
+    Set<String> changed = new java.util.HashSet<>();
     for (var rule : activeItemRules(inputConnection, owner)) {
-      if (rule.complete().child("Items").pairs().containsKey(id)) {
-        refresh(inputConnection, owner, rule);
+      if (rule.complete().child("Items").pairs().containsKey(id)
+          && refresh(inputConnection, owner, rule)) {
+        changed.add(rule.id());
       }
     }
+    return Set.copyOf(changed);
   }
 
   public boolean giveUp(long giveUpId, String giveUpKey) {

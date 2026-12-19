@@ -358,7 +358,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     index.positioned("economy.enhance", (h, s, p) -> EnhanceSync.handle(h.ctx, s, p), 0xe61e);
     index.positioned("economy.shop", (h, s, p) -> TownShopSync.handle(h.ctx, s, p), 0x2878, 0xbe87);
     index.game("inventory.move", GameHandler::moveInventoryItem, 3174);
-    index.game("inventory.pickup", (h, s, p) -> MonsterLootSync.pickup(h.ctx, s, p.body()), 33371);
+    index.game("inventory.pickup", (h, s, p) -> MonsterLootSync.pickup(h.ctx, h.questSync, s, p.body()), 33371);
     index.game("inventory.package", (h, s, p) -> PackageUseService.open(h.ctx, s, p), 45342);
     index.game("inventory.change", (h, s, p) -> h.inventoryActions.handle(s, p), 51357, 58586);
     index.game("economy.catalog", GameHandler::onCashProductList, 30099);

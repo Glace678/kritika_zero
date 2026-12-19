@@ -239,7 +239,7 @@ public final class MonsterLootSync {
     }
   }
 
-  public static void pickup(GameContext gameContext, Session clientSession, byte[] payload) {
+  public static void pickup(GameContext gameContext, QuestSync quests, Session clientSession, byte[] payload) {
     int number;
     try {
       number = GroundLootCodec.request(payload);
@@ -247,7 +247,8 @@ public final class MonsterLootSync {
       return;
     }
 
-    if (clientSession.characterId() > 0
+    int owner = clientSession.characterId();
+    if (owner > 0
         && !clientSession.villageEntry()
         && clientSession.dungeonRunId() != null) {
       if (clientSession.combatPlayerHp() == 0.0) {
@@ -256,7 +257,7 @@ public final class MonsterLootSync {
         MonsterLootDao.Claim claim =
             new MonsterLootDao(gameContext.database())
                 .claim(
-                    (long) clientSession.characterId(),
+                    owner,
                     clientSession.dungeonRunId(),
                     clientSession.combatSector(),
                     number);
@@ -281,6 +282,7 @@ public final class MonsterLootSync {
             clientSession, new Packet(51373, GroundLootCodec.result(number, claim.result())));
         if (claim.result() == 0) {
           gameContext.sendPacket(clientSession, new Packet(63424, GroundLootCodec.remove(number)));
+          quests.publishCommittedQuestChanges(clientSession, owner, claim.changedQuests());
         }
 
         LoggerFactory.getLogger(MonsterLootSync.class)

@@ -304,9 +304,25 @@ public final class QuestSync {
   }
 
   public void restore(Session clientSession) {
+    restore(clientSession, 0, Set.of());
+  }
+
+  public void publishCommittedQuestChanges(Session session, int owner, Set<String> quests) {
+    if (quests.isEmpty() || owner <= 0 || session.characterId() != owner) {
+      return;
+    }
+    try {
+      restore(session, owner, quests);
+    } catch (RuntimeException notification) {
+      log.warn("[quest] Unable to publish committed pickup quest progress", notification);
+    }
+  }
+
+  private void restore(Session clientSession, int owner, Set<String> quests) {
     CharacterDao.Character currentCharacter = this.character(clientSession);
-    if (currentCharacter != null) {
+    if (currentCharacter != null && (owner == 0 || currentCharacter.id() == owner)) {
       HashSet members = new HashSet<>(this.runtime.refresh(currentCharacter.id()));
+      members.addAll(quests);
       QuestSync.PendingStateChanges currentPendingStateChanges =
           this.pendingStateChanges.remove(clientSession);
       if (currentPendingStateChanges != null
