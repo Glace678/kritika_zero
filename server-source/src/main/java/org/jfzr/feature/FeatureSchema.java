@@ -336,10 +336,20 @@ public final class FeatureSchema {
         "INSERT OR IGNORE INTO inventory_tab_map"
             + " VALUES(0,'ROLE','EQUIPMENT_TAB','\u89d2\u8272-\u88c5\u5907','\u771f\u673a2026-10-30:"
             + " \u7269\u54c1\u843d\u5165\u6b66\u5668\u9875')");
+    seedRoleConsumableTab(currentStatement);
     currentStatement.executeUpdate(
         "INSERT OR IGNORE INTO inventory_tab_map"
             + " VALUES(7,'PET','PET_CONSUME_TAB','\u5ba0\u7269-\u6d88\u8017\u54c1','\u771f\u673a2026-10-30:"
             + " \u9996u32=7\u65f6\u843d\u5230\u5ba0\u7269\u6d88\u8017\u54c1\u9875')");
+  }
+
+  private static void seedRoleConsumableTab(Statement statement) throws Exception {
+    int tab = org.jfzr.util.InventoryTabIndex.of("CONSUME_TAB");
+    statement.executeUpdate("""
+        INSERT OR IGNORE INTO inventory_tab_map(tab_value,scope,code,name_cn,evidence)
+        SELECT %d,'ROLE','CONSUME_TAB','角色-消耗品','InventoryTabIndex: first-party role consumables'
+        WHERE NOT EXISTS(SELECT 1 FROM inventory_tab_map WHERE code='CONSUME_TAB')
+        """.formatted(tab));
   }
 
   private static void createTables(Connection connection) throws Exception {
