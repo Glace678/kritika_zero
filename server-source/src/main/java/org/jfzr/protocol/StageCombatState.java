@@ -45,7 +45,8 @@ public final class StageCombatState {
   private volatile int playerSerial;
   private final Map<Integer, String> MONSTER_SERIALS = new ConcurrentHashMap<>();
   private final StageMonsterHealth monsterHealth;
-  private final boolean detachedHealth;
+  private final boolean detached;
+  private final StageSettlementState settlement;
   private final Map<Integer, String> PENDING_ALIVE = new ConcurrentHashMap<>();
   private final Map<Integer, Integer> SERIAL_REGIDX = new ConcurrentHashMap<>();
   private final Map<Integer, Boolean> DESTROYED = new ConcurrentHashMap<>();
@@ -54,10 +55,6 @@ public final class StageCombatState {
   private final Set<Integer> SECTOR_CLASSIFIED = new java.util.HashSet<>();
   private final AtomicReference<String> FALLBACK_SECTOR = new AtomicReference<>("Sector01");
   private volatile boolean sectorCleared;
-  private volatile int bossSerial;
-  private volatile boolean settleSent;
-  private volatile boolean settlementRequested;
-  private volatile boolean bossDead;
   public static final int WARP_GATE_RESULT = Integer.getInteger("jfzr.warpGateResult", 0);
   private final Map<Integer, byte[]> WAVE_LAST_BODIES = new ConcurrentHashMap<>();
   private volatile byte[] WAVE_LAST_F8EC;
@@ -89,7 +86,7 @@ public final class StageCombatState {
   }
 
   public synchronized boolean towerMayAdvance() {
-    return tower != null && sectorCleared && SECTOR_ALIVE.isEmpty() && !settleSent;
+    return tower != null && sectorCleared && SECTOR_ALIVE.isEmpty() && !settlement.read().done();
   }
 
   public synchronized boolean towerWaveDue() {
@@ -135,7 +132,7 @@ public final class StageCombatState {
     if (combatDb == null || !casts.start(combatDb, combatResources, actor, body, now, launches)) {
       return false;
     }
-    if (blessings != null && book != null && tower == null && !settleSent && !settlementRequested && !bossDead) {
+    if (blessings != null && book != null && tower == null && !settlement.read().limitsCombat()) {
       blessings.paid(combatDb, combatResources, actor, casts.paidContact(), book, now, changes);
     }
     return true;
@@ -162,7 +159,7 @@ public final class StageCombatState {
   }
 
   public synchronized void observeBlessing(Database db, Session actor, Packet packet) {
-    if (db == combatDb && tower == null && !settleSent && !settlementRequested && !bossDead && blessings != null) {
+    if (db == combatDb && tower == null && !settlement.read().limitsCombat() && blessings != null) {
       blessings.observe(actor, packet);
     }
   }
@@ -178,7 +175,7 @@ public final class StageCombatState {
     if (actor == null || actor.stageRoom().combat() != this || actor.channel() == null
         || !actor.channel().isActive() || !actor.channel().eventLoop().inEventLoop()
         || db != combatDb || tower != null
-        || settleSent || settlementRequested || bossDead || formulas == null) {
+        || settlement.read().limitsCombat() || formulas == null) {
       return false;
     }
     return casts.resetPracticeCooldowns(db, actor);
@@ -367,13 +364,18 @@ public final class StageCombatState {
 
   private StageCombatState(StageWaveSerials waveSerials, Runnable requireOwner) {
     this.waveSerials = waveSerials;
-    detachedHealth = requireOwner == null;
-    monsterHealth = new StageMonsterHealth(detachedHealth ? this::requireBattleMonitor : requireOwner);
+    detached = requireOwner == null;
+    Runnable battleWriter = requireOwner;
+    if (detached) {
+      battleWriter = this::requireBattleMonitor;
+    }
+    monsterHealth = new StageMonsterHealth(battleWriter);
+    settlement = new StageSettlementState(battleWriter);
   }
 
   private void requireBattleMonitor() {
     if (!Thread.holdsLock(this)) {
-      throw new IllegalStateException("Detached room health changes require the battle monitor");
+      throw new IllegalStateException("Detached room writes require the battle monitor");
     }
   }
 
@@ -631,7 +633,7 @@ public final class StageCombatState {
     }
     monsterHealth.requireOwner();
     int serial = permit.serial();
-    if (serial == playerSerial || serial == bossSerial || owner.isTrialMentor(serial)
+    if (serial == playerSerial || serial == settlement.read().bossSerial() || owner.isTrialMentor(serial)
         || !permit.npc().equals(owner.questNpcId(serial)) || DESTROYED.containsKey(serial)
         || opponents.containsKey(serial) || SECTOR_ALIVE.containsKey(serial) || PENDING_ALIVE.containsKey(serial)
         || !MONSTER_SERIALS.containsKey(serial) || !owner.expireScriptObject(permit)) {
@@ -1009,7 +1011,7 @@ public final class StageCombatState {
 
   /** Remaining HP is scoped to the currently loaded sector, not to the login session. */
   public double monsterHp(int serial) {
-    if (!detachedHealth) {
+    if (!detached) {
       return monsterHealth.remaining(serial);
     }
     synchronized (this) {
@@ -1018,7 +1020,7 @@ public final class StageCombatState {
   }
 
   public void monsterHp(int serial, double hp) {
-    if (!detachedHealth) {
+    if (!detached) {
       monsterHealth.setRemaining(serial, hp);
       return;
     }
@@ -1028,7 +1030,7 @@ public final class StageCombatState {
   }
 
   public void clearMonsterHp() {
-    if (!detachedHealth) {
+    if (!detached) {
       monsterHealth.clearRemaining();
       return;
     }
@@ -1038,7 +1040,7 @@ public final class StageCombatState {
   }
 
   public double monsterMaxHp(int serial) {
-    if (!detachedHealth) {
+    if (!detached) {
       return monsterHealth.maximum(serial);
     }
     synchronized (this) {
@@ -1346,48 +1348,67 @@ public final class StageCombatState {
     }
   }
 
-  public synchronized void setBossSerial(int inputBossSerial) {
-    bossSerial = inputBossSerial;
+  public void setBossSerial(int serial) {
+    if (detached) {
+      synchronized (this) {
+        settlement.boss(serial);
+      }
+      return;
+    }
+    settlement.boss(serial);
   }
 
-  public synchronized int bossSerial() {
-    return bossSerial;
+  private StageSettlementState.Snapshot settlementSnapshot() {
+    if (detached) {
+      synchronized (this) {
+        return settlement.read();
+      }
+    }
+    return settlement.read();
   }
 
-  public synchronized boolean settlementDone() {
-    return settleSent;
+  public int bossSerial() {
+    return settlementSnapshot().bossSerial();
   }
 
-  private long settlementVersion;
+  public boolean settlementDone() {
+    return settlementSnapshot().done();
+  }
 
   /** An owner-lane command may reserve only the sector epoch it observed before queueing. */
-  public synchronized long settlementEpoch() {
-    return settlementVersion;
+  public long settlementEpoch() {
+    return settlementSnapshot().epoch();
   }
 
-  public synchronized long reserveSettlement(long epoch) {
-    if (epoch != settlementVersion) {
-      return -1;
+  public long reserveSettlement(long epoch) {
+    if (detached) {
+      synchronized (this) {
+        return settlement.reserve(epoch);
+      }
     }
-    return reserveSettlement();
+    return settlement.reserve(epoch);
   }
 
-  public synchronized long reserveSettlement() {
-    if (!settlementRequested) {
-      return -1;
+  public long reserveSettlement() {
+    if (detached) {
+      synchronized (this) {
+        return settlement.reserve(settlement.read().epoch());
+      }
     }
-
-    settlementRequested = false;
-    return ++settlementVersion;
+    return settlement.reserve(settlement.read().epoch());
   }
 
-  public synchronized void retrySettlement(long claim) {
-    if (claim == settlementVersion && settleSent) {
-      settlementRequested = true;
+  public void retrySettlement(long claim) {
+    if (detached) {
+      synchronized (this) {
+        settlement.retry(claim);
+      }
+      return;
     }
+    settlement.retry(claim);
   }
 
-  public synchronized boolean takeSettlementRequested() {
+  public boolean takeSettlementRequested() {
     return reserveSettlement() >= 0;
   }
 
@@ -1457,6 +1478,7 @@ public final class StageCombatState {
   }
 
   public synchronized boolean onMonsterDeath(Session clientSession, int inputNpcSerial) {
+    settlement.requireWriter();
     toughness.remove(inputNpcSerial);
     physics.remove(inputNpcSerial);
     if (clientSession != null) {
@@ -1500,6 +1522,7 @@ public final class StageCombatState {
       return false;
     }
 
+    settlement.requireWriter();
     if (clientSession != null) {
       clientSession.noteQuestDeath(actorSerial);
     }
@@ -1511,8 +1534,7 @@ public final class StageCombatState {
   }
 
   private void noteBossDeath(int inputNpcSerial) {
-    if (bossSerial != 0 && inputNpcSerial == bossSerial) {
-      bossDead = true;
+    if (settlement.markDead(inputNpcSerial)) {
       clearBlessings();
       log.info("[combat] ★★★领主区真 boss serial={} 已死亡 ⇒ 满足结算前置条件", inputNpcSerial);
     }
@@ -1559,35 +1581,35 @@ public final class StageCombatState {
         || classifiedCount <= 0
         || tower.hasWave()
         || sectorCleared
-        || settleSent) {
+        || settlement.read().done()) {
       return false;
     }
 
+    settlement.requireWriter();
     sectorCleared = true;
-    if (tower.last()) {
-      settleSent = true;
-      settlementRequested = true;
-    }
     if (clientSession != null) {
       clientSession.clearedSectors().add(org.jfzr.combat.ChaosTower.ID + "/Floor" + tower.number());
+    }
+    if (tower.last()) {
+      settlement.publish();
     }
 
     return true;
   }
 
   private boolean checkBossClear(int livingCount) {
-    if (!bossDead) {
+    var before = settlement.read();
+    if (!before.bossDead()) {
       log.info("[combat] ★★★【领主区】等待终结 BOSS 死亡后结算（小怪剩余={} 不参与领主区判定）", livingCount);
       return false;
-    } else if (settleSent) {
+    } else if (before.done()) {
       log.info("[combat] ★★★领主区终结 BOSS 已死亡 ⇒ 结算已下发过（防重）");
       return false;
     } else {
-      settleSent = true;
-      settlementRequested = true;
+      settlement.publish();
       log.info(
           "[combat] ★★★领主区终结 BOSS serial={} 已死亡（小怪剩余={}，不参与判定） ⇒ 【结算流程】下发官方结算序列",
-          bossSerial,
+          before.bossSerial(),
           livingCount);
       return true;
     }
@@ -1636,17 +1658,12 @@ public final class StageCombatState {
   public synchronized void resetSectorClear() {
     waveSerials.clearSector();
     toughness.reset();
-    bossSerial = 0;
     DESTROYED.clear();
     SECTOR_ALIVE.clear();
     SECTOR_KIND_COUNT.clear();
     SECTOR_CLASSIFIED.clear();
     PENDING_ALIVE.clear();
     SERIAL_REGIDX.clear();
-    bossDead = false;
-    settleSent = false;
-    settlementRequested = false;
-    settlementVersion++;
     MONSTER_SERIALS.clear();
     monsterHealth.clearSector();
     opponents.clear();
@@ -1658,6 +1675,7 @@ public final class StageCombatState {
     WAVE_LAST_BODIES.clear();
     WAVE_LAST_F8EC = null;
     sectorCleared = false;
+    settlement.reset();
     log.info("[combat] 已重置清图/怪物 Serial 状态（进入新区域，存活登记已清空）");
   }
 

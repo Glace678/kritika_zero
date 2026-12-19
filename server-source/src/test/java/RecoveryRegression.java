@@ -1,3 +1,7 @@
+// 【模块职责】对恢复源码无法靠编译发现的回归进行独立断言。
+// 【上游入口与下游输出】由 server-source/test.py 启动，检查隔离库、正常房间接口和源码测试夹具。
+// 【线程模型与不变量】每轮使用新对象和测试目录；仍要求原版黄金探针由外部对照独立执行。
+// 【安全修改指南（供人类与轻量 AI 阅读）】保留旧负对照和真实副作用，不读写玩家档。
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -1646,16 +1650,17 @@ public class RecoveryRegression {
   }
 
   private static void verifyCombatReservationAndDailyTimer() throws Exception {
-    var combatType = org.jfzr.protocol.StageCombatState.class;
-    var newCombat = combatType.getDeclaredConstructor();
-    newCombat.setAccessible(true);
-    var room = newCombat.newInstance();
-    var pending = combatType.getDeclaredField("settlementRequested");
-    pending.setAccessible(true);
-    var settled = combatType.getDeclaredField("settleSent");
-    settled.setAccessible(true);
-    settled.setBoolean(room, true);
-    pending.setBoolean(room, true);
+    var room = new org.jfzr.protocol.StageCombatState();
+    room.setCurrentSectorQuiet(null, "Sector03");
+    int boss = 505701;
+    room.setBossSerial(boss);
+    if (room.reserveSettlement() != -1 || room.onMonsterDeath(null, boss + 1)) {
+      throw new AssertionError("settlement opened without the recorded boss defeat");
+    }
+    if (!room.onMonsterDeath(null, boss) || !room.settlementDone()) {
+      throw new AssertionError("recorded boss defeat did not open settlement");
+    }
+
     long first = room.reserveSettlement();
     if (first < 0 || room.reserveSettlement() != -1) {
       throw new AssertionError("settlement reserved twice");

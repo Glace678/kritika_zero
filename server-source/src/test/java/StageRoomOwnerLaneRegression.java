@@ -18,6 +18,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -61,8 +63,15 @@ public final class StageRoomOwnerLaneRegression {
       need(combat.settlementDone(), "cross-thread normal observer missed boss result");
       room.runOnOwner(() -> {
         need(owner.channel().eventLoop().inEventLoop(), "settlement ran on observer");
-        claim.set(combat.reserveSettlement());
+        long prior = combat.settlementEpoch();
+        long first = combat.reserveSettlement(prior);
+        need(first == prior + 1, "first claim changed version");
         need(combat.reserveSettlement() < 0, "duplicate claim");
+        combat.retrySettlement(first);
+        need(combat.reserveSettlement(prior) < 0, "old claim revived after retry");
+        claim.set(combat.reserveSettlement(first));
+        need(claim.get() == first + 1, "same epoch retry did not reserve once");
+        need(combat.reserveSettlement() < 0, "retried claim duplicated");
         settled.countDown();
       });
     }).syncUninterruptibly();
@@ -133,6 +142,64 @@ public final class StageRoomOwnerLaneRegression {
     }).syncUninterruptibly();
   }
 
+  private static void requireBlocked(AtomicReference<Thread> caller) {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+    while (System.nanoTime() < deadline) {
+      if (caller.get().getState() == Thread.State.BLOCKED) {
+        return;
+      }
+      java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+    }
+    throw new AssertionError("original or detached observation did not take the battle monitor");
+  }
+
+  private static void verifyDetachedMonitor(Channel observer) {
+    var combat = new StageCombatState();
+    var entered = new CountDownLatch(1);
+    var caller = new AtomicReference<Thread>();
+    var reads = new AtomicLong(-1);
+    synchronized (combat) {
+      observer.eventLoop().execute(() -> {
+        caller.set(Thread.currentThread());
+        entered.countDown();
+        reads.set(combat.settlementEpoch());
+      });
+      await(entered);
+      requireBlocked(caller);
+      need(reads.get() == -1, "detached read escaped old monitor");
+    }
+    observer.eventLoop().submit(() -> need(reads.get() == 0, "detached read lost")).syncUninterruptibly();
+  }
+
+  private static void verifyLiveMonitor(Session owner, Channel observer, boolean legacy) {
+    var combat = owner.stageRoom().combat();
+    var entered = new CountDownLatch(1);
+    var finished = new CountDownLatch(1);
+    var caller = new AtomicReference<Thread>();
+    synchronized (combat) {
+      owner.channel().eventLoop().execute(() -> {
+        caller.set(Thread.currentThread());
+        entered.countDown();
+        combat.setBossSerial(505703);
+        finished.countDown();
+      });
+      await(entered);
+      if (legacy) {
+        requireBlocked(caller);
+      } else {
+        await(finished);
+        var reading = observer.eventLoop().submit(() -> {
+          need(combat.bossSerial() == 505703 && !combat.settlementDone(), "owner snapshot not published");
+          need(combat.settlementEpoch() == 0, "setting boss unexpectedly changed epoch");
+        });
+        need(reading.awaitUninterruptibly(3, TimeUnit.SECONDS) && reading.isSuccess(),
+            "live observer still waits for the broad monitor or missed snapshot");
+      }
+    }
+    await(finished);
+    observer.eventLoop().submit(() -> need(combat.bossSerial() == 505703, "live read lost")).syncUninterruptibly();
+  }
+
   public static void main(String[] args) {
     var accepting = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
     var owners = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
@@ -152,6 +219,10 @@ public final class StageRoomOwnerLaneRegression {
       oldRoom(owner, observer);
       delayedAcrossSector(owner, observer);
       newRoom(owner, observer);
+      boolean legacy = args.length > 0 && args[0].equals("legacy");
+      verifyLiveMonitor(owner, observer, legacy);
+      verifyDetachedMonitor(observer);
+      System.out.println("settlement witness: boss=505703, epoch=0, detached monitor held; legacy=" + legacy);
       channel.close().syncUninterruptibly();
       observer.close().syncUninterruptibly();
       listener.close().syncUninterruptibly();
