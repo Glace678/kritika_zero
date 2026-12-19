@@ -85,13 +85,10 @@ public final class InitialNpcRosterGateRegression {
         NPC_SERIAL, scene.actorSerial()));
   }
 
-  private record Sent(Packet wave, Packet base, Packet load) {}
+  private record ActorFrames(Packet wave, Packet base) {}
 
-  private static Sent load(GameContext game, Session session) throws Exception {
-    Packet wave = seat(game, session);
-    var frames = new StageBusinessFrames(game);
+  private static ActorFrames registerOnOwner(GameContext game, Session session, Packet wave) {
     var room = session.stageRoom();
-    need(roster(room) == null, "new room exposed roster before observing NPCs");
     game.sendPacket(session, wave);
     int baseId = room.combat().baseSerial(0);
     need(baseId == BASE_SERIAL && room.combat().baseSerial(0) == baseId, "entry ordinal identity drifted");
@@ -102,6 +99,12 @@ public final class InitialNpcRosterGateRegression {
     var registered = room.combat().monsterSerials();
     need(registered.size() == 2 && registered.containsKey(NPC_SERIAL) && registered.containsKey(BASE_SERIAL),
         "production sender did not register wave and base NPC");
+    return new ActorFrames(wave, base);
+  }
+
+  private static Packet load(GameContext game, Session session) throws Exception {
+    var frames = new StageBusinessFrames(game);
+    var room = session.stageRoom();
     var load = frames.loadEnd(session);
     need(roster(room) == null, "load end encoding published a roster before actual wire");
     game.sendRaw(session, new Packet(LOAD_END, load.body().clone()));
@@ -109,7 +112,49 @@ public final class InitialNpcRosterGateRegression {
     need(session.gate().open("authored-load"), "suspend loading gate required");
     game.sendPacket(session, load);
     need(roster(room) == null, "roster published while load was suspended");
-    return new Sent(wave, base, load);
+    return load;
+  }
+
+  private static ActorFrames register(GameContext game, Session session, Packet wave) throws Exception {
+    var room = session.stageRoom();
+    need(roster(room) == null, "new room exposed roster before observing NPCs");
+    var started = new CountDownLatch(1);
+    var running = new AtomicReference<Thread>();
+    boolean legacy = Boolean.getBoolean("fixture.actorRegistryLegacy");
+    io.netty.util.concurrent.Future<ActorFrames> registered;
+    synchronized (room.combat()) {
+      registered = session.channel().eventLoop().submit(() -> {
+        running.set(Thread.currentThread());
+        started.countDown();
+        return registerOnOwner(game, session, wave);
+      });
+      need(started.await(5, TimeUnit.SECONDS), "real actor registration did not start");
+      if (legacy) {
+        waitForActorMonitor(running);
+      } else {
+        registered.get(5, TimeUnit.SECONDS);
+      }
+      need(roster(room) == null, "uncommitted registration presented a complete roster");
+    }
+    var frames = registered.get(5, TimeUnit.SECONDS);
+    System.out.printf("ACTOR_REGISTRY_LANE pid=%d registrationBlocked=%s packets=2%n",
+        ProcessHandle.current().pid(), legacy);
+    return frames;
+  }
+
+  private static void waitForActorMonitor(AtomicReference<Thread> running) throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+    while (System.nanoTime() < deadline) {
+      var thread = running.get();
+      if (thread.getState() == Thread.State.BLOCKED
+          && Arrays.stream(thread.getStackTrace()).anyMatch(frame ->
+              "org.jfzr.protocol.StageCombatState".equals(frame.getClassName())
+                  && "noteFrame".equals(frame.getMethodName()))) {
+        return;
+      }
+      Thread.sleep(1);
+    }
+    throw new AssertionError("original actor registration did not wait in noteFrame");
   }
 
   private static void verifyCaptureBlocked(AtomicReference<Thread> running) throws Exception {
@@ -324,14 +369,21 @@ public final class InitialNpcRosterGateRegression {
           }).bind(address).syncUninterruptibly().channel();
       var channel = connect(owner, address);
       var session = new Session("initial-roster-fixture", channel, Stage.GAME);
-      var result = channel.eventLoop().submit(() -> load(game, session)).get(8, TimeUnit.SECONDS);
+      var wave = channel.eventLoop().submit(() -> seat(game, session)).get(8, TimeUnit.SECONDS);
+      var actors = register(game, session, wave);
+      var loadEnd = channel.eventLoop().submit(() -> load(game, session)).get(8, TimeUnit.SECONDS);
       release(game, session);
-      verifyNext(wire, result.wave());
-      verifyNext(wire, result.base());
-      verifyNext(wire, result.load());
-      verifyNext(wire, result.load());
+      verifyNext(wire, actors.wave());
+      verifyNext(wire, actors.base());
+      verifyNext(wire, loadEnd);
+      verifyNext(wire, loadEnd);
       observer.next().submit(() -> {
         examine(session.stageRoom());
+        if (!Boolean.getBoolean("fixture.actorRegistryLegacy")) {
+          mustReject(() -> session.stageRoom().combat().monsterSerials());
+          mustReject(() -> session.stageRoom().combat().aliveSerials());
+          mustReject(() -> session.stageRoom().combat().sectorKindCount());
+        }
         if (!legacy) {
           mustReject(() -> session.stageRoom().combat().baseSerial(1));
         }

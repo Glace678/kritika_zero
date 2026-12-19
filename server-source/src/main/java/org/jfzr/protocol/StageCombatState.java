@@ -456,8 +456,14 @@ public final class StageCombatState {
     }
   }
 
-  public synchronized Map<Integer, String> monsterSerials() {
-    return Map.copyOf(MONSTER_SERIALS);
+  public Map<Integer, String> monsterSerials() {
+    if (!detached) {
+      monsterHealth.requireOwner();
+      return Map.copyOf(MONSTER_SERIALS);
+    }
+    synchronized (this) {
+      return Map.copyOf(MONSTER_SERIALS);
+    }
   }
 
   public void noteFrame(Session clientSession, int frameIndex, int opcode, byte[] frameBody) {
@@ -469,7 +475,11 @@ public final class StageCombatState {
       noteLocalPlayerIdentity(frameIndex, frameBody);
       return;
     }
-    if (!detached && opcode != 27988 && opcode != 63236) {
+    if (!detached) {
+      if (opcode == 27988 || opcode == 63236) {
+        requireLiveRoomOwner(clientSession);
+        noteActorFrame(clientSession, frameIndex, opcode, frameBody);
+      }
       return;
     }
     synchronized (this) {
@@ -658,7 +668,7 @@ public final class StageCombatState {
     }
   }
 
-  // Call only while holding the enclosing room monitor. Reannouncements retain their serial.
+  // Current live owner lane or detached battle monitor; reannouncements retain their serial.
   private boolean classifySpawn(int serial, NpcClassifier.Kind kind) {
     PENDING_ALIVE.remove(serial);
     if (SECTOR_CLASSIFIED.putIfAbsent(serial, kind) != null) {
@@ -722,12 +732,24 @@ public final class StageCombatState {
     return new EntryRoster(generation, actors);
   }
 
-  public synchronized Map<String, Integer> sectorKindCount() {
-    return Map.copyOf(SECTOR_KIND_COUNT);
+  public Map<String, Integer> sectorKindCount() {
+    if (!detached) {
+      monsterHealth.requireOwner();
+      return Map.copyOf(SECTOR_KIND_COUNT);
+    }
+    synchronized (this) {
+      return Map.copyOf(SECTOR_KIND_COUNT);
+    }
   }
 
-  public synchronized int sectorClassified() {
-    return SECTOR_CLASSIFIED.size();
+  public int sectorClassified() {
+    if (!detached) {
+      monsterHealth.requireOwner();
+      return SECTOR_CLASSIFIED.size();
+    }
+    synchronized (this) {
+      return SECTOR_CLASSIFIED.size();
+    }
   }
 
   public synchronized void observeStage(org.jfzr.world.stage.StageObservation.Row row) {
@@ -751,8 +773,14 @@ public final class StageCombatState {
     }
   }
 
-  public synchronized int sectorAliveCount() {
-    return SECTOR_ALIVE.size();
+  public int sectorAliveCount() {
+    if (!detached) {
+      monsterHealth.requireOwner();
+      return SECTOR_ALIVE.size();
+    }
+    synchronized (this) {
+      return SECTOR_ALIVE.size();
+    }
   }
 
   /** 仅清理已到期的非战斗脚本对象；不置死亡标志、不产生任务、击杀、掉落、开门或结算回调。 */
@@ -781,7 +809,17 @@ public final class StageCombatState {
   }
 
   /** 同一场景中独立序号的零血死亡；不消耗任务、经验或掉落队列，不接收视觉销毁代替死亡。 */
-  public synchronized Map<String, Integer> defeatedWaveNpcCounts(Session clientSession) {
+  public Map<String, Integer> defeatedWaveNpcCounts(Session clientSession) {
+    if (!detached) {
+      requireLiveRoomOwner(clientSession);
+      return readDefeatedWaveNpcCounts(clientSession);
+    }
+    synchronized (this) {
+      return readDefeatedWaveNpcCounts(clientSession);
+    }
+  }
+
+  private Map<String, Integer> readDefeatedWaveNpcCounts(Session clientSession) {
     if (clientSession == null || clientSession.stageRoom().combat() != this || formulas == null
         || boundRun == null || !boundRun.equals(clientSession.dungeonRunId())
         || !java.util.Objects.equals(boundStage, clientSession.currentStage())
@@ -800,8 +838,14 @@ public final class StageCombatState {
     return Map.copyOf(counts);
   }
 
-  public synchronized int pendingAliveCount() {
-    return PENDING_ALIVE.size();
+  public int pendingAliveCount() {
+    if (!detached) {
+      monsterHealth.requireOwner();
+      return PENDING_ALIVE.size();
+    }
+    synchronized (this) {
+      return PENDING_ALIVE.size();
+    }
   }
 
   private static String baseNpc(String inputNpcId, int inputSerial) {
@@ -1335,7 +1379,17 @@ public final class StageCombatState {
     return packetWriter.toByteArray();
   }
 
-  public synchronized int[] aliveSerials() {
+  public int[] aliveSerials() {
+    if (!detached) {
+      monsterHealth.requireOwner();
+      return readAliveSerials();
+    }
+    synchronized (this) {
+      return readAliveSerials();
+    }
+  }
+
+  private int[] readAliveSerials() {
     if (SECTOR_ALIVE.isEmpty()) {
       return new int[0];
     } else {
