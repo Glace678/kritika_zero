@@ -21,6 +21,7 @@ import zenith_cold_pad_linux as pad_linux
 from zenith_cold_pcss import EVIDENCE as PCSS
 from zenith_cold_contact import BUILD
 import zenith_cold_cotangent as cotangent
+import zenith_cold_oct16_bound as live_oct
 from zenith_cold_oct16 import EVIDENCE as OCT16
 import zenith_cold_oklab_bound as live_oklab
 from zenith_cold_oklab import EVIDENCE as OKLAB
@@ -60,6 +61,8 @@ def signature(roots):
 
 
 def selected_witness(name, base):
+    if name == live_oct.CODE and live_oct.present(base):
+        return (*live_oct.RAW_EVIDENCE, "clean/checks/" + name + ".json"), True
     if name == live_oklab.CODE and live_oklab.present(base):
         return (*live_oklab.RAW_EVIDENCE, "clean/checks/" + name + ".json"), True
     if name not in DUEL_CODES:

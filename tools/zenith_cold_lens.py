@@ -13,6 +13,10 @@ from zenith_cold_inputs import digest, require
 
 CODE = "GV-135"
 ROOT = "optics/thin-lens/"
+# Reviewed optical module variants. The second changes only Oklab; ThinLens source bytes and
+# three real Chromium reads match the pinned optical calibration. Unknown modules still fail.
+LENS_MODULE = "model_viewer_upgrade/zenith_optics.js"
+LENS_MODULE_V2 = "8a0157d91ab58bc4999e32e33bd5cc0357f08175c2e4ae05e45105fa3edbc385"
 SOURCES = {
     "model_viewer_upgrade/zenith_optics.js": "baf3d26927824a3d293064b51b4dbab0f5795616f1410b12238ac4d81e73b591",
     "tools/zenith_lens_webgl_fixture.html": "0268f2afb73defed8bd4348775782e1a88d190f10de23f5b3755eded5f7b95eb",
@@ -79,10 +83,10 @@ def preserve(before, after):
     return near_mix
 
 
-def measure(row):
+def measure(row, routes=ROUTES):
     verified_browser = row["chromium"] == "156.0.8078.149" and row["browser_sha256"] == BROWSER
     require(verified_browser, "wrong browser executable")
-    require(row["sandbox"] is True and row["served_sha256"] == ROUTES, "unbound browser inputs")
+    require(row["sandbox"] is True and row["served_sha256"] == routes, "unbound browser inputs")
     before, after = (row["results"][side] for side in ("before", "after"))
     depths(before)
     depths(after)
@@ -97,8 +101,13 @@ def measure(row):
 
 def verify(client, files):
     require(set(files) == set(RAW), "incomplete thin-lens witness")
-    for name, expected in SOURCES.items():
+    expected_sources = dict(SOURCES)
+    module = digest(client / LENS_MODULE)
+    if module == LENS_MODULE_V2:
+        expected_sources[LENS_MODULE] = LENS_MODULE_V2
+    for name, expected in expected_sources.items():
         require(digest(client / name) == expected, "lens source changed: " + name)
+    routes = {**ROUTES, "/after.js": expected_sources[LENS_MODULE]}
     previous, pids, results = 0, set(), []
     for name in RAW:
         path = files[name]
@@ -111,7 +120,7 @@ def verify(client, files):
         require(type(start) is int and type(end) is int and end > start > previous, "invalid capture interval")
         previous = end
         pids.add(pid)
-        results.append(measure(row))
+        results.append(measure(row, routes))
     first = results[0]
     require(all(result == first for result in results), "lens raw measurements disagree across processes")
     return {"renderer": "sandbox Chromium WebGL2 SwiftShader", "scope": "offline production workshop",

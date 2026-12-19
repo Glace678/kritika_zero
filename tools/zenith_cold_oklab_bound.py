@@ -29,6 +29,7 @@ FILES = tuple(f"{mode}-{slot}.{ext}" for slot, (mode, ext) in product(
 EVIDENCE = tuple(dict.fromkeys((BUILD, INDEX, JAR, LIB, SERVER + ".json", TRACE, MODULE,
                                *(ROOT + name for name in (*CAPTURE, *FILES)))))
 RAW_EVIDENCE = tuple(dict.fromkeys((*EVIDENCE, *COLD_FILES)))
+REVISED_SHADER = "20c2438976f112f98a0f32a3e0566921408dcb5d79c3c6d09bd2d7196e795d4f"
 PAGE = "model_viewer_upgrade/"
 CHAIN = ("zenith.html", "zenith_optics.js", "zenith_view.js", "zenith_geometry.py")
 
@@ -64,7 +65,9 @@ def chain(client):
             and "previewPalette(colors, target, amount)" in view, "Oklab not used by production shader chain")
     code = source["zenith_optics.js"]
     snippet = re.findall(r"export const OKLAB_SHADER = \x60([^\x60]+)\x60;", code)
-    require(len(snippet) == 1 and sha256(snippet[0].encode()).hexdigest() == VERTEX_SHADER,
+    require(len(snippet) == 1, "missing Oklab shader")
+    shader_sha = sha256(snippet[0].encode()).hexdigest()
+    require(shader_sha in (VERTEX_SHADER, REVISED_SHADER),
             "unknown Oklab shader; requires independent shader review")
     return {name: original(path) for name, path in files.items()}, snippet[0]
 
@@ -130,7 +133,7 @@ def validate_run(context, np, pair, slot, seed, shader, now, seen):
     require(same(two["pixels"], original(files[2])) and two["from_js"] == context.proof[js],
             "wrong readback input or archive")
     aliases = dict(zip((f"js-{seed}.json", f"gles-{seed}.json", f"gles-{seed}.npz"), files, strict=True))
-    pids, result = read_run(np, aliases, seed, shader)
+    pids, result = read_run(np, aliases, seed, shader, sha256(shader.encode()).hexdigest())
     require(pids == (one["pid"], two["pid"]), "Oklab report not from measured process")
     return now, result
 
@@ -150,7 +153,7 @@ def evaluate(context):
         start, values = validate_run(context, np, pair, slot, seed, shader, start, seen)
         results.append(values)
     require(len(seen) == 6, "need six independent numerical processes")
-    return {"challenge": key, "shader_sha256": VERTEX_SHADER, "runs": results,
+    return {"challenge": key, "shader_sha256": sha256(shader.encode()).hexdigest(), "runs": results,
             "scope": "Linux exact served-source and software GLES"}
 
 

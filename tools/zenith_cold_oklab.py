@@ -105,9 +105,9 @@ def transport(np, mixture):
     return err(np, np.clip(recovered, 0, 1), mixture["output"]), optimal, negative
 
 
-def shader_check(np, files, seed, rgb, reference):
+def shader_check(np, files, seed, rgb, reference, expected_shader=VERTEX_SHADER):
     receipt = json.loads(files[f"gles-{seed}.json"].read_bytes())
-    require(receipt["renderer"] == RENDERER and receipt["sha256"] == VERTEX_SHADER, "wrong software Shader")
+    require(receipt["renderer"] == RENDERER and receipt["sha256"] == expected_shader, "wrong software Shader")
     require(type(receipt["pid"]) is int and receipt["pid"] > 0, "wrong GLES process")
     with np.load(files[f"gles-{seed}.npz"], allow_pickle=False) as bundle:
         floats = bundle["floats"]
@@ -122,7 +122,7 @@ def shader_check(np, files, seed, rgb, reference):
     return receipt["pid"], forward, inverse
 
 
-def read_run(np, files, seed, shader):
+def read_run(np, files, seed, shader, expected_shader=VERTEX_SHADER):
     row = json.loads(files[f"js-{seed}.json"].read_bytes())
     require(row["seed"] == seed and row["shader"] == shader, "wrong JS source capture")
     require(type(row["pid"]) is int and row["pid"] > 0, "wrong JS process")
@@ -135,7 +135,7 @@ def read_run(np, files, seed, shader):
     require(fwd < 3e-15 and rev < 3e-7, "Oklab reference error")
     moves, residuals, gaps = zip(*(transport(np, mixture) for mixture in row["mixtures"]))
     require(max(moves) < 3e-7 and max(residuals) < 1e-14 and max(gaps) > .01, "sliced palette controls failed")
-    pid, gs_forward, gs_inverse = shader_check(np, files, seed, rgb, expected)
+    pid, gs_forward, gs_inverse = shader_check(np, files, seed, rgb, expected, expected_shader)
     return (row["pid"], pid), {
         "points": len(rgb), "slices": 64 * 13, "js_forward": fwd, "js_inverse": rev,
         "shader_forward": gs_forward, "shader_inverse": gs_inverse,

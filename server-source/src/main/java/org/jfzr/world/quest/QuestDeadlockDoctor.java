@@ -71,7 +71,8 @@ public final class QuestDeadlockDoctor {
 
   /** Derived metadata only, called in the owner transaction; the offline inspector stays read-only. */
   public static int repairVerifiedObjectiveType(Connection db, long owner, Rule rule) throws SQLException {
-    return QuestNpcScope.repairUntouchedAliases(db, owner, rule);
+    int correctedTypes = QuestNpcScope.repairUntouchedAliases(db, owner, rule);
+    return correctedTypes + QuestNpcScope.repairUntouchedStages(db, owner, rule);
   }
 
   private static void inspectNpcScope(Connection db, long owner, UniversalQuestUniverse graph,

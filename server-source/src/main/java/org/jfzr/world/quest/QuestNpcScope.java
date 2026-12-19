@@ -224,6 +224,111 @@ public final class QuestNpcScope {
     return true;
   }
 
+  static int repairUntouchedStages(Connection db, long owner, Rule rule) throws SQLException {
+    int repaired = 0;
+    if (!hasBlankLegacyStage(db, owner, rule) || !preservesHistoricalAdmission(db, owner, rule)) {
+      return repaired;
+    }
+    for (Value goal : rule.complete().child("NpcConditions").children()) {
+      String stage = stages(rule, goal, "");
+      if (!stage.isEmpty() && goal.value("Value").equals("1") && exactInheritedStage(db, rule, goal, stage)) {
+        repaired += repairUntouchedStage(db, owner, rule.id(), goal.value("Key"), stage);
+      }
+    }
+    return repaired;
+  }
+
+  private static final java.util.regex.Pattern LEGACY_LEVEL =
+      java.util.regex.Pattern.compile("[(]([1-9][0-9]{0,2}),([1-9][0-9]{0,2})[)]");
+
+  private static boolean preservesHistoricalAdmission(Connection db, long owner, Rule rule)
+      throws SQLException {
+    var accept = rule.accept();
+    // Narrow recovery only: an authored integral range with mandatory recorded predecessors.
+    var range = LEGACY_LEVEL.matcher(accept.value("Level").replace(" ", ""));
+    var prior = accept.child("PrecedingQuests").strings();
+    if (!range.matches() || prior.isEmpty()
+        || !accept.child("Classes").strings().isEmpty() || !accept.child("Items").pairs().isEmpty()
+        || !accept.child("Licenses").pairs().isEmpty()
+        || !accept.child("PrecedingQuestsTypeOr").strings().isEmpty()
+        || !accept.child("InacceptableQuests").strings().isEmpty()) {
+      return false;
+    }
+    String sql = """
+        SELECT 1 FROM game_character ch JOIN character_quest_history h ON h.character_id=ch.id
+        WHERE ch.id=? AND ch.level BETWEEN ? AND ? AND h.quest_id=? AND h.state='COMPLETED'
+        """;
+    try (var lookup = db.prepareStatement(sql)) {
+      lookup.setLong(1, owner);
+      lookup.setInt(2, Integer.parseInt(range.group(1)));
+      lookup.setInt(3, Integer.parseInt(range.group(2)));
+      for (String required : prior) {
+        lookup.setString(4, required);
+        try (var rows = lookup.executeQuery()) {
+          if (!rows.next()) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  private static boolean exactInheritedStage(Connection db, Rule rule, Value goal, String stage)
+      throws SQLException {
+    String key = goal.value("Key");
+    long equalKeys = rule.complete().child("NpcConditions").children().stream()
+        .filter(other -> key.equals(other.value("Key"))).count();
+    if (equalKeys != 1) {
+      return false;
+    }
+    String sql = """
+        SELECT n.Type,n.Value,n.ApprovedStages,n.src_file,q.src_file,r.source,q.StageIds
+        FROM NpcCondition n JOIN Quest q ON n._parent_row_id=CAST(q.row_id AS TEXT)
+        JOIN quest_rule_definition r ON r.quest_id=q.Id
+        WHERE n._parent_table='Quest' AND n.Key=? AND q.row_id=(
+          SELECT row_id FROM Quest WHERE Id=? ORDER BY CASE
+          WHEN src_file='Quest/Quest_CN.xml' THEN 0 WHEN src_file='Quest/Quest.xml' THEN 1
+          ELSE 2 END,row_id LIMIT 1)
+        """;
+    try (var query = db.prepareStatement(sql)) {
+      query.setString(1, key);
+      query.setString(2, rule.id());
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        String origin = rows.getString(5);
+        return ("Quest/Quest_CN.xml".equals(origin) || "Quest/Quest.xml".equals(origin))
+            && origin.equals(rows.getString(4)) && origin.equals(rows.getString(6))
+            && stage.equals(rows.getString(7)) && "ID".equals(rows.getString(1))
+            && "1".equals(rows.getString(2)) && rows.getString(3) == null && !rows.next();
+      }
+    }
+  }
+
+  private static int repairUntouchedStage(Connection db, long owner, String quest, String npc, String stage)
+      throws SQLException {
+    String sql = """
+        UPDATE character_quest_objective AS o SET approved_stages=?
+        WHERE o.character_id=? AND o.quest_id=? AND o.condition_type='ID'
+          AND o.condition_key=? AND o.required_count=1 AND o.remaining_count=1 AND o.approved_stages=''
+          AND EXISTS(SELECT 1 FROM character_quest q
+                     WHERE q.character_id=o.character_id AND q.quest_id=o.quest_id AND q.state='ACCEPTED')
+          AND NOT EXISTS(SELECT 1 FROM character_quest_history h
+                         WHERE h.character_id=o.character_id AND h.quest_id=o.quest_id)
+          AND NOT EXISTS(SELECT 1 FROM character_quest_reward_event e
+                         WHERE e.character_id=o.character_id AND e.quest_id=o.quest_id AND e.event='COMPLETE')
+        """;
+    try (var repair = db.prepareStatement(sql)) {
+      repair.setString(1, stage);
+      repair.setLong(2, owner);
+      repair.setString(3, quest);
+      repair.setString(4, npc);
+      return repair.executeUpdate();
+    }
+  }
+
   public static boolean hasBlankLegacyStage(Connection db, long owner, Rule rule) throws SQLException {
     for (Value goal : rule.complete().child("NpcConditions").children()) {
       if (stages(rule, goal, "").isEmpty()) {

@@ -36,6 +36,7 @@ from zenith_cold_oklab import EVIDENCE as OKLAB, recheck as oklab
 import zenith_cold_ribbon
 import zenith_cold_ribbon_sweep as sweep
 import zenith_cold_water
+import zenith_cold_oct16_bound as live_oct
 from zenith_cold_oct16 import EVIDENCE as OCT16, recheck as oct16
 from zenith_cold_guide import checked_guides
 from zenith_cold_inputs import digest, require
@@ -135,6 +136,8 @@ def evaluate(code, context):
     if code in NATIVE_ORACLES:
         return NATIVE_ORACLES[code].evaluate(context)
     if code == "EO-06":
+        if live_oct.attempt(context.proof):
+            return live_oct.evaluate(context)
         return oct16(context)
     if code == "EO-09":
         return recheck(context)
@@ -204,6 +207,13 @@ def checked_oklab_window(row, build, context):
         require(set(row["evidence_hashes"]) == set(OKLAB), "incomplete Oklab witness")
 
 
+def checked_oct_window(row, build, context):
+    if live_oct.attempt(context.proof):
+        live_oct.capture_window(context, row, build)
+    else:
+        require(set(row["evidence_hashes"]) == set(OCT16), "incomplete Oct16 witness")
+
+
 def measure(code, requirement, build, context):
     row = context.read("clean/checks/" + code + ".json")
     require(code == row["name"], "gate name mismatch")
@@ -242,7 +252,7 @@ def measure(code, requirement, build, context):
         require(row["pid"] == entries[0]["pid"] and row["start_ns"] <= entries[0]["start_ns"], "slice window")
         require(entries[-1]["end_ns"] <= row["end_ns"], "slice exceeded observation")
     if code == "EO-06":
-        require(set(row["evidence_hashes"]) == set(OCT16), "incomplete Oct16 witness")
+        checked_oct_window(row, build, context)
     if code == "EO-09":
         require(set(row["evidence_hashes"]) == set(EVIDENCE), "incomplete CHD witness")
     if code == "EO-10":
