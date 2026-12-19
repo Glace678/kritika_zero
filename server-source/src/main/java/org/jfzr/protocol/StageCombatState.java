@@ -56,9 +56,31 @@ public final class StageCombatState {
   private final AtomicReference<String> FALLBACK_SECTOR = new AtomicReference<>("Sector01");
   private volatile boolean sectorCleared;
   public static final int WARP_GATE_RESULT = Integer.getInteger("jfzr.warpGateResult", 0);
-  private final Map<Integer, byte[]> WAVE_LAST_BODIES = new ConcurrentHashMap<>();
-  private volatile byte[] WAVE_LAST_F8EC;
-  private volatile int waveOwner;
+  private final DetachedWaveReplies detachedWaveReplies;
+
+  /** Legacy offline replies, isolated from the production wave engine. The battle monitor owns this holder. */
+  private static final class DetachedWaveReplies {
+    final Map<Integer, byte[]> bodies = new ConcurrentHashMap<>();
+    byte[] ack;
+    int owner;
+
+    void reset() {
+      bodies.clear();
+      ack = null;
+    }
+
+    Map<Integer, byte[]> takeBodies() {
+      var orderedLookup = new LinkedHashMap<>(bodies);
+      bodies.clear();
+      return orderedLookup;
+    }
+
+    byte[] takeAck() {
+      byte[] payload = ack;
+      ack = null;
+      return payload;
+    }
+  }
   private final StageWaveSerials waveSerials;
 
   private final org.jfzr.combat.SkillCast casts = new org.jfzr.combat.SkillCast();
@@ -373,6 +395,7 @@ public final class StageCombatState {
   private StageCombatState(StageWaveSerials waveSerials, Runnable requireOwner) {
     this.waveSerials = waveSerials;
     detached = requireOwner == null;
+    detachedWaveReplies = detached ? new DetachedWaveReplies() : null;
     Runnable battleWriter = requireOwner;
     if (detached) {
       battleWriter = this::requireBattleMonitor;
@@ -387,19 +410,37 @@ public final class StageCombatState {
     }
   }
 
-  public synchronized int playerSerial() {
-    return playerSerial;
+  public int playerSerial() {
+    if (!detached) {
+      return playerSerial;
+    }
+    synchronized (this) {
+      return playerSerial;
+    }
   }
 
   public synchronized Map<Integer, String> monsterSerials() {
     return Map.copyOf(MONSTER_SERIALS);
   }
 
-  public synchronized void noteFrame(
-      Session clientSession, int frameIndex, int opcode, byte[] frameBody) {
+  public void noteFrame(Session clientSession, int frameIndex, int opcode, byte[] frameBody) {
     if (frameBody == null || frameBody.length < 8) {
       return;
     }
+    if (!detached && opcode == 7641) {
+      monsterHealth.requireOwner();
+      noteLocalPlayerIdentity(frameIndex, frameBody);
+      return;
+    }
+    if (!detached && opcode != 27988 && opcode != 63236) {
+      return;
+    }
+    synchronized (this) {
+      noteActorFrame(clientSession, frameIndex, opcode, frameBody);
+    }
+  }
+
+  private void noteActorFrame(Session clientSession, int frameIndex, int opcode, byte[] frameBody) {
     switch (opcode) {
       case 7641:
         noteLocalPlayerIdentity(frameIndex, frameBody);
@@ -419,7 +460,9 @@ public final class StageCombatState {
     int localPlayerSerial = readU32(frameBody, 4);
     if (localPlayerSerial != 0 && localPlayerSerial != playerSerial) {
       playerSerial = localPlayerSerial;
-      waveOwner = localPlayerSerial;
+      if (detachedWaveReplies != null) {
+        detachedWaveReplies.owner = localPlayerSerial;
+      }
       log.info("[combat] ★身份帧(0x1DD9 帧{}) 采到本机玩家 Serial={}", frameIndex, localPlayerSerial);
     }
   }
@@ -1716,8 +1759,9 @@ public final class StageCombatState {
     casts.clearWindow();
     geometry.reset();
     physics.clear();
-    WAVE_LAST_BODIES.clear();
-    WAVE_LAST_F8EC = null;
+    if (detachedWaveReplies != null) {
+      detachedWaveReplies.reset();
+    }
     sectorCleared = false;
     settlement.reset();
     log.info("[combat] 已重置清图/怪物 Serial 状态（进入新区域，存活登记已清空）");
@@ -1775,7 +1819,8 @@ public final class StageCombatState {
     }
     int u32 = readU32(payload, 0);
     int currentU32 = readU32(payload, 4);
-    if (candidates == null || candidates.isEmpty() || waveOwner == 0 || formulas == null) {
+    if (detachedWaveReplies == null || candidates == null || candidates.isEmpty()
+        || detachedWaveReplies.owner == 0 || formulas == null) {
       return List.of();
     }
     SdbSectorReader.WaveGroup waveGroup = findAdditionalWave(candidates, u32, currentU32);
@@ -1865,7 +1910,8 @@ public final class StageCombatState {
       int serial = nextWaveSerial();
       int index = actors.get(i).registryIndex();
       long maximum = health.get(i);
-      WAVE_LAST_BODIES.put(serial, buildCreatePopInfoNpc(index, serial, waveOwner, maximum, maximum));
+      byte[] body = buildCreatePopInfoNpc(index, serial, detachedWaveReplies.owner, maximum, maximum);
+      detachedWaveReplies.bodies.put(serial, body);
       packets.add(new int[] {63236, index});
     }
     return true;
@@ -1875,11 +1921,11 @@ public final class StageCombatState {
     PacketWriter packetWriter = new PacketWriter();
     packetWriter.u32((long) actorSerial & 4294967295L);
     packetWriter.u32((long) replyCode & 4294967295L);
-    WAVE_LAST_F8EC = packetWriter.toByteArray();
+    detachedWaveReplies.ack = packetWriter.toByteArray();
   }
 
   public synchronized List<int[]> planAdditionalNpcPop(byte[] payload) {
-    if (combatDb == null || boundStage == null) {
+    if (detachedWaveReplies == null || combatDb == null || boundStage == null) {
       return List.of();
     }
     try (var connection = combatDb.open()) {
@@ -1907,23 +1953,21 @@ public final class StageCombatState {
   }
 
   public synchronized Map<Integer, byte[]> takeWaveBodies() {
-    LinkedHashMap orderedLookup = new LinkedHashMap<>(WAVE_LAST_BODIES);
-    WAVE_LAST_BODIES.clear();
-    return orderedLookup;
+    return detachedWaveReplies == null ? new LinkedHashMap<>() : detachedWaveReplies.takeBodies();
   }
 
   public synchronized byte[] takeF8ec() {
-    byte[] payload = WAVE_LAST_F8EC;
-    WAVE_LAST_F8EC = null;
-    return payload;
+    return detachedWaveReplies == null ? null : detachedWaveReplies.takeAck();
   }
 
   public synchronized void setWavePlayer(int actorSerial) {
-    waveOwner = actorSerial;
+    if (detachedWaveReplies != null) {
+      detachedWaveReplies.owner = actorSerial;
+    }
   }
 
   public synchronized int wavePlayerSerial() {
-    return waveOwner;
+    return detachedWaveReplies == null ? 0 : detachedWaveReplies.owner;
   }
 
   public static byte[] buildCreatePopInfoNpc(
