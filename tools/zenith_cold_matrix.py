@@ -32,6 +32,7 @@ from zenith_cold_duel_parity import EVIDENCE as DUEL, recheck as duel
 from zenith_cold_duel_gv30 import recheck as duel_gv30
 from zenith_cold_audio_basis import EVIDENCE as AUDIO, recheck as audio
 import zenith_cold_lens as lens
+import zenith_cold_bokeh as bokeh
 import zenith_cold_workshop_gallery as gallery
 import zenith_cold_shutter as shutter
 import zenith_cold_shadow_cascades as cascades
@@ -160,6 +161,8 @@ def evaluate(code, context):
         return audio(context)
     if code == lens.CODE:
         return lens.recheck(context)
+    if code == bokeh.CODE:
+        return bokeh.recheck(context)
     if code == gallery.CODE:
         return gallery.recheck(context)
     if code == shutter.CODE:
@@ -274,7 +277,7 @@ def measure(code, requirement, build, context):
         checked_oklab_window(row, build, context)
     if code == "EO-11":
         require(set(row["evidence_hashes"]) == set(AUDIO), "incomplete spherical audio witness")
-    for oracle in (lens, shutter, pad_linux, cascades, gallery):
+    for oracle in (lens, bokeh, shutter, pad_linux, cascades, gallery):
         if code != oracle.CODE:
             continue
         require(context.proof["clean/build.json"] == build, "wrong frozen source build")

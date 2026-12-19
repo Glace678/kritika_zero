@@ -35,14 +35,20 @@ def compile_inputs(config):
     return os.pathsep.join((str(classes), app)), optional
 
 
-def invoke(config, case, standard, optional):
+def invoke(config, case, standard, optional, legacy=False):
     active = case != "disabled"
-    assembled = case.startswith("live-") or case == "disconnect"
+    case_mode = case.removeprefix("legacy-")
+    assembled = case_mode.startswith("live-") or case == "disconnect"
     args = [config.java_home / "bin/java", "-Xms256m", "-Xmx768m", "-XX:ActiveProcessorCount=2"]
     cp = standard
+    if legacy:
+        parts = standard.split(os.pathsep)
+        parts[1] = str(config.before_server_jar)
+        cp = os.pathsep.join(parts)
+        args.append("-Dfixture.castOwnerLegacy=true")
     if assembled:
         args.extend(("--enable-preview", "--enable-native-access=ALL-UNNAMED"))
-        cp = standard + os.pathsep + str(optional)
+        cp = cp + os.pathsep + str(optional)
     args.extend(("-cp", cp, "-Djfzr.p14.verifiedPracticeEntry=true",
                  "-Djfzr.p14.verifiedPracticeDoubleSlash=true"))
     args.extend((f"-Djfzr.p14.practiceNativeSdb={config.sdb}",
@@ -50,9 +56,10 @@ def invoke(config, case, standard, optional):
                  f"-Djfzr.p14.authoredPracticeDeployment={config.deployment}"))
     own = config.output / ("owned-loop-" + case)
     own.mkdir()
-    mode = case.split("-", 1)[0]
+    mode = case_mode.split("-", 1)[0]
     command = [*args, TRIAL, config.projection, own, config.resource, mode]
     record = checked(command, config.output, case)
+    check_owner_window(record, legacy)
     proof = re.search(r"^pid=(\d+) mode=(\w+) cast=1 epoch=1 paid=12 mp=178 shards=(\d+)"
                       r" npc=0 dbUnchanged=true volumeError=([0-9.eE+-]+)$", record, re.MULTILINE)
     need(proof is not None and proof.group(2) == mode and " ERROR " not in record, "real room receipt absent")
@@ -75,11 +82,30 @@ def invoke(config, case, standard, optional):
     return proof.group(1)
 
 
+
+def check_owner_window(record, legacy):
+    mode = r"held=false baselineBlocked=true debit=12 window=true"
+    if not legacy:
+        mode = r"held=true debit=12 window=true foreignPanelRejected=true"
+    need(re.search(r"^CAST_OWNER pid=\d+ " + mode + "$", record, re.MULTILINE) is not None,
+         "ordinary cast did not prove the expected owner window")
+
+
+def require_before(config):
+    required = config.before_server_jar is not None
+    need(required == bool(config.before_server_sha256), "supply both pinned original JAR inputs or neither")
+    if required:
+        need(digest(config.before_server_jar) == config.before_server_sha256, "wrong old JAR")
+        need(config.before_server_sha256 != config.server_sha256, "need independent original and candidate JARs")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("resource", "sdb", "projection", "server-jar", "lib", "deployment", "java-home", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--server-sha256", required=True)
+    parser.add_argument("--before-server-jar", type=Path)
+    parser.add_argument("--before-server-sha256")
     config = parser.parse_args()
     for key, value in vars(config).items():
         if isinstance(value, Path):
@@ -89,10 +115,15 @@ def main():
     need(digest(config.deployment / "libkpu_authored_scene_v1.so") == NATIVE_SHA, "native library differs")
     need(not any(config.output.is_relative_to(path) for path in (config.resource, config.sdb, config.deployment)),
          "output overlaps original data or immutable deployment")
+    require_before(config)
     config.output.mkdir()
     standard, optional = compile_inputs(config)
     identities = {invoke(config, case, standard, optional) for case in CASES}
     need(len(identities) == len(CASES), "expected distinct JVMs")
+    if config.before_server_jar is not None:
+        baseline = {invoke(config, "legacy-live-" + str(i), standard, optional, True) for i in range(1, 4)}
+        need(len(baseline) == 3 and not (identities & baseline), "expected distinct original JVMs")
+        print("PASS 3 previous owner monitors observed and 3 candidate casts while held")
     print("PASS 3 paid native room outcomes, 3 absent/disconnected controls; no TCP/Win11 claim")
 
 

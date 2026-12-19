@@ -13,12 +13,14 @@ import io.netty.channel.local.LocalChannel;
 import io.netty.channel.local.LocalServerChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import org.jfzr.combat.SkillCast;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.VerifiedPracticeEntry;
@@ -32,6 +34,7 @@ import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.StatusBundleCodec;
 import org.jfzr.session.AuthoredPracticeScene;
 import org.jfzr.session.Session;
+import org.jfzr.session.StageRoom;
 
 public final class LiveAuthoredPracticeTrial {
   public static void main(String[] args) throws Exception {
@@ -141,11 +144,7 @@ public final class LiveAuthoredPracticeTrial {
       var pose = inspect(() -> VerifiedPracticeEntry.currentPose(session));
       need(pose != null && inspect(room::authoredPracticeView) == null, "premature output");
       var footprint = footprint();
-      send(new Packet(0xA99E, NormalPracticeCastTrial.ordinaryCastBody()));
-      var debit = waitForDebit();
-      need(debit.serial() == session.playerSerial()
-          && debit.values().get(StatusBundleCodec.statusKey("Mp")) == 178, "real owner debit");
-      var paid = inspect(() -> room.combat().paidPractice(session, pose));
+      var paid = castWhileMonitorHeld(room, pose);
       need(paid != null && paid.endNanos() - paid.startNanos() == 100_000_000L
           && System.nanoTime() < paid.startNanos(), "wrong paid timeline");
       need(inspect(room::authoredPracticeView) == null, "view before second window");
@@ -153,7 +152,9 @@ public final class LiveAuthoredPracticeTrial {
         // A normal repeat within the actual original skill cooldown must not produce a second debit or result.
         send(new Packet(0xA99E, NormalPracticeCastTrial.ordinaryCastBody()));
       }
-      if (mode.equals("disconnect")) {
+      boolean disconnecting = mode.equals("disconnect");
+      if (disconnecting) {
+        need(inspect(() -> room.combat().aliveSerials().length) == 0, "practice produced a live actor");
         client.close().sync();
         long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300);
         while (inspect(session::stageRoom) == room && System.nanoTime() < end) {
@@ -181,12 +182,84 @@ public final class LiveAuthoredPracticeTrial {
       } else {
         need(view == null && inspect(room::authoredPracticeView) == null, "control published geometry");
       }
-      need(room.authoredPracticeView() == null && inspect(() -> room.combat().aliveSerials().length) == 0
-          && footprint().equals(footprint), "foreign-lane view, NPC mutation, or persisted rewards");
+      checkPopulation(room, disconnecting);
+      need(room.authoredPracticeView() == null && footprint().equals(footprint),
+          "foreign-lane view or persisted rewards");
       String totals = "pid=%d mode=%s cast=%d epoch=%d paid=12 mp=178 "
           + "shards=%d npc=0 dbUnchanged=true volumeError=%.12e%n";
       System.out.printf(Locale.ROOT, totals, ProcessHandle.current().pid(), mode, paid.castId(), epoch,
           view == null ? 0 : view.localGeometry().shards().size(), error);
+    }
+
+    private void checkPopulation(StageRoom room, boolean disconnected) throws Exception {
+      if (!disconnected) {
+        need(inspect(() -> room.combat().aliveSerials().length) == 0, "unexpected live practice actor");
+        return;
+      }
+      need(inspect(() -> room.initialRoster() == null && session.stageRoom() != room),
+          "disconnect retained a published actor roster");
+      boolean refused = inspect(() -> {
+        try {
+          room.combat().aliveSerials();
+        } catch (IllegalStateException expected) {
+          return true;
+        }
+        return false;
+      });
+      need(refused, "retired practice room allowed mutation-facing actor access");
+      System.out.println("DISCONNECT_OWNER retiredReadRefused=true unpublishedRoster=true");
+    }
+
+    private SkillCast.PaidPractice castWhileMonitorHeld(StageRoom room, VerifiedPracticeEntry.Pose pose)
+        throws Exception {
+      boolean oldMonitor = Boolean.getBoolean("fixture.castOwnerLegacy");
+      var writer = inspect(Thread::currentThread);
+      synchronized (room.combat()) {
+        send(new Packet(0xA99E, NormalPracticeCastTrial.ordinaryCastBody()));
+        if (!oldMonitor) {
+          var paid = readRealDebit(room, pose);
+          rejectForeignPanel(room);
+          System.out.printf("CAST_OWNER pid=%d held=true debit=12 window=true foreignPanelRejected=true%n",
+              ProcessHandle.current().pid());
+          return paid;
+        }
+        awaitOldCastMonitor(writer);
+      }
+      var paid = readRealDebit(room, pose);
+      System.out.printf("CAST_OWNER pid=%d held=false baselineBlocked=true debit=12 window=true%n",
+          ProcessHandle.current().pid());
+      return paid;
+    }
+
+    private SkillCast.PaidPractice readRealDebit(StageRoom room, VerifiedPracticeEntry.Pose pose)
+        throws Exception {
+      var debit = waitForDebit();
+      need(debit.serial() == session.playerSerial()
+          && debit.values().get(StatusBundleCodec.statusKey("Mp")) == 178, "real owner debit");
+      return inspect(() -> room.combat().paidPractice(session, pose));
+    }
+
+    private void rejectForeignPanel(StageRoom room) {
+      try {
+        room.combat().panel(session);
+      } catch (IllegalStateException expected) {
+        return;
+      }
+      throw new AssertionError("foreign observer read mutable owner panel");
+    }
+
+    private static void awaitOldCastMonitor(Thread ownerThread) throws Exception {
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+      while (System.nanoTime() < deadline) {
+        if (ownerThread.getState() == Thread.State.BLOCKED
+            && Arrays.stream(ownerThread.getStackTrace()).anyMatch(frame ->
+                "org.jfzr.protocol.StageCombatState".equals(frame.getClassName())
+                    && "useSkill".equals(frame.getMethodName()))) {
+          return;
+        }
+        Thread.sleep(1);
+      }
+      throw new AssertionError("old real cast did not wait in useSkill");
     }
 
     private AuthoredPracticeScene.View waitForView(org.jfzr.session.StageRoom room, long until) throws Exception {

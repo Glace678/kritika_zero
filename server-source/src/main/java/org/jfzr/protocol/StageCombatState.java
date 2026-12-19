@@ -174,22 +174,42 @@ public final class StageCombatState {
     }
   }
 
-  public synchronized org.jfzr.combat.SkillCast.PaidPractice paidPractice(
+  public org.jfzr.combat.SkillCast.PaidPractice paidPractice(
       Session owner, org.jfzr.game.VerifiedPracticeEntry.Pose origin) {
-    requireLiveRoomOwner(owner);
+    if (!detached) {
+      requireLiveRoomOwner(owner);
+      return paidAtOrigin(owner, origin);
+    }
+    synchronized (this) {
+      return paidAtOrigin(owner, origin);
+    }
+  }
+
+  private org.jfzr.combat.SkillCast.PaidPractice paidAtOrigin(
+      Session owner, org.jfzr.game.VerifiedPracticeEntry.Pose origin) {
     if (origin == null || !geometry.stillAtPracticeOrigin(origin)) {
       return null;
     }
     return casts.paidPractice(owner);
   }
 
-  public synchronized boolean useSkill(Session clientSession, byte[] body) {
+  public boolean useSkill(Session clientSession, byte[] body) {
     return useSkill(clientSession, body, null, null, null);
   }
 
-  public synchronized boolean useSkill(Session actor, byte[] body, org.jfzr.combat.NativeLaunchBook launches,
+  public boolean useSkill(Session actor, byte[] body, org.jfzr.combat.NativeLaunchBook launches,
       org.jfzr.combat.SkillBlessingBook book, java.util.function.Consumer<Packet> changes) {
-    requireLiveRoomOwner(actor);
+    if (!detached) {
+      requireLiveRoomOwner(actor);
+      return admitCast(actor, body, launches, book, changes);
+    }
+    synchronized (this) {
+      return admitCast(actor, body, launches, book, changes);
+    }
+  }
+
+  private boolean admitCast(Session actor, byte[] body, org.jfzr.combat.NativeLaunchBook launches,
+      org.jfzr.combat.SkillBlessingBook book, java.util.function.Consumer<Packet> changes) {
     long now = System.nanoTime();
     if (combatDb == null || !casts.start(combatDb, combatResources, actor, body, now, launches)) {
       return false;
@@ -200,8 +220,14 @@ public final class StageCombatState {
     return true;
   }
 
-  public synchronized Map<String, Double> panel(Session actor) {
-    return panel(actor, System.nanoTime());
+  public Map<String, Double> panel(Session actor) {
+    if (!detached) {
+      requireLiveRoomOwner(actor);
+      return panel(actor, System.nanoTime());
+    }
+    synchronized (this) {
+      return panel(actor, System.nanoTime());
+    }
   }
 
   private Map<String, Double> panel(Session actor, long now) {
@@ -211,7 +237,17 @@ public final class StageCombatState {
     return blessings.panel(actor, now);
   }
 
-  public synchronized int reserveBlessingSerial(int ownerSerial) {
+  public int reserveBlessingSerial(int ownerSerial) {
+    if (!detached) {
+      monsterHealth.requireOwner();
+      return nextBlessingSerial(ownerSerial);
+    }
+    synchronized (this) {
+      return nextBlessingSerial(ownerSerial);
+    }
+  }
+
+  private int nextBlessingSerial(int ownerSerial) {
     int key = nextWaveSerial();
     if (key <= 0 || key >= 0x50000000 || key == ownerSerial || MONSTER_SERIALS.containsKey(key)
         || waveSerials.contains(key) || key == bossSerial()) {
@@ -221,6 +257,7 @@ public final class StageCombatState {
   }
 
   public synchronized void observeBlessing(Database db, Session actor, Packet packet) {
+    requireLiveRoomOwner(actor);
     if (db == combatDb && tower == null && !settlement.read().limitsCombat() && blessings != null) {
       blessings.observe(actor, packet);
     }
@@ -233,7 +270,16 @@ public final class StageCombatState {
   }
 
   /** Only the owner's event loop can issue this command. Check the current room before touching its cast. */
-  public synchronized boolean requestPracticeReset(Database db, Session actor) {
+  public boolean requestPracticeReset(Database db, Session actor) {
+    if (!detached) {
+      return resetAuthorizedPractice(db, actor);
+    }
+    synchronized (this) {
+      return resetAuthorizedPractice(db, actor);
+    }
+  }
+
+  private boolean resetAuthorizedPractice(Database db, Session actor) {
     if (actor == null || actor.stageRoom().combat() != this || actor.channel() == null
         || !actor.channel().isActive() || !actor.channel().eventLoop().inEventLoop()
         || db != combatDb || tower != null
