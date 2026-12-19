@@ -7,6 +7,7 @@ package org.jfzr.feature;
 
 import java.util.List;
 import org.jfzr.data.dao.ConsumableUseDao;
+import org.jfzr.data.dao.PermanentVehicleCollection;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.ConsumableUseCodec;
 import org.jfzr.protocol.Packet;
@@ -30,7 +31,7 @@ public final class ConsumableUseService {
       }
 
       outcome =
-          new ConsumableUseDao(gameContext.database())
+          new ConsumableUseDao(gameContext.database(), vehicleScope(gameContext, clientSession))
               .use(
                   (long) clientSession.characterId(),
                   request.tab(),
@@ -52,6 +53,19 @@ public final class ConsumableUseService {
       outcome = new ConsumableUseDao.Outcome("INVALID_DATA", "", null, 0, List.of(), "");
     }
 
+    publish(gameContext, clientSession, outcome);
+  }
+
+  private static PermanentVehicleCollection.Scope vehicleScope(GameContext gameContext, Session session) {
+    if (!PermanentVehicleCollection.enabled() || !gameContext.database().solo().enabled()
+        || !WearSync.selected(gameContext, session)) {
+      return null;
+    }
+    return new PermanentVehicleCollection.Scope(session.accountId(),
+        java.nio.file.Path.of(gameContext.config().effectiveResourceRoot()));
+  }
+
+  private static void publish(GameContext gameContext, Session clientSession, ConsumableUseDao.Outcome outcome) {
     if (outcome.ok()) {
       gameContext.sendPacket(
           clientSession,
@@ -70,6 +84,11 @@ public final class ConsumableUseService {
     gameContext.sendPacket(
         clientSession,
         new Packet(14117, ConsumableUseCodec.reply(gameContext, clientSession, outcome)));
+    if ("VEHICLE_PREVIEW_ONLY".equals(outcome.code())) {
+      gameContext.sendPacket(clientSession, new Packet(3695,
+          RoleListBuilder.wstr("永久坐骑兑换资格已核验；骑乘尚未接入，物品未消耗。")));
+      return;
+    }
     if (outcome.selectionIssue() == ConsumableUseDao.SelectionIssue.PACKAGE_ROUTE_REQUIRED) {
       gameContext.sendPacket(clientSession,
           new Packet(3695, RoleListBuilder.wstr("请使用礼包选择界面，物品已保留。")));

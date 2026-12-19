@@ -6,8 +6,11 @@
  */
 package org.jfzr.world.quest;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import org.jfzr.data.Locale;
 import org.jfzr.world.quest.QuestCinematics.Line;
@@ -22,9 +25,13 @@ public final class QuestLocalePreview {
 
   private static final String DICTIONARY = "FontConfig_zh-Hans.txt";
   private final QuestSceneIndex index;
+  private final Path dictionaryRoot;
+  private final QuestSourceSnapshot.FileStamp dictionaryStamp;
 
-  private QuestLocalePreview(QuestSceneIndex index) {
+  private QuestLocalePreview(QuestSceneIndex index, Path dictionaryRoot, QuestSourceSnapshot.FileStamp stamp) {
     this.index = index;
+    this.dictionaryRoot = dictionaryRoot;
+    this.dictionaryStamp = stamp;
   }
 
   public static QuestLocalePreview open(QuestSceneIndex index, Path resource, String expected) throws Exception {
@@ -46,7 +53,7 @@ public final class QuestLocalePreview {
         throw new IllegalStateException("Chinese dictionary unavailable or changed");
       }
     }
-    return new QuestLocalePreview(index);
+    return new QuestLocalePreview(index, root, before);
   }
 
   public List<Cue> preview(Event event, String script, String profession) {
@@ -81,6 +88,81 @@ public final class QuestLocalePreview {
     var variant = line.variants().get(exact);
     String speaker = variant.teller().isEmpty() ? line.teller() : variant.teller();
     return new Cue(ordinal, exact, status(variant.text()), status(speaker));
+  }
+
+  record Resolved(String speaker, String text) {}
+
+  record TranslationKeys(String speaker, String text) {}
+
+  static TranslationKeys keys(Line line, Cue cue) {
+    if (cue.text() != Status.BOUND || (cue.speaker() != Status.BOUND && cue.speaker() != Status.EMPTY)) {
+      throw new IllegalArgumentException("Unresolved cinematic translation at line " + cue.ordinal());
+    }
+    String text = line.text();
+    String speaker = line.teller();
+    if (cue.classSlot() >= 0) {
+      var variant = line.variants().get(cue.classSlot());
+      text = variant.text();
+      if (!variant.teller().isEmpty()) {
+        speaker = variant.teller();
+      }
+    }
+    return new TranslationKeys(speaker, text);
+  }
+
+  private void verifyUniqueKeys(List<TranslationKeys> selections) throws Exception {
+    var chosen = new HashSet<String>();
+    for (var selection : selections) {
+      if (!selection.speaker().isEmpty()) {
+        chosen.add(selection.speaker());
+      }
+      chosen.add(selection.text());
+    }
+    var counts = new HashMap<String, Integer>();
+    try (var reader = Files.newBufferedReader(dictionaryRoot.resolve(DICTIONARY))) {
+      for (String row = reader.readLine(); row != null; row = reader.readLine()) {
+        countSelectedKey(row, chosen, counts);
+      }
+    }
+    if (chosen.stream().anyMatch(key -> counts.getOrDefault(key, 0) != 1)
+        || !dictionaryStamp.equals(QuestSourceSnapshot.stamp(dictionaryRoot, DICTIONARY))) {
+      throw new IllegalArgumentException("Duplicate, missing or changed cinematic translation");
+    }
+  }
+
+  private static void countSelectedKey(String line, HashSet<String> chosen, HashMap<String, Integer> counts) {
+    if (line.startsWith("tr \"")) {
+      int end = line.indexOf('"', 4);
+      if (end > 4) {
+        String key = line.substring(4, end);
+        if (chosen.contains(key)) {
+          counts.merge(key, 1, Integer::sum);
+        }
+      }
+    }
+  }
+
+  List<Resolved> resolve(List<TranslationKeys> keys) throws Exception {
+    verifyUniqueKeys(keys);
+    return keys.stream().map(QuestLocalePreview::translate).toList();
+  }
+
+  private static Resolved translate(TranslationKeys selection) {
+    String speaker = selection.speaker().isEmpty() ? "" : privateText(selection.speaker());
+    return new Resolved(speaker, privateText(selection.text()));
+  }
+
+  private static String privateText(String key) {
+    String text = Locale.zh(key);
+    if (text == null || text.length() > 4000 || text.codePoints().anyMatch(QuestLocalePreview::unsafeControl)) {
+      throw new IllegalArgumentException("Unsafe or unavailable private console translation");
+    }
+    return text;
+  }
+
+  private static boolean unsafeControl(int unit) {
+    return (Character.isISOControl(unit) && unit != '\n' && unit != '\t')
+        || Character.getType(unit) == Character.FORMAT;
   }
 
   private static Cue unmatched(int ordinal) {

@@ -15,7 +15,7 @@ public final class QuestCatalogInspector {
   private QuestCatalogInspector() {}
 
   public static void main(String[] arguments) throws Exception {
-    if (topology(arguments)) {
+    if (QuestTimelineConsole.handle(arguments, System.console(), System.out) || topology(arguments)) {
       return;
     }
     boolean localized = arguments.length == 9 && arguments[5].equals("quest");
@@ -24,7 +24,9 @@ public final class QuestCatalogInspector {
           + "<CinematicDialogInfo SHA256> <SubMissionInfo SHA256> "
           + "[stage <id> | quest <id> [<script ClassId> <FontConfig_zh-Hans SHA256>]]\n"
           + "or export-topology <Resource> <Sdb> <three digests above> <new.sqlite>\n"
-          + "or query-topology <snapshot.sqlite> <quest-id>");
+          + "or query-topology <snapshot.sqlite> <quest-id>\n"
+          + "or <check-cinematic|view-cinematic> <Resource> <Sdb> <three Sdb digests> <font SHA256>\n"
+          + "  <quest-id> <When> <stage|-> <sector|-> <difficulty|-> <npc|-> <ClassId> <zh-Hans>");
     }
     var trust = new QuestReferenceIndex.Trust(arguments[2], arguments[3], arguments[4]);
     var root = Path.of(arguments[0]).resolve("Common/Database");

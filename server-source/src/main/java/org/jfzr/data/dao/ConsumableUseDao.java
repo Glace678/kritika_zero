@@ -23,9 +23,30 @@ import org.jfzr.feature.FeatureDb;
 
 public final class ConsumableUseDao {
   private final Database db;
+  private final PermanentVehicleCollection.Scope vehicleScope;
+  private final boolean vehicleFixture;
 
   public ConsumableUseDao(Database inputDb) {
+    this(inputDb, null);
+  }
+
+  public ConsumableUseDao(Database inputDb, PermanentVehicleCollection.Scope scope) {
+    this(inputDb, scope, false);
+  }
+
+  private ConsumableUseDao(Database inputDb, PermanentVehicleCollection.Scope scope, boolean fixture) {
     this.db = inputDb;
+    this.vehicleScope = scope;
+    this.vehicleFixture = fixture;
+  }
+
+  static ConsumableUseDao isolatedVehicleFixture(Database db, PermanentVehicleCollection.Scope scope) {
+    var path = db.file().normalize();
+    if (!"test-only.db".equals(path.getFileName().toString())
+        || !path.getParent().getFileName().toString().startsWith("owned-vehicle-smoke-")) {
+      throw new IllegalArgumentException("A separate authored vehicle fixture is required");
+    }
+    return new ConsumableUseDao(db, scope, true);
   }
 
   public ConsumableUseDao.Outcome use(
@@ -215,7 +236,7 @@ public final class ConsumableUseDao {
     }
   }
 
-  private static ConsumableUseDao.Outcome useInSlot(
+  private ConsumableUseDao.Outcome useInSlot(
       Connection connection,
       Statement statement,
       long useId,
@@ -273,7 +294,7 @@ public final class ConsumableUseDao {
     return reject(statement, "INVALID_OPEN_COUNT");
   }
 
-  private static ConsumableUseDao.Outcome useVerifiedCount(
+  private ConsumableUseDao.Outcome useVerifiedCount(
       Connection connection,
       Statement statement,
       long useId,
@@ -310,11 +331,47 @@ public final class ConsumableUseDao {
 
     if (localValue.child("DailyUseCountLimit").empty()
         && localValue.child("PlayerInfoStates").empty()) {
+      if (PermanentVehicleCollection.EFFECT.equals(value2) && vehicleScope != null) {
+        if (useKey != null || localUseIndex != 1 || !lookup.isEmpty()) {
+          return reject(statement, "UNVERIFIED_EFFECT");
+        }
+        return registerVehicle(connection, statement, useId, invRow, currentValue);
+      }
       return applyVerifiedConsumable(
           connection, statement, useId, useKey, localUseIndex, lookup, invRow, localValue, value2);
     }
 
     return reject(statement, "UNVERIFIED_CONDITION");
+  }
+
+  private ConsumableUseDao.Outcome registerVehicle(
+      Connection connection, Statement statement, long owner, FeatureDb.InvRow source,
+      QuestRulesDao.Value definition) throws Exception {
+    var usable = definition.child("UsableInfo");
+    var params = usable.child("Params");
+    String vehicle = params.pairs().get("VehicleId");
+    if (!PermanentVehicleCollection.enabled() || source.count() != 1 || params.children().size() != 1
+        || !"NONE".equals(usable.value("CooldownCategory"))
+        || !"(0, 0)".equals(usable.value("TargetLimitItemLevel"))
+        || !"(0, 0)".equals(usable.value("TargetLimitGrade"))
+        || !PermanentVehicleCollection.verified(vehicleScope, vehicle, definition)) {
+      return reject(statement, "UNVERIFIED_EFFECT");
+    }
+    Outcome levelFailure = rejectOutsideItemLevel(connection, statement, owner, usable);
+    if (levelFailure != null) {
+      return levelFailure;
+    }
+    long uid = PermanentVehicleCollection.eligible(connection, vehicleScope, owner, source, vehicle);
+    if (uid == 0) {
+      return reject(statement, "UNVERIFIED_EFFECT");
+    }
+    if (!vehicleFixture) {
+      return reject(statement, "VEHICLE_PREVIEW_ONLY");
+    }
+    PermanentVehicleCollection.registerFixture(connection, vehicleScope, owner, source, vehicle, uid);
+    recordConsumableUsage(connection, owner, source, 0, "NONE", 0, PermanentVehicleCollection.EFFECT, vehicle);
+    statement.execute("COMMIT");
+    return new Outcome("OK", PermanentVehicleCollection.EFFECT, source, 0, List.of(), vehicle);
   }
 
   private static ConsumableUseDao.Outcome applyVerifiedConsumable(

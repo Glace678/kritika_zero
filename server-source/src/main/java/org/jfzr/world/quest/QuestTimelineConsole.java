@@ -1,0 +1,66 @@
+// 【模块职责】在已有任务检查器提供只读字幕查看，不将原始台词写入日志或自动化回执。
+// 【上游入口与下游输出】用户显式选任务、阶段、职业和 zh-Hans；只在真实终端逐条显示已验证字幕。
+// 【线程模型与不变量】同步无监控、无导出文件、无游戏套接字；跳过只退出本地查看。
+// 【安全修改指南】保留宽松输出之前的严格全表校对；非交互模式只允许无正文检查。
+
+package org.jfzr.world.quest;
+
+import java.io.Console;
+import java.io.PrintStream;
+import java.nio.file.Path;
+import org.jfzr.world.quest.QuestSceneIndex.Event;
+import org.jfzr.world.quest.QuestSceneIndex.When;
+
+final class QuestTimelineConsole {
+  private QuestTimelineConsole() {}
+
+  static boolean handle(String[] args, Console console, PrintStream report) throws Exception {
+    if (args.length == 0 || !("check-cinematic".equals(args[0]) || "view-cinematic".equals(args[0]))) {
+      return false;
+    }
+    if (args.length != 15) {
+      throw new IllegalArgumentException("Expected resources, trusted digests and an exact cinematic event");
+    }
+    boolean play = "view-cinematic".equals(args[0]);
+    if (play && console == null) {
+      throw new IllegalArgumentException("View requires a private interactive console; use check-cinematic");
+    }
+    var timeline = timeline(args);
+    if (play) {
+      show(console, timeline);
+    } else {
+      report.printf("quest=%s script=%s language=%s cues=%d startMs=%d endMs=%d readOnlyPreview=true%n",
+          timeline.quest(), timeline.script(), timeline.language(), timeline.subtitles().size(),
+          timeline.subtitles().getFirst().startMs(), timeline.subtitles().getLast().endMs());
+    }
+    return true;
+  }
+
+  private static QuestCinematicTimeline.Timeline timeline(String[] args) throws Exception {
+    Path resource = Path.of(args[1]);
+    var trust = new QuestReferenceIndex.Trust(args[3], args[4], args[5]);
+    var snapshot = new QuestReferenceIndex().load(resource.resolve("Common/Database"), Path.of(args[2]), trust);
+    var localized = QuestLocalePreview.open(snapshot.scenes(), resource, args[6]);
+    var event = new Event(args[7], When.valueOf(args[8]), empty(args[9]), empty(args[10]),
+        empty(args[11]), empty(args[12]));
+    return QuestCinematicTimeline.project(snapshot, localized, event, args[13], args[14]);
+  }
+
+  private static String empty(String text) {
+    return "-".equals(text) ? "" : text;
+  }
+
+  private static void show(Console console, QuestCinematicTimeline.Timeline timeline) {
+    for (var subtitle : timeline.subtitles()) {
+      console.printf("[%d–%d ms]%n", subtitle.startMs(), subtitle.endMs());
+      if (!subtitle.speaker().isEmpty()) {
+        console.printf("%s%n", subtitle.speaker());
+      }
+      console.printf("%s%n", subtitle.text());
+      String input = console.readLine("回车查看下一行，输入 q 退出本地预览：");
+      if (input == null || "q".equalsIgnoreCase(input.strip())) {
+        return;
+      }
+    }
+  }
+}

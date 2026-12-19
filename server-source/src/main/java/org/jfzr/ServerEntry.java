@@ -17,12 +17,17 @@ import org.jfzr.data.sdb.LocalizeImporter;
 import org.jfzr.data.sdb.RelationBuilder;
 import org.jfzr.data.sdb.SdbImporter;
 import org.jfzr.stage.RiftPreview;
+import org.jfzr.world.stage.CoopCorrectionPreview;
 
 /** Dispatch offline maintenance before a live gameplay context can open the catalog. */
 public final class ServerEntry {
   private ServerEntry() {}
 
   public static void main(String[] args) throws Exception {
+    if (Arrays.asList(args).contains("--preview-coop-correction")) {
+      CoopCorrectionPreview.run(args, System.out);
+      return;
+    }
     if (Arrays.asList(args).contains("--plan-rift")) {
       RiftPreview.run(args, System.out);
       return;
