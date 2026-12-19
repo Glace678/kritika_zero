@@ -63,6 +63,11 @@ public final class DisassembleService {
     List<Input> inputs = new ArrayList<>();
     Map<String, Integer> rewards = new LinkedHashMap<>();
     int fee = 0;
+    boolean vault = SalvageRecoveryVault.enabled(db);
+    if (vault) {
+      SalvageRecoveryVault.prepare(connection, owner, slots.size());
+    }
+    Map<Long, Map<String, Integer>> itemOutputs = new LinkedHashMap<>();
     for (Slot slot : slots) {
       if (slot.tab() < 0 || slot.index() < 0) {
         throw new IllegalArgumentException("Invalid bag slot");
@@ -71,7 +76,14 @@ public final class DisassembleService {
       var input = read(connection, owner, slot);
       fee = Math.addExact(fee, input.fee);
       inputs.add(input);
-      accumulateOutputs(connection, input, rewards);
+      if (vault) {
+        var planned = new LinkedHashMap<String, Integer>();
+        accumulateOutputs(connection, input, planned);
+        itemOutputs.put(input.id(), planned);
+        planned.forEach((key, qty) -> rewards.merge(key, qty, Math::addExact));
+      } else {
+        accumulateOutputs(connection, input, rewards);
+      }
     }
     if (db.solo().enabled()) {
       rewards.merge("Event_Bind_EnhanceStone", slots.size(), Math::addExact);
@@ -85,6 +97,9 @@ public final class DisassembleService {
       }
       journal.beforeRewards(rewards);
     }
+    if (vault) {
+      retainRecoverableEquipment(connection, owner, inputs, itemOutputs);
+    }
     long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
     // 先分配材料，防止旧版分配器把刚销毁的最大序列号重新分配给新材料。
     List<FeatureDb.InventoryChange> grants = new ArrayList<>();
@@ -96,6 +111,17 @@ public final class DisassembleService {
       journal.settle(fee, wallet, rewards, grants);
     }
     return new Result(wallet, fee, slots, List.copyOf(grants));
+  }
+
+  private static void retainRecoverableEquipment(
+      Connection connection, long owner, List<Input> inputs, Map<Long, Map<String, Integer>> itemOutputs)
+      throws SQLException {
+    for (var input : inputs) {
+      Map<String, Integer> output = itemOutputs.get(input.id());
+      // 启用保险箱要求单机模式；逐物冻结额外材料的实际归还数量。
+      output.merge("Event_Bind_EnhanceStone", 1, Math::addExact);
+      SalvageRecoveryVault.store(connection, owner, input.id(), input.fee(), output);
+    }
   }
 
   private static void consumeEquipment(Connection connection, long owner, List<Input> inputs) throws SQLException {

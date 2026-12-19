@@ -1,0 +1,292 @@
+// 【模块职责】保存已验证的可逆分解快照，禁止以预览字节充当持久化授权。
+// 【上游入口与下游输出】事务内冻结装备行、属性、强化保底与生产原生编码；同一背包槽原样回填。
+// 【线程模型与不变量】仅由持 SQLite 即时写锁的调用方执行；未知列、关系或序列冲突时拒绝。
+// 【安全修改指南】只对已核实的未镶宝独立装备开放；新增原生词条或宝石必须先验证真实存储关系。
+package org.jfzr.economy;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.economy.zenith.StockIdentity;
+import org.jfzr.feature.FeatureDb;
+import org.jfzr.protocol.InventoryItemBusiness;
+import org.jfzr.protocol.NativeItemCodec;
+
+final class SalvageVaultSnapshot {
+  static final int CAPACITY = 64;
+  private static final int MAX_NATIVE_BYTES = 16384;
+  private static final String FIELDS = "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+      + "item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,"
+      + "created_at,option_choice,expire_time,tab";
+  private static final Set<String> COLUMNS = Set.of(FIELDS.split(","));
+  private static final Set<String> KNOWN_CASCADE =
+      Set.of("solo_enhance_blessing", "economy_enhance_pity", "p3_worn", "p3_dye");
+
+  record Ticket(long id, long owner, long uid, int fee, FeatureDb.InvRow item, byte[] nativeBytes) {}
+
+  private SalvageVaultSnapshot() {}
+
+  static void makeTables(Connection connection) throws SQLException {
+    try (var sql = connection.createStatement()) {
+      sql.execute("""
+          CREATE TABLE IF NOT EXISTS p14_salvage_recovery (
+            ticket INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL UNIQUE,
+            fee INTEGER NOT NULL CHECK(fee>=0), native_bytes BLOB NOT NULL
+              CHECK(length(native_bytes) BETWEEN 1 AND 16384),
+            id INTEGER NOT NULL UNIQUE, character_id INTEGER NOT NULL, slot_key INTEGER NOT NULL,
+            slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL, item_serial_hi INTEGER,
+            item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL, grade TEXT, durability REAL,
+            stack_count INTEGER NOT NULL CHECK(stack_count=1), equipped INTEGER NOT NULL CHECK(equipped=0),
+            enhance_level INTEGER NOT NULL, created_at TEXT, option_choice TEXT, expire_time TEXT,
+            tab INTEGER NOT NULL
+          ) STRICT
+          """);
+      sql.execute("""
+          CREATE INDEX IF NOT EXISTS p14_salvage_recovery_owner
+          ON p14_salvage_recovery(character_id,ticket)
+          """);
+      sql.execute("""
+          CREATE TABLE IF NOT EXISTS p14_salvage_recovery_status (
+            ticket INTEGER NOT NULL REFERENCES p14_salvage_recovery(ticket) ON DELETE CASCADE,
+            kind TEXT NOT NULL, status_key TEXT NOT NULL, value REAL NOT NULL, source TEXT NOT NULL,
+            PRIMARY KEY(ticket,kind,status_key)
+          ) STRICT, WITHOUT ROWID
+          """);
+      sql.execute("""
+          CREATE TABLE IF NOT EXISTS p14_salvage_recovery_pity (
+            ticket INTEGER PRIMARY KEY REFERENCES p14_salvage_recovery(ticket) ON DELETE CASCADE,
+            old_misses INTEGER, ledger_uid INTEGER, ledger_level INTEGER, ledger_misses INTEGER
+          ) STRICT
+          """);
+      sql.execute("""
+          CREATE TABLE IF NOT EXISTS p14_salvage_recovery_return (
+            ticket INTEGER NOT NULL REFERENCES p14_salvage_recovery(ticket) ON DELETE CASCADE,
+            item_id TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty BETWEEN 1 AND 1000000),
+            PRIMARY KEY(ticket,item_id)
+          ) STRICT, WITHOUT ROWID
+          """);
+    }
+  }
+
+  static void verifySchema(Connection connection) throws SQLException {
+    if (count(connection, "SELECT foreign_keys FROM pragma_foreign_keys") != 1) {
+      throw new SQLException("Salvage recovery needs foreign keys");
+    }
+    var columns = new HashSet<String>();
+    try (var sql = connection.createStatement();
+        var rows = sql.executeQuery("PRAGMA table_xinfo(character_inventory)")) {
+      while (rows.next()) {
+        if (rows.getInt("hidden") != 0 || !columns.add(rows.getString("name"))) {
+          throw new IllegalArgumentException("Unsupported inventory fields");
+        }
+      }
+    }
+    if (!COLUMNS.equals(columns)) {
+      throw new IllegalArgumentException("Inventory fields not yet certified for recovery");
+    }
+    String links = """
+        SELECT DISTINCT s.name FROM sqlite_schema s, pragma_foreign_key_list(s.name) fk
+        WHERE s.type='table' AND lower(fk."table")='character_inventory'
+        """;
+    try (var sql = connection.createStatement(); var rows = sql.executeQuery(links)) {
+      while (rows.next()) {
+        if (!KNOWN_CASCADE.contains(rows.getString(1))) {
+          throw new IllegalArgumentException("Unknown inventory reference, no destructive action allowed");
+        }
+      }
+    }
+  }
+
+  static void ensureCapacity(Connection connection, long owner, int next) throws SQLException {
+    long existing = count(connection, "SELECT count(*) FROM p14_salvage_recovery WHERE character_id=?", owner);
+    if (next <= 0 || existing + next > CAPACITY) {
+      throw new IllegalArgumentException("Full salvage recovery vault");
+    }
+  }
+
+  static long capture(Connection connection, long owner, long instance, int fee) throws SQLException {
+    FeatureDb.InvRow item = inventoryRow(connection, owner, instance);
+    long uid = StockIdentity.owned(connection, owner, instance);
+    byte[] nativeBytes = nativeEncoding(connection, item);
+    rejectReferenced(connection, instance, uid);
+    String insert = "INSERT INTO p14_salvage_recovery(uid,fee,native_bytes," + FIELDS
+        + ") SELECT ?,?,?," + FIELDS + " FROM character_inventory WHERE id=? AND character_id=? AND "
+        + "((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295))=?";
+    requireOne(EconomyTransaction.change(connection, insert, uid, fee, nativeBytes, instance, owner, uid));
+    long ticket = EconomyTransaction.lastId(connection);
+    saveAttributes(connection, ticket, owner, instance, uid);
+    return ticket;
+  }
+
+  private static void rejectReferenced(Connection connection, long id, long uid) throws SQLException {
+    if (count(connection, "SELECT count(*) FROM character_equipment WHERE instance_id=?", id) != 0
+        || inMerchantEscrow(connection, uid)) {
+      throw new IllegalArgumentException("Item is not available for a single-owner recovery snapshot");
+    }
+    for (String related : List.of("p3_worn", "p3_dye")) {
+      String reference = "SELECT count(*) FROM " + related + " WHERE instance=?";
+      if (StockIdentity.table(connection, related) && count(connection, reference, id) != 0) {
+        throw new IllegalArgumentException("Dye or wear relations are not recoverable yet");
+      }
+    }
+  }
+
+  private static boolean inMerchantEscrow(Connection connection, long uid) throws SQLException {
+    return StockIdentity.table(connection, "track2_merchant_sale") && count(connection, """
+        SELECT count(*) FROM track2_merchant_sale
+        WHERE was_full=1 AND ((serial_hi<<32) | (serial_lo & 4294967295))=?
+        """, uid) != 0;
+  }
+
+  private static void saveAttributes(Connection connection, long ticket, long owner, long instance, long uid)
+      throws SQLException {
+    String wrongOwner = "SELECT count(*) FROM solo_enhance_blessing WHERE instance_id=? AND character_id<>?";
+    String wrongUid = "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=? AND item_uid<>?";
+    if (count(connection, wrongOwner, instance, owner) != 0 || count(connection, wrongUid, instance, uid) != 0) {
+      throw new IllegalArgumentException("Unknown blessing identity");
+    }
+    EconomyTransaction.change(connection, """
+        INSERT INTO p14_salvage_recovery_status(ticket,kind,status_key,value,source)
+        SELECT ?,kind,status_key,value,source FROM equipment_instance_status WHERE instance_id=?
+        """, ticket, instance);
+    requireOne(EconomyTransaction.change(connection, """
+        INSERT INTO p14_salvage_recovery_pity(ticket,old_misses,ledger_uid,ledger_level,ledger_misses)
+        SELECT ?,(SELECT misses FROM solo_enhance_blessing
+                  WHERE instance_id=c.id AND character_id=c.character_id),p.item_uid,p.level,p.misses
+        FROM character_inventory c LEFT JOIN economy_enhance_pity p ON c.id=p.instance_id
+        WHERE c.id=? AND c.character_id=?
+        """, ticket, instance, owner));
+  }
+
+  static Ticket stored(Connection connection, long owner, long ticket) throws SQLException {
+    String sql = "SELECT uid,fee,id,slot_index,tab,item_row_id,item_id,option_choice,native_bytes "
+        + "FROM p14_salvage_recovery WHERE ticket=? AND character_id=?";
+    try (var read = connection.prepareStatement(sql)) {
+      read.setLong(1, ticket);
+      read.setLong(2, owner);
+      try (var row = read.executeQuery()) {
+        if (!row.next()) {
+          throw new IllegalArgumentException("No active recovery for this character");
+        }
+        var item = new FeatureDb.InvRow(row.getLong(3), row.getInt(4), row.getInt(5),
+            row.getLong(6), row.getString(7), 1, false, row.getString(8));
+        return new Ticket(ticket, owner, row.getLong(1), row.getInt(2), item, row.getBytes(9));
+      }
+    }
+  }
+
+  static void checkDestination(Connection connection, Ticket stored) throws Exception {
+    var item = stored.item();
+    StockIdentity.verify(connection, stored.uid(), 0);
+    rejectReferenced(connection, item.id(), stored.uid());
+    if (item.slot() < 0 || item.slot() >= InventoryCapacityDao.capacity(connection, stored.owner(), item.tab())
+        || count(connection, "SELECT count(*) FROM character_inventory WHERE id=?", item.id()) != 0
+        || count(connection, """
+            SELECT count(*) FROM character_inventory WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0
+            """, stored.owner(), item.tab(), item.slot()) != 0) {
+      throw new IllegalArgumentException("Original bag slot or identity is no longer free");
+    }
+    if (count(connection, """
+        SELECT count(*) FROM ItemInfo i WHERE i.row_id=? AND i.Id=?
+          AND (COALESCE(CAST(i.MaxPossessionLimit AS INTEGER),0)<=0 OR
+            (SELECT COALESCE(SUM(v.stack_count),0) FROM character_inventory v
+             WHERE v.character_id=? AND v.item_id=i.Id)<CAST(i.MaxPossessionLimit AS INTEGER))
+        """, item.itemRowId(), item.itemId(), stored.owner()) != 1) {
+      throw new IllegalArgumentException("Original item definition is no longer exact");
+    }
+  }
+
+  static void restore(Connection connection, Ticket stored) throws SQLException {
+    String insert = "INSERT INTO character_inventory(" + FIELDS + ") SELECT " + FIELDS
+        + " FROM p14_salvage_recovery WHERE ticket=? AND character_id=?";
+    requireOne(EconomyTransaction.change(connection, insert, stored.id(), stored.owner()));
+    EconomyTransaction.change(connection, """
+        INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source)
+        SELECT ?,kind,status_key,value,source FROM p14_salvage_recovery_status WHERE ticket=?
+        """, stored.item().id(), stored.id());
+    restorePity(connection, stored);
+    StockIdentity.assertStack(connection, stored.owner(), stored.uid(), stored.item().itemId(), 1);
+    if (!Arrays.equals(stored.nativeBytes(), nativeEncoding(connection, stored.item()))) {
+      throw new IllegalArgumentException("Native inventory encoding changed; restore rolled back");
+    }
+  }
+
+  private static void restorePity(Connection connection, Ticket stored) throws SQLException {
+    long ticket = stored.id();
+    long row = stored.item().id();
+    String archived = "SELECT count(*) FROM p14_salvage_recovery_pity WHERE ticket=?";
+    if (count(connection, archived, ticket) != 1) {
+      throw new SQLException("Missing recovery pity record");
+    }
+    int legacy = EconomyTransaction.change(connection, """
+        INSERT INTO solo_enhance_blessing(instance_id,character_id,misses)
+        SELECT ?,?,old_misses FROM p14_salvage_recovery_pity WHERE ticket=? AND old_misses IS NOT NULL
+        """, row, stored.owner(), ticket);
+    int unified = EconomyTransaction.change(connection, """
+        INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses)
+        SELECT ?,ledger_uid,ledger_level,ledger_misses FROM p14_salvage_recovery_pity
+        WHERE ticket=? AND ledger_misses IS NOT NULL AND ledger_uid=?
+        """, row, ticket, stored.uid());
+    if (legacy != count(connection, archived + " AND old_misses IS NOT NULL", ticket)
+        || unified != count(connection, archived + " AND ledger_misses IS NOT NULL", ticket)) {
+      throw new SQLException("Recovery pity record not restored completely");
+    }
+  }
+
+  private static FeatureDb.InvRow inventoryRow(Connection connection, long owner, long id) throws SQLException {
+    String sql = """
+        SELECT v.slot_index,v.tab,v.item_row_id,v.item_id,v.option_choice
+        FROM character_inventory v JOIN ItemInfo info ON v.item_row_id=info.row_id AND v.item_id=info.Id
+        WHERE v.id=? AND v.character_id=? AND v.stack_count=1 AND v.equipped=0 AND
+              v.slot_index>=0 AND (v.expire_time IS NULL OR v.expire_time='')
+        """;
+    try (var read = connection.prepareStatement(sql)) {
+      read.setLong(1, id);
+      read.setLong(2, owner);
+      try (var row = read.executeQuery()) {
+        if (!row.next()) {
+          throw new IllegalArgumentException("Item is not eligible for disassembly recovery");
+        }
+        return new FeatureDb.InvRow(id, row.getInt(1), row.getInt(2), row.getLong(3), row.getString(4),
+            1, false, row.getString(5));
+      }
+    }
+  }
+
+  private static byte[] nativeEncoding(Connection connection, FeatureDb.InvRow row) {
+    var props = InventoryItemBusiness.inventory(connection, row, 1);
+    if (!"".equals(props.get("PrimaryJewelId")) || !"".equals(props.get("SecondaryJewelId"))
+        || !List.of().equals(props.get("IdentifiedOptions"))) {
+      throw new IllegalArgumentException("Uncertified native jewel/identify payload");
+    }
+    byte[] bytes = NativeItemCodec.encode(props);
+    if (bytes.length == 0 || bytes.length > MAX_NATIVE_BYTES) {
+      throw new IllegalArgumentException("Invalid recovery wire witness");
+    }
+    return bytes;
+  }
+
+  static long count(Connection connection, String sql, Object... args) throws SQLException {
+    try (var prepared = connection.prepareStatement(sql)) {
+      for (int index = 0; index < args.length; index++) {
+        prepared.setObject(index + 1, args[index]);
+      }
+      try (var row = prepared.executeQuery()) {
+        if (!row.next()) {
+          throw new SQLException("Missing recovery snapshot result");
+        }
+        return row.getLong(1);
+      }
+    }
+  }
+
+  static void requireOne(int changes) throws SQLException {
+    if (changes != 1) {
+      throw new SQLException("Expected a single complete recovery record");
+    }
+  }
+}
