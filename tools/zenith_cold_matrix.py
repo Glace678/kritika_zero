@@ -20,9 +20,11 @@ import zenith_cold_slice as slices
 import zenith_cold_orthogonality as orthogonal
 import zenith_cold_forge
 from zenith_cold_duel_parity import EVIDENCE as DUEL, recheck as duel
+from zenith_cold_duel_gv30 import recheck as duel_gv30
 from zenith_cold_audio_basis import EVIDENCE as AUDIO, recheck as audio
 from zenith_cold_oklab import EVIDENCE as OKLAB, recheck as oklab
 import zenith_cold_ribbon
+import zenith_cold_ribbon_sweep as sweep
 import zenith_cold_water
 from zenith_cold_oct16 import EVIDENCE as OCT16, recheck as oct16
 from zenith_cold_guide import checked_guides
@@ -38,9 +40,10 @@ NATIVE_ORACLES = {
     "EO-02": zenith_cold_rotation,
     "EO-03": zenith_cold_water,
     "EO-04": zenith_cold_ribbon,
+    sweep.CODE: sweep,
     face.CODE: face,
 }
-WINDOWED = ("EO-02", "EO-03", "EO-04", face.CODE, "EO-14", "GV-65")
+WINDOWED = ("EO-02", "EO-03", "EO-04", face.CODE, "EO-14", "GV-65", sweep.CODE)
 
 LINKS = {
     "GV-139": ("01", "02"),
@@ -112,6 +115,8 @@ def evaluate(code, context):
         return audio(context)
     if code == "EO-15":
         return duel(context)
+    if code == "GV-30":
+        return duel_gv30(context)
     if code in LINKS:
         return repeat_lock(code, context)
     raise ValueError(code + ": no independent domain reading")
@@ -186,7 +191,7 @@ def measure(code, requirement, build, context):
         require(set(row["evidence_hashes"]) == set(OKLAB), "incomplete Oklab witness")
     if code == "EO-11":
         require(set(row["evidence_hashes"]) == set(AUDIO), "incomplete spherical audio witness")
-    if code == "EO-15":
+    if code in ("EO-15", "GV-30"):
         require(set(row["evidence_hashes"]) == set(DUEL), "incomplete duel parity witness")
     resolved = evaluate(code, context)
     require(same(resolved, row["values"]), "values disagree with independent calculation")

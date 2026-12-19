@@ -38,6 +38,7 @@ CHECKS = {
     "EO-10": OKLAB,
     "EO-11": AUDIO,
     "EO-15": DUEL,
+    "GV-30": DUEL,
 }
 for code, oracle in NATIVE_ORACLES.items():
     CHECKS[code] = (*oracle.RAW_EVIDENCE, "clean/checks/" + code + ".json")

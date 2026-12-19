@@ -1581,6 +1581,7 @@ public final class StageCombatState {
   }
 
   public synchronized void resetSectorClear() {
+    toughness.reset();
     bossSerial = 0;
     DESTROYED.clear();
     SECTOR_ALIVE.clear();
