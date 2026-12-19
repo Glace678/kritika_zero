@@ -11,6 +11,9 @@ import java.util.regex.Pattern;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.MerchantRecoveryVault;
+import org.jfzr.economy.zenith.StockIdentity;
+import org.jfzr.economy.zenith.TownPurchaseJournal;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.*;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
@@ -29,7 +32,7 @@ public final class TownShopSync {
         && n <= Long.parseLong(matcher.group(2));
   }
 
-  private record Result(long gold, List<FeatureDb.InventoryChange> additions, int tab, int slot) {}
+  record Result(long gold, List<FeatureDb.InventoryChange> additions, int tab, int slot) {}
 
   /**
    * Service entry for an already authenticated server owner and a server-resolved village vendor.
@@ -37,6 +40,12 @@ public final class TownShopSync {
   public static long sell(Database db, long owner, String vendor, int tab, int slot, int count)
       throws Exception {
     return trade(db, owner, 0d, vendor, false, tab, slot, count).gold();
+  }
+
+  /** Normal purchase for an authenticated role and the server-resolved local merchant. */
+  static Result buy(Database db, long owner, double tier, String vendor, int offer, int quantity)
+      throws Exception {
+    return trade(db, owner, tier, vendor, true, offer, 0, quantity);
   }
 
   private static Result trade(
@@ -71,12 +80,14 @@ public final class TownShopSync {
       int shop = readCanonicalShop(connection, vendor);
       long wallet = actor.gold();
       List<FeatureDb.InventoryChange> add = List.of();
+      int units = 0;
       if (buy) {
         Purchase purchase =
             purchaseOffer(
                 connection, id, shop, a, n, tier, wallet, actor.level(), actor.classId());
         wallet = purchase.gold();
         add = purchase.additions();
+        units = purchase.units();
       } else {
         wallet = sellInventorySlot(connection, db, id, vendor, a, b, n, wallet);
       }
@@ -87,6 +98,11 @@ public final class TownShopSync {
         if (updateGameCharacter.executeUpdate() != 1) {
           throw new IllegalStateException("Lost shop owner");
         }
+      }
+      if (buy && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()
+          && StockIdentity.hasIdentityColumns(connection)) {
+        TownPurchaseJournal.record(connection,
+            new TownPurchaseJournal.Receipt(id, actor.gold(), wallet, actor.dia(), units, add));
       }
       tx.execute("COMMIT");
       return new Result(wallet, add, a, b);
@@ -100,14 +116,14 @@ public final class TownShopSync {
     }
   }
 
-  private record ShopActor(long gold, int level, String classId) {}
+  private record ShopActor(long gold, int level, String classId, long dia) {}
 
-  private record Purchase(long gold, List<FeatureDb.InventoryChange> additions) {}
+  private record Purchase(long gold, List<FeatureDb.InventoryChange> additions, int units) {}
 
   private static ShopActor readShopActor(Connection connection, long id) throws SQLException {
     try (var findGameCharacter =
         connection.prepareStatement(
-            "SELECT ch.gold,ch.level,ci.Id FROM game_character ch JOIN ClassInfo ci ON"
+            "SELECT ch.gold,ch.level,ci.Id,ch.dia FROM game_character ch JOIN ClassInfo ci ON"
                 + " CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE ch.id=? ORDER BY ci.row_id"
                 + " LIMIT 1")) {
       findGameCharacter.setLong(1, id);
@@ -115,7 +131,7 @@ public final class TownShopSync {
         if (!rows.next()) {
           throw new IllegalArgumentException("missing role");
         }
-        return new ShopActor(rows.getLong(1), rows.getInt(2), rows.getString(3));
+        return new ShopActor(rows.getLong(1), rows.getInt(2), rows.getString(3), rows.getLong(4));
       }
     }
   }
@@ -200,7 +216,7 @@ public final class TownShopSync {
 
         List<FeatureDb.InventoryChange> additions =
             RewardInventory.give(connection, id, item, count);
-        return new Purchase(wallet - cost, additions);
+        return new Purchase(wallet - cost, additions, count);
       }
     }
   }
@@ -327,16 +343,12 @@ public final class TownShopSync {
     }
 
     try {
-      Result result =
-          trade(
-              ctx.database(),
-              clientSession.characterId(),
-              clientSession.actorStatusValues().getOrDefault("TierAttackPower", 0.0),
-              vendor,
-              buy,
-              x,
-              y,
-              n);
+      var database = ctx.database();
+      int owner = clientSession.characterId();
+      double tier = clientSession.actorStatusValues().getOrDefault("TierAttackPower", 0.0);
+      Result result = buy
+          ? buy(database, owner, tier, vendor, x, n)
+          : trade(database, owner, tier, vendor, false, x, y, n);
       for (var item : result.additions()) {
         ctx.sendPacket(clientSession, new Packet(60812, BackpackSender.buildAcquired(item)));
       }

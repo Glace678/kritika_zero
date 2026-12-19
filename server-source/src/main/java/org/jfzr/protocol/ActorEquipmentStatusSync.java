@@ -6,12 +6,16 @@
  */
 package org.jfzr.protocol;
 
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TreeMap;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.feature.WearSync;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.PlayerStatusCalculator;
+import org.jfzr.game.WornOptionAudit;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -80,6 +84,7 @@ public final class ActorEquipmentStatusSync {
     }
 
     clientSession.actorStatusPublishedRevision(result.revision());
+    reportWornOptions(gameContext, clientSession, result);
     Double maxHp = (Double) sortedLookup.get("MaxHp");
     if (maxHp != null && Double.isFinite(maxHp) && maxHp > 0.0) {
       clientSession.combatPlayerHp(
@@ -121,6 +126,32 @@ public final class ActorEquipmentStatusSync {
       }
     } else {
       return packet;
+    }
+  }
+
+  private static boolean loopback(SocketAddress endpoint) {
+    return endpoint instanceof InetSocketAddress inet
+        && inet.getAddress() != null && inet.getAddress().isLoopbackAddress();
+  }
+
+  private static void reportWornOptions(
+      GameContext context, Session owner, PlayerStatusCalculator.Result published) {
+    if (!Boolean.getBoolean("jfzr.zenith.wornOptionAudit") || !context.database().solo().enabled()) {
+      return;
+    }
+    var console = System.console();
+    var channel = owner.channel();
+    if (console == null || channel == null
+        || !loopback(channel.localAddress()) || !loopback(channel.remoteAddress())) {
+      return;
+    }
+    try {
+      if (WearSync.selected(context, owner)) {
+        var rows = WornOptionAudit.inspect(context.database(), owner.equipmentSnapshot(), published);
+        console.printf("[WornOptionAudit] source=p3:SDB-identify contributions=%s%n", rows);
+      }
+    } catch (java.sql.SQLException | RuntimeException invalid) {
+      console.printf("[WornOptionAudit] unavailable; published panel unchanged%n");
     }
   }
 }

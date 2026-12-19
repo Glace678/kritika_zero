@@ -421,19 +421,23 @@ public final class PlayerStatusCalculator {
             "Non-finite equipment status: " + (String) localEntry.getKey());
       }
 
-      if (!"AttackPower".equals(localEntry.getKey()) || currentItem.panelAttackPower() == null) {
-        // Items without a dedicated display override (including the real starter weapon)
-        // carry their level-scaled primary value in this map, not in baseStatus.
-        sortedLookup.merge(
-            (String) localEntry.getKey(),
-            db.solo()
-                .equipment(
-                    (String) localEntry.getKey(),
-                    ZenithWeaponCurve.statRank(currentItem, localEntry.getKey(), primaryRank),
-                    ((Float) localEntry.getValue()).doubleValue()),
-            Double::sum);
+      String key = (String) localEntry.getKey();
+      if (usesItemStatus(currentItem, key)) {
+        double contribution =
+            effectiveItemStatus(db, currentItem, primaryRank, key, (Float) localEntry.getValue());
+        sortedLookup.merge(key, contribution, Double::sum);
       }
     }
+  }
+
+  static boolean usesItemStatus(EquipmentSnapshot.Item item, String key) {
+    // A separately sourced primary AttackPower overrides the generic option map.
+    return !"AttackPower".equals(key) || item.panelAttackPower() == null;
+  }
+
+  static double effectiveItemStatus(
+      Database db, EquipmentSnapshot.Item item, int primaryRank, String key, float input) {
+    return db.solo().equipment(key, ZenithWeaponCurve.statRank(item, key, primaryRank), input);
   }
 
   private void applyCharacterBonuses(
