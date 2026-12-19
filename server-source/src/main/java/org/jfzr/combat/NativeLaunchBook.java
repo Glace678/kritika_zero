@@ -57,15 +57,19 @@ public final class NativeLaunchBook {
   private final Database source;
   private final Path root;
   private final Map<String, Rule> verified;
+  private final PracticeDoubleSlash.Preflight practice;
 
-  private NativeLaunchBook(Database db, Path path, Map<String, Rule> entries) {
+  private NativeLaunchBook(
+      Database db, Path path, Map<String, Rule> entries, PracticeDoubleSlash.Preflight preflight) {
     source = db;
     root = path;
     verified = Map.copyOf(entries);
+    practice = preflight;
   }
 
   public static NativeLaunchBook load(Database db, Path resources) {
     Path path = resources.toAbsolutePath().normalize();
+    PracticeDoubleSlash.Preflight preflight = PracticeDoubleSlash.prepare(db, path);
     if (db.solo().enabled()) {
       try {
         Path folder = path.resolve("Common/Database/Sdb");
@@ -73,13 +77,22 @@ public final class NativeLaunchBook {
           folder = path.resolveSibling("kritika_test/resource/Common/Database/Sdb");
         }
         if (Files.isDirectory(folder)) {
-          return new NativeLaunchBook(db, path, compile(db, path, folder));
+          return new NativeLaunchBook(db, path, compile(db, path, folder), preflight);
         }
       } catch (Exception unavailable) {
         LOG.warn("[base-launch] unavailable projection: {}", unavailable.getClass().getSimpleName());
       }
     }
-    return new NativeLaunchBook(db, path, Map.of());
+    return new NativeLaunchBook(db, path, Map.of(), preflight);
+  }
+
+  boolean practiceRequested(Database db, Path resources, Session owner, Integer hash) {
+    return practice.enabled() && source == db
+        && root.equals(resources.toAbsolutePath().normalize()) && PracticeDoubleSlash.matches(owner, hash);
+  }
+
+  PracticeDoubleSlash.Verified practiceDoubleSlash() {
+    return practice.result();
   }
 
   private static Map<String, Rule> compile(Database db, Path path, Path folder) throws Exception {

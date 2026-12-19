@@ -49,16 +49,23 @@ public final class SkillCast {
   // No flag on a client packet supplies this binding: only a learned, paid cast sets the serial.
   private int castingSerial;
   private PracticeResetGate practice;
+  private PracticeDoubleSlash.Plan practicePlan;
+  private Session practiceOwner;
+  private String practiceRun;
+  private long practiceStart;
   private List<Contact> contacts = List.of();
   private int next;
   private long until;
   private long nextEligible;
   private long pulse;
 
-  private record Learned(int level, NativeLaunchClock clock) {}
+  private record Learned(int level, NativeLaunchClock clock, PracticeDoubleSlash.Plan practice) {}
 
   public void clearWindow() {
     contacts = List.of();
+    practicePlan = null;
+    practiceOwner = null;
+    practiceRun = null;
     next = 0;
     until = 0;
     nextEligible = 0;
@@ -87,6 +94,9 @@ public final class SkillCast {
   }
 
   public Contact take(long now) {
+    if (practicePlan != null) {
+      return takePractice(now);
+    }
     if (next >= contacts.size() || now - until >= 0 || pulse > 0 && now - nextEligible < 0) {
       return null;
     }
@@ -94,6 +104,20 @@ public final class SkillCast {
       nextEligible = now + pulse;
     }
     return contacts.get(next++);
+  }
+
+  private Contact takePractice(long now) {
+    if (next >= contacts.size() || !PracticeDoubleSlash.current(practiceOwner)
+        || practiceOwner.playerSerial() != castingSerial
+        || !Objects.equals(practiceRun, practiceOwner.dungeonRunId())) {
+      return null;
+    }
+    int chosen = practicePlan.eligible(next, now - practiceStart);
+    if (chosen < 0) {
+      return null;
+    }
+    next = chosen + 1;
+    return contacts.get(chosen);
   }
 
   static Map<Integer, Definition> load(Path root) {
@@ -170,7 +194,7 @@ public final class SkillCast {
     return values.getFirst().getAttribute("value");
   }
 
-  private static Definition definition(Element item, String id) {
+  static Definition definition(Element item, String id) {
     var details = CombatXml.children(item, "SkillDetailInfo");
     if (details.size() != 1 || CombatXml.children(item, "ElementalAttribute").size() > 1
         || CombatXml.children(item, "PhysicalAttribute").size() > 1) {
@@ -412,21 +436,64 @@ public final class SkillCast {
     }
 
     Integer hash = readPayload(body);
+    if (launches != null && launches.practiceRequested(db, root, clientSession, hash)) {
+      return startPractice(db, clientSession, launches.practiceDoubleSlash(), now);
+    }
     Definition definition = hash == null ? null : load(root).get(hash);
     if (definition == null) {
       return reject("unknown skill or unsupported wire shape");
     }
-    Long release = ready.get(definition.id);
-    if (release != null && now - release < 0) {
+    if (coolingDown(definition, now)) {
       return reject("cooldown");
     }
-
     List<Double> projectile = new ArrayList<>(fromXml(root, definition.id));
     Learned learned = readLearnedSkill(db, clientSession, definition, projectile, root, launches);
     if (learned == null) {
       return false;
     }
     return openCastWindow(clientSession, definition, projectile, learned, now);
+  }
+
+  private boolean coolingDown(Definition definition, long now) {
+    Long release = ready.get(definition.id);
+    return release != null && now - release < 0;
+  }
+
+  private boolean startPractice(
+      Database db, Session actor, PracticeDoubleSlash.Verified source, long now) {
+    if (source == null) {
+      return reject("unverified original practice timeline");
+    }
+    if (coolingDown(source.definition(), now)) {
+      return reject("cooldown");
+    }
+    if (!db.solo().enabled() || actor.actorStatusValues().getOrDefault("AttackSpeed", Double.NaN) != 1.0
+        || !readPracticeSkill(db, actor) || !PracticeDoubleSlash.current(actor)) {
+      return reject("unverified ordinary practice owner or skill");
+    }
+    var plan = source.plan();
+    return openCastWindow(actor, source.definition(), plan.rates(), new Learned(1, null, plan), now);
+  }
+
+  private static boolean readPracticeSkill(Database db, Session actor) {
+    String sql = """
+        SELECT skill.level FROM character_skill skill
+        JOIN game_character role ON role.id=skill.character_id JOIN account a ON a.id=role.account_id
+        JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=role.class_id
+        WHERE role.id=? AND a.id=? AND a.login=? AND role.delete_at IS NULL
+          AND ci.Id='F_WARRIOR' AND skill.skill_id=?
+        """;
+    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
+      query.setLong(1, actor.characterId());
+      query.setLong(2, actor.accountId());
+      query.setString(3, actor.account());
+      query.setString(4, PracticeDoubleSlash.SKILL);
+      try (var rows = query.executeQuery()) {
+        return rows.next() && rows.getInt(1) == 1 && !rows.next();
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read verified practice skill ownership", failure);
+    }
   }
 
   /** Only read following a successful start; this never consumes the first contact. */
@@ -469,7 +536,7 @@ public final class SkillCast {
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Cannot read learned skill", sqlFailure);
     }
-    return new Learned(lv, clock);
+    return new Learned(lv, clock, null);
   }
 
   private static void appendDatabaseProjectiles(
@@ -549,9 +616,26 @@ public final class SkillCast {
     next = 0;
     long cd = (long) Math.ceil(definition.cooldown * 1e9);
     ready.put(definition.id, now + cd);
-    setTiming(now, definition.hits(), learned.clock());
+    setAcceptedTiming(clientSession, now, definition, learned);
     org.jfzr.practice.zenith.PracticeContacts.opened(
         clientSession, contacts, lv, now, until, cd, mp, cost, lastMp, mapped);
     return true;
   }
+
+  private void setAcceptedTiming(Session owner, long now, Definition definition, Learned learned) {
+    practicePlan = learned.practice();
+    practiceOwner = null;
+    practiceRun = null;
+    if (practicePlan == null) {
+      setTiming(now, definition.hits(), learned.clock());
+      return;
+    }
+    practiceOwner = owner;
+    practiceRun = owner.dungeonRunId();
+    practiceStart = now;
+    until = now + practicePlan.end();
+    pulse = 0;
+    nextEligible = 0;
+  }
+
 }
