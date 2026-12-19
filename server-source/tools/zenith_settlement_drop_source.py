@@ -2,7 +2,7 @@
 # 【上游入口与下游输出】从显式传入的已审核零用户库和四个键生成配方工坊 JSON。
 # 【线程模型与不变量】单次只读查询；仅主结算池，按生产优先行和份额权重。
 # 【安全修改指南】不定位怪物、VIP、分类池、动态补偿或实际概率；换库须重审。
-"""Display one exact direct base stage-clear item candidate, without live claims."""
+"""Display direct base stage-clear item candidates for an exact stage or the registered stage list."""
 
 import argparse
 from decimal import Decimal
@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 
 CATALOG_SHA = "04f0ef161236594c40bcc4410fcf35910f220a478a6304be4518b97da8bb7e8c"
 CATALOG_BYTES = 365_633_536
+MAX_BROWSE_STAGES = 1024
 SQL = """
     SELECT s.Level, r.rule_id, r.source, r.definition_xml
     FROM (SELECT Id, Level, StageClearRewardRule_Id FROM StageInfo
@@ -23,6 +24,18 @@ SQL = """
     JOIN stage_settlement_rule r ON r.rule_id = s.StageClearRewardRule_Id
     JOIN stage_difficulty_rule d ON d.stage_id = s.Id AND d.difficulty = r.difficulty
     WHERE r.difficulty = ? AND r.clear_rank = ?
+"""
+
+
+BROWSE_SQL = """
+    SELECT s.Id, s.Level, r.rule_id, r.source, r.definition_xml
+    FROM StageInfo s
+    JOIN (SELECT Id, min(row_id) AS first FROM StageInfo GROUP BY Id) chosen
+        ON s.row_id = chosen.first
+    JOIN stage_settlement_rule r ON r.rule_id = s.StageClearRewardRule_Id
+    JOIN stage_difficulty_rule d ON d.stage_id = s.Id AND d.difficulty = r.difficulty
+    WHERE r.difficulty = ? AND r.clear_rank = ?
+    ORDER BY s.Id
 """
 
 
@@ -59,8 +72,8 @@ def includes_stage(entry, stage, level):
     return (not names or stage in names.split("|")) and lo <= level <= hi
 
 
-def direct_item(xml, item, stage, level):
-    """Filter direct entries without treating category, equipment or gold as explicit IDs."""
+def direct_entries(xml, item):
+    """Read explicit source entries without treating category, equipment or gold as item IDs."""
     rule = ET.fromstring(xml)
     if rule.findall("CategoryDropInfoIds/*") or field(rule, "CategoryDropInfoIds"):
         return []
@@ -73,12 +86,28 @@ def direct_item(xml, item, stage, level):
             continue
         weight = field(entry, "Probability", "0")
         numeric = Decimal(weight)
-        if not numeric.is_finite() or numeric <= 0 or not includes_stage(entry, stage, level):
+        if not numeric.is_finite() or numeric <= 0:
             continue
         lo, hi = bounds(field(entry, "DropCount") or "(1,1)")
         if hi:
-            found.append({"weight": weight, "quantityMin": lo, "quantityMax": hi})
+            found.append((entry, {"weight": weight, "quantityMin": lo, "quantityMax": hi}))
     return found
+
+
+def stage_entries(found, stage, level, difficulty, rank, rule_id, source):
+    entries = []
+    for node, amount in found:
+        if includes_stage(node, stage, level):
+            entries.append(dict(amount, stageId=stage, stageLevel=level, difficulty=difficulty,
+                                clearRank=rank, ruleId=rule_id, source=source))
+    if len(entries) > 1:
+        raise ValueError("Ambiguous direct item entry")
+    return entries
+
+
+def validate_source(source):
+    if not re.fullmatch(r"Item/DropRules/DropRules_[A-Za-z_]+\.xml", source):
+        raise ValueError("Unapproved settlement provenance path")
 
 
 def lookup(connection, item, stage, difficulty, rank):
@@ -91,15 +120,41 @@ def lookup(connection, item, stage, difficulty, rank):
     if not rows:
         return []
     level, rule_id, source, xml = rows[0]
-    if not re.fullmatch(r"Item/DropRules/DropRules_[A-Za-z_]+\.xml", source):
-        raise ValueError("Unapproved settlement provenance path")
-    entries = direct_item(xml, item, stage, int(level))
-    if len(entries) > 1:
-        raise ValueError("Ambiguous direct item entry")
-    for entry in entries:
-        entry.update(stageId=stage, stageLevel=int(level), difficulty=difficulty,
-                     clearRank=rank, ruleId=rule_id, source=source)
-    return entries
+    validate_source(source)
+    return stage_entries(direct_entries(xml, item), stage, int(level), difficulty, rank, rule_id, source)
+
+
+def browse(connection, item, difficulty, rank):
+    if connection.execute("SELECT count(*) FROM ItemInfo WHERE Id=?", (item,)).fetchone()[0] != 1:
+        return [], 0
+    found = []
+    unknown_levels = 0
+    seen = set()
+    rule_cache = {}
+    for row in connection.execute(BROWSE_SQL, (difficulty, rank)):
+        stage, level, rule_id, source, xml = row
+        if stage in seen or len(seen) >= MAX_BROWSE_STAGES:
+            raise ValueError("Ambiguous or unbounded static stage list")
+        seen.add(stage)
+        if checked_sources(found, rule_cache, row, item, difficulty, rank):
+            continue
+        unknown_levels += 1
+    return found, unknown_levels
+
+
+def checked_sources(found, rule_cache, row, item, difficulty, rank):
+    stage, level, rule_id, source, xml = row
+    if not re.fullmatch(r"[0-9]{1,3}", str(level)):
+        return False
+    level = int(level)
+    if not 1 <= level <= 150:
+        return False
+    key = rule_id, source
+    if key not in rule_cache:
+        validate_source(source)
+        rule_cache[key] = direct_entries(xml, item)
+    found.extend(stage_entries(rule_cache[key], stage, level, difficulty, rank, rule_id, source))
+    return True
 
 
 def fingerprint(path):
@@ -121,15 +176,29 @@ def main():
     path = args.catalog.resolve(strict=True)
     fingerprint(path)
     with sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True) as connection:
-        entries = lookup(connection, args.item, args.stage, args.difficulty, args.rank)
+        result = query(connection, args)
     fingerprint(path)
-    print(json.dumps({
+    print(json.dumps(result, sort_keys=True))
+
+
+def query(connection, args):
+    browse_all = args.stage == "*"
+    if browse_all:
+        rows, unknown_levels = browse(connection, args.item, args.difficulty, args.rank)
+    else:
+        rows = lookup(connection, args.item, args.stage, args.difficulty, args.rank)
+    report = {
         "schema": "zenith.settlement-drop-source.v1",
         "scope": "static-direct-base-settlement-only",
         "catalogSha256": CATALOG_SHA,
         "itemId": args.item,
-        "entries": entries,
-    }, sort_keys=True))
+        "entries": rows,
+    }
+    if browse_all:
+        report.update(schema="zenith.settlement-drop-search.v2",
+                      difficulty=args.difficulty, clearRank=args.rank, stageCount=len(rows),
+                      unratedExcluded=unknown_levels)
+    return report
 
 
 if __name__ == "__main__":

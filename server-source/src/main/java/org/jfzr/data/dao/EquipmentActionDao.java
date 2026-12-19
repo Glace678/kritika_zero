@@ -11,10 +11,12 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.Arrays;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
 import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.EquipmentActionCodec;
 import org.jfzr.util.SlotKey;
 
@@ -29,74 +31,110 @@ public final class EquipmentActionDao {
   public EquipmentActionDao.Change change(
       long changeId, EquipmentActionCodec.Request request, boolean enabled) {
     try (Connection connection = this.db.open();
-        Statement statement = connection.createStatement(); ) {
-      EquipmentActionDao.Change currentChange =
-          completeRequestedEquipmentChange(statement, connection, request, changeId, enabled);
-
-      return currentChange;
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Equipment change rolled back", currentFailure);
+        Statement statement = connection.createStatement()) {
+      statement.execute("PRAGMA busy_timeout=5000");
+      try (WriteTxn txn = new WriteTxn(connection)) {
+        Change result = apply(connection, request, changeId, enabled);
+        txn.commit();
+        return result;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Equipment change rolled back", failure);
     }
   }
 
-  private EquipmentActionDao.Change completeRequestedEquipmentChange(
-      Statement statement,
-      Connection connection,
-      EquipmentActionCodec.Request request,
-      long changeId,
-      boolean enabled)
-      throws Exception {
-    EquipmentActionDao.Change currentChange;
-
-    statement.execute("PRAGMA busy_timeout=5000");
-    statement.execute("BEGIN IMMEDIATE");
-
-    try {
-      String text;
-      String currentText;
-      int number;
-      try (PreparedStatement findEquipmentSlotMap =
-          connection.prepareStatement(
-              "SELECT m.slot,m.required_unlock,t.tab_value FROM equipment_slot_map m JOIN inventory_tab_map t ON t.code=m.inventory_tab WHERE m.equip_tab=? AND m.slot_index=? AND m.tab_index=0 AND m.inventory_tab=? AND t.scope='ROLE' AND t.code='EQUIPMENT_TAB' AND m.enabled=1")) {
-        findEquipmentSlotMap.setString(1, request.equipTab());
-        findEquipmentSlotMap.setInt(2, request.equipSlot());
-        findEquipmentSlotMap.setString(3, request.inventoryTab());
-
-        try (ResultSet rows = findEquipmentSlotMap.executeQuery()) {
-          if (!rows.next()) {
-            throw new IllegalArgumentException("Unsupported equipment location");
-          }
-
-          text = rows.getString(1);
-          currentText = rows.getString(2);
-          number = rows.getInt(3);
-        }
-      }
-
-      if (currentText != null
-          && !currentText.isBlank()
-          && !unlocked(connection, changeId, currentText)) {
-        throw new IllegalArgumentException("Equipment slot is locked");
-      }
-
-      FeatureDb.InvRow invRow =
-          validateEquipmentChangeSource(connection, changeId, number, request, text, enabled);
-
-      FeatureDb.InvRow currentInvRow = bag(connection, changeId, number, request.inventorySlot());
-      statement.execute("COMMIT");
-      currentChange =
-          new EquipmentActionDao.Change(
-              enabled,
-              text,
-              number,
-              request.inventorySlot(),
-              currentInvRow,
-              enabled ? invRow.id() : 0L);
-    } catch (Exception failure) {
-      statement.execute("ROLLBACK");
-      throw failure;
+  /** The caller supplies the current owned character; no packets or status are published here. */
+  public List<Change> equipPair(long character, PairSlot first, PairSlot second) {
+    if (character <= 0 || first == null || second == null
+        || first.slot() == second.slot() || first.uid() == second.uid()) {
+      throw new IllegalArgumentException("Expected two distinct ordinary equipment targets");
     }
-    return currentChange;
+    try (Connection connection = db.open();
+        Statement statement = connection.createStatement()) {
+      statement.execute("PRAGMA busy_timeout=5000");
+      try (WriteTxn txn = new WriteTxn(connection)) {
+        var firstRequest = ownedRequest(connection, character, first);
+        var secondRequest = ownedRequest(connection, character, second);
+        var result = List.of(apply(connection, firstRequest, character, true),
+            apply(connection, secondRequest, character, true));
+        txn.commit();
+        return result;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Equipment pair rolled back", failure);
+    }
+  }
+
+  private static EquipmentActionCodec.Request ownedRequest(
+      Connection connection, long character, PairSlot target) throws Exception {
+    String sql = """
+        SELECT i.slot_index FROM character_inventory i
+        JOIN inventory_tab_map t ON t.tab_value=i.tab
+        WHERE i.character_id=? AND i.equipped=0 AND i.stack_count=1 AND i.slot_index>=0
+          AND (i.item_serial & 4294967295)=? AND (i.item_serial_hi & 4294967295)=?
+          AND t.scope='ROLE' AND t.code='EQUIPMENT_TAB'
+        """;
+    try (PreparedStatement find = connection.prepareStatement(sql)) {
+      find.setLong(1, character);
+      find.setLong(2, target.uid() & 0xffffffffL);
+      find.setLong(3, target.uid() >>> 32);
+      try (ResultSet rows = find.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Owned equipment UID not in bag");
+        }
+        int bagSlot = rows.getInt(1);
+        if (rows.next()) {
+          throw new IllegalArgumentException("Ambiguous owned equipment UID");
+        }
+        return new EquipmentActionCodec.Request("BASIC", target.slot(), "EQUIPMENT_TAB", bagSlot);
+      }
+    }
+  }
+
+  public record PairSlot(int slot, long uid) {
+    public PairSlot {
+      if (slot < 0 || uid == 0) {
+        throw new IllegalArgumentException("Expected an ordinary slot and nonzero UID");
+      }
+    }
+  }
+
+  private Change apply(
+      Connection connection, EquipmentActionCodec.Request request, long changeId, boolean enabled)
+      throws Exception {
+    String text;
+    String currentText;
+    int number;
+    try (PreparedStatement findEquipmentSlotMap =
+        connection.prepareStatement(
+            "SELECT m.slot,m.required_unlock,t.tab_value FROM equipment_slot_map m JOIN inventory_tab_map t ON t.code=m.inventory_tab WHERE m.equip_tab=? AND m.slot_index=? AND m.tab_index=0 AND m.inventory_tab=? AND t.scope='ROLE' AND t.code='EQUIPMENT_TAB' AND m.enabled=1")) {
+      findEquipmentSlotMap.setString(1, request.equipTab());
+      findEquipmentSlotMap.setInt(2, request.equipSlot());
+      findEquipmentSlotMap.setString(3, request.inventoryTab());
+
+      try (ResultSet rows = findEquipmentSlotMap.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Unsupported equipment location");
+        }
+
+        text = rows.getString(1);
+        currentText = rows.getString(2);
+        number = rows.getInt(3);
+      }
+    }
+
+    if (currentText != null
+        && !currentText.isBlank()
+        && !unlocked(connection, changeId, currentText)) {
+      throw new IllegalArgumentException("Equipment slot is locked");
+    }
+
+    FeatureDb.InvRow invRow =
+        validateEquipmentChangeSource(connection, changeId, number, request, text, enabled);
+
+    FeatureDb.InvRow currentInvRow = bag(connection, changeId, number, request.inventorySlot());
+    return new Change(enabled, text, number, request.inventorySlot(), currentInvRow,
+        enabled ? invRow.id() : 0L);
   }
 
   private FeatureDb.InvRow validateEquipmentChangeSource(
