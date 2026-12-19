@@ -13,6 +13,7 @@ from zenith_cold_catalog import EVIDENCE, recheck
 import zenith_cold_contact
 import zenith_cold_ccd as ccd
 import zenith_cold_contact_corner_native as corner
+import zenith_cold_duel_bound as live_duel
 import zenith_cold_duel_gv56 as duel56
 import zenith_cold_duel_gv57 as duel57
 import zenith_cold_cotangent as cotangent
@@ -98,6 +99,20 @@ def repeat_lock(code, context):
     return readings
 
 
+DUEL_CODES = ("EO-15", "GV-30")
+
+
+def current_duel(context):
+    fresh = {part for part in live_duel.EVIDENCE if part.startswith(live_duel.ROOT)}
+    legacy = set(DUEL)
+    names = set(context.proof)
+    if names & fresh:
+        require(not names & legacy, "mixed legacy and cold duel witnesses")
+        require(set(live_duel.RAW_EVIDENCE) <= names, "incomplete cold duel capture")
+        return True
+    return False
+
+
 def evaluate(code, context):
     if code == "GV-04":
         for leaf in LINT_FILES:
@@ -134,9 +149,11 @@ def evaluate(code, context):
         return pad_linux.evaluate(context)
     if code == "GV-110":
         return pcss(context)
-    if code == "EO-15":
-        return duel(context)
-    if code == "GV-30":
+    if code in DUEL_CODES:
+        if current_duel(context):
+            return live_duel.evaluate(context, code)
+        if code == "EO-15":
+            return duel(context)
         return duel_gv30(context)
     if code in LINKS:
         return repeat_lock(code, context)
@@ -165,6 +182,16 @@ def exact_native_witness(code, row, build, context):
     require(set(row["evidence_hashes"]) == set(oracle.EVIDENCE), "incomplete native oracle witness")
     if code in WINDOWED:
         oracle.capture_window(context, row)
+
+
+def checked_duel_window(row, build, context):
+    names = set(row["evidence_hashes"])
+    if current_duel(context):
+        require(context.proof[live_duel.BUILD] == build, "wrong cold duel build")
+        require(names == set(live_duel.EVIDENCE), "wrong cold duel witness set")
+        live_duel.capture_window(context, row)
+    else:
+        require(names == set(DUEL), "incomplete legacy duel parity witness")
 
 
 def measure(code, requirement, build, context):
@@ -220,8 +247,8 @@ def measure(code, requirement, build, context):
         oracle.capture_window(context, row)
     if code == "GV-110":
         require(set(row["evidence_hashes"]) == set(PCSS), "incomplete contact shadow witness")
-    if code in ("EO-15", "GV-30"):
-        require(set(row["evidence_hashes"]) == set(DUEL), "incomplete duel parity witness")
+    if code in DUEL_CODES:
+        checked_duel_window(row, build, context)
     resolved = evaluate(code, context)
     require(same(resolved, row["values"]), "values disagree with independent calculation")
     return resolved

@@ -51,17 +51,53 @@ def capture_native(code, roots, base, expected):
             "proof": proof, "observation": observation}
 
 
+def capture_scoped_decision(roots, base, expected):
+    import zenith_cold_decision_clip as oracle
+
+    require(not any(base.is_relative_to(path) for path in roots.values()), "output under source")
+    observation = "clean/scoped-checks/GV-120-linux.json"
+    location = base / observation
+    location.parent.mkdir(exist_ok=True)
+    require(location.parent.resolve(strict=True) == location.parent, "indirect scope receipt directory")
+    require(not location.exists(), "existing scope receipt")
+    proof = bind(base, (*oracle.COLD_FILES, INDEX))
+    require(proof[BUILD] == expected, "wrong trusted cold build")
+    source = {name: fingerprint(root) for name, root in roots.items()}
+    context = Context(base, roots, proof, source, {})
+    requirement = authentic(context.read(INDEX))[oracle.CODE]
+    start = time.monotonic_ns()
+    raw = oracle.collect(context, resolve("g++").resolve(strict=True))
+    write(base / oracle.TRACE, raw)
+    proof.update(bind(base, oracle.RAW_EVIDENCE))
+    require(source == {name: fingerprint(root) for name, root in roots.items()}, "source drift")
+    values = oracle.evaluate(context)
+    row = {"pid": raw["runs"][0]["pid"], "start_ns": start, "end_ns": time.monotonic_ns(),
+           "exit": 0, "name": oracle.CODE + "/Linux-scoped-only", "contract": requirement["sha256"],
+           "source": source, "build": expected, "values": values, "formal_acceptance": False,
+           "evidence_hashes": {name: proof[name] for name in oracle.EVIDENCE}}
+    oracle.capture_window(context, row)
+    write(location, row)
+    proof.update(bind(base, (observation,)))
+    return {"scope": values["scope"], "formal_acceptance": False, "source": source,
+            "proof": proof, "scoped_receipt": observation}
+
+
 def main(fixed=None):
     cli = argparse.ArgumentParser(description=__doc__)
     for name in ("server", "client", "evidence"):
         cli.add_argument("--" + name, type=Path, required=True)
     cli.add_argument("--expected-build", required=True)
     if fixed is None:
-        cli.add_argument("clause", choices=tuple(code for code in NATIVE_ORACLES if code != "EO-07"))
+        choices = tuple(code for code in NATIVE_ORACLES if code != "EO-07")
+        cli.add_argument("clause", choices=(*choices, "GV-120-linux"))
     args = cli.parse_args()
     code = fixed or args.clause
     roots = {name: getattr(args, name).resolve(strict=True) for name in ("server", "client")}
-    result = capture_native(code, roots, args.evidence.resolve(strict=True), args.expected_build)
+    evidence = args.evidence.resolve(strict=True)
+    if code == "GV-120-linux":
+        result = capture_scoped_decision(roots, evidence, args.expected_build)
+    else:
+        result = capture_native(code, roots, evidence, args.expected_build)
     print(json.dumps(result, allow_nan=False))
 
 

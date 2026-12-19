@@ -13,6 +13,7 @@ from zenith_camera_cold_capture import BUILD_LOGS, bind
 from zenith_camera_witness_verify import EVIDENCE as CAMERA
 from zenith_cold_book import read_catalog
 from zenith_cold_duel_parity import EVIDENCE as DUEL
+import zenith_cold_duel_bound as live_duel
 from zenith_cold_audio_basis import EVIDENCE as AUDIO
 import zenith_cold_lens as lens
 import zenith_cold_shutter as shutter
@@ -26,7 +27,7 @@ import zenith_cold_stage as stage
 import zenith_cold_slice as slices
 import zenith_cold_orthogonality as orthogonal
 from zenith_cold_inputs import require
-from zenith_cold_matrix import Context, NATIVE_ORACLES, evaluate, measure
+from zenith_cold_matrix import Context, DUEL_CODES, NATIVE_ORACLES, evaluate, measure
 from zenith_cold_metrics import LINT_FILES
 from zenith_cold_run import write
 
@@ -41,8 +42,7 @@ CHECKS = {
     "EO-06": OCT16,
     "EO-10": OKLAB,
     "EO-11": AUDIO,
-    "EO-15": DUEL,
-    "GV-30": DUEL,
+    **{code: DUEL for code in DUEL_CODES},
     "GV-110": PCSS,
 }
 FROZEN_OPTICS = (lens.CODE, shutter.CODE)
@@ -58,12 +58,22 @@ def signature(roots):
     return {name: fingerprint(path) for name, path in roots.items()}
 
 
+def selected_witness(name, base):
+    if name not in DUEL_CODES:
+        return CHECKS[name], False
+    candidates = [base / part for part in live_duel.RAW_EVIDENCE if part.startswith(live_duel.ROOT)]
+    if not any(part.exists() or part.is_symlink() for part in candidates):
+        return CHECKS[name], False
+    return (*live_duel.RAW_EVIDENCE, "clean/checks/" + name + ".json"), True
+
+
 def proof_check(name, index, base, roots, source):
-    proof = bind(base, CHECKS[name])
+    paths, cold_duel = selected_witness(name, base)
+    proof = bind(base, paths)
     decision = Context(base, roots, proof, source, {})
     clause = index[name]
     paired = (stage.CODE, cotangent.CODE, "GV-22", orthogonal.CODE, slices.CODE, pad_linux.CODE, *FROZEN_OPTICS)
-    if name in NATIVE_ORACLES or name in paired:
+    if cold_duel or name in NATIVE_ORACLES or name in paired:
         values = measure(name, clause, proof[BUILD], decision)
     else:
         values = evaluate(name, decision)
