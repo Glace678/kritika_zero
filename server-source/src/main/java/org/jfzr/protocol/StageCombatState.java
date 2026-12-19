@@ -264,7 +264,17 @@ public final class StageCombatState {
   private int nextBaseSerial = Integer.getInteger("jfzr.baseNpcSerialStart", 900000);
 
   /** Repeated delivery in one sector is stable; a previous sector/run never regains its serials. */
-  public synchronized int baseSerial(int popIndex) {
+  public int baseSerial(int popIndex) {
+    if (!detached) {
+      monsterHealth.requireOwner();
+      return allocateBaseSerial(popIndex);
+    }
+    synchronized (this) {
+      return allocateBaseSerial(popIndex);
+    }
+  }
+
+  private int allocateBaseSerial(int popIndex) {
     if (popIndex < 0) {
       throw new IllegalArgumentException("negative PopInfo");
     }

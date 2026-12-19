@@ -9,7 +9,7 @@ from pathlib import Path
 import struct
 import subprocess
 
-from zenith_windows_imports import exported_names, headers, import_table, inspect, must, unknown
+from zenith_windows_imports import EXPECTED_EXPORTS, exported_names, headers, import_table, inspect, must, unknown
 
 
 def should_reject(check, *args):
@@ -41,11 +41,14 @@ def native_controls(path, receipt):
     result = subprocess.run(command, check=True, capture_output=True, timeout=20)
     text = result.stdout.decode("utf-8")
     names = exported_names(text)
-    must(names == receipt["native_exports"] and len(names) == 44, "unexpected bridge exports")
+    must(names == receipt["native_exports"] and set(names) == EXPECTED_EXPORTS, "unexpected bridge exports")
     must(path.read_bytes() == data, "bridge changed during controls")
     for token in ("kpu_water_region", "kpu_duel_clip", "kpu_rig_create", "kpu_register_v1"):
         must(text.count(token) == 1, "missing test symbol")
         should_reject(exported_names, text.replace(token, "kpu_water_step"))
+    name = "kpu_camera_step_ground_domain"
+    must(text.count(name) == 1, "missing ground-domain camera entry")
+    should_reject(exported_names, text.replace(name, "kpu_camera_step_other_domain"))
     should_reject(exported_names, text.replace("kpu_mesh_part", "kpu_mesh_part@4"))
     should_reject(exported_names, text.replace("Export RVA", "Forwarder RVA", 1))
     should_reject(exported_names, text.split("[Ordinal/Name Pointer]", 1)[0])

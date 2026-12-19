@@ -20,6 +20,7 @@ import io.netty.channel.local.LocalIoHandler;
 import io.netty.channel.local.LocalServerChannel;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -36,7 +37,7 @@ import org.jfzr.session.StageRoom;
 
 public final class InitialNpcRosterGateRegression {
   private static final int NPC_SERIAL = 505801;
-  private static final int BASE_SERIAL = 900001;
+  private static final int BASE_SERIAL = Integer.getInteger("jfzr.baseNpcSerialStart", 900000);
   private static final int BASE_ACTOR = 0xF704;
   private static final String NPC = "AuthoredStageObserver";
   private static final int LOAD_END = 0x9F65;
@@ -92,9 +93,11 @@ public final class InitialNpcRosterGateRegression {
     var room = session.stageRoom();
     need(roster(room) == null, "new room exposed roster before observing NPCs");
     game.sendPacket(session, wave);
-    session.questNpc(BASE_SERIAL, NPC);
+    int baseId = room.combat().baseSerial(0);
+    need(baseId == BASE_SERIAL && room.combat().baseSerial(0) == baseId, "entry ordinal identity drifted");
+    session.questNpc(baseId, NPC);
     var base = new Packet(BASE_ACTOR,
-        StageCombatState.buildCreatePopInfoNpc(0, BASE_SERIAL, session.playerSerial(), 620, 620));
+        StageCombatState.buildCreatePopInfoNpc(0, baseId, session.playerSerial(), 620, 620));
     game.sendRaw(session, base);
     var registered = room.combat().monsterSerials();
     need(registered.size() == 2 && registered.containsKey(NPC_SERIAL) && registered.containsKey(BASE_SERIAL),
@@ -130,12 +133,59 @@ public final class InitialNpcRosterGateRegression {
         && Boolean.FALSE.equals(type.getMethod("destroyed").invoke(actor)), "initial NPC facts changed");
   }
 
-  private static Packet reentry(GameContext game, Session session) throws Exception {
+  private static void awaitBlocked(AtomicReference<Thread> executing) throws Exception {
+    long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+    while (System.nanoTime() < limit) {
+      var thread = executing.get();
+      if (thread.getState() == Thread.State.BLOCKED
+          && Arrays.stream(thread.getStackTrace()).anyMatch(frame ->
+              "org.jfzr.protocol.StageCombatState".equals(frame.getClassName())
+                  && "baseSerial".equals(frame.getMethodName()))) {
+        return;
+      }
+      Thread.sleep(1);
+    }
+    throw new AssertionError("original base allocation monitor not observed");
+  }
+
+  private static void awaitSerial(Session session, boolean legacy) throws Exception {
+    var room = session.stageRoom().combat();
+    var started = new CountDownLatch(1);
+    var executing = new AtomicReference<Thread>();
+    io.netty.util.concurrent.Future<Integer> issued;
+    synchronized (room) {
+      issued = session.channel().eventLoop().submit(() -> {
+        executing.set(Thread.currentThread());
+        started.countDown();
+        return room.baseSerial(1);
+      });
+      need(started.await(5, TimeUnit.SECONDS), "allocation did not start");
+      if (legacy) {
+        awaitBlocked(executing);
+      } else {
+        need(issued.get(5, TimeUnit.SECONDS) == BASE_SERIAL + 1, "owner allocation blocked or rewound");
+      }
+    }
+    need(issued.get(5, TimeUnit.SECONDS) == BASE_SERIAL + 1, "next ordinal did not retain monotonic namespace");
+  }
+
+  private static void mustReject(Runnable work) {
+    try {
+      work.run();
+    } catch (IllegalStateException handled) {
+      return;
+    }
+    throw new AssertionError("alien lane or retired room allocated an actor serial");
+  }
+
+  private static Packet reentry(GameContext game, Session session, boolean legacy) throws Exception {
     var room = session.stageRoom();
     var first = roster(room);
     room.combat().setCurrentSector(session, "Sector01");
     need(roster(room) == first, "ordinary duplicate discarded earlier roster");
+    need(room.combat().baseSerial(0) == BASE_SERIAL, "ordinary duplicate changed base serial");
     room.combat().enterSectorAfterGate(session, "Sector01");
+    need(room.combat().baseSerial(0) == BASE_SERIAL + 2, "same-name authoritative entry re-used old serial");
     need(roster(room) == null, "same-name reentry retained roster");
     var stale = new StageBusinessFrames(game).loadEnd(session);
     need(session.gate().open("stale-generation-fixture"), "suspend loading gate required");
@@ -146,6 +196,10 @@ public final class InitialNpcRosterGateRegression {
     need(roster(room) == null, "same old body pointer crossed generation");
     session.leaveStageRoom();
     need(roster(room) == null, "retired room leaked old roster");
+    if (!legacy) {
+      mustReject(() -> room.combat().baseSerial(1));
+    }
+    need(session.stageRoom().combat().baseSerial(0) == BASE_SERIAL, "fresh room inherited prior namespace");
     return stale;
   }
 
@@ -216,6 +270,7 @@ public final class InitialNpcRosterGateRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    boolean legacy = args.length > 4 && "legacy".equals(args[4]);
     var owner = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
     var observer = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
     var address = new LocalAddress("actual-roster-gate-observer");
@@ -239,9 +294,13 @@ public final class InitialNpcRosterGateRegression {
       verifyNext(wire, result.load());
       observer.next().submit(() -> {
         examine(session.stageRoom());
+        if (!legacy) {
+          mustReject(() -> session.stageRoom().combat().baseSerial(1));
+        }
         return true;
       }).get(8, TimeUnit.SECONDS);
-      var stale = channel.eventLoop().submit(() -> reentry(game, session)).get(8, TimeUnit.SECONDS);
+      awaitSerial(session, legacy);
+      var stale = channel.eventLoop().submit(() -> reentry(game, session, legacy)).get(8, TimeUnit.SECONDS);
       verifyNext(wire, stale);
       channel.close().syncUninterruptibly();
       listener.close().syncUninterruptibly();
@@ -250,6 +309,8 @@ public final class InitialNpcRosterGateRegression {
       System.out.printf(
         "INITIAL_ROSTER pid=%d actors=2 gate=true cloneIgnored=true staleIgnored=true wireExact=true%n",
           ProcessHandle.current().pid());
+      System.out.printf("BASE_SERIAL_OWNER pid=%d blocked=%s monotonic=true fresh=true%n",
+          ProcessHandle.current().pid(), legacy);
     } finally {
       owner.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
       observer.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();

@@ -49,7 +49,7 @@ kpu_camera_create kpu_camera_cast kpu_camera_step kpu_camera_release kpu_camera_
 kpu_camera_shot kpu_camera_sample kpu_camera_cut kpu_hud_relax kpu_hud_atlas kpu_hud_batch
 kpu_fabric_create kpu_fabric_due kpu_fabric_advance kpu_fabric_read kpu_fabric_release
 kpu_duel_record_bytes kpu_duel_record kpu_duel_clip kpu_duel_play
-kpu_rig_create kpu_rig_step kpu_rig_release
+kpu_rig_create kpu_rig_step kpu_rig_release kpu_camera_step_ground_domain
 """.split())
 
 
