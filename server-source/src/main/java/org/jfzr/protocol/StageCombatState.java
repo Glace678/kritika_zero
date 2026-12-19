@@ -96,7 +96,12 @@ public final class StageCombatState {
   private org.jfzr.combat.SkillBlessings blessings;
   private org.jfzr.physics.StagePreloadCache activePreload;
   private Path combatResources;
-  private org.jfzr.combat.ChaosTower tower;
+  private volatile org.jfzr.combat.ChaosTower tower;
+
+  /** Mode only; callers that use the mutable tower still follow its existing owner/monitor paths. */
+  public boolean hasTower() {
+    return tower != null;
+  }
 
   public synchronized org.jfzr.combat.ChaosTower tower() {
     return tower;
@@ -683,8 +688,17 @@ public final class StageCombatState {
     return true;
   }
 
-  public synchronized int flushPendingAlive(Session clientSession) {
-    requireLiveRoomOwner(clientSession);
+  public int flushPendingAlive(Session clientSession) {
+    if (!detached) {
+      requireLiveRoomOwner(clientSession);
+      return classifyPending(clientSession);
+    }
+    synchronized (this) {
+      return classifyPending(clientSession);
+    }
+  }
+
+  private int classifyPending(Session clientSession) {
     int registered = 0;
     for (int serial : List.copyOf(PENDING_ALIVE.keySet())) {
       var kind = NpcClassifier.kindOf(npcForSerial(clientSession, serial));
@@ -783,9 +797,24 @@ public final class StageCombatState {
     }
   }
 
+  private org.jfzr.world.stage.StageObjectPermit retiringScriptedActor;
+
   /** 仅清理已到期的非战斗脚本对象；不置死亡标志、不产生任务、击杀、掉落、开门或结算回调。 */
-  public synchronized boolean retireScriptedActor(
-      Session owner, org.jfzr.world.stage.StageObjectPermit permit) {
+  public boolean retireScriptedActor(Session owner, org.jfzr.world.stage.StageObjectPermit permit) {
+    if (!detached) {
+      if (owner == null || owner.channel() == null || !owner.channel().eventLoop().inEventLoop()
+          || owner.stageRoom().combat() != this) {
+        return false;
+      }
+      monsterHealth.requireOwner();
+      return retireOnWriter(owner, permit);
+    }
+    synchronized (this) {
+      return retireOnWriter(owner, permit);
+    }
+  }
+
+  private boolean retireOnWriter(Session owner, org.jfzr.world.stage.StageObjectPermit permit) {
     if (owner == null || permit == null || owner.stageRoom().combat() != this || formulas == null
         || boundRun == null || !boundRun.equals(owner.dungeonRunId()) || owner.playerSerial() != playerSerial
         || !java.util.Objects.equals(boundStage, owner.currentStage())
@@ -797,7 +826,7 @@ public final class StageCombatState {
     if (serial == playerSerial || serial == settlement.read().bossSerial() || owner.isTrialMentor(serial)
         || !permit.npc().equals(owner.questNpcId(serial)) || DESTROYED.containsKey(serial)
         || opponents.containsKey(serial) || SECTOR_ALIVE.containsKey(serial) || PENDING_ALIVE.containsKey(serial)
-        || !MONSTER_SERIALS.containsKey(serial) || !owner.expireScriptObject(permit)) {
+        || !MONSTER_SERIALS.containsKey(serial) || !unlinkScriptedActor(owner, permit)) {
       return false;
     }
     MONSTER_SERIALS.remove(serial);
@@ -805,6 +834,32 @@ public final class StageCombatState {
     monsterHealth.retire(serial);
     toughness.remove(serial);
     physics.remove(serial);
+    return true;
+  }
+
+  private boolean unlinkScriptedActor(Session owner, org.jfzr.world.stage.StageObjectPermit permit) {
+    if (retiringScriptedActor != null) {
+      return false;
+    }
+    retiringScriptedActor = permit;
+    try {
+      return owner.expireScriptObject(permit);
+    } finally {
+      retiringScriptedActor = null;
+    }
+  }
+
+  /** Session consumes only a checked, synchronous retirement, never a bare timer token. */
+  public boolean consumeScriptedRetirement(Session owner, org.jfzr.world.stage.StageObjectPermit permit) {
+    if (permit == null || owner == null || owner.channel() == null || !owner.channel().eventLoop().inEventLoop()
+        || owner.stageRoom().combat() != this) {
+      return false;
+    }
+    monsterHealth.requireOwner();
+    if (retiringScriptedActor != permit) {
+      return false;
+    }
+    retiringScriptedActor = null;
     return true;
   }
 
@@ -1404,10 +1459,18 @@ public final class StageCombatState {
     }
   }
 
-  public synchronized void markDestroyed(int[] actorSerials) {
+  public void markDestroyed(int[] actorSerials) {
     if (!detached) {
       monsterHealth.requireOwner();
+      markVisualCleanup(actorSerials);
+      return;
     }
+    synchronized (this) {
+      markVisualCleanup(actorSerials);
+    }
+  }
+
+  private void markVisualCleanup(int[] actorSerials) {
     if (actorSerials != null) {
       for (int actorSerial : actorSerials) {
         SECTOR_ALIVE.remove(actorSerial);

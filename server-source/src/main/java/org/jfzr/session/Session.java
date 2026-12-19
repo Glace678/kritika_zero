@@ -315,11 +315,12 @@ public final class Session {
     }
   }
 
-  /** 仅本房间事件循环在原战斗锁内终止到期脚本对象，保留其他序号与真实击杀队列。 */
+  /** 仅接收房间已核验且正在同步提交的到期清理，不产生击杀队列。 */
   public boolean expireScriptObject(org.jfzr.world.stage.StageObjectPermit permit) {
     var room = stageRoom;
-    if (permit == null || !channel.eventLoop().inEventLoop() || !Thread.holdsLock(room.combat())
-        || !permit.authorizes(this) || room != stageRoom || questDeadSerials.contains(permit.serial())) {
+    if (permit == null || channel == null || !channel.eventLoop().inEventLoop()
+        || !permit.authorizes(this) || room != stageRoom || questDeadSerials.contains(permit.serial())
+        || !room.combat().consumeScriptedRetirement(this, permit)) {
       return false;
     }
     return questNpcs.remove(permit.serial(), permit.npc());

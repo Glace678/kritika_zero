@@ -129,7 +129,7 @@ public final class StageWaveRuntime {
     invalidate();
     String run = session.dungeonRunId();
     if (session.characterId() <= 0 || session.playerSerial() == 0 || run == null || run.isBlank()
-        || session.villageEntry() || session.stageRoom().combat().tower() != null) {
+        || session.villageEntry() || session.stageRoom().combat().hasTower()) {
       return;
     }
     var stage = catalog.stage(session.currentStage());
@@ -210,7 +210,7 @@ public final class StageWaveRuntime {
       return false;
     }
     var combat = session.stageRoom().combat();
-    return combat.tower() == null && !combat.settlementDone() && combat.playerSerial() == bound.player();
+    return !combat.hasTower() && !combat.settlementDone() && combat.playerSerial() == bound.player();
   }
 
   /** 只允许房间内已验证的业务事件触发，客户端布尔位不能进入此入口。 */

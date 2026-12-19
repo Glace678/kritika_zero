@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<NpcList>
+  <item type="Apple::Sdb::Npc">
+    <Id type="wstring" value="AuthoredTimerGuide"/>
+    <RaceId type="wstring" value="Destructibleobject"/>
+    <AiScript type="wstring" value="AI_Object"/>
+    <Ignorable type="bool" value="true"/>
+  </item>
+</NpcList>
