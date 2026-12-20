@@ -8,6 +8,7 @@ package org.jfzr.economy;
 import java.nio.file.Path;
 import java.sql.*;
 import java.util.*;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
 import org.w3c.dom.Element;
@@ -320,8 +321,17 @@ public final class RepairAndOptionService {
             }
           }
 
+          recordOrdinaryRepair(connection, owner, fee, wallet, selected);
           return new Repair(wallet, fee, List.copyOf(changed));
         });
+  }
+
+  private void recordOrdinaryRepair(
+      Connection connection, long owner, int fee, long wallet, Long selected) throws SQLException {
+    if (selected == null && fee > 0 && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
+      var journal = new UnifiedGameLedgerRepository(connection, 0xD1E1, null);
+      journal.consume(owner, "repair", "GOLD", 0, fee, wallet);
+    }
   }
 
   /**
