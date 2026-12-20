@@ -13,6 +13,10 @@ import java.sql.DriverManager;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.dao.QuestRulesDao.Value;
 
 public final class BossDropSourceInspector {
@@ -21,23 +25,177 @@ public final class BossDropSourceInspector {
   private BossDropSourceInspector() {}
 
   public static void main(String[] args) throws Exception {
-    require(args.length == 6 || (args.length == 7 && "--json".equals(args[6])),
-        "Usage: <Common/Database> <approved-catalog> <stage> <difficulty> <boss> <item> [--json]");
+    boolean reverse = args.length == 4 && "--item".equals(args[2]);
+    require(reverse || args.length == 6 || (args.length == 7 && "--json".equals(args[6])),
+        "Expected resource root and catalogue, then <stage> <difficulty> <boss> <item> [--json] or --item <item>");
     Path root = Path.of(args[0]).toRealPath();
     Path catalog = Path.of(args[1]).toAbsolutePath().normalize();
     require(catalog.equals(catalog.toRealPath()) && Files.isRegularFile(catalog)
         && Files.size(catalog) == 151207936 && APPROVED.equals(digest(catalog)),
         "expected reviewed empty catalogue");
-    for (String key : List.of(args[2], args[3], args[4], args[5])) {
-      require(key.matches("[A-Za-z0-9_]{1,128}") && !List.of("Gold", "DropNothing").contains(key),
-          "use exact authored identifiers");
+    for (String key : reverse ? List.of(args[3]) : List.of(args[2], args[3], args[4], args[5])) {
+      require(validKey(key), "use exact authored identifiers");
     }
     try (var database = DriverManager.getConnection("jdbc:sqlite:" + catalog.toUri() + "?mode=ro&immutable=1");
         var statement = database.createStatement()) {
       statement.execute("PRAGMA query_only=ON");
       statement.execute("PRAGMA trusted_schema=OFF");
-      inspect(database, root, args[2], args[3], args[4], args[5], args.length == 7);
+      if (reverse) {
+        reverse(database, root, args[3]);
+      } else {
+        inspect(database, root, args[2], args[3], args[4], args[5], args.length == 7);
+      }
     }
+  }
+
+  private record Policy(String source, Value value) {}
+  private record Hit(String stage, String difficulty, String boss, String file) {
+    String json() {
+      return """
+          {"stageId":"%s","difficulty":"%s","npcId":"%s","dropSource":"%s"}
+          """.formatted(stage, difficulty, boss, file).strip();
+    }
+  }
+
+  private static void reverse(Connection db, Path root, String item) throws Exception {
+    String itemPath = source(db, "SELECT src_file FROM ItemInfo WHERE Id=?", item);
+    require(validItemPath(itemPath), "unsupported static item source path");
+    Value master = read(db, root, "DBList.xml").child("DatabaseList");
+    var policies = activePolicies(db, root, master, item);
+    var eligible = verifiedBosses(db, root, master, policies);
+    var stages = registry(db, root, master, "StageListFilePath", "StageList");
+    require(stages.size() <= 1024, "registered stage list exceeds the reverse query bound");
+    var hits = new ArrayList<Hit>();
+    Set<String> seen = new HashSet<>();
+    int skippedFiles = 0;
+    for (String path : stages.stream().distinct().sorted().toList()) {
+      String file = relative(path);
+      if (!availableStage(db, root, file)) {
+        skippedFiles++;
+        continue;
+      }
+      for (Value stage : read(db, root, file).child("Stage").children()) {
+        String id = stage.value("Id");
+        if (validKey(id) && seeStage(db, id, file) && seen.add(id)) {
+          collect(stage, id, item, eligible, hits);
+        }
+      }
+    }
+    printReverse(item, itemPath, hits, seen.size(), skippedFiles);
+  }
+
+  private static boolean availableStage(Connection db, Path root, String file) throws Exception {
+    if (!Files.isRegularFile(root.resolve(file))) {
+      return false;
+    }
+    try (var query = db.prepareStatement("SELECT 1 FROM sdb_source_import_state WHERE source_file=?")) {
+      query.setString(1, file);
+      try (var row = query.executeQuery()) {
+        return row.next();
+      }
+    }
+  }
+
+  private static boolean seeStage(Connection db, String id, String file) throws Exception {
+    try (var query = db.prepareStatement("SELECT src_file FROM StageInfo WHERE Id=?")) {
+      query.setString(1, id);
+      try (var row = query.executeQuery()) {
+        return row.next() && file.equals(row.getString(1)) && !row.next();
+      }
+    }
+  }
+
+  private static Map<String, Policy> activePolicies(Connection db, Path root, Value master, String item)
+      throws Exception {
+    Map<String, Policy> result = new HashMap<>();
+    Set<String> duplicate = new HashSet<>();
+    for (String path : registry(db, root, master, "NpcDropInfoListFilePath", "NpcDropInfoList")) {
+      String file = relative(path);
+      for (Value row : read(db, root, file).child("NpcDropInfos").children()) {
+        String id = row.value("Id");
+        if (result.putIfAbsent(id, new Policy(file, row)) != null) {
+          duplicate.add(id);
+        }
+      }
+    }
+    result.keySet().removeAll(duplicate);
+    result.entrySet().removeIf(entry -> !directCandidate(entry.getValue(), item));
+    return result;
+  }
+
+  private static boolean directCandidate(Policy policy, String item) {
+    if (!validItemPath(policy.source()) || !policy.source().endsWith("_CN.xml")) {
+      return false;
+    }
+    return MonsterLootDao.hasDirectNpcItem(policy.value().child("ItemDropInfo"), item)
+        || policy.value().child("ItemDropInfoByStageDifficulty").children().stream()
+            .anyMatch(value -> MonsterLootDao.hasDirectNpcItem(value, item));
+  }
+
+  private static Map<String, Policy> verifiedBosses(Connection db, Path root, Value master,
+      Map<String, Policy> policies) throws Exception {
+    Map<String, Policy> result = new HashMap<>();
+    var roster = Set.copyOf(registry(db, root, master, "NpcListFilePath", "NpcList"));
+    Set<String> verified = new HashSet<>();
+    try (var query = db.prepareStatement("SELECT src_file, Rank FROM Npc WHERE Id=?")) {
+      for (var entry : policies.entrySet()) {
+        query.setString(1, entry.getKey());
+        try (var row = query.executeQuery()) {
+          if (!row.next()) {
+            continue;
+          }
+          String file = row.getString(1);
+          if (!"BOSS".equals(row.getString(2)) || row.next() || !roster.contains("/Database/" + file)) {
+            continue;
+          }
+          if (verified.add(file)) {
+            read(db, root, file);
+          }
+          result.put(entry.getKey(), entry.getValue());
+        }
+      }
+    }
+    return result;
+  }
+
+  private static void collect(Value stage, String id, String item, Map<String, Policy> policies, List<Hit> hits) {
+    var difficulty = stage.child("DifficultyInfos").children().stream().map(row -> row.value("key"))
+        .filter(BossDropSourceInspector::validKey).distinct().sorted().toList();
+    var actors = stage.child("Sectors").children().stream()
+        .flatMap(sector -> sector.child("PopInfos").children().stream())
+        .map(row -> row.value("NpcId")).filter(BossDropSourceInspector::validKey).distinct().sorted().toList();
+    for (String boss : actors) {
+      Policy policy = policies.get(boss);
+      if (policy != null) {
+        appendMatches(id, item, boss, policy, difficulty, hits);
+      }
+    }
+  }
+
+  private static void appendMatches(String id, String item, String boss, Policy policy, List<String> difficulty,
+      List<Hit> hits) {
+    for (String key : difficulty) {
+      if (MonsterLootDao.hasDirectNpcItem(MonsterLootDao.npcItemPolicy(policy.value(), key), item)) {
+        hits.add(new Hit(id, key, boss, policy.source()));
+      }
+    }
+  }
+
+  private static void printReverse(String item, String itemPath, List<Hit> hits, int stages, int skipped) {
+    var rows = hits.stream().map(Hit::json).collect(java.util.stream.Collectors.joining(","));
+    System.out.printf("""
+        {"schema":"zenith.boss-drop-search.v2","scope":"static-explicit-NPC-item-list-only",
+        "catalogSha256":"%s","itemId":"%s","itemSource":"%s","stagesInspected":%d,"stageFilesUnavailable":%d,
+        "coverageComplete":false,"probabilityVerified":false,"pickupVerified":false,"entries":[%s]}%n
+        """, APPROVED, item, itemPath, stages, skipped, rows);
+  }
+
+  private static boolean validKey(String key) {
+    return key.matches("[A-Za-z0-9_]{1,128}") && !List.of("Gold", "DropNothing").contains(key);
+  }
+
+  private static boolean validItemPath(String path) {
+    return path.matches("Item/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+[.]xml");
   }
 
   private static void inspect(Connection db, Path root, String stage, String difficulty, String boss, String item,
