@@ -422,9 +422,20 @@ public final class RepairAndOptionService {
               SOURCE,
               currentGear.id,
               owner);
+          if (tab != null) {
+            recordIdentifyGold(connection, owner, fee, wallet);
+          }
           return new Identification(
               wallet, currentGear.id, currentGear.worn, rolled, List.copyOf(consumed));
         });
+  }
+
+  private void recordIdentifyGold(Connection connection, long owner, int fee, long wallet)
+      throws SQLException {
+    if (fee > 0 && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
+      var journal = new UnifiedGameLedgerRepository(connection, 0x2845, null);
+      journal.consume(owner, "identify", "GOLD", 0, fee, wallet);
+    }
   }
 
   private record IdentificationBase(String flag, String known, Map<String, Double> stats) {}
