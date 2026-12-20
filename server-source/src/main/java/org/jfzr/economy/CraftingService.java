@@ -10,6 +10,7 @@ import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.FeatureDb;
 import static org.jfzr.economy.SdbEconomyXml.*;
 
@@ -36,6 +37,14 @@ public final class CraftingService {
   private final int maxCount;
 
   public CraftingService(Database db, Path resource) throws Exception {
+    this(db, resource, true);
+  }
+
+  static CraftingService forGameplay(Database db, Path resource) throws Exception {
+    return new CraftingService(db, resource, false);
+  }
+
+  private CraftingService(Database db, Path resource, boolean requireFullCatalog) throws Exception {
     this.db = db;
     Path root = resource.resolve("Common/Database");
     var general =
@@ -50,7 +59,9 @@ public final class CraftingService {
       throw new IllegalArgumentException("Missing craft catalog");
     }
 
-    verifyRecipeItems(db, recipes);
+    if (requireFullCatalog) {
+      verifyRecipeItems(db, recipes);
+    }
     book = Map.copyOf(recipes);
   }
 
@@ -149,6 +160,34 @@ public final class CraftingService {
     }
   }
 
+  private static boolean verifySelectedRecipe(Connection connection, Recipe recipe)
+      throws SQLException {
+    try (var definition = connection.prepareStatement(
+        """
+        SELECT COUNT(*), COUNT(m.tab_value), COALESCE(SUM(m.scope='ROLE'),0), MIN(i.InventoryTab)
+        FROM ItemInfo i LEFT JOIN inventory_tab_map m
+          ON m.code=i.InventoryTab AND m.code<>'PENDING'
+        WHERE i.Id=?
+        """)) {
+      String outputTab = verifySelectedItem(definition, recipe.output);
+      for (String material : recipe.materials.keySet()) {
+        verifySelectedItem(definition, material);
+      }
+      return "EQUIPMENT_TAB".equals(outputTab);
+    }
+  }
+
+  private static String verifySelectedItem(PreparedStatement definition, String item)
+      throws SQLException {
+    definition.setString(1, item);
+    try (var rows = definition.executeQuery()) {
+      if (!rows.next() || rows.getInt(1) != 1 || rows.getInt(2) != 1 || rows.getInt(3) != 1) {
+        throw new IllegalArgumentException("Unavailable craft definition: " + item);
+      }
+      return rows.getString(4);
+    }
+  }
+
   public int recipeCount() {
     return book.size();
   }
@@ -224,6 +263,7 @@ public final class CraftingService {
             throw new IllegalArgumentException("Not eligible for this recipe");
           }
 
+          boolean equipment = verifySelectedRecipe(connection, recipe);
           int output = Math.multiplyExact(recipe.count, count),
               fee = Math.multiplyExact(recipe.gold, count);
           long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
@@ -253,23 +293,40 @@ public final class CraftingService {
           }
           // Check slots AFTER consumed stacks free their slots, still within the same reservation.
           var grants = RewardInventory.give(connection, owner, recipe.output, output);
-          for (var grant : grants) {
-            // The existing inventory allocator has already initialized the unique serial, grade and
-            // max durability.
-            // Fixed base/initial options are read from the template by EquipmentDao; do not roll
-            // unidentified loot.
-            var row = grant.item();
-            if (grant.added() == 1 && row.count() == 1) {
-              EconomyTransaction.change(
-                  connection,
-                  "UPDATE character_inventory SET enhance_level=(SELECT CAST(COALESCE(NULLIF(EquipInfo_InitialEnhanceLevel,''),NULLIF(EnhanceInfo_InitialEnhanceLevel,''),'0') AS INTEGER) FROM ItemInfo WHERE row_id=?) WHERE id=? AND character_id=? AND EXISTS(SELECT 1 FROM ItemInfo WHERE row_id=? AND InventoryTab='EQUIPMENT_TAB')",
-                  row.itemRowId(),
-                  row.id(),
-                  owner,
-                  row.itemRowId());
-            }
+          if (equipment) {
+            initializeEquipment(connection, owner, grants);
           }
+          recordGold(connection, owner, fee, wallet);
           return new Result(wallet, fee, List.copyOf(spent), List.copyOf(grants));
         });
+  }
+
+  private static void initializeEquipment(
+      Connection connection, long owner, List<FeatureDb.InventoryChange> grants)
+      throws SQLException {
+    for (var grant : grants) {
+      // The existing inventory allocator has already initialized the unique serial, grade and
+      // max durability.
+      // Fixed base/initial options are read from the template by EquipmentDao; do not roll
+      // unidentified loot.
+      var row = grant.item();
+      if (grant.added() == 1 && row.count() == 1) {
+        EconomyTransaction.change(
+            connection,
+            "UPDATE character_inventory SET enhance_level=(SELECT CAST(COALESCE(NULLIF(EquipInfo_InitialEnhanceLevel,''),NULLIF(EnhanceInfo_InitialEnhanceLevel,''),'0') AS INTEGER) FROM ItemInfo WHERE row_id=?) WHERE id=? AND character_id=? AND EXISTS(SELECT 1 FROM ItemInfo WHERE row_id=? AND InventoryTab='EQUIPMENT_TAB')",
+            row.itemRowId(),
+            row.id(),
+            owner,
+            row.itemRowId());
+      }
+    }
+  }
+
+  private void recordGold(Connection connection, long owner, int fee, long wallet)
+      throws SQLException {
+    if (fee > 0 && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
+      var ledger = new UnifiedGameLedgerRepository(connection, 0xE4E4, null);
+      ledger.consume(owner, "craft", "GOLD", 0, fee, wallet);
+    }
   }
 }

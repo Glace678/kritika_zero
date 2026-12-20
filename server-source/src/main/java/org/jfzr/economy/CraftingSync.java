@@ -23,7 +23,7 @@ public final class CraftingSync {
     var craftingService = CRAFT.get(gameContext);
     if (craftingService == null) {
       craftingService =
-          new CraftingService(
+          CraftingService.forGameplay(
               gameContext.database(), Path.of(gameContext.config().effectiveResourceRoot()));
       CRAFT.put(gameContext, craftingService);
     }
