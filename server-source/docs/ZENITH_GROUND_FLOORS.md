@@ -100,3 +100,19 @@ python -B server-source/tools/test_zenith_pet_catalog_sources.py \
   --seed "$APPROVED_EMPTY_STATIC_SEED" --binary "$STATIC_SDB/ItemList.db" \
   --database-root "$ORIGINAL_RESOURCE/Common/Database"
 ```
+
+## 普通宠物币来源：已核实配方，但未开启类型 2
+
+同版 `GetDisassembleOutputId.lua` 对 PET_TAB 有专用路径，
+原 `ItemDisassemblyInfo_CN.xml` 和标准零玩家 SQL 都能找到唯一
+`PetCoin_Base`，产出 2 枚 `Token_PetCoin_01_ACBind`。
+原材料属 `PET_MATERIAL_TAB`。现有真实库存映射只核到宠物与食物页，
+尚无同版正常库存对照可以证明材料页的原生数值。通用枚举和商城
+类目不是证据；奖励分配必须有实际映射。因此未放开类型 2，
+未送宠物币、未验证原版开票或实际玩家宠物。
+
+原版领养表是一组 134 个不同宠物奖励，当前空库的物品主键均唯一，
+需要 20 个同款宠物币；按文本十进制相加，权重合计为 1.00072。
+没有对应原版抽取归一规则或本地正常金币商店的代币来源，未归一、
+未用假金币成本或普通客户端请求值接出宠物。领养、宠物分解、
+主动施放/房间效果仍分别验收。

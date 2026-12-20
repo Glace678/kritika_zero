@@ -82,7 +82,7 @@ public final class TownShopSync {
       long wallet = actor.gold();
       List<FeatureDb.InventoryChange> add = List.of();
       int units = 0;
-      TownStackSaleJournal.Sale partial = null;
+      Sale sale = null;
       if (buy) {
         Purchase purchase =
             purchaseOffer(
@@ -91,9 +91,8 @@ public final class TownShopSync {
         add = purchase.additions();
         units = purchase.units();
       } else {
-        Sale sale = sellInventorySlot(connection, db, id, vendor, a, b, n, wallet);
+        sale = sellInventorySlot(connection, db, id, vendor, a, b, n, wallet);
         wallet = sale.gold();
-        partial = sale.partial();
       }
       try (var updateGameCharacter =
           connection.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
@@ -108,8 +107,8 @@ public final class TownShopSync {
         TownPurchaseJournal.record(connection,
             new TownPurchaseJournal.Receipt(id, actor.gold(), wallet, actor.dia(), units, add));
       }
-      if (partial != null) {
-        partial.record(connection, actor.gold(), wallet, actor.dia());
+      if (sale != null && sale.partial() != null) {
+        sale.partial().record(connection, sale.ticket(), vendor, actor.gold(), wallet, actor.dia());
       }
       tx.execute("COMMIT");
       return new Result(wallet, add, a, b);
@@ -228,7 +227,7 @@ public final class TownShopSync {
     }
   }
 
-  private record Sale(long gold, TownStackSaleJournal.Sale partial) {}
+  private record Sale(long gold, TownStackSaleJournal.Sale partial, long ticket) {}
 
   private static Sale sellInventorySlot(
       Connection connection, Database db, long id, String vendor, int a, int b, int n, long wallet)
@@ -283,7 +282,7 @@ public final class TownShopSync {
 
         updateSoldInventory(connection, id, n, instance, count);
         MerchantRecoveryVault.settle(connection, recovery, sale, wallet);
-        return new Sale(wallet, partial);
+        return new Sale(wallet, partial, sale);
       }
     }
   }

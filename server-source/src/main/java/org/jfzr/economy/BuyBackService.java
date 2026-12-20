@@ -9,6 +9,7 @@ import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.economy.zenith.TownStackSaleJournal;
 import org.jfzr.util.SlotKey;
 
 /**
@@ -123,14 +124,28 @@ public final class BuyBackService {
           if (linked != null) {
             return snapshot.capture(connection, linked);
           }
+          var journal = trackedPartial(connection, owner, vendor, ticket, sale);
           checkLimits(connection, owner, ticket, sale.count());
           int slot = selectDestinationSlot(connection, owner, sale.tab(), sale.preferred());
           long wallet = EconomyTransaction.gold(connection, owner, -sale.price());
           Serial serial = restoredSerial(connection, sale);
           restoreInventory(connection, owner, ticket, sale, slot, serial);
           long instance = finalizeSale(connection, owner, vendor, ticket, sale.misses());
+          if (journal != null) {
+            journal.record(connection, instance, sale.tab(), slot, wallet);
+          }
           return snapshot.capture(connection, new Restored(instance, sale.tab(), slot, wallet));
         });
+  }
+
+  private TownStackSaleJournal.Repurchase trackedPartial(
+      Connection connection, long owner, String vendor, long ticket, Sale sale) throws SQLException {
+    if (sale.full()) {
+      return null;
+    }
+    long parent = (sale.serialHi() << 32) | (sale.serialLo() & 0xffffffffL);
+    var lot = new TownStackSaleJournal.Lot(owner, vendor, ticket, parent, sale.item(), sale.count(), sale.price());
+    return TownStackSaleJournal.tracked(connection, db, lot);
   }
 
   private record Sale(
