@@ -15,6 +15,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import org.jfzr.data.Database;
+import org.jfzr.economy.zenith.GuildGoldJournal;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 
 public final class GuildDao {
   private final Database db;
@@ -454,6 +456,9 @@ public final class GuildDao {
 
               GuildDao.Guild localGuild = find(connection, 0L, createKey);
               insertMember(connection, createId, localGuild, "MASTER");
+              if (db.solo().enabled() && UnifiedGameLedgerRepository.enabled() && localNumber > 0) {
+                GuildGoldJournal.record(connection, createId, localGuild.oid(), identifier, localNumber);
+              }
               return new GuildDao.Change(0, localGuild, createId, true);
             }
           }
