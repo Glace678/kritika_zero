@@ -65,7 +65,7 @@ public final class EquipmentActionDao {
     }
   }
 
-  private static EquipmentActionCodec.Request ownedRequest(
+  static EquipmentActionCodec.Request ownedRequest(
       Connection connection, long character, PairSlot target) throws Exception {
     String sql = """
         SELECT i.slot_index FROM character_inventory i
@@ -99,7 +99,7 @@ public final class EquipmentActionDao {
     }
   }
 
-  private Change apply(
+  Change apply(
       Connection connection, EquipmentActionCodec.Request request, long changeId, boolean enabled)
       throws Exception {
     String text;
