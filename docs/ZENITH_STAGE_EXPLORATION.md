@@ -28,3 +28,9 @@ and native-gate overlap refusal. That Java check is not a native game, physics,
 TCP, original terrain/coordinate, hidden reward, or GV-07–12 result. No original
 assets are needed or included. Live enablement still requires authorized supported
 terrain geometry and coordinate registration plus a shared reviewed game consumer.
+
+## 独立的首方地图网格预览
+
+客户端工坊可选择已有 SHA 绑定的首方地图并读取 CHD 静态网格。不依赖服务器路由放行，
+也不使用预览摆件设定碰撞、出生点、传送门、掉落权限或原版地图资源。
+它不是这个服务端的地图资源认证。预览机制和复跑范围见客户端 `tools/P14_PRACTICE_SEASON.md`。
