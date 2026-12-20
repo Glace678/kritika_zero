@@ -2186,41 +2186,40 @@ public final class QuestRuntimeDao {
       QuestRulesDao.Value currentValue,
       Map lookup)
       throws Exception {
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<FeatureDb.InventoryChange>();
     ArrayList currentEntries = new ArrayList();
 
     int currentNumber =
         registerRewardEvent(
             currentConnection, mutateId, mutateKey, currentText, currentCycle, inputMutateKey);
+    boolean journaled = !inputEnabled && !enabled && currentNumber > 0
+        && db.solo().enabled() && UnifiedGameLedgerRepository.enabled();
+    QuestGoldJournal.FixedItem fixed = null;
+    if (journaled && inputMutateKey.isBlank()) {
+      fixed = QuestGoldJournal.beforeFixed(currentConnection, mutateId, currentValue);
+    }
     QuestGrant grant =
         currentNumber == 0
             ? new QuestGrant(null, null, currentRole.gold())
             : applyConfiguredQuestReward(
-                currentConnection,
-                mutateId,
-                mutateKey,
-                inputMutateKey,
-                enabled,
-                inputEnabled,
-                currentRule,
-                currentRole,
-                currentText,
-                currentCycle,
-                currentValue,
-                lookup,
-                entries,
-                currentEntries);
+                currentConnection, mutateId, mutateKey, inputMutateKey, enabled, inputEnabled,
+                currentRule, currentRole, currentText, currentCycle, currentValue, lookup,
+                entries, currentEntries);
 
+    if (!currentEntries.isEmpty() || grant.currentGold() < currentRole.gold()) {
+      // 背包可能消耗规则隐式绑定的任务掉落，不把混合变动视作纯发放。
+      fixed = null;
+    }
     if (!inputEnabled) {
       archiveCompletedQuest(currentConnection, mutateId, mutateKey, inputMutateKey, enabled);
     } else {
       refresh(currentConnection, mutateId, currentRule);
     }
 
-    if (!inputEnabled && !enabled && currentNumber > 0 && grant.currentGold() > currentRole.gold()
-        && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
-      QuestGoldJournal.record(currentConnection, new QuestGoldJournal.Receipt(
-          mutateId, mutateKey, currentCycle, currentRole.gold(), grant.currentGold()));
+    if (journaled && (grant.currentGold() > currentRole.gold() || fixed != null)) {
+      var receipt = new QuestGoldJournal.Receipt(
+          mutateId, mutateKey, currentCycle, currentRole.gold(), grant.currentGold());
+      QuestGoldJournal.record(currentConnection, receipt, fixed, entries);
     }
 
     currentStatement.execute("COMMIT");
