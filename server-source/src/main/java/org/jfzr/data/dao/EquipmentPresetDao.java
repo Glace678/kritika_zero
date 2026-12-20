@@ -21,7 +21,7 @@ public final class EquipmentPresetDao {
   private static final String FEATURE = "jfzr.p14.ordinaryEquipmentPresets";
   private static final String SELECT_WORN = """
       SELECT m.slot_index,t.tab_value,e.instance_id,i.id,i.stack_count,
-          i.item_serial,i.item_serial_hi
+          i.item_serial,i.item_serial_hi,m.slot,i.item_id
       FROM equipment_slot_map m
       JOIN inventory_tab_map t ON t.code=m.inventory_tab
       LEFT JOIN character_equipment e ON e.character_id=? AND e.slot=m.slot
@@ -43,7 +43,11 @@ public final class EquipmentPresetDao {
 
   public record Slot(int slot, long uid) {}
 
-  private record Worn(int slot, int tab, long uid) {}
+  enum PreviewAction { KEEP, EQUIP, CLEAR, MISSING }
+
+  record PreviewRow(String slot, String current, String desired, PreviewAction action) {}
+
+  private record Worn(int slot, int tab, long uid, String name, String item) {}
 
   /** Replace one preset with exactly the currently worn ordinary instances. */
   public List<Slot> save(Owner owner, int preset) throws Exception {
@@ -79,9 +83,63 @@ public final class EquipmentPresetDao {
     if (!db.solo().enabled() || !Boolean.getBoolean(FEATURE)) {
       throw new IllegalStateException("Ordinary equipment presets are disabled");
     }
+    validateSelection(owner, preset);
+  }
+
+  private static void validateSelection(Owner owner, int preset) {
     if (owner.account() <= 0 || owner.character() <= 0 || preset < 1 || preset > SLOT_COUNT) {
       throw new IllegalArgumentException("Invalid character or equipment preset");
     }
+  }
+
+  /** 从已停服的只读连接查看已保存预设；不模拟包容量或后续写事务。 */
+  static List<PreviewRow> previewOffline(Connection connection, Owner owner, int preset) throws Exception {
+    validateSelection(owner, preset);
+    requireOwner(connection, owner);
+    requirePreset(connection, owner.character(), preset);
+    var target = saved(connection, owner.character(), preset);
+    var current = worn(connection, owner.character());
+    validateTargetSlots(current, target);
+    var preview = new ArrayList<PreviewRow>();
+    for (var item : current) {
+      preview.add(previewSlot(connection, owner.character(), item, target.getOrDefault(item.slot(), 0L)));
+    }
+    return List.copyOf(preview);
+  }
+
+  private static PreviewRow previewSlot(Connection connection, long character, Worn item, long target)
+      throws Exception {
+    if (target == item.uid()) {
+      return new PreviewRow(item.name(), item.item(), item.item(), PreviewAction.KEEP);
+    }
+    if (target == 0L) {
+      return new PreviewRow(item.name(), item.item(), null, PreviewAction.CLEAR);
+    }
+    try {
+      EquipmentActionDao.ownedRequest(
+          connection, character, new EquipmentActionDao.PairSlot(item.slot(), target));
+    } catch (IllegalArgumentException unavailable) {
+      return new PreviewRow(item.name(), item.item(), null, PreviewAction.MISSING);
+    }
+    String sql = """
+        SELECT i.item_id FROM character_inventory i
+        WHERE i.character_id=? AND i.equipped=0
+          AND (i.item_serial & 4294967295)=? AND (i.item_serial_hi & 4294967295)=?
+        """;
+    try (var read = connection.prepareStatement(sql)) {
+      read.setLong(1, character);
+      read.setLong(2, target & 0xffffffffL);
+      read.setLong(3, target >>> 32);
+      try (var rows = read.executeQuery()) {
+        if (rows.next() && rows.getString(1) != null && !rows.getString(1).isEmpty()) {
+          String itemId = rows.getString(1);
+          if (!rows.next()) {
+            return new PreviewRow(item.name(), item.item(), itemId, PreviewAction.EQUIP);
+          }
+        }
+      }
+    }
+    return new PreviewRow(item.name(), item.item(), null, PreviewAction.MISSING);
   }
 
   private static void requireOwner(Connection connection, Owner owner) throws SQLException {
@@ -108,7 +166,7 @@ public final class EquipmentPresetDao {
           if (uid != 0L && !uids.add(uid)) {
             throw new IllegalStateException("Worn equipment has a duplicate UID");
           }
-          result.add(new Worn(rows.getInt(1), rows.getInt(2), uid));
+          result.add(new Worn(rows.getInt(1), rows.getInt(2), uid, rows.getString(8), rows.getString(9)));
         }
       }
       if (result.isEmpty()) {
@@ -225,11 +283,15 @@ public final class EquipmentPresetDao {
     stmt.setInt(2, preset);
   }
 
-  private ArrayList<EquipmentActionDao.Change> changeOccupied(
-      Connection connection, long character, List<Worn> current, Map<Integer, Long> target) throws Exception {
+  private static void validateTargetSlots(List<Worn> current, Map<Integer, Long> target) {
     if (!current.stream().map(Worn::slot).toList().containsAll(target.keySet())) {
       throw new IllegalArgumentException("Saved equipment slot is no longer available");
     }
+  }
+
+  private ArrayList<EquipmentActionDao.Change> changeOccupied(
+      Connection connection, long character, List<Worn> current, Map<Integer, Long> target) throws Exception {
+    validateTargetSlots(current, target);
     var result = new ArrayList<EquipmentActionDao.Change>();
     for (var item : current) {
       Long uid = target.get(item.slot());
