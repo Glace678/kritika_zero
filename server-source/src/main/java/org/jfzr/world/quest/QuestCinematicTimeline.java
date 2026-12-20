@@ -1,7 +1,7 @@
 // 【模块职责】把双源一致的任务触发和简中剧本变为工坊字幕时间轴，不发布游戏帧。
 // 【上游入口与下游输出】QuestCatalogInspector 的私有控制台读取精确事件，构建可手动逐行的时间轴。
 // 【线程模型与不变量】取不变的静态快照；返回后不触碰玩家、任务、奖励或游戏会话。
-// 【安全修改指南】只接受原正时长与单字幕槽；禁止猜重叠/移除语义，不把预览当原版播放。
+// 【安全修改指南】定时路径仅接受单槽；手动阅读仅显示原始元数据，不猜重叠或移除语义。
 
 package org.jfzr.world.quest;
 
@@ -18,7 +18,11 @@ public final class QuestCinematicTimeline {
 
   private QuestCinematicTimeline() {}
 
-  record ReadingCue(int lane, long authoredDurationMs, String speaker, String text) {}
+  record ReadingCue(int lane, float authoredSeconds, List<Integer> removals, String speaker, String text) {
+    ReadingCue {
+      removals = List.copyOf(removals);
+    }
+  }
 
   public record Subtitle(long startMs, long endMs, String speaker, String text) {}
 
@@ -58,17 +62,17 @@ public final class QuestCinematicTimeline {
   static List<ReadingCue> readingCues(QuestSceneIndex index, QuestLocalePreview localized,
       Event event, String profession, String script) throws Exception {
     var scriptLines = index.preview(event, script);
-    require(scriptLines.size() == 4, "Unexpected dialogue count");
+    require(!scriptLines.isEmpty() && scriptLines.size() <= MAX_CUES,
+        "Unavailable or excessive reading sequence");
     var translations = translations(localized, event, script, profession, scriptLines);
     var result = new ArrayList<ReadingCue>();
     for (int ordinal = 0; ordinal < scriptLines.size(); ordinal++) {
       var line = scriptLines.get(ordinal);
-      long duration = Math.round(line.seconds() * 1000.0);
-      int lane = (ordinal % 2 == 0) ? 1 : 3;
-      require(line.position() == lane && duration == 4000 && line.removals().isEmpty(),
-          "Unexpected authored reading sequence");
+      require(line.seconds() <= MAX_DURATION_MS / 1000.0 && line.removals().size() <= MAX_CUES,
+          "Excessive authored reading metadata");
       var translation = translations.get(ordinal);
-      result.add(new ReadingCue(lane, duration, translation.speaker(), translation.text()));
+      result.add(new ReadingCue(line.position(), line.seconds(), line.removals(),
+          translation.speaker(), translation.text()));
     }
     return List.copyOf(result);
   }
