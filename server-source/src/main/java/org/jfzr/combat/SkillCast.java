@@ -539,7 +539,9 @@ public final class SkillCast {
       // Explicit projectile XML is authoritative when present. Otherwise, legacy SkillIds may
       // point exclusively to conditional variants, even when their count matches AttackNum.
       if (projectile.isEmpty()) {
-        appendDatabaseProjectiles(connection, definition.id, projectile);
+        if (!appendDatabaseProjectiles(connection, definition.id, projectile)) {
+          return null;
+        }
         if (launches != null
             && launches.useBase(db, root, connection, clientSession, definition, lv, projectile)) {
           // The named direct shot is neutral. Leave the base skill's per-contact rate untouched.
@@ -554,7 +556,7 @@ public final class SkillCast {
     return new Learned(lv, clock, null);
   }
 
-  private static void appendDatabaseProjectiles(
+  private static boolean appendDatabaseProjectiles(
       Connection connection, String skillId, List<Double> projectile) throws SQLException {
     try (PreparedStatement q2 =
         connection.prepareStatement(
@@ -565,6 +567,24 @@ public final class SkillCast {
           projectile.add(rs.getDouble(1));
         }
       }
+      return true;
+    } catch (SQLException failure) {
+      if (failure.getErrorCode() != org.sqlite.SQLiteErrorCode.SQLITE_ERROR.code
+          || hasLegacyProjectileColumns(connection)) {
+        throw failure;
+      }
+      return reject("missing legacy projectile definitions");
+    }
+  }
+
+  private static boolean hasLegacyProjectileColumns(Connection connection) throws SQLException {
+    try (var check = connection.prepareStatement(
+        """
+        SELECT count(*) FROM pragma_table_info('Projectile')
+        WHERE lower(name) IN ('attackpowerrate','skillids','src_file','_ordinal','row_id')
+        """);
+        var rows = check.executeQuery()) {
+      return rows.next() && rows.getInt(1) == 5;
     }
   }
 
