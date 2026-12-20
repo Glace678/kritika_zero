@@ -1,6 +1,6 @@
 // 【模块职责】维护普通角色邮件、里程碑及附件领取。
 // 【上游入口与下游输出】MailSync 调用，按角色访问 track2_mail，领取后返回钱包和物品变化。
-// 【线程模型与不变量】普通发送、附件领取和里程碑金币双录分别在各自事务内提交。
+// 【线程模型与不变量】普通发送和领取分别与自己的金币账本分录、里程碑记录在同一事务提交。
 // 【安全修改指南（供人类与轻量 AI 阅读）】测试重复领取、错误角色和背包满，勿将打开邮件等同领取。
 
 package org.jfzr.economy;
@@ -10,6 +10,7 @@ import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.zenith.MilestoneMailJournal;
+import org.jfzr.economy.zenith.OrdinaryMailJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.FeatureDb;
 
@@ -177,6 +178,7 @@ public final class MailService {
             throw new IllegalArgumentException("Mail is no longer claimable");
           }
 
+          String escrow = OrdinaryMailJournal.bookedEscrow(inputConnection, owner, mail);
           boolean milestone = db.solo().enabled() && UnifiedGameLedgerRepository.enabled()
               && mail.gold() > 0 && matchesMilestone(inputConnection, owner, mail);
           long before = milestone ? EconomyTransaction.wallet(inputConnection, owner) : 0;
@@ -193,6 +195,9 @@ public final class MailService {
             var receipt = new MilestoneMailJournal.Receipt(
                 owner, mail.id(), mail.gold(), before, gold, mail.item(), mail.count(), held);
             MilestoneMailJournal.record(inputConnection, receipt, grants);
+          }
+          if (escrow != null) {
+            OrdinaryMailJournal.claimed(inputConnection, owner, mail, escrow, gold);
           }
           return new Claim(gold, List.copyOf(grants));
         });
@@ -248,7 +253,10 @@ public final class MailService {
             throw new IllegalArgumentException("Invalid ordinary mail recipient");
           }
           long wallet = EconomyTransaction.gold(connection, sender, -((long) gold));
-          insertMail(connection, recipient, title, content, gold, "", 0);
+          long id = insertMail(connection, recipient, title, content, gold, "", 0);
+          if (gold > 0 && UnifiedGameLedgerRepository.enabled()) {
+            OrdinaryMailJournal.sent(connection, sender, recipient, id, gold, wallet);
+          }
           return wallet;
         });
   }
