@@ -49,3 +49,13 @@ The Linux PTY smoke used only an authored test sentence: clear at approximately 
 and once again after a separate ordinary Ctrl+C trial. The results retained only timing and the
 count of screen restorations. These terminal checks do not independently reverify native dialogue,
 multi-lane timing, Windows, or full GV-87.
+
+### Positive run with the original single-lane inputs
+
+The reviewed archive supplied the actual QuestList, CinematicDialogInfo and SubMissionInfo SDB tables.
+On a zero-player source projection, an isolated fixture role at the appropriate level took the normal
+Isnard-to-Vinsharin task handoff through the real local Netty application path. It produced one metadata
+cue. The production inspector then verified the original XML, binary and zh-Hans inputs and showed the
+single cue through a private terminal. The measured display time was 4006 ms and the screen restored
+once; the process exited 0. The transcript was not kept or shared. This was not a test of the stock game
+client, of TCP quest delivery, or of multi-lane rendering; it does not certify full GV-87.
