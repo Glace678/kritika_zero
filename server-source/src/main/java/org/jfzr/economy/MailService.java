@@ -9,6 +9,7 @@ import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.zenith.MilestoneMailJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.FeatureDb;
 
@@ -35,8 +36,6 @@ public final class MailService {
           new Gift(10, "成长补给", 300, 2),
           new Gift(30, "冒险者补给", 900, 4));
   private static final String MILESTONE_CONTENT = "这是本地单人冒险的里程碑补给。";
-  // Ordinary native mail claim, not the mailbox list or read operation.
-  private static final int CLAIM_OPCODE = 0x3096;
   private static final String STONE = "Event_Bind_EnhanceStone";
   private final Database db;
 
@@ -181,13 +180,19 @@ public final class MailService {
           boolean milestone = db.solo().enabled() && UnifiedGameLedgerRepository.enabled()
               && mail.gold() > 0 && matchesMilestone(inputConnection, owner, mail);
           long before = milestone ? EconomyTransaction.wallet(inputConnection, owner) : 0;
+          long held = -1;
+          if (milestone) {
+            held = MilestoneMailJournal.beforeAttachment(inputConnection, owner, mail.item());
+          }
           long gold = EconomyTransaction.gold(inputConnection, owner, mail.gold());
           List<FeatureDb.InventoryChange> grants =
               mail.count() == 0
                   ? List.of()
                   : RewardInventory.give(inputConnection, owner, mail.item(), mail.count());
           if (milestone) {
-            recordMilestoneGold(inputConnection, owner, mail, before, gold);
+            var receipt = new MilestoneMailJournal.Receipt(
+                owner, mail.id(), mail.gold(), before, gold, mail.item(), mail.count(), held);
+            MilestoneMailJournal.record(inputConnection, receipt, grants);
           }
           return new Claim(gold, List.copyOf(grants));
         });
@@ -216,16 +221,6 @@ public final class MailService {
         return false;
       }
     }
-  }
-
-  private static void recordMilestoneGold(
-      Connection connection, long owner, Message mail, long before, long after) throws SQLException {
-    long delta = Math.subtractExact(after, before);
-    if (delta != mail.gold() || delta <= 0) {
-      throw new SQLException("Unbalanced milestone mail gold");
-    }
-    var ledger = new UnifiedGameLedgerRepository(connection, CLAIM_OPCODE, "mail:milestone:gold:" + mail.id());
-    ledger.grant(owner, "milestone_mail", "GOLD", 0, delta, after);
   }
 
   /** Ordinary game mail; called with the server-verified character, never an id from the packet. */
