@@ -25,10 +25,11 @@ final class QuestTimelineConsole {
     }
     if (args.length > 0 && "play-single-cinematic".equals(args[0])) {
       requireTerminal(console);
-      if (args.length != 9 || !"zh-Hans".equals(args[8])) {
+      if ((args.length != 9 && args.length != 10) || !"zh-Hans".equals(args[8])) {
         throw new IllegalArgumentException("Expected the private recorded cinematic inputs");
       }
-      var cue = QuestCinematicRecording.selection(Path.of(args[7]));
+      String quest = args.length == 10 ? args[9] : null;
+      var cue = QuestCinematicRecording.selection(Path.of(args[7]), quest);
       if (!timedRoute(cue)) {
         throw new IllegalArgumentException("Only reviewed single cinematics are supported");
       }
