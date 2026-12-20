@@ -1118,13 +1118,7 @@ public final class MonsterLootDao {
       value2 = currentValue;
     }
 
-    QuestRulesDao.Value value3 = value2.child("ItemDropInfo");
-
-    for (QuestRulesDao.Value value4 : value2.child("ItemDropInfoByStageDifficulty").children()) {
-      if (Arrays.asList(value4.value("DifficultyRange").split("[|, ]+")).contains(localDeathKey)) {
-        value3 = value4;
-      }
-    }
+    QuestRulesDao.Value value3 = npcItemPolicy(value2, localDeathKey);
 
     if (value3.value("DropByType").equals("BY_NPC_ITEM_LIST")) {
       this.npcList(connection, value3, currentEntries, currentNumber, currentValue);
@@ -1164,6 +1158,23 @@ public final class MonsterLootDao {
       this.categoryDrops(
           connection, members, currentEntries, inputDeathKey, currentNumber, currentValue);
     }
+  }
+
+  static QuestRulesDao.Value npcItemPolicy(QuestRulesDao.Value source, String difficulty) {
+    QuestRulesDao.Value selected = source.child("ItemDropInfo");
+    for (QuestRulesDao.Value variant : source.child("ItemDropInfoByStageDifficulty").children()) {
+      if (Arrays.asList(variant.value("DifficultyRange").split("[|, ]+")).contains(difficulty)) {
+        selected = variant;
+      }
+    }
+    return selected;
+  }
+
+  static boolean hasDirectNpcItem(QuestRulesDao.Value policy, String item) {
+    return policy.value("DropByType").equals("BY_NPC_ITEM_LIST")
+        && number(policy.value("ItemDropCount"), 1.0) > 0.0
+        && policy.child("Items").children().stream().anyMatch(row -> item.equals(row.value("Id"))
+            && number(row.value("Probability"), 0.0) > 0.0);
   }
 
   private static QuestRulesDao.Value readConfiguredDropRule(

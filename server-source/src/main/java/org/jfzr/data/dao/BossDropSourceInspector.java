@@ -1,0 +1,144 @@
+// 【模块职责】只读查询已审核静态资料中显式关卡领主直接物品来源。
+// 【上游入口与下游输出】本机命令接收静态目录和关卡／难度／领主／物品；只输出来源元数据。
+// 【线程模型与不变量】离线核验，使用原版静态表与生产难度覆盖规则，不打开存档。
+// 【安全修改指南】不合并分类、泛等级或随机池，不据权重估计实际掉率。
+package org.jfzr.data.dao;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import org.jfzr.data.dao.QuestRulesDao.Value;
+
+public final class BossDropSourceInspector {
+  private static final String APPROVED = "8190daa3c526925b9b60be9544ca0968419a3b236e8b2c8e43464814108ef56e";
+
+  private BossDropSourceInspector() {}
+
+  public static void main(String[] args) throws Exception {
+    require(args.length == 6,
+        "Usage: <Common/Database> <approved-catalog> <stage> <difficulty> <boss> <item>");
+    Path root = Path.of(args[0]).toRealPath();
+    Path catalog = Path.of(args[1]).toAbsolutePath().normalize();
+    require(catalog.equals(catalog.toRealPath()) && Files.isRegularFile(catalog)
+        && Files.size(catalog) == 151207936 && APPROVED.equals(digest(catalog)),
+        "expected reviewed empty catalogue");
+    for (String key : List.of(args[2], args[3], args[4], args[5])) {
+      require(key.matches("[A-Za-z0-9_]{1,128}") && !List.of("Gold", "DropNothing").contains(key),
+          "use exact authored identifiers");
+    }
+    try (var database = DriverManager.getConnection("jdbc:sqlite:" + catalog.toUri() + "?mode=ro&immutable=1");
+        var statement = database.createStatement()) {
+      statement.execute("PRAGMA query_only=ON");
+      statement.execute("PRAGMA trusted_schema=OFF");
+      inspect(database, root, args[2], args[3], args[4], args[5]);
+    }
+  }
+
+  private static void inspect(Connection db, Path root, String stage, String difficulty, String boss, String item)
+      throws Exception {
+    Value master = read(db, root, "DBList.xml").child("DatabaseList");
+    String stageFile = source(db, "SELECT src_file FROM StageInfo WHERE Id=?", stage);
+    String npcFile = source(db,
+        "SELECT CASE WHEN Rank='BOSS' THEN src_file ELSE '' END FROM Npc WHERE Id=?", boss);
+    require(!npcFile.isBlank(), "NPC does not have exact BOSS rank");
+    read(db, root, npcFile);
+    String itemFile = source(db, "SELECT src_file FROM ItemInfo WHERE Id=?", item);
+    require(registry(db, root, master, "StageListFilePath", "StageList")
+        .contains("/Database/" + stageFile)
+        && registry(db, root, master, "NpcListFilePath", "NpcList").contains("/Database/" + npcFile),
+        "stage or boss is not enabled in original registries");
+    Value authoredStage = exact(read(db, root, stageFile).child("Stage"), stage);
+    require(bossPlacement(authoredStage, boss), "boss is not an explicit authored placement in this stage");
+    require(authoredStage.child("DifficultyInfos").children().stream()
+        .anyMatch(row -> difficulty.equals(row.value("key"))),
+        "difficulty is not explicitly authored in this stage");
+    String provenance = directFrom(db, root, master, difficulty, boss, item);
+    System.out.printf("stage=%s difficulty=%s rank=BOSS boss=%s item=%s directSource=%s itemSource=%s%n",
+        stage, difficulty, boss, item, provenance, itemFile);
+    System.out.println("scope=static-explicit-NPC-item-list-only"
+        + " probabilityUnverified=true pickupUnverified=true");
+  }
+
+  private static boolean bossPlacement(Value stage, String boss) {
+    return stage.child("Sectors").children().stream()
+        .flatMap(sector -> sector.child("PopInfos").children().stream())
+        .anyMatch(row -> boss.equals(row.value("NpcId")));
+  }
+
+  private static String directFrom(Connection db, Path root, Value master, String difficulty, String boss,
+      String item) throws Exception {
+    List<String> hits = new ArrayList<>();
+    for (String path : registry(db, root, master, "NpcDropInfoListFilePath", "NpcDropInfoList")) {
+      String relative = relative(path);
+      Value rows = read(db, root, relative).child("NpcDropInfos");
+      for (Value entry : rows.children()) {
+        if (boss.equals(entry.value("Id"))) {
+          require(MonsterLootDao.hasDirectNpcItem(MonsterLootDao.npcItemPolicy(entry, difficulty), item),
+              "no verified direct NPC-item-list source for that item and difficulty");
+          hits.add(relative);
+        }
+      }
+    }
+    require(hits.size() == 1 && hits.getFirst().endsWith("_CN.xml"), "no unique active CN direct NPC source");
+    return hits.getFirst();
+  }
+
+  private static Value exact(Value container, String id) {
+    var rows = container.children().stream().filter(row -> id.equals(row.value("Id"))).toList();
+    require(rows.size() == 1, "expected a unique authored stage");
+    return rows.getFirst();
+  }
+
+  private static List<String> registry(Connection db, Path root, Value master, String key, String list)
+      throws Exception {
+    Value registry = read(db, root, relative(master.value(key))).child(list);
+    require(!registry.empty(), "missing original resource registry");
+    return registry.strings();
+  }
+
+  private static String relative(String path) {
+    require(path.startsWith("/Database/"), "bad resource registry path");
+    return path.substring("/Database/".length());
+  }
+
+  private static Value read(Connection db, Path root, String relative) throws Exception {
+    Path path = root.resolve(relative).normalize();
+    require(path.startsWith(root) && path.equals(path.toRealPath()) && Files.isRegularFile(path)
+        && Files.size(path) <= 16 * 1024 * 1024, "expected an approved static XML file");
+    String expected = source(db, "SELECT sha256 FROM sdb_source_import_state WHERE source_file=?", relative);
+    require(expected.equals(digest(path)), "runtime XML differs from reviewed static source");
+    return QuestRulesDao.read(QuestRulesDao.document(path).getDocumentElement());
+  }
+
+  private static String source(Connection db, String sql, String key) throws Exception {
+    try (var query = db.prepareStatement(sql)) {
+      query.setString(1, key);
+      try (var rows = query.executeQuery()) {
+        require(rows.next(), "missing exact static row");
+        String result = rows.getString(1);
+        require(!rows.next(), "ambiguous static row");
+        return result;
+      }
+    }
+  }
+
+  private static String digest(Path path) throws Exception {
+    var hash = MessageDigest.getInstance("SHA-256");
+    try (var stream = new DigestInputStream(Files.newInputStream(path), hash)) {
+      stream.transferTo(java.io.OutputStream.nullOutputStream());
+    }
+    return HexFormat.of().formatHex(hash.digest());
+  }
+
+  private static void require(boolean value, String message) {
+    if (!value) {
+      throw new IllegalArgumentException(message);
+    }
+  }
+}
