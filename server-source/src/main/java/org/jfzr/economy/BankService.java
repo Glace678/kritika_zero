@@ -252,7 +252,9 @@ public final class BankService {
               nextBank,
               owner,
               category);
-          return new GoldTransfer(nextWallet, nextBank);
+          var balances = new GoldTransfer(nextWallet, nextBank);
+          postBankGold(connection, characterId, owner, category, amount, balances, true);
+          return balances;
         });
   }
 
@@ -279,8 +281,32 @@ public final class BankService {
               nextBank,
               owner,
               category);
-          return new GoldTransfer(nextWallet, nextBank);
+          var balances = new GoldTransfer(nextWallet, nextBank);
+          postBankGold(connection, characterId, owner, category, amount, balances, false);
+          return balances;
         });
+  }
+
+  private void postBankGold(
+      Connection connection, long character, long owner, int category, long amount,
+      GoldTransfer balances, boolean deposit) throws SQLException {
+    // The native request is unsigned 32-bit. Leave non-native direct calls outside this audit.
+    if (!db.solo().enabled() || !UnifiedGameLedgerRepository.enabled() || amount > 0xFFFFFFFFL) {
+      return;
+    }
+    String wallet = UnifiedGameLedgerRepository.player(character);
+    String bank = "bank:" + (category == 0 ? "character:" : "account:") + owner + ":" + category;
+    var ledger = new UnifiedGameLedgerRepository(connection, deposit ? 0xA1F5 : 0xBD4D, null);
+    String source = deposit ? wallet : bank;
+    String sink = deposit ? bank : wallet;
+    long sourceFinal = deposit ? balances.walletGold() : balances.bankGold();
+    long sinkFinal = deposit ? balances.bankGold() : balances.walletGold();
+    long remaining = amount;
+    while (remaining > 0) {
+      long units = Math.min(remaining, Integer.MAX_VALUE);
+      remaining -= units;
+      ledger.transfer(source, sink, "GOLD", 0, units, sourceFinal + remaining, sinkFinal - remaining);
+    }
   }
 
   public DepositResult putItem(
