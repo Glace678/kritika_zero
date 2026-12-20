@@ -34,3 +34,12 @@ terrain geometry and coordinate registration plus a shared reviewed game consume
 客户端工坊可选择已有 SHA 绑定的首方地图并读取 CHD 静态网格。不依赖服务器路由放行，
 也不使用预览摆件设定碰撞、出生点、传送门、掉落权限或原版地图资源。
 它不是这个服务端的地图资源认证。预览机制和复跑范围见客户端 `tools/P14_PRACTICE_SEASON.md`。
+
+## 第一方地面布局的交互步行
+
+客户端的 `explore-layout walk` 可直接消费同一份固定摘要的 ASCII TSV。
+每行输入 N/E/S/W（Q 结束），输出获准相邻格的两端格心及公共边中点，坐标为毫米；
+只有双向同层邻接才允许移动。含作者内部开口的布局须再显式指定
+`--enable-author-exploration`。一份作者图的实际运行里，默认 80→81 关闭，
+显式授权后可往返；86→87 的守门仍关闭，89 向外的尝试不改位置。
+这是本地栅格消费者，不是原版运动、服务器授权、地形拓扑全验收或改变在线门。
