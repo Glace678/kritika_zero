@@ -15,6 +15,19 @@ final class QuestTimelineConsole {
   private QuestTimelineConsole() {}
 
   static boolean handle(String[] args, Console console, PrintStream report) throws Exception {
+    if (args.length > 0 && "play-single-cinematic".equals(args[0])) {
+      requireTerminal(console);
+      if (args.length != 9 || !"zh-Hans".equals(args[8])) {
+        throw new IllegalArgumentException("Expected the private recorded cinematic inputs");
+      }
+      var cue = QuestCinematicRecording.selection(Path.of(args[7]));
+      if (!"Information_001_Uh".equals(cue.quest()) || !"CD_Ep02Stage03_004".equals(cue.script())
+          || !"F_WARRIOR".equals(cue.profession())) {
+        throw new IllegalArgumentException("Only the reviewed single cinematic is supported");
+      }
+      playSingle(console, timeline(recordedArgs(args, cue)));
+      return true;
+    }
     if (args.length == 9 && ("check-recorded-cinematic".equals(args[0])
         || "view-recorded-cinematic".equals(args[0]))) {
       var cue = QuestCinematicRecording.selection(Path.of(args[7]));
@@ -110,6 +123,82 @@ final class QuestTimelineConsole {
     var event = new Event(args[7], When.valueOf(args[8]), empty(args[9]), empty(args[10]),
         empty(args[11]), empty(args[12]));
     return QuestCinematicTimeline.project(snapshot, localized, event, args[13], args[14]);
+  }
+
+  private static void requireTerminal(Console console) {
+    String terminal = System.getenv("TERM");
+    if (console == null || terminal == null || !terminal.matches("(xterm|screen|tmux)(-[A-Za-z0-9]+)*")) {
+      throw new IllegalArgumentException("Playback requires a private compatible interactive terminal");
+    }
+  }
+
+  static void playSingle(Console console, QuestCinematicTimeline.Timeline timeline)
+      throws InterruptedException {
+    requireTerminal(console);
+    if (!"Information_001_Uh".equals(timeline.quest()) || !"CD_Ep02Stage03_004".equals(timeline.script())
+        || !"zh-Hans".equals(timeline.language()) || timeline.subtitles().size() != 1) {
+      throw new IllegalArgumentException("Unsupported single cinematic");
+    }
+    var cue = timeline.subtitles().getFirst();
+    if (cue.startMs() != 0 || cue.endMs() != 4000 || !safeTerminalText(cue.speaker())
+        || !safeTerminalText(cue.text())) {
+      throw new IllegalArgumentException("Unsupported cue timing or terminal text");
+    }
+    var screen = new PrivateScreen(console);
+    var cleanup = new Thread(screen::close, "clear-private-cinematic");
+    Runtime runtime = Runtime.getRuntime();
+    runtime.addShutdownHook(cleanup);
+    try {
+      if (screen.open(cue)) {
+        Thread.sleep(cue.endMs());
+      }
+    } finally {
+      screen.close();
+      removeCleanup(runtime, cleanup);
+    }
+  }
+
+  private static void removeCleanup(Runtime runtime, Thread cleanup) {
+    try {
+      runtime.removeShutdownHook(cleanup);
+    } catch (IllegalStateException shuttingDown) {
+      // The cleanup hook is already pending.
+    }
+  }
+
+  private static boolean safeTerminalText(String text) {
+    return text.codePoints().noneMatch(Character::isISOControl);
+  }
+
+  private static final class PrivateScreen {
+    private final Console console;
+    private boolean opened;
+    private boolean closed;
+
+    PrivateScreen(Console console) {
+      this.console = console;
+    }
+
+    synchronized boolean open(QuestCinematicTimeline.Subtitle cue) {
+      if (opened || closed) {
+        return false;
+      }
+      opened = true;
+      console.printf("\033[?1049h\033[2J\033[H%s%n%s%n", cue.speaker(), cue.text());
+      console.flush();
+      return true;
+    }
+
+    synchronized void close() {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      if (opened) {
+        console.printf("\033[2J\033[H\033[?1049l");
+        console.flush();
+      }
+    }
   }
 
   private static String empty(String text) {

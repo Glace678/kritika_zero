@@ -34,3 +34,18 @@ The isolated smoke uses the known closed empty catalog projection and two local
 Netty channels, normal game application calls and an independent read-only CLI.
 It does not exercise the retail client, native cinematic or skip packets, or real
 player state. Do not count it as full GV-87.
+
+## Timed single-lane terminal mode
+
+Replace `view-recorded-cinematic` with `play-single-cinematic` and keep exactly the same private source
+and recording operands. Only the confirmed `Information_001_Uh / CD_Ep02Stage03_004` event and its
+single 0–4000 ms cue enter this timing mode. It requires a compatible private interactive terminal,
+uses the alternate screen, and restores it once when playback ends or is interrupted.
+Do not use a recorded remote terminal. Metadata checks and manual reading remain available.
+The mode does not expose an HTTP endpoint or write a transcript. It does not time the four cues of the two-lane
+example or change game state, rewards, or the original client.
+
+The Linux PTY smoke used only an authored test sentence: clear at approximately 4 seconds,
+and once again after a separate ordinary Ctrl+C trial. The results retained only timing and the
+count of screen restorations. These terminal checks do not independently reverify native dialogue,
+multi-lane timing, Windows, or full GV-87.
