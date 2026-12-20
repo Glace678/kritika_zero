@@ -8,6 +8,7 @@ package org.jfzr.economy;
 import java.nio.file.Path;
 import java.sql.*;
 import java.util.*;
+import org.jfzr.economy.zenith.ReforgeCatalystJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
@@ -380,7 +381,11 @@ public final class RepairAndOptionService {
 
   public Identification identify(long owner, long instance, Long catalyst, long seed)
       throws Exception {
-    return identify(owner, instance, null, null, catalyst, seed);
+    return identify(owner, instance, null, null, catalyst, seed, false);
+  }
+
+  Identification reassignNative(long owner, long instance, long catalyst, long seed) throws Exception {
+    return identify(owner, instance, null, null, catalyst, seed, true);
   }
 
   public Identification identifyBag(long owner, int tab, int slot, long seed) throws Exception {
@@ -388,11 +393,11 @@ public final class RepairAndOptionService {
       throw new IllegalArgumentException("Invalid bag location");
     }
 
-    return identify(owner, 0L, tab, slot, null, seed);
+    return identify(owner, 0L, tab, slot, null, seed, false);
   }
 
   private Identification identify(
-      long owner, long instance, Integer tab, Integer slot, Long catalyst, long seed)
+      long owner, long instance, Integer tab, Integer slot, Long catalyst, long seed, boolean reassign)
       throws Exception {
     return EconomyTransaction.write(
         db,
@@ -405,7 +410,8 @@ public final class RepairAndOptionService {
           var consumed = new ArrayList<RewardInventory.Removed>();
           int fee = 0;
           if (good) {
-            useCatalyst(connection, owner, catalyst, consumed);
+            boolean journal = reassign && db.solo().enabled() && UnifiedGameLedgerRepository.enabled();
+            consumed.add(useCatalyst(connection, owner, catalyst, journal));
           } else {
             fee = chargeIdentifyMaterials(connection, owner, currentGear, consumed);
           }
@@ -523,8 +529,8 @@ public final class RepairAndOptionService {
     return rolled;
   }
 
-  private static void useCatalyst(
-      Connection connection, long owner, Long catalyst, List<RewardInventory.Removed> consumed)
+  private static RewardInventory.Removed useCatalyst(
+      Connection connection, long owner, long catalyst, boolean journal)
       throws SQLException {
     // Only the unrestricted single consumable family: no paid locks, choices, pet tables,
     // or level-restricted variants.
@@ -565,16 +571,28 @@ public final class RepairAndOptionService {
                     before.count() - 1,
                     false,
                     before.optionChoice());
-        EconomyTransaction.change(
-            connection,
-            after == null
-                ? "DELETE FROM character_inventory WHERE id=? AND character_id=?"
-                : "UPDATE character_inventory SET stack_count=stack_count-1 WHERE id=? AND character_id=?",
-            catalyst,
-            owner);
-        consumed.add(new RewardInventory.Removed(before, after));
+        return consumeCatalyst(connection, owner, before, after, journal);
       }
     }
+  }
+
+  private static RewardInventory.Removed consumeCatalyst(
+      Connection db, long owner, org.jfzr.feature.FeatureDb.InvRow before,
+      org.jfzr.feature.FeatureDb.InvRow after, boolean journal) throws SQLException {
+    ReforgeCatalystJournal proof = null;
+    if (journal) {
+      proof = ReforgeCatalystJournal.begin(db, owner, before);
+    }
+    String sql = after == null
+        ? "DELETE FROM character_inventory WHERE id=? AND character_id=?"
+        : "UPDATE character_inventory SET stack_count=stack_count-1 WHERE id=? AND character_id=?";
+    if (EconomyTransaction.change(db, sql, before.id(), owner) != 1) {
+      throw new SQLException("Reforge catalyst was not consumed");
+    }
+    if (proof != null) {
+      proof.consumed(db, after == null ? 0 : after.count());
+    }
+    return new RewardInventory.Removed(before, after);
   }
 
   private int chargeIdentifyMaterials(

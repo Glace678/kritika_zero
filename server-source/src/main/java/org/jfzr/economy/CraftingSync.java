@@ -169,6 +169,11 @@ public final class CraftingSync {
    * executes reidentify, publishes inventory/gold updates, and returns the updated InvRow for
    * 0x3234 RequestedItem.
    */
+  static FeatureDb.InvRow reassignNative(
+      GameContext game, Session session, int targetSlot, int catalystSlot) throws Exception {
+    return reforgeBag(game, session, 0, targetSlot, catalystSlot, null, true);
+  }
+
   public static FeatureDb.InvRow reidentifyBag(
       GameContext gameContext,
       Session clientSession,
@@ -177,6 +182,12 @@ public final class CraftingSync {
       Integer catalystSlot,
       String catalystItemId)
       throws Exception {
+    return reforgeBag(gameContext, clientSession, targetTab, targetSlot, catalystSlot, catalystItemId, false);
+  }
+
+  private static FeatureDb.InvRow reforgeBag(
+      GameContext gameContext, Session clientSession, int targetTab, int targetSlot, Integer catalystSlot,
+      String catalystItemId, boolean reassign) throws Exception {
     int owner = EconomySession.owner(gameContext, clientSession, true);
     var inv = new FeatureDb(gameContext.database()).inventory(owner);
     var target =
@@ -201,9 +212,11 @@ public final class CraftingSync {
             .findFirst()
             .orElseThrow(
                 () -> new IllegalArgumentException("Reidentify catalyst not found in bag"));
-    var result =
-        items(gameContext)
-            .identify(owner, target.id(), catalyst.id(), ThreadLocalRandom.current().nextLong());
+    var service = items(gameContext);
+    long seed = ThreadLocalRandom.current().nextLong();
+    var result = reassign
+        ? service.reassignNative(owner, target.id(), catalyst.id(), seed)
+        : service.identify(owner, target.id(), catalyst.id(), seed);
     publishIdentification(gameContext, clientSession, owner, result);
     return new FeatureDb(gameContext.database())
         .inventory(owner).stream()

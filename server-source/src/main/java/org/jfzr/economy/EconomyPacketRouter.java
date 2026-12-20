@@ -202,8 +202,7 @@ public final class EconomyPacketRouter {
   private static void handleReassign(
       GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
     var req = Phase8EconomyCodec.readReassignOption(packet);
-    CraftingSync.reidentifyBag(
-        ctx, clientSession, 0, req.targetItemSlotIndex(), req.useItemSlotIndex(), null);
+    CraftingSync.reassignNative(ctx, clientSession, req.targetItemSlotIndex(), req.useItemSlotIndex());
     if (EconomySession.same(clientSession, owner)) {
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reassignOptionResult(0));
     }

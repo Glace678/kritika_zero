@@ -1,0 +1,64 @@
+// 【模块职责】核对原生普通重铸实际消耗的一枚指定催化剂，并记入统一库存双录。
+// 【上游入口与下游输出】只接常规 0xCA0C 重铸的本地库存事务；取得分录及真实库存余量。
+// 【线程模型与不变量】真实非零物品序列、同一所属角色、数量精确减少一件；错误整笔回滚。
+// 【安全修改指南】不得用数据库行号充作序列；不记通用变体、锁词条或饰品选项。
+package org.jfzr.economy.zenith;
+
+import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import org.jfzr.feature.FeatureDb.InvRow;
+
+public final class ReforgeCatalystJournal {
+  private static final int REASSIGN = 0xCA0C;
+  private static final String ASSIGNED = """
+      SELECT (COALESCE(v.item_serial_hi,0)<<32)|(v.item_serial&4294967295)
+        FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
+       WHERE v.id=? AND v.character_id=? AND v.equipped=0 AND v.slot_index>=0 AND v.item_id=?
+      """;
+  private static final String HELD = """
+      SELECT coalesce(sum(stack_count),0) FROM character_inventory
+       WHERE character_id=? AND item_id=? AND equipped=0 AND slot_index>=0
+      """;
+
+  private final UnifiedGameLedgerRepository ledger;
+  private final long owner;
+  private final String item;
+  private final long uid;
+  private final int count;
+  private final long held;
+
+  private ReforgeCatalystJournal(UnifiedGameLedgerRepository ledger, long owner, InvRow row, long uid, long held) {
+    this.ledger = ledger;
+    this.owner = owner;
+    this.item = row.itemId();
+    this.uid = uid;
+    this.count = row.count();
+    this.held = held;
+  }
+
+  public static ReforgeCatalystJournal begin(Connection db, long owner, InvRow row) throws SQLException {
+    if (!StockIdentity.hasIdentityColumns(db)) {
+      throw new IllegalArgumentException("Missing assigned reforge catalyst identity");
+    }
+    long uid = scalar(db, ASSIGNED, row.id(), owner, row.itemId());
+    if (uid == 0) {
+      throw new IllegalArgumentException("Missing assigned reforge catalyst serial");
+    }
+    var ledger = new UnifiedGameLedgerRepository(db, REASSIGN, null);
+    if (StockIdentity.owned(db, owner, row.id()) != uid) {
+      throw new SQLException("Reforge catalyst identity diverged");
+    }
+    StockIdentity.assertStack(db, owner, uid, row.itemId(), row.count());
+    return new ReforgeCatalystJournal(ledger, owner, row, uid, scalar(db, HELD, owner, row.itemId()));
+  }
+
+  public void consumed(Connection db, int remaining) throws SQLException {
+    if (remaining != count - 1 || scalar(db, HELD, owner, item) != held - 1) {
+      throw new SQLException("Reforge catalyst stock did not fall by one");
+    }
+    StockIdentity.assertStack(db, owner, uid, item, remaining);
+    ledger.consume(owner, "reforge", UnifiedGameLedgerRepository.item(item), uid, 1, remaining);
+  }
+}
