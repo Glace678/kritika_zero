@@ -877,7 +877,7 @@ public final class BankService {
             throw new IllegalArgumentException("Bank already at max capacity");
           }
 
-          EconomyTransaction.gold(connection, characterId, -EXPAND_GOLD_COST);
+          long wallet = EconomyTransaction.gold(connection, characterId, -EXPAND_GOLD_COST);
           int nextCap = Math.min(MAX_CAPACITY, st.capacity() + EXPAND_STEP);
           EconomyTransaction.change(
               connection,
@@ -885,6 +885,10 @@ public final class BankService {
               nextCap,
               owner,
               category);
+          if (db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
+            var journal = new UnifiedGameLedgerRepository(connection, 0xE060, null);
+            journal.consume(characterId, "bank_expansion", "GOLD", 0, EXPAND_GOLD_COST, wallet);
+          }
           return new BankState(category, st.gold(), nextCap, st.totalItems());
         });
   }
