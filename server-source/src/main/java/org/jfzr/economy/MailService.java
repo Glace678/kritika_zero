@@ -1,6 +1,6 @@
 // 【模块职责】维护普通角色邮件、里程碑及附件领取。
 // 【上游入口与下游输出】MailSync 调用，按角色访问 track2_mail，领取后返回钱包和物品变化。
-// 【线程模型与不变量】普通发送的扣款和收件行同一事务；附件提交和领取标志须一致。
+// 【线程模型与不变量】普通发送、附件领取和里程碑金币双录分别在各自事务内提交。
 // 【安全修改指南（供人类与轻量 AI 阅读）】测试重复领取、错误角色和背包满，勿将打开邮件等同领取。
 
 package org.jfzr.economy;
@@ -9,6 +9,7 @@ import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.FeatureDb;
 
 /** Local mailbox storage. The ordinary send caller verifies the active game session. */
@@ -33,6 +34,9 @@ public final class MailService {
           new Gift(3, "初次通关补给", 90, 1),
           new Gift(10, "成长补给", 300, 2),
           new Gift(30, "冒险者补给", 900, 4));
+  private static final String MILESTONE_CONTENT = "这是本地单人冒险的里程碑补给。";
+  // Ordinary native mail claim, not the mailbox list or read operation.
+  private static final int CLAIM_OPCODE = 0x3096;
   private static final String STONE = "Event_Bind_EnhanceStone";
   private final Database db;
 
@@ -56,7 +60,7 @@ public final class MailService {
                 ON CONFLICT(owner,milestone) DO NOTHING""",
               currentGift.level,
               currentGift.title,
-              "这是本地单人冒险的里程碑补给。",
+              MILESTONE_CONTENT,
               currentGift.gold,
               STONE,
               currentGift.stones,
@@ -174,13 +178,54 @@ public final class MailService {
             throw new IllegalArgumentException("Mail is no longer claimable");
           }
 
+          boolean milestone = db.solo().enabled() && UnifiedGameLedgerRepository.enabled()
+              && mail.gold() > 0 && matchesMilestone(inputConnection, owner, mail);
+          long before = milestone ? EconomyTransaction.wallet(inputConnection, owner) : 0;
           long gold = EconomyTransaction.gold(inputConnection, owner, mail.gold());
           List<FeatureDb.InventoryChange> grants =
               mail.count() == 0
                   ? List.of()
                   : RewardInventory.give(inputConnection, owner, mail.item(), mail.count());
+          if (milestone) {
+            recordMilestoneGold(inputConnection, owner, mail, before, gold);
+          }
           return new Claim(gold, List.copyOf(grants));
         });
+  }
+
+  private static boolean matchesMilestone(Connection connection, long owner, Message mail)
+      throws SQLException {
+    if (!MILESTONE_CONTENT.equals(mail.content()) || !STONE.equals(mail.item())) {
+      return false;
+    }
+    String sql = "SELECT milestone FROM track2_mail WHERE owner=? AND id=? AND claimed=1 AND deleted=0";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      query.setLong(2, mail.id());
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        int level = rows.getInt(1);
+        for (Gift gift : GIFTS) {
+          if (gift.level() == level && gift.title().equals(mail.title())
+              && gift.gold() == mail.gold() && gift.stones() == mail.count()) {
+            return true;
+          }
+        }
+        return false;
+      }
+    }
+  }
+
+  private static void recordMilestoneGold(
+      Connection connection, long owner, Message mail, long before, long after) throws SQLException {
+    long delta = Math.subtractExact(after, before);
+    if (delta != mail.gold() || delta <= 0) {
+      throw new SQLException("Unbalanced milestone mail gold");
+    }
+    var ledger = new UnifiedGameLedgerRepository(connection, CLAIM_OPCODE, "mail:milestone:gold:" + mail.id());
+    ledger.grant(owner, "milestone_mail", "GOLD", 0, delta, after);
   }
 
   /** Ordinary game mail; called with the server-verified character, never an id from the packet. */
