@@ -38,6 +38,9 @@ public final class FeatureSchema {
     try (Connection connection = database.open();
         WriteTxn tx = new WriteTxn(connection)) {
       createTables(connection);
+      if (nativeAvatarBag(database)) {
+        seedNativeAvatarBag(connection);
+      }
       Phase3Gear.schema(connection);
       SoloGuildProgress.schema(connection);
       Phase3Gear.revisions(connection);
@@ -325,6 +328,20 @@ public final class FeatureSchema {
         insertFeatureState.setString(2, source);
         insertFeatureState.executeUpdate();
       }
+    }
+  }
+
+  static boolean nativeAvatarBag(Database database) {
+    return database.solo().enabled() && Boolean.getBoolean("jfzr.p14.nativeAvatarBag");
+  }
+
+  static void seedNativeAvatarBag(Connection connection) throws Exception {
+    try (var sql = connection.createStatement()) {
+      sql.execute("""
+          INSERT INTO inventory_tab_map(tab_value,scope,code,name_cn,evidence)
+          SELECT 4,'AVATAR','AVATAR_TAB','时装背包','同版原生双向页签表'
+          WHERE NOT EXISTS(SELECT 1 FROM inventory_tab_map WHERE tab_value=4 OR code='AVATAR_TAB')
+          """);
     }
   }
 

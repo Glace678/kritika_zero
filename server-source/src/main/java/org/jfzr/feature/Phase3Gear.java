@@ -310,7 +310,8 @@ public final class Phase3Gear {
     }
   }
 
-  private static int ownedBagTab(Connection connection, String bag, int tab) throws SQLException {
+  private static int ownedBagTab(Connection connection, String bag, int tab, boolean nativeAvatar)
+      throws SQLException {
     int bt;
     try (var findInventoryTabMap =
         connection.prepareStatement(
@@ -322,9 +323,24 @@ public final class Phase3Gear {
           throw new IllegalArgumentException("Absent inventory tab");
         }
         bt = rows.getInt(1);
+        if (nativeAvatar && (bt != 4 || rows.next())) {
+          throw new IllegalArgumentException("Conflicting native wardrobe bag tab");
+        }
       }
     }
+    if (nativeAvatar) {
+      verifyNativeAvatarMapping(connection);
+    }
     return bt;
+  }
+
+  private static void verifyNativeAvatarMapping(Connection db) throws SQLException {
+    try (var sql = db.createStatement();
+        var rows = sql.executeQuery("SELECT count(*) FROM inventory_tab_map WHERE code='AVATAR_TAB'")) {
+      if (!rows.next() || rows.getInt(1) != 1) {
+        throw new IllegalArgumentException("Ambiguous native wardrobe bag tab");
+      }
+    }
   }
 
   public static Change change(
@@ -337,7 +353,7 @@ public final class Phase3Gear {
 
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
-      int bt = ownedBagTab(connection, bag, tab);
+      int bt = ownedBagTab(connection, bag, tab, tab != 3 && FeatureSchema.nativeAvatarBag(db));
       int bs = req.inventorySlot();
       if (bs < 0 || bs >= InventoryCapacityDao.capacity(connection, cid, bt)) {
         throw new IllegalArgumentException("Inventory capacity exceeded");
