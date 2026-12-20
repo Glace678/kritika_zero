@@ -86,7 +86,7 @@ public final class EquipmentPresetDao {
     validateSelection(owner, preset);
   }
 
-  private static void validateSelection(Owner owner, int preset) {
+  static void validateSelection(Owner owner, int preset) {
     if (owner.account() <= 0 || owner.character() <= 0 || preset < 1 || preset > SLOT_COUNT) {
       throw new IllegalArgumentException("Invalid character or equipment preset");
     }
@@ -142,7 +142,7 @@ public final class EquipmentPresetDao {
     return new PreviewRow(item.name(), item.item(), null, PreviewAction.MISSING);
   }
 
-  private static void requireOwner(Connection connection, Owner owner) throws SQLException {
+  static void requireOwner(Connection connection, Owner owner) throws SQLException {
     String sql = "SELECT 1 FROM game_character WHERE account_id=? AND id=? AND delete_at IS NULL";
     try (var check = connection.prepareStatement(sql)) {
       check.setLong(1, owner.account());

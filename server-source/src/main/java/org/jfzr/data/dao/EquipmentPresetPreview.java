@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.List;
@@ -47,25 +48,35 @@ public final class EquipmentPresetPreview {
       Path input, EquipmentPresetDao.Owner owner, int preset) throws Exception {
     Path path = input.toAbsolutePath().normalize();
     var before = snapshot(path);
-    var url = "jdbc:sqlite:" + path.toUri().toASCIIString() + "?mode=ro&immutable=1";
     List<EquipmentPresetDao.PreviewRow> rows;
-    var config = new SQLiteConfig();
-    config.setReadOnly(true);
-    try (var connection = DriverManager.getConnection(url, config.toProperties())) {
-      if (!connection.isReadOnly()) {
-        throw new SQLException("Expected SQLite read-only mode");
-      }
+    try (var connection = openReadOnly(path)) {
       rows = EquipmentPresetDao.previewOffline(connection, owner, preset);
     }
-    var after = snapshot(path);
+    checkUnchanged(path, before);
+    return rows;
+  }
+
+  static Connection openReadOnly(Path path) throws SQLException {
+    var url = "jdbc:sqlite:" + path.toUri().toASCIIString() + "?mode=ro&immutable=1";
+    var config = new SQLiteConfig();
+    config.setReadOnly(true);
+    var connection = DriverManager.getConnection(url, config.toProperties());
+    if (connection.isReadOnly()) {
+      return connection;
+    }
+    connection.close();
+    throw new SQLException("Expected SQLite read-only mode");
+  }
+
+  static void checkUnchanged(Path file, BasicFileAttributes before) throws IOException {
+    var after = snapshot(file);
     if (before.size() != after.size() || !before.lastModifiedTime().equals(after.lastModifiedTime())
         || !Objects.equals(before.fileKey(), after.fileKey())) {
       throw new IllegalStateException("Offline database changed");
     }
-    return rows;
   }
 
-  private static BasicFileAttributes snapshot(Path file) throws IOException {
+  static BasicFileAttributes snapshot(Path file) throws IOException {
     if (!file.equals(file.toRealPath()) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
       throw new IllegalArgumentException("Expected a regular local SQLite file");
     }

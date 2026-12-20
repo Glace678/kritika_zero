@@ -21,8 +21,8 @@ public final class BossDropSourceInspector {
   private BossDropSourceInspector() {}
 
   public static void main(String[] args) throws Exception {
-    require(args.length == 6,
-        "Usage: <Common/Database> <approved-catalog> <stage> <difficulty> <boss> <item>");
+    require(args.length == 6 || (args.length == 7 && "--json".equals(args[6])),
+        "Usage: <Common/Database> <approved-catalog> <stage> <difficulty> <boss> <item> [--json]");
     Path root = Path.of(args[0]).toRealPath();
     Path catalog = Path.of(args[1]).toAbsolutePath().normalize();
     require(catalog.equals(catalog.toRealPath()) && Files.isRegularFile(catalog)
@@ -36,12 +36,12 @@ public final class BossDropSourceInspector {
         var statement = database.createStatement()) {
       statement.execute("PRAGMA query_only=ON");
       statement.execute("PRAGMA trusted_schema=OFF");
-      inspect(database, root, args[2], args[3], args[4], args[5]);
+      inspect(database, root, args[2], args[3], args[4], args[5], args.length == 7);
     }
   }
 
-  private static void inspect(Connection db, Path root, String stage, String difficulty, String boss, String item)
-      throws Exception {
+  private static void inspect(Connection db, Path root, String stage, String difficulty, String boss, String item,
+      boolean json) throws Exception {
     Value master = read(db, root, "DBList.xml").child("DatabaseList");
     String stageFile = source(db, "SELECT src_file FROM StageInfo WHERE Id=?", stage);
     String npcFile = source(db,
@@ -59,10 +59,28 @@ public final class BossDropSourceInspector {
         .anyMatch(row -> difficulty.equals(row.value("key"))),
         "difficulty is not explicitly authored in this stage");
     String provenance = directFrom(db, root, master, difficulty, boss, item);
+    if (json) {
+      printJson(stage, difficulty, boss, item, provenance, itemFile);
+      return;
+    }
     System.out.printf("stage=%s difficulty=%s rank=BOSS boss=%s item=%s directSource=%s itemSource=%s%n",
         stage, difficulty, boss, item, provenance, itemFile);
     System.out.println("scope=static-explicit-NPC-item-list-only"
         + " probabilityUnverified=true pickupUnverified=true");
+  }
+
+  private static void printJson(String stage, String difficulty, String boss, String item,
+      String rulePath, String itemPath) {
+    for (String path : List.of(rulePath, itemPath)) {
+      require(path.matches("Item/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+[.]xml"),
+          "unsupported relative source filename in JSON report");
+    }
+    System.out.printf("""
+        {"schema":"zenith.boss-drop-source.v1","scope":"static-explicit-NPC-item-list-only",
+        "catalogSha256":"%s","stageId":"%s","difficulty":"%s","rank":"BOSS",
+        "npcId":"%s","itemId":"%s","dropSource":"%s","itemSource":"%s",
+        "probabilityVerified":false,"pickupVerified":false}%n
+        """, APPROVED, stage, difficulty, boss, item, rulePath, itemPath);
   }
 
   private static boolean bossPlacement(Value stage, String boss) {
