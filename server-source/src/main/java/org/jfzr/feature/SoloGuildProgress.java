@@ -20,6 +20,24 @@ public final class SoloGuildProgress {
     return CATALOGS.get(database);
   }
 
+  /** Attach the same authored rule catalogue without replaying migrations or writes. */
+  public static void attachSnapshotCatalog(Database database, java.nio.file.Path root)
+      throws Exception {
+    if (!database.isReadOnlySnapshot()) {
+      throw new IllegalArgumentException("Expected a stopped read-only database");
+    }
+    var rules = AppearanceCatalog.load(root);
+    try (var connection = database.open();
+        var statement = connection.createStatement();
+        var rows = statement.executeQuery("SELECT fatigue,sp,skill FROM p3_guild_rule WHERE id=1")) {
+      if (!rows.next() || rows.getInt(1) != rules.fatigueXp || rows.getInt(2) != rules.spPerLevel
+          || !rules.soloPassive.equals(rows.getString(3)) || rows.next()) {
+        throw new IllegalStateException("Snapshot does not have the matching catalog rules");
+      }
+    }
+    CATALOGS.put(database, rules);
+  }
+
   static void schema(Connection connection) throws SQLException {
     try (var statement = connection.createStatement()) {
       statement.execute(

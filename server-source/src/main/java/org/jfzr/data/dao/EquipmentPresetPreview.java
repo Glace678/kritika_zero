@@ -13,13 +13,23 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.TreeSet;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.feature.SoloGuildProgress;
+import org.jfzr.game.PlayerStatusCalculator;
 import org.sqlite.SQLiteConfig;
 
 public final class EquipmentPresetPreview {
   private EquipmentPresetPreview() {}
 
   public static void main(String[] args) {
+    if (args.length > 0 && args[0].equals("--compare-panel")) {
+      comparePanel(args);
+      return;
+    }
     if (args.length != 4) {
       System.err.println(
           "Usage (stop the server first): EquipmentPresetPreview DB ACCOUNT_ID CHARACTER_ID PRESET");
@@ -41,6 +51,113 @@ public final class EquipmentPresetPreview {
     } catch (Exception unavailable) {
       System.err.println("Cannot read this offline SQLite database.");
       System.exit(2);
+    }
+  }
+
+  private record Panel(String profession, int level, Map<String, Double> values) {}
+
+  private static void comparePanel(String[] args) {
+    if (args.length != 5) {
+      System.err.println("Usage: EquipmentPresetPreview --compare-panel BEFORE AFTER ACCOUNT_ID CHARACTER_ID");
+      System.exit(2);
+      return;
+    }
+    try {
+      Path left = Path.of(args[1]).toAbsolutePath().normalize();
+      Path right = Path.of(args[2]).toAbsolutePath().normalize();
+      var before = snapshot(left);
+      var after = snapshot(right);
+      if (Files.isSameFile(left, right)) {
+        throw new IllegalArgumentException("Two distinct stopped snapshots are required");
+      }
+      var owner = new EquipmentPresetDao.Owner(Long.parseLong(args[3]), Long.parseLong(args[4]));
+      var config = ServerConfig.load();
+      var oldPanel = readPanel(left, owner, config);
+      var newPanel = readPanel(right, owner, config);
+      checkUnchanged(left, before);
+      checkUnchanged(right, after);
+      printPanelDiff(oldPanel, newPanel);
+    } catch (Exception unavailable) {
+      System.err.println("Cannot compare: check stopped snapshots, ownership and matching game data.");
+      System.exit(2);
+    }
+  }
+
+  private static Panel readPanel(Path path, EquipmentPresetDao.Owner owner, ServerConfig config)
+      throws Exception {
+    String resource = config.effectiveResourceRoot();
+    if (resource == null || resource.isBlank() || !Files.isDirectory(Path.of(resource))) {
+      throw new IllegalArgumentException("Matching game resources are required");
+    }
+    try (var database = Database.readOnlySnapshot(path, config.soloBalance());
+        var connection = database.open()) {
+      if (!connection.isReadOnly()) {
+        throw new SQLException("Expected SQLite read-only mode");
+      }
+      EquipmentPresetDao.requireOwner(connection, owner);
+      var definition = panelRole(connection, owner);
+      Path resourceRoot = Path.of(resource);
+      if (Files.isRegularFile(resourceRoot.resolve("Common/Database/GuildInfo.xml"))) {
+        SoloGuildProgress.attachSnapshotCatalog(database, resourceRoot);
+      }
+      var equipment = new EquipmentDao(database, resource).snapshot(owner.character());
+      var panel = new PlayerStatusCalculator(database, resource);
+      var values = panel.calculate(definition.profession(), definition.level(), equipment).values();
+      return new Panel(definition.profession(), definition.level(), values);
+    }
+  }
+
+  private static Panel panelRole(Connection connection, EquipmentPresetDao.Owner owner)
+      throws SQLException {
+    try (var query = connection.prepareStatement(
+        """
+        SELECT c.Id,ch.level FROM game_character ch JOIN ClassInfo c
+          ON c.ClassType=CAST(ch.class_id AS TEXT) WHERE ch.id=? AND ch.account_id=?
+        """)) {
+      query.setLong(1, owner.character());
+      query.setLong(2, owner.account());
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Missing class definition");
+        }
+        String profession = rows.getString(1);
+        int level = rows.getInt(2);
+        if (profession == null || profession.isBlank() || level < 1 || rows.next()) {
+          throw new IllegalArgumentException("Ambiguous class definition");
+        }
+        return new Panel(profession, level, Map.of());
+      }
+    }
+  }
+
+  private static void printPanelDiff(Panel before, Panel after) {
+    if (!before.profession().equals(after.profession()) || before.level() != after.level()) {
+      throw new IllegalArgumentException("Snapshots have different role progression");
+    }
+    var keys = new TreeSet<>(before.values().keySet());
+    keys.addAll(after.values().keySet());
+    validatePanel(before, keys);
+    validatePanel(after, keys);
+    System.out.println("STATUS\tBEFORE\tAFTER");
+    for (String key : keys) {
+      var oldValue = before.values().get(key);
+      var newValue = after.values().get(key);
+      if (!Objects.equals(oldValue, newValue)) {
+        System.out.printf("%s\t%s\t%s%n", key, oldValue == null ? "-" : oldValue,
+            newValue == null ? "-" : newValue);
+      }
+    }
+  }
+
+  private static void validatePanel(Panel panel, TreeSet<String> keys) {
+    if (panel.values().isEmpty()) {
+      throw new IllegalArgumentException("No calculated stats");
+    }
+    for (String key : keys) {
+      var value = panel.values().get(key);
+      if (!key.matches("[A-Za-z0-9_]+") || (value != null && !Double.isFinite(value))) {
+        throw new IllegalArgumentException("Unsupported panel value");
+      }
     }
   }
 

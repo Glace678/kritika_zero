@@ -23,6 +23,7 @@ public final class Database implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(Database.class);
   private final String jdbcUrl;
   private final Path file;
+  private final boolean readOnlySnapshot;
 
   private final org.jfzr.balance.SoloBalance solo;
 
@@ -36,6 +37,8 @@ public final class Database implements AutoCloseable {
 
   public Database(String text, org.jfzr.balance.SoloBalance rules) {
     this.solo = java.util.Objects.requireNonNull(rules);
+    this.readOnlySnapshot = false;
+    this.connectOptions = options();
     try {
       this.file = Path.of(text).toAbsolutePath();
       Path path = this.file.getParent();
@@ -58,6 +61,25 @@ public final class Database implements AutoCloseable {
       throw new IllegalStateException(
           "\u6253\u5f00\u6570\u636e\u5e93\u5931\u8d25: " + text, currentFailure);
     }
+  }
+
+  /** For explicitly stopped and checked snapshots; do not initialize or checkpoint the file. */
+  public static Database readOnlySnapshot(Path path, org.jfzr.balance.SoloBalance rules) {
+    return new Database(path, rules);
+  }
+
+  private Database(Path path, org.jfzr.balance.SoloBalance rules) {
+    this.file = path.toAbsolutePath().normalize();
+    this.solo = java.util.Objects.requireNonNull(rules);
+    this.readOnlySnapshot = true;
+    this.jdbcUrl = "jdbc:sqlite:" + file.toUri().toASCIIString() + "?mode=ro&immutable=1";
+    var config = new org.sqlite.SQLiteConfig();
+    config.setReadOnly(true);
+    this.connectOptions = config.toProperties();
+  }
+
+  public boolean isReadOnlySnapshot() {
+    return readOnlySnapshot;
   }
 
   // Reuse only closed, read-only, autocommit leases on their owning Netty loop. Threads outside
@@ -120,7 +142,7 @@ public final class Database implements AutoCloseable {
   }
 
   private boolean closed;
-  private final java.util.Properties connectOptions = options();
+  private final java.util.Properties connectOptions;
 
   private static java.util.Properties options() {
     java.util.Properties properties = new java.util.Properties();
@@ -177,6 +199,10 @@ public final class Database implements AutoCloseable {
     }
     if (physical == null) {
       physical = DriverManager.getConnection(jdbcUrl, connectOptions);
+      if (readOnlySnapshot && !physical.isReadOnly()) {
+        physical.close();
+        throw new SQLException("Expected SQLite read-only mode");
+      }
     }
 
     synchronized (this) {
@@ -254,7 +280,9 @@ public final class Database implements AutoCloseable {
     }
 
     checkedOut.clear();
-    checkpoint();
+    if (!readOnlySnapshot) {
+      checkpoint();
+    }
   }
 
   /** After Netty shutdown has drained our handles, request SQLite's own atomic WAL truncation. */
