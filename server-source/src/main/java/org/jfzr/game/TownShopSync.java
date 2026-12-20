@@ -13,6 +13,7 @@ import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.MerchantRecoveryVault;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TownPurchaseJournal;
+import org.jfzr.economy.zenith.TownStackSaleJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.*;
 import org.jfzr.protocol.*;
@@ -81,6 +82,7 @@ public final class TownShopSync {
       long wallet = actor.gold();
       List<FeatureDb.InventoryChange> add = List.of();
       int units = 0;
+      TownStackSaleJournal.Sale partial = null;
       if (buy) {
         Purchase purchase =
             purchaseOffer(
@@ -89,7 +91,9 @@ public final class TownShopSync {
         add = purchase.additions();
         units = purchase.units();
       } else {
-        wallet = sellInventorySlot(connection, db, id, vendor, a, b, n, wallet);
+        Sale sale = sellInventorySlot(connection, db, id, vendor, a, b, n, wallet);
+        wallet = sale.gold();
+        partial = sale.partial();
       }
       try (var updateGameCharacter =
           connection.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
@@ -103,6 +107,9 @@ public final class TownShopSync {
           && StockIdentity.hasIdentityColumns(connection)) {
         TownPurchaseJournal.record(connection,
             new TownPurchaseJournal.Receipt(id, actor.gold(), wallet, actor.dia(), units, add));
+      }
+      if (partial != null) {
+        partial.record(connection, actor.gold(), wallet, actor.dia());
       }
       tx.execute("COMMIT");
       return new Result(wallet, add, a, b);
@@ -221,7 +228,9 @@ public final class TownShopSync {
     }
   }
 
-  private static long sellInventorySlot(
+  private record Sale(long gold, TownStackSaleJournal.Sale partial) {}
+
+  private static Sale sellInventorySlot(
       Connection connection, Database db, long id, String vendor, int a, int b, int n, long wallet)
       throws Exception {
     try (var findCharacterInventory =
@@ -263,6 +272,7 @@ public final class TownShopSync {
           throw new IllegalArgumentException("Native gold bound");
         }
 
+        var partial = TownStackSaleJournal.capture(connection, db, id, instance, count, n, price);
         var intent = new MerchantRecoveryVault.SaleIntent(id, vendor, instance, n, proceeds);
         var recovery = MerchantRecoveryVault.capture(connection, db, intent);
         long sale =
@@ -273,7 +283,7 @@ public final class TownShopSync {
 
         updateSoldInventory(connection, id, n, instance, count);
         MerchantRecoveryVault.settle(connection, recovery, sale, wallet);
-        return wallet;
+        return new Sale(wallet, partial);
       }
     }
   }
