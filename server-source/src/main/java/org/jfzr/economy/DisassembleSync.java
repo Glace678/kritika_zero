@@ -38,17 +38,21 @@ public final class DisassembleSync {
       GameContext ctx, Session clientSession, List<DisassembleService.Slot> slots)
       throws Exception {
     int owner = EconomySession.owner(ctx, clientSession, true);
-    var result = applyAndPublishBag(ctx, clientSession, owner, slots);
+    var result = applyAndPublishBag(ctx, clientSession, owner, slots, false);
     publishQuestProgress(ctx, clientSession, owner, result);
     return result;
   }
 
   private static DisassembleService.Result applyAndPublishBag(
-      GameContext ctx, Session clientSession, int owner, List<DisassembleService.Slot> slots)
+      GameContext ctx, Session clientSession, int owner, List<DisassembleService.Slot> slots, boolean pet)
       throws Exception {
-    var result =
-        new DisassembleService(ctx.database(), readFormulas(ctx), ThreadLocalRandom.current())
-            .execute(owner, slots);
+    var service = new DisassembleService(ctx.database(), readFormulas(ctx), ThreadLocalRandom.current());
+    DisassembleService.Result result;
+    if (pet) {
+      result = service.executePet(owner, slots);
+    } else {
+      result = service.execute(owner, slots);
+    }
     if (EconomySession.same(clientSession, owner)) {
       for (var loc : result.removed()) {
         ctx.sendPacket(
@@ -67,9 +71,13 @@ public final class DisassembleSync {
   public static DisassembleService.Result applyNative(
       GameContext ctx, Session clientSession, Phase8EconomyCodec.DisassemblyRequest req)
       throws Exception {
-    if (req.disassemblyType() != Phase8EconomyCodec.DISASSEMBLY_EQUIPMENT) {
-      throw new IllegalArgumentException(
-          "Only equipment disassembly (type 0) is supported locally");
+    boolean pet = req.disassemblyType() == Phase8EconomyCodec.DISASSEMBLY_PET
+        && Boolean.getBoolean("jfzr.p14.nativePetDisassembly");
+    if (!pet && req.disassemblyType() != Phase8EconomyCodec.DISASSEMBLY_EQUIPMENT) {
+      throw new IllegalArgumentException("Unsupported native disassembly type");
+    }
+    if (pet && req.items().stream().anyMatch(item -> item.stackCount() != 1)) {
+      throw new IllegalArgumentException("Pet selection must contain single items");
     }
     int owner = EconomySession.owner(ctx, clientSession, true);
     // Capture item metadata before deletion so 0x4BD5 EachResultItems carries accurate
@@ -95,7 +103,7 @@ public final class DisassembleSync {
                     new DisassembleService.Slot(
                         disassembleEntry.tabCategory(), disassembleEntry.slotIndex()))
             .toList();
-    var result = applyAndPublishBag(ctx, clientSession, owner, slots);
+    var result = applyAndPublishBag(ctx, clientSession, owner, slots, pet);
     if (EconomySession.same(clientSession, owner)) {
       var totalMap = new LinkedHashMap<String, Integer>();
       for (var inventoryChange : result.grants()) {
@@ -127,7 +135,9 @@ public final class DisassembleSync {
               0, totalYields, eachList, req.disassemblyType(), slotIndexes));
       ctx.sendPacket(clientSession, Phase8EconomyCodec.disassemblyFinished(true));
     }
-    publishQuestProgress(ctx, clientSession, owner, result);
+    if (!pet) {
+      publishQuestProgress(ctx, clientSession, owner, result);
+    }
     return result;
   }
 

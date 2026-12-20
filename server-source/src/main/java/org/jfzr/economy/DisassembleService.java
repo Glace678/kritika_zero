@@ -29,7 +29,7 @@ public final class DisassembleService {
 
   private static final Pattern RANGE = Pattern.compile("\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
 
-  private record Input(long id, String definition, String key, int fee, Slot slot) {}
+  private record Input(long id, String definition, String key, int fee, Slot slot, long recipe) {}
 
   private final Database db;
   private final SalvageFormulas formulas;
@@ -42,6 +42,17 @@ public final class DisassembleService {
   }
 
   public Result execute(long owner, List<Slot> selection) throws Exception {
+    return execute(owner, selection, false);
+  }
+
+  Result executePet(long owner, List<Slot> selection) throws Exception {
+    if (!db.solo().enabled() || !Boolean.getBoolean("jfzr.p14.nativePetDisassembly")) {
+      throw new IllegalArgumentException("Native pet disassembly is disabled");
+    }
+    return execute(owner, selection, true);
+  }
+
+  private Result execute(long owner, List<Slot> selection, boolean pet) throws Exception {
     if (owner <= 0 || selection == null || selection.isEmpty() || selection.size() > 32) {
       throw new IllegalArgumentException("Invalid salvage selection");
     }
@@ -52,18 +63,18 @@ public final class DisassembleService {
     }
 
     try {
-      return EconomyTransaction.write(db, connection -> disassembleLocked(connection, owner, slots));
+      return EconomyTransaction.write(db, connection -> disassembleLocked(connection, owner, slots, pet));
     } catch (BusinessRejectionException rejected) {
       throw new IllegalArgumentException("Unconfirmed salvage item identity", rejected);
     }
   }
 
-  private Result disassembleLocked(Connection connection, long owner, List<Slot> slots)
+  private Result disassembleLocked(Connection connection, long owner, List<Slot> slots, boolean pet)
       throws Exception {
     List<Input> inputs = new ArrayList<>();
     Map<String, Integer> rewards = new LinkedHashMap<>();
     int fee = 0;
-    boolean vault = SalvageRecoveryVault.enabled(db);
+    boolean vault = !pet && SalvageRecoveryVault.enabled(db);
     if (vault) {
       SalvageRecoveryVault.prepare(connection, owner, slots.size());
     }
@@ -73,7 +84,7 @@ public final class DisassembleService {
         throw new IllegalArgumentException("Invalid bag slot");
       }
 
-      var input = read(connection, owner, slot);
+      var input = read(connection, owner, slot, pet);
       fee = Math.addExact(fee, input.fee);
       inputs.add(input);
       if (vault) {
@@ -85,7 +96,10 @@ public final class DisassembleService {
         accumulateOutputs(connection, input, rewards);
       }
     }
-    if (db.solo().enabled()) {
+    if (pet) {
+      checkPetRewards(connection, rewards, slots.size());
+    }
+    if (!pet && db.solo().enabled()) {
       rewards.merge("Event_Bind_EnhanceStone", slots.size(), Math::addExact);
     }
 
@@ -111,6 +125,28 @@ public final class DisassembleService {
       journal.settle(fee, wallet, rewards, grants);
     }
     return new Result(wallet, fee, slots, List.copyOf(grants));
+  }
+
+  private static void checkPetRewards(Connection db, Map<String, Integer> rewards, int pets)
+      throws SQLException {
+    String item = "Token_PetCoin_01_ACBind";
+    if (!rewards.equals(Map.of(item, Math.multiplyExact(2, pets)))) {
+      throw new IllegalArgumentException("Unverified original pet reward");
+    }
+    try (var query = db.prepareStatement("""
+        SELECT count(*) FROM ItemInfo i JOIN inventory_tab_map m ON m.code=i.InventoryTab
+        WHERE i.Id=? AND i.src_file='Item/CN_Material.xml'
+          AND (SELECT count(*) FROM ItemInfo j WHERE j.Id=i.Id)=1
+          AND (SELECT count(*) FROM inventory_tab_map n WHERE n.code=m.code)=1
+          AND m.code='PET_MATERIAL_TAB' AND m.scope='PET' AND m.tab_value=8
+        """)) {
+      query.setString(1, item);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next() || rows.getInt(1) != 1) {
+          throw new IllegalArgumentException("No canonical pet material bag");
+        }
+      }
+    }
   }
 
   private static void retainRecoverableEquipment(
@@ -178,7 +214,7 @@ public final class DisassembleService {
 
   private void accumulateOutputs(Connection connection, Input input, Map<String, Integer> rewards)
       throws SQLException {
-    long recipe = selectRecipe(connection, input.key);
+    long recipe = input.recipe > 0 ? input.recipe : selectRecipe(connection, input.key);
     try (var findItemDisassemblyInfo =
         connection.prepareStatement(
             """
@@ -212,7 +248,10 @@ public final class DisassembleService {
     }
   }
 
-  private Input read(Connection connection, long owner, Slot slot) throws SQLException {
+  private Input read(Connection connection, long owner, Slot slot, boolean pet) throws SQLException {
+    if (pet) {
+      return readPet(connection, owner, slot);
+    }
     try (var statement =
         connection.prepareStatement(
             """
@@ -239,7 +278,7 @@ public final class DisassembleService {
                 rows.getString(5),
                 rows.getString(6),
                 rng);
-        var in = new Input(rows.getLong(1), rows.getString(2), quote.outputKey(), quote.fee(), slot);
+        var in = new Input(rows.getLong(1), rows.getString(2), quote.outputKey(), quote.fee(), slot, 0);
         if (rows.next()) {
           throw new IllegalArgumentException("Ambiguous occupied slot");
         }
@@ -247,4 +286,52 @@ public final class DisassembleService {
       }
     }
   }
+
+  private Input readPet(Connection db, long owner, Slot slot) throws SQLException {
+    try (var query = db.prepareStatement("""
+        SELECT v.id,v.item_id,i.ItemLevel,i.Grade
+        FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
+        JOIN inventory_tab_map m ON m.tab_value=v.tab AND m.code='PET_TAB' AND m.scope='PET'
+        WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.tab=6
+          AND v.equipped=0 AND v.stack_count=1 AND coalesce(v.expire_time,'')=''
+          AND ((coalesce(v.item_serial_hi,0)<<32)|(v.item_serial&4294967295))<>0
+          AND i.Id='CN_PET_Nor_WarriorBaby_01_Bind' AND i.src_file='Item/CN_Pet.xml'
+          AND i.InventoryTab='PET_TAB' AND i.EquipInfo_EquipPart='PET'
+          AND lower(i.Disassemblable)='true'
+          AND NOT EXISTS(SELECT 1 FROM character_equipment e WHERE e.instance_id=v.id)
+          AND NOT EXISTS(SELECT 1 FROM p3_worn w WHERE w.instance=v.id)
+        """)) {
+      query.setLong(1, owner);
+      query.setInt(2, slot.tab());
+      query.setInt(3, slot.index());
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Not an eligible unequipped native pet");
+        }
+        String item = rows.getString(2);
+        var quote = formulas.quote(item, rows.getInt(3), rows.getString(4), "PET_TAB", "PET", rng);
+        long id = rows.getLong(1);
+        if (rows.next() || !"PetCoin_Base".equals(quote.outputKey())) {
+          throw new IllegalArgumentException("Unverified pet recipe");
+        }
+        long recipe = selectPetRecipe(db, quote.outputKey());
+        return new Input(id, item, quote.outputKey(), quote.fee(), slot, recipe);
+      }
+    }
+  }
+
+  private long selectPetRecipe(Connection db, String key) throws SQLException {
+    try (var query = db.prepareStatement("SELECT row_id FROM ItemDisassemblyInfo WHERE Id=? AND src_file=?")) {
+      query.setString(1, key);
+      query.setString(2, formulas.disassemblySource());
+      try (var found = query.executeQuery()) {
+        long row = requireRecipeRow(found);
+        if (found.next()) {
+          throw new IllegalArgumentException("Ambiguous original pet recipe");
+        }
+        return row;
+      }
+    }
+  }
+
 }

@@ -40,6 +40,15 @@ public final class PetInventoryMigration {
           }
         }
 
+        if (database.solo().enabled() && Boolean.getBoolean("jfzr.p14.nativePetDisassembly")) {
+          statement.execute("""
+              INSERT INTO inventory_tab_map(tab_value,scope,code,name_cn,evidence)
+              SELECT 8,'PET','PET_MATERIAL_TAB','宠物材料','同版原生双向页签表'
+              WHERE NOT EXISTS(SELECT 1 FROM inventory_tab_map
+                WHERE tab_value=8 OR code='PET_MATERIAL_TAB')
+              """);
+        }
+
         connection.commit();
       } catch (Exception failure) {
         connection.rollback();
