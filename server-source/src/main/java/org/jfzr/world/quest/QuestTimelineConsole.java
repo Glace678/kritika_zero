@@ -29,11 +29,14 @@ final class QuestTimelineConsole {
         throw new IllegalArgumentException("Expected the private recorded cinematic inputs");
       }
       var cue = QuestCinematicRecording.selection(Path.of(args[7]));
-      if (!"Information_001_Uh".equals(cue.quest()) || !"CD_Ep02Stage03_004".equals(cue.script())
-          || !"F_WARRIOR".equals(cue.profession())) {
-        throw new IllegalArgumentException("Only the reviewed single cinematic is supported");
+      if (!timedRoute(cue)) {
+        throw new IllegalArgumentException("Only reviewed single cinematics are supported");
       }
-      playSingle(console, timeline(recordedArgs(args, cue)));
+      var verified = timeline(recordedArgs(args, cue));
+      if (!cue.quest().equals(verified.quest()) || !cue.script().equals(verified.script())) {
+        throw new IllegalArgumentException("Recorded cue does not match the verified source script");
+      }
+      playSingle(console, verified);
       return true;
     }
     if ((args.length == 9 || args.length == 10) && ("check-recorded-cinematic".equals(args[0])
@@ -141,11 +144,20 @@ final class QuestTimelineConsole {
     }
   }
 
-  static void playSingle(Console console, QuestCinematicTimeline.Timeline timeline)
+  private static boolean timedRoute(QuestCinematicRecording.Selection cue) {
+    return switch (cue.quest()) {
+      case "Information_001_Uh" ->
+          "CD_Ep02Stage03_004".equals(cue.script()) && "F_WARRIOR".equals(cue.profession());
+      case "Ep02Stage06_007_SIDECHARACTER4_Uh" ->
+          "CD_Ep03Stage01_002".equals(cue.script()) && "SIDECHARACTER4".equals(cue.profession());
+      default -> false;
+    };
+  }
+
+  private static void playSingle(Console console, QuestCinematicTimeline.Timeline timeline)
       throws InterruptedException {
     requireTerminal(console);
-    if (!"Information_001_Uh".equals(timeline.quest()) || !"CD_Ep02Stage03_004".equals(timeline.script())
-        || !"zh-Hans".equals(timeline.language()) || timeline.subtitles().size() != 1) {
+    if (!"zh-Hans".equals(timeline.language()) || timeline.subtitles().size() != 1) {
       throw new IllegalArgumentException("Unsupported single cinematic");
     }
     var cue = timeline.subtitles().getFirst();

@@ -38,8 +38,9 @@ player state. Do not count it as full GV-87.
 ## Timed single-lane terminal mode
 
 Replace `view-recorded-cinematic` with `play-single-cinematic` and keep exactly the same private source
-and recording operands. Only the confirmed `Information_001_Uh / CD_Ep02Stage03_004` event and its
-single 0–4000 ms cue enter this timing mode. It requires a compatible private interactive terminal,
+and recording operands. Only the explicitly reviewed routes with one verified 0–4000 ms cue enter
+this timing mode: the original `Information_001_Uh / CD_Ep02Stage03_004`
+and the later SIDECHARACTER4 handoff listed below. It requires a compatible private interactive terminal,
 uses the alternate screen, and restores it once when playback ends or is interrupted.
 Do not use a recorded remote terminal. Metadata checks and manual reading remain available.
 The mode does not expose an HTTP endpoint or write a transcript. It does not time the four cues of the two-lane
@@ -99,3 +100,18 @@ client, of TCP quest delivery, or of multi-lane rendering; it does not certify f
 真实的同次私有记录经独立查看器与同版 XML、QuestList、对白 SDB 及
 授权简体中文来源核实：只有一条 0–4,000 ms 的有据字幕。这里只验源及
 读取元数据，不把它当成原版播放器、实际 TCP、Windows 或多轨实况。
+
+
+### 第二条已核实单轨可在私有终端计时显示
+
+新支持的另一条是已实际普通交付的
+`Ep02Stage06_007_SIDECHARACTER4_Uh / CD_Ep03Stage01_002`。
+同样只接受默认关闭的既有本机记录器产生的任务类型，
+再次核对所记任务、剧本、职业、同版双源与 `zh-Hans`。
+必须恰有一条合法终端文本、起止为 0 和 4,000 ms。
+不是该路线、先前未获双源的 023 或多轨都不进入计时播放。
+
+用真实合成角色此前留下的已核磁盘记录复跑，授权原输入只读；
+私有终端显示 4,001 毫秒，切辅助屏和恢复各恰好一次，退出 0。
+没有输出字幕给测试日志或包。旧已知路线在代码中照常保留，
+本轮实际执行的是新路线，而不是原版 JFZR、Windows 或多轨播放。
