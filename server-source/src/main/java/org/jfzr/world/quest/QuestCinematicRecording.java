@@ -31,6 +31,7 @@ public final class QuestCinematicRecording {
   private static final String COMPLETED = "COMPLETED";
   private static final Map<String, Route> ROUTES = Map.of(
       "Information_001_Uh", new Route("CD_Ep02Stage03_004", "F_WARRIOR", "Ep02Village01"),
+      "Ep02Stage06_007_SIDECHARACTER4_Uh", new Route("CD_Ep03Stage01_002", "SIDECHARACTER4", "Ep03Village01"),
       "Ep01Stage03_009_F_WARRIOR", new Route("CD_Ep01Stage03_004", "F_WARRIOR", "Ep01Village01"));
   private static final Set<String> LOOPBACK_BINDS = Set.of("127.0.0.1", "::1");
   private static final long MAX_RECORDING = 16L << 20;

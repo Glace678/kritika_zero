@@ -1,8 +1,8 @@
 # Private local cue after an ordinary quest completion
 
-The current authored events are ordinary `F_WARRIOR` handoffs:
-`Information_001_Uh` at Ep02Village01 and `Ep01Stage03_009_F_WARRIOR` at
-Ep01Village01. The normal single-request path may emit the optional metadata
+The ordinary handoffs currently supported are `Information_001_Uh` at Ep02Village01
+and `Ep01Stage03_009_F_WARRIOR` at Ep01Village01 for F_WARRIOR, plus
+`Ep02Stage06_007_SIDECHARACTER4_Uh` at Ep03Village01 for SIDECHARACTER4. The normal single-request path may emit the optional metadata
 event only after a newly inserted completion reward receipt commits. This neither changes the quest reward nor
 adds a packet, and no archived or batch request can emit a cue.
 
@@ -78,4 +78,24 @@ client, of TCP quest delivery, or of multi-lane rendering; it does not certify f
 
 新任务完成后的另一个单轨剧本虽然在两份 XML 中匹配，独立 SDB 未证成相同、
 唯一的完成触发关系。原双源检查拒绝是正确行为，未添加该事件绑定，
-未改普通任务或奖励。仍只有原先已列出的受信对白入口。
+未改普通任务或奖励。这个未核实的候选对白仍不开放。
+
+
+### Class 31 的真实跨村交付与新许可
+
+原来的两条女战士对白之外，私有记录器还允许
+`Ep02Stage06_007_SIDECHARACTER4_Uh` 在 `Ep03Village01` 交付时
+记录 `CD_Ep03Stage01_002`。必须是正常完成并提交了新收据的
+`SIDECHARACTER4` 所属会话；默认仍关闭，原先的本机、角色所有权与
+防重条件不放宽。没有接入未证实的 023 对白，也不改变任务奖励。
+
+专用合成角色起点已符合 17 级门槛。实际从原前村的 Cliff 正常接任务，
+在原村交不了。随后使用普通城镇入口到已满足 17 级要求的
+`Ep03Village01`，由该处原始 Kayle 交付。此前角色无 Ep03Stage01
+许可，交付后数据库确有且只有一条由该任务取得的 NORMAL 许可；
+重复已完成不发，关闭后重新只读仍唯一。不是从 1 级自然升到 17 级，
+也没有把获许可当作通过了目标副本。
+
+真实的同次私有记录经独立查看器与同版 XML、QuestList、对白 SDB 及
+授权简体中文来源核实：只有一条 0–4,000 ms 的有据字幕。这里只验源及
+读取元数据，不把它当成原版播放器、实际 TCP、Windows 或多轨实况。
