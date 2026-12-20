@@ -59,3 +59,12 @@ cue. The production inspector then verified the original XML, binary and zh-Hans
 single cue through a private terminal. The measured display time was 4006 ms and the screen restored
 once; the process exited 0. The transcript was not kept or shared. This was not a test of the stock game
 client, of TCP quest delivery, or of multi-lane rendering; it does not certify full GV-87.
+
+
+### 一次录制回顾不同任务
+
+用同一本机检查器运行 `list-recorded-cinematics <private.jfr>` 只列任务 ID、
+剧本 ID 与职业。列表不认证台词，且不显示原始正文或玩家身份。若文件有多条已知
+任务，原有 `check-recorded-cinematic` 或 `view-recorded-cinematic` 的全部参数
+不变，只在最后追加列表中的任务 ID。查看前仍验证原始资源摘要和双源剧本关系；
+同一任务重复、缺失或不支持的事件一律拒绝。旧单条录制可继续省略任务 ID。

@@ -12,6 +12,8 @@ import java.net.SocketAddress;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import jdk.jfr.Enabled;
@@ -100,6 +102,25 @@ public final class QuestCinematicRecording {
   record Selection(String quest, String script, String profession) {}
 
   static Selection selection(Path file) throws Exception {
+    return selection(file, null);
+  }
+
+  static Selection selection(Path file, String quest) throws Exception {
+    if (quest != null && !ROUTES.containsKey(quest)) {
+      throw new IllegalArgumentException("Unknown private cinematic task");
+    }
+    List<Selection> rows = selections(file);
+    if (quest != null) {
+      return rows.stream().filter(row -> quest.equals(row.quest())).findFirst()
+          .orElseThrow(() -> new IllegalArgumentException("Requested cue is absent from recording"));
+    }
+    if (rows.size() != 1) {
+      throw new IllegalArgumentException("Select a task from the private cinematic list");
+    }
+    return rows.getFirst();
+  }
+
+  static List<Selection> selections(Path file) throws Exception {
     Path expected = file.toAbsolutePath().normalize();
     if (!Files.isRegularFile(expected, LinkOption.NOFOLLOW_LINKS)
         || !expected.toRealPath().equals(expected) || Files.size(expected) > MAX_RECORDING) {
@@ -110,8 +131,8 @@ public final class QuestCinematicRecording {
     }
   }
 
-  private static Selection find(RecordingFile recording) throws Exception {
-    Selection found = null;
+  private static List<Selection> find(RecordingFile recording) throws Exception {
+    var found = new LinkedHashMap<String, Selection>();
     int count = 0;
     while (recording.hasMoreEvents() && count < MAX_EVENTS) {
       var row = recording.readEvent();
@@ -121,16 +142,19 @@ public final class QuestCinematicRecording {
       }
       String quest = row.getString("quest");
       Route route = quest == null ? null : ROUTES.get(quest);
-      if (found != null || route == null || !COMPLETED.equals(row.getString("phase"))
+      if (route == null || !COMPLETED.equals(row.getString("phase"))
           || !route.profession().equals(row.getString("profession"))
           || !route.script().equals(row.getString("script"))) {
-        throw new IllegalArgumentException("Expected a single exact cinematic cue");
+        throw new IllegalArgumentException("Invalid private cinematic cue identity");
       }
-      found = new Selection(quest, route.script(), route.profession());
+      var selection = new Selection(quest, route.script(), route.profession());
+      if (found.putIfAbsent(quest, selection) != null) {
+        throw new IllegalArgumentException("Duplicate cinematic task in recording");
+      }
     }
-    if (found == null || recording.hasMoreEvents()) {
+    if (found.isEmpty() || recording.hasMoreEvents()) {
       throw new IllegalArgumentException("Missing cue or recording exceeds event limit");
     }
-    return found;
+    return List.copyOf(found.values());
   }
 }

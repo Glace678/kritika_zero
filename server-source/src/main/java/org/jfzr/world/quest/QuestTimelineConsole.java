@@ -15,6 +15,14 @@ final class QuestTimelineConsole {
   private QuestTimelineConsole() {}
 
   static boolean handle(String[] args, Console console, PrintStream report) throws Exception {
+    if (args.length == 2 && "list-recorded-cinematics".equals(args[0])) {
+      var rows = QuestCinematicRecording.selections(Path.of(args[1]));
+      for (var cue : rows) {
+        report.printf("quest=%s script=%s class=%s sourceVerification=required%n",
+            cue.quest(), cue.script(), cue.profession());
+      }
+      return true;
+    }
     if (args.length > 0 && "play-single-cinematic".equals(args[0])) {
       requireTerminal(console);
       if (args.length != 9 || !"zh-Hans".equals(args[8])) {
@@ -28,9 +36,10 @@ final class QuestTimelineConsole {
       playSingle(console, timeline(recordedArgs(args, cue)));
       return true;
     }
-    if (args.length == 9 && ("check-recorded-cinematic".equals(args[0])
+    if ((args.length == 9 || args.length == 10) && ("check-recorded-cinematic".equals(args[0])
         || "view-recorded-cinematic".equals(args[0]))) {
-      var cue = QuestCinematicRecording.selection(Path.of(args[7]));
+      String quest = args.length == 10 ? args[9] : null;
+      var cue = QuestCinematicRecording.selection(Path.of(args[7]), quest);
       if ("Ep01Stage03_009_F_WARRIOR".equals(cue.quest())) {
         showReadingOrder(args, cue, console, report);
       } else {
