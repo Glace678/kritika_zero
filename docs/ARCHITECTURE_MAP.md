@@ -43,3 +43,5 @@
 **查怪物原版决策条件：**`feature/dojo/StockNpcDecisionBook` 读取由配对 CLI `codex-npcs` 构建的只读索引。按 NPC 和可选来源精确查，碰到重名拒绝猜测。原始动作引用、触发距离与打击帧是不同对象，详见 [原版 NPC 决策证据](PHASE18_STOCK_NPC_DECISIONS.md)。
 
 **改独立道场怪物：**`feature/zenith/DojoAndQolService.openSparring` → `feature/dojo/SparringRoom`。等级/预测只在 `TieredMonsterBrain`，占槽在 `MonsterSpatialSlotter`，只取已完成闪避的历史在 `BossHabitEstimator`。见 [道场实测与边界](PHASE18_DOJO_SPARRING.md)。
+
+**改终局和生活：**既有公开入口 → `Phase9HomesteadActivities`（钓鱼、种植、远征）或 `Phase9MarketActivities`（库存、采购、托管）；解码后的城镇操作 → `Phase9WireTown`。其余领域及对应文件见[终局领域图](PHASE18_ENDGAME_DOMAINS.md)。
