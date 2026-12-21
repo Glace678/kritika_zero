@@ -1,9 +1,9 @@
-/*
- * 【模块职责】为关卡战斗兼容调用提供包体构造和房间状态委托。
+/* 【模块职责】为关卡战斗兼容调用提供包体构造和房间状态委托。
  * 【上游入口与下游输出】GameHandler、GameContext 与 StageBusinessFrames 使用；实际命中及扣血由 StageCombatState 管理。
  * 【线程模型与不变量】按会话进入对应战斗状态；不要把诊断序号当作当前房间角色身份。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改边界先跑 StageRoomIntegrationRegression 与 ToughnessRegression；不要混淆包体与权威结算。
  */
+
 package org.jfzr.protocol;
 
 import java.util.List;

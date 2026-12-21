@@ -1,9 +1,9 @@
-/*
- * 【模块职责】核对双方封单、全额入托管、净额出托管和钻石手续费，禁止重复结算。
+/* 【模块职责】核对双方封单、全额入托管、净额出托管和钻石手续费，禁止重复结算。
  * 【上游入口与下游输出】交易 0x5005 调用，读取 p12_trade_escrow 并在钱包写回后核对双录流水。
  * 【线程模型与不变量】同一写事务下两方都先足额出资，托管尾数必须严格为零。
  * 【安全修改指南（供人类与轻量 AI 阅读）】调整税率时同时修改付款与余额验证，运行 ZenithLedgerRegression 交换及拒绝用例。
  */
+
 package org.jfzr.economy.zenith;
 
 import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.player;

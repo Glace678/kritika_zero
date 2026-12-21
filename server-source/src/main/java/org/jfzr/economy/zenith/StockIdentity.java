@@ -1,9 +1,9 @@
-/*
- * 【模块职责】解析原库存高低位序列并核查背包及拍卖托管中的单一有效身份。
+/* 【模块职责】解析原库存高低位序列并核查背包及拍卖托管中的单一有效身份。
  * 【上游入口与下游输出】由交易、挂牌、强化与出售在同一连接内校验 character_inventory 和 economy_auction_escrow。
  * 【线程模型与不变量】先获得写锁再查；不将行号和非零物品序列混用，重复、缺失或歧义均拒绝。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改变序列布局时同步 SQL 与 Java 两种拼接方式，复测高位相同低位的多页签用例。
  */
+
 package org.jfzr.economy.zenith;
 
 import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;

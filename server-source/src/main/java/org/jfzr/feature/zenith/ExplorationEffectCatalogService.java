@@ -1,9 +1,9 @@
-/*
- * 【模块职责】扫描副本与特效资源目录，建立开放探索边界入口索引与缺失特效安全降级表。
+/* 【模块职责】扫描副本与特效资源目录，建立开放探索边界入口索引与缺失特效安全降级表。
  * 【上游入口与下游输出】只读扫描 Resource/Common/Database/Stage 与 Resource/AppleMain/Effect，输出不可变目录。
  * 【线程模型与不变量】加载后完全不可变、线程安全；绝不修改或删除原版资源文件。
  * 【安全修改指南（供人类与轻量 AI 阅读）】仅提供合法探索区域与特效回退元数据，禁止绕过服务端边界校验。
  */
+
 package org.jfzr.feature.zenith;
 
 import java.io.IOException;

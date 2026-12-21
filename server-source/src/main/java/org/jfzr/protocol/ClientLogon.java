@@ -1,9 +1,9 @@
-/*
- * 【模块职责】解析登录上行的账户、验证字段与客户端标记。
+/* 【模块职责】解析登录上行的账户、验证字段与客户端标记。
  * 【上游入口与下游输出】GatewayHandler 接收 0x712B 后交给 read；本类只读取包体。
  * 【线程模型与不变量】每次新建游标；解析出的敏感验证内容不能直接写日志，也不等于认证通过。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改宽/窄字符串时跑 Phase4TransportRegression，使用合成账号。
  */
+
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

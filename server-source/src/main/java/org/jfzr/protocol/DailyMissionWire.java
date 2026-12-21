@@ -1,9 +1,9 @@
-/*
- * 【模块职责】读取日常接取、完成列表并编码任务状态与积分。
+/* 【模块职责】读取日常接取、完成列表并编码任务状态与积分。
  * 【上游入口与下游输出】DailyMissionSync 使用 0xFF4C、0xD3DA 的原生有界列表，状态可发 0x8F32。
  * 【线程模型与不变量】解析校验尾及列表大小；不在这里接任务、改进度或派发积分。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改容器标签后跑 Phase8PlayabilityRegression 与 p4_feature_completion_e2e.py 日常链。
  */
+
 package org.jfzr.protocol;
 
 import java.time.Instant;

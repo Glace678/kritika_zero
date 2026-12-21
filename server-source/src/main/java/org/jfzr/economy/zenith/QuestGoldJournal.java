@@ -1,9 +1,9 @@
-/*
- * 【模块职责】把普通任务已入包的固定物品与正金币奖励记入统一双录账。
+/* 【模块职责】把普通任务已入包的固定物品与正金币奖励记入统一双录账。
  * 【上游入口与下游输出】QuestRuntimeDao 在真实完成事务内调用；对应虚拟世界科目 system:quest。
  * 【线程模型与不变量】每一角色、任务、周期仅有一次普通完成；实读钱包与收据后才记账。
  * 【安全修改指南】不用于接取、批处理、经验或可选物品；禁止把协议回包当作资产收据。
  */
+
 package org.jfzr.economy.zenith;
 
 import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;

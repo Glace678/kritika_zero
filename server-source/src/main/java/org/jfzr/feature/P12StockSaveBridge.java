@@ -1,9 +1,9 @@
-/*
- * 【模块职责】把交易、点券兑换与批量出售落入角色主存档及复式账本。
+/* 【模块职责】把交易、点券兑换与批量出售落入角色主存档及复式账本。
  * 【上游入口与下游输出】P12 服务调用；0x5005、0xFA1F、0xBB33、0x057A、0xCB21 同步变更角色、库存、托管和流水。
  * 【线程模型与不变量】沿用 runAtomic 的 IMMEDIATE 或 SAVEPOINT；失败整单回滚，UID 不能分身。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改动槽位或税率后运行 ZenithLedgerRegression 及 P12DeepeningRegression。
  */
+
 package org.jfzr.feature;
 
 import java.sql.Connection;

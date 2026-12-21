@@ -1,9 +1,9 @@
-/*
- * 【模块职责】校验到校、活动标识和限时挑战状态；不执行支付、抽取、发物品或修改凭据。
+/* 【模块职责】校验到校、活动标识和限时挑战状态；不执行支付、抽取、发物品或修改凭据。
  * 【上游入口与下游输出】0x8E56/0xD634、0x6008、0x1E9B 等经 P12 DAO 操作出勤与活动计数。
  * 【线程模型与不变量】每次申请先完整解码；同服自然日同帐号同活动只签到一次，计数不允许整型回绕。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改日期分界或事件键请运行 ZenithSocialRegression。
  */
+
 package org.jfzr.progression.social;
 
 import static org.jfzr.feature.P12EventSessionService.*;

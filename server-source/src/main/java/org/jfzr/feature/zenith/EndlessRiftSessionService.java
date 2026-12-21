@@ -1,9 +1,9 @@
-/*
- * 【模块职责】管理有状态的无尽裂隙闯关会话，集成 WFC+AC-3 连通地牢拓扑与 Fisher 自然梯度首领自适应。
+/* 【模块职责】管理有状态的无尽裂隙闯关会话，集成 WFC+AC-3 连通地牢拓扑与 Fisher 自然梯度首领自适应。
  * 【上游入口与下游输出】直接调用 RiftPreview.generateTopology 与 FisherPolicy，输出房间导航与楼层奖励。
  * 【线程模型与不变量】每个会话按 characterId 独立隔离并加同步锁，楼层拓扑保持全连通且熵不低于下界。
  * 【安全修改指南（供人类与轻量 AI 阅读）】楼层推进须经合法房间连通校验，严禁跳层或无种子随机。
  */
+
 package org.jfzr.feature.zenith;
 
 import java.util.Map;

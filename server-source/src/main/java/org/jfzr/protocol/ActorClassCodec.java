@@ -1,9 +1,9 @@
-/*
- * 【模块职责】定位或替换角色包中的职业与等级字段。
+/* 【模块职责】定位或替换角色包中的职业与等级字段。
  * 【上游入口与下游输出】ConsumableResourceSync 等沿当前角色标识更新已知布局位置。
  * 【线程模型与不变量】修改生成的包而非存档；不能将另一角色同长度字段误认为当前目标。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改定位按实际姓名与字段核对，再跑 RecoveryRegression 和选角回归。
  */
+
 package org.jfzr.protocol;
 
 import java.util.Arrays;

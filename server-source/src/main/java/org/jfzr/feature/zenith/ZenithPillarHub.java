@@ -1,9 +1,9 @@
-/*
- * 【模块职责】统一托管 Phase 14 全部 23 座圣柱的服务端运行实例与只读健康状态快照。
+/* 【模块职责】统一托管 Phase 14 全部 23 座圣柱的服务端运行实例与只读健康状态快照。
  * 【上游入口与下游输出】由 GameContext 初始化并持有，向处理器及 AdminControlPlane(/api/view?view=zenith) 提供查询。
  * 【线程模型与不变量】所有子服务均为不可变或内部线程安全；缺失可选 XML 时优雅降级，绝不阻断开服。
  * 【安全修改指南（供人类与轻量 AI 阅读）】仅暴露只读状态投影，严禁通过此中枢执行写库或修改原版资源。
  */
+
 package org.jfzr.feature.zenith;
 
 import java.nio.file.Files;

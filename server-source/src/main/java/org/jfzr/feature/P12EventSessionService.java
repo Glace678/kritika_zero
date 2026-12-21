@@ -1,9 +1,9 @@
-/*
- * 【模块职责】隔离活动、教学、会话设置及限时挑战的上行处理。
+/* 【模块职责】隔离活动、教学、会话设置及限时挑战的上行处理。
  * 【上游入口与下游输出】P12WaveHandlers 将 0x8E56、0x6008 等交给 EventRequests，返回原协议回执。
  * 【线程模型与不变量】活动校验完成后才提交 WAL；查询不创建奖励，缺少标识不猜默认活动。
  * 【安全修改指南（供人类与轻量 AI 阅读）】核对 C2S 字段后运行 ZenithSocialRegression；会话认证另行维护。
  */
+
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;

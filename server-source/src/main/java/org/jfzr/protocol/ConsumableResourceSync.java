@@ -1,9 +1,9 @@
-/*
- * 【模块职责】在消耗品或复活业务完成后同步玩家生命和蓝量。
+/* 【模块职责】在消耗品或复活业务完成后同步玩家生命和蓝量。
  * 【上游入口与下游输出】ReviveSync 等输入已核实资源，发布 0xE776 与 0x221A。
  * 【线程模型与不变量】会话状态只应由当前角色的权威值刷新，不从客户端蓝量显示反推余额。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改资源字段后跑 ZenithCastBoundaryRegression 与实际用药、复活回归。
  */
+
 package org.jfzr.protocol;
 
 import java.util.Collections;

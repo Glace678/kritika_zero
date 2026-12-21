@@ -1,9 +1,9 @@
-/*
- * 【模块职责】编解码消耗品使用请求、用后状态和结果字段。
+/* 【模块职责】编解码消耗品使用请求、用后状态和结果字段。
  * 【上游入口与下游输出】ConsumableUseService 与 SkillResetSync 调用，结果 0x3725 接收已核实的使用状态。
  * 【线程模型与不变量】只解析槽位或编码业务结果，不扣堆叠、不重置技能。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改状态或包体后跑 Phase8PlayabilityRegression，并核对合法使用与拒绝。
  */
+
 package org.jfzr.protocol;
 
 import java.sql.Connection;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】处理背包、商店与道具请求，批量出售按真实页签、槽和数量结算。
+/* 【模块职责】处理背包、商店与道具请求，批量出售按真实页签、槽和数量结算。
  * 【上游入口与下游输出】P12EconomyService 分发 0xFA1F 至库存事务，0xC452 校验已持有宠物食品后才返回 0xE215。
  * 【线程模型与不变量】网络线程解析完整请求，库存和设置检查交给 WAL；损坏数组不得降级为单槽出售。
  * 【安全修改指南（供人类与轻量 AI 阅读）】新增食物先核实静态分类，运行 ZenithLedgerRegression 的误售与异主反例。
  */
+
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;

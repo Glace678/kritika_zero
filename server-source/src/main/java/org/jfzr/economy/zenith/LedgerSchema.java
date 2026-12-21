@@ -1,9 +1,9 @@
-/*
- * 【模块职责】在经济写事务里建立私有账本版本、复式分录及托管表，不改变现有角色表。
+/* 【模块职责】在经济写事务里建立私有账本版本、复式分录及托管表，不改变现有角色表。
  * 【上游入口与下游输出】UnifiedGameLedgerRepository 首次写入时调用；输出 economy_* 表与防篡改触发器。
  * 【线程模型与不变量】沿用 WAL 单写或 BEGIN IMMEDIATE；不缓存未提交 DDL，借贷互引在提交时检查。
  * 【安全修改指南（供人类与轻量 AI 阅读）】升级时新增版本迁移，运行 ZenithLedgerRegression 的首次回滚与篡改反例。
  */
+
 package org.jfzr.economy.zenith;
 
 import java.sql.Connection;

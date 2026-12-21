@@ -1,9 +1,9 @@
-/*
- * 【模块职责】区分角色好友与帐号挚友，保留师徒入口和既有跨模块字节读取方法。
+/* 【模块职责】区分角色好友与帐号挚友，保留师徒入口和既有跨模块字节读取方法。
  * 【上游入口与下游输出】P12SocialService 调用，0xD2A3 等转交 FriendRequests，0xE9B6 等走师徒流程。
  * 【线程模型与不变量】会话身份不用于猜测对方身份；好友写入走 DAO 的 WAL 事务。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改好友协议请同步核对 FriendRequests，运行 ZenithSocialRegression。
  */
+
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】使用服主已显式授予本角色、绑定指定效果的隔离养成点，逐次原子记账。
+/* 【模块职责】使用服主已显式授予本角色、绑定指定效果的隔离养成点，逐次原子记账。
  * 【上游入口与下游输出】0x3BAC → p12_progression_state 的余额、分效果等级及总进度 → 0xD03C。
  * 【线程模型与不变量】WAL 单写事务同时扣点和升级；不从 XML 上限推导余额，不从角色原存档扣点。
  * 【安全修改指南（供人类与轻量 AI 阅读）】授权键和总等级兼容键必须同事务，运行 ZenithSocialRegression。
  */
+
 package org.jfzr.progression.social;
 
 import static org.jfzr.social.community.SocialBody.require;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】把真实普通公会创建费记入统一金币双录。
+/* 【模块职责】把真实普通公会创建费记入统一金币双录。
  * 【上游入口与下游输出】GuildDao 成功建公会并插入 MASTER 后调用，转入 system:guild_creation。
  * 【线程模型与不变量】仅使用创建公会的原写事务；钱包实读与费用一致才记账。
  * 【安全修改指南】不能将预览、已有公会、失败请求、免费创建或新手公会调和当作付费创建。
  */
+
 package org.jfzr.economy.zenith;
 
 import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;

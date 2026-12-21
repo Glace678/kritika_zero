@@ -1,9 +1,9 @@
-/*
- * 【模块职责】处理交易所查询、金币托管和撮合；真实订单使用整数报价。
+/* 【模块职责】处理交易所查询、金币托管和撮合；真实订单使用整数报价。
  * 【上游入口与下游输出】P12WaveHandlers 分发 0xBB33、0x057A、0xCB21，经 P12StockSaveBridge 变更角色钱包。
  * 【线程模型与不变量】先验证请求再交给单写事务；浮点汇率只供展示，所有成交必须匹配已托管金额。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用 ZenithLedgerRegression 复测精确报价、过量与不足、撤回及竞争成交。
  */
+
 package org.jfzr.feature;
 
 import java.util.ArrayList;

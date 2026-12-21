@@ -1,9 +1,9 @@
-/*
- * 【模块职责】基于原版 RoleCombatInfo.xml 实现“魔王降临”可操控领主化身战斗会话与职业职责映射。
+/* 【模块职责】基于原版 RoleCombatInfo.xml 实现“魔王降临”可操控领主化身战斗会话与职业职责映射。
  * 【上游入口与下游输出】读取 Common/Database/RoleCombatInfo.xml，提供开局、领主施法、受击狂暴与安全退场。
  * 【线程模型与不变量】目录加载后不可变；会话按房间隔离，退场时归零化身状态，绝不污染角色常驻面板。
  * 【安全修改指南（供人类与轻量 AI 阅读）】禁用 XML DTD，新增领主技能冷却须保持正数并复跑回归。
  */
+
 package org.jfzr.feature.zenith;
 
 import java.nio.file.Files;

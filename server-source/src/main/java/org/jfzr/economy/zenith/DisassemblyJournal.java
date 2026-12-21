@@ -1,9 +1,9 @@
-/*
- * 【模块职责】给装备分解逐个核销旧 UID，并对每个实际材料堆叠和金币手续费写入双录账。
+/* 【模块职责】给装备分解逐个核销旧 UID，并对每个实际材料堆叠和金币手续费写入双录账。
  * 【上游入口与下游输出】DisassembleService 以已锁定的角色和服务端配方调用，发放仍由 RewardInventory 决定。
  * 【线程模型与不变量】不另开连接，不自提交；销毁输入与所有增量、身份、余额任一不符即回滚整个批次。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改材料堆叠时同时验证新堆栈和向现有堆栈合并，不能记客户端声明量。
  */
+
 package org.jfzr.economy.zenith;
 
 import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.item;

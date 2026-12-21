@@ -1,9 +1,9 @@
-/*
- * 【模块职责】把强化的金币与强化石消耗、原装备身份和完整保底进度放在同一结算边界。
+/* 【模块职责】把强化的金币与强化石消耗、原装备身份和完整保底进度放在同一结算边界。
  * 【上游入口与下游输出】0xE61E 由 EnhanceService 调用，写主背包和 economy_enhance_pity；旧表只镜像前十次。
  * 【线程模型与不变量】独占写连接；道具 UID、扣款或保底不匹配则整次尝试回滚。
  * 【安全修改指南（供人类与轻量 AI 阅读）】旧库最多记录十次失败，修改上限后测试第十一至第十八次及失败重启。
  */
+
 package org.jfzr.economy.zenith;
 
 import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】编解码商城商品和礼包列表的原生容器。
+/* 【模块职责】编解码商城商品和礼包列表的原生容器。
  * 【上游入口与下游输出】FeaturePackets 与 FeatureHandler 生成商城列表时调用，产品列表使用标签 7344。
  * 【线程模型与不变量】只映射已选商品与价格；不扣余额或发商品，容器计数与实际项目一致。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改列表结构后跑 p4_feature_completion_e2e.py 的购买列表快照。
  */
+
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

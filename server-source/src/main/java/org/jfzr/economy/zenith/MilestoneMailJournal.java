@@ -1,9 +1,9 @@
-/*
- * 【模块职责】在本地单人里程碑邮件领取事务内同时核对金币和真正入包的附件。
+/* 【模块职责】在本地单人里程碑邮件领取事务内同时核对金币和真正入包的附件。
  * 【上游入口与下游输出】MailService 核实邮件模板后调用；保留原邮件账本键和既有货币来源。
  * 【线程模型与不变量】不另开连接；库存、金币或实际序列不一致时使已读／已领及全部奖励回滚。
  * 【安全修改指南】不要将玩家或管理员邮件标记为里程碑；旧库不允许用行号替代物品序列。
  */
+
 package org.jfzr.economy.zenith;
 
 import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;

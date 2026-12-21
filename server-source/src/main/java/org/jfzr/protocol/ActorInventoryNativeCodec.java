@@ -1,9 +1,9 @@
-/*
- * 【模块职责】维护演员库存、技能等级和装备变动的原生布局。
+/* 【模块职责】维护演员库存、技能等级和装备变动的原生布局。
  * 【上游入口与下游输出】BackpackSender 使用 0xED8C 库存定义；EquipmentSync 输出 0x4BE3，SkillActions 复用技能布局。
  * 【线程模型与不变量】按 opcode 选择布局；只是编码或回读快照，不改变物品和角色。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改字段时跑 p4_feature_completion_e2e.py 和 RecoveryRegression。
  */
+
 package org.jfzr.protocol;
 
 import java.util.LinkedHashMap;

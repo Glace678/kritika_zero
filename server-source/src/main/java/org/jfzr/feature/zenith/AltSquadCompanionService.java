@@ -1,9 +1,9 @@
-/*
- * 【模块职责】管理同账号小号 AI 助战军团编队（单人凑齐 4 人团本协同）与灵宠磁吸拾取聚合。
+/* 【模块职责】管理同账号小号 AI 助战军团编队（单人凑齐 4 人团本协同）与灵宠磁吸拾取聚合。
  * 【上游入口与下游输出】读写 game_character 与幂等表 p14_alt_squad_preset，衔接 SoloRaidDirector。
  * 【线程模型与不变量】严禁跨账号拉取小号或重复选主号；AI 仅作用于本地单人/房主授权副本会话。
  * 【安全修改指南（供人类与轻量 AI 阅读）】保持战术决策确定性，禁止对线上 jfzr.db 跑测试。
  */
+
 package org.jfzr.feature.zenith;
 
 import java.sql.Connection;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】为本地社交与交易分发会话请求，交易需双方确认且封单与库存一致。
+/* 【模块职责】为本地社交与交易分发会话请求，交易需双方确认且封单与库存一致。
  * 【上游入口与下游输出】0xFDC8 建单、0xD57C 锁定、0x5005 经 P12StockSaveBridge 成交或拒绝。
  * 【线程模型与不变量】按交易号原子变更内存状态，主库结算需再次比对持久化锁单；重启不复用交易号。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改动交易状态机后运行 ZenithLedgerRegression 与 P12AllWavesRegression。
  */
+
 package org.jfzr.feature;
 
 import java.util.LinkedHashSet;

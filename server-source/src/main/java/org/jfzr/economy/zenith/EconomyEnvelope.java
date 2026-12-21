@@ -1,9 +1,9 @@
-/*
- * 【模块职责】在经济入口区分已校验的在线封包与无网络的本地调用。
+/* 【模块职责】在经济入口区分已校验的在线封包与无网络的本地调用。
  * 【上游入口与下游输出】点券、商城、交易服务传入 Session 与 Packet；只返回精确长度的业务体。
  * 【线程模型与不变量】无共享状态；在线请求必须通过原封装校验且已选角色，不做截断降级。
  * 【安全修改指南（供人类与轻量 AI 阅读）】长度要和原始字段表对账，更新 ZenithLedgerRegression 的尾字节及长度拒绝用例。
  */
+
 package org.jfzr.economy.zenith;
 
 import org.jfzr.protocol.NativeRequestEnvelope;

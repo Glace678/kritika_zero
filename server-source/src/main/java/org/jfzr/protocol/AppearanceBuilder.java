@@ -1,9 +1,9 @@
-/*
- * 【模块职责】扫描角色外观包中的部件槽、槽标签与哈希。
+/* 【模块职责】扫描角色外观包中的部件槽、槽标签与哈希。
  * 【上游入口与下游输出】独立外观辅助当前未见生产调用；正式角色外观沿 RoleBusinessFrames 检查。
  * 【线程模型与不变量】按原字符串边界定位；不改变角色模型、库存或外观归属。
  * 【安全修改指南（供人类与轻量 AI 阅读）】若接线先做已知包的逐槽回读，再跑 p4_feature_completion_e2e.py。
  */
+
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

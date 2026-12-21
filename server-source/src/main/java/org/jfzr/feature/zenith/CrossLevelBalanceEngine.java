@@ -1,9 +1,9 @@
-/*
- * 【模块职责】基于原版 StageCorrectSettingInfo.xml 实现跨等级好友同刷动态天平与掉落保护。
+/* 【模块职责】基于原版 StageCorrectSettingInfo.xml 实现跨等级好友同刷动态天平与掉落保护。
  * 【上游入口与下游输出】读取 Common/Database/StageCorrectSettingInfo.xml，输出成员缩放后属性与贡献权重。
  * 【线程模型与不变量】加载后不可变线程安全；仅作用于非 PvP 副本，绝不永久修改角色持久化面板。
  * 【安全修改指南（供人类与轻量 AI 阅读）】禁用外部 DTD，缩放系数严格有界，修改后复跑 P14FinalCompletionRegression。
  */
+
 package org.jfzr.feature.zenith;
 
 import java.nio.file.Files;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】在法定城镇购买事务内记金币支出及按原 UID 入库的进账。
+/* 【模块职责】在法定城镇购买事务内记金币支出及按原 UID 入库的进账。
  * 【上游入口与下游输出】TownShopSync 校验商人和商品并完成库存／钱包后调用；仅写统一双录主账。
  * 【线程模型与不变量】复用同一 BEGIN IMMEDIATE；未证明的物品序号或数量使整笔购买回滚。
  * 【安全修改指南】不得将商人/商品号当请求去重键；不扩展到出售、回购或无原始序号的历史模式。
  */
+
 package org.jfzr.economy.zenith;
 
 import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;

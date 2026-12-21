@@ -1,9 +1,9 @@
-/*
- * 【模块职责】按原商人票据为普通堆叠的部分出售与回购记金币和物品双录。
+/* 【模块职责】按原商人票据为普通堆叠的部分出售与回购记金币和物品双录。
  * 【上游入口与下游输出】TownShopSync 在真实卖价及背包槽位确定后调用；钱包更新后写入统一账本。
  * 【线程模型与不变量】沿用同一 BEGIN IMMEDIATE；堆叠必须留在原实例、原槽位及原 UID。
  * 【安全修改指南】不要用行号替代原 UID；无已入账票据不补历史，也不重记单件回购。
  */
+
 package org.jfzr.economy.zenith;
 
 import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;

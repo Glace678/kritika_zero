@@ -1,9 +1,9 @@
-/*
- * 【模块职责】提供已知上行的诊断名称与去向说明。
+/* 【模块职责】提供已知上行的诊断名称与去向说明。
  * 【上游入口与下游输出】GameHandler 未路由记录用 known、disposition、name；0xC356 与 0x4BB9 名称列于表中。
  * 【线程模型与不变量】表在静态初始化填充；诊断标志不是正式分派或成功授权。
  * 【安全修改指南（供人类与轻量 AI 阅读）】新增 opcode 先对照真实路由，再跑 ZenithDispatchRegression。
  */
+
 package org.jfzr.protocol;
 
 import java.util.LinkedHashMap;
