@@ -1,0 +1,334 @@
+// 【模块职责】城镇移动、入村、购物与物品分派。
+// 【上游入口与下游输出】游戏会话分派器调用本域；使用原有消息、服务和存储接口。
+// 【线程模型与不变量】跨地图前后按原有 AOI 可见性和会话归属发布。
+// 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
+package org.jfzr.handler;
+
+import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
+import java.util.Map;
+import java.util.Objects;
+import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.CharacterProgressDao;
+import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.feature.DyePointService;
+import org.jfzr.feature.PackageUseService;
+import org.jfzr.game.EnhanceSync;
+import org.jfzr.game.MonsterExperienceSync;
+import org.jfzr.game.MonsterLootSync;
+import org.jfzr.game.StageBusinessFrames;
+import org.jfzr.game.TownShopSync;
+import org.jfzr.game.TutorialProgressSync;
+import org.jfzr.game.VillageReturnSync;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher;
+import org.jfzr.net.aoi.VillagePositionStream;
+import org.jfzr.protocol.GameBatch;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.RoleBusinessFrames;
+import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.ServerFrameCatalog;
+import org.jfzr.protocol.StageLifecycleNativeCodec;
+import org.jfzr.protocol.VillageReturnCodec;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+import org.jfzr.util.Hex;
+import static org.jfzr.handler.GameHandler.log;
+import static org.jfzr.handler.OpcodeCatalog.*;
+
+final class TownServiceRouter {
+  static void bindInventory(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
+    index.positioned("character.skill", (h, s, p) -> h.skills.onPacket(s, p), OP_CHARACTER_SKILL_FEDA, OP_CHARACTER_SKILL_F8F0, OP_CHARACTER_SKILL_F395);
+    index.positioned("character.equipment", (h, s, p) -> h.equipmentActions.onPacket(s, p),
+        OP_CHARACTER_EQUIPMENT_B566, OP_CHARACTER_EQUIPMENT_C43A, OP_CHARACTER_EQUIPMENT_AA2E);
+    index.positioned("character.consumable", TownServiceRouter::consumeOrReset, OP_CHARACTER_CONSUMABLE);
+    index.positioned("economy.enhance", (h, s, p) -> EnhanceSync.handle(h.ctx, s, p), OP_ECONOMY_ENHANCE);
+    index.positioned("economy.shop", (h, s, p) -> TownShopSync.handle(h.ctx, s, p), OP_ECONOMY_SHOP_2878, OP_ECONOMY_SHOP_BE87);
+    index.game("inventory.move", TownServiceRouter::moveInventoryItem, OP_INVENTORY_MOVE);
+    index.game("inventory.pickup", (h, s, p) -> MonsterLootSync.pickup(h.ctx, h.questSync, s, p.body()), OP_INVENTORY_PICKUP);
+    index.game("inventory.package", (h, s, p) -> PackageUseService.open(h.ctx, s, p), OP_INVENTORY_PACKAGE);
+    index.game("inventory.change", (h, s, p) -> h.inventoryActions.handle(s, p), OP_INVENTORY_CHANGE_C89D, OP_INVENTORY_CHANGE_E4DA);
+    index.game("economy.catalog", TownServiceRouter::onCashProductList, OP_CASH_PRODUCT_LIST);
+    index.game("economy.dye", (h, s, p) -> DyePointService.purchase(h.ctx, s, p), OP_ECONOMY_DYE);
+  }
+
+  static void notePosition(GameHandler game, Session clientSession, Packet packet) {
+    if (!clientSession.villageEntry()
+        && org.jfzr.protocol.LootPositionCodec.supports(packet.opcode())) {
+      clientSession.stageRoom().combat().observeMotion(clientSession, packet);
+    }
+    VillageReturnSync.notePosition(clientSession, packet);
+    if (game.villagePositions != null && org.jfzr.protocol.LootPositionCodec.supports(packet.opcode())) {
+      game.villagePositions.changed(clientSession);
+    }
+    if (game.aoi != null) {
+      game.aoi.update(clientSession);
+    }
+    MonsterLootSync.notePosition(clientSession, packet);
+  }
+
+  static void consumeOrReset(GameHandler game, Session session, Packet packet) throws Exception {
+    if (!game.skills.onPacket(session, packet)) {
+      SessionPreparation.prepareSession(game, session, packet);
+      game.features.onUseItem(session, packet);
+    }
+  }
+
+  static void moveInventoryItem(GameHandler game, Session clientSession, Packet packet) throws Exception {
+    log.info(
+        "[move] \u2605C2S 0x0C66 Move len={} body={}",
+        packet.bodyLength(),
+        Hex.toHex(packet.body(), 0, packet.bodyLength()));
+    game.features.onMoveItem(clientSession, packet);
+  }
+
+  static void onCashProductList(GameHandler game, Session clientSession, Packet packet) {
+    log.info("[Game] RequestDirectPurchaseProductInfoList(0x7593) → 回 0xB775 商品表 + 0xAF3A 账号变更");
+    GameBatch.Frame currentFrame = new ServerFrameCatalog(game.ctx).frame(clientSession, 7);
+    if (currentFrame == null) {
+      log.warn("[Game]   \u5e27\u5e93 #7 (0xB775) \u7f3a\u5931\uff0c\u65e0\u6cd5\u5e94\u7b54");
+    } else {
+      game.ctx.sendPacket(clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
+      log.info("[Game]   \u5df2\u56de 0xB775 ({}B)", currentFrame.body().length);
+      if (!clientSession.vipFrameSent()) {
+        clientSession.vipFrameSent(true);
+        GameBatch.Frame localFrame = new ServerFrameCatalog(game.ctx).frame(clientSession, 156);
+        if (localFrame != null) {
+          StagePresentationFrames.sendCapturedPacket(game,
+              clientSession, new Packet(localFrame.opcode(), localFrame.body()));
+          log.info(
+              "[Game]   \u5df2\u56de 0xAF3A OnAccountChangeInfos ({}B) \u2014\u2014"
+                  + " VIP/\u8d26\u53f7\u53d8\u66f4",
+              localFrame.body().length);
+        } else {
+          log.warn("[Game]   \u5e27\u5e93 #156 (0xAF3A) \u7f3a\u5931");
+        }
+      }
+    }
+  }
+
+  static void resetDungeonStateOnReturnVillage(GameHandler game, Session clientSession) {
+    String text = clientSession == null ? null : clientSession.currentStage();
+    clientSession.leaveStageRoom();
+    clientSession.clearWaveAckCounts();
+    clientSession.pendingSectorTail(null);
+    clientSession.pendingSectorName(null);
+    clientSession.pendingLoadEndBody(null);
+    clientSession.pendingReopenGate(null);
+    clientSession.changeSectorLoadEndSent(false);
+    clientSession.combatBossSector(false);
+    clientSession.sectorResetStage(null);
+    clientSession.clearedSectors().clear();
+    log.info("[Game]   ★返回城镇 ⇒ 已重置副本状态（原 stage={}；当前按【全部副本】处理，特定副本豁免待补充）", text);
+  }
+
+  static void onReturnVillage(GameHandler game, Session clientSession, Packet packet) {
+    log.info(
+        "[Game] \u2605ReturnVillage(0x943F) \u6536\u5230 body={}",
+        Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 40)));
+    MonsterExperienceSync.drain(game.ctx, clientSession);
+    resetDungeonStateOnReturnVillage(game, clientSession);
+    CharacterDao.Character currentCharacter =
+        clientSession.characterId() > 0
+            ? game.ctx.characters().findById((long) clientSession.characterId())
+            : null;
+    String text = returnVillageFor(game, currentCharacter);
+
+    StageLicenseDao.ReturnPoint returnPoint =
+        currentCharacter == null
+            ? null
+            : game.ctx.stageLicenses().latestOriginPoint(currentCharacter.id(), text);
+    String currentText =
+        returnPoint == null ? game.ctx.stageInfos().startingSector(text) : returnPoint.sector();
+    clientSession.pendingVillageReturn(returnPoint);
+    log.info(
+        "[dungeon-return] \u56de\u57ce\u76ee\u7684\u5730={} \uff08\u6765\u6e90={}\uff09",
+        text,
+        currentCharacter == null
+            ? "\u914d\u7f6e\u9ed8\u8ba4"
+            : "origin_village/current_village \u94fe");
+    if (currentCharacter != null) {
+      try {
+        boolean currentState = game.ctx.tutorials().state(currentCharacter.id()).tutorialDone();
+        game.ctx.progress().recordVillageEnter(currentCharacter.id(), text);
+        if (!currentState) {
+          TutorialProgressSync.publishCompletion(game.ctx, clientSession, currentCharacter.name());
+        }
+      } catch (RuntimeException localRuntimeException) {
+        log.warn(
+            "[Game]   \u8bb0\u5f55\u56de\u6751\u5931\u8d25: {}",
+            localRuntimeException.getMessage());
+      }
+    }
+
+    clientSession.dungeonRunId(null);
+    clientSession.dungeonRunStartedAtMillis(0L);
+    clientSession.villageEntry(true);
+    clientSession.resetQuestActors();
+    clientSession.villageASent(false);
+    clientSession.villageCSent(false);
+    clientSession.identityFrameSent(false);
+    clientSession.currentStage(text);
+    clientSession.combatSector(currentText);
+    byte[] success = VillageReturnCodec.success(text, currentText, System.currentTimeMillis());
+    game.ctx.sendPacket(clientSession, new Packet(11111, success));
+    log.info(
+        "[dungeon-return] 0x2B67 ReturnVillage village={} sector={} bytes={} acknowledges=0x943F",
+        new Object[] {text, currentText, success.length});
+  }
+
+  static String returnVillageFor(GameHandler game, CharacterDao.Character currentCharacter) {
+    String village = null;
+    if (currentCharacter != null) {
+      try {
+        village = game.ctx.stageLicenses().latestOriginVillage(currentCharacter.id());
+      } catch (RuntimeException runtimeException) {
+        log.warn(
+            "[Game]   \u8bfb\u53d6\u56de\u57ce\u6765\u6e90\u57ce\u9547\u5931\u8d25: {}",
+            runtimeException.getMessage());
+      }
+
+      if (village == null || village.isBlank()) {
+        try {
+          CharacterProgressDao.Progress progress = game.ctx.progress().find(currentCharacter.id());
+          if (progress != null
+              && progress.currentVillage() != null
+              && !progress.currentVillage().isBlank()) {
+            village = progress.currentVillage();
+          }
+        } catch (RuntimeException currentRuntimeException) {
+          log.warn(
+              "[Game]   \u8bfb\u53d6\u6700\u540e\u6240\u5728\u57ce\u9547\u5931\u8d25: {}",
+              currentRuntimeException.getMessage());
+        }
+      }
+    }
+
+    if (village == null || village.isBlank()) {
+      village = game.ctx.stageInfos().setting("default_village");
+    }
+    return village;
+  }
+
+  static byte[] joinVillageBody(String firstField, String secondField) {
+    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(64);
+    payloadStream.writeBytes(RoleListBuilder.wstr(firstField));
+    payloadStream.writeBytes(RoleListBuilder.wstr(secondField));
+    return payloadStream.toByteArray();
+  }
+
+  static void publishVillageTail(GameHandler game, Session clientSession) {
+    if (clientSession.villageCSent()) {
+      log.info("[Game]   \u6751\u5e84 C \u6bb5\u5df2\u53d1\u8fc7\uff0c\u8df3\u8fc7");
+      return;
+    }
+    clientSession.villageCSent(true);
+    String currentCurrentName = RoleSelection.currentName(game, clientSession);
+    int number = 0;
+
+    try (var batch = game.ctx.writeBatch(clientSession)) {
+      for (Packet currentPacket : new StageBusinessFrames(game.ctx).fixedNpcs(clientSession)) {
+        game.ctx.sendPacket(clientSession, currentPacket);
+        number++;
+      }
+
+      // Dedicated VillageLoadEnd (0x305A / 12378) sender matching schedule #702 (suppressed in
+      // TRACK4_OMIT).
+      game.ctx.sendPacket(clientSession, new Packet(F_VILLAGE_LOAD_END, new byte[0]));
+      log.info("[Game]   ★已下发 0x305A VillageLoadEnd (0B) —— 通知客户端关闭城镇加载页");
+
+      sendVillageReferences(game, clientSession);
+    }
+
+    log.info("[Game]   已回【村庄 C 段】{} 帧（#653-738：CreateNpc×49 + 村庄系统）", number);
+  }
+
+  static void sendVillageReferences(GameHandler game, Session clientSession) {
+    ServerFrameCatalog villageCatalog = new ServerFrameCatalog(game.ctx);
+    for (int index = 653; index <= 738; index++) {
+      int opcodeAt = ServerFrameCatalog.opcodeAt(index);
+      if (opcodeAt != 27988 && opcodeAt != 24299 && opcodeAt != 3872) {
+        GameBatch.Frame refFrame = villageCatalog.frame(clientSession, index);
+        if (refFrame != null) {
+          StagePresentationFrames.sendCapturedPacket(game, clientSession, new Packet(refFrame.opcode(), refFrame.body()));
+        }
+      }
+    }
+  }
+
+  static void sendActualOtherPlayers(GameHandler game, Session clientSession) {
+    RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(game.ctx);
+    ArrayList entries = new ArrayList();
+
+    for (Session currentClientSession :
+        game.aoi == null
+            ? game.ctx.sessions().byStage(Stage.GAME)
+            : game.aoi.candidates(clientSession, game.ctx.sessions())) {
+      if (currentClientSession != clientSession
+          && currentClientSession.channel().isActive()
+          && currentClientSession.identityFrameSent()
+          && currentClientSession.characterId() > 0
+          && (currentClientSession.stageRoom() == clientSession.stageRoom()
+              || currentClientSession.villageEntry() && clientSession.villageEntry())
+          && Objects.equals(currentClientSession.currentStage(), clientSession.currentStage())
+          && Objects.equals(currentClientSession.combatSector(), clientSession.combatSector())) {
+        RoleBusinessFrames.Scene scene = currentClientSession.sceneIdentity();
+        float[] floatArray = currentClientSession.scenePosition();
+        float[] currentFloatArray = currentClientSession.sceneDirection();
+        if (scene != null
+            && floatArray != null
+            && currentFloatArray != null
+            && scene.actorSerial() == currentClientSession.playerSerial()) {
+          CharacterDao.Character currentCharacter =
+              game.ctx.characters().findById((long) currentClientSession.characterId());
+          if (currentCharacter != null) {
+            RoleBusinessFrames.Scene currentScene = sceneAt(scene, floatArray, currentFloatArray);
+            game.ctx.sendPacket(
+                clientSession,
+                roleBusinessFrames.otherPlayer(
+                    roleBusinessFrames.snapshot(
+                        currentClientSession.account(),
+                        currentCharacter,
+                        currentClientSession.villageEntry()),
+                    currentScene));
+            entries.add(VillagePositionStream.entry(scene.actorSerial(), floatArray, currentFloatArray));
+            subscribePosition(game, clientSession, currentClientSession, scene, floatArray, currentFloatArray);
+          }
+        }
+      }
+    }
+
+    if (!entries.isEmpty()) {
+      game.ctx.sendPacket(
+          clientSession,
+          new Packet(3872, StageLifecycleNativeCodec.encode(3872, Map.of("Positions", entries))));
+    }
+  }
+
+  static void subscribePosition(GameHandler game,
+      Session viewer, Session actor, RoleBusinessFrames.Scene scene, float[] position, float[] direction) {
+    if (game.villagePositions != null) {
+      game.villagePositions.introduced(viewer, actor, scene, position, direction);
+    }
+  }
+
+  static RoleBusinessFrames.Scene sceneAt(
+      RoleBusinessFrames.Scene scene, float[] position, float[] direction) {
+    return new RoleBusinessFrames.Scene(
+        scene.actorSerial(),
+        scene.objectType(),
+        scene.collisionGroup(),
+        scene.team(),
+        position[0],
+        position[1],
+        position[2],
+        direction[0],
+        direction[1],
+        direction[2],
+        scene.sx(),
+        scene.sy(),
+        scene.sz(),
+        scene.randomSeed(),
+        scene.stageMaster(),
+        scene.village());
+  }
+}

@@ -9,3 +9,19 @@
 | 功能持久层 | `org/jfzr/feature/FeatureDb.java` | 变更 SQL 或持久格式前先核对旧数据读取与事务边界 |
 
 表中的 `org/` 相对 `server-source/src/main/java/`。构建入口为 `python3 server-source/build.py --build-dir <外部输出目录>`。运行主类 `org.jfzr.ServerEntry`。可读性门禁为 `tools/readability_lint.py`；仓库对照与输出属于该入口，语法访问器在 `tools/readability_ast.py`，跨文件规则在 `tools/readability_phase18.py`。不能把“编译过”写成“玩家场景通过”。
+
+## GameHandler 分派之后
+
+`handler/GameHandler.java` 保留原来两种构造器、连接与身份交接检查、唯一冻结分派表、每会话批发送和退出回调。文件位于 `server-source/src/main/java/org/jfzr/`。
+
+| 想改什么 | 到哪里找 |
+|---|---|
+| 原版编号与入口路由 | `handler/OpcodeCatalog.java`；领域注册器直接把实际业务方法放进同一张表 |
+| 换线、角色创建或选择 | `SessionGatewayRouter`、`CharacterLifecycle`、`RoleSelection` |
+| 入场与区块切换 | `StageLifecycleRouter`、`StageLoadRouter`、`StageSectorRouter` |
+| 实际命中、击杀与结算 | `CombatActionRouter` |
+| 主城、购物、位置与入村 | `TownServiceRouter` |
+| 原版活动、任务和命令 | `FeatureCommandRouter` |
+| 角色身份、装备、场景帧 | `RoleIdentityFrames`、`RoleEquipmentFrames`、`StagePresentationFrames` |
+
+改协议前运行同包的 `ZenithDispatchRegression`。它穷举全部 65,536 编号 × 4 种模式，与独立冻结归属对照；这不能替代玩家行为或真机联调。
