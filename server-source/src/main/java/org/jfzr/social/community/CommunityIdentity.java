@@ -1,9 +1,9 @@
-/*
- * 【模块职责】把会话、帐号名称、角色名称和持久化编号按其实际类型对应，避免互相代用。
+/* 【模块职责】把会话、帐号名称、角色名称和持久化编号按其实际类型对应，避免互相代用。
  * 【上游入口与下游输出】好友与对战服务传入当前事务，只投影 account 和 game_character 的公开身份与等级。
  * 【线程模型与不变量】在调用方的 WAL 写事务内查询；角色缺失、软删除、非唯一名称或归属不符一律拒绝。
  * 【安全修改指南（供人类与轻量 AI 阅读）】关系表变化后复核本类 SQL，运行 ZenithSocialRegression。
  */
+
 package org.jfzr.social.community;
 
 import static org.jfzr.social.community.SocialBody.require;

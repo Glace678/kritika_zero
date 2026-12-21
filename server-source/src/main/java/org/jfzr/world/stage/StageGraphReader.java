@@ -1,9 +1,9 @@
-/*
- * 【模块职责】将单份 AllM StageInfo 结构编译为场景图，兼容直接式旧波次与包含多个 Info 的分组式波次。
+/* 【模块职责】将单份 AllM StageInfo 结构编译为场景图，兼容直接式旧波次与包含多个 Info 的分组式波次。
  * 【上游入口与下游输出】UniversalStageCatalog 传入独立文件；返回 StageGraph，保留门端点、刷怪条件和实体身份。
  * 【线程模型与不变量】逐文件构造，不跨扇区借用字段；重复坐标与 SdbImporter 同样取首项，异常首批坐标仅保留原文。
  * 【安全修改指南（供人类与轻量 AI 阅读）】新增触发种类必须显式解码、验证状态机，并重跑 tools/zenith_stages_verify.py。
  */
+
 package org.jfzr.world.stage;
 
 import static org.jfzr.world.stage.StageXml.*;

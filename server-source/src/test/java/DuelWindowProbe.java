@@ -1,9 +1,9 @@
-/*
- * 【模块职责】对已编译的第一方 DuelTimeline 只读抓取连续原始 DUL1 帧。
+/* 【模块职责】对已编译的第一方 DuelTimeline 只读抓取连续原始 DUL1 帧。
  * 【上游入口与下游输出】标准输入为合法本地练习双席动作；标准输出每帧十六进制快照。
  * 【线程模型与不变量】每场新建普通双人练习房，不修改内部对象、当前协议或真实存档。
  * 【安全修改指南】该夹具不接线上房间或客户端包，并非抗攻击测试。
  */
+
 import java.util.HexFormat;
 import java.util.Scanner;
 import org.jfzr.pvp.arena.DuelTimeline;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】只读打开三张任务静态表，校验 SDBM 主键和小端长度边界。
+/* 【模块职责】只读打开三张任务静态表，校验 SDBM 主键和小端长度边界。
  * 【上游入口与下游输出】QuestSdbRules、QuestCinematics、QuestSubMissions 传入 Sdb 目录，返回按 ID 的只读记录。
  * 【线程模型与不变量】仅启动或离线工作线程；只读静态资源，不把二进制记录当作任务授予依据。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改编码或数组上限后跑 QuestSdbRegression 的截断、哈希与填充反例。
  */
+
 package org.jfzr.world.quest;
 
 import java.nio.ByteBuffer;

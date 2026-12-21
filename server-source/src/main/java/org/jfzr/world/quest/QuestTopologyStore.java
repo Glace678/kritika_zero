@@ -1,9 +1,9 @@
-/*
- * 【模块职责】在独立数据库保存启用 XML 与 QuestList 的任务前置拓扑及来源。
+/* 【模块职责】在独立数据库保存启用 XML 与 QuestList 的任务前置拓扑及来源。
  * 【上游入口与下游输出】QuestCatalogInspector 显式导出至新文件，再只读按任务查询。
  * 【线程模型与不变量】离线单写，整体事务；从不读取角色数据或修改任务运行规则。
  * 【安全修改指南】增列须迁移本工具的格式版本；旧快照可重建，不能作任务资格依据。
  */
+
 package org.jfzr.world.quest;
 
 import java.nio.file.Files;

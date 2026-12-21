@@ -1,9 +1,9 @@
-/*
- * 【模块职责】从原始卡牌目录计算可用首轮点数、检查选牌与布阵，不以选牌完成触发胜负或通关。
+/* 【模块职责】从原始卡牌目录计算可用首轮点数、检查选牌与布阵，不以选牌完成触发胜负或通关。
  * 【上游入口与下游输出】0x034B、0x3208、0x92C8、0x2EC2 读写 p14_auto_card 与席位状态。
  * 【线程模型与不变量】每包使用当前 WAL 事务；每个卡牌标识只占一格，余额按已选卡重新计算。
  * 【安全修改指南（供人类与轻量 AI 阅读）】调整上限先核对 AutoBattleInfo.xml，运行 ZenithSocialRegression。
  */
+
 package org.jfzr.pvp.arena.autobattle;
 
 import static org.jfzr.social.community.SocialBody.require;

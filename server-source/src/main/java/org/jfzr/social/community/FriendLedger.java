@@ -1,9 +1,9 @@
-/*
- * 【模块职责】在同一事务中核验好友关系、拒绝申请选项与双向赠礼计数。
+/* 【模块职责】在同一事务中核验好友关系、拒绝申请选项与双向赠礼计数。
  * 【上游入口与下游输出】FriendRequests 读写 p12_friend_relation、p12_player_preferences 与 p12_event_progress。
  * 【线程模型与不变量】仅使用上层 DAO 的事务连接。一次领取必须对应一条尚未领取的发送记录，不生成物品。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改关系类型或收件规则后运行 ZenithSocialRegression。
  */
+
 package org.jfzr.social.community;
 
 import static org.jfzr.social.community.SocialBody.require;

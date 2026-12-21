@@ -1,9 +1,9 @@
-/*
- * 【模块职责】按原生好友、挚友和屏蔽协议解析真实身份，区分帐号与角色。
+/* 【模块职责】按原生好友、挚友和屏蔽协议解析真实身份，区分帐号与角色。
  * 【上游入口与下游输出】P12FriendMentorService 调入，0xD2A3/0xA682/0x65EF 等通过 FriendLedger 提交。
  * 【线程模型与不变量】每包单个 DAO 事务，提交后才暴露成功字段；空包命令只允许唯一已有目标。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改关系流程前核对 C2S 与应答的字段差异，运行 ZenithSocialRegression。
  */
+
 package org.jfzr.social.community;
 
 import static org.jfzr.feature.P12FriendMentorService.*;

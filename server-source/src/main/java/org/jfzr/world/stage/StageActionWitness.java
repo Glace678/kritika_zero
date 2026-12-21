@@ -1,9 +1,9 @@
-/*
- * 【模块职责】对非战斗脚本限定的无动画动作头做第二来源校验，仅核至 PlayTime 和 NextActionId。
+/* 【模块职责】对非战斗脚本限定的无动画动作头做第二来源校验，仅核至 PlayTime 和 NextActionId。
  * 【上游入口与下游输出】以 ActionInfo 原表行及 ActionList.xml 的动作簇查询原生 ActionList.db 的已登记键。
  * 【线程模型与不变量】启动后按目录首次绑定时只读静态原件；同名不同动作簇不能互换，缺失不推算。
  * 【安全修改指南（供人类与轻量 AI 阅读）】此处不解析战斗盒、事件尾或速度曲线，扩展前先补逐字段反例。
  */
+
 package org.jfzr.world.stage;
 
 import java.nio.file.Files;

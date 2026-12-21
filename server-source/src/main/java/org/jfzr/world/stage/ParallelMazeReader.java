@@ -1,9 +1,9 @@
-/*
- * 【模块职责】读取两类迷宫层级、入场要求、随机品质、特殊效果与固定积分道具的真实引用链。
+/* 【模块职责】读取两类迷宫层级、入场要求、随机品质、特殊效果与固定积分道具的真实引用链。
  * 【上游入口与下游输出】StageReferences 提供原始 ParallelMazeInfo、道具表和安全 XML 解析器；输出只读规则。
  * 【线程模型与不变量】装载期一次建立索引；保留重复权重项，不用刷怪预算或字符串尾数代替积分。
  * 【安全修改指南（供人类与轻量 AI 阅读）】更换资源版本需复查三个 XML；未证实的道具不能成为积分来源。
  */
+
 package org.jfzr.world.stage;
 
 import static org.jfzr.world.stage.ParallelMazeRules.*;

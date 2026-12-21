@@ -1,9 +1,9 @@
-/*
- * 【模块职责】从关卡动作、NPC 身份、ActionList 目录和 ActionInfo 条目证明非战斗对象的自销毁时间。
+/* 【模块职责】从关卡动作、NPC 身份、ActionList 目录和 ActionInfo 条目证明非战斗对象的自销毁时间。
  * 【上游入口与下游输出】StageInfoDao 读取静态表；StageWaveRuntime 仅为本扇区明确依赖的对象登记倒计时。
  * 【线程模型与不变量】一次编译后不可变，不使用动作名猜时长，不把脚本销毁当作击杀或奖励事件。
  * 【安全修改指南（供人类与轻量 AI 阅读）】别名冲突、循环、缺行、变速或非被动终点必须拒绝并跑反例。
  */
+
 package org.jfzr.world.stage;
 
 import java.math.BigDecimal;

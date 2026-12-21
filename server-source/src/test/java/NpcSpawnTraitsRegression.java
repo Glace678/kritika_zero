@@ -1,9 +1,9 @@
-/*
- * 【模块职责】逐一核对原版 NPC 的缩放与生命字段，并从真实 WaveSpawner 出站编码回读波次投影。
+/* 【模块职责】逐一核对原版 NPC 的缩放与生命字段，并从真实 WaveSpawner 出站编码回读波次投影。
  * 【上游入口与下游输出】独立 XML 读者输出 TSV；本类在 JDK 独立进程进行对照，不发送网络包。
  * 【线程模型与不变量】静态原件只读，人工边界用独立临时目录；未知 NPC 单独统计，不冒充已绑定。
  * 【安全修改指南（供人类与轻量 AI 阅读）】直属字段、具名继承、大整数与未知归属须分开验证。
  */
+
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;

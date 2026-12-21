@@ -1,9 +1,9 @@
-/*
- * 【模块职责】按物理 BOM 和 XML 直属父子关系读取关卡；不靠文件名猜测 ID，不把嵌套节点误认作同级标量。
+/* 【模块职责】按物理 BOM 和 XML 直属父子关系读取关卡；不靠文件名猜测 ID，不把嵌套节点误认作同级标量。
  * 【上游入口与下游输出】UniversalStageCatalog 读取 Resource/Common/Database；产出单文件 DOM、源哈希及有限标量。
  * 【线程模型与不变量】仅在加载线程使用；禁用外部实体、DTD 和网络；逐文件释放 DOM，保留精确的纳秒表示。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改变编码或数值范围时同步覆盖 BOM、损坏文件和重复变换字段回归。
  */
+
 package org.jfzr.world.stage;
 
 import java.io.ByteArrayInputStream;

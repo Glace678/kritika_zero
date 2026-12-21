@@ -1,9 +1,9 @@
-/*
- * 【模块职责】序列化房间列表和已选择的棋盘坐标，不为缺席的对手生成角色。
+/* 【模块职责】序列化房间列表和已选择的棋盘坐标，不为缺席的对手生成角色。
  * 【上游入口与下游输出】0x4921 → 0x94EB，0x3208 → 0x7358；使用 P12BinaryWireCodec 容器头。
  * 【线程模型与不变量】在房间事务内生成不可变快照；坐标按 x、y 排序，空席位只含空 ID 和零级。
  * 【安全修改指南（供人类与轻量 AI 阅读）】对照 RoomInfo 与 PlayerInfo 的序列化布局，运行 ZenithSocialRegression。
  */
+
 package org.jfzr.pvp.arena.autobattle;
 
 import static org.jfzr.social.community.SocialBody.require;

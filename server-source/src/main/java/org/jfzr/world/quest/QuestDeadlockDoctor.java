@@ -1,9 +1,9 @@
-/*
- * 【模块职责】账号归属明确的只读任务诊断；在线仅校正已验证且未推进的旧目标类型。
+/* 【模块职责】账号归属明确的只读任务诊断；在线仅校正已验证且未推进的旧目标类型。
  * 【上游入口与下游输出】离线 CLI 读 game_character、ClassInfo、character_quest/history、目标、背包与规则，输出诊断。
  * 【线程模型与不变量】离线诊断一次只读快照；在线跟随归属明确的写事务。两条路径均不发放道具、经验或许可。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改条件后跑 QuestCorpusRegression，覆盖跨账号拒绝、背包过滤和零写入。
  */
+
 package org.jfzr.world.quest;
 
 import java.nio.file.Files;

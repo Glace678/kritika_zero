@@ -1,9 +1,9 @@
-/*
- * 【模块职责】将关卡与客户端 StageList 二进制身份、标准时间、奖励区间、普通/无尽难度和迷宫候选表关联。
+/* 【模块职责】将关卡与客户端 StageList 二进制身份、标准时间、奖励区间、普通/无尽难度和迷宫候选表关联。
  * 【上游入口与下游输出】UniversalStageCatalog 启动编译；只读外部定义，提供策划对照，不向角色表写奖励。
  * 【线程模型与不变量】本地只读 SQLite 采用 mode=ro 与 immutable，核对主键与全部扇区结构；不替换在线定义。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改引用规则后跑 tools/zenith_stages_verify.py，核对实际命中和未解引用。
  */
+
 package org.jfzr.world.stage;
 
 import static org.jfzr.world.stage.StageXml.*;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】逐事件核对任务 XML 与 QuestList 的触发条件和重复数，独立于对白正文的一致性。
+/* 【模块职责】逐事件核对任务 XML 与 QuestList 的触发条件和重复数，独立于对白正文的一致性。
  * 【上游入口与下游输出】只读 QuestReferenceIndex 快照，向 QuestCatalogInspector 提供来源分类与精确计数。
  * 【线程模型与不变量】离线构建不可变索引；不降级难度、不合并不同地点或 NPC、不把词条存在当作实机触发。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改事件键后复核同扇区重复、跨难度差异、单侧任务与职业脚本。
  */
+
 package org.jfzr.world.quest;
 
 import java.util.HashMap;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】完整扫描 Stage，按 StageList 注册路径消解重名，不以磁盘枚举顺序决定玩法。
+/* 【模块职责】完整扫描 Stage，按 StageList 注册路径消解重名，不以磁盘枚举顺序决定玩法。
  * 【上游入口与下游输出】WaveSpawner 在服务启动时加载；StageInfoDao 按关卡、扇区、触发组与子索引查询。
  * 【线程模型与不变量】全部文件成功才发布不可变快照；按源路径留存哈希，空资源包与编译失败绝不混淆。
  * 【安全修改指南（供人类与轻量 AI 阅读）】扩展语料后运行 tools/zenith_stages_verify.py，对照全目录和逐文件回执。
  */
+
 package org.jfzr.world.stage;
 
 import java.nio.file.Files;

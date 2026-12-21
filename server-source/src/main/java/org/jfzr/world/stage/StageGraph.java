@@ -1,9 +1,9 @@
-/*
- * 【模块职责】定义不可变关卡、扇区、传送门、初始对象、波次池与触发依赖，保留原始组和子项下标。
+/* 【模块职责】定义不可变关卡、扇区、传送门、初始对象、波次池与触发依赖，保留原始组和子项下标。
  * 【上游入口与下游输出】StageGraphReader 构造；StageInfoDao 与 StageWaveRuntime 查询，供 0xF704 和 0x6D54 生成。
  * 【线程模型与不变量】启动线程构图后共享；不保存房间计数或随机状态，依赖与下标须指向同一扇区。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更原生字段时同步调整解析器，运行 tools/zenith_stages_verify.py。
  */
+
 package org.jfzr.world.stage;
 
 import java.util.Collections;

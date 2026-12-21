@@ -1,9 +1,9 @@
-/*
- * 【模块职责】核对 QuestList.db 的任务头、前置分支、完整结构与零填充，区分已知布局和未证语义。
+/* 【模块职责】核对 QuestList.db 的任务头、前置分支、完整结构与零填充，区分已知布局和未证语义。
  * 【上游入口与下游输出】离线目录核验器读 QuestList.Hash/SerializedBinary，与启用 XML 的同名规则交叉比对。
  * 【线程模型与不变量】只读；跨版本差异不覆盖 XML，不把仅二进制出现的 ID 自动接入主线。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更布局后运行 QuestSdbRegression；无结构证据不得跳过未知字段。
  */
+
 package org.jfzr.world.quest;
 
 import java.nio.file.Path;

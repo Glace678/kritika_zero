@@ -1,9 +1,9 @@
-/*
- * 【模块职责】解开每段电影对白、职业台词、头像、声音、时长与气泡；保留 XML 和 SDB 不一致的脚本。
+/* 【模块职责】解开每段电影对白、职业台词、头像、声音、时长与气泡；保留 XML 和 SDB 不一致的脚本。
  * 【上游入口与下游输出】读 CinematicDialogInfo.xml/.db，为 QuestSceneIndex 提供按 ID 匹配的只读脚本。
  * 【线程模型与不变量】离线线程构建；原始本地化键不等于译文，字段存在不等于资源可播放。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更布局后跑 QuestSdbRegression，逐条检查变体和零填充。
  */
+
 package org.jfzr.world.quest;
 
 import java.nio.file.Path;

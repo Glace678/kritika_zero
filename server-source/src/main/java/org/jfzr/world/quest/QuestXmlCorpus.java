@@ -1,9 +1,9 @@
-/*
- * 【模块职责】分开统计原始 Quest 类型、道具和启用的任务树；按本地清单选择中文定义。
+/* 【模块职责】分开统计原始 Quest 类型、道具和启用的任务树；按本地清单选择中文定义。
  * 【上游入口与下游输出】QuestRulesMigration 和审计入口读 QuestList.xml、Quest/*.xml；返回来源和完整树。
  * 【线程模型与不变量】只在启动/离线线程解析；禁用文件和 Items 容器永远不能派发任务。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更新容器或优先级后运行 QuestCorpusRegression，核对重复与禁用项。
  */
+
 package org.jfzr.world.quest;
 
 import java.io.InputStream;

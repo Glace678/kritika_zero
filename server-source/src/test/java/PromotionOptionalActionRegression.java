@@ -1,9 +1,9 @@
-/*
- * 【模块职责】用新建 SQLite 库与真实迁移入口核对可选考官动作源的重试、权限与回滚。
+/* 【模块职责】用新建 SQLite 库与真实迁移入口核对可选考官动作源的重试、权限与回滚。
  * 【上游入口与下游输出】输入隔离工作目录；写三份私有测试库，调用生产 PromotionMigration 和角色 DAO。
  * 【线程模型与不变量】每次检查关闭再重开连接；假角色数据不来自原版存档。
  * 【安全修改指南（供人类与轻量 AI 阅读）】不得用现有玩家库替换夹具，也不将空目录当成功来源。
  */
+
 import java.nio.file.Files;
 import java.nio.file.NotDirectoryException;
 import java.nio.file.Path;

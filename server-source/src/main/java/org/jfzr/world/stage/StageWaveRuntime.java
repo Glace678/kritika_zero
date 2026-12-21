@@ -1,9 +1,9 @@
-/*
- * 【模块职责】按房间、角色、局号、难度和扇区绑定波次，控制分批下发、纯时间等待和旧回调失效。
+/* 【模块职责】按房间、角色、局号、难度和扇区绑定波次，控制分批下发、纯时间等待和旧回调失效。
  * 【上游入口与下游输出】StageBusinessFrames 注册初始对象，GameHandler 委派 0x59CB；实际走 GameContext 出站。
  * 【线程模型与不变量】Netty 事件循环单写；战斗锁内仅读已发布的不可变前沿，不申请其他锁、不读库。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改变生命周期或回执时同步扩展 StageWaveRegression 的转场与重进用例。
  */
+
 package org.jfzr.world.stage;
 
 import java.util.HashMap;

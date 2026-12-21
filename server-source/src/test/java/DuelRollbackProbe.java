@@ -1,9 +1,9 @@
-/*
- * 【模块职责】复跑已编译的第一方本机 DuelTimeline 及普通控制字的一次延迟校正。
+/* 【模块职责】复跑已编译的第一方本机 DuelTimeline 及普通控制字的一次延迟校正。
  * 【上游入口与下游输出】stdin 为本地练习对局流，stdout 包含基准/预测/两次实际校正快照。
  * 【线程模型与不变量】一场两独立房间，固定席位；不读取数据存档或修改生产房间。
  * 【安全修改指南】仅正常控制和显式本地回滚，不向服务器发包，也不测试第三方。
  */
+
 import java.util.HexFormat;
 import java.util.Scanner;
 import org.jfzr.pvp.arena.DuelTimeline;

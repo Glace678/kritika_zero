@@ -1,9 +1,9 @@
-/*
- * 【模块职责】持久化免费对战房间、双方席位、卡牌和对旧版会话表的状态投影。
+/* 【模块职责】持久化免费对战房间、双方席位、卡牌和对旧版会话表的状态投影。
  * 【上游入口与下游输出】AutoBattleRooms 与 CardSelection 经 DAO 的 runAtomic 调用；不触及货币与背包。
  * 【线程模型与不变量】同一事务连接；角色和格子各自唯一。离开与解散清除关联行，不递增通关数。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更级联或约束后重跑 ZenithSocialRegression 的并发与回滚用例。
  */
+
 package org.jfzr.pvp.arena.autobattle;
 
 import static org.jfzr.social.community.SocialBody.require;

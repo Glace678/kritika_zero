@@ -1,9 +1,9 @@
-/*
- * 【模块职责】以可信静态源构建任务、演出、支线的只读内存对照，不用跨版本二进制覆盖启用规则。
+/* 【模块职责】以可信静态源构建任务、演出、支线的只读内存对照，不用跨版本二进制覆盖启用规则。
  * 【上游入口与下游输出】QuestRulesMigration 可选预热，QuestCatalogInspector 按 ID 查询；无数据库写入。
  * 【线程模型与不变量】启动或 CLI 串行构建；只缓存最近一版，哈希与快照同时一致才可命中。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改源版本时从可信发布清单独立提供三库 SHA-256，并跑 QuestSdbRegression。
  */
+
 package org.jfzr.world.quest;
 
 import java.nio.file.Path;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】核对 PreventLeave 限时任务的 XML、SDBM 主键、原生二进制字段及五级后继图。
+/* 【模块职责】核对 PreventLeave 限时任务的 XML、SDBM 主键、原生二进制字段及五级后继图。
  * 【上游入口与下游输出】StageReferences 编译；给已核实的角色等级、任务起点与实际关卡事件返回候选，不发奖。
  * 【线程模型与不变量】装载后只读；任务的小时窗口和扇区秒表分离，不把 UI 分类推断成已证实的 StageTab。
  * 【安全修改指南（供人类与轻量 AI 阅读）】新增任务种类先对照原始双源，禁止用客户端自报任务、时限或领奖状态。
  */
+
 package org.jfzr.world.stage;
 
 import static org.jfzr.world.stage.StageXml.*;

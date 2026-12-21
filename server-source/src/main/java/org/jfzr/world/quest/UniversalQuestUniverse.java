@@ -1,9 +1,9 @@
-/*
- * 【模块职责】把启用任务编成 AND/OR 前置图，分清未解析的引用和真正卡在图外的节点。
+/* 【模块职责】把启用任务编成 AND/OR 前置图，分清未解析的引用和真正卡在图外的节点。
  * 【上游入口与下游输出】读 QuestXmlCorpus 或 quest_rule_definition，向任务诊断与演出检索提供不可变节点。
  * 【线程模型与不变量】启动/离线构图；前置可达不等于角色能接取、已通关或可领奖。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改动前置语义后跑 QuestCorpusRegression 的环、混合条件与缺失分支用例。
  */
+
 package org.jfzr.world.quest;
 
 import java.sql.Connection;

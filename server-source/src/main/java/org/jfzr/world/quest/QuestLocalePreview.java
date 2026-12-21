@@ -1,9 +1,9 @@
-/*
- * 【模块职责】在双源一致的对白中精确选职业槽并检查本地化键；不把空台词、缺键或韩文当作已翻译。
+/* 【模块职责】在双源一致的对白中精确选职业槽并检查本地化键；不把空台词、缺键或韩文当作已翻译。
  * 【上游入口与下游输出】QuestCatalogInspector 的独立进程读取指定字典，经 Locale.zh 输出行号、职业槽和状态。
  * 【线程模型与不变量】仅只读 QA，拒绝预加载的未知字典，不借其他职业台词、不输出原文、不播放或结算。
  * 【安全修改指南（供人类与轻量 AI 阅读）】扩展职业映射前先核验 XML、SDB 与字典，运行 QuestLocaleRegression。
  */
+
 package org.jfzr.world.quest;
 
 import java.nio.file.Files;

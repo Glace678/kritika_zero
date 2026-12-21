@@ -1,9 +1,9 @@
-/*
- * 【模块职责】核对副本突发挑战的数值、职业、NPC、技能、道具条件及每张图的候选池。
+/* 【模块职责】核对副本突发挑战的数值、职业、NPC、技能、道具条件及每张图的候选池。
  * 【上游入口与下游输出】只读 SubMissionInfo.db/.xml 与 SubMissionStageInfo.xml，输出条件记录与关卡绑定。
  * 【线程模型与不变量】离线构建；任务表不是角色战斗事实，候选池不能直接决定通关、抽取或奖励。
  * 【安全修改指南（供人类与轻量 AI 阅读）】字段增减后跑 QuestSdbRegression，逐行比较双源及固定/随机表类别。
  */
+
 package org.jfzr.world.quest;
 
 import java.nio.file.Path;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】依据真实关卡双端门回归一次过门只换一次房间结算版本。
+/* 【模块职责】依据真实关卡双端门回归一次过门只换一次房间结算版本。
  * 【上游入口与下游输出】原 Stage 图选择端点，两个 Netty 循环读取/更新公开房间生命周期接口。
  * 【线程模型与不变量】写在房间 owner，观察在另一事件循环；未假造玩家儿包或结算。
  * 【安全修改指南】此测试不模拟完整 GameContext/TCP，也不替代真实玩家走位与房门触发。
  */
+
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
