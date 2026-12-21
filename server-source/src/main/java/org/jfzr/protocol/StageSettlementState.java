@@ -1,9 +1,9 @@
-/*
- * 【模块职责】拥有一次扇区结算的 Boss 身份、终结等待和唯一领用版本。
+/* 【模块职责】拥有一次扇区结算的 Boss 身份、终结等待和唯一领用版本。
  * 【上游入口与下游输出】StageCombatState 发布正常击杀/清场，GameHandler 领用并在受理失败后按版本恢复。
  * 【线程模型与不变量】活房仅所属事件循环写入，观察线程读不可变快照；离线调用必须持原战斗监视器。
  * 【安全修改指南】不控制发奖或判死；不接收客户端声明。换室由 StageRoom 校验，换扇区以单调版本失效。
  */
+
 package org.jfzr.protocol;
 
 final class StageSettlementState {

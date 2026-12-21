@@ -1,9 +1,9 @@
-/*
- * 【模块职责】从原始 AutoBattleInfo.xml 读取对战地图、卡牌、首轮预算和布阵尺寸。
+/* 【模块职责】从原始 AutoBattleInfo.xml 读取对战地图、卡牌、首轮预算和布阵尺寸。
  * 【上游入口与下游输出】AutoBattleRooms 首次处理有效房间请求时载入，只返回已验证的不可变目录。
  * 【线程模型与不变量】通过 DAO 工作线程读取，不写原资源；重复、缺失、非正参数均阻止开局。
  * 【安全修改指南（供人类与轻量 AI 阅读）】调整目录解析或 SDB 版本后运行 ZenithSocialRegression。
  */
+
 package org.jfzr.pvp.arena.autobattle;
 
 import static org.jfzr.social.community.SocialBody.require;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】把完整 Stage 图中的波次池投影成客户端 0x6D54 实体，保留动作、阵营、位置、方向及护送对象标志。
+/* 【模块职责】把完整 Stage 图中的波次池投影成客户端 0x6D54 实体，保留动作、阵营、位置、方向及护送对象标志。
  * 【上游入口与下游输出】GameContext 绑定资源根，StageInfoDao 解析双下标；StageWaveRuntime 按房间状态选池。
  * 【线程模型与不变量】启动时一次发布目录及外观快照；不同数据库保有原快照；不缓存任何房间存活或重放状态。
  * 【安全修改指南（供人类与轻量 AI 阅读）】新增字段对照 NpcSpawnCodec，运行 tools/zenith_stages_verify.py 全量回读。
  */
+
 package org.jfzr.protocol;
 
 import java.nio.file.Path;

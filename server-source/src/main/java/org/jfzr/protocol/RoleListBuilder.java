@@ -1,9 +1,9 @@
-/*
- * 【模块职责】处理角色列表投影及相关原生宽字符串、外观补丁。
+/* 【模块职责】处理角色列表投影及相关原生宽字符串、外观补丁。
  * 【上游入口与下游输出】ServerFrameCatalog、角色编解码器及场景编码器复用；含 0x3B88 静态身份段补丁。
  * 【线程模型与不变量】UTF-16 长度按码元；重写只应用给当前角色，不能覆写原始资料。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更身份或字符串时跑 zenith_native_journey.py 与 p4_feature_completion_e2e.py。
  */
+
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

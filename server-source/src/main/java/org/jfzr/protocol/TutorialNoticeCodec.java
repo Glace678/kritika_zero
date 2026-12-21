@@ -1,9 +1,9 @@
-/*
- * 【模块职责】读取并合并教程提示区段，保留包内其余原生字段。
+/* 【模块职责】读取并合并教程提示区段，保留包内其余原生字段。
  * 【上游入口与下游输出】GameContext 在 0x3FC6 出站合并抑制项；TutorialProgressSync 同步当前教程状态。
  * 【线程模型与不变量】只改当期回包，保留顺序并去重；不改教程完成标记。
  * 【安全修改指南（供人类与轻量 AI 阅读）】调整区段定位后跑 zenith_native_journey.py，核对教程提示和合法完成流程。
  */
+
 package org.jfzr.protocol;
 
 import java.util.Arrays;

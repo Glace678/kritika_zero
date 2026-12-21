@@ -1,9 +1,9 @@
-/*
- * 【模块职责】编解码玩家属性状态束及其原始数值。
+/* 【模块职责】编解码玩家属性状态束及其原始数值。
  * 【上游入口与下游输出】GameHandler 和 ActorEquipmentStatusSync 使用 0x221A；容器类型为 52878。
  * 【线程模型与不变量】只处理快照和字段标签，不自行计算 Buff、技能消耗或伤害。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改数值表示后跑 ZenithCastBoundaryRegression 与 ToughnessRegression。
  */
+
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】解析复活请求并编码复活与角色死亡通知。
+/* 【模块职责】解析复活请求并编码复活与角色死亡通知。
  * 【上游入口与下游输出】ReviveSync 处理 0xBF61→0x4B14；战斗在权威归零后使用 0xA00E。
  * 【线程模型与不变量】编解码不扣复活次数、不复位生命；场景和所有权由业务层验证。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改布局后跑 Phase8PlayabilityRegression，再核对 ReviveSync 的回包与拒绝路径。
  */
+
 package org.jfzr.protocol;
 
 /** Layout in the supplied dated Windows client. User and the trailing date are success-only. */

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】从商店业务数据生成特价与直购商品目录帧。
+/* 【模块职责】从商店业务数据生成特价与直购商品目录帧。
  * 【上游入口与下游输出】ServerFrameCatalog 调用；直购取 DirectPurchaseDao 的目录并发 0xB775。
  * 【线程模型与不变量】只组目录，不处理账户付款或商品入包；禁止用个人会话缓存替代目录。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改后跑 p4_feature_completion_e2e.py 的目录和登录回归。
  */
+
 package org.jfzr.protocol;
 
 import java.nio.file.Path;

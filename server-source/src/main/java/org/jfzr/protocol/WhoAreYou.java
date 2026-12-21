@@ -1,9 +1,9 @@
-/*
- * 【模块职责】构造与解析连接开头的原生身份提示包。
+/* 【模块职责】构造与解析连接开头的原生身份提示包。
  * 【上游入口与下游输出】GameContext.sendWhoAreYou 在网关与游戏连接发 0x945D，包体 24 字节。
  * 【线程模型与不变量】此包不认证账户；保留服务类型、时间字段及头长，启动自检布局。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改布局跑 Phase4TransportRegression 与 zenith_native_journey.py 的正常交接。
  */
+
 package org.jfzr.protocol;
 
 import org.jfzr.util.Hex;

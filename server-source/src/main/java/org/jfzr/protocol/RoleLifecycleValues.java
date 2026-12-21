@@ -1,9 +1,9 @@
-/*
- * 【模块职责】为角色生命周期包提供空库存页及 VIP 进度值。
+/* 【模块职责】为角色生命周期包提供空库存页及 VIP 进度值。
  * 【上游入口与下游输出】RoleBusinessFrames 用数据库配置生成空页列表和 sceneVipStep。
  * 【线程模型与不变量】只查询配置和生成投影；空页不是清空实际背包，不能写回角色状态。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改默认页或 VIP 映射后跑 p4_feature_completion_e2e.py 的选角与重登。
  */
+
 package org.jfzr.protocol;
 
 import java.sql.Connection;

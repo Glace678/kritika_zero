@@ -1,9 +1,9 @@
-/*
- * 【模块职责】解析旧快捷技能栏变动包里的槽位和技能名。
+/* 【模块职责】解析旧快捷技能栏变动包里的槽位和技能名。
  * 【上游入口与下游输出】独立布局辅助，未见当前调用；真实变更先从 SkillActions 追。
  * 【线程模型与不变量】只处理单个包；槽位上限及空槽标志须保持，不写快捷栏。
  * 【安全修改指南（供人类与轻量 AI 阅读）】若迁移该布局先核对原生帧，再跑 p4_feature_completion_e2e.py。
  */
+
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】以真实角色和原始卡表管理零消耗公开对战房间；房间请求不能直接结算战果。
+/* 【模块职责】以真实角色和原始卡表管理零消耗公开对战房间；房间请求不能直接结算战果。
  * 【上游入口与下游输出】P12ProgressionMiscService 的 0xCE20、0xEB2A 等调用，结果投影到 p12_autobattle_session。
  * 【线程模型与不变量】完整请求在单次 runAtomic 内验证；身份、双方席位、首轮选牌与余额必须同时有效。
  * 【安全修改指南（供人类与轻量 AI 阅读）】对战状态变化先查 RoomSql 和 CardSelection，运行 ZenithSocialRegression。
  */
+
 package org.jfzr.pvp.arena.autobattle;
 
 import static org.jfzr.feature.P12ProgressionMiscService.*;

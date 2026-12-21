@@ -1,9 +1,9 @@
-/*
- * 【模块职责】编解码角色静态身份及外观相关字段。
+/* 【模块职责】编解码角色静态身份及外观相关字段。
  * 【上游入口与下游输出】RoleBusinessFrames 与 RoleTemplates 使用 0x3B88 的静态角色段。
  * 【线程模型与不变量】单包读写；账户名与角色标识不可混同，不改角色本身。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改字段后跑 p4_feature_completion_e2e.py 的选角和重登。
  */
+
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

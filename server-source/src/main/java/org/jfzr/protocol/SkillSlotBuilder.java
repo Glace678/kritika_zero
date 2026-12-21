@@ -1,9 +1,9 @@
-/*
- * 【模块职责】按原槽位标签定位和构造技能槽快照。
+/* 【模块职责】按原槽位标签定位和构造技能槽快照。
  * 【上游入口与下游输出】历史独立辅助，当前未见直接调用；技能栏实际回执从 SkillActions 查。
  * 【线程模型与不变量】只改给定包的列表布局，保留槽号与标签，不写已学技能。
  * 【安全修改指南（供人类与轻量 AI 阅读）】重新接线前保存原包字节回读，跑 p4_feature_completion_e2e.py。
  */
+
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

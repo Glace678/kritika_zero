@@ -1,9 +1,9 @@
-/*
- * 【模块职责】解析单项及批量学技能请求并编码结果。
+/* 【模块职责】解析单项及批量学技能请求并编码结果。
  * 【上游入口与下游输出】SkillActions 接收请求并根据业务状态使用 0x419F；保留技能哈希、页签、目标等级。
  * 【线程模型与不变量】编解码不增减技能点或写技能，状态合法性由业务层判断。
  * 【安全修改指南（供人类与轻量 AI 阅读）】新增字段后跑 p4_feature_completion_e2e.py 核对学技能和恢复。
  */
+
 package org.jfzr.protocol;
 
 import java.time.LocalDateTime;

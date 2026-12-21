@@ -1,9 +1,9 @@
-/*
- * 【模块职责】解码进关请求的关卡句柄、难度、门名和重开、迷宫参数。
+/* 【模块职责】解码进关请求的关卡句柄、难度、门名和重开、迷宫参数。
  * 【上游入口与下游输出】GameHandler.onStageEnterMid 收 0xD20F 后调用，再由 DungeonEntry 校验进关资格。
  * 【线程模型与不变量】无共享状态；布尔只能为 0 或 1，解析成功不等于进关授权。
  * 【安全修改指南（供人类与轻量 AI 阅读）】保持字段顺序和尾部长度，跑 zenith_native_journey.py。
  */
+
 package org.jfzr.protocol;
 
 public final class StartStagePacket {

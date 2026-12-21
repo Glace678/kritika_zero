@@ -1,9 +1,9 @@
-/*
- * 【模块职责】编解码原生任务状态包与任务通知。
+/* 【模块职责】编解码原生任务状态包与任务通知。
  * 【上游入口与下游输出】QuestGuideWire 经本类回读；0xE9FA 与 0x3D7E 等布局使用 NativeWireCodec.Wire。
  * 【线程模型与不变量】每包独立校验字段；任务包不是持久化事实，也不能用于反推领奖资格。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改布局后跑 QuestGuideWire 和 zenith_native_journey.py。
  */
+
 package org.jfzr.protocol;
 
 import java.util.List;

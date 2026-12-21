@@ -1,9 +1,9 @@
-/*
- * 【模块职责】构造角色动态与其他包段的默认容器、栏位和日期。
+/* 【模块职责】构造角色动态与其他包段的默认容器、栏位和日期。
  * 【上游入口与下游输出】RoleBusinessFrames 读取 dynamic、etc 等默认值，再合并 DAO 的角色数据。
  * 【线程模型与不变量】默认结构不是实际存档，也不赋予能力；返回容器供当前包独立填充。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改结构后跑 p4_feature_completion_e2e.py 并确认角色快照重登一致。
  */
+
 package org.jfzr.protocol;
 
 import java.time.LocalDateTime;

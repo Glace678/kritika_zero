@@ -1,9 +1,9 @@
-/*
- * 【模块职责】编解码其他角色的原生快照。
+/* 【模块职责】编解码其他角色的原生快照。
  * 【上游入口与下游输出】RoleBusinessFrames 与 RoleListBuilder 生成 0x5EEB，对应布局复用角色动态读写。
  * 【线程模型与不变量】按被观察的角色取投影；不改其会话，正文不应混入观察者自己的装备。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改布局后用 p4_feature_completion_e2e.py 核对同账号切角时的快照归属。
  */
+
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

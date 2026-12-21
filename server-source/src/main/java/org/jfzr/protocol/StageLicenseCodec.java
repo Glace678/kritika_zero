@@ -1,9 +1,9 @@
-/*
- * 【模块职责】编码关卡许可、变更和拒绝结果。
+/* 【模块职责】编码关卡许可、变更和拒绝结果。
  * 【上游入口与下游输出】StageLicenseSync 输出 0x0BF8、0x53F6、0x907E，DungeonEntry 拒绝走 0x050D。
  * 【线程模型与不变量】只读许可快照，不自行授予权限；许可 OID 保留 64 位。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改结构时对照 StageLicenseSync，跑 zenith_native_journey.py 的进出链。
  */
+
 package org.jfzr.protocol;
 
 import java.util.List;
