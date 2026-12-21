@@ -31,6 +31,9 @@ ALLOWED = (
     "garden-display-owner.json",
     "replay-archive-proof.json",
     "build-guide-stock-proof.json",
+    "motion-room-proof.json",
+    "motion-workshop.png",
+    "p18-owned-motion-libraries.zip",
     "acoustic-room-proof.json",
     "p18-acoustic-listening.wav",
     "p18-owned-acoustic-libraries.zip",
@@ -233,6 +236,24 @@ def checked_acoustic_zip(folder, data):
                 raise ValueError("unexpected PE identifier")
 
 
+def checked_motion_zip(folder, data):
+    report = json.loads(evidence_bytes(folder, "motion-room-proof.json"))
+    package = report["private_package"]
+    if len(data) != package["bytes"] or hashlib.sha256(data).hexdigest() != package["sha256"]:
+        raise ValueError("private motion bundle differs from measured build")
+    expected = {"libzenith_motion_match.so": b"\x7fELF", "motion_i686.dll": b"MZ", "motion_x86_64.dll": b"MZ"}
+    with zipfile.ZipFile(io.BytesIO(data)) as source:
+        if sorted(source.namelist()) != sorted(expected):
+            raise ValueError("unexpected files in independent motion module")
+        for name, prefix in expected.items():
+            target = report["native_build"][name]
+            if not 0 < source.getinfo(name).file_size == target["bytes"] < IMAGE_LIMIT:
+                raise ValueError("motion library size mismatch")
+            item = source.read(name)
+            if not item.startswith(prefix) or hashlib.sha256(item).hexdigest() != target["sha256"]:
+                raise ValueError("motion library is not the verified architecture output")
+
+
 def checked_build_guide(folder, packed):
     import zstandard
     report = json.loads(evidence_bytes(folder, "build-guide-stock-proof.json"))["derived"]
@@ -288,6 +309,9 @@ def evidence_bytes(folder, name):
     data = source.read_bytes()
     if name == "p18-acoustic-listening.wav":
         checked_acoustic_wav(folder, data)
+        return data
+    if name == "p18-owned-motion-libraries.zip":
+        checked_motion_zip(folder, data)
         return data
     if name == "p18-owned-acoustic-libraries.zip":
         checked_acoustic_zip(folder, data)
