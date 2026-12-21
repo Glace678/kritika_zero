@@ -1,0 +1,106 @@
+"""【模块职责】把先前已完成的回读回执与明确许可的独立证明打入私有恢复包。
+【上游入口与下游输出】备份程序传工作根与临时归档目录；只读取有效回执和 evidence/ 白名单。
+【线程模型与不变量】在同一备份锁内运行；新包不能包含它自己的最终回读回执，下一包才会记入。
+【安全修改指南】不递归搜索、不接受通配符、不收录原始游戏资源、账号、日志、网址或工具链。
+"""
+
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import tarfile
+
+RECEIPT_FIELDS = ("archive", "bytes", "heads", "manifest", "sha256", "manifest_sha256", "verified_utc")
+ALLOWED = (
+    "data-only-install.json",
+    "locales.json",
+    "returnee-projection.json",
+    "shader-cross-build.json",
+    "stock-index.json",
+    "workshop-ast.json",
+    "workshop-browser.json",
+    "workshop-baseline.json",
+    "wave1-lint-server.json",
+    "wave1-lint-client.json",
+    "workshop-map-changed.png",
+    "workshop-map-initial.png",
+    "workshop-view-changed.png",
+    "workshop-view-initial.png",
+)
+IMAGE_LIMIT = 2 * 1024 * 1024
+
+
+def receipt_line(data):
+    clean = {key: data[key] for key in RECEIPT_FIELDS}
+    slot = re.fullmatch(r"p18_ckpt_(\d{8}_\d{4})\.tar\.zst", clean["archive"])
+    if not slot or clean["manifest"] != "p18_manifest_" + slot[1] + ".json":
+        raise ValueError("unexpected prior checkpoint name")
+    if clean["bytes"] <= 0 or sorted(clean["heads"]) != ["client", "server"]:
+        raise ValueError("incomplete previous checkpoint")
+    hashes = (clean["sha256"], clean["manifest_sha256"])
+    if not all(re.fullmatch("[a-f0-9]{64}", value) for value in hashes):
+        raise ValueError("invalid prior checkpoint digest")
+    if not all(re.fullmatch("[a-f0-9]{40}", value) for value in clean["heads"].values()):
+        raise ValueError("invalid prior feature-branch head")
+    if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?\+00:00", clean["verified_utc"]):
+        raise ValueError("invalid prior verification time")
+    return json.dumps(clean, sort_keys=True, separators=(",", ":"))
+
+
+def history(root, temp):
+    source = root / "checkpoints" / "receipts.jsonl"
+    if not source.exists():
+        return
+    if source.is_symlink() or not source.is_file() or source.stat().st_size > IMAGE_LIMIT:
+        raise ValueError("unexpected receipt log")
+    prior = {}
+    for line in source.read_text(encoding="utf-8").splitlines():
+        item = json.loads(line)
+        normalized = receipt_line(item)
+        key = item["archive"]
+        if key in prior and prior[key] != normalized:
+            raise ValueError("conflicting receipts for one archive")
+        prior[key] = normalized
+    if prior:
+        rows = [prior[key] for key in sorted(prior)]
+        (temp / "P18_BACKUP_HISTORY.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def pack_item(output, name, data):
+    entry = tarfile.TarInfo(name)
+    entry.mode = 0o600
+    entry.size = len(data)
+    output.addfile(entry, io.BytesIO(data))
+
+
+def evidence_bytes(folder, name):
+    source = folder / name
+    if source.is_symlink() or not source.is_file() or source.stat().st_size > IMAGE_LIMIT:
+        raise ValueError("unexpected evidence member: " + name)
+    data = source.read_bytes()
+    if source.suffix == ".png":
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("invalid evidence image: " + name)
+    else:
+        json.loads(data)
+    return data
+
+
+def stage(root, temp):
+    history(root, temp)
+    folder = root / "evidence"
+    if not folder.exists():
+        return
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError("expected a regular evidence directory")
+    names = [name for name in ALLOWED if (folder / name).exists()]
+    if not names:
+        return
+    manifest = {}
+    with tarfile.open(temp / "P18_EVIDENCE.tar", "x") as output:
+        for name in names:
+            data = evidence_bytes(folder, name)
+            pack_item(output, name, data)
+            manifest[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        pack_item(output, "SHA256.json", json.dumps(manifest, sort_keys=True).encode("ascii"))

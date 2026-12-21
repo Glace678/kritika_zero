@@ -17,7 +17,9 @@ import org.w3c.dom.Document;
 
 public final class Phase18ReturneeStockProof {
   private static void check(boolean ok, String msg) {
-    if (!ok) throw new AssertionError(msg);
+    if (!ok) {
+      throw new AssertionError(msg);
+    }
   }
 
   private static String sha(byte[] bytes) throws Exception {
@@ -37,7 +39,8 @@ public final class Phase18ReturneeStockProof {
     byte[] raw = Files.readAllBytes(file);
     byte[] view = ReturneeStockXml.forParser(raw);
     check(raw.length == 28536 && view.length == 28534, "expected known raw and projected lengths");
-    check(sha(view).equals("2258ca64f9b5c548e8cb5f40317d0b59a9e9d7690e6667a7f7dec1e95b2a3bb0"), "wrong projection");
+    String expected = "2258ca64f9b5c548e8cb5f40317d0b59a9e9d7690e6667a7f7dec1e95b2a3bb0";
+    check(sha(view).equals(expected), "wrong projection");
     byte[] restored = new byte[raw.length];
     System.arraycopy(view, 0, restored, 0, 12910);
     restored[12910] = 60;
@@ -52,7 +55,9 @@ public final class Phase18ReturneeStockProof {
     similar[similar.length - 1] ^= 1;
     check(ReturneeStockXml.forParser(similar) == similar, "similar size is not proof");
     var service = ReturneeWishlistService.loadFromResourceRoot(resource);
-    check(service != null && Arrays.equals(raw, Files.readAllBytes(file)), "stock policy load must not edit source");
-    System.out.println("returnee-stock=verified original-unchanged=true changed-bytes=2 items=39 unknown-input=untouched");
+    check(service != null, "stock policy was not loaded");
+    check(Arrays.equals(raw, Files.readAllBytes(file)), "stock policy load changed source");
+    System.out.println("returnee-stock=verified original-unchanged=true " +
+        "changed-bytes=2 items=39 unknown-input=untouched");
   }
 }
