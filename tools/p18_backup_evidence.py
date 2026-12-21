@@ -32,6 +32,7 @@ ALLOWED = (
     "garden-display-owner.json",
     "replay-archive-proof.json",
     "build-guide-stock-proof.json",
+    "stage-stream-proof.json",
     "shore-world-proof.json",
     "shore-world-workshop.png",
     "p18-owned-shore-libraries.zip",

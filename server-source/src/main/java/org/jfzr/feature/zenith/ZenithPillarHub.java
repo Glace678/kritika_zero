@@ -18,6 +18,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class ZenithPillarHub {
+  /** Optional data-only hint table. A hint never opens a gate or approves movement. */
+  public static org.jfzr.physics.StagePreloadHintService openStagePreloadHints(
+      java.nio.file.Path table, String sha256) throws Exception {
+    return org.jfzr.physics.StagePreloadHintService.load(table, sha256);
+  }
+
   private static final Logger log = LoggerFactory.getLogger(ZenithPillarHub.class);
   private static volatile ZenithPillarHub activeHub;
 
