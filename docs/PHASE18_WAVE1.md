@@ -14,3 +14,9 @@
 顺手修复：P6 的 Windows 独立校验入口之前遗漏启动器实际用到的 `System.Management.dll` 引用；已与生产构建对齐。三个 PowerShell 入口语法真实解析通过，Windows 原生 CSC、UI、设备温控与触觉仍须对应环境。
 
 尚待完成：全项目行为局部性和函数深度治理、其余巨型文件、脚本统一入口、原版表实际核对与 Wave 1 总体验收。
+
+### 单房间战斗状态
+
+`StageCombatState` 由 2,268 行降为 443 行；其原 Java 公共字段/方法描述符和同步修饰符不变。可变大写 Map 收进 `StageMonsterRoster`、`StageSectorProgress` 与 `StageTowerSession`。不同房间不共用数据；离线回执仅给离线房间分配，正式服所有者检查不放宽。本组所有源码均低于 450 行。
+
+JDK 21 全量编译 631 个源文件、1,597 个类。对基线及改动后的两个 JAR 均运行未修改的 `StageMonsterHealthOwnerRegression`：两条真实 Netty 本地事件循环验证非所有者写拒绝、房间隔离、刷怪、最大/剩余生命与离线回执。实发帧流 SHA-256 均为 `87990a29b8b7595058ecba6c68429778a74c744427f029e4acd9856f7d4c3157`；`javap -public -s` 导出 SHA-256 均为 `fa3b9f0defeb70d8f49580da541f631208149d0a46de8da197596a04702976d1`。云机重建后再次从确认的基线生成源码、复编并核对这两份指纹。不等于公网多人或真实玩家验证。

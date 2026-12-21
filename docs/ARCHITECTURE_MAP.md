@@ -25,3 +25,11 @@
 | 角色身份、装备、场景帧 | `RoleIdentityFrames`、`RoleEquipmentFrames`、`StagePresentationFrames` |
 
 改协议前运行同包的 `ZenithDispatchRegression`。它穷举全部 65,536 编号 × 4 种模式，与独立冻结归属对照；这不能替代玩家行为或真机联调。
+
+## 同一个房间，三个有状态对象
+
+`protocol/StageCombatState.java` 保留原签名和同步边界。实时房间仍在归属的 Netty 事件循环写入，离线会话仍用原房间监视器；不可改成锁某个子对象。
+
+- `StageMonsterRoster` 持有序号、已登记 NPC、待分类及死亡名单。`StageActorObservation` 解读原帧后填入这一份名册。
+- `StageSectorProgress` 持有当前区块、进入代次、存活与分类数；`StageTowerSession` 单独保存爬塔会话。
+- `StageCombatCoordinator` 管理移动、已受理技能和练习状态。`StageProjectileContact` 与 `StageTargetDamage` 区分命中判断与扣血。`StageCombatWire` 只负责原版字节布局。
