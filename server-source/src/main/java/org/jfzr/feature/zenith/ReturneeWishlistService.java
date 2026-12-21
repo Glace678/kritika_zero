@@ -1,0 +1,194 @@
+/*
+ * 【模块职责】读取原版 ReturneeInfo.xml 并持久化管理回归玩家加成与目标装备心愿单保底。
+ * 【上游入口与下游输出】读取 Common/Database/ReturneeInfo.xml，读写幂等表 p14_returnee_wishlist。
+ * 【线程模型与不变量】策略不可变；数据库写操作走显式连接，达到保底次数必出目标装备并清零进度。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】严禁对线上 jfzr.db 跑测试；表结构变更须保持向后兼容。
+ */
+package org.jfzr.feature.zenith;
+
+import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.DocumentBuilderFactory;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import org.xml.sax.InputSource;
+
+public final class ReturneeWishlistService {
+  public static final int DEFAULT_PITY_THRESHOLD = 10;
+
+  public record ReturneeGrade(
+      int gradeId, int absentDays, int benefitDays, String giftItemId, int giftCount) {}
+
+  public record ReturneePolicy(
+      boolean enabled, double expBonusRate, int extraRewardBoxes, Map<Integer, ReturneeGrade> grades) {}
+
+  public record WishlistStatus(
+      long characterId, String targetItemId, int clears, int threshold, boolean guaranteedReady) {}
+
+  private final ReturneePolicy policy;
+
+  private ReturneeWishlistService(ReturneePolicy policy) {
+    this.policy = policy;
+  }
+
+  public static ReturneeWishlistService loadFromResourceRoot(Path resourceRoot) throws Exception {
+    Path xmlPath = resourceRoot.resolve("Common").resolve("Database").resolve("ReturneeInfo.xml");
+    if (!Files.isRegularFile(xmlPath)) {
+      throw new IllegalArgumentException("Missing ReturneeInfo.xml: " + xmlPath);
+    }
+    byte[] raw = Files.readAllBytes(xmlPath);
+    String text = decodeXml(raw).replace("<<!--", "<!--");
+    var factory = DocumentBuilderFactory.newInstance();
+    factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+    factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+    var doc = factory.newDocumentBuilder().parse(new InputSource(new StringReader(text)));
+    var root = (Element) doc.getElementsByTagName("ReturneeInfo").item(0);
+    boolean enabled = Boolean.parseBoolean(attr(root, "IsEnableReturneeSystem"));
+    double expBonus = Double.parseDouble(attr(root, "ExpBonusRateForReturnee"));
+    int extraBoxes = Integer.parseInt(attr(root, "RewardItemCountForReturnee"));
+    Map<Integer, ReturneeGrade> grades = new LinkedHashMap<>();
+    Element gradeArr = child(root, "ReturneeGradeInfos");
+    for (Node n = gradeArr.getFirstChild(); n != null; n = n.getNextSibling()) {
+      if (!(n instanceof Element pair) || !"item".equals(pair.getTagName())) {
+        continue;
+      }
+      Element val = child(pair, "value");
+      int id = Integer.parseInt(attr(val, "Id"));
+      grades.put(id, new ReturneeGrade(
+          id, Integer.parseInt(attr(val, "ReturneePeriod")),
+          Integer.parseInt(attr(val, "ReturneePreferentialDate")),
+          attr(val, "ReturneeGift"), Integer.parseInt(attr(val, "ReturneeGiftValue"))));
+    }
+    return new ReturneeWishlistService(
+        new ReturneePolicy(enabled, expBonus, extraBoxes, Collections.unmodifiableMap(grades)));
+  }
+
+  public ReturneePolicy policy() {
+    return policy;
+  }
+
+  public ReturneeGrade evaluateGrade(int absentDays) {
+    if (!policy.enabled() || absentDays <= 0) {
+      return null;
+    }
+    ReturneeGrade best = null;
+    for (ReturneeGrade g : policy.grades().values()) {
+      if (absentDays >= g.absentDays() && (best == null || g.absentDays() > best.absentDays())) {
+        best = g;
+      }
+    }
+    return best;
+  }
+
+  public void ensureSchema(Connection conn) throws SQLException {
+    try (var st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p14_returnee_wishlist ("
+              + "character_id INTEGER PRIMARY KEY, "
+              + "target_item_id TEXT NOT NULL, "
+              + "clears INTEGER NOT NULL DEFAULT 0, "
+              + "threshold INTEGER NOT NULL DEFAULT 10, "
+              + "updated_at_ms INTEGER NOT NULL)");
+    }
+  }
+
+  public WishlistStatus setWishlist(
+      Connection conn, long characterId, String targetItemId, int threshold, long nowMs)
+      throws SQLException {
+    if (characterId <= 0 || targetItemId == null || targetItemId.isBlank() || threshold < 1) {
+      throw new IllegalArgumentException("Invalid wishlist parameters");
+    }
+    ensureSchema(conn);
+    try (var ps = conn.prepareStatement(
+        "INSERT INTO p14_returnee_wishlist(character_id,target_item_id,clears,threshold,updated_at_ms) "
+            + "VALUES(?,?,0,?,?) ON CONFLICT(character_id) DO UPDATE SET "
+            + "target_item_id=excluded.target_item_id, clears=0, threshold=excluded.threshold, updated_at_ms=excluded.updated_at_ms")) {
+      ps.setLong(1, characterId);
+      ps.setString(2, targetItemId);
+      ps.setInt(3, threshold);
+      ps.setLong(4, nowMs);
+      ps.executeUpdate();
+    }
+    return new WishlistStatus(characterId, targetItemId, 0, threshold, false);
+  }
+
+  public WishlistStatus recordStageClear(
+      Connection conn, long characterId, boolean isReturnee, long nowMs) throws SQLException {
+    ensureSchema(conn);
+    int increment = isReturnee && policy.enabled() ? 2 : 1;
+    try (var ps = conn.prepareStatement(
+        "UPDATE p14_returnee_wishlist SET clears = clears + ?, updated_at_ms = ? WHERE character_id = ?")) {
+      ps.setInt(1, increment);
+      ps.setLong(2, nowMs);
+      ps.setLong(3, characterId);
+      if (ps.executeUpdate() == 0) {
+        throw new IllegalStateException("Wishlist not set for character: " + characterId);
+      }
+    }
+    return readStatus(conn, characterId);
+  }
+
+  public String claimGuaranteedItem(Connection conn, long characterId, long nowMs) throws SQLException {
+    WishlistStatus st = readStatus(conn, characterId);
+    if (!st.guaranteedReady()) {
+      throw new IllegalStateException("Wishlist pity threshold not yet reached");
+    }
+    try (var ps = conn.prepareStatement(
+        "UPDATE p14_returnee_wishlist SET clears = 0, updated_at_ms = ? WHERE character_id = ?")) {
+      ps.setLong(1, nowMs);
+      ps.setLong(2, characterId);
+      ps.executeUpdate();
+    }
+    return st.targetItemId();
+  }
+
+  public WishlistStatus readStatus(Connection conn, long characterId) throws SQLException {
+    ensureSchema(conn);
+    try (var ps = conn.prepareStatement(
+        "SELECT target_item_id, clears, threshold FROM p14_returnee_wishlist WHERE character_id = ?")) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new IllegalStateException("Wishlist missing for character: " + characterId);
+        }
+        String item = rs.getString(1);
+        int clears = rs.getInt(2);
+        int threshold = rs.getInt(3);
+        return new WishlistStatus(characterId, item, clears, threshold, clears >= threshold);
+      }
+    }
+  }
+
+  private static Element child(Element parent, String tag) {
+    for (Node n = parent.getFirstChild(); n != null; n = n.getNextSibling()) {
+      if (n instanceof Element e && tag.equals(e.getTagName())) {
+        return e;
+      }
+    }
+    throw new IllegalArgumentException("Missing tag <" + tag + ">");
+  }
+
+  private static String attr(Element parent, String tag) {
+    return child(parent, tag).getAttribute("value");
+  }
+
+  private static String decodeXml(byte[] raw) {
+    if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xFE) {
+      return new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16LE);
+    }
+    if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFE && (raw[1] & 0xFF) == 0xFF) {
+      return new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16BE);
+    }
+    int off = (raw.length >= 3 && (raw[0] & 0xFF) == 0xEF
+        && (raw[1] & 0xFF) == 0xBB && (raw[2] & 0xFF) == 0xBF) ? 3 : 0;
+    return new String(raw, off, raw.length - off, StandardCharsets.UTF_8);
+  }
+}

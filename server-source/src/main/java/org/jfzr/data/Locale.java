@@ -12,12 +12,21 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class Locale {
+  public static final List<String> SUPPORTED_LOCALES = List.of(
+      "ko-KR", "zh-Hans", "zh-Hant", "en-EN", "ja-JP", "ru-RU", "th-TH", "pt-BR",
+      "id-ID", "vi-VN", "es-ES", "fr-FR", "de-DE", "tr-TR", "pl-PL", "it-IT");
+
   private static final Logger log = LoggerFactory.getLogger(Locale.class);
+  private static final AtomicReference<Map<String, Map<String, String>>> MULTI =
+      new AtomicReference<>(Map.of());
   private static volatile Map<String, String> MAP = Map.of();
   private static volatile boolean loaded;
   private static volatile String deferredRoot;
@@ -183,5 +192,73 @@ public final class Locale {
   public static boolean isLoaded() {
     awaitLoaded();
     return loaded && !MAP.isEmpty();
+  }
+
+  public static String normalizeTag(String localeTag) {
+    if (localeTag == null || localeTag.isBlank()) {
+      return "zh-Hans";
+    }
+    String lower = localeTag.trim().toLowerCase(java.util.Locale.ROOT);
+    for (String supported : SUPPORTED_LOCALES) {
+      if (supported.toLowerCase(java.util.Locale.ROOT).equals(lower)) {
+        return supported;
+      }
+    }
+    throw new IllegalArgumentException("Unsupported locale tag: " + localeTag);
+  }
+
+  public static int reloadLocale(String resourceRoot, String localeTag) {
+    String tag = normalizeTag(localeTag);
+    Path file = Path.of(resourceRoot)
+        .resolve("Common")
+        .resolve("Database")
+        .resolve("FontConfig_" + tag + ".txt");
+    if (!Files.isRegularFile(file)) {
+      throw new IllegalArgumentException("Locale file missing: " + file);
+    }
+    Map<String, String> parsed = new HashMap<>(480_000);
+    try (BufferedReader reader = new BufferedReader(
+        new InputStreamReader(Files.newInputStream(file), StandardCharsets.UTF_8), 1048576)) {
+      String line;
+      while ((line = reader.readLine()) != null) {
+        appendTranslation(line, parsed);
+      }
+    } catch (Exception e) {
+      throw new IllegalStateException("Failed to reload locale " + tag, e);
+    }
+    Map<String, String> immutable = Collections.unmodifiableMap(parsed);
+    for (; ; ) {
+      Map<String, Map<String, String>> prev = MULTI.get();
+      Map<String, Map<String, String>> next = new HashMap<>(prev);
+      next.put(tag, immutable);
+      if (MULTI.compareAndSet(prev, Collections.unmodifiableMap(next))) {
+        break;
+      }
+    }
+    if ("zh-Hans".equals(tag)) {
+      MAP = immutable;
+      loaded = true;
+    }
+    return immutable.size();
+  }
+
+  public static String text(String localeTag, String key) {
+    if (key == null || key.isEmpty()) {
+      return null;
+    }
+    String tag = normalizeTag(localeTag);
+    Map<String, String> map = MULTI.get().get(tag);
+    if (map != null) {
+      String hit = map.get(key);
+      if (hit != null) {
+        return hit;
+      }
+    }
+    return zh(key);
+  }
+
+  public static String textOr(String localeTag, String key, String fallback) {
+    String value = text(localeTag, key);
+    return value != null ? value : fallback;
   }
 }
