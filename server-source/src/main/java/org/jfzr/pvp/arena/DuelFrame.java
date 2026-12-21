@@ -56,6 +56,13 @@ final class DuelFrame {
     right = new Actor(secondUid, 0.65);
   }
 
+  void copyTrusted(DuelFrame source) {
+    tick = source.tick;
+    System.arraycopy(source.counts, 0, counts, 0, counts.length);
+    left.copyTrusted(source.left);
+    right.copyTrusted(source.right);
+  }
+
   void resume(DuelFrame previous, int firstWord, int secondWord) {
     tick = previous.tick + 1;
     System.arraycopy(previous.counts, 0, counts, 0, counts.length);
@@ -80,7 +87,7 @@ final class DuelFrame {
       state[MP] = 100;
     }
 
-    void resume(Actor prior, int word, long tick) {
+    void copyTrusted(Actor prior) {
       x = prior.x;
       z = prior.z;
       y = prior.y;
@@ -88,6 +95,10 @@ final class DuelFrame {
       vz = prior.vz;
       vy = prior.vy;
       System.arraycopy(prior.state, 0, state, 0, state.length);
+    }
+
+    void resume(Actor prior, int word, long tick) {
+      copyTrusted(prior);
       state[WORD] = word;
       state[EVENT] = 0;
       int rtt = (word >>> 8) & 2047;

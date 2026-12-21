@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import struct
 import tarfile
 import zipfile
 
@@ -31,6 +32,10 @@ ALLOWED = (
     "garden-display-owner.json",
     "replay-archive-proof.json",
     "build-guide-stock-proof.json",
+    "timebox-pose-proof.json",
+    "timebox-workshop.png",
+    "p18-synthetic-600.dlr",
+    "p18-owned-timebox-libraries.zip",
     "prop-section-proof.json",
     "prop-section-workshop.png",
     "perf-hud-proof.json",
@@ -226,16 +231,21 @@ def checked_acoustic_wav(folder, data):
             raise ValueError("unapproved sample geometry in acoustic evidence")
 
 
-def checked_engine_zip(folder, data, perf=False):
+def checked_engine_zip(folder, data, kind="job"):
     base = "job-arena-proof.json"
     build_key = "native_release_build"
     names = {"libp18_fiber_arena.so": b"\x7fELF", "p18_fiber_arena_i686.dll": b"MZ",
              "p18_fiber_arena_x64.dll": b"MZ"}
-    if perf:
+    if kind == "perf":
         base = "perf-hud-proof.json"
         build_key = "release_build"
         names = {"libp18_telemetry_input.so": b"\x7fELF", "p18_telemetry_i686.dll": b"MZ",
                  "p18_telemetry_x64.dll": b"MZ"}
+    if kind == "timebox":
+        base = "timebox-pose-proof.json"
+        build_key = "release_build"
+        names = {"libp18_pose_timebox.so": b"\x7fELF", "p18_pose_timebox_i686.dll": b"MZ",
+                 "p18_pose_timebox_x64.dll": b"MZ"}
     report = json.loads(evidence_bytes(folder, base))
     if hashlib.sha256(data).hexdigest() != report["private_package"]["sha256"]:
         raise ValueError("owned native package differs from measured build")
@@ -347,8 +357,18 @@ def evidence_bytes(folder, name):
     if name == "p18-acoustic-listening.wav":
         checked_acoustic_wav(folder, data)
         return data
+    if name == "p18-synthetic-600.dlr":
+        report = json.loads(evidence_bytes(folder, "timebox-pose-proof.json"))["owner"]
+        if len(data) != report["dlr_bytes"] or hashlib.sha256(data).hexdigest() != report["dlr_sha256"]:
+            raise ValueError("unrecognized offline two-seat evidence")
+        if len(data)<32 or data[:4]!=b"DLR1" or struct.unpack_from("<III",data,4)!=(len(data),720,600):
+            raise ValueError("not the 600-frame anonymous synthetic practice recording")
+        return data
+    if name == "p18-owned-timebox-libraries.zip":
+        checked_engine_zip(folder,data,"timebox")
+        return data
     if name == "p18-owned-perf-libraries.zip":
-        checked_engine_zip(folder, data, perf=True)
+        checked_engine_zip(folder, data, "perf")
         return data
     if name == "p18-owned-job-libraries.zip":
         checked_engine_zip(folder, data)

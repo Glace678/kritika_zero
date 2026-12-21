@@ -13,43 +13,66 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public final class TimeTravelBlackboxService {
   public record TickFrame(
-      long tick, double playerX, double playerZ, int playerHp, int bossHp, int inputWord, long stateHash) {}
+      long tick,
+      double playerX,
+      double playerZ,
+      int playerHp,
+      int bossHp,
+      int inputWord,
+      long stateHash) {}
 
   public record GhostTape(String sessionId, long startTick, long endTick, List<TickFrame> frames) {}
 
   private static final class RingLog {
-    final int capacity;
-    final List<TickFrame> buffer = new ArrayList<>();
+    final TickFrame[] slots;
+    int head, size;
 
     RingLog(int capacity) {
-      this.capacity = capacity;
+      slots = new TickFrame[capacity];
+    }
+
+    TickFrame at(int index) {
+      return slots[(head + index) % slots.length];
     }
 
     void append(TickFrame f) {
-      if (!buffer.isEmpty() && f.tick() <= buffer.getLast().tick()) {
+      if (size > 0 && f.tick() <= at(size - 1).tick())
         throw new IllegalArgumentException("Ticks must strictly increase");
+      if (size == slots.length) {
+        slots[head] = null;
+        head = (head + 1) % slots.length;
+        size--;
       }
-      if (buffer.size() == capacity) {
-        buffer.removeFirst();
+      slots[(head + size) % slots.length] = f;
+      size++;
+    }
+
+    int floor(long target) {
+      int lo = 0, hi = size;
+      while (lo < hi) {
+        int mid = (lo + hi) >>> 1;
+        if (at(mid).tick() <= target) lo = mid + 1;
+        else hi = mid;
       }
-      buffer.add(f);
+      return lo - 1;
+    }
+
+    List<TickFrame> prefix(long target) {
+      int end = floor(target);
+      var out = new ArrayList<TickFrame>(end + 1);
+      for (int i = 0; i <= end; i++) out.add(at(i));
+      return out;
     }
 
     TickFrame rewindTo(long targetTick) {
-      int found = -1;
-      for (int i = buffer.size() - 1; i >= 0; i--) {
-        if (buffer.get(i).tick() <= targetTick) {
-          found = i;
-          break;
-        }
-      }
-      if (found < 0) {
+      int found = floor(targetTick);
+      if (found < 0)
         throw new IllegalArgumentException("Tick not retained in blackbox: " + targetTick);
+      while (size > found + 1) {
+        slots[(head + size - 1) % slots.length] = null;
+        size--;
       }
-      while (buffer.size() > found + 1) {
-        buffer.removeLast();
-      }
-      return buffer.get(found);
+      return at(found);
     }
   }
 
@@ -74,33 +97,41 @@ public final class TimeTravelBlackboxService {
     }
   }
 
-  public GhostTape forkCounterfactual(String sourceSessionId, String branchSessionId, long forkTick) {
+  public GhostTape forkCounterfactual(
+      String sourceSessionId, String branchSessionId, long forkTick) {
     RingLog src = require(sourceSessionId);
-    List<TickFrame> prefix = new ArrayList<>();
+    List<TickFrame> prefix;
     synchronized (src) {
-      for (TickFrame f : src.buffer) {
-        if (f.tick() <= forkTick) {
-          prefix.add(f);
-        }
-      }
+      prefix = src.prefix(forkTick);
     }
     if (prefix.isEmpty()) {
       throw new IllegalArgumentException("No frames at or before fork tick " + forkTick);
     }
     RingLog branch = new RingLog(maxFramesPerSession);
     prefix.forEach(branch::append);
-    logs.put(branchSessionId, branch);
-    return new GhostTape(branchSessionId, prefix.getFirst().tick(), prefix.getLast().tick(), List.copyOf(prefix));
+    if (logs.putIfAbsent(branchSessionId, branch) != null)
+      throw new IllegalArgumentException("Choose a fresh practice branch name");
+    return new GhostTape(
+        branchSessionId, prefix.getFirst().tick(), prefix.getLast().tick(), List.copyOf(prefix));
   }
 
   public GhostTape exportGhostTape(String sessionId) {
     RingLog log = require(sessionId);
     synchronized (log) {
-      List<TickFrame> copy = List.copyOf(log.buffer);
+      List<TickFrame> copy = List.copyOf(log.prefix(Long.MAX_VALUE));
       long start = copy.isEmpty() ? 0L : copy.getFirst().tick();
       long end = copy.isEmpty() ? 0L : copy.getLast().tick();
       return new GhostTape(sessionId, start, end, copy);
     }
+  }
+
+  /** 固定匿名双席、独立离线所有者。没有接受正式房间、外部状态、账号或存档的构造路径。 */
+  public org.jfzr.pvp.arena.PracticeTimebox openLocalPractice() {
+    return new org.jfzr.pvp.arena.PracticeTimebox();
+  }
+
+  public boolean closePractice(String sessionId) {
+    return logs.remove(sessionId) != null;
   }
 
   private RingLog require(String sessionId) {

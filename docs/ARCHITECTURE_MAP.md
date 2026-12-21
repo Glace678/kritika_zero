@@ -53,3 +53,7 @@
 - `ZenithPillarHub.openRegisteredBuildBook` → `guides.StockBuildCatalog`；`CommunityBuildGuideService` 管独立收藏，`BuildCoachService` 复用普通 PvE 伤害与冷却。[攻略路径与证据](PHASE18_BUILD_GUIDES.md)。
 
 - 声音与手柄：读原 DBList 下五张明表，原始事件数值不改。实际几何音频 DSP 位于客户端自有单声源，非管理、登录或战斗分支。[原表和独立声场](PHASE18_ACOUSTIC_ROOM.md)。
+
+### 自有几何、姿态与回滚
+
+[带孔道具剖面](PHASE18_PROP_SECTIONS.md)：原生半边几何、体积惯量与本机展示。 [倒带与幽灵](PHASE18_TIMEBOX_AND_FOOT_IK.md)：独立 60 Hz Java 所有者、原生 DLR1 复算、专用 SQLite 录像及非战斗双足 IK。均不修改正式会话或游戏资产。
