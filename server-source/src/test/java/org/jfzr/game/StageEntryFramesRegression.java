@@ -1,9 +1,9 @@
-/*
- * 【模块职责】在无玩家的临时数据库上比较预热前后实包字段，断开数据库再核对静态读取与计时。
+/* 【模块职责】在无玩家的临时数据库上比较预热前后实包字段，断开数据库再核对静态读取与计时。
  * 【上游入口与下游输出】由 zenith_stage_entry.py 建隔离副本，调用真实 GameContext 和 StageBusinessFrames。
  * 【线程模型与不变量】在隔离副本新建两名临时角色，区分无角色、固定关卡和按角色缩放；均不代表完整进图。
  * 【安全修改指南（供人类与轻量 AI 阅读）】保留随机路由拒绝、动态等级和错误扇区负控；不得接受玩家数据库。
  */
+
 package org.jfzr.game;
 
 import static org.jfzr.game.StageEntryIndexRegression.check;

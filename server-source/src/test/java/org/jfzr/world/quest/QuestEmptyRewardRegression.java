@@ -1,9 +1,9 @@
-/*
- * 【模块职责】复现空接取奖励的三类原生任务条件停在 ACCEPTED，并用同一通路的可交任务作对照。
+/* 【模块职责】复现空接取奖励的三类原生任务条件停在 ACCEPTED，并用同一通路的可交任务作对照。
  * 【上游入口与下游输出】QuestXmlCorpus 对账 QuestRulesDao，再由 QuestRuntimeDao 注册、接取、刷新并重开核验。
  * 【线程模型与不变量】单线程，每条规则一个新角色；仅允许 ACCEPT 去重记录，禁止提交、发奖、改等级及许可证。
  * 【安全修改指南（供人类与轻量 AI 阅读）】执行 zenith_quest_acceptance.py；变更判定时同步重核独立 XML 分组选样。
  */
+
 package org.jfzr.world.quest;
 
 import java.nio.charset.StandardCharsets;

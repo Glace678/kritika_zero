@@ -1,9 +1,9 @@
-/*
- * 【模块职责】验证无发布人的引导任务接单、重复接单与合成会话重开，另验 NPC 拒绝及追踪回滚。
+/* 【模块职责】验证无发布人的引导任务接单、重复接单与合成会话重开，另验 NPC 拒绝及追踪回滚。
  * 【上游入口与下游输出】由 zenith_quest_guides.py 传入静态清单，经过真实 QuestSync 与内存通道，输出汇总计数。
  * 【线程模型与不变量】单 JVM 一份可丢弃副本，关闭上下文后重查同一角色；不模拟目标达成或授权。
  * 【安全修改指南（供人类与轻量 AI 阅读）】保留独立连接检查和原始 XML 对照；内存通道不等同于 TCP 或原客户端。
  */
+
 package org.jfzr.world.quest;
 
 import static org.jfzr.world.quest.QuestGuideData.check;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】只在环回端口检验合成用户的 TCP 帧、业务路由、SQLite 因果与拒绝出口。
+/* 【模块职责】只在环回端口检验合成用户的 TCP 帧、业务路由、SQLite 因果与拒绝出口。
  * 【上游入口与下游输出】Socket → FrameCodec → P12WaveRouter → 原生 S2C；逐帧输出合成十六进制回执。
  * 【线程模型与不变量】独立 Netty 事件循环和数据库；仅接受本测试已绑定的本地端口，不启动登录或游戏服。
  * 【安全修改指南（供人类与轻量 AI 阅读）】仅限短期合成会话，输出不是实机、加密链或完整 GameHandler 的证据。
  */
+
 package org.jfzr.feature;
 
 import static org.jfzr.protocol.RoleListBuilder.wstr;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】给不同合成角色构造缺前置和缺收集物的已接任务，测只读诊断，不补任务或发物品。
+/* 【模块职责】给不同合成角色构造缺前置和缺收集物的已接任务，测只读诊断，不补任务或发物品。
  * 【上游入口与下游输出】QuestCorpusRegression 传入专用库，读角色、库存和任务原始表，分列完整检查与预载耗时。
  * 【线程模型与不变量】单线程单快照，多角色测试必须逐次核对账户；热读不包括登录和网络。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改诊断后运行 zenith_quest_verify.py，检测率不能当自愈率上报。
  */
+
 package org.jfzr.world.quest;
 
 import static org.jfzr.world.quest.QuestCorpusRegression.require;

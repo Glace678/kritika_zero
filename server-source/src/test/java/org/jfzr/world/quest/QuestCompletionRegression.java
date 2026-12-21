@@ -1,9 +1,9 @@
-/*
- * 【模块职责】用新建角色复验首条任务 0x0138 的选择、一次性归档、库存 UID 与 0xED8C 同步。
+/* 【模块职责】用新建角色复验首条任务 0x0138 的选择、一次性归档、库存 UID 与 0xED8C 同步。
  * 【上游入口与下游输出】隔离库的 QuestSync.complete → 真实任务历史、发货事件、库存和内存通道。
  * 【线程模型与不变量】单 JVM 串行，合成前置条件走接取与目标 DAO；不写原库，不伪造历史、奖励或可交状态。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改奖励前运行 zenith_quest_verify.py，保留错误选择和重放反例。
  */
+
 package org.jfzr.world.quest;
 
 import io.netty.buffer.ByteBuf;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】验证真实交易、拍卖、点券和出售入口能提交且能在末端失败时完整还原。
+/* 【模块职责】验证真实交易、拍卖、点券和出售入口能提交且能在末端失败时完整还原。
  * 【上游入口与下游输出】从 LedgerFixture 新库发 P12/P9 二进制请求，独立读取主角色、库存、托管与复式账。
  * 【线程模型与不变量】并发买家只有一人获胜；负对照故意拒绝最后一条写入，不以回包成功代替业务核对。
  * 【安全修改指南（供人类与轻量 AI 阅读）】使用 tools/zenith_ledger_verify.py；只允许临时合成库存。
  */
+
 package org.jfzr.economy.zenith;
 
 import static org.jfzr.economy.zenith.LedgerFixture.ints;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】在新建静态种子副本里验证十二个起始职业的两条可见任务注册路径、幂等与关闭后持久化。
+/* 【模块职责】在新建静态种子副本里验证十二个起始职业的两条可见任务注册路径、幂等与关闭后持久化。
  * 【上游入口与下游输出】QuestDao 取原始 ID，QuestRuntimeDao 走索引和逐项注册；只允许产生 AVAILABLE。
  * 【线程模型与不变量】独立 JVM 串行；等级使用初始默认值，禁止提交、发奖、补许可、编造已完成记录或读玩家库。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用 zenith_quest_registration.py 复验，逐职业与独立 XML 预期核对。
  */
+
 package org.jfzr.world.quest;
 
 import java.nio.charset.StandardCharsets;

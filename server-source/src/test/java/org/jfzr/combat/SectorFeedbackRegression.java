@@ -1,9 +1,9 @@
-/*
- * 【模块职责】验证正常换扇区不释放上个扇区已排队的韧性状态。
+/* 【模块职责】验证正常换扇区不释放上个扇区已排队的韧性状态。
  * 【上游入口与下游输出】EmbeddedChannel 驱动生产扇区入口和反馈调度，不开 TCP。
  * 【线程模型与不变量】单个事件循环，固定推进时钟，无运行时定时竞争。
  * 【安全修改指南（供人类与轻量 AI 阅读）】只使用隔离目录和静态规则，禁止使用玩家库。
  */
+
 package org.jfzr.combat;
 
 import io.netty.channel.embedded.EmbeddedChannel;

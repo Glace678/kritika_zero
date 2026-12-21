@@ -1,9 +1,9 @@
-/*
- * 【模块职责】用空 SQLite 建最小关卡执照目录，覆盖级别、重复行、跨角色刷新及中断回滚。
+/* 【模块职责】用空 SQLite 建最小关卡执照目录，覆盖级别、重复行、跨角色刷新及中断回滚。
  * 【上游入口与下游输出】只接受新建的临时库，调用 StageLicenseDao 真实 SQL，输出两种线程上的结果。
  * 【线程模型与不变量】先普通线程，再独立 Netty 循环；两次完全分库，结束时无租约或语句。
  * 【安全修改指南（供人类与轻量 AI 阅读）】不可用实际账号库。保留空等级首行、变更后复读和写失败反例。
  */
+
 package org.jfzr.game;
 
 import io.netty.channel.MultiThreadIoEventLoopGroup;

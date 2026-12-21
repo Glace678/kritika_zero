@@ -1,9 +1,9 @@
-/*
- * 【模块职责】验证实有双事件循环下的房间归属、结算保留与换房陈旧回调。
+/* 【模块职责】验证实有双事件循环下的房间归属、结算保留与换房陈旧回调。
  * 【上游入口与下游输出】绑定同进程两个 Netty 本地通道，调用正式 StageCombatState。
  * 【线程模型与不变量】两个独立事件循环；闩锁只用于安排换房与旧命令提交的顺序。
  * 【安全修改指南（供人类与轻量 AI 阅读）】不连接真实服务器、不改数据库、不替代完整结算测试。
  */
+
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;

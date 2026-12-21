@@ -1,9 +1,9 @@
-/*
- * 【模块职责】全 23 座圣柱服务端集成回归测试，覆盖 ZenithPillarHub 与全部核心玩法、数学及实时目录。
+/* 【模块职责】全 23 座圣柱服务端集成回归测试，覆盖 ZenithPillarHub 与全部核心玩法、数学及实时目录。
  * 【上游入口与下游输出】独立 main() 入口，读取本地只读 Resource 并使用临时隔离 SQLite 库校验全部断言。
  * 【线程模型与不变量】单测试进程隔离运行，绝不写入线上 jfzr.db 或修改原版 XML 资源。
  * 【安全修改指南（供人类与轻量 AI 阅读）】新增圣柱服务后必须在此补齐正反例断言并保持全绿。
  */
+
 package org.jfzr.feature.zenith;
 
 import java.nio.file.Path;

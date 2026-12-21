@@ -1,9 +1,9 @@
-/*
- * 【模块职责】回归真实好友、活动、养成和房间入口的正例、业务拒绝与跨表回滚。
+/* 【模块职责】回归真实好友、活动、养成和房间入口的正例、业务拒绝与跨表回滚。
  * 【上游入口与下游输出】仅创建临时合成 SQLite，调用 P12WaveRouter 并解码 S2C，输出断言汇总。
  * 【线程模型与不变量】并发用例复用单个 WAL；测试绝不打开已有角色库或向外部服务发送数据。
  * 【安全修改指南（供人类与轻量 AI 阅读）】将 jfzr.resourceRoot 指向只读 Resource 后执行本类 main。
  */
+
 package org.jfzr.feature;
 
 import io.netty.channel.embedded.EmbeddedChannel;
