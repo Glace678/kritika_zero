@@ -24,6 +24,8 @@ ALLOWED = (
     "quest-xml-graph.json",
     "quest-item-registry.json",
     "pet-original-observation.json",
+    "pet-native-clock-proof.json",
+    "quest-history-copy-proof.json",
     "npc-stock-codex.json",
     "dojo-sparring-owner.json",
     "dojo-sparring-browser.json",

@@ -208,24 +208,28 @@ final class QuestHistorySnapshot {
   }
 
   static void readCompletedQuestSnapshot(
-      Connection connection, long snapshotId, ArrayList localEntries) throws java.sql.SQLException {
-    try (PreparedStatement findCharacterQuestHistory =
-        connection.prepareStatement(
-            "SELECT quest_id,COALESCE(completed_at,submitted_at,archived_at) FROM"
-                + " character_quest_history WHERE character_id=? UNION SELECT"
-                + " quest_id,completed_at FROM character_quest WHERE character_id=? AND"
-                + " state='COMPLETED' ORDER BY quest_id")) {
-      findCharacterQuestHistory.setLong(1, snapshotId);
-      findCharacterQuestHistory.setLong(2, snapshotId);
-
-      try (ResultSet rows4 = findCharacterQuestHistory.executeQuery()) {
-        while (rows4.next()) {
-          String localText = rows4.getString(2);
-          Instant instant =
-              localText == null
-                  ? Instant.EPOCH
-                  : LocalDateTime.parse(localText.replace(' ', 'T')).toInstant(ZoneOffset.UTC);
-          localEntries.add(new QuestDao.Completed(rows4.getString(1), instant));
+      Connection connection, long owner, List<QuestDao.Completed> completed) throws SQLException {
+    // A historical snapshot and a stale COMPLETED projection can have different timestamps.
+    // Prefer the archived row by quest identity, not UNION over the (id, time) pair.
+    String sql = """
+        SELECT h.quest_id, COALESCE(h.completed_at,h.submitted_at,h.archived_at)
+          FROM character_quest_history h WHERE h.character_id=?
+        UNION ALL
+        SELECT a.quest_id, a.completed_at FROM character_quest a
+         WHERE a.character_id=? AND a.state='COMPLETED' AND NOT EXISTS (
+           SELECT 1 FROM character_quest_history h
+            WHERE h.character_id=a.character_id AND h.quest_id=a.quest_id)
+        ORDER BY 1
+        """;
+    try (var find = connection.prepareStatement(sql)) {
+      find.setLong(1, owner);
+      find.setLong(2, owner);
+      try (var rows = find.executeQuery()) {
+        while (rows.next()) {
+          String raw = rows.getString(2);
+          Instant stamp = raw == null ? Instant.EPOCH
+              : LocalDateTime.parse(raw.replace(' ', 'T')).toInstant(ZoneOffset.UTC);
+          completed.add(new QuestDao.Completed(rows.getString(1), stamp));
         }
       }
     }
