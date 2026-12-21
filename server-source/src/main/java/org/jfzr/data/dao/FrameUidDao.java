@@ -1,9 +1,9 @@
-/*
- * 【模块职责】按职业查询帧 UID 并导入默认映射。
+/* 【模块职责】按职业查询帧 UID 并导入默认映射。
  * 【上游入口与下游输出】GameContext 初始化 class_frame_uid，静态种子来自类路径 TSV。
  * 【线程模型与不变量】默认种子逐行各自租借连接，不能假定整份文件原子；已有职业保留。
  * 【安全修改指南（供人类与轻量 AI 阅读）】测空键返回零、非法行和已有映射；零不是已确认 UID。
  */
+
 package org.jfzr.data.dao;
 
 import java.io.BufferedReader;

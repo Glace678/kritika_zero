@@ -1,9 +1,9 @@
-/*
- * 【模块职责】保留玩家拍卖行的真实堆叠身份、数量及整数单价，成交和撤单直接归入角色背包。
+/* 【模块职责】保留玩家拍卖行的真实堆叠身份、数量及整数单价，成交和撤单直接归入角色背包。
  * 【上游入口与下游输出】Phase9Auction 转交 0x7373、负订单号 0x3356、0x9E6C；同步 p9_trades、主表与复式账。
  * 【线程模型与不变量】沿用 P9 写事务；整堆 UID 不变，部分成交登记父子关系，写入失败时托管、双方钱包一起还原。
  * 【安全修改指南（供人类与轻量 AI 阅读）】仅支持已有资格判定的无绑定材料，增加品类前需扩展快照和复原测试。
  */
+
 package org.jfzr.economy.zenith;
 
 import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.item;

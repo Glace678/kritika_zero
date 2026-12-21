@@ -1,9 +1,9 @@
-/*
- * 【模块职责】以已绑定的关卡图查询关卡、双下标波次及扇区；数据库保留村庄、路线和角色等级信息。
+/* 【模块职责】以已绑定的关卡图查询关卡、双下标波次及扇区；数据库保留村庄、路线和角色等级信息。
  * 【上游入口与下游输出】启动关联只读目录，StageBusinessFrames、StageWaveRuntime 和关卡切换按同一快照查询。
  * 【线程模型与不变量】目录只读，依赖会话的 SQL 使用短连接；相同触发组的多个子项不可合并。
  * 【安全修改指南（供人类与轻量 AI 阅读）】调整目录和数据库映射先跑 UniversalStageRegression，勿绕过入口执照。
  */
+
 package org.jfzr.data.dao;
 
 import java.io.IOException;

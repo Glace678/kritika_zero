@@ -1,9 +1,9 @@
-/*
- * 【模块职责】计算当前有效会员状态及对应属性修正。
+/* 【模块职责】计算当前有效会员状态及对应属性修正。
  * 【上游入口与下游输出】PlayerStatusCalculator、RoleBusinessFrames 和 SessionValuesDao 查询 Active。
  * 【线程模型与不变量】一调用复用连接读取有效期限和层级；过期时返回空效果，不修改权益。
  * 【安全修改指南（供人类与轻量 AI 阅读）】覆盖缺角色情形、过期与有效档，不能把已存 VIP 点数等同生效。
  */
+
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

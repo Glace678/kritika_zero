@@ -1,9 +1,9 @@
-/*
- * 【模块职责】读取任务规则并提供原始静态 XML 的值模型。
+/* 【模块职责】读取任务规则并提供原始静态 XML 的值模型。
  * 【上游入口与下游输出】多个启动迁移和 QuestRuntimeDao 用规则查找、DOM 解码和序列化。
  * 【线程模型与不变量】XML 构建器按线程隔离；缺任务返回 null，与空值节点 EMPTY 区别。
  * 【安全修改指南（供人类与轻量 AI 阅读）】测试缺任务、缺嵌套节点以及外部 XML 被拒，不把解析等同于完成任务。
  */
+
 package org.jfzr.data.dao;
 
 import java.io.StringReader;

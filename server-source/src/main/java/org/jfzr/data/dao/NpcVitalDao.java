@@ -1,9 +1,9 @@
-/*
- * 【模块职责】根据怪物、地图等级和规则得出可选最大生命。
+/* 【模块职责】根据怪物、地图等级和规则得出可选最大生命。
  * 【上游入口与下游输出】NpcVitalSync 调 maximum，从 Npc、npc_vital 系列和 StageInfo 取值。
  * 【线程模型与不变量】一次调用的公式标量来自同一连接；不修改战斗实体当前 HP。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用缺倍率及不可表示的生命值验证，不能把查询当伤害验证。
  */
+
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

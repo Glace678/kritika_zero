@@ -1,9 +1,9 @@
-/*
- * 【模块职责】汇总角色体力和账号会话状态，并处理染色点购买。
+/* 【模块职责】汇总角色体力和账号会话状态，并处理染色点购买。
  * 【上游入口与下游输出】RoleBusinessFrames 与 LoginBusinessFrames 读取展示，DyePointService 传购买请求。
  * 【线程模型与不变量】按业务日维护体力，购买入口 BEGIN IMMEDIATE 内绑定账号键与产品。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用虚拟账号验证跨日、未知商品和余额不足，不接触真实凭据或余额。
  */
+
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

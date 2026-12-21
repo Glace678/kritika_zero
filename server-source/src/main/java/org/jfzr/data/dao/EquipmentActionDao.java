@@ -1,9 +1,9 @@
-/*
- * 【模块职责】在角色库存与装备槽间移动单实例装备。
+/* 【模块职责】在角色库存与装备槽间移动单实例装备。
  * 【上游入口与下游输出】EquipmentActions 调 change，结合 equipment_slot_map、槽解锁和职业限制。
  * 【线程模型与不变量】BEGIN IMMEDIATE 内校验来源行、目标槽和更新行数，一起提交。
  * 【安全修改指南（供人类与轻量 AI 阅读）】测锁槽、装错部位和重复包裹槽，不拆成多次提交。
  */
+
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

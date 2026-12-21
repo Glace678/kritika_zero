@@ -1,9 +1,9 @@
-/*
- * 【模块职责】将玩家挂单的整数金币和钻石报价封存，匹配或撤回时只能结算一次。
+/* 【模块职责】将玩家挂单的整数金币和钻石报价封存，匹配或撤回时只能结算一次。
  * 【上游入口与下游输出】0xBB33/0xCB21/0x057A 经 P12StockSaveBridge 更新 gameplay 钱包、订单和 economy_cash_escrow。
  * 【线程模型与不变量】同一 WAL 写锁下核对原始整数；浮点汇率只供显示，绝不反推扣款。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改动币种时先核对 game_character.dia 与商城点数的边界，运行点券错价及并发测试。
  */
+
 package org.jfzr.economy.zenith;
 
 import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.player;

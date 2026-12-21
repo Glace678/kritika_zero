@@ -1,9 +1,9 @@
-/*
- * 【模块职责】按副本运行与死亡序号扣减复活额度。
+/* 【模块职责】按副本运行与死亡序号扣减复活额度。
  * 【上游入口与下游输出】ReviveSync 调 claim 并使用 Receipt 更新展示。
  * 【线程模型与不变量】BEGIN IMMEDIATE 内使用 solo_revive_history 防重，余额扣减和回执一起提交。
  * 【安全修改指南（供人类与轻量 AI 阅读）】测试重放和额度清零；没有新死亡序号不能重复获准。
  */
+
 package org.jfzr.data.dao;
 
 import java.sql.SQLException;

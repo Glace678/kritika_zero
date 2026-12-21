@@ -1,9 +1,9 @@
-/*
- * 【模块职责】按推荐等级筛选可进入的关卡候选。
+/* 【模块职责】按推荐等级筛选可进入的关卡候选。
  * 【上游入口与下游输出】GameContext 提供访问；selectableStages 读 StageInfo 的 STAGE 和 RecommandLevel。
  * 【线程模型与不变量】一次查询使用独立连接，按源 row_id 取候选；空或无法解析的等级定义仍放行。
  * 【安全修改指南（供人类与轻量 AI 阅读）】测非 STAGE、无效区间和超出有效区间；候选不构成传送权限。
  */
+
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

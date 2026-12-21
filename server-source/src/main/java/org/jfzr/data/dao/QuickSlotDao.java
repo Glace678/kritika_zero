@@ -1,9 +1,9 @@
-/*
- * 【模块职责】读写角色道具或技能快捷栏。
+/* 【模块职责】读写角色道具或技能快捷栏。
  * 【上游入口与下游输出】RoleBusinessFrames 读快捷栏，SkillActions 传入角色、标签页、槽与指令。
  * 【线程模型与不变量】BEGIN IMMEDIATE 内写人工改过标记和槽内容，拒绝未学技能和未持有道具。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用空槽、非法槽和未拥有项目做反例，不以客户端请求当授权。
  */
+
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

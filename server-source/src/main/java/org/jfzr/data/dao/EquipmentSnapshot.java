@@ -1,9 +1,9 @@
-/*
- * 【模块职责】按角色与版本封装可读装备快照。
+/* 【模块职责】按角色与版本封装可读装备快照。
  * 【上游入口与下游输出】EquipmentDao 构造；EquipmentBuilder 和 PlayerStatusCalculator 用槽、实例与属性。
  * 【线程模型与不变量】列表和映射复制后不可变，未知配置槽抛错，空装备可返回 null。
  * 【安全修改指南（供人类与轻量 AI 阅读）】比较未定义槽和定义但未穿戴的槽，不能混同装备实例与库存行。
  */
+
 package org.jfzr.data.dao;
 
 import java.util.Collections;

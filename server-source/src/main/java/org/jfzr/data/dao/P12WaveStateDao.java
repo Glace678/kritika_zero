@@ -1,9 +1,9 @@
-/*
- * 【模块职责】持久化 P12 功能状态、请求幂等键和命中审计。
+/* 【模块职责】持久化 P12 功能状态、请求幂等键和命中审计。
  * 【上游入口与下游输出】EventRequests 与 P12 各服务调用 runAtomic/对应 CRUD，加工 p12 系列表。
  * 【线程模型与不变量】可委托 SQLite WAL 批引擎或使用单库 WriteTxn，批读取与 flush 维持可见性。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用合成库验证原子回滚和重放，状态更新不能代替战斗结算证明。
  */
+
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

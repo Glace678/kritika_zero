@@ -1,9 +1,9 @@
-/*
- * 【模块职责】提供历史角色库存行读取及按角色或槽直接写入。
+/* 【模块职责】提供历史角色库存行读取及按角色或槽直接写入。
  * 【上游入口与下游输出】GameContext 持有 DAO，InventoryBuilder 读角色库存，旧写入口维护 character_inventory。
  * 【线程模型与不变量】put 在单连接先删除再插入但未显式包事务，不能当作原子重排。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用合成库检查空槽或写入失败；正式搬移走 InventoryActionDao。
  */
+
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】解析任务场景对象、位置条件与目标扇区。
+/* 【模块职责】解析任务场景对象、位置条件与目标扇区。
  * 【上游入口与下游输出】QuestSceneSync 和 StageBusinessFrames 按任务、关卡、难度读 StageInfo 子表。
  * 【线程模型与不变量】只读查询使用当前连接，不发布实体或切换扇区；向量须有限。
  * 【安全修改指南（供人类与轻量 AI 阅读）】覆盖缺对象、非有限坐标和无匹配难度，候选不能绕过服务器入场。
  */
+
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】将可接受的原始 SDB XML 文档离线投影成静态表。
+/* 【模块职责】将可接受的原始 SDB XML 文档离线投影成静态表。
  * 【上游入口与下游输出】Bootstrap 和 ServerEntry 调 importAll，写行、来源、字段映射与摘要。
  * 【线程模型与不变量】以源文件为提交单位；匹配摘要才可跳过一个文件，失败只回滚当前文件。
  * 【安全修改指南（供人类与轻量 AI 阅读）】合成资源验证冲突字段、源变化及二次导入，不用生产档试迁移。
  */
+
 package org.jfzr.data.sdb;
 
 import java.io.ByteArrayInputStream;

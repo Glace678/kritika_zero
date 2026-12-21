@@ -1,9 +1,9 @@
-/*
- * 【模块职责】构建直购展示目录和编码响应。
+/* 【模块职责】构建直购展示目录和编码响应。
  * 【上游入口与下游输出】DirectPurchaseCodec 及 ShopBusinessFrames 从目录表取已启用商品及有序子记录。
  * 【线程模型与不变量】每次读取使用自身连接，按 ordinal 保留展示顺序。
  * 【安全修改指南（供人类与轻量 AI 阅读）】检查禁用商品、缺子记录和排序，不当作下单或扣款。
  */
+
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
