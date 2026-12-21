@@ -45,6 +45,10 @@ ALLOWED = (
     "froxel-vulkan-frame.png",
     "radiance-vulkan-witness.json",
     "radiance-vulkan-frame.png",
+    "sixway-flow-witness.json",
+    "sixway-vulkan-frame.png",
+    "sixway-workshop-browser.png",
+    "p18-sixway-workshop.sw6",
     "stock-index.json",
     "workshop-ast.json",
     "workshop-browser.json",
@@ -168,11 +172,26 @@ def checked_npc_codex(folder, packed):
         db.close()
 
 
+def checked_sixway(folder, data):
+    import struct
+    witness = json.loads(evidence_bytes(folder, "sixway-flow-witness.json"))
+    if len(data) < 12 or data[:8] != b"P18SWAY1":
+        raise ValueError("unexpected six-way workshop header")
+    w, h = struct.unpack("<HH", data[8:12])
+    if not 1 <= w <= 128 or not 1 <= h <= 128 or len(data) != 12 + 9 * w * h:
+        raise ValueError("unexpected six-way workshop dimensions")
+    if hashlib.sha256(data).hexdigest() != witness["workshop_atlas_sha256"]:
+        raise ValueError("six-way workshop atlas differs from measured output")
+
+
 def evidence_bytes(folder, name):
     source = folder / name
     if source.is_symlink() or not source.is_file() or source.stat().st_size > IMAGE_LIMIT:
         raise ValueError("unexpected evidence member: " + name)
     data = source.read_bytes()
+    if name == "p18-sixway-workshop.sw6":
+        checked_sixway(folder, data)
+        return data
     if name in PRACTICE_BUILDS:
         checked_practice_apk(folder, name, data)
         return data
