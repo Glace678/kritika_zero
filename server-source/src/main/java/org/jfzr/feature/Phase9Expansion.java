@@ -301,7 +301,7 @@ final class Phase9Expansion {
     boolean repeat = request.i(2) == 1;
     require(tier >= 1 && tier <= 5 && slot >= 0 && slot < 3);
     require(one(connection, "SELECT level FROM game_character WHERE id=?", owner) >= tier * 5);
-    long ready = now + 600 * tier;
+    long ready = Math.addExact(now, game.expeditionSeconds(tier));
     data.pet = pet(connection, slot, tier, ready, repeat);
     require(
         exec(
@@ -397,7 +397,7 @@ final class Phase9Expansion {
                   slot)
               > 0;
       if (repeat) {
-        long next = now + 600 * tier;
+        long next = Math.addExact(now, game.expeditionSeconds(tier));
         data.pet = pet(connection, slot, tier, next, true);
         require(
             exec(connection, "INSERT INTO p9_explore VALUES(?,?,?,?)", owner, slot, tier, next)

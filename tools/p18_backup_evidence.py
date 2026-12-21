@@ -23,6 +23,7 @@ ALLOWED = (
     "script-entry-compat.json",
     "quest-xml-graph.json",
     "quest-item-registry.json",
+    "pet-original-observation.json",
     "npc-stock-codex.json",
     "dojo-sparring-owner.json",
     "dojo-sparring-browser.json",

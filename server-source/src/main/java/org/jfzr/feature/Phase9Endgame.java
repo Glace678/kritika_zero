@@ -437,8 +437,17 @@ public final class Phase9Endgame {
         });
   }
 
+  long expeditionSeconds(int tier) {
+    var original = StockPetExpeditions.selected(root);
+    if (original == null) {
+      return Math.multiplyExact(600L, tier);
+    }
+    return original.area(tier).seconds();
+  }
+
   public void explore(int tier, int slot) throws Exception {
     require(tier >= 1 && tier <= 5 && slot >= 0 && slot < 3);
+    long duration = expeditionSeconds(tier);
     write(
         connection -> {
           require(one(connection, "SELECT level FROM game_character WHERE id=?", who) >= tier * 5);
@@ -457,7 +466,7 @@ public final class Phase9Endgame {
                       who,
                       slot,
                       tier,
-                      now() + 600 * tier)
+                      Math.addExact(now(), duration))
                   == 1);
           return true;
         });
