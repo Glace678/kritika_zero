@@ -33,3 +33,7 @@
 - `StageMonsterRoster` 持有序号、已登记 NPC、待分类及死亡名单。`StageActorObservation` 解读原帧后填入这一份名册。
 - `StageSectorProgress` 持有当前区块、进入代次、存活与分类数；`StageTowerSession` 单独保存爬塔会话。
 - `StageCombatCoordinator` 管理移动、已受理技能和练习状态。`StageProjectileContact` 与 `StageTargetDamage` 区分命中判断与扣血。`StageCombatWire` 只负责原版字节布局。
+
+## 商店、钱包与背包
+
+`feature/FeatureDb.java` 只保留已有 DAO 调用约定和返回记录。买入找 `CashShopStore`；展示查 `CashCatalogQueries`（商品列只定义一次）。保存箱、堆叠与格位分别在 `InventoryStorageStore`、`CashStorageStacks`、`InventoryBagStore`；每日复活与长期奖励分属 `DailyReviveStore`、`ProgressionRewardStore`。即时事务由 `SqliteTx` 调用原 `WriteTxn` 获取写锁，不复制锁或编造额外事务层次。
