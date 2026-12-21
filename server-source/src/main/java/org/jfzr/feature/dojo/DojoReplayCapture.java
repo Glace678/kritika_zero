@@ -10,10 +10,12 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.*;
 import org.jfzr.feature.replay.MatchReplayArchiveService;
+import org.jfzr.runtime.p18.ArenaPacketPool;
 
 final class DojoReplayCapture {
   private static final int[][] END = new int[0][];
   private final ArrayBlockingQueue<int[][]> queue = new ArrayBlockingQueue<>(512);
+  private final ArenaPacketPool framesPool;
   private final List<TieredMonsterBrain> tracks;
   private final int[] priorHp;
   private final Thread worker;
@@ -27,6 +29,7 @@ final class DojoReplayCapture {
       throw new IOException("at most fifteen observed dojo NPCs");
     }
     priorHp = new int[tracks.size() + 1];
+    framesPool = new ArenaPacketPool(512, priorHp.length, 11);
     priorHp[0] = room.player.hp;
     for (int i = 0; i < tracks.size(); i++) {
       priorHp[i + 1] = tracks.get(i).health;
@@ -34,9 +37,7 @@ final class DojoReplayCapture {
     var sink =
         new MatchReplayArchiveService(
             target, zstd, MatchReplayArchiveService.Source.OBSERVED_DOJO, 20, priorHp.length);
-    worker = new Thread(() -> drain(sink), "p18-replay-zstd");
-    worker.setDaemon(true);
-    worker.start();
+    worker = Thread.ofVirtual().name("p18-replay-zstd").start(() -> drain(sink));
   }
 
   private void drain(MatchReplayArchiveService sink) {
@@ -46,10 +47,12 @@ final class DojoReplayCapture {
         if (q == END) {
           break;
         }
-        if (cancel) {
-          return;
+        try {
+          if (cancel) return;
+          sink.append(q);
+        } finally {
+          framesPool.release(q);
         }
-        sink.append(q);
       }
       if (!cancel && failed == null) {
         sink.seal();
@@ -63,17 +66,23 @@ final class DojoReplayCapture {
     if (failed != null || cancel) {
       return;
     }
-    int[][] a = new int[priorHp.length][];
+    int[][] a = framesPool.tryBorrow();
+    if (a == null) {
+      failed = new IOException("recording pool exhausted; match unaffected");
+      cancel = true;
+      return;
+    }
     int flags = room.player.guard ? 1 : 0;
     if (room.player.side != 0) {
       flags |= 2;
     }
-    a[0] = sample(0, room.player.at, room.player.hp, flags);
+    sample(a[0], 0, room.player.at, room.player.hp, flags);
     for (int i = 0; i < tracks.size(); i++) {
       var mob = tracks.get(i);
-      a[i + 1] = sample(i + 1, mob.at, mob.health, mob.plan == null ? 0 : 4);
+      sample(a[i + 1], i + 1, mob.at, mob.health, mob.plan == null ? 0 : 4);
     }
     if (!queue.offer(a)) {
+      framesPool.release(a);
       failed = new IOException("recording queue full; match unaffected");
       cancel = true;
       return;
@@ -81,8 +90,7 @@ final class DojoReplayCapture {
     frames++;
   }
 
-  private int[] sample(int track, DojoSpace.Point p, int hp, int flags) {
-    int[] a = new int[11];
+  private void sample(int[] a, int track, DojoSpace.Point p, int hp, int flags) {
     Arrays.fill(a, MatchReplayArchiveService.UNKNOWN);
     a[0] = (int) Math.round(p.x() * 1000);
     a[1] = (int) Math.round(p.y() * 1000);
@@ -91,7 +99,6 @@ final class DojoReplayCapture {
     a[8] = Math.max(0, priorHp[track] - hp);
     a[9] = flags;
     priorHp[track] = hp;
-    return a;
   }
 
   int finish() throws IOException {

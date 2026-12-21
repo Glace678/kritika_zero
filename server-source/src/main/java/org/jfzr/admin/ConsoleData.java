@@ -208,6 +208,10 @@ final class ConsoleData {
 
     return switch (key) {
       case "live" -> List.of(sample());
+      case "telemetry" -> {
+        org.jfzr.runtime.p18.RuntimeTelemetry.startIfRequested();
+        yield List.of(org.jfzr.runtime.p18.RuntimeTelemetry.snapshot());
+      }
       case "world", "players" -> online(key.equals("world"));
       case "characters" -> findCharacters(query);
       case "inventory" -> inventoryView(query);

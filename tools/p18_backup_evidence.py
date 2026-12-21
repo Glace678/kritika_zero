@@ -31,6 +31,8 @@ ALLOWED = (
     "garden-display-owner.json",
     "replay-archive-proof.json",
     "build-guide-stock-proof.json",
+    "job-arena-proof.json",
+    "p18-owned-job-libraries.zip",
     "accessibility-display-proof.json",
     "accessibility-static-plates.png",
     "accessibility-workshop.png",
@@ -219,6 +221,24 @@ def checked_acoustic_wav(folder, data):
             raise ValueError("unapproved sample geometry in acoustic evidence")
 
 
+def checked_job_zip(folder, data):
+    report = json.loads(evidence_bytes(folder, "job-arena-proof.json"))
+    if hashlib.sha256(data).hexdigest() != report["private_package"]["sha256"]:
+        raise ValueError("private authored job package differs")
+    names = {"libp18_fiber_arena.so": b"\x7fELF", "p18_fiber_arena_i686.dll": b"MZ",
+             "p18_fiber_arena_x64.dll": b"MZ"}
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        if sorted(z.namelist()) != sorted(names):
+            raise ValueError("unexpected job library members")
+        for name, signature in names.items():
+            target = report["native_release_build"][name]
+            if not 0 < z.getinfo(name).file_size == target["bytes"] < IMAGE_LIMIT:
+                raise ValueError("unexpected authored library size")
+            b = z.read(name)
+            if not b.startswith(signature) or hashlib.sha256(b).hexdigest() != target["sha256"]:
+                raise ValueError("authored library differs from measured product")
+
+
 def checked_acoustic_zip(folder, data):
     report = json.loads(evidence_bytes(folder, "acoustic-room-proof.json"))
     if hashlib.sha256(data).hexdigest() != report["private_package"]["sha256"]:
@@ -314,6 +334,9 @@ def evidence_bytes(folder, name):
     data = source.read_bytes()
     if name == "p18-acoustic-listening.wav":
         checked_acoustic_wav(folder, data)
+        return data
+    if name == "p18-owned-job-libraries.zip":
+        checked_job_zip(folder, data)
         return data
     if name == "p18-owned-motion-libraries.zip":
         checked_motion_zip(folder, data)
