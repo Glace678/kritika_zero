@@ -161,9 +161,11 @@ final class StageGaugeRegression {
       boolean other = (key & 1) != 0;
       boolean alternate = (key & 2) != 0;
       boolean hard = (key & 4) != 0;
-      int maximum = (alternate ? 600 : 500) + (other ? 200 : 0);
+      int base = alternate ? 600 : 500;
+      int maximum = base + (other ? 200 : 0);
       int expected = hard ? 2 * maximum : maximum;
-      opening(engine, other ? second : first, alternate ? right : left, hard, expected);
+      var target = other ? second : first;
+      opening(engine, target, alternate ? right : left, hard, expected);
       var hit = new ToughnessEngine.Hit(1, 0, 1, 10, "", "", ToughnessEngine.HitType.BASIC, false);
       long now = System.nanoTime();
       require(engine.hit(1, hit, now) && !engine.hit(1, hit, now), "fresh room or replay identity");

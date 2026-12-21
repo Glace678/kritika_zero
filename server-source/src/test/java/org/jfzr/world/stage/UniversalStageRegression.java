@@ -73,7 +73,7 @@ public final class UniversalStageRegression {
 
   private void scriptedObjects() throws Exception {
     long start = System.nanoTime();
-    var actions = dao.scriptedActions(connection);
+    var actions = StageActionCatalog.compile(connection, catalog);
     sample("script_action_compile", System.nanoTime() - start);
     require(actions.size() == 8, "unexpected scripted branches " + actions.size());
     require(actions.nativeRows() == 8 && actions.nativePrograms() == 8 && actions.rejectedPrograms() == 0,

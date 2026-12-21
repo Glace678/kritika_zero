@@ -37,7 +37,9 @@ public final class DuelTimeline {
     if (rttMillis < 0 || rttMillis > 2000 || interpolationMillis < 0 || interpolationMillis > 100) {
       throw new IllegalArgumentException("invalid time sample");
     }
-    int axes = (x < 0 ? 2 : x) | ((z < 0 ? 2 : z) << 2);
+    int packedX = x < 0 ? 2 : x;
+    int packedZ = z < 0 ? 2 : z;
+    int axes = packedX | (packedZ << 2);
     return axes | (buttons << 4) | (rttMillis << 8) | (interpolationMillis << 19);
   }
 

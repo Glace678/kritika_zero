@@ -137,7 +137,8 @@ def frame_words(obs, run):
         x, z = ((0., 0.) if not 67 <= tick <= 75 else radial(*STICKS[tick - 67]))
         actual = (item["view"]["x"], item["view"]["z"])
         require(item["tick"] == tick and math.dist(actual, (x, z)) < 1e-12, "radial dead-zone drift")
-        bit = (1 if x >= .25 else 0) | (4 if z >= .25 else 0)
+        x_bit = 1 if x >= .25 else 0
+        bit = x_bit | (4 if z >= .25 else 0)
         if item["projected_request"] is not None:
             bit |= 16
         words.append([bit, 0])

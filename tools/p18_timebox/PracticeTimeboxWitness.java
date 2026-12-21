@@ -8,9 +8,14 @@ import org.jfzr.pvp.arena.*;
 
 // 仅为两个匿名、自建席位生成已知输入。与 C++ 对照不共用中间状态、CRC 或计时。
 public final class PracticeTimeboxWitness {
+  private static final int[] PHASE_X = {1, 0, -1, 0};
+  private static final int[] PHASE_Z = {0, 1, 0, -1};
+
   private static int word(int t, int seat) {
-    int phase = (t / 47 + seat) % 4, x = phase == 0 ? 1 : phase == 2 ? -1 : 0;
-    int z = phase == 1 ? 1 : phase == 3 ? -1 : 0, button = 0;
+    int phase = (t / 47 + seat) % 4;
+    int x = PHASE_X[phase];
+    int z = PHASE_Z[phase];
+    int button = 0;
     if (t % 53 == 4 + seat) {
       button = DuelTimeline.PARRY;
     }
@@ -73,9 +78,9 @@ public final class PracticeTimeboxWitness {
     room.rewindFrames(180);
     int differs = 0, positional = 0;
     for (int t = 541; t <= 720; t++) {
-      int alternate =
-          DuelTimeline.input(
-              (t / 20) % 2 == 1 ? 1 : -1, 1, t % 31 == 1 ? DuelTimeline.DODGE : 0, 60, 14);
+      int direction = (t / 20) % 2 == 1 ? 1 : -1;
+      int button = t % 31 == 1 ? DuelTimeline.DODGE : 0;
+      int alternate = DuelTimeline.input(direction, 1, button, 60, 14);
       room.step(alternate, word(t, 1));
       room.snapshot(t, scratch, 0);
       if (!Arrays.equals(scratch, 0, stride, external, (t - 1) * stride, t * stride)) {

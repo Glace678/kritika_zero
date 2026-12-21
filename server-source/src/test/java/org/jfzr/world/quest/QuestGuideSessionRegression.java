@@ -85,7 +85,8 @@ public final class QuestGuideSessionRegression {
       boolean reopen = first != null;
       var goals = QuestGuideData.select(game, view, root, ids);
       check(List.copyOf(goals.keySet()).equals(ids), "Unsorted guide IDs");
-      QuestGuideData.untouched(view, reopen ? 1 : 0, reopen ? ids.size() : 0);
+      int expectedRows = reopen ? ids.size() : 0;
+      QuestGuideData.untouched(view, reopen ? 1 : 0, expectedRows);
       var account = game.accounts().findOrCreate("GuideQA", UUID.randomUUID().toString());
       if (!reopen) {
         check(game.characters().create(account.id(), 0, "QGuide", 27) != null, "Role not created");

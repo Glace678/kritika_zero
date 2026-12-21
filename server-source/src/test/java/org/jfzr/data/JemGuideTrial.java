@@ -92,8 +92,9 @@ public final class JemGuideTrial {
     } else if (unavailable) {
       count = 1;
     }
+    int boxes = completed ? 1 : 0;
     System.out.printf("PASS pid=%d mode=%s legals=%d box=%d coldReopens=%d%n",
-        ProcessHandle.current().pid(), mode, count, completed ? 1 : 0, completed ? 2 : 0);
+        ProcessHandle.current().pid(), mode, count, boxes, boxes * 2);
   }
 
   private static void verifyMapControl(ServerConfig config, String mode) throws Exception {

@@ -128,7 +128,8 @@ final class StageGraphReader {
     var locations = locationEffects(element);
     return new Sector(
         required(element, "Id"), required(element, "SectorPath"), flag(element, "IsBossSector"),
-        center.length == 3 ? center[1] : null, escort.isEmpty() ? null : vector(escort),
+        center.length == 3 ? center[1] : null,
+        escort.isEmpty() ? null : vector(escort),
         gates, initial, triggers, locations, WaveDependencies.build(initial, triggers, locations));
   }
 

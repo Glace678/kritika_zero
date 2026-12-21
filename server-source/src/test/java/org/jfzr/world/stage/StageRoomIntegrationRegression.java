@@ -293,7 +293,7 @@ public final class StageRoomIntegrationRegression {
 
   private void forgedPermit(Session session, StageActionCatalog.Program program, int serial) throws Exception {
     try (var db = context.database().open()) {
-      var catalog = context.stageInfos().scriptedActions(db);
+      var catalog = context.stageInfos().scriptedActions(db, session.currentStage(), session.combatSector());
       var other = new StageObjectTimeline(session, catalog, () -> true, () -> {
         throw new AssertionError("unexpected script activation");
       });
@@ -310,7 +310,7 @@ public final class StageRoomIntegrationRegression {
 
   private StageActionCatalog.Program guideProgram(Session session, String guide) throws Exception {
     try (var db = context.database().open()) {
-      var program = context.stageInfos().scriptedActions(db).get(
+      var program = context.stageInfos().scriptedActions(db, session.currentStage(), session.combatSector()).get(
           session.currentStage(), session.combatSector(), guide, "TutorialMove_SC2_01");
       require(program != null && program.rows().equals(List.of(103019L, 103025L))
           && program.nanos() == 9_200_000_000L, "unverified guide timetable");

@@ -58,8 +58,12 @@ final class DuelMotion {
   private static void impulse(DuelFrame frame, double nx, double nz, double mass) {
     Actor a = frame.left;
     Actor b = frame.right;
-    double dx = (b.held() ? 0.0 : b.vx) - (a.held() ? 0.0 : a.vx);
-    double dz = (b.held() ? 0.0 : b.vz) - (a.held() ? 0.0 : a.vz);
+    double rightX = b.held() ? 0.0 : b.vx;
+    double leftX = a.held() ? 0.0 : a.vx;
+    double rightZ = b.held() ? 0.0 : b.vz;
+    double leftZ = a.held() ? 0.0 : a.vz;
+    double dx = rightX - leftX;
+    double dz = rightZ - leftZ;
     double normal = dx * nx + dz * nz;
     double slip = dz * nx - dx * nz;
     double friction = 0.42;
