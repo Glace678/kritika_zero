@@ -22,6 +22,8 @@ ALLOWED = (
     "script-entry-compat.json",
     "quest-xml-graph.json",
     "quest-item-registry.json",
+    "npc-stock-codex.json",
+    "p18-npc-stock.sqlite.zst",
     "device-tier-policy.json",
     "p18-quest-graph.sqlite",
     "touch-practice-android.json",
@@ -134,6 +136,30 @@ def checked_quest_graph(folder, data):
         db.close()
 
 
+def checked_npc_codex(folder, packed):
+    import zstandard
+    report = json.loads(evidence_bytes(folder, "npc-stock-codex.json"))["index"]
+    size = report["index_bytes"]
+    if not 0 < size <= 16 * 1024**2 or zstandard.frame_content_size(packed) != size:
+        raise ValueError("unexpected NPC projection frame size")
+    data = zstandard.ZstdDecompressor().decompress(packed, max_output_size=size, allow_extra_data=False)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != report["index_sha256"]:
+        raise ValueError("NPC projection differs from its verified private digest")
+    tables = {"meta", "registry", "signal", "source", "npc", "band", "choice", "type_count"}
+    db = sqlite3.connect(":memory:")
+    try:
+        db.deserialize(data)
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        names = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if names != tables or db.execute("PRAGMA application_id").fetchone()[0] != 0x5031384e:
+            raise ValueError("not the allowed non-player neutral NPC index")
+        if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+            raise ValueError("unrecognized NPC projection schema")
+    finally:
+        db.close()
+
+
 def evidence_bytes(folder, name):
     source = folder / name
     if source.is_symlink() or not source.is_file() or source.stat().st_size > IMAGE_LIMIT:
@@ -141,6 +167,8 @@ def evidence_bytes(folder, name):
     data = source.read_bytes()
     if name in PRACTICE_BUILDS:
         checked_practice_apk(folder, name, data)
+    elif name == "p18-npc-stock.sqlite.zst":
+        checked_npc_codex(folder, data)
     elif name == "p18-quest-graph.sqlite":
         checked_quest_graph(folder, data)
     elif source.suffix == ".png":
