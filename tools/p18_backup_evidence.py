@@ -32,6 +32,7 @@ ALLOWED = (
     "garden-display-owner.json",
     "replay-archive-proof.json",
     "build-guide-stock-proof.json",
+    "camera-gallery-proof.json",
     "stage-atlas-proof.json",
     "stage-atlas-workshop.png",
     "stage-stream-proof.json",
