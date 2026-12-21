@@ -42,6 +42,8 @@ ALLOWED = (
     "shader-cross-build.json",
     "froxel-vulkan-witness.json",
     "froxel-vulkan-frame.png",
+    "radiance-vulkan-witness.json",
+    "radiance-vulkan-frame.png",
     "stock-index.json",
     "workshop-ast.json",
     "workshop-browser.json",
