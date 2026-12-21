@@ -44,7 +44,7 @@ final class NpcXmlCatalog {
 
   private NpcXmlCatalog() {}
 
-  static String segment(String root, String id) {
+  static Map<String, Field> fields(String root, String id) {
     if (id == null || id.isEmpty()) {
       return null;
     }
@@ -68,6 +68,14 @@ final class NpcXmlCatalog {
       if (alias.containsKey("Ignorable")) {
         fields.put("Ignorable", alias.get("Ignorable"));
       }
+    }
+    return fields;
+  }
+
+  static String segment(String root, String id) {
+    var fields = fields(root, id);
+    if (fields == null) {
+      return null;
     }
     StringBuilder selected = new StringBuilder();
     for (var entry : fields.entrySet()) {

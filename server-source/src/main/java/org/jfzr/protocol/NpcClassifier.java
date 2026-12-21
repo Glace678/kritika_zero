@@ -9,9 +9,6 @@ package org.jfzr.protocol;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -56,126 +53,59 @@ public final class NpcClassifier {
   }
 
   public static void markQuestNpcs(Collection<String> values) {
-    if (values != null) {
-      for (String text : values) {
-        if (text != null && !text.isBlank()) {
-          QUEST_NPCS.add(text);
-          CACHE.put(text, NpcClassifier.Kind.FRIENDLY);
-        }
-      }
-
-      log.info(
-          "[classifier] ★已注入任务 NPC {} 个（不计入清场）：{}",
-          QUEST_NPCS.size(),
-          QUEST_NPCS.size() > 20 ? QUEST_NPCS.size() + " \u4e2a" : QUEST_NPCS);
+    if (values == null) {
+      return;
     }
+    for (String id : values) {
+      if (id != null && !id.isBlank()) {
+        QUEST_NPCS.add(id);
+        CACHE.put(id, Kind.FRIENDLY);
+      }
+    }
+    log.info("[classifier] Registered {} quest NPCs; excluded from clear counts", QUEST_NPCS.size());
   }
 
   public static boolean isQuestNpc(String isQuestNpcKey) {
     return isQuestNpcKey != null && QUEST_NPCS.contains(isQuestNpcKey);
   }
 
-  public static NpcClassifier.Kind kindOf(String kindOfKey) {
-    if (kindOfKey == null || kindOfKey.isEmpty()) {
-      return NpcClassifier.Kind.UNKNOWN;
-    } else if (QUEST_NPCS.contains(kindOfKey)) {
-      return NpcClassifier.Kind.FRIENDLY;
-    } else {
-      NpcClassifier.Kind kind = CACHE.get(kindOfKey);
-      if (kind != null) {
-        return kind;
-      } else {
-        kind = database == null ? classify(segment(kindOfKey)) : classifyDatabase(kindOfKey);
-        CACHE.put(kindOfKey, kind);
-        return kind;
-      }
+  public static Kind kindOf(String id) {
+    if (id == null || id.isEmpty()) {
+      return Kind.UNKNOWN;
     }
+    if (isQuestNpc(id)) {
+      return Kind.FRIENDLY;
+    }
+    Kind known = CACHE.get(id);
+    if (known != null) {
+      return known;
+    }
+    Kind result = classifySource(id);
+    CACHE.put(id, result);
+    return result;
   }
 
-  private static NpcClassifier.Kind classifyDatabase(String classifyDatabaseKey) {
-    try {
-      NpcClassifier.Kind kind;
-      try (Connection connection = database.open();
-          PreparedStatement findNpc =
-              connection.prepareStatement(
-                  "SELECT RaceId,Ignorable,AiScript,HpGaugeLine FROM (SELECT n.RaceId,n.Ignorable,n.AiScript,n.HpGaugeLine,0 AS priority,n.row_id FROM Npc n WHERE n.Id=? UNION ALL SELECT n.RaceId,COALESCE(a.Ignorable,n.Ignorable),n.AiScript,n.HpGaugeLine,1 AS priority,n.row_id FROM NamedNpc a JOIN Npc n ON n.Id=a.BaseNpcId WHERE a.Id=?) ORDER BY priority,row_id LIMIT 1"); ) {
-        findNpc.setString(1, classifyDatabaseKey);
-        findNpc.setString(2, classifyDatabaseKey);
-
-        try (ResultSet rows = findNpc.executeQuery()) {
-          if (!rows.next()) {
-            return classify(segment(classifyDatabaseKey));
-          }
-
-          boolean enabled =
-              "true".equalsIgnoreCase(rows.getString(2)) || "1".equals(rows.getString(2));
-          if ("Destructibleobject".equals(rows.getString(1))) {
-            return enabled ? NpcClassifier.Kind.NEUTRAL : NpcClassifier.Kind.SCENE_OBJECT;
-          }
-
-          if (enabled) {
-            return NpcClassifier.Kind.FRIENDLY;
-          }
-
-          String text = rows.getString(3);
-          String currentText = rows.getString(4);
-          if (!"AI_Dummy".equals(text) && !"AI_Object".equals(text)
-              || currentText != null && !currentText.isBlank()) {
-            return NpcClassifier.Kind.HOSTILE;
-          }
-
-          kind = NpcClassifier.Kind.NEUTRAL;
+  private static Kind classifySource(String id) {
+    Database source = database;
+    if (source != null) {
+      try (var connection = source.open()) {
+        Kind result = NpcKindSource.fromDatabase(connection, id);
+        if (result != null) {
+          return result;
         }
-      }
-
-      return kind;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException(
-          "Read configured NPC clear classification failed for " + classifyDatabaseKey, sqlFailure);
-    }
-  }
-
-  public static boolean countsForClear(String countsForClearKey) {
-    return kindOf(countsForClearKey) == NpcClassifier.Kind.HOSTILE;
-  }
-
-  public static String kindName(String kindNameKey) {
-    return kindOf(kindNameKey).name();
-  }
-
-  private static NpcClassifier.Kind classify(String classifyKey) {
-    if (classifyKey == null) {
-      return NpcClassifier.Kind.UNKNOWN;
-    } else {
-      String currentFirst = first(classifyKey, "<Id type=\"wstring\" value=\"([^\"]*)\"");
-      if (isQuestNpc(currentFirst)) {
-        return NpcClassifier.Kind.FRIENDLY;
-      } else {
-        currentFirst = first(classifyKey, "<RaceId type=\"wstring\" value=\"([^\"]*)\"");
-        String localFirst = first(classifyKey, "<AiScript type=\"wstring\" value=\"([^\"]*)\"");
-        boolean contains = classifyKey.contains("<Ignorable type=\"bool\" value=\"true\"");
-        boolean enabled = "Destructibleobject".equals(currentFirst);
-        if (enabled) {
-          return contains ? NpcClassifier.Kind.NEUTRAL : NpcClassifier.Kind.SCENE_OBJECT;
-        } else if (contains) {
-          return NpcClassifier.Kind.FRIENDLY;
-        } else {
-          return ("AI_Dummy".equals(localFirst) || "AI_Object".equals(localFirst))
-                  && !classifyKey.contains("<HpGaugeLine")
-              ? NpcClassifier.Kind.NEUTRAL
-              : NpcClassifier.Kind.HOSTILE;
-        }
+      } catch (SQLException failure) {
+        throw new IllegalStateException("Read configured NPC classification failed for " + id, failure);
       }
     }
+    return NpcKindSource.fromXml(RES_ROOT, id);
   }
 
-  private static String first(String firstKey, String inputFirstKey) {
-    Matcher matcher = Pattern.compile(inputFirstKey).matcher(firstKey);
-    return matcher.find() ? matcher.group(1) : "";
+  public static boolean countsForClear(String id) {
+    return kindOf(id) == Kind.HOSTILE;
   }
 
-  private static String segment(String id) {
-    return NpcXmlCatalog.segment(RES_ROOT, id);
+  public static String kindName(String id) {
+    return kindOf(id).name();
   }
 
   public static List<String> basePopInfos(String basePopInfosKey) {
