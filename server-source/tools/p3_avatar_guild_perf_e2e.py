@@ -338,7 +338,11 @@ def features(local_server):
 
     def wear(tab, slot, bag, bag_slot, equip=True):
         body = wstr(tab) + struct.pack("<H", slot) + wstr(bag) + struct.pack("<H", bag_slot)
-        return answer(50234 if equip else 43566, body, 52575 if equip else 17932)
+        return answer(
+            50234 if equip else 43566,
+            body,
+            52575 if equip else 17932,
+        )
 
     def listtag(key, tag, count):
         return struct.pack("<HHI", op_hash16(key), tag, count)

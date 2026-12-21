@@ -42,7 +42,10 @@ def one_side_exact(height, probability):
 
 def transition(pair, signal):
     high, low = pair
-    return (max(0, high + (4 if signal == 1 else -1)), max(0, low + (4 if signal == -1 else -1)))
+    return (
+        max(0, high + (4 if signal == 1 else -1)),
+        max(0, low + (4 if signal == -1 else -1)),
+    )
 
 
 def paired_arl(height, positive, negative):
