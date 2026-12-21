@@ -32,6 +32,8 @@ ALLOWED = (
     "garden-display-owner.json",
     "replay-archive-proof.json",
     "build-guide-stock-proof.json",
+    "economy-stock-proof.json",
+    "economy-stock-workshop.png",
     "timebox-pose-proof.json",
     "timebox-workshop.png",
     "p18-synthetic-600.dlr",
