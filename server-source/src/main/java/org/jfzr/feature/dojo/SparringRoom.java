@@ -19,6 +19,8 @@ public final class SparringRoom {
     AUTHORED_PRACTICE
   }
 
+  private DojoReplayCapture replay;
+
   public static final long STEP_NANOS = 50_000_000L;
   final Thread owner = Thread.currentThread();
   final List<TieredMonsterBrain> mobs = new ArrayList<>();
@@ -134,6 +136,40 @@ public final class SparringRoom {
     }
     peakTokens = Math.max(peakTokens, used);
     measureSeparation();
+    if (replay != null) {
+      replay.observe(this);
+    }
+  }
+
+  public void startReplay(java.nio.file.Path output, java.nio.file.Path zstd)
+      throws java.io.IOException {
+    owner();
+    if (replay != null) {
+      throw new IllegalStateException("a dojo recording is already open");
+    }
+    replay = new DojoReplayCapture(this, output, zstd);
+  }
+
+  public int finishReplay() throws java.io.IOException {
+    owner();
+    if (replay == null) {
+      throw new IllegalStateException("there is no open dojo recording");
+    }
+    var sink = replay;
+    replay = null;
+    return sink.finish();
+  }
+
+  public void abortReplay() {
+    owner();
+    if (replay != null) {
+      replay.abort();
+      replay = null;
+    }
+  }
+
+  boolean isRecording() {
+    return replay != null;
   }
 
   private void update(TieredMonsterBrain m) {

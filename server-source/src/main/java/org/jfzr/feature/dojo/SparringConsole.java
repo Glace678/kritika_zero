@@ -19,18 +19,36 @@ public final class SparringConsole {
   private final StockNpcDecisionBook book;
   private final DojoAndQolService factory = new DojoAndQolService();
   private SparringRoom room;
+  private Path replayDir;
+  private Path zstd;
 
   SparringConsole(StockNpcDecisionBook index) {
     book = index;
   }
 
   public static void main(String[] args) throws Exception {
-    if (args.length != 2) {
-      throw new IllegalArgumentException("SparringConsole PRIVATE_NPC_INDEX SHA256");
+    if (args.length != 2 && args.length != 4) {
+      throw new IllegalArgumentException(
+          "SparringConsole PRIVATE_NPC_INDEX SHA256 [NEW_REPLAY_DIR ZSTD]");
     }
     try (var source = new StockNpcDecisionBook(Path.of(args[0]), args[1]);
         var lines = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
-      new SparringConsole(source).serve(lines);
+      var app = new SparringConsole(source);
+      if (args.length == 4) {
+        app.replayDir = Path.of(args[2]).toRealPath();
+        app.zstd = Path.of(args[3]).toRealPath();
+      }
+      try {
+        app.serve(lines);
+      } finally {
+        app.abortRecording();
+      }
+    }
+  }
+
+  private void abortRecording() {
+    if (room != null) {
+      room.abortReplay();
     }
   }
 
@@ -64,6 +82,7 @@ public final class SparringConsole {
       throw new IllegalStateException("open a practice room first");
     }
     return switch (w[0]) {
+      case "record-start", "record-stop" -> record(w);
       case "spawn" -> spawn(w);
       case "start" -> {
         count(w, 4);
@@ -105,7 +124,30 @@ public final class SparringConsole {
     };
   }
 
+  private Object record(String[] w) {
+    if (replayDir == null) {
+      throw new IllegalStateException("select an output directory and zstd when launching");
+    }
+    try {
+      if (w[0].equals("record-stop")) {
+        count(w, 1);
+        return Map.of("saved_frames", room.finishReplay());
+      }
+      count(w, 2);
+      if (!w[1].matches("[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}")) {
+        throw new IllegalArgumentException("invalid local replay ID");
+      }
+      room.startReplay(replayDir.resolve(w[1] + ".kd2"), zstd);
+      return Map.of("recording", w[1], "source_hz", 20);
+    } catch (java.io.IOException e) {
+      throw new IllegalStateException("could not record this local match", e);
+    }
+  }
+
   private Object open(String[] w) {
+    if (room != null && room.isRecording()) {
+      throw new IllegalStateException("finish the current replay before opening another room");
+    }
     count(w, 3);
     var kind =
         switch (w[2]) {

@@ -29,6 +29,11 @@ ALLOWED = (
     "voice-viseme-reference.json",
     "endgame-domain-parity.json",
     "garden-display-owner.json",
+    "replay-archive-proof.json",
+    "p18-observed-dojo.kd2",
+    "p18-four-track-fixture.kd2",
+    "p18-dojo-4k.mp4",
+    "replay-ob-workshop.png",
     "voice-viseme-workshop.png",
     "npc-stock-codex.json",
     "dojo-sparring-owner.json",
@@ -191,11 +196,34 @@ def checked_sixway(folder, data):
         raise ValueError("six-way workshop atlas differs from measured output")
 
 
+REPLAY_FIELDS = {
+    "p18-observed-dojo.kd2": ("actual_dojo_owner", 1),
+    "p18-four-track-fixture.kd2": ("controlled_four_track", 0),
+    "p18-dojo-4k.mp4": ("export", None),
+}
+
+
+def checked_replay_media(folder, name, data):
+    tag, source = REPLAY_FIELDS[name]
+    report = json.loads(evidence_bytes(folder, "replay-archive-proof.json"))[tag]
+    if hashlib.sha256(data).hexdigest() != report["sha256"] or len(data) != report["bytes"]:
+        raise ValueError("private replay media differs from its measured offline source")
+    if source is None:
+        if data[4:8] != b"ftyp" or report["source"] != "observed_dojo":
+            raise ValueError("not the measured dojo movie container")
+        return
+    if data[:8] != b"KD2P18\x01\n" or data[8] != source:
+        raise ValueError("unexpected anonymous replay source type")
+
+
 def evidence_bytes(folder, name):
     source = folder / name
     if source.is_symlink() or not source.is_file() or source.stat().st_size > IMAGE_LIMIT:
         raise ValueError("unexpected evidence member: " + name)
     data = source.read_bytes()
+    if name in REPLAY_FIELDS:
+        checked_replay_media(folder, name, data)
+        return data
     if name == "p18-sixway-workshop.sw6":
         checked_sixway(folder, data)
         return data
