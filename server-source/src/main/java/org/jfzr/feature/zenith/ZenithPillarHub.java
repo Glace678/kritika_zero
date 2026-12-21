@@ -105,6 +105,11 @@ public final class ZenithPillarHub {
   public TownWeatherClockService townWeather() { return townWeather; }
   public AltSquadCompanionService altSquad() { return altSquad; }
   public BuildcraftSynergyService buildcraft() { return buildcraft; }
+  /** 打开机主指定且独立核验的原表攻略目录；中枢不持有玩家收藏或装备。 */
+  public static org.jfzr.feature.zenith.guides.StockBuildCatalog openRegisteredBuildBook(
+      Path file,String digest) throws java.io.IOException,java.sql.SQLException {
+    return new org.jfzr.feature.zenith.guides.StockBuildCatalog(file,digest);
+  }
   public DojoAndQolService dojoQol() { return dojoQol; }
   public TimeTravelBlackboxService blackbox() { return blackbox; }
   public CrossLevelBalanceEngine crossLevel() { return crossLevel; }

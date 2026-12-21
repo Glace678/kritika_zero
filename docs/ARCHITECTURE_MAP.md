@@ -49,3 +49,5 @@
 **不要在召出或收回时拔除植物：**正常显示在 `PlantPresentation + PlantViewSession`；持久显式移除仍在 `Phase9HomesteadActivities.uproot`。原数值由 `StockGardenDisplayRules` 核 DBList 后读取。
 
 - 独立道场提交 → `DojoReplayCapture` → `feature.replay.MatchReplayArchiveService`（单后台写入）；关键帧／解压互认、私有历史与观战见 [回放档案](PHASE18_REPLAY_ARCHIVE.md)。
+
+- `ZenithPillarHub.openRegisteredBuildBook` → `guides.StockBuildCatalog`；`CommunityBuildGuideService` 管独立收藏，`BuildCoachService` 复用普通 PvE 伤害与冷却。[攻略路径与证据](PHASE18_BUILD_GUIDES.md)。

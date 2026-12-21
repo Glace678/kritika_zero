@@ -318,6 +318,17 @@ public final class DamageFormulaEngine {
     return finishDamage(actor, inputActor, attack, amount, criticalRate, criticalDraw);
   }
 
+  /** 与玩家命中结算共享同一阈值与 0..1 夹限；仅用于只读诊断。 */
+  public double ordinaryCriticalChance(Actor actor,Actor inputActor) {
+    return Math.clamp(ordinaryUncappedCriticalChance(actor,inputActor),0d,1d);
+  }
+
+  public double ordinaryUncappedCriticalChance(Actor actor,Actor inputActor) {
+    return tables.rating("CriticalRating",(long)actor.get("CriticalRating",0),inputActor.level)
+      - tables.rating("EvadeCriticalRating",(long)inputActor.get("EvadeCriticalRating",0),actor.level)
+      + actor.get("CriticalBonusRate",0);
+  }
+
   private Damage finishDamage(
       Actor actor,
       Actor inputActor,
@@ -325,16 +336,7 @@ public final class DamageFormulaEngine {
       double amount,
       double criticalRate,
       double criticalDraw) {
-    double chance =
-        Math.clamp(
-            tables.rating("CriticalRating", (long) actor.get("CriticalRating", 0), inputActor.level)
-                - tables.rating(
-                    "EvadeCriticalRating",
-                    (long) inputActor.get("EvadeCriticalRating", 0),
-                    actor.level)
-                + actor.get("CriticalBonusRate", 0),
-            0d,
-            1d);
+    double chance = ordinaryCriticalChance(actor,inputActor);
     boolean critical = draw(criticalDraw) <= chance;
     // Native GetDamage adds the extra portions, not the product of the full bonuses.
     double effCrit = profile.effectiveCriticalRate(criticalRate);

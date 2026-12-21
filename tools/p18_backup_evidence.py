@@ -30,6 +30,8 @@ ALLOWED = (
     "endgame-domain-parity.json",
     "garden-display-owner.json",
     "replay-archive-proof.json",
+    "build-guide-stock-proof.json",
+    "p18-build-guide.sqlite.zst",
     "p18-observed-dojo.kd2",
     "p18-four-track-fixture.kd2",
     "p18-dojo-4k.mp4",
@@ -196,6 +198,34 @@ def checked_sixway(folder, data):
         raise ValueError("six-way workshop atlas differs from measured output")
 
 
+def checked_build_guide(folder, packed):
+    import zstandard
+    report = json.loads(evidence_bytes(folder, "build-guide-stock-proof.json"))["derived"]
+    n = report["index_bytes"]
+    if not 0 < n <= 8 * 1024**2 or zstandard.frame_content_size(packed) != n:
+        raise ValueError("unexpected guide catalog size")
+    data = zstandard.ZstdDecompressor().decompress(packed, max_output_size=n, allow_extra_data=False)
+    if len(data) != n or hashlib.sha256(data).hexdigest() != report["index_sha256"]:
+        raise ValueError("guide catalog differs from measured native projection")
+    names = {
+        "meta", "registry", "anchor", "source", "native_class", "class_link", "skill", "usable",
+        "prerequisite", "item", "native_set", "set_member", "set_threshold", "imprint", "sp",
+        "attachment", "support", "preset",
+    }
+    db = sqlite3.connect(":memory:")
+    try:
+        db.deserialize(data)
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        physical = {x[0] for x in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if physical != names or db.execute("PRAGMA application_id").fetchone()[0] != 0x50313842:
+            raise ValueError("not the approved nonplayer guide catalog")
+        if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+            raise ValueError("unrecognized guide catalog schema")
+    finally:
+        db.close()
+
+
 REPLAY_FIELDS = {
     "p18-observed-dojo.kd2": ("actual_dojo_owner", 1),
     "p18-four-track-fixture.kd2": ("controlled_four_track", 0),
@@ -221,6 +251,9 @@ def evidence_bytes(folder, name):
     if source.is_symlink() or not source.is_file() or source.stat().st_size > IMAGE_LIMIT:
         raise ValueError("unexpected evidence member: " + name)
     data = source.read_bytes()
+    if name == "p18-build-guide.sqlite.zst":
+        checked_build_guide(folder, data)
+        return data
     if name in REPLAY_FIELDS:
         checked_replay_media(folder, name, data)
         return data

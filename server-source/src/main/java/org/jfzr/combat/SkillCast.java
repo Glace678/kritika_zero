@@ -26,6 +26,11 @@ public final class SkillCast {
       double cooldown,
       String element,
       String physical) {
+    /** 与正常施放提交共用的原定义冷却；不虚构角色 CDR 通道。 */
+    public long ordinaryCooldownNanos() {
+      return (long)Math.ceil(cooldown * 1e9);
+    }
+
     public double rateAt(int level) {
       if (level < 1 || level > max) {
         throw new IllegalArgumentException("skill level");
@@ -649,7 +654,7 @@ public final class SkillCast {
     clientSession.combatPlayerMp(lastMp);
     contacts = List.copyOf(parts);
     next = 0;
-    long cd = (long) Math.ceil(definition.cooldown * 1e9);
+    long cd = definition.ordinaryCooldownNanos();
     ready.put(definition.id, now + cd);
     setAcceptedTiming(clientSession, now, definition, learned);
     org.jfzr.practice.zenith.PracticeContacts.opened(
