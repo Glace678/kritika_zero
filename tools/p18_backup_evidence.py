@@ -23,6 +23,7 @@ ALLOWED = (
     "quest-xml-graph.json",
     "quest-item-registry.json",
     "npc-stock-codex.json",
+    "dojo-sparring-owner.json",
     "p18-npc-stock.sqlite.zst",
     "device-tier-policy.json",
     "p18-quest-graph.sqlite",

@@ -31,6 +31,12 @@ public final class DojoAndQolService {
   private final Map<Long, Map<Integer, LoadoutPreset>> presets = new ConcurrentHashMap<>();
   private final AtomicLong restartSeq = new AtomicLong(1L);
 
+  /** 仅创建本线程独占的教学房，绝不修改原版实时房间或玩家 HP。 */
+  public org.jfzr.feature.dojo.SparringRoom openSparring(
+      int level, org.jfzr.feature.dojo.SparringRoom.Mode mode) {
+    return new org.jfzr.feature.dojo.SparringRoom(level, mode);
+  }
+
   public SalvageDecision evaluateAntiSalvage(GearItemDescriptor item) {
     if (item.manualLock()) {
       return new SalvageDecision(true, "MANUAL_VAULT_LOCK");
