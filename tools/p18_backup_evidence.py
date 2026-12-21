@@ -28,6 +28,10 @@ ALLOWED = (
     "touch-practice-apple.json",
     "touch-practice-browser.json",
     "p18-touch-practice-debug.apk",
+    "touch-runtime-v2-android.json",
+    "touch-runtime-v2-apple.json",
+    "touch-runtime-v2-browser.json",
+    "p18-touch-runtime-v2.apk",
     "locales.json",
     "returnee-projection.json",
     "shader-cross-build.json",
@@ -88,15 +92,22 @@ def pack_item(output, name, data):
     output.addfile(entry, io.BytesIO(data))
 
 
-def checked_practice_apk(folder, data):
-    report = json.loads(evidence_bytes(folder, "touch-practice-android.json"))
+PRACTICE_BUILDS = {
+    "p18-touch-practice-debug.apk": ("touch-practice-android.json", ()),
+    "p18-touch-runtime-v2.apk": ("touch-runtime-v2-android.json", ("host.js", "tier-data.js")),
+}
+
+
+def checked_practice_apk(folder, name, data):
+    report_name, extension = PRACTICE_BUILDS[name]
+    report = json.loads(evidence_bytes(folder, report_name))
     actual = hashlib.sha256(data).hexdigest()
     if actual != report["sha256"] or len(data) != report["bytes"]:
         raise ValueError("private practice APK differs from the recorded verified build")
     names = {"AndroidManifest.xml", "classes.dex", "META-INF/MANIFEST.MF",
              "META-INF/P18PRACT.SF", "META-INF/P18PRACT.RSA"}
     names.update("assets/touch_practice/" + n for n in
-                 ("index.html", "style.css", "layout.js", "gestures.js", "paint.js", "practice.js"))
+                 ("index.html", "style.css", "layout.js", "gestures.js", "paint.js", "practice.js") + extension)
     with zipfile.ZipFile(io.BytesIO(data)) as apk:
         if len(apk.namelist()) != len(names) or set(apk.namelist()) != names:
             raise ValueError("practice APK has unapproved members")
@@ -128,8 +139,8 @@ def evidence_bytes(folder, name):
     if source.is_symlink() or not source.is_file() or source.stat().st_size > IMAGE_LIMIT:
         raise ValueError("unexpected evidence member: " + name)
     data = source.read_bytes()
-    if name == "p18-touch-practice-debug.apk":
-        checked_practice_apk(folder, data)
+    if name in PRACTICE_BUILDS:
+        checked_practice_apk(folder, name, data)
     elif name == "p18-quest-graph.sqlite":
         checked_quest_graph(folder, data)
     elif source.suffix == ".png":
