@@ -16,6 +16,7 @@ ALLOWED = (
     "data-only-install.json",
     "guild-equipment-parity.json",
     "settlement-loot-parity.json",
+    "native-action-fidelity.json",
     "locales.json",
     "returnee-projection.json",
     "shader-cross-build.json",

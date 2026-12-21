@@ -16,6 +16,7 @@ import zstandard
 
 PREFIX = "Resource/Common/"
 REGISTRY = PREFIX + "Database/DBList.xml"
+ACTION_INDEX = PREFIX + "Database/ActionList.xml"
 TARGETS = {
     "armorgaugeinfo.xml", "toughnessgaugeinfo.xml", "stagecorrectsettinginfo.xml",
     "rolecombatinfo.xml", "returneeinfo.xml", "enhancefailrewardinfo.xml",
@@ -50,7 +51,7 @@ def registry(data):
     return entries
 
 
-def read_snapshot(raw):
+def read_snapshot(raw, include_action_index=False):
     names = set()
     selected = {}
     logical = 0
@@ -61,16 +62,17 @@ def read_snapshot(raw):
             if logical > MAX_LOGICAL:
                 raise ValueError("not the small runtime snapshot")
             if member.isfile() and member.name.startswith(PREFIX):
-                save_member(archive, member, names, selected)
+                save_member(archive, member, names, selected, include_action_index)
     return names, selected
 
 
-def save_member(archive, member, names, selected):
+def save_member(archive, member, names, selected, include_action_index):
     path = PurePosixPath(member.name)
     if ".." in path.parts or path.is_absolute() or member.name in names:
         raise ValueError("ambiguous resource path")
     names.add(member.name)
-    if member.name != REGISTRY and path.name.casefold() not in TARGETS:
+    enabled = member.name == REGISTRY or (include_action_index and member.name == ACTION_INDEX)
+    if not enabled and path.name.casefold() not in TARGETS:
         return
     if member.size > MAX_TABLE:
         raise ValueError("listed table exceeds the selective read limit")
