@@ -252,10 +252,22 @@ public final class StageWaveRuntime {
     }
     var scene = session.scenePosition();
     if (scene == null || scene.length < 3 || expected == null || expected.length < 3
-        || scene[0] != expected[0] || scene[1] != expected[1] || scene[2] != expected[2]) {
+        || !sameLanding(scene, expected)) {
       return 0;
     }
     return authoritativeLocation(context, session, expected[0], expected[2]);
+  }
+
+  static boolean sameLanding(float[] scene, float[] expected) {
+    // World positions are serialized as floats. Allow round-trip noise, never an unconfirmed landing.
+    for (int axis = 0; axis < 3; axis++) {
+      float value = expected[axis];
+      if (!Float.isFinite(scene[axis]) || !Float.isFinite(value)
+          || Math.abs((double) scene[axis] - value) > Math.min(0.01, Math.max(0.0001, 4 * Math.ulp(value)))) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** 仅接收服务端形成的坐标，不能由移动上报、0xD67A 自报名称或净荷直接调用。 */

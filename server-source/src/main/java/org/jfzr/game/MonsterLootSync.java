@@ -344,31 +344,24 @@ public final class MonsterLootSync {
         StageSettlementCodec.item(weapon, currentItem.gold()));
   }
 
-  private static float height(GameContext gameContext, Session clientSession) throws Exception {
-    float amount;
-    try (Connection connection = gameContext.database().open();
-        PreparedStatement findSector =
-            connection.prepareStatement(
-                "SELECT SectorCenterPosition FROM Sector WHERE row_id=?"); ) {
-      findSector.setLong(
-          1,
-          SdbSectorReader.sectorRowId(
-              connection, clientSession.currentStage(), clientSession.combatSector()));
-
-      try (ResultSet rows = findSector.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalArgumentException("Missing sector geometry");
+  private static float height(GameContext context, Session session) throws java.sql.SQLException {
+    try (var db = context.database().open();
+        var find = db.prepareStatement("SELECT SectorCenterPosition FROM Sector WHERE row_id=?")) {
+      find.setLong(1, SdbSectorReader.sectorRowId(db, session.currentStage(), session.combatSector()));
+      try (var rows = find.executeQuery()) {
+        if (rows.next()) {
+          var center = SdbSectorReader.parseVec(rows.getString(1));
+          if (center != null && center.length == 3 && Float.isFinite((float) center[1])) {
+            return (float) center[1];
+          }
         }
-
-        double[] amounts = SdbSectorReader.parseVec(rows.getString(1));
-        if (amounts == null || amounts.length != 3) {
-          throw new IllegalArgumentException("Missing sector height");
-        }
-
-        amount = (float) amounts[1];
       }
     }
-
-    return amount;
+    // Only the cosmetic vertical drop location falls back, never loot, owner, or pickup permission.
+    float[] position = session.scenePosition();
+    if (position != null && position.length >= 2 && Float.isFinite(position[1])) {
+      return position[1];
+    }
+    return 0.0F;
   }
 }

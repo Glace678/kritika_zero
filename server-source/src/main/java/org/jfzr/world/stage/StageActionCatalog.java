@@ -65,10 +65,7 @@ public final class StageActionCatalog {
     }
     var owners = owners(db, sources(manifest));
     var programs = new HashMap<Key, Program>();
-    for (var stage : stages.records()) {
-      if (stages.ambiguousIds().contains(stage.id())) {
-        continue;
-      }
+    for (var stage : stages.activeStages()) {
       for (var area : stage.sectors().values()) {
         var targets = declaredObjects(stage, area, owners.keySet());
         if (!targets.isEmpty()) {

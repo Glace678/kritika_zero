@@ -53,10 +53,7 @@ public final class WaveSpawner {
       var visuals = new HashMap<String, NpcSpawnTraits>();
       var compiled = new HashMap<Identity, WaveGroup>();
       var events = new HashMap<LocationKey, List<WaveNpc>>();
-      for (var stage : catalog.records()) {
-        if (catalog.ambiguousIds().contains(stage.id())) {
-          continue;
-        }
+      for (var stage : catalog.activeStages()) {
         for (var sector : stage.sectors().values()) {
           for (var event : sector.locations()) {
             var key = new LocationKey(stage.id(), sector.id(), event.id());

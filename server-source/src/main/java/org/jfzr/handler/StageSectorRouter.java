@@ -132,6 +132,8 @@ final class StageSectorRouter {
         }
         var waves = clientSession.stageRoom().waves();
         if (!waves.mayTransfer(clientSession, room, currentStage, combatSector)) {
+          log.debug("[Game] Gate {} held at {}/{}: alive={}, pending={}, entry={}", gateName,
+              currentStage, combatSector, room.sectorAliveCount(), room.pendingAliveCount(), room.sectorEntryGeneration());
           return;
         }
         StageInfoDao.Destination destination =
@@ -177,6 +179,11 @@ final class StageSectorRouter {
       StageInfoDao.Destination destination,
       StageSegmentSynthesizer.TransferPlan transferPlan) {
     float[] spawn = game.ctx.stageInfos().spawn(destination);
+    if (spawn == null || spawn.length < 5) {
+      log.warn("[Game] Missing spawn geometry for {}/{}/{}", destination.stageId(), destination.sectorId(),
+          destination.gateId());
+      return;
+    }
     boolean wasCleared =
         clientSession.clearedSectors().contains(currentStage + "/" + destination.sectorId());
     if (wasCleared) {
@@ -187,9 +194,8 @@ final class StageSectorRouter {
     MonsterExperienceSync.drain(game.ctx, clientSession);
     clientSession.stageRoom().combat().enterSectorAfterGate(clientSession, destination.sectorId());
     clientSession.combatBossSector(transferPlan.boss());
-    if (wasCleared) {
-      clientSession.stageRoom().waves().bind(clientSession, game.ctx.stageInfos().catalog(), System.nanoTime());
-    }
+    // A sector generation changes even when it has no initial spawn frames.
+    clientSession.stageRoom().waves().bind(clientSession, game.ctx.stageInfos().catalog(), System.nanoTime());
     clientSession.baseNpcIds(game.ctx.stageInfos().baseNpcs(currentStage, destination.sectorId()));
     clientSession.clearWaveAckCounts();
     StagePresentationFrames.sendSectorFrames(game, clientSession, "pre");

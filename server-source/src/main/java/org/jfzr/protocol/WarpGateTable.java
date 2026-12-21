@@ -44,42 +44,23 @@ public final class WarpGateTable {
       return null;
     }
     var radius = area.gates().get(gateId).radius();
-    if (radius == null && GATE_RADIUS_FACTOR != 0) {
-      return null;
-    }
     double margin = radius == null ? GATE_MARGIN : radius * GATE_RADIUS_FACTOR + GATE_MARGIN;
     return StagePortals.spawn(area, gateId, margin);
   }
 
-  public static byte[] patchChangeSector(
-      byte[] payload, int inputCenterY, float amount, float inputAmount, float localAmount) {
-    if (payload != null && payload.length >= 8) {
-      byte[] clone = (byte[]) payload.clone();
-      int number = clone[0] & 255 | (clone[1] & 255) << 8;
-      int currentNumber = 2 + number * 2 + 4;
-      if (currentNumber + 20 > clone.length) {
-        return clone;
-      } else {
-        writeU32(clone, currentNumber, inputCenterY);
-        writeF32(clone, currentNumber + 4, amount);
-        writeF32(clone, currentNumber + 8, inputAmount);
-        writeF32(clone, currentNumber + 12, localAmount);
-        return clone;
-      }
-    } else {
+  public static byte[] patchChangeSector(byte[] payload, int centerY, float spawnX, float spawnY, float spawnZ) {
+    if (payload == null || payload.length < 8) {
       return payload;
     }
-  }
-
-  private static void writeU32(byte[] payload, int inputCenterY, int offset) {
-    payload[inputCenterY] = (byte) offset;
-    payload[inputCenterY + 1] = (byte) (offset >>> 8);
-    payload[inputCenterY + 2] = (byte) (offset >>> 16);
-    payload[inputCenterY + 3] = (byte) (offset >>> 24);
-  }
-
-  private static void writeF32(byte[] payload, int inputCenterY, float amount) {
-    writeU32(payload, inputCenterY, Float.floatToRawIntBits(amount));
+    byte[] result = payload.clone();
+    var fields = java.nio.ByteBuffer.wrap(result).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    int nameUnits = Short.toUnsignedInt(fields.getShort(0));
+    int offset = 2 + nameUnits * 2 + 4;
+    if (offset + 20 <= result.length) {
+      fields.position(offset);
+      fields.putInt(centerY).putFloat(spawnX).putFloat(spawnY).putFloat(spawnZ);
+    }
+    return result;
   }
 
   public static final class SectorInfo {
