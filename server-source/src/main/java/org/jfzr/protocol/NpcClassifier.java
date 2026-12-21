@@ -1,9 +1,9 @@
-/*
- * 【模块职责】识别场景 NPC 类型以及哪些实体应计入清场。
+/* 【模块职责】识别场景 NPC 类型以及哪些实体应计入清场。
  * 【上游入口与下游输出】GameContext 绑定资源根和数据库；读取 Npc、NamedNpc，并由战斗与经验模块查询。
  * 【线程模型与不变量】有静态缓存；切资源和库须按现有绑定顺序，不可把未知身份随意视作敌人。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改分类时跑 RecoveryRegression、ToughnessRegression，核对剧情对象不会计入清场。
  */
+
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

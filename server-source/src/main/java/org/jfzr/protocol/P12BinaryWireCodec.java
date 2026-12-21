@@ -1,9 +1,9 @@
-/*
- * 【模块职责】装载 P12 原生请求与下行模式并编解码已登记布局。
+/* 【模块职责】装载 P12 原生请求与下行模式并编解码已登记布局。
  * 【上游入口与下游输出】P12WaveRouter 查 p12_wire_schemas.tsv 与 p12_s2c_catalog.tsv；AutoBattle 0xCE20 回 0x0B5A。
  * 【线程模型与不变量】初始化后走索引数组；编解码不授权路由，容器标记及元素类型必须一致。
  * 【安全修改指南（供人类与轻量 AI 阅读）】扩展布局后跑 P12AllWavesRegression、P12DeepeningRegression、ZenithSocialRegression。
  */
+
 package org.jfzr.protocol;
 
 import java.io.BufferedReader;

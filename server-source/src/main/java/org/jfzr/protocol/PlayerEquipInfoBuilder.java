@@ -1,9 +1,9 @@
-/*
- * 【模块职责】解析装备显示、染色输入并构造装备显示布局。
+/* 【模块职责】解析装备显示、染色输入并构造装备显示布局。
  * 【上游入口与下游输出】FeatureHandler 与 DyePointService 使用；带 Packet 的显示解析交已有校验入口。
  * 【线程模型与不变量】编解码不扣库存或染色点；槽位及选择器按原格式解释。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改布局后跑 Phase8PlayabilityRegression 与 p4_feature_completion_e2e.py 的显示开关。
  */
+
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

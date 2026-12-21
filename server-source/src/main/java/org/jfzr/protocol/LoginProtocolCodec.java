@@ -1,9 +1,9 @@
-/*
- * 【模块职责】编解码登录帧字段、账户选项和原生日期刻度。
+/* 【模块职责】编解码登录帧字段、账户选项和原生日期刻度。
  * 【上游入口与下游输出】网关 LoginBusinessFrames 组包时调用；Apple 日期微秒以 1400-01-01 为基准。
  * 【线程模型与不变量】静态编解码不登录、不保存选项；日期转换与时区选择由调用方分开处理。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改日期和字段顺序后跑 Phase4LocalChecks，再验真实本机登录。
  */
+
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

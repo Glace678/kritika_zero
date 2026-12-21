@@ -1,9 +1,9 @@
-/*
- * 【模块职责】读取指定 NPC 的任务历史请求并编码已完成列表。
+/* 【模块职责】读取指定 NPC 的任务历史请求并编码已完成列表。
  * 【上游入口与下游输出】QuestSync 处理 0xBB91→0x0C20，传入 DAO 已完成记录做筛选。
  * 【线程模型与不变量】只读请求和完成快照；没有该项不能凭客户端列表写入历史。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改字段或筛选后跑 zenith_native_journey.py 的任务和重登链。
  */
+
 package org.jfzr.protocol;
 
 import java.util.LinkedHashSet;

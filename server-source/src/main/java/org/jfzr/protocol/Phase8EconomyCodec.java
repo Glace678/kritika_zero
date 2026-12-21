@@ -1,9 +1,9 @@
-/*
- * 【模块职责】编码阶段八拆解、重鉴定、邮件和世界领主回帧，并解码相应经济请求。
+/* 【模块职责】编码阶段八拆解、重鉴定、邮件和世界领主回帧，并解码相应经济请求。
  * 【上游入口与下游输出】MailSync 使用 0x59D4→0xE628；WorldBossQueries 调用 0xD479、0x9ED3 空态编码。
  * 【线程模型与不变量】不写资产或邮件；字段标签按已验证布局，不从空态推断已领取。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改包体后跑 Phase8PlayabilityRegression 和 WorldBossWireRegression。
  */
+
 package org.jfzr.protocol;
 
 import java.util.ArrayList;

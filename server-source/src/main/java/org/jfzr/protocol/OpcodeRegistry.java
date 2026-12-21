@@ -1,9 +1,9 @@
-/*
- * 【模块职责】将随包的 opcodes.csv 导入消息名称、方向及编号索引。
+/* 【模块职责】将随包的 opcodes.csv 导入消息名称、方向及编号索引。
  * 【上游入口与下游输出】GameContext 启动时 load；连接日志和协议诊断读取索引。
  * 【线程模型与不变量】发布的是查找数据而非处理器；保留方向和显式冲突，不猜协议布局。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改 CSV 形状跑 Phase4TransportRegression 与 ZenithDispatchRegression。
  */
+
 package org.jfzr.protocol;
 
 import java.io.BufferedReader;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】处理不属于其他专用类的少量固定原生布局。
+/* 【模块职责】处理不属于其他专用类的少量固定原生布局。
  * 【上游入口与下游输出】ServerFrameCatalog、ShopBusinessFrames 和 DyePointCodec 选择已登记 opcode 并调用 encode/decode。
  * 【线程模型与不变量】同一模式须成对读写，游标属于每包；未知 opcode 不应套用其他布局。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改布局时跑 Phase4LocalChecks，再验 p4_feature_completion_e2e.py 的商城和登录目录。
  */
+
 package org.jfzr.protocol;
 
 import java.util.Map;

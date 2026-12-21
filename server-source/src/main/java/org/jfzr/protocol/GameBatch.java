@@ -1,9 +1,9 @@
-/*
- * 【模块职责】保存单次入口内用于组装角色、外观及原帧的上下文。
+/* 【模块职责】保存单次入口内用于组装角色、外观及原帧的上下文。
  * 【上游入口与下游输出】GameHandler 与 GatewayHandler 都使用 forSession；GuildSync 登记本次外观投影。
  * 【线程模型与不变量】上下文绑定线程并随 Scope 恢复；线程切换不能继承上一次请求数据。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改作用域或外观字段时跑 Phase8PlayabilityRegression 并复验登录选角。
  */
+
 package org.jfzr.protocol;
 
 import java.util.ArrayList;

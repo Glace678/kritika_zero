@@ -1,9 +1,9 @@
-/*
- * 【模块职责】从 NPC 原始定义中提取所属条目中的选定属性。
+/* 【模块职责】从 NPC 原始定义中提取所属条目中的选定属性。
  * 【上游入口与下游输出】NpcClassifier 与 WaveSpawner 读取 NpcList 下基础或具名 NPC 的定义片段。
  * 【线程模型与不变量】按目录冻结解析快照；只认归属当前条目的字段，不误采引用内嵌的另一个 NPC。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改解析后跑 RecoveryRegression、ToughnessRegression 与关卡全量静态检查。
  */
+
 package org.jfzr.protocol;
 
 import java.nio.file.Files;

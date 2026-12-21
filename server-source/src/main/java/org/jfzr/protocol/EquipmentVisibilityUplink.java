@@ -1,9 +1,9 @@
-/*
- * 【模块职责】读取装备显示开关上行的选择项及布尔值。
+/* 【模块职责】读取装备显示开关上行的选择项及布尔值。
  * 【上游入口与下游输出】P4FeatureRouter 处理 0x78A0，校验后才交 WearPreferences 保存。
  * 【线程模型与不变量】仅解析，不改装备；限定选择器范围并先检查原生请求尾。
  * 【安全修改指南（供人类与轻量 AI 阅读）】新增选项先验实际标签，再跑 Phase8PlayabilityRegression。
  */
+
 package org.jfzr.protocol;
 
 import java.util.LinkedHashMap;

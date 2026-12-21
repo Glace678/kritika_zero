@@ -1,9 +1,9 @@
-/*
- * 【模块职责】按逐 opcode 标量模式编码和校验固定布局包体。
+/* 【模块职责】按逐 opcode 标量模式编码和校验固定布局包体。
  * 【上游入口与下游输出】读取 native_scalar_schema.tsv；StageBusinessFrames 使用已登记字段构造切扇区等回执。
  * 【线程模型与不变量】每包独立读取；字段类型与字节宽度来自模式，不从值大小猜测。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改字段后跑 zenith_native_journey.py 检查场景切换和回执兼容。
  */
+
 package org.jfzr.protocol;
 
 import java.io.BufferedReader;

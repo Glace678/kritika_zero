@@ -1,9 +1,9 @@
-/*
- * 【模块职责】将小端标量、字符串和带标签字段写进单个包体。
+/* 【模块职责】将小端标量、字符串和带标签字段写进单个包体。
  * 【上游入口与下游输出】StageLicenseCodec、Phase8EconomyCodec 等定义字段顺序，本类只负责底层写入。
  * 【线程模型与不变量】构造器内有可变缓冲；定长块用字节计数，UTF-16 长度用码元计数。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更原始浮点、宽字符串或标签写法后跑 Phase8PlayabilityRegression。
  */
+
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

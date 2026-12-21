@@ -1,9 +1,9 @@
-/*
- * 【模块职责】将库存物品的权威元数据回写到对应出站包体。
+/* 【模块职责】将库存物品的权威元数据回写到对应出站包体。
  * 【上游入口与下游输出】GameContext 出站链通过 EquipmentDao 查元数据；RecoveryRegression 检查 applyMetadata。
  * 【线程模型与不变量】仅在找到匹配数据时改写；保持 UID 与槽位，不写库存表。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变化后跑 RecoveryRegression 检查元数据及未知物品回退。
  */
+
 package org.jfzr.protocol;
 
 import org.jfzr.data.dao.EquipmentDao;

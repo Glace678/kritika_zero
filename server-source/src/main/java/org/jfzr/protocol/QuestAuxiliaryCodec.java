@@ -1,9 +1,9 @@
-/*
- * 【模块职责】编码任务解锁的称号快照与装备槽位通知。
+/* 【模块职责】编码任务解锁的称号快照与装备槽位通知。
  * 【上游入口与下游输出】QuestAuxiliarySync 从 QuestAuxiliaryDao 取实际状态后发 0x23B5、0xF35E。
  * 【线程模型与不变量】只读传入称号和槽位；不解锁或写入角色。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改字段后跑 QuestEmptyRewardRegression，并复核任务完成后公布的解锁状态。
  */
+
 package org.jfzr.protocol;
 
 import java.util.Map;

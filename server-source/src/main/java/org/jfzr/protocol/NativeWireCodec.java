@@ -1,9 +1,9 @@
-/*
- * 【模块职责】提供结构化协议共享游标、标签检查及字段刻度记录。
+/* 【模块职责】提供结构化协议共享游标、标签检查及字段刻度记录。
  * 【上游入口与下游输出】NativeStructuredCodec 与 StageLifecycleNativeCodec 使用 Wire 展开对象、容器和标量。
  * 【线程模型与不变量】游标属于单个包；嵌套层共享字节进度但有独立字段作用域。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改游标或校验规则后跑 WorldBossWireRegression 和 P12DeepeningRegression。
  */
+
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

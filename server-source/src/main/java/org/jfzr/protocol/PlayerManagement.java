@@ -1,9 +1,9 @@
-/*
- * 【模块职责】读取建角名称、职业与外观自订字段。
+/* 【模块职责】读取建角名称、职业与外观自订字段。
  * 【上游入口与下游输出】GameHandler 建角入口调用 parseCustomizing 等辅助；持久化由 CharacterDao 执行。
  * 【线程模型与不变量】只解析结构，不创建账号或角色；宽字符串以及职业上界必须先核实。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改建角输入时跑 zenith_native_journey.py 并复查角色归属。
  */
+
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;

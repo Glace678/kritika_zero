@@ -1,9 +1,9 @@
-/*
- * 【模块职责】组装和检查六字节帧头，识别心跳与外层容器。
+/* 【模块职责】组装和检查六字节帧头，识别心跳与外层容器。
  * 【上游入口与下游输出】ConnectionHandler 解析入站帧；GameContext 出站组帧，区分 0x55E0、0x73DE、0xFCAA 流类型。
  * 【线程模型与不变量】以可用字节数校验长度；组帧与验帧不替代该连接的加密和会话认证。
  * 【安全修改指南（供人类与轻量 AI 阅读）】调整头长、容器或加密偏移后跑 Phase4TransportRegression。
  */
+
 package org.jfzr.protocol;
 
 import org.jfzr.util.Hex;

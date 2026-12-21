@@ -1,9 +1,9 @@
-/*
- * 【模块职责】按已知帧引用生成角色登录末段批次。
+/* 【模块职责】按已知帧引用生成角色登录末段批次。
  * 【上游入口与下游输出】GameHandler 调用 build；ServerFrameCatalog.readOnlyBurst 提供所需回包。
  * 【线程模型与不变量】复用当前角色上下文，按声明顺序发前置和结束帧，不从其他请求借会话。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改参考帧列表需跑 zenith_native_journey.py 的角色选择和登录尾。
  */
+
 package org.jfzr.protocol;
 
 import java.util.ArrayList;

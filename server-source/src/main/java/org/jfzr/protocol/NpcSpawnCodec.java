@@ -1,9 +1,9 @@
-/*
- * 【模块职责】区分显式波次怪与按 PopInfo 索引创建的初始怪，保留生命和状态。
+/* 【模块职责】区分显式波次怪与按 PopInfo 索引创建的初始怪，保留生命和状态。
  * 【上游入口与下游输出】StageBusinessFrames 构造 0xF704；UniversalStageRegression 回读 0xF704、0x6D54。
  * 【线程模型与不变量】不分配序号、不扣血；两个布局的序号和生命字段不可混用。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改字段后跑 UniversalStageRegression、StageRegistryRegression。
  */
+
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;

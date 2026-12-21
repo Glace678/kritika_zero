@@ -1,9 +1,9 @@
-/*
- * 【模块职责】处理角色成长、经验、等级及其在线回执投影。
+/* 【模块职责】处理角色成长、经验、等级及其在线回执投影。
  * 【上游入口与下游输出】GameContext、MonsterExperienceSync、QuestSync 和 StageSettlementSync 使用此处的经验及角色字段适配。
  * 【线程模型与不变量】只对匹配的会话角色发布；保留阶段性快照与持久化边界，不能按回包补发一次奖励。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改经验或字段后跑 zenith_native_journey.py 的结算与重登对账。
  */
+
 package org.jfzr.protocol;
 
 import org.jfzr.data.dao.CharacterDao;

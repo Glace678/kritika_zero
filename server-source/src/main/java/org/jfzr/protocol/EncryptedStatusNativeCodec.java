@@ -1,9 +1,9 @@
-/*
- * 【模块职责】编码和解析演员状态内的加密包装结构。
+/* 【模块职责】编码和解析演员状态内的加密包装结构。
  * 【上游入口与下游输出】RoleScenePlayerNativeCodec 复用 schema，P12ConditionalS2cCodec 读写对应下行状态。
  * 【线程模型与不变量】每包独立，包装类型和字段边界须保持；不把包装当作会话加密。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改后跑 P12DeepeningRegression 与 zenith_native_journey.py 的场景身份。
  */
+
 package org.jfzr.protocol;
 
 import java.util.ArrayList;

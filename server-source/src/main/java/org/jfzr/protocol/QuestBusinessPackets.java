@@ -1,9 +1,9 @@
-/*
- * 【模块职责】把任务运行状态编成活跃项、可交付项和登录快照。
+/* 【模块职责】把任务运行状态编成活跃项、可交付项和登录快照。
  * 【上游入口与下游输出】QuestCodec 与 RoleBusinessFrames 输入 QuestDao.Active/Snapshot；DailyMissionWire 复用条件布局。
  * 【线程模型与不变量】不接受客户端完成宣告；按已保存的任务快照编码，不写进度或奖励。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改条件或标签后跑 QuestGuideWire、QuestEmptyRewardRegression。
  */
+
 package org.jfzr.protocol;
 
 import java.util.ArrayList;

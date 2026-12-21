@@ -1,9 +1,9 @@
-/*
- * 【模块职责】把装备位置和物品数据组装成完整装备容器。
+/* 【模块职责】把装备位置和物品数据组装成完整装备容器。
  * 【上游入口与下游输出】GameHandler 请求角色装备时调用；另支持从已有回包抽出装备容器。
  * 【线程模型与不变量】每包独立生成；位置保留种类、页签、槽位和原序号，不能混同物品定义 ID。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改容器后跑 p4_feature_completion_e2e.py 的角色装备与穿戴对照。
  */
+
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;
