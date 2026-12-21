@@ -32,6 +32,9 @@ ALLOWED = (
     "garden-display-owner.json",
     "replay-archive-proof.json",
     "build-guide-stock-proof.json",
+    "shore-world-proof.json",
+    "shore-world-workshop.png",
+    "p18-owned-shore-libraries.zip",
     "economy-stock-proof.json",
     "economy-stock-workshop.png",
     "timebox-pose-proof.json",
@@ -243,6 +246,11 @@ def checked_engine_zip(folder, data, kind="job"):
         build_key = "release_build"
         names = {"libp18_telemetry_input.so": b"\x7fELF", "p18_telemetry_i686.dll": b"MZ",
                  "p18_telemetry_x64.dll": b"MZ"}
+    if kind == "shore":
+        base = "shore-world-proof.json"
+        build_key = "release_build"
+        names = {"libp18_shore_world.so": b"\x7fELF", "p18_shore_i686.dll": b"MZ",
+                 "p18_shore_x64.dll": b"MZ"}
     if kind == "timebox":
         base = "timebox-pose-proof.json"
         build_key = "release_build"
@@ -365,6 +373,9 @@ def evidence_bytes(folder, name):
             raise ValueError("unrecognized offline two-seat evidence")
         if len(data)<32 or data[:4]!=b"DLR1" or struct.unpack_from("<III",data,4)!=(len(data),720,600):
             raise ValueError("not the 600-frame anonymous synthetic practice recording")
+        return data
+    if name == "p18-owned-shore-libraries.zip":
+        checked_engine_zip(folder,data,"shore")
         return data
     if name == "p18-owned-timebox-libraries.zip":
         checked_engine_zip(folder,data,"timebox")
