@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 import tarfile
+import zipfile
 
 RECEIPT_FIELDS = ("archive", "bytes", "heads", "manifest", "sha256", "manifest_sha256", "verified_utc")
 ALLOWED = (
@@ -18,6 +19,10 @@ ALLOWED = (
     "settlement-loot-parity.json",
     "native-action-fidelity.json",
     "script-entry-compat.json",
+    "touch-practice-android.json",
+    "touch-practice-apple.json",
+    "touch-practice-browser.json",
+    "p18-touch-practice-debug.apk",
     "locales.json",
     "returnee-projection.json",
     "shader-cross-build.json",
@@ -78,12 +83,28 @@ def pack_item(output, name, data):
     output.addfile(entry, io.BytesIO(data))
 
 
+def checked_practice_apk(folder, data):
+    report = json.loads(evidence_bytes(folder, "touch-practice-android.json"))
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != report["sha256"] or len(data) != report["bytes"]:
+        raise ValueError("private practice APK differs from the recorded verified build")
+    names = {"AndroidManifest.xml", "classes.dex", "META-INF/MANIFEST.MF",
+             "META-INF/P18PRACT.SF", "META-INF/P18PRACT.RSA"}
+    names.update("assets/touch_practice/" + n for n in
+                 ("index.html", "style.css", "layout.js", "gestures.js", "paint.js", "practice.js"))
+    with zipfile.ZipFile(io.BytesIO(data)) as apk:
+        if len(apk.namelist()) != len(names) or set(apk.namelist()) != names:
+            raise ValueError("practice APK has unapproved members")
+
+
 def evidence_bytes(folder, name):
     source = folder / name
     if source.is_symlink() or not source.is_file() or source.stat().st_size > IMAGE_LIMIT:
         raise ValueError("unexpected evidence member: " + name)
     data = source.read_bytes()
-    if source.suffix == ".png":
+    if name == "p18-touch-practice-debug.apk":
+        checked_practice_apk(folder, data)
+    elif source.suffix == ".png":
         if not data.startswith(b"\x89PNG\r\n\x1a\n"):
             raise ValueError("invalid evidence image: " + name)
     else:
