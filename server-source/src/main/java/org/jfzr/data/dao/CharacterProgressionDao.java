@@ -22,70 +22,56 @@ public final class CharacterProgressionDao {
     this.db = inputDb;
   }
 
-  public CharacterProgressionDao.State state(long stateId) {
-    try {
-      CharacterProgressionDao.State currentState;
-      try (Connection connection = this.db.open()) {
-        currentState = state(connection, stateId);
-      }
-
-      return currentState;
+  public State state(long characterId) {
+    try (Connection connection = db.open()) {
+      return state(connection, characterId);
     } catch (Exception failure) {
       throw new IllegalStateException("Read character progression failed", failure);
     }
   }
 
-  public static CharacterProgressionDao.State state(Connection connection, long stateId)
-      throws Exception {
-    CharacterProgressionDao.State currentState;
-    try (PreparedStatement findGameCharacter =
-        connection.prepareStatement(
-            "SELECT level,exp,skill_points FROM game_character ch LEFT JOIN character_progression p ON p.character_id=ch.id WHERE ch.id=?")) {
-      findGameCharacter.setLong(1, stateId);
-
-      try (ResultSet rows = findGameCharacter.executeQuery()) {
+  public static State state(Connection connection, long characterId) throws Exception {
+    String select = "SELECT level,exp,skill_points FROM game_character ch LEFT JOIN character_progression p "
+        + "ON p.character_id=ch.id WHERE ch.id=?";
+    try (var query = connection.prepareStatement(select)) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
         if (!rows.next()) {
-          throw new IllegalArgumentException("Unknown character " + stateId);
+          throw new IllegalArgumentException("Unknown character " + characterId);
         }
-
-        int number = rows.getInt(1);
-        long identifier = rows.getLong(2);
-        int currentNumber = rows.getInt(3);
+        int level = rows.getInt(1);
+        long experience = rows.getLong(2);
+        int skillPoints = rows.getInt(3);
         if (rows.wasNull()) {
-          currentNumber = initialSp(connection, stateId, number);
+          skillPoints = initialSp(connection, characterId, level);
         }
-
-        currentState = new CharacterProgressionDao.State(number, identifier, currentNumber);
+        return new State(level, experience, skillPoints);
       }
     }
-
-    return currentState;
   }
 
-  public static int initialSp(Connection connection, long initialSpId, int index) throws Exception {
-    int number = 0;
-
-    for (int currentIndex = 2; currentIndex <= index; currentIndex++) {
-      number = Math.addExact(number, pointsAt(connection, initialSpId, currentIndex));
+  public static int initialSp(Connection connection, long characterId, int level) throws Exception {
+    int skillPoints = 0;
+    for (int reached = 2; reached <= level; reached++) {
+      skillPoints = Math.addExact(skillPoints, pointsAt(connection, characterId, reached));
     }
-
-    return number;
+    return skillPoints;
   }
 
-  private static int pointsAt(Connection connection, long pointsAtId, int pointsAtIndex)
+  private static int pointsAt(Connection connection, long characterId, int level)
       throws Exception {
     try (PreparedStatement findSkillPointPerLevelInfo =
         connection.prepareStatement(
             "SELECT p.LevelRange,p.GainSkillPoint FROM SkillPointPerLevelInfo p JOIN SkillPointInfo owner ON p._parent_table='SkillPointInfo' AND p._parent_row_id=CAST(owner.row_id AS TEXT) JOIN ClassInfo ci ON ci.Id=owner.Id JOIN game_character ch ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE ch.id=? ORDER BY p.row_id")) {
-      findSkillPointPerLevelInfo.setLong(1, pointsAtId);
+      findSkillPointPerLevelInfo.setLong(1, characterId);
 
       try (ResultSet rows = findSkillPointPerLevelInfo.executeQuery()) {
         while (rows.next()) {
-          double[] amounts = SdbSectorReader.parseVec(rows.getString(1));
-          if (amounts != null
-              && amounts.length == 2
-              && (double) pointsAtIndex >= amounts[0]
-              && (double) pointsAtIndex <= amounts[1]) {
+          double[] range = SdbSectorReader.parseVec(rows.getString(1));
+          if (range != null
+              && range.length == 2
+              && level >= range[0]
+              && level <= range[1]) {
             return rows.getInt(2);
           }
         }
@@ -93,147 +79,106 @@ public final class CharacterProgressionDao {
     }
 
     throw new IllegalStateException(
-        "No configured SP growth for character " + pointsAtId + " level " + pointsAtIndex);
+        "No configured SP growth for character " + characterId + " level " + level);
   }
 
-  public CharacterProgressionDao.Change grant(
-      long grantId, String grantKey, long inputGrantId, String inputGrantKey) {
-    try {
-      CharacterProgressionDao.Change change;
-      try (Connection connection = this.db.open();
-          Statement statement = connection.createStatement(); ) {
-        statement.execute("PRAGMA busy_timeout=5000");
-        statement.execute("BEGIN IMMEDIATE");
-
-        try {
-          CharacterProgressionDao.Change currentChange =
-              grant(connection, grantId, grantKey, inputGrantId, inputGrantKey);
-          statement.execute("COMMIT");
-          change = currentChange;
-        } catch (Exception failure) {
-          statement.execute("ROLLBACK");
-          throw failure;
-        }
+  public Change grant(long characterId, String eventKey, long baseAmount, String source) {
+    try (Connection connection = db.open(); Statement sql = connection.createStatement()) {
+      sql.execute("PRAGMA busy_timeout=5000");
+      sql.execute("BEGIN IMMEDIATE");
+      try {
+        var result = grant(connection, characterId, eventKey, baseAmount, source);
+        sql.execute("COMMIT");
+        return result;
+      } catch (Exception failure) {
+        sql.execute("ROLLBACK");
+        throw failure;
       }
-
-      return change;
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Grant experience failed", currentFailure);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Grant experience failed", failure);
     }
   }
 
-  public static CharacterProgressionDao.Change grant(
-      Connection connection, long grantId, String grantKey, long inputGrantId, String inputGrantKey)
-      throws Exception {
-    if (!(grantKey != null
-        && !grantKey.isBlank()
-        && inputGrantKey != null
-        && !inputGrantKey.isBlank()
-        && inputGrantId >= 0L)) {
+  public static Change grant(Connection connection, long characterId, String eventKey, long baseAmount,
+      String source) throws Exception {
+    if (eventKey == null || eventKey.isBlank() || source == null || source.isBlank() || baseAmount < 0L) {
       throw new IllegalArgumentException("Invalid experience event");
     }
+    State before = state(connection, characterId);
+    if (alreadyGranted(connection, characterId, eventKey, baseAmount, source)) {
+      return new Change(false, before, before, 0L);
+    }
+    int multiplier = ExperiencePolicy.get(connection);
+    long awarded = Math.multiplyExact(baseAmount, multiplier);
+    if (awarded > 0xffff_ffffL) {
+      throw new IllegalArgumentException("Experience award exceeds the native notification uint32 range");
+    }
+    State after = advance(connection, characterId, before, awarded);
+    persistExperienceGrant(connection, characterId, eventKey, awarded, source, before, after, baseAmount, multiplier);
+    return new Change(true, before, after, awarded);
+  }
 
-    CharacterProgressionDao.State currentState = state(connection, grantId);
-
-    try (PreparedStatement findCharacterExpEvent =
-        connection.prepareStatement(
-            "SELECT COALESCE(base_amount,amount),source FROM character_exp_event WHERE character_id=? AND event_key=?")) {
-      findCharacterExpEvent.setLong(1, grantId);
-      findCharacterExpEvent.setString(2, grantKey);
-
-      try (ResultSet rows = findCharacterExpEvent.executeQuery()) {
-        if (rows.next()) {
-          if (rows.getLong(1) != inputGrantId || !inputGrantKey.equals(rows.getString(2))) {
-            throw new IllegalArgumentException(
-                "Experience event identity reused with different data");
-          }
-
-          return new CharacterProgressionDao.Change(false, currentState, currentState, 0L);
+  private static boolean alreadyGranted(Connection connection, long characterId, String eventKey, long baseAmount,
+      String source) throws SQLException {
+    String select = "SELECT COALESCE(base_amount,amount),source FROM character_exp_event "
+        + "WHERE character_id=? AND event_key=?";
+    try (var query = connection.prepareStatement(select)) {
+      query.setLong(1, characterId);
+      query.setString(2, eventKey);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return false;
         }
+        if (rows.getLong(1) != baseAmount || !source.equals(rows.getString(2))) {
+          throw new IllegalArgumentException("Experience event identity reused with different data");
+        }
+        return true;
       }
     }
+  }
 
-    long identifier = inputGrantId;
-    int number = ExperiencePolicy.get(connection);
-    inputGrantId = Math.multiplyExact(inputGrantId, number);
-    if (inputGrantId > 4294967295L) {
-      throw new IllegalArgumentException(
-          "Experience award exceeds the native notification uint32 range");
-    }
-
-    int currentNumber = readMaximumLevel(connection);
-
-    if (currentState.level() >= 1
-        && currentState.level() <= currentNumber
-        && currentState.exp() >= 0L) {
-      int currentLevel = currentState.level();
-      int currentSkillPoints = currentState.skillPoints();
-
-      long currentIdentifier;
-      for (currentIdentifier = Math.addExact(currentState.exp(), inputGrantId);
-          currentLevel < currentNumber && currentIdentifier >= required(connection, currentLevel);
-          currentSkillPoints =
-              Math.addExact(currentSkillPoints, pointsAt(connection, grantId, ++currentLevel))) {
-        currentIdentifier -= required(connection, currentLevel);
-      }
-
-      currentIdentifier = Math.min(currentIdentifier, required(connection, currentLevel));
-      if (currentIdentifier > 2147483647L) {
-        throw new IllegalStateException("GameXp exceeds the native signed 32-bit field");
-      } else {
-        CharacterProgressionDao.State localState =
-            new CharacterProgressionDao.State(currentLevel, currentIdentifier, currentSkillPoints);
-
-        persistExperienceGrant(
-            connection,
-            grantId,
-            grantKey,
-            inputGrantId,
-            inputGrantKey,
-            currentState,
-            currentLevel,
-            currentIdentifier,
-            currentSkillPoints,
-            identifier,
-            number);
-        return new CharacterProgressionDao.Change(true, currentState, localState, inputGrantId);
-      }
-    } else {
+  private static State advance(Connection connection, long characterId, State before, long awarded) throws Exception {
+    int maxLevel = readMaximumLevel(connection);
+    int level = before.level();
+    if (level < 1 || level > maxLevel || before.exp() < 0L) {
       throw new IllegalStateException("Invalid stored character level/experience");
     }
+    long exp = Math.addExact(before.exp(), awarded);
+    int skillPoints = before.skillPoints();
+    long cost = required(connection, level);
+    while (level < maxLevel && exp >= cost) {
+      exp -= cost;
+      level++;
+      skillPoints = Math.addExact(skillPoints, pointsAt(connection, characterId, level));
+      cost = required(connection, level);
+    }
+    exp = Math.min(exp, cost);
+    if (exp > Integer.MAX_VALUE) {
+      throw new IllegalStateException("GameXp exceeds the native signed 32-bit field");
+    }
+    return new State(level, exp, skillPoints);
   }
 
-  private static int readMaximumLevel(Connection connection) throws Exception {
-    int currentNumber;
-    try (Statement statement = connection.createStatement();
-        ResultSet currentRows =
-            statement.executeQuery(
-                "SELECT value FROM gameplay_setting WHERE key='progression.max_level'"); ) {
-      if (!currentRows.next()) {
+  private static int readMaximumLevel(Connection connection) throws SQLException {
+    try (var sql = connection.createStatement();
+        var rows = sql.executeQuery("SELECT value FROM gameplay_setting WHERE key='progression.max_level'")) {
+      if (!rows.next()) {
         throw new IllegalStateException("No maximum level");
       }
-
-      currentNumber = Integer.parseInt(currentRows.getString(1));
+      return Integer.parseInt(rows.getString(1));
     }
-    return currentNumber;
   }
 
-  public static long required(Connection connection, int requiredIndex) throws Exception {
-    long identifier;
-    try (PreparedStatement findCharacterExpCurve =
-        connection.prepareStatement("SELECT required_exp FROM character_exp_curve WHERE level=?")) {
-      findCharacterExpCurve.setInt(1, requiredIndex);
-
-      try (ResultSet rows = findCharacterExpCurve.executeQuery()) {
+  public static long required(Connection connection, int level) throws Exception {
+    try (var query = connection.prepareStatement("SELECT required_exp FROM character_exp_curve WHERE level=?")) {
+      query.setInt(1, level);
+      try (var rows = query.executeQuery()) {
         if (!rows.next() || rows.getLong(1) <= 0L) {
-          throw new IllegalStateException("Missing experience curve for level " + requiredIndex);
+          throw new IllegalStateException("Missing experience curve for level " + level);
         }
-
-        identifier = rows.getLong(1);
+        return rows.getLong(1);
       }
     }
-
-    return identifier;
   }
 
   public static record Change(
@@ -244,55 +189,44 @@ public final class CharacterProgressionDao {
 
   public static record State(int level, long exp, int skillPoints) {}
 
-  private static void persistExperienceGrant(
-      Connection connection,
-      long grantId,
-      String grantKey,
-      long inputGrantId,
-      String inputGrantKey,
-      CharacterProgressionDao.State currentState,
-      int currentLevel,
-      long currentIdentifier,
-      int currentSkillPoints,
-      long identifier,
-      int number)
-      throws Exception {
+  private static void persistExperienceGrant(Connection connection, long characterId, String eventKey, long awarded,
+      String source, State before, State after, long baseAmount, int multiplier) throws Exception {
     try (PreparedStatement updateGameCharacter =
         connection.prepareStatement(
             "UPDATE game_character SET level=?,exp=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")) {
-      updateGameCharacter.setInt(1, currentLevel);
-      updateGameCharacter.setLong(2, currentIdentifier);
-      updateGameCharacter.setLong(3, grantId);
+      updateGameCharacter.setInt(1, after.level());
+      updateGameCharacter.setLong(2, after.exp());
+      updateGameCharacter.setLong(3, characterId);
       if (updateGameCharacter.executeUpdate() != 1) {
         throw new SQLException("Character disappeared");
       }
     }
 
-    SkillGrowthDao.synchronize(connection, grantId);
+    SkillGrowthDao.synchronize(connection, characterId);
 
     try (PreparedStatement insertCharacterProgression =
         connection.prepareStatement(
             "INSERT INTO character_progression(character_id,skill_points) VALUES(?,?) ON CONFLICT(character_id) DO UPDATE SET skill_points=excluded.skill_points,updated_at=CURRENT_TIMESTAMP")) {
-      insertCharacterProgression.setLong(1, grantId);
-      insertCharacterProgression.setInt(2, currentSkillPoints);
+      insertCharacterProgression.setLong(1, characterId);
+      insertCharacterProgression.setInt(2, after.skillPoints());
       insertCharacterProgression.executeUpdate();
     }
 
     try (PreparedStatement insertCharacterExpEvent =
         connection.prepareStatement(
             "INSERT INTO character_exp_event(character_id,event_key,amount,source,old_level,new_level,old_exp,new_exp,old_sp,new_sp,base_amount,multiplier) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")) {
-      insertCharacterExpEvent.setLong(1, grantId);
-      insertCharacterExpEvent.setString(2, grantKey);
-      insertCharacterExpEvent.setLong(3, inputGrantId);
-      insertCharacterExpEvent.setString(4, inputGrantKey);
-      insertCharacterExpEvent.setInt(5, currentState.level());
-      insertCharacterExpEvent.setInt(6, currentLevel);
-      insertCharacterExpEvent.setLong(7, currentState.exp());
-      insertCharacterExpEvent.setLong(8, currentIdentifier);
-      insertCharacterExpEvent.setInt(9, currentState.skillPoints());
-      insertCharacterExpEvent.setInt(10, currentSkillPoints);
-      insertCharacterExpEvent.setLong(11, identifier);
-      insertCharacterExpEvent.setInt(12, number);
+      insertCharacterExpEvent.setLong(1, characterId);
+      insertCharacterExpEvent.setString(2, eventKey);
+      insertCharacterExpEvent.setLong(3, awarded);
+      insertCharacterExpEvent.setString(4, source);
+      insertCharacterExpEvent.setInt(5, before.level());
+      insertCharacterExpEvent.setInt(6, after.level());
+      insertCharacterExpEvent.setLong(7, before.exp());
+      insertCharacterExpEvent.setLong(8, after.exp());
+      insertCharacterExpEvent.setInt(9, before.skillPoints());
+      insertCharacterExpEvent.setInt(10, after.skillPoints());
+      insertCharacterExpEvent.setLong(11, baseAmount);
+      insertCharacterExpEvent.setInt(12, multiplier);
       insertCharacterExpEvent.executeUpdate();
     }
   }
