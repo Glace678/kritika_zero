@@ -22,6 +22,7 @@ ALLOWED = (
     "script-entry-compat.json",
     "quest-xml-graph.json",
     "quest-item-registry.json",
+    "device-tier-policy.json",
     "p18-quest-graph.sqlite",
     "touch-practice-android.json",
     "touch-practice-apple.json",
