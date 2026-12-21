@@ -17,6 +17,7 @@ ALLOWED = (
     "guild-equipment-parity.json",
     "settlement-loot-parity.json",
     "native-action-fidelity.json",
+    "script-entry-compat.json",
     "locales.json",
     "returnee-projection.json",
     "shader-cross-build.json",
