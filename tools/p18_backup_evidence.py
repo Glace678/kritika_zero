@@ -9,6 +9,7 @@ import io
 import json
 from pathlib import Path
 import re
+import sqlite3
 import tarfile
 import zipfile
 
@@ -20,6 +21,8 @@ ALLOWED = (
     "native-action-fidelity.json",
     "script-entry-compat.json",
     "quest-xml-graph.json",
+    "quest-item-registry.json",
+    "p18-quest-graph.sqlite",
     "touch-practice-android.json",
     "touch-practice-apple.json",
     "touch-practice-browser.json",
@@ -98,6 +101,27 @@ def checked_practice_apk(folder, data):
             raise ValueError("practice APK has unapproved members")
 
 
+def checked_quest_graph(folder, data):
+    report = json.loads(evidence_bytes(folder, "quest-xml-graph.json"))
+    expected = report["derived_recovery"]["new_index_exact_sha256"]
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("private generated quest graph differs from verified recovery")
+    db = sqlite3.connect(":memory:")
+    try:
+        db.deserialize(data)
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        if db.execute("PRAGMA application_id").fetchone()[0] != 0x50313851:
+            raise ValueError("not a generated loose XML quest index")
+        names = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if names != {"meta", "source_file", "quest", "requirement", "item_need"}:
+            raise ValueError("unapproved tables in private derived index")
+        if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+            raise ValueError("unrecognized generated quest projection version")
+    finally:
+        db.close()
+
+
 def evidence_bytes(folder, name):
     source = folder / name
     if source.is_symlink() or not source.is_file() or source.stat().st_size > IMAGE_LIMIT:
@@ -105,6 +129,8 @@ def evidence_bytes(folder, name):
     data = source.read_bytes()
     if name == "p18-touch-practice-debug.apk":
         checked_practice_apk(folder, data)
+    elif name == "p18-quest-graph.sqlite":
+        checked_quest_graph(folder, data)
     elif source.suffix == ".png":
         if not data.startswith(b"\x89PNG\r\n\x1a\n"):
             raise ValueError("invalid evidence image: " + name)
