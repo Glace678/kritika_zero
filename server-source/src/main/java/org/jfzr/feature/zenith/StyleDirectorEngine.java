@@ -80,12 +80,24 @@ public final class StyleDirectorEngine {
   }
 
   private static StyleRank rankForScore(double s) {
-    if (s >= 92.0) return StyleRank.SSS;
-    if (s >= 80.0) return StyleRank.SS;
-    if (s >= 68.0) return StyleRank.S;
-    if (s >= 54.0) return StyleRank.A;
-    if (s >= 38.0) return StyleRank.B;
-    if (s >= 20.0) return StyleRank.C;
+    if (s >= 92.0) {
+      return StyleRank.SSS;
+    }
+    if (s >= 80.0) {
+      return StyleRank.SS;
+    }
+    if (s >= 68.0) {
+      return StyleRank.S;
+    }
+    if (s >= 54.0) {
+      return StyleRank.A;
+    }
+    if (s >= 38.0) {
+      return StyleRank.B;
+    }
+    if (s >= 20.0) {
+      return StyleRank.C;
+    }
     return StyleRank.D;
   }
 }

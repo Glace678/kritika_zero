@@ -75,12 +75,16 @@ public final class Phase18StoreParity {
       start.countDown();
       var codes = new java.util.ArrayList<>(java.util.List.of(first.get(), second.get()));
       java.util.Collections.sort(codes);
-      if (!codes.equals(java.util.List.of("LIMIT", "OK"))) throw new AssertionError(codes);
+      if (!codes.equals(java.util.List.of("LIMIT", "OK"))) {
+        throw new AssertionError(codes);
+      }
     }
   }
 
   public static void main(String[] args) throws Exception {
-    if (args.length != 1 || Files.exists(Path.of(args[0]))) throw new IllegalArgumentException("new test DB required");
+    if (args.length != 1 || Files.exists(Path.of(args[0]))) {
+      throw new IllegalArgumentException("new test DB required");
+    }
     try (var db = new Database(args[0], SoloBalance.from(new Properties()))) {
       try (var c = db.open(); var s = c.createStatement()) {
         schema(s);
@@ -90,12 +94,16 @@ public final class Phase18StoreParity {
       }
       var shop = new FeatureDb(db);
       if (shop.product("fixture").itemCount() != 2 || !shop.soloPurchase(1, 7, "missing").code().equals("UNAVAILABLE")
-          || !shop.soloPurchase(1, 7, "fixture-expensive").code().equals("NO_CASH")) throw new AssertionError();
+          || !shop.soloPurchase(1, 7, "fixture-expensive").code().equals("NO_CASH")) {
+        throw new AssertionError();
+      }
       try {
         shop.soloPurchase(1, 7, "fixture-fail");
         throw new AssertionError("injected SQLite failure must abort");
       } catch (IllegalStateException expected) {
-        if (!(expected.getCause() instanceof java.sql.SQLException)) throw expected;
+        if (!(expected.getCause() instanceof java.sql.SQLException)) {
+          throw expected;
+        }
       }
       state(db, 12, 0);
       compete(shop);

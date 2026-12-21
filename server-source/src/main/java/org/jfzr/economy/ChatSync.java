@@ -118,23 +118,37 @@ public final class ChatSync {
     // The established scope, throttle and server-selected ownership checks above stay unchanged.
     if (message.equals("/perf") || message.equals("/perf report")) {
       Runnable self = () -> {
-        if (sender.characterId() != owner || !expected.equals(scope(sender))) return;
+        if (sender.characterId() != owner || !expected.equals(scope(sender))) {
+          return;
+        }
         out.send(sender, "PERF", "本会话：收帧 " + sender.receivedFrames()
             + "；收字节 " + sender.receivedBytes() + "；发字节 " + sender.sentBytes()
             + "。服务器不代报此设备的 GPU 或输入到光子延迟。");
       };
-      if (sender.channel().eventLoop().inEventLoop()) self.run();
-      else sender.channel().eventLoop().execute(self);
+      if (sender.channel().eventLoop().inEventLoop()) {
+        self.run();
+      }
+      else {
+        sender.channel().eventLoop().execute(self);
+      }
       return 1;
     }
     if (message.equals("/room") || message.startsWith("/room ")) {
       var view = ctx.roomInvites().act(owner, message, stage -> !ctx.stageInfos().sectors(stage).isEmpty(), System.nanoTime());
       Runnable deliver = () -> {
-        if (sender.characterId() != owner || !expected.equals(scope(sender))) return;
-        for (String row : view.chatLines()) out.send(sender, "ROOM", plain(row));
+        if (sender.characterId() != owner || !expected.equals(scope(sender))) {
+          return;
+        }
+        for (String row : view.chatLines()) {
+          out.send(sender, "ROOM", plain(row));
+        }
       };
-      if (sender.channel().eventLoop().inEventLoop()) deliver.run();
-      else sender.channel().eventLoop().execute(deliver);
+      if (sender.channel().eventLoop().inEventLoop()) {
+        deliver.run();
+      }
+      else {
+        sender.channel().eventLoop().execute(deliver);
+      }
       return 1;
     }
     String display = plain(role.name());

@@ -7,8 +7,9 @@ record PracticeDlrPlan(int end, int count, int base, int history, int warm, int 
         || last > 86400 * 60
         || count < 1
         || count > PracticeTimebox.DISPLAY
-        || count > last)
+        || count > last) {
       throw new IllegalArgumentException("DLR1 window outside retained practice");
+    }
     int end = (int) last, anchor = end - count, history = Math.min(10, anchor + 1);
     int base = (anchor + 1 - history) / 30 * 30, warm = anchor + 1 - history - base;
     return new PracticeDlrPlan(

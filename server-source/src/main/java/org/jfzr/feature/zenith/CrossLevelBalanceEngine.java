@@ -68,17 +68,20 @@ public final class CrossLevelBalanceEngine {
     factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
     var doc = factory.newDocumentBuilder().parse(xmlPath.toFile());
     var lists = doc.getElementsByTagName("StageCorrectSettingList");
-    if (lists.getLength() != 1)
+    if (lists.getLength() != 1) {
       throw new IllegalArgumentException("Expected one StageCorrectSettingList");
+    }
     Map<Integer, LevelCurve> parsed = new LinkedHashMap<>();
     for (Element pair : items((Element) lists.item(0))) {
       int level = Integer.parseInt(directAttr(pair, "key", "value"));
-      if (level < MIN_LEVEL || level > MAX_LEVEL || parsed.containsKey(level))
+      if (level < MIN_LEVEL || level > MAX_LEVEL || parsed.containsKey(level)) {
         throw new IllegalArgumentException("Invalid or duplicate curve level: " + level);
+      }
       parsed.put(level, toCurve(level, fields(directChild(pair, "value"))));
     }
-    if (parsed.size() != MAX_LEVEL - MIN_LEVEL + 1)
+    if (parsed.size() != MAX_LEVEL - MIN_LEVEL + 1) {
       throw new IllegalArgumentException("Missing level in " + MIN_LEVEL + ".." + MAX_LEVEL);
+    }
     return new CrossLevelBalanceEngine(parsed);
   }
 
@@ -101,7 +104,9 @@ public final class CrossLevelBalanceEngine {
   private static java.util.List<Element> items(Element parent) {
     var result = new java.util.ArrayList<Element>();
     for (Node n = parent.getFirstChild(); n != null; n = n.getNextSibling()) {
-      if (n instanceof Element e && "item".equals(e.getTagName())) result.add(e);
+      if (n instanceof Element e && "item".equals(e.getTagName())) {
+        result.add(e);
+      }
     }
     return result;
   }
@@ -117,11 +122,13 @@ public final class CrossLevelBalanceEngine {
       double number = Double.parseDouble(directAttr(item, "value", "value"));
       if (!Double.isFinite(number)
           || (DIVISORS.contains(key) && number <= 0)
-          || result.putIfAbsent(key, number) != null)
+          || result.putIfAbsent(key, number) != null) {
         throw new IllegalArgumentException("Invalid or duplicate curve field: " + key);
+      }
     }
-    if (!result.keySet().equals(FIELD_NAMES))
+    if (!result.keySet().equals(FIELD_NAMES)) {
       throw new IllegalArgumentException("Unexpected curve columns");
+    }
     return result;
   }
 

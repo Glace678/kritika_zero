@@ -10,7 +10,9 @@ public record PracticeDlrTape(int first, int last, byte[] dlr, byte[] projection
 
   static PracticeDlrTape capture(PracticeTimebox room, int frames) {
     var p = PracticeDlrPlan.forWindow(room.tick(), frames);
-    if (p.base() < room.oldest()) throw new IllegalArgumentException("DLR1 warm-up not retained");
+    if (p.base() < room.oldest()) {
+      throw new IllegalArgumentException("DLR1 warm-up not retained");
+    }
     byte[] bytes = new byte[p.bytes()];
     var out = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
     out.putInt(0x31524c44).putInt(p.bytes()).putInt(p.end()).putInt(p.count());
@@ -30,7 +32,9 @@ public record PracticeDlrTape(int first, int last, byte[] dlr, byte[] projection
       crc.update(state);
       out.putInt(row.left.state[DuelFrame.WORD]).putInt(row.right.state[DuelFrame.WORD]);
       out.putInt((int) crc.getValue()).putLong(room.elapsed(t));
-      if (t >= first) project(track, row);
+      if (t >= first) {
+        project(track, row);
+      }
     }
     crc.reset();
     crc.update(bytes, 0, 28);
@@ -49,8 +53,9 @@ public record PracticeDlrTape(int first, int last, byte[] dlr, byte[] projection
   }
 
   public double[] at(int index) {
-    if (index < 0 || index > last - first)
+    if (index < 0 || index > last - first) {
       throw new IllegalArgumentException("ghost frame outside its own recording");
+    }
     var p =
         ByteBuffer.wrap(projection, index * TRACK_BYTES, TRACK_BYTES)
             .order(ByteOrder.LITTLE_ENDIAN);

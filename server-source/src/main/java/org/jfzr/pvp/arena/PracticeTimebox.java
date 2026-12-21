@@ -24,8 +24,9 @@ public final class PracticeTimebox {
   }
 
   private void owner() {
-    if (Thread.currentThread() != owner)
+    if (Thread.currentThread() != owner) {
       throw new IllegalStateException("practice timebox owner required");
+    }
   }
 
   public long tick() {
@@ -44,7 +45,9 @@ public final class PracticeTimebox {
 
   public boolean step(int left, int right) {
     owner();
-    if (!live.advance(left, right)) return false;
+    if (!live.advance(left, right)) {
+      return false;
+    }
     long t = live.tick(), now = System.nanoTime();
     int index = (int) (t % CAPACITY);
     live.copyTrusted(t, rows[index]);
@@ -67,8 +70,9 @@ public final class PracticeTimebox {
 
   DuelFrame row(long t) {
     owner();
-    if (t < oldest() || t > live.tick() || t < 0 || rows[(int) (t % CAPACITY)].tick != t)
+    if (t < oldest() || t > live.tick() || t < 0 || rows[(int) (t % CAPACITY)].tick != t) {
       throw new IllegalArgumentException("practice frame not retained");
+    }
     return rows[(int) (t % CAPACITY)];
   }
 
@@ -88,11 +92,13 @@ public final class PracticeTimebox {
 
   public long rewindFrames(int count) {
     owner();
-    if (count < 1 || count > DISPLAY)
+    if (count < 1 || count > DISPLAY) {
       throw new IllegalArgumentException("rewind range is 1..600 frames");
+    }
     long target = live.tick() - count;
-    if (target < 0 || Math.max(0, target - DuelTimeline.WINDOW + 1) < oldest())
+    if (target < 0 || Math.max(0, target - DuelTimeline.WINDOW + 1) < oldest()) {
       throw new IllegalArgumentException("complete earlier practice context not retained");
+    }
     live.restoreTrusted(rows, target);
     generation++;
     lastNanos = System.nanoTime();
@@ -102,7 +108,9 @@ public final class PracticeTimebox {
   public int available() {
     owner();
     int n = (int) Math.min(DISPLAY, live.tick());
-    while (n > 0 && PracticeDlrPlan.forWindow(live.tick(), n).base() < oldest()) n--;
+    while (n > 0 && PracticeDlrPlan.forWindow(live.tick(), n).base() < oldest()) {
+      n--;
+    }
     return n;
   }
 

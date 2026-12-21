@@ -36,8 +36,9 @@ public final class TimeTravelBlackboxService {
     }
 
     void append(TickFrame f) {
-      if (size > 0 && f.tick() <= at(size - 1).tick())
+      if (size > 0 && f.tick() <= at(size - 1).tick()) {
         throw new IllegalArgumentException("Ticks must strictly increase");
+      }
       if (size == slots.length) {
         slots[head] = null;
         head = (head + 1) % slots.length;
@@ -51,8 +52,12 @@ public final class TimeTravelBlackboxService {
       int lo = 0, hi = size;
       while (lo < hi) {
         int mid = (lo + hi) >>> 1;
-        if (at(mid).tick() <= target) lo = mid + 1;
-        else hi = mid;
+        if (at(mid).tick() <= target) {
+          lo = mid + 1;
+        }
+        else {
+          hi = mid;
+        }
       }
       return lo - 1;
     }
@@ -60,14 +65,17 @@ public final class TimeTravelBlackboxService {
     List<TickFrame> prefix(long target) {
       int end = floor(target);
       var out = new ArrayList<TickFrame>(end + 1);
-      for (int i = 0; i <= end; i++) out.add(at(i));
+      for (int i = 0; i <= end; i++) {
+        out.add(at(i));
+      }
       return out;
     }
 
     TickFrame rewindTo(long targetTick) {
       int found = floor(targetTick);
-      if (found < 0)
+      if (found < 0) {
         throw new IllegalArgumentException("Tick not retained in blackbox: " + targetTick);
+      }
       while (size > found + 1) {
         slots[(head + size - 1) % slots.length] = null;
         size--;
@@ -109,8 +117,9 @@ public final class TimeTravelBlackboxService {
     }
     RingLog branch = new RingLog(maxFramesPerSession);
     prefix.forEach(branch::append);
-    if (logs.putIfAbsent(branchSessionId, branch) != null)
+    if (logs.putIfAbsent(branchSessionId, branch) != null) {
       throw new IllegalArgumentException("Choose a fresh practice branch name");
+    }
     return new GhostTape(
         branchSessionId, prefix.getFirst().tick(), prefix.getLast().tick(), List.copyOf(prefix));
   }

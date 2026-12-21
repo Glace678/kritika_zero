@@ -16,16 +16,19 @@ final class PracticeGhostStore implements AutoCloseable {
   PracticeGhostStore(Path directory) throws Exception {
     Path dir = directory.toRealPath();
     Path file = dir.resolve("p18_practice_ghosts.sqlite");
-    if (!Files.isDirectory(dir) || Files.isSymbolicLink(file))
+    if (!Files.isDirectory(dir) || Files.isSymbolicLink(file)) {
       throw new IllegalArgumentException("ordinary dedicated ghost directory required");
+    }
     boolean existing = Files.exists(file);
-    if (existing && !Files.isRegularFile(file))
+    if (existing && !Files.isRegularFile(file)) {
       throw new IllegalArgumentException("ordinary practice catalog required");
+    }
     db = DriverManager.getConnection("jdbc:sqlite:" + file);
     try (var s = db.createStatement()) {
       if (existing
-          && (number(s, "PRAGMA application_id") != APP || number(s, "PRAGMA user_version") != 1))
+          && (number(s, "PRAGMA application_id") != APP || number(s, "PRAGMA user_version") != 1)) {
         throw new SQLException("not this offline ghost catalog");
+      }
       if (!existing) {
         s.execute("PRAGMA application_id=" + APP);
         s.execute("PRAGMA user_version=1");
@@ -56,16 +59,18 @@ final class PracticeGhostStore implements AutoCloseable {
   }
 
   static String label(String value) {
-    if (value == null || !value.matches("[\\p{L}0-9_-]{1,32}"))
+    if (value == null || !value.matches("[\\p{L}0-9_-]{1,32}")) {
       throw new IllegalArgumentException("use a 1..32 character local ghost name");
+    }
     return value;
   }
 
   String save(String name, PracticeDlrTape t) throws SQLException {
     name = label(name);
     try (var s = db.createStatement()) {
-      if (number(s, "SELECT count(*) FROM p18_ghost_tapes") >= 96)
+      if (number(s, "SELECT count(*) FROM p18_ghost_tapes") >= 96) {
         throw new SQLException("local gallery is full; no existing tapes were replaced");
+      }
     }
     String sha = hash(t.dlr());
     try (var s =
@@ -93,7 +98,9 @@ final class PracticeGhostStore implements AutoCloseable {
                 + " length(projection) BETWEEN 40 AND 24000")) {
       s.setString(1, label(name));
       try (var r = s.executeQuery()) {
-        if (!r.next()) throw new SQLException("requested practice ghost not available");
+        if (!r.next()) {
+          throw new SQLException("requested practice ghost not available");
+        }
         int a = r.getInt(1), b = r.getInt(2);
         byte[] dlr = r.getBytes(3), xy = r.getBytes(4);
         if (a < 1
@@ -101,8 +108,9 @@ final class PracticeGhostStore implements AutoCloseable {
             || b - a >= 600
             || xy.length != (b - a + 1) * 40
             || !hash(dlr).equals(r.getString(5))
-            || !hash(xy).equals(r.getString(6)))
+            || !hash(xy).equals(r.getString(6))) {
           throw new SQLException("original local ghost record differs");
+        }
         return new PracticeDlrTape(a, b, dlr, xy);
       }
     }

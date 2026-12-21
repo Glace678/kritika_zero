@@ -13,7 +13,9 @@ public final class Phase18RoomProof {
   static final int N = 4;
 
   static void need(boolean pass, String reason) {
-    if (!pass) throw new AssertionError(reason);
+    if (!pass) {
+      throw new AssertionError(reason);
+    }
   }
 
   record Pipe(Socket socket, BufferedReader in, PrintWriter out) implements AutoCloseable {
@@ -51,9 +53,12 @@ public final class Phase18RoomProof {
                 serve();
                 return null;
               });
-      for (int i = 0; i < N; i++)
+      for (int i = 0; i < N; i++) {
         seats.add(Pipe.open(new Socket(listener.getInetAddress(), listener.getLocalPort())));
-      for (var p : seats) need("FIXTURE".equals(p.in.readLine()), "local seat failed");
+      }
+      for (var p : seats) {
+        need("FIXTURE".equals(p.in.readLine()), "local seat failed");
+      }
     }
 
     void serve() throws Exception {
@@ -82,7 +87,9 @@ public final class Phase18RoomProof {
               service.act(trustedFixtureRole, cmd, known::contains, System.nanoTime()).summary());
         }
       } finally {
-        for (var p : connected) p.close();
+        for (var p : connected) {
+          p.close();
+        }
       }
     }
 
@@ -103,7 +110,9 @@ public final class Phase18RoomProof {
       try {
         worker.get(2, TimeUnit.SECONDS);
       } finally {
-        for (var p : seats) p.close();
+        for (var p : seats) {
+          p.close();
+        }
         listener.close();
         executor.shutdownNow();
       }
@@ -145,8 +154,9 @@ public final class Phase18RoomProof {
         need(local.send(i, "/room ready on").startsWith("READY_STATE"), "ready");
       }
       finalView = local.send(0, "/room status");
-      for (int i = 1; i < N; i++)
+      for (int i = 1; i < N; i++) {
         need(finalView.equals(local.send(i, "/room status")), "four peer views differ");
+      }
       need("LEADER_ONLY".equals(local.send(1, "/room launch")), "nonleader");
       need(
           local.send(0, "/room launch").startsWith("READY_FOR_NATIVE_ENTRY_NOT_STARTED"),

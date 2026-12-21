@@ -23,7 +23,9 @@ final class DojoTiming {
   }
 
   Map<String, Object> latest() {
-    if (frames == 0) return Map.of("samples", 0, "source", "authoritative_dojo_tick_wall");
+    if (frames == 0) {
+      return Map.of("samples", 0, "source", "authoritative_dojo_tick_wall");
+    }
     return Map.of(
         "samples",
         frames,
@@ -37,7 +39,9 @@ final class DojoTiming {
 
   Map<String, Object> report() {
     int n = (int) Math.min(work.length, frames);
-    if (n == 0) return latest();
+    if (n == 0) {
+      return latest();
+    }
     long[] w = Arrays.copyOf(work, n);
     Arrays.sort(w);
     return Map.of(

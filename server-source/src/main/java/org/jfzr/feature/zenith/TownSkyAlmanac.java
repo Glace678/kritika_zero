@@ -38,7 +38,9 @@ public final class TownSkyAlmanac {
   }
 
   public static void main(String[] args) {
-    if (args.length != 2) throw new IllegalArgumentException("usage: TownSkyAlmanac EPOCH_MS DAYS");
+    if (args.length != 2) {
+      throw new IllegalArgumentException("usage: TownSkyAlmanac EPOCH_MS DAYS");
+    }
     write(Long.parseLong(args[0]), Integer.parseInt(args[1]), System.out);
   }
 }

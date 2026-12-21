@@ -19,8 +19,12 @@ public final class RuntimeTelemetry {
   private static RecordingStream stream;
 
   public static synchronized boolean startIfRequested() {
-    if (stream != null) return true;
-    if (!Boolean.getBoolean("p18.telemetry.gcPhases")) return false;
+    if (stream != null) {
+      return true;
+    }
+    if (!Boolean.getBoolean("p18.telemetry.gcPhases")) {
+      return false;
+    }
     var r = new RecordingStream();
     r.enable("jdk.GCPhasePause").withThreshold(Duration.ZERO);
     r.onEvent("jdk.GCPhasePause", e -> record(e.getDuration().toNanos()));
@@ -44,7 +48,9 @@ public final class RuntimeTelemetry {
       old = stream;
       stream = null;
     }
-    if (old != null) old.close();
+    if (old != null) {
+      old.close();
+    }
   }
 
   public static synchronized Map<String, Object> snapshot() {
@@ -61,7 +67,9 @@ public final class RuntimeTelemetry {
       long[] v = Arrays.copyOf(nanos, n);
       Arrays.sort(v);
       d.put("gc_pause_p99_ms", v[(99 * n + 99) / 100 - 1] / 1_000_000.0);
-    } else d.put("gc_pause_p99_ms", "unavailable");
+    } else {
+      d.put("gc_pause_p99_ms", "unavailable");
+    }
     d.put("anonymous_pool_borrows", ArenaPacketPool.borrows());
     d.put("anonymous_pool_misses", ArenaPacketPool.misses());
     d.put("client_largest_virtual_gap", "unavailable: separate client address space");

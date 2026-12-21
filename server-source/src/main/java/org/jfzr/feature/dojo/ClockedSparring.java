@@ -68,7 +68,9 @@ public final class ClockedSparring implements AutoCloseable {
           "step_ns",
           SparringRoom.STEP_NANOS);
     }
-    if (words.length == 1 && words[0].equals("perf")) return timing.report();
+    if (words.length == 1 && words[0].equals("perf")) {
+      return timing.report();
+    }
     if (words[0].equals("view")) {
       var result = new HashMap<String, Object>();
       result.put("enabled", true);

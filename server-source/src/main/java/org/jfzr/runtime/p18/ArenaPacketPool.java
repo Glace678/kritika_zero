@@ -12,10 +12,13 @@ public final class ArenaPacketPool {
   private static final AtomicLong borrows = new AtomicLong(), misses = new AtomicLong();
 
   public ArenaPacketPool(int slots, int tracks, int fields) {
-    if (slots < 1 || slots > 512 || tracks < 1 || tracks > 16 || fields != 11)
+    if (slots < 1 || slots > 512 || tracks < 1 || tracks > 16 || fields != 11) {
       throw new IllegalArgumentException("bounded replay layout required");
+    }
     free = new ArrayBlockingQueue<>(slots);
-    for (int j = 0; j < slots; j++) free.add(new int[tracks][fields]);
+    for (int j = 0; j < slots; j++) {
+      free.add(new int[tracks][fields]);
+    }
   }
 
   public int[][] tryBorrow() {
@@ -29,8 +32,9 @@ public final class ArenaPacketPool {
   }
 
   public void release(int[][] block) {
-    if (!free.offer(block))
+    if (!free.offer(block)) {
       throw new IllegalStateException("anonymous replay buffer returned twice");
+    }
   }
 
   public static long borrows() {

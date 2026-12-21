@@ -48,7 +48,9 @@ final class DojoReplayCapture {
           break;
         }
         try {
-          if (cancel) return;
+          if (cancel) {
+            return;
+          }
           sink.append(q);
         } finally {
           framesPool.release(q);

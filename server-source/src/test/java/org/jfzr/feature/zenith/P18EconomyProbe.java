@@ -18,15 +18,18 @@ public final class P18EconomyProbe {
         var row = engine.curveFor(level);
         out.print(level);
         for (var component : row.getClass().getRecordComponents()) {
-          if (component.getType().equals(double.class))
+          if (component.getType().equals(double.class)) {
             out.print("\t" + component.getAccessor().invoke(row));
+          }
         }
         out.println();
       }
     }
     try (var out = new PrintWriter(Files.newBufferedWriter(Path.of(args[2])))) {
       for (int n = 1; n <= 150; n++) {
-        for (String grade : args[3].split(",")) writeFees(out, n, grade);
+        for (String grade : args[3].split(",")) {
+          writeFees(out, n, grade);
+        }
       }
     }
     ratios(engine, Path.of(args[4]));

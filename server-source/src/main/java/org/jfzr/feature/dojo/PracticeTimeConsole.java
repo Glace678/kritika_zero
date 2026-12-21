@@ -59,8 +59,9 @@ public final class PracticeTimeConsole implements AutoCloseable {
       action = 0;
     }
     expected += STEP * (skip + 1);
-    if (!clock.isShutdown())
+    if (!clock.isShutdown()) {
       clock.schedule(this::pulse, Math.max(1, expected - System.nanoTime()), TimeUnit.NANOSECONDS);
+    }
   }
 
   private Object view() {
@@ -84,14 +85,18 @@ public final class PracticeTimeConsole implements AutoCloseable {
 
   private Object command(String[] w) throws SQLException {
     lastView = System.nanoTime();
-    if (w.length == 1 && w[0].equals("view")) return view();
+    if (w.length == 1 && w[0].equals("view")) {
+      return view();
+    }
     if (w.length == 1 && w[0].equals("dojo")) {
       newRoom();
       return view();
     }
     if (w.length == 2 && w[0].equals("rewind")) {
       int s = Integer.parseInt(w[1]);
-      if (s < 1 || s > 10) throw new IllegalArgumentException("choose 1..10 seconds");
+      if (s < 1 || s > 10) {
+        throw new IllegalArgumentException("choose 1..10 seconds");
+      }
       room.rewindFrames(s * 60);
       x = 0;
       z = 0;
@@ -101,8 +106,9 @@ public final class PracticeTimeConsole implements AutoCloseable {
     }
     if (w.length == 3 && w[0].equals("move")) {
       int a = Integer.parseInt(w[1]), b = Integer.parseInt(w[2]);
-      if (Math.abs((long) a) > 1 || Math.abs((long) b) > 1)
+      if (Math.abs((long) a) > 1 || Math.abs((long) b) > 1) {
         throw new IllegalArgumentException("local direction outside range");
+      }
       x = a;
       z = b;
       return true;
@@ -117,14 +123,18 @@ public final class PracticeTimeConsole implements AutoCloseable {
           };
       return true;
     }
-    if (w.length == 3 && w[0].equals("ghost")) return tape(w[1], w[2]);
+    if (w.length == 3 && w[0].equals("ghost")) {
+      return tape(w[1], w[2]);
+    }
     throw new IllegalArgumentException("unknown local dojo command");
   }
 
   private Object tape(String op, String name) throws SQLException {
     if (op.equals("save")) {
       int n = room.available();
-      if (n == 0) throw new IllegalArgumentException("no observed practice frames yet");
+      if (n == 0) {
+        throw new IllegalArgumentException("no observed practice frames yet");
+      }
       var data = room.save(n);
       return Map.of("sha256", gallery.save(name, data), "frames", n, "bytes", data.dlr().length);
     }
@@ -141,14 +151,17 @@ public final class PracticeTimeConsole implements AutoCloseable {
     try {
       return f.get(2, TimeUnit.SECONDS);
     } catch (ExecutionException e) {
-      if (e.getCause() instanceof Exception cause) throw cause;
+      if (e.getCause() instanceof Exception cause) {
+        throw cause;
+      }
       throw new IllegalStateException("offline practice action failed", e);
     }
   }
 
   public static void main(String[] args) throws Exception {
-    if (args.length != 1)
+    if (args.length != 1) {
       throw new IllegalArgumentException("provide one dedicated ghost directory");
+    }
     try (var svc = new PracticeTimeConsole(Path.of(args[0]));
         var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
       String line;

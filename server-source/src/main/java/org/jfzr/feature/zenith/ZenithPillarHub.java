@@ -60,16 +60,28 @@ public final class ZenithPillarHub {
     ReturneeWishlistService rw = null;
     Path dbDir = resourceRoot.resolve("Common").resolve("Database");
     if (Files.isRegularFile(dbDir.resolve("StageCorrectSettingInfo.xml"))) {
-      try { cl = CrossLevelBalanceEngine.loadFromResourceRoot(resourceRoot); }
-      catch (Exception e) { log.warn("[zenith] CrossLevel load skipped: {}", e.getMessage()); }
+      try {
+        cl = CrossLevelBalanceEngine.loadFromResourceRoot(resourceRoot);
+      }
+      catch (Exception e) {
+        log.warn("[zenith] CrossLevel load skipped: {}", e.getMessage());
+      }
     }
     if (Files.isRegularFile(dbDir.resolve("RoleCombatInfo.xml"))) {
-      try { ba = BossAvatarEncounterService.loadFromResourceRoot(resourceRoot); }
-      catch (Exception e) { log.warn("[zenith] BossAvatar load skipped: {}", e.getMessage()); }
+      try {
+        ba = BossAvatarEncounterService.loadFromResourceRoot(resourceRoot);
+      }
+      catch (Exception e) {
+        log.warn("[zenith] BossAvatar load skipped: {}", e.getMessage());
+      }
     }
     if (Files.isRegularFile(dbDir.resolve("ReturneeInfo.xml"))) {
-      try { rw = ReturneeWishlistService.loadFromResourceRoot(resourceRoot); }
-      catch (Exception e) { log.warn("[zenith] ReturneeWishlist load skipped: {}", e.getMessage()); }
+      try {
+        rw = ReturneeWishlistService.loadFromResourceRoot(resourceRoot);
+      }
+      catch (Exception e) {
+        log.warn("[zenith] ReturneeWishlist load skipped: {}", e.getMessage());
+      }
     }
     ZenithPillarHub hub = new ZenithPillarHub(resourceRoot, null, cl, ba, rw);
     activeHub = hub;

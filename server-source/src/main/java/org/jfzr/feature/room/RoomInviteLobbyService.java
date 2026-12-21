@@ -25,16 +25,23 @@ public final class RoomInviteLobbyService {
     }
 
     public List<String> chatLines() {
-      if (seats.isEmpty()) return List.of(status);
+      if (seats.isEmpty()) {
+        return List.of(status);
+      }
       StringJoiner line = new StringJoiner(" ");
       for (var s : seats) {
         String latency = "?";
-        if (s.observedRttMs() != null)
+        if (s.observedRttMs() != null) {
           latency = String.format(Locale.ROOT, "%.1fms", s.observedRttMs());
+        }
         String lamp = "WAIT";
-        if (s.ready()) lamp = "READY";
+        if (s.ready()) {
+          lamp = "READY";
+        }
         String leader = "";
-        if (s.leader()) leader = "LEAD-";
+        if (s.leader()) {
+          leader = "LEAD-";
+        }
         line.add(s.number() + ":" + leader + lamp + ":" + latency);
       }
       return List.of(status + " " + code + " #" + revision, stage, line.toString());
@@ -82,7 +89,9 @@ public final class RoomInviteLobbyService {
     int freeSeat() {
       for (int i = 1; i <= 4; i++) {
         int seat = i;
-        if (members.values().stream().noneMatch(m -> m.number == seat)) return i;
+        if (members.values().stream().noneMatch(m -> m.number == seat)) {
+          return i;
+        }
       }
       return 0;
     }
@@ -90,13 +99,17 @@ public final class RoomInviteLobbyService {
 
   private String code() {
     StringBuilder s = new StringBuilder(6);
-    for (int i = 0; i < 6; i++) s.append(ALPHABET.charAt(random.nextInt(ALPHABET.length())));
+    for (int i = 0; i < 6; i++) {
+      s.append(ALPHABET.charAt(random.nextInt(ALPHABET.length())));
+    }
     return s.toString();
   }
 
   private void drop(Room r) {
     rooms.remove(r.code);
-    for (int id : r.members.keySet()) membership.remove(id, r);
+    for (int id : r.members.keySet()) {
+      membership.remove(id, r);
+    }
   }
 
   private Room fresh(Room r, long now) {
@@ -108,25 +121,37 @@ public final class RoomInviteLobbyService {
   }
 
   private void reclaim(long now) {
-    for (var r : new ArrayList<>(rooms.values())) fresh(r, now);
+    for (var r : new ArrayList<>(rooms.values())) {
+      fresh(r, now);
+    }
   }
 
   public View act(int actor, String text, Predicate<String> knownStage, long now) {
-    if (actor <= 0 || text == null || text.length() > 130 || !text.startsWith("/room"))
+    if (actor <= 0 || text == null || text.length() > 130 || !text.startsWith("/room")) {
       return View.empty("INVALID");
+    }
     String[] a = text.strip().split("\\s+", 3);
-    if (a.length < 2 || !a[0].equals("/room")) return View.empty("USAGE");
+    if (a.length < 2 || !a[0].equals("/room")) {
+      return View.empty("USAGE");
+    }
     String arg = a.length == 3 ? a[2] : "";
-    if (a[1].equals("create") && (!arg.matches("[A-Za-z0-9_./-]{1,80}") || !knownStage.test(arg)))
+    if (a[1].equals("create") && (!arg.matches("[A-Za-z0-9_./-]{1,80}") || !knownStage.test(arg))) {
       return View.empty("UNKNOWN_STAGE");
+    }
     return locked(actor, a[1], arg, now);
   }
 
   private synchronized View locked(int actor, String command, String arg, long now) {
     Room own = fresh(membership.get(actor), now);
-    if (command.equals("create")) return create(actor, arg, own, now);
-    if (command.equals("join")) return join(actor, arg, own, now);
-    if (own == null) return View.empty("NO_ROOM");
+    if (command.equals("create")) {
+      return create(actor, arg, own, now);
+    }
+    if (command.equals("join")) {
+      return join(actor, arg, own, now);
+    }
+    if (own == null) {
+      return View.empty("NO_ROOM");
+    }
     own.touched = now;
     return switch (command) {
       case "status" -> arg.isEmpty() ? own.view("STATUS") : View.empty("USAGE");
@@ -138,11 +163,19 @@ public final class RoomInviteLobbyService {
   }
 
   private View create(int actor, String stage, Room own, long now) {
-    if (own != null) return own.view("ALREADY_IN_ROOM");
-    if (rooms.size() >= MAX_ROOMS) reclaim(now);
-    if (rooms.size() >= MAX_ROOMS) return View.empty("FULL_SERVICE");
+    if (own != null) {
+      return own.view("ALREADY_IN_ROOM");
+    }
+    if (rooms.size() >= MAX_ROOMS) {
+      reclaim(now);
+    }
+    if (rooms.size() >= MAX_ROOMS) {
+      return View.empty("FULL_SERVICE");
+    }
     String k = code();
-    while (rooms.containsKey(k)) k = code();
+    while (rooms.containsKey(k)) {
+      k = code();
+    }
     var r = new Room(k, stage, actor, now);
     rooms.put(k, r);
     membership.put(actor, r);
@@ -151,16 +184,23 @@ public final class RoomInviteLobbyService {
 
   private View join(int actor, String input, Room own, long now) {
     String k = input.toUpperCase(Locale.ROOT);
-    if (k.length() != 6 || k.chars().anyMatch(c -> ALPHABET.indexOf(c) < 0))
+    if (k.length() != 6 || k.chars().anyMatch(c -> ALPHABET.indexOf(c) < 0)) {
       return View.empty("INVALID_CODE");
+    }
     if (own != null) {
-      if (own.code.equals(k)) return own.view("JOINED");
+      if (own.code.equals(k)) {
+        return own.view("JOINED");
+      }
       return own.view("ALREADY_IN_ROOM");
     }
     Room r = fresh(rooms.get(k), now);
-    if (r == null) return View.empty("NOT_AVAILABLE");
+    if (r == null) {
+      return View.empty("NOT_AVAILABLE");
+    }
     int seat = r.freeSeat();
-    if (seat == 0) return View.empty("NOT_AVAILABLE");
+    if (seat == 0) {
+      return View.empty("NOT_AVAILABLE");
+    }
     r.members.put(actor, new Member(seat));
     membership.put(actor, r);
     r.touched = now;
@@ -176,12 +216,16 @@ public final class RoomInviteLobbyService {
       drop(r);
       return View.empty("LEFT");
     }
-    if (actor == r.leader) r.leader = r.members.keySet().iterator().next();
+    if (actor == r.leader) {
+      r.leader = r.members.keySet().iterator().next();
+    }
     return View.empty("LEFT");
   }
 
   private static View ready(Room r, int id, String arg) {
-    if (!arg.equals("on") && !arg.equals("off")) return View.empty("USAGE");
+    if (!arg.equals("on") && !arg.equals("off")) {
+      return View.empty("USAGE");
+    }
     var m = r.members.get(id);
     boolean on = arg.equals("on");
     if (m.ready != on) {
@@ -192,9 +236,12 @@ public final class RoomInviteLobbyService {
   }
 
   private static View proposal(Room r, int actor) {
-    if (actor != r.leader) return View.empty("LEADER_ONLY");
-    if (r.members.size() < 2 || r.members.values().stream().anyMatch(m -> !m.ready))
+    if (actor != r.leader) {
+      return View.empty("LEADER_ONLY");
+    }
+    if (r.members.size() < 2 || r.members.values().stream().anyMatch(m -> !m.ready)) {
       return r.view("NOT_READY");
+    }
     return r.view("READY_FOR_NATIVE_ENTRY_NOT_STARTED");
   }
 
@@ -204,7 +251,9 @@ public final class RoomInviteLobbyService {
    */
   public synchronized boolean observedRoundTrip(int actor, long elapsedNs, long now) {
     Room r = fresh(membership.get(actor), now);
-    if (r == null || elapsedNs < 0 || elapsedNs > Duration.ofSeconds(30).toNanos()) return false;
+    if (r == null || elapsedNs < 0 || elapsedNs > Duration.ofSeconds(30).toNanos()) {
+      return false;
+    }
     r.members.get(actor).rtt = elapsedNs / 1e6;
     r.revision++;
     return true;

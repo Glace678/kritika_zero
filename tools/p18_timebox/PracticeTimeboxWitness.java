@@ -11,25 +11,39 @@ public final class PracticeTimeboxWitness {
   private static int word(int t, int seat) {
     int phase = (t / 47 + seat) % 4, x = phase == 0 ? 1 : phase == 2 ? -1 : 0;
     int z = phase == 1 ? 1 : phase == 3 ? -1 : 0, button = 0;
-    if (t % 53 == 4 + seat) button = DuelTimeline.PARRY;
-    if (t % 79 == 18 + seat) button = DuelTimeline.DODGE;
-    if (t % 67 == 13 + seat) button = DuelTimeline.SKILL;
+    if (t % 53 == 4 + seat) {
+      button = DuelTimeline.PARRY;
+    }
+    if (t % 79 == 18 + seat) {
+      button = DuelTimeline.DODGE;
+    }
+    if (t % 67 == 13 + seat) {
+      button = DuelTimeline.SKILL;
+    }
     return DuelTimeline.input(x, z, button, 60 + seat * 6, 14);
   }
 
   static void expect(boolean value, String what) {
-    if (!value) throw new IllegalStateException(what);
+    if (!value) {
+      throw new IllegalStateException(what);
+    }
   }
 
   private static long allocations() {
     var warm = new PracticeTimebox();
-    for (int i = 1; i <= 2600; i++) warm.step(word(i, 0), word(i, 1));
+    for (int i = 1; i <= 2600; i++) {
+      warm.step(word(i, 0), word(i, 1));
+    }
     var bean = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
-    if (!bean.isThreadAllocatedMemorySupported()) return -1;
+    if (!bean.isThreadAllocatedMemorySupported()) {
+      return -1;
+    }
     bean.setThreadAllocatedMemoryEnabled(true);
     long tid = Thread.currentThread().threadId();
     long before = bean.getThreadAllocatedBytes(tid);
-    for (int i = 2601; i <= 3600; i++) warm.step(word(i, 0), word(i, 1));
+    for (int i = 2601; i <= 3600; i++) {
+      warm.step(word(i, 0), word(i, 1));
+    }
     return bean.getThreadAllocatedBytes(tid) - before;
   }
 
@@ -64,9 +78,12 @@ public final class PracticeTimeboxWitness {
               (t / 20) % 2 == 1 ? 1 : -1, 1, t % 31 == 1 ? DuelTimeline.DODGE : 0, 60, 14);
       room.step(alternate, word(t, 1));
       room.snapshot(t, scratch, 0);
-      if (!Arrays.equals(scratch, 0, stride, external, (t - 1) * stride, t * stride)) differs++;
-      if (!Arrays.equals(scratch, 56, 72, external, (t - 1) * stride + 56, (t - 1) * stride + 72))
+      if (!Arrays.equals(scratch, 0, stride, external, (t - 1) * stride, t * stride)) {
+        differs++;
+      }
+      if (!Arrays.equals(scratch, 56, 72, external, (t - 1) * stride + 56, (t - 1) * stride + 72)) {
         positional++;
+      }
     }
     expect(
         differs > 0 && positional > 0,

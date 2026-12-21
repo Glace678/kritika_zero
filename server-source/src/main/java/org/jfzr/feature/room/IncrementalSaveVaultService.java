@@ -23,8 +23,9 @@ public final class IncrementalSaveVaultService {
         || !script.getFileName().toString().equals("kritika_ctl.py")
         || !Files.isExecutable(exe)
         || !Files.isRegularFile(db)
-        || db.equals(destination))
+        || db.equals(destination)) {
       throw new IllegalArgumentException("explicit local owner paths required");
+    }
     source = db.toString();
     prefix =
         List.of(
@@ -38,10 +39,13 @@ public final class IncrementalSaveVaultService {
   }
 
   public List<String> command(String line) {
-    if (line == null || line.length() > 110) throw new IllegalArgumentException("invalid /save");
+    if (line == null || line.length() > 110) {
+      throw new IllegalArgumentException("invalid /save");
+    }
     String[] parts = line.strip().split("\\s+");
-    if (parts.length < 2 || !parts[0].equals("/save"))
+    if (parts.length < 2 || !parts[0].equals("/save")) {
       throw new IllegalArgumentException("expected /save");
+    }
     List<String> out = new ArrayList<>(prefix);
     switch (parts[1]) {
       case "snapshot" -> {
@@ -62,8 +66,9 @@ public final class IncrementalSaveVaultService {
       }
       case "restore" -> {
         exact(parts, 4);
-        if (!parts[3].matches("[a-f0-9]{64}"))
+        if (!parts[3].matches("[a-f0-9]{64}")) {
           throw new IllegalArgumentException("current SHA-256 is required");
+        }
         out.addAll(
             List.of(
                 "restore",
@@ -81,18 +86,22 @@ public final class IncrementalSaveVaultService {
   }
 
   private static void exact(String[] p, int n) {
-    if (p.length != n) throw new IllegalArgumentException("unexpected number of arguments");
+    if (p.length != n) {
+      throw new IllegalArgumentException("unexpected number of arguments");
+    }
   }
 
   private static String number(String s) {
-    if (!s.matches("[1-9][0-9]{0,17}"))
+    if (!s.matches("[1-9][0-9]{0,17}")) {
       throw new IllegalArgumentException("positive snapshot number required");
+    }
     return s;
   }
 
   public static void main(String[] args) throws Exception {
-    if (args.length != 5)
+    if (args.length != 5) {
       throw new IllegalArgumentException("PYTHON CTL GAME_DB PRIVATE_VAULT CHARACTER");
+    }
     var service =
         new IncrementalSaveVaultService(
             Path.of(args[0]),
@@ -110,8 +119,9 @@ public final class IncrementalSaveVaultService {
                 .redirectOutput(ProcessBuilder.Redirect.INHERIT)
                 .redirectError(ProcessBuilder.Redirect.INHERIT)
                 .start();
-        if (p.waitFor() != 0)
+        if (p.waitFor() != 0) {
           throw new IOException("private save operator action was not completed");
+        }
       }
     }
   }

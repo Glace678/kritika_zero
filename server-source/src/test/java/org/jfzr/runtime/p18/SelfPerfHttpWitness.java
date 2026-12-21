@@ -15,11 +15,14 @@ import org.jfzr.session.SessionManager;
 public final class SelfPerfHttpWitness {
   public static void main(String[] args) throws Exception {
     var fresh = Path.of(args[0]);
-    if (Files.exists(fresh)) throw new IllegalArgumentException("isolated new fixture only");
+    if (Files.exists(fresh)) {
+      throw new IllegalArgumentException("isolated new fixture only");
+    }
     try (var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
       String once = in.readLine();
-      if (once == null || once.length() < 32 || once.length() > 64)
+      if (once == null || once.length() < 32 || once.length() > 64) {
         throw new IllegalArgumentException("isolated ephemeral test login required");
+      }
       try (var db = new Database(fresh.toString());
           var api =
               new AdminControlPlane(

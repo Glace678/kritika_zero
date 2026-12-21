@@ -16,7 +16,9 @@ public final class RuntimePoolWitness {
     long sum = 0;
     for (int i = 0; i < frames; i++) {
       var b = p.tryBorrow();
-      if (b == null) throw new AssertionError("pool empty");
+      if (b == null) {
+        throw new AssertionError("pool empty");
+      }
       b[0][5] = i;
       sum += b[0][5];
       p.release(b);
@@ -27,8 +29,12 @@ public final class RuntimePoolWitness {
   public static void main(String[] a) throws Exception {
     var p = new ArenaPacketPool(8, 4, 11);
     var all = new ArrayList<int[][]>();
-    for (int i = 0; i < 8; i++) all.add(p.tryBorrow());
-    if (p.tryBorrow() != null) throw new AssertionError("pool should exhaust");
+    for (int i = 0; i < 8; i++) {
+      all.add(p.tryBorrow());
+    }
+    if (p.tryBorrow() != null) {
+      throw new AssertionError("pool should exhaust");
+    }
     all.forEach(p::release);
     var bean = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
     bean.setThreadAllocatedMemoryEnabled(true);
@@ -38,12 +44,17 @@ public final class RuntimePoolWitness {
     long before = bean.getThreadAllocatedBytes(id);
     long sum = recycle(p, 1000);
     long bytes = bean.getThreadAllocatedBytes(id) - before;
-    if (sum != 499500) throw new AssertionError("changed sample");
-    if (!RuntimeTelemetry.startIfRequested())
+    if (sum != 499500) {
+      throw new AssertionError("changed sample");
+    }
+    if (!RuntimeTelemetry.startIfRequested()) {
       throw new AssertionError("opt-in phase recorder not started");
+    }
     try (var e = Executors.newVirtualThreadPerTaskExecutor()) {
       Future<Boolean> f = e.submit(() -> Thread.currentThread().isVirtual());
-      if (!f.get()) throw new AssertionError("not virtual");
+      if (!f.get()) {
+        throw new AssertionError("not virtual");
+      }
     }
     for (int i = 0; i < 3; i++) {
       retained = new byte[3 * 1024 * 1024];

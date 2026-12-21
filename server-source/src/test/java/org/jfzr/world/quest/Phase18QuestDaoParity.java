@@ -14,7 +14,9 @@ import org.jfzr.data.dao.QuestRuntimeDao;
 
 public final class Phase18QuestDaoParity {
   private static void need(boolean condition, String message) {
-    if (!condition) throw new AssertionError(message);
+    if (!condition) {
+      throw new AssertionError(message);
+    }
   }
 
   private static void schema(Statement sql) throws Exception {
@@ -51,7 +53,9 @@ public final class Phase18QuestDaoParity {
       throw new AssertionError("failure was not returned");
     } catch (IllegalStateException expected) {
       Throwable cause = expected;
-      while (cause.getCause() != null) cause = cause.getCause();
+      while (cause.getCause() != null) {
+        cause = cause.getCause();
+      }
       need(cause.getMessage().contains("phase18-test-rollback"), "unexpected failure: " + cause);
     }
     need(quests.stateOf(7,"TEST").equals("ACCEPTED"), "failed delete rolled back state");
