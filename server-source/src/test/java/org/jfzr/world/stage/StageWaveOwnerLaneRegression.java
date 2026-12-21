@@ -59,6 +59,13 @@ public final class StageWaveOwnerLaneRegression {
     var combat = owner.stageRoom().combat();
     owner.currentStage("AuthoredStage");
     combat.setCurrentSector(owner, "Sector01");
+    var waves = owner.stageRoom().waves();
+    need(waves.passage(owner, combat, "AuthoredStage", "OtherSector") == StageWaveRuntime.Passage.WRONG_SECTOR,
+        "wrong sector diagnostic");
+    owner.pendingSectorName("Sector01");
+    need(waves.passage(owner, combat, "AuthoredStage", "Sector01") == StageWaveRuntime.Passage.LOAD_IN_PROGRESS,
+        "load in progress diagnostic");
+    owner.pendingSectorName(null);
     int first = emit(owner, START + 1);
     int second = emit(owner, START + 2);
     owner.channel().writeAndFlush(StageWaveProtocol.success(HEADER));
@@ -76,6 +83,8 @@ public final class StageWaveOwnerLaneRegression {
       need(!owner.channel().eventLoop().inEventLoop(), "fake same thread");
       var combat = owner.stageRoom().combat();
       need(combat.waveSpawnedCount() == 2, "published observer count is stale");
+      need(owner.stageRoom().waves().passage(owner, combat, "AuthoredStage", "Sector01")
+          == StageWaveRuntime.Passage.WRONG_OWNER, "observer must not authorize a portal");
       if (guarded) {
         try {
           combat.resetWaveSerials();

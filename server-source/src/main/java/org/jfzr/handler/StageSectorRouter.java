@@ -99,55 +99,60 @@ final class StageSectorRouter {
     }
   }
 
-  static void onChangeSector(GameHandler game, Session clientSession, Packet packet) {
-    if (GameHandler.SECTOR_SWITCH_ENABLED) {
-      String currentStage = clientSession.currentStage();
-      String combatSector = clientSession.combatSector();
-      String gateName = org.jfzr.world.stage.StagePortals.requestedGate(packet);
-      if (currentStage != null && combatSector != null && gateName != null) {
-        var room = clientSession.stageRoom().combat();
-        var tower = room.hasTower() ? room.tower() : null;
-        if (tower != null) {
-          if (!room.towerMayAdvance() || !tower.advance(gateName)) {
-            return;
-          }
-
-          room.enterSectorAfterGate(clientSession, tower.source().sector());
-          clientSession.clearWaveAckCounts();
-          clientSession.combatBossSector(tower.last());
-          clientSession.monsterDeathOpenedDoor(false);
-          clientSession.changeSectorLoadEndSent(false);
-          clientSession.stageRoom().transfers().cancel();
-          float[] pos = tower.center();
-          clientSession.scenePosition(pos);
-          clientSession.gate().open("Tower floor transition");
-          game.ctx.sendPacket(clientSession, tower.geometry(clientSession));
-          game.ctx.sendPacket(clientSession, new StageBusinessFrames(game.ctx).clock());
-          clientSession.pendingSectorName(tower.source().sector());
-          clientSession.pendingSectorTail(new int[] {1, 0, 1, 0, 1, -1});
-          clientSession.pendingLoadEndBody(
-              CombatHandler.buildChangeSectorLoadEnd(
-                  clientSession.playerSerial(), pos[0], pos[1], pos[2], 0, 0, 1));
-          return;
-        }
-        var waves = clientSession.stageRoom().waves();
-        if (!waves.mayTransfer(clientSession, room, currentStage, combatSector)) {
-          log.debug("[Game] Gate {} held at {}/{}: alive={}, pending={}, entry={}", gateName,
-              currentStage, combatSector, room.sectorAliveCount(), room.pendingAliveCount(), room.sectorEntryGeneration());
-          return;
-        }
-        StageInfoDao.Destination destination =
-            game.ctx.stageInfos().destination(currentStage, combatSector, gateName,
-                clientSession.stageRoom().transfers().previous(clientSession, gateName));
-        if (destination != null && currentStage.equals(destination.stageId())) {
-          useSectorLink(game, clientSession, currentStage, combatSector, gateName, destination);
-        } else {
-          log.warn(
-              "[Game] No same-stage portal link: {}/{}/{}",
-              new Object[] {currentStage, combatSector, gateName});
-        }
-      }
+  static void onChangeSector(GameHandler game, Session session, Packet packet) {
+    if (!GameHandler.SECTOR_SWITCH_ENABLED) {
+      return;
     }
+    String stage = session.currentStage();
+    String sector = session.combatSector();
+    String gate = org.jfzr.world.stage.StagePortals.requestedGate(packet);
+    if (stage == null || sector == null || gate == null) {
+      log.debug("[Game] Ignoring incomplete sector request: stage={}, sector={}, gate={}", stage, sector, gate);
+      return;
+    }
+    var room = session.stageRoom().combat();
+    var tower = room.hasTower() ? room.tower() : null;
+    if (tower != null) {
+      advanceTower(game, session, room, tower, gate);
+      return;
+    }
+    var reason = session.stageRoom().waves().passage(session, room, stage, sector);
+    if (reason != org.jfzr.world.stage.StageWaveRuntime.Passage.READY) {
+      log.debug("[Game] Gate {} held at {}/{}: reason={}, alive={}, pending={}, entry={}",
+          gate, stage, sector, reason, room.sectorAliveCount(), room.pendingAliveCount(), room.sectorEntryGeneration());
+      return;
+    }
+    var previous = session.stageRoom().transfers().previous(session, gate);
+    var destination = game.ctx.stageInfos().destination(stage, sector, gate, previous);
+    if (destination == null || !stage.equals(destination.stageId())) {
+      log.warn("[Game] No same-stage portal link: {}/{}/{}", stage, sector, gate);
+      return;
+    }
+    useSectorLink(game, session, stage, sector, gate, destination);
+  }
+
+  private static void advanceTower(GameHandler game, Session clientSession,
+      org.jfzr.protocol.StageCombatState room, org.jfzr.combat.ChaosTower tower, String gateName) {
+    if (!room.towerMayAdvance() || !tower.advance(gateName)) {
+      return;
+    }
+
+    room.enterSectorAfterGate(clientSession, tower.source().sector());
+    clientSession.clearWaveAckCounts();
+    clientSession.combatBossSector(tower.last());
+    clientSession.monsterDeathOpenedDoor(false);
+    clientSession.changeSectorLoadEndSent(false);
+    clientSession.stageRoom().transfers().cancel();
+    float[] pos = tower.center();
+    clientSession.scenePosition(pos);
+    clientSession.gate().open("Tower floor transition");
+    game.ctx.sendPacket(clientSession, tower.geometry(clientSession));
+    game.ctx.sendPacket(clientSession, new StageBusinessFrames(game.ctx).clock());
+    clientSession.pendingSectorName(tower.source().sector());
+    clientSession.pendingSectorTail(new int[] {1, 0, 1, 0, 1, -1});
+    clientSession.pendingLoadEndBody(
+        CombatHandler.buildChangeSectorLoadEnd(
+            clientSession.playerSerial(), pos[0], pos[1], pos[2], 0, 0, 1));
   }
 
   static void useSectorLink(GameHandler game,
@@ -165,10 +170,11 @@ final class StageSectorRouter {
       throw new IllegalStateException("Read sector business content failed", sqlFailure);
     }
 
-    if (transferPlan != null) {
-      enterLinkedSector(game,
-          clientSession, currentStage, combatSector, gateName, destination, transferPlan);
+    if (transferPlan == null) {
+      log.warn("[Game] Missing authored sector transfer plan for {}/{}", currentStage, destination.sectorId());
+      return;
     }
+    enterLinkedSector(game, clientSession, currentStage, combatSector, gateName, destination, transferPlan);
   }
 
   static void enterLinkedSector(GameHandler game,

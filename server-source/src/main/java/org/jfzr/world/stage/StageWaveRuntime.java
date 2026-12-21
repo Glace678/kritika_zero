@@ -78,41 +78,63 @@ public final class StageWaveRuntime {
     return false;
   }
 
-  /** 入口与转场均由同一事件循环执行，不跨线程交还可重放的通行令牌。 */
+  public enum Passage { READY, WRONG_OWNER, WRONG_SECTOR, LOAD_IN_PROGRESS, STALE_BINDING,
+    RUN_CONDITION, WAVE_OR_OBJECT, LIVING_ACTORS, PENDING_ACTORS }
+
   public boolean mayTransfer(Session session, StageCombatState combat, String stage, String sector) {
+    return passage(session, combat, stage, sector) == Passage.READY;
+  }
+
+  /** 在同一事件循环内判断；返回的是本次观察，不是可以保存或重放的通行令牌。 */
+  public Passage passage(Session session, StageCombatState combat, String stage, String sector) {
     var room = session.stageRoom();
     if (room.waves() != this || room.combat() != combat || !session.channel().isActive()
-        || !session.channel().eventLoop().inEventLoop() || !java.util.Objects.equals(stage, session.currentStage())
-        || !java.util.Objects.equals(sector, session.combatSector()) || session.pendingSectorName() != null
-        || session.pendingSectorTail() != null || (session.gate() != null && session.gate().isOpen())) {
-      return false;
+        || !session.channel().eventLoop().inEventLoop()) {
+      return Passage.WRONG_OWNER;
+    }
+    if (!java.util.Objects.equals(stage, session.currentStage())
+        || !java.util.Objects.equals(sector, session.combatSector())) {
+      return Passage.WRONG_SECTOR;
+    }
+    if (session.pendingSectorName() != null || session.pendingSectorTail() != null
+        || (session.gate() != null && session.gate().isOpen())) {
+      return Passage.LOAD_IN_PROGRESS;
+    }
+    if (session.villageEntry()) {
+      return Passage.READY;
     }
     var state = snapshot;
-    if (session.villageEntry()) {
-      return true;
-    }
     if (state == null || !state.binding().matches(session) || combat.playerSerial() != state.binding().player()) {
-      return false;
+      return Passage.STALE_BINDING;
     }
     if (session.clearedSectors().contains(stage + "/" + sector)) {
-      // 已在时限内清场不因观察、拾取而再次超时；保护对象和本局死亡限额仍须有效。
+      // 已完成的扇区不因拾取、观察而再次超时；死亡限额和护送对象仍然有效。
       var graph = state.binding().definition();
       if (graph.fatalPlayerDeaths() > 0 || !graph.defendedObjects().isEmpty()) {
         var reason = StageWaveEngine.failure(graph, sector, 0, room.metrics().deathCount(),
             combat.defeatedWaveNpcCounts(session));
         if (reason != StageWaveEngine.Reason.READY) {
-          return false;
+          return Passage.RUN_CONDITION;
         }
       }
-      return session.stageRoom() == room && state == snapshot && state.binding().matches(session);
+    } else {
+      var held = livePassage(session, combat, state);
+      if (held != Passage.READY) {
+        return held;
+      }
     }
+    boolean current = session.stageRoom() == room && snapshot == state && state.binding().matches(session);
+    return current ? Passage.READY : Passage.STALE_BINDING;
+  }
+
+  private Passage livePassage(Session session, StageCombatState combat, ClearSnapshot state) {
     if (state.guarded() && blocksClear(session, combat.defeatedWaveNpcCounts(session))) {
-      return false;
+      return Passage.WAVE_OR_OBJECT;
     }
-    if (combat.sectorAliveCount() > 0 || combat.pendingAliveCount() > 0) {
-      return false;
+    if (combat.sectorAliveCount() > 0) {
+      return Passage.LIVING_ACTORS;
     }
-    return session.stageRoom() == room && snapshot == state && state.binding().matches(session);
+    return combat.pendingAliveCount() > 0 ? Passage.PENDING_ACTORS : Passage.READY;
   }
 
   public void bind(Session session, UniversalStageCatalog catalog, long now) {
