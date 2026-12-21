@@ -31,6 +31,8 @@ ALLOWED = (
     "garden-display-owner.json",
     "replay-archive-proof.json",
     "build-guide-stock-proof.json",
+    "prop-section-proof.json",
+    "prop-section-workshop.png",
     "perf-hud-proof.json",
     "perf-hud-workshop.png",
     "p18-owned-perf-libraries.zip",
