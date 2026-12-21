@@ -19,6 +19,7 @@ ALLOWED = (
     "settlement-loot-parity.json",
     "native-action-fidelity.json",
     "script-entry-compat.json",
+    "quest-xml-graph.json",
     "touch-practice-android.json",
     "touch-practice-apple.json",
     "touch-practice-browser.json",
