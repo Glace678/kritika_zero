@@ -52,6 +52,10 @@ final class DojoSpace {
   static final Point ZERO = new Point(0, 0, 0);
   private boolean wall;
 
+  boolean hasWall() {
+    return wall;
+  }
+
   void wall(boolean enabled) {
     wall = enabled;
   }

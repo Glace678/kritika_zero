@@ -52,7 +52,11 @@ public final class SparringConsole {
     }
   }
 
-  private Object command(String[] w) throws SQLException {
+  SparringRoom current() {
+    return room;
+  }
+
+  Object command(String[] w) throws SQLException {
     if (w[0].equals("open")) {
       return open(w);
     }

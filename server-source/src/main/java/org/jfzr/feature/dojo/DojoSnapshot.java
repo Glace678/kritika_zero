@@ -20,6 +20,9 @@ final class DojoSnapshot {
     out.put("step_ns", SparringRoom.STEP_NANOS);
     out.put("level", r.level);
     out.put("practice_player_hp", r.player.hp);
+    out.put("wall", r.space.hasWall());
+    out.put("player_guard", r.player.guard);
+    out.put("player_evading", r.player.side != 0);
     out.put("player_position", SparringRoom.point(r.player.at));
     out.put("player_velocity", SparringRoom.point(r.player.velocity));
     out.put("completed_dodge_samples", r.player.habits.size());
