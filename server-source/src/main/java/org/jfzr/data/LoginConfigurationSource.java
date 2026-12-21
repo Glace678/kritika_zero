@@ -1,9 +1,9 @@
-/*
- * 【模块职责】解析登录启动配置并统计 XML 属性修补。
+/* 【模块职责】解析登录启动配置并统计 XML 属性修补。
  * 【上游入口与下游输出】LoginConfigurationMigration 按索引选 EventInfo 等，返回节点、原摘要和修补计数。
  * 【线程模型与不变量】解析器每次建立，禁止外部 DTD 和 Schema，不写源资源。
  * 【安全修改指南（供人类与轻量 AI 阅读）】验证未知索引和未闭合属性，不通过开放外部实体解决解析。
  */
+
 package org.jfzr.data;
 
 import java.io.StringReader;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】导入转职规则、考官和快捷栏默认配置，并保留旧教程路线。
+/* 【模块职责】导入转职规则、考官和快捷栏默认配置，并保留旧教程路线。
  * 【上游入口与下游输出】GameplayMigration 从 promotion_defaults.sql、Action/QuestNpc 与职业原表写转职目录。
  * 【线程模型与不变量】资源与 SQL 导入及兼容补录在同一事务，已有标记的目录不重扫。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用合成职业、考官和旧教程状态交叉验证，不触碰实际角色升级。
  */
+
 package org.jfzr.data;
 
 import java.io.InputStream;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】同步中国区登录 XML 和字段默认值。
+/* 【模块职责】同步中国区登录 XML 和字段默认值。
  * 【上游入口与下游输出】GameplayMigration 通过 LoginConfigurationSource 按消息索引写定义和来源。
  * 【线程模型与不变量】定义与来源哈希在单事务，摘要一致不重写。
  * 【安全修改指南（供人类与轻量 AI 阅读）】验证缺 Id、换源及重跑，不把导入当客户端已经接收。
  */
+
 package org.jfzr.data;
 
 import java.sql.Connection;

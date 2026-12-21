@@ -1,9 +1,9 @@
-/*
- * 【模块职责】建立原生角色协议字段类型、默认值和身份映射。
+/* 【模块职责】建立原生角色协议字段类型、默认值和身份映射。
  * 【上游入口与下游输出】GameContext 与 GameplayMigration 调 apply，读取 DefaultStatusData 和 UpdateStatus.lua。
  * 【线程模型与不变量】同一连接持有迁移事务；基础身份和默认规则不由未核实的客户端自报决定。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用合成身份行和更新脚本测重入、默认字段以及已存身份保留。
  */
+
 package org.jfzr.data;
 
 import java.nio.charset.StandardCharsets;

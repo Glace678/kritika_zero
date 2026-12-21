@@ -1,9 +1,9 @@
-/*
- * 【模块职责】解析默认输入指令与按需补齐帐号选项结构。
+/* 【模块职责】解析默认输入指令与按需补齐帐号选项结构。
  * 【上游入口与下游输出】GameplayMigration 导入 InputCommand.xml，LoginBusinessFrames 用 ensureAccount 准备账号选项。
  * 【线程模型与不变量】导入和缺省归一化在同一事务，更新约束到原默认来源及缺失指令。
  * 【安全修改指南（供人类与轻量 AI 阅读）】回归不支持的组合键和已有自定义值，不能用迁移清空自定义设置。
  */
+
 package org.jfzr.data;
 
 import java.nio.file.Files;

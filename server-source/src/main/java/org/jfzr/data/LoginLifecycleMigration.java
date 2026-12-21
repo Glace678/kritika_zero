@@ -1,9 +1,9 @@
-/*
- * 【模块职责】设置登录所需的库存组和 VIP 场景步骤。
+/* 【模块职责】设置登录所需的库存组和 VIP 场景步骤。
  * 【上游入口与下游输出】GameplayMigration 向 role_protocol_inventory_group 和 vip_scene_step_enum 种入规则。
  * 【线程模型与不变量】单连接事务，INSERT OR IGNORE 保留已存在的键。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用空库与已导入库对照，不由当前包裹数量推组号。
  */
+
 package org.jfzr.data;
 
 import java.sql.Connection;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】读写角色村庄出入与教程推进记录。
+/* 【模块职责】读写角色村庄出入与教程推进记录。
  * 【上游入口与下游输出】GameContext 和 RoleBusinessFrames 通过 character_progress 读取进度和所在村。
  * 【线程模型与不变量】每个入口独立取连接，村庄进入用原子 UPSERT 递增计数。
  * 【安全修改指南（供人类与轻量 AI 阅读）】验证首次入村、重复进入和没有进度行，区别静默更新与增量。
  */
+
 package org.jfzr.data.dao;
 
 import java.sql.Connection;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】识别已有导入标记却漏掉的启用规则，逐项核对源表后只补缺行。
+/* 【模块职责】识别已有导入标记却漏掉的启用规则，逐项核对源表后只补缺行。
  * 【上游入口与下游输出】QuestRulesMigration 调用；读 Quest，写 quest_rule_definition、gameplay_import_state。
  * 【线程模型与不变量】复用上游启动事务；不覆盖原有或自定义定义，不借用禁用文件的同名行。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改动签名与来源匹配后运行 QuestCorpusRegression，验证同数量替换和故障回滚。
  */
+
 package org.jfzr.data;
 
 import java.nio.charset.StandardCharsets;

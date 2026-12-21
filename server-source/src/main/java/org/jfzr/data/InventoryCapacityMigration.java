@@ -1,9 +1,9 @@
-/*
- * 【模块职责】同步容量与扩容商品映射。
+/* 【模块职责】同步容量与扩容商品映射。
  * 【上游入口与下游输出】GameplayMigration 用 inventory_capacity_defaults.sql 初始化，并将 InventoryExpandInfo 对照直购价格。
  * 【线程模型与不变量】映射核查和写入在同一事务，缺价格不自动免费。
  * 【安全修改指南（供人类与轻量 AI 阅读）】验证缺商品和已有映射，规则不等于授予扩容。
  */
+
 package org.jfzr.data;
 
 import java.io.InputStream;

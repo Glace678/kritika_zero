@@ -1,9 +1,9 @@
-/*
- * 【模块职责】建立公会规则和新手公会基础配置。
+/* 【模块职责】建立公会规则和新手公会基础配置。
  * 【上游入口与下游输出】GameplayMigration 读 GuildInfo.xml 与 locale_text，输出 guild_rule 并核对新手公会。
  * 【线程模型与不变量】单事务建立结构与规则，必要配置缺失则回滚。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用空库测重跑和缺键，不连接真实玩家库。
  */
+
 package org.jfzr.data;
 
 import java.nio.file.Path;

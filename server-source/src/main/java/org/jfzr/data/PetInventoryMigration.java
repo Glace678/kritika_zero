@@ -1,9 +1,9 @@
-/*
- * 【模块职责】建立宠物道具的库存映射。
+/* 【模块职责】建立宠物道具的库存映射。
  * 【上游入口与下游输出】GameplayMigration 执行 pet_inventory_defaults.sql，并检查期望映射存在且不冲突。
  * 【线程模型与不变量】种子和映射检查在一事务，冲突回滚。
  * 【安全修改指南（供人类与轻量 AI 阅读）】合成库覆盖空库和冲突映射；不移动角色已有宠物。
  */
+
 package org.jfzr.data;
 
 import java.io.InputStream;

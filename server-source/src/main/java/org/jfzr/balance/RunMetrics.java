@@ -1,9 +1,9 @@
-/*
- * 【模块职责】根据本局真实击杀、连击、受击和死亡累计独立计数，计算服务端评分与任务证据。
+/* 【模块职责】根据本局真实击杀、连击、受击和死亡累计独立计数，计算服务端评分与任务证据。
  * 【上游入口与下游输出】Session 与 StageCombatState 记录事件；复活、波次、塔和普通关卡使用对应读口。
  * 【线程模型与不变量】写操作及复合快照保持同一把锁；死亡单值单独发布，不能拼装成复合快照。
  * 【安全修改指南（供人类与轻量 AI 阅读）】调整计数需重跑 StageFailureRegression 并核对重置与并发快照。
  */
+
 package org.jfzr.balance;
 
 import java.nio.charset.StandardCharsets;

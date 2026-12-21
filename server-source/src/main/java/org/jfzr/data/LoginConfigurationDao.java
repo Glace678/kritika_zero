@@ -1,9 +1,9 @@
-/*
- * 【模块职责】将登录配置 XML 和有出处的默认值转成业务行。
+/* 【模块职责】将登录配置 XML 和有出处的默认值转成业务行。
  * 【上游入口与下游输出】LoginBusinessFrames 直接构造 DAO，读取 login_configuration_definition 并按 ordinal 排序。
  * 【线程模型与不变量】每次查询使用独立连接；缺必要字段或类型不符时报错。
  * 【安全修改指南（供人类与轻量 AI 阅读）】测试 int2 类型和顺序，不猜未确定的默认值。
  */
+
 package org.jfzr.data;
 
 import java.sql.Connection;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】按原始表流式导入默认副本执照、难度和任务执照奖励规则。
+/* 【模块职责】按原始表流式导入默认副本执照、难度和任务执照奖励规则。
  * 【上游入口与下游输出】GameplayMigration 从静态源索引挑选 Stage 与 Quest 所属 XML，写 stage_default_license 等表。
  * 【线程模型与不变量】事务内刷新变更源；摘要校验可以并发，连接写入仍由调用线程串行。
  * 【安全修改指南（供人类与轻量 AI 阅读）】测绝对路径、越界、外部 XML 和缺默认数组，不授予玩家执照。
  */
+
 package org.jfzr.data;
 
 import java.io.InputStream;

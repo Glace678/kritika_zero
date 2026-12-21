@@ -1,9 +1,9 @@
-/*
- * 【模块职责】启动时补齐启用任务的完整规则树；不改角色、任务进度或奖励。
+/* 【模块职责】启动时补齐启用任务的完整规则树；不改角色、任务进度或奖励。
  * 【上游入口与下游输出】GameplayMigration.apply 传入资源根，写 quest_rule_definition 与静态导入标记。
  * 【线程模型与不变量】启动线程单事务；旧标记不代表规则完整，原记录不覆盖，失败整批回滚。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更清单、摘要或默认值时运行 QuestCorpusRegression 的重复与回滚用例。
  */
+
 package org.jfzr.data;
 
 import java.io.InputStream;

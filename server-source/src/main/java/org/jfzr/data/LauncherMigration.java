@@ -1,9 +1,9 @@
-/*
- * 【模块职责】补启动器默认配置及经验事件字段。
+/* 【模块职责】补启动器默认配置及经验事件字段。
  * 【上游入口与下游输出】GameplayMigration 写 gameplay_setting，检查 character_exp_event 再补列。
  * 【线程模型与不变量】种子与列变更一并提交，已有键保留。
  * 【安全修改指南（供人类与轻量 AI 阅读）】合成库测试旧字段和自定义项，不重算经验。
  */
+
 package org.jfzr.data;
 
 import java.sql.Connection;

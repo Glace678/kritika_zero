@@ -1,9 +1,9 @@
-/*
- * 【模块职责】提供账号目录查找或创建、登录时间和点券字段读写。
+/* 【模块职责】提供账号目录查找或创建、登录时间和点券字段读写。
  * 【上游入口与下游输出】GameContext 持有 DAO，LoginBusinessFrames 和 FeatureHandler 消费账号或余额。
  * 【线程模型与不变量】登录名冲突时插入不覆盖，写余额使用单条账号限定 UPDATE。
  * 【安全修改指南（供人类与轻量 AI 阅读）】只用虚拟账号检查重复登录名和缺行；此处不是独立认证结论。
  */
+
 package org.jfzr.data.dao;
 
 import java.nio.charset.StandardCharsets;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】维护 SQLite 在线快照以及完整性验证后的存档恢复。
+/* 【模块职责】维护 SQLite 在线快照以及完整性验证后的存档恢复。
  * 【上游入口与下游输出】Bootstrap 决定恢复，ConsoleData 可检查密封清单；快照以 256 KiB 哈希块保存。
  * 【线程模型与不变量】定时快照和恢复以实例锁串行；恢复候选先检查，原文件隔离后才安装。
  * 【安全修改指南（供人类与轻量 AI 阅读）】只在合成库测坏块和不可恢复原件保留，禁止在实际存档运行快照或恢复。
  */
+
 package org.jfzr.data;
 
 import static java.nio.file.StandardOpenOption.*;

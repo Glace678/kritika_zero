@@ -1,9 +1,9 @@
-/*
- * 【模块职责】建立体力、账号状态及染色点相关规则和记录表。
+/* 【模块职责】建立体力、账号状态及染色点相关规则和记录表。
  * 【上游入口与下游输出】GameplayMigration 读 GeneralInfo_CN.xml 等配置，供 SessionValuesDao 查体力和产品。
  * 【线程模型与不变量】单连接事务写规则和来源标记，缺基础体力或非法值回滚。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用静态假源覆盖无 MaxFatigue、重复启动和默认不修改账面余额。
  */
+
 package org.jfzr.data;
 
 import java.nio.file.Path;

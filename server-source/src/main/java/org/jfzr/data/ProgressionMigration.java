@@ -1,9 +1,9 @@
-/*
- * 【模块职责】导入普通等级的经验曲线和等级上限。
+/* 【模块职责】导入普通等级的经验曲线和等级上限。
  * 【上游入口与下游输出】GameplayMigration 结合 ExpTable.xml、GeneralInfo_CN.xml 写角色经验曲线与设置。
  * 【线程模型与不变量】规则、曲线和上限在同一事务，上限必须有曲线对应。
  * 【安全修改指南（供人类与轻量 AI 阅读）】回归空曲线和超界上限，不用真实档验证升级。
  */
+
 package org.jfzr.data;
 
 import java.io.InputStream;

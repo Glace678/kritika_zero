@@ -1,9 +1,9 @@
-/*
- * 【模块职责】初始化怪物掉落规则及其依赖定义。
+/* 【模块职责】初始化怪物掉落规则及其依赖定义。
  * 【上游入口与下游输出】GameplayMigration 从 DropRuleInfos.xml、规范 NPC 定义和金币公式生成 monster_loot 系列表。
  * 【线程模型与不变量】静态规则与 enabled-cn-v1 来源标记同事务；已有标记不重扫。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用空库与缺掉落资源验证，与死亡实际发放分开。
  */
+
 package org.jfzr.data;
 
 import java.nio.charset.StandardCharsets;

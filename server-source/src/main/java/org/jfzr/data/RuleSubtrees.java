@@ -1,9 +1,9 @@
-/*
- * 【模块职责】为结算与怪物掉落逐条读取 ItemDropRule 子树。
+/* 【模块职责】为结算与怪物掉落逐条读取 ItemDropRule 子树。
  * 【上游入口与下游输出】依据现有清单读本地 XML，按原文顺序交给批量写入者。
  * 【线程模型与不变量】一次只持一棵规则子树，遇到无效 XML 时由外层事务回滚。
  * 【安全修改指南（供人类与轻量 AI 阅读）】保留所有用于 DOM 序列化的节点和禁 DTD 约束。
  */
+
 package org.jfzr.data;
 
 import java.nio.file.Files;
