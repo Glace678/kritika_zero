@@ -1,6 +1,6 @@
 // 【模块职责】从机主给定的小型明文原表核实登记、原字节和直接子项。
-// 【上下游】真正的 Resource 根、两个独立摘要；输出只读 DOM，不解析外部文件。
-// 【不变量】只读两个固定名字，根内普通文件，无大小写修补、无原版资源包展开。
+// 【上下游】真正的 Resource 根、表和 DBList 的独立摘要；输出只读 DOM，不解析外部文件。
+// 【不变量】只读在用的三个固定名字，根内普通文件，无大小写修补、无原版资源包展开。
 // 【修改指南】不得凭旧服务的估值猜单位，须保存已核实的原表注释或明确格式。
 package org.jfzr.feature;
 
@@ -16,16 +16,21 @@ import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 
-final class StockPetXml {
+final class StockLifeXml {
   static final String REG = "DBList.xml";
   static final String PET = "PetExplorationInfo.xml";
 
-  private StockPetXml() {}
+  static final String PLANT = "PlantInfo_CN.xml";
+
+  private StockLifeXml() {}
 
   static Element read(Path database, String filename, String expected) throws Exception {
+    if (!java.util.Set.of(REG, PET, PLANT).contains(filename)) {
+      throw new IllegalArgumentException("only named original life tables");
+    }
     Path file = database.resolve(filename);
     if (Files.isSymbolicLink(file) || !Files.isRegularFile(file) || Files.size(file) > 512_000) {
-      throw new IllegalArgumentException("expected small authorized Pet/DBList source");
+      throw new IllegalArgumentException("expected small authorized life/DBList source");
     }
     byte[] raw = Files.readAllBytes(file);
     if (!HexFormat.of()

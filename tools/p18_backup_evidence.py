@@ -28,6 +28,7 @@ ALLOWED = (
     "quest-history-copy-proof.json",
     "voice-viseme-reference.json",
     "endgame-domain-parity.json",
+    "garden-display-owner.json",
     "voice-viseme-workshop.png",
     "npc-stock-codex.json",
     "dojo-sparring-owner.json",

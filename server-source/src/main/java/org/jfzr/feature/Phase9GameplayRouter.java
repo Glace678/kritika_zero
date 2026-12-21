@@ -53,7 +53,8 @@ public final class Phase9GameplayRouter {
               clientSession.characterId(),
               ctx.config().resourceRoot(),
               Clock.systemUTC(),
-              lane);
+              lane,
+              PlantViewSession.forSession(clientSession, clientSession.characterId()));
       var world =
           clientSession.stageRoom() == null ? null : clientSession.stageRoom().combat().physics();
       long started = System.nanoTime();
@@ -182,7 +183,7 @@ public final class Phase9GameplayRouter {
           String name = QuestCodec.readString(packetReader);
           Phase9Endgame.require(packetReader.remaining() == 0);
           try {
-            game.sow(name);
+            PlantPresentation.summon(game, name);
             return result(0x9EDB, 0, 0);
           } catch (IllegalArgumentException rejected) {
             return result(0x9EDB, 1, 0);

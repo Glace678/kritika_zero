@@ -212,7 +212,7 @@ final class Phase9Expansion {
         data.forceSaved = false;
         return request.i(1);
       case 0x0C24:
-        game.uproot(request.i(0));
+        PlantPresentation.dismiss(game, request.i(0));
         return request.i(0);
       case 0xCCEF:
         return game.write(

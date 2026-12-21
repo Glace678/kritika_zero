@@ -4,7 +4,7 @@
 // 【修改指南】不可把占位金币或代币写入本目录；改计时只影响新建和续派，不追改已存截止时间。
 package org.jfzr.feature;
 
-import static org.jfzr.feature.StockPetXml.*;
+import static org.jfzr.feature.StockLifeXml.*;
 
 import java.math.BigDecimal;
 import java.nio.file.Path;

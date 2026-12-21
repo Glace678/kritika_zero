@@ -45,3 +45,5 @@
 **改独立道场怪物：**`feature/zenith/DojoAndQolService.openSparring` → `feature/dojo/SparringRoom`。等级/预测只在 `TieredMonsterBrain`，占槽在 `MonsterSpatialSlotter`，只取已完成闪避的历史在 `BossHabitEstimator`。见 [道场实测与边界](PHASE18_DOJO_SPARRING.md)。
 
 **改终局和生活：**既有公开入口 → `Phase9HomesteadActivities`（钓鱼、种植、远征）或 `Phase9MarketActivities`（库存、采购、托管）；解码后的城镇操作 → `Phase9WireTown`。其余领域及对应文件见[终局领域图](PHASE18_ENDGAME_DOMAINS.md)。
+
+**不要在召出或收回时拔除植物：**正常显示在 `PlantPresentation + PlantViewSession`；持久显式移除仍在 `Phase9HomesteadActivities.uproot`。原数值由 `StockGardenDisplayRules` 核 DBList 后读取。

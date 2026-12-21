@@ -1,0 +1,52 @@
+// 【模块职责】展示/收回已有自有植物；它们不是种植、拔除、收获或购买。
+// 【上下游】既有已选角色的召出与收回业务、持久种植记录和当前会话的只读展示选项。
+// 【不变量】这两个操作只读所属角色植物，绝不改种植进度、角色金币、其他人或掉落。
+// 【修改指南】显式拔除仍走原 Phase9Endgame.uproot；新增可视回包必须有原协议证据。
+package org.jfzr.feature;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+
+final class PlantPresentation {
+  private PlantPresentation() {}
+
+  static void summon(Phase9Endgame game, String id) throws Exception {
+    var rules = StockGardenDisplayRules.selected(game.root);
+    if (rules != null && !rules.ids().contains(id)) {
+      throw new IllegalArgumentException("plant is not registered in original display catalog");
+    }
+    int slot = game.read(c -> ownedSlot(c, game.who, id));
+    long cooldown = rules == null ? 0 : rules.summonCooldownMs();
+    game.plantView.show(slot, id, game.clockMillis(), cooldown);
+  }
+
+  private static int ownedSlot(Connection connection, long owner, String id) throws SQLException {
+    String sql =
+        "SELECT p.slot FROM p9_garden p JOIN game_character g ON g.id=p.owner "
+            + "WHERE p.owner=? AND p.kind=? ORDER BY p.slot LIMIT 2";
+    try (var st = connection.prepareStatement(sql)) {
+      st.setLong(1, owner);
+      st.setString(2, id);
+      try (var rows = st.executeQuery()) {
+        Phase9Endgame.require(rows.next());
+        int slot = rows.getInt(1);
+        Phase9Endgame.require(slot >= 0 && !rows.next());
+        return slot;
+      }
+    }
+  }
+
+  static void dismiss(Phase9Endgame game, int slot) throws Exception {
+    long count =
+        game.read(
+            c ->
+                Phase9Endgame.one(
+                    c,
+                    "SELECT count(*) FROM p9_garden p JOIN game_character g ON g.id=p.owner WHERE"
+                        + " p.owner=? AND p.slot=?",
+                    game.who,
+                    slot));
+    Phase9Endgame.require(count == 1);
+    game.plantView.dismiss(slot);
+  }
+}

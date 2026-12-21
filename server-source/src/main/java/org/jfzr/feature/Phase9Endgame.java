@@ -27,6 +27,7 @@ public final class Phase9Endgame {
   private final java.time.Clock clock;
 
   private final SqliteWriteBatchEngine lane;
+  final PlantViewSession plantView;
 
   public Phase9Endgame(Database db, long who, String root, java.time.Clock clock) {
     this(db, who, root, clock, null);
@@ -34,6 +35,17 @@ public final class Phase9Endgame {
 
   public Phase9Endgame(
       Database db, long who, String root, java.time.Clock clock, SqliteWriteBatchEngine lane) {
+    this(db, who, root, clock, lane, new PlantViewSession(who));
+  }
+
+  Phase9Endgame(
+      Database db,
+      long who,
+      String root,
+      java.time.Clock clock,
+      SqliteWriteBatchEngine lane,
+      PlantViewSession plantView) {
+    this.plantView = plantView;
     this.lane = lane;
     if (who <= 0 || !db.solo().enabled()) {
       throw new IllegalArgumentException("A solo character is required");
@@ -231,6 +243,10 @@ public final class Phase9Endgame {
     return Phase9ForceActivities.enhance(this, type);
   }
 
+  long clockMillis() {
+    return clock.millis();
+  }
+
   long now() {
     return clock.instant().getEpochSecond();
   }
@@ -253,10 +269,12 @@ public final class Phase9Endgame {
 
   public void harvest(int slot) throws Exception {
     Phase9HomesteadActivities.harvest(this, slot);
+    plantView.dismiss(slot);
   }
 
   public void uproot(int slot) throws Exception {
     Phase9HomesteadActivities.uproot(this, slot);
+    plantView.dismiss(slot);
   }
 
   long expeditionSeconds(int tier) {
