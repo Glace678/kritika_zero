@@ -31,6 +31,9 @@ ALLOWED = (
     "garden-display-owner.json",
     "replay-archive-proof.json",
     "build-guide-stock-proof.json",
+    "acoustic-room-proof.json",
+    "p18-acoustic-listening.wav",
+    "p18-owned-acoustic-libraries.zip",
     "p18-build-guide.sqlite.zst",
     "p18-observed-dojo.kd2",
     "p18-four-track-fixture.kd2",
@@ -198,6 +201,38 @@ def checked_sixway(folder, data):
         raise ValueError("six-way workshop atlas differs from measured output")
 
 
+def checked_acoustic_wav(folder, data):
+    import wave
+    report = json.loads(evidence_bytes(folder, "acoustic-room-proof.json"))["native"]["media"]
+    if report["source"] != "self_authored_tones" or hashlib.sha256(data).hexdigest() != report["wav_sha256"]:
+        raise ValueError("not the measured self-authored acoustic lab waveform")
+    with wave.open(io.BytesIO(data), "rb") as sound:
+        if sound.getparams()[:4] != (2, 2, 48000, 168000):
+            raise ValueError("unapproved sample geometry in acoustic evidence")
+
+
+def checked_acoustic_zip(folder, data):
+    report = json.loads(evidence_bytes(folder, "acoustic-room-proof.json"))
+    if hashlib.sha256(data).hexdigest() != report["private_package"]["sha256"]:
+        raise ValueError("private acoustic library bundle differs from measured build")
+    expected = {"elf": "libzenith_audio_mixer.so", "pe32": "zenith_audio_mixer_x86.dll",
+                "pe64": "zenith_audio_mixer.dll"}
+    with zipfile.ZipFile(io.BytesIO(data)) as source:
+        if sorted(source.namelist()) != sorted(expected.values()):
+            raise ValueError("unexpected member in the independent acoustic build")
+        for key, name in expected.items():
+            target = report["native_build"][key]
+            if not 0 < source.getinfo(name).file_size == target["bytes"] < IMAGE_LIMIT:
+                raise ValueError("unapproved acoustic binary size")
+            content = source.read(name)
+            if hashlib.sha256(content).hexdigest() != target["sha256"]:
+                raise ValueError("acoustic binary differs from verified compiled output")
+            if key == "elf" and content[:4] != b"\x7fELF":
+                raise ValueError("unexpected ELF identifier")
+            if key != "elf" and content[:2] != b"MZ":
+                raise ValueError("unexpected PE identifier")
+
+
 def checked_build_guide(folder, packed):
     import zstandard
     report = json.loads(evidence_bytes(folder, "build-guide-stock-proof.json"))["derived"]
@@ -251,6 +286,12 @@ def evidence_bytes(folder, name):
     if source.is_symlink() or not source.is_file() or source.stat().st_size > IMAGE_LIMIT:
         raise ValueError("unexpected evidence member: " + name)
     data = source.read_bytes()
+    if name == "p18-acoustic-listening.wav":
+        checked_acoustic_wav(folder, data)
+        return data
+    if name == "p18-owned-acoustic-libraries.zip":
+        checked_acoustic_zip(folder, data)
+        return data
     if name == "p18-build-guide.sqlite.zst":
         checked_build_guide(folder, data)
         return data

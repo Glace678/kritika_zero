@@ -51,3 +51,5 @@
 - 独立道场提交 → `DojoReplayCapture` → `feature.replay.MatchReplayArchiveService`（单后台写入）；关键帧／解压互认、私有历史与观战见 [回放档案](PHASE18_REPLAY_ARCHIVE.md)。
 
 - `ZenithPillarHub.openRegisteredBuildBook` → `guides.StockBuildCatalog`；`CommunityBuildGuideService` 管独立收藏，`BuildCoachService` 复用普通 PvE 伤害与冷却。[攻略路径与证据](PHASE18_BUILD_GUIDES.md)。
+
+- 声音与手柄：读原 DBList 下五张明表，原始事件数值不改。实际几何音频 DSP 位于客户端自有单声源，非管理、登录或战斗分支。[原表和独立声场](PHASE18_ACOUSTIC_ROOM.md)。
