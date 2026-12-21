@@ -37,3 +37,5 @@
 ## 商店、钱包与背包
 
 `feature/FeatureDb.java` 只保留已有 DAO 调用约定和返回记录。买入找 `CashShopStore`；展示查 `CashCatalogQueries`（商品列只定义一次）。保存箱、堆叠与格位分别在 `InventoryStorageStore`、`CashStorageStacks`、`InventoryBagStore`；每日复活与长期奖励分属 `DailyReviveStore`、`ProgressionRewardStore`。即时事务由 `SqliteTx` 调用原 `WriteTxn` 获取写锁，不复制锁或编造额外事务层次。
+
+**找任务逻辑：**现有调用入口是 `data/dao/QuestDao` 与 `QuestRuntimeDao`。改 NPC/关卡任务定义看 `QuestDefinitionStore`；改接取前置条件看 `QuestEligibilityRules`；改副本进度看 `QuestStageObjectives`；改角色状态/追踪/放弃看 `QuestProgressStore`；改交付事务看 `QuestRewardCommit` 与 `QuestRewardGrantor`。查规则与发奖不能绕过原来源和角色所有权。
