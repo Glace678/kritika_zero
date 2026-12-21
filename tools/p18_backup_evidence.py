@@ -16,6 +16,7 @@ import zipfile
 RECEIPT_FIELDS = ("archive", "bytes", "heads", "manifest", "sha256", "manifest_sha256", "verified_utc")
 ALLOWED = (
     "data-only-install.json",
+    "checkpoint-git-restore.json",
     "guild-equipment-parity.json",
     "settlement-loot-parity.json",
     "native-action-fidelity.json",
@@ -174,15 +175,18 @@ def evidence_bytes(folder, name):
     data = source.read_bytes()
     if name in PRACTICE_BUILDS:
         checked_practice_apk(folder, name, data)
-    elif name == "p18-npc-stock.sqlite.zst":
+        return data
+    if name == "p18-npc-stock.sqlite.zst":
         checked_npc_codex(folder, data)
-    elif name == "p18-quest-graph.sqlite":
+        return data
+    if name == "p18-quest-graph.sqlite":
         checked_quest_graph(folder, data)
-    elif source.suffix == ".png":
+        return data
+    if source.suffix == ".png":
         if not data.startswith(b"\x89PNG\r\n\x1a\n"):
             raise ValueError("invalid evidence image: " + name)
-    else:
-        json.loads(data)
+        return data
+    json.loads(data)
     return data
 
 

@@ -13,7 +13,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from p18_backup_evidence import ALLOWED, IMAGE_LIMIT, receipt_line
+from p18_backup_evidence import ALLOWED, IMAGE_LIMIT, evidence_bytes, receipt_line
 
 HISTORY = "P18_BACKUP_HISTORY.jsonl"
 EVIDENCE = "P18_EVIDENCE.tar"
@@ -66,6 +66,8 @@ def write_evidence(folder, packed):
         if actual != hashes[name]:
             raise ValueError("evidence checksum mismatch: " + name)
         (folder / name).write_bytes(data)
+    for name in raw:
+        evidence_bytes(folder, name)
     return len(raw)
 
 

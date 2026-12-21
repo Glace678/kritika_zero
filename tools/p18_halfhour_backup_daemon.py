@@ -19,6 +19,7 @@ import tempfile
 import time
 
 import p18_backup_evidence
+from p18_checkpoint_sources import TYPES
 
 BASE = {
     "server": "0aabe0998a99464988816b4735070836d23e06c5",
@@ -112,6 +113,14 @@ def bundle(root, side, head, temp):
     git(root, side, "bundle", "verify", str(target))
 
 
+def recovery_inputs(root, side, head):
+    base = BASE[side]
+    names = git(root, side, "diff", "--no-renames", "--name-only", "-z", base, head).split("\0")
+    tracked = set(git(root, side, "ls-tree", "-rz", "--name-only", base).split("\0"))
+    paths = sorted({name for name in names if name in tracked and Path(name).suffix in TYPES})
+    return {"tree": git(root, side, "rev-parse", head + "^{tree}").strip(), "base_engineering_paths": paths}
+
+
 def initial_state():
     return {
         "project": "KRITIKA-P18-AETHER-FAITHFUL-3A-30-PILLARS",
@@ -175,6 +184,7 @@ def prepare(root, push):
     )
     state = initial_state() if not (root / STATE).exists() else load(root / STATE)
     state.update(heads=parsed, bases=BASE, snapshot_utc=instant.isoformat(), archive=name)
+    state["recovery_inputs"] = {side: recovery_inputs(root, side, head) for side, head in parsed.items()}
     archive_files(root, dest, name, state, parsed)
     manifest = dest / f"p18_manifest_{slot}.json"
     state["archive_sha256"] = digest(dest / name)
