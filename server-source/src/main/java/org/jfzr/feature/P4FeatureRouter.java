@@ -37,6 +37,7 @@ public final class P4FeatureRouter {
     target.bind("progression.daily", Scope.SOLO, guarded(DailyMissionSync::tryHandle),
         0xff4c, 0xd3da, 0x1537, 0x27e2);
     target.bind("progression.title", Scope.SOLO, guarded(TitleSelectionSync::handle), 0x746b, 0x0641);
+    target.bind("progression.pvpMissionHistory", Scope.SOLO, guarded(P4FeatureRouter::pvpHistory), 0xff24);
     target.bind("progression.gameplay", Scope.SOLO, guarded(Phase8GameplayRouter::handle),
         0x1089, 0x4df6, 0x1f72, 0x60ed, 0x31ba, 0x2d1e, 0xd823, 0xde4f, 0x1c9a);
     target.bind("social.queries", Scope.SOLO, guarded(P4ReadOnlyQueries::handle),
@@ -59,6 +60,20 @@ public final class P4FeatureRouter {
       context.loginFrames().updateAccountOption(session, packet);
     } else {
       context.sendPacket(session, context.loginFrames().requestedAccountOption(session, packet));
+    }
+    return true;
+  }
+
+  private static boolean pvpHistory(GameContext context, Session session, Packet packet) {
+    org.jfzr.protocol.NativeRequestEnvelope.payload(packet, 0, 0);
+    if (!WearSync.selected(context, session)) {
+      return true;
+    }
+    try (var connection = context.database().open()) {
+      var history = org.jfzr.data.dao.CompletedQuestHistory.pvpMissions(connection, session.characterId());
+      context.sendPacket(session, org.jfzr.protocol.CompletedQuestFrames.packet(0xae64, history));
+    } catch (java.sql.SQLException failure) {
+      LOG.warn("Cannot read the selected character's PvP mission history", failure);
     }
     return true;
   }

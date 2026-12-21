@@ -379,25 +379,11 @@ public final class StageBusinessFrames {
                   .anyMatch(completed -> completed.questId().equals(snapshot.mainQuestId()))
               ? snapshot.mainQuestId()
               : "";
-      ArrayList entries = new ArrayList();
-
-      for (QuestDao.Completed currentCompleted : snapshot.completed()) {
-        long between =
-            ChronoUnit.MICROS.between(
-                EPOCH, LocalDateTime.ofInstant(currentCompleted.completedAt(), ZoneOffset.UTC));
-        entries.add(
-            map(
-                "Key",
-                currentCompleted.questId(),
-                "Value",
-                map("Count", 1L, "CompletedTime", between, "OidQuestComplete", 0L)));
-      }
-
       return List.of(
           NativeScalarCodec.encode(38903, Map.of("LastMainQuestId", text)),
           NativeScalarCodec.encode(
               56143, Map.of("IsAcceptable", this.suddenAvailable(clientSession))),
-          new Packet(5389, QuestStateNativeCodec.encode(5389, Map.of("CompletedQuests", entries))));
+          org.jfzr.protocol.CompletedQuestFrames.packet(5389, snapshot.completed()));
     }
   }
 
