@@ -165,4 +165,14 @@ public final class AltSquadCompanionService {
     }
     return new MagnetResult(List.copyOf(picked), total);
   }
+
+  /**
+   * Computes mount banking lean angle theta = atan(v^2 * kappa / g), clamped to [-38, +38] deg.
+   */
+  public double computeMountLeanRadians(double speedMps, double curvatureInvM, double gravityMps2) {
+    double g = gravityMps2 > 0.1 ? gravityMps2 : 9.80665;
+    double raw = Math.atan((speedMps * speedMps * curvatureInvM) / g);
+    double maxRad = Math.toRadians(38.0);
+    return Math.max(-maxRad, Math.min(maxRad, raw));
+  }
 }

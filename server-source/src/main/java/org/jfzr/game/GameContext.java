@@ -137,6 +137,7 @@ public final class GameContext implements AutoCloseable {
   private final org.jfzr.combat.SkillBlessingBook skillBlessings;
   private final org.jfzr.combat.NativeLaunchBook nativeLaunches;
   private final org.jfzr.physics.authored.PracticeSceneBackend authoredPractice;
+  private final org.jfzr.feature.zenith.ZenithPillarHub zenithPillars;
   private final FrameCodec frameCodec;
   private final LoginBusinessFrames loginFrames;
   private final Set<Integer> unhandledOpcodes = ConcurrentHashMap.newKeySet();
@@ -211,6 +212,12 @@ public final class GameContext implements AutoCloseable {
     this.returneeExits = ReturneeExitObserver.create(serverConfig, inputDatabase);
     this.authoredPractice = org.jfzr.physics.authored.PracticeSceneBackend.configured(
         nativeLaunches.verifiedPracticeTimeline());
+    this.zenithPillars = org.jfzr.feature.zenith.ZenithPillarHub.create(
+        java.nio.file.Path.of(serverConfig.effectiveResourceRoot()));
+  }
+
+  public org.jfzr.feature.zenith.ZenithPillarHub zenithPillars() {
+    return this.zenithPillars;
   }
 
   public static GameContext create(ServerConfig serverConfig) {
@@ -958,6 +965,9 @@ public final class GameContext implements AutoCloseable {
     }
     if (authoredPractice != null) {
       authoredPractice.close();
+    }
+    if (zenithPillars != null) {
+      zenithPillars.detachIfActive();
     }
     this.features.close();
     if (returneeExits != null) {

@@ -202,7 +202,7 @@ final class ConsoleData {
 
   List<?> view(String key, Map<String, String> query, AdminAuth.Role role) throws Exception {
     if (role == AdminAuth.Role.VIEWER
-        && !Set.of("live", "world", "tuning", "patches").contains(key)) {
+        && !Set.of("live", "world", "tuning", "patches", "zenith").contains(key)) {
       throw new AdminAuth.Denied(403);
     }
 
@@ -252,6 +252,7 @@ final class ConsoleData {
       case "inspect" -> inspectSnapshot(query, role);
       case "fairplay" -> fairPlayView();
       case "patches" -> patchSummary();
+      case "zenith" -> org.jfzr.feature.zenith.ZenithPillarHub.activeStatusRows();
       default -> throw new AdminAuth.Denied(404);
     };
   }

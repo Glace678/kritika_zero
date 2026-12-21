@@ -8,9 +8,9 @@ package org.jfzr.pvp.arena;
 
 import java.util.Arrays;
 
-final class FisherPolicy {
-  static final double FLOOR = 0.9;
-  static final double DAMPING = 0.05;
+public final class FisherPolicy {
+  public static final double FLOOR = 0.9;
+  public static final double DAMPING = 0.05;
   private static final int SIZE = 3;
   private static final double STEP = 0.45;
   private static final double MASS_TOLERANCE = 2e-14;
@@ -18,20 +18,20 @@ final class FisherPolicy {
   private static final double PROJECTION_FLOOR = FLOOR + 8 * Math.ulp(FLOOR);
   private double[] policy = {1.0 / 3, 1.0 / 3, 1.0 / 3};
 
-  record Update(double[] before, double[][] fisher, double[] gradient, double[] delta,
+  public record Update(double[] before, double[][] fisher, double[] gradient, double[] delta,
       double mix, double[] after, double entropy) {}
 
-  double[] current() {
+  public double[] current() {
     return policy.clone();
   }
 
-  Update observe(int preferred) {
+  public Update observe(int preferred) {
     var next = step(policy, preferred);
     policy = next.after().clone();
     return next;
   }
 
-  static Update step(double[] distribution, int preferred) {
+  public static Update step(double[] distribution, int preferred) {
     if (preferred < 0 || preferred >= SIZE) {
       throw new IllegalArgumentException("Unknown practice direction");
     }

@@ -36,6 +36,10 @@ public final class RiftPreview {
     }
   }
 
+  public static byte[] generateTopology(long floorSeed) {
+    return generate(new SplittableRandom(floorSeed));
+  }
+
   static byte[] generate(SplittableRandom random) {
     int[] backbone = backbone(random);
     int[] domains = new int[CELLS];
