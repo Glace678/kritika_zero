@@ -1,9 +1,9 @@
-/*
- * 【模块职责】把演出十二职业槽与种子库的父行、子行和扁平列一一核对，另核本地化后的中文列。
+/* 【模块职责】把演出十二职业槽与种子库的父行、子行和扁平列一一核对，另核本地化后的中文列。
  * 【上游入口与下游输出】只读 Dialog、TextForClassInfo、Quest、SubMissionInfo；输出分源计数，不导出译文。
  * 【线程模型与不变量】单连接只读；按脚本 ID 和行序关联，不以已有两个职业的文字推断其他职业。
  * 【安全修改指南（供人类与轻量 AI 阅读）】SdbImporter 或 LocalizeImporter 变更后先核对显式字段及拼接规则。
  */
+
 package org.jfzr.world.quest;
 
 import static org.jfzr.world.quest.QuestCorpusRegression.require;

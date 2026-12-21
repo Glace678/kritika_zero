@@ -1,9 +1,9 @@
-/*
- * 【模块职责】直接对冻结 JAR 的现有登记、只读包布局与应用层校验做离线回归。
+/* 【模块职责】直接对冻结 JAR 的现有登记、只读包布局与应用层校验做离线回归。
  * 【上游入口与下游输出】P4FeatureRouter 输出登记范围；原生编码器回读为紧凑风险边界回执。
  * 【线程模型与不变量】单冷 JVM，无数据库、会话、网络或活动；响应哈希只代表字节合同。
  * 【安全修改指南（供人类与轻量 AI 阅读）】不得据此声称选角已过、真实路由发包、奖励处理或客户端完成验证。
  */
+
 package org.jfzr.world.zenithboss;
 
 import static org.jfzr.world.zenithboss.WorldBossCatalogRegression.need;

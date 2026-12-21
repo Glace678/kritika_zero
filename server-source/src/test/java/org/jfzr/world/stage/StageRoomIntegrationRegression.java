@@ -1,9 +1,9 @@
-/*
- * 【模块职责】用临时空档库、真实 GameContext 和 GameHandler 在嵌入式频道验证 0x59CB 到新实体的业务链。
+/* 【模块职责】用临时空档库、真实 GameContext 和 GameHandler 在嵌入式频道验证 0x59CB 到新实体的业务链。
  * 【上游入口与下游输出】只接受隔离白名单副本和合成角色；对比实际下行、权威实体登记、任务与清场判定。
  * 【线程模型与不变量】无网络监听；零血及任务为显式合成输入，不冒充真实战斗，频道释放后旧回调不能生效。
  * 【安全修改指南（供人类与轻量 AI 阅读）】只通过 tools/zenith_stages_room.py 启动，禁止把真实数据库作为输入。
  */
+
 package org.jfzr.world.stage;
 
 import static org.jfzr.world.stage.UniversalStageRegression.require;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】覆盖转场尾帧的单次投递、重开、取消、变更角色和同态返回，以及清场快照的无反向锁序读。
+/* 【模块职责】覆盖转场尾帧的单次投递、重开、取消、变更角色和同态返回，以及清场快照的无反向锁序读。
  * 【上游入口与下游输出】StageWaveRegression 传入只读目录；EmbeddedChannel 虚拟时间推进，不使用外部连接。
  * 【线程模型与不变量】单写者在原事件循环上绑定；并发线程仅读战斗锁内所需对象，受超时和完成计数双重检查。
  * 【安全修改指南（供人类与轻量 AI 阅读）】不能用线程睡眠掩盖竞态；新增房间状态时同时验证计时回调与代次不匹配。
  */
+
 package org.jfzr.world.stage;
 
 import static org.jfzr.world.stage.UniversalStageRegression.require;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】验证三份原始静态库的实际结构与差异，确保不可把缺失或冲突演出当作可播放。
+/* 【模块职责】验证三份原始静态库的实际结构与差异，确保不可把缺失或冲突演出当作可播放。
  * 【上游入口与下游输出】命令行读取 Resource 与 Sdb 目录；输出核验计数、缺失引用和分歧，不写原始资源。
  * 【线程模型与不变量】单 JVM 离线；结构回编码不证明业务语义，支线和对白只作数据核验。
  * 【安全修改指南（供人类与轻量 AI 阅读）】运行 python tools/zenith_quest_verify.py --help，检查原始数据摘要。
  */
+
 package org.jfzr.world.quest;
 
 import static org.jfzr.world.quest.QuestCorpusRegression.require;

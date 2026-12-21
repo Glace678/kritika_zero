@@ -1,9 +1,9 @@
-/*
- * 【模块职责】逐条检查正式关卡的限时、保护对象和死亡次数边界，并验证失败后的清场及重开隔离。
+/* 【模块职责】逐条检查正式关卡的限时、保护对象和死亡次数边界，并验证失败后的清场及重开隔离。
  * 【上游入口与下游输出】读取 UniversalStageCatalog，向原引擎注入合成边界事实；不伪称实机失败回城。
  * 【线程模型与不变量】并发快照保持命中与死亡一致；持有战斗锁的读者不得再等统计锁。
  * 【安全修改指南（供人类与轻量 AI 阅读）】条件变动必须核对原表阈值、临界前后和失败时的退出路径。
  */
+
 package org.jfzr.world.stage;
 
 import static org.jfzr.world.stage.UniversalStageRegression.require;

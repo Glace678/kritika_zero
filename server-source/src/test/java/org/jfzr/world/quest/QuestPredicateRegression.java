@@ -1,9 +1,9 @@
-/*
- * 【模块职责】只读核验全任务的嵌套条件树并通过正式 QuestRuntimeDao 验证难度边界。
+/* 【模块职责】只读核验全任务的嵌套条件树并通过正式 QuestRuntimeDao 验证难度边界。
  * 【上游入口与下游输出】读取 QuestXmlCorpus 与静态空种子；输出分区摘要、条件计数与难度判定摘要。
  * 【线程模型与不变量】单线程、immutable 和 query_only；不创建角色、任务、库存、许可或完成记录。
  * 【安全修改指南（供人类与轻量 AI 阅读）】用 zenith_quest_predicates.py 交叉复验；解析成功不等于条件可被游戏推进。
  */
+
 package org.jfzr.world.quest;
 
 import java.nio.ByteBuffer;

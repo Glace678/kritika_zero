@@ -1,9 +1,9 @@
-/*
- * 【模块职责】验证显式选库、错误摘要、缓存复用和同长度替换；避免旧缓存掩盖变化。
+/* 【模块职责】验证显式选库、错误摘要、缓存复用和同长度替换；避免旧缓存掩盖变化。
  * 【上游入口与下游输出】QuestCorpusRegression 传入合成数据库和静态源；使用单独冻结的三库摘要。
  * 【线程模型与不变量】独立回归 JVM，退出时恢复所有测试属性；只改自己新建的短文本。
  * 【安全修改指南（供人类与轻量 AI 阅读）】切换资源版本后独立校验三个 SHA，不能直接信任运行时的待验文件。
  */
+
 package org.jfzr.world.quest;
 
 import static org.jfzr.world.quest.QuestCorpusRegression.require;

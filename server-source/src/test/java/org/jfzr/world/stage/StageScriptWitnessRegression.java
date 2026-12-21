@@ -1,9 +1,9 @@
-/*
- * 【模块职责】使用只读动作行验证脚本名、类型、速度、时长、后继和分支，所有反例仅在内存产生。
+/* 【模块职责】使用只读动作行验证脚本名、类型、速度、时长、后继和分支，所有反例仅在内存产生。
  * 【上游入口与下游输出】UniversalStageRegression 传入 ActionList.db；只汇报原生脚本核对和反例计数。
  * 【线程模型与不变量】单连接只读，原始文件与角色数据均不修改，不把动作名当作 NPC 的新身份。
  * 【安全修改指南（供人类与轻量 AI 阅读）】反例必须从已成功解析的同一条记录产生，禁止补齐截断字节。
  */
+
 package org.jfzr.world.stage;
 
 import static org.jfzr.world.stage.UniversalStageRegression.require;

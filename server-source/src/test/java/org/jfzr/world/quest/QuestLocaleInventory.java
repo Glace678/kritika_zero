@@ -1,9 +1,9 @@
-/*
- * 【模块职责】统计各源键值覆盖，区分空槽、未映射键、韩文残留与可疑符号，禁止输出素材正文。
+/* 【模块职责】统计各源键值覆盖，区分空槽、未映射键、韩文残留与可疑符号，禁止输出素材正文。
  * 【上游入口与下游输出】QuestLocaleRegression 传入只读根与解码表；输出分母、去重键计数及触发复查项。
  * 【线程模型与不变量】单线程分源累积，三张 SDB 与 XML 不跨源相加；问号或方框不能证明实际缺字。
  * 【安全修改指南（供人类与轻量 AI 阅读）】新增可见字段时同步核实 XML type 和二进制布局，再复核准确分母。
  */
+
 package org.jfzr.world.quest;
 
 import static org.jfzr.world.quest.QuestCorpusRegression.require;

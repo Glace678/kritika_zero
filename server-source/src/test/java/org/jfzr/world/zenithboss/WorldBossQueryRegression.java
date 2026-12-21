@@ -1,9 +1,9 @@
-/*
- * 【模块职责】经真实 GameHandler 的原生查询路由核对两名独立合成角色的世界领主空态。
+/* 【模块职责】经真实 GameHandler 的原生查询路由核对两名独立合成角色的世界领主空态。
  * 【上游入口与下游输出】仅启用嵌入频道和带私有标志的新建库；保留响应摘要、耗时和协议负对照。
  * 【线程模型与不变量】每冷进程新建资源缓存；排队不授权开赛或创建账本，选角失败无响应。
  * 【安全修改指南（供人类与轻量 AI 阅读）】绝不使用真存档、伪造授权状态、做外网协议探针或改正常校验尾。
  */
+
 package org.jfzr.world.zenithboss;
 
 import static org.jfzr.world.zenithboss.WorldBossCatalogRegression.need;

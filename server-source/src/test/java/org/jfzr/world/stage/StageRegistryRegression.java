@@ -1,9 +1,9 @@
-/*
- * 【模块职责】对照 SQL 的直挂/分组旧查询、连续注册索引、塔投影与 0xF704 位置回查，不替代在线增援校验。
+/* 【模块职责】对照 SQL 的直挂/分组旧查询、连续注册索引、塔投影与 0xF704 位置回查，不替代在线增援校验。
  * 【上游入口与下游输出】UniversalStageRegression 驱动全库；StageRoomIntegrationRegression 驱动独立空档房间。
  * 【线程模型与不变量】只读声明和合成会话；不写掉落、不开塔结算、不将投影进度当作玩家真实通关。
  * 【安全修改指南（供人类与轻量 AI 阅读）】不同触发顺序、缺高度与未命中均须保留，禁止猜测坐标或默认权重。
  */
+
 package org.jfzr.world.stage;
 
 import static org.jfzr.world.stage.UniversalStageRegression.require;

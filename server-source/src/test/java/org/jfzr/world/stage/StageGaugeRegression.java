@@ -1,9 +1,9 @@
-/*
- * 【模块职责】覆盖新房韧性表复用的换根、换库、改表、禁用、数据损坏与并发隔离。
+/* 【模块职责】覆盖新房韧性表复用的换根、换库、改表、禁用、数据损坏与并发隔离。
  * 【上游入口与下游输出】UniversalStageRegression 创建极小合成库与 XML，通过公开注册和快照接口验证。
  * 【线程模型与不变量】每工位独立引擎，刻意复用相同 NPC 名和序列；各房独立读写并验证完整数值。
  * 【安全修改指南（供人类与轻量 AI 阅读）】只写调用者新建的临时目录；不得对运行时资源或共享数据库改表。
  */
+
 package org.jfzr.world.stage;
 
 import static org.jfzr.world.stage.UniversalStageRegression.require;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】验证真正的 Netty LocalChannel 只向仍有效的房间执行一次延迟进图回调。
+/* 【模块职责】验证真正的 Netty LocalChannel 只向仍有效的房间执行一次延迟进图回调。
  * 【上游入口与下游输出】调用 GameHandler 使用的 StageTransferHistory 定时入口；记录发送回调，不冒充整服帧。
  * 【线程模型与不变量】实时事件循环拥有定时与正常状态切换；测试线程只等待显式回执。
  * 【安全修改指南】仅本机 LocalChannel，无网络、玩家资料或 SQLite；不得改判定来迎合夹具。
  */
+
 package org.jfzr.world.stage;
 
 import io.netty.bootstrap.Bootstrap;

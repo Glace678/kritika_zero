@@ -1,9 +1,9 @@
-/*
- * 【模块职责】把真实编译目录投影成逐源路径的规范摘要，独立对照 Python 直读 XML，不输出素材正文。
+/* 【模块职责】把真实编译目录投影成逐源路径的规范摘要，独立对照 Python 直读 XML，不输出素材正文。
  * 【上游入口与下游输出】UniversalStageRegression 提供不可变图；输出每份 XML 的身份、波次与生成顺序指纹。
  * 【线程模型与不变量】单次调用独立哈希，数值使用纳秒和原始浮点位；输入顺序和双索引不可重排。
  * 【安全修改指南（供人类与轻量 AI 阅读）】增加字段须在独立解析器同步增加定义，跑 tools/zenith_stages_verify.py。
  */
+
 package org.jfzr.world.stage;
 
 import java.nio.charset.StandardCharsets;

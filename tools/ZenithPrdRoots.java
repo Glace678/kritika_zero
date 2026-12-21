@@ -1,9 +1,9 @@
-/*
- * 【模块职责】以原生产强化求根器生成 EO-14 独立进程中的原始求根样本。
+/* 【模块职责】以原生产强化求根器生成 EO-14 独立进程中的原始求根样本。
  * 【上游入口与下游输出】冷编回执指定服务器 JAR；固定向量产生带 PID 和查询时长的 TSV。
  * 【线程模型与不变量】单进程仅运行确定性用例，不读取游戏数据库或改动强化配置。
  * 【安全修改指南（供人类与轻量 AI 阅读）】扩展测试需同步高精度复算器，不能用打印结果替代求根。
  */
+
 /* Independent capture driver. Production computes roots; the verifier recomputes survival. */
 import org.jfzr.economy.zenith.EnhancementPrd;
 

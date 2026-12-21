@@ -1,9 +1,9 @@
-/*
- * 【模块职责】逐条核实 XML 与 QuestList 中显式转职边、职业模板及本地导师关联，不推断实机可达。
+/* 【模块职责】逐条核实 XML 与 QuestList 中显式转职边、职业模板及本地导师关联，不推断实机可达。
  * 【上游入口与下游输出】QuestCorpusRegression 提供静态只读连接、任务目录与 Sdb；仅输出计数和缺失键。
  * 【线程模型与不变量】单线程离线；不创建角色、不执行转职、不发奖励，不把模板别名当作精确匹配。
  * 【安全修改指南（供人类与轻量 AI 阅读）】若变动转职条件，请复查 CharacterPromotionDao 和三个静态表。
  */
+
 package org.jfzr.world.quest;
 
 import static org.jfzr.world.quest.QuestCorpusRegression.require;

@@ -1,9 +1,9 @@
-/*
- * 【模块职责】核对真实村庄对话任务的领报、交付、奖励与重开回执。
+/* 【模块职责】核对真实村庄对话任务的领报、交付、奖励与重开回执。
  * 【上游入口与下游输出】从 GameHandler 处理普通任务包，观察隔离库状态和实际输出。
  * 【线程模型与不变量】只从空玩家静态库复制；原始资源只读、不覆盖。
  * 【安全修改指南】只用真实原版场景、任务和奖励规则，不注入目标完成或领奖状态。
  */
+
 package org.jfzr.world.quest;
 
 import static org.jfzr.world.quest.QuestNormalPrerequisiteRegression.configure;

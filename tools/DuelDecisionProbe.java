@@ -1,9 +1,9 @@
-/*
- * 【模块职责】由真实 Java DuelTimeline 回放合法本机双席并保存第一个决胜前的原始快照。
+/* 【模块职责】由真实 Java DuelTimeline 回放合法本机双席并保存第一个决胜前的原始快照。
  * 【上游入口与下游输出】读取固定二进制练习动作，逐字节写入新文件，不替代发布的原生剪辑器。
  * 【线程模型与不变量】一进程一房，固定席位；终局立即停止，不合成或填补额外帧。
  * 【安全修改指南】仅本机证物，无线上游戏、玩家账户或通信。
  */
+
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;

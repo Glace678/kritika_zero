@@ -1,9 +1,9 @@
-/*
- * 【模块职责】验证波次引擎的时序、配额、外部条件、击杀消费、无放回池与转场房间身份。
+/* 【模块职责】验证波次引擎的时序、配额、外部条件、击杀消费、无放回池与转场房间身份。
  * 【上游入口与下游输出】UniversalStageRegression 提供真目录；合成谓词与真实多来路门并行核对。
  * 【线程模型与不变量】事实由测试显式提供，不当作真实击杀；嵌入式频道只验证本地房间，绝不连接外服。
  * 【安全修改指南（供人类与轻量 AI 阅读）】边界同时测试前一纳秒、等值点及重放，拒绝时不得消耗次数。
  */
+
 package org.jfzr.world.stage;
 
 import static org.jfzr.world.stage.UniversalStageRegression.require;

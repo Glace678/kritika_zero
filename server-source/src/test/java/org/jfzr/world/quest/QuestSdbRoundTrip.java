@@ -1,9 +1,9 @@
-/*
- * 【模块职责】仅从解析后的结构重建小端记录，证明没有把未知尾部或二进制差异直接透传。
+/* 【模块职责】仅从解析后的结构重建小端记录，证明没有把未知尾部或二进制差异直接透传。
  * 【上游入口与下游输出】QuestSdbRegression 提供只读目录和内存索引；重读任务、演出和支线三库逐行比对，不保存载荷。
  * 【线程模型与不变量】单线程流式验证；不用原记录作回编码模板，填充全从零生成。
  * 【安全修改指南（供人类与轻量 AI 阅读）】布局变动后运行 QuestSdbRegression，检查长度、保留位与错误尾部反例。
  */
+
 package org.jfzr.world.quest;
 
 import static org.jfzr.world.quest.QuestCorpusRegression.require;

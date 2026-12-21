@@ -1,9 +1,9 @@
-/*
- * 【模块职责】复验召唤目标读法、领取拒绝、旧进度保护及同关普通目标；所有意外发奖均报错。
+/* 【模块职责】复验召唤目标读法、领取拒绝、旧进度保护及同关普通目标；所有意外发奖均报错。
  * 【上游入口与下游输出】zenith_quest_summon.py 准备全新隔离角色；调用真实 QuestDao、QuestRuntimeDao 和只读诊断。
  * 【线程模型与不变量】同一临时库分两次重开；不改等级或任务条件，不制造完成状态，不发奖励。
  * 【安全修改指南（供人类与轻量 AI 阅读）】保留新旧入口、批交、错误归属、普通击杀和同关普通任务对照。
  */
+
 package org.jfzr.world.quest;
 
 import static org.jfzr.world.quest.QuestSummonParity.check;

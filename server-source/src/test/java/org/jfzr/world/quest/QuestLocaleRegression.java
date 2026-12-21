@@ -1,9 +1,9 @@
-/*
- * 【模块职责】用实字典核验全部剧情事件与十二个精确 ClassId，保留冲突、空槽、缺键与错误字典反例。
+/* 【模块职责】用实字典核验全部剧情事件与十二个精确 ClassId，保留冲突、空槽、缺键与错误字典反例。
  * 【上游入口与下游输出】只读 Resource、选定 Sdb 与 static-only.db，调用真实 QuestLocalePreview 与 Locale.zh。
  * 【线程模型与不变量】独立 QA JVM；仅报告可预览范围，不向数据库写译文、不播放、不调用奖励逻辑。
  * 【安全修改指南（供人类与轻量 AI 阅读）】更换来源时重新独立冻结摘要；运行 zenith_quest_verify.py 验证。
  */
+
 package org.jfzr.world.quest;
 
 import static org.jfzr.world.quest.QuestCorpusRegression.require;

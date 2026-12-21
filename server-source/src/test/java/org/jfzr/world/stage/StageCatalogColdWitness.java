@@ -1,9 +1,9 @@
-/*
- * 【模块职责】冷进程遍历原 Stage 语料并验证每个触发器真实进入 WaveSpawner。
+/* 【模块职责】冷进程遍历原 Stage 语料并验证每个触发器真实进入 WaveSpawner。
  * 【上游入口与下游输出】由 GV79 采集器传入静态资源树、StageList 与新结果目录。
  * 【线程模型与不变量】只读静态资源；不启动服务、不写数据库、不认死亡事件。
  * 【安全修改指南（供人类与轻量 AI 阅读）】保留未满足的外部依赖，不擅自开启禁用关卡。
  */
+
 package org.jfzr.world.stage;
 
 import java.io.BufferedWriter;
