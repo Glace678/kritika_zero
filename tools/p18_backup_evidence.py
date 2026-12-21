@@ -31,6 +31,9 @@ ALLOWED = (
     "garden-display-owner.json",
     "replay-archive-proof.json",
     "build-guide-stock-proof.json",
+    "perf-hud-proof.json",
+    "perf-hud-workshop.png",
+    "p18-owned-perf-libraries.zip",
     "job-arena-proof.json",
     "p18-owned-job-libraries.zip",
     "accessibility-display-proof.json",
@@ -221,22 +224,29 @@ def checked_acoustic_wav(folder, data):
             raise ValueError("unapproved sample geometry in acoustic evidence")
 
 
-def checked_job_zip(folder, data):
-    report = json.loads(evidence_bytes(folder, "job-arena-proof.json"))
-    if hashlib.sha256(data).hexdigest() != report["private_package"]["sha256"]:
-        raise ValueError("private authored job package differs")
+def checked_engine_zip(folder, data, perf=False):
+    base = "job-arena-proof.json"
+    build_key = "native_release_build"
     names = {"libp18_fiber_arena.so": b"\x7fELF", "p18_fiber_arena_i686.dll": b"MZ",
              "p18_fiber_arena_x64.dll": b"MZ"}
+    if perf:
+        base = "perf-hud-proof.json"
+        build_key = "release_build"
+        names = {"libp18_telemetry_input.so": b"\x7fELF", "p18_telemetry_i686.dll": b"MZ",
+                 "p18_telemetry_x64.dll": b"MZ"}
+    report = json.loads(evidence_bytes(folder, base))
+    if hashlib.sha256(data).hexdigest() != report["private_package"]["sha256"]:
+        raise ValueError("owned native package differs from measured build")
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         if sorted(z.namelist()) != sorted(names):
-            raise ValueError("unexpected job library members")
+            raise ValueError("unexpected owned native library members")
         for name, signature in names.items():
-            target = report["native_release_build"][name]
+            target = report[build_key][name]
             if not 0 < z.getinfo(name).file_size == target["bytes"] < IMAGE_LIMIT:
-                raise ValueError("unexpected authored library size")
+                raise ValueError("unexpected owned native library size")
             b = z.read(name)
             if not b.startswith(signature) or hashlib.sha256(b).hexdigest() != target["sha256"]:
-                raise ValueError("authored library differs from measured product")
+                raise ValueError("owned library differs from measured product")
 
 
 def checked_acoustic_zip(folder, data):
@@ -335,8 +345,11 @@ def evidence_bytes(folder, name):
     if name == "p18-acoustic-listening.wav":
         checked_acoustic_wav(folder, data)
         return data
+    if name == "p18-owned-perf-libraries.zip":
+        checked_engine_zip(folder, data, perf=True)
+        return data
     if name == "p18-owned-job-libraries.zip":
-        checked_job_zip(folder, data)
+        checked_engine_zip(folder, data)
         return data
     if name == "p18-owned-motion-libraries.zip":
         checked_motion_zip(folder, data)

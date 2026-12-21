@@ -23,6 +23,7 @@ public final class ClockedSparring implements AutoCloseable {
   private final StockNpcDecisionBook book;
   private final ScheduledThreadPoolExecutor owner = new ScheduledThreadPoolExecutor(1);
   private SparringConsole studio;
+  private final DojoTiming timing = new DojoTiming();
   private long next, lastRequest, missed;
   private boolean idle;
 
@@ -42,6 +43,7 @@ public final class ClockedSparring implements AutoCloseable {
     long skipped = Math.max(0, (now - next) / SparringRoom.STEP_NANOS);
     if (studio != null && now - lastRequest <= IDLE) {
       studio.current().advance();
+      timing.record(next, now, System.nanoTime());
       missed += skipped;
     } else if (studio != null && !idle) {
       studio.current().walk(0, 0);
@@ -66,6 +68,7 @@ public final class ClockedSparring implements AutoCloseable {
           "step_ns",
           SparringRoom.STEP_NANOS);
     }
+    if (words.length == 1 && words[0].equals("perf")) return timing.report();
     if (words[0].equals("view")) {
       var result = new HashMap<String, Object>();
       result.put("enabled", true);
@@ -94,6 +97,7 @@ public final class ClockedSparring implements AutoCloseable {
     var value = new HashMap<>(studio.current().snapshot());
     value.put("clock", "independent_monotonic");
     value.put("missed_wall_slots", missed);
+    value.put("perf_owner", timing.latest());
     return value;
   }
 
@@ -115,6 +119,7 @@ public final class ClockedSparring implements AutoCloseable {
       fresh.command(new String[] {"spawn", "GoblinThrower", "rear", "-3.8", "0", "-1"});
     }
     studio = fresh;
+    timing.reset();
     missed = 0;
     return studio.current().snapshot();
   }
