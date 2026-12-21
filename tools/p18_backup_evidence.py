@@ -15,6 +15,7 @@ RECEIPT_FIELDS = ("archive", "bytes", "heads", "manifest", "sha256", "manifest_s
 ALLOWED = (
     "data-only-install.json",
     "guild-equipment-parity.json",
+    "settlement-loot-parity.json",
     "locales.json",
     "returnee-projection.json",
     "shader-cross-build.json",

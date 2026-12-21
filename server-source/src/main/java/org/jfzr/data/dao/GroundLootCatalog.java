@@ -1,0 +1,236 @@
+// 【模块职责】读取已知的 NPC、关卡与所有者在当前区域的地面掉落。
+// 【上游入口与下游输出】同一原版业务接口读取原有 SQLite 表；不改变表结构、返回码或客户端协议。
+// 【线程模型与不变量】沿用每次调用的数据库连接和事务边界，不能越过角色与账号归属。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改结算或查询同时检查成功、拒绝和回滚路径，不使用真实存档。
+package org.jfzr.data.dao;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+
+final class GroundLootCatalog {
+  static List<MonsterLootDao.Ground> ground(MonsterLootDao owner,
+      long groundId, String groundKey, String inputGroundKey) {
+    if (!(groundKey != null && inputGroundKey != null)) {
+      return List.of();
+    }
+
+    try {
+      List entries;
+      try (Connection connection = owner.db.open();
+          PreparedStatement findMonsterGroundLoot =
+              connection.prepareStatement(
+                  "SELECT id FROM monster_ground_loot WHERE character_id=? AND run_id=? AND sector_id=? AND state='GROUND' ORDER BY id"); ) {
+        findMonsterGroundLoot.setLong(1, groundId);
+        findMonsterGroundLoot.setString(2, groundKey);
+        findMonsterGroundLoot.setString(3, inputGroundKey);
+        ArrayList currentEntries = new ArrayList();
+
+        try (ResultSet rows = findMonsterGroundLoot.executeQuery()) {
+          while (rows.next()) {
+            currentEntries.add(load(connection, rows.getLong(1)));
+          }
+        }
+
+        entries = List.copyOf(currentEntries);
+      }
+
+      return entries;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Restore current-sector ground loot failed", failure);
+    }
+  }
+
+  static QuestRulesDao.Value npcDefinition(Connection connection, String npcDefinitionKey)
+      throws Exception {
+    return npcDefinition(connection, npcDefinitionKey, new LinkedHashSet<>());
+  }
+
+  static QuestRulesDao.Value npcDefinition(
+      Connection connection, String npcDefinitionKey, Set<String> members) throws Exception {
+    if (!(members.add(npcDefinitionKey) && members.size() <= 32)) {
+      throw new IllegalArgumentException(
+          "Cyclic or excessive named NPC inheritance: " + npcDefinitionKey);
+    }
+
+    QuestRulesDao.Value currentValue =
+        MonsterLootEquipment.definition(connection, "monster_loot_npc_definition", "npc_id", npcDefinitionKey);
+    if (!currentValue.empty()) {
+      return currentValue;
+    }
+
+    try (PreparedStatement findNamedNpc =
+        connection.prepareStatement(
+            "SELECT BaseNpcId,Rank,Ignorable FROM NamedNpc WHERE Id=? ORDER BY row_id LIMIT 1")) {
+      findNamedNpc.setString(1, npcDefinitionKey);
+
+      try (ResultSet rows = findNamedNpc.executeQuery()) {
+        if (!rows.next()) {
+          return QuestRulesDao.EMPTY;
+        }
+        return mapNamedNpcDefinition(connection, npcDefinitionKey, members, rows);
+      }
+    }
+  }
+
+  static MonsterLootDao.Ground load(Connection connection, long loadId) throws Exception {
+    MonsterLootDao.Ground currentGround;
+    try (PreparedStatement findMonsterGroundLoot =
+        connection.prepareStatement("SELECT * FROM monster_ground_loot WHERE id=?")) {
+      findMonsterGroundLoot.setLong(1, loadId);
+
+      try (ResultSet rows = findMonsterGroundLoot.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+
+        TreeMap sortedLookup = readGroundLootStatus(connection, loadId);
+
+        currentGround =
+            new MonsterLootDao.Ground(
+                loadId,
+                rows.getLong("character_id"),
+                rows.getString("run_id"),
+                rows.getString("sector_id"),
+                rows.getInt("npc_serial"),
+                new MonsterLootDao.Item(
+                    rows.getString("item_id"),
+                    rows.getInt("quantity"),
+                    rows.getLong("gold"),
+                    rows.getString("grade"),
+                    Map.copyOf(sortedLookup),
+                    rows.getInt("enhance_level")),
+                rows.getFloat("x"),
+                rows.getFloat("y"),
+                rows.getFloat("z"),
+                rows.getInt("npc_rank"),
+                rows.getString("state"));
+      }
+    }
+
+    return currentGround;
+  }
+
+  static TreeMap readGroundLootStatus(Connection connection, long loadId) throws Exception {
+    TreeMap sortedLookup = new TreeMap();
+
+    try (PreparedStatement findMonsterGroundStatus =
+        connection.prepareStatement(
+            "SELECT status_key,value FROM monster_ground_status WHERE loot_id=?")) {
+      findMonsterGroundStatus.setLong(1, loadId);
+
+      try (ResultSet currentRows = findMonsterGroundStatus.executeQuery()) {
+        while (currentRows.next()) {
+          sortedLookup.put(currentRows.getString(1), currentRows.getDouble(2));
+        }
+      }
+    }
+    return sortedLookup;
+  }
+
+  static void identity(
+      PreparedStatement statement,
+      long identityId,
+      String identityKey,
+      String inputIdentityKey,
+      int identityIndex)
+      throws Exception {
+    statement.setLong(1, identityId);
+    statement.setString(2, identityKey);
+    statement.setString(3, inputIdentityKey);
+    statement.setInt(4, identityIndex);
+  }
+
+  static MonsterLootDao.LootStageContext readLootStage(
+      Connection connection, QuestRulesDao.Value currentValue, String inputDeathKey)
+      throws Exception {
+    int currentNumber = (int) currentValue.number("Level", 0L);
+
+    String text;
+    String currentText;
+    try (PreparedStatement findStageInfo =
+        connection.prepareStatement(
+            "SELECT Level,ItemDropRule_Id,ItemDropRule_EquipableItemLevelRange FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
+      findStageInfo.setString(1, inputDeathKey);
+
+      try (ResultSet currentRows = findStageInfo.executeQuery()) {
+        if (!currentRows.next()) {
+          throw new IllegalArgumentException("Missing drop stage");
+        }
+
+        if (currentNumber <= 0) {
+          currentNumber =
+              Math.max(1, currentRows.getInt(1) + (int) currentValue.number("DeltaLevel", 0L));
+        }
+
+        text = currentRows.getString(2);
+        currentText = currentRows.getString(3);
+      }
+    }
+
+    return new MonsterLootDao.LootStageContext(currentNumber, text, currentText);
+  }
+
+  static int readNativeLootRank(Connection connection, String localValue) throws Exception {
+    int localNumber;
+    try (PreparedStatement findMonsterLootRank =
+        connection.prepareStatement("SELECT wire_rank FROM monster_loot_rank WHERE rank=?")) {
+      findMonsterLootRank.setString(1, localValue);
+
+      try (ResultSet localRows = findMonsterLootRank.executeQuery()) {
+        if (!localRows.next()) {
+          throw new IllegalArgumentException("Missing native NPC rank");
+        }
+
+        localNumber = localRows.getInt(1);
+      }
+    }
+
+    return localNumber;
+  }
+
+  static QuestRulesDao.Value mapNamedNpcDefinition(
+      Connection connection, String npcDefinitionKey, Set<String> members, ResultSet rows)
+      throws Exception {
+    String text = rows.getString(1);
+    if (text != null && !text.isBlank()) {
+      QuestRulesDao.Value localValue = npcDefinition(connection, text, members);
+      if (localValue.empty()) {
+        throw new IllegalArgumentException("Missing named NPC base definition: " + text);
+      } else {
+        LinkedHashMap orderedLookup = new LinkedHashMap();
+        localValue
+            .children()
+            .forEach(inputValue -> orderedLookup.put(inputValue.name(), inputValue));
+        orderedLookup.put(
+            "Id", new QuestRulesDao.Value("Id", "wstring", npcDefinitionKey, List.of()));
+
+        for (int index = 2; index <= 3; index++) {
+          String currentText = rows.getString(index);
+          String localText = index == 2 ? "Rank" : "Ignorable";
+          if (currentText != null && !currentText.isBlank()) {
+            orderedLookup.put(
+                localText,
+                new QuestRulesDao.Value(
+                    localText, index == 2 ? "Rank" : "bool", currentText, List.of()));
+          }
+        }
+
+        return new QuestRulesDao.Value(
+            localValue.name(),
+            localValue.type(),
+            localValue.text(),
+            List.copyOf(orderedLookup.values()));
+      }
+    } else {
+      throw new IllegalArgumentException("Missing named NPC base reference: " + npcDefinitionKey);
+    }
+  }
+}
