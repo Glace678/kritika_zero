@@ -1765,7 +1765,7 @@ public class RecoveryRegression {
   }
 
   private static int verifyLuaAndNestedValues(String resourceRoot) throws Exception {
-    Class<?> calculator = Class.forName("org.jfzr.game.PlayerStatusCalculator");
+    Class<?> calculator = Class.forName("org.jfzr.game.StatusFormulaSource");
     Method strip = calculator.getDeclaredMethod("stripComments", String.class);
     strip.setAccessible(true);
     String text = "actor:SetInt(\"MaxHp\", 10) -- comment\nlocal a='a\\\"--b'\n--[=[x\ny]=]\n";

@@ -59,10 +59,10 @@ public final class WornOptionAudit {
         Double panel = published.values().get(key);
         if (snapshot == null || panel == null || !Float.isFinite(input)
             || Float.floatToRawIntBits(input) != Float.floatToRawIntBits(snapshot)
-            || !PlayerStatusCalculator.usesItemStatus(item, key)) {
+            || !StatusItemProjection.usesItemStatus(item, key)) {
           continue;
         }
-        double contribution = PlayerStatusCalculator.effectiveItemStatus(db, item, rank, key, input);
+        double contribution = StatusItemProjection.effectiveItemStatus(db, item, rank, key, input);
         result.add(new Entry(item.slot(), key, input, contribution, panel));
       }
     }
