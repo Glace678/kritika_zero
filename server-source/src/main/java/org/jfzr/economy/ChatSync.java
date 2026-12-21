@@ -115,6 +115,17 @@ public final class ChatSync {
       return 0;
     }
 
+    // The established scope, throttle and server-selected ownership checks above stay unchanged.
+    if (message.equals("/room") || message.startsWith("/room ")) {
+      var view = ctx.roomInvites().act(owner, message, stage -> !ctx.stageInfos().sectors(stage).isEmpty(), System.nanoTime());
+      Runnable deliver = () -> {
+        if (sender.characterId() != owner || !expected.equals(scope(sender))) return;
+        for (String row : view.chatLines()) out.send(sender, "ROOM", plain(row));
+      };
+      if (sender.channel().eventLoop().inEventLoop()) deliver.run();
+      else sender.channel().eventLoop().execute(deliver);
+      return 1;
+    }
     String display = plain(role.name());
     int scheduled = 0;
     for (var peer : ctx.sessions().byStage(Stage.GAME)) {

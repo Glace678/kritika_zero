@@ -31,6 +31,8 @@ ALLOWED = (
     "garden-display-owner.json",
     "replay-archive-proof.json",
     "build-guide-stock-proof.json",
+    "room-and-save-vault-proof.json",
+    "room-invite-card.png",
     "motion-room-proof.json",
     "motion-workshop.png",
     "p18-owned-motion-libraries.zip",

@@ -94,6 +94,13 @@ public final class GameContext implements AutoCloseable {
   private final CharacterProgressionDao progression;
   private final CharacterProgressDao progressDao;
   private final CharacterTutorialDao tutorialDao;
+  private final org.jfzr.feature.room.RoomInviteLobbyService roomInvites =
+      new org.jfzr.feature.room.RoomInviteLobbyService();
+
+  public org.jfzr.feature.room.RoomInviteLobbyService roomInvites() {
+    return roomInvites;
+  }
+
   private final StageLicenseDao stageLicenseDao;
   private final SessionManager sessions = new SessionManager();
   private final ReturneeExitObserver returneeExits;
