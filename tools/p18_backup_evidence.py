@@ -14,6 +14,7 @@ import tarfile
 RECEIPT_FIELDS = ("archive", "bytes", "heads", "manifest", "sha256", "manifest_sha256", "verified_utc")
 ALLOWED = (
     "data-only-install.json",
+    "guild-equipment-parity.json",
     "locales.json",
     "returnee-projection.json",
     "shader-cross-build.json",
