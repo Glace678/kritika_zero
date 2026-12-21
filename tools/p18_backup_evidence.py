@@ -26,6 +26,8 @@ ALLOWED = (
     "pet-original-observation.json",
     "pet-native-clock-proof.json",
     "quest-history-copy-proof.json",
+    "voice-viseme-reference.json",
+    "voice-viseme-workshop.png",
     "npc-stock-codex.json",
     "dojo-sparring-owner.json",
     "dojo-sparring-browser.json",
