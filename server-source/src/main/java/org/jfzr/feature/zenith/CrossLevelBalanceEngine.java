@@ -10,8 +10,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.Element;
@@ -58,7 +58,8 @@ public final class CrossLevelBalanceEngine {
   }
 
   public static CrossLevelBalanceEngine loadFromResourceRoot(Path resourceRoot) throws Exception {
-    Path xmlPath = resourceRoot.resolve("Common").resolve("Database").resolve("StageCorrectSettingInfo.xml");
+    Path xmlPath =
+        resourceRoot.resolve("Common").resolve("Database").resolve("StageCorrectSettingInfo.xml");
     if (!Files.isRegularFile(xmlPath)) {
       throw new IllegalArgumentException("Missing StageCorrectSettingInfo.xml: " + xmlPath);
     }
@@ -66,26 +67,62 @@ public final class CrossLevelBalanceEngine {
     factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
     factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
     var doc = factory.newDocumentBuilder().parse(xmlPath.toFile());
-    var listNode = (Element) doc.getElementsByTagName("StageCorrectSettingList").item(0);
+    var lists = doc.getElementsByTagName("StageCorrectSettingList");
+    if (lists.getLength() != 1)
+      throw new IllegalArgumentException("Expected one StageCorrectSettingList");
     Map<Integer, LevelCurve> parsed = new LinkedHashMap<>();
-    for (Node n = listNode.getFirstChild(); n != null; n = n.getNextSibling()) {
-      if (!(n instanceof Element pair) || !"item".equals(pair.getTagName())) {
-        continue;
-      }
+    for (Element pair : items((Element) lists.item(0))) {
       int level = Integer.parseInt(directAttr(pair, "key", "value"));
-      Element valArr = directChild(pair, "value");
-      Map<String, Double> f = new LinkedHashMap<>();
-      for (Node c = valArr.getFirstChild(); c != null; c = c.getNextSibling()) {
-        if (c instanceof Element e && "item".equals(e.getTagName())) {
-          f.put(directAttr(e, "key", "value"), Double.parseDouble(directAttr(e, "value", "value")));
-        }
-      }
-      parsed.put(level, toCurve(level, f));
+      if (level < MIN_LEVEL || level > MAX_LEVEL || parsed.containsKey(level))
+        throw new IllegalArgumentException("Invalid or duplicate curve level: " + level);
+      parsed.put(level, toCurve(level, fields(directChild(pair, "value"))));
     }
-    if (parsed.size() < 61) {
-      throw new IllegalStateException("Incomplete StageCorrectSettingInfo curves: " + parsed.size());
-    }
+    if (parsed.size() != MAX_LEVEL - MIN_LEVEL + 1)
+      throw new IllegalArgumentException("Missing level in " + MIN_LEVEL + ".." + MAX_LEVEL);
     return new CrossLevelBalanceEngine(parsed);
+  }
+
+  private static final Set<String> FIELD_NAMES =
+      Set.of(
+          "AttackPower",
+          "Armor",
+          "MaxHp",
+          "MaxMp",
+          "CriticalRating",
+          "CriticalDamageRatePlusToMonster",
+          "CriticalDamageRate",
+          "DamagePlus",
+          "DamagePlusRate",
+          "HitRating",
+          "EvadeRating",
+          "AttackSpeed",
+          "MoveSpeed");
+
+  private static java.util.List<Element> items(Element parent) {
+    var result = new java.util.ArrayList<Element>();
+    for (Node n = parent.getFirstChild(); n != null; n = n.getNextSibling()) {
+      if (n instanceof Element e && "item".equals(e.getTagName())) result.add(e);
+    }
+    return result;
+  }
+
+  private static final Set<String> DIVISORS =
+      Set.of(
+          "AttackPower", "Armor", "MaxHp", "MaxMp", "CriticalRating", "AttackSpeed", "MoveSpeed");
+
+  private static Map<String, Double> fields(Element value) {
+    Map<String, Double> result = new LinkedHashMap<>();
+    for (Element item : items(value)) {
+      String key = directAttr(item, "key", "value");
+      double number = Double.parseDouble(directAttr(item, "value", "value"));
+      if (!Double.isFinite(number)
+          || (DIVISORS.contains(key) && number <= 0)
+          || result.putIfAbsent(key, number) != null)
+        throw new IllegalArgumentException("Invalid or duplicate curve field: " + key);
+    }
+    if (!result.keySet().equals(FIELD_NAMES))
+      throw new IllegalArgumentException("Unexpected curve columns");
+    return result;
   }
 
   public int levelCount() {
@@ -99,9 +136,16 @@ public final class CrossLevelBalanceEngine {
 
   /** Scales one party member from originalLevel to anchorLevel using exact XML curve ratios. */
   public ScaledCombatStats scaleMember(
-      long characterId, int originalLevel, int anchorLevel,
-      double baseAtk, double baseArmor, double baseHp, double baseMp,
-      double baseCrit, double baseAtkSpd, double baseMoveSpd) {
+      long characterId,
+      int originalLevel,
+      int anchorLevel,
+      double baseAtk,
+      double baseArmor,
+      double baseHp,
+      double baseMp,
+      double baseCrit,
+      double baseAtkSpd,
+      double baseMoveSpd) {
     LevelCurve src = curveFor(originalLevel);
     LevelCurve dst = curveFor(anchorLevel);
     double atkRatio = Math.clamp(dst.attackPower() / src.attackPower(), 0.05, 35.0);
@@ -112,17 +156,36 @@ public final class CrossLevelBalanceEngine {
     double weight = Math.clamp(1.0 / Math.sqrt(Math.max(0.25, atkRatio)), 0.35, 1.50);
     boolean dropProtected = Math.abs(originalLevel - anchorLevel) >= 5;
     return new ScaledCombatStats(
-        characterId, originalLevel, Math.clamp(anchorLevel, MIN_LEVEL, MAX_LEVEL),
-        baseAtk * atkRatio, baseArmor * armRatio, baseHp * hpRatio, baseMp * mpRatio,
-        baseCrit * critRatio, baseAtkSpd * (dst.attackSpeed() / src.attackSpeed()),
-        baseMoveSpd * (dst.moveSpeed() / src.moveSpeed()), weight, dropProtected);
+        characterId,
+        originalLevel,
+        Math.clamp(anchorLevel, MIN_LEVEL, MAX_LEVEL),
+        baseAtk * atkRatio,
+        baseArmor * armRatio,
+        baseHp * hpRatio,
+        baseMp * mpRatio,
+        baseCrit * critRatio,
+        baseAtkSpd * (dst.attackSpeed() / src.attackSpeed()),
+        baseMoveSpd * (dst.moveSpeed() / src.moveSpeed()),
+        weight,
+        dropProtected);
   }
 
   private static LevelCurve toCurve(int lv, Map<String, Double> f) {
-    return new LevelCurve(lv, f.get("AttackPower"), f.get("Armor"), f.get("MaxHp"), f.get("MaxMp"),
-        f.get("CriticalRating"), f.get("CriticalDamageRatePlusToMonster"), f.get("CriticalDamageRate"),
-        f.get("DamagePlus"), f.get("DamagePlusRate"), f.get("HitRating"), f.get("EvadeRating"),
-        f.get("AttackSpeed"), f.get("MoveSpeed"));
+    return new LevelCurve(
+        lv,
+        f.get("AttackPower"),
+        f.get("Armor"),
+        f.get("MaxHp"),
+        f.get("MaxMp"),
+        f.get("CriticalRating"),
+        f.get("CriticalDamageRatePlusToMonster"),
+        f.get("CriticalDamageRate"),
+        f.get("DamagePlus"),
+        f.get("DamagePlusRate"),
+        f.get("HitRating"),
+        f.get("EvadeRating"),
+        f.get("AttackSpeed"),
+        f.get("MoveSpeed"));
   }
 
   private static Element directChild(Element parent, String tag) {

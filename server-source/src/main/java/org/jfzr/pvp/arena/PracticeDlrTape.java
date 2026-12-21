@@ -1,0 +1,61 @@
+package org.jfzr.pvp.arena;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.zip.CRC32;
+
+// DLR1 检错供已知本机来源使用，不是认证。投影只含匿名合成两席的走位和血量，不写真实角色。
+public record PracticeDlrTape(int first, int last, byte[] dlr, byte[] projection) {
+  public static final int TRACK_BYTES = 40;
+
+  static PracticeDlrTape capture(PracticeTimebox room, int frames) {
+    var p = PracticeDlrPlan.forWindow(room.tick(), frames);
+    if (p.base() < room.oldest()) throw new IllegalArgumentException("DLR1 warm-up not retained");
+    byte[] bytes = new byte[p.bytes()];
+    var out = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+    out.putInt(0x31524c44).putInt(p.bytes()).putInt(p.end()).putInt(p.count());
+    out.putInt(p.base()).putInt(p.history()).putInt(p.warm()).putInt(0);
+    for (int i = 0; i < p.history(); i++) {
+      room.snapshot(p.base() + i, bytes, out.position());
+      out.position(out.position() + DuelTimeline.BYTES);
+    }
+    var crc = new CRC32();
+    byte[] state = new byte[DuelTimeline.BYTES];
+    var track = ByteBuffer.allocate(frames * TRACK_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+    int first = p.end() - frames + 1;
+    for (int t = p.base() + p.history(); t <= p.end(); t++) {
+      DuelFrame row = room.row(t);
+      row.write(state, 0);
+      crc.reset();
+      crc.update(state);
+      out.putInt(row.left.state[DuelFrame.WORD]).putInt(row.right.state[DuelFrame.WORD]);
+      out.putInt((int) crc.getValue()).putLong(room.elapsed(t));
+      if (t >= first) project(track, row);
+    }
+    crc.reset();
+    crc.update(bytes, 0, 28);
+    crc.update(bytes, 32, bytes.length - 32);
+    out.putInt(28, (int) crc.getValue());
+    return new PracticeDlrTape(first, p.end(), bytes, track.array());
+  }
+
+  private static void project(ByteBuffer buffer, DuelFrame row) {
+    buffer
+        .putDouble(row.left.x)
+        .putDouble(row.left.z)
+        .putDouble(row.right.x)
+        .putDouble(row.right.z);
+    buffer.putInt(row.left.state[DuelFrame.HP]).putInt(row.right.state[DuelFrame.HP]);
+  }
+
+  public double[] at(int index) {
+    if (index < 0 || index > last - first)
+      throw new IllegalArgumentException("ghost frame outside its own recording");
+    var p =
+        ByteBuffer.wrap(projection, index * TRACK_BYTES, TRACK_BYTES)
+            .order(ByteOrder.LITTLE_ENDIAN);
+    return new double[] {
+      p.getDouble(), p.getDouble(), p.getDouble(), p.getDouble(), p.getInt(), p.getInt()
+    };
+  }
+}

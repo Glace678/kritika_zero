@@ -18,6 +18,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class ZenithPillarHub {
+  /** Optional data-only hint table. A hint never opens a gate or approves movement. */
+  public static org.jfzr.physics.StagePreloadHintService openStagePreloadHints(
+      java.nio.file.Path table, String sha256) throws Exception {
+    return org.jfzr.physics.StagePreloadHintService.load(table, sha256);
+  }
+
   private static final Logger log = LoggerFactory.getLogger(ZenithPillarHub.class);
   private static volatile ZenithPillarHub activeHub;
 
@@ -105,6 +111,11 @@ public final class ZenithPillarHub {
   public TownWeatherClockService townWeather() { return townWeather; }
   public AltSquadCompanionService altSquad() { return altSquad; }
   public BuildcraftSynergyService buildcraft() { return buildcraft; }
+  /** 打开机主指定且独立核验的原表攻略目录；中枢不持有玩家收藏或装备。 */
+  public static org.jfzr.feature.zenith.guides.StockBuildCatalog openRegisteredBuildBook(
+      Path file,String digest) throws java.io.IOException,java.sql.SQLException {
+    return new org.jfzr.feature.zenith.guides.StockBuildCatalog(file,digest);
+  }
   public DojoAndQolService dojoQol() { return dojoQol; }
   public TimeTravelBlackboxService blackbox() { return blackbox; }
   public CrossLevelBalanceEngine crossLevel() { return crossLevel; }

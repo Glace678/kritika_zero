@@ -1,0 +1,127 @@
+// 【模块职责】以原表和外部 SHA-256 打开只读攻略投影，提供职业、原表参考卡及验证入口。
+// 【上下游】生产 Java 主干和本机命令→此处；不挂接玩家角色库，不解包或打开游戏保护资源。
+// 【不变量】只读、不可变、单所有者连接；职业可用与仅 ID 存在是两件事。
+// 【修改指南】新表要有来源声明与原生数据类型；绝不拿显示名或套装引用当已确认物品定义。
+package org.jfzr.feature.zenith.guides;
+
+import java.io.*;
+import java.nio.file.*;
+import java.security.*;
+import java.sql.*;
+import java.util.*;
+import org.jfzr.admin.AdminSupport;
+
+public final class StockBuildCatalog implements AutoCloseable {
+  private final Connection db;
+
+  public StockBuildCatalog(Path source, String expected) throws IOException, SQLException {
+    if (Files.isSymbolicLink(source)
+        || !Files.isRegularFile(source)
+        || Files.size(source) > 32 * 1024 * 1024L
+        || !digest(source).equals(expected)) {
+      throw new IOException("private build catalog does not match separate SHA-256");
+    }
+    var opened =
+        DriverManager.getConnection(
+            "jdbc:sqlite:"
+                + source.toAbsolutePath().toUri().toASCIIString()
+                + "?mode=ro&immutable=1");
+    try (var init = opened.createStatement()) {
+      init.execute("PRAGMA trusted_schema=OFF");
+      init.execute("PRAGMA query_only=ON");
+      GuideDocument.require(
+          AdminSupport.scalar(opened, "PRAGMA application_id") == 0x50313842
+              && AdminSupport.scalar(opened, "PRAGMA user_version") == 1,
+          "not a P18 build catalog");
+      db = opened;
+    } catch (SQLException | RuntimeException e) {
+      opened.close();
+      throw e;
+    }
+  }
+
+  private static String digest(Path source) throws IOException {
+    try {
+      var d = MessageDigest.getInstance("SHA-256");
+      try (var in = new DigestInputStream(Files.newInputStream(source), d)) {
+        in.transferTo(OutputStream.nullOutputStream());
+      }
+      return HexFormat.of().formatHex(d.digest());
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException("JDK SHA-256 required", e);
+    }
+  }
+
+  public List<String> roles() throws SQLException {
+    return AdminSupport.rows(
+            db, "SELECT id FROM native_class GROUP BY id HAVING count(*)=1 ORDER BY id")
+        .stream()
+        .map(r -> (String) r.get("id"))
+        .toList();
+  }
+
+  public String preset(String role) throws SQLException {
+    var rows = AdminSupport.rows(db, "SELECT card FROM preset WHERE role=?", role);
+    GuideDocument.require(rows.size() == 1, "no original reference card for this class");
+    return (String) rows.get(0).get("card");
+  }
+
+  public GuideDocument verify(String selectedRole, String source) throws SQLException {
+    var g = GuideDocument.parse(db, source);
+    GuideDocument.require(g.role().equals(selectedRole), "guide belongs to a different class");
+    GuideDocument.require(
+        AdminSupport.scalar(db, "SELECT count(*) FROM native_class WHERE id=?", g.role()) == 1,
+        "unknown or ambiguous original class");
+    new NativeGuideVerifier(db, g.role()).verify(g.stages());
+    return g;
+  }
+
+  /** 导师只用明确登记、能在当前职业／等级学的技能；不推断 projectile 的分段倍率。 */
+  public org.jfzr.combat.SkillCast.Definition ability(String role, String id, int rank, int level)
+      throws SQLException {
+    var rows = AdminSupport.rows(db, "SELECT * FROM skill WHERE id=?", GuideDocument.safeId(id));
+    GuideDocument.require(rows.size() == 1, "unknown or ambiguous original skill");
+    var row = rows.getFirst();
+    GuideDocument.require(
+        AdminSupport.scalar(
+                db,
+                "SELECT count(*) FROM usable WHERE id=? AND src=? AND class_id=?",
+                id,
+                row.get("src"),
+                role)
+            > 0,
+        "skill not registered for this class");
+    int max = field(row, "max_rank").intValue();
+    GuideDocument.require(
+        rank >= 1 && rank <= max && level >= 1 && level <= 150, "invalid rank or level");
+    int minimum = field(row, "min_level").intValue();
+    if (rank > 1) {
+      minimum += (rank - 1) * field(row, "learn_interval").intValue();
+    }
+    GuideDocument.require(level >= minimum, "rank not available at this level");
+    return new org.jfzr.combat.SkillCast.Definition(
+        id,
+        max,
+        field(row, "hits").intValue(),
+        field(row, "power_rate").doubleValue(),
+        field(row, "power_growth").doubleValue(),
+        field(row, "mp").doubleValue(),
+        field(row, "cooldown").doubleValue(),
+        nativeAttr(row, "element"),
+        nativeAttr(row, "physical"));
+  }
+
+  private static Number field(Map<String, Object> row, String key) {
+    GuideDocument.require(row.get(key) instanceof Number, "missing native skill field: " + key);
+    return (Number) row.get(key);
+  }
+
+  private static String nativeAttr(Map<String, Object> row, String key) {
+    Object s = row.get(key);
+    return s == null ? "" : s.toString().toUpperCase(Locale.ROOT);
+  }
+
+  public void close() throws SQLException {
+    db.close();
+  }
+}

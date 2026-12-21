@@ -1,0 +1,55 @@
+// 【模块职责】只记录当前会话里正在展示的一个自有植物与上次召出时钟。
+// 【上下游】正常已选角色会话、已验证的植物槽与原表冷却；不写花园、库存或角色数据库。
+// 【不变量】新会话或切换角色不继承上个角色的显示状态；重复隐藏不会移除或奖励植物。
+// 【修改指南】此对象不分配植物和位置；无可靠位置时不假装游戏已自动按距离收回。
+package org.jfzr.feature;
+
+import java.util.Map;
+import java.util.WeakHashMap;
+import org.jfzr.session.Session;
+
+final class PlantViewSession {
+  private static final Map<Session, PlantViewSession> SCENES = new WeakHashMap<>();
+  private final long owner;
+  private long lastShowMs;
+  private boolean hasShown;
+  private int activeSlot = -1;
+  private String activeKind = "";
+
+  PlantViewSession(long owner) {
+    this.owner = owner;
+  }
+
+  static synchronized PlantViewSession forSession(Session session, long owner) {
+    PlantViewSession current = SCENES.get(session);
+    if (current == null || current.owner != owner) {
+      current = new PlantViewSession(owner);
+      SCENES.put(session, current);
+    }
+    return current;
+  }
+
+  synchronized void show(int slot, String kind, long nowMs, long cooldownMs) {
+    if (activeSlot == slot && activeKind.equals(kind)) {
+      return;
+    }
+    if (hasShown && (nowMs < lastShowMs || nowMs - lastShowMs < cooldownMs)) {
+      throw new IllegalArgumentException("plant summon is on cooldown");
+    }
+    activeSlot = slot;
+    activeKind = kind;
+    lastShowMs = nowMs;
+    hasShown = true;
+  }
+
+  synchronized void dismiss(int slot) {
+    if (activeSlot == slot) {
+      activeSlot = -1;
+      activeKind = "";
+    }
+  }
+
+  synchronized int displayedSlot() {
+    return activeSlot;
+  }
+}

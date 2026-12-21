@@ -1,0 +1,172 @@
+// 【模块职责】保管当前机主自选的私有攻略收藏、每职业置顶和本地喜欢；只接受经原表审核的攻略。
+// 【上下游】本地命令使用攻略目录与独立 SQLite；分享 KRB1 需要机主自行取出，不向别人推送。
+// 【不变量】不写装备、货币或技能；重复导入不改变编号／创建时间；喜欢不是全服人气或职业强度。
+// 【修改指南】新玩法先验原表关系，不能通过放宽验证凑出毕业套装或成本。
+package org.jfzr.feature.zenith;
+
+import static org.jfzr.feature.zenith.guides.GuideDocument.require;
+
+import java.io.*;
+import java.nio.file.*;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.*;
+import java.sql.*;
+import java.util.*;
+import org.jfzr.admin.AdminSupport;
+import org.jfzr.feature.zenith.guides.*;
+
+public final class CommunityBuildGuideService implements AutoCloseable {
+  private static final int APP = 0x50313847;
+  private final StockBuildCatalog stock;
+  private final Connection shelf;
+
+  public CommunityBuildGuideService(StockBuildCatalog stock, Path privateShelf)
+      throws IOException, SQLException {
+    this.stock = stock;
+    boolean existed = Files.exists(privateShelf, LinkOption.NOFOLLOW_LINKS);
+    if (!existed) {
+      createFile(privateShelf);
+    }
+    require(
+        !Files.isSymbolicLink(privateShelf) && Files.isRegularFile(privateShelf),
+        "regular private guide shelf required");
+    String url =
+        "jdbc:sqlite:" + privateShelf.toAbsolutePath().toUri().toASCIIString() + "?mode=rw";
+    var c = DriverManager.getConnection(url);
+    try (var s = c.createStatement()) {
+      s.execute("PRAGMA trusted_schema=OFF");
+      s.execute("PRAGMA foreign_keys=ON");
+      if (!existed) {
+        initialize(c);
+      }
+      require(
+          AdminSupport.scalar(c, "PRAGMA application_id") == APP
+              && AdminSupport.scalar(c, "PRAGMA user_version") == 1,
+          "not a private P18 guide collection");
+      shelf = c;
+    } catch (SQLException | RuntimeException e) {
+      c.close();
+      throw e;
+    }
+  }
+
+  private static void createFile(Path p) throws IOException {
+    if (p.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+      Files.createFile(
+          p, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+    } else {
+      Files.createFile(p);
+    }
+  }
+
+  private static void initialize(Connection connection) throws SQLException {
+    connection.setAutoCommit(false);
+    try (var s = connection.createStatement()) {
+      s.execute("PRAGMA application_id=" + APP);
+      s.execute("PRAGMA user_version=1");
+      s.execute(
+          "CREATE TABLE p18_community_builds(role TEXT,id TEXT,title TEXT,card TEXT,created INTEGER"
+              + " NOT NULL,liked INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(role,id))");
+      s.execute(
+          "CREATE TABLE p18_pinned_builds(role TEXT PRIMARY KEY,id TEXT NOT NULL,FOREIGN"
+              + " KEY(role,id) REFERENCES p18_community_builds(role,id))");
+      connection.commit();
+    } catch (SQLException e) {
+      connection.rollback();
+      throw e;
+    } finally {
+      connection.setAutoCommit(true);
+    }
+  }
+
+  public String importCode(String role, String code) throws IOException, SQLException {
+    return save(role, GuideShareCode.decode(code));
+  }
+
+  public String save(String role, String json) throws SQLException {
+    var card = stock.verify(role, json);
+    return put(id(card.canonical()), card);
+  }
+
+  private String put(String id, GuideDocument g) throws SQLException {
+    String data = g.canonical();
+    AdminSupport.update(
+        shelf,
+        "INSERT INTO p18_community_builds(role,id,title,card,created) VALUES(?,?,?,?,unixepoch())"
+            + " ON CONFLICT(role,id) DO NOTHING",
+        g.role(),
+        id,
+        g.title(),
+        data);
+    require(
+        stored(g.role(), id).equals(data), "guide reference collision; no existing entry changed");
+    return id;
+  }
+
+  private static String id(String canonical) {
+    try {
+      return "g" + AdminSupport.sha(canonical).substring(0, 20);
+    } catch (GeneralSecurityException e) {
+      throw new IllegalStateException("JDK SHA-256 required", e);
+    }
+  }
+
+  public String ensureReference(String role) throws SQLException {
+    return put("stock", stock.verify(role, stock.preset(role)));
+  }
+
+  private String stored(String role, String id) throws SQLException {
+    var r =
+        AdminSupport.rows(
+            shelf, "SELECT card FROM p18_community_builds WHERE role=? AND id=?", role, id);
+    require(r.size() == 1, "no guide in this role's private collection");
+    return (String) r.get(0).get("card");
+  }
+
+  public String current(String role) throws SQLException {
+    var rows = AdminSupport.rows(shelf, "SELECT id FROM p18_pinned_builds WHERE role=?", role);
+    return rows.isEmpty() ? "stock" : (String) rows.get(0).get("id");
+  }
+
+  public String pin(String role, String id) throws SQLException {
+    stored(role, id);
+    AdminSupport.update(
+        shelf,
+        "INSERT INTO p18_pinned_builds VALUES(?,?) ON CONFLICT(role) DO UPDATE SET id=excluded.id",
+        role,
+        id);
+    return id;
+  }
+
+  public boolean like(String role, String id, boolean liked) throws SQLException {
+    stored(role, id);
+    AdminSupport.update(
+        shelf,
+        "UPDATE p18_community_builds SET liked=? WHERE role=? AND id=?",
+        liked ? 1 : 0,
+        role,
+        id);
+    return liked;
+  }
+
+  public List<Map<String, Object>> list(String role) throws SQLException {
+    return AdminSupport.rows(
+        shelf,
+        "SELECT id,title,liked,id=? AS pinned FROM p18_community_builds WHERE role=? ORDER BY"
+            + " pinned DESC,liked DESC,title,id",
+        current(role),
+        role);
+  }
+
+  public String export(String role, String id) throws SQLException, IOException {
+    return GuideShareCode.encode(stored(role, id));
+  }
+
+  public GuideDocument read(String role, String id) throws SQLException {
+    return stock.verify(role, stored(role, id));
+  }
+
+  public void close() throws SQLException {
+    shelf.close();
+  }
+}

@@ -1,0 +1,318 @@
+// 【模块职责】建立副本进入会话并发布原版演员。
+// 【上游入口与下游输出】游戏会话分派器调用本域；使用原有消息、服务和存储接口。
+// 【线程模型与不变量】先建立运行归属再派生怪物与演员；不改技能窗。
+// 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
+package org.jfzr.handler;
+
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.game.DungeonEntry;
+import org.jfzr.game.StageBusinessFrames;
+import org.jfzr.game.StageLicenseSync;
+import org.jfzr.game.TutorialProgressSync;
+import org.jfzr.game.VillageReturnSync;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.ServerFrameCatalog;
+import org.jfzr.protocol.StartStagePacket;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+import org.jfzr.util.Hex;
+import static org.jfzr.handler.GameHandler.log;
+import static org.jfzr.handler.OpcodeCatalog.*;
+
+final class StageLifecycleRouter {
+  static void register(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
+    index.game("stage.reward", CombatActionRouter::onStageReward, OP_STAGE_REWARD);
+    index.game("stage.clear", CombatActionRouter::onStageClear, OP_STAGE_CLEAR);
+    index.game("stage.tower", (h, s, p) -> s.stageRoom().combat().claimTowerBuff(p.body()), OP_STAGE_TOWER);
+    index.game("stage.wave", CombatActionRouter::onRequestAdditionalNpcPop, OP_STAGE_WAVE);
+    index.game("stage.warp", StageSectorRouter::onEnterPopStageWarpGate, OP_STAGE_WARP);
+    index.game("stage.license", (h, s, p) -> StageLicenseSync.publish(h.ctx, s), OP_STAGE_LICENSE_67B6, OP_STAGE_LICENSE_A84E);
+    index.game("stage.enter", StageLifecycleRouter::onStageEnter, OP_STAGE_ENTER);
+    index.game("stage.gate", StageSectorRouter::onStepInWarpGate, OP_STAGE_GATE);
+    index.game("stage.destroy", CombatActionRouter::onDestroyActors, OP_STAGE_DESTROY);
+    index.game("stage.loaded", StageLoadRouter::onStageLoaded, OP_STAGE_LOAD_REPORT, OP_ACTORS_LOADED);
+    index.game("stage.return", TownServiceRouter::onReturnVillage, OP_RETURN_VILLAGE);
+    index.game("stage.restart", StageLifecycleRouter::onStageEnterMid, OP_STAGE_ENTER_MID);
+    index.game("stage.sector", StageSectorRouter::onChangeSector, OP_STAGE_SECTOR);
+    index.game("stage.load", StageLoadRouter::onStageLoadRequest, OP_STAGE_LOAD_REQUEST);
+  }
+
+  static void onStageEnterMid(GameHandler game, Session clientSession, Packet packet) {
+    StartStagePacket.Result request = StartStagePacket.parse(packet.body());
+    DungeonEntry.authorize(game.ctx, clientSession, request, accepted -> {
+      StageLicenseDao.Stage currentStage = accepted.stage();
+      var combat = clientSession.stageRoom().combat();
+      if (combat.hasTower()
+          && org.jfzr.combat.ChaosTower.ID.equals(currentStage.id())
+          && !request.restart()) {
+        return;
+      }
+
+      org.jfzr.combat.ChaosTower route =
+          org.jfzr.combat.ChaosTower.ID.equals(currentStage.id())
+              ? org.jfzr.combat.ChaosTower.create(
+                  game.ctx.database(),
+                  java.nio.file.Path.of(game.ctx.config().effectiveResourceRoot()),
+                  request.difficulty(),
+                  java.util.concurrent.ThreadLocalRandom.current())
+              : null;
+      RoleIdentityFrames.sendEnter151IfPending(game, clientSession);
+      boolean reset = prepareStageEntry(game, clientSession, currentStage, request, route);
+      if (reset) {
+        clientSession.stageRoom().transfers().resetRun(clientSession);
+        if (!clientSession.villageEntry()) {
+          clientSession.dungeonRunId(UUID.randomUUID().toString());
+          clientSession.dungeonRunStartedAtMillis(System.currentTimeMillis());
+        }
+
+        clientSession.sectorResetStage(clientSession.currentStage());
+        clientSession.stageRoom().combat().resetSectorClear();
+        log.info("[Game]   ★进入关卡 {} ⇒ 已重置清场/怪物 Serial 状态（段下发前）", clientSession.currentStage());
+      }
+      configureStageSector(game, clientSession, combat, route);
+      accepted.bindPractice(game.ctx, clientSession, request);
+      if (clientSession.villageEntry()) {
+        for (int number : game.ctx.stageInfos().sequence("village.data")) {
+          StagePresentationFrames.sendBusinessReference(game, clientSession, number);
+        }
+      } else {
+        StagePresentationFrames.sendStageData(game, clientSession, request, accepted);
+      }
+
+      log.info(
+          "[Game] stage data generated from current business state stage={} difficulty={}",
+          clientSession.currentStage(),
+          clientSession.dungeonDifficulty());
+    });
+  }
+
+  static boolean prepareStageEntry(GameHandler game,
+      Session clientSession,
+      StageLicenseDao.Stage currentStage,
+      StartStagePacket.Result request,
+      org.jfzr.combat.ChaosTower route) {
+    boolean firstEntry = request.firstEntry();
+    boolean tutorialASent = clientSession.tutorialASent();
+    boolean villageEntry = clientSession.villageEntry();
+    boolean usesGate = !request.gateName().isBlank();
+    boolean leavingVillage = villageEntry && "STAGE".equals(currentStage.type());
+    String previousStage = clientSession.currentStage();
+    String departureStage = villageEntry ? previousStage : null;
+    StageLicenseDao.ReturnPoint returnPoint =
+        leavingVillage ? VillageReturnSync.departure(clientSession) : null;
+    if ("STAGE".equals(currentStage.type())) {
+      clientSession.pendingVillageReturn(null);
+    }
+
+    clientSession.resetQuestActors();
+    clientSession.loadRound(0);
+    clientSession.identityFrameSent(false);
+    clientSession.tutorialASent(false);
+    clientSession.round1TailSent(false);
+    clientSession.postEnterSent(false);
+    clientSession.currentStage(currentStage.id());
+    clientSession.villageEntry("VILLAGE".equals(currentStage.type()));
+    if (clientSession.villageEntry()) {
+      clientSession.villageASent(false);
+      clientSession.villageCSent(false);
+    }
+    clientSession.dungeonDifficulty(request.difficulty());
+    clientSession.nextStageEntry(
+        tutorialASent && !villageEntry && !Objects.equals(previousStage, currentStage.id()));
+    if (!clientSession.villageEntry()
+        && (leavingVillage
+            || firstEntry
+            || request.restart()
+            || !Objects.equals(previousStage, currentStage.id()))) {
+      game.ctx
+          .stageLicenses()
+          .recordEntry(
+              (long) clientSession.characterId(),
+              currentStage.id(),
+              game.ctx.stageLicenses().difficulty(request.difficulty()),
+              departureStage,
+              returnPoint);
+    }
+
+    log.info(
+        "[dungeon-entry] selected stage={} difficulty={} first={} fromVillage={} gate={}"
+            + " previous={}",
+        new Object[] {
+          currentStage.id(),
+          request.difficulty(),
+          firstEntry,
+          villageEntry,
+          request.gateName(),
+          previousStage
+        });
+    return route != null
+        || leavingVillage
+        || firstEntry
+        || request.restart()
+        || !clientSession.currentStage().equals(clientSession.sectorResetStage());
+  }
+
+  static void configureStageSector(GameHandler game,
+      Session clientSession,
+      org.jfzr.protocol.StageCombatState combat,
+      org.jfzr.combat.ChaosTower route) {
+    combat.configureEntryTower(clientSession, route);
+    if (route != null) {
+      clientSession.clearedSectors().clear();
+      clientSession.clearWaveAckCounts();
+      clientSession.monsterDeathOpenedDoor(false);
+      clientSession.pendingSectorName(null);
+      clientSession.pendingSectorTail(null);
+      clientSession.pendingLoadEndBody(null);
+    }
+    combat.setCurrentSector(
+        clientSession,
+        route == null
+            ? game.ctx.stageInfos().startingSector(clientSession.currentStage())
+            : route.source().sector());
+    clientSession.combatBossSector(
+        route == null
+            ? game.ctx
+                .stageInfos()
+                .bossSector(clientSession.currentStage(), clientSession.combatSector())
+            : route.last());
+  }
+
+  static boolean sendTutorialASegment(GameHandler game, Session clientSession, String unusedActorName) {
+    if (clientSession.tutorialASent()) {
+      return false;
+    }
+    clientSession.tutorialASent(true);
+    CharacterDao.Character currentCharacter = CombatActionRouter.charOf(game, clientSession);
+    RoleIdentityFrames.sendIdentityFrame(game, clientSession, currentCharacter);
+    StageBusinessFrames stageBusinessFrames = new StageBusinessFrames(game.ctx);
+    var combat = clientSession.stageRoom().combat();
+    var tower = combat.hasTower() ? combat.tower() : null;
+    if (tower != null) {
+      for (Packet npc : tower.spawn(clientSession, false)) {
+        game.ctx.sendPacket(clientSession, npc);
+      }
+
+      game.ctx.sendPacket(clientSession, stageBusinessFrames.loadEnd(clientSession));
+      RoleEquipmentFrames.sendSetEquipment(game, clientSession, currentCharacter, "tower equipment");
+      return true;
+    }
+    int npcCount = sendStandardActors(game, clientSession, stageBusinessFrames);
+    RoleEquipmentFrames.sendSetEquipment(game, clientSession, currentCharacter, "stage actor equipment");
+    log.info(
+        "[Game] stage actor business packets: stage={} sector={} NPCs={}",
+        new Object[] {clientSession.currentStage(), clientSession.combatSector(), npcCount});
+    return true;
+  }
+
+  static int sendStandardActors(GameHandler game, Session clientSession, StageBusinessFrames frames) {
+    boolean fixedSent = false;
+    boolean baseSent = false;
+    boolean questSent = false;
+    boolean loadSent = false;
+    int count = 0;
+    for (int index : StagePresentationFrames.stageSegment(game, clientSession, "actor")) {
+      int opcode = ServerFrameCatalog.opcodeAt(index);
+      if (opcode == 38903 || opcode == 56143 || opcode == 5389) {
+        if (!questSent && !clientSession.combatBossSector()) {
+          publishActors(game, clientSession, frames.questTail(clientSession));
+        }
+        questSent = true;
+        continue;
+      }
+
+      // A load-end must never overtake a missing actor group, even on sparse schedules.
+      if ((opcode == 27988 || opcode == 40805) && !fixedSent) {
+        count += publishActors(game, clientSession, frames.fixedNpcs(clientSession));
+        fixedSent = true;
+      }
+      if ((opcode == 63236 || opcode == 40805) && !baseSent) {
+        count += publishActors(game, clientSession, frames.baseNpcs(clientSession));
+        baseSent = true;
+      }
+      if (opcode == 40805) {
+        game.ctx.sendPacket(clientSession, frames.loadEnd(clientSession));
+        loadSent = true;
+      } else if (opcode != 27988 && opcode != 63236) {
+        StagePresentationFrames.sendBusinessReference(game, clientSession, index);
+      }
+    }
+
+    if (!questSent && !clientSession.combatBossSector()) {
+      publishActors(game, clientSession, frames.questTail(clientSession));
+    }
+    if (!fixedSent) {
+      count += publishActors(game, clientSession, frames.fixedNpcs(clientSession));
+    }
+    if (!baseSent) {
+      count += publishActors(game, clientSession, frames.baseNpcs(clientSession));
+    }
+    if (!loadSent) {
+      game.ctx.sendPacket(clientSession, frames.loadEnd(clientSession));
+    }
+    return count;
+  }
+
+  static int publishActors(GameHandler game, Session clientSession, List<Packet> packets) {
+    int count = 0;
+    for (Packet actorPacket : packets) {
+      game.ctx.sendPacket(clientSession, actorPacket);
+      count++;
+    }
+    return count;
+  }
+
+  static void onStageEnter(GameHandler game, Session clientSession, Packet packet) {
+    log.info(
+        "[Game] \u2605StageEnter(\u8fdb\u5173) \u6536\u5230 body={} \u2192 \u56de 0xA425"
+            + " JoinVillage",
+        Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 40)));
+    CharacterDao.Character currentCharacter =
+        clientSession.characterId() > 0
+            ? game.ctx.characters().findById((long) clientSession.characterId())
+            : null;
+    if (currentCharacter == null) {
+      log.warn("[Game]   进关失败：session 无有效角色（characterId={}）", clientSession.characterId());
+    }
+
+    GameHandler.EntryRoute entryRoute = RoleSelection.resolveEntryRoute(game, currentCharacter);
+    String currentStage = entryRoute.stage();
+    String currentSector = entryRoute.sector();
+    if (entryRoute.village() && currentCharacter != null) {
+      try {
+        boolean currentState = game.ctx.tutorials().state(currentCharacter.id()).tutorialDone();
+        game.ctx.progress().recordVillageEnter(currentCharacter.id(), currentStage);
+        if (!currentState) {
+          TutorialProgressSync.publishCompletion(game.ctx, clientSession, currentCharacter.name());
+        }
+      } catch (RuntimeException runtimeException) {
+        log.warn(
+            "[Game]   \u8bb0\u5f55\u8fdb\u6751\u5931\u8d25: {}", runtimeException.getMessage());
+      }
+    }
+
+    clientSession.villageEntry(entryRoute.village());
+    clientSession.currentStage(currentStage);
+    log.info(
+        "[Game]   \u8fdb\u573a\u8def\u7ebf = {}\uff08stage={} sector={}\uff09",
+        new Object[] {
+          entryRoute.village() ? "\u8001\u89d2\u8272\u8fdb\u6751" : "\u6559\u7a0b\u5173",
+          currentStage,
+          currentSector
+        });
+    clientSession.entrySector(currentSector);
+    clientSession.enter151Pending(true);
+    log.info(
+        "[Game]   #151 0xA425 立即放行（官方时序：JoinVillage→124ms→StartStage）stage={} sector={}",
+        currentStage,
+        currentSector);
+    RoleIdentityFrames.sendEnter151IfPending(game, clientSession);
+  }
+}

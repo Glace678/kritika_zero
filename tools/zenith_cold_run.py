@@ -12,6 +12,7 @@ import sys
 import time
 
 from zenith_cold_inputs import confirm, external_inputs, materialize, original, recipe, require, reserve
+from zenith_cold_inputs import managed_sources
 from zenith_cold_plan import plan
 
 
@@ -66,18 +67,21 @@ def environment(temp):
     return env
 
 
-def invocation(step, roots):
+def invocation(step, roots, work):
     command = [str(resolve(step.command[0]))]
     for arg in step.command[1:]:
         if arg == "@pe-review":
             arg = str(roots["server"] / "tools/test_zenith_windows.py")
-        command.append(arg)
+        if arg.endswith(".sources") and step.label in {"launcher", "gm"}:
+            command.extend(str(path) for path in managed_sources((work / arg).resolve(strict=True)))
+        else:
+            command.append(arg)
     return command
 
 
 def launch(step, roots, work, log, temp):
     row = {"command": step.command, **available(work)}
-    command = invocation(step, roots)
+    command = invocation(step, roots, work)
     stdout = log / (step.label + ".out")
     stderr = log / (step.label + ".err")
     if step.output:

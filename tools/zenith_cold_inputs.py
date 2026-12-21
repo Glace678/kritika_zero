@@ -46,6 +46,20 @@ def gather(root, folder, patterns):
     return files
 
 
+def managed_sources(manifest):
+    """Manifest entries select source files only; never interpret them as compiler options."""
+    root = manifest.parent
+    entry = manifest.with_suffix(".cs").name
+    folder = {"KritikaLauncher.cs": "Launcher", "KritikaGM.cs": "GM"}[entry]
+    files = manifest.read_text(encoding="ascii").splitlines()
+    require(files and files[0] == entry and len(files) == len(set(files)), "managed source list")
+    for name in files[1:]:
+        item = Path(name)
+        require(item.parent == Path(folder) and item.suffix == ".cs", "managed source path")
+        require(item.stem.isascii() and item.stem.isidentifier(), "managed source name")
+    return [checked_file(root, name) for name in files]
+
+
 def recipe(roots):
     server = roots["server"]
     client = roots["client"]
@@ -56,8 +70,10 @@ def recipe(roots):
     local.update(gather(client, "zenith/physics", ["*.hpp", "*.h"]))
     local.update(gather(client, "zenith/optics", ["*.hlsl", "gles_pixels.py"]))
     local.update(gather(client, "native_runtime_bridge/camera_director", [*shared, "*.hlsl"]))
-    for name in ("kritika_test/tools/KritikaLauncher.cs", "gm_app/KritikaGM.cs"):
+    for name in ("kritika_test/tools/KritikaLauncher.sources", "gm_app/KritikaGM.sources"):
         local[name] = checked_file(client, name)
+        for path in managed_sources(local[name]):
+            local[path.relative_to(client).as_posix()] = path
     picked = {"server/" + k: p for k, p in only.items()}
     picked.update({"client/" + k: p for k, p in local.items()})
     return picked

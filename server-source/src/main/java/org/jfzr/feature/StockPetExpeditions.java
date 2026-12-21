@@ -1,0 +1,169 @@
+// 【模块职责】按 DBList 原位登记加载五区远征时长、魅力阈值、奖励权重与领取凭证配置。
+// 【上下游】既有单机业务可显式选择仅原版时钟；界面可预览条目，但此处永不发奖。
+// 【不变量】分钟换秒只做一次；保留原版微小权重舍入与缺省布尔，不推断 RNG 或角色魅力。
+// 【修改指南】不可把占位金币或代币写入本目录；改计时只影响新建和续派，不追改已存截止时间。
+package org.jfzr.feature;
+
+import static org.jfzr.feature.StockLifeXml.*;
+
+import java.math.BigDecimal;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.w3c.dom.Element;
+
+public final class StockPetExpeditions {
+  public static final String CLOCK = "kritika.phase18.petClockDigests";
+
+  public record Area(
+      int id, int durationMinutes, int needCharm, String rewardTable, String nameKey) {
+    public long seconds() {
+      return Math.multiplyExact(60L, durationMinutes);
+    }
+  }
+
+  public record Reward(
+      String item, int quantity, BigDecimal weight, Boolean special, Boolean shown) {}
+
+  public record Catalog(
+      Map<Integer, Area> areas,
+      Map<String, List<Reward>> rewards,
+      String specialClaimItem,
+      Map<String, Integer> claimCosts,
+      int repeatFactor) {
+    public Area area(int id) {
+      Area area = areas.get(id);
+      if (area == null) {
+        throw new IllegalArgumentException("unknown registered expedition area");
+      }
+      return area;
+    }
+  }
+
+  private record Cache(Path root, String hashes, Catalog value) {}
+
+  private static Cache current;
+
+  private StockPetExpeditions() {}
+
+  static synchronized Catalog selected(String root) {
+    String hashes = System.getProperty(CLOCK, "");
+    if (hashes.isEmpty()) {
+      return null;
+    }
+    Path base = Path.of(root).toAbsolutePath().normalize();
+    if (current != null && current.root.equals(base) && current.hashes.equals(hashes)) {
+      return current.value;
+    }
+    String[] pair = hashes.split(":", -1);
+    if (pair.length != 2) {
+      throw new IllegalArgumentException("provide registry:expedition SHA-256 pair");
+    }
+    try {
+      Catalog value = load(base, pair[0], pair[1]);
+      current = new Cache(base, hashes, value);
+      return value;
+    } catch (Exception failure) {
+      throw new IllegalArgumentException(
+          "Could not activate explicit original expedition clock", failure);
+    }
+  }
+
+  public static Catalog load(Path resources, String registryHash, String petHash) throws Exception {
+    Path database = resources.resolve("Common/Database");
+    Element registry = read(database, REG, registryHash);
+    Element link = child(child(registry, "DatabaseList"), "PetExplorationInfoPath");
+    if (!"resource".equals(link.getAttribute("type"))
+        || !"/Database/PetExplorationInfo.xml".equals(link.getAttribute("value"))) {
+      throw new IllegalArgumentException("canonical DBList registration missing");
+    }
+    Element rules = child(read(database, PET, petHash), "PetExplorationInfo");
+    if (!"Apple::Sdb::PetExplorationInfo".equals(rules.getAttribute("type"))) {
+      throw new IllegalArgumentException("unexpected native expedition type");
+    }
+    Map<String, List<Reward>> rewards = rewardTables(child(rules, "RewardTable"));
+    Map<Integer, Area> areas = areas(child(rules, "Areas"), rewards);
+    return new Catalog(
+        Map.copyOf(areas),
+        Map.copyOf(rewards),
+        field(rules, "ReceiveSpecialRewardNeedItem"),
+        costs(child(rules, "ReceiveSpecialRewardNeedItemCount")),
+        integer(rules, "RepeatFactor"));
+  }
+
+  private static int integer(Element e, String name) {
+    return Integer.parseInt(field(e, name));
+  }
+
+  private static Map<String, Integer> costs(Element rows) {
+    Map<String, Integer> result = new LinkedHashMap<>();
+    for (Element r : children(rows, "item")) {
+      if (result.put(field(r, "key"), integer(r, "value")) != null) {
+        throw new IllegalArgumentException("duplicate grade cost");
+      }
+    }
+    return Map.copyOf(result);
+  }
+
+  private static Map<Integer, Area> areas(Element rows, Map<String, List<Reward>> rewards) {
+    Map<Integer, Area> result = new LinkedHashMap<>();
+    for (Element pair : children(rows, "item")) {
+      int id = integer(pair, "key");
+      Element r = child(pair, "value");
+      if (!minuteUnit(child(r, "Duration"))) {
+        throw new IllegalArgumentException("native duration unit not established");
+      }
+      Area area =
+          new Area(
+              id,
+              integer(r, "Duration"),
+              integer(r, "NeedCharm"),
+              field(r, "RewardTableId"),
+              field(r, "Name"));
+      if (area.durationMinutes <= 0
+          || !rewards.containsKey(area.rewardTable)
+          || result.put(id, area) != null) {
+        throw new IllegalArgumentException("invalid native area/reward linkage");
+      }
+    }
+    return result;
+  }
+
+  private static Boolean flag(Element r, String key) {
+    List<Element> entries = children(r, key);
+    if (entries.isEmpty()) {
+      return null;
+    }
+    String value = field(r, key);
+    if (!"true".equals(value) && !"false".equals(value)) {
+      throw new IllegalArgumentException("invalid " + key);
+    }
+    return Boolean.valueOf(value);
+  }
+
+  private static Reward reward(Element r) {
+    BigDecimal weight = new BigDecimal(field(r, "Probability").strip());
+    int count = integer(r, "Count");
+    if (count <= 0 || weight.signum() < 0 || weight.compareTo(BigDecimal.ONE) > 0) {
+      throw new IllegalArgumentException("invalid exact reward row");
+    }
+    return new Reward(
+        field(r, "ItemId"), count, weight, flag(r, "IsSpecial"), flag(r, "IsShowing"));
+  }
+
+  private static Map<String, List<Reward>> rewardTables(Element tables) {
+    Map<String, List<Reward>> result = new LinkedHashMap<>();
+    for (Element pair : children(tables, "item")) {
+      var values = new ArrayList<Reward>();
+      for (Element r : children(child(pair, "value"), "item")) {
+        values.add(reward(r));
+      }
+      if (result.put(field(pair, "key"), List.copyOf(values)) != null) {
+        throw new IllegalArgumentException("duplicate reward table");
+      }
+    }
+    return result;
+  }
+}

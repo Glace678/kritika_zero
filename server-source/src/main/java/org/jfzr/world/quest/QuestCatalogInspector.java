@@ -15,6 +15,9 @@ public final class QuestCatalogInspector {
   private QuestCatalogInspector() {}
 
   public static void main(String[] arguments) throws Exception {
+    if (QuestXmlGraphExport.handle(arguments)) {
+      return;
+    }
     if (QuestTimelineConsole.handle(arguments, System.console(), System.out) || topology(arguments)) {
       return;
     }

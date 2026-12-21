@@ -1,0 +1,95 @@
+// 【模块职责】独立在临时 SQLite 运行真实任务 DAO，比较旧、新生产 JAR 的存储行为。
+// 【上游入口与下游输出】只接受尚不存在的临时数据库；输出一条稳定摘要。
+// 【线程模型与不变量】串行事务；失败发生在角色状态写入后，必须整体回滚。
+// 【安全修改指南】不连接游戏服，不读写真实玩家数据；不要将构造关卡当作原版任务实测。
+package org.jfzr.world.quest;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Statement;
+import java.util.List;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.QuestDao;
+import org.jfzr.data.dao.QuestRuntimeDao;
+
+public final class Phase18QuestDaoParity {
+  private static void need(boolean condition, String message) {
+    if (!condition) throw new AssertionError(message);
+  }
+
+  private static void schema(Statement sql) throws Exception {
+    sql.execute("CREATE TABLE character_quest(character_id INTEGER,quest_id TEXT,state TEXT,state_num INTEGER,"
+        + "source TEXT,progress TEXT,accepted_at TEXT,completed_at TEXT,updated_at TEXT,"
+        + "PRIMARY KEY(character_id,quest_id))");
+    sql.execute("CREATE TABLE character_quest_objective(character_id INTEGER,quest_id TEXT)");
+    sql.execute("CREATE TABLE character_quest_history(character_id INTEGER,quest_id TEXT,state TEXT,"
+        + "reward TEXT,accepted_at TEXT,completed_at TEXT,submitted_at TEXT,source TEXT,archived_at TEXT,"
+        + "PRIMARY KEY(character_id,quest_id))");
+    sql.execute("CREATE TABLE quest_rule_definition(quest_id TEXT PRIMARY KEY,category TEXT,level INTEGER,definition_xml TEXT)");
+    sql.execute("CREATE TABLE stage_difficulty_enum(name TEXT,wire_value INTEGER)");
+    sql.execute("INSERT INTO stage_difficulty_enum VALUES('TEST_MINIMUM',4)");
+    sql.execute("INSERT INTO quest_rule_definition VALUES('TEST','MAIN',1,"
+        + "'<item><CompleteCondition><MinimumDifficulty value=\"TEST_MINIMUM\"/></CompleteCondition></item>')");
+  }
+
+  private static void registered(QuestDao quests) {
+    need(quests.stateOrNull(7,"TEST") == null, "missing quest must remain null");
+    need(quests.markAvailableIfAbsent(7,"TEST",2,"test"), "first registration");
+    need(!quests.markAvailableIfAbsent(7,"TEST",2,"test"), "duplicate registration");
+    quests.upsert(7,"TEST","ACCEPTED",3,"test");
+    quests.upsert(8,"TEST","ACCEPTED",3,"test");
+    quests.setNotice(7,"TEST",true,1);
+    need(quests.noticeList(7).equals(List.of("TEST")), "original notice path");
+  }
+
+  private static void forcedRollback(Statement sql, QuestDao quests) throws Exception {
+    sql.execute("INSERT INTO character_quest_objective VALUES(7,'TEST'),(8,'TEST')");
+    sql.execute("CREATE TRIGGER refuse_delete BEFORE DELETE ON character_quest_objective "
+        + "WHEN old.character_id=7 BEGIN SELECT RAISE(ABORT,'phase18-test-rollback'); END");
+    try {
+      quests.giveUp(7,"TEST");
+      throw new AssertionError("failure was not returned");
+    } catch (IllegalStateException expected) {
+      Throwable cause = expected;
+      while (cause.getCause() != null) cause = cause.getCause();
+      need(cause.getMessage().contains("phase18-test-rollback"), "unexpected failure: " + cause);
+    }
+    need(quests.stateOf(7,"TEST").equals("ACCEPTED"), "failed delete rolled back state");
+    need(quests.noticeList(7).equals(List.of("TEST")), "failed delete rolled back notice");
+    sql.execute("DROP TRIGGER refuse_delete");
+    need(quests.giveUp(7,"TEST") && !quests.giveUp(7,"TEST"), "only first give-up may change state");
+    need(quests.stateOf(8,"TEST").equals("ACCEPTED"), "other role isolation");
+    try (var rows = sql.executeQuery("SELECT character_id FROM character_quest_objective ORDER BY 1")) {
+      need(rows.next() && rows.getLong(1)==8 && !rows.next(), "only target owner's objective removed");
+    }
+  }
+
+  private static void runtime(Database db, QuestDao quests) {
+    var runtime = new QuestRuntimeDao(db);
+    need(!runtime.hasStageIndex(), "default live path");
+    need(runtime.accept(7,"NO_QUEST").code().equals("UNKNOWN_QUEST"), "original rejection code");
+    need(!runtime.allowsDifficulty("NO_QUEST",8), "missing quest difficulty");
+    need(!runtime.allowsDifficulty("TEST",3) && runtime.allowsDifficulty("TEST",4), "difficulty boundary");
+    quests.archiveCompleted(7,"TEST","fixture-reward","fixture");
+    need(quests.stateOrNull(7,"TEST") == null, "completed row archived");
+    need(quests.completedHistory(7).equals(List.of("TEST")), "completion history");
+    need(quests.completedHistory(8).isEmpty(), "private owner history");
+  }
+
+  public static void main(String[] argv) throws Exception {
+    need(argv.length == 1, "one new temporary file");
+    Path file = Path.of(argv[0]).toAbsolutePath().normalize();
+    need(Files.notExists(file) && file.getParent().getFileName().toString().startsWith("phase18-quest-"),
+        "only a new file in a dedicated test directory");
+    try (var db = new Database(file.toString()); var connection = db.open();
+        var sql = connection.createStatement()) {
+      schema(sql);
+      var quests = new QuestDao(db);
+      registered(quests);
+      forcedRollback(sql,quests);
+      runtime(db,quests);
+    }
+    System.out.println("quest-parity=ok registration=1 duplicate=0 abort=restored notice=restored "
+        + "owner7=archived otherOwner=ACCEPTED minDifficulty=4 unknown=UNKNOWN_QUEST");
+  }
+}

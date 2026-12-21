@@ -42,7 +42,10 @@ public final class DuelTimeline {
   }
 
   private static boolean valid(int word) {
-    return (word & 3) != 3 && (word & 12) != 12 && ((word >>> 8) & 2047) <= 2000 && (word >>> 19) <= 100;
+    return (word & 3) != 3
+        && (word & 12) != 12
+        && ((word >>> 8) & 2047) <= 2000
+        && (word >>> 19) <= 100;
   }
 
   private DuelFrame slot(long tick) {
@@ -69,6 +72,25 @@ public final class DuelTimeline {
     DuelFrame frame = slot(current);
     left.observe(current, frame.left.state[EVENT]);
     right.observe(current, frame.right.state[EVENT]);
+  }
+
+  // 仅同包、自建双席练习时间轴可复制已生成的帧。没有外部快照反序列化入口。
+  void copyTrusted(long tick, DuelFrame dst) {
+    if (tick < 0 || tick > current || current - tick >= WINDOW)
+      throw new IllegalArgumentException("practice ring slot gone");
+    dst.copyTrusted(slot(tick));
+  }
+
+  void restoreTrusted(DuelFrame[] storage, long target) {
+    long first = Math.max(0, target - WINDOW + 1);
+    for (long tick = first; tick <= target; tick++) {
+      DuelFrame f = storage[(int) (tick % storage.length)];
+      if (f.tick != tick || f.left.uid != ring[0].left.uid || f.right.uid != ring[0].right.uid)
+        throw new IllegalArgumentException("missing earlier local practice context");
+    }
+    for (long tick = first; tick <= target; tick++)
+      slot(tick).copyTrusted(storage[(int) (tick % storage.length)]);
+    current = target;
   }
 
   public int snapshot(byte[] dst, int offset) {

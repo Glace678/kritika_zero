@@ -114,8 +114,8 @@ def classify_ordinary(opcode, native, scalar, structured, explicit, suppressed, 
     if structured is not None:
         return "structured absent-state shape; values require business review"
     if opcode == 7641 and native.endswith("::StageSystem::CreatePlayer"):
-        sender = (SRC / "java/org/jfzr/handler/GameHandler.java").read_text(encoding="utf-8")
-        if re.search(r"\bnew\s+Packet\(\s*7641\s*,", sender):
+        sender = (SRC / "java/org/jfzr/handler/RoleIdentityFrames.java").read_text(encoding="utf-8")
+        if re.search(r"\bnew\s+Packet\(\s*OpcodeCatalog\.F_CREATE_PLAYER_ACTOR\s*,", sender):
             return "dedicated actor-appearance sender outside the catalog"
     return "not classified; requires manual review"
 

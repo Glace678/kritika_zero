@@ -54,7 +54,7 @@ def managed():
         flags = ("mcs40-x86", "-target:winexe", "-optimize+", "-warnaserror", "-r:System.dll")
         extra = ("Windows.Forms", "Drawing", *other)
         libraries = ["-r:System." + item + ".dll" for item in extra]
-        yield Step(name, (*flags, *libraries, "-out:" + output, CLIENT + source + ".cs"), output)
+        yield Step(name, (*flags, *libraries, "-out:" + output, CLIENT + source + ".sources"), output)
     checks = (
         "python", "-B", "@pe-review", "--launcher", "KritikaLauncher.exe",
         "--gm", "KritikaGM.exe", "--bridge", "zenith_physics.dll",

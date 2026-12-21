@@ -1,0 +1,371 @@
+// 【模块职责】持有本房间怪物名册、待分类演员、死亡与退场记录。
+// 【上游入口与下游输出】从 StageRoom 的房间对象接入，继续使用原有协议、公式表和结算器。
+// 【线程模型与不变量】实时房间保留所有者事件循环；离线模式使用同一房间监视器，不以领域对象替代原锁。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更须核对房间所有权、重复帧与重置代次，不能预判玩家输入。
+package org.jfzr.protocol;
+
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.combat.NpcCombatStatsResolver;
+import org.jfzr.session.Session;
+import static org.jfzr.protocol.StageCombatState.log;
+
+final class StageMonsterRoster {
+  private final StageCombatState room;
+  final Map<Integer, String> namesBySerial = new ConcurrentHashMap<>();
+  final Map<Integer, String> pendingAlive = new ConcurrentHashMap<>();
+  final Map<Integer, Integer> registryIndex = new ConcurrentHashMap<>();
+  final Map<Integer, Boolean> destroyed = new ConcurrentHashMap<>();
+  final Map<Integer, Opponent> opponents = new java.util.HashMap<>();
+  final Map<Integer, Integer> baseSerials = new java.util.HashMap<>();
+  int nextBaseSerial = Integer.getInteger("jfzr.baseNpcSerialStart", 900000);
+  org.jfzr.world.stage.StageObjectPermit retiringScriptedActor;
+  /**
+   * Only an already-destroyed, same-room boss named by a native wave condition can start a new
+   * phase.
+   */
+  final java.util.Set<Integer> phaseStarted = new java.util.HashSet<>();
+
+  StageMonsterRoster(StageCombatState room) {
+    this.room = room;
+  }
+
+  record Opponent(String npcId, NpcCombatStatsResolver.Stats stats) {}
+
+  /** Repeated delivery in one sector is stable; a previous sector/run never regains its serials. */
+  int baseSerial(int popIndex) {
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      return allocateBaseSerial(popIndex);
+    }
+    synchronized (room) {
+      return allocateBaseSerial(popIndex);
+    }
+  }
+
+  int allocateBaseSerial(int popIndex) {
+    if (popIndex < 0) {
+      throw new IllegalArgumentException("negative PopInfo");
+    }
+
+    return baseSerials.computeIfAbsent(
+        popIndex,
+        ignored -> {
+          if (nextBaseSerial < 1 || nextBaseSerial >= 0x50000000) {
+            throw new IllegalStateException("Room serial range exhausted");
+          }
+
+          return nextBaseSerial++;
+        });
+  }
+
+  Map<Integer, String> monsterSerials() {
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      return Map.copyOf(namesBySerial);
+    }
+    synchronized (room) {
+      return Map.copyOf(namesBySerial);
+    }
+  }
+
+  void registerAlive(int serial, String npcId) {
+    if (destroyed.containsKey(serial) || room.sectors.classified.containsKey(serial)) {
+      return;
+    }
+
+    var kind = NpcClassifier.kindOf(npcId);
+    if (kind == NpcClassifier.Kind.UNKNOWN) {
+      pendingAlive.put(serial, npcId == null ? "" : npcId);
+      return;
+    }
+
+    if (classifySpawn(serial, kind)) {
+      log.info("[combat] 首次分类 serial={} npc={} 类型={}", serial, npcId, kind);
+    }
+  }
+
+  // Current live owner lane or detached battle monitor; reannouncements retain their serial.
+  boolean classifySpawn(int serial, NpcClassifier.Kind kind) {
+    pendingAlive.remove(serial);
+    if (room.sectors.classified.putIfAbsent(serial, kind) != null) {
+      return false;
+    }
+
+    room.sectors.kindCounts.merge(kind.name(), 1, Integer::sum);
+    if (kind == NpcClassifier.Kind.HOSTILE && !destroyed.containsKey(serial)) {
+      room.sectors.alive.put(serial, Boolean.TRUE);
+    }
+
+    return true;
+  }
+
+  int flushPendingAlive(Session clientSession) {
+    if (!room.detached) {
+      StageCombatCoordinator.requireLiveRoomOwner(room, clientSession);
+      return classifyPending(clientSession);
+    }
+    synchronized (room) {
+      return classifyPending(clientSession);
+    }
+  }
+
+  int classifyPending(Session clientSession) {
+    int registered = 0;
+    for (int serial : List.copyOf(pendingAlive.keySet())) {
+      var kind = NpcClassifier.kindOf(npcForSerial(clientSession, serial));
+      if (kind != NpcClassifier.Kind.UNKNOWN && classifySpawn(serial, kind)) {
+        registered++;
+      }
+    }
+
+    if (registered > 0) {
+      log.info("[combat] ★已回填 {} 只待判怪的分类（敌对存活={}）", registered, room.sectors.alive.size());
+    }
+
+    return registered;
+  }
+
+  String npcForSerial(Session clientSession, int inputNpcSerial) {
+    if (clientSession != null) {
+      return clientSession.questNpcId(inputNpcSerial);
+    } else {
+      Integer regionIndex = registryIndex.get(inputNpcSerial);
+      return regionIndex != null ? StageCombatWire.baseNpc(room.sectors.sectorOf(clientSession), regionIndex) : null;
+    }
+  }
+
+  /** Capture registered actors on their only writer lane, never from planned frames. */
+  StageCombatState.EntryRoster captureEntryRoster(Session session, long generation) {
+    StageCombatCoordinator.requireLiveRoomOwner(room, session);
+    if (room.detached || generation != room.sectors.entryGeneration) {
+      return null;
+    }
+    var actors = new java.util.HashMap<Integer, StageCombatState.EntryActor>();
+    for (int serial : namesBySerial.keySet()) {
+      var kind = room.sectors.classified.getOrDefault(serial, NpcClassifier.Kind.UNKNOWN);
+      actors.put(serial, new StageCombatState.EntryActor(session.questNpcId(serial), kind,
+          room.sectors.alive.containsKey(serial), destroyed.containsKey(serial)));
+    }
+    return new StageCombatState.EntryRoster(generation, actors);
+  }
+
+  /** 仅清理已到期的非战斗脚本对象；不置死亡标志、不产生任务、击杀、掉落、开门或结算回调。 */
+  boolean retireScriptedActor(Session owner, org.jfzr.world.stage.StageObjectPermit permit) {
+    if (!room.detached) {
+      if (owner == null || owner.channel() == null || !owner.channel().eventLoop().inEventLoop()
+          || owner.stageRoom().combat() != room) {
+        return false;
+      }
+      room.monsterHealth.requireOwner();
+      return retireOnWriter(owner, permit);
+    }
+    synchronized (room) {
+      return retireOnWriter(owner, permit);
+    }
+  }
+
+  boolean retireOnWriter(Session owner, org.jfzr.world.stage.StageObjectPermit permit) {
+    if (owner == null || permit == null || owner.stageRoom().combat() != room || room.formulas == null
+        || room.boundRun == null || !room.boundRun.equals(owner.dungeonRunId()) || owner.playerSerial() != room.playerSerial
+        || !java.util.Objects.equals(room.boundStage, owner.currentStage())
+        || room.boundDifficulty != owner.dungeonDifficulty() || !permit.authorizes(owner)) {
+      return false;
+    }
+    room.monsterHealth.requireOwner();
+    int serial = permit.serial();
+    if (serial == room.playerSerial || serial == room.settlement.read().bossSerial() || owner.isTrialMentor(serial)
+        || !permit.npc().equals(owner.questNpcId(serial)) || destroyed.containsKey(serial)
+        || opponents.containsKey(serial) || room.sectors.alive.containsKey(serial) || pendingAlive.containsKey(serial)
+        || !namesBySerial.containsKey(serial) || !unlinkScriptedActor(owner, permit)) {
+      return false;
+    }
+    namesBySerial.remove(serial);
+    registryIndex.remove(serial);
+    room.monsterHealth.retire(serial);
+    room.toughness.remove(serial);
+    room.physics.remove(serial);
+    return true;
+  }
+
+  boolean unlinkScriptedActor(Session owner, org.jfzr.world.stage.StageObjectPermit permit) {
+    if (retiringScriptedActor != null) {
+      return false;
+    }
+    retiringScriptedActor = permit;
+    try {
+      return owner.expireScriptObject(permit);
+    } finally {
+      retiringScriptedActor = null;
+    }
+  }
+
+  /** Session consumes only a checked, synchronous retirement, never a bare timer token. */
+  boolean consumeScriptedRetirement(Session owner, org.jfzr.world.stage.StageObjectPermit permit) {
+    if (permit == null || owner == null || owner.channel() == null || !owner.channel().eventLoop().inEventLoop()
+        || owner.stageRoom().combat() != room) {
+      return false;
+    }
+    room.monsterHealth.requireOwner();
+    if (retiringScriptedActor != permit) {
+      return false;
+    }
+    retiringScriptedActor = null;
+    return true;
+  }
+
+  /** 同一场景中独立序号的零血死亡；不消耗任务、经验或掉落队列，不接收视觉销毁代替死亡。 */
+  Map<String, Integer> defeatedWaveNpcCounts(Session clientSession) {
+    if (!room.detached) {
+      StageCombatCoordinator.requireLiveRoomOwner(room, clientSession);
+      return readDefeatedWaveNpcCounts(clientSession);
+    }
+    synchronized (room) {
+      return readDefeatedWaveNpcCounts(clientSession);
+    }
+  }
+
+  Map<String, Integer> readDefeatedWaveNpcCounts(Session clientSession) {
+    if (clientSession == null || clientSession.stageRoom().combat() != room || room.formulas == null
+        || room.boundRun == null || !room.boundRun.equals(clientSession.dungeonRunId())
+        || !java.util.Objects.equals(room.boundStage, clientSession.currentStage())
+        || room.boundDifficulty != clientSession.dungeonDifficulty()) {
+      return Map.of();
+    }
+    var counts = new java.util.HashMap<String, Integer>();
+    for (var serial : destroyed.keySet()) {
+      if (namesBySerial.containsKey(serial) && monsterHp(serial) == 0d) {
+        String npc = clientSession.questNpcId(serial);
+        if (npc != null && !npc.isBlank()) {
+          counts.merge(npc, 1, Integer::sum);
+        }
+      }
+    }
+    return Map.copyOf(counts);
+  }
+
+  int pendingAliveCount() {
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      return pendingAlive.size();
+    }
+    synchronized (room) {
+      return pendingAlive.size();
+    }
+  }
+
+  /** Remaining HP is scoped to the currently loaded sector, not to the login session. */
+  double monsterHp(int serial) {
+    if (!room.detached) {
+      return room.monsterHealth.remaining(serial);
+    }
+    synchronized (room) {
+      return room.monsterHealth.remaining(serial);
+    }
+  }
+
+  void monsterHp(int serial, double hp) {
+    if (!room.detached) {
+      room.monsterHealth.setRemaining(serial, hp);
+      return;
+    }
+    synchronized (room) {
+      room.monsterHealth.setRemaining(serial, hp);
+    }
+  }
+
+  void clearMonsterHp() {
+    if (!room.detached) {
+      room.monsterHealth.clearRemaining();
+      return;
+    }
+    synchronized (room) {
+      room.monsterHealth.clearRemaining();
+    }
+  }
+
+  double monsterMaxHp(int serial) {
+    if (!room.detached) {
+      return room.monsterHealth.maximum(serial);
+    }
+    synchronized (room) {
+      return room.monsterHealth.maximum(serial);
+    }
+  }
+
+  int[] aliveSerials() {
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      return readAliveSerials();
+    }
+    synchronized (room) {
+      return readAliveSerials();
+    }
+  }
+
+  int[] readAliveSerials() {
+    if (room.sectors.alive.isEmpty()) {
+      return new int[0];
+    } else {
+      int[] actorSerials = new int[room.sectors.alive.size()];
+      int writeIndex = 0;
+
+      for (Integer aliveSerial : room.sectors.alive.keySet()) {
+        actorSerials[writeIndex++] = aliveSerial;
+      }
+
+      return actorSerials;
+    }
+  }
+
+  void markDestroyed(int[] actorSerials) {
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      markVisualCleanup(actorSerials);
+      return;
+    }
+    synchronized (room) {
+      markVisualCleanup(actorSerials);
+    }
+  }
+
+  void markVisualCleanup(int[] actorSerials) {
+    if (actorSerials != null) {
+      for (int actorSerial : actorSerials) {
+        room.sectors.alive.remove(actorSerial);
+        destroyed.put(actorSerial, Boolean.TRUE);
+      }
+    }
+  }
+
+  void onNativeBossReplacement(int serial, String triggerNpcId) {
+    if (triggerNpcId == null
+        || triggerNpcId.isBlank()
+        || serial <= 0
+        || phaseStarted.contains(serial)) {
+      return;
+    }
+
+    var next = opponents.get(serial);
+    if (next == null
+        || !"BOSS".equals(next.stats().actor().rank())
+        || destroyed.containsKey(serial)) {
+      return;
+    }
+
+    // MONSTER_SERIALS contains "frame#..." display markers, not authoritative SDB identities.
+    for (var entry : opponents.entrySet()) {
+      int prior = entry.getKey();
+      var prev = entry.getValue();
+      if (prior != serial
+          && triggerNpcId.equals(prev.npcId())
+          && Boolean.TRUE.equals(destroyed.get(prior))
+          && "BOSS".equals(prev.stats().actor().rank())) {
+        phaseStarted.add(serial);
+        room.toughness.phase(serial, System.nanoTime());
+        return;
+      }
+    }
+  }
+}

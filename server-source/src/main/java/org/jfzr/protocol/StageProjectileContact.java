@@ -1,0 +1,300 @@
+// 【模块职责】根据已登记目标和技能处理命中、受击与状态差值。
+// 【上游入口与下游输出】从 StageRoom 的房间对象接入，继续使用原有协议、公式表和结算器。
+// 【线程模型与不变量】实时房间保留所有者事件循环；离线模式使用同一房间监视器，不以领域对象替代原锁。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更须核对房间所有权、重复帧与重置代次，不能预判玩家输入。
+package org.jfzr.protocol;
+
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.BiConsumer;
+import org.jfzr.combat.DamageFormulaEngine;
+import org.jfzr.combat.NpcCombatStatsResolver;
+import org.jfzr.session.Session;
+import static org.jfzr.protocol.StageCombatState.log;
+
+final class StageProjectileContact {
+  static int onHitReport(StageCombatState room,
+      Session clientSession, byte[] payload, BiConsumer<Integer, byte[]> sendPacket) {
+    if (!StageCombatState.ENABLED) {
+      log.info(
+          "[combat] 0xA6B8"
+              + " \u547d\u4e2d\u4e0a\u62a5\uff08\u6218\u6597\u5e94\u7b54\u5df2\u5173\u95ed\uff09len={}",
+          payload == null ? 0 : payload.length);
+      return 0;
+    }
+    if (payload == null || payload.length < 12) {
+      log.info(
+          "[combat] 0xA6B8 len={} \u8fc7\u77ed\uff0c\u5ffd\u7565",
+          payload == null ? 0 : payload.length);
+      return 0;
+    }
+    int reportId = StageCombatWire.readU32(payload, 0);
+    if (reportId != 960267203) {
+      log.info(
+          "[combat] 0xA6B8 \u9b54\u6570=0x{} \u2260 0x{} \u21d2 \u53ea\u8bb0\u5f55",
+          Integer.toHexString(reportId),
+          Integer.toHexString(960267203));
+      return 0;
+    }
+    int claimedHits = StageCombatWire.readU32(payload, 4);
+    int availableHits = (payload.length - 8 - 3) / 109;
+    int hitCount = Math.min(claimedHits, Math.max(0, availableHits));
+    log.info(
+        "[combat] \u26050xA6B8 RequestProjectileHit count={} \u53ef\u89e3\u6790={} len={}",
+        new Object[] {claimedHits, hitCount, payload.length});
+    room.monsterHealth.requireOwner();
+    int appliedHits = 0;
+
+    for (int hitIndex = 0; hitIndex < hitCount; hitIndex++) {
+      if (applyProjectileContact(room, clientSession, payload, 8 + hitIndex * 109, sendPacket)) {
+        appliedHits++;
+      }
+    }
+    return appliedHits;
+  }
+
+  static boolean applyProjectileContact(StageCombatState room,
+      Session clientSession,
+      byte[] payload,
+      int hitOffset,
+      BiConsumer<Integer, byte[]> sendPacket) {
+    int targetSerial = StageCombatWire.readU32(payload, hitOffset + 8);
+    int attackerSerial = StageCombatWire.readU32(payload, hitOffset + 12);
+    // Projectiles can request a contact, never choose the damage, critical or back-attack
+    // bonus.
+    if (clientSession == null
+        || clientSession.villageEntry()
+        || room.damageEngine == null
+        || targetSerial == attackerSerial) {
+      return false;
+    }
+
+    boolean fromPlayer = attackerSerial == clientSession.playerSerial(),
+        toPlayer = targetSerial == clientSession.playerSerial();
+    if (fromPlayer == toPlayer) {
+      return false;
+    }
+
+    int npcSerial = fromPlayer ? targetSerial : attackerSerial;
+    var opponent = room.roster.opponents.get(npcSerial);
+    if (opponent == null
+        || room.roster.destroyed.containsKey(npcSerial)
+        || room.roster.monsterHp(npcSerial) == 0
+        || clientSession.combatPlayerHp() == 0) {
+      return false;
+    }
+
+    var npc = opponent.stats();
+    if (!fromPlayer && npc.actor().stats().getOrDefault("AttackPower", 0d) <= 0) {
+      return false;
+    }
+
+    long now = System.nanoTime();
+    var stats = room.modifiers.apply(StageCombatCoordinator.panel(room, clientSession, now), now);
+    if (!Double.isFinite(stats.getOrDefault("AttackPower", 0d))
+        || stats.getOrDefault("AttackPower", 0d) <= 0) {
+      return false;
+    }
+
+    var player = new DamageFormulaEngine.Actor(room.roleLevel, true, "PLAYER", stats);
+    var rng = ThreadLocalRandom.current();
+    var target = fromPlayer ? npc.actor() : player;
+    if (!room.damageEngine.canContact(
+        target.stats().getOrDefault("Unhitable", 0d) > 0 ? "UNHITABLE" : "",
+        target.stats().getOrDefault("Airborne", 0d) > 0 ? "AIR" : "STAND",
+        "",
+        "ALL",
+        "")) {
+      return false;
+    }
+
+    return applyValidatedProjectileContact(room,
+        clientSession,
+        sendPacket,
+        targetSerial,
+        attackerSerial,
+        fromPlayer,
+        npcSerial,
+        npc,
+        player,
+        target,
+        rng,
+        now);
+  }
+
+  static boolean applyValidatedProjectileContact(StageCombatState room,
+      Session clientSession,
+      BiConsumer<Integer, byte[]> sendPacket,
+      int targetSerial,
+      int attackerSerial,
+      boolean fromPlayer,
+      int npcSerial,
+      NpcCombatStatsResolver.Stats npc,
+      DamageFormulaEngine.Actor player,
+      DamageFormulaEngine.Actor target,
+      ThreadLocalRandom rng,
+      long now) {
+    var skill = fromPlayer ? room.casts.take(now) : null;
+    boolean back = fromPlayer && room.geometry.behind(npcSerial, now);
+    var attack = projectileAttack(room, npcSerial, npc, skill, back, now);
+    double authoritativeDamage =
+        room.damageEngine
+            .roll(
+                fromPlayer ? player : npc.actor(),
+                fromPlayer ? npc.actor() : player,
+                attack,
+                rng.nextDouble(),
+                rng.nextDouble())
+            .amount();
+    // 新公式已把破韧并入战术区，绝不再乘一次老脆弱系数。
+    double adjustment = 1;
+    if (fromPlayer && !room.damageEngine.usesZenith()) {
+      adjustment = room.toughness.multiplier(npcSerial, now);
+    }
+    if (fromPlayer) {
+      authoritativeDamage *= adjustment;
+    }
+
+    if (fromPlayer && room.soloRaid != null && "BOSS".equals(npc.actor().rank())) {
+      double ratio = room.roster.monsterHp(npcSerial) / (double) npc.maxHp();
+      double bonus =
+          room.soloRaid.phaseSupport(
+              Math.clamp(ratio, 0, 1),
+              Math.max(0, System.nanoTime() - room.raidStarted) / 1_000_000_000L);
+      authoritativeDamage *= bonus;
+      adjustment *= bonus;
+    }
+    if (!projectileDamageAllowed(room,
+        clientSession,
+        fromPlayer ? player : npc.actor(),
+        target,
+        attack,
+        adjustment,
+        authoritativeDamage)) {
+      return false;
+    }
+    return finishProjectileContact(room,
+        clientSession,
+        sendPacket,
+        targetSerial,
+        attackerSerial,
+        fromPlayer,
+        npcSerial,
+        skill,
+        back,
+        now,
+        authoritativeDamage);
+  }
+
+  static DamageFormulaEngine.Attack projectileAttack(StageCombatState room,
+      int npcSerial,
+      NpcCombatStatsResolver.Stats npc,
+      org.jfzr.combat.SkillCast.Contact skill,
+      boolean back,
+      long now) {
+    return new DamageFormulaEngine.Attack(
+        skill == null ? 1 : skill.rate(),
+        back,
+        false,
+        skill == null ? "" : skill.element(),
+        skill == null ? "" : skill.physical(),
+        room.toughness.armored(npcSerial, now, npc.actor().stats().getOrDefault("SuperArmor", 0d) > 0),
+        npc.actor().stats().getOrDefault("CounterWindow", 0d) > 0,
+        false,
+        room.damageEngine.usesZenith() && isBroken(room, npcSerial, now));
+  }
+
+  static boolean isBroken(StageCombatState room, int npcSerial, long now) {
+    var gauge = room.toughness.snapshot(npcSerial, now);
+    return gauge != null && gauge.broken();
+  }
+
+  static boolean projectileDamageAllowed(StageCombatState room,
+      Session clientSession,
+      DamageFormulaEngine.Actor attacker,
+      DamageFormulaEngine.Actor target,
+      DamageFormulaEngine.Attack attack,
+      double adjustment,
+      double authoritativeDamage) {
+    if (!StageCombatState.CHECK_DAMAGE || room.combatDb == null || clientSession.characterId() <= 0) {
+      return true;
+    }
+    var ceiling =
+        org.jfzr.fairplay.CombatConsistencyValidator.ceiling(
+            room.damageEngine, attacker, target, attack, adjustment);
+    var event = org.jfzr.fairplay.CombatConsistencyValidator.damage(authoritativeDamage, ceiling);
+    if (!event.allowedEvent()) {
+      long owner = clientSession.characterId();
+      var policy =
+          new org.jfzr.fairplay.FairPlayEnforcementEngine.Policy(
+              org.jfzr.admin.ServerTuning.factor(room.combatDb, "observe"),
+              org.jfzr.admin.ServerTuning.factor(room.combatDb, "correct"),
+              org.jfzr.admin.ServerTuning.factor(room.combatDb, "quarantine"),
+              org.jfzr.admin.ServerTuning.factor(room.combatDb, "suspend"),
+              30000);
+      var scorer =
+          room.integrity.computeIfAbsent(
+              owner, unused -> new org.jfzr.fairplay.FairPlayEnforcementEngine(policy));
+      scorer.configure(policy);
+      var decision = scorer.assess(owner, Math.max(0, System.nanoTime() / 1_000_000L), event);
+      boolean enforce =
+          Boolean.getBoolean("jfzr.p9.fairplayEnforce")
+              && org.jfzr.admin.ServerTuning.factor(room.combatDb, "enforce") >= 0.5;
+      try {
+        long banId =
+            org.jfzr.fairplay.FairPlayBanStore.enforceDecision(
+                room.combatDb, null, decision, clientSession.account(), "", enforce);
+        if (banId > 0 && clientSession.channel() != null) {
+          clientSession.channel().close();
+        }
+
+      } catch (Exception ignored) {
+        org.jfzr.fairplay.SessionObservations.add(room.combatDb, decision);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  static boolean finishProjectileContact(StageCombatState room,
+      Session clientSession,
+      BiConsumer<Integer, byte[]> sendPacket,
+      int targetSerial,
+      int attackerSerial,
+      boolean fromPlayer,
+      int npcSerial,
+      org.jfzr.combat.SkillCast.Contact skill,
+      boolean back,
+      long now,
+      double authoritativeDamage) {
+    double hpBefore = clientSession.combatPlayerHp();
+    double remainingHealth =
+        StageTargetDamage.damageTarget(room, clientSession, targetSerial, attackerSerial, authoritativeDamage);
+    if (!(remainingHealth < 0.0)) {
+      if (fromPlayer) {
+        room.toughness.accepted(npcSerial, skill, authoritativeDamage, back, now);
+      }
+
+      if (fromPlayer && remainingHealth == 0) {
+        room.toughness.remove(npcSerial);
+      }
+
+      byte[] healthReply =
+          StageCombatWire.buildChangeHpResult(targetSerial, remainingHealth, true, StageCombatState.SHOW_UI, attackerSerial);
+      sendPacket.accept(59254, healthReply);
+      org.jfzr.practice.zenith.PracticeContacts.delivered(
+          clientSession, fromPlayer, skill, now, authoritativeDamage, remainingHealth);
+      if (targetSerial == clientSession.playerSerial() && hpBefore != 0 && remainingHealth == 0.0) {
+        sendPacket.accept(ReviveCodec.PLAYER_DEAD, ReviveCodec.dead(targetSerial));
+      }
+
+      return true;
+    }
+    return false;
+  }
+
+  static int onPlayerStatusDelta(StageCombatState room,
+      Session clientSession, String reason, BiConsumer<Integer, byte[]> sendPacket) {
+    log.info("[combat] {} 上报（状态变化，非受击）⇒ 不扣血、不下发", reason);
+    return 0;
+  }
+}

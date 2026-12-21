@@ -6,8 +6,7 @@
  */
 package org.jfzr.feature.zenith;
 
-import java.io.StringReader;
-import java.nio.charset.StandardCharsets;
+import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -19,7 +18,6 @@ import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
-import org.xml.sax.InputSource;
 
 public final class ReturneeWishlistService {
   public static final int DEFAULT_PITY_THRESHOLD = 10;
@@ -45,11 +43,11 @@ public final class ReturneeWishlistService {
       throw new IllegalArgumentException("Missing ReturneeInfo.xml: " + xmlPath);
     }
     byte[] raw = Files.readAllBytes(xmlPath);
-    String text = decodeXml(raw).replace("<<!--", "<!--");
+    byte[] view = ReturneeStockXml.forParser(raw);
     var factory = DocumentBuilderFactory.newInstance();
     factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
     factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-    var doc = factory.newDocumentBuilder().parse(new InputSource(new StringReader(text)));
+    var doc = factory.newDocumentBuilder().parse(new ByteArrayInputStream(view));
     var root = (Element) doc.getElementsByTagName("ReturneeInfo").item(0);
     boolean enabled = Boolean.parseBoolean(attr(root, "IsEnableReturneeSystem"));
     double expBonus = Double.parseDouble(attr(root, "ExpBonusRateForReturnee"));
@@ -178,17 +176,5 @@ public final class ReturneeWishlistService {
 
   private static String attr(Element parent, String tag) {
     return child(parent, tag).getAttribute("value");
-  }
-
-  private static String decodeXml(byte[] raw) {
-    if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xFE) {
-      return new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16LE);
-    }
-    if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFE && (raw[1] & 0xFF) == 0xFF) {
-      return new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16BE);
-    }
-    int off = (raw.length >= 3 && (raw[0] & 0xFF) == 0xEF
-        && (raw[1] & 0xFF) == 0xBB && (raw[2] & 0xFF) == 0xBF) ? 3 : 0;
-    return new String(raw, off, raw.length - off, StandardCharsets.UTF_8);
   }
 }
