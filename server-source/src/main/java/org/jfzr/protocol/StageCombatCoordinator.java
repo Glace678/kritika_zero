@@ -9,14 +9,13 @@ import org.jfzr.data.Database;
 import org.jfzr.session.Session;
 
 final class StageCombatCoordinator {
-  static void observeMotion(StageCombatState room, Session clientSession, Packet packet) {
+  static org.jfzr.physics.Vec observeMotion(StageCombatState room, Session clientSession, Packet packet) {
     if (!room.detached) {
       requireLiveRoomOwner(room, clientSession);
-      recordMotion(room, clientSession, packet);
-      return;
+      return recordMotion(room, clientSession, packet);
     }
     synchronized (room) {
-      recordMotion(room, clientSession, packet);
+      return recordMotion(room, clientSession, packet);
     }
   }
 
@@ -29,15 +28,11 @@ final class StageCombatCoordinator {
     }
   }
 
-  static void recordMotion(StageCombatState room, Session clientSession, Packet packet) {
+  static org.jfzr.physics.Vec recordMotion(StageCombatState room, Session clientSession, Packet packet) {
     long now = System.nanoTime();
     room.geometry.observe(clientSession, packet, now);
-    if (!room.physics.enabled()) {
-      return;
-    }
-
     var point = room.geometry.acceptedPosition(now);
-    if (point != null && room.activePreload != null) {
+    if (room.physics.enabled() && point != null && room.activePreload != null) {
       var sector = room.activePreload.get(clientSession.currentStage(), room.sectors.sectorOf(clientSession));
       if (sector != null) {
         room.physics.observe(clientSession.playerSerial(), sector.map(), point, now);
@@ -45,6 +40,7 @@ final class StageCombatCoordinator {
         room.physics.remove(clientSession.playerSerial());
       }
     }
+    return point;
   }
 
   static org.jfzr.combat.SkillCast.PaidPractice paidPractice(StageCombatState room,

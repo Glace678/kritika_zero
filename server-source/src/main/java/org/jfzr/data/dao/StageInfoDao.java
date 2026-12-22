@@ -503,6 +503,16 @@ public final class StageInfoDao {
     startingPositions = Map.copyOf(rowsByStage);
   }
 
+  private static boolean hasTable(Connection connection, String table) throws SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT 1 FROM sqlite_schema WHERE type IN ('table','view') AND name=? COLLATE NOCASE")) {
+      query.setString(1, table);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
   private static boolean hasColumns(Connection connection, String table, java.util.Set<String> expected)
       throws SQLException {
     var known = new java.util.HashSet<String>();
@@ -708,15 +718,17 @@ public final class StageInfoDao {
       synchronized (this) {
         if ((ids = bossIds) == null) {
           var loaded = new java.util.HashSet<String>();
-          try (Connection connection = db.open();
-              PreparedStatement findNpc =
-                  connection.prepareStatement(
-                      "SELECT Id FROM Npc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL UNION ALL SELECT Id FROM NamedNpc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL");
-              ResultSet rows = findNpc.executeQuery()) {
-            while (rows.next()) {
-              loaded.add(rows.getString(1));
+          try (Connection connection = db.open()) {
+            boolean hasNamed = hasTable(connection, "NamedNpc");
+            String sql = hasNamed
+                ? "SELECT Id FROM Npc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL UNION ALL SELECT Id FROM NamedNpc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL"
+                : "SELECT Id FROM Npc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL";
+            try (PreparedStatement findNpc = connection.prepareStatement(sql);
+                ResultSet rows = findNpc.executeQuery()) {
+              while (rows.next()) {
+                loaded.add(rows.getString(1));
+              }
             }
-
           } catch (SQLException sqlFailure) {
             throw new IllegalStateException("Read NPC ranks failed", sqlFailure);
           }

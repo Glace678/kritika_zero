@@ -280,6 +280,22 @@ public final class StageWaveRuntime {
     return authoritativeLocation(context, session, expected[0], expected[2]);
   }
 
+  /** 仅接收房间移动信用已核实的平面坐标；不信任裸 0xD67A 或超速瞬移。 */
+  public int onValidatedPosition(GameContext context, Session session, double x, double z) {
+    if (!Double.isFinite(x) || !Double.isFinite(z)) {
+      return 0;
+    }
+    var state = snapshot;
+    if (state == null || state.binding().owner() != session || !current(state.binding())) {
+      return 0;
+    }
+    var locations = state.binding().definition().sectors().get(state.binding().sector()).locations();
+    if (locations.isEmpty() || emittedLocations.size() == locations.size()) {
+      return 0;
+    }
+    return authoritativeLocation(context, session, x, z);
+  }
+
   static boolean sameLanding(float[] scene, float[] expected) {
     // World positions are serialized as floats. Allow round-trip noise, never an unconfirmed landing.
     for (int axis = 0; axis < 3; axis++) {

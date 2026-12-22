@@ -54,7 +54,11 @@ final class TownServiceRouter {
   static void notePosition(GameHandler game, Session clientSession, Packet packet) {
     if (!clientSession.villageEntry()
         && org.jfzr.protocol.LootPositionCodec.supports(packet.opcode())) {
-      clientSession.stageRoom().combat().observeMotion(clientSession, packet);
+      var accepted = clientSession.stageRoom().combat().observeMotion(clientSession, packet);
+      if (accepted != null) {
+        clientSession.stageRoom().waves().onValidatedPosition(
+            game.ctx, clientSession, accepted.x(), accepted.z());
+      }
     }
     VillageReturnSync.notePosition(clientSession, packet);
     if (game.villagePositions != null && org.jfzr.protocol.LootPositionCodec.supports(packet.opcode())) {

@@ -98,8 +98,8 @@ public final class StageCombatState {
     return physics;
   }
 
-  public void observeMotion(Session clientSession, Packet packet) {
-    StageCombatCoordinator.observeMotion(this, clientSession, packet);
+  public org.jfzr.physics.Vec observeMotion(Session clientSession, Packet packet) {
+    return StageCombatCoordinator.observeMotion(this, clientSession, packet);
   }
 
   public org.jfzr.combat.SkillCast.PaidPractice paidPractice(Session owner, org.jfzr.game.VerifiedPracticeEntry.Pose origin) {
