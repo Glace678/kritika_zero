@@ -31,8 +31,13 @@ local function load_catalog()
         if source_text:sub(1, 3) == "\239\187\191" then
             source_text = source_text:sub(4)
         end
-        local chunk = assert(loadstring(source_text, script_name))
-        setfenv(chunk, environment)
+        local chunk
+        if _VERSION == "Lua 5.1" then
+            chunk = assert(loadstring(source_text, script_name))
+            setfenv(chunk, environment)
+        else
+            chunk = assert(load(source_text, script_name, "t", environment))
+        end
         chunk()
     end
 end

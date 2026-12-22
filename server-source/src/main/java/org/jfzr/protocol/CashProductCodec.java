@@ -8,11 +8,16 @@ package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import org.jfzr.feature.FeatureConfig;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class CashProductCodec {
   public static final int TAG_PRODUCT_LIST = 7344;
@@ -25,6 +30,10 @@ public final class CashProductCodec {
   public static final int TAG_ITEM_INDEX = hash16("item_");
   public static final int TAG_APPLE_DATETIME = hash16("Apple::DateTime");
   public static final long SALE_PERIOD_NONE = 271389657600000000L;
+
+  private static final Logger LOG = LoggerFactory.getLogger(CashProductCodec.class);
+  private static final DateTimeFormatter SALE_TIME =
+      DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss").withResolverStyle(ResolverStyle.STRICT);
 
   public CashProductCodec() {}
 
@@ -76,6 +85,15 @@ public final class CashProductCodec {
 
     element.salePeriodMicros = currentSalePeriodMicros;
     number += 8;
+    number = readPurchaseTerms(payload, number, element);
+    if (numbers != null) {
+      numbers[0] = number - decodeIndex;
+    }
+
+    return element;
+  }
+
+  private static int readPurchaseTerms(byte[] payload, int number, Element element) {
     element.refundable = payload[number++] != 0;
     element.presentable = payload[number++] != 0;
     element.cashUsable = payload[number++] != 0;
@@ -96,11 +114,7 @@ public final class CashProductCodec {
     number = str(payload, number, localDecodeKey -> element.limitWeek = localDecodeKey);
     number = str(payload, number, decodeKey2 -> element.limitTime = decodeKey2);
     element.buyableVip = payload[number++] != 0;
-    if (numbers != null) {
-      numbers[0] = number - decodeIndex;
-    }
-
-    return element;
+    return number;
   }
 
   private static int i32r(byte[] payload, int i32RIndex) {
@@ -200,34 +214,26 @@ public final class CashProductCodec {
     return payloadStream.toByteArray();
   }
 
-  public static long salePeriodFromDb(String salePeriodFromDbKey, String inputSalePeriodFromDbKey) {
-    String text;
-    if (inputSalePeriodFromDbKey != null && !inputSalePeriodFromDbKey.trim().isEmpty()) {
-      text = inputSalePeriodFromDbKey.trim();
-    } else {
-      if (salePeriodFromDbKey != null) {
-        text = salePeriodFromDbKey.trim();
-      } else {
-        text = "";
-      }
+  public static long salePeriodFromDb(String start, String end) {
+    String selected = end;
+    if (selected == null || selected.isBlank()) {
+      selected = start;
     }
-
-    if (text.isEmpty()) {
-      return 271389657600000000L;
-    } else {
-      LocalDateTime localDateTime = null;
-
-      for (String currentText : new String[] {"yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd"}) {
-        try {
-          localDateTime = LocalDateTime.parse(text, DateTimeFormatter.ofPattern(currentText));
-          break;
-        } catch (Exception failure) {
-        }
+    if (selected == null || selected.isBlank()) {
+      return SALE_PERIOD_NONE;
+    }
+    String value = selected.trim();
+    try {
+      LocalDateTime time;
+      if (value.length() == 10) {
+        time = LocalDate.parse(value).atStartOfDay();
+      } else {
+        time = LocalDateTime.parse(value, SALE_TIME);
       }
-
-      return localDateTime == null
-          ? 271389657600000000L
-          : ChronoUnit.MICROS.between(FeatureConfig.MEMBERSHIP_EPOCH, localDateTime);
+      return ChronoUnit.MICROS.between(FeatureConfig.MEMBERSHIP_EPOCH, time);
+    } catch (DateTimeParseException invalidCatalogDate) {
+      LOG.warn("Invalid cash-catalog sale date; expiration unavailable");
+      return SALE_PERIOD_NONE;
     }
   }
 

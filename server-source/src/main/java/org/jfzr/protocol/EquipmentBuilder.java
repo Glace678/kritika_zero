@@ -147,6 +147,7 @@ public final class EquipmentBuilder {
     if (localBuildKey == null || localBuildKey.isBlank()) {
       return entries;
     }
+    int skipped = 0;
     for (String text : localBuildKey.split(",")) {
       String currentText = text.trim();
       if (currentText.isEmpty()) {
@@ -154,8 +155,12 @@ public final class EquipmentBuilder {
       }
       try {
         entries.add(Integer.parseInt(currentText));
-      } catch (NumberFormatException numberFormatException) {
+      } catch (NumberFormatException invalidLocation) {
+        skipped++;
       }
+    }
+    if (skipped > 0) {
+      log.warn("Ignored {} malformed equipment locations in optional list", skipped);
     }
     return entries;
   }

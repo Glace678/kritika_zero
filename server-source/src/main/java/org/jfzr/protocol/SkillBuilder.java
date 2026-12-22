@@ -7,7 +7,6 @@
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -85,57 +84,35 @@ public final class SkillBuilder {
   private SkillBuilder() {}
 
   public static byte[] rebuild(byte[] payload, List<String> entries) {
-    if (payload != null && entries != null && !entries.isEmpty()) {
-      int currentIndexOfHash = indexOfHash(payload, 605508452);
-      if (currentIndexOfHash < 0) {
-        return payload;
-      } else {
-        int index = currentIndexOfHash;
-
-        int currentIndex;
-        for (currentIndex = 0;
-            index + 6 <= payload.length && (readU32(payload, index) & -256) == 605508352;
-            currentIndex++) {
-          int currentRecLen = recLen(payload, index);
-          if (currentRecLen <= 0) {
-            break;
-          }
-
-          index += currentRecLen;
-        }
-
-        if (currentIndex <= 0) {
-          return payload;
-        } else {
-          ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(payload.length + 256);
-          payloadStream.write(payload, 0, currentIndexOfHash);
-
-          for (int localIndex = 0; localIndex < currentIndex; localIndex++) {
-            String text =
-                (String)
-                    entries.get(
-                        localIndex < entries.size() ? localIndex : localIndex % entries.size());
-            payloadStream.writeBytes(record(605508452 + localIndex, text, 31932 + localIndex));
-          }
-
-          payloadStream.write(payload, index, payload.length - index);
-          byte[] toByteArray = payloadStream.toByteArray();
-          log.info(
-              "[Skill]   0xD2C7 @{} 已学技能 {} 条（模板 {} 条）：{} ({}B → {}B)",
-              new Object[] {
-                currentIndexOfHash,
-                entries.size(),
-                currentIndex,
-                String.join("/", entries),
-                payload.length,
-                toByteArray.length
-              });
-          return toByteArray;
-        }
-      }
-    } else {
+    if (payload == null || entries == null || entries.isEmpty()) {
       return payload;
     }
+    int start = indexOfHash(payload, 605508452);
+    if (start < 0) {
+      return payload;
+    }
+    int tail = start;
+    int count = 0;
+    while (tail + 6 <= payload.length && (readU32(payload, tail) & -256) == 605508352) {
+      int length = recLen(payload, tail);
+      if (length <= 0) {
+        break;
+      }
+      tail += length;
+      count++;
+    }
+    if (count == 0) {
+      return payload;
+    }
+    var output = new ByteArrayOutputStream(payload.length + 256);
+    output.write(payload, 0, start);
+    for (int slot = 0; slot < count; slot++) {
+      output.writeBytes(record(605508452 + slot, entries.get(slot % entries.size()), 31932 + slot));
+    }
+    output.write(payload, tail, payload.length - tail);
+    byte[] replaced = output.toByteArray();
+    log.info("[Skill] projected {} choices into {} existing learned-skill slots", entries.size(), count);
+    return replaced;
   }
 
   public static byte[] rebuild(byte[] payload, String rebuildKey) {
@@ -153,7 +130,7 @@ public final class SkillBuilder {
     }
   }
 
-  private static int readU32(byte[] payload, int offset) {
+  static int readU32(byte[] payload, int offset) {
     return payload[offset] & 0xFF
         | (payload[offset + 1] & 0xFF) << 8
         | (payload[offset + 2] & 0xFF) << 16
@@ -195,7 +172,7 @@ public final class SkillBuilder {
     }
   }
 
-  private static int indexOfHash(byte[] index, int indexOfHashIndex) {
+  static int indexOfHash(byte[] index, int indexOfHashIndex) {
     byte[] buffer =
         new byte[] {
           (byte) (indexOfHashIndex & 0xFF),
@@ -218,7 +195,7 @@ public final class SkillBuilder {
     return -1;
   }
 
-  private static void writeU32(ByteArrayOutputStream payloadStream, int offset) {
+  static void writeU32(ByteArrayOutputStream payloadStream, int offset) {
     payloadStream.write(offset & 0xFF);
     payloadStream.write(offset >>> 8 & 0xFF);
     payloadStream.write(offset >>> 16 & 0xFF);
@@ -390,15 +367,11 @@ public final class SkillBuilder {
         payloadStream.write(payload, localNumber, payload.length - localNumber);
       }
 
-      try {
-        return payloadStream.toByteArray();
-      } catch (Exception failure) {
-        return payload;
-      }
+      return payloadStream.toByteArray();
     }
   }
 
-  private static int indexOf(byte[] index, byte[] inputIndex, int localIndex) {
+  static int indexOf(byte[] index, byte[] inputIndex, int localIndex) {
     label24:
     for (int currentIndex = localIndex;
         currentIndex + inputIndex.length <= index.length;
@@ -429,258 +402,7 @@ public final class SkillBuilder {
       List<Integer> inputEntries,
       List<Integer> localEntries,
       List<Integer> entries2) {
-    if (payload == null || entries == null || entries.isEmpty()) {
-      return payload;
-    }
-    SkillWireRange range = findIdentitySkillRange(payload);
-    if (range == null) {
-      return payload;
-    }
-    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(payload.length + 1024);
-    writeIdentitySkillHeader(
-        payloadStream, payload, range.listMarker(), range.firstRecord(), entries.size());
-    writeIdentitySkills(payloadStream, entries, inputEntries, localEntries, entries2);
-    int index = range.tail();
-    payloadStream.write(payload, index, payload.length - index);
-    byte[] toByteArray = payloadStream.toByteArray();
-    if (!verifyTail(toByteArray, toByteArray.length - (payload.length - index))) {
-      log.warn("[Skill]   0x1DD9 重建后尾部校验失败，放弃改写（保留原帧）");
-      return payload;
-    }
-    log.info(
-        "[Skill]   0x1DD9 技能块重建：数量 {} → {}（原块 {} 条 {}B），总长 {}B → {}B",
-        new Object[] {
-          range.count(),
-          entries.size(),
-          range.count(),
-          index - range.firstRecord(),
-          payload.length,
-          toByteArray.length
-        });
-    return toByteArray;
-  }
-
-  private record SkillWireRange(int listMarker, int firstRecord, int tail, int count) {}
-
-  private static SkillWireRange findIdentitySkillRange(byte[] payload) {
-    byte[] buffer = new byte[] {114, -44, 60, 57};
-    int currentIndexOf = indexOf(payload, buffer, 0);
-    if (currentIndexOf < 0) {
-      return null;
-    }
-    int number = currentIndexOf + 8;
-    if (number + 6 > payload.length) {
-      return null;
-    }
-    if ((readU32(payload, number) & -256) != 605508352) {
-      int currentIndexOfHash = indexOfHash(payload, 605508450);
-      if (currentIndexOfHash < 0) {
-        currentIndexOfHash = indexOfHash(payload, 605508452);
-      }
-      if (currentIndexOfHash < 0) {
-        return null;
-      }
-      number = currentIndexOfHash;
-      currentIndexOf = -1;
-    }
-    int index = number;
-
-    int currentIndex;
-    for (currentIndex = 0;
-        index + 6 <= payload.length && (readU32(payload, index) & -256) == 605508352;
-        currentIndex++) {
-      int currentRecFullLen = recFullLen(payload, index);
-      if (currentRecFullLen <= 0) {
-        break;
-      }
-
-      index += currentRecFullLen;
-    }
-
-    return currentIndex <= 0
-        ? null
-        : new SkillWireRange(currentIndexOf, number, index, currentIndex);
-  }
-
-  private static void writeIdentitySkillHeader(
-      ByteArrayOutputStream payloadStream,
-      byte[] payload,
-      int currentIndexOf,
-      int number,
-      int entryCount) {
-    if (currentIndexOf >= 0) {
-      payloadStream.write(payload, 0, currentIndexOf + 4);
-      byte[] currentBuffer =
-          new byte[] {
-            (byte) (entryCount & 0xFF),
-            (byte) (entryCount >>> 8 & 0xFF),
-            (byte) (entryCount >>> 16 & 0xFF),
-            (byte) (entryCount >>> 24 & 0xFF)
-          };
-
-      try {
-        payloadStream.write(currentBuffer);
-      } catch (IOException ioException) {
-      }
-    } else {
-      payloadStream.write(payload, 0, number);
-    }
-  }
-
-  private static void writeIdentitySkills(
-      ByteArrayOutputStream payloadStream,
-      List<String> entries,
-      List<Integer> inputEntries,
-      List<Integer> localEntries,
-      List<Integer> entries2) {
-    for (int localIndex = 0; localIndex < entries.size(); localIndex++) {
-      int currentNumber =
-          inputEntries != null && localIndex < inputEntries.size()
-              ? (Integer) inputEntries.get(localIndex)
-              : 1;
-      int localNumber =
-          localEntries != null && localIndex < localEntries.size()
-              ? (Integer) localEntries.get(localIndex)
-              : 31932 + localIndex;
-      int number2 =
-          entries2 != null && localIndex < entries2.size() ? (Integer) entries2.get(localIndex) : 0;
-      payloadStream.writeBytes(
-          writeSimple(
-              skillHash(localIndex),
-              (String) entries.get(localIndex),
-              currentNumber,
-              localNumber,
-              number2));
-    }
-  }
-
-  private static byte[] recordLv(
-      int recordLvIndex, String recordLvKey, int inputRecordLvIndex, int localRecordLvIndex) {
-    byte[] payload = (recordLvKey + "\u0000").getBytes(StandardCharsets.UTF_16LE);
-    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(64 + payload.length);
-    writeU32(payloadStream, recordLvIndex);
-    int number = payload.length / 2;
-    payloadStream.write(number & 0xFF);
-    payloadStream.write(number >>> 8 & 0xFF);
-    payloadStream.writeBytes(payload);
-    writeU32(payloadStream, Math.max(1, inputRecordLvIndex));
-    writeU32(payloadStream, 960259172);
-    writeU32(payloadStream, 0);
-    writeU32(payloadStream, 0);
-    writeU32(payloadStream, localRecordLvIndex);
-    writeU32(payloadStream, 0);
-    writeU32(payloadStream, 0);
-    writeU32(payloadStream, 0);
-    payloadStream.write(0);
-    payloadStream.write(0);
-    return payloadStream.toByteArray();
-  }
-
-  private static int recFullLen(byte[] payload, int recFullLenIndex) {
-    if (recFullLenIndex + 6 > payload.length) {
-      return -1;
-    }
-    int currentU16 = readU16(payload, recFullLenIndex + 4);
-    if (currentU16 < 2 || currentU16 > 60) {
-      return -1;
-    }
-    int number = recFullLenIndex + 6 + currentU16 * 2;
-    if (number + 12 > payload.length) {
-      return -1;
-    }
-    int currentU32 = readU32(payload, number + 8);
-    if (currentU32 < 0 || currentU32 > 16) {
-      return -1;
-    }
-    if (currentU32 == 0) {
-      int currentNumber = number + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 2;
-      return currentNumber <= payload.length ? currentNumber - recFullLenIndex : -1;
-    }
-    int index = number + 12;
-    for (int currentIndex = 0;
-        currentIndex < currentU32 && index + 4 <= payload.length;
-        currentIndex++) {
-      if ((readU32(payload, index) & -65536) != 425066496) {
-        return -1;
-      }
-      index = nextKnownEffectOrRecordTag(payload, index + 4);
-    }
-    return index - recFullLenIndex;
-  }
-
-  private static int nextKnownEffectOrRecordTag(byte[] payload, int localNumber) {
-    while (localNumber + 4 <= payload.length) {
-      int localU32 = readU32(payload, localNumber);
-      if ((localU32 & -65536) == 425066496 || (localU32 & -256) == 605508352) {
-        break;
-      }
-      localNumber++;
-    }
-    return localNumber;
-  }
-
-  private static byte[] writeSimple(
-      int offset, String writeSimpleKey, int inputOffset, int localOffset) {
-    return writeSimple(offset, writeSimpleKey, inputOffset, localOffset, 0);
-  }
-
-  private static byte[] writeSimple(
-      int offset, String writeSimpleKey, int inputOffset, int localOffset, int offset2) {
-    byte[] payload = (writeSimpleKey + "\u0000").getBytes(StandardCharsets.UTF_16LE);
-    ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(96);
-    u32(payloadStream, offset);
-    u16(payloadStream, payload.length / 2);
-    payloadStream.writeBytes(payload);
-    u32(payloadStream, Math.max(1, inputOffset));
-    u32(payloadStream, 960259172);
-    u32(payloadStream, 0);
-    u32(payloadStream, 0);
-    u32(payloadStream, localOffset);
-    u32(payloadStream, 0);
-    u32(payloadStream, 0);
-    u32(payloadStream, offset2);
-    u16(payloadStream, 0);
-    return payloadStream.toByteArray();
-  }
-
-  private static void u32(ByteArrayOutputStream payloadStream, int u32Index) {
-    payloadStream.write(u32Index & 0xFF);
-    payloadStream.write(u32Index >>> 8 & 0xFF);
-    payloadStream.write(u32Index >>> 16 & 0xFF);
-    payloadStream.write(u32Index >>> 24 & 0xFF);
-  }
-
-  private static void u16(ByteArrayOutputStream payloadStream, int u16Index) {
-    payloadStream.write(u16Index & 0xFF);
-    payloadStream.write(u16Index >>> 8 & 0xFF);
-  }
-
-  private static int readU16(byte[] payload, int offset) {
-    return offset + 2 > payload.length
-        ? 0
-        : payload[offset] & 0xFF | (payload[offset + 1] & 0xFF) << 8;
-  }
-
-  private static boolean verifyTail(byte[] payload, int verifyTailIndex) {
-    if (verifyTailIndex >= 0 && verifyTailIndex + 8 <= payload.length) {
-      if (readU32(payload, verifyTailIndex) != 1) {
-        return false;
-      } else {
-        for (int number = verifyTailIndex; number + 4 <= payload.length; number += 4) {
-          if (readU32(payload, number) == 960287859) {
-            return true;
-          }
-        }
-
-        return false;
-      }
-    } else {
-      return false;
-    }
-  }
-
-  private static int skillHash(int skillHashIndex) {
-    return skillHashIndex < 10 ? 605508450 + skillHashIndex : 605505806 + (skillHashIndex - 10);
+    return IdentitySkillListCodec.rebuild(payload, entries, inputEntries, localEntries, entries2);
   }
 
   public static record SkRec(String name, int level, int slot, int subCount) {}

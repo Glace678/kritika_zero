@@ -65,3 +65,8 @@
 - 在 `data/dao/`，地图几何归 `StageGeometryDao`，出怪配置归 `StagePopulationDao`，具名等级可选表归 `StageBossRanks`。空表、缺表和真实 SQL 失败不可混同。
 - 静态需求与前置证据：`python tools/p20_quest_catalog.py --db <只读库> --xml-root <Database> --private-report <新 JSON>`。缺失前置保留原条件，仅向操作员展示缺失链；要接回必须有同版本、登记并可达的定义。不因旧版本的同名行发奖、跳步或改变原 XML。道具定义存在不代表掉落、获得与交付成功。
 - 八类运维的配对入口是 `python tools/kritika_ctl.py`；默认查找同级 `client/`，也可设 `KRITIKA_CLIENT_ROOT`。检查该仓来源和 Phase 20 分支后才执行。
+
+### Phase 20：商城迁移与经济报价
+- `feature/FeatureSchema` 管理迁移事务；`CatalogSeedStamp` 管理本地原件标记；`CashCatalogSeed` 和 `CashShopCategories` 在同一连接内生成商品和分类。出售数量不使缓存失效。
+- `protocol/CashProductCodec` 读取结束日期优先、缺省时取开始日期。无时间的有效日期按当日 00:00 的既有游戏纪元单位编码，不拿永久有效哨兵替代日期。
+- `tools/p20_economy_inputs.py --help` 是离线报价生成器。传入静止只读库、原件 Lua 目录、配套客户端 `formula-source-sha256.json`、原始任务/GeneralInfo XML 和 Lua 可执行文件。只写全新私有 JSON，不提交原数据。
