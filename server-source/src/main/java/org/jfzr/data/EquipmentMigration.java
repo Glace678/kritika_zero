@@ -17,7 +17,6 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.Map.Entry;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamReader;
 import org.jfzr.data.dao.EquipmentDao;
@@ -30,12 +29,10 @@ public final class EquipmentMigration {
   }
 
   public static void apply(Database database, String resourceRoot) {
-    ArrayList entries = new ArrayList();
+    var charactersToRefresh = new ArrayList<Long>();
 
     try (Connection connection = database.open()) {
       connection.setAutoCommit(false);
-      boolean currentExists = exists(connection, "character_equipment");
-
       prepareEquipmentSchema(connection);
       if (exists(connection, "ItemInfo")) {
         synchronizeItemDefinitions(connection);
@@ -68,7 +65,7 @@ public final class EquipmentMigration {
                         + "WHERE ce.instance_id IS NULL OR NOT EXISTS (SELECT 1 FROM equipment_instance_status eis WHERE eis.instance_id=ce.instance_id) "
                         + "ORDER BY ce.character_id"); ) {
           while (currentRows.next()) {
-            entries.add(currentRows.getLong(1));
+            charactersToRefresh.add(currentRows.getLong(1));
           }
         }
       }
@@ -78,10 +75,10 @@ public final class EquipmentMigration {
       throw new IllegalStateException("Equipment schema migration failed", failure);
     }
 
-    if (!entries.isEmpty()) {
+    if (!charactersToRefresh.isEmpty()) {
       EquipmentDao equipmentDao = new EquipmentDao(database, resourceRoot);
 
-      for (long identifier : (java.lang.Iterable<Long>) (java.lang.Iterable<?>) (entries)) {
+      for (long identifier : charactersToRefresh) {
         equipmentDao.snapshot(identifier);
       }
     }
@@ -99,7 +96,7 @@ public final class EquipmentMigration {
         String slotList = rows.getString(3);
         String itemList = rows.getString(4);
         String gradeList = rows.getString(5);
-        if (!(slotList != null && itemList != null && gradeList != null)) {
+        if (slotList == null || itemList == null || gradeList == null) {
           continue;
         }
 
@@ -238,7 +235,7 @@ public final class EquipmentMigration {
           "EquipInfo_Status_value",
           "src_file"
         };
-    HashMap lookup = new HashMap();
+    var catalogColumns = new HashMap<String, String>();
     java.util.HashSet<String> itemInfoCols = tableColumns(connection, "ItemInfo");
     if (itemInfoCols.contains("EquipInfo_EquipPart")
         && itemInfoCols.contains("Grade")
@@ -252,12 +249,10 @@ public final class EquipmentMigration {
       }
     }
 
-    for (String currentText : parts) {
-      lookup.put(
-          currentText, itemInfoCols.contains(currentText) ? "\"" + currentText + "\"" : "NULL");
+    for (String column : parts) {
+      catalogColumns.put(column, itemInfoCols.contains(column) ? "\"" + column + "\"" : "NULL");
     }
-
-    synchronizeItemDetails(connection, lookup);
+    EquipmentDetailCatalog.synchronize(connection, catalogColumns);
 
     rewriteLegacyEquipmentAliases(connection);
   }
@@ -322,58 +317,6 @@ public final class EquipmentMigration {
     }
   }
 
-  // Ignore legacy range stamps: the end points can survive inserted or missing middle rows.
-  // Preserve every existing detail (including custom values) and only join absent keyed records.
-  private static void synchronizeItemDetails(Connection connection, HashMap lookup)
-      throws Exception {
-    if ("NULL".equals(lookup.get("row_id")) || "NULL".equals(lookup.get("Id"))
-        || "NULL".equals(lookup.get("EquipInfo_EquipPart"))) {
-      return;
-    }
-    try (Statement statement = connection.createStatement()) {
-      insertMissingItemDetails(statement, lookup);
-    }
-  }
-
-  private static void insertMissingItemDetails(Statement statement3, HashMap lookup)
-      throws Exception {
-    statement3.execute(
-        "INSERT OR IGNORE INTO item_detail(equip_id,item_def_id,name_key,name_cn,icon_path,mesh_path,item_level,grade,equip_category,equip_part,base_status_id,drop_model_category,attack_power,src_file) SELECT "
-            + (String) lookup.get("row_id")
-            + ","
-            + (String) lookup.get("Id")
-            + ","
-            + (String) lookup.get("Name")
-            + ","
-            + (String) lookup.get("Name_cn")
-            + ","
-            + (String) lookup.get("IconPath")
-            + ","
-            + (String) lookup.get("EquipInfo_MeshPaths")
-            + ",CAST("
-            + (String) lookup.get("ItemLevel")
-            + " AS INTEGER),"
-            + (String) lookup.get("Grade")
-            + ","
-            + (String) lookup.get("EquipInfo_EquipCategory")
-            + ","
-            + (String) lookup.get("EquipInfo_EquipPart")
-            + ","
-            + (String) lookup.get("EquipInfo_BaseStatusId")
-            + ","
-            + (String) lookup.get("DropModelCategory")
-            + ",CASE WHEN "
-            + (String) lookup.get("EquipInfo_Status_key")
-            + "='AttackPower' THEN CAST("
-            + (String) lookup.get("EquipInfo_Status_value")
-            + " AS REAL) END,"
-            + (String) lookup.get("src_file")
-            + " FROM ItemInfo WHERE Id IS NOT NULL AND Id<>'' AND "
-            + (String) lookup.get("EquipInfo_EquipPart")
-            + " IS NOT NULL AND ItemInfo.row_id IS NOT NULL"
-            + " AND NOT EXISTS (SELECT 1 FROM item_detail AS cached WHERE cached.equip_id=ItemInfo.row_id)");
-  }
-
   private static void rewriteLegacyEquipmentAliases(Connection connection) throws Exception {
     boolean hasLegacyAlias = false;
     try (Statement chk = connection.createStatement();
@@ -383,24 +326,23 @@ public final class EquipmentMigration {
       hasLegacyAlias = chkRs.next();
     }
     if (hasLegacyAlias) {
-      LinkedHashMap orderedLookup = new LinkedHashMap();
+      var itemByLegacyId = new LinkedHashMap<Long, String>();
 
       try (Statement statement4 = connection.createStatement();
           ResultSet rows =
               statement4.executeQuery("SELECT legacy_id,item_id FROM legacy_equipment_alias"); ) {
         while (rows.next()) {
-          orderedLookup.put(rows.getLong(1), rows.getString(2));
+          itemByLegacyId.put(rows.getLong(1), rows.getString(2));
         }
       }
 
       try (PreparedStatement updateCharacterEquipment =
           connection.prepareStatement(
               "UPDATE character_equipment SET equip_id=(SELECT MIN(row_id) FROM ItemInfo WHERE Id=?),instance_id=NULL WHERE equip_id=? AND EXISTS(SELECT 1 FROM ItemInfo WHERE Id=?)")) {
-        for (Entry entry :
-            (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (orderedLookup.entrySet())) {
-          updateCharacterEquipment.setString(1, (String) entry.getValue());
-          updateCharacterEquipment.setLong(2, (Long) entry.getKey());
-          updateCharacterEquipment.setString(3, (String) entry.getValue());
+        for (var entry : itemByLegacyId.entrySet()) {
+          updateCharacterEquipment.setString(1, entry.getValue());
+          updateCharacterEquipment.setLong(2, entry.getKey());
+          updateCharacterEquipment.setString(3, entry.getValue());
           updateCharacterEquipment.addBatch();
         }
         updateCharacterEquipment.executeBatch();
