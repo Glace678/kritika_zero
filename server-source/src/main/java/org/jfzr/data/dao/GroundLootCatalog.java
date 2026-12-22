@@ -14,37 +14,36 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import org.jfzr.data.StaticSdbTables;
 
 final class GroundLootCatalog {
   static List<MonsterLootDao.Ground> ground(MonsterLootDao owner,
-      long groundId, String groundKey, String inputGroundKey) {
-    if (!(groundKey != null && inputGroundKey != null)) {
+      long character, String run, String sector) {
+    if (run == null || sector == null) {
       return List.of();
     }
-
-    try {
-      List entries;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findMonsterGroundLoot =
-              connection.prepareStatement(
-                  "SELECT id FROM monster_ground_loot WHERE character_id=? AND run_id=? AND sector_id=? AND state='GROUND' ORDER BY id"); ) {
-        findMonsterGroundLoot.setLong(1, groundId);
-        findMonsterGroundLoot.setString(2, groundKey);
-        findMonsterGroundLoot.setString(3, inputGroundKey);
-        ArrayList currentEntries = new ArrayList();
-
-        try (ResultSet rows = findMonsterGroundLoot.executeQuery()) {
-          while (rows.next()) {
-            currentEntries.add(load(connection, rows.getLong(1)));
-          }
-        }
-
-        entries = List.copyOf(currentEntries);
-      }
-
-      return entries;
+    try (Connection connection = owner.db.open()) {
+      return currentGround(connection, character, run, sector);
     } catch (Exception failure) {
       throw new IllegalStateException("Restore current-sector ground loot failed", failure);
+    }
+  }
+
+  private static List<MonsterLootDao.Ground> currentGround(
+      Connection connection, long character, String run, String sector) throws Exception {
+    String lookup = "SELECT id FROM monster_ground_loot WHERE character_id=? AND run_id=? "
+        + "AND sector_id=? AND state='GROUND' ORDER BY id";
+    try (var query = connection.prepareStatement(lookup)) {
+      query.setLong(1, character);
+      query.setString(2, run);
+      query.setString(3, sector);
+      var selected = new ArrayList<MonsterLootDao.Ground>();
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          selected.add(load(connection, rows.getLong(1)));
+        }
+      }
+      return List.copyOf(selected);
     }
   }
 
@@ -62,7 +61,7 @@ final class GroundLootCatalog {
 
     QuestRulesDao.Value currentValue =
         MonsterLootEquipment.definition(connection, "monster_loot_npc_definition", "npc_id", npcDefinitionKey);
-    if (!currentValue.empty()) {
+    if (!currentValue.empty() || !StaticSdbTables.contains(connection, "NamedNpc")) {
       return currentValue;
     }
 
@@ -199,38 +198,25 @@ final class GroundLootCatalog {
   static QuestRulesDao.Value mapNamedNpcDefinition(
       Connection connection, String npcDefinitionKey, Set<String> members, ResultSet rows)
       throws Exception {
-    String text = rows.getString(1);
-    if (text != null && !text.isBlank()) {
-      QuestRulesDao.Value localValue = npcDefinition(connection, text, members);
-      if (localValue.empty()) {
-        throw new IllegalArgumentException("Missing named NPC base definition: " + text);
-      } else {
-        LinkedHashMap orderedLookup = new LinkedHashMap();
-        localValue
-            .children()
-            .forEach(inputValue -> orderedLookup.put(inputValue.name(), inputValue));
-        orderedLookup.put(
-            "Id", new QuestRulesDao.Value("Id", "wstring", npcDefinitionKey, List.of()));
-
-        for (int index = 2; index <= 3; index++) {
-          String currentText = rows.getString(index);
-          String localText = index == 2 ? "Rank" : "Ignorable";
-          if (currentText != null && !currentText.isBlank()) {
-            orderedLookup.put(
-                localText,
-                new QuestRulesDao.Value(
-                    localText, index == 2 ? "Rank" : "bool", currentText, List.of()));
-          }
-        }
-
-        return new QuestRulesDao.Value(
-            localValue.name(),
-            localValue.type(),
-            localValue.text(),
-            List.copyOf(orderedLookup.values()));
-      }
-    } else {
+    String baseKey = rows.getString(1);
+    if (baseKey == null || baseKey.isBlank()) {
       throw new IllegalArgumentException("Missing named NPC base reference: " + npcDefinitionKey);
+    }
+    var base = npcDefinition(connection, baseKey, members);
+    if (base.empty()) {
+      throw new IllegalArgumentException("Missing named NPC base definition: " + baseKey);
+    }
+    var fields = new LinkedHashMap<String, QuestRulesDao.Value>();
+    base.children().forEach(field -> fields.put(field.name(), field));
+    fields.put("Id", new QuestRulesDao.Value("Id", "wstring", npcDefinitionKey, List.of()));
+    override(fields, "Rank", "Rank", rows.getString(2));
+    override(fields, "Ignorable", "bool", rows.getString(3));
+    return new QuestRulesDao.Value(base.name(), base.type(), base.text(), List.copyOf(fields.values()));
+  }
+
+  private static void override(Map<String, QuestRulesDao.Value> fields, String label, String type, String value) {
+    if (value != null && !value.isBlank()) {
+      fields.put(label, new QuestRulesDao.Value(label, type, value, List.of()));
     }
   }
 }

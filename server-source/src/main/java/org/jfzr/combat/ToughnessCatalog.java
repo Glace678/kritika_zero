@@ -12,6 +12,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.data.Database;
+import org.jfzr.data.StaticSdbTables;
 import org.w3c.dom.Element;
 
 /** Read-only SDB definitions. UI gauge icons are NOT evidence of combat damage coefficients. */
@@ -180,35 +181,47 @@ final class ToughnessCatalog {
     return npcs.computeIfAbsent(id, key -> loadNpc(db, key));
   }
 
-  private Map<String, String> loadNpc(Database db, String id) {
-    String sql =
-        """
-            SELECT Id,src_file,NULL AS variant,NULL AS overlay,0 AS priority FROM Npc WHERE Id=? AND COALESCE(_parent_type,'')=''
-            UNION ALL
-            SELECT n.Id,n.src_file,a.Id,a.src_file,1 FROM NamedNpc a JOIN Npc n ON n.Id=a.BaseNpcId
-            WHERE a.Id=? AND COALESCE(n._parent_type,'')='' ORDER BY priority LIMIT 1
-            """;
-    String base = null, source = null, variant = null, variantSource = null;
-    try (Connection connection = db.open();
-        PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setString(1, id);
-      statement.setString(2, id);
-      try (ResultSet rows = statement.executeQuery()) {
-        if (rows.next()) {
-          base = rows.getString(1);
-          source = rows.getString(2);
-          variant = rows.getString(3);
-          variantSource = rows.getString(4);
+  private record NpcOrigin(String base, String source, String variant, String variantSource) {}
+
+  private static final String BASE_ORIGIN = """
+      SELECT Id,src_file,NULL,NULL FROM Npc WHERE Id=? AND COALESCE(_parent_type,'')='' LIMIT 1
+      """;
+  private static final String NAMED_ORIGIN = """
+      SELECT n.Id,n.src_file,a.Id,a.src_file FROM NamedNpc a JOIN Npc n ON n.Id=a.BaseNpcId
+      WHERE a.Id=? AND COALESCE(n._parent_type,'')='' LIMIT 1
+      """;
+
+  private static NpcOrigin origin(Connection connection, String sql, String id) throws SQLException {
+    try (var query = connection.prepareStatement(sql)) {
+      query.setString(1, id);
+      try (var row = query.executeQuery()) {
+        if (!row.next()) {
+          return null;
         }
+        return new NpcOrigin(row.getString(1), row.getString(2), row.getString(3), row.getString(4));
       }
+    }
+  }
+
+  private static NpcOrigin origin(Database db, String id) {
+    try (var connection = db.open()) {
+      var base = origin(connection, BASE_ORIGIN, id);
+      if (base != null || !StaticSdbTables.contains(connection, "NamedNpc")) {
+        return base;
+      }
+      return origin(connection, NAMED_ORIGIN, id);
     } catch (SQLException ex) {
       throw new IllegalStateException("Cannot read authoritative NPC identity", ex);
     }
-    if (base == null || source == null) {
+  }
+
+  private Map<String, String> loadNpc(Database db, String id) {
+    var record = origin(db, id);
+    if (record == null || record.source() == null) {
       return Map.of();
     }
 
-    Path path = root.resolve(source).normalize();
+    Path path = root.resolve(record.source()).normalize();
     if (!path.startsWith(root)) {
       throw new IllegalArgumentException("NPC path escapes Resource");
     }
@@ -217,9 +230,9 @@ final class ToughnessCatalog {
         new LinkedHashMap<>(
             files
                 .computeIfAbsent(path, this::verifiedStatuses)
-                .getOrDefault(base, Map.of()));
-    if (variant != null && variantSource != null) {
-      Path overlay = root.resolve(variantSource).normalize();
+                .getOrDefault(record.base(), Map.of()));
+    if (record.variant() != null && record.variantSource() != null) {
+      Path overlay = root.resolve(record.variantSource()).normalize();
       if (!overlay.startsWith(root)) {
         throw new IllegalArgumentException("Named NPC path escapes Resource");
       }
@@ -227,7 +240,7 @@ final class ToughnessCatalog {
       result.putAll(
           files
               .computeIfAbsent(overlay, this::verifiedStatuses)
-              .getOrDefault(variant, Map.of()));
+              .getOrDefault(record.variant(), Map.of()));
     }
     return Map.copyOf(result);
   }
@@ -287,19 +300,23 @@ final class ToughnessCatalog {
           continue;
         }
 
-        Map<String, String> values = new LinkedHashMap<>();
-        for (Element pair : CombatXml.children(CombatXml.child(element, "DefaultStatus"), "item")) {
-          String val = CombatXml.val(pair, "key"), currentVal = CombatXml.val(pair, "value");
-          if (!val.isBlank()) {
-            values.put(val, currentVal);
-          }
-        }
-        definitions.put(id, Map.copyOf(values));
+        definitions.put(id, defaultStatuses(element));
       }
       return Map.copyOf(definitions);
     } catch (Exception ex) {
       throw new IllegalStateException("Cannot read NPC default statuses", ex);
     }
+  }
+
+  private static Map<String, String> defaultStatuses(Element element) {
+    Map<String, String> values = new LinkedHashMap<>();
+    for (Element pair : CombatXml.children(CombatXml.child(element, "DefaultStatus"), "item")) {
+      String key = CombatXml.val(pair, "key");
+      if (!key.isBlank()) {
+        values.put(key, CombatXml.val(pair, "value"));
+      }
+    }
+    return Map.copyOf(values);
   }
 
   static double number(Map<String, String> values, String key, double fallback) {

@@ -7,6 +7,7 @@ package org.jfzr.combat;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
+import org.jfzr.data.StaticSdbTables;
 
 /**
  * Room-local cache. Only loads definitions for server-spawned enemies; no client-supplied NPC IDs.
@@ -75,140 +76,79 @@ public final class NpcCombatStatsResolver {
     return known.computeIfAbsent(id, this::read);
   }
 
+  // Static schemas are stable for this room. A missing optional alias table must not hide ordinary foes.
+  private String definitionQuery;
+  private static final String BASIC_CHOICE = """
+      SELECT n.row_id AS rid,n.Id AS base,n.Rank AS rank,0 AS priority
+      FROM Npc n WHERE n.Id=?1 AND COALESCE(n._parent_type,'')=''
+      """;
+  private static final String NAMED_CHOICE = """
+      UNION ALL SELECT n.row_id,n.Id,COALESCE(NULLIF(a.Rank,''),n.Rank),1
+      FROM NamedNpc a JOIN Npc n ON n.Id=a.BaseNpcId AND COALESCE(n._parent_type,'')='' WHERE a.Id=?1
+      """;
+  private static final String OTHER_CHOICE =
+      " UNION ALL SELECT n.row_id,n.Id,n.Rank,2 FROM Npc n WHERE n.Id=?1 ";
+  private static final String FIELDS = """
+      SELECT n.ClassType,c.rank,n.Level,n.DeltaLevel,n.RaceId,
+             COALESCE(od.absolute_hp,d.absolute_hp) AS absolute,COALESCE(od.hp_rate,d.hp_rate,1) AS hp_factor,
+             COALESCE(od.little_hp,d.little_hp,0) AS little,COALESCE(r.hp_rate,1) AS race_hp,n.src_file,c.base,
+             (SELECT src_file FROM RaceInfo WHERE Id=n.RaceId ORDER BY row_id LIMIT 1) AS race_source,n.Unhitable
+      FROM choices c JOIN Npc n ON n.row_id=c.rid
+      LEFT JOIN npc_vital_default od ON od.npc_id=?1
+      LEFT JOIN npc_vital_default d ON d.npc_id=c.base
+      LEFT JOIN npc_vital_race r ON r.race_id=n.RaceId ORDER BY c.priority,n.row_id LIMIT 1
+      """;
+
   private Optional<Stats> read(String id) {
-    String sql =
-        """
-             SELECT n.ClassType,c.rank,n.Level,n.DeltaLevel,n.RaceId,
-                    COALESCE(od.absolute_hp,d.absolute_hp) AS absolute,
-                    COALESCE(od.hp_rate,d.hp_rate,1) AS hp_factor,
-                    COALESCE(od.little_hp,d.little_hp,0) AS little,
-                    COALESCE(r.hp_rate,1) AS race_hp, n.src_file, c.base,
-                    (SELECT src_file FROM RaceInfo WHERE Id=n.RaceId ORDER BY row_id LIMIT 1) AS race_source, n.Unhitable
-             FROM (
-               SELECT n.row_id AS rid,n.Id AS base,n.Rank AS rank,0 AS priority
-                 FROM Npc n WHERE n.Id=? AND COALESCE(n._parent_type,'')=''
-               UNION ALL
-               SELECT n.row_id,n.Id,COALESCE(NULLIF(a.Rank,''),n.Rank),1
-                 FROM NamedNpc a JOIN Npc n ON n.Id=a.BaseNpcId AND COALESCE(n._parent_type,'')='' WHERE a.Id=?
-               UNION ALL
-               SELECT n.row_id,n.Id,n.Rank,2 FROM Npc n WHERE n.Id=?
-             ) c JOIN Npc n ON n.row_id=c.rid
-             LEFT JOIN npc_vital_default od ON od.npc_id=?
-             LEFT JOIN npc_vital_default d ON d.npc_id=c.base
-             LEFT JOIN npc_vital_race r ON r.race_id=n.RaceId ORDER BY c.priority,n.row_id LIMIT 1
-             """;
-    Definition source;
-    try (Connection connection = database.open();
-        PreparedStatement statement = connection.prepareStatement(sql)) {
-      for (int i = 1; i <= 4; i++) {
-        statement.setString(i, id);
-      }
-
-      try (ResultSet rows = statement.executeQuery()) {
-        if (!rows.next() || "Destructibleobject".equals(rows.getString(5))) {
-          return Optional.empty();
-        }
-
-        source =
-            new Definition(
-                rows.getString(1),
-                rows.getString(2),
-                rows.getInt(3),
-                rows.getInt(4),
-                rows.getString(5),
-                rows.getDouble(6),
-                rows.getDouble(7),
-                rows.getBoolean(8),
-                rows.getDouble(9),
-                rows.getString(10),
-                rows.getString(11),
-                rows.getString(12),
-                Boolean.parseBoolean(rows.getString(13)));
-      }
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Unable to read local NPC definition: " + id, sqlFailure);
+    Definition source = readDefinition(id);
+    if (source == null) {
+      return Optional.empty();
     }
-
-    // Never hold an SQLite read transaction over XML I/O or CPU-heavy first-use parsing.
-    int level;
-    if (forcedLevel) {
-      level = stageLevel;
-    } else {
-      if (source.fixedLevel > 0) {
-        level = source.fixedLevel;
-      } else {
-        level = Math.max(1, stageLevel + source.deltaLevel);
-      }
-    }
-
+    // All SQLite handles close before the first XML or formula lookup.
+    int level = effectiveLevel(source);
     String diffKey = forcedLevel ? "TOWER" : difficulty;
     double hp = hitPoints(source, level, diffKey);
     Map<String, Double> stats = combatStats(source, level, diffKey);
     if (!Double.isFinite(hp) || hp <= 0 || hp >= Long.MAX_VALUE) {
       throw new IllegalStateException("Invalid max HP: " + id);
     }
+    return Optional.of(new Stats(Math.max(1, (long) hp),
+        new DamageFormulaEngine.Actor(level, false, source.rank, stats)));
+  }
 
-    return Optional.of(
-        new Stats(
-            Math.max(1, (long) hp),
-            new DamageFormulaEngine.Actor(level, false, source.rank, stats)));
+  private int effectiveLevel(Definition source) {
+    if (forcedLevel) {
+      return stageLevel;
+    }
+    if (source.fixedLevel > 0) {
+      return source.fixedLevel;
+    }
+    return Math.max(1, stageLevel + source.deltaLevel);
+  }
+
+  private String queryForRoom(Connection connection) throws SQLException {
+    if (definitionQuery != null) {
+      return definitionQuery;
+    }
+    String alias = StaticSdbTables.contains(connection, "NamedNpc") ? NAMED_CHOICE : "";
+    definitionQuery = "WITH choices AS (" + BASIC_CHOICE + alias + OTHER_CHOICE + ") " + FIELDS;
+    return definitionQuery;
   }
 
   private Definition readDefinition(String id) {
-    String sql =
-        """
-             WITH choices AS (
-               SELECT n.row_id AS rid,n.Id AS base,n.Rank AS rank,0 AS priority
-                 FROM Npc n WHERE n.Id=? AND COALESCE(n._parent_type,'')=''
-               UNION ALL
-               SELECT n.row_id,n.Id,COALESCE(NULLIF(a.Rank,''),n.Rank),1
-                 FROM NamedNpc a JOIN Npc n ON n.Id=a.BaseNpcId AND COALESCE(n._parent_type,'')='' WHERE a.Id=?
-               UNION ALL
-               SELECT n.row_id,n.Id,n.Rank,2 FROM Npc n WHERE n.Id=?
-             )
-             SELECT n.ClassType,c.rank,n.Level,n.DeltaLevel,n.RaceId,
-                    COALESCE(od.absolute_hp,d.absolute_hp) AS absolute,
-                    COALESCE(od.hp_rate,d.hp_rate,1) AS hp_factor,
-                    COALESCE(od.little_hp,d.little_hp,0) AS little,
-                    COALESCE(r.hp_rate,1) AS race_hp, n.src_file, c.base,
-                    (SELECT src_file FROM RaceInfo WHERE Id=n.RaceId ORDER BY row_id LIMIT 1) AS race_source, n.Unhitable
-             FROM choices c JOIN Npc n ON n.row_id=c.rid
-             LEFT JOIN npc_vital_default od ON od.npc_id=?
-             LEFT JOIN npc_vital_default d ON d.npc_id=c.base
-             LEFT JOIN npc_vital_race r ON r.race_id=n.RaceId ORDER BY c.priority,n.row_id LIMIT 1
-             """;
-    Definition source;
-    try (Connection connection = database.open();
-        PreparedStatement statement = connection.prepareStatement(sql)) {
-      for (int i = 1; i <= 4; i++) {
-        statement.setString(i, id);
-      }
-
-      try (ResultSet rows = statement.executeQuery()) {
+    try (var connection = database.open(); var statement = connection.prepareStatement(queryForRoom(connection))) {
+      statement.setString(1, id);
+      try (var rows = statement.executeQuery()) {
         if (!rows.next() || "Destructibleobject".equals(rows.getString(5))) {
           return null;
         }
-
-        source =
-            new Definition(
-                rows.getString(1),
-                rows.getString(2),
-                rows.getInt(3),
-                rows.getInt(4),
-                rows.getString(5),
-                rows.getDouble(6),
-                rows.getDouble(7),
-                rows.getBoolean(8),
-                rows.getDouble(9),
-                rows.getString(10),
-                rows.getString(11),
-                rows.getString(12),
-                Boolean.parseBoolean(rows.getString(13)));
+        return new Definition(rows.getString(1), rows.getString(2), rows.getInt(3), rows.getInt(4),
+            rows.getString(5), rows.getDouble(6), rows.getDouble(7), rows.getBoolean(8), rows.getDouble(9),
+            rows.getString(10), rows.getString(11), rows.getString(12), Boolean.parseBoolean(rows.getString(13)));
       }
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Unable to read local NPC definition: " + id, sqlFailure);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Unable to read local NPC definition: " + id, failure);
     }
-    return source;
   }
 
   private double hitPoints(Definition source, int level, String diffKey) {

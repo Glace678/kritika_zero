@@ -1,3 +1,7 @@
+// 【模块职责】将两席合成练习的位置与生命投影序列化。
+// 【上游入口与下游输出】从 PracticeTimebox 取得已完成帧，生成离线 DLR1 和投影。
+// 【线程模型与不变量】不写真实角色；记录内检错不是身份认证。
+// 【安全修改指南（供人类与轻量 AI 阅读）】验证空窗、完整窗和可重复导出。
 package org.jfzr.pvp.arena;
 
 import java.nio.ByteBuffer;

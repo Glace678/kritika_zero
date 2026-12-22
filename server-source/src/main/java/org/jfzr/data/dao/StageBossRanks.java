@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.util.HashSet;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.data.StaticSdbTables;
 
 final class StageBossRanks {
   private static final String BASIC_RANKS =
@@ -72,7 +73,7 @@ final class StageBossRanks {
 
   private RankIndex load() {
     try (var connection = db.open()) {
-      boolean includesNamed = hasNamedNpcs(connection);
+      boolean includesNamed = StaticSdbTables.contains(connection, "NamedNpc");
       String query = includesNamed ? BASIC_RANKS + NAMED_RANKS : BASIC_RANKS;
       return new RankIndex(loadIds(connection, query), includesNamed);
     } catch (SQLException failure) {
@@ -88,13 +89,6 @@ final class StageBossRanks {
       }
     }
     return Set.copyOf(ids);
-  }
-
-  private static boolean hasNamedNpcs(Connection connection) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_schema WHERE type IN ('table','view') AND name='NamedNpc' COLLATE NOCASE";
-    try (var query = connection.prepareStatement(sql); var rows = query.executeQuery()) {
-      return rows.next();
-    }
   }
 
   private record RankIndex(Set<String> ids, boolean includesNamed) {}

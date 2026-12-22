@@ -70,3 +70,18 @@
 - `feature/FeatureSchema` 管理迁移事务；`CatalogSeedStamp` 管理本地原件标记；`CashCatalogSeed` 和 `CashShopCategories` 在同一连接内生成商品和分类。出售数量不使缓存失效。
 - `protocol/CashProductCodec` 读取结束日期优先、缺省时取开始日期。无时间的有效日期按当日 00:00 的既有游戏纪元单位编码，不拿永久有效哨兵替代日期。
 - `tools/p20_economy_inputs.py --help` 是离线报价生成器。传入静止只读库、原件 Lua 目录、配套客户端 `formula-source-sha256.json`、原始任务/GeneralInfo XML 和 Lua 可执行文件。只写全新私有 JSON，不提交原数据。
+
+### Phase 20：怪物表可选不等于普通怪可选
+
+普通怪优先，具名条目只覆写自己声明的字段。游戏房间的生命与攻防走
+`NpcCombatStatsResolver`，韧性走 `ToughnessCatalog`，掉落走
+`GroundLootCatalog`，同房首领换阶段走 `StageBossRanks`。
+`StaticSdbTables.contains` 只查当前 SQLite 连接中是否有表或视图，不跨库缓存。
+缺少 `NamedNpc` 不得让普通怪消失，也不能给未知怪凭空生成掉落。
+基础表损坏、既有具名条目的父项丢失等真实数据错误仍需报告。
+
+复核入口在 `server-source/src/test/java/org/jfzr/`：
+`combat/NpcOptionalAliasRegression`、`combat/NpcGaugeAliasRegression`、
+`data/dao/NpcDropAliasRegression`、`data/dao/GroundOwnershipRegression` 与
+`data/dao/StageBossRanksRegression`。夹具使用全新临时库，分别验证普通表、视图和无具名表。
+地上物品读取保留角色、场次、扇区、未拾取状态和物件顺序；不用玩家存档测试。

@@ -6,6 +6,7 @@ package org.jfzr.protocol;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import org.jfzr.data.StaticSdbTables;
 import java.util.Map;
 import org.jfzr.protocol.NpcClassifier.Kind;
 
@@ -21,24 +22,14 @@ final class NpcKindSource {
   private NpcKindSource() {}
 
   static Kind fromDatabase(Connection connection, String id) throws SQLException {
-    if (!tableExists(connection, "Npc")) {
+    if (!StaticSdbTables.contains(connection, "Npc")) {
       return null;
     }
     Kind base = query(connection, BASE, id);
-    if (base != null || !tableExists(connection, "NamedNpc")) {
+    if (base != null || !StaticSdbTables.contains(connection, "NamedNpc")) {
       return base;
     }
     return query(connection, NAMED, id);
-  }
-
-  private static boolean tableExists(Connection connection, String name) throws SQLException {
-    try (var find = connection.prepareStatement(
-        "SELECT 1 FROM sqlite_schema WHERE type IN ('table','view') AND name=? COLLATE NOCASE")) {
-      find.setString(1, name);
-      try (var rows = find.executeQuery()) {
-        return rows.next();
-      }
-    }
   }
 
   private static Kind query(Connection connection, String sql, String id) throws SQLException {
