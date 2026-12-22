@@ -57,3 +57,11 @@
 ### 自有几何、姿态与回滚
 
 [带孔道具剖面](PHASE18_PROP_SECTIONS.md)：原生半边几何、体积惯量与本机展示。 [倒带与幽灵](PHASE18_TIMEBOX_AND_FOOT_IK.md)：独立 60 Hz Java 所有者、原生 DLR1 复算、专用 SQLite 录像及非战斗双足 IK。均不修改正式会话或游戏资产。
+
+
+## Phase 20 快查
+
+- 上行去向先看 `handler/GameHandler.java` 与各注册器；`protocol/*UplinkDefinitions.java` 只给诊断名和旧备注，不授予功能，更不替代处理器。
+- 在 `data/dao/`，地图几何归 `StageGeometryDao`，出怪配置归 `StagePopulationDao`，具名等级可选表归 `StageBossRanks`。空表、缺表和真实 SQL 失败不可混同。
+- 静态需求与前置证据：`python tools/p20_quest_catalog.py --db <只读库> --xml-root <Database> --private-report <新 JSON>`。缺失前置保留原条件，仅向操作员展示缺失链；要接回必须有同版本、登记并可达的定义。不因旧版本的同名行发奖、跳步或改变原 XML。道具定义存在不代表掉落、获得与交付成功。
+- 八类运维的配对入口是 `python tools/kritika_ctl.py`；默认查找同级 `client/`，也可设 `KRITIKA_CLIENT_ROOT`。检查该仓来源和 Phase 20 分支后才执行。

@@ -7,7 +7,6 @@ package org.jfzr.handler;
 import java.util.Arrays;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
-import org.jfzr.data.dao.CharacterProgressDao;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.game.MonsterExperienceSync;
 import org.jfzr.game.MonsterLootSync;
@@ -24,7 +23,8 @@ final class CombatActionRouter {
   static void register(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
     index.game("combat.report", (h, s, p) -> P12CombatReports.handle(h.ctx, s, p),
         OP_COMBAT_REPORT_04B1, OP_COMBAT_REPORT_2F74, OP_COMBAT_REPORT_493E, OP_COMBAT_REPORT_8FBC);
-    index.game("combat.presentation", CombatActionRouter::onCombatRecordOnly, OP_CHANGE_STATUS, OP_START_STATUS_DELTA, OP_COMBAT_PRESENTATION_BF6A, OP_SKILL_ACTION_SYNC);
+    index.game("combat.presentation", CombatActionRouter::onCombatRecordOnly,
+        OP_CHANGE_STATUS, OP_START_STATUS_DELTA, OP_COMBAT_PRESENTATION_BF6A, OP_SKILL_ACTION_SYNC);
     index.game("combat.cast", CombatActionRouter::applySkillAndPublishMana, OP_USE_SKILL);
     index.game("combat.revive", (h, s, p) -> ReviveSync.handle(h.ctx, s, p.body()), OP_COMBAT_REVIVE);
     index.game("combat.contact", CombatActionRouter::onProjectileHit, OP_REQUEST_PROJECTILE_HIT);
@@ -66,31 +66,11 @@ final class CombatActionRouter {
   }
 
   static void onStageClear(GameHandler game, Session clientSession, Packet packet) {
-    log.info(
-        "[Game] \u2605StageClear(0x3BBF) \u6536\u5230 len={} body={}",
-        packet.bodyLength(),
-        Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 60)));
-    CharacterDao.Character currentCharacter =
-        clientSession.characterId() > 0
-            ? game.ctx.characters().findById((long) clientSession.characterId())
-            : null;
-    if (currentCharacter != null) {
-      CharacterProgressDao.Progress progress = game.ctx.progress().find(currentCharacter.id());
-
-      try {
-        log.info("[Game]   ★通关：教程关结束时机已改为「角色第一次进入村庄」（此处不再标记 tutorial_done）");
-      } catch (RuntimeException runtimeException) {
-        log.warn(
-            "[Game]   \u901a\u5173\u8bb0\u5f55\u5931\u8d25: {}", runtimeException.getMessage());
-      }
-    }
-
-    byte[] currentBody = packet.body();
-    game.ctx.sendPacket(
-        clientSession, new Packet(8773, currentBody == null ? new byte[0] : currentBody));
-    log.info(
-        "[Game]   StageClear \u2192 \u5df2\u56de 0x2245 \u5e94\u7b54 ({}B)",
-        currentBody == null ? 0 : currentBody.length);
+    // This acknowledgement echoes the native payload; tutorial progress is owned by first village entry.
+    // The clear request does not grant rewards, so it must not join or query a player progress table.
+    byte[] payload = packet.body();
+    game.ctx.sendPacket(clientSession, new Packet(0x2245, payload == null ? new byte[0] : payload));
+    log.debug("[Game] StageClear acknowledged, {} bytes", packet.bodyLength());
   }
 
   static void onRequestAdditionalNpcPop(GameHandler game, Session clientSession, Packet packet) {
@@ -98,11 +78,13 @@ final class CombatActionRouter {
   }
 
   static CharacterDao.Character charOf(GameHandler game, Session clientSession) {
+    if (clientSession.characterId() <= 0) {
+      return null;
+    }
     try {
-      return clientSession.characterId() > 0
-          ? game.ctx.characters().findById((long) clientSession.characterId())
-          : null;
-    } catch (RuntimeException runtimeException) {
+      return game.ctx.characters().findById((long) clientSession.characterId());
+    } catch (RuntimeException unavailable) {
+      log.warn("[Game] Character lookup unavailable; skipping actor-dependent work", unavailable);
       return null;
     }
   }
@@ -205,7 +187,8 @@ final class CombatActionRouter {
     room.runOnOwner(() -> settleOnOwner(game, clientSession, combat, epoch));
   }
 
-  static void settleOnOwner(GameHandler game, Session clientSession, org.jfzr.protocol.StageCombatState state, long epoch) {
+  static void settleOnOwner(GameHandler game, Session clientSession,
+      org.jfzr.protocol.StageCombatState state, long epoch) {
     long claim = state.reserveSettlement(epoch);
     if (claim < 0) {
       return;
