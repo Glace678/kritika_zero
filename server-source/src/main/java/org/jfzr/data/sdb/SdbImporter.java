@@ -153,6 +153,18 @@ public final class SdbImporter {
     }
   }
 
+  public static String evidenceTierOf(String sdbOrTable) {
+    return SdbScalarOverrides.evidenceTierOf(sdbOrTable);
+  }
+
+  public static float decodeSkillOverrideExtra0(int rawBits) {
+    return SdbScalarOverrides.decodeSkillOverrideExtra0(rawBits);
+  }
+
+  public static float decodeBloodDeltaValue(int rawBits) {
+    return SdbScalarOverrides.decodeBloodDeltaValue(rawBits);
+  }
+
   private static void createImportMetadataTables(Connection connection) throws SQLException {
     try (Statement state = connection.createStatement()) {
       state.execute(
@@ -164,6 +176,7 @@ public final class SdbImporter {
           "CREATE TABLE IF NOT EXISTS sdb_source_import_state "
               + "(source_file TEXT PRIMARY KEY, sha256 TEXT NOT NULL)");
     }
+    SdbScalarOverrides.ensureMetadataTable(connection);
   }
 
   private static boolean commitMatchingSource(Connection connection, String text, String digest)
@@ -588,8 +601,11 @@ public final class SdbImporter {
 
     for (Entry entry :
         (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (orderedLookup.entrySet())) {
-      currentEntries.add((String) entry.getValue());
-      localEntries.add(inputRow.cols.get(entry.getKey()));
+      String rawPath = (String) entry.getKey();
+      String columnName = (String) entry.getValue();
+      String rawValue = inputRow.cols.get(rawPath);
+      currentEntries.add(columnName);
+      localEntries.add(SdbScalarOverrides.normalizeImportedValue(text, columnName, rawValue));
     }
 
     String text4 =

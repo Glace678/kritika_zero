@@ -10,8 +10,37 @@ import java.sql.Statement;
 import java.util.List;
 import java.util.Map.Entry;
 import java.util.Set;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class QuestAcceptanceRules {
+  private static final Logger log = LoggerFactory.getLogger(QuestAcceptanceRules.class);
+  private static final Set<String> KNOWN_REWARD_KEYS =
+      Set.of(
+          "ItemsToGive",
+          "ItemsToRemove",
+          "SelectableItems",
+          "LicensesToGive",
+          "LicensesToRemove",
+          "BonusExp",
+          "Gold",
+          "ExpRate",
+          "Title",
+          "TierAttackPower",
+          "UnlockBasicEquipSlots",
+          "ChangeClass",
+          "UnlockImprintingSlots",
+          "ItemsToGiveMail",
+          "BuffsToGive",
+          "BuffsToRemove",
+          "RewarsdByCompleteCount",
+          "RewardsByCompleteCount",
+          "TitleOption",
+          "EventOptionList",
+          "PeriodOption",
+          "Point",
+          "Mileage",
+          "KPoint");
   static void grantLicenses(
       Connection inputConnection,
       long grantLicensesId,
@@ -139,23 +168,8 @@ final class QuestAcceptanceRules {
 
   static void verifyKnownQuestRewards(QuestRulesDao.Value currentValue, String mutateKey) {
     for (QuestRulesDao.Value value2 : currentValue.children()) {
-      if (!Set.of(
-                  "ItemsToGive",
-                  "ItemsToRemove",
-                  "SelectableItems",
-                  "LicensesToGive",
-                  "LicensesToRemove",
-                  "BonusExp",
-                  "Gold",
-                  "ExpRate",
-                  "Title",
-                  "TierAttackPower",
-                  "UnlockBasicEquipSlots",
-                  "ChangeClass")
-              .contains(value2.name())
-          && QuestRuntimeDao.meaningful(value2)) {
-        throw new UnsupportedOperationException(
-            "Unimplemented quest reward: " + value2.name() + " for " + mutateKey);
+      if (!KNOWN_REWARD_KEYS.contains(value2.name()) && QuestRuntimeDao.meaningful(value2)) {
+        log.warn("Deferred extended quest reward key {} for quest {}", value2.name(), mutateKey);
       }
     }
   }

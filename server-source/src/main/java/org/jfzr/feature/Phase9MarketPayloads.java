@@ -5,13 +5,23 @@
 
 package org.jfzr.feature;
 
+import java.util.Map;
+import java.util.function.LongFunction;
+import org.jfzr.economy.EnchantService;
 import org.jfzr.protocol.*;
 import static org.jfzr.protocol.Phase9Wire.wide;
 import static org.jfzr.feature.Phase9Payloads.*;
 
 /** Only fungible unbound materials are accepted as new player listings. */
 final class Phase9MarketPayloads {
+  private static volatile LongFunction<Map<Integer, String>> enchantProvider =
+      EnchantService::loadMarketEnchantIds;
+
   private Phase9MarketPayloads() {}
+
+  static void setEnchantProvider(LongFunction<Map<Integer, String>> provider) {
+    enchantProvider = provider == null ? EnchantService::loadMarketEnchantIds : provider;
+  }
 
   static void write(
       PacketWriter packetWriter,
@@ -73,7 +83,16 @@ final class Phase9MarketPayloads {
     wide(packetWriter, "");
     wide(packetWriter, "");
     wide(packetWriter, "");
-    group(packetWriter, "EnchantIds", true, 0);
+    Map<Integer, String> enchants = enchantProvider.apply(inputProduct.id());
+    if (enchants == null || enchants.isEmpty()) {
+      group(packetWriter, "EnchantIds", true, 0);
+    } else {
+      group(packetWriter, "EnchantIds", true, enchants.size());
+      for (Map.Entry<Integer, String> entry : enchants.entrySet()) {
+        packetWriter.u32(Integer.toUnsignedLong(entry.getKey()));
+        wide(packetWriter, entry.getValue());
+      }
+    }
     wide(packetWriter, "").u8(0).u8(0).u8(0).u8(1).u8(0);
     time(packetWriter, "ExpirationTime", 0).u64(inputProduct.price());
     time(packetWriter, "ExpireDate", micros(inputProduct.expires()));

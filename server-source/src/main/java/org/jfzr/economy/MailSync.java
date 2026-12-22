@@ -7,15 +7,17 @@ package org.jfzr.economy;
 
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 /**
- * Ordinary list display on an authenticated local character. Do not serialize unverified money/item
- * request variants.
+ * Handles mailbox listing, reading, cross-player sending (with gold/dia/quartz/item escrow),
+ * and authoritative attachment claims in both SOLO and multi-player modes.
  */
 public final class MailSync {
   private static final long NEVER =
@@ -30,10 +32,9 @@ public final class MailSync {
 
   public static boolean handle(GameContext ctx, Session clientSession, Packet packet) {
     int op = packet.opcode();
-    if ((op != 0xF150 && op != 0x9CCC && op != 0x59D4) || !ctx.database().solo().enabled()) {
+    if (op != 0xF150 && op != 0x9CCC && op != 0x59D4) {
       return false;
     }
-
     if (op == 0x59D4) {
       handleSend(ctx, clientSession, packet);
       return true;
@@ -43,90 +44,105 @@ public final class MailSync {
     int owner;
     byte[] payload;
     try {
-      owner = EconomySession.owner(ctx, clientSession, false);
+      owner = resolveOwner(ctx, clientSession, false);
       payload = NativeRequestEnvelope.payload(packet, expected, expected);
     } catch (IllegalArgumentException denied) {
       return true;
     }
-    try {
-      var service = new MailService(ctx.database());
-      if (listing) {
-        ctx.sendPacket(clientSession, new Packet(0x95D3, headers(service.list(owner))));
-      } else {
-        long id = new PacketReader(payload).u64();
-        // Never disclose whether a foreign message ID exists.
-        if (id <= 0) {
-          return true;
-        }
-
-        try {
-          var mail = service.read(owner, id);
-          ctx.sendPacket(clientSession, new Packet(0xCB66, contents(ctx, mail)));
-        } catch (IllegalArgumentException notOwned) {
-          return true;
-        }
-      }
-    } catch (Exception failure) {
-      throw new IllegalStateException("Local mailbox listing failed", failure);
-    }
+    dispatchReadOrList(ctx, clientSession, owner, listing, payload);
     return true;
   }
 
+  private static void dispatchReadOrList(
+      GameContext ctx, Session clientSession, int owner, boolean listing, byte[] payload) {
+    try {
+      var service = new MailService(ctx.database());
+      if (listing) {
+        ctx.sendPacket(clientSession, new Packet(0x95D3, headersDetailed(service.listDetailed(owner))));
+        return;
+      }
+      long id = new PacketReader(payload).u64();
+      if (id <= 0) {
+        return;
+      }
+      try {
+        var mail = service.readDetailed(owner, id);
+        ctx.sendPacket(clientSession, new Packet(0xCB66, contentsDetailed(ctx, mail)));
+      } catch (IllegalArgumentException notOwned) {
+        return;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Mailbox query failed", failure);
+    }
+  }
+
   /**
-   * Native 0x59D4 -> 0xE628 local character-to-character mail delivery (text + optional gold
-   * transfer).
+   * Native 0x59D4 -> 0xE628 cross-player mail delivery with gold, dia, quartz and item escrow.
    */
   private static void handleSend(GameContext ctx, Session clientSession, Packet packet) {
     try {
-      int senderId = EconomySession.owner(ctx, clientSession, true);
+      int senderId = resolveOwner(ctx, clientSession, true);
       var req = Phase8EconomyCodec.readMailSend(packet);
-      if (req.receiverId() == null
-          || req.receiverId().isBlank()
-          || req.title() == null
-          || req.title().isBlank()
-          || req.gold() < 0
-          || req.gold() > Integer.MAX_VALUE
-          || req.dia() != 0
-          || req.quartz() != 0
-          || !req.items().isEmpty()) {
+      if (req.receiverId() == null || req.receiverId().isBlank()
+          || req.title() == null || req.title().isBlank()
+          || req.gold() < 0 || req.gold() > Integer.MAX_VALUE
+          || req.dia() < 0 || req.dia() > Integer.MAX_VALUE
+          || req.quartz() < 0 || req.quartz() > Integer.MAX_VALUE) {
         ctx.sendPacket(clientSession, Phase8EconomyCodec.mailSendResult(1));
         return;
       }
+      var items = new ArrayList<MailService.AttachmentSpecByName>(req.items().size());
+      for (var entry : req.items()) {
+        items.add(new MailService.AttachmentSpecByName(
+            entry.inventoryTab(), entry.itemSlotIndex(), entry.count()));
+      }
       String content = req.message() == null ? "" : req.message();
-      long walletAfter =
-          new MailService(ctx.database())
-              .send(senderId, req.receiverId().trim(), req.title().trim(), content, (int) req.gold());
-      if (EconomySession.same(clientSession, senderId)) {
+      var sent = new MailService(ctx.database()).sendMailByTabName(
+          senderId, req.receiverId().trim(), req.title().trim(), content,
+          req.gold(), req.dia(), req.quartz(), items);
+      if (sameSession(clientSession, senderId)) {
         if (req.gold() > 0) {
-          org.jfzr.feature.GoldSender.send(ctx, clientSession, walletAfter);
+          org.jfzr.feature.GoldSender.send(ctx, clientSession, sent.goldAfter());
         }
-
         ctx.sendPacket(clientSession, Phase8EconomyCodec.mailSendResult(0));
       }
     } catch (IllegalArgumentException bad) {
       ctx.sendPacket(clientSession, Phase8EconomyCodec.mailSendResult(1));
     } catch (Exception failure) {
-      throw new IllegalStateException("Local mail send failed", failure);
+      throw new IllegalStateException("Mail send failed", failure);
     }
   }
 
   public static byte[] headers(List<MailService.Message> rows) {
+    var details = new ArrayList<MailService.MailDetail>(rows.size());
+    for (var msg : rows) {
+      details.add(new MailService.MailDetail(msg, 0L, "冒险者协会", 0L, 0L, "SYSTEM", List.of()));
+    }
+    return headersDetailed(details);
+  }
+
+  public static byte[] headersDetailed(List<MailService.MailDetail> rows) {
     var packetWriter = new PacketWriter().u32(0).fieldTag("List").u16(14652).u32(rows.size());
     int index = 0;
-    for (var currentMessage : rows) {
+    for (var detail : rows) {
+      var msg = detail.message();
+      String itemPreview = msg.claimed() ? "" : msg.item();
+      if (!msg.claimed() && itemPreview.isEmpty() && !detail.attachments().isEmpty()) {
+        itemPreview = detail.attachments().getFirst().itemId();
+      }
       packetWriter
           .fieldTag("item_" + index++)
           .fieldTag("Apple::MailHeader")
-          .u64(currentMessage.id())
-          .bytes(RoleListBuilder.wstr(currentMessage.title()))
-          .bytes(RoleListBuilder.wstr("冒险者协会"))
-          .u8(currentMessage.read() ? 1 : 0)
-          .u64(currentMessage.claimed() ? 0 : currentMessage.gold())
-          .u64(0)
-          .u64(0)
-          .bytes(RoleListBuilder.wstr(currentMessage.claimed() ? "" : currentMessage.item()))
-          .u8(currentMessage.claimed() ? 1 : 0)
-          .bytes(RoleListBuilder.wstr("SYSTEM"))
+          .u64(msg.id())
+          .bytes(RoleListBuilder.wstr(msg.title()))
+          .bytes(RoleListBuilder.wstr(detail.senderName()))
+          .u8(msg.read() ? 1 : 0)
+          .u64(msg.claimed() ? 0 : msg.gold())
+          .u64(msg.claimed() ? 0 : detail.dia())
+          .u64(msg.claimed() ? 0 : detail.quartz())
+          .bytes(RoleListBuilder.wstr(itemPreview))
+          .u8(msg.claimed() ? 1 : 0)
+          .bytes(RoleListBuilder.wstr(detail.mailKind()))
           .fieldTag("ExpireDate")
           .u16(30425)
           .u64(NEVER)
@@ -173,45 +189,102 @@ public final class MailSync {
     }
   }
 
-  private static byte[] contents(GameContext ctx, MailService.Message inputMessage)
+  private static void writeEscrowedPreview(
+      GameContext ctx, MailService.AttachmentItem att, int index, PacketWriter packetWriter)
       throws java.sql.SQLException {
+    String bind = "";
+    try (var connection = ctx.database().open();
+        var stmt = connection.prepareStatement("SELECT BindType FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
+      stmt.setString(1, att.itemId());
+      try (var rows = stmt.executeQuery()) {
+        if (rows.next() && rows.getString(1) != null) {
+          bind = rows.getString(1);
+        }
+      }
+    }
+    var item = NativeItemCodec.basic(
+        ItemHash.of(att.itemId()), att.itemUid(), att.stackCount(), att.grade(),
+        att.enhanceLevel(), 0, Map.of(), NO_LOCK, NEVER);
+    if (!bind.isBlank()) {
+      item.put("BindType", bind);
+      if ("BIND_ON_PICKUP".equalsIgnoreCase(bind)) {
+        item.put("IsTradable", 0L);
+      }
+    }
+    packetWriter.fieldTag("item_" + index).bytes(NativeItemCodec.encode(item));
+  }
+
+  private static byte[] contentsDetailed(GameContext ctx, MailService.MailDetail detail)
+      throws java.sql.SQLException {
+    var msg = detail.message();
     var packetWriter =
         new PacketWriter()
             .u32(0)
             .fieldTag("Contents")
             .fieldTag("Apple::MailContents")
-            .u64(inputMessage.id())
-            .u64(0)
+            .u64(msg.id())
+            .u64(detail.senderId())
             .u32(0)
-            .bytes(RoleListBuilder.wstr(inputMessage.content()))
-            .u64(inputMessage.claimed() ? 0 : inputMessage.gold())
-            .u64(0)
-            .u64(0);
-    boolean attached = !inputMessage.claimed() && inputMessage.count() > 0;
-    packetWriter.fieldTag("Items").u16(14652).u32(attached ? 1 : 0);
-    if (attached) {
-      writeAttachmentPreview(ctx, inputMessage, packetWriter);
+            .bytes(RoleListBuilder.wstr(msg.content()))
+            .u64(msg.claimed() ? 0 : msg.gold())
+            .u64(msg.claimed() ? 0 : detail.dia())
+            .u64(msg.claimed() ? 0 : detail.quartz());
+    boolean hasEscrow = !msg.claimed() && !detail.attachments().isEmpty();
+    boolean hasLegacy = !msg.claimed() && !hasEscrow && msg.count() > 0;
+    int itemCount = 0;
+    if (hasEscrow) {
+      itemCount = detail.attachments().size();
+    } else if (hasLegacy) {
+      itemCount = 1;
+    }
+    packetWriter.fieldTag("Items").u16(14652).u32(itemCount);
+    if (hasEscrow) {
+      int idx = 0;
+      for (var att : detail.attachments()) {
+        writeEscrowedPreview(ctx, att, idx++, packetWriter);
+      }
+    } else if (hasLegacy) {
+      writeAttachmentPreview(ctx, msg, packetWriter);
     }
     return packetWriter
         .fieldTag("SendDate")
         .u16(30425)
-        .u64(Math.addExact(UNIX, Math.multiplyExact(inputMessage.sentAt(), 1000000L)))
+        .u64(Math.addExact(UNIX, Math.multiplyExact(msg.sentAt(), 1000000L)))
         .toByteArray();
   }
 
   /**
-   * Once a verified local control selected this specific letter, publish authoritative grants and
-   * currency.
+   * Once a verified control selected this specific letter, publish authoritative grants and gold.
    */
   public static MailService.Claim claimOwned(GameContext ctx, Session clientSession, long id)
       throws Exception {
-    int owner = EconomySession.owner(ctx, clientSession, false);
+    int owner = resolveOwner(ctx, clientSession, false);
     var result = new MailService(ctx.database()).claim(owner, id);
-    if (EconomySession.same(clientSession, owner)) {
+    if (sameSession(clientSession, owner)) {
       EconomySession.grants(ctx, clientSession, result.grants());
       org.jfzr.feature.GoldSender.send(ctx, clientSession, result.wallet());
     }
     return result;
+  }
+
+  private static int resolveOwner(GameContext ctx, Session session, boolean town) {
+    if (session == null || session.stage() != Stage.GAME || session.channel() == null
+        || !session.channel().isActive() || session.characterId() <= 0
+        || session.account() == null || session.account().isBlank()
+        || (town && (!session.villageEntry() || session.combatPlayerHp() <= 0))) {
+      throw new IllegalArgumentException("An authenticated character is required");
+    }
+    var selected = ctx.characters().findById(session.characterId());
+    var owner = selected == null ? null : ctx.characters().findByLoginAndName(session.account(), selected.name());
+    if (owner == null || owner.id() != session.characterId()) {
+      throw new IllegalArgumentException("No selected character");
+    }
+    return session.characterId();
+  }
+
+  private static boolean sameSession(Session session, int owner) {
+    return session != null && session.channel() != null && session.channel().isActive()
+        && session.characterId() == owner;
   }
 
   private MailSync() {}

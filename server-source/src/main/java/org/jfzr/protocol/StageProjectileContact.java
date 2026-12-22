@@ -170,6 +170,7 @@ final class StageProjectileContact {
         attack,
         adjustment,
         authoritativeDamage)) {
+      emitCorrectiveHp(room, clientSession, targetSerial, attackerSerial, sendPacket);
       return false;
     }
     return finishProjectileContact(room,
@@ -215,7 +216,7 @@ final class StageProjectileContact {
       DamageFormulaEngine.Attack attack,
       double adjustment,
       double authoritativeDamage) {
-    if (!StageCombatState.CHECK_DAMAGE || room.combatDb == null || clientSession.characterId() <= 0) {
+    if (!StageCombatState.CHECK_DAMAGE) {
       return true;
     }
     var ceiling =
@@ -223,36 +224,44 @@ final class StageProjectileContact {
             room.damageEngine, attacker, target, attack, adjustment);
     var event = org.jfzr.fairplay.CombatConsistencyValidator.damage(authoritativeDamage, ceiling);
     if (!event.allowedEvent()) {
-      long owner = clientSession.characterId();
-      var policy =
-          new org.jfzr.fairplay.FairPlayEnforcementEngine.Policy(
-              org.jfzr.admin.ServerTuning.factor(room.combatDb, "observe"),
-              org.jfzr.admin.ServerTuning.factor(room.combatDb, "correct"),
-              org.jfzr.admin.ServerTuning.factor(room.combatDb, "quarantine"),
-              org.jfzr.admin.ServerTuning.factor(room.combatDb, "suspend"),
-              30000);
-      var scorer =
-          room.integrity.computeIfAbsent(
-              owner, unused -> new org.jfzr.fairplay.FairPlayEnforcementEngine(policy));
-      scorer.configure(policy);
-      var decision = scorer.assess(owner, Math.max(0, System.nanoTime() / 1_000_000L), event);
-      boolean enforce =
-          Boolean.getBoolean("jfzr.p9.fairplayEnforce")
-              && org.jfzr.admin.ServerTuning.factor(room.combatDb, "enforce") >= 0.5;
-      try {
-        long banId =
-            org.jfzr.fairplay.FairPlayBanStore.enforceDecision(
-                room.combatDb, null, decision, clientSession.account(), "", enforce);
-        if (banId > 0 && clientSession.channel() != null) {
-          clientSession.channel().close();
-        }
-
-      } catch (Exception ignored) {
-        org.jfzr.fairplay.SessionObservations.add(room.combatDb, decision);
-      }
+      recordIntegrityViolation(room, clientSession, event);
       return false;
     }
     return true;
+  }
+
+  private static void recordIntegrityViolation(
+      StageCombatState room, Session clientSession, org.jfzr.fairplay.Signal event) {
+    if (room.combatDb == null || clientSession == null || clientSession.characterId() <= 0) {
+      return;
+    }
+    long owner = clientSession.characterId();
+    var policy =
+        new org.jfzr.fairplay.FairPlayEnforcementEngine.Policy(
+            org.jfzr.admin.ServerTuning.factor(room.combatDb, "observe"),
+            org.jfzr.admin.ServerTuning.factor(room.combatDb, "correct"),
+            org.jfzr.admin.ServerTuning.factor(room.combatDb, "quarantine"),
+            org.jfzr.admin.ServerTuning.factor(room.combatDb, "suspend"),
+            30000);
+    var scorer =
+        room.integrity.computeIfAbsent(
+            owner, unused -> new org.jfzr.fairplay.FairPlayEnforcementEngine(policy));
+    scorer.configure(policy);
+    var decision = scorer.assess(owner, Math.max(0, System.nanoTime() / 1_000_000L), event);
+    boolean enforce =
+        Boolean.getBoolean("jfzr.p9.fairplayEnforce")
+            && org.jfzr.admin.ServerTuning.factor(room.combatDb, "enforce") >= 0.5;
+    try {
+      long banId =
+          org.jfzr.fairplay.FairPlayBanStore.enforceDecision(
+              room.combatDb, null, decision, clientSession.account(), "", enforce);
+      if (banId > 0 && clientSession.channel() != null) {
+        clientSession.channel().close();
+      }
+    } catch (Exception failure) {
+      log.warn("[fairplay] Ban store failed, recording observation: {}", failure.getMessage());
+      org.jfzr.fairplay.SessionObservations.add(room.combatDb, decision);
+    }
   }
 
   static boolean finishProjectileContact(StageCombatState room,
@@ -281,6 +290,17 @@ final class StageProjectileContact {
       byte[] healthReply =
           StageCombatWire.buildChangeHpResult(targetSerial, remainingHealth, true, StageCombatState.SHOW_UI, attackerSerial);
       sendPacket.accept(59254, healthReply);
+      if (StageCombatState.EMIT_PROJECTILE_HIT) {
+        Packet hitPacket =
+            P12ConditionalS2cCodec.encodeProjectileHit(
+                new P12ConditionalS2cCodec.ProjectileHitData(
+                    java.util.List.of(
+                        new P12ConditionalS2cCodec.HitInfoEntry(
+                            targetSerial, attackerSerial,
+                            Math.max(0L, Math.round(authoritativeDamage)), false, back,
+                            remainingHealth == 0.0 ? 1 : 0))));
+        sendPacket.accept(hitPacket.opcode(), hitPacket.body());
+      }
       org.jfzr.practice.zenith.PracticeContacts.delivered(
           clientSession, fromPlayer, skill, now, authoritativeDamage, remainingHealth);
       if (targetSerial == clientSession.playerSerial() && hpBefore != 0 && remainingHealth == 0.0) {
@@ -296,5 +316,91 @@ final class StageProjectileContact {
       Session clientSession, String reason, BiConsumer<Integer, byte[]> sendPacket) {
     log.info("[combat] {} 上报（状态变化，非受击）⇒ 不扣血、不下发", reason);
     return 0;
+  }
+
+  static boolean validateClientDamageClaim(
+      StageCombatState room,
+      Session clientSession,
+      int targetSerial,
+      int attackerSerial,
+      double claimedDamage,
+      boolean claimedKill,
+      double authoritativeCeiling,
+      BiConsumer<Integer, byte[]> sendPacket) {
+    if (!StageCombatState.CHECK_DAMAGE) {
+      return true;
+    }
+    var signal =
+        org.jfzr.fairplay.CombatConsistencyValidator.damage(claimedDamage, authoritativeCeiling);
+    double currentHp = authoritativeHp(room, clientSession, targetSerial);
+    boolean invalidKill = claimedKill && currentHp > 0.0 && claimedDamage < currentHp;
+    if (!signal.allowedEvent() || invalidKill || currentHp == 0.0) {
+      room.rejectedTamperCount.merge(targetSerial, 1L, Long::sum);
+      var rejectSignal =
+          signal.allowedEvent()
+              ? new org.jfzr.fairplay.Signal(
+                  org.jfzr.fairplay.Signal.Kind.HP,
+                  100,
+                  Double.isFinite(claimedDamage) ? claimedDamage : -1.0,
+                  Math.max(0.0, currentHp),
+                  true)
+              : signal;
+      recordIntegrityViolation(room, clientSession, rejectSignal);
+      emitCorrectiveHp(room, clientSession, targetSerial, attackerSerial, sendPacket);
+      return false;
+    }
+    return true;
+  }
+
+  static boolean verifySkillCooldown(
+      StageCombatState room, int actorSerial, int skillHash, long nowMs, long cooldownMs) {
+    if (!StageCombatState.CHECK_DAMAGE || cooldownMs <= 0L) {
+      return true;
+    }
+    long key = (((long) actorSerial) << 32) | (skillHash & 0xFFFFFFFFL);
+    long readyAt = room.skillCooldownReadyMs.getOrDefault(key, 0L);
+    if (nowMs < readyAt) {
+      room.rejectedTamperCount.merge(actorSerial, 1L, Long::sum);
+      return false;
+    }
+    room.skillCooldownReadyMs.put(key, nowMs + cooldownMs);
+    return true;
+  }
+
+  static boolean verifyHitRange(
+      org.jfzr.physics.Vec origin, org.jfzr.physics.Vec target, double maxRange, long latencyMs) {
+    if (!StageCombatState.CHECK_DAMAGE || origin == null || target == null) {
+      return true;
+    }
+    return org.jfzr.fairplay.CombatConsistencyValidator.range(
+            origin, target, 0, 0, Math.max(0.0, maxRange), 1200.0, Math.max(0L, latencyMs))
+        .allowedEvent();
+  }
+
+  private static double authoritativeHp(
+      StageCombatState room, Session clientSession, int targetSerial) {
+    if (clientSession != null && targetSerial == clientSession.playerSerial()) {
+      return clientSession.combatPlayerHp();
+    }
+    double hp = room.roster.monsterHp(targetSerial);
+    return hp < 0.0 ? room.roster.monsterMaxHp(targetSerial) : hp;
+  }
+
+  private static void emitCorrectiveHp(
+      StageCombatState room,
+      Session clientSession,
+      int targetSerial,
+      int attackerSerial,
+      BiConsumer<Integer, byte[]> sendPacket) {
+    if (sendPacket == null) {
+      return;
+    }
+    double realHp = authoritativeHp(room, clientSession, targetSerial);
+    if (!Double.isFinite(realHp) || realHp < 0.0) {
+      return;
+    }
+    byte[] corrective =
+        StageCombatWire.buildChangeHpResult(targetSerial, realHp, true, false, attackerSerial);
+    sendPacket.accept(59254, corrective);
   }
 }

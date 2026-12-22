@@ -142,6 +142,51 @@ public final class P12BinaryWireCodec {
     return supportsS2c(s2cOpcode) || P12ConditionalS2cCodec.supports(s2cOpcode);
   }
 
+  /** Dispatches live typed S2C payloads through {@link P12ConditionalS2cCodec}. */
+  @SuppressWarnings("unchecked")
+  public static Packet encodeConditionalS2c(int s2cOpcode, Object payload) {
+    return switch (s2cOpcode) {
+      case P12ConditionalS2cCodec.OP_PASSIVE_ACTION_SYNC,
+          P12ConditionalS2cCodec.OP_VILLAGE_ACTION_SYNC,
+          P12ConditionalS2cCodec.OP_INTERNAL_VILLAGE_ACTION_SYNC,
+          P12ConditionalS2cCodec.OP_ACTION_SYNC,
+          P12ConditionalS2cCodec.OP_SKILL_ACTION_SYNC ->
+          P12ConditionalS2cCodec.encodeActionSync(
+              s2cOpcode, (P12ConditionalS2cCodec.ActionSyncData) payload);
+      case P12ConditionalS2cCodec.OP_DROP_ITEM ->
+          P12ConditionalS2cCodec.encodeDropItem((P12ConditionalS2cCodec.DropItemData) payload);
+      case P12ConditionalS2cCodec.OP_CHANGE_BANK_ITEM_LOCK ->
+          P12ConditionalS2cCodec.encodeChangeBankItemLock(
+              (P12ConditionalS2cCodec.BankItemLockData) payload);
+      case P12ConditionalS2cCodec.OP_CHANGE_EVENT_OPTION_RESULT,
+          P12ConditionalS2cCodec.OP_ITEM_UNBIND_RESULT,
+          P12ConditionalS2cCodec.OP_ADD_ITEM_BONUS_LEVEL_RESULT,
+          P12ConditionalS2cCodec.OP_ITEM_INFO_ITEM_SERIAL,
+          P12ConditionalS2cCodec.OP_REIDENTIFY_ALL_IN_ONE,
+          P12ConditionalS2cCodec.OP_ADD_REBUY_LIST,
+          P12ConditionalS2cCodec.OP_TRADE_PUT_ITEM ->
+          P12ConditionalS2cCodec.encodeItemResult(
+              s2cOpcode, (P12ConditionalS2cCodec.ItemResultData) payload);
+      case P12ConditionalS2cCodec.OP_ROLL_DICE ->
+          P12ConditionalS2cCodec.encodeRollDice((P12ConditionalS2cCodec.RollDiceData) payload);
+      case P12ConditionalS2cCodec.OP_ITEM_COMBINE ->
+          P12ConditionalS2cCodec.encodeItemCombine(
+              (P12ConditionalS2cCodec.ItemCombineData) payload);
+      case P12ConditionalS2cCodec.OP_CREATE_OTHER_PLAYER ->
+          P12ConditionalS2cCodec.encodeCreateOtherPlayer((Map<String, Object>) payload);
+      case P12ConditionalS2cCodec.OP_CREATE_PROJECTILE ->
+          P12ConditionalS2cCodec.encodeCreateProjectile(
+              (P12ConditionalS2cCodec.ProjectileData) payload);
+      case P12ConditionalS2cCodec.OP_PROJECTILE_HIT ->
+          P12ConditionalS2cCodec.encodeProjectileHit(
+              (P12ConditionalS2cCodec.ProjectileHitData) payload);
+      case P12ConditionalS2cCodec.OP_CHANGE_BUFF_DURATION ->
+          P12ConditionalS2cCodec.encodeChangeBuffDuration(
+              (P12ConditionalS2cCodec.ChangeBuffDurationData) payload);
+      default -> throw new IllegalArgumentException("Unsupported conditional S2C: " + s2cOpcode);
+    };
+  }
+
   public static S2cSchema s2cSchema(int s2cOpcode) {
     if (s2cOpcode < 0 || s2cOpcode >= MAX_OPCODE_SLOTS) {
       return null;

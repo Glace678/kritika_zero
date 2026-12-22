@@ -4,13 +4,13 @@
 
 ## 使用
 
-在 `kritika_test` 双击 `启动服务端.cmd`。服务端在后台运行，关闭提示窗口不会停服。双击 `停止服务端.cmd` 可平滑退出；双击 `启动游戏.cmd` 会先确认服务端就绪再启动游戏。
+在 `ser` 目录运行 `start-server.cmd` 开服、`stop-server.cmd` 平滑退出（客户端根目录旧的 `启动服务端.cmd` / `停止服务端.cmd` / `启动游戏.cmd` 已移除）。
 
-- WorldStatus：127.0.0.1:3333
-- Gateway：127.0.0.1:3332
-- Game：127.0.0.1:3331
+- WorldStatus：127.0.0.1:23333
+- Gateway：127.0.0.1:23332
+- Game：127.0.0.1:23331
 - 运行库：`ser/runtime`，运行不需要另外安装 Java。
-- 数据库：继续使用 `ser/data/jfzr.db`，保留原角色和进度。
+- 数据库：继续使用 `ser/data/jfzr.db`，保留原角色和进度（备份前先停服并完成 `.db-wal` checkpoint）。
 - 服务端日志：`ser/server-source/logs/server.log`，自动按 20 MB 分卷，保留七天，上限 200 MB。
 - 状态：在 `ser` 运行 `powershell -NoProfile -ExecutionPolicy Bypass -File server-source/manage-server.ps1 Status`。
 
@@ -45,10 +45,10 @@ python tools/protocol_smoke.py --select-from-db test-run/data/jfzr.db --output t
 
 本轮真实 JFZR 客户端已发出 WorldStatus、LogOn 与 RequestChannelList，服务端成功返回；客户端画面停在开场/UI 状态，未取得正常选角游玩结果。正式端口重启后另以 TCP 测试客户端通过 10 项检查，见 `test-run/deployed-smoke.json`。隔离库额外验证了选角消息序列，共 11 项。
 
-当前 `JFZR.exe` 与 `bin32/JFZR.exe` 的 SHA256 相同；`Version.dat` 不能用来断定这个 EXE 是 2025 引擎。客户端配置已将不存在的 `WorldList.ktest.xml` 修正为 `WorldList.xml`。网关自动六秒推进默认关闭，按客户端请求切换。
+`E:\疾风之刃\bin32\JFZR.exe`（47,505,920 B，SHA-256 `89c09408c06ae749`）与 `kritika_test\JFZR.exe.bak_orig` SHA-256 一致，为未打补丁原版；而 `kritika_test\JFZR.exe`（47,510,016 B，SHA-256 `18a6aab2e41ee4b1`）为打补丁版本（含 15 处 `.text` 补丁与 RWX `.fast` 段），且 `kritika_test\allmCommonDLL_NoOpt.dll`（889,344 B，SHA-256 `3cc3cc1e4edcbc5f`）亦含 11 处 `.text` 补丁与 RX `.fast` 段（原版 `.bak_orig` 为 `9efb402ebda4c2ed`）。客户端配置已将不存在的 `WorldList.ktest.xml` 修正为 `WorldList.xml`。网关自动六秒推进默认关闭，按客户端请求切换。验收需同时覆盖原版与补丁版客户端。
 
 ## 修复与回退
 
 修复了反编译造成的泛型丢失、字符串变量作用域、嵌套字段赋值、Lua 字符串扫描不前进等问题，增加启动预检查、启动失败清理、日志轮转与平滑停止。原 `app/server.jar` 未覆盖。
 
-部署前数据库与配置备份路径记录在 `build/deployment-backup.txt`。回退前先停服，再从该目录恢复 `start-server.cmd`、`stop-server.cmd`、`config.properties`；把 `launch-game.cmd` 恢复为客户端根目录的 `启动游戏.cmd`，按需恢复 `systemconfig.xml`。数据库备份只用于需要时的恢复，会丢失备份后新增进度，不应例行覆盖。
+部署前数据库与配置备份路径记录在 `build/deployment-backup.txt`。回退前先停服，再从该目录恢复 `start-server.cmd`、`stop-server.cmd`、`config.properties`，并按需恢复 `systemconfig.xml`。数据库备份只用于需要时的恢复，会丢失备份后新增进度，不应例行覆盖。

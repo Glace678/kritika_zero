@@ -1,5 +1,5 @@
-// 【模块职责】从中文植物资源文件读取可引用的植物 ID。
-// 【上游入口与下游输出】Phase9Endgame 通过资源根加载 PlantInfo_CN.xml，用于本地种植规则。
+// 【模块职责】从中文植物资源文件读取植物 ID、品阶、种子费用、生长时长与收获表。
+// 【上游入口与下游输出】Phase9Endgame 与 Phase9HomesteadActivities 通过资源根加载 PlantInfo_CN.xml。
 // 【线程模型与不变量】配置缓存并发共享，不记录种植者或完成时间。
 // 【安全修改指南（供人类与轻量 AI 阅读）】补植物需有原始资源行，读取失败不得当成已种植。
 
@@ -14,16 +14,45 @@ import org.w3c.dom.Element;
 import org.xml.sax.InputSource;
 
 final class Phase9Plants {
-  private static final Map<Path, Set<String>> CACHE =
+  record PlantSpec(
+      String id,
+      String grade,
+      int seedCost,
+      long growthSeconds,
+      int harvestGold,
+      int harvestEssence,
+      String rewardItem) {}
+
+  private static final Map<Path, Map<String, PlantSpec>> CACHE =
       new java.util.concurrent.ConcurrentHashMap<>();
 
   private Phase9Plants() {}
 
   static Set<String> ids(String root) {
+    return catalog(root).keySet();
+  }
+
+  static PlantSpec spec(String root, String id) {
+    return catalog(root).get(id);
+  }
+
+  static Map<String, PlantSpec> catalog(String root) {
     return CACHE.computeIfAbsent(Path.of(root).toAbsolutePath(), Phase9Plants::read);
   }
 
-  private static Set<String> read(Path root) {
+  private static PlantSpec buildSpec(String id, String grade) {
+    String normalized = (grade == null || grade.isBlank()) ? "HIGH" : grade.trim().toUpperCase(Locale.ROOT);
+    return switch (normalized) {
+      case "LOW" -> new PlantSpec(id, normalized, 10, 120L, 20, 1, "Plant_Harvest_" + id);
+      case "MIDDLE" -> new PlantSpec(id, normalized, 15, 180L, 30, 1, "Plant_Harvest_" + id);
+      case "RARE" -> new PlantSpec(id, normalized, 35, 600L, 70, 3, "Plant_Harvest_" + id);
+      case "LEGENDARY" -> new PlantSpec(id, normalized, 60, 1200L, 130, 4, "Plant_Harvest_" + id);
+      case "MYTH" -> new PlantSpec(id, normalized, 100, 1800L, 220, 6, "Plant_Harvest_" + id);
+      default -> new PlantSpec(id, normalized, 20, 300L, 35, 2, "Plant_Harvest_" + id);
+    };
+  }
+
+  private static Map<String, PlantSpec> read(Path root) {
     try {
       var documentBuilderFactory = DocumentBuilderFactory.newInstance();
       documentBuilderFactory.setFeature(
@@ -41,18 +70,21 @@ final class Phase9Plants {
               .newDocumentBuilder()
               .parse(new InputSource(new java.io.StringReader(text.substring(text.indexOf('<')))));
       var list = (Element) xml.getElementsByTagName("Objects").item(0);
-      var set = new HashSet<String>();
+      var map = new LinkedHashMap<String, PlantSpec>();
       for (var node = list.getFirstChild(); node != null; node = node.getNextSibling()) {
         if (!(node instanceof Element element) || !element.getTagName().equals("item")) {
           continue;
         }
-
         Element id = (Element) element.getElementsByTagName("Id").item(0);
-        if (id != null && !id.getAttribute("value").isBlank()) {
-          set.add(id.getAttribute("value"));
+        if (id == null || id.getAttribute("value").isBlank()) {
+          continue;
         }
+        String plantId = id.getAttribute("value");
+        Element gradeEl = (Element) element.getElementsByTagName("Grade").item(0);
+        String grade = gradeEl == null ? "HIGH" : gradeEl.getAttribute("value");
+        map.put(plantId, buildSpec(plantId, grade));
       }
-      return Set.copyOf(set);
+      return Map.copyOf(map);
     } catch (Exception ex) {
       throw new IllegalArgumentException("Invalid plant catalog", ex);
     }

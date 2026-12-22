@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】禁止从裸包直接改网格。无米制换算或未收到角色创建时不得扩展可见集。
 package org.jfzr.net.aoi;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
@@ -14,7 +15,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.protocol.StageLifecycleNativeCodec;
 import org.jfzr.session.Session;
@@ -22,7 +26,12 @@ import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 
 public final class VillagePositionStream {
+  public static final int OP_ACTION_SYNC = 0x66DC;
+  public static final int OP_POSITION_SYNC = 0xA8B2;
+  public static final int OP_DIRECTION_SYNC = 0x1379;
+  private static final int MAP_TYPE_TAG = 52878;
   private static final int CAPACITY = 512;
+  private static final double OUTER_METRES = 90.0;
   private static final long SECOND = 1_000_000_000L;
   private final SessionManager sessions;
   private final BiConsumer<Session, Packet> send;
@@ -30,6 +39,7 @@ public final class VillagePositionStream {
   private final double unitsPerMetre;
   private final long origin;
   private final TieredInterestGrid grid = new TieredInterestGrid(CAPACITY);
+  private final SpatialAoiGrid.Scenes spatial = new SpatialAoiGrid.Scenes();
   private final IdentityHashMap<Session, Seat> active = new IdentityHashMap<>();
   private final Seat[] members = new Seat[CAPACITY];
   private final int[] selected = new int[CAPACITY];
@@ -68,16 +78,28 @@ public final class VillagePositionStream {
 
   private record Frame(Seat owner, Map<String, Object> values) {}
 
-  public static VillagePositionStream configured(GameContext context) {
-    String scale = System.getProperty("jfzr.p14.aoi.unitsPerMetre");
-    if (scale == null) {
-      return null;
-    }
-    return new VillagePositionStream(context.sessions(), context::sendPacket, System::nanoTime,
-        Double.parseDouble(scale));
+  public static boolean isEnabled() {
+    return Boolean.parseBoolean(System.getProperty("jfzr.p14.aoi.enabled", "true"));
   }
 
-  VillagePositionStream(SessionManager registry, BiConsumer<Session, Packet> sink,
+  public static boolean spatialAoiEnabled() {
+    return Boolean.parseBoolean(System.getProperty("jfzr.p9.aoi", "true"));
+  }
+
+  public static boolean isMovementUplink(int opcode) {
+    return opcode == OP_ACTION_SYNC || opcode == OP_POSITION_SYNC || opcode == OP_DIRECTION_SYNC;
+  }
+
+  public static VillagePositionStream configured(GameContext context) {
+    if (!isEnabled()) {
+      return null;
+    }
+    String scale = System.getProperty("jfzr.p14.aoi.unitsPerMetre", "10.0");
+    return new VillagePositionStream(
+        context.sessions(), context::sendPacket, System::nanoTime, Double.parseDouble(scale));
+  }
+
+  public VillagePositionStream(SessionManager registry, BiConsumer<Session, Packet> sink,
       LongSupplier clock, double scale) {
     if (!Double.isFinite(scale) || scale <= 0) {
       throw new IllegalArgumentException("a positive world-units-per-metre scale is required");
@@ -106,6 +128,7 @@ public final class VillagePositionStream {
   }
 
   public synchronized void forget(Session session) {
+    spatial.forget(session);
     Seat seat = active.remove(session);
     if (seat != null) {
       grid.forget(seat.slot);
@@ -248,5 +271,257 @@ public final class VillagePositionStream {
       byte[] payload = StageLifecycleNativeCodec.encode(3872, Map.of("Positions", updates));
       send.accept(viewer.session, new Packet(3872, payload));
     }
+  }
+
+  public record ActionSync(
+      int serial, int actionSerial, int actionHash, Map<String, String> params,
+      float x, float y, float z, short dirX, short dirY, short moveX, short moveY,
+      int clientTime, int randomSeed, int prevActionSerial, int prevActionPlayTime, boolean skipValidation) {}
+
+  public record PositionSync(int serial, float x, float y, float z, int timeStamp) {}
+
+  public record DirectionSync(
+      int serial, float x, float y, float z, short dirX, short dirY, short moveX, short moveY) {}
+
+  public int onMovementUplink(Session sender, Packet packet) {
+    if (sender == null || packet == null || !isMovementUplink(packet.opcode()) || !canBroadcast(sender)) {
+      return 0;
+    }
+    try {
+      if (packet.opcode() == OP_POSITION_SYNC) {
+        PositionSync p = decodePositionSync(packet.body());
+        if (p.serial() != sender.playerSerial()) {
+          return 0;
+        }
+        return broadcastPositionSync(sender, new float[] {p.x(), p.y(), p.z()}, p.timeStamp());
+      }
+      if (packet.opcode() == OP_DIRECTION_SYNC) {
+        DirectionSync d = decodeDirectionSync(packet.body());
+        if (d.serial() != sender.playerSerial()) {
+          return 0;
+        }
+        return broadcastDirectionSync(
+            sender, new float[] {d.x(), d.y(), d.z()}, d.dirX(), d.dirY(), d.moveX(), d.moveY());
+      }
+      ActionSync a = decodeActionSync(packet.body());
+      if (a.serial() != sender.playerSerial()) {
+        return 0;
+      }
+      return broadcastActionSync(sender, a);
+    } catch (IllegalArgumentException badWire) {
+      return 0;
+    }
+  }
+
+  public int broadcastPositionSync(Session sender, float[] pos, int timeStamp) {
+    if (!canBroadcast(sender) || !validPoint(pos)) {
+      return 0;
+    }
+    sender.scenePosition(pos);
+    spatial.update(sender);
+    changed(sender);
+    return fanoutMovement(sender, pos, encodePositionSync(sender.playerSerial(), pos, timeStamp));
+  }
+
+  public int broadcastDirectionSync(
+      Session sender, float[] pos, short dirX, short dirY, short moveX, short moveY) {
+    if (!canBroadcast(sender) || !validPoint(pos)) {
+      return 0;
+    }
+    sender.scenePosition(pos);
+    float dx = dirX;
+    float dz = dirY;
+    float len = (float) Math.hypot(dx, dz);
+    if (len > 0f) {
+      sender.sceneDirection(new float[] {dx / len, 0f, dz / len});
+    }
+    spatial.update(sender);
+    changed(sender);
+    Packet pkt = encodeDirectionSync(sender.playerSerial(), pos, dirX, dirY, moveX, moveY);
+    return fanoutMovement(sender, pos, pkt);
+  }
+
+  public int broadcastActionSync(Session sender, ActionSync action) {
+    if (action == null || !canBroadcast(sender)) {
+      return 0;
+    }
+    float[] pos = new float[] {action.x(), action.y(), action.z()};
+    if (!validPoint(pos)) {
+      return 0;
+    }
+    sender.scenePosition(pos);
+    spatial.update(sender);
+    changed(sender);
+    return fanoutMovement(sender, pos, encodeActionSync(sender.playerSerial(), action));
+  }
+
+  private boolean canBroadcast(Session sender) {
+    return sender != null
+        && sender.stage() == Stage.GAME
+        && sender.characterId() > 0
+        && sender.playerSerial() != 0
+        && sender.currentStage() != null
+        && !sender.currentStage().isBlank()
+        && sender.channel().isActive();
+  }
+
+  private static boolean validPoint(float[] pos) {
+    return pos != null
+        && pos.length == 3
+        && Float.isFinite(pos[0])
+        && Float.isFinite(pos[1])
+        && Float.isFinite(pos[2]);
+  }
+
+  private int fanoutMovement(Session sender, float[] pos, Packet pkt) {
+    double maxDistSq = (OUTER_METRES * unitsPerMetre) * (OUTER_METRES * unitsPerMetre);
+    int delivered = 0;
+    for (Session peer : sessions.byStage(Stage.GAME)) {
+      if (peer == sender || !canBroadcast(peer) || !sameTownAndSector(sender, peer)) {
+        continue;
+      }
+      if (!withinRange(pos, peer.scenePosition(), maxDistSq)) {
+        continue;
+      }
+      send.accept(peer, pkt);
+      delivered++;
+    }
+    return delivered;
+  }
+
+  private static boolean sameTownAndSector(Session a, Session b) {
+    if (a.villageEntry() != b.villageEntry()) {
+      return false;
+    }
+    if (!a.currentStage().equals(b.currentStage())) {
+      return false;
+    }
+    String sa = a.combatSector() == null ? "" : a.combatSector();
+    String sb = b.combatSector() == null ? "" : b.combatSector();
+    return sa.equals(sb);
+  }
+
+  private static boolean withinRange(float[] a, float[] b, double maxDistSq) {
+    if (b == null || b.length < 3) {
+      return false;
+    }
+    double dx = a[0] - b[0];
+    double dz = a[2] - b[2];
+    return dx * dx + dz * dz <= maxDistSq;
+  }
+
+  public static Packet encodePositionSync(int serial, float[] pos, int timeStamp) {
+    PacketWriter w = new PacketWriter();
+    w.u32(serial).f32(pos[0]).f32(pos[1]).f32(pos[2]).u32(timeStamp);
+    return new Packet(OP_POSITION_SYNC, w.toByteArray());
+  }
+
+  public static PositionSync decodePositionSync(byte[] body) {
+    PacketReader r = new PacketReader(body);
+    if (r.remaining() < 20) {
+      throw new IllegalArgumentException("Truncated PositionSyncPacket (0xA8B2)");
+    }
+    int serial = (int) r.u32();
+    float x = f32(r);
+    float y = f32(r);
+    float z = f32(r);
+    int ts = (int) r.u32();
+    return new PositionSync(serial, x, y, z, ts);
+  }
+
+  public static Packet encodeDirectionSync(
+      int serial, float[] pos, short dirX, short dirY, short moveX, short moveY) {
+    PacketWriter w = new PacketWriter();
+    w.u32(serial).f32(pos[0]).f32(pos[1]).f32(pos[2]);
+    w.u16(dirX).u16(dirY).u16(moveX).u16(moveY);
+    return new Packet(OP_DIRECTION_SYNC, w.toByteArray());
+  }
+
+  public static DirectionSync decodeDirectionSync(byte[] body) {
+    PacketReader r = new PacketReader(body);
+    if (r.remaining() < 24) {
+      throw new IllegalArgumentException("Truncated DirectionSyncPacket (0x1379)");
+    }
+    int serial = (int) r.u32();
+    float x = f32(r);
+    float y = f32(r);
+    float z = f32(r);
+    return new DirectionSync(
+        serial, x, y, z, (short) r.u16(), (short) r.u16(), (short) r.u16(), (short) r.u16());
+  }
+
+  public static Packet encodeActionSync(int serial, ActionSync a) {
+    PacketWriter w = new PacketWriter();
+    w.u32(serial).u32(a.actionSerial()).u32(a.actionHash());
+    Map<String, String> params = a.params() == null ? Map.of() : a.params();
+    boolean hasParams = !params.isEmpty();
+    w.u8(hasParams ? 1 : 0);
+    if (hasParams) {
+      w.u16(OpcodeHash.hash16("Params")).u16(MAP_TYPE_TAG).u32(params.size());
+      for (var e : params.entrySet()) {
+        writeWString(w, e.getKey());
+        writeWString(w, e.getValue());
+      }
+    }
+    w.f32(a.x()).f32(a.y()).f32(a.z());
+    w.u16(a.dirX()).u16(a.dirY()).u16(a.moveX()).u16(a.moveY());
+    w.u32(a.clientTime()).u32(a.randomSeed()).u32(a.prevActionSerial()).u32(a.prevActionPlayTime());
+    w.u8(a.skipValidation() ? 1 : 0);
+    return new Packet(OP_ACTION_SYNC, w.toByteArray());
+  }
+
+  public static ActionSync decodeActionSync(byte[] body) {
+    PacketReader r = new PacketReader(body);
+    int serial = (int) r.u32();
+    int actionSerial = (int) r.u32();
+    int actionHash = (int) r.u32();
+    boolean hasParams = r.u8() != 0;
+    Map<String, String> params = new java.util.LinkedHashMap<>();
+    if (hasParams) {
+      if (r.u16() != OpcodeHash.hash16("Params") || r.u16() != MAP_TYPE_TAG) {
+        throw new IllegalArgumentException("Invalid ActionSync Params header");
+      }
+      int count = (int) r.u32();
+      if (count < 0 || count > 128) {
+        throw new IllegalArgumentException("ActionSync Params count out of bounds");
+      }
+      for (int i = 0; i < count; i++) {
+        params.put(readWString(r), readWString(r));
+      }
+    }
+    float x = f32(r);
+    float y = f32(r);
+    float z = f32(r);
+    short dx = (short) r.u16();
+    short dy = (short) r.u16();
+    short mx = (short) r.u16();
+    short my = (short) r.u16();
+    return new ActionSync(
+        serial, actionSerial, actionHash, params, x, y, z, dx, dy, mx, my,
+        (int) r.u32(), (int) r.u32(), (int) r.u32(), (int) r.u32(), r.u8() != 0);
+  }
+
+  private static float f32(PacketReader r) {
+    float v = Float.intBitsToFloat((int) r.u32());
+    if (!Float.isFinite(v)) {
+      throw new IllegalArgumentException("Nonfinite movement coordinate");
+    }
+    return v;
+  }
+
+  private static String readWString(PacketReader r) {
+    int count = r.u16();
+    if (count == 0 || r.remaining() < count * 2) {
+      throw new IllegalArgumentException("Invalid UTF-16LE wstring");
+    }
+    byte[] raw = r.bytes(count * 2);
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static void writeWString(PacketWriter w, String s) {
+    String safe = s == null ? "" : s;
+    w.u16(safe.length() + 1);
+    w.bytes(safe.getBytes(StandardCharsets.UTF_16LE));
+    w.u16(0);
   }
 }

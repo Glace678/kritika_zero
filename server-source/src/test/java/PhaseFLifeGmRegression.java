@@ -1,0 +1,315 @@
+// 【模块职责】回归验证 Phase F 生活玩法、师徒、成就/工单、载具校验与 GM 在线公告//gm 指令。
+// 【上游入口与下游输出】在独立临时 SQLite 库运行，验证 Fishing、Plant、Pet、Vehicle、Mentor、Achievement、Petition、GM。
+// 【线程模型与不变量】严禁触碰 ser/data/jfzr.db；每次运行使用独立临时目录并在结束清理。
+// 【安全修改指南（供人类与轻量 AI 阅读）】新增断言保持失败可定位，不吞异常。
+
+import java.nio.file.*;
+import java.sql.*;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.CopyOnWriteArrayList;
+import org.jfzr.admin.LiveGmOperator;
+import org.jfzr.admin.SqliteWriteBatchEngine;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.*;
+import org.jfzr.physics.ServerPhysicsWorld;
+import org.jfzr.physics.Vec;
+import org.jfzr.physics.WaterZoneInteractionService;
+import org.jfzr.protocol.*;
+import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
+import org.jfzr.session.Stage;
+
+public final class PhaseFLifeGmRegression {
+  private static int passed;
+
+  private static final class TestClock extends Clock {
+    long sec = 1_730_000_000L;
+
+    @Override
+    public ZoneId getZone() {
+      return ZoneOffset.UTC;
+    }
+
+    @Override
+    public Clock withZone(ZoneId zone) {
+      return Clock.fixed(instant(), zone);
+    }
+
+    @Override
+    public Instant instant() {
+      return Instant.ofEpochSecond(sec);
+    }
+  }
+
+  private static void check(boolean cond, String label) {
+    if (!cond) {
+      throw new AssertionError("FAIL: " + label);
+    }
+    passed++;
+  }
+
+  private static void rejects(ThrowingOp op, String label) throws Exception {
+    try {
+      op.run();
+    } catch (IllegalArgumentException | P12WaveStateDao.BusinessRejectionException ex) {
+      passed++;
+      return;
+    }
+    throw new AssertionError("Expected rejection: " + label);
+  }
+
+  @FunctionalInterface
+  private interface ThrowingOp {
+    void run() throws Exception;
+  }
+
+  private static void seed(Path dir, Database db) throws Exception {
+    Path sdb = Files.createDirectories(dir.resolve("Common/Database"));
+    Files.writeString(
+        sdb.resolve("PlantInfo_CN.xml"),
+        """
+        <allm><Objects>
+          <item><Id value="Plant_Low_Herb"/><Grade value="LOW"/></item>
+          <item><Id value="Plant_Rare_Orchid"/><Grade value="RARE"/></item>
+          <item><Id value="Plant_Drogon_Egg"/></item>
+        </Objects></allm>""");
+    db.applySchema();
+    Phase9Endgame.install(db);
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO account(id,login,password_hash) VALUES(1,'gm_user',''),(2,'player_two','')");
+      st.execute(
+          "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+              + "VALUES(1,1,0,'MentorOne',1,70,5000),(2,2,0,'PupilTwo',2,20,2000)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+              + "slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,"
+              + "item_serial INTEGER NOT NULL,item_serial_hi INTEGER DEFAULT 0,"
+              + "item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,grade TEXT DEFAULT 'LOW',"
+              + "durability REAL DEFAULT 100,stack_count INTEGER DEFAULT 1,"
+              + "equipped INTEGER DEFAULT 0,tab INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p4_account_collection(account_id,category,collection_id,"
+              + "PRIMARY KEY(account_id,category,collection_id))");
+      st.execute("INSERT INTO p4_account_collection VALUES(1,'PET','Pet_Alpha')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p14_permanent_vehicle("
+              + "account_id INTEGER NOT NULL,vehicle_id TEXT NOT NULL,source_uid INTEGER NOT NULL UNIQUE,"
+              + "PRIMARY KEY(account_id,vehicle_id))");
+      st.execute("INSERT INTO p14_permanent_vehicle VALUES(1,'Vehicle_SportCar',99001)");
+    }
+  }
+
+  private static void testPhase9Life(Path dir, Database db) throws Exception {
+    System.clearProperty("jfzr.p9.endgame");
+    check(Phase9GameplayRouter.isEnabled(), "Phase9 default-enabled");
+    System.setProperty("jfzr.p9.endgame", "false");
+    check(!Phase9GameplayRouter.isEnabled(), "Phase9 explicit opt-out");
+    System.clearProperty("jfzr.p9.endgame");
+
+    Phase9Endgame nullClockGame = new Phase9Endgame(db, 1, dir.toString(), null);
+    check(nullClockGame.clock() != null, "Pet/Phase9 non-null default clock");
+
+    TestClock clock = new TestClock();
+    Phase9Endgame game = new Phase9Endgame(db, 1, dir.toString(), clock);
+    Path nav = dir.resolve("water_zones_nav.json");
+    Files.writeString(
+        nav,
+        """
+        {"version":1,"zones":[{"map":"town","polygon":[[0,0],[10,0],[10,10],[0,10]],
+        "surfaceY":1,"limit":1.2,"drag":0.7,"depth":[0.4,0.5,0.6,0.5]}]}""");
+    ServerPhysicsWorld world =
+        new ServerPhysicsWorld(true, List.of(), WaterZoneInteractionService.load(nav), true, e -> {});
+    world.observe(7, "town", new Vec(3, 1, 3), 1L);
+    game.prepare(world, 7, 2L);
+    clock.sec += 5;
+    Packet fishReq = requestPacket(0x1893, new byte[0]);
+    Packet reply = Phase9GameplayRouter.dispatch(game, fishReq, world, 7, 5_000_000_000L);
+    check(reply.opcode() == 0x92AD && reply.bodyLength() == 17 && reply.body()[0] == 0, "0x92AD valid");
+    var caught = game.lastFishCatch();
+    check(caught != null && !caught.itemId().isBlank() && caught.gold() > 0, "real fish item caught");
+    check(game.count(caught.itemId()) == 1, "fish item in p9_goods");
+    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id=?", caught.itemId()) == 1,
+        "fish item in character_inventory");
+    check(reply.body()[4] != 0 || reply.body()[5] != 0, "0x92AD carries fish hash");
+
+    long goldStart = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    game.sow("Plant_Low_Herb", 0);
+    game.sow("Plant_Rare_Orchid", 1);
+    game.sow("Plant_Drogon_Egg", 2);
+    check(game.activeGardenSlots().size() == 3, "multi-slot planting (3 slots)");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldStart - (10 + 35 + 20), "grade seed costs");
+    rejects(() -> game.harvest(1), "rare plant not mature at t=0");
+    clock.sec += 121;
+    game.harvest(0);
+    rejects(() -> game.harvest(1), "rare plant still growing at 121s");
+    check(game.count("Plant_Harvest_Plant_Low_Herb") == 1, "low harvest item persisted");
+    clock.sec += 500;
+    game.harvest(1);
+    game.harvest(2);
+    check(game.activeGardenSlots().isEmpty(), "all garden slots harvested");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldStart - 65 + 20 + 70 + 35, "grade harvest gold");
+    game.explore(1, 0);
+    clock.sec += 601;
+    check(game.returnPet(0) == 1, "pet expedition completes with injected clock");
+  }
+
+  private static void testVehicle(Database db) {
+    int ownedHash = (int) OpcodeHash.hash("Vehicle_SportCar");
+    int fakeHash = (int) OpcodeHash.hash("Vehicle_Unowned_Jet");
+    var denied = VehicleValidationService.validateAndBuild(db, 1, 77, fakeHash);
+    check(!denied.allowed() && denied.result() == VehicleValidationService.RESULT_NOT_OWNED, "reject unowned vehicle");
+    var allowed = VehicleValidationService.validateAndBuild(db, 1, 77, ownedHash);
+    check(allowed.allowed() && allowed.replyPacket().opcode() == 0x1089, "allow owned vehicle");
+    var dismount = VehicleValidationService.validateAndBuild(db, 1, 77, 0);
+    check(dismount.allowed() && dismount.vehicleHash() == 0, "allow dismount");
+    var otherChar = VehicleValidationService.validateAndBuild(db, 2, 88, ownedHash);
+    check(!otherChar.allowed(), "reject other account vehicle");
+  }
+
+  private static void testMentor(Database db) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    long r1 = P12FriendMentorService.registerMentor(dao, 1, "gm_user", 1, "Pro", "Carry");
+    long r2 = P12FriendMentorService.registerMentor(dao, 2, "player_two", 2, "Helper", "Hi");
+    check(r1 > 0 && r2 > 0, "mentor registrations persisted");
+    var page1 =
+        P12FriendMentorService.listIds(
+            dao, "SELECT id FROM p12_mentor_registration WHERE active=1 ORDER BY id DESC", 1, 1);
+    check(page1.items().size() == 1 && page1.totalCount() == 2 && page1.totalPages() == 2, "real mentor pagination");
+    long applyId = P12FriendMentorService.applyMentor(dao, r1, 1, 2);
+    check(P12FriendMentorService.replyMentor(dao, 1, applyId, true), "mentor accept binding");
+    long mentorGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    long pupilGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=2");
+    var m1 = P12FriendMentorService.recordMilestone(dao, applyId, 60);
+    check(m1.milestonePoints() == 60 && !P12FriendMentorService.claimGraduation(dao, applyId), "cannot graduate early");
+    P12FriendMentorService.recordMilestone(dao, applyId, 40);
+    check(P12FriendMentorService.claimGraduation(dao, applyId), "graduate once milestone reached");
+    check(!P12FriendMentorService.claimGraduation(dao, applyId), "cannot double-claim graduation");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == mentorGoldBefore + P12FriendMentorService.GRADUATION_GOLD, "mentor reward gold");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == pupilGoldBefore + P12FriendMentorService.GRADUATION_GOLD, "apprentice reward gold");
+  }
+
+  private static void testAchievementsAndPetition(Database db) throws Exception {
+    long goldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=2");
+    var p1 = AchievementAndPetitionService.recordProgress(db, 2, "ACH_ANGLER_10", 4);
+    check(!p1.completed() && !AchievementAndPetitionService.claimReward(db, 2, "ACH_ANGLER_10"), "incomplete achievement rejected");
+    var p2 = AchievementAndPetitionService.recordProgress(db, 2, "ACH_ANGLER_10", 10);
+    check(p2.completed() && p2.progress() == 10, "achievement clamped at target");
+    check(AchievementAndPetitionService.claimReward(db, 2, "ACH_ANGLER_10"), "claim completed achievement");
+    check(!AchievementAndPetitionService.claimReward(db, 2, "ACH_ANGLER_10"), "cannot double-claim achievement");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == goldBefore + 3000L, "achievement gold granted");
+
+    var t1 = AchievementAndPetitionService.submitPetition(db, 2, "Bug report", "Door stuck", 3);
+    check(t1.id() > 0 && "OPEN".equals(t1.status()), "petition submit");
+    check(AchievementAndPetitionService.listPetitions(db, 2, false).size() == 1, "petition list");
+    rejects(() -> AchievementAndPetitionService.getPetitionStatus(db, 1, t1.id(), false), "non-owner denied");
+    var statusGm = AchievementAndPetitionService.getPetitionStatus(db, 1, t1.id(), true);
+    check(statusGm.id() == t1.id(), "gm status lookup allowed");
+    var closed = AchievementAndPetitionService.closePetition(db, 1, t1.id(), "Fixed", true);
+    check("CLOSED".equals(closed.status()) && "Fixed".equals(closed.resolution()), "petition closed");
+    check(AchievementAndPetitionService.listPetitions(db, 2, false).isEmpty(), "closed hidden when includeClosed=false");
+  }
+
+  private static void testLiveGm(Database db) throws Exception {
+    SessionManager sessions = new SessionManager();
+    Session gmSession = new Session("s-gm", null, Stage.GAME);
+    gmSession.account("gm_user");
+    gmSession.characterId(1);
+    Session normalSession = new Session("s-player", null, Stage.GAME);
+    normalSession.account("player_two");
+    normalSession.characterId(2);
+    sessions.add(gmSession);
+    sessions.add(normalSession);
+
+    List<Packet> delivered = new CopyOnWriteArrayList<>();
+    try (SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 8, 3)) {
+      LiveGmOperator gm = new LiveGmOperator(db, sessions, engine);
+      try {
+        gm.setNoticeBroadcaster((sess, pkt) -> delivered.add(pkt));
+        LiveGmOperator.grantGmRole(db, "gm_user", "GM_OPERATOR", "bootstrap");
+
+        var denied = gm.executeInGameCommand(normalSession, "/gm notice hack");
+        check(Boolean.FALSE.equals(denied.get("ok")) && "access_denied".equals(denied.get("error")),
+            "non-GM /gm denied");
+        check(delivered.isEmpty(), "denied /gm delivers zero packets");
+
+        var noticeRes = gm.executeInGameCommand(gmSession, "/gm notice Server restart in 5m");
+        check(Boolean.TRUE.equals(noticeRes.get("ok")), "authorized /gm notice ok");
+        check(((Number) noticeRes.get("delivered")).intValue() == 2 && delivered.size() == 2,
+            "notice delivered to both online sessions");
+        check(delivered.getFirst().opcode() == P12ProgressionMiscService.S2C_ANNONCE_WORLD_NOTICE,
+            "0x2DBC WorldNoticeByUser packet emitted");
+
+        var statusRes = gm.executeInGameCommand(gmSession, "/gm status");
+        check(Boolean.TRUE.equals(statusRes.get("ok")) && ((Number) statusRes.get("online")).intValue() == 2,
+            "/gm status ok");
+        var reloadRes = gm.executeInGameCommand(gmSession, "/gm reload");
+        check(Boolean.TRUE.equals(reloadRes.get("ok")), "/gm reload ok");
+        var kickRes = gm.executeInGameCommand(gmSession, "/gm kick CHARACTER 2");
+        check(Boolean.TRUE.equals(kickRes.get("ok")), "/gm kick ok");
+        check(scalar(db, "SELECT count(*) FROM p9_admin_audit_log WHERE action='gm_denied'") == 1,
+            "denied /gm audited");
+        check(scalar(db, "SELECT count(*) FROM p9_admin_audit_log WHERE action='broadcast'") == 1,
+            "broadcast audited");
+      } finally {
+        gm.close();
+      }
+    }
+  }
+
+  private static Packet requestPacket(int op, byte[] payload) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    int crc = 0;
+    var header =
+        new PacketWriter().u16(FrameCodec.HEADER_LEN + body.length).u16(FrameCodec.HASH_NETSTREAM).u16(op);
+    for (byte v : header.bytes(payload).u8(0).toByteArray()) {
+      crc ^= (v & 255) << 8;
+      for (int i = 0; i < 8; i++) {
+        crc = ((crc << 1) ^ ((crc & 32768) != 0 ? 0x8005 : 0)) & 65535;
+      }
+    }
+    body[body.length - 2] = (byte) (crc >>> 8);
+    body[body.length - 1] = (byte) crc;
+    return new Packet(op, body);
+  }
+
+  private static long scalar(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static void deleteTree(Path root) throws Exception {
+    try (var walk = Files.walk(root)) {
+      walk.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+    }
+  }
+
+  public static void main(String[] args) throws Exception {
+    Path dir = Files.createTempDirectory("phase-f-gm-");
+    Path dbFile = dir.resolve("phasef.db");
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database db = new Database(dbFile.toString(), SoloBalance.from(props))) {
+      seed(dir, db);
+      testPhase9Life(dir, db);
+      testVehicle(db);
+      testMentor(db);
+      testAchievementsAndPetition(db);
+      testLiveGm(db);
+      System.out.println("PhaseFLifeGmRegression PASS assertions=" + passed);
+    } finally {
+      deleteTree(dir);
+    }
+  }
+}

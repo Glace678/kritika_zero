@@ -1,32 +1,35 @@
 # KRITIKA 本地服务端
 
-当前已切换为可构建的 `server-source/build/server.jar`，运行与构建说明见 [server-source/README.md](server-source/README.md)。在客户端根目录双击 `启动服务端.cmd` / `停止服务端.cmd`；`启动游戏.cmd` 会先确认服务端就绪。日志现位于 `server-source/logs/server.log`，数据库仍为 `data/jfzr.db`。原 `app/server.jar` 保留作对照。
+当前已切换为可构建的 `server-source/build/server.jar`，运行与构建说明见 [server-source/README.md](server-source/README.md)。在本目录使用 `start-server.cmd` / `stop-server.cmd`（或 `powershell -NoProfile -ExecutionPolicy Bypass -File server-source/manage-server.ps1 Status`）；客户端根目录的旧 `启动服务端.cmd` / `停止服务端.cmd` / `启动游戏.cmd` 已移除。日志位于 `server-source/logs/server.log`，数据库仍为 `data/jfzr.db`。原 `app/server.jar` 保留作对照。
 
-下文是切换前的历史说明，其中 `Kritika.exe`、旧世界列表和启动方式描述已过时；当前客户端入口是 `JFZR.exe --config systemconfig.xml`。
+当前客户端入口为 `JFZR.exe --config systemconfig.xml`。请注意二进制版本差异：
+- `E:\疾风之刃\bin32\JFZR.exe`（47,505,920 B，SHA-256 `89c09408c06ae749`）与 `kritika_test\JFZR.exe.bak_orig` 一致，为**未打补丁原版**。
+- `kritika_test\JFZR.exe`（47,510,016 B，SHA-256 `18a6aab2e41ee4b1`）为**已打补丁版**（含 15 处 `.text` 补丁及 RWX `.fast` 段）。
+- `kritika_test\allmCommonDLL_NoOpt.dll`（889,344 B，SHA-256 `3cc3cc1e4edcbc5f`）亦含 11 处 `.text` 补丁及 RX `.fast` 段（原版备份 `.bak_orig` 为 `9efb402ebda4c2ed`）。回归验收应同时覆盖原版与补丁版客户端。
 
 移植自 `E:\疾风之刃\bin32\ser` 的 JFZR 学习用服务端（同一 allm 引擎：WorldStatus → Gateway → Game 三段协议、opcode 按消息名哈希派生跨版本稳定）。服务端数据源与参考服务端相同：`E:\疾风之刃\Resource`（解包 XML）。
 
 ## 使用
 
-1. 双击 `start-server.cmd` 开服（窗口保持开着；Ctrl+C 或直接关窗口即停服，也可用 `stop-server.cmd`）。
-2. 启动 `kritika_test\Kritika.exe`。客户端配置无需改动：
-   - `WorldList.xml` 的 World 2「China」已指向 `127.0.0.1:3333`，`PatchConfig.ini` 的 `[World] Current=2` 默认选它。
-   - 注意走 `Kritika.exe` 直启；`KritikaPatcher.exe` 会尝试连官方 CDN（`kritika-cdn.qijisoft.com`）并失败。
-3. 登录界面随意输入账号（首次登录自动建号，密码任意，服务端不校验）——本端未启用启动器票据模式（`jfzr.launcher.enabled=false`），走的是“旧服务端自动建号”逻辑。
-4. 端口分配：WorldStatus=3333（客户端 WorldList 指定）、Gateway=3332、Game=3331，与参考服务端（39038/39036/39035）可同时运行互不冲突。
-5. 排障看 `logs\server.log`（所有收发帧都有 opcode+hex 记录）；数据库在 `data\jfzr.db`。
+1. 在本目录运行 `start-server.cmd` 开服（`stop-server.cmd` 平滑停服；其余辅助脚本包括 `import-sdb.cmd`、`rotate-logs.cmd`）。
+2. 启动 `kritika_test\JFZR.exe --config systemconfig.xml`（或用 `JFZR.exe.bak_orig` 对照验收）。
+   - `WorldList.xml` 已指向 `127.0.0.1:23333`。
+   - 注意不要走 `KritikaPatcher.exe`（会尝试连接失效的官方 CDN）。
+3. 鉴权要求：Phase A 已移除 loopback 无条件绕过与空密码自动建号；账号需已存在且通过加盐密码（`pbkdf2$` / `sha256$`）或启用启动器票据验证（`jfzr.launcher.enabled=true`）。仅本地测试可显式传 `-Djfzr.auth.allowTestAutoCreate=true`（默认严格为 `false`）。
+4. 端口分配：WorldStatus=**23333**、Gateway=**23332**、Game=**23331**（避开 WinNAT 动态保留段），与参考服务端（39038/39036/39035）可同时运行互不冲突。
+5. 排障看 `server-source/logs/server.log`；数据库在 `data/jfzr.db`（备份前须停服并确认 `.db-wal` 已 checkpoint）。
 
 ## 与参考服务端的差异
 
 | 项 | 参考端（bin32\ser） | 本端（kritika_test\ser） |
 | --- | --- | --- |
-| WorldStatus/Gateway/Game 端口 | 39038 / 39036 / 39035 | 3333 / 3332 / 3331 |
-| 启动方式 | JFZRServer.exe（自带 .NET 宿主） | start-server.cmd（直接调 java，见下） |
-| 启动器票据模式 | 开启（须走 JFZRLauncher 注册/登录） | 关闭（客户端原生 LogOn 直接收，任意账号自动建号） |
+| WorldStatus/Gateway/Game 端口 | 39038 / 39036 / 39035 | 23333 / 23332 / 23331 |
+| 启动方式 | JFZRServer.exe（自带 .NET 宿主） | start-server.cmd / manage-server.ps1 |
+| 登录鉴权 | 启动器票据模式（`jfzr.launcher.enabled=true`） | 加盐密码验证或启动器票据；默认禁自动建号、禁 loopback 绕过 |
 | 数据库 | bin32\ser\data\jfzr.db | 独立副本（初始状态为参考库整体拷贝，含其账号与角色，两服互不影响） |
 | 资源根 | ../../Resource | ../../Resource（相同；服务端启动时需读其中的关卡规则 XML 与 FontConfig） |
 
-不使用 JFZRServer.exe 宿主的原因：它会传 `-Djfzr.launcher.enabled=true`，网关会拒收无票据的原生登录；Kritika 客户端没有对应启动器，所以用 cmd 直启 java 并省掉该参数（省略即 false → 原生登录放行）。
+不使用 JFZRServer.exe 宿主的原因：它会传 `-Djfzr.launcher.enabled=true`；若启用启动器模式需先签发一次性登录票据，否则需通过 Phase A 加盐密码鉴权登录（不再允许 loopback 绕过或空密码自动建号）。
 
 ## 重建/刷新数据
 
@@ -44,7 +47,8 @@
 
 ```text
 kritika_test/
-  Kritika.exe / WorldList.xml / PatchConfig.ini（客户端，无需改动）
+  JFZR.exe / JFZR.exe.bak_orig / WorldList.xml / systemconfig.xml
+  allmCommonDLL_NoOpt.dll / allmCommonDLL_NoOpt.dll.bak_orig
   resource/            客户端自带打包资源（.db 格式，服务端不使用）
   ser/
     start-server.cmd    开服

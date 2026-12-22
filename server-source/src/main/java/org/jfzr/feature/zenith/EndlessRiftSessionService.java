@@ -6,16 +6,47 @@
 
 package org.jfzr.feature.zenith;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.Map;
+import java.util.Set;
 import java.util.SplittableRandom;
 import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.pvp.arena.FisherPolicy;
 import org.jfzr.stage.RiftPreview;
 
 public final class EndlessRiftSessionService {
+  public static final int OP_RIFT_ENTER = 0xF901;
+  public static final int OP_RIFT_MOVE = 0xF902;
+  public static final int OP_RIFT_PROGRESS = 0xF903;
+  public static final int OP_RIFT_CLAIM_REWARD = 0xF904;
+  public static final int OP_RIFT_STATUS = 0xF905;
+  public static final int OP_RIFT_EXIT = 0xF906;
+
+  public static final int S2C_RIFT_ENTER = 0xF911;
+  public static final int S2C_RIFT_MOVE = 0xF912;
+  public static final int S2C_RIFT_PROGRESS = 0xF913;
+  public static final int S2C_RIFT_CLAIM_REWARD = 0xF914;
+  public static final int S2C_RIFT_STATUS = 0xF915;
+  public static final int S2C_RIFT_EXIT = 0xF916;
+
+  public static final Set<Integer> SUPPORTED_OPCODES = Set.of(
+      OP_RIFT_ENTER, OP_RIFT_MOVE, OP_RIFT_PROGRESS,
+      OP_RIFT_CLAIM_REWARD, OP_RIFT_STATUS, OP_RIFT_EXIT);
+
   private static final int GRID = 6;
   private static final int[] DIR_DR = {-1, 0, 1, 0};
   private static final int[] DIR_DC = {0, 1, 0, -1};
+
+  public record RiftReward(boolean claimed, boolean alreadyClaimed, int floor, int gold, int shards) {}
 
   public record RiftFloorState(
       long characterId,
@@ -39,6 +70,8 @@ public final class EndlessRiftSessionService {
     byte[] doorMasks;
     double lastEntropy = Math.log(3.0);
     boolean cleared;
+    int maxClearedFloor;
+    final Set<Integer> claimedFloors = ConcurrentHashMap.newKeySet();
 
     MutableSession(long characterId, long seed) {
       this.characterId = characterId;
@@ -63,6 +96,33 @@ public final class EndlessRiftSessionService {
   }
 
   private final Map<Long, MutableSession> sessions = new ConcurrentHashMap<>();
+
+  public static boolean supports(int opcode) {
+    return SUPPORTED_OPCODES.contains(opcode);
+  }
+
+  public static void ensureSchema(Database db) throws SQLException {
+    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      ensureSchema(conn);
+      tx.commit();
+    }
+  }
+
+  public static void ensureSchema(Connection conn) throws SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS rift_sessions ("
+              + "character_id INTEGER PRIMARY KEY, seed INTEGER NOT NULL,"
+              + "current_floor INTEGER NOT NULL, current_cell INTEGER NOT NULL,"
+              + "max_cleared_floor INTEGER NOT NULL DEFAULT 0,"
+              + "active INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS rift_reward_claims ("
+              + "character_id INTEGER NOT NULL, floor INTEGER NOT NULL,"
+              + "gold_reward INTEGER NOT NULL, shard_reward INTEGER NOT NULL,"
+              + "claimed_at INTEGER NOT NULL, PRIMARY KEY(character_id, floor))");
+    }
+  }
 
   public RiftFloorState startRun(long characterId, long seed) {
     MutableSession s = new MutableSession(characterId, seed);
@@ -90,10 +150,170 @@ public final class EndlessRiftSessionService {
       s.lastEntropy = u.entropy();
       if (bossDefeated) {
         s.cleared = true;
+        s.maxClearedFloor = Math.max(s.maxClearedFloor, s.floor);
         s.advanceFloorLocked();
       }
       return s.snapshot();
     }
+  }
+
+  public Packet handlePacket(long characterId, Packet packet) {
+    return handlePacket(null, characterId, packet);
+  }
+
+  public Packet handlePacket(Database db, long characterId, Packet packet) {
+    if (packet == null || !supports(packet.opcode())) {
+      throw new IllegalArgumentException("Unsupported EndlessRift opcode");
+    }
+    PacketReader reader = new PacketReader(packet.body() == null ? new byte[0] : packet.body());
+    return switch (packet.opcode()) {
+      case OP_RIFT_ENTER -> handleEnter(db, characterId, reader.remaining() >= 8 ? reader.u64() : System.nanoTime());
+      case OP_RIFT_MOVE -> handleMove(db, characterId, reader.remaining() >= 4 ? (int) reader.u32() : -1);
+      case OP_RIFT_PROGRESS -> handleProgressFloor(
+          db, characterId,
+          reader.remaining() >= 4 ? (int) reader.u32() : 0,
+          reader.remaining() >= 1 && reader.u8() != 0);
+      case OP_RIFT_CLAIM_REWARD -> handleClaimReward(
+          db, characterId, reader.remaining() >= 4 ? (int) reader.u32() : 0);
+      case OP_RIFT_STATUS -> handleQueryStatus(characterId);
+      case OP_RIFT_EXIT -> handleExit(db, characterId);
+      default -> throw new IllegalArgumentException("Unsupported EndlessRift opcode");
+    };
+  }
+
+  public Packet handleEnter(Database db, long characterId, long seed) {
+    if (characterId <= 0L) {
+      return statusPacket(S2C_RIFT_ENTER, 1, null);
+    }
+    RiftFloorState state = startRun(characterId, seed);
+    persistSession(db, state, 0, true);
+    return statusPacket(S2C_RIFT_ENTER, 0, state);
+  }
+
+  public Packet handleMove(Database db, long characterId, int dir) {
+    try {
+      RiftFloorState state = moveDirection(characterId, dir);
+      MutableSession s = sessions.get(characterId);
+      persistSession(db, state, s == null ? 0 : s.maxClearedFloor, true);
+      return statusPacket(S2C_RIFT_MOVE, 0, state);
+    } catch (IllegalArgumentException | IllegalStateException rejected) {
+      return statusPacket(S2C_RIFT_MOVE, 1, null);
+    }
+  }
+
+  public Packet handleProgressFloor(Database db, long characterId, int dodgeLane, boolean bossDefeated) {
+    try {
+      RiftFloorState state = observePlayerDodgeAndAdvance(characterId, dodgeLane, bossDefeated);
+      MutableSession s = sessions.get(characterId);
+      persistSession(db, state, s == null ? 0 : s.maxClearedFloor, true);
+      return statusPacket(S2C_RIFT_PROGRESS, 0, state);
+    } catch (IllegalArgumentException | IllegalStateException rejected) {
+      return statusPacket(S2C_RIFT_PROGRESS, 1, null);
+    }
+  }
+
+  public RiftReward claimReward(Database db, long characterId, int floor) {
+    MutableSession s = sessions.get(characterId);
+    if (s == null || floor <= 0 || floor > s.maxClearedFloor) {
+      return new RiftReward(false, false, floor, 0, 0);
+    }
+    int gold = 100 * floor;
+    int shards = 2 + floor;
+    if (db != null) {
+      return claimRewardDb(db, characterId, floor, gold, shards);
+    }
+    if (!s.claimedFloors.add(floor)) {
+      return new RiftReward(false, true, floor, 0, 0);
+    }
+    return new RiftReward(true, false, floor, gold, shards);
+  }
+
+  private RiftReward claimRewardDb(Database db, long characterId, int floor, int gold, int shards) {
+    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      ensureSchema(conn);
+      String sql = "INSERT OR IGNORE INTO rift_reward_claims(character_id,floor,gold_reward,shard_reward,claimed_at)"
+          + " VALUES(?,?,?,?,?)";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, characterId);
+        ps.setInt(2, floor);
+        ps.setInt(3, gold);
+        ps.setInt(4, shards);
+        ps.setLong(5, System.currentTimeMillis());
+        if (ps.executeUpdate() == 0) {
+          tx.commit();
+          return new RiftReward(false, true, floor, 0, 0);
+        }
+      }
+      tx.commit();
+      return new RiftReward(true, false, floor, gold, shards);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("EndlessRift reward claim failed", failure);
+    }
+  }
+
+  public Packet handleClaimReward(Database db, long characterId, int floor) {
+    RiftReward r = claimReward(db, characterId, floor);
+    int code = 1;
+    if (r.claimed()) {
+      code = 0;
+    } else if (r.alreadyClaimed()) {
+      code = 2;
+    }
+    return new Packet(S2C_RIFT_CLAIM_REWARD,
+        new PacketWriter().u32(code).u32(r.floor()).u32(r.gold()).u32(r.shards()).toByteArray());
+  }
+
+  public Packet handleQueryStatus(long characterId) {
+    MutableSession s = sessions.get(characterId);
+    if (s == null) {
+      return statusPacket(S2C_RIFT_STATUS, 1, null);
+    }
+    synchronized (s) {
+      return statusPacket(S2C_RIFT_STATUS, 0, s.snapshot());
+    }
+  }
+
+  public Packet handleExit(Database db, long characterId) {
+    MutableSession removed = sessions.remove(characterId);
+    if (removed == null) {
+      return new Packet(S2C_RIFT_EXIT, new PacketWriter().u32(1).u32(0).toByteArray());
+    }
+    persistSession(db, removed.snapshot(), removed.maxClearedFloor, false);
+    return new Packet(S2C_RIFT_EXIT, new PacketWriter().u32(0).u32(removed.maxClearedFloor).toByteArray());
+  }
+
+  private void persistSession(Database db, RiftFloorState st, int maxCleared, boolean active) {
+    if (db == null || st == null) { return; }
+    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      ensureSchema(conn);
+      String sql = "INSERT INTO rift_sessions(character_id,seed,current_floor,current_cell,max_cleared_floor,active,updated_at)"
+          + " VALUES(?,?,?,?,?,?,?) ON CONFLICT(character_id) DO UPDATE SET"
+          + " seed=excluded.seed,current_floor=excluded.current_floor,current_cell=excluded.current_cell,"
+          + "max_cleared_floor=max(max_cleared_floor,excluded.max_cleared_floor),active=excluded.active,updated_at=excluded.updated_at";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, st.characterId());
+        ps.setLong(2, st.seed());
+        ps.setInt(3, st.floor());
+        ps.setInt(4, st.currentCell());
+        ps.setInt(5, maxCleared);
+        ps.setInt(6, active ? 1 : 0);
+        ps.setLong(7, System.currentTimeMillis());
+        ps.executeUpdate();
+      }
+      tx.commit();
+    } catch (SQLException failure) {
+      throw new IllegalStateException("EndlessRift session persist failed", failure);
+    }
+  }
+
+  private static Packet statusPacket(int s2cOp, int status, RiftFloorState st) {
+    PacketWriter w = new PacketWriter().u32(status);
+    if (st == null) {
+      return new Packet(s2cOp, w.u32(0).u32(0).u32(0).toByteArray());
+    }
+    w.u32(st.floor()).u32(st.currentCell()).u32(st.bossCell()).u8(st.floorCleared() ? 1 : 0)
+        .u32(st.doorMasks().length).bytes(st.doorMasks()).f64(st.bossEntropy());
+    return new Packet(s2cOp, w.toByteArray());
   }
 
   private MutableSession require(long characterId) {

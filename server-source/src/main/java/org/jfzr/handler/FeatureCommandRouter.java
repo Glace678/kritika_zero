@@ -50,7 +50,7 @@ final class FeatureCommandRouter {
     index.positioned("social.guild", (h, s, p) -> h.guild.handle(s, p.opcode(), p.body()),
         GuildCodec.REQUESTS.stream().mapToInt(Integer::intValue).toArray());
     index.game("feature.request", (h, s, p) -> h.features.onUplink(s, p),
-        OP_FEATURE_REQUEST_3F91, OP_FEATURE_REQUEST_5BE6, OP_FEATURE_REQUEST_6309, OP_FEATURE_REQUEST_7D77, OP_FEATURE_REQUEST_9587, OP_FEATURE_REQUEST_9BE5, OP_FEATURE_REQUEST_B9DC, OP_FEATURE_REQUEST_C1A1, OP_FEATURE_REQUEST_C30D, OP_FEATURE_REQUEST_EDB5);
+        OP_FEATURE_REQUEST_3F91, OP_FEATURE_REQUEST_5BE6, OP_FEATURE_REQUEST_6309, OP_FEATURE_REQUEST_7D77, OP_FEATURE_REQUEST_9587, OP_FEATURE_REQUEST_9BE5, OP_FEATURE_REQUEST_B9DC, OP_FEATURE_REQUEST_C1A1, OP_FEATURE_REQUEST_C30D, OP_FEATURE_REQUEST_44AF, OP_FEATURE_REQUEST_ECB5);
     index.game("feature.observe", FeatureCommandRouter::recordIfUnhandled, OP_FEATURE_OBSERVE);
   }
 

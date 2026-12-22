@@ -55,6 +55,9 @@ public final class P12WaveHandlers {
     LinkedHashMap<String, Object> overrides = new LinkedHashMap<>();
     int characterId = Math.max(0, clientSession.characterId());
     populateCommonIdentity(overrides, clientSession);
+    if (routeContractAndLucky(stateDao, characterId, packet, overrides)) {
+      return overrides;
+    }
     switch (routeSchema.wave()) {
       case 1 ->
           P12CombatStageService.handleWave1(
@@ -73,6 +76,43 @@ public final class P12WaveHandlers {
               stateDao, characterId, clientSession, routeSchema.systemName(), packet, overrides);
     }
     return overrides;
+  }
+
+  private static boolean routeContractAndLucky(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Packet packet,
+      Map<String, Object> overrides) {
+    int opcode = packet.opcode();
+    if (!ContractAndLuckyService.supports(opcode)
+        || opcode == ContractAndLuckyService.OP_DEADLY_MODE_CHANGE
+        || opcode == ContractAndLuckyService.OP_SERVANT_RIDE_VEHICLE
+        || opcode == ContractAndLuckyService.OP_DEADLY_FULL_GAUGE
+        || opcode == ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER
+        || opcode == ContractAndLuckyService.OP_LUCKY_DRAW
+        || opcode == ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN
+        || opcode == ContractAndLuckyService.OP_LUCKY_EVENT_EXPIRED
+        || opcode == ContractAndLuckyService.OP_LUCKY_RANK_INFO
+        || opcode == ContractAndLuckyService.OP_LUCKY_FIX_AFFIX
+        || opcode == ContractAndLuckyService.OP_LUCKY_LANTERN_RANK
+        || opcode == ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX) {
+      return false;
+    }
+    if (characterId <= 0 || stateDao == null) {
+      overrides.put("Result", 1);
+      return true;
+    }
+    try {
+      var res =
+          ContractAndLuckyService.handlePacket(
+              stateDao.database(), characterId, packet, System.currentTimeMillis() / 1000L);
+      overrides.put("Result", res.accepted() ? 0 : 1);
+      overrides.putAll(res.fields());
+      return true;
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException(
+          "ContractAndLuckyService failed for opcode=0x" + Integer.toHexString(opcode), failure);
+    }
   }
 
   private static void populateCommonIdentity(

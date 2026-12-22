@@ -1,0 +1,133 @@
+// 【模块职责】解析全部 17 条 PartySystem 上行二进制帧并分派至 PartyRuntimeService。
+// 【上游入口与下游输出】PartyRuntimeService.handle 调用 dispatch；读取载荷后转调对应组队生命周期方法。
+// 【线程模型与不变量】无共享可变状态；每帧独立 PacketReader，仅读取已校验的协议字段顺序。
+// 【安全修改指南（供人类与轻量 AI 阅读）】增改字段须核对 p12_wire_schemas.tsv，勿绕过服务层权限与锁检查。
+
+package org.jfzr.party;
+
+import java.util.List;
+import java.util.function.BiConsumer;
+import org.jfzr.party.PartyModels.PartySnapshot;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.session.Session;
+
+final class PartyWireDispatcher {
+  private PartyWireDispatcher() {}
+
+  static void dispatch(
+      PartyRuntimeService service,
+      Session sender,
+      int opcode,
+      PacketReader r,
+      BiConsumer<Session, Packet> sink) {
+    switch (opcode) {
+      case PartyModels.OP_C2S_REQUEST_CREATE_PARTY -> onCreate(service, sender, r);
+      case PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE -> service.setReady(sender, r.remaining() > 0 && r.u8() != 0);
+      case PartyModels.OP_C2S_INVITE -> service.invite(sender, readOptStr(r));
+      case PartyModels.OP_C2S_REQUEST_MY_PARTY_INFO -> onMyParty(service, sender, sink);
+      case PartyModels.OP_C2S_START_ENTER_WAITING -> service.startEnterWaiting(sender, readOptI32(r));
+      case PartyModels.OP_C2S_ACCEPT -> service.respondInvite(sender, readOptI32(r));
+      case PartyModels.OP_C2S_REQUEST_CHANGE_PARTY_INFO -> onChangeInfo(service, sender, r);
+      case PartyModels.OP_C2S_REQUEST_JOIN_PARTY -> onJoin(service, sender, r);
+      case PartyModels.OP_C2S_ACCEPT_JOIN_PARTY -> onAcceptJoin(service, sender, r);
+      case PartyModels.OP_C2S_REQUEST_PLAYER_LIST_FOR_INVITE -> onPlayerList(service, sender, sink);
+      case PartyModels.OP_C2S_KICK -> service.kick(sender, readOptStr(r));
+      case PartyModels.OP_C2S_CHANGE_LEADER -> service.transferLeader(sender, readOptStr(r));
+      case PartyModels.OP_C2S_CANCEL_ENTER_WAITING -> service.cancelEnterWaiting(sender);
+      case PartyModels.OP_C2S_REQUEST_PARTY_INFO_LIST -> onPartyList(service, sender, r, sink);
+      case PartyModels.OP_C2S_REQUEST_PARTY_INFO -> onPartyInfo(service, sender, r, sink);
+      case PartyModels.OP_C2S_STEP_IN_WARP_GATE -> onStepWarp(service, sender, r);
+      case PartyModels.OP_C2S_LEAVE -> service.leave(sender);
+      default -> { }
+    }
+  }
+
+  private static String readOptStr(PacketReader r) {
+    return r.remaining() >= 2 ? PartyModels.readWString(r) : "";
+  }
+
+  private static int readOptI32(PacketReader r) {
+    return r.remaining() >= 4 ? (int) r.u32() : 0;
+  }
+
+  private static void onCreate(PartyRuntimeService service, Session sender, PacketReader r) {
+    String title = PartyModels.readWString(r);
+    String region = PartyModels.readWString(r);
+    int stageHash = (int) r.u32();
+    int difficulty = (int) r.u32();
+    int maxMembers = (int) r.u32();
+    String password = PartyModels.readWString(r);
+    boolean autoAccept = r.u8() != 0;
+    service.createParty(sender, title, region, stageHash, sender.currentStage(), difficulty, maxMembers, password, autoAccept);
+  }
+
+  private static void onChangeInfo(PartyRuntimeService service, Session sender, PacketReader r) {
+    int partySerial = (int) r.u32();
+    String title = PartyModels.readWString(r);
+    String region = PartyModels.readWString(r);
+    int stageHash = (int) r.u32();
+    int difficulty = (int) r.u32();
+    int maxMembers = (int) r.u32();
+    String password = PartyModels.readWString(r);
+    boolean autoAccept = r.u8() != 0;
+    service.changePartyInfo(sender, partySerial, title, region, stageHash, difficulty, maxMembers, password, autoAccept);
+  }
+
+  private static void onJoin(PartyRuntimeService service, Session sender, PacketReader r) {
+    String playerId = PartyModels.readWString(r);
+    String password = readOptStr(r);
+    service.requestJoinParty(sender, playerId, password);
+  }
+
+  private static void onAcceptJoin(PartyRuntimeService service, Session sender, PacketReader r) {
+    int result = (int) r.u32();
+    String playerId = PartyModels.readWString(r);
+    service.acceptJoinParty(sender, playerId, result == 0);
+  }
+
+  private static void onPartyList(
+      PartyRuntimeService service, Session sender, PacketReader r, BiConsumer<Session, Packet> sink) {
+    int perPage = r.remaining() >= 4 ? Math.max(1, (int) r.u32()) : 10;
+    int pageIdx = r.remaining() >= 4 ? Math.max(0, (int) r.u32()) : 0;
+    if (r.remaining() >= 1) {
+      r.u8();
+    }
+    if (r.remaining() >= 2) {
+      PartyModels.readWString(r);
+    }
+    if (r.remaining() >= 4) {
+      r.u32();
+    }
+    String region = readOptStr(r);
+    int stageHash = readOptI32(r);
+    List<PartySnapshot> found = service.listParties(region, stageHash, pageIdx, perPage);
+    int total = service.countParties(region, stageHash);
+    sink.accept(sender, PartyModels.encodePartyInfoListResult(found, total, sender.characterId()));
+  }
+
+  private static void onPartyInfo(
+      PartyRuntimeService service, Session sender, PacketReader r, BiConsumer<Session, Packet> sink) {
+    int serial = readOptI32(r);
+    PartySnapshot info = service.getPartyInfo(serial);
+    boolean mine = info != null && info.members().stream().anyMatch(m -> m.characterId() == sender.characterId());
+    sink.accept(sender, PartyModels.encodePartyInfoResult(info, mine));
+  }
+
+  private static void onMyParty(
+      PartyRuntimeService service, Session sender, BiConsumer<Session, Packet> sink) {
+    PartySnapshot mine = service.getMyPartyInfo(sender.characterId());
+    sink.accept(sender, PartyModels.encodePartyInfoResult(mine, mine != null));
+  }
+
+  private static void onPlayerList(
+      PartyRuntimeService service, Session sender, BiConsumer<Session, Packet> sink) {
+    sink.accept(sender, PartyModels.encodePlayerListForInviteResult(service.listPlayersForInvite(sender.characterId())));
+  }
+
+  private static void onStepWarp(PartyRuntimeService service, Session sender, PacketReader r) {
+    boolean stepIn = r.remaining() > 0 && r.u8() != 0;
+    String warpGateId = readOptStr(r);
+    service.stepInWarpGate(sender, stepIn, warpGateId);
+  }
+}

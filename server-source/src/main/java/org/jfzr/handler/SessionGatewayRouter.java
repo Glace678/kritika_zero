@@ -4,18 +4,26 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.SessionValuesDao;
+import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.FeaturePackets;
 import org.jfzr.game.SessionSelectionSync;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.protocol.GameBatch;
+import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.LoginTailFrames;
+import org.jfzr.protocol.NativeScalarCodec;
+import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PlayerManagement;
+import org.jfzr.protocol.QuestStateNativeCodec;
 import org.jfzr.protocol.RoleBusinessFrames;
-import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.ServerFrameCatalog;
 import org.jfzr.session.Session;
 import org.jfzr.util.Hex;
@@ -47,53 +55,67 @@ final class SessionGatewayRouter {
 
   static void onSwitchChannel(GameHandler game, Session clientSession, Packet packet) {
     log.info("[Game] Accepted channel handoff");
-
+    if (!StagePresentationFrames.legacyReplayFallback()) {
+      sendDynamicChannelHandoff(game, clientSession);
+      FeatureCommandRouter.registerAvailableQuests(game, clientSession, false);
+      return;
+    }
     for (int index = 1; index <= 5; index++) {
       GameBatch.Frame currentFrame = new ServerFrameCatalog(game.ctx).frame(clientSession, index);
       if (currentFrame == null) {
-        log.warn("[Game]   \u5f15\u5bfc\u5e27 #{} \u7f3a\u5931", index);
+        log.warn("[Game] guide frame #{} missing", index);
       } else {
         StagePresentationFrames.sendCapturedPacket(game,
             clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
       }
     }
-
-    log.info(
-        "[Game] \u5f15\u5bfc\u5e27\u5df2\u4e0b\u53d1\uff08\u542b 0xBF8A SwitchChannel"
-            + " \u786e\u8ba4\uff09");
     FeatureCommandRouter.registerAvailableQuests(game, clientSession, false);
+  }
+
+  private static void sendDynamicChannelHandoff(GameHandler game, Session clientSession) {
+    for (int idx = 1; idx <= 3; idx++) {
+      game.ctx.sendPacket(clientSession, game.ctx.loginFrames().byIndex(clientSession, idx));
+    }
+    game.ctx.sendPacket(clientSession, game.ctx.loginFrames().switchChannelResult(clientSession));
+    game.ctx.sendPacket(clientSession, new StageBusinessFrames(game.ctx).clock());
   }
 
   static void onRequestSwitchChannel(GameHandler game, Session clientSession, Packet packet) {
     String leadingWString = PlayerManagement.readLeadingWString(packet.body());
     log.info(
-        "[Game] ★RequestSwitchChannel(开始游戏) channelId='{}' body={} → 回 0xBF8A 切频道确认",
+        "[Game] RequestSwitchChannel channelId='{}' body={}",
         leadingWString,
         Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 60)));
-    GameBatch.Frame currentFrame = new ServerFrameCatalog(game.ctx).frame(clientSession, 4);
-    if (currentFrame == null) {
-      log.warn(
-          "[Game]   \u5f15\u5bfc\u5e27 #4 (0xBF8A) \u7f3a\u5931\uff0c\u65e0\u6cd5\u5e94\u7b54");
-    } else {
-      StagePresentationFrames.sendCapturedPacket(game,
-          clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
-      log.info(
-          "[Game]   已回 0xBF8A SwitchChannel ({}B) —— 客户端应解除 Lock 并进入频道",
-          currentFrame.body().length);
-      if (clientSession.enter151Pending()) {
-        log.info("[Game]   ★检测到 SDB 就绪（0x1299）⇒ 放行挂账的 #151 JoinVillage");
-        RoleIdentityFrames.sendEnter151IfPending(game, clientSession);
-      }
+    Packet reply = StagePresentationFrames.legacyReplayFallback()
+        ? legacyFramePacket(game, clientSession, 4)
+        : game.ctx.loginFrames().switchChannelResult(clientSession);
+    if (reply == null) {
+      log.warn("[Game] SwitchChannel (0xBF8A) missing");
+      return;
+    }
+    StagePresentationFrames.sendCapturedPacket(game, clientSession, reply);
+    if (clientSession.enter151Pending()) {
+      RoleIdentityFrames.sendEnter151IfPending(game, clientSession);
     }
   }
 
   static void onSecondPassword(GameHandler game, Session clientSession, Packet packet) {
-    log.info("[Game] RequestSecondPasswordState \u2192 \u56de #6 0xEF98");
-    GameBatch.Frame currentFrame = new ServerFrameCatalog(game.ctx).frame(clientSession, 6);
-    if (currentFrame != null) {
-      StagePresentationFrames.sendCapturedPacket(game,
-          clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
+    if (StagePresentationFrames.legacyReplayFallback()) {
+      Packet legacy = legacyFramePacket(game, clientSession, 6);
+      if (legacy != null) {
+        StagePresentationFrames.sendCapturedPacket(game, clientSession, legacy);
+      }
+      return;
     }
+    long accountId = StagePresentationFrames.resolveDbAccountId(game, clientSession);
+    int state = accountId > 0L ? new SessionValuesDao(game.ctx.database()).secondPasswordState(accountId) : 3;
+    Packet reply = NativeScalarCodec.encode(61336, Map.of("SecondPasswordState", state));
+    game.ctx.sendPacket(clientSession, reply);
+  }
+
+  private static Packet legacyFramePacket(GameHandler game, Session session, int frameIndex) {
+    GameBatch.Frame frame = new ServerFrameCatalog(game.ctx).frame(session, frameIndex);
+    return frame == null ? null : new Packet(frame.opcode(), frame.body());
   }
 
   static void onListPlayers(GameHandler game, Session clientSession, Packet packet) {
@@ -133,18 +155,20 @@ final class SessionGatewayRouter {
       visibleCharacters = visibleCharacters.stream().limit((long) roleListLimit).toList();
     }
 
-    for (int index = 8; index <= 12; index++) {
-      GameBatch.Frame currentFrame = new ServerFrameCatalog(game.ctx).frame(clientSession, index);
-      if (currentFrame != null) {
-        StagePresentationFrames.sendCapturedPacket(game,
-            clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
+    if (!StagePresentationFrames.legacyReplayFallback()) {
+      sendDynamicRoleListPreamble(game, clientSession, loginId);
+    } else {
+      for (int index = 8; index <= 12; index++) {
+        Packet legacy = legacyFramePacket(game, clientSession, index);
+        if (legacy != null) {
+          StagePresentationFrames.sendCapturedPacket(game, clientSession, legacy);
+        }
       }
-    }
-
-    GameBatch.Frame loginFrame = new ServerFrameCatalog(game.ctx).frame(clientSession, 13);
-    if (loginFrame != null) {
-      byte[] loginPayload = RoleListBuilder.wstr(loginId);
-      StagePresentationFrames.sendCapturedPacket(game, clientSession, new Packet(loginFrame.opcode(), loginPayload));
+      Packet beginLegacy = legacyFramePacket(game, clientSession, 13);
+      if (beginLegacy != null) {
+        StagePresentationFrames.sendCapturedPacket(
+            game, clientSession, NativeScalarCodec.encode(beginLegacy.opcode(), Map.of("AccountId", loginId)));
+      }
     }
 
     RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(game.ctx);
@@ -171,32 +195,94 @@ final class SessionGatewayRouter {
           .put(currentCharacter.id(), currentSnapshot.equipment().revision());
     }
 
-    for (int currentIndex = 29; currentIndex <= 30; currentIndex++) {
-      GameBatch.Frame frame2 = new ServerFrameCatalog(game.ctx).frame(clientSession, currentIndex);
-      if (frame2 != null) {
-        StagePresentationFrames.sendCapturedPacket(game, clientSession, new Packet(frame2.opcode(), frame2.body()));
+    if (!StagePresentationFrames.legacyReplayFallback()) {
+      sendDynamicRoleListTail(game, clientSession, loginId, visibleCharacters.isEmpty());
+    } else {
+      for (int currentIndex = 29; currentIndex <= 30; currentIndex++) {
+        Packet legacy = legacyFramePacket(game, clientSession, currentIndex);
+        if (legacy != null) {
+          StagePresentationFrames.sendCapturedPacket(game, clientSession, legacy);
+        }
       }
     }
-
-    log.info(
-        "[Game] \u89d2\u8272\u5217\u8868\u672c\u5730\u6784\u9020\u5b8c\u6210\uff08\u89d2\u8272 {}"
-            + " \u4e2a\uff09",
-        visibleCharacters.size());
+    log.info("[Game] role list constructed dynamically ({} chars)", visibleCharacters.size());
     finishRoleList(game, clientSession);
   }
 
-  static void finishRoleList(GameHandler game, Session clientSession) {
-    var entries = LoginTailFrames.build(game.ctx, clientSession);
-
-    for (LoginTailFrames.Item item : entries) {
-      StagePresentationFrames.sendCapturedPacket(game, clientSession, new Packet(item.opcode(), item.body()));
+  private static void sendDynamicRoleListPreamble(GameHandler game, Session session, String loginId) {
+    long accountId = StagePresentationFrames.resolveDbAccountId(game, session);
+    int cash = 0;
+    int boundCash = 0;
+    if (accountId > 0L) {
+      FeatureDb db = new FeatureDb(game.ctx.database());
+      cash = db.cashPoint(accountId);
+      boundCash = db.boundCashPoint(accountId);
     }
+    game.ctx.sendPacket(session, new Packet(61256, FeaturePackets.cashInfo(cash, boundCash)));
+    game.ctx.sendPacket(session, new Packet(39954, NativeStructuredCodec.encode(39954, NativeStructuredCodec.absentState(39954))));
+    game.ctx.sendPacket(session, new Packet(51473, NativeStructuredCodec.encode(51473, NativeStructuredCodec.absentState(51473))));
+    game.ctx.sendPacket(
+        session,
+        NativeScalarCodec.encode(17682, Map.of("Dia", cash, "Quartz", boundCash, "DailyDiaUsage", 0, "DailyQuartzUsage", 0)));
+    game.ctx.sendPacket(session, NativeScalarCodec.encode(36974, Map.of("AccountId", loginId)));
+  }
 
-    log.info("[Game] business login tail sent: {}", entries.size());
+  private static void sendDynamicRoleListTail(
+      GameHandler game, Session session, String loginId, boolean isNewbie) {
+    game.ctx.sendPacket(
+        session,
+        NativeScalarCodec.encode(
+            56335,
+            Map.of("AccountId", loginId, "SelectedPlayerId", "", "ConnectionSerial", 0L, "SendingType", 1L)));
+    game.ctx.sendPacket(
+        session,
+        NativeScalarCodec.encode(62132, Map.of("IsNewbie", isNewbie, "NewbieExpiration", 0L)));
+  }
+
+  static void finishRoleList(GameHandler game, Session clientSession) {
+    if (!StagePresentationFrames.legacyReplayFallback()) {
+      sendDynamicLoginTail(game, clientSession);
+    } else {
+      var entries = LoginTailFrames.build(game.ctx, clientSession);
+      for (LoginTailFrames.Item item : entries) {
+        StagePresentationFrames.sendCapturedPacket(game, clientSession, new Packet(item.opcode(), item.body()));
+      }
+      log.info("[Game] legacy login tail sent: {}", entries.size());
+    }
     CharacterDao.Character localCharacter = CombatActionRouter.charOf(game, clientSession);
     clientSession.equipmentSnapshot(
         localCharacter == null ? null : game.ctx.equipment().snapshot(localCharacter.id()));
     RoleEquipmentFrames.startEquipmentWatch(game, clientSession);
+  }
+
+  private static void sendDynamicLoginTail(GameHandler game, Session session) {
+    long now = LoginProtocolCodec.appleMicroseconds(LocalDateTime.now(ZoneOffset.UTC));
+    CharacterDao.Character ch = CombatActionRouter.charOf(game, session);
+    String playerId = ch == null ? "" : ch.name();
+    game.ctx.sendPacket(session, NativeScalarCodec.encode(50624, Map.of("ResetDailyTime", "06:00:00", "ServerTime", now)));
+    game.ctx.sendPacket(
+        session,
+        new Packet(
+            20597,
+            QuestStateNativeCodec.encode(
+                20597,
+                Map.of(
+                    "RandomQuestIdTable", List.of(),
+                    "RandomPvpMissionIdTable", List.of(),
+                    "PlayerSelected", ch == null ? 0L : 1L,
+                    "ServerDateTime", now,
+                    "ResetDaily", 0L))));
+    game.ctx.sendPacket(session, NativeScalarCodec.encode(64614, Map.of("RewardablePackageCount", 0L)));
+    game.ctx.sendPacket(session, NativeScalarCodec.encode(6623, Map.of("ServerTime", now)));
+    game.ctx.sendPacket(session, new Packet(57904, NativeStructuredCodec.encode(57904, NativeStructuredCodec.absentState(57904))));
+    game.ctx.sendPacket(session, NativeScalarCodec.encode(1043, Map.of()));
+    game.ctx.sendPacket(session, NativeScalarCodec.encode(39455, Map.of("PlayerId", playerId)));
+    game.ctx.sendPacket(session, new Packet(105, NativeStructuredCodec.encode(105, NativeStructuredCodec.absentState(105))));
+    game.ctx.sendPacket(session, NativeScalarCodec.encode(47998, Map.of("ResetAccountMissionList", false, "AccountResetType", 0L)));
+    game.ctx.sendPacket(session, NativeScalarCodec.encode(59621, Map.of()));
+    game.ctx.sendPacket(session, NativeScalarCodec.encode(53314, Map.of()));
+    game.ctx.sendPacket(session, NativeScalarCodec.encode(25570, Map.of()));
+    log.info("[Game] dynamic login tail sent: 12 frames");
   }
 
   static void onRequestServerTime(GameHandler game, Session clientSession, Packet packet) {

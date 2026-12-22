@@ -432,6 +432,7 @@ public final class ZenithSocialRegression {
     ack(alice, 0x92C8, new PacketWriter().u32(7).u32(2).bytes(wide(seven)).toByteArray());
     check("7".equals(scalar("SELECT pos_x FROM p14_auto_card WHERE card_id='" + seven + "'")), "move lost");
     ack(alice, 0x2EC2, EMPTY);
+    check(rejectEnd(alice), "premature 0xDDCD before both POSITIONED accepted");
     ack(bob, 0x2EC2, EMPTY);
   }
 
@@ -466,17 +467,34 @@ public final class ZenithSocialRegression {
       List<Packet> emitted = new ArrayList<>();
       boolean handled = P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), online,
           new Packet(0xDDCD, ZenithSocialLoopback.businessWire(0xDDCD, EMPTY, 0)), emitted::add);
-      check(handled && emitted.isEmpty(), "unconfirmed winner published");
+      check(handled && emitted.size() == 1, "expected authoritative end reply, got " + emitted.size());
+      var route = P12BinaryWireCodec.route(0xDDCD);
+      check(emitted.getFirst().opcode() == route.s2cOpcode(), "unexpected end reply opcode");
+      var endReply = P12BinaryWireCodec.decodeReply(route, emitted.getFirst().body());
+      check(endReply != null, "end reply failed to decode");
       P12WaveRouter.flushBatchEngine(db);
       check("1".equals(scalar("SELECT hit_count FROM p12_wave_audit_log WHERE c2s_opcode=56781"
-          + " AND character_id=101")), "rejection not audited");
+          + " AND character_id=101")), "settlement not audited");
     } finally {
       live.finishAndReleaseAll();
     }
-    check("0".equals(scalar("SELECT sum(clear_count) FROM p12_autobattle_session")), "false clear");
-    check(dao.loadProgressionLevel(101, "autobattle_clears", 0) == 0, "false progress");
+    check("1".equals(scalar("SELECT count(*) FROM p14_auto_battle_log")), "authoritative battle log missing");
+    check("2".equals(scalar("SELECT count(*) FROM p14_auto_rating")), "rating rows missing");
+    check("1".equals(scalar("SELECT sum(clear_count) FROM p12_autobattle_session")), "winner clear missing");
+    int winnerId = Integer.parseInt(scalar("SELECT winner_id FROM p14_auto_battle_log LIMIT 1"));
+    check(dao.loadProgressionLevel(winnerId, "autobattle_clears", 0) == 1, "winner progress missing");
+    check(rejectEnd(alice), "duplicate 0xDDCD accepted");
+    check("1".equals(scalar("SELECT count(*) FROM p14_auto_battle_log")), "duplicate 0xDDCD re-settled");
     check("1".equals(scalar("SELECT count(*) FROM character_inventory")), "unearned item");
     check("7".equals(scalar("SELECT stack_count FROM character_inventory WHERE id=8")), "lost material");
+  }
+
+  private boolean rejectEnd(Session player) {
+    Map<String, Object> out = new java.util.HashMap<>();
+    org.jfzr.pvp.arena.autobattle.AutoBattleRooms.apply(
+        dao, player.characterId(), player, new Packet(0xDDCD, EMPTY), out);
+    Object res = out.get("Result");
+    return res instanceof Number n && n.intValue() != 0;
   }
 
   private void race(int number) throws Exception {

@@ -66,7 +66,8 @@ final class OpcodeCatalog {
   static final int OP_FEATURE_REQUEST_B9DC = 0xB9DC;
   static final int OP_FEATURE_REQUEST_C1A1 = 0xC1A1;
   static final int OP_FEATURE_REQUEST_C30D = 0xC30D;
-  static final int OP_FEATURE_REQUEST_EDB5 = 0xEDB5;
+  static final int OP_FEATURE_REQUEST_44AF = 0x44AF;
+  static final int OP_FEATURE_REQUEST_ECB5 = 0xECB5;
   static final int OP_FEATURE_OBSERVE = 0x16C3;
   static final int OP_GATEWAY_SELECTION_D102 = 0xD102;
   static final int OP_GATEWAY_SELECTION_F707 = 0xF707;

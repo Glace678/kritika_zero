@@ -8,10 +8,28 @@ import static org.jfzr.feature.Phase9Endgame.*;
 
 import java.sql.*;
 import java.util.*;
+import org.jfzr.data.Database;
 import org.jfzr.protocol.OpcodeHash;
 
-final class Phase9ForceActivities {
+public final class Phase9ForceActivities {
+  public static final Set<Integer> SUPPORTED_OPCODES = Set.of(
+      0xD652, 0x1192, 0x389B, 0xE6AA, 0x1259);
+
+  public record ForceEntryState(int key, int opt, int saved, int cube) {}
+
+  public record CubeState(int slot, int grade, int locked, String statName, float statValue) {}
+
+  public record ForceSnapshot(
+      List<ForceEntryState> forces,
+      List<CubeState> cubes,
+      Map<Integer, Integer> toleranceLevels,
+      Map<String, Double> aggregatedStats) {}
+
   private Phase9ForceActivities() {}
+
+  public static boolean supports(int opcode) {
+    return SUPPORTED_OPCODES.contains(opcode);
+  }
 
   static void unlock(Phase9Endgame ctx, int hash) throws Exception {
     var entry = ctx.forces().resolve(hash);
@@ -131,5 +149,111 @@ final class Phase9ForceActivities {
               connection, "UPDATE p9_tolerance SET lvl=lvl+1 WHERE owner=? AND k=?", ctx.who, type);
           return lvl + 1;
         });
+  }
+
+  public static int dispatchOp(Phase9Endgame ctx, int opcode, int arg0, int arg1) throws Exception {
+    if (!supports(opcode)) {
+      throw new IllegalArgumentException("Unsupported ForceSystem opcode: 0x" + Integer.toHexString(opcode));
+    }
+    return switch (opcode) {
+      case 0x1259 -> { unlock(ctx, arg0); yield arg0; }
+      case 0xD652 -> { activate(ctx, arg0, arg1); yield arg1; }
+      case 0x1192 -> { change(ctx, arg0, arg1); yield arg1; }
+      case 0xE6AA -> { save(ctx, arg0); yield arg0; }
+      case 0x389B -> enhance(ctx, arg0);
+      default -> throw new IllegalArgumentException("Unsupported ForceSystem opcode");
+    };
+  }
+
+  public static ForceSnapshot querySnapshot(Database db, long characterId) throws SQLException {
+    try (Connection conn = db.open()) {
+      List<ForceEntryState> forces = readForces(conn, characterId);
+      List<CubeState> cubes = readCubes(conn, characterId);
+      Map<Integer, Integer> tol = readTolerance(conn, characterId);
+      Map<String, Double> stats = aggregateStats(conn, characterId, cubes, tol);
+      return new ForceSnapshot(forces, cubes, tol, stats);
+    }
+  }
+
+  private static List<ForceEntryState> readForces(Connection conn, long owner) throws SQLException {
+    if (!tableExists(conn, "p9_force")) { return List.of(); }
+    String sql = "SELECT k,opt,saved,cube FROM p9_force WHERE owner=? ORDER BY k";
+    List<ForceEntryState> out = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(new ForceEntryState(rs.getInt(1), rs.getInt(2), rs.getInt(3), rs.getInt(4)));
+        }
+      }
+    }
+    return List.copyOf(out);
+  }
+
+  private static List<CubeState> readCubes(Connection conn, long owner) throws SQLException {
+    if (!tableExists(conn, "p9_cubes")) { return List.of(); }
+    String sql = "SELECT c.slot,c.grade,c.locked,coalesce(r.name,''),coalesce(r.value,0)"
+        + " FROM p9_cubes c LEFT JOIN p9_cube_roll r ON r.owner=c.owner AND r.slot=c.slot"
+        + " WHERE c.owner=? ORDER BY c.slot";
+    List<CubeState> out = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(new CubeState(rs.getInt(1), rs.getInt(2), rs.getInt(3), rs.getString(4), rs.getFloat(5)));
+        }
+      }
+    }
+    return List.copyOf(out);
+  }
+
+  private static Map<Integer, Integer> readTolerance(Connection conn, long owner) throws SQLException {
+    if (!tableExists(conn, "p9_tolerance")) { return Map.of(); }
+    String sql = "SELECT k,lvl FROM p9_tolerance WHERE owner=? ORDER BY k";
+    Map<Integer, Integer> out = new TreeMap<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) { out.put(rs.getInt(1), rs.getInt(2)); }
+      }
+    }
+    return Map.copyOf(out);
+  }
+
+  private static Map<String, Double> aggregateStats(
+      Connection conn, long owner, List<CubeState> cubes, Map<Integer, Integer> tol)
+      throws SQLException {
+    Map<String, Double> totals = new TreeMap<>();
+    if (tableExists(conn, "p9_force_stats")) {
+      String sql = "SELECT name,coalesce(sum(applied),0) FROM p9_force_stats WHERE owner=? GROUP BY name";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, owner);
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            double v = rs.getDouble(2);
+            if (v != 0.0) { totals.merge(rs.getString(1), v, Double::sum); }
+          }
+        }
+      }
+    }
+    for (CubeState cube : cubes) {
+      if (!cube.statName().isBlank() && cube.statValue() != 0.0f) {
+        totals.merge("cube." + cube.statName(), (double) cube.statValue(), Double::sum);
+      }
+    }
+    tol.forEach((type, lvl) -> {
+      if (lvl > 0) { totals.merge("tolerance." + type, (double) lvl, Double::sum); }
+    });
+    return Map.copyOf(totals);
+  }
+
+  private static boolean tableExists(Connection conn, String table) throws SQLException {
+    String sql = "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, table);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && rs.getInt(1) == 1;
+      }
+    }
   }
 }

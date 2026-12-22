@@ -89,6 +89,34 @@ public final class NativeItemCodec {
         });
   }
 
+  static void enchantData(NativeWireCodec.Wire wire) {
+    wire.string("Id");
+    wire.objects(
+        "Statuses",
+        "Apple::IncreaseStatus",
+        statusWire -> {
+          statusWire.string("Id");
+          statusWire.string("IncreaseType");
+          statusWire.f32("Value");
+          statusWire.f32("RelativeRate");
+        });
+    events(wire, "EventOptions");
+  }
+
+  static void enchants(NativeWireCodec.Wire wire, String enchantsKey) {
+    wire.list(
+        enchantsKey,
+        52878,
+        entryWire -> {
+          entryWire.u32("Key");
+          entryWire.object(
+              "Value",
+              "item_second_" + entryWire.index,
+              hash("Apple::Item::EnchantData"),
+              NativeItemCodec::enchantData);
+        });
+  }
+
   static void schema(NativeWireCodec.Wire wire) {
     wire.constant("$typeTag", 2, 24720L);
     long u16 = wire.u16("OptionalFlags");
@@ -110,7 +138,7 @@ public final class NativeItemCodec {
         wire.i32("EnhanceLevel");
         empty(wire, "IdentifiedOptions", 14652);
         empty(wire, "Essences", 14652);
-        empty(wire, "Enchants", 52878);
+        enchants(wire, "Enchants");
 
         for (String text : List.of("IsSealed", "IsBoosting", "IsUnidentified", "IsTradable")) {
           wire.bool8(text);
@@ -235,6 +263,32 @@ public final class NativeItemCodec {
       Map<String, Float> lookup,
       long inputBasicId,
       long localBasicId) {
+    List<Map<String, Object>> liveEnchants =
+        org.jfzr.economy.EnchantService.loadWireEnchantsBySerial(basicId);
+    return basic(
+        basicIndex,
+        basicId,
+        inputBasicIndex,
+        basicKey,
+        amount,
+        inputAmount,
+        lookup,
+        inputBasicId,
+        localBasicId,
+        liveEnchants);
+  }
+
+  public static Map<String, Object> basic(
+      int basicIndex,
+      long basicId,
+      int inputBasicIndex,
+      String basicKey,
+      float amount,
+      float inputAmount,
+      Map<String, Float> lookup,
+      long inputBasicId,
+      long localBasicId,
+      List<Map<String, Object>> enchants) {
     LinkedHashMap orderedLookup = new LinkedHashMap();
     orderedLookup.put("OptionalFlags", Long.valueOf(0L));
     orderedLookup.put("ItemHash", Long.valueOf(Integer.toUnsignedLong(basicIndex)));
@@ -260,10 +314,10 @@ public final class NativeItemCodec {
               "SpecialEventOptions",
               "IdentifiedOptions",
               "Essences",
-              "Enchants",
               "DyePartColors")) {
         orderedLookup.put(text, List.of());
       }
+      orderedLookup.put("Enchants", enchants == null ? List.of() : List.copyOf(enchants));
 
       orderedLookup.put("EnhanceLevel", Long.valueOf(0L));
 

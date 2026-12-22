@@ -34,6 +34,7 @@ public final class CraftingService {
 
   private final Database db;
   private final Map<Key, Recipe> book;
+  private final Map<Key, String> recipeSources;
   private final int maxCount;
 
   public CraftingService(Database db, Path resource) throws Exception {
@@ -54,7 +55,25 @@ public final class CraftingService {
     }
 
     maxCount = positive(((org.w3c.dom.Element) general.item(0)).getAttribute("value"));
-    var recipes = readRecipeBook(path -> read(root, path));
+    var tracked = new LinkedHashMap<Key, String>();
+    var recipes =
+        readRecipeBook(
+            new RecipeInput() {
+              @Override
+              public org.w3c.dom.Element read(String path) throws Exception {
+                return SdbEconomyXml.read(root, path);
+              }
+
+              @Override
+              public void bind(Key key, String path) {
+                if (key == null || path == null || path.isBlank()) {
+                  throw new IllegalArgumentException("Invalid recipe source binding");
+                }
+                if (tracked.putIfAbsent(key, path) != null) {
+                  throw new IllegalArgumentException("Duplicate recipe source binding: " + key);
+                }
+              }
+            });
     if (recipes.isEmpty()) {
       throw new IllegalArgumentException("Missing craft catalog");
     }
@@ -63,13 +82,22 @@ public final class CraftingService {
       verifyRecipeItems(db, recipes);
     }
     book = Map.copyOf(recipes);
+    recipeSources = Map.copyOf(tracked);
+  }
+
+  public String sourcePathOf(Key key) {
+    return key == null ? null : recipeSources.get(key);
   }
 
   @FunctionalInterface
   interface RecipeInput {
     org.w3c.dom.Element read(String path) throws Exception;
 
-    default void bind(Key key, String path) {}
+    default void bind(Key key, String path) {
+      if (key == null || path == null || path.isBlank()) {
+        throw new IllegalArgumentException("Recipe binding requires valid key and source path");
+      }
+    }
   }
 
   static Map<Key, Recipe> readRecipeBook(RecipeInput input) throws Exception {

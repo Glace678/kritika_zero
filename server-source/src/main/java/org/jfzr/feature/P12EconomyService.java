@@ -6,6 +6,11 @@
 
 package org.jfzr.feature;
 
+import java.security.SecureRandom;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -18,6 +23,7 @@ import org.jfzr.data.Database;
 import org.jfzr.economy.zenith.EconomyEnvelope;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
@@ -70,6 +76,14 @@ public final class P12EconomyService {
 
   private static final Map<Database, ArbitrageAuditResult> ARBITRAGE_CACHE =
       Collections.synchronizedMap(new WeakHashMap<>());
+  private static final SecureRandom LUCKY_RNG = new SecureRandom();
+  private static final long THIRTY_DAYS_MS = 30L * 86400_000L;
+
+  private record LuckyConfig(int roundId, long minNumber, long maxNumber, long drawCostGold) {}
+
+  private record EntitlementOffer(String productId, long price, boolean cashCurrency) {}
+
+  private record EntitlementPurchase(int quantity, int progressedValue) {}
 
   private P12EconomyService() {}
 
@@ -331,33 +345,35 @@ public final class P12EconomyService {
     int opcode = packet.opcode();
     if (opcode == OP_BETTING_REQUEST) {
       byte[] body = packet.body();
-      int bettingType = body != null && body.length >= 4 ? (int) new PacketReader(body).u32() : 1;
-      long stake = readBettingStake(body);
-      P12StockSaveBridge.StockActionResult stock =
-          P12StockSaveBridge.placeBettingStakeAtomic(stateDao, characterId, 1, bettingType, stake);
-      if (stock.rejected()) {
+      if (body == null || body.length < 8) {
         overrides.put("Result", 1);
         return true;
       }
-      if (stock.applied()) {
-        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-      } else {
-        stateDao.insertBettingTicket(characterId, 1, bettingType, stake);
+      int bettingType = (int) new PacketReader(body).u32();
+      long stake = readBettingStake(body);
+      if (stake <= 0L) {
+        overrides.put("Result", 1);
+        return true;
       }
+      P12StockSaveBridge.StockActionResult stock =
+          P12StockSaveBridge.placeBettingStakeAtomic(stateDao, characterId, 1, bettingType, stake);
+      if (!stock.applied()) {
+        overrides.put("Result", 1);
+        return true;
+      }
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       overrides.put("Result", 0);
       return true;
     }
     if (opcode == OP_BETTING_REWARD) {
       P12StockSaveBridge.StockActionResult stock =
           P12StockSaveBridge.claimBettingRewardAtomic(stateDao, characterId);
-      if (stock.rejected()) {
+      if (!stock.applied()) {
         overrides.put("IsSucceeded", false);
         overrides.put("Result", 1);
         return true;
       }
-      if (stock.applied()) {
-        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-      }
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       overrides.put("IsSucceeded", true);
       stateDao.putPreference(characterId, "betting_last_reward", "CLAIMED");
       return true;
@@ -367,7 +383,7 @@ public final class P12EconomyService {
       overrides.put("TotalTicketCount", (long) tickets);
       overrides.put("MyBettedTicketCount", (long) tickets);
       overrides.put("MyBettableTicketCount", Math.max(0L, 10L - tickets));
-      overrides.put("BettingState", 1);
+      overrides.put("BettingState", tickets > 0 ? 1 : 0);
       return true;
     }
     return handleLuckyNumbers(stateDao, characterId, opcode, packet, overrides);
@@ -379,31 +395,18 @@ public final class P12EconomyService {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    if (opcode == OP_LUCKY_CHANGE_NUMBER) {
-      long number = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 7L;
-      stateDao.insertLuckyNumbers(characterId, 1, Long.toString(number));
-      overrides.put("Number", number);
+    if (!isLuckyOpcode(opcode)) {
+      return false;
+    }
+    try {
+      return executeLuckyOperation(stateDao, characterId, opcode, packet, overrides);
+    } catch (BusinessRejectionException rejected) {
+      overrides.put("Result", 1);
+      if (opcode == OP_LUCKY_RANK_INFO || opcode == OP_LUCKY_LANTERN_RANK) {
+        overrides.put("SyncUI", false);
+      }
       return true;
     }
-    if (opcode == OP_LUCKY_DRAW || opcode == OP_LUCKY_DRAW_LANTERN) {
-      stateDao.insertLuckyNumbers(characterId, 1, opcode == OP_LUCKY_DRAW ? "DRAW" : "LANTERN");
-      int draws = stateDao.incrementProgressionLevel(characterId, "lucky_draw_count", "DRAWN", 1);
-      overrides.put("LuckyCount", (long) draws);
-      return true;
-    }
-    if (opcode == OP_LUCKY_FIX_AFFIX || opcode == OP_LUCKY_REROLL_AFFIX) {
-      boolean fixed = opcode == OP_LUCKY_FIX_AFFIX;
-      stateDao.upsertProgressionState(
-          characterId, "affix_board_fixed", Boolean.toString(fixed), fixed ? 1 : 0);
-      overrides.put("IsFixed", fixed);
-      overrides.put("Type", 1L);
-      return true;
-    }
-    if (opcode == OP_LUCKY_RANK_INFO || opcode == OP_LUCKY_LANTERN_RANK) {
-      overrides.put("SyncUI", true);
-      return true;
-    }
-    return false;
   }
 
   private static void handleCashShop(
@@ -444,29 +447,26 @@ public final class P12EconomyService {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    if (opcode == OP_CASHSHOP_EXPAND_SOUL) {
-      int added = stateDao.incrementProgressionLevel(characterId, "soul_capacity_delta", "EXP", 8);
-      int expanded = 16 + added;
-      stateDao.putPreference(characterId, "soul_capacity", Integer.toString(expanded));
-      stateDao.grantEntitlement(characterId, "soul_capacity_expand", 1, 0L);
-      overrides.put("SoulCapacity", (long) expanded);
+    if (opcode == OP_CASHSHOP_CHARGE_CASH) {
+      overrides.put("Result", 1);
+      overrides.put("ProductNumber", 0);
+      return true;
+    }
+    if (opcode == OP_CASHSHOP_USE_COUPON) {
+      overrides.put("Result", 1);
       return true;
     }
     if (opcode == OP_CASHSHOP_BUY_CUSTOM) {
-      boolean safe = enforceRuntimeArbitrageGuard(stateDao);
-      overrides.put("Result", safe ? "OK" : "ARBITRAGE_BLOCKED");
-      if (safe) {
-        stateDao.putPreference(characterId, "cashshop_custom_pkg", "PURCHASED");
-        stateDao.grantEntitlement(characterId, "custom_package", 1, 0L);
-      }
-      return true;
+      return purchaseCustomPackage(stateDao, characterId, packet, overrides);
+    }
+    if (opcode == OP_CASHSHOP_EXPAND_SOUL) {
+      return purchaseProgressionEntitlement(
+          stateDao, characterId, opcode, "soul_capacity_expand", "soul_capacity_delta", 8,
+          "SoulCapacity", 16, "soul_capacity", overrides);
     }
     if (opcode == OP_CASHSHOP_BUY_BATTLE_PASS) {
-      long productId = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 1L;
-      overrides.put("OidProduct", (int) productId);
-      stateDao.putPreference(characterId, "battle_pass_purchased", "true");
-      stateDao.grantEntitlement(characterId, "battle_pass:" + productId, 1, 0L);
-      return true;
+      long productId = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
+      return purchaseBattlePass(stateDao, characterId, productId, overrides);
     }
     return handleCashShopExtraEntitlements(stateDao, characterId, opcode, packet, overrides);
   }
@@ -478,34 +478,454 @@ public final class P12EconomyService {
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_CASHSHOP_ADD_PLAYER_SLOT) {
-      int slots = stateDao.grantEntitlement(characterId, "premium_player_slot", 1, 0L);
-      overrides.put("PremiumPlayerSlot", (long) slots);
+      EntitlementPurchase purchased =
+          purchaseEntitlementAtomic(stateDao, characterId, opcode, 0L, "premium_player_slot", 0L, null, 0);
+      if (purchased == null) {
+        overrides.put("Result", 1);
+        return true;
+      }
+      overrides.put("PremiumPlayerSlot", (long) purchased.quantity());
       return true;
     }
     if (opcode == OP_CASHSHOP_EXPAND_AVATAR_QS) {
-      int cap = stateDao.incrementProgressionLevel(characterId, "avatar_quickslot_capacity", "EXP", 8);
-      stateDao.grantEntitlement(characterId, "avatar_quickslot_expand", 1, 0L);
-      overrides.put("Capacity", (long) Math.max(8, cap));
-      return true;
-    }
-    if (opcode == OP_CASHSHOP_CHARGE_CASH) {
-      int prodNo = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 1001;
-      stateDao.grantEntitlement(characterId, "cash_charge:" + prodNo, 1, 0L);
-      overrides.put("ProductNumber", prodNo);
-      return true;
+      return purchaseProgressionEntitlement(
+          stateDao, characterId, opcode, "avatar_quickslot_expand", "avatar_quickslot_capacity", 8,
+          "Capacity", 0, null, overrides);
     }
     if (opcode == OP_CASHSHOP_VIP_BOOST
         || opcode == OP_CASHSHOP_PERIOD_PKG
         || opcode == OP_CASHSHOP_BANK_EXPAND
         || opcode == OP_CASHSHOP_PLANT_SLOT
-        || opcode == OP_CASHSHOP_MULTI_PET
-        || opcode == OP_CASHSHOP_USE_COUPON) {
-      long expiresAt = System.currentTimeMillis() + 30L * 86400_000L;
-      stateDao.grantEntitlement(
-          characterId, "entitlement_" + Integer.toHexString(opcode), 1, expiresAt);
+        || opcode == OP_CASHSHOP_MULTI_PET) {
+      String key = "entitlement_" + Integer.toHexString(opcode);
+      long expiresAt = System.currentTimeMillis() + THIRTY_DAYS_MS;
+      EntitlementPurchase purchased =
+          purchaseEntitlementAtomic(stateDao, characterId, opcode, 0L, key, expiresAt, null, 0);
+      overrides.put("Result", purchased == null ? 1 : 0);
       return true;
     }
     return false;
+  }
+
+  private static boolean purchaseCustomPackage(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    if (!enforceRuntimeArbitrageGuard(stateDao)) {
+      overrides.put("Result", "ARBITRAGE_BLOCKED");
+      return true;
+    }
+    long oid = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
+    EntitlementPurchase purchased =
+        purchaseEntitlementAtomic(
+            stateDao, characterId, OP_CASHSHOP_BUY_CUSTOM, oid, "custom_package", 0L, null, 0);
+    if (purchased == null) {
+      overrides.put("Result", "PAYMENT_REQUIRED");
+      return true;
+    }
+    stateDao.putPreference(characterId, "cashshop_custom_pkg", "PURCHASED");
+    overrides.put("Result", "OK");
+    return true;
+  }
+
+  private static boolean purchaseBattlePass(
+      P12WaveStateDao stateDao, int characterId, long productId, Map<String, Object> overrides) {
+    if (productId <= 0L) {
+      overrides.put("Result", 1);
+      overrides.put("OidProduct", 0);
+      return true;
+    }
+    EntitlementPurchase purchased =
+        purchaseEntitlementAtomic(
+            stateDao, characterId, OP_CASHSHOP_BUY_BATTLE_PASS, productId,
+            "battle_pass:" + productId, 0L, null, 0);
+    if (purchased == null) {
+      overrides.put("Result", 1);
+      overrides.put("OidProduct", 0);
+      return true;
+    }
+    stateDao.putPreference(characterId, "battle_pass_purchased", "true");
+    overrides.put("OidProduct", (int) productId);
+    return true;
+  }
+
+  private static boolean purchaseProgressionEntitlement(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      String entitlementKey,
+      String progKey,
+      int delta,
+      String replyField,
+      int baseValue,
+      String prefKey,
+      Map<String, Object> overrides) {
+    EntitlementPurchase purchased =
+        purchaseEntitlementAtomic(
+            stateDao, characterId, opcode, 0L, entitlementKey, 0L, progKey, delta);
+    if (purchased == null) {
+      overrides.put("Result", 1);
+      return true;
+    }
+    int finalVal = baseValue > 0 ? baseValue + purchased.progressedValue() : Math.max(delta, purchased.progressedValue());
+    if (prefKey != null) {
+      stateDao.putPreference(characterId, prefKey, Integer.toString(finalVal));
+    }
+    overrides.put(replyField, (long) finalVal);
+    return true;
+  }
+
+  private static EntitlementPurchase purchaseEntitlementAtomic(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      long oidProduct,
+      String entitlementKey,
+      long expiresAt,
+      String progKey,
+      int progDelta) {
+    if (stateDao == null || characterId <= 0 || !enforceRuntimeArbitrageGuard(stateDao)) {
+      return null;
+    }
+    try {
+      return stateDao.runAtomic(
+          true,
+          connection -> {
+            if (!tableExists(connection, "cash_product")
+                || !tableExists(connection, "game_character")
+                || !tableExists(connection, "account")) {
+              throw new BusinessRejectionException("Economy tables unavailable");
+            }
+            EntitlementOffer offer = lookupEntitlementOffer(connection, opcode, oidProduct);
+            if (offer == null || offer.price() <= 0L) {
+              throw new BusinessRejectionException("Unconfigured cash shop entitlement");
+            }
+            long accountId = resolveAccountId(connection, characterId);
+            long balanceAfter = deductCurrency(connection, accountId, characterId, offer);
+            int quantity = upsertEntitlementInTx(connection, characterId, entitlementKey, expiresAt);
+            int progressed =
+                progKey == null ? 0 : incrementProgressionInTx(connection, characterId, progKey, progDelta);
+            logCashPurchaseInTx(connection, accountId, characterId, offer.productId(), offer.price(), balanceAfter);
+            return new EntitlementPurchase(quantity, progressed);
+          });
+    } catch (BusinessRejectionException rejected) {
+      return null;
+    }
+  }
+
+  private static EntitlementOffer lookupEntitlementOffer(
+      Connection connection, int opcode, long oidProduct) throws SQLException {
+    boolean byOid = oidProduct > 0L;
+    String sql =
+        byOid
+            ? "SELECT product_id, price_point, COALESCE(discount_price, 0), is_cash_usable, is_gold_usable "
+                + "FROM cash_product WHERE oid_product = ? AND on_shelf = 1 LIMIT 1"
+            : "SELECT product_id, price_point, COALESCE(discount_price, 0), is_cash_usable, is_gold_usable "
+                + "FROM cash_product WHERE product_id = ? AND on_shelf = 1 LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      if (byOid) {
+        stmt.setLong(1, oidProduct);
+      } else {
+        stmt.setString(1, "entitlement_" + Integer.toHexString(opcode));
+      }
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        long basePrice = rows.getLong(2);
+        long discount = rows.getLong(3);
+        long effective = discount > 0L && discount <= basePrice ? discount : basePrice;
+        boolean cashUsable = rows.getInt(4) == 1;
+        boolean goldUsable = rows.getInt(5) == 1;
+        if (effective <= 0L || (!cashUsable && !goldUsable)) {
+          return null;
+        }
+        return new EntitlementOffer(rows.getString(1), effective, cashUsable);
+      }
+    }
+  }
+
+  private static long resolveAccountId(Connection connection, int characterId) throws SQLException {
+    String sql = "SELECT account_id FROM game_character WHERE id = ? AND delete_at IS NULL";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Character not found");
+        }
+        return rows.getLong(1);
+      }
+    }
+  }
+
+  private static long deductCurrency(
+      Connection connection, long accountId, int characterId, EntitlementOffer offer)
+      throws SQLException {
+    String updateSql =
+        offer.cashCurrency()
+            ? "UPDATE account SET cash_point = cash_point - ? WHERE id = ? AND cash_point >= ?"
+            : "UPDATE game_character SET gold = gold - ? WHERE id = ? AND gold >= ?";
+    long ownerId = offer.cashCurrency() ? accountId : characterId;
+    try (PreparedStatement stmt = connection.prepareStatement(updateSql)) {
+      stmt.setLong(1, offer.price());
+      stmt.setLong(2, ownerId);
+      stmt.setLong(3, offer.price());
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Insufficient balance");
+      }
+    }
+    String readSql =
+        offer.cashCurrency()
+            ? "SELECT cash_point FROM account WHERE id = ?"
+            : "SELECT gold FROM game_character WHERE id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(readSql)) {
+      stmt.setLong(1, ownerId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static int upsertEntitlementInTx(
+      Connection connection, int characterId, String productKey, long expiresAt)
+      throws SQLException {
+    long now = System.currentTimeMillis();
+    String upsert =
+        "INSERT INTO p12_cashshop_entitlement(character_id, product_key, quantity, expires_at, updated_at)"
+            + " VALUES(?, ?, 1, ?, ?) ON CONFLICT(character_id, product_key) DO UPDATE SET"
+            + " quantity = quantity + 1, expires_at = MAX(expires_at, excluded.expires_at),"
+            + " updated_at = excluded.updated_at";
+    try (PreparedStatement stmt = connection.prepareStatement(upsert)) {
+      stmt.setInt(1, characterId);
+      stmt.setString(2, productKey);
+      stmt.setLong(3, Math.max(0L, expiresAt));
+      stmt.setLong(4, now);
+      stmt.executeUpdate();
+    }
+    try (PreparedStatement q =
+        connection.prepareStatement(
+            "SELECT quantity FROM p12_cashshop_entitlement WHERE character_id = ? AND product_key = ?")) {
+      q.setInt(1, characterId);
+      q.setString(2, productKey);
+      try (ResultSet rows = q.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 1;
+      }
+    }
+  }
+
+  private static int incrementProgressionInTx(
+      Connection connection, int characterId, String stateKey, int delta) throws SQLException {
+    long now = System.currentTimeMillis();
+    String upsert =
+        "INSERT INTO p12_progression_state(character_id, state_key, state_value, level_value, updated_at)"
+            + " VALUES(?, ?, 'EXP', ?, ?) ON CONFLICT(character_id, state_key) DO UPDATE SET"
+            + " level_value = level_value + excluded.level_value, updated_at = excluded.updated_at";
+    try (PreparedStatement stmt = connection.prepareStatement(upsert)) {
+      stmt.setInt(1, characterId);
+      stmt.setString(2, stateKey);
+      stmt.setInt(3, delta);
+      stmt.setLong(4, now);
+      stmt.executeUpdate();
+    }
+    try (PreparedStatement q =
+        connection.prepareStatement(
+            "SELECT level_value FROM p12_progression_state WHERE character_id = ? AND state_key = ?")) {
+      q.setInt(1, characterId);
+      q.setString(2, stateKey);
+      try (ResultSet rows = q.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : delta;
+      }
+    }
+  }
+
+  private static void logCashPurchaseInTx(
+      Connection connection,
+      long accountId,
+      int characterId,
+      String productId,
+      long price,
+      long balanceAfter)
+      throws SQLException {
+    if (!tableExists(connection, "cash_purchase_log")) {
+      return;
+    }
+    String sql =
+        "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point, cash_point_after, result)"
+            + " VALUES(?, ?, ?, ?, ?, 'OK')";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, accountId);
+      stmt.setInt(2, characterId);
+      stmt.setString(3, productId);
+      stmt.setLong(4, price);
+      stmt.setLong(5, balanceAfter);
+      stmt.executeUpdate();
+    }
+  }
+
+  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
+    try (PreparedStatement stmt =
+        connection.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+      stmt.setString(1, tableName);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static boolean isLuckyOpcode(int opcode) {
+    return opcode == OP_LUCKY_CHANGE_NUMBER
+        || opcode == OP_LUCKY_DRAW
+        || opcode == OP_LUCKY_DRAW_LANTERN
+        || opcode == OP_LUCKY_FIX_AFFIX
+        || opcode == OP_LUCKY_REROLL_AFFIX
+        || opcode == OP_LUCKY_RANK_INFO
+        || opcode == OP_LUCKY_LANTERN_RANK;
+  }
+
+  private static boolean executeLuckyOperation(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (opcode == OP_LUCKY_RANK_INFO || opcode == OP_LUCKY_LANTERN_RANK) {
+      LuckyConfig cfg = stateDao.runAtomic(false, P12EconomyService::loadActiveLuckyConfig);
+      overrides.put("SyncUI", cfg != null);
+      overrides.put("Result", cfg == null ? 1 : 0);
+      return true;
+    }
+    return stateDao.runAtomic(
+        true,
+        connection -> {
+          LuckyConfig cfg = loadActiveLuckyConfig(connection);
+          if (cfg == null) {
+            throw new BusinessRejectionException("Lucky numbers unconfigured");
+          }
+          if (opcode == OP_LUCKY_CHANGE_NUMBER) {
+            return applyLuckyNumberChoice(connection, characterId, cfg, packet, overrides);
+          }
+          if (opcode == OP_LUCKY_DRAW || opcode == OP_LUCKY_DRAW_LANTERN) {
+            return applyLuckyDraw(connection, characterId, cfg, opcode, overrides);
+          }
+          return applyLuckyAffixUpdate(connection, characterId, cfg, opcode, overrides);
+        });
+  }
+
+  private static LuckyConfig loadActiveLuckyConfig(Connection connection) throws SQLException {
+    if (!tableExists(connection, "p12_lucky_config")) {
+      return null;
+    }
+    String sql =
+        "SELECT round_id, min_number, max_number, draw_cost_gold FROM p12_lucky_config"
+            + " WHERE active = 1 ORDER BY round_id DESC LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql);
+        ResultSet rows = stmt.executeQuery()) {
+      if (!rows.next()) {
+        return null;
+      }
+      long min = rows.getLong(2);
+      long max = rows.getLong(3);
+      long cost = rows.getLong(4);
+      if (min >= max || cost <= 0L) {
+        return null;
+      }
+      return new LuckyConfig(rows.getInt(1), min, max, cost);
+    }
+  }
+
+  private static boolean applyLuckyNumberChoice(
+      Connection connection,
+      int characterId,
+      LuckyConfig cfg,
+      Packet packet,
+      Map<String, Object> overrides)
+      throws SQLException {
+    if (packet.bodyLength() < 4) {
+      throw new BusinessRejectionException("Missing lucky number");
+    }
+    long number = new PacketReader(packet.body()).u32();
+    if (number < cfg.minNumber() || number > cfg.maxNumber()) {
+      throw new BusinessRejectionException("Lucky number out of range");
+    }
+    insertLuckyRowInTx(connection, characterId, cfg.roundId(), Long.toString(number));
+    overrides.put("Number", number);
+    return true;
+  }
+
+  private static boolean applyLuckyDraw(
+      Connection connection,
+      int characterId,
+      LuckyConfig cfg,
+      int opcode,
+      Map<String, Object> overrides)
+      throws SQLException {
+    if (!tableExists(connection, "game_character")) {
+      throw new BusinessRejectionException("Character table unavailable");
+    }
+    deductCurrency(connection, 0L, characterId, new EntitlementOffer("lucky_draw", cfg.drawCostGold(), false));
+    long span = cfg.maxNumber() - cfg.minNumber() + 1L;
+    long drawn = cfg.minNumber() + Math.floorMod(LUCKY_RNG.nextLong(), span);
+    String prefix = opcode == OP_LUCKY_DRAW ? "DRAW:" : "LANTERN:";
+    insertLuckyRowInTx(connection, characterId, cfg.roundId(), prefix + drawn);
+    int draws = incrementProgressionInTx(connection, characterId, "lucky_draw_count", 1);
+    overrides.put("LuckyCount", (long) draws);
+    overrides.put("Number", drawn);
+    return true;
+  }
+
+  private static boolean applyLuckyAffixUpdate(
+      Connection connection,
+      int characterId,
+      LuckyConfig cfg,
+      int opcode,
+      Map<String, Object> overrides)
+      throws SQLException {
+    if (!hasLuckyBoardRow(connection, characterId, cfg.roundId())) {
+      throw new BusinessRejectionException("No active lucky board");
+    }
+    boolean fixed = opcode == OP_LUCKY_FIX_AFFIX;
+    if (!fixed) {
+      deductCurrency(connection, 0L, characterId, new EntitlementOffer("lucky_reroll", cfg.drawCostGold(), false));
+    }
+    long now = System.currentTimeMillis();
+    String sql =
+        "INSERT INTO p12_progression_state(character_id, state_key, state_value, level_value, updated_at)"
+            + " VALUES(?, 'affix_board_fixed', ?, ?, ?) ON CONFLICT(character_id, state_key) DO UPDATE SET"
+            + " state_value = excluded.state_value, level_value = excluded.level_value, updated_at = excluded.updated_at";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      stmt.setString(2, Boolean.toString(fixed));
+      stmt.setInt(3, fixed ? 1 : 0);
+      stmt.setLong(4, now);
+      stmt.executeUpdate();
+    }
+    overrides.put("IsFixed", fixed);
+    overrides.put("Type", 1L);
+    return true;
+  }
+
+  private static void insertLuckyRowInTx(
+      Connection connection, int characterId, int roundId, String numbersCsv) throws SQLException {
+    String sql =
+        "INSERT INTO p12_lucky_numbers(character_id, round_id, numbers_csv, status, updated_at)"
+            + " VALUES(?, ?, ?, 'PICKED', ?)";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      stmt.setInt(2, roundId);
+      stmt.setString(3, numbersCsv);
+      stmt.setLong(4, System.currentTimeMillis());
+      stmt.executeUpdate();
+    }
+  }
+
+  private static boolean hasLuckyBoardRow(Connection connection, int characterId, int roundId)
+      throws SQLException {
+    String sql = "SELECT 1 FROM p12_lucky_numbers WHERE character_id = ? AND round_id = ? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      stmt.setInt(2, roundId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next();
+      }
+    }
   }
 
   /**

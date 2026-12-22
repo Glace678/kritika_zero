@@ -1,0 +1,214 @@
+// 【模块职责】维护组队运行时可变成员/队伍状态、会话查询及 RoomInviteLobbyService 桥接。
+// 【上游入口与下游输出】由 PartyRuntimeService 与 PartyDirectoryOps 在同一锁边界内调用并发送广播帧。
+// 【线程模型与不变量】本类不做内部加锁，所有可变字段仅在 PartyRuntimeService 的 synchronized(state) 内访问。
+// 【安全修改指南（供人类与轻量 AI 阅读）】桥接房码不得替代组队权限检查；离线或失活会话自动过滤。
+
+package org.jfzr.party;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.BiConsumer;
+import java.util.function.Predicate;
+import org.jfzr.feature.room.RoomInviteLobbyService;
+import org.jfzr.party.PartyModels.InviteRecord;
+import org.jfzr.party.PartyModels.JoinRequestRecord;
+import org.jfzr.party.PartyModels.LootRule;
+import org.jfzr.party.PartyModels.MemberSnapshot;
+import org.jfzr.party.PartyModels.PartySnapshot;
+import org.jfzr.protocol.Packet;
+import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
+import org.jfzr.session.Stage;
+
+final class PartyState {
+  static final class MutableMember {
+    final int charId;
+    final int actorSerial;
+    final String name;
+    int classType;
+    int level;
+    long hp = 1000L;
+    long maxHp = 1000L;
+    int mp = 500;
+    int maxMp = 500;
+    String villageId;
+    boolean ready;
+    boolean inWarpGate;
+    String warpGateId = "";
+    long dps;
+    int overPower;
+    int fatigue;
+
+    MutableMember(int charId, int actorSerial, String name, int classType, int level, String village) {
+      this.charId = charId;
+      this.actorSerial = actorSerial;
+      this.name = name;
+      this.classType = classType;
+      this.level = Math.max(1, level);
+      this.villageId = village == null ? "" : village;
+    }
+
+    MemberSnapshot snapshot() {
+      return new MemberSnapshot(
+          charId, actorSerial, name, classType, level, hp, maxHp, mp, maxMp,
+          villageId, ready, inWarpGate, warpGateId, dps, overPower, fatigue);
+    }
+  }
+
+  static final class MutableParty {
+    final int serial;
+    String roomCode = "";
+    String title;
+    String region;
+    int stageHash;
+    final String stageId;
+    int difficulty;
+    int maxMemberCount;
+    String password;
+    boolean autoAccept;
+    LootRule lootRule = LootRule.FREE_FOR_ALL;
+    int leaderCharId;
+    boolean enterWaiting;
+    int parallelMazeStep;
+    final LinkedHashMap<Integer, MutableMember> members = new LinkedHashMap<>();
+
+    MutableParty(int serial, String title, String region, int stageHash, String stageId,
+        int difficulty, int maxMembers, String password, boolean autoAccept, MutableMember leader) {
+      this.serial = serial;
+      this.title = title == null ? "" : title;
+      this.region = region == null ? "" : region;
+      this.stageHash = stageHash;
+      this.stageId = stageId == null ? "" : stageId;
+      this.difficulty = difficulty;
+      this.maxMemberCount = Math.max(2, Math.min(PartyModels.MAX_PARTY_SIZE, maxMembers));
+      this.password = password == null ? "" : password;
+      this.autoAccept = autoAccept;
+      this.leaderCharId = leader.charId;
+      this.members.put(leader.charId, leader);
+    }
+
+    PartySnapshot snapshot() {
+      List<MemberSnapshot> list = new ArrayList<>(members.size());
+      String leaderName = "";
+      for (MutableMember m : members.values()) {
+        list.add(m.snapshot());
+        if (m.charId == leaderCharId) {
+          leaderName = m.name;
+        }
+      }
+      return new PartySnapshot(
+          serial, roomCode, title, region, stageHash, stageId, difficulty, maxMemberCount,
+          !password.isEmpty(), autoAccept, lootRule, leaderCharId, leaderName,
+          enterWaiting, parallelMazeStep, List.copyOf(list));
+    }
+  }
+
+  final SessionManager sessions;
+  final RoomInviteLobbyService roomInvites;
+  final Predicate<String> knownStage;
+  final BiConsumer<Session, Packet> sink;
+  final PartyDungeonSync dungeonSync = new PartyDungeonSync();
+  final Map<Integer, MutableParty> parties = new LinkedHashMap<>();
+  final Map<Integer, MutableParty> byMember = new LinkedHashMap<>();
+  final Map<String, InviteRecord> pendingInvites = new LinkedHashMap<>();
+  final Map<String, JoinRequestRecord> pendingJoins = new LinkedHashMap<>();
+  int nextPartySerial = 1;
+
+  PartyState(
+      SessionManager sessions,
+      RoomInviteLobbyService roomInvites,
+      Predicate<String> knownStage,
+      BiConsumer<Session, Packet> sink) {
+    this.sessions = sessions;
+    this.roomInvites = roomInvites;
+    this.knownStage = knownStage;
+    this.sink = sink;
+  }
+
+  void bridgeCreateRoom(MutableParty p, int leaderCharId) {
+    String stage = p.stageId == null || p.stageId.isBlank() ? "Village" : p.stageId;
+    var view = roomInvites.act(leaderCharId, "/room create " + stage, knownStage, System.nanoTime());
+    if (!view.code().isEmpty()) {
+      p.roomCode = view.code();
+    }
+  }
+
+  void bridgeJoinRoom(MutableParty p, int memberCharId) {
+    if (!p.roomCode.isEmpty()) {
+      roomInvites.act(memberCharId, "/room join " + p.roomCode, knownStage, System.nanoTime());
+    }
+  }
+
+  void bridgeLeaveRoom(int charId) {
+    roomInvites.act(charId, "/room leave", knownStage, System.nanoTime());
+  }
+
+  void bridgeReadyRoom(int charId, boolean ready) {
+    roomInvites.act(charId, ready ? "/room ready on" : "/room ready off", knownStage, System.nanoTime());
+  }
+
+  void bridgeLaunchRoom(int leaderCharId) {
+    roomInvites.act(leaderCharId, "/room launch", knownStage, System.nanoTime());
+  }
+
+  void emitBlock(Session target, int opcode, int result, String reason) {
+    sink.accept(target, PartyModels.encodePartyResultWithBlock(opcode, result, reason, 0L));
+  }
+
+  void broadcast(PartySnapshot party, Packet packet, int excludeCharId) {
+    for (MemberSnapshot m : party.members()) {
+      if (m.characterId() == excludeCharId) {
+        continue;
+      }
+      Session s = findSessionByCharId(m.characterId());
+      if (s != null) {
+        sink.accept(s, packet);
+      }
+    }
+  }
+
+  MutableMember memberFromSession(Session s) {
+    String stage = s.currentStage() == null ? "" : s.currentStage();
+    return new MutableMember(s.characterId(), s.playerSerial(), displayName(s), 1, 1, stage);
+  }
+
+  static String displayName(Session s) {
+    String acc = s.account() == null ? "" : s.account();
+    return acc.isEmpty() ? "Player" + s.characterId() : acc;
+  }
+
+  Session findSessionByName(String name) {
+    if (name == null || name.isBlank()) {
+      return null;
+    }
+    for (Session s : sessions.byStage(Stage.GAME)) {
+      if (s.channel().isActive() && name.equals(displayName(s))) {
+        return s;
+      }
+    }
+    return null;
+  }
+
+  Session findSessionByCharId(int charId) {
+    for (Session s : sessions.byStage(Stage.GAME)) {
+      if (s.characterId() == charId && s.channel().isActive()) {
+        return s;
+      }
+    }
+    return null;
+  }
+
+  static MutableMember findMemberByName(MutableParty p, String name) {
+    if (name == null || name.isBlank()) {
+      return null;
+    }
+    for (MutableMember m : p.members.values()) {
+      if (name.equals(m.name)) {
+        return m;
+      }
+    }
+    return null;
+  }
+}

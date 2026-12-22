@@ -6,10 +6,12 @@ package org.jfzr.handler;
 
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterProgressDao;
+import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.feature.DyePointService;
 import org.jfzr.feature.PackageUseService;
@@ -22,12 +24,17 @@ import org.jfzr.game.TutorialProgressSync;
 import org.jfzr.game.VillageReturnSync;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.net.aoi.VillagePositionStream;
+import org.jfzr.protocol.DyePointCodec;
 import org.jfzr.protocol.GameBatch;
+import org.jfzr.protocol.MiscProtocolCodec;
+import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.ServerFrameCatalog;
+import org.jfzr.protocol.ShopBusinessFrames;
 import org.jfzr.protocol.StageLifecycleNativeCodec;
+import org.jfzr.protocol.StatusBundleCodec;
 import org.jfzr.protocol.VillageReturnCodec;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -86,28 +93,44 @@ final class TownServiceRouter {
   }
 
   static void onCashProductList(GameHandler game, Session clientSession, Packet packet) {
-    log.info("[Game] RequestDirectPurchaseProductInfoList(0x7593) → 回 0xB775 商品表 + 0xAF3A 账号变更");
+    log.info("[Game] RequestDirectPurchaseProductInfoList(0x7593) -> 0xB775 + 0xAF3A");
+    if (!StagePresentationFrames.legacyReplayFallback()) {
+      sendDynamicCashCatalog(game, clientSession);
+      return;
+    }
     GameBatch.Frame currentFrame = new ServerFrameCatalog(game.ctx).frame(clientSession, 7);
     if (currentFrame == null) {
-      log.warn("[Game]   \u5e27\u5e93 #7 (0xB775) \u7f3a\u5931\uff0c\u65e0\u6cd5\u5e94\u7b54");
-    } else {
-      game.ctx.sendPacket(clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
-      log.info("[Game]   \u5df2\u56de 0xB775 ({}B)", currentFrame.body().length);
-      if (!clientSession.vipFrameSent()) {
-        clientSession.vipFrameSent(true);
-        GameBatch.Frame localFrame = new ServerFrameCatalog(game.ctx).frame(clientSession, 156);
-        if (localFrame != null) {
-          StagePresentationFrames.sendCapturedPacket(game,
-              clientSession, new Packet(localFrame.opcode(), localFrame.body()));
-          log.info(
-              "[Game]   \u5df2\u56de 0xAF3A OnAccountChangeInfos ({}B) \u2014\u2014"
-                  + " VIP/\u8d26\u53f7\u53d8\u66f4",
-              localFrame.body().length);
-        } else {
-          log.warn("[Game]   \u5e27\u5e93 #156 (0xAF3A) \u7f3a\u5931");
-        }
+      log.warn("[Game] legacy frame #7 (0xB775) missing");
+      return;
+    }
+    game.ctx.sendPacket(clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
+    if (!clientSession.vipFrameSent()) {
+      clientSession.vipFrameSent(true);
+      GameBatch.Frame localFrame = new ServerFrameCatalog(game.ctx).frame(clientSession, 156);
+      if (localFrame != null) {
+        StagePresentationFrames.sendCapturedPacket(
+            game, clientSession, new Packet(localFrame.opcode(), localFrame.body()));
       }
     }
+  }
+
+  private static void sendDynamicCashCatalog(GameHandler game, Session clientSession) {
+    try {
+      game.ctx.sendPacket(clientSession, new ShopBusinessFrames(game.ctx).directProducts());
+    } catch (RuntimeException ex) {
+      log.warn("[Game] dynamic direct-purchase catalog failed: {}", ex.getMessage());
+      return;
+    }
+    if (clientSession.vipFrameSent()) {
+      return;
+    }
+    clientSession.vipFrameSent(true);
+    long accountId = StagePresentationFrames.resolveDbAccountId(game, clientSession);
+    if (accountId <= 0L) {
+      return;
+    }
+    int dyePoints = new SessionValuesDao(game.ctx.database()).dyePoints(accountId);
+    game.ctx.sendPacket(clientSession, DyePointCodec.changed(clientSession.account(), dyePoints, null));
   }
 
   static void resetDungeonStateOnReturnVillage(GameHandler game, Session clientSession) {
@@ -247,6 +270,10 @@ final class TownServiceRouter {
   }
 
   static void sendVillageReferences(GameHandler game, Session clientSession) {
+    if (!StagePresentationFrames.legacyReplayFallback()) {
+      sendDynamicVillageTail(game, clientSession);
+      return;
+    }
     ServerFrameCatalog villageCatalog = new ServerFrameCatalog(game.ctx);
     for (int index = 653; index <= 738; index++) {
       int opcodeAt = ServerFrameCatalog.opcodeAt(index);
@@ -257,6 +284,28 @@ final class TownServiceRouter {
         }
       }
     }
+  }
+
+  private static void sendDynamicVillageTail(GameHandler game, Session clientSession) {
+    game.ctx.sendPacket(
+        clientSession,
+        new Packet(55654, NativeStructuredCodec.encode(55654, NativeStructuredCodec.absentState(55654))));
+    game.ctx.sendPacket(
+        clientSession,
+        new Packet(
+            27309,
+            StageLifecycleNativeCodec.encode(
+                27309,
+                Map.of(
+                    "ActorSerial", Integer.toUnsignedLong(clientSession.playerSerial()),
+                    "StatusBundle", List.of(),
+                    "IsRevive", 0L))));
+    game.ctx.sendPacket(
+        clientSession,
+        new Packet(8730, StatusBundleCodec.build(clientSession.playerSerial(), Map.of())));
+    game.ctx.sendPacket(
+        clientSession,
+        new Packet(32185, MiscProtocolCodec.encode(32185, Map.of("PlayerList", List.of()))));
   }
 
   static void sendActualOtherPlayers(GameHandler game, Session clientSession) {

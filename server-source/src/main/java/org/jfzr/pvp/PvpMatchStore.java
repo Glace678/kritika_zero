@@ -1,0 +1,260 @@
+// 【模块职责】封装 PvpMatchService 的 SQLite 读写与房间/评分持久化辅助操作。
+// 【上游入口与下游输出】仅由 org.jfzr.pvp.PvpMatchService 调用，共享同一连接与事务边界。
+// 【线程模型与不变量】所有方法均无状态且必须在调用方已开启的 SQLite 连接或事务内执行。
+// 【安全修改指南（供人类与轻量 AI 阅读）】勿在此处吞掉 SQLException；改动表结构需同步 DDL。
+package org.jfzr.pvp;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import org.jfzr.pvp.arena.PracticeRating;
+
+final class PvpMatchStore {
+  static final String[] SCHEMA_DDL = {
+    "CREATE TABLE IF NOT EXISTS pvp_player_rating ("
+        + "character_id INTEGER PRIMARY KEY, player_name TEXT NOT NULL DEFAULT '', "
+        + "rating INTEGER NOT NULL DEFAULT 1500, deviation REAL NOT NULL DEFAULT 350.0, "
+        + "volatility REAL NOT NULL DEFAULT 0.06, wins INTEGER NOT NULL DEFAULT 0, "
+        + "losses INTEGER NOT NULL DEFAULT 0, draws INTEGER NOT NULL DEFAULT 0, "
+        + "streak INTEGER NOT NULL DEFAULT 0, max_streak INTEGER NOT NULL DEFAULT 0, "
+        + "season_id INTEGER NOT NULL DEFAULT 1, tier TEXT NOT NULL DEFAULT 'SILVER', "
+        + "season_reward_claimed INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS pvp_match_queue ("
+        + "character_id INTEGER PRIMARY KEY, player_name TEXT NOT NULL, mode TEXT NOT NULL, "
+        + "rating INTEGER NOT NULL, status TEXT NOT NULL, queued_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS pvp_room ("
+        + "room_serial INTEGER PRIMARY KEY AUTOINCREMENT, room_name TEXT NOT NULL, "
+        + "host_id INTEGER NOT NULL, mode TEXT NOT NULL, battle_type TEXT NOT NULL, "
+        + "map_id TEXT NOT NULL, max_players INTEGER NOT NULL, fight_end_score INTEGER NOT NULL, "
+        + "is_ranked INTEGER NOT NULL, is_playing INTEGER NOT NULL, "
+        + "red_score INTEGER NOT NULL DEFAULT 0, blue_score INTEGER NOT NULL DEFAULT 0, "
+        + "state TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS pvp_room_member ("
+        + "room_serial INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+        + "player_name TEXT NOT NULL, team INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+        + "is_ready INTEGER NOT NULL DEFAULT 0, score INTEGER NOT NULL DEFAULT 0, "
+        + "kills INTEGER NOT NULL DEFAULT 0, deaths INTEGER NOT NULL DEFAULT 0, "
+        + "PRIMARY KEY (room_serial, character_id))",
+    "CREATE TABLE IF NOT EXISTS pvp_match_history ("
+        + "match_id INTEGER PRIMARY KEY AUTOINCREMENT, room_serial INTEGER NOT NULL, "
+        + "season_id INTEGER NOT NULL, mode TEXT NOT NULL, winner_id INTEGER NOT NULL, "
+        + "loser_id INTEGER NOT NULL, is_draw INTEGER NOT NULL, "
+        + "winner_rating_before INTEGER NOT NULL, winner_rating_after INTEGER NOT NULL, "
+        + "loser_rating_before INTEGER NOT NULL, loser_rating_after INTEGER NOT NULL, "
+        + "winner_score INTEGER NOT NULL, loser_score INTEGER NOT NULL, "
+        + "mvp_id INTEGER NOT NULL, settled_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS pvp_tournament_entry ("
+        + "season_id INTEGER NOT NULL, character_id INTEGER NOT NULL, player_name TEXT NOT NULL, "
+        + "state TEXT NOT NULL, prelim_wins INTEGER NOT NULL DEFAULT 0, "
+        + "prelim_losses INTEGER NOT NULL DEFAULT 0, reward_claimed INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY (season_id, character_id))",
+    "CREATE TABLE IF NOT EXISTS pvp_guild_siege_entry ("
+        + "zone_index INTEGER NOT NULL, guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+        + "player_name TEXT NOT NULL, state TEXT NOT NULL, updated_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (zone_index, character_id))"
+  };
+
+  private PvpMatchStore() {}
+
+  static int[] ensurePlayerRating(Connection conn, int characterId, String name, long now)
+      throws SQLException {
+    String safeName = name == null ? "" : name;
+    String upsert = "INSERT OR IGNORE INTO pvp_player_rating("
+        + "character_id,player_name,rating,deviation,volatility,wins,losses,draws,"
+        + "streak,max_streak,season_id,tier,season_reward_claimed,updated_at) "
+        + "VALUES(?,?,1500,350.0,0.06,0,0,0,0,0,1,'SILVER',0,?)";
+    try (PreparedStatement ps = conn.prepareStatement(upsert)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, safeName);
+      ps.setLong(3, now);
+      ps.executeUpdate();
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT rating, wins, losses FROM pvp_player_rating WHERE character_id=?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? new int[] {rs.getInt(1), rs.getInt(2), rs.getInt(3)}
+            : new int[] {PracticeRating.START, 0, 0};
+      }
+    }
+  }
+
+  static PracticeRating loadPracticeRating(Connection conn, int characterId, long now)
+      throws SQLException {
+    ensurePlayerRating(conn, characterId, "", now);
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT rating, deviation, volatility FROM pvp_player_rating WHERE character_id=?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return PracticeRating.initial();
+        }
+        return new PracticeRating(rs.getDouble(1), rs.getDouble(2), rs.getDouble(3));
+      }
+    }
+  }
+
+  static void applyRatingUpdate(
+      Connection conn, int characterId, PracticeRating next, int rounded,
+      int winDelta, int lossDelta, int drawDelta, long now) throws SQLException {
+    String sql = "UPDATE pvp_player_rating SET rating=?, deviation=?, volatility=?, "
+        + "wins=wins+?, losses=losses+?, draws=draws+?, "
+        + "streak=CASE WHEN ?>0 THEN streak+1 WHEN ?>0 THEN 0 ELSE streak END, "
+        + "max_streak=MAX(max_streak, CASE WHEN ?>0 THEN streak+1 ELSE max_streak END), "
+        + "tier=?, updated_at=? WHERE character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, rounded);
+      ps.setDouble(2, next.deviation());
+      ps.setDouble(3, next.volatility());
+      ps.setInt(4, winDelta);
+      ps.setInt(5, lossDelta);
+      ps.setInt(6, drawDelta);
+      ps.setInt(7, winDelta);
+      ps.setInt(8, lossDelta);
+      ps.setInt(9, winDelta);
+      ps.setString(10, PvpMatchService.tierForRating(rounded));
+      ps.setLong(11, now);
+      ps.setInt(12, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  static int insertRoom(
+      Connection conn, String name, int hostId, String mode, String battleType,
+      String mapId, int maxPlayers, int fightEndScore, boolean isRanked, long now)
+      throws SQLException {
+    String sql = "INSERT INTO pvp_room(room_name,host_id,mode,battle_type,map_id,max_players,"
+        + "fight_end_score,is_ranked,is_playing,state,updated_at) VALUES(?,?,?,?,?,?,?,?,0,'WAITING',?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+      ps.setString(1, name);
+      ps.setInt(2, hostId);
+      ps.setString(3, mode);
+      ps.setString(4, battleType);
+      ps.setString(5, mapId);
+      ps.setInt(6, maxPlayers);
+      ps.setInt(7, fightEndScore);
+      ps.setInt(8, isRanked ? 1 : 0);
+      ps.setLong(9, now);
+      ps.executeUpdate();
+      try (ResultSet keys = ps.getGeneratedKeys()) {
+        return keys.next() ? keys.getInt(1) : 0;
+      }
+    }
+  }
+
+  static void upsertRoomMember(
+      Connection conn, int roomSerial, int characterId, String name,
+      int team, int slotIndex, boolean ready) throws SQLException {
+    String sql = "INSERT INTO pvp_room_member(room_serial,character_id,player_name,team,slot_index,is_ready) "
+        + "VALUES(?,?,?,?,?,?) ON CONFLICT(room_serial,character_id) DO UPDATE SET "
+        + "team=excluded.team, slot_index=excluded.slot_index, is_ready=excluded.is_ready";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, characterId);
+      ps.setString(3, name == null ? "" : name);
+      ps.setInt(4, team);
+      ps.setInt(5, slotIndex);
+      ps.setInt(6, ready ? 1 : 0);
+      ps.executeUpdate();
+    }
+  }
+
+  static int loadRoomMaxPlayers(Connection conn, int roomSerial) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("SELECT max_players FROM pvp_room WHERE room_serial=?")) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  static int countRoomMembers(Connection conn, int roomSerial) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=?")) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  static String loadRoomState(Connection conn, int roomSerial) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("SELECT state FROM pvp_room WHERE room_serial=?")) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : "";
+      }
+    }
+  }
+
+  static long insertMatchHistory(
+      Connection conn, int roomSerial, int winnerId, int loserId, boolean draw,
+      int wBefore, int wAfter, int lBefore, int lAfter, long now) throws SQLException {
+    String sql = "INSERT INTO pvp_match_history(room_serial,season_id,mode,winner_id,loser_id,"
+        + "is_draw,winner_rating_before,winner_rating_after,loser_rating_before,loser_rating_after,"
+        + "winner_score,loser_score,mvp_id,settled_at) VALUES(?,1,'ARENA',?,?,?,?,?,?,?,0,0,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, winnerId);
+      ps.setInt(3, loserId);
+      ps.setInt(4, draw ? 1 : 0);
+      ps.setInt(5, wBefore);
+      ps.setInt(6, wAfter);
+      ps.setInt(7, lBefore);
+      ps.setInt(8, lAfter);
+      ps.setInt(9, winnerId);
+      ps.setLong(10, now);
+      ps.executeUpdate();
+      try (ResultSet keys = ps.getGeneratedKeys()) {
+        return keys.next() ? keys.getLong(1) : 0L;
+      }
+    }
+  }
+
+  static void markRoomSettled(Connection conn, int roomSerial, long now) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE pvp_room SET is_playing=0, state='SETTLED', updated_at=? WHERE room_serial=?")) {
+      ps.setLong(1, now);
+      ps.setInt(2, roomSerial);
+      ps.executeUpdate();
+    }
+  }
+
+  static void creditWalletIfPresent(Connection conn, int characterId, long gold, long dia)
+      throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "game_character")) {
+      return;
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE game_character SET gold=gold+?, dia=dia+? WHERE id=?")) {
+      ps.setLong(1, Math.max(0L, gold));
+      ps.setLong(2, Math.max(0L, dia));
+      ps.setInt(3, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  static int findActiveRoom(Connection conn, int characterId) throws SQLException {
+    String sql = "SELECT r.room_serial FROM pvp_room r "
+        + "JOIN pvp_room_member m ON m.room_serial=r.room_serial "
+        + "WHERE m.character_id=? AND r.state<>'SETTLED' ORDER BY r.room_serial DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  static int findOpponentInRoom(Connection conn, int roomSerial, int selfId) throws SQLException {
+    String sql = "SELECT character_id FROM pvp_room_member WHERE room_serial=? AND character_id<>? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, selfId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+}

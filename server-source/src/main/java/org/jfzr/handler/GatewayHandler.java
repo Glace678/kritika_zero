@@ -5,8 +5,22 @@
 package org.jfzr.handler;
 
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.LocalDateTime;
+import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.regex.Pattern;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
+import org.jfzr.data.Database;
 import org.jfzr.feature.FeatureConfig;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
@@ -24,6 +38,14 @@ import org.slf4j.LoggerFactory;
 
 public final class GatewayHandler implements StageHandler.RawObserver, StageHandler.DisconnectObserver {
   private static final Logger log = LoggerFactory.getLogger(GatewayHandler.class);
+  public static final String ALLOW_TEST_AUTO_CREATE_PROP = "jfzr.auth.allowTestAutoCreate";
+  private static final int PBKDF2_ITERATIONS = 210_000;
+  private static final int PBKDF2_BITS = 256;
+  private static final int SALT_BYTES = 16;
+  private static final int MIN_PASSWORD_LEN = 6;
+  private static final int MAX_PASSWORD_LEN = 128;
+  private static final Pattern ACCOUNT_PATTERN = Pattern.compile("^[A-Za-z0-9_.-]{3,64}$");
+  private static final SecureRandom SECURE_RANDOM = new SecureRandom();
   private static final int OP_LOGON = 28971;
   private static final int OP_LOGON_RESULT = 22454;
   private final GameContext ctx;
@@ -126,71 +148,65 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
 
   private void handleLogOn(Session clientSession, Packet packet) {
     try {
-      ClientLogon clientLogon;
-      String text;
-      boolean enabled;
-      label41:
-      {
-        clientLogon = ClientLogon.read(packet);
-        text = clientLogon.account();
-        if (clientSession.channel().remoteAddress() instanceof InetSocketAddress inetSocketAddress
-            && inetSocketAddress.getAddress().isLoopbackAddress()) {
-          enabled = true;
-          break label41;
-        }
-
-        enabled = false;
-      }
-
-      boolean currentEnabled = enabled;
-      if (!LauncherApi.acceptNativeLogon(text, clientLogon.loginKey(), currentEnabled)) {
-        log.warn("[Gateway] rejected missing/expired launcher authorization for account={}", text);
-        clientSession.channel().close();
+      ClientLogon clientLogon = ClientLogon.read(packet);
+      String account = clientLogon.account() == null ? "" : clientLogon.account();
+      String loginKey = clientLogon.loginKey() == null ? "" : clientLogon.loginKey().replace("\u0000", "");
+      if (!isValidAccountName(account) || loginKey.isEmpty()) {
+        rejectLogOn(clientSession, account, "invalid account or empty credential");
         return;
       }
-
-      String remoteIp =
-          (clientSession.channel() != null
-                  && clientSession.channel().remoteAddress() instanceof InetSocketAddress isa)
-              ? isa.getAddress().getHostAddress()
-              : "";
+      if (!LauncherApi.acceptNativeLogon(account, loginKey, false)) {
+        rejectLogOn(clientSession, account, "missing/expired launcher authorization");
+        return;
+      }
+      long accountId = resolveAuthenticatedAccountId(account, loginKey);
+      if (accountId <= 0L) {
+        rejectLogOn(clientSession, account, "invalid credentials or unknown account");
+        return;
+      }
+      String remoteIp = extractRemoteIp(clientSession);
       var activeBan =
-          org.jfzr.fairplay.FairPlayBanStore.activeBan(this.ctx.database(), text, 0, remoteIp);
+          org.jfzr.fairplay.FairPlayBanStore.activeBan(this.ctx.database(), account, accountId, remoteIp);
       if (activeBan != null) {
         log.warn(
             "[FairPlay] rejected suspended login account={} ip={} banId={} reason={}",
-            text,
+            account,
             remoteIp,
             activeBan.get("id"),
             activeBan.get("reason"));
-        clientSession.channel().close();
+        closeChannelQuietly(clientSession);
         return;
       }
-
-      clientSession.account(text);
-
-      clientSession.accountId(hashAccount(text));
-      log.info(
-          "[Gateway] \u2605 LogOn: account='{}' local={} credential=redacted",
-          text,
-          currentEnabled);
-      this.ctx.accounts().findOrCreate(text, "");
+      clientSession.account(account);
+      clientSession.accountId(accountId);
+      log.info("[Gateway] ★ LogOn: account='{}' accountId={} credential=redacted", account, accountId);
       this.ctx.observeReturneeLogin(clientSession);
       if (this.ctx.config().loginBatchReplayEnabled()) {
         this.replayLoginBatch(clientSession);
-
-        publishLoginMembership(clientSession, text);
+        publishLoginMembership(clientSession, account);
       } else {
         log.info("[Gateway] 响应模式（loginbatch.replay.enabled=false）—— 不回放登录批，等待客户端自主推进");
       }
-    } catch (RuntimeException currentRuntimeException) {
-      log.warn("[Gateway] LogOn \u89e3\u6790\u5931\u8d25: {}", currentRuntimeException.toString());
+    } catch (RuntimeException failure) {
+      log.warn("[Gateway] LogOn 解析失败: {}", failure.toString());
+      closeChannelQuietly(clientSession);
     }
+  }
+
+  private long resolveAuthenticatedAccountId(String account, String loginKey) {
+    if (Boolean.getBoolean("jfzr.launcher.enabled")) {
+      return lookupExistingAccountId(this.ctx.database(), account);
+    }
+    return authenticateOrCreateAccount(this.ctx.database(), account, loginKey);
   }
 
   private void publishLoginMembership(Session clientSession, String accountName) {
     try {
-      long identifier = this.ctx.accounts().findOrCreate(accountName, "").id();
+      long identifier = resolveSessionAccountId(clientSession, accountName);
+      if (identifier <= 0L) {
+        log.warn("[Gateway] 0x4637 跳过：未找到已验证账号 account={}", accountName);
+        return;
+      }
       FeatureDb.Vip currentVip = new FeatureDb(this.ctx.database()).vip(identifier);
       LocalDateTime localDateTime =
           FeaturePackets.parseExpire(
@@ -276,10 +292,14 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
 
   private void onRequestCashInfoGateway(Session clientSession) {
     try {
-      long findOrCreate = this.ctx.accounts().findOrCreate(clientSession.account(), "").id();
+      long accountId = resolveSessionAccountId(clientSession, clientSession.account());
+      if (accountId <= 0L) {
+        log.warn("[shop] 网关点券应答拒绝：未找到已验证账号 account={}", clientSession.account());
+        return;
+      }
       FeatureDb featureDb = new FeatureDb(this.ctx.database());
-      int cashPoint = featureDb.cashPoint(findOrCreate);
-      int boundCashPoint = featureDb.boundCashPoint(findOrCreate);
+      int cashPoint = featureDb.cashPoint(accountId);
+      int boundCashPoint = featureDb.boundCashPoint(accountId);
       byte[] cashInfo = FeaturePackets.cashInfo(cashPoint, boundCashPoint);
       this.ctx.sendPacket(clientSession, new Packet(61256, cashInfo));
       log.info(
@@ -317,14 +337,209 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
     };
   }
 
-  private static long hashAccount(String index) {
-    long identifier = 0L;
-
-    for (int currentIndex = 0; currentIndex < index.length(); currentIndex++) {
-      identifier = ((long) (index.charAt(currentIndex) % 31) + identifier * 31L) % 64000000L;
+  private long resolveSessionAccountId(Session clientSession, String accountName) {
+    if (clientSession.accountId() > 0L) {
+      return clientSession.accountId();
     }
+    return lookupExistingAccountId(this.ctx.database(), accountName);
+  }
 
-    return identifier;
+  private static boolean isValidAccountName(String account) {
+    return account != null && ACCOUNT_PATTERN.matcher(account).matches();
+  }
+
+  private static boolean allowTestAutoCreate() {
+    return Boolean.parseBoolean(System.getProperty(ALLOW_TEST_AUTO_CREATE_PROP, "false"));
+  }
+
+  private static void rejectLogOn(Session clientSession, String account, String reason) {
+    log.warn("[Gateway] rejected logon account='{}': {}", account, reason);
+    closeChannelQuietly(clientSession);
+  }
+
+  private static void closeChannelQuietly(Session clientSession) {
+    if (clientSession != null && clientSession.channel() != null) {
+      clientSession.channel().close();
+    }
+  }
+
+  private static String extractRemoteIp(Session clientSession) {
+    if (clientSession == null || clientSession.channel() == null) {
+      return "";
+    }
+    if (clientSession.channel().remoteAddress() instanceof InetSocketAddress isa) {
+      return isa.getAddress().getHostAddress();
+    }
+    return "";
+  }
+
+  public static long lookupExistingAccountId(Database database, String account) {
+    if (database == null || !isValidAccountName(account)) {
+      return -1L;
+    }
+    try (Connection connection = database.open();
+        PreparedStatement select =
+            connection.prepareStatement("SELECT id, banned FROM account WHERE login = ?")) {
+      select.setString(1, account);
+      try (ResultSet rows = select.executeQuery()) {
+        if (!rows.next() || rows.getInt(2) != 0) {
+          return -1L;
+        }
+        return rows.getLong(1);
+      }
+    } catch (SQLException failure) {
+      log.warn("[Gateway] account lookup failed account='{}': {}", account, failure.getMessage());
+      return -1L;
+    }
+  }
+
+  public static long authenticateOrCreateAccount(Database database, String account, String password) {
+    if (database == null || !isValidAccountName(account) || password == null || password.isEmpty()) {
+      return -1L;
+    }
+    if (password.length() > MAX_PASSWORD_LEN) {
+      return -1L;
+    }
+    try (Connection connection = database.open()) {
+      long existing = verifyExistingAccount(connection, account, password);
+      if (existing != 0L) {
+        return existing;
+      }
+      if (!allowTestAutoCreate() || password.length() < MIN_PASSWORD_LEN) {
+        return -1L;
+      }
+      return createTestAccount(connection, account, password);
+    } catch (SQLException | GeneralSecurityException failure) {
+      log.warn("[Gateway] account auth failed account='{}': {}", account, failure.getMessage());
+      return -1L;
+    }
+  }
+
+  private static long verifyExistingAccount(Connection connection, String account, String password)
+      throws SQLException, GeneralSecurityException {
+    try (PreparedStatement select =
+        connection.prepareStatement("SELECT id, password_hash, banned FROM account WHERE login = ?")) {
+      select.setString(1, account);
+      try (ResultSet rows = select.executeQuery()) {
+        if (!rows.next()) {
+          return 0L;
+        }
+        if (rows.getInt(3) != 0 || !verifySaltedPassword(password, rows.getString(2))) {
+          return -1L;
+        }
+        return rows.getLong(1);
+      }
+    }
+  }
+
+  private static long createTestAccount(Connection connection, String account, String password)
+      throws SQLException, GeneralSecurityException {
+    String saltedHash = hashSaltedPassword(password);
+    try (PreparedStatement insert =
+        connection.prepareStatement(
+            "INSERT INTO account(login, password_hash, publisher) VALUES(?, ?, 'tencent')"
+                + " ON CONFLICT(login) DO NOTHING")) {
+      insert.setString(1, account);
+      insert.setString(2, saltedHash);
+      insert.executeUpdate();
+    }
+    return verifyExistingAccount(connection, account, password);
+  }
+
+  public static String hashSaltedPassword(String password) throws GeneralSecurityException {
+    if (password == null || password.isEmpty()) {
+      throw new IllegalArgumentException("Password must not be empty");
+    }
+    byte[] salt = new byte[SALT_BYTES];
+    SECURE_RANDOM.nextBytes(salt);
+    byte[] derived = derivePbkdf2(password, salt, PBKDF2_ITERATIONS);
+    return "pbkdf2$"
+        + PBKDF2_ITERATIONS
+        + "$"
+        + Base64.getEncoder().encodeToString(salt)
+        + "$"
+        + Base64.getEncoder().encodeToString(derived);
+  }
+
+  public static boolean verifySaltedPassword(String password, String storedHash)
+      throws GeneralSecurityException {
+    if (password == null || password.isEmpty() || storedHash == null || storedHash.isBlank()) {
+      return false;
+    }
+    if (storedHash.startsWith("pbkdf2$")) {
+      return verifyPbkdf2(password, storedHash);
+    }
+    if (storedHash.startsWith("sha256$")) {
+      return verifySaltedSha256(password, storedHash);
+    }
+    return false;
+  }
+
+  private static boolean verifyPbkdf2(String password, String storedHash)
+      throws GeneralSecurityException {
+    String[] parts = storedHash.split("\\$");
+    if (parts.length != 4) {
+      return false;
+    }
+    int iterations;
+    byte[] salt;
+    byte[] expected;
+    try {
+      iterations = Integer.parseInt(parts[1]);
+      salt = Base64.getDecoder().decode(parts[2]);
+      expected = Base64.getDecoder().decode(parts[3]);
+    } catch (IllegalArgumentException malformed) {
+      return false;
+    }
+    if (iterations < 10_000 || iterations > 2_000_000 || salt.length < 8) {
+      return false;
+    }
+    return MessageDigest.isEqual(derivePbkdf2(password, salt, iterations), expected);
+  }
+
+  private static boolean verifySaltedSha256(String password, String storedHash)
+      throws GeneralSecurityException {
+    String[] parts = storedHash.split("\\$");
+    if (parts.length != 3) {
+      return false;
+    }
+    byte[] salt;
+    try {
+      salt = Base64.getDecoder().decode(parts[1]);
+    } catch (IllegalArgumentException malformed) {
+      return false;
+    }
+    if (salt.length < 8) {
+      return false;
+    }
+    MessageDigest digest = MessageDigest.getInstance("SHA-256");
+    digest.update(salt);
+    byte[] actual = digest.digest(password.getBytes(StandardCharsets.UTF_8));
+    String actualHex = HexFormat.of().formatHex(actual);
+    return MessageDigest.isEqual(
+        actualHex.getBytes(StandardCharsets.US_ASCII),
+        parts[2].toLowerCase(java.util.Locale.ROOT).getBytes(StandardCharsets.US_ASCII));
+  }
+
+  private static byte[] derivePbkdf2(String password, byte[] salt, int iterations)
+      throws GeneralSecurityException {
+    PBEKeySpec spec = new PBEKeySpec(password.toCharArray(), salt, iterations, PBKDF2_BITS);
+    try {
+      return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+          .generateSecret(spec)
+          .getEncoded();
+    } finally {
+      spec.clearPassword();
+    }
+  }
+
+  public static String accountDigest(String login) {
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      return HexFormat.of().formatHex(digest.digest((login == null ? "" : login).getBytes(StandardCharsets.UTF_8)));
+    } catch (GeneralSecurityException failure) {
+      throw new IllegalStateException("SHA-256 unavailable", failure);
+    }
   }
 
   @Override

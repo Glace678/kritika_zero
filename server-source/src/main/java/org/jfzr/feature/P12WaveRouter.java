@@ -143,7 +143,8 @@ public final class P12WaveRouter {
     }
     if (P12RaidQueries.supports(opcode)) {
       var schema = P12BinaryWireCodec.route(opcode);
-      P12RaidQueries.respond(schema, reply -> context.sendPacket(clientSession, reply));
+      respondRaidQuery(
+          context.database(), schema, reply -> context.sendPacket(clientSession, reply));
       return true;
     }
     Channel channel = clientSession.channel();
@@ -215,7 +216,7 @@ public final class P12WaveRouter {
       return false;
     }
     if (P12RaidQueries.supports(opcode)) {
-      P12RaidQueries.respond(routeSchema, replySink);
+      respondRaidQuery(database, routeSchema, replySink);
       return true;
     }
     P12WaveStateDao stateDao =
@@ -396,6 +397,24 @@ public final class P12WaveRouter {
       Runtime.getRuntime()
           .addShutdownHook(new Thread(P12WaveRouter::shutdownAllBatchEngines, "p12-wal-shutdown"));
     }
+  }
+
+  private static void respondRaidQuery(
+      Database database, P12BinaryWireCodec.RouteSchema schema, Consumer<Packet> replySink) {
+    if (replySink == null || schema == null) {
+      return;
+    }
+    try (var conn = database.open()) {
+      if (!org.jfzr.pvp.RaidInstanceService.hasRaidTable(conn)) {
+        P12RaidQueries.respond(schema, replySink);
+        return;
+      }
+    } catch (SQLException failure) {
+      log.warn("[p12] Raid table check failed: {}", failure.getMessage());
+      P12RaidQueries.respond(schema, replySink);
+      return;
+    }
+    P12RaidQueries.respond(new P12WaveStateDao(database, null), schema, replySink);
   }
 
   private static boolean[] buildRedlineTable() {

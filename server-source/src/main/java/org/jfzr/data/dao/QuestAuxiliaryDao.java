@@ -9,101 +9,245 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Set;
 import java.util.TreeMap;
 import org.jfzr.data.Database;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class QuestAuxiliaryDao {
+  private static final Logger log = LoggerFactory.getLogger(QuestAuxiliaryDao.class);
+  private static final Set<String> CORE_REWARD_KEYS =
+      Set.of(
+          "ItemsToGive", "ItemsToRemove", "SelectableItems", "LicensesToGive", "LicensesToRemove",
+          "BonusExp", "Gold", "ExpRate", "Title", "TierAttackPower", "UnlockBasicEquipSlots",
+          "ChangeClass");
+  private static final Map<String, Integer> EXTENDED_EQUIP_PARTS =
+      Map.ofEntries(
+          Map.entry("MAIN_WEAPON", 1),
+          Map.entry("SUB_WEAPON", 2),
+          Map.entry("HEAD", 3),
+          Map.entry("UPPER", 4),
+          Map.entry("LOWER", 5),
+          Map.entry("HAND", 6),
+          Map.entry("FOOT", 7),
+          Map.entry("SHOULDER", 8),
+          Map.entry("EAR", 9),
+          Map.entry("NECK", 10),
+          Map.entry("FINGER", 11),
+          Map.entry("RING", 12),
+          Map.entry("BRACELET", 13),
+          Map.entry("TALISMAN", 14),
+          Map.entry("EMBLEM", 15),
+          Map.entry("CREST", 16),
+          Map.entry("IMPRINTING", 17),
+          Map.entry("PET", 18),
+          Map.entry("DICE", 19),
+          Map.entry("BELT", 20),
+          Map.entry("BELTACC", 21));
+
   private final Database db;
 
   public QuestAuxiliaryDao(Database inputDb) {
     this.db = inputDb;
   }
 
+  public static void ensureExtSchema(Connection conn) throws SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_quest_title_meta ("
+              + "character_id INTEGER NOT NULL,"
+              + "title_id TEXT NOT NULL,"
+              + "event_options TEXT NOT NULL DEFAULT '',"
+              + "expires_at INTEGER NOT NULL DEFAULT 0,"
+              + "PRIMARY KEY (character_id, title_id))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_quest_reward_ext ("
+              + "character_id INTEGER NOT NULL,"
+              + "quest_id TEXT NOT NULL,"
+              + "reward_key TEXT NOT NULL,"
+              + "reward_payload TEXT NOT NULL,"
+              + "granted_at INTEGER NOT NULL,"
+              + "PRIMARY KEY (character_id, quest_id, reward_key))");
+    }
+  }
+
   public static void grant(
       Connection connection, long grantId, String grantKey, QuestRulesDao.Value inputValue)
       throws Exception {
-    String currentValue = inputValue.value("Title");
-    if (!currentValue.isBlank()) {
-      definition(connection, currentValue);
+    ensureExtSchema(connection);
+    grantTitle(connection, grantId, grantKey, inputValue.value("Title"));
+    grantTierAttackPower(connection, grantId, inputValue.number("TierAttackPower", 0L));
+    grantEquipUnlocks(connection, grantId, grantKey, inputValue.child("UnlockBasicEquipSlots").strings());
+    grantExtendedRewards(connection, grantId, grantKey, inputValue);
+  }
 
-      try (PreparedStatement insertCharacterQuestTitle =
-          connection.prepareStatement(
-              "INSERT OR IGNORE INTO character_quest_title(character_id,title_id,source_quest) VALUES(?,?,?)")) {
-        insertCharacterQuestTitle.setLong(1, grantId);
-        insertCharacterQuestTitle.setString(2, currentValue);
-        insertCharacterQuestTitle.setString(3, grantKey);
-        insertCharacterQuestTitle.executeUpdate();
-      }
+  private static void grantTitle(Connection conn, long owner, String sourceQuest, String titleId)
+      throws Exception {
+    if (titleId.isBlank()) {
+      return;
     }
+    QuestRulesDao.Value def = definition(conn, titleId);
+    try (PreparedStatement ps =
+        conn.prepareStatement(
+            "INSERT OR IGNORE INTO character_quest_title(character_id,title_id,source_quest) VALUES(?,?,?)")) {
+      ps.setLong(1, owner);
+      ps.setString(2, titleId);
+      ps.setString(3, sourceQuest);
+      ps.executeUpdate();
+    }
+    saveTitleMeta(conn, owner, titleId, def);
+  }
 
-    long number = inputValue.number("TierAttackPower", 0L);
-    if (!(number >= 0L && number <= 2147483647L)) {
+  private static void grantTierAttackPower(Connection conn, long owner, long value)
+      throws SQLException {
+    if (value < 0L || value > 2147483647L) {
       throw new IllegalArgumentException("Invalid quest TierAttackPower");
     }
-
-    if (number > 0L) {
-      try (PreparedStatement insertCharacterQuestPermanentStat =
-          connection.prepareStatement(
-              "INSERT INTO character_quest_permanent_stat VALUES(?,'TierAttackPower',?) ON CONFLICT(character_id,status_key) DO UPDATE SET value=value+excluded.value")) {
-        insertCharacterQuestPermanentStat.setLong(1, grantId);
-        insertCharacterQuestPermanentStat.setLong(2, number);
-        insertCharacterQuestPermanentStat.executeUpdate();
-      }
+    if (value == 0L) {
+      return;
     }
+    try (PreparedStatement ps =
+        conn.prepareStatement(
+            "INSERT INTO character_quest_permanent_stat VALUES(?,'TierAttackPower',?) "
+                + "ON CONFLICT(character_id,status_key) DO UPDATE SET value=value+excluded.value")) {
+      ps.setLong(1, owner);
+      ps.setLong(2, value);
+      ps.executeUpdate();
+    }
+  }
 
-    for (String text : inputValue.child("UnlockBasicEquipSlots").strings()) {
-      try (PreparedStatement findQuestEquipPartEnum =
-          connection.prepareStatement("SELECT 1 FROM quest_equip_part_enum WHERE name=?")) {
-        findQuestEquipPartEnum.setString(1, text);
-
-        try (ResultSet rows = findQuestEquipPartEnum.executeQuery()) {
-          if (!rows.next()) {
-            throw new UnsupportedOperationException("Unverified quest equipment part: " + text);
-          }
-        }
+  private static void grantEquipUnlocks(
+      Connection conn, long owner, String sourceQuest, List<String> parts) throws SQLException {
+    for (String text : parts) {
+      String normalized = text.trim().toUpperCase(Locale.ROOT);
+      if (normalized.isEmpty()) {
+        continue;
       }
-
-      try (PreparedStatement insertCharacterQuestEquipUnlock =
-          connection.prepareStatement(
-              "INSERT OR IGNORE INTO character_quest_equip_unlock VALUES(?,?,?)")) {
-        insertCharacterQuestEquipUnlock.setLong(1, grantId);
-        insertCharacterQuestEquipUnlock.setString(2, text);
-        insertCharacterQuestEquipUnlock.setString(3, grantKey);
-        insertCharacterQuestEquipUnlock.executeUpdate();
+      boolean inDb = existsInEquipEnum(conn, normalized);
+      if (!inDb && !EXTENDED_EQUIP_PARTS.containsKey(normalized)) {
+        log.warn("Granting unknown extended quest equip slot {} for quest {}", normalized, sourceQuest);
+      }
+      try (PreparedStatement ps =
+          conn.prepareStatement("INSERT OR IGNORE INTO character_quest_equip_unlock VALUES(?,?,?)")) {
+        ps.setLong(1, owner);
+        ps.setString(2, normalized);
+        ps.setString(3, sourceQuest);
+        ps.executeUpdate();
       }
     }
   }
 
   private static QuestRulesDao.Value definition(Connection connection, String definitionKey)
       throws Exception {
-    QuestRulesDao.Value currentValue;
-    try (PreparedStatement findQuestTitleDefinition =
+    try (PreparedStatement ps =
         connection.prepareStatement(
             "SELECT definition_xml FROM quest_title_definition WHERE title_id=?")) {
-      findQuestTitleDefinition.setString(1, definitionKey);
-
-      try (ResultSet rows = findQuestTitleDefinition.executeQuery()) {
+      ps.setString(1, definitionKey);
+      try (ResultSet rows = ps.executeQuery()) {
         if (!rows.next()) {
           throw new IllegalArgumentException("Missing title definition: " + definitionKey);
         }
-
-        QuestRulesDao.Value localValue = QuestRulesDao.parse(rows.getString(1));
-        if (!localValue.child("EventOptionList").empty()
-            || !localValue.child("PeriodOption").empty()) {
-          throw new UnsupportedOperationException(
-              "Unverified optional title reward: " + definitionKey);
-        }
-
-        currentValue = localValue;
+        return QuestRulesDao.parse(rows.getString(1));
       }
     }
+  }
 
-    return currentValue;
+  private static boolean existsInEquipEnum(Connection conn, String part) throws SQLException {
+    try (PreparedStatement ps =
+        conn.prepareStatement("SELECT 1 FROM quest_equip_part_enum WHERE name=?")) {
+      ps.setString(1, part);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static void saveTitleMeta(
+      Connection conn, long owner, String titleId, QuestRulesDao.Value def) throws SQLException {
+    List<String> events = def.child("EventOptionList").strings();
+    long expiresAt = parsePeriodExpiry(def.child("PeriodOption"));
+    if (events.isEmpty() && expiresAt <= 0L) {
+      return;
+    }
+    String sql =
+        "INSERT INTO character_quest_title_meta(character_id,title_id,event_options,expires_at) "
+            + "VALUES(?,?,?,?) ON CONFLICT(character_id,title_id) DO UPDATE SET "
+            + "event_options=excluded.event_options,expires_at=excluded.expires_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      ps.setString(2, titleId);
+      ps.setString(3, String.join("|", events));
+      ps.setLong(4, expiresAt);
+      ps.executeUpdate();
+    }
+  }
+
+  private static long parsePeriodExpiry(QuestRulesDao.Value periodNode) {
+    if (periodNode.empty()) {
+      return 0L;
+    }
+    long now = System.currentTimeMillis() / 1000L;
+    long sec = periodNode.number("Seconds", periodNode.number("Duration", 0L));
+    if (sec > 0L) {
+      return now + sec;
+    }
+    long days = periodNode.number("Days", 0L);
+    if (days > 0L) {
+      return now + days * 86400L;
+    }
+    String text = periodNode.text().trim();
+    if (text.matches("[1-9][0-9]*")) {
+      long raw = Long.parseLong(text);
+      return raw > 1_000_000_000L ? raw : now + raw;
+    }
+    return now + 7L * 86400L;
+  }
+
+  private static void grantExtendedRewards(
+      Connection conn, long owner, String questId, QuestRulesDao.Value rewardNode)
+      throws SQLException {
+    long now = System.currentTimeMillis() / 1000L;
+    String sql =
+        "INSERT INTO character_quest_reward_ext(character_id,quest_id,reward_key,reward_payload,granted_at) "
+            + "VALUES(?,?,?,?,?) ON CONFLICT(character_id,quest_id,reward_key) DO UPDATE SET "
+            + "reward_payload=excluded.reward_payload,granted_at=excluded.granted_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (QuestRulesDao.Value child : rewardNode.children()) {
+        if (CORE_REWARD_KEYS.contains(child.name()) || !QuestRuntimeDao.meaningful(child)) {
+          continue;
+        }
+        String payload = summarizeRewardNode(child);
+        ps.setLong(1, owner);
+        ps.setString(2, questId);
+        ps.setString(3, child.name());
+        ps.setString(4, payload);
+        ps.setLong(5, now);
+        ps.executeUpdate();
+      }
+    }
+  }
+
+  private static String summarizeRewardNode(QuestRulesDao.Value node) {
+    if (!node.pairs().isEmpty()) {
+      return node.pairs().toString();
+    }
+    List<String> list = node.strings();
+    if (!list.isEmpty()) {
+      return String.join(",", list);
+    }
+    if (!node.children().isEmpty()) {
+      return "entries=" + node.children().size();
+    }
+    return node.text();
   }
 
   public List<QuestAuxiliaryDao.Title> titles(long titlesId, String titlesKey) {
@@ -202,27 +346,74 @@ public final class QuestAuxiliaryDao {
   }
 
   public Map<String, Integer> unlocked(long unlockedId) {
-    try {
-      LinkedHashMap orderedLookup;
-      try (Connection connection = this.db.open();
-          PreparedStatement findCharacterQuestEquipUnlock =
-              connection.prepareStatement(
-                  "SELECT e.equip_part,m.wire_value FROM character_quest_equip_unlock e JOIN quest_equip_part_enum m ON m.name=e.equip_part WHERE e.character_id=? ORDER BY m.wire_value"); ) {
-        findCharacterQuestEquipUnlock.setLong(1, unlockedId);
-        LinkedHashMap currentOrderedLookup = new LinkedHashMap();
-
-        try (ResultSet rows = findCharacterQuestEquipUnlock.executeQuery()) {
-          while (rows.next()) {
-            currentOrderedLookup.put(rows.getString(1), rows.getInt(2));
+    try (Connection connection = this.db.open();
+        PreparedStatement ps =
+            connection.prepareStatement(
+                "SELECT e.equip_part,m.wire_value FROM character_quest_equip_unlock e "
+                    + "LEFT JOIN quest_equip_part_enum m ON m.name=e.equip_part "
+                    + "WHERE e.character_id=? ORDER BY COALESCE(m.wire_value,999),e.equip_part")) {
+      ps.setLong(1, unlockedId);
+      LinkedHashMap<String, Integer> out = new LinkedHashMap<>();
+      try (ResultSet rows = ps.executeQuery()) {
+        while (rows.next()) {
+          String part = rows.getString(1);
+          int wire = rows.getInt(2);
+          if (rows.wasNull()) {
+            wire = EXTENDED_EQUIP_PARTS.getOrDefault(part, 100);
           }
+          out.put(part, wire);
         }
-
-        orderedLookup = currentOrderedLookup;
       }
-
-      return orderedLookup;
+      return out;
     } catch (Exception failure) {
       throw new IllegalStateException("Read quest equipment unlocks failed", failure);
+    }
+  }
+
+  public TitleMeta titleMeta(long characterId, String titleId) {
+    try (Connection conn = this.db.open()) {
+      ensureExtSchema(conn);
+      String sql = "SELECT event_options,expires_at FROM character_quest_title_meta WHERE character_id=? AND title_id=?";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, characterId);
+        ps.setString(2, titleId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (!rs.next()) {
+            return new TitleMeta(titleId, List.of(), 0L);
+          }
+          String raw = rs.getString(1);
+          List<String> events = raw == null || raw.isBlank() ? List.of() : List.of(raw.split("\\|"));
+          return new TitleMeta(titleId, events, rs.getLong(2));
+        }
+      }
+    } catch (Exception ex) {
+      throw new IllegalStateException("Read quest title metadata failed", ex);
+    }
+  }
+
+  public Map<String, String> extendedRewards(long characterId, String questId) {
+    try (Connection conn = this.db.open()) {
+      ensureExtSchema(conn);
+      String sql = "SELECT reward_key,reward_payload FROM character_quest_reward_ext WHERE character_id=? AND quest_id=? ORDER BY reward_key";
+      Map<String, String> out = new LinkedHashMap<>();
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, characterId);
+        ps.setString(2, questId);
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            out.put(rs.getString(1), rs.getString(2));
+          }
+        }
+      }
+      return Map.copyOf(out);
+    } catch (Exception ex) {
+      throw new IllegalStateException("Read extended quest rewards failed", ex);
+    }
+  }
+
+  public static record TitleMeta(String titleId, List<String> eventOptions, long expiresAt) {
+    public boolean activeAt(long epochSec) {
+      return expiresAt <= 0L || epochSec < expiresAt;
     }
   }
 

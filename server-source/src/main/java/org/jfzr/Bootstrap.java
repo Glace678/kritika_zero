@@ -60,12 +60,21 @@ public final class Bootstrap {
     }
   }
 
+  private static boolean endgameEnabled() {
+    return Boolean.parseBoolean(System.getProperty("jfzr.p9.endgame", "true"));
+  }
+
+  private static boolean boolProp(String key, boolean fallback) {
+    return Boolean.parseBoolean(System.getProperty(key, String.valueOf(fallback)));
+  }
+
   private static void run(
       ServerConfig serverConfig, List<String> options, org.jfzr.data.SaveGuardianService guard)
       throws Exception {
     GameContext gameContext = GameContext.create(serverConfig);
+    installCoreServices(gameContext);
     if (options.isEmpty()
-        && Boolean.getBoolean("jfzr.p9.endgame")
+        && endgameEnabled()
         && gameContext.database().solo().enabled()) {
       org.jfzr.feature.Phase9Endgame.install(gameContext.database());
     }
@@ -89,7 +98,7 @@ public final class Bootstrap {
       log.info("提示：需要完整的关系普查表 sdb_relation（340 条引用 + 解析率）时，运行 node tools/relink_db.mjs");
       gameContext.close();
     } else if (options.contains("--seed-characters")) {
-      seedCharacters(gameContext);
+      seedCharacters(gameContext, options);
     } else if (options.contains("--import-sdb")) {
       importData(serverConfig, gameContext);
     } else {
@@ -97,9 +106,28 @@ public final class Bootstrap {
     }
   }
 
-  private static void seedCharacters(GameContext gameContext) throws Exception {
+  private static String resolveSeedAccount(List<String> options) {
+    for (String option : options) {
+      if (option.startsWith("--seed-account=")) {
+        String value = option.substring("--seed-account=".length()).trim();
+        if (!value.isEmpty()) {
+          return value;
+        }
+      }
+    }
+    String property = System.getProperty("jfzr.seed.account", "").trim();
+    if (property.isEmpty()) {
+      throw new IllegalArgumentException(
+          "Missing seed account: pass --seed-account=<login> or -Djfzr.seed.account=<login>");
+    }
+    return property;
+  }
+
+  private static void seedCharacters(GameContext gameContext, List<String> options)
+      throws Exception {
     record Seed(int slot, String name, String classCode) {}
-    AccountDao.Account seedAccount = gameContext.accounts().findOrCreate("2592666767", "");
+    String seedLogin = resolveSeedAccount(options);
+    AccountDao.Account seedAccount = gameContext.accounts().findOrCreate(seedLogin, "");
 
     for (Seed seedCharacter :
         List.of(
@@ -108,7 +136,7 @@ public final class Bootstrap {
             new Seed(2, "浮生如梦彡", "SIDECHARACTER3"))) {
       int seedClassId = gameContext.classIdOf(seedCharacter.classCode());
       CharacterDao.Character existingCharacter =
-          gameContext.characters().findByLoginAndName("2592666767", seedCharacter.name());
+          gameContext.characters().findByLoginAndName(seedLogin, seedCharacter.name());
       long characterId;
       if (existingCharacter != null) {
         log.info(
@@ -171,6 +199,47 @@ public final class Bootstrap {
     gameContext.close();
   }
 
+  private static void installCoreServices(GameContext gameContext) throws Exception {
+    var db = gameContext.database();
+    org.jfzr.economy.EnchantService.installDefaultDatabase(db);
+    org.jfzr.economy.TradeTransactionService.installSchema(db);
+    var recovered = org.jfzr.economy.TradeTransactionService.recoverPendingEscrows(db);
+    if (recovered.sessionsRolledBack() > 0) {
+      log.warn(
+          "Recovered pending trade escrows: sessions={} items={} gold={} dia={}",
+          recovered.sessionsRolledBack(),
+          recovered.itemsReturned(),
+          recovered.goldReturned(),
+          recovered.diaReturned());
+    }
+    org.jfzr.feature.Phase9Auction.installSchema(db);
+    org.jfzr.admin.LiveGmOperator.setGlobalNoticeBroadcaster(gameContext::sendPacket);
+    org.jfzr.handler.CombatActionRouter.setCombatReportListener(
+        (ctx, session, packet) -> {
+          if (packet != null && !isDirectCombatReport(packet.opcode())) {
+            org.jfzr.feature.P12CombatReports.handle(ctx, session, packet);
+          }
+        });
+  }
+
+  private static boolean isDirectCombatReport(int opcode) {
+    return opcode == org.jfzr.feature.P12CombatReports.OP_DAMAGE
+        || opcode == org.jfzr.feature.P12CombatReports.OP_HEAL
+        || opcode == org.jfzr.feature.P12CombatReports.OP_CHANGE_HP_RESULTS
+        || opcode == org.jfzr.feature.P12CombatReports.OP_CHANGE_MP_RESULTS;
+  }
+
+  private static void broadcastToGameSessions(GameContext gameContext, org.jfzr.protocol.Packet packet) {
+    if (packet == null) {
+      return;
+    }
+    for (var session : gameContext.sessions().byStage(Stage.GAME)) {
+      if (session.characterId() > 0 && session.channel() != null && session.channel().isActive()) {
+        gameContext.sendPacket(session, packet);
+      }
+    }
+  }
+
   private static void startListeners(ServerConfig serverConfig, GameContext gameContext)
       throws Exception {
     gameContext.preloadStages();
@@ -198,7 +267,7 @@ public final class Bootstrap {
     org.jfzr.admin.SqliteWriteBatchEngine lane;
     try {
       lane =
-          Boolean.getBoolean("jfzr.p9.endgame") && gameContext.database().solo().enabled()
+          endgameEnabled() && gameContext.database().solo().enabled()
               ? new org.jfzr.admin.SqliteWriteBatchEngine(gameContext.database(), 5, 2)
               : null;
     } catch (Exception failure) {
@@ -217,14 +286,32 @@ public final class Bootstrap {
             sharedBoss,
             sharedWorker));
 
+    org.jfzr.combat.BuffTickScheduler buffScheduler = null;
+    org.jfzr.combat.ai.MonsterAiScheduler aiScheduler = null;
     LauncherApi launcherApi;
     try {
+      if (boolProp("jfzr.combat.buffScheduler", true)) {
+        buffScheduler =
+            new org.jfzr.combat.BuffTickScheduler(
+                pkt -> broadcastToGameSessions(gameContext, pkt), null);
+        org.jfzr.feature.P12CombatReports.bindDefaultBuffScheduler(buffScheduler);
+        buffScheduler.start();
+      }
+      if (boolProp("jfzr.combat.aiScheduler", true)) {
+        aiScheduler =
+            new org.jfzr.combat.ai.MonsterAiScheduler(
+                () -> org.jfzr.combat.ai.MonsterAiScheduler.TargetSnapshot.NONE,
+                null,
+                pkt -> broadcastToGameSessions(gameContext, pkt));
+        aiScheduler.start();
+      }
       for (TcpService service : listeners) {
         service.start();
       }
       launcherApi =
           Boolean.getBoolean("jfzr.launcher.enabled") ? new LauncherApi(gameContext) : null;
     } catch (Exception startupFailure) {
+      stopSchedulers(buffScheduler, aiScheduler);
       gameContext.stopReturneeExitObservations();
       listeners.forEach(TcpService::close);
       TcpService.shutdownGroup(sharedBoss);
@@ -235,7 +322,29 @@ public final class Bootstrap {
     }
 
     waitForShutdown(
-        serverConfig, gameContext, listeners, sharedBoss, sharedWorker, lane, launcherApi);
+        serverConfig,
+        gameContext,
+        listeners,
+        sharedBoss,
+        sharedWorker,
+        lane,
+        launcherApi,
+        buffScheduler,
+        aiScheduler);
+  }
+
+  private static void stopSchedulers(
+      org.jfzr.combat.BuffTickScheduler buffScheduler,
+      org.jfzr.combat.ai.MonsterAiScheduler aiScheduler) {
+    org.jfzr.handler.CombatActionRouter.clearCombatReportListener();
+    org.jfzr.admin.LiveGmOperator.setGlobalNoticeBroadcaster(null);
+    if (aiScheduler != null) {
+      aiScheduler.close();
+    }
+    if (buffScheduler != null) {
+      buffScheduler.close();
+      org.jfzr.feature.P12CombatReports.bindDefaultBuffScheduler(null);
+    }
   }
 
   private static void waitForShutdown(
@@ -245,7 +354,9 @@ public final class Bootstrap {
       io.netty.channel.EventLoopGroup sharedBoss,
       io.netty.channel.EventLoopGroup sharedWorker,
       org.jfzr.admin.SqliteWriteBatchEngine lane,
-      LauncherApi launcherApi)
+      LauncherApi launcherApi,
+      org.jfzr.combat.BuffTickScheduler buffScheduler,
+      org.jfzr.combat.ai.MonsterAiScheduler aiScheduler)
       throws Exception {
     CountDownLatch shutdownSignal = new CountDownLatch(1);
     java.util.concurrent.atomic.AtomicBoolean closing =
@@ -257,6 +368,7 @@ public final class Bootstrap {
           }
 
           log.info("收到退出信号，正在关闭 ...");
+          stopSchedulers(buffScheduler, aiScheduler);
           gameContext.stopReturneeExitObservations();
           listeners.forEach(TcpService::close);
           TcpService.shutdownGroup(sharedBoss);

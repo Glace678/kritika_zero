@@ -18,6 +18,10 @@ import org.jfzr.physics.ServerPhysicsWorld;
 public final class Phase9Endgame {
   public record Offer(long id, String item, long price, int remaining) {}
 
+  public record FishCatch(String itemId, int quantity, int gold) {}
+
+  public record GardenSlot(int slot, String kind, long readyEpochSeconds) {}
+
   final Database db;
 
   final long who;
@@ -28,6 +32,7 @@ public final class Phase9Endgame {
 
   private final SqliteWriteBatchEngine lane;
   final PlantViewSession plantView;
+  private volatile FishCatch lastFishCatch;
 
   public Phase9Endgame(Database db, long who, String root, java.time.Clock clock) {
     this(db, who, root, clock, null);
@@ -54,7 +59,23 @@ public final class Phase9Endgame {
     this.db = db;
     this.who = who;
     this.root = root;
-    this.clock = clock;
+    this.clock = clock == null ? java.time.Clock.systemUTC() : clock;
+  }
+
+  public static java.time.Clock defaultClock() {
+    return java.time.Clock.systemUTC();
+  }
+
+  public java.time.Clock clock() {
+    return clock;
+  }
+
+  public FishCatch lastFishCatch() {
+    return lastFishCatch;
+  }
+
+  void setLastFishCatch(FishCatch fishCatch) {
+    this.lastFishCatch = fishCatch;
   }
 
   interface Tx<T> {
@@ -263,8 +284,21 @@ public final class Phase9Endgame {
     return Phase9HomesteadActivities.catchFish(this, world, actor, nanos);
   }
 
+  public FishCatch catchFishDetail(
+      ServerPhysicsWorld world, int actor, long nanos) throws Exception {
+    return Phase9HomesteadActivities.catchFishDetail(this, world, actor, nanos);
+  }
+
   public void sow(String id) throws Exception {
-    Phase9HomesteadActivities.sow(this, id);
+    Phase9HomesteadActivities.sow(this, id, 0);
+  }
+
+  public void sow(String id, int slot) throws Exception {
+    Phase9HomesteadActivities.sow(this, id, slot);
+  }
+
+  public List<GardenSlot> activeGardenSlots() throws Exception {
+    return Phase9HomesteadActivities.activeSlots(this);
   }
 
   public void harvest(int slot) throws Exception {

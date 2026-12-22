@@ -6,6 +6,10 @@
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -15,6 +19,8 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Wave 1 combat and stage business logic: ActionSystem, BuffSystem, StatusSystem, StageSystem,
@@ -69,6 +75,8 @@ public final class P12CombatStageService {
   public static final int OP_REQUEST_ARENA_RANK = 0xF27F;
 
   public static final int S2C_SECTOR_EVENT_START = 0x5C63;
+  public static final String GM_ACCOUNTS_PROP = "jfzr.gm.accounts";
+  private static final Logger log = LoggerFactory.getLogger(P12CombatStageService.class);
 
   private static final ConcurrentHashMap<Integer, Long> VILLAGE_DPS_PEAK =
       new ConcurrentHashMap<>();
@@ -91,7 +99,7 @@ public final class P12CombatStageService {
         practiceReset(stateDao, clientSession, packet);
         return;
       }
-      handleAction(stateDao, characterId, packet, overrides);
+      handleAction(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if ("BuffSystem".equals(systemName)) {
@@ -116,7 +124,11 @@ public final class P12CombatStageService {
   }
 
   private static void handleAction(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if (opcode == OP_ROLL_DICE) {
       int roll = 1 + Math.floorMod((int) (System.nanoTime() ^ characterId), 100);
@@ -136,26 +148,114 @@ public final class P12CombatStageService {
       stateDao.incrementProgressionLevel(characterId, "action_verify_options", "OK", 1);
       return;
     }
-    handleCooldownControls(stateDao, characterId, opcode, packet);
+    handleCooldownControls(stateDao, characterId, clientSession, opcode, packet, overrides);
   }
 
   private static void handleCooldownControls(
-      P12WaveStateDao stateDao, int characterId, int opcode, Packet packet) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
     if (opcode == OP_REDUCE_COOLDOWNS) {
       stateDao.incrementProgressionLevel(characterId, "cooldown_reduces", "REDUCED", 1);
       return;
     }
-    if (opcode == OP_SET_SKILL_INFINITE && packet.bodyLength() >= 1) {
-      boolean enabled = (packet.body()[0] & 0xFF) != 0;
-      stateDao.putPreference(characterId, "skill_infinite_mode", Boolean.toString(enabled));
-      stateDao.upsertProgressionState(
-          characterId, "skill_infinite_mode", Boolean.toString(enabled), enabled ? 1 : 0);
+    if (opcode != OP_SET_SKILL_INFINITE && opcode != OP_IGNORE_COOLDOWN) {
       return;
     }
-    if (opcode == OP_IGNORE_COOLDOWN && packet.bodyLength() >= 1) {
-      boolean ignore = (packet.body()[0] & 0xFF) != 0;
-      stateDao.upsertProgressionState(
-          characterId, "ignore_cooldown", Boolean.toString(ignore), ignore ? 1 : 0);
+    if (!hasGmPrivilege(stateDao, clientSession)) {
+      log.warn(
+          "[Security] rejected unprivileged combat flag op=0x{} account='{}'",
+          Integer.toHexString(opcode),
+          safeAccount(clientSession));
+      overrides.put("Result", 1);
+      return;
+    }
+    if (packet.bodyLength() < 1) {
+      overrides.put("Result", 1);
+      return;
+    }
+    boolean enabled = (packet.body()[0] & 0xFF) != 0;
+    String key = opcode == OP_SET_SKILL_INFINITE ? "skill_infinite_mode" : "ignore_cooldown";
+    if (opcode == OP_SET_SKILL_INFINITE) {
+      stateDao.putPreference(characterId, key, Boolean.toString(enabled));
+    }
+    stateDao.upsertProgressionState(characterId, key, Boolean.toString(enabled), enabled ? 1 : 0);
+  }
+
+  public static boolean hasGmPrivilege(P12WaveStateDao stateDao, Session clientSession) {
+    if (clientSession == null) {
+      return false;
+    }
+    String account = safeAccount(clientSession);
+    if (account.isBlank()) {
+      return false;
+    }
+    boolean listed = isAllowlistedGm(account);
+    if (stateDao == null || stateDao.database() == null) {
+      return listed;
+    }
+    return checkDbGmAndStatus(stateDao, account, clientSession.accountId(), listed);
+  }
+
+  private static boolean isAllowlistedGm(String account) {
+    String configured = System.getProperty(GM_ACCOUNTS_PROP, "");
+    if (configured.isBlank()) {
+      return false;
+    }
+    for (String entry : configured.split(",")) {
+      if (account.equals(entry.trim())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean checkDbGmAndStatus(
+      P12WaveStateDao stateDao, String account, long accountId, boolean allowlisted) {
+    try (Connection connection = stateDao.database().open()) {
+      if (accountId > 0L && tableExists(connection, "account") && isAccountBanned(connection, accountId)) {
+        return false;
+      }
+      if (allowlisted) {
+        return true;
+      }
+      if (!tableExists(connection, "p12_gm_privilege")) {
+        return false;
+      }
+      try (PreparedStatement stmt =
+          connection.prepareStatement(
+              "SELECT gm_level FROM p12_gm_privilege WHERE account_login = ? LIMIT 1")) {
+        stmt.setString(1, account);
+        try (ResultSet rows = stmt.executeQuery()) {
+          return rows.next() && rows.getInt(1) >= 1;
+        }
+      }
+    } catch (SQLException failure) {
+      log.warn("[Security] GM privilege check failed account='{}': {}", account, failure.getMessage());
+      return false;
+    }
+  }
+
+  private static boolean isAccountBanned(Connection connection, long accountId) throws SQLException {
+    try (PreparedStatement stmt =
+        connection.prepareStatement("SELECT banned FROM account WHERE id = ? LIMIT 1")) {
+      stmt.setLong(1, accountId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() && rows.getInt(1) != 0;
+      }
+    }
+  }
+
+  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
+    try (PreparedStatement stmt =
+        connection.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+      stmt.setString(1, tableName);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next();
+      }
     }
   }
 
@@ -272,24 +372,9 @@ public final class P12CombatStageService {
       overrides.put("ClearCount", (long) clears);
       return true;
     }
-    if (opcode == OP_SEARCH_ARENA_RANK
-        || opcode == OP_REQUEST_ARENA_RANK
-        || opcode == OP_MONSTER_WAVE_RANK
-        || opcode == OP_SEARCH_MONSTER_WAVE_RANK) {
-      long peakDps = Math.max(10000L, peakVillageDps(characterId));
-      overrides.put("TotalRankCount", 1L);
-      overrides.put("RankNumber", 1L);
-      overrides.put("OidPlayer", (long) Math.max(1, characterId));
-      overrides.put("PlayerId", playerName);
-      overrides.put("Level", 60L);
-      overrides.put("AttackPowerForSecond", peakDps);
-      overrides.put("Point", 1000L);
-      overrides.put("ClearSectorCount", 5L);
-      overrides.put("TotalCount", 1L);
-      overrides.put("PageIndex", 1L);
-      overrides.put("PageCount", 1L);
-      overrides.put("IsMyRank", true);
-      overrides.put("ClassType", 1);
+    if (org.jfzr.pvp.RankingPersistenceService.supportsStageRank(opcode)) {
+      org.jfzr.pvp.RankingPersistenceService.handleStageRank(
+          stateDao, characterId, clientSession, opcode, overrides);
       return true;
     }
     return false;

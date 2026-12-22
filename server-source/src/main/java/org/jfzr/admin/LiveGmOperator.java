@@ -7,9 +7,12 @@ package org.jfzr.admin;
 import static org.jfzr.admin.AdminSupport.*;
 import java.sql.*;
 import java.util.*;
+import java.util.function.BiConsumer;
 import org.jfzr.data.Database;
 import org.jfzr.data.SaveGuardianService;
 import org.jfzr.fairplay.FairPlayBanStore;
+import org.jfzr.feature.P12ProgressionMiscService;
+import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 
@@ -18,28 +21,48 @@ import org.jfzr.session.SessionManager;
  * parameterized, transactional, logged to an append-only SHA-256 audit chain (p9_admin_audit_log),
  * and paired with a rollback token where applicable.
  */
-final class LiveGmOperator {
+public final class LiveGmOperator {
   private static final String AUDIT_SELECT =
       "SELECT id,at,actor,role,action,target,before_json,after_json,rollback_token,previous,digest "
           + "FROM p9_admin_audit_log";
+  private static volatile BiConsumer<Session, Packet> globalNoticeBroadcaster;
+  private static volatile LiveGmOperator activeInstance;
+
   private final Database db;
   private final SessionManager sessions;
   private final SqliteWriteBatchEngine sql;
   private final ServerTuning tuning = new ServerTuning();
   private final java.util.concurrent.atomic.AtomicLong mailSeq =
       new java.util.concurrent.atomic.AtomicLong();
+  private volatile BiConsumer<Session, Packet> noticeBroadcaster;
 
-  LiveGmOperator(Database db, SessionManager sessions, SqliteWriteBatchEngine sql)
+  public LiveGmOperator(Database db, SessionManager sessions, SqliteWriteBatchEngine sql)
       throws Exception {
     this.db = db;
     this.sessions = sessions;
     this.sql = sql;
     initSchemaAndLoadRates();
     ServerTuning.bind(db, tuning);
+    activeInstance = this;
   }
 
-  void close() {
+  public void close() {
+    if (activeInstance == this) {
+      activeInstance = null;
+    }
     ServerTuning.remove(db);
+  }
+
+  public void setNoticeBroadcaster(BiConsumer<Session, Packet> broadcaster) {
+    this.noticeBroadcaster = broadcaster;
+  }
+
+  public static void setGlobalNoticeBroadcaster(BiConsumer<Session, Packet> broadcaster) {
+    globalNoticeBroadcaster = broadcaster;
+  }
+
+  public static LiveGmOperator activeInstance() {
+    return activeInstance;
   }
 
   private void initSchemaAndLoadRates() throws Exception {
@@ -90,6 +113,12 @@ final class LiveGmOperator {
         "CREATE TABLE IF NOT EXISTS p9_admin_announcements("
             + "id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, actor TEXT NOT NULL, "
             + "message TEXT NOT NULL)");
+    update(
+        connection,
+        "CREATE TABLE IF NOT EXISTS p9_gm_roles("
+            + "account TEXT PRIMARY KEY, "
+            + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
+            + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
   }
 
   private static String auditDigest(
@@ -759,10 +788,38 @@ final class LiveGmOperator {
         });
   }
 
+  public static Packet buildNoticePacket(String actor, String message) {
+    Packet built = P12ProgressionMiscService.buildAnnoncePush(actor, 1, message);
+    if (built != null) {
+      return built;
+    }
+    var pw = new org.jfzr.protocol.PacketWriter().u32(1);
+    org.jfzr.protocol.Phase9Wire.wide(pw, actor == null ? "" : actor);
+    pw.u32(1);
+    org.jfzr.protocol.Phase9Wire.wide(pw, message == null ? "" : message);
+    pw.u32(0).u64(0L).u32(0);
+    return new Packet(P12ProgressionMiscService.S2C_ANNONCE_WORLD_NOTICE, pw.toByteArray());
+  }
+
   private Map<String, Object> broadcastNotice(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     String msg = text(args, "message", 240);
-    int online = sessions.size();
+    Packet noticePacket = buildNoticePacket(user.user(), msg);
+    BiConsumer<Session, Packet> callback =
+        noticeBroadcaster != null ? noticeBroadcaster : globalNoticeBroadcaster;
+    Collection<Session> snapshot = sessions.all();
+    int online = snapshot.size();
+    int delivered = 0;
+    if (callback != null) {
+      for (Session target : snapshot) {
+        if (target == null) {
+          continue;
+        }
+        callback.accept(target, noticePacket);
+        delivered++;
+      }
+    }
+    int finalDelivered = delivered;
     long auditId =
         sql.write(
             true,
@@ -780,11 +837,191 @@ final class LiveGmOperator {
                   "broadcast",
                   "online:" + online,
                   Map.of(),
-                  Map.of("message", msg, "sessions", online),
+                  Map.of(
+                      "message",
+                      msg,
+                      "sessions",
+                      online,
+                      "delivered",
+                      finalDelivered,
+                      "opcode",
+                      noticePacket.opcode()),
                   null);
             });
     return Map.of(
-        "ok", true, "action", "broadcast", "message", msg, "sessions", online, "auditId", auditId);
+        "ok",
+        true,
+        "action",
+        "broadcast",
+        "message",
+        msg,
+        "sessions",
+        online,
+        "delivered",
+        delivered,
+        "opcode",
+        noticePacket.opcode(),
+        "auditId",
+        auditId);
+  }
+
+  public static void grantGmRole(Database db, String account, String role, String grantedBy)
+      throws Exception {
+    check(account != null && !account.isBlank() && account.length() <= 64, "gm_account");
+    AdminAuth.Role parsed = AdminAuth.Role.valueOf(role.trim().toUpperCase(Locale.ROOT));
+    String grantor = (grantedBy == null || grantedBy.isBlank()) ? "system" : grantedBy.trim();
+    try (Connection conn = db.open()) {
+      ensureSchema(conn);
+      update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?) "
+              + "ON CONFLICT(account) DO UPDATE SET role=excluded.role,granted_at=excluded.granted_at,granted_by=excluded.granted_by",
+          account.trim(),
+          parsed.name(),
+          now(),
+          grantor);
+    }
+  }
+
+  public static Map<String, Object> dispatchInGameGmCommand(Session sender, String rawCommand)
+      throws Exception {
+    LiveGmOperator op = activeInstance;
+    if (op == null) {
+      return Map.of("ok", false, "error", "gm_operator_inactive");
+    }
+    return op.executeInGameCommand(sender, rawCommand);
+  }
+
+  public Map<String, Object> executeInGameCommand(Session sender, String rawCommand)
+      throws Exception {
+    if (rawCommand == null || !rawCommand.stripLeading().startsWith("/gm")) {
+      return Map.of("ok", false, "error", "not_gm_command");
+    }
+    String account = (sender == null || sender.account() == null) ? "" : sender.account().trim();
+    String[] parts = rawCommand.trim().split("\\s+", 3);
+    String sub = parts.length >= 2 ? parts[1].toLowerCase(Locale.ROOT) : "status";
+    AdminAuth.Role role = lookupGmRole(account);
+    if (role == null || role == AdminAuth.Role.VIEWER) {
+      recordDeniedGmAttempt(account, sub, rawCommand);
+      return Map.of("ok", false, "error", "access_denied");
+    }
+    AdminAuth.Login login = new AdminAuth.Login(account, role, "", now() + 60, "in-game");
+    return switch (sub) {
+      case "notice" -> handleGmNotice(login, parts);
+      case "kick" -> handleGmKick(login, parts);
+      case "status" -> handleGmStatus(login);
+      case "reload" -> handleGmReload(login);
+      default -> Map.of("ok", false, "error", "unknown_gm_subcommand", "subcommand", sub);
+    };
+  }
+
+  private AdminAuth.Role lookupGmRole(String account) throws Exception {
+    if (account.isEmpty()) {
+      return null;
+    }
+    return sql.read(
+        conn -> {
+          if (scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_gm_roles'")
+              == 0) {
+            return null;
+          }
+          var found = rows(conn, "SELECT role FROM p9_gm_roles WHERE account=?", account);
+          if (found.isEmpty()) {
+            return null;
+          }
+          return AdminAuth.Role.valueOf(String.valueOf(found.getFirst().get("role")));
+        });
+  }
+
+  private void recordDeniedGmAttempt(String account, String sub, String raw) throws Exception {
+    AdminAuth.Login anon =
+        new AdminAuth.Login(
+            account.isEmpty() ? "anonymous" : account, AdminAuth.Role.VIEWER, "", now(), "in-game");
+    String clipped = raw.length() > 120 ? raw.substring(0, 120) : raw;
+    sql.write(
+        true,
+        conn -> {
+          ensureSchema(conn);
+          return appendAudit(
+              conn, anon, "gm_denied", sub, Map.of(), Map.of("command", clipped), null);
+        });
+  }
+
+  private Map<String, Object> handleGmNotice(AdminAuth.Login login, String[] parts)
+      throws Exception {
+    if (parts.length < 3 || parts[2].isBlank()) {
+      return Map.of("ok", false, "error", "missing_message");
+    }
+    return broadcastNotice(login, Map.of("message", parts[2].trim()));
+  }
+
+  private Map<String, Object> handleGmKick(AdminAuth.Login login, String[] parts)
+      throws Exception {
+    if (parts.length < 3 || parts[2].isBlank()) {
+      return Map.of("ok", false, "error", "missing_target");
+    }
+    String[] targetParts = parts[2].trim().split("\\s+", 2);
+    String type = targetParts.length == 2 ? targetParts[0] : "CHARACTER";
+    String value = targetParts.length == 2 ? targetParts[1] : targetParts[0];
+    return kickSession(login, Map.of("target_type", type, "target_value", value));
+  }
+
+  private Map<String, Object> handleGmStatus(AdminAuth.Login login) throws Exception {
+    int online = sessions.size();
+    long auditId =
+        sql.write(
+            true,
+            conn -> {
+              ensureSchema(conn);
+              return appendAudit(
+                  conn, login, "gm_status", "online:" + online, Map.of(), Map.of("online", online), null);
+            });
+    return Map.of(
+        "ok",
+        true,
+        "action",
+        "status",
+        "online",
+        online,
+        "rates",
+        Map.copyOf(tuning.values),
+        "auditId",
+        auditId);
+  }
+
+  private Map<String, Object> handleGmReload(AdminAuth.Login login) throws Exception {
+    int loaded =
+        sql.read(
+            conn -> {
+              int count = 0;
+              if (scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_server_live_config'")
+                  == 0) {
+                return 0;
+              }
+              for (var row : rows(conn, "SELECT key,value FROM p9_server_live_config")) {
+                String k = String.valueOf(row.get("key"));
+                double v = ((Number) row.get("value")).doubleValue();
+                if (ServerTuning.DEFAULT.containsKey(k)) {
+                  tuning.validate(k, v);
+                  tuning.values.put(k, v);
+                  count++;
+                }
+              }
+              return count;
+            });
+    long auditId =
+        sql.write(
+            true,
+            conn -> {
+              ensureSchema(conn);
+              return appendAudit(
+                  conn, login, "gm_reload", "config", Map.of(), Map.of("reloaded", loaded), null);
+            });
+    return Map.of("ok", true, "action", "reload", "reloaded", loaded, "auditId", auditId);
   }
 
   private Map<String, Object> triggerBackup(AdminAuth.Login user) throws Exception {

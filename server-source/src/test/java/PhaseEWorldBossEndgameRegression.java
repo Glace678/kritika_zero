@@ -1,0 +1,250 @@
+/* 【模块职责】以独立临时 SQLite 库验证 Phase E2 世界领主、自动对战、无尽裂隙与收藏/力量/契约/幸运数字持久化。
+ * 【上游入口与下游输出】独立命令行回归入口，绝不触碰生产库 ser/data/jfzr.db；全部断言通过时打印 PASS 摘要。
+ * 【线程模型与不变量】单线程按域隔离建临时库并自动清理；重复领取、重复举报、越界量表与未就绪结算须严格拒绝。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】新增 E2 子系统时补对应负例断言，禁止写入或依赖静态假榜。
+ */
+
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.ContractAndLuckyService;
+import org.jfzr.feature.Phase9CollectionActivities;
+import org.jfzr.feature.Phase9Endgame;
+import org.jfzr.feature.Phase9ForceActivities;
+import org.jfzr.feature.zenith.EndlessRiftSessionService;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.Phase8EconomyCodec;
+import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+import org.jfzr.world.zenithboss.WorldBossCatalog;
+import org.jfzr.world.zenithboss.WorldBossQueries;
+import org.jfzr.world.zenithboss.WorldBossService;
+
+public final class PhaseEWorldBossEndgameRegression {
+  private static void check(boolean ok, String msg) {
+    if (!ok) {
+      throw new AssertionError("FAIL: " + msg);
+    }
+  }
+
+  public static void main(String[] args) throws Exception {
+    Path resRoot = args.length > 0 ? Path.of(args[0]) : Path.of("E:\\疾风之刃\\Resource");
+    System.setProperty("jfzr.resourceRoot", resRoot.toString());
+    Path tmpDir = Files.createTempDirectory("phase-e2-reg-");
+    try {
+      String dbPath = tmpDir.resolve("e2_test.db").toString();
+      try (Database db = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+        seedBaseSchema(db);
+        testWorldBoss(db, resRoot);
+        testAutoBattle(db);
+        testEndlessRift(db);
+        testCollectionAndForce(db, resRoot);
+        testContractLuckyAndUi2(db);
+      }
+      System.out.println("PASS PhaseEWorldBossEndgameRegression: worldboss=OK autobattle=OK rift=OK collection=29 force=5 contract_lucky_ui2=OK");
+    } finally {
+      try (var stream = Files.walk(tmpDir)) {
+        stream.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
+      }
+    }
+  }
+
+  private static void seedBaseSchema(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL, banned INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60, gold INTEGER NOT NULL DEFAULT 10000, delete_at TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, item_id TEXT NOT NULL, stack_count INTEGER NOT NULL DEFAULT 1)");
+      st.execute("CREATE TABLE IF NOT EXISTS p4_account_collection (account_id INTEGER NOT NULL, category TEXT NOT NULL, collection_id TEXT NOT NULL, PRIMARY KEY(account_id,category,collection_id))");
+      st.execute("CREATE TABLE IF NOT EXISTS account_login_card (account_id INTEGER NOT NULL, card_id TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 0, win_count INTEGER NOT NULL DEFAULT 0, draw_count INTEGER NOT NULL DEFAULT 0, lose_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,card_id))");
+      st.execute("CREATE TABLE IF NOT EXISTS account_login_redraw_card (account_id INTEGER NOT NULL, oid_card INTEGER NOT NULL, card_hash INTEGER NOT NULL, expiration_time TEXT, redraw_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,oid_card))");
+      st.execute("INSERT INTO account(id,login,banned) VALUES (1,'alice',0),(2,'bob',0)");
+      st.execute("INSERT INTO game_character(id,account_id,name,level,gold) VALUES (101,1,'HeroA',60,50000),(102,2,'HeroB',60,50000)");
+      st.execute("INSERT INTO account_login_card(account_id,card_id,count,level) VALUES (1,'Card_Growth_Ep01_GoblinKuyan',3,2)");
+      st.execute("INSERT INTO account_login_redraw_card(account_id,oid_card,card_hash,redraw_count) VALUES (1,9001,12345,0)");
+    }
+    Phase9Endgame.install(db);
+  }
+
+  private static void testWorldBoss(Database db, Path resRoot) throws Exception {
+    Instant now = Instant.parse("2026-12-19T13:45:00Z");
+    Packet emptyInfo = WorldBossQueries.infoPacket(db, 101L, now);
+    check(Arrays.equals(emptyInfo.body(), Phase8EconomyCodec.worldBossInfoEmpty().body()), "empty info mismatch");
+    WorldBossCatalog catalog = WorldBossCatalog.load(resRoot).orElse(null);
+    check(catalog == null || catalog.scheduledWindow(now, java.time.ZoneOffset.ofHours(8)).isPresent(), "catalog window");
+    WorldBossService.BossInstance inst = WorldBossService.spawnInstance(
+        db, 0, 1, "WB_Stage", "WB_Npc", 1000L, now.minusSeconds(10), now.plusSeconds(290));
+    WorldBossService.DamageResult d1 = WorldBossQueries.recordDamage(db, inst.instanceId(), 101L, "HeroA", 1L, 1, 400L, now);
+    check(d1.applied() && d1.remainingHp() == 600L && !d1.killedNow(), "d1 hit");
+    WorldBossService.DamageResult d2 = WorldBossQueries.recordDamage(db, inst.instanceId(), 102L, "HeroB", 2L, 2, 900L, now);
+    check(d2.applied() && d2.appliedDamage() == 600L && d2.killedNow(), "d2 kill clamp");
+    check(!WorldBossQueries.recordDamage(db, inst.instanceId(), 101L, "HeroA", 1L, 1, 50L, now).applied(), "post-kill hit rejected");
+    List<WorldBossService.DamageEntry> board = WorldBossQueries.leaderboard(db, inst.instanceId(), 10);
+    check(board.size() == 2 && board.get(0).characterId() == 102L && board.get(0).totalDamage() == 600L, "leaderboard order");
+    Packet liveInfo = WorldBossQueries.infoPacket(db, 102L, now);
+    check(!Arrays.equals(liveInfo.body(), Phase8EconomyCodec.worldBossInfoEmpty().body()), "live info");
+    Packet preClaim = WorldBossQueries.rewardPacket(db, 102L, now);
+    check(preClaim.body()[16] == 1 && preClaim.body()[17] == 0, "pre-claim receivable");
+    WorldBossService.RewardClaimResult c1 = WorldBossQueries.claimReward(db, inst.instanceId(), 102L, catalog, now);
+    check(c1.claimed() && c1.finishBonusPoints() > 0, "first claim");
+    check(WorldBossQueries.claimReward(db, inst.instanceId(), 102L, catalog, now).alreadyClaimed(), "idempotent claim");
+    check(!WorldBossQueries.claimReward(db, inst.instanceId(), 999L, catalog, now).claimed(), "no-contribution rejected");
+    Packet postClaim = WorldBossQueries.rewardPacket(db, 102L, now);
+    check(postClaim.body()[16] == 0 && postClaim.body()[17] == 1, "post-claim received");
+    WorldBossService.BossInstance exp = WorldBossService.spawnInstance(
+        db, 1, 1, "WB_Exp", "WB_Npc2", 500L, now.minusSeconds(600), now.minusSeconds(10));
+    check(WorldBossService.expireOverdue(db, now) == 1 && exp.instanceId() > 0, "expire overdue");
+  }
+
+  private static void testAutoBattle(Database db) throws Exception {
+    List<AutoBattleRooms.PlacedCard> deckA = List.of(
+        new AutoBattleRooms.PlacedCard("Card_Growth_Ep03_DeadWalker", 6, 0, 7, "Melee"),
+        new AutoBattleRooms.PlacedCard("Card_Growth_Ep01_GoblinKuyan", 1, 1, 3, "Range"));
+    List<AutoBattleRooms.PlacedCard> deckB = List.of(
+        new AutoBattleRooms.PlacedCard("Card_Rg08Ed_Dragon_A", 2, 0, 5, "Range"));
+    AutoBattleRooms.BattleOutcome r1 = AutoBattleRooms.resolveDeterministic(1, "RgCd01_St01", 8, deckA, deckB, 101, 102, 1000, 1000);
+    AutoBattleRooms.BattleOutcome r2 = AutoBattleRooms.resolveDeterministic(1, "RgCd01_St01", 8, deckA, deckB, 101, 102, 1000, 1000);
+    check(r1.equals(r2) && r1.ownerRatingDelta() + r1.guestRatingDelta() == 0, "deterministic ELO");
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    var chA = new EmbeddedChannel();
+    var chB = new EmbeddedChannel();
+    try {
+      Session sA = session(chA, "alice", 1L, 101);
+      Session sB = session(chB, "bob", 2L, 102);
+      Map<String, Object> rep = new HashMap<>();
+      byte[] createBody = new PacketWriter().bytes(wstr("Room1")).u32(0).u16(1).u16(0).bytes(wstr("RgCd01_St01")).toByteArray();
+      AutoBattleRooms.apply(dao, 101, sA, new Packet(0xCE20, createBody), rep);
+      int roomNo = ((Number) rep.get("RoomNumber")).intValue();
+      rep.clear();
+      AutoBattleRooms.apply(dao, 102, sB, new Packet(0xEB2A, new PacketWriter().u32(roomNo).u16(1).u16(0).toByteArray()), rep);
+      AutoBattleRooms.apply(dao, 101, sA, new Packet(0xA3D6, new byte[] {1}), new HashMap<>());
+      AutoBattleRooms.apply(dao, 102, sB, new Packet(0xA3D6, new byte[] {1}), new HashMap<>());
+      AutoBattleRooms.apply(dao, 101, sA, new Packet(0x034B, new PacketWriter().bytes(wstr("Card_Growth_Ep03_DeadWalker")).u8(1).toByteArray()), new HashMap<>());
+      AutoBattleRooms.apply(dao, 102, sB, new Packet(0x034B, new PacketWriter().bytes(wstr("Card_Rg08Ed_Dragon_A")).u8(1).toByteArray()), new HashMap<>());
+      AutoBattleRooms.apply(dao, 101, sA, new Packet(0x3208, new byte[0]), new HashMap<>());
+      AutoBattleRooms.apply(dao, 102, sB, new Packet(0x3208, new byte[0]), new HashMap<>());
+      AutoBattleRooms.apply(dao, 101, sA, new Packet(0x2EC2, new byte[0]), new HashMap<>());
+      AutoBattleRooms.apply(dao, 102, sB, new Packet(0x2EC2, new byte[0]), new HashMap<>());
+      Map<String, Object> settle = new HashMap<>();
+      AutoBattleRooms.apply(dao, 101, sA, new Packet(0xDDCD, new byte[0]), settle);
+      check(Integer.valueOf(0).equals(settle.get("Result")) && settle.get("WinnerId") != null, "0xDDCD settled");
+      Map<String, Object> replay = new HashMap<>();
+      AutoBattleRooms.apply(dao, 101, sA, new Packet(0xDDCD, new byte[0]), replay);
+      check(!Integer.valueOf(0).equals(replay.get("Result")), "0xDDCD replay rejected");
+      try (Connection conn = db.open(); var rs = conn.createStatement().executeQuery("SELECT count(*) FROM p14_auto_battle_log")) {
+        check(rs.next() && rs.getInt(1) == 1, "battle log persisted");
+      }
+    } finally {
+      chA.finishAndReleaseAll();
+      chB.finishAndReleaseAll();
+    }
+  }
+
+  private static void testEndlessRift(Database db) {
+    EndlessRiftSessionService rift = new EndlessRiftSessionService();
+    Packet enter = rift.handlePacket(db, 101L, new Packet(EndlessRiftSessionService.OP_RIFT_ENTER, new PacketWriter().u64(42L).toByteArray()));
+    check(enter.opcode() == EndlessRiftSessionService.S2C_RIFT_ENTER && enter.body()[0] == 0, "rift enter");
+    byte firstMask = enter.body()[21];
+    int openDir = -1;
+    int closedDir = -1;
+    for (int d = 0; d < 4; d++) {
+      if ((firstMask & (1 << d)) != 0 && openDir < 0) { openDir = d; }
+      if ((firstMask & (1 << d)) == 0 && closedDir < 0) { closedDir = d; }
+    }
+    check(openDir >= 0, "open door exists");
+    Packet moveOk = rift.handlePacket(db, 101L, new Packet(EndlessRiftSessionService.OP_RIFT_MOVE, new PacketWriter().u32(openDir).toByteArray()));
+    check(moveOk.body()[0] == 0, "rift valid move");
+    if (closedDir >= 0) {
+      Packet moveBad = rift.handlePacket(db, 101L, new Packet(EndlessRiftSessionService.OP_RIFT_MOVE, new PacketWriter().u32(closedDir).toByteArray()));
+      check(moveBad.body()[0] == 1, "rift closed move rejected");
+    }
+    Packet early = rift.handleClaimReward(db, 101L, 1);
+    check(early.body()[0] == 1, "early reward rejected");
+    Packet prog = rift.handlePacket(db, 101L, new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(1).u8(1).toByteArray()));
+    check(prog.body()[0] == 0 && prog.body()[4] == 2, "rift advanced floor 2");
+    check(rift.handleClaimReward(db, 101L, 1).body()[0] == 0, "claim floor 1");
+    check(rift.handleClaimReward(db, 101L, 1).body()[0] == 2, "duplicate floor 1 claim");
+    check(rift.handleQueryStatus(101L).body()[4] == 2, "status floor 2");
+    check(rift.handleExit(db, 101L).body()[0] == 0, "rift exit");
+  }
+
+  private static void testCollectionAndForce(Database db, Path resRoot) throws Exception {
+    check(Phase9CollectionActivities.SUPPORTED_OPCODES.size() == 29, "CollectionSystem 29 ops");
+    check(Phase9ForceActivities.SUPPORTED_OPCODES.size() == 5, "ForceSystem 5 ops");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO p9_book VALUES (1,'TestBookmark')");
+      st.execute("INSERT INTO p4_account_collection(account_id,category,collection_id) VALUES (1,'PET','TestPetSet')");
+      st.execute("INSERT INTO p9_force(owner,k,opt,saved,cube) VALUES (101,1001,2001,2001,0)");
+      st.execute("INSERT INTO p9_force_stats(owner,k,name,applied,pending) VALUES (101,1001,'AttackPower',25,30)");
+      st.execute("INSERT INTO p9_cubes(owner,slot,locked,grade) VALUES (101,0,0,2)");
+      st.execute("INSERT INTO p9_cube_roll(owner,slot,name,value) VALUES (101,0,'CritRate',3.5)");
+      st.execute("INSERT INTO p9_tolerance(owner,k,lvl) VALUES (101,0,4)");
+      st.execute("INSERT INTO p9_goods(owner,item,n) VALUES (101,'P9_Essence',20)");
+    }
+    var col = Phase9CollectionActivities.querySummary(db, 1L, 101L, resRoot.toString());
+    check(col.bookmarks().contains("TestBookmark") && col.collectedIds().contains("TestPetSet"), "collection rows");
+    check(col.cardTypes() == 1 && col.totalCards() == 3, "card totals aggregated");
+    var force = Phase9ForceActivities.querySnapshot(db, 101L);
+    check(force.forces().size() == 1 && force.cubes().size() == 1, "force rows");
+    check(Double.valueOf(25.0).equals(force.aggregatedStats().get("AttackPower")), "force stat agg");
+    check(Double.valueOf(4.0).equals(force.aggregatedStats().get("tolerance.0")), "tolerance agg");
+    Phase9Endgame endgame = new Phase9Endgame(db, 101L, resRoot.toString(), Clock.systemUTC());
+    check(endgame.enhance(0) == 5, "force enhance persisted");
+    check(Phase9ForceActivities.querySnapshot(db, 101L).toleranceLevels().get(0) == 5, "enhanced tol readback");
+  }
+
+  private static void testContractLuckyAndUi2(Database db) throws Exception {
+    check(ContractAndLuckyService.SUPPORTED_OPCODES.size() == 19, "Contract/Lucky/Deadly/Servant/Special 19 ops");
+    long now = 1_700_000_000L;
+    check(ContractAndLuckyService.createContract(db, 101L, "VIP_30D", "VIP", now + 86400, now), "contract create");
+    check("ACTIVE".equals(ContractAndLuckyService.listContracts(db, 101L, now).getFirst().status()), "contract active");
+    check(ContractAndLuckyService.handleContractOp(db, 101L, ContractAndLuckyService.OP_CONTRACT_EXPIRED, "VIP_30D", now).accepted(), "contract expire");
+    check("EXPIRED".equals(ContractAndLuckyService.listContracts(db, 101L, now).getFirst().status()), "contract expired");
+    check(ContractAndLuckyService.luckyLeaderboard(db, false, 10).isEmpty(), "empty lucky rank");
+    check(ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER, 23, now).accepted(), "lucky change num");
+    check(ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, now).accepted(), "lucky draw A");
+    check(ContractAndLuckyService.handleLuckyOp(db, 102L, ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN, 0, now).accepted(), "lucky lantern B");
+    check(ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_FIX_AFFIX, 5, now).accepted(), "lucky fix");
+    check(ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, 9, now).accepted(), "lucky reroll");
+    check(ContractAndLuckyService.luckyLeaderboard(db, false, 10).size() == 1, "lucky rank A");
+    check(ContractAndLuckyService.luckyLeaderboard(db, true, 10).size() == 1, "lantern rank B");
+    var deadly = ContractAndLuckyService.handleDeadlyOp(db, 101L, ContractAndLuckyService.OP_DEADLY_FULL_GAUGE, 9999, 100, now);
+    check(Integer.valueOf(100).equals(deadly.fields().get("GaugePoint")), "deadly gauge clamped");
+    check(!ContractAndLuckyService.handleServantOp(db, 101L, ContractAndLuckyService.OP_SERVANT_RIDE_VEHICLE, 0, true, now).accepted(), "zero vehicle rejected");
+    check(ContractAndLuckyService.handleServantOp(db, 101L, ContractAndLuckyService.OP_SERVANT_RIDE_VEHICLE, 777, true, now).accepted(), "vehicle mounted");
+    var sp = ContractAndLuckyService.handleSpecialAttackOp(db, 101L, ContractAndLuckyService.OP_SPECIAL_START, 55, now);
+    check(Integer.valueOf(1).equals(sp.fields().get("TriggerCount")), "special attack persisted");
+    var cardPanel = ContractAndLuckyService.queryCardPanels(db, 1L);
+    check(cardPanel.totalTypes() == 1 && cardPanel.totalCards() == 3 && cardPanel.pendingRedraws() == 1, "card UI2 state");
+    check(ContractAndLuckyService.submitUserReport(db, 101L, "BotX", 1, "spam", now).accepted(), "report submit");
+    check(!ContractAndLuckyService.submitUserReport(db, 101L, "BotX", 1, "spam", now).accepted(), "report dup rejected");
+    check(ContractAndLuckyService.listReports(db, 101L).size() == 1, "report list");
+    check(ContractAndLuckyService.submitCashItemInput(db, 101L, "Pkg_A", "CODE-001", 1, now).accepted(), "cash input ok");
+    check(!ContractAndLuckyService.submitCashItemInput(db, 101L, "Pkg_A", "CODE-001", 1, now).accepted(), "cash input dup rejected");
+    check(ContractAndLuckyService.listCashItemInputs(db, 101L).size() == 1, "cash input list");
+  }
+
+  private static Session session(EmbeddedChannel ch, String login, long acctId, int charId) {
+    Session s = new Session("e2-" + login, ch, Stage.GAME);
+    s.account(login);
+    s.accountId(acctId);
+    s.characterId(charId);
+    return s;
+  }
+
+  private static byte[] wstr(String text) {
+    return org.jfzr.protocol.RoleListBuilder.wstr(text);
+  }
+}

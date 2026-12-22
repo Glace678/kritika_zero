@@ -5,7 +5,15 @@
 
 package org.jfzr.feature;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
+import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.P12ConditionalS2cCodec;
+import org.jfzr.protocol.P12ItemWireHelper;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
@@ -35,8 +43,45 @@ public final class P12CombatReports {
   public static final int OP_HEAL = 36796;
   public static final int OP_CHANGE_HP_RESULTS = 12148;
   public static final int OP_CHANGE_MP_RESULTS = 1201;
+  public static final int OP_REBIRTH_POS = 2408;
+  public static final int OP_START_AIR = 26505;
+  public static final int OP_RESERVE_AIR = 55910;
+  public static final int OP_CANCEL_AIR = 46357;
+  public static final int OP_POSITION_SYNC = 43186;
+  public static final int OP_VILLAGE_ACTION = 55286;
+  public static final int OP_HIT_EVENT_OPT = 13521;
+  public static final int OP_EVENT_OPT = 23207;
+  public static final int OP_FALLING_ACTORS = 47072;
+  public static final int OP_PROJ_BOUND = 63800;
+  public static final int OP_DESTROY_PROJ = 56416;
+  public static final int OP_LOCAL_DEAD = 3165;
+  public static final int OP_RENEW_SECTOR = 27871;
+  public static final int OP_STAGE_FAIL = 60248;
+  public static final int OP_UPDATE_DPS = 42293;
+  public static final int OP_STOP_POPUP_SCORE = 27432;
+  public static final int OP_SWITCH_POPUP = 59922;
+  public static final int OP_DETACH_ALL = 1345;
+  public static final int OP_DETACH_BY_ID = 5544;
+  public static final int OP_DETACH = 30711;
+  public static final int OP_DETACH_BY_CAT = 61218;
+  public static final int OP_REMOVE_FLOOR = 64824;
+  public static final int OP_ADD_FLOOR = 48911;
+  public static final int OP_CHANGE_FLOOR = 4372;
+  public static final int OP_DEADLY_GAUGE = 32596;
+  public static final Set<Integer> ALL_STATUS_BUFF_ACTION_OPCODES =
+      Set.of(
+          OP_REBIRTH_POS, OP_START_AIR, OP_RESERVE_AIR, OP_CANCEL_AIR, OP_POSITION_SYNC,
+          OP_VILLAGE_ACTION, OP_HIT_EVENT_OPT, OP_EVENT_OPT, OP_FALLING_ACTORS, OP_PROJ_BOUND,
+          OP_DESTROY_PROJ, OP_LOCAL_DEAD, OP_RENEW_SECTOR, OP_STAGE_FAIL, OP_UPDATE_DPS,
+          OP_STOP_POPUP_SCORE, OP_SWITCH_POPUP, OP_DETACH_ALL, OP_DETACH_BY_ID, OP_DETACH,
+          OP_DETACH_BY_CAT, OP_REMOVE_FLOOR, OP_ADD_FLOOR, OP_CHANGE_FLOOR, OP_DEADLY_GAUGE,
+          OP_DAMAGE, OP_HEAL, OP_CHANGE_HP_RESULTS, OP_CHANGE_MP_RESULTS);
   private static final int DAMAGE_PREFIX_BYTES = 18;
   private static final int HEAL_PREFIX_BYTES = 13;
+  private static final int MAX_GAUGE_STEP = 100;
+  private static final int MAX_BATCH_ENTRIES = 256;
+  private static final ConcurrentHashMap<String, ActorReportState> STATES = new ConcurrentHashMap<>();
+  private static volatile BuffTickScheduler defaultBuffScheduler = new BuffTickScheduler(null, null);
 
   private P12CombatReports() {}
 
@@ -53,11 +98,65 @@ public final class P12CombatReports {
   /** Wire: Serial, DeltaHp, ShowUi. */
   public record HealReport(long serial, long deltaHp, boolean showUi, int tailBytes) {}
 
+  /** Mutable server-side state updated by the 29 Action/Stage/Buff/Deadly/Status uplinks. */
+  public static final class ActorReportState {
+    public volatile boolean dead;
+    public volatile boolean airActive;
+    public volatile boolean airReserved;
+    public volatile boolean stageFailed;
+    public volatile boolean popupScoreActive = true;
+    public volatile boolean popupSwitchOn;
+    public volatile int sectorRenewals;
+    public volatile int dpsUpdates;
+    public volatile int deadlyGauge;
+    public volatile int rejectedGaugeSpikes;
+    public volatile int villageActionCount;
+    public volatile int hitEventOptionCount;
+    public volatile int eventOptionCount;
+    public volatile int fallingActorCount;
+    public volatile int lastPositionTimestamp;
+    public volatile int damageReportCount;
+    public volatile int healReportCount;
+    public volatile int hpBatchCount;
+    public volatile int mpBatchCount;
+    public volatile int buffDetachCount;
+    public volatile int floorOpCount;
+    public volatile float[] lastPosition = new float[3];
+    public volatile float[] lastDirection = new float[3];
+    public final Set<Integer> activeProjectiles = ConcurrentHashMap.newKeySet();
+  }
+
+  public static void bindDefaultBuffScheduler(BuffTickScheduler scheduler) {
+    defaultBuffScheduler = scheduler != null ? scheduler : new BuffTickScheduler(null, null);
+  }
+
+  public static ActorReportState stateOf(Session session) {
+    String key = sessionKey(session);
+    return STATES.computeIfAbsent(key, ignored -> new ActorReportState());
+  }
+
+  public static void clearState(Session session) {
+    STATES.remove(sessionKey(session));
+  }
+
   public static boolean supports(int opcode) {
-    return opcode == OP_DAMAGE
-        || opcode == OP_HEAL
-        || opcode == OP_CHANGE_HP_RESULTS
-        || opcode == OP_CHANGE_MP_RESULTS;
+    return ALL_STATUS_BUFF_ACTION_OPCODES.contains(opcode);
+  }
+
+  public static Packet encodeDropItemPacket(
+      int dropSerial, int ownerSerial, P12ItemWireHelper.ItemData item, int npcRankType) {
+    P12ConditionalS2cCodec.ActorData actor =
+        P12ConditionalS2cCodec.ActorData.minimal(dropSerial, "DropActor", 4);
+    return P12ConditionalS2cCodec.encodeDropItem(
+        new P12ConditionalS2cCodec.DropItemData(actor, item != null, ownerSerial, item, npcRankType));
+  }
+
+  public static Packet encodeActionSyncPacket(P12ConditionalS2cCodec.ActionSyncData sync) {
+    return P12ConditionalS2cCodec.encodeActionSync(P12ConditionalS2cCodec.OP_ACTION_SYNC, sync);
+  }
+
+  public static Packet encodeProjectileHitPacket(P12ConditionalS2cCodec.ProjectileHitData data) {
+    return P12ConditionalS2cCodec.encodeProjectileHit(data);
   }
 
   public static DamageReport decodeDamage(byte[] body) {
@@ -94,55 +193,334 @@ public final class P12CombatReports {
 
   /** Entry point wired from the GameHandler opcode switch; never throws. */
   public static void handle(GameContext context, Session session, Packet packet) {
-    if (!ENABLED) {
-      log.info(
-          "[p12] combat report op=0x{} suppressed by jfzr.p12.combatReport=false",
-          Integer.toHexString(packet.opcode()).toUpperCase());
-      return;
+    BiConsumer<Integer, byte[]> emitter =
+        context == null || session == null
+            ? null
+            : (op, body) -> context.sendPacket(session, new Packet(op, body));
+    handle(session, packet, defaultBuffScheduler, emitter);
+  }
+
+  /** Headless/integrator overload with explicit BuffTickScheduler and packet emitter. */
+  public static boolean handle(
+      Session session,
+      Packet packet,
+      BuffTickScheduler buffScheduler,
+      BiConsumer<Integer, byte[]> emitter) {
+    if (!ENABLED || packet == null || !supports(packet.opcode())) {
+      return false;
     }
+    ActorReportState state = stateOf(session);
+    BuffTickScheduler buffs = buffScheduler != null ? buffScheduler : defaultBuffScheduler;
+    byte[] body = packet.body() == null ? new byte[0] : packet.body();
+    long nowMs = System.currentTimeMillis();
     int opcode = packet.opcode();
+    if (handleActionUplink(opcode, body, session, state)) {
+      return true;
+    }
+    if (handleStageUplink(opcode, session, state, buffs, nowMs)) {
+      return true;
+    }
+    if (handleBuffUplink(opcode, body, state, buffs, nowMs)) {
+      return true;
+    }
+    return handleStatusAndGaugeUplink(opcode, body, session, state, emitter);
+  }
+
+  private static boolean handleActionUplink(
+      int opcode, byte[] body, Session session, ActorReportState state) {
+    switch (opcode) {
+      case OP_REBIRTH_POS -> applyRebirthPose(body, session, state);
+      case OP_START_AIR -> state.airActive = true;
+      case OP_RESERVE_AIR -> state.airReserved = true;
+      case OP_CANCEL_AIR -> {
+        state.airActive = false;
+        state.airReserved = false;
+      }
+      case OP_POSITION_SYNC -> applyPositionSync(body, session, state);
+      case OP_VILLAGE_ACTION -> state.villageActionCount++;
+      case OP_HIT_EVENT_OPT -> state.hitEventOptionCount++;
+      case OP_EVENT_OPT -> state.eventOptionCount++;
+      case OP_FALLING_ACTORS -> state.fallingActorCount++;
+      case OP_PROJ_BOUND -> trackProjectileSerials(body, state, true);
+      case OP_DESTROY_PROJ -> trackProjectileSerials(body, state, false);
+      default -> {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean handleStageUplink(
+      int opcode, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
+    switch (opcode) {
+      case OP_LOCAL_DEAD -> {
+        state.dead = true;
+        if (session != null && session.playerSerial() > 0) {
+          buffs.detachAll(session.playerSerial(), false, nowMs);
+        }
+      }
+      case OP_RENEW_SECTOR -> {
+        state.sectorRenewals++;
+        state.activeProjectiles.clear();
+        buffs.activeFloors(Long.MAX_VALUE);
+      }
+      case OP_STAGE_FAIL -> state.stageFailed = true;
+      case OP_UPDATE_DPS -> state.dpsUpdates++;
+      case OP_STOP_POPUP_SCORE -> state.popupScoreActive = false;
+      case OP_SWITCH_POPUP -> state.popupSwitchOn = true;
+      default -> {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean handleBuffUplink(
+      int opcode, byte[] body, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
+    PacketReader reader = new PacketReader(body);
+    switch (opcode) {
+      case OP_DETACH_ALL -> {
+        if (reader.remaining() >= 5) {
+          state.buffDetachCount += buffs.detachAll((int) reader.u32(), reader.u8() != 0, nowMs);
+        }
+      }
+      case OP_DETACH_BY_ID -> applyDetachById(reader, state, buffs, nowMs);
+      case OP_DETACH -> {
+        if (reader.remaining() >= 8 && buffs.detachBySerial((int) reader.u32(), (int) reader.u32(), nowMs)) {
+          state.buffDetachCount++;
+        }
+      }
+      case OP_DETACH_BY_CAT -> applyDetachByCategory(reader, state, buffs, nowMs);
+      case OP_REMOVE_FLOOR -> applyRemoveFloor(reader, state, buffs);
+      case OP_ADD_FLOOR -> applyAddFloor(reader, state, buffs, nowMs);
+      case OP_CHANGE_FLOOR -> applyChangeFloor(reader, state, buffs);
+      default -> {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean handleStatusAndGaugeUplink(
+      int opcode,
+      byte[] body,
+      Session session,
+      ActorReportState state,
+      BiConsumer<Integer, byte[]> emitter) {
+    if (opcode == OP_DEADLY_GAUGE) {
+      applyDeadlyGauge(body, state);
+      return true;
+    }
     if (opcode == OP_DAMAGE) {
-      logDamage(packet);
-      return;
+      DamageReport report = decodeDamage(body);
+      if (report != null && report.targetSerial() != report.attackerSerial()) {
+        state.damageReportCount++;
+      }
+      return true;
     }
     if (opcode == OP_HEAL) {
-      logHeal(packet);
-      return;
+      applyHeal(decodeHeal(body), session, state, emitter);
+      return true;
     }
-    log.info(
-        "[p12] 0x{} batch report len={} recorded, no reply",
-        Integer.toHexString(opcode).toUpperCase(),
-        packet.bodyLength());
+    if (opcode == OP_CHANGE_HP_RESULTS) {
+      state.hpBatchCount += Math.min(MAX_BATCH_ENTRIES, readTrailingCount(body));
+      return true;
+    }
+    if (opcode == OP_CHANGE_MP_RESULTS) {
+      applyMpBatch(body, session, state);
+      return true;
+    }
+    return false;
   }
 
-  private static void logDamage(Packet packet) {
-    DamageReport report = decodeDamage(packet.body());
-    if (report == null) {
-      log.info("[p12] 0x493E Damage len={} truncated, recorded", packet.bodyLength());
+  private static void applyDeadlyGauge(byte[] body, ActorReportState state) {
+    if (body.length < 12) {
       return;
     }
-    log.info(
-        "[p12] 0x493E Damage target={} attacker={} infoHash=0x{}",
-        new Object[] {
-          report.targetSerial(),
-          report.attackerSerial(),
-          Integer.toHexString(report.changeHpInfoHash()).toUpperCase()
-        });
-    log.info(
-        "[p12] callType={} callSerial={} showUi={} tailBytes={}",
-        new Object[] {
-          report.callType(), report.callSerial(), report.showUi(), report.tailBytes()
-        });
+    PacketReader reader = new PacketReader(body);
+    reader.u32();
+    int oldGauge = (int) reader.u32();
+    int newGauge = (int) reader.u32();
+    if (newGauge < 0 || newGauge - oldGauge > MAX_GAUGE_STEP) {
+      state.rejectedGaugeSpikes++;
+      return;
+    }
+    state.deadlyGauge = Math.max(0, newGauge);
   }
 
-  private static void logHeal(Packet packet) {
-    HealReport report = decodeHeal(packet.body());
-    if (report == null) {
-      log.info("[p12] 0x8FBC Heal len={} truncated, recorded", packet.bodyLength());
+  private static void applyHeal(
+      HealReport report,
+      Session session,
+      ActorReportState state,
+      BiConsumer<Integer, byte[]> emitter) {
+    if (report == null || report.deltaHp() <= 0L || state.dead) {
       return;
     }
-    log.info(
-        "[p12] 0x8FBC Heal serial={} deltaHp={} showUi={} tailBytes={}",
-        new Object[] {report.serial(), report.deltaHp(), report.showUi(), report.tailBytes()});
+    state.healReportCount++;
+    if (session == null || report.serial() != (session.playerSerial() & 0xFFFFFFFFL)) {
+      return;
+    }
+    double maxHp = session.actorStatusValues().getOrDefault("MaxHp", 0.0);
+    double curHp = session.combatPlayerHp();
+    if (maxHp > 0.0 && curHp > 0.0) {
+      double nextHp = Math.min(maxHp, curHp + report.deltaHp());
+      session.combatPlayerHp(nextHp);
+    }
+  }
+
+  private static void applyRebirthPose(byte[] body, Session session, ActorReportState state) {
+    if (body.length < 28) {
+      return;
+    }
+    PacketReader r = new PacketReader(body);
+    r.u32();
+    float[] pos = new float[] {readF32(r), readF32(r), readF32(r)};
+    float[] dir = new float[] {readF32(r), readF32(r), readF32(r)};
+    state.lastPosition = pos;
+    state.lastDirection = dir;
+    state.dead = false;
+    if (session != null) {
+      session.scenePosition(pos);
+      session.sceneDirection(dir);
+    }
+  }
+
+  private static void applyPositionSync(byte[] body, Session session, ActorReportState state) {
+    if (body.length < 20) {
+      return;
+    }
+    PacketReader r = new PacketReader(body);
+    r.u32();
+    float[] pos = new float[] {readF32(r), readF32(r), readF32(r)};
+    state.lastPosition = pos;
+    state.lastPositionTimestamp = (int) r.u32();
+    if (session != null) {
+      session.scenePosition(pos);
+    }
+  }
+
+  private static void trackProjectileSerials(byte[] body, ActorReportState state, boolean add) {
+    if (body.length < 8) {
+      return;
+    }
+    PacketReader r = new PacketReader(body);
+    r.u32(); // tag+type header
+    int count = (int) Math.min(MAX_BATCH_ENTRIES, r.u32());
+    for (int i = 0; i < count && r.remaining() >= 4; i++) {
+      int serial = (int) r.u32();
+      if (add) {
+        state.activeProjectiles.add(serial);
+      } else {
+        state.activeProjectiles.remove(serial);
+      }
+    }
+  }
+
+  private static void applyDetachById(
+      PacketReader r, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
+    if (r.remaining() < 6) {
+      return;
+    }
+    int target = (int) r.u32();
+    String id = readWstr(r);
+    int count = r.remaining() >= 2 ? r.u16() : 1;
+    state.buffDetachCount += buffs.detachById(target, id, Math.max(1, count), nowMs);
+  }
+
+  private static void applyDetachByCategory(
+      PacketReader r, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
+    if (r.remaining() < 6) {
+      return;
+    }
+    int target = (int) r.u32();
+    String cat = readWstr(r);
+    state.buffDetachCount += buffs.detachByCategory(target, cat, nowMs);
+  }
+
+  private static void applyRemoveFloor(
+      PacketReader r, ActorReportState state, BuffTickScheduler buffs) {
+    if (r.remaining() >= 8 && buffs.removeFloor((int) r.u32(), (int) r.u32())) {
+      state.floorOpCount++;
+    }
+  }
+
+  private static void applyAddFloor(
+      PacketReader r, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
+    if (r.remaining() < 12) {
+      return;
+    }
+    int owner = (int) r.u32();
+    int serial = (int) r.u32();
+    String floorId = r.remaining() >= 2 ? readWstr(r) : "";
+    float dur = r.remaining() >= 4 ? readF32(r) : 10.0F;
+    long endMs = dur > 0.0F ? nowMs + (long) (dur * 1000.0F) : Long.MAX_VALUE;
+    buffs.addFloor(new BuffTickScheduler.FloorEffect(
+        owner, serial, floorId, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, endMs, true));
+    state.floorOpCount++;
+  }
+
+  private static void applyChangeFloor(
+      PacketReader r, ActorReportState state, BuffTickScheduler buffs) {
+    if (r.remaining() < 32) {
+      return;
+    }
+    int owner = (int) r.u32();
+    int serial = (int) r.u32();
+    float px = readF32(r), py = readF32(r), pz = readF32(r);
+    float dx = readF32(r), dy = readF32(r), dz = readF32(r);
+    if (buffs.updateFloor(owner, serial, px, py, pz, dx, dy, dz)) {
+      state.floorOpCount++;
+    }
+  }
+
+  private static void applyMpBatch(byte[] body, Session session, ActorReportState state) {
+    if (body.length < 8) {
+      return;
+    }
+    PacketReader r = new PacketReader(body);
+    r.u32();
+    int count = (int) Math.min(MAX_BATCH_ENTRIES, r.u32());
+    state.mpBatchCount += count;
+    if (session == null || count <= 0 || r.remaining() < 8) {
+      return;
+    }
+    int serial = (int) r.u32();
+    int deltaMp = (int) r.u32();
+    double maxMp = session.actorStatusValues().getOrDefault("MaxMp", 0.0);
+    double curMp = session.combatPlayerMp();
+    if (serial == session.playerSerial() && maxMp > 0.0 && curMp >= 0.0) {
+      session.combatPlayerMp(Math.clamp(curMp + deltaMp, 0.0, maxMp));
+    }
+  }
+
+  private static int readTrailingCount(byte[] body) {
+    if (body.length < 8) {
+      return 0;
+    }
+    PacketReader r = new PacketReader(body);
+    r.u32();
+    return (int) Math.max(0L, r.u32());
+  }
+
+  private static String readWstr(PacketReader r) {
+    if (r.remaining() < 2) {
+      return "";
+    }
+    int units = r.u16();
+    if (units <= 0 || units * 2 > r.remaining()) {
+      return "";
+    }
+    byte[] raw = r.bytes(units * 2);
+    int len = raw.length >= 2 && raw[raw.length - 1] == 0 && raw[raw.length - 2] == 0
+        ? raw.length - 2 : raw.length;
+    return new String(raw, 0, len, StandardCharsets.UTF_16LE);
+  }
+
+  private static float readF32(PacketReader r) {
+    return Float.intBitsToFloat((int) r.u32());
+  }
+
+  private static String sessionKey(Session session) {
+    return session == null ? "anonymous" : session.id();
   }
 }

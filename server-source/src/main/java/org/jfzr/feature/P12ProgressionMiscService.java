@@ -243,14 +243,114 @@ public final class P12ProgressionMiscService {
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if (opcode == OP_REWARD_BATTLE_PASS) {
-      int step = stateDao.incrementEventProgress(characterId, "battle_pass_reward", 1);
-      overrides.put("Grade", 1);
-      overrides.put("Level", step);
+      handleBattlePassReward(stateDao, characterId, packet, overrides);
       return;
     }
     if (opcode == OP_SELECT_BP_ROYAL) {
+      SocialBody.require(characterId > 0, "invalid character");
       overrides.put("RoyalPlayerSerial", (long) Math.max(1, clientSession.playerSerial()));
       stateDao.upsertProgressionState(characterId, "battle_pass_royal", "SELECTED", 1);
+    }
+  }
+
+  private static void handleBattlePassReward(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    byte[] body = packet.body();
+    int grade = 1;
+    int requestedStep = 0;
+    if (body != null && body.length >= 8) {
+      PacketReader reader = new PacketReader(body);
+      grade = (int) reader.u32();
+      requestedStep = (int) reader.u32();
+    } else if (body != null && body.length >= 4) {
+      requestedStep = (int) new PacketReader(body).u32();
+    }
+    if (characterId <= 0 || grade < 1 || grade > 10 || requestedStep < 0 || requestedStep > 1000) {
+      markBattlePassRejected(overrides, Math.max(1, grade), Math.max(0, requestedStep));
+      return;
+    }
+    final int targetGrade = grade;
+    final int explicitStep = requestedStep;
+    ProgressionRewardGrantor.GrantResult result =
+        stateDao.runAtomic(true, conn -> claimBattlePassAtomic(conn, characterId, targetGrade, explicitStep));
+    if (result == null) {
+      markBattlePassRejected(overrides, targetGrade, explicitStep);
+      return;
+    }
+    int resolvedStep = Integer.parseInt(result.rewardKey().substring(result.rewardKey().indexOf("_s") + 2));
+    overrides.put("Grade", targetGrade);
+    overrides.put("Level", resolvedStep);
+    overrides.put("RewardGranted", result.newlyClaimed());
+    overrides.put("GoldGranted", result.goldGranted());
+    overrides.put("DuplicateClaim", !result.newlyClaimed());
+  }
+
+  private static ProgressionRewardGrantor.GrantResult claimBattlePassAtomic(
+      java.sql.Connection conn, int characterId, int targetGrade, int explicitStep)
+      throws java.sql.SQLException {
+    if (!hasCharacterRow(conn, characterId)) {
+      return null;
+    }
+    int step = explicitStep > 0 ? explicitStep : nextBattlePassStep(conn, characterId);
+    ProgressionRewardGrantor.GrantResult granted;
+    try {
+      granted = ProgressionRewardGrantor.grantBattlePassReward(conn, characterId, targetGrade, step);
+    } catch (java.sql.SQLException ex) {
+      throw ex;
+    } catch (Exception ex) {
+      throw new java.sql.SQLException("Battle pass reward grant failed", ex);
+    }
+    if (granted.newlyClaimed()) {
+      recordBattlePassProgress(conn, characterId, step);
+    }
+    return granted;
+  }
+
+  private static boolean hasCharacterRow(java.sql.Connection conn, int characterId)
+      throws java.sql.SQLException {
+    try (var ps = conn.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='game_character'");
+        var rs = ps.executeQuery()) {
+      if (!rs.next()) {
+        return false;
+      }
+    }
+    try (var ps = conn.prepareStatement("SELECT 1 FROM game_character WHERE id=?")) {
+      ps.setInt(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static void markBattlePassRejected(Map<String, Object> overrides, int grade, int step) {
+    overrides.put("Grade", grade);
+    overrides.put("Level", step);
+    overrides.put("RewardGranted", false);
+    overrides.put("GoldGranted", 0L);
+    overrides.put("DuplicateClaim", false);
+  }
+
+  private static int nextBattlePassStep(java.sql.Connection conn, int characterId)
+      throws java.sql.SQLException {
+    String sql = "SELECT progress_value FROM p12_event_progress WHERE character_id=? AND event_key='battle_pass_reward'";
+    try (var ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) + 1 : 1;
+      }
+    }
+  }
+
+  private static void recordBattlePassProgress(java.sql.Connection conn, int characterId, int step)
+      throws java.sql.SQLException {
+    String sql =
+        "INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at) "
+            + "VALUES(?,'battle_pass_reward',?,unixepoch()) ON CONFLICT(character_id,event_key) "
+            + "DO UPDATE SET progress_value=MAX(progress_value,excluded.progress_value),updated_at=excluded.updated_at";
+    try (var ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, step);
+      ps.executeUpdate();
     }
   }
 

@@ -8,9 +8,33 @@ import static org.jfzr.feature.Phase9Endgame.*;
 
 import java.sql.*;
 import java.util.*;
+import org.jfzr.data.Database;
+import org.jfzr.protocol.Phase9Wire;
 
-final class Phase9CollectionActivities {
+public final class Phase9CollectionActivities {
+  public static final Set<Integer> SUPPORTED_OPCODES = Set.of(
+      0x544F, 0xE292, 0x70F6, 0x24FC, 0x1CDC, 0x9077, 0xF3B8, 0x9510,
+      0x3913, 0x2267, 0x0BA8, 0x4C4B, 0xAA10, 0x70E6, 0x632F, 0x7151,
+      0xB7E4, 0x135B, 0x12A6, 0xB5E2, 0xE9F1, 0x31E4, 0xE990, 0x38E8,
+      0x9D6A, 0x9631, 0x4FBB, 0x5B01, 0x4496);
+
+  public record CardRecord(String cardId, int count, int level, int wins, int draws, int losses) {}
+
+  public record CollectionSummary(
+      List<String> bookmarks,
+      List<String> collectedIds,
+      int cardTypes,
+      int totalCards,
+      int soulCount,
+      int crestCount,
+      boolean hasActiveAppearance,
+      Map<String, Double> passiveStats) {}
+
   private Phase9CollectionActivities() {}
+
+  public static boolean supports(int opcode) {
+    return SUPPORTED_OPCODES.contains(opcode);
+  }
 
   static CollectionPassiveService.Entry entry(Phase9Endgame ctx, String id) {
     var matches =
@@ -66,5 +90,125 @@ final class Phase9CollectionActivities {
                   id)
               > 0;
         });
+  }
+
+  public static int dispatchOp(Phase9Endgame ctx, Phase9Wire.Request request) throws Exception {
+    int op = request.shape().opcode();
+    if (!supports(op)) {
+      throw new IllegalArgumentException("Unsupported CollectionSystem opcode: 0x" + Integer.toHexString(op));
+    }
+    if (op == 0x12A6) {
+      bookmark(ctx, request.text(0), request.i(1) != 0);
+      return request.i(1);
+    }
+    if (op == 0xE990) {
+      return collect(ctx, request.text(0)) ? 1 : 0;
+    }
+    return new Phase9Expansion(ctx).execute(request, null, 0, System.nanoTime());
+  }
+
+  public static CollectionSummary querySummary(Database db, long accountId, long characterId, String root)
+      throws SQLException {
+    try (Connection conn = db.open()) {
+      List<String> bookmarks = readStrings(conn, "p9_book",
+          "SELECT k FROM p9_book WHERE account=? ORDER BY k", accountId);
+      List<String> collected = readStrings(conn, "p4_account_collection",
+          "SELECT collection_id FROM p4_account_collection WHERE account_id=? ORDER BY category,collection_id",
+          accountId);
+      int[] cardTotals = readPair(conn, "account_login_card",
+          "SELECT count(*), coalesce(sum(count),0) FROM account_login_card WHERE account_id=?", accountId);
+      int souls = readCount(conn, "p9_souls",
+          "SELECT count(*) FROM p9_souls WHERE owner=?", characterId);
+      int crests = readCount(conn, "p9_traits",
+          "SELECT count(*) FROM p9_traits WHERE owner=? AND k LIKE 'crest:%' AND v>0", characterId);
+      int appearance = readCount(conn, "p9_selection",
+          "SELECT count(*) FROM p9_selection WHERE owner=? AND active=1 AND expires>?",
+          characterId, System.currentTimeMillis() / 1000L);
+      Map<String, Double> stats = aggregateStats(collected, root);
+      return new CollectionSummary(bookmarks, collected, cardTotals[0], cardTotals[1],
+          souls, crests, appearance > 0, stats);
+    }
+  }
+
+  public static List<CardRecord> listCards(Database db, long accountId) throws SQLException {
+    try (Connection conn = db.open()) {
+      if (!tableExists(conn, "account_login_card")) {
+        return List.of();
+      }
+      String sql = "SELECT card_id,count,level,win_count,draw_count,lose_count"
+          + " FROM account_login_card WHERE account_id=? ORDER BY card_id";
+      List<CardRecord> out = new ArrayList<>();
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, accountId);
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            out.add(new CardRecord(rs.getString(1), rs.getInt(2), rs.getInt(3),
+                rs.getInt(4), rs.getInt(5), rs.getInt(6)));
+          }
+        }
+      }
+      return List.copyOf(out);
+    }
+  }
+
+  private static Map<String, Double> aggregateStats(List<String> collectedIds, String root) {
+    if (collectedIds.isEmpty() || root == null || root.isBlank()) {
+      return Map.of();
+    }
+    Map<String, CollectionPassiveService.Entry> catalog = CollectionPassiveService.catalog(root);
+    Map<String, Double> totals = new TreeMap<>();
+    for (String id : collectedIds) {
+      CollectionPassiveService.Entry entry = catalog.get(id);
+      if (entry == null) {
+        continue;
+      }
+      entry.rewardStatus().forEach((k, v) -> totals.merge(k, v, Double::sum));
+    }
+    return Map.copyOf(totals);
+  }
+
+  private static boolean tableExists(Connection conn, String table) throws SQLException {
+    String sql = "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, table);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && rs.getInt(1) == 1;
+      }
+    }
+  }
+
+  private static List<String> readStrings(Connection conn, String table, String sql, Object... args)
+      throws SQLException {
+    if (!tableExists(conn, table)) { return List.of(); }
+    List<String> out = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) { ps.setObject(i + 1, args[i]); }
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) { out.add(rs.getString(1)); }
+      }
+    }
+    return List.copyOf(out);
+  }
+
+  private static int readCount(Connection conn, String table, String sql, Object... args)
+      throws SQLException {
+    if (!tableExists(conn, table)) { return 0; }
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) { ps.setObject(i + 1, args[i]); }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int[] readPair(Connection conn, String table, String sql, Object... args)
+      throws SQLException {
+    if (!tableExists(conn, table)) { return new int[] {0, 0}; }
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) { ps.setObject(i + 1, args[i]); }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? new int[] {rs.getInt(1), rs.getInt(2)} : new int[] {0, 0};
+      }
+    }
   }
 }

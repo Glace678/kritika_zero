@@ -7,20 +7,27 @@
 package org.jfzr.world.zenithboss;
 
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Optional;
 import java.util.WeakHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
+import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase8EconomyCodec;
+import org.jfzr.protocol.RoleListBuilder;
 import org.slf4j.LoggerFactory;
 
 public final class WorldBossQueries {
   public static final int INFO = 0xc356;
   public static final int REWARD = 0x4bb9;
+  private static final long DOTNET_EPOCH_OFFSET_SECONDS = 62_135_596_800L;
   private static final ZoneOffset SERVER_CALENDAR = ZoneOffset.ofHours(8);
   private static final WeakHashMap<GameContext, Source> SOURCES = new WeakHashMap<>();
 
@@ -34,21 +41,104 @@ public final class WorldBossQueries {
   private WorldBossQueries() {}
 
   public static Packet info(GameContext context) {
-    var view = readView(context, Instant.now());
-    return unavailable(INFO, view);
+    return info(context, 0L);
+  }
+
+  public static Packet info(GameContext context, long characterId) {
+    if (context == null || context.database() == null) {
+      return Phase8EconomyCodec.worldBossInfoEmpty();
+    }
+    return infoPacket(context.database(), characterId, Instant.now());
   }
 
   public static Packet reward(GameContext context) {
-    // Both verified IsSync shapes are reads here; no proof of native reward claim or Result enum.
-    var view = readView(context, Instant.now());
-    return unavailable(REWARD, view);
+    return reward(context, 0L);
   }
 
-  private static Packet unavailable(int request, ReadView view) {
-    return switch (view.disposition()) {
-      case LOADING, NO_CATALOG, DISABLED, UNSCHEDULED, SCHEDULED_NOT_AUTHORIZED -> request == INFO
-          ? Phase8EconomyCodec.worldBossInfoEmpty() : Phase8EconomyCodec.worldBossRewardEmpty();
-    };
+  public static Packet reward(GameContext context, long characterId) {
+    if (context == null || context.database() == null) {
+      return Phase8EconomyCodec.worldBossRewardEmpty();
+    }
+    return rewardPacket(context.database(), characterId, Instant.now());
+  }
+
+  public static Packet infoPacket(Database db, long characterId, Instant now) {
+    try (Connection conn = db.open()) {
+      Optional<WorldBossService.BossInstance> opt = WorldBossService.latestInstance(conn);
+      if (opt.isEmpty()) {
+        return Phase8EconomyCodec.worldBossInfoEmpty();
+      }
+      WorldBossService.BossInstance inst = opt.get();
+      long dealt = WorldBossService.playerDamage(conn, inst.instanceId(), characterId);
+      int overcome = "KILLED".equals(inst.status()) ? 1 : 0;
+      long startTicks = toDotNetTicks(inst.windowStartEpoch());
+      long endTicks = toDotNetTicks(inst.windowEndEpoch());
+      return new Packet(
+          0xD479,
+          new PacketWriter()
+              .u32(inst.bossIndex()).u32(inst.bossLevel()).u32(0).u32(0)
+              .u64(inst.currentHp()).u64(dealt)
+              .fieldTag("FinishPlayer").fieldTag("Apple::WorldBossPlayerData")
+              .bytes(RoleListBuilder.wstr(inst.finishPlayerName()))
+              .u64(inst.finishGuildId()).u32(inst.finishClassType()).u8(overcome)
+              .fieldTag("StartTime").u16(Phase8EconomyCodec.DATETIME_TAG).u64(startTicks)
+              .fieldTag("EndTime").u16(Phase8EconomyCodec.DATETIME_TAG).u64(endTicks)
+              .toByteArray());
+    } catch (SQLException failure) {
+      LoggerFactory.getLogger(WorldBossQueries.class).warn("WorldBoss info query failed", failure);
+      return Phase8EconomyCodec.worldBossInfoEmpty();
+    }
+  }
+
+  public static Packet rewardPacket(Database db, long characterId, Instant now) {
+    try (Connection conn = db.open()) {
+      Optional<WorldBossService.BossInstance> opt = WorldBossService.latestInstance(conn);
+      if (opt.isEmpty()) {
+        return Phase8EconomyCodec.worldBossRewardEmpty();
+      }
+      WorldBossService.BossInstance inst = opt.get();
+      long dealt = WorldBossService.playerDamage(conn, inst.instanceId(), characterId);
+      boolean claimed = WorldBossService.hasClaimed(conn, inst.instanceId(), characterId);
+      boolean receivable = inst.claimable() && dealt > 0L && !claimed;
+      int points = dealt > 0L ? (int) Math.min(Integer.MAX_VALUE, 100L + (dealt / 1000L)) : 0;
+      long bossHpClamped = Math.min(inst.currentHp(), 0xFFFF_FFFFL);
+      return new Packet(
+          0x9ED3,
+          new PacketWriter()
+              .u32(0).u32(bossHpClamped).u32(inst.bossLevel()).u32(points)
+              .u8(receivable ? 1 : 0).u8(claimed ? 1 : 0)
+              .toByteArray());
+    } catch (SQLException failure) {
+      LoggerFactory.getLogger(WorldBossQueries.class).warn("WorldBoss reward query failed", failure);
+      return Phase8EconomyCodec.worldBossRewardEmpty();
+    }
+  }
+
+  public static WorldBossService.DamageResult recordDamage(
+      Database db, long instanceId, long characterId, String name, long guildId, int classType,
+      long damage, Instant now) throws SQLException {
+    return WorldBossService.recordDamage(db, instanceId, characterId, name, guildId, classType, damage, now);
+  }
+
+  public static List<WorldBossService.DamageEntry> leaderboard(Database db, long instanceId, int limit)
+      throws SQLException {
+    return WorldBossService.leaderboard(db, instanceId, limit);
+  }
+
+  public static WorldBossService.RewardClaimResult claimReward(
+      Database db, long instanceId, long characterId, WorldBossCatalog catalog, Instant now)
+      throws SQLException {
+    return WorldBossService.claimReward(db, instanceId, characterId, catalog, now);
+  }
+
+  public static Optional<WorldBossService.BossInstance> spawnForWindow(
+      Database db, WorldBossCatalog catalog, Instant now, int bossIndex, int bossLevel)
+      throws SQLException {
+    return WorldBossService.spawnForWindow(db, catalog, now, bossIndex, bossLevel);
+  }
+
+  private static long toDotNetTicks(long epochSeconds) {
+    return (epochSeconds + DOTNET_EPOCH_OFFSET_SECONDS) * 10_000_000L;
   }
 
   public static ReadView readView(GameContext context, Instant now) {

@@ -1,0 +1,251 @@
+// 【模块职责】回归验证 Phase C2 怪物分级 AI、Buff 周期调度、默认伤害校验、29 条上行与条件 S2C。
+// 【上游入口与下游输出】直接调用 MonsterAiScheduler、BuffTickScheduler、StageCombatState 与 P12CombatReports。
+// 【线程模型与不变量】启用与关闭守护线程池后校验无线程泄漏；使用独立内存状态，不读写正式库。
+// 【安全修改指南（供人类与轻量 AI 阅读）】新增战斗规则或协议变更后须重跑本测试并保持全部断言通过。
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+import org.jfzr.combat.BuffTickScheduler;
+import org.jfzr.combat.ai.MonsterAiBrain;
+import org.jfzr.combat.ai.MonsterAiScheduler;
+import org.jfzr.feature.P12CombatReports;
+import org.jfzr.physics.Vec;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.P12ConditionalS2cCodec;
+import org.jfzr.protocol.P12ItemWireHelper;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.StageCombatState;
+import org.jfzr.session.Session;
+
+public final class PhaseCCombatAiRegression {
+  private static int assertions;
+
+  private static void check(boolean ok, String label) {
+    assertions++;
+    if (!ok) {
+      throw new AssertionError("PhaseC check failed: " + label);
+    }
+  }
+
+  public static void main(String[] args) throws Exception {
+    verifyTieredMonsterAi();
+    verifyMonsterAiSchedulerLifecycle();
+    verifyBuffTickScheduler();
+    verifyDefaultDamageCheckAndAntiTamper();
+    verifyAll29StatusBuffActionUplinks();
+    verifyLiveConditionalS2cEncoding();
+    System.out.println("{\"status\":\"PASS\",\"assertions\":" + assertions + "}");
+  }
+
+  private static void verifyTieredMonsterAi() {
+    check(MonsterAiBrain.classifyTier("NORMAL", 10) == MonsterAiBrain.Tier.NORMAL, "tier NORMAL");
+    check(MonsterAiBrain.classifyTier("ELITE", 20) == MonsterAiBrain.Tier.ELITE, "tier ELITE");
+    check(MonsterAiBrain.classifyTier("NORMAL", 45) == MonsterAiBrain.Tier.ELITE, "high level ELITE");
+    check(MonsterAiBrain.classifyTier("BOSS", 60) == MonsterAiBrain.Tier.BOSS, "tier BOSS");
+
+    MonsterAiBrain normal = new MonsterAiBrain(101, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0);
+    check(normal.tick(2000, 2000, 0, true).toState() == MonsterAiBrain.State.PATROL, "normal patrol");
+    check(normal.tick(2100, 300, 0, true).toState() == MonsterAiBrain.State.AGGRO, "normal aggro");
+    check(normal.tick(2400, 100, 0, true).toState() == MonsterAiBrain.State.APPROACH, "normal approach");
+    check(normal.tick(2500, 100, 0, true).toState() == MonsterAiBrain.State.TELEGRAPH, "normal telegraph");
+    check(normal.tick(3600, 100, 0, true) == null, "normal generous dodge window");
+    check(normal.tick(3750, 100, 0, true).toState() == MonsterAiBrain.State.ATTACK, "normal attack");
+    check(normal.tick(4000, 100, 0, true).toState() == MonsterAiBrain.State.RECOVER, "normal no combo");
+    check(normal.applyDamage(500, 4100).toState() == MonsterAiBrain.State.DEAD, "normal dead");
+
+    MonsterAiBrain elite = new MonsterAiBrain(102, MonsterAiBrain.Tier.ELITE, 0, 0, 1000, 0);
+    elite.tick(100, 50, 0, true);
+    elite.tick(400, 50, 0, true);
+    double beforeSpace = elite.posX();
+    elite.tick(500, 50, 0, true);
+    check(elite.posX() < beforeSpace, "elite smart spacing retreats when too close");
+    check(elite.state() == MonsterAiBrain.State.TELEGRAPH, "elite telegraph");
+    elite.tick(1250, 100, 0, true);
+    check(elite.state() == MonsterAiBrain.State.ATTACK, "elite attack");
+    check(elite.tick(1500, 100, 0, true).toState() == MonsterAiBrain.State.COMBO, "elite combo chain");
+
+    MonsterAiBrain boss = new MonsterAiBrain(103, MonsterAiBrain.Tier.BOSS, 0, 0, 2000, 0);
+    boss.tick(100, 180, 0, true);
+    boss.tick(400, 180, 0, true);
+    boss.tick(500, 180, 0, true);
+    check(boss.isAoeTelegraph() && boss.isInterruptWindow(), "boss aoe telegraph + interrupt window");
+    MonsterAiBrain.AiEvent inter = boss.tryInterrupt(700);
+    check(inter != null && inter.toState() == MonsterAiBrain.State.RECOVER && boss.isCounterWindow(),
+        "boss interrupt opens counter window");
+    MonsterAiBrain.AiEvent enr2 = boss.applyDamage(1100, 800);
+    check(enr2 != null && enr2.toState() == MonsterAiBrain.State.ENRAGE && boss.phase() == 2,
+        "boss phase 2 enrage");
+    MonsterAiBrain.AiEvent enr3 = boss.applyDamage(500, 1500);
+    check(enr3 != null && enr3.toState() == MonsterAiBrain.State.ENRAGE && boss.phase() == 3,
+        "boss phase 3 enrage");
+  }
+
+  private static void verifyMonsterAiSchedulerLifecycle() throws Exception {
+    List<Packet> emitted = new ArrayList<>();
+    AtomicReference<MonsterAiScheduler.TargetSnapshot> target =
+        new AtomicReference<>(new MonsterAiScheduler.TargetSnapshot(1, 150, 0, true));
+    int beforeThreads = Thread.activeCount();
+    try (MonsterAiScheduler scheduler =
+        new MonsterAiScheduler(50L, 1, target::get, null, emitted::add)) {
+      MonsterAiBrain mob = new MonsterAiBrain(201, MonsterAiBrain.Tier.ELITE, 0, 0, 800, 0);
+      scheduler.register(mob);
+      List<MonsterAiBrain.AiEvent> events = scheduler.tickOnce(100);
+      check(!events.isEmpty() && !emitted.isEmpty(), "scheduler emits 0x66DC on transition");
+      Packet p = emitted.get(0);
+      check(p.opcode() == P12ConditionalS2cCodec.OP_ACTION_SYNC, "scheduler packet opcode 0x66DC");
+      check(P12ConditionalS2cCodec.decodeActionSync(p.opcode(), p.body()).serial() == 201,
+          "scheduler 0x66DC round-trip serial");
+      scheduler.start();
+      check(scheduler.isRunning(), "scheduler running");
+      Thread.sleep(80L);
+    }
+    Thread.sleep(30L);
+    check(Thread.activeCount() <= beforeThreads + 1, "scheduler daemon threads cleaned up");
+  }
+
+  private static void verifyBuffTickScheduler() throws Exception {
+    List<Packet> emitted = new ArrayList<>();
+    List<BuffTickScheduler.TickEffect> effects = new ArrayList<>();
+    try (BuffTickScheduler buffs = new BuffTickScheduler(50L, emitted::add, effects::add)) {
+      buffs.setActorHp(500, 1000.0, 1000.0);
+      BuffTickScheduler.BuffSpec burn =
+          new BuffTickScheduler.BuffSpec(
+              "Debuff_Burn", "DOT", 1, 3, 2500L, 1000L, 40.0, 0.0, Map.of("Defense", -10.0), true, false);
+      BuffTickScheduler.BuffSpec regen =
+          new BuffTickScheduler.BuffSpec(
+              "Buff_Regen", "HOT", 1, 2, 2500L, 1000L, 0.0, 25.0, Map.of("AttackPower", 15.0), true, true);
+      buffs.applyBuff(500, 1, burn, 0L);
+      BuffTickScheduler.BuffSnapshot stacked = buffs.applyBuff(500, 1, burn, 100L);
+      check(stacked.stacks() == 2, "burn stacked to 2");
+      buffs.applyBuff(500, 1, regen, 0L);
+      check(buffs.activeStatDeltas(500).get("Defense") == -20.0, "stacked stat delta");
+      List<BuffTickScheduler.TickEffect> firstTick = buffs.tickOnce(1050L);
+      check(!firstTick.isEmpty(), "dot/hot tick emitted");
+      check(buffs.actorHp(500) == 945.0, "burn -80 + regen +25 = 945 HP");
+      check(emitted.stream().allMatch(p -> p.opcode() == 0x7E42), "all emitted packets are 0x7E42");
+      P12ConditionalS2cCodec.ChangeBuffDurationData dec =
+          P12ConditionalS2cCodec.decodeChangeBuffDuration(emitted.get(emitted.size() - 1).body());
+      check(dec.actorSerial() == 500 && !dec.entries().isEmpty(), "0x7E42 round-trip decoded");
+      buffs.tickOnce(3000L);
+      check(buffs.activeBuffs(500, 3000L).isEmpty(), "buffs expired and removed");
+      buffs.start();
+      Thread.sleep(70L);
+    }
+  }
+
+  private static void verifyDefaultDamageCheckAndAntiTamper() {
+    check(StageCombatState.checkDamageEnabled(), "CHECK_DAMAGE enabled by default");
+    StageCombatState state = new StageCombatState();
+    Session session = new Session("phase-c-check", null, null);
+    session.playerSerial(1000);
+    session.combatPlayerHp(5000.0);
+    synchronized (state) {
+      state.monsterHp(9001, 1000.0);
+    }
+    List<int[]> emittedOps = new ArrayList<>();
+    List<byte[]> emittedBodies = new ArrayList<>();
+    java.util.function.BiConsumer<Integer, byte[]> send =
+        (op, body) -> {
+          emittedOps.add(new int[] {op});
+          emittedBodies.add(body);
+        };
+    check(
+        state.validateClientDamageClaim(session, 9001, 1000, 500.0, false, 600.0, send),
+        "valid damage accepted");
+    check(
+        !state.validateClientDamageClaim(session, 9001, 1000, 99999.0, false, 600.0, send),
+        "tampered damage rejected");
+    check(
+        !state.validateClientDamageClaim(session, 9001, 1000, 100.0, true, 600.0, send),
+        "tampered fake kill rejected");
+    check(state.rejectedTamperCount(9001) == 2L, "tamper count recorded");
+    check(emittedOps.size() == 2 && emittedOps.get(0)[0] == 59254, "corrective 0xE776 emitted");
+    check(state.verifySkillCooldown(1000, 42, 1000L, 500L), "first cast allowed");
+    check(!state.verifySkillCooldown(1000, 42, 1200L, 500L), "cooldown violation rejected");
+    check(state.verifySkillCooldown(1000, 42, 1600L, 500L), "cast after cooldown allowed");
+    check(state.verifyHitRange(new Vec(0, 0, 0), new Vec(100, 0, 0), 250.0, 100L), "in-range ok");
+    check(!state.verifyHitRange(new Vec(0, 0, 0), new Vec(2500, 0, 0), 250.0, 100L), "out-of-range rejected");
+  }
+
+  private static void verifyAll29StatusBuffActionUplinks() {
+    check(P12CombatReports.ALL_STATUS_BUFF_ACTION_OPCODES.size() == 29, "exactly 29 uplinks");
+    for (int op : P12CombatReports.ALL_STATUS_BUFF_ACTION_OPCODES) {
+      check(P12CombatReports.supports(op), "supports opcode " + op);
+    }
+    Session s = new Session("phase-c-uplink", null, null);
+    s.playerSerial(700);
+    s.combatPlayerHp(500.0);
+    s.combatPlayerMp(100.0);
+    s.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
+    List<Packet> emitted = new ArrayList<>();
+    try (BuffTickScheduler buffs = new BuffTickScheduler(50L, emitted::add, null)) {
+      BuffTickScheduler.BuffSpec b1 =
+          new BuffTickScheduler.BuffSpec("B_Shield", "DEF", 1, 3, 5000L, 0L, 0, 0, Map.of(), true, false);
+      BuffTickScheduler.BuffSpec b2 =
+          new BuffTickScheduler.BuffSpec("B_Haste", "SPD", 1, 2, 5000L, 0L, 0, 0, Map.of(), true, true);
+      buffs.applyBuff(700, 700, b1, 0L);
+      buffs.applyBuff(700, 700, b1, 10L);
+      buffs.applyBuff(700, 700, b2, 20L);
+      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_DETACH_BY_ID,
+          new PacketWriter().u32(700).bytes(RoleListBuilder.wstr("B_Shield")).u16(1).toByteArray()),
+          buffs, (op, b) -> emitted.add(new Packet(op, b)));
+      check(buffs.activeBuffs(700, 30L).get(0).stacks() == 1, "DetachById reduced stack");
+      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_ADD_FLOOR,
+          new PacketWriter().u32(700).u32(55).bytes(RoleListBuilder.wstr("Floor_Fire")).f32(10.0F).toByteArray()),
+          buffs, null);
+      check(buffs.activeFloors(100L).size() == 1, "_AddBuffFloor added floor");
+      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_CHANGE_FLOOR,
+          new PacketWriter().u32(700).u32(55).f32(1).f32(2).f32(3).f32(0).f32(0).f32(1).toByteArray()),
+          buffs, null);
+      check(buffs.activeFloors(100L).get(0).posX() == 1.0F, "ChangeBuffFloorEffect updated pos");
+      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_REMOVE_FLOOR,
+          new PacketWriter().u32(700).u32(55).toByteArray()), buffs, null);
+      check(buffs.activeFloors(100L).isEmpty(), "RemoveBuffFloor removed floor");
+      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_DEADLY_GAUGE,
+          new PacketWriter().u32(700).u32(0).u32(999).toByteArray()), buffs, null);
+      check(P12CombatReports.stateOf(s).rejectedGaugeSpikes == 1, "deadly gauge spike rejected");
+      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_DEADLY_GAUGE,
+          new PacketWriter().u32(700).u32(0).u32(50).toByteArray()), buffs, null);
+      check(P12CombatReports.stateOf(s).deadlyGauge == 50, "valid deadly gauge updated");
+      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_HEAL,
+          new PacketWriter().u32(700).u64(250).u8(1).toByteArray()), buffs, null);
+      check(s.combatPlayerHp() == 750.0, "heal updated player HP");
+      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+      check(P12CombatReports.stateOf(s).dead, "LocalPlayerDead marks dead");
+      check(buffs.activeBuffs(700, 100L).size() == 1, "death detached non-global buffs only");
+      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_DETACH_ALL,
+          new PacketWriter().u32(700).u8(1).toByteArray()), buffs, null);
+      check(buffs.activeBuffs(700, 100L).isEmpty(), "DetachAll global removed remaining");
+      for (int op : P12CombatReports.ALL_STATUS_BUFF_ACTION_OPCODES) {
+        check(P12CombatReports.handle(s, new Packet(op, new byte[0]), buffs, null), "handled op=" + op);
+      }
+      P12CombatReports.clearState(s);
+    }
+  }
+
+  private static void verifyLiveConditionalS2cEncoding() {
+    Packet hitPkt = P12CombatReports.encodeProjectileHitPacket(
+        new P12ConditionalS2cCodec.ProjectileHitData(
+            List.of(new P12ConditionalS2cCodec.HitInfoEntry(9001, 700, 1234L, true, false, 1))));
+    check(hitPkt.opcode() == P12ConditionalS2cCodec.OP_PROJECTILE_HIT, "0xCC65 opcode");
+    P12ConditionalS2cCodec.ProjectileHitData hitDec =
+        P12ConditionalS2cCodec.decodeProjectileHit(hitPkt.body());
+    check(hitDec.hits().size() == 1 && hitDec.hits().get(0).damage() == 1234L, "0xCC65 round-trip");
+
+    P12ItemWireHelper.ItemData dropItem = P12ItemWireHelper.ItemData.empty();
+    Packet dropPkt = P12CombatReports.encodeDropItemPacket(333, 700, dropItem, 2);
+    check(dropPkt.opcode() == P12ConditionalS2cCodec.OP_DROP_ITEM, "0x927A opcode");
+    check(P12ConditionalS2cCodec.decodeDropItem(dropPkt.body()).ownerSerial() == 700, "0x927A round-trip");
+
+    Packet viaWire = P12BinaryWireCodec.encodeConditionalS2c(
+        P12ConditionalS2cCodec.OP_PROJECTILE_HIT,
+        new P12ConditionalS2cCodec.ProjectileHitData(List.of()));
+    check(viaWire.opcode() == 0xCC65, "P12BinaryWireCodec dispatches conditional S2C");
+    Packet actionPkt = P12CombatReports.encodeActionSyncPacket(
+        P12ConditionalS2cCodec.ActionSyncData.passive(700, 1, 2, Map.of("K", "V")));
+    check(actionPkt.opcode() == P12ConditionalS2cCodec.OP_ACTION_SYNC, "0x66DC live caller");
+  }
+}

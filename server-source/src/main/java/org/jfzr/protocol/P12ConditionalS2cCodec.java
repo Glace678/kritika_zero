@@ -50,6 +50,11 @@ public final class P12ConditionalS2cCodec {
 
   public static final int OP_CREATE_OTHER_PLAYER = 0x5EEB;
   public static final int OP_CREATE_PROJECTILE = 0xAB6C;
+  public static final int OP_PROJECTILE_HIT = 0xCC65;
+  public static final int OP_CHANGE_BUFF_DURATION = 0x7E42;
+  private static final int TYPE_HIT_INFO = OpcodeHash.hash16("Apple::Serializable::HitInfo");
+  private static final int TYPE_BUFF_DURATION_DATA =
+      OpcodeHash.hash16("ChangeBuffDuration::BuffDurationData");
 
   public static final Set<Integer> SUPPORTED_OPCODES =
       Set.of(
@@ -198,6 +203,26 @@ public final class P12ConditionalS2cCodec {
       int extraInt) {}
 
   public record ProjectileData(ActorData actor, Map<String, Object> statusBody) {}
+
+  /** Private-server element payload for {@code 0xCC65 ProjectileHit} (outer tags match catalog). */
+  public record HitInfoEntry(
+      int targetSerial,
+      int attackerSerial,
+      long damage,
+      boolean critical,
+      boolean backAttack,
+      int hitFlags) {}
+
+  public record ProjectileHitData(List<HitInfoEntry> hits) {}
+
+  /** Private-server element payload for {@code 0x7E42 ChangeBuffDuration} (outer tags match catalog). */
+  public record BuffDurationEntry(
+      int buffSerial, int buffIdHash, int stacks, float remainingSec, float durationSec) {}
+
+  public record ChangeBuffDurationData(int actorSerial, List<BuffDurationEntry> entries) {}
+
+  private static final int HIT_INFO_ELEMENT_BYTES = 22;
+  private static final int BUFF_DURATION_ELEMENT_BYTES = 20;
 
   public static Packet encodeActionSync(int s2cOpcode, ActionSyncData data) {
     if (data == null) {
@@ -454,6 +479,90 @@ public final class P12ConditionalS2cCodec {
     }
     Map<String, Object> status = (Map<String, Object>) parsed.values().get("Status");
     return new ProjectileData(actor, status);
+  }
+
+  public static Packet encodeProjectileHit(ProjectileHitData data) {
+    if (data == null) {
+      throw new IllegalArgumentException("ProjectileHitData must not be null");
+    }
+    List<HitInfoEntry> hits = data.hits() == null ? List.of() : data.hits();
+    List<byte[]> items = new ArrayList<>(hits.size());
+    for (HitInfoEntry entry : hits) {
+      PacketWriter writer = new PacketWriter();
+      writer.u32(Integer.toUnsignedLong(entry.targetSerial()));
+      writer.u32(Integer.toUnsignedLong(entry.attackerSerial()));
+      writer.u64(Math.max(0L, entry.damage()));
+      writer.u8(entry.critical() ? 1 : 0);
+      writer.u8(entry.backAttack() ? 1 : 0);
+      writer.u32(Integer.toUnsignedLong(entry.hitFlags()));
+      items.add(writer.toByteArray());
+    }
+    P12BinaryWireCodec.ContainerPayload payload =
+        P12BinaryWireCodec.ContainerPayload.arrayOf(items, TYPE_HIT_INFO);
+    return P12BinaryWireCodec.encodeS2c(OP_PROJECTILE_HIT, Map.of("HitInfos", payload));
+  }
+
+  public static ProjectileHitData decodeProjectileHit(byte[] body) {
+    List<byte[]> rawItems =
+        P12BinaryWireCodec.decodeFixedArrayS2c(
+            OP_PROJECTILE_HIT, body, HIT_INFO_ELEMENT_BYTES, true);
+    List<HitInfoEntry> hits = new ArrayList<>(rawItems.size());
+    for (byte[] raw : rawItems) {
+      PacketReader reader = new PacketReader(raw);
+      int target = (int) reader.u32();
+      int attacker = (int) reader.u32();
+      long damage = reader.u64();
+      boolean crit = P12ItemWireHelper.readBool(reader);
+      boolean back = P12ItemWireHelper.readBool(reader);
+      int flags = (int) reader.u32();
+      hits.add(new HitInfoEntry(target, attacker, damage, crit, back, flags));
+    }
+    return new ProjectileHitData(List.copyOf(hits));
+  }
+
+  public static Packet encodeChangeBuffDuration(ChangeBuffDurationData data) {
+    if (data == null) {
+      throw new IllegalArgumentException("ChangeBuffDurationData must not be null");
+    }
+    List<BuffDurationEntry> entries = data.entries() == null ? List.of() : data.entries();
+    List<byte[]> items = new ArrayList<>(entries.size());
+    for (BuffDurationEntry entry : entries) {
+      PacketWriter writer = new PacketWriter();
+      writer.u32(Integer.toUnsignedLong(entry.buffSerial()));
+      writer.u32(Integer.toUnsignedLong(entry.buffIdHash()));
+      writer.u32(Integer.toUnsignedLong(entry.stacks()));
+      writer.f32(Math.max(0.0F, entry.remainingSec()));
+      writer.f32(Math.max(0.0F, entry.durationSec()));
+      items.add(writer.toByteArray());
+    }
+    P12BinaryWireCodec.ContainerPayload payload =
+        P12BinaryWireCodec.ContainerPayload.arrayOf(items, TYPE_BUFF_DURATION_DATA);
+    return P12BinaryWireCodec.encodeS2c(
+        OP_CHANGE_BUFF_DURATION,
+        Map.of(
+            "ActorSerial", Integer.toUnsignedLong(data.actorSerial()),
+            "BuffDurationDatas", payload));
+  }
+
+  public static ChangeBuffDurationData decodeChangeBuffDuration(byte[] body) {
+    PacketReader reader = new PacketReader(body);
+    int actorSerial = (int) reader.u32();
+    int count =
+        P12ItemWireHelper.readContainerSize(
+            reader, "BuffDurationDatas", P12BinaryWireCodec.ARRAY_TYPE_TAG);
+    List<BuffDurationEntry> entries = new ArrayList<>(count);
+    for (int index = 0; index < count; index++) {
+      P12ItemWireHelper.expectRawHeader(
+          reader, P12BinaryWireCodec.itemTag16(index), TYPE_BUFF_DURATION_DATA);
+      int buffSerial = (int) reader.u32();
+      int idHash = (int) reader.u32();
+      int stacks = (int) reader.u32();
+      float rem = P12ItemWireHelper.readF32(reader);
+      float dur = P12ItemWireHelper.readF32(reader);
+      entries.add(new BuffDurationEntry(buffSerial, idHash, stacks, rem, dur));
+    }
+    expectZeroRemaining(reader, OP_CHANGE_BUFF_DURATION);
+    return new ChangeBuffDurationData(actorSerial, List.copyOf(entries));
   }
 
   private static void writePassiveAction(PacketWriter writer, ActionSyncData data) {

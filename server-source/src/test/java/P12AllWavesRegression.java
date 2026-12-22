@@ -259,7 +259,8 @@ public final class P12AllWavesRegression {
     check(!P12BinaryWireCodec.supportsS2c(0x3EEC), "0x3EEC conditional ActionSync not falsely EMPTY");
   }
 
-  private static void verifyBinaryFixedStructs(Database database, Session clientSession) {
+  private static void verifyBinaryFixedStructs(Database database, Session clientSession)
+      throws Exception {
     List<Packet> sink = new ArrayList<>();
     P12WaveRouter.dispatch(
         database,
@@ -277,7 +278,8 @@ public final class P12AllWavesRegression {
     verifyBuyGoldAndCustomPackage(database, clientSession);
   }
 
-  private static void verifyBuyGoldAndCustomPackage(Database database, Session clientSession) {
+  private static void verifyBuyGoldAndCustomPackage(Database database, Session clientSession)
+      throws Exception {
     List<Packet> sink = new ArrayList<>();
     byte[] buyBody = new PacketWriter().u64(1L).u32(5000).u32(50).toByteArray();
     P12WaveRouter.dispatch(
@@ -312,7 +314,53 @@ public final class P12AllWavesRegression {
     Map<String, Object> customPkg =
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM), sink.get(0).body());
-    check("OK".equals(customPkg.get("Result")), "BuyCustomPackage Result=OK");
+    check("PAYMENT_REQUIRED".equals(customPkg.get("Result")), "Unconfigured BuyCustomPackage rejected");
+    verifyPaidCustomPackageDeduction();
+  }
+
+  private static void verifyPaidCustomPackageDeduction() throws Exception {
+    Path paidDir = Files.createTempDirectory("jfzr-p12-paid-");
+    Path paidDb = paidDir.resolve("paid.db");
+    Database database = new Database(paidDb.toString());
+    try {
+      try (Connection connection = database.open();
+          Statement statement = connection.createStatement()) {
+        statement.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+            + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+        statement.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+            + " name TEXT, gold INTEGER NOT NULL DEFAULT 0, delete_at TEXT)");
+        statement.execute("CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
+            + " price_point INTEGER, discount_price INTEGER DEFAULT 0, on_shelf INTEGER,"
+            + " is_cash_usable INTEGER, is_gold_usable INTEGER DEFAULT 0)");
+        statement.execute("INSERT INTO account VALUES(42,'PaidBuyer',400,0)");
+        statement.execute("INSERT INTO game_character VALUES(7001,42,'PaidBuyer',0,NULL)");
+        statement.execute("INSERT INTO cash_product VALUES('entitlement_e0e9',901,250,0,1,1,0)");
+      }
+      Session buyer = makeSession(7001, 42001, "PaidBuyer");
+      buyer.accountId(42L);
+      List<Packet> sink = new ArrayList<>();
+      P12WaveRouter.dispatch(
+          database, buyer, new Packet(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, new byte[0]), sink::add);
+      Map<String, Object> first = P12BinaryWireCodec.decodeReply(
+          P12BinaryWireCodec.route(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM), sink.get(0).body());
+      check("OK".equals(first.get("Result")), "Configured BuyCustomPackage Result=OK");
+      sink.clear();
+      P12WaveRouter.dispatch(
+          database, buyer, new Packet(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, new byte[0]), sink::add);
+      Map<String, Object> second = P12BinaryWireCodec.decodeReply(
+          P12BinaryWireCodec.route(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM), sink.get(0).body());
+      check("PAYMENT_REQUIRED".equals(second.get("Result")), "Insufficient balance BuyCustomPackage rejected");
+      P12WaveStateDao stateDao = new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+      check(stateDao.countTableRows("p12_cashshop_entitlement", 7001) == 1, "Exact 1 paid entitlement persisted");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(database);
+      P12EconomyService.clearArbitrageCache(database);
+      database.close();
+      Files.deleteIfExists(paidDb);
+      Files.deleteIfExists(Path.of(paidDb + "-wal"));
+      Files.deleteIfExists(Path.of(paidDb + "-shm"));
+      Files.deleteIfExists(paidDir);
+    }
   }
 
   private static void verifyContentCatalogAndLiveArbitrage(
@@ -629,12 +677,15 @@ public final class P12AllWavesRegression {
         new Packet(P12SocialService.OP_PARTY_MINIGAME_START, new byte[0]),
         sink::add);
     check(stateDao.countTableRows("p12_party_roster", characterId) >= 1, "Wave 3 party roster persisted");
-    check(stateDao.countTableRows("p12_cashshop_entitlement", characterId) >= 1, "Wave 2 entitlement persisted");
+    check(
+        stateDao.countTableRows("p12_cashshop_entitlement", characterId) == 0,
+        "Wave 2 zero free entitlements persisted without payment");
     check(stateDao.countTableRows("p12_progression_state", characterId) >= 1, "Wave 1/4 progression persisted");
 
     verifyEnumResult(database, clientSession, P12SocialService.OP_PVP_CREATE_ROOM, "SUCCESS");
-    verifyEnumResult(database, clientSession, P12SocialService.OP_PVP_JOIN_ROOM, "OK");
-    verifyEnumResult(database, clientSession, P12SocialService.OP_PVP_KICK, "SUCCESS");
+    verifyEnumResult(database, clientSession, P12SocialService.OP_PVP_JOIN_ROOM, "FAIL");
+    verifyEnumResult(database, clientSession, P12SocialService.OP_PVP_KICK, "FAIL");
+    verifyPvpRoomJoinAndKickFlow(database, clientSession);
     verifyEnumResult(database, clientSession, P12SocialService.OP_GUILD_STAGE_CLEAR_RANK, "SUCCESS");
     verifySecondPwdLifecycle(database, clientSession, stateDao);
     verifyBinaryC2sWireDecoders(database, clientSession, stateDao);
@@ -793,11 +844,51 @@ public final class P12AllWavesRegression {
 
   private static void verifyEnumResult(
       Database database, Session clientSession, int c2sOp, String expectedResult) {
+    verifyEnumResult(database, clientSession, c2sOp, new byte[0], expectedResult);
+  }
+
+  private static void verifyEnumResult(
+      Database database, Session clientSession, int c2sOp, byte[] body, String expectedResult) {
     List<Packet> sink = new ArrayList<>();
-    P12WaveRouter.dispatch(database, clientSession, new Packet(c2sOp, new byte[0]), sink::add);
+    P12WaveRouter.dispatch(database, clientSession, new Packet(c2sOp, body), sink::add);
     Map<String, Object> decoded =
         P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(c2sOp), sink.get(0).body());
     check(expectedResult.equals(decoded.get("Result")), "enum Result=" + expectedResult + " op=" + c2sOp);
+  }
+
+  private static void verifyPvpRoomJoinAndKickFlow(Database database, Session host) {
+    List<Packet> sink = new ArrayList<>();
+    P12WaveRouter.dispatch(
+        database,
+        host,
+        new Packet(P12SocialService.OP_PVP_CREATE_ROOM, RoleListBuilder.wstr("RealArena")),
+        sink::add);
+    Map<String, Object> created =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12SocialService.OP_PVP_CREATE_ROOM), sink.get(0).body());
+    check("SUCCESS".equals(created.get("Result")), "PvP room created");
+    check("RealArena".equals(created.get("RoomName")), "PvP room name wstr decoded");
+    int roomSerial = ((Number) created.get("RoomSerial")).intValue();
+    check(roomSerial > 0, "PvP RoomSerial positive");
+    Session guest = makeSession(7109, 42109, "PvpGuest");
+    verifyEnumResult(
+        database,
+        guest,
+        P12SocialService.OP_PVP_JOIN_ROOM,
+        new PacketWriter().u32(roomSerial).toByteArray(),
+        "OK");
+    verifyEnumResult(
+        database,
+        host,
+        P12SocialService.OP_PVP_KICK,
+        RoleListBuilder.wstr("PvpGuest"),
+        "SUCCESS");
+    verifyEnumResult(
+        database,
+        host,
+        P12SocialService.OP_PVP_KICK,
+        RoleListBuilder.wstr("PvpGuest"),
+        "FAIL");
   }
 
   private static void verifySecondPwdLifecycle(

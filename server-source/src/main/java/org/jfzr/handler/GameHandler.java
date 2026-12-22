@@ -68,9 +68,14 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   static final int QUEST_STATE_CONTAINER_TAG = 52878;
   static final int NPC_FRAME_SERIAL_OFF = 58;
   final org.jfzr.net.aoi.SpatialAoiGrid.Scenes aoi =
-      Boolean.getBoolean("jfzr.p9.aoi") ? new org.jfzr.net.aoi.SpatialAoiGrid.Scenes() : null;
+      Boolean.parseBoolean(System.getProperty("jfzr.p9.aoi", "true"))
+          ? new org.jfzr.net.aoi.SpatialAoiGrid.Scenes()
+          : null;
   final org.jfzr.admin.SqliteWriteBatchEngine endgameLane;
   final VillagePositionStream villagePositions;
+  final org.jfzr.feature.zenith.EndlessRiftSessionService endlessRift =
+      new org.jfzr.feature.zenith.EndlessRiftSessionService();
+  final org.jfzr.party.PartyRuntimeService partyService;
 
   public GameHandler(GameContext inputCtx) {
     this(inputCtx, null);
@@ -87,6 +92,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     this.guild = new GuildHandler(inputCtx);
     this.skills = new SkillActions(inputCtx);
     this.stageSettlement = new StageSettlementSync(inputCtx);
+    this.partyService = new org.jfzr.party.PartyRuntimeService(inputCtx);
+    org.jfzr.economy.ChatSync.setPartyResolver(this.partyService::memberIdsOf);
   }
 
   @Override
@@ -131,16 +138,78 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     StageLifecycleRouter.register(index);
     CombatActionRouter.register(index);
     TownServiceRouter.bindInventory(index);
+    bindPhaseCEAndCombatRoutes(index);
     return index.freeze(
         P12BinaryWireCodec::supportsC2s,
         new Target<>("binary", Preparation.SESSION, FeatureCommandRouter::binaryRequest),
         new Target<>("unregistered", Preparation.SESSION, (h, s, p) -> FeatureCommandRouter.noteUnroutedInput(h, p)));
   }
 
+  private static void bindPhaseCEAndCombatRoutes(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
+    index.game(
+        "combat.statusBuffAction",
+        (h, s, p) -> org.jfzr.feature.P12CombatReports.handle(h.ctx, s, p),
+        2408, 26505, 55910, 46357, 55286, 13521, 23207, 47072, 63800, 56416,
+        3165, 27871, 60248, 42293, 27432, 59922,
+        1345, 5544, 30711, 61218, 64824, 48911, 4372,
+        32596);
+    index.game(
+        "endgame.rift",
+        (h, s, p) -> {
+          if (s.characterId() > 0) {
+            Packet reply = h.endlessRift.handlePacket(h.ctx.database(), s.characterId(), p);
+            if (reply != null) {
+              h.ctx.sendPacket(s, reply);
+            }
+          }
+        },
+        org.jfzr.feature.zenith.EndlessRiftSessionService.OP_RIFT_ENTER,
+        org.jfzr.feature.zenith.EndlessRiftSessionService.OP_RIFT_MOVE,
+        org.jfzr.feature.zenith.EndlessRiftSessionService.OP_RIFT_PROGRESS,
+        org.jfzr.feature.zenith.EndlessRiftSessionService.OP_RIFT_CLAIM_REWARD,
+        org.jfzr.feature.zenith.EndlessRiftSessionService.OP_RIFT_STATUS,
+        org.jfzr.feature.zenith.EndlessRiftSessionService.OP_RIFT_EXIT);
+    index.game(
+        "social.party",
+        (h, s, p) -> h.partyService.handle(s, p),
+        org.jfzr.party.PartyModels.PARTY_C2S_OPCODES.stream().mapToInt(Integer::intValue).toArray());
+    index.game(
+        "social.megaphone",
+        (h, s, p) -> org.jfzr.economy.ChatSync.handleUseMegaphone(h.ctx, s, p, null),
+        org.jfzr.economy.ChatSync.OP_USE_MEGAPHONE);
+    index.game(
+        "aoi.movement",
+        (h, s, p) -> {
+          h.villagePositions.onMovementUplink(s, p);
+          if (p.opcode() == 0xA8B2) {
+            org.jfzr.feature.P12CombatReports.handle(h.ctx, s, p);
+          }
+        },
+        0x66DC, 0xA8B2, 0x1379);
+  }
+
+  public void handleSlashOrGmCommand(Session session, String raw) {
+    if (session == null || raw == null || raw.isBlank()) {
+      return;
+    }
+    if (raw.trim().startsWith("/gm")) {
+      try {
+        org.jfzr.admin.LiveGmOperator.dispatchInGameGmCommand(session, raw);
+      } catch (Exception failure) {
+        log.warn("[gm] command rejected for session={}: {}", session.id(), failure.getMessage());
+      }
+      return;
+    }
+    org.jfzr.economy.ChatSync.dispatchSlashCommand(this.ctx, session, raw, null);
+  }
+
   private void handlePacket(Session session, Packet packet) {
     int op = packet.opcode();
     boolean solo = ctx.database().solo().enabled();
-    boolean expansion = solo && Phase9Wire.supports(op) && Boolean.getBoolean("jfzr.p9.endgame");
+    boolean expansion =
+        solo
+            && Phase9Wire.supports(op)
+            && Boolean.parseBoolean(System.getProperty("jfzr.p9.endgame", "true"));
     var target = UPLINKS.resolve(op, solo, expansion);
     if (target == null || target.preparation() == Preparation.ISOLATED) {
       return;
@@ -172,6 +241,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   @Override
   public void onDisconnect(Session session) {
+    this.partyService.onDisconnect(session);
     SessionGatewayRouter.onDisconnect(this, session);
   }
 

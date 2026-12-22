@@ -7,6 +7,8 @@ package org.jfzr.data.dao;
 import java.security.SecureRandom;
 import java.sql.Connection;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.random.RandomGenerator;
@@ -75,33 +77,38 @@ public final class StageSettlementDao {
       int inputSampleIndex,
       long character)
       throws Exception {
-    if (!inputValue.child("CategoryDropInfoIds").strings().isEmpty()) {
-      throw new UnsupportedOperationException(
-          "CategoryDropInfo clear rewards require a verified category adapter for " + sampleKey);
+    LinkedHashSet<String> categoryIds = MonsterDropGeneration.extractCategoryIds(inputValue);
+    if (!categoryIds.isEmpty()) {
+      List<StageSettlementDao.Reward> catRewards =
+          sampleCategoryRewards(
+              connection, categoryIds, sampleKey, sampleIndex, inputSampleKey, inputSampleIndex);
+      if (!catRewards.isEmpty()) {
+        return catRewards.get(this.random.nextInt(catRewards.size()));
+      }
     }
 
     QuestRulesDao.Value currentValue = inputValue.child("RandomDropInfo");
-    double currentNumber = RewardInputs.number(currentValue.value("DropCount"), 0.0);
-    if (currentNumber == 0.0) {
-      return new StageSettlementDao.Reward(
-          "NONE", "", 0, 0L, "", 0, 0L, inputSampleIndex, null, Map.of());
+    double currentNumber = MonsterDropGeneration.parseLooseNumber(currentValue.value("DropCount"), 0.0);
+    if (currentNumber <= 0.0) {
+      return emptyReward(inputSampleIndex);
     }
 
-    double localNumber = RewardInputs.number(currentValue.value("DropNothingProbability"), 0.0);
-    double number2 = RewardInputs.number(currentValue.child("Gold").value("Probability"), 0.0);
-    double number3 = RewardInputs.number(currentValue.child("Equipable").value("Probability"), 0.0);
-    List entries = currentValue.child("DropInfos").children();
-    ArrayList currentEntries = new ArrayList<>(List.of(localNumber, number2, number3));
+    double localNumber =
+        Math.max(0.0, MonsterDropGeneration.parseLooseNumber(currentValue.value("DropNothingProbability"), 0.0));
+    double number2 =
+        Math.max(0.0, MonsterDropGeneration.parseLooseNumber(currentValue.child("Gold").value("Probability"), 0.0));
+    double number3 =
+        Math.max(0.0, MonsterDropGeneration.parseLooseNumber(currentValue.child("Equipable").value("Probability"), 0.0));
+    List<QuestRulesDao.Value> entries = currentValue.child("DropInfos").children();
+    List<Double> currentEntries = new ArrayList<>(List.of(localNumber, number2, number3));
 
-    for (QuestRulesDao.Value localValue :
-        (java.lang.Iterable<QuestRulesDao.Value>) (java.lang.Iterable<?>) (entries)) {
-      currentEntries.add(RewardInputs.number(localValue.value("Probability"), 0.0));
+    for (QuestRulesDao.Value localValue : entries) {
+      currentEntries.add(Math.max(0.0, MonsterDropGeneration.parseLooseNumber(localValue.value("Probability"), 0.0)));
     }
 
-    int currentChoose = StageSettlementRules.choose(this, currentEntries);
-    if (currentChoose == 0) {
-      return new StageSettlementDao.Reward(
-          "NONE", "", 0, 0L, "", 0, 0L, inputSampleIndex, null, Map.of());
+    int currentChoose = MonsterDropGeneration.chooseWeighted(this.random, currentEntries);
+    if (currentChoose <= 0) {
+      return emptyReward(inputSampleIndex);
     }
     if (currentChoose == 1) {
       return StageRewardCardDraws.sampleSettlementGold(this,
@@ -113,6 +120,134 @@ public final class StageSettlementDao {
     }
     return StageRewardCardDraws.sampleSettlementEquipment(this,
         connection, currentValue, localSampleKey, inputSampleIndex, character);
+  }
+
+  List<StageSettlementDao.Reward> sampleCategoryRewards(
+      Connection connection,
+      Collection<String> categoryIds,
+      String stageId,
+      int stageLevel,
+      String clearRank,
+      int rewardType)
+      throws Exception {
+    List<StageSettlementDao.Reward> results = new ArrayList<>();
+    for (String categoryId : categoryIds) {
+      QuestRulesDao.Value category =
+          MonsterDropGeneration.loadCategoryDefinition(connection, categoryId);
+      if (category.empty()) {
+        log.warn("[stage-reward] missing category drop definition: {}", categoryId);
+        continue;
+      }
+      sampleSingleCategory(connection, categoryId, category, stageId, stageLevel, clearRank, rewardType, results);
+    }
+    return results;
+  }
+
+  private void sampleSingleCategory(
+      Connection connection,
+      String categoryId,
+      QuestRulesDao.Value category,
+      String stageId,
+      int stageLevel,
+      String clearRank,
+      int rewardType,
+      List<StageSettlementDao.Reward> out)
+      throws Exception {
+    double dropProb = MonsterDropGeneration.parseLooseNumber(category.value("DropProbability"), 0.0);
+    double dropCount = MonsterDropGeneration.parseLooseNumber(category.value("DropCount"), 0.0);
+    if (!Double.isFinite(dropProb) || dropProb <= 0.0 || dropCount <= 0.0) {
+      return;
+    }
+    if (this.random.nextDouble() * 100.0 >= dropProb) {
+      return;
+    }
+    List<QuestRulesDao.Value> dropInfos = category.child("DropInfos").children();
+    double goldProb = Math.max(0.0, MonsterDropGeneration.parseLooseNumber(category.child("Gold").value("Probability"), 0.0));
+    List<Double> weights = new ArrayList<>();
+    weights.add(goldProb);
+    for (QuestRulesDao.Value info : dropInfos) {
+      weights.add(Math.max(0.0, MonsterDropGeneration.parseLooseNumber(info.value("Probability"), 0.0)));
+    }
+    int draws = MonsterDropGeneration.rollDrawCount(this.random, dropCount);
+    for (int i = 0; i < draws; i++) {
+      int pick = MonsterDropGeneration.chooseWeighted(this.random, weights);
+      if (pick < 0) {
+        return;
+      }
+      StageSettlementDao.Reward reward =
+          resolveCategoryPick(connection, categoryId, category, dropInfos, pick, stageId, stageLevel, clearRank, rewardType);
+      if (!"NONE".equals(reward.kind())) {
+        out.add(reward);
+      }
+    }
+  }
+
+  private StageSettlementDao.Reward resolveCategoryPick(
+      Connection connection,
+      String categoryId,
+      QuestRulesDao.Value category,
+      List<QuestRulesDao.Value> dropInfos,
+      int pick,
+      String stageId,
+      int stageLevel,
+      String clearRank,
+      int rewardType)
+      throws Exception {
+    if (pick == 0) {
+      return sampleCategoryGold(connection, category, stageLevel, clearRank, rewardType);
+    }
+    QuestRulesDao.Value entry = dropInfos.get(pick - 1);
+    if (!MonsterDropGeneration.matchesDropCondition(entry, stageId, stageLevel)) {
+      return emptyReward(rewardType);
+    }
+    String itemId = entry.value("Id").isBlank() ? entry.value("ItemId") : entry.value("Id");
+    if (itemId.isBlank() || "DropNothing".equals(itemId)) {
+      return emptyReward(rewardType);
+    }
+    if (!MonsterDropGeneration.itemExists(connection, itemId)) {
+      log.warn("[stage-reward] skipping missing ItemInfo {} in category {}", itemId, categoryId);
+      return emptyReward(rewardType);
+    }
+    int count = MonsterDropGeneration.betweenRange(this.random, entry.value("DropCount"), 1);
+    if (count <= 0) {
+      return emptyReward(rewardType);
+    }
+    return StageSettlementRules.specific(this, connection, itemId, count, rewardType);
+  }
+
+  private StageSettlementDao.Reward sampleCategoryGold(
+      Connection connection,
+      QuestRulesDao.Value category,
+      int stageLevel,
+      String clearRank,
+      int rewardType)
+      throws Exception {
+    String goldRange = category.child("Gold").value("AmountRange");
+    if (!goldRange.isBlank()) {
+      long gold = StageSettlementRules.between(this, goldRange);
+      return new StageSettlementDao.Reward("GOLD", "", 0, gold, "", 0, 0L, rewardType, null, Map.of());
+    }
+    if (!MonsterDropGeneration.tableExists(connection, "StageRewardGoldElement")) {
+      return emptyReward(rewardType);
+    }
+    String sql =
+        "SELECT GoldRange FROM StageRewardGoldElement "
+            + "WHERE CAST(StageLevel AS INTEGER)=? AND ClearRank=? ORDER BY row_id LIMIT 1";
+    try (var ps = connection.prepareStatement(sql)) {
+      ps.setInt(1, stageLevel);
+      ps.setString(2, clearRank);
+      try (var rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return emptyReward(rewardType);
+        }
+        long gold = StageSettlementRules.between(this, rs.getString(1));
+        return new StageSettlementDao.Reward("GOLD", "", 0, gold, "", 0, 0L, rewardType, null, Map.of());
+      }
+    }
+  }
+
+  private static StageSettlementDao.Reward emptyReward(int rewardType) {
+    return new StageSettlementDao.Reward("NONE", "", 0, 0L, "", 0, 0L, rewardType, null, Map.of());
   }
 
   public static record Card(int index, List<StageSettlementDao.Reward> rewards) {}

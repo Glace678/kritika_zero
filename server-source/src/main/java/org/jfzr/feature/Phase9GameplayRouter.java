@@ -27,6 +27,11 @@ public final class Phase9GameplayRouter {
 
   private Phase9GameplayRouter() {}
 
+  public static boolean isEnabled() {
+    String raw = System.getProperty("jfzr.p9.endgame");
+    return raw == null || raw.isBlank() || Boolean.parseBoolean(raw.trim());
+  }
+
   public static boolean handle(GameContext ctx, Session clientSession, Packet inputPacket) {
     return handle(ctx, clientSession, inputPacket, null);
   }
@@ -36,7 +41,7 @@ public final class Phase9GameplayRouter {
       Session clientSession,
       Packet inputPacket,
       org.jfzr.admin.SqliteWriteBatchEngine lane) {
-    if (!Boolean.getBoolean("jfzr.p9.endgame")
+    if (!isEnabled()
         || !Phase9Wire.supports(inputPacket.opcode())
         || !ctx.database().solo().enabled()) {
       return false;
@@ -253,18 +258,23 @@ public final class Phase9GameplayRouter {
       }
     }
     int gold = 0;
+    int fishHash = 0;
+    int quantity = 0;
     try {
-      gold = game.catchFish(world, actor, nanos);
+      Phase9Endgame.FishCatch caught = game.catchFishDetail(world, actor, nanos);
+      gold = caught.gold();
+      quantity = caught.quantity();
+      fishHash = (int) OpcodeHash.hash(caught.itemId());
     } catch (IllegalArgumentException invalid) {
-      /* No reward, well-formed negative result below. */
+      org.slf4j.LoggerFactory.getLogger(Phase9GameplayRouter.class)
+          .debug("Fishing catch rejected: {}", invalid.getMessage());
     }
-    // Layout is known, field semantics unlabelled in the source schema. No invented item reference.
     return new Packet(
         0x92AD,
         new PacketWriter()
             .u32(gold > 0 ? 0 : 1)
-            .u32(0)
-            .u16(1)
+            .u32(fishHash)
+            .u16(Math.max(1, quantity))
             .u16(0)
             .u8(0)
             .u32(gold)

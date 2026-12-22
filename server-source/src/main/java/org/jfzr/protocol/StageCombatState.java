@@ -56,7 +56,43 @@ public final class StageCombatState {
   DamageFormulaEngine damageEngine;
   final Map<Long, org.jfzr.fairplay.FairPlayEnforcementEngine> integrity =
       new java.util.HashMap<>();
-  static final boolean CHECK_DAMAGE = Boolean.getBoolean("jfzr.p9.checkDamage");
+  static final boolean CHECK_DAMAGE =
+      Boolean.parseBoolean(System.getProperty("jfzr.p9.checkDamage", "true"));
+  static final boolean EMIT_PROJECTILE_HIT =
+      Boolean.parseBoolean(System.getProperty("jfzr.combat.emitProjectileHit", "true"));
+  final Map<Long, Long> skillCooldownReadyMs = new java.util.HashMap<>();
+  final Map<Integer, Long> rejectedTamperCount = new java.util.HashMap<>();
+
+  public static boolean checkDamageEnabled() {
+    return CHECK_DAMAGE;
+  }
+
+  public synchronized boolean validateClientDamageClaim(
+      Session clientSession,
+      int targetSerial,
+      int attackerSerial,
+      double claimedDamage,
+      boolean claimedKill,
+      double authoritativeCeiling,
+      BiConsumer<Integer, byte[]> sendPacket) {
+    return StageProjectileContact.validateClientDamageClaim(
+        this, clientSession, targetSerial, attackerSerial,
+        claimedDamage, claimedKill, authoritativeCeiling, sendPacket);
+  }
+
+  public synchronized boolean verifySkillCooldown(
+      int actorSerial, int skillHash, long nowMs, long cooldownMs) {
+    return StageProjectileContact.verifySkillCooldown(this, actorSerial, skillHash, nowMs, cooldownMs);
+  }
+
+  public synchronized boolean verifyHitRange(
+      org.jfzr.physics.Vec origin, org.jfzr.physics.Vec target, double maxRange, long latencyMs) {
+    return StageProjectileContact.verifyHitRange(origin, target, maxRange, latencyMs);
+  }
+
+  public synchronized long rejectedTamperCount(int targetSerial) {
+    return rejectedTamperCount.getOrDefault(targetSerial, 0L);
+  }
   org.jfzr.feature.SoloRaidDirector.Rule soloRaid;
   long raidStarted;
   String boundRun, boundStage;

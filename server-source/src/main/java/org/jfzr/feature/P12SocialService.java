@@ -144,7 +144,7 @@ public final class P12SocialService {
       return;
     }
     if ("PvpSystem".equals(systemName)) {
-      handlePvp(stateDao, characterId, packet, overrides);
+      handlePvp(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if ("PartySystem".equals(systemName)
@@ -154,7 +154,7 @@ public final class P12SocialService {
       return;
     }
     if ("RankSystem".equals(systemName)) {
-      handleRank(characterId, clientSession, packet, overrides);
+      handleRank(stateDao, characterId, clientSession, packet, overrides);
     }
   }
 
@@ -332,6 +332,8 @@ public final class P12SocialService {
         overrides.put("Result", 1);
         return;
       }
+      delegateLiveTrade(stateDao, characterId, actorName, opcode, packet.body(), overrides);
+      return;
     }
     int partyId = resolvePartyId(characterId, actorName);
     if (opcode == OP_TRADE_BEGIN) {
@@ -359,6 +361,123 @@ public final class P12SocialService {
     }
     boolean strict = live || P12StockSaveBridge.hasStockOwner(stateDao, partyId);
     handleTradeConfirmOrCancel(stateDao, actorName, tradeId, opcode, partyId, strict, overrides);
+  }
+
+  private static final org.slf4j.Logger log =
+      org.slf4j.LoggerFactory.getLogger(P12SocialService.class);
+
+  public static org.jfzr.economy.TradeTransactionService tradeService(org.jfzr.data.Database db) {
+    return new org.jfzr.economy.TradeTransactionService(db);
+  }
+
+  private static void delegateLiveTrade(
+      P12WaveStateDao stateDao,
+      int characterId,
+      String actorName,
+      int opcode,
+      byte[] body,
+      Map<String, Object> overrides) {
+    var service = tradeService(stateDao.database());
+    try {
+      dispatchLiveTradeOp(service, characterId, actorName, opcode, body, overrides);
+    } catch (Exception failure) {
+      log.warn("[trade] live op=0x{} char={} rejected: {}", Integer.toHexString(opcode), characterId, failure.getMessage());
+      overrides.put("Result", 1);
+    }
+  }
+
+  private static void dispatchLiveTradeOp(
+      org.jfzr.economy.TradeTransactionService service,
+      int characterId,
+      String actorName,
+      int opcode,
+      byte[] body,
+      Map<String, Object> overrides)
+      throws Exception {
+    if (opcode == OP_TRADE_BEGIN) {
+      String target = P12FriendMentorService.tryReadWideStringAt(body, 0);
+      var session = service.beginTrade(characterId, target.isEmpty() ? "Partner" : target);
+      PENDING_BY_TARGET.put(session.targetName(), session.tradeId());
+      overrides.put("Requester", actorName);
+      overrides.put("Target", session.targetName());
+      return;
+    }
+    String tradeId = resolveActiveLiveTradeId(service, characterId, actorName);
+    if (tradeId == null) {
+      overrides.put("Result", 1);
+      return;
+    }
+    if (opcode == OP_TRADE_ANSWER) {
+      int answer = body != null && body.length >= 4 ? P12FriendMentorService.readIntAt(body, 0) : 0;
+      var updated = service.answerTrade(characterId, tradeId, answer == 0);
+      PENDING_BY_TARGET.remove(updated.targetName(), tradeId);
+      return;
+    }
+    if (opcode == OP_TRADE_PUT_ITEM && body != null && body.length == 16) {
+      int tab = P12FriendMentorService.readIntAt(body, 4);
+      int slot = P12FriendMentorService.readIntAt(body, 8);
+      int qty = P12FriendMentorService.readIntAt(body, 12);
+      service.putItem(characterId, tradeId, tab, slot, qty, 0L);
+      return;
+    }
+    if (opcode == OP_TRADE_PUT_GOLD) {
+      long gold = body != null && body.length >= 4 ? new PacketReader(body).u32() : 0L;
+      long dia = readSecondU32(body);
+      service.putCurrency(characterId, tradeId, "GOLD", gold);
+      service.putCurrency(characterId, tradeId, "DIA", dia);
+      overrides.put("Gold", (int) gold);
+      overrides.put("Dia", (int) dia);
+      return;
+    }
+    handleLiveTradeFinalize(service, characterId, actorName, tradeId, opcode, overrides);
+  }
+
+  private static void handleLiveTradeFinalize(
+      org.jfzr.economy.TradeTransactionService service,
+      int characterId,
+      String actorName,
+      String tradeId,
+      int opcode,
+      Map<String, Object> overrides)
+      throws Exception {
+    if (opcode == OP_TRADE_FIRST_CONFIRM) {
+      service.firstConfirm(characterId, tradeId);
+      overrides.put("Confirmer", actorName);
+      return;
+    }
+    if (opcode == OP_TRADE_SECOND_CONFIRM) {
+      var settled = service.secondConfirmAndSettle(characterId, tradeId);
+      overrides.put("Confirmer", actorName);
+      overrides.put("DiaFee", (int) settled.diaFee());
+      overrides.put("Result", 0);
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      return;
+    }
+    if (opcode == OP_TRADE_CANCEL) {
+      var cancelled = service.cancelTrade(characterId, tradeId);
+      PENDING_BY_TARGET.remove(cancelled.targetName(), tradeId);
+      return;
+    }
+    overrides.put("Result", 1);
+  }
+
+  private static String resolveActiveLiveTradeId(
+      org.jfzr.economy.TradeTransactionService service, int characterId, String actorName)
+      throws Exception {
+    var active = service.getActiveTradeForCharacter(characterId);
+    if (active != null) {
+      return active.tradeId();
+    }
+    return PENDING_BY_TARGET.get(actorName);
+  }
+
+  private static long readSecondU32(byte[] body) {
+    if (body == null || body.length < 8) {
+      return 0L;
+    }
+    PacketReader reader = new PacketReader(body);
+    reader.u32();
+    return reader.u32();
   }
 
   private static void handleTradeBegin(
@@ -698,87 +817,44 @@ public final class P12SocialService {
       Packet packet,
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
-    String mode = "GuildExpeditionSystem".equals(systemName) ? "EXPEDITION" : "COMPETITION";
-    int score =
-        opcode == OP_GUILD_COMP_RECORD || opcode == OP_GUILD_EXPED_RECORD ? 100 : 50;
-    // 打开查询页不是远征结算。旧版应答格式与结果码保持不变；可靠排行另行核验。
-    if (!isExpeditionRead(systemName, opcode)) {
+    if ("GuildExpeditionSystem".equals(systemName)
+        || org.jfzr.pvp.GuildExpeditionService.supports(opcode)
+        || opcode == OP_GUILD_COMP_RECORD
+        || opcode == OP_GUILD_STAGE_CLEAR_RANK
+        || opcode == OP_GUILD_WITHDRAW_SIEGE
+        || opcode == OP_GUILD_DISTRIBUTE_DIA
+        || opcode == OP_GUILD_UPDATE_AUTH) {
+      org.jfzr.pvp.GuildExpeditionService.handlePacket(
+          stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
+    String mode = "COMPETITION";
+    int score = opcode == OP_GUILD_COMP_RECORD ? 100 : 0;
+    if (score > 0) {
       stateDao.upsertGuildCompetition(characterId, mode, score, 1);
     }
-    overrides.put("GuildName", "AetherGuild");
-    overrides.put("GuildId", "AetherGuild");
-    overrides.put("OidGuild", (long) Math.max(1, characterId));
-    overrides.put("GuildLevel", 10L);
-    overrides.put("RatingPoint", score);
-    overrides.put("VictoryGuild", "AetherGuild");
-    overrides.put("RankNumber", 1L);
-    overrides.put("JoinMemberCount", 1L);
-    overrides.put("TotalPoint", (long) score);
+    overrides.put("OidGuild", (long) Math.max(0, characterId));
     overrides.put("PlayerId", clientSession.account() == null ? "" : clientSession.account());
-    if (opcode == OP_GUILD_STAGE_CLEAR_RANK) {
-      overrides.put("Result", "SUCCESS");
-    } else if (opcode == OP_GUILD_WITHDRAW_SIEGE || opcode == OP_GUILD_DISTRIBUTE_DIA) {
-      overrides.put("Result", "OK");
-    } else if (opcode == OP_GUILD_UPDATE_AUTH) {
-      stateDao.upsertProgressionState(characterId, "guild_authority_updated", "UPDATED", 1);
-    }
-  }
-
-  private static boolean isExpeditionRead(String systemName, int opcode) {
-    if (!"GuildExpeditionSystem".equals(systemName)) {
-      return false;
-    }
-    return switch (opcode) {
-      case OP_GUILD_EXPED_RECORD, OP_GUILD_EXPED_MY_LIST,
-          OP_GUILD_EXPED_MY_INFO, OP_GUILD_EXPED_TOP_RECORD -> true;
-      default -> false;
-    };
+    overrides.put("RatingPoint", score);
+    overrides.put("TotalPoint", (long) score);
   }
 
   private static void handlePvp(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    int opcode = packet.opcode();
-    if (opcode == OP_PVP_RANK_LIST) {
-      int rating = stateDao.loadPvpStats(characterId)[0];
-      overrides.put("ListCount", 1L);
-      overrides.put("PvpGradeNumber", 5L);
-      overrides.put("BattlePoint", (long) rating);
-      overrides.put("BattlePointOnline", (long) rating);
-      return;
-    }
-    String state =
-        switch (opcode) {
-          case OP_PVP_CREATE_ROOM -> "ROOM_WAITING";
-          case OP_PVP_JOIN_ROOM -> "ROOM_JOINED";
-          default -> "ACTIVE_" + Integer.toHexString(opcode).toUpperCase();
-        };
-    // 大厅事件只改变所在房间，绝不据此累计胜场或回写可能已过期的天梯分。
-    stateDao.setPvpRoomState(characterId, state);
-    PVP_ROOM_STATE.put(characterId, state);
-    if (opcode == OP_PVP_CREATE_ROOM) {
-      String roomName = P12FriendMentorService.tryReadWideStringAt(packet.body(), 0);
-      overrides.put("RoomName", roomName.isEmpty() ? "ArenaRoom" : roomName);
-      overrides.put("RoomSerial", Math.max(1, characterId));
-      overrides.put("RoomNumber", (long) Math.max(1, characterId));
-      overrides.put("Result", "SUCCESS");
-      return;
-    }
-    if (opcode == OP_PVP_KICK) {
-      String kicked = P12FriendMentorService.tryReadWideStringAt(packet.body(), 0);
-      if (!kicked.isEmpty()) {
-        overrides.put("PlayerId", kicked);
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (org.jfzr.pvp.PvpMatchService.supports(packet.opcode())) {
+      org.jfzr.pvp.PvpMatchService.handlePacket(
+          stateDao, characterId, clientSession, packet, overrides);
+      Object roomState = overrides.get("RoomState");
+      if (roomState instanceof String s && !s.isBlank()) {
+        PVP_ROOM_STATE.put(characterId, s);
       }
-      overrides.put("Result", "SUCCESS");
       return;
     }
-    if (opcode == OP_PVP_JOIN_ROOM) {
-      long roomNo =
-          packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : Math.max(1L, characterId);
-      overrides.put("RoomNumber", roomNo);
-      overrides.put("Result", "OK");
-      return;
-    }
-    overrides.put("Result", 0);
+    overrides.put("Result", 1);
   }
 
   private static void handlePartyAndRaid(
@@ -789,59 +865,50 @@ public final class P12SocialService {
       Packet packet,
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
+    if ("RaidSystem".equals(systemName) && org.jfzr.pvp.RaidInstanceService.supports(opcode)) {
+      org.jfzr.pvp.RaidInstanceService.handlePacket(
+          stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
+    if ("PartyMiniGameSystem".equals(systemName)
+        && org.jfzr.pvp.PartyMiniGameService.supports(opcode)) {
+      try {
+        org.jfzr.pvp.PartyMiniGameService.handlePacket(
+            stateDao, characterId, clientSession, packet, overrides);
+      } catch (P12WaveStateDao.BusinessRejectionException rejected) {
+        log.debug("[minigame] op=0x{} char={} rejected: {}", Integer.toHexString(opcode), characterId, rejected.getMessage());
+        overrides.put("Result", 1);
+      }
+      return;
+    }
     String account = clientSession.account() == null ? "Player" : clientSession.account();
     PartyRosterState prev = PARTY_ROSTERS.get(characterId);
-    int nextScore = prev == null ? 0 : prev.minigameScore();
-    if ("PartyMiniGameSystem".equals(systemName)) {
-      nextScore += 100;
-    }
+    int prevScore = prev == null ? 0 : prev.minigameScore();
     String partyId = prev == null ? "party-" + characterId : prev.partyId();
     String state = systemName + ":" + Integer.toHexString(opcode).toUpperCase();
     PartyRosterState roster =
-        new PartyRosterState(partyId, characterId, systemName, nextScore, state);
+        new PartyRosterState(partyId, characterId, systemName, prevScore, state);
     PARTY_ROSTERS.put(characterId, roster);
-    stateDao.upsertPartyRoster(
-        partyId, characterId, account, systemName, nextScore, state);
+    stateDao.upsertPartyRoster(partyId, characterId, account, systemName, prevScore, state);
     if (opcode == OP_PARTY_CREATE || opcode == OP_PARTY_MINIGAME_START) {
       stateDao.putPreference(characterId, "party_state", state);
-    }
-    if ("RaidSystem".equals(systemName)) {
-      overrides.put("RaidSerial", Math.max(1, characterId));
-      overrides.put("ConditionResult", 0);
-      overrides.put("PlayerId", account);
-      overrides.put("OidPlayer", (long) Math.max(1, characterId));
-      overrides.put("OidAccount", (long) Math.max(1, characterId));
-      overrides.put("ClassType", 1);
-      overrides.put("Level", 60L);
-      overrides.put("CurrentStep", 1L);
-      overrides.put("MemberState", 1);
     }
   }
 
   private static void handleRank(
-      int characterId, Session clientSession, Packet packet, Map<String, Object> overrides) {
-    String accountName = clientSession.account() == null ? "" : clientSession.account();
-    overrides.put("RankNumber", 1L);
-    overrides.put("Rank", 1L);
-    overrides.put("TotalRank", 1L);
-    overrides.put("PageIndex", 1L);
-    overrides.put("PageCount", 1L);
-    overrides.put("TotalCount", 1L);
-    overrides.put("MaxPage", 1L);
-    overrides.put("PlayerId", accountName);
-    overrides.put("PlayerName", accountName);
-    overrides.put("PlayerLevel", 60L);
-    overrides.put("Level", 60L);
-    overrides.put("Dps", 10000L);
-    overrides.put("Contribute", 10000L);
-    overrides.put("GuildName", "AetherGuild");
-    overrides.put("TotalRankCount", 1L);
-    overrides.put("OidPlayer", (long) Math.max(1, characterId));
-    if (packet.opcode() == OP_RANK_WORLD_BOSS_RESULT) {
-      overrides.put("Index", 1L);
-      overrides.put("HpPercent", 0L);
-      overrides.put("ClassType", 1);
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (org.jfzr.pvp.RankingPersistenceService.supports(packet.opcode())) {
+      org.jfzr.pvp.RankingPersistenceService.handlePacket(
+          stateDao, characterId, clientSession, packet, overrides);
+      return;
     }
+    overrides.put("TotalCount", 0L);
+    overrides.put("TotalRankCount", 0L);
+    overrides.put("ListCount", 0L);
   }
 
   private static TradeEscrowState withStatus(TradeEscrowState source, String newStatus) {
