@@ -82,10 +82,12 @@ public final class PhaseBStageReplayRegression {
   }
 
   private static String resolveResourceRoot() {
-    Path candidate = Path.of("E:/疾风之刃/Resource");
+    String explicit = System.getProperty("jfzr.test.resources");
+    Path candidate = Path.of(explicit == null ? "E:/疾风之刃/Resource" : explicit);
     if (Files.isDirectory(candidate.resolve("Common/Database/Stage"))) {
       return candidate.toString();
     }
+    if (explicit != null) throw new IllegalArgumentException("Missing stage resources: " + candidate);
     return Path.of("..", "..", "Resource").toAbsolutePath().normalize().toString();
   }
 
@@ -200,8 +202,10 @@ public final class PhaseBStageReplayRegression {
   }
 
   private static void copyStaticTables(Database target, List<String> tables, boolean copyRows) throws Exception {
-    Path srcPath = Path.of("E:/疾风之刃/kritika_test/ser/data/jfzr.db");
+    String explicit = System.getProperty("jfzr.test.staticDb");
+    Path srcPath = Path.of(explicit == null ? "E:/疾风之刃/kritika_test/ser/data/jfzr.db" : explicit);
     if (!Files.isRegularFile(srcPath)) {
+      if (explicit != null) throw new java.nio.file.NoSuchFileException(srcPath.toString());
       return;
     }
     String url = "jdbc:sqlite:" + srcPath.toUri().toASCIIString() + "?mode=ro&immutable=1";

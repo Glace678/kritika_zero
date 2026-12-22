@@ -19,8 +19,7 @@ import org.jfzr.data.sdb.SdbScalarOverrides;
 import org.jfzr.protocol.NpcClassifier;
 
 public final class PhaseBSdbDropRegression {
-  private static final String REAL_DB_URI =
-      "jdbc:sqlite:file:E:/疾风之刃/kritika_test/ser/data/jfzr.db?mode=ro&immutable=1";
+  private static final String STATIC_DB = "jfzr.test.staticDb";
 
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("phase_b_sdb_drop_");
@@ -317,12 +316,15 @@ public final class PhaseBSdbDropRegression {
   }
 
   private static void verifyRealStaticDbCategories(Path tempDir) throws Exception {
-    if (!Files.isRegularFile(Path.of("E:/疾风之刃/kritika_test/ser/data/jfzr.db"))) {
+    Path source = Path.of(System.getProperty(STATIC_DB, "E:/疾风之刃/kritika_test/ser/data/jfzr.db"));
+    if (!Files.isRegularFile(source)) {
+      if (System.getProperty(STATIC_DB) != null) throw new java.nio.file.NoSuchFileException(source.toString());
       System.out.println("  [SKIP] real static DB absent");
       return;
     }
     int checked = 0;
-    try (Connection ro = DriverManager.getConnection(REAL_DB_URI);
+    try (Connection ro = DriverManager.getConnection(
+            "jdbc:sqlite:" + source.toUri().toASCIIString() + "?mode=ro&immutable=1");
         Statement st = ro.createStatement();
         ResultSet rs =
             st.executeQuery(

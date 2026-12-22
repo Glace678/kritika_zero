@@ -209,16 +209,21 @@ public final class Phase9RoundTwoRegression {
     send(0xE6AA, k);
     send(0x389B, 0);
     check(scalar("SELECT saved FROM p9_force") == OpcodeHash.hash("Force01_LOW"), "save force");
-    send(0x848B, "Plant_Drogon_Egg");
+    String plant = "Plant_Drogon_Egg";
+    game.sow(plant);
+    send(0x848B, plant);
     send(0xB4D4, List.of(new Phase9Wire.Trace(3, 7, 1)), 0);
     timer.sec += 90000;
     send(0xF077, 0, 0, 0);
     timer.sec += 61;
     send(0x4C03, 0);
     send(0xFCA0, 1);
-    send(0x848B, "Plant_Drogon_Egg");
+    game.sow(plant);
+    send(0x848B, plant);
     send(0x0C24, 0);
-    send(0x848B, "Plant_Drogon_Egg");
+    check(scalar("SELECT count(*) FROM p9_garden WHERE owner=1 AND slot=0") == 1,
+        "dismissing a plant must not uproot it");
+    send(0x848B, plant);
     send(0xC84E, 0);
     check(scalar("SELECT count(*) FROM p9_garden") == 0, "garden");
     send(0xCCEF, 1, 0, 0);

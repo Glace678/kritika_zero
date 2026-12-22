@@ -1482,9 +1482,10 @@ public class RecoveryRegression {
         "INSERT INTO character_quest(character_id,quest_id,state) VALUES(1,'fixture','ACCEPTED')");
     var dao = new org.jfzr.data.dao.QuestDao(db);
     var put =
-        dao.getClass()
+        Class.forName("org.jfzr.data.dao.QuestObjectiveStore")
             .getDeclaredMethod(
                 "insertObjectives",
+                org.jfzr.data.dao.QuestDao.class,
                 java.sql.Connection.class,
                 long.class,
                 String.class,
@@ -1492,10 +1493,11 @@ public class RecoveryRegression {
                 boolean.class);
     put.setAccessible(true);
     var valid = List.of(new org.jfzr.data.dao.QuestDao.Objective("kills", "a", 3, 3, "stage"));
-    put.invoke(dao, connection, 1L, "fixture", valid, false);
-    put.invoke(dao, connection, 1L, "fixture", valid, false);
+    put.invoke(null, dao, connection, 1L, "fixture", valid, false);
+    put.invoke(null, dao, connection, 1L, "fixture", valid, false);
     try {
       put.invoke(
+          null,
           dao,
           connection,
           1L,
@@ -1530,7 +1532,7 @@ public class RecoveryRegression {
             + "VALUES(11,1,0,0,'fixture-gear',10,1,1,11),(12,1,1,0,'fixture-gear',10,1,0,12)");
     sql.execute("INSERT INTO p3_worn(character_id,instance) VALUES(1,11)");
     var gear =
-        org.jfzr.data.dao.EquipmentDao.class.getDeclaredMethod(
+        Class.forName("org.jfzr.data.dao.EquipmentInstances").getDeclaredMethod(
             "replacementInstance",
             java.sql.Connection.class,
             long.class,
