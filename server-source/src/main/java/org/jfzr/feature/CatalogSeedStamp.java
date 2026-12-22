@@ -37,40 +37,42 @@ final class CatalogSeedStamp {
 
   static String sourceDigest(String root) throws Exception {
     var digest = MessageDigest.getInstance("SHA-256");
-    if (root != null && !root.isBlank()) {
-      Path db = Path.of(root).resolve("Common/Database");
-      var paths = new ArrayList<Path>();
-      if (Files.isDirectory(db)) {
-        try (var children = Files.list(db)) {
-          children
-              .filter(Files::isRegularFile)
-              .filter(CatalogSeedStamp::catalogSource)
-              .forEach(paths::add);
-        }
-        for (String directory : List.of("Item", "CashOption", "CashOptionTable")) {
-          if (!Files.isDirectory(db.resolve(directory))) {
-            continue;
-          }
-
-          try (var children = Files.walk(db.resolve(directory))) {
-            children
-                .filter(Files::isRegularFile)
-                .filter(
-                    path ->
-                        path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml"))
-                .forEach(paths::add);
-          }
-        }
-      }
-
-      paths.sort(Comparator.comparing(inputPath -> portable(db.relativize(inputPath))));
-      for (Path source : paths) {
-        field(digest, portable(db.relativize(source)));
-        field(digest, Long.toString(Files.size(source)));
-        field(digest, Long.toString(Files.getLastModifiedTime(source).toMillis()));
-      }
+    if (root == null || root.isBlank()) {
+      return HexFormat.of().formatHex(digest.digest());
+    }
+    Path database = Path.of(root).resolve("Common/Database");
+    for (Path source : catalogSources(database)) {
+      field(digest, portable(database.relativize(source)));
+      field(digest, Long.toString(Files.size(source)));
+      field(digest, Long.toString(Files.getLastModifiedTime(source).toMillis()));
     }
     return HexFormat.of().formatHex(digest.digest());
+  }
+
+  private static List<Path> catalogSources(Path database) throws java.io.IOException {
+    var paths = new ArrayList<Path>();
+    if (!Files.isDirectory(database)) {
+      return paths;
+    }
+    try (var children = Files.list(database)) {
+      children.filter(Files::isRegularFile).filter(CatalogSeedStamp::catalogSource).forEach(paths::add);
+    }
+    for (String directory : List.of("Item", "CashOption", "CashOptionTable")) {
+      appendXmlFiles(database.resolve(directory), paths);
+    }
+    paths.sort(Comparator.comparing(path -> portable(database.relativize(path))));
+    return paths;
+  }
+
+  private static void appendXmlFiles(Path directory, List<Path> paths) throws java.io.IOException {
+    if (!Files.isDirectory(directory)) {
+      return;
+    }
+    try (var children = Files.walk(directory)) {
+      children.filter(Files::isRegularFile)
+          .filter(path -> path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml"))
+          .forEach(paths::add);
+    }
   }
 
   private static String portable(Path relative) {
@@ -141,11 +143,18 @@ final class CatalogSeedStamp {
         connection.prepareStatement(
             "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?")) {
       for (String table : TABLES) {
-        for (String verb : VERBS) {
-          if (!triggerExists(findSqliteMaster, trigger(table, verb))) {
-            return false;
-          }
+        if (!tableTriggersPresent(findSqliteMaster, table)) {
+          return false;
         }
+      }
+    }
+    return true;
+  }
+
+  private static boolean tableTriggersPresent(PreparedStatement findTrigger, String table) throws Exception {
+    for (String verb : VERBS) {
+      if (!triggerExists(findTrigger, trigger(table, verb))) {
+        return false;
       }
     }
     return true;

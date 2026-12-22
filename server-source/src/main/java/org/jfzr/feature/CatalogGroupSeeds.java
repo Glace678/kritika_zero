@@ -10,6 +10,40 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 
 final class CatalogGroupSeeds {
+  private static final String[][] SHOP_CATEGORIES = {
+    {"1", "NONE"},
+    {"2", "HEAD"},
+    {"3", "FACE"},
+    {"4", "TOP"},
+    {"5", "BOTTOM"},
+    {"6", "HANDS"},
+    {"7", "SHOES"},
+    {"8", "UPPERACC"},
+    {"9", "BACK"},
+    {"10", "LOWER"},
+    {"11", "ASSORTED"},
+    {"12", "ACC"},
+    {"101", "UNTRADABLE"},
+    {"102", "CONSUME"},
+    {"103", "CONSUME_RANDOM"},
+    {"104", "CONSUME_ENHANCE"},
+    {"105", "CONSUME_COMBAT"},
+    {"106", "CONSUME_TIMELIMIT"},
+    {"107", "CONSUME_TITLE"},
+    {"108", "CONSUME_ADMISSION"},
+    {"201", "CONSUME_ETC"},
+    {"202", "PACKAGE"},
+    {"203", "PACKAGE_LIMIT"},
+    {"301", "MEMBERSHIP"},
+    {"401", "EVENT"},
+    {"501", "PET"},
+    {"502", "PET_MATERIAL"},
+    {"503", "PET_CONSUME"},
+    {"504", "PET_EQUIPMENT"},
+    {"601", "SMARTOFFER"},
+    {"701", "CARD"}
+  };
+
   private CatalogGroupSeeds() {}
 
   static void applyGenericCategory(Connection connection) throws Exception {
@@ -52,47 +86,13 @@ final class CatalogGroupSeeds {
       statement.executeUpdate(
           "CREATE TABLE IF NOT EXISTS cash_shop_category(id INTEGER PRIMARY KEY, name TEXT NOT NULL"
               + " UNIQUE)");
-      String[][] stringArray =
-          new String[][] {
-            {"1", "NONE"},
-            {"2", "HEAD"},
-            {"3", "FACE"},
-            {"4", "TOP"},
-            {"5", "BOTTOM"},
-            {"6", "HANDS"},
-            {"7", "SHOES"},
-            {"8", "UPPERACC"},
-            {"9", "BACK"},
-            {"10", "LOWER"},
-            {"11", "ASSORTED"},
-            {"12", "ACC"},
-            {"101", "UNTRADABLE"},
-            {"102", "CONSUME"},
-            {"103", "CONSUME_RANDOM"},
-            {"104", "CONSUME_ENHANCE"},
-            {"105", "CONSUME_COMBAT"},
-            {"106", "CONSUME_TIMELIMIT"},
-            {"107", "CONSUME_TITLE"},
-            {"108", "CONSUME_ADMISSION"},
-            {"201", "CONSUME_ETC"},
-            {"202", "PACKAGE"},
-            {"203", "PACKAGE_LIMIT"},
-            {"301", "MEMBERSHIP"},
-            {"401", "EVENT"},
-            {"501", "PET"},
-            {"502", "PET_MATERIAL"},
-            {"503", "PET_CONSUME"},
-            {"504", "PET_EQUIPMENT"},
-            {"601", "SMARTOFFER"},
-            {"701", "CARD"}
-          };
       statement.executeUpdate("UPDATE cash_shop_category SET name='PET' WHERE id=501");
       statement.executeUpdate(
           "UPDATE cash_shop_category SET name='MEMBERSHIP' WHERE id=301");
       statement.executeUpdate("DELETE FROM cash_shop_category WHERE id=257");
       int changedRows = 0;
 
-      for (String[] parts : stringArray) {
+      for (String[] parts : SHOP_CATEGORIES) {
         changedRows +=
             statement.executeUpdate(
                 "INSERT OR IGNORE INTO cash_shop_category(id,name) VALUES("

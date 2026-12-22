@@ -38,56 +38,64 @@ final class FeatureStorageLayout {
 
   static void createTables(Connection connection) throws Exception {
     try (Statement statement = connection.createStatement()) {
-      statement.executeUpdate(
-          "CREATE TABLE IF NOT EXISTS cash_product(id INTEGER PRIMARY KEY AUTOINCREMENT,product_id"
-              + " TEXT NOT NULL UNIQUE,source TEXT NOT NULL DEFAULT"
-              + " 'CashOptionTable',cash_option_id TEXT,item_row_id INTEGER NOT NULL,item_id"
-              + " TEXT,category TEXT NOT NULL DEFAULT 'AVATAR',sub_category TEXT NOT NULL DEFAULT"
-              + " '',price_point INTEGER NOT NULL DEFAULT 1,on_shelf INTEGER NOT NULL DEFAULT"
-              + " 1,purchase_limit INTEGER NOT NULL DEFAULT 0,featured INTEGER NOT NULL DEFAULT"
-              + " 0,memo TEXT DEFAULT '',sort INTEGER NOT NULL DEFAULT 0)");
-      statement.executeUpdate(
-          "CREATE INDEX IF NOT EXISTS idx_cash_product_cat ON cash_product(category, sub_category,"
-              + " on_shelf)");
-      statement.executeUpdate(
-          "CREATE TABLE IF NOT EXISTS character_cash_storage(id INTEGER PRIMARY KEY"
-              + " AUTOINCREMENT,character_id INTEGER NOT NULL,item_row_id INTEGER NOT NULL,item_id"
-              + " TEXT,product_id TEXT,status TEXT NOT NULL DEFAULT 'STORED',purchased_at TEXT"
-              + " DEFAULT CURRENT_TIMESTAMP,claimed_at TEXT,tab TEXT NOT NULL DEFAULT"
-              + " 'PURCHASE',slot_index INTEGER NOT NULL DEFAULT -1,stack_count INTEGER NOT NULL"
-              + " DEFAULT 1)");
-      statement.executeUpdate(
-          "CREATE INDEX IF NOT EXISTS idx_cash_storage_char ON character_cash_storage(character_id,"
-              + " status)");
-      statement.executeUpdate(
-          "CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER PRIMARY KEY,vip_point INTEGER"
-              + " NOT NULL DEFAULT 0,vip_step INTEGER NOT NULL DEFAULT 1,last_daily_grant"
-              + " TEXT,membership_expire TEXT,updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
-      statement.executeUpdate(
-          "CREATE TABLE IF NOT EXISTS character_vip_reward(character_id INTEGER NOT NULL,step"
-              + " INTEGER NOT NULL,granted_at TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY"
-              + " KEY(character_id, step))");
-      statement.executeUpdate(
-          "CREATE TABLE IF NOT EXISTS cash_purchase_log(id INTEGER PRIMARY KEY"
-              + " AUTOINCREMENT,account_id INTEGER, character_id INTEGER,product_id TEXT,"
-              + " price_point INTEGER, cash_point_after INTEGER,result TEXT, at TEXT DEFAULT"
-              + " CURRENT_TIMESTAMP)");
-      statement.executeUpdate(
-          "CREATE INDEX IF NOT EXISTS idx_receipt_role_product ON"
-              + " cash_purchase_log(character_id,product_id,result)");
-      statement.executeUpdate(
-          "CREATE INDEX IF NOT EXISTS idx_receipt_account_product ON"
-              + " cash_purchase_log(account_id,product_id,result)");
-      statement.executeUpdate(
-          "CREATE TABLE IF NOT EXISTS feature_state(k TEXT PRIMARY KEY, v TEXT)");
-      statement.executeUpdate(
-          "CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER PRIMARY KEY, tier TEXT NOT NULL,"
-              + " sub INTEGER NOT NULL,min_point INTEGER NOT NULL)");
-      statement.executeUpdate(
-          "CREATE TABLE IF NOT EXISTS cash_point_reset(account_id INTEGER PRIMARY KEY, old_point"
-              + " INTEGER,at TEXT DEFAULT CURRENT_TIMESTAMP)");
-      createInventoryTabMap(statement);
+      createProductStorage(statement);
+      createAccountFeatures(statement);
     }
+  }
+
+  private static void createProductStorage(Statement statement) throws Exception {
+    statement.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS cash_product(id INTEGER PRIMARY KEY AUTOINCREMENT,product_id"
+            + " TEXT NOT NULL UNIQUE,source TEXT NOT NULL DEFAULT"
+            + " 'CashOptionTable',cash_option_id TEXT,item_row_id INTEGER NOT NULL,item_id"
+            + " TEXT,category TEXT NOT NULL DEFAULT 'AVATAR',sub_category TEXT NOT NULL DEFAULT"
+            + " '',price_point INTEGER NOT NULL DEFAULT 1,on_shelf INTEGER NOT NULL DEFAULT"
+            + " 1,purchase_limit INTEGER NOT NULL DEFAULT 0,featured INTEGER NOT NULL DEFAULT"
+            + " 0,memo TEXT DEFAULT '',sort INTEGER NOT NULL DEFAULT 0)");
+    statement.executeUpdate(
+        "CREATE INDEX IF NOT EXISTS idx_cash_product_cat ON cash_product(category, sub_category,"
+            + " on_shelf)");
+    statement.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS character_cash_storage(id INTEGER PRIMARY KEY"
+            + " AUTOINCREMENT,character_id INTEGER NOT NULL,item_row_id INTEGER NOT NULL,item_id"
+            + " TEXT,product_id TEXT,status TEXT NOT NULL DEFAULT 'STORED',purchased_at TEXT"
+            + " DEFAULT CURRENT_TIMESTAMP,claimed_at TEXT,tab TEXT NOT NULL DEFAULT"
+            + " 'PURCHASE',slot_index INTEGER NOT NULL DEFAULT -1,stack_count INTEGER NOT NULL"
+            + " DEFAULT 1)");
+    statement.executeUpdate(
+        "CREATE INDEX IF NOT EXISTS idx_cash_storage_char ON character_cash_storage(character_id,"
+            + " status)");
+  }
+
+  private static void createAccountFeatures(Statement statement) throws Exception {
+    statement.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER PRIMARY KEY,vip_point INTEGER"
+            + " NOT NULL DEFAULT 0,vip_step INTEGER NOT NULL DEFAULT 1,last_daily_grant"
+            + " TEXT,membership_expire TEXT,updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+    statement.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS character_vip_reward(character_id INTEGER NOT NULL,step"
+            + " INTEGER NOT NULL,granted_at TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY"
+            + " KEY(character_id, step))");
+    statement.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS cash_purchase_log(id INTEGER PRIMARY KEY"
+            + " AUTOINCREMENT,account_id INTEGER, character_id INTEGER,product_id TEXT,"
+            + " price_point INTEGER, cash_point_after INTEGER,result TEXT, at TEXT DEFAULT"
+            + " CURRENT_TIMESTAMP)");
+    statement.executeUpdate(
+        "CREATE INDEX IF NOT EXISTS idx_receipt_role_product ON"
+            + " cash_purchase_log(character_id,product_id,result)");
+    statement.executeUpdate(
+        "CREATE INDEX IF NOT EXISTS idx_receipt_account_product ON"
+            + " cash_purchase_log(account_id,product_id,result)");
+    statement.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS feature_state(k TEXT PRIMARY KEY, v TEXT)");
+    statement.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER PRIMARY KEY, tier TEXT NOT NULL,"
+            + " sub INTEGER NOT NULL,min_point INTEGER NOT NULL)");
+    statement.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS cash_point_reset(account_id INTEGER PRIMARY KEY, old_point"
+            + " INTEGER,at TEXT DEFAULT CURRENT_TIMESTAMP)");
+    createInventoryTabMap(statement);
   }
 
   static void addColumns(Connection connection) throws Exception {
