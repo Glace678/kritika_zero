@@ -6,7 +6,6 @@
 package org.jfzr.feature;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import org.jfzr.data.Database;
@@ -133,37 +132,25 @@ public final class FeatureSchema {
     }
   }
 
-  private static void seedVipRules(Connection connection) throws Exception {
-    String[][] stringArray =
-        new String[][] {
-          {"1", "BRONZE", "1", "0"},
-          {"2", "BRONZE", "2", "30"},
-          {"3", "BRONZE", "3", "100"},
-          {"4", "SILVER", "1", "200"},
-          {"5", "SILVER", "2", "450"},
-          {"6", "SILVER", "3", "800"},
-          {"7", "GOLD", "1", "1200"},
-          {"8", "GOLD", "2", "1700"},
-          {"9", "GOLD", "3", "2250"},
-          {"10", "DIAMOND", "1", "2800"},
-          {"11", "DIAMOND", "2", "3650"},
-          {"12", "DIAMOND", "3", "4200"},
-          {"13", "MASTER", "1", "4800"},
-          {"14", "BARON", "1", "5400"}
-        };
-
-    try (PreparedStatement insertVipLevelRule =
-        connection.prepareStatement(
-            "INSERT OR REPLACE INTO vip_level_rule(level, tier, sub, min_point) VALUES(?,?,?,?)")) {
-      for (String[] parts : stringArray) {
-        insertVipLevelRule.setInt(1, Integer.parseInt(parts[0]));
-        insertVipLevelRule.setString(2, parts[1]);
-        insertVipLevelRule.setInt(3, Integer.parseInt(parts[2]));
-        insertVipLevelRule.setInt(4, Integer.parseInt(parts[3]));
-        insertVipLevelRule.addBatch();
-      }
-
-      insertVipLevelRule.executeBatch();
+  // The baseline has no triggers on this catalog. Preserve row IDs and skip identical rows.
+  static int seedVipRules(Connection connection) throws java.sql.SQLException {
+    String sql = """
+        INSERT INTO vip_level_rule(level, tier, sub, min_point) VALUES
+          (1, 'BRONZE', 1, 0), (2, 'BRONZE', 2, 30), (3, 'BRONZE', 3, 100),
+          (4, 'SILVER', 1, 200), (5, 'SILVER', 2, 450), (6, 'SILVER', 3, 800),
+          (7, 'GOLD', 1, 1200), (8, 'GOLD', 2, 1700), (9, 'GOLD', 3, 2250),
+          (10, 'DIAMOND', 1, 2800), (11, 'DIAMOND', 2, 3650), (12, 'DIAMOND', 3, 4200),
+          (13, 'MASTER', 1, 4800), (14, 'BARON', 1, 5400)
+        ON CONFLICT(level) DO UPDATE SET
+          tier = excluded.tier,
+          sub = excluded.sub,
+          min_point = excluded.min_point
+        WHERE vip_level_rule.tier IS NOT excluded.tier
+           OR vip_level_rule.sub IS NOT excluded.sub
+           OR vip_level_rule.min_point IS NOT excluded.min_point
+        """;
+    try (var statement = connection.createStatement()) {
+      return statement.executeUpdate(sql);
     }
   }
 
