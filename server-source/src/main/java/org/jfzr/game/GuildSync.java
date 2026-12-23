@@ -7,7 +7,6 @@ package org.jfzr.game;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
@@ -363,14 +362,7 @@ public final class GuildSync {
   }
 
   public static Map<String, Object> m(Object... arguments) {
-    if ((arguments.length & 1) != 0) {
-      throw new IllegalArgumentException("Guild fields must be name/value pairs");
-    }
-    var orderedLookup = new LinkedHashMap<String, Object>();
-    for (int index = 0; index < arguments.length; index += 2) {
-      orderedLookup.put((String) arguments[index], arguments[index + 1]);
-    }
-    return orderedLookup;
+    return GameFields.ordered(arguments);
   }
 
   static void send(GameContext context, Session recipient, int opcode, Map<String, Object> fields) {
