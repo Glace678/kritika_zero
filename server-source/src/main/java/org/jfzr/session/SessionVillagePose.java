@@ -1,0 +1,171 @@
+// Village pose, return reports and scene publication flags.
+// Updated on the owning game session event loop; field visibility semantics are unchanged.
+package org.jfzr.session;
+
+import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.protocol.RoleBusinessFrames;
+
+final class SessionVillagePose {
+  private volatile int playerSerial;
+  private volatile float[] scenePosition;
+  private volatile float[] sceneDirection;
+  private volatile StageLicenseDao.ReturnPoint pendingVillageReturn;
+  private volatile StageLicenseDao.ReturnPoint latestVillageReport;
+  private volatile StageLicenseDao.ReturnPoint previousVillageReport;
+  private volatile StageLicenseDao.ReturnPoint gateReturnPoint;
+  private volatile StageLicenseDao.ReturnPoint gateTriggerReport;
+  private volatile boolean villageGateEntered;
+  private volatile RoleBusinessFrames.Scene sceneIdentity;
+  private volatile boolean identityFrameSent;
+  private volatile boolean enter151Pending;
+  private volatile boolean villageEntry;
+  private volatile boolean villageASent;
+  private volatile boolean villageCSent;
+
+  StageLicenseDao.ReturnPoint pendingVillageReturn() {
+    return this.pendingVillageReturn;
+  }
+
+  void pendingVillageReturn(StageLicenseDao.ReturnPoint inputPendingVillageReturn) {
+    this.pendingVillageReturn = inputPendingVillageReturn;
+  }
+
+  boolean villageGateEntered() {
+    return this.villageGateEntered;
+  }
+
+  StageLicenseDao.ReturnPoint gateReturnPoint() {
+    return this.gateReturnPoint;
+  }
+
+  void recordVillagePosition(StageLicenseDao.ReturnPoint inputLatestVillageReport) {
+    StageLicenseDao.ReturnPoint returnPoint = this.latestVillageReport;
+    if (returnPoint != null
+        && returnPoint.characterId() == inputLatestVillageReport.characterId()
+        && returnPoint.village().equals(inputLatestVillageReport.village())
+        && returnPoint.sector().equals(inputLatestVillageReport.sector())) {
+      if (returnPoint.equals(inputLatestVillageReport)) {
+        return;
+      }
+
+      this.previousVillageReport = returnPoint;
+    } else {
+      this.clearVillagePositionReports();
+    }
+
+    this.latestVillageReport = inputLatestVillageReport;
+  }
+
+  void captureVillageGateReturn() {
+    if (!this.villageGateEntered || this.gateTriggerReport != this.latestVillageReport) {
+      this.gateReturnPoint = this.previousVillageReport;
+      this.gateTriggerReport = this.latestVillageReport;
+      this.villageGateEntered = true;
+    }
+  }
+
+  void clearVillagePositionReports() {
+    this.latestVillageReport = null;
+    this.previousVillageReport = null;
+    this.gateReturnPoint = null;
+    this.gateTriggerReport = null;
+    this.villageGateEntered = false;
+  }
+
+  RoleBusinessFrames.Scene sceneIdentity() {
+    return this.sceneIdentity;
+  }
+
+  void sceneIdentity(RoleBusinessFrames.Scene inputSceneIdentity) {
+    this.sceneIdentity = inputSceneIdentity;
+    this.clearVillagePositionReports();
+    if (inputSceneIdentity != null) {
+      this.scenePosition(
+          new float[] {inputSceneIdentity.x(), inputSceneIdentity.y(), inputSceneIdentity.z()});
+      this.sceneDirection(
+          new float[] {inputSceneIdentity.dx(), inputSceneIdentity.dy(), inputSceneIdentity.dz()});
+    }
+  }
+
+  float[] scenePosition() {
+    float[] positionCopy = this.scenePosition;
+    return positionCopy == null ? null : (float[]) positionCopy.clone();
+  }
+
+  void scenePosition(float[] coordinates) {
+    this.scenePosition = sceneVector(coordinates);
+  }
+
+  float[] sceneDirection() {
+    float[] directionCopy = this.sceneDirection;
+    return directionCopy == null ? null : (float[]) directionCopy.clone();
+  }
+
+  void sceneDirection(float[] direction) {
+    this.sceneDirection = sceneVector(direction);
+  }
+
+  private static float[] sceneVector(float[] components) {
+    if (components == null) {
+      return null;
+    } else if (components.length != 3) {
+      throw new IllegalArgumentException("Scene vector requires three coordinates");
+    } else {
+      for (float component : components) {
+        if (!Float.isFinite(component)) {
+          throw new IllegalArgumentException("Nonfinite scene coordinate");
+        }
+      }
+
+      return (float[]) components.clone();
+    }
+  }
+
+  int playerSerial() {
+    return this.playerSerial;
+  }
+
+  void playerSerial(int inputPlayerSerial) {
+    this.playerSerial = inputPlayerSerial;
+  }
+
+  boolean enter151Pending() {
+    return this.enter151Pending;
+  }
+
+  void enter151Pending(boolean inputEnter151Pending) {
+    this.enter151Pending = inputEnter151Pending;
+  }
+
+  boolean villageEntry() {
+    return this.villageEntry;
+  }
+
+  void villageEntry(boolean inputVillageEntry) {
+    this.villageEntry = inputVillageEntry;
+  }
+
+  boolean villageASent() {
+    return this.villageASent;
+  }
+
+  void villageASent(boolean inputVillageASent) {
+    this.villageASent = inputVillageASent;
+  }
+
+  boolean villageCSent() {
+    return this.villageCSent;
+  }
+
+  void villageCSent(boolean inputVillageCSent) {
+    this.villageCSent = inputVillageCSent;
+  }
+
+  boolean identityFrameSent() {
+    return this.identityFrameSent;
+  }
+
+  void identityFrameSent(boolean inputIdentityFrameSent) {
+    this.identityFrameSent = inputIdentityFrameSent;
+  }
+}
