@@ -4,7 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整阶段阈值或前摇时长后须重跑 PhaseCCombatAiRegression。
 package org.jfzr.combat.ai;
 
-import java.util.Map;
+import java.util.function.Predicate;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
 
 /**
@@ -148,11 +148,11 @@ public final class MonsterAiBrain {
   }
 
   public void setHp(double newHp, double newMaxHp, long nowMs) {
-    if (!Double.isFinite(newMaxHp) || newMaxHp <= 0.0) {
+    if (isDead() || !Double.isFinite(newHp) || !Double.isFinite(newMaxHp) || newMaxHp <= 0.0) {
       return;
     }
     this.maxHp = newMaxHp;
-    this.hp = Math.clamp(Double.isFinite(newHp) ? newHp : 0.0, 0.0, newMaxHp);
+    this.hp = Math.clamp(newHp, 0.0, newMaxHp);
     if (this.hp <= 0.0) {
       transition(State.DEAD, nowMs);
       return;
@@ -191,6 +191,11 @@ public final class MonsterAiBrain {
   }
 
   public AiEvent tick(long nowMs, double targetX, double targetZ, boolean targetAlive) {
+    return tick(nowMs, targetX, targetZ, targetAlive, actor -> true);
+  }
+
+  AiEvent tick(long nowMs, double targetX, double targetZ, boolean targetAlive,
+      Predicate<MonsterAiBrain> reserveWindup) {
     if (state == State.DEAD) {
       return null;
     }
@@ -205,7 +210,7 @@ public final class MonsterAiBrain {
       case IDLE -> tickIdle(nowMs, elapsed, dist, hasTarget);
       case PATROL -> tickPatrol(nowMs, elapsed, dtSec, dist, hasTarget);
       case AGGRO -> tickAggro(nowMs, elapsed, hasTarget);
-      case APPROACH -> tickApproach(nowMs, dtSec, dx, dz, dist, hasTarget);
+      case APPROACH -> tickApproach(nowMs, dtSec, dx, dz, dist, hasTarget, reserveWindup);
       case TELEGRAPH -> tickTelegraph(nowMs, elapsed, dx, dz, dist, hasTarget);
       case ATTACK -> tickAttack(nowMs, elapsed, dist, hasTarget);
       case COMBO -> tickCombo(nowMs, elapsed, dx, dz, dist, hasTarget);
@@ -252,17 +257,18 @@ public final class MonsterAiBrain {
   }
 
   private AiEvent tickApproach(
-      long nowMs, double dtSec, double dx, double dz, double dist, boolean hasTarget) {
+      long nowMs, double dtSec, double dx, double dz, double dist, boolean hasTarget,
+      Predicate<MonsterAiBrain> reserveWindup) {
     if (!hasTarget || dist > profile.aggroRange() * 1.4) {
       return transition(State.IDLE, nowMs);
     }
     face(dx, dz);
     if (profile.tier() != Tier.NORMAL && dist < profile.preferredRange() * 0.55) {
       moveToward(-dx, -dz, profile.moveSpeed() * 0.65, dtSec);
-      return startTelegraph(nowMs);
+      return reserveWindup.test(this) ? startTelegraph(nowMs) : null;
     }
     if (dist <= profile.attackRange()) {
-      return startTelegraph(nowMs);
+      return reserveWindup.test(this) ? startTelegraph(nowMs) : null;
     }
     moveToward(dx, dz, profile.moveSpeed(), dtSec);
     return null;
@@ -407,16 +413,7 @@ public final class MonsterAiBrain {
   }
 
   public P12ConditionalS2cCodec.ActionSyncData toActionSyncData(int actionSerial, float nowSec) {
-    Map<String, String> params =
-        currentSkillId.isEmpty()
-            ? Map.of("AiState", state.name(), "Phase", Integer.toString(phase))
-            : Map.of("AiState", state.name(), "Phase", Integer.toString(phase), "Skill", currentSkillId);
-    short dx16 = (short) Math.round(Math.clamp(dirX, -1.0, 1.0) * 1000.0);
-    short dz16 = (short) Math.round(Math.clamp(dirZ, -1.0, 1.0) * 1000.0);
-    return new P12ConditionalS2cCodec.ActionSyncData(
-        serial, actionSerial, state.ordinal() + 1, true, params,
-        (float) posX, 0.0F, (float) posZ, dx16, dz16, dx16, dz16,
-        nowSec, 0, Math.max(0, actionSerial - 1), 0.0F, false, 0, (short) 0, false);
+    return MonsterAiOutbox.snapshot(this, actionSerial, nowSec);
   }
 
   public int serial() { return serial; }

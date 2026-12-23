@@ -5,6 +5,7 @@
 package org.jfzr.combat.ai;
 
 import java.util.ArrayDeque;
+import java.util.Map;
 import java.util.function.Consumer;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.Packet;
@@ -67,5 +68,20 @@ final class MonsterAiOutbox {
       draining = false;
     }
     return item;
+  }
+
+  static P12ConditionalS2cCodec.ActionSyncData snapshot(
+      MonsterAiBrain brain, int actionSerial, float nowSec) {
+    Map<String, String> params =
+        brain.currentSkillId().isEmpty()
+            ? Map.of("AiState", brain.state().name(), "Phase", Integer.toString(brain.phase()))
+            : Map.of("AiState", brain.state().name(), "Phase", Integer.toString(brain.phase()),
+                "Skill", brain.currentSkillId());
+    short dx16 = (short) Math.round(Math.clamp(brain.dirX(), -1.0, 1.0) * 1000.0);
+    short dz16 = (short) Math.round(Math.clamp(brain.dirZ(), -1.0, 1.0) * 1000.0);
+    return new P12ConditionalS2cCodec.ActionSyncData(
+        brain.serial(), actionSerial, brain.state().ordinal() + 1, true, params,
+        (float) brain.posX(), 0.0F, (float) brain.posZ(), dx16, dz16, dx16, dz16,
+        nowSec, 0, Math.max(0, actionSerial - 1), 0.0F, false, 0, (short) 0, false);
   }
 }

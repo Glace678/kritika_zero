@@ -7,7 +7,10 @@ package org.jfzr.combat.ai;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.function.Predicate;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -38,7 +41,11 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private final int threadCount;
   private final Supplier<TargetSnapshot> targetSupplier;
   private final MonsterAiOutbox outbox;
-  private final ConcurrentHashMap<Integer, MonsterAiBrain> brains = new ConcurrentHashMap<>();
+  private final ConcurrentSkipListMap<Integer, MonsterAiBrain> brains = new ConcurrentSkipListMap<>();
+  private static final int MAX_ATTACKERS = 4;
+  private final Set<MonsterAiBrain> attackers = new HashSet<>();
+  private final Predicate<MonsterAiBrain> windup = this::reserveWindup;
+  private volatile int lastGranted;
   private final AtomicInteger threadSeq = new AtomicInteger(1);
   private final AtomicBoolean running = new AtomicBoolean(false);
   private volatile ScheduledExecutorService executor;
@@ -114,11 +121,16 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (brain == null) {
       return;
     }
-    brains.put(brain.serial(), brain);
+    var previous = brains.put(brain.serial(), brain);
+    if (previous != null && previous != brain) {
+      freeWindup(previous);
+    }
   }
 
   public MonsterAiBrain unregister(int serial) {
-    return brains.remove(serial);
+    var removed = brains.remove(serial);
+    freeWindup(removed);
+    return removed;
   }
 
   public MonsterAiBrain brain(int serial) {
@@ -130,7 +142,10 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   public void clear() {
-    brains.clear();
+    synchronized (attackers) {
+      brains.clear();
+      attackers.clear();
+    }
   }
 
   public List<MonsterAiBrain.AiEvent> tickOnce(long nowMs) {
@@ -140,15 +155,44 @@ public final class MonsterAiScheduler implements AutoCloseable {
     TargetSnapshot provided = targetSupplier.get();
     TargetSnapshot target = provided == null ? TargetSnapshot.NONE : provided;
     Function<MonsterAiBrain, MonsterAiBrain.AiEvent> tick =
-        brain -> brain.tick(nowMs, target.x(), target.z(), target.alive());
+        brain -> brain.tick(nowMs, target.x(), target.z(), target.alive(), windup);
     List<MonsterAiBrain.AiEvent> events = new ArrayList<>();
-    for (MonsterAiBrain brain : brains.values()) {
+    int cursor = lastGranted;
+    tickGroup(brains.tailMap(cursor, false).values(), nowMs, tick, events);
+    tickGroup(brains.headMap(cursor, true).values(), nowMs, tick, events);
+    return List.copyOf(events);
+  }
+
+  private void tickGroup(Collection<MonsterAiBrain> group, long nowMs,
+      Function<MonsterAiBrain, MonsterAiBrain.AiEvent> tick, List<MonsterAiBrain.AiEvent> events) {
+    for (MonsterAiBrain brain : group) {
       var event = change(brain, nowMs, tick);
       if (event != null) {
         events.add(event);
       }
     }
-    return List.copyOf(events);
+  }
+
+  private boolean reserveWindup(MonsterAiBrain brain) {
+    synchronized (attackers) {
+      if (brains.get(brain.serial()) != brain || attackers.size() >= MAX_ATTACKERS) {
+        return false;
+      }
+      attackers.add(brain);
+      lastGranted = brain.serial();
+      return true;
+    }
+  }
+
+  private void freeWindup(MonsterAiBrain brain) {
+    synchronized (attackers) {
+      attackers.remove(brain);
+    }
+  }
+
+  private static boolean activeAttack(MonsterAiBrain.State state) {
+    return state == MonsterAiBrain.State.TELEGRAPH || state == MonsterAiBrain.State.ATTACK
+        || state == MonsterAiBrain.State.COMBO;
   }
 
   public MonsterAiBrain.AiEvent applyDamage(int serial, double amount, long nowMs) {
@@ -166,7 +210,13 @@ public final class MonsterAiScheduler implements AutoCloseable {
     MonsterAiBrain.AiEvent event;
     boolean deliver;
     synchronized (brain) {
+      if (brains.get(brain.serial()) != brain) {
+        return null;
+      }
       event = action.apply(brain);
+      if ((event != null || brain.isDead()) && !activeAttack(brain.state())) {
+        freeWindup(brain);
+      }
       if (event == null) {
         return null;
       }

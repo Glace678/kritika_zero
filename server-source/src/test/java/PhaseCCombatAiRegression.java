@@ -31,6 +31,11 @@ public final class PhaseCCombatAiRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && "--prior-room-budget".equals(args[0])) {
+      verifyRoomAttackBudget(true);
+      return;
+    }
+    verifyRoomAttackBudget(false);
     verifyTieredMonsterAi();
     verifyMonsterAiSchedulerLifecycle();
     verifyOrderedEvents(false);
@@ -45,6 +50,46 @@ public final class PhaseCCombatAiRegression {
     verifyAll29StatusBuffActionUplinks();
     verifyLiveConditionalS2cEncoding();
     System.out.println("{\"status\":\"PASS\",\"assertions\":" + assertions + "}");
+  }
+
+  private static void verifyRoomAttackBudget(boolean prior) {
+    var reached = new java.util.HashSet<Integer>();
+    var wasAlive = new MonsterAiBrain(801, MonsterAiBrain.Tier.BOSS, 0, 0, 1000, 0);
+    wasAlive.setHp(Double.NaN, 1000, 10);
+    boolean badSampleKilled = wasAlive.isDead();
+    var terminal = new MonsterAiBrain(802, MonsterAiBrain.Tier.BOSS, 0, 0, 1000, 0);
+    terminal.applyDamage(1000, 11);
+    terminal.setHp(450, 1000, 12);
+    boolean deadStayedDead = terminal.isDead() && terminal.hp() == 0;
+    int peak = 0, telegraphs = 0;
+    try (var room = new MonsterAiScheduler(
+        () -> new MonsterAiScheduler.TargetSnapshot(3, 80, 0, true), null, null)) {
+      for (int index = 0; index < 12; index++) {
+        var tier = MonsterAiBrain.Tier.values()[index % 3];
+        room.register(new MonsterAiBrain(900 + index, tier, 0, 0, 1000, 0));
+      }
+      for (int step = 1; step <= 900; step++) {
+        for (var event : room.tickOnce(step * 100L)) {
+          if (event.toState() == MonsterAiBrain.State.TELEGRAPH) {
+            reached.add(event.serial());
+            telegraphs++;
+          }
+        }
+        int active = 0;
+        for (var actor : room.allBrains()) {
+          switch (actor.state()) {
+            case TELEGRAPH, ATTACK, COMBO -> active++;
+            default -> { }
+          }
+        }
+        peak = Math.max(peak, active);
+      }
+    }
+    check(reached.size() == 12 && telegraphs >= 50, "all twelve receive windows in a long encounter");
+    check(peak == (prior ? 12 : 4), "simultaneous attack budget " + peak);
+    check(badSampleKilled == prior && deadStayedDead != prior, "invalid HP and terminal state");
+    System.out.println("AI_BUDGET actors=" + reached.size() + " windups=" + telegraphs
+        + " peak=" + peak + " badHpKilled=" + badSampleKilled + " deadStayedDead=" + deadStayedDead);
   }
 
   private static void verifyTieredMonsterAi() {
