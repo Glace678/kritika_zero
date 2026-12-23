@@ -75,22 +75,15 @@ public final class PlayerManagement {
   }
 
   public static String readLeadingWString(byte[] payload) {
-    if (payload != null && payload.length >= 4) {
-      try {
-        int number = payload[0] & 255 | (payload[1] & 255) << 8;
-        if (number > 0 && number <= 64 && 2 + number * 2 <= payload.length) {
-          String text =
-              new String(payload, 2, number * 2, StandardCharsets.UTF_16LE).replace("\u0000", "");
-          return text.isEmpty() ? null : text;
-        } else {
-          return null;
-        }
-      } catch (Throwable failure) {
-        return null;
-      }
-    } else {
+    if (payload == null || payload.length < 4) {
       return null;
     }
+    int units = (payload[0] & 255) | ((payload[1] & 255) << 8);
+    if (units < 1 || units > 64 || units * 2 > payload.length - 2) {
+      return null;
+    }
+    String value = new String(payload, 2, units * 2, StandardCharsets.UTF_16LE).replace("\u0000", "");
+    return value.isEmpty() ? null : value;
   }
 
   public static int nameSpan(String nameSpanKey) {

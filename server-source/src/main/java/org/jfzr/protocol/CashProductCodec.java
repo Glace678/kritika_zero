@@ -8,7 +8,9 @@ package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
@@ -25,6 +27,10 @@ public final class CashProductCodec {
   public static final int TAG_ITEM_INDEX = hash16("item_");
   public static final int TAG_APPLE_DATETIME = hash16("Apple::DateTime");
   public static final long SALE_PERIOD_NONE = 271389657600000000L;
+
+  private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(CashProductCodec.class);
+  private static final DateTimeFormatter SALE_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss")
+      .withResolverStyle(java.time.format.ResolverStyle.STRICT);
 
   public CashProductCodec() {}
 
@@ -200,34 +206,23 @@ public final class CashProductCodec {
     return payloadStream.toByteArray();
   }
 
-  public static long salePeriodFromDb(String salePeriodFromDbKey, String inputSalePeriodFromDbKey) {
-    String text;
-    if (inputSalePeriodFromDbKey != null && !inputSalePeriodFromDbKey.trim().isEmpty()) {
-      text = inputSalePeriodFromDbKey.trim();
-    } else {
-      if (salePeriodFromDbKey != null) {
-        text = salePeriodFromDbKey.trim();
-      } else {
-        text = "";
-      }
+  public static long salePeriodFromDb(String basePeriod, String overridePeriod) {
+    String period = overridePeriod;
+    if (period == null || period.isBlank()) {
+      period = basePeriod;
     }
-
-    if (text.isEmpty()) {
-      return 271389657600000000L;
-    } else {
-      LocalDateTime localDateTime = null;
-
-      for (String currentText : new String[] {"yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd"}) {
-        try {
-          localDateTime = LocalDateTime.parse(text, DateTimeFormatter.ofPattern(currentText));
-          break;
-        } catch (Exception failure) {
-        }
-      }
-
-      return localDateTime == null
-          ? 271389657600000000L
-          : ChronoUnit.MICROS.between(FeatureConfig.MEMBERSHIP_EPOCH, localDateTime);
+    if (period == null || period.isBlank()) {
+      return SALE_PERIOD_NONE;
+    }
+    String value = period.trim();
+    try {
+      var end = value.length() == 10
+          ? LocalDate.parse(value).atStartOfDay()
+          : LocalDateTime.parse(value, SALE_TIME);
+      return ChronoUnit.MICROS.between(FeatureConfig.MEMBERSHIP_EPOCH, end);
+    } catch (DateTimeParseException malformed) {
+      LOG.warn("Malformed catalog sale period, using the existing no-period marker");
+      return SALE_PERIOD_NONE;
     }
   }
 

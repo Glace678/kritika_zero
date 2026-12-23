@@ -17,6 +17,7 @@ import org.jfzr.feature.zenith.DojoAndQolService;
 
 public final class SparringConsole {
   private final StockNpcDecisionBook book;
+  private final org.jfzr.combat.NativeNpcActionClock clocks;
   private final DojoAndQolService factory = new DojoAndQolService();
   private SparringRoom room;
   private Path replayDir;
@@ -24,6 +25,12 @@ public final class SparringConsole {
 
   SparringConsole(StockNpcDecisionBook index) {
     book = index;
+    String directory = System.getProperty("jfzr.npc.actionDatabase");
+    try {
+      clocks = directory == null ? null : new org.jfzr.combat.NativeNpcActionClock(Path.of(directory));
+    } catch (java.io.IOException absent) {
+      throw new IllegalArgumentException("Configured original NPC action directory is unavailable", absent);
+    }
   }
 
   public static void main(String[] args) throws Exception {
@@ -170,7 +177,7 @@ public final class SparringConsole {
         };
     String[] id = w[1].split(":", 2);
     String source = id.length == 2 ? id[1] : null;
-    return room.spawn(book.find(id[0], source), rear, number(w[3]), number(w[4]), number(w[5]));
+    return room.spawn(book.find(id[0], source), rear, number(w[3]), number(w[4]), number(w[5]), clocks);
   }
 
   private Object advance(int n, boolean live) {

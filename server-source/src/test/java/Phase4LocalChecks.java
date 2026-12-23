@@ -7,6 +7,10 @@ import org.jfzr.protocol.RawLzmaCodec;
 /** Separate disposable-world fixture helper, never packaged into server.jar. */
 public final class Phase4LocalChecks {
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && "catalog-values".equals(args[0])) {
+      catalogValues();
+      return;
+    }
     if (!args[0].equals("account-option")) {
       localFixture(args);
       return;
@@ -27,6 +31,29 @@ public final class Phase4LocalChecks {
         new String(
             Base64.getEncoder().encode(Arrays.copyOf(options, options.length - 5)),
             StandardCharsets.US_ASCII));
+  }
+
+  private static void catalogValues() {
+    String date = "2028-02-29";
+    long midnight = org.jfzr.protocol.CashProductCodec.salePeriodFromDb(null, date + " 00:00:00");
+    long expected = java.time.temporal.ChronoUnit.MICROS.between(
+        org.jfzr.feature.FeatureConfig.MEMBERSHIP_EPOCH, java.time.LocalDate.parse(date).atStartOfDay());
+    if (midnight != expected || org.jfzr.protocol.CashProductCodec.salePeriodFromDb(date, "  ") != expected
+        || org.jfzr.protocol.CashProductCodec.salePeriodFromDb("2028-01-01", date) != expected) {
+      throw new AssertionError("Date-only period, override, or leap day did not resolve to midnight");
+    }
+    long absent = org.jfzr.protocol.CashProductCodec.SALE_PERIOD_NONE;
+    if (org.jfzr.protocol.CashProductCodec.salePeriodFromDb(null, null) != absent
+        || org.jfzr.protocol.CashProductCodec.salePeriodFromDb(null, "2028-02-30") != absent) {
+      throw new AssertionError("Malformed or absent sale period");
+    }
+    byte[] name = {2, 0, 65, 0, 0, 0};
+    if (!"A".equals(org.jfzr.protocol.PlayerManagement.readLeadingWString(name))
+        || org.jfzr.protocol.PlayerManagement.readLeadingWString(new byte[] {4, 0, 65, 0}) != null
+        || org.jfzr.protocol.PlayerManagement.readLeadingWString(null) != null) {
+      throw new AssertionError("Bounded UTF-16 player name");
+    }
+    System.out.println("PASS: date-only, precedence, leap day, malformed date, UTF-16 bounds");
   }
 
   private static void localFixture(String[] args) throws Exception {

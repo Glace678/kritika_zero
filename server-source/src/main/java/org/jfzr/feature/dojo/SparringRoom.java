@@ -55,6 +55,11 @@ public final class SparringRoom {
   }
 
   public int spawn(StockNpcDecisionBook.Actor actor, boolean ranged, double x, double y, double z) {
+    return spawn(actor, ranged, x, y, z, null);
+  }
+
+  int spawn(StockNpcDecisionBook.Actor actor, boolean ranged, double x, double y, double z,
+      org.jfzr.combat.NativeNpcActionClock clocks) {
     owner();
     if (mobs.size() >= 12) {
       throw new IllegalStateException("maximum 12 practice NPCs");
@@ -65,7 +70,13 @@ public final class SparringRoom {
             mobs, space, new Point(x, y, z), profile.radius(), profile.height());
     int id = mobs.size() + 1;
     Role role = ranged ? Role.REAR : Role.FRONT;
-    mobs.add(new TieredMonsterBrain(id, level, profile, role, point));
+    var mob = new TieredMonsterBrain(id, level, profile, role, point);
+    if (clocks != null) {
+      var files = actor.references().stream().filter(StockNpcDecisionBook.ActionFile::looseExact)
+          .map(StockNpcDecisionBook.ActionFile::path).distinct().toList();
+      mob.nativeCues = clocks.actions(actor.actionList(), files);
+    }
+    mobs.add(mob);
     measureSeparation();
     return id;
   }
@@ -221,7 +232,9 @@ public final class SparringRoom {
       return false;
     }
     Point aim = m.policy.aim(player.at, player.velocity, player.habits.bias());
-    var plan = new TieredMonsterBrain.Plan(tick, tick + m.policy.windup(), choice, aim);
+    var cue = m.nativeCues.get(choice);
+    long windup = cue == null ? m.policy.windup() : cue.launchTicks(STEP_NANOS);
+    var plan = new TieredMonsterBrain.Plan(tick, tick + windup, choice, aim);
     m.plan = plan;
     event(m, "telegraph", "ring_and_chime_requested", plan, player.hp, player.hp);
     return true;
@@ -230,7 +243,8 @@ public final class SparringRoom {
   private void resolve(TieredMonsterBrain m) {
     var plan = m.plan;
     m.plan = null;
-    m.readyAt = tick + m.policy.recovery();
+    var cue = m.nativeCues.get(plan.originalChoice());
+    m.readyAt = cue == null ? tick + m.policy.recovery() : plan.begin() + cue.endTicks(STEP_NANOS);
     String reason = outcome(m, plan);
     int before = player.hp;
     if (reason.equals("authored_hit")) {
@@ -291,6 +305,13 @@ public final class SparringRoom {
     item.put("kind", kind);
     item.put("why", why);
     item.put("stock_choice", plan.originalChoice());
+    var cue = m.nativeCues.get(plan.originalChoice());
+    item.put("timing_source", cue == null ? "practice_policy" : "registered_xml_unit_speed");
+    if (cue != null) {
+      item.put("source_projectile", cue.projectile());
+      item.put("native_launch_ns", cue.launchNanos());
+      item.put("native_clip_ns", cue.endNanos());
+    }
     item.put("begin", plan.begin());
     item.put("due", plan.due());
     item.put("aim", point(plan.aim()));

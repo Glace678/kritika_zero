@@ -142,22 +142,26 @@ public final class EquipmentBuilder {
     return toByteArray;
   }
 
-  private static List<Integer> parseEquipmentLocationIds(String localBuildKey) {
-    List<Integer> entries = new ArrayList<>();
-    if (localBuildKey == null || localBuildKey.isBlank()) {
-      return entries;
+  private static List<Integer> parseEquipmentLocationIds(String storedIds) {
+    if (storedIds == null || storedIds.isBlank()) {
+      return List.of();
     }
-    for (String text : localBuildKey.split(",")) {
-      String currentText = text.trim();
-      if (currentText.isEmpty()) {
-        continue;
-      }
-      try {
-        entries.add(Integer.parseInt(currentText));
-      } catch (NumberFormatException numberFormatException) {
+    List<Integer> locations = new ArrayList<>();
+    int invalid = 0;
+    for (String part : storedIds.split(",")) {
+      String value = part.trim();
+      if (!value.isEmpty()) {
+        try {
+          locations.add(Integer.parseInt(value));
+        } catch (NumberFormatException malformed) {
+          invalid++;
+        }
       }
     }
-    return entries;
+    if (invalid > 0) {
+      log.warn("Skipped {} malformed stored equipment location IDs", invalid);
+    }
+    return locations;
   }
 
   private static void writeU32(ByteArrayOutputStream payloadStream, int offset) {

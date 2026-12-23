@@ -115,6 +115,7 @@ final class TieredMonsterBrain {
   }
 
   record Plan(long begin, long due, String originalChoice, Point aim) {}
+  java.util.Map<String, org.jfzr.combat.NativeNpcActionClock.Cue> nativeCues = java.util.Map.of();
 
   final int serial;
   final Profile profile;
