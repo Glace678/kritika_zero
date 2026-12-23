@@ -76,14 +76,16 @@ public final class DailyMissionSync {
         continue;
       }
 
+      DailyMissionService.Claimed grant;
       try {
-        var grant = missions.claim(owner, id);
-        if (grant.granted()) {
-          publishDailyClaim(gameContext, clientSession, grant);
-        }
-        complete.add(id);
+        grant = missions.claim(owner, id);
       } catch (IllegalArgumentException | RewardInventory.Full rejected) {
-        // A button click is not proof of completion, and bag-full leaves the reward claimable.
+        LOG.debug("Daily claim was not committed ({})", rejected.getClass().getSimpleName());
+        continue;
+      }
+      complete.add(id);
+      if (grant.granted()) {
+        publishDailyClaim(gameContext, clientSession, grant);
       }
     }
     gameContext.sendPacket(clientSession, DailyMissionWire.complete(complete, Instant.now()));

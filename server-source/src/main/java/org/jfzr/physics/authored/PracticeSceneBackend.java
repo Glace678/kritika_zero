@@ -50,25 +50,25 @@ public final class PracticeSceneBackend implements AutoCloseable {
   }
 
   public boolean queue(Consumer<ScenePhysics.Outcome> publish) {
+    return submit(() -> solve(publish));
+  }
+
+  public void observe(long castId, ScenePhysics.Outcome geometry) {
+    if (Boolean.getBoolean(CAPTURE)) {
+      submit(() -> capture(castId, geometry));
+    }
+  }
+
+  private boolean submit(Runnable work) {
     if (closed.get()) {
       return false;
     }
     try {
-      nativeLane.execute(() -> solve(publish));
+      nativeLane.execute(work);
       return true;
     } catch (RejectedExecutionException fullOrClosing) {
+      LOG.debug("Practice physics task not queued: lane is full or closing");
       return false;
-    }
-  }
-
-  public void observe(long castId, ScenePhysics.Outcome geometry) {
-    if (closed.get() || !Boolean.getBoolean(CAPTURE)) {
-      return;
-    }
-    try {
-      nativeLane.execute(() -> capture(castId, geometry));
-    } catch (RejectedExecutionException fullOrClosing) {
-      // 诊断允许丢弃，不能阻塞房间或改变技能。
     }
   }
 

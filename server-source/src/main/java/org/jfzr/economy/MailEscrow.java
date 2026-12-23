@@ -1,0 +1,141 @@
+// 【模块职责】处理普通邮件的校验、资金和物品托管与领取账本。
+// 【上游入口与下游输出】MailService 的单一发送或领取事务调用。
+// 【线程模型与不变量】同一连接完成扣款、交接和分录；不在本层提交。
+// 【安全修改指南（供人类与轻量 AI 阅读）】先核对收件人、余额和物品，再验证失败整体回滚。
+package org.jfzr.economy;
+
+import java.sql.*;
+import java.util.*;
+import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.MailService.AttachmentSpec;
+import org.jfzr.economy.MailService.Message;
+import org.jfzr.economy.MailService.SendResult;
+import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.jfzr.economy.zenith.MilestoneMailJournal;
+import org.jfzr.economy.zenith.OrdinaryMailJournal;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.feature.FeatureDb;
+import static org.jfzr.economy.MailRows.adjustQuartz;
+import static org.jfzr.economy.MailRows.findRestoredRowId;
+import static org.jfzr.economy.MailRows.findRestoredSlot;
+import static org.jfzr.economy.MailRows.insertAttachment;
+import static org.jfzr.economy.MailRows.insertMail;
+import static org.jfzr.economy.MailRows.insertMailMeta;
+import static org.jfzr.economy.MailRows.receipt;
+import static org.jfzr.economy.MailService.DEFAULT_SENDER;
+import static org.jfzr.economy.MailService.ensureSchema;
+
+final class MailEscrow {
+  private MailEscrow() {}
+
+  static List<FeatureDb.InventoryChange> grantLegacyItem(
+      Connection conn, long owner, Message mail) throws Exception {
+    return mail.count() == 0 ? List.of() : RewardInventory.give(conn, owner, mail.item(), mail.count());
+  }
+
+  static List<FeatureDb.InventoryChange> restoreEscrowedItems(
+      Connection conn, long owner, long mailId, List<EscrowedItemSpec> held) throws Exception {
+    var grants = new ArrayList<FeatureDb.InventoryChange>(held.size());
+    for (EscrowedItemSpec spec : held) {
+      TradeModels.insertRestoredItem(conn, owner, spec);
+      long rowId = findRestoredRowId(conn, owner, spec.itemUid());
+      int slot = findRestoredSlot(conn, rowId);
+      grants.add(new FeatureDb.InventoryChange(
+          new FeatureDb.InvRow(rowId, slot, spec.tab(), spec.itemRowId(), spec.itemId(),
+              spec.stackCount(), false, spec.optionChoice()),
+          spec.stackCount()));
+    }
+    EconomyTransaction.change(
+        conn, "UPDATE mail_attachments SET state='CLAIMED' WHERE mail_id=? AND state='HELD'", mailId);
+    return grants;
+  }
+
+  static void recordClaimJournals(
+      Connection conn, long owner, Message mail, long before, long goldAfter, long heldCount,
+      boolean milestone, String escrow, List<FeatureDb.InventoryChange> grants) throws Exception {
+    if (milestone) {
+      var receipt = new MilestoneMailJournal.Receipt(
+          owner, mail.id(), mail.gold(), before, goldAfter, mail.item(), mail.count(), heldCount);
+      MilestoneMailJournal.record(conn, receipt, grants);
+    }
+    if (escrow != null) {
+      OrdinaryMailJournal.claimed(conn, owner, mail, escrow, goldAfter);
+    }
+  }
+
+  static SendResult executeSend(
+      Connection conn, long sender, String name, String title, String content,
+      long gold, long dia, long quartz, List<AttachmentSpec> items) throws Exception {
+    ensureSchema(conn);
+    String senderName = requireActiveSenderName(conn, sender);
+    long recipient = activeRecipient(conn, name);
+    if (recipient == sender) {
+      throw new IllegalArgumentException("Invalid ordinary mail recipient");
+    }
+    var extracted = new ArrayList<EscrowedItemSpec>(items.size());
+    for (AttachmentSpec spec : items) {
+      extracted.add(TradeModels.extractItemForEscrow(
+          conn, sender, spec.tab(), spec.slotIndex(), spec.count(), 0L));
+    }
+    long goldAfter = EconomyTransaction.gold(conn, sender, -gold);
+    long diaAfter = TradeModels.adjustCharacterCurrency(conn, sender, "dia", -dia);
+    long quartzAfter = adjustQuartz(conn, sender, -quartz);
+    String firstItem = extracted.isEmpty() ? "" : extracted.getFirst().itemId();
+    int firstCount = extracted.isEmpty() ? 0 : extracted.getFirst().stackCount();
+    long mailId = insertMail(conn, recipient, title, content, (int) gold, firstItem, firstCount);
+    insertMailMeta(conn, mailId, sender, senderName, dia, quartz, "PLAYER");
+    for (EscrowedItemSpec spec : extracted) {
+      insertAttachment(conn, mailId, spec);
+    }
+    boolean plainGold = dia == 0L && quartz == 0L && extracted.isEmpty();
+    if (plainGold && gold > 0L && UnifiedGameLedgerRepository.enabled()) {
+      OrdinaryMailJournal.sent(conn, sender, recipient, mailId, (int) gold, goldAfter);
+    }
+    return new SendResult(mailId, goldAfter, diaAfter, quartzAfter);
+  }
+
+  static void validateSendArgs(
+      String name, String title, String content, long gold, long dia, long quartz,
+      List<AttachmentSpec> attachments) {
+    if (name == null || name.isBlank() || title == null || title.isBlank()
+        || title.length() > 120 || title.indexOf(0) >= 0 || content == null
+        || content.length() > 2048 || content.indexOf(0) >= 0
+        || gold < 0L || gold > Integer.MAX_VALUE || dia < 0L || dia > Integer.MAX_VALUE
+        || quartz < 0L || quartz > Integer.MAX_VALUE
+        || (attachments != null && attachments.size() > 16)) {
+      throw new IllegalArgumentException("Invalid ordinary mail");
+    }
+  }
+
+  static String requireActiveSenderName(Connection connection, long sender)
+      throws SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT name FROM game_character WHERE id=? AND delete_at IS NULL")) {
+      query.setLong(1, sender);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Invalid ordinary mail sender");
+        }
+        String n = rows.getString(1);
+        return n == null || n.isBlank() ? DEFAULT_SENDER : n;
+      }
+    }
+  }
+
+  static long activeRecipient(Connection connection, String name) throws SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT id FROM game_character WHERE name=? AND delete_at IS NULL LIMIT 2")) {
+      query.setString(1, name);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Invalid ordinary mail recipient");
+        }
+        long recipient = rows.getLong(1);
+        if (recipient <= 0 || rows.next()) {
+          throw new IllegalArgumentException("Invalid ordinary mail recipient");
+        }
+        return recipient;
+      }
+    }
+  }
+}

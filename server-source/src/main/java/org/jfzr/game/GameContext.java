@@ -20,7 +20,9 @@ import java.sql.SQLException;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.config.ServerConfig;
@@ -65,6 +67,7 @@ import org.jfzr.protocol.LoginBusinessFrames;
 import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.NpcVitalSync;
 import org.jfzr.protocol.OpcodeRegistry;
+import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.ProgressionSync;
@@ -154,11 +157,14 @@ public final class GameContext implements AutoCloseable {
   private static final String OFFICIAL_ROLE = "\u6d6e\u751f\u5982\u68a6\u5f61";
 
   private GameContext(ServerConfig serverConfig, Database inputDatabase) {
+    this(serverConfig, inputDatabase, WaveSpawner.prepareResourceRoot(serverConfig.effectiveResourceRoot()));
+  }
+
+  private GameContext(ServerConfig serverConfig, Database inputDatabase, WaveSpawner.View stages) {
     this.config = serverConfig;
     this.database = inputDatabase;
     NpcClassifier.bindResourceRoot(serverConfig.effectiveResourceRoot());
-    org.jfzr.protocol.WarpGateTable.bindResourceRoot(serverConfig.effectiveResourceRoot());
-    org.jfzr.protocol.WaveSpawner.bindResourceRoot(serverConfig.effectiveResourceRoot());
+    WaveSpawner.publish(stages);
     NpcClassifier.bindDatabase(inputDatabase);
     this.accounts = new AccountDao(inputDatabase);
     this.characters = new CharacterDao(inputDatabase);
@@ -227,16 +233,31 @@ public final class GameContext implements AutoCloseable {
     return this.zenithPillars;
   }
 
+  private static GameContext openGameData(ServerConfig config) {
+    // Static stage/NPC XML and a migrated SQLite file share no mutable data.
+    // Both must finish before publishing the view, creating handlers, or listening.
+    var thread = Thread.ofVirtual().name("jfzr-stage-catalog").factory();
+    try (var reader = Executors.newThreadPerTaskExecutor(thread)) {
+      var stages = CompletableFuture.supplyAsync(
+          () -> WaveSpawner.prepareResourceRoot(config.effectiveResourceRoot()), reader);
+      var database = new Database(config.databasePath(), config.soloBalance());
+      try {
+        database.applySchema();
+        org.jfzr.balance.SoloQuality.activate(database);
+        EquipmentMigration.apply(database, config.resourceRoot());
+        GameplayMigration.apply(database, config.resourceRoot());
+        FeatureSchema.apply(database, config.effectiveResourceRoot());
+        return new GameContext(config, database, stages.join());
+      } catch (RuntimeException | Error failure) {
+        database.close();
+        throw failure;
+      }
+    }
+  }
+
   public static GameContext create(ServerConfig serverConfig) {
     Locale.preloadAsync(serverConfig.resourceRoot());
-    Database startupDatabase =
-        new Database(serverConfig.databasePath(), serverConfig.soloBalance());
-    startupDatabase.applySchema();
-    org.jfzr.balance.SoloQuality.activate(startupDatabase);
-    EquipmentMigration.apply(startupDatabase, serverConfig.resourceRoot());
-    GameplayMigration.apply(startupDatabase, serverConfig.resourceRoot());
-    FeatureSchema.apply(startupDatabase, serverConfig.effectiveResourceRoot());
-    GameContext gameContext = new GameContext(serverConfig, startupDatabase);
+    GameContext gameContext = openGameData(serverConfig);
     WhoAreYou.selfCheck();
     WorldStatusPush.selfCheck();
     SboxCryptorGenerator.verify();

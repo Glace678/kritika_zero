@@ -19,11 +19,22 @@ public final class WaveSpawner {
 
   private WaveSpawner() {}
 
-  public static synchronized void bindResourceRoot(String root) {
+  /** Build a complete read-only view without exposing it to active rooms. */
+  public static View prepareResourceRoot(String root) {
     Path path = Path.of(root).toAbsolutePath().normalize();
-    if (current == null || !path.equals(current.catalog().root())) {
-      current = new View(UniversalStageCatalog.load(path));
+    View previous = current;
+    if (previous != null && path.equals(previous.catalog().root())) {
+      return previous;
     }
+    return new View(UniversalStageCatalog.load(path));
+  }
+
+  public static synchronized void bindResourceRoot(String root) {
+    publish(prepareResourceRoot(root));
+  }
+
+  public static synchronized void publish(View prepared) {
+    current = java.util.Objects.requireNonNull(prepared);
   }
 
   public static View view() {

@@ -59,16 +59,8 @@ public final class FeatureConfig {
   public static final boolean REVIVE_DB =
       !"false".equalsIgnoreCase(System.getProperty("jfzr.revive.db", "true"));
   public static final int REV_PROBE = Integer.getInteger("jfzr.rev.probe", 0);
-  public static final boolean PIC_SCAN =
-      "on".equalsIgnoreCase(System.getProperty("jfzr.pic.scan", "off"));
-  public static final int PIC_TYPE = Integer.getInteger("jfzr.pic.type", -1);
-  public static final long PIC_VALUE = Long.getLong("jfzr.pic.value", 7777L);
-  public static final int PIC_TRUNC = Integer.getInteger("jfzr.pic.trunc", 0);
-  public static final boolean REVIVE_SCAN =
-      "on".equalsIgnoreCase(System.getProperty("jfzr.revive.scan", "off"));
   public static final boolean GOLD_DB =
       !"false".equalsIgnoreCase(System.getProperty("jfzr.gold.db", "true"));
-  public static final int GOLD_PROBE = Integer.getInteger("jfzr.gold.probe", -1);
   public static final boolean INV_SEND =
       "on".equalsIgnoreCase(System.getProperty("jfzr.inv.send", "on"));
   public static final boolean INV_TAB_SCAN2 =

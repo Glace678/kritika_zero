@@ -232,71 +232,40 @@ public final class CharacterDao {
     }
   }
 
-  public long deleteRemainingSeconds(
-      String deleteRemainingSecondsKey, String inputDeleteRemainingSecondsKey) {
-    try {
-      long identifier;
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement findGameCharacter =
-              currentConnection.prepareStatement(
-                  "SELECT ch.delete_at FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ? LIMIT 1"); ) {
-        findGameCharacter.setString(1, deleteRemainingSecondsKey);
-        findGameCharacter.setString(2, inputDeleteRemainingSecondsKey);
-
-        try (ResultSet currentRows = findGameCharacter.executeQuery()) {
-          if (!currentRows.next()) {
-            return 0L;
-          }
-
-          String text = currentRows.getString(1);
-          if (text != null && !text.isBlank()) {
-            LocalDateTime localDateTime = LocalDateTime.parse(text);
-            long between = Duration.between(LocalDateTime.now(), localDateTime).getSeconds();
-            return Math.max(0L, between);
-          }
-
-          identifier = 0L;
+  private LocalDateTime deletionDeadline(String login, String characterName) {
+    String sql = """
+        SELECT ch.delete_at FROM game_character ch
+        JOIN account a ON a.id = ch.account_id
+        WHERE a.login = ? AND ch.name = ? LIMIT 1""";
+    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
+      query.setString(1, login);
+      query.setString(2, characterName);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return null;
         }
+        String stored = rows.getString(1);
+        return stored == null || stored.isBlank() ? null : LocalDateTime.parse(stored);
       }
-
-      return identifier;
-    } catch (Exception currentFailure) {
-      return 0L;
+    } catch (java.sql.SQLException | java.time.format.DateTimeParseException unavailable) {
+      log.warn("Character deletion deadline unavailable ({})", unavailable.getClass().getSimpleName());
+      return null;
     }
   }
 
-  public boolean isDeleteExpired(String isDeleteExpiredKey, String inputIsDeleteExpiredKey) {
-    try {
-      boolean enabled;
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement findGameCharacter =
-              currentConnection.prepareStatement(
-                  "SELECT ch.delete_at FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ? LIMIT 1"); ) {
-        findGameCharacter.setString(1, isDeleteExpiredKey);
-        findGameCharacter.setString(2, inputIsDeleteExpiredKey);
-
-        try (ResultSet currentRows = findGameCharacter.executeQuery()) {
-          if (!currentRows.next()) {
-            return false;
-          }
-
-          String text = currentRows.getString(1);
-          if (text != null && !text.isBlank()) {
-            return !LocalDateTime.parse(text).isAfter(LocalDateTime.now());
-          }
-
-          enabled = false;
-        }
-      }
-
-      return enabled;
-    } catch (Exception currentFailure) {
-      return false;
-    }
+  public long deleteRemainingSeconds(String login, String characterName) {
+    LocalDateTime deadline = deletionDeadline(login, characterName);
+    return deadline == null ? 0L : Math.max(0L, Duration.between(LocalDateTime.now(), deadline).getSeconds());
   }
 
-  public boolean isDeletePending(String isDeletePendingKey, String inputIsDeletePendingKey) {
-    return this.deleteRemainingSeconds(isDeletePendingKey, inputIsDeletePendingKey) > 0L;
+  public boolean isDeleteExpired(String login, String characterName) {
+    LocalDateTime deadline = deletionDeadline(login, characterName);
+    return deadline != null && !deadline.isAfter(LocalDateTime.now());
+  }
+
+  public boolean isDeletePending(String login, String characterName) {
+    LocalDateTime deadline = deletionDeadline(login, characterName);
+    return deadline != null && deadline.isAfter(LocalDateTime.now());
   }
 
   public boolean markDeleted(String markDeletedKey, String inputMarkDeletedKey) {

@@ -190,14 +190,16 @@ final class NpcXmlCatalog {
       int event = reader.next();
       if (event == XMLStreamConstants.START_ELEMENT) {
         depth++;
-        String tag = reader.getLocalName(), type = reader.getAttributeValue(null, "type");
-        if (recordDepth < 0
-            && tag.equals("item")
-            && ("Apple::Sdb::Npc".equals(type) || "Apple::Sdb::NamedNpc".equals(type))) {
-          recordDepth = depth;
-          isNamed = type.endsWith("::NamedNpc");
-          fields = new LinkedHashMap<>();
+        String tag = reader.getLocalName();
+        if (recordDepth < 0 && tag.equals("item")) {
+          String type = reader.getAttributeValue(null, "type");
+          if ("Apple::Sdb::Npc".equals(type) || "Apple::Sdb::NamedNpc".equals(type)) {
+            recordDepth = depth;
+            isNamed = type.endsWith("::NamedNpc");
+            fields = new LinkedHashMap<>();
+          }
         } else if (fields != null && depth == recordDepth + 1 && FIELDS.contains(tag)) {
+          String type = reader.getAttributeValue(null, "type");
           String value = reader.getAttributeValue(null, "value");
           String fieldType = type == null ? "" : type;
           String fieldValue = value == null ? "" : value;

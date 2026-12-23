@@ -32,6 +32,11 @@ public final class PhaseDEconomyRegression {
     Path dbPath = dir.resolve("test.db");
     try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
       initSchema(db);
+      if (args.length == 1 && "--mail-only".equals(args[0])) {
+        standaloneMail(db);
+        System.out.println("PASS standalone ordinary mail checks=" + checks);
+        return;
+      }
       testTradeLifecycleAndSecurity(db);
       testTradeConcurrentAndCrashRecovery(db);
       testCrossPlayerMailAndFullBagRollback(db);
@@ -39,6 +44,27 @@ public final class PhaseDEconomyRegression {
       testAuctionExpiryViaMail(db);
     }
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
+  }
+
+  /** A self-contained normal sender/recipient ledger: no preceding trade populates the mailbox. */
+  private static void standaloneMail(Database db) throws Exception {
+    var mail = new MailService(db);
+    mail.creditQuartz(1L, 500L);
+    var sent = mail.sendMail(1L, "Bob", "Gift", "Original item", 250L, 120L, 80L,
+        List.of(new AttachmentSpec(0, 0, 1)));
+    check(sent.goldAfter() == 4750 && sent.diaAfter() == 880 && sent.quartzAfter() == 420,
+        "sender debited once");
+    var inbox = mail.listDetailed(2L);
+    check(inbox.size() == 1 && inbox.getFirst().attachments().size() == 1, "one held item");
+    check(inbox.getFirst().message().id() == sent.mailId(), "receipt is this mail");
+    var grant = mail.claimDetailed(2L, sent.mailId());
+    check(grant.gold() == 5250 && grant.dia() == 1120 && grant.quartz() == 80, "recipient credited");
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 2,
+        "same item delivered");
+    check(scalar(db, "SELECT enhance_level FROM character_inventory WHERE item_serial=1001") == 7,
+        "original item enhancement retained");
+    mail.remove(2L, sent.mailId());
+    check(mail.list(2L).isEmpty(), "claimed mail no longer visible");
   }
 
   private static void check(boolean ok, String label) {
