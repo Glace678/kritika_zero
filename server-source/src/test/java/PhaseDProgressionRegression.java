@@ -311,11 +311,94 @@ public final class PhaseDProgressionRegression {
     System.out.println("PASS real level/daily/point/battle-pass item & gold grants + duplicate prevention");
   }
 
+  private static void verifyWaveStorage(Path folder, boolean batched) throws Exception {
+    Path path = folder.resolve(batched ? "batch.db" : "standalone.db");
+    try (Database database = new Database(path.toString());
+        var engine = batched ? new org.jfzr.admin.SqliteWriteBatchEngine(database, 5, 2) : null) {
+      var states = new P12WaveStateDao(database, engine);
+      boolean rejected = false;
+      try {
+        states.upsertProgressionState(17, null, "declined fixture", 1);
+      } catch (IllegalStateException failure) {
+        Throwable cause = failure.getCause();
+        rejected = cause instanceof java.sql.SQLException && cause.getMessage().contains("NOT NULL");
+      }
+      check(rejected, "fresh store must reject a missing progression key");
+      check(states.incrementEventProgress(17, "event", 1) == 1, "normal event after first rejection");
+      check(states.loadEventProgress(17, "event") == 1, "event must be visible to readers");
+      verifyCounterReceipts(states, batched);
+      check(queryLong(database, "SELECT quantity FROM p12_cashshop_entitlement WHERE character_id=17")
+          == 144, "gift total equals committed increments");
+    } finally {
+      Files.deleteIfExists(path);
+    }
+  }
+
+  private static void verifyCounterReceipts(P12WaveStateDao states, boolean batched) throws Exception {
+    int threads = 6;
+    int rounds = 24;
+    var gate = new java.util.concurrent.CountDownLatch(1);
+    var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+    var futures = new java.util.ArrayList<java.util.concurrent.Future<int[][]>>();
+    try {
+      for (int worker = 0; worker < threads; worker++) {
+        futures.add(pool.submit(() -> {
+          gate.await();
+          int[][] receipts = new int[3][rounds];
+          for (int round = 0; round < rounds; round++) {
+            receipts[0][round] = states.incrementProgressionLevel(17, "rank", "ready", 1);
+            receipts[1][round] = states.incrementEventProgress(17, "daily", 1);
+            receipts[2][round] = states.grantEntitlement(17, "gift", 1, 0);
+          }
+          return receipts;
+        }));
+      }
+      gate.countDown();
+      var progression = new java.util.HashSet<Integer>();
+      var event = new java.util.HashSet<Integer>();
+      var gifts = new java.util.HashSet<Integer>();
+      for (var future : futures) {
+        int[][] receipt = future.get(45, java.util.concurrent.TimeUnit.SECONDS);
+        for (int level : receipt[0]) {
+          progression.add(level);
+        }
+        for (int total : receipt[1]) {
+          event.add(total);
+        }
+        for (int quantity : receipt[2]) {
+          gifts.add(quantity);
+        }
+      }
+      int total = threads * rounds;
+      System.out.println("WAVE_RECEIPTS batched=" + batched + " levels=" + progression.size()
+          + " events=" + event.size() + " gifts=" + gifts.size() + " writesPerCounter=" + total);
+      for (int ordinal = 1; ordinal <= total; ordinal++) {
+        check(progression.contains(ordinal) && event.contains(ordinal) && gifts.contains(ordinal),
+            "each writer gets its own count");
+      }
+      check(states.loadProgressionLevel(17, "rank", 0) == total
+          && states.loadEventProgress(17, "daily") == total, "final counters equal committed increments");
+    } finally {
+      pool.shutdownNow();
+      check(pool.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS), "counter workers stopped");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("phase-d-reg-");
+    if (args.length == 1 && (args[0].equals("--wave-batch") || args[0].equals("--wave-standalone"))) {
+      try {
+        verifyWaveStorage(tempDir, args[0].equals("--wave-batch"));
+      } finally {
+        Files.deleteIfExists(tempDir);
+      }
+      return;
+    }
     Path dbPath = tempDir.resolve("test.db");
     Database db = new Database(dbPath.toString());
     try {
+      verifyWaveStorage(tempDir, true);
+      verifyWaveStorage(tempDir, false);
       seedBaseSchema(db);
       seedItemsAndInventory(db);
       testEnchantAndCodec(db);

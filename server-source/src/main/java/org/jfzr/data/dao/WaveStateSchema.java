@@ -1,0 +1,175 @@
+// 【模块职责】保管 P12 表结构和每个 Database 的首次成功提交。
+// 【上游入口与下游输出】批写或独立数据库先提交完整结构，再运行可失败的玩家业务。
+// 【线程模型与不变量】同一库的多个门面共用一次初始化；成功标记只在 COMMIT 返回后发布。
+// 【安全修改指南】用新库先拒绝一次业务写，再从独立读连接检验下一次正常写。
+package org.jfzr.data.dao;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.WeakHashMap;
+import org.jfzr.admin.SqliteWriteBatchEngine;
+import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
+
+final class WaveStateSchema {
+  private static final WeakHashMap<Database, WaveStateSchema> DATABASES = new WeakHashMap<>();
+  private volatile boolean committed;
+
+  static synchronized WaveStateSchema forDatabase(Database database) {
+    return DATABASES.computeIfAbsent(database, ignored -> new WaveStateSchema());
+  }
+
+  void ensure(Database database, SqliteWriteBatchEngine batch) {
+    if (!committed) {
+      createOnce(database, batch);
+    }
+  }
+
+  private synchronized void createOnce(Database database, SqliteWriteBatchEngine batch) {
+    if (committed) {
+      return;
+    }
+    try {
+      if (batch == null) {
+        try (Connection connection = database.open(); WriteTxn transaction = new WriteTxn(connection)) {
+          create(connection);
+          transaction.commit();
+        }
+      } else {
+        batch.write(true, connection -> {
+          create(connection);
+          return null;
+        });
+      }
+      committed = true;
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("P12 schema commit interrupted", interrupted);
+    } catch (Exception failure) {
+      throw new IllegalStateException("P12 schema commit failed", failure);
+    }
+  }
+
+  static void create(Connection connection) throws SQLException {
+    try (Statement statement = connection.createStatement()) {
+      for (String ddl : SCHEMA_DDL) {
+        statement.execute(ddl);
+      }
+    }
+  }
+
+  private static final String[] SCHEMA_DDL = {
+    "CREATE TABLE IF NOT EXISTS p12_wave_audit_log ("
+        + "character_id INTEGER NOT NULL,"
+        + "wave INTEGER NOT NULL,"
+        + "system_name TEXT NOT NULL,"
+        + "c2s_opcode INTEGER NOT NULL,"
+        + "s2c_opcode INTEGER NOT NULL,"
+        + "hit_count INTEGER NOT NULL DEFAULT 1,"
+        + "last_body_bytes INTEGER NOT NULL DEFAULT 0,"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, c2s_opcode))",
+    "CREATE TABLE IF NOT EXISTS p12_player_preferences ("
+        + "character_id INTEGER NOT NULL,"
+        + "pref_key TEXT NOT NULL,"
+        + "pref_value TEXT NOT NULL,"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, pref_key))",
+    "CREATE TABLE IF NOT EXISTS p12_friend_relation ("
+        + "character_id INTEGER NOT NULL,"
+        + "target_name TEXT NOT NULL,"
+        + "relation_type TEXT NOT NULL,"
+        + "memo TEXT NOT NULL DEFAULT '',"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, target_name))",
+    "CREATE TABLE IF NOT EXISTS p12_cash_exchange_order ("
+        + "order_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + "character_id INTEGER NOT NULL,"
+        + "gold_amount INTEGER NOT NULL CHECK(gold_amount >= 0),"
+        + "exchange_rate REAL NOT NULL DEFAULT 1.0,"
+        + "status TEXT NOT NULL,"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS p12_idempotency_ledger ("
+        + "character_id INTEGER NOT NULL,"
+        + "idem_key TEXT NOT NULL,"
+        + "operation TEXT NOT NULL,"
+        + "result_code INTEGER NOT NULL DEFAULT 0,"
+        + "created_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, idem_key))",
+    "CREATE TABLE IF NOT EXISTS p12_betting_ticket ("
+        + "ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + "character_id INTEGER NOT NULL,"
+        + "round_id INTEGER NOT NULL,"
+        + "option_id INTEGER NOT NULL,"
+        + "stake INTEGER NOT NULL CHECK(stake > 0),"
+        + "status TEXT NOT NULL,"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS p12_lucky_numbers ("
+        + "ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + "character_id INTEGER NOT NULL,"
+        + "round_id INTEGER NOT NULL,"
+        + "numbers_csv TEXT NOT NULL,"
+        + "status TEXT NOT NULL,"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS p12_trade_escrow ("
+        + "trade_id TEXT PRIMARY KEY,"
+        + "initiator_id INTEGER NOT NULL,"
+        + "partner_id INTEGER NOT NULL,"
+        + "gold_a INTEGER NOT NULL CHECK(gold_a >= 0),"
+        + "gold_b INTEGER NOT NULL CHECK(gold_b >= 0),"
+        + "items_a TEXT NOT NULL DEFAULT '',"
+        + "items_b TEXT NOT NULL DEFAULT '',"
+        + "state TEXT NOT NULL,"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS p12_guild_competition ("
+        + "character_id INTEGER NOT NULL,"
+        + "mode TEXT NOT NULL,"
+        + "score INTEGER NOT NULL DEFAULT 0,"
+        + "stage_cleared INTEGER NOT NULL DEFAULT 0,"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, mode))",
+    "CREATE TABLE IF NOT EXISTS p12_pvp_match ("
+        + "character_id INTEGER PRIMARY KEY,"
+        + "mode TEXT NOT NULL,"
+        + "rating INTEGER NOT NULL DEFAULT 1000,"
+        + "wins INTEGER NOT NULL DEFAULT 0,"
+        + "losses INTEGER NOT NULL DEFAULT 0,"
+        + "room_state TEXT NOT NULL,"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS p12_autobattle_session ("
+        + "character_id INTEGER PRIMARY KEY,"
+        + "stage_id TEXT NOT NULL,"
+        + "status TEXT NOT NULL,"
+        + "clear_count INTEGER NOT NULL DEFAULT 0,"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS p12_event_progress ("
+        + "character_id INTEGER NOT NULL,"
+        + "event_key TEXT NOT NULL,"
+        + "progress_value INTEGER NOT NULL DEFAULT 0,"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, event_key))",
+    "CREATE TABLE IF NOT EXISTS p12_cashshop_entitlement ("
+        + "character_id INTEGER NOT NULL,"
+        + "product_key TEXT NOT NULL,"
+        + "quantity INTEGER NOT NULL DEFAULT 1,"
+        + "expires_at INTEGER NOT NULL DEFAULT 0,"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, product_key))",
+    "CREATE TABLE IF NOT EXISTS p12_party_roster ("
+        + "party_id TEXT PRIMARY KEY,"
+        + "leader_id INTEGER NOT NULL,"
+        + "members_csv TEXT NOT NULL DEFAULT '',"
+        + "mode TEXT NOT NULL DEFAULT 'PARTY',"
+        + "minigame_score INTEGER NOT NULL DEFAULT 0,"
+        + "state TEXT NOT NULL DEFAULT 'OPEN',"
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS p12_progression_state ("
+        + "character_id INTEGER NOT NULL,"
+        + "state_key TEXT NOT NULL,"
+        + "state_value TEXT NOT NULL DEFAULT '',"
+        + "level_value INTEGER NOT NULL DEFAULT 0,"
+        + "updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY (character_id, state_key))"
+  };
+}
