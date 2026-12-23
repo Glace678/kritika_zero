@@ -22,29 +22,10 @@ import org.jfzr.protocol.StageCombatState;
 import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
 import org.jfzr.world.stage.StageGraph.Key;
+import org.jfzr.world.stage.StageWaveView.Binding;
+import org.jfzr.world.stage.StageWaveView.ClearSnapshot;
 
 public final class StageWaveRuntime {
-  private record Binding(
-      Session owner, int character, int player, String run, int difficulty, long entry, String stage,
-      String sector, StageGraph definition, long started) {
-    boolean matches(Session session) {
-      return owner == session && character == session.characterId() && !session.villageEntry()
-          && player == session.playerSerial() && run.equals(session.dungeonRunId())
-          && difficulty == session.dungeonDifficulty()
-          && entry == session.stageRoom().combat().sectorEntryGeneration() && stage.equals(session.currentStage())
-          && sector.equals(session.combatSector());
-    }
-  }
-
-  private record ClearSnapshot(
-      Binding binding, List<StageWaveEngine.Front> fronts, Set<String> scripted, boolean waiting) {
-    boolean guarded() {
-      var graph = binding.definition();
-      return waiting || !fronts.isEmpty() || !graph.defendedObjects().isEmpty()
-          || graph.fatalPlayerDeaths() > 0 || graph.sectorDeadlines().containsKey(binding.sector());
-    }
-  }
-
   private volatile ClearSnapshot snapshot;
   private final Map<Key, ScheduledFuture<?>> pending = new HashMap<>();
   private final Map<String, Long> events = new HashMap<>();

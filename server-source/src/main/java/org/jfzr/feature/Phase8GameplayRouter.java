@@ -73,9 +73,9 @@ public final class Phase8GameplayRouter {
       switch (op) {
         case OP_RIDE_VEHICLE -> handleRideVehicle(ctx, clientSession, packet);
         case OP_DEADLY_SKILL_MODE -> handleDeadlySkillMode(ctx, clientSession, packet);
-        case OP_LV_DAILY_C2S -> handleLevelUpDaily(ctx, clientSession, packet);
-        case OP_LV_POINT_C2S -> handleLevelUpPoint(ctx, clientSession, packet);
-        case OP_LV_REWARD_C2S -> handleLevelUpReward(ctx, clientSession, packet);
+        case OP_LV_DAILY_C2S -> LevelRewardActions.handleLevelUpDaily(ctx, clientSession, packet);
+        case OP_LV_POINT_C2S -> LevelRewardActions.handleLevelUpPoint(ctx, clientSession, packet);
+        case OP_LV_REWARD_C2S -> LevelRewardActions.handleLevelUpReward(ctx, clientSession, packet);
         case OP_IMP_EQUIP_C2S -> handleImprintingEquip(ctx, clientSession, packet);
         case OP_IMP_UNEQUIP_C2S -> handleImprintingUnequip(ctx, clientSession, packet);
         case OP_IMP_COMPOSE_C2S -> handleImprintingCompose(ctx, clientSession, packet);
@@ -193,47 +193,6 @@ public final class Phase8GameplayRouter {
             .toByteArray());
   }
 
-  private static void ensureSchema(Connection connection) throws SQLException {
-    try (var st = connection.createStatement()) {
-      st.execute(
-          """
-                CREATE TABLE IF NOT EXISTS p8_levelup_reward (
-                    character_id INTEGER NOT NULL,
-                    reward_level INTEGER NOT NULL,
-                    claimed_at INTEGER NOT NULL,
-                    PRIMARY KEY (character_id, reward_level)
-                )
-                """);
-      st.execute(
-          """
-                CREATE TABLE IF NOT EXISTS p8_imprinting_slot (
-                    character_id INTEGER NOT NULL,
-                    slot_type INTEGER NOT NULL,
-                    imprinting_id TEXT NOT NULL,
-                    imprinting_grade INTEGER NOT NULL,
-                    PRIMARY KEY (character_id, slot_type)
-                )
-                """);
-      st.execute(
-          """
-                CREATE TABLE IF NOT EXISTS p8_imprinting_wallet (
-                    character_id INTEGER PRIMARY KEY,
-                    coin_count INTEGER NOT NULL DEFAULT 0 CHECK(coin_count >= 0)
-                )
-                """);
-    }
-  }
-
-  private static void handleLevelUpDaily(GameContext ctx, Session clientSession, Packet packet)
-      throws Exception {
-    NativeRequestEnvelope.payload(packet, 0, 0);
-    String dayKey = java.time.LocalDate.now(ZoneOffset.UTC).toString();
-    ProgressionRewardGrantor.grantDailyLevelUpReward(
-        ctx.database(), clientSession.characterId(), dayKey);
-    long nowTicks = RoleProtocolDefaults.micros(LocalDateTime.now(ZoneOffset.UTC));
-    ctx.sendPacket(clientSession, levelUpDailyReply(nowTicks, 0));
-  }
-
   public static Packet levelUpDailyReply(long ticks, int result) {
     return new Packet(
         OP_LV_DAILY_S2C,
@@ -243,27 +202,6 @@ public final class Phase8GameplayRouter {
             .u64(ticks)
             .u32(result)
             .toByteArray());
-  }
-
-  private static void handleLevelUpPoint(GameContext ctx, Session clientSession, Packet packet)
-      throws Exception {
-    NativeRequestEnvelope.payload(packet, 0, 0);
-    int milestone = Math.max(10, resolveLevel(ctx.database(), clientSession.characterId()) * 10);
-    ProgressionRewardGrantor.grantLevelPointReward(
-        ctx.database(), clientSession.characterId(), milestone);
-    ctx.sendPacket(clientSession, levelUpPointReply(0));
-  }
-
-  private static int resolveLevel(Database db, long owner) throws SQLException {
-    try (var connection = db.open();
-        var ps =
-            connection.prepareStatement(
-                "SELECT level FROM game_character WHERE id=? AND delete_at IS NULL")) {
-      ps.setLong(1, owner);
-      try (var rs = ps.executeQuery()) {
-        return rs.next() ? Math.max(1, rs.getInt(1)) : 1;
-      }
-    }
   }
 
   public static Packet levelUpPointReply(int result) {
@@ -277,43 +215,9 @@ public final class Phase8GameplayRouter {
             .toByteArray());
   }
 
-  private static void handleLevelUpReward(GameContext ctx, Session clientSession, Packet packet)
-      throws Exception {
-    var packetReader = new PacketReader(NativeRequestEnvelope.payload(packet, 4, 4));
-    int level = (int) packetReader.u32();
-    if (level < 1 || level > 100) {
-      throw new IllegalArgumentException("Invalid reward level");
-    }
-
-    long owner = clientSession.characterId();
-    var claimedLevels = claimLevelReward(ctx.database(), owner, level);
-    ctx.sendPacket(clientSession, levelUpRewardReply(claimedLevels, 0));
-  }
-
-  private static int exec(Connection connection, String sql, Object... args) throws SQLException {
-    try (var statement = connection.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        statement.setObject(i + 1, args[i]);
-      }
-
-      return statement.executeUpdate();
-    }
-  }
-
   public static List<Integer> claimLevelReward(Database db, long owner, int level)
       throws Exception {
-    ProgressionRewardGrantor.grantLevelReward(db, owner, level);
-    try (var connection = db.open();
-        var txn = new WriteTxn(connection)) {
-      ensureSchema(connection);
-      exec(
-          connection,
-          "INSERT INTO p8_levelup_reward(character_id,reward_level,claimed_at) VALUES(?,?,unixepoch()) ON CONFLICT DO NOTHING",
-          owner,
-          level);
-      txn.commit();
-    }
-    return ProgressionRewardGrantor.claimedLevelRewards(db, owner);
+    return LevelRewardActions.claimLevelReward(db, owner, level);
   }
 
   public static Packet levelUpRewardReply(List<Integer> receivedLevels, int result) {
@@ -339,34 +243,14 @@ public final class Phase8GameplayRouter {
     if (packetReader.remaining() != 0 || id.isBlank() || grade < 0 || grade > MAX_IMPRINTING_GRADE) {
       throw new IllegalArgumentException("Invalid imprinting equip");
     }
-    int slotType = equipImprinting(ctx.database(), clientSession.characterId(), requestedSlot, id, grade);
+    int slotType = ImprintingStore.equipImprinting(ctx.database(), clientSession.characterId(), requestedSlot, id, grade);
     ctx.sendPacket(
         clientSession, imprintingEquipReply(clientSession.playerSerial(), 0, slotType, id, grade));
   }
 
   public static int equipImprinting(
       Database db, long owner, int requestedSlot, String id, int grade) throws Exception {
-    if (owner <= 0L || id == null || id.isBlank() || grade < 0 || grade > MAX_IMPRINTING_GRADE) {
-      throw new IllegalArgumentException("Invalid imprinting equip parameters");
-    }
-    try (var connection = db.open();
-        var txn = new WriteTxn(connection)) {
-      ensureSchema(connection);
-      requireActiveCharacter(connection, owner);
-      requireInventoryTable(connection);
-      int slotType = resolveAndValidateImprintingSlot(connection, requestedSlot, id);
-      requireOwnedImprintingItem(connection, owner, id, grade, 1, false);
-      exec(
-          connection,
-          "INSERT INTO p8_imprinting_slot(character_id,slot_type,imprinting_id,imprinting_grade) VALUES(?,?,?,?) "
-              + "ON CONFLICT(character_id,slot_type) DO UPDATE SET imprinting_id=excluded.imprinting_id,imprinting_grade=excluded.imprinting_grade",
-          owner,
-          slotType,
-          id,
-          grade);
-      txn.commit();
-      return slotType;
-    }
+    return ImprintingStore.equipImprinting(db, owner, requestedSlot, id, grade);
   }
 
   public static Packet imprintingEquipReply(
@@ -392,8 +276,8 @@ public final class Phase8GameplayRouter {
 
     try (var connection = ctx.database().open();
         var txn = new WriteTxn(connection)) {
-      ensureSchema(connection);
-      exec(
+      ProgressionSchema.ensureSchema(connection);
+      ProgressionSchema.exec(
           connection,
           "DELETE FROM p8_imprinting_slot WHERE character_id=? AND slot_type=?",
           (long) clientSession.characterId(),
@@ -420,7 +304,7 @@ public final class Phase8GameplayRouter {
         || count < 1 || count > 100) {
       throw new IllegalArgumentException("Invalid imprinting compose");
     }
-    int coins = composeImprinting(ctx.database(), clientSession.characterId(), id, grade, count);
+    int coins = ImprintingStore.composeImprinting(ctx.database(), clientSession.characterId(), id, grade, count);
     ctx.sendPacket(
         clientSession,
         new Packet(
@@ -444,7 +328,7 @@ public final class Phase8GameplayRouter {
         || count < 1 || count > 100) {
       throw new IllegalArgumentException("Invalid imprinting disassembly");
     }
-    int coins = disassembleImprinting(ctx.database(), clientSession.characterId(), id, grade, count);
+    int coins = ImprintingStore.disassembleImprinting(ctx.database(), clientSession.characterId(), id, grade, count);
     ctx.sendPacket(
         clientSession,
         new Packet(
@@ -460,277 +344,16 @@ public final class Phase8GameplayRouter {
 
   public static int composeImprinting(
       Database db, long owner, String id, int grade, int count) throws Exception {
-    validateImprintingRequest(owner, id, grade, count);
-    long costLong = Math.multiplyExact((long) count, (long) COMPOSE_COIN_COST_PER_UNIT * (grade + 1L));
-    int coinCost = Math.toIntExact(costLong);
-    try (var connection = db.open();
-        var txn = new WriteTxn(connection)) {
-      ensureSchema(connection);
-      requireActiveCharacter(connection, owner);
-      requireInventoryTable(connection);
-      verifyImprintingCatalogIfPresent(connection, id);
-      if (grade > 0) {
-        consumeOwnedImprintingItems(connection, owner, id, grade - 1, Math.multiplyExact(count, 2));
-      }
-      int remainingCoins = deductImprintingCoinsInTx(connection, owner, coinCost);
-      grantComposedImprintingInTx(connection, owner, id, grade, count);
-      txn.commit();
-      return remainingCoins;
-    }
+    return ImprintingStore.composeImprinting(db, owner, id, grade, count);
   }
 
   public static int disassembleImprinting(
       Database db, long owner, String id, int grade, int count) throws Exception {
-    validateImprintingRequest(owner, id, grade, count);
-    int rewardCoins = Math.multiplyExact(count, DISASM_COIN_YIELD_PER_UNIT);
-    try (var connection = db.open();
-        var txn = new WriteTxn(connection)) {
-      ensureSchema(connection);
-      requireActiveCharacter(connection, owner);
-      requireInventoryTable(connection);
-      consumeOwnedImprintingItems(connection, owner, id, grade, count);
-      int coins = creditImprintingCoinsInTx(connection, owner, rewardCoins);
-      txn.commit();
-      return coins;
-    }
-  }
-
-  private static void validateImprintingRequest(long owner, String id, int grade, int count) {
-    if (owner <= 0L
-        || id == null
-        || id.isBlank()
-        || grade < 0
-        || grade > MAX_IMPRINTING_GRADE
-        || count < 1
-        || count > 100) {
-      throw new IllegalArgumentException("Invalid imprinting request");
-    }
-  }
-
-  private static void requireActiveCharacter(Connection connection, long owner)
-      throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement("SELECT 1 FROM game_character WHERE id=? AND delete_at IS NULL")) {
-      stmt.setLong(1, owner);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalArgumentException("Unknown character");
-        }
-      }
-    }
-  }
-
-  private static void requireInventoryTable(Connection connection) throws SQLException {
-    if (!tableExists(connection, "character_inventory")) {
-      throw new IllegalArgumentException("Inventory table unavailable");
-    }
-  }
-
-  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
-      stmt.setString(1, tableName);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next();
-      }
-    }
-  }
-
-  private static int resolveAndValidateImprintingSlot(
-      Connection connection, int requestedSlot, String id) throws SQLException {
-    int derivedSlot = 0;
-    if (tableExists(connection, "ImprintingInfo")) {
-      try (PreparedStatement stmt =
-          connection.prepareStatement("SELECT BigImprintingTag FROM ImprintingInfo WHERE Id=? LIMIT 1")) {
-        stmt.setString(1, id);
-        try (ResultSet rows = stmt.executeQuery()) {
-          if (!rows.next()) {
-            throw new IllegalArgumentException("Unknown imprinting id");
-          }
-          String bigTag = rows.getString(1);
-          derivedSlot = bigTag != null && !bigTag.isBlank() ? 1 : 0;
-        }
-      }
-    }
-    int slotType = requestedSlot >= 0 ? requestedSlot : derivedSlot;
-    if (slotType < 0 || slotType > MAX_IMPRINTING_SLOT) {
-      throw new IllegalArgumentException("Invalid imprinting slotType");
-    }
-    return slotType;
-  }
-
-  private static void verifyImprintingCatalogIfPresent(Connection connection, String id)
-      throws SQLException {
-    if (!tableExists(connection, "ImprintingInfo")) {
-      return;
-    }
-    try (PreparedStatement stmt =
-        connection.prepareStatement("SELECT 1 FROM ImprintingInfo WHERE Id=? LIMIT 1")) {
-      stmt.setString(1, id);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalArgumentException("Unknown imprinting id");
-        }
-      }
-    }
-  }
-
-  private static void requireOwnedImprintingItem(
-      Connection connection, long owner, String id, int grade, int needed, boolean unequippedOnly)
-      throws SQLException {
-    String sql =
-        unequippedOnly
-            ? "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory"
-                + " WHERE character_id=? AND item_id=? AND enhance_level=? AND equipped=0"
-            : "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory"
-                + " WHERE character_id=? AND item_id=? AND enhance_level=?";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, owner);
-      stmt.setString(2, id);
-      stmt.setInt(3, grade);
-      try (ResultSet rows = stmt.executeQuery()) {
-        long owned = rows.next() ? rows.getLong(1) : 0L;
-        if (owned < needed) {
-          throw new IllegalArgumentException("Insufficient owned imprinting items");
-        }
-      }
-    }
-  }
-
-  private static void consumeOwnedImprintingItems(
-      Connection connection, long owner, String id, int grade, int count) throws SQLException {
-    requireOwnedImprintingItem(connection, owner, id, grade, count, true);
-    int remaining = count;
-    String selectSql =
-        "SELECT id, stack_count FROM character_inventory"
-            + " WHERE character_id=? AND item_id=? AND enhance_level=? AND equipped=0 ORDER BY id ASC";
-    try (PreparedStatement stmt = connection.prepareStatement(selectSql)) {
-      stmt.setLong(1, owner);
-      stmt.setString(2, id);
-      stmt.setInt(3, grade);
-      try (ResultSet rows = stmt.executeQuery()) {
-        while (rows.next() && remaining > 0) {
-          long rowId = rows.getLong(1);
-          int stack = rows.getInt(2);
-          int take = Math.min(remaining, stack);
-          if (take >= stack) {
-            exec(connection, "DELETE FROM character_inventory WHERE id=? AND character_id=?", rowId, owner);
-          } else {
-            exec(
-                connection,
-                "UPDATE character_inventory SET stack_count=stack_count-? WHERE id=? AND character_id=?",
-                take,
-                rowId,
-                owner);
-          }
-          remaining -= take;
-        }
-      }
-    }
-    if (remaining != 0) {
-      throw new IllegalArgumentException("Failed to consume imprinting items");
-    }
-  }
-
-  private static void grantComposedImprintingInTx(
-      Connection connection, long owner, String id, int grade, int count) throws SQLException {
-    int updated =
-        exec(
-            connection,
-            "UPDATE character_inventory SET stack_count=stack_count+?"
-                + " WHERE id=(SELECT id FROM character_inventory WHERE character_id=? AND item_id=?"
-                + " AND enhance_level=? AND equipped=0 ORDER BY id ASC LIMIT 1)",
-            count,
-            owner,
-            id,
-            grade);
-    if (updated == 1) {
-      return;
-    }
-    int nextSlot = 0;
-    try (PreparedStatement stmt =
-        connection.prepareStatement(
-            "SELECT COALESCE(MAX(slot_index), -1) + 1 FROM character_inventory WHERE character_id=? AND tab=3")) {
-      stmt.setLong(1, owner);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (rows.next()) {
-          nextSlot = rows.getInt(1);
-        }
-      }
-    }
-    exec(
-        connection,
-        "INSERT INTO character_inventory(character_id,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level)"
-            + " VALUES(?,0,?,3,?,?,0,?)",
-        owner,
-        id,
-        nextSlot,
-        count,
-        grade);
-  }
-
-  private static int deductImprintingCoinsInTx(Connection connection, long owner, int cost)
-      throws SQLException {
-    exec(
-        connection,
-        "INSERT INTO p8_imprinting_wallet(character_id,coin_count) VALUES(?,0) ON CONFLICT DO NOTHING",
-        owner);
-    int changed =
-        exec(
-            connection,
-            "UPDATE p8_imprinting_wallet SET coin_count=coin_count-? WHERE character_id=? AND coin_count>=?",
-            cost,
-            owner,
-            cost);
-    if (changed != 1) {
-      throw new IllegalArgumentException("Insufficient imprinting coins");
-    }
-    return readImprintingCoins(connection, owner);
-  }
-
-  private static int creditImprintingCoinsInTx(Connection connection, long owner, int delta)
-      throws SQLException {
-    exec(
-        connection,
-        "INSERT INTO p8_imprinting_wallet(character_id,coin_count) VALUES(?,0) ON CONFLICT DO NOTHING",
-        owner);
-    exec(
-        connection,
-        "UPDATE p8_imprinting_wallet SET coin_count=coin_count+? WHERE character_id=?",
-        delta,
-        owner);
-    return readImprintingCoins(connection, owner);
-  }
-
-  private static int readImprintingCoins(Connection connection, long owner) throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement("SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=?")) {
-      stmt.setLong(1, owner);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next() ? rows.getInt(1) : 0;
-      }
-    }
+    return ImprintingStore.disassembleImprinting(db, owner, id, grade, count);
   }
 
   public static int updateImprintingCoins(Database db, long owner, int delta) throws Exception {
-    try (var connection = db.open();
-        var txn = new WriteTxn(connection)) {
-      ensureSchema(connection);
-      int coins;
-      if (delta < 0) {
-        coins = deductImprintingCoinsInTx(connection, owner, Math.negateExact(delta));
-      } else if (delta > 0) {
-        coins = creditImprintingCoinsInTx(connection, owner, delta);
-      } else {
-        exec(
-            connection,
-            "INSERT INTO p8_imprinting_wallet(character_id,coin_count) VALUES(?,0) ON CONFLICT DO NOTHING",
-            owner);
-        coins = readImprintingCoins(connection, owner);
-      }
-      txn.commit();
-      return coins;
-    }
+    return ImprintingCoins.updateImprintingCoins(db, owner, delta);
   }
 
   private static void sendError(GameContext ctx, Session clientSession, int reqOp) {

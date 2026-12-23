@@ -4,7 +4,6 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】禁止从裸包直接改网格。无米制换算或未收到角色创建时不得扩展可见集。
 package org.jfzr.net.aoi;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
@@ -15,10 +14,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 import org.jfzr.game.GameContext;
-import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
-import org.jfzr.protocol.PacketReader;
-import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.protocol.StageLifecycleNativeCodec;
 import org.jfzr.session.Session;
@@ -29,7 +25,6 @@ public final class VillagePositionStream {
   public static final int OP_ACTION_SYNC = 0x66DC;
   public static final int OP_POSITION_SYNC = 0xA8B2;
   public static final int OP_DIRECTION_SYNC = 0x1379;
-  private static final int MAP_TYPE_TAG = 52878;
   private static final int CAPACITY = 512;
   private static final double OUTER_METRES = 90.0;
   private static final long SECOND = 1_000_000_000L;
@@ -410,118 +405,28 @@ public final class VillagePositionStream {
     return dx * dx + dz * dz <= maxDistSq;
   }
 
-  public static Packet encodePositionSync(int serial, float[] pos, int timeStamp) {
-    PacketWriter w = new PacketWriter();
-    w.u32(serial).f32(pos[0]).f32(pos[1]).f32(pos[2]).u32(timeStamp);
-    return new Packet(OP_POSITION_SYNC, w.toByteArray());
+  public static Packet encodePositionSync(int serial, float[] position, int timeStamp) {
+    return VillageMotionFields.encodePositionSync(serial, position, timeStamp);
   }
 
   public static PositionSync decodePositionSync(byte[] body) {
-    PacketReader r = new PacketReader(body);
-    if (r.remaining() < 20) {
-      throw new IllegalArgumentException("Truncated PositionSyncPacket (0xA8B2)");
-    }
-    int serial = (int) r.u32();
-    float x = f32(r);
-    float y = f32(r);
-    float z = f32(r);
-    int ts = (int) r.u32();
-    return new PositionSync(serial, x, y, z, ts);
+    return VillageMotionFields.decodePositionSync(body);
   }
 
   public static Packet encodeDirectionSync(
-      int serial, float[] pos, short dirX, short dirY, short moveX, short moveY) {
-    PacketWriter w = new PacketWriter();
-    w.u32(serial).f32(pos[0]).f32(pos[1]).f32(pos[2]);
-    w.u16(dirX).u16(dirY).u16(moveX).u16(moveY);
-    return new Packet(OP_DIRECTION_SYNC, w.toByteArray());
+      int serial, float[] position, short dirX, short dirY, short moveX, short moveY) {
+    return VillageMotionFields.encodeDirectionSync(serial, position, dirX, dirY, moveX, moveY);
   }
 
   public static DirectionSync decodeDirectionSync(byte[] body) {
-    PacketReader r = new PacketReader(body);
-    if (r.remaining() < 24) {
-      throw new IllegalArgumentException("Truncated DirectionSyncPacket (0x1379)");
-    }
-    int serial = (int) r.u32();
-    float x = f32(r);
-    float y = f32(r);
-    float z = f32(r);
-    return new DirectionSync(
-        serial, x, y, z, (short) r.u16(), (short) r.u16(), (short) r.u16(), (short) r.u16());
+    return VillageMotionFields.decodeDirectionSync(body);
   }
 
-  public static Packet encodeActionSync(int serial, ActionSync a) {
-    PacketWriter w = new PacketWriter();
-    w.u32(serial).u32(a.actionSerial()).u32(a.actionHash());
-    Map<String, String> params = a.params() == null ? Map.of() : a.params();
-    boolean hasParams = !params.isEmpty();
-    w.u8(hasParams ? 1 : 0);
-    if (hasParams) {
-      w.u16(OpcodeHash.hash16("Params")).u16(MAP_TYPE_TAG).u32(params.size());
-      for (var e : params.entrySet()) {
-        writeWString(w, e.getKey());
-        writeWString(w, e.getValue());
-      }
-    }
-    w.f32(a.x()).f32(a.y()).f32(a.z());
-    w.u16(a.dirX()).u16(a.dirY()).u16(a.moveX()).u16(a.moveY());
-    w.u32(a.clientTime()).u32(a.randomSeed()).u32(a.prevActionSerial()).u32(a.prevActionPlayTime());
-    w.u8(a.skipValidation() ? 1 : 0);
-    return new Packet(OP_ACTION_SYNC, w.toByteArray());
+  public static Packet encodeActionSync(int serial, ActionSync action) {
+    return VillageMotionFields.encodeActionSync(serial, action);
   }
 
   public static ActionSync decodeActionSync(byte[] body) {
-    PacketReader r = new PacketReader(body);
-    int serial = (int) r.u32();
-    int actionSerial = (int) r.u32();
-    int actionHash = (int) r.u32();
-    boolean hasParams = r.u8() != 0;
-    Map<String, String> params = new java.util.LinkedHashMap<>();
-    if (hasParams) {
-      if (r.u16() != OpcodeHash.hash16("Params") || r.u16() != MAP_TYPE_TAG) {
-        throw new IllegalArgumentException("Invalid ActionSync Params header");
-      }
-      int count = (int) r.u32();
-      if (count < 0 || count > 128) {
-        throw new IllegalArgumentException("ActionSync Params count out of bounds");
-      }
-      for (int i = 0; i < count; i++) {
-        params.put(readWString(r), readWString(r));
-      }
-    }
-    float x = f32(r);
-    float y = f32(r);
-    float z = f32(r);
-    short dx = (short) r.u16();
-    short dy = (short) r.u16();
-    short mx = (short) r.u16();
-    short my = (short) r.u16();
-    return new ActionSync(
-        serial, actionSerial, actionHash, params, x, y, z, dx, dy, mx, my,
-        (int) r.u32(), (int) r.u32(), (int) r.u32(), (int) r.u32(), r.u8() != 0);
-  }
-
-  private static float f32(PacketReader r) {
-    float v = Float.intBitsToFloat((int) r.u32());
-    if (!Float.isFinite(v)) {
-      throw new IllegalArgumentException("Nonfinite movement coordinate");
-    }
-    return v;
-  }
-
-  private static String readWString(PacketReader r) {
-    int count = r.u16();
-    if (count == 0 || r.remaining() < count * 2) {
-      throw new IllegalArgumentException("Invalid UTF-16LE wstring");
-    }
-    byte[] raw = r.bytes(count * 2);
-    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
-  }
-
-  private static void writeWString(PacketWriter w, String s) {
-    String safe = s == null ? "" : s;
-    w.u16(safe.length() + 1);
-    w.bytes(safe.getBytes(StandardCharsets.UTF_16LE));
-    w.u16(0);
+    return VillageMotionFields.decodeActionSync(body);
   }
 }
