@@ -122,6 +122,13 @@ public final class NpcSpawnTraitsRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 4 && "--read-hp".equals(args[0])) {
+      WaveSpawner.bindResourceRoot(Path.of(args[1]).toString());
+      long value = WaveSpawner.hpOf(args[2]);
+      require(value == Long.parseLong(args[3]), "projection disagrees with source life");
+      System.out.println("NPC_CURRENT_HP " + value);
+      return;
+    }
     if (args.length == 2 && "--fixture".equals(args[0])) {
       fixture(Path.of(args[1]));
       return;

@@ -9,7 +9,6 @@ package org.jfzr.data.sdb;
 import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -21,106 +20,58 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.stream.Stream;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
 import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 import org.jfzr.data.Database;
+import org.jfzr.data.sdb.SdbImportRows.Row;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class SdbImporter {
   private static final Logger log = LoggerFactory.getLogger(SdbImporter.class);
-  private static final int MAX_INCLUDE_DEPTH = 8;
-  private static final int RECORD_DEPTH = 3;
   private final Database db;
-  private final Map<String, LinkedHashSet<String>> schema = new LinkedHashMap<>();
-  private final Map<String, Integer> rowCount = new LinkedHashMap<>();
-  private final Map<String, String> sourceOf = new LinkedHashMap<>();
-  private final Map<String, Map<String, String>> fieldNames = new HashMap<>();
-  private final Map<String, Set<String>> occupiedColumns = new HashMap<>();
-  private final Map<String, String> canonicalTables = new HashMap<>();
-  private final Set<String> createdTables = new LinkedHashSet<>();
-  private final Deque<SdbImporter.Deferred> deferred = new ArrayDeque<>();
+  private SdbImportRows rows = new SdbImportRows();
 
-  public SdbImporter(Database inputDb) {
-    this.db = inputDb;
+  public SdbImporter(Database database) {
+    this.db = database;
   }
 
-  public List<SdbImporter.TableResult> importAll(Path inputPath) {
-    if (!Files.isDirectory(inputPath)) {
-      throw new IllegalArgumentException("\u4e0d\u662f\u76ee\u5f55: " + inputPath.toAbsolutePath());
-    } else {
-      inputPath = inputPath.toAbsolutePath().normalize();
-      schema.clear();
-      sourceOf.clear();
-      rowCount.clear();
-      createdTables.clear();
-      canonicalTables.clear();
-      fieldNames.clear();
-      occupiedColumns.clear();
-      deferred.clear();
-      ArrayList entries = new ArrayList();
-
-      try (Stream<Path> stream = Files.walk(inputPath)) {
-        stream
-            .filter(localPath -> Files.isRegularFile(localPath))
-            .filter(
-                path2 -> path2.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml"))
-            .sorted()
-            .forEach(entries::add);
+  public List<TableResult> importAll(Path directory) {
+    Path root = directory.toAbsolutePath().normalize();
+    if (!Files.isDirectory(root)) {
+      throw new IllegalArgumentException("不是目录: " + root);
+    }
+    rows = new SdbImportRows();
+    List<Path> files;
+    try (Stream<Path> walk = Files.walk(root)) {
+      files = walk.filter(Files::isRegularFile)
+          .filter(path -> path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml"))
+          .sorted().toList();
+    } catch (java.io.IOException | java.io.UncheckedIOException failure) {
+      throw new IllegalStateException("枚举目录失败: " + root, failure);
+    }
+    log.info("发现 {} 个 XML 文件", files.size());
+    // A complete directory walk already includes every local XML exactly once.
+    for (Path file : files) {
+      String sourceName = root.relativize(file).toString().replace('\\', '/');
+      try {
+        parseFile(file, sourceName);
       } catch (Exception failure) {
-        throw new IllegalStateException(
-            "\u679a\u4e3e\u76ee\u5f55\u5931\u8d25: " + inputPath, failure);
+        throw new IllegalStateException("SDB import stopped at " + sourceName, failure);
       }
-
-      log.info("\u53d1\u73b0 {} \u4e2a XML \u6587\u4ef6", entries.size());
-      LinkedHashSet members = new LinkedHashSet();
-
-      for (Path currentPath : (java.lang.Iterable<Path>) (java.lang.Iterable<?>) (entries)) {
-        try {
-          this.parseFile(currentPath, inputPath, 0, members);
-        } catch (Exception currentFailure) {
-          throw new IllegalStateException(
-              "SDB import stopped at " + inputPath.relativize(currentPath), currentFailure);
-        }
-      }
-
-      ArrayList<SdbImporter.TableResult> tableResultList = new ArrayList<>();
-
-      for (Entry entry : this.schema.entrySet()) {
-        tableResultList.add(
-            new SdbImporter.TableResult(
-                (String) entry.getKey(),
-                this.sourceOf.getOrDefault(entry.getKey(), "?"),
-                this.rowCount.getOrDefault(entry.getKey(), 0),
-                ((LinkedHashSet) entry.getValue()).size()));
-      }
-
-      tableResultList.sort(
-          (tableResult, inputTableResult) ->
-              Integer.compare(inputTableResult.rows(), tableResult.rows()));
-      return tableResultList;
     }
+    return rows.report();
   }
 
-  private void parseFile(Path inputPath, Path localPath, int offset, Set<Path> pathList)
-      throws Exception {
-    Path currentPath = inputPath.toAbsolutePath().normalize();
-    if (offset > 8 || !pathList.add(currentPath) || !Files.exists(currentPath)) {
-      return;
-    }
-
-    byte[] allBytes = Files.readAllBytes(currentPath);
-    String text = localPath.relativize(currentPath).toString().replace('\\', '/');
+  private void parseFile(Path file, String sourceFile) throws Exception {
+    byte[] allBytes = Files.readAllBytes(file);
     XMLInputFactory xmlInputFactory = XMLInputFactory.newInstance();
     xmlInputFactory.setProperty("javax.xml.stream.isCoalescing", Boolean.TRUE);
     xmlInputFactory.setProperty("javax.xml.stream.supportDTD", Boolean.FALSE);
@@ -133,17 +84,17 @@ public final class SdbImporter {
           java.util.HexFormat.of()
               .formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(allBytes));
       createImportMetadataTables(connection);
-      if (commitMatchingSource(connection, text, digest)) {
+      if (commitMatchingSource(connection, sourceFile, digest)) {
         return;
       }
-      LinkedHashMap<String, PreparedStatement> orderedLookup = new LinkedHashMap<>();
+      LinkedHashMap<String, PreparedStatement> statementsByShape = new LinkedHashMap<>();
       XMLStreamReader reader = createSourceReader(xmlInputFactory, sourceStream, allBytes);
-      try (AutoCloseable statements = () -> closeStatements(orderedLookup.values());
+      try (AutoCloseable statements = () -> closeStatements(statementsByShape.values());
           AutoCloseable source = reader::close) {
-        var scanner = new RecordScanner(localPath, offset);
+        var scanner = new RecordScanner();
         scanner.read(reader);
-        writeSourceRows(connection, orderedLookup, scanner.entries, text);
-        stampImportedSource(connection, text, digest);
+        writeSourceRows(connection, statementsByShape, scanner.entries, sourceFile);
+        stampImportedSource(connection, sourceFile, digest);
       } catch (Exception failure) {
         rollbackImport(connection, failure);
         throw failure;
@@ -214,14 +165,14 @@ public final class SdbImporter {
 
   private void writeSourceRows(
       Connection connection,
-      Map<String, PreparedStatement> orderedLookup,
+      Map<String, PreparedStatement> statementsByShape,
       List<RecordFrame> entries,
       String text)
       throws SQLException {
     for (RecordFrame rec : entries) {
       long parent = rec.parent == null ? 0L : rec.parent.rowId;
       rec.rowId =
-          writeRow(connection, orderedLookup, rec.row, text, rec.parentType, parent, rec.ordinal);
+          rows.writeRow(connection, statementsByShape, rec.row, text, rec.parentType, parent, rec.ordinal);
     }
   }
 
@@ -282,111 +233,81 @@ public final class SdbImporter {
   }
 
   /** Owns only the XML state for one source; records remain in parent-first on-disk order. */
-  private final class RecordScanner {
-    private final Path localPath;
-    private final int offset;
-    private final Map<String, Integer> lookup = new HashMap<>();
-    private final Deque<RecordFrame> arrayDeque = new ArrayDeque<>();
+  private static final class RecordScanner {
+    private final Map<String, Integer> rootCounts = new HashMap<>();
+    private final Deque<RecordFrame> openRecords = new ArrayDeque<>();
     private final List<RecordFrame> entries = new ArrayList<>();
-    private String currentText;
-    private int currentNumber = -1;
-    private int localNumber;
-
-    RecordScanner(Path localPath, int offset) {
-      this.localPath = localPath;
-      this.offset = offset;
-    }
+    private int elementDepth;
 
     void read(XMLStreamReader reader) throws XMLStreamException {
       while (reader.hasNext()) {
-        int number2 = reader.next();
-        if (number2 == XMLStreamConstants.START_ELEMENT) {
+        int event = reader.next();
+        if (event == XMLStreamConstants.START_ELEMENT) {
           handleStart(reader);
-        } else if (number2 == XMLStreamConstants.END_ELEMENT) {
+        } else if (event == XMLStreamConstants.END_ELEMENT) {
           handleEnd(reader.getLocalName());
         }
       }
     }
 
     private void handleStart(XMLStreamReader reader) {
-      localNumber++;
+      elementDepth++;
       String localName = reader.getLocalName();
-      String currentAttr = attr(reader, "type");
-      String localAttr = attr(reader, "value");
-      RecordFrame currentRec = arrayDeque.peek();
+      String type = attr(reader, "type");
+      String value = attr(reader, "value");
+      RecordFrame record = openRecords.peek();
       if ("item".equals(localName)) {
-        startItem(currentRec, currentAttr, localAttr);
-      } else if (currentRec != null && localNumber > currentRec.depth) {
-        startField(currentRec, localName, localAttr);
+        startItem(record, type, value);
+      } else if (record != null && elementDepth > record.depth) {
+        startField(record, localName, value);
       }
     }
 
-    private void startItem(RecordFrame currentRec, String currentAttr, String localAttr) {
-      if (currentAttr != null && currentAttr.contains("::")) {
-        String localText = currentRec == null ? "" : currentRec.row.type;
-        int number3 =
-            currentRec == null
-                ? lookup.getOrDefault(currentAttr, 0)
-                : currentRec.childCounts.merge(currentAttr, 1, Integer::sum) - 1;
-        if (currentRec == null) {
-          lookup.merge(currentAttr, 1, Integer::sum);
-        }
-        RecordFrame localRec =
-            new RecordFrame(new Row(currentAttr), localNumber, localText, currentRec, number3);
-        arrayDeque.push(localRec);
-        entries.add(localRec);
-      } else if (currentRec == null && "resource".equals(currentAttr) && localAttr != null) {
-        currentText = localAttr;
-        currentNumber = localNumber;
-      } else if (currentRec != null) {
-        currentRec.row.append(pathKey(currentRec.fieldPath), localAttr);
+    private void startItem(RecordFrame record, String type, String value) {
+      if (type != null && type.contains("::")) {
+        String parentType = record == null ? "" : record.row.type;
+        var siblings = record == null ? rootCounts : record.childCounts;
+        int ordinal = siblings.merge(type, 1, Integer::sum) - 1;
+        RecordFrame child =
+            new RecordFrame(new Row(type), elementDepth, parentType, record, ordinal);
+        openRecords.push(child);
+        entries.add(child);
+      } else if (record != null) {
+        record.row.append(pathKey(record.fieldPath), value);
       }
     }
 
-    private void startField(RecordFrame currentRec, String localName, String localAttr) {
-      Deque<String> deque = currentRec.fieldPath;
-      if (localAttr != null) {
-        String text2 = deque.isEmpty() ? "" : pathKey(deque) + "/";
-        currentRec.row.put(text2 + localName, localAttr);
+    private void startField(RecordFrame record, String localName, String value) {
+      Deque<String> deque = record.fieldPath;
+      if (value != null) {
+        String prefix = deque.isEmpty() ? "" : pathKey(deque) + "/";
+        record.row.put(prefix + localName, value);
         deque.push("\u0000skip:" + localName);
       } else {
         deque.push(localName);
       }
     }
 
-    private void handleEnd(String currentLocalName) {
-      RecordFrame currentRec = arrayDeque.peek();
-      if (currentRec != null && localNumber > currentRec.depth) {
-        finishField(currentRec.fieldPath, currentLocalName);
+    private void handleEnd(String closedName) {
+      RecordFrame record = openRecords.peek();
+      if (record != null && elementDepth > record.depth) {
+        finishField(record.fieldPath, closedName);
       }
-      if ("item".equals(currentLocalName)) {
-        finishItem(currentRec);
+      if ("item".equals(closedName) && record != null && record.depth == elementDepth) {
+        openRecords.pop();
       }
-      localNumber--;
+      elementDepth--;
     }
 
-    private void finishField(Deque<String> currentDeque, String currentLocalName) {
-      if (currentDeque.isEmpty()) {
+    private static void finishField(Deque<String> fieldPath, String closedName) {
+      if (fieldPath.isEmpty()) {
         return;
       }
-      String top = currentDeque.peek();
-      if (top.startsWith("\u0000skip:") && top.endsWith(":" + currentLocalName)) {
-        currentDeque.pop();
-      } else if (!"item".equals(currentLocalName) && top.equals(currentLocalName)) {
-        currentDeque.pop();
-      }
-    }
-
-    private void finishItem(RecordFrame currentRec) {
-      if (currentRec != null && currentRec.depth == localNumber) {
-        arrayDeque.pop();
-      } else if (currentRec == null && currentText != null && currentNumber == localNumber) {
-        Path path2 = resolveInclude(localPath, currentText);
-        currentText = null;
-        currentNumber = -1;
-        if (path2 != null) {
-          SdbImporter.this.deferred.push(new Deferred(path2, offset + 1));
-        }
+      String tag = fieldPath.peek();
+      boolean scalarEnded = tag.startsWith("\u0000skip:") && tag.endsWith(":" + closedName);
+      boolean objectEnded = !"item".equals(closedName) && tag.equals(closedName);
+      if (scalarEnded || objectEnded) {
+        fieldPath.pop();
       }
     }
   }
@@ -394,11 +315,10 @@ public final class SdbImporter {
   private static String pathKey(Deque<String> deque) {
     if (deque.isEmpty()) {
       return "array";
-    } else {
-      ArrayList entries = new ArrayList(deque);
-      Collections.reverse(entries);
-      return String.join("/", entries);
     }
+    var entries = new ArrayList<>(deque);
+    Collections.reverse(entries);
+    return String.join("/", entries);
   }
 
   private static String attr(XMLStreamReader reader, String inputType) {
@@ -411,327 +331,40 @@ public final class SdbImporter {
     return null;
   }
 
-  private static Path resolveInclude(Path inputPath, String inputType) {
-    String startsWith;
-    if (inputType.startsWith("/Database/")) {
-      startsWith = inputType.substring("/Database/".length());
-    } else {
-      if (inputType.startsWith("/")) {
-        startsWith = inputType.substring(1);
-      } else {
-        startsWith = inputType;
-      }
+  static String tableNameOf(String typeName, String inputType) {
+    String text = typeName != null && !typeName.isBlank() ? typeName : inputType;
+    int separator = text.lastIndexOf("::");
+    if (separator >= 0) {
+      text = text.substring(separator + 2);
     }
 
-    Path currentPath = inputPath.resolve(startsWith).normalize();
-    return Files.exists(currentPath) ? currentPath : null;
+    String table = colName(text);
+    return table.isEmpty() ? "unknown" : table;
   }
 
-  static String tableNameOf(String tableNameOfKey, String inputType) {
-    String text = tableNameOfKey != null && !tableNameOfKey.isBlank() ? tableNameOfKey : inputType;
-    int lastIndexOf = text.lastIndexOf("::");
-    if (lastIndexOf >= 0) {
-      text = text.substring(lastIndexOf + 2);
-    }
+  static String colName(String rawName) {
+    StringBuilder name = new StringBuilder(rawName.length());
 
-    String currentColName = colName(text);
-    return currentColName.isEmpty() ? "unknown" : currentColName;
-  }
-
-  static String colName(String colNameKey) {
-    StringBuilder textBuilder = new StringBuilder(colNameKey.length());
-
-    for (char character : colNameKey.toCharArray()) {
-      textBuilder.append(
+    for (char character : rawName.toCharArray()) {
+      name.append(
           !Character.isLetterOrDigit(character) && character != '_' ? '_' : character);
     }
 
-    if (textBuilder.length() == 0) {
-      textBuilder.append('_');
+    if (name.length() == 0) {
+      name.append('_');
     }
 
-    if (Character.isDigit(textBuilder.charAt(0))) {
-      textBuilder.insert(0, '_');
+    if (Character.isDigit(name.charAt(0))) {
+      name.insert(0, '_');
     }
 
-    return textBuilder.toString();
-  }
-
-  private static String asciiKey(String name) {
-    StringBuilder key = new StringBuilder(name.length());
-    for (int i = 0; i < name.length(); i++) {
-      char ch = name.charAt(i);
-      key.append(ch >= 'A' && ch <= 'Z' ? (char) (ch + ('a' - 'A')) : ch);
-    }
-    return key.toString();
-  }
-
-  private String columnFor(Connection connection, String table, String raw, Set<String> schema)
-      throws SQLException {
-    Map<String, String> names = fieldNames.get(table);
-    if (names == null) {
-      names = new HashMap<>();
-      Set<String> occupied = new java.util.HashSet<>();
-      for (String col : schema) {
-        occupied.add(asciiKey(col));
-      }
-
-      try (var findSdbSourceFieldMap =
-          connection.prepareStatement(
-              "SELECT raw_path,column_name FROM sdb_source_field_map WHERE table_name=?")) {
-        findSdbSourceFieldMap.setString(1, table);
-        try (var rows = findSdbSourceFieldMap.executeQuery()) {
-          while (rows.next()) {
-            names.put(rows.getString(1), rows.getString(2));
-            occupied.add(asciiKey(rows.getString(2)));
-          }
-        }
-      }
-      fieldNames.put(table, names);
-      occupiedColumns.put(table, occupied);
-    }
-    if (names.containsKey(raw)) {
-      return names.get(raw);
-    }
-
-    String base = colName(raw.replace('/', '_'));
-    if (Set.of("row_id", "src_file", "_parent_type", "_parent_row_id", "_ordinal")
-        .contains(asciiKey(base))) {
-      base = "f_" + base;
-    }
-
-    String candidate = base;
-    Set<String> occupied = occupiedColumns.get(table);
-    // A pre-existing catalog column may be adopted only by its exact spelling.
-    if (occupied.contains(asciiKey(candidate))
-        && (!schema.contains(candidate) || names.containsValue(candidate))) {
-      int suffix = 2;
-      do {
-        candidate = base + "_" + suffix++;
-      } while (occupied.contains(asciiKey(candidate)));
-    }
-    try (var save = connection.prepareStatement("INSERT INTO sdb_source_field_map VALUES(?,?,?)")) {
-      save.setString(1, table);
-      save.setString(2, raw);
-      save.setString(3, candidate);
-      save.executeUpdate();
-    }
-    occupied.add(asciiKey(candidate));
-    names.put(raw, candidate);
-    return candidate;
-  }
-
-  private long writeRow(
-      Connection inputType,
-      Map<String, PreparedStatement> preparedStatementByKey,
-      SdbImporter.Row inputRow,
-      String writeRowKey,
-      String inputWriteRowKey,
-      long writeRowId,
-      int offset)
-      throws SQLException {
-    String proposed = tableNameOf(inputRow.type, "record");
-    // SQLite treats ASCII case variants as one physical table. All state for
-    // both spellings must therefore share one key, including the source stamp check.
-    String text = canonicalTables.computeIfAbsent(asciiKey(proposed), ignored -> proposed);
-    LinkedHashSet members =
-        this.schema.computeIfAbsent(text, localWriteRowKey -> new LinkedHashSet<>());
-    this.sourceOf.putIfAbsent(text, writeRowKey);
-
-    for (String currentText : new String[] {"_parent_type", "_parent_row_id", "_ordinal"}) {
-      members.add(currentText);
-    }
-
-    boolean currentAdd = this.createdTables.add(text);
-    if (currentAdd) {
-      try (Statement probe = inputType.createStatement();
-          ResultSet columns = probe.executeQuery("PRAGMA table_info(" + quote(text) + ")")) {
-        while (columns.next()) {
-          members.add(columns.getString("name"));
-        }
-      }
-    }
-    ArrayList entries = new ArrayList();
-    LinkedHashMap orderedLookup = new LinkedHashMap();
-
-    for (String localText : inputRow.cols.keySet()) {
-      String currentColumnFor = columnFor(inputType, text, localText, members);
-      orderedLookup.put(localText, currentColumnFor);
-      if (members.add(currentColumnFor)) {
-        entries.add(currentColumnFor);
-      }
-    }
-
-    ensureRowTableShape(inputType, text, currentAdd, members, entries);
-
-    checkLegacyCatalogRows(inputType, preparedStatementByKey, text, writeRowKey);
-    return insertCatalogRow(
-        inputType,
-        preparedStatementByKey,
-        inputRow,
-        writeRowKey,
-        inputWriteRowKey,
-        writeRowId,
-        offset,
-        text,
-        orderedLookup);
-  }
-
-  private long insertCatalogRow(
-      Connection inputType,
-      Map<String, PreparedStatement> preparedStatementByKey,
-      SdbImporter.Row inputRow,
-      String writeRowKey,
-      String inputWriteRowKey,
-      long writeRowId,
-      int offset,
-      String text,
-      LinkedHashMap orderedLookup)
-      throws SQLException {
-    ArrayList<String> currentEntries = new ArrayList<>();
-    ArrayList localEntries = new ArrayList();
-    currentEntries.add("src_file");
-    localEntries.add(writeRowKey);
-    currentEntries.add("_parent_type");
-    localEntries.add(inputWriteRowKey);
-    currentEntries.add("_parent_row_id");
-    localEntries.add(String.valueOf(writeRowId));
-    currentEntries.add("_ordinal");
-    localEntries.add(String.valueOf(offset));
-
-    for (Entry entry :
-        (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (orderedLookup.entrySet())) {
-      String rawPath = (String) entry.getKey();
-      String columnName = (String) entry.getValue();
-      String rawValue = inputRow.cols.get(rawPath);
-      currentEntries.add(columnName);
-      localEntries.add(SdbScalarOverrides.normalizeImportedValue(text, columnName, rawValue));
-    }
-
-    String text4 =
-        "INSERT INTO "
-            + quote(text)
-            + " ("
-            + String.join(",", currentEntries.stream().map(SdbImporter::quote).toList())
-            + ") VALUES ("
-            + String.join(",", Collections.nCopies(currentEntries.size(), "?"))
-            + ")";
-    PreparedStatement localStatement =
-        (PreparedStatement)
-            preparedStatementByKey.get(text + "|" + String.join(",", currentEntries));
-    if (localStatement == null) {
-      localStatement = inputType.prepareStatement(text4);
-      preparedStatementByKey.put(text + "|" + String.join(",", currentEntries), localStatement);
-    }
-
-    for (int index = 0; index < localEntries.size(); index++) {
-      localStatement.setString(index + 1, (String) localEntries.get(index));
-    }
-
-    localStatement.executeUpdate();
-    this.rowCount.merge(text, 1, Integer::sum);
-
-    long identifier;
-    try (Statement statement2 = inputType.createStatement();
-        ResultSet currentRows = statement2.executeQuery("SELECT last_insert_rowid()"); ) {
-      identifier = currentRows.next() ? currentRows.getLong(1) : 0L;
-    }
-
-    return identifier;
-  }
-
-  private static String quote(String quoteKey) {
-    return "\"" + quoteKey.replace("\"", "\"\"") + "\"";
-  }
-
-  private static String sha256(byte[] payload) throws Exception {
-    MessageDigest messageDigest = MessageDigest.getInstance("SHA-256");
-    byte[] currentDigest = messageDigest.digest(payload);
-    StringBuilder textBuilder = new StringBuilder(currentDigest.length * 2);
-
-    for (byte flag : currentDigest) {
-      textBuilder.append(String.format("%02x", flag));
-    }
-
-    return textBuilder.toString();
+    return name.toString();
   }
 
   public Set<String> tables() {
-    return new TreeSet<>(this.schema.keySet());
-  }
-
-  private static record Deferred(Path path, int depth) {}
-
-  private static final class Row {
-    final String type;
-    final LinkedHashMap<String, String> cols = new LinkedHashMap<>();
-
-    Row(String inputType) {
-      this.type = inputType;
-    }
-
-    void put(String putKey, String inputPutKey) {
-      if (inputPutKey != null) {
-        this.cols.putIfAbsent(putKey, inputPutKey);
-      }
-    }
-
-    void append(String appendKey, String inputAppendKey) {
-      if (inputAppendKey != null) {
-        this.cols.merge(
-            appendKey,
-            inputAppendKey,
-            (localAppendKey, appendKey2) -> localAppendKey + "|" + appendKey2);
-      }
-    }
+    return rows.tables();
   }
 
   public static record TableResult(String table, String sourceFile, int rows, int columns) {}
 
-  private static void ensureRowTableShape(
-      Connection inputType, String text, boolean currentAdd, LinkedHashSet members, List entries)
-      throws SQLException {
-    try (Statement currentStatement = inputType.createStatement()) {
-      if (currentAdd && !members.contains("row_id")) {
-        StringBuilder textBuilder =
-            new StringBuilder(
-                "CREATE TABLE IF NOT EXISTS "
-                    + quote(text)
-                    + " (row_id INTEGER PRIMARY KEY AUTOINCREMENT, src_file TEXT");
-
-        for (String text2 : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (members)) {
-          textBuilder.append(", ").append(quote(text2)).append(" TEXT");
-        }
-
-        textBuilder.append(')');
-        currentStatement.execute(textBuilder.toString());
-      } else {
-        for (String text3 : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (entries)) {
-          currentStatement.execute(
-              "ALTER TABLE " + quote(text) + " ADD COLUMN " + quote(text3) + " TEXT");
-        }
-      }
-    }
-  }
-
-  private static void checkLegacyCatalogRows(
-      Connection inputType,
-      Map<String, PreparedStatement> preparedStatementByKey,
-      String text,
-      String writeRowKey)
-      throws SQLException {
-    String legacyKey = text + "|legacy-file-check|" + writeRowKey;
-    if (!preparedStatementByKey.containsKey(legacyKey)) {
-      PreparedStatement prior =
-          inputType.prepareStatement("SELECT 1 FROM " + quote(text) + " WHERE src_file=? LIMIT 1");
-      preparedStatementByKey.put(legacyKey, prior);
-      prior.setString(1, writeRowKey);
-      try (ResultSet rows = prior.executeQuery()) {
-        if (rows.next()) {
-          throw new SQLException(
-              "Catalog contains rows for this source without an import stamp; rebuild separately");
-        }
-      }
-    }
-  }
 }

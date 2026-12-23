@@ -28,7 +28,7 @@ final class NpcXmlCatalog {
       Map<String, Map<String, Field>> named,
       ConcurrentHashMap<String, NpcSpawnTraits> spawnTraits) {}
 
-  private static final Set<String> FIELDS =
+  static final Set<String> FIELDS =
       Set.of(
           "Id",
           "BaseNpcId",
@@ -134,57 +134,71 @@ final class NpcXmlCatalog {
       return cached;
     }
 
-    var base = new HashMap<String, Map<String, Field>>();
-    var named = new HashMap<String, Map<String, Field>>();
-    if (Files.isDirectory(directory)) {
-      try (var all = Files.walk(directory)) {
-        var files = all.filter(Files::isRegularFile)
-            .filter(path -> path.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".xml"))
-            .sorted().toList();
-        var fragments = org.jfzr.data.OrderedXmlBatch.read(files, () -> {
-          var xml = XMLInputFactory.newFactory();
-          xml.setProperty(XMLInputFactory.SUPPORT_DTD, false);
-          xml.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
-          return path -> fragment(xml, path);
-        });
-        for (var fragment : fragments) {
-          fragment.base().forEach(base::putIfAbsent);
-          fragment.named().forEach(named::putIfAbsent);
-        }
-      } catch (Exception failure) {
-        throw new IllegalStateException("Cannot index configured NPC definitions at " + directory, failure);
-      }
+    if (!Files.isDirectory(directory)) {
+      cached = new Data(directory, Map.of(), Map.of(), new ConcurrentHashMap<>());
+      return cached;
     }
-    cached = new Data(directory, Map.copyOf(base), Map.copyOf(named), new ConcurrentHashMap<>());
+    try (var all = Files.walk(directory)) {
+      var files = all.filter(Files::isRegularFile)
+          .filter(path -> path.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".xml"))
+          .sorted().toList();
+      var snapshot = snapshot(directory, files);
+      cached = new Data(directory, Map.copyOf(snapshot.base()), Map.copyOf(snapshot.named()),
+          new ConcurrentHashMap<>());
+    } catch (Exception failure) {
+      throw new IllegalStateException("Cannot index configured NPC definitions at " + directory, failure);
+    }
     return cached;
   }
 
-  private record Fragment(Map<String, Map<String, Field>> base, Map<String, Map<String, Field>> named) {}
+  record Fragment(Map<String, Map<String, Field>> base, Map<String, Map<String, Field>> named,
+      byte[] fingerprint) {}
+
+  private static Fragment snapshot(Path directory, List<Path> files) throws Exception {
+    var store = new NpcProjectionStore(directory);
+    var found = store.read(files);
+    if (found != null) {
+      return found;
+    }
+    var fragments = org.jfzr.data.OrderedXmlBatch.read(files, () -> {
+      var parser = XMLInputFactory.newFactory();
+      parser.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+      parser.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+      return path -> fragment(parser, path);
+    });
+    var base = new HashMap<String, Map<String, Field>>();
+    var named = new HashMap<String, Map<String, Field>>();
+    for (var part : fragments) {
+      part.base().forEach(base::putIfAbsent);
+      part.named().forEach(named::putIfAbsent);
+    }
+    byte[] summary = store.sources(files, fragments.stream().map(Fragment::fingerprint).toList());
+    store.save(summary, base, named);
+    return new Fragment(base, named, summary);
+  }
 
   private static Fragment fragment(XMLInputFactory xml, Path path) {
     var base = new HashMap<String, Map<String, Field>>();
     var named = new HashMap<String, Map<String, Field>>();
-    try {
-      indexNpcXmlFile(xml, path, base, named);
-      return new Fragment(base, named);
-    } catch (Exception failure) {
-      throw new IllegalArgumentException("Invalid NPC document " + path.getFileName(), failure);
-    }
-  }
-
-  private static void indexNpcXmlFile(
-      XMLInputFactory xml,
-      Path file,
-      Map<String, Map<String, Field>> base,
-      Map<String, Map<String, Field>> named)
-      throws Exception {
-    try (var in = Files.newInputStream(file)) {
-      XMLStreamReader reader = xml.createXMLStreamReader(in);
+    var digest = NpcProjectionStore.digest();
+    try (var raw = Files.newInputStream(path);
+        var input = new java.security.DigestInputStream(raw, digest)) {
+      // The caller owns the stream; do not let a StAX implementation close it before final hashing.
+      var parserInput = new java.io.FilterInputStream(input) {
+        @Override public void close() {
+          // The outer try-with-resources closes the underlying file.
+        }
+      };
+      var reader = xml.createXMLStreamReader(parserInput);
       try {
         read(reader, base, named);
+        input.transferTo(java.io.OutputStream.nullOutputStream());
       } finally {
         reader.close();
       }
+      return new Fragment(base, named, digest.digest());
+    } catch (Exception failure) {
+      throw new IllegalArgumentException("Invalid NPC document " + path.getFileName(), failure);
     }
   }
 
