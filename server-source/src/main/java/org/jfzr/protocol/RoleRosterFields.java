@@ -1,3 +1,7 @@
+// 【模块职责】组织角色列表的等级、币值、删除日期与村庄字段。
+// 【上游入口与下游输出】RoleListBuilder 传入单角色持久化快照。
+// 【线程模型与不变量】列表展示不修改余额、日期或所在场景。
+// 【安全修改指南（供人类与轻量 AI 阅读）】测试新建角色、已有角色及本地化文本。
 // Character list level, currency, deletion dates and village state.
 package org.jfzr.protocol;
 

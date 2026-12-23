@@ -1,3 +1,7 @@
+// 【模块职责】处理库存视图和移动结果回执。
+// 【上游入口与下游输出】FeatureHandler 接收已正常分派的玩家库存请求。
+// 【线程模型与不变量】复用原会话及库存事务，提交后再发布结果。
+// 【安全修改指南（供人类与轻量 AI 阅读）】核对槽位、数量与移动失败情形，不能重放静态回执。
 // Inventory presentation and move results. Owned by the same FeatureHandler session lifecycle.
 package org.jfzr.feature;
 

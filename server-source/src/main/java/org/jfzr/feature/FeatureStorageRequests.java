@@ -1,3 +1,7 @@
+// 【模块职责】处理仓库清单、购买日期和物品领取。
+// 【上游入口与下游输出】仓库业务从 FeatureHandler 进入并返回当前真实存储视图。
+// 【线程模型与不变量】沿用所属会话及数据库的事务边界。
+// 【安全修改指南（供人类与轻量 AI 阅读）】验证空仓库、有效领取与重复操作的结果。
 // Storage lists, purchase dates and claims. Owned by the same FeatureHandler session lifecycle.
 package org.jfzr.feature;
 

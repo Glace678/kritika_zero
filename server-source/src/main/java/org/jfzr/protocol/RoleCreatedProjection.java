@@ -1,3 +1,7 @@
+// 【模块职责】组织新角色初始背包、进度与任务视图。
+// 【上游入口与下游输出】创角展示帧输入已保存角色，输出已有创建响应字段。
+// 【线程模型与不变量】不在组帧时发奖或修改角色任务。
+// 【安全修改指南（供人类与轻量 AI 阅读）】核对创建回包及唯一依法变化的实时时间字段。
 // Initial inventory, progression and mission fields of a new role.
 package org.jfzr.protocol;
 

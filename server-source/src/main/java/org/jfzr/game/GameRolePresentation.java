@@ -1,3 +1,7 @@
+// 【模块职责】处理角色姿态、本地化名称与职业展示。
+// 【上游入口与下游输出】GameContext 为已选角色发布已有定义的场景数据。
+// 【线程模型与不变量】仅发布当前角色视图，不把展示值写回角色属性。
+// 【安全修改指南（供人类与轻量 AI 阅读）】以普通角色核对名字、职业及场景包字段。
 // Published actor pose, localized role display and class presentation.
 package org.jfzr.game;
 

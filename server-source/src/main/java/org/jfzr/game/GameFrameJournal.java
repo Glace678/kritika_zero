@@ -1,3 +1,7 @@
+// 【模块职责】管理可选游戏事件记录及有序关闭。
+// 【上游入口与下游输出】GameContext 创建和关闭记录器；工作线程消费已提交的记录。
+// 【线程模型与不变量】单个记录器拥有自己的写入生命周期，不占用玩家状态锁。
+// 【安全修改指南（供人类与轻量 AI 阅读）】验证启用、禁用与停机清空三种路径。
 // Optional owned frame journal and orderly writer shutdown.
 package org.jfzr.game;
 

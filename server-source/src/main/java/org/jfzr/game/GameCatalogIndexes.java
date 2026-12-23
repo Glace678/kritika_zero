@@ -1,3 +1,7 @@
+// 【模块职责】管理任务索引与已预载关卡目录的发布。
+// 【上游入口与下游输出】GameContext 提供数据源，向角色和关卡查询返回索引。
+// 【线程模型与不变量】完整构建后原子发布关卡目录；按原规则懒加载任务数据。
+// 【安全修改指南（供人类与轻量 AI 阅读）】改缓存时验证无半初始化数据，不把必要工作挪至监听之后。
 // Lazy quest data and atomic publication of the preloaded stage index.
 package org.jfzr.game;
 

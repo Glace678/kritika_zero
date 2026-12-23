@@ -1,3 +1,7 @@
+// 【模块职责】写入后台业务邮件并生成查询行。
+// 【上游入口与下游输出】已授权路由传来目标角色，返回持久化信件摘要。
+// 【线程模型与不变量】信件内容按原批写事务提交，不另开提交通道。
+// 【安全修改指南（供人类与轻量 AI 阅读）】在隔离角色库核对一封信与审计记录，不联系真实用户。
 // Validated mailbox transactions and result projections. No external entry point is added.
 package org.jfzr.admin;
 

@@ -1,3 +1,7 @@
+// 【模块职责】组织游戏循环的普通消息、批次、余额和状态发布。
+// 【上游入口与下游输出】GameContext 把事件交给所属会话及通道。
+// 【线程模型与不变量】写包必须沿用原事件循环，批次收尾后才触发刷新。
+// 【安全修改指南（供人类与轻量 AI 阅读）】核对包序、余额与关闭中的通道，不能伪造回执。
 // Game-event-loop publication, batching, ordinary balances and status.
 package org.jfzr.game;
 

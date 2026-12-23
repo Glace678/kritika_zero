@@ -1,3 +1,7 @@
+// 【模块职责】记录连接活动计数与一次性普通业务通知。
+// 【上游入口与下游输出】Session 调用并返回当前连接的活动状态。
+// 【线程模型与不变量】每个 Session 独占状态，通知去重不跨连接。
+// 【安全修改指南（供人类与轻量 AI 阅读）】测试两个独立会话的计数和通知互不串用。
 // Connection activity counters and ordinary one-shot service notifications.
 // Updated on the owning game session event loop; field visibility semantics are unchanged.
 package org.jfzr.session;

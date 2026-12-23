@@ -1,3 +1,7 @@
+// 【模块职责】保存村庄姿态、返回点和场景发布标志。
+// 【上游入口与下游输出】Session 在选角、返城与展示期间更新本角色状态。
+// 【线程模型与不变量】每一连接独立保存坐标与标志，不替代服务器位置判定。
+// 【安全修改指南（供人类与轻量 AI 阅读）】恢复角色后核对朝向、返回点及发布次数。
 // Village pose, return reports and scene publication flags.
 // Updated on the owning game session event loop; field visibility semantics are unchanged.
 package org.jfzr.session;

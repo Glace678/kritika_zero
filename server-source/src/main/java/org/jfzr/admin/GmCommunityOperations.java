@@ -1,3 +1,7 @@
+// 【模块职责】执行已授权的本地通知与会话操作并读取服务状态。
+// 【上游入口与下游输出】LiveGmOperator 分派；向原有会话管理器及服务提交动作。
+// 【线程模型与不变量】持有现有服务引用，未连接玩家不得计入广播结果。
+// 【安全修改指南（供人类与轻量 AI 阅读）】用隔离会话测试通知计数，不改鉴权或会话凭据。
 // Already-authorized notices, session actions and service status. No external entry point is added.
 package org.jfzr.admin;
 

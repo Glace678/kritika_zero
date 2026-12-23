@@ -1,3 +1,7 @@
+// 【模块职责】从自有角色表读取与账号对应的展示快照。
+// 【上游入口与下游输出】角色列表查询传入连接和选择范围，返回同一角色数据。
+// 【线程模型与不变量】只读既有事务和数据源，不根据客户端显示反写记录。
+// 【安全修改指南（供人类与轻量 AI 阅读）】核对角色所有者、缺省字段和装备引用。
 // Read one persisted role snapshot from the owned account and character tables.
 package org.jfzr.protocol;
 

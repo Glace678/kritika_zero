@@ -1,3 +1,7 @@
+// 【模块职责】组织场景角色的姿态与进度展示字段。
+// 【上游入口与下游输出】场景业务帧输入已确认角色，返回当前场景视图。
+// 【线程模型与不变量】只读本次快照，不驱动移动或进度提交。
+// 【安全修改指南（供人类与轻量 AI 阅读）】对照初始和更新视图，不改变数值公式。
 // Ordinary pose and progression fields for scene actors.
 package org.jfzr.protocol;
 

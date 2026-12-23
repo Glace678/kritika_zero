@@ -1,3 +1,7 @@
+// 【模块职责】按房间维护战斗实体、生命值、落点和发奖队列。
+// 【上游入口与下游输出】Session 把本次遭遇内事件交给实体状态。
+// 【线程模型与不变量】实体、掉落和奖励不跨会话或关卡泄漏。
+// 【安全修改指南（供人类与轻量 AI 阅读）】核对重生、换房和正常清理后的实体集合。
 // Room-scoped actors, combat health, drop positions and award queues.
 // Updated on the owning game session event loop; field visibility semantics are unchanged.
 package org.jfzr.session;

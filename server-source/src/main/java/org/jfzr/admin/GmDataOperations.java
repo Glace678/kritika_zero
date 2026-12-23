@@ -1,3 +1,7 @@
+// 【模块职责】管理自有 SQLite 准备、只读视图、备份及历史结果。
+// 【上游入口与下游输出】管理路由在权限校验后调用，数据返回原有查询页。
+// 【线程模型与不变量】遵循既有 SQLite 批写与结果读取边界。
+// 【安全修改指南（供人类与轻量 AI 阅读）】核对独立快照和事务结果；勿引入额外管理端点。
 // Owned SQLite setup, read models, ordinary backup and stored result data. No external entry point is added.
 package org.jfzr.admin;
 

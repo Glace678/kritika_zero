@@ -1,3 +1,7 @@
+// 【模块职责】构造装备及职业展示的业务视图。
+// 【上游入口与下游输出】角色业务分派提交装备快照，输出分组的展示帧。
+// 【线程模型与不变量】快照只读，装备穿脱事务不在此处处理。
+// 【安全修改指南（供人类与轻量 AI 阅读）】对照不同装备槽位的字节序及列表长度。
 // First-party equipment list and class-presentation views.
 package org.jfzr.protocol;
 

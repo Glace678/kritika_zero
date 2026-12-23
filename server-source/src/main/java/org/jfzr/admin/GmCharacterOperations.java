@@ -1,3 +1,7 @@
+// 【模块职责】处理已授权的角色字段、倍率设置和目录查询。
+// 【上游入口与下游输出】现有 GM 路由先鉴权，再传入角色与配置对象。
+// 【线程模型与不变量】读写沿用既有连接及结果发布顺序。
+// 【安全修改指南（供人类与轻量 AI 阅读）】检查原有权限前置和配置落盘，不增加管理入口。
 // Player fields, normal rate configuration and catalog reads. No external entry point is added.
 package org.jfzr.admin;
 

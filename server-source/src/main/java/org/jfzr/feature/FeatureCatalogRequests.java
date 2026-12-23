@@ -1,3 +1,7 @@
+// 【模块职责】组装目录分页、商品清单和已有余额视图。
+// 【上游入口与下游输出】FeatureHandler 分派普通目录请求并发布已有回复。
+// 【线程模型与不变量】沿用所属玩家会话的状态和响应顺序。
+// 【安全修改指南（供人类与轻量 AI 阅读）】核对空页、正常分页及余额，不改商品价格。
 // Catalog pages, product listings and balances. Owned by the same FeatureHandler session lifecycle.
 package org.jfzr.feature;
 

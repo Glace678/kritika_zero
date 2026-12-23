@@ -1,3 +1,7 @@
+// 【模块职责】组装技能槽、称号、状态与装备面板条目。
+// 【上游入口与下游输出】角色列表构造器按原顺序读取面板字段。
+// 【线程模型与不变量】只处理选中角色的快照，不持有账号级可变状态。
+// 【安全修改指南（供人类与轻量 AI 阅读）】核对空数据、切换角色和正常多条目。
 // Skill/slot, status, title and equipment projections.
 package org.jfzr.protocol;
 

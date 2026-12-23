@@ -1,3 +1,7 @@
+// 【模块职责】生成外观自定义、衣橱标识和配置值。
+// 【上游入口与下游输出】角色列表和外观帧从此处取得现有值。
+// 【线程模型与不变量】只读本次角色及原有配置，保持缺省值和顺序。
+// 【安全修改指南（供人类与轻量 AI 阅读）】用常规职业和非 ASCII 名称比对输出。
 // Customization, wardrobe identity and configuration field values.
 package org.jfzr.protocol;
 

@@ -1,3 +1,7 @@
+// 【模块职责】在开放监听前准备数据库、资源与任务索引。
+// 【上游入口与下游输出】Bootstrap 构造 GameContext 时调用，返回可用目录状态。
+// 【线程模型与不变量】必要初始化完成才向现有上下文发布，不跨启动复用半成品。
+// 【安全修改指南（供人类与轻量 AI 阅读）】用真实服务入口测准备时间并核对三监听就绪顺序。
 // Prepare database, stage resources and quest index before startup completes.
 package org.jfzr.game;
 

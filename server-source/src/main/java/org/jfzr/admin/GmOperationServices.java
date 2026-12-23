@@ -1,3 +1,7 @@
+// 【模块职责】绑定单个后台操作器使用的数据库及本地服务。
+// 【上游入口与下游输出】LiveGmOperator 构造后把依赖交给已有事务与通知操作。
+// 【线程模型与不变量】服务引用不跨管理实例共享，不承担权限决定。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整依赖连接时保持原授权入口与关闭顺序。
 // Per-operator dependencies for actions after the existing authorization dispatcher.
 // Only the owning operator supplies the audit writer; the audit implementation stays private.
 package org.jfzr.admin;

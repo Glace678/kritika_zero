@@ -1,3 +1,7 @@
+// 【模块职责】维护背包恢复、装备版本和已发布状态。
+// 【上游入口与下游输出】Session 为装备或属性展示处理器传递当前会话视图。
+// 【线程模型与不变量】不共享其他连接的版本、恢复队列或展示缓存。
+// 【安全修改指南（供人类与轻量 AI 阅读）】验证穿脱后发布和第二会话隔离。
 // Inventory restore, equipment revisions and published status projections.
 // Updated on the owning game session event loop; field visibility semantics are unchanged.
 package org.jfzr.session;

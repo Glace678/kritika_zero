@@ -1,3 +1,7 @@
+// 【模块职责】维护副本、许可、波次确认、门与加载状态。
+// 【上游入口与下游输出】Session 向本次角色的关卡处理器提供已有状态。
+// 【线程模型与不变量】跟随单会话生命周期，换房时沿原规则重置。
+// 【安全修改指南（供人类与轻量 AI 阅读）】验证连续进房与重复确认，不改变关卡玩法。
 // Dungeon run, stage license, wave acknowledgement, door and loading state.
 // Updated on the owning game session event loop; field visibility semantics are unchanged.
 package org.jfzr.session;
