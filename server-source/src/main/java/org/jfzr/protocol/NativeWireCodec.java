@@ -230,58 +230,12 @@ public final class NativeWireCodec {
       }
     }
 
-    float f32(String f32Key) {
-      int currentPosition = this.position();
-      float amount;
-      if (this.reading) {
-        amount = Float.intBitsToFloat((int) this.raw(4, 0L));
-      } else {
-        Object currentInput = this.input(f32Key);
-        if (!(currentInput instanceof Number)) {
-          throw this.error("Expected float " + f32Key);
-        }
-
-        amount = ((Number) currentInput).floatValue();
-        this.raw(4, (long) Float.floatToRawIntBits(amount));
-      }
-
-      if (!Float.isFinite(amount)) {
-        throw this.error("Nonfinite float");
-      } else {
-        if (this.reading) {
-          this.values.put(f32Key, amount);
-        }
-
-        this.field(f32Key, "f32", currentPosition, amount);
-        return amount;
-      }
+    float f32(String key) {
+      return NativeWireFloats.f32(this, key);
     }
 
-    double f64(String f64Key) {
-      int currentPosition = this.position();
-      double amount;
-      if (this.reading) {
-        amount = Double.longBitsToDouble(this.raw(8, 0L));
-      } else {
-        Object currentInput = this.input(f64Key);
-        if (!(currentInput instanceof Number)) {
-          throw this.error("Expected double " + f64Key);
-        }
-
-        amount = ((Number) currentInput).doubleValue();
-        this.raw(8, Double.doubleToRawLongBits(amount));
-      }
-
-      if (!Double.isFinite(amount)) {
-        throw this.error("Nonfinite double");
-      } else {
-        if (this.reading) {
-          this.values.put(f64Key, amount);
-        }
-
-        this.field(f64Key, "f64", currentPosition, amount);
-        return amount;
-      }
+    double f64(String key) {
+      return NativeWireFloats.f64(this, key);
     }
 
     void string(String stringKey) {

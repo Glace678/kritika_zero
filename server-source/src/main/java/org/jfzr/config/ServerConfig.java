@@ -193,4 +193,32 @@ public record ServerConfig(
 
     private FrameMode() {}
   }
+
+  /** Check the configured resource root and temporarily reserve each local port before boot. */
+  public void checkLocalEnvironment() throws java.io.IOException {
+    if (!java.nio.file.Files.isRegularFile(
+        java.nio.file.Path.of(resourceRoot(), "Common", "Database", "DBList.xml"))) {
+      throw new IllegalArgumentException(
+          "Resource root does not contain Common/Database/DBList.xml: " + resourceRoot());
+    }
+    java.util.Set<Integer> checkedPorts = new java.util.HashSet<>();
+    for (int port : new int[] {worldStatusPort(), gatewayPort(), gamePort()}) {
+      if (port < 1 || port > 65535 || !checkedPorts.add(port)) {
+        throw new IllegalArgumentException(
+            "Ports must be distinct and between 1 and 65535: " + port);
+      }
+      try (java.net.ServerSocket socket = new java.net.ServerSocket()) {
+        socket.setReuseAddress(false);
+        socket.bind(new java.net.InetSocketAddress(bindAddress(), port));
+      } catch (java.io.IOException ioException) {
+        throw new java.io.IOException(
+            "Cannot listen on "
+                + bindAddress()
+                + ":"
+                + port
+                + "; stop the other server or choose different ports",
+            ioException);
+      }
+    }
+  }
 }

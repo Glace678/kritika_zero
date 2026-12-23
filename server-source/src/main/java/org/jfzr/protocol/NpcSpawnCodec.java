@@ -6,27 +6,12 @@
 
 package org.jfzr.protocol;
 
-import java.io.ByteArrayOutputStream;
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
 public final class NpcSpawnCodec {
   public static final int CREATE_NPC = 27988;
-  public static final int CREATE_POP_INFO_NPC = 63236;
-  private static final List<String> STATUS_CONTAINERS =
-      List.of(
-          "StringContainer",
-          "FloatContainer",
-          "IntContainer",
-          "BoolContainer",
-          "VectorContainer",
-          "Int64Container",
-          "KeyDataContainer");
 
   private NpcSpawnCodec() {}
 
@@ -71,7 +56,7 @@ public final class NpcSpawnCodec {
 
   public static byte[] encode(NpcSpawnCodec.CreateNpc createNpc) {
     Objects.requireNonNull(createNpc);
-    NpcSpawnCodec.Writer writer = new NpcSpawnCodec.Writer();
+    NpcSpawnWriter writer = new NpcSpawnWriter();
     writer.string(createNpc.npcId);
     writer.string(createNpc.teamId);
     writer.string(createNpc.defaultActionId);
@@ -110,7 +95,7 @@ public final class NpcSpawnCodec {
 
   public static byte[] encode(NpcSpawnCodec.CreatePopInfoNpc createPopInfoNpc) {
     Objects.requireNonNull(createPopInfoNpc);
-    NpcSpawnCodec.Writer writer = new NpcSpawnCodec.Writer();
+    NpcSpawnWriter writer = new NpcSpawnWriter();
     writer.u32(createPopInfoNpc.index);
     writer.u32(createPopInfoNpc.serial);
     writer.u32(createPopInfoNpc.stageMasterSerial);
@@ -128,7 +113,7 @@ public final class NpcSpawnCodec {
   }
 
   public static NpcSpawnCodec.Decoded<NpcSpawnCodec.CreateNpc> decodeCreateNpc(byte[] payload) {
-    NpcSpawnCodec.Reader reader = new NpcSpawnCodec.Reader(payload);
+    NpcSpawnReader reader = new NpcSpawnReader(payload);
     String currentString = reader.string("NpcId");
     String localString = reader.string("TeamId");
     String string2 = reader.string("DefaultActionId");
@@ -175,10 +160,10 @@ public final class NpcSpawnCodec {
             currentFlags,
             lookup,
             currentBuffs),
-        reader.fields);
+        reader.fields());
   }
 
-  private static NpcSpawnCodec.Flags readCreateNpcFlags(NpcSpawnCodec.Reader reader) {
+  private static NpcSpawnCodec.Flags readCreateNpcFlags(NpcSpawnReader reader) {
     return new NpcSpawnCodec.Flags(
         reader.bool("DropItemWhenDie"),
         reader.bool("GiveExpWhenDie"),
@@ -195,7 +180,7 @@ public final class NpcSpawnCodec {
 
   public static NpcSpawnCodec.Decoded<NpcSpawnCodec.CreatePopInfoNpc> decodeCreatePopInfoNpc(
       byte[] payload) {
-    NpcSpawnCodec.Reader reader = new NpcSpawnCodec.Reader(payload);
+    NpcSpawnReader reader = new NpcSpawnReader(payload);
     int currentU32 = reader.u32("Index");
     int localU32 = reader.u32("Serial");
     int u322 = reader.u32("StageMasterSerial");
@@ -219,38 +204,10 @@ public final class NpcSpawnCodec {
             currentVec3,
             currentBuffs,
             lookup),
-        reader.fields);
+        reader.fields());
   }
 
-  private static void finite(float amount) {
-    if (!Float.isFinite(amount)) {
-      throw new IllegalArgumentException("Nonfinite vector");
-    }
-  }
-
-  private static void validString(String validStringKey) {
-    if (validStringKey == null
-        || validStringKey.length() > 65534
-        || validStringKey.indexOf(0) >= 0) {
-      throw new IllegalArgumentException("Invalid wire string");
-    }
-  }
-
-  private static Map<Integer, Double> checkedValues(Map<Integer, Double> lookup) {
-    Objects.requireNonNull(lookup);
-    LinkedHashMap orderedLookup = new LinkedHashMap();
-    lookup.forEach(
-        (number, doubleValue) -> {
-          if (number != null && doubleValue != null && Double.isFinite(doubleValue)) {
-            orderedLookup.put(number, doubleValue);
-          } else {
-            throw new IllegalArgumentException("Invalid status bundle");
-          }
-        });
-    return Collections.unmodifiableMap(orderedLookup);
-  }
-
-  private static int hash(String inputIndex) {
+  static int hash(String inputIndex) {
     long identifier = 0L;
 
     for (int currentIndex = 0; currentIndex < inputIndex.length(); currentIndex++) {
@@ -280,8 +237,8 @@ public final class NpcSpawnCodec {
         long endTimeMicrosSince1400,
         float duration,
         int randomSeed) {
-      NpcSpawnCodec.validString(buffId);
-      NpcSpawnCodec.finite(duration);
+      NpcSpawnFieldRules.validString(buffId);
+      NpcSpawnFieldRules.finite(duration);
       this.buffId = buffId;
       this.level = level;
       this.serial = serial;
@@ -350,16 +307,16 @@ public final class NpcSpawnCodec {
         NpcSpawnCodec.Flags flags,
         Map<Integer, Double> statusBundle,
         NpcSpawnCodec.Buffs buffs) {
-      NpcSpawnCodec.validString(npcId);
-      NpcSpawnCodec.validString(teamId);
-      NpcSpawnCodec.validString(defaultActionId);
-      NpcSpawnCodec.validString(locationId);
+      NpcSpawnFieldRules.validString(npcId);
+      NpcSpawnFieldRules.validString(teamId);
+      NpcSpawnFieldRules.validString(defaultActionId);
+      NpcSpawnFieldRules.validString(locationId);
       Objects.requireNonNull(position);
       Objects.requireNonNull(direction);
       Objects.requireNonNull(scale);
       Objects.requireNonNull(flags);
       Objects.requireNonNull(buffs);
-      statusBundle = NpcSpawnCodec.checkedValues(statusBundle);
+      statusBundle = NpcSpawnFieldRules.checkedValues(statusBundle);
       this.npcId = npcId;
       this.teamId = teamId;
       this.defaultActionId = defaultActionId;
@@ -410,7 +367,7 @@ public final class NpcSpawnCodec {
         throw new IllegalArgumentException("Scale condition does not match MiscIndex");
       } else {
         Objects.requireNonNull(buffs);
-        statusBundle = NpcSpawnCodec.checkedValues(statusBundle);
+        statusBundle = NpcSpawnFieldRules.checkedValues(statusBundle);
         this.index = index;
         this.serial = serial;
         this.stageMasterSerial = stageMasterSerial;
@@ -448,220 +405,10 @@ public final class NpcSpawnCodec {
       boolean intrusionNpcDropItem,
       boolean createByClient) {}
 
-  private static final class Reader {
-    final byte[] body;
-    final List<NpcSpawnCodec.Field> fields = new ArrayList<>();
-    int pos;
-
-    Reader(byte[] payload) {
-      this.body = Objects.requireNonNull(payload);
-    }
-
-    IllegalArgumentException error(String errorKey) {
-      return new IllegalArgumentException(errorKey + " at byte " + this.pos);
-    }
-
-    void need(int needIndex) {
-      if (needIndex < 0 || needIndex > this.body.length - this.pos) {
-        throw this.error("Truncated NPC packet");
-      }
-    }
-
-    int raw16() {
-      this.need(2);
-      int number = this.body[this.pos] & 255 | (this.body[this.pos + 1] & 255) << 8;
-      this.pos += 2;
-      return number;
-    }
-
-    int raw32() {
-      return this.raw16() | this.raw16() << 16;
-    }
-
-    long raw64() {
-      return Integer.toUnsignedLong(this.raw32()) | Integer.toUnsignedLong(this.raw32()) << 32;
-    }
-
-    <T> T field(String fieldKey, String inputFieldKey, int fieldIndex, T entryValue) {
-      this.fields.add(
-          new NpcSpawnCodec.Field(
-              fieldKey, inputFieldKey, fieldIndex, this.pos - fieldIndex, entryValue));
-      return (T) entryValue;
-    }
-
-    int u32(String u32Key) {
-      int number = this.pos;
-      int currentRaw32 = this.raw32();
-      this.field(u32Key, "u32", number, Integer.toUnsignedLong(currentRaw32));
-      return currentRaw32;
-    }
-
-    int i32(String i32Key) {
-      int number = this.pos;
-      int currentRaw32 = this.raw32();
-      return this.<Integer>field(i32Key, "i32", number, currentRaw32);
-    }
-
-    long i64(String i64Key) {
-      int number = this.pos;
-      return this.<Long>field(i64Key, "i64", number, this.raw64());
-    }
-
-    float rawFloat() {
-      float intBitsToFloat = Float.intBitsToFloat(this.raw32());
-      NpcSpawnCodec.finite(intBitsToFloat);
-      return intBitsToFloat;
-    }
-
-    NpcSpawnCodec.Vec2 vec2(String vec2Key) {
-      int number = this.pos;
-      return this.field(
-          vec2Key, "vec2f", number, new NpcSpawnCodec.Vec2(this.rawFloat(), this.rawFloat()));
-    }
-
-    NpcSpawnCodec.Vec3 vec3(String vec3Key) {
-      int number = this.pos;
-      return this.field(
-          vec3Key,
-          "vec3f",
-          number,
-          new NpcSpawnCodec.Vec3(this.rawFloat(), this.rawFloat(), this.rawFloat()));
-    }
-
-    boolean bool(String boolKey) {
-      int number = this.pos;
-      this.need(1);
-      int currentNumber = this.body[this.pos++] & 255;
-      if (currentNumber > 1) {
-        throw this.error("Invalid boolean");
-      } else {
-        return this.<Boolean>field(boolKey, "bool", number, currentNumber == 1);
-      }
-    }
-
-    String string(String stringKey) {
-      int number = this.pos;
-      int currentRaw16 = this.raw16();
-      if (currentRaw16 == 0) {
-        throw this.error("Missing wire string NUL");
-      } else {
-        this.need(currentRaw16 * 2);
-        if (this.body[this.pos + currentRaw16 * 2 - 2] == 0
-            && this.body[this.pos + currentRaw16 * 2 - 1] == 0) {
-          String text =
-              new String(this.body, this.pos, (currentRaw16 - 1) * 2, StandardCharsets.UTF_16LE);
-          NpcSpawnCodec.validString(text);
-          this.pos += currentRaw16 * 2;
-          return this.field(stringKey, "wstring", number, text);
-        } else {
-          throw this.error("Missing wire string NUL");
-        }
-      }
-    }
-
-    void object(String objectKey, int objectIndex) {
-      int number = this.pos;
-      int currentRaw16 = this.raw16();
-      int localRaw16 = this.raw16();
-      if (currentRaw16 == NpcSpawnCodec.hash(objectKey) && localRaw16 == objectIndex) {
-        this.fields.add(
-            new NpcSpawnCodec.Field(objectKey + ".$fieldTag", "u16", number, 2, currentRaw16));
-        this.fields.add(
-            new NpcSpawnCodec.Field(objectKey + ".$typeTag", "u16", number + 2, 2, localRaw16));
-      } else {
-        throw this.error("Unexpected " + objectKey + " object header");
-      }
-    }
-
-    void emptyStatus() {
-      this.object("Status", 38510);
-
-      for (String text : NpcSpawnCodec.STATUS_CONTAINERS) {
-        this.object(text, 14652);
-        if (this.u32("Status." + text + ".size") != 0) {
-          throw this.error("Nonempty " + text + " requires a proven entry codec");
-        }
-      }
-    }
-
-    NpcSpawnCodec.Buffs buffs() {
-      this.object("Buffs", 28627);
-      this.object("List", 14652);
-      int currentU32 = this.u32("Buffs.List.size");
-      if (currentU32 >= 0 && currentU32 <= (this.body.length - this.pos) / 48) {
-        ArrayList entries = new ArrayList();
-
-        for (int currentIndex = 0; currentIndex < currentU32; currentIndex++) {
-          this.object("item_" + currentIndex, 32518);
-          String text = "Buffs.List[" + currentIndex + "].";
-          String currentString = this.string(text + "BuffId");
-          int localU32 = this.u32(text + "Level");
-          int u322 = this.u32(text + "Serial");
-          int u323 = this.u32(text + "CasterSerial");
-          int u324 = this.u32(text + "CasterOwnerSerial");
-          int u325 = this.u32(text + "TargetSerial");
-          this.object("EndTime", 30425);
-          long currentI64 = this.i64(text + "EndTime.MicrosecondsSince1400");
-          int number = this.pos;
-          float currentRawFloat = this.rawFloat();
-          this.field(text + "Duration", "f32", number, currentRawFloat);
-          int u326 = this.u32(text + "RandomSeed");
-          entries.add(
-              new NpcSpawnCodec.BuffInstance(
-                  currentString,
-                  localU32,
-                  u322,
-                  u323,
-                  u324,
-                  u325,
-                  currentI64,
-                  currentRawFloat,
-                  u326));
-        }
-
-        return new NpcSpawnCodec.Buffs(entries, this.u32("Buffs.NextSerial"));
-      } else {
-        throw this.error("Invalid BuffInstance count");
-      }
-    }
-
-    Map<Integer, Double> bundle() {
-      this.object("StatusBundle", 52878);
-      int currentU32 = this.u32("StatusBundle.size");
-      if (currentU32 >= 0 && (long) currentU32 * 12L <= (long) (this.body.length - this.pos)) {
-        LinkedHashMap orderedLookup = new LinkedHashMap();
-
-        for (int currentIndex = 0; currentIndex < currentU32; currentIndex++) {
-          int localU32 = this.u32("StatusBundle[" + currentIndex + "].key");
-          int number = this.pos;
-          double longBitsToDouble = Double.longBitsToDouble(this.raw64());
-          if (!Double.isFinite(longBitsToDouble)
-              || orderedLookup.putIfAbsent(
-                      Integer.valueOf(localU32), Double.valueOf(longBitsToDouble))
-                  != null) {
-            throw this.error("Invalid StatusBundle entry");
-          }
-
-          this.field("StatusBundle[" + currentIndex + "].value", "f64", number, longBitsToDouble);
-        }
-
-        return orderedLookup;
-      } else {
-        throw this.error("Invalid StatusBundle count");
-      }
-    }
-
-    void end() {
-      if (this.pos != this.body.length) {
-        throw this.error("Unexpected trailing NPC bytes");
-      }
-    }
-  }
-
   public static record Vec2(float x, float z) {
     public Vec2(float x, float z) {
-      NpcSpawnCodec.finite(x);
-      NpcSpawnCodec.finite(z);
+      NpcSpawnFieldRules.finite(x);
+      NpcSpawnFieldRules.finite(z);
       this.x = x;
       this.z = z;
     }
@@ -669,111 +416,13 @@ public final class NpcSpawnCodec {
 
   public static record Vec3(float x, float y, float z) {
     public Vec3(float x, float y, float z) {
-      NpcSpawnCodec.finite(x);
-      NpcSpawnCodec.finite(y);
-      NpcSpawnCodec.finite(z);
+      NpcSpawnFieldRules.finite(x);
+      NpcSpawnFieldRules.finite(y);
+      NpcSpawnFieldRules.finite(z);
       this.x = x;
       this.y = y;
       this.z = z;
     }
   }
 
-  private static final class Writer {
-    final ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-    private Writer() {}
-
-    void u16(int u16Index) {
-      this.out.write(u16Index);
-      this.out.write(u16Index >>> 8);
-    }
-
-    void u32(int u32Index) {
-      this.u16(u32Index);
-      this.u16(u32Index >>> 16);
-    }
-
-    void i64(long i64Id) {
-      this.u32((int) i64Id);
-      this.u32((int) (i64Id >>> 32));
-    }
-
-    void bool(boolean enabled) {
-      this.out.write(enabled ? 1 : 0);
-    }
-
-    void string(String stringKey) {
-      NpcSpawnCodec.validString(stringKey);
-      this.u16(stringKey.length() + 1);
-      this.out.writeBytes(stringKey.getBytes(StandardCharsets.UTF_16LE));
-      this.u16(0);
-    }
-
-    void f32(float amount) {
-      NpcSpawnCodec.finite(amount);
-      this.u32(Float.floatToRawIntBits(amount));
-    }
-
-    void vec(NpcSpawnCodec.Vec2 inputVec2) {
-      this.f32(inputVec2.x);
-      this.f32(inputVec2.z);
-    }
-
-    void vec(NpcSpawnCodec.Vec3 inputVec3) {
-      this.f32(inputVec3.x);
-      this.f32(inputVec3.y);
-      this.f32(inputVec3.z);
-    }
-
-    void object(String objectKey, int objectIndex) {
-      this.u16(NpcSpawnCodec.hash(objectKey));
-      this.u16(objectIndex);
-    }
-
-    void emptyStatus() {
-      this.object("Status", 38510);
-
-      for (String text : NpcSpawnCodec.STATUS_CONTAINERS) {
-        this.object(text, 14652);
-        this.u32(0);
-      }
-    }
-
-    void buffs(NpcSpawnCodec.Buffs inputBuffs) {
-      this.object("Buffs", 28627);
-      this.object("List", 14652);
-      this.u32(inputBuffs.list.size());
-
-      for (int currentIndex = 0; currentIndex < inputBuffs.list.size(); currentIndex++) {
-        this.object("item_" + currentIndex, 32518);
-        NpcSpawnCodec.BuffInstance buffInstance = inputBuffs.list.get(currentIndex);
-        this.string(buffInstance.buffId);
-        this.u32(buffInstance.level);
-        this.u32(buffInstance.serial);
-        this.u32(buffInstance.casterSerial);
-        this.u32(buffInstance.casterOwnerSerial);
-        this.u32(buffInstance.targetSerial);
-        this.object("EndTime", 30425);
-        this.i64(buffInstance.endTimeMicrosSince1400);
-        this.f32(buffInstance.duration);
-        this.u32(buffInstance.randomSeed);
-      }
-
-      this.u32(inputBuffs.nextSerial);
-    }
-
-    void bundle(Map<Integer, Double> lookup) {
-      this.object("StatusBundle", 52878);
-      this.u32(lookup.size());
-      lookup.forEach(
-          (number, doubleValue) -> {
-            this.u32(number);
-            this.i64(Double.doubleToRawLongBits(doubleValue));
-          });
-    }
-
-    byte[] bytes() {
-      return this.out.toByteArray();
-    }
-  }
 }

@@ -19,19 +19,25 @@ import org.slf4j.LoggerFactory;
 final class GameFrameJournal {
   private static final Logger log = LoggerFactory.getLogger(GameContext.class);
   private BufferedWriter frameLog;
-  private final Object FRAME_LOG_LOCK = new Object();
+  private final Object lock = new Object();
+  private boolean writeUnavailable;
 
   void close() {
-    synchronized (FRAME_LOG_LOCK) {
-      if (frameLog != null) {
-        try {
-          frameLog.close();
-        } catch (IOException ioException) {
-          log.warn("Frame log close failed", ioException);
-        } finally {
-          frameLog = null;
-        }
-      }
+    synchronized (lock) {
+      closeWriter();
+    }
+  }
+
+  private void closeWriter() {
+    if (frameLog == null) {
+      return;
+    }
+    try {
+      frameLog.close();
+    } catch (IOException failure) {
+      log.warn("Frame log close failed", failure);
+    } finally {
+      frameLog = null;
     }
   }
 
@@ -45,28 +51,25 @@ final class GameFrameJournal {
       return;
     }
 
-    try {
-      StringBuilder hexText = new StringBuilder(frameBytes.length * 2 + 32);
-      hexText.append("op=0x").append(Integer.toHexString(inputOpcode).toUpperCase());
-      hexText.append(" bodyLen=").append(frameBytes.length);
-      hexText.append(" body_hex=");
-      hexText.append(HexFormat.of().formatHex(frameBytes));
-      hexText.append('\n');
-      synchronized (FRAME_LOG_LOCK) {
+    synchronized (lock) {
+      if (writeUnavailable) {
+        return;
+      }
+      try {
         if (frameLog == null) {
           Files.createDirectories(Path.of("logs"));
-          frameLog =
-              Files.newBufferedWriter(
-                  Path.of("logs/frames_sent.hex"),
-                  StandardCharsets.UTF_8,
-                  StandardOpenOption.CREATE,
-                  StandardOpenOption.APPEND);
+          frameLog = Files.newBufferedWriter(Path.of("logs/frames_sent.hex"), StandardCharsets.UTF_8,
+              StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         }
-
-        frameLog.write(hexText.toString());
+        frameLog.write("op=0x" + Integer.toHexString(inputOpcode).toUpperCase()
+            + " bodyLen=" + frameBytes.length + " body_hex=" + HexFormat.of().formatHex(frameBytes));
+        frameLog.write('\n');
         frameLog.flush();
+      } catch (IOException | SecurityException failure) {
+        writeUnavailable = true;
+        closeWriter();
+        log.warn("Frame journal unavailable; recording paused for this context", failure);
       }
-    } catch (Throwable failure) {
     }
   }
 }

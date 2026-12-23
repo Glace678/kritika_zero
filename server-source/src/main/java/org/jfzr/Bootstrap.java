@@ -35,7 +35,7 @@ public final class Bootstrap {
     ServerConfig serverConfig = ServerConfig.load();
     List<String> options = Arrays.asList(arguments);
     if (options.isEmpty()) {
-      preflight(serverConfig);
+      serverConfig.checkLocalEnvironment();
     }
     log.info(
         "JFZR 学习用服务端启动 | 绑定={} WS={} GW={} GAME={}",
@@ -429,30 +429,4 @@ public final class Bootstrap {
     }
   }
 
-  private static void preflight(ServerConfig config) throws Exception {
-    if (!java.nio.file.Files.isRegularFile(
-        Path.of(config.resourceRoot(), "Common", "Database", "DBList.xml"))) {
-      throw new IllegalArgumentException(
-          "Resource root does not contain Common/Database/DBList.xml: " + config.resourceRoot());
-    }
-    java.util.Set<Integer> ports = new java.util.HashSet<>();
-    for (int port : new int[] {config.worldStatusPort(), config.gatewayPort(), config.gamePort()}) {
-      if (port < 1 || port > 65535 || !ports.add(port)) {
-        throw new IllegalArgumentException(
-            "Ports must be distinct and between 1 and 65535: " + port);
-      }
-      try (java.net.ServerSocket socket = new java.net.ServerSocket()) {
-        socket.setReuseAddress(false);
-        socket.bind(new java.net.InetSocketAddress(config.bindAddress(), port));
-      } catch (java.io.IOException ioException) {
-        throw new java.io.IOException(
-            "Cannot listen on "
-                + config.bindAddress()
-                + ":"
-                + port
-                + "; stop the other server or choose different ports",
-            ioException);
-      }
-    }
-  }
 }
