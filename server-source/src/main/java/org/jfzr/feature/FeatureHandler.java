@@ -794,6 +794,9 @@ public final class FeatureHandler {
     }
   }
 
+  private static final DateTimeFormatter STORAGE_DATE =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
   private FeaturePackets.PurchaseEntry storagePurchaseEntry(
       FeatureDb.StorageRow storageRow, long between) {
     FeaturePackets.PurchaseEntry purchaseEntry = new FeaturePackets.PurchaseEntry();
@@ -802,13 +805,13 @@ public final class FeatureHandler {
     purchaseEntry.isPresent = false;
     purchaseEntry.purchaseMicros = between;
 
-    try {
-      purchaseEntry.purchaseMicros =
-          ChronoUnit.MICROS.between(
-              FeatureConfig.MEMBERSHIP_EPOCH,
-              LocalDateTime.parse(
-                  storageRow.at(), DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
-    } catch (Exception failure) {
+    if (storageRow.at() != null && !storageRow.at().isBlank()) {
+      try {
+        LocalDateTime purchased = LocalDateTime.parse(storageRow.at(), STORAGE_DATE);
+        purchaseEntry.purchaseMicros = ChronoUnit.MICROS.between(FeatureConfig.MEMBERSHIP_EPOCH, purchased);
+      } catch (java.time.format.DateTimeParseException invalidDate) {
+        log.warn("[storage] Invalid stored purchase date for order {}; using list timestamp", storageRow.id());
+      }
     }
 
     FeatureDb.Product currentProduct = this.db.product(storageRow.itemId());
@@ -1309,19 +1312,11 @@ public final class FeatureHandler {
 
       int number = currentBody[4] & 255 | (currentBody[5] & 255) << 8;
       int currentNumber = currentBody[8] & 255 | (currentBody[9] & 255) << 8;
-      int localNumber = 1;
-
-      try {
-        byte[] localBody = packet.body();
-        if (localBody != null && localBody.length >= 4) {
-          localNumber =
-              localBody[0] & 255
-                  | (localBody[1] & 255) << 8
-                  | (localBody[2] & 255) << 16
-                  | (localBody[3] & 255) << 24;
-        }
-      } catch (RuntimeException runtimeException) {
-      }
+      int localNumber =
+          currentBody[0] & 255
+              | (currentBody[1] & 255) << 8
+              | (currentBody[2] & 255) << 16
+              | (currentBody[3] & 255) << 24;
 
       FeatureDb.SlotMove slotMove =
           this.db.swapSlots((long) clientSession.characterId(), localNumber, number, currentNumber);

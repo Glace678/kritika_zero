@@ -180,7 +180,8 @@ public final class SoloEndgamePolicy {
       dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
       dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
       dbf.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-    } catch (Exception ignored) {
+    } catch (javax.xml.parsers.ParserConfigurationException | IllegalArgumentException unsupported) {
+      throw new IllegalStateException("Cannot configure the local catalog XML reader", unsupported);
     }
 
     var raid = loadRaidEntranceLimits(dbDir, dbf);

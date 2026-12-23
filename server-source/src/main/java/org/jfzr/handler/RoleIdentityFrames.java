@@ -4,14 +4,11 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
-import java.util.Arrays;
-import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.feature.FeatureConfig;
 import org.jfzr.feature.GoldSender;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.game.VillageReturnSync;
-import org.jfzr.protocol.NativeScalarCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.session.Session;
@@ -155,73 +152,16 @@ final class RoleIdentityFrames {
     if (!publishFirstIdentity(game, clientSession, inputCharacter)) {
       return;
     }
-    if (FeatureConfig.PIC_SCAN) {
-      for (int index = 5; index <= 9; index++) {
-        try {
-          Thread.sleep(300L);
-        } catch (InterruptedException interruptedException) {
-          Thread.currentThread().interrupt();
-          return;
-        }
-
-        GoldSender.sendField(game.ctx, clientSession, index, (long) index * 1000L + 5L);
-        log.info("[pic] \u2605\u626b\u63cf\u7c7b\u578b {}", index);
-      }
+    int owner = clientSession.characterId();
+    if (owner <= 0) {
+      return;
     }
-
-    if (FeatureConfig.PIC_TYPE >= 0) {
-      GoldSender.sendField(
-          game.ctx, clientSession, FeatureConfig.PIC_TYPE, FeatureConfig.PIC_VALUE);
-    }
-
-    if (FeatureConfig.PIC_TRUNC > 0) {
-      CharacterDao.Character currentCharacter =
-          game.ctx.characters().findById((long) clientSession.characterId());
-      Packet packet =
-          currentCharacter == null
-              ? null
-              : NativeScalarCodec.encode(
-                  9317,
-                  Map.of(
-                      "PlayerId",
-                      currentCharacter.name(),
-                      "Type",
-                      3,
-                      "Value",
-                      Long.toString(currentCharacter.gold()),
-                      "OldValue",
-                      Long.toString(currentCharacter.gold()),
-                      "CauseEnum",
-                      0));
-      if (packet != null) {
-        byte[] payload =
-            Arrays.copyOf(packet.body(), Math.min(FeatureConfig.PIC_TRUNC, packet.body().length));
-        game.ctx.sendPacket(clientSession, new Packet(packet.opcode(), payload));
-        log.info("[pic] \u2605\u622a\u65ad\u63a2\u9488 0x2465 {}B", payload.length);
-      }
-    }
-
-    if (FeatureConfig.GOLD_PROBE >= 0) {
-      GoldSender.send(game.ctx, clientSession, (long) FeatureConfig.GOLD_PROBE);
-    } else if (FeatureConfig.GOLD_PROBE == -2) {
-      GoldSender.sendVerbatim(game.ctx, clientSession);
-    } else if (FeatureConfig.REVIVE_SCAN) {
-      for (int currentIndex = 0; currentIndex < 10; currentIndex++) {
-        GoldSender.sendField(game.ctx, clientSession, currentIndex, (long) (1000 + currentIndex));
-      }
-    } else if (FeatureConfig.REVIVE_DB && clientSession.characterId() > 0) {
+    if (FeatureConfig.REVIVE_DB) {
       RoleSelection.sendLoginBenefits(game, clientSession);
-    } else if (FeatureConfig.GOLD_DB && clientSession.characterId() > 0) {
-      long gold2 = game.features.db().gold((long) clientSession.characterId());
-      if (FeatureConfig.GOLD_SEND) {
-        GoldSender.send(game.ctx, clientSession, gold2);
-      }
+      return;
     }
-
-    if (FeatureConfig.INV_F5D7_INGAME) {
-      log.info(
-          "[inventory] Legacy captured reward probe disabled; settlement emits only committed"
-              + " run rewards");
+    if (FeatureConfig.GOLD_DB && FeatureConfig.GOLD_SEND) {
+      GoldSender.send(game.ctx, clientSession, game.features.db().gold(owner));
     }
   }
 
