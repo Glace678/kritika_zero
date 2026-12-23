@@ -126,6 +126,41 @@ def xml_quotes(file):
     return quotes
 
 
+def item_binding_types(source):
+    """Only explicitly unbound, never-equipped stock is eligible; unknown is not a default."""
+    found = defaultdict(set)
+    root = ET.parse(source).getroot()
+    if root.tag != "allm":
+        raise ValueError("unexpected original item catalog root")
+    for item in root.findall("./Items/item"):
+        if item.get("type") != "Apple::ItemInfo":
+            continue
+        identity, flag = item.find("Id"), item.find("BindType")
+        if identity is not None:
+            found[identity.get("value")].add(flag.get("value") if flag is not None else None)
+    return found
+
+
+def verified_binding(db, base, item, cache):
+    definitions = db.execute(
+        "SELECT DISTINCT src_file,BindType FROM ItemInfo WHERE Id=? AND _parent_table IS NULL",
+        (item,),
+    ).fetchall()
+    if not definitions or any(flag != "NONE" for _, flag in definitions):
+        return None
+    sources = []
+    for relative, _ in definitions:
+        source = (base / relative).resolve(strict=True)
+        if not source.is_relative_to(base):
+            raise ValueError("registered item catalog is outside the input directory")
+        if relative not in cache:
+            cache[relative] = item_binding_types(source)
+        if cache[relative].get(item) != {"NONE"}:
+            return None
+        sources.append(relative)
+    return {"bind_type": "NONE", "item_definition_xml": sorted(sources)}
+
+
 def shops(db, resource):
     base = (resource / "Common/Database").resolve(strict=True)
     sql = """
@@ -164,10 +199,17 @@ def shops(db, resource):
                 display_probability=prob,
                 required_tier=tier,
             )
-    ordered = sorted(chosen.values(), key=lambda a: (Fraction(a["gold"], a["stack"]), a["item"]))
+    # Freeze the eligibility rule before ranking prices. NPC resale and direct player exchange differ.
+    eligible = []
+    definitions = {}
+    for offer in chosen.values():
+        binding = verified_binding(db, base, offer["item"], definitions)
+        if binding is not None:
+            eligible.append({**offer, **binding})
+    ordered = sorted(eligible, key=lambda offer: (Fraction(offer["gold"], offer["stack"]), offer["item"]))
     if len(ordered) < 3:
-        raise ValueError("less than three verified pure-gold offers")
-    return [ordered[i] for i in (0, len(ordered) // 2, len(ordered) - 1)], len(ordered)
+        raise ValueError("less than three explicitly unbound and XML-confirmed pure-gold offers")
+    return [ordered[index] for index in (0, len(ordered) // 2, len(ordered) - 1)], len(ordered), len(chosen)
 
 
 def build(db_path, resource, comparison):
@@ -187,7 +229,7 @@ def build(db_path, resource, comparison):
         quote, hashes = run_quotes(
             resource / "Common/Script/Formula", comparison / "Common/Script/Formula", gear
         )
-        lots, eligible = shops(conn, resource)
+        lots, eligible, shop_total = shops(conn, resource)
         rewards = [
             unique(
                 (
@@ -202,7 +244,7 @@ def build(db_path, resource, comparison):
     finally:
         conn.close()
     return dict(
-        format="p20-static-market-v1",
+        format="p20-static-market-v2",
         wear_per_hit=setting("WeaponDurabilityDecreasePerHit"),
         weapons=items,
         shop_lots=lots,
@@ -213,7 +255,10 @@ def build(db_path, resource, comparison):
             general_sha256=digest(cfg),
             quest_levels=LEVELS,
             eligible_distinct_shop_items=eligible,
-            rule="first, middle and last by exact unit price; first registered row per lexical item ID",
+            confirmed_npc_resale_before_player_binding_filter=shop_total,
+            declined_or_unproven_player_bindings=shop_total - eligible,
+            rule=("Only explicit NONE across all SQLite item definitions and originals. "
+                  "First/middle/last by exact unit price; first matching shop row per item ID."),
             scope=(
                 "Conditioned on shop availability, rank A and selected enhancement attempt. "
                 "Not actual player trades or a full drop distribution."
