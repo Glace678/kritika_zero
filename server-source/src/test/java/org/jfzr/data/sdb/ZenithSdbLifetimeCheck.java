@@ -103,12 +103,54 @@ public final class ZenithSdbLifetimeCheck {
     checkCounts(db, 2);
   }
 
+  private static long number(Database db, String sql) throws SQLException {
+    try (var connection = db.open(); var statement = connection.createStatement();
+        var row = statement.executeQuery(sql)) {
+      expect(row.next(), "empty scalar");
+      return row.getLong(1);
+    }
+  }
+
+  private static void relationReplacement(Database db) throws Exception {
+    apply(db, "CREATE TABLE CashOptionTable(Id TEXT, Item_row_id INTEGER)");
+    apply(db, "INSERT INTO CashOptionTable VALUES('present',17),('orphan',28)");
+    apply(db, "CREATE TABLE ItemInfo(Id TEXT)");
+    apply(db, "INSERT INTO ItemInfo VALUES('present')");
+    apply(db, "CREATE VIEW v_shop AS SELECT 314 AS previous");
+
+    var builder = new RelationBuilder(db);
+    var first = builder.build();
+    long retained = number(db, "SELECT COUNT(*) FROM CashOptionTable WHERE Item_row_id IN (17,28)");
+    boolean savedView = number(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='view' "
+        + "AND name='v_shop' AND sql LIKE '%314%'") == 1;
+    System.out.printf("RELATIONS interrupted retained=%d savedView=%s preparedViews=%d%n",
+        retained, savedView, first.views());
+    expect(retained == 2, "one failed pointer class erased existing mappings");
+    expect(savedView && number(db, "SELECT previous FROM v_shop") == 314,
+        "SQLite accepted an unusable replacement for the prior view");
+    expect(first.views() == 0, "unqueryable views counted as rebuilt");
+
+    apply(db, "ALTER TABLE ItemInfo ADD COLUMN row_id INTEGER");
+    apply(db, "UPDATE ItemInfo SET row_id=9 WHERE Id='present'");
+    apply(db, "INSERT INTO ItemInfo VALUES('present',31)");
+    for (int pass = 0; pass < 2; pass++) {
+      builder.build();
+      expect(number(db, "SELECT Item_row_id FROM CashOptionTable WHERE Id='present'") == 9,
+          "valid retry must use first target in declared order");
+      expect(number(db, "SELECT count(*) FROM CashOptionTable WHERE Id='orphan' AND Item_row_id IS NULL") == 1,
+          "stale mapping retained after a successful replacement");
+      expect(number(db, "SELECT previous FROM v_shop") == 314, "later rebuild lost working view");
+    }
+    System.out.println("RELATIONS retry twice matched=9 orphan=NULL savedView=314");
+  }
+
   public static void main(String[] args) throws Exception {
     expect(args.length == 1, "dedicated scratch folder required");
     allClosers();
     var folder = Files.createTempDirectory(Path.of(args[0]), "catalog-");
     try (var db = new Database(folder.resolve("only.db").toString())) {
       importTwice(db, Files.createDirectory(folder.resolve("inputs")));
+      relationReplacement(db);
     }
     System.out.println("SDB: stable rows 1/1/2/2, all handles returned, 2 suppressed causes preserved");
   }

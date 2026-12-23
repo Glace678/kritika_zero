@@ -57,3 +57,7 @@
 ### 自有几何、姿态与回滚
 
 [带孔道具剖面](PHASE18_PROP_SECTIONS.md)：原生半边几何、体积惯量与本机展示。 [倒带与幽灵](PHASE18_TIMEBOX_AND_FOOT_IK.md)：独立 60 Hz Java 所有者、原生 DLR1 复算、专用 SQLite 录像及非战斗双足 IK。均不修改正式会话或游戏资产。
+
+### SQLite 关系重建
+
+`RelationBuilder.build()` 是公开入口。表名、查找优先级和视图定义在同包 `SdbRelationLayout`；`SdbRelationSql` 管表结构和索引。单类外键在 `SdbRelationPointers.fill` 内整组替换。目标查找中断时保留上一份映射；成功后才清除未命中行。SQLite 的 `CREATE VIEW` 不验证表和列，因此发布前必须准备一次 `SELECT ... LIMIT 0`。各类失败独立报告，不能用视图创建语句数代替可查询性。

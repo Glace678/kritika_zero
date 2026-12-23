@@ -56,7 +56,8 @@ def main():
     except (OSError, ValueError, subprocess.CalledProcessError) as problem:
         print(str(problem), file=sys.stderr)
         return 1
-    os.execv(sys.executable, [sys.executable, str(entry), *sys.argv[1:]])
+    # On Windows execv starts another process and exits before its output/status arrives.
+    return subprocess.run([sys.executable, str(entry), *sys.argv[1:]], check=False).returncode
 
 if __name__ == "__main__":
     raise SystemExit(main())

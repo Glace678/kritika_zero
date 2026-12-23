@@ -1,0 +1,114 @@
+/* 【模块职责】读取和索引 SQLite 表结构，统一转义项目表名。
+ * 【上游入口与下游输出】限定在自有 SQLite 工程库的导入后重建，不修改 XML 基线。
+ * 【线程模型与不变量】同一连接内提交对应关系；顺序保留来源优先级。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】用现有导入重放、关系回滚与可查询视图回归验证修改。
+ */
+package org.jfzr.data.sdb;
+
+import static org.jfzr.data.sdb.SdbRelationLayout.CORE_TARGETS;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+
+final class SdbRelationSql {
+  private SdbRelationSql() {}
+
+  static int indexIds(Connection connection) throws SQLException {
+    var candidates = new LinkedHashSet<>(CORE_TARGETS);
+    candidates.addAll(tables(connection));
+    int indexed = 0;
+    try (Statement statement = connection.createStatement()) {
+      for (String name : candidates) {
+        if (!columnsOf(connection, name).contains("Id")) {
+          continue;
+        }
+        String table = quote(name);
+        if (scalar(connection, "SELECT EXISTS(SELECT 1 FROM " + table
+            + " WHERE Id IS NOT NULL AND Id <> '')") == 0) {
+          continue;
+        }
+        statement.executeUpdate("CREATE INDEX IF NOT EXISTS " + quote("idx_" + name + "_Id")
+            + " ON " + table + " (Id)");
+        indexed++;
+      }
+    }
+    return indexed;
+  }
+
+  static List<String> tablesWithColumns(Connection connection, String... required) throws SQLException {
+    var matching = new ArrayList<String>();
+    for (String table : tables(connection)) {
+      if (columnsOf(connection, table).containsAll(List.of(required))) {
+        matching.add(table);
+      }
+    }
+    return matching;
+  }
+
+  private static List<String> tables(Connection connection) throws SQLException {
+    var result = new ArrayList<String>();
+    String sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name";
+    try (var statement = connection.createStatement(); var rows = statement.executeQuery(sql)) {
+      while (rows.next()) {
+        result.add(rows.getString(1));
+      }
+    }
+    return result;
+  }
+
+  static List<String> columnsOf(Connection connection, String name) throws SQLException {
+    var result = new ArrayList<String>();
+    try (var statement = connection.createStatement();
+        var rows = statement.executeQuery("PRAGMA table_info(" + quote(name) + ")")) {
+      while (rows.next()) {
+        result.add(rows.getString("name"));
+      }
+    }
+    return result;
+  }
+
+  static boolean tableExists(Connection connection, String name) throws SQLException {
+    String sql = "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=? LIMIT 1";
+    try (PreparedStatement find = connection.prepareStatement(sql)) {
+      find.setString(1, name);
+      try (ResultSet rows = find.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  static long scalar(Connection connection, String sql) throws SQLException {
+    try (var statement = connection.createStatement(); var rows = statement.executeQuery(sql)) {
+      return rows.next() ? rows.getLong(1) : 0L;
+    }
+  }
+
+  static String quote(String name) {
+    return "\"" + name.replace("\"", "\"\"") + "\"";
+  }
+
+  static void addColumn(
+      Connection connection,
+      String addColumnKey,
+      String inputAddColumnKey,
+      String localAddColumnKey)
+      throws Exception {
+    if (!columnsOf(connection, addColumnKey).contains(inputAddColumnKey)) {
+      try (Statement statement = connection.createStatement()) {
+        statement.executeUpdate(
+            "ALTER TABLE "
+                + quote(addColumnKey)
+                + " ADD COLUMN "
+                + quote(inputAddColumnKey)
+                + " "
+                + localAddColumnKey);
+      }
+    }
+  }
+
+}
