@@ -60,6 +60,22 @@ public final class StockBuildCatalog implements AutoCloseable {
         .toList();
   }
 
+  /** 普通用户选择技能时只给出本职业当前能学、且单段系数已登记的选项。 */
+  public List<String> diagnosticSkills(String role, int level) throws SQLException {
+    GuideDocument.require(level >= 1 && level <= 150, "invalid character level");
+    String query = """
+        SELECT s.id FROM skill s
+        WHERE s.hits=1 AND s.power_rate>0 AND s.cooldown>=0 AND s.max_rank>=1
+          AND s.min_level<=? AND (SELECT count(*) FROM skill x WHERE x.id=s.id)=1
+          AND EXISTS(SELECT 1 FROM usable u
+                     WHERE u.id=s.id AND u.src=s.src AND u.class_id=?)
+        ORDER BY CASE WHEN s.owner=? THEN 0 ELSE 1 END, s.min_level DESC, s.id
+        """;
+    return AdminSupport.rows(db, query, level, role, role).stream()
+        .map(row -> (String) row.get("id"))
+        .toList();
+  }
+
   public String preset(String role) throws SQLException {
     var rows = AdminSupport.rows(db, "SELECT card FROM preset WHERE role=?", role);
     GuideDocument.require(rows.size() == 1, "no original reference card for this class");

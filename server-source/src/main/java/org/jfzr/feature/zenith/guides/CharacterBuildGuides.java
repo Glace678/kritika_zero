@@ -97,7 +97,8 @@ public final class CharacterBuildGuides implements AutoCloseable {
     Path directory = Path.of(System.getProperty("jfzr.guide.shelves",
         Path.of(System.getProperty("user.home"), ".local", "share", "kritika", "build-guides").toString()));
     Files.createDirectories(directory);
-    try (var shelf = new CommunityBuildGuideService(book, directory.resolve("character-" + owner.id() + ".sqlite"))) {
+    Path privateFile = directory.resolve("character-" + owner.id() + ".sqlite");
+    try (var shelf = new CommunityBuildGuideService(book, privateFile)) {
       shelf.ensureReference(role);
       return browse(shelf, role, words[1], arg, owner, gear);
     }

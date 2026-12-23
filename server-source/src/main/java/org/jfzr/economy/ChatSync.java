@@ -118,7 +118,8 @@ public final class ChatSync {
     Objects.requireNonNull(ctx);
     Objects.requireNonNull(request);
     Objects.requireNonNull(out);
-    if (request.channel() == Channel.VILLAGE && org.jfzr.feature.zenith.guides.CharacterBuildGuides.matches(request.rawText())) {
+    if (request.channel() == Channel.VILLAGE
+        && org.jfzr.feature.zenith.guides.CharacterBuildGuides.matches(request.rawText())) {
       return privateGuide(ctx, sender, request.rawText(), out);
     }
     if (request.channel() == Channel.VILLAGE && handleSlashMeta(ctx, sender, request.rawText(), out)) {
@@ -170,7 +171,10 @@ public final class ChatSync {
             }
           }
         }));
-    return new Result(queued ? Status.OK : Status.RATE_LIMITED, queued ? 1 : 0, "GUIDE", "");
+    if (!queued) {
+      return new Result(Status.RATE_LIMITED, 0, "GUIDE", "");
+    }
+    return new Result(Status.OK, 1, "GUIDE", "");
   }
 
   private static boolean handleSlashMeta(

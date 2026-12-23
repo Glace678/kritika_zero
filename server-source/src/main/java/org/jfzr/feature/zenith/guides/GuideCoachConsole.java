@@ -20,6 +20,9 @@ final class GuideCoachConsole {
 
   Object evaluate(String role, String command) throws SQLException {
     String[] v = command.strip().split(" +");
+    if (v.length == 3 && v[1].equals("skills")) {
+      return stock.diagnosticSkills(role, Integer.parseInt(v[2]));
+    }
     GuideDocument.require(
         v.length == 11,
         "/coach SKILL RANK LEVEL TARGET_LEVEL ATK CRIT_BONUS CRIT_MULT ELEM_LEVEL TARGET_ARMOR"

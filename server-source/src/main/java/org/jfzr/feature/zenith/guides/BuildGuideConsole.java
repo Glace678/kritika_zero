@@ -95,24 +95,70 @@ public final class BuildGuideConsole {
     }
   }
 
+  // Windows launches Java argv through the active code page; child-only environment entries
+  // reach Java as Unicode. This keeps a private shelf outside the current locale representable.
+  private static String[] desktopArguments(String mode) {
+    var env = System.getenv();
+    String book = env.get("KRITIKA_GUIDE_BOOK");
+    String digest = env.get("KRITIKA_GUIDE_DIGEST");
+    if (mode.equals("--desktop-roles")) {
+      return new String[] {"--roles", book, digest};
+    }
+    GuideDocument.require(mode.equals("--desktop-command"), "unknown native guide operation");
+    return new String[] {book, digest, env.get("KRITIKA_GUIDE_SHELF"),
+        env.get("KRITIKA_GUIDE_ROLE"), env.get("KRITIKA_GUIDE_RESOURCE")};
+  }
+
+  private static PrintWriter writer(Console terminal) {
+    if (terminal != null) {
+      return terminal.writer();
+    }
+    return new PrintWriter(System.out, true, StandardCharsets.UTF_8);
+  }
+
   public static void main(String[] args) throws Exception {
-    GuideDocument.require(
-        (args.length == 4 || args.length == 5),
-        "BuildGuideConsole REGISTERED_CATALOG SHA256 PRIVATE_SHELF CLASS [FORMULA_RESOURCE]");
-    // Windows terminal text follows its actual console encoding; a redirected pipe is UTF-8 JSONL.
     Console terminal = System.console();
-    Reader source = terminal == null ? new InputStreamReader(System.in, StandardCharsets.UTF_8) : terminal.reader();
-    PrintWriter output = terminal == null ? new PrintWriter(System.out, true, StandardCharsets.UTF_8) : terminal.writer();
+    PrintWriter output = writer(terminal);
+    if (terminal != null) {
+      execute(args, terminal, output);
+      return;
+    }
+    // A child library can log to stdout while opening SQLite. Keep such diagnostics visible on
+    // stderr; the captured writer is the only owner of the redirected JSON-lines stream.
+    PrintStream original = System.out;
+    try {
+      System.setOut(System.err);
+      execute(args, null, output);
+    } finally {
+      System.setOut(original);
+    }
+  }
+
+  private static void execute(String[] args, Console terminal, PrintWriter output)
+      throws Exception {
+    if (args.length == 1 && args[0].startsWith("--desktop-")) {
+      args = desktopArguments(args[0]);
+    }
+    if (args.length == 3 && args[0].equals("--roles")) {
+      try (var book = ZenithPillarHub.openRegisteredBuildBook(Path.of(args[1]), args[2])) {
+        output.println(AdminSupport.json(Map.of("ok", true, "result", book.roles())));
+      }
+      return;
+    }
+    GuideDocument.require(
+        args.length == 4 || args.length == 5,
+        "BuildGuideConsole REGISTERED_CATALOG SHA256 PRIVATE_SHELF CLASS [FORMULA_RESOURCE]");
+    Reader source =
+        terminal == null ? new InputStreamReader(System.in, StandardCharsets.UTF_8) : terminal.reader();
     try (var book = ZenithPillarHub.openRegisteredBuildBook(Path.of(args[0]), args[1]);
         var shelf = new CommunityBuildGuideService(book, Path.of(args[2]));
         var input = new BufferedReader(source)) {
-      var c = new BuildGuideConsole(shelf, args[3]);
+      var interactive = new BuildGuideConsole(shelf, args[3]);
       if (args.length == 5) {
-        c.coach =
-            new GuideCoachConsole(
-                book, new BuildCoachService(org.jfzr.combat.FormulaTables.load(Path.of(args[4]))));
+        interactive.coach = new GuideCoachConsole(
+            book, new BuildCoachService(org.jfzr.combat.FormulaTables.load(Path.of(args[4]))));
       }
-      c.readCommands(input, output);
+      interactive.readCommands(input, output);
     }
   }
 }
