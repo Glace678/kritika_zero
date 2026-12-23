@@ -6,6 +6,12 @@
 
 package org.jfzr.economy.zenith;
 
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.SplittableRandom;
@@ -128,4 +134,47 @@ final class ZenithSalvageProperties {
         SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=? AND item_id=?
         """, owner, item) == expected, "material drift: " + item);
   }
+  /** Public price and salvage rules over registered items; the output includes exact floating-point bits and RNG use. */
+  public static void main(String[] args) throws Exception {
+    var formulas = new SalvageFormulas(Path.of(args[0]));
+    int rows = 0;
+    int prices = 0;
+    int quotes = 0;
+    try (BufferedReader input = Files.newBufferedReader(Path.of(args[1]), StandardCharsets.UTF_8);
+        BufferedWriter output = Files.newBufferedWriter(Path.of(args[2]), StandardCharsets.UTF_8,
+            StandardOpenOption.CREATE_NEW)) {
+      String line;
+      while ((line = input.readLine()) != null) {
+        String[] fields = line.split("\\t", -1);
+        if (fields.length != 5) {
+          throw new IllegalArgumentException("Expected 5 registered fields");
+        }
+        int level = Integer.parseInt(fields[1]);
+        var random = new SplittableRandom(20261223L + rows);
+        String price;
+        String quote;
+        try {
+          price = Long.toHexString(Double.doubleToLongBits(formulas.equipmentPrice(level, fields[2])));
+          prices++;
+        } catch (IllegalArgumentException refusal) {
+          price = "REFUSED:" + refusal.getMessage();
+        }
+        try {
+          var result = formulas.quote(fields[0], level, fields[2], fields[3], fields[4], random);
+          quote = result.outputKey() + ":" + result.fee();
+          quotes++;
+        } catch (IllegalArgumentException refusal) {
+          quote = "REFUSED:" + refusal.getMessage();
+        }
+        output.write(fields[0] + "\t" + price + "\t" + quote + "\t" + random.nextLong());
+        output.newLine();
+        rows++;
+      }
+    }
+    if (rows == 0 || prices == 0 || quotes == 0) {
+      throw new IllegalStateException("No successful ordinary equipment rules were exercised");
+    }
+    System.out.println("CATALOG_ORDINARY rows=" + rows + " prices=" + prices + " quotes=" + quotes);
+  }
+
 }
