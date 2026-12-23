@@ -1,6 +1,7 @@
-/* 【职责】以两个自建明文关卡源精确重现预读与导入之间文件替换，核对事务和来源摘要。
- * 【边界】临时 SQLite，无账号，不连接服务端；SQLite 触发器只交换同一夹具中的测试文件。
- * 【核查】正式阶段规则导入必须保存实际解析流而非预读内容的摘要；人工规则不被覆盖。
+/* 【模块职责】在自建明文关卡源之间切换版本，核对导入收据。
+ * 【上游入口与下游输出】由 RuleSubtreesRegression 调用；只写临时 SQLite 和两个测试文件。
+ * 【线程模型与不变量】无账号，不连服务端；同一事务在第一份文件结束后替换第二份。
+ * 【安全修改指南】不要用真实角色库；保留“实际解析字节、人工规则不覆盖、复跑不重导”三个断言。
  */
 package org.jfzr.data;
 
@@ -44,7 +45,8 @@ final class StageRuleSourceRace {
       digest.update((byte) 0);
       String actual = later + ":" + HexFormat.of().formatHex(digest.digest(incoming));
       expect(stamp.equals(actual), "receipt came from preflight instead of the XML stream actually imported");
-      expect(StageLicenseRulesImporter.refreshChangedLicenseSources(connection, root) == 0, "unnecessary second import");
+      int repeated = StageLicenseRulesImporter.refreshChangedLicenseSources(connection, root);
+      expect(repeated == 0, "unnecessary second import");
       connection.commit();
     }
   }
@@ -53,7 +55,8 @@ final class StageRuleSourceRace {
     try (var s = connection.createStatement()) {
       s.execute("CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id,src_file)");
       s.execute("CREATE TABLE Quest(row_id INTEGER PRIMARY KEY,Id,src_file)");
-      s.execute("CREATE TABLE stage_difficulty_rule(stage_id,difficulty,rule_value,source,PRIMARY KEY(stage_id,difficulty))");
+      s.execute("CREATE TABLE stage_difficulty_rule("
+          + "stage_id,difficulty,rule_value,source,PRIMARY KEY(stage_id,difficulty))");
       s.execute("CREATE TABLE quest_stage_license_reward(quest_id,event,stage_id,difficulty,source)");
       s.execute("CREATE TABLE stage_default_license(class_code,stage_id,difficulty,source)");
       s.execute("CREATE TABLE gameplay_import_state(source PRIMARY KEY,stamp)");
