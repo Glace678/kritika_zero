@@ -35,7 +35,7 @@ public final class PhaseBStageReplayRegression {
 
   private PhaseBStageReplayRegression() {}
 
-  private static void check(boolean ok, String label) {
+  static void check(boolean ok, String label) {
     checks++;
     if (!ok) {
       throw new AssertionError("FAIL: " + label);
@@ -62,9 +62,23 @@ public final class PhaseBStageReplayRegression {
       var role = ctx.characters().findById(1L);
       check(role != null, "seeded character exists");
       session.selectCharacter(role);
+      if (args.length == 1 && args[0].startsWith("--ordinary-warp-")) {
+        StageWarpPresenceCases.testStepInWarpGate(handler, session, channel, db);
+        if ("--ordinary-warp-order".equals(args[0])) {
+          StageWarpPresenceCases.gateExitOrder(handler, session, channel);
+        } else if ("--ordinary-warp-retry".equals(args[0])) {
+          StageWarpPresenceCases.gatePersistenceRetry(handler, session, channel, db);
+        } else if ("--ordinary-warp-cross".equals(args[0])) {
+          testCrossMapWarpGate(handler, session, channel, db);
+        } else {
+          throw new IllegalArgumentException("unknown ordinary gate check");
+        }
+        System.out.println("PASS ordinary warp state checks=" + checks);
+        return;
+      }
       testDynamicFrames(handler, session, channel);
       session.selectCharacter(role);
-      testStepInWarpGate(handler, session, channel, db);
+      StageWarpPresenceCases.testStepInWarpGate(handler, session, channel, db);
       testCrossMapWarpGate(handler, session, channel, db);
       testStageClearIdempotency(handler, session, channel, db);
       testCombatReportListener(handler, session, channel);
@@ -106,7 +120,7 @@ public final class PhaseBStageReplayRegression {
     return ctor.newInstance(config, db);
   }
 
-  private static List<Integer> drainOpcodes(EmbeddedChannel channel) {
+  static List<Integer> drainOpcodes(EmbeddedChannel channel) {
     channel.runPendingTasks();
     List<Integer> opcodes = new ArrayList<>();
     for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
@@ -323,31 +337,6 @@ public final class PhaseBStageReplayRegression {
     check(dataSeg.length == 3 && actorSeg.length == 4, "dynamic synthesized stage segments returned");
   }
 
-  private static void testStepInWarpGate(
-      GameHandler handler, Session session, EmbeddedChannel channel, Database db) throws Exception {
-    session.currentStage("Ep01Village01");
-    session.combatSector("Sector01");
-    session.villageEntry(true);
-    byte[] stepIn = new PacketWriter()
-        .bytes(RoleListBuilder.wstr("HeroB2")).u8(1).bytes(RoleListBuilder.wstr("WarpGate01")).toByteArray();
-    dispatch(handler, session, 0x75AA, stepIn);
-    List<Integer> ops = drainOpcodes(channel);
-    check(ops.contains(25479), "0x75AA emitted 0x6387 StepInWarpGate reply");
-    var active = StageSectorRouter.activeWarpGateState(1L, "Ep01Village01", "Sector01");
-    check(active != null && active.stepIn() && "Ep01Village01_Loc01".equals(active.locationEffect()),
-        "0x75AA active gate state & location effect updated");
-    check(queryInt(db, "SELECT step_in FROM character_location_effect_state WHERE character_id=1 AND gate_id='WarpGate01'") == 1,
-        "0x75AA step_in=1 persisted in SQLite");
-
-    byte[] stepOut = new PacketWriter()
-        .bytes(RoleListBuilder.wstr("HeroB2")).u8(0).bytes(RoleListBuilder.wstr("WarpGate01")).toByteArray();
-    dispatch(handler, session, 0x75AA, stepOut);
-    drainOpcodes(channel);
-    check(StageSectorRouter.activeWarpGateState(1L, "Ep01Village01", "Sector01") == null, "0x75AA stepOut cleared active state");
-    check(queryInt(db, "SELECT step_in FROM character_location_effect_state WHERE character_id=1 AND gate_id='WarpGate01'") == 0,
-        "0x75AA step_in=0 persisted in SQLite");
-  }
-
   private static void testCrossMapWarpGate(
       GameHandler handler, Session session, EmbeddedChannel channel, Database db) throws Exception {
     session.currentStage("Ep01Village01");
@@ -410,7 +399,7 @@ public final class PhaseBStageReplayRegression {
     check(seen.equals(List.of(2522, 16108, 18750)), "CombatReportListener received forwarded reports: " + seen);
   }
 
-  private static void dispatch(GameHandler handler, Session session, int opcode, byte[] body) {
+  static void dispatch(GameHandler handler, Session session, int opcode, byte[] body) {
     handler.onPacket(session, new Packet(opcode, body));
   }
 
@@ -442,7 +431,7 @@ public final class PhaseBStageReplayRegression {
     return ((crc << 8) & 0xFFFF) ^ value;
   }
 
-  private static int queryInt(Database db, String sql) throws Exception {
+  static int queryInt(Database db, String sql) throws Exception {
     try (Connection c = db.open(); Statement st = c.createStatement(); ResultSet rs = st.executeQuery(sql)) {
       return rs.next() ? rs.getInt(1) : -1;
     }

@@ -241,6 +241,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   @Override
   public void onDisconnect(Session session) {
+    StageWarpPresence.forget(session);
     this.partyService.onDisconnect(session);
     SessionGatewayRouter.onDisconnect(this, session);
   }
