@@ -33,6 +33,13 @@ public final class PhaseCCombatAiRegression {
   public static void main(String[] args) throws Exception {
     verifyTieredMonsterAi();
     verifyMonsterAiSchedulerLifecycle();
+    verifyOrderedEvents(false);
+    verifyOrderedEvents(true);
+    verifyUnavailableObserver();
+    if (args.length == 1 && "--ordinary-ai".equals(args[0])) {
+      System.out.println("PASS ordinary tiered AI, lifecycle and event order: " + assertions);
+      return;
+    }
     verifyBuffTickScheduler();
     verifyDefaultDamageCheckAndAntiTamper();
     verifyAll29StatusBuffActionUplinks();
@@ -104,6 +111,83 @@ public final class PhaseCCombatAiRegression {
     }
     Thread.sleep(30L);
     check(Thread.activeCount() <= beforeThreads + 1, "scheduler daemon threads cleaned up");
+  }
+
+  private static void verifyOrderedEvents(boolean concurrent) throws Exception {
+    var release = new java.util.concurrent.CountDownLatch(1);
+    var entered = new java.util.concurrent.CountDownLatch(1);
+    var schedulerRef = new AtomicReference<MonsterAiScheduler>();
+    List<String> events = new java.util.concurrent.CopyOnWriteArrayList<>();
+    List<String> wire = new java.util.concurrent.CopyOnWriteArrayList<>();
+    List<Integer> ordinals = new java.util.concurrent.CopyOnWriteArrayList<>();
+    try (var scheduler = new MonsterAiScheduler(
+        () -> new MonsterAiScheduler.TargetSnapshot(20, 80, 0, true),
+        transition -> {
+          events.add(transition.toState().name());
+          if (events.size() == 1) {
+            entered.countDown();
+            if (concurrent) {
+              await(release);
+            } else {
+              schedulerRef.get().applyDamage(411, 1000, 1001);
+            }
+          }
+        },
+        packet -> {
+          var decoded = P12ConditionalS2cCodec.decodeActionSync(packet.opcode(), packet.body());
+          wire.add(decoded.params().get("AiState"));
+          ordinals.add(decoded.actionSerial());
+        })) {
+      schedulerRef.set(scheduler);
+      scheduler.register(new MonsterAiBrain(411, MonsterAiBrain.Tier.NORMAL, 0, 0, 300, 0));
+      if (concurrent) {
+        var tick = java.util.concurrent.CompletableFuture.runAsync(() -> scheduler.tickOnce(1000));
+        try {
+          await(entered);
+          scheduler.applyDamage(411, 1000, 1001);
+        } finally {
+          release.countDown();
+        }
+        tick.get(4, java.util.concurrent.TimeUnit.SECONDS);
+      } else {
+        scheduler.tickOnce(1000);
+      }
+    }
+    System.out.println("AI_ORDER concurrent=" + concurrent + " events=" + events + " wire=" + wire);
+    check(events.size() == 2 && !"DEAD".equals(events.getFirst()) && "DEAD".equals(events.getLast()),
+        "two real distinct transitions");
+    check(wire.equals(events) && ordinals.equals(List.of(1, 2)), "wire snapshots follow event order");
+  }
+
+  private static void verifyUnavailableObserver() {
+    var observed = new java.util.concurrent.atomic.AtomicInteger();
+    List<String> packets = new ArrayList<>();
+    try (var scheduler = new MonsterAiScheduler(
+        () -> new MonsterAiScheduler.TargetSnapshot(20, 80, 0, true),
+        event -> {
+          if (observed.getAndIncrement() == 0) {
+            throw new IllegalStateException("fixture observer temporarily unavailable");
+          }
+        },
+        packet -> packets.add(P12ConditionalS2cCodec.decodeActionSync(
+            packet.opcode(), packet.body()).params().get("AiState")))) {
+      scheduler.register(new MonsterAiBrain(412, MonsterAiBrain.Tier.NORMAL, 0, 0, 300, 0));
+      scheduler.tickOnce(1000);
+      scheduler.applyDamage(412, 1000, 1001);
+    }
+    check(observed.get() == 2 && packets.equals(List.of("AGGRO", "DEAD")),
+        "one optional observer failure cannot discard a captured packet or strand the next event");
+  }
+
+  private static void await(java.util.concurrent.CountDownLatch gate) {
+    try {
+      if (!gate.await(4, java.util.concurrent.TimeUnit.SECONDS)) {
+        throw new AssertionError("AI delivery held a producer lock");
+      }
+    } catch (InterruptedException failure) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(failure);
+    }
   }
 
   private static void verifyBuffTickScheduler() throws Exception {

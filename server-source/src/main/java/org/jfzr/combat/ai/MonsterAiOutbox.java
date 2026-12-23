@@ -1,0 +1,71 @@
+// 【模块职责】在怪物状态变化时冻结本次同步信息，并按生成顺序送给玩法监听器和网络。
+// 【上游入口与下游输出】MonsterAiScheduler 在相同怪物锁内调用 capture，释放锁后交付。
+// 【线程模型与不变量】每个调度器一个 FIFO；回调重入或另一伤害线程只能追加，不能改写上一帧。
+// 【安全修改指南】验证追敌通知内立即死亡及另一线程同步死亡；不改 AI 数值、状态机和目标选择。
+package org.jfzr.combat.ai;
+
+import java.util.ArrayDeque;
+import java.util.function.Consumer;
+import org.jfzr.protocol.P12ConditionalS2cCodec;
+import org.jfzr.protocol.Packet;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+final class MonsterAiOutbox {
+  private static final Logger log = LoggerFactory.getLogger(MonsterAiOutbox.class);
+  private record Delivery(
+      MonsterAiBrain.AiEvent event, P12ConditionalS2cCodec.ActionSyncData sync) {}
+
+  private final ArrayDeque<Delivery> pending = new ArrayDeque<>();
+  private final Consumer<MonsterAiBrain.AiEvent> observer;
+  private final Consumer<Packet> sender;
+  private boolean draining;
+  private int sequence = 1;
+
+  MonsterAiOutbox(Consumer<MonsterAiBrain.AiEvent> observer, Consumer<Packet> sender) {
+    this.observer = observer;
+    this.sender = sender;
+  }
+
+  synchronized boolean capture(MonsterAiBrain brain, MonsterAiBrain.AiEvent event, long nowMs) {
+    if (observer == null && sender == null) {
+      return false;
+    }
+    var sync = sender == null ? null : brain.toActionSyncData(sequence++, nowMs / 1000.0F);
+    pending.addLast(new Delivery(event, sync));
+    if (draining) {
+      return false;
+    }
+    draining = true;
+    return true;
+  }
+
+  void drain() {
+    for (Delivery row = next(); row != null; row = next()) {
+      if (observer != null) {
+        try {
+          observer.accept(row.event());
+        } catch (RuntimeException failure) {
+          log.warn("Monster AI observer failed for serial {}", row.event().serial(), failure);
+        }
+      }
+      if (row.sync() != null) {
+        try {
+          var packet = P12ConditionalS2cCodec.encodeActionSync(
+              P12ConditionalS2cCodec.OP_ACTION_SYNC, row.sync());
+          sender.accept(packet);
+        } catch (RuntimeException failure) {
+          log.warn("Monster AI synchronization failed for serial {}", row.event().serial(), failure);
+        }
+      }
+    }
+  }
+
+  private synchronized Delivery next() {
+    var item = pending.pollFirst();
+    if (item == null) {
+      draining = false;
+    }
+    return item;
+  }
+}

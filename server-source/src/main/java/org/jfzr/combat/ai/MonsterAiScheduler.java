@@ -15,8 +15,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
-import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.Packet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -37,10 +37,8 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private final long tickIntervalMs;
   private final int threadCount;
   private final Supplier<TargetSnapshot> targetSupplier;
-  private final Consumer<MonsterAiBrain.AiEvent> eventListener;
-  private final Consumer<Packet> packetEmitter;
+  private final MonsterAiOutbox outbox;
   private final ConcurrentHashMap<Integer, MonsterAiBrain> brains = new ConcurrentHashMap<>();
-  private final AtomicInteger actionSeq = new AtomicInteger(1);
   private final AtomicInteger threadSeq = new AtomicInteger(1);
   private final AtomicBoolean running = new AtomicBoolean(false);
   private volatile ScheduledExecutorService executor;
@@ -65,8 +63,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
     this.tickIntervalMs = tickIntervalMs;
     this.threadCount = Math.clamp(threadCount, 1, MAX_THREADS);
     this.targetSupplier = targetSupplier != null ? targetSupplier : () -> TargetSnapshot.NONE;
-    this.eventListener = eventListener;
-    this.packetEmitter = packetEmitter;
+    this.outbox = new MonsterAiOutbox(eventListener, packetEmitter);
   }
 
   public synchronized void start() {
@@ -140,51 +137,43 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (brains.isEmpty()) {
       return List.of();
     }
-    TargetSnapshot target = targetSupplier.get();
-    if (target == null) {
-      target = TargetSnapshot.NONE;
-    }
+    TargetSnapshot provided = targetSupplier.get();
+    TargetSnapshot target = provided == null ? TargetSnapshot.NONE : provided;
+    Function<MonsterAiBrain, MonsterAiBrain.AiEvent> tick =
+        brain -> brain.tick(nowMs, target.x(), target.z(), target.alive());
     List<MonsterAiBrain.AiEvent> events = new ArrayList<>();
     for (MonsterAiBrain brain : brains.values()) {
-      MonsterAiBrain.AiEvent event;
-      synchronized (brain) {
-        event = brain.tick(nowMs, target.x(), target.z(), target.alive());
+      var event = change(brain, nowMs, tick);
+      if (event != null) {
+        events.add(event);
       }
-      if (event == null) {
-        continue;
-      }
-      events.add(event);
-      dispatchEvent(brain, event, nowMs);
     }
     return List.copyOf(events);
   }
 
   public MonsterAiBrain.AiEvent applyDamage(int serial, double amount, long nowMs) {
-    MonsterAiBrain brain = brains.get(serial);
-    if (brain == null) {
-      return null;
-    }
-    MonsterAiBrain.AiEvent event;
-    synchronized (brain) {
-      event = brain.applyDamage(amount, nowMs);
-    }
-    if (event != null) {
-      dispatchEvent(brain, event, nowMs);
-    }
-    return event;
+    var brain = brains.get(serial);
+    return brain == null ? null : change(brain, nowMs, current -> current.applyDamage(amount, nowMs));
   }
 
   public MonsterAiBrain.AiEvent tryInterrupt(int serial, long nowMs) {
-    MonsterAiBrain brain = brains.get(serial);
-    if (brain == null) {
-      return null;
-    }
+    var brain = brains.get(serial);
+    return brain == null ? null : change(brain, nowMs, current -> current.tryInterrupt(nowMs));
+  }
+
+  private MonsterAiBrain.AiEvent change(MonsterAiBrain brain, long nowMs,
+      Function<MonsterAiBrain, MonsterAiBrain.AiEvent> action) {
     MonsterAiBrain.AiEvent event;
+    boolean deliver;
     synchronized (brain) {
-      event = brain.tryInterrupt(nowMs);
+      event = action.apply(brain);
+      if (event == null) {
+        return null;
+      }
+      deliver = outbox.capture(brain, event, nowMs);
     }
-    if (event != null) {
-      dispatchEvent(brain, event, nowMs);
+    if (deliver) {
+      outbox.drain();
     }
     return event;
   }
@@ -195,22 +184,6 @@ public final class MonsterAiScheduler implements AutoCloseable {
     } catch (RuntimeException failure) {
       log.warn("[ai] Tick failed: {}", failure.getMessage());
     }
-  }
-
-  private void dispatchEvent(MonsterAiBrain brain, MonsterAiBrain.AiEvent event, long nowMs) {
-    if (eventListener != null) {
-      eventListener.accept(event);
-    }
-    if (packetEmitter == null) {
-      return;
-    }
-    P12ConditionalS2cCodec.ActionSyncData sync;
-    synchronized (brain) {
-      sync = brain.toActionSyncData(actionSeq.getAndIncrement(), nowMs / 1000.0F);
-    }
-    Packet packet =
-        P12ConditionalS2cCodec.encodeActionSync(P12ConditionalS2cCodec.OP_ACTION_SYNC, sync);
-    packetEmitter.accept(packet);
   }
 
   private Thread newDaemonThread(Runnable runnable) {
