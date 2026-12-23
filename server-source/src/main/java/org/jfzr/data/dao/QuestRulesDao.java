@@ -47,6 +47,11 @@ public final class QuestRulesDao {
     this.db = inputDb;
   }
 
+  public boolean isPromotion(String questId) {
+    Rule rule = find(questId);
+    return rule != null && !rule.reward("COMPLETE").value("ChangeClass").isBlank();
+  }
+
   public QuestRulesDao.Rule find(String findKey) {
     try {
       QuestRulesDao.Rule currentRule;
