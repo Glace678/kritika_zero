@@ -13,6 +13,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
 import org.jfzr.config.ServerConfig;
+import org.jfzr.data.sdb.LocaleTextCatalog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -26,6 +27,7 @@ public final class GameplayMigration {
   }
 
   public static void apply(Database database, String resourceRoot) {
+    LocaleTextCatalog.ensurePresent(database, resourceRoot);
     try (InputStream input =
         GameplayMigration.class.getResourceAsStream("/gameplay_defaults.sql")) {
       if (input == null) {
@@ -210,9 +212,7 @@ public final class GameplayMigration {
 
       for (String enumRow :
           new String(difficultyTsv.readAllBytes(), StandardCharsets.UTF_8).split("\\R")) {
-        if (!(!enumRow.isBlank()
-            && !enumRow.startsWith("#")
-            && !enumRow.startsWith("name\t"))) {
+        if (enumRow.isBlank() || enumRow.startsWith("#") || enumRow.startsWith("name\t")) {
           continue;
         }
 

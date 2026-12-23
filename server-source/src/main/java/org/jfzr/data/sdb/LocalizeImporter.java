@@ -9,11 +9,10 @@ package org.jfzr.data.sdb;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
-import java.util.Iterator;
-import java.util.LinkedHashMap;
-import java.util.Map.Entry;
+import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
@@ -36,246 +35,142 @@ public final class LocalizeImporter {
     this.db = inputDb;
   }
 
-  public LocalizeImporter.Report localizeAll() {
+  public Report localizeAll() {
     if (!Locale.isLoaded()) {
-      log.warn(
-          "\u4e2d\u6587\u672c\u5730\u5316\u672a\u8f7d\u5165 \u2014\u2014 \u8df3\u8fc7\u4e2d\u6587\u5bf9\u9f50");
-      return new LocalizeImporter.Report(0, 0, 0L, 0);
-    } else {
-      LocalizeImporter.Report report = localizeAvailableTables();
-      return report;
+      log.warn("中文本地化尚未载入，未对齐静态表");
+      return new Report(0, 0, 0, 0);
     }
-  }
-
-  private LocalizeImporter.Report localizeAvailableTables() {
-    long currentTimeMillis = System.currentTimeMillis();
-    int[] numbers = new int[] {0, 0};
-    long[] ids = new long[] {0L};
-    ArrayList entries = new ArrayList();
-
-    try (Connection connection = this.db.open()) {
-      this.storeLocaleTable(connection);
-
-      try (Statement statement = connection.createStatement();
-          ResultSet currentRows =
-              statement.executeQuery(
-                  "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"); ) {
-        while (currentRows.next()) {
-          entries.add(currentRows.getString(1));
+    long started = System.currentTimeMillis();
+    int tablesFilled = 0;
+    int columnsFilled = 0;
+    long rowsFilled = 0;
+    try (var connection = db.open()) {
+      LocaleTextCatalog.write(connection);
+      for (String table : tableNames(connection)) {
+        TableResult result = localizeAndCommit(table);
+        if (result.columns() > 0) {
+          tablesFilled++;
+          columnsFilled += result.columns();
+          rowsFilled += result.rows();
         }
       }
-
-      for (String currentText : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (entries)) {
-        try (Connection currentConnection = this.db.open()) {
-          currentConnection.setAutoCommit(false);
-          String currentLocalizeTable = this.localizeTable(currentConnection, currentText);
-          currentConnection.commit();
-          if (currentLocalizeTable != null) {
-            numbers[0]++;
-            int number =
-                Integer.parseInt(
-                    currentLocalizeTable.substring(currentLocalizeTable.lastIndexOf(35) + 1));
-            numbers[1] += number;
-            ids[0] +=
-                Long.parseLong(currentLocalizeTable.substring(0, currentLocalizeTable.indexOf(35)));
-          }
-        } catch (Exception failure) {
-          log.debug(
-              "\u4e2d\u6587\u5bf9\u9f50 {} \u5931\u8d25: {}", currentText, failure.toString());
-        }
-      }
-    } catch (Exception currentFailure) {
-      log.error("\u4e2d\u6587\u5bf9\u9f50\u5931\u8d25: {}", currentFailure.toString());
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Unable to write or enumerate the static localization catalog", failure);
     }
-
-    int currentLocalizeStatusDefs = this.localizeStatusDefs();
-    LocalizeImporter.Report report =
-        new LocalizeImporter.Report(
-            numbers[0], numbers[1], ids[0] + (long) currentLocalizeStatusDefs, Locale.size());
-    log.info(
-        "\u4e2d\u6587\u5bf9\u9f50\u5b8c\u6210\uff1a{}\uff08{} ms\uff09",
-        report,
-        System.currentTimeMillis() - currentTimeMillis);
+    var report = new Report(tablesFilled, columnsFilled, rowsFilled + localizeStatusDefs(), Locale.size());
+    log.info("中文对齐完成：{}（{} ms）", report, System.currentTimeMillis() - started);
     return report;
   }
 
-  private void storeLocaleTable(Connection connection) throws Exception {
-    try (Statement statement = connection.createStatement()) {
-      statement.executeUpdate(
-          "CREATE TABLE IF NOT EXISTS locale_text (key TEXT PRIMARY KEY, zh TEXT)");
-    }
-
-    connection.setAutoCommit(false);
-
-    try (PreparedStatement insertLocaleText =
-        connection.prepareStatement(
-            "INSERT INTO locale_text(key, zh) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET zh=excluded.zh")) {
-      int number = 0;
-
-      for (Entry entry : Locale.entries().entrySet()) {
-        insertLocaleText.setString(1, (String) entry.getKey());
-        insertLocaleText.setString(2, (String) entry.getValue());
-        insertLocaleText.addBatch();
-        if (++number % 20000 == 0) {
-          insertLocaleText.executeBatch();
-        }
+  private static List<String> tableNames(Connection connection) throws SQLException {
+    var names = new ArrayList<String>();
+    String sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name";
+    try (var statement = connection.createStatement(); var tables = statement.executeQuery(sql)) {
+      while (tables.next()) {
+        names.add(tables.getString(1));
       }
-
-      insertLocaleText.executeBatch();
     }
-
-    connection.commit();
+    return names;
   }
 
-  private String localizeTable(Connection connection, String localizeTableKey) throws Exception {
-    ArrayList entries = new ArrayList();
+  private record TableResult(int columns, long rows) {}
 
-    try (Statement statement = connection.createStatement();
-        ResultSet currentRows =
-            statement.executeQuery("PRAGMA table_info(" + quote(localizeTableKey) + ")"); ) {
-      while (currentRows.next()) {
-        entries.add(currentRows.getString("name"));
+  private TableResult localizeAndCommit(String table) {
+    try (var connection = db.open()) {
+      connection.setAutoCommit(false);
+      try {
+        var result = localizeTable(connection, table);
+        connection.commit();
+        return result;
+      } catch (SQLException | RuntimeException failure) {
+        connection.rollback();
+        throw failure;
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Localization transaction failed for table " + table, failure);
+    }
+  }
+
+  private TableResult localizeTable(Connection connection, String table) throws SQLException {
+    var columns = new ArrayList<String>();
+    try (var schema = connection.createStatement();
+        var rows = schema.executeQuery("PRAGMA table_info(" + quote(table) + ")")) {
+      while (rows.next()) {
+        columns.add(rows.getString("name"));
       }
     }
-
-    if (entries.isEmpty()) {
-      return null;
-    }
-
-    ArrayList currentEntries = new ArrayList();
-    Iterator iterator = entries.iterator();
-
-    while (true) {
-      String currentText;
-
-      LinkedHashMap orderedLookup;
-      while (true) {
-        if (!iterator.hasNext()) {
-          if (currentEntries.isEmpty()) {
-            return null;
-          }
-
-          long localIdentifier =
-              countLocalizationMatches(currentEntries, entries, connection, localizeTableKey);
-
-          log.info(
-              "  {} : {} \u5217 / {} \u884c",
-              new Object[] {pad(localizeTableKey), currentEntries.size(), localIdentifier});
-          return localIdentifier + "#" + currentEntries.size();
-        }
-
-        currentText = (String) iterator.next();
-        if (!(!META.contains(currentText)
-            && !currentText.endsWith("_cn")
-            && TEXT_HINT.matcher(currentText).find())) {
-          continue;
-        }
-
-        orderedLookup = new LinkedHashMap();
-
-        try (Statement statement3 = connection.createStatement();
-            ResultSet rows2 =
-                statement3.executeQuery(
-                    "SELECT "
-                        + quote(currentText)
-                        + " AS v, COUNT(*) AS n FROM "
-                        + quote(localizeTableKey)
-                        + " WHERE "
-                        + quote(currentText)
-                        + " IS NOT NULL AND "
-                        + quote(currentText)
-                        + " <> '' GROUP BY 1"); ) {
-          while (rows2.next()) {
-            orderedLookup.put(rows2.getString(1), rows2.getLong(2));
-          }
-          break;
-        } catch (java.sql.SQLException unavailableColumn) {
-          log.debug("Skipping unavailable localization column {}.{}", localizeTableKey, currentText,
-              unavailableColumn);
-        }
+    var plans = new ArrayList<Plan>();
+    for (String column : columns) {
+      if (META.contains(column) || column.endsWith("_cn") || !TEXT_HINT.matcher(column).find()) {
+        continue;
       }
-
-      LocalizeImporter.Plan plan = localizationPlan(localizeTableKey, currentText, orderedLookup);
+      var plan = findTranslationPlan(connection, table, column);
       if (plan != null) {
-        currentEntries.add(plan);
+        plans.add(plan);
       }
     }
+    long rowsFilled = 0;
+    for (var plan : plans) {
+      rowsFilled += applyPlan(connection, plan, columns);
+    }
+    if (!plans.isEmpty()) {
+      log.info("  {} : {} 列 / {} 行", table, plans.size(), rowsFilled);
+    }
+    return new TableResult(plans.size(), rowsFilled);
   }
 
-  private long countLocalizationMatches(
-      ArrayList currentEntries, ArrayList entries, Connection connection, String localizeTableKey)
-      throws Exception {
-    int currentNumber = 0;
-
-    for (LocalizeImporter.Plan plan :
-        (java.lang.Iterable<LocalizeImporter.Plan>) (java.lang.Iterable<?>) (currentEntries)) {
-      String localText = plan.column() + "_cn";
-      if (!entries.contains(localText)) {
-        try (Statement currentStatement = connection.createStatement()) {
-          currentStatement.executeUpdate(
-              "ALTER TABLE "
-                  + quote(localizeTableKey)
-                  + " ADD COLUMN "
-                  + quote(localText)
-                  + " TEXT");
-          currentNumber++;
-        } catch (Exception failure) {
-          log.debug(
-              "\u52a0\u5217 {}.{} \u5931\u8d25: {}",
-              new Object[] {localizeTableKey, localText, failure.toString()});
+  private static Plan findTranslationPlan(Connection connection, String table, String column)
+      throws SQLException {
+    String source = quote(column);
+    String sql = "SELECT DISTINCT " + source + " FROM " + quote(table)
+        + " WHERE " + source + " IS NOT NULL AND " + source + " <> ''";
+    boolean matched = false;
+    boolean hasPipedValues = false;
+    try (var query = connection.createStatement(); var values = query.executeQuery(sql)) {
+      while (values.next()) {
+        String key = values.getString(1);
+        if (Locale.zh(key) != null) {
+          matched = true;
+        } else if (key.indexOf('|') >= 0 && resolve(key) != null) {
+          matched = true;
+          hasPipedValues = true;
         }
       }
     }
-
-    long localIdentifier = 0L;
-
-    for (LocalizeImporter.Plan currentPlan :
-        (java.lang.Iterable<LocalizeImporter.Plan>) (java.lang.Iterable<?>) (currentEntries)) {
-      String currentQuote = quote(currentPlan.column() + "_cn");
-      String localQuote = quote(currentPlan.column());
-      String text2 =
-          "UPDATE "
-              + quote(localizeTableKey)
-              + " SET "
-              + currentQuote
-              + " = (SELECT m.zh FROM locale_text m WHERE m.key = "
-              + quote(localizeTableKey)
-              + "."
-              + localQuote
-              + ") WHERE "
-              + localQuote
-              + " IN (SELECT key FROM locale_text)";
-
-      try (Statement localStatement = connection.createStatement()) {
-        localStatement.executeUpdate(text2);
-      }
-
-      if (currentPlan.pipeValues() > 0) {
-        this.fillPiped(connection, currentPlan, currentQuote, localQuote);
-      }
-
-      try (Statement statement2 = connection.createStatement();
-          ResultSet localRows =
-              statement2.executeQuery(
-                  "SELECT COUNT(*) FROM "
-                      + quote(localizeTableKey)
-                      + " WHERE "
-                      + currentQuote
-                      + " IS NOT NULL AND "
-                      + currentQuote
-                      + " <> ''"); ) {
-        localIdentifier += localRows.next() ? localRows.getLong(1) : 0L;
-      }
-    }
-    return localIdentifier;
+    return matched ? new Plan(table, column, hasPipedValues) : null;
   }
 
-  private void fillPiped(
+  private long applyPlan(Connection connection, Plan plan, List<String> columns)
+      throws SQLException {
+    String table = quote(plan.table());
+    String source = quote(plan.column());
+    String name = plan.column() + "_cn";
+    String translated = quote(name);
+    try (var query = connection.createStatement()) {
+      if (!columns.contains(name)) {
+        query.executeUpdate("ALTER TABLE " + table + " ADD COLUMN " + translated + " TEXT");
+      }
+      String direct = "UPDATE " + table + " SET " + translated
+          + " = (SELECT zh FROM locale_text WHERE key=" + table + "." + source + ")"
+          + " WHERE " + source + " IN (SELECT key FROM locale_text)";
+      query.executeUpdate(direct);
+      if (plan.hasPipedValues()) {
+        fillPiped(connection, plan, translated, source);
+      }
+      String count = "SELECT COUNT(*) FROM " + table + " WHERE "
+          + translated + " IS NOT NULL AND " + translated + " <> ''";
+      try (var result = query.executeQuery(count)) {
+        return result.next() ? result.getLong(1) : 0;
+      }
+    }
+  }
+
+  private static void fillPiped(
       Connection connection,
       LocalizeImporter.Plan plan,
       String fillPipedKey,
       String inputFillPipedKey)
-      throws Exception {
+      throws SQLException {
     try (PreparedStatement statement =
             connection.prepareStatement(
                 "UPDATE "
@@ -303,7 +198,7 @@ public final class LocalizeImporter {
 
       while (currentRows.next()) {
         String currentText = currentRows.getString(1);
-        if (!(Locale.zh(currentText) == null)) {
+        if (Locale.zh(currentText) != null) {
           continue;
         }
 
@@ -335,8 +230,7 @@ public final class LocalizeImporter {
       return 0;
     }
 
-    try (Connection currentConnection = this.db.open();
-        Statement currentStatement = currentConnection.createStatement(); ) {
+    try (Connection currentConnection = db.open()) {
       number += this.localizeStatusDefsSnake(currentConnection);
     } catch (Exception currentFailure) {
       log.warn(
@@ -358,7 +252,7 @@ public final class LocalizeImporter {
         ResultSet currentRows =
             statement.executeQuery(
                 "SELECT status_key FROM character_status_def WHERE cn_name IS NULL OR cn_name = ''"); ) {
-      ArrayList entries = new ArrayList();
+      var entries = new ArrayList<String>();
 
       while (currentRows.next()) {
         entries.add(currentRows.getString(1));
@@ -369,9 +263,9 @@ public final class LocalizeImporter {
               "UPDATE character_status_def SET cn_name = ? WHERE status_key = ?")) {
         int currentNumber = 0;
 
-        for (String currentText : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (entries)) {
+        for (String currentText : entries) {
           String localText = Locale.zh("UiAs.Enum.StatusType.StatusType." + toSnake(currentText));
-          if (!(localText != null)) {
+          if (localText == null) {
             continue;
           }
 
@@ -409,53 +303,30 @@ public final class LocalizeImporter {
     return textBuilder.toString();
   }
 
-  private static String resolve(String resolveKey) {
-    if (!(resolveKey != null && !resolveKey.isEmpty())) {
+  private static String resolve(String key) {
+    if (key == null || key.isEmpty()) {
       return null;
     }
-
-    String currentText = Locale.zh(resolveKey);
-    if (currentText != null) {
-      return currentText;
-    } else if (resolveKey.indexOf(124) < 0) {
-      return null;
-    } else {
-      StringBuilder textBuilder = null;
-      int number = 0;
-
-      for (int index = 0; index <= resolveKey.length(); index++) {
-        if (index >= resolveKey.length() || resolveKey.charAt(index) == '|') {
-          String localText = resolveKey.substring(number, index);
-          number = index + 1;
-          String isEmpty = localText.isEmpty() ? "" : Locale.zh(localText);
-          if (isEmpty == null) {
-            return null;
-          }
-
-          if (textBuilder == null) {
-            textBuilder = new StringBuilder(resolveKey.length());
-          } else {
-            textBuilder.append('|');
-          }
-
-          textBuilder.append(isEmpty);
-        }
+    String direct = Locale.zh(key);
+    if (direct != null || key.indexOf('|') < 0) {
+      return direct;
+    }
+    var translated = new java.util.StringJoiner("|");
+    for (String part : key.split("\\|", -1)) {
+      String value = part.isEmpty() ? "" : Locale.zh(part);
+      if (value == null) {
+        return null;
       }
-
-      return textBuilder == null ? null : textBuilder.toString();
+      translated.add(value);
     }
+    return translated.toString();
   }
 
   private static String quote(String quoteKey) {
     return "\"" + quoteKey.replace("\"", "\"\"") + "\"";
   }
 
-  private static String pad(String padKey) {
-    return padKey.length() >= 30 ? padKey : padKey + " ".repeat(30 - padKey.length());
-  }
-
-  private static record Plan(
-      String table, String column, long rows, long hitRows, int pipeValues) {}
+  private record Plan(String table, String column, boolean hasPipedValues) {}
 
   public static record Report(int tables, int columns, long rowsFilled, int localeEntries) {
     @Override
@@ -469,30 +340,5 @@ public final class LocalizeImporter {
           + this.localeEntries
           + " \u6761\uff09";
     }
-  }
-
-  private static LocalizeImporter.Plan localizationPlan(
-      String localizeTableKey, String currentText, LinkedHashMap orderedLookup) {
-    long identifier = 0L;
-    long currentIdentifier = 0L;
-    int number = 0;
-    for (Entry entry :
-        (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (orderedLookup.entrySet())) {
-      identifier += (Long) entry.getValue();
-      String currentResolve = resolve((String) entry.getKey());
-      if (!(currentResolve != null)) {
-        continue;
-      }
-
-      currentIdentifier += (Long) entry.getValue();
-      if (Locale.zh((String) entry.getKey()) == null) {
-        number++;
-      }
-    }
-    if (currentIdentifier <= 0L) {
-      return null;
-    }
-    return new LocalizeImporter.Plan(
-        localizeTableKey, currentText, identifier, currentIdentifier, number);
   }
 }
