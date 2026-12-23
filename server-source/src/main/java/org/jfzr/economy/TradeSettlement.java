@@ -1,0 +1,164 @@
+package org.jfzr.economy;
+
+import static org.jfzr.economy.TradeEscrowStore.loadCurrencies;
+import static org.jfzr.economy.TradeEscrowStore.loadEscrowedItems;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import org.jfzr.economy.TradeModels.EscrowedItem;
+import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.jfzr.economy.TradeModels.SettlementResult;
+import org.jfzr.economy.TradeModels.TradeSession;
+import org.jfzr.economy.TradeModels.TradeCurrency;
+
+/** Moves or returns escrow exclusively on the session owner's existing SQLite transaction. */
+final class TradeSettlement {
+  private TradeSettlement() {}
+
+  private record Wallet(long gold, long diamonds) {
+    static Wallet read(Connection conn, long character) throws SQLException {
+      return new Wallet(TradeModels.readCharacterCurrency(conn, character, "gold"),
+          TradeModels.readCharacterCurrency(conn, character, "dia"));
+    }
+
+    Wallet credit(Connection conn, long character, long fee) throws SQLException {
+      return new Wallet(TradeModels.adjustCharacterCurrency(conn, character, "gold", gold),
+          TradeModels.adjustCharacterCurrency(conn, character, "dia", diamonds - fee));
+    }
+
+    boolean empty() {
+      return gold == 0 && diamonds == 0;
+    }
+  }
+
+  private record Offers(Wallet initiator, Wallet partner) {
+    static Offers read(Connection conn, TradeSession session) throws SQLException {
+      var held = loadCurrencies(conn, session.tradeId(), true);
+      return new Offers(offeredBy(held, session.initiatorId()), offeredBy(held, session.partnerId()));
+    }
+
+    private static Wallet offeredBy(List<TradeCurrency> held, long owner) {
+      long gold = 0;
+      long diamonds = 0;
+      for (var row : held) {
+        if (row.ownerId() != owner) {
+          continue;
+        }
+        if ("GOLD".equals(row.asset())) {
+          gold = row.amount();
+        } else if ("DIA".equals(row.asset())) {
+          diamonds = row.amount();
+        }
+      }
+      return new Wallet(gold, diamonds);
+    }
+  }
+
+  record Refund(int items, long gold, long diamonds) {}
+
+  static SettlementResult commit(Connection conn, TradeSession session) throws Exception {
+    var items = loadEscrowedItems(conn, session.tradeId(), "HELD");
+    var offers = Offers.read(conn, session);
+    if (items.isEmpty() && offers.initiator().empty() && offers.partner().empty()) {
+      throw new IllegalArgumentException("Cannot commit empty trade");
+    }
+    Set<Long> before = new HashSet<>();
+    for (var item : items) {
+      if (!before.add(item.itemUid()) || TradeModels.inventoryHasUid(conn, item.itemUid())) {
+        throw new IllegalStateException("UID conservation failure: " + item.itemUid());
+      }
+    }
+    int toPartner = 0;
+    for (var item : items) {
+      boolean fromInitiator = item.ownerId() == session.initiatorId();
+      long target = fromInitiator ? session.partnerId() : session.initiatorId();
+      TradeModels.insertRestoredItem(conn, target, toSpec(item));
+      if (target == session.partnerId()) {
+        toPartner++;
+      }
+    }
+    Set<Long> after = new HashSet<>();
+    for (var item : items) {
+      if (TradeModels.inventoryHasUid(conn, item.itemUid())) {
+        after.add(item.itemUid());
+      }
+    }
+    if (!before.equals(after)) {
+      throw new IllegalStateException("UID conservation mismatch after swap");
+    }
+    EconomyTransaction.change(conn,
+        "UPDATE trade_escrow_items SET state='SETTLED' WHERE trade_id=? AND state='HELD'",
+        session.tradeId());
+    return settleCurrency(conn, session, offers, items.size() - toPartner, toPartner);
+  }
+
+  private static SettlementResult settleCurrency(Connection conn, TradeSession session, Offers offers,
+      int toInitiator, int toPartner) throws SQLException {
+    long initiator = session.initiatorId();
+    long partner = session.partnerId();
+    Wallet initBefore = Wallet.read(conn, initiator);
+    Wallet partnerBefore = Wallet.read(conn, partner);
+    long initFee = TradeTransactionService.calculateDiaFee(offers.initiator().diamonds());
+    long partnerFee = TradeTransactionService.calculateDiaFee(offers.partner().diamonds());
+    Wallet initAfter = offers.partner().credit(conn, initiator, partnerFee);
+    Wallet partnerAfter = offers.initiator().credit(conn, partner, initFee);
+    long expectedGold = initBefore.gold() + partnerBefore.gold() + offers.initiator().gold()
+        + offers.partner().gold();
+    long expectedDiamonds = initBefore.diamonds() + partnerBefore.diamonds()
+        + offers.initiator().diamonds() + offers.partner().diamonds();
+    if (expectedGold != initAfter.gold() + partnerAfter.gold()
+        || expectedDiamonds != initAfter.diamonds() + partnerAfter.diamonds() + initFee + partnerFee) {
+      throw new IllegalStateException("Currency conservation violation in trade " + session.tradeId());
+    }
+    EconomyTransaction.change(conn,
+        "UPDATE trade_escrow_currency SET state='SETTLED' WHERE trade_id=? AND state='HELD'",
+        session.tradeId());
+    return new SettlementResult(session.tradeId(), "COMMITTED", initAfter.gold(), partnerAfter.gold(),
+        initAfter.diamonds(), partnerAfter.diamonds(), initFee + partnerFee, toInitiator, toPartner);
+  }
+
+  static TradeSession returnSession(Connection conn, TradeSession session) throws Exception {
+    refund(conn, session);
+    return TradeEscrowStore.loadSession(conn, session.tradeId());
+  }
+
+  static Refund refund(Connection conn, TradeSession session) throws Exception {
+    String tradeId = session.tradeId();
+    var items = loadEscrowedItems(conn, tradeId, "HELD");
+    for (var item : items) {
+      TradeModels.insertRestoredItem(conn, item.ownerId(), toSpec(item));
+    }
+    EconomyTransaction.change(conn,
+        "UPDATE trade_escrow_items SET state='RETURNED' WHERE trade_id=? AND state='HELD'", tradeId);
+    long gold = 0;
+    long diamonds = 0;
+    for (var row : loadCurrencies(conn, tradeId, true)) {
+      boolean isGold = "GOLD".equals(row.asset());
+      if (row.amount() > 0) {
+        String column = isGold ? "gold" : "dia";
+        TradeModels.adjustCharacterCurrency(conn, row.ownerId(), column, row.amount());
+      }
+      if (isGold) {
+        gold += row.amount();
+      } else {
+        diamonds += row.amount();
+      }
+    }
+    EconomyTransaction.change(conn,
+        "UPDATE trade_escrow_currency SET state='RETURNED' WHERE trade_id=? AND state='HELD'", tradeId);
+    EconomyTransaction.change(conn,
+        "UPDATE trade_sessions SET status='ROLLED_BACK',version=version+1,updated_at=? WHERE trade_id=?",
+        Instant.now().getEpochSecond(), tradeId);
+    return new Refund(items.size(), gold, diamonds);
+  }
+
+  private static EscrowedItemSpec toSpec(EscrowedItem item) {
+    return new EscrowedItemSpec(item.itemUid(), item.originUid(), item.itemId(), item.itemRowId(),
+        item.grade(), item.durability(), item.stackCount(), item.enhanceLevel(), item.optionChoice(),
+        item.tab(), item.originSlot());
+  }
+}

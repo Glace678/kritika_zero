@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.economy.TradeModels.EscrowedItem;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.jfzr.economy.TradeModels.TradeCurrency;
 import org.jfzr.economy.TradeModels.TradeSession;
 
 final class TradeEscrowStore {
@@ -80,6 +81,25 @@ final class TradeEscrowStore {
         conn,
         "UPDATE trade_sessions SET version=version+1,updated_at=? WHERE trade_id=?",
         Instant.now().getEpochSecond(), tradeId);
+  }
+
+  static List<TradeCurrency> loadCurrencies(Connection conn, String tradeId, boolean heldOnly)
+      throws SQLException {
+    String sql = "SELECT trade_id,owner_id,asset,amount,state FROM trade_escrow_currency WHERE trade_id=?";
+    if (heldOnly) {
+      sql += " AND state='HELD'";
+    }
+    var currencies = new ArrayList<TradeCurrency>();
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setString(1, tradeId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          currencies.add(new TradeCurrency(rows.getString(1), rows.getLong(2),
+              rows.getString(3), rows.getLong(4), rows.getString(5)));
+        }
+      }
+    }
+    return List.copyOf(currencies);
   }
 
   static long readEscrowCurrency(Connection conn, String tradeId, long ownerId, String asset)

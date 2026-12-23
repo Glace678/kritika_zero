@@ -13,10 +13,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.UUID;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels.*;
@@ -137,7 +134,7 @@ public final class TradeTransactionService {
             throw new IllegalArgumentException("Trade is not awaiting partner answer");
           }
           if (!accept) {
-            return rollbackSession(connection, session);
+            return TradeSettlement.returnSession(connection, session);
           }
           requireNoActiveTrade(connection, partnerId);
           long now = Instant.now().getEpochSecond();
@@ -254,7 +251,7 @@ public final class TradeTransactionService {
           if (claimed != 1) {
             throw new IllegalStateException("Trade settlement already claimed");
           }
-          return executeSettlement(connection, session);
+          return TradeSettlement.commit(connection, session);
         });
   }
 
@@ -270,7 +267,7 @@ public final class TradeTransactionService {
           if ("COMMITTED".equals(session.status()) || "ROLLED_BACK".equals(session.status())) {
             throw new IllegalArgumentException("Trade already finalized");
           }
-          return rollbackSession(connection, session);
+          return TradeSettlement.returnSession(connection, session);
         });
   }
 
@@ -284,10 +281,10 @@ public final class TradeTransactionService {
           long gold = 0L;
           long dia = 0L;
           for (TradeSession session : pending) {
-            long[] totals = rollbackAndCount(connection, session);
-            items += (int) totals[0];
-            gold += totals[1];
-            dia += totals[2];
+            var refund = TradeSettlement.refund(connection, session);
+            items += refund.items();
+            gold += refund.gold();
+            dia += refund.diamonds();
           }
           return new RecoveryReport(pending.size(), items, gold, dia);
         });
@@ -325,124 +322,7 @@ public final class TradeTransactionService {
   public List<TradeCurrency> listEscrowedCurrency(String tradeId) throws Exception {
     try (Connection conn = db.open()) {
       ensureSchema(conn);
-      var out = new ArrayList<TradeCurrency>();
-      String sql = "SELECT trade_id,owner_id,asset,amount,state FROM trade_escrow_currency WHERE trade_id=?";
-      try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-        stmt.setString(1, tradeId);
-        try (ResultSet rows = stmt.executeQuery()) {
-          while (rows.next()) {
-            out.add(new TradeCurrency(rows.getString(1), rows.getLong(2),
-                rows.getString(3), rows.getLong(4), rows.getString(5)));
-          }
-        }
-      }
-      return List.copyOf(out);
+      return loadCurrencies(conn, tradeId, false);
     }
-  }
-
-  private static SettlementResult executeSettlement(Connection conn, TradeSession s) throws Exception {
-    long a = s.initiatorId(), b = s.partnerId();
-    List<EscrowedItem> held = loadEscrowedItems(conn, s.tradeId(), "HELD");
-    Set<Long> beforeUids = verifyHeldUidsUnique(conn, held);
-    if (held.isEmpty() && settleCurrenciesCheckEmpty(conn, s.tradeId(), a, b)) {
-      throw new IllegalArgumentException("Cannot commit empty trade");
-    }
-    int toB = 0, toA = 0;
-    for (EscrowedItem item : held) {
-      long target = item.ownerId() == a ? b : a;
-      TradeModels.insertRestoredItem(conn, target, toSpec(item));
-      if (target == b) toB++; else toA++;
-    }
-    verifyMovedUids(conn, beforeUids, held);
-    EconomyTransaction.change(conn,
-        "UPDATE trade_escrow_items SET state='SETTLED' WHERE trade_id=? AND state='HELD'", s.tradeId());
-    long[] w = settleCurrencies(conn, s.tradeId(), a, b);
-    return new SettlementResult(s.tradeId(), "COMMITTED", w[0], w[1], w[2], w[3], w[4], toA, toB);
-  }
-
-  private static long[] settleCurrencies(Connection conn, String tradeId, long a, long b)
-      throws SQLException {
-    long goldA = readEscrowCurrency(conn, tradeId, a, "GOLD");
-    long goldB = readEscrowCurrency(conn, tradeId, b, "GOLD");
-    long diaA = readEscrowCurrency(conn, tradeId, a, "DIA");
-    long diaB = readEscrowCurrency(conn, tradeId, b, "DIA");
-    long feeA = calculateDiaFee(diaA), feeB = calculateDiaFee(diaB);
-    long initG0 = TradeModels.readCharacterCurrency(conn, a, "gold");
-    long partG0 = TradeModels.readCharacterCurrency(conn, b, "gold");
-    long initD0 = TradeModels.readCharacterCurrency(conn, a, "dia");
-    long partD0 = TradeModels.readCharacterCurrency(conn, b, "dia");
-    long initG1 = TradeModels.adjustCharacterCurrency(conn, a, "gold", goldB);
-    long partG1 = TradeModels.adjustCharacterCurrency(conn, b, "gold", goldA);
-    long initD1 = TradeModels.adjustCharacterCurrency(conn, a, "dia", diaB - feeB);
-    long partD1 = TradeModels.adjustCharacterCurrency(conn, b, "dia", diaA - feeA);
-    if (initG0 + partG0 + goldA + goldB != initG1 + partG1
-        || initD0 + partD0 + diaA + diaB != initD1 + partD1 + feeA + feeB) {
-      throw new IllegalStateException("Currency conservation violation in trade " + tradeId);
-    }
-    EconomyTransaction.change(conn,
-        "UPDATE trade_escrow_currency SET state='SETTLED' WHERE trade_id=? AND state='HELD'", tradeId);
-    return new long[] {initG1, partG1, initD1, partD1, feeA + feeB};
-  }
-
-  private static TradeSession rollbackSession(Connection conn, TradeSession s) throws Exception {
-    rollbackAndCount(conn, s);
-    return loadSession(conn, s.tradeId());
-  }
-
-  private static long[] rollbackAndCount(Connection conn, TradeSession s) throws Exception {
-    List<EscrowedItem> held = loadEscrowedItems(conn, s.tradeId(), "HELD");
-    for (EscrowedItem item : held) TradeModels.insertRestoredItem(conn, item.ownerId(), toSpec(item));
-    EconomyTransaction.change(conn,
-        "UPDATE trade_escrow_items SET state='RETURNED' WHERE trade_id=? AND state='HELD'", s.tradeId());
-    long[] cur = refundHeldCurrencies(conn, s.tradeId());
-    EconomyTransaction.change(conn,
-        "UPDATE trade_sessions SET status='ROLLED_BACK',version=version+1,updated_at=? WHERE trade_id=?",
-        Instant.now().getEpochSecond(), s.tradeId());
-    return new long[] {held.size(), cur[0], cur[1]};
-  }
-
-  private static long[] refundHeldCurrencies(Connection conn, String tradeId) throws SQLException {
-    long gold = 0L, dia = 0L;
-    var rowsList = new ArrayList<TradeCurrency>();
-    try (PreparedStatement stmt = conn.prepareStatement(
-        "SELECT trade_id,owner_id,asset,amount,state FROM trade_escrow_currency WHERE trade_id=? AND state='HELD'")) {
-      stmt.setString(1, tradeId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        while (rows.next()) rowsList.add(new TradeCurrency(rows.getString(1), rows.getLong(2), rows.getString(3), rows.getLong(4), rows.getString(5)));
-      }
-    }
-    for (TradeCurrency c : rowsList) {
-      if (c.amount() > 0L) TradeModels.adjustCharacterCurrency(conn, c.ownerId(), "GOLD".equals(c.asset()) ? "gold" : "dia", c.amount());
-      if ("GOLD".equals(c.asset())) gold += c.amount(); else dia += c.amount();
-    }
-    EconomyTransaction.change(conn,
-        "UPDATE trade_escrow_currency SET state='RETURNED' WHERE trade_id=? AND state='HELD'", tradeId);
-    return new long[] {gold, dia};
-  }
-
-  private static Set<Long> verifyHeldUidsUnique(Connection conn, List<EscrowedItem> held) throws SQLException {
-    Set<Long> uids = new HashSet<>();
-    for (EscrowedItem item : held) {
-      if (!uids.add(item.itemUid()) || TradeModels.inventoryHasUid(conn, item.itemUid())) {
-        throw new IllegalStateException("UID conservation failure: " + item.itemUid());
-      }
-    }
-    return uids;
-  }
-
-  private static void verifyMovedUids(Connection conn, Set<Long> before, List<EscrowedItem> held) throws SQLException {
-    Set<Long> after = new HashSet<>();
-    for (EscrowedItem item : held) {
-      if (TradeModels.inventoryHasUid(conn, item.itemUid())) after.add(item.itemUid());
-    }
-    if (!before.equals(after)) throw new IllegalStateException("UID conservation mismatch after swap");
-  }
-  private static EscrowedItemSpec toSpec(EscrowedItem i) {
-    return new EscrowedItemSpec(i.itemUid(), i.originUid(), i.itemId(), i.itemRowId(), i.grade(),
-        i.durability(), i.stackCount(), i.enhanceLevel(), i.optionChoice(), i.tab(), i.originSlot());
-  }
-  private static boolean settleCurrenciesCheckEmpty(Connection conn, String id, long a, long b) throws SQLException {
-    return readEscrowCurrency(conn, id, a, "GOLD") == 0L && readEscrowCurrency(conn, id, b, "GOLD") == 0L
-        && readEscrowCurrency(conn, id, a, "DIA") == 0L && readEscrowCurrency(conn, id, b, "DIA") == 0L;
   }
 }

@@ -32,6 +32,11 @@ public final class PhaseDEconomyRegression {
     Path dbPath = dir.resolve("test.db");
     try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
       initSchema(db);
+      if (args.length == 1 && "--ordinary-trade".equals(args[0])) {
+        standaloneTrade(db);
+        System.out.println("PASS ordinary bilateral trade checks=" + checks);
+        return;
+      }
       if (args.length == 1 && "--mail-only".equals(args[0])) {
         standaloneMail(db);
         System.out.println("PASS standalone ordinary mail checks=" + checks);
@@ -49,6 +54,46 @@ public final class PhaseDEconomyRegression {
       testAuctionExpiryViaMail(db);
     }
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
+  }
+
+  private static void standaloneTrade(Database db) throws Exception {
+    var service = new TradeTransactionService(db);
+    var open = service.beginTrade(1L, "Bob");
+    String tradeId = open.tradeId();
+    check("OPEN".equals(service.answerTrade(2L, tradeId, true).status()), "ordinary invite accepted");
+    service.putItem(1L, tradeId, 0, 0, 1, 1001L);
+    service.putItem(2L, tradeId, 0, 0, 1, 2001L);
+    service.putCurrency(1L, tradeId, "GOLD", 300L);
+    service.putCurrency(1L, tradeId, "DIA", 200L);
+    service.putCurrency(2L, tradeId, "GOLD", 100L);
+    service.putCurrency(2L, tradeId, "DIA", 40L);
+    service.putCurrency(2L, tradeId, "GOLD", 125L);
+    check(service.listEscrowedCurrency(tradeId).size() == 4, "editing an offer replaces its amount");
+    service.firstConfirm(1L, tradeId);
+    var result = service.secondConfirmAndSettle(2L, tradeId);
+    check(result.itemsMovedToInitiator() == 1 && result.itemsMovedToPartner() == 1, "both items moved");
+    check(result.initiatorGoldAfter() == 4825 && result.partnerGoldAfter() == 5175, "cash balances");
+    check(result.initiatorDiaAfter() == 838 && result.partnerDiaAfter() == 1150, "diamond balances");
+    check(result.diaFee() == 12, "unchanged fee for both directions");
+    check(service.listEscrowedCurrency(tradeId).stream().allMatch(row -> "SETTLED".equals(row.state())),
+        "all four escrow records settled");
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 2,
+        "first item arrived at the partner");
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == 1,
+        "second item arrived at the initiator");
+    var later = service.beginTrade(1L, "Bob").tradeId();
+    service.answerTrade(2L, later, true);
+    service.putCurrency(1L, later, "GOLD", 75L);
+    service.putCurrency(2L, later, "DIA", 20L);
+    var cancellation = service.cancelTrade(2L, later);
+    check("ROLLED_BACK".equals(cancellation.status()), "ordinary cancellation");
+    check(gold(db, 1L) == 4825, "held gold returned without recrediting the old trade");
+    check(scalar(db, "SELECT dia FROM game_character WHERE id=2") == 1150, "diamonds returned");
+    check(service.listEscrowedCurrency(later).stream().allMatch(row -> "RETURNED".equals(row.state())),
+        "cancelled escrow records marked returned");
+    var recovery = TradeTransactionService.recoverPendingEscrows(db);
+    check(recovery.sessionsRolledBack() == 0 && recovery.itemsReturned() == 0,
+        "completed and cancelled sessions need no second refund");
   }
 
   /** A self-contained normal sender/recipient ledger: no preceding trade populates the mailbox. */
