@@ -5,6 +5,7 @@
 
 package org.jfzr.economy;
 
+import static org.jfzr.economy.EquipmentIdentificationValues.SOURCE;
 import java.nio.file.Path;
 import java.sql.*;
 import java.util.*;
@@ -39,18 +40,10 @@ public final class RepairAndOptionService {
       Map<String, Double> rolls,
       List<RewardInventory.Removed> consumed) {}
 
-  private record Stat(String id, double lo, double hi, double weight) {}
-
-  private record Pool(Range level, Range slots, List<Stat> stats, boolean extraTypes) {}
-
-  private record Cost(Range level, int gold, Map<String, Integer> mats) {}
-
   private final Database db;
   private final SalvageFormulas prices;
   private final double rate, weaponWear, armorWear, accessoryWear;
-  private final Map<String, List<Pool>> pools = new HashMap<>();
-  private final Map<String, List<Cost>> costs = new HashMap<>();
-  private static final String SOURCE = "p3:SDB-identify";
+  private final NativeEquipmentOptions options;
 
   public RepairAndOptionService(Database db, Path resource) throws Exception {
     this.db = db;
@@ -61,91 +54,7 @@ public final class RepairAndOptionService {
     weaponWear = positiveField(gen, "WeaponDurabilityDecreasePerHit");
     armorWear = positiveField(gen, "ArmorDurabilityDecreasePerHit");
     accessoryWear = positiveField(gen, "AccessoryDurabilityDecreasePerHit");
-    loadOptionPools(root);
-    loadIdentifyCosts(root);
-  }
-
-  private void loadOptionPools(Path root) throws Exception {
-    for (var element : kids(only(read(root, "IdentifyOptionList.xml")), "item")) {
-      for (var part : kids(only(read(root, file(element))), "item")) {
-        addOptionFamilies(part);
-      }
-    }
-  }
-
-  private void addOptionFamilies(Element part) {
-    for (String kind : List.of("OptionDetails", "GoodOptionDetails")) {
-      String key = value(part, "EquipPart") + "|" + value(part, "Grade") + "|" + kind;
-      // Specialized equipment/categories must never accidentally select the generic pool.
-      if (!value(part, "EquipCategory").isBlank() || !value(part, "Id").isBlank()) {
-        continue;
-      }
-
-      for (var detail : kids(child(part, kind), "item")) {
-        addOptionPool(key, detail);
-      }
-    }
-  }
-
-  private void addOptionPool(String key, Element detail) {
-    var stats = new ArrayList<Stat>();
-    boolean special = false;
-    var keys = new HashSet<String>();
-    for (var currentElement : kids(child(detail, "Statuses"), "item")) {
-      if (!"ADD".equals(value(currentElement, "IncreaseType"))) {
-        special = true;
-        continue;
-      }
-      String id = value(currentElement, "Id");
-      if (id.isBlank() || !keys.add(id)) {
-        special = true;
-        continue;
-      }
-      var pair = pair(value(currentElement, "ValueRange"));
-      double w = Double.parseDouble(value(currentElement, "Probability"));
-      if (w > 0 && Double.isFinite(w)) {
-        stats.add(new Stat(id, pair[0], pair[1], w));
-      } else if (w != 0) {
-        throw new IllegalArgumentException("Invalid option weight");
-      }
-    }
-    for (String field : List.of("EventOptionCountRange", "MasteryStatusCountRange")) {
-      String currentValue = value(detail, field);
-      if (!currentValue.isBlank() && ints(currentValue).hi() > 0) {
-        special = true;
-      }
-    }
-    pools
-        .computeIfAbsent(key, text -> new ArrayList<>())
-        .add(
-            new Pool(
-                ints(value(detail, "LevelRange")),
-                ints(value(detail, "StatusCountRange")),
-                List.copyOf(stats),
-                special));
-  }
-
-  private void loadIdentifyCosts(Path root) throws Exception {
-    var identify = child(only(read(root, "Item/IdentifyUnsealCostInfo.xml")), "IdentifyCost");
-    for (var localElement : kids(identify, "item")) {
-      if (!"IDENTIFY".equals(value(localElement, "CostType"))) {
-        continue;
-      }
-
-      var mats = new LinkedHashMap<String, Integer>();
-      for (var element2 : kids(child(localElement, "Materials"), "item")) {
-        mats.merge(value(element2, "key"), positive(value(element2, "value")), Math::addExact);
-      }
-
-      int gold = Integer.parseInt(value(localElement, "Gold"));
-      if (gold < 0) {
-        throw new IllegalArgumentException("Negative cost");
-      }
-
-      costs
-          .computeIfAbsent(value(localElement, "Grade"), inputText -> new ArrayList<>())
-          .add(new Cost(ints(value(localElement, "LevelRange")), gold, Map.copyOf(mats)));
-    }
+    options = new NativeEquipmentOptions(root);
   }
 
   private static double positiveField(Element root, String positiveFieldKey) {
@@ -335,50 +244,6 @@ public final class RepairAndOptionService {
     }
   }
 
-  /**
-   * Only the server selects the seed. Stable list order and SplittableRandom make a saved seed
-   * reproducible.
-   */
-  static Map<String, Double> roll(Pool inputPool, long seed) {
-    if (inputPool.extraTypes || inputPool.slots.hi() > inputPool.stats.size()) {
-      throw new IllegalArgumentException("Unverified non-status option family");
-    }
-
-    var rng = new SplittableRandom(seed);
-    int n = rng.nextInt(inputPool.slots.lo(), inputPool.slots.hi() + 1);
-    var remaining = new ArrayList<>(inputPool.stats);
-    var roll = new LinkedHashMap<String, Double>();
-    for (int i = 0; i < n; i++) {
-      double total = 0;
-      for (var stat : remaining) {
-        total += stat.weight;
-      }
-      double draw = rng.nextDouble(total);
-      int pick = remaining.size() - 1;
-      for (int j = 0; j < remaining.size(); j++) {
-        draw -= remaining.get(j).weight;
-        if (draw < 0) {
-          pick = j;
-          break;
-        }
-      }
-      var currentStat = remaining.remove(pick);
-      double v =
-          currentStat.lo == currentStat.hi
-              ? currentStat.lo
-              : rng.nextDouble(currentStat.lo, currentStat.hi);
-      roll.put(currentStat.id, v);
-    }
-    return Collections.unmodifiableMap(roll);
-  }
-
-  private static <T> T unique(List<T> values) {
-    if (values.size() != 1) {
-      throw new IllegalArgumentException("Absent or ambiguous option rule");
-    }
-    return values.get(0);
-  }
-
   public Identification identify(long owner, long instance, Long catalyst, long seed)
       throws Exception {
     return identify(owner, instance, null, null, catalyst, seed, false);
@@ -405,7 +270,7 @@ public final class RepairAndOptionService {
           long target = equipmentInstance(connection, owner, instance, tab, slot);
           Gear currentGear = one(connection, owner, target);
           boolean good = catalyst != null;
-          IdentificationBase details = readIdentificationBase(connection, owner, currentGear.id);
+          var details = EquipmentIdentificationValues.read(connection, owner, currentGear.id);
           var rolled = rollOptions(currentGear, details, good, seed);
           var consumed = new ArrayList<RewardInventory.Removed>();
           int fee = 0;
@@ -421,7 +286,7 @@ public final class RepairAndOptionService {
               "DELETE FROM equipment_instance_status WHERE instance_id=? AND kind='STATUS' AND source=?",
               currentGear.id,
               SOURCE);
-          saveRolledStats(connection, currentGear, rolled, details.stats());
+          EquipmentIdentificationValues.save(connection, currentGear, rolled, details.stats());
           EconomyTransaction.change(
               connection,
               "UPDATE character_inventory SET option_choice=? WHERE id=? AND character_id=?",
@@ -443,8 +308,6 @@ public final class RepairAndOptionService {
       journal.consume(owner, "identify", "GOLD", 0, fee, wallet);
     }
   }
-
-  private record IdentificationBase(String flag, String known, Map<String, Double> stats) {}
 
   private static long equipmentInstance(
       Connection connection, long owner, long instance, Integer tab, Integer slot)
@@ -471,62 +334,15 @@ public final class RepairAndOptionService {
     return target;
   }
 
-  private static IdentificationBase readIdentificationBase(
-      Connection connection, long owner, long instance) throws SQLException {
-    String flag, known;
-    Map<String, Double> base = new HashMap<>();
-    try (var currentFindCharacterInventory =
-        connection.prepareStatement(
-            """
-         SELECT i.EquipInfo_Identified,v.option_choice,i.EquipInfo_Status_key,i.EquipInfo_Status_value,d.attack_power,
-                i.EquipInfo_SpecificIdentifyTableId FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id
-         LEFT JOIN item_detail d ON d.equip_id=i.row_id WHERE v.character_id=? AND v.id=?""")) {
-      currentFindCharacterInventory.setLong(1, owner);
-      currentFindCharacterInventory.setLong(2, instance);
-      try (var currentRows = currentFindCharacterInventory.executeQuery()) {
-        currentRows.next();
-        flag = currentRows.getString(1);
-        known = currentRows.getString(2);
-        if (currentRows.getString(6) != null && !currentRows.getString(6).isBlank()) {
-          throw new IllegalArgumentException("Special identify table");
-        }
-
-        if (currentRows.getString(3) != null) {
-          String[] split = currentRows.getString(3).split("\\|"),
-              currentSplit = currentRows.getString(4).split("\\|");
-          if (split.length != currentSplit.length) {
-            throw new IllegalArgumentException("Invalid base stats");
-          }
-          for (int i = 0; i < split.length; i++) {
-            base.put(split[i].trim(), Double.parseDouble(currentSplit[i].trim()));
-          }
-        }
-        if (currentRows.getObject(5) instanceof Number number) {
-          base.put("AttackPower", number.doubleValue());
-        }
-      }
-    }
-    return new IdentificationBase(flag, known, base);
-  }
-
   private Map<String, Double> rollOptions(
-      Gear currentGear, IdentificationBase details, boolean good, long seed) {
+      Gear currentGear, EquipmentIdentificationValues.Base details, boolean good, long seed) {
     String known = details.known();
     boolean marked = SOURCE.equals(known) || "true".equalsIgnoreCase(details.flag());
     if ((known != null && !known.isBlank() && !SOURCE.equals(known)) || marked != good) {
       throw new IllegalArgumentException("Wrong identify state");
     }
 
-    String kind = good ? "GoodOptionDetails" : "OptionDetails";
-    var pool =
-        unique(
-            pools
-                .getOrDefault(currentGear.part + "|" + currentGear.grade + "|" + kind, List.of())
-                .stream()
-                .filter(inputPool -> inputPool.level.has(currentGear.level))
-                .toList());
-    var rolled = roll(pool, seed);
-    return rolled;
+    return options.roll(currentGear.part, currentGear.grade, currentGear.level, good, seed);
   }
 
   private static RewardInventory.Removed useCatalyst(
@@ -598,72 +414,12 @@ public final class RepairAndOptionService {
   private int chargeIdentifyMaterials(
       Connection connection, long owner, Gear currentGear, List<RewardInventory.Removed> consumed)
       throws Exception {
-    var cost =
-        unique(
-            costs.getOrDefault(currentGear.grade, List.of()).stream()
-                .filter(inputCost -> inputCost.level.has(currentGear.level))
-                .toList());
-    int fee = cost.gold;
-    for (var entry : cost.mats.entrySet()) {
+    var cost = options.price(currentGear.grade, currentGear.level);
+    int fee = cost.gold();
+    for (var entry : cost.mats().entrySet()) {
       consumed.addAll(RewardInventory.remove(connection, owner, entry.getKey(), entry.getValue()));
     }
     return fee;
   }
 
-  private static void saveRolledStats(
-      Connection connection, Gear currentGear, Map<String, Double> rolled, Map<String, Double> base)
-      throws SQLException {
-    for (var currentEntry : rolled.entrySet()) {
-      double factor = statusFactor(connection, currentGear.level, currentEntry.getKey());
-      double finalValue =
-          (base.getOrDefault(currentEntry.getKey(), 0d) + currentEntry.getValue()) * factor;
-      if (!Double.isFinite(finalValue)) {
-        throw new IllegalArgumentException("Invalid resolved status");
-      }
-
-      // Do not replace a status owned by an independent subsystem; the transaction rolls back
-      // on conflict.
-      EconomyTransaction.change(
-          connection,
-          "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) VALUES(?,'STATUS',?,?,?)",
-          currentGear.id,
-          currentEntry.getKey(),
-          finalValue,
-          SOURCE);
-    }
-  }
-
-  private static double statusFactor(Connection connection, int level, String key)
-      throws SQLException {
-    double factor = 1;
-    try (var findEquipmentLevelStatus =
-        connection.prepareStatement(
-            "SELECT factor FROM equipment_level_status WHERE level=? AND status_key=?")) {
-      findEquipmentLevelStatus.setInt(1, level);
-      findEquipmentLevelStatus.setString(2, key);
-      try (var rows2 = findEquipmentLevelStatus.executeQuery()) {
-        if (rows2.next()) {
-          factor = rows2.getDouble(1);
-        } else if (key.equals("AttackPower")) {
-          factor = nativeAttackPowerFactor(connection, level);
-        }
-      }
-    }
-    return factor;
-  }
-
-  private static double nativeAttackPowerFactor(Connection connection, int level)
-      throws SQLException {
-    try (var findItemStatusByLevel =
-        connection.prepareStatement(
-            "SELECT attack_power FROM item_status_by_level WHERE level=?")) {
-      findItemStatusByLevel.setInt(1, level);
-      try (var rows3 = findItemStatusByLevel.executeQuery()) {
-        if (rows3.next()) {
-          return rows3.getDouble(1);
-        }
-      }
-    }
-    return 1.0;
-  }
 }

@@ -29,6 +29,10 @@ import org.jfzr.protocol.NativeItemCodec;
 
 public final class SalvageVaultRestoreTrial {
   private static final String SEED = "dcbe5c999e54ba86cfef8091515fcb9981f1c4c09e56d18fb8cae78ad2a57208";
+  // New exact projection from registered WinCloud ItemInfo and disassembly rows. The old fixture
+  // stays independently pinned; neither mode accepts an arbitrary database or existing player save.
+  private static final String CURRENT_SEED =
+      "24f8052abe1e564404eccbe90ebcb6792a0f66fdfc71f685c6334d0941360c6c";
   private static final String GEAR = "EQ_BlueSpring_75_01_Sword_00";
   private static final String SHARD = "material_Lapisium_Shard";
   private static final String CRYSTAL = "material_GreenLapis_Crystal";
@@ -45,9 +49,16 @@ public final class SalvageVaultRestoreTrial {
   private SalvageVaultRestoreTrial() {}
 
   public static void main(String[] args) throws Exception {
+    boolean comparePrior = args.length == 4 && args[0].equals("--compare-prior-equipment");
+    if (args.length == 4 && (args[0].equals("--current-equipment") || comparePrior)) {
+      Path resource = Path.of(args[3]).toRealPath();
+      Path file = copyPinnedSeed(Path.of(args[1]), Path.of(args[2]), resource, CURRENT_SEED, 618496);
+      currentEquipment(file, resource, comparePrior);
+      return;
+    }
     require(args.length == 3, "expected seed, fresh output directory, original Resource");
     Path resource = Path.of(args[2]).toRealPath();
-    Path database = copyPinnedSeed(Path.of(args[0]), Path.of(args[1]), resource);
+    Path database = copyPinnedSeed(Path.of(args[0]), Path.of(args[1]), resource, SEED, 937984);
     SoloBalance solo = SoloBalance.from(new Properties());
     require(solo.enabled() && Boolean.getBoolean("jfzr.p14.salvageRecoveryVault"), "explicit opt-in");
     Trial evidence = exercise(database, resource, solo);
@@ -59,7 +70,8 @@ public final class SalvageVaultRestoreTrial {
         evidence.restored(), String.join(",", before.attributes()), evidence.refusedTicket());
   }
 
-  private static Path copyPinnedSeed(Path seedInput, Path outputInput, Path resource) throws Exception {
+  private static Path copyPinnedSeed(
+      Path seedInput, Path outputInput, Path resource, String expected, long length) throws Exception {
     Path seed = seedInput.toAbsolutePath().normalize();
     Path output = outputInput.toAbsolutePath().normalize();
     require(seed.equals(seed.toRealPath()) && Files.isRegularFile(seed, LinkOption.NOFOLLOW_LINKS),
@@ -70,11 +82,87 @@ public final class SalvageVaultRestoreTrial {
     try (var files = Files.list(output)) {
       require(files.findAny().isEmpty(), "output must be empty");
     }
-    require(Files.size(seed) == 937984 && SEED.equals(hex(Files.readAllBytes(seed))), "wrong compact seed");
+    require(Files.size(seed) == length && expected.equals(hex(Files.readAllBytes(seed))), "wrong compact seed");
     Path database = output.resolve("test-only.db");
     Files.copy(seed, database);
-    require(SEED.equals(hex(Files.readAllBytes(database))), "copy differs from seed");
+    require(expected.equals(hex(Files.readAllBytes(database))), "copy differs from seed");
     return database;
+  }
+
+  private static void currentEquipment(Path file, Path resource, boolean comparePrior)
+      throws Exception {
+    var solo = SoloBalance.from(new Properties());
+    try (var database = new Database(file.toString(), solo);
+        var connection = database.open();
+        var statement = connection.createStatement()) {
+      EquipmentMigration.apply(database, resource.toString());
+      setup(statement);
+      var service = new RepairAndOptionService(database, resource);
+      String malformed = checkMissingValue(service, connection, statement);
+      String expectedFailure = comparePrior ? "NullPointerException" : "IllegalArgumentException";
+      require(expectedFailure.equals(malformed), "source metadata rejection: " + malformed);
+      var identified = service.identifyBag(OWNER, 0, 5, 2L);
+      require(identified.rolls().size() == 4 && identified.wallet() == 44900, "exact identify outputs");
+      require(quantity(connection, SHARD) == 0 && quantity(connection, CRYSTAL) == 0, "identify costs");
+      List<String> originalStats = attributes(statement);
+      require(originalStats.size() == 4, "persisted identified attributes");
+      try {
+        service.identifyBag(OWNER, 0, 5, 2L);
+        throw new AssertionError("duplicate identify accepted");
+      } catch (IllegalArgumentException expected) {
+        require("Wrong identify state".equals(expected.getMessage()), "specific duplicate exclusion");
+      }
+      require(originalStats.equals(attributes(statement)) && gold(statement) == 44900, "ordinary replay changed inventory");
+      statement.executeUpdate("UPDATE game_character SET gold=1000000 WHERE id=1");
+      var repaired = service.repair(OWNER, 1L);
+      var full = service.repair(OWNER, 1L);
+      require(repaired.repaired().size() == 1 && repaired.fee() > 0, "repair charged once");
+      require(full.fee() == 0 && full.repaired().isEmpty() && full.wallet() == repaired.wallet(), "second repair free");
+      require(repaired.wallet() == 1000000L - repaired.fee(), "repair wallet");
+      require(number(statement, "SELECT durability FROM character_inventory WHERE id=1") == 100, "durability restored");
+      System.out.println("CURRENT_EQUIPMENT " + org.jfzr.admin.AdminSupport.json(java.util.Map.of(
+          "malformed", malformed, "identify_wallet", identified.wallet(), "rolls", identified.rolls(),
+          "persisted_attributes", originalStats, "repair_fee", repaired.fee(), "closed_wallet", full.wallet())));
+    }
+    try (var reopened = new Database(file.toString(), solo);
+        var connection = reopened.open();
+        var statement = connection.createStatement()) {
+      require(attributes(statement).size() == 4, "identified attributes lost across reopen");
+      require(number(statement, "SELECT durability FROM character_inventory WHERE id=1") == 100, "repair not persisted");
+    }
+  }
+
+  private static String checkMissingValue(
+      RepairAndOptionService service, Connection connection, Statement statement) throws Exception {
+    String keys, values;
+    try (var read = connection.prepareStatement(
+        "SELECT EquipInfo_Status_key,EquipInfo_Status_value FROM ItemInfo WHERE Id=?")) {
+      read.setString(1, GEAR);
+      try (var row = read.executeQuery()) {
+        require(row.next(), "original seed gear missing");
+        keys = row.getString(1);
+        values = row.getString(2);
+      }
+    }
+    String change = "UPDATE ItemInfo SET EquipInfo_Status_key=?,EquipInfo_Status_value=? WHERE Id=?";
+    try (var update = connection.prepareStatement(change)) {
+      update.setString(1, "AttackPower");
+      update.setString(2, null);
+      update.setString(3, GEAR);
+      require(update.executeUpdate() == 1, "isolated malformed projection");
+      try {
+        service.identifyBag(OWNER, 0, 5, 2L);
+        throw new AssertionError("unpaired status value accepted");
+      } catch (IllegalArgumentException | NullPointerException rejected) {
+        require(gold(statement) == 50000 && attributes(statement).isEmpty(), "malformed write changed data");
+        require(quantity(connection, SHARD) == 61 && quantity(connection, CRYSTAL) == 51, "materials lost");
+        return rejected.getClass().getSimpleName();
+      } finally {
+        update.setString(1, keys);
+        update.setString(2, values);
+        require(update.executeUpdate() == 1, "restore isolated good original");
+      }
+    }
   }
 
   private static Trial exercise(Path file, Path resource, SoloBalance solo) throws Exception {
