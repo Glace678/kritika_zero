@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import org.jfzr.data.Database;
+import org.jfzr.data.GuildMigration;
 
 public final class Phase18GuildEquipmentParity {
   private Phase18GuildEquipmentParity() {}
@@ -82,7 +83,52 @@ public final class Phase18GuildEquipmentParity {
     check(store.equipIds(22).equals(List.of(301)), "a second owner's equipment leaked");
   }
 
+  private static void restartSeeds(Database db, Path resources) throws Exception {
+    sql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY,level INTEGER NOT NULL)",
+        "INSERT INTO game_character VALUES(10,5),(20,70)",
+        "CREATE TABLE locale_text(key TEXT PRIMARY KEY,zh TEXT NOT NULL)");
+    var xml = QuestRulesDao.document(resources.resolve("Common/Database/GuildInfo.xml"));
+    var guild = (org.w3c.dom.Element) xml.getElementsByTagName("GuildInfo").item(0);
+    var novice = QuestRulesDao.read(guild).child("NoviceGuild");
+    try (var connection = db.open(); var text = connection.prepareStatement("INSERT INTO locale_text VALUES(?,?)")) {
+      for (String field : List.of("GuildName", "GuildMasterName", "NoticeTitle", "NoticeDesc")) {
+        text.setString(1, novice.value(field));
+        text.setString(2, "test-" + field);
+        text.executeUpdate();
+      }
+    }
+  }
+
+  private static void ordinaryRestarts(Path root, Path resources) throws Exception {
+    try (var db = new Database(root.resolve("guild-boot.db").toString())) {
+      restartSeeds(db, resources);
+      GuildMigration.apply(db, resources.toString());
+      int first = count(db, "SELECT seq FROM sqlite_sequence WHERE name='game_guild'");
+      check(count(db, "SELECT COUNT(*) FROM game_guild WHERE novice=1") == 1, "one novice guild");
+      check(count(db, "SELECT COUNT(*) FROM guild_member WHERE character_id=10") == 1, "new player joins");
+      check(count(db, "SELECT COUNT(*) FROM character_novice_guild WHERE character_id=20 AND state='LEAVED'") == 1,
+          "higher level player is not pulled back into the novice guild");
+      sql(db, "UPDATE game_guild SET notice_title='local-edit' WHERE novice=1",
+          "UPDATE guild_rule SET value='246' WHERE key='MaxPromotion'");
+      for (int restart = 0; restart < 3; restart++) {
+        GuildMigration.apply(db, resources.toString());
+      }
+      int last = count(db, "SELECT seq FROM sqlite_sequence WHERE name='game_guild'");
+      System.out.println("ordinary guild sequence first=" + first + " afterThreeRestarts=" + last);
+      check(first == last, "restarting the server must not allocate an unused guild identity");
+      check(count(db, "SELECT COUNT(*) FROM game_guild WHERE notice_title='local-edit'") == 1, "notice preserved");
+      check(count(db, "SELECT value FROM guild_rule WHERE key='MaxPromotion'") == 246, "custom rule preserved");
+      sql(db, "INSERT INTO game_guild(guild_id,capacity) VALUES('ordinary-next',24)");
+      check(count(db, "SELECT id FROM game_guild WHERE guild_id='ordinary-next'") == first + 1, "next normal guild id");
+    }
+    System.out.println("PASS ordinary guild bootstrap: repeated migration, next id, roster, existing edits");
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && "--ordinary-guild-restart".equals(args[0])) {
+      ordinaryRestarts(Files.createDirectory(Path.of(args[1])), Path.of(args[2]));
+      return;
+    }
     var root = Files.createDirectory(Path.of(args[0]));
     try (var db = new Database(root.resolve("isolated.db").toString())) {
       seed(db);

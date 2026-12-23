@@ -10,12 +10,20 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
 public final class GuildMigration {
+  private static final List<String> GUILD_FIELDS = List.of(
+      "DefaultMaxGuildMember", "CostToCreateGuild", "GuildCreatableLevel", "MaxGuildIdLength",
+      "MaxPromotion", "MaxApplicantCount", "MaxNoticeTitle", "MaxNoticeContent");
+
   private GuildMigration() {}
 
   public static void apply(Database database, String applyKey) {
@@ -27,13 +35,13 @@ public final class GuildMigration {
             .normalize();
 
     try (Connection connection = database.open();
-        Statement statement = connection.createStatement(); ) {
+        Statement statement = connection.createStatement()) {
       connection.setAutoCommit(false);
 
       try {
         createGuildTables(statement);
         loadGuildRules(connection, path);
-        reconcileNoviceGuild(connection, statement);
+        reconcileNoviceGuild(statement);
         connection.commit();
       } catch (Exception failure) {
         connection.rollback();
@@ -44,19 +52,31 @@ public final class GuildMigration {
     }
   }
 
-  private static void seed(
-      Connection connection, String seedKey, String inputSeedKey, String localSeedKey)
-      throws Exception {
-    if (inputSeedKey != null && !inputSeedKey.isBlank()) {
-      try (PreparedStatement insertGuildRule =
-          connection.prepareStatement("INSERT OR IGNORE INTO guild_rule VALUES(?,?,?)")) {
-        insertGuildRule.setString(1, seedKey);
-        insertGuildRule.setString(2, inputSeedKey);
-        insertGuildRule.setString(3, localSeedKey);
-        insertGuildRule.executeUpdate();
+  private record Rule(String key, String value, String source) {
+    Rule {
+      if (value == null || value.isBlank()) {
+        throw new IllegalStateException("Missing guild rule " + key);
       }
-    } else {
-      throw new IllegalStateException("Missing guild rule " + seedKey);
+    }
+  }
+
+  private static void saveMissingRules(Connection connection, List<Rule> rules) throws SQLException {
+    var existing = new HashSet<String>();
+    try (Statement query = connection.createStatement(); ResultSet keys = query.executeQuery("SELECT key FROM guild_rule")) {
+      while (keys.next()) {
+        existing.add(keys.getString(1));
+      }
+    }
+    try (PreparedStatement insert = connection.prepareStatement("INSERT OR IGNORE INTO guild_rule(key,value,source) VALUES(?,?,?)")) {
+      for (Rule rule : rules) {
+        if (!existing.contains(rule.key())) {
+          insert.setString(1, rule.key());
+          insert.setString(2, rule.value());
+          insert.setString(3, rule.source());
+          insert.addBatch();
+        }
+      }
+      insert.executeBatch();
     }
   }
 
@@ -116,69 +136,40 @@ public final class GuildMigration {
       throw new IllegalStateException("Missing native GuildInfo configuration");
     }
 
-    QuestRulesDao.Value currentValue = QuestRulesDao.read((Element) nodeList.item(0));
-
-    for (String text :
-        new String[] {
-          "DefaultMaxGuildMember",
-          "CostToCreateGuild",
-          "GuildCreatableLevel",
-          "MaxGuildIdLength",
-          "MaxPromotion",
-          "MaxApplicantCount",
-          "MaxNoticeTitle",
-          "MaxNoticeContent"
-        }) {
-      seed(connection, text, currentValue.value(text), "GuildInfo.xml");
+    QuestRulesDao.Value guild = QuestRulesDao.read((Element) nodeList.item(0));
+    List<Rule> rules = new ArrayList<>();
+    for (String field : GUILD_FIELDS) {
+      rules.add(new Rule(field, guild.value(field), "GuildInfo.xml"));
     }
-
-    QuestRulesDao.Value localValue = currentValue.child("NoviceGuild");
-    seed(connection, "novice_id", localValue.value("GuildId"), "GuildInfo.xml/NoviceGuild");
-    seed(
-        connection,
-        "novice_capacity",
-        localValue.value("MaxGuildMember"),
-        "GuildInfo.xml/NoviceGuild");
-    seed(connection, "novice_level", localValue.value("DefaultLevel"), "GuildInfo.xml/NoviceGuild");
-    seed(
-        connection,
-        "novice_name",
-        locale(connection, localValue.value("GuildName")),
-        "GuildInfo.xml/NoviceGuild+locale_text");
-    seed(
-        connection,
-        "novice_master",
-        locale(connection, localValue.value("GuildMasterName")),
-        "GuildInfo.xml/NoviceGuild+locale_text");
-    seed(
-        connection,
-        "novice_notice_title",
-        locale(connection, localValue.value("NoticeTitle")),
-        "GuildInfo.xml/NoviceGuild+locale_text");
-    seed(
-        connection,
-        "novice_notice_content",
-        locale(connection, localValue.value("NoticeDesc")),
-        "GuildInfo.xml/NoviceGuild+locale_text");
-    seed(connection, "novice_join_level", "1", "user/T10 (overrides client minimum 3)");
-    seed(connection, "novice_leave_level", "50", "user/T10");
+    QuestRulesDao.Value novice = guild.child("NoviceGuild");
+    String source = "GuildInfo.xml/NoviceGuild";
+    String translated = source + "+locale_text";
+    rules.add(new Rule("novice_id", novice.value("GuildId"), source));
+    rules.add(new Rule("novice_capacity", novice.value("MaxGuildMember"), source));
+    rules.add(new Rule("novice_level", novice.value("DefaultLevel"), source));
+    rules.add(new Rule("novice_name", locale(connection, novice.value("GuildName")), translated));
+    rules.add(new Rule("novice_master", locale(connection, novice.value("GuildMasterName")), translated));
+    rules.add(new Rule("novice_notice_title", locale(connection, novice.value("NoticeTitle")), translated));
+    rules.add(new Rule("novice_notice_content", locale(connection, novice.value("NoticeDesc")), translated));
+    rules.add(new Rule("novice_join_level", "1", "user/T10 (overrides client minimum 3)"));
+    rules.add(new Rule("novice_leave_level", "50", "user/T10"));
+    saveMissingRules(connection, rules);
   }
 
-  private static void reconcileNoviceGuild(Connection connection, Statement statement)
-      throws Exception {
-    try (PreparedStatement insertGameGuild =
-        connection.prepareStatement(
-            "INSERT OR IGNORE INTO"
-                + " game_guild(guild_id,level,capacity,novice,hidden,notice_title,notice_content,notice_writer)"
-                + " SELECT (SELECT value FROM guild_rule WHERE key='novice_id'),(SELECT value"
-                + " FROM guild_rule WHERE key='novice_level'),(SELECT value FROM guild_rule"
-                + " WHERE key='novice_capacity'),1,1,(SELECT value FROM guild_rule WHERE"
-                + " key='novice_notice_title'),(SELECT value FROM guild_rule WHERE"
-                + " key='novice_notice_content'),(SELECT value FROM guild_rule WHERE"
-                + " key='novice_master')")) {
-      insertGameGuild.executeUpdate();
-    }
-
+  private static void reconcileNoviceGuild(Statement statement) throws SQLException {
+    // A conflicting INSERT still advances SQLite AUTOINCREMENT. Select no row when the guild exists.
+    statement.executeUpdate("""
+        INSERT OR IGNORE INTO game_guild(guild_id,level,capacity,novice,hidden,notice_title,notice_content,notice_writer)
+        SELECT (SELECT value FROM guild_rule WHERE key='novice_id'),
+               (SELECT value FROM guild_rule WHERE key='novice_level'),
+               (SELECT value FROM guild_rule WHERE key='novice_capacity'),1,1,
+               (SELECT value FROM guild_rule WHERE key='novice_notice_title'),
+               (SELECT value FROM guild_rule WHERE key='novice_notice_content'),
+               (SELECT value FROM guild_rule WHERE key='novice_master')
+        WHERE NOT EXISTS (
+          SELECT 1 FROM game_guild WHERE guild_id=(SELECT value FROM guild_rule WHERE key='novice_id')
+        )
+        """);
     statement.execute(
         "DELETE FROM guild_application WHERE guild_id IN (SELECT id FROM game_guild WHERE"
             + " novice=1)");
