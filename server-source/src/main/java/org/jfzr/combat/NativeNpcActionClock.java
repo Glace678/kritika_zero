@@ -19,22 +19,33 @@ public final class NativeNpcActionClock {
   }
 
   private final Path database;
-  private final Map<String, Map<String, Cue>> cache = new HashMap<>();
+  private record RegisteredGroup(List<String> sources, Map<String, Cue> cues) {}
+
+  private final Map<String, RegisteredGroup> cache = new HashMap<>();
 
   public NativeNpcActionClock(Path database) throws java.io.IOException {
     this.database = database.toRealPath();
   }
 
   public synchronized Map<String, Cue> actions(String group, List<String> registered) {
-    if (cache.containsKey(group)) {
-      return cache.get(group);
+    List<String> sources = registered.stream()
+        .filter(path -> path.startsWith("/Database/Action/")).toList();
+    if (sources.isEmpty()) {
+      return Map.of();
     }
+    RegisteredGroup cached = cache.get(group);
+    if (cached != null && cached.sources().equals(sources)) {
+      return cached.cues();
+    }
+    Map<String, Cue> answer = loadGroup(group, sources);
+    cache.put(group, new RegisteredGroup(sources, answer));
+    return answer;
+  }
+
+  private Map<String, Cue> loadGroup(String group, List<String> sources) {
     Map<String, Cue> found = null;
     try {
-      for (String resource : registered) {
-        if (!resource.startsWith("/Database/Action/")) {
-          continue;
-        }
+      for (String resource : sources) {
         Path path = database.resolve(resource.substring("/Database/".length())).toRealPath();
         if (!path.startsWith(database.resolve("Action"))) {
           throw new IllegalArgumentException("NPC action outside registered directory");
@@ -52,9 +63,7 @@ public final class NativeNpcActionClock {
     } catch (Exception unreadable) {
       throw new IllegalStateException("Unable to read registered NPC action group " + group, unreadable);
     }
-    Map<String, Cue> answer = found == null ? Map.of() : found;
-    cache.put(group, answer);
-    return answer;
+    return found == null ? Map.of() : found;
   }
 
   private static Map<String, Cue> readGroup(Element root) {

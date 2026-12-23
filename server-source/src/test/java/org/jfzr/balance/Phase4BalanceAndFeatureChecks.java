@@ -26,7 +26,41 @@ public final class Phase4BalanceAndFeatureChecks {
     }
   }
 
+  private static void npcSnapshot(String[] args) throws Exception {
+    var tables = FormulaTables.load(Path.of(args[1]));
+    var ids = Files.readAllLines(Path.of(args[3]), StandardCharsets.UTF_8);
+    try (var database = Database.readOnlySnapshot(Path.of(args[2]), SoloBalance.VANILLA);
+        var output = Files.newBufferedWriter(Path.of(args[4]), StandardCharsets.UTF_8,
+            java.nio.file.StandardOpenOption.CREATE_NEW)) {
+      for (int level : new int[] {1, 35, 70}) {
+        for (boolean forced : new boolean[] {false, true}) {
+          for (String difficulty : java.util.List.of("NORMAL", "HERO")) {
+            var resolver = new NpcCombatStatsResolver(database, tables, level, difficulty, forced);
+            for (String id : ids) {
+              var found = resolver.get(id);
+              require(found == resolver.get(id), "room memoization");
+              output.write(level + "\t" + forced + "\t" + difficulty + "\t" + id);
+              if (found.isPresent()) {
+                var stats = found.get();
+                output.write("\t" + stats.maxHp() + "\t" + stats.actor().level() + "\t" + stats.actor().rank());
+                for (var entry : new java.util.TreeMap<>(stats.actor().stats()).entrySet()) {
+                  require(Double.isFinite(entry.getValue()), "nonfinite original combat statistic");
+                  output.write("\t" + entry.getKey() + "=" + Double.toHexString(entry.getValue()));
+                }
+              }
+              output.newLine();
+            }
+          }
+        }
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 5 && "--npc-snapshot".equals(args[0])) {
+      npcSnapshot(args);
+      return;
+    }
     if (args.length < 3) {
       throw new IllegalArgumentException(
           "Usage: Phase4BalanceAndFeatureChecks <resourceRoot> <isolatedDb> <scratchDir>");

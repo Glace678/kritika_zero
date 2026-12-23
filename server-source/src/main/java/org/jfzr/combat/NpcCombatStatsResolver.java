@@ -14,6 +14,11 @@ import org.jfzr.data.Database;
 public final class NpcCombatStatsResolver {
   public record Stats(long maxHp, DamageFormulaEngine.Actor actor) {}
 
+  private static final List<String> SCALED_STATS = List.of(
+      "AttackPower", "Armor", "HitRating", "CriticalRating",
+      "EvadeCriticalRating", "DamageFloatingRange", "EvadeRating", "Resist_Fire",
+      "Resist_Ice", "Resist_Elec", "Resist_Dark", "Resist_Poison");
+
   private final Database database;
   private final FormulaTables tables;
   private final String difficulty;
@@ -76,6 +81,37 @@ public final class NpcCombatStatsResolver {
   }
 
   private Optional<Stats> read(String id) {
+    Definition source = readDefinition(id);
+    if (source == null) {
+      return Optional.empty();
+    }
+
+    // Never hold an SQLite read transaction over XML I/O or CPU-heavy first-use parsing.
+    int level = effectiveLevel(source);
+    String diffKey = forcedLevel ? "TOWER" : difficulty;
+    double hp = hitPoints(source, level, diffKey);
+    Map<String, Double> stats = combatStats(source, level, diffKey);
+    if (!Double.isFinite(hp) || hp <= 0 || hp >= Long.MAX_VALUE) {
+      throw new IllegalStateException("Invalid max HP: " + id);
+    }
+
+    return Optional.of(
+        new Stats(
+            Math.max(1, (long) hp),
+            new DamageFormulaEngine.Actor(level, false, source.rank, stats)));
+  }
+
+  private int effectiveLevel(Definition source) {
+    if (forcedLevel) {
+      return stageLevel;
+    }
+    if (source.fixedLevel > 0) {
+      return source.fixedLevel;
+    }
+    return Math.max(1, stageLevel + source.deltaLevel);
+  }
+
+  private Definition readDefinition(String id) {
     String sql =
         """
              SELECT n.ClassType,c.rank,n.Level,n.DeltaLevel,n.RaceId,
@@ -97,91 +133,10 @@ public final class NpcCombatStatsResolver {
              LEFT JOIN npc_vital_default d ON d.npc_id=c.base
              LEFT JOIN npc_vital_race r ON r.race_id=n.RaceId ORDER BY c.priority,n.row_id LIMIT 1
              """;
-    Definition source;
     try (Connection connection = database.open();
         PreparedStatement statement = connection.prepareStatement(sql)) {
-      for (int i = 1; i <= 4; i++) {
-        statement.setString(i, id);
-      }
-
-      try (ResultSet rows = statement.executeQuery()) {
-        if (!rows.next() || "Destructibleobject".equals(rows.getString(5))) {
-          return Optional.empty();
-        }
-
-        source =
-            new Definition(
-                rows.getString(1),
-                rows.getString(2),
-                rows.getInt(3),
-                rows.getInt(4),
-                rows.getString(5),
-                rows.getDouble(6),
-                rows.getDouble(7),
-                rows.getBoolean(8),
-                rows.getDouble(9),
-                rows.getString(10),
-                rows.getString(11),
-                rows.getString(12),
-                Boolean.parseBoolean(rows.getString(13)));
-      }
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Unable to read local NPC definition: " + id, sqlFailure);
-    }
-
-    // Never hold an SQLite read transaction over XML I/O or CPU-heavy first-use parsing.
-    int level;
-    if (forcedLevel) {
-      level = stageLevel;
-    } else {
-      if (source.fixedLevel > 0) {
-        level = source.fixedLevel;
-      } else {
-        level = Math.max(1, stageLevel + source.deltaLevel);
-      }
-    }
-
-    String diffKey = forcedLevel ? "TOWER" : difficulty;
-    double hp = hitPoints(source, level, diffKey);
-    Map<String, Double> stats = combatStats(source, level, diffKey);
-    if (!Double.isFinite(hp) || hp <= 0 || hp >= Long.MAX_VALUE) {
-      throw new IllegalStateException("Invalid max HP: " + id);
-    }
-
-    return Optional.of(
-        new Stats(
-            Math.max(1, (long) hp),
-            new DamageFormulaEngine.Actor(level, false, source.rank, stats)));
-  }
-
-  private Definition readDefinition(String id) {
-    String sql =
-        """
-             WITH choices AS (
-               SELECT n.row_id AS rid,n.Id AS base,n.Rank AS rank,0 AS priority
-                 FROM Npc n WHERE n.Id=? AND COALESCE(n._parent_type,'')=''
-               UNION ALL
-               SELECT n.row_id,n.Id,COALESCE(NULLIF(a.Rank,''),n.Rank),1
-                 FROM NamedNpc a JOIN Npc n ON n.Id=a.BaseNpcId AND COALESCE(n._parent_type,'')='' WHERE a.Id=?
-               UNION ALL
-               SELECT n.row_id,n.Id,n.Rank,2 FROM Npc n WHERE n.Id=?
-             )
-             SELECT n.ClassType,c.rank,n.Level,n.DeltaLevel,n.RaceId,
-                    COALESCE(od.absolute_hp,d.absolute_hp) AS absolute,
-                    COALESCE(od.hp_rate,d.hp_rate,1) AS hp_factor,
-                    COALESCE(od.little_hp,d.little_hp,0) AS little,
-                    COALESCE(r.hp_rate,1) AS race_hp, n.src_file, c.base,
-                    (SELECT src_file FROM RaceInfo WHERE Id=n.RaceId ORDER BY row_id LIMIT 1) AS race_source, n.Unhitable
-             FROM choices c JOIN Npc n ON n.row_id=c.rid
-             LEFT JOIN npc_vital_default od ON od.npc_id=?
-             LEFT JOIN npc_vital_default d ON d.npc_id=c.base
-             LEFT JOIN npc_vital_race r ON r.race_id=n.RaceId ORDER BY c.priority,n.row_id LIMIT 1
-             """;
-    Definition source;
-    try (Connection connection = database.open();
-        PreparedStatement statement = connection.prepareStatement(sql)) {
-      for (int i = 1; i <= 4; i++) {
-        statement.setString(i, id);
+      for (int parameter = 1; parameter <= 4; parameter++) {
+        statement.setString(parameter, id);
       }
 
       try (ResultSet rows = statement.executeQuery()) {
@@ -189,8 +144,7 @@ public final class NpcCombatStatsResolver {
           return null;
         }
 
-        source =
-            new Definition(
+        return new Definition(
                 rows.getString(1),
                 rows.getString(2),
                 rows.getInt(3),
@@ -208,23 +162,18 @@ public final class NpcCombatStatsResolver {
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Unable to read local NPC definition: " + id, sqlFailure);
     }
-    return source;
   }
 
   private double hitPoints(Definition source, int level, String diffKey) {
-    double hp;
     if (source.absoluteHp > 0) {
-      hp = source.absoluteHp;
-    } else {
-      hp =
-          tables.npc("MaxHp", level, source.role, source.rank)
-              * source.hpFactor
-              * source.raceHp
-              * (source.littleHp ? .25 : 1)
-              * tables.factor(difficulty, "MaxHp")
-              * profile.difficultyHpRate(diffKey);
+      return source.absoluteHp;
     }
-    return hp;
+    return tables.npc("MaxHp", level, source.role, source.rank)
+        * source.hpFactor
+        * source.raceHp
+        * (source.littleHp ? .25 : 1)
+        * tables.factor(difficulty, "MaxHp")
+        * profile.difficultyHpRate(diffKey);
   }
 
   private Map<String, Double> combatStats(Definition source, int level, String diffKey) {
@@ -235,20 +184,7 @@ public final class NpcCombatStatsResolver {
       stats.put("Unhitable", 1d);
     }
 
-    for (String stat :
-        List.of(
-            "AttackPower",
-            "Armor",
-            "HitRating",
-            "CriticalRating",
-            "EvadeCriticalRating",
-            "DamageFloatingRange",
-            "EvadeRating",
-            "Resist_Fire",
-            "Resist_Ice",
-            "Resist_Elec",
-            "Resist_Dark",
-            "Resist_Poison")) {
+    for (String stat : SCALED_STATS) {
       double val =
           tables.npc(stat, level, source.role, source.rank)
               * own.getOrDefault(stat, 1d)

@@ -131,7 +131,45 @@ public final class Phase18ReplayProof {
         dir.resolve("dojo-source.sha256"), hex(hash) + "\n", StandardOpenOption.CREATE_NEW);
   }
 
+  private static StockNpcDecisionBook.Actor withoutFiles(StockNpcDecisionBook.Actor actor) {
+    return new StockNpcDecisionBook.Actor(actor.source(), actor.order(), actor.id(), actor.rank(),
+        actor.actionList(), actor.defaultAction(), actor.sight(), actor.radius(), actor.height(),
+        actor.options(), java.util.List.of());
+  }
+
+  private static void verifyRegisteredClock(Path database, StockNpcDecisionBook book, String id)
+      throws Exception {
+    var actor = book.find(id, null);
+    var registration = actor.references().stream().filter(StockNpcDecisionBook.ActionFile::looseExact)
+        .map(StockNpcDecisionBook.ActionFile::path).distinct().toList();
+    var reference = new org.jfzr.combat.NativeNpcActionClock(database).actions(actor.actionList(), registration);
+    if (reference.isEmpty()) {
+      throw new AssertionError("stock actor has no registered single-projectile cue: " + id);
+    }
+    var clock = new org.jfzr.combat.NativeNpcActionClock(database);
+    var room = new SparringRoom(70, SparringRoom.Mode.STOCK_OBSERVE);
+    var emptyActor = withoutFiles(actor);
+    var inputs = java.util.List.of(emptyActor, actor, emptyActor, actor, actor);
+    for (int sequence = 0; sequence < inputs.size(); sequence++) {
+      var selected = inputs.get(sequence);
+      int serial = room.spawn(selected, false, 1 + sequence * 2.0, 0, 0, clock);
+      var actual = room.mobs.get(serial - 1).nativeCues;
+      var expected = selected == emptyActor ? java.util.Map.of() : reference;
+      if (!actual.equals(expected)) {
+        throw new AssertionError("stale NPC registration cues for " + id + " at spawn " + sequence);
+      }
+    }
+    System.out.printf("REGISTERED_ACTIONS actor=%s sources=%d cues=%d room_spawns=%d%n",
+        id, registration.size(), reference.size(), inputs.size());
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 5 && "--registered-clock".equals(args[0])) {
+      try (var book = new StockNpcDecisionBook(Path.of(args[2]), args[3])) {
+        verifyRegisteredClock(Path.of(args[1]), book, args[4]);
+      }
+      return;
+    }
     Path dir = Path.of(args[0]);
     Path zstd = Path.of(args[1]);
     fixture(dir, zstd);
