@@ -51,11 +51,16 @@ final class Phase9WireTown {
 
   static int trade(Phase9Expansion ctx, Connection connection, Phase9Wire.Request request)
       throws Exception {
-    if (Phase9Auction.usesStock(connection)) {
-      return new Phase9Auction(ctx.game).stockTrade(connection, request);
+    var market = new AuctionMarket(ctx.game);
+    Integer fullListing = market.settleDisplayedListing(connection, request);
+    if (fullListing != null) {
+      return fullListing;
+    }
+    if (AuctionMarket.usesStock(connection)) {
+      return market.stockTrade(connection, request);
     }
     if (request.shape().opcode() == 0x7373) {
-      return new Phase9Auction(ctx.game).register(connection, request);
+      return market.register(connection, request);
     }
 
     long oid = request.oid(0);

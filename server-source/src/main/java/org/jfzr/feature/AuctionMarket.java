@@ -1,0 +1,312 @@
+// 【职责】把在线市场请求转换成真实材料挂牌、库存扣减和按条件分页的商品视图。
+// 【输入输出】Phase9Expansion/Phase9WireTown 的请求与事务连接 → 原有回包行。
+// 【不变量】库存路径仍区分普通材料和完整物品；搜索不接管成交事务。
+// 【修改指南】添加查询条件时复测原市场注册、分页和真实目录；结算规则在 Phase9Auction。
+package org.jfzr.feature;
+
+import static org.jfzr.feature.Phase9Endgame.*;
+import static org.jfzr.feature.Phase9Auction.*;
+import static org.jfzr.feature.AuctionListingStore.ensureSchema;
+import java.sql.*;
+import java.util.*;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.AuctionEscrow;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.protocol.Phase9Wire.Request;
+import org.jfzr.util.InventoryTabIndex;
+
+final class AuctionMarket {
+  // Full-gear rows already use this namespace in the ordinary market view.
+  static final long FULL_LISTING_OFFSET = 1_000_000_000L;
+  private final Phase9Endgame game;
+  private final long owner, now;
+
+  AuctionMarket(Phase9Endgame game) {
+    this.game = game;
+    owner = game.who;
+    now = game.now();
+  }
+
+  private record Entry(String item, int qty, long row, int tab, int enhance, String option) {}
+
+  private Entry entry(Connection connection, int tab, int slot) throws SQLException {
+    require(tab >= 0 && tab <= 16 && slot >= 0 && slot < 4096);
+    String sql =
+        "SELECT v.item_id,v.stack_count,v.id,v.tab,COALESCE(v.enhance_level,0),"
+            + "v.option_choice,i.BindType,i.InventoryTab,COALESCE(i.MarketCategory,'') "
+            + "FROM character_inventory v JOIN ItemInfo i ON i.Id=v.item_id "
+            + "WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0 "
+            + "AND v.stack_count>0 AND v.expire_time IS NULL "
+            + "ORDER BY i.row_id LIMIT 2";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, owner);
+      statement.setInt(2, tab);
+      statement.setInt(3, slot);
+      try (var rows = statement.executeQuery()) {
+        require(rows.next());
+        String bind = rows.getString(7);
+        String invTab = rows.getString(8);
+        String cat = rows.getString(9);
+        require(TradeModels.isTradable(bind, invTab) && !cat.isBlank() && !"NONE".equalsIgnoreCase(cat));
+        return new Entry(
+            rows.getString(1), rows.getInt(2), rows.getLong(3),
+            rows.getInt(4), rows.getInt(5), rows.getString(6));
+      }
+    }
+  }
+
+  static boolean usesStock(Connection connection) throws SQLException {
+    return AuctionEscrow.useStock(connection);
+  }
+
+  /** Null means this visible identifier belongs to the original material exchange. */
+  Integer settleDisplayedListing(Connection connection, Request request) throws Exception {
+    int opcode = request.shape().opcode();
+    if (opcode != 0x3356 && opcode != 0x9E6C) {
+      return null;
+    }
+    long displayed = request.oid(0);
+    if (displayed >= -FULL_LISTING_OFFSET || displayed == Long.MIN_VALUE
+        || !TradeModels.tableExists(connection, "auction_listings")) {
+      return null;
+    }
+    long id = -displayed - FULL_LISTING_OFFSET;
+    if (one(connection, "SELECT count(*) FROM auction_listings WHERE listing_id=?", id) == 0) {
+      return null;
+    }
+    // In an old database a material id may also have reached the reserved display range.
+    require(one(connection, "SELECT count(*) FROM p9_trades WHERE oid=? AND qty>0", -displayed) == 0);
+    var listing = AuctionListingStore.loadListing(connection, id);
+    requireEnabled();
+    if (opcode == 0x9E6C) {
+      executeCancel(connection, owner, id);
+      return listing.stackCount();
+    }
+    // Single stock has the same displayed unit price and full-listing price.
+    // Do not silently sell an entire bundle when the player clicked one unit.
+    require(listing.stackCount() == 1 && request.i(1) == 1);
+    executeBuyout(connection, owner, id, now);
+    return 1;
+  }
+
+  int stockTrade(Connection connection, Request request) throws Exception {
+    requireEnabled();
+    try {
+      int opcode = request.shape().opcode();
+      if (opcode == 0x7373) {
+        return register(connection, request);
+      }
+      long oid = request.oid(0);
+      require(oid < 0 && oid != Long.MIN_VALUE && (opcode == 0x9E6C || opcode == 0x3356));
+      boolean cancel = opcode == 0x9E6C;
+      return AuctionEscrow.settle(connection, owner, -oid, cancel ? 0 : request.i(1), now, cancel);
+    } catch (BusinessRejectionException rejected) {
+      throw new IllegalArgumentException("Auction settlement refused", rejected);
+    }
+  }
+
+  int register(Connection connection, Request request) throws Exception {
+    requireEnabled();
+    int n = request.i(5), period = request.i(4);
+    long price = request.oid(3);
+    require(n > 0 && n <= 12 && price >= 1 && price <= 1_000_000 && period >= 0 && period < 3);
+    var currentEntry = entry(connection, request.i(1), request.i(2));
+    require(
+        currentEntry.qty() >= n
+            && one(connection, "SELECT count(*) FROM p9_trades WHERE owner=? AND qty>0", owner)
+                < MAX_ACTIVE_LISTINGS);
+    long duration = new long[] {86400, 172800, 259200}[period];
+    boolean legacyMaterial = currentEntry.tab() == InventoryTabIndex.of("MATERIAL_TAB")
+        && currentEntry.item().startsWith("Material_")
+        && currentEntry.enhance() == 0
+        && currentEntry.option() == null;
+    if (usesStock(connection) && legacyMaterial) {
+      return AuctionEscrow.register(
+          connection, owner, currentEntry.row(), n, price, Math.addExact(now, duration));
+    }
+    if (!legacyMaterial) {
+      ensureSchema(connection);
+      insertFullListing(connection, owner, currentEntry.tab(), request.i(2), n, price, 0L, duration, now);
+      return 1;
+    }
+    deductLegacyRow(connection, currentEntry, n);
+    return exec(
+        connection,
+        "INSERT INTO p9_trades(owner,item,qty,price,expires) VALUES(?,?,?,?,?)",
+        owner, currentEntry.item(), n, price, now + duration);
+  }
+
+  private void deductLegacyRow(Connection connection, Entry currentEntry, int n) throws SQLException {
+    if (n == currentEntry.qty()) {
+      require(exec(connection,
+          "DELETE FROM character_inventory WHERE id=? AND character_id=? AND stack_count=?",
+          currentEntry.row(), owner, currentEntry.qty()) == 1);
+      return;
+    }
+    require(exec(connection,
+        "UPDATE character_inventory SET stack_count=stack_count-? WHERE id=? AND character_id=? AND stack_count=?",
+        n, currentEntry.row(), owner, currentEntry.qty()) == 1);
+  }
+
+  private List<Product> products(Connection connection, boolean mine) throws SQLException {
+    String sql =
+        "WITH offers AS (SELECT -t.oid AS id,g.name AS seller,t.item,t.price,t.qty AS stock,t.expires"
+            + " FROM p9_trades t JOIN game_character g ON t.owner=g.id"
+            + " WHERE (?=1 AND t.owner=?) OR (?=0 AND t.expires>?)"
+            + " UNION ALL SELECT oid,'P9',item,price,stock,(epoch+1)*1800 FROM p9_market WHERE epoch=? AND ?=0)"
+            + " SELECT o.id,o.seller,o.item,o.price,o.stock,o.expires,coalesce(i.MarketCategory,''),coalesce(i.ItemLevel,0),i.Grade"
+            + " FROM offers o JOIN ItemInfo i ON i.rowid=(SELECT min(rowid) FROM ItemInfo WHERE Id=o.item)"
+            + " WHERE o.stock>0 ORDER BY o.id LIMIT 256";
+    var out = new ArrayList<Product>();
+    try (var statement = connection.prepareStatement(sql)) {
+      int own = mine ? 1 : 0;
+      statement.setInt(1, own);
+      statement.setLong(2, owner);
+      statement.setInt(3, own);
+      statement.setLong(4, now);
+      statement.setLong(5, now / 1800);
+      statement.setInt(6, own);
+      try (var currentRows = statement.executeQuery()) {
+        while (currentRows.next()) {
+          int grade =
+              List.of("LOW", "MIDDLE", "HIGH", "RARE", "LEGENDARY", "MYTH")
+                  .indexOf(Objects.toString(currentRows.getString(9), "LOW"));
+          out.add(
+              new Product(
+                  currentRows.getLong(1),
+                  currentRows.getString(2),
+                  currentRows.getString(7),
+                  currentRows.getString(3),
+                  currentRows.getInt(8),
+                  Math.max(0, grade),
+                  currentRows.getLong(4),
+                  currentRows.getInt(5),
+                  currentRows.getLong(6)));
+        }
+      }
+    }
+    appendFullAuctionProducts(connection, mine, out);
+    return out;
+  }
+
+  private void appendFullAuctionProducts(Connection conn, boolean mine, List<Product> out)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "auction_listings")) {
+      return;
+    }
+    String sql = "SELECT -" + FULL_LISTING_OFFSET + " - a.listing_id, COALESCE(g.name,''), a.category, a.item_id,"
+        + " a.item_level, a.grade, CASE WHEN a.buyout_price>0 THEN a.buyout_price ELSE a.start_bid END,"
+        + " a.stack_count, a.expires_at FROM auction_listings a"
+        + " JOIN game_character g ON g.id=a.seller_id WHERE a.status='ACTIVE'"
+        + " AND ((?=1 AND a.seller_id=?) OR (?=0 AND a.expires_at>?)) ORDER BY a.listing_id LIMIT 128";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      int own = mine ? 1 : 0;
+      stmt.setInt(1, own);
+      stmt.setLong(2, owner);
+      stmt.setInt(3, own);
+      stmt.setLong(4, now);
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          int grade = List.of("LOW", "MIDDLE", "HIGH", "RARE", "LEGENDARY", "MYTH")
+              .indexOf(Objects.toString(rows.getString(6), "LOW"));
+          out.add(new Product(rows.getLong(1), rows.getString(2), rows.getString(3),
+              rows.getString(4), rows.getInt(5), Math.max(0, grade),
+              rows.getLong(7), rows.getInt(8), rows.getLong(9)));
+        }
+      }
+    }
+  }
+
+  private static View stats(List<Product> all, String item, long id, long asking, int qty) {
+    var prices =
+        all.stream()
+            .filter(inputProduct -> item.equals(inputProduct.item()))
+            .mapToLong(Product::price)
+            .summaryStatistics();
+    return new View(
+        List.of(),
+        0,
+        id,
+        (int) prices.getCount(),
+        asking,
+        qty,
+        prices.getAverage(),
+        prices.getCount() > 0 ? prices.getMin() : 0);
+  }
+
+  private static boolean visible(Product inputProduct, Request request) {
+    String term = request.text(8).trim().toLowerCase(Locale.ROOT);
+    String key = inputProduct.item().toLowerCase(Locale.ROOT);
+    return (request.text(2).isEmpty() || inputProduct.category().startsWith(request.text(2)))
+        && (request.i(3) <= 0 || inputProduct.grade() == request.i(3))
+        && (request.i(4) <= 0 || inputProduct.level() >= request.i(4))
+        && (request.i(5) <= 0 || inputProduct.level() <= request.i(5))
+        && (request.i(6) <= 0 && request.map(10).isEmpty())
+        && (term.isEmpty() || (request.i(11) != 0 ? key.contains(term) : term.equals(key)));
+  }
+
+  private static View page(List<Product> list, int page, int size) {
+    int pages = (list.size() + size - 1) / size;
+    int start = Math.min(list.size(), size * (page - 1)), end = Math.min(list.size(), start + size);
+    return new View(List.copyOf(list.subList(start, end)), pages, 0, 0, 0, 0, 0, 0);
+  }
+
+  View lookup(Request request) throws Exception {
+    requireEnabled();
+    int op = request.shape().opcode();
+    if (op != 0x3894) {
+      game.market();
+    }
+
+    return game.read(
+        connection -> {
+          if (op == 0x3894 && !hasOwnListings(connection)) {
+            return View.none();
+          }
+
+          var all = products(connection, op == 0x3894);
+          if (op == 0x3894) {
+            return page(all, 1, 32);
+          }
+          if (op == 0xB1CA) {
+            return productStatsById(all, request.i(0));
+          }
+          if (op == 0x5D37) {
+            var currentEntry = entry(connection, request.i(0), request.i(1));
+            return stats(all, currentEntry.item(), 0, 0, currentEntry.qty());
+          }
+          return filterAndSort(all, request);
+        });
+  }
+
+  private boolean hasOwnListings(Connection connection) throws SQLException {
+    if (one(connection, "SELECT count(*) FROM p9_trades WHERE owner=? AND qty>0", owner) > 0) {
+      return true;
+    }
+    return TradeModels.tableExists(connection, "auction_listings")
+        && one(connection, "SELECT count(*) FROM auction_listings WHERE seller_id=? AND status='ACTIVE'", owner) > 0;
+  }
+
+  private static View productStatsById(List<Product> all, int productId) {
+    for (var currentProduct : all) {
+      if (currentProduct.id() == productId) {
+        return stats(
+            all, currentProduct.item(), currentProduct.id(),
+            currentProduct.price(), currentProduct.stock());
+      }
+    }
+    throw new IllegalArgumentException("expired product");
+  }
+
+  private static View filterAndSort(List<Product> all, Request request) {
+    int size = request.i(0), number = request.i(1);
+    require(size >= 1 && size <= 24 && number >= 1 && number <= 4096
+        && request.i(9) >= 0 && request.i(9) <= 3);
+    all.removeIf(inputProduct -> !visible(inputProduct, request));
+    Comparator<Product> sort = request.i(9) < 2
+        ? Comparator.comparingLong(Product::price)
+        : Comparator.comparingInt(Product::level);
+    all.sort((request.i(9) % 2 == 1 ? sort.reversed() : sort).thenComparingLong(Product::id));
+    return page(all, number, size);
+  }
+}

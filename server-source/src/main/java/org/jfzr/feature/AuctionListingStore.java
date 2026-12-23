@@ -1,0 +1,130 @@
+// 【职责】集中玩家拍卖表布局、精确行投影和物品托管读取，不拥有事务。
+// 【输入输出】Phase9Auction/AuctionMarket 的已打开连接 → 挂牌、物品与目录行。
+// 【不变量】始终按完整字段顺序恢复，查询失败不伪造空挂牌或物品。
+// 【修改指南】修改 SELECT 列序或字段时运行真实 SQLite 的普通拍卖及到期回归。
+package org.jfzr.feature;
+
+import java.sql.*;
+import java.util.*;
+import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.jfzr.feature.Phase9Auction.Listing;
+
+final class AuctionListingStore {
+  private AuctionListingStore() {}
+
+  record MarketMeta(String category, int level) {}
+
+  static void ensureSchema(Connection conn) throws SQLException {
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS auction_listings ("
+              + "listing_id INTEGER PRIMARY KEY AUTOINCREMENT, seller_id INTEGER NOT NULL,"
+              + "item_uid INTEGER NOT NULL, origin_uid INTEGER NOT NULL, item_id TEXT NOT NULL,"
+              + "item_row_id INTEGER NOT NULL, category TEXT NOT NULL, grade TEXT NOT NULL,"
+              + "durability REAL NOT NULL, item_level INTEGER NOT NULL DEFAULT 0,"
+              + "stack_count INTEGER NOT NULL CHECK(stack_count>0),"
+              + "enhance_level INTEGER NOT NULL DEFAULT 0, option_choice TEXT,"
+              + "tab INTEGER NOT NULL, origin_slot INTEGER NOT NULL,"
+              + "buyout_price INTEGER NOT NULL CHECK(buyout_price>=0),"
+              + "start_bid INTEGER NOT NULL DEFAULT 0 CHECK(start_bid>=0),"
+              + "current_bid INTEGER NOT NULL DEFAULT 0 CHECK(current_bid>=0),"
+              + "current_bidder_id INTEGER NOT NULL DEFAULT 0,"
+              + "fee_bps INTEGER NOT NULL DEFAULT 500,"
+              + "created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,"
+              + "status TEXT NOT NULL CHECK(status IN ('ACTIVE','SOLD','CANCELLED','EXPIRED')),"
+              + "CHECK(buyout_price>0 OR start_bid>0))");
+      stmt.execute(
+          "CREATE UNIQUE INDEX IF NOT EXISTS ux_auction_active_uid "
+              + "ON auction_listings(item_uid) WHERE status='ACTIVE'");
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS auction_bids ("
+              + "bid_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + "listing_id INTEGER NOT NULL REFERENCES auction_listings(listing_id),"
+              + "bidder_id INTEGER NOT NULL, bid_amount INTEGER NOT NULL CHECK(bid_amount>0),"
+              + "created_at INTEGER NOT NULL,"
+              + "status TEXT NOT NULL CHECK(status IN ('ACTIVE','OUTBID','WON','REFUNDED')))");
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS auction_fee_ledger ("
+              + "listing_id INTEGER PRIMARY KEY REFERENCES auction_listings(listing_id),"
+              + "gross_price INTEGER NOT NULL, fee_amount INTEGER NOT NULL,"
+              + "net_proceeds INTEGER NOT NULL, settled_at INTEGER NOT NULL)");
+    }
+  }
+
+  static final String LISTING_COLS =
+      "listing_id,seller_id,item_uid,item_id,category,grade,item_level,stack_count,"
+          + "enhance_level,tab,buyout_price,start_bid,current_bid,current_bidder_id,"
+          + "fee_bps,created_at,expires_at,status";
+
+  static Listing loadListing(Connection conn, long listingId) throws SQLException {
+    try (PreparedStatement stmt = conn.prepareStatement(
+        "SELECT " + LISTING_COLS + " FROM auction_listings WHERE listing_id=?")) {
+      stmt.setLong(1, listingId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Auction listing not found: " + listingId);
+        }
+        return mapListing(rows);
+      }
+    }
+  }
+
+  static EscrowedItemSpec loadListingSpec(Connection conn, long listingId) throws SQLException {
+    String sql = "SELECT item_uid,origin_uid,item_id,item_row_id,grade,durability,stack_count,"
+        + "enhance_level,option_choice,tab,origin_slot FROM auction_listings WHERE listing_id=?";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, listingId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new SQLException("Auction listing escrow missing: " + listingId);
+        }
+        return new EscrowedItemSpec(rows.getLong(1), rows.getLong(2), rows.getString(3),
+            rows.getLong(4), rows.getString(5), rows.getDouble(6), rows.getInt(7),
+            rows.getInt(8), rows.getString(9), rows.getInt(10), rows.getInt(11));
+      }
+    }
+  }
+
+  static MarketMeta readItemMarketMeta(Connection conn, long rowId, String itemId)
+      throws SQLException {
+    String sql = "SELECT COALESCE(MarketCategory,''),COALESCE(ItemLevel,0) "
+        + "FROM ItemInfo WHERE row_id=? AND Id=? LIMIT 1";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, rowId);
+      stmt.setString(2, itemId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Unknown item definition: " + itemId);
+        }
+        return new MarketMeta(rows.getString(1), rows.getInt(2));
+      }
+    }
+  }
+
+  static List<Listing> queryListings(Connection conn, String sql, String prefix, int limit)
+      throws SQLException {
+    var out = new ArrayList<Listing>();
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      if (prefix.isEmpty()) {
+        stmt.setInt(1, limit);
+      } else {
+        stmt.setString(1, prefix + "%");
+        stmt.setInt(2, limit);
+      }
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          out.add(mapListing(rows));
+        }
+      }
+    }
+    return List.copyOf(out);
+  }
+
+  static Listing mapListing(ResultSet row) throws SQLException {
+    return new Listing(
+        row.getLong(1), row.getLong(2), row.getLong(3), row.getString(4), row.getString(5),
+        row.getString(6), row.getInt(7), row.getInt(8), row.getInt(9), row.getInt(10),
+        row.getLong(11), row.getLong(12), row.getLong(13), row.getLong(14), row.getInt(15),
+        row.getLong(16), row.getLong(17), row.getString(18));
+  }
+}

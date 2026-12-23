@@ -29,6 +29,11 @@ public final class ZenithLedgerRegression {
 
   public static void main(String[] args) throws Exception {
     try (var fx = new LedgerFixture()) {
+      if (args.length == 1 && "--ordinary-auction".equals(args[0])) {
+        ordinarySingleListing(fx);
+        System.out.println("PASS ordinary market router and SQLite checks=" + fx.checks());
+        return;
+      }
       fx.check(P12StockSaveBridge.isEnabled(), "stock bridge disabled by default");
       firstRollback(fx);
       trade(fx);
@@ -42,6 +47,39 @@ public final class ZenithLedgerRegression {
       System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
           fx.checks(), fx.value(JOURNAL));
     }
+  }
+
+  private static void ordinarySingleListing(LedgerFixture fx) throws Exception {
+    fx.insert(1, 0, 9, 6041, 3, 1);
+    fx.check(fx.market(fx.marketA, 0x7373, "item", 0, 9, 1000L, 0, 1) == 0, "gear listed");
+    long id = fx.value("SELECT listing_id FROM auction_listings WHERE item_uid=6041 AND status='ACTIVE'");
+    long visible = -1_000_000_000L - id;
+    fx.check(fx.market(fx.marketB, 0x3356, visible, 1) == 0, "visible single item bought");
+    fx.wallet(1, 1_000_950, 10_000);
+    fx.wallet(2, 999_000, 10_000);
+    fx.check(fx.value("SELECT character_id FROM character_inventory WHERE item_serial=6041") == 2,
+        "original gear moved exactly once");
+    fx.check(fx.value("SELECT fee_amount FROM auction_fee_ledger WHERE listing_id=?", id) == 50,
+        "normal shop price and fee preserved");
+
+    fx.check(fx.market(fx.marketB, 0x3356, visible, 1) != 0, "ordinary duplicate buy stays sold");
+    fx.wallet(1, 1_000_950, 10_000);
+    fx.wallet(2, 999_000, 10_000);
+
+    fx.insert(1, 0, 10, 6042, 3, 1);
+    fx.check(fx.market(fx.marketA, 0x7373, "item", 0, 10, 800L, 0, 1) == 0, "second gear listed");
+    long second = fx.value("SELECT listing_id FROM auction_listings WHERE item_uid=6042");
+    fx.check(fx.market(fx.marketA, 0x9E6C, -1_000_000_000L - second) == 0, "visible gear withdrawn");
+    fx.check(fx.value("SELECT character_id FROM character_inventory WHERE item_serial=6042") == 1,
+        "withdrawn gear restored");
+    fx.insert(1, 3, 8, 6043, 1, 4);
+    fx.check(fx.market(fx.marketA, 0x7373, "material", 3, 8, 75L, 0, 3) == 0,
+        "old material listing remains active");
+    long legacy = fx.value("SELECT oid FROM p9_trades WHERE qty=3");
+    fx.check(fx.market(fx.marketB, 0x3356, -legacy, 2) == 0, "old partial material purchase");
+    fx.check(fx.value("SELECT qty FROM p9_trades WHERE oid=?", legacy) == 1, "one unit stays listed");
+    fx.check(fx.market(fx.marketA, 0x9E6C, -legacy) == 0, "final material unit withdrawn");
+    fx.check(fx.value("SELECT count(*) FROM pragma_foreign_key_check") == 0, "clean foreign keys");
   }
 
   private static void firstRollback(LedgerFixture fx) throws Exception {

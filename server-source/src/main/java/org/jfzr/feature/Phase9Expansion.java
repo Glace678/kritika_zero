@@ -224,7 +224,7 @@ final class Phase9Expansion {
         }
         break;
       case 0x4498, 0x5D37, 0xB1CA, 0x3894:
-        data.market = new Phase9Auction(game).lookup(request);
+        data.market = new AuctionMarket(game).lookup(request);
         return data.market.rows().size();
       default:
         break;

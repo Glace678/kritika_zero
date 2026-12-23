@@ -37,6 +37,11 @@ public final class PhaseDEconomyRegression {
         System.out.println("PASS standalone ordinary mail checks=" + checks);
         return;
       }
+      if (args.length == 1 && "--auction-only".equals(args[0])) {
+        standaloneAuction(db);
+        System.out.println("PASS ordinary SQLite auction escrow checks=" + checks);
+        return;
+      }
       testTradeLifecycleAndSecurity(db);
       testTradeConcurrentAndCrashRecovery(db);
       testCrossPlayerMailAndFullBagRollback(db);
@@ -65,6 +70,47 @@ public final class PhaseDEconomyRegression {
         "original item enhancement retained");
     mail.remove(2L, sent.mailId());
     check(mail.list(2L).isEmpty(), "claimed mail no longer visible");
+  }
+
+  private static long gold(Database db, long owner) throws Exception {
+    return scalar(db, "SELECT gold FROM game_character WHERE id=" + owner);
+  }
+
+  private static void standaloneAuction(Database db) throws Exception {
+    var first = Phase9Auction.listItem(db, 1, 0, 0, 1, 5000, 100, 1, 1000);
+    long id = first.listingId();
+    Phase9Auction.placeBid(db, 3, id, 3000, 1001);
+    check(gold(db, 3) == 2000, "first bid reserved");
+    Phase9Auction.placeBid(db, 3, id, 4500, 1002);
+    check(gold(db, 3) == 500, "own higher bid reserves only the difference");
+    var sold = Phase9Auction.buyout(db, 3, id, 1003);
+    check(gold(db, 3) == 0 && gold(db, 1) == 9750, "own bid plus cash covers full buyout");
+    check(sold.grossPrice() == 5000 && sold.fee() == 250 && sold.netProceeds() == 4750,
+        "gross, fee and proceeds unchanged");
+    check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 3,
+        "buyer receives the same original item");
+    check(scalar(db, "SELECT count(*) FROM auction_bids WHERE status='ACTIVE'") == 0,
+        "no held bid remains");
+    expectFail(() -> Phase9Auction.buyout(db, 3, id, 1004), "completed buyout cannot repeat");
+    check(gold(db, 3) == 0 && gold(db, 1) == 9750, "repeat moves no gold");
+    thirdPartyAuction(db);
+    check(Phase9Auction.calculateFee(Long.MAX_VALUE, 5000) == Long.MAX_VALUE / 2,
+        "fee utility rounds down without overflowing before division");
+  }
+
+  private static void thirdPartyAuction(Database db) throws Exception {
+    var listed = Phase9Auction.listItem(db, 3, 0, 0, 1, 1000, 100, 1, 1200);
+    long id = listed.listingId();
+    Phase9Auction.placeBid(db, 1, id, 250, 1201);
+    Phase9Auction.placeBid(db, 2, id, 400, 1202);
+    check(gold(db, 1) == 9750 && gold(db, 2) == 4600, "other bidder replaces the reservation");
+    var sold = Phase9Auction.buyout(db, 1, id, 1203);
+    check(sold.refundedBidderId() == 2 && sold.refundedAmount() == 400,
+        "different buyer returns prior bidder's payment");
+    check(gold(db, 1) == 8750 && gold(db, 2) == 5000 && gold(db, 3) == 950,
+        "fee, refund and net price conserve ordinary wallet funds");
+    check(scalar(db, "SELECT sum(fee_amount) FROM auction_fee_ledger") == 300,
+        "both completed auctions produce the exact fee");
   }
 
   private static void check(boolean ok, String label) {
