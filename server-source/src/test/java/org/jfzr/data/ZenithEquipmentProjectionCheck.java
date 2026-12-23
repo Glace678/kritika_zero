@@ -120,7 +120,75 @@ public final class ZenithEquipmentProjectionCheck {
     expect(read(db, count) == 4, "later schema recovery missed an index");
   }
 
+  private static String factorXml(String value, boolean withRetired) {
+    String extra = withRetired
+        ? "<item><key type='wstring' value='Retired'/><value type='float' value='6'/></item>" : "";
+    return "<allm><ItemStatusByLevel><Status><item><key type='int' value='1'/><value>"
+        + "<item><key type='wstring' value='Attack'/><value type='float' value='" + value + "'/></item>"
+        + "<item><key type='wstring' value='Defense'/><value type='int' value='100'/></item>"
+        + extra + "</value></item></Status></ItemStatusByLevel></allm>";
+  }
+
+  private static void levelSources(Database db, Path resources) throws Exception {
+    Path directory = Files.createDirectories(resources.resolve("Common/Database"));
+    Path source = directory.resolve("ItemStatusByLevel.xml");
+    Files.writeString(source, factorXml("7", true));
+    var timestamp = Files.getLastModifiedTime(source);
+    EquipmentMigration.apply(db, resources.toString());
+    String origin = "SELECT count(*) FROM equipment_level_status WHERE level=1 AND ";
+    expect(read(db, origin + "status_key='Attack' AND factor=7") == 1, "initial factor");
+    execute(db, "INSERT INTO equipment_level_status VALUES(1,'LocallyAdded',13,'custom')");
+    Files.writeString(source, factorXml("9", true));
+    Files.setLastModifiedTime(source, timestamp);
+    EquipmentMigration.apply(db, resources.toString());
+    expect(read(db, origin + "status_key='Attack' AND factor=9") == 1, "same-size same-time edit was ignored");
+    expect(read(db, origin + "status_key='Defense' AND factor=100") == 1, "explicit integer factor was lost");
+    Files.writeString(source, factorXml("9", false));
+    EquipmentMigration.apply(db, resources.toString());
+    expect(read(db, origin + "status_key='Retired'") == 0, "removed source row survived");
+
+    Files.writeString(source, factorXml("1", false)
+        .replace("</Status>", "<value type='float' value='100'/></Status>"));
+    expectFactorParseFailure(db, resources);
+    expect(read(db, origin + "status_key='Attack' AND factor=9") == 1, "orphan value replaced a valid row");
+    Files.writeString(source, "<allm><unclosed>");
+    expectFactorParseFailure(db, resources);
+    expect(read(db, origin + "status_key='Attack' AND factor=9") == 1, "parse failure was not atomic");
+    expect(read(db, origin + "status_key='LocallyAdded' AND factor=13") == 1, "non-source row erased");
+    Files.writeString(source, factorXml("9", false));
+    EquipmentMigration.apply(db, resources.toString());
+    expect(read(db, origin + "status_key='Attack' AND factor=9") == 1, "ordinary repeat failed");
+  }
+
+  private static void expectFactorParseFailure(Database db, Path resources) {
+    try {
+      EquipmentMigration.apply(db, resources.toString());
+      throw new AssertionError("broken source overwrote legitimate state");
+    } catch (IllegalStateException expected) {
+      expect(expected.getCause() instanceof javax.xml.stream.XMLStreamException, "wrong parse failure");
+    }
+  }
+
+  private static void stockLevelFactors(Path resources, Path work) throws Exception {
+    expect(Files.isRegularFile(resources.resolve("Common/Database/ItemStatusByLevel.xml")), "missing stock XML");
+    Files.createDirectory(work);
+    try (var db = new Database(work.resolve("only.db").toString())) {
+      for (int pass = 0; pass < 7; pass++) {
+        long before = System.nanoTime();
+        EquipmentMigration.apply(db, resources.toString());
+        long micros = (System.nanoTime() - before) / 1_000;
+        int count = read(db, "SELECT count(*) FROM equipment_level_status WHERE source='ItemStatusByLevel.xml'");
+        expect(count > 0, "no authoritative factors");
+        System.out.println("stock factors pass=" + pass + " rows=" + count + " migration_us=" + micros);
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && args[0].equals("--stock-level-factors")) {
+      stockLevelFactors(Path.of(args[1]), Path.of(args[2]));
+      return;
+    }
     expect(args.length == 1, "expected dedicated workspace");
     var work = Files.createTempDirectory(Path.of(args[0]), "projection-");
     var resources = Files.createDirectory(work.resolve("resources"));
@@ -136,6 +204,10 @@ public final class ZenithEquipmentProjectionCheck {
       partial(db, resources);
       optionalIndexes(db);
     }
+    try (var db = new Database(work.resolve("level-factors.db").toString())) {
+      levelSources(db, resources);
+    }
+    System.out.println("level factors: same-size/same-time reload; retired row pruned; rollback; custom preserved");
     System.out.println("projection: 2 keyed schemas; 2 transaction failures; 2 slot upgrades;"
         + " partial x3; indexes 2/4 -> 4/4");
   }

@@ -6,17 +6,21 @@
 
 package org.jfzr.data;
 
+import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.List;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamReader;
 import org.jfzr.data.dao.EquipmentDao;
@@ -29,12 +33,13 @@ public final class EquipmentMigration {
   }
 
   public static void apply(Database database, String resourceRoot) {
-    var charactersToRefresh = new ArrayList<Long>();
+    List<Long> charactersToRefresh;
 
     try (Connection connection = database.open()) {
       connection.setAutoCommit(false);
       prepareEquipmentSchema(connection);
-      if (exists(connection, "ItemInfo")) {
+      boolean hasItems = exists(connection, "ItemInfo");
+      if (hasItems) {
         synchronizeItemDefinitions(connection);
       }
 
@@ -43,45 +48,45 @@ public final class EquipmentMigration {
               ? Path.of(resourceRoot).toAbsolutePath().normalize()
               : database.file().getParent().resolve("../../Resource").normalize();
       importLevelFactors(connection, path.resolve("Common/Database/ItemStatusByLevel.xml"));
-      if (exists(connection, "ClassInfo")
-          && hasColumn(connection, "ClassInfo", "DefaultEquipment_key")) {
-        boolean needClassDefaults = true;
-        try (Statement cdChk = connection.createStatement();
-            ResultSet cdRs = cdChk.executeQuery("SELECT 1 FROM class_default_equipment LIMIT 1")) {
-          if (cdRs.next()) {
-            needClassDefaults = false;
-          }
-        }
-        if (needClassDefaults) {
-          importClassDefaults(connection);
-        }
+      if (classDefaultsMissing(connection)) {
+        importClassDefaults(connection);
       }
-
-      if (exists(connection, "ItemInfo")) {
-        try (Statement statement5 = connection.createStatement();
-            ResultSet currentRows =
-                statement5.executeQuery(
-                    "SELECT DISTINCT ce.character_id FROM character_equipment ce "
-                        + "WHERE ce.instance_id IS NULL OR NOT EXISTS (SELECT 1 FROM equipment_instance_status eis WHERE eis.instance_id=ce.instance_id) "
-                        + "ORDER BY ce.character_id"); ) {
-          while (currentRows.next()) {
-            charactersToRefresh.add(currentRows.getLong(1));
-          }
-        }
-      }
-
+      charactersToRefresh = hasItems ? missingInstanceOwners(connection) : List.of();
       connection.commit();
     } catch (Exception failure) {
       throw new IllegalStateException("Equipment schema migration failed", failure);
     }
 
-    if (!charactersToRefresh.isEmpty()) {
-      EquipmentDao equipmentDao = new EquipmentDao(database, resourceRoot);
+    if (charactersToRefresh.isEmpty()) {
+      return;
+    }
+    EquipmentDao equipment = new EquipmentDao(database, resourceRoot);
+    for (long characterId : charactersToRefresh) {
+      equipment.snapshot(characterId);
+    }
+  }
 
-      for (long identifier : charactersToRefresh) {
-        equipmentDao.snapshot(identifier);
+  private static boolean classDefaultsMissing(Connection connection) throws Exception {
+    if (!exists(connection, "ClassInfo") || !hasColumn(connection, "ClassInfo", "DefaultEquipment_key")) {
+      return false;
+    }
+    try (var query = connection.createStatement();
+        var row = query.executeQuery("SELECT 1 FROM class_default_equipment LIMIT 1")) {
+      return !row.next();
+    }
+  }
+
+  private static List<Long> missingInstanceOwners(Connection connection) throws Exception {
+    String missing = "SELECT DISTINCT ce.character_id FROM character_equipment ce "
+        + "WHERE ce.instance_id IS NULL OR NOT EXISTS (SELECT 1 FROM equipment_instance_status eis "
+        + "WHERE eis.instance_id=ce.instance_id) ORDER BY ce.character_id";
+    var owners = new ArrayList<Long>();
+    try (var query = connection.createStatement(); var rows = query.executeQuery(missing)) {
+      while (rows.next()) {
+        owners.add(rows.getLong(1));
       }
     }
+    return owners;
   }
 
   private static void importClassDefaults(Connection connection) throws Exception {
@@ -120,69 +125,106 @@ public final class EquipmentMigration {
   }
 
   private static void importLevelFactors(Connection connection, Path sourcePath) throws Exception {
-    if (Files.isRegularFile(sourcePath)) {
-      String toAbsolutePath =
-          sourcePath.toAbsolutePath()
-              + ":"
-              + Files.getLastModifiedTime(sourcePath).toMillis()
-              + ":"
-              + Files.size(sourcePath);
+    if (!Files.isRegularFile(sourcePath)) {
+      return;
+    }
+    if (unchangedLevelFactors(connection, sourcePath)) {
+      return;
+    }
+    // Always publish the digest of the exact buffer read by the XML parser, even if an editor replaced it.
+    byte[] document = Files.readAllBytes(sourcePath);
+    String digest = "sha256:" + HexFormat.of().formatHex(
+        MessageDigest.getInstance("SHA-256").digest(document));
+    // Both the old source projection and its receipt remain intact if parsing or any SQL operation fails.
+    try (var remove = connection.prepareStatement(
+        "DELETE FROM equipment_level_status WHERE source='ItemStatusByLevel.xml'")) {
+      remove.executeUpdate();
+    }
+    writeLevelFactors(connection, document);
+    try (var receipt = connection.prepareStatement(
+        "INSERT INTO equipment_meta(key,value) VALUES('level-factor-source',?)"
+            + " ON CONFLICT(key) DO UPDATE SET value=excluded.value")) {
+      receipt.setString(1, digest);
+      receipt.executeUpdate();
+    }
+  }
 
-      try (PreparedStatement findEquipmentMeta =
-              connection.prepareStatement(
-                  "SELECT value FROM equipment_meta WHERE key='level-factor-source'");
-          ResultSet rows = findEquipmentMeta.executeQuery(); ) {
-        if (rows.next() && toAbsolutePath.equals(rows.getString(1))) {
-          return;
-        }
+  private static boolean unchangedLevelFactors(Connection connection, Path source) throws Exception {
+    String prior;
+    try (var query = connection.prepareStatement(
+            "SELECT value FROM equipment_meta WHERE key='level-factor-source'");
+        var row = query.executeQuery()) {
+      if (!row.next()) {
+        return false;
       }
+      prior = row.getString(1);
+    }
+    if (!prior.startsWith("sha256:")) {
+      return false;
+    }
 
-      XMLInputFactory xmlInputFactory = XMLInputFactory.newFactory();
-      xmlInputFactory.setProperty("javax.xml.stream.supportDTD", false);
-      xmlInputFactory.setProperty("javax.xml.stream.isSupportingExternalEntities", false);
-
-      try (InputStream input = Files.newInputStream(sourcePath);
-          PreparedStatement insertEquipmentLevelStatus =
-              connection.prepareStatement(
-                  "INSERT INTO equipment_level_status(level,status_key,factor,source) VALUES(?,?,?,'ItemStatusByLevel.xml') ON CONFLICT(level,status_key) DO UPDATE SET factor=excluded.factor,source=excluded.source"); ) {
-        XMLStreamReader reader = xmlInputFactory.createXMLStreamReader(input);
-        int equipmentLevel = 0;
-        String statusKey = null;
-
-        while (reader.hasNext()) {
-          if (!(reader.next() == 1)) {
-            continue;
-          }
-
-          String localName = reader.getLocalName();
-          String xmlType = reader.getAttributeValue(null, "type");
-          String xmlValue = reader.getAttributeValue(null, "value");
-          if ("key".equals(localName) && "int".equals(xmlType)) {
-            equipmentLevel = Integer.parseInt(xmlValue);
-          } else if ("key".equals(localName) && "wstring".equals(xmlType)) {
-            statusKey = xmlValue;
-          } else if ("value".equals(localName)
-              && "float".equals(xmlType)
-              && equipmentLevel > 0
-              && statusKey != null) {
-            insertEquipmentLevelStatus.setInt(1, equipmentLevel);
-            insertEquipmentLevelStatus.setString(2, statusKey);
-            insertEquipmentLevelStatus.setDouble(3, Double.parseDouble(xmlValue));
-            insertEquipmentLevelStatus.addBatch();
-          }
-        }
-
-        reader.close();
-        insertEquipmentLevelStatus.executeBatch();
-      }
-
-      try (PreparedStatement insertEquipmentMeta =
-          connection.prepareStatement(
-              "INSERT INTO equipment_meta(key,value) VALUES('level-factor-source',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")) {
-        insertEquipmentMeta.setString(1, toAbsolutePath);
-        insertEquipmentMeta.executeUpdate();
+    var digest = MessageDigest.getInstance("SHA-256");
+    byte[] block = new byte[64 * 1024];
+    try (var input = Files.newInputStream(source)) {
+      for (int count; (count = input.read(block)) != -1; ) {
+        digest.update(block, 0, count);
       }
     }
+    return prior.equals("sha256:" + HexFormat.of().formatHex(digest.digest()));
+  }
+
+  private static void writeLevelFactors(Connection connection, byte[] document) throws Exception {
+    XMLInputFactory xml = XMLInputFactory.newFactory();
+    xml.setProperty("javax.xml.stream.supportDTD", false);
+    xml.setProperty("javax.xml.stream.isSupportingExternalEntities", false);
+    String upsert = "INSERT INTO equipment_level_status(level,status_key,factor,source)"
+        + " VALUES(?,?,?,'ItemStatusByLevel.xml') ON CONFLICT(level,status_key)"
+        + " DO UPDATE SET factor=excluded.factor,source=excluded.source";
+    try (var input = new ByteArrayInputStream(document);
+        var insert = connection.prepareStatement(upsert)) {
+      XMLStreamReader reader = xml.createXMLStreamReader(input);
+      try {
+        if (addLevelFactors(reader, insert) == 0) {
+          throw new javax.xml.stream.XMLStreamException("No equipment level factors in source");
+        }
+      } finally {
+        reader.close();
+      }
+      insert.executeBatch();
+    }
+  }
+
+  private static int addLevelFactors(XMLStreamReader reader, PreparedStatement insert) throws Exception {
+    int level = 0;
+    String status = null;
+    int count = 0;
+    while (reader.hasNext()) {
+      if (reader.next() != javax.xml.stream.XMLStreamConstants.START_ELEMENT) {
+        continue;
+      }
+      String name = reader.getLocalName();
+      String type = reader.getAttributeValue(null, "type");
+      String value = reader.getAttributeValue(null, "value");
+      if ("key".equals(name) && "int".equals(type)) {
+        level = Integer.parseInt(value);
+        status = null;
+      } else if ("key".equals(name) && "wstring".equals(type)) {
+        status = value;
+      } else if ("value".equals(name) && ("float".equals(type) || "int".equals(type))) {
+        if (level <= 0 || status == null) {
+          throw new javax.xml.stream.XMLStreamException("Equipment factor has no level/status key");
+        }
+        insert.setInt(1, level);
+        insert.setString(2, status);
+        // Every signed 32-bit integer has an exact double representation; do not truncate fractions.
+        double factor = "int".equals(type) ? Integer.parseInt(value) : Double.parseDouble(value);
+        insert.setDouble(3, factor);
+        insert.addBatch();
+        count++;
+        status = null;
+      }
+    }
+    return count;
   }
 
   private static boolean exists(Connection connection, String tableName) throws Exception {
