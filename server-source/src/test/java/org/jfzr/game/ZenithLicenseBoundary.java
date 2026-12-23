@@ -132,11 +132,31 @@ public final class ZenithLicenseBoundary {
     check(db.openLeaseCounts()[0] == 0, "reader or writer leaked");
   }
 
+  private static void sourcePriority(Database db, StageLicenseDao dao) throws Exception {
+    write(db,
+        "INSERT INTO game_character VALUES(4, 4, 10)",
+        "INSERT INTO stage_default_license VALUES('Open','NORMAL','CURATED','Mage')",
+        "INSERT INTO quest_stage_license_reward VALUES('Open','NORMAL','Q','ACCEPT')",
+        "INSERT INTO character_quest VALUES(4,'Q','ACCEPTED')");
+    var original = dao.refresh(4);
+    check(dao.refresh(4).equals(original), "repeat changed priority or ordering");
+    try (var connection = db.open(); var query = connection.createStatement();
+        var rows = query.executeQuery("SELECT difficulty,source FROM character_stage_license"
+            + " WHERE character_id=4 AND stage_id='Open' ORDER BY oid")) {
+      check(rows.next() && "NORMAL".equals(rows.getString(1)) && "DEFAULT:CURATED".equals(rows.getString(2)),
+          "default must retain precedence over duplicate level/quest sources");
+      check(rows.next() && "HARD".equals(rows.getString(1)) && "LEVEL:3".equals(rows.getString(2)),
+          "independent higher difficulty must retain its authored source");
+      check(!rows.next(), "duplicate persisted grant");
+    }
+  }
+
   private static void run(Database db) throws Exception {
     var dao = new StageLicenseDao(db);
     initial(dao);
     changed(db, dao);
     rollback(db, dao);
+    sourcePriority(db, dao);
   }
 
   private static void onLoop(Database db) throws Exception {
