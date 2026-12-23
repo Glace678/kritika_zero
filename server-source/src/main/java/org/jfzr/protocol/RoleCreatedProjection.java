@@ -1,0 +1,299 @@
+// Initial inventory, progression and mission fields of a new role.
+package org.jfzr.protocol;
+
+import java.time.LocalDateTime;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.jfzr.data.dao.QuestDao;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.RoleBusinessFrames.Snapshot;
+
+final class RoleCreatedProjection {
+  private final GameContext ctx;
+  private final RolePanelValues panels;
+
+  RoleCreatedProjection(GameContext ctx, RolePanelValues panels) {
+    this.ctx = ctx;
+    this.panels = panels;
+  }
+
+  Packet created(RoleBusinessFrames.Snapshot inputSnapshot) {
+    QuestDao.Snapshot currentSnapshot = this.ctx.quests().snapshot(inputSnapshot.character().id());
+    if (currentSnapshot.active().isEmpty() && currentSnapshot.completed().isEmpty()) {
+      Map<String, Object> lookup = new LinkedHashMap<>();
+      putNewRoleInventory(lookup, inputSnapshot);
+      putNewRoleQuestAndSocialFields(lookup, inputSnapshot);
+      putNewRoleMissionAndUsageFields(lookup, inputSnapshot);
+      putNewRoleLateGameFields(lookup, inputSnapshot);
+
+      for (String text :
+          List.of(
+              "MarketAccountUsage",
+              "MarketCharacterUsage",
+              "CashExchangeAccountUsage",
+              "CashExchangeCharacterUsage",
+              "MailAccountUsage",
+              "MailCharacterUsage",
+              "GoldTradeAccountUsage",
+              "GoldTradeCharacterUsage",
+              "PersonalTradeUsage",
+              "ItemLockCount",
+              "IsExistOldSkills")) {
+        lookup.put(text, inputSnapshot.etc().get(text));
+      }
+
+      return new Packet(
+          1230,
+          RolePlayerInfoNativeCodec.encode(
+              RoleAppearanceValues.m("Result", 0L, "BlockExpiration", 0L, "Player", lookup)));
+    } else {
+      throw new IllegalArgumentException(
+          "CreatePlayer success requires a fresh character, not an existing role history");
+    }
+  }
+
+  private void putNewRoleInventory(Map<String, Object> lookup, Snapshot inputSnapshot) {
+    lookup.putAll(
+        RoleAppearanceValues.m(
+            "StaticInfo",
+            inputSnapshot.staticInfo(),
+            "DynamicInfo",
+            inputSnapshot.dynamicInfo(),
+            "Skills",
+            inputSnapshot.skills(),
+            "QuickSlots",
+            this.panels.quickSlots(inputSnapshot),
+            "Licenses",
+            List.of(),
+            "EquipItems",
+            inputSnapshot.equipmentGroups(),
+            "SubAvatarSlots",
+            List.of(),
+            "VisibleAvatars",
+            inputSnapshot.etc().get("VisibleAvatar"),
+            "Inventories",
+            RoleLifecycleValues.emptyInventories(this.ctx.database()),
+            "PlayerBankItemLockInfos",
+            List.of(),
+            "AvatarBankItemLockInfos",
+            List.of(),
+            "StashItemLockInfos",
+            List.of(),
+            "Buffs",
+            RoleAppearanceValues.m("List", List.of(), "NextSerial", 0L)));
+  }
+
+  private void putNewRoleQuestAndSocialFields(Map<String, Object> lookup, Snapshot inputSnapshot) {
+    lookup.putAll(
+        RoleAppearanceValues.m(
+            "AcceptedQuests",
+            List.of(),
+            "PartyAcceptedQuests",
+            List.of(),
+            "QuestsOnNoticeList",
+            List.of(),
+            "CraftsOnNoticeList",
+            List.of(),
+            "UpgradesOnNoticeList",
+            List.of(),
+            "CompletedQuests",
+            List.of(),
+            "TitleSubGroupRewardStatus",
+            List.of(),
+            "TitleSubGroupStepReward",
+            List.of(),
+            "TitleSubGroupStepRewardEventOption",
+            List.of(),
+            "ActiveTitles",
+            List.of(),
+            "SelectedTitles",
+            this.panels.selectedTitleValues(inputSnapshot),
+            "Tutorials",
+            inputSnapshot.etc().get("Tutorials"),
+            "CustomizingData",
+            inputSnapshot.customizing(),
+            "EquipmentSets",
+            List.of(),
+            "Friends",
+            List.of(),
+            "SentRequests",
+            List.of(),
+            "ReceivedRequests",
+            List.of(),
+            "MyRankInfo",
+            RoleAppearanceValues.m(
+                "RankValue1",
+                0L,
+                "RankValue2",
+                0L,
+                "LastUpdateDate",
+                RoleProtocolDefaults.micros(LocalDateTime.now())),
+            "BlockingFriends",
+            List.of(),
+            "StageLimits",
+            List.of(),
+            "VolatileEventInfo",
+            inputSnapshot.etc().get("VolatileEventInfo"),
+            "RebuyItems",
+            List.of()));
+  }
+
+  private void putNewRoleMissionAndUsageFields(Map<String, Object> lookup, Snapshot inputSnapshot) {
+    lookup.putAll(
+        RoleAppearanceValues.m(
+            "AcceptedPvpMissions",
+            List.of(),
+            "AcceptedDailyToDoList",
+            List.of(),
+            "CompletedDailyToDoList",
+            List.of(),
+            "DailyTodoAchievement",
+            RoleAppearanceValues.m(
+                "DayPoint",
+                0L,
+                "WeekPoint",
+                0L,
+                "WeekReward",
+                0L,
+                "UserResetCount",
+                0L,
+                "IsWeeklyRewardReceived",
+                0L),
+            "EventMissions",
+            List.of(),
+            "Abilities",
+            List.of(),
+            "RecoveredFatigues",
+            List.of(),
+            "LimitedNpcShopItems",
+            List.of(),
+            "AccountLimitedNpcShopItems",
+            List.of(),
+            "TitleStepRewardItems",
+            List.of(),
+            "DailyItemUseCounts",
+            List.of()));
+  }
+
+  private void putNewRoleLateGameFields(Map<String, Object> lookup, Snapshot inputSnapshot) {
+    lookup.putAll(
+        RoleAppearanceValues.m(
+            "Contracts",
+            List.of(),
+            "ItemEffectPeriods",
+            List.of(),
+            "Imprintings",
+            List.of(),
+            "ImprintingSlots",
+            List.of(),
+            "ActiveForces",
+            List.of(),
+            "PlantInfos",
+            List.of(),
+            "CrestInfos",
+            List.of(),
+            "CustomHudOffsets",
+            List.of(),
+            "EquipSouls",
+            List.of(),
+            "AffixBoard",
+            List.of(),
+            "AffixReward",
+            List.of(),
+            "Tolerances",
+            List.of(),
+            "ToleranceMaterials",
+            List.of(),
+            "MentorInfo",
+            absentMentor(),
+            "AvatarQuickSlots",
+            List.of(),
+            "DamageFontInfo",
+            List.of(),
+            "PetStorageInfos",
+            List.of()));
+  }
+
+  private static Map<String, Object> absentMentor() {
+    long micros = RoleProtocolDefaults.micros(LocalDateTime.of(1900, 1, 1, 0, 0));
+    long currentMicros = RoleProtocolDefaults.micros(LocalDateTime.of(9999, 12, 31, 0, 0));
+    return RoleAppearanceValues.m(
+        "Type",
+        "NONE",
+        "MentorPoint",
+        0L,
+        "MenteePoint",
+        0L,
+        "TodayPoint",
+        0L,
+        "ReservedPoint",
+        0L,
+        "GraduateCount",
+        0L,
+        "IsGraduated",
+        0L,
+        "GraduateMentorName",
+        "",
+        "PenaltyExpireDateTime",
+        micros,
+        "GraduateDateTime",
+        currentMicros,
+        "OpponentInfo",
+        absentMentorOpponent(),
+        "Enrollment",
+        absentMentorEnrollment(micros),
+        "ApplyRequestInfos",
+        List.of(),
+        "BreakRequest",
+        RoleAppearanceValues.m("OidRequest", 0L, "OidPlayer", 0L, "ExpireDate", currentMicros));
+  }
+
+  private static Map<String, Object> absentMentorOpponent() {
+    return RoleAppearanceValues.m(
+        "OidPlayer",
+        0L,
+        "CharacterName",
+        "",
+        "ClassName",
+        "",
+        "VillageDps",
+        0L,
+        "Level",
+        0L,
+        "Viability",
+        0L,
+        "Point",
+        0L,
+        "OnLine",
+        0L,
+        "IsOvercome",
+        0L);
+  }
+
+  private static Map<String, Object> absentMentorEnrollment(long micros) {
+    return RoleAppearanceValues.m(
+        "OidRegist",
+        0L,
+        "OidPlayer",
+        0L,
+        "ClassType",
+        "UNKNOWN",
+        "CharacterName",
+        "",
+        "Title",
+        "",
+        "Message",
+        "",
+        "Level",
+        0L,
+        "TimeType",
+        0L,
+        "VillageDps",
+        0L,
+        "IsOverCome",
+        0L,
+        "ExpiredTime",
+        micros);
+  }
+}
