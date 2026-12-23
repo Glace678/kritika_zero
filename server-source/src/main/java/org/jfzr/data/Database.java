@@ -49,8 +49,8 @@ public final class Database implements AutoCloseable {
       this.jdbcUrl = "jdbc:sqlite:" + this.file;
       Class.forName("org.sqlite.JDBC");
 
-      try (Connection currentConnection = this.open();
-          Statement currentStatement = currentConnection.createStatement(); ) {
+      try (Connection currentConnection = open();
+          Statement currentStatement = currentConnection.createStatement()) {
         currentStatement.execute("PRAGMA journal_mode=WAL");
         currentStatement.execute("PRAGMA synchronous=NORMAL");
         currentStatement.execute("PRAGMA foreign_keys=ON");
@@ -101,7 +101,7 @@ public final class Database implements AutoCloseable {
     return statementHits.sum();
   }
 
-  private synchronized java.sql.PreparedStatement take(
+  synchronized java.sql.PreparedStatement take(
       ReadTurn turn, Connection inputConnection, String sql) {
     if (turn == null || turn.ended || closed) {
       return null;
@@ -116,7 +116,7 @@ public final class Database implements AutoCloseable {
     return currentStatement;
   }
 
-  private synchronized boolean give(
+  synchronized boolean give(
       ReadTurn turn,
       Connection inputConnection,
       String sql,
@@ -164,7 +164,7 @@ public final class Database implements AutoCloseable {
     };
   }
 
-  private static final class ReadTurn {
+  static final class ReadTurn {
     Connection idle;
     boolean ended;
   }
@@ -189,6 +189,7 @@ public final class Database implements AutoCloseable {
             turn = installed;
           } catch (RuntimeException stopped) {
             turns.remove(executor, installed);
+            log.debug("Event loop closed before its SQLite reader cache was installed", stopped);
           }
         }
         if (turn != null) {
@@ -212,7 +213,7 @@ public final class Database implements AutoCloseable {
       }
       checkedOut.add(physical);
     }
-    return new Lease(this, turn, physical).connection;
+    return new DatabaseLease(this, turn, physical).connection;
   }
 
   private synchronized void finishTurn(
@@ -225,7 +226,7 @@ public final class Database implements AutoCloseable {
     }
   }
 
-  private synchronized void release(ReadTurn turn, Connection inputConnection, boolean reusable)
+  synchronized void release(ReadTurn turn, Connection inputConnection, boolean reusable)
       throws SQLException {
     checkedOut.remove(inputConnection);
     if (turn != null
@@ -305,288 +306,6 @@ public final class Database implements AutoCloseable {
     }
   }
 
-  private static final class Lease implements java.lang.reflect.InvocationHandler {
-    final Database owner;
-    final ReadTurn turn;
-    final Connection physical, connection;
-    final java.util.Set<Statement> children =
-        java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-    boolean done, reusable = true;
-
-    Lease(Database owner, ReadTurn turn, Connection physical) {
-      this.owner = owner;
-      this.turn = turn;
-      this.physical = physical;
-      this.connection = proxy(Connection.class, this);
-    }
-
-    private static <T> T proxy(
-        Class<T> type, java.lang.reflect.InvocationHandler invocationHandler) {
-      return type.cast(
-          java.lang.reflect.Proxy.newProxyInstance(
-              Lease.class.getClassLoader(), new Class<?>[] {type}, invocationHandler));
-    }
-
-    private Object call(Object target, java.lang.reflect.Method method, Object[] args)
-        throws Throwable {
-      try {
-        return method.invoke(target, args);
-      } catch (java.lang.reflect.InvocationTargetException invocationTargetException) {
-        reusable = false;
-        throw invocationTargetException.getCause();
-      }
-    }
-
-    private static boolean readOnly(String sql) {
-      String stripLeading = sql.stripLeading();
-      return stripLeading.length() > 6
-          && stripLeading.regionMatches(true, 0, "SELECT", 0, 6)
-          && Character.isWhitespace(stripLeading.charAt(6))
-          && stripLeading.indexOf(';') < 0;
-    }
-
-    private void live() throws SQLException {
-      if (done || physical.isClosed()) {
-        throw new SQLException("SQLite lease is closed");
-      }
-    }
-
-    private static Object identity(Object handle, String name, Object[] args) {
-      return switch (name) {
-        case "equals" -> handle == args[0];
-        case "hashCode" -> System.identityHashCode(handle);
-        default -> "SQLite request lease";
-      };
-    }
-
-    public Object invoke(Object handle, java.lang.reflect.Method method, Object[] args)
-        throws Throwable {
-      String currentName = method.getName();
-      if (method.getDeclaringClass() == Object.class) {
-        return identity(handle, currentName, args);
-      }
-
-      if (currentName.equals("isClosed")) {
-        return done || physical.isClosed();
-      }
-
-      if (currentName.equals("close")) {
-        closeLease();
-        return null;
-      }
-      live();
-      if (currentName.equals("prepareStatement") || currentName.equals("createStatement")) {
-        boolean prep = currentName.equals("prepareStatement");
-        if (prep && !readOnly((String) args[0])) {
-          reusable = false;
-        }
-
-        String key = prep && reusable && turn != null && args.length == 1 ? (String) args[0] : null;
-        Statement localStatement = key == null ? null : owner.take(turn, physical, key);
-        if (localStatement == null) {
-          localStatement = (Statement) call(physical, method, args);
-        }
-
-        children.add(localStatement);
-        return statement(localStatement, localStatement instanceof java.sql.PreparedStatement, key);
-      }
-      if (!currentName.equals("getAutoCommit")
-          && !currentName.equals("isValid")
-          && !currentName.equals("isReadOnly")) {
-        reusable = false;
-      }
-
-      return call(physical, method, args);
-    }
-
-    private void closeLease() throws SQLException {
-      if (done) {
-        return;
-      }
-      done = true;
-      try {
-        for (Statement currentStatement : children) {
-          try {
-            currentStatement.close();
-          } catch (SQLException sqlFailure) {
-            reusable = false;
-          }
-        }
-      } finally {
-        children.clear();
-        owner.release(turn, physical, reusable);
-      }
-    }
-
-    private Statement statement(Statement inputStatement, boolean prepared, String key) {
-      var guard = new Guard(inputStatement, key);
-      return prepared
-          ? proxy(java.sql.PreparedStatement.class, guard)
-          : proxy(Statement.class, guard);
-    }
-
-    private final class Guard implements java.lang.reflect.InvocationHandler {
-      private final Statement inputStatement;
-      private final String key;
-      boolean closed, clean;
-
-      Guard(Statement inputStatement, String key) {
-        this.inputStatement = inputStatement;
-        this.key = key;
-        this.clean = key != null;
-      }
-
-      long cursor;
-      ResultSet current;
-
-      void check() throws SQLException {
-        live();
-        if (closed) {
-          throw new SQLException("Statement lease is closed");
-        }
-      }
-
-      void close() throws SQLException {
-        if (closed || done) {
-          return;
-        }
-        closed = true;
-        cursor++;
-        children.remove(inputStatement);
-        try {
-          if (clean && reusable) {
-            var ps = (java.sql.PreparedStatement) inputStatement;
-            if (current != null) {
-              current.close();
-              current = null;
-            }
-            ps.clearParameters();
-            ps.clearBatch();
-            ps.clearWarnings();
-            if (owner.give(turn, physical, key, ps)) {
-              return;
-            }
-          }
-          inputStatement.close();
-        } catch (SQLException ex) {
-          reusable = false;
-          try {
-            inputStatement.close();
-          } catch (SQLException sqlFailure) {
-            ex.addSuppressed(sqlFailure);
-          }
-          throw ex;
-        }
-      }
-
-      public Object invoke(Object value, java.lang.reflect.Method inputMethod, Object[] arguments)
-          throws Throwable {
-        String currentName = inputMethod.getName();
-        if (inputMethod.getDeclaringClass() == Object.class) {
-          return identity(value, currentName, arguments);
-        }
-
-        if (currentName.equals("close")) {
-          close();
-          return null;
-        }
-        if (currentName.equals("isClosed")) {
-          return closed || done || inputStatement.isClosed();
-        }
-
-        check();
-        if (currentName.equals("getConnection")) {
-          return connection;
-        }
-
-        trackStatementUse(currentName, arguments);
-        Object result = call(inputStatement, inputMethod, arguments);
-        if (result instanceof ResultSet rs) {
-          return wrapResultSet(value, rs);
-        }
-        return result;
-      }
-
-      private void trackStatementUse(String currentName, Object[] arguments) {
-        // Statements that escape, change execution modes, or issue SQL supplied at execute time
-        // are never cached.
-        boolean bind =
-            currentName.startsWith("set")
-                && arguments != null
-                && arguments.length >= 2
-                && arguments[0] instanceof Integer;
-        if (!bind
-            && !currentName.equals("clearParameters")
-            && !currentName.equals("executeQuery")
-            && !currentName.equals("getResultSet")) {
-          clean = false;
-        }
-
-        if (currentName.equals("unwrap")
-            || currentName.equals("setQueryTimeout")
-            || currentName.equals("closeOnCompletion")
-            || currentName.endsWith("Batch")) {
-          reusable = false;
-        }
-
-        if (currentName.startsWith("execute")
-            && arguments != null
-            && arguments.length > 0
-            && arguments[0] instanceof String sql) {
-          clean = false;
-          if (!readOnly(sql)) {
-            reusable = false;
-          }
-        }
-        if (currentName.startsWith("execute") || currentName.equals("getMoreResults")) {
-          cursor++;
-        }
-      }
-
-      private ResultSet wrapResultSet(Object value, ResultSet rs) {
-        current = rs;
-        long serial = cursor;
-        boolean[] rsClosed = {false};
-        return proxy(
-            ResultSet.class,
-            (rh, rm, ra) -> {
-              String rn = rm.getName();
-              if (rm.getDeclaringClass() == Object.class) {
-                return identity(rh, rn, ra);
-              }
-
-              boolean stale = closed || done || rsClosed[0] || cursor != serial;
-              if (rn.equals("isClosed")) {
-                return stale || rs.isClosed();
-              }
-
-              if (rn.equals("close")) {
-                if (!stale) {
-                  rsClosed[0] = true;
-                  current = null;
-                  return call(rs, rm, ra);
-                }
-                return null;
-              }
-              check();
-              if (stale) {
-                throw new SQLException("Result set lease is closed");
-              }
-
-              if (rn.equals("getStatement")) {
-                return value;
-              }
-
-              if (rn.equals("unwrap")) {
-                clean = false;
-                reusable = false;
-              }
-              return call(rs, rm, ra);
-            });
-      }
-    }
-  }
-
   public Path file() {
     return this.file;
   }
@@ -603,8 +322,8 @@ public final class Database implements AutoCloseable {
       throw new IllegalStateException("\u8bfb\u53d6 schema.sql \u5931\u8d25", currentFailure);
     }
 
-    try (Connection currentConnection = this.open();
-        Statement currentStatement = currentConnection.createStatement(); ) {
+    try (Connection currentConnection = open();
+        Statement currentStatement = currentConnection.createStatement()) {
       for (String currentText : splitStatements(text)) {
         currentStatement.execute(currentText);
       }
