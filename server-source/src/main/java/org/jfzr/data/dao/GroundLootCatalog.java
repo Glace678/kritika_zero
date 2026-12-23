@@ -22,30 +22,27 @@ final class GroundLootCatalog {
       return List.of();
     }
 
-    try {
-      List entries;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findMonsterGroundLoot =
-              connection.prepareStatement(
-                  "SELECT id FROM monster_ground_loot WHERE character_id=? AND run_id=? AND sector_id=? AND state='GROUND' ORDER BY id"); ) {
-        findMonsterGroundLoot.setLong(1, groundId);
-        findMonsterGroundLoot.setString(2, groundKey);
-        findMonsterGroundLoot.setString(3, inputGroundKey);
-        ArrayList currentEntries = new ArrayList();
+    List entries;
+    try (Connection connection = owner.db.open();
+        PreparedStatement findMonsterGroundLoot =
+            connection.prepareStatement(
+                "SELECT id FROM monster_ground_loot WHERE character_id=? AND run_id=? AND sector_id=? AND state='GROUND' ORDER BY id"); ) {
+      findMonsterGroundLoot.setLong(1, groundId);
+      findMonsterGroundLoot.setString(2, groundKey);
+      findMonsterGroundLoot.setString(3, inputGroundKey);
+      ArrayList currentEntries = new ArrayList();
 
-        try (ResultSet rows = findMonsterGroundLoot.executeQuery()) {
-          while (rows.next()) {
-            currentEntries.add(load(connection, rows.getLong(1)));
-          }
+      try (ResultSet rows = findMonsterGroundLoot.executeQuery()) {
+        while (rows.next()) {
+          currentEntries.add(load(connection, rows.getLong(1)));
         }
-
-        entries = List.copyOf(currentEntries);
       }
 
-      return entries;
+      entries = List.copyOf(currentEntries);
     } catch (Exception failure) {
       throw new IllegalStateException("Restore current-sector ground loot failed", failure);
     }
+    return entries;
   }
 
   static QuestRulesDao.Value npcDefinition(Connection connection, String npcDefinitionKey)

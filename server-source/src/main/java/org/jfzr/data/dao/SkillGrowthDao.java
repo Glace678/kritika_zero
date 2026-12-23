@@ -124,27 +124,24 @@ public final class SkillGrowthDao {
   }
 
   public Map<String, Integer> learned(long learnedId) {
-    try {
-      LinkedHashMap orderedLookup;
-      try (Connection connection = this.db.open();
-          PreparedStatement findCharacterSkill =
-              connection.prepareStatement(
-                  "SELECT cs.skill_id,cs.level FROM character_skill cs JOIN skill_level_growth_rule rule ON rule.skill_id=cs.skill_id WHERE cs.character_id=? AND rule.enabled=1 ORDER BY cs.skill_id"); ) {
-        LinkedHashMap currentOrderedLookup = new LinkedHashMap();
-        findCharacterSkill.setLong(1, learnedId);
+    LinkedHashMap orderedLookup;
+    try (Connection connection = this.db.open();
+        PreparedStatement findCharacterSkill =
+            connection.prepareStatement(
+                "SELECT cs.skill_id,cs.level FROM character_skill cs JOIN skill_level_growth_rule rule ON rule.skill_id=cs.skill_id WHERE cs.character_id=? AND rule.enabled=1 ORDER BY cs.skill_id"); ) {
+      LinkedHashMap currentOrderedLookup = new LinkedHashMap();
+      findCharacterSkill.setLong(1, learnedId);
 
-        try (ResultSet rows = findCharacterSkill.executeQuery()) {
-          while (rows.next()) {
-            currentOrderedLookup.put(rows.getString(1), rows.getInt(2));
-          }
+      try (ResultSet rows = findCharacterSkill.executeQuery()) {
+        while (rows.next()) {
+          currentOrderedLookup.put(rows.getString(1), rows.getInt(2));
         }
-
-        orderedLookup = currentOrderedLookup;
       }
 
-      return orderedLookup;
+      orderedLookup = currentOrderedLookup;
     } catch (Exception failure) {
       throw new IllegalStateException("Read automatic skill levels failed", failure);
     }
+    return orderedLookup;
   }
 }

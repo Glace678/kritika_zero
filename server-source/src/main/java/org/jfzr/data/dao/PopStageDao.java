@@ -23,28 +23,25 @@ public final class PopStageDao {
   public List<String> selectableStages(int selectableStagesIndex) {
     ArrayList entries = new ArrayList();
 
-    try {
-      try (Connection connection = this.db.open();
-          PreparedStatement findStageInfo =
-              connection.prepareStatement(
-                  "SELECT DISTINCT Id, IFNULL(RecommandLevel,'') FROM StageInfo WHERE IFNULL(StageType,'')='STAGE' ORDER BY row_id");
-          ResultSet rows = findStageInfo.executeQuery(); ) {
-        while (rows.next()) {
-          String text = rows.getString(1);
-          if (text != null
-              && !text.isBlank()
-              && levelInRange(rows.getString(2), selectableStagesIndex)) {
-            entries.add(text);
-          }
+    try (Connection connection = this.db.open();
+        PreparedStatement findStageInfo =
+            connection.prepareStatement(
+                "SELECT DISTINCT Id, IFNULL(RecommandLevel,'') FROM StageInfo WHERE IFNULL(StageType,'')='STAGE' ORDER BY row_id");
+        ResultSet rows = findStageInfo.executeQuery(); ) {
+      while (rows.next()) {
+        String text = rows.getString(1);
+        if (text != null
+            && !text.isBlank()
+            && levelInRange(rows.getString(2), selectableStagesIndex)) {
+          entries.add(text);
         }
       }
-
-      return entries;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u67e5\u53ef\u8fdb\u5165\u5173\u5361\u5931\u8d25: level=" + selectableStagesIndex,
           failure);
     }
+    return entries;
   }
 
   private static boolean levelInRange(String levelInRangeKey, int levelInRangeIndex) {

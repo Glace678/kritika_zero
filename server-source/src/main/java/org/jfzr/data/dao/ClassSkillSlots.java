@@ -22,26 +22,23 @@ final class ClassSkillSlots {
   List<String> slotOrderSkills(long slotOrderSkillsId) {
     ArrayList entries = new ArrayList();
 
-    try {
-      try (Connection connection = this.db.open();
-          PreparedStatement findCharacterSkill =
-              connection.prepareStatement(
-                  "SELECT skill_id FROM character_skill WHERE character_id = ? AND slot_order IS"
-                      + " NOT NULL ORDER BY slot_order, skill_id"); ) {
-        findCharacterSkill.setLong(1, slotOrderSkillsId);
+    try (Connection connection = this.db.open();
+        PreparedStatement findCharacterSkill =
+            connection.prepareStatement(
+                "SELECT skill_id FROM character_skill WHERE character_id = ? AND slot_order IS"
+                    + " NOT NULL ORDER BY slot_order, skill_id"); ) {
+      findCharacterSkill.setLong(1, slotOrderSkillsId);
 
-        try (ResultSet rows = findCharacterSkill.executeQuery()) {
-          while (rows.next()) {
-            entries.add(rows.getString(1));
-          }
+      try (ResultSet rows = findCharacterSkill.executeQuery()) {
+        while (rows.next()) {
+          entries.add(rows.getString(1));
         }
       }
-
-      return entries;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb\u6280\u80fd\u680f\u4f4d\u987a\u5e8f\u5931\u8d25: " + slotOrderSkillsId, failure);
     }
+    return entries;
   }
 
   void setSlotOrder(long setSlotOrderId, String setSlotOrderKey, int setSlotOrderIndex) {
@@ -145,26 +142,23 @@ final class ClassSkillSlots {
   Map<Integer, String> slotOrderMap(long slotOrderMapId) {
     TreeMap sortedLookup = new TreeMap();
 
-    try {
-      try (Connection connection = this.db.open();
-          PreparedStatement findCharacterSkill =
-              connection.prepareStatement(
-                  "SELECT slot_order, skill_id FROM character_skill WHERE character_id = ? AND"
-                      + " slot_order IS NOT NULL ORDER BY slot_order"); ) {
-        findCharacterSkill.setLong(1, slotOrderMapId);
+    try (Connection connection = this.db.open();
+        PreparedStatement findCharacterSkill =
+            connection.prepareStatement(
+                "SELECT slot_order, skill_id FROM character_skill WHERE character_id = ? AND"
+                    + " slot_order IS NOT NULL ORDER BY slot_order"); ) {
+      findCharacterSkill.setLong(1, slotOrderMapId);
 
-        try (ResultSet rows = findCharacterSkill.executeQuery()) {
-          while (rows.next()) {
-            sortedLookup.put(rows.getInt(1), rows.getString(2));
-          }
+      try (ResultSet rows = findCharacterSkill.executeQuery()) {
+        while (rows.next()) {
+          sortedLookup.put(rows.getInt(1), rows.getString(2));
         }
       }
-
-      return sortedLookup;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb\u6280\u80fd\u69fd\u4f4d\u6620\u5c04\u5931\u8d25: " + slotOrderMapId, failure);
     }
+    return sortedLookup;
   }
 
   String clearSlotAt(long clearSlotAtId, int clearSlotAtIndex) {

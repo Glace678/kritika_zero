@@ -15,95 +15,86 @@ import java.util.TreeMap;
 
 final class EquipmentSlots {
   static Long equipIdOf(EquipmentDao owner, long equipIdOfId, String equipIdOfKey) {
-    try {
-      Long identifier;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findCharacterEquipment =
-              connection.prepareStatement(
-                  "SELECT equip_id FROM character_equipment WHERE character_id = ? AND slot = ?"
-                      + " LIMIT 1"); ) {
-        findCharacterEquipment.setLong(1, equipIdOfId);
-        findCharacterEquipment.setString(2, equipIdOfKey);
+    Long identifier;
+    try (Connection connection = owner.db.open();
+        PreparedStatement findCharacterEquipment =
+            connection.prepareStatement(
+                "SELECT equip_id FROM character_equipment WHERE character_id = ? AND slot = ?"
+                    + " LIMIT 1"); ) {
+      findCharacterEquipment.setLong(1, equipIdOfId);
+      findCharacterEquipment.setString(2, equipIdOfKey);
 
-        try (ResultSet rows = findCharacterEquipment.executeQuery()) {
-          identifier = rows.next() ? rows.getLong(1) : null;
-        }
+      try (ResultSet rows = findCharacterEquipment.executeQuery()) {
+        identifier = rows.next() ? rows.getLong(1) : null;
       }
-
-      return identifier;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb character_equipment \u5931\u8d25: " + equipIdOfId + "/" + equipIdOfKey, failure);
     }
+    return identifier;
   }
 
   static List<Integer> equipIds(EquipmentDao owner, long equipIdsId) {
     ArrayList currentEntries = new ArrayList();
 
-    try {
-      try (Connection connection = owner.db.open();
-          PreparedStatement findCharacterEquipment =
-              connection.prepareStatement(
-                  "SELECT equip_id FROM character_equipment WHERE character_id = ? ORDER BY CASE"
-                      + " slot WHEN 'MAIN_WEAPON' THEN 0 WHEN 'EVENT_WEAPON' THEN 1 ELSE 2 END,"
-                      + " slot"); ) {
-        findCharacterEquipment.setLong(1, equipIdsId);
+    try (Connection connection = owner.db.open();
+        PreparedStatement findCharacterEquipment =
+            connection.prepareStatement(
+                "SELECT equip_id FROM character_equipment WHERE character_id = ? ORDER BY CASE"
+                    + " slot WHEN 'MAIN_WEAPON' THEN 0 WHEN 'EVENT_WEAPON' THEN 1 ELSE 2 END,"
+                    + " slot"); ) {
+      findCharacterEquipment.setLong(1, equipIdsId);
 
-        try (ResultSet rows = findCharacterEquipment.executeQuery()) {
-          while (rows.next()) {
-            currentEntries.add((int) rows.getLong(1));
-          }
+      try (ResultSet rows = findCharacterEquipment.executeQuery()) {
+        while (rows.next()) {
+          currentEntries.add((int) rows.getLong(1));
         }
       }
-
-      return currentEntries;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb\u89d2\u8272\u88c5\u5907\u5217\u8868\u5931\u8d25: " + equipIdsId, failure);
     }
+    return currentEntries;
   }
 
   static EquipmentDao.Detail detail(EquipmentDao owner, long detailId) {
-    try {
-      EquipmentDao.Detail currentDetail;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findItemDetail =
-              connection.prepareStatement(
-                  "SELECT equip_id, item_def_id, name_key, name_cn, icon_path, mesh_path,"
-                      + " item_level, grade, equip_category, equip_part, drop_model_category,"
-                      + " attack_power, uid_lo, uid_mid, uid_hi FROM item_detail WHERE equip_id = ?"
-                      + " LIMIT 1"); ) {
-        findItemDetail.setLong(1, detailId);
+    EquipmentDao.Detail currentDetail;
+    try (Connection connection = owner.db.open();
+        PreparedStatement findItemDetail =
+            connection.prepareStatement(
+                "SELECT equip_id, item_def_id, name_key, name_cn, icon_path, mesh_path,"
+                    + " item_level, grade, equip_category, equip_part, drop_model_category,"
+                    + " attack_power, uid_lo, uid_mid, uid_hi FROM item_detail WHERE equip_id = ?"
+                    + " LIMIT 1"); ) {
+      findItemDetail.setLong(1, detailId);
 
-        try (ResultSet rows = findItemDetail.executeQuery()) {
-          if (!rows.next()) {
-            return null;
-          }
-
-          currentDetail =
-              new EquipmentDao.Detail(
-                  rows.getLong(1),
-                  rows.getString(2),
-                  rows.getString(3),
-                  rows.getString(4),
-                  rows.getString(5),
-                  rows.getString(6),
-                  (Integer) rows.getObject(7),
-                  rows.getString(8),
-                  rows.getString(9),
-                  rows.getString(10),
-                  rows.getString(11),
-                  (Double) rows.getObject(12),
-                  (Integer) rows.getObject(13),
-                  (Integer) rows.getObject(14),
-                  (Integer) rows.getObject(15));
+      try (ResultSet rows = findItemDetail.executeQuery()) {
+        if (!rows.next()) {
+          return null;
         }
-      }
 
-      return currentDetail;
+        currentDetail =
+            new EquipmentDao.Detail(
+                rows.getLong(1),
+                rows.getString(2),
+                rows.getString(3),
+                rows.getString(4),
+                rows.getString(5),
+                rows.getString(6),
+                (Integer) rows.getObject(7),
+                rows.getString(8),
+                rows.getString(9),
+                rows.getString(10),
+                rows.getString(11),
+                (Double) rows.getObject(12),
+                (Integer) rows.getObject(13),
+                (Integer) rows.getObject(14),
+                (Integer) rows.getObject(15));
+      }
     } catch (Exception failure) {
       throw new IllegalStateException("\u8bfb item_detail \u5931\u8d25: " + detailId, failure);
     }
+    return currentDetail;
   }
 
   static String defaultEquipment(EquipmentDao owner, int defaultEquipmentIndex, String defaultEquipmentKey) {
@@ -115,22 +106,18 @@ final class EquipmentSlots {
         throw new IllegalStateException("Read starting weapon failed", failure);
       }
     }
-    try {
-      String text;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findClassDefaultEquipment =
-              connection.prepareStatement(
-                  "SELECT item_id FROM class_default_equipment WHERE class_type = ? AND slot = ?"
-                      + " LIMIT 1"); ) {
-        findClassDefaultEquipment.setInt(1, defaultEquipmentIndex);
-        findClassDefaultEquipment.setString(2, defaultEquipmentKey);
+    String text;
+    try (Connection connection = owner.db.open();
+        PreparedStatement findClassDefaultEquipment =
+            connection.prepareStatement(
+                "SELECT item_id FROM class_default_equipment WHERE class_type = ? AND slot = ?"
+                    + " LIMIT 1"); ) {
+      findClassDefaultEquipment.setInt(1, defaultEquipmentIndex);
+      findClassDefaultEquipment.setString(2, defaultEquipmentKey);
 
-        try (ResultSet rows = findClassDefaultEquipment.executeQuery()) {
-          text = rows.next() ? rows.getString(1) : null;
-        }
+      try (ResultSet rows = findClassDefaultEquipment.executeQuery()) {
+        text = rows.next() ? rows.getString(1) : null;
       }
-
-      return text;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb class_default_equipment \u5931\u8d25: "
@@ -139,6 +126,7 @@ final class EquipmentSlots {
               + defaultEquipmentKey,
           failure);
     }
+    return text;
   }
 
   static void ensureDefaults(EquipmentDao owner, long ensureDefaultsId, int ensureDefaultsIndex) {
