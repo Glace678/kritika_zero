@@ -73,24 +73,20 @@ final class QuestProgressStore {
       String markAvailableIfAbsentKey,
       int markAvailableIfAbsentIndex,
       String inputMarkAvailableIfAbsentKey) {
-    try {
-      boolean enabled;
-      try (Connection connection = owner.db.open();
-          WriteTxn tx = new WriteTxn(connection);
-          PreparedStatement insertCharacterQuest =
-              connection.prepareStatement(
-                  "INSERT OR IGNORE INTO character_quest(character_id, quest_id, state, state_num,"
-                      + " progress, source, on_notice) VALUES(?,?,?,?,'',?,0)"); ) {
-        insertCharacterQuest.setLong(1, markAvailableIfAbsentId);
-        insertCharacterQuest.setString(2, markAvailableIfAbsentKey);
-        insertCharacterQuest.setString(3, "AVAILABLE");
-        insertCharacterQuest.setInt(4, markAvailableIfAbsentIndex);
-        insertCharacterQuest.setString(5, inputMarkAvailableIfAbsentKey);
-        enabled = insertCharacterQuest.executeUpdate() > 0;
-        tx.commit();
-      }
-
-      return enabled;
+    boolean enabled;
+    try (Connection connection = owner.db.open();
+        WriteTxn tx = new WriteTxn(connection);
+        PreparedStatement insertCharacterQuest =
+            connection.prepareStatement(
+                "INSERT OR IGNORE INTO character_quest(character_id, quest_id, state, state_num,"
+                    + " progress, source, on_notice) VALUES(?,?,?,?,'',?,0)"); ) {
+      insertCharacterQuest.setLong(1, markAvailableIfAbsentId);
+      insertCharacterQuest.setString(2, markAvailableIfAbsentKey);
+      insertCharacterQuest.setString(3, "AVAILABLE");
+      insertCharacterQuest.setInt(4, markAvailableIfAbsentIndex);
+      insertCharacterQuest.setString(5, inputMarkAvailableIfAbsentKey);
+      enabled = insertCharacterQuest.executeUpdate() > 0;
+      tx.commit();
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u767b\u8bb0 AVAILABLE \u5931\u8d25: "
@@ -99,41 +95,39 @@ final class QuestProgressStore {
               + markAvailableIfAbsentKey,
           failure);
     }
+    return enabled;
   }
 
   static boolean giveUp(QuestDao owner, long giveUpId, String giveUpKey) {
-    try {
-      boolean enabled;
-      try (Connection connection = owner.db.open();
-          WriteTxn tx = new WriteTxn(connection);
-          PreparedStatement updateCharacterQuest =
-              connection.prepareStatement(
-                  "UPDATE character_quest SET state=?, on_notice=0, notice_order=NULL,"
-                      + " updated_at=CURRENT_TIMESTAMP WHERE character_id=? AND quest_id=? AND"
-                      + " state IN ('ACCEPTED','COMPLETABLE')"); ) {
-        updateCharacterQuest.setString(1, "AVAILABLE");
-        updateCharacterQuest.setLong(2, giveUpId);
-        updateCharacterQuest.setString(3, giveUpKey);
-        boolean currentEnabled = updateCharacterQuest.executeUpdate() > 0;
-        if (currentEnabled) {
-          try (PreparedStatement deleteCharacterQuestObjective =
-              connection.prepareStatement(
-                  "DELETE FROM character_quest_objective WHERE character_id=? AND quest_id=?")) {
-            deleteCharacterQuestObjective.setLong(1, giveUpId);
-            deleteCharacterQuestObjective.setString(2, giveUpKey);
-            deleteCharacterQuestObjective.executeUpdate();
-          }
+    boolean enabled;
+    try (Connection connection = owner.db.open();
+        WriteTxn tx = new WriteTxn(connection);
+        PreparedStatement updateCharacterQuest =
+            connection.prepareStatement(
+                "UPDATE character_quest SET state=?, on_notice=0, notice_order=NULL,"
+                    + " updated_at=CURRENT_TIMESTAMP WHERE character_id=? AND quest_id=? AND"
+                    + " state IN ('ACCEPTED','COMPLETABLE')"); ) {
+      updateCharacterQuest.setString(1, "AVAILABLE");
+      updateCharacterQuest.setLong(2, giveUpId);
+      updateCharacterQuest.setString(3, giveUpKey);
+      boolean currentEnabled = updateCharacterQuest.executeUpdate() > 0;
+      if (currentEnabled) {
+        try (PreparedStatement deleteCharacterQuestObjective =
+            connection.prepareStatement(
+                "DELETE FROM character_quest_objective WHERE character_id=? AND quest_id=?")) {
+          deleteCharacterQuestObjective.setLong(1, giveUpId);
+          deleteCharacterQuestObjective.setString(2, giveUpKey);
+          deleteCharacterQuestObjective.executeUpdate();
         }
-
-        enabled = currentEnabled;
-        tx.commit();
       }
 
-      return enabled;
+      enabled = currentEnabled;
+      tx.commit();
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u653e\u5f03\u4efb\u52a1\u5931\u8d25: " + giveUpId + "/" + giveUpKey, failure);
     }
+    return enabled;
   }
 
   static void archiveCompleted(QuestDao owner,
@@ -188,52 +182,46 @@ final class QuestProgressStore {
   static List<String> completedHistory(QuestDao owner, long completedHistoryId) {
     ArrayList entries = new ArrayList();
 
-    try {
-      try (Connection connection = owner.db.open();
-          PreparedStatement findCharacterQuestHistory =
-              connection.prepareStatement(
-                  "SELECT quest_id FROM character_quest_history WHERE character_id=? ORDER BY"
-                      + " quest_id"); ) {
-        findCharacterQuestHistory.setLong(1, completedHistoryId);
+    try (Connection connection = owner.db.open();
+        PreparedStatement findCharacterQuestHistory =
+            connection.prepareStatement(
+                "SELECT quest_id FROM character_quest_history WHERE character_id=? ORDER BY"
+                    + " quest_id"); ) {
+      findCharacterQuestHistory.setLong(1, completedHistoryId);
 
-        try (ResultSet currentRows = findCharacterQuestHistory.executeQuery()) {
-          while (currentRows.next()) {
-            entries.add(currentRows.getString(1));
-          }
+      try (ResultSet currentRows = findCharacterQuestHistory.executeQuery()) {
+        while (currentRows.next()) {
+          entries.add(currentRows.getString(1));
         }
       }
-
-      return entries;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb\u5b8c\u6210\u5386\u53f2\u5931\u8d25: " + completedHistoryId, failure);
     }
+    return entries;
   }
 
   static List<String> noticeList(QuestDao owner, long noticeListId) {
     ArrayList entries = new ArrayList();
 
-    try {
-      try (Connection connection = owner.db.open();
-          PreparedStatement findCharacterQuest =
-              connection.prepareStatement(
-                  "SELECT quest_id FROM character_quest WHERE character_id=? AND on_notice<>0 AND"
-                      + " state IN ('ACCEPTED','COMPLETABLE') ORDER BY COALESCE(notice_order, 0),"
-                      + " quest_id"); ) {
-        findCharacterQuest.setLong(1, noticeListId);
+    try (Connection connection = owner.db.open();
+        PreparedStatement findCharacterQuest =
+            connection.prepareStatement(
+                "SELECT quest_id FROM character_quest WHERE character_id=? AND on_notice<>0 AND"
+                    + " state IN ('ACCEPTED','COMPLETABLE') ORDER BY COALESCE(notice_order, 0),"
+                    + " quest_id"); ) {
+      findCharacterQuest.setLong(1, noticeListId);
 
-        try (ResultSet currentRows = findCharacterQuest.executeQuery()) {
-          while (currentRows.next()) {
-            entries.add(currentRows.getString(1));
-          }
+      try (ResultSet currentRows = findCharacterQuest.executeQuery()) {
+        while (currentRows.next()) {
+          entries.add(currentRows.getString(1));
         }
       }
-
-      return entries;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb\u8ffd\u8e2a\u5217\u8868\u5931\u8d25: " + noticeListId, failure);
     }
+    return entries;
   }
 
   static void setNotice(QuestDao owner, long setNoticeId, String setNoticeKey, boolean enabled, Integer number) {
@@ -263,51 +251,45 @@ final class QuestProgressStore {
   static List<QuestDao.State> statesOf(QuestDao owner, long statesOfId) {
     ArrayList entries = new ArrayList();
 
-    try {
-      try (Connection connection = owner.db.open();
-          PreparedStatement findCharacterQuest =
-              connection.prepareStatement(
-                  "SELECT quest_id, state FROM character_quest WHERE character_id = ? AND state IN"
-                      + " ('ACCEPTED','COMPLETABLE') ORDER BY quest_id"); ) {
-        findCharacterQuest.setLong(1, statesOfId);
+    try (Connection connection = owner.db.open();
+        PreparedStatement findCharacterQuest =
+            connection.prepareStatement(
+                "SELECT quest_id, state FROM character_quest WHERE character_id = ? AND state IN"
+                    + " ('ACCEPTED','COMPLETABLE') ORDER BY quest_id"); ) {
+      findCharacterQuest.setLong(1, statesOfId);
 
-        try (ResultSet currentRows = findCharacterQuest.executeQuery()) {
-          while (currentRows.next()) {
-            entries.add(new QuestDao.State(currentRows.getString(1), currentRows.getString(2)));
-          }
+      try (ResultSet currentRows = findCharacterQuest.executeQuery()) {
+        while (currentRows.next()) {
+          entries.add(new QuestDao.State(currentRows.getString(1), currentRows.getString(2)));
         }
       }
-
-      return entries;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb character_quest \u5931\u8d25: " + statesOfId, failure);
     }
+    return entries;
   }
 
   static List<String> acceptedQuests(QuestDao owner, long acceptedQuestsId) {
     ArrayList entries = new ArrayList();
 
-    try {
-      try (Connection connection = owner.db.open();
-          PreparedStatement findCharacterQuest =
-              connection.prepareStatement(
-                  "SELECT quest_id FROM character_quest WHERE character_id = ? AND state IN"
-                      + " ('ACCEPTED','COMPLETABLE') ORDER BY quest_id"); ) {
-        findCharacterQuest.setLong(1, acceptedQuestsId);
+    try (Connection connection = owner.db.open();
+        PreparedStatement findCharacterQuest =
+            connection.prepareStatement(
+                "SELECT quest_id FROM character_quest WHERE character_id = ? AND state IN"
+                    + " ('ACCEPTED','COMPLETABLE') ORDER BY quest_id"); ) {
+      findCharacterQuest.setLong(1, acceptedQuestsId);
 
-        try (ResultSet currentRows = findCharacterQuest.executeQuery()) {
-          while (currentRows.next()) {
-            entries.add(currentRows.getString(1));
-          }
+      try (ResultSet currentRows = findCharacterQuest.executeQuery()) {
+        while (currentRows.next()) {
+          entries.add(currentRows.getString(1));
         }
       }
-
-      return entries;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb\u5df2\u63a5\u53d6\u4efb\u52a1\u5931\u8d25: " + acceptedQuestsId, failure);
     }
+    return entries;
   }
 
   static boolean giveUp(QuestRuntimeDao owner, long giveUpId, String giveUpKey) {

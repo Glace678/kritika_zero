@@ -140,28 +140,25 @@ public final class ClassSkillDao {
   private List<String> defaultQuickSlotSkills(String defaultQuickSlotSkillsKey) {
     ArrayList entries = new ArrayList();
 
-    try {
-      ArrayList currentEntries;
-      try (Connection connection = this.db.open();
-          PreparedStatement findPromotionDefaultQuickSlot =
-              connection.prepareStatement(
-                  "SELECT skill_id FROM promotion_default_quick_slot WHERE class_id=? ORDER"
-                      + " BY slot"); ) {
-        findPromotionDefaultQuickSlot.setString(1, defaultQuickSlotSkillsKey);
+    ArrayList currentEntries;
+    try (Connection connection = this.db.open();
+        PreparedStatement findPromotionDefaultQuickSlot =
+            connection.prepareStatement(
+                "SELECT skill_id FROM promotion_default_quick_slot WHERE class_id=? ORDER"
+                    + " BY slot"); ) {
+      findPromotionDefaultQuickSlot.setString(1, defaultQuickSlotSkillsKey);
 
-        try (ResultSet rows = findPromotionDefaultQuickSlot.executeQuery()) {
-          while (rows.next()) {
-            entries.add(rows.getString(1));
-          }
+      try (ResultSet rows = findPromotionDefaultQuickSlot.executeQuery()) {
+        while (rows.next()) {
+          entries.add(rows.getString(1));
         }
-
-        currentEntries = entries;
       }
 
-      return currentEntries;
+      currentEntries = entries;
     } catch (Exception failure) {
       throw new IllegalStateException("Read default quick slots failed", failure);
     }
+    return currentEntries;
   }
 
   private static void initializeMissingDefaultSlots(

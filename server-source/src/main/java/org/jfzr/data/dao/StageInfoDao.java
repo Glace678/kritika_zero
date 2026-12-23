@@ -282,42 +282,39 @@ public final class StageInfoDao {
       var target = StagePortals.destination(stage, inputDestinationKey, localDestinationKey, incoming);
       return target == null ? null : new Destination(target.stage(), target.sector(), target.gate());
     }
-    try {
-      StageInfoDao.Destination currentDestination;
-      try (Connection connection = this.db.open();
-          PreparedStatement findWarpGate =
-              connection.prepareStatement(
-                  "SELECT target.StageId,target.SectorId,target.WarpGateId FROM WarpGate origin JOIN WarpGateLinkInfo link ON origin._parent_table='WarpGateLinkInfo' AND origin._parent_row_id=CAST(link.row_id AS TEXT) JOIN StageInfo owner ON link._parent_table='StageInfo' AND link._parent_row_id=CAST(owner.row_id AS TEXT) JOIN WarpGate target ON target._parent_table='WarpGateLinkInfo' AND target._parent_row_id=origin._parent_row_id AND target.row_id<>origin.row_id WHERE owner.Id=? AND origin.StageId=? AND origin.SectorId=? AND origin.WarpGateId=? ORDER BY link.row_id,target.row_id"); ) {
-        findWarpGate.setString(1, destinationKey);
-        findWarpGate.setString(2, destinationKey);
-        findWarpGate.setString(3, inputDestinationKey);
-        findWarpGate.setString(4, localDestinationKey);
+    StageInfoDao.Destination currentDestination;
+    try (Connection connection = this.db.open();
+        PreparedStatement findWarpGate =
+            connection.prepareStatement(
+                "SELECT target.StageId,target.SectorId,target.WarpGateId FROM WarpGate origin JOIN WarpGateLinkInfo link ON origin._parent_table='WarpGateLinkInfo' AND origin._parent_row_id=CAST(link.row_id AS TEXT) JOIN StageInfo owner ON link._parent_table='StageInfo' AND link._parent_row_id=CAST(owner.row_id AS TEXT) JOIN WarpGate target ON target._parent_table='WarpGateLinkInfo' AND target._parent_row_id=origin._parent_row_id AND target.row_id<>origin.row_id WHERE owner.Id=? AND origin.StageId=? AND origin.SectorId=? AND origin.WarpGateId=? ORDER BY link.row_id,target.row_id"); ) {
+      findWarpGate.setString(1, destinationKey);
+      findWarpGate.setString(2, destinationKey);
+      findWarpGate.setString(3, inputDestinationKey);
+      findWarpGate.setString(4, localDestinationKey);
 
-        try (ResultSet rows = findWarpGate.executeQuery()) {
-          if (!rows.next()) {
-            return null;
-          }
-
-          StageInfoDao.Destination localDestination =
-              new StageInfoDao.Destination(rows.getString(1), rows.getString(2), rows.getString(3));
-          if (rows.next()) {
-            throw new IllegalStateException(
-                "Ambiguous portal link: "
-                    + destinationKey
-                    + "/"
-                    + inputDestinationKey
-                    + "/"
-                    + localDestinationKey);
-          }
-
-          currentDestination = localDestination;
+      try (ResultSet rows = findWarpGate.executeQuery()) {
+        if (!rows.next()) {
+          return null;
         }
-      }
 
-      return currentDestination;
+        StageInfoDao.Destination localDestination =
+            new StageInfoDao.Destination(rows.getString(1), rows.getString(2), rows.getString(3));
+        if (rows.next()) {
+          throw new IllegalStateException(
+              "Ambiguous portal link: "
+                  + destinationKey
+                  + "/"
+                  + inputDestinationKey
+                  + "/"
+                  + localDestinationKey);
+        }
+
+        currentDestination = localDestination;
+      }
     } catch (Exception failure) {
       throw new IllegalStateException("Read portal link failed", failure);
     }
+    return currentDestination;
   }
 
   /** Called only after trusted startup import, before live room dispatch. */

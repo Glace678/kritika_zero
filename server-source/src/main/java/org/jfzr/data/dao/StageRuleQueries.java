@@ -17,23 +17,20 @@ final class StageRuleQueries {
   StageRuleQueries(Database db) { this.db = db; }
 
   String stageByRowId(long inputDb) {
-    try {
-      String text;
-      try (Connection connection = this.db.open();
-          PreparedStatement findStageInfo =
-              connection.prepareStatement("SELECT Id FROM StageInfo WHERE row_id=?"); ) {
-        findStageInfo.setLong(1, inputDb);
+    String text;
+    try (Connection connection = this.db.open();
+        PreparedStatement findStageInfo =
+            connection.prepareStatement("SELECT Id FROM StageInfo WHERE row_id=?"); ) {
+      findStageInfo.setLong(1, inputDb);
 
-        try (ResultSet rows = findStageInfo.executeQuery()) {
-          text = rows.next() ? rows.getString(1) : null;
-        }
+      try (ResultSet rows = findStageInfo.executeQuery()) {
+        text = rows.next() ? rows.getString(1) : null;
       }
-
-      return text;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u67e5 StageInfo.row_id=" + inputDb + " \u5931\u8d25", failure);
     }
+    return text;
   }
 
   int stageLevel(String stageLevelKey) {
@@ -163,30 +160,27 @@ final class StageRuleQueries {
   int[] sequence(String sequenceKey) {
     ArrayList<Integer> entries = new ArrayList<>();
 
-    try {
-      int[] numbers;
-      try (Connection connection = this.db.open();
-          PreparedStatement findProtocolFrameSequence =
-              connection.prepareStatement(
-                  "SELECT frame_index FROM protocol_frame_sequence WHERE name=? ORDER BY ordinal"); ) {
-        findProtocolFrameSequence.setString(1, sequenceKey);
+    int[] numbers;
+    try (Connection connection = this.db.open();
+        PreparedStatement findProtocolFrameSequence =
+            connection.prepareStatement(
+                "SELECT frame_index FROM protocol_frame_sequence WHERE name=? ORDER BY ordinal"); ) {
+      findProtocolFrameSequence.setString(1, sequenceKey);
 
-        try (ResultSet rows = findProtocolFrameSequence.executeQuery()) {
-          while (rows.next()) {
-            entries.add(rows.getInt(1));
-          }
+      try (ResultSet rows = findProtocolFrameSequence.executeQuery()) {
+        while (rows.next()) {
+          entries.add(rows.getInt(1));
         }
-
-        if (entries.isEmpty()) {
-          throw new IllegalStateException("Missing frame sequence: " + sequenceKey);
-        }
-
-        numbers = entries.stream().mapToInt(Integer::intValue).toArray();
       }
 
-      return numbers;
+      if (entries.isEmpty()) {
+        throw new IllegalStateException("Missing frame sequence: " + sequenceKey);
+      }
+
+      numbers = entries.stream().mapToInt(Integer::intValue).toArray();
     } catch (Exception failure) {
       throw new IllegalStateException("Read frame sequence failed", failure);
     }
+    return numbers;
   }
 }

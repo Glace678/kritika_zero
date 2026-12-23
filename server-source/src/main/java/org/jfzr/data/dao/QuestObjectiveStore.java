@@ -22,29 +22,26 @@ final class QuestObjectiveStore {
       return owner.popNpcCache.computeIfAbsent(
           npcForPopInfoKey + ":" + inputNpcForPopInfoKey + ":" + npcForPopInfoIndex,
           localNpcForPopInfoKey -> {
-            try {
-              String text;
-              try (Connection connection = owner.db.open();
-                  PreparedStatement findPopInfo =
-                      connection.prepareStatement(
-                          "SELECT p.NpcId FROM PopInfo p JOIN Sector s ON p._parent_table='Sector'"
-                              + " AND p._parent_row_id=CAST(s.row_id AS TEXT) JOIN StageInfo t ON"
-                              + " s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS"
-                              + " TEXT) WHERE t.Id=? AND s.Id=? AND CAST(p._ordinal AS INTEGER)=?"
-                              + " ORDER BY t.row_id,s.row_id,p.row_id LIMIT 1"); ) {
-                findPopInfo.setString(1, npcForPopInfoKey);
-                findPopInfo.setString(2, inputNpcForPopInfoKey);
-                findPopInfo.setInt(3, npcForPopInfoIndex);
+            String text;
+            try (Connection connection = owner.db.open();
+                PreparedStatement findPopInfo =
+                    connection.prepareStatement(
+                        "SELECT p.NpcId FROM PopInfo p JOIN Sector s ON p._parent_table='Sector'"
+                            + " AND p._parent_row_id=CAST(s.row_id AS TEXT) JOIN StageInfo t ON"
+                            + " s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS"
+                            + " TEXT) WHERE t.Id=? AND s.Id=? AND CAST(p._ordinal AS INTEGER)=?"
+                            + " ORDER BY t.row_id,s.row_id,p.row_id LIMIT 1"); ) {
+              findPopInfo.setString(1, npcForPopInfoKey);
+              findPopInfo.setString(2, inputNpcForPopInfoKey);
+              findPopInfo.setInt(3, npcForPopInfoIndex);
 
-                try (ResultSet currentRows = findPopInfo.executeQuery()) {
-                  text = currentRows.next() ? currentRows.getString(1) : null;
-                }
+              try (ResultSet currentRows = findPopInfo.executeQuery()) {
+                text = currentRows.next() ? currentRows.getString(1) : null;
               }
-
-              return text;
             } catch (Exception failure) {
               throw new IllegalStateException("Resolve quest NPC failed", failure);
             }
+            return text;
           });
     } else {
       return null;

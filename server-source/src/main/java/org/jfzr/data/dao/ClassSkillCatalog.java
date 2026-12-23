@@ -29,32 +29,29 @@ final class ClassSkillCatalog {
 
     ArrayList entries = new ArrayList();
 
-    try {
-      try (Connection connection = this.db.open();
-          PreparedStatement findClassSkill =
-              connection.prepareStatement(
-                  "SELECT class_code, skill_id, skill_hash, source, sort_idx FROM class_skill"
-                      + " WHERE class_code = ? ORDER BY source, sort_idx"); ) {
-        findClassSkill.setString(1, listByClassKey);
+    try (Connection connection = this.db.open();
+        PreparedStatement findClassSkill =
+            connection.prepareStatement(
+                "SELECT class_code, skill_id, skill_hash, source, sort_idx FROM class_skill"
+                    + " WHERE class_code = ? ORDER BY source, sort_idx"); ) {
+      findClassSkill.setString(1, listByClassKey);
 
-        try (ResultSet rows = findClassSkill.executeQuery()) {
-          while (rows.next()) {
-            entries.add(
-                new ClassSkillDao.Skill(
-                    rows.getString(1),
-                    rows.getString(2),
-                    parseHash(rows.getString(3)),
-                    rows.getString(4),
-                    rows.getInt(5)));
-          }
+      try (ResultSet rows = findClassSkill.executeQuery()) {
+        while (rows.next()) {
+          entries.add(
+              new ClassSkillDao.Skill(
+                  rows.getString(1),
+                  rows.getString(2),
+                  parseHash(rows.getString(3)),
+                  rows.getString(4),
+                  rows.getInt(5)));
         }
       }
-
-      return entries;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb\u804c\u4e1a\u6280\u80fd\u5931\u8d25: " + listByClassKey, failure);
     }
+    return entries;
   }
 
   List<ClassSkillDao.Skill> listDefaults(String listDefaultsKey) {
@@ -72,25 +69,22 @@ final class ClassSkillCatalog {
   Map<String, List<String>> defaultSkillNamesByClass() {
     LinkedHashMap<String, List<String>> orderedLookup = new LinkedHashMap<>();
 
-    try {
-      try (Connection connection = this.db.open();
-          PreparedStatement findClassSkill =
-              connection.prepareStatement(
-                  "SELECT class_code, skill_id FROM class_skill WHERE source = 'default' ORDER BY"
-                      + " class_code, sort_idx");
-          ResultSet rows = findClassSkill.executeQuery(); ) {
-        while (rows.next()) {
-          orderedLookup
-              .computeIfAbsent(rows.getString(1), defaultSkillNamesByClassKey -> new ArrayList<>())
-              .add(rows.getString(2));
-        }
+    try (Connection connection = this.db.open();
+        PreparedStatement findClassSkill =
+            connection.prepareStatement(
+                "SELECT class_code, skill_id FROM class_skill WHERE source = 'default' ORDER BY"
+                    + " class_code, sort_idx");
+        ResultSet rows = findClassSkill.executeQuery(); ) {
+      while (rows.next()) {
+        orderedLookup
+            .computeIfAbsent(rows.getString(1), defaultSkillNamesByClassKey -> new ArrayList<>())
+            .add(rows.getString(2));
       }
-
-      return orderedLookup;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb\u804c\u4e1a\u521d\u59cb\u6280\u80fd\u5931\u8d25", failure);
     }
+    return orderedLookup;
   }
 
   String findSpecial(String findSpecialKey, String inputFindSpecialKey) {
@@ -162,30 +156,27 @@ final class ClassSkillCatalog {
 
     ArrayList entries = new ArrayList();
 
-    try {
-      try (Connection connection = this.db.open();
-          PreparedStatement findSkill =
-              connection.prepareStatement(
-                  "SELECT DISTINCT Id FROM Skill WHERE ( OwnerClassType = ? OR ('|' ||"
-                      + " UsableClassTypeList || '|' LIKE '%|' || ? || '|%') ) AND"
-                      + " CAST(SkillDetailInfo_MinLevelToLearn AS INTEGER) <= ? ORDER BY"
-                      + " CAST(SkillDetailInfo_MinLevelToLearn AS INTEGER), Id"); ) {
-        findSkill.setString(1, initialSkillIdsKey);
-        findSkill.setString(2, initialSkillIdsKey);
-        findSkill.setInt(3, initialSkillIdsIndex);
+    try (Connection connection = this.db.open();
+        PreparedStatement findSkill =
+            connection.prepareStatement(
+                "SELECT DISTINCT Id FROM Skill WHERE ( OwnerClassType = ? OR ('|' ||"
+                    + " UsableClassTypeList || '|' LIKE '%|' || ? || '|%') ) AND"
+                    + " CAST(SkillDetailInfo_MinLevelToLearn AS INTEGER) <= ? ORDER BY"
+                    + " CAST(SkillDetailInfo_MinLevelToLearn AS INTEGER), Id"); ) {
+      findSkill.setString(1, initialSkillIdsKey);
+      findSkill.setString(2, initialSkillIdsKey);
+      findSkill.setInt(3, initialSkillIdsIndex);
 
-        try (ResultSet rows = findSkill.executeQuery()) {
-          while (rows.next()) {
-            entries.add(rows.getString(1));
-          }
+      try (ResultSet rows = findSkill.executeQuery()) {
+        while (rows.next()) {
+          entries.add(rows.getString(1));
         }
       }
-
-      return entries;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb\u521d\u59cb\u6280\u80fd\u5931\u8d25: " + initialSkillIdsKey, failure);
     }
+    return entries;
   }
 
   String findSpecialFromSkillTable(String classId, String kind) {
@@ -221,29 +212,26 @@ final class ClassSkillCatalog {
 
     ArrayList entries = new ArrayList();
 
-    try {
-      try (Connection connection = this.db.open();
-          PreparedStatement findSkill =
-              connection.prepareStatement(
-                  "SELECT DISTINCT Id FROM Skill WHERE OwnerClassType IS NOT NULL AND ( '|' ||"
-                      + " UsableClassTypeList || '|' LIKE '%|' || ? || '|%' ) AND"
-                      + " CAST(SkillDetailInfo_MinLevelToLearn AS INTEGER) <= ? AND"
-                      + " lower(IsCatalapisSkill) = 'true' ORDER BY OwnerClassType, Id"); ) {
-        findSkill.setString(1, slotSkillIdsKey);
-        findSkill.setInt(2, slotSkillIdsIndex);
+    try (Connection connection = this.db.open();
+        PreparedStatement findSkill =
+            connection.prepareStatement(
+                "SELECT DISTINCT Id FROM Skill WHERE OwnerClassType IS NOT NULL AND ( '|' ||"
+                    + " UsableClassTypeList || '|' LIKE '%|' || ? || '|%' ) AND"
+                    + " CAST(SkillDetailInfo_MinLevelToLearn AS INTEGER) <= ? AND"
+                    + " lower(IsCatalapisSkill) = 'true' ORDER BY OwnerClassType, Id"); ) {
+      findSkill.setString(1, slotSkillIdsKey);
+      findSkill.setInt(2, slotSkillIdsIndex);
 
-        try (ResultSet rows = findSkill.executeQuery()) {
-          while (rows.next()) {
-            entries.add(rows.getString(1));
-          }
+      try (ResultSet rows = findSkill.executeQuery()) {
+        while (rows.next()) {
+          entries.add(rows.getString(1));
         }
       }
-
-      return entries;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb\u69fd\u4f4d\u6280\u80fd\u5931\u8d25: " + slotSkillIdsKey, failure);
     }
+    return entries;
   }
 
   static boolean isSystemSkill(String key) {
@@ -312,23 +300,20 @@ final class ClassSkillCatalog {
 
     textBuilder.append(')');
 
-    try {
-      try (Connection connection = this.db.open();
-          PreparedStatement statement = connection.prepareStatement(textBuilder.toString()); ) {
-        for (int currentIndex = 0; currentIndex < entries.size(); currentIndex++) {
-          statement.setString(currentIndex + 1, (String) entries.get(currentIndex));
-        }
-
-        try (ResultSet rows = statement.executeQuery()) {
-          while (rows.next()) {
-            lookup.put(rows.getString(1), rows.getString(2));
-          }
-        }
+    try (Connection connection = this.db.open();
+        PreparedStatement statement = connection.prepareStatement(textBuilder.toString()); ) {
+      for (int currentIndex = 0; currentIndex < entries.size(); currentIndex++) {
+        statement.setString(currentIndex + 1, (String) entries.get(currentIndex));
       }
 
-      return lookup;
+      try (ResultSet rows = statement.executeQuery()) {
+        while (rows.next()) {
+          lookup.put(rows.getString(1), rows.getString(2));
+        }
+      }
     } catch (Exception failure) {
       throw new IllegalStateException("\u8bfb\u6280\u80fd\u7c7b\u578b\u5931\u8d25", failure);
     }
+    return lookup;
   }
 }

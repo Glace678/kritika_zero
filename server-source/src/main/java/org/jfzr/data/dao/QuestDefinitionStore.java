@@ -72,38 +72,35 @@ final class QuestDefinitionStore {
 
   static QuestDao.Def definition(QuestDao owner, String definitionKey) {
     if (definitionKey != null && !definitionKey.isBlank()) {
-      try {
-        QuestDao.Def def;
-        try (Connection connection = owner.db.open();
-            PreparedStatement findQuest =
-                connection.prepareStatement(
-                    "SELECT Id, AcceptNpc, CompleteNpc, StageIds, row_id, Category,"
-                        + " CompleteCondition_MinimumDifficulty, AcceptCondition_Classes FROM Quest"
-                        + " WHERE Id = ? ORDER BY CASE WHEN src_file='Quest/Quest_CN.xml' THEN 0"
-                        + " WHEN src_file='Quest/Quest.xml' THEN 1 ELSE 2 END, row_id LIMIT 1"); ) {
-          findQuest.setString(1, definitionKey);
+      QuestDao.Def def;
+      try (Connection connection = owner.db.open();
+          PreparedStatement findQuest =
+              connection.prepareStatement(
+                  "SELECT Id, AcceptNpc, CompleteNpc, StageIds, row_id, Category,"
+                      + " CompleteCondition_MinimumDifficulty, AcceptCondition_Classes FROM Quest"
+                      + " WHERE Id = ? ORDER BY CASE WHEN src_file='Quest/Quest_CN.xml' THEN 0"
+                      + " WHEN src_file='Quest/Quest.xml' THEN 1 ELSE 2 END, row_id LIMIT 1"); ) {
+        findQuest.setString(1, definitionKey);
 
-          try (ResultSet currentRows = findQuest.executeQuery()) {
-            def =
-                currentRows.next()
-                    ? new QuestDao.Def(
-                        currentRows.getString(1),
-                        currentRows.getString(2),
-                        currentRows.getString(3),
-                        currentRows.getString(4),
-                        currentRows.getLong(5),
-                        currentRows.getString(6),
-                        currentRows.getString(7),
-                        currentRows.getString(8))
-                    : null;
-          }
+        try (ResultSet currentRows = findQuest.executeQuery()) {
+          def =
+              currentRows.next()
+                  ? new QuestDao.Def(
+                      currentRows.getString(1),
+                      currentRows.getString(2),
+                      currentRows.getString(3),
+                      currentRows.getString(4),
+                      currentRows.getLong(5),
+                      currentRows.getString(6),
+                      currentRows.getString(7),
+                      currentRows.getString(8))
+                  : null;
         }
-
-        return def;
       } catch (Exception failure) {
         throw new IllegalStateException(
             "\u67e5 Quest \u5b9a\u4e49\u5931\u8d25: " + definitionKey, failure);
       }
+      return def;
     } else {
       return null;
     }
@@ -118,69 +115,60 @@ final class QuestDefinitionStore {
                 : "")
             + " ORDER BY CAST(IFNULL(t._ordinal,'0') AS INTEGER), t.row_id LIMIT 1";
 
-    try {
-      String currentText;
-      try (Connection connection = owner.db.open();
-          PreparedStatement currentStatement = connection.prepareStatement(text); ) {
-        if (firstMainQuestIdKey != null && !firstMainQuestIdKey.isBlank()) {
-          currentStatement.setString(1, firstMainQuestIdKey);
-        }
-
-        try (ResultSet currentRows = currentStatement.executeQuery()) {
-          currentText = currentRows.next() ? currentRows.getString(1) : null;
-        }
+    String currentText;
+    try (Connection connection = owner.db.open();
+        PreparedStatement currentStatement = connection.prepareStatement(text); ) {
+      if (firstMainQuestIdKey != null && !firstMainQuestIdKey.isBlank()) {
+        currentStatement.setString(1, firstMainQuestIdKey);
       }
 
-      return currentText;
+      try (ResultSet currentRows = currentStatement.executeQuery()) {
+        currentText = currentRows.next() ? currentRows.getString(1) : null;
+      }
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u67e5\u9996\u4e2a\u4e3b\u7ebf\u4efb\u52a1\u5931\u8d25: " + firstMainQuestIdKey,
           failure);
     }
+    return currentText;
   }
 
   static String managedMainQuestId(QuestDao owner, long managedMainQuestIdId) {
-    try {
-      String text;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findCharacterQuest =
-              connection.prepareStatement(
-                  "SELECT cq.quest_id FROM character_quest cq JOIN Quest q ON q.Id=cq.quest_id"
-                      + " WHERE cq.character_id=? AND cq.state IN ('ACCEPTED','COMPLETABLE') AND"
-                      + " q.Category='MAIN' ORDER BY CASE WHEN q.src_file='Quest/Quest_CN.xml' THEN"
-                      + " 0 WHEN q.src_file='Quest/Quest.xml' THEN 1 ELSE 2 END, q.row_id"
-                      + " LIMIT 1"); ) {
-        findCharacterQuest.setLong(1, managedMainQuestIdId);
+    String text;
+    try (Connection connection = owner.db.open();
+        PreparedStatement findCharacterQuest =
+            connection.prepareStatement(
+                "SELECT cq.quest_id FROM character_quest cq JOIN Quest q ON q.Id=cq.quest_id"
+                    + " WHERE cq.character_id=? AND cq.state IN ('ACCEPTED','COMPLETABLE') AND"
+                    + " q.Category='MAIN' ORDER BY CASE WHEN q.src_file='Quest/Quest_CN.xml' THEN"
+                    + " 0 WHEN q.src_file='Quest/Quest.xml' THEN 1 ELSE 2 END, q.row_id"
+                    + " LIMIT 1"); ) {
+      findCharacterQuest.setLong(1, managedMainQuestIdId);
 
-        try (ResultSet currentRows = findCharacterQuest.executeQuery()) {
-          text = currentRows.next() ? currentRows.getString(1) : null;
-        }
+      try (ResultSet currentRows = findCharacterQuest.executeQuery()) {
+        text = currentRows.next() ? currentRows.getString(1) : null;
       }
-
-      return text;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u67e5\u53d7\u7ba1\u63a7\u4e3b\u7ebf\u5931\u8d25: " + managedMainQuestIdId, failure);
     }
+    return text;
   }
 
   static List<String> allQuestIds(QuestDao owner) {
     ArrayList entries = new ArrayList();
 
-    try {
-      try (Connection connection = owner.db.open();
-          PreparedStatement findQuest =
-              connection.prepareStatement("SELECT DISTINCT Id FROM Quest ORDER BY Id");
-          ResultSet currentRows = findQuest.executeQuery(); ) {
-        while (currentRows.next()) {
-          entries.add(currentRows.getString(1));
-        }
+    try (Connection connection = owner.db.open();
+        PreparedStatement findQuest =
+            connection.prepareStatement("SELECT DISTINCT Id FROM Quest ORDER BY Id");
+        ResultSet currentRows = findQuest.executeQuery(); ) {
+      while (currentRows.next()) {
+        entries.add(currentRows.getString(1));
       }
-
-      return entries;
     } catch (Exception failure) {
       throw new IllegalStateException("\u8bfb Quest \u5168\u8868 id \u5931\u8d25", failure);
     }
+    return entries;
   }
 
   static List<String> questsPrecedingOf(QuestDao owner, String questsPrecedingOfKey) {
@@ -189,27 +177,24 @@ final class QuestDefinitionStore {
       return entries;
     }
 
-    try {
-      try (Connection connection = owner.db.open();
-          PreparedStatement findQuest =
-              connection.prepareStatement(
-                  "SELECT Id FROM Quest WHERE IFNULL(AcceptCondition_PrecedingQuests,'') LIKE ?"
-                      + " ORDER BY row_id"); ) {
-        findQuest.setString(1, "%" + questsPrecedingOfKey + "%");
+    try (Connection connection = owner.db.open();
+        PreparedStatement findQuest =
+            connection.prepareStatement(
+                "SELECT Id FROM Quest WHERE IFNULL(AcceptCondition_PrecedingQuests,'') LIKE ?"
+                    + " ORDER BY row_id"); ) {
+      findQuest.setString(1, "%" + questsPrecedingOfKey + "%");
 
-        try (ResultSet currentRows = findQuest.executeQuery()) {
-          while (currentRows.next()) {
-            entries.add(currentRows.getString(1));
-          }
+      try (ResultSet currentRows = findQuest.executeQuery()) {
+        while (currentRows.next()) {
+          entries.add(currentRows.getString(1));
         }
       }
-
-      return entries;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb\u524d\u7f6e\u5173\u8054\u4efb\u52a1\u5931\u8d25: " + questsPrecedingOfKey,
           failure);
     }
+    return entries;
   }
 
   static QuestDao.AcceptCondition acceptCondition(QuestDao owner, String acceptConditionKey) {
@@ -240,25 +225,21 @@ final class QuestDefinitionStore {
 
   static QuestDao.Segment frameSegment(QuestDao owner, String frameSegmentKey, String inputFrameSegmentKey) {
     if (frameSegmentKey != null && !frameSegmentKey.isBlank() && inputFrameSegmentKey != null) {
-      try {
-        QuestDao.Segment segment;
-        try (Connection connection = owner.db.open();
-            PreparedStatement findQuestFrameSegment =
-                connection.prepareStatement(
-                    "SELECT frame_lo, frame_hi FROM quest_frame_segment WHERE quest_id = ? AND kind"
-                        + " = ?"); ) {
-          findQuestFrameSegment.setString(1, frameSegmentKey);
-          findQuestFrameSegment.setString(2, inputFrameSegmentKey);
+      QuestDao.Segment segment;
+      try (Connection connection = owner.db.open();
+          PreparedStatement findQuestFrameSegment =
+              connection.prepareStatement(
+                  "SELECT frame_lo, frame_hi FROM quest_frame_segment WHERE quest_id = ? AND kind"
+                      + " = ?"); ) {
+        findQuestFrameSegment.setString(1, frameSegmentKey);
+        findQuestFrameSegment.setString(2, inputFrameSegmentKey);
 
-          try (ResultSet currentRows = findQuestFrameSegment.executeQuery()) {
-            segment =
-                currentRows.next()
-                    ? new QuestDao.Segment(currentRows.getInt(1), currentRows.getInt(2))
-                    : null;
-          }
+        try (ResultSet currentRows = findQuestFrameSegment.executeQuery()) {
+          segment =
+              currentRows.next()
+                  ? new QuestDao.Segment(currentRows.getInt(1), currentRows.getInt(2))
+                  : null;
         }
-
-        return segment;
       } catch (Exception failure) {
         throw new IllegalStateException(
             "\u8bfb quest_frame_segment \u5931\u8d25: "
@@ -267,6 +248,7 @@ final class QuestDefinitionStore {
                 + inputFrameSegmentKey,
             failure);
       }
+      return segment;
     } else {
       return null;
     }

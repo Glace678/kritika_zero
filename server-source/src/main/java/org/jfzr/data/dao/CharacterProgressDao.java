@@ -22,39 +22,36 @@ public final class CharacterProgressDao {
   }
 
   public CharacterProgressDao.Progress find(long findId) {
-    try {
-      CharacterProgressDao.Progress currentProgress;
-      try (Connection connection = this.db.open();
-          PreparedStatement findCharacterProgress =
-              connection.prepareStatement(
-                  "SELECT character_id, enter_count, first_enter_at, tutorial_done, tutorial_stage,"
-                      + " current_village, pending_guides, last_enter_at, tutorial_end_at FROM"
-                      + " character_progress WHERE character_id = ?"); ) {
-        findCharacterProgress.setLong(1, findId);
+    CharacterProgressDao.Progress currentProgress;
+    try (Connection connection = this.db.open();
+        PreparedStatement findCharacterProgress =
+            connection.prepareStatement(
+                "SELECT character_id, enter_count, first_enter_at, tutorial_done, tutorial_stage,"
+                    + " current_village, pending_guides, last_enter_at, tutorial_end_at FROM"
+                    + " character_progress WHERE character_id = ?"); ) {
+      findCharacterProgress.setLong(1, findId);
 
-        try (ResultSet rows = findCharacterProgress.executeQuery()) {
-          if (!rows.next()) {
-            return null;
-          }
-
-          currentProgress =
-              new CharacterProgressDao.Progress(
-                  rows.getLong(1),
-                  rows.getInt(2),
-                  rows.getString(3),
-                  rows.getInt(4) != 0,
-                  rows.getString(5),
-                  rows.getString(6),
-                  rows.getString(7),
-                  rows.getString(8),
-                  rows.getString(9));
+      try (ResultSet rows = findCharacterProgress.executeQuery()) {
+        if (!rows.next()) {
+          return null;
         }
-      }
 
-      return currentProgress;
+        currentProgress =
+            new CharacterProgressDao.Progress(
+                rows.getLong(1),
+                rows.getInt(2),
+                rows.getString(3),
+                rows.getInt(4) != 0,
+                rows.getString(5),
+                rows.getString(6),
+                rows.getString(7),
+                rows.getString(8),
+                rows.getString(9));
+      }
     } catch (Exception failure) {
       throw new IllegalStateException("\u8bfb\u8fdb\u5ea6\u5931\u8d25: " + findId, failure);
     }
+    return currentProgress;
   }
 
   public void touchVillageOnLogin(long touchVillageOnLoginId) {

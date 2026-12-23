@@ -30,28 +30,25 @@ public final class QuickSlotDao {
             (number, entriesKey) ->
                 sortedLookup.put(number, new QuickSlotDao.Entry("SKILL", entriesKey)));
 
-    try {
-      TreeMap currentSortedLookup;
-      try (Connection connection = this.db.open();
-          PreparedStatement findCharacterItemQuickSlot =
-              connection.prepareStatement(
-                  "SELECT slot,item_id FROM character_item_quick_slot WHERE character_id=? AND"
-                      + " skill_tab=0 ORDER BY slot"); ) {
-        findCharacterItemQuickSlot.setLong(1, entriesId);
+    TreeMap currentSortedLookup;
+    try (Connection connection = this.db.open();
+        PreparedStatement findCharacterItemQuickSlot =
+            connection.prepareStatement(
+                "SELECT slot,item_id FROM character_item_quick_slot WHERE character_id=? AND"
+                    + " skill_tab=0 ORDER BY slot"); ) {
+      findCharacterItemQuickSlot.setLong(1, entriesId);
 
-        try (ResultSet rows = findCharacterItemQuickSlot.executeQuery()) {
-          while (rows.next()) {
-            sortedLookup.put(rows.getInt(1), new QuickSlotDao.Entry("ITEM", rows.getString(2)));
-          }
+      try (ResultSet rows = findCharacterItemQuickSlot.executeQuery()) {
+        while (rows.next()) {
+          sortedLookup.put(rows.getInt(1), new QuickSlotDao.Entry("ITEM", rows.getString(2)));
         }
-
-        currentSortedLookup = sortedLookup;
       }
 
-      return currentSortedLookup;
+      currentSortedLookup = sortedLookup;
     } catch (Exception failure) {
       throw new IllegalStateException("Read item quick slots failed", failure);
     }
+    return currentSortedLookup;
   }
 
   public void set(long setId, int setIndex, int inputSetIndex, int localSetIndex, String setKey) {

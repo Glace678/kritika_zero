@@ -251,23 +251,20 @@ public final class StageLicenseDao {
   }
 
   public String difficulty(int difficultyIndex) {
-    try {
-      String text;
-      try (Connection connection = this.database.open();
-          PreparedStatement findStageDifficultyEnum =
-              connection.prepareStatement(
-                  "SELECT name FROM stage_difficulty_enum WHERE wire_value=?"); ) {
-        findStageDifficultyEnum.setInt(1, difficultyIndex);
+    String text;
+    try (Connection connection = this.database.open();
+        PreparedStatement findStageDifficultyEnum =
+            connection.prepareStatement(
+                "SELECT name FROM stage_difficulty_enum WHERE wire_value=?"); ) {
+      findStageDifficultyEnum.setInt(1, difficultyIndex);
 
-        try (ResultSet rows = findStageDifficultyEnum.executeQuery()) {
-          text = rows.next() ? rows.getString(1) : null;
-        }
+      try (ResultSet rows = findStageDifficultyEnum.executeQuery()) {
+        text = rows.next() ? rows.getString(1) : null;
       }
-
-      return text;
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Read difficulty enum failed", sqlFailure);
     }
+    return text;
   }
 
   public boolean recordClear(long character, String run, String stage, String difficulty) {
@@ -286,35 +283,32 @@ public final class StageLicenseDao {
   public boolean allowed(long allowedId, String allowedKey, String inputAllowedKey) {
     List<StageLicenseDao.License> licenseList = this.refresh(allowedId);
 
-    try {
-      boolean enabled;
-      try (Connection connection = this.database.open();
-          PreparedStatement findStageDifficultyRule =
-              connection.prepareStatement(
-                  "SELECT e.wire_value FROM stage_difficulty_rule r JOIN stage_difficulty_enum e ON"
-                      + " e.name=r.difficulty WHERE r.stage_id=? AND r.difficulty=?"); ) {
-        findStageDifficultyRule.setString(1, allowedKey);
-        findStageDifficultyRule.setString(2, inputAllowedKey);
+    boolean enabled;
+    try (Connection connection = this.database.open();
+        PreparedStatement findStageDifficultyRule =
+            connection.prepareStatement(
+                "SELECT e.wire_value FROM stage_difficulty_rule r JOIN stage_difficulty_enum e ON"
+                    + " e.name=r.difficulty WHERE r.stage_id=? AND r.difficulty=?"); ) {
+      findStageDifficultyRule.setString(1, allowedKey);
+      findStageDifficultyRule.setString(2, inputAllowedKey);
 
-        try (ResultSet rows = findStageDifficultyRule.executeQuery()) {
-          if (!rows.next()) {
-            return false;
-          }
-
-          int number = rows.getInt(1);
-          enabled =
-              licenseList.stream()
-                  .anyMatch(
-                      inputLicense ->
-                          inputLicense.stageId().equals(allowedKey)
-                              && inputLicense.wire() >= number);
+      try (ResultSet rows = findStageDifficultyRule.executeQuery()) {
+        if (!rows.next()) {
+          return false;
         }
-      }
 
-      return enabled;
+        int number = rows.getInt(1);
+        enabled =
+            licenseList.stream()
+                .anyMatch(
+                    inputLicense ->
+                        inputLicense.stageId().equals(allowedKey)
+                            && inputLicense.wire() >= number);
+      }
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Validate stage license failed", sqlFailure);
     }
+    return enabled;
   }
 
   public void recordEntry(

@@ -321,28 +321,25 @@ public final class QuestAuxiliaryDao {
   }
 
   public Map<String, Long> statuses(long statusesId) {
-    try {
-      Map lookup;
-      try (Connection connection = this.db.open();
-          PreparedStatement findCharacterQuestPermanentStat =
-              connection.prepareStatement(
-                  "SELECT status_key,value FROM character_quest_permanent_stat WHERE character_id=?"); ) {
-        findCharacterQuestPermanentStat.setLong(1, statusesId);
-        TreeMap sortedLookup = new TreeMap();
+    Map lookup;
+    try (Connection connection = this.db.open();
+        PreparedStatement findCharacterQuestPermanentStat =
+            connection.prepareStatement(
+                "SELECT status_key,value FROM character_quest_permanent_stat WHERE character_id=?"); ) {
+      findCharacterQuestPermanentStat.setLong(1, statusesId);
+      TreeMap sortedLookup = new TreeMap();
 
-        try (ResultSet rows = findCharacterQuestPermanentStat.executeQuery()) {
-          while (rows.next()) {
-            sortedLookup.put(rows.getString(1), rows.getLong(2));
-          }
+      try (ResultSet rows = findCharacterQuestPermanentStat.executeQuery()) {
+        while (rows.next()) {
+          sortedLookup.put(rows.getString(1), rows.getLong(2));
         }
-
-        lookup = Map.copyOf(sortedLookup);
       }
 
-      return lookup;
+      lookup = Map.copyOf(sortedLookup);
     } catch (Exception failure) {
       throw new IllegalStateException("Read permanent quest stats failed", failure);
     }
+    return lookup;
   }
 
   public Map<String, Integer> unlocked(long unlockedId) {
