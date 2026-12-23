@@ -8,7 +8,6 @@ import java.nio.*;
 import java.nio.file.*;
 import java.sql.*;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
@@ -47,7 +46,6 @@ public final class SkillCast {
   }
 
   private long castSequence;
-  private static final Map<Path, Map<Integer, Definition>> CATALOG = new ConcurrentHashMap<>();
   private final Map<String, Long> ready = new HashMap<>();
   private double lastMp = Double.NaN;
   private int manaOwner;
@@ -126,108 +124,11 @@ public final class SkillCast {
   }
 
   static Map<Integer, Definition> load(Path root) {
-
-    return CATALOG.computeIfAbsent(root.toAbsolutePath().normalize(), SkillCast::readSkillCatalog);
-  }
-
-  private static Map<Integer, Definition> readSkillCatalog(Path inputPath) {
-    Map<Integer, Definition> ds = new HashMap<>();
-    Set<Integer> ambiguous = new HashSet<>();
-    try {
-      var manifest = SkillManifest.read(inputPath);
-      for (Path file : manifest.files()) {
-        readSkillFile(file, manifest.required(), ds, ambiguous);
-      }
-    } catch (Exception failure) {
-      throw new IllegalStateException("Cannot load local skill catalog", failure);
-    }
-    ambiguous.forEach(ds::remove);
-    return Map.copyOf(ds);
-  }
-
-  private static void readSkillFile(
-      Path file, boolean required, Map<Integer, Definition> ds, Set<Integer> ambiguous)
-      throws Exception {
-    var lists = CombatXml.children(CombatXml.load(file), "Skills");
-    if (lists.size() > 1 || required && lists.isEmpty()) {
-      throw new IllegalStateException("Unexpected skill list count");
-    }
-    for (Element skills : lists) {
-      for (Element item : CombatXml.children(skills, "item")) {
-        putSkill(item, ds, ambiguous);
-      }
-    }
-  }
-
-  private static void putSkill(Element item, Map<Integer, Definition> ds, Set<Integer> ambiguous) {
-    var kinds = CombatXml.children(item, "SkillType");
-    if (kinds.stream().noneMatch(kind -> "ACTIVE".equals(kind.getAttribute("value")))) {
-      return;
-    }
-    var ids = CombatXml.children(item, "Id");
-    if (kinds.size() != 1 || ids.size() != 1) {
-      for (Element field : ids) {
-        String key = field.getAttribute("value");
-        if (!key.isBlank()) {
-          ambiguous.add(ItemHash.of(key));
-        }
-      }
-      return;
-    }
-    String id = ids.getFirst().getAttribute("value");
-    if (id.isBlank()) {
-      return;
-    }
-    int hash = ItemHash.of(id);
-    Definition parsed = definition(item, id);
-    // Exclude unsupported shapes too, regardless of whether they precede or follow a usable row.
-    if (parsed == null) {
-      ambiguous.add(hash);
-      return;
-    }
-    var before = ds.putIfAbsent(hash, parsed);
-    if (before != null && !before.equals(parsed)) {
-      ambiguous.add(hash);
-    }
-  }
-
-  private static String number(Element fields, String key) {
-    var values = CombatXml.children(fields, key);
-    if (values.size() != 1) {
-      throw new NumberFormatException("Missing or duplicate skill number");
-    }
-    return values.getFirst().getAttribute("value");
+    return RegisteredSkillCatalog.load(root);
   }
 
   static Definition definition(Element item, String id) {
-    var details = CombatXml.children(item, "SkillDetailInfo");
-    if (details.size() != 1 || CombatXml.children(item, "ElementalAttribute").size() > 1
-        || CombatXml.children(item, "PhysicalAttribute").size() > 1) {
-      return null;
-    }
-    Element fields = details.getFirst();
-    try {
-      int count = Integer.parseInt(number(fields, "AttackNum"));
-      int max = Integer.parseInt(number(fields, "MaxLevel"));
-      double power = Double.parseDouble(number(fields, "AttackPowerRate"));
-      double growth = Double.parseDouble(number(fields, "AttackPowerRatePerLevel"));
-      double mp = Double.parseDouble(number(fields, "ConsumeMp"));
-      double cooldown = Double.parseDouble(number(fields, "Cooldown"));
-      if (max < 1 || count < 1 || count > 256 || power <= 0 || growth < 0 || mp < 0 || cooldown < 0
-          || !Double.isFinite(power + growth + mp + cooldown)
-          || !Double.isFinite(power + (max - 1) * growth)
-          || cooldown * 1e9 >= Long.MAX_VALUE) {
-        return null;
-      }
-      return new Definition(
-          id, max, count, power, growth, mp, cooldown,
-          CombatXml.val(item, "ElementalAttribute").toUpperCase(Locale.ROOT),
-          CombatXml.val(item, "PhysicalAttribute").toUpperCase(Locale.ROOT));
-    } catch (NumberFormatException malformed) {
-      org.slf4j.LoggerFactory.getLogger(SkillCast.class)
-          .warn("Omitting nonnumeric or ambiguous active skill: {}", Integer.toUnsignedString(ItemHash.of(id)));
-      return null;
-    }
+    return RegisteredSkillCatalog.definition(item, id);
   }
 
   private static boolean reject(String reason) {
@@ -235,126 +136,6 @@ public final class SkillCast {
       org.slf4j.LoggerFactory.getLogger(SkillCast.class).info("Skill request declined: {}", reason);
     }
     return false;
-  }
-
-  private static final Map<Path, Map<String, List<Double>>> PROJECTILES = new ConcurrentHashMap<>();
-
-  private static List<Path> projectileFiles(Path inputPath, Path dir) throws Exception {
-    Path manifest = inputPath.resolve("Common/Database/ProjectileList.xml");
-    if (Files.isRegularFile(manifest)) {
-      Element list = CombatXml.child(CombatXml.load(manifest), "ProjectileList");
-      List<Path> ordered = new ArrayList<>();
-      Set<Path> seen = new LinkedHashSet<>();
-      for (Element item : CombatXml.children(list, "item")) {
-        if (!"resource".equals(item.getAttribute("type"))) {
-          continue;
-        }
-
-        String raw = item.getAttribute("value");
-        int bar = raw.indexOf('|');
-        String rel = (bar >= 0 ? raw.substring(0, bar) : raw).trim();
-        if (rel.startsWith("/Database/")) {
-          rel = rel.substring("/Database/".length());
-        } else if (rel.startsWith("/")) {
-          rel = rel.substring(1);
-        }
-
-        if (rel.isEmpty()) {
-          continue;
-        }
-
-        Path candidate = inputPath.resolve("Common/Database").resolve(rel).normalize();
-        if (Files.isRegularFile(candidate) && seen.add(candidate)) {
-          ordered.add(candidate);
-        }
-      }
-      if (!ordered.isEmpty()) {
-        return ordered;
-      }
-    }
-    try (var files = Files.walk(dir)) {
-      return files
-          .filter(Files::isRegularFile)
-          .filter(localPath -> localPath.toString().endsWith(".xml"))
-          .sorted()
-          .toList();
-    }
-  }
-
-  private static List<Double> fromXml(Path root, String skill) {
-    var table =
-        PROJECTILES.computeIfAbsent(
-            root.toAbsolutePath().normalize(), SkillCast::readProjectileCatalog);
-    return table.getOrDefault(skill, List.of());
-  }
-
-  private static Map<String, List<Double>> readProjectileCatalog(Path inputPath) {
-    Path dir = inputPath.resolve("Common/Database/Projectile");
-    if (!Files.isDirectory(dir)) {
-      return Map.of();
-    }
-
-    Map<String, List<Double>> all = new HashMap<>();
-    try {
-      for (Path path : projectileFiles(inputPath, dir)) {
-        readProjectileFile(path, all);
-      }
-    } catch (Exception failure) {
-      throw new IllegalStateException("Cannot read configured projectiles", failure);
-    }
-    all.replaceAll((fromXmlKey, entries) -> List.copyOf(entries));
-    return Map.copyOf(all);
-  }
-
-  private static void readProjectileFile(Path path, Map<String, List<Double>> all) {
-    Element doc;
-    try {
-      doc = CombatXml.load(path);
-    } catch (Exception malformed) {
-      org.slf4j.LoggerFactory.getLogger(SkillCast.class)
-          .debug(
-              "Skipping malformed projectile XML {}: {}",
-              path.getFileName(),
-              malformed.getMessage());
-      return;
-    }
-    var items = doc.getElementsByTagName("item");
-    for (int i = 0; i < items.getLength(); i++) {
-      addProjectile((Element) items.item(i), all);
-    }
-  }
-
-  private static void addProjectile(Element currentElement, Map<String, List<Double>> all) {
-    if (!currentElement.getAttribute("type").endsWith("::Projectile")
-        || CombatXml.val(currentElement, "Id").isBlank()) {
-      return;
-    }
-
-    var ids = CombatXml.child(currentElement, "SkillIds");
-    if (ids == null) {
-      return;
-    }
-
-    List<String> matched = new ArrayList<>();
-    if (!ids.getAttribute("value").isBlank()) {
-      matched.add(ids.getAttribute("value"));
-    }
-
-    for (var it : CombatXml.children(ids, "item")) {
-      matched.add(it.getAttribute("value"));
-    }
-
-    double v;
-    try {
-      v = Double.parseDouble(CombatXml.val(currentElement, "AttackPowerRate"));
-    } catch (NumberFormatException unknown) {
-      v = Double.NaN;
-    }
-    for (String id : matched) {
-      if (!id.isBlank()) {
-        all.computeIfAbsent(id, unused -> new ArrayList<>()).add(v);
-      }
-    }
   }
 
   /**
@@ -451,7 +232,8 @@ public final class SkillCast {
     if (coolingDown(definition, now)) {
       return reject("cooldown");
     }
-    List<Double> projectile = new ArrayList<>(fromXml(root, definition.id));
+    List<Double> projectile = new ArrayList<>(
+        RegisteredProjectileCatalog.rates(root).getOrDefault(definition.id, List.of()));
     Learned learned = readLearnedSkill(db, clientSession, definition, projectile, root, launches);
     if (learned == null) {
       return false;
@@ -544,7 +326,8 @@ public final class SkillCast {
       // Explicit projectile XML is authoritative when present. Otherwise, legacy SkillIds may
       // point exclusively to conditional variants, even when their count matches AttackNum.
       if (projectile.isEmpty()) {
-        if (!appendDatabaseProjectiles(connection, definition.id, projectile)) {
+        if (!RegisteredProjectileCatalog.appendLegacyRates(connection, definition.id, projectile)) {
+          reject("missing legacy projectile definitions");
           return null;
         }
         if (launches != null
@@ -559,38 +342,6 @@ public final class SkillCast {
       throw new IllegalStateException("Cannot read learned skill", sqlFailure);
     }
     return new Learned(lv, clock, null);
-  }
-
-  private static boolean appendDatabaseProjectiles(
-      Connection connection, String skillId, List<Double> projectile) throws SQLException {
-    try (PreparedStatement q2 =
-        connection.prepareStatement(
-            "SELECT AttackPowerRate FROM Projectile WHERE SkillIds=? AND AttackPowerRate IS NOT NULL ORDER BY src_file,CAST(_ordinal AS INTEGER),row_id LIMIT 257")) {
-      q2.setString(1, skillId);
-      try (ResultSet rs = q2.executeQuery()) {
-        while (rs.next()) {
-          projectile.add(rs.getDouble(1));
-        }
-      }
-      return true;
-    } catch (SQLException failure) {
-      if (failure.getErrorCode() != org.sqlite.SQLiteErrorCode.SQLITE_ERROR.code
-          || hasLegacyProjectileColumns(connection)) {
-        throw failure;
-      }
-      return reject("missing legacy projectile definitions");
-    }
-  }
-
-  private static boolean hasLegacyProjectileColumns(Connection connection) throws SQLException {
-    try (var check = connection.prepareStatement(
-        """
-        SELECT count(*) FROM pragma_table_info('Projectile')
-        WHERE lower(name) IN ('attackpowerrate','skillids','src_file','_ordinal','row_id')
-        """);
-        var rows = check.executeQuery()) {
-      return rows.next() && rows.getInt(1) == 5;
-    }
   }
 
   private void setTiming(long now, int count, NativeLaunchClock clock) {

@@ -170,9 +170,60 @@ public final class ZenithSkillCatalogRegression {
     Files.write(output, lines.values(), StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW);
   }
 
+  private static Path projectileRoot(Path scratch, String index) throws Exception {
+    Path root = Files.createTempDirectory(scratch, "projectile-");
+    Path folder = Files.createDirectories(root.resolve("Common/Database/Projectile"));
+    String row = "<item type='Example::Projectile'><Id value='fromCatalog'/>"
+        + "<SkillIds value='SampleCast'/><AttackPowerRate value='123'/></item>";
+    Files.writeString(folder.resolve("Registered.xml"), "<allm>" + row + "</allm>");
+    Files.writeString(folder.resolve("Spare.xml"), "<allm>" + row.replace("123", "999") + "</allm>");
+    if (index != null) {
+      Files.writeString(folder.resolveSibling("ProjectileList.xml"), index);
+    }
+    return root;
+  }
+
+  private static void projectileChecks(Path scratch) throws Exception {
+    String open = "<allm><ProjectileList type='array'>";
+    String close = "</ProjectileList></allm>";
+    String entry = "<item type='resource' value='/Database/Projectile/Registered.xml'/>";
+    var single = RegisteredProjectileCatalog.rates(projectileRoot(scratch, open + entry + close));
+    require(single.get("SampleCast").equals(java.util.List.of(123.)), "only registered projectile");
+    var empty = RegisteredProjectileCatalog.rates(projectileRoot(scratch, open + close));
+    require(empty.isEmpty(), "explicit empty projectile manifest scanned unregistered files");
+    var legacy = RegisteredProjectileCatalog.rates(projectileRoot(scratch, null));
+    require(legacy.get("SampleCast").equals(java.util.List.of(123., 999.)), "sorted legacy projectiles");
+    var repeated = RegisteredProjectileCatalog.rates(projectileRoot(scratch, open + entry + entry + close));
+    require(repeated.equals(single), "duplicate registration changed rate order");
+    Path missing = projectileRoot(scratch, open + entry.replace("Registered.xml", "Absent.xml") + close);
+    try {
+      RegisteredProjectileCatalog.rates(missing);
+      throw new AssertionError("missing declared projectile accepted");
+    } catch (IllegalStateException problem) {
+      require(problem.getCause() instanceof java.io.IOException, "registered missing source");
+    }
+    cases += 5;
+  }
+
+  private static void exportProjectileRates(Path root, Path output) throws Exception {
+    var rates = new TreeMap<>(RegisteredProjectileCatalog.rates(root));
+    try (var writer = Files.newBufferedWriter(output, StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW)) {
+      for (var entry : rates.entrySet()) {
+        for (double rate : entry.getValue()) {
+          writer.write(entry.getKey() + "\t" + Long.toHexString(Double.doubleToRawLongBits(rate)));
+          writer.newLine();
+        }
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path root = Path.of(args[0]);
     Path scratch = Path.of(args[1]);
+    if (args.length == 4) {
+      projectileChecks(scratch);
+      exportProjectileRates(root, Path.of(args[3]));
+    }
     encodingChecks();
     duplicateChecks(scratch);
     manifestChecks(scratch);
