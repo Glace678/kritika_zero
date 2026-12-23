@@ -187,10 +187,45 @@ public final class PhaseFLifeGmRegression {
     var m1 = P12FriendMentorService.recordMilestone(dao, applyId, 60);
     check(m1.milestonePoints() == 60 && !P12FriendMentorService.claimGraduation(dao, applyId), "cannot graduate early");
     P12FriendMentorService.recordMilestone(dao, applyId, 40);
+    requireMentorGoldRoom(db, dao, applyId, mentorGoldBefore, pupilGoldBefore);
     check(P12FriendMentorService.claimGraduation(dao, applyId), "graduate once milestone reached");
     check(!P12FriendMentorService.claimGraduation(dao, applyId), "cannot double-claim graduation");
+    check(mentorEssence(db, 1) == P12FriendMentorService.GRADUATION_ESSENCE
+        && mentorEssence(db, 2) == P12FriendMentorService.GRADUATION_ESSENCE, "essence exactly once for both players");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == mentorGoldBefore + P12FriendMentorService.GRADUATION_GOLD, "mentor reward gold");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == pupilGoldBefore + P12FriendMentorService.GRADUATION_GOLD, "apprentice reward gold");
+  }
+
+  private static void requireMentorGoldRoom(
+      Database db, P12WaveStateDao dao, long binding, long mentorGold, long pupilGold) throws Exception {
+    long mentorEssenceBefore = mentorEssence(db, 1);
+    long pupilEssenceBefore = mentorEssence(db, 2);
+    try (var conn = db.open(); var update = conn.prepareStatement("UPDATE game_character SET gold=? WHERE id=2")) {
+      update.setLong(1, Integer.MAX_VALUE - P12FriendMentorService.GRADUATION_GOLD + 1);
+      check(update.executeUpdate() == 1, "set only the fixture pupil at its gold limit");
+    }
+    try {
+      P12FriendMentorService.claimGraduation(dao, binding);
+      throw new AssertionError("graduation accepted an incomplete recipient credit");
+    } catch (P12WaveStateDao.BusinessRejectionException unavailable) {
+      check("graduation_gold_unavailable".equals(unavailable.getMessage()), "recipient gold-room rejection");
+    }
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == mentorGold, "mentor credit rolled back");
+    var retained = P12FriendMentorService.listBindings(dao, 1).getFirst();
+    check("ACTIVE".equals(retained.status()) && !retained.graduated(), "graduation remains claimable");
+    check(mentorEssence(db, 1) == mentorEssenceBefore && mentorEssence(db, 2) == pupilEssenceBefore,
+        "neither recipient retains partial essence");
+    try (var conn = db.open(); var update = conn.prepareStatement("UPDATE game_character SET gold=? WHERE id=2")) {
+      update.setLong(1, pupilGold);
+      check(update.executeUpdate() == 1, "restore fixture pupil gold for normal retry");
+    }
+  }
+
+  private static long mentorEssence(Database db, long owner) throws Exception {
+    if (scalar(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_goods'") == 0) {
+      return 0;
+    }
+    return scalar(db, "SELECT n FROM p9_goods WHERE owner=? AND item='P9_Essence'", owner);
   }
 
   private static void testAchievementsAndPetition(Database db) throws Exception {
@@ -302,6 +337,11 @@ public final class PhaseFLifeGmRegression {
     props.setProperty("singleplayer.rebalance.enabled", "true");
     try (Database db = new Database(dbFile.toString(), SoloBalance.from(props))) {
       seed(dir, db);
+      if (args.length == 1 && args[0].equals("--mentor")) {
+        testMentor(db);
+        System.out.println("Mentor graduation and wallet rollback PASS assertions=" + passed);
+        return;
+      }
       testPhase9Life(dir, db);
       testVehicle(db);
       testMentor(db);

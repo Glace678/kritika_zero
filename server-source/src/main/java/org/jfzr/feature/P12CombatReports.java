@@ -5,7 +5,6 @@
 
 package org.jfzr.feature;
 
-import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -284,16 +283,16 @@ public final class P12CombatReports {
           state.buffDetachCount += buffs.detachAll((int) reader.u32(), reader.u8() != 0, nowMs);
         }
       }
-      case OP_DETACH_BY_ID -> applyDetachById(reader, state, buffs, nowMs);
+      case OP_DETACH_BY_ID -> CombatFloorEffects.applyDetachById(reader, state, buffs, nowMs);
       case OP_DETACH -> {
         if (reader.remaining() >= 8 && buffs.detachBySerial((int) reader.u32(), (int) reader.u32(), nowMs)) {
           state.buffDetachCount++;
         }
       }
-      case OP_DETACH_BY_CAT -> applyDetachByCategory(reader, state, buffs, nowMs);
-      case OP_REMOVE_FLOOR -> applyRemoveFloor(reader, state, buffs);
-      case OP_ADD_FLOOR -> applyAddFloor(reader, state, buffs, nowMs);
-      case OP_CHANGE_FLOOR -> applyChangeFloor(reader, state, buffs);
+      case OP_DETACH_BY_CAT -> CombatFloorEffects.applyDetachByCategory(reader, state, buffs, nowMs);
+      case OP_REMOVE_FLOOR -> CombatFloorEffects.applyRemoveFloor(reader, state, buffs);
+      case OP_ADD_FLOOR -> CombatFloorEffects.applyAddFloor(reader, state, buffs, nowMs);
+      case OP_CHANGE_FLOOR -> CombatFloorEffects.applyChangeFloor(reader, state, buffs);
       default -> {
         return false;
       }
@@ -323,7 +322,7 @@ public final class P12CombatReports {
       return true;
     }
     if (opcode == OP_CHANGE_HP_RESULTS) {
-      state.hpBatchCount += Math.min(MAX_BATCH_ENTRIES, readTrailingCount(body));
+      state.hpBatchCount += Math.min(MAX_BATCH_ENTRIES, CombatReportValues.readTrailingCount(body));
       return true;
     }
     if (opcode == OP_CHANGE_MP_RESULTS) {
@@ -374,8 +373,8 @@ public final class P12CombatReports {
     }
     PacketReader r = new PacketReader(body);
     r.u32();
-    float[] pos = new float[] {readF32(r), readF32(r), readF32(r)};
-    float[] dir = new float[] {readF32(r), readF32(r), readF32(r)};
+    float[] pos = new float[] {CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
+    float[] dir = new float[] {CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
     state.lastPosition = pos;
     state.lastDirection = dir;
     state.dead = false;
@@ -391,7 +390,7 @@ public final class P12CombatReports {
     }
     PacketReader r = new PacketReader(body);
     r.u32();
-    float[] pos = new float[] {readF32(r), readF32(r), readF32(r)};
+    float[] pos = new float[] {CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
     state.lastPosition = pos;
     state.lastPositionTimestamp = (int) r.u32();
     if (session != null) {
@@ -416,63 +415,6 @@ public final class P12CombatReports {
     }
   }
 
-  private static void applyDetachById(
-      PacketReader r, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
-    if (r.remaining() < 6) {
-      return;
-    }
-    int target = (int) r.u32();
-    String id = readWstr(r);
-    int count = r.remaining() >= 2 ? r.u16() : 1;
-    state.buffDetachCount += buffs.detachById(target, id, Math.max(1, count), nowMs);
-  }
-
-  private static void applyDetachByCategory(
-      PacketReader r, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
-    if (r.remaining() < 6) {
-      return;
-    }
-    int target = (int) r.u32();
-    String cat = readWstr(r);
-    state.buffDetachCount += buffs.detachByCategory(target, cat, nowMs);
-  }
-
-  private static void applyRemoveFloor(
-      PacketReader r, ActorReportState state, BuffTickScheduler buffs) {
-    if (r.remaining() >= 8 && buffs.removeFloor((int) r.u32(), (int) r.u32())) {
-      state.floorOpCount++;
-    }
-  }
-
-  private static void applyAddFloor(
-      PacketReader r, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
-    if (r.remaining() < 12) {
-      return;
-    }
-    int owner = (int) r.u32();
-    int serial = (int) r.u32();
-    String floorId = r.remaining() >= 2 ? readWstr(r) : "";
-    float dur = r.remaining() >= 4 ? readF32(r) : 10.0F;
-    long endMs = dur > 0.0F ? nowMs + (long) (dur * 1000.0F) : Long.MAX_VALUE;
-    buffs.addFloor(new BuffTickScheduler.FloorEffect(
-        owner, serial, floorId, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, endMs, true));
-    state.floorOpCount++;
-  }
-
-  private static void applyChangeFloor(
-      PacketReader r, ActorReportState state, BuffTickScheduler buffs) {
-    if (r.remaining() < 32) {
-      return;
-    }
-    int owner = (int) r.u32();
-    int serial = (int) r.u32();
-    float px = readF32(r), py = readF32(r), pz = readF32(r);
-    float dx = readF32(r), dy = readF32(r), dz = readF32(r);
-    if (buffs.updateFloor(owner, serial, px, py, pz, dx, dy, dz)) {
-      state.floorOpCount++;
-    }
-  }
-
   private static void applyMpBatch(byte[] body, Session session, ActorReportState state) {
     if (body.length < 8) {
       return;
@@ -491,33 +433,6 @@ public final class P12CombatReports {
     if (serial == session.playerSerial() && maxMp > 0.0 && curMp >= 0.0) {
       session.combatPlayerMp(Math.clamp(curMp + deltaMp, 0.0, maxMp));
     }
-  }
-
-  private static int readTrailingCount(byte[] body) {
-    if (body.length < 8) {
-      return 0;
-    }
-    PacketReader r = new PacketReader(body);
-    r.u32();
-    return (int) Math.max(0L, r.u32());
-  }
-
-  private static String readWstr(PacketReader r) {
-    if (r.remaining() < 2) {
-      return "";
-    }
-    int units = r.u16();
-    if (units <= 0 || units * 2 > r.remaining()) {
-      return "";
-    }
-    byte[] raw = r.bytes(units * 2);
-    int len = raw.length >= 2 && raw[raw.length - 1] == 0 && raw[raw.length - 2] == 0
-        ? raw.length - 2 : raw.length;
-    return new String(raw, 0, len, StandardCharsets.UTF_16LE);
-  }
-
-  private static float readF32(PacketReader r) {
-    return Float.intBitsToFloat((int) r.u32());
   }
 
   private static String sessionKey(Session session) {

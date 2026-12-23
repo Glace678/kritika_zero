@@ -63,90 +63,11 @@ public final class Phase3Gear {
   }
 
   static void schema(Connection connection) throws SQLException {
-    try (Statement statement = connection.createStatement()) {
-      statement.execute(
-          "CREATE TABLE IF NOT EXISTS p3_worn(character_id INTEGER NOT NULL REFERENCES"
-              + " game_character(id) ON DELETE CASCADE,tab INTEGER NOT NULL,slot INTEGER NOT"
-              + " NULL,instance INTEGER NOT NULL UNIQUE REFERENCES character_inventory(id) ON"
-              + " DELETE CASCADE,visible INTEGER NOT NULL DEFAULT 1 CHECK(visible IN(0,1)),PRIMARY"
-              + " KEY(character_id,tab,slot))");
-      statement.execute(
-          "CREATE TABLE IF NOT EXISTS p3_dye(instance INTEGER NOT NULL REFERENCES"
-              + " character_inventory(id) ON DELETE CASCADE,channel INTEGER NOT NULL CHECK(channel"
-              + " BETWEEN 0 AND 3),color INTEGER NOT NULL,PRIMARY KEY(instance,channel))");
-    }
-  }
-
-  private static void installInventoryRevisionTriggers(java.sql.Statement statement)
-      throws SQLException {
-    for (String op : List.of("INSERT", "UPDATE", "DELETE")) {
-      String ref = op.equals("DELETE") ? "OLD" : "NEW";
-      String worn = op.equals("UPDATE") ? "OLD.equipped=1 OR NEW.equipped=1" : ref + ".equipped=1";
-      statement.execute(
-          "CREATE TRIGGER IF NOT EXISTS p3_rev_inv_"
-              + op
-              + " AFTER "
-              + op
-              + " ON character_inventory WHEN "
-              + worn
-              + " BEGIN INSERT INTO p3_status_revision SELECT "
-              + ref
-              + ".character_id,1 WHERE EXISTS(SELECT 1 FROM game_character WHERE id="
-              + ref
-              + ".character_id) ON CONFLICT(character_id) DO UPDATE SET revision=revision+1;"
-              + " END");
-      statement.execute(
-          "CREATE TRIGGER IF NOT EXISTS p3_rev_inst_"
-              + op
-              + " AFTER "
-              + op
-              + " ON equipment_instance_status BEGIN INSERT INTO p3_status_revision SELECT"
-              + " character_id,1 FROM character_inventory WHERE id="
-              + ref
-              + ".instance_id AND equipped=1 ON CONFLICT(character_id) DO UPDATE SET"
-              + " revision=revision+1; END");
-    }
+    GearRevisionSchema.schema(connection);
   }
 
   static void revisions(Connection connection) throws SQLException {
-    try (var statement = connection.createStatement()) {
-      statement.execute(
-          "CREATE TABLE IF NOT EXISTS p3_status_revision(character_id INTEGER PRIMARY KEY"
-              + " REFERENCES game_character(id) ON DELETE CASCADE,revision INTEGER NOT NULL)");
-      // All SQL identifiers are constants; also covers durable updates from other tracks.
-      for (String table :
-          List.of(
-              "p3_worn",
-              "character_skill",
-              "character_quest_permanent_stat",
-              "guild_member",
-              "character_equipment")) {
-        for (String op : List.of("INSERT", "UPDATE", "DELETE")) {
-          String ref = op.equals("DELETE") ? "OLD" : "NEW";
-          statement.execute(
-              "CREATE TRIGGER IF NOT EXISTS p3_rev_"
-                  + table
-                  + "_"
-                  + op
-                  + " AFTER "
-                  + op
-                  + " ON "
-                  + table
-                  + " BEGIN INSERT INTO p3_status_revision SELECT "
-                  + ref
-                  + ".character_id,1 WHERE EXISTS(SELECT 1 FROM game_character WHERE id="
-                  + ref
-                  + ".character_id) ON CONFLICT(character_id) DO UPDATE SET revision=revision+1;"
-                  + " END");
-        }
-      }
-      installInventoryRevisionTriggers(statement);
-      statement.execute(
-          "CREATE TRIGGER IF NOT EXISTS p3_rev_guild_level AFTER UPDATE OF level ON game_guild WHEN"
-              + " OLD.level<>NEW.level BEGIN INSERT INTO p3_status_revision SELECT character_id,1"
-              + " FROM guild_member WHERE guild_id=NEW.id ON CONFLICT(character_id) DO UPDATE SET"
-              + " revision=revision+1; END");
-    }
+    GearRevisionSchema.revisions(connection);
   }
 
   public record Revision(long sequence, int vipPoints, String expiry, boolean active) {}
@@ -493,74 +414,9 @@ public final class Phase3Gear {
     }
   }
 
-  private static void applyAvatarSetRows(
-      java.sql.PreparedStatement findEquipmentSetInfo, Set<String> parts, Map<String, Double> stats)
-      throws SQLException {
-    try (var rows = findEquipmentSetInfo.executeQuery()) {
-      while (rows.next()) {
-        var eligible = new HashSet<>(parts);
-        if (rows.getString(5) != null) {
-          eligible.retainAll(List.of(rows.getString(5).split("\\|")));
-        }
-        if (eligible.size() >= rows.getInt(1) && "ADD".equals(rows.getString(3))) {
-          stats.merge(rows.getString(2), rows.getDouble(4), Double::sum);
-        }
-      }
-    }
-  }
-
-  private static void applyAvatarSetBonuses(
-      Connection connection, Map<String, Set<String>> counts, Map<String, Double> stats)
-      throws SQLException {
-    if (!counts.isEmpty()) {
-      try (var findEquipmentSetInfo =
-          connection.prepareStatement(
-              "SELECT e.MinEquipedCount,s.Id,s.IncreaseType,s.Value,t.EquipParts FROM"
-                  + " EquipmentSetInfo t JOIN EquipEffectInfo e ON"
-                  + " e._parent_table='EquipmentSetInfo' AND e._parent_row_id=CAST(t.row_id AS"
-                  + " TEXT) JOIN IncreaseStatus s ON s._parent_table='EquipEffectInfo' AND"
-                  + " s._parent_row_id=CAST(e.row_id AS TEXT) WHERE t.Id=? AND"
-                  + " t.src_file='Item/EquipmentSetAvatarInfo_CN.xml' ORDER BY"
-                  + " e.row_id,s.row_id")) {
-        for (var ce : counts.entrySet()) {
-          findEquipmentSetInfo.setString(1, ce.getKey());
-          applyAvatarSetRows(findEquipmentSetInfo, ce.getValue(), stats);
-        }
-      }
-    }
-  }
-
   public static Map<String, Double> bonuses(Connection connection, List<Worn> wear)
       throws SQLException {
-    var stats = new TreeMap<String, Double>();
-    var counts = new HashMap<String, Set<String>>();
-    for (var currentWorn : wear) {
-      if (currentWorn.tab() == 2) {
-        continue;
-      }
-
-      if (currentWorn.keys() != null) {
-        String[] ks = currentWorn.keys().split("\\|"),
-            vs = Objects.toString(currentWorn.values(), "").split("\\|");
-        if (ks.length != vs.length) {
-          throw new SQLException("Invalid worn status map");
-        }
-        for (int i = 0; i < ks.length; i++) {
-          double value = Double.parseDouble(vs[i]);
-          if (!Double.isFinite(value)) {
-            throw new SQLException("Nonfinite status");
-          }
-          stats.merge(ks[i], value, Double::sum);
-        }
-      }
-      if (currentWorn.tab() == 1 && !currentWorn.set().isBlank()) {
-        counts
-            .computeIfAbsent(currentWorn.set(), unused -> new HashSet<>())
-            .add(part(1, currentWorn.slot()));
-      }
-    }
-    applyAvatarSetBonuses(connection, counts, stats);
-    return Map.copyOf(stats);
+    return WardrobeStatusBonuses.bonuses(connection, wear);
   }
 
   public static Map<String, Double> bonuses(Database db, long cid) {

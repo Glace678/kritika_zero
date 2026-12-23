@@ -5,18 +5,10 @@
 
 package org.jfzr.balance;
 
-import java.io.IOException;
-import java.io.StringReader;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
-import java.util.concurrent.atomic.AtomicReference;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Authoritative Phase 4 single-player balance & combat tuning profile.
@@ -27,7 +19,6 @@ import org.slf4j.LoggerFactory;
  * phase4.profile.version=1}; invalid files keep the last valid profile intact.
  */
 public final class SingleplayerBalanceProfile {
-  private static final Logger log = LoggerFactory.getLogger(SingleplayerBalanceProfile.class);
 
   public record DifficultyScale(double hpRate, double attackRate, double extraGoldRate) {
     public DifficultyScale {
@@ -119,15 +110,6 @@ public final class SingleplayerBalanceProfile {
           0.20,
           0.20);
 
-  private static final AtomicReference<CachedFile> HOT_CACHE = new AtomicReference<>();
-
-  private record CachedFile(
-      Path path,
-      long mtimeMillis,
-      long size,
-      long checkedNanos,
-      SingleplayerBalanceProfile profile) {}
-
   public record FeedbackTuning(
       boolean enabled,
       int resetMs,
@@ -166,12 +148,12 @@ public final class SingleplayerBalanceProfile {
 
       return new FeedbackTuning(
           Boolean.parseBoolean(enabled),
-          integer(inputProperties, text + "reset-ms", base.resetMs()),
-          integer(inputProperties, text + "immunity-ms", base.immunityMs()),
-          integer(inputProperties, text + "publish-ms", base.publishMs()),
-          dbl(inputProperties, text + "crash", base.crash()),
-          dbl(inputProperties, text + "grab", base.grab()),
-          dbl(inputProperties, text + "ex", base.ex()));
+          BalanceProfileFiles.integer(inputProperties, text + "reset-ms", base.resetMs()),
+          BalanceProfileFiles.integer(inputProperties, text + "immunity-ms", base.immunityMs()),
+          BalanceProfileFiles.integer(inputProperties, text + "publish-ms", base.publishMs()),
+          BalanceProfileFiles.dbl(inputProperties, text + "crash", base.crash()),
+          BalanceProfileFiles.dbl(inputProperties, text + "grab", base.grab()),
+          BalanceProfileFiles.dbl(inputProperties, text + "ex", base.ex()));
     }
   }
 
@@ -235,7 +217,7 @@ public final class SingleplayerBalanceProfile {
         FeedbackTuning.DEFAULT);
   }
 
-  private SingleplayerBalanceProfile(
+  SingleplayerBalanceProfile(
       boolean active,
       int armorCurveMinLevel,
       double armorReductionCap,
@@ -254,7 +236,7 @@ public final class SingleplayerBalanceProfile {
       double autoGoldVariance,
       FeedbackTuning feedback) {
     this.feedback = Objects.requireNonNull(feedback);
-    validateCombatTuning(
+    BalanceProfileValidation.validateCombatTuning(
         armorCurveMinLevel,
         armorReductionCap,
         armorKMultiplier,
@@ -263,7 +245,7 @@ public final class SingleplayerBalanceProfile {
         critHardCap,
         backAttackMin,
         backAttackMax);
-    validatePressureTuning(
+    BalanceProfileValidation.validatePressureTuning(
         toughnessVulnerableMultiplier,
         toughnessNormalHpShare,
         toughnessNamedHpShare,
@@ -286,70 +268,6 @@ public final class SingleplayerBalanceProfile {
     this.toughnessNamedHpShare = toughnessNamedHpShare;
     this.toughnessBossHpShare = toughnessBossHpShare;
     this.autoGoldVariance = autoGoldVariance;
-  }
-
-  private static void validateCombatTuning(
-      int armorCurveMinLevel,
-      double armorReductionCap,
-      double armorKMultiplier,
-      double critKnee,
-      double critTailSlope,
-      double critHardCap,
-      double backAttackMin,
-      double backAttackMax) {
-    if (armorCurveMinLevel < 1 || armorCurveMinLevel > 150) {
-      throw new IllegalArgumentException("armorCurveMinLevel");
-    }
-
-    if (!Double.isFinite(armorReductionCap) || armorReductionCap <= 0 || armorReductionCap > 0.95) {
-      throw new IllegalArgumentException("armorReductionCap");
-    }
-
-    if (!Double.isFinite(armorKMultiplier) || armorKMultiplier <= 0 || armorKMultiplier > 10) {
-      throw new IllegalArgumentException("armorKMultiplier");
-    }
-
-    if (!Double.isFinite(critKnee + critTailSlope + critHardCap)
-        || critKnee < 1.0
-        || critHardCap < critKnee
-        || critTailSlope < 0
-        || critTailSlope > 1.0) {
-      throw new IllegalArgumentException("crit bounds");
-    }
-
-    if (!Double.isFinite(backAttackMin + backAttackMax)
-        || backAttackMin < 1.0
-        || backAttackMax < backAttackMin
-        || backAttackMax > 5.0) {
-      throw new IllegalArgumentException("backAttack bounds");
-    }
-  }
-
-  private static void validatePressureTuning(
-      double toughnessVulnerableMultiplier,
-      double toughnessNormalHpShare,
-      double toughnessNamedHpShare,
-      double toughnessBossHpShare,
-      double autoGoldVariance) {
-    if (!Double.isFinite(toughnessVulnerableMultiplier)
-        || toughnessVulnerableMultiplier < 1.0
-        || toughnessVulnerableMultiplier > 2.0) {
-      throw new IllegalArgumentException("toughnessVulnerableMultiplier");
-    }
-
-    if (!Double.isFinite(toughnessNormalHpShare + toughnessNamedHpShare + toughnessBossHpShare)
-        || toughnessNormalHpShare <= 0
-        || toughnessNormalHpShare > 1.0
-        || toughnessNamedHpShare <= 0
-        || toughnessNamedHpShare > 1.0
-        || toughnessBossHpShare <= 0
-        || toughnessBossHpShare > 1.0) {
-      throw new IllegalArgumentException("toughness shares");
-    }
-
-    if (!Double.isFinite(autoGoldVariance) || autoGoldVariance < 0 || autoGoldVariance > 0.5) {
-      throw new IllegalArgumentException("autoGoldVariance");
-    }
   }
 
   public boolean active() {
@@ -497,126 +415,15 @@ public final class SingleplayerBalanceProfile {
    * hot-reload).
    */
   public static SingleplayerBalanceProfile resolve(SoloBalance solo) {
-    if (solo == null || !solo.enabled()) {
-      return VANILLA;
-    }
-
-    String fileProp = System.getProperty("singleplayer.rebalance.phase4.profile.file", "").trim();
-    if (!fileProp.isEmpty()) {
-      SingleplayerBalanceProfile loaded = loadHot(Path.of(fileProp));
-      if (loaded != null) {
-        return loaded;
-      }
-    }
-    boolean phase4Enabled =
-        Boolean.parseBoolean(System.getProperty("singleplayer.rebalance.phase4.enabled", "true"));
-    if (!phase4Enabled) {
-      return VANILLA;
-    }
-
-    return fromProperties(System.getProperties(), DEFAULT_PHASE4);
-  }
-
-  private static SingleplayerBalanceProfile loadHot(Path path) {
-    long now = System.nanoTime();
-    CachedFile prev = HOT_CACHE.get();
-    if (prev != null && prev.path.equals(path) && (now - prev.checkedNanos) < 1_000_000_000L) {
-      return prev.profile;
-    }
-    try {
-      if (!Files.isRegularFile(path)) {
-        return prev != null && prev.path.equals(path) ? prev.profile : null;
-      }
-
-      long mtime = Files.getLastModifiedTime(path).toMillis();
-      long size = Files.size(path);
-      if (prev != null
-          && prev.path.equals(path)
-          && prev.mtimeMillis == mtime
-          && prev.size == size) {
-        HOT_CACHE.set(new CachedFile(path, mtime, size, now, prev.profile));
-        return prev.profile;
-      }
-      if (size > 256 * 1024) {
-        throw new IOException("Oversized profile file");
-      }
-
-      Properties props = new Properties();
-      props.load(new StringReader(Files.readString(path, StandardCharsets.UTF_8)));
-      if (!"1".equals(props.getProperty("phase4.profile.version", "").trim())) {
-        throw new IllegalArgumentException("Missing or unsupported phase4.profile.version=1");
-      }
-      String explicit = props.getProperty("singleplayer.rebalance.phase4.enabled");
-      if (explicit == null || explicit.isBlank()) {
-        throw new IllegalArgumentException(
-            "Profile file must explicitly set singleplayer.rebalance.phase4.enabled");
-      }
-      SingleplayerBalanceProfile parsed =
-          Boolean.parseBoolean(explicit.trim()) ? fromProperties(props, DEFAULT_PHASE4) : VANILLA;
-      HOT_CACHE.set(new CachedFile(path, mtime, size, now, parsed));
-      return parsed;
-    } catch (Exception bad) {
-      log.warn("[balance] Ignored invalid Phase 4 profile file {}: {}", path, bad.getMessage());
-      return prev != null && prev.path.equals(path) ? prev.profile : null;
-    }
+    return BalanceProfileFiles.resolve(solo);
   }
 
   public static SingleplayerBalanceProfile fromProperties(
       Properties props, SingleplayerBalanceProfile base) {
-    if (props == null) {
-      return base;
-    }
-
-    double cap = dbl(props, "singleplayer.rebalance.phase4.armor.cap", base.armorReductionCap);
-    double kMul =
-        dbl(props, "singleplayer.rebalance.phase4.armor.k-multiplier", base.armorKMultiplier);
-    double knee = dbl(props, "singleplayer.rebalance.phase4.crit.knee", base.critKnee);
-    double slope = dbl(props, "singleplayer.rebalance.phase4.crit.tail-slope", base.critTailSlope);
-    double hardCap = dbl(props, "singleplayer.rebalance.phase4.crit.hard-cap", base.critHardCap);
-    double backMax = dbl(props, "singleplayer.rebalance.phase4.back.max", base.backAttackMax);
-    double vuln =
-        dbl(
-            props,
-            "jfzr.toughness.vulnerableMultiplier",
-            dbl(
-                props,
-                "singleplayer.rebalance.phase4.toughness.vulnerable-multiplier",
-                base.toughnessVulnerableMultiplier));
-    EconomyFeesBps fees =
-        new EconomyFeesBps(
-            integer(props, "singleplayer.rebalance.phase4.fee.enhance-bps", base.fees.enhanceBps()),
-            integer(props, "singleplayer.rebalance.phase4.fee.salvage-bps", base.fees.salvageBps()),
-            integer(props, "singleplayer.rebalance.phase4.fee.repair-bps", base.fees.repairBps()),
-            integer(props, "singleplayer.rebalance.phase4.fee.craft-bps", base.fees.craftBps()),
-            integer(
-                props, "singleplayer.rebalance.phase4.fee.appraise-bps", base.fees.appraiseBps()));
-    return new SingleplayerBalanceProfile(
-        true,
-        base.armorCurveMinLevel,
-        cap,
-        kMul,
-        knee,
-        slope,
-        hardCap,
-        base.backAttackMin,
-        backMax,
-        base.difficulties,
-        fees,
-        vuln,
-        dbl(props, "singleplayer.rebalance.p6.feedback.normal-share", base.toughnessNormalHpShare),
-        dbl(props, "singleplayer.rebalance.p6.feedback.named-share", base.toughnessNamedHpShare),
-        dbl(props, "singleplayer.rebalance.p6.feedback.boss-share", base.toughnessBossHpShare),
-        base.autoGoldVariance,
-        FeedbackTuning.read(props, base.feedback));
+    return BalanceProfileFiles.fromProperties(props, base);
   }
 
-  private static double dbl(Properties inputProperties, String dblKey, double d) {
-    String property = inputProperties.getProperty(dblKey);
-    return property == null || property.isBlank() ? d : Double.parseDouble(property.trim());
-  }
-
-  private static int integer(Properties inputProperties, String integerKey, int d) {
-    String property = inputProperties.getProperty(integerKey);
-    return property == null || property.isBlank() ? d : Integer.parseInt(property.trim());
+  Map<String, DifficultyScale> difficultyScales() {
+    return difficulties;
   }
 }

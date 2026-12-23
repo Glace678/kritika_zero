@@ -96,13 +96,13 @@ public final class P12ContentCatalogDao {
     try (Connection connection = this.database.open()) {
       if (tableExists(connection, "p12_content_shop_item")
           && tableExists(connection, "p12_content_item_price")) {
-        List<ShopOfferPrice> contentOffers = queryContentShopOffers(connection);
+        List<ShopOfferPrice> contentOffers = ContentOfferQueries.queryContentShopOffers(connection);
         if (!contentOffers.isEmpty()) {
           return contentOffers;
         }
       }
       if (tableExists(connection, "SellItem") && tableExists(connection, "ItemInfo")) {
-        return queryStockSellItemOffers(connection);
+        return ContentOfferQueries.queryStockSellItemOffers(connection);
       }
       return List.of();
     } catch (SQLException failure) {
@@ -128,13 +128,13 @@ public final class P12ContentCatalogDao {
       return Optional.empty();
     }
     if (tableExists(connection, "p12_content_item_price")) {
-      Optional<ItemPriceRecord> fromContent = queryContentItem(connection, itemId);
+      Optional<ItemPriceRecord> fromContent = ContentOfferQueries.queryContentItem(connection, itemId);
       if (fromContent.isPresent()) {
         return fromContent;
       }
     }
     if (tableExists(connection, "ItemInfo")) {
-      return queryStockItem(connection, itemId);
+      return ContentOfferQueries.queryStockItem(connection, itemId);
     }
     return Optional.empty();
   }
@@ -170,13 +170,13 @@ public final class P12ContentCatalogDao {
     }
     try (Connection connection = this.database.open()) {
       if (tableExists(connection, "p12_content_quest_reward")) {
-        Optional<QuestRewardRecord> fromContent = queryContentQuest(connection, questId);
+        Optional<QuestRewardRecord> fromContent = ContentOfferQueries.queryContentQuest(connection, questId);
         if (fromContent.isPresent()) {
           return fromContent;
         }
       }
       if (tableExists(connection, "Quest")) {
-        return queryStockQuest(connection, questId);
+        return ContentOfferQueries.queryStockQuest(connection, questId);
       }
       return Optional.empty();
     } catch (SQLException failure) {
@@ -213,145 +213,6 @@ public final class P12ContentCatalogDao {
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query content catalog stats", failure);
     }
-  }
-
-  private static List<ShopOfferPrice> queryContentShopOffers(Connection connection)
-      throws SQLException {
-    String selectSql =
-        "SELECT s.shop_entry_id, s.output_item_id, s.price, s.stack_count, i.sell_price, i.can_sell "
-            + "FROM p12_content_shop_item s "
-            + "JOIN p12_content_item_price i ON i.item_id = s.output_item_id "
-            + "WHERE s.price > 0 AND i.can_sell = 1 AND i.sell_price > 0";
-    List<ShopOfferPrice> offers = new ArrayList<>();
-    try (PreparedStatement statement = connection.prepareStatement(selectSql);
-        ResultSet rows = statement.executeQuery()) {
-      while (rows.next()) {
-        offers.add(
-            new ShopOfferPrice(
-                rows.getString(1),
-                rows.getString(2),
-                rows.getLong(3),
-                Math.max(1, rows.getInt(4)),
-                rows.getLong(5),
-                rows.getInt(6) != 0));
-      }
-    }
-    return List.copyOf(offers);
-  }
-
-  private static List<ShopOfferPrice> queryStockSellItemOffers(Connection connection)
-      throws SQLException {
-    String selectSql =
-        "SELECT COALESCE(si.Id, CAST(si.row_id AS TEXT)), si.OutputItemId, "
-            + "CAST(si.Price_Gold AS INTEGER), "
-            + "COALESCE(NULLIF(CAST(si.OutputItemStackCount AS INTEGER), 0), 1), "
-            + "i.SellPrice, i.CanSellTotheShop "
-            + "FROM SellItem si JOIN ItemInfo i ON i.Id = si.OutputItemId "
-            + "WHERE CAST(si.Price_Gold AS INTEGER) > 0";
-    List<ShopOfferPrice> offers = new ArrayList<>();
-    try (PreparedStatement statement = connection.prepareStatement(selectSql);
-        ResultSet rows = statement.executeQuery()) {
-      while (rows.next()) {
-        long buyGold = rows.getLong(3);
-        long unitSell = parseLongSafe(rows.getString(5));
-        boolean canSell = parseCanSell(rows.getString(6));
-        if (buyGold > 0L && canSell && unitSell > 0L) {
-          offers.add(
-              new ShopOfferPrice(
-                  rows.getString(1),
-                  rows.getString(2),
-                  buyGold,
-                  Math.max(1, rows.getInt(4)),
-                  unitSell,
-                  true));
-        }
-      }
-    }
-    return List.copyOf(offers);
-  }
-
-  private static Optional<ItemPriceRecord> queryContentItem(Connection connection, String itemId)
-      throws SQLException {
-    String selectSql =
-        "SELECT item_id, grade, item_level, sell_price, buy_price, can_sell "
-            + "FROM p12_content_item_price WHERE item_id = ? LIMIT 1";
-    try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
-      statement.setString(1, itemId);
-      try (ResultSet rows = statement.executeQuery()) {
-        if (rows.next()) {
-          return Optional.of(
-              new ItemPriceRecord(
-                  rows.getString(1),
-                  rows.getString(2),
-                  rows.getInt(3),
-                  rows.getLong(4),
-                  rows.getLong(5),
-                  rows.getInt(6) != 0));
-        }
-      }
-    }
-    return Optional.empty();
-  }
-
-  private static Optional<ItemPriceRecord> queryStockItem(Connection connection, String itemId)
-      throws SQLException {
-    String selectSql =
-        "SELECT Id, COALESCE(Grade, ''), COALESCE(CAST(ItemLevel AS INTEGER), 1), "
-            + "SellPrice, CanSellTotheShop FROM ItemInfo WHERE Id = ? LIMIT 1";
-    try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
-      statement.setString(1, itemId);
-      try (ResultSet rows = statement.executeQuery()) {
-        if (rows.next()) {
-          long sellPrice = Math.max(0L, parseLongSafe(rows.getString(4)));
-          boolean canSell = parseCanSell(rows.getString(5));
-          return Optional.of(
-              new ItemPriceRecord(
-                  rows.getString(1), rows.getString(2), rows.getInt(3), sellPrice, 0L, canSell));
-        }
-      }
-    }
-    return Optional.empty();
-  }
-
-  private static Optional<QuestRewardRecord> queryContentQuest(
-      Connection connection, String questId) throws SQLException {
-    String selectSql =
-        "SELECT quest_id, quest_level, reward_gold, reward_title "
-            + "FROM p12_content_quest_reward WHERE quest_id = ? LIMIT 1";
-    try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
-      statement.setString(1, questId);
-      try (ResultSet rows = statement.executeQuery()) {
-        if (rows.next()) {
-          return Optional.of(
-              new QuestRewardRecord(
-                  rows.getString(1), rows.getInt(2), rows.getLong(3), rows.getString(4)));
-        }
-      }
-    }
-    return Optional.empty();
-  }
-
-  private static Optional<QuestRewardRecord> queryStockQuest(Connection connection, String questId)
-      throws SQLException {
-    boolean hasGold = hasColumn(connection, "Quest", "CompleteReward_Gold");
-    boolean hasTitle = hasColumn(connection, "Quest", "CompleteReward_Title");
-    String selectSql =
-        hasGold && hasTitle
-            ? "SELECT Id, COALESCE(CAST(Level AS INTEGER), 1), "
-                + "COALESCE(CompleteReward_Gold, '0'), COALESCE(CompleteReward_Title, '') "
-                + "FROM Quest WHERE Id = ? LIMIT 1"
-            : "SELECT Id, COALESCE(CAST(Level AS INTEGER), 1) FROM Quest WHERE Id = ? LIMIT 1";
-    try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
-      statement.setString(1, questId);
-      try (ResultSet rows = statement.executeQuery()) {
-        if (rows.next()) {
-          long gold = hasGold && hasTitle ? Math.max(0L, parseLongSafe(rows.getString(3))) : 0L;
-          String title = hasGold && hasTitle ? rows.getString(4) : "";
-          return Optional.of(new QuestRewardRecord(rows.getString(1), rows.getInt(2), gold, title));
-        }
-      }
-    }
-    return Optional.empty();
   }
 
   private static OptionalLong queryStockExpCurve(Connection connection, int level)
@@ -408,7 +269,7 @@ public final class P12ContentCatalogDao {
     return Math.max(0L, parseLongSafe(first));
   }
 
-  private static boolean hasColumn(Connection connection, String tableName, String columnName)
+  static boolean hasColumn(Connection connection, String tableName, String columnName)
       throws SQLException {
     String sql =
         switch (tableName) {
@@ -521,7 +382,7 @@ public final class P12ContentCatalogDao {
     }
   }
 
-  private static long parseLongSafe(String text) {
+  static long parseLongSafe(String text) {
     if (text == null || text.isBlank()) {
       return 0L;
     }
@@ -532,7 +393,7 @@ public final class P12ContentCatalogDao {
     }
   }
 
-  private static boolean parseCanSell(String text) {
+  static boolean parseCanSell(String text) {
     if (text == null || text.isBlank()) {
       return true;
     }

@@ -166,74 +166,19 @@ public final class CharacterPromotionDao {
   }
 
   public String requiredMessage() {
-    try {
-      String text;
-      try (Connection connection = this.db.open();
-          PreparedStatement findGameplaySetting =
-              connection.prepareStatement(
-                  "SELECT value FROM gameplay_setting WHERE key='quest.promotion_required_message'");
-          ResultSet rows = findGameplaySetting.executeQuery(); ) {
-        if (!rows.next()) {
-          throw new IllegalStateException("Missing promotion message configuration");
-        }
-
-        text = rows.getString(1);
-      }
-
-      return text;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Read promotion message failed", failure);
-    }
+    return PromotionNpcRules.requiredMessage(db);
   }
 
-  public boolean localNpc(String localNpcKey, String inputLocalNpcKey, String localLocalNpcKey) {
-    try {
-      boolean enabled;
-      try (Connection connection = this.db.open();
-          PreparedStatement findPromotionLocalNpc =
-              connection.prepareStatement(
-                  "SELECT 1 FROM promotion_local_npc WHERE quest_id=? AND stage_id=? AND npc_id=?"); ) {
-        findPromotionLocalNpc.setString(1, localNpcKey);
-        findPromotionLocalNpc.setString(2, inputLocalNpcKey);
-        findPromotionLocalNpc.setString(3, localLocalNpcKey);
-
-        try (ResultSet rows = findPromotionLocalNpc.executeQuery()) {
-          enabled = rows.next();
-        }
-      }
-
-      return enabled;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Read scripted promotion NPC failed", failure);
-    }
+  public boolean localNpc(String questId, String stageId, String npcId) {
+    return PromotionNpcRules.localNpc(db, questId, stageId, npcId);
   }
 
   public boolean mentor(String mentorKey, String inputMentorKey) {
     return this.summonAllowed(mentorKey, inputMentorKey, null);
   }
 
-  public boolean summonAllowed(
-      String summonAllowedKey, String inputSummonAllowedKey, String localSummonAllowedKey) {
-    try {
-      boolean enabled;
-      try (Connection connection = this.db.open();
-          PreparedStatement findPromotionTrialMentor =
-              connection.prepareStatement(
-                  "SELECT 1 FROM promotion_trial_mentor WHERE stage_id=? AND npc_id=? AND (? IS NULL OR trainer_id=?)"); ) {
-        findPromotionTrialMentor.setString(1, summonAllowedKey);
-        findPromotionTrialMentor.setString(2, inputSummonAllowedKey);
-        findPromotionTrialMentor.setString(3, localSummonAllowedKey);
-        findPromotionTrialMentor.setString(4, localSummonAllowedKey);
-
-        try (ResultSet rows = findPromotionTrialMentor.executeQuery()) {
-          enabled = rows.next();
-        }
-      }
-
-      return enabled;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Read trial mentor policy failed", failure);
-    }
+  public boolean summonAllowed(String stageId, String npcId, String trainerId) {
+    return PromotionNpcRules.summonAllowed(db, stageId, npcId, trainerId);
   }
 
   public String templateClass(String templateClassKey) {

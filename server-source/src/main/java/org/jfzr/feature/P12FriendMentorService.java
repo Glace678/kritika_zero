@@ -321,33 +321,12 @@ public final class P12FriendMentorService {
           if (updated != 1) {
             throw new BusinessRejectionException("binding_not_active");
           }
-          return queryBinding(conn, bindingId);
+          return MentorReadModel.queryBinding(conn, bindingId);
         });
   }
 
   public static boolean claimGraduation(P12WaveStateDao stateDao, long bindingId) {
-    return stateDao.runAtomic(
-        true,
-        conn -> {
-          ensureMentorSchema(conn);
-          MentorBinding b = queryBinding(conn, bindingId);
-          if (!"ACTIVE".equals(b.status()) || b.graduated() || b.milestonePoints() < GRADUATION_POINTS) {
-            return false;
-          }
-          int n =
-              exec(
-                  conn,
-                  "UPDATE p12_mentor_binding SET status='GRADUATED',graduation_claimed=1,updated_at=? "
-                      + "WHERE id=? AND graduation_claimed=0 AND status='ACTIVE'",
-                  Instant.now().getEpochSecond(),
-                  bindingId);
-          if (n != 1) {
-            return false;
-          }
-          grantGraduationReward(conn, b.mentorId());
-          grantGraduationReward(conn, b.apprenticeId());
-          return true;
-        });
+    return MentorGraduation.claim(stateDao, bindingId);
   }
 
   public static long postBoard(
@@ -370,108 +349,16 @@ public final class P12FriendMentorService {
 
   public static PageResult<Long> listIds(
       P12WaveStateDao stateDao, String selectSql, int page, int pageSize) {
-    return listIdsWithArgs(stateDao, selectSql, page, pageSize);
+    return MentorReadModel.listIdsWithArgs(stateDao, selectSql, page, pageSize);
   }
 
   public static PageResult<Long> listIdsForActor(
       P12WaveStateDao stateDao, String selectSql, long actorId, int page, int pageSize) {
-    return listIdsWithArgs(stateDao, selectSql, page, pageSize, actorId, actorId);
-  }
-
-  private static PageResult<Long> listIdsWithArgs(
-      P12WaveStateDao stateDao, String selectSql, int page, int pageSize, Object... args) {
-    int safePage = Math.max(1, page);
-    int safeSize = Math.max(1, Math.min(50, pageSize));
-    return stateDao.runAtomic(
-        false,
-        conn -> {
-          ensureMentorSchema(conn);
-          String countSql = "SELECT COUNT(*) FROM (" + selectSql + ")";
-          int total = (int) scalar(conn, countSql, args);
-          int totalPages = Math.max(1, (total + safeSize - 1) / safeSize);
-          int offset = (safePage - 1) * safeSize;
-          List<Long> items = new ArrayList<>();
-          try (PreparedStatement ps =
-              conn.prepareStatement(selectSql + " LIMIT ? OFFSET ?")) {
-            int idx = 1;
-            for (Object a : args) {
-              ps.setObject(idx++, a);
-            }
-            ps.setInt(idx++, safeSize);
-            ps.setInt(idx, offset);
-            try (ResultSet rs = ps.executeQuery()) {
-              while (rs.next()) {
-                items.add(rs.getLong(1));
-              }
-            }
-          }
-          return new PageResult<>(List.copyOf(items), safePage, safeSize, total, totalPages);
-        });
+    return MentorReadModel.listIdsWithArgs(stateDao, selectSql, page, pageSize, actorId, actorId);
   }
 
   public static List<MentorBinding> listBindings(P12WaveStateDao stateDao, long actorId) {
-    return stateDao.runAtomic(
-        false,
-        conn -> {
-          ensureMentorSchema(conn);
-          List<MentorBinding> out = new ArrayList<>();
-          String sql =
-              "SELECT id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at "
-                  + "FROM p12_mentor_binding WHERE mentor_id=? OR apprentice_id=? ORDER BY id DESC";
-          try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setLong(1, actorId);
-            ps.setLong(2, actorId);
-            try (ResultSet rs = ps.executeQuery()) {
-              while (rs.next()) {
-                out.add(readBinding(rs));
-              }
-            }
-          }
-          return List.copyOf(out);
-        });
-  }
-
-  private static MentorBinding queryBinding(Connection conn, long id) throws SQLException {
-    String sql =
-        "SELECT id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at "
-            + "FROM p12_mentor_binding WHERE id=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, id);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          throw new BusinessRejectionException("binding_not_found");
-        }
-        return readBinding(rs);
-      }
-    }
-  }
-
-  private static MentorBinding readBinding(ResultSet rs) throws SQLException {
-    return new MentorBinding(
-        rs.getLong(1),
-        rs.getLong(2),
-        rs.getLong(3),
-        rs.getString(4),
-        rs.getInt(5),
-        rs.getInt(6) == 1,
-        rs.getLong(7));
-  }
-
-  private static void grantGraduationReward(Connection conn, long characterId) throws SQLException {
-    exec(
-        conn,
-        "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
-        GRADUATION_GOLD,
-        characterId,
-        GRADUATION_GOLD);
-    exec(
-        conn,
-        "CREATE TABLE IF NOT EXISTS p9_goods(owner INTEGER,item TEXT,n INTEGER CHECK(n>=0),PRIMARY KEY(owner,item))");
-    exec(
-        conn,
-        "INSERT INTO p9_goods VALUES(?,'P9_Essence',?) ON CONFLICT(owner,item) DO UPDATE SET n=n+excluded.n",
-        characterId,
-        GRADUATION_ESSENCE);
+    return MentorReadModel.listBindings(stateDao, actorId);
   }
 
   private static void fillPageOverrides(Map<String, Object> overrides, PageResult<Long> page) {
@@ -482,7 +369,7 @@ public final class P12FriendMentorService {
     overrides.put("ResultIds", page.items());
   }
 
-  private static int exec(Connection conn, String sql, Object... args) throws SQLException {
+  static int exec(Connection conn, String sql, Object... args) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       for (int i = 0; i < args.length; i++) {
         ps.setObject(i + 1, args[i]);
@@ -491,7 +378,7 @@ public final class P12FriendMentorService {
     }
   }
 
-  private static long scalar(Connection conn, String sql, Object... args) throws SQLException {
+  static long scalar(Connection conn, String sql, Object... args) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       for (int i = 0; i < args.length; i++) {
         ps.setObject(i + 1, args[i]);

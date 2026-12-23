@@ -81,66 +81,6 @@ public final class MonsterExperienceDao {
     statement.setInt(5, identityIndex);
   }
 
-  private static boolean flag(String flagKey, String inputFlagKey) {
-    String text = flagKey != null && !flagKey.isBlank() ? flagKey : inputFlagKey;
-    if (text.equalsIgnoreCase("true") || text.equals("1")) {
-      return true;
-    } else if (!text.equalsIgnoreCase("false") && !text.equals("0")) {
-      throw new IllegalArgumentException("Invalid configured boolean: " + text);
-    } else {
-      return false;
-    }
-  }
-
-  private static String setting(Connection connection, String settingKey) throws SQLException {
-    String text;
-    try (PreparedStatement findMonsterExpSetting =
-        connection.prepareStatement("SELECT value FROM monster_exp_setting WHERE key=?")) {
-      findMonsterExpSetting.setString(1, settingKey);
-
-      try (ResultSet rows = findMonsterExpSetting.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalStateException("Missing monster XP setting " + settingKey);
-        }
-
-        text = rows.getString(1);
-      }
-    }
-
-    return text;
-  }
-
-  private static double number(Connection connection, String numberKey) throws SQLException {
-    double doubleValue = Double.parseDouble(setting(connection, numberKey));
-    if (!Double.isFinite(doubleValue)) {
-      throw new IllegalStateException("Nonfinite XP setting");
-    } else {
-      return doubleValue;
-    }
-  }
-
-  private static double multiplier(
-      Connection connection, String multiplierKey, String inputMultiplierKey) throws SQLException {
-    double currentAmount;
-    try (PreparedStatement findMonsterExpMultiplier =
-        connection.prepareStatement(
-            "SELECT multiplier FROM monster_exp_multiplier WHERE kind=? AND name=?")) {
-      findMonsterExpMultiplier.setString(1, multiplierKey);
-      findMonsterExpMultiplier.setString(2, inputMultiplierKey);
-
-      try (ResultSet rows = findMonsterExpMultiplier.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalStateException(
-              "Missing monster XP multiplier " + multiplierKey + "/" + inputMultiplierKey);
-        }
-
-        currentAmount = rows.getDouble(1);
-      }
-    }
-
-    return currentAmount;
-  }
-
   public static record Reward(
       boolean applied, long amount, String reason, CharacterProgressionDao.Change progression) {}
 
@@ -178,8 +118,8 @@ public final class MonsterExperienceDao {
       }
 
       currentAmount *=
-          multiplier(connection, "CLASS", currentValue.value("ClassType"))
-              * multiplier(connection, "RANK", localValue);
+          MonsterXpConfiguration.multiplier(connection, "CLASS", currentValue.value("ClassType"))
+              * MonsterXpConfiguration.multiplier(connection, "RANK", localValue);
     }
 
     if (!Double.isFinite(currentAmount) || currentAmount < 0.0) {
@@ -209,12 +149,12 @@ public final class MonsterExperienceDao {
 
     localAmount =
         Math.max(
-            number(connection, "rate_min"), Math.min(number(connection, "rate_max"), localAmount));
+            MonsterXpConfiguration.number(connection, "rate_min"), Math.min(MonsterXpConfiguration.number(connection, "rate_max"), localAmount));
     double amount2 =
         currentAmount
             * localAmount
             * (1.0 + inputAmount)
-            * (enabled ? number(connection, "dead_player_rate") : 1.0);
+            * (enabled ? MonsterXpConfiguration.number(connection, "dead_player_rate") : 1.0);
     if (!Double.isFinite(amount2) || amount2 < 0.0) {
       throw new IllegalStateException("Invalid final monster XP");
     }
@@ -223,8 +163,8 @@ public final class MonsterExperienceDao {
       identifier =
           (long)
               Math.max(
-                  number(connection, "grant_min"),
-                  Math.min(number(connection, "grant_max"), Math.floor(amount2)));
+                  MonsterXpConfiguration.number(connection, "grant_min"),
+                  Math.min(MonsterXpConfiguration.number(connection, "grant_max"), Math.floor(amount2)));
     }
 
     return identifier;
@@ -272,7 +212,7 @@ public final class MonsterExperienceDao {
                 ? state.level()
                 : currentRows.getInt(1);
         boolean currentEnabled =
-            flag(currentRows.getString(3), setting(connection, "stage_default_give_exp"));
+            MonsterXpConfiguration.flag(currentRows.getString(3), MonsterXpConfiguration.setting(connection, "stage_default_give_exp"));
         return new StageXpRules(currentNumber, currentEnabled);
       }
     }
@@ -322,8 +262,8 @@ public final class MonsterExperienceDao {
     } else if (NpcClassifier.kindOf(deathKey2) != NpcClassifier.Kind.HOSTILE
         || currentValue.value("RaceId").equals("Destructibleobject")) {
       text = "NOT_HOSTILE";
-    } else if (!flag(
-        currentValue.value("GiveExpWhenDie"), setting(connection, "npc_default_give_exp"))) {
+    } else if (!MonsterXpConfiguration.flag(
+        currentValue.value("GiveExpWhenDie"), MonsterXpConfiguration.setting(connection, "npc_default_give_exp"))) {
       text = "NPC_DISABLED";
     } else {
       identifier =

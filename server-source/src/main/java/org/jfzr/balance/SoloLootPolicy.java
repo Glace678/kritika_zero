@@ -8,7 +8,6 @@ package org.jfzr.balance;
 import java.sql.*;
 import java.util.*;
 import java.util.random.RandomGenerator;
-import java.util.regex.Pattern;
 
 /**
  * Per-world catalog of native random equipment templates. The server's ordinary generated-gear
@@ -28,8 +27,6 @@ public final class SoloLootPolicy {
   private record Book(List<Entry> gear, Map<Integer, Set<String>> classes, Set<String> ids) {}
 
   private volatile Book book;
-  private static final Pattern LEVELS =
-      Pattern.compile("\\s*\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)\\s*");
 
   public static int difficulty(String difficultyKey) {
     return switch (String.valueOf(difficultyKey).toUpperCase(Locale.ROOT)) {
@@ -134,7 +131,7 @@ public final class SoloLootPolicy {
         AND EXISTS(SELECT 1 FROM stage_settlement_template_status st WHERE st.item_id=ItemInfo.Id) ORDER BY row_id
         """)) {
         while (rows.next()) {
-          var matcher = LEVELS.matcher(rows.getString(5) == null ? "" : rows.getString(5));
+          var matcher = SoloSetLootCatalog.levels(rows.getString(5) == null ? "" : rows.getString(5));
           if (!matcher.matches()) {
             continue;
           }
@@ -194,7 +191,7 @@ public final class SoloLootPolicy {
 
         String rule = rows.getString(3);
         if (rule != null && !rule.isBlank()) {
-          var matcher = LEVELS.matcher(rule);
+          var matcher = SoloSetLootCatalog.levels(rule);
           if (!matcher.matches()
               || owner.level < Integer.parseInt(matcher.group(1))
               || owner.level > Integer.parseInt(matcher.group(2))) {
@@ -318,7 +315,6 @@ public final class SoloLootPolicy {
     return alreadyOwned ? 1 : 5;
   }
 
-  private record Piece(long row, String id, String set, String part, int level, boolean owned) {}
 
   public Gear clearSet(
       Connection connection,
@@ -339,17 +335,17 @@ public final class SoloLootPolicy {
     // A HELL bonus card may reach the adjacent tier (59->60); never grant unequippable gear.
     int top = Math.min(owner.level(), Math.addExact(ceiling, difficulty == 3 ? 1 : 0));
     boolean legendary = rng.nextInt(100) < legendarySetChance(difficulty);
-    var chosen = setPool(connection, role, owner, floor, top, legendary ? "LEGENDARY" : "RARE");
+    var chosen = SoloSetLootCatalog.setPool(connection, role, owner, floor, top, legendary ? "LEGENDARY" : "RARE");
     String grade = legendary ? "LEGENDARY" : "RARE";
     if (chosen.isEmpty() && legendary) {
       grade = "RARE";
-      chosen = setPool(connection, role, owner, floor, top, grade);
+      chosen = SoloSetLootCatalog.setPool(connection, role, owner, floor, top, grade);
     }
     if (chosen.isEmpty()) {
       return null;
     }
 
-    var options = preferIncompleteSets(chosen);
+    var options = SoloSetLootCatalog.preferIncompleteSets(chosen);
     var choices = new ArrayList<>(options.values());
     var parts = choices.get(rng.nextInt(choices.size()));
     int total =
@@ -365,122 +361,6 @@ public final class SoloLootPolicy {
       }
     }
     throw new SQLException("Unreachable set-part distribution");
-  }
-
-  private static Map<String, Map<String, List<Piece>>> preferIncompleteSets(
-      Map<String, Map<String, List<Piece>>> chosen) {
-    // Prioritise completion of an already owned, still incomplete set, without selecting a set
-    // by its number of contributing item variants. Within the chosen set draw *parts* first.
-    var partial = new TreeMap<String, Map<String, List<Piece>>>();
-    var fresh = new TreeMap<String, Map<String, List<Piece>>>();
-    var complete = new TreeMap<String, Map<String, List<Piece>>>();
-    for (var set : chosen.entrySet()) {
-      long have =
-          set.getValue().values().stream()
-              .filter(pieceList -> pieceList.getFirst().owned())
-              .count();
-      TreeMap<String, Map<String, List<Piece>>> setGroup;
-      if (have == 0) {
-        setGroup = fresh;
-      } else {
-        if (have == set.getValue().size()) {
-          setGroup = complete;
-        } else {
-          setGroup = partial;
-        }
-      }
-      (setGroup).put(set.getKey(), set.getValue());
-    }
-    TreeMap<String, Map<String, List<Piece>>> options;
-    if (!partial.isEmpty()) {
-      options = partial;
-    } else {
-      if (!fresh.isEmpty()) {
-        options = fresh;
-      } else {
-        options = complete;
-      }
-    }
-    return options;
-  }
-
-  private static boolean wearableSetLevel(String limits, int ownerLevel) {
-    if (limits == null || limits.isBlank()) {
-      return true;
-    }
-    var matcher = LEVELS.matcher(limits);
-    return matcher.matches()
-        && ownerLevel >= Integer.parseInt(matcher.group(1))
-        && ownerLevel <= Integer.parseInt(matcher.group(2));
-  }
-
-  private Map<String, Map<String, List<Piece>>> setPool(
-      Connection connection, long role, Owner owner, int floor, int ceiling, String grade)
-      throws SQLException {
-    var owned = new HashSet<String>();
-    try (var findItemInfo =
-        connection.prepareStatement(
-            """
-      SELECT i.EquipInfo_EquipmentSetInfoId,i.EquipInfo_EquipPart FROM ItemInfo i JOIN
-      (SELECT item_row_id AS rid FROM character_inventory WHERE character_id=? AND stack_count>0
-       UNION SELECT equip_id FROM character_equipment WHERE character_id=?) o ON o.rid=i.row_id
-      WHERE i.EquipInfo_EquipmentSetInfoId IS NOT NULL
-      """)) {
-      findItemInfo.setLong(1, role);
-      findItemInfo.setLong(2, role);
-      try (var rows = findItemInfo.executeQuery()) {
-        while (rows.next()) {
-          owned.add(rows.getString(1) + "/" + rows.getString(2));
-        }
-      }
-    }
-    var out = new TreeMap<String, Map<String, List<Piece>>>();
-    // These are statically defined equipment, not random templates that need generated stats.
-    try (var statement =
-        connection.prepareStatement(
-            """
-      SELECT i.row_id,i.Id,i.EquipInfo_EquipmentSetInfoId,i.EquipInfo_EquipPart,CAST(i.ItemLevel AS INTEGER),i.EquipInfo_LimitLevel
-      FROM ItemInfo i JOIN EquipmentSetInfo e ON e.Id=i.EquipInfo_EquipmentSetInfoId AND e.src_file='Item/EquipmentSetInfo.xml'
-      WHERE i.InventoryTab='EQUIPMENT_TAB' AND i.Grade=? AND CAST(i.ItemLevel AS INTEGER) BETWEEN ? AND ?
-      AND COALESCE(i.EquipInfo_EquipPart,'')<>'' AND COALESCE(i.StatusCondition_key,'')=''
-      AND lower(COALESCE(i.NoDropFromStageClear,'')) NOT IN ('true','1')
-      AND lower(COALESCE(i.EquipInfo_IsTemplateItem,'')) NOT IN ('true','1')
-      AND (COALESCE(i.EquipInfo_EquipCategory,'')='' OR EXISTS
-      (SELECT 1 FROM class_equip_category ce WHERE ce.class_type=? AND ce.category=i.EquipInfo_EquipCategory))
-      ORDER BY CAST(i.ItemLevel AS INTEGER) DESC,i.row_id
-      """)) {
-      statement.setString(1, grade);
-      statement.setInt(2, floor);
-      statement.setInt(3, ceiling);
-      statement.setInt(4, owner.cls());
-      int best = -1;
-      try (var currentRows = statement.executeQuery()) {
-        while (currentRows.next()) {
-          int lv = currentRows.getInt(5);
-          if (best >= 0 && lv < best) {
-            break;
-          }
-
-          if (!wearableSetLevel(currentRows.getString(6), owner.level())) {
-            continue;
-          }
-          String set = currentRows.getString(3), part = currentRows.getString(4);
-          best = lv;
-          var piece =
-              new Piece(
-                  currentRows.getLong(1),
-                  currentRows.getString(2),
-                  set,
-                  part,
-                  lv,
-                  owned.contains(set + "/" + part));
-          out.computeIfAbsent(set, ignoredSet -> new TreeMap<>())
-              .computeIfAbsent(part, ignoredPart -> new ArrayList<>())
-              .add(piece);
-        }
-      }
-    }
-    return out;
   }
 
   public static int misses(Connection connection, long role) throws SQLException {

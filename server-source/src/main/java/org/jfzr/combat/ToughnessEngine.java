@@ -355,8 +355,8 @@ public final class ToughnessEngine {
 
     double amount =
         currentTarget.nativeGauge
-            ? nativeLoss(currentTarget, hit)
-            : hit.appliedDamage() * typeFactor(hit.type());
+            ? ToughnessDamageFormula.nativeLoss(currentTarget.values, hit)
+            : hit.appliedDamage() * ToughnessDamageFormula.typeFactor(policy.feedback(), hit.type());
     if (!Double.isFinite(amount) || amount <= 0) {
       return false;
     }
@@ -370,45 +370,6 @@ public final class ToughnessEngine {
     return true;
   }
 
-  private double typeFactor(HitType type) {
-    var feedbackTuning = policy.feedback();
-    return switch (type) {
-      case CRASH -> feedbackTuning.crash();
-      case GRAB -> feedbackTuning.grab();
-      case EX -> feedbackTuning.ex();
-      default -> 1;
-    };
-  }
-
-  private static double nativeLoss(Target inputTarget, Hit hit) {
-    double amount = hit.skillRate() * 100;
-    amount *=
-        ToughnessCatalog.number(
-            inputTarget.values, "TG_ElementalDmgRate_" + hit.element().toUpperCase(Locale.ROOT), 1);
-    amount *=
-        ToughnessCatalog.number(
-            inputTarget.values, "TG_PhysicalDmgRate_" + hit.physical().toUpperCase(Locale.ROOT), 1);
-    double armor = ToughnessCatalog.number(inputTarget.values, "TG_SetArmor", 0);
-    if (armor > 0) {
-      amount = Math.max(.1, amount - armor);
-    }
-
-    double ignored = ToughnessCatalog.number(inputTarget.values, "TG_SetIgnoreLessDmg", 0);
-    if (ignored > 0 && amount <= ignored) {
-      amount = 0;
-    }
-
-    double max = ToughnessCatalog.number(inputTarget.values, "TG_SetMaxDmg", 0);
-    if (max > 0) {
-      amount = Math.min(amount, max);
-    }
-
-    if (hit.type() == HitType.CRASH) {
-      amount *= ToughnessCatalog.number(inputTarget.values, "TG_SuperArmorCrashRate", 1);
-    }
-
-    return amount;
-  }
 
   public synchronized void advance(long now) {
     for (Target currentTarget : targets.values()) {

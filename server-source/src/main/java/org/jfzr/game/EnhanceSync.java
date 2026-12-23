@@ -342,7 +342,7 @@ public final class EnhanceSync {
     if (protectFlag && !hasProtection) {
       throw new IllegalArgumentException("Protection flag set without a valid protection scroll");
     }
-    int misses = readMisses(conn, targetId, owner);
+    int misses = EnhanceInventoryWrites.readMisses(conn, targetId, owner);
     int chanceBps = Math.min(10000, SoloEconomy.enhanceChance((int) curEnh, misses) + bonusBps);
     boolean improved = rng.nextInt(10000) < chanceBps;
     boolean downgraded = !improved && !hasProtection && curEnh >= 10;
@@ -353,10 +353,10 @@ public final class EnhanceSync {
       next = (int) curEnh - 1;
     }
     int blessing = improved ? 0 : Math.min(10, misses + 1);
-    execUpdate(conn, "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?", fee, owner, fee);
-    decrementStack(conn, owner, stone[0], (int) stone[1], 1);
-    execUpdate(conn, "UPDATE character_inventory SET enhance_level=? WHERE id=? AND character_id=?", next, targetId, owner);
-    execUpdate(conn,
+    EnhanceInventoryWrites.execUpdate(conn, "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?", fee, owner, fee);
+    EnhanceInventoryWrites.decrementStack(conn, owner, stone[0], (int) stone[1], 1);
+    EnhanceInventoryWrites.execUpdate(conn, "UPDATE character_inventory SET enhance_level=? WHERE id=? AND character_id=?", next, targetId, owner);
+    EnhanceInventoryWrites.execUpdate(conn,
         "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(?,?,?) "
             + "ON CONFLICT(instance_id) DO UPDATE SET misses=excluded.misses,character_id=excluded.character_id",
         targetId, owner, blessing);
@@ -424,7 +424,7 @@ public final class EnhanceSync {
           if (id == targetId || used < 1 || stack < used || (runeBonusBps(itemId) == 0 && !isProtectionItem(itemId))) {
             throw new IllegalArgumentException("Invalid enhance rune item: " + itemId);
           }
-          decrementStack(conn, owner, id, stack, used);
+          EnhanceInventoryWrites.decrementStack(conn, owner, id, stack, used);
           out.add(new ConsumedRune(id, tab, entry.getKey(), itemId, used, stack - used));
         }
       }
@@ -432,47 +432,6 @@ public final class EnhanceSync {
     return out;
   }
 
-  private static int readMisses(Connection conn, long itemId, long owner) throws SQLException {
-    String sql = "SELECT misses FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, itemId);
-      ps.setLong(2, owner);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : 0;
-      }
-    }
-  }
-
-  private static void decrementStack(Connection conn, long owner, long id, int stack, int used)
-      throws SQLException {
-    String sql = stack == used
-        ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND stack_count=?"
-        : "UPDATE character_inventory SET stack_count=stack_count-? WHERE id=? AND character_id=? AND stack_count=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      if (stack == used) {
-        ps.setLong(1, id);
-        ps.setLong(2, owner);
-        ps.setInt(3, stack);
-      } else {
-        ps.setInt(1, used);
-        ps.setLong(2, id);
-        ps.setLong(3, owner);
-        ps.setInt(4, stack);
-      }
-      if (ps.executeUpdate() != 1) {
-        throw new IllegalStateException("Enhance material stack changed concurrently");
-      }
-    }
-  }
-
-  private static void execUpdate(Connection conn, String sql, Object... args) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      ps.executeUpdate();
-    }
-  }
 
   private EnhanceSync() {}
 }

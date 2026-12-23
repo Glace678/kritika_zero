@@ -5,6 +5,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.FormulaTables;
 import org.jfzr.combat.NpcCombatStatsResolver;
@@ -246,15 +247,14 @@ public final class Phase4BalanceAndFeatureChecks {
       int charLv,
       String charCls)
       throws Exception {
-    // Pick first PET collection with non-empty RewardStatus
-    CollectionPassiveService.Entry petEntry =
-        colCatalog.values().stream()
-            .filter(
-                inputEntry ->
-                    inputEntry.category() == CollectionPassiveService.Category.PET
-                        && !inputEntry.rewardStatus().isEmpty())
-            .findFirst()
-            .orElseThrow();
+    // A first-unlock test must choose an obtainable pet that this fixture account does not own.
+    var alreadyOwned = Set.copyOf(CollectionPassiveService.unlockedForCharacter(db, charId));
+    CollectionPassiveService.Entry petEntry = colCatalog.values().stream()
+        .filter(entry -> entry.category() == CollectionPassiveService.Category.PET)
+        .filter(entry -> entry.registrations().isEmpty() && !entry.rewardStatus().isEmpty())
+        .filter(entry -> !alreadyOwned.contains(entry.category().name() + ":" + entry.id()))
+        .min(java.util.Comparator.comparing(CollectionPassiveService.Entry::id))
+        .orElseThrow(() -> new AssertionError("No unowned, directly unlockable PET in fixture"));
     var eqDao = new org.jfzr.data.dao.EquipmentDao(db, resourceRoot.toString());
     var snap = eqDao.snapshot(charId);
     PlayerStatusCalculator calc = new PlayerStatusCalculator(db, resourceRoot.toString());
