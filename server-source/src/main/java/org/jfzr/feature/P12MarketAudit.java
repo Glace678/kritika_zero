@@ -1,0 +1,156 @@
+// 【模块职责】静态商品换汇价格图、套利检查与物品守恒。
+// 【上游入口与下游输出】P12EconomyService 分派，保持原公开签名、货币类型、写入顺序和事务。
+// 【线程模型与不变量】不创建额外线程或连接；沿用进场状态、消费校验与回滚策略。
+// 【安全修改指南】使用隔离虚拟角色的既有商店和守恒回归，不改经济数值或正式数据。
+
+package org.jfzr.feature;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12ContentCatalogDao;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12EconomyService.PriceEdge;
+import org.jfzr.feature.P12EconomyService.ArbitrageAuditResult;
+
+final class P12MarketAudit {
+  private P12MarketAudit() {}
+
+  private static final Map<Database, ArbitrageAuditResult> ARBITRAGE_CACHE =
+      Collections.synchronizedMap(new WeakHashMap<>());
+
+  static void clearArbitrageCache(Database database) {
+    if (database != null) {
+      ARBITRAGE_CACHE.remove(database);
+    }
+  }
+
+  static boolean enforceRuntimeArbitrageGuard(P12WaveStateDao stateDao) {
+    if (stateDao == null || stateDao.database() == null) {
+      return true;
+    }
+    Database database = stateDao.database();
+    ArbitrageAuditResult cached = ARBITRAGE_CACHE.get(database);
+    if (cached == null) {
+      cached = auditRuntimeShopArbitrage(new P12ContentCatalogDao(database));
+      ARBITRAGE_CACHE.put(database, cached);
+    }
+    return !cached.arbitrageDetected();
+  }
+
+  static List<PriceEdge> buildRuntimeShopPriceEdges(P12ContentCatalogDao catalogDao) {
+    return buildRuntimeShopPriceEdges(catalogDao.loadRuntimeNpcShopOffers());
+  }
+
+  static List<PriceEdge> buildRuntimeShopPriceEdges(
+      List<P12ContentCatalogDao.ShopOfferPrice> offers) {
+    if (offers == null || offers.isEmpty()) {
+      return List.of();
+    }
+    List<PriceEdge> edges = new ArrayList<>(offers.size() * 2);
+    for (P12ContentCatalogDao.ShopOfferPrice offer : offers) {
+      if (!offer.canSell() || offer.buyGold() <= 0L || offer.unitSellPrice() <= 0L) {
+        continue;
+      }
+      String assetNode = "ITEM:" + offer.itemId();
+      double buyRate = (double) Math.max(1, offer.stackCount()) / (double) offer.buyGold();
+      double sellRate = (double) offer.unitSellPrice();
+      edges.add(new PriceEdge("GOLD", assetNode, buyRate));
+      edges.add(new PriceEdge(assetNode, "GOLD", sellRate));
+    }
+    return List.copyOf(edges);
+  }
+
+  static ArbitrageAuditResult auditRuntimeShopArbitrage(P12ContentCatalogDao catalogDao) {
+    List<P12ContentCatalogDao.ShopOfferPrice> offers = catalogDao.loadRuntimeNpcShopOffers();
+    return auditShopSnapshot(offers);
+  }
+
+  static ArbitrageAuditResult auditShopSnapshot(List<P12ContentCatalogDao.ShopOfferPrice> offers) {
+    List<PriceEdge> edges = buildRuntimeShopPriceEdges(offers);
+    boolean hasCycle = !edges.isEmpty() && hasNegativeWeightArbitrageCycle(edges);
+    Map<String, Long> highestSell = new HashMap<>();
+    for (var offer : offers) {
+      if (offer.canSell() && offer.unitSellPrice() > 0) {
+        highestSell.merge(offer.itemId(), offer.unitSellPrice(), Math::max);
+      }
+    }
+    for (var offer : offers) {
+      if (offer.buyGold() > 0 && offer.stackCount() > 0
+          && highestSell.getOrDefault(offer.itemId(), 0L) > offer.buyGold() / offer.stackCount()) {
+        hasCycle = true;
+        break;
+      }
+    }
+    return new ArbitrageAuditResult(offers.size(), hasCycle);
+  }
+
+  static boolean verifyUidConservation(
+      Set<Long> beforePartyA,
+      Set<Long> beforePartyB,
+      Set<Long> afterPartyA,
+      Set<Long> afterPartyB) {
+    if (beforePartyA == null || beforePartyB == null || afterPartyA == null || afterPartyB == null) {
+      return false;
+    }
+    for (Long uid : beforePartyA) {
+      if (beforePartyB.contains(uid)) {
+        return false;
+      }
+    }
+    for (Long uid : afterPartyA) {
+      if (afterPartyB.contains(uid)) {
+        return false;
+      }
+    }
+    Set<Long> unionBefore = new HashSet<>(beforePartyA);
+    unionBefore.addAll(beforePartyB);
+    Set<Long> unionAfter = new HashSet<>(afterPartyA);
+    unionAfter.addAll(afterPartyB);
+    return unionBefore.equals(unionAfter);
+  }
+
+  static boolean hasNegativeWeightArbitrageCycle(List<PriceEdge> edges) {
+    if (edges == null || edges.isEmpty()) {
+      return false;
+    }
+    Set<String> assets = new HashSet<>();
+    for (PriceEdge edge : edges) {
+      if (edge.rate() <= 0.0 || !Double.isFinite(edge.rate())) {
+        throw new IllegalArgumentException("Exchange/shop rate must be strictly positive");
+      }
+      assets.add(edge.fromAsset());
+      assets.add(edge.toAsset());
+    }
+    Map<String, Double> distance = new HashMap<>();
+    for (String asset : assets) {
+      distance.put(asset, 0.0);
+    }
+    int vertexCount = assets.size();
+    for (int step = 0; step < vertexCount - 1; step++) {
+      if (!relaxAllEdges(edges, distance)) {
+        return false;
+      }
+    }
+    return relaxAllEdges(edges, distance);
+  }
+
+  private static boolean relaxAllEdges(List<PriceEdge> edges, Map<String, Double> distance) {
+    boolean improved = false;
+    for (PriceEdge edge : edges) {
+      double weight = -Math.log(edge.rate());
+      double candidate = distance.get(edge.fromAsset()) + weight;
+      if (candidate < distance.get(edge.toAsset()) - 1e-9) {
+        distance.put(edge.toAsset(), candidate);
+        improved = true;
+      }
+    }
+    return improved;
+  }
+}
