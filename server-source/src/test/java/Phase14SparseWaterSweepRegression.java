@@ -23,9 +23,42 @@ public final class Phase14SparseWaterSweepRegression {
     "f4b2b17b3e41f29caa28a8fadbec93251f379f66a6ee57a5919d300f173bdcc0"
   };
 
+  private static volatile ShallowWater retained;
   private Phase14SparseWaterSweepRegression() {}
 
+  private static void constructionBytes(boolean sparse, boolean symmetric) {
+    final int width = 128;
+    double[] bed = new double[width * width];
+    boolean[] mask = new boolean[bed.length];
+    for (int index = 0; index < mask.length; index++) {
+      mask[index] = !sparse || index % 193 == 1;
+    }
+    var bean = java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.ThreadMXBean.class);
+    if (!bean.isThreadAllocatedMemorySupported()) {
+      throw new IllegalStateException("JDK allocation counter unavailable");
+    }
+    bean.setThreadAllocatedMemoryEnabled(true);
+    for (int warm = 0; warm < 3; warm++) {
+      retained = new ShallowWater(width, width, .18, .21, bed, mask, symmetric);
+    }
+    long before = bean.getCurrentThreadAllocatedBytes();
+    final int samples = 4;
+    for (int sample = 0; sample < samples; sample++) {
+      retained = new ShallowWater(width, width, .18, .21, bed, mask, symmetric);
+    }
+    long bytes = (bean.getCurrentThreadAllocatedBytes() - before) / samples;
+    retained = null;
+    System.out.printf("CONSTRUCT sparse=%b symmetric=%b bytes=%d%n", sparse, symmetric, bytes);
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && args[0].equals("--construction-bytes")) {
+      for (boolean sparse : new boolean[] {true, false}) {
+        constructionBytes(sparse, true);
+        constructionBytes(sparse, false);
+      }
+      return;
+    }
     String[] actual = new String[EXPECTED.length];
     int caseIndex = 0;
     for (boolean sparse : new boolean[] {true, false}) {

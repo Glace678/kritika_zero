@@ -16,7 +16,7 @@ import java.util.Arrays;
  */
 public final class ShallowWater {
     public static final double GRAVITY = 9.81;
-    private static final double DRY_TOLERANCE = 1e-10;
+    static final double DRY_TOLERANCE = 1e-10;
     // Symmetric HLL cancels a donor cell's two opposite velocity terms (see PROOF.md).
     private static final double SYMMETRIC_CFL = 0.45;
     private static final double ASYMMETRIC_CFL = 0.225;
@@ -29,21 +29,13 @@ public final class ShallowWater {
     private final double dy;
     private final double[] bed;
     private final boolean[] active;
-    private final int[] sparseCells;
-    private final int[] sparseXFaces;
-    private final int[] sparseYFaces;
     private final boolean symmetricHll;
     private State current;
     private final State intermediate;
     private State advanced;
-    private final double[] surface;
-    private final double[] baseWave;
-    private final double[] signalX;
-    private final double[] signalY;
-    private final double[] velocityX;
-    private final double[] velocityY;
+    private final ShallowWaterFlux flux;
 
-    private static final class State {
+    static final class State {
         final double[] depth;
         final double[] qx;
         final double[] qy;
@@ -85,72 +77,14 @@ public final class ShallowWater {
         if (activeCells != null && activeCells.length != bed.length) {
             throw new IllegalArgumentException("Active-cell mask size mismatch");
         }
-        if (activeCells == null) {
-            active = null;
-        } else {
-            active = activeCells.clone();
-        }
-        boolean sparse = sparseMask(active);
-        if (sparse) {
-            sparseCells = activeCellsInOrder();
-            sparseXFaces = sparseFaces(1, height, width - 1);
-            sparseYFaces = sparseFaces(width, height - 1, width);
-        } else {
-            sparseCells = null;
-            sparseXFaces = null;
-            sparseYFaces = null;
-        }
+        active = activeCells == null ? null : activeCells.clone();
         for (double elevation : this.bed) {
             requireFinite(elevation);
         }
         current = new State(bed.length);
         intermediate = new State(bed.length);
         advanced = new State(bed.length);
-        surface = new double[bed.length];
-        baseWave = new double[bed.length];
-        velocityX = new double[bed.length];
-        signalX = new double[bed.length];
-        signalY = new double[bed.length];
-        velocityY = new double[bed.length];
-    }
-
-    private static boolean sparseMask(boolean[] mask) {
-        if (mask == null) {
-            return false;
-        }
-        int wettable = 0;
-        for (boolean usable : mask) {
-            if (usable && ++wettable > mask.length / 4) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private int[] activeCellsInOrder() {
-        int[] cells = new int[active.length / 4];
-        int count = 0;
-        for (int index = 0; index < active.length; index++) {
-            if (active[index]) {
-                cells[count++] = index;
-            }
-        }
-        return Arrays.copyOf(cells, count);
-    }
-
-    private int[] sparseFaces(int stride, int rows, int columns) {
-        // Preserve the dense traversal order and all active/solid wall faces.
-        int[] faces = new int[bed.length];
-        int count = 0;
-        for (int row = 0; row < rows; row++) {
-            int start = row * width;
-            for (int left = start; left < start + columns; left++) {
-                if (active[left] || active[left + stride]) {
-                    faces[count++] = left;
-                }
-            }
-        }
-        return Arrays.copyOf(faces, count);
+        flux = new ShallowWaterFlux(width, height, this.bed, active, symmetricHll);
     }
 
     public void setCell(int x, int y, double depth, double qx, double qy) {
@@ -216,7 +150,7 @@ public final class ShallowWater {
         if (!(upperBoundSeconds > 0.0)) {
             throw new IllegalArgumentException("Positive time cap required");
         }
-        double firstSpeed = prepare(current);
+        double firstSpeed = flux.prepare(current);
         double dt = Math.min(upperBoundSeconds, PREDICTOR_MARGIN * stableStep(firstSpeed));
         for (int retry = 0; retry < MAX_RETRIES && dt > 0.0; retry++) {
             if (attemptStep(dt)) {
@@ -226,7 +160,7 @@ public final class ShallowWater {
                 return dt;
             }
             dt *= 0.5;
-            prepare(current);
+            flux.prepare(current);
         }
         throw new ArithmeticException("Could not find an admissible SSP-RK2 step");
     }
@@ -235,7 +169,7 @@ public final class ShallowWater {
         if (!euler(current, intermediate, dt)) {
             return false;
         }
-        double secondSpeed = prepare(intermediate);
+        double secondSpeed = flux.prepare(intermediate);
         if (dt > stableStep(secondSpeed) || !euler(intermediate, advanced, dt)) {
             return false;
         }
@@ -252,48 +186,14 @@ public final class ShallowWater {
         if (speed == 0.0) {
             return Double.POSITIVE_INFINITY;
         }
-        double cfl = ASYMMETRIC_CFL;
-        if (symmetricHll) {
-            cfl = SYMMETRIC_CFL;
-        }
+        double cfl = symmetricHll ? SYMMETRIC_CFL : ASYMMETRIC_CFL;
         return cfl * Math.min(dx, dy) / speed;
-    }
-
-    private double prepare(State state) {
-        double maxSpeed = 0.0;
-        if (sparseCells != null) {
-            // Fixed solids never enter reconstruction. Their wall velocities remain zero.
-            for (int index : sparseCells) {
-                maxSpeed = Math.max(maxSpeed, prepareCell(state, index));
-            }
-            return maxSpeed;
-        }
-        for (int index = 0; index < bed.length; index++) {
-            maxSpeed = Math.max(maxSpeed, prepareCell(state, index));
-        }
-        return maxSpeed;
-    }
-
-    private double prepareCell(State state, int index) {
-        double depth = state.depth[index];
-        surface[index] = depth + bed[index];
-        velocityX[index] = 0.0;
-        velocityY[index] = 0.0;
-        if (depth > DRY_TOLERANCE) {
-            velocityX[index] = state.qx[index] / depth;
-            velocityY[index] = state.qy[index] / depth;
-        }
-        double wave = Math.sqrt(GRAVITY * depth);
-        baseWave[index] = wave;
-        signalX[index] = Math.abs(velocityX[index]) + wave;
-        signalY[index] = Math.abs(velocityY[index]) + wave;
-        return Math.max(signalX[index], signalY[index]);
     }
 
     private boolean euler(State input, State output, double dt) {
         copy(input, output);
-        sweep(input, output, true, dt / dx);
-        sweep(input, output, false, dt / dy);
+        flux.sweep(input, output, true, dt / dx);
+        flux.sweep(input, output, false, dt / dy);
         for (int index = 0; index < bed.length; index++) {
             if (!(output.depth[index] >= 0.0) || !Double.isFinite(output.depth[index])
                     || !Double.isFinite(output.qx[index]) || !Double.isFinite(output.qy[index])) {
@@ -308,173 +208,6 @@ public final class ShallowWater {
         System.arraycopy(input.depth, 0, output.depth, 0, bed.length);
         System.arraycopy(input.qx, 0, output.qx, 0, bed.length);
         System.arraycopy(input.qy, 0, output.qy, 0, bed.length);
-    }
-
-    private void sweep(State input, State output, boolean alongX, double dtOverSpacing) {
-        int stride = width;
-        int rowCount = height - 1;
-        int columnCount = width;
-        double[] boundedSignal = signalY;
-        double[] normalVelocity = velocityY;
-        double[] tangentVelocity = velocityX;
-        double[] normalMomentum = output.qy;
-        double[] tangentMomentum = output.qx;
-        int[] sparseFaces = sparseYFaces;
-        if (alongX) {
-            stride = 1;
-            rowCount = height;
-            columnCount = width - 1;
-            boundedSignal = signalX;
-            normalVelocity = velocityX;
-            tangentVelocity = velocityY;
-            normalMomentum = output.qx;
-            tangentMomentum = output.qy;
-            sparseFaces = sparseXFaces;
-        }
-        if (sparseFaces == null) {
-            sweepInterior(input, output, stride, rowCount, columnCount, dtOverSpacing,
-                    normalVelocity, tangentVelocity, normalMomentum, tangentMomentum, boundedSignal);
-        } else {
-            sweepSparse(input, output, sparseFaces, stride, dtOverSpacing,
-                    normalVelocity, tangentVelocity, normalMomentum, tangentMomentum, boundedSignal);
-        }
-        updateWalls(input, normalVelocity, normalMomentum, stride, alongX, dtOverSpacing);
-    }
-
-    private void sweepInterior(State input, State output, int stride, int rowCount, int columnCount,
-            double scale, double[] normalVelocity, double[] tangentVelocity, double[] normalMomentum,
-            double[] tangentMomentum, double[] boundedSignal) {
-        for (int row = 0; row < rowCount; row++) {
-            int start = row * width;
-            for (int left = start; left < start + columnCount; left++) {
-                int right = left + stride;
-                if (active == null || (active[left] && active[right])) {
-                    updateFace(input, output, left, right, scale, normalVelocity, tangentVelocity,
-                            normalMomentum, tangentMomentum, boundedSignal);
-                } else {
-                    updateMaskWall(input, left, right, scale, normalVelocity, normalMomentum);
-                }
-            }
-        }
-    }
-
-    private void sweepSparse(State input, State output, int[] faces, int stride, double scale,
-            double[] normalVelocity, double[] tangentVelocity, double[] normalMomentum,
-            double[] tangentMomentum, double[] boundedSignal) {
-        for (int left : faces) {
-            int right = left + stride;
-            if (active[left] && active[right]) {
-                updateFace(input, output, left, right, scale, normalVelocity, tangentVelocity,
-                        normalMomentum, tangentMomentum, boundedSignal);
-            } else {
-                updateMaskWall(input, left, right, scale, normalVelocity, normalMomentum);
-            }
-        }
-    }
-
-    private void updateMaskWall(State input, int left, int right, double scale, double[] velocity,
-            double[] momentum) {
-        if (active[left]) {
-            momentum[left] -= wallPressure(input.depth[left], velocity[left], scale);
-        }
-        if (active[right]) {
-            momentum[right] += wallPressure(input.depth[right], -velocity[right], scale);
-        }
-    }
-
-    private void updateFace(State input, State output, int left, int right, double scale,
-            double[] normalVelocity, double[] tangentVelocity, double[] normalMomentum, double[] tangentMomentum,
-            double[] boundedSignal) {
-        double leftDepth = input.depth[left];
-        double rightDepth = input.depth[right];
-        if (bed[left] < bed[right]) {
-            leftDepth = Math.max(0.0, surface[left] - bed[right]);
-        } else if (bed[right] < bed[left]) {
-            rightDepth = Math.max(0.0, surface[right] - bed[left]);
-        }
-        double leftNormal = normalVelocity[left];
-        double rightNormal = normalVelocity[right];
-
-        // The exact resting-lake shortcut also covers pairs of completely dry cells.
-        if (leftDepth == rightDepth && leftNormal == 0.0 && rightNormal == 0.0
-                && (leftDepth == 0.0 || tangentVelocity[left] == tangentVelocity[right])) {
-            return;
-        }
-
-        // Truncating a column can only lower its wave speed. Both brackets enclose its characteristics.
-        if (symmetricHll) {
-            double signal = Math.max(boundedSignal[left], boundedSignal[right]);
-            double halfScale = 0.5 * scale;
-            applyDonors(output, left, right, normalMomentum, tangentMomentum, tangentVelocity,
-                    leftDepth, rightDepth, leftNormal, rightNormal, halfScale, halfScale, -signal, signal);
-        } else {
-            applyAsymmetricHll(output, left, right, scale, normalMomentum, tangentMomentum, tangentVelocity,
-                    leftDepth, rightDepth, baseWave[left], baseWave[right], leftNormal, rightNormal);
-        }
-    }
-
-    private void applyAsymmetricHll(State output, int left, int right, double scale, double[] normalMomentum,
-            double[] tangentMomentum, double[] tangentVelocity, double leftDepth, double rightDepth,
-            double leftWave, double rightWave, double leftNormal, double rightNormal) {
-        double lowerSpeed = Math.min(0.0, Math.min(leftNormal - leftWave, rightNormal - rightWave));
-        double upperSpeed = Math.max(0.0, Math.max(leftNormal + leftWave, rightNormal + rightWave));
-        double speedWidth = upperSpeed - lowerSpeed;
-        if (!(speedWidth > 0.0)) {
-            return;
-        }
-
-        // Factor HLL into two donor weights shared by all transported quantities.
-        double speedFactor = scale / speedWidth;
-        double leftWeight = upperSpeed * speedFactor;
-        double rightWeight = -lowerSpeed * speedFactor;
-        applyDonors(output, left, right, normalMomentum, tangentMomentum, tangentVelocity, leftDepth,
-                rightDepth, leftNormal, rightNormal, leftWeight, rightWeight, lowerSpeed, upperSpeed);
-    }
-
-    private void applyDonors(State output, int left, int right, double[] normalMomentum, double[] tangentMomentum,
-            double[] tangentVelocity, double leftDepth, double rightDepth, double leftNormal, double rightNormal,
-            double leftWeight, double rightWeight, double lowerSpeed, double upperSpeed) {
-        double leftMass = leftWeight * (leftNormal - lowerSpeed) * leftDepth;
-        double rightMass = rightWeight * (rightNormal - upperSpeed) * rightDepth;
-        double mass = leftMass + rightMass;
-        output.depth[left] -= mass;
-        output.depth[right] += mass;
-        double normalTransport = leftMass * leftNormal + rightMass * rightNormal;
-
-        // Subtract each side's own reconstructed pressure before differencing; this is its bed source.
-        double pressureJump = (0.5 * GRAVITY) * (rightDepth - leftDepth) * (rightDepth + leftDepth);
-        normalMomentum[left] -= normalTransport + rightWeight * pressureJump;
-        normalMomentum[right] += normalTransport - leftWeight * pressureJump;
-        double tangentTransport = leftMass * tangentVelocity[left] + rightMass * tangentVelocity[right];
-        tangentMomentum[left] -= tangentTransport;
-        tangentMomentum[right] += tangentTransport;
-    }
-
-    private void updateWalls(State input, double[] velocity, double[] momentum, int stride,
-            boolean alongX, double scale) {
-        int count = width;
-        int firstStride = 1;
-        int distance = (height - 1) * stride;
-        if (alongX) {
-            count = height;
-            firstStride = width;
-            distance = width - 1;
-        }
-        for (int boundary = 0; boundary < count; boundary++) {
-            int first = boundary * firstStride;
-            int last = first + distance;
-            // Mirrored ghost states exchange normal momentum, but pass zero mass or tangential momentum.
-            momentum[first] += wallPressure(input.depth[first], -velocity[first], scale);
-            momentum[last] -= wallPressure(input.depth[last], velocity[last], scale);
-        }
-    }
-
-    private static double wallPressure(double depth, double outwardVelocity, double scale) {
-        if (outwardVelocity == 0.0) {
-            return 0.0;
-        }
-        double waveSpeed = Math.abs(outwardVelocity) + Math.sqrt(GRAVITY * depth);
-        return scale * depth * outwardVelocity * (outwardVelocity + waveSpeed);
     }
 
     private static void regularizeDryMomentum(State state, int index) {
