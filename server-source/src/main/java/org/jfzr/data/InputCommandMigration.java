@@ -6,6 +6,7 @@
 
 package org.jfzr.data;
 
+import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -18,7 +19,6 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import javax.xml.parsers.DocumentBuilderFactory;
-import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 
@@ -29,83 +29,64 @@ public final class InputCommandMigration {
 
   private InputCommandMigration() {}
 
-  public static List<InputCommandMigration.Binding> read(Path path) throws Exception {
-    DocumentBuilderFactory documentBuilderFactory = DocumentBuilderFactory.newInstance();
-    documentBuilderFactory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-    documentBuilderFactory.setAttribute(
-        "http://javax.xml.XMLConstants/property/accessExternalDTD", "");
-    documentBuilderFactory.setAttribute(
-        "http://javax.xml.XMLConstants/property/accessExternalSchema", "");
-    Document document = documentBuilderFactory.newDocumentBuilder().parse(path.toFile());
-    Element element = document.getDocumentElement();
-    if (!element.getTagName().equals("commands")) {
+  public static List<Binding> read(Path source) throws Exception {
+    return parse(Files.readAllBytes(source));
+  }
+
+  private static List<Binding> parse(byte[] xml) throws Exception {
+    var factory = DocumentBuilderFactory.newInstance();
+    factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+    factory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "");
+    factory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalSchema", "");
+    Element root = factory.newDocumentBuilder().parse(new ByteArrayInputStream(xml)).getDocumentElement();
+    if (!root.getTagName().equals("commands")) {
       throw new IllegalArgumentException("Unexpected input command root");
     }
-
-    ArrayList entries = new ArrayList();
-
-    for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
-      if (!(node instanceof Element currentElement && currentElement.getTagName().equals("item"))) {
-        continue;
-      }
-
-      String attribute = currentElement.getAttribute("id");
-      String text = null;
-      ArrayList currentEntries = new ArrayList();
-
-      for (Node currentNode = currentElement.getFirstChild();
-          currentNode != null;
-          currentNode = currentNode.getNextSibling()) {
-        if (currentNode instanceof Element) {
-          Element localElement = (Element) currentNode;
-          if (localElement.getTagName().equals("defaultKey")) {
-            text = localElement.getAttribute("value");
-          }
-
-          if (localElement.getTagName().equals("func")) {
-            currentEntries.add(localElement);
-          }
-        }
-      }
-
-      if (attribute.isBlank() || text == null) {
-        throw new IllegalArgumentException("Incomplete input binding: " + attribute);
-      }
-
-      String[] split = text.split("\\+", -1);
-      if (split.length > 2) {
-        throw new IllegalArgumentException("Unsupported key combination: " + text);
-      }
-
-      for (Element element2 :
-          (java.lang.Iterable<Element>) (java.lang.Iterable<?>) (currentEntries)) {
-        String currentAttribute = element2.getAttribute("name");
-        String localAttribute = element2.getAttribute("state");
-        if (currentAttribute.isBlank() || localAttribute.isBlank()) {
-          throw new IllegalArgumentException("Incomplete input function: " + attribute);
-        }
-
-        entries.add(
-            new InputCommandMigration.Binding(
-                entries.size(),
-                attribute,
-                split[0],
-                currentAttribute,
-                localAttribute,
-                "",
-                split.length == 2 ? split[1] : ""));
+    List<Binding> bindings = new ArrayList<>();
+    for (Node node = root.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (node instanceof Element item && item.getTagName().equals("item")) {
+        appendBindings(item, bindings);
       }
     }
-
-    if (entries.isEmpty()) {
+    if (bindings.isEmpty()) {
       throw new IllegalArgumentException("No default input commands");
-    } else {
-      return List.copyOf(entries);
+    }
+    return List.copyOf(bindings);
+  }
+
+  private static void appendBindings(Element item, List<Binding> bindings) {
+    String id = item.getAttribute("id");
+    String defaultKey = null;
+    List<Element> functions = new ArrayList<>();
+    for (Node node = item.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (!(node instanceof Element child)) {
+        continue;
+      }
+      switch (child.getTagName()) {
+        case "defaultKey" -> defaultKey = child.getAttribute("value");
+        case "func" -> functions.add(child);
+      }
+    }
+    if (id.isBlank() || defaultKey == null) {
+      throw new IllegalArgumentException("Incomplete input binding: " + id);
+    }
+    String[] keys = defaultKey.split("\\+", -1);
+    if (keys.length > 2) {
+      throw new IllegalArgumentException("Unsupported key combination: " + defaultKey);
+    }
+    String withKey = keys.length == 2 ? keys[1] : "";
+    for (Element function : functions) {
+      String name = function.getAttribute("name");
+      String state = function.getAttribute("state");
+      if (name.isBlank() || state.isBlank()) {
+        throw new IllegalArgumentException("Incomplete input function: " + id);
+      }
+      bindings.add(new Binding(bindings.size(), id, keys[0], name, state, "", withKey));
     }
   }
 
   private static void normalizeMissingCommands(Connection connection, String defaults)
-      throws java.sql.SQLException {
+      throws SQLException {
     String field = "'$.IC.Commands'";
     String sql =
         "UPDATE account_protocol_option SET json_value=json_set(json_value,"
@@ -123,15 +104,15 @@ public final class InputCommandMigration {
             + ")=0)) ELSE 0 END";
     try (PreparedStatement update = connection.prepareStatement(sql)) {
       update.setString(1, defaults);
-      update.setString(2, "InputCommand.xml normalized defaults");
-      update.setString(3, "native 00B977A0 + OptionController SetDefaultCommands");
+      update.setString(2, SOURCE);
+      update.setString(3, LEGACY_SOURCE);
       update.executeUpdate();
     }
   }
 
   public static void apply(Database database, String applyKey) {
     try (Connection connection = database.open();
-        Statement statement = connection.createStatement(); ) {
+        Statement statement = connection.createStatement()) {
       connection.setAutoCommit(false);
 
       try {
@@ -174,13 +155,13 @@ public final class InputCommandMigration {
   private static void importCommandDefaults(String applyKey, Connection connection)
       throws Exception {
     Path path = Path.of(applyKey).resolve("AppleMain/UI2/InputCommand.xml");
-    List entries = read(path);
+    byte[] source = Files.readAllBytes(path);
+    List<Binding> entries = parse(source);
 
     try (PreparedStatement insertInputCommandDefault =
         connection.prepareStatement(
             "INSERT OR IGNORE INTO input_command_default VALUES(?,?,?,?,?,?,?,1,?)")) {
-      for (InputCommandMigration.Binding currentBinding :
-          (java.lang.Iterable<InputCommandMigration.Binding>) (java.lang.Iterable<?>) (entries)) {
+      for (Binding currentBinding : entries) {
         insertInputCommandDefault.setInt(1, currentBinding.ordinal());
         insertInputCommandDefault.setString(2, currentBinding.id());
         insertInputCommandDefault.setString(3, currentBinding.key());
@@ -188,7 +169,7 @@ public final class InputCommandMigration {
         insertInputCommandDefault.setString(5, currentBinding.state());
         insertInputCommandDefault.setString(6, currentBinding.activeState());
         insertInputCommandDefault.setString(7, currentBinding.withKey());
-        insertInputCommandDefault.setString(8, "InputCommand.xml normalized defaults");
+        insertInputCommandDefault.setString(8, SOURCE);
         insertInputCommandDefault.addBatch();
       }
 
@@ -202,14 +183,13 @@ public final class InputCommandMigration {
       insertInputCommandDefaultSource.setString(
           1,
           HexFormat.of()
-              .formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path))));
+              .formatHex(MessageDigest.getInstance("SHA-256").digest(source)));
       insertInputCommandDefaultSource.setInt(2, entries.size());
       insertInputCommandDefaultSource.executeUpdate();
     }
   }
 
   private static String commands(Connection connection) throws SQLException {
-    String text;
     try (Statement statement = connection.createStatement();
         ResultSet rows =
             statement.executeQuery(
@@ -217,7 +197,7 @@ public final class InputCommandMigration {
                     + (" json_group_array(json_object('activeState',active_state,'key',key_name"
                         + ",'name',command_name,'state',key_state,'withKey',with_key))")
                     + " FROM (SELECT * FROM input_command_default WHERE enabled=1 ORDER BY"
-                    + " ordinal)"); ) {
+                    + " ordinal)")) {
       if (!rows.next()) {
         throw new IllegalStateException("Missing input binding defaults");
       }
@@ -227,10 +207,8 @@ public final class InputCommandMigration {
         throw new IllegalStateException("No enabled input binding defaults");
       }
 
-      text = currentText;
+      return currentText;
     }
-
-    return text;
   }
 
   public static void ensureAccount(Connection connection, long ensureAccountId)
@@ -241,7 +219,7 @@ public final class InputCommandMigration {
                 + " VALUES(?,json_object('IC',json_object('Commands',json(?)),'OP',json_array(),'Ver',1),?)")) {
       insertAccountProtocolOption.setLong(1, ensureAccountId);
       insertAccountProtocolOption.setString(2, commands(connection));
-      insertAccountProtocolOption.setString(3, "InputCommand.xml normalized defaults");
+      insertAccountProtocolOption.setString(3, SOURCE);
       insertAccountProtocolOption.executeUpdate();
     }
   }
