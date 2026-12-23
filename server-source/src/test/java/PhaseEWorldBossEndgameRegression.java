@@ -53,6 +53,7 @@ public final class PhaseEWorldBossEndgameRegression {
         testEndlessRift(db);
         testCollectionAndForce(db, resRoot);
         testContractLuckyAndUi2(db);
+        ordinaryReceipts(db);
       }
       System.out.println("PASS PhaseEWorldBossEndgameRegression: worldboss=OK autobattle=OK rift=OK collection=29 force=5 contract_lucky_ui2=OK");
     } finally {
@@ -234,6 +235,72 @@ public final class PhaseEWorldBossEndgameRegression {
     check(ContractAndLuckyService.submitCashItemInput(db, 101L, "Pkg_A", "CODE-001", 1, now).accepted(), "cash input ok");
     check(!ContractAndLuckyService.submitCashItemInput(db, 101L, "Pkg_A", "CODE-001", 1, now).accepted(), "cash input dup rejected");
     check(ContractAndLuckyService.listCashItemInputs(db, 101L).size() == 1, "cash input list");
+  }
+
+  private static void ordinaryReceipts(Database db) throws Exception {
+    long now = 1_700_000_100L;
+    var start = action(db, ContractAndLuckyService.OP_SPECIAL_START, 781, now);
+    var activate = action(db, ContractAndLuckyService.OP_SPECIAL_ACTIVATE, 0, now + 1);
+    var stop = action(db, ContractAndLuckyService.OP_SPECIAL_INACTIVATE, 781, now + 2);
+    boolean targets = start.fields().get("TargetSerial").equals(781)
+        && activate.fields().get("TargetSerial").equals(781) && stop.fields().get("TargetSerial").equals(0);
+    boolean counts = start.fields().get("TriggerCount").equals(1)
+        && activate.fields().get("TriggerCount").equals(1) && stop.fields().get("TriggerCount").equals(1);
+    boolean text = reportText(db, 1, "中".repeat(511) + "🌱尾", "中".repeat(511), now)
+        && reportText(db, 2, "中".repeat(510) + "🌱尾", "中".repeat(510) + "🌱", now);
+    boolean board = tiedRanks(db, now);
+    System.out.println("ORDINARY_RECEIPTS persistedTarget=" + targets + " persistedCount=" + counts
+        + " wholeUnicode=" + text + " rankedTies=" + board);
+    check(targets && counts && text && board, "ordinary target, report and tie receipt coherence");
+  }
+
+  private static ContractAndLuckyService.ActionResult action(Database db, int op, int target, long now)
+      throws Exception {
+    byte[] body = java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(target).array();
+    var receipt = ContractAndLuckyService.handlePacket(db, 102L, new Packet(op, body), now);
+    check(receipt.accepted(), "normal game action");
+    return receipt;
+  }
+
+  private static boolean reportText(Database db, int category, String input, String expected, long now)
+      throws Exception {
+    check(ContractAndLuckyService.submitUserReport(db, 102L, "LocalFixture", category, input, now).accepted(),
+        "first report");
+    try (var conn = db.open(); var query = conn.prepareStatement(
+        "SELECT reason FROM e2_user_reports WHERE reporter_id=102 AND category=?")) {
+      query.setInt(1, category);
+      try (var values = query.executeQuery()) {
+        return values.next() && expected.equals(values.getString(1)) && !values.next();
+      }
+    }
+  }
+
+  private static boolean tiedRanks(Database db, long now) throws Exception {
+    try (var conn = db.open(); var command = conn.createStatement()) {
+      String playerSql = "INSERT INTO game_character(id,account_id,name) VALUES(?,2,?)";
+      String ranksSql = "INSERT INTO e2_lucky_state"
+          + "(character_id,score,draw_count,lantern_score,lantern_draws,updated_at) VALUES(?,999,1,999,1,?)";
+      try (var player = conn.prepareStatement(playerSql); var rank = conn.prepareStatement(ranksSql)) {
+        for (int actor : List.of(203, 202, 201)) {
+          player.setInt(1, actor);
+          player.setString(2, "Tied" + actor);
+          player.executeUpdate();
+          rank.setInt(1, actor);
+          rank.setLong(2, now);
+          rank.executeUpdate();
+        }
+      }
+      command.execute("CREATE INDEX normal_rank_cover ON e2_lucky_state(score DESC,updated_at,character_id DESC)");
+      command.execute("CREATE INDEX lantern_rank_cover ON e2_lucky_state(lantern_score DESC,updated_at,character_id DESC)");
+    }
+    for (boolean lantern : new boolean[] {false, true}) {
+      var rows = ContractAndLuckyService.luckyLeaderboard(db, lantern, 3);
+      if (!rows.stream().map(ContractAndLuckyService.LuckyRankRow::characterId).toList()
+          .equals(List.of(201L, 202L, 203L))) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static Session session(EmbeddedChannel ch, String login, long acctId, int charId) {

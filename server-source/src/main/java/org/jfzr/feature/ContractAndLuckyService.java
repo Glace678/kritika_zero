@@ -13,7 +13,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -64,39 +63,14 @@ public final class ContractAndLuckyService {
 
   public static boolean supports(int opcode) { return SUPPORTED_OPCODES.contains(opcode); }
   public static void ensureSchema(Database db) throws SQLException {
-    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) { ensureSchema(conn); tx.commit(); }
+    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      ensureSchema(conn);
+      tx.commit();
+    }
   }
 
   public static void ensureSchema(Connection conn) throws SQLException {
-    try (Statement st = conn.createStatement()) {
-      st.execute("CREATE TABLE IF NOT EXISTS e2_contracts (character_id INTEGER NOT NULL,"
-          + "contract_id TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,"
-          + "expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,"
-          + "PRIMARY KEY(character_id, contract_id))");
-      st.execute("CREATE TABLE IF NOT EXISTS e2_lucky_state (character_id INTEGER PRIMARY KEY,"
-          + "lucky_number INTEGER NOT NULL DEFAULT 7, score INTEGER NOT NULL DEFAULT 0,"
-          + "draw_count INTEGER NOT NULL DEFAULT 0, lantern_score INTEGER NOT NULL DEFAULT 0,"
-          + "lantern_draws INTEGER NOT NULL DEFAULT 0, affix_fixed INTEGER NOT NULL DEFAULT 0,"
-          + "affix_seed INTEGER NOT NULL DEFAULT 0, event_active INTEGER NOT NULL DEFAULT 1,"
-          + "updated_at INTEGER NOT NULL)");
-      st.execute("CREATE TABLE IF NOT EXISTS e2_deadly_skill_state (character_id INTEGER PRIMARY KEY,"
-          + "gauge_point INTEGER NOT NULL DEFAULT 0, max_point INTEGER NOT NULL DEFAULT 100,"
-          + "mode_active INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)");
-      st.execute("CREATE TABLE IF NOT EXISTS e2_servant_state (character_id INTEGER PRIMARY KEY,"
-          + "mounted INTEGER NOT NULL DEFAULT 0, vehicle_hash INTEGER NOT NULL DEFAULT 0,"
-          + "updated_at INTEGER NOT NULL)");
-      st.execute("CREATE TABLE IF NOT EXISTS e2_special_attack_state (character_id INTEGER PRIMARY KEY,"
-          + "active INTEGER NOT NULL DEFAULT 0, target_serial INTEGER NOT NULL DEFAULT 0,"
-          + "trigger_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)");
-      st.execute("CREATE TABLE IF NOT EXISTS e2_user_reports (report_id INTEGER PRIMARY KEY AUTOINCREMENT,"
-          + "reporter_id INTEGER NOT NULL, target_name TEXT NOT NULL, category INTEGER NOT NULL,"
-          + "reason TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL,"
-          + "UNIQUE(reporter_id, target_name, category))");
-      st.execute("CREATE TABLE IF NOT EXISTS e2_cash_item_inputs (input_id INTEGER PRIMARY KEY AUTOINCREMENT,"
-          + "character_id INTEGER NOT NULL, product_key TEXT NOT NULL, input_code TEXT NOT NULL,"
-          + "quantity INTEGER NOT NULL CHECK(quantity > 0), status TEXT NOT NULL, created_at INTEGER NOT NULL,"
-          + "UNIQUE(character_id, input_code))");
-    }
+    ContractAndLuckySchema.ensure(conn);
   }
 
   public static ActionResult handlePacket(Database db, long characterId, Packet packet, long nowEpoch)
@@ -176,10 +150,12 @@ public final class ContractAndLuckyService {
         ps.setLong(1, characterId);
         try (ResultSet rs = ps.executeQuery()) {
           while (rs.next()) {
-            String st = rs.getString(3);
-            long exp = rs.getLong(4);
-            if ("ACTIVE".equals(st) && exp <= nowEpoch) { st = "EXPIRED"; }
-            out.add(new ContractRow(rs.getString(1), rs.getString(2), st, exp));
+            String status = rs.getString(3);
+            long expiry = rs.getLong(4);
+            if ("ACTIVE".equals(status) && expiry <= nowEpoch) {
+              status = "EXPIRED";
+            }
+            out.add(new ContractRow(rs.getString(1), rs.getString(2), status, expiry));
           }
         }
       }
@@ -246,7 +222,7 @@ public final class ContractAndLuckyService {
       String scoreCol = lantern ? "lantern_score" : "score";
       String drawCol = lantern ? "lantern_draws" : "draw_count";
       String sql = "SELECT character_id," + scoreCol + "," + drawCol + ",lucky_number FROM e2_lucky_state"
-          + " WHERE " + drawCol + ">0 ORDER BY " + scoreCol + " DESC, updated_at ASC LIMIT ?";
+          + " WHERE " + drawCol + ">0 ORDER BY " + scoreCol + " DESC, updated_at ASC, character_id ASC LIMIT ?";
       List<LuckyRankRow> out = new ArrayList<>();
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, limit);
@@ -321,9 +297,23 @@ public final class ContractAndLuckyService {
         exec(conn, "UPDATE e2_special_attack_state SET active=1,target_serial=?,trigger_count=trigger_count+1,"
             + "updated_at=? WHERE character_id=?", targetSerial, nowEpoch, characterId);
       }
-      int count = readInt(conn, "SELECT trigger_count FROM e2_special_attack_state WHERE character_id=?", characterId);
+      ActionResult result = specialAttackState(conn, characterId);
       tx.commit();
-      return new ActionResult(true, "ok", Map.of("TargetSerial", targetSerial, "TriggerCount", count));
+      return result;
+    }
+  }
+
+  private static ActionResult specialAttackState(Connection conn, long characterId) throws SQLException {
+    String sql = "SELECT target_serial,trigger_count FROM e2_special_attack_state WHERE character_id=?";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      try (ResultSet state = query.executeQuery()) {
+        if (!state.next()) {
+          throw new SQLException("Special attack state missing after update");
+        }
+        return new ActionResult(true, "ok",
+            Map.of("TargetSerial", state.getInt(1), "TriggerCount", state.getInt(2)));
+      }
     }
   }
 
@@ -340,94 +330,43 @@ public final class ContractAndLuckyService {
     return new CardPanelState(cards.size(), totalCards, pending, cards);
   }
 
-  public static ActionResult submitUserReport(
-      Database db, long reporterId, String targetName, int category, String reason, long nowEpoch)
-      throws SQLException {
-    if (reporterId <= 0L || targetName == null || targetName.isBlank() || reason == null || reason.isBlank()) {
-      return new ActionResult(false, "invalid_report", Map.of());
-    }
-    String safeReason = reason.length() > 512 ? reason.substring(0, 512) : reason;
-    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
-      ensureSchema(conn);
-      String sql = "INSERT OR IGNORE INTO e2_user_reports(reporter_id,target_name,category,reason,status,created_at)"
-          + " VALUES(?,?,?,?,'OPEN',?)";
-      int inserted;
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, reporterId); ps.setString(2, targetName.trim()); ps.setInt(3, category);
-        ps.setString(4, safeReason); ps.setLong(5, nowEpoch);
-        inserted = ps.executeUpdate();
-      }
-      tx.commit();
-      return inserted == 0 ? new ActionResult(false, "duplicate_report", Map.of())
-          : new ActionResult(true, "submitted", Map.of("TargetName", targetName.trim(), "Category", category));
-    }
+  public static ActionResult submitUserReport(Database db, long reporterId, String targetName,
+      int category, String reason, long nowEpoch) throws SQLException {
+    return PlayerSubmissionStore.report(db, reporterId, targetName, category, reason, nowEpoch);
   }
 
   public static ActionResult submitCashItemInput(Database db, long characterId, String productKey,
       String inputCode, int quantity, long nowEpoch) throws SQLException {
-    if (characterId <= 0L || productKey == null || productKey.isBlank()
-        || inputCode == null || inputCode.isBlank() || quantity <= 0 || quantity > 999) {
-      return new ActionResult(false, "invalid_input", Map.of());
-    }
-    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
-      ensureSchema(conn);
-      String sql = "INSERT OR IGNORE INTO e2_cash_item_inputs(character_id,product_key,input_code,quantity,status,created_at)"
-          + " VALUES(?,?,?,?,'RECORDED',?)";
-      int inserted;
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, characterId); ps.setString(2, productKey.trim()); ps.setString(3, inputCode.trim());
-        ps.setInt(4, quantity); ps.setLong(5, nowEpoch);
-        inserted = ps.executeUpdate();
-      }
-      tx.commit();
-      return inserted == 0 ? new ActionResult(false, "duplicate_code", Map.of())
-          : new ActionResult(true, "recorded", Map.of("ProductKey", productKey.trim(), "Quantity", quantity));
-    }
+    return PlayerSubmissionStore.cashInput(db, characterId, productKey, inputCode, quantity, nowEpoch);
   }
 
   public static List<UserReportRow> listReports(Database db, long reporterId) throws SQLException {
-    try (Connection conn = db.open()) {
-      if (!tableExists(conn, "e2_user_reports")) { return List.of(); }
-      List<UserReportRow> out = new ArrayList<>();
-      try (PreparedStatement ps = conn.prepareStatement("SELECT report_id,reporter_id,target_name,category,status FROM e2_user_reports WHERE reporter_id=? ORDER BY report_id")) {
-        ps.setLong(1, reporterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) { out.add(new UserReportRow(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getInt(4), rs.getString(5))); }
-        }
-      }
-      return List.copyOf(out);
-    }
+    return PlayerSubmissionStore.reports(db, reporterId);
   }
 
   public static List<CashInputRow> listCashItemInputs(Database db, long characterId) throws SQLException {
-    try (Connection conn = db.open()) {
-      if (!tableExists(conn, "e2_cash_item_inputs")) { return List.of(); }
-      List<CashInputRow> out = new ArrayList<>();
-      try (PreparedStatement ps = conn.prepareStatement("SELECT input_id,character_id,product_key,input_code,quantity,status FROM e2_cash_item_inputs WHERE character_id=? ORDER BY input_id")) {
-        ps.setLong(1, characterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) { out.add(new CashInputRow(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(4), rs.getInt(5), rs.getString(6))); }
-        }
-      }
-      return List.copyOf(out);
-    }
+    return PlayerSubmissionStore.cashInputs(db, characterId);
   }
 
-  private static int exec(Connection conn, String sql, Object... args) throws SQLException {
+  static int exec(Connection conn, String sql, Object... args) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) { ps.setObject(i + 1, args[i]); }
+      for (int index = 0; index < args.length; index++) {
+        ps.setObject(index + 1, args[index]);
+      }
       return ps.executeUpdate();
     }
   }
 
   private static int readInt(Connection conn, String sql, Object... args) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) { ps.setObject(i + 1, args[i]); }
+      for (int index = 0; index < args.length; index++) {
+        ps.setObject(index + 1, args[index]);
+      }
       try (ResultSet rs = ps.executeQuery()) { return rs.next() ? rs.getInt(1) : 0; }
     }
   }
 
-  private static boolean tableExists(Connection conn, String table) throws SQLException {
+  static boolean tableExists(Connection conn, String table) throws SQLException {
     return readInt(conn, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?", table) == 1;
   }
 
