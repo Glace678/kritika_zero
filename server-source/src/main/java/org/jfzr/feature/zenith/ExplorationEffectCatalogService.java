@@ -21,6 +21,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class ExplorationEffectCatalogService {
+  private static final String SUFFIX = ".effectInfo";
   private static final Pattern EFFECT_REF =
       Pattern.compile("([A-Za-z0-9_./\\\\-]+\\.effectInfo)", Pattern.CASE_INSENSITIVE);
   private static final String FALLBACK_EFFECT = "Effect/Common/Zenith_SafeFallback_Aura.effectInfo";
@@ -39,45 +40,64 @@ public final class ExplorationEffectCatalogService {
   }
 
   public static ExplorationEffectCatalogService scan(Path resourceRoot) throws IOException {
-    Set<String> existingEffects = new LinkedHashSet<>();
-    Path effectRoot = resourceRoot.resolve("AppleMain").resolve("Effect");
-    if (Files.isDirectory(effectRoot)) {
-      try (var walk = Files.walk(effectRoot, 6)) {
-        walk.filter(Files::isRegularFile).forEach(p -> {
-          String name = p.getFileName().toString().toLowerCase(Locale.ROOT);
-          if (name.endsWith(".effectinfo") || name.endsWith(".xml")) {
-            existingEffects.add(name);
-          }
-        });
-      }
-    }
+    Set<String> existing = indexedEffects(resourceRoot.resolve("AppleMain").resolve("Effect"));
     List<FallbackBinding> bindings = new ArrayList<>();
-    Map<String, String> fallbackMap = new LinkedHashMap<>();
-    int scannedStages = 0;
+    Map<String, String> fallback = new LinkedHashMap<>();
     Path stageRoot = resourceRoot.resolve("Common").resolve("Database").resolve("Stage");
-    if (Files.isDirectory(stageRoot)) {
-      try (var walk = Files.walk(stageRoot, 3)) {
-        List<Path> xmls =
-            walk.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".xml")).toList();
-        for (Path xml : xmls) {
-          scannedStages++;
-          String content = Files.readString(xml, StandardCharsets.ISO_8859_1);
-          Matcher m = EFFECT_REF.matcher(content);
-          while (m.find()) {
-            String raw = m.group(1).replace('\\', '/');
-            String base = raw.substring(raw.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
-            if (!existingEffects.contains(base) && !fallbackMap.containsKey(raw)) {
-              fallbackMap.put(raw, FALLBACK_EFFECT);
-              bindings.add(new FallbackBinding(xml.getFileName().toString(), raw, FALLBACK_EFFECT));
-            }
-          }
+    if (!Files.isDirectory(stageRoot)) {
+      return new ExplorationEffectCatalogService(new CatalogSummary(0, existing.size(), 0, List.of()), fallback);
+    }
+    List<Path> stages;
+    try (var walk = Files.walk(stageRoot, 3)) {
+      stages = walk.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".xml")).toList();
+    }
+    for (Path stage : stages) {
+      addMissingBindings(stage, existing, fallback, bindings);
+    }
+    var summary = new CatalogSummary(stages.size(), existing.size(), bindings.size(), List.copyOf(bindings));
+    return new ExplorationEffectCatalogService(summary, fallback);
+  }
+
+  private static Set<String> indexedEffects(Path root) throws IOException {
+    Set<String> names = new LinkedHashSet<>();
+    if (!Files.isDirectory(root)) {
+      return names;
+    }
+    try (var walk = Files.walk(root, 6)) {
+      walk.filter(Files::isRegularFile).forEach(path -> {
+        String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (name.endsWith(".effectinfo") || name.endsWith(".xml")) {
+          names.add(name);
         }
+      });
+    }
+    return names;
+  }
+
+  private static boolean mentionsEffect(String source) {
+    // This literal is necessary in every effect path. Real stage XML often contains none.
+    for (int dot = source.indexOf('.'); dot >= 0; dot = source.indexOf('.', dot + 1)) {
+      if (source.regionMatches(true, dot, SUFFIX, 0, SUFFIX.length())) {
+        return true;
       }
     }
-    return new ExplorationEffectCatalogService(
-        new CatalogSummary(
-            scannedStages, existingEffects.size(), bindings.size(), List.copyOf(bindings)),
-        fallbackMap);
+    return false;
+  }
+
+  private static void addMissingBindings(Path stage, Set<String> existing, Map<String, String> fallback,
+      List<FallbackBinding> bindings) throws IOException {
+    String content = Files.readString(stage, StandardCharsets.ISO_8859_1);
+    if (!mentionsEffect(content)) {
+      return;
+    }
+    Matcher match = EFFECT_REF.matcher(content);
+    while (match.find()) {
+      String path = match.group(1).replace('\\', '/');
+      String name = path.substring(path.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+      if (!existing.contains(name) && fallback.putIfAbsent(path, FALLBACK_EFFECT) == null) {
+        bindings.add(new FallbackBinding(stage.getFileName().toString(), path, FALLBACK_EFFECT));
+      }
+    }
   }
 
   public CatalogSummary summary() {

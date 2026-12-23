@@ -14,6 +14,10 @@ import org.jfzr.world.zenithboss.WorldBossCatalog;
 
 public final class P14All23PillarsRegression {
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && "--effect-index".equals(args[0])) {
+      verifyEffectCatalog(java.nio.file.Path.of(args[1]), java.nio.file.Path.of(args[2]));
+      return;
+    }
     Path resourceRoot = Path.of(args.length > 0 ? args[0] : "E:/疾风之刃/Resource");
     ZenithPillarHub hub = ZenithPillarHub.create(resourceRoot);
     try {
@@ -114,5 +118,33 @@ public final class P14All23PillarsRegression {
     if (!cond) {
       throw new AssertionError(msg);
     }
+  }
+  private static void verifyEffectCatalog(java.nio.file.Path realRoot, java.nio.file.Path scratch) throws Exception {
+    var fixture = java.nio.file.Files.createTempDirectory(scratch, "owned-visual-paths-");
+    var effects = java.nio.file.Files.createDirectories(fixture.resolve("AppleMain/Effect"));
+    var stages = java.nio.file.Files.createDirectories(fixture.resolve("Common/Database/Stage"));
+    java.nio.file.Files.writeString(effects.resolve("Present.effectInfo"), "owned");
+    java.nio.file.Files.writeString(stages.resolve("quiet.xml"), "<stage value='0.025'/>");
+    java.nio.file.Files.writeString(stages.resolve("effects.xml"), """
+        <stage first="fx/Present.EFFECTINFO" second="fx/Missing.EfFeCtInFo"
+            third="fx/Other.effectInfo" repeated="fx/Missing.EfFeCtInFo" short="fx/Miss.effect"/>
+        """);
+    var sample = ExplorationEffectCatalogService.scan(fixture);
+    var view = sample.summary();
+    var names = view.bindings().stream().map(ExplorationEffectCatalogService.FallbackBinding::missingRef).toList();
+    if (view.scannedStages() != 2 || view.indexedEffects() != 1
+        || !names.equals(java.util.List.of("fx/Missing.EfFeCtInFo", "fx/Other.effectInfo"))
+        || !sample.resolveEffectOrFallback("fx/Present.EFFECTINFO").equals("fx/Present.EFFECTINFO")) {
+      throw new AssertionError("Effect paths, order, mixed case, source count or duplicate handling changed");
+    }
+    long begin = System.nanoTime();
+    var real = ExplorationEffectCatalogService.scan(realRoot).summary();
+    long elapsed = System.nanoTime() - begin;
+    var digest = java.security.MessageDigest.getInstance("SHA-256");
+    for (var binding : real.bindings()) {
+      digest.update((binding.toString() + "\\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+    System.out.printf("P22_EFFECT_INDEX %d %d %d %s %d%n", real.scannedStages(), real.indexedEffects(),
+        real.missingRefs(), java.util.HexFormat.of().formatHex(digest.digest()), elapsed);
   }
 }
