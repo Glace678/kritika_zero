@@ -111,6 +111,34 @@ public final class ZenithSdbLifetimeCheck {
     }
   }
 
+  private static void parentRollbackReport(Path folder) throws Exception {
+    try (var db = new Database(folder.resolve("parent-only.db").toString())) {
+      apply(db, "CREATE TABLE Child(row_id INTEGER PRIMARY KEY,_parent_type,_parent_row_id)");
+      apply(db, "INSERT INTO Child VALUES(1,'Source::Parent','7')");
+      // An old ordinary table happens to occupy the intended index name.
+      apply(db, "CREATE TABLE idx_Child_parent(previous_value)");
+      apply(db, "INSERT INTO idx_Child_parent VALUES(42)");
+      var builder = new RelationBuilder(db);
+      var failed = builder.build();
+      expect(number(db, "SELECT COUNT(*) FROM pragma_table_info('Child') WHERE name='_parent_table'") == 0,
+          "failed parent batch left a partial column");
+      expect(number(db, "SELECT previous_value FROM idx_Child_parent") == 42, "existing table overwritten");
+      expect(failed.parentTables() == 0 && failed.parentIndexes() == 0,
+          "failed parent transaction reported a column or index that never committed");
+      apply(db, "DROP TABLE idx_Child_parent");
+      var recovered = builder.build();
+      expect(recovered.parentTables() == 1 && recovered.parentIndexes() == 1, "retry counts");
+      expect(number(db, "SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name='idx_Child_parent'") == 1,
+          "missing real index after retry");
+      expect(number(db, "SELECT COUNT(*) FROM Child WHERE _parent_table='Parent'") == 1,
+          "source owner was not filled");
+      apply(db, "UPDATE Child SET _parent_table='curated'");
+      var repeat = builder.build();
+      expect(repeat.parentTables() == 0 && repeat.parentIndexes() == 1, "unchanged batch counts");
+      expect(number(db, "SELECT COUNT(*) FROM Child WHERE _parent_table='curated'") == 1, "lost curated owner");
+    }
+  }
+
   private static void relationReplacement(Database db) throws Exception {
     apply(db, "CREATE TABLE CashOptionTable(Id TEXT, Item_row_id INTEGER)");
     apply(db, "INSERT INTO CashOptionTable VALUES('present',17),('orphan',28)");
@@ -148,6 +176,7 @@ public final class ZenithSdbLifetimeCheck {
     expect(args.length == 1, "dedicated scratch folder required");
     allClosers();
     var folder = Files.createTempDirectory(Path.of(args[0]), "catalog-");
+    parentRollbackReport(folder);
     try (var db = new Database(folder.resolve("only.db").toString())) {
       importTwice(db, Files.createDirectory(folder.resolve("inputs")));
       relationReplacement(db);

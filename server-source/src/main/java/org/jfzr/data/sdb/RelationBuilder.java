@@ -31,73 +31,65 @@ public final class RelationBuilder {
     this.db = inputDb;
   }
 
-  public RelationBuilder.Report build() {
-    long currentTimeMillis = System.currentTimeMillis();
-    int[] numbers = new int[] {0, 0};
-    int pointerColumns = 0;
-    long pointerRows = 0L;
-    int number = 0;
-    int currentNumber = 0;
+  private record ParentCounts(int addedColumns, int indexedTables) {}
+  private record PointerCounts(int idIndexes, int definitions, long resolvedRows) {}
 
+  public Report build() {
+    long started = System.currentTimeMillis();
+    ParentCounts parents = rebuildParents();
     try {
-      this.buildParentTable(numbers);
+      buildDerived();
     } catch (Exception failure) {
-      log.warn("\u91cd\u5efa\u7236\u952e\u5931\u8d25: {}", failure.toString());
+      log.warn("重建派生列失败: {}", failure.toString());
     }
-
+    PointerCounts pointers = rebuildPointers();
+    long resolvedRows = pointers.resolvedRows();
     try {
-      this.buildDerived();
-    } catch (Exception currentFailure) {
-      log.warn("\u91cd\u5efa\u6d3e\u751f\u5217\u5931\u8d25: {}", currentFailure.toString());
+      resolvedRows += buildContextualSellItem();
+    } catch (Exception failure) {
+      log.warn("重建商品上下文指针失败: {}", failure.toString());
     }
+    var report = new Report(parents.addedColumns(), parents.indexedTables(), pointers.definitions(),
+        resolvedRows, pointers.idIndexes(), rebuildViews());
+    log.info("关系重建完成：{}（{} ms）", report, System.currentTimeMillis() - started);
+    return report;
+  }
 
-    try (Connection connection = this.db.open()) {
-      number = indexIds(connection);
-      pointerColumns = POINTERS.size();
-
+  private PointerCounts rebuildPointers() {
+    int idIndexes = 0;
+    int definitions = 0;
+    long resolvedRows = 0;
+    try (Connection connection = db.open()) {
+      idIndexes = indexIds(connection);
+      definitions = POINTERS.size();
       for (Pointer pointer : POINTERS) {
         try {
-          pointerRows += SdbRelationPointers.fill(connection, pointer);
-        } catch (Exception localFailure) {
-          log.debug(
-              "\u6307\u9488 {} \u5931\u8d25: {}",
-              pointer.table() + "." + pointer.column(),
-              localFailure.toString());
+          resolvedRows += SdbRelationPointers.fill(connection, pointer);
+        } catch (Exception failure) {
+          log.debug("指针 {}.{} 失败: {}", pointer.table(), pointer.column(), failure.toString());
         }
       }
-    } catch (Exception failure2) {
-      log.warn("\u91cd\u5efa\u5916\u952e/\u7d22\u5f15\u5931\u8d25: {}", failure2.toString());
+    } catch (Exception failure) {
+      log.warn("重建外键/索引失败: {}", failure.toString());
     }
+    return new PointerCounts(idIndexes, definitions, resolvedRows);
+  }
 
-    try {
-      pointerRows += this.buildContextualSellItem();
-    } catch (Exception failure3) {
-      log.warn(
-          "\u91cd\u5efa\u5546\u54c1\u4e0a\u4e0b\u6587\u6307\u9488\u5931\u8d25: {}",
-          failure3.toString());
-    }
-
-    try (Connection currentConnection = this.db.open()) {
-      for (String[] parts : VIEWS) {
+  private int rebuildViews() {
+    int committed = 0;
+    try (Connection connection = db.open()) {
+      for (String[] view : VIEWS) {
         try {
-          replaceView(currentConnection, parts[0], parts[1]);
-          currentNumber++;
-        } catch (Exception failure4) {
-          log.warn("\u89c6\u56fe {} \u521b\u5efa\u5931\u8d25: {}", parts[0], failure4.toString());
+          replaceView(connection, view[0], view[1]);
+          committed++;
+        } catch (Exception failure) {
+          log.warn("视图 {} 创建失败: {}", view[0], failure.toString());
         }
       }
-    } catch (Exception failure5) {
-      log.warn("\u91cd\u5efa\u89c6\u56fe\u5931\u8d25: {}", failure5.toString());
+    } catch (Exception failure) {
+      log.warn("重建视图失败: {}", failure.toString());
     }
-
-    RelationBuilder.Report report =
-        new RelationBuilder.Report(
-            numbers[0], numbers[1], pointerColumns, pointerRows, number, currentNumber);
-    log.info(
-        "\u5173\u7cfb\u91cd\u5efa\u5b8c\u6210\uff1a{}\uff08{} ms\uff09",
-        report,
-        System.currentTimeMillis() - currentTimeMillis);
-    return report;
+    return committed;
   }
 
   private static void replaceView(Connection connection, String name, String definition)
@@ -114,86 +106,79 @@ public final class RelationBuilder {
     }
   }
 
-  private void buildParentTable(int[] numbers) throws Exception {
-    try (Connection connection = this.db.open()) {
-      connection.setAutoCommit(false);
-
-      try (Statement statement = connection.createStatement()) {
-        statement.executeUpdate(
-            "CREATE TABLE IF NOT EXISTS sdb_type_map (parent_type TEXT PRIMARY KEY, table_name TEXT)");
+  private ParentCounts rebuildParents() {
+    try (Connection connection = db.open(); var tx = new org.jfzr.feature.WriteTxn(connection)) {
+      try (var ddl = connection.createStatement()) {
+        ddl.executeUpdate("CREATE TABLE IF NOT EXISTS sdb_type_map (parent_type TEXT PRIMARY KEY, table_name TEXT)");
       }
-
-      var entries = tablesWithColumns(connection, "_parent_type", "_parent_row_id");
-      var members = new LinkedHashSet<String>();
-
-      for (String text : entries) {
-        try (Statement currentStatement = connection.createStatement();
-            ResultSet rows =
-                currentStatement.executeQuery(
-                    "SELECT DISTINCT _parent_type FROM "
-                        + quote(text)
-                        + " WHERE _parent_type IS NOT NULL AND _parent_type <> ''")) {
-          while (rows.next()) {
-            members.add(rows.getString(1));
-          }
+      var tables = tablesWithColumns(connection, "_parent_type", "_parent_row_id");
+      storeParentTypes(connection, tables);
+      int added = 0;
+      int indexed = 0;
+      for (String table : tables) {
+        if (addParentColumn(connection, table)) {
+          added++;
+        }
+        if (indexChildren(connection, table)) {
+          indexed++;
         }
       }
-
-      try (PreparedStatement insertSdbTypeMap =
-          connection.prepareStatement(
-              "INSERT INTO sdb_type_map(parent_type, table_name) VALUES (?,?) ON CONFLICT(parent_type) DO UPDATE SET table_name=excluded.table_name")) {
-        for (String currentText : members) {
-          insertSdbTypeMap.setString(1, currentText);
-          insertSdbTypeMap.setString(2, SdbImporter.tableNameOf(currentText, "?"));
-          insertSdbTypeMap.addBatch();
-        }
-
-        insertSdbTypeMap.executeBatch();
-      }
-
-      for (String localText : entries) {
-        var currentEntries = columnsOf(connection, localText);
-        if (!currentEntries.contains("_parent_table")) {
-          try (Statement localStatement = connection.createStatement()) {
-            localStatement.executeUpdate(
-                "ALTER TABLE " + quote(localText) + " ADD COLUMN _parent_table TEXT");
-          }
-
-          numbers[0]++;
-        }
-
-        long currentScalar =
-            scalar(
-                connection,
-                "SELECT COUNT(*) FROM "
-                    + quote(localText)
-                    + " WHERE _parent_row_id IS NOT NULL AND _parent_row_id NOT IN ('0','')");
-        if (currentScalar != 0L) {
-          try (Statement statement2 = connection.createStatement()) {
-            // Existing parent mappings may be curated; fill only newly imported, unresolved
-            // children.
-            statement2.executeUpdate(
-                "UPDATE "
-                    + quote(localText)
-                    + " SET _parent_table=(SELECT m.table_name FROM sdb_type_map m WHERE m.parent_type="
-                    + quote(localText)
-                    + "._parent_type) WHERE _parent_table IS NULL AND _parent_row_id IS NOT NULL"
-                    + " AND _parent_row_id NOT IN ('0','') AND EXISTS(SELECT 1 FROM sdb_type_map m WHERE m.parent_type="
-                    + quote(localText)
-                    + "._parent_type)");
-            statement2.executeUpdate(
-                "CREATE INDEX IF NOT EXISTS "
-                    + quote("idx_" + localText + "_parent")
-                    + " ON "
-                    + quote(localText)
-                    + " (_parent_table, _parent_row_id)");
-            numbers[1]++;
-          }
-        }
-      }
-
-      connection.commit();
+      tx.commit();
+      return new ParentCounts(added, indexed);
+    } catch (Exception failure) {
+      log.warn("重建父键失败: {}", failure.toString());
+      return new ParentCounts(0, 0);
     }
+  }
+
+  private static void storeParentTypes(Connection connection, List<String> tables) throws SQLException {
+    var types = new LinkedHashSet<String>();
+    for (String table : tables) {
+      String query = "SELECT DISTINCT _parent_type FROM " + quote(table)
+          + " WHERE _parent_type IS NOT NULL AND _parent_type <> ''";
+      try (var read = connection.createStatement(); var values = read.executeQuery(query)) {
+        while (values.next()) {
+          types.add(values.getString(1));
+        }
+      }
+    }
+    String sql = "INSERT INTO sdb_type_map(parent_type,table_name) VALUES(?,?) "
+        + "ON CONFLICT(parent_type) DO UPDATE SET table_name=excluded.table_name";
+    try (var insert = connection.prepareStatement(sql)) {
+      for (String type : types) {
+        insert.setString(1, type);
+        insert.setString(2, SdbImporter.tableNameOf(type, "?"));
+        insert.addBatch();
+      }
+      insert.executeBatch();
+    }
+  }
+
+  private static boolean addParentColumn(Connection connection, String table) throws SQLException {
+    if (columnsOf(connection, table).contains("_parent_table")) {
+      return false;
+    }
+    try (var ddl = connection.createStatement()) {
+      ddl.executeUpdate("ALTER TABLE " + quote(table) + " ADD COLUMN _parent_table TEXT");
+    }
+    return true;
+  }
+
+  private static boolean indexChildren(Connection connection, String name) throws SQLException {
+    String table = quote(name);
+    String linked = "_parent_row_id IS NOT NULL AND _parent_row_id NOT IN ('0','')";
+    if (scalar(connection, "SELECT EXISTS(SELECT 1 FROM " + table + " WHERE " + linked + ")") == 0) {
+      return false;
+    }
+    String match = "SELECT m.table_name FROM sdb_type_map m WHERE m.parent_type=" + table + "._parent_type";
+    try (var statement = connection.createStatement()) {
+      // Only fill unresolved rows. Preserve curated mappings already present.
+      statement.executeUpdate("UPDATE " + table + " SET _parent_table=(" + match + ")"
+          + " WHERE _parent_table IS NULL AND " + linked + " AND EXISTS(" + match + ")");
+      statement.executeUpdate("CREATE INDEX IF NOT EXISTS " + quote("idx_" + name + "_parent")
+          + " ON " + table + " (_parent_table, _parent_row_id)");
+    }
+    return true;
   }
 
   private void buildDerived() throws Exception {
