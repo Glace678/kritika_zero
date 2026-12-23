@@ -64,7 +64,7 @@ public final class UniversalStageCatalog {
     }
     try {
       var xml = new StageXml();
-      builder.scan(directory, xml);
+      builder.scan(directory);
       builder.resolveRegistered(xml);
       builder.references.link(root, xml, builder.unique, binary);
       return new UniversalStageCatalog(builder);
@@ -86,49 +86,68 @@ public final class UniversalStageCatalog {
       this.root = root;
     }
 
-    void scan(Path directory, StageXml xml) throws Exception {
+    private record StageFile(String path, String codec, String digest, List<StageGraph> stages,
+        org.w3c.dom.Element auxiliary) {}
+
+    void scan(Path directory) throws Exception {
+      var files = new ArrayList<Path>();
       try (var stream = Files.walk(directory)) {
-        for (var file : stream.sorted().toList()) {
-          if (Files.isSymbolicLink(file)) {
-            throw new IllegalArgumentException("Symbolic link in Stage tree: " + file);
+        for (var path : stream.sorted().toList()) {
+          if (Files.isSymbolicLink(path)) {
+            throw new IllegalArgumentException("Symbolic link in Stage tree: " + path);
           }
-          if (Files.isDirectory(file)) {
-            if (!file.equals(directory)) {
+          if (Files.isDirectory(path)) {
+            if (!path.equals(directory)) {
               directories++;
             }
-          } else if (file.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml")) {
-            loadFile(file, directory, xml);
+          } else if (path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml")) {
+            files.add(path);
           }
         }
       }
-      if (sources.isEmpty()) {
+      if (files.isEmpty()) {
         throw new IllegalArgumentException("Stage directory contains no XML definitions");
+      }
+      var entries = org.jfzr.data.OrderedXmlBatch.read(files, () -> {
+        StageXml xml = StageXml.newReader();
+        return path -> readFile(path, directory, xml);
+      });
+      for (var entry : entries) {
+        merge(entry);
       }
     }
 
-    void loadFile(Path file, Path directory, StageXml xml) {
+    private static StageFile readFile(Path file, Path directory, StageXml xml) {
       String source = directory.relativize(file).toString().replace('\\', '/');
       try {
         var parsed = xml.parse(file);
-        var rootNode = parsed.root();
-        String family = rootNode.getTagName();
-        int count = 0;
-        if ("Stage".equals(family)) {
-          for (var row : StageXml.children(rootNode, "item")) {
-            add(StageGraphReader.read(source, row));
-            count++;
-          }
-          if (count == 0) {
-            throw new IllegalArgumentException("No stage record");
-          }
-        } else {
-          references.auxiliary(source, rootNode);
-          count = references.auxiliary().get(source).ids().size();
+        var node = parsed.root();
+        if (!"Stage".equals(node.getTagName())) {
+          return new StageFile(source, parsed.codec(), parsed.digest(), List.of(), node);
         }
-        sources.add(new Source(source, parsed.codec(), parsed.digest(), family, count));
+        var rows = StageXml.children(node, "item");
+        if (rows.isEmpty()) {
+          throw new IllegalArgumentException("No stage record");
+        }
+        var stages = rows.stream().map(row -> StageGraphReader.read(source, row)).toList();
+        // Do not hold a complete DOM until all 568 futures finish.
+        return new StageFile(source, parsed.codec(), parsed.digest(), stages, null);
       } catch (Exception failure) {
         throw new IllegalArgumentException("Invalid stage document " + source, failure);
       }
+    }
+
+    private void merge(StageFile file) {
+      String family = "Stage";
+      int count = file.stages().size();
+      if (file.auxiliary() == null) {
+        file.stages().forEach(this::add);
+      } else {
+        family = file.auxiliary().getTagName();
+        references.auxiliary(file.path(), file.auxiliary());
+        count = references.auxiliary().get(file.path()).ids().size();
+      }
+      sources.add(new Source(file.path(), file.codec(), file.digest(), family, count));
     }
 
     void resolveRegistered(StageXml xml) throws Exception {

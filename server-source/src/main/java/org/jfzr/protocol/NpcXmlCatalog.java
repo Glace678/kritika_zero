@@ -136,30 +136,40 @@ final class NpcXmlCatalog {
 
     var base = new HashMap<String, Map<String, Field>>();
     var named = new HashMap<String, Map<String, Field>>();
-    var xml = XMLInputFactory.newFactory();
-    xml.setProperty(XMLInputFactory.SUPPORT_DTD, false);
-    xml.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
     if (Files.isDirectory(directory)) {
       try (var all = Files.walk(directory)) {
-        for (Path file :
-            all.filter(Files::isRegularFile)
-                .filter(
-                    path ->
-                        path.getFileName()
-                            .toString()
-                            .toLowerCase(java.util.Locale.ROOT)
-                            .endsWith(".xml"))
-                .sorted()
-                .toList()) {
-          indexNpcXmlFile(xml, file, base, named);
+        var files = all.filter(Files::isRegularFile)
+            .filter(path -> path.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".xml"))
+            .sorted().toList();
+        var fragments = org.jfzr.data.OrderedXmlBatch.read(files, () -> {
+          var xml = XMLInputFactory.newFactory();
+          xml.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+          xml.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+          return path -> fragment(xml, path);
+        });
+        for (var fragment : fragments) {
+          fragment.base().forEach(base::putIfAbsent);
+          fragment.named().forEach(named::putIfAbsent);
         }
-      } catch (Exception ex) {
-        throw new IllegalStateException(
-            "Cannot index configured NPC definitions at " + directory, ex);
+      } catch (Exception failure) {
+        throw new IllegalStateException("Cannot index configured NPC definitions at " + directory, failure);
       }
     }
     cached = new Data(directory, Map.copyOf(base), Map.copyOf(named), new ConcurrentHashMap<>());
     return cached;
+  }
+
+  private record Fragment(Map<String, Map<String, Field>> base, Map<String, Map<String, Field>> named) {}
+
+  private static Fragment fragment(XMLInputFactory xml, Path path) {
+    var base = new HashMap<String, Map<String, Field>>();
+    var named = new HashMap<String, Map<String, Field>>();
+    try {
+      indexNpcXmlFile(xml, path, base, named);
+      return new Fragment(base, named);
+    } catch (Exception failure) {
+      throw new IllegalArgumentException("Invalid NPC document " + path.getFileName(), failure);
+    }
   }
 
   private static void indexNpcXmlFile(

@@ -41,6 +41,14 @@ final class StageXml {
     builder = factory.newDocumentBuilder();
   }
 
+  static StageXml newReader() {
+    try {
+      return new StageXml();
+    } catch (Exception unavailable) {
+      throw new IllegalStateException("Cannot initialize the stage XML parser", unavailable);
+    }
+  }
+
   record Parsed(Element root, String codec, String digest) {}
 
   Parsed parse(Path file) throws Exception {

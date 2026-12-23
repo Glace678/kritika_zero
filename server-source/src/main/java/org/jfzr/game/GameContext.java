@@ -247,7 +247,13 @@ public final class GameContext implements AutoCloseable {
         EquipmentMigration.apply(database, config.resourceRoot());
         GameplayMigration.apply(database, config.resourceRoot());
         FeatureSchema.apply(database, config.effectiveResourceRoot());
-        return new GameContext(config, database, stages.join());
+        // The quest index reads only committed migrated catalog rows. No session or listener exists yet.
+        var quests = CompletableFuture.supplyAsync(() -> new QuestRuntimeDao(database, true), reader);
+        var context = stages.thenApply(view -> new GameContext(config, database, view));
+        CompletableFuture.allOf(quests, context).join();
+        var ready = context.join();
+        ready.stageQuestRuntime = quests.join();
+        return ready;
       } catch (RuntimeException | Error failure) {
         database.close();
         throw failure;

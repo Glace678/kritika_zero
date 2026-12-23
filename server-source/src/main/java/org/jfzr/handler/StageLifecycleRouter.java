@@ -29,7 +29,7 @@ import static org.jfzr.handler.OpcodeCatalog.*;
 final class StageLifecycleRouter {
   static void register(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
     index.game("stage.reward", CombatActionRouter::onStageReward, OP_STAGE_REWARD);
-    index.game("stage.clear", CombatActionRouter::onStageClear, OP_STAGE_CLEAR);
+    index.game("stage.clear", StageClearRewards::handle, OP_STAGE_CLEAR);
     index.game("stage.tower", (h, s, p) -> s.stageRoom().combat().claimTowerBuff(p.body()), OP_STAGE_TOWER);
     index.game("stage.wave", CombatActionRouter::onRequestAdditionalNpcPop, OP_STAGE_WAVE);
     index.game("stage.warp", StageSectorRouter::onEnterPopStageWarpGate, OP_STAGE_WARP);
