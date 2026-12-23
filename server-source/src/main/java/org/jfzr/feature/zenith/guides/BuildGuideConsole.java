@@ -84,12 +84,12 @@ public final class BuildGuideConsole {
         current.sets());
   }
 
-  private void readCommands(BufferedReader input) throws IOException {
+  private void readCommands(BufferedReader input, PrintWriter output) throws IOException {
     for (String line; (line = input.readLine()) != null; ) {
       try {
-        System.out.println(AdminSupport.json(Map.of("ok", true, "result", command(line))));
+        output.println(AdminSupport.json(Map.of("ok", true, "result", command(line))));
       } catch (IllegalArgumentException | IOException | SQLException error) {
-        System.out.println(
+        output.println(
             AdminSupport.json(Map.of("ok", false, "error", String.valueOf(error.getMessage()))));
       }
     }
@@ -99,16 +99,20 @@ public final class BuildGuideConsole {
     GuideDocument.require(
         (args.length == 4 || args.length == 5),
         "BuildGuideConsole REGISTERED_CATALOG SHA256 PRIVATE_SHELF CLASS [FORMULA_RESOURCE]");
+    // Windows terminal text follows its actual console encoding; a redirected pipe is UTF-8 JSONL.
+    Console terminal = System.console();
+    Reader source = terminal == null ? new InputStreamReader(System.in, StandardCharsets.UTF_8) : terminal.reader();
+    PrintWriter output = terminal == null ? new PrintWriter(System.out, true, StandardCharsets.UTF_8) : terminal.writer();
     try (var book = ZenithPillarHub.openRegisteredBuildBook(Path.of(args[0]), args[1]);
         var shelf = new CommunityBuildGuideService(book, Path.of(args[2]));
-        var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+        var input = new BufferedReader(source)) {
       var c = new BuildGuideConsole(shelf, args[3]);
       if (args.length == 5) {
         c.coach =
             new GuideCoachConsole(
                 book, new BuildCoachService(org.jfzr.combat.FormulaTables.load(Path.of(args[4]))));
       }
-      c.readCommands(input);
+      c.readCommands(input, output);
     }
   }
 }

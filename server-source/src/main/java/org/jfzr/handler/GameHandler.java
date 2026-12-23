@@ -200,7 +200,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       }
       return;
     }
-    org.jfzr.economy.ChatSync.dispatchSlashCommand(this.ctx, session, raw, null);
+    org.jfzr.economy.ChatSync.dispatchSlashCommand(this.ctx, session, raw,
+        (peer, channel, author, text, design) -> this.ctx.sendPacket(peer,
+            org.jfzr.economy.ChatSync.encodeBroadcastToWorld(channel.name(), author, text, design, 0)));
   }
 
   private void handlePacket(Session session, Packet packet) {

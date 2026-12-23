@@ -1,0 +1,244 @@
+/* 【模块职责】按角色归属、城镇、队伍、公会或私聊对象选择接收者。
+ * 【上游入口与下游输出】ChatSync 交给本类做真实接收者选择，普通发送保留原频道，审计独立写入。
+ * 【线程模型与不变量】按会话执行器送达前再确认当前角色；私有攻略从不进入普通接收者集合。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】覆盖同村、换角、不同队伍和普通密聊的正常准入，不变更既有游戏协议。
+ */
+package org.jfzr.economy;
+
+import static org.jfzr.economy.ChatSync.*;
+import java.sql.*;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.game.GameContext;
+import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
+import org.jfzr.session.Stage;
+import org.slf4j.LoggerFactory;
+
+final class ChatAudience {
+  private static final org.slf4j.Logger log = LoggerFactory.getLogger(ChatAudience.class);
+  record ScopeKey(boolean town, String area, Object room) {}
+
+  private static volatile PartyMemberResolver partyResolver;
+
+  static void setPartyResolver(PartyMemberResolver resolver) {
+    partyResolver = resolver;
+  }
+
+  static ScopeKey scope(Session clientSession) {
+    if (clientSession == null
+        || clientSession.stage() != Stage.GAME
+        || clientSession.playerSerial() == 0
+        || clientSession.account().isEmpty()
+        || clientSession.characterId() <= 0
+        || clientSession.currentStage() == null
+        || clientSession.currentStage().isBlank()
+        || !clientSession.channel().isActive()) {
+      return null;
+    }
+    return clientSession.villageEntry()
+        ? new ScopeKey(true, clientSession.currentStage(), null)
+        : new ScopeKey(false, clientSession.currentStage(), clientSession.stageRoom());
+  }
+
+  static String resolveSenderName(GameContext ctx, Database db, Session sender, int owner) {
+    var character = selectedCharacter(ctx, db, sender, owner);
+    return character == null ? null : plain(character.name());
+  }
+
+  static CharacterDao.Character selectedCharacter(GameContext ctx, Database db, Session sender, int owner) {
+    CharacterDao dao = resolveCharDao(ctx, db);
+    if (dao == null) {
+      return null;
+    }
+    var selected = dao.findById(owner);
+    if (selected == null) {
+      return null;
+    }
+    var role = dao.findByLoginAndName(sender.account(), selected.name());
+    if (role == null || role.id() != owner) {
+      return null;
+    }
+    return role;
+  }
+
+  private static CharacterDao resolveCharDao(GameContext ctx, Database db) {
+    if (ctx != null) {
+      return ctx.characters();
+    }
+    return db == null ? null : new CharacterDao(db);
+  }
+
+  static Result dispatchToAudience(
+      Database db,
+      SessionManager sessions,
+      Session sender,
+      ScopeKey expected,
+      int owner,
+      String senderName,
+      ChatRequest req,
+      String message,
+      ChannelDelivery out) {
+    List<Session> recipients = new ArrayList<>();
+    Status lookupStatus = collectRecipients(db, sessions, sender, expected, owner, req, recipients);
+    if (lookupStatus != Status.OK) {
+      return new Result(lookupStatus, 0, senderName, message);
+    }
+    String design = req.designType() == null ? "" : plainOptional(req.designType());
+    int scheduled = 0;
+    for (Session peer : recipients) {
+      int recipientId = peer.characterId();
+      scheduled++;
+      runOnPeer(
+          peer,
+          () -> {
+            if (sender.characterId() == owner
+                && peer.characterId() == recipientId
+                && scope(peer) != null
+                && (req.channel() != Channel.VILLAGE || expected.equals(scope(peer)))) {
+              out.send(peer, req.channel(), senderName, message, design);
+            }
+          });
+    }
+    ChatHistory.recordAudit(db, req.channel(), owner, senderName, req.targetName(), message, design, scheduled);
+    return new Result(Status.OK, scheduled, senderName, message);
+  }
+
+  private static Status collectRecipients(
+      Database db,
+      SessionManager sessions,
+      Session sender,
+      ScopeKey expected,
+      int owner,
+      ChatRequest req,
+      List<Session> recipients) {
+    if (req.channel() == Channel.GLOBAL || req.channel() == Channel.MEGAPHONE) {
+      addActiveGameSessions(sessions, recipients);
+      return Status.OK;
+    }
+    if (req.channel() == Channel.VILLAGE) {
+      for (Session peer : sessions.byStage(Stage.GAME)) {
+        if (expected.equals(scope(peer))) {
+          recipients.add(peer);
+        }
+      }
+      return Status.OK;
+    }
+    if (req.channel() == Channel.PARTY) {
+      return collectParty(sessions, owner, recipients);
+    }
+    if (req.channel() == Channel.GUILD) {
+      return collectGuild(db, sessions, owner, recipients);
+    }
+    return collectWhisper(db, sessions, sender, req.targetName(), recipients);
+  }
+
+  private static void addActiveGameSessions(SessionManager sessions, List<Session> recipients) {
+    for (Session peer : sessions.byStage(Stage.GAME)) {
+      if (scope(peer) != null) {
+        recipients.add(peer);
+      }
+    }
+  }
+
+  private static Status collectParty(SessionManager sessions, int owner, List<Session> recipients) {
+    PartyMemberResolver resolver = partyResolver;
+    Set<Integer> members = resolver == null ? Set.of() : resolver.memberCharacterIds(owner);
+    if (members == null || members.isEmpty()) {
+      return Status.NO_PARTY;
+    }
+    for (Session peer : sessions.byStage(Stage.GAME)) {
+      if (scope(peer) != null && members.contains(peer.characterId())) {
+        recipients.add(peer);
+      }
+    }
+    return recipients.isEmpty() ? Status.NO_PARTY : Status.OK;
+  }
+
+  private static Status collectGuild(
+      Database db, SessionManager sessions, int owner, List<Session> recipients) {
+    Set<Integer> members = guildMemberIds(db, owner);
+    if (members.isEmpty()) {
+      return Status.NO_GUILD;
+    }
+    for (Session peer : sessions.byStage(Stage.GAME)) {
+      if (scope(peer) != null && members.contains(peer.characterId())) {
+        recipients.add(peer);
+      }
+    }
+    return recipients.isEmpty() ? Status.NO_GUILD : Status.OK;
+  }
+
+  private static Set<Integer> guildMemberIds(Database db, int characterId) {
+    if (db == null) {
+      return Set.of();
+    }
+    String sql =
+        "SELECT m2.character_id FROM guild_member m1 "
+            + "JOIN guild_member m2 ON m1.guild_id = m2.guild_id WHERE m1.character_id = ?";
+    Set<Integer> out = new LinkedHashSet<>();
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(rs.getInt(1));
+        }
+      }
+    } catch (SQLException ex) {
+      log.warn("[Chat] Guild lookup failed for char={}: {}", characterId, ex.getMessage());
+      return Set.of();
+    }
+    return out;
+  }
+
+  private static Status collectWhisper(
+      Database db, SessionManager sessions, Session sender, String targetName, List<Session> out) {
+    if (targetName == null || targetName.isBlank()) {
+      return Status.TARGET_OFFLINE;
+    }
+    String wanted = targetName.strip();
+    CharacterDao dao = db == null ? null : new CharacterDao(db);
+    Session match = null;
+    for (Session peer : sessions.byStage(Stage.GAME)) {
+      if (scope(peer) == null || dao == null) {
+        continue;
+      }
+      var ch = dao.findById(peer.characterId());
+      if (ch != null && wanted.equals(ch.name())) {
+        match = peer;
+        break;
+      }
+    }
+    if (match == null) {
+      return Status.TARGET_OFFLINE;
+    }
+    out.add(match);
+    if (match != sender) {
+      out.add(sender);
+    }
+    return Status.OK;
+  }
+
+  private static String plainOptional(String value) {
+    String stripped = value.strip();
+    if (stripped.isEmpty()) {
+      return "";
+    }
+    return stripped.length() > 32 ? stripped.substring(0, 32) : stripped;
+  }
+
+  static void runOnPeer(Session peer, Runnable task) {
+    if (peer.channel().eventLoop().inEventLoop()) {
+      task.run();
+    } else {
+      peer.channel().eventLoop().execute(task);
+    }
+  }
+
+  private ChatAudience() {}
+}

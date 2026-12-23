@@ -50,7 +50,7 @@ final class GuideCoachConsole {
     return coach.scenario(own, foe, skill, rank);
   }
 
-  private static double number(String text) {
+  static double number(String text) {
     double v = Double.parseDouble(text);
     GuideDocument.require(
         Double.isFinite(v) && Math.abs(v) <= 1e9, "finite scenario number required");

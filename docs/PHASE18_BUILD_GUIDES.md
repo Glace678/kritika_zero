@@ -42,3 +42,17 @@
 表中各增量单位为当前场景的**一次预期命中伤害变化**。没有用这张表伪造“换两件一定 +8–12%”、“最省金币 Top 3”或“EX 慢多少毫秒”。这些需真实同源道具成本与有技能／韧性观测的授权录像；P22 本次权威道场恰好不记录技能 ID 或韧性，所以不编诊断。
 
 **验收范围：**JDK 21 单次完整编译 717 源、1,708 个生产类，1 个测试类隔离，33.45 秒。单次综合冒烟 9.3979 秒，含 Java 的 32 职业全量审阅，私有收藏及导入，合法/不合法业务条件、独立全量 XML 对照、两个面板的计算、再以新 JVM 实际输入三条 `/build`／`/coach` 命令；第一次两面板包含公式装载耗时 193.8 毫秒，未据此声称所有机型每次都达毫秒级。原游戏聊天／GM.exe／悬浮窗、全服点赞人气、16 语种文案、真实装备角色、实战 CD 和真实金币成本 Top-3 均未验收。
+
+## Phase 22：直接使用现存明文目录
+
+无需旧包。在客户端配套仓使用标准 Python 运行（输出必须是尚不存在的私人文件）：
+
+~~~powershell
+python tools\kritika_ctl.py build-book --database-dir '<Resource>\Common\Database' --static-db '<静态目录>\jfzr_static.db' --output '<私有目录>\registered.sqlite'
+~~~
+
+每张目录表按 DBList 的实际登记解析，关闭写入后返回 `source_sha256`（原 XML 来源清单）和 `index_sha256`（派生 SQLite 字节）。可用 `--sha256` 钉住上次的**来源**清单。攻略中的职业、技能、物品、套装和刻印 ID 还要在独立只读静态数据库的同一登记来源中唯一匹配；其他来源的同名技能不被冒认为玩家可学技能。原目录和静态库均不写入。
+
+现有 Java `BuildGuideConsole` 仍可完整导入、导出或编辑长分享码。普通服的 `GameHandler.handleSlashOrGmCommand` 也可接收短 `/build`、`/coach` 命令。启动普通服时用 `-Djfzr.guide.catalog=<registered.sqlite>`、`-Djfzr.guide.sha256=<index_sha256>` 可显式启用；`-Djfzr.guide.shelves=<私人收藏目录>` 选择每个角色各自的收藏柜。`/build list`、`show [ID]`、`track`、`pin ID`、`like ID`、`unlike ID`、`export [ID]` 仅回应已选角色，不进入公共频道。`track` 比较已穿戴装备，不把背包或他人的装备算在内。短码支持 `/build import <码>`；长码不放宽正常聊天长度，请使用本机攻略柜。
+
+`/coach HandShot 1 70 500 8` 读取本角色普通装备面板，对指定的 70 级假想目标（护甲 500、元素抗性 8）计算一次命中及五个边际量。不是实战 DPS，也不是全服排名。以上文本入口和配套本机命令可用测试角色核查；本次没有给原版 3D 客户端添加或猜测新的上行消息号，也不把服务端回复等同于原版 HUD 显示。
