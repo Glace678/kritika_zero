@@ -26,7 +26,8 @@ final class QuestCollectionProgress {
     List entries = inputRule.complete().child("Classes").strings();
     if (!entries.isEmpty() && !entries.contains(QuestEligibilityRules.role(inputConnection, readyId).classCode())) {
       return false;
-    } else if (QuestEligibilityRules.number(
+    }
+    if (QuestEligibilityRules.number(
             inputConnection,
             "SELECT COUNT(*) FROM character_quest_objective WHERE character_id=? AND quest_id=? AND"
                 + " remaining_count>0",
@@ -34,7 +35,8 @@ final class QuestCollectionProgress {
             inputRule.id())
         > 0L) {
       return false;
-    } else if (QuestEligibilityRules.number(
+    }
+    if (QuestEligibilityRules.number(
             inputConnection,
             "SELECT COUNT(*) FROM character_quest_counter WHERE character_id=? AND quest_id=? AND"
                 + " remaining_count>0",
@@ -42,55 +44,54 @@ final class QuestCollectionProgress {
             inputRule.id())
         > 0L) {
       return false;
-    } else {
-      for (Entry currentEntry : inputRule.complete().child("Items").pairs().entrySet()) {
-        if (RewardInventory.count(inputConnection, readyId, (String) currentEntry.getKey())
-            < Long.parseLong((String) currentEntry.getValue())) {
-          return false;
-        }
-      }
-
-      for (QuestRulesDao.Value currentValue : inputRule.complete().children()) {
-        if ("EnhanceItems".equals(currentValue.name())
-            && QuestEnhancementObjective.recorded(inputConnection, readyId, inputRule)) {
-          continue;
-        }
-        if (!Set.of(
-                    "MinimumDifficulty",
-                    "Classes",
-                    "Items",
-                    "NpcConditions",
-                    "StageConditions",
-                    "StageEnterCount",
-                    "IsAllowExpirableItems")
-                .contains(currentValue.name())
-            && QuestRuntimeDao.meaningful(currentValue)) {
-          return false;
-        }
-      }
-
-      for (QuestRulesDao.Value localValue :
-          inputRule.complete().child("StageConditions").children()) {
-        if (!QuestStageObjectives.chainCounterCompleted(inputConnection, readyId, inputRule.id(), localValue)) {
-          return false;
-        }
-        for (QuestRulesDao.Value value2 : localValue.child("value").children()) {
-          if (!Set.of(
-                      "EnterCount",
-                      "ClearCount",
-                      "ClearAllSector",
-                      "Multikills",
-                      "Chains",
-                      "GotHitBySpecificNpcs")
-                  .contains(value2.name())
-              && QuestRuntimeDao.meaningful(value2)) {
-            return false;
-          }
-        }
-      }
-
-      return true;
     }
+    for (Entry currentEntry : inputRule.complete().child("Items").pairs().entrySet()) {
+      if (RewardInventory.count(inputConnection, readyId, (String) currentEntry.getKey())
+          < Long.parseLong((String) currentEntry.getValue())) {
+        return false;
+      }
+    }
+
+    for (QuestRulesDao.Value currentValue : inputRule.complete().children()) {
+      if ("EnhanceItems".equals(currentValue.name())
+          && QuestEnhancementObjective.recorded(inputConnection, readyId, inputRule)) {
+        continue;
+      }
+      if (!Set.of(
+                  "MinimumDifficulty",
+                  "Classes",
+                  "Items",
+                  "NpcConditions",
+                  "StageConditions",
+                  "StageEnterCount",
+                  "IsAllowExpirableItems")
+              .contains(currentValue.name())
+          && QuestRuntimeDao.meaningful(currentValue)) {
+        return false;
+      }
+    }
+
+    for (QuestRulesDao.Value localValue :
+        inputRule.complete().child("StageConditions").children()) {
+      if (!QuestStageObjectives.chainCounterCompleted(inputConnection, readyId, inputRule.id(), localValue)) {
+        return false;
+      }
+      for (QuestRulesDao.Value value2 : localValue.child("value").children()) {
+        if (!Set.of(
+                    "EnterCount",
+                    "ClearCount",
+                    "ClearAllSector",
+                    "Multikills",
+                    "Chains",
+                    "GotHitBySpecificNpcs")
+                .contains(value2.name())
+            && QuestRuntimeDao.meaningful(value2)) {
+          return false;
+        }
+      }
+    }
+
+    return true;
   }
 
   /**

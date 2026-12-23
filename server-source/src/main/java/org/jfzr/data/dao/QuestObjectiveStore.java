@@ -43,9 +43,8 @@ final class QuestObjectiveStore {
             }
             return text;
           });
-    } else {
-      return null;
     }
+    return null;
   }
 
   static Optional<QuestSummonRequirement> summon(

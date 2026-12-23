@@ -293,20 +293,19 @@ final class QuestStageObjectives {
     String currentValue = inputRule.complete().value("MinimumDifficulty");
     if (currentValue.isBlank()) {
       return true;
-    } else {
-      boolean enabled;
-      try (PreparedStatement findStageDifficultyEnum =
-          inputConnection.prepareStatement(
-              "SELECT wire_value FROM stage_difficulty_enum WHERE name=?")) {
-        findStageDifficultyEnum.setString(1, currentValue);
-
-        try (ResultSet currentRows = findStageDifficultyEnum.executeQuery()) {
-          enabled = currentRows.next() && difficultyIndex >= currentRows.getInt(1);
-        }
-      }
-
-      return enabled;
     }
+    boolean enabled;
+    try (PreparedStatement findStageDifficultyEnum =
+        inputConnection.prepareStatement(
+            "SELECT wire_value FROM stage_difficulty_enum WHERE name=?")) {
+      findStageDifficultyEnum.setString(1, currentValue);
+
+      try (ResultSet currentRows = findStageDifficultyEnum.executeQuery()) {
+        enabled = currentRows.next() && difficultyIndex >= currentRows.getInt(1);
+      }
+    }
+
+    return enabled;
   }
 
   static boolean recordStageEventOnce(

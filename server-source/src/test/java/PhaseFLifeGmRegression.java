@@ -330,12 +330,47 @@ public final class PhaseFLifeGmRegression {
     }
   }
 
+  private static void testSavedGameplayRates(Database db) throws Exception {
+    try (var writer = new SqliteWriteBatchEngine(db, 5, 1)) {
+      var first = new LiveGmOperator(db, new SessionManager(), writer);
+      first.close();
+      try (var connection = db.open(); var insert = connection.prepareStatement(
+          "INSERT INTO p9_server_live_config(key,value,updated_at,updated_by) VALUES(?,?,0,'fixture')")) {
+        Map<String, Object> settings = new LinkedHashMap<>();
+        settings.put("retired_local_slider", "old label");
+        settings.put("experience", 2.5);
+        settings.put("gold", -2.0);
+        settings.put("water", 1.0);
+        for (var setting : settings.entrySet()) {
+          insert.setString(1, setting.getKey());
+          insert.setObject(2, setting.getValue());
+          insert.executeUpdate();
+        }
+      }
+      var restored = new LiveGmOperator(db, new SessionManager(), writer);
+      try {
+        if (org.jfzr.admin.ServerTuning.factor(db, "experience") != 2.5
+            || org.jfzr.admin.ServerTuning.factor(db, "gold") != 1.0
+            || org.jfzr.admin.ServerTuning.factor(db, "water") != 1.0) {
+          throw new AssertionError("Saved gameplay rates were not independently restored");
+        }
+      } finally {
+        restored.close();
+      }
+    }
+    System.out.println("Saved gameplay rates PASS: retired key ignored, valid rate loaded, invalid rate not applied");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("phase-f-gm-");
     Path dbFile = dir.resolve("phasef.db");
     Properties props = new Properties();
     props.setProperty("singleplayer.rebalance.enabled", "true");
     try (Database db = new Database(dbFile.toString(), SoloBalance.from(props))) {
+      if (args.length == 1 && args[0].equals("--saved-gameplay-rates")) {
+        testSavedGameplayRates(db);
+        return;
+      }
       seed(dir, db);
       if (args.length == 1 && args[0].equals("--mentor")) {
         testMentor(db);

@@ -175,10 +175,9 @@ final class StageRewardCardDraws {
       }
 
       return StageSettlementRules.specific(owner, connection, value6, currentBetween, inputSampleIndex);
-    } else {
-      return new StageSettlementDao.Reward(
-          "NONE", "", 0, 0L, "", 0, 0L, inputSampleIndex, null, Map.of());
     }
+    return new StageSettlementDao.Reward(
+        "NONE", "", 0, 0L, "", 0, 0L, inputSampleIndex, null, Map.of());
   }
 
   static StageSettlementDao.Reward sampleSettlementEquipment(StageSettlementDao owner,

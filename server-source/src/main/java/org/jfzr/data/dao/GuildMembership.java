@@ -129,73 +129,75 @@ final class GuildMembership {
           GuildDao.Guild currentGuild = GuildDirectory.current(connection, createId);
           if (currentGuild != null) {
             return new GuildDao.Change(8, currentGuild, createId, false);
-          } else if (createKey == null
+          }
+          if (createKey == null
               || createKey.isBlank()
               || !createKey.equals(createKey.strip())
               || createKey
                   .codePoints()
                   .anyMatch(createIndex -> !Character.isLetterOrDigit(createIndex))) {
             return new GuildDao.Change(3, null, createId, false);
-          } else if (createKey.length() > GuildDirectory.number(connection, "MaxGuildIdLength")) {
+          }
+          if (createKey.length() > GuildDirectory.number(connection, "MaxGuildIdLength")) {
             return new GuildDao.Change(10, null, createId, false);
-          } else if (inputCreateKey.length() > GuildDirectory.number(connection, "MaxPromotion")) {
+          }
+          if (inputCreateKey.length() > GuildDirectory.number(connection, "MaxPromotion")) {
             return new GuildDao.Change(11, null, createId, false);
-          } else if (GuildDirectory.find(connection, 0L, createKey) != null) {
+          }
+          if (GuildDirectory.find(connection, 0L, createKey) != null) {
             return new GuildDao.Change(4, null, createId, false);
-          } else {
-            int currentNumber;
-            long identifier;
-            try (PreparedStatement findGameCharacter =
-                connection.prepareStatement("SELECT level,gold FROM game_character WHERE id=?")) {
-              findGameCharacter.setLong(1, createId);
+          }
+          int currentNumber;
+          long identifier;
+          try (PreparedStatement findGameCharacter =
+              connection.prepareStatement("SELECT level,gold FROM game_character WHERE id=?")) {
+            findGameCharacter.setLong(1, createId);
 
-              try (ResultSet rows = findGameCharacter.executeQuery()) {
-                if (!rows.next()) {
-                  return new GuildDao.Change(1, null, createId, false);
-                }
-
-                currentNumber = rows.getInt(1);
-                identifier = rows.getLong(2);
-              }
-            }
-
-            if (currentNumber < GuildDirectory.number(connection, "GuildCreatableLevel")) {
-              return new GuildDao.Change(6, null, createId, false);
-            }
-
-            long localNumber = (long) GuildDirectory.number(connection, "CostToCreateGuild");
-            if (identifier < localNumber) {
-              return new GuildDao.Change(5, null, createId, false);
-            } else {
-              try (PreparedStatement updateGameCharacter =
-                  connection.prepareStatement(
-                      "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?")) {
-                updateGameCharacter.setLong(1, localNumber);
-                updateGameCharacter.setLong(2, createId);
-                updateGameCharacter.setLong(3, localNumber);
-                if (updateGameCharacter.executeUpdate() != 1) {
-                  throw new IllegalStateException("Guild create gold changed");
-                }
+            try (ResultSet rows = findGameCharacter.executeQuery()) {
+              if (!rows.next()) {
+                return new GuildDao.Change(1, null, createId, false);
               }
 
-              try (PreparedStatement insertGameGuild =
-                  connection.prepareStatement(
-                      "INSERT INTO game_guild(guild_id,promotion,master_character_id,capacity) VALUES(?,?,?,?)")) {
-                insertGameGuild.setString(1, createKey);
-                insertGameGuild.setString(2, inputCreateKey);
-                insertGameGuild.setLong(3, createId);
-                insertGameGuild.setInt(4, GuildDirectory.number(connection, "DefaultMaxGuildMember"));
-                insertGameGuild.executeUpdate();
-              }
-
-              GuildDao.Guild localGuild = GuildDirectory.find(connection, 0L, createKey);
-              insertMember(connection, createId, localGuild, "MASTER");
-              if (owner.db.solo().enabled() && UnifiedGameLedgerRepository.enabled() && localNumber > 0) {
-                GuildGoldJournal.record(connection, createId, localGuild.oid(), identifier, localNumber);
-              }
-              return new GuildDao.Change(0, localGuild, createId, true);
+              currentNumber = rows.getInt(1);
+              identifier = rows.getLong(2);
             }
           }
+
+          if (currentNumber < GuildDirectory.number(connection, "GuildCreatableLevel")) {
+            return new GuildDao.Change(6, null, createId, false);
+          }
+
+          long localNumber = (long) GuildDirectory.number(connection, "CostToCreateGuild");
+          if (identifier < localNumber) {
+            return new GuildDao.Change(5, null, createId, false);
+          }
+          try (PreparedStatement updateGameCharacter =
+              connection.prepareStatement(
+                  "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?")) {
+            updateGameCharacter.setLong(1, localNumber);
+            updateGameCharacter.setLong(2, createId);
+            updateGameCharacter.setLong(3, localNumber);
+            if (updateGameCharacter.executeUpdate() != 1) {
+              throw new IllegalStateException("Guild create gold changed");
+            }
+          }
+
+          try (PreparedStatement insertGameGuild =
+              connection.prepareStatement(
+                  "INSERT INTO game_guild(guild_id,promotion,master_character_id,capacity) VALUES(?,?,?,?)")) {
+            insertGameGuild.setString(1, createKey);
+            insertGameGuild.setString(2, inputCreateKey);
+            insertGameGuild.setLong(3, createId);
+            insertGameGuild.setInt(4, GuildDirectory.number(connection, "DefaultMaxGuildMember"));
+            insertGameGuild.executeUpdate();
+          }
+
+          GuildDao.Guild localGuild = GuildDirectory.find(connection, 0L, createKey);
+          insertMember(connection, createId, localGuild, "MASTER");
+          if (owner.db.solo().enabled() && UnifiedGameLedgerRepository.enabled() && localNumber > 0) {
+            GuildGoldJournal.record(connection, createId, localGuild.oid(), identifier, localNumber);
+          }
+          return new GuildDao.Change(0, localGuild, createId, true);
         });
   }
 
@@ -206,28 +208,31 @@ final class GuildMembership {
           GuildDao.Guild currentGuild = GuildDirectory.find(connection, inputApplyId, applyKey);
           if (currentGuild == null || currentGuild.novice() || currentGuild.hidden()) {
             return new GuildDao.Change(1, currentGuild, applyId, false);
-          } else if (!applyKey.isBlank() && !currentGuild.id().equals(applyKey)) {
+          }
+          if (!applyKey.isBlank() && !currentGuild.id().equals(applyKey)) {
             return new GuildDao.Change(1, currentGuild, applyId, false);
-          } else if (GuildDirectory.current(connection, applyId) != null) {
+          }
+          if (GuildDirectory.current(connection, applyId) != null) {
             return new GuildDao.Change(3, currentGuild, applyId, false);
-          } else if (count(connection, "guild_member", currentGuild.oid()) >= currentGuild.capacity()) {
+          }
+          if (count(connection, "guild_member", currentGuild.oid()) >= currentGuild.capacity()) {
             return new GuildDao.Change(6, currentGuild, applyId, false);
-          } else if (count(connection, "guild_application", currentGuild.oid())
+          }
+          if (count(connection, "guild_application", currentGuild.oid())
               >= GuildDirectory.number(connection, "MaxApplicantCount")) {
             return new GuildDao.Change(4, currentGuild, applyId, false);
-          } else {
-            try (PreparedStatement insertGuildApplication =
-                connection.prepareStatement(
-                    "INSERT INTO guild_application VALUES(?,?,?,?) ON CONFLICT(guild_id,character_id) DO UPDATE SET memo=excluded.memo")) {
-              insertGuildApplication.setLong(1, currentGuild.oid());
-              insertGuildApplication.setLong(2, applyId);
-              insertGuildApplication.setString(3, inputApplyKey);
-              insertGuildApplication.setLong(4, now());
-              insertGuildApplication.executeUpdate();
-            }
-
-            return new GuildDao.Change(0, currentGuild, applyId, true);
           }
+          try (PreparedStatement insertGuildApplication =
+              connection.prepareStatement(
+                  "INSERT INTO guild_application VALUES(?,?,?,?) ON CONFLICT(guild_id,character_id) DO UPDATE SET memo=excluded.memo")) {
+            insertGuildApplication.setLong(1, currentGuild.oid());
+            insertGuildApplication.setLong(2, applyId);
+            insertGuildApplication.setString(3, inputApplyKey);
+            insertGuildApplication.setLong(4, now());
+            insertGuildApplication.executeUpdate();
+          }
+
+          return new GuildDao.Change(0, currentGuild, applyId, true);
         });
   }
 
@@ -275,45 +280,45 @@ final class GuildMembership {
           if (!List.of("MASTER", "MANAGER")
               .contains(grade(connection, approveId, currentGuild.oid()))) {
             return new GuildDao.Change(5, currentGuild, 0L, false);
-          } else {
-            long identifier = 0L;
+          }
+          long identifier = 0L;
 
-            try (PreparedStatement findGuildApplication =
-                connection.prepareStatement(
-                    "SELECT a.character_id FROM guild_application a LEFT JOIN character_protocol_identity ri ON ri.character_id=a.character_id WHERE a.guild_id=? AND COALESCE(ri.player_serial,a.character_id)=?")) {
-              findGuildApplication.setLong(1, currentGuild.oid());
-              findGuildApplication.setLong(2, inputApproveId);
+          try (PreparedStatement findGuildApplication =
+              connection.prepareStatement(
+                  "SELECT a.character_id FROM guild_application a LEFT JOIN character_protocol_identity ri ON ri.character_id=a.character_id WHERE a.guild_id=? AND COALESCE(ri.player_serial,a.character_id)=?")) {
+            findGuildApplication.setLong(1, currentGuild.oid());
+            findGuildApplication.setLong(2, inputApproveId);
 
-              try (ResultSet rows = findGuildApplication.executeQuery()) {
-                if (rows.next()) {
-                  identifier = rows.getLong(1);
-                }
+            try (ResultSet rows = findGuildApplication.executeQuery()) {
+              if (rows.next()) {
+                identifier = rows.getLong(1);
               }
-            }
-
-            if (identifier == 0L) {
-              return new GuildDao.Change(2, currentGuild, 0L, false);
-            } else if (enabled && GuildDirectory.current(connection, identifier) != null) {
-              return new GuildDao.Change(3, currentGuild, identifier, false);
-            } else if (enabled
-                && count(connection, "guild_member", currentGuild.oid()) >= currentGuild.capacity()) {
-              return new GuildDao.Change(6, currentGuild, identifier, false);
-            } else {
-              if (enabled) {
-                insertMember(connection, identifier, currentGuild, "NORMAL");
-              } else {
-                try (PreparedStatement deleteGuildApplication =
-                    connection.prepareStatement(
-                        "DELETE FROM guild_application WHERE guild_id=? AND character_id=?")) {
-                  deleteGuildApplication.setLong(1, currentGuild.oid());
-                  deleteGuildApplication.setLong(2, identifier);
-                  deleteGuildApplication.executeUpdate();
-                }
-              }
-
-              return new GuildDao.Change(0, currentGuild, identifier, true);
             }
           }
+
+          if (identifier == 0L) {
+            return new GuildDao.Change(2, currentGuild, 0L, false);
+          }
+          if (enabled && GuildDirectory.current(connection, identifier) != null) {
+            return new GuildDao.Change(3, currentGuild, identifier, false);
+          }
+          if (enabled
+              && count(connection, "guild_member", currentGuild.oid()) >= currentGuild.capacity()) {
+            return new GuildDao.Change(6, currentGuild, identifier, false);
+          }
+          if (enabled) {
+            insertMember(connection, identifier, currentGuild, "NORMAL");
+          } else {
+            try (PreparedStatement deleteGuildApplication =
+                connection.prepareStatement(
+                    "DELETE FROM guild_application WHERE guild_id=? AND character_id=?")) {
+              deleteGuildApplication.setLong(1, currentGuild.oid());
+              deleteGuildApplication.setLong(2, identifier);
+              deleteGuildApplication.executeUpdate();
+            }
+          }
+
+          return new GuildDao.Change(0, currentGuild, identifier, true);
         });
   }
 }

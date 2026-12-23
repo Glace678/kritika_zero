@@ -65,9 +65,8 @@ final class MonsterLootEquipment {
 
     if (identifier >= 0L && identifier <= 2147483647L) {
       return new MonsterLootDao.Item("Gold", 1, identifier, "LOW", Map.of());
-    } else {
-      throw new IllegalArgumentException("Drop gold outside native int32");
     }
+    throw new IllegalArgumentException("Drop gold outside native int32");
   }
 
   static MonsterLootDao.Item equipment(MonsterLootDao owner,
@@ -184,23 +183,20 @@ final class MonsterLootEquipment {
       if (entries.isEmpty()) {
         throw new IllegalArgumentException(
             "Missing random enhancement distribution: " + enhanceKey);
-      } else {
-        int currentNumber = (Integer) entries.get(owner.choose(currentEntries));
-        if (currentNumber < 0) {
-          throw new IllegalArgumentException("Negative random enhancement level");
-        } else {
-          return new MonsterLootDao.Item(
-              inputItem.id(),
-              inputItem.count(),
-              inputItem.gold(),
-              inputItem.grade(),
-              inputItem.status(),
-              currentNumber);
-        }
       }
-    } else {
-      return inputItem;
+      int currentNumber = (Integer) entries.get(owner.choose(currentEntries));
+      if (currentNumber < 0) {
+        throw new IllegalArgumentException("Negative random enhancement level");
+      }
+      return new MonsterLootDao.Item(
+          inputItem.id(),
+          inputItem.count(),
+          inputItem.gold(),
+          inputItem.grade(),
+          inputItem.status(),
+          currentNumber);
     }
+    return inputItem;
   }
 
   static MonsterLootDao.Item specific(

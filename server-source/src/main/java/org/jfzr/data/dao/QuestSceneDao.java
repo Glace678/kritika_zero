@@ -103,9 +103,8 @@ public final class QuestSceneDao {
       }
 
       return amounts;
-    } else {
-      throw new IllegalArgumentException("Missing quest scenery vector");
     }
+    throw new IllegalArgumentException("Missing quest scenery vector");
   }
 
   /**
@@ -229,9 +228,8 @@ public final class QuestSceneDao {
       }
 
       return enabled;
-    } else {
-      return true;
     }
+    return true;
   }
 
   private static List<String> sectorOrder(Connection connection, String sectorOrderKey)

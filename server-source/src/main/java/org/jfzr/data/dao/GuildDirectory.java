@@ -251,17 +251,14 @@ final class GuildDirectory {
     GuildDao.Guild localGuild = current(owner, availableId);
     if (currentGuild == null || currentGuild.novice()) {
       return 1;
-    } else {
-      if (localGuild != null) {
-        return 3;
-      } else {
-        if (members(owner, currentGuild.oid()).size() >= currentGuild.capacity()) {
-          return 6;
-        } else {
-          return 0;
-        }
-      }
     }
+    if (localGuild != null) {
+      return 3;
+    }
+    if (members(owner, currentGuild.oid()).size() >= currentGuild.capacity()) {
+      return 6;
+    }
+    return 0;
   }
 
   static long character(GuildDao owner, String characterKey) {

@@ -34,13 +34,13 @@ public final class SkillGrowthDao {
         || levelIndex3 < 1
         || levelIndex4 < 1) {
       throw new IllegalArgumentException("Invalid skill growth definition");
-    } else if (levelIndex < inputLevelIndex) {
-      return 0;
-    } else {
-      int number =
-          localLevelIndex == 0 ? levelIndex2 : (levelIndex - inputLevelIndex) / localLevelIndex + 1;
-      return Math.min(number, Math.min(levelIndex4, Math.min(levelIndex2, levelIndex3)));
     }
+    if (levelIndex < inputLevelIndex) {
+      return 0;
+    }
+    int number =
+        localLevelIndex == 0 ? levelIndex2 : (levelIndex - inputLevelIndex) / localLevelIndex + 1;
+    return Math.min(number, Math.min(levelIndex4, Math.min(levelIndex2, levelIndex3)));
   }
 
   private static Map<String, Integer> targets(Connection connection, long targetsId)

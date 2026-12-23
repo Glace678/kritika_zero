@@ -24,46 +24,44 @@ final class GuildInvitations {
           if (!List.of("MASTER", "MANAGER")
               .contains(GuildMembership.grade(connection, inviteId, currentGuild.oid()))) {
             return new GuildDao.Change(5, currentGuild, 0L, false);
-          } else {
-            long identifier = 0L;
+          }
+          long identifier = 0L;
 
-            try (PreparedStatement findGameCharacter =
-                connection.prepareStatement("SELECT id FROM game_character WHERE name=?")) {
-              findGameCharacter.setString(1, localInviteKey);
+          try (PreparedStatement findGameCharacter =
+              connection.prepareStatement("SELECT id FROM game_character WHERE name=?")) {
+            findGameCharacter.setString(1, localInviteKey);
 
-              try (ResultSet rows = findGameCharacter.executeQuery()) {
-                if (rows.next()) {
-                  identifier = rows.getLong(1);
-                }
-              }
-            }
-
-            if (identifier == 0L) {
-              return new GuildDao.Change(6, currentGuild, 0L, false);
-            } else if (GuildDirectory.current(connection, identifier) != null) {
-              return new GuildDao.Change(11, currentGuild, identifier, false);
-            } else {
-              if (!matchesInviterName(connection, inviteId, inputInviteKey)) {
-                return new GuildDao.Change(5, currentGuild, identifier, false);
-              }
-
-              if (GuildMembership.count(connection, "guild_member", currentGuild.oid()) >= currentGuild.capacity()) {
-                return new GuildDao.Change(8, currentGuild, identifier, false);
-              } else {
-                try (PreparedStatement insertGuildInvitation =
-                    connection.prepareStatement(
-                        "INSERT INTO guild_invitation VALUES(?,?,?,?) ON CONFLICT(guild_id,character_id) DO UPDATE SET inviter_id=excluded.inviter_id,created_at=excluded.created_at")) {
-                  insertGuildInvitation.setLong(1, currentGuild.oid());
-                  insertGuildInvitation.setLong(2, identifier);
-                  insertGuildInvitation.setLong(3, inviteId);
-                  insertGuildInvitation.setLong(4, GuildMembership.now());
-                  insertGuildInvitation.executeUpdate();
-                }
-
-                return new GuildDao.Change(0, currentGuild, identifier, true);
+            try (ResultSet rows = findGameCharacter.executeQuery()) {
+              if (rows.next()) {
+                identifier = rows.getLong(1);
               }
             }
           }
+
+          if (identifier == 0L) {
+            return new GuildDao.Change(6, currentGuild, 0L, false);
+          }
+          if (GuildDirectory.current(connection, identifier) != null) {
+            return new GuildDao.Change(11, currentGuild, identifier, false);
+          }
+          if (!matchesInviterName(connection, inviteId, inputInviteKey)) {
+            return new GuildDao.Change(5, currentGuild, identifier, false);
+          }
+
+          if (GuildMembership.count(connection, "guild_member", currentGuild.oid()) >= currentGuild.capacity()) {
+            return new GuildDao.Change(8, currentGuild, identifier, false);
+          }
+          try (PreparedStatement insertGuildInvitation =
+              connection.prepareStatement(
+                  "INSERT INTO guild_invitation VALUES(?,?,?,?) ON CONFLICT(guild_id,character_id) DO UPDATE SET inviter_id=excluded.inviter_id,created_at=excluded.created_at")) {
+            insertGuildInvitation.setLong(1, currentGuild.oid());
+            insertGuildInvitation.setLong(2, identifier);
+            insertGuildInvitation.setLong(3, inviteId);
+            insertGuildInvitation.setLong(4, GuildMembership.now());
+            insertGuildInvitation.executeUpdate();
+          }
+
+          return new GuildDao.Change(0, currentGuild, identifier, true);
         });
   }
 
@@ -99,27 +97,26 @@ final class GuildInvitations {
 
             if (enabled && GuildDirectory.current(connection, acceptInviteId) != null) {
               return new GuildDao.Change(3, currentGuild, acceptInviteId, false);
-            } else if (enabled
+            }
+            if (enabled
                 && GuildMembership.count(connection, "guild_member", currentGuild.oid()) >= currentGuild.capacity()) {
               return new GuildDao.Change(6, currentGuild, acceptInviteId, false);
-            } else {
-              if (enabled) {
-                GuildMembership.insertMember(connection, acceptInviteId, currentGuild, "NORMAL");
-              } else {
-                try (PreparedStatement deleteGuildInvitation =
-                    connection.prepareStatement(
-                        "DELETE FROM guild_invitation WHERE guild_id=? AND character_id=?")) {
-                  deleteGuildInvitation.setLong(1, currentGuild.oid());
-                  deleteGuildInvitation.setLong(2, acceptInviteId);
-                  deleteGuildInvitation.executeUpdate();
-                }
-              }
-
-              return new GuildDao.Change(enabled ? 0 : 8, currentGuild, acceptInviteId, true);
             }
-          } else {
-            return new GuildDao.Change(1, currentGuild, acceptInviteId, false);
+            if (enabled) {
+              GuildMembership.insertMember(connection, acceptInviteId, currentGuild, "NORMAL");
+            } else {
+              try (PreparedStatement deleteGuildInvitation =
+                  connection.prepareStatement(
+                      "DELETE FROM guild_invitation WHERE guild_id=? AND character_id=?")) {
+                deleteGuildInvitation.setLong(1, currentGuild.oid());
+                deleteGuildInvitation.setLong(2, acceptInviteId);
+                deleteGuildInvitation.executeUpdate();
+              }
+            }
+
+            return new GuildDao.Change(enabled ? 0 : 8, currentGuild, acceptInviteId, true);
           }
+          return new GuildDao.Change(1, currentGuild, acceptInviteId, false);
         });
   }
 

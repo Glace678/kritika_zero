@@ -60,27 +60,24 @@ public final class QuestCodec {
       long u32 = packetReader.u32();
       if (u32 > 8L) {
         throw new IllegalArgumentException("Quest notice limit exceeded");
-      } else {
-        ArrayList entries = new ArrayList();
-
-        for (int index = 0; (long) index < u32; index++) {
-          String currentString = readString(packetReader);
-          if (currentString.isEmpty() || entries.contains(currentString)) {
-            throw new IllegalArgumentException("Invalid notice id");
-          }
-
-          entries.add(currentString);
-        }
-
-        if (packetReader.remaining() != 0) {
-          throw new IllegalArgumentException("Trailing notice bytes");
-        } else {
-          return List.copyOf(entries);
-        }
       }
-    } else {
-      throw new IllegalArgumentException("Invalid QuestsOnNoticeList header");
+      ArrayList entries = new ArrayList();
+
+      for (int index = 0; (long) index < u32; index++) {
+        String currentString = readString(packetReader);
+        if (currentString.isEmpty() || entries.contains(currentString)) {
+          throw new IllegalArgumentException("Invalid notice id");
+        }
+
+        entries.add(currentString);
+      }
+
+      if (packetReader.remaining() != 0) {
+        throw new IllegalArgumentException("Trailing notice bytes");
+      }
+      return List.copyOf(entries);
     }
+    throw new IllegalArgumentException("Invalid QuestsOnNoticeList header");
   }
 
   public static QuestCodec.NoticeChange readNoticeChange(byte[] payload) {
@@ -89,9 +86,8 @@ public final class QuestCodec {
     List currentEntries = readIds(packetReader, 58321);
     if (packetReader.remaining() != 0 && packetReader.remaining() != 3) {
       throw new IllegalArgumentException("Trailing notice change bytes");
-    } else {
-      return new QuestCodec.NoticeChange(entries, currentEntries);
     }
+    return new QuestCodec.NoticeChange(entries, currentEntries);
   }
 
   private static List<String> readIds(PacketReader packetReader, int offset) {
@@ -101,48 +97,42 @@ public final class QuestCodec {
       long u32 = packetReader.u32();
       if (u32 > 8L) {
         throw new IllegalArgumentException("Quest notice limit exceeded");
-      } else {
-        ArrayList entries = new ArrayList();
+      }
+      ArrayList entries = new ArrayList();
 
-        for (int index = 0; (long) index < u32; index++) {
-          String currentString = readString(packetReader);
-          if (currentString.isEmpty() || entries.contains(currentString)) {
-            throw new IllegalArgumentException("Invalid notice id");
-          }
-
-          entries.add(currentString);
+      for (int index = 0; (long) index < u32; index++) {
+        String currentString = readString(packetReader);
+        if (currentString.isEmpty() || entries.contains(currentString)) {
+          throw new IllegalArgumentException("Invalid notice id");
         }
 
-        return List.copyOf(entries);
+        entries.add(currentString);
       }
-    } else {
-      throw new IllegalArgumentException("Invalid quest notice change field");
+
+      return List.copyOf(entries);
     }
+    throw new IllegalArgumentException("Invalid quest notice change field");
   }
 
   public static String readString(PacketReader packetReader) {
     if (packetReader.remaining() < 2) {
       throw new IllegalArgumentException("Missing quest string length");
-    } else {
-      int u16 = packetReader.u16();
-      if (u16 >= 1 && u16 <= 512 && u16 * 2 <= packetReader.remaining()) {
-        byte[] currentBytes = packetReader.bytes(u16 * 2);
-        if (currentBytes[currentBytes.length - 1] == 0
-            && currentBytes[currentBytes.length - 2] == 0) {
-          String text =
-              new String(currentBytes, 0, currentBytes.length - 2, StandardCharsets.UTF_16LE);
-          if (text.indexOf(0) >= 0) {
-            throw new IllegalArgumentException("Embedded quest string terminator");
-          } else {
-            return text;
-          }
-        } else {
-          throw new IllegalArgumentException("Unterminated quest string");
-        }
-      } else {
-        throw new IllegalArgumentException("Invalid quest string length");
-      }
     }
+    int u16 = packetReader.u16();
+    if (u16 >= 1 && u16 <= 512 && u16 * 2 <= packetReader.remaining()) {
+      byte[] currentBytes = packetReader.bytes(u16 * 2);
+      if (currentBytes[currentBytes.length - 1] == 0
+          && currentBytes[currentBytes.length - 2] == 0) {
+        String text =
+            new String(currentBytes, 0, currentBytes.length - 2, StandardCharsets.UTF_16LE);
+        if (text.indexOf(0) >= 0) {
+          throw new IllegalArgumentException("Embedded quest string terminator");
+        }
+        return text;
+      }
+      throw new IllegalArgumentException("Unterminated quest string");
+    }
+    throw new IllegalArgumentException("Invalid quest string length");
   }
 
   public static byte[] states(List<QuestDao.State> stateList) {
@@ -223,11 +213,10 @@ public final class QuestCodec {
       String activeKey, QuestDao.Active inputActive, boolean enabled, int activeIndex) {
     if (enabled) {
       return genericNpcProgress(activeKey, inputActive, inputActive.objectives());
-    } else {
-      return "COMPLETABLE".equals(inputActive.state())
-          ? QuestBusinessPackets.ready(activeKey, inputActive)
-          : genericActive(activeKey, inputActive, false);
     }
+    return "COMPLETABLE".equals(inputActive.state())
+        ? QuestBusinessPackets.ready(activeKey, inputActive)
+        : genericActive(activeKey, inputActive, false);
   }
 
   public static byte[] activeSnapshot(
@@ -255,68 +244,66 @@ public final class QuestCodec {
       List<QuestDao.Objective> objectiveList) {
     if (objectiveList.isEmpty()) {
       throw new IllegalArgumentException("Missing changed NPC condition");
-    } else {
-      byte[] currentGenericActive =
-          genericActive(
-              genericNpcProgressKey,
-              new QuestDao.Active(
-                  inputActive.questId(),
-                  "ACCEPTED",
-                  inputActive.objectives(),
-                  inputActive.stages()),
-              false);
-      PacketReader packetReader = new PacketReader(currentGenericActive);
-      readString(packetReader);
-      packetReader.u32();
-      packetReader.u32();
-      packetReader.u16();
-      packetReader.u16();
-      readString(packetReader);
-      packetReader.u32();
-      put32(currentGenericActive, packetReader.position(), 512);
-      PacketReader currentPacketReader =
-          new PacketReader(currentGenericActive, currentGenericActive.length - 9);
-      if (currentPacketReader.u16() == OpcodeHash.hash16("Changes")
-          && currentPacketReader.u16() == OpcodeHash.hash16("array")
-          && currentPacketReader.u32() == 0L) {
-        PacketWriter packetWriter =
-            new PacketWriter()
-                .bytes(Arrays.copyOf(currentGenericActive, currentGenericActive.length - 9))
-                .fieldTag("Changes")
-                .fieldTag("array")
-                .u32((long) objectiveList.size());
+    }
+    byte[] currentGenericActive =
+        genericActive(
+            genericNpcProgressKey,
+            new QuestDao.Active(
+                inputActive.questId(),
+                "ACCEPTED",
+                inputActive.objectives(),
+                inputActive.stages()),
+            false);
+    PacketReader packetReader = new PacketReader(currentGenericActive);
+    readString(packetReader);
+    packetReader.u32();
+    packetReader.u32();
+    packetReader.u16();
+    packetReader.u16();
+    readString(packetReader);
+    packetReader.u32();
+    put32(currentGenericActive, packetReader.position(), 512);
+    PacketReader currentPacketReader =
+        new PacketReader(currentGenericActive, currentGenericActive.length - 9);
+    if (currentPacketReader.u16() == OpcodeHash.hash16("Changes")
+        && currentPacketReader.u16() == OpcodeHash.hash16("array")
+        && currentPacketReader.u32() == 0L) {
+      PacketWriter packetWriter =
+          new PacketWriter()
+              .bytes(Arrays.copyOf(currentGenericActive, currentGenericActive.length - 9))
+              .fieldTag("Changes")
+              .fieldTag("array")
+              .u32((long) objectiveList.size());
 
-        for (int index = 0; index < objectiveList.size(); index++) {
-          QuestDao.Objective currentObjective = (QuestDao.Objective) objectiveList.get(index);
-          if (!inputActive.objectives().contains(currentObjective)
-              || currentObjective.remaining() < 0
-              || currentObjective.required() < currentObjective.remaining()) {
-            throw new IllegalArgumentException(
-                "Changed NPC objective does not match active snapshot");
-          }
-
-          packetWriter
-              .fieldTag("item_" + index)
-              .fieldTag("Apple::Protocol::FromServer::QuestSystem::ChangeType")
-              .bytes(RoleListBuilder.wstr("Value"))
-              .bytes(RoleListBuilder.wstr(""))
-              .bytes(RoleListBuilder.wstr(currentObjective.type()))
-              .bytes(RoleListBuilder.wstr(currentObjective.key()));
-
-          for (int currentIndex = 0; currentIndex < 5; currentIndex++) {
-            packetWriter.bytes(RoleListBuilder.wstr(""));
-          }
-
-          packetWriter
-              .u32((long) (currentObjective.required() - currentObjective.remaining()))
-              .u32((long) currentObjective.required());
+      for (int index = 0; index < objectiveList.size(); index++) {
+        QuestDao.Objective currentObjective = (QuestDao.Objective) objectiveList.get(index);
+        if (!inputActive.objectives().contains(currentObjective)
+            || currentObjective.remaining() < 0
+            || currentObjective.required() < currentObjective.remaining()) {
+          throw new IllegalArgumentException(
+              "Changed NPC objective does not match active snapshot");
         }
 
-        return packetWriter.u8(0).toByteArray();
-      } else {
-        throw new IllegalArgumentException("Unexpected native progress tail");
+        packetWriter
+            .fieldTag("item_" + index)
+            .fieldTag("Apple::Protocol::FromServer::QuestSystem::ChangeType")
+            .bytes(RoleListBuilder.wstr("Value"))
+            .bytes(RoleListBuilder.wstr(""))
+            .bytes(RoleListBuilder.wstr(currentObjective.type()))
+            .bytes(RoleListBuilder.wstr(currentObjective.key()));
+
+        for (int currentIndex = 0; currentIndex < 5; currentIndex++) {
+          packetWriter.bytes(RoleListBuilder.wstr(""));
+        }
+
+        packetWriter
+            .u32((long) (currentObjective.required() - currentObjective.remaining()))
+            .u32((long) currentObjective.required());
       }
+
+      return packetWriter.u8(0).toByteArray();
     }
+    throw new IllegalArgumentException("Unexpected native progress tail");
   }
 
   private static byte[] npcStages(byte[] payload, String npcStagesKey) {
@@ -331,35 +318,33 @@ public final class QuestCodec {
       long u32 = packetReader.u32();
       if (u32 > 4096L) {
         throw new IllegalArgumentException("Invalid NPC Stages size");
-      } else {
-        for (int index = 0; (long) index < u32; index++) {
-          readString(packetReader);
-        }
-
-        List entries =
-            npcStagesKey != null && !npcStagesKey.isBlank()
-                ? Arrays.asList(npcStagesKey.split("\\|", -1))
-                : List.of();
-        PacketWriter packetWriter =
-            new PacketWriter().bytes(currentPayload).u32((long) entries.size());
-
-        for (String text : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (entries)) {
-          if (text.isBlank() || text.indexOf(0) >= 0) {
-            throw new IllegalArgumentException("Invalid approved quest stage");
-          }
-
-          packetWriter.bytes(RoleListBuilder.wstr(text));
-        }
-
-        return new PacketWriter()
-            .bytes(Arrays.copyOf(payload, currentIndexOf))
-            .bytes(packetWriter.toByteArray())
-            .bytes(Arrays.copyOfRange(payload, packetReader.position(), payload.length))
-            .toByteArray();
       }
-    } else {
-      throw new IllegalArgumentException("Missing or ambiguous NPC Stages container");
+      for (int index = 0; (long) index < u32; index++) {
+        readString(packetReader);
+      }
+
+      List entries =
+          npcStagesKey != null && !npcStagesKey.isBlank()
+              ? Arrays.asList(npcStagesKey.split("\\|", -1))
+              : List.of();
+      PacketWriter packetWriter =
+          new PacketWriter().bytes(currentPayload).u32((long) entries.size());
+
+      for (String text : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (entries)) {
+        if (text.isBlank() || text.indexOf(0) >= 0) {
+          throw new IllegalArgumentException("Invalid approved quest stage");
+        }
+
+        packetWriter.bytes(RoleListBuilder.wstr(text));
+      }
+
+      return new PacketWriter()
+          .bytes(Arrays.copyOf(payload, currentIndexOf))
+          .bytes(packetWriter.toByteArray())
+          .bytes(Arrays.copyOfRange(payload, packetReader.position(), payload.length))
+          .toByteArray();
     }
+    throw new IllegalArgumentException("Missing or ambiguous NPC Stages container");
   }
 
   public static QuestCodec.CompletionRequest readCompletion(byte[] payload) {
@@ -367,15 +352,13 @@ public final class QuestCodec {
     String currentString = readString(packetReader);
     if (packetReader.remaining() == 0) {
       return new QuestCodec.CompletionRequest(currentString, "", false);
-    } else {
-      String localString = readString(packetReader);
-      boolean enabled = packetReader.u8() != 0;
-      if (packetReader.remaining() != 0 && packetReader.remaining() != 3) {
-        throw new IllegalArgumentException("Invalid completion request tail");
-      } else {
-        return new QuestCodec.CompletionRequest(currentString, localString, enabled);
-      }
     }
+    String localString = readString(packetReader);
+    boolean enabled = packetReader.u8() != 0;
+    if (packetReader.remaining() != 0 && packetReader.remaining() != 3) {
+      throw new IllegalArgumentException("Invalid completion request tail");
+    }
+    return new QuestCodec.CompletionRequest(currentString, localString, enabled);
   }
 
   public static byte[] completionResult(String completionResultKey, int completionResultIndex) {

@@ -130,9 +130,8 @@ public final class SkillLearningDao {
 
     if (currentCost < 0) {
       throw new IllegalStateException("Negative configured SP cost");
-    } else {
-      return currentCost;
     }
+    return currentCost;
   }
 
   public static record Change(Map<String, Integer> levels, int oldSp, int newSp, int tab) {}

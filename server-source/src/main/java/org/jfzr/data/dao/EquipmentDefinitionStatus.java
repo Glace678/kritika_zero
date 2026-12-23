@@ -89,10 +89,9 @@ final class EquipmentDefinitionStatus {
       String[] currentSplit = inputMergePairsKey.split("\\|");
       if (split.length != currentSplit.length) {
         throw new IllegalStateException("Mismatched item status keys/values");
-      } else {
-        for (int index = 0; index < split.length; index++) {
-          lookup.put(split[index].trim(), Float.parseFloat(currentSplit[index].trim()));
-        }
+      }
+      for (int index = 0; index < split.length; index++) {
+        lookup.put(split[index].trim(), Float.parseFloat(currentSplit[index].trim()));
       }
     }
   }
@@ -113,23 +112,22 @@ final class EquipmentDefinitionStatus {
     EquipmentDao.DefinitionStatus definitionStatus = owner.xmlCache.get(text);
     if (definitionStatus != null && definitionStatus.stamp().equals(toMillis)) {
       return definitionStatus;
-    } else {
-      LinkedHashMap orderedLookup = new LinkedHashMap();
-      XMLInputFactory xmlInputFactory = XMLInputFactory.newFactory();
-      xmlInputFactory.setProperty("javax.xml.stream.supportDTD", false);
-      xmlInputFactory.setProperty("javax.xml.stream.isSupportingExternalEntities", false);
-
-      try (InputStream input = Files.newInputStream(path)) {
-        XMLStreamReader reader = xmlInputFactory.createXMLStreamReader(input);
-        InventoryStatusSource.readBaseStatusEntries(reader, baseStatusKey, orderedLookup);
-        reader.close();
-      }
-
-      EquipmentDao.DefinitionStatus currentDefinitionStatus =
-          new EquipmentDao.DefinitionStatus(toMillis, Map.copyOf(orderedLookup));
-      owner.xmlCache.put(text, currentDefinitionStatus);
-      return currentDefinitionStatus;
     }
+    LinkedHashMap orderedLookup = new LinkedHashMap();
+    XMLInputFactory xmlInputFactory = XMLInputFactory.newFactory();
+    xmlInputFactory.setProperty("javax.xml.stream.supportDTD", false);
+    xmlInputFactory.setProperty("javax.xml.stream.isSupportingExternalEntities", false);
+
+    try (InputStream input = Files.newInputStream(path)) {
+      XMLStreamReader reader = xmlInputFactory.createXMLStreamReader(input);
+      InventoryStatusSource.readBaseStatusEntries(reader, baseStatusKey, orderedLookup);
+      reader.close();
+    }
+
+    EquipmentDao.DefinitionStatus currentDefinitionStatus =
+        new EquipmentDao.DefinitionStatus(toMillis, Map.copyOf(orderedLookup));
+    owner.xmlCache.put(text, currentDefinitionStatus);
+    return currentDefinitionStatus;
   }
 
   static EquipmentDao.DefinitionStatus readXmlStatus(
@@ -148,23 +146,22 @@ final class EquipmentDefinitionStatus {
     EquipmentDao.DefinitionStatus definitionStatus = owner.xmlCache.get(text);
     if (definitionStatus != null && definitionStatus.stamp().equals(toMillis)) {
       return definitionStatus;
-    } else {
-      LinkedHashMap orderedLookup = new LinkedHashMap();
-      XMLInputFactory xmlInputFactory = XMLInputFactory.newFactory();
-      xmlInputFactory.setProperty("javax.xml.stream.supportDTD", false);
-      xmlInputFactory.setProperty("javax.xml.stream.isSupportingExternalEntities", false);
-
-      try (InputStream input = Files.newInputStream(path)) {
-        XMLStreamReader reader = xmlInputFactory.createXMLStreamReader(input);
-        InventoryStatusSource.readEquipmentStatusEntries(reader, inputXmlStatusKey, orderedLookup);
-        reader.close();
-      }
-
-      EquipmentDao.DefinitionStatus currentDefinitionStatus =
-          new EquipmentDao.DefinitionStatus(toMillis, Map.copyOf(orderedLookup));
-      owner.xmlCache.put(text, currentDefinitionStatus);
-      return currentDefinitionStatus;
     }
+    LinkedHashMap orderedLookup = new LinkedHashMap();
+    XMLInputFactory xmlInputFactory = XMLInputFactory.newFactory();
+    xmlInputFactory.setProperty("javax.xml.stream.supportDTD", false);
+    xmlInputFactory.setProperty("javax.xml.stream.isSupportingExternalEntities", false);
+
+    try (InputStream input = Files.newInputStream(path)) {
+      XMLStreamReader reader = xmlInputFactory.createXMLStreamReader(input);
+      InventoryStatusSource.readEquipmentStatusEntries(reader, inputXmlStatusKey, orderedLookup);
+      reader.close();
+    }
+
+    EquipmentDao.DefinitionStatus currentDefinitionStatus =
+        new EquipmentDao.DefinitionStatus(toMillis, Map.copyOf(orderedLookup));
+    owner.xmlCache.put(text, currentDefinitionStatus);
+    return currentDefinitionStatus;
   }
 
   static float parseFloat(String text, float amount) {

@@ -84,18 +84,16 @@ public final class MonsterLootCatalogMigration {
   private static String relative(String relativeKey) {
     if (relativeKey != null && relativeKey.startsWith("/Database/")) {
       return relativeKey.substring("/Database/".length());
-    } else {
-      throw new IllegalArgumentException("Invalid active loot source");
     }
+    throw new IllegalArgumentException("Invalid active loot source");
   }
 
   private static Path resolve(Path path, String resolveKey) {
     Path currentPath = path.resolve(resolveKey).normalize();
     if (!currentPath.startsWith(path)) {
       throw new IllegalArgumentException("Loot source escapes database root");
-    } else {
-      return currentPath;
     }
+    return currentPath;
   }
 
   private static void prepareLootCatalogTables(Statement statement) throws Exception {

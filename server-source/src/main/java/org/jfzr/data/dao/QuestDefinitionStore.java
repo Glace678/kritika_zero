@@ -101,9 +101,8 @@ final class QuestDefinitionStore {
             "\u67e5 Quest \u5b9a\u4e49\u5931\u8d25: " + definitionKey, failure);
       }
       return def;
-    } else {
-      return null;
     }
+    return null;
   }
 
   static String firstMainQuestId(QuestDao owner, String firstMainQuestIdKey) {
@@ -249,9 +248,8 @@ final class QuestDefinitionStore {
             failure);
       }
       return segment;
-    } else {
-      return null;
     }
+    return null;
   }
 
   static String questOfferedByAny(QuestDao owner, List<String> entries) {
@@ -264,9 +262,8 @@ final class QuestDefinitionStore {
       }
 
       return null;
-    } else {
-      return null;
     }
+    return null;
   }
 
   static Integer optionalLevelBound(String text) {

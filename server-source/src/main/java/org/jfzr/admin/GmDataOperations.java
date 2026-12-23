@@ -12,6 +12,7 @@ import org.jfzr.data.SaveGuardianService;
 import org.jfzr.fairplay.FairPlayBanStore;
 
 final class GmDataOperations {
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(GmDataOperations.class);
   private final GmOperationServices services;
 
   GmDataOperations(GmOperationServices services) { this.services = services; }
@@ -22,16 +23,26 @@ final class GmDataOperations {
         connection -> {
           ensureSchema(connection);
           FairPlayBanStore.ensureSchema(connection);
-          for (var lookup : rows(connection, "SELECT key,value FROM p9_server_live_config")) {
-            String currentKey = String.valueOf(lookup.get("key"));
-            double v = ((Number) lookup.get("value")).doubleValue();
-            if (ServerTuning.DEFAULT.containsKey(currentKey)) {
-              try {
-                services.tuning().validate(currentKey, v);
-                services.tuning().values.put(currentKey, v);
-              } catch (IllegalArgumentException ignored) {
-              }
+          int rejected = 0;
+          for (var row : rows(connection, "SELECT key,value FROM p9_server_live_config")) {
+            String key = String.valueOf(row.get("key"));
+            if (!ServerTuning.DEFAULT.containsKey(key)) {
+              continue;
             }
+            if (!(row.get("value") instanceof Number number)) {
+              throw new SQLException("Persisted server setting must be numeric: " + key);
+            }
+            double value = number.doubleValue();
+            try {
+              services.tuning().validate(key, value);
+            } catch (IllegalArgumentException invalidValue) {
+              ++rejected;
+              continue;
+            }
+            services.tuning().values.put(key, value);
+          }
+          if (rejected > 0) {
+            log.warn("Ignored {} out-of-range saved server settings; other settings loaded", rejected);
           }
           return null;
         });

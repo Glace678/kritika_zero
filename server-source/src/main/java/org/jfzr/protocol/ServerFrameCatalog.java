@@ -41,7 +41,7 @@ public final class ServerFrameCatalog {
           0x8416);
   // A route may deliberately suppress a frame by returning null. This private identity
   // distinguishes that outcome from a route that does not handle the scheduled opcode.
-  private static final Packet NO_CATALOG_ROUTE = new Packet(0, new byte[0]);
+  static final Packet NO_CATALOG_ROUTE = new Packet(0, new byte[0]);
   private final GameContext context;
   private final ReadView view;
 
@@ -224,118 +224,17 @@ public final class ServerFrameCatalog {
     return NO_CATALOG_ROUTE;
   }
 
-  private Packet villageDpsPacket(int packetIndex, CharacterDao.Character currentCharacter) {
-    if (currentCharacter == null) {
-      return null;
-    }
-
-    Number value =
-        view != null && view.role != null
-            ? (Number) view.role.dynamicInfo().get("VillageDps")
-            : null;
-    if (value == null) {
-      var gear = context.equipment().snapshot(currentCharacter.id());
-      String cls = context.classCodeOf(currentCharacter.classId());
-      value =
-          new StageCombatPowerCalculator(context.database())
-              .calculate(
-                  cls,
-                  currentCharacter.level(),
-                  context.playerStatuses().calculate(cls, currentCharacter.level(), gear).values());
-    }
-    return NativeScalarCodec.encode(packetIndex, Map.of("Value", value.longValue()));
+  private Packet villageDpsPacket(int opcode, CharacterDao.Character character) {
+    return CatalogWorldViews.villageDpsPacket(context, view == null ? null : view.role, opcode, character);
   }
 
-  private Packet stageAndRolePacket(
-      Session clientSession, int packetIndex, CharacterDao.Character currentCharacter) {
-    if (packetIndex == 59316) {
-      return null;
-    } else if (packetIndex == 49492 || packetIndex == 38355) {
-      return null;
-    } else if (packetIndex == 9317
-        || packetIndex == 11708
-        || packetIndex == 60812
-        || packetIndex == 30112
-        || packetIndex == 2300
-        || packetIndex == 25271
-        || packetIndex == 6821
-        || packetIndex == 47950
-        || packetIndex == 43787
-        || packetIndex == 30711
-        || packetIndex == 47658
-        || packetIndex == 62935
-        || packetIndex == 55338
-        || packetIndex == 10534
-        || packetIndex == 6758
-        || packetIndex == 62966) {
-      return null;
-    } else if (packetIndex == 63012
-        || packetIndex == 24299
-        || packetIndex == 63236
-        || packetIndex == 27988
-        || packetIndex == 3872) {
-      return null;
-    } else if (currentCharacter != null && RoleBusinessFrames.supports(packetIndex)) {
-      RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(this.context);
-      RoleBusinessFrames.Snapshot snapshot =
-          view != null
-              ? view.role
-              : roleBusinessFrames.snapshot(
-                  clientSession.account(), currentCharacter, clientSession.villageEntry());
-      return roleBusinessFrames.byOpcode(snapshot, packetIndex);
-    } else if (packetIndex == 60229) {
-      return new StageBusinessFrames(this.context).clock();
-    } else if (packetIndex == 36249) {
-      return new StageBusinessFrames(this.context).start(clientSession);
-    } else if (packetIndex == 40805) {
-      return new StageBusinessFrames(this.context).loadEnd(clientSession);
-    } else if (packetIndex == 7263) {
-      return new StageBusinessFrames(this.context).miscs(clientSession);
-    }
-    return NO_CATALOG_ROUTE;
+  private Packet stageAndRolePacket(Session actor, int opcode, CharacterDao.Character character) {
+    return CatalogWorldViews.stageAndRolePacket(context, view != null,
+        view == null ? null : view.role, actor, opcode, character);
   }
 
-  private Packet questSnapshotPacket(
-      int packetIndex, CharacterDao.Character currentCharacter, String text) {
-    if (packetIndex == 5389) {
-      return new Packet(
-          packetIndex,
-          QuestCodec.completed(
-              currentCharacter == null
-                  ? List.of()
-                  : this.context.quests().snapshot(currentCharacter.id()).completed()));
-    } else if (packetIndex == 4227) {
-      return new Packet(
-          packetIndex,
-          QuestCodec.states(
-              currentCharacter == null
-                  ? List.of()
-                  : this.context.quests().snapshot(currentCharacter.id()).states()));
-    } else if (packetIndex == 15742) {
-      return new Packet(
-          packetIndex,
-          QuestCodec.notice(
-              currentCharacter == null
-                  ? List.of()
-                  : this.context.quests().snapshot(currentCharacter.id()).notices()));
-    } else if (packetIndex == 38903) {
-      return new Packet(
-          packetIndex,
-          RoleListBuilder.wstr(
-              currentCharacter == null
-                  ? ""
-                  : this.context.quests().snapshot(currentCharacter.id()).mainQuestId()));
-    } else if (packetIndex == 54262) {
-      return new Packet(packetIndex, QuestSceneCodec.marks(text, List.of()));
-    } else if (packetIndex == 21494) {
-      return new Packet(
-          packetIndex,
-          StageLicenseCodec.licenses(
-              currentCharacter == null
-                  ? List.of()
-                  : this.context.stageLicenses().refresh(currentCharacter.id())));
-    }
-    return NO_CATALOG_ROUTE;
+  private Packet questSnapshotPacket(int opcode, CharacterDao.Character character, String name) {
+    return CatalogWorldViews.questSnapshotPacket(context, opcode, character, name);
   }
 
   private Packet equipmentAndAccountPacket(
@@ -407,43 +306,8 @@ public final class ServerFrameCatalog {
     }
   }
 
-  public Packet equipment(Session clientSession, CharacterDao.Character inputCharacter) {
-    EquipmentSnapshot equipmentSnapshot = this.context.equipment().snapshot(inputCharacter.id());
-    ArrayList entries = new ArrayList();
-
-    for (EquipmentSnapshot.Item item : equipmentSnapshot.items()) {
-      entries.add(
-          Map.of(
-              "Key",
-              Map.of("Tab", 0L, "Slot", (long) equipmentSnapshot.slotIndex(item.slot())),
-              "Value",
-              InventoryItemBusiness.equipped(item)));
-    }
-
-    if (equipmentSnapshot.mainWeapon() == null) {
-      entries.add(
-          Map.of("Key", Map.of("Tab", 0L, "Slot", 0L), "Value", InventoryItemBusiness.empty()));
-    }
-
-    return new Packet(
-        19427,
-        ActorInventoryNativeCodec.encode(
-            19427,
-            Map.of(
-                "PlayerId",
-                inputCharacter.name(),
-                "Serial",
-                Integer.toUnsignedLong(clientSession.playerSerial()),
-                "EquipmentChangeType",
-                "INVALIDATE",
-                "EquipInfo",
-                entries,
-                "OldSubAvatarSlots",
-                List.of(),
-                "NewSubAvatarSlots",
-                List.of(),
-                "AvatarSetVisualEffectInfos",
-                List.of())));
+  public Packet equipment(Session actor, CharacterDao.Character character) {
+    return CatalogWorldViews.equipment(context, actor, character);
   }
 
   private Packet structuredDefaults(Session clientSession, int packetIndex, String text) {

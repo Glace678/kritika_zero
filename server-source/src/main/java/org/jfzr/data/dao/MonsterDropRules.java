@@ -237,27 +237,24 @@ final class MonsterDropRules {
   static int drawCount(MonsterLootDao owner, double amount) {
     if (Double.isFinite(amount) && !(amount < 0.0) && !(amount > 1024.0)) {
       return (int) amount + (owner.random.nextDouble() < amount - Math.floor(amount) ? 1 : 0);
-    } else {
-      throw new IllegalArgumentException("Invalid loot count");
     }
+    throw new IllegalArgumentException("Invalid loot count");
   }
 
   static int between(MonsterLootDao owner, String betweenKey, int betweenIndex) {
     if (betweenKey != null && !betweenKey.isBlank()) {
       int[] currentRange = MonsterLootDao.range(betweenKey);
       return owner.random.nextInt(currentRange[0], currentRange[1] + 1);
-    } else {
-      return betweenIndex;
     }
+    return betweenIndex;
   }
 
   static double required(Map<String, Double> lookup, String requiredKey) {
     Double doubleValue = (Double) lookup.get(requiredKey);
     if (doubleValue == null) {
       throw new IllegalArgumentException("Missing NPC Gold scalar: " + requiredKey);
-    } else {
-      return doubleValue;
     }
+    return doubleValue;
   }
 
   static QuestRulesDao.Value readConfiguredDropRule(

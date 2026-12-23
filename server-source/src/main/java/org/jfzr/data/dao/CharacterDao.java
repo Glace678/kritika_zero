@@ -386,15 +386,14 @@ public final class CharacterDao {
     public boolean hasAppearance() {
       if (this.partHash == null) {
         return false;
-      } else {
-        for (int number : this.partHash) {
-          if (number != 0) {
-            return true;
-          }
-        }
-
-        return false;
       }
+      for (int number : this.partHash) {
+        if (number != 0) {
+          return true;
+        }
+      }
+
+      return false;
     }
   }
 }
