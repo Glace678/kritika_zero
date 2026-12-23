@@ -1,0 +1,194 @@
+// Game-event-loop publication, batching, ordinary balances and status.
+package org.jfzr.game;
+
+import java.util.concurrent.RejectedExecutionException;
+import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.FeaturePackets;
+import org.jfzr.net.KeepAliveScheduler;
+import org.jfzr.net.WireDiagnostics;
+import org.jfzr.net.WriteBatchScope;
+import org.jfzr.protocol.EquipmentSync;
+import org.jfzr.protocol.InventoryCapacitySync;
+import org.jfzr.protocol.InventoryItemMetadataSync;
+import org.jfzr.protocol.NpcVitalSync;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.ProgressionSync;
+import org.jfzr.protocol.QuestEquipUnlockSnapshot;
+import org.jfzr.protocol.QuestLoginSync;
+import org.jfzr.protocol.TownCombatPowerSync;
+import org.jfzr.protocol.TutorialNoticeCodec;
+import org.jfzr.protocol.WorldStatusPush;
+import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+final class GameMessageDelivery {
+  private static final Logger log = LoggerFactory.getLogger(GameContext.class);
+  private final GameContext context;
+  GameMessageDelivery(GameContext context) { this.context = context; }
+
+  private Packet rewriteCashInfo(Session clientSession, Packet inputPacket) {
+    try {
+      String accountName = clientSession == null ? null : clientSession.account();
+      if (accountName != null && !accountName.isEmpty()) {
+        long accountId = context.accounts().findOrCreate(accountName, "").id();
+        FeatureDb featureDb = new FeatureDb(context.database());
+        return new Packet(
+            inputPacket.opcode(),
+            FeaturePackets.cashInfo(
+                featureDb.cashPoint(accountId), featureDb.boundCashPoint(accountId)));
+      } else {
+        return inputPacket;
+      }
+    } catch (RuntimeException runtimeException) {
+      return inputPacket;
+    }
+  }
+
+  WriteBatchScope writeBatch(Session session) {
+    return WriteBatchScope.open(session.channel());
+  }
+
+  /** Queue cross-channel writes before any session-sensitive frame processing. */
+  static boolean enqueueIfOffLoop(Session session, Runnable task) {
+    if (session.channel().eventLoop().inEventLoop()) {
+      return false;
+    }
+
+    try {
+      session
+          .channel()
+          .eventLoop()
+          .execute(
+              () -> {
+                if (session.channel().isActive()) {
+                  task.run();
+                }
+              });
+    } catch (RejectedExecutionException stopped) {
+      session.channel().close();
+    }
+    return true;
+  }
+
+  static Packet detached(Packet packet) {
+    return new Packet(packet.opcode(), packet.body() == null ? null : packet.body().clone());
+  }
+
+  void sendPacket(Session clientSession, Packet inputPacket) {
+    this.sendPacket(clientSession, inputPacket, false);
+  }
+
+  void sendInventoryDefinition(Session clientSession, byte[] payload) {
+    this.sendPacket(clientSession, new Packet(60812, payload), true);
+  }
+
+  void sendPacket(Session clientSession, Packet inputPacket, boolean allowInventory) {
+    if (clientSession == null) {
+      return;
+    }
+
+    if (!clientSession.channel().eventLoop().inEventLoop()) {
+      Packet copy = detached(inputPacket);
+      if (enqueueIfOffLoop(
+          clientSession, () -> this.sendPacket(clientSession, copy, allowInventory))) {
+        return;
+      }
+    }
+    if (!ProgressionSync.isCapturedExperience(context, clientSession, inputPacket)) {
+      inputPacket = NpcVitalSync.rewrite(context, clientSession, inputPacket);
+      inputPacket = ProgressionSync.rewrite(context, clientSession, inputPacket);
+      inputPacket = InventoryCapacitySync.rewrite(context, clientSession, inputPacket);
+      inputPacket = TownCombatPowerSync.rewrite(context, inputPacket);
+      inputPacket = QuestEquipUnlockSnapshot.rewrite(context, clientSession, inputPacket);
+      if (inputPacket.opcode() == 61256) {
+        inputPacket = this.rewriteCashInfo(clientSession, inputPacket);
+      }
+
+      inputPacket = EquipmentSync.rewrite(clientSession, inputPacket);
+      inputPacket = TutorialProgressSync.rewrite(context, clientSession, inputPacket);
+      inputPacket = StageLicenseSync.rewrite(context, clientSession, inputPacket);
+      inputPacket = QuestLoginSync.rewrite(context, clientSession, inputPacket);
+      if (inputPacket.opcode() == 16326) {
+        try {
+          inputPacket =
+              new Packet(
+                  inputPacket.opcode(),
+                  TutorialNoticeCodec.merge(
+                      inputPacket.body(), context.features().db().suppressedTutorialNotices()));
+        } catch (IllegalArgumentException illegalArgumentException) {
+          log.warn(
+              "[TutorialNotice] appearance layout not rewritten: {}",
+              illegalArgumentException.getMessage());
+        }
+      }
+
+      if (inputPacket.opcode() == 60812 && WireDiagnostics.frames()) {
+        byte[] currentBody = inputPacket.body();
+        long identifier = -1L;
+        if (currentBody != null && currentBody.length >= 279) {
+          identifier =
+              (long) currentBody[275] & 255L
+                  | ((long) currentBody[276] & 255L) << 8
+                  | ((long) currentBody[277] & 255L) << 16
+                  | ((long) currentBody[278] & 255L) << 24;
+        }
+
+        StringBuilder textBuilder = new StringBuilder();
+        if (currentBody != null) {
+          for (int index = 0; index < currentBody.length && index < 24; index++) {
+            textBuilder.append(String.format("%02x", currentBody[index] & 255));
+          }
+        }
+
+        log.info(
+            "[ed8c] len={} reason={} head={}",
+            new Object[] {currentBody == null ? -1 : currentBody.length, identifier, textBuilder});
+      }
+
+      if (!allowInventory) {
+        inputPacket = InventoryItemMetadataSync.rewrite(context, clientSession, inputPacket);
+      }
+
+      if (clientSession.gate() == null
+          || !clientSession.gate().intercept(inputPacket.opcode(), inputPacket.body())) {
+        context.sendRaw(clientSession, inputPacket);
+      }
+    }
+  }
+
+  void sendWorldStatus(Session clientSession) {
+    String gatewayAddress = context.config().advertiseHost() + ":" + context.config().gatewayPort();
+    byte[] statusPayload =
+        WorldStatusPush.buildBody(
+            context.config().worldName(), gatewayAddress, context.config().worldStatusText());
+    log.info(
+        "[WorldStatus] \u63a8\u9001 WorldInfo: \u4e16\u754c\u540d='{}' \u7f51\u5173={}"
+            + " \u72b6\u6001={} body={}B",
+        new Object[] {
+          context.config().worldName(),
+          gatewayAddress,
+          context.config().worldStatusText(),
+          statusPayload.length
+        });
+    this.sendPacket(clientSession, new Packet(65389, statusPayload));
+  }
+
+  void startKeepAlive(Session session) {
+    if (!context.config().keepAliveEnabled() || !session.handshakeDone() || !session.cryptEnabled()) {
+      return;
+    }
+
+    if (enqueueIfOffLoop(session, () -> this.startKeepAlive(session))) {
+      return;
+    }
+
+    session.keepAliveStarted(true);
+    // The existing keepalive is a transport message, not a gameplay burst. A scene gate
+    // must not hold it behind pending world packets while the client is still loading.
+    KeepAliveScheduler.start(
+        session.channel(),
+        context.config().keepAliveSec(),
+        () -> context.sendRaw(session, new Packet(29539, new byte[0])));
+  }
+}

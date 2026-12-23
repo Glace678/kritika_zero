@@ -1,0 +1,233 @@
+// Player fields, normal rate configuration and catalog reads. No external entry point is added.
+package org.jfzr.admin;
+
+import static org.jfzr.admin.AdminSupport.*;
+import java.sql.*;
+import java.util.*;
+
+final class GmCharacterOperations {
+  private final GmOperationServices services;
+
+  GmCharacterOperations(GmOperationServices services) { this.services = services; }
+
+  private record CharacterSnapshot(
+      Map<String, Object> fields, boolean hasVipTable, long vipBefore) {}
+
+  private record CharacterFields(long level, long exp, long gold, long cash, long vip) {}
+
+  List<Map<String, Object>> searchCatalog(String query) throws Exception {
+    String currentText = query == null ? "" : query.strip();
+    check(currentText.length() <= 60, "search_too_long");
+    return services.sql().read(
+        connection -> {
+          if (scalar(
+                  connection,
+                  "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ItemInfo'")
+              == 0) {
+            return List.of();
+          }
+          boolean hasCn =
+              scalar(
+                      connection,
+                      "SELECT COUNT(*) FROM pragma_table_info('ItemInfo') WHERE name='Name_cn'")
+                  > 0;
+          if (hasCn) {
+            return rows(
+                connection,
+                "SELECT Id AS id, COALESCE(Name_cn, Name, Id) AS name, Grade AS grade, ItemLevel AS level "
+                    + "FROM ItemInfo WHERE instr(lower(Id), lower(?))>0 "
+                    + "OR instr(lower(COALESCE(Name_cn,'')), lower(?))>0 "
+                    + "ORDER BY Id LIMIT 50",
+                currentText,
+                currentText);
+          }
+          return rows(
+              connection,
+              "SELECT Id AS id, COALESCE(Name, Id) AS name, Grade AS grade, ItemLevel AS level "
+                  + "FROM ItemInfo WHERE instr(lower(Id), lower(?))>0 ORDER BY Id LIMIT 50",
+              currentText);
+        });
+  }
+
+  Map<String, Object> updateRate(AdminAuth.Login user, Map<String, String> args)
+      throws Exception {
+    String key = text(args, "key", 32);
+    double value = Double.parseDouble(args.getOrDefault("value", "NaN"));
+    services.tuning().validate(key, value);
+    double before = services.tuning().values.getOrDefault(key, ServerTuning.DEFAULT.get(key));
+    String tok = "rb_rate_" + AdminAuth.random(12);
+    long auditId =
+        services.sql().write(
+            true,
+            connection -> {
+              GmDataOperations.ensureSchema(connection);
+              update(
+                  connection,
+                  "INSERT INTO p9_server_live_config(key,value,updated_at,updated_by) VALUES(?,?,?,?) "
+                      + "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,"
+                      + "updated_by=excluded.updated_by",
+                  key,
+                  value,
+                  now(),
+                  user.user());
+              return services.audit().append(
+                  connection,
+                  user,
+                  "rates",
+                  key,
+                  Map.of("key", key, "value", before),
+                  Map.of("key", key, "value", value),
+                  tok);
+            });
+    services.tuning().values.put(key, value);
+    return Map.of(
+        "ok",
+        true,
+        "action",
+        "rates",
+        "key",
+        key,
+        "before",
+        before,
+        "value",
+        value,
+        "auditId",
+        auditId,
+        "rollbackToken",
+        tok);
+  }
+
+  // Read from the same transaction. A missing table and an existing step of zero are distinct.
+  private static CharacterSnapshot characterSnapshot(Connection connection, long charId)
+      throws Exception {
+    var existing =
+        rows(
+            connection,
+            "SELECT g.id,g.account_id,g.name,g.level,g.exp,g.gold,"
+                + "COALESCE(a.cash_point,0) AS cash_point "
+                + "FROM game_character g LEFT JOIN account a ON a.id=g.account_id "
+                + "WHERE g.id=? AND g.delete_at IS NULL",
+            charId);
+    check(!existing.isEmpty(), "character_not_found");
+    var before = new LinkedHashMap<>(existing.getFirst());
+    boolean hasVipTable =
+        scalar(
+                connection,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='character_vip'")
+            > 0;
+    long vipBefore = 0;
+    if (hasVipTable) {
+      var vRows =
+          rows(connection, "SELECT vip_step FROM character_vip WHERE character_id=?", charId);
+      if (!vRows.isEmpty() && vRows.getFirst().get("vip_step") != null) {
+        vipBefore = ((Number) vRows.getFirst().get("vip_step")).longValue();
+      }
+      before.put("vip_step", vipBefore);
+    }
+
+    return new CharacterSnapshot(before, hasVipTable, vipBefore);
+  }
+
+  // Bound-check only supplied fields. Preserve the complete numeric range of untouched values.
+  private static CharacterFields requestedFields(
+      Map<String, String> args, Map<String, Object> before, long vipBefore) {
+    long level =
+        args.containsKey("level") && !args.get("level").isBlank()
+            ? number(args, "level", 1, 100)
+            : ((Number) before.get("level")).longValue();
+    long exp =
+        args.containsKey("exp") && !args.get("exp").isBlank()
+            ? number(args, "exp", 0, 2_000_000_000L)
+            : ((Number) before.get("exp")).longValue();
+    long gold =
+        args.containsKey("gold") && !args.get("gold").isBlank()
+            ? number(args, "gold", 0, 2_000_000_000L)
+            : ((Number) before.get("gold")).longValue();
+    long cash =
+        args.containsKey("cash_point") && !args.get("cash_point").isBlank()
+            ? number(args, "cash_point", 0, 100_000_000L)
+            : ((Number) before.get("cash_point")).longValue();
+    long vip =
+        args.containsKey("vip_step") && !args.get("vip_step").isBlank()
+            ? number(args, "vip_step", 0, 15)
+            : vipBefore;
+
+    return new CharacterFields(level, exp, gold, cash, vip);
+  }
+
+  private static Map<String, Object> characterResponse(
+      Map<String, Object> after, long auditId, String tok) {
+    return Map.of(
+        "ok",
+        true,
+        "action",
+        "edit_character",
+        "character",
+        after,
+        "auditId",
+        auditId,
+        "rollbackToken",
+        tok);
+  }
+
+  Map<String, Object> editCharacter(AdminAuth.Login user, Map<String, String> args)
+      throws Exception {
+    long charId = number(args, "id", 1, Integer.MAX_VALUE);
+    String tok = "rb_char_" + AdminAuth.random(12);
+    return services.sql().write(
+        true,
+        connection -> {
+          GmDataOperations.ensureSchema(connection);
+          var snapshot = characterSnapshot(connection, charId);
+          var before = snapshot.fields();
+          boolean hasVipTable = snapshot.hasVipTable();
+          long vipBefore = snapshot.vipBefore();
+          var values = requestedFields(args, before, vipBefore);
+          long level = values.level();
+          long exp = values.exp();
+          long gold = values.gold();
+          long cash = values.cash();
+          long vip = values.vip();
+          check(
+              update(
+                      connection,
+                      "UPDATE game_character SET level=?,exp=?,gold=? WHERE id=?",
+                      level,
+                      exp,
+                      gold,
+                      charId)
+                  == 1,
+              "character_update_failed");
+          long accId = ((Number) before.get("account_id")).longValue();
+          update(connection, "UPDATE account SET cash_point=? WHERE id=?", cash, accId);
+          if (hasVipTable && args.containsKey("vip_step") && !args.get("vip_step").isBlank()) {
+            if (update(
+                    connection,
+                    "UPDATE character_vip SET vip_step=? WHERE character_id=?",
+                    vip,
+                    charId)
+                == 0) {
+              update(
+                  connection,
+                  "INSERT INTO character_vip(character_id,vip_step) VALUES(?,?)",
+                  charId,
+                  vip);
+            }
+          }
+          var after = new LinkedHashMap<String, Object>();
+          after.put("id", charId);
+          after.put("account_id", accId);
+          after.put("level", level);
+          after.put("exp", exp);
+          after.put("gold", gold);
+          after.put("cash_point", cash);
+          if (hasVipTable) {
+            after.put("vip_step", vip);
+          }
+
+          long auditId =
+              services.audit().append(connection, user, "edit_character", "char:" + charId, before, after, tok);
+          return characterResponse(after, auditId, tok);
+        });
+  }
+}

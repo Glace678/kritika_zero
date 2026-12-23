@@ -1,0 +1,201 @@
+// Owned SQLite setup, read models, ordinary backup and stored result data. No external entry point is added.
+package org.jfzr.admin;
+
+import static org.jfzr.admin.AdminSupport.*;
+import java.sql.*;
+import java.util.*;
+import org.jfzr.data.SaveGuardianService;
+import org.jfzr.fairplay.FairPlayBanStore;
+
+final class GmDataOperations {
+  private final GmOperationServices services;
+
+  GmDataOperations(GmOperationServices services) { this.services = services; }
+
+  void initSchemaAndLoadRates() throws Exception {
+    services.sql().write(
+        true,
+        connection -> {
+          ensureSchema(connection);
+          FairPlayBanStore.ensureSchema(connection);
+          for (var lookup : rows(connection, "SELECT key,value FROM p9_server_live_config")) {
+            String currentKey = String.valueOf(lookup.get("key"));
+            double v = ((Number) lookup.get("value")).doubleValue();
+            if (ServerTuning.DEFAULT.containsKey(currentKey)) {
+              try {
+                services.tuning().validate(currentKey, v);
+                services.tuning().values.put(currentKey, v);
+              } catch (IllegalArgumentException ignored) {
+              }
+            }
+          }
+          return null;
+        });
+  }
+
+  static void ensureSchema(Connection connection) throws SQLException {
+    update(
+        connection,
+        "CREATE TABLE IF NOT EXISTS p9_server_live_config("
+            + "key TEXT PRIMARY KEY, value REAL NOT NULL, updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL)");
+    update(
+        connection,
+        "CREATE TABLE IF NOT EXISTS p9_admin_audit_log("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            + "at INTEGER NOT NULL, actor TEXT NOT NULL, role TEXT NOT NULL,"
+            + "action TEXT NOT NULL, target TEXT NOT NULL,"
+            + "before_json TEXT NOT NULL, after_json TEXT NOT NULL,"
+            + "rollback_token TEXT, previous TEXT NOT NULL, digest TEXT UNIQUE NOT NULL)");
+    for (String op : List.of("UPDATE", "DELETE")) {
+      update(
+          connection,
+          "CREATE TRIGGER IF NOT EXISTS p9_gm_audit_no_"
+              + op
+              + " BEFORE "
+              + op
+              + " ON p9_admin_audit_log BEGIN SELECT RAISE(ABORT,'append-only audit'); END");
+    }
+    update(
+        connection,
+        "CREATE TABLE IF NOT EXISTS p9_admin_announcements("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, actor TEXT NOT NULL, "
+            + "message TEXT NOT NULL)");
+    update(
+        connection,
+        "CREATE TABLE IF NOT EXISTS p9_gm_roles("
+            + "account TEXT PRIMARY KEY, "
+            + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
+            + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+  }
+
+  List<Map<String, Object>> recentAudit() throws Exception {
+    return services.sql().read(
+        connection -> {
+          if (scalar(
+                  connection,
+                  "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_admin_audit_log'")
+              == 0) {
+            return List.of();
+          }
+          return rows(
+              connection,
+              "SELECT id,at AS time,actor,role,action AS event,target,rollback_token,digest,previous "
+                  + "FROM p9_admin_audit_log ORDER BY id DESC LIMIT 200");
+        });
+  }
+
+  List<Map<String, Object>> bans(boolean activeOnly) throws Exception {
+    return services.sql().read(connection -> FairPlayBanStore.list(connection, activeOnly));
+  }
+
+  static Map<String, Object> rollbackResponse(
+      String act, Map<String, String> flat, long auditId) {
+    return Map.of(
+        "ok",
+        true,
+        "action",
+        "rollback",
+        "rolledBackAction",
+        act,
+        "restored",
+        flat,
+        "auditId",
+        auditId);
+  }
+
+  static Map<String, Object> auditRecord(Connection connection, String token)
+      throws Exception {
+    var hit =
+        rows(
+            connection,
+            "SELECT id,action,target,before_json FROM p9_admin_audit_log "
+                + "WHERE rollback_token=? ORDER BY id DESC LIMIT 1",
+            token);
+    check(!hit.isEmpty(), "rollback_token_not_found");
+    return hit.getFirst();
+  }
+
+  Map<String, Object> triggerBackup(AdminAuth.Login user) throws Exception {
+    String manifest;
+    try (var guard = new SaveGuardianService(services.db().file(), Integer.getInteger("jfzr.p9.keep", 5))) {
+      manifest = guard.snapshot().getFileName().toString();
+    }
+    long auditId =
+        services.sql().write(
+            true,
+            connection -> {
+              ensureSchema(connection);
+              return services.audit().append(
+                  connection,
+                  user,
+                  "backup",
+                  manifest,
+                  Map.of(),
+                  Map.of("manifest", manifest),
+                  null);
+            });
+    return Map.of("ok", true, "action", "backup", "manifest", manifest, "auditId", auditId);
+  }
+
+  /** Parses our own flat JSON object strings emitted by AdminSupport.json(Map). */
+  static Map<String, String> parseSimpleFlatJson(String simpleFlatJsonKey) {
+    var out = new LinkedHashMap<String, String>();
+    if (simpleFlatJsonKey == null) {
+      return out;
+    }
+
+    String trimmed = simpleFlatJsonKey.trim();
+    if (trimmed.length() < 2
+        || trimmed.charAt(0) != '{'
+        || trimmed.charAt(trimmed.length() - 1) != '}') {
+      return out;
+    }
+    String inner = trimmed.substring(1, trimmed.length() - 1);
+    int i = 0, n = inner.length();
+    while (i < n) {
+      while (i < n && (inner.charAt(i) == ' ' || inner.charAt(i) == ',')) {
+        i++;
+      }
+
+      if (i >= n || inner.charAt(i) != '"') {
+        break;
+      }
+
+      int kStart = ++i;
+      while (i < n && inner.charAt(i) != '"') {
+        if (inner.charAt(i) == '\\') {
+          i++;
+        }
+        i++;
+      }
+      String key = inner.substring(kStart, i++);
+      while (i < n && inner.charAt(i) != ':') {
+        i++;
+      }
+
+      i++;
+      while (i < n && inner.charAt(i) == ' ') {
+        i++;
+      }
+
+      if (i < n && inner.charAt(i) == '"') {
+        int vStart = ++i;
+        while (i < n && inner.charAt(i) != '"') {
+          if (inner.charAt(i) == '\\') {
+            i++;
+          }
+          i++;
+        }
+        out.put(key, inner.substring(vStart, i++));
+      } else {
+        int vStart = i;
+        while (i < n && inner.charAt(i) != ',' && inner.charAt(i) != '}') {
+          i++;
+        }
+
+        out.put(key, inner.substring(vStart, i).trim());
+      }
+    }
+    return out;
+  }
+}

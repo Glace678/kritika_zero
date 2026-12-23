@@ -1,0 +1,231 @@
+// Already-authorized notices, session actions and service status. No external entry point is added.
+package org.jfzr.admin;
+
+import static org.jfzr.admin.AdminSupport.*;
+import java.sql.*;
+import java.util.*;
+import java.util.function.BiConsumer;
+import org.jfzr.fairplay.FairPlayBanStore;
+import org.jfzr.feature.P12ProgressionMiscService;
+import org.jfzr.protocol.Packet;
+import org.jfzr.session.Session;
+
+final class GmCommunityOperations {
+  private final GmOperationServices services;
+
+  GmCommunityOperations(GmOperationServices services) { this.services = services; }
+
+  Map<String, Object> kickSession(AdminAuth.Login user, Map<String, String> args)
+      throws Exception {
+    String targetType =
+        args.getOrDefault("target_type", "CHARACTER").trim().toUpperCase(Locale.ROOT);
+    String targetValue = text(args, "target_value", 96);
+    int kicked = FairPlayBanStore.kickMatching(services.sessions(), targetType, targetValue);
+    long auditId =
+        services.sql().write(
+            true,
+            connection -> {
+              GmDataOperations.ensureSchema(connection);
+              return services.audit().append(
+                  connection,
+                  user,
+                  "kick",
+                  targetType + ":" + targetValue,
+                  Map.of("connected", kicked > 0),
+                  Map.of("kicked", kicked),
+                  null);
+            });
+    return Map.of("ok", true, "action", "kick", "kicked", kicked, "auditId", auditId);
+  }
+
+  Map<String, Object> muteCharacter(AdminAuth.Login user, Map<String, String> args)
+      throws Exception {
+    long charId = number(args, "id", 1, Integer.MAX_VALUE);
+    long seconds = number(args, "seconds", 0, 86400 * 30);
+    long prev = services.tuning().mutes.getOrDefault(charId, 0L);
+    long until = seconds == 0 ? 0L : now() + seconds;
+    if (until == 0) {
+      services.tuning().mutes.remove(charId);
+    } else {
+      services.tuning().mutes.put(charId, until);
+    }
+
+    long auditId =
+        services.sql().write(
+            true,
+            connection -> {
+              GmDataOperations.ensureSchema(connection);
+              return services.audit().append(
+                  connection,
+                  user,
+                  "mute",
+                  "char:" + charId,
+                  Map.of("mute_until", prev),
+                  Map.of("mute_until", until),
+                  null);
+            });
+    return Map.of(
+        "ok",
+        true,
+        "action",
+        "mute",
+        "characterId",
+        charId,
+        "muteUntil",
+        until,
+        "auditId",
+        auditId);
+  }
+
+  static Packet buildNoticePacket(String actor, String message) {
+    Packet built = P12ProgressionMiscService.buildAnnoncePush(actor, 1, message);
+    if (built != null) {
+      return built;
+    }
+    var pw = new org.jfzr.protocol.PacketWriter().u32(1);
+    org.jfzr.protocol.Phase9Wire.wide(pw, actor == null ? "" : actor);
+    pw.u32(1);
+    org.jfzr.protocol.Phase9Wire.wide(pw, message == null ? "" : message);
+    pw.u32(0).u64(0L).u32(0);
+    return new Packet(P12ProgressionMiscService.S2C_ANNONCE_WORLD_NOTICE, pw.toByteArray());
+  }
+
+  Map<String, Object> broadcastNotice(AdminAuth.Login user, Map<String, String> args)
+      throws Exception {
+    String msg = text(args, "message", 240);
+    Packet noticePacket = buildNoticePacket(user.user(), msg);
+    BiConsumer<Session, Packet> callback =
+        services.localNotice().get() != null ? services.localNotice().get() : services.globalNotice().get();
+    Collection<Session> snapshot = services.sessions().all();
+    int online = snapshot.size();
+    int delivered = 0;
+    if (callback != null) {
+      for (Session target : snapshot) {
+        if (target == null) {
+          continue;
+        }
+        callback.accept(target, noticePacket);
+        delivered++;
+      }
+    }
+    int finalDelivered = delivered;
+    long auditId =
+        services.sql().write(
+            true,
+            connection -> {
+              GmDataOperations.ensureSchema(connection);
+              update(
+                  connection,
+                  "INSERT INTO p9_admin_announcements(at,actor,message) VALUES(?,?,?)",
+                  now(),
+                  user.user(),
+                  msg);
+              return services.audit().append(
+                  connection,
+                  user,
+                  "broadcast",
+                  "online:" + online,
+                  Map.of(),
+                  Map.of(
+                      "message",
+                      msg,
+                      "sessions",
+                      online,
+                      "delivered",
+                      finalDelivered,
+                      "opcode",
+                      noticePacket.opcode()),
+                  null);
+            });
+    return Map.of(
+        "ok",
+        true,
+        "action",
+        "broadcast",
+        "message",
+        msg,
+        "sessions",
+        online,
+        "delivered",
+        delivered,
+        "opcode",
+        noticePacket.opcode(),
+        "auditId",
+        auditId);
+  }
+
+  Map<String, Object> handleGmNotice(AdminAuth.Login login, String[] parts)
+      throws Exception {
+    if (parts.length < 3 || parts[2].isBlank()) {
+      return Map.of("ok", false, "error", "missing_message");
+    }
+    return broadcastNotice(login, Map.of("message", parts[2].trim()));
+  }
+
+  Map<String, Object> handleGmKick(AdminAuth.Login login, String[] parts)
+      throws Exception {
+    if (parts.length < 3 || parts[2].isBlank()) {
+      return Map.of("ok", false, "error", "missing_target");
+    }
+    String[] targetParts = parts[2].trim().split("\\s+", 2);
+    String type = targetParts.length == 2 ? targetParts[0] : "CHARACTER";
+    String value = targetParts.length == 2 ? targetParts[1] : targetParts[0];
+    return kickSession(login, Map.of("target_type", type, "target_value", value));
+  }
+
+  Map<String, Object> handleGmStatus(AdminAuth.Login login) throws Exception {
+    int online = services.sessions().size();
+    long auditId =
+        services.sql().write(
+            true,
+            conn -> {
+              GmDataOperations.ensureSchema(conn);
+              return services.audit().append(
+                  conn, login, "gm_status", "online:" + online, Map.of(), Map.of("online", online), null);
+            });
+    return Map.of(
+        "ok",
+        true,
+        "action",
+        "status",
+        "online",
+        online,
+        "rates",
+        Map.copyOf(services.tuning().values),
+        "auditId",
+        auditId);
+  }
+
+  Map<String, Object> handleGmReload(AdminAuth.Login login) throws Exception {
+    int loaded =
+        services.sql().read(
+            conn -> {
+              int count = 0;
+              if (scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_server_live_config'")
+                  == 0) {
+                return 0;
+              }
+              for (var row : rows(conn, "SELECT key,value FROM p9_server_live_config")) {
+                String k = String.valueOf(row.get("key"));
+                double v = ((Number) row.get("value")).doubleValue();
+                if (ServerTuning.DEFAULT.containsKey(k)) {
+                  services.tuning().validate(k, v);
+                  services.tuning().values.put(k, v);
+                  count++;
+                }
+              }
+              return count;
+            });
+    long auditId =
+        services.sql().write(
+            true,
+            conn -> {
+              GmDataOperations.ensureSchema(conn);
+              return services.audit().append(
+                  conn, login, "gm_reload", "config", Map.of(), Map.of("reloaded", loaded), null);
+            });
+    return Map.of("ok", true, "action", "reload", "reloaded", loaded, "auditId", auditId);
+  }
+}
