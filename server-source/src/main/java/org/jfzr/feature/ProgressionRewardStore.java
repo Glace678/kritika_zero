@@ -116,39 +116,28 @@ final class ProgressionRewardStore {
     }
   }
 
-  static boolean rewardGranted(FeatureDb owner, long rewardGrantedId, int rewardGrantedIndex) {
-    try {
-      boolean enabled;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findCharacterVipReward =
-              connection.prepareStatement(
-                  "SELECT 1 FROM character_vip_reward WHERE character_id=? AND step=?"); ) {
-        findCharacterVipReward.setLong(1, rewardGrantedId);
-        findCharacterVipReward.setInt(2, rewardGrantedIndex);
-
-        try (ResultSet rows = findCharacterVipReward.executeQuery()) {
-          enabled = rows.next();
-        }
+  static boolean rewardGranted(FeatureDb owner, long characterId, int step) {
+    String sql = "SELECT 1 FROM character_vip_reward WHERE character_id=? AND step=?";
+    try (var connection = owner.db.open(); var query = connection.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      query.setInt(2, step);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
       }
-
-      return enabled;
-    } catch (Exception currentFailure) {
-      return false;
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException("Cannot check existing VIP reward", failure);
     }
   }
 
-  static void markReward(FeatureDb owner, long markRewardId, int markRewardIndex) {
-    try {
-      try (Connection connection = owner.db.open();
-          PreparedStatement insertCharacterVipReward =
-              connection.prepareStatement(
-                  "INSERT OR IGNORE INTO character_vip_reward(character_id, step) VALUES(?,?)"); ) {
-        insertCharacterVipReward.setLong(1, markRewardId);
-        insertCharacterVipReward.setInt(2, markRewardIndex);
-        insertCharacterVipReward.executeUpdate();
-      }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("\u767b\u8bb0 VIP \u5956\u52b1\u5931\u8d25", currentFailure);
+  static boolean recordRewardIfNew(FeatureDb owner, long characterId, int step) {
+    String sql = "INSERT INTO character_vip_reward(character_id,step) VALUES(?,?) "
+        + "ON CONFLICT(character_id,step) DO NOTHING";
+    try (var connection = owner.db.open(); var insert = connection.prepareStatement(sql)) {
+      insert.setLong(1, characterId);
+      insert.setInt(2, step);
+      return insert.executeUpdate() == 1;
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException("Cannot record VIP reward", failure);
     }
   }
 }

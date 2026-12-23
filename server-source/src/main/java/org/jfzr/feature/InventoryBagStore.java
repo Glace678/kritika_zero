@@ -29,12 +29,12 @@ final class InventoryBagStore {
     }
   }
 
-  static FeatureDb.SlotMove swapSlotRows(FeatureDb owner, Connection c, long character, int tab,
+  static FeatureDb.SlotMove swapSlotRows(FeatureDb owner, Connection connection, long character, int tab,
       int sourceSlot, int targetSlot) throws Exception {
-    var beforeSource = inventoryAt(c, character, tab, sourceSlot);
-    var beforeTarget = inventoryAt(c, character, tab, targetSlot);
+    var beforeSource = inventoryAt(connection, character, tab, sourceSlot);
+    var beforeTarget = inventoryAt(connection, character, tab, targetSlot);
     if (beforeSource != null && sourceSlot != targetSlot) {
-      try (var move = c.prepareStatement(
+      try (var move = connection.prepareStatement(
                "UPDATE character_inventory SET slot_index=?,slot_key=? WHERE id=?")) {
         moveToSlot(move, targetSlot, beforeSource.id());
         if (beforeTarget != null) {
@@ -43,7 +43,7 @@ final class InventoryBagStore {
       }
     }
     return new FeatureDb.SlotMove(beforeSource, beforeTarget,
-        inventoryAt(c, character, tab, sourceSlot), inventoryAt(c, character, tab, targetSlot));
+        inventoryAt(connection, character, tab, sourceSlot), inventoryAt(connection, character, tab, targetSlot));
   }
 
   static void moveToSlot(PreparedStatement move, int slot, long id) throws java.sql.SQLException {

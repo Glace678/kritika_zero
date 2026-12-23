@@ -746,11 +746,11 @@ public final class Phase9Auction {
     return List.copyOf(out);
   }
 
-  private static Listing mapListing(ResultSet r) throws SQLException {
+  private static Listing mapListing(ResultSet row) throws SQLException {
     return new Listing(
-        r.getLong(1), r.getLong(2), r.getLong(3), r.getString(4), r.getString(5),
-        r.getString(6), r.getInt(7), r.getInt(8), r.getInt(9), r.getInt(10),
-        r.getLong(11), r.getLong(12), r.getLong(13), r.getLong(14), r.getInt(15),
-        r.getLong(16), r.getLong(17), r.getString(18));
+        row.getLong(1), row.getLong(2), row.getLong(3), row.getString(4), row.getString(5),
+        row.getString(6), row.getInt(7), row.getInt(8), row.getInt(9), row.getInt(10),
+        row.getLong(11), row.getLong(12), row.getLong(13), row.getLong(14), row.getInt(15),
+        row.getLong(16), row.getLong(17), row.getString(18));
   }
 }

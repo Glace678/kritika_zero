@@ -389,15 +389,15 @@ public final class VillagePositionStream {
     return delivered;
   }
 
-  private static boolean sameTownAndSector(Session a, Session b) {
-    if (a.villageEntry() != b.villageEntry()) {
+  private static boolean sameTownAndSector(Session firstPlayer, Session secondPlayer) {
+    if (firstPlayer.villageEntry() != secondPlayer.villageEntry()) {
       return false;
     }
-    if (!a.currentStage().equals(b.currentStage())) {
+    if (!firstPlayer.currentStage().equals(secondPlayer.currentStage())) {
       return false;
     }
-    String sa = a.combatSector() == null ? "" : a.combatSector();
-    String sb = b.combatSector() == null ? "" : b.combatSector();
+    String sa = firstPlayer.combatSector() == null ? "" : firstPlayer.combatSector();
+    String sb = secondPlayer.combatSector() == null ? "" : secondPlayer.combatSector();
     return sa.equals(sb);
   }
 

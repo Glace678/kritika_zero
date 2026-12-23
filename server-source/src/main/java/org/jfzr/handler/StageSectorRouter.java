@@ -494,8 +494,8 @@ public final class StageSectorRouter {
       game.ctx.sendPacket(session, frames.joinVillage(session, dest.stageId(), dest.sectorId(), false, false, false));
       game.ctx.sendPacket(session, frames.clock());
     } else {
-      for (Packet p : frames.entryData(session)) {
-        game.ctx.sendPacket(session, p);
+      for (Packet entryFrame : frames.entryData(session)) {
+        game.ctx.sendPacket(session, entryFrame);
       }
     }
     float[] s = target.spawn();

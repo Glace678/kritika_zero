@@ -700,12 +700,12 @@ public final class P12EconomyService {
       stmt.setLong(4, now);
       stmt.executeUpdate();
     }
-    try (PreparedStatement q =
+    try (PreparedStatement lookup =
         connection.prepareStatement(
             "SELECT quantity FROM p12_cashshop_entitlement WHERE character_id = ? AND product_key = ?")) {
-      q.setInt(1, characterId);
-      q.setString(2, productKey);
-      try (ResultSet rows = q.executeQuery()) {
+      lookup.setInt(1, characterId);
+      lookup.setString(2, productKey);
+      try (ResultSet rows = lookup.executeQuery()) {
         return rows.next() ? rows.getInt(1) : 1;
       }
     }
@@ -725,12 +725,12 @@ public final class P12EconomyService {
       stmt.setLong(4, now);
       stmt.executeUpdate();
     }
-    try (PreparedStatement q =
+    try (PreparedStatement lookup =
         connection.prepareStatement(
             "SELECT level_value FROM p12_progression_state WHERE character_id = ? AND state_key = ?")) {
-      q.setInt(1, characterId);
-      q.setString(2, stateKey);
-      try (ResultSet rows = q.executeQuery()) {
+      lookup.setInt(1, characterId);
+      lookup.setString(2, stateKey);
+      try (ResultSet rows = lookup.executeQuery()) {
         return rows.next() ? rows.getInt(1) : delta;
       }
     }

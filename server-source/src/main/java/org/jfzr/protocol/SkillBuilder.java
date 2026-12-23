@@ -390,11 +390,7 @@ public final class SkillBuilder {
         payloadStream.write(payload, localNumber, payload.length - localNumber);
       }
 
-      try {
-        return payloadStream.toByteArray();
-      } catch (Exception failure) {
-        return payload;
-      }
+      return payloadStream.toByteArray();
     }
   }
 
@@ -518,10 +514,7 @@ public final class SkillBuilder {
             (byte) (entryCount >>> 24 & 0xFF)
           };
 
-      try {
-        payloadStream.write(currentBuffer);
-      } catch (IOException ioException) {
-      }
+      payloadStream.writeBytes(currentBuffer);
     } else {
       payloadStream.write(payload, 0, number);
     }

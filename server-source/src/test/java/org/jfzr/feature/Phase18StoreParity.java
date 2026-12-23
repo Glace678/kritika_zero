@@ -81,6 +81,41 @@ public final class Phase18StoreParity {
     }
   }
 
+  private static void rewardClaims(Database db, FeatureDb shop) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE character_vip_reward(character_id INTEGER NOT NULL,step INTEGER NOT NULL,"
+          + "PRIMARY KEY(character_id,step))");
+      sql.execute("CREATE TRIGGER fixture_reward_ignore BEFORE INSERT ON character_vip_reward "
+          + "WHEN NEW.step=3 BEGIN SELECT RAISE(IGNORE); END");
+    }
+    var service = new FeatureService(shop);
+    var roles = java.util.List.of(7L, 8L);
+    try (var pool = Executors.newFixedThreadPool(8)) {
+      var start = new CountDownLatch(1);
+      var claims = new java.util.ArrayList<java.util.concurrent.Future<Integer>>();
+      for (int claimant = 0; claimant < 8; claimant++) {
+        claims.add(pool.submit(() -> {
+          start.await();
+          return service.grantStepRewards(1, 3, roles);
+        }));
+      }
+      start.countDown();
+      int reported = 0;
+      for (var claim : claims) {
+        reported += claim.get();
+      }
+      if (reported != 4 || service.grantStepRewards(1, 3, roles) != 0) {
+        throw new AssertionError("VIP claim count must equal the rows actually added: " + reported);
+      }
+    }
+    try (var connection = db.open(); var sql = connection.createStatement();
+        var rows = sql.executeQuery("SELECT COUNT(*),MAX(step) FROM character_vip_reward")) {
+      if (!rows.next() || rows.getInt(1) != 4 || rows.getInt(2) != 2) {
+        throw new AssertionError("VIP role/step ledger mismatch");
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length != 1 || Files.exists(Path.of(args[0]))) {
       throw new IllegalArgumentException("new test DB required");
@@ -108,6 +143,7 @@ public final class Phase18StoreParity {
       state(db, 12, 0);
       compete(shop);
       state(db, 9, 1);
+      rewardClaims(db, shop);
       System.out.println("P18-SHOP: UNAVAILABLE,NO_CASH,ROLLBACK,LIMIT,OK; cash=9,bound=4,storage=1,log=1");
     }
   }

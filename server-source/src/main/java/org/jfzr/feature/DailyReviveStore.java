@@ -76,21 +76,18 @@ final class DailyReviveStore {
 
   static java.time.LocalDate latestReviveMarker(ResultSet rows)
       throws java.sql.SQLException {
-    java.time.LocalDate marker = null;
-    String raw = rows.getString(2);
-    if (raw != null) {
-      try {
-        marker = java.time.LocalDate.parse(raw);
-      } catch (java.time.DateTimeException ignored) {
-        /* old installations may only have daily_time */
-      }
-    }
-
     var legacy = DailyGrants.recordedDay(rows.getString(3));
-    if (legacy != null && (marker == null || marker.isBefore(legacy))) {
-      marker = legacy;
+    String raw = rows.getString(2);
+    if (raw == null) {
+      return legacy;
     }
-    return marker;
+    java.time.LocalDate marker;
+    try {
+      marker = java.time.LocalDate.parse(raw);
+    } catch (java.time.format.DateTimeParseException oldInstallation) {
+      return legacy;
+    }
+    return legacy != null && marker.isBefore(legacy) ? legacy : marker;
   }
 
   static long dailyRevival(FeatureDb owner, long role, java.time.LocalDateTime stamp) {

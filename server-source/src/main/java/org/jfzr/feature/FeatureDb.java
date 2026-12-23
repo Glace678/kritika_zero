@@ -259,8 +259,12 @@ public final class FeatureDb {
     return ProgressionRewardStore.rewardGranted(this, rewardGrantedId, rewardGrantedIndex);
   }
 
-  public void markReward(long markRewardId, int markRewardIndex) {
-    ProgressionRewardStore.markReward(this, markRewardId, markRewardIndex);
+  public void markReward(long characterId, int step) {
+    recordRewardIfNew(characterId, step);
+  }
+
+  boolean recordRewardIfNew(long characterId, int step) {
+    return ProgressionRewardStore.recordRewardIfNew(this, characterId, step);
   }
 
   public void logPurchase(long logPurchaseId, long inputLogPurchaseId, String logPurchaseKey,

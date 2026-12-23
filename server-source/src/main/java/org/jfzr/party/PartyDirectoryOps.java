@@ -149,12 +149,12 @@ final class PartyDirectoryOps {
   static List<MemberSnapshot> listPlayersForInvite(PartyState state, int requesterCharId) {
     List<MemberSnapshot> out = new ArrayList<>();
     synchronized (state) {
-      for (Session s : state.sessions.byStage(Stage.GAME)) {
-        if (s.characterId() <= 0 || s.characterId() == requesterCharId || !s.channel().isActive()) {
+      for (Session candidate : state.sessions.byStage(Stage.GAME)) {
+        if (candidate.characterId() <= 0 || candidate.characterId() == requesterCharId || !candidate.channel().isActive()) {
           continue;
         }
-        if (!state.byMember.containsKey(s.characterId())) {
-          out.add(state.memberFromSession(s).snapshot());
+        if (!state.byMember.containsKey(candidate.characterId())) {
+          out.add(state.memberFromSession(candidate).snapshot());
         }
       }
     }

@@ -66,19 +66,20 @@ public final class DailyMissionRules {
       }
     }
     var rules = new HashMap<String, Rule>();
+    int unsupported = 0;
     for (var entry : byId.entrySet()) {
       try {
         var rule = read(entry.getKey(), entry.getValue());
-        if (rule != null) {
+        if (rule == null) {
+          unsupported++;
+        } else {
           rules.put(rule.id(), rule);
         }
-
-      } catch (IllegalArgumentException unsupported) {
-        // The catalog includes online-only requirements and malformed values; those stay
-        // unavailable.
+      } catch (IllegalArgumentException invalidOrOnlineOnly) {
+        unsupported++;
       }
     }
-    return new DailyMissionRules(rules, byId.size() - rules.size());
+    return new DailyMissionRules(rules, unsupported);
   }
 
   public Map<String, Rule> rules() {

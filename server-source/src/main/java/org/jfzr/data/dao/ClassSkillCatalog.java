@@ -188,46 +188,29 @@ final class ClassSkillCatalog {
     }
   }
 
-  String findSpecialFromSkillTable(
-      String findSpecialFromSkillTableKey, String inputFindSpecialFromSkillTableKey) {
-    if (!(findSpecialFromSkillTableKey != null && !findSpecialFromSkillTableKey.isBlank())) {
+  String findSpecialFromSkillTable(String classId, String kind) {
+    if (classId == null || classId.isBlank()) {
       return null;
     }
-
-    String text;
-    if ("mastery".equals(inputFindSpecialFromSkillTableKey)) {
-      text = "%Mastery%";
+    String pattern;
+    if ("mastery".equals(kind)) {
+      pattern = "%Mastery%";
+    } else if ("dodge".equals(kind)) {
+      pattern = "%Dodge%";
     } else {
-      if ("dodge".equals(inputFindSpecialFromSkillTableKey)) {
-        text = "%Dodge%";
-      } else {
-        text = null;
-      }
-    }
-
-    if (text == null) {
       return null;
-    } else {
-      try {
-        String currentText;
-        try (Connection connection = this.db.open();
-            PreparedStatement findSkill =
-                connection.prepareStatement(
-                    "SELECT Id FROM Skill WHERE OwnerClassType = ? AND Id LIKE ? ORDER BY"
-                        + " CAST(SkillDetailInfo_MinLevelToLearn AS INTEGER), LENGTH(Id) DESC"
-                        + " LIMIT 1"); ) {
-          findSkill.setString(1, findSpecialFromSkillTableKey);
-          findSkill.setString(2, text);
-
-          try (ResultSet rows = findSkill.executeQuery()) {
-            currentText = rows.next() ? rows.getString(1) : null;
-          }
-        }
-
-        return currentText;
-      } catch (Exception failure) {
-        return null;
+    }
+    String sql = "SELECT Id FROM Skill WHERE OwnerClassType = ? AND Id LIKE ? ORDER BY "
+        + "CAST(SkillDetailInfo_MinLevelToLearn AS INTEGER), LENGTH(Id) DESC LIMIT 1";
+    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
+      query.setString(1, classId);
+      query.setString(2, pattern);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
       }
+    } catch (java.sql.SQLException unavailable) {
+      LOG.debug("Optional special-skill definition query unavailable", unavailable);
+      return null;
     }
   }
 
@@ -264,36 +247,22 @@ final class ClassSkillCatalog {
   }
 
   static boolean isSystemSkill(String key) {
-    if (key == null) {
-      return true;
-    } else {
-      return key.startsWith("RoleSkill_")
-          ? true
-          : key.equals("BurstCharge")
-              || key.equals("NormalAtkMastery")
-              || key.equals("NonOvercomeMastery");
-    }
+    return key == null || key.startsWith("RoleSkill_") || key.equals("BurstCharge")
+        || key.equals("NormalAtkMastery") || key.equals("NonOvercomeMastery");
   }
 
-  String ownerClassOf(String ownerClassOfKey) {
-    if (ownerClassOfKey != null && !ownerClassOfKey.isBlank()) {
-      try {
-        String text;
-        try (Connection connection = this.db.open();
-            PreparedStatement findSkill =
-                connection.prepareStatement("SELECT OwnerClassType FROM Skill WHERE Id = ?"); ) {
-          findSkill.setString(1, ownerClassOfKey);
-
-          try (ResultSet rows = findSkill.executeQuery()) {
-            text = rows.next() ? rows.getString(1) : null;
-          }
-        }
-
-        return text;
-      } catch (Exception failure) {
-        return null;
+  String ownerClassOf(String skillId) {
+    if (skillId == null || skillId.isBlank()) {
+      return null;
+    }
+    try (var connection = db.open();
+        var query = connection.prepareStatement("SELECT OwnerClassType FROM Skill WHERE Id = ?")) {
+      query.setString(1, skillId);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
       }
-    } else {
+    } catch (java.sql.SQLException unavailable) {
+      LOG.debug("Optional skill owner query unavailable", unavailable);
       return null;
     }
   }

@@ -116,27 +116,19 @@ public final class FeatureService {
     return FeatureConfig.VIP_DAILY && FeatureLedger.dailyVip(db, account, now);
   }
 
-  public int grantStepRewards(long grantStepRewardsId, int index, List<Long> entries) {
-    int number = 0;
-
-    for (long identifier : entries) {
-      for (int currentIndex = 1; currentIndex <= index; currentIndex++) {
-        if (!this.db.rewardGranted(identifier, currentIndex)) {
-          this.db.markReward(identifier, currentIndex);
-          number++;
+  public int grantStepRewards(long accountId, int lastStep, List<Long> characterIds) {
+    int recorded = 0;
+    for (long characterId : characterIds) {
+      for (int step = 1; step <= lastStep; step++) {
+        if (db.recordRewardIfNew(characterId, step)) {
+          recorded++;
         }
       }
     }
-
-    if (number > 0) {
-      log.info(
-          "[vip] \u2605\u8d26\u53f7 {} \u7b2c {} \u6bb5\uff1a{} \u4e2a\u89d2\u8272 "
-              + "\u00d7 \u6bb5\u4f4d\u5956\u52b1\u767b\u8bb0\u5b8c\u6210\uff08\u5171 {} "
-              + "\u6761\uff09",
-          new Object[] {grantStepRewardsId, index, entries.size(), number});
+    if (recorded > 0) {
+      log.info("[vip] {} new role/step rewards recorded", recorded);
     }
-
-    return number;
+    return recorded;
   }
 
   public void extendMembership(long extendMembershipId, int extendMembershipIndex) {

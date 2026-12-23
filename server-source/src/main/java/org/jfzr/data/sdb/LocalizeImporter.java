@@ -189,7 +189,9 @@ public final class LocalizeImporter {
             orderedLookup.put(rows2.getString(1), rows2.getLong(2));
           }
           break;
-        } catch (Exception currentFailure) {
+        } catch (java.sql.SQLException unavailableColumn) {
+          log.debug("Skipping unavailable localization column {}.{}", localizeTableKey, currentText,
+              unavailableColumn);
         }
       }
 

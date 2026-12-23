@@ -162,39 +162,39 @@ final class PartyState {
       if (m.characterId() == excludeCharId) {
         continue;
       }
-      Session s = findSessionByCharId(m.characterId());
-      if (s != null) {
-        sink.accept(s, packet);
+      Session memberSession = findSessionByCharId(m.characterId());
+      if (memberSession != null) {
+        sink.accept(memberSession, packet);
       }
     }
   }
 
-  MutableMember memberFromSession(Session s) {
-    String stage = s.currentStage() == null ? "" : s.currentStage();
-    return new MutableMember(s.characterId(), s.playerSerial(), displayName(s), 1, 1, stage);
+  MutableMember memberFromSession(Session memberSession) {
+    String stage = memberSession.currentStage() == null ? "" : memberSession.currentStage();
+    return new MutableMember(memberSession.characterId(), memberSession.playerSerial(), displayName(memberSession), 1, 1, stage);
   }
 
-  static String displayName(Session s) {
-    String acc = s.account() == null ? "" : s.account();
-    return acc.isEmpty() ? "Player" + s.characterId() : acc;
+  static String displayName(Session memberSession) {
+    String acc = memberSession.account() == null ? "" : memberSession.account();
+    return acc.isEmpty() ? "Player" + memberSession.characterId() : acc;
   }
 
   Session findSessionByName(String name) {
     if (name == null || name.isBlank()) {
       return null;
     }
-    for (Session s : sessions.byStage(Stage.GAME)) {
-      if (s.channel().isActive() && name.equals(displayName(s))) {
-        return s;
+    for (Session memberSession : sessions.byStage(Stage.GAME)) {
+      if (memberSession.channel().isActive() && name.equals(displayName(memberSession))) {
+        return memberSession;
       }
     }
     return null;
   }
 
   Session findSessionByCharId(int charId) {
-    for (Session s : sessions.byStage(Stage.GAME)) {
-      if (s.characterId() == charId && s.channel().isActive()) {
-        return s;
+    for (Session memberSession : sessions.byStage(Stage.GAME)) {
+      if (memberSession.characterId() == charId && memberSession.channel().isActive()) {
+        return memberSession;
       }
     }
     return null;
