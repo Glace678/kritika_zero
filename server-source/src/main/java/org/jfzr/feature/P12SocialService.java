@@ -68,12 +68,10 @@ public final class P12SocialService {
 
   private static final ConcurrentHashMap<String, TradeEscrowState> TRADES_BY_ID =
       new ConcurrentHashMap<>();
-  private static final ConcurrentHashMap<Integer, String> CHAR_TO_TRADE =
-      new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<Integer, String> CHAR_TO_TRADE = new ConcurrentHashMap<>();
   private static final ConcurrentHashMap<String, String> PENDING_BY_TARGET =
       new ConcurrentHashMap<>();
-  private static final ConcurrentHashMap<Integer, String> PVP_ROOM_STATE =
-      new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<Integer, String> PVP_ROOM_STATE = new ConcurrentHashMap<>();
   private static final ConcurrentHashMap<Integer, PartyRosterState> PARTY_ROSTERS =
       new ConcurrentHashMap<>();
   private static final ConcurrentHashMap<String, Integer> FIRST_APPROVER = new ConcurrentHashMap<>();
@@ -82,54 +80,21 @@ public final class P12SocialService {
 
   private P12SocialService() {}
 
-  public record TradeEscrowState(
-      String tradeId,
-      int initiatorId,
-      int partnerId,
-      String targetName,
-      long gold,
-      long dia,
-      long partnerGold,
-      long partnerDia,
-      Set<Long> itemsA,
-      Set<Long> itemsB,
+  public record TradeEscrowState(String tradeId, int initiatorId, int partnerId, String targetName,
+      long gold, long dia, long partnerGold, long partnerDia, Set<Long> itemsA, Set<Long> itemsB,
       String status) {
-    public TradeEscrowState(
-        String tradeId,
-        int initiatorId,
-        int partnerId,
-        String targetName,
-        long gold,
-        long dia,
-        long partnerGold,
-        Set<Long> itemsA,
-        Set<Long> itemsB,
-        String status) {
-      this(
-          tradeId,
-          initiatorId,
-          partnerId,
-          targetName,
-          gold,
-          dia,
-          partnerGold,
-          0L,
-          itemsA,
-          itemsB,
+    public TradeEscrowState(String tradeId, int initiatorId, int partnerId, String targetName,
+        long gold, long dia, long partnerGold, Set<Long> itemsA, Set<Long> itemsB, String status) {
+      this(tradeId, initiatorId, partnerId, targetName, gold, dia, partnerGold, 0L, itemsA, itemsB,
           status);
     }
   }
 
-  public record PartyRosterState(
-      String partyId, int leaderId, String mode, int minigameScore, String status) {}
+  public record
+      PartyRosterState(String partyId, int leaderId, String mode, int minigameScore, String status) {}
 
-  public static void handleWave3(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Session clientSession,
-      String systemName,
-      Packet packet,
-      Map<String, Object> overrides) {
+  public static void handleWave3(P12WaveStateDao stateDao, int characterId, Session clientSession,
+      String systemName, Packet packet, Map<String, Object> overrides) {
     if ("FriendSystem".equals(systemName)) {
       P12FriendMentorService.handleFriendSystem(
           stateDao, characterId, clientSession, packet, overrides);
@@ -147,8 +112,7 @@ public final class P12SocialService {
       handlePvp(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
-    if ("PartySystem".equals(systemName)
-        || "PartyMiniGameSystem".equals(systemName)
+    if ("PartySystem".equals(systemName) || "PartyMiniGameSystem".equals(systemName)
         || "RaidSystem".equals(systemName)) {
       handlePartyAndRaid(stateDao, characterId, clientSession, systemName, packet, overrides);
       return;
@@ -175,42 +139,26 @@ public final class P12SocialService {
    * Registers partner-side escrow assets for bilateral two-party trade testing and live swap.
    * Rejects any UID overlapping with Party A's escrowed items.
    */
-  public static boolean registerPartnerEscrow(
-      P12WaveStateDao stateDao,
-      int initiatorId,
-      int partnerId,
-      long partnerGold,
-      Set<Long> partnerItems) {
+  public static boolean registerPartnerEscrow(P12WaveStateDao stateDao, int initiatorId,
+      int partnerId, long partnerGold, Set<Long> partnerItems) {
     String tradeId = CHAR_TO_TRADE.get(initiatorId);
     if (tradeId == null || partnerItems == null || partnerGold < 0L) {
       return false;
     }
     Set<Long> copyB = Set.copyOf(partnerItems);
     TradeEscrowState[] accepted = new TradeEscrowState[1];
-    TRADES_BY_ID.computeIfPresent(
-        tradeId,
-        (id, existing) -> {
-          for (Long uid : copyB) {
-            if (existing.itemsA().contains(uid)) {
-              return existing;
-            }
-          }
-          TradeEscrowState updated =
-              new TradeEscrowState(
-                  existing.tradeId(),
-                  existing.initiatorId(),
-                  partnerId,
-                  existing.targetName(),
-                  existing.gold(),
-                  existing.dia(),
-                  partnerGold,
-                  existing.partnerDia(),
-                  existing.itemsA(),
-                  copyB,
-                  "ESCROW");
-          accepted[0] = updated;
-          return updated;
-        });
+    TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
+      for (Long uid : copyB) {
+        if (existing.itemsA().contains(uid)) {
+          return existing;
+        }
+      }
+      TradeEscrowState updated = new TradeEscrowState(existing.tradeId(), existing.initiatorId(),
+          partnerId, existing.targetName(), existing.gold(), existing.dia(), partnerGold,
+          existing.partnerDia(), existing.itemsA(), copyB, "ESCROW");
+      accepted[0] = updated;
+      return updated;
+    });
     if (accepted[0] == null) {
       return false;
     }
@@ -267,29 +215,17 @@ public final class P12SocialService {
     String pendingId = matchedKey == null ? null : PENDING_BY_TARGET.get(matchedKey);
     if (pendingId != null) {
       TradeEscrowState[] joinedHolder = new TradeEscrowState[1];
-      TRADES_BY_ID.computeIfPresent(
-          pendingId,
-          (id, invited) -> {
-            if (invited.initiatorId() == partyId || invited.partnerId() != 0
-                || "LOCKED".equals(invited.status())) {
-              return invited;
-            }
-            TradeEscrowState joined =
-                new TradeEscrowState(
-                    invited.tradeId(),
-                    invited.initiatorId(),
-                    partyId,
-                    invited.targetName(),
-                    invited.gold(),
-                    invited.dia(),
-                    invited.partnerGold(),
-                    invited.partnerDia(),
-                    invited.itemsA(),
-                    invited.itemsB(),
-                    invited.status());
-            joinedHolder[0] = joined;
-            return joined;
-          });
+      TRADES_BY_ID.computeIfPresent(pendingId, (id, invited) -> {
+        if (invited.initiatorId() == partyId || invited.partnerId() != 0
+            || "LOCKED".equals(invited.status())) {
+          return invited;
+        }
+        TradeEscrowState joined = new TradeEscrowState(invited.tradeId(), invited.initiatorId(),
+            partyId, invited.targetName(), invited.gold(), invited.dia(), invited.partnerGold(),
+            invited.partnerDia(), invited.itemsA(), invited.itemsB(), invited.status());
+        joinedHolder[0] = joined;
+        return joined;
+      });
       if (joinedHolder[0] != null) {
         PENDING_BY_TARGET.remove(matchedKey, pendingId);
         CHAR_TO_TRADE.put(partyId, pendingId);
@@ -298,8 +234,7 @@ public final class P12SocialService {
     }
     String soloId = "tr-" + partyId;
     TradeEscrowState created =
-        new TradeEscrowState(
-            soloId, partyId, 0, "Partner", 0L, 0L, 0L, Set.of(), Set.of(), "OPEN");
+        new TradeEscrowState(soloId, partyId, 0, "Partner", 0L, 0L, 0L, Set.of(), Set.of(), "OPEN");
     storeTrade(created);
     return soloId;
   }
@@ -316,19 +251,16 @@ public final class P12SocialService {
     return null;
   }
 
-  private static void handleTrade(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Session clientSession,
-      Packet packet,
-      Map<String, Object> overrides) {
+  private static void handleTrade(P12WaveStateDao stateDao, int characterId, Session clientSession,
+      Packet packet, Map<String, Object> overrides) {
     int opcode = packet.opcode();
     String actorName = clientSession.account() == null ? "Player" : clientSession.account();
     boolean live = clientSession.channel() != null && P12StockSaveBridge.isEnabled();
     if (live) {
       packet = TradeWire.decode(clientSession, packet);
       actorName = P12StockSaveBridge.resolveCharacterName(stateDao, characterId);
-      if (packet == null || actorName.isBlank() || !P12StockSaveBridge.hasStockOwner(stateDao, characterId)) {
+      if (packet == null || actorName.isBlank()
+          || !P12StockSaveBridge.hasStockOwner(stateDao, characterId)) {
         overrides.put("Result", 1);
         return;
       }
@@ -370,29 +302,20 @@ public final class P12SocialService {
     return new org.jfzr.economy.TradeTransactionService(db);
   }
 
-  private static void delegateLiveTrade(
-      P12WaveStateDao stateDao,
-      int characterId,
-      String actorName,
-      int opcode,
-      byte[] body,
-      Map<String, Object> overrides) {
+  private static void delegateLiveTrade(P12WaveStateDao stateDao, int characterId, String actorName,
+      int opcode, byte[] body, Map<String, Object> overrides) {
     var service = tradeService(stateDao.database());
     try {
       dispatchLiveTradeOp(service, characterId, actorName, opcode, body, overrides);
     } catch (Exception failure) {
-      log.warn("[trade] live op=0x{} char={} rejected: {}", Integer.toHexString(opcode), characterId, failure.getMessage());
+      log.warn("[trade] live op=0x{} char={} rejected: {}", Integer.toHexString(opcode), characterId,
+          failure.getMessage());
       overrides.put("Result", 1);
     }
   }
 
-  private static void dispatchLiveTradeOp(
-      org.jfzr.economy.TradeTransactionService service,
-      int characterId,
-      String actorName,
-      int opcode,
-      byte[] body,
-      Map<String, Object> overrides)
+  private static void dispatchLiveTradeOp(org.jfzr.economy.TradeTransactionService service,
+      int characterId, String actorName, int opcode, byte[] body, Map<String, Object> overrides)
       throws Exception {
     if (opcode == OP_TRADE_BEGIN) {
       String target = P12FriendMentorService.tryReadWideStringAt(body, 0);
@@ -432,13 +355,8 @@ public final class P12SocialService {
     handleLiveTradeFinalize(service, characterId, actorName, tradeId, opcode, overrides);
   }
 
-  private static void handleLiveTradeFinalize(
-      org.jfzr.economy.TradeTransactionService service,
-      int characterId,
-      String actorName,
-      String tradeId,
-      int opcode,
-      Map<String, Object> overrides)
+  private static void handleLiveTradeFinalize(org.jfzr.economy.TradeTransactionService service,
+      int characterId, String actorName, String tradeId, int opcode, Map<String, Object> overrides)
       throws Exception {
     if (opcode == OP_TRADE_FIRST_CONFIRM) {
       service.firstConfirm(characterId, tradeId);
@@ -461,9 +379,8 @@ public final class P12SocialService {
     overrides.put("Result", 1);
   }
 
-  private static String resolveActiveLiveTradeId(
-      org.jfzr.economy.TradeTransactionService service, int characterId, String actorName)
-      throws Exception {
+  private static String resolveActiveLiveTradeId(org.jfzr.economy.TradeTransactionService service,
+      int characterId, String actorName) throws Exception {
     var active = service.getActiveTradeForCharacter(characterId);
     if (active != null) {
       return active.tradeId();
@@ -480,12 +397,8 @@ public final class P12SocialService {
     return reader.u32();
   }
 
-  private static void handleTradeBegin(
-      P12WaveStateDao stateDao,
-      int partyId,
-      String actorName,
-      byte[] body,
-      Map<String, Object> overrides) {
+  private static void handleTradeBegin(P12WaveStateDao stateDao, int partyId, String actorName,
+      byte[] body, Map<String, Object> overrides) {
     TradeEscrowState previous = currentTrade(partyId);
     if (previous != null) {
       removeTrade(previous);
@@ -493,9 +406,8 @@ public final class P12SocialService {
     String target = P12FriendMentorService.tryReadWideStringAt(body, 0);
     String safeTarget = target.isEmpty() ? "Partner" : target;
     String tradeId = "tr-" + partyId + "-" + UUID.randomUUID();
-    TradeEscrowState escrow =
-        new TradeEscrowState(
-            tradeId, partyId, 0, safeTarget, 0L, 0L, 0L, 0L, Set.of(), Set.of(), "OPEN");
+    TradeEscrowState escrow = new TradeEscrowState(
+        tradeId, partyId, 0, safeTarget, 0L, 0L, 0L, 0L, Set.of(), Set.of(), "OPEN");
     storeTrade(escrow);
     PENDING_BY_TARGET.put(safeTarget, tradeId);
     persistEscrow(stateDao, escrow);
@@ -503,62 +415,56 @@ public final class P12SocialService {
     overrides.put("Target", safeTarget);
   }
 
-  private static void handleTradeAnswer(
-      P12WaveStateDao stateDao, String tradeId, byte[] body) {
+  private static void handleTradeAnswer(P12WaveStateDao stateDao, String tradeId, byte[] body) {
     int answerResult =
         body != null && body.length >= 4 ? P12FriendMentorService.readIntAt(body, 0) : 0;
     TradeEscrowState[] snapshot = new TradeEscrowState[1];
-    TRADES_BY_ID.computeIfPresent(
-        tradeId,
-        (id, existing) -> {
-          if ("LOCKED".equals(existing.status())) {
-            return existing;
-          }
-          if (answerResult != 0) {
-            removeTradeIndex(existing);
-            snapshot[0] = withStatus(existing, "ROLLED_BACK");
-            return null;
-          }
-          TradeEscrowState opened = withStatus(existing, "OPEN");
-          snapshot[0] = opened;
-          return opened;
-        });
+    TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
+      if ("LOCKED".equals(existing.status())) {
+        return existing;
+      }
+      if (answerResult != 0) {
+        removeTradeIndex(existing);
+        snapshot[0] = withStatus(existing, "ROLLED_BACK");
+        return null;
+      }
+      TradeEscrowState opened = withStatus(existing, "OPEN");
+      snapshot[0] = opened;
+      return opened;
+    });
     if (snapshot[0] != null) {
       persistEscrow(stateDao, snapshot[0]);
     }
   }
 
-  private static void handleTradePutItem(
-      P12WaveStateDao stateDao, int partyId, String tradeId, byte[] body, boolean strict,
-      Map<String, Object> overrides) {
+  private static void handleTradePutItem(P12WaveStateDao stateDao, int partyId, String tradeId,
+      byte[] body, boolean strict, Map<String, Object> overrides) {
     long itemUid = readItemUid(stateDao, body, partyId, strict);
     if (itemUid <= 0L) {
       overrides.put("Result", 1);
       return;
     }
     TradeEscrowState[] snapshot = new TradeEscrowState[1];
-    TRADES_BY_ID.computeIfPresent(
-        tradeId,
-        (id, existing) -> {
-          if ("LOCKED".equals(existing.status())) {
-            overrides.put("Result", 1);
-            return existing;
-          }
-          boolean isPartner = existing.partnerId() != 0 && partyId == existing.partnerId();
-          if (isPartner && existing.itemsA().contains(itemUid)) {
-            return existing;
-          }
-          if (!isPartner && existing.itemsB().contains(itemUid)) {
-            return existing;
-          }
-          if (strict) {
-            int quantity = P12FriendMentorService.readIntAt(body, 12);
-            QUANTITIES.computeIfAbsent(id, unused -> new ConcurrentHashMap<>()).put(itemUid, quantity);
-          }
-          TradeEscrowState updated = appendEscrowItem(existing, isPartner, itemUid);
-          snapshot[0] = updated;
-          return updated;
-        });
+    TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
+      if ("LOCKED".equals(existing.status())) {
+        overrides.put("Result", 1);
+        return existing;
+      }
+      boolean isPartner = existing.partnerId() != 0 && partyId == existing.partnerId();
+      if (isPartner && existing.itemsA().contains(itemUid)) {
+        return existing;
+      }
+      if (!isPartner && existing.itemsB().contains(itemUid)) {
+        return existing;
+      }
+      if (strict) {
+        int quantity = P12FriendMentorService.readIntAt(body, 12);
+        QUANTITIES.computeIfAbsent(id, unused -> new ConcurrentHashMap<>()).put(itemUid, quantity);
+      }
+      TradeEscrowState updated = appendEscrowItem(existing, isPartner, itemUid);
+      snapshot[0] = updated;
+      return updated;
+    });
     if (snapshot[0] != null) {
       persistEscrow(stateDao, snapshot[0]);
     }
@@ -577,40 +483,24 @@ public final class P12SocialService {
       updatedA.add(itemUid);
       nextA = Set.copyOf(updatedA);
     }
-    return new TradeEscrowState(
-        existing.tradeId(),
-        existing.initiatorId(),
-        existing.partnerId(),
-        existing.targetName(),
-        existing.gold(),
-        existing.dia(),
-        existing.partnerGold(),
-        existing.partnerDia(),
-        nextA,
-        nextB,
-        "ESCROW");
+    return new TradeEscrowState(existing.tradeId(), existing.initiatorId(), existing.partnerId(),
+        existing.targetName(), existing.gold(), existing.dia(), existing.partnerGold(),
+        existing.partnerDia(), nextA, nextB, "ESCROW");
   }
 
-  private static void handleTradeConfirmOrCancel(
-      P12WaveStateDao stateDao,
-      String actorName,
-      String tradeId,
-      int opcode,
-      int partyId, boolean strict,
-      Map<String, Object> overrides) {
+  private static void handleTradeConfirmOrCancel(P12WaveStateDao stateDao, String actorName,
+      String tradeId, int opcode, int partyId, boolean strict, Map<String, Object> overrides) {
     if (opcode == OP_TRADE_FIRST_CONFIRM) {
       TradeEscrowState[] locked = new TradeEscrowState[1];
-      TRADES_BY_ID.computeIfPresent(
-          tradeId,
-          (id, existing) -> {
-            if (strict && (existing.partnerId() < 1 || "LOCKED".equals(existing.status()))) {
-              overrides.put("Result", 1);
-              return existing;
-            }
-            FIRST_APPROVER.put(id, partyId);
-            locked[0] = withStatus(existing, "LOCKED");
-            return locked[0];
-          });
+      TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
+        if (strict && (existing.partnerId() < 1 || "LOCKED".equals(existing.status()))) {
+          overrides.put("Result", 1);
+          return existing;
+        }
+        FIRST_APPROVER.put(id, partyId);
+        locked[0] = withStatus(existing, "LOCKED");
+        return locked[0];
+      });
       if (locked[0] != null) {
         persistEscrow(stateDao, locked[0]);
       }
@@ -623,53 +513,37 @@ public final class P12SocialService {
     }
     if (opcode == OP_TRADE_CANCEL) {
       TradeEscrowState[] cancelled = new TradeEscrowState[1];
-      TRADES_BY_ID.computeIfPresent(
-          tradeId,
-          (id, existing) -> {
-            boolean conserved =
-                P12EconomyService.verifyUidConservation(
-                    existing.itemsA(), existing.itemsB(), existing.itemsA(), existing.itemsB());
-            removeTradeIndex(existing);
-            cancelled[0] =
-                new TradeEscrowState(
-                    existing.tradeId(),
-                    existing.initiatorId(),
-                    existing.partnerId(),
-                    existing.targetName(),
-                    0L,
-                    0L,
-                    0L,
-                    Set.of(),
-                    Set.of(),
-                    conserved ? "ROLLED_BACK" : "CONSERVATION_ERROR");
-            return null;
-          });
+      TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
+        boolean conserved = P12EconomyService.verifyUidConservation(
+            existing.itemsA(), existing.itemsB(), existing.itemsA(), existing.itemsB());
+        removeTradeIndex(existing);
+        cancelled[0] = new TradeEscrowState(existing.tradeId(), existing.initiatorId(),
+            existing.partnerId(), existing.targetName(), 0L, 0L, 0L, Set.of(), Set.of(),
+            conserved ? "ROLLED_BACK" : "CONSERVATION_ERROR");
+        return null;
+      });
       if (cancelled[0] != null) {
         persistEscrow(stateDao, cancelled[0]);
       }
     }
   }
 
-  private static void commitAtomicTrade(
-      P12WaveStateDao stateDao,
-      String actorName,
-      String tradeId, int partyId, boolean strict,
-      Map<String, Object> overrides) {
+  private static void commitAtomicTrade(P12WaveStateDao stateDao, String actorName, String tradeId,
+      int partyId, boolean strict, Map<String, Object> overrides) {
     overrides.put("Confirmer", actorName);
     Map<Long, Integer> quantities = QUANTITIES.get(tradeId);
     TradeEscrowState[] beforeSnap = new TradeEscrowState[1];
     TradeEscrowState[] outcome = new TradeEscrowState[1];
     int[] resultCode = {1};
-    TRADES_BY_ID.computeIfPresent(
-        tradeId,
-        (id, existing) -> {
-          Integer first = FIRST_APPROVER.get(id);
-          if (strict && (first == null || first == partyId
+    TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
+      Integer first = FIRST_APPROVER.get(id);
+      if (strict
+          && (first == null || first == partyId
               || partyId != existing.partnerId() && partyId != existing.initiatorId())) {
-            return existing;
-          }
-          return evaluateTradeCommit(existing, beforeSnap, outcome, resultCode);
-        });
+        return existing;
+      }
+      return evaluateTradeCommit(existing, beforeSnap, outcome, resultCode);
+    });
     if (outcome[0] == null) {
       overrides.put("Result", resultCode[0]);
       return;
@@ -678,22 +552,15 @@ public final class P12SocialService {
         quantities == null ? Map.of() : Map.copyOf(quantities));
   }
 
-  private static TradeEscrowState evaluateTradeCommit(
-      TradeEscrowState existing,
-      TradeEscrowState[] beforeSnap,
-      TradeEscrowState[] outcome,
-      int[] resultCode) {
+  private static TradeEscrowState evaluateTradeCommit(TradeEscrowState existing,
+      TradeEscrowState[] beforeSnap, TradeEscrowState[] outcome, int[] resultCode) {
     if (!"LOCKED".equals(existing.status())) {
       return existing;
     }
-    boolean uidConserved =
-        P12EconomyService.verifyUidConservation(
-            existing.itemsA(), existing.itemsB(), existing.itemsB(), existing.itemsA());
-    boolean nonNegative =
-        existing.gold() >= 0L
-            && existing.dia() >= 0L
-            && existing.partnerGold() >= 0L
-            && existing.partnerDia() >= 0L;
+    boolean uidConserved = P12EconomyService.verifyUidConservation(
+        existing.itemsA(), existing.itemsB(), existing.itemsB(), existing.itemsA());
+    boolean nonNegative = existing.gold() >= 0L && existing.dia() >= 0L
+        && existing.partnerGold() >= 0L && existing.partnerDia() >= 0L;
     removeTradeIndex(existing);
     beforeSnap[0] = existing;
     if (!uidConserved || !nonNegative) {
@@ -701,41 +568,22 @@ public final class P12SocialService {
       return null;
     }
     resultCode[0] = 0;
-    outcome[0] =
-        new TradeEscrowState(
-            existing.tradeId(),
-            existing.initiatorId(),
-            existing.partnerId(),
-            existing.targetName(),
-            existing.partnerGold(),
-            existing.partnerDia(),
-            existing.gold(),
-            existing.dia(),
-            existing.itemsB(),
-            existing.itemsA(),
-            "COMMITTED");
+    outcome[0] = new TradeEscrowState(existing.tradeId(), existing.initiatorId(),
+        existing.partnerId(), existing.targetName(), existing.partnerGold(), existing.partnerDia(),
+        existing.gold(), existing.dia(), existing.itemsB(), existing.itemsA(), "COMMITTED");
     return null;
   }
 
-  private static void finalizeTradeCommit(
-      P12WaveStateDao stateDao,
-      TradeEscrowState beforeSnap,
-      TradeEscrowState outcome,
-      int resultCode,
-      Map<String, Object> overrides,
+  private static void finalizeTradeCommit(P12WaveStateDao stateDao, TradeEscrowState beforeSnap,
+      TradeEscrowState outcome, int resultCode, Map<String, Object> overrides,
       Map<Long, Integer> quantities) {
     if (resultCode != 0 || beforeSnap == null) {
       persistEscrow(stateDao, outcome);
       overrides.put("Result", resultCode);
       return;
     }
-    P12StockSaveBridge.Outcome stockOutcome =
-        P12StockSaveBridge.commitBilateralTradeAtomic(
-            stateDao,
-            beforeSnap,
-            outcome,
-            joinUids(outcome.itemsA()),
-            joinUids(outcome.itemsB()), quantities);
+    P12StockSaveBridge.Outcome stockOutcome = P12StockSaveBridge.commitBilateralTradeAtomic(stateDao,
+        beforeSnap, outcome, joinUids(outcome.itemsA()), joinUids(outcome.itemsB()), quantities);
     if (stockOutcome == P12StockSaveBridge.Outcome.REJECTED) {
       persistEscrow(stateDao, withStatus(beforeSnap, "ROLLED_BACK"));
       overrides.put("Result", 1);
@@ -753,12 +601,8 @@ public final class P12SocialService {
     overrides.put("Result", 0);
   }
 
-  private static void handleTradePutGold(
-      P12WaveStateDao stateDao,
-      int partyId,
-      String tradeId,
-      byte[] body,
-      Map<String, Object> overrides) {
+  private static void handleTradePutGold(P12WaveStateDao stateDao, int partyId, String tradeId,
+      byte[] body, Map<String, Object> overrides) {
     int rawGold = body != null && body.length >= 4 ? (int) new PacketReader(body).u32() : 0;
     int rawDia = 0;
     if (body != null && body.length >= 8) {
@@ -775,33 +619,21 @@ public final class P12SocialService {
     long safeGold = rawGold;
     long safeDia = rawDia;
     TradeEscrowState[] snapshot = new TradeEscrowState[1];
-    TRADES_BY_ID.computeIfPresent(
-        tradeId,
-        (id, existing) -> {
-          if ("LOCKED".equals(existing.status())) {
-            overrides.put("Result", 1);
-            return existing;
-          }
-          boolean isPartner = existing.partnerId() != 0 && partyId == existing.partnerId();
-          long nextGoldA = isPartner ? existing.gold() : safeGold;
-          long nextGoldB = isPartner ? safeGold : existing.partnerGold();
-          long nextDiaA = isPartner ? existing.dia() : safeDia;
-          long nextDiaB = isPartner ? safeDia : existing.partnerDia();
-          snapshot[0] =
-              new TradeEscrowState(
-                  existing.tradeId(),
-                  existing.initiatorId(),
-                  existing.partnerId(),
-                  existing.targetName(),
-                  nextGoldA,
-                  nextDiaA,
-                  nextGoldB,
-                  nextDiaB,
-                  existing.itemsA(),
-                  existing.itemsB(),
-                  "ESCROW");
-          return snapshot[0];
-        });
+    TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
+      if ("LOCKED".equals(existing.status())) {
+        overrides.put("Result", 1);
+        return existing;
+      }
+      boolean isPartner = existing.partnerId() != 0 && partyId == existing.partnerId();
+      long nextGoldA = isPartner ? existing.gold() : safeGold;
+      long nextGoldB = isPartner ? safeGold : existing.partnerGold();
+      long nextDiaA = isPartner ? existing.dia() : safeDia;
+      long nextDiaB = isPartner ? safeDia : existing.partnerDia();
+      snapshot[0] = new TradeEscrowState(existing.tradeId(), existing.initiatorId(),
+          existing.partnerId(), existing.targetName(), nextGoldA, nextDiaA, nextGoldB, nextDiaB,
+          existing.itemsA(), existing.itemsB(), "ESCROW");
+      return snapshot[0];
+    });
     if (snapshot[0] != null) {
       persistEscrow(stateDao, snapshot[0]);
     }
@@ -809,21 +641,13 @@ public final class P12SocialService {
     overrides.put("Dia", (int) safeDia);
   }
 
-  private static void handleGuild(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Session clientSession,
-      String systemName,
-      Packet packet,
-      Map<String, Object> overrides) {
+  private static void handleGuild(P12WaveStateDao stateDao, int characterId, Session clientSession,
+      String systemName, Packet packet, Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if ("GuildExpeditionSystem".equals(systemName)
-        || org.jfzr.pvp.GuildExpeditionService.supports(opcode)
-        || opcode == OP_GUILD_COMP_RECORD
-        || opcode == OP_GUILD_STAGE_CLEAR_RANK
-        || opcode == OP_GUILD_WITHDRAW_SIEGE
-        || opcode == OP_GUILD_DISTRIBUTE_DIA
-        || opcode == OP_GUILD_UPDATE_AUTH) {
+        || org.jfzr.pvp.GuildExpeditionService.supports(opcode) || opcode == OP_GUILD_COMP_RECORD
+        || opcode == OP_GUILD_STAGE_CLEAR_RANK || opcode == OP_GUILD_WITHDRAW_SIEGE
+        || opcode == OP_GUILD_DISTRIBUTE_DIA || opcode == OP_GUILD_UPDATE_AUTH) {
       org.jfzr.pvp.GuildExpeditionService.handlePacket(
           stateDao, characterId, clientSession, packet, overrides);
       return;
@@ -839,12 +663,8 @@ public final class P12SocialService {
     overrides.put("TotalPoint", (long) score);
   }
 
-  private static void handlePvp(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Session clientSession,
-      Packet packet,
-      Map<String, Object> overrides) {
+  private static void handlePvp(P12WaveStateDao stateDao, int characterId, Session clientSession,
+      Packet packet, Map<String, Object> overrides) {
     if (org.jfzr.pvp.PvpMatchService.supports(packet.opcode())) {
       org.jfzr.pvp.PvpMatchService.handlePacket(
           stateDao, characterId, clientSession, packet, overrides);
@@ -857,13 +677,8 @@ public final class P12SocialService {
     overrides.put("Result", 1);
   }
 
-  private static void handlePartyAndRaid(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Session clientSession,
-      String systemName,
-      Packet packet,
-      Map<String, Object> overrides) {
+  private static void handlePartyAndRaid(P12WaveStateDao stateDao, int characterId,
+      Session clientSession, String systemName, Packet packet, Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if ("RaidSystem".equals(systemName) && org.jfzr.pvp.RaidInstanceService.supports(opcode)) {
       org.jfzr.pvp.RaidInstanceService.handlePacket(
@@ -876,7 +691,8 @@ public final class P12SocialService {
         org.jfzr.pvp.PartyMiniGameService.handlePacket(
             stateDao, characterId, clientSession, packet, overrides);
       } catch (P12WaveStateDao.BusinessRejectionException rejected) {
-        log.debug("[minigame] op=0x{} char={} rejected: {}", Integer.toHexString(opcode), characterId, rejected.getMessage());
+        log.debug("[minigame] op=0x{} char={} rejected: {}", Integer.toHexString(opcode), characterId,
+            rejected.getMessage());
         overrides.put("Result", 1);
       }
       return;
@@ -895,12 +711,8 @@ public final class P12SocialService {
     }
   }
 
-  private static void handleRank(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Session clientSession,
-      Packet packet,
-      Map<String, Object> overrides) {
+  private static void handleRank(P12WaveStateDao stateDao, int characterId, Session clientSession,
+      Packet packet, Map<String, Object> overrides) {
     if (org.jfzr.pvp.RankingPersistenceService.supports(packet.opcode())) {
       org.jfzr.pvp.RankingPersistenceService.handlePacket(
           stateDao, characterId, clientSession, packet, overrides);
@@ -912,29 +724,14 @@ public final class P12SocialService {
   }
 
   private static TradeEscrowState withStatus(TradeEscrowState source, String newStatus) {
-    return new TradeEscrowState(
-        source.tradeId(),
-        source.initiatorId(),
-        source.partnerId(),
-        source.targetName(),
-        source.gold(),
-        source.dia(),
-        source.partnerGold(),
-        source.partnerDia(),
-        source.itemsA(),
-        source.itemsB(),
-        newStatus);
+    return new TradeEscrowState(source.tradeId(), source.initiatorId(), source.partnerId(),
+        source.targetName(), source.gold(), source.dia(), source.partnerGold(), source.partnerDia(),
+        source.itemsA(), source.itemsB(), newStatus);
   }
 
   private static void persistEscrow(P12WaveStateDao stateDao, TradeEscrowState escrow) {
-    stateDao.upsertTradeEscrow(
-        escrow.tradeId(),
-        escrow.initiatorId(),
-        escrow.partnerId(),
-        escrow.gold(),
-        escrow.partnerGold(),
-        joinUids(escrow.itemsA()),
-        joinUids(escrow.itemsB()),
+    stateDao.upsertTradeEscrow(escrow.tradeId(), escrow.initiatorId(), escrow.partnerId(),
+        escrow.gold(), escrow.partnerGold(), joinUids(escrow.itemsA()), joinUids(escrow.itemsB()),
         escrow.status());
   }
 
@@ -945,7 +742,8 @@ public final class P12SocialService {
     return uids.stream().sorted().map(String::valueOf).collect(Collectors.joining(","));
   }
 
-  private static long readItemUid(P12WaveStateDao stateDao, byte[] body, int characterId, boolean strict) {
+  private static long readItemUid(
+      P12WaveStateDao stateDao, byte[] body, int characterId, boolean strict) {
     if (strict) {
       if (body == null || body.length != 16 || P12FriendMentorService.readIntAt(body, 12) <= 0) {
         return -1;
@@ -969,8 +767,7 @@ public final class P12SocialService {
       if (stockUid > 0L) {
         return stockUid;
       }
-      return (((long) Math.max(1, characterId)) << 32)
-          | (((long) itemTab) << 16)
+      return (((long) Math.max(1, characterId)) << 32) | (((long) itemTab) << 16)
           | Integer.toUnsignedLong(itemSlot);
     }
     if (body.length >= 8) {

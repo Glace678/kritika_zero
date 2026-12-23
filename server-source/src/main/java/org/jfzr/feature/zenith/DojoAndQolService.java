@@ -18,15 +18,17 @@ public final class DojoAndQolService {
 
   public record SalvageDecision(boolean blocked, String reason) {}
 
-  public record LoadoutPreset(int slotIndex, String name, List<Long> equippedItemUids, List<Integer> skillIds) {}
+  public record
+      LoadoutPreset(int slotIndex, String name, List<Long> equippedItemUids, List<Integer> skillIds) {
+  }
 
   public record InstantRestartToken(long tokenId, String stageId, long resetLatencyMicros) {}
 
   public record DojoTelemetry(
       long totalDamage, int hitCount, int superArmorBreaks, double durationSec, double dps) {}
 
-  private static final Set<String> PROTECTED_AFFIXES = Set.of(
-      "BOSS_DAMAGE", "CRIT_DAMAGE_MAX", "COOLDOWN_REDUCTION", "ELEMENTAL_PENETRATION");
+  private static final Set<String> PROTECTED_AFFIXES =
+      Set.of("BOSS_DAMAGE", "CRIT_DAMAGE_MAX", "COOLDOWN_REDUCTION", "ELEMENTAL_PENETRATION");
 
   private final Map<Long, Map<Integer, LoadoutPreset>> presets = new ConcurrentHashMap<>();
   private final AtomicLong restartSeq = new AtomicLong(1L);
@@ -55,11 +57,13 @@ public final class DojoAndQolService {
     return new SalvageDecision(false, "SAFE_TO_SALVAGE");
   }
 
-  public LoadoutPreset savePreset(long characterId, int slotIndex, String name, List<Long> items, List<Integer> skills) {
+  public LoadoutPreset savePreset(
+      long characterId, int slotIndex, String name, List<Long> items, List<Integer> skills) {
     if (slotIndex < 0 || slotIndex >= 8) {
       throw new IllegalArgumentException("Preset slot must be 0..7");
     }
-    LoadoutPreset preset = new LoadoutPreset(slotIndex, name, List.copyOf(items), List.copyOf(skills));
+    LoadoutPreset preset =
+        new LoadoutPreset(slotIndex, name, List.copyOf(items), List.copyOf(skills));
     presets.computeIfAbsent(characterId, k -> new ConcurrentHashMap<>()).put(slotIndex, preset);
     return preset;
   }
@@ -77,12 +81,14 @@ public final class DojoAndQolService {
     return new InstantRestartToken(restartSeq.getAndIncrement(), stageId, elapsedUs);
   }
 
-  public DojoTelemetry aggregateDojo(List<Long> hitDamages, int superArmorBreaks, double durationSec) {
+  public DojoTelemetry aggregateDojo(
+      List<Long> hitDamages, int superArmorBreaks, double durationSec) {
     long total = 0L;
     for (long d : hitDamages) {
       total += Math.max(0L, d);
     }
     double safeSec = Math.max(0.05, durationSec);
-    return new DojoTelemetry(total, hitDamages.size(), Math.max(0, superArmorBreaks), safeSec, total / safeSec);
+    return new DojoTelemetry(
+        total, hitDamages.size(), Math.max(0, superArmorBreaks), safeSec, total / safeSec);
   }
 }

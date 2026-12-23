@@ -21,7 +21,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class ExplorationEffectCatalogService {
-  private static final Pattern EFFECT_REF = Pattern.compile("([A-Za-z0-9_./\\\\-]+\\.effectInfo)", Pattern.CASE_INSENSITIVE);
+  private static final Pattern EFFECT_REF =
+      Pattern.compile("([A-Za-z0-9_./\\\\-]+\\.effectInfo)", Pattern.CASE_INSENSITIVE);
   private static final String FALLBACK_EFFECT = "Effect/Common/Zenith_SafeFallback_Aura.effectInfo";
 
   public record FallbackBinding(String stageFile, String missingRef, String fallbackEffect) {}
@@ -56,7 +57,8 @@ public final class ExplorationEffectCatalogService {
     Path stageRoot = resourceRoot.resolve("Common").resolve("Database").resolve("Stage");
     if (Files.isDirectory(stageRoot)) {
       try (var walk = Files.walk(stageRoot, 3)) {
-        List<Path> xmls = walk.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".xml")).toList();
+        List<Path> xmls =
+            walk.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".xml")).toList();
         for (Path xml : xmls) {
           scannedStages++;
           String content = Files.readString(xml, StandardCharsets.ISO_8859_1);
@@ -73,11 +75,14 @@ public final class ExplorationEffectCatalogService {
       }
     }
     return new ExplorationEffectCatalogService(
-        new CatalogSummary(scannedStages, existingEffects.size(), bindings.size(), List.copyOf(bindings)),
+        new CatalogSummary(
+            scannedStages, existingEffects.size(), bindings.size(), List.copyOf(bindings)),
         fallbackMap);
   }
 
-  public CatalogSummary summary() { return summary; }
+  public CatalogSummary summary() {
+    return summary;
+  }
 
   public String resolveEffectOrFallback(String requestedRef) {
     return fallbackByRef.getOrDefault(requestedRef, requestedRef);

@@ -42,8 +42,10 @@ public final class GuildDao {
     return GuildMembership.reconcile(this, reconcileId);
   }
 
-  public List<GuildDao.Guild> search(String searchKey, int searchIndex, int inputSearchIndex, int localSearchIndex, int searchIndex2) {
-    return GuildDirectory.search(this, searchKey, searchIndex, inputSearchIndex, localSearchIndex, searchIndex2);
+  public List<GuildDao.Guild> search(String searchKey, int searchIndex, int inputSearchIndex,
+      int localSearchIndex, int searchIndex2) {
+    return GuildDirectory.search(
+        this, searchKey, searchIndex, inputSearchIndex, localSearchIndex, searchIndex2);
   }
 
   public List<GuildDao.Member> members(long membersId) {
@@ -62,11 +64,13 @@ public final class GuildDao {
     return GuildDirectory.available(this, availableId, availableKey);
   }
 
-  public GuildDao.Change apply(long applyId, long inputApplyId, String applyKey, String inputApplyKey) {
+  public GuildDao.Change apply(
+      long applyId, long inputApplyId, String applyKey, String inputApplyKey) {
     return GuildMembership.apply(this, applyId, inputApplyId, applyKey, inputApplyKey);
   }
 
-  public GuildDao.Change approve(long approveId, String approveKey, long inputApproveId, boolean enabled) {
+  public GuildDao.Change approve(
+      long approveId, String approveKey, long inputApproveId, boolean enabled) {
     return GuildMembership.approve(this, approveId, approveKey, inputApproveId, enabled);
   }
 
@@ -90,24 +94,32 @@ public final class GuildDao {
     return GuildGovernance.dynamic(this, dynamicId);
   }
 
-  public GuildDao.Change edit(long editId, String editKey, String inputEditKey, String inputKey, String localEditKey, String editKey2) {
-    return GuildGovernance.edit(this, editId, editKey, inputEditKey, inputKey, localEditKey, editKey2);
+  public GuildDao.Change edit(long editId, String editKey, String inputEditKey, String inputKey,
+      String localEditKey, String editKey2) {
+    return GuildGovernance.edit(
+        this, editId, editKey, inputEditKey, inputKey, localEditKey, editKey2);
   }
 
   public long character(String characterKey) {
     return GuildDirectory.character(this, characterKey);
   }
 
-  public GuildDao.Change invite(long inviteId, String inviteKey, String inputInviteKey, String localInviteKey) {
+  public GuildDao.Change invite(
+      long inviteId, String inviteKey, String inputInviteKey, String localInviteKey) {
     return GuildInvitations.invite(this, inviteId, inviteKey, inputInviteKey, localInviteKey);
   }
 
-  public GuildDao.Change acceptInvite(long acceptInviteId, String acceptInviteKey, long inputAcceptInviteId, String inputAcceptInviteKey, long localAcceptInviteId, String localAcceptInviteKey, boolean enabled) {
-    return GuildInvitations.acceptInvite(this, acceptInviteId, acceptInviteKey, inputAcceptInviteId, inputAcceptInviteKey, localAcceptInviteId, localAcceptInviteKey, enabled);
+  public GuildDao.Change acceptInvite(long acceptInviteId, String acceptInviteKey,
+      long inputAcceptInviteId, String inputAcceptInviteKey, long localAcceptInviteId,
+      String localAcceptInviteKey, boolean enabled) {
+    return GuildInvitations.acceptInvite(this, acceptInviteId, acceptInviteKey, inputAcceptInviteId,
+        inputAcceptInviteKey, localAcceptInviteId, localAcceptInviteKey, enabled);
   }
 
-  public GuildDao.Change delegate(long delegateId, String delegateKey, String inputDelegateKey, String localDelegateKey) {
-    return GuildGovernance.delegate(this, delegateId, delegateKey, inputDelegateKey, localDelegateKey);
+  public GuildDao.Change delegate(
+      long delegateId, String delegateKey, String inputDelegateKey, String localDelegateKey) {
+    return GuildGovernance.delegate(
+        this, delegateId, delegateKey, inputDelegateKey, localDelegateKey);
   }
 
   public static record Applicant(
@@ -115,32 +127,12 @@ public final class GuildDao {
 
   public static record Change(int result, GuildDao.Guild guild, long target, boolean changed) {}
 
-  public static record Guild(
-      long oid,
-      String id,
-      String promotion,
-      long master,
-      int level,
-      int capacity,
-      boolean novice,
-      boolean hidden,
-      String noticeTitle,
-      String noticeContent,
-      String noticeWriter,
-      long noticeTime) {}
+  public static record Guild(long oid, String id, String promotion, long master, int level,
+      int capacity, boolean novice, boolean hidden, String noticeTitle, String noticeContent,
+      String noticeWriter, long noticeTime) {}
 
-  public static record Member(
-      long character,
-      long guild,
-      String name,
-      int level,
-      String classCode,
-      String grade,
-      String title,
-      String memo,
-      long joined,
-      long contribution,
-      long coin,
+  public static record Member(long character, long guild, String name, int level, String classCode,
+      String grade, String title, String memo, long joined, long contribution, long coin,
       long oidPlayer) {}
 
   public static record Transition(GuildDao.Guild before, GuildDao.Guild after, boolean changed) {}

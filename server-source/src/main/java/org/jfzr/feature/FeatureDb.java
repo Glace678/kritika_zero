@@ -54,7 +54,8 @@ public final class FeatureDb {
     return this.db;
   }
 
-  public List<FeatureDb.Product> products(String productsKey, String inputProductsKey, boolean enabled, int productsIndex) {
+  public List<FeatureDb.Product> products(
+      String productsKey, String inputProductsKey, boolean enabled, int productsIndex) {
     return CashCatalogQueries.products(this, productsKey, inputProductsKey, enabled, productsIndex);
   }
 
@@ -74,8 +75,10 @@ public final class FeatureDb {
     return CashCatalogQueries.productIds(this);
   }
 
-  public List<FeatureDb.Product> productsByCategoryId(int productsByCategoryIdIndex, int inputProductsByCategoryIdIndex, boolean enabled, int localProductsByCategoryIdIndex) {
-    return CashCatalogQueries.productsByCategoryId(this, productsByCategoryIdIndex, inputProductsByCategoryIdIndex, enabled, localProductsByCategoryIdIndex);
+  public List<FeatureDb.Product> productsByCategoryId(int productsByCategoryIdIndex,
+      int inputProductsByCategoryIdIndex, boolean enabled, int localProductsByCategoryIdIndex) {
+    return CashCatalogQueries.productsByCategoryId(this, productsByCategoryIdIndex,
+        inputProductsByCategoryIdIndex, enabled, localProductsByCategoryIdIndex);
   }
 
   public List<Integer> allCategoryIds() {
@@ -86,8 +89,10 @@ public final class FeatureDb {
     return CashCatalogQueries.countFeatured(this);
   }
 
-  public List<FeatureDb.Product> productsFeatured(int productsFeaturedIndex, int inputProductsFeaturedIndex) {
-    return CashCatalogQueries.productsFeatured(this, productsFeaturedIndex, inputProductsFeaturedIndex);
+  public List<FeatureDb.Product> productsFeatured(
+      int productsFeaturedIndex, int inputProductsFeaturedIndex) {
+    return CashCatalogQueries.productsFeatured(
+        this, productsFeaturedIndex, inputProductsFeaturedIndex);
   }
 
   public List<FeatureDb.Product> productsNew(int productsNewIndex, int inputProductsNewIndex) {
@@ -122,15 +127,20 @@ public final class FeatureDb {
     return InventoryStorageStore.storage(this, storageId, enabled);
   }
 
-  public long addStorage(long addStorageId, long inputAddStorageId, String addStorageKey, String inputAddStorageKey) {
-    return InventoryStorageStore.addStorage(this, addStorageId, inputAddStorageId, addStorageKey, inputAddStorageKey);
+  public long addStorage(
+      long addStorageId, long inputAddStorageId, String addStorageKey, String inputAddStorageKey) {
+    return InventoryStorageStore.addStorage(
+        this, addStorageId, inputAddStorageId, addStorageKey, inputAddStorageKey);
   }
 
-  public long addStorage(long addStorageId, long inputAddStorageId, String addStorageKey, String inputAddStorageKey, String localAddStorageKey, int addStorageIndex) {
-    return InventoryStorageStore.addStorage(this, addStorageId, inputAddStorageId, addStorageKey, inputAddStorageKey, localAddStorageKey, addStorageIndex);
+  public long addStorage(long addStorageId, long inputAddStorageId, String addStorageKey,
+      String inputAddStorageKey, String localAddStorageKey, int addStorageIndex) {
+    return InventoryStorageStore.addStorage(this, addStorageId, inputAddStorageId, addStorageKey,
+        inputAddStorageKey, localAddStorageKey, addStorageIndex);
   }
 
-  int nextSlotIndex(Connection connection, long nextSlotIndexId, String nextSlotIndexKey) throws java.sql.SQLException {
+  int nextSlotIndex(Connection connection, long nextSlotIndexId, String nextSlotIndexKey)
+      throws java.sql.SQLException {
     return InventoryStorageStore.nextSlotIndex(this, connection, nextSlotIndexId, nextSlotIndexKey);
   }
 
@@ -150,8 +160,10 @@ public final class FeatureDb {
     return DailyReviveStore.reviveStone(this, reviveStoneId);
   }
 
-  public long refreshDailyRevive(long refreshDailyReviveId, int refreshDailyReviveIndex, String refreshDailyReviveKey) {
-    return DailyReviveStore.refreshDailyRevive(this, refreshDailyReviveId, refreshDailyReviveIndex, refreshDailyReviveKey);
+  public long refreshDailyRevive(
+      long refreshDailyReviveId, int refreshDailyReviveIndex, String refreshDailyReviveKey) {
+    return DailyReviveStore.refreshDailyRevive(
+        this, refreshDailyReviveId, refreshDailyReviveIndex, refreshDailyReviveKey);
   }
 
   public long dailyRevival(long role, java.time.LocalDateTime stamp) {
@@ -182,7 +194,8 @@ public final class FeatureDb {
     DailyReviveStore.setDailyTime(this, setDailyTimeKey, setDailyTimeId, inputSetDailyTimeKey);
   }
 
-  public void setDailyRevive(long setDailyReviveId, int setDailyReviveIndex, String setDailyReviveKey) {
+  public void setDailyRevive(
+      long setDailyReviveId, int setDailyReviveIndex, String setDailyReviveKey) {
     DailyReviveStore.setDailyRevive(this, setDailyReviveId, setDailyReviveIndex, setDailyReviveKey);
   }
 
@@ -194,8 +207,10 @@ public final class FeatureDb {
     return InventoryBagStore.swapSlots(this, character, tab, sourceSlot, targetSlot);
   }
 
-  public FeatureDb.ClaimTransfer claimToInventory(long claimToInventoryId, long inputItemTabCache, int claimToInventoryIndex) {
-    return InventoryStorageStore.claimToInventory(this, claimToInventoryId, inputItemTabCache, claimToInventoryIndex);
+  public FeatureDb.ClaimTransfer claimToInventory(
+      long claimToInventoryId, long inputItemTabCache, int claimToInventoryIndex) {
+    return InventoryStorageStore.claimToInventory(
+        this, claimToInventoryId, inputItemTabCache, claimToInventoryIndex);
   }
 
   public String itemTab(long itemTabId) {
@@ -214,8 +229,10 @@ public final class FeatureDb {
     return InventoryBagStore.maxStack(this, maxStackId);
   }
 
-  public int addInventory(long addInventoryId, long inputAddInventoryId, String addInventoryKey, int addInventoryIndex) {
-    return InventoryStackWrites.addInventory(this, addInventoryId, inputAddInventoryId, addInventoryKey, addInventoryIndex);
+  public int addInventory(
+      long addInventoryId, long inputAddInventoryId, String addInventoryKey, int addInventoryIndex) {
+    return InventoryStackWrites.addInventory(
+        this, addInventoryId, inputAddInventoryId, addInventoryKey, addInventoryIndex);
   }
 
   public int addInventory(long cid, long row, String item, int count, int requestedTab) {
@@ -246,8 +263,10 @@ public final class FeatureDb {
     ProgressionRewardStore.markReward(this, markRewardId, markRewardIndex);
   }
 
-  public void logPurchase(long logPurchaseId, long inputLogPurchaseId, String logPurchaseKey, int logPurchaseIndex, int inputLogPurchaseIndex, String inputLogPurchaseKey) {
-    CashShopStore.logPurchase(this, logPurchaseId, inputLogPurchaseId, logPurchaseKey, logPurchaseIndex, inputLogPurchaseIndex, inputLogPurchaseKey);
+  public void logPurchase(long logPurchaseId, long inputLogPurchaseId, String logPurchaseKey,
+      int logPurchaseIndex, int inputLogPurchaseIndex, String inputLogPurchaseKey) {
+    CashShopStore.logPurchase(this, logPurchaseId, inputLogPurchaseId, logPurchaseKey,
+        logPurchaseIndex, inputLogPurchaseIndex, inputLogPurchaseKey);
   }
 
   public static record ClaimTransfer(String code, List<FeatureDb.InventoryChange> changes) {
@@ -256,73 +275,25 @@ public final class FeatureDb {
     }
   }
 
-  public static record InvRow(
-      long id,
-      int slot,
-      int tab,
-      long itemRowId,
-      String itemId,
-      int count,
-      boolean equipped,
-      String optionChoice) {}
+  public static record InvRow(long id, int slot, int tab, long itemRowId, String itemId, int count,
+      boolean equipped, String optionChoice) {}
 
   public static record InventoryChange(FeatureDb.InvRow item, int added) {}
 
-  public static record Product(
-      long id,
-      String productId,
-      long itemRowId,
-      String itemId,
-      String category,
-      String subCategory,
-      int price,
-      int onShelf,
-      int limit,
-      int featured,
-      String memo,
-      long oidProduct,
-      String productName,
-      int itemCount,
-      int usableClass,
-      int discountPrice,
-      int categoryId,
-      int expireProduct,
-      int kpointLimit,
-      int accountMaxQuantity,
-      int purchaseInterval,
-      String salePeriodStart,
-      String salePeriodEnd,
-      int isRefundable,
-      int isPresentable,
-      int isCashUsable,
-      int isKPointUsable,
-      int isMileageUsable,
-      int isGoldUsable,
-      int isRelationSortDesc,
-      int productType,
-      int productTag,
-      int limitProductCount,
-      int soldCount,
-      int orderCategory,
-      String limitWeek,
-      String limitTime,
-      int isBuyableVip) {}
+  public static record Product(long id, String productId, long itemRowId, String itemId,
+      String category, String subCategory, int price, int onShelf, int limit, int featured,
+      String memo, long oidProduct, String productName, int itemCount, int usableClass,
+      int discountPrice, int categoryId, int expireProduct, int kpointLimit, int accountMaxQuantity,
+      int purchaseInterval, String salePeriodStart, String salePeriodEnd, int isRefundable,
+      int isPresentable, int isCashUsable, int isKPointUsable, int isMileageUsable, int isGoldUsable,
+      int isRelationSortDesc, int productType, int productTag, int limitProductCount, int soldCount,
+      int orderCategory, String limitWeek, String limitTime, int isBuyableVip) {}
 
-  public static record SlotMove(
-      FeatureDb.InvRow beforeSource,
-      FeatureDb.InvRow beforeTarget,
-      FeatureDb.InvRow source,
-      FeatureDb.InvRow target) {}
+  public static record SlotMove(FeatureDb.InvRow beforeSource, FeatureDb.InvRow beforeTarget,
+      FeatureDb.InvRow source, FeatureDb.InvRow target) {}
 
-  public static record StorageRow(
-      long id,
-      long itemRowId,
-      String itemId,
-      String status,
-      String at,
-      String tab,
-      int slotIndex,
-      int stackCount) {}
+  public static record StorageRow(long id, long itemRowId, String itemId, String status, String at,
+      String tab, int slotIndex, int stackCount) {}
 
   public static record Vip(
       long accountId, long point, int step, String lastDaily, String membershipExpire) {}

@@ -31,36 +31,17 @@ import org.jfzr.world.stage.UniversalStageCatalog;
 public final class StageInfoDao {
   private final Database db;
   private final WaveSpawner.View waveView;
+  private final StageRuleQueries rules;
+  private final StageStartPositions starts;
+  private final StageSpawnQueries spawns;
   private record SectorScope(String stage, String sector) {}
 
   private final Map<SectorScope, StageActionCatalog> actions = new ConcurrentHashMap<>();
   private final Map<SectorScope, List<SdbSectorReader.Pop>> initialLayouts = new ConcurrentHashMap<>();
   private volatile StageExplorationGuard.RouteBook exploration;
-  private volatile Map<String, StartGeometry> startingPositions;
-  private static final String START_GEOMETRY = """
-      SELECT t.Id,t.StartingPosition,t.StartingRectangle,s.SectorCenterPosition
-        FROM StageInfo t LEFT JOIN Sector s
-          ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT) AND s.Id=t.StartingSectorId
-      """;
 
   public String stageByRowId(long inputDb) {
-    try {
-      String text;
-      try (Connection connection = this.db.open();
-          PreparedStatement findStageInfo =
-              connection.prepareStatement("SELECT Id FROM StageInfo WHERE row_id=?"); ) {
-        findStageInfo.setLong(1, inputDb);
-
-        try (ResultSet rows = findStageInfo.executeQuery()) {
-          text = rows.next() ? rows.getString(1) : null;
-        }
-      }
-
-      return text;
-    } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u67e5 StageInfo.row_id=" + inputDb + " \u5931\u8d25", failure);
-    }
+    return rules.stageByRowId(inputDb);
   }
 
   public StageInfoDao(Database inputDb) {
@@ -70,6 +51,9 @@ public final class StageInfoDao {
   public StageInfoDao(Database inputDb, WaveSpawner.View waveView) {
     this.db = inputDb;
     this.waveView = java.util.Objects.requireNonNull(waveView);
+    this.rules = new StageRuleQueries(inputDb);
+    this.starts = new StageStartPositions(inputDb);
+    this.spawns = new StageSpawnQueries(inputDb, waveView, rules);
   }
 
   public UniversalStageCatalog catalog() {
@@ -89,30 +73,10 @@ public final class StageInfoDao {
       var scope = new StageExplorationGuard.Scope(System.getProperty("jfzr.p14.exploration.map", ""),
           System.getProperty("jfzr.p14.exploration.stageSha256", ""),
           Double.parseDouble(System.getProperty("jfzr.p14.exploration.millimetresPerUnit", "")));
-      float[] start = explorationSpawn(readOnly, navigation.stage(), navigation.sector(), scope.map());
+      float[] start = StageStartPositions.explorationSpawn(readOnly, navigation.stage(), navigation.sector(), scope.map());
       exploration = StageExplorationGuard.review(catalog(), navigation, scope, start);
     } catch (IOException | IllegalArgumentException invalid) {
       throw new IllegalStateException("Exploration layout was not admitted", invalid);
-    }
-  }
-
-  private static float[] explorationSpawn(Connection source, String stage, String sector, String map)
-      throws SQLException {
-    String sql = START_GEOMETRY.replace("s.SectorCenterPosition", "s.SectorCenterPosition,s.SectorPath")
-        + " WHERE t.Id=? AND t.StartingSectorId=?";
-    try (var query = source.prepareStatement(sql)) {
-      query.setString(1, stage);
-      query.setString(2, sector);
-      try (var rows = query.executeQuery()) {
-        if (!rows.next() || !map.equals(rows.getString(5))) {
-          throw new IllegalArgumentException("Wrong original SQL entry map");
-        }
-        var geometry = startGeometry(rows);
-        if (rows.next()) {
-          throw new IllegalArgumentException("Ambiguous original SQL entry map");
-        }
-        return decodeStart(stage, geometry);
-      }
     }
   }
 
@@ -282,157 +246,27 @@ public final class StageInfoDao {
   }
 
   public int stageLevel(String stageLevelKey) {
-    if (!(stageLevelKey != null && !stageLevelKey.isBlank())) {
-      return 0;
-    }
-
-    try (Connection connection = this.db.open();
-        PreparedStatement findStageInfo =
-            connection.prepareStatement("SELECT Level FROM StageInfo WHERE Id=?"); ) {
-      int number;
-
-      findStageInfo.setString(1, stageLevelKey);
-
-      try (ResultSet rows = findStageInfo.executeQuery()) {
-        if (!rows.next()) {
-          return 0;
-        }
-
-        String text = rows.getString(1);
-        if (text == null) {
-          return 0;
-        }
-
-        text = text.trim();
-        if (text.isEmpty()) {
-          return 0;
-        }
-
-        try {
-          number = (int) Double.parseDouble(text);
-        } catch (NumberFormatException numberFormatException) {
-          return 0;
-        }
-      }
-
-      return number;
-    } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u67e5 StageInfo.Level \u5931\u8d25: " + stageLevelKey, failure);
-    }
+    return rules.stageLevel(stageLevelKey);
   }
 
   public int effectiveStageLevel(String stage, long character) {
-    String sql =
-        "SELECT Level,IsStageLevelByPlayer,(SELECT level FROM game_character WHERE id=?)"
-            + " FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1";
-    try (var connection = db.open();
-        var statement = connection.prepareStatement(sql)) {
-      statement.setLong(1, character);
-      statement.setString(2, stage);
-      try (var rows = statement.executeQuery()) {
-        if (!rows.next()) {
-          return 0;
-        }
-
-        if (Boolean.parseBoolean(rows.getString(2))) {
-          int actual = rows.getInt(3);
-          if (rows.wasNull() || actual < 1) {
-            throw new IllegalStateException("Stage level requires a selected character");
-          }
-
-          return actual;
-        }
-        String fixed = rows.getString(1);
-        if (fixed == null || fixed.isBlank()) {
-          return 0;
-        }
-
-        try {
-          return (int) Double.parseDouble(fixed.trim());
-        } catch (NumberFormatException invalid) {
-          return 0;
-        }
-      }
-    } catch (SQLException error) {
-      throw new IllegalStateException("Read effective stage level failed", error);
-    }
+    return rules.effectiveStageLevel(stage, character);
   }
 
   public String setting(String key) {
-    String result = optionalSetting(key);
-    if (result == null) {
-      throw new IllegalStateException("Missing gameplay setting: " + key);
-    }
-
-    return result;
+    return rules.setting(key);
   }
 
   public String optionalSetting(String optionalSettingKey) {
-    try (Connection connection = this.db.open();
-        PreparedStatement findGameplaySetting =
-            connection.prepareStatement("SELECT value FROM gameplay_setting WHERE key=?"); ) {
-      findGameplaySetting.setString(1, optionalSettingKey);
-
-      try (ResultSet rows = findGameplaySetting.executeQuery()) {
-        if (rows.next()) {
-          return rows.getString(1);
-        }
-      }
-
-      return null;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Read gameplay setting failed", sqlFailure);
-    }
+    return rules.optionalSetting(optionalSettingKey);
   }
 
   public int frameIndex(String frameIndexKey) {
-    try (Connection connection = this.db.open();
-        PreparedStatement findProtocolFrameBinding =
-            connection.prepareStatement(
-                "SELECT frame_index FROM protocol_frame_binding WHERE key=?"); ) {
-      findProtocolFrameBinding.setString(1, frameIndexKey);
-
-      try (ResultSet rows = findProtocolFrameBinding.executeQuery()) {
-        if (rows.next()) {
-          return rows.getInt(1);
-        }
-      }
-
-      throw new IllegalStateException("Missing protocol frame binding: " + frameIndexKey);
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Read protocol frame binding failed", sqlFailure);
-    }
+    return rules.frameIndex(frameIndexKey);
   }
 
   public int[] sequence(String sequenceKey) {
-    ArrayList<Integer> entries = new ArrayList<>();
-
-    try {
-      int[] numbers;
-      try (Connection connection = this.db.open();
-          PreparedStatement findProtocolFrameSequence =
-              connection.prepareStatement(
-                  "SELECT frame_index FROM protocol_frame_sequence WHERE name=? ORDER BY ordinal"); ) {
-        findProtocolFrameSequence.setString(1, sequenceKey);
-
-        try (ResultSet rows = findProtocolFrameSequence.executeQuery()) {
-          while (rows.next()) {
-            entries.add(rows.getInt(1));
-          }
-        }
-
-        if (entries.isEmpty()) {
-          throw new IllegalStateException("Missing frame sequence: " + sequenceKey);
-        }
-
-        numbers = entries.stream().mapToInt(Integer::intValue).toArray();
-      }
-
-      return numbers;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Read frame sequence failed", failure);
-    }
+    return rules.sequence(sequenceKey);
   }
 
   public StageInfoDao.Destination destination(
@@ -488,446 +322,67 @@ public final class StageInfoDao {
 
   /** Called only after trusted startup import, before live room dispatch. */
   public void preloadStartingPositions(Connection connection) throws SQLException {
-    var stageColumns = java.util.Set.of("StartingPosition", "StartingRectangle", "StartingSectorId");
-    if (!hasColumns(connection, "StageInfo", stageColumns)
-        || !hasColumns(connection, "Sector", java.util.Set.of("SectorCenterPosition"))) {
-      return;
-    }
-    var rowsByStage = new HashMap<String, StartGeometry>();
-    try (var query = connection.createStatement();
-        var rows = query.executeQuery(START_GEOMETRY + " WHERE t.Id IS NOT NULL ORDER BY t.row_id,s.row_id")) {
-      while (rows.next()) {
-        rowsByStage.putIfAbsent(rows.getString(1), startGeometry(rows));
-      }
-    }
-    startingPositions = Map.copyOf(rowsByStage);
-  }
-
-  private static boolean hasTable(Connection connection, String table) throws SQLException {
-    try (var query = connection.prepareStatement(
-        "SELECT 1 FROM sqlite_schema WHERE type IN ('table','view') AND name=? COLLATE NOCASE")) {
-      query.setString(1, table);
-      try (var rows = query.executeQuery()) {
-        return rows.next();
-      }
-    }
-  }
-
-  private static boolean hasColumns(Connection connection, String table, java.util.Set<String> expected)
-      throws SQLException {
-    var known = new java.util.HashSet<String>();
-    String schema = "PRAGMA table_info(" + table + ")";
-    try (var query = connection.createStatement(); var columns = query.executeQuery(schema)) {
-      while (columns.next()) {
-        known.add(columns.getString("name"));
-      }
-    }
-    return known.containsAll(expected);
+    starts.preloadStartingPositions(connection);
   }
 
   public float[] startingPosition(String stage) {
-    var snapshot = startingPositions;
-    if (snapshot != null) {
-      if (stage == null) {
-        return decodeStart(null, null);
-      }
-      return decodeStart(stage, snapshot.get(stage));
-    }
-    String sql = START_GEOMETRY + " WHERE t.Id=? ORDER BY t.row_id,s.row_id LIMIT 1";
-    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
-      query.setString(1, stage);
-      try (var rows = query.executeQuery()) {
-        if (!rows.next()) {
-          return decodeStart(stage, null);
-        }
-        return decodeStart(stage, startGeometry(rows));
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Read configured stage spawn failed: " + stage, failure);
-    }
-  }
-
-  private static StartGeometry startGeometry(ResultSet rows) throws SQLException {
-    return new StartGeometry(rows.getString(2), rows.getString(3), rows.getString(4));
-  }
-
-  private record StartGeometry(String position, String rectangle, String sectorCenter) {}
-
-  private static float[] decodeStart(String stage, StartGeometry row) {
-    if (row == null) {
-      throw new IllegalArgumentException("Unknown stage spawn: " + stage);
-    }
-    double[] point = SdbSectorReader.parseVec(row.position());
-    if (point == null) {
-      double[] box = SdbSectorReader.parseVec(row.rectangle());
-      if (box == null || box.length != 4) {
-        throw new IllegalStateException("Missing configured stage spawn: " + stage);
-      }
-      point = new double[] {(box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0};
-    }
-    double[] center = SdbSectorReader.parseVec(row.sectorCenter());
-    if (point.length != 2 || center == null || center.length != 3) {
-      throw new IllegalStateException("Invalid configured stage spawn: " + stage);
-    }
-    float[] coordinates = new float[] {(float) point[0], (float) center[1], (float) point[1]};
-    for (float coordinate : coordinates) {
-      if (!Float.isFinite(coordinate)) {
-        throw new IllegalStateException("Nonfinite stage spawn: " + stage);
-      }
-    }
-    return coordinates;
+    return starts.startingPosition(stage);
   }
 
   public float[] spawn(StageInfoDao.Destination inputDestination) {
-    var stage = catalog().stage(inputDestination.stageId());
-    if (stage != null) {
-      var sector = stage.sectors().get(inputDestination.sectorId());
-      if (sector == null) {
-        throw new IllegalArgumentException("Unknown portal sector: " + inputDestination);
-      }
-      return StagePortals.spawn(
-          sector, inputDestination.gateId(), Double.parseDouble(setting("warp_spawn_margin")));
-    }
-    try {
-      float[] floatArray;
-      try (Connection connection = this.db.open();
-          PreparedStatement findWarpGate =
-              connection.prepareStatement(
-                  "SELECT g.Position,g.Direction,s.SectorCenterPosition FROM WarpGate g JOIN Sector s ON g._parent_table='Sector' AND g._parent_row_id=CAST(s.row_id AS TEXT) JOIN StageInfo t ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT) WHERE t.Id=? AND s.Id=? AND g.Id=? ORDER BY t.row_id,s.row_id,g.row_id LIMIT 1"); ) {
-        findWarpGate.setString(1, inputDestination.stageId());
-        findWarpGate.setString(2, inputDestination.sectorId());
-        findWarpGate.setString(3, inputDestination.gateId());
-
-        try (ResultSet rows = findWarpGate.executeQuery()) {
-          if (!rows.next()) {
-            throw new IllegalStateException("Missing portal spawn: " + inputDestination);
-          }
-
-          double[] amounts = SdbSectorReader.parseVec(rows.getString(1));
-          double[] currentAmounts = SdbSectorReader.parseVec(rows.getString(2));
-          double[] localAmounts = SdbSectorReader.parseVec(rows.getString(3));
-          if (amounts == null
-              || amounts.length != 2
-              || currentAmounts == null
-              || currentAmounts.length != 3
-              || localAmounts == null
-              || localAmounts.length != 3) {
-            throw new IllegalStateException("Invalid portal geometry: " + inputDestination);
-          }
-
-          double doubleValue = Double.parseDouble(this.setting("warp_spawn_margin"));
-          floatArray =
-              new float[] {
-                (float) (amounts[0] + currentAmounts[0] * doubleValue),
-                (float) localAmounts[1],
-                (float) (amounts[1] + currentAmounts[2] * doubleValue),
-                (float) currentAmounts[0],
-                (float) currentAmounts[2]
-              };
-        }
-      }
-
-      return floatArray;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Read portal geometry failed", failure);
-    }
+    return spawns.spawn(inputDestination);
   }
 
   public StageInfoDao.Segment sectorSegment(
       String sectorSegmentKey, String inputSectorSegmentKey, String localSectorSegmentKey) {
-    try {
-      StageInfoDao.Segment segment;
-      try (Connection connection = this.db.open();
-          PreparedStatement findSectorFrameSegment =
-              connection.prepareStatement(
-                  "SELECT frame_lo,frame_hi FROM sector_frame_segment WHERE stage_id=? AND sector_id=? AND kind=?"); ) {
-        findSectorFrameSegment.setString(1, sectorSegmentKey);
-        findSectorFrameSegment.setString(2, inputSectorSegmentKey);
-        findSectorFrameSegment.setString(3, localSectorSegmentKey);
-
-        try (ResultSet rows = findSectorFrameSegment.executeQuery()) {
-          segment = rows.next() ? new StageInfoDao.Segment(rows.getInt(1), rows.getInt(2)) : null;
-        }
-      }
-
-      return segment;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Read sector frames failed", failure);
-    }
+    return spawns.sectorSegment(sectorSegmentKey, inputSectorSegmentKey, localSectorSegmentKey);
   }
 
   public List<String> baseNpcs(String baseNpcsKey, String inputBaseNpcsKey) {
-    var stage = catalog().stage(baseNpcsKey);
-    if (stage != null) {
-      var area = stage.sectors().get(inputBaseNpcsKey);
-      return area == null ? List.of() : area.initial().stream().map(StageGraph.Population::npc).toList();
-    }
-    try {
-      List entries;
-      try (Connection connection = this.db.open()) {
-        long sectorRowId = SdbSectorReader.sectorRowId(connection, baseNpcsKey, inputBaseNpcsKey);
-        entries =
-            SdbSectorReader.popInfos(connection, sectorRowId).stream()
-                .map(SdbSectorReader.Pop::npcId)
-                .toList();
-      }
-
-      return entries;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Read stage NPCs failed", failure);
-    }
+    return spawns.baseNpcs(baseNpcsKey, inputBaseNpcsKey);
   }
 
   public boolean bossSector(String bossSectorKey, String inputBossSectorKey) {
-    var stage = catalog().stage(bossSectorKey);
-    if (stage != null) {
-      var sector = stage.sectors().get(inputBossSectorKey);
-      return sector != null && sector.boss();
-    }
-    try {
-      boolean enabled;
-      try (Connection connection = this.db.open();
-          PreparedStatement findSector =
-              connection.prepareStatement(
-                  "SELECT s.IsBossSector FROM Sector s JOIN StageInfo t ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT) WHERE t.Id=? AND s.Id=? ORDER BY t.row_id,s.row_id LIMIT 1"); ) {
-        findSector.setString(1, bossSectorKey);
-        findSector.setString(2, inputBossSectorKey);
-
-        try (ResultSet rows = findSector.executeQuery()) {
-          enabled = rows.next() && "true".equalsIgnoreCase(rows.getString(1));
-        }
-      }
-
-      return enabled;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Read sector type failed", failure);
-    }
+    return spawns.bossSector(bossSectorKey, inputBossSectorKey);
   }
 
   // SDB data is imported offline. Per-DAO immutable publication, not a cache of mutable
   // room/character state. Each Database instance gets its own view; failures are not cached.
-  private volatile java.util.Set<String> bossIds;
 
   public boolean bossNpc(String id) {
-    if (id == null) {
-      return false;
-    }
-
-    var ids = bossIds;
-    if (ids == null) {
-      synchronized (this) {
-        if ((ids = bossIds) == null) {
-          var loaded = new java.util.HashSet<String>();
-          try (Connection connection = db.open()) {
-            boolean hasNamed = hasTable(connection, "NamedNpc");
-            String sql = hasNamed
-                ? "SELECT Id FROM Npc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL UNION ALL SELECT Id FROM NamedNpc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL"
-                : "SELECT Id FROM Npc WHERE upper(Rank)='BOSS' AND Id IS NOT NULL";
-            try (PreparedStatement findNpc = connection.prepareStatement(sql);
-                ResultSet rows = findNpc.executeQuery()) {
-              while (rows.next()) {
-                loaded.add(rows.getString(1));
-              }
-            }
-          } catch (SQLException sqlFailure) {
-            throw new IllegalStateException("Read NPC ranks failed", sqlFailure);
-          }
-          bossIds = ids = java.util.Set.copyOf(loaded);
-        }
-      }
-    }
-
-    return ids.contains(id);
+    return spawns.bossNpc(id);
   }
 
   public boolean bossNpc(String bossNpcKey, String inputBossNpcKey, String localBossNpcKey) {
-    var stage = catalog().stage(bossNpcKey);
-    if (stage != null) {
-      var sector = stage.sectors().get(inputBossNpcKey);
-      if (sector == null || !bossNpc(localBossNpcKey)) {
-        return false;
-      }
-      for (var trigger : sector.triggers().values()) {
-        if (localBossNpcKey.equals(trigger.condition().destroyed())
-            && trigger.pools().stream().flatMap(pool -> pool.population().stream())
-                .anyMatch(pop -> bossNpc(pop.npc()))) {
-          return false;
-        }
-      }
-      return true;
-    }
-    if (!this.bossNpc(localBossNpcKey)) {
-      return false;
-    } else {
-      try {
-        boolean enabled;
-        try (Connection connection = this.db.open();
-            PreparedStatement findAdditionalNpcPopInfo =
-                connection.prepareStatement(
-                    "SELECT 1 FROM AdditionalNpcPopInfo i JOIN AdditionalNpcPopInfosType t ON i._parent_table='AdditionalNpcPopInfosType' AND i._parent_row_id=CAST(t.row_id AS TEXT) JOIN Sector s ON t._parent_table='Sector' AND t._parent_row_id=CAST(s.row_id AS TEXT) JOIN StageInfo stage ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(stage.row_id AS TEXT) JOIN PopGroupInfo g ON g._parent_table='AdditionalNpcPopInfo' AND g._parent_row_id=CAST(i.row_id AS TEXT) JOIN PopInfo p ON p._parent_table='PopGroupInfo' AND p._parent_row_id=CAST(g.row_id AS TEXT) WHERE stage.Id=? AND s.Id=? AND i.Condition_DestroyedNpcId=? AND (EXISTS(SELECT 1 FROM Npc n WHERE n.Id=p.NpcId AND upper(n.Rank)='BOSS') OR EXISTS(SELECT 1 FROM NamedNpc n WHERE n.Id=p.NpcId AND upper(n.Rank)='BOSS')) LIMIT 1"); ) {
-          findAdditionalNpcPopInfo.setString(1, bossNpcKey);
-          findAdditionalNpcPopInfo.setString(2, inputBossNpcKey);
-          findAdditionalNpcPopInfo.setString(3, localBossNpcKey);
-
-          try (ResultSet rows = findAdditionalNpcPopInfo.executeQuery()) {
-            enabled = !rows.next();
-          }
-        }
-
-        return enabled;
-      } catch (Exception failure) {
-        throw new IllegalStateException("Read boss phase graph failed", failure);
-      }
-    }
+    return spawns.bossNpc(bossNpcKey, inputBossNpcKey, localBossNpcKey);
   }
 
   public WaveSpawner.WaveGroup waveGroup(String stage, String sector, int group) {
-    return waveGroup(stage, sector, group, 0);
+    return spawns.waveGroup(stage, sector, group);
   }
 
   public WaveSpawner.WaveGroup waveGroup(String stage, String sector, int group, int info) {
-    return waveView.group(stage, sector, group, info);
+    return spawns.waveGroup(stage, sector, group, info);
   }
 
   public String nextStage(String nextStageKey) {
-    if (!(nextStageKey != null && !nextStageKey.isBlank())) {
-      return null;
-    }
-
-    try {
-      String text;
-      try (Connection connection = this.db.open();
-          PreparedStatement findStageInfo =
-              connection.prepareStatement(
-                  "SELECT LinkedStageId FROM StageInfo WHERE Id = ? LIMIT 1"); ) {
-        findStageInfo.setString(1, nextStageKey);
-
-        try (ResultSet rows = findStageInfo.executeQuery()) {
-          if (!rows.next()) {
-            return null;
-          }
-
-          String currentText = rows.getString(1);
-          text = currentText != null && !currentText.isBlank() ? currentText : null;
-        }
-      }
-
-      return text;
-    } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u8bfb StageInfo.LinkedStageId \u5931\u8d25: " + nextStageKey, failure);
-    }
+    return spawns.nextStage(nextStageKey);
   }
 
   public List<String> sectors(String sectorsKey) {
-    var stage = catalog().stage(sectorsKey);
-    if (stage != null) {
-      return List.copyOf(stage.sectors().keySet());
-    }
-    ArrayList<String> entries = new ArrayList<>();
-    if (!(sectorsKey != null && !sectorsKey.isBlank())) {
-      return entries;
-    }
-
-    try {
-      try (Connection connection = this.db.open();
-          PreparedStatement findSector =
-              connection.prepareStatement(
-                  "SELECT s.Id FROM Sector s JOIN StageInfo t ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT) WHERE t.Id=? ORDER BY CAST(s._ordinal AS INTEGER), s.row_id"); ) {
-        findSector.setString(1, sectorsKey);
-
-        try (ResultSet rows = findSector.executeQuery()) {
-          while (rows.next()) {
-            entries.add(rows.getString(1));
-          }
-        }
-      }
-
-      return entries;
-    } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u8bfb\u5173\u5361\u6247\u533a\u5931\u8d25: " + sectorsKey, failure);
-    }
+    return spawns.sectors(sectorsKey);
   }
 
   public String startingSector(String startingSectorKey) {
-    var stage = catalog().stage(startingSectorKey);
-    if (stage != null) {
-      return stage.start();
-    }
-    if (startingSectorKey != null && !startingSectorKey.isBlank()) {
-      try {
-        String text;
-        try (Connection connection = this.db.open();
-            PreparedStatement findStageInfo =
-                connection.prepareStatement(
-                    "SELECT StartingSectorId FROM StageInfo WHERE Id = ? LIMIT 1"); ) {
-          findStageInfo.setString(1, startingSectorKey);
-
-          try (ResultSet rows = findStageInfo.executeQuery()) {
-            text = rows.next() ? rows.getString(1) : null;
-          }
-        }
-
-        return text;
-      } catch (Exception failure) {
-        throw new IllegalStateException(
-            "\u8bfb StageInfo.StartingSectorId \u5931\u8d25: " + startingSectorKey, failure);
-      }
-    } else {
-      return null;
-    }
+    return spawns.startingSector(startingSectorKey);
   }
 
   public String firstPlayableStage() {
-    try {
-      String text;
-      try (Connection connection = this.db.open();
-          PreparedStatement findStageInfo =
-              connection.prepareStatement(
-                  "SELECT Id FROM StageInfo WHERE Id LIKE 'Ep%Stage%' ORDER BY row_id LIMIT 1");
-          ResultSet rows = findStageInfo.executeQuery(); ) {
-        text = rows.next() ? rows.getString(1) : null;
-      }
-
-      return text;
-    } catch (Exception failure) {
-      throw new IllegalStateException("\u8bfb\u9996\u4e2a\u5173\u5361\u5931\u8d25", failure);
-    }
+    return spawns.firstPlayableStage();
   }
 
   public StageInfoDao.Segment frameSegment(String frameSegmentKey, String inputFrameSegmentKey) {
-    if (frameSegmentKey != null && !frameSegmentKey.isBlank() && inputFrameSegmentKey != null) {
-      try {
-        StageInfoDao.Segment segment;
-        try (Connection connection = this.db.open();
-            PreparedStatement findStageFrameSegment =
-                connection.prepareStatement(
-                    "SELECT frame_lo, frame_hi, op_override FROM stage_frame_segment WHERE stage_id = ? AND kind = ?"); ) {
-          findStageFrameSegment.setString(1, frameSegmentKey);
-          findStageFrameSegment.setString(2, inputFrameSegmentKey);
-
-          try (ResultSet rows = findStageFrameSegment.executeQuery()) {
-            segment =
-                rows.next()
-                    ? new StageInfoDao.Segment(
-                        rows.getInt(1), rows.getInt(2), (Integer) rows.getObject(3))
-                    : null;
-          }
-        }
-
-        return segment;
-      } catch (Exception failure) {
-        throw new IllegalStateException(
-            "\u8bfb stage_frame_segment \u5931\u8d25: "
-                + frameSegmentKey
-                + "/"
-                + inputFrameSegmentKey,
-            failure);
-      }
-    } else {
-      return null;
-    }
+    return spawns.frameSegment(frameSegmentKey, inputFrameSegmentKey);
   }
 
   public static record Destination(String stageId, String sectorId, String gateId) {}

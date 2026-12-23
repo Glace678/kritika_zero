@@ -18,13 +18,12 @@ import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamReader;
 
 final class EquipmentDefinitionStatus {
-  static void scaleStatus(
-      Connection connection, int scaleStatusIndex, Map<String, Float> lookup) throws Exception {
+  static void scaleStatus(Connection connection, int scaleStatusIndex, Map<String, Float> lookup)
+      throws Exception {
     HashMap currentLookup = new HashMap();
 
-    try (PreparedStatement findEquipmentLevelStatus =
-        connection.prepareStatement(
-            "SELECT status_key,factor FROM equipment_level_status WHERE level=?")) {
+    try (PreparedStatement findEquipmentLevelStatus = connection.prepareStatement(
+             "SELECT status_key,factor FROM equipment_level_status WHERE level=?")) {
       findEquipmentLevelStatus.setInt(1, scaleStatusIndex);
 
       try (ResultSet rows = findEquipmentLevelStatus.executeQuery()) {
@@ -35,9 +34,8 @@ final class EquipmentDefinitionStatus {
     }
 
     if (!currentLookup.containsKey("AttackPower")) {
-      try (PreparedStatement findItemStatusByLevel =
-          connection.prepareStatement(
-              "SELECT attack_power FROM item_status_by_level WHERE level=?")) {
+      try (PreparedStatement findItemStatusByLevel = connection.prepareStatement(
+               "SELECT attack_power FROM item_status_by_level WHERE level=?")) {
         findItemStatusByLevel.setInt(1, scaleStatusIndex);
 
         try (ResultSet currentRows = findItemStatusByLevel.executeQuery()) {
@@ -54,48 +52,38 @@ final class EquipmentDefinitionStatus {
         entry.setValue((Float) entry.getValue() * floatValue);
       } else {
         EquipmentDao.log.debug(
-            "No level factor for {}; keeping definition value {}",
-            entry.getKey(),
-            entry.getValue());
+            "No level factor for {}; keeping definition value {}", entry.getKey(), entry.getValue());
       }
     }
   }
 
-  static void readInstanceStatus(
-      Connection connection,
-      long instanceStatusId,
-      Map<String, Float> lookup,
-      Map<String, Float> inputLookup,
-      Map<String, Float> localLookup)
+  static void readInstanceStatus(Connection connection, long instanceStatusId,
+      Map<String, Float> lookup, Map<String, Float> inputLookup, Map<String, Float> localLookup)
       throws Exception {
-    try (PreparedStatement findEquipmentInstanceStatus =
-        connection.prepareStatement(
-            "SELECT kind,status_key,value FROM equipment_instance_status WHERE instance_id=? ORDER"
-                + " BY kind,status_key")) {
+    try (PreparedStatement findEquipmentInstanceStatus = connection.prepareStatement(
+             "SELECT kind,status_key,value FROM equipment_instance_status WHERE instance_id=? ORDER"
+             + " BY kind,status_key")) {
       findEquipmentInstanceStatus.setLong(1, instanceStatusId);
 
       try (ResultSet rows = findEquipmentInstanceStatus.executeQuery()) {
         while (rows.next()) {
           String text = rows.getString(1);
 
-          Map currentLookup =
-              switch (text) {
-                case "BASE" ->
-                    throw new IllegalStateException(
-                        "BASE deltas are not a full Apple::Item field; persist the resolved final"
-                            + " value as STATUS for instance "
-                            + instanceStatusId);
-                case "ENHANCE" -> localLookup;
-                default -> lookup;
-              };
+          Map currentLookup = switch (text) {
+            case "BASE" ->
+              throw new IllegalStateException(
+                  "BASE deltas are not a full Apple::Item field; persist the resolved final"
+                  + " value as STATUS for instance " + instanceStatusId);
+            case "ENHANCE" -> localLookup;
+            default -> lookup;
+          };
           currentLookup.put(rows.getString(2), rows.getFloat(3));
         }
       }
     }
   }
 
-  static void mergePairs(
-      Map<String, Float> lookup, String mergePairsKey, String inputMergePairsKey) {
+  static void mergePairs(Map<String, Float> lookup, String mergePairsKey, String inputMergePairsKey) {
     if (mergePairsKey != null && inputMergePairsKey != null) {
       String[] split = mergePairsKey.split("\\|");
       String[] currentSplit = inputMergePairsKey.split("\\|");
@@ -109,7 +97,8 @@ final class EquipmentDefinitionStatus {
     }
   }
 
-  static EquipmentDao.DefinitionStatus readBaseStatus(EquipmentDao owner, String baseStatusKey) throws Exception {
+  static EquipmentDao.DefinitionStatus readBaseStatus(EquipmentDao owner, String baseStatusKey)
+      throws Exception {
     if (!(baseStatusKey != null && !baseStatusKey.isBlank())) {
       return new EquipmentDao.DefinitionStatus("no-base", Map.of());
     }
@@ -143,8 +132,8 @@ final class EquipmentDefinitionStatus {
     }
   }
 
-  static EquipmentDao.DefinitionStatus readXmlStatus(EquipmentDao owner, String xmlStatusKey, String inputXmlStatusKey)
-      throws Exception {
+  static EquipmentDao.DefinitionStatus readXmlStatus(
+      EquipmentDao owner, String xmlStatusKey, String inputXmlStatusKey) throws Exception {
     if (!(xmlStatusKey != null && !xmlStatusKey.isBlank())) {
       return new EquipmentDao.DefinitionStatus("no-xml", Map.of());
     }
@@ -184,8 +173,8 @@ final class EquipmentDefinitionStatus {
 
   static boolean hasTable(Connection connection, String hasTableKey) throws Exception {
     boolean enabled;
-    try (PreparedStatement findSqliteMaster =
-        connection.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")) {
+    try (PreparedStatement findSqliteMaster = connection.prepareStatement(
+             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")) {
       findSqliteMaster.setString(1, hasTableKey);
 
       try (ResultSet rows = findSqliteMaster.executeQuery()) {

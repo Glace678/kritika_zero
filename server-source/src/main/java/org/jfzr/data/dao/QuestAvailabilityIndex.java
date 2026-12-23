@@ -26,7 +26,8 @@ final class QuestAvailabilityIndex {
    * history, active state, current reward cycle and inventory are still live in one write
    * transaction; an index hit is never authority to grant a quest or its rewards.
    */
-  static int registerStageAvailable(QuestRuntimeDao store, long owner, List<String> ids, boolean everywhere) {
+  static int registerStageAvailable(
+      QuestRuntimeDao store, long owner, List<String> ids, boolean everywhere) {
     if (store.availability == null) {
       if (everywhere) {
         throw new IllegalStateException("Whole-stage registration requires an index");
@@ -68,8 +69,7 @@ final class QuestAvailabilityIndex {
         for (AcceptRule rule : pending) {
           collectCandidate(confirmed, liveState, rule);
         }
-        int inserted =
-            confirmed.isEmpty() ? 0 : insertAvailable(currentConnection, owner, confirmed);
+        int inserted = confirmed.isEmpty() ? 0 : insertAvailable(currentConnection, owner, confirmed);
         tx.commit();
         return inserted;
       }
@@ -78,8 +78,8 @@ final class QuestAvailabilityIndex {
     }
   }
 
-  static void collectCandidate(
-      List<AcceptRule> pending, AvailabilityState state, AcceptRule rule) throws Exception {
+  static void collectCandidate(List<AcceptRule> pending, AvailabilityState state, AcceptRule rule)
+      throws Exception {
     if (!state.existing.contains(rule.id()) && state.eligible(rule)) {
       pending.add(rule);
     }
@@ -99,15 +99,12 @@ final class QuestAvailabilityIndex {
 
         values.append("(?,?,").append(i).append(')');
       }
-      try (var insert =
-          connection.prepareStatement(
-              """
+      try (var insert = connection.prepareStatement("""
               INSERT OR IGNORE INTO character_quest(character_id,quest_id,state,source,on_notice,quest_type)
               SELECT ?,d.column1,'AVAILABLE','quest-runtime',0,
                 (SELECT zh FROM quest_category_zh WHERE category=d.column2)
               FROM (VALUES %s) d ORDER BY d.column3
-              """
-                  .formatted(values))) {
+              """.formatted(values))) {
         insert.setLong(1, owner);
         for (int i = 0; i < count; i++) {
           var rule = pending.get(offset + i);
@@ -191,23 +188,20 @@ final class QuestAvailabilityIndex {
       long start = System.nanoTime();
       var rules = new ArrayList<AcceptRule>();
       var listed = new BitSet();
-      try (var currentConnection = db.open();
-          var statement = currentConnection.createStatement()) {
+      try (var currentConnection = db.open(); var statement = currentConnection.createStatement()) {
         var listedIds = new HashSet<String>(4096);
         try (var qRows = statement.executeQuery("SELECT DISTINCT Id FROM Quest")) {
           while (qRows.next()) {
             listedIds.add(qRows.getString(1));
           }
         }
-        try (var rows =
-            statement.executeQuery(
-                "SELECT quest_id,category,level,definition_xml FROM quest_rule_definition ORDER BY"
-                    + " quest_id")) {
+        try (var rows = statement.executeQuery(
+                 "SELECT quest_id,category,level,definition_xml FROM quest_rule_definition ORDER BY"
+                 + " quest_id")) {
           while (rows.next()) {
             String qid = rows.getString(1);
-            var rule =
-                new QuestRulesDao.Rule(
-                    qid, rows.getString(2), rows.getInt(3), QuestRulesDao.parse(rows.getString(4)));
+            var rule = new QuestRulesDao.Rule(
+                qid, rows.getString(2), rows.getInt(3), QuestRulesDao.parse(rows.getString(4)));
             if (listedIds.contains(qid)) {
               listed.set(rules.size());
             }
@@ -216,54 +210,37 @@ final class QuestAvailabilityIndex {
           }
         }
         var result = new AvailabilityIndex(rules, listed);
-        QuestRuntimeDao.log.info(
-            "[phase4] quest index ready rules={} listed={} ns={}",
-            rules.size(),
-            listed.cardinality(),
-            System.nanoTime() - start);
+        QuestRuntimeDao.log.info("[phase4] quest index ready rules={} listed={} ns={}", rules.size(),
+            listed.cardinality(), System.nanoTime() - start);
         return result;
       } catch (Exception incomplete) {
-        QuestRuntimeDao.log.warn(
-            "[phase4] quest index unavailable; using existing registration: {}",
+        QuestRuntimeDao.log.warn("[phase4] quest index unavailable; using existing registration: {}",
             incomplete.toString());
         return null;
       }
     }
   }
 
-  record AcceptRule(
-      String id,
-      String category,
-      Set<String> classes,
-      double min,
-      double max,
-      List<String> all,
-      List<String> any,
-      List<String> exclusiveActive,
-      List<String> exclusiveCompleted,
-      Map<String, String> items,
-      Map<String, String> licenses,
+  record AcceptRule(String id, String category, Set<String> classes, double min, double max,
+      List<String> all, List<String> any, List<String> exclusiveActive,
+      List<String> exclusiveCompleted, Map<String, String> items, Map<String, String> licenses,
       boolean supported) {
     static AcceptRule from(QuestRulesDao.Rule rule) {
       var accept = rule.accept();
       var bounds = QuestRuntimeDao.questLevelBounds(accept.value("Level"));
       boolean validLevel = bounds == null || bounds.length == 2;
-      return new AcceptRule(
-          rule.id(),
-          rule.category(),
-          Set.copyOf(accept.child("Classes").strings()),
+      return new AcceptRule(rule.id(), rule.category(), Set.copyOf(accept.child("Classes").strings()),
           bounds == null || !validLevel ? Double.NEGATIVE_INFINITY : bounds[0],
           bounds == null || !validLevel ? Double.POSITIVE_INFINITY : bounds[1],
-          accept.child("PrecedingQuests").strings(),
-          accept.child("PrecedingQuestsTypeOr").strings(),
+          accept.child("PrecedingQuests").strings(), accept.child("PrecedingQuestsTypeOr").strings(),
           accept.child("InacceptableQuests").strings(),
           accept.child("InacceptableWhenCompleted").strings(),
           java.util.Collections.unmodifiableMap(accept.child("Items").pairs()),
           java.util.Collections.unmodifiableMap(accept.child("Licenses").pairs()),
           validLevel
-              && accept.children().stream()
-                  .noneMatch(
-                      field -> !QuestRuntimeDao.KNOWN_ACCEPT_FIELDS.contains(field.name()) && QuestRuntimeDao.meaningful(field)));
+              && accept.children().stream().noneMatch(field
+                  -> !QuestRuntimeDao.KNOWN_ACCEPT_FIELDS.contains(field.name())
+                      && QuestRuntimeDao.meaningful(field)));
     }
 
     boolean acceptsLevel(int level) {
@@ -308,14 +285,14 @@ final class QuestAvailabilityIndex {
 
     private void loadQuests() throws Exception {
       try (var findCharacterQuestHistory =
-              this.forOwner("SELECT quest_id FROM character_quest_history WHERE character_id=?");
+               this.forOwner("SELECT quest_id FROM character_quest_history WHERE character_id=?");
           var rows = findCharacterQuestHistory.executeQuery()) {
         while (rows.next()) {
           this.history.add(rows.getString(1));
         }
       }
       try (var findCharacterQuest =
-              this.forOwner("SELECT quest_id,state FROM character_quest WHERE character_id=?");
+               this.forOwner("SELECT quest_id,state FROM character_quest WHERE character_id=?");
           var rows = findCharacterQuest.executeQuery()) {
         while (rows.next()) {
           String id = rows.getString(1);
@@ -329,9 +306,7 @@ final class QuestAvailabilityIndex {
     }
 
     private void loadRewards() throws Exception {
-      try (var findCharacterQuestRewardEvent =
-              this.forOwner(
-                  """
+      try (var findCharacterQuestRewardEvent = this.forOwner("""
                   SELECT quest_id,cycle FROM character_quest_reward_event WHERE character_id=? AND event='COMPLETE'
                   """);
           var rows = findCharacterQuestRewardEvent.executeQuery()) {
@@ -344,9 +319,8 @@ final class QuestAvailabilityIndex {
     }
 
     private void loadLicenses() throws Exception {
-      try (var findCharacterStageLicense =
-              this.forOwner(
-                  "SELECT stage_id,difficulty FROM character_stage_license WHERE character_id=?");
+      try (var findCharacterStageLicense = this.forOwner(
+               "SELECT stage_id,difficulty FROM character_stage_license WHERE character_id=?");
           var rows = findCharacterStageLicense.executeQuery()) {
         while (rows.next()) {
           this.licenses.add(new LicenseKey(rows.getString(1), rows.getString(2)));
@@ -359,13 +333,12 @@ final class QuestAvailabilityIndex {
         return false;
       }
 
-      String cycle =
-          switch (rule.category()) {
-            case "DAILY", "LIMIT_DAILY" -> this.day.toString();
-            case "WEEKLY" -> this.day.with(DayOfWeek.MONDAY).toString();
-            case "REPEAT" -> Long.toString(this.cycleCount.getOrDefault(rule.id(), 0L));
-            default -> "once";
-          };
+      String cycle = switch (rule.category()) {
+        case "DAILY", "LIMIT_DAILY" -> this.day.toString();
+        case "WEEKLY" -> this.day.with(DayOfWeek.MONDAY).toString();
+        case "REPEAT" -> Long.toString(this.cycleCount.getOrDefault(rule.id(), 0L));
+        default -> "once";
+      };
       if ("once".equals(cycle) && this.history.contains(rule.id())) {
         return false;
       }
@@ -386,8 +359,8 @@ final class QuestAvailabilityIndex {
         return false;
       }
 
-      if (rule.exclusiveActive().stream()
-          .anyMatch(id -> this.history.contains(id) || this.active.contains(id))) {
+      if (rule.exclusiveActive().stream().anyMatch(
+              id -> this.history.contains(id) || this.active.contains(id))) {
         return false;
       }
 

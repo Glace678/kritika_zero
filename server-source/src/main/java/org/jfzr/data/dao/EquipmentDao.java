@@ -30,10 +30,9 @@ public final class EquipmentDao {
 
   public EquipmentDao(Database inputDb, String text) {
     this.db = inputDb;
-    Path path =
-        text != null && !text.isBlank()
-            ? Path.of(text).toAbsolutePath().normalize()
-            : inputDb.file().getParent().resolve("../../Resource").normalize();
+    Path path = text != null && !text.isBlank()
+        ? Path.of(text).toAbsolutePath().normalize()
+        : inputDb.file().getParent().resolve("../../Resource").normalize();
     this.resourceDatabase = path.resolve("Common/Database");
   }
 
@@ -79,39 +78,37 @@ public final class EquipmentDao {
     return EquipmentLoadoutSnapshot.snapshot(this, snapshotId);
   }
 
-  public Map<String, Float> inventoryBaseStatus(long inventoryBaseStatusId, long inputInventoryBaseStatusId, int inventoryBaseStatusIndex) {
-    return InventoryStatusSource.inventoryBaseStatus(this, inventoryBaseStatusId, inputInventoryBaseStatusId, inventoryBaseStatusIndex);
+  public Map<String, Float> inventoryBaseStatus(
+      long inventoryBaseStatusId, long inputInventoryBaseStatusId, int inventoryBaseStatusIndex) {
+    return InventoryStatusSource.inventoryBaseStatus(
+        this, inventoryBaseStatusId, inputInventoryBaseStatusId, inventoryBaseStatusIndex);
   }
 
-  public List<EquipmentDao.IncreaseStatus> inventoryBaseStatusEntries(long inventoryBaseStatusEntriesId, long inputInventoryBaseStatusEntriesId, int inventoryBaseStatusEntriesIndex) {
-    return InventoryStatusSource.inventoryBaseStatusEntries(this, inventoryBaseStatusEntriesId, inputInventoryBaseStatusEntriesId, inventoryBaseStatusEntriesIndex);
+  public List<EquipmentDao.IncreaseStatus> inventoryBaseStatusEntries(
+      long inventoryBaseStatusEntriesId, long inputInventoryBaseStatusEntriesId,
+      int inventoryBaseStatusEntriesIndex) {
+    return InventoryStatusSource.inventoryBaseStatusEntries(this, inventoryBaseStatusEntriesId,
+        inputInventoryBaseStatusEntriesId, inventoryBaseStatusEntriesIndex);
   }
 
-  public EquipmentDao.InventoryMetadata inventoryMetadata(long inventoryMetadataId, long inputInventoryMetadataId, int inventoryMetadataIndex, int inputInventoryMetadataIndex) {
-    return InventoryStatusSource.inventoryMetadata(this, inventoryMetadataId, inputInventoryMetadataId, inventoryMetadataIndex, inputInventoryMetadataIndex);
+  public EquipmentDao.InventoryMetadata inventoryMetadata(long inventoryMetadataId,
+      long inputInventoryMetadataId, int inventoryMetadataIndex, int inputInventoryMetadataIndex) {
+    return InventoryStatusSource.inventoryMetadata(this, inventoryMetadataId,
+        inputInventoryMetadataId, inventoryMetadataIndex, inputInventoryMetadataIndex);
   }
 
-  public EquipmentDao.InventoryMetadata inventoryMetadata(Connection connection, long inventoryMetadataId, long inputInventoryMetadataId, int inventoryMetadataIndex, int inputInventoryMetadataIndex) {
-    return InventoryStatusSource.inventoryMetadata(this, connection, inventoryMetadataId, inputInventoryMetadataId, inventoryMetadataIndex, inputInventoryMetadataIndex);
+  public EquipmentDao.InventoryMetadata inventoryMetadata(Connection connection,
+      long inventoryMetadataId, long inputInventoryMetadataId, int inventoryMetadataIndex,
+      int inputInventoryMetadataIndex) {
+    return InventoryStatusSource.inventoryMetadata(this, connection, inventoryMetadataId,
+        inputInventoryMetadataId, inventoryMetadataIndex, inputInventoryMetadataIndex);
   }
 
   static record DefinitionStatus(String stamp, Map<String, Float> values) {}
 
-  public static record Detail(
-      long equipId,
-      String itemDefId,
-      String nameKey,
-      String nameCn,
-      String iconPath,
-      String meshPath,
-      Integer itemLevel,
-      String grade,
-      String equipCategory,
-      String equipPart,
-      String dropModelCategory,
-      Double attackPower,
-      Integer uidLo,
-      Integer uidMid,
+  public static record Detail(long equipId, String itemDefId, String nameKey, String nameCn,
+      String iconPath, String meshPath, Integer itemLevel, String grade, String equipCategory,
+      String equipPart, String dropModelCategory, Double attackPower, Integer uidLo, Integer uidMid,
       Integer uidHi) {
     public int[] uid() {
       if (this.itemDefId != null && !this.itemDefId.isBlank()) {

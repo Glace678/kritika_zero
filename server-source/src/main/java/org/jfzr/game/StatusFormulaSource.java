@@ -17,17 +17,17 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 final class StatusFormulaSource {
-  private static final Pattern GROWTH =
-      Pattern.compile(
-          "PlayerStatus\\[\"([A-Za-z0-9_]+)\"\\]\\[\"([A-Za-z0-9_]+)\"\\]\\.(Basis|Increment)"
-              + "\\s*=\\s*([-+]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][-+]?[0-9]+)?)\\s*;");
-  private static final Pattern SETTER =
-      Pattern.compile(
-          "actor:Set(Int64|Int|Float)\\(\\s*\"([^\"]+)\"\\s*,\\s*([-+]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)"
-              + "(?:[eE][-+]?[0-9]+)?)\\s*\\)\\s*;?");
+  private static final Pattern GROWTH = Pattern.compile(
+      "PlayerStatus\\[\"([A-Za-z0-9_]+)\"\\]\\[\"([A-Za-z0-9_]+)\"\\]\\.(Basis|Increment)"
+      + "\\s*=\\s*([-+]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][-+]?[0-9]+)?)\\s*;");
+  private static final Pattern SETTER = Pattern.compile(
+      "actor:Set(Int64|Int|Float)\\(\\s*\"([^\"]+)\"\\s*,\\s*([-+]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)"
+      + "(?:[eE][-+]?[0-9]+)?)\\s*\\)\\s*;?");
   private static final Pattern GROWTH_FIELDS = Pattern.compile("\\.(?:Basis|Increment)\\s*=");
-  private static final Pattern SETTER_CALLS = Pattern.compile("actor:Set(?:Int64|Int|Float)\\(\\s*\"[^\"]+\"\\s*,");
-  private static final Pattern FLOAT_LIST = Pattern.compile("local\\s+hasFloatStatusList\\s*=\\s*\\{([^}]+)}");
+  private static final Pattern SETTER_CALLS =
+      Pattern.compile("actor:Set(?:Int64|Int|Float)\\(\\s*\"[^\"]+\"\\s*,");
+  private static final Pattern FLOAT_LIST =
+      Pattern.compile("local\\s+hasFloatStatusList\\s*=\\s*\\{([^}]+)}");
   private static final Pattern QUOTED = Pattern.compile("\"([^\"]+)\"");
   private final Path root;
   private Formula cached;
@@ -62,7 +62,8 @@ final class StatusFormulaSource {
     return info.lastModifiedTime() + ":" + info.size();
   }
 
-  private static TreeMap<String, TreeMap<String, TreeMap<String, Double>>> readGrowthLiterals(String script) {
+  private static TreeMap<String, TreeMap<String, TreeMap<String, Double>>> readGrowthLiterals(
+      String script) {
     var classes = new TreeMap<String, TreeMap<String, TreeMap<String, Double>>>();
     var literal = GROWTH.matcher(script);
     int parsed = 0;
@@ -86,7 +87,8 @@ final class StatusFormulaSource {
       for (var field : role.getValue().entrySet()) {
         var values = field.getValue();
         if (!values.keySet().containsAll(Set.of("Basis", "Increment"))) {
-          throw new IllegalStateException("Incomplete growth definition: " + role.getKey() + "/" + field.getKey());
+          throw new IllegalStateException(
+              "Incomplete growth definition: " + role.getKey() + "/" + field.getKey());
         }
         stats.put(field.getKey(), new Growth(values.get("Basis"), values.get("Increment")));
       }
@@ -95,7 +97,8 @@ final class StatusFormulaSource {
     return classes;
   }
 
-  private static Map<String, String> deriveStatusTypes(Map<String, Map<String, Growth>> classes, String script) {
+  private static Map<String, String> deriveStatusTypes(
+      Map<String, Map<String, Growth>> classes, String script) {
     var floats = new HashSet<String>();
     var list = FLOAT_LIST.matcher(script);
     if (!list.find()) {
@@ -131,18 +134,17 @@ final class StatusFormulaSource {
   }
 
   private static String functionBody(String functionBodyKey, String inputFunctionBodyKey) {
-    Matcher matcher =
-        Pattern.compile(
-                "(?m)^\\s*function\\s+" + Pattern.quote(inputFunctionBodyKey) + "\\s*\\([^)]*\\)")
-            .matcher(functionBodyKey);
+    Matcher matcher = Pattern
+                          .compile("(?m)^\\s*function\\s+" + Pattern.quote(inputFunctionBodyKey)
+                              + "\\s*\\([^)]*\\)")
+                          .matcher(functionBodyKey);
     if (!matcher.find()) {
       throw new IllegalStateException("Missing formula function: " + inputFunctionBodyKey);
     } else {
       int end = matcher.end();
       Matcher currentMatcher = Pattern.compile("(?m)^\\s*function\\s+").matcher(functionBodyKey);
-      return currentMatcher.find(end)
-          ? functionBodyKey.substring(end, currentMatcher.start())
-          : functionBodyKey.substring(end);
+      return currentMatcher.find(end) ? functionBodyKey.substring(end, currentMatcher.start())
+                                      : functionBodyKey.substring(end);
     }
   }
 
@@ -224,13 +226,8 @@ final class StatusFormulaSource {
     return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(payload));
   }
 
-  static record Formula(
-      Map<String, Map<String, Growth>> classes,
-      Map<String, Double> commonDefaults,
-      Map<String, Double> playerDefaults,
-      Map<String, String> types,
-      String version) {}
+  static record Formula(Map<String, Map<String, Growth>> classes, Map<String, Double> commonDefaults,
+      Map<String, Double> playerDefaults, Map<String, String> types, String version) {}
 
   static record Growth(double basis, double increment) {}
-
 }

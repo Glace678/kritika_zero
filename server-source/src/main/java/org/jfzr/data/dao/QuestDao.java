@@ -52,7 +52,8 @@ public final class QuestDao {
     return QuestProgressStore.stateOf(this, stateOfId, stateOfKey);
   }
 
-  public void upsert(long upsertId, String upsertKey, String inputUpsertKey, Integer number, String localUpsertKey) {
+  public void upsert(
+      long upsertId, String upsertKey, String inputUpsertKey, Integer number, String localUpsertKey) {
     QuestProgressStore.upsert(this, upsertId, upsertKey, inputUpsertKey, number, localUpsertKey);
   }
 
@@ -72,21 +73,26 @@ public final class QuestDao {
     return QuestDefinitionStore.questsPrecedingOf(this, questsPrecedingOfKey);
   }
 
-  public int registerAvailable(long registerAvailableId, int registerAvailableIndex, List<String> entries) {
-    return QuestProgressStore.registerAvailable(this, registerAvailableId, registerAvailableIndex, entries);
+  public int registerAvailable(
+      long registerAvailableId, int registerAvailableIndex, List<String> entries) {
+    return QuestProgressStore.registerAvailable(
+        this, registerAvailableId, registerAvailableIndex, entries);
   }
 
-
-  public boolean markAvailableIfAbsent(long markAvailableIfAbsentId, String markAvailableIfAbsentKey, int markAvailableIfAbsentIndex, String inputMarkAvailableIfAbsentKey) {
-    return QuestProgressStore.markAvailableIfAbsent(this, markAvailableIfAbsentId, markAvailableIfAbsentKey, markAvailableIfAbsentIndex, inputMarkAvailableIfAbsentKey);
+  public boolean markAvailableIfAbsent(long markAvailableIfAbsentId, String markAvailableIfAbsentKey,
+      int markAvailableIfAbsentIndex, String inputMarkAvailableIfAbsentKey) {
+    return QuestProgressStore.markAvailableIfAbsent(this, markAvailableIfAbsentId,
+        markAvailableIfAbsentKey, markAvailableIfAbsentIndex, inputMarkAvailableIfAbsentKey);
   }
 
   public boolean giveUp(long giveUpId, String giveUpKey) {
     return QuestProgressStore.giveUp(this, giveUpId, giveUpKey);
   }
 
-  public void archiveCompleted(long archiveCompletedId, String archiveCompletedKey, String inputArchiveCompletedKey, String localArchiveCompletedKey) {
-    QuestProgressStore.archiveCompleted(this, archiveCompletedId, archiveCompletedKey, inputArchiveCompletedKey, localArchiveCompletedKey);
+  public void archiveCompleted(long archiveCompletedId, String archiveCompletedKey,
+      String inputArchiveCompletedKey, String localArchiveCompletedKey) {
+    QuestProgressStore.archiveCompleted(this, archiveCompletedId, archiveCompletedKey,
+        inputArchiveCompletedKey, localArchiveCompletedKey);
   }
 
   public List<String> completedHistory(long completedHistoryId) {
@@ -126,8 +132,7 @@ public final class QuestDao {
   }
 
   private void ensureSchema() {
-    try (var connection = db.open();
-        var currentStatement = connection.createStatement()) {
+    try (var connection = db.open(); var currentStatement = connection.createStatement()) {
       var fields = questColumns(currentStatement);
       if (fields.contains("on_notice") && fields.contains("notice_order")) {
         return;
@@ -163,8 +168,10 @@ public final class QuestDao {
     return fields;
   }
 
-  public String npcForPopInfo(String npcForPopInfoKey, String inputNpcForPopInfoKey, int npcForPopInfoIndex) {
-    return QuestObjectiveStore.npcForPopInfo(this, npcForPopInfoKey, inputNpcForPopInfoKey, npcForPopInfoIndex);
+  public String npcForPopInfo(
+      String npcForPopInfoKey, String inputNpcForPopInfoKey, int npcForPopInfoIndex) {
+    return QuestObjectiveStore.npcForPopInfo(
+        this, npcForPopInfoKey, inputNpcForPopInfoKey, npcForPopInfoIndex);
   }
 
   public List<QuestDao.Objective> killConditions(QuestDao.Def def) {
@@ -187,8 +194,10 @@ public final class QuestDao {
     QuestHistorySnapshot.replaceNoticeList(this, replaceNoticeListId, entries);
   }
 
-  public boolean recordKill(long recordKillId, String recordKillKey, String inputRecordKillKey, String localRecordKillKey) {
-    return QuestObjectiveStore.recordKill(this, recordKillId, recordKillKey, inputRecordKillKey, localRecordKillKey);
+  public boolean recordKill(
+      long recordKillId, String recordKillKey, String inputRecordKillKey, String localRecordKillKey) {
+    return QuestObjectiveStore.recordKill(
+        this, recordKillId, recordKillKey, inputRecordKillKey, localRecordKillKey);
   }
 
   public boolean submit(long submitId, String submitKey) {
@@ -197,10 +206,7 @@ public final class QuestDao {
 
   public static record AcceptCondition(Integer minLevel, Integer maxLevel, String preceding) {}
 
-  public static record Active(
-      String questId,
-      String state,
-      List<QuestDao.Objective> objectives,
+  public static record Active(String questId, String state, List<QuestDao.Objective> objectives,
       List<QuestDao.StageObjective> stages) {
     public Active(String text, String inputText, List<QuestDao.Objective> objectiveList) {
       this(text, inputText, objectiveList, List.of());
@@ -209,19 +215,11 @@ public final class QuestDao {
 
   public static record Completed(String questId, Instant completedAt) {}
 
-  public static record Def(
-      String questId,
-      String acceptNpc,
-      String completeNpc,
-      String stageIds,
-      long rowId,
-      String category,
-      String minimumDifficulty,
-      String classes) {}
+  public static record Def(String questId, String acceptNpc, String completeNpc, String stageIds,
+      long rowId, String category, String minimumDifficulty, String classes) {}
 
-  public static record Objective(
-      String type, String key, int required, int remaining, String approvedStages,
-      QuestSummonRequirement summon) {
+  public static record Objective(String type, String key, int required, int remaining,
+      String approvedStages, QuestSummonRequirement summon) {
     public Objective(String type, String key, int required, int remaining, String approvedStages) {
       this(type, key, required, remaining, approvedStages, null);
     }
@@ -233,11 +231,8 @@ public final class QuestDao {
 
   public static record Segment(int lo, int hi) {}
 
-  public static record Snapshot(
-      List<QuestDao.Active> active,
-      List<String> notices,
-      List<QuestDao.Completed> completed,
-      String mainQuestId) {
+  public static record Snapshot(List<QuestDao.Active> active, List<String> notices,
+      List<QuestDao.Completed> completed, String mainQuestId) {
     public List<QuestDao.State> states() {
       return this.active.stream()
           .map(inputActive -> new QuestDao.State(inputActive.questId(), inputActive.state()))

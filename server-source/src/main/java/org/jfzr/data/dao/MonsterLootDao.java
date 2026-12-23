@@ -37,15 +37,20 @@ public final class MonsterLootDao {
     return GroundLootCatalog.ground(this, groundId, groundKey, inputGroundKey);
   }
 
-  public List<MonsterLootDao.Ground> death(long deathId, String deathKey, String inputDeathKey, String localDeathKey, String deathKey2, int deathIndex, String deathKey3, float amount, float inputAmount, float localAmount) {
-    return MonsterDropGeneration.death(this, deathId, deathKey, inputDeathKey, localDeathKey, deathKey2, deathIndex, deathKey3, amount, inputAmount, localAmount);
+  public List<MonsterLootDao.Ground> death(long deathId, String deathKey, String inputDeathKey,
+      String localDeathKey, String deathKey2, int deathIndex, String deathKey3, float amount,
+      float inputAmount, float localAmount) {
+    return MonsterDropGeneration.death(this, deathId, deathKey, inputDeathKey, localDeathKey,
+        deathKey2, deathIndex, deathKey3, amount, inputAmount, localAmount);
   }
 
-  public MonsterLootDao.Claim claim(long claimId, String claimKey, String inputClaimKey, int claimIndex) {
+  public MonsterLootDao.Claim claim(
+      long claimId, String claimKey, String inputClaimKey, int claimIndex) {
     return GroundLootClaims.claim(this, claimId, claimKey, inputClaimKey, claimIndex);
   }
 
-  public static QuestRulesDao.Value npcDefinition(Connection connection, String npcDefinitionKey) throws Exception {
+  public static QuestRulesDao.Value npcDefinition(Connection connection, String npcDefinitionKey)
+      throws Exception {
     return GroundLootCatalog.npcDefinition(connection, npcDefinitionKey);
   }
 
@@ -90,10 +95,7 @@ public final class MonsterLootDao {
 
       double low = RewardInputs.number(parts[0], Double.NaN);
       double high = parts.length == 1 ? low : RewardInputs.number(parts[1], Double.NaN);
-      if (!Double.isFinite(low)
-          || !Double.isFinite(high)
-          || low < 0
-          || high < low
+      if (!Double.isFinite(low) || !Double.isFinite(high) || low < 0 || high < low
           || high > 1000000) {
         throw new IllegalArgumentException("Invalid loot bounds");
       }
@@ -103,13 +105,8 @@ public final class MonsterLootDao {
     }
   }
 
-  public static record Claim(
-      int result,
-      boolean replay,
-      MonsterLootDao.Ground ground,
-      List<FeatureDb.InventoryChange> changes,
-      long beforeGold,
-      long afterGold,
+  public static record Claim(int result, boolean replay, MonsterLootDao.Ground ground,
+      List<FeatureDb.InventoryChange> changes, long beforeGold, long afterGold,
       java.util.Set<String> changedQuests) {
     Claim(int result, boolean replay, Ground ground, List<FeatureDb.InventoryChange> changes,
         long beforeGold, long afterGold) {
@@ -117,18 +114,8 @@ public final class MonsterLootDao {
     }
   }
 
-  public static record Ground(
-      long id,
-      long character,
-      String run,
-      String sector,
-      int npcSerial,
-      MonsterLootDao.Item item,
-      float x,
-      float y,
-      float z,
-      int rank,
-      String state) {
+  public static record Ground(long id, long character, String run, String sector, int npcSerial,
+      MonsterLootDao.Item item, float x, float y, float z, int rank, String state) {
     public int serial() {
       if (this.id > 0L && this.id <= 536870911L) {
         return 1610612736 + (int) this.id;
@@ -141,11 +128,7 @@ public final class MonsterLootDao {
   public static record Item(
       String id, int count, long gold, String grade, Map<String, Double> status, int enhanceLevel) {
     public Item(
-        String text,
-        int inputNumber,
-        long identifier,
-        String inputText,
-        Map<String, Double> lookup) {
+        String text, int inputNumber, long identifier, String inputText, Map<String, Double> lookup) {
       this(text, inputNumber, identifier, inputText, lookup, 0);
     }
   }

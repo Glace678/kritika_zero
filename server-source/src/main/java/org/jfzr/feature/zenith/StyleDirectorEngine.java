@@ -15,18 +15,11 @@ public final class StyleDirectorEngine {
 
   public enum SdfShape { CIRCLE, RING, CONE, LINE }
 
-  public record StyleReport(
-      double shannonEntropyBits, double score, StyleRank rank, int distinctSkills) {}
+  public record
+      StyleReport(double shannonEntropyBits, double score, StyleRank rank, int distinctSkills) {}
 
-  public record TelegraphHazard(
-      SdfShape shape,
-      double originX,
-      double originZ,
-      double dirX,
-      double dirZ,
-      double outerRadius,
-      double innerRadius,
-      double halfAngleRad) {}
+  public record TelegraphHazard(SdfShape shape, double originX, double originZ, double dirX,
+      double dirZ, double outerRadius, double innerRadius, double halfAngleRad) {}
 
   public StyleReport evaluateStyle(
       List<Integer> recentSkillIds, int perfectParries, int perfectEvades, int superArmorBreaks) {
@@ -44,8 +37,7 @@ public final class StyleDirectorEngine {
       entropy -= p * (Math.log(p) / Math.log(2.0));
     }
     double diversityScore = entropy * 30.0 + Math.min(20.0, recentSkillIds.size() * 1.5);
-    double bonus = Math.max(0, perfectParries) * 14.0
-        + Math.max(0, perfectEvades) * 10.0
+    double bonus = Math.max(0, perfectParries) * 14.0 + Math.max(0, perfectEvades) * 10.0
         + Math.max(0, superArmorBreaks) * 12.0;
     double spamPenalty = counts.size() == 1 && recentSkillIds.size() >= 3 ? 0.35 : 1.0;
     double score = Math.min(100.0, (diversityScore + bonus) * spamPenalty);
@@ -67,7 +59,8 @@ public final class StyleDirectorEngine {
         double perp = Math.abs(-dx * uz + dz * ux);
         double angle = Math.atan2(perp, along);
         double angDist = dist * Math.sin(Math.max(0.0, angle - h.halfAngleRad()));
-        yield Math.max(dist - h.outerRadius(), angle > h.halfAngleRad() ? angDist : -Math.min(dist, h.outerRadius() - dist));
+        yield Math.max(dist - h.outerRadius(),
+            angle > h.halfAngleRad() ? angDist : -Math.min(dist, h.outerRadius() - dist));
       }
       case LINE -> {
         double dirLen = Math.max(1e-9, Math.hypot(h.dirX(), h.dirZ()));

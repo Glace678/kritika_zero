@@ -32,25 +32,10 @@ public final class DamageFormulaEngine {
     }
   }
 
-  public record Attack(
-      double powerRate,
-      boolean backAttack,
-      boolean guard,
-      String elemental,
-      String physical,
-      boolean superArmor,
-      boolean counter,
-      boolean reduce,
-      boolean postureBroken) {
-    public Attack(
-        double powerRate,
-        boolean backAttack,
-        boolean guard,
-        String elemental,
-        String physical,
-        boolean superArmor,
-        boolean counter,
-        boolean reduce) {
+  public record Attack(double powerRate, boolean backAttack, boolean guard, String elemental,
+      String physical, boolean superArmor, boolean counter, boolean reduce, boolean postureBroken) {
+    public Attack(double powerRate, boolean backAttack, boolean guard, String elemental,
+        String physical, boolean superArmor, boolean counter, boolean reduce) {
       this(powerRate, backAttack, guard, elemental, physical, superArmor, counter, reduce, false);
     }
 
@@ -88,17 +73,14 @@ public final class DamageFormulaEngine {
     this(formulaTables, org.jfzr.balance.SingleplayerBalanceProfile.VANILLA);
   }
 
-  public DamageFormulaEngine(
-      FormulaTables formulaTables,
+  public DamageFormulaEngine(FormulaTables formulaTables,
       org.jfzr.balance.SingleplayerBalanceProfile singleplayerBalanceProfile) {
     this(formulaTables, singleplayerBalanceProfile, false);
   }
 
   /** 新结算按房间绑定，旧构造与关闭单机重平衡的角色不改变既有公式。 */
-  public DamageFormulaEngine(
-      FormulaTables formulaTables,
-      org.jfzr.balance.SingleplayerBalanceProfile balance,
-      boolean useZenith) {
+  public DamageFormulaEngine(FormulaTables formulaTables,
+      org.jfzr.balance.SingleplayerBalanceProfile balance, boolean useZenith) {
     tables = Objects.requireNonNull(formulaTables);
     profile = Objects.requireNonNull(balance);
     zenith = useZenith && profile.active();
@@ -113,8 +95,7 @@ public final class DamageFormulaEngine {
    * commented out. Preserve the native always-contact policy rather than injecting extra misses.
    */
   public double hitChance(Actor actor, Actor inputActor) {
-    double chance =
-        tables.rating("HitRating", (long) actor.get("HitRating", 0), inputActor.level)
+    double chance = tables.rating("HitRating", (long) actor.get("HitRating", 0), inputActor.level)
         - (tables.rating("EvadeRating", (long) inputActor.get("EvadeRating", 0), actor.level)
             + inputActor.get("EvadeRatingProbabilityBonus", 0)
             - actor.get("ReduceDefenderEvadeRatingProbability", 0))
@@ -169,7 +150,8 @@ public final class DamageFormulaEngine {
 
       long enchantLevel = !elemental && inputActor.player ? 0 : (long) actor.get(key, 0);
       double rate = elemental ? Math.min(.1, actor.get("ElementalEnchantDamageBonus", .003)) : .003;
-      damage += Math.max(0, damage * (enchantLevel - (long) inputActor.get("Resist_" + attr, 0)) * rate);
+      damage +=
+          Math.max(0, damage * (enchantLevel - (long) inputActor.get("Resist_" + attr, 0)) * rate);
     }
     return damage;
   }
@@ -195,9 +177,8 @@ public final class DamageFormulaEngine {
     }
 
     if (!target.isEmpty()) {
-      amount =
-          amount * (1 + actor.get("DamagePlusRateTo" + target, 0))
-              + actor.get("DamagePlusTo" + target, 0);
+      amount = amount * (1 + actor.get("DamagePlusRateTo" + target, 0))
+          + actor.get("DamagePlusTo" + target, 0);
     }
 
     amount += (long) actor.get("DamagePlus", 0);
@@ -209,19 +190,16 @@ public final class DamageFormulaEngine {
       amount *= 1 + actor.get("DamagePlusRateForCounter", 0);
     }
 
-    double criticalRate =
-        actor.get("CriticalDamageRate", 1.5)
-            + actor.get("CriticalDamageRatePlusToMonster", 0)
-            + (target.isEmpty() ? 0 : actor.get("CriticalDamageRatePlusTo" + target, 0));
+    double criticalRate = actor.get("CriticalDamageRate", 1.5)
+        + actor.get("CriticalDamageRatePlusToMonster", 0)
+        + (target.isEmpty() ? 0 : actor.get("CriticalDamageRatePlusTo" + target, 0));
     return new AdjustedDamage(amount, criticalRate);
   }
 
   private static AdjustedDamage adjustNpcDamage(
       Actor actor, Actor inputActor, double armor, boolean doom, double amount) {
-    amount *=
-        1
-            - inputActor.get("DamageMinusRate", 0)
-            - (actor.rank.equals("NORMAL") ? inputActor.get("OverPowerPenaltyRate", 0) : 0);
+    amount *= 1 - inputActor.get("DamageMinusRate", 0)
+        - (actor.rank.equals("NORMAL") ? inputActor.get("OverPowerPenaltyRate", 0) : 0);
     String src;
     if (superior(actor.rank)) {
       src = "SuperiorMonster";
@@ -234,15 +212,13 @@ public final class DamageFormulaEngine {
     }
 
     if (!src.isEmpty()) {
-      amount =
-          amount * (1 - inputActor.get("DamageMinusRateFrom" + src, 0))
-              - inputActor.get("DamageMinusFrom" + src, 0);
+      amount = amount * (1 - inputActor.get("DamageMinusRateFrom" + src, 0))
+          - inputActor.get("DamageMinusFrom" + src, 0);
     }
 
     amount -= (long) inputActor.get("DamageMinus", 0) + (doom ? armor * .01 : 0);
-    double criticalRate =
-        actor.get("CriticalDamageRate", 1.5)
-            - inputActor.get("CriticalDamageRateMinusFromMonster", 0);
+    double criticalRate = actor.get("CriticalDamageRate", 1.5)
+        - inputActor.get("CriticalDamageRateMinusFromMonster", 0);
     return new AdjustedDamage(amount, criticalRate);
   }
 
@@ -277,7 +253,7 @@ public final class DamageFormulaEngine {
     }
 
     double armor = Math.max(0, inputActor.get("Armor", 0)),
-        reduction = tables.rating("Armor", armor, actor.level);
+           reduction = tables.rating("Armor", armor, actor.level);
     boolean doom = actor.get("IsDoomDesert", 0) != 0 || inputActor.get("IsDoomDesert", 0) != 0;
     if (doom) {
       reduction = 1 - tables.armorBasis(actor.level) / (armor + tables.armorBasis(actor.level));
@@ -286,25 +262,15 @@ public final class DamageFormulaEngine {
           profile.armorReduction(actor.level, armor, tables.armorBasis(actor.level), reduction);
     }
 
-    double minimumDamageFactor =
-        Math.clamp(
-            .7 + .0002 * actor.get("HitRating", 0) - actor.get("DamageFloatingRange", 0), .1, .95);
-    double base =
-        (1 - reduction)
-            * attack.powerRate
-            * (power + actor.get("TierAttackPower", 0) * actor.get("TierAdjustmentRate", 1));
+    double minimumDamageFactor = Math.clamp(
+        .7 + .0002 * actor.get("HitRating", 0) - actor.get("DamageFloatingRange", 0), .1, .95);
+    double base = (1 - reduction) * attack.powerRate
+        * (power + actor.get("TierAttackPower", 0) * actor.get("TierAdjustmentRate", 1));
     double min = base * minimumDamageFactor, amount = min + (base - min) * draw(spreadDraw);
-    amount =
-        attributes(
-            attributes(amount, actor, inputActor, attack.elemental, true),
-            actor,
-            inputActor,
-            attack.physical,
-            false);
-    AdjustedDamage adjusted =
-        actor.player
-            ? adjustPlayerDamage(actor, inputActor, attack, amount)
-            : adjustNpcDamage(actor, inputActor, armor, doom, amount);
+    amount = attributes(attributes(amount, actor, inputActor, attack.elemental, true), actor,
+        inputActor, attack.physical, false);
+    AdjustedDamage adjusted = actor.player ? adjustPlayerDamage(actor, inputActor, attack, amount)
+                                           : adjustNpcDamage(actor, inputActor, armor, doom, amount);
     amount = adjusted.amount();
     double criticalRate = adjusted.criticalRate();
     if (inputActor.get("PlayerRageModeValue", 0) > 0) {
@@ -319,24 +285,20 @@ public final class DamageFormulaEngine {
   }
 
   /** 与玩家命中结算共享同一阈值与 0..1 夹限；仅用于只读诊断。 */
-  public double ordinaryCriticalChance(Actor actor,Actor inputActor) {
-    return Math.clamp(ordinaryUncappedCriticalChance(actor,inputActor),0d,1d);
+  public double ordinaryCriticalChance(Actor actor, Actor inputActor) {
+    return Math.clamp(ordinaryUncappedCriticalChance(actor, inputActor), 0d, 1d);
   }
 
-  public double ordinaryUncappedCriticalChance(Actor actor,Actor inputActor) {
-    return tables.rating("CriticalRating",(long)actor.get("CriticalRating",0),inputActor.level)
-      - tables.rating("EvadeCriticalRating",(long)inputActor.get("EvadeCriticalRating",0),actor.level)
-      + actor.get("CriticalBonusRate",0);
+  public double ordinaryUncappedCriticalChance(Actor actor, Actor inputActor) {
+    return tables.rating("CriticalRating", (long) actor.get("CriticalRating", 0), inputActor.level)
+        - tables.rating(
+            "EvadeCriticalRating", (long) inputActor.get("EvadeCriticalRating", 0), actor.level)
+        + actor.get("CriticalBonusRate", 0);
   }
 
-  private Damage finishDamage(
-      Actor actor,
-      Actor inputActor,
-      Attack attack,
-      double amount,
-      double criticalRate,
-      double criticalDraw) {
-    double chance = ordinaryCriticalChance(actor,inputActor);
+  private Damage finishDamage(Actor actor, Actor inputActor, Attack attack, double amount,
+      double criticalRate, double criticalDraw) {
+    double chance = ordinaryCriticalChance(actor, inputActor);
     boolean critical = draw(criticalDraw) <= chance;
     // Native GetDamage adds the extra portions, not the product of the full bonuses.
     double effCrit = profile.effectiveCriticalRate(criticalRate);

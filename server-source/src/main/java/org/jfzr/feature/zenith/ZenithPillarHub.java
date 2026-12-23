@@ -41,11 +41,8 @@ public final class ZenithPillarHub {
   private final ReturneeWishlistService returneeWishlist;
   private final StyleDirectorEngine styleDirector = new StyleDirectorEngine();
 
-  private ZenithPillarHub(
-      Path resourceRoot,
-      ExplorationEffectCatalogService explorationCatalog,
-      CrossLevelBalanceEngine crossLevel,
-      BossAvatarEncounterService bossAvatar,
+  private ZenithPillarHub(Path resourceRoot, ExplorationEffectCatalogService explorationCatalog,
+      CrossLevelBalanceEngine crossLevel, BossAvatarEncounterService bossAvatar,
       ReturneeWishlistService returneeWishlist) {
     this.resourceRoot = resourceRoot;
     this.explorationCatalog = explorationCatalog;
@@ -62,24 +59,21 @@ public final class ZenithPillarHub {
     if (Files.isRegularFile(dbDir.resolve("StageCorrectSettingInfo.xml"))) {
       try {
         cl = CrossLevelBalanceEngine.loadFromResourceRoot(resourceRoot);
-      }
-      catch (Exception e) {
+      } catch (Exception e) {
         log.warn("[zenith] CrossLevel load skipped: {}", e.getMessage());
       }
     }
     if (Files.isRegularFile(dbDir.resolve("RoleCombatInfo.xml"))) {
       try {
         ba = BossAvatarEncounterService.loadFromResourceRoot(resourceRoot);
-      }
-      catch (Exception e) {
+      } catch (Exception e) {
         log.warn("[zenith] BossAvatar load skipped: {}", e.getMessage());
       }
     }
     if (Files.isRegularFile(dbDir.resolve("ReturneeInfo.xml"))) {
       try {
         rw = ReturneeWishlistService.loadFromResourceRoot(resourceRoot);
-      }
-      catch (Exception e) {
+      } catch (Exception e) {
         log.warn("[zenith] ReturneeWishlist load skipped: {}", e.getMessage());
       }
     }
@@ -118,36 +112,56 @@ public final class ZenithPillarHub {
       return this.explorationCatalog;
     }
   }
-  public SpatialAoiGrid<Long> aoiGrid() { return aoiGrid; }
-  public EndlessRiftSessionService endlessRift() { return endlessRift; }
-  public TownWeatherClockService townWeather() { return townWeather; }
-  public AltSquadCompanionService altSquad() { return altSquad; }
-  public BuildcraftSynergyService buildcraft() { return buildcraft; }
+  public SpatialAoiGrid<Long> aoiGrid() {
+    return aoiGrid;
+  }
+  public EndlessRiftSessionService endlessRift() {
+    return endlessRift;
+  }
+  public TownWeatherClockService townWeather() {
+    return townWeather;
+  }
+  public AltSquadCompanionService altSquad() {
+    return altSquad;
+  }
+  public BuildcraftSynergyService buildcraft() {
+    return buildcraft;
+  }
   /** 打开机主指定且独立核验的原表攻略目录；中枢不持有玩家收藏或装备。 */
   public static org.jfzr.feature.zenith.guides.StockBuildCatalog openRegisteredBuildBook(
-      Path file,String digest) throws java.io.IOException,java.sql.SQLException {
-    return new org.jfzr.feature.zenith.guides.StockBuildCatalog(file,digest);
+      Path file, String digest) throws java.io.IOException, java.sql.SQLException {
+    return new org.jfzr.feature.zenith.guides.StockBuildCatalog(file, digest);
   }
-  public DojoAndQolService dojoQol() { return dojoQol; }
-  public TimeTravelBlackboxService blackbox() { return blackbox; }
-  public CrossLevelBalanceEngine crossLevel() { return crossLevel; }
-  public BossAvatarEncounterService bossAvatar() { return bossAvatar; }
-  public ReturneeWishlistService returneeWishlist() { return returneeWishlist; }
-  public StyleDirectorEngine styleDirector() { return styleDirector; }
+  public DojoAndQolService dojoQol() {
+    return dojoQol;
+  }
+  public TimeTravelBlackboxService blackbox() {
+    return blackbox;
+  }
+  public CrossLevelBalanceEngine crossLevel() {
+    return crossLevel;
+  }
+  public BossAvatarEncounterService bossAvatar() {
+    return bossAvatar;
+  }
+  public ReturneeWishlistService returneeWishlist() {
+    return returneeWishlist;
+  }
+  public StyleDirectorEngine styleDirector() {
+    return styleDirector;
+  }
 
   public List<Map<String, Object>> pillarStatusRows() {
     TownWeatherClockService.TownAtmosphere atmo = townWeather.sampleAt(System.currentTimeMillis());
     ExplorationEffectCatalogService expCat = this.explorationCatalog;
-    String expDetail = expCat == null
-        ? "indexing_async"
-        : "stages=" + expCat.summary().scannedStages()
-            + ",effects=" + expCat.summary().indexedEffects()
-            + ",missing=" + expCat.summary().missingRefs();
-    String p21Detail = "crossLevel=" + (crossLevel != null)
-        + ",bossAvatar=" + (bossAvatar != null)
+    String expDetail = expCat == null ? "indexing_async"
+                                      : "stages=" + expCat.summary().scannedStages() + ",effects="
+            + expCat.summary().indexedEffects() + ",missing=" + expCat.summary().missingRefs();
+    String p21Detail = "crossLevel=" + (crossLevel != null) + ",bossAvatar=" + (bossAvatar != null)
         + ",returnee=" + (returneeWishlist != null);
     List<Map<String, Object>> rows = new ArrayList<>(23);
-    addRow(rows, "I", "Architecture & Maintainability", "ACTIVE", "ZenithPillarHub wired in GameContext");
+    addRow(rows, "I", "Architecture & Maintainability", "ACTIVE",
+        "ZenithPillarHub wired in GameContext");
     addRow(rows, "II", "Open Boundary & Effect Autofill", "ACTIVE", expDetail);
     addRow(rows, "III", "Sub-second Streaming & Preload", "ACTIVE", "CHD+StagePreloadCache");
     addRow(rows, "IV", "240Hz Curl VFX & Hitstop", "CLIENT_NATIVE", "terrain_sparks.dll + hitstop");

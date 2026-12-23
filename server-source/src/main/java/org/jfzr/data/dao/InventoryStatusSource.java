@@ -18,23 +18,24 @@ import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
 final class InventoryStatusSource {
-  static Map<String, Float> inventoryBaseStatus(EquipmentDao owner,
-      long inventoryBaseStatusId, long inputInventoryBaseStatusId, int inventoryBaseStatusIndex) {
+  static Map<String, Float> inventoryBaseStatus(EquipmentDao owner, long inventoryBaseStatusId,
+      long inputInventoryBaseStatusId, int inventoryBaseStatusIndex) {
     try {
       Map lookup;
       try (Connection connection = owner.db.open();
-          PreparedStatement findCharacterInventory =
-              connection.prepareStatement(
-                  "SELECT i.EquipInfo_BaseStatusId FROM character_inventory v JOIN ItemInfo i ON"
-                      + " i.row_id=v.item_row_id AND i.Id=v.item_id WHERE v.character_id=? AND"
-                      + " v.id=? AND v.tab=?"); ) {
+          PreparedStatement findCharacterInventory = connection.prepareStatement(
+              "SELECT i.EquipInfo_BaseStatusId FROM character_inventory v JOIN ItemInfo i ON"
+              + " i.row_id=v.item_row_id AND i.Id=v.item_id WHERE v.character_id=? AND"
+              + " v.id=? AND v.tab=?");) {
         findCharacterInventory.setLong(1, inventoryBaseStatusId);
         findCharacterInventory.setLong(2, inputInventoryBaseStatusId);
         findCharacterInventory.setInt(3, inventoryBaseStatusIndex);
 
         try (ResultSet rows = findCharacterInventory.executeQuery()) {
-          lookup =
-              rows.next() ? Map.copyOf(EquipmentDefinitionStatus.readBaseStatus(owner, rows.getString(1)).values()) : Map.of();
+          lookup = rows.next()
+              ? Map.copyOf(
+                    EquipmentDefinitionStatus.readBaseStatus(owner, rows.getString(1)).values())
+              : Map.of();
         }
       }
 
@@ -45,15 +46,13 @@ final class InventoryStatusSource {
   }
 
   static List<EquipmentDao.IncreaseStatus> inventoryBaseStatusEntries(EquipmentDao owner,
-      long inventoryBaseStatusEntriesId,
-      long inputInventoryBaseStatusEntriesId,
+      long inventoryBaseStatusEntriesId, long inputInventoryBaseStatusEntriesId,
       int inventoryBaseStatusEntriesIndex) {
     try (Connection connection = owner.db.open();
-        PreparedStatement findCharacterInventory =
-            connection.prepareStatement(
-                "SELECT i.EquipInfo_BaseStatusId FROM character_inventory v JOIN ItemInfo i ON"
-                    + " i.row_id=v.item_row_id AND i.Id=v.item_id WHERE v.character_id=? AND"
-                    + " v.id=? AND v.tab=?"); ) {
+        PreparedStatement findCharacterInventory = connection.prepareStatement(
+            "SELECT i.EquipInfo_BaseStatusId FROM character_inventory v JOIN ItemInfo i ON"
+            + " i.row_id=v.item_row_id AND i.Id=v.item_id WHERE v.character_id=? AND"
+            + " v.id=? AND v.tab=?");) {
       List currentEntries;
 
       findCharacterInventory.setLong(1, inventoryBaseStatusEntriesId);
@@ -98,20 +97,13 @@ final class InventoryStatusSource {
   }
 
   static EquipmentDao.InventoryMetadata inventoryMetadata(EquipmentDao owner,
-      long inventoryMetadataId,
-      long inputInventoryMetadataId,
-      int inventoryMetadataIndex,
+      long inventoryMetadataId, long inputInventoryMetadataId, int inventoryMetadataIndex,
       int inputInventoryMetadataIndex) {
     try {
       EquipmentDao.InventoryMetadata currentInventoryMetadata;
       try (Connection connection = owner.db.open()) {
-        currentInventoryMetadata =
-            inventoryMetadata(owner,
-                connection,
-                inventoryMetadataId,
-                inputInventoryMetadataId,
-                inventoryMetadataIndex,
-                inputInventoryMetadataIndex);
+        currentInventoryMetadata = inventoryMetadata(owner, connection, inventoryMetadataId,
+            inputInventoryMetadataId, inventoryMetadataIndex, inputInventoryMetadataIndex);
       }
 
       return currentInventoryMetadata;
@@ -121,31 +113,25 @@ final class InventoryStatusSource {
     }
   }
 
-  static EquipmentDao.InventoryMetadata inventoryMetadata(EquipmentDao owner,
-      Connection connection,
-      long inventoryMetadataId,
-      long inputInventoryMetadataId,
-      int inventoryMetadataIndex,
+  static EquipmentDao.InventoryMetadata inventoryMetadata(EquipmentDao owner, Connection connection,
+      long inventoryMetadataId, long inputInventoryMetadataId, int inventoryMetadataIndex,
       int inputInventoryMetadataIndex) {
     try {
       Object currentValue;
-      try (PreparedStatement findCharacterInventory =
-          connection.prepareStatement(
-              "SELECT"
-                  + (" v.grade,v.durability,v.item_id,i.ItemLevel,i.EquipInfo_EquipPart,i.src"
-                      + "_file,i.EquipInfo_Status_key,i.EquipInfo_Status_value,d.attack_power,v."
-                      + "enhance_level")
-                  + " FROM character_inventory v LEFT JOIN ItemInfo i ON i.row_id=(SELECT"
-                  + " MIN(j.row_id) FROM ItemInfo j WHERE j.Id=v.item_id) LEFT JOIN item_detail d"
-                  + " ON d.equip_id=i.row_id WHERE v.character_id=? AND v.id=? AND v.tab=? AND"
-                  + " v.equipped=0")) {
+      try (PreparedStatement findCharacterInventory = connection.prepareStatement("SELECT"
+               + (" v.grade,v.durability,v.item_id,i.ItemLevel,i.EquipInfo_EquipPart,i.src"
+                   + "_file,i.EquipInfo_Status_key,i.EquipInfo_Status_value,d.attack_power,v."
+                   + "enhance_level")
+               + " FROM character_inventory v LEFT JOIN ItemInfo i ON i.row_id=(SELECT"
+               + " MIN(j.row_id) FROM ItemInfo j WHERE j.Id=v.item_id) LEFT JOIN item_detail d"
+               + " ON d.equip_id=i.row_id WHERE v.character_id=? AND v.id=? AND v.tab=? AND"
+               + " v.equipped=0")) {
         findCharacterInventory.setLong(1, inventoryMetadataId);
         findCharacterInventory.setLong(2, inputInventoryMetadataId);
         findCharacterInventory.setInt(3, inventoryMetadataIndex);
 
         try (ResultSet rows = findCharacterInventory.executeQuery()) {
-          if (rows.next()
-              && ItemHash.of(rows.getString("item_id")) == inputInventoryMetadataIndex) {
+          if (rows.next() && ItemHash.of(rows.getString("item_id")) == inputInventoryMetadataIndex) {
             return mapInventoryMetadata(owner, connection, inputInventoryMetadataId, rows);
           }
 
@@ -179,12 +165,8 @@ final class InventoryStatusSource {
         }
 
         String value3 = localValue.value("RelativeRate");
-        localEntries.add(
-            new EquipmentDao.IncreaseStatus(
-                localValue.value("Id"),
-                value2,
-                floatValue,
-                value3.isBlank() ? 1.0F : Float.parseFloat(value3)));
+        localEntries.add(new EquipmentDao.IncreaseStatus(localValue.value("Id"), value2, floatValue,
+            value3.isBlank() ? 1.0F : Float.parseFloat(value3)));
       }
     }
 
@@ -196,31 +178,26 @@ final class InventoryStatusSource {
     String currentGrade = rows.getString("grade");
     if (currentGrade != null && !currentGrade.isBlank()) {
       String equipInfoEquipPart = rows.getString("EquipInfo_EquipPart");
-      if (equipInfoEquipPart != null
-          && !equipInfoEquipPart.isBlank()
+      if (equipInfoEquipPart != null && !equipInfoEquipPart.isBlank()
           && !equipInfoEquipPart.equals("NONE")) {
-        TreeMap sortedLookup =
-            new TreeMap<>(
-                EquipmentDefinitionStatus.readXmlStatus(owner, rows.getString("src_file"), rows.getString("item_id")).values());
-        EquipmentDefinitionStatus.mergePairs(
-            sortedLookup,
-            rows.getString("EquipInfo_Status_key"),
+        TreeMap sortedLookup = new TreeMap<>(EquipmentDefinitionStatus
+                .readXmlStatus(owner, rows.getString("src_file"), rows.getString("item_id"))
+                .values());
+        EquipmentDefinitionStatus.mergePairs(sortedLookup, rows.getString("EquipInfo_Status_key"),
             rows.getString("EquipInfo_Status_value"));
         if (sortedLookup.containsKey("AttackPower")
             && rows.getObject("attack_power") instanceof Number number) {
           sortedLookup.put("AttackPower", number.floatValue());
         }
 
-        EquipmentDefinitionStatus.scaleStatus(connection, Math.max(1, rows.getInt("ItemLevel")), sortedLookup);
+        EquipmentDefinitionStatus.scaleStatus(
+            connection, Math.max(1, rows.getInt("ItemLevel")), sortedLookup);
         EquipmentDefinitionStatus.readInstanceStatus(
             connection, inputInventoryMetadataId, sortedLookup, new TreeMap<>(), new TreeMap<>());
         // This locally owned map also feeds the later ED8C metadata rewrite. Keep both
         // projections deterministic without publishing mutable state or making a second copy.
-        return new EquipmentDao.InventoryMetadata(
-            currentGrade,
-            rows.getFloat("durability"),
-            java.util.Collections.unmodifiableMap(sortedLookup),
-            rows.getInt("enhance_level"));
+        return new EquipmentDao.InventoryMetadata(currentGrade, rows.getFloat("durability"),
+            java.util.Collections.unmodifiableMap(sortedLookup), rows.getInt("enhance_level"));
       }
 
       return new EquipmentDao.InventoryMetadata(currentGrade, null, null);
@@ -229,9 +206,8 @@ final class InventoryStatusSource {
     return null;
   }
 
-  static void readBaseStatusEntries(
-      XMLStreamReader reader, String baseStatusKey, Map<String, Float> orderedLookup)
-      throws javax.xml.stream.XMLStreamException {
+  static void readBaseStatusEntries(XMLStreamReader reader, String baseStatusKey,
+      Map<String, Float> orderedLookup) throws javax.xml.stream.XMLStreamException {
     ArrayDeque arrayDeque = new ArrayDeque();
     int number = -1;
     boolean enabled = false;
@@ -243,8 +219,8 @@ final class InventoryStatusSource {
         String localName = reader.getLocalName();
         arrayDeque.addLast(localName);
         if ("item".equals(localName)
-            && "Apple::Sdb::BaseStatusOptionDetail"
-                .equals(reader.getAttributeValue(null, "type"))) {
+            && "Apple::Sdb::BaseStatusOptionDetail".equals(
+                reader.getAttributeValue(null, "type"))) {
           number = arrayDeque.size();
           enabled = false;
         }
@@ -258,9 +234,7 @@ final class InventoryStatusSource {
           currentText = attributeValue;
         }
 
-        if (enabled
-            && "ValueRange".equals(localName)
-            && currentText != null
+        if (enabled && "ValueRange".equals(localName) && currentText != null
             && attributeValue != null) {
           String[] parts = attributeValue.replace("(", "").replace(")", "").split(",");
           if (parts.length == 2 && parts[0].trim().equals(parts[1].trim())) {
@@ -283,9 +257,8 @@ final class InventoryStatusSource {
     }
   }
 
-  static void readEquipmentStatusEntries(
-      XMLStreamReader reader, String inputXmlStatusKey, Map<String, Float> orderedLookup)
-      throws javax.xml.stream.XMLStreamException {
+  static void readEquipmentStatusEntries(XMLStreamReader reader, String inputXmlStatusKey,
+      Map<String, Float> orderedLookup) throws javax.xml.stream.XMLStreamException {
     ArrayDeque arrayDeque = new ArrayDeque();
     int number = -1;
     boolean enabled = false;

@@ -30,8 +30,8 @@ public final class QuestRuntimeDao {
     this.db = db;
     this.availability =
         prewarm && Boolean.parseBoolean(System.getProperty("jfzr.phase4.questIndex", "true"))
-            ? QuestAvailabilityIndex.AvailabilityIndex.load(db)
-            : null;
+        ? QuestAvailabilityIndex.AvailabilityIndex.load(db)
+        : null;
   }
 
   public boolean hasStageIndex() {
@@ -60,22 +60,15 @@ public final class QuestRuntimeDao {
     return QuestAvailabilityIndex.registerStageAvailable(this, owner, ids, everywhere);
   }
 
-  static final Set<String> KNOWN_ACCEPT_FIELDS =
-      Set.of(
-          "Classes",
-          "Level",
-          "Items",
-          "Licenses",
-          "PrecedingQuests",
-          "PrecedingQuestsTypeOr",
-          "InacceptableQuests",
-          "InacceptableWhenCompleted");
+  static final Set<String> KNOWN_ACCEPT_FIELDS = Set.of("Classes", "Level", "Items", "Licenses",
+      "PrecedingQuests", "PrecedingQuestsTypeOr", "InacceptableQuests", "InacceptableWhenCompleted");
 
   public QuestRuntimeDao.Outcome accept(long acceptId, String acceptKey) {
     return QuestActionCoordinator.accept(this, acceptId, acceptKey);
   }
 
-  public QuestRuntimeDao.Outcome complete(long completeId, String completeKey, String inputCompleteKey, boolean enabled) {
+  public QuestRuntimeDao.Outcome complete(
+      long completeId, String completeKey, String inputCompleteKey, boolean enabled) {
     return QuestActionCoordinator.complete(this, completeId, completeKey, inputCompleteKey, enabled);
   }
 
@@ -83,39 +76,51 @@ public final class QuestRuntimeDao {
     return QuestActionCoordinator.refresh(this, refreshId);
   }
 
-  public static Set<String> recordSuccessfulEnhancement(Connection connection, long owner, long item, int oldLevel, int newLevel, List<String> grades) throws SQLException {
-    return QuestStageObjectives.recordSuccessfulEnhancement(connection, owner, item, oldLevel, newLevel, grades);
+  public static Set<String> recordSuccessfulEnhancement(Connection connection, long owner, long item,
+      int oldLevel, int newLevel, List<String> grades) throws SQLException {
+    return QuestStageObjectives.recordSuccessfulEnhancement(
+        connection, owner, item, oldLevel, newLevel, grades);
   }
 
-  public void reconcileStarterTutorial(long character, String quest, String run, String stage, int wireDifficulty) {
+  public void reconcileStarterTutorial(
+      long character, String quest, String run, String stage, int wireDifficulty) {
     QuestStageObjectives.reconcileStarterTutorial(this, character, quest, run, stage, wireDifficulty);
   }
 
-  public void stageEvent(long stageEventId, String stageEventKey, int stageEventIndex, boolean enabled) {
+  public void stageEvent(
+      long stageEventId, String stageEventKey, int stageEventIndex, boolean enabled) {
     QuestStageObjectives.stageEvent(this, stageEventId, stageEventKey, stageEventIndex, enabled);
   }
 
-  public void stageEvent(long stageEventId, String stageEventKey, int stageEventIndex, boolean enabled, String run, org.jfzr.balance.RunMetrics.QuestEvidence evidence) {
-    QuestStageObjectives.stageEvent(this, stageEventId, stageEventKey, stageEventIndex, enabled, run, evidence);
+  public void stageEvent(long stageEventId, String stageEventKey, int stageEventIndex,
+      boolean enabled, String run, org.jfzr.balance.RunMetrics.QuestEvidence evidence) {
+    QuestStageObjectives.stageEvent(
+        this, stageEventId, stageEventKey, stageEventIndex, enabled, run, evidence);
   }
 
   public boolean allowsDifficulty(String allowsDifficultyKey, int allowsDifficultyIndex) {
     return QuestStageObjectives.allowsDifficulty(this, allowsDifficultyKey, allowsDifficultyIndex);
   }
 
-  public static boolean allowsDifficulty(Connection inputConnection, String quest, int wire) throws Exception {
+  public static boolean allowsDifficulty(Connection inputConnection, String quest, int wire)
+      throws Exception {
     return QuestStageObjectives.allowsDifficulty(inputConnection, quest, wire);
   }
 
-  static boolean refresh(Connection inputConnection, long refreshId, QuestRulesDao.Rule inputRule) throws Exception {
+  static boolean refresh(Connection inputConnection, long refreshId, QuestRulesDao.Rule inputRule)
+      throws Exception {
     return QuestActionCoordinator.refresh(inputConnection, refreshId, inputRule);
   }
 
-  static void appendCollectibles(Connection inputConnection, long owner, String run, String sector, String stage, String difficulty, String npc, String rank, List<MonsterLootDao.Item> drops, java.util.random.RandomGenerator rng) throws Exception {
-    QuestCollectionProgress.appendCollectibles(inputConnection, owner, run, sector, stage, difficulty, npc, rank, drops, rng);
+  static void appendCollectibles(Connection inputConnection, long owner, String run, String sector,
+      String stage, String difficulty, String npc, String rank, List<MonsterLootDao.Item> drops,
+      java.util.random.RandomGenerator rng) throws Exception {
+    QuestCollectionProgress.appendCollectibles(
+        inputConnection, owner, run, sector, stage, difficulty, npc, rank, drops, rng);
   }
 
-  static Set<String> refreshInventoryItem(Connection inputConnection, long owner, String id) throws Exception {
+  static Set<String> refreshInventoryItem(Connection inputConnection, long owner, String id)
+      throws Exception {
     return QuestCollectionProgress.refreshInventoryItem(inputConnection, owner, id);
   }
 
@@ -128,16 +133,9 @@ public final class QuestRuntimeDao {
         || !Set.of("", "0", "false", "NONE", "(0, 0)", "(0,0)").contains(inputValue.text());
   }
 
-  public static record Outcome(
-      String code,
-      boolean changed,
-      List<FeatureDb.InventoryChange> items,
-      List<RewardInventory.Removed> removed,
-      CharacterProgressionDao.Change progression,
-      long oldGold,
-      long gold,
-      CharacterPromotionDao.Change promotion,
-      boolean freshCompletionReceipt) {
+  public static record Outcome(String code, boolean changed, List<FeatureDb.InventoryChange> items,
+      List<RewardInventory.Removed> removed, CharacterProgressionDao.Change progression, long oldGold,
+      long gold, CharacterPromotionDao.Change promotion, boolean freshCompletionReceipt) {
     public Outcome(String code, boolean changed, List<FeatureDb.InventoryChange> items,
         List<RewardInventory.Removed> removed, CharacterProgressionDao.Change progression,
         long oldGold, long gold, CharacterPromotionDao.Change promotion) {
@@ -155,15 +153,14 @@ public final class QuestRuntimeDao {
 
   static record Role(int level, String classCode, String categories, long gold) {}
 
-  record QuestGrant(
-      CharacterProgressionDao.Change change,
-      CharacterPromotionDao.Change currentChange,
+  record QuestGrant(CharacterProgressionDao.Change change, CharacterPromotionDao.Change currentChange,
       long currentGold) {}
 
   record QuestCredit(CharacterProgressionDao.Change change, long currentGold) {}
 
-  record QuestDropContext(
-      long owner, String run, String sector, String stage, String npc, String rank) {}
+  record
+      QuestDropContext(long owner, String run, String sector, String stage, String npc, String rank) {
+  }
 
   record QuestPreparation(QuestRuntimeDao.Outcome failure, String selection) {}
 }
