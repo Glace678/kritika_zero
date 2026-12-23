@@ -42,8 +42,7 @@ public final class StageLicenseRulesImporter {
       connection.setAutoCommit(false);
 
       try {
-        var ownedSources = sourcesFor(connection, databaseRoot);
-        int importedCount = refreshChangedLicenseSources(connection, ownedSources, databaseRoot);
+        int importedCount = refreshChangedLicenseSources(connection, databaseRoot);
 
         connection.commit();
         log.info(
@@ -89,8 +88,8 @@ public final class StageLicenseRulesImporter {
     return prior;
   }
 
-  private static int refreshChangedLicenseSources(Connection connection, TreeMap<String, Source> sources,
-      Path root) throws Exception {
+  static int refreshChangedLicenseSources(Connection connection, Path root) throws Exception {
+    var sources = sourcesFor(connection, root);
     var prior = previousStamps(connection);
     var inputs = new ArrayList<Input>(sources.size());
     for (Source source : sources.values()) {
@@ -100,6 +99,7 @@ public final class StageLicenseRulesImporter {
     String sql = "INSERT INTO gameplay_import_state(source,stamp) VALUES(?,?) "
         + "ON CONFLICT(source) DO UPDATE SET stamp=excluded.stamp";
     int changed = 0;
+    var importer = new StampReader();
     try (var update = connection.prepareStatement(sql)) {
       for (int index = 0; index < inputs.size(); index++) {
         Input input = inputs.get(index);
@@ -107,9 +107,10 @@ public final class StageLicenseRulesImporter {
         if (stamps[index].equals(prior.get(key))) {
           continue;
         }
-        StageLicenseDocument.importFile(connection, input.path(), input.owner());
+        // A restore can replace a source after the parallel preflight. Stamp the stream we parse.
+        String imported = importer.importFile(connection, input);
         update.setString(1, key);
-        update.setString(2, stamps[index]);
+        update.setString(2, imported);
         update.executeUpdate();
         changed++;
       }
@@ -217,8 +218,7 @@ public final class StageLicenseRulesImporter {
       }
     }
 
-    String stamp(Path sourcePath, Source source)
-        throws Exception {
+    private void begin(Source source) {
       messageDigest.reset();
 
       for (String stageId : source.stages) {
@@ -230,14 +230,28 @@ public final class StageLicenseRulesImporter {
       }
 
       messageDigest.update((byte) (source.general ? 1 : 0));
-      // Restored resources may keep both size and timestamp. Hash the bytes and their owner set with
-      // a 64 KiB buffer.
+    }
+
+    String stamp(Path sourcePath, Source source) throws Exception {
+      begin(source);
       try (InputStream in = Files.newInputStream(sourcePath)) {
         int read;
         while ((read = in.read(buffer)) != -1) {
           messageDigest.update(buffer, 0, read);
         }
       }
+      return finish(sourcePath);
+    }
+
+    String importFile(Connection connection, Input input) throws Exception {
+      begin(input.owner());
+      try (var document = new java.security.DigestInputStream(Files.newInputStream(input.path()), messageDigest)) {
+        StageLicenseDocument.importStream(connection, document, input.owner());
+      }
+      return finish(input.path());
+    }
+
+    private String finish(Path sourcePath) {
       return sourcePath + ":" + HexFormat.of().formatHex(messageDigest.digest());
     }
   }

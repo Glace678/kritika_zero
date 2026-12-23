@@ -38,6 +38,7 @@ public final class RuleSubtreesRegression {
         """));
     rejected(write(root, "doctype.xml", "<!DOCTYPE root><root/>"));
     rejected(write(root, "truncated.xml", "<root><item type=\"" + TYPE + "\"/>"));
+    StageRuleSourceRace.verify(root);
     System.out.println("rule_subtrees_regression: 3 ordered byte-exact rules and 2 rejection controls");
   }
 

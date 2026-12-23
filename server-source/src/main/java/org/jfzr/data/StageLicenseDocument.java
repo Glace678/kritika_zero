@@ -5,8 +5,6 @@
 package org.jfzr.data;
 
 import java.io.InputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.util.ArrayList;
@@ -19,8 +17,8 @@ import org.jfzr.data.StageLicenseRulesImporter.Source;
 final class StageLicenseDocument {
   private StageLicenseDocument() {}
 
-  static void importFile(
-      Connection connection, Path sourcePath, Source source)
+  static void importStream(
+      Connection connection, InputStream input, Source source)
       throws Exception {
     XMLInputFactory xmlInputFactory = XMLInputFactory.newFactory();
     xmlInputFactory.setProperty("javax.xml.stream.supportDTD", false);
@@ -30,8 +28,7 @@ final class StageLicenseDocument {
           throw new XMLStreamException("External XML references are forbidden");
         });
 
-    try (InputStream input = Files.newInputStream(sourcePath);
-        PreparedStatement insertStageDifficultyRule =
+    try (PreparedStatement insertStageDifficultyRule =
             connection.prepareStatement(
                 "INSERT OR IGNORE INTO stage_difficulty_rule(stage_id,difficulty,rule_value,source)"
                     + " VALUES(?,?,?,?)");
@@ -142,25 +139,24 @@ final class StageLicenseDocument {
       throws Exception {
     if (depth > 32) {
       throw new XMLStreamException("Static license subtree is too deep");
-    } else {
-      String localName = reader.getLocalName();
-      String xmlType = reader.getAttributeValue(null, "type");
-      String xmlValue = reader.getAttributeValue(null, "value");
-      var children = new ArrayList<Element>();
-
-      while (reader.hasNext()) {
-        int nextEvent = reader.next();
-        forbidDtd(nextEvent);
-        if (nextEvent == 1) {
-          children.add(readElement(reader, depth + 1));
-        } else if (nextEvent == 2) {
-          return new Element(
-              localName, xmlType, xmlValue, children);
-        }
-      }
-
-      throw new XMLStreamException("Incomplete static license subtree");
     }
+    String localName = reader.getLocalName();
+    String xmlType = reader.getAttributeValue(null, "type");
+    String xmlValue = reader.getAttributeValue(null, "value");
+    var children = new ArrayList<Element>();
+
+    while (reader.hasNext()) {
+      int nextEvent = reader.next();
+      forbidDtd(nextEvent);
+      if (nextEvent == 1) {
+        children.add(readElement(reader, depth + 1));
+      } else if (nextEvent == 2) {
+        return new Element(
+            localName, xmlType, xmlValue, children);
+      }
+    }
+
+    throw new XMLStreamException("Incomplete static license subtree");
   }
 
   private static void readDefaults(
@@ -196,11 +192,10 @@ final class StageLicenseDocument {
   }
 
   private static String required(Element element, String fieldLabel) {
-    if (element != null && element.value != null) {
-      return element.value;
-    } else {
+    if (element == null || element.value == null) {
       throw new IllegalArgumentException("Missing static " + fieldLabel);
     }
+    return element.value;
   }
 
   private static void forbidDtd(int xmlEvent) throws XMLStreamException {
@@ -291,34 +286,35 @@ final class StageLicenseDocument {
       List<Rule> stageRules,
       List<Reward> questRewards)
       throws Exception {
-    if (recordId != null && !recordId.isBlank()) {
-      if (!useDefaults && source.stages.contains(recordId)) {
-        for (Rule currentRule : stageRules) {
-          if (currentRule.difficulty.isEmpty()) {
-            throw new IllegalArgumentException("Empty stage difficulty for " + recordId);
-          }
-
-          records.setString(1, recordId);
-          records.setString(2, currentRule.difficulty);
-          records.setString(3, currentRule.raw);
-          records.setString(4, source.relative);
-          records.addBatch();
+    if (recordId == null || recordId.isBlank()) {
+      return;
+    }
+    if (!useDefaults && source.stages.contains(recordId)) {
+      for (Rule currentRule : stageRules) {
+        if (currentRule.difficulty.isEmpty()) {
+          throw new IllegalArgumentException("Empty stage difficulty for " + recordId);
         }
+
+        records.setString(1, recordId);
+        records.setString(2, currentRule.difficulty);
+        records.setString(3, currentRule.raw);
+        records.setString(4, source.relative);
+        records.addBatch();
       }
+    }
 
-      if (useDefaults && source.quests.contains(recordId)) {
-        for (Reward currentReward : questRewards) {
-          if (currentReward.stage.isEmpty() || currentReward.difficulty.isEmpty()) {
-            throw new IllegalArgumentException("Empty quest license for " + recordId);
-          }
-
-          defaults.setString(1, recordId);
-          defaults.setString(2, currentReward.event);
-          defaults.setString(3, currentReward.stage);
-          defaults.setString(4, currentReward.difficulty);
-          defaults.setString(5, source.relative);
-          defaults.addBatch();
+    if (useDefaults && source.quests.contains(recordId)) {
+      for (Reward currentReward : questRewards) {
+        if (currentReward.stage.isEmpty() || currentReward.difficulty.isEmpty()) {
+          throw new IllegalArgumentException("Empty quest license for " + recordId);
         }
+
+        defaults.setString(1, recordId);
+        defaults.setString(2, currentReward.event);
+        defaults.setString(3, currentReward.stage);
+        defaults.setString(4, currentReward.difficulty);
+        defaults.setString(5, source.relative);
+        defaults.addBatch();
       }
     }
   }
