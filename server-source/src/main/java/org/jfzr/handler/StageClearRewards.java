@@ -1,5 +1,5 @@
-// 【模块职责】一次关卡完成只能结算一次：金币、经验与通关账本共用同一事务。
-// 【上游入口与下游输出】正常副本路由交入选中角色；提交成功才向该会话发布回执、执照与日常进度。
+// 【模块职责】一次关卡完成只能结算一次：金币、经验、许可、已启用日常与通关账本共用同一事务。
+// 【上游入口与下游输出】正常副本路由交入选中角色；提交成功才向该会话发布奖励、执照与回执。
 // 【线程模型与不变量】同一连接持有立即写事务；角色或经验落盘失败，金币和账本必须一起回滚。
 // 【安全修改指南（供人类与轻量 AI 阅读）】改奖励需同时检查第一次、重复与数据库中途失败；不改原数值。
 package org.jfzr.handler;
@@ -16,8 +16,11 @@ import java.util.HexFormat;
 import java.util.UUID;
 import org.jfzr.balance.StageLedger;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.StageLicenseClear;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.feature.DailyMissionSync;
+import org.jfzr.feature.DailyMissionRules;
+import org.jfzr.feature.DailyMissionService;
 import org.jfzr.game.StageLicenseSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
@@ -32,6 +35,7 @@ final class StageClearRewards {
   record ClearCommitResult(
       boolean committed,
       boolean alreadyCleared,
+      boolean licenseRecorded,
       long goldBefore,
       long goldAfter,
       long expGranted,
@@ -53,7 +57,7 @@ final class StageClearRewards {
       ClearCommitResult result =
           commitStageClear(game, character.id(), runId, stageId, difficulty, clearTimeSec, currentBody);
       if (result.committed()) {
-        publishClearUpdates(game, clientSession, character, stageId, runId, difficulty, result);
+        publishClearUpdates(game, clientSession, character, stageId, result);
       } else if (!result.alreadyCleared()) {
         // Storage failed. A successful clear acknowledgement would prevent a normal retry.
         return;
@@ -96,21 +100,30 @@ final class StageClearRewards {
       GameHandler game, long charId, String runId, String stageId,
       String difficulty, float clearTimeSec, byte[] body) {
     try (Connection conn = game.ctx.database().open()) {
-      return commit(conn, charId, runId, stageId, difficulty, clearTimeSec, body);
+      var daily = DailyMissionSync.forStageSettlement(game.ctx);
+      return commit(conn, charId, runId, stageId, difficulty, clearTimeSec, body, daily);
     } catch (Exception failure) {
       log.warn("[Game] StageClear settlement failed char={} run={}: {}", charId, runId, failure.getMessage());
-      return new ClearCommitResult(false, false, 0L, 0L, 0L, null, difficulty);
+      return new ClearCommitResult(false, false, false, 0L, 0L, 0L, null, difficulty);
     }
   }
 
   static ClearCommitResult commit(Connection conn, long charId, String runId, String stageId,
       String difficulty, float seconds, byte[] body) throws Exception {
+    return commit(conn, charId, runId, stageId, difficulty, seconds, body, null);
+  }
+
+  static ClearCommitResult commit(Connection conn, long charId, String runId, String stageId,
+      String difficulty, float seconds, byte[] body, DailyMissionService daily) throws Exception {
     try (Statement setup = conn.createStatement()) {
       setup.execute("PRAGMA busy_timeout=5000");
       ensureClearCommitTable(setup);
     }
     try (var tx = new org.jfzr.feature.WriteTxn(conn)) {
       var result = executeClearTxn(conn, charId, runId, stageId, difficulty, seconds, body);
+      if (result.committed() && daily != null) {
+        daily.record(conn, charId, "clear:" + runId, DailyMissionRules.Event.STAGE_CLEAR, stageId);
+      }
       tx.commit();
       return result;
     }
@@ -130,7 +143,7 @@ final class StageClearRewards {
       Connection conn, long charId, String runId, String stageId,
       String difficulty, float clearTimeSec, byte[] body) throws Exception {
     if (rowExists(conn, "SELECT 1 FROM stage_clear_commit WHERE character_id=? AND run_id=?", charId, runId)) {
-      return new ClearCommitResult(false, true, 0L, 0L, 0L, null, difficulty);
+      return new ClearCommitResult(false, true, false, 0L, 0L, 0L, null, difficulty);
     }
     boolean settledByCard = alreadySettledByCard(conn, charId, runId);
     long[] rewards = settledByCard ? new long[] {0L, 0L} : readStageClearRewards(conn, stageId, difficulty);
@@ -142,8 +155,10 @@ final class StageClearRewards {
         ? CharacterProgressionDao.grant(conn, charId, "stage_clear:" + runId, expAward, "stage_clear")
         : null;
     long appliedExp = prog != null && prog.applied() ? prog.amount() : 0L;
+    boolean licenseRecorded = StageLicenseClear.record(conn, charId, runId, stageId, difficulty)
+        == StageLicenseClear.Result.RECORDED;
     insertClearCommit(conn, charId, runId, stageId, difficulty, clearTimeSec, appliedExp, goldAfter - goldBefore, body);
-    return new ClearCommitResult(true, false, goldBefore, goldAfter, appliedExp, prog, difficulty);
+    return new ClearCommitResult(true, false, licenseRecorded, goldBefore, goldAfter, appliedExp, prog, difficulty);
   }
 
   private static void insertClearCommit(
@@ -162,7 +177,9 @@ final class StageClearRewards {
       ps.setLong(6, exp);
       ps.setLong(7, gold);
       ps.setString(8, sha256Short(body));
-      ps.executeUpdate();
+      if (ps.executeUpdate() != 1) {
+        throw new SQLException("Stage-clear receipt was not persisted");
+      }
     }
   }
 
@@ -232,7 +249,7 @@ final class StageClearRewards {
 
   private static void publishClearUpdates(
       GameHandler game, Session session, CharacterDao.Character character,
-      String stageId, String runId, String difficulty, ClearCommitResult result) {
+      String stageId, ClearCommitResult result) {
     if (result.goldAfter() != result.goldBefore()) {
       game.ctx.sendRaw(
           session,
@@ -241,17 +258,12 @@ final class StageClearRewards {
     if (result.progression() != null && result.progression().applied() && result.progression().amount() > 0L) {
       ProgressionSync.publish(game.ctx, session, result.progression());
     }
-    try {
-      if (game.ctx.stageLicenses().recordClear(character.id(), runId, stageId, difficulty)) {
+    if (result.licenseRecorded()) {
+      try {
         StageLicenseSync.publish(game.ctx, session);
+      } catch (RuntimeException notification) {
+        log.warn("[Game] Stage-clear license is saved; refresh notification failed stage={}", stageId, notification);
       }
-    } catch (RuntimeException ex) {
-      log.warn("[Game] StageClear license update skipped stage={} diff={}: {}", stageId, difficulty, ex.getMessage());
-    }
-    try {
-      DailyMissionSync.stageCleared(game.ctx, session, stageId, runId);
-    } catch (RuntimeException ex) {
-      log.warn("[Game] StageClear daily mission sync skipped stage={}: {}", stageId, ex.getMessage());
     }
   }
 

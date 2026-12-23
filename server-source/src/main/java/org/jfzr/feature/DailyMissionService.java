@@ -167,6 +167,15 @@ public final class DailyMissionService {
    */
   public void record(long owner, String eventId, DailyMissionRules.Event kind, String subject)
       throws SQLException {
+    try (var connection = db.open(); var txn = new WriteTxn(connection)) {
+      record(connection, owner, eventId, kind, subject);
+      txn.commit();
+    }
+  }
+
+  /** Apply the evidence and counters under the caller's existing settlement transaction. */
+  public void record(Connection connection, long owner, String eventId, DailyMissionRules.Event kind,
+      String subject) throws SQLException {
     requireEnabled();
     P4Sdb.id(eventId);
     if (!"*".equals(subject)) {
@@ -174,44 +183,40 @@ public final class DailyMissionService {
     }
 
     var day = currentDay();
-    try (var connection = db.open();
-        var txn = new WriteTxn(connection)) {
-      var eligible = new ArrayList<DailyMissionRules.Rule>();
-      for (DailyMissionRules.Rule rule : rules.rules().values()) {
-        if (rule.event() != kind
-            || !(rule.targets().containsKey("*") || rule.targets().containsKey(subject))) {
-          continue;
-        }
+    var eligible = new ArrayList<DailyMissionRules.Rule>();
+    for (DailyMissionRules.Rule rule : rules.rules().values()) {
+      if (rule.event() != kind
+          || !(rule.targets().containsKey("*") || rule.targets().containsKey(subject))) {
+        continue;
+      }
 
-        if (unclaimed(connection, owner, rule.id(), key(day, rule))) {
-          eligible.add(rule);
-        }
+      if (unclaimed(connection, owner, rule.id(), key(day, rule))) {
+        eligible.add(rule);
       }
-      if (!eligible.isEmpty()
-          && change(
-                  connection,
-                  """
-                  INSERT INTO p4_daily_evidence(owner,event_id) VALUES(?,?) ON CONFLICT(owner,event_id) DO NOTHING
-                  """,
-                  owner,
-                  eventId)
-              == 1) {
-        for (var rule : eligible) {
-          String target = rule.targets().containsKey(subject) ? subject : "*";
-          change(
-              connection,
-              """
-              INSERT INTO p4_daily_counter(owner,mission,period,target,count) VALUES(?,?,?,?,1)
-              ON CONFLICT(owner,mission,period,target) DO UPDATE SET count=min(count+1,?)
-              """,
-              owner,
-              rule.id(),
-              key(day, rule),
-              target,
-              rule.targets().get(target));
-        }
+    }
+    if (!eligible.isEmpty()
+        && change(
+                connection,
+                """
+                INSERT INTO p4_daily_evidence(owner,event_id) VALUES(?,?) ON CONFLICT(owner,event_id) DO NOTHING
+                """,
+                owner,
+                eventId)
+            == 1) {
+      for (var rule : eligible) {
+        String target = rule.targets().containsKey(subject) ? subject : "*";
+        change(
+            connection,
+            """
+            INSERT INTO p4_daily_counter(owner,mission,period,target,count) VALUES(?,?,?,?,1)
+            ON CONFLICT(owner,mission,period,target) DO UPDATE SET count=min(count+1,?)
+            """,
+            owner,
+            rule.id(),
+            key(day, rule),
+            target,
+            rule.targets().get(target));
       }
-      txn.commit();
     }
   }
 

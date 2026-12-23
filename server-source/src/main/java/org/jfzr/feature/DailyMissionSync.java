@@ -50,6 +50,19 @@ public final class DailyMissionSync {
         Clock.systemUTC());
   }
 
+  /** No optional catalog means no known daily rule. A later SQL write failure must not be hidden. */
+  public static DailyMissionService forStageSettlement(GameContext context) {
+    if (!context.database().solo().enabled()) {
+      return null;
+    }
+    try {
+      return service(context);
+    } catch (IOException missingCatalog) {
+      LOG.warn("Daily mission rules unavailable; no daily counter can be derived for this clear", missingCatalog);
+      return null;
+    }
+  }
+
   private static void publishDailyClaim(
       GameContext gameContext, Session clientSession, DailyMissionService.Claimed grant) {
     for (var item : grant.items()) {

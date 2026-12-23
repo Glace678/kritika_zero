@@ -17,6 +17,7 @@ public final class StageClearRewardsRegression {
       sql.execute("INSERT INTO game_character VALUES (7,100)");
       sql.execute("CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClearExp INTEGER, ClearGold INTEGER)");
       sql.execute("INSERT INTO StageInfo VALUES(1,'training',0,7)");
+      installLicenseSchema(db);
       var first = StageClearRewards.commit(db, 7, "run1", "training", "NORMAL", 2, CLEAR);
       if (!first.committed() || first.goldBefore() != 100 || first.goldAfter() != 107) {
         throw new AssertionError("Normal stage clear did not award seven gold");
@@ -25,6 +26,8 @@ public final class StageClearRewardsRegression {
       if (!twice.alreadyCleared() || twice.committed()) {
         throw new AssertionError("Repeated clear wrote another award");
       }
+      retryTransientLicense(db);
+      retryMissingReceipt(db);
       sql.execute("UPDATE StageInfo SET ClearExp=8");
       try {
         // This temporary DB intentionally has no progression table. Gold must not outlive that failure.
@@ -35,12 +38,219 @@ public final class StageClearRewardsRegression {
           throw new AssertionError("Storage cause missing", expected);
         }
       }
-      if (scalar(db, "SELECT gold FROM game_character WHERE id=7") != 107
-          || scalar(db, "SELECT count(*) FROM stage_clear_commit") != 1) {
+      if (scalar(db, "SELECT gold FROM game_character WHERE id=7") != 121
+          || scalar(db, "SELECT count(*) FROM stage_clear_commit") != 3) {
         throw new AssertionError("A failed settlement left gold or a partial receipt");
       }
     }
-    System.out.println("PASS: credit, duplicate, failed XP rolls back both gold and clear receipt");
+    if (args.length == 1) {
+      dailySettlement(java.nio.file.Path.of(args[0]).toRealPath());
+    }
+    System.out.println("PASS: credit, duplicate, XP rollback, missing receipt and failed license retry; each award once");
+  }
+
+  private static void dailySettlement(java.nio.file.Path resources) throws Exception {
+    var original = org.jfzr.feature.DailyMissionRules.load(resources);
+    var nativeRule = original.rules().values().stream()
+        .filter(r -> r.event() == org.jfzr.feature.DailyMissionRules.Event.STAGE_CLEAR)
+        .findFirst().orElseThrow(() -> new AssertionError("No supported original stage-clear rule"));
+    exerciseDaily(original, nativeRule, "registered XML");
+    var home = java.nio.file.Files.createTempDirectory("stage-clear-test-period-");
+    var dir = home.resolve("Common/Database/DailyTodo");
+    java.nio.file.Files.createDirectories(dir);
+    try {
+      String fixture = """
+          <allm><DailyTodoInfo><item><Id value="Synthetic_Day_Clear"/><MissionType value="REPEAT"/>
+          <AcceptCondition><Enable value="true"/><Level value="1"/></AcceptCondition>
+          <ExcludeCondition><Enable value="false"/></ExcludeCondition>
+          <CompleteCondition><DetailConditionCompleteType value="OR"/><StageClearCount value="1"/>
+          <StageConditions><item><key value="fixture_clear"/><value><ClearCount value="1"/></value></item>
+          </StageConditions></CompleteCondition><CompleteReward><Gold value="1"/></CompleteReward>
+          </item></DailyTodoInfo></allm>
+          """;
+      java.nio.file.Files.writeString(dir.resolve("DailyTodoInfo.xml"), fixture);
+      java.nio.file.Files.writeString(dir.resolve("DailyTodoInfo_CN.xml"), "<allm><DailyTodoInfo/></allm>");
+      var day = org.jfzr.feature.DailyMissionRules.load(home);
+      var rule = day.rules().get("Synthetic_Day_Clear");
+      if (rule == null || rule.period() != org.jfzr.feature.DailyMissionRules.Period.DAY) {
+        throw new AssertionError("Explicit synthetic DAY oracle was not loaded");
+      }
+      exerciseDaily(day, rule, "synthetic DAY, not commercial XML");
+    } finally {
+      for (var name : java.util.List.of("DailyTodoInfo.xml", "DailyTodoInfo_CN.xml")) {
+        java.nio.file.Files.deleteIfExists(dir.resolve(name));
+      }
+      for (var folder : java.util.List.of(dir, dir.getParent(), dir.getParent().getParent(), home)) {
+        java.nio.file.Files.deleteIfExists(folder);
+      }
+    }
+  }
+
+  private static void exerciseDaily(org.jfzr.feature.DailyMissionRules rules,
+      org.jfzr.feature.DailyMissionRules.Rule rule, String source) throws Exception {
+    boolean once = rule.period() == org.jfzr.feature.DailyMissionRules.Period.ONCE;
+    String period = once ? "ONCE" : "2026-01-01";
+    String stage = rule.targets().containsKey("*") ? "fixture_clear" : rule.targets().keySet().iterator().next();
+    var home = java.nio.file.Files.createTempDirectory("stage-clear-daily-");
+    var file = home.resolve("fixture.sqlite");
+    var rulesOn = new org.jfzr.balance.SoloBalance(true, 0, 0, 0, 1, 150, 0);
+    try (var db = new org.jfzr.data.Database(file.toString(), rulesOn)) {
+      var early = dailyService(db, rules, "2026-01-01T08:00:00Z");
+      var later = dailyService(db, rules, "2026-01-02T08:00:00Z");
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        installDailyFixture(connection, stage, rule.id(), once);
+        sql.execute("CREATE TRIGGER block_daily BEFORE INSERT ON p4_daily_counter"
+            + " BEGIN SELECT RAISE(ABORT,'temporary daily storage failure'); END");
+        try {
+          StageClearRewards.commit(connection, 7, "daily_retry", stage, "NORMAL", 2, CLEAR, early);
+          throw new AssertionError("A failed daily write reported a successful clear");
+        } catch (SQLException expected) {
+          if (!expected.getMessage().contains("temporary daily storage failure")) {
+            throw expected;
+          }
+        }
+        expectTotals(connection, 100, 0);
+        if (scalar(connection, "SELECT count(*) FROM character_stage_clear") != 0
+            || scalar(connection, "SELECT count(*) FROM p4_daily_evidence") != 0) {
+          throw new AssertionError("Failed daily record leaked a license or a consumed event");
+        }
+        sql.execute("DROP TRIGGER block_daily");
+        var good = StageClearRewards.commit(connection, 7, "daily_retry", stage, "NORMAL", 2, CLEAR, early);
+        if (!good.committed()) {
+          throw new AssertionError("The actual daily retry was not committed");
+        }
+      }
+      try (var reopened = db.open()) {
+        var repeat = StageClearRewards.commit(reopened, 7, "daily_retry", stage, "NORMAL", 2, CLEAR, later);
+        if (!repeat.alreadyCleared()
+            || scalar(reopened, "SELECT sum(count) FROM p4_daily_counter WHERE period='" + period + "'") != 1
+            || scalar(reopened, "SELECT count(*) FROM p4_daily_counter WHERE period='2026-01-02'") != 0
+            || scalar(reopened, "SELECT count(*) FROM p4_daily_evidence") != 1
+            || scalar(reopened, "SELECT count(*) FROM character_stage_clear") != 1) {
+          throw new AssertionError("Duplicate clear changed the source-day progress, license or evidence");
+        }
+        expectTotals(reopened, 107, 1);
+      }
+      System.out.println("PASS: " + source + " stage-clear rule=" + rule.id()
+          + " SQLite write retry gave one reward and one source-day counter; next-day repeat gave zero");
+    } finally {
+      for (String suffix : java.util.List.of("", "-wal", "-shm", "-journal")) {
+        java.nio.file.Files.deleteIfExists(home.resolve("fixture.sqlite" + suffix));
+      }
+      java.nio.file.Files.deleteIfExists(home);
+    }
+  }
+
+  private static org.jfzr.feature.DailyMissionService dailyService(org.jfzr.data.Database db,
+      org.jfzr.feature.DailyMissionRules rules, String instant) {
+    return new org.jfzr.feature.DailyMissionService(db, rules,
+        java.time.Clock.fixed(java.time.Instant.parse(instant), java.time.ZoneOffset.UTC));
+  }
+
+  private static void installDailyFixture(Connection db, String stage, String mission, boolean once) throws SQLException {
+    try (var sql = db.createStatement()) {
+      sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER)");
+      sql.execute("INSERT INTO game_character VALUES(7,100)");
+      sql.execute("CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,ClearExp INTEGER,ClearGold INTEGER)");
+      installLicenseSchema(db);
+      sql.execute("CREATE TABLE p4_daily_mission(owner INTEGER,mission TEXT,period TEXT,claimed_at INTEGER,"
+          + "PRIMARY KEY(owner,mission,period))");
+      sql.execute("CREATE TABLE p4_daily_counter(owner INTEGER,mission TEXT,period TEXT,target TEXT,count INTEGER,"
+          + "PRIMARY KEY(owner,mission,period,target))");
+      sql.execute("CREATE TABLE p4_daily_evidence(owner INTEGER,event_id TEXT,PRIMARY KEY(owner,event_id))");
+    }
+    try (var stageRow = db.prepareStatement("INSERT INTO StageInfo VALUES(4,?,0,7)");
+        var rank = db.prepareStatement("INSERT INTO stage_difficulty_rule VALUES(?,?)");
+        var license = db.prepareStatement("INSERT INTO character_stage_license VALUES(7,?,'NORMAL',99,0,'test')");
+        var row = db.prepareStatement("INSERT INTO p4_daily_mission VALUES(7,?,?,NULL)")) {
+      stageRow.setString(1, stage);
+      stageRow.executeUpdate();
+      for (String difficulty : java.util.List.of("NORMAL", "HARD")) {
+        rank.setString(1, stage);
+        rank.setString(2, difficulty);
+        rank.executeUpdate();
+      }
+      license.setString(1, stage);
+      license.executeUpdate();
+      for (String day : once ? java.util.List.of("ONCE") : java.util.List.of("2026-01-01", "2026-01-02")) {
+        row.setString(1, mission);
+        row.setString(2, day);
+        row.executeUpdate();
+      }
+    }
+  }
+
+  private static void installLicenseSchema(Connection db) throws SQLException {
+    try (var sql = db.createStatement()) {
+      sql.execute("CREATE TABLE stage_difficulty_enum(name TEXT PRIMARY KEY,wire_value INTEGER)");
+      sql.execute("CREATE TABLE stage_difficulty_rule(stage_id TEXT,difficulty TEXT)");
+      sql.execute("CREATE TABLE character_stage_clear(character_id INTEGER,run_id TEXT,stage_id TEXT,"
+          + "difficulty TEXT,next_difficulty TEXT,PRIMARY KEY(character_id,run_id))");
+      sql.execute("CREATE TABLE character_stage_license(character_id INTEGER,stage_id TEXT,difficulty TEXT,"
+          + "oid INTEGER UNIQUE,license_type INTEGER,source TEXT,PRIMARY KEY(character_id,stage_id,difficulty))");
+      sql.execute("INSERT INTO stage_difficulty_enum VALUES('NORMAL',1),('HARD',2)");
+      sql.execute("INSERT INTO StageInfo VALUES(2,'retry-stage',0,7)");
+      sql.execute("INSERT INTO stage_difficulty_rule VALUES('retry-stage','NORMAL'),('retry-stage','HARD')");
+      sql.execute("INSERT INTO character_stage_license VALUES(7,'retry-stage','NORMAL',1,0,'test-origin')");
+    }
+  }
+
+  private static void retryTransientLicense(Connection db) throws Exception {
+    try (var sql = db.createStatement()) {
+      sql.execute("CREATE TRIGGER block_license BEFORE INSERT ON character_stage_clear"
+          + " BEGIN SELECT RAISE(ABORT,'temporary fixture write refusal'); END");
+      expectStorageFailure(db, "retry-license", "retry-stage");
+      expectTotals(db, 107, 1);
+      sql.execute("DROP TRIGGER block_license");
+      sql.execute("CREATE TRIGGER skip_grant BEFORE INSERT ON character_stage_license"
+          + " WHEN NEW.difficulty='HARD' BEGIN SELECT RAISE(IGNORE); END");
+      expectStorageFailure(db, "retry-license", "retry-stage");
+      expectTotals(db, 107, 1);
+      if (scalar(db, "SELECT count(*) FROM character_stage_clear") != 0) {
+        throw new AssertionError("Skipped actual license left its companion success row");
+      }
+      sql.execute("DROP TRIGGER skip_grant");
+    }
+    var recovered = StageClearRewards.commit(db, 7, "retry-license", "retry-stage", "NORMAL", 2, CLEAR);
+    var duplicate = StageClearRewards.commit(db, 7, "retry-license", "retry-stage", "NORMAL", 2, CLEAR);
+    if (!recovered.committed() || !duplicate.alreadyCleared()
+        || scalar(db, "SELECT count(*) FROM character_stage_clear WHERE run_id='retry-license'") != 1
+        || scalar(db, "SELECT count(*) FROM character_stage_license WHERE difficulty='HARD'") != 1) {
+      throw new AssertionError("Normal retry did not commit the original license exactly once");
+    }
+    expectTotals(db, 114, 2);
+  }
+
+  private static void retryMissingReceipt(Connection db) throws Exception {
+    try (var sql = db.createStatement()) {
+      sql.execute("CREATE TRIGGER skip_receipt BEFORE INSERT ON stage_clear_commit"
+          + " WHEN NEW.run_id='receipt-retry' BEGIN SELECT RAISE(IGNORE); END");
+      expectStorageFailure(db, "receipt-retry", "training");
+      expectTotals(db, 114, 2);
+      sql.execute("DROP TRIGGER skip_receipt");
+    }
+    StageClearRewards.commit(db, 7, "receipt-retry", "training", "NORMAL", 2, CLEAR);
+    StageClearRewards.commit(db, 7, "receipt-retry", "training", "NORMAL", 2, CLEAR);
+    expectTotals(db, 121, 3);
+  }
+
+  private static void expectStorageFailure(Connection db, String run, String stage) throws Exception {
+    try {
+      StageClearRewards.commit(db, 7, run, stage, "NORMAL", 2, CLEAR);
+    } catch (SQLException expected) {
+      if (expected.getMessage() == null || expected.getMessage().isBlank()) {
+        throw new AssertionError("Storage failure lost its cause", expected);
+      }
+      return;
+    }
+    throw new AssertionError("A real SQLite refusal was reported as a committed clear: " + run);
+  }
+
+  private static void expectTotals(Connection db, long gold, long receipts) throws SQLException {
+    if (scalar(db, "SELECT gold FROM game_character WHERE id=7") != gold
+        || scalar(db, "SELECT count(*) FROM stage_clear_commit") != receipts) {
+      throw new AssertionError("A failed or repeated clear incorrectly changed gold or receipt count");
+    }
   }
 
   private static long scalar(Connection db, String query) throws SQLException {

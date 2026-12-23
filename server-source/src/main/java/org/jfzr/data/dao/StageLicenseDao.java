@@ -14,16 +14,17 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Objects;
 import java.util.TreeMap;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.ItemHash;
 
 public final class StageLicenseDao {
   private final Database database;
+  private final StageEntryHistory entries;
 
   public StageLicenseDao(Database inputDatabase) {
     this.database = inputDatabase;
+    this.entries = new StageEntryHistory(inputDatabase);
   }
 
   public List<StageLicenseDao.License> refresh(long refreshId) {
@@ -147,7 +148,7 @@ public final class StageLicenseDao {
     return currentEntries;
   }
 
-  private static void grant(
+  static void grant(
       Connection connection,
       long grantId,
       String grantKey,
@@ -269,66 +270,16 @@ public final class StageLicenseDao {
     }
   }
 
-  public boolean recordClear(
-      long recordClearId,
-      String recordClearKey,
-      String inputRecordClearKey,
-      String localRecordClearKey) {
-    if (!(recordClearKey != null && !recordClearKey.isBlank())) {
-      throw new IllegalArgumentException("Clear requires a run identity");
-    }
-
-    try (Connection connection = this.database.open();
-        Statement statement = connection.createStatement(); ) {
-      boolean enabled;
-
-      statement.execute("BEGIN IMMEDIATE");
-
-      try {
-        int number;
-        number = readClearedDifficulty(connection, inputRecordClearKey, localRecordClearKey);
-
-        if (!canRecordClear(connection, statement, recordClearId, inputRecordClearKey, number)) {
-          return false;
-        }
-
-        String text = null;
-
-        text = readNextClearDifficulty(connection, inputRecordClearKey, number);
-
-        int currentNumber;
-        try (PreparedStatement insertCharacterStageClear =
-            connection.prepareStatement(
-                "INSERT OR IGNORE INTO"
-                    + " character_stage_clear(character_id,run_id,stage_id,difficulty,next_difficulty)"
-                    + " VALUES(?,?,?,?,?)")) {
-          insertCharacterStageClear.setLong(1, recordClearId);
-          insertCharacterStageClear.setString(2, recordClearKey);
-          insertCharacterStageClear.setString(3, inputRecordClearKey);
-          insertCharacterStageClear.setString(4, localRecordClearKey);
-          insertCharacterStageClear.setString(5, text);
-          currentNumber = insertCharacterStageClear.executeUpdate();
-        }
-
-        if (currentNumber > 0 && text != null) {
-          grant(
-              connection,
-              recordClearId,
-              inputRecordClearKey,
-              text,
-              "CLEAR:" + recordClearKey + ":" + localRecordClearKey);
-        }
-
-        statement.execute("COMMIT");
-        enabled = currentNumber > 0;
-      } catch (Exception failure) {
-        statement.execute("ROLLBACK");
-        throw failure;
+  public boolean recordClear(long character, String run, String stage, String difficulty) {
+    try (Connection connection = database.open(); var tx = new org.jfzr.feature.WriteTxn(connection)) {
+      StageLicenseClear.Result outcome = StageLicenseClear.record(connection, character, run, stage, difficulty);
+      if (outcome == StageLicenseClear.Result.UNCONFIGURED) {
+        throw new IllegalArgumentException("Unconfigured cleared difficulty");
       }
-
-      return enabled;
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Record stage clear failed", currentFailure);
+      tx.commit();
+      return outcome == StageLicenseClear.Result.RECORDED;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Record stage clear failed", failure);
     }
   }
 
@@ -371,7 +322,7 @@ public final class StageLicenseDao {
       String recordEntryKey,
       String inputRecordEntryKey,
       String localRecordEntryKey) {
-    this.recordEntry(recordEntryId, recordEntryKey, inputRecordEntryKey, localRecordEntryKey, null);
+    entries.recordEntry(recordEntryId, recordEntryKey, inputRecordEntryKey, localRecordEntryKey);
   }
 
   public void recordEntry(
@@ -380,90 +331,16 @@ public final class StageLicenseDao {
       String inputRecordEntryKey,
       String localRecordEntryKey,
       StageLicenseDao.ReturnPoint returnPoint) {
-    if (returnPoint == null
-        || returnPoint.characterId() == recordEntryId
-            && returnPoint.village().equals(localRecordEntryKey)) {
-      try (Connection connection = this.database.open();
-          PreparedStatement insertCharacterDungeonEntry =
-              connection.prepareStatement(
-                  "INSERT INTO"
-                      + (" character_dungeon_entry(character_id,stage_id,difficulty,origin_villag"
-                          + "e,origin_sector,origin_x,origin_y,origin_z)")
-                      + " VALUES(?,?,?,?,?,?,?,?)"); ) {
-        insertCharacterDungeonEntry.setLong(1, recordEntryId);
-        insertCharacterDungeonEntry.setString(2, recordEntryKey);
-        insertCharacterDungeonEntry.setString(3, inputRecordEntryKey);
-        insertCharacterDungeonEntry.setString(4, localRecordEntryKey);
-        insertCharacterDungeonEntry.setString(5, returnPoint == null ? null : returnPoint.sector());
-        if (returnPoint == null) {
-          for (int index = 6; index <= 8; index++) {
-            insertCharacterDungeonEntry.setNull(index, 7);
-          }
-        } else {
-          insertCharacterDungeonEntry.setFloat(6, returnPoint.x());
-          insertCharacterDungeonEntry.setFloat(7, returnPoint.y());
-          insertCharacterDungeonEntry.setFloat(8, returnPoint.z());
-        }
-
-        insertCharacterDungeonEntry.executeUpdate();
-      } catch (SQLException sqlFailure) {
-        throw new IllegalStateException("Record dungeon entry failed", sqlFailure);
-      }
-    } else {
-      throw new IllegalArgumentException("Departure point belongs to another character or village");
-    }
+    entries.recordEntry(recordEntryId, recordEntryKey, inputRecordEntryKey, localRecordEntryKey, returnPoint);
   }
 
   public StageLicenseDao.ReturnPoint latestOriginPoint(
       long latestOriginPointId, String latestOriginPointKey) {
-    try {
-      Object currentValue;
-      try (Connection connection = this.database.open();
-          PreparedStatement findCharacterDungeonEntry =
-              connection.prepareStatement(
-                  "SELECT origin_village,origin_sector,origin_x,origin_y,origin_z FROM"
-                      + " character_dungeon_entry WHERE character_id=? AND origin_village IS NOT"
-                      + " NULL AND origin_village<>'' ORDER BY id DESC LIMIT 1"); ) {
-        findCharacterDungeonEntry.setLong(1, latestOriginPointId);
-
-        try (ResultSet rows = findCharacterDungeonEntry.executeQuery()) {
-          if (rows.next()
-              && Objects.equals(latestOriginPointKey, rows.getString(1))
-              && rows.getString(2) != null) {
-            return mapLatestOriginPoint(
-                connection, latestOriginPointId, latestOriginPointKey, rows);
-          }
-
-          currentValue = null;
-        }
-      }
-
-      return (StageLicenseDao.ReturnPoint) currentValue;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Read dungeon departure coordinates failed", sqlFailure);
-    }
+    return entries.latestOriginPoint(latestOriginPointId, latestOriginPointKey);
   }
 
   public String latestOriginVillage(long latestOriginVillageId) {
-    try {
-      String text;
-      try (Connection connection = this.database.open();
-          PreparedStatement findCharacterDungeonEntry =
-              connection.prepareStatement(
-                  "SELECT origin_village FROM character_dungeon_entry WHERE character_id=? AND"
-                      + " origin_village IS NOT NULL AND origin_village<>'' ORDER BY id DESC LIMIT"
-                      + " 1"); ) {
-        findCharacterDungeonEntry.setLong(1, latestOriginVillageId);
-
-        try (ResultSet rows = findCharacterDungeonEntry.executeQuery()) {
-          text = rows.next() ? rows.getString(1) : null;
-        }
-      }
-
-      return text;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Read latest origin village failed", sqlFailure);
-    }
+    return entries.latestOriginVillage(latestOriginVillageId);
   }
 
   private static int positive(String positiveKey) {
@@ -505,22 +382,6 @@ public final class StageLicenseDao {
 
   public static record Stage(
       String id, int row, String type, String minimumLevel, String enterLevels, boolean openAll) {}
-
-  private static boolean isKnownVillageSector(
-      Connection connection, String latestOriginPointKey, String text) throws SQLException {
-    try (PreparedStatement findStageInfo =
-        connection.prepareStatement(
-            "SELECT 1 FROM StageInfo t JOIN Sector s ON s._parent_table='StageInfo' AND"
-                + " s._parent_row_id=CAST(t.row_id AS TEXT) WHERE t.Id=? AND"
-                + " t.StageType='VILLAGE' AND s.Id=? LIMIT 1")) {
-      findStageInfo.setString(1, latestOriginPointKey);
-      findStageInfo.setString(2, text);
-
-      try (ResultSet currentRows = findStageInfo.executeQuery()) {
-        return currentRows.next();
-      }
-    }
-  }
 
   private static LicenseCharacter readLicenseCharacter(
       Connection connection, org.jfzr.feature.WriteTxn tx, long refreshId) throws SQLException {
@@ -585,92 +446,4 @@ public final class StageLicenseDao {
     }
   }
 
-  private static int readClearedDifficulty(
-      Connection connection, String inputRecordClearKey, String localRecordClearKey)
-      throws SQLException {
-    try (PreparedStatement findStageDifficultyRule =
-        connection.prepareStatement(
-            "SELECT e.wire_value FROM stage_difficulty_rule r JOIN stage_difficulty_enum e"
-                + " ON e.name=r.difficulty WHERE r.stage_id=? AND r.difficulty=?")) {
-      findStageDifficultyRule.setString(1, inputRecordClearKey);
-      findStageDifficultyRule.setString(2, localRecordClearKey);
-
-      try (ResultSet rows = findStageDifficultyRule.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalArgumentException("Unconfigured cleared difficulty");
-        }
-
-        return rows.getInt(1);
-      }
-    }
-  }
-
-  private static boolean canRecordClear(
-      Connection connection,
-      Statement statement,
-      long recordClearId,
-      String inputRecordClearKey,
-      int number)
-      throws SQLException {
-    try (PreparedStatement findCharacterStageLicense =
-        connection.prepareStatement(
-            "SELECT 1 FROM character_stage_license l JOIN stage_difficulty_enum e ON"
-                + " e.name=l.difficulty WHERE l.character_id=? AND l.stage_id=? AND"
-                + " e.wire_value>=? LIMIT 1")) {
-      findCharacterStageLicense.setLong(1, recordClearId);
-      findCharacterStageLicense.setString(2, inputRecordClearKey);
-      findCharacterStageLicense.setInt(3, number);
-
-      try (ResultSet currentRows = findCharacterStageLicense.executeQuery()) {
-        if (!currentRows.next()) {
-          statement.execute("ROLLBACK");
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
-  private static String readNextClearDifficulty(
-      Connection connection, String inputRecordClearKey, int number) throws SQLException {
-    try (PreparedStatement currentFindStageDifficultyRule =
-        connection.prepareStatement(
-            "SELECT r.difficulty FROM stage_difficulty_rule r JOIN stage_difficulty_enum e"
-                + " ON e.name=r.difficulty WHERE r.stage_id=? AND e.wire_value>? ORDER BY"
-                + " e.wire_value LIMIT 1")) {
-      currentFindStageDifficultyRule.setString(1, inputRecordClearKey);
-      currentFindStageDifficultyRule.setInt(2, number);
-
-      try (ResultSet localRows = currentFindStageDifficultyRule.executeQuery()) {
-        if (localRows.next()) {
-          return localRows.getString(1);
-        }
-      }
-    }
-    return null;
-  }
-
-  private static StageLicenseDao.ReturnPoint mapLatestOriginPoint(
-      Connection connection, long latestOriginPointId, String latestOriginPointKey, ResultSet rows)
-      throws SQLException {
-    for (int index = 3; index <= 5; index++) {
-      if (rows.getObject(index) == null || !Float.isFinite(rows.getFloat(index))) {
-        return null;
-      }
-    }
-
-    String text = rows.getString(2);
-
-    if (!isKnownVillageSector(connection, latestOriginPointKey, text)) {
-      return null;
-    }
-
-    return new StageLicenseDao.ReturnPoint(
-        latestOriginPointId,
-        latestOriginPointKey,
-        text,
-        rows.getFloat(3),
-        rows.getFloat(4),
-        rows.getFloat(5));
-  }
 }
