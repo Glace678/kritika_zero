@@ -5,6 +5,8 @@
 
 package org.jfzr.game;
 
+import static org.jfzr.game.GuildSync.number;
+import static org.jfzr.game.GuildSync.text;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
@@ -17,29 +19,30 @@ import org.jfzr.session.Session;
 public final class GuildHandler {
   private final GameContext ctx;
   private final GuildDao dao;
+  private final GuildApplications applications;
 
   public GuildHandler(GameContext inputCtx) {
     this.ctx = inputCtx;
     this.dao = new GuildDao(this.ctx.database());
+    this.applications = new GuildApplications(ctx, dao);
   }
 
   public boolean handle(Session clientSession, int handleIndex, byte[] payload) {
     if (!GuildCodec.REQUESTS.contains(handleIndex)) {
       return false;
-    } else if (clientSession.characterId() <= 0) {
-      return true;
-    } else {
-      Map lookup = GuildCodec.request(handleIndex, payload);
-      long characterId = (long) clientSession.characterId();
-      CharacterDao.Character actor = this.ctx.characters().findById(characterId);
-      if (actor == null) {
-        return true;
-      }
-
-      this.dao.reconcile(characterId);
-      dispatchGuildRequest(clientSession, handleIndex, lookup, characterId, actor);
+    }
+    long characterId = clientSession.characterId();
+    if (characterId <= 0) {
       return true;
     }
+    var request = GuildCodec.request(handleIndex, payload);
+    var actor = ctx.characters().findById(characterId);
+    if (actor == null) {
+      return true;
+    }
+    dao.reconcile(characterId);
+    dispatchGuildRequest(clientSession, handleIndex, request, characterId, actor);
+    return true;
   }
 
   private void dispatchGuildRequest(
@@ -51,21 +54,21 @@ public final class GuildHandler {
     switch (opcode) {
       case 4224 -> createGuild(clientSession, characterId, lookup, actor);
       case 5589 -> delegateGuildMaster(clientSession, characterId, lookup);
-      case 5767 -> inviteGuildMember(clientSession, characterId, lookup);
+      case 5767 -> applications.inviteGuildMember(clientSession, characterId, lookup);
       case 10952 -> publishFloatingGuild(clientSession, lookup, actor);
-      case 14256, 33255 -> decideMembershipApplication(clientSession, characterId, lookup, opcode);
+      case 14256, 33255 -> applications.decideMembershipApplication(clientSession, characterId, lookup, opcode);
       case 16180 -> updateMemberMemo(clientSession, characterId, lookup);
       case 17947 -> updateMemberGrade(clientSession, characterId, lookup, actor);
       case 20947 -> publishGuildMemos(clientSession, characterId);
       case 25565, 28561 -> editGuildNoticeOrPromotion(clientSession, characterId, lookup, opcode);
-      case 30322 -> answerGuildInvitation(clientSession, characterId, lookup, actor);
-      case 38596 -> submitGuildApplication(clientSession, characterId, lookup);
+      case 30322 -> applications.answerGuildInvitation(clientSession, characterId, lookup, actor);
+      case 38596 -> applications.submitGuildApplication(clientSession, characterId, lookup);
       case 40135 -> disbandGuild(clientSession, characterId, lookup);
-      case 41007 -> publishGuildApplicants(clientSession, lookup);
+      case 41007 -> applications.publishGuildApplicants(clientSession, lookup);
       case 42501 -> publishGuildSnapshot(clientSession);
       case 46106 -> expelGuildMember(clientSession, characterId, lookup);
       case 49769 -> queryGuildAvailability(clientSession, characterId, lookup);
-      case 54617 -> cancelGuildApplication(clientSession, characterId, lookup);
+      case 54617 -> applications.cancelGuildApplication(clientSession, characterId, lookup);
       case 58391 -> leaveGuild(clientSession, characterId, lookup, actor);
       case 65315 -> searchGuilds(clientSession, lookup);
       default -> throw new IllegalStateException("Unowned guild request");
@@ -79,15 +82,15 @@ public final class GuildHandler {
       CharacterDao.Character actor) {
     CharacterDao.Character character = actor;
     GuildDao.Change change =
-        this.dao.create(characterId, string(lookup, "GuildId"), string(lookup, "Promotion"));
-    this.send(
+        this.dao.create(characterId, text(lookup, "GuildId"), text(lookup, "Promotion"));
+    GuildSync.send(ctx,
         clientSession,
         10184,
         GuildSync.m(
             "Result",
             (long) change.result(),
             "GuildId",
-            string(lookup, "GuildId"),
+            text(lookup, "GuildId"),
             "BlockExpiration",
             0L,
             "MyGuild",
@@ -113,19 +116,19 @@ public final class GuildHandler {
     GuildDao.Change currentChange =
         this.dao.delegate(
             characterId,
-            string(lookup, "GuildId"),
-            string(lookup, "CurrentGuildMasterId"),
-            string(lookup, "NewGuildMasterId"));
-    this.send(
+            text(lookup, "GuildId"),
+            text(lookup, "CurrentGuildMasterId"),
+            text(lookup, "NewGuildMasterId"));
+    GuildSync.send(ctx,
         clientSession,
         32941,
         GuildSync.m(
             "GuildId",
-            string(lookup, "GuildId"),
+            text(lookup, "GuildId"),
             "CurrentMasterId",
-            string(lookup, "CurrentGuildMasterId"),
+            text(lookup, "CurrentGuildMasterId"),
             "NewMasterId",
-            string(lookup, "NewGuildMasterId"),
+            text(lookup, "NewGuildMasterId"),
             "Result",
             currentChange.result() == 0 ? "SUCCESS" : "NOT_HAVE_PERMISSION"));
     if (currentChange.changed()) {
@@ -134,11 +137,11 @@ public final class GuildHandler {
               15682,
               GuildSync.m(
                   "GuildId",
-                  string(lookup, "GuildId"),
+                  text(lookup, "GuildId"),
                   "CurrentMasterId",
-                  string(lookup, "CurrentGuildMasterId"),
+                  text(lookup, "CurrentGuildMasterId"),
                   "NewMasterId",
-                  string(lookup, "NewGuildMasterId"),
+                  text(lookup, "NewGuildMasterId"),
                   "Grade",
                   3L));
 
@@ -156,105 +159,11 @@ public final class GuildHandler {
     }
   }
 
-  private void inviteGuildMember(
-      Session clientSession, long characterId, Map<String, Object> lookup) {
-    GuildDao.Change localChange =
-        this.dao.invite(
-            characterId,
-            string(lookup, "GuildId"),
-            string(lookup, "InviterId"),
-            string(lookup, "InviteeId"));
-    GuildDao.Member member =
-        localChange.guild() == null
-            ? null
-            : this.dao.members(localChange.guild().oid()).stream()
-                .filter(inputMember -> inputMember.character() == characterId)
-                .findFirst()
-                .orElse(null);
-    Packet currentPacket =
-        GuildSync.packet(
-            14307,
-            GuildSync.m(
-                "GuildId",
-                string(lookup, "GuildId"),
-                "OidGuild",
-                localChange.guild() == null ? 0L : localChange.guild().oid(),
-                "InviterId",
-                string(lookup, "InviterId"),
-                "OidInviter",
-                member == null ? 0L : member.oidPlayer(),
-                "InviteeId",
-                string(lookup, "InviteeId"),
-                "Result",
-                (long) localChange.result(),
-                "BlockExpiration",
-                0L));
-    this.ctx.sendRaw(clientSession, currentPacket);
-    if (localChange.changed()) {
-      for (Session localClientSession : this.ctx.sessions().all()) {
-        if ((long) localClientSession.characterId() == localChange.target()) {
-          this.ctx.sendRaw(localClientSession, currentPacket);
-        }
-      }
-    }
-  }
-
   private void publishFloatingGuild(
       Session clientSession, Map<String, Object> lookup, CharacterDao.Character actor) {
-    String currentString = string(lookup, "PlayerId");
+    String currentString = text(lookup, "PlayerId");
     GuildSync.floating(
         this.ctx, clientSession, List.of(currentString.isBlank() ? actor.name() : currentString));
-  }
-
-  private void decideMembershipApplication(
-      Session clientSession, long characterId, Map<String, Object> lookup, int handleIndex) {
-    boolean enabled = handleIndex == 33255;
-    GuildDao.Change change2 =
-        this.dao.approve(
-            characterId, string(lookup, "GuildId"), number(lookup, "OidTargetPlayer"), enabled);
-    if (enabled) {
-      this.send(
-          clientSession,
-          63803,
-          GuildSync.m(
-              "GuildId",
-              string(lookup, "GuildId"),
-              "Result",
-              (long) change2.result(),
-              "IsForTargetUser",
-              0L,
-              "IsNoviceGuild",
-              0L));
-      if (change2.changed()) {
-        for (Session clientSession2 : this.ctx.sessions().all()) {
-          if ((long) clientSession2.characterId() == change2.target()) {
-            this.send(
-                clientSession2,
-                63803,
-                GuildSync.m(
-                    "GuildId",
-                    string(lookup, "GuildId"),
-                    "Result",
-                    0L,
-                    "IsForTargetUser",
-                    1L,
-                    "IsNoviceGuild",
-                    0L));
-            GuildSync.snapshot(this.ctx, clientSession2, true);
-          }
-        }
-      }
-    } else {
-      this.send(
-          clientSession,
-          33600,
-          GuildSync.m("GuildId", string(lookup, "GuildId"), "Result", (long) change2.result()));
-    }
-
-    if (change2.changed()) {
-      this.notifyApplicants(change2.guild());
-      GuildSync.refreshGuild(this.ctx, change2.guild().oid());
-    }
   }
 
   private void updateMemberMemo(
@@ -262,10 +171,10 @@ public final class GuildHandler {
     GuildDao.Change change3 =
         this.dao.edit(
             characterId,
-            string(lookup, "GuildId"),
-            string(lookup, "TargetPlayerID"),
+            text(lookup, "GuildId"),
+            text(lookup, "TargetPlayerID"),
             "memo",
-            string(lookup, "Memo"),
+            text(lookup, "Memo"),
             "");
     GuildDao.Member currentMember =
         change3.guild() == null
@@ -274,18 +183,18 @@ public final class GuildHandler {
                 .filter(localMember -> localMember.character() == change3.target())
                 .findFirst()
                 .orElse(null);
-    this.send(
+    GuildSync.send(ctx,
         clientSession,
         38447,
         GuildSync.m(
             "Result",
             (long) change3.result(),
             "TargetId",
-            string(lookup, "TargetPlayerID"),
+            text(lookup, "TargetPlayerID"),
             "TargetOidPlayer",
             currentMember == null ? 0L : currentMember.oidPlayer(),
             "Memo",
-            string(lookup, "Memo"),
+            text(lookup, "Memo"),
             "BlockExpiration",
             0L));
     if (change3.changed()) {
@@ -307,12 +216,12 @@ public final class GuildHandler {
     GuildDao.Change change4 =
         this.dao.edit(
             characterId,
-            string(lookup, "GuildId"),
-            string(lookup, "TargetPlayerId"),
+            text(lookup, "GuildId"),
+            text(lookup, "TargetPlayerId"),
             "grade",
             text,
-            string(lookup, "Title"));
-    this.send(
+            text(lookup, "Title"));
+    GuildSync.send(ctx,
         clientSession,
         41093,
         GuildSync.m(
@@ -331,9 +240,9 @@ public final class GuildHandler {
 
   private void publishGuildMemos(Session clientSession, long characterId) {
     GuildDao.Guild localGuild = this.dao.current(characterId);
-    this.send(clientSession, 20878, GuildSync.m("Step", 0L, "MemoList", List.of()));
+    GuildSync.send(ctx, clientSession, 20878, GuildSync.m("Step", 0L, "MemoList", List.of()));
     if (localGuild != null) {
-      this.send(
+      GuildSync.send(ctx,
           clientSession,
           20878,
           GuildSync.m(
@@ -345,7 +254,7 @@ public final class GuildHandler {
                   .toList()));
     }
 
-    this.send(clientSession, 20878, GuildSync.m("Step", 2L, "MemoList", List.of()));
+    GuildSync.send(ctx, clientSession, 20878, GuildSync.m("Step", 2L, "MemoList", List.of()));
   }
 
   private void editGuildNoticeOrPromotion(
@@ -353,12 +262,12 @@ public final class GuildHandler {
     GuildDao.Change change5 =
         this.dao.edit(
             characterId,
-            string(lookup, "GuildId"),
+            text(lookup, "GuildId"),
             "",
             handleIndex == 28561 ? "notice" : "promotion",
-            string(lookup, handleIndex == 28561 ? "Title" : "Promotion"),
-            handleIndex == 28561 ? string(lookup, "Content") : "");
-    this.send(
+            text(lookup, handleIndex == 28561 ? "Title" : "Promotion"),
+            handleIndex == 28561 ? text(lookup, "Content") : "");
+    GuildSync.send(ctx,
         clientSession,
         handleIndex == 28561 ? '\ue8c4' : '\u9371',
         GuildSync.m("Result", (long) change5.result(), "BlockReason", "", "BlockExpiration", 0L));
@@ -367,105 +276,11 @@ public final class GuildHandler {
     }
   }
 
-  private void answerGuildInvitation(
-      Session clientSession,
-      long characterId,
-      Map<String, Object> lookup,
-      CharacterDao.Character actor) {
-    boolean currentEnabled = number(lookup, "Result") == 7L;
-    GuildDao.Change change6 =
-        this.dao.acceptInvite(
-            characterId,
-            string(lookup, "GuildId"),
-            number(lookup, "OidGuild"),
-            string(lookup, "InviterId"),
-            number(lookup, "OidInviter"),
-            string(lookup, "InviteeId"),
-            currentEnabled);
-    GuildDao.Member member3 =
-        change6.guild() == null
-            ? null
-            : this.dao.members(change6.guild().oid()).stream()
-                .filter(member4 -> member4.character() == characterId)
-                .findFirst()
-                .orElse(null);
-    CharacterDao.Character localCharacter = actor;
-    if (member3 == null) {
-      member3 =
-          new GuildDao.Member(
-              characterId,
-              0L,
-              localCharacter.name(),
-              localCharacter.level(),
-              this.ctx.classCodeOf(localCharacter.classId()),
-              "NORMAL",
-              "",
-              "",
-              0L,
-              0L,
-              0L,
-              characterId);
-    }
-
-    Packet localPacket =
-        GuildSync.packet(
-            2091,
-            GuildSync.m(
-                "GuildId",
-                string(lookup, "GuildId"),
-                "InviterId",
-                string(lookup, "InviterId"),
-                "InviteeMember",
-                GuildSync.member(this.ctx, member3),
-                "Result",
-                (long) change6.result(),
-                "BlockExpiration",
-                0L));
-    this.ctx.sendRaw(clientSession, localPacket);
-    long character2 = this.dao.character(string(lookup, "InviterId"));
-
-    for (Session clientSession3 : this.ctx.sessions().all()) {
-      if ((long) clientSession3.characterId() == character2) {
-        this.ctx.sendRaw(clientSession3, localPacket);
-      }
-    }
-
-    if (change6.changed() && currentEnabled) {
-      GuildSync.snapshot(this.ctx, clientSession, true);
-      GuildSync.refreshGuild(this.ctx, change6.guild().oid());
-    }
-  }
-
-  private void submitGuildApplication(
-      Session clientSession, long characterId, Map<String, Object> lookup) {
-    GuildDao.Change change7 =
-        this.dao.apply(
-            characterId,
-            number(lookup, "OidGuild"),
-            string(lookup, "TargetGuildID"),
-            string(lookup, "Memo"));
-    this.send(
-        clientSession,
-        59755,
-        GuildSync.m(
-            "Result",
-            (long) change7.result(),
-            "OidGuild",
-            change7.guild() == null ? 0L : change7.guild().oid(),
-            "GuildId",
-            change7.guild() == null ? string(lookup, "TargetGuildID") : change7.guild().id(),
-            "BlockExpiration",
-            0L));
-    if (change7.changed()) {
-      this.notifyApplicants(change7.guild());
-    }
-  }
-
   private void disbandGuild(Session clientSession, long characterId, Map<String, Object> lookup) {
     GuildDao.Guild guild2 = this.dao.current(characterId);
     List entries = guild2 == null ? List.of() : this.dao.members(guild2.oid());
-    GuildDao.Change change8 = this.dao.breakup(characterId, string(lookup, "GuildId"));
-    this.send(clientSession, 12395, GuildSync.m("Result", (long) change8.result()));
+    GuildDao.Change change8 = this.dao.breakup(characterId, text(lookup, "GuildId"));
+    GuildSync.send(ctx, clientSession, 12395, GuildSync.m("Result", (long) change8.result()));
     if (change8.changed()) {
       for (GuildDao.Member member5 :
           (java.lang.Iterable<GuildDao.Member>) (java.lang.Iterable<?>) (entries)) {
@@ -480,10 +295,6 @@ public final class GuildHandler {
     }
   }
 
-  private void publishGuildApplicants(Session clientSession, Map<String, Object> lookup) {
-    this.applicants(clientSession, string(lookup, "GuildId"));
-  }
-
   private void publishGuildSnapshot(Session clientSession) {
     GuildSync.snapshot(this.ctx, clientSession, false);
   }
@@ -491,12 +302,12 @@ public final class GuildHandler {
   private void expelGuildMember(
       Session clientSession, long characterId, Map<String, Object> lookup) {
     GuildDao.Change change9 =
-        this.dao.kick(characterId, string(lookup, "GuildId"), string(lookup, "ExpelleeId"));
-    this.send(
+        this.dao.kick(characterId, text(lookup, "GuildId"), text(lookup, "ExpelleeId"));
+    GuildSync.send(ctx,
         clientSession, 3479, GuildSync.m("Result", (long) change9.result(), "BlockExpiration", 0L));
     if (change9.changed()) {
       GuildSync.removed(
-          this.ctx, change9.guild(), string(lookup, "ExpelleeId"), change9.target(), true);
+          this.ctx, change9.guild(), text(lookup, "ExpelleeId"), change9.target(), true);
 
       for (Session clientSession5 : this.ctx.sessions().all()) {
         if ((long) clientSession5.characterId() == change9.target()) {
@@ -510,22 +321,11 @@ public final class GuildHandler {
 
   private void queryGuildAvailability(
       Session clientSession, long characterId, Map<String, Object> lookup) {
-    this.send(
+    GuildSync.send(ctx,
         clientSession,
         1135,
         GuildSync.m(
-            "Result", (long) this.dao.available(characterId, string(lookup, "TargetGuildID"))));
-  }
-
-  private void cancelGuildApplication(
-      Session clientSession, long characterId, Map<String, Object> lookup) {
-    GuildDao.Guild guild3 = this.dao.find(number(lookup, "OidGuild"), string(lookup, "GuildId"));
-    int cancel =
-        this.dao.cancel(characterId, number(lookup, "OidGuild"), string(lookup, "GuildId"));
-    this.send(clientSession, 30280, GuildSync.m("Result", (long) cancel));
-    if (guild3 != null && cancel == 0) {
-      this.notifyApplicants(guild3);
-    }
+            "Result", (long) this.dao.available(characterId, text(lookup, "TargetGuildID"))));
   }
 
   private void leaveGuild(
@@ -533,13 +333,13 @@ public final class GuildHandler {
       long characterId,
       Map<String, Object> lookup,
       CharacterDao.Character actor) {
-    GuildDao.Change change10 = this.dao.leave(characterId, string(lookup, "GuildId"));
-    this.send(
+    GuildDao.Change change10 = this.dao.leave(characterId, text(lookup, "GuildId"));
+    GuildSync.send(ctx,
         clientSession,
         10664,
         GuildSync.m(
             "GuildId",
-            string(lookup, "GuildId"),
+            text(lookup, "GuildId"),
             "Result",
             (long) change10.result(),
             "BlockExpiration",
@@ -554,94 +354,26 @@ public final class GuildHandler {
   }
 
   private void searchGuilds(Session clientSession, Map<String, Object> lookup) {
-    List currentEntries =
+    var matches =
         this.dao.search(
-            string(lookup, "SearchWord"),
+            text(lookup, "SearchWord"),
             (int) number(lookup, "SearchType"),
             (int) number(lookup, "MinimumLevel"),
             (int) number(lookup, "MaximumLevel"),
             (int) number(lookup, "AlignType"));
-    this.send(
+    GuildSync.send(ctx,
         clientSession,
         24556,
         GuildSync.m(
             "Result",
             0L,
             "GuildList",
-            currentEntries.stream()
+            matches.stream()
                 .map(
                     value ->
                         GuildSync.m(
-                            "Value", GuildSync.publicData(this.ctx, (GuildDao.Guild) value)))
+                            "Value", GuildSync.publicData(ctx, value)))
                 .toList()));
   }
 
-  private void applicants(Session clientSession, String applicantsKey) {
-    GuildDao.Guild currentGuild = this.dao.current((long) clientSession.characterId());
-    GuildDao.Member member =
-        currentGuild == null
-            ? null
-            : this.dao.members(currentGuild.oid()).stream()
-                .filter(
-                    inputMember -> inputMember.character() == (long) clientSession.characterId())
-                .findFirst()
-                .orElse(null);
-    boolean enabled =
-        currentGuild != null
-            && !currentGuild.novice()
-            && currentGuild.id().equals(applicantsKey)
-            && member != null
-            && List.of("MASTER", "MANAGER").contains(member.grade());
-    this.send(
-        clientSession,
-        48053,
-        GuildSync.m(
-            "Result",
-            enabled ? 0L : 1L,
-            "ApplicantList",
-            enabled
-                ? this.dao.applicants(currentGuild.oid()).stream()
-                    .map(
-                        applicant ->
-                            GuildSync.m(
-                                "Value",
-                                GuildSync.m(
-                                    "OidPlayer",
-                                    applicant.oidPlayer(),
-                                    "PlayerId",
-                                    applicant.name(),
-                                    "ClassType",
-                                    applicant.classCode(),
-                                    "Level",
-                                    (long) applicant.level(),
-                                    "Message",
-                                    applicant.memo(),
-                                    "IsOvercome",
-                                    0L)))
-                    .toList()
-                : List.of()));
-  }
-
-  private void notifyApplicants(GuildDao.Guild inputGuild) {
-    for (Session clientSession : this.ctx.sessions().all()) {
-      if (clientSession.characterId() > 0) {
-        GuildDao.Guild currentGuild = this.dao.current((long) clientSession.characterId());
-        if (currentGuild != null && currentGuild.oid() == inputGuild.oid()) {
-          this.applicants(clientSession, inputGuild.id());
-        }
-      }
-    }
-  }
-
-  private void send(Session clientSession, int sendIndex, Map<String, Object> lookup) {
-    this.ctx.sendRaw(clientSession, GuildSync.packet(sendIndex, lookup));
-  }
-
-  private static String string(Map<String, Object> lookup, String stringKey) {
-    return (String) lookup.get(stringKey);
-  }
-
-  private static long number(Map<String, Object> lookup, String numberKey) {
-    return ((Number) lookup.get(numberKey)).longValue();
-  }
 }

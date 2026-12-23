@@ -45,10 +45,8 @@ public final class PhaseBStageReplayRegression {
   public static void main(String[] args) throws Exception {
     System.setProperty("jfzr.replay.legacyFallback", "false");
     Path dir = Files.createTempDirectory("phase-b-stage-replay-");
-    Path dbPath = dir.resolve("test.db");
-    String resourceRoot = resolveResourceRoot();
-    ServerConfig config = buildConfig(dbPath, resourceRoot);
-    Database db = new Database(dbPath.toString(), SoloBalance.VANILLA);
+    var config = buildConfig(dir.resolve("test.db"), resolveResourceRoot());
+    var db = new Database(config.databasePath(), SoloBalance.VANILLA);
     EmbeddedChannel channel = new EmbeddedChannel();
     GameContext ctx = null;
     try {
@@ -62,6 +60,12 @@ public final class PhaseBStageReplayRegression {
       var role = ctx.characters().findById(1L);
       check(role != null, "seeded character exists");
       session.selectCharacter(role);
+      if (args.length == 1 && "--ordinary-guild-application".equals(args[0])) {
+        copyStaticTables(db, List.of("guild_application", "guild_invitation"), false);
+        org.jfzr.game.ZenithGuildStageRegression.applicationRoute(
+            ctx, handler, session, db, () -> drainOpcodes(channel));
+        return;
+      }
       if (args.length == 1 && args[0].startsWith("--ordinary-warp-")) {
         StageWarpPresenceCases.testStepInWarpGate(handler, session, channel, db);
         if ("--ordinary-warp-order".equals(args[0])) {

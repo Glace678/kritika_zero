@@ -140,108 +140,8 @@ public final class GuildSync {
     return java.util.Objects.toString(clientSession.currentStage(), "");
   }
 
-  public static Map<String, Object> member(GameContext gameContext, GuildDao.Member inputMember) {
-    Session clientSession =
-        gameContext.sessions().all().stream()
-            .filter(
-                inputClientSession ->
-                    (long) inputClientSession.characterId() == inputMember.character()
-                        && inputClientSession.channel() != null
-                        && inputClientSession.channel().isActive())
-            .findFirst()
-            .orElse(null);
-    long attackPower = memberCombatPower(gameContext, inputMember);
-
-    Map<String, Object> member =
-        m(
-            "OidPlayer",
-            inputMember.oidPlayer(),
-            "PlayerId",
-            inputMember.name(),
-            "ClassType",
-            inputMember.classCode(),
-            "Level",
-            (long) inputMember.level(),
-            "Grade",
-            inputMember.grade(),
-            "Title",
-            inputMember.title(),
-            "LatestLogOutTime",
-            0L,
-            "Joined",
-            time(inputMember.joined()),
-            "Memo",
-            inputMember.memo(),
-            "ChannelName",
-            clientSession == null ? "" : gameContext.config().worldName(),
-            "ChannelId",
-            clientSession == null ? "" : "local-game",
-            "CurrentStageId",
-            memberStage(clientSession),
-            "ReceivedSiegeReward",
-            List.of(),
-            "AttendedSiege",
-            List.of(),
-            "IsOnline",
-            clientSession == null ? 0L : 1L,
-            "IsParty",
-            0L,
-            "IsVillage",
-            clientSession != null && clientSession.villageEntry() ? 1L : 0L);
-    appendMemberProgress(member, inputMember, attackPower);
-    return member;
-  }
-
-  private static void appendMemberProgress(
-      Map<String, Object> member, GuildDao.Member inputMember, long attackPower) {
-    member.putAll(
-        m(
-            "IsReturnee",
-            0L,
-            "PvpGradeNumber",
-            0L,
-            "Coin",
-            inputMember.coin(),
-            "ContributionPoint",
-            inputMember.contribution(),
-            "AttackPower",
-            attackPower,
-            "IsOvercome",
-            0L,
-            "BossPoint",
-            0L,
-            "WeeklyContributionWarPoint",
-            0L,
-            "SiegeCoin",
-            0L,
-            "TotalSiegePoint",
-            0L,
-            "WeeklySiegePoint",
-            0L,
-            "WeeklyDonateCoinForSiege",
-            0L,
-            "ReceivedDia",
-            0L));
-  }
-
-  private static long memberCombatPower(GameContext gameContext, GuildDao.Member inputMember) {
-    long attackPower = 0L;
-    CharacterDao.Character character = gameContext.characters().findById(inputMember.character());
-    if (character != null) {
-      Map lookup =
-          gameContext
-              .playerStatuses()
-              .calculate(
-                  inputMember.classCode(),
-                  inputMember.level(),
-                  gameContext.equipment().snapshot(inputMember.character()))
-              .values();
-      attackPower =
-          (long)
-              new StageCombatPowerCalculator(gameContext.database())
-                  .calculate(inputMember.classCode(), inputMember.level(), lookup);
-    }
-    return attackPower;
+  public static Map<String, Object> member(GameContext context, GuildDao.Member member) {
+    return GuildMemberProjection.fields(context, member);
   }
 
   public static Packet info(GameContext gameContext, Session clientSession) {
@@ -463,16 +363,29 @@ public final class GuildSync {
   }
 
   public static Map<String, Object> m(Object... arguments) {
-    LinkedHashMap orderedLookup = new LinkedHashMap();
-
-    for (byte flag = 0; flag < arguments.length; flag += 2) {
-      orderedLookup.put((String) arguments[flag], arguments[flag + 1]);
+    if ((arguments.length & 1) != 0) {
+      throw new IllegalArgumentException("Guild fields must be name/value pairs");
     }
-
+    var orderedLookup = new LinkedHashMap<String, Object>();
+    for (int index = 0; index < arguments.length; index += 2) {
+      orderedLookup.put((String) arguments[index], arguments[index + 1]);
+    }
     return orderedLookup;
   }
 
-  private static long time(long timeId) {
+  static void send(GameContext context, Session recipient, int opcode, Map<String, Object> fields) {
+    context.sendRaw(recipient, packet(opcode, fields));
+  }
+
+  static String text(Map<String, Object> fields, String name) {
+    return (String) fields.get(name);
+  }
+
+  static long number(Map<String, Object> fields, String name) {
+    return ((Number) fields.get(name)).longValue();
+  }
+
+  static long time(long timeId) {
     return timeId <= 0L
         ? 0L
         : LoginProtocolCodec.appleMicroseconds(

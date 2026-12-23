@@ -55,7 +55,69 @@ public final class ZenithGuildStageRegression {
     }
   }
 
+  public static void applicationRoute(GameContext context, org.jfzr.handler.GameHandler handler,
+      Session selected, org.jfzr.data.Database db, java.util.function.Supplier<java.util.List<Integer>> replies)
+      throws Exception {
+    // Two ordinary high-level characters and one declared guild in the isolated database.
+    try (var connection = db.open(); var setup = connection.createStatement()) {
+      setup.execute("UPDATE game_character SET level=99 WHERE id=1");
+      setup.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold)"
+          + " VALUES(2,1,1,'GuildRosterOwner',1,99,0,100)");
+      setup.execute("INSERT INTO game_guild(id,guild_id,master_character_id,capacity)"
+          + " VALUES(723,'RosterDemo',2,20)");
+      setup.execute("INSERT INTO guild_member(character_id,guild_id,grade,joined_at)"
+          + " VALUES(2,723,'MASTER',0)");
+    }
+    var request = GuildSync.m("TargetGuildID", "RosterDemo", "Memo", "First", "OidGuild", 723L);
+    request(handler, selected, 38596, request, 59755, replies);
+    request.put("Memo", "Second");
+    request(handler, selected, 38596, request, 59755, replies);
+    var guilds = new org.jfzr.data.dao.GuildDao(db);
+    var applicants = guilds.applicants(723);
+    if (applicants.size() != 1 || !applicants.getFirst().memo().equals("Second")) {
+      throw new AssertionError("normal duplicate application must update only its own memo");
+    }
+    var list = GuildSync.m("GuildId", "RosterDemo");
+    request(handler, selected, 41007, list, 48053, replies);
+    selected.selectCharacter(context.characters().findById(2));
+    request(handler, selected, 41007, list, 48053, replies);
+    selected.selectCharacter(context.characters().findById(1));
+    request(handler, selected, 54617, GuildSync.m("GuildId", "RosterDemo", "OidGuild", 723L),
+        30280, replies);
+    if (!guilds.applicants(723).isEmpty() || guilds.current(2).oid() != 723L) {
+      throw new AssertionError("ordinary cancellation must leave the guild owner and no application");
+    }
+    System.out.println("PASS registered guild application, replay, two selected roster views and cancellation");
+  }
+
+  private static void request(org.jfzr.handler.GameHandler handler, Session selected, int opcode,
+      java.util.Map<String, Object> fields, int response,
+      java.util.function.Supplier<java.util.List<Integer>> replies) {
+    var encoded = org.jfzr.protocol.GuildCodec.encode(opcode, fields);
+    var body = java.util.Arrays.copyOf(encoded, encoded.length + 3);
+    handler.onPacket(selected, new org.jfzr.protocol.Packet(opcode, body));
+    if (!replies.get().contains(response)) {
+      throw new AssertionError("missing normal guild reply " + response);
+    }
+  }
+
+  private static void largeFieldMap() {
+    var fields = new Object[160];
+    var expected = new java.util.LinkedHashMap<String, Object>();
+    for (int n = 0; n < 80; n++) {
+      fields[2 * n] = "field-" + n;
+      fields[2 * n + 1] = n;
+      expected.put("field-" + n, n);
+    }
+    var result = GuildSync.m(fields);
+    if (!new java.util.ArrayList<>(expected.entrySet()).equals(
+        new java.util.ArrayList<>(result.entrySet()))) {
+      throw new AssertionError("guild fields must keep their values and original order");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    largeFieldMap();
     check(null, "");
     Session client = new Session("synthetic-scene", null, Stage.GAME);
     client.characterId(1);
