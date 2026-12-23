@@ -175,7 +175,37 @@ public final class ZenithLicenseBoundary {
     Files.delete(root);
   }
 
+  /** Only copy a six-table static fixture; the actual importer never receives the caller's file. */
+  private static void importFixture(Path fixture, Path resources) throws Exception {
+    var allowed = java.util.Set.of("StageInfo", "Quest", "stage_difficulty_rule",
+        "quest_stage_license_reward", "stage_default_license", "gameplay_import_state");
+    var tables = new java.util.TreeSet<String>();
+    var balance = org.jfzr.balance.SoloBalance.VANILLA;
+    try (var snapshot = Database.readOnlySnapshot(fixture, balance);
+        var connection = snapshot.open();
+        var statement = connection.createStatement();
+        var rows = statement.executeQuery("SELECT name FROM sqlite_schema WHERE type='table'")) {
+      while (rows.next()) {
+        String name = rows.getString(1);
+        if (!name.startsWith("sqlite_")) {
+          tables.add(name);
+        }
+      }
+    }
+    check(tables.equals(allowed), "requires a six-table static license fixture without player tables");
+    Path folder = Files.createTempDirectory(fixture.toAbsolutePath().getParent(), "license-import-");
+    Path result = Files.copy(fixture, folder.resolve("result.db"));
+    try (var db = new Database(result.toString())) {
+      org.jfzr.data.StageLicenseRulesImporter.apply(db, resources.toString());
+    }
+    System.out.println("P22_LICENSE_DB=" + result.toAbsolutePath());
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && "--static-xml-fixture".equals(args[0])) {
+      importFixture(Path.of(args[1]), Path.of(args[2]));
+      return;
+    }
     check(args.length == 0, "does not accept a database path");
     isolated(false);
     isolated(true);

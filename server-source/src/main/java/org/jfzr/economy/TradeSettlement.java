@@ -1,3 +1,7 @@
+// 【模块职责】在双人交易确认或取消时划拨、退还货币和物品。
+// 【上游入口与下游输出】TradeTransactionService 传入会话及事务连接；返回实收余额或退款总量。
+// 【线程模型与不变量】不自行开事务，保留 UID、双向余额与手续费守恒检查。
+// 【安全修改指南】变更结算顺序或金额后复跑普通双向托管、取消与结算回归。
 package org.jfzr.economy;
 
 import static org.jfzr.economy.TradeEscrowStore.loadCurrencies;

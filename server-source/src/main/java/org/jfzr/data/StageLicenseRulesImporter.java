@@ -12,21 +12,16 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
-import javax.xml.stream.XMLInputFactory;
-import javax.xml.stream.XMLStreamException;
-import javax.xml.stream.XMLStreamReader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -47,41 +42,8 @@ public final class StageLicenseRulesImporter {
       connection.setAutoCommit(false);
 
       try {
-        StageLicenseRulesImporter.Selection stageSources =
-            selectSources(connection, "StageInfo", false);
-        StageLicenseRulesImporter.Selection questSources =
-            selectSources(connection, "Quest", true);
-        TreeMap<String, StageLicenseRulesImporter.Source> sourcesByPath = new TreeMap<>();
-
-        for (String relativeSource : stageSources.files()) {
-          sourcesByPath.computeIfAbsent(relativeSource, StageLicenseRulesImporter.Source::new);
-        }
-
-        for (String questFile : questSources.files()) {
-          sourcesByPath.computeIfAbsent(questFile, StageLicenseRulesImporter.Source::new);
-        }
-
-        stageSources
-            .owners()
-            .forEach(
-                (stageId, stageFile) ->
-                    ((StageLicenseRulesImporter.Source) sourcesByPath.get(stageFile))
-                        .stages.add(stageId));
-        questSources
-            .owners()
-            .forEach(
-                (questId, questFile) ->
-                    ((StageLicenseRulesImporter.Source) sourcesByPath.get(questFile))
-                        .quests.add(questId));
-        String generalFile =
-            Files.exists(databaseRoot.resolve("GeneralInfo_CN.xml"))
-                ? "GeneralInfo_CN.xml"
-                : "GeneralInfo.xml";
-        sourcesByPath.computeIfAbsent(generalFile, StageLicenseRulesImporter.Source::new).general =
-            true;
-        java.util.Map<String, String> prior = new java.util.HashMap<>();
-        int importedCount =
-            refreshChangedLicenseSources(connection, prior, sourcesByPath, databaseRoot);
+        var ownedSources = sourcesFor(connection, databaseRoot);
+        int importedCount = refreshChangedLicenseSources(connection, ownedSources, databaseRoot);
 
         connection.commit();
         log.info(
@@ -98,90 +60,100 @@ public final class StageLicenseRulesImporter {
     }
   }
 
-  private static int refreshChangedLicenseSources(
-      Connection connection,
-      Map<String, String> prior,
-      TreeMap<String, StageLicenseRulesImporter.Source> sourcesByPath,
-      Path databaseRoot)
-      throws Exception {
-    try (PreparedStatement stmt =
-        connection.prepareStatement(
-            "SELECT source,stamp FROM gameplay_import_state WHERE source LIKE ?")) {
-      stmt.setString(1, IMPORT_VERSION + ":%");
-      try (ResultSet rs = stmt.executeQuery()) {
-        while (rs.next()) {
-          prior.put(rs.getString(1), rs.getString(2));
-        }
-      }
-    }
-    int importedCount = 0;
-    var sourcesList = new ArrayList<StageLicenseRulesImporter.Source>(sourcesByPath.values());
-    var resolvedPaths = new Path[sourcesList.size()];
-    for (int idx = 0; idx < sourcesList.size(); idx++) {
-      resolvedPaths[idx] = safeFile(databaseRoot, sourcesList.get(idx).relative);
-    }
-    String[] computedStamps = new String[sourcesList.size()];
-    int threads =
-        Math.min(
-            Math.max(1, Runtime.getRuntime().availableProcessors()),
-            Math.min(4, Math.max(1, sourcesList.size())));
-    if (threads > 1 && sourcesList.size() >= 4) {
-      var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
-      try {
-        var futures = new ArrayList<java.util.concurrent.Future<String>>(sourcesList.size());
-        for (int idx = 0; idx < sourcesList.size(); idx++) {
-          final Path sourcePath = resolvedPaths[idx];
-          final StageLicenseRulesImporter.Source source = sourcesList.get(idx);
-          futures.add(pool.submit(() -> stamp(sourcePath, source)));
-        }
-        for (int idx = 0; idx < futures.size(); idx++) {
-          computedStamps[idx] = awaitLicenseStamp(futures.get(idx));
-        }
-      } finally {
-        pool.shutdownNow();
-      }
-    } else {
-      for (int idx = 0; idx < sourcesList.size(); idx++) {
-        computedStamps[idx] = stamp(resolvedPaths[idx], sourcesList.get(idx));
-      }
-    }
-
-    for (int idx = 0; idx < sourcesList.size(); idx++) {
-      StageLicenseRulesImporter.Source currentSource = sourcesList.get(idx);
-      Path resolvedSource = resolvedPaths[idx];
-      String computedStamp = computedStamps[idx];
-      String stampKey = "stage-license-rules-v1:" + currentSource.relative;
-      if (!(!computedStamp.equals(prior.get(stampKey)))) {
-        continue;
-      }
-
-      importFile(connection, resolvedSource, currentSource);
-
-      try (PreparedStatement insertGameplayImportState =
-          connection.prepareStatement(
-              "INSERT INTO gameplay_import_state(source,stamp) VALUES(?,?) ON"
-                  + " CONFLICT(source) DO UPDATE SET stamp=excluded.stamp")) {
-        insertGameplayImportState.setString(1, stampKey);
-        insertGameplayImportState.setString(2, computedStamp);
-        insertGameplayImportState.executeUpdate();
-      }
-
-      importedCount++;
-    }
-    return importedCount;
+  private static TreeMap<String, Source> sourcesFor(Connection connection, Path root) throws Exception {
+    var stages = selectSources(connection, "StageInfo", false);
+    var quests = selectSources(connection, "Quest", true);
+    var sources = new TreeMap<String, Source>();
+    stages.files().forEach(file -> sources.computeIfAbsent(file, Source::new));
+    quests.files().forEach(file -> sources.computeIfAbsent(file, Source::new));
+    stages.owners().forEach((id, file) -> sources.get(file).stages.add(id));
+    quests.owners().forEach((id, file) -> sources.get(file).quests.add(id));
+    String general = Files.exists(root.resolve("GeneralInfo_CN.xml")) ? "GeneralInfo_CN.xml" : "GeneralInfo.xml";
+    sources.computeIfAbsent(general, Source::new).general = true;
+    return sources;
   }
 
-  private static StageLicenseRulesImporter.Selection selectSources(
+  private record Input(Source owner, Path path) {}
+
+  private static Map<String, String> previousStamps(Connection connection) throws Exception {
+    var prior = new java.util.HashMap<String, String>();
+    String sql = "SELECT source,stamp FROM gameplay_import_state WHERE source LIKE ?";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setString(1, IMPORT_VERSION + ":%");
+      try (var rows = statement.executeQuery()) {
+        while (rows.next()) {
+          prior.put(rows.getString(1), rows.getString(2));
+        }
+      }
+    }
+    return prior;
+  }
+
+  private static int refreshChangedLicenseSources(Connection connection, TreeMap<String, Source> sources,
+      Path root) throws Exception {
+    var prior = previousStamps(connection);
+    var inputs = new ArrayList<Input>(sources.size());
+    for (Source source : sources.values()) {
+      inputs.add(new Input(source, safeFile(root, source.relative)));
+    }
+    String[] stamps = readStamps(inputs);
+    String sql = "INSERT INTO gameplay_import_state(source,stamp) VALUES(?,?) "
+        + "ON CONFLICT(source) DO UPDATE SET stamp=excluded.stamp";
+    int changed = 0;
+    try (var update = connection.prepareStatement(sql)) {
+      for (int index = 0; index < inputs.size(); index++) {
+        Input input = inputs.get(index);
+        String key = IMPORT_VERSION + ":" + input.owner().relative;
+        if (stamps[index].equals(prior.get(key))) {
+          continue;
+        }
+        StageLicenseDocument.importFile(connection, input.path(), input.owner());
+        update.setString(1, key);
+        update.setString(2, stamps[index]);
+        update.executeUpdate();
+        changed++;
+      }
+    }
+    return changed;
+  }
+
+  private static String[] readStamps(java.util.List<Input> inputs) throws Exception {
+    var stamps = new String[inputs.size()];
+    int threads = Math.min(4, Math.min(Runtime.getRuntime().availableProcessors(), inputs.size()));
+    if (threads <= 1 || inputs.size() < 4) {
+      var reader = new StampReader();
+      for (int index = 0; index < inputs.size(); index++) {
+        stamps[index] = reader.stamp(inputs.get(index).path(), inputs.get(index).owner());
+      }
+      return stamps;
+    }
+    var readers = ThreadLocal.withInitial(StampReader::new);
+    var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+    try {
+      var work = new ArrayList<java.util.concurrent.Future<String>>(inputs.size());
+      for (Input input : inputs) {
+        work.add(pool.submit(() -> readers.get().stamp(input.path(), input.owner())));
+      }
+      for (int index = 0; index < work.size(); index++) {
+        stamps[index] = awaitLicenseStamp(work.get(index));
+      }
+      return stamps;
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static Selection selectSources(
       Connection connection, String tableName, boolean includeQuest) throws Exception {
-    LinkedHashMap ownerPaths = new LinkedHashMap();
-    LinkedHashSet sourceFiles = new LinkedHashSet();
+    var ownerPaths = new LinkedHashMap<String, String>();
+    var sourceFiles = new LinkedHashSet<String>();
 
     try (Statement statement = connection.createStatement();
         ResultSet rows =
             statement.executeQuery("SELECT Id,src_file FROM " + tableName + " ORDER BY row_id"); ) {
       while (rows.next()) {
         String sourcePath = rows.getString(2);
-        if (!(sourcePath != null && !sourcePath.isBlank())) {
+        if (sourcePath == null || sourcePath.isBlank()) {
           continue;
         }
 
@@ -189,7 +161,7 @@ public final class StageLicenseRulesImporter {
         sourceFiles.add(sourcePath);
         String recordId = rows.getString(1);
         if (recordId != null && !recordId.isBlank()) {
-          String previousSource = (String) ownerPaths.get(recordId);
+          String previousSource = ownerPaths.get(recordId);
           if (previousSource == null
               || includeQuest && questPriority(sourcePath) < questPriority(previousSource)) {
             ownerPaths.put(recordId, sourcePath);
@@ -198,21 +170,19 @@ public final class StageLicenseRulesImporter {
       }
     }
 
-    return new StageLicenseRulesImporter.Selection(ownerPaths, sourceFiles);
+    return new Selection(ownerPaths, sourceFiles);
   }
 
   private static int questPriority(String sourcePath) {
     String normalizedPath = sourcePath.toLowerCase(java.util.Locale.ROOT);
     if (normalizedPath.equals("quest/quest_cn.xml")) {
       return 0;
-    } else {
-      String fileName = normalizedPath.substring(normalizedPath.lastIndexOf(47) + 1);
-      if (!fileName.startsWith("cn_") && !fileName.contains("_cn.") && !fileName.contains("_cn_")) {
-        return normalizedPath.equals("quest/quest.xml") ? 2 : 3;
-      } else {
-        return 1;
-      }
     }
+    String fileName = normalizedPath.substring(normalizedPath.lastIndexOf('/') + 1);
+    if (fileName.startsWith("cn_") || fileName.contains("_cn.") || fileName.contains("_cn_")) {
+      return 1;
+    }
+    return normalizedPath.equals("quest/quest.xml") ? 2 : 3;
   }
 
   private static Path safeFile(Path basePath, String relativeName) throws Exception {
@@ -234,241 +204,47 @@ public final class StageLicenseRulesImporter {
     }
   }
 
-  private static String stamp(Path sourcePath, StageLicenseRulesImporter.Source source)
-      throws Exception {
-    MessageDigest messageDigest = MessageDigest.getInstance("SHA-256");
+  /** Each worker reads all file bytes using its own digest and bounded buffer. */
+  private static final class StampReader {
+    private final byte[] buffer = new byte[65536];
+    private final MessageDigest messageDigest;
 
-    for (String stageId : source.stages) {
-      messageDigest.update(("stage:" + stageId + "\u0000").getBytes(StandardCharsets.UTF_8));
-    }
-
-    for (String questId : source.quests) {
-      messageDigest.update(("quest:" + questId + "\u0000").getBytes(StandardCharsets.UTF_8));
-    }
-
-    messageDigest.update((byte) (source.general ? 1 : 0));
-    // Restored resources may keep both size and timestamp. Hash the bytes and their owner set with
-    // a 64 KiB buffer.
-    byte[] buf = new byte[65536];
-    try (InputStream in = Files.newInputStream(sourcePath)) {
-      int read;
-      while ((read = in.read(buf)) != -1) {
-        messageDigest.update(buf, 0, read);
-      }
-    }
-    return sourcePath + ":" + HexFormat.of().formatHex(messageDigest.digest());
-  }
-
-  private static void importFile(
-      Connection connection, Path sourcePath, StageLicenseRulesImporter.Source source)
-      throws Exception {
-    XMLInputFactory xmlInputFactory = XMLInputFactory.newFactory();
-    xmlInputFactory.setProperty("javax.xml.stream.supportDTD", false);
-    xmlInputFactory.setProperty("javax.xml.stream.isSupportingExternalEntities", false);
-    xmlInputFactory.setXMLResolver(
-        (publicId, systemId, baseUri, importFileKey) -> {
-          throw new XMLStreamException("External XML references are forbidden");
-        });
-
-    try (InputStream input = Files.newInputStream(sourcePath);
-        PreparedStatement insertStageDifficultyRule =
-            connection.prepareStatement(
-                "INSERT OR IGNORE INTO stage_difficulty_rule(stage_id,difficulty,rule_value,source)"
-                    + " VALUES(?,?,?,?)");
-        PreparedStatement insertQuestStageLicenseReward =
-            connection.prepareStatement(
-                "INSERT OR IGNORE INTO"
-                    + " quest_stage_license_reward(quest_id,event,stage_id,difficulty,source)"
-                    + " VALUES(?,?,?,?,?)");
-        PreparedStatement insertStageDefaultLicense =
-            connection.prepareStatement(
-                "INSERT OR IGNORE INTO stage_default_license(class_code,stage_id,difficulty,source)"
-                    + " VALUES(?,?,?,?)"); ) {
-      XMLStreamReader reader = xmlInputFactory.createXMLStreamReader(input);
-
+    StampReader() {
       try {
-        parseLicenseDocument(
-            reader,
-            source,
-            insertStageDifficultyRule,
-            insertQuestStageLicenseReward,
-            insertStageDefaultLicense);
-
-        insertStageDifficultyRule.executeBatch();
-        insertQuestStageLicenseReward.executeBatch();
-        insertStageDefaultLicense.executeBatch();
-      } finally {
-        reader.close();
-      }
-    }
-  }
-
-  private static void batchDefaultLicenses(
-      StageLicenseRulesImporter.Element element,
-      StageLicenseRulesImporter.Source source,
-      PreparedStatement insertStageDefaultLicense)
-      throws Exception {
-    for (StageLicenseRulesImporter.Element classPair : element.children) {
-      if (!(isPair(classPair))) {
-        continue;
-      }
-
-      String classCode =
-          required(classPair.child("key"), "default license class").trim();
-      if (classCode.isEmpty()) {
-        throw new IllegalArgumentException("Empty default-license class");
-      }
-
-      StageLicenseRulesImporter.Element licenseArray = classPair.child("value");
-      if (licenseArray == null) {
-        throw new IllegalArgumentException("Missing per-class default-license array");
-      }
-
-      readDefaults(licenseArray, classCode, source.relative, insertStageDefaultLicense);
-    }
-  }
-
-  private static void readRecord(
-      XMLStreamReader reader,
-      StageLicenseRulesImporter.Source source,
-      boolean useDefaults,
-      PreparedStatement records,
-      PreparedStatement defaults)
-      throws Exception {
-    String recordId = null;
-    ArrayList stageRules = new ArrayList();
-    ArrayList questRewards = new ArrayList();
-    int depth = 1;
-
-    while (reader.hasNext() && depth > 0) {
-      int xmlEvent = reader.next();
-      forbidDtd(xmlEvent);
-      if (xmlEvent == 2) {
-        depth--;
-        continue;
-      }
-      if (xmlEvent != 1 || ++depth != 2) {
-        continue;
-      }
-      String localName = reader.getLocalName();
-      if (localName.equals("Id")) {
-        recordId = reader.getAttributeValue(null, "value");
-      } else if (!useDefaults && localName.equals("DifficultyInfos")) {
-        StageLicenseRulesImporter.Element element = readElement(reader, 0);
-
-        addStageDifficultyEntries(element, stageRules);
-
-        depth--;
-      } else if (useDefaults
-          && (localName.equals("AcceptReward") || localName.equals("CompleteReward"))) {
-        StageLicenseRulesImporter.Element rewardElement = readElement(reader, 0);
-        StageLicenseRulesImporter.Element licenses = rewardElement.child("LicensesToGive");
-        if (licenses != null) {
-          addQuestLicenseEntries(localName, licenses, questRewards);
-        }
-
-        depth--;
+        messageDigest = MessageDigest.getInstance("SHA-256");
+      } catch (java.security.NoSuchAlgorithmException unavailable) {
+        throw new IllegalStateException("Java SHA-256 provider unavailable", unavailable);
       }
     }
 
-    if (depth != 0) {
-      throw new XMLStreamException("Incomplete static record");
-    }
-    writeLicenseRecord(
-        source, useDefaults, records, defaults, recordId, stageRules, questRewards);
-  }
+    String stamp(Path sourcePath, Source source)
+        throws Exception {
+      messageDigest.reset();
 
-  private static StageLicenseRulesImporter.Element readElement(XMLStreamReader reader, int depth)
-      throws Exception {
-    if (depth > 32) {
-      throw new XMLStreamException("Static license subtree is too deep");
-    } else {
-      String localName = reader.getLocalName();
-      String xmlType = reader.getAttributeValue(null, "type");
-      String xmlValue = reader.getAttributeValue(null, "value");
-      ArrayList children = new ArrayList();
+      for (String stageId : source.stages) {
+        messageDigest.update(("stage:" + stageId + "\u0000").getBytes(StandardCharsets.UTF_8));
+      }
 
-      while (reader.hasNext()) {
-        int nextEvent = reader.next();
-        forbidDtd(nextEvent);
-        if (nextEvent == 1) {
-          children.add(readElement(reader, depth + 1));
-        } else if (nextEvent == 2) {
-          return new StageLicenseRulesImporter.Element(
-              localName, xmlType, xmlValue, children);
+      for (String questId : source.quests) {
+        messageDigest.update(("quest:" + questId + "\u0000").getBytes(StandardCharsets.UTF_8));
+      }
+
+      messageDigest.update((byte) (source.general ? 1 : 0));
+      // Restored resources may keep both size and timestamp. Hash the bytes and their owner set with
+      // a 64 KiB buffer.
+      try (InputStream in = Files.newInputStream(sourcePath)) {
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+          messageDigest.update(buffer, 0, read);
         }
       }
-
-      throw new XMLStreamException("Incomplete static license subtree");
+      return sourcePath + ":" + HexFormat.of().formatHex(messageDigest.digest());
     }
   }
 
-  private static void readDefaults(
-      StageLicenseRulesImporter.Element element,
-      String classCode,
-      String sourceFile,
-      PreparedStatement statement)
-      throws Exception {
-    for (StageLicenseRulesImporter.Element licenseEntry : element.children) {
-      StageLicenseRulesImporter.Element stageElement = licenseEntry.child("StageId");
-      StageLicenseRulesImporter.Element difficultyElement = licenseEntry.child("Difficulty");
-      if (stageElement != null && difficultyElement != null) {
-        String defaultStage = required(stageElement, "default stage").trim();
-        String difficulty = required(difficultyElement, "default difficulty").trim();
-        if (!defaultStage.isEmpty() && !difficulty.isEmpty()) {
-          statement.setString(1, classCode);
-          statement.setString(2, defaultStage);
-          statement.setString(3, difficulty);
-          statement.setString(4, sourceFile);
-          statement.addBatch();
-          continue;
-        }
+  private record Selection(Map<String, String> owners, Set<String> files) {}
 
-        throw new IllegalArgumentException("Empty default-license value");
-      }
-
-      throw new IllegalArgumentException("Malformed default-license item");
-    }
-  }
-
-  private static boolean isPair(StageLicenseRulesImporter.Element element) {
-    return element.name.equals("item") && "pair".equals(element.type);
-  }
-
-  private static String required(StageLicenseRulesImporter.Element element, String fieldLabel) {
-    if (element != null && element.value != null) {
-      return element.value;
-    } else {
-      throw new IllegalArgumentException("Missing static " + fieldLabel);
-    }
-  }
-
-  private static void forbidDtd(int xmlEvent) throws XMLStreamException {
-    if (xmlEvent == 11) {
-      throw new XMLStreamException("DTD is forbidden in static license sources");
-    }
-  }
-
-  private static record Element(
-      String name, String type, String value, List<StageLicenseRulesImporter.Element> children) {
-    StageLicenseRulesImporter.Element child(String childName) {
-      for (StageLicenseRulesImporter.Element element : this.children) {
-        if (element.name.equals(childName)) {
-          return element;
-        }
-      }
-
-      return null;
-    }
-  }
-
-  private static record Reward(String event, String stage, String difficulty) {}
-
-  private static record Rule(String difficulty, String raw) {}
-
-  private static record Selection(Map<String, String> owners, Set<String> files) {}
-
-  private static final class Source {
+  static final class Source {
     final String relative;
     final Set<String> stages = new TreeSet<>();
     final Set<String> quests = new TreeSet<>();
@@ -476,107 +252,6 @@ public final class StageLicenseRulesImporter {
 
     Source(String message) {
       this.relative = message;
-    }
-  }
-
-  private static void parseLicenseDocument(
-      XMLStreamReader reader,
-      StageLicenseRulesImporter.Source source,
-      PreparedStatement insertStageDifficultyRule,
-      PreparedStatement insertQuestStageLicenseReward,
-      PreparedStatement insertStageDefaultLicense)
-      throws Exception {
-    while (reader.hasNext()) {
-      int eventType = reader.next();
-      forbidDtd(eventType);
-      if (!(eventType == 1)) {
-        continue;
-      }
-
-      String attributeValue = reader.getAttributeValue(null, "type");
-      if (attributeValue != null && attributeValue.endsWith("::StageInfo")) {
-        readRecord(
-            reader, source, false, insertStageDifficultyRule, insertQuestStageLicenseReward);
-      } else if (attributeValue != null && attributeValue.endsWith("::Quest")) {
-        readRecord(
-            reader, source, true, insertStageDifficultyRule, insertQuestStageLicenseReward);
-      } else if (source.general && reader.getLocalName().equals("DefaultLicenses")) {
-        readDefaults(readElement(reader, 0), "", source.relative, insertStageDefaultLicense);
-      } else if (source.general && reader.getLocalName().equals("DefaultLicensesByClass")) {
-        StageLicenseRulesImporter.Element element = readElement(reader, 0);
-
-        batchDefaultLicenses(element, source, insertStageDefaultLicense);
-      }
-    }
-  }
-
-  private static void addStageDifficultyEntries(
-      StageLicenseRulesImporter.Element element, ArrayList entries) {
-    for (StageLicenseRulesImporter.Element currentElement : element.children) {
-      if (isPair(currentElement)) {
-        entries.add(
-            new StageLicenseRulesImporter.Rule(
-                required(currentElement.child("key"), "difficulty").trim(),
-                required(currentElement.child("value"), "difficulty rule")));
-      }
-    }
-  }
-
-  private static void addQuestLicenseEntries(
-      String rewardTag, StageLicenseRulesImporter.Element licenses, ArrayList questRewards) {
-    for (StageLicenseRulesImporter.Element licensePair : licenses.children) {
-      if (isPair(licensePair)) {
-        questRewards.add(
-            new StageLicenseRulesImporter.Reward(
-                rewardTag.equals("AcceptReward") ? "ACCEPT" : "COMPLETE",
-                required(licensePair.child("key"), "reward stage").trim(),
-                required(licensePair.child("value"), "reward difficulty").trim()));
-      }
-    }
-  }
-
-  private static void writeLicenseRecord(
-      StageLicenseRulesImporter.Source source,
-      boolean useDefaults,
-      PreparedStatement records,
-      PreparedStatement defaults,
-      String recordId,
-      ArrayList stageRules,
-      ArrayList questRewards)
-      throws Exception {
-    if (recordId != null && !recordId.isBlank()) {
-      if (!useDefaults && source.stages.contains(recordId)) {
-        for (StageLicenseRulesImporter.Rule currentRule :
-            (java.lang.Iterable<StageLicenseRulesImporter.Rule>)
-                (java.lang.Iterable<?>) (stageRules)) {
-          if (currentRule.difficulty.isEmpty()) {
-            throw new IllegalArgumentException("Empty stage difficulty for " + recordId);
-          }
-
-          records.setString(1, recordId);
-          records.setString(2, currentRule.difficulty);
-          records.setString(3, currentRule.raw);
-          records.setString(4, source.relative);
-          records.addBatch();
-        }
-      }
-
-      if (useDefaults && source.quests.contains(recordId)) {
-        for (StageLicenseRulesImporter.Reward currentReward :
-            (java.lang.Iterable<StageLicenseRulesImporter.Reward>)
-                (java.lang.Iterable<?>) (questRewards)) {
-          if (currentReward.stage.isEmpty() || currentReward.difficulty.isEmpty()) {
-            throw new IllegalArgumentException("Empty quest license for " + recordId);
-          }
-
-          defaults.setString(1, recordId);
-          defaults.setString(2, currentReward.event);
-          defaults.setString(3, currentReward.stage);
-          defaults.setString(4, currentReward.difficulty);
-          defaults.setString(5, source.relative);
-          defaults.addBatch();
-        }
-      }
     }
   }
 
