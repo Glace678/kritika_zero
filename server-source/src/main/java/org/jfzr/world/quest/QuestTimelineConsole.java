@@ -216,7 +216,8 @@ final class QuestTimelineConsole {
     try {
       runtime.removeShutdownHook(cleanup);
     } catch (IllegalStateException shuttingDown) {
-      // The cleanup hook is already pending.
+      System.getLogger(QuestTimelineConsole.class.getName()).log(
+          System.Logger.Level.DEBUG, "Quest display cleanup is already scheduled during JVM shutdown", shuttingDown);
     }
   }
 

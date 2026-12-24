@@ -21,19 +21,12 @@ public final class StageCombatState {
   final StageSectorProgress sectors = new StageSectorProgress(this);
   final StageTowerSession towerSession = new StageTowerSession(this);
   static final Logger log = LoggerFactory.getLogger(CombatHandler.class);
-  static final int HASH16_SERIALS = 9281;
-  static final int HASH16_LAST_ATTACKED = 25058;
-  static final int CONTAINER_TYPE_HASH = 14652;
   public static final int HIT_MAGIC = 960267203;
-  static final int HIT_REC = 109;
   static final boolean ENABLED =
       !"false".equalsIgnoreCase(System.getProperty("jfzr.combat", "true"));
   static final boolean SHOW_UI =
       !"false".equalsIgnoreCase(System.getProperty("jfzr.combatShowUi", "true"));
-  static final long CHANGE_HP_INFO_HASH =
-      Long.parseLong(System.getProperty("jfzr.combatChangeHpInfoHash", "-1"));
-  static final boolean HP_AS_INT =
-      "i64".equalsIgnoreCase(System.getProperty("jfzr.combatHpEncoding", "i64"));
+  static final StageCombatWire.HpFormat HP_WIRE = StageCombatWire.HpFormat.configured();
   volatile int playerSerial;
   final StageMonsterHealth monsterHealth;
   final boolean detached;
@@ -198,27 +191,13 @@ public final class StageCombatState {
     this.waveSerials = waveSerials;
     detached = requireOwner == null;
     detachedWaveReplies = detached ? new StageWaveReplies() : null;
-    Runnable battleWriter = requireOwner;
-    if (detached) {
-      battleWriter = this::requireBattleMonitor;
-    }
+    Runnable battleWriter = StageCombatCoordinator.writerFor(this, requireOwner);
     monsterHealth = new StageMonsterHealth(battleWriter);
     settlement = new StageSettlementState(battleWriter);
   }
 
-  private void requireBattleMonitor() {
-    if (!Thread.holdsLock(this)) {
-      throw new IllegalStateException("Detached room writes require the battle monitor");
-    }
-  }
-
   public int playerSerial() {
-    if (!detached) {
-      return playerSerial;
-    }
-    synchronized (this) {
-      return playerSerial;
-    }
+    return StageActorObservation.playerSerial(this);
   }
 
   public Map<Integer, String> monsterSerials() {

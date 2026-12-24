@@ -13,6 +13,14 @@ import org.jfzr.session.Session;
 import static org.jfzr.protocol.StageCombatState.log;
 
 final class StageCombatWire {
+  record HpFormat(long infoHash, boolean integer) {
+    static HpFormat configured() {
+      long infoHash = Long.parseLong(System.getProperty("jfzr.combatChangeHpInfoHash", "-1"));
+      boolean integer = "i64".equalsIgnoreCase(System.getProperty("jfzr.combatHpEncoding", "i64"));
+      return new HpFormat(infoHash, integer);
+    }
+  }
+
   static String baseNpc(String inputNpcId, int inputSerial) {
     if (inputNpcId != null && inputSerial >= 0) {
       List entries = NpcClassifier.basePopInfos(inputNpcId);
@@ -69,7 +77,7 @@ final class StageCombatWire {
       int actorSerial, double health, boolean updateFlag, boolean showUi, int sourceSerial) {
     PacketWriter packetWriter = new PacketWriter();
     packetWriter.u32((long) actorSerial & 4294967295L);
-    if (StageCombatState.HP_AS_INT) {
+    if (StageCombatState.HP_WIRE.integer()) {
       // Integer clients must not see a death before the authoritative HP/death transition.
       packetWriter.u64(health > 0.0 ? Math.max(1L, (long) health) : 0L);
     } else {
@@ -80,7 +88,7 @@ final class StageCombatWire {
     packetWriter.u8(showUi ? 1 : 0);
     packetWriter.u32((long) sourceSerial & 4294967295L);
     if (sourceSerial != 0) {
-      packetWriter.u32(StageCombatState.CHANGE_HP_INFO_HASH < 0L ? 0L : StageCombatState.CHANGE_HP_INFO_HASH);
+      packetWriter.u32(StageCombatState.HP_WIRE.infoHash() < 0L ? 0L : StageCombatState.HP_WIRE.infoHash());
     }
 
     return packetWriter.toByteArray();

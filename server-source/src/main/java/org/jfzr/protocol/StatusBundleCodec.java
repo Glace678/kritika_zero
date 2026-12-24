@@ -93,38 +93,43 @@ public final class StatusBundleCodec {
     StatusBundleCodec.Cursor cursor = new StatusBundleCodec.Cursor(payload, 0);
     int currentU32 = cursor.u32();
     StatusBundleCodec.LocatedBundle locatedBundle = parseContainer(payload, cursor.position);
-    if (locatedBundle.fieldHash == 18230 && locatedBundle.end == payload.length) {
-      return new StatusBundleCodec.Bundle(currentU32, locatedBundle.values);
-    } else {
+    if (locatedBundle.fieldHash != 18230 || locatedBundle.end != payload.length) {
       throw new IllegalArgumentException("Unexpected status bundle field or trailing bytes");
     }
+    return new Bundle(currentU32, locatedBundle.values);
   }
 
-  public static StatusBundleCodec.LocatedBundle parseContainer(byte[] payload, int inputBody) {
-    StatusBundleCodec.Cursor cursor = new StatusBundleCodec.Cursor(payload, inputBody);
-    int currentU16 = cursor.u16();
+  public static LocatedBundle parseContainer(byte[] payload, int offset) {
+    return readContainer(payload, offset, true);
+  }
+
+  /** A stream scan can pass several unrelated fields before the next status map. */
+  private static LocatedBundle readContainer(byte[] payload, int offset, boolean required) {
+    Cursor cursor = new Cursor(payload, offset);
+    int field = cursor.u16();
     if (cursor.u16() != 52878) {
-      throw cursor.error("Expected associative_array");
-    } else {
-      int currentU32 = cursor.u32();
-      if (currentU32 >= 0 && (long) currentU32 * 12L <= (long) (payload.length - cursor.position)) {
-        LinkedHashMap orderedLookup = new LinkedHashMap();
-
-        for (int index = 0; index < currentU32; index++) {
-          int localU32 = cursor.u32();
-          double longBitsToDouble = Double.longBitsToDouble(cursor.u64());
-          if (!Double.isFinite(longBitsToDouble)
-              || orderedLookup.putIfAbsent(localU32, longBitsToDouble) != null) {
-            throw cursor.error("Invalid or duplicate status entry");
-          }
-        }
-
-        return new StatusBundleCodec.LocatedBundle(
-            inputBody, cursor.position, currentU16, orderedLookup);
-      } else {
-        throw cursor.error("Invalid status count");
+      return invalidContainer(cursor, "Expected associative_array", required);
+    }
+    int count = cursor.u32();
+    if (count < 0 || (long) count * 12 > payload.length - cursor.position) {
+      return invalidContainer(cursor, "Invalid status count", required);
+    }
+    Map<Integer, Double> values = new LinkedHashMap<>();
+    for (int index = 0; index < count; index++) {
+      int status = cursor.u32();
+      double value = Double.longBitsToDouble(cursor.u64());
+      if (!Double.isFinite(value) || values.putIfAbsent(status, value) != null) {
+        return invalidContainer(cursor, "Invalid or duplicate status entry", required);
       }
     }
+    return new LocatedBundle(offset, cursor.position, field, values);
+  }
+
+  private static LocatedBundle invalidContainer(Cursor cursor, String reason, boolean required) {
+    if (required) {
+      throw cursor.error(reason);
+    }
+    return null;
   }
 
   public static List<StatusBundleCodec.LocatedBundle> findCreatePlayerBundles(byte[] payload) {
@@ -143,41 +148,35 @@ public final class StatusBundleCodec {
     if (payload == null || payload.length < 8) {
       throw new IllegalArgumentException("Missing CreatePlayer body");
     }
-    ArrayList entries = new ArrayList();
-
+    List<LocatedBundle> entries = new ArrayList<>();
     for (int index = 8; index + 8 <= payload.length; index++) {
-      if (unsigned16(payload, index + 2) == 52878
-          && (inputBody != null || unsigned16(payload, index) == 18230)) {
-        try {
-          StatusBundleCodec.LocatedBundle locatedBundle = parseContainer(payload, index);
-          if (inputBody == null
-              || !locatedBundle.values.isEmpty()
-                  && inputBody.containsAll(locatedBundle.values.keySet())) {
-            entries.add(locatedBundle);
-          }
-        } catch (IllegalArgumentException illegalArgumentException) {
-        }
+      if (unsigned16(payload, index + 2) != 52878
+          || (inputBody == null && unsigned16(payload, index) != 18230)) {
+        continue;
+      }
+      LocatedBundle found = readContainer(payload, index, false);
+      if (found == null) {
+        continue;
+      }
+      if (inputBody == null || (!found.values.isEmpty() && inputBody.containsAll(found.values.keySet()))) {
+        entries.add(found);
       }
     }
-
     return List.copyOf(entries);
   }
 
   private static Map<Integer, Double> immutableValues(Map<Integer, Double> lookup) {
     if (lookup == null) {
       throw new IllegalArgumentException("Missing status values");
-    } else {
-      LinkedHashMap orderedLookup = new LinkedHashMap();
-      lookup.forEach(
-          (number, inputPosition) -> {
-            if (number != null && inputPosition != null && Double.isFinite(inputPosition)) {
-              orderedLookup.put(number, inputPosition);
-            } else {
-              throw new IllegalArgumentException("Invalid status key or value");
-            }
-          });
-      return Collections.unmodifiableMap(orderedLookup);
     }
+    Map<Integer, Double> ordered = new LinkedHashMap<>();
+    lookup.forEach((key, value) -> {
+      if (key == null || value == null || !Double.isFinite(value)) {
+        throw new IllegalArgumentException("Invalid status key or value");
+      }
+      ordered.put(key, value);
+    });
+    return Collections.unmodifiableMap(ordered);
   }
 
   private static int unsigned16(byte[] payload, int inputBody) {

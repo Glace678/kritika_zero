@@ -8,6 +8,15 @@ import org.jfzr.session.Session;
 import static org.jfzr.protocol.StageCombatState.log;
 
 final class StageActorObservation {
+  static int playerSerial(StageCombatState room) {
+    if (!room.detached) {
+      return room.playerSerial;
+    }
+    synchronized (room) {
+      return room.playerSerial;
+    }
+  }
+
   static void noteFrame(StageCombatState room, Session clientSession, int frameIndex, int opcode, byte[] frameBody) {
     if (frameBody == null || frameBody.length < 8) {
       return;

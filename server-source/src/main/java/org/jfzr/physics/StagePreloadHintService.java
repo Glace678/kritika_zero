@@ -1,4 +1,7 @@
-// 只读普通关卡门的预读建议。缓存的不代表角色可移动、门已开启或地图体已存在。
+// 【模块职责】根据已登记门位置和方向给出只读预热建议，不决定移动或传送权限。
+// 【上游入口与下游输出】已校验的门表和当前位置 → 有限距离和已声明的资源引用。
+// 【线程模型与不变量】加载后快照不可变，不读取地图体，不写玩家或房间状态。
+// 【安全修改指南】用普通关卡和同方向不同长度输入核对客户端与服务端建议。
 package org.jfzr.physics;
 
 import java.io.IOException;
@@ -79,9 +82,30 @@ public final class StagePreloadHintService {
       return new Hint(false, Double.POSITIVE_INFINITY, List.of());
     }
     double vx = e.x - x, vz = e.z - z, distance = Math.hypot(vx, vz);
-    double dot = distance == 0 ? 1. : (vx * dx + vz * dz) / (distance * Math.hypot(dx, dz));
+    if (!Double.isFinite(distance)) {
+      throw new IllegalArgumentException("gate distance exceeds representable range");
+    }
+    double dot = headingDot(dx, dz, vx, vz, distance);
     boolean eligible = distance < 25. && dot > Math.cos(Math.toRadians(35.));
     return new Hint(eligible, distance, eligible ? e.targets : List.of());
+  }
+
+  private static double headingDot(double dx, double dz, double vx, double vz, double distance) {
+    if (distance == 0) {
+      return 1.0;
+    }
+    double denominator = Math.hypot(dx, dz) * distance;
+    double numerator = dx * vx + dz * vz;
+    if (denominator != 0 && Double.isFinite(denominator) && Double.isFinite(numerator)) {
+      return numerator / denominator;
+    }
+    double directionScale = Math.max(Math.abs(dx), Math.abs(dz));
+    double gateScale = Math.max(Math.abs(vx), Math.abs(vz));
+    dx /= directionScale;
+    dz /= directionScale;
+    vx /= gateScale;
+    vz /= gateScale;
+    return (dx * vx + dz * vz) / Math.hypot(dx, dz) / Math.hypot(vx, vz);
   }
 
   public static void main(String[] a) throws Exception {

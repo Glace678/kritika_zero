@@ -9,6 +9,17 @@ import org.jfzr.data.Database;
 import org.jfzr.session.Session;
 
 final class StageCombatCoordinator {
+  static Runnable writerFor(StageCombatState room, Runnable liveWriter) {
+    if (liveWriter != null) {
+      return liveWriter;
+    }
+    return () -> {
+      if (!Thread.holdsLock(room)) {
+        throw new IllegalStateException("Detached room writes require the battle monitor");
+      }
+    };
+  }
+
   static org.jfzr.physics.Vec observeMotion(StageCombatState room, Session clientSession, Packet packet) {
     if (!room.detached) {
       requireLiveRoomOwner(room, clientSession);
