@@ -16,35 +16,32 @@ import org.jfzr.world.quest.QuestNpcScope;
 import org.jfzr.world.quest.QuestSummonRequirement;
 
 final class QuestObjectiveStore {
-  static String npcForPopInfo(QuestDao owner,
-      String npcForPopInfoKey, String inputNpcForPopInfoKey, int npcForPopInfoIndex) {
-    if (npcForPopInfoKey != null && inputNpcForPopInfoKey != null && npcForPopInfoIndex >= 0) {
-      return owner.popNpcCache.computeIfAbsent(
-          npcForPopInfoKey + ":" + inputNpcForPopInfoKey + ":" + npcForPopInfoIndex,
-          localNpcForPopInfoKey -> {
-            String text;
-            try (Connection connection = owner.db.open();
-                PreparedStatement findPopInfo =
-                    connection.prepareStatement(
-                        "SELECT p.NpcId FROM PopInfo p JOIN Sector s ON p._parent_table='Sector'"
+  record PopLocation(String stage, String sector, int ordinal) {}
+
+  static String npcForPopInfo(QuestDao owner, String stage, String sector, int ordinal) {
+    if (stage == null || sector == null || ordinal < 0) {
+      return null;
+    }
+    var location = new PopLocation(stage, sector, ordinal);
+    return owner.popNpcCache.computeIfAbsent(location, key -> readPopNpc(owner, key));
+  }
+
+  private static String readPopNpc(QuestDao owner, PopLocation key) {
+    String sql = "SELECT p.NpcId FROM PopInfo p JOIN Sector s ON p._parent_table='Sector'"
                             + " AND p._parent_row_id=CAST(s.row_id AS TEXT) JOIN StageInfo t ON"
                             + " s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS"
                             + " TEXT) WHERE t.Id=? AND s.Id=? AND CAST(p._ordinal AS INTEGER)=?"
-                            + " ORDER BY t.row_id,s.row_id,p.row_id LIMIT 1"); ) {
-              findPopInfo.setString(1, npcForPopInfoKey);
-              findPopInfo.setString(2, inputNpcForPopInfoKey);
-              findPopInfo.setInt(3, npcForPopInfoIndex);
-
-              try (ResultSet currentRows = findPopInfo.executeQuery()) {
-                text = currentRows.next() ? currentRows.getString(1) : null;
-              }
-            } catch (Exception failure) {
-              throw new IllegalStateException("Resolve quest NPC failed", failure);
-            }
-            return text;
-          });
+                            + " ORDER BY t.row_id,s.row_id,p.row_id LIMIT 1";
+    try (var connection = owner.db.open(); var query = connection.prepareStatement(sql)) {
+      query.setString(1, key.stage());
+      query.setString(2, key.sector());
+      query.setInt(3, key.ordinal());
+      try (var result = query.executeQuery()) {
+        return result.next() ? result.getString(1) : null;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Resolve quest NPC failed", failure);
     }
-    return null;
   }
 
   static Optional<QuestSummonRequirement> summon(
@@ -127,27 +124,38 @@ final class QuestObjectiveStore {
     }
   }
 
-  static boolean accept(QuestDao owner, long acceptId, QuestDao.Def def) {
-    var entries = killConditions(owner, def);
-    if (unresolved(entries)) {
+  static boolean accept(QuestDao owner, long character, QuestDao.Def definition) {
+    var objectives = killConditions(owner, definition);
+    if (unresolved(objectives)) {
       return false;
     }
-
-    try (Connection connection = owner.db.open();
-        Statement tx = connection.createStatement()) {
-      boolean enabled;
-
-      tx.execute("BEGIN IMMEDIATE");
-
+    String quest = definition.questId();
+    try (var connection = owner.db.open(); var transaction = connection.createStatement()) {
+      transaction.execute("BEGIN IMMEDIATE");
       try {
-        if (unsafeAlias(connection, acceptId, def.questId(), entries)) {
-          tx.execute("ROLLBACK");
+        if (unsafeAlias(connection, character, quest, objectives)) {
+          transaction.execute("ROLLBACK");
           return false;
         }
-        int number;
-        try (PreparedStatement updateCharacterQuest =
-            connection.prepareStatement(
-                "UPDATE character_quest SET state='ACCEPTED',state_num=3,"
+        boolean accepted = markAccepted(connection, character, quest);
+        if (accepted) {
+          clearObjectives(connection, character, quest);
+          insertObjectives(connection, character, quest, objectives, false);
+          addQuestNotice(connection, character, quest);
+        }
+        transaction.execute("COMMIT");
+        return accepted;
+      } catch (Exception failure) {
+        TransactionRollback.statement(transaction, failure);
+        throw failure;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Accept quest failed", failure);
+    }
+  }
+
+  private static boolean markAccepted(Connection connection, long character, String quest) throws SQLException {
+    String sql = "UPDATE character_quest SET state='ACCEPTED',state_num=3,"
                     + " accepted_at=CURRENT_TIMESTAMP, completed_at=NULL,"
                     + " source='quest-accept-0x04B2', updated_at=CURRENT_TIMESTAMP,"
                     + " quest_type=(SELECT z.zh FROM Quest d LEFT JOIN quest_category_zh z ON"
@@ -155,112 +163,85 @@ final class QuestObjectiveStore {
                     + " d.src_file='Quest/Quest_CN.xml' THEN 0 WHEN d.src_file='Quest/Quest.xml'"
                     + " THEN 1 ELSE 2 END, d.row_id LIMIT 1) WHERE character_id=? AND quest_id=?"
                     + " AND state IN ('AVAILABLE','GIVEN_UP') AND NOT EXISTS(SELECT 1 FROM"
-                    + " character_quest_history WHERE character_id=? AND quest_id=?)")) {
-          updateCharacterQuest.setLong(1, acceptId);
-          updateCharacterQuest.setString(2, def.questId());
-          updateCharacterQuest.setLong(3, acceptId);
-          updateCharacterQuest.setString(4, def.questId());
-          number = updateCharacterQuest.executeUpdate();
-        }
+                    + " character_quest_history WHERE character_id=? AND quest_id=?)";
+    try (var update = connection.prepareStatement(sql)) {
+      update.setLong(1, character);
+      update.setString(2, quest);
+      update.setLong(3, character);
+      update.setString(4, quest);
+      return update.executeUpdate() != 0;
+    }
+  }
 
-        if (number != 0) {
-          try (PreparedStatement deleteCharacterQuestObjective =
-              connection.prepareStatement(
-                  "DELETE FROM character_quest_objective WHERE character_id=? AND quest_id=?")) {
-            deleteCharacterQuestObjective.setLong(1, acceptId);
-            deleteCharacterQuestObjective.setString(2, def.questId());
-            deleteCharacterQuestObjective.executeUpdate();
-          }
+  private static void clearObjectives(Connection connection, long character, String quest) throws SQLException {
+    String sql = "DELETE FROM character_quest_objective WHERE character_id=? AND quest_id=?";
+    try (var update = connection.prepareStatement(sql)) {
+      update.setLong(1, character);
+      update.setString(2, quest);
+      update.executeUpdate();
+    }
+  }
 
-          insertObjectives(owner, connection, acceptId, def.questId(), entries, false);
-
-          try (PreparedStatement currentUpdateCharacterQuest =
-              connection.prepareStatement(
-                  "UPDATE character_quest SET on_notice=1,notice_order=(SELECT"
+  private static void addQuestNotice(Connection connection, long character, String quest) throws SQLException {
+    String sql = "UPDATE character_quest SET on_notice=1,notice_order=(SELECT"
                       + " COALESCE(MAX(notice_order),-1)+1 FROM character_quest WHERE"
                       + " character_id=? AND on_notice<>0) WHERE character_id=? AND quest_id=?"
                       + " AND (SELECT COUNT(*) FROM character_quest WHERE character_id=? AND"
-                      + " on_notice<>0 AND state IN ('ACCEPTED','COMPLETABLE'))<8")) {
-            currentUpdateCharacterQuest.setLong(1, acceptId);
-            currentUpdateCharacterQuest.setLong(2, acceptId);
-            currentUpdateCharacterQuest.setString(3, def.questId());
-            currentUpdateCharacterQuest.setLong(4, acceptId);
-            currentUpdateCharacterQuest.executeUpdate();
-          }
-        }
+                      + " on_notice<>0 AND state IN ('ACCEPTED','COMPLETABLE'))<8";
+    try (var update = connection.prepareStatement(sql)) {
+      update.setLong(1, character);
+      update.setLong(2, character);
+      update.setString(3, quest);
+      update.setLong(4, character);
+      update.executeUpdate();
+    }
+  }
 
-        tx.execute("COMMIT");
-        enabled = number != 0;
+  private static void insertObjectives(Connection connection, long character, String quest,
+      List<QuestDao.Objective> objectives, boolean completed) throws SQLException {
+    if (objectives.isEmpty()) {
+      return;
+    }
+    String sql = "INSERT INTO character_quest_objective VALUES(?,?,?,?,?,?,?) "
+                  + "ON CONFLICT(character_id,quest_id,condition_type,condition_key) DO NOTHING";
+    try (var insert = connection.prepareStatement(sql)) {
+      for (var objective : objectives) {
+        insert.setLong(1, character);
+        insert.setString(2, quest);
+        insert.setString(3, "Id".equals(objective.type()) ? "ID" : objective.type());
+        insert.setString(4, objective.key());
+        insert.setInt(5, objective.required());
+        insert.setInt(6, completed ? 0 : objective.required());
+        insert.setString(7, objective.approvedStages());
+        insert.executeUpdate();
+      }
+    }
+  }
+
+  static void initializeObjectives(QuestDao owner, long character, String quest) {
+    var definition = QuestDefinitionStore.definition(owner, quest);
+    if (definition == null) {
+      return;
+    }
+    var objectives = killConditions(owner, definition);
+    if (unresolved(objectives)) {
+      return;
+    }
+    try (var connection = owner.db.open(); var transaction = connection.createStatement()) {
+      transaction.execute("BEGIN IMMEDIATE");
+      try {
+        String state = QuestProgressStore.readState(connection, character, quest, null);
+        boolean completed = "COMPLETABLE".equals(state);
+        if ((completed || "ACCEPTED".equals(state)) && !unsafeAlias(connection, character, quest, objectives)) {
+          insertObjectives(connection, character, quest, objectives, completed);
+        }
+        transaction.execute("COMMIT");
       } catch (Exception failure) {
-        TransactionRollback.statement(tx, failure);
+        TransactionRollback.statement(transaction, failure);
         throw failure;
       }
-
-      return enabled;
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Accept quest failed", currentFailure);
-    }
-  }
-
-  static void insertObjectives(QuestDao owner,
-      Connection connection,
-      long insertObjectivesId,
-      String insertObjectivesKey,
-      List<QuestDao.Objective> objectiveList,
-      boolean enabled)
-      throws Exception {
-    for (QuestDao.Objective objective : objectiveList) {
-      try (PreparedStatement insertCharacterQuestObjective =
-          connection.prepareStatement(
-              "INSERT INTO character_quest_objective VALUES(?,?,?,?,?,?,?) "
-                  + "ON CONFLICT(character_id,quest_id,condition_type,condition_key) DO NOTHING")) {
-        insertCharacterQuestObjective.setLong(1, insertObjectivesId);
-        insertCharacterQuestObjective.setString(2, insertObjectivesKey);
-        String kind = "Id".equals(objective.type()) ? "ID" : objective.type();
-        insertCharacterQuestObjective.setString(3, kind);
-        insertCharacterQuestObjective.setString(4, objective.key());
-        insertCharacterQuestObjective.setInt(5, objective.required());
-        insertCharacterQuestObjective.setInt(6, enabled ? 0 : objective.required());
-        insertCharacterQuestObjective.setString(7, objective.approvedStages());
-        insertCharacterQuestObjective.executeUpdate();
-      }
-    }
-  }
-
-  static void initializeObjectives(QuestDao owner, long initializeObjectivesId, String initializeObjectivesKey) {
-    QuestDao.Def def = QuestDefinitionStore.definition(owner, initializeObjectivesKey);
-    if (def != null) {
-      var entries = killConditions(owner, def);
-      if (unresolved(entries)) {
-        return;
-      }
-
-      try (Connection connection = owner.db.open();
-          Statement tx = connection.createStatement()) {
-        tx.execute("BEGIN IMMEDIATE");
-
-        try {
-          String text =
-              QuestProgressStore.readState(connection, initializeObjectivesId, initializeObjectivesKey, null);
-
-          boolean active = "ACCEPTED".equals(text) || "COMPLETABLE".equals(text);
-          if (active && !unsafeAlias(connection, initializeObjectivesId, initializeObjectivesKey, entries)) {
-            insertObjectives(owner,
-                connection,
-                initializeObjectivesId,
-                initializeObjectivesKey,
-                entries,
-                "COMPLETABLE".equals(text));
-          }
-
-          tx.execute("COMMIT");
-        } catch (Exception failure) {
-          TransactionRollback.statement(tx, failure);
-          throw failure;
-        }
-      } catch (Exception currentFailure) {
-        throw new IllegalStateException("Initialize quest objectives failed", currentFailure);
-      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Initialize quest objectives failed", failure);
     }
   }
 
@@ -272,8 +253,6 @@ final class QuestObjectiveStore {
       String localRecordKillKey) {
     try (Connection connection = owner.db.open();
         Statement tx = connection.createStatement()) {
-      boolean enabled;
-
       tx.execute("BEGIN IMMEDIATE");
 
       try {
@@ -300,13 +279,12 @@ final class QuestObjectiveStore {
         }
 
         tx.execute("COMMIT");
-        enabled = number > 0;
+        return number > 0;
       } catch (Exception failure) {
         TransactionRollback.statement(tx, failure);
         throw failure;
       }
 
-      return enabled;
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Record quest kill failed", currentFailure);
     }

@@ -34,6 +34,20 @@ public final class Phase18QuestDaoParity {
         + "'<item><CompleteCondition><MinimumDifficulty value=\"TEST_MINIMUM\"/></CompleteCondition></item>')");
   }
 
+  private static void distinctPopLocations(Statement db, QuestDao quests) throws Exception {
+    db.execute("CREATE TABLE StageInfo(row_id INTEGER,Id TEXT)");
+    db.execute("CREATE TABLE Sector(row_id INTEGER,Id TEXT,_parent_table TEXT,_parent_row_id TEXT)");
+    db.execute("CREATE TABLE PopInfo(row_id INTEGER,NpcId TEXT,_parent_table TEXT,_parent_row_id TEXT,_ordinal TEXT)");
+    db.execute("INSERT INTO StageInfo VALUES(1,'Town:North'),(2,'Town')");
+    db.execute("INSERT INTO Sector VALUES(11,'Gate','StageInfo','1'),(22,'North:Gate','StageInfo','2')");
+    db.execute("INSERT INTO PopInfo VALUES(101,'keeper','Sector','11','0'),(202,'lake','Sector','22','0')");
+    need("keeper".equals(quests.npcForPopInfo("Town:North", "Gate", 0)), "first composite location");
+    need("lake".equals(quests.npcForPopInfo("Town", "North:Gate", 0)), "distinct stage/sector location");
+    need(quests.npcForPopInfo("Town", "North:Gate", 1) == null, "missing occurrence");
+    db.execute("INSERT INTO PopInfo VALUES(203,'clerk','Sector','22','1')");
+    need("clerk".equals(quests.npcForPopInfo("Town", "North:Gate", 1)), "missing location is not cached");
+  }
+
   private static void registered(QuestDao quests) {
     need(quests.stateOrNull(7,"TEST") == null, "missing quest must remain null");
     need(quests.markAvailableIfAbsent(7,"TEST",2,"test"), "first registration");
@@ -89,6 +103,7 @@ public final class Phase18QuestDaoParity {
         var sql = connection.createStatement()) {
       schema(sql);
       var quests = new QuestDao(db);
+      distinctPopLocations(sql, quests);
       registered(quests);
       forcedRollback(sql,quests);
       runtime(db,quests);

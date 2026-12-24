@@ -71,6 +71,12 @@
 3. **确认最早分歧。** 首个不同字段通常比最后的画面症状更有用。先查编解码与精度，再查数值或显示。
 4. **做回退验证。** 用同一输入比较新旧开关、异常拒绝、重连及重放。只接受能从当前源码复现的记录。
 
+### 从任务 NPC 查到实际目标
+
+`QuestDao.npcForPopInfo(stage, sector, ordinal)` 是公开入口，`QuestObjectiveStore.PopLocation` 保存缓存的三个独立字段。不要把 ID 用冒号拼成一串：`Town:North / Gate` 和 `Town / North:Gate` 不是同一地点。查不到 NPC 不缓存，以便后续真实数据生效。
+
+接任务由 `QuestObjectiveStore.accept` 负责同一 SQLite 事务。状态变更成功后才重建目标、登记提示；目标写入失败时，连同任务状态一起回滚。目标很多时复用一条预编译语句，仍逐行执行，不跳过触发器。`Phase18QuestDaoParity` 的两个独立位置用来复查这个边界。
+
 ## 修改前后按这个顺序重跑
 
 先准备两个干净的测试副本。以下是 Linux 或其他兼容 Bash 终端的示例。每个变量都要设为绝对路径。

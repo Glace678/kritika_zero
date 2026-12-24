@@ -29,7 +29,7 @@ public final class QuestDao {
 
   final Database db;
 
-  final Map<String, String> popNpcCache = new ConcurrentHashMap<>();
+  final Map<QuestObjectiveStore.PopLocation, String> popNpcCache = new ConcurrentHashMap<>();
 
   public QuestDao(Database inputDb) {
     this.db = inputDb;
