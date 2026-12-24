@@ -11,24 +11,15 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
-import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
-import java.util.Base64;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
-import java.util.TreeMap;
 import java.util.function.IntSupplier;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.InputCommandMigration;
-import org.jfzr.data.LoginConfigurationDao;
 import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.SessionValuesDao;
@@ -36,7 +27,6 @@ import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
 import org.jfzr.feature.FeatureService;
-import org.jfzr.feature.VipLoginPatch;
 import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -55,7 +45,7 @@ public final class LoginBusinessFrames {
     this.db = gameContext.database();
     this.config = gameContext.config();
     this.accounts = gameContext.accounts();
-    this.returneeExpiryZone = returneeExpiryZone(db, config);
+    this.returneeExpiryZone = LobbyAccountViews.returneeExpiryZone(db, config);
     this.onlinePlayers = () -> gameContext.sessions().byStage(Stage.GAME).size();
   }
 
@@ -69,7 +59,7 @@ public final class LoginBusinessFrames {
     this.config = Objects.requireNonNull(serverConfig);
     this.accounts = Objects.requireNonNull(accountDao);
     this.onlinePlayers = Objects.requireNonNull(intSupplier);
-    this.returneeExpiryZone = returneeExpiryZone(db, config);
+    this.returneeExpiryZone = LobbyAccountViews.returneeExpiryZone(db, config);
   }
 
   public Packet byIndex(Session clientSession, int byIndexIndex) {
@@ -77,27 +67,27 @@ public final class LoginBusinessFrames {
       case 1 ->
           new Packet(
               59259,
-              LoginProtocolCodec.itemPackageFeverPoints(this.fever(this.accountId(clientSession))));
+              LoginProtocolCodec.itemPackageFeverPoints(LobbyAccountViews.fever(this.db, this.accountId(clientSession))));
       case 2 ->
           new Packet(
               15433,
               LoginProtocolCodec.kirenosSpentFatigue(
-                  this.profileInt(this.accountId(clientSession), "kirenos_spent_fatigue")));
+                  LobbyAccountViews.profileInt(this.db, this.accountId(clientSession), "kirenos_spent_fatigue")));
       case 3 ->
           new Packet(
               20065,
               LoginProtocolCodec.premiumPlayerSlot(
-                  this.profileInt(this.accountId(clientSession), "premium_slots")));
-      case 4, 6, 8, 10, 11 -> this.configuration(byIndexIndex);
-      case 5 -> new Packet(65402, LoginProtocolCodec.configurationEnd(now()));
-      case 7 -> new Packet(23493, LoginProtocolCodec.configurationEnd(now()));
-      case 9 -> new Packet(63164, LoginProtocolCodec.configurationEnd(now()));
+                  LobbyAccountViews.profileInt(this.db, this.accountId(clientSession), "premium_slots")));
+      case 4, 6, 8, 10, 11 -> LobbyAccountViews.configuration(this.db, byIndexIndex);
+      case 5 -> new Packet(65402, LoginProtocolCodec.configurationEnd(LobbyAccountViews.now()));
+      case 7 -> new Packet(23493, LoginProtocolCodec.configurationEnd(LobbyAccountViews.now()));
+      case 9 -> new Packet(63164, LoginProtocolCodec.configurationEnd(LobbyAccountViews.now()));
       case 12 -> new Packet(29539, LoginProtocolCodec.npcRenderInfoEnd());
       case 13 -> new Packet(22454, LoginProtocolCodec.logOn(this.logOn(clientSession)));
       case 14 ->
           new Packet(
               35471,
-              LoginProtocolCodec.eventNomineeList(this.nominees(this.accountId(clientSession))));
+              LoginProtocolCodec.eventNomineeList(LobbyAccountViews.nominees(this.db, this.accountId(clientSession))));
       case 15 -> this.accountOption(clientSession);
       case 16 -> this.channelList();
       case 17 -> this.allowSwitchChannel(clientSession);
@@ -114,52 +104,6 @@ public final class LoginBusinessFrames {
       case 32267 -> this.byIndex(clientSession, 16);
       default -> throw new IllegalArgumentException("Unsupported login business opcode");
     };
-  }
-
-  private Packet configuration(int configurationIndex) {
-    List entries = new LoginConfigurationDao(this.db).businessRows(configurationIndex);
-
-    byte[] currentPayload =
-        switch (configurationIndex) {
-          case 4 -> EventConfigurationCodec.eventInfos(entries);
-          default -> throw new IllegalArgumentException("Unknown configuration message index");
-          case 6 -> EventConfigurationCodec.periodEventInfos(entries);
-          case 8 -> EventConfigurationCodec.eventNoticeInfos(entries);
-          case 10 -> EventConfigurationCodec.popStageInfos(entries);
-          case 11 -> EventConfigurationCodec.npcRenderInfos(entries);
-        };
-
-    String currentText =
-        switch (configurationIndex) {
-          case 4 -> "CompressedSetEventInfos";
-          default -> throw new IllegalArgumentException();
-          case 6 -> "CompressedPeriodEventInfos";
-          case 8 -> "CompressedEventNoticeInfos";
-          case 10 -> "CompressedSetPopStageInfos";
-          case 11 -> "CompressedNpcRenderInfos";
-        };
-    byte[] compressedConfiguration =
-        EventConfigurationCodec.compressedConfiguration(
-            currentText,
-            currentPayload,
-            RawLzmaCodec.compressor(new RawLzmaCodec.Properties(3, 0, 2, 16384)));
-    if (configurationIndex == 6) {
-      compressedConfiguration =
-          new PacketWriter()
-              .bytes(compressedConfiguration)
-              .u32((long) Integer.parseInt(this.setting("period.event.elapsed.day")))
-              .toByteArray();
-    }
-    char character =
-        switch (configurationIndex) {
-          case 4 -> '\u6c70';
-          default -> throw new IllegalArgumentException();
-          case 6 -> '\u8f12';
-          case 8 -> '\ud085';
-          case 10 -> '\u7eae';
-          case 11 -> '\uaf4d';
-        };
-    return new Packet(character, compressedConfiguration);
   }
 
   private long accountId(Session clientSession) {
@@ -220,12 +164,12 @@ public final class LoginBusinessFrames {
       boolean currentEnabled,
       String[] vipRuleFor)
       throws SQLException {
-    Map lookup = this.attendance(currentAccountId, "SCHOOL_V2");
+    Map lookup = LobbyAccountViews.attendance(this.db, currentAccountId, "SCHOOL_V2");
     LoginProtocolCodec.Attendance currentAttendance =
-        this.attendance(currentAccountId, "ATTEND")
+        LobbyAccountViews.attendance(this.db, currentAccountId, "ATTEND")
             .getOrDefault(0, new LoginProtocolCodec.Attendance(0L, 0, 0));
     LoginProtocolCodec.Attendance localAttendance =
-        this.attendance(currentAccountId, "SCHOOL")
+        LobbyAccountViews.attendance(this.db, currentAccountId, "SCHOOL")
             .getOrDefault(0, new LoginProtocolCodec.Attendance(0L, 0, 0));
     return new LoginProtocolCodec.LogOn(
         0,
@@ -238,67 +182,32 @@ public final class LoginBusinessFrames {
         currentRows.getInt("is_specific") != 0,
         currentRows.getInt("has_player") == 0,
         this.config.worldName(),
-        this.setting("world.id"),
-        this.setting("payments.url"),
+        LobbyAccountViews.setting(this.db, "world.id"),
+        LobbyAccountViews.setting(this.db, "payments.url"),
         currentAccountId,
-        readReturnee(currentRows),
+        LobbyAccountViews.readReturnee(this.returneeExpiryZone, currentRows),
         currentEnabled,
-        time(featureDb.displayMembership(vip)),
-        time(currentRows.getString("created_at")),
-        time(currentRows.getString("block_expiration")),
+        LobbyAccountViews.time(featureDb.displayMembership(vip)),
+        LobbyAccountViews.time(currentRows.getString("created_at")),
+        LobbyAccountViews.time(currentRows.getString("block_expiration")),
         currentRows.getInt("block_type"),
         currentRows.getString("block_reason"),
         currentRows.getInt("block_grade"),
-        time(currentRows.getString("block_grade_expiration")),
-        this.setting("portal.id"),
-        this.setting("portal.id").isBlank() ? "" : currentRows.getString("login"),
-        readVip(currentRows, vip, vipRuleFor),
+        LobbyAccountViews.time(currentRows.getString("block_grade_expiration")),
+        LobbyAccountViews.setting(this.db, "portal.id"),
+        LobbyAccountViews.setting(this.db, "portal.id").isBlank() ? "" : currentRows.getString("login"),
+        LobbyAccountViews.readVip(currentRows, vip, vipRuleFor),
         currentAttendance,
         localAttendance,
         lookup,
-        time(currentRows.getString("second_password_reset")),
+        LobbyAccountViews.time(currentRows.getString("second_password_reset")),
         currentRows.getInt("card_collection_point"),
         currentRows.getInt("card_collection_gold_point"),
         currentRows.getInt("card_collection_myth_point"),
-        this.cards(currentAccountId),
-        this.redrawCards(currentAccountId),
+        LobbyAccountViews.cards(this.db, currentAccountId),
+        LobbyAccountViews.redrawCards(this.db, currentAccountId),
         currentRows.getInt("channel_type"),
         currentRows.getInt("is_anonymity") != 0);
-  }
-
-  private static ZoneId returneeExpiryZone(Database db, ServerConfig config) {
-    if (!db.solo().enabled() || config.frameMode() != ServerConfig.FrameMode.FRAMED
-        || !Boolean.getBoolean("jfzr.p14.hideExpiredReturneePanel")) {
-      return null;
-    }
-    return ReturneePanel.explicitZone(System.getProperty("jfzr.p14.returneeExpiryZone"));
-  }
-
-  private LoginProtocolCodec.Returnee readReturnee(ResultSet currentRows) throws SQLException {
-    boolean stored = currentRows.getInt("is_returnee") != 0;
-    String expiration = currentRows.getString("return_expiration");
-    if (returneeExpiryZone != null) {
-      stored = ReturneePanel.visible(stored, expiration, returneeExpiryZone, Instant.now());
-    }
-    return new LoginProtocolCodec.Returnee(
-        stored,
-        time(expiration),
-        currentRows.getInt("returnee_grade"),
-        currentRows.getInt("yesterday_fatigue_used"),
-        currentRows.getInt("return_attend_count"),
-        currentRows.getInt("returnee_fatigue_seed_grade"),
-        currentRows.getInt("leave_days"));
-  }
-
-  private static LoginProtocolCodec.Vip readVip(
-      ResultSet currentRows, FeatureDb.Vip vip, String[] vipRuleFor) throws SQLException {
-    return new LoginProtocolCodec.Vip(
-        Math.toIntExact(vip.point()),
-        currentRows.getInt("vip_old_point"),
-        VipLoginPatch.boostExpire(),
-        LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME),
-        vipRuleFor[1],
-        currentRows.getInt("vip_received") != 0);
   }
 
   private Packet accountOption(Session session) {
@@ -307,11 +216,11 @@ public final class LoginBusinessFrames {
 
   private Packet accountOption(long account) {
     try (var connection = this.db.open()) {
-      StoredAccountOption option;
+      LobbyPreferenceData.StoredAccountOption option;
       try (var txn = new org.jfzr.feature.WriteTxn(connection)) {
         InputCommandMigration.ensureAccount(connection, account);
         SessionValuesDao.ensureSecurityOption(connection, account);
-        option = readStoredAccountOption(connection, account);
+        option = LobbyPreferenceData.readStoredAccountOption(connection, account);
         txn.commit();
       }
       return new Packet(
@@ -324,24 +233,6 @@ public final class LoginBusinessFrames {
               RawLzmaCodec.compressor(new RawLzmaCodec.Properties(3, 0, 2, 16384))));
     } catch (SQLException failure) {
       throw new IllegalStateException("Cannot read account options", failure);
-    }
-  }
-
-  private record StoredAccountOption(String json, boolean reset) {}
-
-  private static StoredAccountOption readStoredAccountOption(Connection connection, long account)
-      throws SQLException {
-    try (var statement =
-        connection.prepareStatement(
-            "SELECT json_value,input_command_reset FROM account_protocol_option WHERE account_id=?")) {
-      statement.setLong(1, account);
-      try (var row = statement.executeQuery()) {
-        if (!row.next()) {
-          throw new IllegalStateException("Missing account options");
-        }
-
-        return new StoredAccountOption(row.getString(1), row.getBoolean(2));
-      }
     }
   }
 
@@ -370,42 +261,7 @@ public final class LoginBusinessFrames {
       throw new IllegalArgumentException("Account option owner differs from session");
     }
 
-    int length = input.u16();
-    if (length < 2 || length != input.remaining()) {
-      throw new IllegalArgumentException("Invalid account option length");
-    }
-
-    byte[] encoded = input.bytes(length);
-    if (encoded[length - 1] != 0) {
-      throw new IllegalArgumentException("Missing account option terminator");
-    }
-
-    String[] parts = new String(encoded, 0, length - 1, StandardCharsets.US_ASCII).split("\\|", -1);
-    if (parts.length != 3) {
-      throw new IllegalArgumentException("Invalid account option compression envelope");
-    }
-
-    byte[] compressed = Base64.getDecoder().decode(parts[0]);
-    int inputBytes = Integer.parseInt(parts[1]);
-    int outputBytes = Integer.parseInt(parts[2]);
-    if (inputBytes != compressed.length
-        || outputBytes < 2
-        || outputBytes > 8388608
-        || (outputBytes & 1) != 0) {
-      throw new IllegalArgumentException("Invalid account option sizes");
-    }
-    byte[] json =
-        RawLzmaCodec.decompressSized(
-            compressed, new RawLzmaCodec.Properties(3, 0, 2, 16384), outputBytes);
-    try (var connection = this.db.open()) {
-      String decoded =
-          StandardCharsets.UTF_16LE.newDecoder().decode(java.nio.ByteBuffer.wrap(json)).toString();
-      org.jfzr.data.dao.AccountOptionDao.update(connection, account, decoded);
-    } catch (java.nio.charset.CharacterCodingException failure) {
-      throw new IllegalArgumentException("Malformed UTF-16 account options", failure);
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Cannot persist account options", failure);
-    }
+    LobbyPreferenceData.save(db, account, input);
   }
 
   public void clearInputCommandReset(Session session, Packet packet) {
@@ -413,11 +269,7 @@ public final class LoginBusinessFrames {
       throw new IllegalArgumentException("Invalid input reset acknowledgement");
     }
     long account = authenticatedAccount(session);
-    try (var connection = this.db.open()) {
-      org.jfzr.data.dao.AccountOptionDao.acknowledgeReset(connection, account);
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Cannot persist input reset acknowledgement", failure);
-    }
+    LobbyPreferenceData.acknowledgeReset(db, account);
   }
 
   private long authenticatedAccount(Session session) {
@@ -443,47 +295,11 @@ public final class LoginBusinessFrames {
   }
 
   public Packet channelList() {
-    ArrayList entries = new ArrayList();
-    LinkedHashMap<String, LoginProtocolCodec.ChannelProperty> channelPropertyByKey =
-        new LinkedHashMap<>();
-
-    try (Connection currentConnection = this.db.open();
-        Statement currentStatement = currentConnection.createStatement();
-        ResultSet currentRows =
-            currentStatement.executeQuery("SELECT * FROM login_channel ORDER BY number"); ) {
-      int asInt = this.onlinePlayers.getAsInt();
-
-      while (currentRows.next()) {
-        String propertyId = currentRows.getString("property_id");
-        channelPropertyByKey.computeIfAbsent(propertyId, this::channelProperty);
-        entries.add(
-            new LoginProtocolCodec.Channel(
-                currentRows.getInt("number"),
-                currentRows.getString("id"),
-                currentRows.getString("title"),
-                currentRows.getInt("enabled") != 0,
-                currentRows.getInt("capacity"),
-                asInt,
-                currentRows.getInt("min_pvp_point"),
-                currentRows.getInt("max_pvp_point"),
-                propertyId,
-                new LoginProtocolCodec.Int2(
-                    currentRows.getInt("crowded_low"), currentRows.getInt("crowded_high"))));
-      }
-
-      if (entries.isEmpty()) {
-        throw new IllegalStateException("No configured login channels");
-      }
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read channels", sqlFailure);
-    }
-
-    return new Packet(
-        32267, LoginProtocolCodec.channelList(entries, List.copyOf(channelPropertyByKey.values())));
+    return LobbyChannelViews.channelList(db, onlinePlayers);
   }
 
   public Packet allowSwitchChannel(Session clientSession) {
-    String currentSetting = this.setting("default.channel.id");
+    String currentSetting = LobbyAccountViews.setting(this.db, "default.channel.id");
     String issue = this.tickets.issue(currentSetting, clientSession.account());
     return new Packet(
         28780,
@@ -496,7 +312,7 @@ public final class LoginBusinessFrames {
                 List.of(
                     new LoginProtocolCodec.Address(
                         this.config.advertiseHost(), this.config.gamePort())),
-                this.setting("gateway.channel.id"))));
+                LobbyAccountViews.setting(this.db, "gateway.channel.id"))));
   }
 
   public Packet switchChannelResult(Session clientSession) {
@@ -506,7 +322,7 @@ public final class LoginBusinessFrames {
           PreparedStatement findLoginChannel =
               currentConnection.prepareStatement(
                   "SELECT id,number,title FROM login_channel WHERE id=? AND enabled=1"); ) {
-        findLoginChannel.setString(1, this.setting("default.channel.id"));
+        findLoginChannel.setString(1, LobbyAccountViews.setting(this.db, "default.channel.id"));
 
         try (ResultSet currentRows = findLoginChannel.executeQuery()) {
           if (!currentRows.next()) {
@@ -597,252 +413,4 @@ public final class LoginBusinessFrames {
     return text;
   }
 
-  private LoginProtocolCodec.ChannelProperty channelProperty(String channelPropertyKey) {
-    try {
-      LoginProtocolCodec.ChannelProperty currentChannelProperty;
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement findChannelProperty =
-              currentConnection.prepareStatement(
-                  "SELECT * FROM ChannelProperty WHERE Id=? ORDER BY row_id LIMIT 1"); ) {
-        findChannelProperty.setString(1, channelPropertyKey);
-
-        try (ResultSet currentRows = findChannelProperty.executeQuery()) {
-          if (!currentRows.next()) {
-            throw new IllegalStateException("Missing ChannelProperty " + channelPropertyKey);
-          }
-
-          List<LoginProtocolCodec.Int2> entries =
-              parseLevelRanges(text(currentRows.getString("LevelRanges")));
-          String regionIds = text(currentRows.getString("RegionIds"));
-          currentChannelProperty =
-              new LoginProtocolCodec.ChannelProperty(
-                  channelPropertyKey,
-                  entries,
-                  regionIds.isBlank() ? List.of() : List.of(regionIds.split("\\|")),
-                  Float.parseFloat(text(currentRows.getString("XpFactor"))),
-                  text(currentRows.getString("SwitchingVillageId")),
-                  number(currentRows.getString("EnterLevel")));
-        }
-      }
-
-      return currentChannelProperty;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read channel property", sqlFailure);
-    }
-  }
-
-  private static List<LoginProtocolCodec.Int2> parseLevelRanges(String levelRanges) {
-    List<LoginProtocolCodec.Int2> entries = new ArrayList<>();
-
-    for (String currentText : levelRanges.split("\\|")) {
-      if (!currentText.isBlank()) {
-        String[] currentParts = currentText.replace("(", "").replace(")", "").split(",");
-        if (currentParts.length != 2) {
-          throw new IllegalArgumentException("Invalid channel level range " + currentText);
-        }
-
-        entries.add(
-            new LoginProtocolCodec.Int2(
-                Integer.parseInt(currentParts[0].trim()),
-                Integer.parseInt(currentParts[1].trim())));
-      }
-    }
-
-    return entries;
-  }
-
-  private Map<Integer, LoginProtocolCodec.Attendance> attendance(
-      long attendanceId, String attendanceKey) {
-    TreeMap sortedLookup = new TreeMap();
-
-    try {
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement findAccountLoginAttendance =
-              currentConnection.prepareStatement(
-                  "SELECT category,attend_time,attend_count,continue_attend_count FROM account_login_attendance WHERE account_id=? AND kind=? ORDER BY category"); ) {
-        findAccountLoginAttendance.setLong(1, attendanceId);
-        findAccountLoginAttendance.setString(2, attendanceKey);
-
-        try (ResultSet currentRows = findAccountLoginAttendance.executeQuery()) {
-          while (currentRows.next()) {
-            sortedLookup.put(
-                currentRows.getInt(1),
-                new LoginProtocolCodec.Attendance(
-                    time(currentRows.getString(2)), currentRows.getInt(3), currentRows.getInt(4)));
-          }
-        }
-      }
-
-      return sortedLookup;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read login attendance", sqlFailure);
-    }
-  }
-
-  private Map<String, LoginProtocolCodec.Card> cards(long cardsId) {
-    TreeMap sortedLookup = new TreeMap();
-
-    try {
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement findAccountLoginCard =
-              currentConnection.prepareStatement(
-                  "SELECT card_id,count,level,win_count,draw_count,lose_count FROM account_login_card WHERE account_id=? ORDER BY card_id"); ) {
-        findAccountLoginCard.setLong(1, cardsId);
-
-        try (ResultSet currentRows = findAccountLoginCard.executeQuery()) {
-          while (currentRows.next()) {
-            sortedLookup.put(
-                currentRows.getString(1),
-                new LoginProtocolCodec.Card(
-                    currentRows.getInt(2),
-                    currentRows.getInt(3),
-                    currentRows.getInt(4),
-                    currentRows.getInt(5),
-                    currentRows.getInt(6)));
-          }
-        }
-      }
-
-      return sortedLookup;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read login cards", sqlFailure);
-    }
-  }
-
-  private List<LoginProtocolCodec.RedrawCard> redrawCards(long redrawCardsId) {
-    ArrayList entries = new ArrayList();
-
-    try {
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement findAccountLoginRedrawCard =
-              currentConnection.prepareStatement(
-                  "SELECT oid_card,card_hash,expiration_time,redraw_count FROM account_login_redraw_card WHERE account_id=? ORDER BY oid_card"); ) {
-        findAccountLoginRedrawCard.setLong(1, redrawCardsId);
-
-        try (ResultSet currentRows = findAccountLoginRedrawCard.executeQuery()) {
-          while (currentRows.next()) {
-            entries.add(
-                new LoginProtocolCodec.RedrawCard(
-                    currentRows.getLong(1),
-                    currentRows.getInt(2),
-                    time(currentRows.getString(3)),
-                    currentRows.getInt(4)));
-          }
-        }
-      }
-
-      return entries;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read redraw cards", sqlFailure);
-    }
-  }
-
-  private Map<Integer, Integer> fever(long feverId) {
-    TreeMap sortedLookup = new TreeMap();
-
-    try {
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement findAccountItemPackageFever =
-              currentConnection.prepareStatement(
-                  "SELECT package_id,point FROM account_item_package_fever WHERE account_id=? ORDER BY package_id"); ) {
-        findAccountItemPackageFever.setLong(1, feverId);
-
-        try (ResultSet currentRows = findAccountItemPackageFever.executeQuery()) {
-          while (currentRows.next()) {
-            sortedLookup.put(currentRows.getInt(1), currentRows.getInt(2));
-          }
-        }
-      }
-
-      return sortedLookup;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read package fever", sqlFailure);
-    }
-  }
-
-  private List<String> nominees(long nomineesId) {
-    ArrayList entries = new ArrayList();
-
-    try {
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement findAccountEventNominee =
-              currentConnection.prepareStatement(
-                  "SELECT event_id FROM account_event_nominee WHERE account_id=? ORDER BY event_id"); ) {
-        findAccountEventNominee.setLong(1, nomineesId);
-
-        try (ResultSet currentRows = findAccountEventNominee.executeQuery()) {
-          while (currentRows.next()) {
-            entries.add(currentRows.getString(1));
-          }
-        }
-      }
-
-      return entries;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read event nominees", sqlFailure);
-    }
-  }
-
-  private int profileInt(long profileIntId, String profileIntKey) {
-    if (!Set.of("premium_slots", "kirenos_spent_fatigue").contains(profileIntKey)) {
-      throw new IllegalArgumentException("Unknown login profile field");
-    }
-    try (Connection currentConnection = this.db.open();
-        PreparedStatement findAccountLoginProfile =
-            currentConnection.prepareStatement(
-                "SELECT " + profileIntKey + " FROM account_login_profile WHERE account_id=?"); ) {
-      findAccountLoginProfile.setLong(1, profileIntId);
-
-      try (ResultSet currentRows = findAccountLoginProfile.executeQuery()) {
-        if (!currentRows.next()) {
-          throw new IllegalStateException("Missing login profile");
-        }
-
-        return currentRows.getInt(1);
-      }
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read login profile", sqlFailure);
-    }
-  }
-
-  private String setting(String settingKey) {
-    try {
-      String currentText;
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement findLoginProtocolConfig =
-              currentConnection.prepareStatement(
-                  "SELECT value FROM login_protocol_config WHERE key=?"); ) {
-        findLoginProtocolConfig.setString(1, settingKey);
-
-        try (ResultSet currentRows = findLoginProtocolConfig.executeQuery()) {
-          if (!currentRows.next()) {
-            throw new IllegalStateException("Missing login config " + settingKey);
-          }
-
-          currentText = currentRows.getString(1);
-        }
-      }
-
-      return currentText;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read login config", sqlFailure);
-    }
-  }
-
-  private static String text(String textKey) {
-    return textKey == null ? "" : textKey;
-  }
-
-  private static int number(String numberKey) {
-    return numberKey != null && !numberKey.isBlank() ? Integer.parseInt(numberKey) : 0;
-  }
-
-  private static long now() {
-    return LoginProtocolCodec.appleMicroseconds(LocalDateTime.now());
-  }
-
-  private static long time(String timeKey) {
-    LocalDateTime localDateTime = FeaturePackets.parseExpire(timeKey);
-    return localDateTime == null ? 0L : LoginProtocolCodec.appleMicroseconds(localDateTime);
-  }
 }
