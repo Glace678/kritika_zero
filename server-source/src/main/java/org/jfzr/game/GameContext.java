@@ -47,7 +47,6 @@ import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.protocol.RoleTemplates;
-import org.jfzr.protocol.SkillBuilder;
 import org.jfzr.protocol.StreamHash;
 import org.jfzr.protocol.TownCombatPowerSync;
 import org.jfzr.protocol.WhoAreYou;
@@ -142,7 +141,6 @@ public final class GameContext implements AutoCloseable {
     var resourcePath = java.nio.file.Path.of(serverConfig.effectiveResourceRoot());
     this.skillBlessings = org.jfzr.combat.SkillBlessingBook.load(inputDatabase, resourcePath);
     this.nativeLaunches = org.jfzr.combat.NativeLaunchBook.load(inputDatabase, resourcePath);
-    SkillBuilder.bindDao(this.classSkills);
     this.frameUids.ensureSchema();
     RoleTemplates.bindDatabase(inputDatabase);
     CreateReplyBuilder.bind(this);
