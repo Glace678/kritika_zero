@@ -33,21 +33,19 @@ public final class QuestSceneDao {
       int inputSceneryIndex) {
     QuestDao.Snapshot snapshot = new QuestDao(this.db).snapshot(sceneryId);
     QuestRuntimeDao questRuntimeDao = new QuestRuntimeDao(this.db);
-    HashSet members = new HashSet();
-
+    Set<String> members = new HashSet<>();
     for (QuestDao.Active active : snapshot.active()) {
-      if ("ACCEPTED".equals(active.state())
-          && questRuntimeDao.allowsDifficulty(active.questId(), inputSceneryIndex)) {
-        for (QuestDao.Objective objective : active.objectives()) {
-          if ("ID".equals(objective.type())
-              && objective.remaining() > 0
-              && approved(objective.approvedStages(), sceneryKey)) {
-            members.add(objective.key());
-          }
+      if (!"ACCEPTED".equals(active.state())
+          || !questRuntimeDao.allowsDifficulty(active.questId(), inputSceneryIndex)) {
+        continue;
+      }
+      for (QuestDao.Objective objective : active.objectives()) {
+        if ("ID".equals(objective.type()) && objective.remaining() > 0
+            && approved(objective.approvedStages(), sceneryKey)) {
+          members.add(objective.key());
         }
       }
     }
-
     if (members.isEmpty()) {
       return null;
     }
@@ -55,39 +53,25 @@ public final class QuestSceneDao {
     String text =
         "SELECT p.NpcId,p.TeamId,COALESCE(NULLIF(p.DefaultActionId,''),n.DefaultActionId),p.LocationId,p.Position,p.Direction,n.Scale FROM PopInfo p JOIN Sector s ON p._parent_table='Sector' AND CAST(p._parent_row_id AS INTEGER)=s.row_id JOIN StageInfo t ON s._parent_table='StageInfo' AND CAST(s._parent_row_id AS INTEGER)=t.row_id JOIN Npc n ON n.Id=p.NpcId WHERE t.Id=? AND s.Id=? AND CAST(p._ordinal AS INTEGER)=? AND p.TeamId='MISC' AND n.RaceId='Destructibleobject' ORDER BY t.row_id,s.row_id,p.row_id,n.row_id LIMIT 1";
 
-    try {
-      Object value;
-      try (Connection connection = this.db.open();
-          PreparedStatement statement = connection.prepareStatement(text); ) {
-        statement.setString(1, sceneryKey);
-        statement.setString(2, inputSceneryKey);
-        statement.setInt(3, sceneryIndex);
-
-        try (ResultSet rows = statement.executeQuery()) {
-          if (rows.next() && members.contains(rows.getString(1))) {
-            double[] amounts = vector(rows.getString(5), 2);
-            double[] currentAmounts = vector(rows.getString(6), 3);
-            double[] localAmounts = vector(rows.getString(7), 3);
-            return new QuestSceneDao.Scenery(
-                rows.getString(1),
-                rows.getString(2),
-                Objects.requireNonNullElse(rows.getString(3), ""),
-                Objects.requireNonNullElse(rows.getString(4), ""),
-                (float) amounts[0],
-                (float) amounts[1],
-                (float) currentAmounts[0],
-                (float) currentAmounts[1],
-                (float) currentAmounts[2],
-                (float) localAmounts[0],
-                (float) localAmounts[1],
-                (float) localAmounts[2]);
-          }
-
-          value = null;
+    try (Connection connection = this.db.open();
+        PreparedStatement statement = connection.prepareStatement(text)) {
+      statement.setString(1, sceneryKey);
+      statement.setString(2, inputSceneryKey);
+      statement.setInt(3, sceneryIndex);
+      try (ResultSet rows = statement.executeQuery()) {
+        if (!rows.next() || !members.contains(rows.getString(1))) {
+          return null;
         }
+        double[] position = vector(rows.getString(5), 2);
+        double[] direction = vector(rows.getString(6), 3);
+        double[] scale = vector(rows.getString(7), 3);
+        return new Scenery(rows.getString(1), rows.getString(2),
+            Objects.requireNonNullElse(rows.getString(3), ""),
+            Objects.requireNonNullElse(rows.getString(4), ""),
+            (float) position[0], (float) position[1],
+            (float) direction[0], (float) direction[1], (float) direction[2],
+            (float) scale[0], (float) scale[1], (float) scale[2]);
       }
-
-      return (QuestSceneDao.Scenery) value;
     } catch (Exception failure) {
       throw new IllegalStateException("Read configured quest scenery failed", failure);
     }

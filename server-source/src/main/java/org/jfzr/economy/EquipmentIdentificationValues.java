@@ -25,7 +25,9 @@ final class EquipmentIdentificationValues {
       find.setLong(1, owner);
       find.setLong(2, instance);
       try (var rows = find.executeQuery()) {
-        if (!rows.next()) throw new SQLException("Missing equipment identification source");
+        if (!rows.next()) {
+          throw new SQLException("Missing equipment identification source");
+        }
         String specialized = rows.getString(6);
         if (specialized != null && !specialized.isBlank()) {
           throw new IllegalArgumentException("Special identify table");
@@ -35,7 +37,9 @@ final class EquipmentIdentificationValues {
           stats.put("AttackPower", attack.doubleValue());
         }
         var first = new Base(rows.getString(1), rows.getString(2), stats);
-        if (rows.next()) throw new SQLException("Ambiguous equipment identification source");
+        if (rows.next()) {
+          throw new SQLException("Ambiguous equipment identification source");
+        }
         return first;
       }
     }
@@ -43,10 +47,16 @@ final class EquipmentIdentificationValues {
 
   private static Map<String, Double> baseStats(String keyList, String valueList) {
     var stats = new HashMap<String, Double>();
-    if (keyList == null && valueList == null) return stats;
-    if (keyList == null || valueList == null) throw new IllegalArgumentException("Invalid base stats");
+    if (keyList == null && valueList == null) {
+      return stats;
+    }
+    if (keyList == null || valueList == null) {
+      throw new IllegalArgumentException("Invalid base stats");
+    }
     String[] names = keyList.split("\\|"), amounts = valueList.split("\\|");
-    if (names.length != amounts.length) throw new IllegalArgumentException("Invalid base stats");
+    if (names.length != amounts.length) {
+      throw new IllegalArgumentException("Invalid base stats");
+    }
     for (int index = 0; index < names.length; index++) {
       stats.put(names[index].trim(), Double.parseDouble(amounts[index].trim()));
     }
