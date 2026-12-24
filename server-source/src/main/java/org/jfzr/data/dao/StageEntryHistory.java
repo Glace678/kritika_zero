@@ -97,22 +97,17 @@ final class StageEntryHistory {
   }
 
   public String latestOriginVillage(long latestOriginVillageId) {
-    try {
-      String text;
-      try (Connection connection = this.database.open();
-          PreparedStatement findCharacterDungeonEntry =
-              connection.prepareStatement(
-                  "SELECT origin_village FROM character_dungeon_entry WHERE character_id=? AND"
-                      + " origin_village IS NOT NULL AND origin_village<>'' ORDER BY id DESC LIMIT"
-                      + " 1"); ) {
-        findCharacterDungeonEntry.setLong(1, latestOriginVillageId);
+    try (Connection connection = this.database.open();
+        PreparedStatement findCharacterDungeonEntry =
+            connection.prepareStatement(
+                "SELECT origin_village FROM character_dungeon_entry WHERE character_id=? AND"
+                    + " origin_village IS NOT NULL AND origin_village<>'' ORDER BY id DESC LIMIT"
+                    + " 1"); ) {
+      findCharacterDungeonEntry.setLong(1, latestOriginVillageId);
 
-        try (ResultSet rows = findCharacterDungeonEntry.executeQuery()) {
-          text = rows.next() ? rows.getString(1) : null;
-        }
+      try (ResultSet rows = findCharacterDungeonEntry.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
       }
-
-      return text;
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Read latest origin village failed", sqlFailure);
     }

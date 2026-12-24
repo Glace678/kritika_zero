@@ -16,21 +16,16 @@ import java.util.TreeMap;
 
 final class StageSettlementHistory {
   static String defaultRank(StageSettlementDao owner) {
-    try {
-      String text;
-      try (Connection connection = owner.db.open();
-          Statement statement = connection.createStatement();
-          ResultSet rows =
-              statement.executeQuery(
-                  "SELECT value FROM stage_settlement_policy WHERE key='default_clear_rank'"); ) {
-        if (!rows.next()) {
-          throw new IllegalStateException("Missing default clear rank policy");
-        }
-
-        text = rows.getString(1);
+    try (Connection connection = owner.db.open();
+        Statement statement = connection.createStatement();
+        ResultSet rows =
+            statement.executeQuery(
+                "SELECT value FROM stage_settlement_policy WHERE key='default_clear_rank'"); ) {
+      if (!rows.next()) {
+        throw new IllegalStateException("Missing default clear rank policy");
       }
 
-      return text;
+      return rows.getString(1);
     } catch (Exception failure) {
       throw new IllegalStateException("Read clear rank policy failed", failure);
     }
@@ -66,35 +61,25 @@ final class StageSettlementHistory {
   }
 
   static StageSettlementDao.Run find(StageSettlementDao owner, long findId, String findKey) {
-    try {
-      StageSettlementDao.Run currentRun;
-      try (Connection connection = owner.db.open()) {
-        currentRun = load(connection, findId, findKey);
-      }
-
-      return currentRun;
+    try (Connection connection = owner.db.open()) {
+      return load(connection, findId, findKey);
     } catch (Exception failure) {
       throw new IllegalStateException("Read stage settlement failed", failure);
     }
   }
 
   static byte[] receipt(StageSettlementDao owner, long receiptId, String receiptKey, int receiptIndex) {
-    try {
-      byte[] payload;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findStageSettlementReceipt =
-              connection.prepareStatement(
-                  "SELECT body FROM stage_settlement_receipt WHERE character_id=? AND run_id=? AND card_index=?"); ) {
-        findStageSettlementReceipt.setLong(1, receiptId);
-        findStageSettlementReceipt.setString(2, receiptKey);
-        findStageSettlementReceipt.setInt(3, receiptIndex);
+    try (Connection connection = owner.db.open();
+        PreparedStatement findStageSettlementReceipt =
+            connection.prepareStatement(
+                "SELECT body FROM stage_settlement_receipt WHERE character_id=? AND run_id=? AND card_index=?"); ) {
+      findStageSettlementReceipt.setLong(1, receiptId);
+      findStageSettlementReceipt.setString(2, receiptKey);
+      findStageSettlementReceipt.setInt(3, receiptIndex);
 
-        try (ResultSet rows = findStageSettlementReceipt.executeQuery()) {
-          payload = rows.next() ? rows.getBytes(1) : null;
-        }
+      try (ResultSet rows = findStageSettlementReceipt.executeQuery()) {
+        return rows.next() ? rows.getBytes(1) : null;
       }
-
-      return payload;
     } catch (Exception failure) {
       throw new IllegalStateException("Read settlement receipt failed", failure);
     }

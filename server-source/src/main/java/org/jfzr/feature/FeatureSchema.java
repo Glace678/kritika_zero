@@ -180,16 +180,11 @@ public final class FeatureSchema {
   }
 
   private static int count(Database inputDatabase, String countKey) {
-    try {
-      int number;
-      try (Connection connection = inputDatabase.open();
-          Statement currentStatement = connection.createStatement();
-          ResultSet currentRows =
-              currentStatement.executeQuery("SELECT count(*) FROM " + countKey); ) {
-        number = currentRows.next() ? currentRows.getInt(1) : 0;
-      }
-
-      return number;
+    try (Connection connection = inputDatabase.open();
+        Statement currentStatement = connection.createStatement();
+        ResultSet currentRows =
+            currentStatement.executeQuery("SELECT count(*) FROM " + countKey); ) {
+      return currentRows.next() ? currentRows.getInt(1) : 0;
     } catch (Exception currentFailure) {
       return -1;
     }

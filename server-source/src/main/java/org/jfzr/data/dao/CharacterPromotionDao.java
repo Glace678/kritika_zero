@@ -182,20 +182,15 @@ public final class CharacterPromotionDao {
   }
 
   public String templateClass(String templateClassKey) {
-    try {
-      String text;
-      try (Connection connection = this.db.open();
-          PreparedStatement findClassInfo =
-              connection.prepareStatement(
-                  "SELECT ActionListId FROM ClassInfo WHERE Id=? ORDER BY row_id LIMIT 1"); ) {
-        findClassInfo.setString(1, templateClassKey);
+    try (Connection connection = this.db.open();
+        PreparedStatement findClassInfo =
+            connection.prepareStatement(
+                "SELECT ActionListId FROM ClassInfo WHERE Id=? ORDER BY row_id LIMIT 1"); ) {
+      findClassInfo.setString(1, templateClassKey);
 
-        try (ResultSet rows = findClassInfo.executeQuery()) {
-          text = rows.next() ? rows.getString(1) : null;
-        }
+      try (ResultSet rows = findClassInfo.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
       }
-
-      return text;
     } catch (Exception failure) {
       throw new IllegalStateException("Read promotion template family failed", failure);
     }

@@ -151,44 +151,34 @@ final class InventoryBagStore {
   }
 
   static int usedSlots(FeatureDb owner, long usedSlotsId) {
-    try {
-      int number;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findCharacterInventory = connection.prepareStatement(
-              "SELECT count(*) FROM character_inventory WHERE character_id=? AND slot_index >="
-              + " 0");) {
-        findCharacterInventory.setLong(1, usedSlotsId);
+    try (Connection connection = owner.db.open();
+        PreparedStatement findCharacterInventory = connection.prepareStatement(
+            "SELECT count(*) FROM character_inventory WHERE character_id=? AND slot_index >="
+            + " 0");) {
+      findCharacterInventory.setLong(1, usedSlotsId);
 
-        try (ResultSet rows = findCharacterInventory.executeQuery()) {
-          number = rows.next() ? rows.getInt(1) : 0;
-        }
+      try (ResultSet rows = findCharacterInventory.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
       }
-
-      return number;
     } catch (Exception currentFailure) {
       throw new IllegalStateException("\u7edf\u8ba1\u80cc\u5305\u5931\u8d25", currentFailure);
     }
   }
 
   static int maxStack(FeatureDb owner, long maxStackId) {
-    try {
-      int number;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findItemInfo =
-              connection.prepareStatement("SELECT MaxStackCount FROM ItemInfo WHERE row_id=?");) {
-        findItemInfo.setLong(1, maxStackId);
+    try (Connection connection = owner.db.open();
+        PreparedStatement findItemInfo =
+            connection.prepareStatement("SELECT MaxStackCount FROM ItemInfo WHERE row_id=?");) {
+      findItemInfo.setLong(1, maxStackId);
 
-        try (ResultSet rows = findItemInfo.executeQuery()) {
-          if (!rows.next()) {
-            return 1;
-          }
-
-          int currentNumber = rows.getInt(1);
-          number = currentNumber <= 1 ? 1 : currentNumber;
+      try (ResultSet rows = findItemInfo.executeQuery()) {
+        if (!rows.next()) {
+          return 1;
         }
-      }
 
-      return number;
+        int currentNumber = rows.getInt(1);
+        return currentNumber <= 1 ? 1 : currentNumber;
+      }
     } catch (Exception currentFailure) {
       return 1;
     }

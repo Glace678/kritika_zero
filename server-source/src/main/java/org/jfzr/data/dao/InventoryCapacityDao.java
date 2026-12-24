@@ -21,26 +21,16 @@ public final class InventoryCapacityDao {
   }
 
   public InventoryCapacityDao.State state(long stateId) {
-    try {
-      InventoryCapacityDao.State currentState;
-      try (Connection connection = this.db.open()) {
-        currentState = state(connection, stateId);
-      }
-
-      return currentState;
+    try (Connection connection = this.db.open()) {
+      return state(connection, stateId);
     } catch (Exception failure) {
       throw new IllegalStateException("Read inventory expansion failed", failure);
     }
   }
 
   public int capacity(long capacityId, int capacityIndex) {
-    try {
-      int number;
-      try (Connection connection = this.db.open()) {
-        number = capacity(connection, capacityId, capacityIndex);
-      }
-
-      return number;
+    try (Connection connection = this.db.open()) {
+      return capacity(connection, capacityId, capacityIndex);
     } catch (Exception failure) {
       throw new IllegalStateException("Read inventory capacity failed", failure);
     }

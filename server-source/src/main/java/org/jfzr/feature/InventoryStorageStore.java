@@ -13,20 +13,15 @@ import java.util.List;
 
 final class InventoryStorageStore {
   static int storageStoredCount(FeatureDb owner, long storageStoredCountId) {
-    try {
-      int number;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findCharacterCashStorage = connection.prepareStatement(
-              "SELECT count(*) FROM character_cash_storage WHERE character_id=? AND"
-              + " status='STORED'");) {
-        findCharacterCashStorage.setLong(1, storageStoredCountId);
+    try (Connection connection = owner.db.open();
+        PreparedStatement findCharacterCashStorage = connection.prepareStatement(
+            "SELECT count(*) FROM character_cash_storage WHERE character_id=? AND"
+            + " status='STORED'");) {
+      findCharacterCashStorage.setLong(1, storageStoredCountId);
 
-        try (ResultSet rows = findCharacterCashStorage.executeQuery()) {
-          number = rows.next() ? rows.getInt(1) : 0;
-        }
+      try (ResultSet rows = findCharacterCashStorage.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
       }
-
-      return number;
     } catch (Exception currentFailure) {
       throw new IllegalStateException("\u7edf\u8ba1\u4fdd\u5b58\u7bb1\u5931\u8d25", currentFailure);
     }
@@ -135,18 +130,13 @@ final class InventoryStorageStore {
   }
 
   static boolean markClaimed(FeatureDb owner, long markClaimedId, long inputMarkClaimedId) {
-    try {
-      boolean enabled;
-      try (Connection connection = owner.db.open();
-          PreparedStatement updateCharacterCashStorage = connection.prepareStatement(
-              "UPDATE character_cash_storage SET status='CLAIMED', claimed_at=CURRENT_TIMESTAMP"
-              + " WHERE id=? AND character_id=? AND status='STORED'");) {
-        updateCharacterCashStorage.setLong(1, markClaimedId);
-        updateCharacterCashStorage.setLong(2, inputMarkClaimedId);
-        enabled = updateCharacterCashStorage.executeUpdate() == 1;
-      }
-
-      return enabled;
+    try (Connection connection = owner.db.open();
+        PreparedStatement updateCharacterCashStorage = connection.prepareStatement(
+            "UPDATE character_cash_storage SET status='CLAIMED', claimed_at=CURRENT_TIMESTAMP"
+            + " WHERE id=? AND character_id=? AND status='STORED'");) {
+      updateCharacterCashStorage.setLong(1, markClaimedId);
+      updateCharacterCashStorage.setLong(2, inputMarkClaimedId);
+      return updateCharacterCashStorage.executeUpdate() == 1;
     } catch (Exception currentFailure) {
       throw new IllegalStateException("\u6807\u8bb0\u9886\u53d6\u5931\u8d25", currentFailure);
     }

@@ -269,13 +269,8 @@ final class QuestStageObjectives {
   }
 
   static boolean allowsDifficulty(QuestRuntimeDao owner, String allowsDifficultyKey, int allowsDifficultyIndex) {
-    try {
-      boolean enabled;
-      try (Connection currentConnection = owner.db.open()) {
-        enabled = allowsDifficulty(currentConnection, allowsDifficultyKey, allowsDifficultyIndex);
-      }
-
-      return enabled;
+    try (Connection currentConnection = owner.db.open()) {
+      return allowsDifficulty(currentConnection, allowsDifficultyKey, allowsDifficultyIndex);
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Read quest minimum difficulty failed", currentFailure);
     }

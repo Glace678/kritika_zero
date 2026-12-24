@@ -53,13 +53,8 @@ public final class QuestRulesDao {
   }
 
   public QuestRulesDao.Rule find(String findKey) {
-    try {
-      QuestRulesDao.Rule currentRule;
-      try (Connection connection = this.db.open()) {
-        currentRule = find(connection, findKey);
-      }
-
-      return currentRule;
+    try (Connection connection = this.db.open()) {
+      return find(connection, findKey);
     } catch (Exception failure) {
       throw new IllegalStateException("Read quest rule failed: " + findKey, failure);
     }

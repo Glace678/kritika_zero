@@ -10,19 +10,14 @@ import java.sql.ResultSet;
 
 final class DailyReviveStore {
   static long reviveStone(FeatureDb owner, long reviveStoneId) {
-    try {
-      long identifier;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findGameCharacter =
-              connection.prepareStatement("SELECT revive_stone FROM game_character WHERE id=?"); ) {
-        findGameCharacter.setLong(1, reviveStoneId);
+    try (Connection connection = owner.db.open();
+        PreparedStatement findGameCharacter =
+            connection.prepareStatement("SELECT revive_stone FROM game_character WHERE id=?"); ) {
+      findGameCharacter.setLong(1, reviveStoneId);
 
-        try (ResultSet rows = findGameCharacter.executeQuery()) {
-          identifier = rows.next() ? rows.getLong(1) : 0L;
-        }
+      try (ResultSet rows = findGameCharacter.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
       }
-
-      return identifier;
     } catch (Exception currentFailure) {
       FeatureDb.log.warn("[revive] \u8bfb\u53d6\u5931\u8d25: {}", currentFailure.getMessage());
       return 0L;
@@ -148,18 +143,13 @@ final class DailyReviveStore {
   }
 
   static long queryLong(FeatureDb owner, long queryLongId, String queryLongKey) {
-    try {
-      long identifier;
-      try (Connection connection = owner.db.open();
-          PreparedStatement statement = connection.prepareStatement(queryLongKey); ) {
-        statement.setLong(1, queryLongId);
+    try (Connection connection = owner.db.open();
+        PreparedStatement statement = connection.prepareStatement(queryLongKey); ) {
+      statement.setLong(1, queryLongId);
 
-        try (ResultSet rows = statement.executeQuery()) {
-          identifier = rows.next() ? rows.getLong(1) : 0L;
-        }
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
       }
-
-      return identifier;
     } catch (Exception currentFailure) {
       FeatureDb.log.warn("[revive] \u67e5\u8be2\u5931\u8d25: {}", currentFailure.getMessage());
       return 0L;
@@ -215,20 +205,15 @@ final class DailyReviveStore {
   }
 
   static String nobleTicket(FeatureDb owner, long nobleTicketId) {
-    try {
-      String text;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findAccountVip =
-              connection.prepareStatement(
-                  "SELECT noble_ticket_expire FROM account_vip WHERE account_id=?"); ) {
-        findAccountVip.setLong(1, nobleTicketId);
+    try (Connection connection = owner.db.open();
+        PreparedStatement findAccountVip =
+            connection.prepareStatement(
+                "SELECT noble_ticket_expire FROM account_vip WHERE account_id=?"); ) {
+      findAccountVip.setLong(1, nobleTicketId);
 
-        try (ResultSet rows = findAccountVip.executeQuery()) {
-          text = rows.next() ? rows.getString(1) : null;
-        }
+      try (ResultSet rows = findAccountVip.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
       }
-
-      return text;
     } catch (Exception currentFailure) {
       FeatureDb.log.warn("[vip] \u8bfb\u53d6\u52a0\u901f\u5238\u5931\u8d25: {}", currentFailure.getMessage());
       return null;
@@ -238,20 +223,15 @@ final class DailyReviveStore {
   static String dailyTime(FeatureDb owner, String dailyTimeKey, long dailyTimeId) {
     String text = "id";
 
-    try {
-      String currentText;
-      try (Connection connection = owner.db.open();
-          PreparedStatement statement =
-              connection.prepareStatement(
-                  "SELECT daily_time FROM " + dailyTimeKey + " WHERE " + text + "=?"); ) {
-        statement.setLong(1, dailyTimeId);
+    try (Connection connection = owner.db.open();
+        PreparedStatement statement =
+            connection.prepareStatement(
+                "SELECT daily_time FROM " + dailyTimeKey + " WHERE " + text + "=?"); ) {
+      statement.setLong(1, dailyTimeId);
 
-        try (ResultSet rows = statement.executeQuery()) {
-          currentText = rows.next() ? rows.getString(1) : null;
-        }
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
       }
-
-      return currentText;
     } catch (Exception currentFailure) {
       FeatureDb.log.warn(
           "[daily] \u8bfb\u53d6 {} \u5931\u8d25: {}", dailyTimeKey, currentFailure.getMessage());

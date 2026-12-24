@@ -13,13 +13,8 @@ import java.util.Objects;
 
 final class GuildDirectory {
   static String rule(GuildDao owner, String ruleKey) {
-    try {
-      String text;
-      try (Connection connection = owner.db.open()) {
-        text = rule(connection, ruleKey);
-      }
-
-      return text;
+    try (Connection connection = owner.db.open()) {
+      return rule(connection, ruleKey);
     } catch (Exception failure) {
       throw new IllegalStateException(failure);
     }
@@ -45,13 +40,8 @@ final class GuildDirectory {
   }
 
   static GuildDao.Guild current(GuildDao owner, long currentId) {
-    try {
-      GuildDao.Guild currentGuild;
-      try (Connection connection = owner.db.open()) {
-        currentGuild = current(connection, currentId);
-      }
-
-      return currentGuild;
+    try (Connection connection = owner.db.open()) {
+      return current(connection, currentId);
     } catch (Exception failure) {
       throw new IllegalStateException(failure);
     }
@@ -73,13 +63,8 @@ final class GuildDirectory {
   }
 
   static GuildDao.Guild find(GuildDao owner, long findId, String findKey) {
-    try {
-      GuildDao.Guild currentGuild;
-      try (Connection connection = owner.db.open()) {
-        currentGuild = find(connection, findId, findKey);
-      }
-
-      return currentGuild;
+    try (Connection connection = owner.db.open()) {
+      return find(connection, findId, findKey);
     } catch (Exception failure) {
       throw new IllegalStateException(failure);
     }
@@ -262,19 +247,14 @@ final class GuildDirectory {
   }
 
   static long character(GuildDao owner, String characterKey) {
-    try {
-      long identifier;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findGameCharacter =
-              connection.prepareStatement("SELECT id FROM game_character WHERE name=?"); ) {
-        findGameCharacter.setString(1, characterKey);
+    try (Connection connection = owner.db.open();
+        PreparedStatement findGameCharacter =
+            connection.prepareStatement("SELECT id FROM game_character WHERE name=?"); ) {
+      findGameCharacter.setString(1, characterKey);
 
-        try (ResultSet rows = findGameCharacter.executeQuery()) {
-          identifier = rows.next() ? rows.getLong(1) : 0L;
-        }
+      try (ResultSet rows = findGameCharacter.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
       }
-
-      return identifier;
     } catch (Exception failure) {
       throw new IllegalStateException(failure);
     }

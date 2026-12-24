@@ -23,31 +23,25 @@ public final class WeaponUidDao {
   }
 
   public WeaponUidDao.Entry findByItemId(long inputItemId) {
-    try {
-      WeaponUidDao.Entry entry;
-      try (Connection connection = this.db.open();
-          PreparedStatement findWeaponUidMap =
-              connection.prepareStatement(
-                  "SELECT item_id, uid_lo, uid_mid, uid_hi, class_code, attack_power FROM weapon_uid_map WHERE item_id = ?"); ) {
-        findWeaponUidMap.setLong(1, inputItemId);
+    try (Connection connection = this.db.open();
+        PreparedStatement findWeaponUidMap =
+            connection.prepareStatement(
+                "SELECT item_id, uid_lo, uid_mid, uid_hi, class_code, attack_power FROM weapon_uid_map WHERE item_id = ?"); ) {
+      findWeaponUidMap.setLong(1, inputItemId);
 
-        try (ResultSet rows = findWeaponUidMap.executeQuery()) {
-          if (!rows.next()) {
-            return null;
-          }
-
-          entry =
-              new WeaponUidDao.Entry(
-                  rows.getLong(1),
-                  rows.getInt(2),
-                  rows.getInt(3),
-                  rows.getInt(4),
-                  rows.getString(5),
-                  rows.getObject(6) == null ? null : rows.getDouble(6));
+      try (ResultSet rows = findWeaponUidMap.executeQuery()) {
+        if (!rows.next()) {
+          return null;
         }
-      }
 
-      return entry;
+        return new WeaponUidDao.Entry(
+                rows.getLong(1),
+                rows.getInt(2),
+                rows.getInt(3),
+                rows.getInt(4),
+                rows.getString(5),
+                rows.getObject(6) == null ? null : rows.getDouble(6));
+      }
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u8bfb\u6b66\u5668 uid \u6620\u5c04\u5931\u8d25: " + inputItemId, failure);

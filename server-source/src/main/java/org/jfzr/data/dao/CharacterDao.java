@@ -169,20 +169,15 @@ public final class CharacterDao {
   }
 
   public CharacterDao.Character findById(long idId) {
-    try {
-      CharacterDao.Character currentCharacter;
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement currentStatement =
-              currentConnection.prepareStatement(
-                  "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch WHERE ch.id = ? LIMIT 1"); ) {
-        currentStatement.setLong(1, idId);
+    try (Connection currentConnection = this.db.open();
+        PreparedStatement currentStatement =
+            currentConnection.prepareStatement(
+                "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch WHERE ch.id = ? LIMIT 1"); ) {
+      currentStatement.setLong(1, idId);
 
-        try (ResultSet currentRows = currentStatement.executeQuery()) {
-          currentCharacter = currentRows.next() ? read(currentRows) : null;
-        }
+      try (ResultSet currentRows = currentStatement.executeQuery()) {
+        return currentRows.next() ? read(currentRows) : null;
       }
-
-      return currentCharacter;
     } catch (Exception currentFailure) {
       throw new IllegalStateException(
           "\u6309 id \u67e5\u89d2\u8272\u5931\u8d25: " + idId, currentFailure);
@@ -190,20 +185,15 @@ public final class CharacterDao {
   }
 
   public int countVisible(String countVisibleKey) {
-    try {
-      int number;
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement findGameCharacter =
-              currentConnection.prepareStatement(
-                  "SELECT COUNT(*) FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.delete_at IS NULL"); ) {
-        findGameCharacter.setString(1, countVisibleKey);
+    try (Connection currentConnection = this.db.open();
+        PreparedStatement findGameCharacter =
+            currentConnection.prepareStatement(
+                "SELECT COUNT(*) FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.delete_at IS NULL"); ) {
+      findGameCharacter.setString(1, countVisibleKey);
 
-        try (ResultSet currentRows = findGameCharacter.executeQuery()) {
-          number = currentRows.next() ? currentRows.getInt(1) : 0;
-        }
+      try (ResultSet currentRows = findGameCharacter.executeQuery()) {
+        return currentRows.next() ? currentRows.getInt(1) : 0;
       }
-
-      return number;
     } catch (Exception currentFailure) {
       throw new IllegalStateException(
           "\u7edf\u8ba1\u89d2\u8272\u6570\u5931\u8d25: " + countVisibleKey, currentFailure);
@@ -211,21 +201,16 @@ public final class CharacterDao {
   }
 
   public CharacterDao.Character findByName(String inputName, String localName) {
-    try {
-      CharacterDao.Character currentCharacter;
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement currentStatement =
-              currentConnection.prepareStatement(
-                  "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ? LIMIT 1"); ) {
-        currentStatement.setString(1, inputName);
-        currentStatement.setString(2, localName);
+    try (Connection currentConnection = this.db.open();
+        PreparedStatement currentStatement =
+            currentConnection.prepareStatement(
+                "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ? LIMIT 1"); ) {
+      currentStatement.setString(1, inputName);
+      currentStatement.setString(2, localName);
 
-        try (ResultSet currentRows = currentStatement.executeQuery()) {
-          currentCharacter = currentRows.next() ? read(currentRows) : null;
-        }
+      try (ResultSet currentRows = currentStatement.executeQuery()) {
+        return currentRows.next() ? read(currentRows) : null;
       }
-
-      return currentCharacter;
     } catch (Exception currentFailure) {
       throw new IllegalStateException(
           "\u6309\u540d\u67e5\u89d2\u8272\u5931\u8d25: " + localName, currentFailure);
@@ -269,21 +254,16 @@ public final class CharacterDao {
   }
 
   public boolean markDeleted(String markDeletedKey, String inputMarkDeletedKey) {
-    try {
-      boolean enabled;
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement updateGameCharacter =
-              currentConnection.prepareStatement(
-                  "UPDATE game_character SET delete_at = ?, updated_at = ? WHERE id IN (SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ?)"); ) {
-        String text = LocalDateTime.now().toString();
-        updateGameCharacter.setString(1, LocalDateTime.now().plusHours(72L).toString());
-        updateGameCharacter.setString(2, text);
-        updateGameCharacter.setString(3, markDeletedKey);
-        updateGameCharacter.setString(4, inputMarkDeletedKey);
-        enabled = updateGameCharacter.executeUpdate() > 0;
-      }
-
-      return enabled;
+    try (Connection currentConnection = this.db.open();
+        PreparedStatement updateGameCharacter =
+            currentConnection.prepareStatement(
+                "UPDATE game_character SET delete_at = ?, updated_at = ? WHERE id IN (SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ?)"); ) {
+      String text = LocalDateTime.now().toString();
+      updateGameCharacter.setString(1, LocalDateTime.now().plusHours(72L).toString());
+      updateGameCharacter.setString(2, text);
+      updateGameCharacter.setString(3, markDeletedKey);
+      updateGameCharacter.setString(4, inputMarkDeletedKey);
+      return updateGameCharacter.executeUpdate() > 0;
     } catch (Exception currentFailure) {
       throw new IllegalStateException(
           "\u6807\u8bb0\u5220\u9664\u5931\u8d25: " + inputMarkDeletedKey, currentFailure);
@@ -291,19 +271,14 @@ public final class CharacterDao {
   }
 
   public boolean restore(String restoreKey, String inputRestoreKey) {
-    try {
-      boolean enabled;
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement updateGameCharacter =
-              currentConnection.prepareStatement(
-                  "UPDATE game_character SET delete_at = NULL, updated_at = ? WHERE id IN (SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ?)"); ) {
-        updateGameCharacter.setString(1, LocalDateTime.now().toString());
-        updateGameCharacter.setString(2, restoreKey);
-        updateGameCharacter.setString(3, inputRestoreKey);
-        enabled = updateGameCharacter.executeUpdate() > 0;
-      }
-
-      return enabled;
+    try (Connection currentConnection = this.db.open();
+        PreparedStatement updateGameCharacter =
+            currentConnection.prepareStatement(
+                "UPDATE game_character SET delete_at = NULL, updated_at = ? WHERE id IN (SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ?)"); ) {
+      updateGameCharacter.setString(1, LocalDateTime.now().toString());
+      updateGameCharacter.setString(2, restoreKey);
+      updateGameCharacter.setString(3, inputRestoreKey);
+      return updateGameCharacter.executeUpdate() > 0;
     } catch (Exception currentFailure) {
       throw new IllegalStateException(
           "\u64a4\u9500\u5220\u9664\u5931\u8d25: " + inputRestoreKey, currentFailure);
