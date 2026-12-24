@@ -83,23 +83,22 @@ final class InventoryBagStore {
     return invRow;
   }
 
-  static int itemInventoryTab(Connection connection, long itemInventoryTabId) throws Exception {
-    int number;
-    try (PreparedStatement findItemInfo = connection.prepareStatement(
-             "SELECT m.tab_value FROM ItemInfo i JOIN inventory_tab_map m ON m.code=i.InventoryTab"
-             + " WHERE i.row_id=? AND m.code<>'PENDING'")) {
-      findItemInfo.setLong(1, itemInventoryTabId);
+  record CreditItem(int tab, int stackCap) {}
 
-      try (ResultSet rows = findItemInfo.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalStateException("No verified inventory tab for item " + itemInventoryTabId);
+  static CreditItem itemForCredit(Connection db, long itemRow) throws java.sql.SQLException {
+    String sql = """
+        SELECT m.tab_value,i.MaxStackCount FROM ItemInfo i JOIN inventory_tab_map m ON m.code=i.InventoryTab
+        WHERE i.row_id=? AND m.code<>'PENDING'
+        """;
+    try (var query = db.prepareStatement(sql)) {
+      query.setLong(1, itemRow);
+      try (var rows = query.executeQuery()) {
+        if (rows.next()) {
+          return new CreditItem(rows.getInt(1), Math.max(1, rows.getInt(2)));
         }
-
-        number = rows.getInt(1);
+        throw new IllegalStateException("No verified inventory tab for item " + itemRow);
       }
     }
-
-    return number;
   }
 
   static String itemTab(FeatureDb owner, long itemTabId) {
@@ -165,63 +164,45 @@ final class InventoryBagStore {
     }
   }
 
-  static int maxStack(FeatureDb owner, long maxStackId) {
-    try (Connection connection = owner.db.open();
-        PreparedStatement findItemInfo =
-            connection.prepareStatement("SELECT MaxStackCount FROM ItemInfo WHERE row_id=?");) {
-      findItemInfo.setLong(1, maxStackId);
-
-      try (ResultSet rows = findItemInfo.executeQuery()) {
-        if (!rows.next()) {
-          return 1;
-        }
-
-        int currentNumber = rows.getInt(1);
-        return currentNumber <= 1 ? 1 : currentNumber;
+  static int maxStack(FeatureDb owner, long itemRow) {
+    try (Connection db = owner.db.open();
+        var query = db.prepareStatement("SELECT MaxStackCount FROM ItemInfo WHERE row_id=?")) {
+      query.setLong(1, itemRow);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? Math.max(1, rows.getInt(1)) : 1;
       }
-    } catch (Exception currentFailure) {
+    } catch (java.sql.SQLException failure) {
+      FeatureDb.log.warn("Cannot read preview stack cap for item row {}; using one", itemRow, failure);
       return 1;
     }
   }
 
-  static int freeSlot(FeatureDb owner, Connection connection, long freeSlotId, int freeSlotIndex)
-      throws Exception {
-    boolean[] booleanArray =
-        new boolean[InventoryCapacityDao.capacity(connection, freeSlotId, freeSlotIndex)];
-
-    try (PreparedStatement findCharacterInventory = connection.prepareStatement(
-             "SELECT slot_index FROM character_inventory WHERE character_id=? AND tab=? AND"
-             + " equipped=0 AND slot_index >= 0")) {
-      findCharacterInventory.setLong(1, freeSlotId);
-      findCharacterInventory.setInt(2, freeSlotIndex);
-
-      try (ResultSet rows = findCharacterInventory.executeQuery()) {
+  static int freeSlot(Connection db, long characterId, int tab) throws Exception {
+    int capacity = InventoryCapacityDao.capacity(db, characterId, tab);
+    var occupied = new java.util.BitSet(capacity);
+    String sql = "SELECT slot_index FROM character_inventory WHERE character_id=? AND tab=?"
+        + " AND equipped=0 AND slot_index >= 0";
+    try (var query = db.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      query.setInt(2, tab);
+      try (var rows = query.executeQuery()) {
         while (rows.next()) {
-          int number = rows.getInt(1);
-          if (number >= 0 && number < booleanArray.length) {
-            booleanArray[number] = true;
+          int slot = rows.getInt(1);
+          if (slot >= 0 && slot < capacity) {
+            occupied.set(slot);
           }
         }
       }
     }
-
-    for (int currentIndex = 0; currentIndex < booleanArray.length; currentIndex++) {
-      if (!booleanArray[currentIndex]) {
-        return currentIndex;
-      }
-    }
-
-    return -1;
+    int first = occupied.nextClearBit(0);
+    return first < capacity ? first : -1;
   }
 
-  static long nextSerial(FeatureDb owner, Connection connection) throws Exception {
-    long identifier;
+  static long nextSerial(Connection connection) throws Exception {
     try (Statement statement = connection.createStatement();
         ResultSet rows = statement.executeQuery(
             "SELECT COALESCE(MAX(item_serial), 100000) + 1 FROM character_inventory");) {
-      identifier = rows.next() ? rows.getLong(1) : 100001L;
+      return rows.next() ? rows.getLong(1) : 100001L;
     }
-
-    return identifier;
   }
 }

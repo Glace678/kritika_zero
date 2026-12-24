@@ -240,9 +240,7 @@ public final class QuestRepairPublicationTrial {
       EquipmentMigration.apply(db, testFile.getParent().toString());
       try (var connection = db.open(); var sql = connection.createStatement()) {
         applyDefaults(sql);
-        sql.execute("ALTER TABLE character_inventory ADD COLUMN tab INTEGER NOT NULL DEFAULT 0");
-        sql.execute("ALTER TABLE character_inventory ADD COLUMN option_choice TEXT");
-        sql.execute("ALTER TABLE character_inventory ADD COLUMN expire_time TEXT");
+        sql.execute("SELECT tab,option_choice,expire_time FROM character_inventory LIMIT 0");
         sql.execute("ALTER TABLE character_quest ADD COLUMN quest_type TEXT");
         sql.execute("ALTER TABLE character_quest_history ADD COLUMN quest_type TEXT");
         sql.execute("CREATE TABLE quest_category_zh(category TEXT PRIMARY KEY,zh TEXT NOT NULL)");

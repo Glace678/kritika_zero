@@ -309,7 +309,7 @@ public final class EquipmentMigration {
       statement.execute(
           "CREATE TABLE IF NOT EXISTS item_detail (equip_id INTEGER PRIMARY KEY,item_def_id TEXT NOT NULL,name_key TEXT,name_cn TEXT,icon_path TEXT,mesh_path TEXT,item_level INTEGER,grade TEXT,equip_category TEXT,equip_part TEXT,base_status_id TEXT,drop_model_category TEXT,attack_power REAL,uid_lo INTEGER,uid_mid INTEGER,uid_hi INTEGER,src_file TEXT,note TEXT,updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
       statement.execute(
-          "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL,item_serial_hi INTEGER DEFAULT 0,item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,stack_count INTEGER DEFAULT 1,equipped INTEGER DEFAULT 0,enhance_level INTEGER NOT NULL DEFAULT 0,created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+          "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL,item_serial_hi INTEGER DEFAULT 0,item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,stack_count INTEGER DEFAULT 1,equipped INTEGER DEFAULT 0,enhance_level INTEGER NOT NULL DEFAULT 0,created_at TEXT DEFAULT CURRENT_TIMESTAMP,option_choice TEXT,expire_time TEXT,tab INTEGER NOT NULL DEFAULT 0)");
       statement.execute(
           "CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('STATUS','BASE','ENHANCE')),status_key TEXT NOT NULL,value REAL NOT NULL,source TEXT NOT NULL,PRIMARY KEY(instance_id,kind,status_key))");
       statement.execute(
@@ -341,7 +341,8 @@ public final class EquipmentMigration {
       }
     }
 
-    if (!hasColumn(connection, "character_inventory", "enhance_level")) {
+    var inventoryColumns = tableColumns(connection, "character_inventory");
+    if (!inventoryColumns.contains("enhance_level")) {
       try (Statement enhanceDdl = connection.createStatement()) {
         enhanceDdl.execute(
             "ALTER TABLE character_inventory ADD COLUMN enhance_level INTEGER NOT NULL DEFAULT 0");
@@ -349,6 +350,11 @@ public final class EquipmentMigration {
     }
 
     try (Statement statement2 = connection.createStatement()) {
+      // A complete bag can use its covering index. Never invent a tab for populated legacy rows.
+      if (inventoryColumns.containsAll(java.util.Set.of("character_id", "tab", "equipped", "slot_index"))) {
+        statement2.execute("CREATE INDEX IF NOT EXISTS idx_inventory_bag_slots"
+            + " ON character_inventory(character_id,tab,equipped,slot_index)");
+      }
       statement2.execute(
           ("CREATE INDEX IF NOT EXISTS idx_inventory_equipment_definition ON "
               + "character_inventory(character_id,item_id)"));

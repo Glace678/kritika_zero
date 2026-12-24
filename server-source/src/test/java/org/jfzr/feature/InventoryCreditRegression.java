@@ -1,0 +1,137 @@
+// 【职责】从现役 FeatureDb 入口验证叠加上限随写事务读取、仓库转移与失败回滚。
+// 【输入输出】全新隔离目录 → 带并发目录更新的 SQLite 夹具；不需要玩家存档或服务器。
+// 【不变量】两端合计数量、已有槽位和普通规则不变，不靠延长时间碰运气对齐写者。
+// 【修改指南】修改物品、槽位或事务时，同时核对已提交目录、堆叠、无空间及提交失败。
+package org.jfzr.feature;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import org.jfzr.data.Database;
+
+public final class InventoryCreditRegression {
+  private InventoryCreditRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    Path root = Files.createDirectory(Path.of(args[0]));
+    try (Database db = new Database(root.resolve("inventory.sqlite").toString())) {
+      seed(db);
+      FeatureDb inventory = new FeatureDb(db);
+      checkCapChangedBeforeCredit(db, inventory);
+      checkNormalCredit(db, inventory);
+      checkStorageTransfer(db, inventory);
+      checkRolledBackCredit(db, inventory);
+    }
+    System.out.println("PASS actual inventory credit snapshot, stable slots, storage transfer and rollback");
+  }
+
+  private static void seed(Database db) throws Exception {
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("PRAGMA journal_mode=WAL");
+      sql.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,MaxStackCount INT,"
+          + "InventoryTab TEXT,Grade TEXT,EquipInfo_MaxDurability TEXT)");
+      sql.execute("CREATE TABLE inventory_tab_map(code TEXT,tab_value INT,scope TEXT)");
+      sql.execute("INSERT INTO ItemInfo VALUES(1,'Ore',10,'BAG','LOW','100')");
+      sql.execute("INSERT INTO inventory_tab_map VALUES('BAG',1,'ACCOUNT')");
+      sql.execute("""
+          CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id INT,slot_key INT,
+            slot_index INT,item_serial INT,item_serial_hi INT,item_id TEXT,item_row_id INT,grade TEXT,
+            durability REAL,stack_count INT,equipped INT,tab INT,option_choice TEXT,
+            UNIQUE(character_id,tab,slot_index))
+          """);
+    }
+  }
+
+  private static void checkCapChangedBeforeCredit(Database db, FeatureDb inventory) throws Exception {
+    var claimant = new AtomicReference<Thread>();
+    var launched = new CountDownLatch(1);
+    try (var pool = Executors.newSingleThreadExecutor();
+        var owner = db.open(); var revision = new WriteTxn(owner); var sql = owner.createStatement()) {
+      sql.executeUpdate("UPDATE ItemInfo SET MaxStackCount=2 WHERE row_id=1");
+      var credit = pool.submit(() -> {
+        claimant.set(Thread.currentThread());
+        launched.countDown();
+        return inventory.addInventory(7, 1, "Ore", 6, 1);
+      });
+      require(launched.await(2, TimeUnit.SECONDS), "credit did not start");
+      awaitWriteReservation(claimant.get());
+      revision.commit();
+      require(credit.get(4, TimeUnit.SECONDS) == 0, "first new slot changed");
+    }
+    var sizes = stacks(db, 7);
+    require(sizes.equals(List.of(2, 2, 2)), "credit used a stale pre-transaction stack cap: " + sizes);
+  }
+
+  private static void awaitWriteReservation(Thread worker) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+    while (System.nanoTime() < deadline) {
+      if (Arrays.stream(worker.getStackTrace()).anyMatch(frame ->
+          frame.getClassName().equals(WriteTxn.class.getName()) && frame.getMethodName().equals("<init>"))) {
+        return;
+      }
+      Thread.sleep(5);
+    }
+    throw new AssertionError("the real credit did not reach the held SQLite writer reservation");
+  }
+
+  private static void checkNormalCredit(Database db, FeatureDb inventory) throws Exception {
+    require(inventory.addInventory(7, 1, "Ore", 1, 1) == 3, "next free bag slot changed");
+    require(inventory.addInventory(7, 1, "Ore", 1, 1) == -1, "legacy stack-only return changed");
+    require(stacks(db, 7).equals(List.of(2, 2, 2, 2)), "committed stack-only credit missing");
+  }
+
+  private static void checkStorageTransfer(Database db, FeatureDb inventory) throws Exception {
+    require(inventory.addInventory(9, 1, "Ore", 1, 1) == 0, "seed claimant");
+    try (var connection = db.open(); var claim = new WriteTxn(connection)) {
+      var changes = CashStorageStacks.transferStorageStacks(inventory, connection, 9, 1, "Ore", 4);
+      require(changes != null && changes.size() == 3, "unexpected storage claim changes");
+      claim.commit();
+    }
+    require(stacks(db, 9).equals(List.of(2, 2, 1)), "storage credit did not use the current cap");
+  }
+
+  private static void checkRolledBackCredit(Database db, FeatureDb inventory) throws Exception {
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("""
+          CREATE TRIGGER fail_second BEFORE INSERT ON character_inventory
+          WHEN NEW.character_id=10 AND NEW.slot_index=1
+          BEGIN SELECT RAISE(ABORT,'fixture interrupted second slot'); END
+          """);
+    }
+    try {
+      inventory.addInventory(10, 1, "Ore", 5, 1);
+      throw new AssertionError("second-slot failure was ignored");
+    } catch (IllegalStateException expected) {
+      require(expected.getCause() instanceof SQLException, "unexpected inventory rejection");
+    }
+    require(stacks(db, 10).isEmpty(), "a failed multi-stack credit left a partial item");
+  }
+
+  private static List<Integer> stacks(Database db, long owner) throws Exception {
+    try (var conn = db.open(); var query = conn.prepareStatement(
+        "SELECT stack_count FROM character_inventory WHERE character_id=? ORDER BY slot_index")) {
+      query.setLong(1, owner);
+      try (var rows = query.executeQuery()) {
+        List<Integer> sizes = new ArrayList<>();
+        while (rows.next()) {
+          sizes.add(rows.getInt(1));
+        }
+        return sizes;
+      }
+    }
+  }
+
+  private static void require(boolean condition, String message) {
+    if (!condition) {
+      throw new AssertionError(message);
+    }
+  }
+}

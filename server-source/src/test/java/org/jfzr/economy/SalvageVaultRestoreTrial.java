@@ -202,9 +202,7 @@ public final class SalvageVaultRestoreTrial {
         INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold)
         VALUES(1,1,0,'ProofOnly',0,75,50000)
         """);
-    statement.execute("ALTER TABLE character_inventory ADD COLUMN option_choice TEXT");
-    statement.execute("ALTER TABLE character_inventory ADD COLUMN expire_time TEXT");
-    statement.execute("ALTER TABLE character_inventory ADD COLUMN tab INTEGER NOT NULL DEFAULT 0");
+    statement.execute("SELECT tab,option_choice,expire_time FROM character_inventory LIMIT 0");
     statement.execute("CREATE TABLE inventory_tab_map(code TEXT,tab_value INTEGER,scope TEXT)");
     statement.execute("""
         INSERT INTO inventory_tab_map(code,tab_value,scope)

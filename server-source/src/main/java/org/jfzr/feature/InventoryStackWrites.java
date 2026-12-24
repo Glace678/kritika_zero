@@ -70,21 +70,22 @@ final class InventoryStackWrites {
     // Materialize IDs before issuing updates. A cursor over a changing stack-count index is
     // unstable.
     var stacks = new java.util.ArrayList<long[]>();
-    if (cap > 1) {
-      try (var findCharacterInventory =
-          connection.prepareStatement(
-              "SELECT id,stack_count FROM character_inventory WHERE character_id=? AND"
-                  + " item_row_id=? AND item_id=? AND tab=? AND equipped=0 AND slot_index>=0 AND"
-                  + " stack_count<? ORDER BY slot_index")) {
-        findCharacterInventory.setLong(1, cid);
-        findCharacterInventory.setLong(2, row);
-        findCharacterInventory.setString(3, item);
-        findCharacterInventory.setInt(4, tab);
-        findCharacterInventory.setInt(5, cap);
-        try (var rows = findCharacterInventory.executeQuery()) {
-          while (rows.next()) {
-            stacks.add(new long[] {rows.getLong(1), rows.getInt(2)});
-          }
+    if (cap <= 1) {
+      return stacks;
+    }
+    try (var findCharacterInventory =
+        connection.prepareStatement(
+            "SELECT id,stack_count FROM character_inventory WHERE character_id=? AND"
+                + " item_row_id=? AND item_id=? AND tab=? AND equipped=0 AND slot_index>=0 AND"
+                + " stack_count<? ORDER BY slot_index")) {
+      findCharacterInventory.setLong(1, cid);
+      findCharacterInventory.setLong(2, row);
+      findCharacterInventory.setString(3, item);
+      findCharacterInventory.setInt(4, tab);
+      findCharacterInventory.setInt(5, cap);
+      try (var rows = findCharacterInventory.executeQuery()) {
+        while (rows.next()) {
+          stacks.add(new long[] {rows.getLong(1), rows.getInt(2)});
         }
       }
     }
@@ -120,10 +121,11 @@ final class InventoryStackWrites {
       throw new IllegalArgumentException("Item count must be positive");
     }
 
-    int cap = Math.max(1, InventoryBagStore.maxStack(owner, row));
     try (Connection connection = owner.db.open();
         WriteTxn tx = new WriteTxn(connection)) {
-      int tab = InventoryBagStore.itemInventoryTab(connection, row);
+      var itemRules = InventoryBagStore.itemForCredit(connection, row);
+      int tab = itemRules.tab();
+      int cap = itemRules.stackCap();
       if (requestedTab >= 0 && tab != requestedTab) {
         throw new IllegalArgumentException("Inventory tab mismatch");
       }
@@ -141,7 +143,7 @@ final class InventoryStackWrites {
                   + " ?,?,?,?,0,i.Id,i.row_id,coalesce(i.Grade,'LOW'),coalesce(CAST(i.EquipInfo_MaxDurability"
                   + " AS REAL),100),?,0,? FROM ItemInfo i WHERE i.row_id=? AND i.Id=?")) {
         while (remaining > 0) {
-          int slot = InventoryBagStore.freeSlot(owner, connection, cid, tab);
+          int slot = InventoryBagStore.freeSlot(connection, cid, tab);
           if (slot < 0) {
             return -1;
           }
@@ -149,7 +151,7 @@ final class InventoryStackWrites {
           insertCharacterInventory.setLong(1, cid);
           insertCharacterInventory.setInt(2, SlotKey.of(slot));
           insertCharacterInventory.setInt(3, slot);
-          insertCharacterInventory.setLong(4, InventoryBagStore.nextSerial(owner, connection));
+          insertCharacterInventory.setLong(4, InventoryBagStore.nextSerial(connection));
           insertCharacterInventory.setInt(5, add);
           insertCharacterInventory.setInt(6, tab);
           insertCharacterInventory.setLong(7, row);

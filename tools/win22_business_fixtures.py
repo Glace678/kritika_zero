@@ -1,5 +1,5 @@
-"""【职责】在新工作区运行四项既有业务回归；不连接已有服务器或打开玩家库。
-【输入输出】真实服务端 JAR、JDK 与新目录 → 四个退出码和隔离 SQLite。
+"""【职责】在新工作区运行隔离业务回归；不连接已有服务器或打开玩家库。
+【输入输出】真实服务端 JAR、JDK 与新目录 → 各项退出码和隔离 SQLite。
 【不变量】只有测试自己创建的数据可以变更；不把本地夹具写成 TCP 联调。
 【复核】使用相邻仓库中的 Windows 一键入口，检查 W03 的范围说明。
 """
@@ -16,6 +16,7 @@ CASES = {
     "org.jfzr.data.dao.Phase18RewardTransfersParity": ["reward-transfers"],
     "org.jfzr.game.ZenithGuildStageRegression": [],
     "org.jfzr.handler.GuildExpeditionQueryRegression": ["expedition-fixture.sqlite"],
+    "org.jfzr.feature.InventoryCreditRegression": ["inventory-credit"],
 }
 
 

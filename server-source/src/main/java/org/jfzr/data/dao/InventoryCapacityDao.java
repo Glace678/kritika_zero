@@ -87,27 +87,17 @@ public final class InventoryCapacityDao {
     }
   }
 
-  public static int capacity(Connection connection, long capacityId, int capacityIndex)
-      throws Exception {
-    int number;
-    try (PreparedStatement findInventoryTabMap =
-        connection.prepareStatement(
-            "SELECT scope FROM inventory_tab_map WHERE tab_value=? AND code<>'PENDING'")) {
-      findInventoryTabMap.setInt(1, capacityIndex);
-
-      try (ResultSet rows = findInventoryTabMap.executeQuery()) {
-        if (!rows.next()) {
+  public static int capacity(Connection connection, long characterId, int tab) throws Exception {
+    String sql = "SELECT scope FROM inventory_tab_map WHERE tab_value=? AND code<>'PENDING'";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setInt(1, tab);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next() || !rows.getString(1).equals("ROLE")) {
           return FeatureConfig.INVENTORY_CAP;
         }
-
-        number =
-            rows.getString(1).equals("ROLE")
-                ? state(connection, capacityId).slots()
-                : FeatureConfig.INVENTORY_CAP;
+        return state(connection, characterId).slots();
       }
     }
-
-    return number;
   }
 
   public InventoryCapacityDao.Purchase purchase(
