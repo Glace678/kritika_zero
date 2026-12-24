@@ -12,11 +12,11 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Set;
 import java.util.TreeMap;
 import org.jfzr.data.Database;
@@ -250,96 +250,79 @@ public final class QuestAuxiliaryDao {
     return node.text();
   }
 
-  public List<QuestAuxiliaryDao.Title> titles(long titlesId, String titlesKey) {
-    try (Connection connection = this.db.open();
-        PreparedStatement findCharacterQuestTitle =
-            connection.prepareStatement(
-                "SELECT oid,title_id FROM character_quest_title WHERE character_id=? AND (?='' OR source_quest=?) ORDER BY oid"); ) {
-      List entries;
+  private static final String TITLE_SUBGROUP = """
+      SELECT Id FROM TitleSubGroupInfo WHERE instr('|'||TitleList||'|','|'||?||'|')>0
+      ORDER BY CASE WHEN src_file='Title/TitleSubGroupInfo_CN.xml' THEN 0 ELSE 1 END,row_id LIMIT 1
+      """;
+  private static final String TITLE_GROUP = """
+      SELECT Id FROM TitleGroupInfo WHERE instr('|'||TitleSubGroupList||'|','|'||?||'|')>0
+      ORDER BY CASE WHEN src_file='Title/TitleGroupInfo_CN.xml' THEN 0 ELSE 1 END,row_id LIMIT 1
+      """;
 
-      findCharacterQuestTitle.setLong(1, titlesId);
-      findCharacterQuestTitle.setString(2, titlesKey);
-      findCharacterQuestTitle.setString(3, titlesKey);
-      ArrayList currentEntries = new ArrayList();
-
-      try (ResultSet rows = findCharacterQuestTitle.executeQuery()) {
-        appendUnlockedTitleDetails(rows, connection, currentEntries);
+  public List<Title> titles(long characterId, String sourceQuest) {
+    String sql = """
+        SELECT oid,title_id FROM character_quest_title
+        WHERE character_id=? AND (?='' OR source_quest=?) ORDER BY oid
+        """;
+    try (Connection db = this.db.open(); PreparedStatement query = db.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      query.setString(2, sourceQuest);
+      query.setString(3, sourceQuest);
+      try (ResultSet rows = query.executeQuery()) {
+        return readTitles(db, rows);
       }
-
-      entries = List.copyOf(currentEntries);
-
-      return entries;
     } catch (Exception failure) {
       throw new IllegalStateException("Read character quest titles failed", failure);
     }
   }
 
-  private void appendUnlockedTitleDetails(
-      ResultSet rows, Connection connection, ArrayList currentEntries) throws Exception {
+  private static List<Title> readTitles(Connection db, ResultSet rows) throws Exception {
+    List<Title> titles = new ArrayList<>();
+    // This cursor holds one SQLite read snapshot. Never reuse group membership on later requests.
+    Map<String, String> groupBySubgroup = new HashMap<>();
     while (rows.next()) {
-      String text = rows.getString(2);
-      String currentText = "";
-      String localText = "";
-      TreeMap sortedLookup = new TreeMap();
-
-      for (Entry entry : definition(connection, text).child("Status").pairs().entrySet()) {
-        sortedLookup.put((String) entry.getKey(), Float.parseFloat((String) entry.getValue()));
+      String id = rows.getString(2);
+      Map<String, Float> status = new TreeMap<>();
+      for (var field : definition(db, id).child("Status").pairs().entrySet()) {
+        status.put(field.getKey(), Float.parseFloat(field.getValue()));
       }
-
-      try (PreparedStatement findTitleSubGroupInfo =
-          connection.prepareStatement(
-              "SELECT Id FROM TitleSubGroupInfo WHERE instr('|'||TitleList||'|','|'||?||'|')>0 ORDER BY CASE WHEN src_file='Title/TitleSubGroupInfo_CN.xml' THEN 0 ELSE 1 END,row_id LIMIT 1")) {
-        findTitleSubGroupInfo.setString(1, text);
-
-        try (ResultSet currentRows = findTitleSubGroupInfo.executeQuery()) {
-          if (currentRows.next()) {
-            currentText = currentRows.getString(1);
-          }
-        }
+      String subgroup = matchingTitleGroup(db, TITLE_SUBGROUP, id);
+      String group = groupBySubgroup.get(subgroup);
+      if (group == null) {
+        group = matchingTitleGroup(db, TITLE_GROUP, subgroup);
+        groupBySubgroup.put(subgroup, group);
       }
-
-      try (PreparedStatement findTitleGroupInfo =
-          connection.prepareStatement(
-              "SELECT Id FROM TitleGroupInfo WHERE instr('|'||TitleSubGroupList||'|','|'||?||'|')>0 ORDER BY CASE WHEN src_file='Title/TitleGroupInfo_CN.xml' THEN 0 ELSE 1 END,row_id LIMIT 1")) {
-        findTitleGroupInfo.setString(1, currentText);
-
-        try (ResultSet localRows = findTitleGroupInfo.executeQuery()) {
-          if (localRows.next()) {
-            localText = localRows.getString(1);
-          }
-        }
+      if (group.isBlank() || subgroup.isBlank()) {
+        throw new IllegalStateException("Missing title group membership: " + id);
       }
+      titles.add(new Title(rows.getLong(1), id, group, subgroup, Map.copyOf(status)));
+    }
+    return List.copyOf(titles);
+  }
 
-      if (localText.isBlank() || currentText.isBlank()) {
-        throw new IllegalStateException("Missing title group membership: " + text);
+  private static String matchingTitleGroup(Connection db, String sql, String member) throws SQLException {
+    try (PreparedStatement query = db.prepareStatement(sql)) {
+      query.setString(1, member);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? rows.getString(1) : "";
       }
-
-      currentEntries.add(
-          new QuestAuxiliaryDao.Title(
-              rows.getLong(1), text, localText, currentText, Map.copyOf(sortedLookup)));
     }
   }
 
-  public Map<String, Long> statuses(long statusesId) {
-    Map lookup;
-    try (Connection connection = this.db.open();
-        PreparedStatement findCharacterQuestPermanentStat =
-            connection.prepareStatement(
-                "SELECT status_key,value FROM character_quest_permanent_stat WHERE character_id=?"); ) {
-      findCharacterQuestPermanentStat.setLong(1, statusesId);
-      TreeMap sortedLookup = new TreeMap();
-
-      try (ResultSet rows = findCharacterQuestPermanentStat.executeQuery()) {
+  public Map<String, Long> statuses(long characterId) {
+    String sql = "SELECT status_key,value FROM character_quest_permanent_stat WHERE character_id=?";
+    try (Connection db = this.db.open(); PreparedStatement query = db.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      Map<String, Long> status = new TreeMap<>();
+      try (ResultSet rows = query.executeQuery()) {
         while (rows.next()) {
-          sortedLookup.put(rows.getString(1), rows.getLong(2));
+          status.put(rows.getString(1), rows.getLong(2));
         }
       }
-
-      lookup = Map.copyOf(sortedLookup);
+      return Map.copyOf(status);
     } catch (Exception failure) {
       throw new IllegalStateException("Read permanent quest stats failed", failure);
     }
-    return lookup;
   }
 
   public Map<String, Integer> unlocked(long unlockedId) {

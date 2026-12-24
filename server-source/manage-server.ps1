@@ -1,7 +1,7 @@
 ﻿param([ValidateSet('Start', 'Stop', 'Status')][string]$Action = 'Start', [switch]$Eco, [switch]$Phase9, `
     [switch]$Aoi, [switch]$CheckDamage, [switch]$Guard, [string]$NavFile,
 [ValidateRange(0, 65535)][int]$AdminPort = 0, [string]$AdminBind = "127.0.0.1", [string]$AdminAllow = "", `
-    [switch]$AdminWrite, [switch]$FairPlayEnforce)
+    [switch]$AdminWrite, [switch]$FairPlayEnforce, [switch]$FastStart)
 $ErrorActionPreference = 'Stop'
 $serRoot = Split-Path -Parent $PSScriptRoot
 $stateFile = Join-Path $PSScriptRoot 'run\control.json'
@@ -34,6 +34,25 @@ function Read-ControlState([string]$Path) {
     })
 }
 
+function Get-ServerArchiveOptions([string]$JavaPath) {
+    $runtime = Split-Path -Parent (Split-Path -Parent $JavaPath)
+    $release = Join-Path $runtime 'release'
+    if (-not (Test-Path -LiteralPath $release -PathType Leaf)) {
+        return
+    }
+    $metadata = [IO.File]::ReadAllText($release)
+    $version = [Regex]::Match($metadata, '(?m)^JAVA_VERSION="([0-9]+)\b')
+    if (-not $version.Success -or [int]$version.Groups[1].Value -lt 21) {
+        return
+    }
+    if ($metadata -notmatch '(?im)^JVM_VARIANT="hotspot"\s*$') {
+        return
+    }
+    # Only this installation's rebuildable cache; HotSpot validates its class path on every open.
+    return @('-Xshare:auto', '-XX:+AutoCreateSharedArchive',
+        '-XX:SharedArchiveFile=server-source/build/server-startup.jsa')
+}
+
 function Test-SupportsZgc() {
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
         return $true
@@ -44,7 +63,11 @@ function Test-SupportsZgc() {
         if ($null -ne $reg.CurrentBuildNumber -and [int]::TryParse([string]$reg.CurrentBuildNumber, [ref]$build)) {
             return ($build -ge 17134)
         }
-    } catch {}
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        Write-Verbose 'CurrentBuildNumber is unavailable; using the Windows version.'
+    } catch [System.UnauthorizedAccessException] {
+        Write-Verbose 'Windows build registry access denied; using the Windows version.'
+    }
     $v = [Environment]::OSVersion.Version
     return ($v.Major -gt 10 -or ($v.Major -eq 10 -and $v.Build -ge 17134))
 }
@@ -116,6 +139,15 @@ if ($running) {
 $windowsHost = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 if ($windowsHost) {
     $java = Join-Path $serRoot 'runtime\bin\java.exe'
+    if (-not (Test-Path -LiteralPath $java -PathType Leaf)) {
+        if (-not $env:JAVA_HOME) {
+            throw 'Install the bundled runtime or set JAVA_HOME to an installed JDK 21 or newer.'
+        }
+        $java = Join-Path $env:JAVA_HOME 'bin\java.exe'
+        if (-not (Test-Path -LiteralPath $java -PathType Leaf)) {
+            throw 'JAVA_HOME does not contain bin\java.exe.'
+        }
+    }
 } else {
     $java = (Get-Command java -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 }
@@ -190,7 +222,11 @@ if ($NavFile) {
     }
     $memory += @('-Djfzr.p9.physics=true', ('"-Djfzr.p9.waterNav=' + $nav.FullName + '"'))
 }
-$arguments = $memory + @('-Dfile.encoding=UTF-8',
+$archiveOptions = @()
+if ($FastStart -or $env:JFZR_FAST_START -eq '1') {
+    $archiveOptions = @(Get-ServerArchiveOptions $java)
+}
+$arguments = $memory + $archiveOptions + @('-Dfile.encoding=UTF-8',
 '--enable-native-access=ALL-UNNAMED', '-Djfzr.config=config.properties',
 '-Djfzr.log.dir=server-source/logs', '-Djfzr.control.file=server-source/run/control.json',
 '-cp', $classpath, 'org.jfzr.Bootstrap')

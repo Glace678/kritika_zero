@@ -384,6 +384,26 @@ public final class PhaseDProgressionRegression {
     }
   }
 
+  private static void testTitleGroupSnapshot(Database db) throws Exception {
+    QuestAuxiliaryDao titles = new QuestAuxiliaryDao(db);
+    check(titles.titles(99, "").isEmpty(), "empty award list does not need membership tables");
+    exec(db, "CREATE TABLE TitleSubGroupInfo(row_id INT,Id TEXT,TitleList TEXT,src_file TEXT)");
+    exec(db, "CREATE TABLE TitleGroupInfo(row_id INT,Id TEXT,TitleSubGroupList TEXT,src_file TEXT)");
+    exec(db, "INSERT INTO TitleSubGroupInfo VALUES(3,'S','Title_EventTimed|Twin','Title/TitleSubGroupInfo_CN.xml')");
+    exec(db, "INSERT INTO TitleGroupInfo VALUES(1,'fallback','S','default'),(4,'G','S','Title/TitleGroupInfo_CN.xml')");
+    exec(db, "INSERT INTO quest_title_definition SELECT 'Twin',definition_xml FROM quest_title_definition");
+    exec(db, "INSERT INTO character_quest_title(character_id,title_id,source_quest) VALUES(1,'Twin','Q_SECOND')");
+    var both = titles.titles(1, "");
+    check(both.size() == 2 && both.get(0).oid() < both.get(1).oid(), "preserve title award order");
+    for (var title : both) {
+      check(title.group().equals("G") && title.subgroup().equals("S"), "prefer specific localized group");
+    }
+    exec(db, "UPDATE TitleGroupInfo SET Id='Moved' WHERE Id='G'");
+    var fresh = titles.titles(1, "Q_SECOND");
+    check(fresh.size() == 1 && fresh.get(0).id().equals("Twin")
+        && fresh.get(0).group().equals("Moved"), "next request sees changed membership and quest filter");
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("phase-d-reg-");
     if (args.length == 1 && (args[0].equals("--wave-batch") || args[0].equals("--wave-standalone"))) {
@@ -406,6 +426,7 @@ public final class PhaseDProgressionRegression {
       testCrafting(db, tempDir);
       testGiftBoxes(db);
       testQuestExtensions(db);
+      testTitleGroupSnapshot(db);
       testRewardsAndBattlePass(db);
       System.out.println("ALL PHASE D1 REGRESSION CHECKS PASSED");
     } finally {

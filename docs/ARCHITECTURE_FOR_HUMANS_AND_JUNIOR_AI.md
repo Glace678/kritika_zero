@@ -141,3 +141,9 @@ python3 -B "$CHECK" audit --server "$SERVER" --client "$CLIENT" --work "${EVIDEN
 | 编译通过，启动失败 | 目标架构、依赖路径、PE 导入与运行平台 | 在目标环境复现，保留启动日志。静态兼容结果不能替代启动。 |
 | 单项计时正常，整帧超时 | 输入规模、争用、内存和各层计时口径 | 先在无其他负载的独立进程重复相同场景；保留每个慢样本。 |
 | 回执不一致 | 两仓摘要、参考版本、构建与样本标识 | 新建隔离目录，从最近未变更的输入重跑；不要改旧回执。 |
+
+### Windows 普通启动与可选类共享
+
+优先使用项目的 `runtime\bin\java.exe`。只有安装目录没有自带 JVM 时，才会读取操作员明确设置的 `JAVA_HOME`；不会从不明目录查找 Java。
+若使用兼容的 HotSpot JDK 21+，可在当前 PowerShell 设置 `$env:JFZR_FAST_START = '1'` 后像平常一样运行 `.\start-server.cmd`。也可以直接调用 `server-source\manage-server.ps1 Start -FastStart`。正常停止后 JVM 才会完成首次归档；下一次启动由 JVM 检查类路径与版本。归档只写到本安装的 `server-source/build/server-startup.jsa`，不随工程分发。
+不启用时没有类归档开关。在同一 Windows 实例的 ZGC 测试中，该选项缩短了启动，但工作集没有下降；内存优先请沿用默认设置。撤销本次设置用 `Remove-Item Env:JFZR_FAST_START`。
