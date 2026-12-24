@@ -17,7 +17,8 @@ import java.util.Objects;
 import java.util.TreeMap;
 
 final class MonsterLootEquipment {
-  static MonsterLootDao.Item gold(MonsterLootDao owner,
+  static MonsterLootDao.Item gold(
+      MonsterLootDao owner,
       Connection connection,
       QuestRulesDao.Value inputValue,
       int goldIndex,
@@ -39,7 +40,8 @@ final class MonsterLootEquipment {
       String currentValue = localValue.value("ClassType");
       String value2 = localValue.value("Rank");
       double amount =
-          (MonsterDropRules.required(lookup, "Basis") + MonsterDropRules.required(lookup, "Increment") * (double) (goldIndex - 1))
+          (MonsterDropRules.required(lookup, "Basis")
+                  + MonsterDropRules.required(lookup, "Increment") * (double) (goldIndex - 1))
               * MonsterDropRules.required(lookup, currentValue);
 
       String text =
@@ -59,7 +61,8 @@ final class MonsterLootEquipment {
         amount = RewardInputs.number(currentGold, 0.0);
       }
 
-      amount *= RewardInputs.number(localValue.child("IncreaseStatusRate").pairs().get("Gold"), 1.0);
+      amount *=
+          RewardInputs.number(localValue.child("IncreaseStatusRate").pairs().get("Gold"), 1.0);
       identifier = (long) amount;
     }
 
@@ -69,8 +72,12 @@ final class MonsterLootEquipment {
     throw new IllegalArgumentException("Drop gold outside native int32");
   }
 
-  static MonsterLootDao.Item equipment(MonsterLootDao owner,
-      Connection connection, QuestRulesDao.Value inputValue, String equipmentKey) throws Exception {
+  static MonsterLootDao.Item equipment(
+      MonsterLootDao owner,
+      Connection connection,
+      QuestRulesDao.Value inputValue,
+      String equipmentKey)
+      throws Exception {
     List<QuestRulesDao.Value> valueList = inputValue.child("EquipPartProbabilities").children();
     List<QuestRulesDao.Value> currentValueList = inputValue.child("GradeProbability").children();
     String text =
@@ -78,7 +85,9 @@ final class MonsterLootEquipment {
                 valueList.get(
                     owner.choose(
                         valueList.stream()
-                            .map(localValue -> RewardInputs.number(localValue.value("Probability"), 0.0))
+                            .map(
+                                localValue ->
+                                    RewardInputs.number(localValue.value("Probability"), 0.0))
                             .toList())))
             .value("EquipPart");
     String currentText =
@@ -133,14 +142,19 @@ final class MonsterLootEquipment {
       mergeSettlementTemplateStatuses(owner, connection, currentText, text2, sortedLookup);
     }
 
-    return enhance(owner,
+    return enhance(
+        owner,
         connection,
         new MonsterLootDao.Item(text2, 1, 0L, currentText, Map.copyOf(sortedLookup)),
         inputValue.value("RandomEnhanceInfoId"));
   }
 
-  static void mergeSettlementTemplateStatuses(MonsterLootDao owner,
-      Connection connection, String currentText, String text2, TreeMap sortedLookup)
+  static void mergeSettlementTemplateStatuses(
+      MonsterLootDao owner,
+      Connection connection,
+      String currentText,
+      String text2,
+      TreeMap sortedLookup)
       throws Exception {
     try (PreparedStatement findStageSettlementTemplateStatus =
         connection.prepareStatement(
@@ -161,8 +175,9 @@ final class MonsterLootEquipment {
     }
   }
 
-  static MonsterLootDao.Item enhance(MonsterLootDao owner,
-      Connection connection, MonsterLootDao.Item inputItem, String enhanceKey) throws Exception {
+  static MonsterLootDao.Item enhance(
+      MonsterLootDao owner, Connection connection, MonsterLootDao.Item inputItem, String enhanceKey)
+      throws Exception {
     if (enhanceKey != null && !enhanceKey.isBlank() && !inputItem.id().equals("Gold")) {
       ArrayList entries = new ArrayList();
       ArrayList currentEntries = new ArrayList();
@@ -199,8 +214,8 @@ final class MonsterLootEquipment {
     return inputItem;
   }
 
-  static MonsterLootDao.Item specific(
-      Connection connection, String specificKey, int specificIndex) throws Exception {
+  static MonsterLootDao.Item specific(Connection connection, String specificKey, int specificIndex)
+      throws Exception {
     MonsterLootDao.Item currentItem;
     try (PreparedStatement findItemInfo =
         connection.prepareStatement(

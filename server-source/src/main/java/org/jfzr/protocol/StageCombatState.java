@@ -13,20 +13,13 @@ import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.data.Database;
 import org.jfzr.session.Session;
 import org.jfzr.session.StageWaveSerials;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 public final class StageCombatState {
   final StageMonsterRoster roster = new StageMonsterRoster(this);
   final StageSectorProgress sectors = new StageSectorProgress(this);
   final StageTowerSession towerSession = new StageTowerSession(this);
-  static final Logger log = LoggerFactory.getLogger(CombatHandler.class);
   public static final int HIT_MAGIC = 960267203;
-  static final boolean ENABLED =
-      !"false".equalsIgnoreCase(System.getProperty("jfzr.combat", "true"));
-  static final boolean SHOW_UI =
-      !"false".equalsIgnoreCase(System.getProperty("jfzr.combatShowUi", "true"));
-  static final StageCombatWire.HpFormat HP_WIRE = StageCombatWire.HpFormat.configured();
+  static final StageCombatWire.Output OUTPUT = StageCombatWire.Output.configured();
   volatile int playerSerial;
   final StageMonsterHealth monsterHealth;
   final boolean detached;
@@ -51,8 +44,6 @@ public final class StageCombatState {
       new java.util.HashMap<>();
   static final boolean CHECK_DAMAGE =
       Boolean.parseBoolean(System.getProperty("jfzr.p9.checkDamage", "true"));
-  static final boolean EMIT_PROJECTILE_HIT =
-      Boolean.parseBoolean(System.getProperty("jfzr.combat.emitProjectileHit", "true"));
   final Map<Long, Long> skillCooldownReadyMs = new java.util.HashMap<>();
   final Map<Integer, Long> rejectedTamperCount = new java.util.HashMap<>();
 

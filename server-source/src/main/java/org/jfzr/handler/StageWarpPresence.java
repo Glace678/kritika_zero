@@ -17,6 +17,7 @@ import static org.jfzr.handler.GameHandler.log;
 
 final class StageWarpPresence {
   private record Presence(WeakReference<Session> owner, WarpGateState state) {}
+
   private static final ConcurrentHashMap<Long, Presence> ACTIVE = new ConcurrentHashMap<>();
 
   private StageWarpPresence() {}
@@ -28,7 +29,9 @@ final class StageWarpPresence {
     }
     Session owner = presence.owner().get();
     WarpGateState state = presence.state();
-    if (owner == null || owner.characterId() != characterId || !state.stageId().equals(owner.currentStage())
+    if (owner == null
+        || owner.characterId() != characterId
+        || !state.stageId().equals(owner.currentStage())
         || !state.sectorId().equals(owner.combatSector())) {
       ACTIVE.remove(characterId, presence);
       return null;
@@ -37,33 +40,42 @@ final class StageWarpPresence {
   }
 
   static void forget(Session owner) {
-    ACTIVE.computeIfPresent((long) owner.characterId(), (id, presence) -> presence.owner().get() == owner ? null : presence);
+    ACTIVE.computeIfPresent(
+        (long) owner.characterId(),
+        (id, presence) -> presence.owner().get() == owner ? null : presence);
   }
 
   static boolean store(Database database, Session owner, WarpGateState state) {
     try {
       persist(database, state);
     } catch (SQLException failure) {
-      log.warn("[Game] persist warp gate failed char={} gate={}: {}", state.characterId(), state.gateId(),
+      log.warn(
+          "[Game] persist warp gate failed char={} gate={}: {}",
+          state.characterId(),
+          state.gateId(),
           failure.getMessage());
       return false;
     }
     if (state.stepIn()) {
       ACTIVE.put(state.characterId(), new Presence(new WeakReference<>(owner), state));
     } else {
-      ACTIVE.computeIfPresent(state.characterId(), (id, current) -> leaving(current, owner, state) ? null : current);
+      ACTIVE.computeIfPresent(
+          state.characterId(), (id, current) -> leaving(current, owner, state) ? null : current);
     }
     return true;
   }
 
   private static boolean leaving(Presence current, Session owner, WarpGateState exit) {
     WarpGateState active = current.state();
-    return current.owner().get() == owner && active.stageId().equals(exit.stageId())
-        && active.sectorId().equals(exit.sectorId()) && active.gateId().equals(exit.gateId());
+    return current.owner().get() == owner
+        && active.stageId().equals(exit.stageId())
+        && active.sectorId().equals(exit.sectorId())
+        && active.gateId().equals(exit.gateId());
   }
 
   private static void persist(Database database, WarpGateState state) throws SQLException {
-    try (Connection conn = database.open(); Statement stmt = conn.createStatement()) {
+    try (Connection conn = database.open();
+        Statement stmt = conn.createStatement()) {
       stmt.execute(
           "CREATE TABLE IF NOT EXISTS character_location_effect_state("
               + "character_id INTEGER NOT NULL, stage_id TEXT NOT NULL, sector_id TEXT NOT NULL,"

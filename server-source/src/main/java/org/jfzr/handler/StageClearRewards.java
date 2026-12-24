@@ -50,12 +50,16 @@ final class StageClearRewards {
         Hex.toHex(currentBody, 0, Math.min(currentBody.length, 60)));
     CharacterDao.Character character = CombatActionRouter.charOf(game, clientSession);
     String stageId = clientSession.currentStage();
-    if (character != null && !clientSession.villageEntry() && stageId != null && !stageId.isBlank()) {
+    if (character != null
+        && !clientSession.villageEntry()
+        && stageId != null
+        && !stageId.isBlank()) {
       String runId = resolveClearRunId(clientSession, stageId);
       float clearTimeSec = readClearPlayTime(currentBody);
       String difficulty = resolveDifficultyName(game, clientSession.dungeonDifficulty());
       ClearCommitResult result =
-          commitStageClear(game, character.id(), runId, stageId, difficulty, clearTimeSec, currentBody);
+          commitStageClear(
+              game, character.id(), runId, stageId, difficulty, clearTimeSec, currentBody);
       if (result.committed()) {
         publishClearUpdates(game, clientSession, character, stageId, result);
       } else if (!result.alreadyCleared()) {
@@ -73,7 +77,8 @@ final class StageClearRewards {
       return existing;
     }
     long entry = session.stageRoom().combat().sectorEntryGeneration();
-    String generated = "clear-" + stageId + "-" + entry + "-" + UUID.randomUUID().toString().substring(0, 8);
+    String generated =
+        "clear-" + stageId + "-" + entry + "-" + UUID.randomUUID().toString().substring(0, 8);
     session.dungeonRunId(generated);
     return generated;
   }
@@ -97,24 +102,48 @@ final class StageClearRewards {
   }
 
   private static ClearCommitResult commitStageClear(
-      GameHandler game, long charId, String runId, String stageId,
-      String difficulty, float clearTimeSec, byte[] body) {
+      GameHandler game,
+      long charId,
+      String runId,
+      String stageId,
+      String difficulty,
+      float clearTimeSec,
+      byte[] body) {
     try (Connection conn = game.ctx.database().open()) {
       var daily = DailyMissionSync.forStageSettlement(game.ctx);
       return commit(conn, charId, runId, stageId, difficulty, clearTimeSec, body, daily);
     } catch (Exception failure) {
-      log.warn("[Game] StageClear settlement failed char={} run={}: {}", charId, runId, failure.getMessage());
+      log.warn(
+          "[Game] StageClear settlement failed char={} run={}: {}",
+          charId,
+          runId,
+          failure.getMessage());
       return new ClearCommitResult(false, false, false, 0L, 0L, 0L, null, difficulty);
     }
   }
 
-  static ClearCommitResult commit(Connection conn, long charId, String runId, String stageId,
-      String difficulty, float seconds, byte[] body) throws Exception {
+  static ClearCommitResult commit(
+      Connection conn,
+      long charId,
+      String runId,
+      String stageId,
+      String difficulty,
+      float seconds,
+      byte[] body)
+      throws Exception {
     return commit(conn, charId, runId, stageId, difficulty, seconds, body, null);
   }
 
-  static ClearCommitResult commit(Connection conn, long charId, String runId, String stageId,
-      String difficulty, float seconds, byte[] body, DailyMissionService daily) throws Exception {
+  static ClearCommitResult commit(
+      Connection conn,
+      long charId,
+      String runId,
+      String stageId,
+      String difficulty,
+      float seconds,
+      byte[] body,
+      DailyMissionService daily)
+      throws Exception {
     try (Statement setup = conn.createStatement()) {
       setup.execute("PRAGMA busy_timeout=5000");
       ensureClearCommitTable(setup);
@@ -140,30 +169,63 @@ final class StageClearRewards {
   }
 
   private static ClearCommitResult executeClearTxn(
-      Connection conn, long charId, String runId, String stageId,
-      String difficulty, float clearTimeSec, byte[] body) throws Exception {
-    if (rowExists(conn, "SELECT 1 FROM stage_clear_commit WHERE character_id=? AND run_id=?", charId, runId)) {
+      Connection conn,
+      long charId,
+      String runId,
+      String stageId,
+      String difficulty,
+      float clearTimeSec,
+      byte[] body)
+      throws Exception {
+    if (rowExists(
+        conn,
+        "SELECT 1 FROM stage_clear_commit WHERE character_id=? AND run_id=?",
+        charId,
+        runId)) {
       return new ClearCommitResult(false, true, false, 0L, 0L, 0L, null, difficulty);
     }
     boolean settledByCard = alreadySettledByCard(conn, charId, runId);
-    long[] rewards = settledByCard ? new long[] {0L, 0L} : readStageClearRewards(conn, stageId, difficulty);
+    long[] rewards =
+        settledByCard ? new long[] {0L, 0L} : readStageClearRewards(conn, stageId, difficulty);
     long expAward = rewards[0];
     long goldAward = rewards[1];
     long goldBefore = readCharacterGold(conn, charId);
-    long goldAfter = goldAward > 0L ? applyCharacterGold(conn, charId, goldBefore, goldAward) : goldBefore;
-    CharacterProgressionDao.Change prog = expAward > 0L
-        ? CharacterProgressionDao.grant(conn, charId, "stage_clear:" + runId, expAward, "stage_clear")
-        : null;
+    long goldAfter =
+        goldAward > 0L ? applyCharacterGold(conn, charId, goldBefore, goldAward) : goldBefore;
+    CharacterProgressionDao.Change prog =
+        expAward > 0L
+            ? CharacterProgressionDao.grant(
+                conn, charId, "stage_clear:" + runId, expAward, "stage_clear")
+            : null;
     long appliedExp = prog != null && prog.applied() ? prog.amount() : 0L;
-    boolean licenseRecorded = StageLicenseClear.record(conn, charId, runId, stageId, difficulty)
-        == StageLicenseClear.Result.RECORDED;
-    insertClearCommit(conn, charId, runId, stageId, difficulty, clearTimeSec, appliedExp, goldAfter - goldBefore, body);
-    return new ClearCommitResult(true, false, licenseRecorded, goldBefore, goldAfter, appliedExp, prog, difficulty);
+    boolean licenseRecorded =
+        StageLicenseClear.record(conn, charId, runId, stageId, difficulty)
+            == StageLicenseClear.Result.RECORDED;
+    insertClearCommit(
+        conn,
+        charId,
+        runId,
+        stageId,
+        difficulty,
+        clearTimeSec,
+        appliedExp,
+        goldAfter - goldBefore,
+        body);
+    return new ClearCommitResult(
+        true, false, licenseRecorded, goldBefore, goldAfter, appliedExp, prog, difficulty);
   }
 
   private static void insertClearCommit(
-      Connection conn, long charId, String runId, String stageId,
-      String difficulty, float clearTimeSec, long exp, long gold, byte[] body) throws SQLException {
+      Connection conn,
+      long charId,
+      String runId,
+      String stageId,
+      String difficulty,
+      float clearTimeSec,
+      long exp,
+      long gold,
+      byte[] body)
+      throws SQLException {
     String sql =
         "INSERT OR IGNORE INTO stage_clear_commit"
             + "(character_id,run_id,stage_id,difficulty,clear_time_sec,clear_exp,clear_gold,body_hash)"
@@ -183,25 +245,36 @@ final class StageClearRewards {
     }
   }
 
-  private static boolean alreadySettledByCard(Connection conn, long charId, String runId) throws SQLException {
+  private static boolean alreadySettledByCard(Connection conn, long charId, String runId)
+      throws SQLException {
     if (tableExists(conn, "p3_stage_ledger")
-        && rowExists(conn, "SELECT 1 FROM p3_stage_ledger WHERE character_id=? AND run_id=? LIMIT 1", charId, runId)) {
+        && rowExists(
+            conn,
+            "SELECT 1 FROM p3_stage_ledger WHERE character_id=? AND run_id=? LIMIT 1",
+            charId,
+            runId)) {
       return true;
     }
     return tableExists(conn, "stage_settlement_run")
-        && rowExists(conn, "SELECT 1 FROM stage_settlement_run WHERE character_id=? AND run_id=? AND claimed_at IS NOT NULL LIMIT 1", charId, runId);
+        && rowExists(
+            conn,
+            "SELECT 1 FROM stage_settlement_run WHERE character_id=? AND run_id=? AND claimed_at IS NOT NULL LIMIT 1",
+            charId,
+            runId);
   }
 
-  private static long[] readStageClearRewards(Connection conn, String stageId, String difficulty) throws SQLException {
+  private static long[] readStageClearRewards(Connection conn, String stageId, String difficulty)
+      throws SQLException {
     if (!tableExists(conn, "StageInfo")) {
       return new long[] {0L, 0L};
     }
     boolean hasDiff = tableExists(conn, "StageDifficultySettingInfo");
-    String sql = hasDiff
-        ? "SELECT COALESCE(s.ClearExp,0), COALESCE(s.ClearGold,0), d.StageClearBonus_ExpBonusRate, d.StageClearBonus_GoldBonusRate"
-            + " FROM StageInfo s LEFT JOIN StageDifficultySettingInfo d ON d.Id=?"
-            + " WHERE s.Id=? ORDER BY CASE s.StageType WHEN 'STAGE' THEN 0 ELSE 1 END, s.row_id LIMIT 1"
-        : "SELECT COALESCE(ClearExp,0), COALESCE(ClearGold,0), '', '' FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1";
+    String sql =
+        hasDiff
+            ? "SELECT COALESCE(s.ClearExp,0), COALESCE(s.ClearGold,0), d.StageClearBonus_ExpBonusRate, d.StageClearBonus_GoldBonusRate"
+                + " FROM StageInfo s LEFT JOIN StageDifficultySettingInfo d ON d.Id=?"
+                + " WHERE s.Id=? ORDER BY CASE s.StageType WHEN 'STAGE' THEN 0 ELSE 1 END, s.row_id LIMIT 1"
+            : "SELECT COALESCE(ClearExp,0), COALESCE(ClearGold,0), '', '' FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       if (hasDiff) {
         ps.setString(1, difficulty);
@@ -216,15 +289,15 @@ final class StageClearRewards {
         long baseExp = Math.max(0L, rs.getLong(1));
         long baseGold = Math.max(0L, rs.getLong(2));
         return new long[] {
-          StageLedger.net(baseExp, rs.getString(3)),
-          StageLedger.net(baseGold, rs.getString(4))
+          StageLedger.net(baseExp, rs.getString(3)), StageLedger.net(baseGold, rs.getString(4))
         };
       }
     }
   }
 
   private static long readCharacterGold(Connection conn, long charId) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
+    try (PreparedStatement ps =
+        conn.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
       ps.setLong(1, charId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
@@ -235,9 +308,11 @@ final class StageClearRewards {
     }
   }
 
-  private static long applyCharacterGold(Connection conn, long charId, long before, long delta) throws SQLException {
+  private static long applyCharacterGold(Connection conn, long charId, long before, long delta)
+      throws SQLException {
     long capped = delta > Long.MAX_VALUE - before ? Long.MAX_VALUE : before + delta;
-    try (PreparedStatement ps = conn.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
+    try (PreparedStatement ps =
+        conn.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
       ps.setLong(1, capped);
       ps.setLong(2, charId);
       if (ps.executeUpdate() != 1) {
@@ -248,27 +323,40 @@ final class StageClearRewards {
   }
 
   private static void publishClearUpdates(
-      GameHandler game, Session session, CharacterDao.Character character,
-      String stageId, ClearCommitResult result) {
+      GameHandler game,
+      Session session,
+      CharacterDao.Character character,
+      String stageId,
+      ClearCommitResult result) {
     if (result.goldAfter() != result.goldBefore()) {
       game.ctx.sendRaw(
           session,
-          new Packet(9317, ProgressionSync.playerInfo(character.name(), 3, result.goldAfter(), result.goldBefore(), 1)));
+          new Packet(
+              9317,
+              ProgressionSync.playerInfo(
+                  character.name(), 3, result.goldAfter(), result.goldBefore(), 1)));
     }
-    if (result.progression() != null && result.progression().applied() && result.progression().amount() > 0L) {
+    if (result.progression() != null
+        && result.progression().applied()
+        && result.progression().amount() > 0L) {
       ProgressionSync.publish(game.ctx, session, result.progression());
     }
     if (result.licenseRecorded()) {
       try {
         StageLicenseSync.publish(game.ctx, session);
       } catch (RuntimeException notification) {
-        log.warn("[Game] Stage-clear license is saved; refresh notification failed stage={}", stageId, notification);
+        log.warn(
+            "[Game] Stage-clear license is saved; refresh notification failed stage={}",
+            stageId,
+            notification);
       }
     }
   }
 
   private static boolean tableExists(Connection conn, String tableName) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+    try (PreparedStatement ps =
+        conn.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
       ps.setString(1, tableName);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
@@ -276,7 +364,8 @@ final class StageClearRewards {
     }
   }
 
-  private static boolean rowExists(Connection conn, String sql, long charId, String runId) throws SQLException {
+  private static boolean rowExists(Connection conn, String sql, long charId, String runId)
+      throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, charId);
       ps.setString(2, runId);
@@ -294,5 +383,4 @@ final class StageClearRewards {
       throw new IllegalStateException("SHA-256 unavailable", ex);
     }
   }
-
 }

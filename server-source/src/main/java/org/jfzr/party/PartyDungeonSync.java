@@ -28,7 +28,12 @@ public final class PartyDungeonSync {
   public record MemberVitals(int characterId, long hp, long maxHp, int mp, int maxMp) {}
 
   public record DropAssignment(
-      String dropId, String itemId, int quantity, int ownerCharId, LootRule rule, boolean freeForAll) {}
+      String dropId,
+      String itemId,
+      int quantity,
+      int ownerCharId,
+      LootRule rule,
+      boolean freeForAll) {}
 
   public record RunSnapshot(
       String runId,
@@ -49,7 +54,8 @@ public final class PartyDungeonSync {
 
     default void onWaveChanged(RunSnapshot run, int waveIndex) {}
 
-    default void onMonsterHpChanged(RunSnapshot run, MonsterHpSnapshot monster, int attackerCharId) {}
+    default void onMonsterHpChanged(
+        RunSnapshot run, MonsterHpSnapshot monster, int attackerCharId) {}
 
     default void onMemberVitalsChanged(RunSnapshot run, MemberVitals vitals) {}
 
@@ -87,7 +93,9 @@ public final class PartyDungeonSync {
       this.memberOrder = new ArrayList<>();
       for (MemberSnapshot m : party.members()) {
         this.memberOrder.add(m.characterId());
-        this.vitals.put(m.characterId(), new MemberVitals(m.characterId(), m.hp(), m.maxHp(), m.mp(), m.maxMp()));
+        this.vitals.put(
+            m.characterId(),
+            new MemberVitals(m.characterId(), m.hp(), m.maxHp(), m.mp(), m.maxMp()));
       }
     }
 
@@ -134,7 +142,8 @@ public final class PartyDungeonSync {
     return snap;
   }
 
-  public RunSnapshot advanceWave(int partySerial, int newWaveIndex, Map<Integer, Long> monsterMaxHp) {
+  public RunSnapshot advanceWave(
+      int partySerial, int newWaveIndex, Map<Integer, Long> monsterMaxHp) {
     if (newWaveIndex <= 0) {
       return null;
     }
@@ -315,7 +324,8 @@ public final class PartyDungeonSync {
     if (moverName == null) {
       return 0;
     }
-    Packet packet = PartyModels.encodeMemberChangeVillage(moverName, villageId == null ? "" : villageId);
+    Packet packet =
+        PartyModels.encodeMemberChangeVillage(moverName, villageId == null ? "" : villageId);
     return sendToPeers(sessions, party, mover.characterId(), packet, sink);
   }
 
@@ -329,7 +339,11 @@ public final class PartyDungeonSync {
   }
 
   private static int sendToPeers(
-      SessionManager sessions, PartySnapshot party, int excludeCharId, Packet pkt, BiConsumer<Session, Packet> sink) {
+      SessionManager sessions,
+      PartySnapshot party,
+      int excludeCharId,
+      Packet pkt,
+      BiConsumer<Session, Packet> sink) {
     int count = 0;
     for (Session peer : sessions.byStage(Stage.GAME)) {
       if (peer.characterId() == excludeCharId || !peer.channel().isActive()) {

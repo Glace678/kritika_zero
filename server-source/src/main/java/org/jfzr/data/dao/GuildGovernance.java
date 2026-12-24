@@ -174,7 +174,8 @@ final class GuildGovernance {
         currentText);
   }
 
-  static GuildDao.Change edit(GuildDao owner,
+  static GuildDao.Change edit(
+      GuildDao owner,
       long editId,
       String editKey,
       String inputEditKey,
@@ -184,7 +185,9 @@ final class GuildGovernance {
     return owner.transaction(
         connection -> {
           GuildDao.Guild currentGuild = GuildDirectory.current(connection, editId);
-          if (!(currentGuild != null && currentGuild.id().equals(editKey) && !currentGuild.novice())) {
+          if (!(currentGuild != null
+              && currentGuild.id().equals(editKey)
+              && !currentGuild.novice())) {
             return new GuildDao.Change(3, currentGuild, 0L, false);
           }
 
@@ -212,8 +215,12 @@ final class GuildGovernance {
         });
   }
 
-  static GuildDao.Change delegate(GuildDao owner,
-      long delegateId, String delegateKey, String inputDelegateKey, String localDelegateKey) {
+  static GuildDao.Change delegate(
+      GuildDao owner,
+      long delegateId,
+      String delegateKey,
+      String inputDelegateKey,
+      String localDelegateKey) {
     return owner.transaction(
         connection -> {
           GuildDao.Guild currentGuild = GuildDirectory.current(connection, delegateId);
@@ -268,7 +275,8 @@ final class GuildGovernance {
               updateGameGuild.executeUpdate();
             }
 
-            return new GuildDao.Change(0, GuildDirectory.find(connection, currentGuild.oid(), ""), identifier, true);
+            return new GuildDao.Change(
+                0, GuildDirectory.find(connection, currentGuild.oid(), ""), identifier, true);
           } else {
             return new GuildDao.Change(1, currentGuild, 0L, false);
           }
@@ -297,7 +305,8 @@ final class GuildGovernance {
         updateGameGuild.executeUpdate();
       }
 
-      return new GuildDao.Change(0, GuildDirectory.find(connection, currentGuild.oid(), ""), editId, true);
+      return new GuildDao.Change(
+          0, GuildDirectory.find(connection, currentGuild.oid(), ""), editId, true);
     } else {
       return new GuildDao.Change(3, currentGuild, 0L, false);
     }
@@ -310,7 +319,8 @@ final class GuildGovernance {
       boolean currentEnabled,
       String localEditKey)
       throws Exception {
-    if (currentEnabled && localEditKey.length() <= GuildDirectory.number(connection, "MaxPromotion")) {
+    if (currentEnabled
+        && localEditKey.length() <= GuildDirectory.number(connection, "MaxPromotion")) {
       try (PreparedStatement currentUpdateGameGuild =
           connection.prepareStatement("UPDATE game_guild SET promotion=? WHERE id=?")) {
         currentUpdateGameGuild.setString(1, localEditKey);
@@ -318,7 +328,8 @@ final class GuildGovernance {
         currentUpdateGameGuild.executeUpdate();
       }
 
-      return new GuildDao.Change(0, GuildDirectory.find(connection, currentGuild.oid(), ""), editId, true);
+      return new GuildDao.Change(
+          0, GuildDirectory.find(connection, currentGuild.oid(), ""), editId, true);
     } else {
       return new GuildDao.Change(3, currentGuild, 0L, false);
     }

@@ -31,7 +31,9 @@ final class StockTradeSettlement {
       P12WaveStateDao stateDao,
       P12SocialService.TradeEscrowState beforeCommit,
       P12SocialService.TradeEscrowState afterCommit,
-      String itemsACsvAfter, String itemsBCsvAfter, Map<Long, Integer> quantities) {
+      String itemsACsvAfter,
+      String itemsBCsvAfter,
+      Map<Long, Integer> quantities) {
     if (!P12StockSaveBridge.isEnabled() || stateDao == null) {
       return Outcome.NOT_APPLICABLE;
     }
@@ -44,8 +46,11 @@ final class StockTradeSettlement {
             if (!StockLedgerRows.hasStockTable(connection, "game_character")) {
               return Outcome.NOT_APPLICABLE;
             }
-            if (partyA <= 0 || partyB <= 0 || partyA == partyB
-                || !StockLedgerRows.hasStockCharacter(connection, partyA) || !StockLedgerRows.hasStockCharacter(connection, partyB)
+            if (partyA <= 0
+                || partyB <= 0
+                || partyA == partyB
+                || !StockLedgerRows.hasStockCharacter(connection, partyA)
+                || !StockLedgerRows.hasStockCharacter(connection, partyB)
                 || !TradeJournal.ids(afterCommit.itemsA()).equals(itemsACsvAfter)
                 || !TradeJournal.ids(afterCommit.itemsB()).equals(itemsBCsvAfter)) {
               throw new BusinessRejectionException("Invalid trade identity or missing participant");
@@ -65,7 +70,8 @@ final class StockTradeSettlement {
       Connection connection,
       int partyA,
       int partyB,
-      P12SocialService.TradeEscrowState beforeCommit, TradeJournal journal)
+      P12SocialService.TradeEscrowState beforeCommit,
+      TradeJournal journal)
       throws SQLException {
     long goldA = beforeCommit.gold();
     long goldB = beforeCommit.partnerGold();
@@ -93,8 +99,10 @@ final class StockTradeSettlement {
     if (walletA[0] < goldA || walletA[1] < diaA || walletB[0] < goldB || walletB[1] < diaB) {
       throw new BusinessRejectionException("Insufficient currency for bilateral trade");
     }
-    long[] afterA = StockLedgerRows.adjustCharacterWallet(connection, partyA, deltaGoldA, deltaDiaA);
-    long[] afterB = StockLedgerRows.adjustCharacterWallet(connection, partyB, deltaGoldB, deltaDiaB);
+    long[] afterA =
+        StockLedgerRows.adjustCharacterWallet(connection, partyA, deltaGoldA, deltaDiaA);
+    long[] afterB =
+        StockLedgerRows.adjustCharacterWallet(connection, partyB, deltaGoldB, deltaDiaB);
     journal.wallet(connection, walletA, walletB, afterA, afterB);
   }
 
@@ -102,7 +110,8 @@ final class StockTradeSettlement {
       Connection connection,
       int partyA,
       int partyB,
-      P12SocialService.TradeEscrowState beforeCommit, TradeJournal journal)
+      P12SocialService.TradeEscrowState beforeCommit,
+      TradeJournal journal)
       throws SQLException {
     Set<Long> itemsA = beforeCommit.itemsA();
     Set<Long> itemsB = beforeCommit.itemsB();
@@ -125,7 +134,8 @@ final class StockTradeSettlement {
     executePlannedMoves(connection, partyB, partyA, outB, slotsForB, journal);
     Set<Long> afterUidsA = loadCharacterInventoryUids(connection, partyA);
     Set<Long> afterUidsB = loadCharacterInventoryUids(connection, partyB);
-    if (!P12EconomyService.verifyUidConservation(beforeA.uids(), beforeB.uids(), afterUidsA, afterUidsB)) {
+    if (!P12EconomyService.verifyUidConservation(
+        beforeA.uids(), beforeB.uids(), afterUidsA, afterUidsB)) {
       throw new BusinessRejectionException("Stock inventory UID conservation violated");
     }
   }
@@ -135,9 +145,11 @@ final class StockTradeSettlement {
   private static InventorySnapshot inventorySnapshot(
       Connection connection, int owner, Set<Long> requested, boolean hasTab) throws SQLException {
     String tab = hasTab ? "COALESCE(tab, 0)" : "0";
-    String sql = "SELECT id, item_serial, COALESCE(item_serial_hi, 0), " + tab
-        + ", slot_index, CASE WHEN equipped = 0 THEN 1 ELSE 0 END "
-        + "FROM character_inventory WHERE character_id = ?";
+    String sql =
+        "SELECT id, item_serial, COALESCE(item_serial_hi, 0), "
+            + tab
+            + ", slot_index, CASE WHEN equipped = 0 THEN 1 ELSE 0 END "
+            + "FROM character_inventory WHERE character_id = ?";
     Set<Long> uids = new HashSet<>();
     Map<Long, OwnedRow> eligible = new HashMap<>();
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -184,7 +196,9 @@ final class StockTradeSettlement {
       int tabKey = hasTab ? incoming.get(index).tab() : 0;
       Set<Integer> used = usedByTab.get(tabKey);
       if (used == null) {
-        used = StockInventoryTransactions.loadUsedSlots(connection, recipientId, tabKey, hasTab, vacatedIds);
+        used =
+            StockInventoryTransactions.loadUsedSlots(
+                connection, recipientId, tabKey, hasTab, vacatedIds);
         usedByTab.put(tabKey, used);
       }
       int freeSlot = StockInventoryTransactions.nextUnusedSlot(used);
@@ -199,8 +213,10 @@ final class StockTradeSettlement {
 
   private static void stageOutgoing(Connection connection, int owner, List<OwnedRow> outgoing)
       throws SQLException {
-    // Reserve private negative slots only inside this transaction, before either recipient is filled.
-    String sql = """
+    // Reserve private negative slots only inside this transaction, before either recipient is
+    // filled.
+    String sql =
+        """
         UPDATE character_inventory SET slot_index=?,slot_key=?
         WHERE id=? AND character_id=? AND equipped=0 AND slot_index=?
         """;
@@ -225,7 +241,8 @@ final class StockTradeSettlement {
       int fromCharId,
       int toCharId,
       List<OwnedRow> rows,
-      Map<Integer, Integer> targetSlots, TradeJournal journal)
+      Map<Integer, Integer> targetSlots,
+      TradeJournal journal)
       throws SQLException {
     String updateSql =
         "UPDATE character_inventory SET character_id = ?, slot_index = ?, slot_key = ? "

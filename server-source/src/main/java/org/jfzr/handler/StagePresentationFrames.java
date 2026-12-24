@@ -33,14 +33,18 @@ final class StagePresentationFrames {
   static boolean legacyReplayFallback() {
     return Boolean.parseBoolean(System.getProperty(LEGACY_REPLAY_PROP, "false"));
   }
+
   static void sendCapturedPacket(GameHandler game, Session session, Packet packet) {
     int code = packet.opcode();
     if (code == 54262 || QuestCodec.ownsSnapshotOpcode(code) || code == 59898) {
       return;
     }
     if (code == 61962 && session.currentStage() != null) {
-      byte[] body = RoleListBuilder.replaceAllWStrings(
-          packet.body(), game.ctx.stageInfos().setting("capture_stage"), session.currentStage());
+      byte[] body =
+          RoleListBuilder.replaceAllWStrings(
+              packet.body(),
+              game.ctx.stageInfos().setting("capture_stage"),
+              session.currentStage());
       packet = new Packet(code, body);
     }
     game.ctx.sendPacket(session, packet);
@@ -64,8 +68,11 @@ final class StagePresentationFrames {
     }
   }
 
-  static void sendStageData(GameHandler game,
-      Session clientSession, StartStagePacket.Result inputResult, DungeonEntry.FrameInput accepted) {
+  static void sendStageData(
+      GameHandler game,
+      Session clientSession,
+      StartStagePacket.Result inputResult,
+      DungeonEntry.FrameInput accepted) {
     StageBusinessFrames stageBusinessFrames = new StageBusinessFrames(game.ctx, accepted);
     var combat = clientSession.stageRoom().combat();
     var tower = combat.hasTower() ? combat.tower() : null;
@@ -140,14 +147,14 @@ final class StagePresentationFrames {
     StageInfoDao.Segment segment =
         game.ctx
             .stageInfos()
-            .sectorSegment(
-                clientSession.currentStage(), clientSession.combatSector(), segmentKind);
+            .sectorSegment(clientSession.currentStage(), clientSession.combatSector(), segmentKind);
     if (segment != null) {
       sendConfiguredFrames(game, clientSession, segment);
     }
   }
 
-  static void sendConfiguredFrames(GameHandler game, Session clientSession, StageInfoDao.Segment segment) {
+  static void sendConfiguredFrames(
+      GameHandler game, Session clientSession, StageInfoDao.Segment segment) {
     if (!legacyReplayFallback()) {
       return;
     }
@@ -163,13 +170,19 @@ final class StagePresentationFrames {
     }
     GameBatch.Frame currentFrame = new ServerFrameCatalog(game.ctx).frame(clientSession, index);
     if (currentFrame != null) {
-      sendCapturedPacket(game, clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
+      sendCapturedPacket(
+          game, clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
     }
   }
 
   static void sendDynamicStageAuxiliary(GameHandler game, Session session) {
     game.ctx.sendPacket(session, dynamicStructured(20024));
-    game.ctx.sendPacket(session, new Packet(30236, MiscProtocolCodec.encode(30236, Map.of("StartPopStageList", List.of(), "EndPopStageList", List.of()))));
+    game.ctx.sendPacket(
+        session,
+        new Packet(
+            30236,
+            MiscProtocolCodec.encode(
+                30236, Map.of("StartPopStageList", List.of(), "EndPopStageList", List.of()))));
     sendSpecialOfferIfAvailable(game, session);
     game.ctx.sendPacket(session, dynamicStructured(36220));
     game.ctx.sendPacket(session, NativeScalarCodec.encode(11186, Map.of("IsCancel", false)));
@@ -182,14 +195,22 @@ final class StagePresentationFrames {
     switch (index) {
       case 147 -> game.ctx.sendPacket(session, dynamicStructured(56177));
       case 152 -> game.ctx.sendPacket(session, dynamicStructured(20024));
-      case 153 -> game.ctx.sendPacket(session, new Packet(30236, MiscProtocolCodec.encode(30236, Map.of("StartPopStageList", List.of(), "EndPopStageList", List.of()))));
+      case 153 ->
+          game.ctx.sendPacket(
+              session,
+              new Packet(
+                  30236,
+                  MiscProtocolCodec.encode(
+                      30236,
+                      Map.of("StartPopStageList", List.of(), "EndPopStageList", List.of()))));
       case 154 -> sendSpecialOfferIfAvailable(game, session);
       case 155 -> game.ctx.sendPacket(session, dynamicStructured(36220));
       case 156 -> sendDyeAccountChange(game, session);
       case 157, 343 -> game.ctx.sendPacket(session, frames.start(session));
       case 158, 344 -> game.ctx.sendPacket(session, frames.miscs(session));
       case 160, 164, 345 -> game.ctx.sendPacket(session, frames.clock());
-      case 161 -> game.ctx.sendPacket(session, NativeScalarCodec.encode(11186, Map.of("IsCancel", false)));
+      case 161 ->
+          game.ctx.sendPacket(session, NativeScalarCodec.encode(11186, Map.of("IsCancel", false)));
       case 162 -> game.ctx.sendPacket(session, NativeScalarCodec.encode(33899, Map.of()));
       case 163 -> game.ctx.sendPacket(session, dynamicStructured(36917));
       case 165, 346 -> sendQuestTailAt(game, session, frames, 0);
@@ -199,7 +220,8 @@ final class StagePresentationFrames {
     }
   }
 
-  private static void sendQuestTailAt(GameHandler game, Session session, StageBusinessFrames frames, int pos) {
+  private static void sendQuestTailAt(
+      GameHandler game, Session session, StageBusinessFrames frames, int pos) {
     List<Packet> tail = frames.questTail(session);
     if (pos >= 0 && pos < tail.size()) {
       game.ctx.sendPacket(session, tail.get(pos));
@@ -207,7 +229,8 @@ final class StagePresentationFrames {
   }
 
   private static Packet dynamicStructured(int opcode) {
-    return new Packet(opcode, NativeStructuredCodec.encode(opcode, NativeStructuredCodec.absentState(opcode)));
+    return new Packet(
+        opcode, NativeStructuredCodec.encode(opcode, NativeStructuredCodec.absentState(opcode)));
   }
 
   private static void sendSpecialOfferIfAvailable(GameHandler game, Session session) {
@@ -223,7 +246,8 @@ final class StagePresentationFrames {
       return -1L;
     }
     try (java.sql.Connection conn = game.ctx.database().open();
-        java.sql.PreparedStatement ps = conn.prepareStatement("SELECT id FROM account WHERE login=? LIMIT 1")) {
+        java.sql.PreparedStatement ps =
+            conn.prepareStatement("SELECT id FROM account WHERE login=? LIMIT 1")) {
       ps.setString(1, session.account());
       try (java.sql.ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getLong(1) : -1L;
@@ -319,9 +343,10 @@ final class StagePresentationFrames {
     }
   }
 
-  static int[] synthesizedSegment(GameHandler game,
-      Session clientSession, String stageId, String segmentKind) {
-    if (clientSession == null || !Objects.equals(stageId, clientSession.currentStage())
+  static int[] synthesizedSegment(
+      GameHandler game, Session clientSession, String stageId, String segmentKind) {
+    if (clientSession == null
+        || !Objects.equals(stageId, clientSession.currentStage())
         || !hasSynthesizedScene(game, clientSession, stageId)) {
       return null;
     }
@@ -333,11 +358,12 @@ final class StagePresentationFrames {
 
   static boolean hasSynthesizedScene(GameHandler game, Session owner, String stage) {
     return StageSegmentSynthesizer.businessScene(
-        game.ctx.stageInfos().catalog(), stage, owner.combatSector())
+            game.ctx.stageInfos().catalog(), stage, owner.combatSector())
         || org.jfzr.game.VerifiedPracticeEntry.currentPose(owner) != null;
   }
 
-  static StageInfoDao.Segment stageSeg(GameHandler game, Session clientSession, String segmentKind) {
+  static StageInfoDao.Segment stageSeg(
+      GameHandler game, Session clientSession, String segmentKind) {
     String stageId =
         clientSession != null
                 && clientSession.currentStage() != null

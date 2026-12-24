@@ -2,7 +2,8 @@
 // 【上游入口与下游输出】商店分派传来会话和商品，返回购买结果与余额。
 // 【线程模型与不变量】沿用已有购买提交边界，回执须与落盘状态一致。
 // 【安全修改指南（供人类与轻量 AI 阅读）】核对单次扣款、库存与正常失败，不更改定价。
-// Cart handling, membership purchases and capacity. Owned by the same FeatureHandler session lifecycle.
+// Cart handling, membership purchases and capacity. Owned by the same FeatureHandler session
+// lifecycle.
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;
@@ -25,7 +26,12 @@ final class FeatureShopPurchases {
   private final FeatureHandler handler;
   private final FeatureCatalogRequests catalog;
 
-  FeatureShopPurchases(GameContext ctx, FeatureDb db, FeatureService service, FeatureHandler handler, FeatureCatalogRequests catalog) {
+  FeatureShopPurchases(
+      GameContext ctx,
+      FeatureDb db,
+      FeatureService service,
+      FeatureHandler handler,
+      FeatureCatalogRequests catalog) {
     this.ctx = ctx;
     this.db = db;
     this.service = service;

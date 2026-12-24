@@ -10,7 +10,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.session.Session;
-import static org.jfzr.protocol.StageCombatState.log;
+import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageSectorProgress {
   private final StageCombatState room;

@@ -11,8 +11,8 @@ import java.sql.Statement;
 import java.util.ArrayList;
 
 final class EquipmentInstances {
-  static long replacementInstance(
-      Connection connection, long owner, String item, String slot) throws Exception {
+  static long replacementInstance(Connection connection, long owner, String item, String slot)
+      throws Exception {
     String sql =
         "SELECT i.id FROM character_inventory i WHERE i.character_id=? AND i.item_id=? AND i.id NOT"
             + " IN (SELECT instance_id FROM character_equipment WHERE instance_id IS NOT NULL AND"
@@ -33,7 +33,8 @@ final class EquipmentInstances {
     }
   }
 
-  static void prepareInstances(EquipmentDao owner, Connection connection, long prepareInstancesId) throws Exception {
+  static void prepareInstances(EquipmentDao owner, Connection connection, long prepareInstancesId)
+      throws Exception {
     ArrayList currentEntries = new ArrayList();
 
     try (PreparedStatement findCharacterEquipment =
@@ -216,7 +217,8 @@ final class EquipmentInstances {
       insertCharacterInventory.setString(2, text);
       insertCharacterInventory.setLong(3, (Long) arguments[1]);
       insertCharacterInventory.setString(4, (String) arguments[4]);
-      insertCharacterInventory.setDouble(5, (double) EquipmentDefinitionStatus.parseFloat((String) arguments[5], 100.0F));
+      insertCharacterInventory.setDouble(
+          5, (double) EquipmentDefinitionStatus.parseFloat((String) arguments[5], 100.0F));
       insertCharacterInventory.executeUpdate();
     }
 

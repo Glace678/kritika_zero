@@ -18,7 +18,8 @@ final class QuestTimelineConsole {
     if (args.length == 2 && "list-recorded-cinematics".equals(args[0])) {
       var rows = QuestCinematicRecording.selections(Path.of(args[1]));
       for (var cue : rows) {
-        report.printf("quest=%s script=%s class=%s sourceVerification=required%n",
+        report.printf(
+            "quest=%s script=%s class=%s sourceVerification=required%n",
             cue.quest(), cue.script(), cue.profession());
       }
       return true;
@@ -35,13 +36,15 @@ final class QuestTimelineConsole {
       }
       var verified = timeline(recordedArgs(args, cue));
       if (!cue.quest().equals(verified.quest()) || !cue.script().equals(verified.script())) {
-        throw new IllegalArgumentException("Recorded cue does not match the verified source script");
+        throw new IllegalArgumentException(
+            "Recorded cue does not match the verified source script");
       }
       playSingle(console, verified);
       return true;
     }
-    if ((args.length == 9 || args.length == 10) && ("check-recorded-cinematic".equals(args[0])
-        || "view-recorded-cinematic".equals(args[0]))) {
+    if ((args.length == 9 || args.length == 10)
+        && ("check-recorded-cinematic".equals(args[0])
+            || "view-recorded-cinematic".equals(args[0]))) {
       String quest = args.length == 10 ? args[9] : null;
       var cue = QuestCinematicRecording.selection(Path.of(args[7]), quest);
       if (!timedRoute(cue)) {
@@ -55,21 +58,24 @@ final class QuestTimelineConsole {
       checkCatalogReading(args, report);
       return true;
     }
-    if (args.length == 0 || !("check-cinematic".equals(args[0]) || "view-cinematic".equals(args[0]))) {
+    if (args.length == 0
+        || !("check-cinematic".equals(args[0]) || "view-cinematic".equals(args[0]))) {
       return false;
     }
     if (args.length != 15) {
-      throw new IllegalArgumentException("Expected resources, trusted digests and an exact cinematic event");
+      throw new IllegalArgumentException(
+          "Expected resources, trusted digests and an exact cinematic event");
     }
     showSelection(args, console, report, null);
     return true;
   }
 
-  private static void showSelection(String[] args, Console console, PrintStream report, String recordedScript)
-      throws Exception {
+  private static void showSelection(
+      String[] args, Console console, PrintStream report, String recordedScript) throws Exception {
     boolean play = "view-cinematic".equals(args[0]);
     if (play && console == null) {
-      throw new IllegalArgumentException("View requires a private interactive console; use check-cinematic");
+      throw new IllegalArgumentException(
+          "View requires a private interactive console; use check-cinematic");
     }
     var timeline = timeline(args);
     if (recordedScript != null && !recordedScript.equals(timeline.script())) {
@@ -78,14 +84,20 @@ final class QuestTimelineConsole {
     if (play) {
       show(console, timeline);
     } else {
-      report.printf("quest=%s script=%s language=%s cues=%d startMs=%d endMs=%d readOnlyPreview=true%n",
-          timeline.quest(), timeline.script(), timeline.language(), timeline.subtitles().size(),
-          timeline.subtitles().getFirst().startMs(), timeline.subtitles().getLast().endMs());
+      report.printf(
+          "quest=%s script=%s language=%s cues=%d startMs=%d endMs=%d readOnlyPreview=true%n",
+          timeline.quest(),
+          timeline.script(),
+          timeline.language(),
+          timeline.subtitles().size(),
+          timeline.subtitles().getFirst().startMs(),
+          timeline.subtitles().getLast().endMs());
     }
   }
 
-  private static void showReadingOrder(String[] args, QuestCinematicRecording.Selection cue,
-      Console console, PrintStream report) throws Exception {
+  private static void showReadingOrder(
+      String[] args, QuestCinematicRecording.Selection cue, Console console, PrintStream report)
+      throws Exception {
     boolean play = "view-recorded-cinematic".equals(args[0]);
     if (play && console == null) {
       throw new IllegalArgumentException("View requires a private interactive console");
@@ -101,48 +113,68 @@ final class QuestTimelineConsole {
 
   private static void checkCatalogReading(String[] args, PrintStream report) throws Exception {
     if (args.length != 15) {
-      throw new IllegalArgumentException("Expected resources, trusted digests and an exact cinematic event");
+      throw new IllegalArgumentException(
+          "Expected resources, trusted digests and an exact cinematic event");
     }
-    var event = new Event(args[7], When.valueOf(args[8]), empty(args[9]), empty(args[10]),
-        empty(args[11]), empty(args[12]));
+    var event =
+        new Event(
+            args[7],
+            When.valueOf(args[8]),
+            empty(args[9]),
+            empty(args[10]),
+            empty(args[11]),
+            empty(args[12]));
     reportReading(report, event, args[14], reading(args, event, args[13], args[14], null), false);
   }
 
   private record Reading(String script, java.util.List<QuestCinematicTimeline.ReadingCue> rows) {}
 
-  private static Reading reading(String[] args, Event event, String profession, String language,
-      String recordedScript) throws Exception {
+  private static Reading reading(
+      String[] args, Event event, String profession, String language, String recordedScript)
+      throws Exception {
     Path resource = Path.of(args[1]);
     var trust = new QuestReferenceIndex.Trust(args[3], args[4], args[5]);
-    var snapshot = new QuestReferenceIndex().load(resource.resolve("Common/Database"), Path.of(args[2]), trust);
+    var snapshot =
+        new QuestReferenceIndex()
+            .load(resource.resolve("Common/Database"), Path.of(args[2]), trust);
     String script = QuestCinematicTimeline.verifiedScript(snapshot, event, language);
     if (recordedScript != null && !recordedScript.equals(script)) {
       throw new IllegalArgumentException("Recorded cue does not match the verified source script");
     }
     var localized = QuestLocalePreview.open(snapshot.scenes(), resource, args[6]);
-    return new Reading(script, QuestCinematicTimeline.readingCues(
-        snapshot.scenes(), localized, event, profession, script));
+    return new Reading(
+        script,
+        QuestCinematicTimeline.readingCues(
+            snapshot.scenes(), localized, event, profession, script));
   }
 
-  private static void reportReading(PrintStream report, Event event, String language, Reading reading,
-      boolean recorded) {
-    report.printf("quest=%s script=%s language=%s cues=%d%n",
+  private static void reportReading(
+      PrintStream report, Event event, String language, Reading reading, boolean recorded) {
+    report.printf(
+        "quest=%s script=%s language=%s cues=%d%n",
         event.quest(), reading.script(), language, reading.rows().size());
-    report.printf("readOnlyPreview=true authoredOrder=true nativeTiming=false recorded=%b%n", recorded);
+    report.printf(
+        "readOnlyPreview=true authoredOrder=true nativeTiming=false recorded=%b%n", recorded);
     for (var row : reading.rows()) {
-      report.printf("lane=%d authoredDurationMs=%d authoredSeconds=%s removeDialogs=%s%n",
-          row.lane(), Math.round(row.authoredSeconds() * 1000.0), row.authoredSeconds(), row.removals());
+      report.printf(
+          "lane=%d authoredDurationMs=%d authoredSeconds=%s removeDialogs=%s%n",
+          row.lane(),
+          Math.round(row.authoredSeconds() * 1000.0),
+          row.authoredSeconds(),
+          row.removals());
     }
   }
 
-  private static void showReading(Console console, java.util.List<QuestCinematicTimeline.ReadingCue> rows) {
-    if (rows.stream().anyMatch(row -> !safeTerminalText(row.speaker()) || !safeTerminalText(row.text()))) {
+  private static void showReading(
+      Console console, java.util.List<QuestCinematicTimeline.ReadingCue> rows) {
+    if (rows.stream()
+        .anyMatch(row -> !safeTerminalText(row.speaker()) || !safeTerminalText(row.text()))) {
       throw new IllegalArgumentException("Unsupported terminal text");
     }
     console.printf("原始对白顺序，仅供手动阅读，不表示原版播放时序。%n");
     for (var row : rows) {
-      console.printf("[原槽位 %d；原行时长 %s 秒；原移除字段 %s]%n",
-          row.lane(), row.authoredSeconds(), row.removals());
+      console.printf(
+          "[原槽位 %d；原行时长 %s 秒；原移除字段 %s]%n", row.lane(), row.authoredSeconds(), row.removals());
       if (!row.speaker().isEmpty()) {
         console.printf("%s%n", row.speaker());
       }
@@ -156,24 +188,50 @@ final class QuestTimelineConsole {
 
   private static String[] recordedArgs(String[] args, QuestCinematicRecording.Selection cue) {
     String command = args[0].replace("-recorded", "");
-    return new String[] {command, args[1], args[2], args[3], args[4], args[5], args[6],
-        cue.quest(), "COMPLETED", "-", "-", "-", "-", cue.profession(), args[8]};
+    return new String[] {
+      command,
+      args[1],
+      args[2],
+      args[3],
+      args[4],
+      args[5],
+      args[6],
+      cue.quest(),
+      "COMPLETED",
+      "-",
+      "-",
+      "-",
+      "-",
+      cue.profession(),
+      args[8]
+    };
   }
 
   private static QuestCinematicTimeline.Timeline timeline(String[] args) throws Exception {
     Path resource = Path.of(args[1]);
     var trust = new QuestReferenceIndex.Trust(args[3], args[4], args[5]);
-    var snapshot = new QuestReferenceIndex().load(resource.resolve("Common/Database"), Path.of(args[2]), trust);
+    var snapshot =
+        new QuestReferenceIndex()
+            .load(resource.resolve("Common/Database"), Path.of(args[2]), trust);
     var localized = QuestLocalePreview.open(snapshot.scenes(), resource, args[6]);
-    var event = new Event(args[7], When.valueOf(args[8]), empty(args[9]), empty(args[10]),
-        empty(args[11]), empty(args[12]));
+    var event =
+        new Event(
+            args[7],
+            When.valueOf(args[8]),
+            empty(args[9]),
+            empty(args[10]),
+            empty(args[11]),
+            empty(args[12]));
     return QuestCinematicTimeline.project(snapshot, localized, event, args[13], args[14]);
   }
 
   private static void requireTerminal(Console console) {
     String terminal = System.getenv("TERM");
-    if (console == null || terminal == null || !terminal.matches("(xterm|screen|tmux)(-[A-Za-z0-9]+)*")) {
-      throw new IllegalArgumentException("Playback requires a private compatible interactive terminal");
+    if (console == null
+        || terminal == null
+        || !terminal.matches("(xterm|screen|tmux)(-[A-Za-z0-9]+)*")) {
+      throw new IllegalArgumentException(
+          "Playback requires a private compatible interactive terminal");
     }
   }
 
@@ -194,7 +252,9 @@ final class QuestTimelineConsole {
       throw new IllegalArgumentException("Unsupported single cinematic");
     }
     var cue = timeline.subtitles().getFirst();
-    if (cue.startMs() != 0 || cue.endMs() != 4000 || !safeTerminalText(cue.speaker())
+    if (cue.startMs() != 0
+        || cue.endMs() != 4000
+        || !safeTerminalText(cue.speaker())
         || !safeTerminalText(cue.text())) {
       throw new IllegalArgumentException("Unsupported cue timing or terminal text");
     }
@@ -216,8 +276,11 @@ final class QuestTimelineConsole {
     try {
       runtime.removeShutdownHook(cleanup);
     } catch (IllegalStateException shuttingDown) {
-      System.getLogger(QuestTimelineConsole.class.getName()).log(
-          System.Logger.Level.DEBUG, "Quest display cleanup is already scheduled during JVM shutdown", shuttingDown);
+      System.getLogger(QuestTimelineConsole.class.getName())
+          .log(
+              System.Logger.Level.DEBUG,
+              "Quest display cleanup is already scheduled during JVM shutdown",
+              shuttingDown);
     }
   }
 

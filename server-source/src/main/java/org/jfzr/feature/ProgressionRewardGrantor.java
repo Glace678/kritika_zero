@@ -61,14 +61,16 @@ public final class ProgressionRewardGrantor {
     if (characterId <= 0 || targetLevel < 1 || targetLevel > 100) {
       throw new IllegalArgumentException("Invalid level reward request");
     }
-    return inTransaction(db, conn -> {
-      int curLevel = readCharacterLevel(conn, characterId);
-      if (targetLevel > curLevel) {
-        throw new IllegalArgumentException("Character level too low: " + curLevel);
-      }
-      RewardBundle bundle = resolveLevelReward(conn, targetLevel);
-      return commitClaim(conn, characterId, SCOPE_LEVEL_UP, "lv_" + targetLevel, bundle);
-    });
+    return inTransaction(
+        db,
+        conn -> {
+          int curLevel = readCharacterLevel(conn, characterId);
+          if (targetLevel > curLevel) {
+            throw new IllegalArgumentException("Character level too low: " + curLevel);
+          }
+          RewardBundle bundle = resolveLevelReward(conn, targetLevel);
+          return commitClaim(conn, characterId, SCOPE_LEVEL_UP, "lv_" + targetLevel, bundle);
+        });
   }
 
   public static GrantResult grantDailyLevelUpReward(Database db, long characterId, String dayKey)
@@ -76,51 +78,63 @@ public final class ProgressionRewardGrantor {
     if (characterId <= 0 || dayKey == null || dayKey.isBlank()) {
       throw new IllegalArgumentException("Invalid daily level reward request");
     }
-    return inTransaction(db, conn -> {
-      int curLevel = readCharacterLevel(conn, characterId);
-      RewardBundle bundle = new RewardBundle(500L + curLevel * 50L, firstExistingItem(conn, "Event_Bind_EnhanceStone", 1));
-      return commitClaim(conn, characterId, SCOPE_LEVEL_DAILY, dayKey.trim(), bundle);
-    });
+    return inTransaction(
+        db,
+        conn -> {
+          int curLevel = readCharacterLevel(conn, characterId);
+          RewardBundle bundle =
+              new RewardBundle(
+                  500L + curLevel * 50L, firstExistingItem(conn, "Event_Bind_EnhanceStone", 1));
+          return commitClaim(conn, characterId, SCOPE_LEVEL_DAILY, dayKey.trim(), bundle);
+        });
   }
 
-  public static GrantResult grantLevelPointReward(Database db, long characterId, int milestonePoints)
-      throws Exception {
+  public static GrantResult grantLevelPointReward(
+      Database db, long characterId, int milestonePoints) throws Exception {
     if (characterId <= 0 || milestonePoints < 1) {
       throw new IllegalArgumentException("Invalid level point milestone");
     }
-    return inTransaction(db, conn -> {
-      readCharacterLevel(conn, characterId);
-      int stones = Math.max(1, Math.min(10, milestonePoints / 10));
-      RewardBundle bundle = new RewardBundle(milestonePoints * 20L, firstExistingItem(conn, "Event_Bind_EnhanceStone", stones));
-      return commitClaim(conn, characterId, SCOPE_LEVEL_POINT, "pt_" + milestonePoints, bundle);
-    });
+    return inTransaction(
+        db,
+        conn -> {
+          readCharacterLevel(conn, characterId);
+          int stones = Math.max(1, Math.min(10, milestonePoints / 10));
+          RewardBundle bundle =
+              new RewardBundle(
+                  milestonePoints * 20L,
+                  firstExistingItem(conn, "Event_Bind_EnhanceStone", stones));
+          return commitClaim(conn, characterId, SCOPE_LEVEL_POINT, "pt_" + milestonePoints, bundle);
+        });
   }
 
-  public static GrantResult grantBattlePassReward(Database db, long characterId, int grade, int step)
-      throws Exception {
+  public static GrantResult grantBattlePassReward(
+      Database db, long characterId, int grade, int step) throws Exception {
     if (characterId <= 0 || grade < 1 || step < 1) {
       throw new IllegalArgumentException("Invalid battle-pass reward request");
     }
     return inTransaction(db, conn -> grantBattlePassReward(conn, characterId, grade, step));
   }
 
-  public static GrantResult grantBattlePassReward(Connection conn, long characterId, int grade, int step)
-      throws Exception {
+  public static GrantResult grantBattlePassReward(
+      Connection conn, long characterId, int grade, int step) throws Exception {
     if (characterId <= 0 || grade < 1 || step < 1) {
       throw new IllegalArgumentException("Invalid battle-pass reward request");
     }
     ensureSchema(conn);
     long gold = (long) grade * 1000L + (long) step * 250L;
     int stones = Math.max(1, Math.min(5, grade + (step / 5)));
-    RewardBundle bundle = new RewardBundle(gold, firstExistingItem(conn, "Event_Bind_EnhanceStone", stones));
+    RewardBundle bundle =
+        new RewardBundle(gold, firstExistingItem(conn, "Event_Bind_EnhanceStone", stones));
     return commitClaim(conn, characterId, SCOPE_BATTLE_PASS, "g" + grade + "_s" + step, bundle);
   }
 
-  public static List<Integer> claimedLevelRewards(Database db, long characterId) throws SQLException {
+  public static List<Integer> claimedLevelRewards(Database db, long characterId)
+      throws SQLException {
     try (Connection conn = db.open()) {
       ensureSchema(conn);
       List<Integer> out = new ArrayList<>();
-      String sql = "SELECT reward_key FROM progression_reward_claim WHERE character_id=? AND reward_scope=? ORDER BY reward_key";
+      String sql =
+          "SELECT reward_key FROM progression_reward_claim WHERE character_id=? AND reward_scope=? ORDER BY reward_key";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setLong(1, characterId);
         ps.setString(2, SCOPE_LEVEL_UP);
@@ -142,7 +156,8 @@ public final class ProgressionRewardGrantor {
       throws SQLException {
     try (Connection conn = db.open()) {
       ensureSchema(conn);
-      String sql = "SELECT 1 FROM progression_reward_claim WHERE character_id=? AND reward_scope=? AND reward_key=?";
+      String sql =
+          "SELECT 1 FROM progression_reward_claim WHERE character_id=? AND reward_scope=? AND reward_key=?";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setLong(1, characterId);
         ps.setString(2, scope);
@@ -206,7 +221,8 @@ public final class ProgressionRewardGrantor {
     return new GrantResult(true, bundle.gold(), newGold, List.copyOf(granted), scope, key);
   }
 
-  private static RewardBundle resolveLevelReward(Connection conn, int targetLevel) throws SQLException {
+  private static RewardBundle resolveLevelReward(Connection conn, int targetLevel)
+      throws SQLException {
     Map<String, Integer> items = new LinkedHashMap<>();
     if (tableExists(conn, "LevelUpItemRewardInfo") && tableExists(conn, "DailyRewardInfo")) {
       String sql =
@@ -227,7 +243,8 @@ public final class ProgressionRewardGrantor {
       }
     }
     if (items.isEmpty()) {
-      items.putAll(firstExistingItem(conn, "Event_Bind_EnhanceStone", Math.max(1, targetLevel / 10)));
+      items.putAll(
+          firstExistingItem(conn, "Event_Bind_EnhanceStone", Math.max(1, targetLevel / 10)));
     }
     long gold = 1000L * targetLevel;
     return new RewardBundle(gold, items);
@@ -273,7 +290,8 @@ public final class ProgressionRewardGrantor {
     if (next < 0L || next > Integer.MAX_VALUE) {
       throw new IllegalArgumentException("Gold overflow during reward grant");
     }
-    try (PreparedStatement ps = conn.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
+    try (PreparedStatement ps =
+        conn.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
       ps.setLong(1, next);
       ps.setLong(2, owner);
       if (ps.executeUpdate() != 1) {

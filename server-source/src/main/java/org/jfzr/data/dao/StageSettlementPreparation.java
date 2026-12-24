@@ -10,18 +10,27 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 
 final class StageSettlementPreparation {
-  static StageSettlementDao.Run prepare(StageSettlementDao owner,
+  static StageSettlementDao.Run prepare(
+      StageSettlementDao owner,
       long prepareId,
       String prepareKey,
       String inputPrepareKey,
       String localPrepareKey,
       String prepareKey2,
       int prepareIndex) {
-    return prepare(owner,
-        prepareId, prepareKey, inputPrepareKey, localPrepareKey, prepareKey2, prepareIndex, null);
+    return prepare(
+        owner,
+        prepareId,
+        prepareKey,
+        inputPrepareKey,
+        localPrepareKey,
+        prepareKey2,
+        prepareIndex,
+        null);
   }
 
-  static StageSettlementDao.Run prepare(StageSettlementDao owner,
+  static StageSettlementDao.Run prepare(
+      StageSettlementDao owner,
       long prepareId,
       String prepareKey,
       String inputPrepareKey,
@@ -39,9 +48,11 @@ final class StageSettlementPreparation {
       statement.execute("BEGIN IMMEDIATE");
 
       try {
-        StageSettlementDao.Run currentRun = StageSettlementHistory.load(connection, prepareId, prepareKey);
+        StageSettlementDao.Run currentRun =
+            StageSettlementHistory.load(connection, prepareId, prepareKey);
         if (currentRun == null) {
-          prepareNewSettlement(owner,
+          prepareNewSettlement(
+              owner,
               connection,
               prepareId,
               prepareKey,
@@ -50,7 +61,8 @@ final class StageSettlementPreparation {
               prepareKey2,
               prepareIndex,
               stats);
-          StageSettlementDao.Run localRun = StageSettlementHistory.load(connection, prepareId, prepareKey);
+          StageSettlementDao.Run localRun =
+              StageSettlementHistory.load(connection, prepareId, prepareKey);
           statement.execute("COMMIT");
           return localRun;
 
@@ -89,8 +101,8 @@ final class StageSettlementPreparation {
     return bridge;
   }
 
-  static StageSettlementDao.SettlementStage readSettlementStage(Connection connection, String inputPrepareKey)
-      throws java.sql.SQLException {
+  static StageSettlementDao.SettlementStage readSettlementStage(
+      Connection connection, String inputPrepareKey) throws java.sql.SQLException {
     try (PreparedStatement findStageInfo =
         connection.prepareStatement(
             "SELECT StageClearRewardRule_Id,StageClearRewardRule_EquipableItemLevelRange,Level,StageClearRewardRule_VipAdditionalRewardId FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
@@ -137,7 +149,8 @@ final class StageSettlementPreparation {
     }
   }
 
-  static void saveSoloRunPerformance(StageSettlementDao owner,
+  static void saveSoloRunPerformance(
+      StageSettlementDao owner,
       Connection connection,
       long prepareId,
       String prepareKey,
@@ -159,7 +172,8 @@ final class StageSettlementPreparation {
     }
   }
 
-  static void prepareNewSettlement(StageSettlementDao owner,
+  static void prepareNewSettlement(
+      StageSettlementDao owner,
       Connection connection,
       long prepareId,
       String prepareKey,
@@ -180,7 +194,8 @@ final class StageSettlementPreparation {
     currentText = stage.vipRule();
 
     StageSettlementDao.SettlementRules rules =
-        chooseSettlementRules(owner,
+        chooseSettlementRules(
+            owner,
             connection,
             prepareId,
             inputPrepareKey,
@@ -206,7 +221,8 @@ final class StageSettlementPreparation {
         prepareIndex);
 
     saveSoloRunPerformance(owner, connection, prepareId, prepareKey, stats);
-    StageRewardCardDraws.drawSettlementCards(owner,
+    StageRewardCardDraws.drawSettlementCards(
+        owner,
         connection,
         prepareId,
         prepareKey,
@@ -222,7 +238,8 @@ final class StageSettlementPreparation {
         text);
   }
 
-  static StageSettlementDao.SettlementRules chooseSettlementRules(StageSettlementDao owner,
+  static StageSettlementDao.SettlementRules chooseSettlementRules(
+      StageSettlementDao owner,
       Connection connection,
       long prepareId,
       String inputPrepareKey,
@@ -231,12 +248,14 @@ final class StageSettlementPreparation {
       String localText,
       String currentText)
       throws Exception {
-    QuestRulesDao.Value currentValue = StageSettlementRules.rule(connection, localText, localPrepareKey, prepareKey2);
+    QuestRulesDao.Value currentValue =
+        StageSettlementRules.rule(connection, localText, localPrepareKey, prepareKey2);
     QuestRulesDao.Value localValue = currentValue;
     boolean currentMember = StageSettlementRules.member(owner, connection, prepareId);
     int localNumber =
         Integer.parseInt(
-            StageSettlementRules.policy(connection, currentMember ? "membership_reward_count" : "normal_reward_count"));
+            StageSettlementRules.policy(
+                connection, currentMember ? "membership_reward_count" : "normal_reward_count"));
     if (!(localNumber >= 1 && localNumber <= 16)) {
       throw new IllegalArgumentException("Invalid settlement reward count policy");
     }
@@ -253,6 +272,7 @@ final class StageSettlementPreparation {
               localText);
     }
 
-    return new StageSettlementDao.SettlementRules(currentValue, localValue, currentMember, localNumber);
+    return new StageSettlementDao.SettlementRules(
+        currentValue, localValue, currentMember, localNumber);
   }
 }

@@ -10,9 +10,20 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.session.Session;
-import static org.jfzr.protocol.StageCombatState.log;
+import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageCombatWire {
+  /** Read once when the room class starts, not on the first hit or UI repaint. */
+  record Output(boolean enabled, boolean showUi, HpFormat health, boolean projectileHit) {
+    static Output configured() {
+      return new Output(
+          !"false".equalsIgnoreCase(System.getProperty("jfzr.combat", "true")),
+          !"false".equalsIgnoreCase(System.getProperty("jfzr.combatShowUi", "true")),
+          HpFormat.configured(),
+          Boolean.parseBoolean(System.getProperty("jfzr.combat.emitProjectileHit", "true")));
+    }
+  }
+
   record HpFormat(long infoHash, boolean integer) {
     static HpFormat configured() {
       long infoHash = Long.parseLong(System.getProperty("jfzr.combatChangeHpInfoHash", "-1"));
@@ -77,7 +88,7 @@ final class StageCombatWire {
       int actorSerial, double health, boolean updateFlag, boolean showUi, int sourceSerial) {
     PacketWriter packetWriter = new PacketWriter();
     packetWriter.u32((long) actorSerial & 4294967295L);
-    if (StageCombatState.HP_WIRE.integer()) {
+    if (StageCombatState.OUTPUT.health().integer()) {
       // Integer clients must not see a death before the authoritative HP/death transition.
       packetWriter.u64(health > 0.0 ? Math.max(1L, (long) health) : 0L);
     } else {
@@ -88,7 +99,7 @@ final class StageCombatWire {
     packetWriter.u8(showUi ? 1 : 0);
     packetWriter.u32((long) sourceSerial & 4294967295L);
     if (sourceSerial != 0) {
-      packetWriter.u32(StageCombatState.HP_WIRE.infoHash() < 0L ? 0L : StageCombatState.HP_WIRE.infoHash());
+      packetWriter.u32(StageCombatState.OUTPUT.health().infoHash() < 0L ? 0L : StageCombatState.OUTPUT.health().infoHash());
     }
 
     return packetWriter.toByteArray();

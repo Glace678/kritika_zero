@@ -37,7 +37,8 @@ final class MonsterCategoryDrops {
         log.warn("[monster-loot] missing category drop definition: {}", categoryId);
         continue;
       }
-      rollSingleCategory(owner, connection, categoryId, category, items, stageId, stageLevel, npcDef);
+      rollSingleCategory(
+          owner, connection, categoryId, category, items, stageId, stageLevel, npcDef);
     }
   }
 
@@ -60,7 +61,8 @@ final class MonsterCategoryDrops {
       return;
     }
     List<QuestRulesDao.Value> dropInfos = category.child("DropInfos").children();
-    double goldProb = Math.max(0.0, parseLooseNumber(category.child("Gold").value("Probability"), 0.0));
+    double goldProb =
+        Math.max(0.0, parseLooseNumber(category.child("Gold").value("Probability"), 0.0));
     List<Double> weights = new ArrayList<>();
     weights.add(goldProb);
     for (QuestRulesDao.Value info : dropInfos) {
@@ -72,7 +74,17 @@ final class MonsterCategoryDrops {
       if (pick < 0) {
         return;
       }
-      applyCategoryPick(owner, connection, categoryId, category, dropInfos, pick, items, stageId, stageLevel, npcDef);
+      applyCategoryPick(
+          owner,
+          connection,
+          categoryId,
+          category,
+          dropInfos,
+          pick,
+          items,
+          stageId,
+          stageLevel,
+          npcDef);
     }
   }
 
@@ -91,7 +103,9 @@ final class MonsterCategoryDrops {
     if (pick == 0) {
       int goldDrops = betweenRange(owner.random, category.child("Gold").value("DropCount"), 0);
       for (int i = 0; i < goldDrops; i++) {
-        items.add(MonsterLootEquipment.gold(owner, connection, category.child("Gold"), stageLevel, npcDef));
+        items.add(
+            MonsterLootEquipment.gold(
+                owner, connection, category.child("Gold"), stageLevel, npcDef));
       }
       return;
     }
@@ -125,7 +139,8 @@ final class MonsterCategoryDrops {
     if (enhanceId == null || enhanceId.isBlank() || "Gold".equals(item.id())) {
       return item;
     }
-    if (!tableExists(connection, "RandomEnhanceInfo") || !tableExists(connection, "EnhanceProbability")) {
+    if (!tableExists(connection, "RandomEnhanceInfo")
+        || !tableExists(connection, "EnhanceProbability")) {
       return item;
     }
     return MonsterLootEquipment.enhance(owner, connection, item, enhanceId);
@@ -138,7 +153,8 @@ final class MonsterCategoryDrops {
     }
     if (tableExists(connection, "monster_loot_category")) {
       QuestRulesDao.Value xml =
-          MonsterLootEquipment.definition(connection, "monster_loot_category", "category_id", categoryId);
+          MonsterLootEquipment.definition(
+              connection, "monster_loot_category", "category_id", categoryId);
       if (!xml.empty()) {
         return xml;
       }
@@ -146,8 +162,8 @@ final class MonsterCategoryDrops {
     return loadCategoryFromSdbTables(connection, categoryId);
   }
 
-  private static QuestRulesDao.Value loadCategoryFromSdbTables(Connection connection, String categoryId)
-      throws Exception {
+  private static QuestRulesDao.Value loadCategoryFromSdbTables(
+      Connection connection, String categoryId) throws Exception {
     if (!tableExists(connection, "CategoryDropInfo")) {
       return QuestRulesDao.EMPTY;
     }
@@ -164,20 +180,26 @@ final class MonsterCategoryDrops {
         List<QuestRulesDao.Value> dropInfos = loadCategoryDropItems(connection, rowId);
         List<QuestRulesDao.Value> children = new ArrayList<>();
         children.add(scalar("Id", categoryId));
-        children.add(scalar("RandomEnhanceInfoId", Objects.requireNonNullElse(rs.getString(2), "")));
+        children.add(
+            scalar("RandomEnhanceInfoId", Objects.requireNonNullElse(rs.getString(2), "")));
         children.add(scalar("DropCount", Objects.requireNonNullElse(rs.getString(3), "0")));
         children.add(scalar("DropProbability", Objects.requireNonNullElse(rs.getString(4), "0")));
-        children.add(new QuestRulesDao.Value("Gold", "", "", List.of(
-            scalar("DropCount", Objects.requireNonNullElse(rs.getString(5), "(0,0)")),
-            scalar("Probability", Objects.requireNonNullElse(rs.getString(6), "0")))));
+        children.add(
+            new QuestRulesDao.Value(
+                "Gold",
+                "",
+                "",
+                List.of(
+                    scalar("DropCount", Objects.requireNonNullElse(rs.getString(5), "(0,0)")),
+                    scalar("Probability", Objects.requireNonNullElse(rs.getString(6), "0")))));
         children.add(new QuestRulesDao.Value("DropInfos", "Array", "", dropInfos));
         return new QuestRulesDao.Value("item", "Apple::Sdb::CategoryDropInfo", "", children);
       }
     }
   }
 
-  private static List<QuestRulesDao.Value> loadCategoryDropItems(Connection connection, String parentRowId)
-      throws Exception {
+  private static List<QuestRulesDao.Value> loadCategoryDropItems(
+      Connection connection, String parentRowId) throws Exception {
     if (!tableExists(connection, "DropItemInfo")) {
       return List.of();
     }
@@ -198,15 +220,20 @@ final class MonsterCategoryDrops {
   }
 
   private static QuestRulesDao.Value buildDropItemNode(ResultSet rs) throws Exception {
-    List<QuestRulesDao.Value> cond = List.of(
-        scalar("StageIds", Objects.requireNonNullElse(rs.getString(3), "")),
-        scalar("StageLevelRange", Objects.requireNonNullElse(rs.getString(4), "")));
-    return new QuestRulesDao.Value("item", "Apple::Sdb::ItemDropRuleInfo::DropItemInfo", "", List.of(
-        scalar("Id", Objects.requireNonNullElse(rs.getString(1), "")),
-        scalar("Probability", Objects.requireNonNullElse(rs.getString(2), "0")),
-        new QuestRulesDao.Value("DropCondition", "", "", cond),
-        scalar("DropCount", Objects.requireNonNullElse(rs.getString(5), "")),
-        scalar("RandomEnhanceInfoId", Objects.requireNonNullElse(rs.getString(6), ""))));
+    List<QuestRulesDao.Value> cond =
+        List.of(
+            scalar("StageIds", Objects.requireNonNullElse(rs.getString(3), "")),
+            scalar("StageLevelRange", Objects.requireNonNullElse(rs.getString(4), "")));
+    return new QuestRulesDao.Value(
+        "item",
+        "Apple::Sdb::ItemDropRuleInfo::DropItemInfo",
+        "",
+        List.of(
+            scalar("Id", Objects.requireNonNullElse(rs.getString(1), "")),
+            scalar("Probability", Objects.requireNonNullElse(rs.getString(2), "0")),
+            new QuestRulesDao.Value("DropCondition", "", "", cond),
+            scalar("DropCount", Objects.requireNonNullElse(rs.getString(5), "")),
+            scalar("RandomEnhanceInfoId", Objects.requireNonNullElse(rs.getString(6), ""))));
   }
 
   private static QuestRulesDao.Value scalar(String name, String text) {

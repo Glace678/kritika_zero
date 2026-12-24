@@ -9,7 +9,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.session.Session;
-import static org.jfzr.protocol.StageCombatState.log;
+import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageMonsterRoster {
   private final StageCombatState room;

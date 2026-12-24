@@ -17,14 +17,15 @@ import org.jfzr.world.quest.QuestNpcScope;
 import org.jfzr.world.quest.QuestSummonRequirement;
 
 final class QuestCollectionProgress {
-  static boolean ready(
-      Connection inputConnection, long readyId, QuestRulesDao.Rule inputRule) throws Exception {
+  static boolean ready(Connection inputConnection, long readyId, QuestRulesDao.Rule inputRule)
+      throws Exception {
     if (QuestSummonRequirement.unresolved(inputRule)
         || !QuestNpcScope.problem(inputConnection, readyId, inputRule).isEmpty()) {
       return false;
     }
     List entries = inputRule.complete().child("Classes").strings();
-    if (!entries.isEmpty() && !entries.contains(QuestEligibilityRules.role(inputConnection, readyId).classCode())) {
+    if (!entries.isEmpty()
+        && !entries.contains(QuestEligibilityRules.role(inputConnection, readyId).classCode())) {
       return false;
     }
     if (QuestEligibilityRules.number(
@@ -73,7 +74,8 @@ final class QuestCollectionProgress {
 
     for (QuestRulesDao.Value localValue :
         inputRule.complete().child("StageConditions").children()) {
-      if (!QuestStageObjectives.chainCounterCompleted(inputConnection, readyId, inputRule.id(), localValue)) {
+      if (!QuestStageObjectives.chainCounterCompleted(
+          inputConnection, readyId, inputRule.id(), localValue)) {
         return false;
       }
       for (QuestRulesDao.Value value2 : localValue.child("value").children()) {

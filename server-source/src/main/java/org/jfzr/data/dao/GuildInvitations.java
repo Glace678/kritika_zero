@@ -10,8 +10,12 @@ import java.sql.ResultSet;
 import java.util.List;
 
 final class GuildInvitations {
-  static GuildDao.Change invite(GuildDao owner,
-      long inviteId, String inviteKey, String inputInviteKey, String localInviteKey) {
+  static GuildDao.Change invite(
+      GuildDao owner,
+      long inviteId,
+      String inviteKey,
+      String inputInviteKey,
+      String localInviteKey) {
     return owner.transaction(
         connection -> {
           GuildDao.Guild currentGuild = GuildDirectory.current(connection, inviteId);
@@ -48,7 +52,8 @@ final class GuildInvitations {
             return new GuildDao.Change(5, currentGuild, identifier, false);
           }
 
-          if (GuildMembership.count(connection, "guild_member", currentGuild.oid()) >= currentGuild.capacity()) {
+          if (GuildMembership.count(connection, "guild_member", currentGuild.oid())
+              >= currentGuild.capacity()) {
             return new GuildDao.Change(8, currentGuild, identifier, false);
           }
           try (PreparedStatement insertGuildInvitation =
@@ -65,7 +70,8 @@ final class GuildInvitations {
         });
   }
 
-  static GuildDao.Change acceptInvite(GuildDao owner,
+  static GuildDao.Change acceptInvite(
+      GuildDao owner,
       long acceptInviteId,
       String acceptInviteKey,
       long inputAcceptInviteId,
@@ -75,7 +81,8 @@ final class GuildInvitations {
       boolean enabled) {
     return owner.transaction(
         connection -> {
-          GuildDao.Guild currentGuild = GuildDirectory.find(connection, inputAcceptInviteId, acceptInviteKey);
+          GuildDao.Guild currentGuild =
+              GuildDirectory.find(connection, inputAcceptInviteId, acceptInviteKey);
           if (currentGuild != null
               && !currentGuild.novice()
               && currentGuild.id().equals(acceptInviteKey)) {
@@ -89,7 +96,8 @@ final class GuildInvitations {
                 if (!rows.next()
                     || !rows.getString(1).equals(localAcceptInviteKey)
                     || !rows.getString(3).equals(inputAcceptInviteKey)
-                    || GuildDirectory.identity(connection, rows.getLong(2)) != localAcceptInviteId) {
+                    || GuildDirectory.identity(connection, rows.getLong(2))
+                        != localAcceptInviteId) {
                   return new GuildDao.Change(5, currentGuild, acceptInviteId, false);
                 }
               }
@@ -99,7 +107,8 @@ final class GuildInvitations {
               return new GuildDao.Change(3, currentGuild, acceptInviteId, false);
             }
             if (enabled
-                && GuildMembership.count(connection, "guild_member", currentGuild.oid()) >= currentGuild.capacity()) {
+                && GuildMembership.count(connection, "guild_member", currentGuild.oid())
+                    >= currentGuild.capacity()) {
               return new GuildDao.Change(6, currentGuild, acceptInviteId, false);
             }
             if (enabled) {
@@ -120,8 +129,8 @@ final class GuildInvitations {
         });
   }
 
-  static boolean matchesInviterName(
-      Connection connection, long inviteId, String inputInviteKey) throws java.sql.SQLException {
+  static boolean matchesInviterName(Connection connection, long inviteId, String inputInviteKey)
+      throws java.sql.SQLException {
     try (PreparedStatement currentFindGameCharacter =
         connection.prepareStatement("SELECT name FROM game_character WHERE id=?")) {
       currentFindGameCharacter.setLong(1, inviteId);

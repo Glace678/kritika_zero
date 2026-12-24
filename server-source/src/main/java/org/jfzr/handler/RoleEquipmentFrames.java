@@ -37,14 +37,19 @@ final class RoleEquipmentFrames {
     }
   }
 
-  static boolean sendSetEquipment(GameHandler game,
-      Session clientSession, CharacterDao.Character character, String unusedReason) {
+  static boolean sendSetEquipment(
+      GameHandler game,
+      Session clientSession,
+      CharacterDao.Character character,
+      String unusedReason) {
     if (character == null) {
       return false;
     } else {
       clientSession.equipmentSnapshot(game.ctx.equipment().snapshot(character.id()));
-      StagePresentationFrames.sendCapturedPacket(game,
-          clientSession, new ServerFrameCatalog(game.ctx).equipment(clientSession, character));
+      StagePresentationFrames.sendCapturedPacket(
+          game,
+          clientSession,
+          new ServerFrameCatalog(game.ctx).equipment(clientSession, character));
       return true;
     }
   }
@@ -132,7 +137,8 @@ final class RoleEquipmentFrames {
     }
   }
 
-  static void refreshVisibleRole(GameHandler game, Session clientSession, CharacterDao.Character currentCharacter) {
+  static void refreshVisibleRole(
+      GameHandler game, Session clientSession, CharacterDao.Character currentCharacter) {
     String knownRevision = clientSession.equipmentListRevisions().get(currentCharacter.id());
     if (knownRevision != null) {
       EquipmentSnapshot equipmentSnapshot = game.ctx.equipment().snapshot(currentCharacter.id());
@@ -159,7 +165,8 @@ final class RoleEquipmentFrames {
     }
   }
 
-  static void sendSkillSlotFrame(GameHandler game, Session clientSession, long sendSkillSlotFrameId) {
+  static void sendSkillSlotFrame(
+      GameHandler game, Session clientSession, long sendSkillSlotFrameId) {
     CharacterDao.Character currentCharacter = game.ctx.characters().findById(sendSkillSlotFrameId);
     if (currentCharacter != null) {
       RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(game.ctx);
@@ -212,13 +219,10 @@ final class RoleEquipmentFrames {
     }
   }
 
-  static void sendTransferSkillLevels(GameHandler game,
-      Session clientSession,
-      CharacterDao.Character character,
-      String classCode) {
+  static void sendTransferSkillLevels(
+      GameHandler game, Session clientSession, CharacterDao.Character character, String classCode) {
     if (character != null && classCode != null) {
-      List skillIds =
-          game.ctx.classSkills().transferSkillIds(character.id(), classCode);
+      List skillIds = game.ctx.classSkills().transferSkillIds(character.id(), classCode);
       if (skillIds.isEmpty()) {
         log.info(
             "[Game]   0x1AA5"
@@ -229,8 +233,10 @@ final class RoleEquipmentFrames {
 
         for (String skillId : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (skillIds)) {
           byte[] skillLevel =
-              ActorInventoryNativeCodec.skillLevel(skillId, 1, clientSession.playerSerial(), 0, false);
-          StagePresentationFrames.sendCapturedPacket(game, clientSession, new Packet(6821, skillLevel));
+              ActorInventoryNativeCodec.skillLevel(
+                  skillId, 1, clientSession.playerSerial(), 0, false);
+          StagePresentationFrames.sendCapturedPacket(
+              game, clientSession, new Packet(6821, skillLevel));
           sentCount++;
         }
 

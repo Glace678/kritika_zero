@@ -84,8 +84,16 @@ final class P12CashShop {
     }
     if (opcode == OP_CASHSHOP_EXPAND_SOUL) {
       return purchaseProgressionEntitlement(
-          stateDao, characterId, opcode, "soul_capacity_expand", "soul_capacity_delta", 8,
-          "SoulCapacity", 16, "soul_capacity", overrides);
+          stateDao,
+          characterId,
+          opcode,
+          "soul_capacity_expand",
+          "soul_capacity_delta",
+          8,
+          "SoulCapacity",
+          16,
+          "soul_capacity",
+          overrides);
     }
     if (opcode == OP_CASHSHOP_BUY_BATTLE_PASS) {
       long productId = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
@@ -102,7 +110,8 @@ final class P12CashShop {
       Map<String, Object> overrides) {
     if (opcode == OP_CASHSHOP_ADD_PLAYER_SLOT) {
       P12EntitlementTransactions.EntitlementPurchase purchased =
-          P12EntitlementTransactions.purchaseEntitlementAtomic(stateDao, characterId, opcode, 0L, "premium_player_slot", 0L, null, 0);
+          P12EntitlementTransactions.purchaseEntitlementAtomic(
+              stateDao, characterId, opcode, 0L, "premium_player_slot", 0L, null, 0);
       if (purchased == null) {
         overrides.put("Result", 1);
         return true;
@@ -112,8 +121,16 @@ final class P12CashShop {
     }
     if (opcode == OP_CASHSHOP_EXPAND_AVATAR_QS) {
       return purchaseProgressionEntitlement(
-          stateDao, characterId, opcode, "avatar_quickslot_expand", "avatar_quickslot_capacity", 8,
-          "Capacity", 0, null, overrides);
+          stateDao,
+          characterId,
+          opcode,
+          "avatar_quickslot_expand",
+          "avatar_quickslot_capacity",
+          8,
+          "Capacity",
+          0,
+          null,
+          overrides);
     }
     if (opcode == OP_CASHSHOP_VIP_BOOST
         || opcode == OP_CASHSHOP_PERIOD_PKG
@@ -123,7 +140,8 @@ final class P12CashShop {
       String key = "entitlement_" + Integer.toHexString(opcode);
       long expiresAt = System.currentTimeMillis() + THIRTY_DAYS_MS;
       P12EntitlementTransactions.EntitlementPurchase purchased =
-          P12EntitlementTransactions.purchaseEntitlementAtomic(stateDao, characterId, opcode, 0L, key, expiresAt, null, 0);
+          P12EntitlementTransactions.purchaseEntitlementAtomic(
+              stateDao, characterId, opcode, 0L, key, expiresAt, null, 0);
       overrides.put("Result", purchased == null ? 1 : 0);
       return true;
     }
@@ -158,8 +176,14 @@ final class P12CashShop {
     }
     P12EntitlementTransactions.EntitlementPurchase purchased =
         P12EntitlementTransactions.purchaseEntitlementAtomic(
-            stateDao, characterId, OP_CASHSHOP_BUY_BATTLE_PASS, productId,
-            "battle_pass:" + productId, 0L, null, 0);
+            stateDao,
+            characterId,
+            OP_CASHSHOP_BUY_BATTLE_PASS,
+            productId,
+            "battle_pass:" + productId,
+            0L,
+            null,
+            0);
     if (purchased == null) {
       overrides.put("Result", 1);
       overrides.put("OidProduct", 0);
@@ -188,7 +212,10 @@ final class P12CashShop {
       overrides.put("Result", 1);
       return true;
     }
-    int finalVal = baseValue > 0 ? baseValue + purchased.progressedValue() : Math.max(delta, purchased.progressedValue());
+    int finalVal =
+        baseValue > 0
+            ? baseValue + purchased.progressedValue()
+            : Math.max(delta, purchased.progressedValue());
     if (prefKey != null) {
       stateDao.putPreference(characterId, prefKey, Integer.toString(finalVal));
     }

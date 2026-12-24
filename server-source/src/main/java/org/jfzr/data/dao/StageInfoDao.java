@@ -34,10 +34,12 @@ public final class StageInfoDao {
   private final StageRuleQueries rules;
   private final StageStartPositions starts;
   private final StageSpawnQueries spawns;
+
   private record SectorScope(String stage, String sector) {}
 
   private final Map<SectorScope, StageActionCatalog> actions = new ConcurrentHashMap<>();
-  private final Map<SectorScope, List<SdbSectorReader.Pop>> initialLayouts = new ConcurrentHashMap<>();
+  private final Map<SectorScope, List<SdbSectorReader.Pop>> initialLayouts =
+      new ConcurrentHashMap<>();
   private volatile StageExplorationGuard.RouteBook exploration;
 
   public String stageByRowId(long inputDb) {
@@ -67,20 +69,28 @@ public final class StageInfoDao {
       return;
     }
     try {
-      var navigation = ExpandedExplorationNav.load(Path.of(layout),
-          System.getProperty("jfzr.p14.exploration.layoutSha256", ""),
-          System.getProperty("jfzr.p14.exploration.sourceSha256", ""));
-      var scope = new StageExplorationGuard.Scope(System.getProperty("jfzr.p14.exploration.map", ""),
-          System.getProperty("jfzr.p14.exploration.stageSha256", ""),
-          Double.parseDouble(System.getProperty("jfzr.p14.exploration.millimetresPerUnit", "")));
-      float[] start = StageStartPositions.explorationSpawn(readOnly, navigation.stage(), navigation.sector(), scope.map());
+      var navigation =
+          ExpandedExplorationNav.load(
+              Path.of(layout),
+              System.getProperty("jfzr.p14.exploration.layoutSha256", ""),
+              System.getProperty("jfzr.p14.exploration.sourceSha256", ""));
+      var scope =
+          new StageExplorationGuard.Scope(
+              System.getProperty("jfzr.p14.exploration.map", ""),
+              System.getProperty("jfzr.p14.exploration.stageSha256", ""),
+              Double.parseDouble(
+                  System.getProperty("jfzr.p14.exploration.millimetresPerUnit", "")));
+      float[] start =
+          StageStartPositions.explorationSpawn(
+              readOnly, navigation.stage(), navigation.sector(), scope.map());
       exploration = StageExplorationGuard.review(catalog(), navigation, scope, start);
     } catch (IOException | IllegalArgumentException invalid) {
       throw new IllegalStateException("Exploration layout was not admitted", invalid);
     }
   }
 
-  public List<Integer> explorationRouteFromSpawn(String stage, String sector, String map, double x, double z) {
+  public List<Integer> explorationRouteFromSpawn(
+      String stage, String sector, String map, double x, double z) {
     var reviewed = exploration;
     if (reviewed == null) {
       return List.of();
@@ -89,20 +99,25 @@ public final class StageInfoDao {
   }
 
   public StageActionCatalog scriptedActions(Connection connection, String stage, String sector) {
-    return actions.computeIfAbsent(new SectorScope(stage, sector), scope -> {
-      try {
-        return StageActionCatalog.compileSector(connection, catalog(), scope.stage(), scope.sector());
-      } catch (Exception failure) {
-        throw new IllegalStateException("Cannot verify scripted stage objects: " + stage + "/" + sector, failure);
-      }
-    });
+    return actions.computeIfAbsent(
+        new SectorScope(stage, sector),
+        scope -> {
+          try {
+            return StageActionCatalog.compileSector(
+                connection, catalog(), scope.stage(), scope.sector());
+          } catch (Exception failure) {
+            throw new IllegalStateException(
+                "Cannot verify scripted stage objects: " + stage + "/" + sector, failure);
+          }
+        });
   }
 
   /**
    * 只复用本进程已与 SQLite 静态表逐项比对的有源布阵；不缓存角色、生命、掉落或关卡世代。
    * 配表导入是独立进程操作；重载时新 GameContext 使用新 DAO，不沿用旧布阵。
    */
-  public List<SdbSectorReader.Pop> preparedInitial(Connection connection, String stage, String sector) {
+  public List<SdbSectorReader.Pop> preparedInitial(
+      Connection connection, String stage, String sector) {
     if (Boolean.getBoolean("jfzr.p14.stageSqlFallback")) {
       return verifiedInitial(connection, stage, sector);
     }
@@ -122,7 +137,8 @@ public final class StageInfoDao {
   }
 
   /** 0xF704 只携带序号；数据库场景和客户端序列必须逐一相符，不能在错位时继续生成。 */
-  public List<SdbSectorReader.Pop> verifiedInitial(Connection connection, String stage, String sector) {
+  public List<SdbSectorReader.Pop> verifiedInitial(
+      Connection connection, String stage, String sector) {
     long row = SdbSectorReader.sectorRowId(connection, stage, sector);
     if (row < 0) {
       throw new IllegalArgumentException("Missing stage registration: " + stage + "/" + sector);
@@ -135,7 +151,8 @@ public final class StageInfoDao {
     if (area == null || !area.map().equals(scenePath(connection, row))) {
       throw new IllegalStateException("Scene mismatch: " + stage + "/" + sector);
     }
-    String sql = """
+    String sql =
+        """
         SELECT _ordinal,NpcId,Position,Direction,coalesce(DefaultActionId,''),
                coalesce(LocationId,''),coalesce(nullif(TeamId,''),'NPC')
         FROM PopInfo WHERE _parent_row_id=? AND _parent_table='Sector'
@@ -150,37 +167,52 @@ public final class StageInfoDao {
             String id = stage + "/" + sector + "/" + entry.ordinal();
             throw new IllegalStateException("Initial actor mismatch: " + id);
           }
-          validated.add(new SdbSectorReader.Pop(entry.ordinal(), entry.npc(), entry.sourcePosition(),
-              entry.sourceDirection(), entry.location(), entry.team()));
+          validated.add(
+              new SdbSectorReader.Pop(
+                  entry.ordinal(),
+                  entry.npc(),
+                  entry.sourcePosition(),
+                  entry.sourceDirection(),
+                  entry.location(),
+                  entry.team()));
         }
         if (rows.next()) {
           throw new IllegalStateException("Initial population mismatch: " + stage + "/" + sector);
         }
       }
     } catch (SQLException failure) {
-      throw new IllegalStateException("Cannot verify initial actors: " + stage + "/" + sector, failure);
+      throw new IllegalStateException(
+          "Cannot verify initial actors: " + stage + "/" + sector, failure);
     }
     return List.copyOf(validated);
   }
 
-  private static boolean sameActor(ResultSet rows, StageGraph.Population actor) throws SQLException {
+  private static boolean sameActor(ResultSet rows, StageGraph.Population actor)
+      throws SQLException {
     return Integer.toString(actor.ordinal()).equals(rows.getString(1))
-        && actor.npc().equals(rows.getString(2)) && actor.sourcePosition().equals(rows.getString(3))
-        && actor.sourceDirection().equals(rows.getString(4)) && actor.action().equals(rows.getString(5))
-        && actor.location().equals(rows.getString(6)) && actor.team().equals(rows.getString(7));
+        && actor.npc().equals(rows.getString(2))
+        && actor.sourcePosition().equals(rows.getString(3))
+        && actor.sourceDirection().equals(rows.getString(4))
+        && actor.action().equals(rows.getString(5))
+        && actor.location().equals(rows.getString(6))
+        && actor.team().equals(rows.getString(7));
   }
 
   /** 只生成候选，不消费入场费；调用者还须核验关卡授权、步数解锁和票券事务。 */
   public ParallelMazeRules.Route verifiedMazeBranch(Connection connection, int step, int branch) {
     var maze = catalog().references().maze();
-    if (maze == null || !maze.steps().contains(step) || branch < 0 || branch >= maze.branches().size()) {
+    if (maze == null
+        || !maze.steps().contains(step)
+        || branch < 0
+        || branch >= maze.branches().size()) {
       throw new IllegalArgumentException("Unknown maze step or candidate");
     }
     var source = maze.branches().get(branch);
     var stage = catalog().stage(source.sourceStage());
     var available = new ArrayList<StageGraph.Sector>();
     for (var sector : source.available()) {
-      if (source.excluded().contains(sector) || verifiedInitial(connection, stage.id(), sector).isEmpty()) {
+      if (source.excluded().contains(sector)
+          || verifiedInitial(connection, stage.id(), sector).isEmpty()) {
         throw new IllegalStateException("Unverified maze sector: " + stage.id() + "/" + sector);
       }
       available.add(stage.sectors().get(sector));
@@ -188,21 +220,31 @@ public final class StageInfoDao {
     if (verifiedInitial(connection, stage.id(), source.boss()).isEmpty()) {
       throw new IllegalStateException("Missing maze boss content: " + source.boss());
     }
-    return new ParallelMazeRules.Route(maze, step, stage.id(), available, stage.sectors().get(source.boss()));
+    return new ParallelMazeRules.Route(
+        maze, step, stage.id(), available, stage.sectors().get(source.boss()));
   }
 
   /** 位置来自房间已核实的服务端落点，不从上行取坐标；必须同时命中 XML 与只读 SQL 的内矩形。 */
   public List<WaveSpawner.WaveNpc> verifiedLocation(
-      Connection connection, String stage, String sector, StageGraph.LocationEffect event,
-      double x, double z) throws Exception {
+      Connection connection,
+      String stage,
+      String sector,
+      StageGraph.LocationEffect event,
+      double x,
+      double z)
+      throws Exception {
     var area = catalog().sector(stage, sector);
-    if (area == null || !area.locations().contains(event) || event.monsters() != 0 || !event.contains(x, z)) {
+    if (area == null
+        || !area.locations().contains(event)
+        || event.monsters() != 0
+        || !event.contains(x, z)) {
       return List.of();
     }
     if (!QuestSceneDao.locationsAt(connection, stage, sector, x, z).contains(event.id())) {
       throw new IllegalStateException("Location registration mismatch: " + stage + "/" + sector);
     }
-    String sql = """
+    String sql =
+        """
         SELECT m._ordinal,m.NpcId,m.Position,m.Direction,coalesce(m.DefaultActionId,'')
         FROM CreateMonsterInfo m JOIN SectorSpecificEventInfo e
           ON m._parent_table='SectorSpecificEventInfo' AND CAST(m._parent_row_id AS INTEGER)=e.row_id
@@ -214,7 +256,8 @@ public final class StageInfoDao {
       query.setString(2, event.id());
       try (var rows = query.executeQuery()) {
         for (var actor : event.actors()) {
-          if (!rows.next() || !Integer.toString(actor.ordinal()).equals(rows.getString(1))
+          if (!rows.next()
+              || !Integer.toString(actor.ordinal()).equals(rows.getString(1))
               || !actor.npc().equals(rows.getString(2))
               || !actor.sourcePosition().equals(rows.getString(3))
               || !actor.sourceDirection().equals(rows.getString(4))
@@ -235,7 +278,8 @@ public final class StageInfoDao {
   }
 
   private static String scenePath(Connection connection, long row) {
-    try (var statement = connection.prepareStatement("SELECT SectorPath FROM Sector WHERE row_id=?")) {
+    try (var statement =
+        connection.prepareStatement("SELECT SectorPath FROM Sector WHERE row_id=?")) {
       statement.setLong(1, row);
       try (var result = statement.executeQuery()) {
         return result.next() ? result.getString(1) : null;
@@ -275,12 +319,17 @@ public final class StageInfoDao {
   }
 
   public Destination destination(
-      String destinationKey, String inputDestinationKey, String localDestinationKey,
+      String destinationKey,
+      String inputDestinationKey,
+      String localDestinationKey,
       StageGraph.Endpoint incoming) {
     var stage = catalog().stage(destinationKey);
     if (stage != null) {
-      var target = StagePortals.destination(stage, inputDestinationKey, localDestinationKey, incoming);
-      return target == null ? null : new Destination(target.stage(), target.sector(), target.gate());
+      var target =
+          StagePortals.destination(stage, inputDestinationKey, localDestinationKey, incoming);
+      return target == null
+          ? null
+          : new Destination(target.stage(), target.sector(), target.gate());
     }
     StageInfoDao.Destination currentDestination;
     try (Connection connection = this.db.open();

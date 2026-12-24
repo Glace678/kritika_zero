@@ -9,12 +9,12 @@ import java.util.function.BiConsumer;
 import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.session.Session;
-import static org.jfzr.protocol.StageCombatState.log;
+import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageProjectileContact {
   static int onHitReport(StageCombatState room,
       Session clientSession, byte[] payload, BiConsumer<Integer, byte[]> sendPacket) {
-    if (!StageCombatState.ENABLED) {
+    if (!StageCombatState.OUTPUT.enabled()) {
       log.info(
           "[combat] 0xA6B8"
               + " \u547d\u4e2d\u4e0a\u62a5\uff08\u6218\u6597\u5e94\u7b54\u5df2\u5173\u95ed\uff09len={}",
@@ -288,9 +288,9 @@ final class StageProjectileContact {
       }
 
       byte[] healthReply =
-          StageCombatWire.buildChangeHpResult(targetSerial, remainingHealth, true, StageCombatState.SHOW_UI, attackerSerial);
+          StageCombatWire.buildChangeHpResult(targetSerial, remainingHealth, true, StageCombatState.OUTPUT.showUi(), attackerSerial);
       sendPacket.accept(59254, healthReply);
-      if (StageCombatState.EMIT_PROJECTILE_HIT) {
+      if (StageCombatState.OUTPUT.projectileHit()) {
         Packet hitPacket =
             P12ConditionalS2cCodec.encodeProjectileHit(
                 new P12ConditionalS2cCodec.ProjectileHitData(

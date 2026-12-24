@@ -5,7 +5,7 @@
 package org.jfzr.protocol;
 
 import org.jfzr.session.Session;
-import static org.jfzr.protocol.StageCombatState.log;
+import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageTargetDamage {
   static double damageTarget(StageCombatState room,

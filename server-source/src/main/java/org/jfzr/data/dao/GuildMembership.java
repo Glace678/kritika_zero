@@ -99,7 +99,8 @@ final class GuildMembership {
             }
 
             if (!enabled) {
-              GuildDao.Guild localGuild = GuildDirectory.find(connection, 0L, GuildDirectory.rule(connection, "novice_id"));
+              GuildDao.Guild localGuild =
+                  GuildDirectory.find(connection, 0L, GuildDirectory.rule(connection, "novice_id"));
               if (localGuild == null) {
                 org.slf4j.LoggerFactory.getLogger(GuildDao.class)
                     .warn("Configured novice guild missing; enrollment deferred");
@@ -123,7 +124,8 @@ final class GuildMembership {
         });
   }
 
-  static GuildDao.Change create(GuildDao owner, long createId, String createKey, String inputCreateKey) {
+  static GuildDao.Change create(
+      GuildDao owner, long createId, String createKey, String inputCreateKey) {
     return owner.transaction(
         connection -> {
           GuildDao.Guild currentGuild = GuildDirectory.current(connection, createId);
@@ -194,15 +196,18 @@ final class GuildMembership {
 
           GuildDao.Guild localGuild = GuildDirectory.find(connection, 0L, createKey);
           insertMember(connection, createId, localGuild, "MASTER");
-          if (owner.db.solo().enabled() && UnifiedGameLedgerRepository.enabled() && localNumber > 0) {
-            GuildGoldJournal.record(connection, createId, localGuild.oid(), identifier, localNumber);
+          if (owner.db.solo().enabled()
+              && UnifiedGameLedgerRepository.enabled()
+              && localNumber > 0) {
+            GuildGoldJournal.record(
+                connection, createId, localGuild.oid(), identifier, localNumber);
           }
           return new GuildDao.Change(0, localGuild, createId, true);
         });
   }
 
-  static GuildDao.Change apply(GuildDao owner,
-      long applyId, long inputApplyId, String applyKey, String inputApplyKey) {
+  static GuildDao.Change apply(
+      GuildDao owner, long applyId, long inputApplyId, String applyKey, String inputApplyKey) {
     return owner.transaction(
         connection -> {
           GuildDao.Guild currentGuild = GuildDirectory.find(connection, inputApplyId, applyKey);
@@ -251,8 +256,7 @@ final class GuildMembership {
     return currentNumber;
   }
 
-  static String grade(Connection connection, long gradeId, long inputGradeId)
-      throws Exception {
+  static String grade(Connection connection, long gradeId, long inputGradeId) throws Exception {
     String text;
     try (PreparedStatement findGuildMember =
         connection.prepareStatement(
@@ -268,8 +272,8 @@ final class GuildMembership {
     return text;
   }
 
-  static GuildDao.Change approve(GuildDao owner,
-      long approveId, String approveKey, long inputApproveId, boolean enabled) {
+  static GuildDao.Change approve(
+      GuildDao owner, long approveId, String approveKey, long inputApproveId, boolean enabled) {
     return owner.transaction(
         connection -> {
           GuildDao.Guild currentGuild = GuildDirectory.find(connection, 0L, approveKey);

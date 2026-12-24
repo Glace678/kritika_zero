@@ -12,8 +12,8 @@ final class CashShopStore {
   // lock.
   record PurchaseOwner(int cash, int roleClass, int bound, int level) {}
 
-  static PurchaseOwner loadPurchaseOwner(
-      Connection connection, long account, long character) throws java.sql.SQLException {
+  static PurchaseOwner loadPurchaseOwner(Connection connection, long account, long character)
+      throws java.sql.SQLException {
     int cash, cls, bound, level;
     try (var findAccount =
         connection.prepareStatement(
@@ -66,8 +66,10 @@ final class CashShopStore {
             || currentRows.getInt("product_type") != 1
             || currentRows.getInt("usable_class") != 0 && currentRows.getInt("usable_class") != cls
             || currentRows.getInt("purchase_interval") != 0
-            || currentRows.getString("sale_period_start") != null && !currentRows.getString("sale_period_start").isBlank()
-            || currentRows.getString("sale_period_end") != null && !currentRows.getString("sale_period_end").isBlank()) {
+            || currentRows.getString("sale_period_start") != null
+                && !currentRows.getString("sale_period_start").isBlank()
+            || currentRows.getString("sale_period_end") != null
+                && !currentRows.getString("sale_period_end").isBlank()) {
           return null;
         }
         row = currentRows.getLong("item_row_id");
@@ -115,8 +117,8 @@ final class CashShopStore {
     return true;
   }
 
-  static FeatureService.Result performSoloPurchase(FeatureDb owner,
-      Connection connection, long account, long character, String id)
+  static FeatureService.Result performSoloPurchase(
+      FeatureDb owner, Connection connection, long account, long character, String id)
       throws Exception {
     var buyer = loadPurchaseOwner(connection, account, character);
     int cash = buyer.cash(), cls = buyer.roleClass(), bound = buyer.bound(), level = buyer.level();
@@ -182,19 +184,23 @@ final class CashShopStore {
     return new FeatureService.Result(true, "OK", "购买成功", cash - cashCost);
   }
 
-  static FeatureService.Result soloPurchase(FeatureDb owner, long account, long character, String id) {
+  static FeatureService.Result soloPurchase(
+      FeatureDb owner, long account, long character, String id) {
     if (!owner.db.solo().enabled()) {
       throw new IllegalStateException("Solo purchase requires the solo profile");
     }
     try (var connection = owner.db.open()) {
-      return SqliteTx.withTransaction(connection,
-          c -> performSoloPurchase(owner, c, account, character, id), FeatureService.Result::ok);
+      return SqliteTx.withTransaction(
+          connection,
+          c -> performSoloPurchase(owner, c, account, character, id),
+          FeatureService.Result::ok);
     } catch (Exception failure) {
       throw new IllegalStateException("Local-currency checkout failed", failure);
     }
   }
 
-  static void logPurchase(FeatureDb owner,
+  static void logPurchase(
+      FeatureDb owner,
       long logPurchaseId,
       long inputLogPurchaseId,
       String logPurchaseKey,

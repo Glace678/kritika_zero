@@ -16,6 +16,7 @@ import org.jfzr.session.Session;
  * no-session caller can never observe a live room.
  */
 public final class CombatHandler {
+  static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(CombatHandler.class);
   public static final int HIT_MAGIC = StageCombatState.HIT_MAGIC;
   public static final int WARP_GATE_RESULT = StageCombatState.WARP_GATE_RESULT;
 
