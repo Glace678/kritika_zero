@@ -10,7 +10,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.data.Database;
 import org.jfzr.launcher.ExperiencePolicy;
 import org.jfzr.protocol.SdbSectorReader;
@@ -60,40 +60,40 @@ public final class CharacterProgressionDao {
 
   private static int pointsAt(Connection connection, long characterId, int level)
       throws Exception {
-    try (PreparedStatement findSkillPointPerLevelInfo =
-        connection.prepareStatement(
-            "SELECT p.LevelRange,p.GainSkillPoint FROM SkillPointPerLevelInfo p JOIN SkillPointInfo owner ON p._parent_table='SkillPointInfo' AND p._parent_row_id=CAST(owner.row_id AS TEXT) JOIN ClassInfo ci ON ci.Id=owner.Id JOIN game_character ch ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE ch.id=? ORDER BY p.row_id")) {
-      findSkillPointPerLevelInfo.setLong(1, characterId);
-
-      try (ResultSet rows = findSkillPointPerLevelInfo.executeQuery()) {
-        while (rows.next()) {
-          double[] range = SdbSectorReader.parseVec(rows.getString(1));
-          if (range != null
-              && range.length == 2
-              && level >= range[0]
-              && level <= range[1]) {
-            return rows.getInt(2);
-          }
-        }
+    String sql = "SELECT p.LevelRange,p.GainSkillPoint FROM SkillPointPerLevelInfo p"
+        + " JOIN SkillPointInfo owner ON p._parent_table='SkillPointInfo'"
+        + " AND p._parent_row_id=CAST(owner.row_id AS TEXT)"
+        + " JOIN ClassInfo ci ON ci.Id=owner.Id"
+        + " JOIN game_character ch ON CAST(ci.ClassType AS INTEGER)=ch.class_id"
+        + " WHERE ch.id=? ORDER BY p.row_id";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        return pointsForLevel(rows, characterId, level);
       }
     }
+  }
 
+  private static int pointsForLevel(ResultSet rows, long characterId, int level) throws SQLException {
+    while (rows.next()) {
+      if (coversLevel(rows.getString(1), level)) {
+        return rows.getInt(2);
+      }
+    }
     throw new IllegalStateException(
         "No configured SP growth for character " + characterId + " level " + level);
   }
 
+  private static boolean coversLevel(String configured, int level) {
+    double[] range = SdbSectorReader.parseVec(configured);
+    return range != null && range.length == 2 && level >= range[0] && level <= range[1];
+  }
+
   public Change grant(long characterId, String eventKey, long baseAmount, String source) {
-    try (Connection connection = db.open(); Statement sql = connection.createStatement()) {
-      sql.execute("PRAGMA busy_timeout=5000");
-      sql.execute("BEGIN IMMEDIATE");
-      try {
-        var result = grant(connection, characterId, eventKey, baseAmount, source);
-        sql.execute("COMMIT");
-        return result;
-      } catch (Exception failure) {
-        sql.execute("ROLLBACK");
-        throw failure;
-      }
+    try (var connection = db.open(); var txn = WriteTxn.withFiveSecondWait(connection)) {
+      var result = grant(connection, characterId, eventKey, baseAmount, source);
+      txn.commit();
+      return result;
     } catch (Exception failure) {
       throw new IllegalStateException("Grant experience failed", failure);
     }
@@ -114,7 +114,8 @@ public final class CharacterProgressionDao {
       throw new IllegalArgumentException("Experience award exceeds the native notification uint32 range");
     }
     State after = advance(connection, characterId, before, awarded);
-    persistExperienceGrant(connection, characterId, eventKey, awarded, source, before, after, baseAmount, multiplier);
+    persistExperienceGrant(connection, characterId, eventKey, awarded, source,
+        before, after, baseAmount, multiplier);
     return new Change(true, before, after, awarded);
   }
 
@@ -137,7 +138,8 @@ public final class CharacterProgressionDao {
     }
   }
 
-  private static State advance(Connection connection, long characterId, State before, long awarded) throws Exception {
+  private static State advance(Connection connection, long characterId, State before, long awarded)
+      throws Exception {
     int maxLevel = readMaximumLevel(connection);
     int level = before.level();
     if (level < 1 || level > maxLevel || before.exp() < 0L) {
@@ -189,7 +191,8 @@ public final class CharacterProgressionDao {
 
   public static record State(int level, long exp, int skillPoints) {}
 
-  private static void persistExperienceGrant(Connection connection, long characterId, String eventKey, long awarded,
+  private static void persistExperienceGrant(Connection connection, long characterId,
+      String eventKey, long awarded,
       String source, State before, State after, long baseAmount, int multiplier) throws Exception {
     try (PreparedStatement updateGameCharacter =
         connection.prepareStatement(

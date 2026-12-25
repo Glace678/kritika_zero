@@ -4,10 +4,14 @@
 // 【复核】可同时对基线与候选 JAR 运行；逐项断言角色、技能点及事件明细。
 package org.jfzr.data;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.util.List;
 import org.jfzr.data.dao.CharacterProgressionDao;
+import org.jfzr.data.dao.MonsterExperienceDao;
+import org.jfzr.protocol.NpcClassifier;
 
 public final class Phase19ProgressionProof {
   private static void schema(Connection db) throws Exception {
@@ -67,13 +71,143 @@ public final class Phase19ProgressionProof {
       need(result.next() && result.getInt(1) == 2 && result.getInt(2) == 230
           && result.getInt(3) == 115 && result.getInt(4) == 4, "event accounting");
     }
-    System.out.println("PASS two levels, exact threshold, 8 SP, idempotent repeat, cap 50, two ledger rows, missing curve unchanged");
+    System.out.println("PASS two levels, exact threshold, 8 SP, idempotent repeat, cap 50, "
+        + "two ledger rows, missing curve unchanged");
+  }
+
+  private static void monsterRows(Connection db) throws Exception {
+    var commands = List.of(
+        "CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id,StageType,Level,IsStageLevelByPlayer,EnableGiveExpWhenNpcDie)",
+        "INSERT INTO StageInfo VALUES(1,'on','STAGE',1,'true','true'),(2,'off','STAGE',1,'false','false')",
+        "CREATE TABLE monster_exp_setting(key PRIMARY KEY,value)",
+        "INSERT INTO monster_exp_setting VALUES('stage_default_give_exp','true'),('npc_default_give_exp','true'),"
+            + "('rate_min',0),('rate_max',2),('grant_min',1),('grant_max',10000),('dead_player_rate',0.5)",
+        "CREATE TABLE monster_exp_curve(level PRIMARY KEY,base_exp)",
+        "INSERT INTO monster_exp_curve VALUES(1,12)",
+        "CREATE TABLE monster_exp_multiplier(kind,name,multiplier)",
+        "INSERT INTO monster_exp_multiplier VALUES('CLASS','basic',1.7),('RANK','NORMAL',0.8)",
+        "CREATE TABLE monster_exp_level_diff(min_difference,max_difference,slope,intercept)",
+        "INSERT INTO monster_exp_level_diff VALUES(-200,200,0,1)",
+        "CREATE TABLE monster_exp_death(character_id,run_id,stage_id,sector_id,npc_serial,npc_id,npc_level,"
+            + "amount,reason,PRIMARY KEY(character_id,run_id,stage_id,sector_id,npc_serial))",
+        "CREATE TABLE monster_loot_npc_definition(npc_id PRIMARY KEY,definition_xml)",
+        "CREATE TABLE Npc(row_id INTEGER PRIMARY KEY,Id,RaceId,Ignorable,AiScript,HpGaugeLine)");
+    try (var statement = db.createStatement()) {
+      for (String command : commands) {
+        statement.execute(command);
+      }
+    }
+    for (String id : List.of("base", "fixed", "disabled", "friend", "zero")) {
+      String content = switch (id) {
+        case "fixed" -> explicitExperience("9.75");
+        case "disabled" -> "<GiveExpWhenDie value='false'/>";
+        case "zero" -> explicitExperience("0");
+        default -> "";
+      };
+      try (var insert = db.prepareStatement("INSERT INTO monster_loot_npc_definition VALUES(?,?)")) {
+        insert.setString(1, id);
+        insert.setString(2, "<item><Level value='1'/><ClassType value='basic'/>" + content + "</item>");
+        insert.executeUpdate();
+      }
+      try (var insert = db.prepareStatement("INSERT INTO Npc(Id,RaceId,Ignorable,AiScript) VALUES(?,'actor',?,'walk')")) {
+        insert.setString(1, id);
+        insert.setString(2, id.equals("friend") ? "true" : "false");
+        insert.executeUpdate();
+      }
+    }
+  }
+
+  private static String explicitExperience(String value) {
+    return "<DefaultStatus><item type='pair'><key value='Exp'/><value value='" + value
+        + "'/></item></DefaultStatus>";
+  }
+
+  private static void pay(MonsterExperienceDao dao, int serial, String stage, String npc,
+      double bonus, boolean dead, long amount, String reason) {
+    var first = dao.death(7, "ordinary", stage, "room", serial, npc, bonus, dead);
+    var repeat = dao.death(7, "ordinary", stage, "room", serial, npc, bonus, dead);
+    need(first.applied() && first.amount() == amount && first.reason().equals(reason),
+        "incorrect native XP " + first);
+    need(!repeat.applied() && repeat.amount() == 0 && repeat.reason().equals("REPLAY"), "repeat credited");
+  }
+
+  private static void setSql(Database db, String sql) throws Exception {
+    try (var connection = db.open(); var statement = connection.createStatement()) {
+      statement.execute(sql);
+    }
+  }
+
+  private static long count(Database db, String sql) throws Exception {
+    try (var connection = db.open();
+        var statement = connection.createStatement();
+        var rows = statement.executeQuery(sql)) {
+      need(rows.next(), "count missing");
+      return rows.getLong(1);
+    }
+  }
+
+  private static void dbRejected(Runnable request, String marker) {
+    try {
+      request.run();
+      throw new AssertionError("SQLite write unexpectedly succeeded");
+    } catch (IllegalStateException failure) {
+      Throwable primary = failure.getCause();
+      need(primary != null && primary.getMessage().contains(marker),
+          "original SQLite write error lost: " + primary);
+    }
+  }
+
+  private static void monsterGrants(Path file) throws Exception {
+    try (var store = new Database(file.toString())) {
+      try (var connection = store.open()) {
+        schema(connection);
+        monsterRows(connection);
+      }
+      NpcClassifier.bindSources(file.getParent().toString(), store);
+      var dao = new MonsterExperienceDao(store);
+      pay(dao, 1, "on", "base", 0.25, false, 40, "GRANTED");
+      pay(dao, 2, "on", "fixed", 0, true, 8, "GRANTED");
+      pay(dao, 3, "off", "base", 0, false, 0, "STAGE_DISABLED");
+      pay(dao, 4, "on", "disabled", 0, false, 0, "NPC_DISABLED");
+      pay(dao, 5, "on", "friend", 0, false, 0, "NOT_HOSTILE");
+      pay(dao, 6, "on", "zero", 0, false, 0, "ZERO_REWARD");
+      need(count(store, "SELECT COUNT(*) FROM monster_exp_death") == 6, "six original death rows");
+      need(count(store, "SELECT SUM(amount) FROM character_exp_event") == 48, "original two grants");
+      System.out.println("PASS native curves, configured/explicit amount, player death, "
+          + "four exclusions and repeats");
+      verifyRetry(store, dao);
+    } finally {
+      NpcClassifier.bindSources(file.getParent().toString(), null);
+    }
+  }
+
+  private static void verifyRetry(Database store, MonsterExperienceDao dao) throws Exception {
+    setSql(store, "CREATE TRIGGER xp_fault BEFORE INSERT ON monster_exp_death"
+        + " BEGIN SELECT RAISE(ROLLBACK,'xp-receipt-write'); END");
+    dbRejected(() -> dao.death(7, "ordinary", "on", "room", 7, "base", 0, false), "xp-receipt-write");
+    need(count(store, "SELECT COUNT(*) FROM character_exp_event") == 2, "rolled-back XP event survived");
+    setSql(store, "DROP TRIGGER xp_fault");
+    pay(dao, 7, "on", "base", 0, false, 32, "GRANTED");
+    var progression = new CharacterProgressionDao(store);
+    setSql(store, "CREATE TRIGGER grant_fault BEFORE INSERT ON character_exp_event"
+        + " BEGIN SELECT RAISE(ROLLBACK,'standalone-grant-write'); END");
+    dbRejected(() -> progression.grant(7, "quest:retry", 2, "QUEST"), "standalone-grant-write");
+    setSql(store, "DROP TRIGGER grant_fault");
+    need(progression.grant(7, "quest:retry", 2, "QUEST").applied(), "failed standalone retry");
+    need(!progression.grant(7, "quest:retry", 2, "QUEST").applied(), "standalone replay credited");
+    need(count(store, "SELECT SUM(amount) FROM character_exp_event") == 84, "wrong final grant journal");
+    System.out.println("PASS two real SQLite rollback failures preserved; both monetary-neutral XP retries once");
   }
 
   public static void main(String[] args) throws Exception {
     try (var db = DriverManager.getConnection("jdbc:sqlite::memory:")) {
       schema(db);
       run(db);
+    }
+    if (args.length == 1) {
+      Path file = Path.of(args[0]);
+      need(!Files.exists(file), "refuse to use an existing player database");
+      monsterGrants(file);
     }
   }
 }

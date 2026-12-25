@@ -30,20 +30,16 @@ final class MonsterDropGeneration {
         || NpcClassifier.kindOf(npc) != NpcClassifier.Kind.HOSTILE) {
       return List.of();
     }
-    try (var connection = owner.db.open()) {
-      try (var settings = connection.createStatement()) {
-        settings.execute("PRAGMA busy_timeout=5000");
+    try (var connection = owner.db.open();
+        var txn = org.jfzr.feature.WriteTxn.withFiveSecondWait(connection)) {
+      List<MonsterLootDao.Ground> drops = List.of();
+      if (!GroundLootPersistence.alreadyDropped(connection, character, run, sector, serial)) {
+        var loot = prepareMonsterLoot(owner, connection, character, run, stage, difficulty, sector, serial, npc);
+        drops = List.copyOf(GroundLootPersistence.persistGroundDrops(
+            connection, character, run, sector, serial, x, y, z, loot.nativeRank(), loot.items()));
       }
-      try (var tx = new org.jfzr.feature.WriteTxn(connection)) {
-        List<MonsterLootDao.Ground> drops = List.of();
-        if (!GroundLootPersistence.alreadyDropped(connection, character, run, sector, serial)) {
-          var loot = prepareMonsterLoot(owner, connection, character, run, stage, difficulty, sector, serial, npc);
-          drops = List.copyOf(GroundLootPersistence.persistGroundDrops(
-              connection, character, run, sector, serial, x, y, z, loot.nativeRank(), loot.items()));
-        }
-        tx.commit();
-        return drops;
-      }
+      txn.commit();
+      return drops;
     } catch (Exception failure) {
       throw new IllegalStateException("Generate configured monster loot failed: " + stage + "/" + npc, failure);
     }

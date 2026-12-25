@@ -20,6 +20,14 @@ public final class WriteTxn implements AutoCloseable {
     active = true;
   }
 
+  /** Ordinary game writes wait up to five seconds for SQLite's writer before starting. */
+  public static WriteTxn withFiveSecondWait(Connection connection) throws SQLException {
+    try (var settings = connection.createStatement()) {
+      settings.execute("PRAGMA busy_timeout=5000");
+    }
+    return new WriteTxn(connection);
+  }
+
   private void execute(String sql) throws SQLException {
     try (Statement statement = connection.createStatement()) {
       statement.execute(sql);
