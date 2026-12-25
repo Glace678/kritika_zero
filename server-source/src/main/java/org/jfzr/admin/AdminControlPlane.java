@@ -25,6 +25,9 @@ public final class AdminControlPlane implements AutoCloseable {
           "text/html; charset=utf-8",
           "/app.js",
           "application/javascript",
+          "/app-views.js", "application/javascript",
+          "/app-dashboard.js", "application/javascript",
+          "/app-fixture-fields.js", "application/javascript",
           "/app.css",
           "text/css",
           "/sw.js",
@@ -274,17 +277,7 @@ public final class AdminControlPlane implements AutoCloseable {
       return;
     }
     if (post && path.equals("/api/login")) {
-      var input = body(httpExchange);
-      var id =
-          auth.login(
-              addr, text(input, "user", 40), input.getOrDefault("password", "").toCharArray());
-      httpExchange
-          .getResponseHeaders()
-          .set(
-              "Set-Cookie",
-              "P9=" + id.token() + "; Path=/; SameSite=Strict; HttpOnly; Max-Age=1800");
-      data.record(id.profile().user(), "login");
-      profile(httpExchange, id.profile());
+      loginFromForm(httpExchange, addr);
       return;
     }
     var token = cookie(httpExchange);
@@ -314,6 +307,20 @@ public final class AdminControlPlane implements AutoCloseable {
     }
 
     renderAuthenticatedView(httpExchange, path, token, addr, user);
+  }
+
+  private void loginFromForm(HttpExchange httpExchange, String addr) throws Exception {
+    var input = body(httpExchange);
+    var id =
+        auth.login(
+            addr, text(input, "user", 40), input.getOrDefault("password", "").toCharArray());
+    httpExchange
+        .getResponseHeaders()
+        .set(
+            "Set-Cookie",
+            "P9=" + id.token() + "; Path=/; SameSite=Strict; HttpOnly; Max-Age=1800");
+    data.record(id.profile().user(), "login");
+    profile(httpExchange, id.profile());
   }
 
   private void renderAuthenticatedView(
