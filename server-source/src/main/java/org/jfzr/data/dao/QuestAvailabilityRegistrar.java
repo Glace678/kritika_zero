@@ -6,119 +6,104 @@ package org.jfzr.data.dao;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.Statement;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.world.quest.QuestNpcScope;
 
 final class QuestAvailabilityRegistrar {
-  static int registerAvailable(
-      QuestRuntimeDao owner, long registerAvailableId, List<String> entries) {
-    try (Connection currentConnection = owner.db.open();
-        Statement currentStatement = currentConnection.createStatement();) {
-      int currentNumber = registerEligibleQuests(
-          owner, currentStatement, entries, currentConnection, registerAvailableId);
+  private static final String INSERT_AVAILABLE = """
+      INSERT OR IGNORE INTO character_quest(character_id,quest_id,state,source,on_notice,quest_type)
+      VALUES(?,?,'AVAILABLE','quest-runtime',0,(SELECT zh FROM quest_category_zh WHERE category=?))
+      """;
 
-      return currentNumber;
-    } catch (Exception localFailure) {
-      throw new IllegalStateException("Refresh quest eligibility failed", localFailure);
+  static int registerAvailable(QuestRuntimeDao store, long owner, List<String> candidateIds) {
+    try (var db = store.db.open(); var tx = WriteTxn.withFiveSecondWait(db)) {
+      int inserted = insertEligible(db, owner, candidateIds);
+      tx.commit();
+      return inserted;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Refresh quest eligibility failed", failure);
     }
   }
 
-  static int registerEligibleQuests(QuestRuntimeDao owner, Statement currentStatement,
-      List<String> entries, Connection currentConnection, long registerAvailableId) throws Exception {
-    int currentNumber;
-
-    currentStatement.execute("PRAGMA busy_timeout=5000");
-    currentStatement.execute("BEGIN IMMEDIATE");
-    int localNumber = 0;
-
-    try {
-      for (String currentText :
-          (java.lang.Iterable<String>) (java.lang.Iterable<?>) (new LinkedHashSet(entries))) {
-        QuestRulesDao.Rule currentRule = QuestRulesDao.find(currentConnection, currentText);
-        if (QuestEligibilityRules.eligible(
-                currentConnection, registerAvailableId, currentRule, false)) {
-          try (PreparedStatement insertCharacterQuest =
-                   currentConnection.prepareStatement("INSERT OR IGNORE INTO"
-                       + " character_quest(character_id,quest_id,state,source,on_notice,quest_type)"
-                       + " VALUES(?,?,'AVAILABLE','quest-runtime',0,(SELECT zh FROM"
-                       + " quest_category_zh WHERE category=?))")) {
-            insertCharacterQuest.setLong(1, registerAvailableId);
-            insertCharacterQuest.setString(2, currentText);
-            insertCharacterQuest.setString(3, currentRule.category());
-            localNumber += insertCharacterQuest.executeUpdate();
-          }
+  private static int insertEligible(Connection db, long owner, List<String> ids) throws Exception {
+    int inserted = 0;
+    try (var insert = db.prepareStatement(INSERT_AVAILABLE)) {
+      insert.setLong(1, owner);
+      for (String id : new LinkedHashSet<>(ids)) {
+        var rule = QuestRulesDao.find(db, id);
+        if (!QuestEligibilityRules.eligible(db, owner, rule, false)) {
+          continue;
         }
+        insert.setString(2, id);
+        insert.setString(3, rule.category());
+        inserted += insert.executeUpdate();
       }
-
-      currentStatement.execute("COMMIT");
-      currentNumber = localNumber;
-    } catch (Exception currentFailure) {
-      currentStatement.execute("ROLLBACK");
-      throw currentFailure;
     }
-    return currentNumber;
+    return inserted;
   }
 
-  static void initialize(Connection inputConnection, long initializeId, QuestRulesDao.Rule inputRule)
-      throws Exception {
-    if (!QuestNpcScope.problem(inputConnection, initializeId, inputRule).isEmpty()) {
+  static void initialize(Connection db, long owner, QuestRulesDao.Rule rule) throws Exception {
+    if (!QuestNpcScope.problem(db, owner, rule).isEmpty()) {
       return;
     }
-    try (PreparedStatement insertCharacterQuestObjective = inputConnection.prepareStatement(
-             "INSERT OR IGNORE INTO character_quest_objective VALUES(?,?,?,?,?,?,?)")) {
-      for (QuestRulesDao.Value currentValue :
-          inputRule.complete().child("NpcConditions").children()) {
-        String localValue = currentValue.value("Type");
-        if (!localValue.isBlank() && !localValue.equals("NONE")) {
-          insertCharacterQuestObjective.setLong(1, initializeId);
-          insertCharacterQuestObjective.setString(2, inputRule.id());
-          insertCharacterQuestObjective.setString(3, localValue.toUpperCase(Locale.ROOT));
-          insertCharacterQuestObjective.setString(4, currentValue.value("Key"));
-          int currentNumber = (int) currentValue.number("Value", 0L);
-          insertCharacterQuestObjective.setInt(5, currentNumber);
-          insertCharacterQuestObjective.setInt(6, currentNumber);
-          String approved = String.join("|", currentValue.child("ApprovedStages").strings());
-          insertCharacterQuestObjective.setString(
-              7, QuestNpcScope.stages(inputRule, currentValue, approved));
-          insertCharacterQuestObjective.addBatch();
+    var complete = rule.complete();
+    insertNpcObjectives(db, owner, rule, complete);
+    for (var stage : complete.child("StageConditions").children()) {
+      insertStageObjectives(db, owner, rule.id(), stage);
+    }
+    QuestStageObjectives.initializeChainCounters(db, owner, rule);
+    if (QuestEnhancementObjective.read(rule) != null) {
+      QuestStageObjectives.counter(db, owner, rule.id(), "ENHANCE", QuestEnhancementObjective.TARGET, 1);
+    }
+    long enters = complete.number("StageEnterCount", 0L);
+    if (enters > 0) {
+      QuestStageObjectives.counter(db, owner, rule.id(), "ENTER", "*", (int) enters);
+    }
+  }
+
+  private static void insertNpcObjectives(Connection db, long owner, QuestRulesDao.Rule rule,
+      QuestRulesDao.Value complete) throws Exception {
+    String sql = "INSERT OR IGNORE INTO character_quest_objective VALUES(?,?,?,?,?,?,?)";
+    try (PreparedStatement insert = db.prepareStatement(sql)) {
+      for (var objective : complete.child("NpcConditions").children()) {
+        String kind = objective.value("Type");
+        if (kind.isBlank() || kind.equals("NONE")) {
+          continue;
         }
+        insert.setLong(1, owner);
+        insert.setString(2, rule.id());
+        insert.setString(3, kind.toUpperCase(Locale.ROOT));
+        insert.setString(4, objective.value("Key"));
+        int amount = (int) objective.number("Value", 0L);
+        insert.setInt(5, amount);
+        insert.setInt(6, amount);
+        String approved = String.join("|", objective.child("ApprovedStages").strings());
+        insert.setString(7, QuestNpcScope.stages(rule, objective, approved));
+        insert.addBatch();
       }
-
-      insertCharacterQuestObjective.executeBatch();
+      insert.executeBatch();
     }
+  }
 
-    for (QuestRulesDao.Value value2 : inputRule.complete().child("StageConditions").children()) {
-      QuestRulesDao.Value value3 = value2.child("value");
-      String value4 = value2.value("key");
-      if (!value3.child("Multikills").children().isEmpty()
-          || !value3.child("GotHitBySpecificNpcs").children().isEmpty()) {
-        QuestStageObjectives.counter(
-            inputConnection, initializeId, inputRule.id(), "PERFORMANCE", value4, 1);
-      }
-      if (value3.number("EnterCount", 0L) > 0L) {
-        QuestStageObjectives.counter(inputConnection, initializeId, inputRule.id(), "ENTER", value4,
-            (int) value3.number("EnterCount", 0L));
-      }
-
-      if (value3.number("ClearCount", 0L) > 0L
-          || QuestEligibilityRules.truth(value3.value("ClearAllSector"))) {
-        QuestStageObjectives.counter(inputConnection, initializeId, inputRule.id(), "CLEAR", value4,
-            (int) value3.number("ClearCount", 1L));
-      }
+  private static void insertStageObjectives(Connection db, long owner, String quest,
+      QuestRulesDao.Value stage) throws Exception {
+    var conditions = stage.child("value");
+    String stageId = stage.value("key");
+    if (!conditions.child("Multikills").children().isEmpty()
+        || !conditions.child("GotHitBySpecificNpcs").children().isEmpty()) {
+      QuestStageObjectives.counter(db, owner, quest, "PERFORMANCE", stageId, 1);
     }
-
-    QuestStageObjectives.initializeChainCounters(inputConnection, initializeId, inputRule);
-    if (QuestEnhancementObjective.read(inputRule) != null) {
-      QuestStageObjectives.counter(inputConnection, initializeId, inputRule.id(), "ENHANCE",
-          QuestEnhancementObjective.TARGET, 1);
+    long enters = conditions.number("EnterCount", 0L);
+    if (enters > 0) {
+      QuestStageObjectives.counter(db, owner, quest, "ENTER", stageId, (int) enters);
     }
-
-    if (inputRule.complete().number("StageEnterCount", 0L) > 0L) {
-      QuestStageObjectives.counter(inputConnection, initializeId, inputRule.id(), "ENTER", "*",
-          (int) inputRule.complete().number("StageEnterCount", 0L));
+    if (conditions.number("ClearCount", 0L) > 0
+        || QuestEligibilityRules.truth(conditions.value("ClearAllSector"))) {
+      int clears = (int) conditions.number("ClearCount", 1L);
+      QuestStageObjectives.counter(db, owner, quest, "CLEAR", stageId, clears);
     }
   }
 }

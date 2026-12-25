@@ -9,8 +9,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.time.DayOfWeek;
 import java.util.List;
-import java.util.Map.Entry;
-import java.util.Set;
 import org.jfzr.feature.DailyGrants;
 
 final class QuestEligibilityRules {
@@ -75,54 +73,38 @@ final class QuestEligibilityRules {
     return eligibilityFailure(inputConnection, eligibleId, inputRule, enabled).isEmpty();
   }
 
-  static String eligibilityFailure(
-      Connection inputConnection,
-      long eligibilityFailureId,
-      QuestRulesDao.Rule inputRule,
-      boolean enabled)
-      throws Exception {
-    if (inputRule == null) {
+  static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
+      boolean allowAboveMaximum) throws Exception {
+    if (rule == null) {
       return "UNKNOWN_QUEST";
     }
-
-    QuestRuntimeDao.Role currentRole = role(inputConnection, eligibilityFailureId);
-    QuestRulesDao.Value currentValue = inputRule.accept();
-    List entries = currentValue.child("Classes").strings();
-    if (!entries.isEmpty() && !entries.contains(currentRole.classCode())) {
-      return "CLASS_REQUIRED|" + currentRole.classCode();
+    var actor = role(db, owner);
+    var accept = rule.accept();
+    var classes = accept.child("Classes").strings();
+    if (!classes.isEmpty() && !classes.contains(actor.classCode())) {
+      return "CLASS_REQUIRED|" + actor.classCode();
     }
-
-    double[] amounts = QuestRuntimeDao.questLevelBounds(currentValue.value("Level"));
-    if (amounts != null && amounts.length == 0) {
-      return "UNSUPPORTED_LEVEL_RANGE";
-    }
-
-    if (amounts == null
-        || !((double) currentRole.level() < amounts[0])
-            && (enabled || !((double) currentRole.level() > amounts[1]))) {
-      if ("once".equals(cycle(inputConnection, eligibilityFailureId, inputRule))
-          && hasHistory(inputConnection, eligibilityFailureId, inputRule.id())) {
-        return "QUEST_ALREADY_COMPLETED";
-      } else if (number(
-              inputConnection,
-              "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=? AND"
-                  + " quest_id=? AND event='COMPLETE' AND cycle=?",
-              eligibilityFailureId,
-              inputRule.id(),
-              cycle(inputConnection, eligibilityFailureId, inputRule))
-          > 0L) {
-        return "QUEST_CYCLE_COMPLETED";
-      } else {
-        String precedingFailure =
-            questHistoryFailure(inputConnection, eligibilityFailureId, currentValue);
-        if (!precedingFailure.isEmpty()) {
-          return precedingFailure;
-        }
-        return questRequirementsFailure(inputConnection, eligibilityFailureId, currentValue);
+    String range = accept.value("Level");
+    double[] bounds = QuestRuntimeDao.questLevelBounds(range);
+    if (bounds != null) {
+      if (bounds.length == 0) {
+        return "UNSUPPORTED_LEVEL_RANGE";
       }
-    } else {
-      return "ACCEPT_LEVEL_REQUIRED|" + currentRole.level() + "|" + currentValue.value("Level");
+      if (actor.level() < bounds[0] || (!allowAboveMaximum && actor.level() > bounds[1])) {
+        return "ACCEPT_LEVEL_REQUIRED|" + actor.level() + "|" + range;
+      }
     }
+    String cycle = cycle(db, owner, rule);
+    if ("once".equals(cycle) && hasHistory(db, owner, rule.id())) {
+      return "QUEST_ALREADY_COMPLETED";
+    }
+    String completed = "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=?"
+        + " AND quest_id=? AND event='COMPLETE' AND cycle=?";
+    if (number(db, completed, owner, rule.id(), cycle) > 0) {
+      return "QUEST_CYCLE_COMPLETED";
+    }
+    String preceding = questHistoryFailure(db, owner, accept);
+    return preceding.isEmpty() ? questRequirementsFailure(db, owner, accept) : preceding;
   }
 
   static int setting(Connection inputConnection, String settingKey) throws Exception {
@@ -163,97 +145,62 @@ final class QuestEligibilityRules {
     return truthKey.equalsIgnoreCase("true") || truthKey.equals("1");
   }
 
-  static String questHistoryFailure(
-      Connection inputConnection, long eligibilityFailureId, QuestRulesDao.Value currentValue)
+  static String questHistoryFailure(Connection db, long owner, QuestRulesDao.Value accept)
       throws Exception {
-    for (String currentText : currentValue.child("PrecedingQuests").strings()) {
-      if (!hasHistory(inputConnection, eligibilityFailureId, currentText)) {
-        return "PRECEDING_QUEST_REQUIRED|" + currentText;
+    for (String prior : accept.child("PrecedingQuests").strings()) {
+      if (!hasHistory(db, owner, prior)) {
+        return "PRECEDING_QUEST_REQUIRED|" + prior;
       }
     }
-
-    List currentEntries = currentValue.child("PrecedingQuestsTypeOr").strings();
-    if (!currentEntries.isEmpty()) {
-      boolean currentEnabled = false;
-
-      for (String localText :
-          (java.lang.Iterable<String>) (java.lang.Iterable<?>) (currentEntries)) {
-        currentEnabled |= hasHistory(inputConnection, eligibilityFailureId, localText);
-      }
-
-      if (!currentEnabled) {
-        return "PRECEDING_QUEST_OR_REQUIRED|" + String.join(",", currentEntries);
+    var alternatives = accept.child("PrecedingQuestsTypeOr").strings();
+    if (!alternatives.isEmpty() && !hasAnyHistory(db, owner, alternatives)) {
+      return "PRECEDING_QUEST_OR_REQUIRED|" + String.join(",", alternatives);
+    }
+    for (String prior : accept.child("InacceptableWhenCompleted").strings()) {
+      if (hasHistory(db, owner, prior)) {
+        return "EXCLUSIVE_QUEST_COMPLETED|" + prior;
       }
     }
-
-    for (String text2 : currentValue.child("InacceptableWhenCompleted").strings()) {
-      if (hasHistory(inputConnection, eligibilityFailureId, text2)) {
-        return "EXCLUSIVE_QUEST_COMPLETED|" + text2;
+    String active = "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND quest_id=?"
+        + " AND state IN ('ACCEPTED','COMPLETABLE')";
+    for (String other : accept.child("InacceptableQuests").strings()) {
+      if (hasHistory(db, owner, other) || number(db, active, owner, other) > 0) {
+        return "EXCLUSIVE_QUEST_ACTIVE|" + other;
       }
     }
-
-    for (String text3 : currentValue.child("InacceptableQuests").strings()) {
-      if (hasHistory(inputConnection, eligibilityFailureId, text3)
-          || number(
-                  inputConnection,
-                  "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND quest_id=?"
-                      + " AND state IN ('ACCEPTED','COMPLETABLE')",
-                  eligibilityFailureId,
-                  text3)
-              > 0L) {
-        return "EXCLUSIVE_QUEST_ACTIVE|" + text3;
-      }
-    }
-
     return "";
   }
 
-  static String questRequirementsFailure(
-      Connection inputConnection, long eligibilityFailureId, QuestRulesDao.Value currentValue)
+  private static boolean hasAnyHistory(Connection db, long owner, List<String> alternatives)
       throws Exception {
-    for (Entry currentEntry : currentValue.child("Items").pairs().entrySet()) {
-      if (RewardInventory.count(
-              inputConnection, eligibilityFailureId, (String) currentEntry.getKey())
-          < Long.parseLong((String) currentEntry.getValue())) {
-        return "ACCEPT_ITEM_REQUIRED|"
-            + (String) currentEntry.getKey()
-            + "|"
-            + (String) currentEntry.getValue();
+    for (String alternative : alternatives) {
+      if (hasHistory(db, owner, alternative)) {
+        return true;
       }
     }
+    return false;
+  }
 
-    for (Entry localEntry : currentValue.child("Licenses").pairs().entrySet()) {
-      if (number(
-              inputConnection,
-              "SELECT COUNT(*) FROM character_stage_license WHERE character_id=? AND"
-                  + " stage_id=? AND difficulty=?",
-              eligibilityFailureId,
-              localEntry.getKey(),
-              localEntry.getValue())
-          == 0L) {
-        return "ACCEPT_LICENSE_REQUIRED|"
-            + (String) localEntry.getKey()
-            + "|"
-            + (String) localEntry.getValue();
+  static String questRequirementsFailure(Connection db, long owner, QuestRulesDao.Value accept)
+      throws Exception {
+    for (var item : accept.child("Items").pairs().entrySet()) {
+      if (RewardInventory.count(db, owner, item.getKey()) < Long.parseLong(item.getValue())) {
+        return "ACCEPT_ITEM_REQUIRED|" + item.getKey() + "|" + item.getValue();
       }
     }
-
-    for (QuestRulesDao.Value localValue : currentValue.children()) {
-      if (!Set.of(
-                  "Classes",
-                  "Level",
-                  "Items",
-                  "Licenses",
-                  "PrecedingQuests",
-                  "PrecedingQuestsTypeOr",
-                  "InacceptableQuests",
-                  "InacceptableWhenCompleted")
-              .contains(localValue.name())
-          && QuestRuntimeDao.meaningful(localValue)) {
-        return "ACCEPT_CONDITION_UNSUPPORTED|" + localValue.name();
+    String license = "SELECT COUNT(*) FROM character_stage_license WHERE character_id=?"
+        + " AND stage_id=? AND difficulty=?";
+    for (var required : accept.child("Licenses").pairs().entrySet()) {
+      if (number(db, license, owner, required.getKey(), required.getValue()) == 0) {
+        return "ACCEPT_LICENSE_REQUIRED|" + required.getKey() + "|" + required.getValue();
       }
     }
-
+    for (var condition : accept.children()) {
+      if (!QuestRuntimeDao.KNOWN_ACCEPT_FIELDS.contains(condition.name())
+          && QuestRuntimeDao.meaningful(condition)) {
+        return "ACCEPT_CONDITION_UNSUPPORTED|" + condition.name();
+      }
+    }
     return "";
   }
 }

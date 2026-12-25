@@ -30,6 +30,8 @@ public final class QuestAlternativeRegression {
     try (var db = new Database(file.toString())) {
       db.applySchema();
       setup(db, original);
+      registrationRollback(db);
+      indexedEligibilityAfterLevelChange(db);
       run(db);
     }
     try (var reopened = new Database(file.toString())) {
@@ -117,6 +119,49 @@ public final class QuestAlternativeRegression {
         need(insert.executeUpdate() == 1, "missing rule");
       }
     }
+  }
+
+  private static void registrationRollback(Database db) throws Exception {
+    var runtime = new QuestRuntimeDao(db);
+    var duplicate = java.util.List.of(FIRST, FIRST);
+    String trigger = """
+        CREATE TRIGGER registration_reject BEFORE INSERT ON character_quest WHEN NEW.character_id=1
+        BEGIN SELECT RAISE(ROLLBACK,'ordinary quest registration store failure'); END
+        """;
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute(trigger);
+      try {
+        runtime.registerAvailable(1, duplicate);
+        throw new AssertionError("registration reported success after database rollback");
+      } catch (IllegalStateException failed) {
+        var cause = failed.getCause();
+        need(cause instanceof java.sql.SQLException, "missing database cause");
+        need(cause.getMessage().contains("ordinary quest registration store failure"),
+            "original registration failure was lost: " + cause.getMessage());
+      } finally {
+        sql.execute("DROP TRIGGER registration_reject");
+      }
+      try (var rows = sql.executeQuery("SELECT count(*) FROM character_quest WHERE character_id IN (1,2)")) {
+        need(rows.next() && rows.getInt(1) == 0, "failed registration changed either player");
+      }
+    }
+    need(runtime.registerAvailable(1, duplicate) == 1, "one real registration after retry");
+    need(runtime.registerAvailable(1, duplicate) == 0, "duplicate replay changed a registration");
+    System.out.println("registrationRollback=original-cause-preserved retry=1 replay=0 other-owner=0");
+  }
+
+  private static void indexedEligibilityAfterLevelChange(Database db) throws Exception {
+    var indexed = new QuestRuntimeDao(db, true);
+    need(indexed.hasStageIndex(), "missing real fixture index");
+    var candidate = java.util.List.of(FIRST, FIRST);
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      need(sql.executeUpdate("UPDATE game_character SET level=74 WHERE id=2") == 1, "role level 74");
+      need(indexed.registerStageAvailable(2, candidate, false) == 0, "offered below level 75");
+      need(sql.executeUpdate("UPDATE game_character SET level=75 WHERE id=2") == 1, "role level 75");
+      need(indexed.registerStageAvailable(2, candidate, false) == 1, "missing at minimum level");
+      need(indexed.registerStageAvailable(2, candidate, false) == 0, "indexed ordinary replay wrote again");
+    }
+    System.out.println("indexedRegistration=original-minimum-75 below=0 at=1 replay=0");
   }
 
   private static void run(Database db) throws Exception {

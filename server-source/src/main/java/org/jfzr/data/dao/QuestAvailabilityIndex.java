@@ -39,43 +39,54 @@ final class QuestAvailabilityIndex {
       return 0;
     }
 
-    try (var currentConnection = store.db.open()) {
-      QuestRuntimeDao.Role role = QuestEligibilityRules.role(currentConnection, owner);
-      BitSet eligible = store.availability.forRole(role);
-      var state = new AvailabilityState(currentConnection, owner);
-      var pending = new ArrayList<AcceptRule>();
-      if (everywhere) {
-        eligible.and(store.availability.listedQuests);
-        for (int i = eligible.nextSetBit(0); i >= 0; i = eligible.nextSetBit(i + 1)) {
-          collectCandidate(pending, state, store.availability.rules.get(i));
-        }
-      } else {
-        for (String id : new LinkedHashSet<>(ids)) {
-          Integer i = store.availability.byId.get(id);
-          if (i != null && eligible.get(i)) {
-            collectCandidate(pending, state, store.availability.rules.get(i));
-          }
-        }
-      }
+    try (var db = store.db.open()) {
+      var pending = candidates(store.availability, db, owner, ids, everywhere);
       if (pending.isEmpty()) {
         return 0;
       }
-
-      try (var tx = new org.jfzr.feature.WriteTxn(currentConnection)) {
-        // Re-check live state inside IMMEDIATE transaction so concurrent mutations remain
-        // linearizable.
-        var liveState = new AvailabilityState(currentConnection, owner);
-        var confirmed = new ArrayList<AcceptRule>(pending.size());
-        for (AcceptRule rule : pending) {
-          collectCandidate(confirmed, liveState, rule);
-        }
-        int inserted = confirmed.isEmpty() ? 0 : insertAvailable(currentConnection, owner, confirmed);
+      try (var tx = new org.jfzr.feature.WriteTxn(db)) {
+        int inserted = confirmAvailable(db, owner, pending);
         tx.commit();
         return inserted;
       }
     } catch (Exception failure) {
       throw new IllegalStateException("Refresh indexed quest eligibility failed", failure);
     }
+  }
+
+  private static List<AcceptRule> candidates(AvailabilityIndex index, Connection db, long owner,
+      List<String> ids, boolean everywhere) throws Exception {
+    var eligible = index.forRole(QuestEligibilityRules.role(db, owner));
+    var state = new AvailabilityState(db, owner);
+    var pending = new ArrayList<AcceptRule>();
+    if (everywhere) {
+      eligible.and(index.listedQuests);
+      for (int slot = eligible.nextSetBit(0); slot >= 0; slot = eligible.nextSetBit(slot + 1)) {
+        collectCandidate(pending, state, index.rules.get(slot));
+      }
+      return pending;
+    }
+    for (String id : new LinkedHashSet<>(ids)) {
+      Integer slot = index.byId.get(id);
+      if (slot != null && eligible.get(slot)) {
+        collectCandidate(pending, state, index.rules.get(slot));
+      }
+    }
+    return pending;
+  }
+
+  private static int confirmAvailable(Connection db, long owner, List<AcceptRule> pending)
+      throws Exception {
+    // Read level, class and progress from the same writer-held snapshot.
+    var role = QuestEligibilityRules.role(db, owner);
+    var live = new AvailabilityState(db, owner);
+    var confirmed = new ArrayList<AcceptRule>(pending.size());
+    for (var rule : pending) {
+      if (rule.acceptsRole(role)) {
+        collectCandidate(confirmed, live, rule);
+      }
+    }
+    return confirmed.isEmpty() ? 0 : insertAvailable(db, owner, confirmed);
   }
 
   static void collectCandidate(List<AcceptRule> pending, AvailabilityState state, AcceptRule rule)
@@ -186,38 +197,43 @@ final class QuestAvailabilityIndex {
 
     static AvailabilityIndex load(Database db) {
       long start = System.nanoTime();
-      var rules = new ArrayList<AcceptRule>();
-      var listed = new BitSet();
-      try (var currentConnection = db.open(); var statement = currentConnection.createStatement()) {
-        var listedIds = new HashSet<String>(4096);
-        try (var qRows = statement.executeQuery("SELECT DISTINCT Id FROM Quest")) {
-          while (qRows.next()) {
-            listedIds.add(qRows.getString(1));
-          }
-        }
-        try (var rows = statement.executeQuery(
-                 "SELECT quest_id,category,level,definition_xml FROM quest_rule_definition ORDER BY"
-                 + " quest_id")) {
-          while (rows.next()) {
-            String qid = rows.getString(1);
-            var rule = new QuestRulesDao.Rule(
-                qid, rows.getString(2), rows.getInt(3), QuestRulesDao.parse(rows.getString(4)));
-            if (listedIds.contains(qid)) {
-              listed.set(rules.size());
-            }
-
-            rules.add(AcceptRule.from(rule));
-          }
-        }
-        var result = new AvailabilityIndex(rules, listed);
-        QuestRuntimeDao.log.info("[phase4] quest index ready rules={} listed={} ns={}", rules.size(),
-            listed.cardinality(), System.nanoTime() - start);
-        return result;
+      try (var connection = db.open(); var query = connection.createStatement()) {
+        var index = readRules(query);
+        QuestRuntimeDao.log.info("[phase4] quest index ready rules={} listed={} ns={}",
+            index.rules.size(), index.listedQuests.cardinality(), System.nanoTime() - start);
+        return index;
       } catch (Exception incomplete) {
         QuestRuntimeDao.log.warn("[phase4] quest index unavailable; using existing registration: {}",
             incomplete.toString());
         return null;
       }
+    }
+
+    private static Set<String> listedIds(java.sql.Statement query) throws Exception {
+      var ids = new HashSet<String>(4096);
+      try (var rows = query.executeQuery("SELECT DISTINCT Id FROM Quest")) {
+        while (rows.next()) {
+          ids.add(rows.getString(1));
+        }
+      }
+      return ids;
+    }
+
+    private static AvailabilityIndex readRules(java.sql.Statement query) throws Exception {
+      var ids = listedIds(query);
+      var rules = new ArrayList<AcceptRule>();
+      var listed = new BitSet();
+      String sql = "SELECT quest_id,category,level,definition_xml FROM quest_rule_definition ORDER BY quest_id";
+      try (var rows = query.executeQuery(sql)) {
+        while (rows.next()) {
+          String id = rows.getString(1);
+          var rule = new QuestRulesDao.Rule(id, rows.getString(2), rows.getInt(3),
+              QuestRulesDao.parse(rows.getString(4)));
+          listed.set(rules.size(), ids.contains(id));
+          rules.add(AcceptRule.from(rule));
+        }
+      }
+      return new AvailabilityIndex(rules, listed);
     }
   }
 
@@ -241,6 +257,11 @@ final class QuestAvailabilityIndex {
               && accept.children().stream().noneMatch(field
                   -> !QuestRuntimeDao.KNOWN_ACCEPT_FIELDS.contains(field.name())
                       && QuestRuntimeDao.meaningful(field)));
+    }
+
+    boolean acceptsRole(QuestRuntimeDao.Role role) {
+      boolean sameClass = classes.isEmpty() || (role.classCode() != null && classes.contains(role.classCode()));
+      return sameClass && acceptsLevel(role.level());
     }
 
     boolean acceptsLevel(int level) {
@@ -268,32 +289,22 @@ final class QuestAvailabilityIndex {
       this.loadLicenses();
     }
 
-    private PreparedStatement forOwner(String sql) throws Exception {
-      var statement = this.connection.prepareStatement(sql);
-      try {
-        statement.setLong(1, this.owner);
-        return statement;
-      } catch (Exception failure) {
-        try {
-          statement.close();
-        } catch (Exception close) {
-          failure.addSuppressed(close);
-        }
-        throw failure;
-      }
+    private java.sql.ResultSet rowsForOwner(PreparedStatement query) throws java.sql.SQLException {
+      query.setLong(1, this.owner);
+      return query.executeQuery();
     }
 
     private void loadQuests() throws Exception {
       try (var findCharacterQuestHistory =
-               this.forOwner("SELECT quest_id FROM character_quest_history WHERE character_id=?");
-          var rows = findCharacterQuestHistory.executeQuery()) {
+               this.connection.prepareStatement("SELECT quest_id FROM character_quest_history WHERE character_id=?");
+          var rows = rowsForOwner(findCharacterQuestHistory)) {
         while (rows.next()) {
           this.history.add(rows.getString(1));
         }
       }
       try (var findCharacterQuest =
-               this.forOwner("SELECT quest_id,state FROM character_quest WHERE character_id=?");
-          var rows = findCharacterQuest.executeQuery()) {
+               this.connection.prepareStatement("SELECT quest_id,state FROM character_quest WHERE character_id=?");
+          var rows = rowsForOwner(findCharacterQuest)) {
         while (rows.next()) {
           String id = rows.getString(1);
           String state = rows.getString(2);
@@ -306,10 +317,10 @@ final class QuestAvailabilityIndex {
     }
 
     private void loadRewards() throws Exception {
-      try (var findCharacterQuestRewardEvent = this.forOwner("""
+      try (var findCharacterQuestRewardEvent = this.connection.prepareStatement("""
                   SELECT quest_id,cycle FROM character_quest_reward_event WHERE character_id=? AND event='COMPLETE'
                   """);
-          var rows = findCharacterQuestRewardEvent.executeQuery()) {
+          var rows = rowsForOwner(findCharacterQuestRewardEvent)) {
         while (rows.next()) {
           String id = rows.getString(1);
           this.cycles.computeIfAbsent(id, ignored -> new HashSet<>()).add(rows.getString(2));
@@ -319,9 +330,9 @@ final class QuestAvailabilityIndex {
     }
 
     private void loadLicenses() throws Exception {
-      try (var findCharacterStageLicense = this.forOwner(
+      try (var findCharacterStageLicense = this.connection.prepareStatement(
                "SELECT stage_id,difficulty FROM character_stage_license WHERE character_id=?");
-          var rows = findCharacterStageLicense.executeQuery()) {
+          var rows = rowsForOwner(findCharacterStageLicense)) {
         while (rows.next()) {
           this.licenses.add(new LicenseKey(rows.getString(1), rows.getString(2)));
         }
