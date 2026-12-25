@@ -33,15 +33,8 @@ public final class QuestRulesDao {
   public static final QuestRulesDao.Value EMPTY = new QuestRulesDao.Value("", "", "", List.of());
   private static final java.util.concurrent.ConcurrentHashMap<String, QuestRulesDao.Value>
       PARSED_VALUES = new java.util.concurrent.ConcurrentHashMap<>(2560);
-  private static final ThreadLocal<javax.xml.parsers.DocumentBuilder> BUILDERS =
-      ThreadLocal.withInitial(
-          () -> {
-            try {
-              return factory().newDocumentBuilder();
-            } catch (Exception failure) {
-              throw new IllegalStateException("Cannot initialize XML builder", failure);
-            }
-          });
+  private static final ThreadLocal<QuestValueReader> VALUE_READERS =
+      ThreadLocal.withInitial(QuestValueReader::new);
 
   public QuestRulesDao(Database inputDb) {
     this.db = inputDb;
@@ -129,10 +122,7 @@ public final class QuestRulesDao {
           parseKey,
           xml -> {
             try {
-              javax.xml.parsers.DocumentBuilder builder = BUILDERS.get();
-              builder.reset();
-              return read(
-                  builder.parse(new InputSource(new StringReader(xml))).getDocumentElement());
+              return VALUE_READERS.get().parse(xml);
             } catch (Exception failure) {
               throw new IllegalStateException(failure);
             }

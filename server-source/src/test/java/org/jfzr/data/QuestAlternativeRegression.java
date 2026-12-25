@@ -22,6 +22,7 @@ public final class QuestAlternativeRegression {
   private static final String[] STAGES = {"Action01_St01", "Action01_St02", "Action01_St03", "Action01_St04"};
 
   public static void main(String[] args) throws Exception {
+    ruleValueReading();
     Path original = Path.of(args[0]);
     Path scratch = Path.of(args[1]).toRealPath();
     Path file = scratch.resolve("owned-alternatives.db");
@@ -35,6 +36,27 @@ public final class QuestAlternativeRegression {
       verify(reopened, true);
     }
     System.out.printf("quest alternatives OK pid=%d%n", ProcessHandle.current().pid());
+  }
+
+  public static void ruleValueReading() throws Exception {
+    String raw = """
+        <?xml version="1.0"?>
+        <q:Quest xmlns:q="urn:owned"><Name type="string" value="A &amp; B"/>
+          ignored text <Step value="one"/><!-- no value --> <Step value="two"/>
+          <Outer extra="kept out of the value model"><Inner type="empty"/></Outer>
+          <Unicode value="&#x6708;"/><Empty/><q:Namespaced value="z"/>
+        </q:Quest>""";
+    var expected = QuestRulesDao.read(QuestRulesDao.documentText(raw).getDocumentElement());
+    need(QuestRulesDao.parse(raw).equals(expected), "full ordered quest value tree differs from DOM");
+    try {
+      QuestRulesDao.parse("<Quest><unfinished></Quest>");
+      throw new AssertionError("incomplete quest accepted");
+    } catch (org.xml.sax.SAXParseException expectedFailure) {
+      need(expectedFailure.getLineNumber() > 0, "missing XML error location");
+    }
+    String next = "<Quest><Only value='again'/></Quest>";
+    need(QuestRulesDao.parse(next).children().size() == 1, "partial previous quest survived");
+    need(QuestRulesDao.parse(next).value("Only").equals("again"), "next valid quest was damaged");
   }
 
   private static void executeResource(Connection connection, String resource) throws Exception {
