@@ -24,9 +24,26 @@ public final class OrderedXmlBatch {
     var readers = ThreadLocal.withInitial(newReader);
     var names = Thread.ofPlatform().daemon().name("catalog-xml-", 0).factory();
     try (var pool = Executors.newFixedThreadPool(workers, names)) {
-      var work = sorted.stream()
-          .map(path -> CompletableFuture.supplyAsync(() -> readers.get().apply(path), pool)).toList();
-      return work.stream().map(CompletableFuture::join).toList();
+      // Bound queued futures while keeping arbitrary-sized files available to all workers.
+      int size = sorted.size();
+      int batch = Math.max(1, Math.min(8, (size + workers * 8 - 1) / (workers * 8)));
+      var tasks = new java.util.ArrayList<CompletableFuture<List<T>>>();
+      for (int first = 0; first < size; first += batch) {
+        var group = sorted.subList(first, Math.min(size, first + batch));
+        tasks.add(CompletableFuture.supplyAsync(() -> {
+          var parser = readers.get();
+          var values = new java.util.ArrayList<T>(group.size());
+          for (Path path : group) {
+            values.add(parser.apply(path));
+          }
+          return values;
+        }, pool));
+      }
+      var ordered = new java.util.ArrayList<T>(size);
+      for (var task : tasks) {
+        ordered.addAll(task.join());
+      }
+      return java.util.Collections.unmodifiableList(ordered);
     } catch (CompletionException failure) {
       if (failure.getCause() instanceof RuntimeException original) {
         throw original;

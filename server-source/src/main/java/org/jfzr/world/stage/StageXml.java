@@ -7,10 +7,8 @@
 package org.jfzr.world.stage;
 
 import java.io.ByteArrayInputStream;
-import java.io.InputStreamReader;
 import java.math.BigDecimal;
 import java.nio.charset.Charset;
-import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -65,10 +63,10 @@ final class StageXml {
         && data[1] == (byte) 0xbb && data[2] == (byte) 0xbf) {
       prefix = 3;
     }
-    var decoder = encoding.newDecoder().onMalformedInput(CodingErrorAction.REPORT);
-    try (var bytes = new ByteArrayInputStream(data, prefix, data.length - prefix);
-        var input = new InputStreamReader(bytes, decoder)) {
-      var root = builder.parse(new InputSource(input)).getDocumentElement();
+    try (var bytes = new ByteArrayInputStream(data, prefix, data.length - prefix)) {
+      var input = new InputSource(bytes);
+      input.setEncoding(encoding.name());
+      var root = builder.parse(input).getDocumentElement();
       if (!"allm".equals(root.getTagName())) {
         throw new IllegalArgumentException("Not an AllM document: " + file);
       }
