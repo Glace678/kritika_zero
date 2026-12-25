@@ -22,17 +22,17 @@ final class CashCatalogQueries {
       + " limit_week, limit_time, is_buyable_vip FROM ";
 
   static List<FeatureDb.Product> products(FeatureDb owner,
-      String productsKey, String inputProductsKey, boolean enabled, int productsIndex) {
+      String category, String subcategory, boolean enabled, int limit) {
     StringBuilder textBuilder =
         new StringBuilder(
             CashCatalogQueries.PRODUCT_SELECT
                 + owner.catalog()
                 + " WHERE on_shelf=1");
-    if (productsKey != null && !productsKey.isEmpty()) {
+    if (category != null && !category.isEmpty()) {
       textBuilder.append(" AND category=?");
     }
 
-    if (inputProductsKey != null && !inputProductsKey.isEmpty()) {
+    if (subcategory != null && !subcategory.isEmpty()) {
       textBuilder.append(" AND sub_category=?");
     }
 
@@ -41,30 +41,21 @@ final class CashCatalogQueries {
     }
 
     textBuilder.append(" ORDER BY featured DESC, sub_category, sort LIMIT ?");
-    ArrayList entries = new ArrayList();
 
-    try {
-      try (Connection connection = owner.db.open();
-          PreparedStatement statement = connection.prepareStatement(textBuilder.toString()); ) {
-        int number = 1;
-        if (productsKey != null && !productsKey.isEmpty()) {
-          statement.setString(number++, productsKey);
-        }
-
-        if (inputProductsKey != null && !inputProductsKey.isEmpty()) {
-          statement.setString(number++, inputProductsKey);
-        }
-
-        statement.setInt(number++, Math.max(1, productsIndex));
-
-        try (ResultSet rows = statement.executeQuery()) {
-          while (rows.next()) {
-            entries.add(readProduct(rows));
-          }
-        }
+    try (Connection connection = owner.db.open();
+        PreparedStatement statement = connection.prepareStatement(textBuilder.toString())) {
+      int number = 1;
+      if (category != null && !category.isEmpty()) {
+        statement.setString(number++, category);
       }
 
-      return entries;
+      if (subcategory != null && !subcategory.isEmpty()) {
+        statement.setString(number++, subcategory);
+      }
+
+      statement.setInt(number++, Math.max(1, limit));
+
+      return readProducts(statement);
     } catch (Exception currentFailure) {
       throw new IllegalStateException("\u67e5\u8be2\u5546\u54c1\u5931\u8d25", currentFailure);
     }
@@ -76,12 +67,10 @@ final class CashCatalogQueries {
             connection.prepareStatement(
                 CashCatalogQueries.PRODUCT_SELECT
                     + owner.catalog()
-                    + " WHERE product_id=?"); ) {
+                    + " WHERE product_id=?")) {
       statement.setString(1, productKey);
 
-      try (ResultSet rows = statement.executeQuery()) {
-        return rows.next() ? readProduct(rows) : null;
-      }
+      return readFirstProduct(statement);
     } catch (Exception currentFailure) {
       throw new IllegalStateException(
           "\u67e5\u8be2\u5546\u54c1\u5931\u8d25: " + productKey, currentFailure);
@@ -94,12 +83,10 @@ final class CashCatalogQueries {
             connection.prepareStatement(
                 CashCatalogQueries.PRODUCT_SELECT
                     + owner.catalog()
-                    + " WHERE oid_product=?"); ) {
+                    + " WHERE oid_product=?")) {
       statement.setLong(1, productByOidId);
 
-      try (ResultSet rows = statement.executeQuery()) {
-        return rows.next() ? readProduct(rows) : null;
-      }
+      return readFirstProduct(statement);
     } catch (Exception currentFailure) {
       throw new IllegalStateException(
           "\u6309 oid \u67e5\u8be2\u5546\u54c1\u5931\u8d25: " + productByOidId, currentFailure);
@@ -112,12 +99,10 @@ final class CashCatalogQueries {
             connection.prepareStatement(
                 CashCatalogQueries.PRODUCT_SELECT
                     + owner.catalog()
-                    + " WHERE item_row_id=? LIMIT 1"); ) {
+                    + " WHERE item_row_id=? LIMIT 1")) {
       statement.setLong(1, productByItemRowId);
 
-      try (ResultSet rows = statement.executeQuery()) {
-        return rows.next() ? readProduct(rows) : null;
-      }
+      return readFirstProduct(statement);
     } catch (Exception currentFailure) {
       throw new IllegalStateException(
           "\u6309 item_row_id \u67e5\u8be2\u5546\u54c1\u5931\u8d25: " + productByItemRowId,
@@ -126,21 +111,34 @@ final class CashCatalogQueries {
   }
 
   static List<String> productIds(FeatureDb owner) {
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<String>();
 
-    try {
-      try (Connection connection = owner.db.open();
-          Statement statement = connection.createStatement();
-          ResultSet rows = statement.executeQuery("SELECT product_id FROM " + owner.catalog()); ) {
-        while (rows.next()) {
-          entries.add(rows.getString(1));
-        }
+    try (Connection connection = owner.db.open();
+        Statement statement = connection.createStatement();
+        ResultSet rows = statement.executeQuery("SELECT product_id FROM " + owner.catalog())) {
+      while (rows.next()) {
+        entries.add(rows.getString(1));
       }
-
       return entries;
     } catch (Exception currentFailure) {
       throw new IllegalStateException("\u8bfb\u53d6\u5546\u54c1 Id \u5931\u8d25", currentFailure);
     }
+  }
+
+  private static FeatureDb.Product readFirstProduct(PreparedStatement statement) throws Exception {
+    try (ResultSet rows = statement.executeQuery()) {
+      return rows.next() ? readProduct(rows) : null;
+    }
+  }
+
+  private static List<FeatureDb.Product> readProducts(PreparedStatement statement) throws Exception {
+    var matches = new ArrayList<FeatureDb.Product>();
+    try (ResultSet rows = statement.executeQuery()) {
+      while (rows.next()) {
+        matches.add(readProduct(rows));
+      }
+    }
+    return matches;
   }
 
   static FeatureDb.Product readProduct(ResultSet rows) throws Exception {
@@ -186,16 +184,16 @@ final class CashCatalogQueries {
   }
 
   static List<FeatureDb.Product> productsByCategoryId(FeatureDb owner,
-      int productsByCategoryIdIndex,
-      int inputProductsByCategoryIdIndex,
+      int categoryId,
+      int limit,
       boolean enabled,
-      int localProductsByCategoryIdIndex) {
+      int offset) {
     StringBuilder textBuilder =
         new StringBuilder(
             CashCatalogQueries.PRODUCT_SELECT
                 + owner.catalog()
                 + " WHERE on_shelf=1");
-    if (productsByCategoryIdIndex > 0) {
+    if (categoryId > 0) {
       textBuilder.append(" AND category_id=?");
     }
 
@@ -204,45 +202,33 @@ final class CashCatalogQueries {
     }
 
     textBuilder.append(" ORDER BY featured DESC, sub_category, sort LIMIT ? OFFSET ?");
-    ArrayList entries = new ArrayList();
 
-    try {
-      try (Connection connection = owner.db.open();
-          PreparedStatement statement = connection.prepareStatement(textBuilder.toString()); ) {
-        int number = 1;
-        if (productsByCategoryIdIndex > 0) {
-          statement.setInt(number++, productsByCategoryIdIndex);
-        }
-
-        statement.setInt(number++, Math.max(1, inputProductsByCategoryIdIndex));
-        statement.setInt(number, Math.max(0, localProductsByCategoryIdIndex));
-
-        try (ResultSet rows = statement.executeQuery()) {
-          while (rows.next()) {
-            entries.add(readProduct(rows));
-          }
-        }
+    try (Connection connection = owner.db.open();
+        PreparedStatement statement = connection.prepareStatement(textBuilder.toString())) {
+      int number = 1;
+      if (categoryId > 0) {
+        statement.setInt(number++, categoryId);
       }
 
-      return entries;
+      statement.setInt(number++, Math.max(1, limit));
+      statement.setInt(number, Math.max(0, offset));
+
+      return readProducts(statement);
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Cannot query cash_product by category", currentFailure);
     }
   }
 
   static List<Integer> allCategoryIds(FeatureDb owner) {
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<Integer>();
 
-    try {
-      try (Connection connection = owner.db.open();
-          Statement statement = connection.createStatement();
-          ResultSet rows =
-              statement.executeQuery("SELECT id FROM cash_shop_category ORDER BY id"); ) {
-        while (rows.next()) {
-          entries.add(rows.getInt(1));
-        }
+    try (Connection connection = owner.db.open();
+        Statement statement = connection.createStatement();
+        ResultSet rows =
+            statement.executeQuery("SELECT id FROM cash_shop_category ORDER BY id")) {
+      while (rows.next()) {
+        entries.add(rows.getInt(1));
       }
-
       return entries;
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Cannot read cash_shop_category ids", currentFailure);
@@ -254,7 +240,7 @@ final class CashCatalogQueries {
         Statement statement = connection.createStatement();
         ResultSet rows =
             statement.executeQuery(
-                "SELECT count(*) FROM " + owner.catalog() + " WHERE on_shelf=1 AND featured=1"); ) {
+                "SELECT count(*) FROM " + owner.catalog() + " WHERE on_shelf=1 AND featured=1")) {
       return rows.next() ? rows.getInt(1) : 0;
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Cannot count featured", currentFailure);
@@ -263,53 +249,35 @@ final class CashCatalogQueries {
 
   static List<FeatureDb.Product> productsFeatured(FeatureDb owner,
       int productsFeaturedIndex, int inputProductsFeaturedIndex) {
-    ArrayList entries = new ArrayList();
 
-    try {
-      try (Connection connection = owner.db.open();
-          PreparedStatement statement =
-              connection.prepareStatement(
-                  CashCatalogQueries.PRODUCT_SELECT
-                      + owner.catalog()
-                      + " WHERE on_shelf=1 AND featured=1 ORDER BY sort LIMIT ? OFFSET ?"); ) {
-        statement.setInt(1, Math.max(1, productsFeaturedIndex));
-        statement.setInt(2, Math.max(0, inputProductsFeaturedIndex));
+    try (Connection connection = owner.db.open();
+        PreparedStatement statement =
+            connection.prepareStatement(
+                CashCatalogQueries.PRODUCT_SELECT
+                    + owner.catalog()
+                    + " WHERE on_shelf=1 AND featured=1 ORDER BY sort LIMIT ? OFFSET ?")) {
+      statement.setInt(1, Math.max(1, productsFeaturedIndex));
+      statement.setInt(2, Math.max(0, inputProductsFeaturedIndex));
 
-        try (ResultSet rows = statement.executeQuery()) {
-          while (rows.next()) {
-            entries.add(readProduct(rows));
-          }
-        }
-      }
-
-      return entries;
+      return readProducts(statement);
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Cannot query featured products", currentFailure);
     }
   }
 
-  static List<FeatureDb.Product> productsNew(FeatureDb owner, int productsNewIndex, int inputProductsNewIndex) {
+  static List<FeatureDb.Product> productsNew(FeatureDb owner, int limit, int offset) {
     StringBuilder textBuilder =
         new StringBuilder(
             CashCatalogQueries.PRODUCT_SELECT
                 + owner.catalog()
                 + " WHERE on_shelf=1 AND is_new = 1 ORDER BY id DESC LIMIT ? OFFSET ?");
-    ArrayList entries = new ArrayList();
 
-    try {
-      try (Connection connection = owner.db.open();
-          PreparedStatement statement = connection.prepareStatement(textBuilder.toString()); ) {
-        statement.setInt(1, Math.max(1, productsNewIndex));
-        statement.setInt(2, Math.max(0, inputProductsNewIndex));
+    try (Connection connection = owner.db.open();
+        PreparedStatement statement = connection.prepareStatement(textBuilder.toString())) {
+      statement.setInt(1, Math.max(1, limit));
+      statement.setInt(2, Math.max(0, offset));
 
-        try (ResultSet rows = statement.executeQuery()) {
-          while (rows.next()) {
-            entries.add(readProduct(rows));
-          }
-        }
-      }
-
-      return entries;
+      return readProducts(statement);
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Cannot query cash_product by tag", currentFailure);
     }
@@ -323,7 +291,7 @@ final class CashCatalogQueries {
             + (countByCategoryIdIndex > 0 ? " AND category_id=?" : "");
 
     try (Connection connection = owner.db.open();
-        PreparedStatement statement = connection.prepareStatement(text); ) {
+        PreparedStatement statement = connection.prepareStatement(text)) {
       if (countByCategoryIdIndex > 0) {
         statement.setInt(1, countByCategoryIdIndex);
       }
@@ -339,7 +307,7 @@ final class CashCatalogQueries {
   static String categoryName(FeatureDb owner, int categoryNameIndex) {
     try (Connection connection = owner.db.open();
         PreparedStatement findCashShopCategory =
-            connection.prepareStatement("SELECT name FROM cash_shop_category WHERE id=?"); ) {
+            connection.prepareStatement("SELECT name FROM cash_shop_category WHERE id=?")) {
       findCashShopCategory.setInt(1, categoryNameIndex);
 
       try (ResultSet rows = findCashShopCategory.executeQuery()) {

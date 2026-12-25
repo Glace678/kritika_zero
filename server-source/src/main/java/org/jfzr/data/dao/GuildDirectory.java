@@ -107,30 +107,23 @@ final class GuildDirectory {
   }
 
   static List<GuildDao.Guild> search(GuildDao owner,
-      String searchKey,
-      int searchIndex,
-      int inputSearchIndex,
-      int localSearchIndex,
-      int searchIndex2) {
-    try (Connection connection = owner.db.open()) {
-      ArrayList entries;
-
-      String searchColumn;
-      if (searchIndex == 1) {
-        searchColumn = "g.promotion";
-      } else {
-        if (searchIndex == 2) {
-          searchColumn = "COALESCE(ch.name,'')";
-        } else {
-          searchColumn = "g.guild_id";
-        }
-      }
-      try (PreparedStatement findGameGuild =
+      String term,
+      int searchMode,
+      int minLevel,
+      int maxLevel,
+      int sortMode) {
+    String searchColumn = switch (searchMode) {
+      case 1 -> "g.promotion";
+      case 2 -> "COALESCE(ch.name,'')";
+      default -> "g.guild_id";
+    };
+    try (Connection connection = owner.db.open();
+        PreparedStatement findGameGuild =
           connection.prepareStatement(
               "SELECT g.* FROM game_guild g LEFT JOIN game_character ch ON ch.id=g.master_character_id WHERE g.hidden=0 AND g.novice=0 AND g.level>=? AND (?<=0 OR g.level<=?) AND "
                   + (searchColumn)
                   + " LIKE ? ORDER BY "
-                  + switch (searchIndex2) {
+                  + switch (sortMode) {
                     case 1 -> "g.guild_id DESC";
                     case 2 -> "COALESCE(ch.name,'') ASC";
                     case 3 -> "COALESCE(ch.name,'') DESC";
@@ -140,92 +133,77 @@ final class GuildDirectory {
                     case 7 -> "(SELECT count(*) FROM guild_member WHERE guild_id=g.id) DESC";
                     default -> "g.guild_id ASC";
                   })) {
-        findGameGuild.setInt(1, Math.max(0, inputSearchIndex));
-        findGameGuild.setInt(2, localSearchIndex);
-        findGameGuild.setInt(3, localSearchIndex);
-        findGameGuild.setString(4, "%" + Objects.toString(searchKey, "") + "%");
-        ArrayList currentEntries = new ArrayList();
+      findGameGuild.setInt(1, Math.max(0, minLevel));
+      findGameGuild.setInt(2, maxLevel);
+      findGameGuild.setInt(3, maxLevel);
+      findGameGuild.setString(4, "%" + Objects.toString(term, "") + "%");
+      var matches = new ArrayList<GuildDao.Guild>();
 
-        try (ResultSet rows = findGameGuild.executeQuery()) {
-          while (rows.next()) {
-            currentEntries.add(read(rows));
-          }
+      try (ResultSet rows = findGameGuild.executeQuery()) {
+        while (rows.next()) {
+          matches.add(read(rows));
         }
-
-        entries = currentEntries;
       }
 
-      return entries;
+      return matches;
     } catch (Exception failure) {
       throw new IllegalStateException(failure);
     }
   }
 
   static List<GuildDao.Member> members(GuildDao owner, long membersId) {
-    try {
-      ArrayList entries;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findGuildMember =
-              connection.prepareStatement(
-                  "SELECT m.*,ch.name,ch.level,ci.Id AS class_code,COALESCE(ri.player_serial,ch.id) AS oid_player FROM guild_member m JOIN game_character ch ON ch.id=m.character_id LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id LEFT JOIN character_protocol_identity ri ON ri.character_id=ch.id WHERE m.guild_id=? GROUP BY ch.id ORDER BY CASE m.grade WHEN 'MASTER' THEN 0 WHEN 'MANAGER' THEN 1 ELSE 2 END,ch.id"); ) {
-        findGuildMember.setLong(1, membersId);
-        ArrayList currentEntries = new ArrayList();
+    try (Connection connection = owner.db.open();
+        PreparedStatement findGuildMember =
+            connection.prepareStatement(
+                "SELECT m.*,ch.name,ch.level,ci.Id AS class_code,COALESCE(ri.player_serial,ch.id) AS oid_player FROM guild_member m JOIN game_character ch ON ch.id=m.character_id LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id LEFT JOIN character_protocol_identity ri ON ri.character_id=ch.id WHERE m.guild_id=? GROUP BY ch.id ORDER BY CASE m.grade WHEN 'MASTER' THEN 0 WHEN 'MANAGER' THEN 1 ELSE 2 END,ch.id"); ) {
+      findGuildMember.setLong(1, membersId);
+      var matches = new ArrayList<GuildDao.Member>();
 
-        try (ResultSet rows = findGuildMember.executeQuery()) {
-          while (rows.next()) {
-            currentEntries.add(
-                new GuildDao.Member(
-                    rows.getLong("character_id"),
-                    rows.getLong("guild_id"),
-                    rows.getString("name"),
-                    rows.getInt("level"),
-                    rows.getString("class_code"),
-                    rows.getString("grade"),
-                    rows.getString("title"),
-                    rows.getString("memo"),
-                    rows.getLong("joined_at"),
-                    rows.getLong("contribution"),
-                    rows.getLong("coin"),
-                    rows.getLong("oid_player")));
-          }
+      try (ResultSet rows = findGuildMember.executeQuery()) {
+        while (rows.next()) {
+          matches.add(
+              new GuildDao.Member(
+                  rows.getLong("character_id"),
+                  rows.getLong("guild_id"),
+                  rows.getString("name"),
+                  rows.getInt("level"),
+                  rows.getString("class_code"),
+                  rows.getString("grade"),
+                  rows.getString("title"),
+                  rows.getString("memo"),
+                  rows.getLong("joined_at"),
+                  rows.getLong("contribution"),
+                  rows.getLong("coin"),
+                  rows.getLong("oid_player")));
         }
-
-        entries = currentEntries;
       }
-
-      return entries;
+      return matches;
     } catch (Exception failure) {
       throw new IllegalStateException("Guild members read failed", failure);
     }
   }
 
   static List<GuildDao.Applicant> applicants(GuildDao owner, long applicantsId) {
-    try {
-      ArrayList entries;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findGuildApplication =
-              connection.prepareStatement(
-                  "SELECT a.character_id,ch.name,ch.level,ci.Id AS class_code,a.memo,COALESCE(ri.player_serial,ch.id) AS oid_player FROM guild_application a JOIN game_character ch ON ch.id=a.character_id LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id LEFT JOIN character_protocol_identity ri ON ri.character_id=ch.id WHERE a.guild_id=? GROUP BY ch.id ORDER BY a.created_at,ch.id"); ) {
-        findGuildApplication.setLong(1, applicantsId);
-        ArrayList currentEntries = new ArrayList();
+    try (Connection connection = owner.db.open();
+        PreparedStatement findGuildApplication =
+            connection.prepareStatement(
+                "SELECT a.character_id,ch.name,ch.level,ci.Id AS class_code,a.memo,COALESCE(ri.player_serial,ch.id) AS oid_player FROM guild_application a JOIN game_character ch ON ch.id=a.character_id LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id LEFT JOIN character_protocol_identity ri ON ri.character_id=ch.id WHERE a.guild_id=? GROUP BY ch.id ORDER BY a.created_at,ch.id"); ) {
+      findGuildApplication.setLong(1, applicantsId);
+      var matches = new ArrayList<GuildDao.Applicant>();
 
-        try (ResultSet rows = findGuildApplication.executeQuery()) {
-          while (rows.next()) {
-            currentEntries.add(
-                new GuildDao.Applicant(
-                    rows.getLong(1),
-                    rows.getString(2),
-                    rows.getString(4),
-                    rows.getInt(3),
-                    rows.getString(5),
-                    rows.getLong(6)));
-          }
+      try (ResultSet rows = findGuildApplication.executeQuery()) {
+        while (rows.next()) {
+          matches.add(
+              new GuildDao.Applicant(
+                  rows.getLong(1),
+                  rows.getString(2),
+                  rows.getString(4),
+                  rows.getInt(3),
+                  rows.getString(5),
+                  rows.getLong(6)));
         }
-
-        entries = currentEntries;
       }
-
-      return entries;
+      return matches;
     } catch (Exception failure) {
       throw new IllegalStateException(failure);
     }
