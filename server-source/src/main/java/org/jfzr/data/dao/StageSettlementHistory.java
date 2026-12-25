@@ -7,12 +7,12 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
-import java.util.TreeMap;
 
 final class StageSettlementHistory {
   static String defaultRank(StageSettlementDao owner) {
@@ -134,7 +134,7 @@ final class StageSettlementHistory {
       insertStageSettlementReward.executeUpdate();
     }
 
-    for (Entry entry : inputReward.statuses().entrySet()) {
+    for (var entry : inputReward.statuses().entrySet()) {
       try (PreparedStatement insertStageSettlementRewardStatus =
           connection.prepareStatement(
               "INSERT INTO stage_settlement_reward_status VALUES(?,?,?,?,?,?)")) {
@@ -142,115 +142,111 @@ final class StageSettlementHistory {
         insertStageSettlementRewardStatus.setString(2, saveKey);
         insertStageSettlementRewardStatus.setInt(3, saveIndex);
         insertStageSettlementRewardStatus.setInt(4, inputSaveIndex);
-        insertStageSettlementRewardStatus.setString(5, (String) entry.getKey());
-        insertStageSettlementRewardStatus.setDouble(6, (Double) entry.getValue());
+        insertStageSettlementRewardStatus.setString(5, entry.getKey());
+        insertStageSettlementRewardStatus.setDouble(6, entry.getValue());
         insertStageSettlementRewardStatus.executeUpdate();
       }
     }
   }
 
-  static StageSettlementDao.Run load(Connection connection, long loadId, String loadKey)
-      throws Exception {
-    StageSettlementDao.Run currentRun;
-    try (PreparedStatement findStageSettlementRun =
-        connection.prepareStatement(
-            "SELECT * FROM stage_settlement_run WHERE character_id=? AND run_id=?")) {
-      findStageSettlementRun.setLong(1, loadId);
-      findStageSettlementRun.setString(2, loadKey);
-
-      try (ResultSet rows = findStageSettlementRun.executeQuery()) {
-        if (!rows.next()) {
+  static StageSettlementDao.Run load(Connection db, long character, String runId) throws SQLException {
+    String sql = "SELECT * FROM stage_settlement_run WHERE character_id=? AND run_id=?";
+    try (var query = db.prepareStatement(sql)) {
+      query.setLong(1, character);
+      query.setString(2, runId);
+      try (var row = query.executeQuery()) {
+        if (!row.next()) {
           return null;
         }
-
-        ArrayList entries = readPersistedSettlementCards(rows, connection, loadId, loadKey);
-
-        Integer currentChosenIndex =
-            rows.getObject("chosen_index") instanceof Number localNumber
-                ? localNumber.intValue()
-                : null;
-        currentRun =
-            new StageSettlementDao.Run(
-                loadId,
-                loadKey,
-                rows.getString("stage_id"),
-                rows.getString("difficulty"),
-                rows.getString("clear_rank"),
-                rows.getString("rule_id"),
-                rows.getInt("stage_level"),
-                rows.getInt("vip_active") != 0,
-                rows.getInt("reward_count"),
-                List.copyOf(entries),
-                currentChosenIndex);
+        int cardCount = row.getInt("card_count");
+        int perCard = row.getInt("reward_count");
+        Integer chosen = row.getObject("chosen_index") instanceof Number number ? number.intValue() : null;
+        if (cardCount < 1 || cardCount > 16 || perCard < 1 || perCard > 16
+            || (chosen != null && (chosen < 0 || chosen >= cardCount))) {
+          throw new SQLException("Invalid saved settlement board dimensions or selection");
+        }
+        var cards = readCards(db, character, runId, cardCount, perCard);
+        return new StageSettlementDao.Run(character, runId, row.getString("stage_id"), row.getString("difficulty"),
+            row.getString("clear_rank"), row.getString("rule_id"), row.getInt("stage_level"),
+            row.getInt("vip_active") != 0, perCard, cards, chosen);
       }
     }
-
-    return currentRun;
   }
 
-  static ArrayList readPersistedSettlementCards(
-      ResultSet rows, Connection connection, long loadId, String loadKey) throws Exception {
-    ArrayList entries = new ArrayList();
-
-    for (int currentIndex = 0; currentIndex < rows.getInt("card_count"); currentIndex++) {
-      ArrayList currentEntries = new ArrayList();
-
-      try (PreparedStatement findStageSettlementReward =
-          connection.prepareStatement(
-              "SELECT * FROM stage_settlement_reward WHERE character_id=? AND run_id=? AND card_index=? ORDER BY reward_index")) {
-        findStageSettlementReward.setLong(1, loadId);
-        findStageSettlementReward.setString(2, loadKey);
-        findStageSettlementReward.setInt(3, currentIndex);
-
-        try (ResultSet currentRows = findStageSettlementReward.executeQuery()) {
-          while (currentRows.next()) {
-            TreeMap sortedLookup =
-                readPersistedRewardStatuses(connection, loadId, loadKey, currentIndex, currentRows);
-
-            Long currentInventoryId =
-                currentRows.getObject("inventory_id") instanceof Number currentNumber
-                    ? currentNumber.longValue()
-                    : null;
-            currentEntries.add(
-                new StageSettlementDao.Reward(
-                    currentRows.getString("kind"),
-                    currentRows.getString("item_id"),
-                    currentRows.getInt("quantity"),
-                    currentRows.getLong("gold"),
-                    currentRows.getString("grade"),
-                    currentRows.getInt("item_level"),
-                    currentRows.getLong("item_row_id"),
-                    currentRows.getInt("reward_type"),
-                    currentInventoryId,
-                    Map.copyOf(sortedLookup)));
-          }
-        }
+  private static List<StageSettlementDao.Card> readCards(Connection db, long character, String runId,
+      int cardCount, int perCard) throws SQLException {
+    var statuses = readStatuses(db, character, runId, cardCount, perCard);
+    String sql = """
+        SELECT * FROM stage_settlement_reward WHERE character_id=? AND run_id=?
+        ORDER BY card_index,reward_index
+        """;
+    try (var query = db.prepareStatement(sql)) {
+      query.setLong(1, character);
+      query.setString(2, runId);
+      try (var row = query.executeQuery()) {
+        return assembleCards(row, statuses, cardCount, perCard);
       }
-
-      entries.add(new StageSettlementDao.Card(currentIndex, List.copyOf(currentEntries)));
     }
-    return entries;
   }
 
-  static TreeMap readPersistedRewardStatuses(
-      Connection connection, long loadId, String loadKey, int currentIndex, ResultSet currentRows)
-      throws Exception {
-    TreeMap sortedLookup = new TreeMap();
-
-    try (PreparedStatement findStageSettlementRewardStatus =
-        connection.prepareStatement(
-            "SELECT status_key,value FROM stage_settlement_reward_status WHERE character_id=? AND run_id=? AND card_index=? AND reward_index=?")) {
-      findStageSettlementRewardStatus.setLong(1, loadId);
-      findStageSettlementRewardStatus.setString(2, loadKey);
-      findStageSettlementRewardStatus.setInt(3, currentIndex);
-      findStageSettlementRewardStatus.setInt(4, currentRows.getInt("reward_index"));
-
-      try (ResultSet localRows = findStageSettlementRewardStatus.executeQuery()) {
-        while (localRows.next()) {
-          sortedLookup.put(localRows.getString(1), localRows.getDouble(2));
-        }
+  private static List<StageSettlementDao.Card> assembleCards(ResultSet row,
+      Map<Integer, Map<String, Double>> statuses, int cardCount, int perCard) throws SQLException {
+    var cards = new ArrayList<StageSettlementDao.Card>(cardCount);
+    var rewards = new ArrayList<StageSettlementDao.Reward>(perCard);
+    while (row.next()) {
+      int card = row.getInt("card_index");
+      int slot = row.getInt("reward_index");
+      if (card != cards.size() || slot != rewards.size() || card >= cardCount) {
+        throw new SQLException("Saved settlement has a missing or unexpected reward slot");
+      }
+      var fields = statuses.remove(card * perCard + slot);
+      rewards.add(readReward(row, fields == null ? Map.of() : Map.copyOf(fields)));
+      if (rewards.size() == perCard) {
+        cards.add(new StageSettlementDao.Card(card, List.copyOf(rewards)));
+        rewards.clear();
       }
     }
-    return sortedLookup;
+    if (cards.size() != cardCount || !rewards.isEmpty() || !statuses.isEmpty()) {
+      throw new SQLException("Saved settlement has an incomplete board");
+    }
+    return List.copyOf(cards);
+  }
+
+  private static StageSettlementDao.Reward readReward(ResultSet row, Map<String, Double> statuses)
+      throws SQLException {
+    Long inventory = row.getObject("inventory_id") instanceof Number number ? number.longValue() : null;
+    return new StageSettlementDao.Reward(row.getString("kind"), row.getString("item_id"), row.getInt("quantity"),
+        row.getLong("gold"), row.getString("grade"), row.getInt("item_level"), row.getLong("item_row_id"),
+        row.getInt("reward_type"), inventory, statuses);
+  }
+
+  private static Map<Integer, Map<String, Double>> readStatuses(Connection db, long character, String runId,
+      int cardCount, int perCard) throws SQLException {
+    String sql = """
+        SELECT card_index,reward_index,status_key,value FROM stage_settlement_reward_status
+        WHERE character_id=? AND run_id=? ORDER BY card_index,reward_index,status_key
+        """;
+    try (var query = db.prepareStatement(sql)) {
+      query.setLong(1, character);
+      query.setString(2, runId);
+      try (var row = query.executeQuery()) {
+        return readStatusFields(row, cardCount, perCard);
+      }
+    }
+  }
+
+  private static Map<Integer, Map<String, Double>> readStatusFields(ResultSet row, int cardCount, int perCard)
+      throws SQLException {
+    var statuses = new HashMap<Integer, Map<String, Double>>();
+    while (row.next()) {
+      int card = row.getInt(1);
+      int slot = row.getInt(2);
+      if (card < 0 || card >= cardCount || slot < 0 || slot >= perCard) {
+        throw new SQLException("Saved settlement status is outside its board");
+      }
+      var fields = statuses.computeIfAbsent(card * perCard + slot, ignored -> new HashMap<>());
+      fields.put(row.getString(3), row.getDouble(4));
+    }
+    return statuses;
   }
 }
