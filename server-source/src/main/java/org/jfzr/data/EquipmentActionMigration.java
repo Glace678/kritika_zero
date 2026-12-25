@@ -6,8 +6,6 @@
 
 package org.jfzr.data;
 
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -27,33 +25,21 @@ public final class EquipmentActionMigration {
   }
 
   public static void apply(Database database) {
-    try {
-      try (Connection connection = database.open();
-          Statement statement = connection.createStatement(); ) {
-        connection.setAutoCommit(false);
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS equipment_slot_map(slot TEXT PRIMARY KEY,equip_tab TEXT NOT NULL,tab_index INTEGER NOT NULL,slot_index INTEGER NOT NULL,inventory_tab TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 0,required_unlock TEXT,UNIQUE(tab_index,slot_index))");
+    InventoryStartupStep.EQUIPMENT.apply(database);
+  }
 
-        if (!hasUnlockColumn(statement)) {
-          statement.execute("ALTER TABLE equipment_slot_map ADD COLUMN required_unlock TEXT");
-        }
+  static void populate(Connection connection) throws Exception {
+    try (var statement = connection.createStatement()) {
+      statement.execute(
+          ("CREATE TABLE IF NOT EXISTS equipment_slot_map(slot TEXT PRIMARY KEY,equip_tab TEXT NOT NULL,"
+              + "tab_index INTEGER NOT NULL,slot_index INTEGER NOT NULL,inventory_tab TEXT NOT NULL,"
+              + "enabled INTEGER NOT NULL DEFAULT 0,required_unlock TEXT,UNIQUE(tab_index,slot_index))"));
 
-        try (InputStream input =
-            EquipmentActionMigration.class.getResourceAsStream("/equipment_slot_defaults.sql")) {
-          if (input == null) {
-            throw new IllegalStateException("Missing equipment slot definitions");
-          }
-
-          for (String text :
-              Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
-            statement.execute(text);
-          }
-        }
-
-        connection.commit();
+      if (!hasUnlockColumn(statement)) {
+        statement.execute("ALTER TABLE equipment_slot_map ADD COLUMN required_unlock TEXT");
       }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Equipment slot migration failed", currentFailure);
+      InventoryStartupStep.executeResource(
+          statement, "/equipment_slot_defaults.sql", "Missing equipment slot definitions");
     }
   }
 }

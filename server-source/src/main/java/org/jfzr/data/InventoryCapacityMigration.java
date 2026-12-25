@@ -6,8 +6,6 @@
 
 package org.jfzr.data;
 
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -17,27 +15,14 @@ public final class InventoryCapacityMigration {
   private InventoryCapacityMigration() {}
 
   public static void apply(Database database) {
-    try (Connection connection = database.open();
-        Statement statement = connection.createStatement();
-        InputStream input =
-            InventoryCapacityMigration.class.getResourceAsStream(
-                "/inventory_capacity_defaults.sql"); ) {
-      if (input == null) {
-        throw new IllegalStateException("Missing inventory capacity schema");
-      }
+    InventoryStartupStep.CAPACITY.apply(database);
+  }
 
-      connection.setAutoCommit(false);
-
-      for (String text :
-          Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
-        statement.execute(text);
-      }
-
+  static void populate(Connection connection) throws Exception {
+    try (var statement = connection.createStatement()) {
+      InventoryStartupStep.executeResource(
+          statement, "/inventory_capacity_defaults.sql", "Missing inventory capacity schema");
       importExpansionProducts(connection, statement);
-
-      connection.commit();
-    } catch (Exception failure) {
-      throw new IllegalStateException("Migrate inventory capacity failed", failure);
     }
   }
 

@@ -6,48 +6,33 @@
 
 package org.jfzr.data;
 
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
-import java.sql.ResultSet;
 import java.sql.Statement;
 
 public final class DirectPurchaseMigration {
   private DirectPurchaseMigration() {}
 
   public static void apply(Database database) {
-    try (InputStream input =
-            DirectPurchaseMigration.class.getResourceAsStream(
-                "/direct_purchase_business_defaults.sql");
-        Connection connection = database.open(); ) {
+    InventoryStartupStep.SHOP.apply(database);
+  }
+
+  static void populate(Connection connection) throws Exception {
+    try (var input = DirectPurchaseMigration.class.getResourceAsStream("/direct_purchase_business_defaults.sql");
+        var statement = connection.createStatement()) {
       if (input == null) {
         throw new IllegalStateException("Missing direct-purchase business seed");
       }
-
-      connection.setAutoCommit(false);
-
-      try (Statement statement = connection.createStatement()) {
-        createCatalogTables(statement);
-        boolean currentEnabled;
-        try (ResultSet rows =
-            statement.executeQuery("SELECT EXISTS(SELECT 1 FROM direct_purchase_seed_source)")) {
-          currentEnabled = rows.next() && rows.getInt(1) != 0;
+      createCatalogTables(statement);
+      try (var rows = statement.executeQuery("SELECT EXISTS(SELECT 1 FROM direct_purchase_seed_source)")) {
+        if (rows.next() && rows.getInt(1) != 0) {
+          return;
         }
-
-        if (!currentEnabled) {
-          for (String text :
-              Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
-            statement.execute(text);
-          }
-        }
-
-        connection.commit();
-      } catch (Exception failure) {
-        connection.rollback();
-        throw failure;
       }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Direct-purchase business migration failed", currentFailure);
+      String sql = new String(input.readAllBytes(), StandardCharsets.UTF_8);
+      for (String text : Database.splitStatements(sql)) {
+        statement.execute(text);
+      }
     }
   }
 

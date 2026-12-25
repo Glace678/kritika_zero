@@ -6,56 +6,33 @@
 
 package org.jfzr.data;
 
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
-import java.sql.ResultSet;
-import java.sql.Statement;
 
 public final class PetInventoryMigration {
   private PetInventoryMigration() {}
 
   public static void apply(Database database) {
-    try (Connection connection = database.open();
-        Statement statement = connection.createStatement();
-        InputStream input =
-            PetInventoryMigration.class.getResourceAsStream("/pet_inventory_defaults.sql"); ) {
-      if (input == null) {
-        throw new IllegalStateException("Missing pet inventory mapping");
+    InventoryStartupStep.PETS.apply(database);
+  }
+
+  static void populate(Database database, Connection connection) throws Exception {
+    try (var statement = connection.createStatement()) {
+      InventoryStartupStep.executeResource(
+          statement, "/pet_inventory_defaults.sql", "Missing pet inventory mapping");
+      try (var rows = statement.executeQuery(
+          "SELECT COUNT(*) FROM inventory_tab_map WHERE code='PET_TAB' AND scope='PET'")) {
+        if (!rows.next() || rows.getInt(1) != 1) {
+          throw new IllegalStateException("Missing or conflicting pet inventory mapping");
+        }
       }
-
-      connection.setAutoCommit(false);
-
-      try {
-        for (String text :
-            Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
-          statement.execute(text);
-        }
-
-        try (ResultSet rows =
-            statement.executeQuery(
-                "SELECT COUNT(*) FROM inventory_tab_map WHERE code='PET_TAB' AND scope='PET'")) {
-          if (!rows.next() || rows.getInt(1) != 1) {
-            throw new IllegalStateException("Missing or conflicting pet inventory mapping");
-          }
-        }
-
-        if (database.solo().enabled() && Boolean.getBoolean("jfzr.p14.nativePetDisassembly")) {
-          statement.execute("""
-              INSERT INTO inventory_tab_map(tab_value,scope,code,name_cn,evidence)
-              SELECT 8,'PET','PET_MATERIAL_TAB','宠物材料','同版原生双向页签表'
-              WHERE NOT EXISTS(SELECT 1 FROM inventory_tab_map
-                WHERE tab_value=8 OR code='PET_MATERIAL_TAB')
-              """);
-        }
-
-        connection.commit();
-      } catch (Exception failure) {
-        connection.rollback();
-        throw failure;
+      if (database.solo().enabled() && Boolean.getBoolean("jfzr.p14.nativePetDisassembly")) {
+        statement.execute("""
+            INSERT INTO inventory_tab_map(tab_value,scope,code,name_cn,evidence)
+            SELECT 8,'PET','PET_MATERIAL_TAB','宠物材料','同版原生双向页签表'
+            WHERE NOT EXISTS(SELECT 1 FROM inventory_tab_map
+              WHERE tab_value=8 OR code='PET_MATERIAL_TAB')
+            """);
       }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Migrate pet inventory mapping failed", currentFailure);
     }
   }
 }
