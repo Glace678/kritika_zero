@@ -112,9 +112,7 @@ public final class Phase9CollectionActivities {
     try (Connection conn = db.open()) {
       List<String> bookmarks = readStrings(conn, "p9_book",
           "SELECT k FROM p9_book WHERE account=? ORDER BY k", accountId);
-      List<String> collected = readStrings(conn, "p4_account_collection",
-          "SELECT collection_id FROM p4_account_collection WHERE account_id=? ORDER BY category,collection_id",
-          accountId);
+      List<CollectionKey> unlocked = readCollections(conn, accountId);
       int[] cardTotals = readPair(conn, "account_login_card",
           "SELECT count(*), coalesce(sum(count),0) FROM account_login_card WHERE account_id=?", accountId);
       int souls = readCount(conn, "p9_souls",
@@ -124,9 +122,11 @@ public final class Phase9CollectionActivities {
       int appearance = readCount(conn, "p9_selection",
           "SELECT count(*) FROM p9_selection WHERE owner=? AND active=1 AND expires>?",
           characterId, System.currentTimeMillis() / 1000L);
-      Map<String, Double> stats = aggregateStats(collected, root);
-      return new CollectionSummary(bookmarks, collected, cardTotals[0], cardTotals[1],
-          souls, crests, appearance > 0, stats);
+      List<String> ids = unlocked.stream().map(CollectionKey::id).toList();
+      List<String> keys = unlocked.stream().map(CollectionKey::qualified).toList();
+      Map<String, Double> stats = CollectionPassiveService.bonusesForKeys(root, keys);
+      return new CollectionSummary(bookmarks, ids, cardTotals[0], cardTotals[1],
+          souls, crests, appearance > 0, Map.copyOf(stats));
     }
   }
 
@@ -137,34 +137,46 @@ public final class Phase9CollectionActivities {
       }
       String sql = "SELECT card_id,count,level,win_count,draw_count,lose_count"
           + " FROM account_login_card WHERE account_id=? ORDER BY card_id";
-      List<CardRecord> out = new ArrayList<>();
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setLong(1, accountId);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            out.add(new CardRecord(rs.getString(1), rs.getInt(2), rs.getInt(3),
-                rs.getInt(4), rs.getInt(5), rs.getInt(6)));
-          }
+        try (ResultSet rows = ps.executeQuery()) {
+          return cardRecords(rows);
         }
       }
-      return List.copyOf(out);
     }
   }
 
-  private static Map<String, Double> aggregateStats(List<String> collectedIds, String root) {
-    if (collectedIds.isEmpty() || root == null || root.isBlank()) {
-      return Map.of();
+  private static List<CardRecord> cardRecords(ResultSet rows) throws SQLException {
+    List<CardRecord> cards = new ArrayList<>();
+    while (rows.next()) {
+      cards.add(new CardRecord(rows.getString(1), rows.getInt(2), rows.getInt(3),
+          rows.getInt(4), rows.getInt(5), rows.getInt(6)));
     }
-    Map<String, CollectionPassiveService.Entry> catalog = CollectionPassiveService.catalog(root);
-    Map<String, Double> totals = new TreeMap<>();
-    for (String id : collectedIds) {
-      CollectionPassiveService.Entry entry = catalog.get(id);
-      if (entry == null) {
-        continue;
+    return List.copyOf(cards);
+  }
+
+  private record CollectionKey(String category, String id) {
+    String qualified() {
+      return category + ":" + id;
+    }
+  }
+
+  private static List<CollectionKey> readCollections(Connection conn, long accountId) throws SQLException {
+    if (!tableExists(conn, "p4_account_collection")) {
+      return List.of();
+    }
+    String sql = "SELECT category,collection_id FROM p4_account_collection"
+        + " WHERE account_id=? ORDER BY category,collection_id";
+    List<CollectionKey> keys = new ArrayList<>();
+    try (PreparedStatement read = conn.prepareStatement(sql)) {
+      read.setLong(1, accountId);
+      try (ResultSet rows = read.executeQuery()) {
+        while (rows.next()) {
+          keys.add(new CollectionKey(rows.getString(1), rows.getString(2)));
+        }
       }
-      entry.rewardStatus().forEach((k, v) -> totals.merge(k, v, Double::sum));
     }
-    return Map.copyOf(totals);
+    return keys;
   }
 
   private static boolean tableExists(Connection conn, String table) throws SQLException {
@@ -179,22 +191,34 @@ public final class Phase9CollectionActivities {
 
   private static List<String> readStrings(Connection conn, String table, String sql, Object... args)
       throws SQLException {
-    if (!tableExists(conn, table)) { return List.of(); }
+    if (!tableExists(conn, table)) {
+      return List.of();
+    }
     List<String> out = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) { ps.setObject(i + 1, args[i]); }
+      bind(ps, args);
       try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) { out.add(rs.getString(1)); }
+        while (rs.next()) {
+          out.add(rs.getString(1));
+        }
       }
     }
     return List.copyOf(out);
   }
 
+  private static void bind(PreparedStatement query, Object[] values) throws SQLException {
+    for (int index = 0; index < values.length; index++) {
+      query.setObject(index + 1, values[index]);
+    }
+  }
+
   private static int readCount(Connection conn, String table, String sql, Object... args)
       throws SQLException {
-    if (!tableExists(conn, table)) { return 0; }
+    if (!tableExists(conn, table)) {
+      return 0;
+    }
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) { ps.setObject(i + 1, args[i]); }
+      bind(ps, args);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
       }
@@ -203,9 +227,11 @@ public final class Phase9CollectionActivities {
 
   private static int[] readPair(Connection conn, String table, String sql, Object... args)
       throws SQLException {
-    if (!tableExists(conn, table)) { return new int[] {0, 0}; }
+    if (!tableExists(conn, table)) {
+      return new int[] {0, 0};
+    }
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) { ps.setObject(i + 1, args[i]); }
+      bind(ps, args);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? new int[] {rs.getInt(1), rs.getInt(2)} : new int[] {0, 0};
       }

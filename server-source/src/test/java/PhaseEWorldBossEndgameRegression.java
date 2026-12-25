@@ -45,6 +45,7 @@ public final class PhaseEWorldBossEndgameRegression {
     System.setProperty("jfzr.resourceRoot", resRoot.toString());
     Path tmpDir = Files.createTempDirectory("phase-e2-reg-");
     try {
+      org.jfzr.feature.CrestSlotWitness.collectionPanel(tmpDir.resolve("collection-panel"));
       String dbPath = tmpDir.resolve("e2_test.db").toString();
       try (Database db = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
         seedBaseSchema(db);

@@ -5,6 +5,10 @@
 package org.jfzr.feature;
 
 import java.io.StringReader;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import org.jfzr.balance.SoloBalance;
 import java.util.Map;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.jfzr.data.Database;
@@ -66,6 +70,45 @@ public final class CrestSlotWitness {
       return;
     }
     throw new AssertionError("bad crest entry accepted");
+  }
+
+  public static void collectionPanel(Path directory) throws Exception {
+    Path catalog = Files.createDirectories(directory.resolve("Common/Database"));
+    String entry = """
+        <allm><Collections><item><Id value="Twin:One"/>
+        <RewardStatus><item><key value="Power"/><value value="%s"/></item></RewardStatus>
+        </item></Collections></allm>""";
+    Files.writeString(catalog.resolve("PetCollectionInfo_CN.xml"), entry.formatted("4.5"));
+    Files.writeString(catalog.resolve("TransformCollectionInfo_CN.xml"), entry.formatted("1.5"));
+    Files.writeString(catalog.resolve("CrestCollectionInfo_CN.xml"), EXAMPLE);
+    var settings = new SoloBalance(true, 0, 0, 0, 1, 150, 0);
+    String root = directory.toString();
+    try (var db = new Database(directory.resolve("panel.db").toString(), settings);
+        var connection = db.open();
+        var sql = connection.createStatement()) {
+      check(Phase9CollectionActivities.querySummary(db, 10, 101, root).collectedIds().isEmpty(),
+          "older profile with no collection table");
+      sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER)");
+      sql.execute("INSERT INTO game_character VALUES(101,10),(102,20)");
+      sql.execute("CREATE TABLE p4_account_collection(account_id,category,collection_id,"
+          + "PRIMARY KEY(account_id,category,collection_id))");
+      sql.execute("INSERT INTO p4_account_collection VALUES (10,'PET','Twin:One'),"
+          + "(10,'TRANSFORM','Twin:One'),(10,'CREST','axis'),(10,'CREST','north'),"
+          + "(10,'PET','missing'),(20,'PET','Twin:One')");
+      var first = Phase9CollectionActivities.querySummary(db, 10, 101, root);
+      check(first.collectedIds().equals(List.of("axis", "north", "Twin:One", "missing", "Twin:One")),
+          "display identifiers and order must not be changed to internal category keys");
+      check(first.passiveStats().equals(Map.of("Power", 6.0)), "two same-name categories, incomplete crest");
+      check(first.passiveStats().equals(CollectionPassiveService.bonuses(db, root, 101)), "actual owner stats");
+      sql.execute("INSERT INTO p4_account_collection VALUES(10,'CREST','south')");
+      var complete = Phase9CollectionActivities.querySummary(db, 10, 101, root);
+      check(complete.passiveStats().equals(Map.of("Power", 6.0, "Speed", 0.25)), "complete group once");
+      check(complete.passiveStats().equals(CollectionPassiveService.bonuses(db, root, 101)),
+          "completed owner stats");
+      var other = Phase9CollectionActivities.querySummary(db, 20, 102, root);
+      check(other.passiveStats().equals(Map.of("Power", 4.5)), "no cross-account or category rewards");
+    }
+    System.out.println("PASS collection panel IDs, shared names, group completion and account isolation");
   }
 
   public static void invalidDefinitions() throws Exception {

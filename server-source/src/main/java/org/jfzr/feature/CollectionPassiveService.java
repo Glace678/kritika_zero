@@ -86,25 +86,27 @@ public final class CollectionPassiveService {
         continue;
       }
 
-      String currentChildAttr = childAttr(pair, "key");
-      String localChildAttr = childAttr(pair, "value");
-      if (currentChildAttr != null
-          && !currentChildAttr.isBlank()
-          && localChildAttr != null
-          && !localChildAttr.isBlank()) {
-        try {
-          double d = Double.parseDouble(localChildAttr.trim());
-          if (!Double.isFinite(d)) {
-            throw new IllegalArgumentException("Non-finite collection status");
-          }
-          if (d != 0.0) {
-            status.merge(currentChildAttr, d, CollectionPassiveService::finiteSum);
-          }
+      appendStatusPair(pair, status);
+    }
+  }
 
-        } catch (NumberFormatException invalid) {
-          throw new IllegalArgumentException("Invalid collection status", invalid);
-        }
-      }
+  private static void appendStatusPair(Element pair, Map<String, Double> status) {
+    String name = childAttr(pair, "key");
+    String literal = childAttr(pair, "value");
+    if (name == null || name.isBlank() || literal == null || literal.isBlank()) {
+      return;
+    }
+    double amount;
+    try {
+      amount = Double.parseDouble(literal.trim());
+    } catch (NumberFormatException invalid) {
+      throw new IllegalArgumentException("Invalid collection status", invalid);
+    }
+    if (!Double.isFinite(amount)) {
+      throw new IllegalArgumentException("Non-finite collection status");
+    }
+    if (amount != 0.0) {
+      status.merge(name, amount, CollectionPassiveService::finiteSum);
     }
   }
 
@@ -129,21 +131,19 @@ public final class CollectionPassiveService {
   private static void readCollectionCategory(
       org.w3c.dom.Document doc, Category cat, Map<String, Entry> out) {
     var collections = doc.getElementsByTagName("Collections");
-    for (int cIdx = 0; cIdx < collections.getLength(); cIdx++) {
-      Node colNode = collections.item(cIdx);
-      for (Node child = colNode.getFirstChild(); child != null; child = child.getNextSibling()) {
-        if (!(child instanceof Element item) || !"item".equals(item.getTagName())) {
-          continue;
-        }
+    for (int index = 0; index < collections.getLength(); index++) {
+      readCollectionItems(collections.item(index), cat, out);
+    }
+  }
 
-        String id = childAttr(item, "Id");
-        if (id == null || id.isBlank()) {
-          continue;
-        }
-
-        Entry definition = readCollectionEntry(item, cat, id);
-        String fullKey = cat.name() + ":" + id;
-        out.put(fullKey, definition);
+  private static void readCollectionItems(Node parent, Category category, Map<String, Entry> out) {
+    for (Node child = parent.getFirstChild(); child != null; child = child.getNextSibling()) {
+      if (!(child instanceof Element item) || !"item".equals(item.getTagName())) {
+        continue;
+      }
+      String id = childAttr(item, "Id");
+      if (id != null && !id.isBlank()) {
+        out.put(category.name() + ":" + id, readCollectionEntry(item, category, id));
       }
     }
   }
@@ -300,7 +300,10 @@ public final class CollectionPassiveService {
       return Map.of();
     }
 
-    List<String> unlocked = unlockedForCharacter(db, characterId);
+    return bonusesForKeys(resourceRoot, unlockedForCharacter(db, characterId));
+  }
+
+  static Map<String, Double> bonusesForKeys(String resourceRoot, List<String> unlocked) {
     if (unlocked.isEmpty()) {
       return Map.of();
     }
