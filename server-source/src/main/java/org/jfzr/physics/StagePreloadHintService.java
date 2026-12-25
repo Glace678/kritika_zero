@@ -94,18 +94,15 @@ public final class StagePreloadHintService {
     if (distance == 0) {
       return 1.0;
     }
-    double denominator = Math.hypot(dx, dz) * distance;
-    double numerator = dx * vx + dz * vz;
-    if (denominator != 0 && Double.isFinite(denominator) && Double.isFinite(numerator)) {
-      return numerator / denominator;
-    }
+    // Normalize before multiplying: even finite products can lose a whole direction near zero.
     double directionScale = Math.max(Math.abs(dx), Math.abs(dz));
     double gateScale = Math.max(Math.abs(vx), Math.abs(vz));
     dx /= directionScale;
     dz /= directionScale;
     vx /= gateScale;
     vz /= gateScale;
-    return (dx * vx + dz * vz) / Math.hypot(dx, dz) / Math.hypot(vx, vz);
+    double dot = (dx * vx + dz * vz) / (Math.hypot(dx, dz) * Math.hypot(vx, vz));
+    return Math.clamp(dot, -1.0, 1.0);
   }
 
   public static void main(String[] a) throws Exception {

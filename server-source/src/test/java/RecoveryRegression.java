@@ -621,6 +621,7 @@ public class RecoveryRegression {
       }
       verifyConcurrentCheckout(db, dao, service);
       verifyDailyRevivalRollover(db, dao);
+      verifyReviveSpending(db, dao);
       System.out.println(
           "PASS: checkout rollback, parallel capped purchase, independent VIP "
               + "renewal/daily grant, 06:00 rollover");
@@ -1444,6 +1445,37 @@ public class RecoveryRegression {
     }
     if (dao.dailyRevival(7, before) != 2 || dao.dailyRevival(7, at) != 2) {
       throw new AssertionError("Delayed or repeated same-day callback re-granted");
+    }
+  }
+
+  private static void verifyReviveSpending(
+      org.jfzr.data.Database db, org.jfzr.feature.FeatureDb dao) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("ALTER TABLE game_character ADD COLUMN revive_stone INTEGER NOT NULL DEFAULT 0");
+      sql.execute("UPDATE game_character SET revive_stone_daily=1,revive_stone=1 WHERE id=7");
+      sql.execute("CREATE TABLE fixture_revive_spends(role_id INTEGER)");
+      sql.execute("CREATE TRIGGER fixture_revive_update AFTER UPDATE OF revive_stone ON game_character "
+          + "BEGIN INSERT INTO fixture_revive_spends VALUES(NEW.id); END");
+    }
+    requireStones(dao.consumeRevive(7), 0, 1);
+    requireStones(dao.consumeRevive(7), 0, 0);
+    requireStones(dao.consumeRevive(7), 0, 0);
+    requireStones(dao.consumeRevive(404), 0, 0);
+    int changes = ledgerValue(db, "SELECT COUNT(*) FROM fixture_revive_spends");
+    if (changes != 2) {
+      throw new AssertionError("Only actually consumed stones may emit writes: " + changes);
+    }
+    if (dao.refreshDailyRevive(7, 4, "fixture-day") != 4
+        || dao.refreshDailyRevive(7, 99, "fixture-day") != 4
+        || dao.refreshDailyRevive(7, 55, null) != 4
+        || dao.refreshDailyRevive(404, 9, "fixture-day") != 0) {
+      throw new AssertionError("Legacy daily grant did not return its own committed role balance");
+    }
+  }
+
+  private static void requireStones(long[] stones, long daily, long regular) {
+    if (!java.util.Arrays.equals(stones, new long[] {daily, regular})) {
+      throw new AssertionError("Wrong remaining daily/regular stones: " + java.util.Arrays.toString(stones));
     }
   }
 

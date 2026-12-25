@@ -24,48 +24,42 @@ final class DailyReviveStore {
     }
   }
 
-  static long refreshDailyRevive(FeatureDb owner,
-      long refreshDailyReviveId, int refreshDailyReviveIndex, String refreshDailyReviveKey) {
-    try (Connection connection = owner.db.open();
-        WriteTxn tx = new WriteTxn(connection)) {
-      Object value = null;
+  private record LegacyDay(String day, long daily) {}
 
-      try (PreparedStatement findGameCharacter =
-          connection.prepareStatement("SELECT revive_daily_date FROM game_character WHERE id=?")) {
-        findGameCharacter.setLong(1, refreshDailyReviveId);
-
-        try (ResultSet rows = findGameCharacter.executeQuery()) {
-          if (!rows.next()) {
-            return 0L;
-          }
-
-          value = rows.getString(1);
-        }
+  private static LegacyDay readLegacyDay(Connection connection, long role) throws java.sql.SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT revive_daily_date, revive_stone_daily FROM game_character WHERE id=?")) {
+      query.setLong(1, role);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? new LegacyDay(rows.getString(1), rows.getLong(2)) : null;
       }
+    }
+  }
 
-      if (refreshDailyReviveKey != null && !refreshDailyReviveKey.equals(value)) {
-        try (PreparedStatement updateGameCharacter =
-            connection.prepareStatement(
-                "UPDATE game_character SET revive_stone_daily=?, revive_daily_date=? WHERE id=?")) {
-          updateGameCharacter.setInt(1, Math.max(0, refreshDailyReviveIndex));
-          updateGameCharacter.setString(2, refreshDailyReviveKey);
-          updateGameCharacter.setLong(3, refreshDailyReviveId);
-          updateGameCharacter.executeUpdate();
-        }
-
-        FeatureDb.log.info(
-            "[revive] \u2605\u6bcf\u65e5\u590d\u6d3b\u77f3\u5df2\u53d1\u653e {}"
-                + " \u4e2a\uff08{}\uff09char={}",
-            new Object[] {refreshDailyReviveIndex, refreshDailyReviveKey, refreshDailyReviveId});
+  static long refreshDailyRevive(FeatureDb owner, long role, int grant, String day) {
+    try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
+      var previous = readLegacyDay(connection, role);
+      if (previous == null) {
+        return 0;
+      }
+      if (day == null || day.equals(previous.day())) {
         tx.commit();
-        return (long) Math.max(0, refreshDailyReviveIndex);
+        return previous.daily();
       }
-
+      int amount = Math.max(0, grant);
+      try (var update = connection.prepareStatement(
+          "UPDATE game_character SET revive_stone_daily=?, revive_daily_date=? WHERE id=?")) {
+        update.setInt(1, amount);
+        update.setString(2, day);
+        update.setLong(3, role);
+        update.executeUpdate();
+      }
       tx.commit();
-      return reviveDaily(owner, refreshDailyReviveId);
-    } catch (Exception currentFailure) {
-      FeatureDb.log.warn("[revive] \u6bcf\u65e5\u5237\u65b0\u5931\u8d25: {}", currentFailure.getMessage());
-      return 0L;
+      FeatureDb.log.info("[revive] daily grant={} day={} character={}", amount, day, role);
+      return amount;
+    } catch (java.sql.SQLException failure) {
+      FeatureDb.log.warn("[revive] daily refresh rolled back", failure);
+      return 0;
     }
   }
 
@@ -85,52 +79,49 @@ final class DailyReviveStore {
     return legacy != null && marker.isBefore(legacy) ? legacy : marker;
   }
 
+  private record DailyAccount(long balance, java.time.LocalDate day) {}
+
+  private static DailyAccount dailyAccount(Connection connection, long role) throws java.sql.SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT revive_stone_daily,revive_daily_date,daily_time FROM game_character WHERE id=?")) {
+      query.setLong(1, role);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? new DailyAccount(rows.getLong(1), latestReviveMarker(rows)) : null;
+      }
+    }
+  }
+
   static long dailyRevival(FeatureDb owner, long role, java.time.LocalDateTime stamp) {
     var day = DailyGrants.businessDay(stamp);
-    try (var connection = owner.db.open();
-        var tx = new WriteTxn(connection)) {
-      long balance;
-      java.time.LocalDate marker = null;
-      try (var findGameCharacter =
-          connection.prepareStatement(
-              "SELECT revive_stone_daily,revive_daily_date,daily_time FROM game_character WHERE"
-                  + " id=?")) {
-        findGameCharacter.setLong(1, role);
-        try (var rows = findGameCharacter.executeQuery()) {
-          if (!rows.next()) {
-            return 0;
-          }
-
-          balance = rows.getLong(1);
-          marker = latestReviveMarker(rows);
-        }
+    try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
+      var previous = dailyAccount(connection, role);
+      if (previous == null) {
+        return 0;
       }
-      if (marker == null || marker.isBefore(day)) {
-        balance = DailyGrants.DAILY_REVIVE;
-        try (var updateGameCharacter =
-            connection.prepareStatement(
-                "UPDATE game_character SET revive_stone_daily=?,revive_daily_date=?,daily_time=?"
-                    + " WHERE id=?")) {
-          updateGameCharacter.setLong(1, balance);
-          updateGameCharacter.setString(2, day.toString());
-          updateGameCharacter.setString(
-              3,
-              stamp
-                  .withNano(0)
-                  .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
-          updateGameCharacter.setLong(4, role);
-          if (updateGameCharacter.executeUpdate() != 1) {
-            throw new java.sql.SQLException("Missing character");
-          }
+      if (previous.day() != null && !previous.day().isBefore(day)) {
+        tx.commit();
+        return previous.balance();
+      }
+      try (var update = connection.prepareStatement(
+          "UPDATE game_character SET revive_stone_daily=?,revive_daily_date=?,daily_time=? WHERE id=?")) {
+        update.setLong(1, DailyGrants.DAILY_REVIVE);
+        update.setString(2, day.toString());
+        update.setString(3, stamp.withNano(0).format(DAILY_STAMP));
+        update.setLong(4, role);
+        if (update.executeUpdate() != 1) {
+          throw new java.sql.SQLException("Missing character");
         }
       }
       tx.commit();
-      return balance;
-    } catch (java.sql.SQLException ex) {
-      FeatureDb.log.warn("[daily] character grant rolled back", ex);
+      return DailyGrants.DAILY_REVIVE;
+    } catch (java.sql.SQLException failure) {
+      FeatureDb.log.warn("[daily] character grant rolled back", failure);
       return 0;
     }
   }
+
+  private static final java.time.format.DateTimeFormatter DAILY_STAMP =
+      java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
   static long reviveDaily(FeatureDb owner, long reviveDailyId) {
     return queryLong(owner,
@@ -156,51 +147,40 @@ final class DailyReviveStore {
     }
   }
 
-  static long[] consumeRevive(FeatureDb owner, long consumeReviveId) {
-    try (Connection connection = owner.db.open();
-        WriteTxn tx = new WriteTxn(connection)) {
-      long identifier = 0L;
-      long currentIdentifier = 0L;
-
-      try (PreparedStatement findGameCharacter =
-          connection.prepareStatement(
-              "SELECT revive_stone_daily, revive_stone FROM game_character WHERE id=?")) {
-        findGameCharacter.setLong(1, consumeReviveId);
-
-        try (ResultSet rows = findGameCharacter.executeQuery()) {
-          if (!rows.next()) {
-            return new long[] {0L, 0L};
-          }
-
-          identifier = rows.getLong(1);
-          currentIdentifier = rows.getLong(2);
-        }
+  private static long[] readStones(Connection connection, long role) throws java.sql.SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT revive_stone_daily, revive_stone FROM game_character WHERE id=?")) {
+      query.setLong(1, role);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? new long[] {rows.getLong(1), rows.getLong(2)} : new long[2];
       }
+    }
+  }
 
-      if (identifier > 0L) {
-        identifier--;
-      } else if (currentIdentifier > 0L) {
-        currentIdentifier--;
+  static long[] consumeRevive(FeatureDb owner, long role) {
+    try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
+      var stones = readStones(connection, role);
+      if (stones[0] > 0) {
+        stones[0]--;
+      } else if (stones[1] > 0) {
+        stones[1]--;
+      } else {
+        tx.commit();
+        return stones;
       }
-
-      try (PreparedStatement updateGameCharacter =
-          connection.prepareStatement(
-              "UPDATE game_character SET revive_stone_daily=?, revive_stone=? WHERE id=?")) {
-        updateGameCharacter.setLong(1, identifier);
-        updateGameCharacter.setLong(2, currentIdentifier);
-        updateGameCharacter.setLong(3, consumeReviveId);
-        updateGameCharacter.executeUpdate();
+      try (var update = connection.prepareStatement(
+          "UPDATE game_character SET revive_stone_daily=?, revive_stone=? WHERE id=?")) {
+        update.setLong(1, stones[0]);
+        update.setLong(2, stones[1]);
+        update.setLong(3, role);
+        update.executeUpdate();
       }
-
-      FeatureDb.log.info(
-          "[revive] \u2605\u6263\u51cf\u540e \u6bcf\u65e5={} \u666e\u901a={}",
-          identifier,
-          currentIdentifier);
       tx.commit();
-      return new long[] {identifier, currentIdentifier};
-    } catch (Exception currentFailure) {
-      FeatureDb.log.warn("[revive] \u6263\u51cf\u5931\u8d25: {}", currentFailure.getMessage());
-      return new long[] {0L, 0L};
+      FeatureDb.log.info("[revive] remaining daily={} regular={}", stones[0], stones[1]);
+      return stones;
+    } catch (java.sql.SQLException failure) {
+      FeatureDb.log.warn("[revive] spending rolled back", failure);
+      return new long[2];
     }
   }
 
