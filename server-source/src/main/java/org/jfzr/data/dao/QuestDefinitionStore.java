@@ -13,7 +13,7 @@ import java.util.List;
 
 final class QuestDefinitionStore {
   static List<String> acceptQuestsOfNpc(QuestDao owner, String acceptQuestsOfNpcKey) {
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<String>();
     if (!(acceptQuestsOfNpcKey != null && !acceptQuestsOfNpcKey.isBlank())) {
       return entries;
     }
@@ -42,7 +42,7 @@ final class QuestDefinitionStore {
   }
 
   static List<String> questsOfStage(QuestDao owner, String questsOfStageKey) {
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<String>();
     if (!(questsOfStageKey != null && !questsOfStageKey.isBlank())) {
       return entries;
     }
@@ -136,7 +136,7 @@ final class QuestDefinitionStore {
   }
 
   static List<String> allQuestIds(QuestDao owner) {
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<String>();
 
     try (Connection connection = owner.db.open();
         PreparedStatement findQuest =
@@ -152,7 +152,7 @@ final class QuestDefinitionStore {
   }
 
   static List<String> questsPrecedingOf(QuestDao owner, String questsPrecedingOfKey) {
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<String>();
     if (!(questsPrecedingOfKey != null && !questsPrecedingOfKey.isBlank())) {
       return entries;
     }
@@ -233,16 +233,15 @@ final class QuestDefinitionStore {
     return null;
   }
 
-  static String questOfferedByAny(QuestDao owner, List<String> entries) {
-    if (entries != null && !entries.isEmpty()) {
-      for (String text : entries) {
-        List currentEntries = acceptQuestsOfNpc(owner, text);
-        if (!currentEntries.isEmpty()) {
-          return (String) currentEntries.get(0);
-        }
-      }
-
+  static String questOfferedByAny(QuestDao owner, List<String> npcs) {
+    if (npcs == null) {
       return null;
+    }
+    for (String npc : npcs) {
+      var offers = acceptQuestsOfNpc(owner, npc);
+      if (!offers.isEmpty()) {
+        return offers.get(0);
+      }
     }
     return null;
   }

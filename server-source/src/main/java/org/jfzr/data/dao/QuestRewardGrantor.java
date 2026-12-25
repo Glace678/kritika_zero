@@ -9,7 +9,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Map.Entry;
 import java.util.Map;
 
 final class QuestRewardGrantor {
@@ -141,21 +140,21 @@ final class QuestRewardGrantor {
   static QuestRuntimeDao.QuestGrant applyConfiguredQuestReward(Connection currentConnection,
       long mutateId, String mutateKey, String inputMutateKey, boolean enabled, boolean inputEnabled,
       QuestRulesDao.Rule currentRule, QuestRuntimeDao.Role currentRole, String currentText,
-      String currentCycle, QuestRulesDao.Value currentValue, Map lookup, List entries,
-      List currentEntries) throws Exception {
+      String currentCycle, QuestRulesDao.Value currentValue, Map<String, String> selection,
+      List<org.jfzr.feature.FeatureDb.InventoryChange> additions, List<RewardInventory.Removed> removed) throws Exception {
     CharacterProgressionDao.Change change = null;
     CharacterPromotionDao.Change currentChange = null;
     long currentGold = currentRole.gold();
     removeQuestRewardItems(currentConnection, mutateId, enabled, inputEnabled, currentRule,
-        currentValue, currentEntries);
-    for (Entry localEntry : currentValue.child("ItemsToGive").pairs().entrySet()) {
-      entries.addAll(RewardInventory.give(currentConnection, mutateId, (String) localEntry.getKey(),
-          Integer.parseInt((String) localEntry.getValue())));
+        currentValue, removed);
+    for (var item : currentValue.child("ItemsToGive").pairs().entrySet()) {
+      additions.addAll(RewardInventory.give(currentConnection, mutateId, item.getKey(),
+          Integer.parseInt(item.getValue())));
     }
 
     if (!inputMutateKey.isBlank()) {
-      entries.addAll(RewardInventory.give(currentConnection, mutateId, inputMutateKey,
-          Integer.parseInt((String) lookup.get(inputMutateKey))));
+      additions.addAll(RewardInventory.give(currentConnection, mutateId, inputMutateKey,
+          Integer.parseInt(selection.get(inputMutateKey))));
     }
 
     if (!inputEnabled) {
@@ -175,37 +174,35 @@ final class QuestRewardGrantor {
     return new QuestRuntimeDao.QuestGrant(change, currentChange, currentGold);
   }
 
-  static void removeQuestRewardItems(Connection currentConnection, long mutateId, boolean enabled,
-      boolean inputEnabled, QuestRulesDao.Rule currentRule, QuestRulesDao.Value currentValue,
-      List currentEntries) throws Exception {
-    // Some CN definitions repeat the same collectible in both lists; consume once,
-    // not twice. Ordinary equipment held as a prerequisite is not a collectible.
-    var removals = new java.util.LinkedHashMap<>(currentValue.child("ItemsToRemove").pairs());
-    if (!inputEnabled) {
-      var needs = currentRule.complete().child("Items").pairs();
-      for (var drop : currentRule.root().child("QuestItemDropInfos").children()) {
-        String id = drop.value("ItemId");
-        if (needs.containsKey(id)) {
-          removals.merge(id, needs.get(id),
-              (localMutateKey, mutateKey2)
-                  -> Integer.toString(
-                      Math.max(Integer.parseInt(localMutateKey), Integer.parseInt(mutateKey2))));
+  static void removeQuestRewardItems(Connection connection, long owner, boolean batch, boolean onAccept,
+      QuestRulesDao.Rule rule, QuestRulesDao.Value value, List<RewardInventory.Removed> removed) throws Exception {
+    // Repeated collectibles are consumed once at the greater configured count. Ordinary prerequisite gear stays.
+    var amounts = new java.util.LinkedHashMap<>(value.child("ItemsToRemove").pairs());
+    Map<String, String> needed = Map.of();
+    if (!onAccept || (batch && !amounts.isEmpty())) {
+      needed = rule.complete().child("Items").pairs();
+    }
+    if (!onAccept) {
+      for (var drop : rule.root().child("QuestItemDropInfos").children()) {
+        String item = drop.value("ItemId");
+        if (needed.containsKey(item)) {
+          amounts.merge(item, needed.get(item), QuestRewardGrantor::greaterCount);
         }
       }
     }
-    for (Entry currentEntry : removals.entrySet()) {
-      int localNumber = Integer.parseInt((String) currentEntry.getValue());
-      if (enabled
-          && currentRule.complete().child("Items").pairs().containsKey(currentEntry.getKey())) {
-        localNumber = (int) Math.min((long) localNumber,
-            RewardInventory.count(currentConnection, mutateId, (String) currentEntry.getKey()));
+    for (var item : amounts.entrySet()) {
+      int quantity = Integer.parseInt(item.getValue());
+      if (batch && needed.containsKey(item.getKey())) {
+        quantity = (int) Math.min(quantity, RewardInventory.count(connection, owner, item.getKey()));
       }
-
-      if (localNumber > 0) {
-        currentEntries.addAll(RewardInventory.remove(
-            currentConnection, mutateId, (String) currentEntry.getKey(), localNumber));
+      if (quantity > 0) {
+        removed.addAll(RewardInventory.remove(connection, owner, item.getKey(), quantity));
       }
     }
+  }
+
+  private static String greaterCount(String first, String second) {
+    return Integer.toString(Math.max(Integer.parseInt(first), Integer.parseInt(second)));
   }
 
   static QuestRuntimeDao.QuestCredit creditCompletionReward(Connection currentConnection,

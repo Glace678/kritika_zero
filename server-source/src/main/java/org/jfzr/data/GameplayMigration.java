@@ -55,7 +55,11 @@ public final class GameplayMigration {
           registerSector01ReturnSegments(connection);
           connection.commit();
         } catch (Exception failure) {
-          connection.rollback();
+          try {
+            connection.rollback();
+          } catch (SQLException rollbackFailure) {
+            failure.addSuppressed(rollbackFailure);
+          }
           throw failure;
         }
       }
@@ -230,28 +234,31 @@ public final class GameplayMigration {
   }
 
   private static void reconcileQuestTypeLabels(Connection connection) throws Exception {
-    boolean needQuestCat = true;
-    try (Statement categoryDdl = connection.createStatement()) {
-      categoryDdl.execute(
-          "CREATE TABLE IF NOT EXISTS quest_category_zh(category TEXT PRIMARY KEY, zh TEXT NOT NULL)");
-      try (var rs = categoryDdl.executeQuery("SELECT COUNT(*) FROM quest_category_zh")) {
-        if (rs.next() && rs.getLong(1) > 0) {
-          needQuestCat = false;
-        }
-      }
+    try (var ddl = connection.createStatement()) {
+      ddl.execute("CREATE TABLE IF NOT EXISTS quest_category_zh(category TEXT PRIMARY KEY, zh TEXT NOT NULL)");
+      ddl.execute("""
+          CREATE INDEX IF NOT EXISTS idx_quest_category_labels ON Quest(Category)
+          WHERE Category IS NOT NULL AND Category<>''
+          """);
     }
-
-    if (needQuestCat) {
-      // Resolve the locale fallback once per distinct category, not once per quest row.
-      try (PreparedStatement insertQuest =
-          connection.prepareStatement(
-              "WITH categories(Category) AS MATERIALIZED (SELECT DISTINCT Category FROM Quest WHERE Category IS NOT NULL AND Category<>?4) INSERT OR REPLACE INTO quest_category_zh(category, zh) SELECT d.Category, COALESCE((SELECT l.zh FROM locale_text l WHERE l.key=?1||d.Category LIMIT 1),(SELECT l.zh FROM locale_text l WHERE l.key LIKE ?2||SUBSTR(d.Category,1,6)||?3 LIMIT 1),d.Category) FROM categories d")) {
-        insertQuest.setString(1, "UiAs.Enum.QuestCategory.QuestCategory.");
-        insertQuest.setString(2, "UiAs.Enum.QuestCategory.QuestCategory.");
-        insertQuest.setString(3, "%");
-        insertQuest.setString(4, "");
-        insertQuest.executeUpdate();
-      }
+    // Keep administrator translations. A partly populated catalogue is not a completed migration.
+    String fillMissing = """
+        WITH categories(Category) AS MATERIALIZED (
+          SELECT DISTINCT Category FROM Quest WHERE Category IS NOT NULL AND Category<>''
+        )
+        INSERT OR IGNORE INTO quest_category_zh(category,zh)
+        SELECT c.Category, COALESCE(
+            (SELECT l.zh FROM locale_text l WHERE l.key=?1||c.Category LIMIT 1),
+            (SELECT l.zh FROM locale_text l WHERE l.key LIKE ?2||SUBSTR(c.Category,1,6)||?3 LIMIT 1),
+            c.Category)
+          FROM categories c
+         WHERE NOT EXISTS (SELECT 1 FROM quest_category_zh z WHERE z.category=c.Category)
+        """;
+    try (var insert = connection.prepareStatement(fillMissing)) {
+      insert.setString(1, "UiAs.Enum.QuestCategory.QuestCategory.");
+      insert.setString(2, "UiAs.Enum.QuestCategory.QuestCategory.");
+      insert.setString(3, "%");
+      insert.executeUpdate();
     }
 
     String localizedTitleSql =

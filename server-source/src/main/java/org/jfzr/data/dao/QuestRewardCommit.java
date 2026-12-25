@@ -27,10 +27,10 @@ final class QuestRewardCommit {
       String currentText,
       String currentCycle,
       QuestRulesDao.Value currentValue,
-      Map lookup)
+      Map<String, String> lookup)
       throws Exception {
     var entries = new ArrayList<FeatureDb.InventoryChange>();
-    ArrayList currentEntries = new ArrayList();
+    var currentEntries = new ArrayList<RewardInventory.Removed>();
 
     int currentNumber =
         QuestRewardGrantor.registerRewardEvent(
@@ -92,14 +92,11 @@ final class QuestRewardCommit {
       String currentCycle)
       throws Exception {
     QuestRulesDao.Value currentValue = currentRule.reward(currentText);
-    Map lookup = currentValue.child("SelectableItems").pairs();
+    var lookup = currentValue.child("SelectableItems").pairs();
     inputMutateKey = inputMutateKey == null ? "" : inputMutateKey;
-    if (!lookup.isEmpty() && !lookup.containsKey(inputMutateKey)) {
-      currentStatement.execute("ROLLBACK");
-      return QuestRuntimeDao.Outcome.fail("INVALID_SELECTION");
-    }
-
-    if (lookup.isEmpty() && !inputMutateKey.isBlank()) {
+    boolean invalidSelection = lookup.isEmpty()
+        ? !inputMutateKey.isBlank() : !lookup.containsKey(inputMutateKey);
+    if (invalidSelection) {
       currentStatement.execute("ROLLBACK");
       return QuestRuntimeDao.Outcome.fail("INVALID_SELECTION");
     }

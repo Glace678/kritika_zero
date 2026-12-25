@@ -82,30 +82,21 @@ public final class QuestRulesDao {
   }
 
   public List<String> ids() {
-    try {
-      ArrayList entries;
-      try (Connection connection = this.db.open();
-          Statement statement = connection.createStatement();
-          ResultSet rows =
-              statement.executeQuery(
-                  "SELECT quest_id FROM quest_rule_definition ORDER BY level,quest_id"); ) {
-        ArrayList currentEntries = new ArrayList();
-
-        while (rows.next()) {
-          currentEntries.add(rows.getString(1));
-        }
-
-        entries = currentEntries;
+    String query = "SELECT quest_id FROM quest_rule_definition ORDER BY level,quest_id";
+    try (var connection = db.open(); var statement = connection.createStatement();
+        var rows = statement.executeQuery(query)) {
+      var ids = new ArrayList<String>();
+      while (rows.next()) {
+        ids.add(rows.getString(1));
       }
-
-      return entries;
+      return ids;
     } catch (Exception failure) {
       throw new IllegalStateException("Read quest ids failed", failure);
     }
   }
 
   public static QuestRulesDao.Value read(Element element) {
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<QuestRulesDao.Value>();
 
     for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
       if (node instanceof Element currentElement) {
