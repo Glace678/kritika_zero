@@ -349,6 +349,8 @@ public final class ChaosTower {
     return null;
   }
 
+  private record WeightedMob(Mob mob, double weight) {}
+
   private static List<List<Mob>> projectWaves(
       Connection connection,
       Source src,
@@ -356,60 +358,64 @@ public final class ChaosTower {
       RandomGenerator rng)
       throws SQLException {
     var waves = new ArrayList<List<Mob>>();
-    for (var waveGroup : SdbSectorReader.waveGroups(connection, src.stage, src.sector)) {
-      var choices =
-          waveGroup.entries().stream()
-              .filter(
-                  waveEntry ->
-                      waveEntry.rate() > 0
-                          && mob(waveEntry.npcId(), waveEntry.position(), null) != null
-                          && hittable.test(waveEntry.npcId()))
-              .toList();
+    for (var group : SdbSectorReader.waveGroups(connection, src.stage, src.sector)) {
+      var choices = waveChoices(group.entries(), hittable);
       if (choices.isEmpty()) {
         continue;
       }
-
-      double sum = choices.stream().mapToDouble(SdbSectorReader.WaveEntry::rate).sum();
-      for (int j = 0; j < Math.min(64, Math.max(1, waveGroup.repeatCount())); j++) {
-        double n = rng.nextDouble(sum);
-        var selected = choices.getLast();
-        for (var currentWaveEntry : choices) {
-          if ((n -= currentWaveEntry.rate()) < 0) {
-            selected = currentWaveEntry;
-            break;
-          }
-        }
-
-        waves.add(List.of(mob(selected.npcId(), selected.position(), null)));
+      double weight = choices.stream().mapToDouble(WeightedMob::weight).sum();
+      int count = Math.clamp(group.repeatCount(), 1, 64);
+      for (int wave = 0; wave < count; wave++) {
+        waves.add(List.of(drawMob(choices, rng.nextDouble(weight))));
       }
     }
     return waves;
   }
 
-  private static float[] readStartPosition(Connection connection, long row) throws SQLException {
-    float[] pos = null;
-    try (PreparedStatement findSector =
-        connection.prepareStatement(
-            "SELECT SectorCenterPosition,SectorRebirthPosition FROM Sector WHERE row_id=?")) {
-      findSector.setLong(1, row);
-      try (var rs = findSector.executeQuery()) {
-        if (rs.next()) {
-          var center = SdbSectorReader.parseVec(rs.getString(1));
-          var start = SdbSectorReader.parseVec(rs.getString(2));
-          if (start != null && start.length >= 2) {
-            pos =
-                new float[] {
-                  (float) start[0],
-                  center != null && center.length == 3 ? (float) center[1] : 0,
-                  (float) start[start.length - 1]
-                };
-          } else if (center != null && center.length == 3) {
-            pos = new float[] {(float) center[0], (float) center[1], (float) center[2]};
-          }
-        }
+  private static List<WeightedMob> waveChoices(
+      List<SdbSectorReader.WaveEntry> entries, java.util.function.Predicate<String> hittable) {
+    var result = new ArrayList<WeightedMob>();
+    for (var entry : entries) {
+      if (!(entry.rate() > 0)) {
+        continue;
+      }
+      Mob mob = mob(entry.npcId(), entry.position(), null);
+      if (mob != null && hittable.test(mob.id())) {
+        result.add(new WeightedMob(mob, entry.rate()));
       }
     }
-    return pos;
+    return result;
+  }
+
+  private static Mob drawMob(List<WeightedMob> choices, double remaining) {
+    for (var choice : choices) {
+      remaining -= choice.weight();
+      if (remaining < 0) {
+        return choice.mob();
+      }
+    }
+    return choices.getLast().mob();
+  }
+
+  private static float[] readStartPosition(Connection connection, long row) throws SQLException {
+    String sql = "SELECT SectorCenterPosition,SectorRebirthPosition FROM Sector WHERE row_id=?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, row);
+      try (var result = query.executeQuery()) {
+        return result.next() ? startPosition(result.getString(1), result.getString(2)) : null;
+      }
+    }
+  }
+
+  private static float[] startPosition(String centerText, String rebirthText) {
+    var center = SdbSectorReader.parseVec(centerText);
+    var start = SdbSectorReader.parseVec(rebirthText);
+    boolean hasCenter = center != null && center.length == 3;
+    if (start != null && start.length >= 2) {
+      float height = hasCenter ? (float) center[1] : 0;
+      return new float[] {(float) start[0], height, (float) start[start.length - 1]};
+    }
+    return hasCenter ? new float[] {(float) center[0], (float) center[1], (float) center[2]} : null;
   }
 
   private static Mob mob(String id, String pos, String facing) {
