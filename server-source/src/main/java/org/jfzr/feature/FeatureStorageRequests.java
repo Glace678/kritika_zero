@@ -9,7 +9,6 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
-import java.util.List;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -50,7 +49,7 @@ final class FeatureStorageRequests {
 
     log.info(
         "[storage] 0xB9DC \u9886\u53d6\u8bf7\u6c42 orderNumber={} category={}({}) len={}",
-        new Object[] {identifier, number, storageTabName(number), packet.bodyLength()});
+        new Object[] {identifier, number, StorageTab.forList(number), packet.bodyLength()});
     if (identifier < 0L) {
       log.warn(
           "[storage] 0xB9DC \u672a\u89e3\u6790\u51fa orderNumber\uff08{}B\uff09\uff1a{}",
@@ -165,95 +164,31 @@ final class FeatureStorageRequests {
     return purchaseEntry;
   }
 
-  void onRequestStorageList(Session clientSession, Packet packet) {
-    try {
-      int number = 1;
-      int currentNumber = 50;
-      int localNumber = 1;
-      byte[] currentBody = packet.body();
-      if (currentBody != null && currentBody.length >= 12) {
-        localNumber = Math.max(1, i32(currentBody, 0));
-        currentNumber = i32(currentBody, 4);
-        number = i32(currentBody, 8);
-      }
-
-      if (currentNumber <= 0 || currentNumber > 200) {
-        currentNumber = 50;
-      }
-
-      long characterId = (long) clientSession.characterId();
-      LocalDateTime localDateTime = LocalDateTime.now();
-      long between = ChronoUnit.MICROS.between(FeatureConfig.MEMBERSHIP_EPOCH, localDateTime);
-      String currentStorageTabName = storageTabName(number);
-      if (!"1".equals(System.getProperty("jfzr.storage.entries", "1"))) {
-        byte[] storageList = FeaturePackets.storageList(localNumber, localDateTime);
-        this.ctx.sendPacket(clientSession, new Packet(14931, storageList));
-        log.info(
-            "[storage] \u26050x3A53 \u7a7a\u5217\u8868\uff08{}B\uff09\uff1acat={}({})"
-                + " page={}\uff08entries \u672a\u542f\u7528\uff0c-Djfzr.storage.entries=1"
-                + " \u5f00\u542f\uff09",
-            new Object[] {storageList.length, number, currentStorageTabName, localNumber});
-        return;
-      }
-
-      List entries = this.db.storage(characterId, true);
-      ArrayList currentEntries = new ArrayList();
-      long identifier = ((long) localNumber - 1L) * (long) currentNumber;
-      long currentIdentifier = identifier + (long) currentNumber;
-      int number2 = 0;
-
-      for (FeatureDb.StorageRow storageRow :
-          (java.lang.Iterable<FeatureDb.StorageRow>) (java.lang.Iterable<?>) (entries)) {
-        if (tabMatches(storageRow.tab(), currentStorageTabName)) {
-          if ((long) number2 >= identifier && (long) number2 < currentIdentifier) {
-            number2++;
-            FeaturePackets.PurchaseEntry purchaseEntry = storagePurchaseEntry(storageRow, between);
-            currentEntries.add(purchaseEntry);
-          } else {
-            number2++;
-          }
-        }
-      }
-
-      byte[] storageListFull =
-          FeaturePackets.storageListFull(
-              0, false, number2, currentEntries.isEmpty() ? 0 : 1, number, currentEntries, between);
-      this.ctx.sendPacket(clientSession, new Packet(14931, storageListFull));
-      log.info(
-          "[storage] \u26050x3A53 \u4e0b\u53d1\uff08{}B\uff09\uff1acat={}({}) page={}"
-              + " \u5206\u9875[{}) \u672c\u9875 {} \u9879",
-          new Object[] {
-            storageListFull.length,
-            number,
-            currentStorageTabName,
-            localNumber,
-            currentIdentifier,
-            currentEntries.size()
-          });
-    } catch (RuntimeException runtimeException) {
-      log.warn("[storage] 0x3A53 \u4e0b\u53d1\u5931\u8d25: {}", runtimeException.getMessage());
+  void onRequestStorageList(Session session, Packet packet) {
+    var request = StorageRequest.from(packet.body());
+    long now = ChronoUnit.MICROS.between(FeatureConfig.MEMBERSHIP_EPOCH, LocalDateTime.now());
+    StorageTab tab = StorageTab.forList(request.category());
+    long first = ((long) request.page() - 1) * request.limit();
+    var page = InventoryStorageStore.page(db, session.characterId(), tab, first, request.limit());
+    var entries = new ArrayList<FeaturePackets.PurchaseEntry>();
+    for (var row : page.entries()) {
+      entries.add(storagePurchaseEntry(row, now));
     }
+    byte[] body = FeaturePackets.storageListFull(
+        0, false, page.total(), entries.isEmpty() ? 0 : 1, request.category(), entries, now);
+    ctx.sendPacket(session, new Packet(14931, body));
+    log.info("[storage] list tab={} page={} rows={}/{}", tab, request.page(), entries.size(), page.total());
   }
 
-  private static String storageTabName(int storageTabNameIndex) {
-    switch (storageTabNameIndex) {
-      case 2:
-        return "PLAYER";
-      case 3:
-        return "EVENT";
-      default:
-        return "ACCOUNT";
+  private record StorageRequest(int page, int limit, int category) {
+    static StorageRequest from(byte[] payload) {
+      if (payload == null || payload.length < 12) {
+        return new StorageRequest(1, 50, 1);
+      }
+      int limit = i32(payload, 4);
+      return new StorageRequest(Math.max(1, i32(payload, 0)), limit > 0 && limit <= 200 ? limit : 50,
+          i32(payload, 8));
     }
-  }
-
-  private static boolean tabMatches(String tabMatchesKey, String inputTabMatchesKey) {
-    String text =
-        tabMatchesKey != null
-                && !tabMatchesKey.isEmpty()
-                && !"PURCHASE".equalsIgnoreCase(tabMatchesKey)
-            ? tabMatchesKey
-            : "ACCOUNT";
-    return text.equalsIgnoreCase(inputTabMatchesKey);
   }
 
   private static int i32(byte[] payload, int i32Index) {
@@ -263,44 +198,4 @@ final class FeatureStorageRequests {
         | (payload[i32Index + 3] & 0xFF) << 24;
   }
 
-  boolean storageProbe(Session clientSession, Packet packet) {
-    String text = FeatureConfig.STORAGE_PROBE;
-    if (text != null && !text.isBlank() && !"off".equalsIgnoreCase(text)) {
-      try {
-        byte[] payload;
-        if ("short".equalsIgnoreCase(text)) {
-          payload = new byte[] {1};
-        } else if (text.startsWith("zeros:")) {
-          int number = Integer.parseInt(text.substring(6).trim());
-          payload = new byte[Math.max(0, Math.min(number, 4096))];
-        } else {
-          if (!text.startsWith("hex:")) {
-            log.warn("[storage] \u672a\u77e5\u63a2\u9488\u6a21\u5f0f {}", text);
-            return false;
-          }
-
-          String currentText = text.substring(4).replace(" ", "");
-          payload = new byte[currentText.length() / 2];
-
-          for (byte flag = 0; flag + 1 < currentText.length(); flag += 2) {
-            payload[flag / 2] = (byte) Integer.parseInt(currentText.substring(flag, flag + 2), 16);
-          }
-        }
-
-        this.ctx.sendPacket(clientSession, new Packet(14931, payload));
-        log.info(
-            "[storage] \u2605\u63a2\u9488\u5df2\u56de 0x3A53 mode={} len={} body={}",
-            new Object[] {
-              text, payload.length, Hex.toHex(payload, 0, Math.min(payload.length, 64))
-            });
-        return true;
-      } catch (RuntimeException runtimeException) {
-        log.warn(
-            "[storage] \u63a2\u9488\u56de\u5305\u5931\u8d25: {}", runtimeException.getMessage());
-        return false;
-      }
-    } else {
-      return false;
-    }
-  }
 }

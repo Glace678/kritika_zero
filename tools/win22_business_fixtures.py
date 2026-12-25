@@ -18,6 +18,7 @@ CASES = {
     "org.jfzr.handler.GuildExpeditionQueryRegression": ["expedition-fixture.sqlite"],
     "org.jfzr.feature.InventoryCreditRegression": ["inventory-credit"],
     "org.jfzr.protocol.LobbyEventViewsRegression": ["lobby-views.sqlite"],
+    "org.jfzr.feature.StorageListQueryRegression": ["storage-list.sqlite"],
 }
 
 

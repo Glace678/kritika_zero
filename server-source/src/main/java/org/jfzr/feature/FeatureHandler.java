@@ -150,23 +150,7 @@ public final class FeatureHandler {
         storage.onClaim(clientSession, packet);
         return true;
       case 49569:
-        log.info(
-            "[storage] 0xC1A1 \u8bf7\u6c42 {}B body={}",
-            packet.bodyLength(),
-            Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 48)));
-        if (storage.storageProbe(clientSession, packet)) {
-          return true;
-        }
-
-        if (FeatureConfig.STORAGE_LIST_REPLY) {
-          storage.onRequestStorageList(clientSession, packet);
-        } else {
-          this.logUnhandled(
-              clientSession,
-              packet,
-              "\u4fdd\u5b58\u7bb1\u5217\u8868\uff08\u5f00\u5173\u5173\u95ed\uff09");
-        }
-
+        storage.onRequestStorageList(clientSession, packet);
         return true;
       case 49933:
         purchases.onPurchase(clientSession, packet);

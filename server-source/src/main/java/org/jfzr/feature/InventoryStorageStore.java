@@ -7,8 +7,8 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 
 final class InventoryStorageStore {
@@ -27,31 +27,53 @@ final class InventoryStorageStore {
     }
   }
 
-  static List<FeatureDb.StorageRow> storage(FeatureDb owner, long storageId, boolean enabled) {
-    String text =
-        "SELECT id, item_row_id, item_id, status, purchased_at, tab, slot_index, stack_count FROM"
-        + " character_cash_storage WHERE character_id=?" + (enabled ? " AND status='STORED'" : "")
-        + " ORDER BY tab, slot_index, id";
-    ArrayList entries = new ArrayList();
+  private static final String COLUMNS = "SELECT id,item_row_id,item_id,status,purchased_at,tab,slot_index,stack_count"
+      + " FROM character_cash_storage WHERE character_id=?";
+  private static final String ORDER = " ORDER BY tab,slot_index,id";
+  static final String STORED_IN_ORDER = COLUMNS + " AND status='STORED'" + ORDER;
 
-    try {
-      try (Connection connection = owner.db.open();
-          PreparedStatement statement = connection.prepareStatement(text);) {
-        statement.setLong(1, storageId);
+  static List<FeatureDb.StorageRow> storage(FeatureDb owner, long characterId, boolean storedOnly) {
+    String sql = storedOnly ? STORED_IN_ORDER : COLUMNS + ORDER;
+    var entries = new ArrayList<FeatureDb.StorageRow>();
+    try (Connection connection = owner.db.open(); var query = connection.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          entries.add(readStorageRow(rows));
+        }
+      }
+      return entries;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read character storage", failure);
+    }
+  }
 
-        try (ResultSet rows = statement.executeQuery()) {
-          while (rows.next()) {
-            entries.add(new FeatureDb.StorageRow(rows.getLong("id"), rows.getLong("item_row_id"),
-                rows.getString("item_id"), rows.getString("status"), rows.getString("purchased_at"),
-                rows.getString("tab"), rows.getInt("slot_index"), rows.getInt("stack_count")));
+  static StoragePage page(FeatureDb owner, long characterId, StorageTab tab, long first, int limit) {
+    var entries = new ArrayList<FeatureDb.StorageRow>();
+    int total = 0;
+    try (var connection = owner.db.open(); var query = connection.prepareStatement(STORED_IN_ORDER)) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          if (StorageTab.stored(rows.getString(6)) != tab) {
+            continue;
+          }
+          if (total++ >= first && entries.size() < limit) {
+            entries.add(readStorageRow(rows));
           }
         }
       }
-
-      return entries;
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("\u8bfb\u53d6\u4fdd\u5b58\u7bb1\u5931\u8d25", currentFailure);
+      return new StoragePage(total, List.copyOf(entries));
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read storage page", failure);
     }
+  }
+
+  record StoragePage(int total, List<FeatureDb.StorageRow> entries) {}
+
+  private static FeatureDb.StorageRow readStorageRow(ResultSet rows) throws SQLException {
+    return new FeatureDb.StorageRow(rows.getLong(1), rows.getLong(2), rows.getString(3), rows.getString(4),
+        rows.getString(5), rows.getString(6), rows.getInt(7), rows.getInt(8));
   }
 
   static long addStorage(FeatureDb owner, long addStorageId, long inputAddStorageId,
@@ -104,29 +126,26 @@ final class InventoryStorageStore {
 
   static int nextSlotIndex(FeatureDb owner, Connection connection, long nextSlotIndexId,
       String nextSlotIndexKey) throws java.sql.SQLException {
-    HashSet members = new HashSet();
-
-    try (PreparedStatement findCharacterCashStorage = connection.prepareStatement(
-             "SELECT slot_index FROM character_cash_storage WHERE character_id=? AND tab=? AND"
-             + " status='STORED'")) {
-      findCharacterCashStorage.setLong(1, nextSlotIndexId);
-      findCharacterCashStorage.setString(
-          2, nextSlotIndexKey != null && !nextSlotIndexKey.isBlank() ? nextSlotIndexKey : "PURCHASE");
-
-      try (ResultSet rows = findCharacterCashStorage.executeQuery()) {
+    String tab = nextSlotIndexKey == null || nextSlotIndexKey.isBlank() ? "PURCHASE" : nextSlotIndexKey;
+    String sql = "SELECT slot_index FROM character_cash_storage WHERE character_id=? AND tab=?"
+        + " AND status='STORED' ORDER BY slot_index";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, nextSlotIndexId);
+      query.setString(2, tab);
+      int firstFree = 0;
+      try (var rows = query.executeQuery()) {
         while (rows.next()) {
-          members.add(rows.getInt(1));
+          int occupied = rows.getInt(1);
+          if (occupied > firstFree) {
+            break;
+          }
+          if (occupied == firstFree) {
+            firstFree++;
+          }
         }
       }
+      return firstFree;
     }
-
-    int number = 0;
-
-    while (members.contains(number)) {
-      number++;
-    }
-
-    return number;
   }
 
   static boolean markClaimed(FeatureDb owner, long markClaimedId, long inputMarkClaimedId) {
@@ -143,69 +162,60 @@ final class InventoryStorageStore {
   }
 
   static FeatureDb.ClaimTransfer transferCashStorage(FeatureDb owner, Connection connection,
-      WriteTxn tx, long claimToInventoryId, long inputItemTabCache, int claimToInventoryIndex)
+      WriteTxn tx, long characterId, long orderId, int category)
       throws Exception {
-    long identifier;
-    String text;
-    String currentText;
-    String localText;
-    int number;
-    try (PreparedStatement findCharacterCashStorage = connection.prepareStatement(
+    long itemRowId;
+    String itemCode;
+    String status;
+    String storedTab;
+    int quantity;
+    try (PreparedStatement lookup = connection.prepareStatement(
              "SELECT item_row_id,item_id,stack_count,status,tab FROM character_cash_storage"
              + " WHERE id=? AND character_id=?")) {
-      findCharacterCashStorage.setLong(1, inputItemTabCache);
-      findCharacterCashStorage.setLong(2, claimToInventoryId);
+      lookup.setLong(1, orderId);
+      lookup.setLong(2, characterId);
 
-      try (ResultSet rows = findCharacterCashStorage.executeQuery()) {
+      try (ResultSet rows = lookup.executeQuery()) {
         if (!rows.next()) {
           tx.rollback();
           return new FeatureDb.ClaimTransfer("NO_ITEM", List.of());
         }
 
-        identifier = rows.getLong(1);
-        text = rows.getString(2);
-        number = rows.getInt(3);
-        currentText = rows.getString(4);
-        localText = rows.getString(5);
+        itemRowId = rows.getLong(1);
+        itemCode = rows.getString(2);
+        quantity = rows.getInt(3);
+        status = rows.getString(4);
+        storedTab = rows.getString(5);
       }
     }
 
-    if (!"STORED".equals(currentText)) {
+    if (!"STORED".equals(status)) {
       tx.rollback();
       return new FeatureDb.ClaimTransfer("ALREADY_RECEIVE", List.of());
     }
 
-    String text2 = switch (claimToInventoryIndex) {
-      case 1 -> "ACCOUNT";
-      case 2 -> "PLAYER";
-      case 3 -> "EVENT";
-      default -> "";
-    };
-
-    String text3 = localText != null && !localText.isBlank() && !"PURCHASE".equals(localText)
-        ? localText
-        : "ACCOUNT";
-    if (!text2.equals(text3)) {
+    var requested = StorageTab.selected(category);
+    if (requested == null || requested != StorageTab.stored(storedTab)) {
       tx.rollback();
       return new FeatureDb.ClaimTransfer("NO_ITEM", List.of());
     }
 
-    if (number <= 0) {
+    if (quantity <= 0) {
       throw new IllegalStateException("Invalid storage quantity");
     }
 
     var entries = CashStorageStacks.transferStorageStacks(
-        owner, connection, claimToInventoryId, identifier, text, number);
+        owner, connection, characterId, itemRowId, itemCode, quantity);
     if (entries == null) {
       tx.rollback();
       return new FeatureDb.ClaimTransfer("INVENTORY_FULL", List.of());
     }
-    try (PreparedStatement updateCharacterCashStorage = connection.prepareStatement(
+    try (PreparedStatement markClaimed = connection.prepareStatement(
              "UPDATE character_cash_storage SET status='CLAIMED',claimed_at=CURRENT_TIMESTAMP"
              + " WHERE id=? AND character_id=? AND status='STORED'")) {
-      updateCharacterCashStorage.setLong(1, inputItemTabCache);
-      updateCharacterCashStorage.setLong(2, claimToInventoryId);
-      if (updateCharacterCashStorage.executeUpdate() != 1) {
+      markClaimed.setLong(1, orderId);
+      markClaimed.setLong(2, characterId);
+      if (markClaimed.executeUpdate() != 1) {
         throw new IllegalStateException("Storage claim changed during transfer");
       }
     }

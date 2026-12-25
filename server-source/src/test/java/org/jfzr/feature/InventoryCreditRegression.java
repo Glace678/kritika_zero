@@ -28,6 +28,7 @@ public final class InventoryCreditRegression {
       checkCapChangedBeforeCredit(db, inventory);
       checkNormalCredit(db, inventory);
       checkStorageTransfer(db, inventory);
+      checkHistoricalStorageTabs(db, inventory);
       checkRolledBackCredit(db, inventory);
       checkFreshViewsAndNewlyAvailableSlot(db, inventory);
     }
@@ -96,6 +97,36 @@ public final class InventoryCreditRegression {
       claim.commit();
     }
     require(stacks(db, 9).equals(List.of(2, 2, 1)), "storage credit did not use the current cap");
+  }
+
+  private static void checkHistoricalStorageTabs(Database db, FeatureDb inventory) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("""
+          CREATE TABLE character_cash_storage(
+            id INTEGER PRIMARY KEY,character_id INT,item_row_id INT,item_id TEXT,product_id TEXT,
+            status TEXT,purchased_at TEXT,claimed_at TEXT,tab TEXT,slot_index INT,stack_count INT)
+          """);
+      sql.execute("""
+          INSERT INTO character_cash_storage VALUES
+            (801,81,1,'Ore','', 'STORED','',NULL,'purchase',0,1),
+            (802,81,1,'Ore','', 'STORED','',NULL,'pLaYeR',1,1),
+            (803,81,1,'Ore','', 'STORED','',NULL,'eVeNt',2,1),
+            (804,81,1,'Ore','', 'STORED','',NULL,'other',3,1),
+            (805,81,1,'Ore','', 'STORED','',NULL,'  ',4,1)
+          """);
+    }
+    require(inventory.claimToInventory(82, 801, 1).code().equals("NO_ITEM"), "other role received storage");
+    require(inventory.claimToInventory(81, 801, 2).code().equals("NO_ITEM"), "wrong tab received storage");
+    for (int index = 0; index < 3; index++) {
+      long order = 801 + index;
+      var accepted = inventory.claimToInventory(81, order, index + 1);
+      require(accepted.code().equals("OK"), "visible historical tab cannot be claimed: " + order);
+      require(inventory.claimToInventory(81, order, index + 1).code().equals("ALREADY_RECEIVE"), "repeat credited");
+    }
+    require(inventory.claimToInventory(81, 804, 9).code().equals("NO_ITEM"), "unknown tab claimed");
+    require(inventory.claimToInventory(81, 805, 1).code().equals("OK"), "blank legacy purchase not claimed");
+    require(stacks(db, 81).equals(List.of(2, 2)), "storage credit not exactly once for four orders");
+    require(inventory.storage(81, true).size() == 1, "remaining storage changed");
   }
 
   private static void checkRolledBackCredit(Database db, FeatureDb inventory) throws Exception {

@@ -83,9 +83,6 @@ public final class FeatureConfig {
       "on".equalsIgnoreCase(System.getProperty("jfzr.admin.console", "off"));
   public static final boolean INV_TEMPLATE =
       "on".equalsIgnoreCase(System.getProperty("jfzr.inv.template", "off"));
-  public static final boolean STORAGE_LIST_REPLY =
-      !"false".equalsIgnoreCase(System.getProperty("jfzr.storage.listReply", "true"));
-  public static final String STORAGE_PROBE = System.getProperty("jfzr.storage.probe", "off");
   public static final boolean GATEWAY_CASH_REPLY =
       !"false".equalsIgnoreCase(System.getProperty("jfzr.gateway.cashReply", "true"));
   public static final LocalDateTime MEMBERSHIP_EPOCH = LocalDate.of(1400, 1, 1).atStartOfDay();

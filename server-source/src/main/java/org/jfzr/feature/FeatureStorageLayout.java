@@ -118,6 +118,9 @@ final class FeatureStorageLayout {
           "tab TEXT NOT NULL DEFAULT 'PURCHASE'",
           "slot_index INTEGER NOT NULL DEFAULT -1",
           "stack_count INTEGER NOT NULL DEFAULT 1");
+      // Old installations acquire tab and slot above; never index a missing historical column.
+      ddl.executeUpdate("CREATE INDEX IF NOT EXISTS idx_cash_storage_order"
+          + " ON character_cash_storage(character_id,status,tab,slot_index)");
       addMissing(ddl, "cash_product",
           "oid_product INTEGER NOT NULL DEFAULT 0",
           "product_name TEXT DEFAULT ''",
