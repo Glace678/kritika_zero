@@ -164,6 +164,9 @@ final class StageSettlementRules {
       String[] parts = rangeKey.replace("(", "").replace(")", "").split(",");
       if (parts.length == 1) {
         int currentNumber = (int) RewardInputs.number(parts[0], 0.0);
+        if (currentNumber < 0) {
+          throw new IllegalArgumentException("Invalid clear-drop range");
+        }
         return new int[] {currentNumber, currentNumber};
       } else if (parts.length != 2) {
         throw new IllegalArgumentException("Invalid clear-drop range");

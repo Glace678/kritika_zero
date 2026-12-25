@@ -5,333 +5,248 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import org.jfzr.balance.EnhanceService;
+import org.jfzr.balance.RunMetrics;
+import org.jfzr.balance.SoloLootPolicy;
 
 final class StageRewardCardDraws {
-  static void drawSettlementCards(StageSettlementDao owner,
-      Connection connection,
-      long prepareId,
-      String prepareKey,
-      String inputPrepareKey,
-      String localPrepareKey,
-      String prepareKey2,
-      int prepareIndex,
-      org.jfzr.balance.RunMetrics.Snapshot stats,
-      QuestRulesDao.Value currentValue,
-      QuestRulesDao.Value localValue,
-      int currentNumber,
-      int localNumber,
-      String text)
-      throws Exception {
-    for (int currentIndex = 0; currentIndex < prepareIndex; currentIndex++) {
-      for (int localIndex = 0; localIndex < localNumber; localIndex++) {
-        StageSettlementDao.Reward currentReward =
-            owner.sample(
-                connection,
-                localIndex == 0 ? currentValue : localValue,
-                inputPrepareKey,
-                currentNumber,
-                prepareKey2,
-                text,
-                localIndex == 0 ? 0 : 2,
-                prepareId);
+  private StageRewardCardDraws() {}
+
+  static void drawSettlementCards(StageSettlementDao owner, Connection db, long character,
+      String runId, String stageId, String difficulty, String rank, int cardCount,
+      RunMetrics.Snapshot stats, StageSettlementDao.SettlementStage stage,
+      StageSettlementDao.SettlementRules rules) throws Exception {
+    for (int card = 0; card < cardCount; card++) {
+      for (int slot = 0; slot < rules.count(); slot++) {
+        int rewardType = slot == 0 ? 0 : 2;
+        var rule = slot == 0 ? rules.base() : rules.vip();
+        var reward = owner.sample(db, rule, stageId, stage.level(), rank,
+            stage.levelRange(), rewardType, character);
         if (owner.db.solo().enabled()) {
-          currentReward =
-              adjustSoloSettlementReward(owner,
-                  connection,
-                  prepareId,
-                  inputPrepareKey,
-                  localPrepareKey,
-                  prepareKey2,
-                  stats,
-                  currentNumber,
-                  text,
-                  localIndex,
-                  currentReward);
+          reward = soloReward(owner, db, character, stageId, difficulty, rank, stats, stage, slot, reward);
         }
-        StageSettlementHistory.save(owner, connection, prepareId, prepareKey, currentIndex, localIndex, currentReward);
+        StageSettlementHistory.save(owner, db, character, runId, card, slot, reward);
       }
     }
   }
 
-  static StageSettlementDao.Reward adjustSoloSettlementReward(StageSettlementDao owner,
-      Connection connection,
-      long prepareId,
-      String inputPrepareKey,
-      String localPrepareKey,
-      String prepareKey2,
-      org.jfzr.balance.RunMetrics.Snapshot stats,
-      int currentNumber,
-      String text,
-      int localIndex,
-      StageSettlementDao.Reward currentReward)
-      throws Exception {
-    int d = org.jfzr.balance.SoloLootPolicy.difficulty(localPrepareKey);
-    int rating = org.jfzr.balance.SoloLootPolicy.rank(stats != null ? stats.tier() : prepareKey2);
-    boolean template =
-        currentReward.kind().equals("ITEM")
-            && owner.soloLoot.template(connection, currentReward.itemId());
-    boolean empty = currentReward.kind().equals("NONE");
-    var setGear =
-        (template || empty)
-                && inputPrepareKey.matches("Ep0[456]Stage[0-9A-F]{2}")
-                && text != null
-                && !text.isBlank()
-            ? owner.soloLoot.clearSet(
-                connection, prepareId, inputPrepareKey, StageSettlementRules.range(text)[0], StageSettlementRules.range(text)[1], d, owner.random)
-            : null;
-    if (setGear != null) {
-      currentReward = fromSoloGear(setGear, localIndex);
-    } else if (template || (empty && owner.random.nextInt(100) < 30 + 7 * d + 6 * rating)) {
-      var gear =
-          owner.soloLoot.pick(
-              connection,
-              org.jfzr.balance.SoloLootPolicy.owner(connection, prepareId),
-              currentNumber,
-              org.jfzr.balance.SoloLootPolicy.ticket(
-                  owner.random, owner.db.solo().world(), d, rating, 0, false),
-              owner.random);
-      if (gear != null) {
-        currentReward = fromSoloGear(gear, localIndex);
+  private static StageSettlementDao.Reward soloReward(StageSettlementDao owner, Connection db,
+      long character, String stageId, String difficulty, String clearRank, RunMetrics.Snapshot stats,
+      StageSettlementDao.SettlementStage stage, int slot, StageSettlementDao.Reward reward) throws Exception {
+    int tier = SoloLootPolicy.difficulty(difficulty);
+    int rating = SoloLootPolicy.rank(stats == null ? clearRank : stats.tier());
+    boolean template = reward.kind().equals("ITEM") && owner.soloLoot.template(db, reward.itemId());
+    boolean empty = reward.kind().equals("NONE");
+    if ((template || empty) && stageId.matches("Ep0[456]Stage[0-9A-F]{2}")
+        && stage.levelRange() != null && !stage.levelRange().isBlank()) {
+      int[] levels = StageSettlementRules.range(stage.levelRange());
+      var setGear = owner.soloLoot.clearSet(db, character, stageId, levels[0], levels[1], tier, owner.random);
+      if (setGear != null) {
+        return fromSoloGear(setGear, slot);
       }
-
-    } else if (empty && owner.random.nextInt(100) < 20 + d * 4 + rating * 3) {
-      currentReward =
-          StageSettlementRules.specific(owner,
-              connection, org.jfzr.balance.EnhanceService.MATERIAL, 1, localIndex == 0 ? 0 : 2);
     }
-    return currentReward;
+    if (template || (empty && owner.random.nextInt(100) < 30 + 7 * tier + 6 * rating)) {
+      var gearOwner = SoloLootPolicy.owner(db, character);
+      var ticket = SoloLootPolicy.ticket(owner.random, owner.db.solo().world(), tier, rating, 0, false);
+      var gear = owner.soloLoot.pick(db, gearOwner, stage.level(), ticket, owner.random);
+      return gear == null ? reward : fromSoloGear(gear, slot);
+    }
+    if (empty && owner.random.nextInt(100) < 20 + tier * 4 + rating * 3) {
+      return StageSettlementRules.specific(owner, db, EnhanceService.MATERIAL, 1, slot == 0 ? 0 : 2);
+    }
+    return reward;
   }
 
-  static StageSettlementDao.Reward sampleSettlementGold(StageSettlementDao owner,
-      Connection connection,
-      QuestRulesDao.Value currentValue,
-      int sampleIndex,
-      String inputSampleKey,
-      int inputSampleIndex)
-      throws Exception {
-    String value2 = currentValue.child("Gold").value("AmountRange");
-    if (value2.isBlank()) {
-      try (PreparedStatement findStageRewardGoldElement =
-          connection.prepareStatement(
-              "SELECT GoldRange FROM StageRewardGoldElement WHERE CAST(StageLevel AS INTEGER)=? AND ClearRank=? ORDER BY row_id LIMIT 1")) {
-        findStageRewardGoldElement.setInt(1, sampleIndex);
-        findStageRewardGoldElement.setString(2, inputSampleKey);
+  static StageSettlementDao.Reward sampleSettlementGold(StageSettlementDao owner, Connection db,
+      QuestRulesDao.Value rule, int level, String rank, int rewardType) throws Exception {
+    String range = rule.child("Gold").value("AmountRange");
+    if (range.isBlank()) {
+      range = originalGoldRange(db, level, rank);
+    }
+    long amount = StageSettlementRules.between(owner, range);
+    return new StageSettlementDao.Reward("GOLD", "", 0, amount, "", 0, 0L, rewardType, null, Map.of());
+  }
 
-        try (ResultSet rows = findStageRewardGoldElement.executeQuery()) {
-          if (!rows.next()) {
-            throw new IllegalStateException("Missing stage reward gold range");
-          }
-
-          value2 = rows.getString(1);
+  private static String originalGoldRange(Connection db, int level, String rank) throws Exception {
+    String sql = """
+        SELECT GoldRange FROM StageRewardGoldElement
+        WHERE CAST(StageLevel AS INTEGER)=? AND ClearRank=? ORDER BY row_id LIMIT 1
+        """;
+    try (var query = db.prepareStatement(sql)) {
+      query.setInt(1, level);
+      query.setString(2, rank);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalStateException("Missing stage reward gold range");
         }
+        return rows.getString(1);
       }
     }
-
-    return new StageSettlementDao.Reward(
-        "GOLD", "", 0, StageSettlementRules.between(owner, value2), "", 0, 0L, inputSampleIndex, null, Map.of());
   }
 
-  static StageSettlementDao.Reward sampleSpecificSettlementReward(StageSettlementDao owner,
-      Connection connection,
-      List entries,
-      int currentChoose,
-      String sampleKey,
-      int sampleIndex,
-      int inputSampleIndex)
-      throws Exception {
-    QuestRulesDao.Value value3 = (QuestRulesDao.Value) entries.get(currentChoose - 3);
-    QuestRulesDao.Value value4 = value3.child("DropCondition");
-    List localEntries = value4.child("StageIds").strings();
-    String value5 = value4.value("StageIds");
-    if ((localEntries.isEmpty() || localEntries.contains(sampleKey))
-        && (value5.isBlank() || Arrays.asList(value5.split("\\|")).contains(sampleKey))) {
-      if (!value4.value("StageLevelRange").isBlank()) {
-        int[] currentRange = StageSettlementRules.range(value4.value("StageLevelRange"));
-        if (sampleIndex < currentRange[0] || sampleIndex > currentRange[1]) {
-          return new StageSettlementDao.Reward(
-              "NONE", "", 0, 0L, "", 0, 0L, inputSampleIndex, null, Map.of());
-        }
-      }
-
-      String value6 = value3.value("Id");
-      if (value6.isBlank()) {
-        value6 = value3.value("ItemId");
-      }
-
-      int currentBetween =
-          (int)
-              StageSettlementRules.between(owner,
-                  value3.value("DropCount").isBlank() ? "(1,1)" : value3.value("DropCount"));
-      if (currentBetween == 0) {
-        return new StageSettlementDao.Reward(
-            "NONE", "", 0, 0L, "", 0, 0L, inputSampleIndex, null, Map.of());
-      }
-
-      return StageSettlementRules.specific(owner, connection, value6, currentBetween, inputSampleIndex);
+  static StageSettlementDao.Reward sampleSpecificSettlementReward(StageSettlementDao owner, Connection db,
+      List<QuestRulesDao.Value> entries, int choice, String stageId, int level, int rewardType) throws Exception {
+    var drop = entries.get(choice - 3);
+    if (!permitsStage(drop.child("DropCondition"), stageId, level)) {
+      return StageSettlementDao.emptyReward(rewardType);
     }
-    return new StageSettlementDao.Reward(
-        "NONE", "", 0, 0L, "", 0, 0L, inputSampleIndex, null, Map.of());
+    String item = drop.value("Id");
+    if (item.isBlank()) {
+      item = drop.value("ItemId");
+    }
+    String quantity = drop.value("DropCount");
+    int count = (int) StageSettlementRules.between(owner, quantity.isBlank() ? "(1,1)" : quantity);
+    if (count == 0) {
+      return StageSettlementDao.emptyReward(rewardType);
+    }
+    return StageSettlementRules.specific(owner, db, item, count, rewardType);
   }
 
-  static StageSettlementDao.Reward sampleSettlementEquipment(StageSettlementDao owner,
-      Connection connection,
-      QuestRulesDao.Value currentValue,
-      String localSampleKey,
-      int inputSampleIndex,
-      long character)
-      throws Exception {
-    QuestRulesDao.Value value7 = currentValue.child("Equipable");
-    List<QuestRulesDao.Value> valueList = value7.child("EquipPartProbabilities").children();
-    List<QuestRulesDao.Value> currentValueList = value7.child("GradeProbability").children();
-    String text =
-        ((QuestRulesDao.Value)
-                valueList.get(
-                    StageSettlementRules.choose(owner,
-                        valueList.stream()
-                            .map(value8 -> RewardInputs.number(value8.value("Probability"), 0.0))
-                            .toList())))
-            .value("EquipPart");
-    String currentText =
-        ((QuestRulesDao.Value)
-                currentValueList.get(
-                    StageSettlementRules.choose(owner,
-                        currentValueList.stream()
-                            .map(value9 -> RewardInputs.number(value9.value("Probability"), 0.0))
-                            .toList())))
-            .value("ItemGrade");
-    double number4 = RewardInputs.number(value7.child("CreateTypeProbabilities").value("UniqueType"), 0.0);
-    double number5 = RewardInputs.number(value7.child("CreateTypeProbabilities").value("RandomType"), 0.0);
-    boolean enabled = StageSettlementRules.choose(owner, List.of(number5, number4)) == 0;
-    int[] localRange = StageSettlementRules.range(localSampleKey);
-    ArrayList entries2 = new ArrayList();
-    String localText =
-        enabled
-            ? "SELECT row_id FROM ItemInfo WHERE src_file='Item/Equipment_Random.xml' AND EquipInfo_EquipPart=? AND CAST(ItemLevel AS INTEGER) BETWEEN ? AND ? ORDER BY row_id"
-            : "SELECT row_id FROM ItemInfo WHERE EquipInfo_EquipPart=? AND CAST(ItemLevel AS INTEGER) BETWEEN ? AND ? AND Grade=? AND COALESCE(lower(NoDropFromStageClear),'false') NOT IN ('true','1') AND COALESCE(lower(EquipInfo_IsTemplateItem),'false') NOT IN ('true','1') ORDER BY row_id";
+  private static boolean permitsStage(QuestRulesDao.Value condition, String stageId, int level) {
+    List<String> ids = condition.child("StageIds").strings();
+    String alternatives = condition.value("StageIds");
+    if (!ids.isEmpty() && !ids.contains(stageId)) {
+      return false;
+    }
+    if (!alternatives.isBlank() && !Arrays.asList(alternatives.split("\\|")).contains(stageId)) {
+      return false;
+    }
+    String levels = condition.value("StageLevelRange");
+    if (levels.isBlank()) {
+      return true;
+    }
+    int[] range = StageSettlementRules.range(levels);
+    return level >= range[0] && level <= range[1];
+  }
 
+  static StageSettlementDao.Reward sampleSettlementEquipment(StageSettlementDao owner, Connection db,
+      QuestRulesDao.Value rule, String equipmentLevels, int rewardType, long character) throws Exception {
+    var equip = rule.child("Equipable");
+    String part = weightedField(owner, equip.child("EquipPartProbabilities"), "EquipPart");
+    String grade = weightedField(owner, equip.child("GradeProbability"), "ItemGrade");
+    var creation = equip.child("CreateTypeProbabilities");
+    double uniqueWeight = RewardInputs.number(creation.value("UniqueType"), 0.0);
+    double randomWeight = RewardInputs.number(creation.value("RandomType"), 0.0);
+    boolean randomType = StageSettlementRules.choose(owner, List.of(randomWeight, uniqueWeight)) == 0;
+    var candidates = equipmentRows(db, part, grade, StageSettlementRules.range(equipmentLevels),
+        character, randomType, owner.db.solo().enabled());
+    if (!candidates.isEmpty()) {
+      long row = candidates.get(owner.random.nextInt(candidates.size()));
+      return equipmentReward(db, row, randomType, grade, rewardType);
+    }
     if (owner.db.solo().enabled()) {
-      localText =
-          localText.replace(
-              " ORDER BY row_id",
-              " AND (COALESCE(EquipInfo_EquipCategory,'')='' OR EXISTS(SELECT 1 FROM game_character ch JOIN class_equip_category ce ON ce.class_type=ch.class_id WHERE ch.id=? AND ce.category=ItemInfo.EquipInfo_EquipCategory)) ORDER BY row_id");
+      return StageSettlementRules.specific(owner, db, EnhanceService.MATERIAL, 2, rewardType);
     }
-    try (PreparedStatement statement = connection.prepareStatement(localText)) {
-      statement.setString(1, text);
-      statement.setInt(2, localRange[0]);
-      statement.setInt(3, localRange[1]);
-      if (!enabled) {
-        statement.setString(4, currentText);
-      }
+    throw new IllegalStateException(
+        "No configured settlement equipment: " + part + "/" + grade + "/" + equipmentLevels);
+  }
 
-      if (owner.db.solo().enabled()) {
-        statement.setLong(enabled ? 4 : 5, character);
-      }
+  private static String weightedField(StageSettlementDao owner, QuestRulesDao.Value table, String field) {
+    var rows = table.children();
+    var weights = rows.stream().map(row -> RewardInputs.number(row.value("Probability"), 0.0)).toList();
+    return rows.get(StageSettlementRules.choose(owner, weights)).value(field);
+  }
 
-      try (ResultSet currentRows = statement.executeQuery()) {
-        while (currentRows.next()) {
-          entries2.add(currentRows.getLong(1));
+  private static List<Long> equipmentRows(Connection db, String part, String grade, int[] levels,
+      long character, boolean randomType, boolean solo) throws Exception {
+    String from = randomType
+        ? "src_file='Item/Equipment_Random.xml' AND EquipInfo_EquipPart=?"
+        : "EquipInfo_EquipPart=?";
+    String filter = randomType ? "" : """
+         AND Grade=? AND COALESCE(lower(NoDropFromStageClear),'false') NOT IN ('true','1')
+         AND COALESCE(lower(EquipInfo_IsTemplateItem),'false') NOT IN ('true','1')
+        """;
+    String category = solo ? """
+         AND (COALESCE(EquipInfo_EquipCategory,'')='' OR EXISTS(
+         SELECT 1 FROM game_character ch JOIN class_equip_category ce ON ce.class_type=ch.class_id
+         WHERE ch.id=? AND ce.category=ItemInfo.EquipInfo_EquipCategory))
+        """ : "";
+    String sql = "SELECT row_id FROM ItemInfo WHERE " + from + " AND CAST(ItemLevel AS INTEGER) BETWEEN ? AND ?"
+        + filter + category + " ORDER BY row_id";
+    var ids = new ArrayList<Long>();
+    try (var query = db.prepareStatement(sql)) {
+      query.setString(1, part);
+      query.setInt(2, levels[0]);
+      query.setInt(3, levels[1]);
+      if (!randomType) {
+        query.setString(4, grade);
+      }
+      if (solo) {
+        query.setLong(randomType ? 4 : 5, character);
+      }
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          ids.add(rows.getLong(1));
         }
       }
     }
-
-    if (entries2.isEmpty()) {
-      if (owner.db.solo().enabled()) {
-        return StageSettlementRules.specific(owner,
-            connection, org.jfzr.balance.EnhanceService.MATERIAL, 2, inputSampleIndex);
-      }
-
-      throw new IllegalStateException(
-          "No configured settlement equipment: " + text + "/" + currentText + "/" + localSampleKey);
-    }
-    return materializeSettlementEquipment(owner,
-        connection, entries2, enabled, currentText, inputSampleIndex);
+    return ids;
   }
 
-  static void readSettlementStatusFactors(
-      Connection connection, int itemLevel, String text2, TreeMap sortedLookup)
-      throws java.sql.SQLException {
-    try (PreparedStatement findStageSettlementTemplateStatus =
-        connection.prepareStatement(
-            "SELECT t.status_key,t.weight,l.factor FROM stage_settlement_template_status t LEFT JOIN equipment_level_status l ON l.status_key=t.status_key AND l.level=? WHERE t.item_id=?")) {
-      findStageSettlementTemplateStatus.setInt(1, itemLevel);
-      findStageSettlementTemplateStatus.setString(2, text2);
-
-      try (ResultSet rows3 = findStageSettlementTemplateStatus.executeQuery()) {
-        while (rows3.next()) {
-          double currentAmount = rows3.getDouble(2);
-          double localAmount = rows3.getDouble(3);
-          if (rows3.wasNull()) {
-            throw new IllegalStateException("Missing equipment level/grade status factor");
-          }
-
-          sortedLookup.put(rows3.getString(1), currentAmount * localAmount);
+  private static StageSettlementDao.Reward equipmentReward(Connection db, long row, boolean randomType,
+      String grade, int rewardType) throws Exception {
+    String item;
+    int level;
+    try (var query = db.prepareStatement("SELECT Id,ItemLevel FROM ItemInfo WHERE row_id=?")) {
+      query.setLong(1, row);
+      try (var result = query.executeQuery()) {
+        if (!result.next()) {
+          throw new IllegalStateException("Missing selected settlement equipment row " + row);
         }
+        item = result.getString(1);
+        level = result.getInt(2);
+      }
+    }
+    Map<String, Double> statuses = randomType
+        ? templateStatuses(db, item, level + gradeBonus(db, grade)) : Map.of();
+    return new StageSettlementDao.Reward("ITEM", item, 1, 0L, grade, level, row, rewardType, null, statuses);
+  }
+
+  private static int gradeBonus(Connection db, String grade) throws Exception {
+    String sql = """
+        SELECT BonusItemLevel FROM ItemGrade WHERE src_file='Item/ItemGrade.xml' AND Id=? ORDER BY row_id LIMIT 1
+        """;
+    try (var query = db.prepareStatement(sql)) {
+      query.setString(1, grade);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
       }
     }
   }
 
-  static StageSettlementDao.Reward materializeSettlementEquipment(StageSettlementDao owner,
-      Connection connection,
-      ArrayList entries2,
-      boolean enabled,
-      String currentText,
-      int inputSampleIndex)
-      throws Exception {
-    long identifier = (Long) entries2.get(owner.random.nextInt(entries2.size()));
-
-    String text2;
-    int number6;
-    try (PreparedStatement findItemInfo =
-        connection.prepareStatement("SELECT Id,ItemLevel FROM ItemInfo WHERE row_id=?")) {
-      findItemInfo.setLong(1, identifier);
-
-      try (ResultSet localRows = findItemInfo.executeQuery()) {
-        localRows.next();
-        text2 = localRows.getString(1);
-        number6 = localRows.getInt(2);
+  private static Map<String, Double> templateStatuses(Connection db, String itemId, int level) throws Exception {
+    String sql = """
+        SELECT t.status_key,t.weight,l.factor FROM stage_settlement_template_status t
+        LEFT JOIN equipment_level_status l ON l.status_key=t.status_key AND l.level=? WHERE t.item_id=?
+        """;
+    try (var query = db.prepareStatement(sql)) {
+      query.setInt(1, level);
+      query.setString(2, itemId);
+      try (var rows = query.executeQuery()) {
+        return weightedStatuses(rows);
       }
     }
-
-    TreeMap sortedLookup = new TreeMap();
-    if (enabled) {
-      int number7 = 0;
-
-      try (PreparedStatement findItemGrade =
-          connection.prepareStatement(
-              "SELECT BonusItemLevel FROM ItemGrade WHERE src_file='Item/ItemGrade.xml' AND Id=? ORDER BY row_id LIMIT 1")) {
-        findItemGrade.setString(1, currentText);
-
-        try (ResultSet rows2 = findItemGrade.executeQuery()) {
-          if (rows2.next()) {
-            number7 = rows2.getInt(1);
-          }
-        }
-      }
-
-      readSettlementStatusFactors(connection, number6 + number7, text2, sortedLookup);
-    }
-
-    return new StageSettlementDao.Reward(
-        "ITEM",
-        text2,
-        1,
-        0L,
-        currentText,
-        number6,
-        identifier,
-        inputSampleIndex,
-        null,
-        Map.copyOf(sortedLookup));
   }
 
-  static StageSettlementDao.Reward fromSoloGear(org.jfzr.balance.SoloLootPolicy.Gear gear, int localIndex) {
+  private static Map<String, Double> weightedStatuses(java.sql.ResultSet rows) throws Exception {
+    var result = new TreeMap<String, Double>();
+    while (rows.next()) {
+      double weight = rows.getDouble(2);
+      double factor = rows.getDouble(3);
+      if (rows.wasNull()) {
+        throw new IllegalStateException("Missing equipment level/grade status factor");
+      }
+      result.put(rows.getString(1), weight * factor);
+    }
+    return Map.copyOf(result);
+  }
+
+  private static StageSettlementDao.Reward fromSoloGear(SoloLootPolicy.Gear gear, int slot) {
     return new StageSettlementDao.Reward(
         "ITEM",
         gear.id(),
@@ -340,7 +255,7 @@ final class StageRewardCardDraws {
         gear.grade(),
         gear.level(),
         gear.row(),
-        localIndex == 0 ? 0 : 2,
+        slot == 0 ? 0 : 2,
         null,
         gear.stats());
   }

@@ -175,67 +175,22 @@ final class StageSettlementPreparation {
   static void prepareNewSettlement(
       StageSettlementDao owner,
       Connection connection,
-      long prepareId,
-      String prepareKey,
-      String inputPrepareKey,
-      String localPrepareKey,
-      String prepareKey2,
-      int prepareIndex,
+      long character,
+      String runId,
+      String stageId,
+      String difficulty,
+      String rank,
+      int cardCount,
       org.jfzr.balance.RunMetrics.Snapshot stats)
       throws Exception {
-    String text;
-    String currentText;
-    int currentNumber;
-    String localText;
-    StageSettlementDao.SettlementStage stage = readSettlementStage(connection, inputPrepareKey);
-    localText = stage.rule();
-    text = stage.levelRange();
-    currentNumber = stage.level();
-    currentText = stage.vipRule();
-
-    StageSettlementDao.SettlementRules rules =
-        chooseSettlementRules(
-            owner,
-            connection,
-            prepareId,
-            inputPrepareKey,
-            localPrepareKey,
-            prepareKey2,
-            localText,
-            currentText);
-    QuestRulesDao.Value currentValue = rules.base();
-    QuestRulesDao.Value localValue = rules.vip();
-    boolean currentMember = rules.member();
-    int localNumber = rules.count();
-    insertSettlementRun(
-        connection,
-        prepareId,
-        prepareKey,
-        inputPrepareKey,
-        localPrepareKey,
-        prepareKey2,
-        localText,
-        currentNumber,
-        currentMember,
-        localNumber,
-        prepareIndex);
-
-    saveSoloRunPerformance(owner, connection, prepareId, prepareKey, stats);
-    StageRewardCardDraws.drawSettlementCards(
-        owner,
-        connection,
-        prepareId,
-        prepareKey,
-        inputPrepareKey,
-        localPrepareKey,
-        prepareKey2,
-        prepareIndex,
-        stats,
-        currentValue,
-        localValue,
-        currentNumber,
-        localNumber,
-        text);
+    var stage = readSettlementStage(connection, stageId);
+    var rules = chooseSettlementRules(owner, connection, character, stageId, difficulty,
+        rank, stage.rule(), stage.vipRule());
+    insertSettlementRun(connection, character, runId, stageId, difficulty,
+        rank, stage.rule(), stage.level(), rules.member(), rules.count(), cardCount);
+    saveSoloRunPerformance(owner, connection, character, runId, stats);
+    StageRewardCardDraws.drawSettlementCards(owner, connection, character, runId, stageId,
+        difficulty, rank, cardCount, stats, stage, rules);
   }
 
   static StageSettlementDao.SettlementRules chooseSettlementRules(
