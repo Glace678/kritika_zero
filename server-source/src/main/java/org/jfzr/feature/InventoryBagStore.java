@@ -9,7 +9,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.util.SlotKey;
@@ -17,32 +16,35 @@ import org.jfzr.util.SlotKey;
 final class InventoryBagStore {
   static FeatureDb.SlotMove swapSlots(
       FeatureDb owner, long character, int tab, int sourceSlot, int targetSlot) {
-    int capacity = new InventoryCapacityDao(owner.db).capacity(character, tab);
-    if (sourceSlot < 0 || targetSlot < 0 || sourceSlot >= capacity || targetSlot >= capacity) {
-      throw new IllegalArgumentException("Inventory slot outside capacity");
-    }
     try (Connection connection = owner.db.open()) {
-      return SqliteTx.withTransaction(
-          connection, c -> swapSlotRows(owner, c, character, tab, sourceSlot, targetSlot));
+      return SqliteTx.withTransaction(connection,
+          write -> swapSlotRows(write, character, tab, sourceSlot, targetSlot));
+    } catch (IllegalArgumentException invalidSlot) {
+      throw invalidSlot;
     } catch (Exception failure) {
       throw new IllegalStateException("Inventory move failed", failure);
     }
   }
 
-  static FeatureDb.SlotMove swapSlotRows(FeatureDb owner, Connection connection, long character, int tab,
+  private static FeatureDb.SlotMove swapSlotRows(Connection connection, long character, int tab,
       int sourceSlot, int targetSlot) throws Exception {
-    var beforeSource = inventoryAt(connection, character, tab, sourceSlot);
-    var beforeTarget = inventoryAt(connection, character, tab, targetSlot);
-    if (beforeSource != null && sourceSlot != targetSlot) {
-      try (var move = connection.prepareStatement(
-               "UPDATE character_inventory SET slot_index=?,slot_key=? WHERE id=?")) {
-        moveToSlot(move, targetSlot, beforeSource.id());
-        if (beforeTarget != null) {
-          moveToSlot(move, sourceSlot, beforeTarget.id());
-        }
+    int capacity = InventoryCapacityDao.capacity(connection, character, tab);
+    if (sourceSlot < 0 || targetSlot < 0 || sourceSlot >= capacity || targetSlot >= capacity) {
+      throw new IllegalArgumentException("Inventory slot outside capacity");
+    }
+    var source = inventoryAt(connection, character, tab, sourceSlot);
+    var target = inventoryAt(connection, character, tab, targetSlot);
+    if (source == null || sourceSlot == targetSlot) {
+      return new FeatureDb.SlotMove(source, target, source, target);
+    }
+    try (var move = connection.prepareStatement(
+        "UPDATE character_inventory SET slot_index=?,slot_key=? WHERE id=?")) {
+      moveToSlot(move, targetSlot, source.id());
+      if (target != null) {
+        moveToSlot(move, sourceSlot, target.id());
       }
     }
-    return new FeatureDb.SlotMove(beforeSource, beforeTarget,
+    return new FeatureDb.SlotMove(source, target,
         inventoryAt(connection, character, tab, sourceSlot), inventoryAt(connection, character, tab, targetSlot));
   }
 
@@ -53,34 +55,32 @@ final class InventoryBagStore {
     move.executeUpdate();
   }
 
-  static FeatureDb.InvRow inventoryAt(Connection connection, long inventoryAtId,
-      int inputItemTabCache, int inventoryAtIndex) throws Exception {
-    FeatureDb.InvRow invRow;
-    try (PreparedStatement findCharacterInventory = connection.prepareStatement(
-             "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,option_choice FROM"
-             + " character_inventory WHERE character_id=? AND tab=? AND slot_index=? AND"
-             + " equipped=0")) {
-      findCharacterInventory.setLong(1, inventoryAtId);
-      findCharacterInventory.setInt(2, inputItemTabCache);
-      findCharacterInventory.setInt(3, inventoryAtIndex);
+  private static final String BAG_ROWS =
+      "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,option_choice FROM character_inventory";
 
-      try (ResultSet rows = findCharacterInventory.executeQuery()) {
+  private static FeatureDb.InvRow bagRow(ResultSet row) throws java.sql.SQLException {
+    return new FeatureDb.InvRow(row.getLong(1), row.getInt(2), row.getInt(3), row.getLong(4),
+        row.getString(5), row.getInt(6), row.getInt(7) != 0, row.getString(8));
+  }
+
+  static FeatureDb.InvRow inventoryAt(Connection connection, long character, int tab, int slot)
+      throws Exception {
+    String sql = BAG_ROWS + " WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, character);
+      query.setInt(2, tab);
+      query.setInt(3, slot);
+      try (var rows = query.executeQuery()) {
         if (!rows.next()) {
           return null;
         }
-
-        FeatureDb.InvRow currentInvRow =
-            new FeatureDb.InvRow(rows.getLong(1), rows.getInt(2), rows.getInt(3), rows.getLong(4),
-                rows.getString(5), rows.getInt(6), false, rows.getString(8));
+        var item = bagRow(rows);
         if (rows.next()) {
           throw new IllegalStateException("Duplicate items in the same inventory tab/slot");
         }
-
-        invRow = currentInvRow;
+        return item;
       }
     }
-
-    return invRow;
   }
 
   record CreditItem(int tab, int stackCap) {}
@@ -101,51 +101,32 @@ final class InventoryBagStore {
     }
   }
 
-  static String itemTab(FeatureDb owner, long itemTabId) {
-    if (owner.itemTabCache == null) {
-      HashMap lookup = new HashMap();
-
-      try (Connection connection = owner.db.open();
-          Statement statement = connection.createStatement();
-          ResultSet rows = statement.executeQuery("SELECT row_id, InventoryTab FROM ItemInfo");) {
-        while (rows.next()) {
-          lookup.put(rows.getLong(1), rows.getString(2));
-        }
-      } catch (Exception currentFailure) {
-        FeatureDb.log.warn(
-            "[inventory] \u88c5\u8f7d InventoryTab \u5931\u8d25: {}", currentFailure.getMessage());
+  static String itemTab(FeatureDb owner, long itemRow) {
+    try (var connection = owner.db.open();
+        var query = connection.prepareStatement("SELECT InventoryTab FROM ItemInfo WHERE row_id=?")) {
+      query.setLong(1, itemRow);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
       }
-
-      owner.itemTabCache = lookup;
+    } catch (java.sql.SQLException failure) {
+      FeatureDb.log.warn("Cannot read inventory tab for item row {}", itemRow, failure);
+      return null;
     }
-
-    return owner.itemTabCache.get(itemTabId);
   }
 
-  static List<FeatureDb.InvRow> inventory(FeatureDb owner, long inventoryId) {
-    ArrayList entries = new ArrayList();
-
-    try {
-      try (Connection connection = owner.db.open();
-          PreparedStatement findCharacterInventory = connection.prepareStatement(
-              "SELECT id, slot_index, tab, item_row_id, item_id, stack_count, equipped,"
-              + " option_choice FROM character_inventory WHERE character_id=? ORDER BY"
-              + " slot_index");) {
-        findCharacterInventory.setLong(1, inventoryId);
-
-        try (ResultSet rows = findCharacterInventory.executeQuery()) {
-          while (rows.next()) {
-            entries.add(new FeatureDb.InvRow(rows.getLong("id"), rows.getInt("slot_index"),
-                rows.getInt("tab"), rows.getLong("item_row_id"), rows.getString("item_id"),
-                rows.getInt("stack_count"), rows.getInt("equipped") != 0,
-                rows.getString("option_choice")));
-          }
+  static List<FeatureDb.InvRow> inventory(FeatureDb owner, long character) {
+    String sql = BAG_ROWS + " WHERE character_id=? ORDER BY slot_index";
+    try (var connection = owner.db.open(); var query = connection.prepareStatement(sql)) {
+      query.setLong(1, character);
+      try (var rows = query.executeQuery()) {
+        var items = new ArrayList<FeatureDb.InvRow>();
+        while (rows.next()) {
+          items.add(bagRow(rows));
         }
+        return items;
       }
-
-      return entries;
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("\u8bfb\u53d6\u80cc\u5305\u5931\u8d25", currentFailure);
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException("读取背包失败", failure);
     }
   }
 

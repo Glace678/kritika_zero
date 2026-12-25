@@ -38,53 +38,49 @@ public final class InventoryCapacityDao {
 
   public static InventoryCapacityDao.State state(Connection connection, long stateId)
       throws Exception {
-    int number = 0;
-
-    int currentNumber;
-    try (PreparedStatement findGameCharacter =
-        connection.prepareStatement(
-            "SELECT ch.level,COALESCE(e.paid_expand_level,0) FROM game_character ch LEFT JOIN character_inventory_expansion e ON e.character_id=ch.id WHERE ch.id=?")) {
-      findGameCharacter.setLong(1, stateId);
-
-      try (ResultSet rows = findGameCharacter.executeQuery()) {
+    int level;
+    int paidLevel;
+    String lookup = "SELECT ch.level,COALESCE(e.paid_expand_level,0) FROM game_character ch"
+        + " LEFT JOIN character_inventory_expansion e ON e.character_id=ch.id WHERE ch.id=?";
+    try (var query = connection.prepareStatement(lookup)) {
+      query.setLong(1, stateId);
+      try (var rows = query.executeQuery()) {
         if (!rows.next()) {
           throw new IllegalArgumentException("Unknown inventory character");
         }
-
-        currentNumber = rows.getInt(1);
-        number = rows.getInt(2);
+        level = rows.getInt(1);
+        paidLevel = rows.getInt(2);
       }
     }
-
     if (org.jfzr.balance.SoloQuality.active(connection)) {
       // These are native expansion IDs (56 / 64); never shrink an already purchased bag.
-      number = Math.max(number, currentNumber >= 15 ? 1002 : 1001);
+      paidLevel = Math.max(paidLevel, level >= 15 ? 1002 : 1001);
     }
-    int localNumber = 0;
+    return resolveCapacity(connection, level, paidLevel);
+  }
 
-    try (Statement statement = connection.createStatement();
-        ResultSet currentRows =
-            statement.executeQuery(
-                "SELECT ExpandLevel,SlotSize,CashInventoryNumber FROM InventoryExtendLevelInfo WHERE src_file='GeneralInfo_CN.xml' ORDER BY CAST(SlotSize AS INTEGER)"); ) {
-      while (currentRows.next()) {
-        int number2 = currentRows.getInt(1);
-        int number3 = currentRows.getInt(2);
-        int number4 = currentRows.getInt(3);
-        if (number4 < 1 && number2 <= currentNumber) {
-          number = Math.max(number, number2);
+  private static State resolveCapacity(Connection connection, int level, int unlocked) throws Exception {
+    int slots = 0;
+    String sql = "SELECT ExpandLevel,SlotSize,CashInventoryNumber FROM InventoryExtendLevelInfo"
+        + " WHERE src_file='GeneralInfo_CN.xml' ORDER BY CAST(SlotSize AS INTEGER)";
+    try (var query = connection.createStatement(); var rows = query.executeQuery(sql)) {
+      while (rows.next()) {
+        int required = rows.getInt(1);
+        int size = rows.getInt(2);
+        int purchase = rows.getInt(3);
+        if (purchase < 1 && required <= level) {
+          unlocked = Math.max(unlocked, required);
         }
-
-        if (number4 < 1 && number2 <= number || number4 > 0 && number4 + 1000 <= number) {
-          localNumber = Math.max(localNumber, number3);
+        boolean available = purchase < 1 ? required <= unlocked : purchase + 1000 <= unlocked;
+        if (available) {
+          slots = Math.max(slots, size);
         }
       }
     }
-
-    if (localNumber < 1) {
+    if (slots < 1) {
       throw new IllegalStateException("Missing configured inventory capacity");
-    } else {
-      return new InventoryCapacityDao.State(number, localNumber);
     }
+    return new State(unlocked, slots);
   }
 
   public static int capacity(Connection connection, long characterId, int tab) throws Exception {

@@ -29,6 +29,7 @@ public final class InventoryCreditRegression {
       checkNormalCredit(db, inventory);
       checkStorageTransfer(db, inventory);
       checkRolledBackCredit(db, inventory);
+      checkFreshViewsAndNewlyAvailableSlot(db, inventory);
     }
     System.out.println("PASS actual inventory credit snapshot, stable slots, storage transfer and rollback");
   }
@@ -73,8 +74,7 @@ public final class InventoryCreditRegression {
   private static void awaitWriteReservation(Thread worker) throws InterruptedException {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
     while (System.nanoTime() < deadline) {
-      if (Arrays.stream(worker.getStackTrace()).anyMatch(frame ->
-          frame.getClassName().equals(WriteTxn.class.getName()) && frame.getMethodName().equals("<init>"))) {
+      if (holdingWriteReservation(worker)) {
         return;
       }
       Thread.sleep(5);
@@ -127,6 +127,60 @@ public final class InventoryCreditRegression {
         return sizes;
       }
     }
+  }
+
+  private static void checkFreshViewsAndNewlyAvailableSlot(Database db, FeatureDb inventory) throws Exception {
+    require("BAG".equals(inventory.itemTab(1)), "missing initial catalog tab");
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("UPDATE ItemInfo SET InventoryTab='REFRESHED' WHERE row_id=1");
+      sql.execute("INSERT INTO inventory_tab_map VALUES('REFRESHED',2,'ROLE')");
+      sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,level INT)");
+      sql.execute("CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY,paid_expand_level INT)");
+      sql.execute("CREATE TABLE InventoryExtendLevelInfo(ExpandLevel,SlotSize,CashInventoryNumber,src_file)");
+      sql.execute("INSERT INTO game_character VALUES(25,1)");
+      sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,'2',0,'GeneralInfo_CN.xml'),(2,'8',0,'GeneralInfo_CN.xml')");
+      sql.execute("INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,tab,equipped,stack_count)"
+          + " VALUES(25,0,0,5000,'Ore',2,0,1)");
+    }
+    String refreshed = inventory.itemTab(1);
+    boolean moved = moveAfterLevelUp(db, inventory);
+    System.out.printf("committed catalog tab=%s; ordinary newly earned slot moved=%s%n", refreshed, moved);
+    require("REFRESHED".equals(refreshed) && moved, "stale tab or rejected newly earned slot");
+    var items = inventory.inventory(25);
+    require(items.size() == 1 && items.get(0).slot() == 5, "item was lost, duplicated, or misplaced");
+    var noop = inventory.swapSlots(25, 2, 5, 5);
+    require(noop.beforeSource().equals(noop.source()), "same-slot move changed a real item");
+  }
+
+  private static boolean moveAfterLevelUp(Database db, FeatureDb inventory) throws Exception {
+    var started = new CountDownLatch(1);
+    var worker = new AtomicReference<Thread>();
+    try (var pool = Executors.newSingleThreadExecutor();
+        var writer = db.open(); var revision = new WriteTxn(writer); var sql = writer.createStatement()) {
+      sql.executeUpdate("UPDATE game_character SET level=2 WHERE id=25");
+      var move = pool.submit(() -> {
+        worker.set(Thread.currentThread());
+        started.countDown();
+        try {
+          return inventory.swapSlots(25, 2, 0, 5) != null;
+        } catch (IllegalArgumentException obsoleteCapacity) {
+          return false;
+        }
+      });
+      require(started.await(2, TimeUnit.SECONDS), "move did not start");
+      long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+      while (!move.isDone() && !holdingWriteReservation(worker.get()) && System.nanoTime() < end) {
+        Thread.sleep(5);
+      }
+      require(move.isDone() || holdingWriteReservation(worker.get()), "move did not reach the held writer");
+      revision.commit();
+      return move.get(4, TimeUnit.SECONDS);
+    }
+  }
+
+  private static boolean holdingWriteReservation(Thread worker) {
+    return Arrays.stream(worker.getStackTrace()).anyMatch(frame ->
+        frame.getClassName().equals(WriteTxn.class.getName()) && frame.getMethodName().equals("<init>"));
   }
 
   private static void require(boolean condition, String message) {

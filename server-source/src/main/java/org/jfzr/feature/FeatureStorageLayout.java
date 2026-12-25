@@ -6,7 +6,6 @@ package org.jfzr.feature;
 
 import static org.jfzr.feature.FeatureSchema.log;
 import java.sql.Connection;
-import java.sql.ResultSet;
 import java.sql.Statement;
 
 final class FeatureStorageLayout {
@@ -99,67 +98,71 @@ final class FeatureStorageLayout {
   }
 
   static void addColumns(Connection connection) throws Exception {
-    add(connection, "account", "bound_cash_point INTEGER NOT NULL DEFAULT 0");
-    add(connection, "character_inventory", "option_choice TEXT");
-    add(connection, "character_inventory", "expire_time TEXT");
-    add(connection, "character_inventory", "tab INTEGER NOT NULL DEFAULT 0");
-    add(connection, "account_vip", "noble_ticket_expire TEXT");
-    add(connection, "account", "daily_time TEXT");
-    add(connection, "game_character", "daily_time TEXT");
-    add(connection, "game_character", "revive_stone INTEGER NOT NULL DEFAULT 0");
-    add(connection, "game_character", "revive_stone_daily INTEGER NOT NULL DEFAULT 0");
-    add(connection, "game_character", "revive_daily_date TEXT");
-    add(connection, "game_character", "revive_stone_pccafe INTEGER NOT NULL DEFAULT 0");
-    add(connection, "character_cash_storage", "tab TEXT NOT NULL DEFAULT 'PURCHASE'");
-    add(connection, "character_cash_storage", "slot_index INTEGER NOT NULL DEFAULT -1");
-    add(connection, "character_cash_storage", "stack_count INTEGER NOT NULL DEFAULT 1");
-    add(connection, "cash_product", "oid_product INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "product_name TEXT DEFAULT ''");
-    add(connection, "cash_product", "item_count INTEGER NOT NULL DEFAULT 1");
-    add(connection, "cash_product", "usable_class INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "discount_price INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "category_id INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "expire_product INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "kpoint_limit INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "account_max_quantity INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "purchase_interval INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "sale_period_start TEXT DEFAULT ''");
-    add(connection, "cash_product", "sale_period_end TEXT DEFAULT ''");
-    add(connection, "cash_product", "is_refundable INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "is_presentable INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "is_cash_usable INTEGER NOT NULL DEFAULT 1");
-    add(connection, "cash_product", "is_kpoint_usable INTEGER NOT NULL DEFAULT 1");
-    add(connection, "cash_product", "is_mileage_usable INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "is_gold_usable INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "is_relation_sort_desc INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "product_type INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "product_tag INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "limit_product_count INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "sold_count INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "order_category INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "limit_week TEXT DEFAULT ''");
-    add(connection, "cash_product", "limit_time TEXT DEFAULT ''");
-    add(connection, "cash_product", "is_buyable_vip INTEGER NOT NULL DEFAULT 0");
-    add(connection, "cash_product", "is_new INTEGER NOT NULL DEFAULT 0");
+    try (var ddl = connection.createStatement()) {
+      addMissing(ddl, "account",
+          "bound_cash_point INTEGER NOT NULL DEFAULT 0",
+          "daily_time TEXT");
+      addMissing(ddl, "character_inventory",
+          "option_choice TEXT",
+          "expire_time TEXT",
+          "tab INTEGER NOT NULL DEFAULT 0");
+      addMissing(ddl, "account_vip",
+          "noble_ticket_expire TEXT");
+      addMissing(ddl, "game_character",
+          "daily_time TEXT",
+          "revive_stone INTEGER NOT NULL DEFAULT 0",
+          "revive_stone_daily INTEGER NOT NULL DEFAULT 0",
+          "revive_daily_date TEXT",
+          "revive_stone_pccafe INTEGER NOT NULL DEFAULT 0");
+      addMissing(ddl, "character_cash_storage",
+          "tab TEXT NOT NULL DEFAULT 'PURCHASE'",
+          "slot_index INTEGER NOT NULL DEFAULT -1",
+          "stack_count INTEGER NOT NULL DEFAULT 1");
+      addMissing(ddl, "cash_product",
+          "oid_product INTEGER NOT NULL DEFAULT 0",
+          "product_name TEXT DEFAULT ''",
+          "item_count INTEGER NOT NULL DEFAULT 1",
+          "usable_class INTEGER NOT NULL DEFAULT 0",
+          "discount_price INTEGER NOT NULL DEFAULT 0",
+          "category_id INTEGER NOT NULL DEFAULT 0",
+          "expire_product INTEGER NOT NULL DEFAULT 0",
+          "kpoint_limit INTEGER NOT NULL DEFAULT 0",
+          "account_max_quantity INTEGER NOT NULL DEFAULT 0",
+          "purchase_interval INTEGER NOT NULL DEFAULT 0",
+          "sale_period_start TEXT DEFAULT ''",
+          "sale_period_end TEXT DEFAULT ''",
+          "is_refundable INTEGER NOT NULL DEFAULT 0",
+          "is_presentable INTEGER NOT NULL DEFAULT 0",
+          "is_cash_usable INTEGER NOT NULL DEFAULT 1",
+          "is_kpoint_usable INTEGER NOT NULL DEFAULT 1",
+          "is_mileage_usable INTEGER NOT NULL DEFAULT 0",
+          "is_gold_usable INTEGER NOT NULL DEFAULT 0",
+          "is_relation_sort_desc INTEGER NOT NULL DEFAULT 0",
+          "product_type INTEGER NOT NULL DEFAULT 0",
+          "product_tag INTEGER NOT NULL DEFAULT 0",
+          "limit_product_count INTEGER NOT NULL DEFAULT 0",
+          "sold_count INTEGER NOT NULL DEFAULT 0",
+          "order_category INTEGER NOT NULL DEFAULT 0",
+          "limit_week TEXT DEFAULT ''",
+          "limit_time TEXT DEFAULT ''",
+          "is_buyable_vip INTEGER NOT NULL DEFAULT 0",
+          "is_new INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
-  private static void add(Connection connection, String addKey, String inputAddKey)
-      throws Exception {
-    String text = inputAddKey.split(" ")[0];
-
-    try (Statement statement = connection.createStatement();
-        ResultSet currentRows =
-            statement.executeQuery("PRAGMA table_info(" + addKey + ")"); ) {
-      while (currentRows.next()) {
-        if (text.equalsIgnoreCase(currentRows.getString("name"))) {
-          return;
-        }
+  private static void addMissing(Statement ddl, String table, String... definitions) throws Exception {
+    var existing = new java.util.TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+    try (var rows = ddl.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (rows.next()) {
+        existing.add(rows.getString("name"));
       }
     }
-
-    try (Statement localStatement = connection.createStatement()) {
-      localStatement.executeUpdate("ALTER TABLE " + addKey + " ADD COLUMN " + inputAddKey);
-      log.info("[feature] {}.{} \u5df2\u65b0\u589e", addKey, text);
+    for (String definition : definitions) {
+      String column = definition.substring(0, definition.indexOf(' '));
+      if (existing.add(column)) {
+        ddl.executeUpdate("ALTER TABLE " + table + " ADD COLUMN " + definition);
+        log.info("[feature] {}.{} 已新增", table, column);
+      }
     }
   }
 }

@@ -6,7 +6,6 @@ package org.jfzr.feature;
 
 import java.sql.Connection;
 import java.util.List;
-import java.util.Map;
 import org.jfzr.data.Database;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -15,8 +14,6 @@ public final class FeatureDb {
   static final Logger log = LoggerFactory.getLogger(FeatureDb.class);
 
   final Database db;
-
-  Map<Long, String> itemTabCache;
 
   public FeatureDb(Database inputDb) {
     this.db = inputDb;
