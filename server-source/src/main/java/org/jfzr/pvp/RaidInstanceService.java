@@ -130,8 +130,8 @@ public final class RaidInstanceService {
         return false;
       }
       int lvl = RaidInstanceStore.loadMemberLevel(conn, characterId);
-      RaidInstanceStore.insertMember(conn, raidSerial, characterId, accountId,
-          playerName, classType, lvl, System.currentTimeMillis());
+      long now = System.currentTimeMillis();
+      RaidInstanceStore.insertMember(conn, raidSerial, characterId, accountId, playerName, classType, lvl, now);
       return true;
     });
   }
@@ -195,9 +195,10 @@ public final class RaidInstanceService {
       if (!"IN_PROGRESS".equals(state)) {
         return -1;
       }
-      int next = Math.min(max, current + 1);
+      int next = current < max ? current + 1 : max;
       try (PreparedStatement up = conn.prepareStatement(
-          "UPDATE raid_instance SET current_phase=?, progress_point=progress_point+?, updated_at=? WHERE raid_serial=?")) {
+          "UPDATE raid_instance SET current_phase=?, progress_point=progress_point+?, "
+              + "updated_at=? WHERE raid_serial=?")) {
         up.setInt(1, next);
         up.setInt(2, Math.max(0, progressDelta));
         up.setLong(3, System.currentTimeMillis());
@@ -235,8 +236,8 @@ public final class RaidInstanceService {
         state = rs.getString(2);
       }
     }
-    if ("CLEARED".equals(state)) {
-      throw new BusinessRejectionException("Raid already cleared: " + raidSerial);
+    if (!"IN_PROGRESS".equals(state)) {
+      throw new BusinessRejectionException("Raid cannot settle while " + state + ": " + raidSerial);
     }
     return distributeLootAndLock(conn, raidSerial, region, weekKey, goldPool, diaPool, bossItemId);
   }
@@ -267,7 +268,8 @@ public final class RaidInstanceService {
       grants.add(new RaidLootGrant(id, gold, dia, bossItemId == null ? "" : bossItemId));
     }
     try (PreparedStatement up = conn.prepareStatement(
-        "UPDATE raid_instance SET state='CLEARED', current_phase=max_phases, updated_at=? WHERE raid_serial=?")) {
+        "UPDATE raid_instance SET state='CLEARED', current_phase=max_phases, updated_at=? "
+            + "WHERE raid_serial=?")) {
       up.setLong(1, now);
       up.setInt(2, raidSerial);
       up.executeUpdate();
@@ -287,17 +289,21 @@ public final class RaidInstanceService {
       if (!hasRaidTable(conn)) {
         return List.of();
       }
-      String sql = "SELECT r.raid_serial, r.title, r.region_id, r.leader_id, r.state, "
-          + "r.current_phase, r.max_phases, (SELECT COUNT(*) FROM raid_member m WHERE m.raid_serial=r.raid_serial) "
-          + "FROM raid_instance r WHERE r.state NOT IN ('DISBANDED') ORDER BY r.raid_serial DESC LIMIT ?";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, Math.min(100, limit));
-        return OrderedResults.read(ps, (row, ordinal) -> new RaidSummary(
-            row.getInt(1), row.getString(2), row.getString(3), row.getInt(4),
-            row.getString(5), row.getInt(6), row.getInt(7), row.getInt(8)));
-      }
+      return readSummaries(conn, limit);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to list raids", failure);
+    }
+  }
+
+  private static List<RaidSummary> readSummaries(Connection conn, int limit) throws SQLException {
+    String sql = "SELECT r.raid_serial, r.title, r.region_id, r.leader_id, r.state, "
+        + "r.current_phase, r.max_phases, (SELECT COUNT(*) FROM raid_member m WHERE m.raid_serial=r.raid_serial) "
+        + "FROM raid_instance r WHERE r.state NOT IN ('DISBANDED') ORDER BY r.raid_serial DESC LIMIT ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, Math.min(100, limit));
+      return OrderedResults.read(ps, (row, ordinal) -> new RaidSummary(
+          row.getInt(1), row.getString(2), row.getString(3), row.getInt(4),
+          row.getString(5), row.getInt(6), row.getInt(7), row.getInt(8)));
     }
   }
 
@@ -323,7 +329,8 @@ public final class RaidInstanceService {
     return dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
       try (PreparedStatement ps = conn.prepareStatement(
-          "UPDATE raid_instance SET state='FAILED', updated_at=? WHERE raid_serial=? AND state<>'CLEARED'")) {
+          "UPDATE raid_instance SET state='FAILED', updated_at=? "
+              + "WHERE raid_serial=? AND state IN ('RECRUITING','IN_PROGRESS')")) {
         ps.setLong(1, System.currentTimeMillis());
         ps.setInt(2, raidSerial);
         return ps.executeUpdate() == 1;

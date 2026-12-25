@@ -34,6 +34,7 @@ public final class PhaseEPvpRaidRegression {
       testEmptyLeaderboardsAndReadOnlyRaid(dao);
       testPvpLifecycleAndElo(dao);
       testRaidLockoutAndLoot(dao);
+      raidMemberReplayAndFinishOrder(dao);
       testPopulatedLeaderboards(dao);
       testGuildExpeditionDiamondConservation(dao);
       testPartyMiniGameRealScoring(dao);
@@ -106,6 +107,50 @@ public final class PhaseEPvpRaidRegression {
     P12RaidQueries.respond(dao, schema, replies::add);
     var decoded = P12BinaryWireCodec.decodeReply(schema, replies.get(0).body());
     check(Boolean.TRUE.equals(decoded.get("IsSuccess")), "authoritative table -> IsSuccess=true");
+  }
+
+  private static void raidMemberReplayAndFinishOrder(P12WaveStateDao dao) throws Exception {
+    String week = RaidInstanceService.weekKey(Instant.parse("2026-12-22T12:00:00Z"));
+    int raid = RaidInstanceService.createRaid(dao, 207, 207L, "Party", "Daily", "DAILY", 2);
+    check(RaidInstanceService.joinRaid(dao, raid, 208, 208L, "Two", 2, week), "first join");
+    sendMemberAction(dao, 208, RaidInstanceService.OP_CHANGE_READY);
+    sendMemberAction(dao, 208, RaidInstanceService.OP_JOIN_WAITING);
+    check(RaidInstanceService.joinRaid(dao, raid, 208, 208L, "Two", 2, week), "ack repeated join");
+    boolean keptSeat;
+    try (var conn = dao.database().open(); var stmt = conn.prepareStatement(
+        "SELECT is_ready,in_waiting_village FROM raid_member WHERE raid_serial=? AND character_id=208")) {
+      stmt.setInt(1, raid);
+      try (var rows = stmt.executeQuery()) {
+        keptSeat = rows.next() && rows.getInt(1) == 1 && rows.getInt(2) == 1 && !rows.next();
+      }
+    }
+    check(RaidInstanceService.startRaid(dao, raid, 207, week), "normal start");
+    check(RaidInstanceService.failRaid(dao, raid), "normal failed outcome");
+    boolean stayedFailed;
+    try {
+      RaidInstanceService.completeRaidClear(dao, raid, week, 21L, 3L, "Badge");
+      stayedFailed = false;
+    } catch (BusinessRejectionException rejected) {
+      stayedFailed = rejected.getMessage() != null;
+    }
+    try (var conn = dao.database().open(); var stmt = conn.prepareStatement(
+        "SELECT state, (SELECT count(*) FROM raid_loot_log WHERE raid_serial=?), "
+            + "(SELECT count(*) FROM raid_weekly_lockout WHERE last_raid_serial=?) "
+            + "FROM raid_instance WHERE raid_serial=?")) {
+      for (int column = 1; column <= 3; column++) {
+        stmt.setInt(column, raid);
+      }
+      try (var rows = stmt.executeQuery()) {
+        stayedFailed &= rows.next() && "FAILED".equals(rows.getString(1))
+            && rows.getInt(2) == 0 && rows.getInt(3) == 0;
+      }
+    }
+    check(keptSeat && stayedFailed, "raid join kept ready/waiting=" + keptSeat
+        + "; delayed clear kept failure=" + stayedFailed);
+  }
+
+  private static void sendMemberAction(P12WaveStateDao dao, int actor, int action) {
+    RaidInstanceService.handlePacket(dao, actor, null, new Packet(action, new byte[0]), new LinkedHashMap<>());
   }
 
   private static void testPopulatedLeaderboards(P12WaveStateDao dao) throws Exception {

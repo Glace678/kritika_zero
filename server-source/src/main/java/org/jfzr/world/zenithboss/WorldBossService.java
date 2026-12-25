@@ -260,7 +260,8 @@ public final class WorldBossService {
       return new DamageResult(false, "invalid_damage", 0L, 0L, false, "REJECTED");
     }
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
-      DamageResult result = applyDamageTx(conn, instanceId, characterId, playerName, guildId, classType, rawDamage, now);
+      DamageResult result = applyDamageTx(
+          conn, instanceId, characterId, playerName, guildId, classType, rawDamage, now);
       tx.commit();
       return result;
     }
@@ -344,7 +345,8 @@ public final class WorldBossService {
         "INSERT INTO wb_damage_log(instance_id,character_id,player_name,guild_id,class_type,total_damage,hit_count,updated_at)"
             + " VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(instance_id,character_id) DO UPDATE SET"
             + " player_name=excluded.player_name,guild_id=excluded.guild_id,class_type=excluded.class_type,"
-            + " total_damage=total_damage+excluded.total_damage,hit_count=hit_count+1,updated_at=excluded.updated_at";
+            + " total_damage=total_damage+excluded.total_damage,hit_count=hit_count+1,"
+            + " updated_at=excluded.updated_at";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, instanceId);
       ps.setLong(2, characterId);
@@ -369,10 +371,10 @@ public final class WorldBossService {
     if (!hasSchema(conn) || limit <= 0) {
       return List.of();
     }
-    long total = totalDamage(conn, instanceId);
+    // The displayed rows and all contributors must be from the same SQLite snapshot.
     String sql =
-        "SELECT character_id,player_name,guild_id,class_type,total_damage,hit_count"
-            + " FROM wb_damage_log WHERE instance_id=?"
+        "SELECT character_id,player_name,guild_id,class_type,total_damage,hit_count,"
+            + " SUM(total_damage) OVER () AS all_damage FROM wb_damage_log WHERE instance_id=?"
             + " ORDER BY total_damage DESC, updated_at ASC, character_id ASC LIMIT ?";
     List<DamageEntry> out = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -382,6 +384,7 @@ public final class WorldBossService {
         int rank = 1;
         while (rs.next()) {
           long dmg = rs.getLong(5);
+          long total = rs.getLong("all_damage");
           double pct = total > 0L ? (dmg * 100.0) / total : 0.0;
           out.add(new DamageEntry(rank++, rs.getLong(1), rs.getString(2), rs.getLong(3),
               rs.getInt(4), dmg, rs.getInt(6), pct));
@@ -395,27 +398,37 @@ public final class WorldBossService {
     String sql = "SELECT coalesce(sum(total_damage),0) FROM wb_damage_log WHERE instance_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, instanceId);
-      try (ResultSet rs = ps.executeQuery()) { return rs.next() ? rs.getLong(1) : 0L; }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
     }
   }
 
   static long playerDamage(Connection conn, long instanceId, long characterId) throws SQLException {
-    if (!hasSchema(conn) || characterId <= 0L) { return 0L; }
+    if (!hasSchema(conn) || characterId <= 0L) {
+      return 0L;
+    }
     String sql = "SELECT total_damage FROM wb_damage_log WHERE instance_id=? AND character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, instanceId);
       ps.setLong(2, characterId);
-      try (ResultSet rs = ps.executeQuery()) { return rs.next() ? rs.getLong(1) : 0L; }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
     }
   }
 
   static boolean hasClaimed(Connection conn, long instanceId, long characterId) throws SQLException {
-    if (!hasSchema(conn) || characterId <= 0L) { return false; }
+    if (!hasSchema(conn) || characterId <= 0L) {
+      return false;
+    }
     String sql = "SELECT count(*) FROM wb_reward_claims WHERE instance_id=? AND character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, instanceId);
       ps.setLong(2, characterId);
-      try (ResultSet rs = ps.executeQuery()) { return rs.next() && rs.getInt(1) == 1; }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && rs.getInt(1) == 1;
+      }
     }
   }
 

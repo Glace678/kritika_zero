@@ -56,6 +56,7 @@ public final class PhaseEWorldBossEndgameRegression {
         testContractLuckyAndUi2(db);
         org.jfzr.feature.ContractLifecycleRegression.run(db);
         ordinaryReceipts(db);
+        org.jfzr.world.zenithboss.WorldBossBoardRegression.concurrentContribution(db);
       }
       System.out.println("PASS PhaseEWorldBossEndgameRegression: worldboss=OK autobattle=OK rift=OK"
           + " collection=29 force=5 contract_lucky_ui2=OK");
@@ -103,6 +104,9 @@ public final class PhaseEWorldBossEndgameRegression {
     List<WorldBossService.DamageEntry> board = WorldBossQueries.leaderboard(db, inst.instanceId(), 10);
     check(board.size() == 2 && board.get(0).characterId() == 102L && board.get(0).totalDamage() == 600L,
         "leaderboard order");
+    var top = WorldBossQueries.leaderboard(db, inst.instanceId(), 1);
+    check(top.size() == 1 && top.getFirst().sharePercent() == 60.0
+        && board.get(0).sharePercent() + board.get(1).sharePercent() == 100.0, "single-page damage shares");
     Packet liveInfo = WorldBossQueries.infoPacket(db, 102L, now);
     check(!Arrays.equals(liveInfo.body(), Phase8EconomyCodec.worldBossInfoEmpty().body()), "live info");
     Packet preClaim = WorldBossQueries.rewardPacket(db, 102L, now);

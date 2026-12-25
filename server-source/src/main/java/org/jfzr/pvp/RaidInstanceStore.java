@@ -111,7 +111,8 @@ final class RaidInstanceStore {
   static void upsertLockout(
       Connection conn, int characterId, String regionId, String weekKey, int raidSerial, long now)
       throws SQLException {
-    String sql = "INSERT INTO raid_weekly_lockout(character_id,region_id,week_key,clear_count,last_raid_serial,cleared_at) "
+    String sql = "INSERT INTO raid_weekly_lockout(character_id,region_id,week_key,clear_count,"
+        + "last_raid_serial,cleared_at) "
         + "VALUES(?,?,?,1,?,?) ON CONFLICT(character_id,region_id,week_key) DO UPDATE SET "
         + "clear_count=clear_count+1, last_raid_serial=excluded.last_raid_serial, cleared_at=excluded.cleared_at";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -145,9 +146,11 @@ final class RaidInstanceStore {
   static void insertMember(
       Connection conn, int serial, int characterId, long accountId,
       String name, int classType, int level, long now) throws SQLException {
-    String sql = "INSERT OR REPLACE INTO raid_member(raid_serial,character_id,account_id,"
-        + "player_name,class_type,level,party_index,is_ready,in_waiting_village,member_state,damage_dealt,joined_at) "
-        + "VALUES(?,?,?,?,?,?,0,0,0,1,0,?)";
+    // A retransmitted join is an acknowledgement, not a new seat or a reset of ready and waiting.
+    String sql = "INSERT INTO raid_member(raid_serial,character_id,account_id,"
+        + "player_name,class_type,level,party_index,is_ready,in_waiting_village,"
+        + "member_state,damage_dealt,joined_at) "
+        + "VALUES(?,?,?,?,?,?,0,0,0,1,0,?) ON CONFLICT(raid_serial,character_id) DO NOTHING";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, serial);
       ps.setInt(2, characterId);
