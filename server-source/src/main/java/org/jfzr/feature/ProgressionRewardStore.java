@@ -5,6 +5,7 @@
 package org.jfzr.feature;
 
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
@@ -126,6 +127,20 @@ final class ProgressionRewardStore {
       }
     } catch (java.sql.SQLException failure) {
       throw new IllegalStateException("Cannot check existing VIP reward", failure);
+    }
+  }
+
+  static void recordDailySteps(Connection connection, long account, int lastStep) throws SQLException {
+    // The old role list included all slots belonging to this account. Do not mint other rewards here.
+    String sql = "INSERT INTO character_vip_reward(character_id,step)"
+        + " SELECT ch.id,? FROM game_character ch JOIN account a ON a.id=ch.account_id"
+        + " WHERE ch.account_id=? ON CONFLICT(character_id,step) DO NOTHING";
+    try (var insert = connection.prepareStatement(sql)) {
+      insert.setLong(2, account);
+      for (int step = 1; step <= lastStep; step++) {
+        insert.setInt(1, step);
+        insert.executeUpdate();
+      }
     }
   }
 

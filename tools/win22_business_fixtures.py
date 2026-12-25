@@ -19,6 +19,7 @@ CASES = {
     "org.jfzr.feature.InventoryCreditRegression": ["inventory-credit"],
     "org.jfzr.protocol.LobbyEventViewsRegression": ["lobby-views.sqlite"],
     "org.jfzr.feature.StorageListQueryRegression": ["storage-list.sqlite"],
+    "org.jfzr.feature.DailyVipGrantRegression": ["daily-vip.sqlite"],
 }
 
 

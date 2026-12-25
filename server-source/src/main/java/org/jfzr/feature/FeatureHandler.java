@@ -7,11 +7,9 @@ package org.jfzr.feature;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.data.dao.AccountDao;
-import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -49,17 +47,7 @@ public final class FeatureHandler {
     this.purchases = new FeatureShopPurchases(inputCtx, this.db, this.service, this, this.catalog);
     this.storage = new FeatureStorageRequests(inputCtx, this.db, this.service, this);
     this.inventory = new FeatureInventoryMoves(inputCtx, this.db);
-    String resource = inputCtx.config().effectiveResourceRoot();
-    if (resource != null && !resource.isBlank()) {
-      var root = java.nio.file.Path.of(resource);
-      if (java.nio.file.Files.isRegularFile(root.resolve("Common/Database/GuildInfo.xml"))) {
-        try {
-          SoloGuildProgress.configure(inputCtx.database(), AppearanceCatalog.load(root));
-        } catch (Exception failure) {
-          throw new IllegalStateException("Load avatar and guild rules", failure);
-        }
-      }
-    }
+    configureGuild(inputCtx);
     this.stopAdmin = AdminDbConsole.start(inputCtx.database());
     try {
       this.stopDaily = DailyTimer.start(inputCtx, this);
@@ -269,29 +257,29 @@ public final class FeatureHandler {
     }
   }
 
-  public void onCharacterReady(Session clientSession) {
-    if (clientSession != null) {
-      long accountId = this.resolveAccountId(clientSession);
-      if (accountId > 0L) {
-        boolean dailyVip = this.service.dailyVip(accountId);
-        FeatureDb.Vip currentVip = this.db.vip(accountId);
-        ArrayList entries = new ArrayList();
+  private static void configureGuild(GameContext context) {
+    String resource = context.config().effectiveResourceRoot();
+    if (resource == null || resource.isBlank()) {
+      return;
+    }
+    var root = java.nio.file.Path.of(resource);
+    if (!java.nio.file.Files.isRegularFile(root.resolve("Common/Database/GuildInfo.xml"))) {
+      return;
+    }
+    try {
+      SoloGuildProgress.configure(context.database(), AppearanceCatalog.load(root));
+    } catch (Exception failure) {
+      throw new IllegalStateException("Load avatar and guild rules", failure);
+    }
+  }
 
-        try {
-          for (CharacterDao.Character character :
-              this.ctx.characters().listByLogin(clientSession.account())) {
-            entries.add(character.id());
-          }
-        } catch (RuntimeException runtimeException) {
-          log.warn(
-              "[vip] \u8bfb\u53d6\u8d26\u53f7\u89d2\u8272\u5931\u8d25: {}",
-              runtimeException.getMessage());
-        }
-
-        if (dailyVip && !entries.isEmpty()) {
-          this.service.grantStepRewards(accountId, currentVip.step(), entries);
-        }
-      }
+  public void onCharacterReady(Session session) {
+    if (session == null) {
+      return;
+    }
+    long account = resolveAccountId(session);
+    if (account > 0) {
+      service.dailyVip(account);
     }
   }
 }

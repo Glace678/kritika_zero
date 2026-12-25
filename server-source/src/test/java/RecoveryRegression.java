@@ -1327,6 +1327,8 @@ public class RecoveryRegression {
               "CREATE TABLE character_cash_storage(character_id INTEGER,item_row_id "
                   + "INTEGER,item_id TEXT,product_id TEXT,status TEXT,tab TEXT,slot_index "
                   + "INTEGER,stack_count INTEGER)",
+              "CREATE TABLE character_vip_reward(character_id INTEGER NOT NULL,step INTEGER NOT NULL,"
+                  + "PRIMARY KEY(character_id,step))",
               "CREATE TABLE cash_purchase_log(account_id INTEGER,character_id "
                   + "INTEGER,product_id TEXT,price_point INTEGER,cash_point_after "
                   + "INTEGER,result TEXT)",

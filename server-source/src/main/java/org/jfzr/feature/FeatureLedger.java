@@ -267,6 +267,7 @@ final class FeatureLedger {
       long grant =
           (long) FeatureConfig.DAILY_VIP_POINT * (until != null && until.isAfter(now) ? 2 : 1);
       long next = Math.min(FeatureConfig.VIP_POINT_CAP, points + grant);
+      int step = FeatureConfig.stepFor(next);
       write(
           connection,
           "INSERT INTO account_vip(account_id,vip_point,vip_step,last_daily_grant) VALUES(?,?,?,?)"
@@ -275,8 +276,10 @@ final class FeatureLedger {
               + "last_daily_grant=excluded.last_daily_grant,updated_at=CURRENT_TIMESTAMP",
           account,
           next,
-          FeatureConfig.stepFor(next),
+          step,
           day);
+      // The timer, account-login and character-ready paths must commit the same role receipts.
+      ProgressionRewardStore.recordDailySteps(connection, account, step);
       tx.commit();
       return true;
     } catch (SQLException ex) {
