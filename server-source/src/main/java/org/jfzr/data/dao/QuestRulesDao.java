@@ -210,15 +210,13 @@ public final class QuestRulesDao {
     }
 
     public Map<String, String> pairs() {
-      LinkedHashMap orderedLookup = new LinkedHashMap();
-
-      for (QuestRulesDao.Value currentValue : this.children) {
-        if (currentValue.type.equals("pair")) {
-          orderedLookup.put(currentValue.value("key"), currentValue.value("value"));
+      var pairs = new LinkedHashMap<String, String>();
+      for (Value child : children) {
+        if (child.type.equals("pair")) {
+          pairs.put(child.value("key"), child.value("value"));
         }
       }
-
-      return orderedLookup;
+      return pairs;
     }
 
     public boolean empty() {

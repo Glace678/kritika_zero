@@ -7,108 +7,100 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map.Entry;
 import java.util.Map;
 
 final class QuestRewardGrantor {
-  static boolean submit(QuestDao owner, long submitId, String submitKey) {
-    var definition = QuestDefinitionStore.definition(owner, submitKey);
+  private static final String COMPLETE_HISTORY = """
+      INSERT OR IGNORE INTO character_quest_history(
+          character_id, quest_id, state, accepted_at, completed_at, submitted_at, source, quest_type)
+      SELECT character_id, quest_id, 'COMPLETED', accepted_at, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
+             'quest-submit-0x0138', (
+                 SELECT z.zh FROM Quest d LEFT JOIN quest_category_zh z ON z.category=d.Category
+                 WHERE d.Id=quest_id ORDER BY CASE WHEN d.src_file='Quest/Quest_CN.xml' THEN 0
+                   WHEN d.src_file='Quest/Quest.xml' THEN 1 ELSE 2 END, d.row_id LIMIT 1)
+      FROM character_quest WHERE character_id=?1 AND quest_id=?2 AND state='COMPLETABLE'
+        AND EXISTS(SELECT 1 FROM character_quest_objective o WHERE o.character_id=?1 AND o.quest_id=?2)
+        AND NOT EXISTS(SELECT 1 FROM character_quest_objective o
+                       WHERE o.character_id=?1 AND o.quest_id=?2 AND o.remaining_count<>0)
+      """;
+
+  private static final List<String> COMPLETED_ROWS = List.of(
+      "DELETE FROM character_quest_objective WHERE character_id=? AND quest_id=?",
+      "DELETE FROM character_quest WHERE character_id=? AND quest_id=? AND state='COMPLETABLE'");
+
+  static boolean submit(QuestDao owner, long characterId, String questId) {
+    var definition = QuestDefinitionStore.definition(owner, questId);
     var objectives = definition == null ? List.<QuestDao.Objective>of()
-                                        : QuestObjectiveStore.killConditions(owner, definition);
+        : QuestObjectiveStore.killConditions(owner, definition);
     if (QuestObjectiveStore.unresolved(objectives)) {
       return false;
     }
-    try (Connection connection = owner.db.open(); Statement tx = connection.createStatement()) {
-      boolean enabled;
-
-      tx.execute("BEGIN IMMEDIATE");
-
-      try {
-        if (QuestObjectiveStore.unsafeAlias(connection, submitId, submitKey, objectives)) {
-          tx.execute("ROLLBACK");
-          return false;
-        }
-        int number;
-        try (PreparedStatement insertCharacterQuestHistory =
-                 connection.prepareStatement("INSERT OR IGNORE INTO"
-                     + (" character_quest_history(character_id,quest_id,state,accepted_at,comple"
-                         + "ted_at,submitted_at,source,quest_type)")
-                     + " SELECT"
-                     + " character_id,quest_id,'COMPLETED',accepted_at,CURRENT_TIMESTAMP,"
-                     + "CURRENT_TIMESTAMP,'quest-submit-0x0138',(SELECT"
-                     + " z.zh FROM Quest d LEFT JOIN quest_category_zh z ON z.category=d.Category"
-                     + " WHERE d.Id=quest_id ORDER BY CASE WHEN d.src_file='Quest/Quest_CN.xml'"
-                     + " THEN 0 WHEN d.src_file='Quest/Quest.xml' THEN 1 ELSE 2 END, d.row_id"
-                     + " LIMIT 1) FROM character_quest WHERE character_id=? AND quest_id=? AND"
-                     + " state='COMPLETABLE' AND EXISTS(SELECT 1 FROM character_quest_objective o"
-                     + " WHERE o.character_id=? AND o.quest_id=?) AND NOT EXISTS(SELECT 1 FROM"
-                     + " character_quest_objective o WHERE o.character_id=? AND o.quest_id=? AND"
-                     + " o.remaining_count<>0)")) {
-          insertCharacterQuestHistory.setLong(1, submitId);
-          insertCharacterQuestHistory.setString(2, submitKey);
-          insertCharacterQuestHistory.setLong(3, submitId);
-          insertCharacterQuestHistory.setString(4, submitKey);
-          insertCharacterQuestHistory.setLong(5, submitId);
-          insertCharacterQuestHistory.setString(6, submitKey);
-          number = insertCharacterQuestHistory.executeUpdate();
-        }
-
-        if (number > 0) {
-          try (PreparedStatement deleteCharacterQuestObjective = connection.prepareStatement(
-                   "DELETE FROM character_quest_objective WHERE character_id=? AND quest_id=?")) {
-            deleteCharacterQuestObjective.setLong(1, submitId);
-            deleteCharacterQuestObjective.setString(2, submitKey);
-            deleteCharacterQuestObjective.executeUpdate();
-          }
-
-          try (PreparedStatement deleteCharacterQuest = connection.prepareStatement(
-                   "DELETE FROM character_quest WHERE character_id=? AND quest_id=? AND"
-                   + " state='COMPLETABLE'")) {
-            deleteCharacterQuest.setLong(1, submitId);
-            deleteCharacterQuest.setString(2, submitKey);
-            deleteCharacterQuest.executeUpdate();
-          }
-        }
-
-        tx.execute("COMMIT");
-        enabled = number > 0;
-      } catch (Exception failure) {
-        TransactionRollback.statement(tx, failure);
-        throw failure;
+    try (var connection = owner.db.open(); var transaction = new org.jfzr.feature.WriteTxn(connection)) {
+      if (QuestObjectiveStore.unsafeAlias(connection, characterId, questId, objectives)) {
+        return false;
       }
-
-      return enabled;
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Submit quest failed", currentFailure);
+      boolean recorded = recordCompletion(connection, characterId, questId);
+      if (recorded) {
+        removeCompletedRecord(connection, characterId, questId);
+      }
+      transaction.commit();
+      return recorded;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Submit quest failed", failure);
     }
   }
 
-  static String selectReward(Connection inputConnection, QuestRulesDao.Value inputValue,
-      QuestRuntimeDao.Role inputRole) throws Exception {
-    for (String currentText : inputValue.child("SelectableItems").pairs().keySet()) {
-      String localText;
-      try (PreparedStatement findItemInfo = inputConnection.prepareStatement(
-               "SELECT EquipInfo_EquipCategory FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
-        findItemInfo.setString(1, currentText);
+  private static boolean recordCompletion(Connection connection, long characterId, String questId)
+      throws Exception {
+    try (var insert = connection.prepareStatement(COMPLETE_HISTORY)) {
+      insert.setLong(1, characterId);
+      insert.setString(2, questId);
+      return insert.executeUpdate() > 0;
+    }
+  }
 
-        try (ResultSet currentRows = findItemInfo.executeQuery()) {
-          if (!currentRows.next()
-              || currentRows.getString(1) != null && !currentRows.getString(1).isBlank()
-                  && !Arrays.asList(inputRole.categories().split("\\|"))
-                      .contains(currentRows.getString(1))) {
+  private static void removeCompletedRecord(Connection connection, long characterId, String questId)
+      throws Exception {
+    for (String sql : COMPLETED_ROWS) {
+      try (var remove = connection.prepareStatement(sql)) {
+        remove.setLong(1, characterId);
+        remove.setString(2, questId);
+        remove.executeUpdate();
+      }
+    }
+  }
+
+  static String selectReward(Connection connection, QuestRulesDao.Value definition,
+      QuestRuntimeDao.Role role) throws Exception {
+    var items = definition.child("SelectableItems").pairs().keySet();
+    if (items.isEmpty()) {
+      return "";
+    }
+    List<String> allowed = null;
+    String sql = "SELECT EquipInfo_EquipCategory FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1";
+    try (var lookup = connection.prepareStatement(sql)) {
+      for (String item : items) {
+        lookup.setString(1, item);
+        try (var rows = lookup.executeQuery()) {
+          if (!rows.next()) {
             continue;
           }
-
-          localText = currentText;
+          String category = rows.getString(1);
+          if (category == null || category.isBlank()) {
+            return item;
+          }
+          if (allowed == null) {
+            allowed = Arrays.asList(role.categories().split("\\|"));
+          }
+          if (allowed.contains(category)) {
+            return item;
+          }
         }
       }
-
-      return localText;
     }
-
     return "";
   }
 

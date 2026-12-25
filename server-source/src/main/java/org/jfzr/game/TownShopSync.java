@@ -158,73 +158,67 @@ public final class TownShopSync {
     }
   }
 
-  private static Purchase purchaseOffer(
-      Connection connection,
-      long id,
-      int shop,
-      int a,
-      int n,
-      double tier,
-      long wallet,
-      int level,
-      String cl)
-      throws Exception {
-    String filter = "";
-    for (String col :
-        List.of(
-            "FriendPoint",
-            "GuildCoin",
-            "ImprintingCoin",
-            "WarPoint",
-            "MemberSiegeCoin",
-            "DestinyPoint",
-            "MentorPoint",
-            "MenteePoint",
-            "Mileage")) {
-      filter += " AND COALESCE(CAST(si.Price_" + col + " AS INTEGER),0)=0";
-    }
+  private record GoldOffer(String item, long unitPrice, int stack) {}
 
-    try (var findSellItem =
-        connection.prepareStatement(
-            "SELECT si.OutputItemId,CAST(si.Price_Gold AS"
-                + " INTEGER),COALESCE(NULLIF(CAST(si.OutputItemStackCount AS"
-                + " INTEGER),0),1),si.RequiredLevelRange,si.RequiredTierAttackPowerRange,si.VisibleClassType"
-                + " FROM SellItem si WHERE si.RowKind='GOODS' AND si.Shop_row_id=? AND CAST(si.Id"
-                + " AS INTEGER)=? AND CAST(si.Price_Gold AS INTEGER)>0 AND"
-                + " COALESCE(si.RegisterTime,'')='' AND COALESCE(si.UnRegisterTime,'')='' AND"
-                + " COALESCE(si.RequiredGuildLevelRange,'')='' AND"
-                + " COALESCE(CAST(si.RequiredKirenosLevel AS INTEGER),0)=0 AND NOT EXISTS(SELECT 1"
-                + " FROM SellItem l WHERE l.RowKind='LIMIT' AND l.SellItemRef_row_id=si.row_id)"
-                + filter
-                + " ORDER BY si.row_id LIMIT 1")) {
-      findSellItem.setInt(1, shop);
-      findSellItem.setInt(2, a);
-      try (var localRows = findSellItem.executeQuery()) {
-        if (!localRows.next()
-            || !in(localRows.getString(4), level)
-            || !in(localRows.getString(5), (long) tier)
-            || localRows.getString(6) != null
-                && !localRows.getString(6).isBlank()
-                && !Arrays.asList(localRows.getString(6).split("\\|")).contains(cl)) {
+  // The town merchant takes gold only. Every other listed currency and linked limit remains binding.
+  private static final String GOLD_OFFER_SQL = """
+      SELECT si.OutputItemId, CAST(si.Price_Gold AS INTEGER),
+             COALESCE(NULLIF(CAST(si.OutputItemStackCount AS INTEGER),0),1),
+             si.RequiredLevelRange, si.RequiredTierAttackPowerRange, si.VisibleClassType
+        FROM SellItem si
+       WHERE si.RowKind='GOODS' AND si.Shop_row_id=? AND CAST(si.Id AS INTEGER)=?
+         AND CAST(si.Price_Gold AS INTEGER)>0
+         AND COALESCE(si.RegisterTime,'')='' AND COALESCE(si.UnRegisterTime,'')=''
+         AND COALESCE(si.RequiredGuildLevelRange,'')=''
+         AND COALESCE(CAST(si.RequiredKirenosLevel AS INTEGER),0)=0
+         AND NOT EXISTS(SELECT 1 FROM SellItem l
+                         WHERE l.RowKind='LIMIT' AND l.SellItemRef_row_id=si.row_id)
+         AND COALESCE(CAST(si.Price_FriendPoint AS INTEGER),0)=0
+         AND COALESCE(CAST(si.Price_GuildCoin AS INTEGER),0)=0
+         AND COALESCE(CAST(si.Price_ImprintingCoin AS INTEGER),0)=0
+         AND COALESCE(CAST(si.Price_WarPoint AS INTEGER),0)=0
+         AND COALESCE(CAST(si.Price_MemberSiegeCoin AS INTEGER),0)=0
+         AND COALESCE(CAST(si.Price_DestinyPoint AS INTEGER),0)=0
+         AND COALESCE(CAST(si.Price_MentorPoint AS INTEGER),0)=0
+         AND COALESCE(CAST(si.Price_MenteePoint AS INTEGER),0)=0
+         AND COALESCE(CAST(si.Price_Mileage AS INTEGER),0)=0
+       ORDER BY si.row_id LIMIT 1
+      """;
+
+  private static boolean visibleToClass(String classes, String characterClass) {
+    return classes == null || classes.isBlank()
+        || Arrays.asList(classes.split("\\|")).contains(characterClass);
+  }
+
+  private static GoldOffer readGoldOffer(Connection connection, int shopId, int offerId,
+      int level, long tier, String characterClass) throws SQLException {
+    try (var select = connection.prepareStatement(GOLD_OFFER_SQL)) {
+      select.setInt(1, shopId);
+      select.setInt(2, offerId);
+      try (var offer = select.executeQuery()) {
+        if (!offer.next() || !in(offer.getString(4), level) || !in(offer.getString(5), tier)
+            || !visibleToClass(offer.getString(6), characterClass)) {
           throw new IllegalArgumentException("Offer not eligible");
         }
-
-        long cost = Math.multiplyExact(localRows.getLong(2), n);
-        if (wallet < cost) {
-          throw new IllegalArgumentException("Not enough gold");
-        }
-
-        String item = localRows.getString(1);
-        int count = Math.multiplyExact(n, localRows.getInt(3));
-        if (count < 1 || count > 10000) {
-          throw new IllegalArgumentException("Invalid stack size");
-        }
-
-        List<FeatureDb.InventoryChange> additions =
-            RewardInventory.give(connection, id, item, count);
-        return new Purchase(wallet - cost, additions, count);
+        return new GoldOffer(offer.getString(1), offer.getLong(2), offer.getInt(3));
       }
     }
+  }
+
+  private static Purchase purchaseOffer(Connection connection, long characterId, int shopId,
+      int offerId, int quantity, double tier, long wallet, int level, String characterClass)
+      throws Exception {
+    var offer = readGoldOffer(connection, shopId, offerId, level, (long) tier, characterClass);
+    long cost = Math.multiplyExact(offer.unitPrice(), quantity);
+    if (wallet < cost) {
+      throw new IllegalArgumentException("Not enough gold");
+    }
+    int units = Math.multiplyExact(quantity, offer.stack());
+    if (units < 1 || units > 10000) {
+      throw new IllegalArgumentException("Invalid stack size");
+    }
+    var additions = RewardInventory.give(connection, characterId, offer.item(), units);
+    return new Purchase(wallet - cost, additions, units);
   }
 
   private record Sale(long gold, TownStackSaleJournal.Sale partial, long ticket) {}

@@ -140,6 +140,9 @@ public final class QuestHistoryRepair {
     try {
       root = QuestRulesDao.parse(document);
     } catch (Exception malformed) {
+      // Log only the cause type: a diagnostic should never include a saved quest document.
+      System.getLogger(QuestHistoryRepair.class.getName()).log(System.Logger.Level.DEBUG,
+          "Skipped unreadable quest history definition ({0})", malformed.getClass().getSimpleName());
       return false;
     }
     var digest = MessageDigest.getInstance("SHA-256");

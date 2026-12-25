@@ -20,81 +20,63 @@ public final class RewardInventory {
   private RewardInventory() {}
 
   public static List<FeatureDb.InventoryChange> give(
-      Connection connection, long giveId, String giveKey, int giveIndex) throws Exception {
-    if (giveIndex <= 0) {
+      Connection connection, long owner, String item, int quantity) throws Exception {
+    if (quantity <= 0) {
       throw new IllegalArgumentException("Nonpositive item reward");
     }
-
-    RewardDefinition reward = readRewardDefinition(connection, giveKey);
-    int localNumber = reward.maxPossession();
-    if (localNumber > 0
-        && count(connection, giveId, giveKey) + (long) giveIndex > (long) localNumber) {
-      throw new RewardInventory.Full();
+    var reward = readRewardDefinition(connection, item);
+    if (reward.maxPossession() > 0 && count(connection, owner, item) + quantity > reward.maxPossession()) {
+      throw new Full();
     }
-
-    int capacity = InventoryCapacityDao.capacity(connection, giveId, reward.tab());
-    ArrayList entries = new ArrayList();
-    int number2 =
-        fillRewardStacks(connection, giveId, giveKey, giveIndex, reward, capacity, entries);
-    HashSet members = readOccupiedBagSlots(connection, giveId, reward.tab());
-    allocateRewardStacks(connection, giveId, giveKey, number2, reward, capacity, members, entries);
-    return entries;
+    int capacity = InventoryCapacityDao.capacity(connection, owner, reward.tab());
+    var changes = new ArrayList<FeatureDb.InventoryChange>();
+    int remaining = fillRewardStacks(connection, owner, item, quantity, reward, capacity, changes);
+    if (remaining > 0) {
+      allocateRewardStacks(connection, owner, item, remaining, reward, capacity, changes);
+    }
+    return changes;
   }
 
-  public static List<RewardInventory.Removed> remove(
-      Connection connection, long removeId, String removeKey, int removeIndex) throws Exception {
-    if (!(removeIndex >= 0 && count(connection, removeId, removeKey) >= (long) removeIndex)) {
-      throw new IllegalArgumentException("Required reward item missing: " + removeKey);
+  public static List<Removed> remove(Connection connection, long owner, String item, int quantity)
+      throws Exception {
+    if (quantity < 0 || count(connection, owner, item) < quantity) {
+      throw new IllegalArgumentException("Required reward item missing: " + item);
     }
-
-    ArrayList entries = new ArrayList();
-    int number = removeIndex;
-
-    for (FeatureDb.InvRow invRow : rows(connection, removeId, removeKey)) {
-      if (number == 0) {
+    var changes = new ArrayList<Removed>();
+    int remaining = quantity;
+    for (var row : rows(connection, owner, item)) {
+      if (remaining == 0) {
         break;
       }
-
-      if (!invRow.equipped() && invRow.slot() >= 0) {
-        int currentNumber = Math.min(number, invRow.count());
-        FeatureDb.InvRow currentInvRow = null;
-        if (currentNumber == invRow.count()) {
-          try (PreparedStatement deleteCharacterInventory =
-              connection.prepareStatement("DELETE FROM character_inventory WHERE id=?")) {
-            deleteCharacterInventory.setLong(1, invRow.id());
-            deleteCharacterInventory.executeUpdate();
-          }
-        } else {
-          try (PreparedStatement updateCharacterInventory =
-              connection.prepareStatement(
-                  "UPDATE character_inventory SET stack_count=stack_count-? WHERE id=?")) {
-            updateCharacterInventory.setInt(1, currentNumber);
-            updateCharacterInventory.setLong(2, invRow.id());
-            updateCharacterInventory.executeUpdate();
-          }
-
-          currentInvRow =
-              new FeatureDb.InvRow(
-                  invRow.id(),
-                  invRow.slot(),
-                  invRow.tab(),
-                  invRow.itemRowId(),
-                  invRow.itemId(),
-                  invRow.count() - currentNumber,
-                  false,
-                  invRow.optionChoice());
-        }
-
-        entries.add(new RewardInventory.Removed(invRow, currentInvRow));
-        number -= currentNumber;
+      if (row.equipped() || row.slot() < 0) {
+        continue;
       }
+      int taken = Math.min(remaining, row.count());
+      changes.add(new Removed(row, removeFromStack(connection, row, taken)));
+      remaining -= taken;
     }
+    if (remaining != 0) {
+      throw new IllegalArgumentException("Required unequipped items missing: " + item);
+    }
+    return changes;
+  }
 
-    if (number != 0) {
-      throw new IllegalArgumentException("Required unequipped items missing: " + removeKey);
-    } else {
-      return entries;
+  private static FeatureDb.InvRow removeFromStack(Connection connection, FeatureDb.InvRow row, int taken)
+      throws Exception {
+    if (taken == row.count()) {
+      try (var remove = connection.prepareStatement("DELETE FROM character_inventory WHERE id=?")) {
+        remove.setLong(1, row.id());
+        remove.executeUpdate();
+      }
+      return null;
     }
+    try (var update = connection.prepareStatement("UPDATE character_inventory SET stack_count=stack_count-? WHERE id=?")) {
+      update.setInt(1, taken);
+      update.setLong(2, row.id());
+      update.executeUpdate();
+    }
+    return new FeatureDb.InvRow(row.id(), row.slot(), row.tab(), row.itemRowId(), row.itemId(),
+        row.count() - taken, false, row.optionChoice());
   }
 
   public static long count(Connection connection, long countId, String countKey) throws Exception {
@@ -116,7 +98,7 @@ public final class RewardInventory {
 
   private static List<FeatureDb.InvRow> rows(Connection connection, long rowsId, String rowsKey)
       throws Exception {
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<FeatureDb.InvRow>();
 
     try (PreparedStatement findCharacterInventory =
         connection.prepareStatement(
@@ -184,134 +166,92 @@ public final class RewardInventory {
     return new RewardDefinition(identifier, number, currentNumber, localNumber, text, amount);
   }
 
-  private static int fillRewardStacks(
-      Connection connection,
-      long giveId,
-      String giveKey,
-      int number2,
-      RewardDefinition reward,
-      int capacity,
-      List entries)
-      throws Exception {
-    int number = reward.tab();
-    int currentNumber = reward.maxStack();
-    long identifier = reward.rowId();
-    for (FeatureDb.InvRow invRow : rows(connection, giveId, giveKey)) {
-      if (number2 == 0) {
+  private static int fillRewardStacks(Connection connection, long owner, String item, int remaining,
+      RewardDefinition reward, int capacity, List<FeatureDb.InventoryChange> changes) throws Exception {
+    for (var row : rows(connection, owner, item)) {
+      if (remaining == 0) {
         break;
       }
-
-      if (!invRow.equipped()
-          && invRow.tab() == number
-          && invRow.slot() >= 0
-          && invRow.slot() < capacity
-          && invRow.count() < currentNumber
-          && (invRow.optionChoice() == null || invRow.optionChoice().isBlank())) {
-        int number3 = Math.min(number2, currentNumber - invRow.count());
-
-        try (PreparedStatement updateCharacterInventory =
-            connection.prepareStatement(
-                "UPDATE character_inventory SET stack_count=stack_count+? WHERE id=?")) {
-          updateCharacterInventory.setInt(1, number3);
-          updateCharacterInventory.setLong(2, invRow.id());
-          updateCharacterInventory.executeUpdate();
-        }
-
-        FeatureDb.InvRow currentInvRow =
-            new FeatureDb.InvRow(
-                invRow.id(),
-                invRow.slot(),
-                number,
-                identifier,
-                giveKey,
-                invRow.count() + number3,
-                false,
-                invRow.optionChoice());
-        entries.add(new FeatureDb.InventoryChange(currentInvRow, number3));
-        number2 -= number3;
+      if (!canTopUp(row, reward, capacity)) {
+        continue;
       }
+      int added = Math.min(remaining, reward.maxStack() - row.count());
+      try (var update = connection.prepareStatement("UPDATE character_inventory SET stack_count=stack_count+? WHERE id=?")) {
+        update.setInt(1, added);
+        update.setLong(2, row.id());
+        update.executeUpdate();
+      }
+      var current = new FeatureDb.InvRow(row.id(), row.slot(), reward.tab(), reward.rowId(), item,
+          row.count() + added, false, row.optionChoice());
+      changes.add(new FeatureDb.InventoryChange(current, added));
+      remaining -= added;
     }
-
-    return number2;
+    return remaining;
   }
 
-  private static HashSet readOccupiedBagSlots(Connection connection, long giveId, int number)
-      throws Exception {
-    HashSet members = new HashSet();
+  private static boolean canTopUp(FeatureDb.InvRow row, RewardDefinition reward, int capacity) {
+    return !row.equipped() && row.tab() == reward.tab() && row.slot() >= 0 && row.slot() < capacity
+        && row.count() < reward.maxStack() && (row.optionChoice() == null || row.optionChoice().isBlank());
+  }
 
-    try (PreparedStatement findCharacterInventory =
-        connection.prepareStatement(
-            "SELECT slot_index FROM character_inventory WHERE character_id=? AND tab=? AND equipped=0")) {
-      findCharacterInventory.setLong(1, giveId);
-      findCharacterInventory.setInt(2, number);
-
-      try (ResultSet localRows = findCharacterInventory.executeQuery()) {
-        while (localRows.next()) {
-          members.add(localRows.getInt(1));
+  private static HashSet<Integer> occupiedSlots(Connection connection, long owner, int tab) throws Exception {
+    var occupied = new HashSet<Integer>();
+    String select = "SELECT slot_index FROM character_inventory WHERE character_id=? AND tab=? AND equipped=0";
+    try (var find = connection.prepareStatement(select)) {
+      find.setLong(1, owner);
+      find.setInt(2, tab);
+      try (var rows = find.executeQuery()) {
+        while (rows.next()) {
+          occupied.add(rows.getInt(1));
         }
       }
     }
-
-    return members;
+    return occupied;
   }
 
-  private static void allocateRewardStacks(
-      Connection connection,
-      long giveId,
-      String giveKey,
-      int number2,
-      RewardDefinition reward,
-      int capacity,
-      HashSet members,
-      List entries)
-      throws Exception {
-    int number = reward.tab();
-    int currentNumber = reward.maxStack();
-    long identifier = reward.rowId();
-    String text = reward.grade();
-    double amount = reward.durability();
-    while (number2 > 0) {
-      int number4 = 0;
+  private static final String INSERT_STACK = """
+      INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,
+                                     item_id,item_row_id,grade,durability,stack_count,equipped,tab)
+      VALUES(?,?,?,(SELECT COALESCE(MAX(item_serial),0)+1 FROM character_inventory),0,?,?,?,?,?,0,?)
+      """;
 
-      while (number4 < capacity && members.contains(number4)) {
-        number4++;
+  private static void allocateRewardStacks(Connection connection, long owner, String item, int remaining,
+      RewardDefinition reward, int capacity, List<FeatureDb.InventoryChange> changes) throws Exception {
+    var occupied = occupiedSlots(connection, owner, reward.tab());
+    int slot = 0;
+    try (var insert = connection.prepareStatement(INSERT_STACK); var ids = connection.createStatement()) {
+      while (remaining > 0) {
+        while (slot < capacity && occupied.contains(slot)) {
+          slot++;
+        }
+        if (slot >= capacity) {
+          throw new Full();
+        }
+        int stack = Math.min(remaining, reward.maxStack());
+        var row = insertStack(insert, ids, owner, item, reward, slot, stack);
+        changes.add(new FeatureDb.InventoryChange(row, stack));
+        remaining -= stack;
+        slot++; // These inserts always take the first free slot; no earlier one can reopen here.
       }
+    }
+  }
 
-      if (number4 >= capacity) {
-        throw new RewardInventory.Full();
-      }
-
-      int number5 = Math.min(number2, currentNumber);
-
-      try (PreparedStatement insertCharacterInventory =
-          connection.prepareStatement(
-              "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES(?,?,?,(SELECT COALESCE(MAX(item_serial),0)+1 FROM character_inventory),0,?,?,?,?,?,0,?)")) {
-        insertCharacterInventory.setLong(1, giveId);
-        insertCharacterInventory.setInt(2, SlotKey.of(number4));
-        insertCharacterInventory.setInt(3, number4);
-        insertCharacterInventory.setString(4, giveKey);
-        insertCharacterInventory.setLong(5, identifier);
-        insertCharacterInventory.setString(6, text);
-        insertCharacterInventory.setDouble(7, amount);
-        insertCharacterInventory.setInt(8, number5);
-        insertCharacterInventory.setInt(9, number);
-        insertCharacterInventory.executeUpdate();
-      }
-
-      long currentIdentifier;
-      try (Statement statement = connection.createStatement();
-          ResultSet rows2 = statement.executeQuery("SELECT last_insert_rowid()"); ) {
-        rows2.next();
-        currentIdentifier = rows2.getLong(1);
-      }
-
-      entries.add(
-          new FeatureDb.InventoryChange(
-              new FeatureDb.InvRow(
-                  currentIdentifier, number4, number, identifier, giveKey, number5, false, null),
-              number5));
-      members.add(number4);
-      number2 -= number5;
+  private static FeatureDb.InvRow insertStack(PreparedStatement insert, Statement ids, long owner,
+      String item, RewardDefinition reward, int slot, int stack) throws Exception {
+    insert.setLong(1, owner);
+    insert.setInt(2, SlotKey.of(slot));
+    insert.setInt(3, slot);
+    insert.setString(4, item);
+    insert.setLong(5, reward.rowId());
+    insert.setString(6, reward.grade());
+    insert.setDouble(7, reward.durability());
+    insert.setInt(8, stack);
+    insert.setInt(9, reward.tab());
+    insert.executeUpdate();
+    try (var result = ids.executeQuery("SELECT last_insert_rowid()")) {
+      result.next();
+      return new FeatureDb.InvRow(result.getLong(1), slot, reward.tab(), reward.rowId(), item,
+          stack, false, null);
     }
   }
 }

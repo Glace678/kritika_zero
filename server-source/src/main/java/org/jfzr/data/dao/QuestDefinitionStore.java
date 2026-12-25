@@ -70,66 +70,47 @@ final class QuestDefinitionStore {
     }
   }
 
-  static QuestDao.Def definition(QuestDao owner, String definitionKey) {
-    if (definitionKey != null && !definitionKey.isBlank()) {
-      QuestDao.Def def;
-      try (Connection connection = owner.db.open();
-          PreparedStatement findQuest =
-              connection.prepareStatement(
-                  "SELECT Id, AcceptNpc, CompleteNpc, StageIds, row_id, Category,"
-                      + " CompleteCondition_MinimumDifficulty, AcceptCondition_Classes FROM Quest"
-                      + " WHERE Id = ? ORDER BY CASE WHEN src_file='Quest/Quest_CN.xml' THEN 0"
-                      + " WHEN src_file='Quest/Quest.xml' THEN 1 ELSE 2 END, row_id LIMIT 1"); ) {
-        findQuest.setString(1, definitionKey);
-
-        try (ResultSet currentRows = findQuest.executeQuery()) {
-          def =
-              currentRows.next()
-                  ? new QuestDao.Def(
-                      currentRows.getString(1),
-                      currentRows.getString(2),
-                      currentRows.getString(3),
-                      currentRows.getString(4),
-                      currentRows.getLong(5),
-                      currentRows.getString(6),
-                      currentRows.getString(7),
-                      currentRows.getString(8))
-                  : null;
-        }
-      } catch (Exception failure) {
-        throw new IllegalStateException(
-            "\u67e5 Quest \u5b9a\u4e49\u5931\u8d25: " + definitionKey, failure);
-      }
-      return def;
+  static QuestDao.Def definition(QuestDao owner, String questId) {
+    if (questId == null || questId.isBlank()) {
+      return null;
     }
-    return null;
-  }
-
-  static String firstMainQuestId(QuestDao owner, String firstMainQuestIdKey) {
-    String text =
-        "SELECT t.Id FROM TutorialInfo t WHERE EXISTS (SELECT 1 FROM Quest q WHERE q.Id=t.Id AND"
-            + " q.Category='MAIN')"
-            + (firstMainQuestIdKey != null && !firstMainQuestIdKey.isBlank()
-                ? " AND IFNULL(t.StageId,'')=?"
-                : "")
-            + " ORDER BY CAST(IFNULL(t._ordinal,'0') AS INTEGER), t.row_id LIMIT 1";
-
-    String currentText;
-    try (Connection connection = owner.db.open();
-        PreparedStatement currentStatement = connection.prepareStatement(text); ) {
-      if (firstMainQuestIdKey != null && !firstMainQuestIdKey.isBlank()) {
-        currentStatement.setString(1, firstMainQuestIdKey);
-      }
-
-      try (ResultSet currentRows = currentStatement.executeQuery()) {
-        currentText = currentRows.next() ? currentRows.getString(1) : null;
+    String sql = """
+        SELECT Id, AcceptNpc, CompleteNpc, StageIds, row_id, Category,
+               CompleteCondition_MinimumDifficulty, AcceptCondition_Classes
+          FROM Quest WHERE Id=?
+         ORDER BY CASE WHEN src_file='Quest/Quest_CN.xml' THEN 0
+                       WHEN src_file='Quest/Quest.xml' THEN 1 ELSE 2 END, row_id LIMIT 1
+        """;
+    try (var connection = owner.db.open(); var query = connection.prepareStatement(sql)) {
+      query.setString(1, questId);
+      try (var row = query.executeQuery()) {
+        if (!row.next()) {
+          return null;
+        }
+        return new QuestDao.Def(row.getString(1), row.getString(2), row.getString(3),
+            row.getString(4), row.getLong(5), row.getString(6), row.getString(7), row.getString(8));
       }
     } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u67e5\u9996\u4e2a\u4e3b\u7ebf\u4efb\u52a1\u5931\u8d25: " + firstMainQuestIdKey,
-          failure);
+      throw new IllegalStateException("查 Quest 定义失败: " + questId, failure);
     }
-    return currentText;
+  }
+
+  static String firstMainQuestId(QuestDao owner, String stageId) {
+    boolean byStage = stageId != null && !stageId.isBlank();
+    String sql = "SELECT t.Id FROM TutorialInfo t WHERE EXISTS"
+        + " (SELECT 1 FROM Quest q WHERE q.Id=t.Id AND q.Category='MAIN')"
+        + (byStage ? " AND IFNULL(t.StageId,'')=?" : "")
+        + " ORDER BY CAST(IFNULL(t._ordinal,'0') AS INTEGER), t.row_id LIMIT 1";
+    try (var connection = owner.db.open(); var query = connection.prepareStatement(sql)) {
+      if (byStage) {
+        query.setString(1, stageId);
+      }
+      try (var row = query.executeQuery()) {
+        return row.next() ? row.getString(1) : null;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("查首个主线任务失败: " + stageId, failure);
+    }
   }
 
   static String managedMainQuestId(QuestDao owner, long managedMainQuestIdId) {
