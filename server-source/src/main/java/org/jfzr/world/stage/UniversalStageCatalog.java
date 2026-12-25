@@ -88,7 +88,7 @@ public final class UniversalStageCatalog {
     }
 
     private record StageFile(String path, String codec, String digest, List<StageGraph> stages,
-        org.w3c.dom.Element auxiliary) {}
+        StageNode auxiliary) {}
 
     void scan(Path directory) throws Exception {
       List<Path> files;
@@ -127,7 +127,7 @@ public final class UniversalStageCatalog {
       try {
         var parsed = xml.parse(file);
         var node = parsed.root();
-        if (!"Stage".equals(node.getTagName())) {
+        if (!"Stage".equals(node.tag)) {
           return new StageFile(source, parsed.codec(), parsed.digest(), List.of(), node);
         }
         var rows = StageXml.children(node, "item");
@@ -135,7 +135,7 @@ public final class UniversalStageCatalog {
           throw new IllegalArgumentException("No stage record");
         }
         var stages = rows.stream().map(row -> StageGraphReader.read(source, row)).toList();
-        // Do not retain a complete DOM once the stage graphs have been projected.
+        // Do not retain the XML field tree once the stage graphs have been projected.
         return new StageFile(source, parsed.codec(), parsed.digest(), stages, null);
       } catch (Exception failure) {
         throw new IllegalArgumentException("Invalid stage document " + source, failure);
@@ -148,7 +148,7 @@ public final class UniversalStageCatalog {
       if (file.auxiliary() == null) {
         file.stages().forEach(this::add);
       } else {
-        family = file.auxiliary().getTagName();
+        family = file.auxiliary().tag;
         references.auxiliary(file.path(), file.auxiliary());
         count = references.auxiliary().get(file.path()).ids().size();
       }
@@ -164,7 +164,7 @@ public final class UniversalStageCatalog {
         return;
       }
       var container = xml.parse(registry).root();
-      if (!"StageList".equals(container.getTagName())) {
+      if (!"StageList".equals(container.tag)) {
         throw new IllegalArgumentException("Invalid StageList registration document");
       }
       var byPath = new LinkedHashMap<String, List<StageGraph>>();
@@ -175,8 +175,8 @@ public final class UniversalStageCatalog {
         }
       }
       for (var item : StageXml.children(container, "item")) {
-        if ("resource".equals(item.getAttribute("type"))) {
-          String key = item.getAttribute("value").replace('\\', '/').toLowerCase(Locale.ROOT);
+        if ("resource".equals(item.type)) {
+          String key = item.value.replace('\\', '/').toLowerCase(Locale.ROOT);
           for (var stage : byPath.getOrDefault(key, List.of())) {
             unique.put(stage.id(), stage);
           }

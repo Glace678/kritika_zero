@@ -36,10 +36,11 @@ public final class SessionValuesDao {
   }
 
   private static void resetFatigueDay(Connection connection, long character, LocalDate day) throws SQLException {
+    // A request started before midnight can arrive after the new day has already spent fatigue.
     String sql = """
         INSERT INTO character_fatigue(character_id,business_day) VALUES(?,?)
         ON CONFLICT(character_id) DO UPDATE SET business_day=excluded.business_day,base_spent=0,membership_spent=0
-        WHERE character_fatigue.business_day<>excluded.business_day
+        WHERE character_fatigue.business_day<excluded.business_day
         """;
     try (var update = connection.prepareStatement(sql)) {
       update.setLong(1, character);

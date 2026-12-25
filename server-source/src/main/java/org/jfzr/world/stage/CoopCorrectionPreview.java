@@ -20,7 +20,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import org.w3c.dom.Element;
 
 public final class CoopCorrectionPreview {
   private static final String TABLE = "StageCorrectSettingInfo.xml";
@@ -76,16 +75,16 @@ public final class CoopCorrectionPreview {
 
   private static void verifyManifest(StageXml xml, Request request) throws Exception {
     var manifest = pinned(xml, request.database(), "DBList.xml", request.dbListSha());
-    require(manifest.getTagName().equals("DatabaseList"), "Wrong original database manifest");
+    require(manifest.tag.equals("DatabaseList"), "Wrong original database manifest");
     var refs = children(manifest, "StageCorrectSettingInfoPath");
-    require(refs.size() == 1 && refs.getFirst().getAttribute("type").equals("resource")
-        && refs.getFirst().getAttribute("value").equals("/Database/" + TABLE), "Missing exact correction table");
+    require(refs.size() == 1 && refs.getFirst().type.equals("resource")
+        && refs.getFirst().value.equals("/Database/" + TABLE), "Missing exact correction table");
   }
 
   private static StageGraph selectStage(StageXml xml, Request request) throws Exception {
     require(request.stageFile().endsWith(".xml"), "Expected an original Stage XML file");
     var container = pinned(xml, request.database().resolve("Stage"), request.stageFile(), request.stageSha());
-    require(container.getTagName().equals("Stage"), "Expected a stage document");
+    require(container.tag.equals("Stage"), "Expected a stage document");
     var stages = children(container, "item").stream()
         .filter(node -> required(node, "Id").equals(request.stage())).toList();
     require(stages.size() == 1, "Unknown or duplicate original stage ID");
@@ -97,8 +96,8 @@ public final class CoopCorrectionPreview {
 
   private static Map<Integer, Map<String, BigDecimal>> levels(StageXml xml, Request request) throws Exception {
     var node = pinned(xml, request.database(), TABLE, request.tableSha());
-    require(node.getTagName().equals("StageCorrectSettingInfo")
-        && node.getAttribute("type").equals("Apple::Sdb::StageCorrectSettingInfo"), "Wrong correction table");
+    require(node.tag.equals("StageCorrectSettingInfo")
+        && node.type.equals("Apple::Sdb::StageCorrectSettingInfo"), "Wrong correction table");
     var levels = new LinkedHashMap<Integer, Map<String, BigDecimal>>();
     for (var row : rows(node, "StageCorrectSettingList")) {
       int level = parseLevel(required(row, "key"));
@@ -108,9 +107,9 @@ public final class CoopCorrectionPreview {
     return Map.copyOf(levels);
   }
 
-  private static Map<String, BigDecimal> coefficients(Element entry) {
+  private static Map<String, BigDecimal> coefficients(StageNode entry) {
     var values = new LinkedHashMap<String, BigDecimal>();
-    require(entry != null && entry.getAttribute("type").equals("associative_array"), "Missing attribute array");
+    require(entry != null && entry.type.equals("associative_array"), "Missing attribute array");
     for (var pair : children(entry, "item")) {
       String field = required(pair, "key");
       String raw = required(pair, "value");
@@ -129,7 +128,7 @@ public final class CoopCorrectionPreview {
     return level;
   }
 
-  private static Element pinned(StageXml xml, Path root, String relative, String expected) throws Exception {
+  private static StageNode pinned(StageXml xml, Path root, String relative, String expected) throws Exception {
     require(expected.matches("[0-9a-f]{64}"), "Provide the reviewed SHA-256 for each original input");
     Path file = root.resolve(relative).normalize();
     require(file.startsWith(root) && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)

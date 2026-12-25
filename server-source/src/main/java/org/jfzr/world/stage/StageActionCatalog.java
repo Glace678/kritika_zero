@@ -154,14 +154,14 @@ public final class StageActionCatalog {
 
   private static Map<String, String> sources(Path manifest) throws Exception {
     var root = new StageXml().parse(manifest).root();
-    if (!root.getTagName().equals("ActionList")) {
+    if (!root.tag.equals("ActionList")) {
       throw new IllegalArgumentException("Unknown action manifest");
     }
     var sources = new HashMap<String, String>();
     for (var entry : StageXml.children(root, "item")) {
-      String value = entry.getAttribute("value");
+      String value = entry.value;
       if (!value.startsWith("/Database/Action/") || !value.endsWith(".xml")
-          || !entry.getAttribute("type").equals("resource") || value.contains("..") || value.contains("|")) {
+          || !entry.type.equals("resource") || value.contains("..") || value.contains("|")) {
         continue;
       }
       String id = value.substring(value.lastIndexOf('/') + 1, value.length() - 4);

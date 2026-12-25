@@ -204,6 +204,12 @@ public final class Phase18RewardTransfersParity {
         "same day reset spent fatigue");
     check(store.fatigue(11, vip, day.plusDays(1)).equals(new SessionValuesDao.Fatigue(90, 15, 90, 15, 0)),
         "next business day did not reset spending");
+    sql(db, "UPDATE character_fatigue SET base_spent=17,membership_spent=3 WHERE character_id=11");
+    var afterMidnight = new SessionValuesDao.Fatigue(73, 12, 90, 15, 20);
+    check(store.fatigue(11, vip, day).equals(afterMidnight), "late prior-day read erased new-day spending");
+    check(store.fatigue(11, vip, day.plusDays(1)).equals(afterMidnight), "current-day retry reset twice");
+    check(store.fatigue(11, vip, day.plusDays(2)).equals(new SessionValuesDao.Fatigue(90, 15, 90, 15, 0)),
+        "following rollover no longer replenishes the daily allowance");
   }
 
   public static void main(String[] args) throws Exception {

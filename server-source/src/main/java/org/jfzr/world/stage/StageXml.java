@@ -1,6 +1,6 @@
 /* 【模块职责】按物理 BOM 和 XML 直属父子关系读取关卡；不靠文件名猜测 ID，不把嵌套节点误认作同级标量。
- * 【上游入口与下游输出】UniversalStageCatalog 读取 Resource/Common/Database；产出单文件 DOM、源哈希及有限标量。
- * 【线程模型与不变量】仅在加载线程使用；禁用外部实体、DTD 和网络；逐文件释放 DOM，保留精确的纳秒表示。
+ * 【上游入口与下游输出】UniversalStageCatalog 读取 Resource/Common/Database；产出单文件字段树、源哈希及有限标量。
+ * 【线程模型与不变量】仅在加载线程使用；禁用外部实体、DTD 和网络；逐文件释放字段树，保留精确的纳秒表示。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改变编码或数值范围时同步覆盖 BOM、损坏文件和重复变换字段回归。
  */
 
@@ -18,25 +18,13 @@ import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import javax.xml.XMLConstants;
-import javax.xml.parsers.DocumentBuilder;
-import javax.xml.parsers.DocumentBuilderFactory;
-import org.w3c.dom.Element;
-import org.w3c.dom.Node;
 import org.xml.sax.InputSource;
 
 final class StageXml {
-  private final DocumentBuilder builder;
+  private final StageNode.Reader reader;
 
   StageXml() throws Exception {
-    var factory = DocumentBuilderFactory.newInstance();
-    factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
-    factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-    factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-    factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-    factory.setXIncludeAware(false);
-    factory.setExpandEntityReferences(false);
-    builder = factory.newDocumentBuilder();
+    reader = new StageNode.Reader();
   }
 
   static StageXml newReader() {
@@ -47,7 +35,7 @@ final class StageXml {
     }
   }
 
-  record Parsed(Element root, String codec, String digest) {}
+  record Parsed(StageNode root, String codec, String digest) {}
 
   Parsed parse(Path file) throws Exception {
     byte[] data = Files.readAllBytes(file);
@@ -66,52 +54,54 @@ final class StageXml {
     try (var bytes = new ByteArrayInputStream(data, prefix, data.length - prefix)) {
       var input = new InputSource(bytes);
       input.setEncoding(encoding.name());
-      var root = builder.parse(input).getDocumentElement();
-      if (!"allm".equals(root.getTagName())) {
+      var root = reader.read(input);
+      if (!"allm".equals(root.tag)) {
         throw new IllegalArgumentException("Not an AllM document: " + file);
       }
-      var containers = children(root, null);
-      if (containers.size() != 1) {
+      var container = root.first;
+      if (container == null || container.next != null) {
         throw new IllegalArgumentException("Expected exactly one top-level definition: " + file);
       }
       var digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
-      return new Parsed(containers.getFirst(), encoding.name(), digest);
+      return new Parsed(container, encoding.name(), digest);
     }
   }
 
-  static List<Element> children(Element parent, String tag) {
-    var items = new ArrayList<Element>();
-    if (parent != null) {
-      for (Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
-        if (node instanceof Element child && (tag == null || tag.equals(child.getTagName()))) {
-          items.add(child);
-        }
+  static List<StageNode> children(StageNode parent, String tag) {
+    var items = new ArrayList<StageNode>();
+    if (parent == null) {
+      return items;
+    }
+    for (var child = parent.first; child != null; child = child.next) {
+      if (tag == null || tag.equals(child.tag)) {
+        items.add(child);
       }
     }
     return items;
   }
 
-  static Element child(Element parent, String tag) {
-    if (parent != null) {
-      for (Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
-        if (node instanceof Element child && tag.equals(child.getTagName())) {
-          return child;
-        }
+  static StageNode child(StageNode parent, String tag) {
+    if (parent == null) {
+      return null;
+    }
+    for (var child = parent.first; child != null; child = child.next) {
+      if (tag.equals(child.tag)) {
+        return child;
       }
     }
     return null;
   }
 
-  static List<Element> rows(Element parent, String tag) {
+  static List<StageNode> rows(StageNode parent, String tag) {
     return children(child(parent, tag), "item");
   }
 
-  static String field(Element parent, String tag) {
-    Element item = child(parent, tag);
-    return item == null ? "" : item.getAttribute("value").strip();
+  static String field(StageNode parent, String tag) {
+    StageNode item = child(parent, tag);
+    return item == null ? "" : item.value.strip();
   }
 
-  static String required(Element parent, String tag) {
+  static String required(StageNode parent, String tag) {
     String value = field(parent, tag);
     if (value.isEmpty()) {
       throw new IllegalArgumentException("Missing or blank " + tag);
@@ -119,10 +109,10 @@ final class StageXml {
     return value;
   }
 
-  static Set<String> strings(Element parent, String tag) {
+  static Set<String> strings(StageNode parent, String tag) {
     Set<String> result = new LinkedHashSet<>();
     for (var entry : rows(parent, tag)) {
-      var value = entry.getAttribute("value").strip();
+      var value = entry.value.strip();
       if (!value.isEmpty()) {
         result.add(value);
       }
@@ -130,7 +120,7 @@ final class StageXml {
     return result;
   }
 
-  static boolean flag(Element parent, String tag) {
+  static boolean flag(StageNode parent, String tag) {
     return switch (field(parent, tag).toLowerCase(java.util.Locale.ROOT)) {
       case "true", "1" -> true;
       case "", "false", "0" -> false;
@@ -138,7 +128,7 @@ final class StageXml {
     };
   }
 
-  static int number(Element parent, String tag, int absent) {
+  static int number(StageNode parent, String tag, int absent) {
     String raw = field(parent, tag);
     return raw.isEmpty() ? absent : Integer.parseInt(raw);
   }
@@ -151,7 +141,7 @@ final class StageXml {
     return value;
   }
 
-  static long nanos(Element parent, String tag, boolean disabledAllowed) {
+  static long nanos(StageNode parent, String tag, boolean disabledAllowed) {
     String value = field(parent, tag);
     if (value.isEmpty()) {
       return 0;

@@ -13,14 +13,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import org.w3c.dom.Element;
 
 final class ParallelMazeReader {
   private ParallelMazeReader() {}
 
-  static ParallelMazeRules read(Element root, Path database, StageXml xml) throws Exception {
+  static ParallelMazeRules read(StageNode root, Path database, StageXml xml) throws Exception {
     var ability = child(root, "AbilityInfo");
-    var buffs = rows(root, "SpecialBuffIds").stream().map(row -> row.getAttribute("value")).toList();
+    var buffs = rows(root, "SpecialBuffIds").stream().map(row -> row.value).toList();
     var points = readPoints(database, xml);
     return new ParallelMazeRules(steps(root), kinds(root), ranks(root, points),
         range(root, "NpcPopValueRange"), range(root, "NpcPopCountPerSector"),
@@ -30,7 +29,7 @@ final class ParallelMazeReader {
         integer(ability, "MaxPointLimit"));
   }
 
-  private static Map<Integer, Step> steps(Element root) {
+  private static Map<Integer, Step> steps(StageNode root) {
     var result = new LinkedHashMap<Integer, Step>();
     for (var entry : rows(root, "StepInfos")) {
       int key = integer(entry, "key");
@@ -46,7 +45,7 @@ final class ParallelMazeReader {
     return result;
   }
 
-  private static Map<Integer, Kind> kinds(Element root) {
+  private static Map<Integer, Kind> kinds(StageNode root) {
     var result = new LinkedHashMap<Integer, Kind>();
     for (var entry : rows(root, "MazeTypeInfos")) {
       var row = child(entry, "value");
@@ -56,7 +55,7 @@ final class ParallelMazeReader {
     return result;
   }
 
-  private static Map<String, Rank> ranks(Element root, Map<String, Points> points) {
+  private static Map<String, Rank> ranks(StageNode root, Map<String, Points> points) {
     var result = new LinkedHashMap<String, Rank>();
     for (var row : rows(root, "NpcRankInfos")) {
       String id = required(row, "Rank");
@@ -68,7 +67,7 @@ final class ParallelMazeReader {
     return result;
   }
 
-  private static Map<String, Double> bonuses(Element row) {
+  private static Map<String, Double> bonuses(StageNode row) {
     var result = new LinkedHashMap<String, Double>();
     for (var entry : rows(row, "NpcStatusBonus")) {
       insert(result, required(entry, "key"), decimal(required(entry, "value")));
@@ -76,7 +75,7 @@ final class ParallelMazeReader {
     return result;
   }
 
-  private static Range range(Element element, String name) {
+  private static Range range(StageNode element, String name) {
     var parts = components(required(element, name));
     if (parts.length != 2 || parts[0] != (int) parts[0] || parts[1] != (int) parts[1]) {
       throw new IllegalArgumentException("Invalid maze integer pair: " + name);
@@ -84,7 +83,7 @@ final class ParallelMazeReader {
     return new Range((int) parts[0], (int) parts[1]);
   }
 
-  private static int integer(Element element, String name) {
+  private static int integer(StageNode element, String name) {
     return Integer.parseInt(required(element, name));
   }
 
@@ -121,7 +120,7 @@ final class ParallelMazeReader {
     return result;
   }
 
-  private static Map<String, Integer> verifiedPoints(Element root) {
+  private static Map<String, Integer> verifiedPoints(StageNode root) {
     var result = new LinkedHashMap<String, Integer>();
     for (var row : children(root, "item")) {
       var use = child(row, "UsableInfo");

@@ -4,21 +4,16 @@
  * 【安全修改指南】保持首项空值的验证顺序及重复项行为，用原阶段回归核实。 */
 package org.jfzr.world.stage;
 
-import org.w3c.dom.Element;
-import org.w3c.dom.Node;
 
 /** The first direct XML field wins; duplicate geometry remains visible to the scene graph. */
 record StageSpawnFields(String position, String direction, String npc, String action,
                         String team, String location, boolean duplicateGeometry) {
-  static StageSpawnFields read(Element row) {
+  static StageSpawnFields read(StageNode row) {
     String position = null, direction = null, npc = null;
     String action = null, team = null, location = null;
     boolean duplicate = false;
-    for (Node node = row.getFirstChild(); node != null; node = node.getNextSibling()) {
-      if (!(node instanceof Element field)) {
-        continue;
-      }
-      switch (field.getTagName()) {
+    for (var field = row.first; field != null; field = field.next) {
+      switch (field.tag) {
         case "Position" -> {
           duplicate |= position != null;
           position = first(position, field);
@@ -41,8 +36,8 @@ record StageSpawnFields(String position, String direction, String npc, String ac
     return required(npc, "NpcId");
   }
 
-  private static String first(String previous, Element field) {
-    return previous == null ? field.getAttribute("value").strip() : previous;
+  private static String first(String previous, StageNode field) {
+    return previous == null ? field.value.strip() : previous;
   }
 
   private static String required(String value, String field) {

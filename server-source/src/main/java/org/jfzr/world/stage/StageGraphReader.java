@@ -15,13 +15,12 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.world.stage.StageGraph.*;
-import org.w3c.dom.Element;
 
 final class StageGraphReader {
   // Most spawns face the same way. Keep immutable vectors within this stage only.
   private final Map<String, Vector> directions = new HashMap<>();
 
-  static StageGraph read(String source, Element stage) {
+  static StageGraph read(String source, StageNode stage) {
     return new StageGraphReader().readStage(source, stage);
   }
 
@@ -29,8 +28,8 @@ final class StageGraphReader {
     return directions.computeIfAbsent(text, StageXml::vector);
   }
 
-  private StageGraph readStage(String source, Element stage) {
-    if (!"Apple::Sdb::StageInfo".equals(stage.getAttribute("type"))) {
+  private StageGraph readStage(String source, StageNode stage) {
+    if (!"Apple::Sdb::StageInfo".equals(stage.type)) {
       throw new IllegalArgumentException("Unexpected stage type in " + source);
     }
     var sectors = new LinkedHashMap<String, Sector>();
@@ -63,7 +62,7 @@ final class StageGraphReader {
 
   private record Failures(int playerDeaths, Map<String, Integer> defended, Map<String, Long> deadlines) {}
 
-  private static Failures failures(Element stage) {
+  private static Failures failures(StageNode stage) {
     int deaths = 0;
     var defended = new LinkedHashMap<String, Integer>();
     var deadlines = new LinkedHashMap<String, Long>();
@@ -88,7 +87,7 @@ final class StageGraphReader {
     return new Failures(deaths, defended, deadlines);
   }
 
-  private static void readDeadlines(Element rule, Map<String, Long> deadlines) {
+  private static void readDeadlines(StageNode rule, Map<String, Long> deadlines) {
     for (var pair : rows(rule, "SectorFailDateTime")) {
       var value = child(pair, "value");
       long minutes = Long.parseLong(required(value, "Minute"));
@@ -101,7 +100,7 @@ final class StageGraphReader {
     }
   }
 
-  private static List<Link> readLinks(Element stage) {
+  private static List<Link> readLinks(StageNode stage) {
     var links = new ArrayList<Link>();
     for (var pair : rows(stage, "WarpGateLinkInfos")) {
       var endpoints = new ArrayList<Endpoint>();
@@ -114,8 +113,8 @@ final class StageGraphReader {
     return links;
   }
 
-  private Sector readSector(Element element) {
-    if (!"Apple::Sdb::Sector".equals(element.getAttribute("type"))) {
+  private Sector readSector(StageNode element) {
+    if (!"Apple::Sdb::Sector".equals(element.type)) {
       throw new IllegalArgumentException("Unexpected sector type");
     }
     var gates = new LinkedHashMap<String, Gate>();
@@ -143,7 +142,7 @@ final class StageGraphReader {
         gates, initial, triggers, locations, WaveDependencies.build(initial, triggers, locations));
   }
 
-  private List<StageGraph.LocationEffect> locationEffects(Element sector) {
+  private List<StageGraph.LocationEffect> locationEffects(StageNode sector) {
     var result = new ArrayList<StageGraph.LocationEffect>();
     var ids = new LinkedHashSet<String>();
     for (var row : rows(sector, "SectorSpecificEvents")) {
@@ -170,16 +169,16 @@ final class StageGraphReader {
     return List.copyOf(result);
   }
 
-  private Map<Key, Trigger> readGroups(Element sector) {
+  private Map<Key, Trigger> readGroups(StageNode sector) {
     var result = new LinkedHashMap<Key, Trigger>();
     int ordinal = 0;
     for (var group : rows(sector, "AdditionalNpcPopInfos")) {
-      String type = group.getAttribute("type");
+      String type = group.type;
       boolean direct = "Apple::Sdb::SectorInfo::AdditionalNpcPopInfo".equals(type);
       if (!direct && !"Apple::Sdb::SectorInfo::AdditionalNpcPopInfosType".equals(type)) {
         throw new IllegalArgumentException("Unknown additional spawn structure: " + type);
       }
-      List<Element> infos = direct ? List.of(group) : rows(group, "Infos");
+      List<StageNode> infos = direct ? List.of(group) : rows(group, "Infos");
       if (infos.isEmpty()) {
         throw new IllegalArgumentException("Wave group has no infos");
       }
@@ -193,7 +192,7 @@ final class StageGraphReader {
     return result;
   }
 
-  private Trigger trigger(Key key, Element group, Element info, boolean direct) {
+  private Trigger trigger(Key key, StageNode group, StageNode info, boolean direct) {
     var pools = new ArrayList<Pool>();
     for (var pool : rows(info, "PopGroupInfos")) {
       pools.add(new Pool(decimal(required(pool, "RateValue")), populations(pool, false)));
@@ -212,7 +211,7 @@ final class StageGraphReader {
         !selection.isEmpty(), condition(info), pools);
   }
 
-  private static Condition condition(Element info) {
+  private static Condition condition(StageNode info) {
     var values = child(info, "Condition");
     String event = field(values, "StartEventTypeOfActivateDelay");
     int kills = number(values, "KillCount", 0);
@@ -229,10 +228,10 @@ final class StageGraphReader {
         flag(values, "NotifyKillCountToUi"), flag(values, "NotifyActivateDelayToUi"));
   }
 
-  private List<Population> populations(Element group, boolean initial) {
+  private List<Population> populations(StageNode group, boolean initial) {
     var population = new ArrayList<Population>();
     for (var row : rows(group, "PopInfos")) {
-      if (!"Apple::Sdb::SectorInfo::PopInfo".equals(row.getAttribute("type"))) {
+      if (!"Apple::Sdb::SectorInfo::PopInfo".equals(row.type)) {
         throw new IllegalArgumentException("Unexpected spawn record");
       }
       var fields = StageSpawnFields.read(row);

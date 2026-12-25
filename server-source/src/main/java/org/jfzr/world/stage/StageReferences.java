@@ -17,7 +17,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.random.RandomGenerator;
-import org.w3c.dom.Element;
 
 public final class StageReferences {
   public record Identity(int hash, String type, String id, StageListGraph graph) {}
@@ -70,9 +69,9 @@ public final class StageReferences {
   private Path actionList;
   private SpecialTimeAttackCatalog missions;
 
-  void auxiliary(String source, Element root) {
+  void auxiliary(String source, StageNode root) {
     var ids = new ArrayList<String>();
-    String name = root.getTagName();
+    String name = root.tag;
     switch (name) {
       case "StageDifficultySettings" -> {
         for (var entry : children(root, "item")) {
@@ -96,7 +95,7 @@ public final class StageReferences {
     putUnique(auxiliary, source, new Auxiliary(name, ids));
   }
 
-  private static Map<String, Double> modifiers(Element row) {
+  private static Map<String, Double> modifiers(StageNode row) {
     var settings = new LinkedHashMap<String, Double>();
     for (var pair : rows(row, "StatusIncreaseRate")) {
       putUnique(settings, required(pair, "key"), decimal(required(pair, "value")));
@@ -127,7 +126,7 @@ public final class StageReferences {
     }
   }
 
-  private void readTimes(Element root) {
+  private void readTimes(StageNode root) {
     for (var stage : rows(root, "StageClearTimes")) {
       String stageId = required(stage, "StageId");
       for (var sector : rows(stage, "SectorClearTimes")) {
@@ -138,7 +137,7 @@ public final class StageReferences {
     }
   }
 
-  private void readGold(Element root) {
+  private void readGold(StageNode root) {
     for (var entry : rows(root, "GoldTable")) {
       var key = new Gold(Integer.parseInt(required(entry, "StageLevel")), required(entry, "ClearRank"));
       var bounds = point(required(entry, "GoldRange"));
@@ -150,7 +149,7 @@ public final class StageReferences {
   }
 
   private static Maze readMaze(
-      Element info, Map<String, StageGraph> graphs, ParallelMazeRules rules) {
+      StageNode info, Map<String, StageGraph> graphs, ParallelMazeRules rules) {
     var options = new ArrayList<Branch>();
     var levels = new java.util.LinkedHashSet<Integer>();
     for (var row : rows(info, "StepInfos")) {

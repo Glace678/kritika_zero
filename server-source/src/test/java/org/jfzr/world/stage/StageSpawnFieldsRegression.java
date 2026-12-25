@@ -1,8 +1,14 @@
+/* 【模块职责】核查关卡 XML 的编码、直属字段、重复优先级与损坏文档的正常拒收。
+ * 【上游入口与输出】关卡图回归先跑本例，使用隔离小样本，不读取人物或存档。
+ * 【不变量】物理 BOM、空值、原顺序与明确错误都须保留。
+ * 【修改指南】字段树改动后同时比对原始 568 份关卡、181 个注册图与实际波次。 */
 package org.jfzr.world.stage;
 
 import java.io.StringReader;
-import javax.xml.parsers.DocumentBuilderFactory;
-import org.w3c.dom.Element;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import org.xml.sax.InputSource;
 
 /** The stage parser must keep the first direct field even if later duplicates are nonempty. */
@@ -12,6 +18,7 @@ public final class StageSpawnFieldsRegression {
   public static void main(String[] ignored) throws Exception { run(); }
 
   static void run() throws Exception {
+    formatBoundaries();
     String fields = "<Position value='  (1,2)  '/><Direction value='(0,0,1)'/><NpcId value='One'/>";
     var simple = StageSpawnFields.read(xml(fields));
     require(!simple.duplicateGeometry() && simple.position().equals("(1,2)")
@@ -30,11 +37,44 @@ public final class StageSpawnFieldsRegression {
       require(expected.getMessage().equals("Missing or blank Position"), "specific rejection");
     }
   }
-  private static Element xml(String fields) throws Exception {
-    var builder = DocumentBuilderFactory.newInstance().newDocumentBuilder();
-    return builder.parse(new InputSource(new StringReader("<item>" + fields + "</item>"))).getDocumentElement();
+  private static void formatBoundaries() throws Exception {
+    Path file = Files.createTempFile("stage-value-formats-", ".xml");
+    try {
+      var reader = new StageXml();
+      String sample = "<allm><item type='T' unused='skip'><!--ignored--><v value=' 雪&amp;光 '/>"
+          + "<v value='second'/><nested><v value='hidden'/></nested><empty/></item></allm>";
+      Charset[] encodings = {StandardCharsets.UTF_8, StandardCharsets.UTF_16LE, StandardCharsets.UTF_16BE};
+      for (var charset : encodings) {
+        byte[] data = ("\uFEFF" + sample).getBytes(charset);
+        Files.write(file, data);
+        var parsed = reader.parse(file);
+        require(parsed.codec().equals(charset.name()), "physical BOM was not retained");
+        require(parsed.root().type.equals("T") && StageXml.child(parsed.root(), "v").value.equals(" 雪&光 "),
+            "lost direct value, duplicate order or decoded entities");
+        boolean direct = StageXml.children(parsed.root(), "v").size() == 2;
+        require(direct && StageXml.field(parsed.root(), "empty").isEmpty(),
+            "nested value leaked or absent attribute changed");
+      }
+      Files.writeString(file, "<allm><a/><b/></allm>");
+      try {
+        reader.parse(file);
+        throw new AssertionError("multiple definitions accepted");
+      } catch (IllegalArgumentException expected) {
+        require(expected.getMessage().contains("exactly one"), "wrong multi-definition rejection");
+      }
+      Files.writeString(file, sample);
+      require(reader.parse(file).root().tag.equals("item"), "previous rejection contaminated the next document");
+    } finally {
+      Files.delete(file);
+    }
+  }
+
+  private static StageNode xml(String fields) throws Exception {
+    return new StageNode.Reader().read(new InputSource(new StringReader("<item>" + fields + "</item>")));
   }
   private static void require(boolean ok, String label) {
-    if (!ok) throw new AssertionError(label);
+    if (!ok) {
+      throw new AssertionError(label);
+    }
   }
 }

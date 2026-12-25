@@ -16,7 +16,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.protocol.ItemHash;
-import org.w3c.dom.Element;
 
 public final class SpecialTimeAttackCatalog {
   public enum Mission { START_STAGE, CLEAR_STAGE, FATIGUE, ENHANCE, MARKET, FISHING, AUTOHUNTING }
@@ -140,7 +139,7 @@ public final class SpecialTimeAttackCatalog {
     }
   }
 
-  private static Rule rule(Element row) {
+  private static Rule rule(StageNode row) {
     var condition = child(row, "Condition");
     var levels = components(required(condition, "LevelRange"));
     if (levels.length != 2 || levels[0] != (int) levels[0] || levels[1] != (int) levels[1]) {
@@ -159,11 +158,11 @@ public final class SpecialTimeAttackCatalog {
         awards(reward, "RewardItems", "ItemId", "ItemCount"));
   }
 
-  private static List<String> values(Element row, String tag) {
-    return rows(row, tag).stream().map(item -> item.getAttribute("value").strip()).toList();
+  private static List<String> values(StageNode row, String tag) {
+    return rows(row, tag).stream().map(item -> item.value.strip()).toList();
   }
 
-  private static List<Award> awards(Element row, String table, String id, String count) {
+  private static List<Award> awards(StageNode row, String table, String id, String count) {
     return rows(row, table).stream()
         .map(item -> new Award(required(item, id), Integer.parseInt(required(item, count)))).toList();
   }
