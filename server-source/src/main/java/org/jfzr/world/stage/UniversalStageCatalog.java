@@ -9,6 +9,7 @@ package org.jfzr.world.stage;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -90,20 +91,10 @@ public final class UniversalStageCatalog {
         org.w3c.dom.Element auxiliary) {}
 
     void scan(Path directory) throws Exception {
-      var files = new ArrayList<Path>();
-      try (var stream = Files.walk(directory)) {
-        for (var path : stream.sorted().toList()) {
-          if (Files.isSymbolicLink(path)) {
-            throw new IllegalArgumentException("Symbolic link in Stage tree: " + path);
-          }
-          if (Files.isDirectory(path)) {
-            if (!path.equals(directory)) {
-              directories++;
-            }
-          } else if (path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml")) {
-            files.add(path);
-          }
-        }
+      List<Path> files;
+      try (var walk = Files.find(directory, Integer.MAX_VALUE,
+          (path, attributes) -> includeSource(directory, path, attributes))) {
+        files = walk.sorted().toList();
       }
       if (files.isEmpty()) {
         throw new IllegalArgumentException("Stage directory contains no XML definitions");
@@ -115,6 +106,20 @@ public final class UniversalStageCatalog {
       for (var entry : entries) {
         merge(entry);
       }
+    }
+
+    // The directory walker already retrieved these attributes. Avoid a second pair of file probes.
+    private boolean includeSource(Path root, Path path, BasicFileAttributes attributes) {
+      if (attributes.isSymbolicLink()) {
+        throw new IllegalArgumentException("Symbolic link in Stage tree: " + path);
+      }
+      if (!attributes.isDirectory()) {
+        return path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml");
+      }
+      if (!path.equals(root)) {
+        directories++;
+      }
+      return false;
     }
 
     private static StageFile readFile(Path file, Path directory, StageXml xml) {
@@ -130,7 +135,7 @@ public final class UniversalStageCatalog {
           throw new IllegalArgumentException("No stage record");
         }
         var stages = rows.stream().map(row -> StageGraphReader.read(source, row)).toList();
-        // Do not hold a complete DOM until all 568 futures finish.
+        // Do not retain a complete DOM once the stage graphs have been projected.
         return new StageFile(source, parsed.codec(), parsed.digest(), stages, null);
       } catch (Exception failure) {
         throw new IllegalArgumentException("Invalid stage document " + source, failure);
