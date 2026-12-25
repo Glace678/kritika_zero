@@ -29,15 +29,7 @@ public final class StageClearRewardsRegression {
       retryTransientLicense(db);
       retryMissingReceipt(db);
       sql.execute("UPDATE StageInfo SET ClearExp=8");
-      try {
-        // This temporary DB intentionally has no progression table. Gold must not outlive that failure.
-        StageClearRewards.commit(db, 7, "run2", "training", "NORMAL", 2, CLEAR);
-        throw new AssertionError("Unavailable XP storage produced a success");
-      } catch (SQLException expected) {
-        if (expected.getMessage() == null || expected.getMessage().isBlank()) {
-          throw new AssertionError("Storage cause missing", expected);
-        }
-      }
+      assertMissingXpRollsBack(db);
       if (scalar(db, "SELECT gold FROM game_character WHERE id=7") != 121
           || scalar(db, "SELECT count(*) FROM stage_clear_commit") != 3) {
         throw new AssertionError("A failed settlement left gold or a partial receipt");
@@ -46,11 +38,25 @@ public final class StageClearRewardsRegression {
     if (args.length == 1) {
       dailySettlement(java.nio.file.Path.of(args[0]).toRealPath());
     }
-    System.out.println("PASS: credit, duplicate, XP rollback, missing receipt and failed license retry; each award once");
+    System.out.println("PASS: credit, duplicate, XP rollback, missing receipt and failed license retry;"
+        + " each award once");
+  }
+
+  private static void assertMissingXpRollsBack(Connection db) throws Exception {
+    try {
+      // This temporary DB intentionally has no progression table. Gold must not outlive that failure.
+      StageClearRewards.commit(db, 7, "run2", "training", "NORMAL", 2, CLEAR);
+      throw new AssertionError("Unavailable XP storage produced a success");
+    } catch (SQLException expected) {
+      if (expected.getMessage() == null || expected.getMessage().isBlank()) {
+        throw new AssertionError("Storage cause missing", expected);
+      }
+    }
   }
 
   private static void dailySettlement(java.nio.file.Path resources) throws Exception {
     var original = org.jfzr.feature.DailyMissionRules.load(resources);
+    org.jfzr.feature.DailyMissionDayBoundaryRegression.verify(original);
     var nativeRule = original.rules().values().stream()
         .filter(r -> r.event() == org.jfzr.feature.DailyMissionRules.Event.STAGE_CLEAR)
         .findFirst().orElseThrow(() -> new AssertionError("No supported original stage-clear rule"));
@@ -101,14 +107,7 @@ public final class StageClearRewardsRegression {
         installDailyFixture(connection, stage, rule.id(), once);
         sql.execute("CREATE TRIGGER block_daily BEFORE INSERT ON p4_daily_counter"
             + " BEGIN SELECT RAISE(ABORT,'temporary daily storage failure'); END");
-        try {
-          StageClearRewards.commit(connection, 7, "daily_retry", stage, "NORMAL", 2, CLEAR, early);
-          throw new AssertionError("A failed daily write reported a successful clear");
-        } catch (SQLException expected) {
-          if (!expected.getMessage().contains("temporary daily storage failure")) {
-            throw expected;
-          }
-        }
+        assertCounterFailure(connection, stage, early);
         expectTotals(connection, 100, 0);
         if (scalar(connection, "SELECT count(*) FROM character_stage_clear") != 0
             || scalar(connection, "SELECT count(*) FROM p4_daily_evidence") != 0) {
@@ -141,13 +140,26 @@ public final class StageClearRewardsRegression {
     }
   }
 
+  private static void assertCounterFailure(Connection connection, String stage,
+      org.jfzr.feature.DailyMissionService early) throws Exception {
+    try {
+      StageClearRewards.commit(connection, 7, "daily_retry", stage, "NORMAL", 2, CLEAR, early);
+      throw new AssertionError("A failed daily write reported a successful clear");
+    } catch (SQLException expected) {
+      if (!expected.getMessage().contains("temporary daily storage failure")) {
+        throw expected;
+      }
+    }
+  }
+
   private static org.jfzr.feature.DailyMissionService dailyService(org.jfzr.data.Database db,
       org.jfzr.feature.DailyMissionRules rules, String instant) {
     return new org.jfzr.feature.DailyMissionService(db, rules,
         java.time.Clock.fixed(java.time.Instant.parse(instant), java.time.ZoneOffset.UTC));
   }
 
-  private static void installDailyFixture(Connection db, String stage, String mission, boolean once) throws SQLException {
+  private static void installDailyFixture(Connection db, String stage, String mission, boolean once)
+      throws SQLException {
     try (var sql = db.createStatement()) {
       sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER)");
       sql.execute("INSERT INTO game_character VALUES(7,100)");

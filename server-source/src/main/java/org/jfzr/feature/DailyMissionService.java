@@ -8,9 +8,11 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -35,7 +37,11 @@ public final class DailyMissionService {
   }
 
   public LocalDate currentDay() {
-    return clock.instant().atZone(SERVER_ZONE).minusHours(6).toLocalDate();
+    return businessDay(clock.instant());
+  }
+
+  private static LocalDate businessDay(Instant time) {
+    return time.atZone(SERVER_ZONE).minusHours(6).toLocalDate();
   }
 
   public record Claimed(
@@ -65,8 +71,8 @@ public final class DailyMissionService {
       findP.setString(3, period);
       try (var rows = findP.executeQuery()) {
         while (rows.next()) {
-          remaining.computeIfPresent(
-              rows.getString(1), (ignored, needed) -> Math.max(0, needed - rowsInt(rows)));
+          int actual = rows.getInt(2);
+          remaining.computeIfPresent(rows.getString(1), (ignored, needed) -> Math.max(0, needed - actual));
         }
       }
     }
@@ -79,12 +85,13 @@ public final class DailyMissionService {
       throw new IllegalArgumentException("Too many daily missions");
     }
 
-    var day = currentDay();
     var accepted = new ArrayList<State>();
     try (var connection = db.open();
         var txn = new WriteTxn(connection)) {
+      var now = clock.instant();
+      var day = businessDay(now);
       int level = level(connection, owner);
-      for (String id : requests) {
+      for (String id : new LinkedHashSet<>(requests)) {
         if (!isOnce(id)) {
           continue;
         }
@@ -112,30 +119,24 @@ public final class DailyMissionService {
             owner,
             rule.id(),
             period,
-            clock.instant().getEpochSecond());
+            now.getEpochSecond());
         var remaining = remainingTargets(connection, owner, id, period, rule);
-        accepted.add(
-            new State(id, complete(connection, owner, rule, period, level), Map.copyOf(remaining)));
+        boolean completable = rule.event() == null
+            ? withinCompletionLevel(rule, level) : remaining.containsValue(0);
+        accepted.add(new State(id, completable, Map.copyOf(remaining)));
       }
       txn.commit();
     }
     return List.copyOf(accepted);
   }
 
-  private static int rowsInt(java.sql.ResultSet row) {
-    try {
-      return row.getInt(2);
-    } catch (SQLException error) {
-      throw new IllegalStateException("Unreadable daily mission counter", error);
-    }
-  }
-
   public boolean accept(long owner, String id) throws SQLException {
     requireEnabled();
     var rule = requireRule(id);
-    var day = currentDay();
     try (var connection = db.open();
         var txn = new WriteTxn(connection)) {
+      var now = clock.instant();
+      var day = businessDay(now);
       int level = level(connection, owner);
       if (level < rule.minLevel()
           || level > rule.maxLevel()
@@ -156,7 +157,7 @@ public final class DailyMissionService {
               owner,
               rule.id(),
               key(day, rule),
-              clock.instant().getEpochSecond());
+              now.getEpochSecond());
       txn.commit();
       return result == 1;
     }
@@ -223,9 +224,10 @@ public final class DailyMissionService {
   public Claimed claim(long owner, String id) throws Exception {
     requireEnabled();
     var rule = requireRule(id);
-    String period = key(currentDay(), rule);
     try (var connection = db.open();
         var txn = new WriteTxn(connection)) {
+      var now = clock.instant();
+      String period = key(businessDay(now), rule);
       int level = level(connection, owner);
       if (isClaimed(connection, owner, id, period)) {
         txn.commit();
@@ -252,7 +254,7 @@ public final class DailyMissionService {
               UPDATE p4_daily_mission SET claimed_at=?,points=? WHERE owner=? AND mission=? AND period=?
               AND claimed_at IS NULL
               """,
-              clock.instant().getEpochSecond(),
+              now.getEpochSecond(),
               reward.points(),
               owner,
               id,
@@ -265,31 +267,19 @@ public final class DailyMissionService {
     }
   }
 
+  private static boolean withinCompletionLevel(DailyMissionRules.Rule rule, int level) {
+    return level >= rule.completeLevel() && level <= rule.completeMaxLevel();
+  }
+
   private boolean complete(
       Connection connection, long owner, DailyMissionRules.Rule rule, String key, int level)
       throws SQLException {
     if (rule.event() == null) {
-      return level >= rule.completeLevel() && level <= rule.completeMaxLevel();
+      return withinCompletionLevel(rule, level);
     }
 
-    try (var findP =
-        connection.prepareStatement(
-            """
-            SELECT target,count FROM p4_daily_counter WHERE owner=? AND mission=? AND period=?
-            """)) {
-      findP.setLong(1, owner);
-      findP.setString(2, rule.id());
-      findP.setString(3, key);
-      try (var rows = findP.executeQuery()) {
-        while (rows.next()) {
-          Integer need = rule.targets().get(rows.getString(1));
-          if (need != null && rows.getInt(2) >= need) {
-            return true;
-          }
-        }
-        return false;
-      }
-    }
+    // Stage alternatives are OR in the registered XML, not an all-targets requirement.
+    return remainingTargets(connection, owner, rule.id(), key, rule).containsValue(0);
   }
 
   private static long wallet(Connection connection, long owner, int gain) throws SQLException {
