@@ -51,6 +51,7 @@ public final class PhaseDEconomyRegression {
         System.out.println("PASS ordinary SQLite auction escrow checks=" + checks);
         return;
       }
+      org.jfzr.feature.TradeCurrencyOfferRegression.run(db);
       testTradeLifecycleAndSecurity(db);
       testTradeConcurrentAndCrashRecovery(db);
       testCrossPlayerMailAndFullBagRollback(db);
@@ -61,6 +62,7 @@ public final class PhaseDEconomyRegression {
   }
 
   private static void standaloneTrade(Database db) throws Exception {
+    org.jfzr.feature.TradeCurrencyOfferRegression.run(db);
     var service = new TradeTransactionService(db);
     var open = service.beginTrade(1L, "Bob");
     String tradeId = open.tradeId();

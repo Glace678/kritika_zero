@@ -45,7 +45,8 @@ public final class TradeTransactionService {
           "CREATE TABLE IF NOT EXISTS trade_sessions ("
               + "trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL,"
               + "partner_id INTEGER NOT NULL DEFAULT 0, target_name TEXT NOT NULL,"
-              + "status TEXT NOT NULL CHECK(status IN ('PENDING','OPEN','FIRST_CONFIRMED','COMMITTED','ROLLED_BACK')),"
+              + "status TEXT NOT NULL CHECK(status IN "
+              + "('PENDING','OPEN','FIRST_CONFIRMED','COMMITTED','ROLLED_BACK')),"
               + "first_confirmer_id INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0,"
               + "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
       stmt.execute(
@@ -186,19 +187,38 @@ public final class TradeTransactionService {
         connection -> {
           ensureSchema(connection);
           requireOpenParticipant(connection, ownerId, tradeId);
-          long previous = readEscrowCurrency(connection, tradeId, ownerId, normalized);
-          long delta = Math.subtractExact(amount, previous);
-          String col = "GOLD".equals(normalized) ? "gold" : "dia";
-          TradeModels.adjustCharacterCurrency(connection, ownerId, col, -delta);
-          EconomyTransaction.change(
-              connection,
-              "INSERT INTO trade_escrow_currency(trade_id,owner_id,asset,amount,state) "
-                  + "VALUES(?,?,?,?,'HELD') ON CONFLICT(trade_id,owner_id,asset) "
-                  + "DO UPDATE SET amount=excluded.amount,state='HELD'",
-              tradeId, ownerId, normalized, amount);
+          var held = holdCurrency(connection, ownerId, tradeId, normalized, amount);
           bumpVersion(connection, tradeId);
-          return new TradeCurrency(tradeId, ownerId, normalized, amount, "HELD");
+          return held;
         });
+  }
+
+  /** One player offer edits both boxes. Neither wallet nor escrow may publish half of it. */
+  public void putCurrencyOffer(long ownerId, String tradeId, long gold, long dia) throws Exception {
+    if (ownerId <= 0L || tradeId == null || tradeId.isBlank() || gold < 0L || dia < 0L) {
+      throw new IllegalArgumentException("Invalid trade offer");
+    }
+    TradeModels.runImmediate(db, connection -> {
+      ensureSchema(connection);
+      requireOpenParticipant(connection, ownerId, tradeId);
+      holdCurrency(connection, ownerId, tradeId, "GOLD", gold);
+      holdCurrency(connection, ownerId, tradeId, "DIA", dia);
+      bumpVersion(connection, tradeId);
+      return null;
+    });
+  }
+
+  private static TradeCurrency holdCurrency(
+      Connection connection, long owner, String tradeId, String asset, long amount) throws SQLException {
+    long previous = readEscrowCurrency(connection, tradeId, owner, asset);
+    String column = "GOLD".equals(asset) ? "gold" : "dia";
+    TradeModels.adjustCharacterCurrency(connection, owner, column, previous - amount);
+    EconomyTransaction.change(connection,
+        "INSERT INTO trade_escrow_currency(trade_id,owner_id,asset,amount,state) "
+            + "VALUES(?,?,?,?,'HELD') ON CONFLICT(trade_id,owner_id,asset) "
+            + "DO UPDATE SET amount=excluded.amount,state='HELD'",
+        tradeId, owner, asset, amount);
+    return new TradeCurrency(tradeId, owner, asset, amount, "HELD");
   }
 
   public TradeSession firstConfirm(long actorId, String tradeId) throws Exception {

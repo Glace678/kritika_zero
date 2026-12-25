@@ -9,7 +9,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -223,7 +222,8 @@ public final class PvpMatchService {
       }
       return new QueueMatchResult(false, 0, 0, "QUEUED");
     }
-    int roomSerial = PvpMatchStore.insertRoom(conn, "Match-" + oppId + "-" + characterId, oppId, mode, "1V1", "Arena01", 2, 3, true, now);
+    int roomSerial = PvpMatchStore.insertRoom(conn, "Match-" + oppId + "-" + characterId,
+        oppId, mode, "1V1", "Arena01", 2, 3, true, now);
     PvpMatchStore.upsertRoomMember(conn, roomSerial, oppId, oppName, 1, 0, true);
     PvpMatchStore.upsertRoomMember(conn, roomSerial, characterId, playerName, 2, 0, true);
     try (PreparedStatement del = conn.prepareStatement("DELETE FROM pvp_match_queue WHERE character_id IN (?,?)")) {
@@ -249,7 +249,8 @@ public final class PvpMatchService {
       ensureSchema(conn);
       long now = System.currentTimeMillis();
       PvpMatchStore.ensurePlayerRating(conn, hostId, hostName, now);
-      int roomSerial = PvpMatchStore.insertRoom(conn, safeName, hostId, safeType, safeType, safeMap, cap, targetScore, isRanked, now);
+      int roomSerial = PvpMatchStore.insertRoom(conn, safeName, hostId, safeType, safeType,
+          safeMap, cap, targetScore, isRanked, now);
       PvpMatchStore.upsertRoomMember(conn, roomSerial, hostId, hostName == null ? "" : hostName, 1, 0, false);
       return roomSerial;
     });
@@ -268,7 +269,8 @@ public final class PvpMatchService {
         return false;
       }
       int slot = PvpMatchStore.countRoomMembers(conn, roomSerial);
-      PvpMatchStore.upsertRoomMember(conn, roomSerial, characterId, playerName == null ? "" : playerName, safeTeam, slot, false);
+      PvpMatchStore.upsertRoomMember(conn, roomSerial, characterId,
+          playerName == null ? "" : playerName, safeTeam, slot, false);
       return true;
     });
   }
@@ -297,8 +299,10 @@ public final class PvpMatchService {
     PracticeRating lNew = lOld.period(List.of(new PracticeRating.Game(wOld, lRes)));
     int wAfter = (int) Math.round(wNew.points());
     int lAfter = (int) Math.round(lNew.points());
-    PvpMatchStore.applyRatingUpdate(conn, winnerId, wNew, wAfter, draw ? 0 : 1, 0, draw ? 1 : 0, now);
-    PvpMatchStore.applyRatingUpdate(conn, loserId, lNew, lAfter, 0, draw ? 0 : 1, draw ? 1 : 0, now);
+    int decisive = draw ? 0 : 1;
+    int tied = 1 - decisive;
+    PvpMatchStore.applyRatingUpdate(conn, winnerId, wNew, wAfter, decisive, 0, tied, now);
+    PvpMatchStore.applyRatingUpdate(conn, loserId, lNew, lAfter, 0, decisive, tied, now);
     long matchId = PvpMatchStore.insertMatchHistory(conn, roomSerial, winnerId, loserId, draw,
         (int) Math.round(wOld.points()), wAfter, (int) Math.round(lOld.points()), lAfter, now);
     PvpMatchStore.markRoomSettled(conn, roomSerial, now);
@@ -364,21 +368,17 @@ public final class PvpMatchService {
       if (!hasTable(conn, "pvp_player_rating")) {
         return List.of();
       }
-      List<PvpRankRow> rows = new ArrayList<>();
       String sql = "SELECT character_id, player_name, rating, wins, losses, draws, streak, tier "
           + "FROM pvp_player_rating ORDER BY rating DESC, wins DESC, character_id ASC LIMIT ?";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, Math.min(200, limit));
-        try (ResultSet rs = ps.executeQuery()) {
-          int rank = 1;
-          while (rs.next()) {
-            int rating = rs.getInt(3);
-            rows.add(new PvpRankRow(rank++, rs.getInt(1), rs.getString(2), rating,
-                rs.getInt(4), rs.getInt(5), rs.getInt(6), rs.getInt(7), rs.getString(8), gradeForRating(rating)));
-          }
-        }
+        return OrderedResults.read(ps, (row, rank) -> {
+          int rating = row.getInt(3);
+          return new PvpRankRow(rank, row.getInt(1), row.getString(2), rating,
+              row.getInt(4), row.getInt(5), row.getInt(6), row.getInt(7),
+              row.getString(8), gradeForRating(rating));
+        });
       }
-      return rows;
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to load PvP leaderboard", failure);
     }
@@ -405,7 +405,6 @@ public final class PvpMatchService {
       if (!hasTable(conn, "pvp_match_history")) {
         return List.of();
       }
-      List<MatchHistoryRow> rows = new ArrayList<>();
       String sql = "SELECT match_id,room_serial,season_id,mode,winner_id,loser_id,is_draw,"
           + "winner_rating_before,winner_rating_after,loser_rating_before,loser_rating_after,settled_at "
           + "FROM pvp_match_history WHERE winner_id=? OR loser_id=? ORDER BY match_id DESC LIMIT ?";
@@ -413,15 +412,11 @@ public final class PvpMatchService {
         ps.setInt(1, characterId);
         ps.setInt(2, characterId);
         ps.setInt(3, Math.min(100, limit));
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            rows.add(new MatchHistoryRow(rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getString(4),
-                rs.getInt(5), rs.getInt(6), rs.getInt(7) != 0, rs.getInt(8), rs.getInt(9),
-                rs.getInt(10), rs.getInt(11), rs.getLong(12)));
-          }
-        }
+        return OrderedResults.read(ps, (row, ordinal) -> new MatchHistoryRow(
+            row.getLong(1), row.getInt(2), row.getInt(3), row.getString(4),
+            row.getInt(5), row.getInt(6), row.getInt(7) != 0, row.getInt(8), row.getInt(9),
+            row.getInt(10), row.getInt(11), row.getLong(12)));
       }
-      return rows;
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to load PvP match history", failure);
     }

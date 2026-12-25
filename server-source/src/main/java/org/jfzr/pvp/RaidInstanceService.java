@@ -130,7 +130,8 @@ public final class RaidInstanceService {
         return false;
       }
       int lvl = RaidInstanceStore.loadMemberLevel(conn, characterId);
-      RaidInstanceStore.insertMember(conn, raidSerial, characterId, accountId, playerName, classType, lvl, System.currentTimeMillis());
+      RaidInstanceStore.insertMember(conn, raidSerial, characterId, accountId,
+          playerName, classType, lvl, System.currentTimeMillis());
       return true;
     });
   }
@@ -213,7 +214,8 @@ public final class RaidInstanceService {
     if (dao == null || raidSerial <= 0 || goldPool < 0L || diaPool < 0L) {
       throw new BusinessRejectionException("Invalid raid clear parameters");
     }
-    return dao.runAtomic(true, conn -> completeClearAtomic(conn, raidSerial, weekKey, goldPool, diaPool, bossItemId));
+    return dao.runAtomic(true,
+        conn -> completeClearAtomic(conn, raidSerial, weekKey, goldPool, diaPool, bossItemId));
   }
 
   private static RaidClearOutcome completeClearAtomic(
@@ -285,20 +287,15 @@ public final class RaidInstanceService {
       if (!hasRaidTable(conn)) {
         return List.of();
       }
-      List<RaidSummary> list = new ArrayList<>();
       String sql = "SELECT r.raid_serial, r.title, r.region_id, r.leader_id, r.state, "
           + "r.current_phase, r.max_phases, (SELECT COUNT(*) FROM raid_member m WHERE m.raid_serial=r.raid_serial) "
           + "FROM raid_instance r WHERE r.state NOT IN ('DISBANDED') ORDER BY r.raid_serial DESC LIMIT ?";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, Math.min(100, limit));
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            list.add(new RaidSummary(rs.getInt(1), rs.getString(2), rs.getString(3),
-                rs.getInt(4), rs.getString(5), rs.getInt(6), rs.getInt(7), rs.getInt(8)));
-          }
-        }
+        return OrderedResults.read(ps, (row, ordinal) -> new RaidSummary(
+            row.getInt(1), row.getString(2), row.getString(3), row.getInt(4),
+            row.getString(5), row.getInt(6), row.getInt(7), row.getInt(8)));
       }
-      return list;
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to list raids", failure);
     }
@@ -380,12 +377,8 @@ public final class RaidInstanceService {
       overrides.put("Result", nextPhase > 0 ? 0 : 1);
       return;
     }
-    if (op == OP_LEAVE_RAID && active > 0) {
-      dao.runAtomic(true, conn -> { RaidInstanceStore.ensureSchema(conn); RaidInstanceStore.removeMember(conn, active, characterId); return null; });
-    } else if (op == OP_CHANGE_READY && active > 0) {
-      dao.runAtomic(true, conn -> { RaidInstanceStore.ensureSchema(conn); RaidInstanceStore.updateMemberFlag(conn, "is_ready", active, characterId, true); return null; });
-    } else if ((op == OP_JOIN_WAITING || op == OP_LEAVE_WAITING) && active > 0) {
-      dao.runAtomic(true, conn -> { RaidInstanceStore.ensureSchema(conn); RaidInstanceStore.updateMemberFlag(conn, "in_waiting_village", active, characterId, op == OP_JOIN_WAITING); return null; });
+    if (active > 0) {
+      applyMemberEdit(dao, active, characterId, op);
     }
     overrides.put("RaidSerial", active);
     overrides.put("ConditionResult", 0);
@@ -393,6 +386,22 @@ public final class RaidInstanceService {
     overrides.put("OidPlayer", (long) Math.max(0, characterId));
     overrides.put("OidAccount", accountId);
     overrides.put("Result", 0);
+  }
+
+  private static void applyMemberEdit(P12WaveStateDao dao, int active, int characterId, int op) {
+    if (op != OP_LEAVE_RAID && op != OP_CHANGE_READY && op != OP_JOIN_WAITING && op != OP_LEAVE_WAITING) {
+      return;
+    }
+    dao.runAtomic(true, conn -> {
+      RaidInstanceStore.ensureSchema(conn);
+      switch (op) {
+        case OP_LEAVE_RAID -> RaidInstanceStore.removeMember(conn, active, characterId);
+        case OP_CHANGE_READY -> RaidInstanceStore.updateMemberFlag(conn, "is_ready", active, characterId, true);
+        default -> RaidInstanceStore.updateMemberFlag(conn, "in_waiting_village", active,
+            characterId, op == OP_JOIN_WAITING);
+      }
+      return null;
+    });
   }
 
   private static int findActiveRaidSafe(P12WaveStateDao dao, int characterId) {

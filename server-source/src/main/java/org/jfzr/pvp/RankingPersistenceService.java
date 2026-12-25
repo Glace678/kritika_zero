@@ -6,10 +6,8 @@ package org.jfzr.pvp;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -116,7 +114,9 @@ public final class RankingPersistenceService {
           + "VALUES(?,?,?,?,?,?,?,?,?,'CURRENT',?) ON CONFLICT(character_id,stage_group_id,season_key) DO UPDATE SET "
           + "player_name=excluded.player_name, level=excluded.level, guild_name=excluded.guild_name, "
           + "dps=MAX(rank_dps_record.dps, excluded.dps), "
-          + "clear_time_ms=CASE WHEN excluded.clear_time_ms>0 AND (rank_dps_record.clear_time_ms=0 OR excluded.clear_time_ms<rank_dps_record.clear_time_ms) THEN excluded.clear_time_ms ELSE rank_dps_record.clear_time_ms END, "
+          + "clear_time_ms=CASE WHEN excluded.clear_time_ms>0 AND (rank_dps_record.clear_time_ms=0 "
+          + "OR excluded.clear_time_ms<rank_dps_record.clear_time_ms) THEN excluded.clear_time_ms "
+          + "ELSE rank_dps_record.clear_time_ms END, "
           + "is_overcome=excluded.is_overcome, updated_at=excluded.updated_at";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, characterId);
@@ -172,7 +172,6 @@ public final class RankingPersistenceService {
       if (!PvpMatchService.hasTable(conn, "rank_dps_record")) {
         return List.of();
       }
-      List<DpsRankEntry> list = new ArrayList<>();
       String sql = "SELECT character_id,player_name,class_type,level,stage_group_id,guild_name,"
           + "dps,clear_time_ms,is_overcome FROM rank_dps_record WHERE stage_group_id=? "
           + "ORDER BY dps DESC, CASE WHEN clear_time_ms>0 THEN clear_time_ms ELSE 999999999 END ASC, "
@@ -180,16 +179,10 @@ public final class RankingPersistenceService {
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setString(1, stage);
         ps.setInt(2, Math.min(100, limit));
-        try (ResultSet rs = ps.executeQuery()) {
-          int rank = 1;
-          while (rs.next()) {
-            list.add(new DpsRankEntry(rank++, rs.getInt(1), rs.getString(2), rs.getInt(3),
-                rs.getInt(4), rs.getString(5), rs.getString(6), rs.getLong(7),
-                rs.getLong(8), rs.getInt(9) != 0));
-          }
-        }
+        return OrderedResults.read(ps, (row, rank) -> new DpsRankEntry(rank,
+            row.getInt(1), row.getString(2), row.getInt(3), row.getInt(4), row.getString(5),
+            row.getString(6), row.getLong(7), row.getLong(8), row.getInt(9) != 0));
       }
-      return list;
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query DPS leaderboard", failure);
     }
@@ -203,20 +196,13 @@ public final class RankingPersistenceService {
       if (!PvpMatchService.hasTable(conn, "rank_combat_power")) {
         return List.of();
       }
-      List<CombatPowerEntry> list = new ArrayList<>();
       String sql = "SELECT character_id,player_name,class_type,level,guild_name,combat_power "
           + "FROM rank_combat_power ORDER BY combat_power DESC, level DESC, character_id ASC LIMIT ?";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, Math.min(100, limit));
-        try (ResultSet rs = ps.executeQuery()) {
-          int rank = 1;
-          while (rs.next()) {
-            list.add(new CombatPowerEntry(rank++, rs.getInt(1), rs.getString(2), rs.getInt(3),
-                rs.getInt(4), rs.getString(5), rs.getLong(6)));
-          }
-        }
+        return OrderedResults.read(ps, (row, rank) -> new CombatPowerEntry(rank,
+            row.getInt(1), row.getString(2), row.getInt(3), row.getInt(4), row.getString(5), row.getLong(6)));
       }
-      return list;
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query combat power leaderboard", failure);
     }
@@ -233,18 +219,11 @@ public final class RankingPersistenceService {
       boolean hasComp = PvpMatchService.hasTable(conn, "p12_guild_competition");
       boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
       String sql = buildGuildRankSql(hasComp, hasMembers);
-      List<GuildRankEntry> list = new ArrayList<>();
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, Math.min(100, limit));
-        try (ResultSet rs = ps.executeQuery()) {
-          int rank = 1;
-          while (rs.next()) {
-            list.add(new GuildRankEntry(rank++, rs.getInt(1), rs.getString(2), rs.getInt(3),
-                rs.getString(4), rs.getLong(5), rs.getInt(6)));
-          }
-        }
+        return OrderedResults.read(ps, (row, rank) -> new GuildRankEntry(rank,
+            row.getInt(1), row.getString(2), row.getInt(3), row.getString(4), row.getLong(5), row.getInt(6)));
       }
-      return list;
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query guild leaderboard", failure);
     }

@@ -157,18 +157,13 @@ public final class P12SocialService {
       TradeOfferEdits.handleTradeBegin(stateDao, partyId, actorName, packet.body(), overrides);
       return;
     }
-    if (live && TradeEscrowBook.currentTrade(partyId) == null
-        && (opcode != OP_TRADE_ANSWER || !PENDING_BY_TARGET.containsKey(actorName))) {
-      overrides.put("Result", 1);
-      return;
-    }
     String tradeId = TradeEscrowBook.resolveTradeIdForSession(stateDao, partyId, actorName);
     if (opcode == OP_TRADE_ANSWER) {
       TradeOfferEdits.handleTradeAnswer(stateDao, tradeId, packet.body());
       return;
     }
     if (opcode == OP_TRADE_PUT_ITEM) {
-      boolean strict = live || P12StockSaveBridge.hasStockOwner(stateDao, partyId);
+      boolean strict = P12StockSaveBridge.hasStockOwner(stateDao, partyId);
       handleTradePutItem(stateDao, partyId, tradeId, packet.body(), strict, overrides);
       return;
     }
@@ -176,7 +171,7 @@ public final class P12SocialService {
       TradeOfferEdits.handleTradePutGold(stateDao, partyId, tradeId, packet.body(), overrides);
       return;
     }
-    boolean strict = live || P12StockSaveBridge.hasStockOwner(stateDao, partyId);
+    boolean strict = P12StockSaveBridge.hasStockOwner(stateDao, partyId);
     TradeSettlements.handleTradeConfirmOrCancel(stateDao, actorName, tradeId, opcode, partyId, strict, overrides);
   }
 
@@ -187,7 +182,8 @@ public final class P12SocialService {
     return new org.jfzr.economy.TradeTransactionService(db);
   }
 
-  private static void delegateLiveTrade(P12WaveStateDao stateDao, int characterId, String actorName,
+  // Normal currency/item business starts after the transport decoded its request.
+  static void delegateLiveTrade(P12WaveStateDao stateDao, int characterId, String actorName,
       int opcode, byte[] body, Map<String, Object> overrides) {
     var service = tradeService(stateDao.database());
     try {
@@ -231,8 +227,7 @@ public final class P12SocialService {
     if (opcode == OP_TRADE_PUT_GOLD) {
       long gold = body != null && body.length >= 4 ? new PacketReader(body).u32() : 0L;
       long dia = readSecondU32(body);
-      service.putCurrency(characterId, tradeId, "GOLD", gold);
-      service.putCurrency(characterId, tradeId, "DIA", dia);
+      service.putCurrencyOffer(characterId, tradeId, gold, dia);
       overrides.put("Gold", (int) gold);
       overrides.put("Dia", (int) dia);
       return;
