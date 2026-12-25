@@ -27,6 +27,7 @@ public final class PhaseBSdbDropRegression {
     verifySdbImporterMetadataAndNormalization(tempDir);
     verifyStageSettlementCategories(tempDir);
     verifyMonsterDropPolicies(tempDir);
+    org.jfzr.game.GroundDropFramesRegression.run(tempDir);
     verifyRealStaticDbCategories(tempDir);
     System.out.println("PASS: PhaseBSdbDropRegression all checks passed");
   }

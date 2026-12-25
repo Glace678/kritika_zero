@@ -8,18 +8,12 @@ package org.jfzr.game;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.util.List;
-import java.util.Map;
-import java.util.TreeMap;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.MonsterLootDao;
 import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.FeatureDb;
-import org.jfzr.protocol.EquipmentCodec;
 import org.jfzr.protocol.GroundLootCodec;
-import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.LootPositionCodec;
 import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.Packet;
@@ -28,11 +22,13 @@ import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.protocol.QuestCodec;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.SdbSectorReader;
-import org.jfzr.protocol.StageSettlementCodec;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class MonsterLootSync {
+  private static final Logger log = LoggerFactory.getLogger(MonsterLootSync.class);
+
   private MonsterLootSync() {}
 
   public static void notePosition(Session clientSession, Packet packet) {
@@ -47,8 +43,7 @@ public final class MonsterLootSync {
           }
         }
       } catch (IllegalArgumentException illegalArgumentException) {
-        LoggerFactory.getLogger(MonsterLootSync.class)
-            .warn(
+        log.warn(
                 "[loot-position] Ignored invalid native report op={} length={}: {}",
                 new Object[] {
                   Integer.toHexString(packet.opcode()),
@@ -70,33 +65,30 @@ public final class MonsterLootSync {
           notePopLootPosition(gameContext, clientSession, packet);
         }
       } catch (Exception failure) {
-        LoggerFactory.getLogger(MonsterLootSync.class)
-            .warn("[loot] Missing actor geometry serial/scene: {}", failure.toString());
+        log.warn("[loot] Missing actor geometry serial/scene: {}", failure.toString());
       }
     }
   }
 
   public static void drain(GameContext gameContext, Session clientSession) {
-    List entries = clientSession.takeLootDeaths();
-    if (!clientSession.villageEntry()
-        && clientSession.characterId() > 0
-        && clientSession.dungeonRunId() != null) {
-      MonsterLootDao monsterLootDao = new MonsterLootDao(gameContext.database());
-
-      for (int number : (java.lang.Iterable<Integer>) (java.lang.Iterable<?>) (entries)) {
-        String questNpcId = clientSession.questNpcId(number);
-        if (NpcClassifier.kindOf(questNpcId) == NpcClassifier.Kind.HOSTILE
-            && !clientSession.isTrialMentor(number)) {
-          float[] floatArray = clientSession.lootPosition(number);
-          if (floatArray == null) {
-            LoggerFactory.getLogger(MonsterLootSync.class)
-                .warn("[loot] No verified position for dead actor {} {}", number, questNpcId);
-          } else {
-            publishLootDeath(
-                gameContext, clientSession, monsterLootDao, number, questNpcId, floatArray);
-          }
-        }
+    List<Integer> deaths = clientSession.takeLootDeaths();
+    if (deaths.isEmpty() || clientSession.villageEntry()
+        || clientSession.characterId() <= 0 || clientSession.dungeonRunId() == null) {
+      return;
+    }
+    MonsterLootDao loot = new MonsterLootDao(gameContext.database());
+    for (int serial : deaths) {
+      String npc = clientSession.questNpcId(serial);
+      if (NpcClassifier.kindOf(npc) != NpcClassifier.Kind.HOSTILE
+          || clientSession.isTrialMentor(serial)) {
+        continue;
       }
+      float[] position = clientSession.lootPosition(serial);
+      if (position == null) {
+        log.warn("[loot] No verified position for dead actor {} {}", serial, npc);
+        continue;
+      }
+      publishLootDeath(gameContext, clientSession, loot, serial, npc, position);
     }
   }
 
@@ -185,8 +177,7 @@ public final class MonsterLootSync {
               floatArray[1],
               floatArray[2]);
       emit(gameContext, clientSession, currentEntries);
-      LoggerFactory.getLogger(MonsterLootSync.class)
-          .info(
+      log.info(
               "[loot] CN death run={} sector={} npc={} serial={} drops={}",
               new Object[] {
                 clientSession.dungeonRunId(),
@@ -196,8 +187,7 @@ public final class MonsterLootSync {
                 currentEntries.size()
               });
     } catch (Exception failure) {
-      LoggerFactory.getLogger(MonsterLootSync.class)
-          .error(
+      log.error(
               "[loot] CN drop configuration failed stage={} npc={}",
               new Object[] {clientSession.currentStage(), questNpcId, failure});
       gameContext.sendPacket(
@@ -205,38 +195,23 @@ public final class MonsterLootSync {
     }
   }
 
-  public static void restore(GameContext gameContext, Session clientSession) {
-    if (clientSession.characterId() > 0
-        && !clientSession.villageEntry()
-        && clientSession.dungeonRunId() != null) {
-      emit(
-          gameContext,
-          clientSession,
-          new MonsterLootDao(gameContext.database())
-              .ground(
-                  (long) clientSession.characterId(),
-                  clientSession.dungeonRunId(),
-                  clientSession.combatSector()));
+  public static void restore(GameContext context, Session session) {
+    if (session.characterId() <= 0 || session.villageEntry() || session.dungeonRunId() == null) {
+      return;
     }
+    var loot = new MonsterLootDao(context.database());
+    emit(context, session,
+        loot.ground((long) session.characterId(), session.dungeonRunId(), session.combatSector()));
   }
 
-  private static void emit(
-      GameContext gameContext, Session clientSession, List<MonsterLootDao.Ground> groundList) {
-    List<MonsterLootDao.Ground> currentGroundList =
-        groundList.stream()
-            .filter(inputGround -> !clientSession.lootActorSent(inputGround.serial()))
-            .toList();
-    if (!currentGroundList.isEmpty()) {
-      gameContext.sendPacket(
-          clientSession,
-          new Packet(
-              30112,
-              GroundLootCodec.drops(
-                  currentGroundList.stream()
-                      .map(localGround -> wire(gameContext, clientSession, localGround))
-                      .toList())));
-      currentGroundList.forEach(ground2 -> clientSession.markLootActorSent(ground2.serial()));
+  private static void emit(GameContext context, Session session, List<MonsterLootDao.Ground> ground) {
+    var unsent = ground.stream().filter(drop -> !session.lootActorSent(drop.serial())).toList();
+    if (unsent.isEmpty()) {
+      return;
     }
+    byte[] payload = GroundDropFrames.encode(context.database(), session.playerSerial(), unsent);
+    context.sendPacket(session, new Packet(GroundLootCodec.DROP, payload));
+    unsent.forEach(drop -> session.markLootActorSent(drop.serial()));
   }
 
   public static void pickup(GameContext gameContext, QuestSync quests, Session clientSession, byte[] payload) {
@@ -285,63 +260,13 @@ public final class MonsterLootSync {
           quests.publishCommittedQuestChanges(clientSession, owner, claim.changedQuests());
         }
 
-        LoggerFactory.getLogger(MonsterLootSync.class)
-            .info(
+        log.info(
                 "[loot] pickup character={} serial={} result={} replay={}",
                 new Object[] {clientSession.characterId(), number, claim.result(), claim.replay()});
       }
     } else {
       gameContext.sendPacket(clientSession, new Packet(51373, GroundLootCodec.result(number, 2)));
     }
-  }
-
-  private static GroundLootCodec.Drop wire(
-      GameContext gameContext, Session clientSession, MonsterLootDao.Ground inputGround) {
-    MonsterLootDao.Item currentItem = inputGround.item();
-    TreeMap sortedLookup = new TreeMap();
-    currentItem
-        .status()
-        .forEach((wireKey, doubleValue) -> sortedLookup.put(wireKey, doubleValue.floatValue()));
-    float amount = 0.0F;
-
-    try (Connection connection = gameContext.database().open();
-        PreparedStatement findItemInfo =
-            connection.prepareStatement(
-                "SELECT EquipInfo_MaxDurability FROM ItemInfo WHERE Id=? ORDER BY row_id"
-                    + " LIMIT 1"); ) {
-      findItemInfo.setString(1, currentItem.id());
-
-      try (ResultSet rows = findItemInfo.executeQuery()) {
-        if (rows.next()) {
-          amount = rows.getFloat(1);
-        }
-      }
-    } catch (Exception failure) {
-      throw new IllegalStateException("Read ground item durability failed", failure);
-    }
-
-    EquipmentCodec.Weapon weapon =
-        new EquipmentCodec.Weapon(
-            ItemHash.of(currentItem.id()),
-            (long) inputGround.serial(),
-            currentItem.count(),
-            currentItem.grade(),
-            amount,
-            amount,
-            currentItem.enhanceLevel(),
-            sortedLookup,
-            Map.of());
-    return new GroundLootCodec.Drop(
-        inputGround.serial(),
-        inputGround.x(),
-        inputGround.y(),
-        inputGround.z(),
-        0.0F,
-        0.0F,
-        1.0F,
-        clientSession.playerSerial(),
-        inputGround.rank(),
-        StageSettlementCodec.item(weapon, currentItem.gold()));
   }
 
   private static float height(GameContext context, Session session) throws java.sql.SQLException {
