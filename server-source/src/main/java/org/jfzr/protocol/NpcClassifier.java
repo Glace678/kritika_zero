@@ -1,6 +1,6 @@
 /* 【模块职责】识别场景 NPC 类型以及哪些实体应计入清场。
  * 【上游入口与下游输出】GameContext 绑定资源根和数据库；读取 Npc、NamedNpc，并由战斗与经验模块查询。
- * 【线程模型与不变量】有静态缓存；切资源和库须按现有绑定顺序，不可把未知身份随意视作敌人。
+ * 【线程模型与不变量】每次绑定替换同一个目录视图；旧任务不能将旧库的友方身份带到新库。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改分类时跑 RecoveryRegression、ToughnessRegression，核对剧情对象不会计入清场。
  */
 
@@ -24,71 +24,93 @@ import org.slf4j.LoggerFactory;
 
 public final class NpcClassifier {
   private static final Logger log = LoggerFactory.getLogger(NpcClassifier.class);
-  private static volatile String RES_ROOT =
-      org.jfzr.config.ServerConfig.load().effectiveResourceRoot();
-  private static final ConcurrentHashMap<String, NpcClassifier.Kind> CACHE =
-      new ConcurrentHashMap<>();
-  private static volatile Database database;
-  private static final Set<String> QUEST_NPCS = ConcurrentHashMap.newKeySet();
-  private static final Object LOCK = new Object();
-  private static final ConcurrentHashMap<String, List<String>> BASE_POP = new ConcurrentHashMap<>();
+  private static volatile Catalog current;
 
-  public static synchronized void bindResourceRoot(String root) {
-    String normalized = Path.of(root).toAbsolutePath().normalize().toString();
-    if (!normalized.equals(RES_ROOT)) {
-      RES_ROOT = normalized;
-      CACHE.clear();
-      BASE_POP.clear();
-      QUEST_NPCS.clear();
+  private static final class Catalog {
+    final String root;
+    final Database database;
+    final Set<String> questNpcs = ConcurrentHashMap.newKeySet();
+    final ConcurrentHashMap<String, Kind> kinds = new ConcurrentHashMap<>();
+    final ConcurrentHashMap<String, List<String>> sectors;
+
+    Catalog(String root, Database database, Catalog prior) {
+      this.root = Path.of(root).toAbsolutePath().normalize().toString();
+      this.database = database;
+      this.sectors = prior != null && this.root.equals(prior.root) ? prior.sectors : new ConcurrentHashMap<>();
     }
   }
 
   private NpcClassifier() {}
 
-  public static void bindDatabase(Database inputDatabase) {
-    synchronized (LOCK) {
-      database = inputDatabase;
-      CACHE.clear();
+  private static Catalog catalog() {
+    Catalog active = current;
+    return active != null ? active : defaultCatalog();
+  }
+
+  private static synchronized Catalog defaultCatalog() {
+    if (current == null) {
+      current = new Catalog(org.jfzr.config.ServerConfig.load().effectiveResourceRoot(), null, null);
+    }
+    return current;
+  }
+
+  public static synchronized void bindSources(String root, Database database) {
+    current = new Catalog(root, database, current);
+  }
+
+  public static synchronized void bindResourceRoot(String root) {
+    Catalog prior = current;
+    if (prior == null || !Path.of(root).toAbsolutePath().normalize().toString().equals(prior.root)) {
+      current = new Catalog(root, prior == null ? null : prior.database, prior);
     }
   }
 
+  public static synchronized void bindDatabase(Database database) {
+    Catalog prior = catalog();
+    current = new Catalog(prior.root, database, prior);
+  }
+
   public static void markQuestNpcs(Collection<String> values) {
+    register(catalog(), values);
+  }
+
+  public static void markQuestNpcs(Database owner, Collection<String> values) {
+    Catalog active = catalog();
+    if (active.database == owner) {
+      register(active, values);
+    }
+  }
+
+  private static void register(Catalog active, Collection<String> values) {
     if (values == null) {
       return;
     }
     for (String id : values) {
       if (id != null && !id.isBlank()) {
-        QUEST_NPCS.add(id);
-        CACHE.put(id, Kind.FRIENDLY);
+        active.questNpcs.add(id);
       }
     }
-    log.info("[classifier] Registered {} quest NPCs; excluded from clear counts", QUEST_NPCS.size());
+    log.info("[classifier] Registered {} quest NPCs; excluded from clear counts", active.questNpcs.size());
   }
 
-  public static boolean isQuestNpc(String isQuestNpcKey) {
-    return isQuestNpcKey != null && QUEST_NPCS.contains(isQuestNpcKey);
+  public static boolean isQuestNpc(String id) {
+    return id != null && catalog().questNpcs.contains(id);
   }
 
   public static Kind kindOf(String id) {
     if (id == null || id.isEmpty()) {
       return Kind.UNKNOWN;
     }
-    if (isQuestNpc(id)) {
+    Catalog active = catalog();
+    if (active.questNpcs.contains(id)) {
       return Kind.FRIENDLY;
     }
-    Kind known = CACHE.get(id);
-    if (known != null) {
-      return known;
-    }
-    Kind result = classifySource(id);
-    CACHE.put(id, result);
-    return result;
+    return active.kinds.computeIfAbsent(id, name -> classifySource(active, name));
   }
 
-  private static Kind classifySource(String id) {
-    Database source = database;
-    if (source != null) {
-      try (var connection = source.open()) {
+  private static Kind classifySource(Catalog active, String id) {
+    if (active.database != null) {
+      try (var connection = active.database.open()) {
         Kind result = NpcKindSource.fromDatabase(connection, id);
         if (result != null) {
           return result;
@@ -97,7 +119,7 @@ public final class NpcClassifier {
         throw new IllegalStateException("Read configured NPC classification failed for " + id, failure);
       }
     }
-    return NpcKindSource.fromXml(RES_ROOT, id);
+    return NpcKindSource.fromXml(active.root, id);
   }
 
   public static boolean countsForClear(String id) {
@@ -108,17 +130,19 @@ public final class NpcClassifier {
     return kindOf(id).name();
   }
 
-  public static List<String> basePopInfos(String basePopInfosKey) {
-    return basePopInfosKey != null && !basePopInfosKey.isBlank()
-        ? BASE_POP.computeIfAbsent(basePopInfosKey, NpcClassifier::loadBasePop)
-        : List.of();
+  public static List<String> basePopInfos(String sector) {
+    if (sector == null || sector.isBlank()) {
+      return List.of();
+    }
+    Catalog active = catalog();
+    return active.sectors.computeIfAbsent(sector, key -> loadBasePop(active.root, key));
   }
 
-  private static List<String> loadBasePop(String basePopKey) {
+  private static List<String> loadBasePop(String root, String basePopKey) {
     List<String> entries = new ArrayList<>();
-    Path path = Path.of(RES_ROOT, "Common", "Database", "Stage");
+    Path path = Path.of(root, "Common", "Database", "Stage");
     if (!Files.isDirectory(path)) {
-      return entries;
+      return List.of();
     }
     String text = "<Id type=\"wstring\" value=\"" + basePopKey + "\" />";
     try (Stream<Path> stream = Files.walk(path, 3)) {
@@ -138,7 +162,7 @@ public final class NpcClassifier {
     } catch (Exception failure) {
       log.warn("[npc] 加载基础 PopInfos 失败 {}: {}", basePopKey, failure.toString());
     }
-    return entries;
+    return List.copyOf(entries);
   }
 
   private static void appendNpcIdsFromSector(Path currentPath, String text, List<String> entries)

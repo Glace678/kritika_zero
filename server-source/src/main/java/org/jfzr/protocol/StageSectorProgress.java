@@ -107,25 +107,20 @@ final class StageSectorProgress {
       clientSession.combatSector(inputSector);
     }
 
-    if (inputSector != null && !inputSector.isBlank()) {
-      List entries =
-          clientSession == null
-              ? NpcClassifier.basePopInfos(inputSector)
-              : clientSession.baseNpcIds();
-      int hostileCount = 0;
-
-      for (String npcId : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (entries)) {
-        NpcClassifier.Kind kind = NpcClassifier.kindOf(npcId);
-        if (kind == NpcClassifier.Kind.HOSTILE) {
-          hostileCount++;
-        }
-      }
-
-      log.info(
-          "[combat] 已预加载基础 PopInfos：{} 共 {} 条（敌对怪 {} 只）",
-          new Object[] {inputSector, entries.size(), hostileCount});
-      room.roster.flushPendingAlive(clientSession);
+    if (inputSector == null || inputSector.isBlank()) {
+      return;
     }
+    List<String> entries = clientSession == null
+        ? NpcClassifier.basePopInfos(inputSector) : clientSession.baseNpcIds();
+    int hostileCount = 0;
+    for (String id : entries) {
+      if (NpcClassifier.countsForClear(id)) {
+        hostileCount++;
+      }
+    }
+    log.info("[combat] 已预加载基础 PopInfos：{} 共 {} 条（敌对怪 {} 只）",
+        inputSector, entries.size(), hostileCount);
+    room.roster.flushPendingAlive(clientSession);
   }
 
   void setCurrentSectorQuiet(Session clientSession, String inputSector) {
@@ -215,7 +210,8 @@ final class StageSectorProgress {
       return room.towerSession.checkTowerClear(clientSession, livingCount, classifiedCount);
     }
     if (clientSession != null && clientSession.stageRoom().waves().needsClearCheck(clientSession)
-        && clientSession.stageRoom().waves().blocksClear(clientSession, room.roster.defeatedWaveNpcCounts(clientSession))) {
+        && clientSession.stageRoom().waves().blocksClear(
+            clientSession, room.roster.defeatedWaveNpcCounts(clientSession))) {
       return false;
     }
     if (room.isBossSector(clientSession)) {

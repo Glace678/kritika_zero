@@ -81,7 +81,9 @@ public final class GameContext implements AutoCloseable {
 
   public void observeReturneeLogin(Session session) { players.observeReturneeLogin(session); }
 
-  public void observeReturneeSelection(Session session, long owner) { players.observeReturneeSelection(session, owner); }
+  public void observeReturneeSelection(Session session, long owner) {
+    players.observeReturneeSelection(session, owner);
+  }
 
   public void observeReturneeExit(Session session) { players.observeReturneeExit(session); }
 
@@ -114,9 +116,8 @@ public final class GameContext implements AutoCloseable {
   GameContext(ServerConfig serverConfig, Database inputDatabase, WaveSpawner.View stages) {
     this.config = serverConfig;
     this.database = inputDatabase;
-    NpcClassifier.bindResourceRoot(serverConfig.effectiveResourceRoot());
+    NpcClassifier.bindSources(serverConfig.effectiveResourceRoot(), inputDatabase);
     WaveSpawner.publish(stages);
-    NpcClassifier.bindDatabase(inputDatabase);
     this.accounts = new AccountDao(inputDatabase);
     this.characters = new CharacterDao(inputDatabase);
     this.progression = new CharacterProgressionDao(inputDatabase);

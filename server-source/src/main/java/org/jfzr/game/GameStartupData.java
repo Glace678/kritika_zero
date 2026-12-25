@@ -30,7 +30,7 @@ final class GameStartupData {
 
   static void registerQuestNpcs(Database inputDatabase) {
     try {
-      LinkedHashSet members = new LinkedHashSet();
+      var members = new LinkedHashSet<String>();
 
       try (Connection connection = inputDatabase.open();
           PreparedStatement findQuest =
@@ -44,7 +44,7 @@ final class GameStartupData {
         }
       }
 
-      NpcClassifier.markQuestNpcs(members);
+      NpcClassifier.markQuestNpcs(inputDatabase, members);
     } catch (SQLException | RuntimeException failure) {
       log.warn(
           "[ctx] \u6ce8\u5165\u4efb\u52a1 NPC \u540d\u5355\u5931\u8d25: {}", failure.getMessage());

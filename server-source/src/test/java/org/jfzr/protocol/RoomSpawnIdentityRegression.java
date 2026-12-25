@@ -19,7 +19,11 @@ public final class RoomSpawnIdentityRegression {
   private static final int PLAYER = 2468;
   private static final long HEALTH = 237;
 
-  public static void main(String[] args) {
+  public static void main(String[] args) throws Exception {
+    if (args.length == 2 && "--ordinary-catalog-switch".equals(args[0])) {
+      switchCatalog(Path.of(args[1]));
+      return;
+    }
     NpcClassifier.bindResourceRoot(Path.of(args[0]).toAbsolutePath().toString());
     require(NpcClassifier.kindOf(NPC) == NpcClassifier.Kind.HOSTILE, "official actor classification");
     var channel = new EmbeddedChannel();
@@ -39,6 +43,83 @@ public final class RoomSpawnIdentityRegression {
     }
 
     System.out.println("ROOM_SPAWN_IDENTITY passed=true room_component=true tcp=false");
+  }
+
+  private static void switchCatalog(Path scratch) throws Exception {
+    java.nio.file.Files.createDirectories(scratch);
+    try (var first = new org.jfzr.data.Database(scratch.resolve("first.sqlite").toString());
+        var second = new org.jfzr.data.Database(scratch.resolve("second.sqlite").toString())) {
+      seedNpcCatalog(first, "old-helper");
+      seedNpcCatalog(second, "next-helper");
+      NpcClassifier.bindResourceRoot(scratch.toString());
+      NpcClassifier.bindDatabase(first);
+      registerFromDatabase(first);
+      require(NpcClassifier.isQuestNpc("old-helper") && !NpcClassifier.countsForClear("old-helper"),
+          "first catalog owns its quest helper");
+      NpcClassifier.bindDatabase(second);
+      registerFromDatabase(second);
+      require(NpcClassifier.countsForClear("old-helper"),
+          "stale previous-role NPC: " + NpcClassifier.kindOf("old-helper"));
+      require(NpcClassifier.isQuestNpc("next-helper"), "second catalog lost its own helper");
+      registerFromDatabase(first);
+      require(NpcClassifier.countsForClear("old-helper"), "late old source re-registered a current hostile");
+      verifyServicePositions(second);
+      NpcClassifier.markQuestNpcs(second, java.util.List.of("current-service"));
+      NpcClassifier.markQuestNpcs(first, java.util.List.of("obsolete-service"));
+      require(NpcClassifier.isQuestNpc("current-service") && !NpcClassifier.isQuestNpc("obsolete-service"),
+          "dynamic NPC must belong to the active database");
+    }
+    System.out.println("NPC_CATALOG_SWITCH old-quest-to-hostile=true late-old-update-rejected=true");
+  }
+
+  private static void verifyServicePositions(org.jfzr.data.Database db) throws Exception {
+    try (var connection = db.open(); var schema = connection.createStatement()) {
+      schema.execute("CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id,QuickServiceNpcPosition)");
+      schema.execute("CREATE TABLE Sector(row_id INTEGER PRIMARY KEY,_parent_table,_parent_row_id,Id,"
+          + "OverrideQuickServiceNpcPosition,SectorCenterPosition)");
+      schema.execute("INSERT INTO StageInfo VALUES(1,'source','(2,3)'),(2,'center',NULL)");
+      schema.execute("INSERT INTO Sector VALUES(1,'StageInfo','1','local','(9,8)','(1,7,4)'),"
+          + "(2,'StageInfo','1','global','','(1,7,4)'),(3,'StageInfo','2','local','','(1,7,4)')");
+    }
+    var ordinary = Class.forName("org.jfzr.game.StageServiceNpcSync").getDeclaredMethod(
+        "settledPosition", org.jfzr.data.Database.class, String.class, String.class);
+    var tower = org.jfzr.combat.ChaosTower.class.getDeclaredMethod("servicePosition",
+        org.jfzr.data.Database.class, org.jfzr.combat.ChaosTower.Source.class, float[].class);
+    ordinary.setAccessible(true);
+    tower.setAccessible(true);
+    require(java.util.Arrays.equals((double[]) ordinary.invoke(null, db, "source", "local"),
+        new double[] {9, 8}), "sector override");
+    require(java.util.Arrays.equals((double[]) ordinary.invoke(null, db, "source", "global"),
+        new double[] {2, 3}), "stage service geometry fallback");
+    require(java.util.Arrays.equals((double[]) ordinary.invoke(null, db, "center", "local"),
+        new double[] {1, 4}), "ordinary settlement uses its stored sector center");
+    for (String sector : java.util.List.of("local", "missing")) {
+      var room = new org.jfzr.combat.ChaosTower.Source("center", sector);
+      var result = (float[]) tower.invoke(null, db, room, new float[] {10, 3, 20});
+      require(java.util.Arrays.equals(result, new float[] {10, 20}), "tower uses its own center");
+    }
+    var preferred = new org.jfzr.combat.ChaosTower.Source("source", "local");
+    require(java.util.Arrays.equals((float[]) tower.invoke(null, db, preferred, new float[] {10, 3, 20}),
+        new float[] {9, 8}), "tower honors the same declared sector override");
+  }
+
+  private static void registerFromDatabase(org.jfzr.data.Database db) throws Exception {
+    var loader = Class.forName("org.jfzr.game.GameStartupData")
+        .getDeclaredMethod("registerQuestNpcs", org.jfzr.data.Database.class);
+    loader.setAccessible(true);
+    loader.invoke(null, db);
+  }
+
+  private static void seedNpcCatalog(org.jfzr.data.Database db, String helper) throws Exception {
+    try (var connection = db.open(); var schema = connection.createStatement()) {
+      schema.execute("CREATE TABLE Npc(row_id INTEGER PRIMARY KEY,Id,RaceId,Ignorable,AiScript,HpGaugeLine)");
+      schema.execute("INSERT INTO Npc VALUES(1,'old-helper','Creature','false','AI_Walk','1')");
+      schema.execute("CREATE TABLE Quest(AcceptNpc,CompleteNpc)");
+      try (var row = connection.prepareStatement("INSERT INTO Quest VALUES(?,NULL)")) {
+        row.setString(1, helper);
+        row.executeUpdate();
+      }
+    }
   }
 
   private static void classifyAndReplay(Session session, StageCombatState room) {

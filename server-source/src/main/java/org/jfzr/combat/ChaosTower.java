@@ -172,37 +172,40 @@ public final class ChaosTower {
       return;
     }
 
-    float x = center()[0], z = center()[2];
-    try (Connection connection = ctx.database().open();
-        PreparedStatement findSector =
-            connection.prepareStatement(
-                "SELECT COALESCE(NULLIF(s.OverrideQuickServiceNpcPosition,''),t.QuickServiceNpcPosition) FROM Sector s JOIN StageInfo t ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT) WHERE t.Id=? AND s.Id=? ORDER BY t.row_id,s.row_id LIMIT 1")) {
-      findSector.setString(1, source().stage());
-      findSector.setString(2, source().sector());
-      try (ResultSet rows = findSector.executeQuery()) {
-        if (rows.next()) {
-          var amounts = SdbSectorReader.parseVec(rows.getString(1));
-          if (amounts != null && amounts.length == 2) {
-            x = (float) amounts[0];
-            z = (float) amounts[1];
-          }
-        }
-      }
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read projected service location", sqlFailure);
-    }
+    float[] point = servicePosition(ctx.database(), source(), center());
     String id = ctx.stageInfos().optionalSetting("stage.quick_service_npc");
     if (id == null || id.isBlank()) {
       return;
     }
 
-    NpcClassifier.markQuestNpcs(List.of(id));
+    NpcClassifier.markQuestNpcs(ctx.database(), List.of(id));
     int actor = clientSession.stageRoom().combat().nextWaveSerial();
     clientSession.questNpc(actor, id);
     var npc =
-        NpcSpawnCodec.wave(id, "", actor, clientSession.playerSerial(), x, z, 0, 0, 1, 1, 1, 1, 1);
+        NpcSpawnCodec.wave(id, "", actor, clientSession.playerSerial(), point[0], point[1], 0, 0, 1, 1, 1, 1, 1);
     ctx.sendPacket(clientSession, new Packet(27988, NpcSpawnCodec.encode(npc)));
     servicePublished = true;
+  }
+
+  private static float[] servicePosition(Database db, Source room, float[] center) {
+    String sql = """
+        SELECT COALESCE(NULLIF(s.OverrideQuickServiceNpcPosition,''),t.QuickServiceNpcPosition)
+        FROM Sector s JOIN StageInfo t ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT)
+        WHERE t.Id=? AND s.Id=? ORDER BY t.row_id,s.row_id LIMIT 1
+        """;
+    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
+      query.setString(1, room.stage());
+      query.setString(2, room.sector());
+      try (var rows = query.executeQuery()) {
+        double[] override = rows.next() ? SdbSectorReader.parseVec(rows.getString(1)) : null;
+        if (override != null && override.length == 2) {
+          return new float[] {(float) override[0], (float) override[1]};
+        }
+      }
+      return new float[] {center[0], center[2]};
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read projected service location", failure);
+    }
   }
 
   public boolean advance(String gate) {
