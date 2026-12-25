@@ -50,6 +50,13 @@ public final class QuestAlternativeRegression {
         </q:Quest>""";
     var expected = QuestRulesDao.read(QuestRulesDao.documentText(raw).getDocumentElement());
     need(QuestRulesDao.parse(raw).equals(expected), "full ordered quest value tree differs from DOM");
+    var ordered = QuestRulesDao.parse(raw);
+    need(ordered.value("Step").equals("one"), "lookup did not keep the first duplicate");
+    need(ordered.child("absent") == QuestRulesDao.EMPTY, "missing child sentinel changed");
+    String similar = "<Quest><Field type='number' value='Aa'/><Field type='number' value='BB'/>"
+        + "<Field type='text' value='Aa'/><Field type='number' value='Aa'><Child/></Field></Quest>";
+    var reference = QuestRulesDao.read(QuestRulesDao.documentText(similar).getDocumentElement());
+    need(QuestRulesDao.parse(similar).equals(reference), "hash collision or nested field fused different data");
     try {
       QuestRulesDao.parse("<Quest><unfinished></Quest>");
       throw new AssertionError("incomplete quest accepted");

@@ -174,10 +174,12 @@ public final class QuestRulesDao {
   public static record Value(
       String name, String type, String text, List<QuestRulesDao.Value> children) {
     public QuestRulesDao.Value child(String childKey) {
-      return this.children.stream()
-          .filter(inputValue -> inputValue.name.equals(childKey))
-          .findFirst()
-          .orElse(QuestRulesDao.EMPTY);
+      for (var child : children) {
+        if (child.name.equals(childKey)) {
+          return child;
+        }
+      }
+      return QuestRulesDao.EMPTY;
     }
 
     public String value(String valueKey) {

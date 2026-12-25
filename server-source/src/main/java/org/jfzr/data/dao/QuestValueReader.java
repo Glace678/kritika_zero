@@ -7,6 +7,7 @@ package org.jfzr.data.dao;
 import java.io.StringReader;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.SAXParser;
@@ -19,6 +20,8 @@ import org.xml.sax.helpers.DefaultHandler;
 final class QuestValueReader extends DefaultHandler {
   private final SAXParser parser;
   private final ArrayDeque<Branch> parents = new ArrayDeque<>();
+  // Most rules repeat a small vocabulary of immutable, short, childless fields.
+  private final QuestRulesDao.Value[] leaves = new QuestRulesDao.Value[1024];
   private QuestRulesDao.Value root;
 
   QuestValueReader() {
@@ -40,6 +43,9 @@ final class QuestValueReader extends DefaultHandler {
     try {
       parser.parse(new InputSource(new StringReader(xml)), this);
       return root;
+    } catch (Exception failure) {
+      Arrays.fill(leaves, null);
+      throw failure;
     } finally {
       parents.clear();
       root = null;
@@ -53,12 +59,29 @@ final class QuestValueReader extends DefaultHandler {
 
   @Override
   public void endElement(String uri, String local, String name) {
-    var node = parents.pop().freeze();
+    var branch = parents.pop();
+    var node = completed(branch);
     if (parents.isEmpty()) {
       root = node;
     } else {
       parents.peek().add(node);
     }
+  }
+
+  private QuestRulesDao.Value completed(Branch branch) {
+    if (branch.children != null || branch.name.length() + branch.type.length() + branch.value.length() > 160) {
+      return branch.freeze();
+    }
+    int hash = (31 * branch.name.hashCode() + branch.type.hashCode()) * 31 + branch.value.hashCode();
+    int slot = (hash ^ (hash >>> 16)) & (leaves.length - 1);
+    var earlier = leaves[slot];
+    if (earlier != null && earlier.name().equals(branch.name)
+        && earlier.type().equals(branch.type) && earlier.text().equals(branch.value)) {
+      return earlier;
+    }
+    var node = branch.freeze();
+    leaves[slot] = node;
+    return node;
   }
 
   @Override
