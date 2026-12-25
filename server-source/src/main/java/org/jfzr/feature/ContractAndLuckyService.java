@@ -55,9 +55,11 @@ public final class ContractAndLuckyService {
   public record ActionResult(boolean accepted, String reason, Map<String, Object> fields) {}
   public record ContractRow(String contractId, String kind, String status, long expiresAt) {}
   public record LuckyRankRow(int rank, long characterId, int score, int drawCount, int lastNumber) {}
-  public record CardPanelState(int totalTypes, int totalCards, int pendingRedraws, List<Phase9CollectionActivities.CardRecord> cards) {}
+  public record CardPanelState(int totalTypes, int totalCards, int pendingRedraws,
+      List<Phase9CollectionActivities.CardRecord> cards) {}
   public record UserReportRow(long reportId, long reporterId, String targetName, int category, String status) {}
-  public record CashInputRow(long inputId, long characterId, String productKey, String inputCode, int quantity, String status) {}
+  public record CashInputRow(long inputId, long characterId, String productKey, String inputCode,
+      int quantity, String status) {}
 
   private ContractAndLuckyService() {}
 
@@ -107,60 +109,16 @@ public final class ContractAndLuckyService {
 
   public static boolean createContract(Database db, long characterId, String contractId,
       String kind, long expiresAt, long nowEpoch) throws SQLException {
-    if (characterId <= 0L || contractId == null || contractId.isBlank() || expiresAt <= nowEpoch) {
-      return false;
-    }
-    String safeKind = kind == null || kind.isBlank() ? "CONTRACT" : kind;
-    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
-      ensureSchema(conn);
-      exec(conn, "INSERT INTO e2_contracts(character_id,contract_id,kind,status,expires_at,updated_at)"
-          + " VALUES(?,?,?,'ACTIVE',?,?) ON CONFLICT(character_id,contract_id) DO UPDATE SET"
-          + " kind=excluded.kind,status='ACTIVE',expires_at=excluded.expires_at,updated_at=excluded.updated_at",
-          characterId, contractId, safeKind, expiresAt, nowEpoch);
-      tx.commit();
-      return true;
-    }
+    return ContractStore.create(db, characterId, contractId, kind, expiresAt, nowEpoch);
   }
 
   public static ActionResult handleContractOp(Database db, long characterId, int opcode,
       String contractId, long nowEpoch) throws SQLException {
-    if (characterId <= 0L || contractId == null || contractId.isBlank()) {
-      return new ActionResult(false, "invalid_contract", Map.of());
-    }
-    boolean isExpire = opcode == OP_CONTRACT_EXPIRED || opcode == OP_ITEM_PERIOD_EXPIRED;
-    String nextStatus = isExpire ? "EXPIRED" : "REMOVED";
-    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
-      ensureSchema(conn);
-      int updated = exec(conn, "UPDATE e2_contracts SET status=?,updated_at=? WHERE character_id=? AND contract_id=?",
-          nextStatus, nowEpoch, characterId, contractId);
-      tx.commit();
-      return updated == 0 ? new ActionResult(false, "not_found", Map.of("ContractId", contractId))
-          : new ActionResult(true, nextStatus, Map.of("ContractId", contractId, "Status", nextStatus));
-    }
+    return ContractStore.transition(db, characterId, opcode, contractId, nowEpoch);
   }
 
-  public static List<ContractRow> listContracts(Database db, long characterId, long nowEpoch)
-      throws SQLException {
-    try (Connection conn = db.open()) {
-      if (!tableExists(conn, "e2_contracts")) { return List.of(); }
-      String sql = "SELECT contract_id,kind,status,expires_at FROM e2_contracts"
-          + " WHERE character_id=? ORDER BY expires_at ASC, contract_id ASC";
-      List<ContractRow> out = new ArrayList<>();
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, characterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            String status = rs.getString(3);
-            long expiry = rs.getLong(4);
-            if ("ACTIVE".equals(status) && expiry <= nowEpoch) {
-              status = "EXPIRED";
-            }
-            out.add(new ContractRow(rs.getString(1), rs.getString(2), status, expiry));
-          }
-        }
-      }
-      return List.copyOf(out);
-    }
+  public static List<ContractRow> listContracts(Database db, long characterId, long nowEpoch) throws SQLException {
+    return ContractStore.list(db, characterId, nowEpoch);
   }
 
   public static ActionResult handleLuckyOp(
@@ -171,7 +129,8 @@ public final class ContractAndLuckyService {
     }
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
       ensureSchema(conn);
-      exec(conn, "INSERT OR IGNORE INTO e2_lucky_state(character_id,updated_at) VALUES(?,?)", characterId, nowEpoch);
+      exec(conn, "INSERT OR IGNORE INTO e2_lucky_state(character_id,updated_at) VALUES(?,?)",
+          characterId, nowEpoch);
       Map<String, Object> fields = applyLuckyTx(conn, characterId, opcode, arg, nowEpoch);
       tx.commit();
       return new ActionResult(true, "ok", fields);
@@ -218,23 +177,29 @@ public final class ContractAndLuckyService {
   public static List<LuckyRankRow> luckyLeaderboard(Database db, boolean lantern, int limit)
       throws SQLException {
     try (Connection conn = db.open()) {
-      if (!tableExists(conn, "e2_lucky_state") || limit <= 0) { return List.of(); }
+      if (limit <= 0 || !tableExists(conn, "e2_lucky_state")) {
+        return List.of();
+      }
       String scoreCol = lantern ? "lantern_score" : "score";
       String drawCol = lantern ? "lantern_draws" : "draw_count";
       String sql = "SELECT character_id," + scoreCol + "," + drawCol + ",lucky_number FROM e2_lucky_state"
           + " WHERE " + drawCol + ">0 ORDER BY " + scoreCol + " DESC, updated_at ASC, character_id ASC LIMIT ?";
-      List<LuckyRankRow> out = new ArrayList<>();
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, limit);
-        try (ResultSet rs = ps.executeQuery()) {
-          int rank = 1;
-          while (rs.next()) {
-            out.add(new LuckyRankRow(rank++, rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getInt(4)));
-          }
-        }
+      try (var query = conn.prepareStatement(sql)) {
+        query.setInt(1, limit);
+        return rankedRows(query);
       }
-      return List.copyOf(out);
     }
+  }
+
+  private static List<LuckyRankRow> rankedRows(PreparedStatement query) throws SQLException {
+    var leaderboard = new ArrayList<LuckyRankRow>();
+    try (var rows = query.executeQuery()) {
+      while (rows.next()) {
+        leaderboard.add(new LuckyRankRow(leaderboard.size() + 1, rows.getLong(1),
+            rows.getInt(2), rows.getInt(3), rows.getInt(4)));
+      }
+    }
+    return List.copyOf(leaderboard);
   }
 
   public static ActionResult handleDeadlyOp(
@@ -320,7 +285,9 @@ public final class ContractAndLuckyService {
   public static CardPanelState queryCardPanels(Database db, long accountId) throws SQLException {
     List<Phase9CollectionActivities.CardRecord> cards = Phase9CollectionActivities.listCards(db, accountId);
     int totalCards = 0;
-    for (Phase9CollectionActivities.CardRecord c : cards) { totalCards += c.count(); }
+    for (var card : cards) {
+      totalCards += card.count();
+    }
     int pending;
     try (Connection conn = db.open()) {
       pending = tableExists(conn, "account_login_redraw_card")
@@ -362,7 +329,9 @@ public final class ContractAndLuckyService {
       for (int index = 0; index < args.length; index++) {
         ps.setObject(index + 1, args[index]);
       }
-      try (ResultSet rs = ps.executeQuery()) { return rs.next() ? rs.getInt(1) : 0; }
+      try (ResultSet rows = ps.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
     }
   }
 
