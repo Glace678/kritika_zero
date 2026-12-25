@@ -1,9 +1,8 @@
-/* 【模块职责】在空白临时库验证大厅只更新房态、排位查询不建房、不累计胜负、不回写过期分。
- * 【上游入口与下游输出】通过服务端正式业务分派、真实编码和独立 SQL 回读核实，不打开玩家库。
- * 【线程模型与不变量】同一角色用两次独立数据库连接；每次读取前等批写入结束，另设第二角色反例。
- * 【安全修改指南（供人类与轻量 AI 阅读）】五种房态均不能算作赛果；已有分数、胜负与更新时间分开比较。
+/* 【模块职责】用隔离数据库确认训练房成员、准备状态与排位积分各自独立。
+ * 【上游入口与下游输出】经正式业务路由编解码，再由独立 SQL 连接回读当前生产表。
+ * 【线程模型与不变量】房间操作不发赛果，读榜不创角色，同一编号可以存在于两个独立世界。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】只创建自带的临时库，不使用玩家库或历史镜像表。
  */
-
 package org.jfzr.pvp.arena;
 
 import java.nio.file.Files;
@@ -13,17 +12,21 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.Objects;
 import org.jfzr.data.Database;
-import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.session.Session;
 
 public final class LobbyCheck {
   private static final int OWNER = 15201;
+  private static final byte[] EMPTY = new byte[0];
 
-  private record Stats(int rating, int wins, int losses, String status, long modified) {}
+  private record Stats(int rating, int wins, int losses, long modified) {}
+  private record Place(int room, int team, int seat, boolean ready) {}
 
   private static void check(boolean condition, String why) {
     if (!condition) {
@@ -40,68 +43,99 @@ public final class LobbyCheck {
   }
 
   private static Stats stats(Database db, int owner) throws Exception {
-    String query = "SELECT rating, wins, losses, room_state, updated_at FROM p12_pvp_match WHERE character_id=?";
+    String query = "SELECT rating,wins,losses,updated_at FROM pvp_player_rating WHERE character_id=?";
     try (Connection read = db.open(); PreparedStatement sql = read.prepareStatement(query)) {
       sql.setInt(1, owner);
       try (ResultSet rows = sql.executeQuery()) {
         if (!rows.next()) {
           return null;
         }
-        return new Stats(rows.getInt(1), rows.getInt(2), rows.getInt(3), rows.getString(4), rows.getLong(5));
+        return new Stats(rows.getInt(1), rows.getInt(2), rows.getInt(3), rows.getLong(4));
       }
     }
   }
 
-  private static Map<String, Object> send(Database db, Session session, int operation) {
-    var sink = new ArrayList<Packet>();
-    check(P12WaveRouter.dispatch(db, session, new Packet(operation, new byte[0]), sink::add), "unhandled");
+  private static Place place(Database db, int owner) throws Exception {
+    String query = "SELECT r.room_serial,m.team,m.slot_index,m.is_ready FROM pvp_room r "
+        + "JOIN pvp_room_member m ON m.room_serial=r.room_serial "
+        + "WHERE m.character_id=? AND r.state<>'SETTLED' ORDER BY r.room_serial DESC LIMIT 1";
+    try (Connection read = db.open(); PreparedStatement sql = read.prepareStatement(query)) {
+      sql.setInt(1, owner);
+      try (ResultSet rows = sql.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        return new Place(rows.getInt(1), rows.getInt(2), rows.getInt(3), rows.getInt(4) != 0);
+      }
+    }
+  }
+
+  private static Map<String, Object> send(Database db, Session session, int operation, byte[] body) {
+    var replies = new ArrayList<Packet>();
+    check(P12WaveRouter.dispatch(db, session, new Packet(operation, body), replies::add), "unhandled");
     P12WaveRouter.flushBatchEngine(db);
-    check(sink.size() == 1, "expected one response");
-    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(operation), sink.getFirst().body());
+    var route = P12BinaryWireCodec.route(operation);
+    if (!route.emitsReply()) {
+      check(replies.isEmpty(), "state-only operation emitted a reply");
+      return Map.of();
+    }
+    check(replies.size() == 1, "expected one response");
+    return P12BinaryWireCodec.decodeReply(route, replies.getFirst().body());
   }
 
   private static void observe(Database db, Session session, int rating) throws Exception {
     int id = session.characterId();
-    Stats before = stats(db, id);
-    String state = P12SocialService.currentPvpRoomState(id);
-    var decoded = send(db, session, P12SocialService.OP_PVP_RANK_LIST);
-    check(((Number) decoded.get("BattlePoint")).intValue() == rating, "rank point mismatch");
-    check(((Number) decoded.get("BattlePointOnline")).intValue() == rating, "online point mismatch");
-    check(java.util.Objects.equals(stats(db, id), before), "query altered score or room state");
-    check(P12SocialService.currentPvpRoomState(id).equals(state), "query mutated cached state");
+    Stats previous = stats(db, id);
+    Place member = place(db, id);
+    var decoded = send(db, session, PvpMatchService.OP_RANK_LIST, EMPTY);
+    check(((Number) decoded.get("BattlePoint")).intValue() == rating, "rank point mismatch: " + decoded);
+    check(((Number) decoded.get("BattlePointOnline")).intValue() == rating, "online rank mismatch");
+    check(Objects.equals(stats(db, id), previous), "rank lookup wrote a score or timestamp");
+    check(Objects.equals(place(db, id), member), "rank lookup changed room membership");
   }
 
-  private static void preexistingScore(Database db) throws Exception {
-    String seed = "UPDATE p12_pvp_match SET rating=1784,wins=12,losses=3 WHERE character_id=?";
-    try (Connection write = db.open(); PreparedStatement sql = write.prepareStatement(seed)) {
+  private static void seedSettledScore(Database db) throws Exception {
+    String change = "UPDATE pvp_player_rating SET rating=1784,wins=12,losses=3 WHERE character_id=?";
+    try (Connection write = db.open(); PreparedStatement sql = write.prepareStatement(change)) {
       sql.setInt(1, OWNER);
-      check(sql.executeUpdate() == 1, "no score to replace");
+      check(sql.executeUpdate() == 1, "no score to seed");
     }
   }
 
-  private static void retained(Stats score) {
-    check(score.rating() == 1784 && score.wins() == 12 && score.losses() == 3, "changed settled score");
-  }
-
-  private static void verify(Database db) throws Exception {
+  private static void verifyPlayers(Database db) throws Exception {
     Session owner = player(OWNER);
-    send(db, owner, P12SocialService.OP_PVP_CREATE_ROOM);
+    Session guest = player(OWNER + 1);
+    send(db, owner, PvpMatchService.OP_CREATE_ROOM, EMPTY);
     Stats initial = stats(db, OWNER);
-    System.out.println("new room: " + initial);
-    check(initial.wins() == 0 && initial.losses() == 0, "opening a room granted a result");
-    check(initial.rating() == 1500 && initial.status().equals("ROOM_WAITING"), "wrong new-room state");
+    Place host = place(db, OWNER);
+    check(initial.rating() == 1500 && initial.wins() == 0 && initial.losses() == 0, "opening granted a result");
+    check(host != null && host.seat() == 0 && !host.ready(), "no new waiting room");
     observe(db, owner, 1500);
-    observe(db, player(OWNER + 1), 1500);
-    preexistingScore(db);
-    int[] operations = {P12SocialService.OP_PVP_CREATE_ROOM, P12SocialService.OP_PVP_JOIN_ROOM,
-        P12SocialService.OP_PVP_KICK, P12SocialService.OP_PVP_JOIN_ROOM};
-    for (int op : operations) {
-      send(db, owner, op);
-      retained(stats(db, OWNER));
-      observe(db, owner, 1784);
+    observe(db, guest, 0);
+    check(stats(db, OWNER + 1) == null && place(db, OWNER + 1) == null, "read created a player");
+    seedSettledScore(db);
+    Stats saved = stats(db, OWNER);
+    send(db, guest, PvpMatchService.OP_JOIN_ROOM, new PacketWriter().u32(host.room()).toByteArray());
+    Place visitor = place(db, OWNER + 1);
+    check(visitor.room() == host.room() && visitor.seat() != host.seat(), "guest failed to join");
+    send(db, owner, PvpMatchService.OP_READY, EMPTY);
+    check(place(db, OWNER).ready() && !place(db, OWNER + 1).ready(), "ready changed the wrong player");
+    send(db, guest, PvpMatchService.OP_LEAVE_ROOM, EMPTY);
+    check(place(db, OWNER + 1) == null && place(db, OWNER).ready(), "leave changed the wrong player");
+    observe(db, owner, 1784);
+    check(saved.equals(stats(db, OWNER)), "lobby action changed settled scores");
+  }
+
+  private static void independentWorld(Database original, Path file) throws Exception {
+    Database other = new Database(file.toString());
+    try {
+      send(other, player(OWNER), PvpMatchService.OP_CREATE_ROOM, EMPTY);
+      observe(other, player(OWNER), 1500);
+      check(!place(other, OWNER).ready() && place(original, OWNER).ready(), "worlds share room state");
+      observe(original, player(OWNER), 1784);
+    } finally {
+      close(other);
     }
-    check(stats(db, OWNER).status().equals("ROOM_JOINED"), "room update was lost");
-    check(stats(db, OWNER + 1) == null, "query inserted a second room");
   }
 
   private static void close(Database db) throws Exception {
@@ -110,20 +144,23 @@ public final class LobbyCheck {
   }
 
   public static void main(String[] args) throws Exception {
-    Path file = Files.createTempDirectory("practice-room-").resolve("isolated.sqlite");
+    Path root = Files.createTempDirectory("practice-room-");
+    Path file = root.resolve("isolated.sqlite");
     Database db = new Database(file.toString());
     try {
-      verify(db);
+      verifyPlayers(db);
+      independentWorld(db, root.resolve("other.sqlite"));
     } finally {
       close(db);
     }
-    Database again = new Database(file.toString());
+    Database reopened = new Database(file.toString());
     try {
-      observe(again, player(OWNER), 1784);
-      retained(stats(again, OWNER));
-      System.out.println("PVP lobby account isolation, room, rank and reconnect verified");
+      observe(reopened, player(OWNER), 1784);
+      var saved = stats(reopened, OWNER);
+      check(saved.wins() == 12 && saved.losses() == 3 && place(reopened, OWNER).ready(), "reconnect lost state");
+      System.out.println("PVP lobby persisted rank and room, two worlds and reconnect verified");
     } finally {
-      close(again);
+      close(reopened);
     }
   }
 }

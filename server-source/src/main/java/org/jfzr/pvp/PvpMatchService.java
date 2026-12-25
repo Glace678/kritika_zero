@@ -264,14 +264,7 @@ public final class PvpMatchService {
     int safeTeam = team == 2 ? 2 : 1;
     return dao.runAtomic(true, conn -> {
       ensureSchema(conn);
-      int maxPlayers = PvpMatchStore.loadRoomMaxPlayers(conn, roomSerial);
-      if (maxPlayers <= 0 || PvpMatchStore.countRoomMembers(conn, roomSerial) >= maxPlayers) {
-        return false;
-      }
-      int slot = PvpMatchStore.countRoomMembers(conn, roomSerial);
-      PvpMatchStore.upsertRoomMember(conn, roomSerial, characterId,
-          playerName == null ? "" : playerName, safeTeam, slot, false);
-      return true;
+      return PvpMatchStore.joinRoom(conn, roomSerial, characterId, playerName, safeTeam);
     });
   }
 

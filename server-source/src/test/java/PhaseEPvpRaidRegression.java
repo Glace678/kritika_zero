@@ -38,6 +38,7 @@ public final class PhaseEPvpRaidRegression {
       testGuildExpeditionDiamondConservation(dao);
       testPartyMiniGameRealScoring(dao);
       testOpcodeCoverageCounts();
+      org.jfzr.pvp.arena.RoomSeatRegression.run(dao);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
@@ -51,7 +52,8 @@ public final class PhaseEPvpRaidRegression {
     check(RankingPersistenceService.guildLeaderboard(dao, 50).isEmpty(), "empty guild");
     check(PvpMatchService.leaderboard(dao, 50).isEmpty(), "empty pvp");
     Map<String, Object> ov = new LinkedHashMap<>();
-    RankingPersistenceService.handlePacket(dao, 99, null, new Packet(RankingPersistenceService.OP_TOP100_DPS, new byte[0]), ov);
+    RankingPersistenceService.handlePacket(dao, 99, null,
+        new Packet(RankingPersistenceService.OP_TOP100_DPS, new byte[0]), ov);
     check(Long.valueOf(0L).equals(ov.get("TotalCount")), "zero total on empty db");
     check(Long.valueOf(0L).equals(ov.get("RankNumber")), "zero rank on empty db");
     check("".equals(ov.get("GuildName")), "no AetherGuild on empty db");
@@ -95,7 +97,8 @@ public final class PhaseEPvpRaidRegression {
     long diaSum = clear.grants().stream().mapToLong(RaidInstanceService.RaidLootGrant::diaReward).sum();
     check(goldSum == 1001L && diaSum == 101L, "raid loot exact conservation");
     check(RaidInstanceService.isLockedOut(dao, 201, "SKY_RAID", wk), "leader locked");
-    expectReject(() -> RaidInstanceService.completeRaidClear(dao, raid, wk, 500L, 50L, "BossCore"), "double clear");
+    expectReject(() -> RaidInstanceService.completeRaidClear(dao, raid, wk, 500L, 50L, "BossCore"),
+        "double clear");
     int raid2 = RaidInstanceService.createRaid(dao, 203, 203L, "Fresh", "SkyFort2", "SKY_RAID", 3);
     check(!RaidInstanceService.joinRaid(dao, raid2, 201, 201L, "Lead", 1, wk), "locked member blocked");
     List<Packet> replies = new ArrayList<>();
@@ -108,7 +111,8 @@ public final class PhaseEPvpRaidRegression {
   private static void testPopulatedLeaderboards(P12WaveStateDao dao) throws Exception {
     RankingPersistenceService.recordDps(dao, 301, "FastLow", 1, 55, "GLOBAL", "RealGuildA", 50000L, 40000L, false);
     RankingPersistenceService.recordDps(dao, 302, "TopDps", 2, 65, "GLOBAL", "RealGuildB", 80000L, 35000L, true);
-    RankingPersistenceService.recordDps(dao, 303, "TieFaster", 3, 60, "GLOBAL", "RealGuildA", 80000L, 29000L, true);
+    RankingPersistenceService.recordDps(dao, 303, "TieFaster", 3, 60, "GLOBAL",
+        "RealGuildA", 80000L, 29000L, true);
     var dps = RankingPersistenceService.dpsLeaderboard(dao, "GLOBAL", 10);
     check(dps.size() == 3 && dps.get(0).characterId() == 303 && dps.get(0).rank() == 1, "dps+time tiebreak");
     check(dps.get(1).characterId() == 302 && dps.get(2).characterId() == 301, "dps ranking order");
@@ -116,25 +120,31 @@ public final class PhaseEPvpRaidRegression {
     RankingPersistenceService.recordCombatPower(dao, 302, "TopDps", 2, 65, "RealGuildB", 25000L);
     var cp = RankingPersistenceService.combatPowerLeaderboard(dao, 10);
     check(cp.size() == 2 && cp.get(0).characterId() == 302 && cp.get(0).combatPower() == 25000L, "cp rank");
-    try (Connection c = dao.database().open(); Statement s = c.createStatement()) {
-      s.execute("CREATE TABLE game_guild(id INTEGER PRIMARY KEY, guild_id TEXT, level INTEGER, notice_writer TEXT)");
-      s.execute("CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY, guild_id INTEGER)");
-      s.execute("INSERT INTO game_guild VALUES(1,'IronWing',5,'BossA'),(2,'DawnBlade',8,'BossB')");
-      s.execute("INSERT INTO guild_member VALUES(301,1),(302,2)");
+    try (Connection connection = dao.database().open(); Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE game_guild(id INTEGER PRIMARY KEY, guild_id TEXT,"
+          + " level INTEGER, notice_writer TEXT)");
+      statement.execute("CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY, guild_id INTEGER)");
+      statement.execute("INSERT INTO game_guild VALUES(1,'IronWing',5,'BossA'),(2,'DawnBlade',8,'BossB')");
+      statement.execute("INSERT INTO guild_member VALUES(301,1),(302,2)");
     }
     dao.upsertGuildCompetition(301, "COMPETITION", 900, 3);
     dao.upsertGuildCompetition(302, "COMPETITION", 400, 1);
     var gRank = RankingPersistenceService.guildLeaderboard(dao, 10);
-    check(gRank.size() == 2 && "IronWing".equals(gRank.get(0).guildName()) && gRank.get(0).totalScore() == 900L, "guild agg");
+    check(gRank.size() == 2 && "IronWing".equals(gRank.get(0).guildName())
+        && gRank.get(0).totalScore() == 900L, "guild agg");
     Map<String, Object> ov = new LinkedHashMap<>();
-    RankingPersistenceService.handleStageRank(dao, 302, null, RankingPersistenceService.OP_STAGE_REQUEST_ARENA_RANK, ov);
-    check(Long.valueOf(2L).equals(ov.get("RankNumber")) && Long.valueOf(80000L).equals(ov.get("AttackPowerForSecond")), "stage rank real");
+    RankingPersistenceService.handleStageRank(dao, 302, null,
+        RankingPersistenceService.OP_STAGE_REQUEST_ARENA_RANK, ov);
+    check(Long.valueOf(2L).equals(ov.get("RankNumber"))
+        && Long.valueOf(80000L).equals(ov.get("AttackPowerForSecond")), "stage rank real");
   }
 
   private static void testGuildExpeditionDiamondConservation(P12WaveStateDao dao) {
     Map<String, Object> qOv = new LinkedHashMap<>();
-    GuildExpeditionService.handlePacket(dao, 401, null, new Packet(GuildExpeditionService.OP_MY_STAGE_RECORDS, new byte[0]), qOv);
-    check("".equals(qOv.get("GuildName")) && Long.valueOf(0L).equals(qOv.get("RankNumber")), "empty exped zero fake");
+    GuildExpeditionService.handlePacket(dao, 401, null,
+        new Packet(GuildExpeditionService.OP_MY_STAGE_RECORDS, new byte[0]), qOv);
+    check("".equals(qOv.get("GuildName")) && Long.valueOf(0L).equals(qOv.get("RankNumber")),
+        "empty exped zero fake");
     long run = GuildExpeditionService.startExpedition(dao, 1, "IronWing", 777, 1000L);
     check(GuildExpeditionService.recordBossDamage(dao, run, 401, "P1", 333L) == 667L, "dmg1");
     check(GuildExpeditionService.recordBossDamage(dao, run, 402, "P2", 333L) == 334L, "dmg2");
@@ -167,7 +177,9 @@ public final class PhaseEPvpRaidRegression {
     var end1 = PartyMiniGameService.endEventStage(dao, m, 50000L);
     var end2 = PartyMiniGameService.endEventStage(dao, m, 50000L);
     check(end1.newlySettled() && !end2.newlySettled(), "end stage idempotent");
-    check(end1.rankings().get(0).characterId() == 501 && end1.rankings().get(0).rewardGold() > end1.rankings().get(1).rewardGold(), "winner reward higher");
+    var winner = end1.rankings().get(0);
+    check(winner.characterId() == 501 && winner.rewardGold() > end1.rankings().get(1).rewardGold(),
+        "winner reward higher");
   }
 
   private static void testOpcodeCoverageCounts() {

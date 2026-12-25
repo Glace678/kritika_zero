@@ -9,6 +9,8 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.BitSet;
+import java.util.List;
 import org.jfzr.pvp.arena.PracticeRating;
 
 final class PvpMatchStore {
@@ -161,21 +163,43 @@ final class PvpMatchStore {
     }
   }
 
-  static int loadRoomMaxPlayers(Connection conn, int roomSerial) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement("SELECT max_players FROM pvp_room WHERE room_serial=?")) {
-      ps.setInt(1, roomSerial);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : 0;
+  private record Seat(int owner, int slot) {}
+
+  static boolean joinRoom(Connection conn, int room, int owner, String name, int team) throws SQLException {
+    int capacity = joinCapacity(conn, room);
+    if (capacity <= 0) {
+      return false;
+    }
+    var members = roomSeats(conn, room);
+    var occupied = new BitSet();
+    for (Seat seat : members) {
+      if (seat.owner() == owner) {
+        return true; // a repeated join preserves the original team, seat, score and readiness
+      }
+      occupied.set(seat.slot());
+    }
+    if (members.size() >= capacity) {
+      return false;
+    }
+    upsertRoomMember(conn, room, owner, name, team, occupied.nextClearBit(0), false);
+    return true;
+  }
+
+  private static int joinCapacity(Connection conn, int room) throws SQLException {
+    String sql = "SELECT max_players FROM pvp_room WHERE room_serial=? AND state<>'SETTLED'";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setInt(1, room);
+      try (ResultSet row = query.executeQuery()) {
+        return row.next() ? row.getInt(1) : 0;
       }
     }
   }
 
-  static int countRoomMembers(Connection conn, int roomSerial) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=?")) {
-      ps.setInt(1, roomSerial);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : 0;
-      }
+  private static List<Seat> roomSeats(Connection conn, int room) throws SQLException {
+    String sql = "SELECT character_id,slot_index FROM pvp_room_member WHERE room_serial=?";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setInt(1, room);
+      return OrderedResults.read(query, (row, position) -> new Seat(row.getInt(1), row.getInt(2)));
     }
   }
 

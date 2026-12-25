@@ -69,8 +69,6 @@ public final class P12SocialService {
   public static final int OP_PVP_RANK_LIST = 0x6897;
   public static final int OP_RANK_WORLD_BOSS_RESULT = 0xB010;
 
-  private static final ConcurrentHashMap<Integer, String> PVP_ROOM_STATE = new ConcurrentHashMap<>();
-
   private P12SocialService() {}
 
   public record TradeEscrowState(String tradeId, int initiatorId, int partnerId, String targetName,
@@ -117,10 +115,6 @@ public final class P12SocialService {
 
   public static TradeEscrowState currentTrade(int characterId) {
     return TradeEscrowBook.currentTrade(characterId);
-  }
-
-  public static String currentPvpRoomState(int characterId) {
-    return PVP_ROOM_STATE.getOrDefault(characterId, "LOBBY");
   }
 
   public static PartyRosterState currentPartyRoster(int characterId) {
@@ -334,16 +328,11 @@ public final class P12SocialService {
 
   private static void handlePvp(P12WaveStateDao stateDao, int characterId, Session clientSession,
       Packet packet, Map<String, Object> overrides) {
-    if (org.jfzr.pvp.PvpMatchService.supports(packet.opcode())) {
-      org.jfzr.pvp.PvpMatchService.handlePacket(
-          stateDao, characterId, clientSession, packet, overrides);
-      Object roomState = overrides.get("RoomState");
-      if (roomState instanceof String s && !s.isBlank()) {
-        PVP_ROOM_STATE.put(characterId, s);
-      }
+    if (!org.jfzr.pvp.PvpMatchService.supports(packet.opcode())) {
+      overrides.put("Result", 1);
       return;
     }
-    overrides.put("Result", 1);
+    org.jfzr.pvp.PvpMatchService.handlePacket(stateDao, characterId, clientSession, packet, overrides);
   }
 
   private static long readItemUid(
