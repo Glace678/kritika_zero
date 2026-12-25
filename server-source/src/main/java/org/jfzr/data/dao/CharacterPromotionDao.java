@@ -11,7 +11,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -24,145 +23,115 @@ public final class CharacterPromotionDao {
     this.db = inputDb;
   }
 
-  public static CharacterPromotionDao.Change grant(
-      Connection connection, long grantId, QuestRulesDao.Rule rule) throws Exception {
-    String currentValue = rule.reward("COMPLETE").value("ChangeClass");
-    if (currentValue.isBlank()) {
+  public static Change grant(Connection db, long characterId, QuestRulesDao.Rule rule) throws Exception {
+    String nextClass = rule.reward("COMPLETE").value("ChangeClass");
+    if (nextClass.isBlank()) {
       return null;
     }
-
-    String text;
-    String currentText;
-    int number;
-    int currentNumber;
-    PromotionTransition transition =
-        readPromotionTransition(connection, grantId, currentValue, rule);
-    text = transition.previousId();
-    number = transition.previousType();
-    currentNumber = transition.nextType();
-    currentText = transition.defaultSkills();
-
-    CharacterProgressionDao.State currentState = CharacterProgressionDao.state(connection, grantId);
-    int localNumber =
-        Math.max(
-            currentState.skillPoints(),
-            CharacterProgressionDao.initialSp(connection, grantId, currentState.level()));
-    ArrayList entries = new ArrayList();
-    ArrayList currentEntries = new ArrayList();
-
-    capturePromotionSkillBackup(
-        connection, grantId, rule, currentState, localNumber, entries, currentEntries);
-    ArrayList localEntries = new ArrayList();
-
-    insertConfiguredPromotionSkills(connection, grantId, rule, currentText, localEntries);
-    commitPromotionState(
-        connection, grantId, rule, currentValue, text, number, currentNumber, localNumber);
-    ArrayList entries2 = new ArrayList();
-
-    try (PreparedStatement findCharacterQuest =
-        connection.prepareStatement(
-            "SELECT q.quest_id FROM character_quest q JOIN quest_rule_definition d ON d.quest_id=q.quest_id WHERE q.character_id=? AND q.state='AVAILABLE' AND d.definition_xml LIKE '%<ChangeClass%'")) {
-      findCharacterQuest.setLong(1, grantId);
-
-      try (ResultSet rows2 = findCharacterQuest.executeQuery()) {
-        while (rows2.next()) {
-          entries2.add(rows2.getString(1));
-        }
-      }
-    }
-
-    for (String text3 : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (entries2)) {
-      QuestRulesDao.Rule currentRule = QuestRulesDao.find(connection, text3);
-      List entries3 = currentRule.accept().child("Classes").strings();
-      if (entries3.contains(text) && !entries3.contains(currentValue)) {
-        try (PreparedStatement deleteCharacterQuest =
-            connection.prepareStatement(
-                "DELETE FROM character_quest WHERE character_id=? AND quest_id=? AND state='AVAILABLE'")) {
-          deleteCharacterQuest.setLong(1, grantId);
-          deleteCharacterQuest.setString(2, text3);
-          deleteCharacterQuest.executeUpdate();
-        }
-      }
-    }
-
-    return new CharacterPromotionDao.Change(
-        text,
-        currentValue,
-        number,
-        currentNumber,
-        List.copyOf(localEntries),
-        List.copyOf(entries),
-        List.copyOf(currentEntries),
-        currentState.skillPoints(),
-        localNumber);
+    var transition = readPromotionTransition(db, characterId, nextClass, rule);
+    var state = CharacterProgressionDao.state(db, characterId);
+    int skillPoints = Math.max(state.skillPoints(),
+        CharacterProgressionDao.initialSp(db, characterId, state.level()));
+    var removedSkills = new ArrayList<String>();
+    var oldSlots = new ArrayList<Integer>();
+    capturePromotionSkillBackup(db, characterId, rule, state, skillPoints, removedSkills, oldSlots);
+    var grantedSkills = new ArrayList<String>();
+    insertConfiguredPromotionSkills(db, characterId, rule, transition.defaultSkills(), grantedSkills);
+    commitPromotionState(db, characterId, rule, nextClass, transition.previousId(),
+        transition.previousType(), transition.nextType(), skillPoints);
+    removeOldClassOffers(db, characterId, transition.previousId(), nextClass);
+    return new Change(transition.previousId(), nextClass, transition.previousType(), transition.nextType(),
+        List.copyOf(grantedSkills), List.copyOf(removedSkills), List.copyOf(oldSlots),
+        state.skillPoints(), skillPoints);
   }
 
-  public boolean blocksMain(long blocksMainId, String blocksMainKey) {
-    try (Connection connection = this.db.open()) {
-      boolean enabled;
-
-      String text;
-      try (PreparedStatement findGameCharacter =
-          connection.prepareStatement(
-              "SELECT ci.Id FROM game_character ch JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE ch.id=? AND lower(ci.IsCreateableClass)='true'")) {
-        findGameCharacter.setLong(1, blocksMainId);
-
-        try (ResultSet rows = findGameCharacter.executeQuery()) {
-          if (!rows.next()) {
-            return false;
-          }
-
-          text = rows.getString(1);
+  private static void removeOldClassOffers(Connection db, long characterId, String oldClass, String nextClass)
+      throws Exception {
+    var offers = new ArrayList<String>();
+    try (var query = db.prepareStatement(
+        "SELECT q.quest_id FROM character_quest q JOIN quest_rule_definition d ON d.quest_id=q.quest_id"
+            + " WHERE q.character_id=? AND q.state='AVAILABLE' AND d.definition_xml LIKE '%<ChangeClass%'")) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          offers.add(rows.getString(1));
         }
       }
-
-      HashSet members = new HashSet();
-
-      try (PreparedStatement findClassInfo =
-          connection.prepareStatement(
-              "SELECT Id FROM ClassInfo WHERE ActionListId=? AND Id<>? AND lower(COALESCE(IsCreateableClass,'false'))<>'true'")) {
-        findClassInfo.setString(1, text);
-        findClassInfo.setString(2, text);
-
-        try (ResultSet currentRows = findClassInfo.executeQuery()) {
-          while (currentRows.next()) {
-            members.add(currentRows.getString(1));
-          }
-        }
-      }
-
-      ArrayDeque arrayDeque = new ArrayDeque();
-      arrayDeque.add(blocksMainKey);
-      HashSet currentMembers = new HashSet();
-
-      while (!arrayDeque.isEmpty() && currentMembers.size() < 128) {
-        String removeFirst = (String) arrayDeque.removeFirst();
-        if (!(currentMembers.add(removeFirst))) {
+    }
+    if (offers.isEmpty()) {
+      return;
+    }
+    try (var remove = db.prepareStatement(
+        "DELETE FROM character_quest WHERE character_id=? AND quest_id=? AND state='AVAILABLE'")) {
+      for (String questId : offers) {
+        var allowed = QuestRulesDao.find(db, questId).accept().child("Classes").strings();
+        if (!allowed.contains(oldClass) || allowed.contains(nextClass)) {
           continue;
         }
+        remove.setLong(1, characterId);
+        remove.setString(2, questId);
+        remove.executeUpdate();
+      }
+    }
+  }
 
-        if (completedPromotionAncestor(connection, blocksMainId, removeFirst)) {
+  public boolean blocksMain(long characterId, String questId) {
+    try (var connection = db.open()) {
+      String base = creatableClass(connection, characterId);
+      if (base == null) {
+        return false;
+      }
+      var advanced = advancedClasses(connection, base);
+      var pending = new ArrayDeque<String>();
+      pending.add(questId);
+      var visited = new HashSet<String>();
+      while (!pending.isEmpty() && visited.size() < 128) {
+        String id = pending.removeFirst();
+        if (!visited.add(id) || completedPromotionAncestor(connection, characterId, id)) {
           continue;
         }
-
-        QuestRulesDao.Rule rule = QuestRulesDao.find(connection, removeFirst);
-        if (rule != null) {
-          List entries = rule.accept().child("Classes").strings();
-          if (!entries.contains(text) && entries.stream().anyMatch(members::contains)) {
-            return true;
-          }
-
-          arrayDeque.addAll(rule.accept().child("PrecedingQuests").strings());
-          arrayDeque.addAll(rule.accept().child("PrecedingQuestsTypeOr").strings());
+        var rule = QuestRulesDao.find(connection, id);
+        if (rule == null) {
+          continue;
         }
+        var accept = rule.accept();
+        var classes = accept.child("Classes").strings();
+        if (!classes.contains(base) && classes.stream().anyMatch(advanced::contains)) {
+          return true;
+        }
+        pending.addAll(accept.child("PrecedingQuests").strings());
+        pending.addAll(accept.child("PrecedingQuestsTypeOr").strings());
       }
-
-      enabled = false;
-
-      return enabled;
+      return false;
     } catch (Exception failure) {
       throw new IllegalStateException("Read main promotion gate failed", failure);
     }
+  }
+
+  private static String creatableClass(Connection db, long characterId) throws java.sql.SQLException {
+    try (var query = db.prepareStatement(
+        "SELECT ci.Id FROM game_character ch JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id"
+            + " WHERE ch.id=? AND lower(ci.IsCreateableClass)='true'")) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
+      }
+    }
+  }
+
+  private static HashSet<String> advancedClasses(Connection db, String base) throws java.sql.SQLException {
+    var result = new HashSet<String>();
+    try (var query = db.prepareStatement(
+        "SELECT Id FROM ClassInfo WHERE ActionListId=? AND Id<>? AND lower(COALESCE(IsCreateableClass,'false'))<>'true'")) {
+      query.setString(1, base);
+      query.setString(2, base);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          result.add(rows.getString(1));
+        }
+      }
+    }
+    return result;
   }
 
   public String requiredMessage() {
@@ -227,8 +196,8 @@ public final class CharacterPromotionDao {
       QuestRulesDao.Rule rule,
       CharacterProgressionDao.State currentState,
       int localNumber,
-      ArrayList entries,
-      ArrayList currentEntries)
+      List<String> entries,
+      List<Integer> currentEntries)
       throws java.sql.SQLException {
     try (PreparedStatement findCharacterSkill =
         connection.prepareStatement(
@@ -236,13 +205,7 @@ public final class CharacterPromotionDao {
       findCharacterSkill.setLong(1, grantId);
 
       try (ResultSet currentRows = findCharacterSkill.executeQuery()) {
-        while (currentRows.next()) {
-          entries.add(currentRows.getString(1));
-          int number2 = currentRows.getInt(2);
-          if (!currentRows.wasNull()) {
-            currentEntries.add(number2);
-          }
-        }
+        collectPreviousSkills(currentRows, entries, currentEntries);
       }
     }
 
@@ -268,6 +231,17 @@ public final class CharacterPromotionDao {
             "DELETE FROM character_skill WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'")) {
       deleteCharacterSkill.setLong(1, grantId);
       deleteCharacterSkill.executeUpdate();
+    }
+  }
+
+  private static void collectPreviousSkills(ResultSet rows, List<String> skills, List<Integer> slots)
+      throws java.sql.SQLException {
+    while (rows.next()) {
+      skills.add(rows.getString(1));
+      int slot = rows.getInt(2);
+      if (!rows.wasNull()) {
+        slots.add(slot);
+      }
     }
   }
 
@@ -304,43 +278,36 @@ public final class CharacterPromotionDao {
   private record PromotionTransition(
       String previousId, int previousType, int nextType, String defaultSkills) {}
 
-  private static void insertConfiguredPromotionSkills(
-      Connection connection,
-      long grantId,
-      QuestRulesDao.Rule rule,
-      String currentText,
-      ArrayList localEntries)
-      throws java.sql.SQLException {
-    for (String text2 :
-        (java.lang.Iterable<String>)
-            (java.lang.Iterable<?>)
-                (currentText == null ? List.of() : Arrays.asList(currentText.split("\\|")))) {
-      if (!(!text2.isBlank())) {
-        continue;
-      }
-
-      try (PreparedStatement findSkill =
-          connection.prepareStatement("SELECT 1 FROM Skill WHERE Id=? LIMIT 1")) {
-        findSkill.setString(1, text2);
-
-        try (ResultSet localRows = findSkill.executeQuery()) {
-          if (!localRows.next()) {
-            throw new IllegalStateException("Unknown configured promotion skill: " + text2);
-          }
+  private static void insertConfiguredPromotionSkills(Connection db, long characterId,
+      QuestRulesDao.Rule rule, String defaults, List<String> granted) throws java.sql.SQLException {
+    if (defaults == null || defaults.isBlank()) {
+      return;
+    }
+    try (var exists = db.prepareStatement("SELECT 1 FROM Skill WHERE Id=? LIMIT 1");
+        var insert = db.prepareStatement(
+            "INSERT OR IGNORE INTO character_skill(character_id,skill_id,level,source,slot_order,"
+                + "created_at,updated_at)"
+                + " VALUES(?,?,1,?,NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")) {
+      for (String id : defaults.split("\\|")) {
+        if (id.isBlank()) {
+          continue;
+        }
+        requireConfiguredSkill(exists, id);
+        insert.setLong(1, characterId);
+        insert.setString(2, id);
+        insert.setString(3, "promotion:" + rule.id());
+        if (insert.executeUpdate() > 0) {
+          granted.add(id);
         }
       }
+    }
+  }
 
-      try (PreparedStatement insertCharacterSkill =
-          connection.prepareStatement(
-              ("INSERT OR IGNORE INTO character_skill(character_id,skill_id,level,sourc"
-                  + "e,slot_order,created_at,updated_at) "
-                  + "VALUES(?,?,1,?,NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"))) {
-        insertCharacterSkill.setLong(1, grantId);
-        insertCharacterSkill.setString(2, text2);
-        insertCharacterSkill.setString(3, "promotion:" + rule.id());
-        if (insertCharacterSkill.executeUpdate() > 0) {
-          localEntries.add(text2);
-        }
+  private static void requireConfiguredSkill(PreparedStatement exists, String id) throws java.sql.SQLException {
+    exists.setString(1, id);
+    try (var rows = exists.executeQuery()) {
+      if (!rows.next()) {
+        throw new IllegalStateException("Unknown configured promotion skill: " + id);
       }
     }
   }

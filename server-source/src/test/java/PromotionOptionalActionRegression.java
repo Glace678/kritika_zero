@@ -8,6 +8,12 @@ import java.nio.file.Files;
 import java.nio.file.NotDirectoryException;
 import java.nio.file.Path;
 import java.sql.Statement;
+import java.util.List;
+import org.jfzr.data.dao.QuickSlotDao;
+import org.jfzr.data.dao.QuestRulesDao;
+import org.jfzr.data.dao.SkillInstanceDao;
+import org.jfzr.data.dao.SkillLearningDao;
+import org.jfzr.protocol.SkillActionCodec;
 import org.jfzr.data.Database;
 import org.jfzr.data.PromotionMigration;
 import org.jfzr.data.dao.CharacterPromotionDao;
@@ -191,8 +197,188 @@ public final class PromotionOptionalActionRegression {
     migrate(fixture, true);
   }
 
+  private static void abilitySchema(Statement sql) throws Exception {
+    String tables = """
+        CREATE TABLE game_character(id INTEGER PRIMARY KEY,level INT,class_id INT,updated_at TEXT);
+        CREATE TABLE character_progression(character_id INTEGER PRIMARY KEY,exp INT DEFAULT 0,skill_points INT,updated_at TEXT);
+        CREATE TABLE ClassInfo(row_id INT,Id TEXT,ClassType TEXT,ActionListId TEXT,IsCreateableClass TEXT,DefaultSkills TEXT);
+        CREATE TABLE Skill(row_id INT,Id TEXT,OwnerClassType TEXT,UsableClassTypeList TEXT,SkillDetailInfo_MaxLevel INT,
+          SkillDetailInfo_MinLevelToLearn INT,SkillDetailInfo_LearnInterval INT,SkillDetailInfo_LimitedLevel INT,
+          SkillDetailInfo_SpToLearn INT,IncompatibleSkills TEXT,BeAwakenToLearn TEXT,IsAwakeningSkill TEXT,
+          IsDeadlySkill TEXT,IsOvercome TEXT,SkillDetailInfo_AwakeningPointToLearn INT,SkillDetailInfo_TierAttackPowerToLearn INT,
+          IsCatalapisSkill TEXT,UseEventOptionInPvp TEXT);
+        CREATE TABLE character_skill(character_id INT,skill_id TEXT,level INT,source TEXT,slot_order INT,created_at TEXT,
+          updated_at TEXT,PRIMARY KEY(character_id,skill_id));
+        CREATE TABLE character_item_quick_slot(character_id INT,skill_tab INT,slot INT,item_id TEXT,PRIMARY KEY(character_id,skill_tab,slot));
+        CREATE TABLE character_inventory(character_id INT,item_id TEXT,stack_count INT,equipped INT);
+        CREATE TABLE character_quick_slot_state(character_id INTEGER PRIMARY KEY,manually_changed INT);
+        CREATE TABLE character_protocol_skill(oid INTEGER PRIMARY KEY,character_id INT,skill_id TEXT,catalapis_consume_count INT,
+          bonus_point INT DEFAULT 0,bonus_cooldown REAL DEFAULT 0,overclock_point INT DEFAULT 0,UNIQUE(character_id,skill_id));
+        CREATE TABLE character_skill_spending(character_id INT,skill_id TEXT,old_level INT,new_level INT,sp_cost INT);
+        CREATE TABLE OverrideSkillInfo(row_id INT,_parent_table TEXT,_parent_row_id TEXT,SkillLevelRange TEXT,SpToLearn INT);
+        CREATE TABLE PrecedingSkill(row_id INT,_parent_table TEXT,_parent_row_id TEXT,SkillId TEXT,Level INT);
+        CREATE TABLE EventOptionInfo(row_id INT,_parent_table TEXT,_parent_row_id TEXT,SkillLevelRange TEXT,EventOptionIds TEXT,Id TEXT);
+        INSERT INTO game_character VALUES(7,5,1,''),(8,5,1,'');
+        INSERT INTO character_progression(character_id,skill_points) VALUES(7,10),(8,9);
+        INSERT INTO ClassInfo VALUES(1,'FixtureBase','1','FixtureBase','true','');
+        INSERT INTO Skill(row_id,Id,OwnerClassType,SkillDetailInfo_MaxLevel,SkillDetailInfo_MinLevelToLearn,
+          SkillDetailInfo_LearnInterval,SkillDetailInfo_SpToLearn) VALUES(1,'FixtureLearnA','FixtureBase',8,1,0,2),(2,'FixtureLearnB','FixtureBase',8,1,0,3);
+        INSERT INTO character_skill(character_id,skill_id,level,slot_order) VALUES(7,'BarA',1,1),(7,'BarB',1,2),(8,'Other',1,1);
+        INSERT INTO character_inventory VALUES(7,'Tonic',2,0),(8,'OtherTonic',1,0)
+        """;
+    for (String statement : tables.split(";")) {
+      sql.execute(statement);
+    }
+  }
+
+  private static boolean primaryRollback(Runnable change, String expected) {
+    try {
+      change.run();
+    } catch (IllegalStateException failure) {
+      var primary = failure.getCause();
+      return primary != null && primary.getMessage().contains(expected) && primary.getSuppressed().length == 1;
+    }
+    throw new AssertionError("expected automatic database rollback");
+  }
+
+  private static boolean quickSlotCases(Database db, Statement sql) throws Exception {
+    var slots = new QuickSlotDao(db);
+    slots.set(7, 2, 0, 1, "BarA");
+    check(count(sql, "SELECT count(*) FROM character_skill WHERE character_id=7 AND "
+        + "((skill_id='BarA' AND slot_order=2) OR (skill_id='BarB' AND slot_order=1))") == 2,
+        "swap learned skills");
+    slots.set(7, 3, 0, 0, "Tonic");
+    slots.set(7, 3, 0, 1, "BarA");
+    check(count(sql, "SELECT count(*) FROM character_item_quick_slot WHERE character_id=7 AND item_id='Tonic' AND slot=2") == 1,
+        "displaced item follows skill to its old slot");
+    check(count(sql, "SELECT count(*) FROM character_skill WHERE skill_id='Other' AND slot_order=1") == 1,
+        "other character untouched");
+    slots.set(7, 0, 0, 1, "BarA");
+    check(count(sql, "SELECT count(*) FROM character_skill WHERE skill_id='BarA' AND slot_order IS NULL") == 1, "remove binding");
+    sql.execute("CREATE TRIGGER reject_slot BEFORE INSERT ON character_quick_slot_state "
+        + "BEGIN SELECT RAISE(ROLLBACK,'fixture-quick-slot-primary'); END");
+    boolean original = primaryRollback(() -> slots.set(7, 5, 0, 0, "Tonic"), "fixture-quick-slot-primary");
+    check(count(sql, "SELECT count(*) FROM character_item_quick_slot WHERE slot=5") == 0, "failed assignment restored");
+    sql.execute("DROP TRIGGER reject_slot");
+    slots.set(7, 5, 0, 0, "Tonic");
+    check(count(sql, "SELECT count(*) FROM character_item_quick_slot WHERE slot=5") == 1, "normal retry");
+    return original;
+  }
+
+  private static SkillActionCodec.Target target(String skill, int level) {
+    return new SkillActionCodec.Target(SkillInstanceDao.hash(skill), level, 0);
+  }
+
+  private static boolean skillCases(Database db, Statement sql) throws Exception {
+    var skills = new SkillLearningDao(db);
+    var targets = List.of(target("FixtureLearnA", 1), target("FixtureLearnB", 1));
+    var first = skills.learn(7, new SkillActionCodec.Request(0, targets));
+    check(first.oldSp() == 10 && first.newSp() == 5 && first.levels().size() == 2,
+        "two independent learning costs");
+    check(count(sql, "SELECT sum(sp_cost) FROM character_skill_spending WHERE character_id=7") == 5, "native spending ledger");
+    var next = new SkillActionCodec.Request(0, List.of(target("FixtureLearnA", 2)));
+    sql.execute("CREATE TRIGGER reject_learn BEFORE INSERT ON character_skill_spending "
+        + "BEGIN SELECT RAISE(ROLLBACK,'fixture-ability-primary'); END");
+    boolean original = primaryRollback(() -> skills.learn(7, next), "fixture-ability-primary");
+    check(count(sql, "SELECT level FROM character_skill WHERE character_id=7 AND skill_id='FixtureLearnA'") == 1, "rolled back skill");
+    check(count(sql, "SELECT count(*) FROM character_skill_spending WHERE character_id=7") == 2, "no partial ledger");
+    sql.execute("DROP TRIGGER reject_learn");
+    check(skills.learn(7, next).newSp() == 3, "repeated failed change works once");
+    check(count(sql, "SELECT skill_points FROM character_progression WHERE character_id=8") == 9, "other wallet untouched");
+    return original;
+  }
+
+  private static void promotionSchema(Statement sql) throws Exception {
+    String setup = """
+        ALTER TABLE Skill ADD COLUMN SkillDetailInfo_AutoLearnSkillLevel INT;
+        ALTER TABLE Skill ADD COLUMN SkillType TEXT;
+        CREATE TABLE skill_level_growth_rule(skill_id TEXT,enabled INT);
+        CREATE TABLE quest_rule_definition(quest_id TEXT PRIMARY KEY,category TEXT,level INT,definition_xml TEXT);
+        CREATE TABLE character_quest(character_id INT,quest_id TEXT,state TEXT);
+        CREATE TABLE character_quest_history(character_id INT,quest_id TEXT);
+        CREATE TABLE character_promotion_skill_backup(character_id INT,quest_id TEXT,skill_id TEXT,level INT,source TEXT,slot_order INT);
+        CREATE TABLE character_promotion_sp_backup(character_id INT,quest_id TEXT,old_sp INT,new_sp INT);
+        CREATE TABLE promotion_default_quick_slot(class_id TEXT,skill_id TEXT,slot INT);
+        CREATE TABLE character_class_change(character_id INT,quest_id TEXT,old_class TEXT,new_class TEXT);
+        INSERT INTO ClassInfo VALUES(2,'FixtureAdvanced','2','FixtureBase','false','FixtureLearnB|FixtureLearnB|FixtureLearnA');
+        INSERT INTO promotion_default_quick_slot VALUES('FixtureAdvanced','FixtureLearnB',6);
+        UPDATE game_character SET level=1 WHERE id=7
+        """;
+    for (String statement : setup.split(";")) {
+      sql.execute(statement);
+    }
+  }
+
+  private static void promotionRule(java.sql.Connection connection, String id, List<String> classes)
+      throws Exception {
+    var xml = new StringBuilder("<item><AcceptCondition><Classes>");
+    for (String name : classes) {
+      xml.append("<item value=\"").append(name).append("\"/>");
+    }
+    xml.append("</Classes></AcceptCondition><CompleteReward>")
+        .append("<ChangeClass value=\"FixtureAdvanced\"/></CompleteReward></item>");
+    try (var insert = connection.prepareStatement("INSERT INTO quest_rule_definition VALUES(?,'MAIN',1,?)")) {
+      insert.setString(1, id);
+      insert.setString(2, xml.toString());
+      insert.executeUpdate();
+    }
+  }
+
+  private static void promotionCases(Database db, java.sql.Connection connection, Statement sql) throws Exception {
+    promotionSchema(sql);
+    promotionRule(connection, "Promotion", List.of("FixtureBase"));
+    promotionRule(connection, "OldOffer", List.of("FixtureBase"));
+    promotionRule(connection, "BothOffer", List.of("FixtureBase", "FixtureAdvanced"));
+    promotionRule(connection, "FutureOffer", List.of("FixtureAdvanced"));
+    var promotions = new CharacterPromotionDao(db);
+    check(promotions.blocksMain(7, "FutureOffer"), "future-class offer blocked before promotion");
+    sql.execute("INSERT INTO character_quest_history VALUES(7,'FutureOffer')");
+    check(!promotions.blocksMain(7, "FutureOffer"), "completed ancestor no longer blocks");
+    sql.execute("INSERT INTO character_quest VALUES(7,'OldOffer','AVAILABLE'),(7,'BothOffer','AVAILABLE'),(8,'OldOffer','AVAILABLE')");
+    connection.setAutoCommit(false);
+    try {
+      var change = CharacterPromotionDao.grant(connection, 7, QuestRulesDao.find(connection, "Promotion"));
+      check(change.oldType() == 1 && change.newType() == 2 && change.oldSp() == change.newSp(),
+          "promotion receipts");
+      var expected = List.of("FixtureLearnB", "FixtureLearnA");
+      check(change.grantedSkills().equals(expected) && change.oldSlots().contains(1),
+          "duplicates do not duplicate a grant; original slot retained in receipt");
+      connection.commit();
+    } catch (Exception failure) {
+      connection.rollback();
+      throw failure;
+    } finally {
+      connection.setAutoCommit(true);
+    }
+    check(count(sql, "SELECT count(*) FROM character_promotion_skill_backup WHERE character_id=7") == 4, "all old skills archived");
+    check(count(sql, "SELECT count(*) FROM character_class_change WHERE character_id=7 AND new_class='FixtureAdvanced'") == 1,
+        "single persisted class promotion");
+    check(count(sql, "SELECT count(*) FROM character_quest WHERE character_id=7 AND quest_id='OldOffer'") == 0, "old-only offer removed");
+    check(count(sql, "SELECT count(*) FROM character_quest WHERE quest_id='BothOffer' OR character_id=8") == 2,
+        "compatible offer and other player preserved");
+    check(count(sql, "SELECT slot_order FROM character_skill WHERE character_id=7 AND skill_id='FixtureLearnB'") == 6,
+        "configured advanced skill slot");
+  }
+
+  private static void ordinaryAbilities(Path root) throws Exception {
+    try (var db = new Database(root.resolve("ordinary-abilities.sqlite").toString());
+        var connection = db.open(); var sql = connection.createStatement()) {
+      abilitySchema(sql);
+      boolean slotPrimary = quickSlotCases(db, sql);
+      boolean skillPrimary = skillCases(db, sql);
+      promotionCases(db, connection, sql);
+      System.out.printf("ordinary slots, swaps, spending and retries pass; primary quick=%s learn=%s%n",
+          slotPrimary, skillPrimary);
+      check(slotPrimary && skillPrimary, "preserve both original SQLite errors after automatic rollback");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path root = Files.createTempDirectory(Path.of(args[0]).toRealPath(), "promotion-action-test-");
+    if (args.length == 2 && "--ability-edits".equals(args[1])) {
+      ordinaryAbilities(root);
+      return;
+    }
     delayed(fixture(root, "missing"), false);
     delayed(fixture(root, "empty"), true);
     corrupt(fixture(root, "corrupt"));

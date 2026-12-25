@@ -83,7 +83,8 @@ public final class QuestRulesDao {
 
   public List<String> ids() {
     String query = "SELECT quest_id FROM quest_rule_definition ORDER BY level,quest_id";
-    try (var connection = db.open(); var statement = connection.createStatement();
+    try (var connection = db.open();
+        var statement = connection.createStatement();
         var rows = statement.executeQuery(query)) {
       var ids = new ArrayList<String>();
       while (rows.next()) {

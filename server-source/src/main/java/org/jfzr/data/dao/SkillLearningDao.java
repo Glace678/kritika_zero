@@ -9,13 +9,11 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Objects;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.SdbSectorReader;
@@ -28,80 +26,56 @@ public final class SkillLearningDao {
     this.db = inputDb;
   }
 
-  public SkillLearningDao.Change learn(long learnId, SkillActionCodec.Request request) {
+  public Change learn(long characterId, SkillActionCodec.Request request) {
     if (request.tab() != 0) {
-      throw new SkillLearningDao.Rejected("Skill tab is not enabled", 4);
+      throw new Rejected("Skill tab is not enabled", 4);
     }
-
-    try (Connection connection = this.db.open();
-        Statement statement = connection.createStatement(); ) {
-      statement.execute("PRAGMA busy_timeout=5000");
-      statement.execute("BEGIN IMMEDIATE");
-
+    try (var connection = db.open(); var transaction = connection.createStatement()) {
+      transaction.execute("PRAGMA busy_timeout=5000");
+      transaction.execute("BEGIN IMMEDIATE");
       try {
-        CharacterProgressionDao.State state = CharacterProgressionDao.state(connection, learnId);
-
-        String text = readSkillClass(connection, learnId);
-        HashMap<String, Integer> lookup = readLearnedSkills(connection, learnId);
-        HashMap<Integer, SkillLearningDao.Definition> definitionByKey =
-            loadSkillDefinitions(connection);
-        LinkedHashMap orderedLookup = new LinkedHashMap();
-        LinkedHashMap currentOrderedLookup = new LinkedHashMap();
-        HashMap<String, Integer> currentLookup = new HashMap<>(lookup);
-
-        planSkillTargets(
-            connection,
-            request,
-            state,
-            text,
-            definitionByKey,
-            lookup,
-            currentLookup,
-            orderedLookup,
-            currentOrderedLookup);
-
-        validateSkillDependencies(connection, request, definitionByKey, currentLookup);
-
-        int number2 = 0;
-
-        for (int number3 :
-            (java.lang.Iterable<Integer>) (java.lang.Iterable<?>) (currentOrderedLookup.values())) {
-          number2 = Math.addExact(number2, number3);
-        }
-
-        if (number2 > state.skillPoints()) {
-          throw new SkillLearningDao.Rejected("Not enough SP", 1);
-        }
-
-        persistLearnedSkillChanges(
-            connection, learnId, orderedLookup, currentOrderedLookup, lookup);
-
-        int number4 = state.skillPoints() - number2;
-
-        try (PreparedStatement insertCharacterProgression =
-            connection.prepareStatement(
-                "INSERT INTO character_progression(character_id,skill_points) VALUES(?,?) ON CONFLICT(character_id) DO UPDATE SET skill_points=excluded.skill_points,updated_at=CURRENT_TIMESTAMP")) {
-          insertCharacterProgression.setLong(1, learnId);
-          insertCharacterProgression.setInt(2, number4);
-          insertCharacterProgression.executeUpdate();
-        }
-
-        statement.execute("COMMIT");
-        return new SkillLearningDao.Change(
-            Collections.unmodifiableMap(orderedLookup),
-            state.skillPoints(),
-            number4,
-            request.tab());
-
+        var change = learnInTransaction(connection, characterId, request);
+        transaction.execute("COMMIT");
+        return change;
       } catch (Exception failure) {
-        statement.execute("ROLLBACK");
+        TransactionRollback.statement(transaction, failure);
         throw failure;
       }
-    } catch (SkillLearningDao.Rejected rejected) {
+    } catch (Rejected rejected) {
       throw rejected;
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Learn skill transaction failed", currentFailure);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Learn skill transaction failed", failure);
     }
+  }
+
+  private static Change learnInTransaction(Connection db, long characterId, SkillActionCodec.Request request)
+      throws Exception {
+    var state = CharacterProgressionDao.state(db, characterId);
+    String characterClass = readSkillClass(db, characterId);
+    var known = readLearnedSkills(db, characterId);
+    var definitions = loadSkillDefinitions(db);
+    var requested = new LinkedHashMap<String, Integer>();
+    var costs = new LinkedHashMap<String, Integer>();
+    var result = new HashMap<>(known);
+    planSkillTargets(db, request, state, characterClass, definitions, known, result, requested, costs);
+    validateSkillDependencies(db, request, definitions, result);
+    int spent = 0;
+    for (int cost : costs.values()) {
+      spent = Math.addExact(spent, cost);
+    }
+    if (spent > state.skillPoints()) {
+      throw new Rejected("Not enough SP", 1);
+    }
+    persistLearnedSkillChanges(db, characterId, requested, costs, known);
+    int remaining = state.skillPoints() - spent;
+    try (var write = db.prepareStatement(
+        "INSERT INTO character_progression(character_id,skill_points) VALUES(?,?) ON CONFLICT(character_id)"
+            + " DO UPDATE SET skill_points=excluded.skill_points,updated_at=CURRENT_TIMESTAMP")) {
+      write.setLong(1, characterId);
+      write.setInt(2, remaining);
+      write.executeUpdate();
+    }
+    return new Change(Collections.unmodifiableMap(requested), state.skillPoints(), remaining, request.tab());
   }
 
   private static int cost(
@@ -116,14 +90,7 @@ public final class SkillLearningDao {
 
       try (ResultSet rows = findOverrideSkillInfo.executeQuery()) {
         while (rows.next()) {
-          double[] amounts = SdbSectorReader.parseVec(rows.getString(1));
-          if (amounts != null
-              && amounts.length == 2
-              && (double) inputResult >= amounts[0]
-              && (double) inputResult <= amounts[1]
-              && rows.getString(2) != null) {
-            currentCost = rows.getInt(2);
-          }
+          currentCost = overrideCost(rows, inputResult, currentCost);
         }
       }
     }
@@ -132,6 +99,12 @@ public final class SkillLearningDao {
       throw new IllegalStateException("Negative configured SP cost");
     }
     return currentCost;
+  }
+
+  private static int overrideCost(ResultSet row, int level, int fallback) throws java.sql.SQLException {
+    double[] range = SdbSectorReader.parseVec(row.getString(1));
+    boolean matches = range != null && range.length == 2 && level >= range[0] && level <= range[1];
+    return matches && row.getString(2) != null ? row.getInt(2) : fallback;
   }
 
   public static record Change(Map<String, Integer> levels, int oldSp, int newSp, int tab) {}
@@ -206,7 +179,7 @@ public final class SkillLearningDao {
         ResultSet localRows = currentStatement.executeQuery(); ) {
       while (localRows.next()) {
         String currentText = localRows.getString(2);
-        if (!(currentText != null)) {
+        if (currentText == null) {
           continue;
         }
 
@@ -250,12 +223,12 @@ public final class SkillLearningDao {
       Map<Integer, SkillLearningDao.Definition> definitionByKey,
       Map<String, Integer> lookup,
       Map<String, Integer> currentLookup,
-      Map orderedLookup,
-      Map currentOrderedLookup)
+      Map<String, Integer> orderedLookup,
+      Map<String, Integer> currentOrderedLookup)
       throws Exception {
     for (SkillActionCodec.Target target : request.targets()) {
       SkillLearningDao.Definition localDefinition =
-          (SkillLearningDao.Definition) definitionByKey.get(target.hash());
+          definitionByKey.get(target.hash());
       if (localDefinition == null) {
         throw new SkillLearningDao.Rejected("Unknown skill hash", 4);
       }
@@ -309,7 +282,7 @@ public final class SkillLearningDao {
       throws Exception {
     for (SkillActionCodec.Target currentTarget : request.targets()) {
       SkillLearningDao.Definition definition2 =
-          (SkillLearningDao.Definition) definitionByKey.get(currentTarget.hash());
+          definitionByKey.get(currentTarget.hash());
 
       checkPrecedingSkills(connection, definition2, currentLookup);
 
@@ -322,36 +295,31 @@ public final class SkillLearningDao {
     }
   }
 
-  private static void persistLearnedSkillChanges(
-      Connection connection,
-      long learnId,
-      Map orderedLookup,
-      Map currentOrderedLookup,
-      Map<String, Integer> lookup)
-      throws Exception {
-    for (Entry entry :
-        (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (orderedLookup.entrySet())) {
-      SkillInstanceDao.value(
-          connection, learnId, (String) entry.getKey(), (Integer) entry.getValue());
-
-      try (PreparedStatement insertCharacterSkill =
-          connection.prepareStatement(
-              "INSERT INTO character_skill(character_id,skill_id,level,source,created_at,updated_at) VALUES(?,?,?,'skill-learn',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP) ON CONFLICT(character_id,skill_id) DO UPDATE SET level=excluded.level,updated_at=CURRENT_TIMESTAMP")) {
-        insertCharacterSkill.setLong(1, learnId);
-        insertCharacterSkill.setString(2, (String) entry.getKey());
-        insertCharacterSkill.setInt(3, (Integer) entry.getValue());
-        insertCharacterSkill.executeUpdate();
-      }
-
-      try (PreparedStatement insertCharacterSkillSpending =
-          connection.prepareStatement(
-              "INSERT INTO character_skill_spending(character_id,skill_id,old_level,new_level,sp_cost) VALUES(?,?,?,?,?)")) {
-        insertCharacterSkillSpending.setLong(1, learnId);
-        insertCharacterSkillSpending.setString(2, (String) entry.getKey());
-        insertCharacterSkillSpending.setInt(3, lookup.getOrDefault(entry.getKey(), 0));
-        insertCharacterSkillSpending.setInt(4, (Integer) entry.getValue());
-        insertCharacterSkillSpending.setInt(5, (Integer) currentOrderedLookup.get(entry.getKey()));
-        insertCharacterSkillSpending.executeUpdate();
+  private static void persistLearnedSkillChanges(Connection db, long characterId,
+      Map<String, Integer> requested, Map<String, Integer> costs, Map<String, Integer> known) throws Exception {
+    if (requested.isEmpty()) {
+      return;
+    }
+    try (var skill = db.prepareStatement(
+        "INSERT INTO character_skill(character_id,skill_id,level,source,created_at,updated_at)"
+            + " VALUES(?,?,?,'skill-learn',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP) ON CONFLICT(character_id,skill_id)"
+            + " DO UPDATE SET level=excluded.level,updated_at=CURRENT_TIMESTAMP");
+        var receipt = db.prepareStatement(
+            "INSERT INTO character_skill_spending(character_id,skill_id,old_level,new_level,sp_cost) VALUES(?,?,?,?,?)")) {
+      for (var target : requested.entrySet()) {
+        String id = target.getKey();
+        int level = target.getValue();
+        SkillInstanceDao.value(db, characterId, id, level);
+        skill.setLong(1, characterId);
+        skill.setString(2, id);
+        skill.setInt(3, level);
+        skill.executeUpdate();
+        receipt.setLong(1, characterId);
+        receipt.setString(2, id);
+        receipt.setInt(3, known.getOrDefault(id, 0));
+        receipt.setInt(4, level);
+        receipt.setInt(5, costs.get(id));
+        receipt.executeUpdate();
       }
     }
   }
@@ -367,11 +335,17 @@ public final class SkillLearningDao {
       findPrecedingSkill.setString(1, Long.toString(definition2.row()));
 
       try (ResultSet rows2 = findPrecedingSkill.executeQuery()) {
-        while (rows2.next()) {
-          if (currentLookup.getOrDefault(rows2.getString(1), 0) < rows2.getInt(2)) {
-            throw new SkillLearningDao.Rejected("Missing preceding skill " + rows2.getString(1), 4);
-          }
-        }
+        requirePrecedingLevels(rows2, currentLookup);
+      }
+    }
+  }
+
+  private static void requirePrecedingLevels(ResultSet rows, Map<String, Integer> levels)
+      throws java.sql.SQLException {
+    while (rows.next()) {
+      String skill = rows.getString(1);
+      if (levels.getOrDefault(skill, 0) < rows.getInt(2)) {
+        throw new Rejected("Missing preceding skill " + skill, 4);
       }
     }
   }

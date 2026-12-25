@@ -8,10 +8,7 @@ package org.jfzr.data.dao;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.Map;
-import java.util.Objects;
 import java.util.TreeMap;
 import org.jfzr.data.Database;
 
@@ -22,187 +19,126 @@ public final class QuickSlotDao {
     this.db = inputDb;
   }
 
-  public Map<Integer, QuickSlotDao.Entry> entries(long entriesId) {
-    TreeMap sortedLookup = new TreeMap();
-    new ClassSkillDao(this.db)
-        .slotOrderMap(entriesId)
-        .forEach(
-            (number, entriesKey) ->
-                sortedLookup.put(number, new QuickSlotDao.Entry("SKILL", entriesKey)));
-
-    TreeMap currentSortedLookup;
-    try (Connection connection = this.db.open();
-        PreparedStatement findCharacterItemQuickSlot =
-            connection.prepareStatement(
-                "SELECT slot,item_id FROM character_item_quick_slot WHERE character_id=? AND"
-                    + " skill_tab=0 ORDER BY slot"); ) {
-      findCharacterItemQuickSlot.setLong(1, entriesId);
-
-      try (ResultSet rows = findCharacterItemQuickSlot.executeQuery()) {
+  public Map<Integer, Entry> entries(long characterId) {
+    var slots = new TreeMap<Integer, Entry>();
+    new ClassSkillDao(db).slotOrderMap(characterId)
+        .forEach((slot, skill) -> slots.put(slot, new Entry("SKILL", skill)));
+    try (var connection = db.open(); var items = connection.prepareStatement(
+        "SELECT slot,item_id FROM character_item_quick_slot WHERE character_id=? AND skill_tab=0 ORDER BY slot")) {
+      items.setLong(1, characterId);
+      try (var rows = items.executeQuery()) {
         while (rows.next()) {
-          sortedLookup.put(rows.getInt(1), new QuickSlotDao.Entry("ITEM", rows.getString(2)));
+          slots.put(rows.getInt(1), new Entry("ITEM", rows.getString(2)));
         }
       }
-
-      currentSortedLookup = sortedLookup;
+      return slots;
     } catch (Exception failure) {
       throw new IllegalStateException("Read item quick slots failed", failure);
     }
-    return currentSortedLookup;
   }
 
-  public void set(long setId, int setIndex, int inputSetIndex, int localSetIndex, String setKey) {
-    if (!(setId > 0L
-        && inputSetIndex == 0
-        && setIndex >= 0
-        && setIndex <= 32
-        && localSetIndex >= -1
-        && localSetIndex <= 1)) {
+  public void set(long characterId, int slot, int tab, int kind, String command) {
+    if (characterId <= 0 || tab != 0 || slot < 0 || slot > 32 || kind < -1 || kind > 1) {
       throw new IllegalArgumentException("Invalid quick slot");
     }
-
-    try (Connection connection = this.db.open();
-        Statement statement = connection.createStatement(); ) {
-      statement.execute("PRAGMA busy_timeout=5000");
-      statement.execute("BEGIN IMMEDIATE");
-
+    try (var connection = db.open(); var transaction = connection.createStatement()) {
+      transaction.execute("PRAGMA busy_timeout=5000");
+      transaction.execute("BEGIN IMMEDIATE");
       try {
-        assignSkillQuickSlot(localSetIndex, setKey, connection, setId);
-
-        applyQuickSlotChange(localSetIndex, connection, setId, setKey, setIndex, inputSetIndex);
-
-        try (PreparedStatement insertCharacterQuickSlotState =
-            connection.prepareStatement(
-                "INSERT INTO character_quick_slot_state(character_id,manually_changed)"
-                    + " VALUES(?,1) ON CONFLICT(character_id) DO UPDATE SET"
-                    + " manually_changed=1")) {
-          insertCharacterQuickSlotState.setLong(1, setId);
-          insertCharacterQuickSlotState.executeUpdate();
+        validateAssignment(connection, characterId, kind, command);
+        changeSlot(connection, characterId, slot, tab, kind, command);
+        try (var marker = connection.prepareStatement(
+            "INSERT INTO character_quick_slot_state(character_id,manually_changed) VALUES(?,1)"
+                + " ON CONFLICT(character_id) DO UPDATE SET manually_changed=1")) {
+          marker.setLong(1, characterId);
+          marker.executeUpdate();
         }
-
-        statement.execute("COMMIT");
+        transaction.execute("COMMIT");
       } catch (Exception failure) {
-        statement.execute("ROLLBACK");
+        TransactionRollback.statement(transaction, failure);
         throw failure;
       }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Set quick slot failed", currentFailure);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Set quick slot failed", failure);
     }
   }
 
-  private void assignSkillQuickSlot(
-      int localSetIndex, String setKey, Connection connection, long setId) throws Exception {
-    if (localSetIndex == 1 && !Objects.<String>requireNonNullElse(setKey, "").isBlank()) {
-      try (PreparedStatement findCharacterSkill =
-          connection.prepareStatement(
-              "SELECT 1 FROM character_skill WHERE character_id=? AND skill_id=? AND"
-                  + " level>0")) {
-        findCharacterSkill.setLong(1, setId);
-        findCharacterSkill.setString(2, setKey);
-
-        try (ResultSet rows = findCharacterSkill.executeQuery()) {
-          if (!rows.next()) {
-            throw new IllegalArgumentException("Unlearned quick slot skill");
-          }
+  private static void validateAssignment(Connection db, long characterId, int kind, String command)
+      throws java.sql.SQLException {
+    if (kind < 0 || command == null || command.isBlank()) {
+      return;
+    }
+    String query = kind == 1
+        ? "SELECT 1 FROM character_skill WHERE character_id=? AND skill_id=? AND level>0"
+        : "SELECT 1 FROM character_inventory WHERE character_id=? AND item_id=? AND stack_count>0 AND equipped=0";
+    try (var owned = db.prepareStatement(query)) {
+      owned.setLong(1, characterId);
+      owned.setString(2, command);
+      try (var rows = owned.executeQuery()) {
+        if (rows.next()) {
+          return;
         }
       }
-    } else if (localSetIndex == 0 && !Objects.<String>requireNonNullElse(setKey, "").isBlank()) {
-      try (PreparedStatement findCharacterInventory =
-          connection.prepareStatement(
-              "SELECT 1 FROM character_inventory WHERE character_id=? AND item_id=? AND"
-                  + " stack_count>0 AND equipped=0")) {
-        findCharacterInventory.setLong(1, setId);
-        findCharacterInventory.setString(2, setKey);
+    }
+    throw new IllegalArgumentException(kind == 1 ? "Unlearned quick slot skill" : "Missing quick slot item");
+  }
 
-        try (ResultSet currentRows = findCharacterInventory.executeQuery()) {
-          if (!currentRows.next()) {
-            throw new IllegalArgumentException("Missing quick slot item");
-          }
-        }
+  private static void changeSlot(Connection db, long characterId, int slot, int tab, int kind,
+      String command) throws Exception {
+    Integer previous = kind == 1 ? skillSlot(db, characterId, command) : null;
+    Entry displaced = null;
+    if (slot > 0) {
+      if (previous != null && previous != slot) {
+        displaced = occupant(db, characterId, slot, tab);
+      }
+      clear(db, characterId, slot, tab);
+    }
+    if (kind == 1) {
+      try (var clearSkill = db.prepareStatement(
+          "UPDATE character_skill SET slot_order=NULL,updated_at=CURRENT_TIMESTAMP WHERE character_id=? AND skill_id=?")) {
+        clearSkill.setLong(1, characterId);
+        clearSkill.setString(2, command);
+        clearSkill.executeUpdate();
+      }
+    }
+    if (displaced != null && displaced.command() != null) {
+      clear(db, characterId, previous, tab);
+      put(db, characterId, previous, tab, displaced.type().equals("ITEM") ? 0 : 1, displaced.command());
+    }
+    if (slot > 0 && kind >= 0 && command != null && !command.isBlank()) {
+      put(db, characterId, slot, tab, kind, command);
+    }
+  }
+
+  private static Integer skillSlot(Connection db, long characterId, String command) throws java.sql.SQLException {
+    try (var find = db.prepareStatement("SELECT slot_order FROM character_skill WHERE character_id=? AND skill_id=?")) {
+      find.setLong(1, characterId);
+      find.setString(2, command);
+      try (var rows = find.executeQuery()) {
+        return rows.next() ? (Integer) rows.getObject(1) : null;
       }
     }
   }
 
-  private void applyQuickSlotChange(
-      int localSetIndex,
-      Connection connection,
-      long setId,
-      String setKey,
-      int setIndex,
-      int inputSetIndex)
-      throws Exception {
-    Integer number = null;
-    String text = null;
-    Integer currentNumber = null;
-    if (localSetIndex == 1) {
-      try (PreparedStatement currentFindCharacterSkill =
-          connection.prepareStatement(
-              "SELECT slot_order FROM character_skill WHERE character_id=? AND skill_id=?")) {
-        currentFindCharacterSkill.setLong(1, setId);
-        currentFindCharacterSkill.setString(2, setKey);
-
-        try (ResultSet localRows = currentFindCharacterSkill.executeQuery()) {
-          if (localRows.next()) {
-            number = (Integer) localRows.getObject(1);
-          }
+  private static Entry occupant(Connection db, long characterId, int slot, int tab) throws java.sql.SQLException {
+    // A stored item wins when historical data names an item and a skill in the same slot.
+    try (var item = db.prepareStatement(
+        "SELECT item_id FROM character_item_quick_slot WHERE character_id=? AND slot=? AND skill_tab=?")) {
+      item.setLong(1, characterId);
+      item.setInt(2, slot);
+      item.setInt(3, tab);
+      try (var rows = item.executeQuery()) {
+        if (rows.next()) {
+          return new Entry("ITEM", rows.getString(1));
         }
       }
     }
-
-    if (setIndex > 0) {
-      try (PreparedStatement localFindCharacterSkill =
-          connection.prepareStatement(
-              "SELECT skill_id FROM character_skill WHERE character_id=? AND slot_order=?")) {
-        localFindCharacterSkill.setLong(1, setId);
-        localFindCharacterSkill.setInt(2, setIndex);
-
-        try (ResultSet rows2 = localFindCharacterSkill.executeQuery()) {
-          if (rows2.next()) {
-            text = rows2.getString(1);
-            currentNumber = 1;
-          }
-        }
+    try (var skill = db.prepareStatement("SELECT skill_id FROM character_skill WHERE character_id=? AND slot_order=?")) {
+      skill.setLong(1, characterId);
+      skill.setInt(2, slot);
+      try (var rows = skill.executeQuery()) {
+        return rows.next() ? new Entry("SKILL", rows.getString(1)) : null;
       }
-
-      try (PreparedStatement findCharacterItemQuickSlot =
-          connection.prepareStatement(
-              "SELECT item_id FROM character_item_quick_slot WHERE character_id=? AND slot=?"
-                  + " AND skill_tab=?")) {
-        findCharacterItemQuickSlot.setLong(1, setId);
-        findCharacterItemQuickSlot.setInt(2, setIndex);
-        findCharacterItemQuickSlot.setInt(3, inputSetIndex);
-
-        try (ResultSet rows3 = findCharacterItemQuickSlot.executeQuery()) {
-          if (rows3.next()) {
-            text = rows3.getString(1);
-            currentNumber = 0;
-          }
-        }
-      }
-
-      clear(connection, setId, setIndex, inputSetIndex);
-    }
-
-    if (localSetIndex == 1) {
-      try (PreparedStatement updateCharacterSkill =
-          connection.prepareStatement(
-              "UPDATE character_skill SET slot_order=NULL,updated_at=CURRENT_TIMESTAMP WHERE"
-                  + " character_id=? AND skill_id=?")) {
-        updateCharacterSkill.setLong(1, setId);
-        updateCharacterSkill.setString(2, setKey);
-        updateCharacterSkill.executeUpdate();
-      }
-    }
-
-    if (number != null && number != setIndex && text != null && localSetIndex == 1) {
-      clear(connection, setId, number, inputSetIndex);
-      put(connection, setId, number, inputSetIndex, currentNumber, text);
-    }
-
-    if (setIndex > 0
-        && localSetIndex >= 0
-        && !Objects.<String>requireNonNullElse(setKey, "").isBlank()) {
-      put(connection, setId, setIndex, inputSetIndex, localSetIndex, setKey);
     }
   }
 
