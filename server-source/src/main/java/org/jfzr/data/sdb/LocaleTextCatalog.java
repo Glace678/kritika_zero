@@ -8,8 +8,10 @@ package org.jfzr.data.sdb;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.Locale;
+import org.jfzr.feature.WriteTxn;
 
 public final class LocaleTextCatalog {
   private static final String CREATE =
@@ -22,40 +24,52 @@ public final class LocaleTextCatalog {
 
   public static void ensurePresent(Database database, String resourceRoot) {
     try (var connection = database.open()) {
-      try (var query = connection.prepareStatement(
-              "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='locale_text'");
-          var row = query.executeQuery()) {
-        if (row.next()) {
-          return;
-        }
+      if (hasCatalog(connection)) {
+        return;
       }
-      Locale.load(resourceRoot);
-      if (!Locale.isLoaded() || Locale.entries().isEmpty()) {
+      var translations = Locale.loadEntries(resourceRoot);
+      if (translations.isEmpty()) {
         var source = Path.of(resourceRoot, "Common", "Database", "FontConfig_zh-Hans.txt");
         throw new IllegalStateException("Cannot create locale_text without original translations: " + source);
       }
-      write(connection);
+      try (var tx = new WriteTxn(connection)) {
+        // A concurrent cold start may have already installed the table while we read the file.
+        if (!hasCatalog(connection)) {
+          writeRows(connection, translations);
+        }
+        tx.commit();
+      }
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to initialize the static localization catalog", failure);
     }
   }
 
-  static void write(Connection connection) throws SQLException {
-    connection.setAutoCommit(false);
-    try (var schema = connection.createStatement()) {
-      schema.executeUpdate(CREATE);
-      insertTranslations(connection);
-      connection.commit();
-    } catch (SQLException failure) {
-      connection.rollback();
-      throw failure;
+  private static boolean hasCatalog(Connection connection) throws SQLException {
+    String sql = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='locale_text'";
+    try (var check = connection.prepareStatement(sql); var row = check.executeQuery()) {
+      return row.next();
     }
   }
 
-  private static void insertTranslations(Connection connection) throws SQLException {
+  static void write(Connection connection, Map<String, String> translations) throws SQLException {
+    try (var tx = new WriteTxn(connection)) {
+      writeRows(connection, translations);
+      tx.commit();
+    }
+  }
+
+  private static void writeRows(Connection connection, Map<String, String> translations) throws SQLException {
+    try (var schema = connection.createStatement()) {
+      schema.executeUpdate(CREATE);
+    }
+    insertTranslations(connection, translations);
+  }
+
+  private static void insertTranslations(Connection connection, Map<String, String> translations)
+      throws SQLException {
     try (var upsert = connection.prepareStatement(UPSERT)) {
       int queued = 0;
-      for (var translation : Locale.entries().entrySet()) {
+      for (var translation : translations.entrySet()) {
         upsert.setString(1, translation.getKey());
         upsert.setString(2, translation.getValue());
         upsert.addBatch();

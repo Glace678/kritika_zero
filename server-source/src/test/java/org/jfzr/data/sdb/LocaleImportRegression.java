@@ -16,14 +16,23 @@ public final class LocaleImportRegression {
   private LocaleImportRegression() {}
 
   public static void main(String[] args) throws Exception {
-    if (args.length != 3 || !List.of("full", "cold", "absent").contains(args[0])) {
-      throw new IllegalArgumentException("full|cold|absent <original Resource> <new temporary database>");
+    if (args.length != 3 || !List.of("full", "cold", "absent", "source-switch", "cold-race").contains(args[0])) {
+      throw new IllegalArgumentException(
+          "full|cold|absent|source-switch|cold-race <original Resource> <new temporary database>");
     }
     Path root = Path.of(args[1]).toRealPath();
     Path destination = Path.of(args[2]).toAbsolutePath();
     Files.createFile(destination);
     var database = new Database(destination.toString());
     try {
+      if (args[0].equals("cold-race")) {
+        verifyConcurrentInstall(database, root);
+        return;
+      }
+      if (args[0].equals("source-switch")) {
+        verifyRootSwitch(database, root, destination.getParent());
+        return;
+      }
       if (args[0].equals("absent")) {
         verifyMissingSource(database, root);
         return;
@@ -52,6 +61,58 @@ public final class LocaleImportRegression {
     }
   }
 
+  private static void verifyConcurrentInstall(Database db, Path root) throws Exception {
+    require(!Locale.isLoaded(), "cold race needs a new process");
+    try (var first = db.open(); var tx = new org.jfzr.feature.WriteTxn(first)) {
+      var importing = java.util.concurrent.CompletableFuture.runAsync(
+          () -> LocaleTextCatalog.ensurePresent(db, root.toString()));
+      long stop = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(8);
+      while (!Locale.isLoaded() && System.nanoTime() < stop) {
+        Thread.sleep(1);
+      }
+      require(Locale.isLoaded(), "second importer did not finish reading its source");
+      try (var sql = first.createStatement()) {
+        sql.execute("CREATE TABLE locale_text(key TEXT PRIMARY KEY,zh TEXT)");
+        sql.execute("INSERT INTO locale_text VALUES('Phase22.SourceSwitch','admin-first')");
+      }
+      tx.commit();
+      importing.get(12, java.util.concurrent.TimeUnit.SECONDS);
+      try (var query = first.createStatement();
+          var row = query.executeQuery("SELECT zh FROM locale_text WHERE key='Phase22.SourceSwitch'")) {
+        require(row.next() && "admin-first".equals(row.getString(1)),
+            "concurrent cold import overwrote installed text");
+      }
+    }
+    System.out.println("PASS independent SQLite write transaction preserved first installed translation");
+  }
+
+  private static void verifyRootSwitch(Database database, Path first, Path workspace) throws Exception {
+    String key = "Phase22.SourceSwitch";
+    Locale.load(first.toString());
+    require("first".equals(Locale.zh(key)), "initial root missing");
+    Path second = Files.createDirectory(workspace.resolve("second-resource"));
+    Path file = Files.createDirectories(second.resolve("Common/Database")).resolve("FontConfig_zh-Hans.txt");
+    try {
+      LocaleTextCatalog.ensurePresent(database, second.toString());
+      throw new AssertionError("the wrong dictionary silently initialized this database");
+    } catch (IllegalStateException expected) {
+      require(expected.getMessage().contains("without original translations"), "wrong missing-source error");
+    }
+    require("first".equals(Locale.zh(key)), "failed import changed the active dictionary");
+    Locale.preloadAsync(second.toString());
+    require(Locale.zh(key) == null, "selecting a missing source reused the previous runtime text");
+    Files.writeString(file, "tr \"" + key + "\" = \"second\"\n");
+    LocaleTextCatalog.ensurePresent(database, second.toString());
+    try (var sql = database.open(); var read = sql.prepareStatement("SELECT zh FROM locale_text WHERE key=?")) {
+      read.setString(1, key);
+      try (var row = read.executeQuery()) {
+        require(row.next() && "second".equals(row.getString(1)), "import used the earlier resource root");
+      }
+    }
+    require("second".equals(Locale.zh(key)), "normal lookup remained on the earlier source");
+    System.out.println("PASS both roots, missing source, subsequent source install, and stored translation");
+  }
+
   private static void verifyMissingSource(Database database, Path root) throws Exception {
     require(!Locale.isLoaded(), "missing-source control requires a fresh JVM");
     try {
@@ -60,7 +121,8 @@ public final class LocaleImportRegression {
     } catch (IllegalStateException expected) {
       require(expected.getMessage().contains("without original translations"), "unexpected failure");
     }
-    try (var connection = database.open(); var sql = connection.createStatement();
+    try (var connection = database.open();
+        var sql = connection.createStatement();
         var rows = sql.executeQuery("SELECT 1 FROM sqlite_schema WHERE name='locale_text'")) {
       require(!rows.next(), "created an empty table despite missing source");
     }
@@ -78,7 +140,8 @@ public final class LocaleImportRegression {
         var read = connection.prepareStatement("SELECT zh FROM locale_text WHERE key=?")) {
       read.setString(1, key);
       try (var rows = read.executeQuery()) {
-        require(rows.next() && "stage-local".equals(rows.getString(1)), "normal restart overwrote a custom translation");
+        require(rows.next() && "stage-local".equals(rows.getString(1)),
+            "normal restart overwrote a custom translation");
       }
     }
   }
@@ -104,7 +167,8 @@ public final class LocaleImportRegression {
     String firstText = Locale.zh(first), nextText = Locale.zh(next);
     var expected = Arrays.asList(firstText, firstText + "|" + nextText, firstText + "||" + nextText,
         null, null, null, "user-custom", firstText);
-    try (var connection = database.open(); var sql = connection.createStatement();
+    try (var connection = database.open();
+        var sql = connection.createStatement();
         var rows = sql.executeQuery("SELECT Name_cn FROM locale_example ORDER BY rowid")) {
       for (String value : expected) {
         require(rows.next() && java.util.Objects.equals(rows.getString(1), value), "translated row mismatch");
