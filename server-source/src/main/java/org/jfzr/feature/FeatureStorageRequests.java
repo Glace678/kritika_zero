@@ -12,7 +12,8 @@ import java.util.ArrayList;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
-import org.jfzr.util.Hex;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,87 +31,58 @@ final class FeatureStorageRequests {
     this.handler = handler;
   }
 
-  private static final int CLAIM_RESULT_SUCCESS = parseOr("jfzr.storage.claimResult", 0);
+  private static final int CLAIM_RESULT_SUCCESS = successCode();
 
   private static final DateTimeFormatter STORAGE_DATE =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
-  void onClaim(Session clientSession, Packet packet) {
-    long characterId = (long) clientSession.characterId();
-    byte[] currentBody = packet.body();
-    long identifier = -1L;
-    int number = -1;
-    if (currentBody != null && currentBody.length >= 12) {
-      identifier =
-          (long) i32(currentBody, 0) & 4294967295L
-              | ((long) i32(currentBody, 4) & 4294967295L) << 32;
-      number = i32(currentBody, 8);
+  void onClaim(Session session, Packet packet) {
+    byte[] payload = packet.body();
+    if (payload == null || payload.length < 12) {
+      sendClaimResult(session, 2);
+      return;
     }
-
-    log.info(
-        "[storage] 0xB9DC \u9886\u53d6\u8bf7\u6c42 orderNumber={} category={}({}) len={}",
-        new Object[] {identifier, number, StorageTab.forList(number), packet.bodyLength()});
-    if (identifier < 0L) {
-      log.warn(
-          "[storage] 0xB9DC \u672a\u89e3\u6790\u51fa orderNumber\uff08{}B\uff09\uff1a{}",
-          packet.bodyLength(),
-          Hex.toHex(currentBody, 0, Math.min(currentBody == null ? 0 : currentBody.length, 96)));
-      this.ctx.sendPacket(
-          clientSession, new Packet(35415, FeaturePackets.moveToInventoryResult(2, 0L)));
-    } else {
-      FeatureService.ClaimResult claimResult =
-          this.service.claimWithChanges(
-              handler.resolveAccountId(clientSession), characterId, identifier, number);
-      FeatureService.Result currentResult = claimResult.result();
-      log.info(
-          "[storage] 0xB9DC \u9886\u53d6 storage={} \u21d2 {} {}",
-          new Object[] {identifier, currentResult.ok(), currentResult.message()});
-
-      for (FeatureDb.InventoryChange inventoryChange : claimResult.changes()) {
-        this.ctx.sendPacket(
-            clientSession, new Packet(60812, BackpackSender.buildAcquired(inventoryChange)));
-        log.info(
-            "[storage] acquired order={} row={} tab={} slot={} stack={} added={}",
-            new Object[] {
-              identifier,
-              inventoryChange.item().id(),
-              inventoryChange.item().tab(),
-              inventoryChange.item().slot(),
-              inventoryChange.item().count(),
-              inventoryChange.added()
-            });
-      }
-
-      int currentNumber =
-          currentResult.ok() ? CLAIM_RESULT_SUCCESS : claimFailureCode(currentResult.message());
-      long currentIdentifier = 0L;
-      byte[] moveToInventoryResult =
-          FeaturePackets.moveToInventoryResult(currentNumber, currentIdentifier);
-      this.ctx.sendPacket(clientSession, new Packet(35415, moveToInventoryResult));
-      log.info(
-          "[storage] \u26050x8A57"
-              + " \u9886\u53d6\u7ed3\u679c\u4e0b\u53d1\uff08{}B\uff09\uff1aresultType={}"
-              + " storage={}",
-          new Object[] {moveToInventoryResult.length, currentNumber, identifier});
+    var fields = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);
+    long orderId = fields.getLong();
+    int category = fields.getInt();
+    if (orderId < 0) {
+      sendClaimResult(session, 2);
+      return;
     }
+    var receipt = service.claimWithChanges(handler.resolveAccountId(session),
+        session.characterId(), orderId, category);
+    for (var change : receipt.changes()) {
+      ctx.sendPacket(session, new Packet(60812, BackpackSender.buildAcquired(change)));
+    }
+    int code = claimWireCode(receipt.result());
+    sendClaimResult(session, code);
+    log.info("[storage] claim order={} category={} result={} grantedStacks={}",
+        orderId, category, receipt.result().code(), receipt.changes().size());
   }
 
-  private static int claimFailureCode(String claimFailureCodeKey) {
-    String text = claimFailureCodeKey == null ? "" : claimFailureCodeKey;
-    if (text.contains("\u80cc\u5305")) {
-      return 1;
-    } else if (text.contains("\u65e0\u6b64") || text.contains("NO_ITEM")) {
-      return 2;
-    } else {
-      return text.contains("\u5df2\u9886\u53d6") ? 4 : 2;
-    }
+  private void sendClaimResult(Session session, int code) {
+    ctx.sendPacket(session, new Packet(35415, FeaturePackets.moveToInventoryResult(code, 0L)));
   }
 
-  private static int parseOr(String orKey, int inputOffset) {
+  static int claimWireCode(FeatureService.Result result) {
+    return switch (result.code()) {
+      case "OK" -> CLAIM_RESULT_SUCCESS;
+      case "INVENTORY_FULL" -> 1;
+      case "ALREADY_RECEIVE" -> 4;
+      default -> 2;
+    };
+  }
+
+  private static int successCode() {
+    String configured = System.getProperty("jfzr.storage.claimResult");
+    if (configured == null) {
+      return 0;
+    }
     try {
-      return Integer.parseInt(System.getProperty(orKey, String.valueOf(inputOffset)).trim());
-    } catch (RuntimeException runtimeException) {
-      return inputOffset;
+      return Integer.parseInt(configured.trim());
+    } catch (NumberFormatException invalid) {
+      log.warn("[storage] Invalid configured success result; using 0");
+      return 0;
     }
   }
 

@@ -138,7 +138,7 @@ public final class FeatureDb {
 
   int nextSlotIndex(Connection connection, long nextSlotIndexId, String nextSlotIndexKey)
       throws java.sql.SQLException {
-    return InventoryStorageStore.nextSlotIndex(this, connection, nextSlotIndexId, nextSlotIndexKey);
+    return InventoryStorageStore.nextSlotIndex(connection, nextSlotIndexId, nextSlotIndexKey);
   }
 
   public boolean markClaimed(long markClaimedId, long inputMarkClaimedId) {

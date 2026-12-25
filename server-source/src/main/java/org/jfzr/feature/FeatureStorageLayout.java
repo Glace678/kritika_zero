@@ -121,7 +121,14 @@ final class FeatureStorageLayout {
       // Old installations acquire tab and slot above; never index a missing historical column.
       ddl.executeUpdate("CREATE INDEX IF NOT EXISTS idx_cash_storage_order"
           + " ON character_cash_storage(character_id,status,tab,slot_index)");
-      addMissing(ddl, "cash_product",
+      ddl.executeUpdate("CREATE INDEX IF NOT EXISTS idx_cash_storage_slots"
+          + " ON character_cash_storage(character_id,status,slot_index,tab)");
+      addProductColumns(ddl);
+    }
+  }
+
+  private static void addProductColumns(Statement ddl) throws Exception {
+    addMissing(ddl, "cash_product",
           "oid_product INTEGER NOT NULL DEFAULT 0",
           "product_name TEXT DEFAULT ''",
           "item_count INTEGER NOT NULL DEFAULT 1",
@@ -150,7 +157,6 @@ final class FeatureStorageLayout {
           "limit_time TEXT DEFAULT ''",
           "is_buyable_vip INTEGER NOT NULL DEFAULT 0",
           "is_new INTEGER NOT NULL DEFAULT 0");
-    }
   }
 
   private static void addMissing(Statement ddl, String table, String... definitions) throws Exception {

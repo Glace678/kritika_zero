@@ -141,7 +141,7 @@ final class CashShopStore {
     if (!withinPurchaseLimits(connection, character, id, account, level, limit, accountLimit)) {
       return new FeatureService.Result(false, "LIMIT", "保存箱已满或超出购买限额。", cash);
     }
-    int slot = InventoryStorageStore.nextSlotIndex(owner, connection, character, "PURCHASE");
+    int slot = InventoryStorageStore.nextSlotIndex(connection, character, "PURCHASE");
     try (var insertCharacterCashStorage =
         connection.prepareStatement(
             "INSERT INTO"

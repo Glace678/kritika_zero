@@ -69,6 +69,56 @@ public final class StorageListQueryRegression {
     expected(ids(InventoryStorageStore.page(inventory, 8, account, 0, 50)).equals(List.of(18L)), "other role");
   }
 
+  private static FeatureDb.StorageRow order(List<FeatureDb.StorageRow> rows, long id) {
+    return rows.stream().filter(row -> row.id() == id).findFirst().orElseThrow();
+  }
+
+  private static void writeAndReadLogicalSlots(FeatureDb inventory) {
+    long first = inventory.addStorage(79, 1, "Ore", "store", "purchase", 1);
+    long second = inventory.addStorage(79, 1, "Ore", "store", "ACCOUNT", 1);
+    long third = inventory.addStorage(79, 1, "Ore", "store", " ", 1);
+    long event = inventory.addStorage(79, 1, "Ore", "store", "eVeNt", 1);
+    var rows = inventory.storage(79, true);
+    var firstSlot = order(rows, first);
+    var account = order(rows, second);
+    var blank = order(rows, third);
+    var other = order(rows, event);
+    expected(firstSlot.slotIndex() == 0 && account.slotIndex() == 1 && blank.slotIndex() == 2,
+        "historical account spellings received overlapping live storage slots");
+    expected(other.slotIndex() == 0 && other.tab().equals("eVeNt"), "different page or durable label changed");
+    expected(inventory.markClaimed(second, 79), "could not free the middle slot");
+    long fill = inventory.addStorage(79, 1, "Ore", "store", "aCcOuNt", 1);
+    var replacement = order(inventory.storage(79, true), fill);
+    expected(replacement.slotIndex() == 1 && replacement.tab().equals("aCcOuNt"),
+        "first free alias slot not reused");
+    long privateId = inventory.addStorage(79, 1, "Ore", "store", "PRIVATE", 1);
+    var privateOrder = order(inventory.storage(79, true), privateId);
+    expected(privateOrder.slotIndex() == 0 && privateOrder.tab().equals("PRIVATE"), "extension label changed");
+  }
+
+  private static void semanticClaimResults() {
+    for (var entry : java.util.Map.of("OK", 0, "INVENTORY_FULL", 1, "NO_ITEM", 2,
+        "ALREADY_RECEIVE", 4, "TRANSFER_FAILED", 2).entrySet()) {
+      var result = new FeatureService.Result(entry.getKey().equals("OK"), entry.getKey(), "different text", 0);
+      expected(FeatureStorageRequests.claimWireCode(result) == entry.getValue(),
+          "claim depended on translated text");
+    }
+  }
+
+  private static void freeSlotPlan(Connection connection) throws Exception {
+    String explain = "EXPLAIN QUERY PLAN " + InventoryStorageStore.OCCUPIED_SLOTS;
+    try (var query = connection.prepareStatement(explain)) {
+      query.setInt(1, 79);
+      try (var rows = query.executeQuery()) {
+        expected(rows.next(), "missing first free slot plan");
+        String plan = rows.getString("detail");
+        System.out.println(plan);
+        expected(plan.contains("idx_cash_storage_slots") && !plan.contains("TEMP B-TREE") && !rows.next(),
+            "first free slot did not use its ordered covering index");
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     try (var db = new Database(Path.of(args[0]).toString()); var connection = db.open()) {
       try (var sql = connection.createStatement()) {
@@ -83,6 +133,9 @@ public final class StorageListQueryRegression {
       plan(connection);
       var inventory = new FeatureDb(db);
       pages(inventory);
+      writeAndReadLogicalSlots(inventory);
+      semanticClaimResults();
+      freeSlotPlan(connection);
       try (var sql = connection.createStatement()) {
         sql.execute("INSERT INTO character_cash_storage(character_id,item_row_id,status,tab,slot_index)"
             + " VALUES(70,1,'STORED','PURCHASE',0),(70,1,'STORED','PURCHASE',2),(70,1,'STORED','PURCHASE',0)");

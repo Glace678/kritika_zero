@@ -21,8 +21,14 @@ enum StorageTab {
     return selected == null ? ACCOUNT : selected;
   }
 
+  // Preserve the stored spelling of known and private labels, as in older installations.
+  static String writeLabel(String value) {
+    return value == null || value.isBlank() ? "PURCHASE" : value;
+  }
+
   static StorageTab stored(String value) {
-    if (value == null || value.isBlank() || "PURCHASE".equalsIgnoreCase(value) || "ACCOUNT".equalsIgnoreCase(value)) {
+    if (value == null || value.isBlank() || "PURCHASE".equalsIgnoreCase(value)
+        || "ACCOUNT".equalsIgnoreCase(value)) {
       return ACCOUNT;
     }
     if ("PLAYER".equalsIgnoreCase(value)) {
