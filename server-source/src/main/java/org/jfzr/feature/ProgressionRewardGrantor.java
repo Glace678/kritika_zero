@@ -131,31 +131,38 @@ public final class ProgressionRewardGrantor {
   public static List<Integer> claimedLevelRewards(Database db, long characterId)
       throws SQLException {
     try (Connection conn = db.open()) {
-      ensureSchema(conn);
-      List<Integer> out = new ArrayList<>();
-      String sql =
-          "SELECT reward_key FROM progression_reward_claim WHERE character_id=? AND reward_scope=? ORDER BY reward_key";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, characterId);
-        ps.setString(2, SCOPE_LEVEL_UP);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            String key = rs.getString(1);
-            if (key.startsWith("lv_")) {
-              out.add(Integer.parseInt(key.substring(3)));
-            }
-          }
+      if (!tableExists(conn, "progression_reward_claim")) {
+        return List.of();
+      }
+      String sql = "SELECT reward_key FROM progression_reward_claim WHERE character_id=? AND reward_scope=?";
+      try (PreparedStatement statement = conn.prepareStatement(sql)) {
+        statement.setLong(1, characterId);
+        statement.setString(2, SCOPE_LEVEL_UP);
+        return orderedLevels(statement);
+      }
+    }
+  }
+
+  private static List<Integer> orderedLevels(PreparedStatement statement) throws SQLException {
+    List<Integer> levels = new ArrayList<>();
+    try (ResultSet rows = statement.executeQuery()) {
+      while (rows.next()) {
+        String key = rows.getString(1);
+        if (key.startsWith("lv_")) {
+          levels.add(Integer.parseInt(key.substring(3)));
         }
       }
-      out.sort(Integer::compareTo);
-      return List.copyOf(out);
     }
+    levels.sort(Integer::compareTo);
+    return List.copyOf(levels);
   }
 
   public static boolean hasClaimed(Database db, long characterId, String scope, String rewardKey)
       throws SQLException {
     try (Connection conn = db.open()) {
-      ensureSchema(conn);
+      if (!tableExists(conn, "progression_reward_claim")) {
+        return false;
+      }
       String sql =
           "SELECT 1 FROM progression_reward_claim WHERE character_id=? AND reward_scope=? AND reward_key=?";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -175,22 +182,11 @@ public final class ProgressionRewardGrantor {
   }
 
   private static GrantResult inTransaction(Database db, TxWork work) throws Exception {
-    try (Connection conn = db.open();
-        Statement tx = conn.createStatement()) {
-      tx.execute("BEGIN IMMEDIATE");
-      try {
-        ensureSchema(conn);
-        GrantResult res = work.run(conn);
-        tx.execute("COMMIT");
-        return res;
-      } catch (Exception ex) {
-        try {
-          tx.execute("ROLLBACK");
-        } catch (SQLException rollbackErr) {
-          ex.addSuppressed(rollbackErr);
-        }
-        throw ex;
-      }
+    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      ensureSchema(conn);
+      GrantResult result = work.run(conn);
+      tx.commit();
+      return result;
     }
   }
 
@@ -199,7 +195,8 @@ public final class ProgressionRewardGrantor {
     long now = System.currentTimeMillis() / 1000L;
     int inserted;
     String claimSql =
-        "INSERT OR IGNORE INTO progression_reward_claim(character_id,reward_scope,reward_key,items_summary,gold_granted,claimed_at) "
+        "INSERT OR IGNORE INTO progression_reward_claim"
+            + "(character_id,reward_scope,reward_key,items_summary,gold_granted,claimed_at) "
             + "VALUES(?,?,?,?,?,?)";
     try (PreparedStatement ps = conn.prepareStatement(claimSql)) {
       ps.setLong(1, owner);
@@ -231,15 +228,7 @@ public final class ProgressionRewardGrantor {
               + "WHERE CAST(d.Level AS INTEGER)=? ORDER BY l.row_id LIMIT 12";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, targetLevel);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            String id = rs.getString(1);
-            int cnt = Math.max(1, rs.getInt(2));
-            if (id != null && !id.isBlank() && itemUsable(conn, id)) {
-              items.merge(id, cnt, Math::addExact);
-            }
-          }
-        }
+        addLevelItems(conn, ps, items);
       }
     }
     if (items.isEmpty()) {
@@ -248,6 +237,18 @@ public final class ProgressionRewardGrantor {
     }
     long gold = 1000L * targetLevel;
     return new RewardBundle(gold, items);
+  }
+
+  private static void addLevelItems(Connection conn, PreparedStatement statement,
+      Map<String, Integer> items) throws SQLException {
+    try (ResultSet rows = statement.executeQuery()) {
+      while (rows.next()) {
+        String id = rows.getString(1);
+        if (id != null && !id.isBlank() && itemUsable(conn, id)) {
+          items.merge(id, Math.max(1, rows.getInt(2)), Math::addExact);
+        }
+      }
+    }
   }
 
   private static Map<String, Integer> firstExistingItem(Connection conn, String itemId, int count)

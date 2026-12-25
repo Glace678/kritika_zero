@@ -11,7 +11,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map.Entry;
+import java.sql.SQLException;
 import java.util.Map;
 import java.util.UUID;
 import org.jfzr.data.dao.ConsumableUseDao.Outcome;
@@ -22,297 +22,158 @@ import static org.jfzr.data.dao.PackageClaims.readConsumablePackage;
 final class ConsumableEffects {
   private ConsumableEffects() {}
 
-  static ConsumableUseDao.Outcome applyVerifiedConsumable(
-      Connection connection,
-      Statement statement,
-      long useId,
-      String useKey,
-      int localUseIndex,
-      Map<String, Integer> lookup,
-      FeatureDb.InvRow invRow,
-      QuestRulesDao.Value localValue,
-      String value2)
-      throws Exception {
-    ConsumableUseDao.Outcome levelFailure =
-        rejectOutsideItemLevel(connection, statement, useId, localValue);
-    if (levelFailure != null) {
-      return levelFailure;
+  static Outcome applyVerifiedConsumable(Connection conn, Statement tx, long owner, String explicitItem,
+      int opened, Map<String, Integer> picks, FeatureDb.InvRow source, QuestRulesDao.Value usable,
+      String effect) throws Exception {
+    Outcome invalidLevel = rejectOutsideItemLevel(conn, tx, owner, usable);
+    if (invalidLevel != null) {
+      return invalidLevel;
     }
-    Map currentLookup = localValue.child("Params").pairs();
-    ArrayList entries = new ArrayList();
-    String currentText = "";
-    String value4 = localValue.value("CooldownCategory");
-    ItemCooldown cooldown = readItemCooldown(connection, statement, useId, value4);
+    String category = usable.value("CooldownCategory");
+    ItemCooldown cooldown = readItemCooldown(conn, tx, owner, category);
     if (cooldown.failure() != null) {
       return cooldown.failure();
     }
-    long currentTimeMillis = cooldown.startedAt();
-    long identifier = cooldown.duration();
-    LinkedHashMap orderedLookup = new LinkedHashMap();
-    ItemTitle effect =
-        prepareConsumableEffect(
-            connection,
-            statement,
-            useId,
-            useKey,
-            localUseIndex,
-            lookup,
-            invRow,
-            value2,
-            currentLookup,
-            orderedLookup);
-    if (effect.failure() != null) {
-      return effect.failure();
+    Map<String, Integer> pending = new LinkedHashMap<>();
+    Map<String, String> params = usable.child("Params").pairs();
+    ItemTitle title = effect.equals("ACTIVE_TITLE")
+        ? validateConsumableTitle(conn, tx, owner, explicitItem, opened, params)
+        : new ItemTitle(null, readConsumablePackage(conn, tx, owner, explicitItem, opened, picks,
+            source, effect, params, pending));
+    if (title.failure() != null) {
+      return title.failure();
     }
-    String localText = effect.value();
-    int number3 = invRow.count() - localUseIndex;
-    currentText =
-        grantConsumedItem(
-            connection,
-            useId,
-            localUseIndex,
-            invRow,
-            number3,
-            localText,
-            orderedLookup,
-            entries,
-            identifier,
-            value4,
-            currentTimeMillis,
-            value2);
-    statement.execute("COMMIT");
-    return new ConsumableUseDao.Outcome(
-        "OK", value2, invRow, number3, List.copyOf(entries), currentText);
+    List<FeatureDb.InventoryChange> granted = new ArrayList<>();
+    int remaining = source.count() - opened;
+    debitConsumableStack(conn, owner, source, remaining);
+    String detail = grantContents(conn, owner, source, title.value(), pending, granted);
+    recordConsumableUsage(conn, owner, source, cooldown.duration(), category,
+        cooldown.startedAt(), effect, detail);
+    tx.execute("COMMIT");
+    return new Outcome("OK", effect, source, remaining, List.copyOf(granted), detail);
   }
 
-  static ConsumableUseDao.Outcome rejectOutsideItemLevel(
-      Connection connection, Statement statement, long useId, QuestRulesDao.Value localValue)
-      throws Exception {
-    String value3 = localValue.value("LimitLevel");
-    if (!value3.isBlank()) {
-      String[] parts = value3.replace("(", "").replace(")", "").split(",");
-      if (parts.length != 2) {
-        throw new IllegalArgumentException("Invalid item level range");
-      }
-
-      int currentNumber = Integer.parseInt(parts[0].trim());
-      int localNumber = Integer.parseInt(parts[1].trim());
-
-      int number2;
-      try (PreparedStatement findGameCharacter =
-          connection.prepareStatement("SELECT level FROM game_character WHERE id=?")) {
-        findGameCharacter.setLong(1, useId);
-
-        try (ResultSet localRows = findGameCharacter.executeQuery()) {
-          if (!localRows.next()) {
-            return reject(statement, "NO_CHARACTER");
-          }
-
-          number2 = localRows.getInt(1);
+  private static Outcome rejectOutsideItemLevel(Connection conn, Statement tx, long owner,
+      QuestRulesDao.Value usable) throws Exception {
+    String limits = usable.value("LimitLevel");
+    if (limits.isBlank()) {
+      return null;
+    }
+    String[] bounds = limits.replace("(", "").replace(")", "").split(",");
+    if (bounds.length != 2) {
+      throw new IllegalArgumentException("Invalid item level range");
+    }
+    int min = Integer.parseInt(bounds[0].trim());
+    int max = Integer.parseInt(bounds[1].trim());
+    try (PreparedStatement statement = conn.prepareStatement("SELECT level FROM game_character WHERE id=?")) {
+      statement.setLong(1, owner);
+      try (ResultSet rows = statement.executeQuery()) {
+        if (!rows.next()) {
+          return reject(tx, "NO_CHARACTER");
         }
-      }
-
-      if (currentNumber > 0 && number2 < currentNumber
-          || localNumber > 0 && number2 > localNumber) {
-        return reject(statement, "LEVEL_LIMIT");
+        int level = rows.getInt(1);
+        return (min > 0 && level < min || max > 0 && level > max) ? reject(tx, "LEVEL_LIMIT") : null;
       }
     }
-
-    return null;
   }
 
-  static ItemCooldown readItemCooldown(
-      Connection connection, Statement statement, long useId, String value4) throws Exception {
-    long identifier = 0L;
-    long currentTimeMillis = System.currentTimeMillis();
-    if (!value4.isBlank() && !value4.equals("NONE")) {
-      try (PreparedStatement findItemCooldownInfo =
-          connection.prepareStatement(
-              "SELECT Cooldown FROM ItemCooldownInfo WHERE Id=? ORDER BY CASE WHEN src_file='Item/ItemCooldown_CN.xml' THEN 0 ELSE 1 END,row_id LIMIT 1")) {
-        findItemCooldownInfo.setString(1, value4);
+  private record ItemCooldown(long startedAt, long duration, Outcome failure) {}
 
-        try (ResultSet rows2 = findItemCooldownInfo.executeQuery()) {
-          if (!rows2.next()) {
-            return new ItemCooldown(
-                currentTimeMillis, identifier, reject(statement, "UNKNOWN_COOLDOWN"));
-          }
-
-          identifier = Math.multiplyExact(rows2.getLong(1), 1000);
+  private static ItemCooldown readItemCooldown(Connection conn, Statement tx, long owner,
+      String category) throws Exception {
+    long now = System.currentTimeMillis();
+    if (category.isBlank() || category.equals("NONE")) {
+      return new ItemCooldown(now, 0, null);
+    }
+    String sql = "SELECT Cooldown FROM ItemCooldownInfo WHERE Id=? "
+        + "ORDER BY CASE WHEN src_file='Item/ItemCooldown_CN.xml' THEN 0 ELSE 1 END,row_id LIMIT 1";
+    long duration;
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      statement.setString(1, category);
+      try (ResultSet rows = statement.executeQuery()) {
+        if (!rows.next()) {
+          return new ItemCooldown(now, 0, reject(tx, "UNKNOWN_COOLDOWN"));
         }
+        duration = Math.multiplyExact(rows.getLong(1), 1000L);
       }
+    }
+    String clock = "SELECT expires_ms FROM character_item_cooldown WHERE character_id=? AND category=?";
+    try (PreparedStatement statement = conn.prepareStatement(clock)) {
+      statement.setLong(1, owner);
+      statement.setString(2, category);
+      try (ResultSet rows = statement.executeQuery()) {
+        boolean active = rows.next() && rows.getLong(1) > now;
+        return new ItemCooldown(now, duration, active ? reject(tx, "COOLDOWN_NOT_FINISHED") : null);
+      }
+    }
+  }
 
-      try (PreparedStatement findCharacterItemCooldown =
-          connection.prepareStatement(
-              "SELECT expires_ms FROM character_item_cooldown WHERE character_id=? AND category=?")) {
-        findCharacterItemCooldown.setLong(1, useId);
-        findCharacterItemCooldown.setString(2, value4);
+  private record ItemTitle(String value, Outcome failure) {}
 
-        try (ResultSet rows3 = findCharacterItemCooldown.executeQuery()) {
-          if (rows3.next() && rows3.getLong(1) > currentTimeMillis) {
-            return new ItemCooldown(
-                currentTimeMillis, identifier, reject(statement, "COOLDOWN_NOT_FINISHED"));
-          }
+  private static ItemTitle validateConsumableTitle(Connection conn, Statement tx, long owner,
+      String explicitItem, int opened, Map<String, String> params) throws Exception {
+    String title = params.get("TitleId");
+    if (explicitItem != null || opened != 1 || title == null || params.size() != 1) {
+      return new ItemTitle(null, reject(tx, "UNVERIFIED_EFFECT"));
+    }
+    String sql = "SELECT definition_xml FROM quest_title_definition WHERE title_id=?";
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      statement.setString(1, title);
+      try (ResultSet rows = statement.executeQuery()) {
+        if (!rows.next()) {
+          return new ItemTitle(null, reject(tx, "UNKNOWN_TITLE"));
+        }
+        var rule = QuestRulesDao.parse(rows.getString(1));
+        if (!rule.child("PeriodOption").empty() || !rule.child("EventOptionList").empty()) {
+          return new ItemTitle(null, reject(tx, "UNVERIFIED_TITLE"));
         }
       }
     }
-
-    return new ItemCooldown(currentTimeMillis, identifier, null);
-  }
-
-  record ItemCooldown(long startedAt, long duration, ConsumableUseDao.Outcome failure) {}
-
-  static ItemTitle validateConsumableTitle(
-      Connection connection,
-      Statement statement,
-      long useId,
-      String useKey,
-      int localUseIndex,
-      Map currentLookup)
-      throws Exception {
-    if (useKey != null || localUseIndex != 1) {
-      return new ItemTitle(null, reject(statement, "UNVERIFIED_EFFECT"));
-    }
-
-    String localText = (String) currentLookup.get("TitleId");
-    if (localText == null || currentLookup.size() != 1) {
-      return new ItemTitle(null, reject(statement, "UNVERIFIED_EFFECT"));
-    }
-
-    try (PreparedStatement findQuestTitleDefinition =
-        connection.prepareStatement(
-            "SELECT definition_xml FROM quest_title_definition WHERE title_id=?")) {
-      findQuestTitleDefinition.setString(1, localText);
-
-      try (ResultSet rows4 = findQuestTitleDefinition.executeQuery()) {
-        if (!rows4.next()) {
-          return new ItemTitle(null, reject(statement, "UNKNOWN_TITLE"));
-        }
-
-        QuestRulesDao.Value value5 = QuestRulesDao.parse(rows4.getString(1));
-        if (!value5.child("PeriodOption").empty() || !value5.child("EventOptionList").empty()) {
-          return new ItemTitle(null, reject(statement, "UNVERIFIED_TITLE"));
+    sql = "SELECT 1 FROM character_quest_title WHERE character_id=? AND title_id=?";
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      statement.setLong(1, owner);
+      statement.setString(2, title);
+      try (ResultSet rows = statement.executeQuery()) {
+        if (rows.next()) {
+          return new ItemTitle(null, reject(tx, "TITLE_ALREADY_ACTIVE"));
         }
       }
     }
-
-    try (PreparedStatement findCharacterQuestTitle =
-        connection.prepareStatement(
-            "SELECT 1 FROM character_quest_title WHERE character_id=? AND title_id=?")) {
-      findCharacterQuestTitle.setLong(1, useId);
-      findCharacterQuestTitle.setString(2, localText);
-
-      try (ResultSet rows5 = findCharacterQuestTitle.executeQuery()) {
-        if (rows5.next()) {
-          return new ItemTitle(null, reject(statement, "TITLE_ALREADY_ACTIVE"));
-        }
-      }
-    }
-
-    return new ItemTitle(localText, null);
+    return new ItemTitle(title, null);
   }
 
-  record ItemTitle(String value, ConsumableUseDao.Outcome failure) {}
-
-  static String grantConsumedItem(
-      Connection connection,
-      long useId,
-      int localUseIndex,
-      FeatureDb.InvRow invRow,
-      int number3,
-      String localText,
-      LinkedHashMap orderedLookup,
-      ArrayList entries,
-      long identifier,
-      String value4,
-      long currentTimeMillis,
-      String value2)
-      throws Exception {
-    String currentText;
-
-    debitConsumableStack(connection, useId, localUseIndex, invRow, number3);
-    if (localText != null) {
-      try (PreparedStatement insertCharacterQuestTitle =
-          connection.prepareStatement(
-              "INSERT INTO character_quest_title(character_id,title_id,source_quest) VALUES(?,?,?)")) {
-        insertCharacterQuestTitle.setLong(1, useId);
-        insertCharacterQuestTitle.setString(2, localText);
-        insertCharacterQuestTitle.setString(3, "item:" + invRow.itemId() + ":" + invRow.id());
-        insertCharacterQuestTitle.executeUpdate();
+  private static String grantContents(Connection conn, long owner, FeatureDb.InvRow source,
+      String title, Map<String, Integer> pending, List<FeatureDb.InventoryChange> granted) throws Exception {
+    if (title == null) {
+      for (var reward : pending.entrySet()) {
+        granted.addAll(RewardInventory.give(conn, owner, reward.getKey(), reward.getValue()));
       }
-
-      currentText = localText;
-    } else {
-      for (Entry entry :
-          (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (orderedLookup.entrySet())) {
-        entries.addAll(
-            RewardInventory.give(
-                connection, useId, (String) entry.getKey(), (Integer) entry.getValue()));
-      }
-
-      currentText = orderedLookup.toString();
+      return pending.toString();
     }
-
-    recordConsumableUsage(
-        connection, useId, invRow, identifier, value4, currentTimeMillis, value2, currentText);
-    return currentText;
+    String sql = "INSERT INTO character_quest_title(character_id,title_id,source_quest) VALUES(?,?,?)";
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      statement.setLong(1, owner);
+      statement.setString(2, title);
+      statement.setString(3, "item:" + source.itemId() + ":" + source.id());
+      statement.executeUpdate();
+    }
+    return title;
   }
 
-  static ItemTitle prepareConsumableEffect(
-      Connection connection,
-      Statement statement,
-      long useId,
-      String useKey,
-      int localUseIndex,
-      Map<String, Integer> lookup,
-      FeatureDb.InvRow invRow,
-      String value2,
-      Map currentLookup,
-      LinkedHashMap orderedLookup)
-      throws Exception {
-    String localText = null;
-    if (value2.equals("ACTIVE_TITLE")) {
-      ItemTitle title =
-          validateConsumableTitle(
-              connection, statement, useId, useKey, localUseIndex, currentLookup);
-      if (title.failure() != null) {
-        return title;
+  private static void debitConsumableStack(Connection conn, long owner, FeatureDb.InvRow source,
+      int remaining) throws SQLException {
+    String where = " WHERE id=? AND character_id=? AND stack_count=?";
+    String sql = (remaining == 0 ? "DELETE FROM character_inventory"
+        : "UPDATE character_inventory SET stack_count=?") + where;
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      int slot = 1;
+      if (remaining != 0) {
+        statement.setInt(slot++, remaining);
       }
-      localText = title.value();
-    } else {
-      ConsumableUseDao.Outcome packageFailure =
-          readConsumablePackage(
-              connection,
-              statement,
-              useId,
-              useKey,
-              localUseIndex,
-              lookup,
-              invRow,
-              value2,
-              currentLookup,
-              orderedLookup);
-      if (packageFailure != null) {
-        return new ItemTitle(null, packageFailure);
-      }
-    }
-
-    return new ItemTitle(localText, null);
-  }
-
-  static void debitConsumableStack(
-      Connection connection, long useId, int localUseIndex, FeatureDb.InvRow invRow, int number3)
-      throws java.sql.SQLException {
-    try (PreparedStatement deleteCharacterInventory =
-        connection.prepareStatement(
-            number3 == 0
-                ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND stack_count=?"
-                : "UPDATE character_inventory SET stack_count=stack_count-"
-                    + localUseIndex
-                    + " WHERE id=? AND character_id=? AND stack_count=?")) {
-      deleteCharacterInventory.setLong(1, invRow.id());
-      deleteCharacterInventory.setLong(2, useId);
-      deleteCharacterInventory.setInt(3, invRow.count());
-      if (deleteCharacterInventory.executeUpdate() != 1) {
+      statement.setLong(slot++, source.id());
+      statement.setLong(slot++, owner);
+      statement.setInt(slot, source.count());
+      if (statement.executeUpdate() != 1) {
         throw new IllegalStateException("Input stack changed");
       }
     }
@@ -320,21 +181,21 @@ final class ConsumableEffects {
 
   static void recordConsumableUsage(
       Connection connection,
-      long useId,
-      FeatureDb.InvRow invRow,
-      long identifier,
-      String value4,
-      long currentTimeMillis,
-      String value2,
-      String currentText)
+      long owner,
+      FeatureDb.InvRow source,
+      long duration,
+      String category,
+      long startedAt,
+      String effect,
+      String detail)
       throws java.sql.SQLException {
-    if (identifier > 0L) {
+    if (duration > 0L) {
       try (PreparedStatement insertCharacterItemCooldown =
           connection.prepareStatement(
               "INSERT INTO character_item_cooldown VALUES(?,?,?) ON CONFLICT(character_id,category) DO UPDATE SET expires_ms=excluded.expires_ms")) {
-        insertCharacterItemCooldown.setLong(1, useId);
-        insertCharacterItemCooldown.setString(2, value4);
-        insertCharacterItemCooldown.setLong(3, Math.addExact(currentTimeMillis, identifier));
+        insertCharacterItemCooldown.setLong(1, owner);
+        insertCharacterItemCooldown.setString(2, category);
+        insertCharacterItemCooldown.setLong(3, Math.addExact(startedAt, duration));
         insertCharacterItemCooldown.executeUpdate();
       }
     }
@@ -343,11 +204,11 @@ final class ConsumableEffects {
         connection.prepareStatement(
             "INSERT INTO character_item_use_event(event_id,character_id,item_id,inventory_id,effect,result_detail) VALUES(?,?,?,?,?,?)")) {
       insertCharacterItemUseEvent.setString(1, UUID.randomUUID().toString());
-      insertCharacterItemUseEvent.setLong(2, useId);
-      insertCharacterItemUseEvent.setString(3, invRow.itemId());
-      insertCharacterItemUseEvent.setLong(4, invRow.id());
-      insertCharacterItemUseEvent.setString(5, value2);
-      insertCharacterItemUseEvent.setString(6, currentText);
+      insertCharacterItemUseEvent.setLong(2, owner);
+      insertCharacterItemUseEvent.setString(3, source.itemId());
+      insertCharacterItemUseEvent.setLong(4, source.id());
+      insertCharacterItemUseEvent.setString(5, effect);
+      insertCharacterItemUseEvent.setString(6, detail);
       insertCharacterItemUseEvent.executeUpdate();
     }
   }
