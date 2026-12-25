@@ -126,6 +126,25 @@ public final class LobbyCheck {
     check(saved.equals(stats(db, OWNER)), "lobby action changed settled scores");
   }
 
+  private static void belowFirstPage(Database db) throws Exception {
+    String seed = "INSERT INTO pvp_player_rating(character_id,player_name,rating,wins,updated_at) "
+        + "VALUES(?, 'top page fixture', 2500, 100, 1)";
+    try (Connection write = db.open(); PreparedStatement insert = write.prepareStatement(seed)) {
+      write.setAutoCommit(false);
+      for (int i = 0; i < 101; i++) {
+        insert.setInt(1, OWNER + 100 + i);
+        insert.addBatch();
+      }
+      insert.executeBatch();
+      write.commit();
+    }
+    observe(db, player(OWNER), 1784);
+    var capped = send(db, player(OWNER), PvpMatchService.OP_RANK_LIST, EMPTY);
+    check(((Number) capped.get("ListCount")).intValue() == 100, "uncapped rank page");
+    check(((Number) capped.get("PvpGradeNumber")).intValue() == 4, "no personal grade below page one");
+    observe(db, player(OWNER + 2), 0);
+  }
+
   private static void independentWorld(Database original, Path file) throws Exception {
     Database other = new Database(file.toString());
     try {
@@ -149,6 +168,7 @@ public final class LobbyCheck {
     Database db = new Database(file.toString());
     try {
       verifyPlayers(db);
+      belowFirstPage(db);
       independentWorld(db, root.resolve("other.sqlite"));
     } finally {
       close(db);

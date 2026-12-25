@@ -42,7 +42,8 @@ final class PvpPacketHandler {
     if (op == PvpMatchService.OP_CREATE_ROOM || op == PvpMatchService.OP_TRIAL) {
       String roomName = tryReadWideString(packet.body(), 0);
       String finalName = roomName.isEmpty() ? "ArenaRoom" : roomName;
-      int room = PvpMatchService.createRoom(dao, characterId, name, finalName, "1V1", "Arena01", 2, 3, op == PvpMatchService.OP_CREATE_ROOM);
+      int room = PvpMatchService.createRoom(dao, characterId, name, finalName, "1V1", "Arena01",
+          2, 3, op == PvpMatchService.OP_CREATE_ROOM);
       overrides.put("RoomName", finalName);
       overrides.put("RoomSerial", room);
       overrides.put("RoomNumber", (long) room);
@@ -74,12 +75,11 @@ final class PvpPacketHandler {
   private static boolean handleMatchOps(
       P12WaveStateDao dao, int characterId, String name, int op, Map<String, Object> overrides) {
     if (op == PvpMatchService.OP_RANK_LIST) {
-      List<PvpMatchService.PvpRankRow> rows = PvpMatchService.leaderboard(dao, 100);
-      overrides.put("ListCount", (long) rows.size());
-      PvpMatchService.PvpRankRow mine = rows.stream().filter(r -> r.characterId() == characterId).findFirst().orElse(null);
-      overrides.put("PvpGradeNumber", mine == null ? 0L : (long) mine.gradeNumber());
-      overrides.put("BattlePoint", mine == null ? 0L : (long) mine.rating());
-      overrides.put("BattlePointOnline", mine == null ? 0L : (long) mine.rating());
+      var summary = PvpMatchViews.summary(dao, characterId);
+      overrides.put("ListCount", (long) summary.shown());
+      overrides.put("PvpGradeNumber", (long) summary.grade());
+      overrides.put("BattlePoint", (long) summary.rating());
+      overrides.put("BattlePointOnline", (long) summary.rating());
       overrides.put("Result", 0);
       return true;
     }
@@ -127,8 +127,8 @@ final class PvpPacketHandler {
       return true;
     }
     if (op == PvpMatchService.OP_TOURN_PART_REWARD) {
-      PvpMatchService.SeasonRewardResult res = PvpMatchService.claimSeasonReward(dao, characterId, PvpMatchService.DEFAULT_SEASON_ID);
-      overrides.put("Result", res.claimed() ? 0 : 1);
+      var reward = PvpMatchService.claimSeasonReward(dao, characterId, PvpMatchService.DEFAULT_SEASON_ID);
+      overrides.put("Result", reward.claimed() ? 0 : 1);
       return true;
     }
     if (op == PvpMatchService.OP_TOURN_PART_INFO || op == PvpMatchService.OP_TOURN_RANK_INFO
@@ -270,17 +270,12 @@ final class PvpPacketHandler {
     dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
       int room = PvpMatchStore.findActiveRoom(conn, loserId);
-      int opp = room > 0 ? PvpMatchStore.findOpponentInRoom(conn, room, loserId) : 0;
-      if (room > 0 && opp > 0) {
-        long now = System.currentTimeMillis();
-        var wOld = PvpMatchStore.loadPracticeRating(conn, opp, now);
-        var lOld = PvpMatchStore.loadPracticeRating(conn, loserId, now);
-        var wNew = wOld.period(List.of(new org.jfzr.pvp.arena.PracticeRating.Game(lOld, org.jfzr.pvp.arena.PracticeRating.Result.WIN)));
-        var lNew = lOld.period(List.of(new org.jfzr.pvp.arena.PracticeRating.Game(wOld, org.jfzr.pvp.arena.PracticeRating.Result.LOSS)));
-        PvpMatchStore.applyRatingUpdate(conn, opp, wNew, (int) Math.round(wNew.points()), 1, 0, 0, now);
-        PvpMatchStore.applyRatingUpdate(conn, loserId, lNew, (int) Math.round(lNew.points()), 0, 1, 0, now);
-        PvpMatchStore.insertMatchHistory(conn, room, opp, loserId, false, (int) Math.round(wOld.points()), (int) Math.round(wNew.points()), (int) Math.round(lOld.points()), (int) Math.round(lNew.points()), now);
-        PvpMatchStore.markRoomSettled(conn, room, now);
+      if (room <= 0) {
+        return null;
+      }
+      int winner = PvpMatchStore.findOpponentInRoom(conn, room, loserId);
+      if (winner > 0) {
+        PvpMatchService.recordResult(conn, room, winner, loserId, false, System.currentTimeMillis());
       }
       return null;
     });

@@ -272,7 +272,9 @@ final class PvpMatchStore {
   }
 
   static int findOpponentInRoom(Connection conn, int roomSerial, int selfId) throws SQLException {
-    String sql = "SELECT character_id FROM pvp_room_member WHERE room_serial=? AND character_id<>? LIMIT 1";
+    String sql = "SELECT other.character_id FROM pvp_room_member me "
+        + "JOIN pvp_room_member other ON other.room_serial=me.room_serial AND other.team<>me.team "
+        + "WHERE me.room_serial=? AND me.character_id=? ORDER BY other.character_id LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       ps.setInt(2, selfId);

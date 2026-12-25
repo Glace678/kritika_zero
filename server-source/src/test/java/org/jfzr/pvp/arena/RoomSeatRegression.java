@@ -50,6 +50,39 @@ public final class RoomSeatRegression {
     }
   }
 
+  private static int awardedWinner(P12WaveStateDao dao, int room) throws Exception {
+    String sql = "SELECT winner_id FROM pvp_match_history WHERE room_serial=?";
+    try (var conn = dao.database().open(); var query = conn.prepareStatement(sql)) {
+      query.setInt(1, room);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return 0;
+        }
+        int winner = rows.getInt(1);
+        if (rows.next()) {
+          throw new AssertionError("one forfeit recorded twice");
+        }
+        return winner;
+      }
+    }
+  }
+
+  private static void teamForfeit(P12WaveStateDao dao) throws Exception {
+    int host = 7301, teammate = 7299, opponent = 7304;
+    int room = PvpMatchService.createRoom(dao, host, "Host", "Teams", "PARTY", "Arena01", 4, 3, false);
+    boolean sameSide = PvpMatchService.joinRoom(dao, room, teammate, "Teammate", 1);
+    boolean otherSide = PvpMatchService.joinRoom(dao, room, opponent, "Opponent", 2);
+    if (!sameSide || !otherSide) {
+      throw new AssertionError("failed to form both teams");
+    }
+    send(dao, host, PvpMatchService.OP_START_PVP, new byte[0]);
+    send(dao, host, PvpMatchService.OP_GIVE_UP, new byte[0]);
+    send(dao, host, PvpMatchService.OP_GIVE_UP, new byte[0]);
+    if (awardedWinner(dao, room) != opponent) {
+      throw new AssertionError("team forfeit awarded the same side instead of its opponent");
+    }
+  }
+
   public static void run(P12WaveStateDao dao) throws Exception {
     int host = 7111, first = 7112, second = 7113, third = 7114, last = 7115;
     int room = PvpMatchService.createRoom(dao, host, "Host", "Seats", "PARTY", "Arena01", 4, 3, false);
@@ -76,6 +109,8 @@ public final class RoomSeatRegression {
     if (!problems.isEmpty()) {
       throw new AssertionError(String.join("; ", problems));
     }
+    teamForfeit(dao);
+    System.out.println("team forfeit chooses a real opponent; repeat creates no extra result");
     System.out.println("ordinary four-seat room, ready replay, middle vacancy and settled room verified");
   }
 }

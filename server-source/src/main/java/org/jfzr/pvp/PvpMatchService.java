@@ -283,7 +283,11 @@ public final class PvpMatchService {
     if (state.isEmpty() || "SETTLED".equals(state)) {
       throw new BusinessRejectionException("Room missing or already settled: " + roomSerial);
     }
-    long now = System.currentTimeMillis();
+    return recordResult(conn, roomSerial, winnerId, loserId, draw, System.currentTimeMillis());
+  }
+
+  static MatchSettlement recordResult(
+      Connection conn, int roomSerial, int winnerId, int loserId, boolean draw, long now) throws SQLException {
     PracticeRating wOld = PvpMatchStore.loadPracticeRating(conn, winnerId, now);
     PracticeRating lOld = PvpMatchStore.loadPracticeRating(conn, loserId, now);
     PracticeRating.Result wRes = draw ? PracticeRating.Result.DRAW : PracticeRating.Result.WIN;
@@ -354,27 +358,7 @@ public final class PvpMatchService {
   }
 
   public static List<PvpRankRow> leaderboard(P12WaveStateDao dao, int limit) {
-    if (dao == null || limit <= 0) {
-      return List.of();
-    }
-    try (Connection conn = dao.database().open()) {
-      if (!hasTable(conn, "pvp_player_rating")) {
-        return List.of();
-      }
-      String sql = "SELECT character_id, player_name, rating, wins, losses, draws, streak, tier "
-          + "FROM pvp_player_rating ORDER BY rating DESC, wins DESC, character_id ASC LIMIT ?";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, Math.min(200, limit));
-        return OrderedResults.read(ps, (row, rank) -> {
-          int rating = row.getInt(3);
-          return new PvpRankRow(rank, row.getInt(1), row.getString(2), rating,
-              row.getInt(4), row.getInt(5), row.getInt(6), row.getInt(7),
-              row.getString(8), gradeForRating(rating));
-        });
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to load PvP leaderboard", failure);
-    }
+    return PvpMatchViews.leaderboard(dao, limit);
   }
 
   public static boolean dequeue(P12WaveStateDao dao, int characterId) {
@@ -391,28 +375,7 @@ public final class PvpMatchService {
   }
 
   public static List<MatchHistoryRow> history(P12WaveStateDao dao, int characterId, int limit) {
-    if (dao == null || limit <= 0) {
-      return List.of();
-    }
-    try (Connection conn = dao.database().open()) {
-      if (!hasTable(conn, "pvp_match_history")) {
-        return List.of();
-      }
-      String sql = "SELECT match_id,room_serial,season_id,mode,winner_id,loser_id,is_draw,"
-          + "winner_rating_before,winner_rating_after,loser_rating_before,loser_rating_after,settled_at "
-          + "FROM pvp_match_history WHERE winner_id=? OR loser_id=? ORDER BY match_id DESC LIMIT ?";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, characterId);
-        ps.setInt(2, characterId);
-        ps.setInt(3, Math.min(100, limit));
-        return OrderedResults.read(ps, (row, ordinal) -> new MatchHistoryRow(
-            row.getLong(1), row.getInt(2), row.getInt(3), row.getString(4),
-            row.getInt(5), row.getInt(6), row.getInt(7) != 0, row.getInt(8), row.getInt(9),
-            row.getInt(10), row.getInt(11), row.getLong(12)));
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to load PvP match history", failure);
-    }
+    return PvpMatchViews.history(dao, characterId, limit);
   }
 
   public static void handlePacket(
