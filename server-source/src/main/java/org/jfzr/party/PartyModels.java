@@ -148,9 +148,11 @@ public final class PartyModels {
       int parallelMazeStep,
       List<MemberSnapshot> members) {}
 
-  public record InviteRecord(int partySerial, int inviterCharId, String inviterName, String inviteeName, long createdAtNs) {}
+  public record InviteRecord(int partySerial, int inviterCharId, String inviterName, String inviteeName,
+      long createdAtNs) {}
 
-  public record JoinRequestRecord(int partySerial, int requesterCharId, String requesterName, long createdAtNs) {}
+  public record JoinRequestRecord(int partySerial, int requesterCharId, String requesterName,
+      long createdAtNs) {}
 
   public record ActionResult(Status status, int code, String message, PartySnapshot party) {}
   public static String readWString(PacketReader r) {
@@ -314,7 +316,8 @@ public final class PartyModels {
     writeWString(w, m.villageId());
   }
 
-  public static Packet encodePartyInfoListResult(List<PartySnapshot> page, int totalCount, int viewerCharId) {
+  public static Packet encodePartyInfoListResult(List<PartySnapshot> page, int totalCount,
+      int viewerCharId) {
     PacketWriter w = new PacketWriter();
     w.u16(TAG_PARTY_LIST_FIELD).u16(TAG_ARRAY_TYPE).u32(page.size());
     for (int i = 0; i < page.size(); i++) {

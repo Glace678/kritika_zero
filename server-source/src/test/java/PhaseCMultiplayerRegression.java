@@ -52,7 +52,8 @@ public final class PhaseCMultiplayerRegression {
     s.combatSector(sector);
     s.identityFrameSent(true);
     s.villageASent(true);
-    s.sceneIdentity(new RoleBusinessFrames.Scene(100 + charId, 1, 1, "town", x, 0f, z, 0f, 0f, 1f, 1f, 1f, 1f, charId, false, true));
+    s.sceneIdentity(new RoleBusinessFrames.Scene(100 + charId, 1, 1, "town", x, 0f, z, 0f, 0f, 1f, 1f,
+        1f, 1f, charId, false, true));
     sm.add(s);
     return s;
   }
@@ -80,6 +81,11 @@ public final class PhaseCMultiplayerRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && "--party-only".equals(args[0])) {
+      testParty17OpcodesAndDungeonSync();
+      System.out.println("PASS 17 owned party operations, dungeon sync, leader notice and directory pages");
+      return;
+    }
     Path tmpDir = Files.createTempDirectory("jfzr-phase-c1-");
     Path dbPath = tmpDir.resolve("test.db");
     try (Database db = new Database(dbPath.toString())) {
@@ -105,31 +111,39 @@ public final class PhaseCMultiplayerRegression {
     ChatSync.ChannelDelivery sink = (p, ch, sender, txt, d) ->
         inbox.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(ch + ":" + sender + ":" + txt);
 
-    var rGlobal = ChatSync.sendChat(db, sm, alice, new ChatRequest(Channel.GLOBAL, "", "hi <b>all</b> spamword", ""), sink);
+    var rGlobal = ChatSync.sendChat(db, sm, alice, new ChatRequest(Channel.GLOBAL, "",
+        "hi <b>all</b> spamword", ""), sink);
     drain(alice, bob, carol, dave);
     check(rGlobal.status() == Status.OK && rGlobal.delivered() == 4, "global delivered=4");
     check(inbox.get(4).get(0).equals("GLOBAL:Alice:hi &lt;b&gt;all&lt;/b&gt; ***"), "escape+profanity");
 
     inbox.clear();
-    var rVill = ChatSync.sendChat(db, sm, alice, new ChatRequest(Channel.VILLAGE, "", "town only", ""), sink);
+    var rVill = ChatSync.sendChat(db, sm, alice, new ChatRequest(Channel.VILLAGE, "", "town only", ""),
+        sink);
     drain(alice, bob, carol, dave);
-    check(rVill.delivered() == 2 && inbox.containsKey(1) && inbox.containsKey(2) && !inbox.containsKey(3), "village isolated");
+    check(rVill.delivered() == 2 && inbox.containsKey(1) && inbox.containsKey(2)
+        && !inbox.containsKey(3), "village isolated");
 
     inbox.clear();
     var rParty = ChatSync.sendChat(db, sm, alice, new ChatRequest(Channel.PARTY, "", "party up", ""), sink);
     drain(alice, bob, carol, dave);
-    check(rParty.delivered() == 2 && inbox.containsKey(1) && inbox.containsKey(2) && !inbox.containsKey(3), "party isolated");
+    check(rParty.delivered() == 2 && inbox.containsKey(1) && inbox.containsKey(2)
+        && !inbox.containsKey(3), "party isolated");
 
     inbox.clear();
     var rGuild = ChatSync.sendChat(db, sm, alice, new ChatRequest(Channel.GUILD, "", "guild hi", ""), sink);
     drain(alice, bob, carol, dave);
-    check(rGuild.delivered() == 2 && inbox.containsKey(1) && inbox.containsKey(3) && !inbox.containsKey(2), "guild isolated");
+    check(rGuild.delivered() == 2 && inbox.containsKey(1) && inbox.containsKey(3)
+        && !inbox.containsKey(2), "guild isolated");
 
     inbox.clear();
-    var rWhisper = ChatSync.sendChat(db, sm, alice, new ChatRequest(Channel.WHISPER, "Dave", "secret", ""), sink);
+    var rWhisper = ChatSync.sendChat(db, sm, alice, new ChatRequest(Channel.WHISPER, "Dave", "secret",
+        ""), sink);
     drain(alice, bob, carol, dave);
-    check(rWhisper.delivered() == 2 && inbox.containsKey(1) && inbox.containsKey(4) && !inbox.containsKey(2), "whisper target+echo");
-    check(ChatSync.sendChat(db, sm, alice, new ChatRequest(Channel.WHISPER, "Ghost", "x", ""), sink).status() == Status.TARGET_OFFLINE, "offline whisper");
+    check(rWhisper.delivered() == 2 && inbox.containsKey(1) && inbox.containsKey(4)
+        && !inbox.containsKey(2), "whisper target+echo");
+    check(ChatSync.sendChat(db, sm, alice, new ChatRequest(Channel.WHISPER, "Ghost", "x", ""),
+        sink).status() == Status.TARGET_OFFLINE, "offline whisper");
 
     testChatRateLimitAndMegaphone(db, sm, alice, bob, carol, dave, sink);
     var history = ChatSync.recentHistory(db, null, 20);
@@ -141,22 +155,31 @@ public final class PhaseCMultiplayerRegression {
       ChatSync.ChannelDelivery sink) {
     Status last = Status.OK;
     for (int i = 0; i < 6; i++) {
-      last = ChatSync.sendChat(db, sm, bob, new ChatRequest(Channel.VILLAGE, "", "msg " + i, ""), sink).status();
+      last = ChatSync.sendChat(db, sm, bob, new ChatRequest(Channel.VILLAGE, "", "msg " + i, ""),
+          sink).status();
     }
     check(last == Status.RATE_LIMITED, "normal rate limit enforced at 5th msg in 5s");
-    check(ChatSync.sendChat(db, sm, carol, new ChatRequest(Channel.GLOBAL, "", "x".repeat(500), ""), sink).status() == Status.INVALID_TEXT, "length guard");
+    check(ChatSync.sendChat(db, sm, carol, new ChatRequest(Channel.GLOBAL, "", "x".repeat(500), ""),
+        sink).status() == Status.INVALID_TEXT, "length guard");
 
     List<Packet> worldPackets = new ArrayList<>();
     Packet megaPkt = ChatSync.encodeUseMegaphone(1, 0, "LFG Boss!", "gold");
-    var rej = ChatSync.handleUseMegaphone(db, sm, carol, megaPkt, (s, t, sl) -> false, (p, pk) -> worldPackets.add(pk));
+    var rej = ChatSync.handleUseMegaphone(db, sm, carol, megaPkt, (s, t, sl) -> false, (p,
+        pk) -> worldPackets.add(pk));
     check(rej.status() == Status.ITEM_REJECTED && worldPackets.isEmpty(), "megaphone verifier reject");
 
-    var m1 = ChatSync.handleUseMegaphone(db, sm, carol, megaPkt, (s, t, sl) -> true, (p, pk) -> worldPackets.add(pk));
-    var m2 = ChatSync.handleUseMegaphone(db, sm, carol, megaPkt, (s, t, sl) -> true, (p, pk) -> worldPackets.add(pk));
-    var m3 = ChatSync.handleUseMegaphone(db, sm, carol, megaPkt, (s, t, sl) -> true, (p, pk) -> worldPackets.add(pk));
+    var m1 = ChatSync.handleUseMegaphone(db, sm, carol, megaPkt, (s, t, sl) -> true, (p,
+        pk) -> worldPackets.add(pk));
+    var m2 = ChatSync.handleUseMegaphone(db, sm, carol, megaPkt, (s, t, sl) -> true, (p,
+        pk) -> worldPackets.add(pk));
+    var m3 = ChatSync.handleUseMegaphone(db, sm, carol, megaPkt, (s, t, sl) -> true, (p,
+        pk) -> worldPackets.add(pk));
     drain(alice, bob, carol, dave);
-    check(m1.status() == Status.OK && m2.status() == Status.OK && m3.status() == Status.RATE_LIMITED, "megaphone rate limit 2/10s");
-    check(worldPackets.size() == 8 && worldPackets.stream().allMatch(pk -> pk.opcode() == ChatSync.OP_BROADCAST_TO_WORLD), "0x4E4A emitted to all 4 peers x2");
+    check(m1.status() == Status.OK && m2.status() == Status.OK && m3.status() == Status.RATE_LIMITED,
+        "megaphone rate limit 2/10s");
+    check(worldPackets.size() == 8 && worldPackets
+        .stream().allMatch(pk -> pk.opcode() == ChatSync.OP_BROADCAST_TO_WORLD),
+        "0x4E4A emitted to all 4 peers x2");
   }
 
   private static void sendParty(
@@ -166,19 +189,19 @@ public final class PhaseCMultiplayerRegression {
   }
 
   private static void testParty17OpcodesAndDungeonSync() {
-    SessionManager sm = new SessionManager();
+    SessionManager sessions = new SessionManager();
     RoomInviteLobbyService rooms = new RoomInviteLobbyService();
     List<Packet> out = new ArrayList<>();
     Map<Integer, List<Integer>> rxOps = new HashMap<>();
-    PartyRuntimeService svc =
-        new PartyRuntimeService(sm, rooms, st -> true, (peer, pkt) -> {
+    PartyRuntimeService parties =
+        new PartyRuntimeService(sessions, rooms, st -> true, (peer, pkt) -> {
           out.add(pkt);
           rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode());
         });
-    Session a = makeSession(sm, 1, "Alice", "TownA", "S1", 0f, 0f);
-    Session b = makeSession(sm, 2, "Bob", "TownA", "S1", 5f, 0f);
-    Session c = makeSession(sm, 3, "Carol", "TownA", "S1", 8f, 0f);
-    Session d = makeSession(sm, 4, "Dave", "TownA", "S1", 12f, 0f);
+    Session leader = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session member = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    Session applicant = makeSession(sessions, 3, "Carol", "TownA", "S1", 8f, 0f);
+    Session guest = makeSession(sessions, 4, "Dave", "TownA", "S1", 12f, 0f);
     Set<Integer> seen = new HashSet<>();
 
     PacketWriter createW = new PacketWriter();
@@ -187,38 +210,65 @@ public final class PhaseCMultiplayerRegression {
     createW.u32(101).u32(2).u32(4);
     PartyModels.writeWString(createW, "pw");
     createW.u8(0);
-    sendParty(svc, seen, a, PartyModels.OP_C2S_REQUEST_CREATE_PARTY, createW);
-    var p0 = svc.getMyPartyInfo(1);
-    check(p0 != null && !p0.roomCode().isEmpty(), "party created + room code bridged");
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_REQUEST_CREATE_PARTY, createW);
+    var created = parties.getMyPartyInfo(1);
+    check(created != null && !created.roomCode().isEmpty(), "party created + room code bridged");
 
     PacketWriter invB = new PacketWriter();
     PartyModels.writeWString(invB, "Bob");
-    sendParty(svc, seen, a, PartyModels.OP_C2S_INVITE, invB);
-    sendParty(svc, seen, b, PartyModels.OP_C2S_ACCEPT, new PacketWriter().u32(1));
-    check(svc.getMyPartyInfo(2) == null && rxOps.get(1).contains(PartyModels.OP_S2C_CANCEL), "reject invite emits 0xAD82");
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_INVITE, invB);
+    sendParty(parties, seen, member, PartyModels.OP_C2S_ACCEPT, new PacketWriter().u32(1));
+    check(parties.getMyPartyInfo(2) == null && rxOps.get(1).contains(PartyModels.OP_S2C_CANCEL),
+        "reject invite emits 0xAD82");
 
-    sendParty(svc, seen, a, PartyModels.OP_C2S_INVITE, invB);
-    sendParty(svc, seen, b, PartyModels.OP_C2S_ACCEPT, new PacketWriter().u32(0));
-    check(svc.memberIdsOf(1).equals(Set.of(1, 2)), "accept invite adds Bob");
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_INVITE, invB);
+    sendParty(parties, seen, member, PartyModels.OP_C2S_ACCEPT, new PacketWriter().u32(0));
+    check(parties.memberIdsOf(1).equals(Set.of(1, 2)), "accept invite adds Bob");
 
-    exercisePartyQueriesAndJoin(svc, seen, rxOps, a, b, c, d, p0.partySerial());
-    exerciseDungeonAndCleanup(svc, sm, seen, rxOps, a, b, c, d, p0.partySerial());
+    checkMemberReference(parties, rxOps, leader, applicant, created.partySerial());
+    exercisePartyQueriesAndJoin(parties, seen, rxOps, leader, member, applicant, guest,
+        created.partySerial());
+    exerciseDungeonAndCleanup(parties, sessions, seen, rxOps, leader, member, applicant, guest,
+        created.partySerial());
     check(seen.equals(PartyModels.PARTY_C2S_OPCODES), "expected all 17 party ops, got " + seen.size());
   }
 
+  private static int joinNotices(Map<Integer, List<Integer>> received, int id) {
+    return java.util.Collections.frequency(received.getOrDefault(id, List.of()),
+        PartyModels.OP_S2C_ON_JOIN_PARTY);
+  }
+
+  private static void checkMemberReference(PartyRuntimeService parties, Map<Integer,
+      List<Integer>> received,
+      Session leader, Session applicant, int partySerial) {
+    int atLeader = joinNotices(received, leader.characterId());
+    int atMember = joinNotices(received, 2);
+    var result = parties.requestJoinParty(applicant, "Bob", "pw");
+    check(result.code() == 0, "member reference did not resolve an existing party");
+    check(joinNotices(received, leader.characterId()) == atLeader + 1 && joinNotices(received,
+        2) == atMember,
+        "ordinary join notice did not reach the current leader");
+    parties.acceptJoinParty(leader, "Carol", false);
+    var visible = parties.listParties("TownA", 101, 0, 1);
+    check(visible.size() == 1 && visible.get(0).partySerial() == partySerial, "first filtered party page");
+    check(parties.listParties("TownA", 101, 1, 1).isEmpty(), "second filtered party page");
+    check(parties.listParties("OtherTown", 101, 0, 1).isEmpty(), "unrelated region appeared");
+  }
+
   private static void exercisePartyQueriesAndJoin(
-      PartyRuntimeService svc, Set<Integer> seen, Map<Integer, List<Integer>> rxOps,
-      Session a, Session b, Session c, Session d, int partySerial) {
-    sendParty(svc, seen, a, PartyModels.OP_C2S_REQUEST_PLAYER_LIST_FOR_INVITE, new PacketWriter());
+      PartyRuntimeService parties, Set<Integer> seen, Map<Integer, List<Integer>> rxOps,
+      Session leader, Session member, Session applicant, Session guest, int partySerial) {
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_REQUEST_PLAYER_LIST_FOR_INVITE, new PacketWriter());
     check(rxOps.get(1).contains(PartyModels.OP_S2C_PLAYER_LIST_FOR_INVITE_RESULT), "0xFE29 sent");
     PacketWriter listW = new PacketWriter().u32(10).u32(0).u8(0);
     PartyModels.writeWString(listW, "");
     listW.u32(0);
     PartyModels.writeWString(listW, "TownA");
     listW.u32(101);
-    sendParty(svc, seen, c, PartyModels.OP_C2S_REQUEST_PARTY_INFO_LIST, listW);
-    sendParty(svc, seen, c, PartyModels.OP_C2S_REQUEST_PARTY_INFO, new PacketWriter().u32(partySerial));
-    sendParty(svc, seen, a, PartyModels.OP_C2S_REQUEST_MY_PARTY_INFO, new PacketWriter());
+    sendParty(parties, seen, applicant, PartyModels.OP_C2S_REQUEST_PARTY_INFO_LIST, listW);
+    sendParty(parties, seen, applicant, PartyModels.OP_C2S_REQUEST_PARTY_INFO, new PacketWriter()
+        .u32(partySerial));
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_REQUEST_MY_PARTY_INFO, new PacketWriter());
     check(rxOps.get(3).contains(PartyModels.OP_S2C_PARTY_INFO_LIST_RESULT), "0x1691 sent");
     check(rxOps.get(3).contains(PartyModels.OP_S2C_PARTY_INFO_RESULT), "0x901F sent");
 
@@ -228,52 +278,63 @@ public final class PhaseCMultiplayerRegression {
     editW.u32(101).u32(3).u32(4);
     PartyModels.writeWString(editW, "pw2");
     editW.u8(0);
-    sendParty(svc, seen, a, PartyModels.OP_C2S_REQUEST_CHANGE_PARTY_INFO, editW);
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_REQUEST_CHANGE_PARTY_INFO, editW);
     check(rxOps.get(1).contains(PartyModels.OP_S2C_CHANGE_PARTY_INFO_RESULT), "0x8175 sent");
 
     PacketWriter joinBad = new PacketWriter();
     PartyModels.writeWString(joinBad, "Alice");
     PartyModels.writeWString(joinBad, "wrong");
-    sendParty(svc, seen, c, PartyModels.OP_C2S_REQUEST_JOIN_PARTY, joinBad);
-    check(svc.getMyPartyInfo(3) == null, "wrong password rejected");
+    sendParty(parties, seen, applicant, PartyModels.OP_C2S_REQUEST_JOIN_PARTY, joinBad);
+    check(parties.getMyPartyInfo(3) == null, "wrong password rejected");
 
     PacketWriter joinOk = new PacketWriter();
     PartyModels.writeWString(joinOk, "Alice");
     PartyModels.writeWString(joinOk, "pw2");
-    sendParty(svc, seen, c, PartyModels.OP_C2S_REQUEST_JOIN_PARTY, joinOk);
+    sendParty(parties, seen, applicant, PartyModels.OP_C2S_REQUEST_JOIN_PARTY, joinOk);
     PacketWriter accJoin = new PacketWriter().u32(0);
     PartyModels.writeWString(accJoin, "Carol");
-    sendParty(svc, seen, a, PartyModels.OP_C2S_ACCEPT_JOIN_PARTY, accJoin);
-    check(svc.memberIdsOf(1).equals(Set.of(1, 2, 3)), "Carol joined via 0x6FCB/0x77D2");
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_ACCEPT_JOIN_PARTY, accJoin);
+    check(parties.memberIdsOf(1).equals(Set.of(1, 2, 3)), "Carol joined via 0x6FCB/0x77D2");
 
-    check(svc.setLootRule(a, LootRule.ROUND_ROBIN).status() == PartyModels.Status.OK, "set loot rule");
-    sendParty(svc, seen, a, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter().u8(1));
-    sendParty(svc, seen, b, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter().u8(1));
-    sendParty(svc, seen, c, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter().u8(1));
-    sendParty(svc, seen, a, PartyModels.OP_C2S_CANCEL_ENTER_WAITING, new PacketWriter());
+    check(parties.setLootRule(leader, LootRule.ROUND_ROBIN).status() == PartyModels.Status.OK,
+        "set loot rule");
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter()
+        .u8(1));
+    sendParty(parties, seen, member, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter()
+        .u8(1));
+    sendParty(parties, seen, applicant, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter()
+        .u8(1));
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_CANCEL_ENTER_WAITING, new PacketWriter());
     check(rxOps.get(2).contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING), "0x79B2 sent");
 
     PacketWriter warpW = new PacketWriter().u8(1);
     PartyModels.writeWString(warpW, "GATE_1");
-    sendParty(svc, seen, a, PartyModels.OP_C2S_STEP_IN_WARP_GATE, warpW);
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_STEP_IN_WARP_GATE, warpW);
     check(rxOps.get(2).contains(PartyModels.OP_S2C_STEP_IN_WARP_GATE), "0x7B67 sent");
-    sendParty(svc, seen, a, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter().u8(1));
-    sendParty(svc, seen, b, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter().u8(1));
-    sendParty(svc, seen, c, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter().u8(1));
-    sendParty(svc, seen, a, PartyModels.OP_C2S_START_ENTER_WAITING, new PacketWriter().u32(1));
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter()
+        .u8(1));
+    sendParty(parties, seen, member, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter()
+        .u8(1));
+    sendParty(parties, seen, applicant, PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE, new PacketWriter()
+        .u8(1));
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_START_ENTER_WAITING, new PacketWriter().u32(1));
     check(rxOps.get(3).contains(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING), "0xD68F sent");
-    check(d.characterId() == 4, "Dave present");
+    check(guest.characterId() == 4, "Dave present");
   }
 
   private static void exerciseDungeonAndCleanup(
-      PartyRuntimeService svc, SessionManager sm, Set<Integer> seen,
-      Map<Integer, List<Integer>> rxOps, Session a, Session b, Session c, Session d, int partySerial) {
+      PartyRuntimeService parties, SessionManager sessions, Set<Integer> seen,
+      Map<Integer, List<Integer>> rxOps, Session leader, Session member, Session applicant,
+          Session guest, int partySerial) {
     List<String> events = new ArrayList<>();
-    PartyDungeonSync ds = svc.dungeonSync();
+    PartyDungeonSync ds = parties.dungeonSync();
     ds.setListener(new PartyDungeonSync.DungeonEventListener() {
-      @Override public void onWaveChanged(PartyDungeonSync.RunSnapshot run, int w) { events.add("wave:" + w); }
-      @Override public void onMonsterHpChanged(PartyDungeonSync.RunSnapshot run, PartyDungeonSync.MonsterHpSnapshot m, int atk) { events.add("hp:" + m.hp()); }
-      @Override public void onDropAssigned(PartyDungeonSync.RunSnapshot run, PartyDungeonSync.DropAssignment drop) { events.add("drop:" + drop.ownerCharId()); }
+      @Override public void onWaveChanged(PartyDungeonSync.RunSnapshot run,
+          int w) { events.add("wave:" + w); }
+      @Override public void onMonsterHpChanged(PartyDungeonSync.RunSnapshot run,
+          PartyDungeonSync.MonsterHpSnapshot m, int atk) { events.add("hp:" + m.hp()); }
+      @Override public void onDropAssigned(PartyDungeonSync.RunSnapshot run,
+          PartyDungeonSync.DropAssignment drop) { events.add("drop:" + drop.ownerCharId()); }
       @Override public void onRunCompleted(PartyDungeonSync.RunSnapshot run) { events.add("done"); }
     });
     check(ds.advanceWave(partySerial, 2, Map.of(9001, 500L)) != null, "wave 2 started");
@@ -283,29 +344,34 @@ public final class PhaseCMultiplayerRegression {
     var d1 = ds.assignDrop(partySerial, "drop-1", "Sword_A", 1, 1);
     var d1Dup = ds.assignDrop(partySerial, "drop-1", "Sword_A", 1, 2);
     var d2 = ds.assignDrop(partySerial, "drop-2", "Potion_A", 2, 1);
-    check(d1.ownerCharId() == 1 && d1Dup.ownerCharId() == 1 && d2.ownerCharId() == 2, "round-robin + idempotent drop");
+    check(d1.ownerCharId() == 1 && d1Dup.ownerCharId() == 1 && d2.ownerCharId() == 2,
+        "round-robin + idempotent drop");
     check(ds.completeRun(partySerial).completed(), "dungeon run completed");
-    svc.syncMemberInfo(b, 750L, 1000L, 200, 500, 21, 2);
-    var pSnap = svc.getPartyInfo(partySerial);
-    check(ds.broadcastMemberPosition(sm, pSnap, a, 12f, 0f, 3f, (p, pk) -> rxOps.get(p.characterId()).add(pk.opcode())) == 2, "0x05C5 broadcast");
-    check(ds.broadcastMemberVillage(sm, pSnap, a, "TownA", (p, pk) -> rxOps.get(p.characterId()).add(pk.opcode())) == 2, "0x56A4 broadcast");
-    check(rxOps.get(2).contains(PartyModels.OP_S2C_MEMBER_SYNC_POSITION) && rxOps.get(3).contains(PartyModels.OP_S2C_MEMBER_CHANGE_VILLAGE), "sync ops received");
+    parties.syncMemberInfo(member, 750L, 1000L, 200, 500, 21, 2);
+    var pSnap = parties.getPartyInfo(partySerial);
+    check(ds.broadcastMemberPosition(sessions, pSnap, leader, 12f, 0f, 3f, (p,
+        pk) -> rxOps.get(p.characterId()).add(pk.opcode())) == 2, "0x05C5 broadcast");
+    check(ds.broadcastMemberVillage(sessions, pSnap, leader, "TownA", (p,
+        pk) -> rxOps.get(p.characterId()).add(pk.opcode())) == 2, "0x56A4 broadcast");
+    check(rxOps.get(2).contains(PartyModels.OP_S2C_MEMBER_SYNC_POSITION)
+        && rxOps.get(3).contains(PartyModels.OP_S2C_MEMBER_CHANGE_VILLAGE), "sync ops received");
     check(events.contains("wave:2") && events.contains("done"), "listener events fired");
 
     PacketWriter leadW = new PacketWriter();
     PartyModels.writeWString(leadW, "Bob");
-    sendParty(svc, seen, a, PartyModels.OP_C2S_CHANGE_LEADER, leadW);
-    check(svc.getPartyInfo(partySerial).leaderCharId() == 2, "leader transferred to Bob");
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_CHANGE_LEADER, leadW);
+    check(parties.getPartyInfo(partySerial).leaderCharId() == 2, "leader transferred to Bob");
 
     PacketWriter kickW = new PacketWriter();
     PartyModels.writeWString(kickW, "Carol");
-    sendParty(svc, seen, b, PartyModels.OP_C2S_KICK, kickW);
-    check(svc.getMyPartyInfo(3) == null, "Carol kicked");
+    sendParty(parties, seen, member, PartyModels.OP_C2S_KICK, kickW);
+    check(parties.getMyPartyInfo(3) == null, "Carol kicked");
 
-    sendParty(svc, seen, a, PartyModels.OP_C2S_LEAVE, new PacketWriter());
-    check(svc.getMyPartyInfo(1) == null && svc.memberIdsOf(2).equals(Set.of(2)), "Alice left");
-    check(svc.disbandParty(b).status() == PartyModels.Status.OK && svc.getPartyInfo(partySerial) == null, "Bob disbanded");
-    check(d.characterId() == 4, "unused peer ok");
+    sendParty(parties, seen, leader, PartyModels.OP_C2S_LEAVE, new PacketWriter());
+    check(parties.getMyPartyInfo(1) == null && parties.memberIdsOf(2).equals(Set.of(2)), "Alice left");
+    check(parties.disbandParty(member).status() == PartyModels.Status.OK
+        && parties.getPartyInfo(partySerial) == null, "Bob disbanded");
+    check(guest.characterId() == 4, "unused peer ok");
   }
 
   private static void testAoiDefaultsAndMovementBroadcast() {
@@ -314,27 +380,36 @@ public final class PhaseCMultiplayerRegression {
     SessionManager sm = new SessionManager();
     Map<Integer, List<Packet>> rx = new HashMap<>();
     VillagePositionStream stream =
-        new VillagePositionStream(sm, (p, pk) -> rx.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(pk), System::nanoTime, 10.0);
+        new VillagePositionStream(sm, (p, pk) -> rx.computeIfAbsent(p.characterId(),
+            k -> new ArrayList<>()).add(pk), System::nanoTime, 10.0);
     Session alice = makeSession(sm, 1, "Alice", "TownA", "S1", 0f, 0f);
     Session bob = makeSession(sm, 2, "Bob", "TownA", "S1", 20f, 0f);
     Session far = makeSession(sm, 3, "Carol", "TownA", "S1", 2000f, 0f);
     Session otherTown = makeSession(sm, 4, "Dave", "TownB", "S1", 10f, 0f);
 
-    Packet posPkt = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {5f, 1f, 6f}, 42);
-    Packet dirPkt = VillagePositionStream.encodeDirectionSync(alice.playerSerial(), new float[] {6f, 1f, 7f}, (short) 1, (short) 0, (short) 1, (short) 0);
+    Packet posPkt = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {5f, 1f,
+        6f}, 42);
+    Packet dirPkt = VillagePositionStream.encodeDirectionSync(alice.playerSerial(), new float[] {6f, 1f,
+        7f}, (short) 1, (short) 0, (short) 1, (short) 0);
     Packet actPkt = VillagePositionStream.encodeActionSync(alice.playerSerial(),
-        new ActionSync(alice.playerSerial(), 9, 777, Map.of("k", "v"), 7f, 1f, 8f, (short) 1, (short) 0, (short) 0, (short) 1, 100, 123, 8, 50, false));
-    Packet spoofPkt = VillagePositionStream.encodePositionSync(bob.playerSerial(), new float[] {99f, 0f, 99f}, 43);
+        new ActionSync(alice.playerSerial(), 9, 777, Map.of("k", "v"), 7f, 1f, 8f, (short) 1, (short) 0,
+            (short) 0, (short) 1, 100, 123, 8, 50, false));
+    Packet spoofPkt = VillagePositionStream.encodePositionSync(bob.playerSerial(), new float[] {99f, 0f,
+        99f}, 43);
 
     check(stream.onMovementUplink(alice, posPkt) == 1, "0xA8B2 sent only to nearby Bob");
     check(stream.onMovementUplink(alice, dirPkt) == 1, "0x1379 sent only to nearby Bob");
     check(stream.onMovementUplink(alice, actPkt) == 1, "0x66DC sent only to nearby Bob");
     check(stream.onMovementUplink(alice, spoofPkt) == 0, "spoofed actor serial rejected");
     List<Packet> bobPkts = rx.get(2);
-    check(bobPkts.size() == 3 && !rx.containsKey(1) && !rx.containsKey(3) && !rx.containsKey(4), "AOI isolation exact");
-    check(VillagePositionStream.decodePositionSync(bobPkts.get(0).body()).x() == 5f, "0xA8B2 wire roundtrip");
-    check(VillagePositionStream.decodeDirectionSync(bobPkts.get(1).body()).dirX() == 1, "0x1379 wire roundtrip");
-    check("v".equals(VillagePositionStream.decodeActionSync(bobPkts.get(2).body()).params().get("k")), "0x66DC params roundtrip");
+    check(bobPkts.size() == 3 && !rx.containsKey(1) && !rx.containsKey(3) && !rx.containsKey(4),
+        "AOI isolation exact");
+    check(VillagePositionStream.decodePositionSync(bobPkts.get(0).body()).x() == 5f,
+        "0xA8B2 wire roundtrip");
+    check(VillagePositionStream.decodeDirectionSync(bobPkts.get(1).body()).dirX() == 1,
+        "0x1379 wire roundtrip");
+    check("v".equals(VillagePositionStream.decodeActionSync(bobPkts.get(2).body()).params().get("k")),
+        "0x66DC params roundtrip");
     check(far.characterId() == 3 && otherTown.characterId() == 4, "far and otherTown untouched");
   }
 }

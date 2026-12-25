@@ -20,6 +20,7 @@ CASES = {
     "org.jfzr.protocol.LobbyEventViewsRegression": ["lobby-views.sqlite"],
     "org.jfzr.feature.StorageListQueryRegression": ["storage-list.sqlite"],
     "org.jfzr.feature.DailyVipGrantRegression": ["daily-vip.sqlite"],
+    "PhaseCMultiplayerRegression": ["--party-only"],
 }
 
 
@@ -46,7 +47,7 @@ def verify(jar, work):
     cases = {}
     for name, arguments in CASES.items():
         cmd = ["java", "-cp", run_cp, name, *arguments]
-        cases[name] = invoke(cmd, work, name.rsplit(".", 1)[1] + ".log")
+        cases[name] = invoke(cmd, work, name.rsplit(".", 1)[-1] + ".log")
     report = {"scope": "Isolated synthetic business fixtures; no TCP or player accounts.", "cases": cases}
     (work / "receipt.json").write_text(json.dumps(report, indent=2), encoding="utf8")
     return int(any(cases.values()))

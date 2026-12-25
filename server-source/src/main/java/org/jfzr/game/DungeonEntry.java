@@ -6,7 +6,6 @@
 package org.jfzr.game;
 
 import java.sql.Connection;
-import java.util.List;
 import java.util.function.Consumer;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
@@ -37,76 +36,64 @@ public final class DungeonEntry {
       Session clientSession,
       StartStagePacket.Result inputResult,
       Consumer<FrameInput> accepted) {
-    CharacterDao.Character character =
-        clientSession.characterId() > 0
-            ? gameContext.characters().findById((long) clientSession.characterId())
-            : null;
-    byte flag = 15;
-    String text = "invalid request";
-    if (character != null && inputResult != null) {
-      StageLicenseDao.Stage currentStage =
-          gameContext.stageLicenses().stageByHash(inputResult.handle());
-      String currentDifficulty = gameContext.stageLicenses().difficulty(inputResult.difficulty());
-      if (currentStage != null && currentDifficulty != null) {
-        if ("VILLAGE".equals(currentStage.type()) && clientSession.villageEntry()) {
-          if (!currentStage.id().equals(clientSession.currentStage())
-              && !gameContext.stageLicenses().refresh(character.id()).stream()
-                  .anyMatch(license -> license.stageId().equals(currentStage.id()))) {
-            gameContext.sendPacket(
-                clientSession,
-                new Packet(
-                    3695,
-                    RoleListBuilder.wstr(
-                        "\u5c1a\u672a\u89e3\u9501\u8be5\u57ce\u9547\uff0c\u6240\u9700\u7b49\u7ea7\uff1a"
-                            + currentStage.minimumLevel())));
-            gameContext.sendPacket(
-                clientSession, new Packet(1293, StageLicenseCodec.failure(character.name(), 9)));
-            return null;
-          }
-
-          return deliver(gameContext, clientSession, inputResult, accepted,
-                character, currentStage, currentDifficulty, null);
-        }
-
-        if (!"STAGE".equals(currentStage.type())) {
-          text = "not a playable dungeon";
-        } else if (!gameContext
-            .stageLicenses()
-            .allowed(character.id(), currentStage.id(), currentDifficulty)) {
-          flag = 9;
-          text = "stage difficulty not unlocked";
-        } else if (!inRange(currentStage.enterLevels(), character.level())) {
-          text = "outside configured entry level range";
-        } else {
-          var pose = practiceEntry(gameContext, clientSession, inputResult, character,
-              currentStage.id(), currentDifficulty);
-          if (pose != null || hasEntry(gameContext, currentStage.id(), inputResult.difficulty())) {
-            logAuthorization(character, inputResult, currentStage, currentDifficulty);
-            return deliver(gameContext, clientSession, inputResult, accepted,
-                character, currentStage, currentDifficulty, pose);
-          }
-
-          text = "no frame binding and content not synthesizable";
-        }
-      } else {
-        text = "unknown stage hash or difficulty";
-      }
+    CharacterDao.Character character = clientSession.characterId() > 0
+        ? gameContext.characters().findById(clientSession.characterId()) : null;
+    if (character == null || inputResult == null) {
+      return reject(gameContext, clientSession, character, 15, "invalid request");
     }
+    var licenses = gameContext.stageLicenses();
+    var stage = licenses.stageByHash(inputResult.handle());
+    String difficulty = licenses.difficulty(inputResult.difficulty());
+    if (stage == null || difficulty == null) {
+      return reject(gameContext, clientSession, character, 15, "unknown stage hash or difficulty");
+    }
+    if ("VILLAGE".equals(stage.type()) && clientSession.villageEntry()) {
+      return enterVillage(gameContext, clientSession, inputResult, accepted, character, stage, difficulty);
+    }
+    if (!"STAGE".equals(stage.type())) {
+      return reject(gameContext, clientSession, character, 15, "not a playable dungeon");
+    }
+    if (!licenses.allowed(character.id(), stage.id(), difficulty)) {
+      return reject(gameContext, clientSession, character, 9, "stage difficulty not unlocked");
+    }
+    if (!inRange(stage.enterLevels(), character.level())) {
+      return reject(gameContext, clientSession, character, 15, "outside configured entry level range");
+    }
+    var pose = practiceEntry(gameContext, clientSession, inputResult, character, stage.id(), difficulty);
+    if (pose == null && !hasEntry(gameContext, stage.id(), inputResult.difficulty())) {
+      return reject(gameContext, clientSession, character, 15,
+          "no frame binding and content not synthesizable");
+    }
+    logAuthorization(character, inputResult, stage, difficulty);
+    return deliver(gameContext, clientSession, inputResult, accepted, character, stage, difficulty, pose);
+  }
 
-    gameContext.sendPacket(
-        clientSession,
-        new Packet(
-            1293, StageLicenseCodec.failure(character == null ? "" : character.name(), flag)));
-    log.warn(
-        "[dungeon-entry] rejected char={} reason={} result={}",
-        new Object[] {clientSession.characterId(), text, Integer.valueOf(flag)});
+  private static StageLicenseDao.Stage reject(GameContext game, Session player,
+      CharacterDao.Character character, int flag, String reason) {
+    String name = character == null ? "" : character.name();
+    game.sendPacket(player, new Packet(1293, StageLicenseCodec.failure(name, flag)));
+    log.warn("[dungeon-entry] rejected char={} reason={} result={}", player.characterId(), reason, flag);
     return null;
+  }
+
+  private static StageLicenseDao.Stage enterVillage(GameContext game, Session player,
+      StartStagePacket.Result request, Consumer<FrameInput> accepted, CharacterDao.Character character,
+      StageLicenseDao.Stage stage, String difficulty) {
+    if (!stage.id().equals(player.currentStage()) && game.stageLicenses().refresh(character.id()).stream()
+        .noneMatch(license -> license.stageId().equals(stage.id()))) {
+      game.sendPacket(player, new Packet(3695,
+          RoleListBuilder.wstr("尚未解锁该城镇，所需等级：" + stage.minimumLevel())));
+      game.sendPacket(player, new Packet(1293, StageLicenseCodec.failure(character.name(), 9)));
+      return null;
+    }
+    return deliver(game, player, request, accepted, character, stage, difficulty, null);
   }
 
   private static VerifiedPracticeEntry.Pose practiceEntry(
       GameContext game, Session owner, StartStagePacket.Result request,
       CharacterDao.Character character, String stage, String difficulty) {
-    boolean owned = owner.villageEntry() && owner.accountId() > 0 && owner.accountId() == character.accountId()
+    boolean owned = owner.villageEntry() && owner.accountId() > 0
+        && owner.accountId() == character.accountId()
         && !owner.shutdownRequested() && !owner.switchChannelRequested();
     boolean ordinary = !request.restart() && !request.intrusionItem() && request.parallelMazeStep() == 0
         && request.affixLevel() == 0 && request.gateName().isBlank() && "NORMAL".equals(difficulty);
@@ -179,7 +166,8 @@ public final class DungeonEntry {
     }
 
     void check(GameContext game, Session player, StartStagePacket.Result packet) {
-      if (Thread.currentThread() != worker || !active || game != context || player != owner || packet != request) {
+      if (Thread.currentThread() != worker || !active || game != context || player != owner
+          || packet != request) {
         throw new IllegalStateException("Entry frame is not part of this dispatch");
       }
       if (role != player.characterId() || account != player.accountId()
@@ -223,60 +211,41 @@ public final class DungeonEntry {
     return org.jfzr.combat.ChaosTower.plan(resources).floors().containsKey(difficulty);
   }
 
-  private static boolean hasUsableEntry(GameContext gameContext, String hasUsableEntryKey) {
-    try {
-      boolean enabled;
-      try (Connection connection = gameContext.database().open()) {
-        List entries = gameContext.stageInfos().sectors(hasUsableEntryKey);
-        if (entries.isEmpty()) {
+  private static boolean hasUsableEntry(GameContext game, String stage) {
+    try (Connection connection = game.database().open()) {
+      var catalog = game.stageInfos();
+      var sectors = catalog.sectors(stage);
+      if (sectors.isEmpty()) {
+        return false;
+      }
+      for (String sector : sectors) {
+        if (!StageSegmentSynthesizer.canSynthesize(connection, catalog, stage, sector)) {
+          log.info("[dungeon-entry] stage {} sector {} has no PopInfo content", stage, sector);
           return false;
         }
-
-        for (String text : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (entries)) {
-          if (!StageSegmentSynthesizer.canSynthesize(
-              connection, gameContext.stageInfos(), hasUsableEntryKey, text)) {
-            log.info(
-                "[dungeon-entry] stage {} sector {} has no PopInfo content",
-                hasUsableEntryKey,
-                text);
-            return false;
-          }
-        }
-
-        log.info(
-            "[dungeon-entry] stage {} will synthesize entry from its own PopInfo content",
-            hasUsableEntryKey);
-        enabled = true;
       }
-
-      return enabled;
+      log.info("[dungeon-entry] stage {} will synthesize entry from its own PopInfo content", stage);
+      return true;
     } catch (Exception failure) {
-      log.warn(
-          "[dungeon-entry] synthesize check failed for {}: {}",
-          hasUsableEntryKey,
-          failure.getMessage());
+      log.warn("[dungeon-entry] synthesize check failed for {}: {}", stage, failure.getMessage());
       return false;
     }
   }
 
-  private static boolean inRange(String inRangeKey, int inRangeIndex) {
-    if (inRangeKey != null && !inRangeKey.isBlank()) {
-      String text = inRangeKey.trim();
-      if (text.startsWith("(") && text.endsWith(")")) {
-        String[] parts = text.substring(1, text.length() - 1).split(",");
-
-        try {
-          return parts.length == 2
-              && inRangeIndex >= Integer.parseInt(parts[0].trim())
-              && inRangeIndex <= Integer.parseInt(parts[1].trim());
-        } catch (NumberFormatException numberFormatException) {
-          return false;
-        }
-      } else {
-        return false;
-      }
-    } else {
+  private static boolean inRange(String range, int level) {
+    if (range == null || range.isBlank()) {
       return true;
+    }
+    String text = range.trim();
+    if (!text.startsWith("(") || !text.endsWith(")")) {
+      return false;
+    }
+    String[] bounds = text.substring(1, text.length() - 1).split(",");
+    try {
+      return bounds.length == 2 && level >= Integer.parseInt(bounds[0].trim())
+          && level <= Integer.parseInt(bounds[1].trim());
+    } catch (NumberFormatException invalidRange) {
+      return false;
     }
   }
 }

@@ -44,16 +44,20 @@ import static org.jfzr.handler.OpcodeCatalog.*;
 
 final class TownServiceRouter {
   static void bindInventory(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
-    index.positioned("character.skill", (h, s, p) -> h.skills.onPacket(s, p), OP_CHARACTER_SKILL_FEDA, OP_CHARACTER_SKILL_F8F0, OP_CHARACTER_SKILL_F395);
+    index.positioned("character.skill", (h, s, p) -> h.skills.onPacket(s, p), OP_CHARACTER_SKILL_FEDA,
+        OP_CHARACTER_SKILL_F8F0, OP_CHARACTER_SKILL_F395);
     index.positioned("character.equipment", (h, s, p) -> h.equipmentActions.onPacket(s, p),
         OP_CHARACTER_EQUIPMENT_B566, OP_CHARACTER_EQUIPMENT_C43A, OP_CHARACTER_EQUIPMENT_AA2E);
     index.positioned("character.consumable", TownServiceRouter::consumeOrReset, OP_CHARACTER_CONSUMABLE);
     index.positioned("economy.enhance", (h, s, p) -> EnhanceSync.handle(h.ctx, s, p), OP_ECONOMY_ENHANCE);
-    index.positioned("economy.shop", (h, s, p) -> TownShopSync.handle(h.ctx, s, p), OP_ECONOMY_SHOP_2878, OP_ECONOMY_SHOP_BE87);
+    index.positioned("economy.shop", (h, s, p) -> TownShopSync.handle(h.ctx, s, p), OP_ECONOMY_SHOP_2878,
+        OP_ECONOMY_SHOP_BE87);
     index.game("inventory.move", TownServiceRouter::moveInventoryItem, OP_INVENTORY_MOVE);
-    index.game("inventory.pickup", (h, s, p) -> MonsterLootSync.pickup(h.ctx, h.questSync, s, p.body()), OP_INVENTORY_PICKUP);
+    index.game("inventory.pickup", (h, s, p) -> MonsterLootSync.pickup(h.ctx, h.questSync, s, p.body()),
+        OP_INVENTORY_PICKUP);
     index.game("inventory.package", (h, s, p) -> PackageUseService.open(h.ctx, s, p), OP_INVENTORY_PACKAGE);
-    index.game("inventory.change", (h, s, p) -> h.inventoryActions.handle(s, p), OP_INVENTORY_CHANGE_C89D, OP_INVENTORY_CHANGE_E4DA);
+    index.game("inventory.change", (h, s, p) -> h.inventoryActions.handle(s, p),
+        OP_INVENTORY_CHANGE_C89D, OP_INVENTORY_CHANGE_E4DA);
     index.game("economy.catalog", TownServiceRouter::onCashProductList, OP_CASH_PRODUCT_LIST);
     index.game("economy.dye", (h, s, p) -> DyePointService.purchase(h.ctx, s, p), OP_ECONOMY_DYE);
   }
@@ -280,7 +284,8 @@ final class TownServiceRouter {
       if (opcodeAt != 27988 && opcodeAt != 24299 && opcodeAt != 3872) {
         GameBatch.Frame refFrame = villageCatalog.frame(clientSession, index);
         if (refFrame != null) {
-          StagePresentationFrames.sendCapturedPacket(game, clientSession, new Packet(refFrame.opcode(), refFrame.body()));
+          StagePresentationFrames.sendCapturedPacket(game, clientSession, new Packet(refFrame.opcode(),
+              refFrame.body()));
         }
       }
     }
@@ -344,7 +349,8 @@ final class TownServiceRouter {
                         currentClientSession.villageEntry()),
                     currentScene));
             entries.add(VillagePositionStream.entry(scene.actorSerial(), floatArray, currentFloatArray));
-            subscribePosition(game, clientSession, currentClientSession, scene, floatArray, currentFloatArray);
+            subscribePosition(game, clientSession, currentClientSession, scene, floatArray,
+                currentFloatArray);
           }
         }
       }

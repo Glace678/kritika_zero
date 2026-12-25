@@ -4,6 +4,10 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更须核对房间所有权、重复帧与重置代次，不能预判玩家输入。
 package org.jfzr.protocol;
 
+import org.jfzr.combat.NativeLaunchBook;
+import org.jfzr.combat.SkillBlessingBook;
+import org.jfzr.combat.SkillCast;
+
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.session.Session;
@@ -44,7 +48,8 @@ final class StageCombatCoordinator {
     room.geometry.observe(clientSession, packet, now);
     var point = room.geometry.acceptedPosition(now);
     if (room.physics.enabled() && point != null && room.activePreload != null) {
-      var sector = room.activePreload.get(clientSession.currentStage(), room.sectors.sectorOf(clientSession));
+      var sector = room.activePreload.get(clientSession.currentStage(),
+          room.sectors.sectorOf(clientSession));
       if (sector != null) {
         room.physics.observe(clientSession.playerSerial(), sector.map(), point, now);
       } else {
@@ -54,7 +59,7 @@ final class StageCombatCoordinator {
     return point;
   }
 
-  static org.jfzr.combat.SkillCast.PaidPractice paidPractice(StageCombatState room,
+  static SkillCast.PaidPractice paidPractice(StageCombatState room,
       Session owner, org.jfzr.game.VerifiedPracticeEntry.Pose origin) {
     if (!room.detached) {
       requireLiveRoomOwner(room, owner);
@@ -65,7 +70,7 @@ final class StageCombatCoordinator {
     }
   }
 
-  static org.jfzr.combat.SkillCast.PaidPractice paidAtOrigin(StageCombatState room,
+  static SkillCast.PaidPractice paidAtOrigin(StageCombatState room,
       Session owner, org.jfzr.game.VerifiedPracticeEntry.Pose origin) {
     if (origin == null || !room.geometry.stillAtPracticeOrigin(origin)) {
       return null;
@@ -77,8 +82,8 @@ final class StageCombatCoordinator {
     return useSkill(room, clientSession, body, null, null, null);
   }
 
-  static boolean useSkill(StageCombatState room, Session actor, byte[] body, org.jfzr.combat.NativeLaunchBook launches,
-      org.jfzr.combat.SkillBlessingBook book, java.util.function.Consumer<Packet> changes) {
+  static boolean useSkill(StageCombatState room, Session actor, byte[] body, NativeLaunchBook launches,
+      SkillBlessingBook book, java.util.function.Consumer<Packet> changes) {
     if (!room.detached) {
       requireLiveRoomOwner(room, actor);
       return admitCast(room, actor, body, launches, book, changes);
@@ -88,14 +93,17 @@ final class StageCombatCoordinator {
     }
   }
 
-  static boolean admitCast(StageCombatState room, Session actor, byte[] body, org.jfzr.combat.NativeLaunchBook launches,
-      org.jfzr.combat.SkillBlessingBook book, java.util.function.Consumer<Packet> changes) {
+  static boolean admitCast(StageCombatState room, Session actor, byte[] body, NativeLaunchBook launches,
+      SkillBlessingBook book, java.util.function.Consumer<Packet> changes) {
     long now = System.nanoTime();
-    if (room.combatDb == null || !room.casts.start(room.combatDb, room.combatResources, actor, body, now, launches)) {
+    if (room.combatDb == null || !room.casts.start(room.combatDb, room.combatResources, actor, body, now,
+        launches)) {
       return false;
     }
-    if (room.blessings != null && book != null && room.towerSession.current == null && !room.settlement.read().limitsCombat()) {
-      room.blessings.paid(room.combatDb, room.combatResources, actor, room.casts.paidContact(), book, now, changes);
+    if (room.blessings != null && book != null && room.towerSession.current == null
+        && !room.settlement.read().limitsCombat()) {
+      room.blessings.paid(room.combatDb, room.combatResources, actor, room.casts.paidContact(), book,
+          now, changes);
     }
     return true;
   }
@@ -138,7 +146,8 @@ final class StageCombatCoordinator {
 
   static void observeBlessing(StageCombatState room, Database db, Session actor, Packet packet) {
     requireLiveRoomOwner(room, actor);
-    if (db == room.combatDb && room.towerSession.current == null && !room.settlement.read().limitsCombat() && room.blessings != null) {
+    if (db == room.combatDb && room.towerSession.current == null
+        && !room.settlement.read().limitsCombat() && room.blessings != null) {
       room.blessings.observe(actor, packet);
     }
   }

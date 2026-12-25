@@ -35,17 +35,21 @@ public final class RoleListBuilder {
       byte[] inputPayload,
       String replaceEqualLengthWStringKey,
       String inputReplaceEqualLengthWStringKey) {
-    return RoleTextFields.replaceEqualLengthWString(inputPayload, replaceEqualLengthWStringKey, inputReplaceEqualLengthWStringKey);
+    return RoleTextFields.replaceEqualLengthWString(inputPayload, replaceEqualLengthWStringKey,
+        inputReplaceEqualLengthWStringKey);
   }
   public static byte[] replaceAllWStrings(
       byte[] inputPayload, String replaceAllWStringsKey, String inputReplaceAllWStringsKey) {
-    return RoleTextFields.replaceAllWStrings(inputPayload, replaceAllWStringsKey, inputReplaceAllWStringsKey);
+    return RoleTextFields.replaceAllWStrings(inputPayload, replaceAllWStringsKey,
+        inputReplaceAllWStringsKey);
   }
   public static byte[] replaceWStringPrefix(
       byte[] inputPayload, String replaceWStringPrefixKey, String inputReplaceWStringPrefixKey) {
-    return RoleTextFields.replaceWStringPrefix(inputPayload, replaceWStringPrefixKey, inputReplaceWStringPrefixKey);
+    return RoleTextFields.replaceWStringPrefix(inputPayload, replaceWStringPrefixKey,
+        inputReplaceWStringPrefixKey);
   }
-  private static int readU32(byte[] inputPayload, int offset) { return RoleTextFields.readU32(inputPayload, offset); }
+  private static int readU32(byte[] inputPayload,
+      int offset) { return RoleTextFields.readU32(inputPayload, offset); }
   private static byte[] slice(byte[] inputPayload, int sliceIndex, int inputSliceIndex) {
     return RoleTextFields.slice(inputPayload, sliceIndex, inputSliceIndex);
   }
@@ -65,7 +69,8 @@ public final class RoleListBuilder {
       String patchSetEquipmentKey,
       int patchSetEquipmentIndex,
       boolean enabled) {
-    return RoleEquipmentSlots.patchSetEquipment(inputPayload, patchSetEquipmentKey, patchSetEquipmentIndex, enabled);
+    return RoleEquipmentSlots.patchSetEquipment(inputPayload, patchSetEquipmentKey,
+        patchSetEquipmentIndex, enabled);
   }
   public static byte[] patchSetEquipment(
       byte[] inputPayload,
@@ -73,7 +78,8 @@ public final class RoleListBuilder {
       int patchSetEquipmentIndex,
       boolean enabled,
       int[] numbers) {
-    return RoleEquipmentSlots.patchSetEquipment(inputPayload, patchSetEquipmentKey, patchSetEquipmentIndex, enabled, numbers);
+    return RoleEquipmentSlots.patchSetEquipment(inputPayload, patchSetEquipmentKey,
+        patchSetEquipmentIndex, enabled, numbers);
   }
   public static int setEquipmentPayloadOffset(byte[] inputPayload) {
     return RoleEquipmentSlots.setEquipmentPayloadOffset(inputPayload);
@@ -88,7 +94,8 @@ public final class RoleListBuilder {
       int setEquipmentIndex,
       String inputSetEquipmentKey,
       byte[] inputPayload) {
-    return RoleEquipmentFrames.buildSetEquipment(setEquipmentKey, setEquipmentIndex, inputSetEquipmentKey, inputPayload);
+    return RoleEquipmentFrames.buildSetEquipment(setEquipmentKey, setEquipmentIndex,
+        inputSetEquipmentKey, inputPayload);
   }
   public static String weaponTemplateForClass(String weaponTemplateForClassKey) {
     return RoleEquipmentFrames.weaponTemplateForClass(weaponTemplateForClassKey);
@@ -101,7 +108,8 @@ public final class RoleListBuilder {
       int classEquipFrameIndex,
       String classEquipFrameKey,
       String inputClassEquipFrameKey) {
-    return RoleEquipmentFrames.buildClassEquipFrame(inputPayload, classEquipFrameIndex, classEquipFrameKey, inputClassEquipFrameKey);
+    return RoleEquipmentFrames.buildClassEquipFrame(inputPayload, classEquipFrameIndex,
+        classEquipFrameKey, inputClassEquipFrameKey);
   }
   public static byte[] buildClassEquipFrame(
       byte[] inputPayload,
@@ -109,7 +117,8 @@ public final class RoleListBuilder {
       String classEquipFrameKey,
       String inputClassEquipFrameKey,
       String localClassEquipFrameKey) {
-    return RoleEquipmentFrames.buildClassEquipFrame(inputPayload, classEquipFrameIndex, classEquipFrameKey, inputClassEquipFrameKey, localClassEquipFrameKey);
+    return RoleEquipmentFrames.buildClassEquipFrame(inputPayload, classEquipFrameIndex,
+        classEquipFrameKey, inputClassEquipFrameKey, localClassEquipFrameKey);
   }
 
   // Pose, class presentation and stat display fields.
@@ -118,7 +127,8 @@ public final class RoleListBuilder {
       int patchCreatePlayerIndex,
       String patchCreatePlayerKey,
       String inputPatchCreatePlayerKey) {
-    return RoleAppearanceFrames.patchCreatePlayer(inputPayload, patchCreatePlayerIndex, patchCreatePlayerKey, inputPatchCreatePlayerKey);
+    return RoleAppearanceFrames.patchCreatePlayer(inputPayload, patchCreatePlayerIndex,
+        patchCreatePlayerKey, inputPatchCreatePlayerKey);
   }
   public static byte[] patchCreatePlayerForClass(
       byte[] inputPayload,
@@ -127,7 +137,9 @@ public final class RoleListBuilder {
       String inputPatchCreatePlayerForClassKey,
       int inputPatchCreatePlayerForClassIndex,
       byte[] localPayload) {
-    return RoleAppearanceFrames.patchCreatePlayerForClass(inputPayload, patchCreatePlayerForClassIndex, patchCreatePlayerForClassKey, inputPatchCreatePlayerForClassKey, inputPatchCreatePlayerForClassIndex, localPayload);
+    return RoleAppearanceFrames.patchCreatePlayerForClass(inputPayload, patchCreatePlayerForClassIndex,
+        patchCreatePlayerForClassKey, inputPatchCreatePlayerForClassKey,
+        inputPatchCreatePlayerForClassIndex, localPayload);
   }
   public static byte[] patchCreatePlayerPosition(
       byte[] inputPayload, float amount, float inputAmount, float localAmount) {
@@ -169,7 +181,8 @@ public final class RoleListBuilder {
       String setLevelInDetailKey,
       String inputSetLevelInDetailKey,
       int setLevelInDetailIndex) {
-    return RoleRosterFields.setLevelInDetail(inputPayload, setLevelInDetailKey, inputSetLevelInDetailKey, setLevelInDetailIndex);
+    return RoleRosterFields.setLevelInDetail(inputPayload, setLevelInDetailKey, inputSetLevelInDetailKey,
+        setLevelInDetailIndex);
   }
   public static byte[] setGoldInDetail(byte[] inputPayload, long setGoldInDetailId) {
     return RoleRosterFields.setGoldInDetail(inputPayload, setGoldInDetailId);

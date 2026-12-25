@@ -22,20 +22,23 @@ final class PartyDirectoryOps {
 
   static ActionResult requestJoin(
       PartyState state, Session requester, String targetLeaderName, String password) {
-    Session leader = state.findSessionByName(targetLeaderName);
-    if (leader == null) {
+    Session target = state.findSessionByName(targetLeaderName);
+    if (target == null) {
       state.sink.accept(requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, 2));
       return new ActionResult(Status.TARGET_OFFLINE, 2, "TARGET_OFFLINE", null);
     }
     PartySnapshot snap;
+    Session leader;
     MemberSnapshot joinerSnap;
     boolean autoJoined = false;
     synchronized (state) {
-      MutableParty p = state.byMember.get(leader.characterId());
+      MutableParty p = state.byMember.get(target.characterId());
       if (p == null || state.byMember.containsKey(requester.characterId())) {
         int code = p == null ? 1 : 5;
-        state.sink.accept(requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, code));
-        return new ActionResult(p == null ? Status.PARTY_NOT_FOUND : Status.ALREADY_IN_PARTY, code, "REJECTED", null);
+        state.sink.accept(requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT,
+            code));
+        var reason = p == null ? Status.PARTY_NOT_FOUND : Status.ALREADY_IN_PARTY;
+        return new ActionResult(reason, code, "REJECTED", null);
       }
       if (!p.password.isEmpty() && !p.password.equals(password == null ? "" : password)) {
         state.sink.accept(requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, 8));
@@ -45,6 +48,12 @@ final class PartyDirectoryOps {
         state.sink.accept(requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, 4));
         return new ActionResult(Status.PARTY_FULL, 4, "PARTY_FULL", null);
       }
+      // A visible member can outlast a leader change. Only the current leader receives a join request.
+      leader = state.findSessionByCharId(p.leaderCharId);
+      if (leader == null) {
+        state.sink.accept(requester, PartyModels.encodeIntResult(PartyModels.OP_S2C_JOIN_PARTY_RESULT, 2));
+        return new ActionResult(Status.TARGET_OFFLINE, 2, "TARGET_OFFLINE", null);
+      }
       MutableMember m = state.memberFromSession(requester);
       joinerSnap = m.snapshot();
       if (p.autoAccept) {
@@ -53,7 +62,8 @@ final class PartyDirectoryOps {
         state.bridgeJoinRoom(p, m.charId);
         autoJoined = true;
       } else {
-        state.pendingJoins.put(p.serial + "#" + m.name, new JoinRequestRecord(p.serial, m.charId, m.name, System.nanoTime()));
+        var request = new JoinRequestRecord(p.serial, m.charId, m.name, System.nanoTime());
+        state.pendingJoins.put(p.serial + "#" + m.name, request);
       }
       snap = p.snapshot();
     }
@@ -74,16 +84,19 @@ final class PartyDirectoryOps {
     synchronized (state) {
       MutableParty p = state.byMember.get(leader.characterId());
       if (p == null || p.leaderCharId != leader.characterId()) {
-        state.sink.accept(leader, PartyModels.encodeIntResult(PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT, 3));
+        state.sink.accept(leader,
+            PartyModels.encodeIntResult(PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT, 3));
         return new ActionResult(p == null ? Status.NOT_IN_PARTY : Status.LEADER_ONLY, 3, "DENIED", null);
       }
       req = state.pendingJoins.remove(p.serial + "#" + requesterName);
       if (req == null) {
-        state.sink.accept(leader, PartyModels.encodeIntResult(PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT, 1));
+        state.sink.accept(leader,
+            PartyModels.encodeIntResult(PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT, 1));
         return new ActionResult(Status.NO_PENDING_JOIN, 1, "NO_PENDING_JOIN", p.snapshot());
       }
       Session joiner = state.findSessionByCharId(req.requesterCharId());
-      if (accepted && joiner != null && p.members.size() < p.maxMemberCount && !state.byMember.containsKey(req.requesterCharId())) {
+      if (accepted && joiner != null && p.members.size() < p.maxMemberCount
+          && !state.byMember.containsKey(req.requesterCharId())) {
         MutableMember m = state.memberFromSession(joiner);
         p.members.put(m.charId, m);
         state.byMember.put(m.charId, p);
@@ -100,7 +113,8 @@ final class PartyDirectoryOps {
       PartySnapshot snap, MemberSnapshot added) {
     Session joiner = state.findSessionByCharId(req.requesterCharId());
     int code = accepted && added != null ? 0 : 1;
-    state.sink.accept(leader, PartyModels.encodeIntResult(PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT, code));
+    state.sink.accept(leader, PartyModels.encodeIntResult(PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT,
+        code));
     if (joiner != null) {
       state.sink.accept(joiner, PartyModels.encodeOnAcceptJoinParty(snap.title(), code));
     }
@@ -113,18 +127,27 @@ final class PartyDirectoryOps {
     return new ActionResult(Status.OK, code, code == 0 ? "JOINED" : "DECLINED", snap);
   }
 
-  static List<PartySnapshot> listParties(PartyState state, String region, int stageHash, int pageIdx, int perPage) {
-    List<PartySnapshot> matched = new ArrayList<>();
+  static List<PartySnapshot> listParties(
+      PartyState state, String region, int stageHash, int pageIndex, int perPage) {
+    int limit = Math.max(1, perPage);
+    long skip = (long) Math.max(0, pageIndex) * limit;
+    var page = new ArrayList<PartySnapshot>();
     synchronized (state) {
-      for (MutableParty p : state.parties.values()) {
-        if (matches(p, region, stageHash)) {
-          matched.add(p.snapshot());
+      for (MutableParty party : state.parties.values()) {
+        if (!matches(party, region, stageHash)) {
+          continue;
+        }
+        if (skip > 0) {
+          skip--;
+          continue;
+        }
+        page.add(party.snapshot());
+        if (page.size() == limit) {
+          break;
         }
       }
     }
-    int from = Math.min(matched.size(), Math.max(0, pageIdx) * Math.max(1, perPage));
-    int to = Math.min(matched.size(), from + Math.max(1, perPage));
-    return List.copyOf(matched.subList(from, to));
+    return List.copyOf(page);
   }
 
   static int countParties(PartyState state, String region, int stageHash) {
@@ -150,7 +173,8 @@ final class PartyDirectoryOps {
     List<MemberSnapshot> out = new ArrayList<>();
     synchronized (state) {
       for (Session candidate : state.sessions.byStage(Stage.GAME)) {
-        if (candidate.characterId() <= 0 || candidate.characterId() == requesterCharId || !candidate.channel().isActive()) {
+        if (candidate.characterId() <= 0 || candidate.characterId() == requesterCharId
+            || !candidate.channel().isActive()) {
           continue;
         }
         if (!state.byMember.containsKey(candidate.characterId())) {
