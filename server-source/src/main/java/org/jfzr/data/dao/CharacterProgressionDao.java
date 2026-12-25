@@ -8,7 +8,8 @@ package org.jfzr.data.dao;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
+import java.util.ArrayList;
+import java.util.List;
 import java.sql.SQLException;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.data.Database;
@@ -51,15 +52,25 @@ public final class CharacterProgressionDao {
   }
 
   public static int initialSp(Connection connection, long characterId, int level) throws Exception {
+    if (level < 2) {
+      return 0;
+    }
+    List<GrowthBand> rules = growthBands(connection, characterId);
     int skillPoints = 0;
     for (int reached = 2; reached <= level; reached++) {
-      skillPoints = Math.addExact(skillPoints, pointsAt(connection, characterId, reached));
+      skillPoints = Math.addExact(skillPoints, pointsForLevel(rules, characterId, reached));
     }
     return skillPoints;
   }
 
-  private static int pointsAt(Connection connection, long characterId, int level)
-      throws Exception {
+  private record GrowthBand(String configured, int points) {
+    boolean covers(int level) {
+      double[] range = SdbSectorReader.parseVec(configured);
+      return range != null && range.length == 2 && level >= range[0] && level <= range[1];
+    }
+  }
+
+  private static List<GrowthBand> growthBands(Connection connection, long characterId) throws SQLException {
     String sql = "SELECT p.LevelRange,p.GainSkillPoint FROM SkillPointPerLevelInfo p"
         + " JOIN SkillPointInfo owner ON p._parent_table='SkillPointInfo'"
         + " AND p._parent_row_id=CAST(owner.row_id AS TEXT)"
@@ -69,24 +80,22 @@ public final class CharacterProgressionDao {
     try (var query = connection.prepareStatement(sql)) {
       query.setLong(1, characterId);
       try (var rows = query.executeQuery()) {
-        return pointsForLevel(rows, characterId, level);
+        var bands = new ArrayList<GrowthBand>();
+        while (rows.next()) {
+          bands.add(new GrowthBand(rows.getString(1), rows.getInt(2)));
+        }
+        return bands;
       }
     }
   }
 
-  private static int pointsForLevel(ResultSet rows, long characterId, int level) throws SQLException {
-    while (rows.next()) {
-      if (coversLevel(rows.getString(1), level)) {
-        return rows.getInt(2);
+  private static int pointsForLevel(List<GrowthBand> rules, long characterId, int level) {
+    for (GrowthBand rule : rules) {
+      if (rule.covers(level)) {
+        return rule.points();
       }
     }
-    throw new IllegalStateException(
-        "No configured SP growth for character " + characterId + " level " + level);
-  }
-
-  private static boolean coversLevel(String configured, int level) {
-    double[] range = SdbSectorReader.parseVec(configured);
-    return range != null && range.length == 2 && level >= range[0] && level <= range[1];
+    throw new IllegalStateException("No configured SP growth for character " + characterId + " level " + level);
   }
 
   public Change grant(long characterId, String eventKey, long baseAmount, String source) {
@@ -148,11 +157,14 @@ public final class CharacterProgressionDao {
     long exp = Math.addExact(before.exp(), awarded);
     int skillPoints = before.skillPoints();
     long cost = required(connection, level);
-    while (level < maxLevel && exp >= cost) {
-      exp -= cost;
-      level++;
-      skillPoints = Math.addExact(skillPoints, pointsAt(connection, characterId, level));
-      cost = required(connection, level);
+    if (level < maxLevel && exp >= cost) {
+      List<GrowthBand> rules = growthBands(connection, characterId);
+      do {
+        exp -= cost;
+        level++;
+        skillPoints = Math.addExact(skillPoints, pointsForLevel(rules, characterId, level));
+        cost = required(connection, level);
+      } while (level < maxLevel && exp >= cost);
     }
     exp = Math.min(exp, cost);
     if (exp > Integer.MAX_VALUE) {

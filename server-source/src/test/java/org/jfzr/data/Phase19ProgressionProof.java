@@ -199,10 +199,28 @@ public final class Phase19ProgressionProof {
     System.out.println("PASS two real SQLite rollback failures preserved; both monetary-neutral XP retries once");
   }
 
+  private static void growthRules(Connection db) throws Exception {
+    try (var statement = db.createStatement()) {
+      statement.execute("INSERT INTO SkillPointPerLevelInfo VALUES(2,'(3,5)',7,'SkillPointInfo','1')");
+      statement.execute("INSERT INTO SkillPointPerLevelInfo VALUES(3,'(6,75)',2,'SkillPointInfo','1')");
+      need(CharacterProgressionDao.initialSp(db, 7, 75) == 162, "first original band wins at shared level");
+      try {
+        CharacterProgressionDao.initialSp(db, 7, 76);
+        throw new AssertionError("gap silently assigned points");
+      } catch (IllegalStateException expected) {
+        need(expected.getMessage().contains("level 76"), "lost first missing level");
+      }
+      statement.execute("DROP TABLE SkillPointPerLevelInfo");
+      need(CharacterProgressionDao.initialSp(db, 7, 1) == 0, "level one must not query growth rules");
+    }
+    System.out.println("PASS original row priority, exact 75-level total, first gap and no level-one lookup");
+  }
+
   public static void main(String[] args) throws Exception {
     try (var db = DriverManager.getConnection("jdbc:sqlite::memory:")) {
       schema(db);
       run(db);
+      growthRules(db);
     }
     if (args.length == 1) {
       Path file = Path.of(args[0]);
