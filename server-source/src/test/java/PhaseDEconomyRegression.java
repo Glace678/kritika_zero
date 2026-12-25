@@ -32,6 +32,10 @@ public final class PhaseDEconomyRegression {
     Path dbPath = dir.resolve("test.db");
     try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
       initSchema(db);
+      if (args.length == 1 && args[0].startsWith("--listing-")) {
+        AuctionExpiryAndPriceRegression.run(db, args[0]);
+        return;
+      }
       if (args.length == 1 && "--ordinary-trade".equals(args[0])) {
         standaloneTrade(db);
         System.out.println("PASS ordinary bilateral trade checks=" + checks);
@@ -130,6 +134,10 @@ public final class PhaseDEconomyRegression {
     check(gold(db, 3) == 500, "own higher bid reserves only the difference");
     var sold = Phase9Auction.buyout(db, 3, id, 1003);
     check(gold(db, 3) == 0 && gold(db, 1) == 9750, "own bid plus cash covers full buyout");
+    check(sold.refundedBidderId() == 0 && sold.refundedAmount() == 0,
+        "the buyer used their reservation, no one received a refund");
+    check(scalar(db, "SELECT count(*) FROM auction_bids WHERE status='WON' AND bid_amount=4500") == 1,
+        "the winning reservation was not marked as repaid");
     check(sold.grossPrice() == 5000 && sold.fee() == 250 && sold.netProceeds() == 4750,
         "gross, fee and proceeds unchanged");
     check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 3,
@@ -152,6 +160,8 @@ public final class PhaseDEconomyRegression {
     var sold = Phase9Auction.buyout(db, 1, id, 1203);
     check(sold.refundedBidderId() == 2 && sold.refundedAmount() == 400,
         "different buyer returns prior bidder's payment");
+    check(scalar(db, "SELECT count(*) FROM auction_bids WHERE status='REFUNDED' AND bidder_id=2") == 1,
+        "the actual returned reservation is marked refunded");
     check(gold(db, 1) == 8750 && gold(db, 2) == 5000 && gold(db, 3) == 950,
         "fee, refund and net price conserve ordinary wallet funds");
     check(scalar(db, "SELECT sum(fee_amount) FROM auction_fee_ledger") == 300,
@@ -212,7 +222,9 @@ public final class PhaseDEconomyRegression {
   }
 
   private static long scalar(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement(); var rs = st.executeQuery(sql)) {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement();
+        var rs = st.executeQuery(sql)) {
       return rs.next() ? rs.getLong(1) : -1L;
     }
   }
@@ -245,8 +257,10 @@ public final class PhaseDEconomyRegression {
     check("FIRST_CONFIRMED".equals(s.status()), "first confirm");
     expectFail(() -> svc.secondConfirmAndSettle(1L, tid), "same party double confirm rejected");
     var res = svc.secondConfirmAndSettle(2L, tid);
-    check("COMMITTED".equals(res.status()) && res.itemsMovedToInitiator() == 1 && res.itemsMovedToPartner() == 1, "settled");
-    check(res.diaFee() == 10L && res.initiatorGoldAfter() == 4800L && res.partnerGoldAfter() == 5200L, "gold/dia fee conserved");
+    check("COMMITTED".equals(res.status()) && res.itemsMovedToInitiator() == 1
+        && res.itemsMovedToPartner() == 1, "settled");
+    check(res.diaFee() == 10L && res.initiatorGoldAfter() == 4800L
+        && res.partnerGoldAfter() == 5200L, "gold/dia fee conserved");
     check(res.initiatorDiaAfter() == 800L && res.partnerDiaAfter() == 1190L, "dia after fee");
     check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 2L, "1001 moved to Bob");
     check(scalar(db, "SELECT enhance_level FROM character_inventory WHERE item_serial=1001") == 7L, "enhance preserved");
@@ -281,7 +295,8 @@ public final class PhaseDEconomyRegression {
     svc.putCurrency(2L, crash.tradeId(), "DIA", 50L);
     check(scalar(db, "SELECT count(*) FROM character_inventory WHERE item_serial=1001") == 0L, "in escrow before crash");
     var rec1 = TradeTransactionService.recoverPendingEscrows(db);
-    check(rec1.sessionsRolledBack() == 1 && rec1.itemsReturned() == 1 && rec1.goldReturned() == 150L && rec1.diaReturned() == 50L, "crash recovered");
+    check(rec1.sessionsRolledBack() == 1 && rec1.itemsReturned() == 1
+        && rec1.goldReturned() == 150L && rec1.diaReturned() == 50L, "crash recovered");
     check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 2L, "1001 restored to Bob");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == bobGold, "Bob gold restored");
     var rec2 = TradeTransactionService.recoverPendingEscrows(db);
@@ -323,7 +338,8 @@ public final class PhaseDEconomyRegression {
     // Fill Bob's remaining EQUIPMENT_TAB slots (1..31; slot 0 holds 1001) to trigger full-bag rollback.
     for (int slot = 1; slot < 32; slot++) {
       exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
-          + "VALUES(2," + (900 + slot) + "," + slot + "," + (9000 + slot) + ",0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
+          + "VALUES(2," + (900 + slot) + "," + slot + "," + (9000 + slot)
+          + ",0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
     }
     long bobG0 = scalar(db, "SELECT gold FROM game_character WHERE id=2");
     long bobD0 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
@@ -334,7 +350,8 @@ public final class PhaseDEconomyRegression {
     check(mail.getQuartz(2L) == 0L, "Bob quartz unchanged after rollback");
     exec(db, "DELETE FROM character_inventory WHERE character_id=2 AND item_serial=9031");
     var claimed = mail.claimDetailed(2L, mailId);
-    check(claimed.gold() == bobG0 + 250L && claimed.dia() == bobD0 + 120L && claimed.quartz() == 80L, "claimed all currencies");
+    check(claimed.gold() == bobG0 + 250L && claimed.dia() == bobD0 + 120L
+        && claimed.quartz() == 80L, "claimed all currencies");
     check(claimed.grants().size() == 1, "claimed 1 item");
     check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == 2L, "2001 returned to Bob");
     check(scalar(db, "SELECT enhance_level FROM character_inventory WHERE item_serial=2001") == 3L, "enhance preserved in mail");
@@ -361,7 +378,8 @@ public final class PhaseDEconomyRegression {
     var consumeList = Phase9Auction.listItem(db, 1L, 1, 0, 2, 400L, 0L, 1, 1000L);
     var matList = Phase9Auction.listItem(db, 1L, 3, 0, 2, 300L, 100L, 1, 1000L);
     check(equipList.enhanceLevel() == 7 && "ACTIVE".equals(equipList.status()), "equipment listed with enhance");
-    check("ACTIVE".equals(avatarList.status()) && "ACTIVE".equals(consumeList.status()) && "ACTIVE".equals(matList.status()), "avatar/consume/material listed");
+    check("ACTIVE".equals(avatarList.status()) && "ACTIVE".equals(consumeList.status())
+        && "ACTIVE".equals(matList.status()), "avatar/consume/material listed");
     check(Phase9Auction.listActive(db, "", 50).size() == 4, "4 active listings");
     // Bidding, outbid refund, buyout fee & refund, cancel guard.
     long b1 = scalar(db, "SELECT gold FROM game_character WHERE id=1");
@@ -372,7 +390,8 @@ public final class PhaseDEconomyRegression {
     Phase9Auction.placeBid(db, 3L, equipList.listingId(), 500L, 1020L);
     check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == b1, "bidder1 refunded on outbid");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=3") == b3 - 500L, "bidder3 deducted");
-    expectFail(() -> Phase9Auction.cancelListing(db, 2L, equipList.listingId(), 1030L), "cannot cancel with active bid");
+    expectFail(() -> Phase9Auction.cancelListing(db, 2L, equipList.listingId(), 1030L),
+        "cannot cancel with active bid");
     var sold = Phase9Auction.buyout(db, 1L, equipList.listingId(), 1040L);
     check("SOLD".equals(sold.status()) && sold.fee() == 50L && sold.netProceeds() == 950L, "fee=5% net=950");
     check(sold.refundedBidderId() == 3L && sold.refundedAmount() == 500L, "bidder3 refunded on buyout");
@@ -392,8 +411,10 @@ public final class PhaseDEconomyRegression {
     long c3 = scalar(db, "SELECT gold FROM game_character WHERE id=3");
     // Bid on Material listing (id=4), leave Consume listing (id=3) unbid.
     var active = Phase9Auction.listActive(db, "", 50);
-    long consumeId = active.stream().filter(l -> "Consume_Potion_01".equals(l.itemId())).findFirst().orElseThrow().listingId();
-    long matId = active.stream().filter(l -> "Material_Ore_01".equals(l.itemId())).findFirst().orElseThrow().listingId();
+    long consumeId = active.stream().filter(l -> "Consume_Potion_01".equals(l.itemId()))
+        .findFirst().orElseThrow().listingId();
+    long matId = active.stream().filter(l -> "Material_Ore_01".equals(l.itemId()))
+        .findFirst().orElseThrow().listingId();
     Phase9Auction.placeBid(db, 3L, matId, 200L, 1100L);
     var rep = Phase9Auction.settleExpiredListings(db, 100_000L);
     check(rep.expiredReturned() == 1 && rep.wonSettled() == 1 && rep.totalFees() == 10L, "expiry counts & fee");
@@ -403,7 +424,9 @@ public final class PhaseDEconomyRegression {
     var mail = new MailService(db);
     var aliceMails = mail.listDetailed(1L);
     check(aliceMails.size() == 2, "Alice received expire return + proceeds mails");
-    for (var m : aliceMails) mail.claimDetailed(1L, m.message().id());
+    for (var message : aliceMails) {
+      mail.claimDetailed(1L, message.message().id());
+    }
     check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == c1 + 190L, "Alice received net proceeds via mail");
     var carolMails = mail.listDetailed(3L);
     check(carolMails.size() == 1, "Carol received won item mail");

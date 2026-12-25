@@ -8,6 +8,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import org.jfzr.data.StageSettlementMigration;
 import org.jfzr.data.Database;
 
 public final class Phase18RewardTransfersParity {
@@ -41,14 +43,26 @@ public final class Phase18RewardTransfersParity {
         "CREATE TABLE monster_ground_loot(id INTEGER PRIMARY KEY,character_id INTEGER,run_id,sector_id,"
             + "npc_serial,item_id,quantity,gold,grade,enhance_level,x,y,z,npc_rank,state,inventory_id)",
         "CREATE TABLE monster_ground_status(loot_id INTEGER,status_key,value)",
-        "CREATE TABLE stage_settlement_run(character_id INTEGER,run_id,chosen_index INTEGER,stage_id,"
-            + "difficulty,clear_rank,rule_id,stage_level,vip_active,reward_count,card_count INTEGER)",
-        "CREATE TABLE stage_settlement_reward(character_id INTEGER,run_id,card_index,reward_index)",
-        "CREATE TABLE stage_settlement_receipt(character_id INTEGER,run_id,card_index INTEGER,body BLOB,"
-            + "PRIMARY KEY(character_id,run_id,card_index))",
         "INSERT INTO game_character VALUES(11,10),(22,20)",
-        "INSERT INTO monster_ground_loot VALUES(1,11,'run','sector',43,'Gold',1,7,'LOW',0,1,2,3,0,'GROUND',NULL)",
-        "INSERT INTO stage_settlement_run VALUES(11,'run',0,'test','NORMAL','A','sample',1,0,0,2)");
+        "INSERT INTO monster_ground_loot VALUES(1,11,'run','sector',43,'Gold',1,7,'LOW',0,1,2,3,0,'GROUND',NULL)");
+    seedChosenBoard(db);
+  }
+
+  private static void seedChosenBoard(Database db) throws Exception {
+    var owner = new StageSettlementDao(db, new java.util.Random(42));
+    try (var conn = db.open();
+        var schema = conn.createStatement()) {
+      conn.setAutoCommit(false);
+      StageSettlementMigration.createSettlementTables(schema);
+      StageSettlementPreparation.insertSettlementRun(
+          conn, 11, "run", "test", "NORMAL", "A", "sample", 1, false, 1, 2);
+      for (int card = 0; card < 2; card++) {
+        var reward = new StageSettlementDao.Reward("GOLD", "Gold", 1, 9 + card, "LOW", 1, 0, 0, null, Map.of());
+        StageSettlementHistory.save(owner, conn, 11, "run", card, 0, reward);
+      }
+      schema.executeUpdate("UPDATE stage_settlement_run SET chosen_index=0 WHERE character_id=11 AND run_id='run'");
+      conn.commit();
+    }
   }
 
   private static void ground(Database db) throws Exception {
@@ -75,13 +89,18 @@ public final class Phase18RewardTransfersParity {
     check(scalar(db, "SELECT gold FROM game_character WHERE id=22") == 20, "other balance changed");
   }
 
-  private static void cards(Database db) {
+  private static void cards(Database db) throws Exception {
     var cards = new StageSettlementDao(db, new java.util.Random(42));
     byte[] first = {3, 1, 4};
     check(Arrays.equals(first, cards.saveReceipt(11, "run", 0, first)), "original receipt");
     check(Arrays.equals(first, cards.saveReceipt(11, "run", 0, new byte[]{9})), "first receipt must win");
     check(cards.receipt(22, "run", 0) == null, "receipt scoped by owner");
-    check(cards.claim(11, "run", 0).replay(), "replayed card");
+    long before = scalar(db, "SELECT gold FROM game_character WHERE id=11");
+    var replay = cards.claim(11, "run", 0);
+    check(replay.replay() && replay.run().cards().getFirst().rewards().getFirst().gold() == 9,
+        "replay must return the real stored card");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == before,
+        "replayed nonzero reward paid twice");
     check(cards.claim(11, "run", 1).code().equals("ALREADY_CHOSEN"), "other card after selection");
     check(cards.claim(22, "run", 0).code().equals("NOT_PREPARED"), "must not borrow a run");
   }

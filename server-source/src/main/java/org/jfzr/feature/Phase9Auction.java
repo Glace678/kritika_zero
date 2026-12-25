@@ -141,6 +141,10 @@ public final class Phase9Auction {
   static long insertFullListing(
       Connection conn, long sellerId, int tab, int slotIndex, int count,
       long buyoutPrice, long startBid, long durationSec, long nowSec) throws SQLException {
+    // Both the actual bid and buyout paths represent accepted prices as signed 32-bit gold.
+    if (buyoutPrice > Integer.MAX_VALUE || startBid > Integer.MAX_VALUE) {
+      throw new IllegalArgumentException("Auction price exceeds the supported wallet amount");
+    }
     long activeCount = one(
         conn, "SELECT count(*) FROM auction_listings WHERE seller_id=? AND status='ACTIVE'", sellerId);
     require(activeCount < MAX_ACTIVE_LISTINGS);
@@ -199,7 +203,9 @@ public final class Phase9Auction {
     Listing listing = loadListing(conn, listingId);
     require("ACTIVE".equals(listing.status()) && nowSec < listing.expiresAt() && bidderId != listing.sellerId());
     require(listing.buyoutPrice() == 0L || bidAmount < listing.buyoutPrice());
-    long minBid = listing.currentBid() > 0L ? Math.addExact(listing.currentBid(), 1L) : Math.max(1L, listing.startBid());
+    long minBid = listing.currentBid() > 0L
+        ? Math.addExact(listing.currentBid(), 1L)
+        : Math.max(1L, listing.startBid());
     require(bidAmount >= minBid);
     collectPrice(conn, listing, bidderId, bidAmount);
     if (listing.currentBidderId() > 0L && listing.currentBid() > 0L) {
@@ -245,7 +251,8 @@ public final class Phase9Auction {
     ensureSchema(conn);
     Listing listing = loadListing(conn, listingId);
     require("ACTIVE".equals(listing.status()) && nowSec < listing.expiresAt()
-        && buyerId != listing.sellerId() && listing.buyoutPrice() > 0L && listing.buyoutPrice() <= Integer.MAX_VALUE);
+        && buyerId != listing.sellerId() && listing.buyoutPrice() > 0L
+        && listing.buyoutPrice() <= Integer.MAX_VALUE);
     require(exec(conn,
         "UPDATE auction_listings SET status='SOLD' WHERE listing_id=? AND status='ACTIVE'",
         listingId) == 1);
@@ -253,17 +260,21 @@ public final class Phase9Auction {
     long net = Math.subtractExact(listing.buyoutPrice(), fee);
     collectPrice(conn, listing, buyerId, listing.buyoutPrice());
     TradeModels.adjustCharacterCurrency(conn, listing.sellerId(), "gold", net);
-    long refundId = listing.currentBidderId();
-    long refundAmt = listing.currentBid();
-    if (refundId > 0L && refundAmt > 0L) {
-      exec(conn, "UPDATE auction_bids SET status='REFUNDED' WHERE listing_id=? AND status='ACTIVE'", listingId);
+    boolean otherBidder = listing.currentBidderId() > 0L && listing.currentBidderId() != buyerId;
+    if (listing.currentBid() > 0L) {
+      String bidStatus = otherBidder ? "REFUNDED" : "WON";
+      exec(conn, "UPDATE auction_bids SET status=? WHERE listing_id=? AND status='ACTIVE'",
+          bidStatus, listingId);
     }
     EscrowedItemSpec spec = loadListingSpec(conn, listingId);
     TradeModels.insertRestoredItem(conn, buyerId, spec);
     exec(conn,
         "INSERT INTO auction_fee_ledger(listing_id,gross_price,fee_amount,net_proceeds,settled_at) VALUES(?,?,?,?,?)",
         listingId, listing.buyoutPrice(), fee, net, nowSec);
-    return new Settlement(listingId, buyerId, listing.sellerId(), listing.buyoutPrice(), fee, net, refundId, refundAmt, "SOLD");
+    long refundId = otherBidder ? listing.currentBidderId() : 0L;
+    long refundAmount = otherBidder ? listing.currentBid() : 0L;
+    return new Settlement(listingId, buyerId, listing.sellerId(), listing.buyoutPrice(),
+        fee, net, refundId, refundAmount, "SOLD");
   }
 
   public static Listing cancelListing(Database db, long sellerId, long listingId, long nowSec)
@@ -279,7 +290,8 @@ public final class Phase9Auction {
       Connection conn, long sellerId, long listingId) throws Exception {
     ensureSchema(conn);
     Listing listing = loadListing(conn, listingId);
-    require("ACTIVE".equals(listing.status()) && listing.sellerId() == sellerId && listing.currentBidderId() == 0L);
+    require("ACTIVE".equals(listing.status()) && listing.sellerId() == sellerId
+        && listing.currentBidderId() == 0L);
     require(exec(conn,
         "UPDATE auction_listings SET status='CANCELLED' WHERE listing_id=? AND status='ACTIVE' AND current_bidder_id=0",
         listingId) == 1);
@@ -301,28 +313,21 @@ public final class Phase9Auction {
 
   private static ExpiryReport executeExpiry(Connection conn, long nowSec) throws SQLException {
     ensureSchema(conn);
-    var expired = new ArrayList<Listing>();
-    try (PreparedStatement stmt = conn.prepareStatement(
-        "SELECT " + LISTING_COLS + " FROM auction_listings WHERE status='ACTIVE' AND expires_at<=? ORDER BY listing_id")) {
-      stmt.setLong(1, nowSec);
-      try (ResultSet rows = stmt.executeQuery()) {
-        while (rows.next()) {
-          expired.add(mapListing(rows));
-        }
-      }
-    }
-    int returned = 0, won = 0;
+    long cursor = 0;
+    int returned = 0;
+    int won = 0;
     long fees = 0L;
-    for (Listing listing : expired) {
-      if (listing.currentBidderId() == 0L) {
-        if (exec(conn, "UPDATE auction_listings SET status='EXPIRED' WHERE listing_id=? AND status='ACTIVE'",
-            listing.listingId()) != 1) continue;
-        EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
-        MailService.deliverEscrowedItem(
-            conn, listing.sellerId(), "auction:expire:" + listing.listingId(), "拍卖到期退回",
-            "您的拍卖物品已到期未售出，请及时领取。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
-        returned++;
-      } else {
+    while (true) {
+      var page = expiredAfter(conn, nowSec, cursor);
+      if (page.isEmpty()) {
+        return new ExpiryReport(returned, won, fees);
+      }
+      for (var listing : page) {
+        cursor = listing.listingId();
+        if (listing.currentBidderId() == 0L) {
+          returned += returnExpired(conn, listing);
+          continue;
+        }
         long fee = settleWonExpired(conn, listing, nowSec);
         if (fee >= 0L) {
           won++;
@@ -330,10 +335,21 @@ public final class Phase9Auction {
         }
       }
     }
-    return new ExpiryReport(returned, won, fees);
   }
 
-  private static long settleWonExpired(Connection conn, Listing listing, long nowSec) throws SQLException {
+  private static int returnExpired(Connection conn, Expiring listing) throws SQLException {
+    String sql = "UPDATE auction_listings SET status='EXPIRED' WHERE listing_id=? AND status='ACTIVE'";
+    if (exec(conn, sql, listing.listingId()) != 1) {
+      return 0;
+    }
+    EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
+    MailService.deliverEscrowedItem(
+        conn, listing.sellerId(), "auction:expire:" + listing.listingId(), "拍卖到期退回",
+        "您的拍卖物品已到期未售出，请及时领取。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
+    return 1;
+  }
+
+  private static long settleWonExpired(Connection conn, Expiring listing, long nowSec) throws SQLException {
     if (exec(conn, "UPDATE auction_listings SET status='SOLD' WHERE listing_id=? AND status='ACTIVE'",
         listing.listingId()) != 1) {
       return -1L;
@@ -347,7 +363,7 @@ public final class Phase9Auction {
         "恭喜您赢得竞拍，请查收附件物品。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
     MailService.deliverCurrencyMail(
         conn, listing.sellerId(), "auction:proceeds:" + listing.listingId(), "拍卖售出结算",
-        "您的物品已成交，扣除手续费后收益已随信寄出。", (int) net, 0L, 0L, AUCTION_SENDER, "AUCTION");
+        "您的物品已成交，扣除手续费后收益已随信寄出。", Math.toIntExact(net), 0L, 0L, AUCTION_SENDER, "AUCTION");
     exec(conn,
         "INSERT INTO auction_fee_ledger(listing_id,gross_price,fee_amount,net_proceeds,settled_at) VALUES(?,?,?,?,?)",
         listing.listingId(), listing.currentBid(), fee, net, nowSec);
@@ -375,15 +391,12 @@ public final class Phase9Auction {
   public static List<Listing> listBySeller(Database db, long sellerId) throws Exception {
     try (Connection conn = db.open()) {
       ensureSchema(conn);
-      var out = new ArrayList<Listing>();
-      try (PreparedStatement stmt = conn.prepareStatement(
-          "SELECT " + LISTING_COLS + " FROM auction_listings WHERE seller_id=? ORDER BY listing_id DESC LIMIT 64")) {
+      String sql = "SELECT " + LISTING_COLS
+          + " FROM auction_listings WHERE seller_id=? ORDER BY listing_id DESC LIMIT 64";
+      try (PreparedStatement stmt = conn.prepareStatement(sql)) {
         stmt.setLong(1, sellerId);
-        try (ResultSet rows = stmt.executeQuery()) {
-          while (rows.next()) out.add(mapListing(rows));
-        }
+        return readListings(stmt);
       }
-      return List.copyOf(out);
     }
   }
 

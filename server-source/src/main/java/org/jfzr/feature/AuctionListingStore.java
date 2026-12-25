@@ -101,9 +101,28 @@ final class AuctionListingStore {
     }
   }
 
+  record Expiring(long listingId, long sellerId, long currentBidderId, long currentBid, int feeBps) {}
+
+  // Close each cursor before settling its rows, keeping one transaction but at most 128 entries in memory.
+  static List<Expiring> expiredAfter(Connection conn, long now, long afterId) throws SQLException {
+    String sql = "SELECT listing_id,seller_id,current_bidder_id,current_bid,fee_bps FROM auction_listings"
+        + " WHERE status='ACTIVE' AND expires_at<=? AND listing_id>? ORDER BY listing_id LIMIT 128";
+    var page = new ArrayList<Expiring>();
+    try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, now);
+      query.setLong(2, afterId);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          page.add(new Expiring(rows.getLong(1), rows.getLong(2), rows.getLong(3),
+              rows.getLong(4), rows.getInt(5)));
+        }
+      }
+    }
+    return page;
+  }
+
   static List<Listing> queryListings(Connection conn, String sql, String prefix, int limit)
       throws SQLException {
-    var out = new ArrayList<Listing>();
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       if (prefix.isEmpty()) {
         stmt.setInt(1, limit);
@@ -111,10 +130,15 @@ final class AuctionListingStore {
         stmt.setString(1, prefix + "%");
         stmt.setInt(2, limit);
       }
-      try (ResultSet rows = stmt.executeQuery()) {
-        while (rows.next()) {
-          out.add(mapListing(rows));
-        }
+      return readListings(stmt);
+    }
+  }
+
+  static List<Listing> readListings(PreparedStatement stmt) throws SQLException {
+    var out = new ArrayList<Listing>();
+    try (ResultSet rows = stmt.executeQuery()) {
+      while (rows.next()) {
+        out.add(mapListing(rows));
       }
     }
     return List.copyOf(out);

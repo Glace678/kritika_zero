@@ -10,9 +10,10 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashSet;
-import java.util.Map.Entry;
+import java.util.Set;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
@@ -66,7 +67,8 @@ public final class StageSettlementMigration {
     }
   }
 
-  private static void createSettlementTables(Statement statement) throws Exception {
+  /** Install the ordinary settlement schema and policies, without reading or writing catalog resources. */
+  public static void createSettlementTables(Statement statement) throws SQLException {
     statement.execute(
         "CREATE TABLE IF NOT EXISTS stage_settlement_rule(rule_id TEXT NOT NULL,difficulty TEXT"
             + " NOT NULL,clear_rank TEXT NOT NULL,definition_xml TEXT NOT NULL,source TEXT NOT"
@@ -80,22 +82,7 @@ public final class StageSettlementMigration {
     statement.execute(
         "CREATE TABLE IF NOT EXISTS stage_settlement_policy(key TEXT PRIMARY KEY,value TEXT NOT"
             + " NULL,source TEXT NOT NULL)");
-    statement.execute(
-        "INSERT OR IGNORE INTO stage_settlement_policy"
-            + " VALUES('default_clear_rank','SS','2026-11-09 user-confirmed temporary"
-            + " configurable SS policy; no authoritative score formula yet')");
-    statement.execute(
-        "INSERT OR IGNORE INTO stage_settlement_policy"
-            + " VALUES('normal_reward_count','1','user-confirmed one normal reward per card"
-            + " choice')");
-    statement.execute(
-        "INSERT OR IGNORE INTO stage_settlement_policy"
-            + " VALUES('membership_reward_count','2','user-confirmed normal plus one"
-            + " active-membership reward per card choice')");
-    statement.execute(
-        "INSERT OR IGNORE INTO stage_settlement_policy"
-            + " VALUES('missing_vip_rule','BASE_RULE','user-confirmed two rewards; missing"
-            + " additional reference uses an independent base-rule draw')");
+    installPolicies(statement);
     statement.execute(
         "CREATE TABLE IF NOT EXISTS stage_settlement_run(character_id INTEGER NOT NULL,run_id"
             + " TEXT NOT NULL,stage_id TEXT NOT NULL,difficulty TEXT NOT NULL,clear_rank TEXT"
@@ -121,6 +108,25 @@ public final class StageSettlementMigration {
             + " KEY(item_id,status_key))");
   }
 
+  private static void installPolicies(Statement statement) throws SQLException {
+    statement.execute(
+        "INSERT OR IGNORE INTO stage_settlement_policy"
+            + " VALUES('default_clear_rank','SS','2026-11-09 user-confirmed temporary"
+            + " configurable SS policy; no authoritative score formula yet')");
+    statement.execute(
+        "INSERT OR IGNORE INTO stage_settlement_policy"
+            + " VALUES('normal_reward_count','1','user-confirmed one normal reward per card"
+            + " choice')");
+    statement.execute(
+        "INSERT OR IGNORE INTO stage_settlement_policy"
+            + " VALUES('membership_reward_count','2','user-confirmed normal plus one"
+            + " active-membership reward per card choice')");
+    statement.execute(
+        "INSERT OR IGNORE INTO stage_settlement_policy"
+            + " VALUES('missing_vip_rule','BASE_RULE','user-confirmed two rewards; missing"
+            + " additional reference uses an independent base-rule draw')");
+  }
+
   private static void importStageSettlementSources(
       Connection connection, Statement statement, Path path) throws Exception {
     importStageDropRules(connection, statement, path);
@@ -130,7 +136,7 @@ public final class StageSettlementMigration {
 
   private static void importStageDropRules(Connection connection, Statement statement, Path path)
       throws Exception {
-    HashSet members = new HashSet();
+    Set<String> members = new HashSet<>();
 
     try (ResultSet currentRows =
         statement.executeQuery(
@@ -187,27 +193,29 @@ public final class StageSettlementMigration {
         connection.prepareStatement(
             "INSERT OR IGNORE INTO stage_settlement_template_status VALUES(?,?,?,?)")) {
       for (int currentIndex = 0; currentIndex < currentNodeList.getLength(); currentIndex++) {
-        Element localElement = (Element) currentNodeList.item(currentIndex);
-        if (localElement.getAttribute("type").equals("Apple::ItemInfo")) {
-          QuestRulesDao.Value localValue = QuestRulesDao.read(localElement);
-          String value2 = localValue.value("Id");
-
-          for (Entry entry : localValue.child("EquipInfo").child("Status").pairs().entrySet()) {
-            insertStageSettlementTemplateStatus.setString(1, value2);
-            insertStageSettlementTemplateStatus.setString(2, (String) entry.getKey());
-            insertStageSettlementTemplateStatus.setDouble(3, number((String) entry.getValue()));
-            insertStageSettlementTemplateStatus.setString(4, "Item/Equipment_Random.xml");
-            insertStageSettlementTemplateStatus.addBatch();
-          }
-        }
+        addEquipmentTemplate(insertStageSettlementTemplateStatus, (Element) currentNodeList.item(currentIndex));
       }
-
       insertStageSettlementTemplateStatus.executeBatch();
     }
   }
 
+  private static void addEquipmentTemplate(PreparedStatement rows, Element item) throws Exception {
+    if (!"Apple::ItemInfo".equals(item.getAttribute("type"))) {
+      return;
+    }
+    var equipment = QuestRulesDao.read(item);
+    String id = equipment.value("Id");
+    for (var status : equipment.child("EquipInfo").child("Status").pairs().entrySet()) {
+      rows.setString(1, id);
+      rows.setString(2, status.getKey());
+      rows.setDouble(3, number(status.getValue()));
+      rows.setString(4, "Item/Equipment_Random.xml");
+      rows.addBatch();
+    }
+  }
+
   private static void batchSettlementRuleFile(
-      PreparedStatement insertStageSettlementRule, Path path, HashSet members, String text)
+      PreparedStatement insertStageSettlementRule, Path path, Set<String> members, String text)
       throws Exception {
     Path currentPath = path.resolve(text).normalize();
     if (!currentPath.startsWith(path)) {
