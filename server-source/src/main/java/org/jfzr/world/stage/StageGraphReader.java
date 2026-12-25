@@ -9,6 +9,7 @@ package org.jfzr.world.stage;
 import static org.jfzr.world.stage.StageXml.*;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -17,9 +18,18 @@ import org.jfzr.world.stage.StageGraph.*;
 import org.w3c.dom.Element;
 
 final class StageGraphReader {
-  private StageGraphReader() {}
+  // Most spawns face the same way. Keep immutable vectors within this stage only.
+  private final Map<String, Vector> directions = new HashMap<>();
 
   static StageGraph read(String source, Element stage) {
+    return new StageGraphReader().readStage(source, stage);
+  }
+
+  private Vector direction(String text) {
+    return directions.computeIfAbsent(text, StageXml::vector);
+  }
+
+  private StageGraph readStage(String source, Element stage) {
     if (!"Apple::Sdb::StageInfo".equals(stage.getAttribute("type"))) {
       throw new IllegalArgumentException("Unexpected stage type in " + source);
     }
@@ -104,7 +114,7 @@ final class StageGraphReader {
     return links;
   }
 
-  private static Sector readSector(Element element) {
+  private Sector readSector(Element element) {
     if (!"Apple::Sdb::Sector".equals(element.getAttribute("type"))) {
       throw new IllegalArgumentException("Unexpected sector type");
     }
@@ -113,7 +123,7 @@ final class StageGraphReader {
       String id = required(gate, "Id");
       String radius = field(gate, "Radius");
       Double size = radius.isEmpty() ? null : decimal(radius);
-      var entry = new Gate(id, point(required(gate, "Position")), vector(required(gate, "Direction")), size);
+      var entry = new Gate(id, point(required(gate, "Position")), direction(required(gate, "Direction")), size);
       if ((size != null && size < 0) || gates.putIfAbsent(id, entry) != null) {
         throw new IllegalArgumentException("Invalid or duplicate gate: " + id);
       }
@@ -129,11 +139,11 @@ final class StageGraphReader {
     return new Sector(
         required(element, "Id"), required(element, "SectorPath"), flag(element, "IsBossSector"),
         center.length == 3 ? center[1] : null,
-        escort.isEmpty() ? null : vector(escort),
+        escort.isEmpty() ? null : direction(escort),
         gates, initial, triggers, locations, WaveDependencies.build(initial, triggers, locations));
   }
 
-  private static List<StageGraph.LocationEffect> locationEffects(Element sector) {
+  private List<StageGraph.LocationEffect> locationEffects(Element sector) {
     var result = new ArrayList<StageGraph.LocationEffect>();
     var ids = new LinkedHashSet<String>();
     for (var row : rows(sector, "SectorSpecificEvents")) {
@@ -151,7 +161,7 @@ final class StageGraphReader {
         String position = required(item, "Position");
         String direction = required(item, "Direction");
         actors.add(new Population(actors.size(), required(item, "NpcId"), field(item, "DefaultActionId"),
-            "NPC", "", position, direction, point(position), vector(direction), false));
+            "NPC", "", position, direction, point(position), direction(direction), false));
       }
       result.add(new StageGraph.LocationEffect(id,
           point(required(zone, "Position")), point(required(zone, "Range")),
@@ -160,7 +170,7 @@ final class StageGraphReader {
     return List.copyOf(result);
   }
 
-  private static Map<Key, Trigger> readGroups(Element sector) {
+  private Map<Key, Trigger> readGroups(Element sector) {
     var result = new LinkedHashMap<Key, Trigger>();
     int ordinal = 0;
     for (var group : rows(sector, "AdditionalNpcPopInfos")) {
@@ -183,7 +193,7 @@ final class StageGraphReader {
     return result;
   }
 
-  private static Trigger trigger(Key key, Element group, Element info, boolean direct) {
+  private Trigger trigger(Key key, Element group, Element info, boolean direct) {
     var pools = new ArrayList<Pool>();
     for (var pool : rows(info, "PopGroupInfos")) {
       pools.add(new Pool(decimal(required(pool, "RateValue")), populations(pool, false)));
@@ -219,14 +229,15 @@ final class StageGraphReader {
         flag(values, "NotifyKillCountToUi"), flag(values, "NotifyActivateDelayToUi"));
   }
 
-  private static List<Population> populations(Element group, boolean initial) {
+  private List<Population> populations(Element group, boolean initial) {
     var population = new ArrayList<Population>();
     for (var row : rows(group, "PopInfos")) {
       if (!"Apple::Sdb::SectorInfo::PopInfo".equals(row.getAttribute("type"))) {
         throw new IllegalArgumentException("Unexpected spawn record");
       }
-      String raw = required(row, "Position");
-      String direction = required(row, "Direction");
+      var fields = StageSpawnFields.read(row);
+      String raw = fields.position();
+      String facing = fields.direction();
       var values = components(raw);
       Point position = null;
       if (values.length == 2) {
@@ -234,12 +245,9 @@ final class StageGraphReader {
       } else if (!initial || values.length != 3 || values[1] != 0) {
         throw new IllegalArgumentException("Invalid spawn position: " + raw);
       }
-      String team = field(row, "TeamId");
-      population.add(new Population(
-          population.size(), required(row, "NpcId"), field(row, "DefaultActionId"),
-          team.isEmpty() ? "NPC" : team, field(row, "LocationId"),
-          raw, direction, position, vector(direction),
-          children(row, "Position").size() > 1 || children(row, "Direction").size() > 1));
+      population.add(new Population(population.size(), fields.requiredNpc(), fields.action(),
+          fields.team().isEmpty() ? "NPC" : fields.team(), fields.location(),
+          raw, facing, position, direction(facing), fields.duplicateGeometry()));
     }
     return List.copyOf(population);
   }

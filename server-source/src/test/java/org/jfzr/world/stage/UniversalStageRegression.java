@@ -41,6 +41,7 @@ public final class UniversalStageRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    StageSpawnFieldsRegression.run();
     Path root = Path.of(args[0]);
     Path output = Path.of(args[2]);
     Files.createDirectories(output);
