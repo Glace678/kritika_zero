@@ -132,17 +132,12 @@ final class GroundLootCatalog {
     return sortedLookup;
   }
 
-  static void identity(
-      PreparedStatement statement,
-      long identityId,
-      String identityKey,
-      String inputIdentityKey,
-      int identityIndex)
-      throws Exception {
-    statement.setLong(1, identityId);
-    statement.setString(2, identityKey);
-    statement.setString(3, inputIdentityKey);
-    statement.setInt(4, identityIndex);
+  static void identity(PreparedStatement row, long character, String run, String sector, int serial)
+      throws java.sql.SQLException {
+    row.setLong(1, character);
+    row.setString(2, run);
+    row.setString(3, sector);
+    row.setInt(4, serial);
   }
 
   static MonsterLootDao.LootStageContext readLootStage(
@@ -194,40 +189,29 @@ final class GroundLootCatalog {
   }
 
   static QuestRulesDao.Value mapNamedNpcDefinition(
-      Connection connection, String npcDefinitionKey, Set<String> members, ResultSet rows)
-      throws Exception {
-    String text = rows.getString(1);
-    if (text != null && !text.isBlank()) {
-      QuestRulesDao.Value localValue = npcDefinition(connection, text, members);
-      if (localValue.empty()) {
-        throw new IllegalArgumentException("Missing named NPC base definition: " + text);
-      } else {
-        LinkedHashMap orderedLookup = new LinkedHashMap();
-        localValue
-            .children()
-            .forEach(inputValue -> orderedLookup.put(inputValue.name(), inputValue));
-        orderedLookup.put(
-            "Id", new QuestRulesDao.Value("Id", "wstring", npcDefinitionKey, List.of()));
+      Connection connection, String npcId, Set<String> ancestors, ResultSet row) throws Exception {
+    String baseId = row.getString(1);
+    if (baseId == null || baseId.isBlank()) {
+      throw new IllegalArgumentException("Missing named NPC base reference: " + npcId);
+    }
+    var base = npcDefinition(connection, baseId, ancestors);
+    if (base.empty()) {
+      throw new IllegalArgumentException("Missing named NPC base definition: " + baseId);
+    }
+    var fields = new LinkedHashMap<String, QuestRulesDao.Value>();
+    for (var field : base.children()) {
+      fields.put(field.name(), field);
+    }
+    fields.put("Id", new QuestRulesDao.Value("Id", "wstring", npcId, List.of()));
+    overrideField(fields, "Rank", "Rank", row.getString(2));
+    overrideField(fields, "Ignorable", "bool", row.getString(3));
+    return new QuestRulesDao.Value(base.name(), base.type(), base.text(), List.copyOf(fields.values()));
+  }
 
-        for (int index = 2; index <= 3; index++) {
-          String currentText = rows.getString(index);
-          String localText = index == 2 ? "Rank" : "Ignorable";
-          if (currentText != null && !currentText.isBlank()) {
-            orderedLookup.put(
-                localText,
-                new QuestRulesDao.Value(
-                    localText, index == 2 ? "Rank" : "bool", currentText, List.of()));
-          }
-        }
-
-        return new QuestRulesDao.Value(
-            localValue.name(),
-            localValue.type(),
-            localValue.text(),
-            List.copyOf(orderedLookup.values()));
-      }
-    } else {
-      throw new IllegalArgumentException("Missing named NPC base reference: " + npcDefinitionKey);
+  private static void overrideField(
+      Map<String, QuestRulesDao.Value> fields, String name, String type, String value) {
+    if (value != null && !value.isBlank()) {
+      fields.put(name, new QuestRulesDao.Value(name, type, value, List.of()));
     }
   }
 }

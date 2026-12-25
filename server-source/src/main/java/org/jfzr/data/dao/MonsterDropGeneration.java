@@ -24,73 +24,28 @@ import org.slf4j.LoggerFactory;
 
 final class MonsterDropGeneration {
   private static final Logger log = LoggerFactory.getLogger(MonsterDropGeneration.class);
-  static List<MonsterLootDao.Ground> death(MonsterLootDao owner,
-      long deathId,
-      String deathKey,
-      String inputDeathKey,
-      String localDeathKey,
-      String deathKey2,
-      int deathIndex,
-      String deathKey3,
-      float amount,
-      float inputAmount,
-      float localAmount) {
-    if (!(deathId > 0L
-        && deathKey != null
-        && !deathKey.isBlank()
-        && deathKey2 != null
-        && NpcClassifier.kindOf(deathKey3) == NpcClassifier.Kind.HOSTILE)) {
+  static List<MonsterLootDao.Ground> death(MonsterLootDao owner, long character, String run,
+      String stage, String difficulty, String sector, int serial, String npc, float x, float y, float z) {
+    if (character <= 0 || run == null || run.isBlank() || sector == null
+        || NpcClassifier.kindOf(npc) != NpcClassifier.Kind.HOSTILE) {
       return List.of();
     }
-
-    try (Connection connection = owner.db.open();
-        Statement statement = connection.createStatement(); ) {
-      List entries;
-
-      statement.execute("PRAGMA busy_timeout=5000");
-      statement.execute("BEGIN IMMEDIATE");
-
-      try {
-        if (GroundLootPersistence.commitLootReplay(connection, statement, deathId, deathKey, deathKey2, deathIndex)) {
-          return List.of();
-        }
-
-        MonsterLootDao.PreparedMonsterLoot loot =
-            prepareMonsterLoot(owner,
-                connection,
-                deathId,
-                deathKey,
-                inputDeathKey,
-                localDeathKey,
-                deathKey2,
-                deathIndex,
-                deathKey3);
-        int localNumber = loot.nativeRank();
-        ArrayList currentEntries = loot.items();
-        List<MonsterLootDao.Ground> localEntries =
-            GroundLootPersistence.persistGroundDrops(
-                connection,
-                deathId,
-                deathKey,
-                deathKey2,
-                deathIndex,
-                amount,
-                inputAmount,
-                localAmount,
-                localNumber,
-                currentEntries);
-        statement.execute("COMMIT");
-        entries = List.copyOf(localEntries);
-      } catch (Exception failure) {
-        statement.execute("ROLLBACK");
-        throw failure;
+    try (var connection = owner.db.open()) {
+      try (var settings = connection.createStatement()) {
+        settings.execute("PRAGMA busy_timeout=5000");
       }
-
-      return entries;
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException(
-          "Generate configured monster loot failed: " + inputDeathKey + "/" + deathKey3,
-          currentFailure);
+      try (var tx = new org.jfzr.feature.WriteTxn(connection)) {
+        List<MonsterLootDao.Ground> drops = List.of();
+        if (!GroundLootPersistence.alreadyDropped(connection, character, run, sector, serial)) {
+          var loot = prepareMonsterLoot(owner, connection, character, run, stage, difficulty, sector, serial, npc);
+          drops = List.copyOf(GroundLootPersistence.persistGroundDrops(
+              connection, character, run, sector, serial, x, y, z, loot.nativeRank(), loot.items()));
+        }
+        tx.commit();
+        return drops;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Generate configured monster loot failed: " + stage + "/" + npc, failure);
     }
   }
 
@@ -162,7 +117,8 @@ final class MonsterDropGeneration {
       String currentText,
       String localValue)
       throws Exception {
-    QuestRulesDao.Value value2 = MonsterLootEquipment.definition(connection, "monster_loot_npc", "npc_id", deathKey3);
+    var value2 = MonsterLootEquipment.definition(
+        connection, "monster_loot_npc", "npc_id", deathKey3);
     if (value2.empty()) {
       value2 = currentValue;
     }
@@ -216,71 +172,35 @@ final class MonsterDropGeneration {
             && RewardInputs.number(row.value("Probability"), 0.0) > 0.0);
   }
 
-  static MonsterLootDao.PreparedMonsterLoot prepareMonsterLoot(MonsterLootDao owner,
-      Connection connection,
-      long deathId,
-      String deathKey,
-      String inputDeathKey,
-      String localDeathKey,
-      String deathKey2,
-      int deathIndex,
-      String deathKey3)
+  static MonsterLootDao.PreparedMonsterLoot prepareMonsterLoot(MonsterLootDao owner, Connection db,
+      long character, String run, String stage, String difficulty, String sector, int serial, String npc)
       throws Exception {
-    QuestRulesDao.Value currentValue = GroundLootCatalog.npcDefinition(connection, deathKey3, new LinkedHashSet<>());
-    if (currentValue.empty()) {
-      throw new IllegalArgumentException("Missing NPC drop definition: " + deathKey3);
+    var definition = GroundLootCatalog.npcDefinition(db, npc, new LinkedHashSet<>());
+    if (definition.empty()) {
+      throw new IllegalArgumentException("Missing NPC drop definition: " + npc);
     }
-
-    ArrayList currentEntries = new ArrayList();
-    String localValue = currentValue.value("Rank");
-    if (localValue.isBlank()) {
-      localValue = "NORMAL";
+    var items = new ArrayList<MonsterLootDao.Item>();
+    String rank = definition.value("Rank");
+    if (rank.isBlank()) {
+      rank = "NORMAL";
     }
-
-    MonsterLootDao.LootStageContext lootStage = GroundLootCatalog.readLootStage(connection, currentValue, inputDeathKey);
-    int currentNumber = lootStage.level();
-    String text = lootStage.ruleId();
-    String currentText = lootStage.levelRange();
-
-    int localNumber = GroundLootCatalog.readNativeLootRank(connection, localValue);
-    if (!currentValue.value("DropItemWhenDie").equalsIgnoreCase("false")) {
-      appendNativeLoot(owner,
-          connection,
-          currentEntries,
-          currentValue,
-          deathKey3,
-          inputDeathKey,
-          localDeathKey,
-          currentNumber,
-          text,
-          currentText,
-          localValue);
+    var source = GroundLootCatalog.readLootStage(db, definition, stage);
+    int nativeRank = GroundLootCatalog.readNativeLootRank(db, rank);
+    if (!definition.value("DropItemWhenDie").equalsIgnoreCase("false")) {
+      appendNativeLoot(owner, db, items, definition, npc, stage, difficulty,
+          source.level(), source.ruleId(), source.levelRange(), rank);
+      if (owner.db.solo().enabled()) {
+        tuneGround(owner, db, character, source.level(), rank, difficulty, items);
+      }
     }
-
-    if (owner.db.solo().enabled() && !currentValue.value("DropItemWhenDie").equalsIgnoreCase("false")) {
-      tuneGround(owner, connection, deathId, currentNumber, localValue, localDeathKey, currentEntries);
-    }
-
     QuestRuntimeDao.appendCollectibles(
-        connection,
-        deathId,
-        deathKey,
-        deathKey2,
-        inputDeathKey,
-        localDeathKey,
-        deathKey3,
-        localValue,
-        currentEntries,
-        owner.random);
-
-    try (PreparedStatement insertMonsterLootDeath =
-        connection.prepareStatement("INSERT INTO monster_loot_death VALUES(?,?,?,?,?)")) {
-      GroundLootCatalog.identity(insertMonsterLootDeath, deathId, deathKey, deathKey2, deathIndex);
-      insertMonsterLootDeath.setString(5, deathKey3);
-      insertMonsterLootDeath.executeUpdate();
+        db, character, run, sector, stage, difficulty, npc, rank, items, owner.random);
+    try (var receipt = db.prepareStatement("INSERT INTO monster_loot_death VALUES(?,?,?,?,?)")) {
+      GroundLootCatalog.identity(receipt, character, run, sector, serial);
+      receipt.setString(5, npc);
+      receipt.executeUpdate();
     }
-
-    return new MonsterLootDao.PreparedMonsterLoot(localNumber, currentEntries);
+    return new MonsterLootDao.PreparedMonsterLoot(nativeRank, items);
   }
 
   private static boolean isNoDropPolicy(String policy) {
@@ -325,7 +245,8 @@ final class MonsterDropGeneration {
     for (QuestRulesDao.Value row : candidates) {
       weights.add(Math.max(0.0, MonsterCategoryDrops.parseLooseNumber(row.value("Probability"), 0.0)));
     }
-    int drawCount = MonsterCategoryDrops.rollDrawCount(owner.random, MonsterCategoryDrops.parseLooseNumber(policy.value("ItemDropCount"), 1.0));
+    double count = MonsterCategoryDrops.parseLooseNumber(policy.value("ItemDropCount"), 1.0);
+    int drawCount = MonsterCategoryDrops.rollDrawCount(owner.random, count);
     for (int i = 0; i < drawCount; i++) {
       int pick = MonsterCategoryDrops.chooseWeighted(owner.random, weights);
       if (pick <= 0) {

@@ -27,6 +27,7 @@ public final class PhaseBSdbDropRegression {
     verifySdbImporterMetadataAndNormalization(tempDir);
     verifyStageSettlementCategories(tempDir);
     verifyMonsterDropPolicies(tempDir);
+    verifyMonsterDropRollbackAndReplay(tempDir);
     org.jfzr.game.GroundDropFramesRegression.run(tempDir);
     verifyRealStaticDbCategories(tempDir);
     System.out.println("PASS: PhaseBSdbDropRegression all checks passed");
@@ -87,12 +88,14 @@ public final class PhaseBSdbDropRegression {
         Math.abs(SdbScalarOverrides.decodeBloodDeltaValue("1058642330") - 0.6f) < 1e-6f,
         "BloodDeltaValue string bits -> 0.6f");
     check(
-        "0.6".equals(SdbScalarOverrides.normalizeImportedValue("SkillBounsEffectInfo", "BloodDeltaValue", "1058642330")),
+        "0.6".equals(SdbScalarOverrides.normalizeImportedValue(
+            "SkillBounsEffectInfo", "BloodDeltaValue", "1058642330")),
         "normalize BloodDeltaValue raw bits");
     check(
         "10.0".equals(SdbScalarOverrides.normalizeImportedValue("SkillBounsEffectInfo", "BloodDeltaValue", "10")),
         "normalize BloodDeltaValue preserves small XML int");
-    check(SdbScalarOverrides.isF32BitsInI32("EventOptionInfoList.db", "BloodDeltaValue"), "BloodDeltaValue flagged");
+    check(SdbScalarOverrides.isF32BitsInI32("EventOptionInfoList.db", "BloodDeltaValue"),
+        "BloodDeltaValue flagged");
 
     long hashPos = SdbScalarOverrides.decodeProjectileStatusHashKey(1159808598);
     long hashNeg = SdbScalarOverrides.decodeProjectileStatusHashKey(-1707448998);
@@ -290,7 +293,8 @@ public final class PhaseBSdbDropRegression {
         String policy = policies[i];
         String xml =
             "<item><Rank value=\"NORMAL\"/><ClassType value=\"WARRIOR\"/><Level value=\"10\"/>"
-                + "<DropItemWhenDie value=\"true\"/><CategoryDropInfoIds><item value=\"CAT_XML\"/></CategoryDropInfoIds>"
+                + "<DropItemWhenDie value=\"true\"/><CategoryDropInfoIds>"
+                + "<item value=\"CAT_XML\"/></CategoryDropInfoIds>"
                 + "<ItemDropInfo><DropByType value=\"" + policy + "\"/>"
                 + "<ItemDropCount value=\"1\"/><DropNothingProbability value=\"0\"/>"
                 + "<Items><item><Id value=\"TestGem\"/><Probability value=\"100\"/></item></Items>"
@@ -308,6 +312,7 @@ public final class PhaseBSdbDropRegression {
           check(!drops.isEmpty(), "Policy should emit drop without UOE: " + policy);
         }
       }
+      verifyNamedNpcInheritance(db);
       List<MonsterLootDao.Ground> firstDrops = dao.ground(1, "run_m", "sec1");
       check(!firstDrops.isEmpty(), "Ground loot persisted");
       MonsterLootDao.Claim claim = dao.claim(1, "run_m", "sec1", firstDrops.get(0).serial());
@@ -316,10 +321,63 @@ public final class PhaseBSdbDropRegression {
     System.out.println("  [OK] MonsterDropGeneration all DropByType policies (0 UOE)");
   }
 
+  private static void verifyNamedNpcInheritance(Database db) throws Exception {
+    exec(db, "CREATE TABLE IF NOT EXISTS NamedNpc(row_id INTEGER PRIMARY KEY,"
+            + "Id TEXT,BaseNpcId TEXT,Rank TEXT,Ignorable TEXT)",
+        "INSERT INTO NamedNpc(Id,BaseNpcId,Rank,Ignorable) VALUES('AliasBase','Npc_0','BOSS','true')",
+        "INSERT INTO NamedNpc(Id,BaseNpcId,Rank,Ignorable) VALUES('AliasFinal','AliasBase','','false')");
+    try (var sql = db.open()) {
+      var rule = MonsterLootDao.npcDefinition(sql, "AliasFinal");
+      check("AliasFinal".equals(rule.value("Id")) && "BOSS".equals(rule.value("Rank"))
+          && "false".equals(rule.value("Ignorable")) && "WARRIOR".equals(rule.value("ClassType")),
+          "two-level named monster must inherit unchanged fields and honor the final override");
+    }
+  }
+
+  private static void verifyMonsterDropRollbackAndReplay(Path tempDir) throws Exception {
+    try (var db = new Database(tempDir.resolve("monster_drops.db").toString())) {
+      NpcClassifier.bindDatabase(db);
+      var drops = new MonsterLootDao(db, new Random(13));
+      exec(db, """
+          CREATE TRIGGER injected_drop_rollback BEFORE INSERT ON monster_ground_loot
+          WHEN NEW.run_id = 'run-retry' BEGIN SELECT RAISE(ROLLBACK,'isolated drop write failed'); END
+          """);
+      try {
+        drops.death(1, "run-retry", "StCatXml", "NORMAL", "sec1", 200, "Npc_0", 0f, 0f, 0f);
+        throw new AssertionError("failed ground write was accepted");
+      } catch (IllegalStateException failure) {
+        Throwable original = failure.getCause();
+        check(original != null && original.getMessage().contains("isolated drop write failed"),
+            "a rollback failure masked the original ground write: " + original);
+        check(original.getSuppressed().length == 1, "lost the secondary rollback diagnostic");
+      }
+      check(receiptCount(db) == 0 && drops.ground(1, "run-retry", "sec1").isEmpty(),
+          "an incomplete monster defeat or ground batch survived the failed transaction");
+      exec(db, "DROP TRIGGER injected_drop_rollback");
+      var first = drops.death(1, "run-retry", "StCatXml", "NORMAL", "sec1", 200, "Npc_0", 0f, 0f, 0f);
+      var replay = drops.death(1, "run-retry", "StCatXml", "NORMAL", "sec1", 200, "Npc_0", 0f, 0f, 0f);
+      check(!first.isEmpty() && replay.isEmpty() && receiptCount(db) == 1,
+          "retry must persist the full normal drop once and no replay");
+      check(drops.ground(1, "run-retry", "sec1").size() == first.size(), "replayed persisted drops");
+    }
+    System.out.println("  [OK] original drop error, clean rollback, successful retry and durable replay");
+  }
+
+  private static int receiptCount(Database db) throws Exception {
+    try (var con = db.open();
+        var stmt = con.createStatement();
+        var rows = stmt.executeQuery("SELECT COUNT(*) FROM monster_loot_death WHERE run_id='run-retry'")) {
+      check(rows.next(), "missing receipt count");
+      return rows.getInt(1);
+    }
+  }
+
   private static void verifyRealStaticDbCategories(Path tempDir) throws Exception {
     Path source = Path.of(System.getProperty(STATIC_DB, "E:/疾风之刃/kritika_test/ser/data/jfzr.db"));
     if (!Files.isRegularFile(source)) {
-      if (System.getProperty(STATIC_DB) != null) throw new java.nio.file.NoSuchFileException(source.toString());
+      if (System.getProperty(STATIC_DB) != null) {
+        throw new java.nio.file.NoSuchFileException(source.toString());
+      }
       System.out.println("  [SKIP] real static DB absent");
       return;
     }
@@ -357,7 +415,8 @@ public final class PhaseBSdbDropRegression {
           }
           String npcXml =
               "<item><Rank value=\"NORMAL\"/><ClassType value=\"WARRIOR\"/><Level value=\"70\"/>"
-                  + "<DropItemWhenDie value=\"true\"/><CategoryDropInfoIds><item value=\"" + cid + "\"/></CategoryDropInfoIds>"
+                  + "<DropItemWhenDie value=\"true\"/><CategoryDropInfoIds>"
+                  + "<item value=\"" + cid + "\"/></CategoryDropInfoIds>"
                   + "<ItemDropInfo><DropByType value=\"BY_CATEGORY\"/></ItemDropInfo></item>";
           try (Connection rw = tmp.open();
               var ps1 = rw.prepareStatement("INSERT INTO monster_loot_npc_definition VALUES(?,?)");

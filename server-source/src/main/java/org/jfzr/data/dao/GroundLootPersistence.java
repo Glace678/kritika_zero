@@ -5,6 +5,7 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
@@ -124,26 +125,16 @@ final class GroundLootPersistence {
     return identifier;
   }
 
-  static boolean commitLootReplay(
-      Connection connection,
-      Statement statement,
-      long deathId,
-      String deathKey,
-      String deathKey2,
-      int deathIndex)
-      throws Exception {
-    try (PreparedStatement findMonsterLootDeath =
-        connection.prepareStatement(
-            "SELECT 1 FROM monster_loot_death WHERE character_id=? AND run_id=? AND sector_id=? AND npc_serial=?")) {
-      GroundLootCatalog.identity(findMonsterLootDeath, deathId, deathKey, deathKey2, deathIndex);
-
-      try (ResultSet rows = findMonsterLootDeath.executeQuery()) {
-        if (rows.next()) {
-          statement.execute("COMMIT");
-          return true;
-        }
+  static boolean alreadyDropped(Connection db, long character, String run, String sector, int serial)
+      throws SQLException {
+    String sql = """
+        SELECT 1 FROM monster_loot_death WHERE character_id=? AND run_id=? AND sector_id=? AND npc_serial=?
+        """;
+    try (var query = db.prepareStatement(sql)) {
+      GroundLootCatalog.identity(query, character, run, sector, serial);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
       }
     }
-    return false;
   }
 }

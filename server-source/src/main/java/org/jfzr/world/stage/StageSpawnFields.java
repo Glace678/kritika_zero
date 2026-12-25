@@ -15,20 +15,22 @@ record StageSpawnFields(String position, String direction, String npc, String ac
     String action = null, team = null, location = null;
     boolean duplicate = false;
     for (Node node = row.getFirstChild(); node != null; node = node.getNextSibling()) {
-      if (!(node instanceof Element field)) continue;
+      if (!(node instanceof Element field)) {
+        continue;
+      }
       switch (field.getTagName()) {
         case "Position" -> {
-          if (position == null) position = value(field);
-          else duplicate = true;
+          duplicate |= position != null;
+          position = first(position, field);
         }
         case "Direction" -> {
-          if (direction == null) direction = value(field);
-          else duplicate = true;
+          duplicate |= direction != null;
+          direction = first(direction, field);
         }
-        case "NpcId" -> { if (npc == null) npc = value(field); }
-        case "DefaultActionId" -> { if (action == null) action = value(field); }
-        case "TeamId" -> { if (team == null) team = value(field); }
-        case "LocationId" -> { if (location == null) location = value(field); }
+        case "NpcId" -> npc = first(npc, field);
+        case "DefaultActionId" -> action = first(action, field);
+        case "TeamId" -> team = first(team, field);
+        case "LocationId" -> location = first(location, field);
       }
     }
     return new StageSpawnFields(required(position, "Position"), required(direction, "Direction"),
@@ -39,12 +41,14 @@ record StageSpawnFields(String position, String direction, String npc, String ac
     return required(npc, "NpcId");
   }
 
-  private static String value(Element field) {
-    return field.getAttribute("value").strip();
+  private static String first(String previous, Element field) {
+    return previous == null ? field.getAttribute("value").strip() : previous;
   }
 
   private static String required(String value, String field) {
-    if (value == null || value.isEmpty()) throw new IllegalArgumentException("Missing or blank " + field);
+    if (value == null || value.isEmpty()) {
+      throw new IllegalArgumentException("Missing or blank " + field);
+    }
     return value;
   }
 

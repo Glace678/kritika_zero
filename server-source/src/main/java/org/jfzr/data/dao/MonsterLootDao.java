@@ -37,11 +37,9 @@ public final class MonsterLootDao {
     return GroundLootCatalog.ground(this, groundId, groundKey, inputGroundKey);
   }
 
-  public List<MonsterLootDao.Ground> death(long deathId, String deathKey, String inputDeathKey,
-      String localDeathKey, String deathKey2, int deathIndex, String deathKey3, float amount,
-      float inputAmount, float localAmount) {
-    return MonsterDropGeneration.death(this, deathId, deathKey, inputDeathKey, localDeathKey,
-        deathKey2, deathIndex, deathKey3, amount, inputAmount, localAmount);
+  public List<MonsterLootDao.Ground> death(long character, String run, String stage,
+      String difficulty, String sector, int serial, String npc, float x, float y, float z) {
+    return MonsterDropGeneration.death(this, character, run, stage, difficulty, sector, serial, npc, x, y, z);
   }
 
   public MonsterLootDao.Claim claim(
