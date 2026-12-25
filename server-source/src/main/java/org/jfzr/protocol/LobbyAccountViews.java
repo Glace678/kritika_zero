@@ -28,50 +28,27 @@ import org.jfzr.feature.VipLoginPatch;
 final class LobbyAccountViews {
   private LobbyAccountViews() {}
 
-  static Packet configuration(Database db, int configurationIndex) {
-    List entries = new LoginConfigurationDao(db).businessRows(configurationIndex);
+  private record EventFrame(int opcode, String field, byte[] payload) {}
 
-    byte[] currentPayload =
-        switch (configurationIndex) {
-          case 4 -> EventConfigurationCodec.eventInfos(entries);
-          default -> throw new IllegalArgumentException("Unknown configuration message index");
-          case 6 -> EventConfigurationCodec.periodEventInfos(entries);
-          case 8 -> EventConfigurationCodec.eventNoticeInfos(entries);
-          case 10 -> EventConfigurationCodec.popStageInfos(entries);
-          case 11 -> EventConfigurationCodec.npcRenderInfos(entries);
-        };
-
-    String currentText =
-        switch (configurationIndex) {
-          case 4 -> "CompressedSetEventInfos";
-          default -> throw new IllegalArgumentException();
-          case 6 -> "CompressedPeriodEventInfos";
-          case 8 -> "CompressedEventNoticeInfos";
-          case 10 -> "CompressedSetPopStageInfos";
-          case 11 -> "CompressedNpcRenderInfos";
-        };
-    byte[] compressedConfiguration =
-        EventConfigurationCodec.compressedConfiguration(
-            currentText,
-            currentPayload,
-            RawLzmaCodec.compressor(new RawLzmaCodec.Properties(3, 0, 2, 16384)));
-    if (configurationIndex == 6) {
-      compressedConfiguration =
-          new PacketWriter()
-              .bytes(compressedConfiguration)
-              .u32((long) Integer.parseInt(setting(db, "period.event.elapsed.day")))
-              .toByteArray();
+  static Packet configuration(Database db, int messageIndex) {
+    var rows = new LoginConfigurationDao(db).businessRows(messageIndex);
+    var frame = switch (messageIndex) {
+      case 4 -> new EventFrame(0x6c70, "CompressedSetEventInfos", EventConfigurationCodec.eventInfos(rows));
+      case 6 -> new EventFrame(0x8f12, "CompressedPeriodEventInfos",
+          EventConfigurationCodec.periodEventInfos(rows));
+      case 8 -> new EventFrame(0xd085, "CompressedEventNoticeInfos",
+          EventConfigurationCodec.eventNoticeInfos(rows));
+      case 10 -> new EventFrame(0x7eae, "CompressedSetPopStageInfos", EventConfigurationCodec.popStageInfos(rows));
+      case 11 -> new EventFrame(0xaf4d, "CompressedNpcRenderInfos", EventConfigurationCodec.npcRenderInfos(rows));
+      default -> throw new IllegalArgumentException("Unknown configuration message index");
+    };
+    var compressor = RawLzmaCodec.compressor(new RawLzmaCodec.Properties(3, 0, 2, 16384));
+    byte[] body = EventConfigurationCodec.compressedConfiguration(frame.field(), frame.payload(), compressor);
+    if (messageIndex == 6) {
+      int elapsed = Integer.parseInt(setting(db, "period.event.elapsed.day"));
+      body = new PacketWriter().bytes(body).u32(elapsed).toByteArray();
     }
-    char character =
-        switch (configurationIndex) {
-          case 4 -> '\u6c70';
-          default -> throw new IllegalArgumentException();
-          case 6 -> '\u8f12';
-          case 8 -> '\ud085';
-          case 10 -> '\u7eae';
-          case 11 -> '\uaf4d';
-        };
-    return new Packet(character, compressedConfiguration);
+    return new Packet(frame.opcode(), body);
   }
 
   static ZoneId returneeExpiryZone(Database db, ServerConfig config) {
@@ -82,7 +59,8 @@ final class LobbyAccountViews {
     return ReturneePanel.explicitZone(System.getProperty("jfzr.p14.returneeExpiryZone"));
   }
 
-  static LoginProtocolCodec.Returnee readReturnee(ZoneId returneeExpiryZone, ResultSet currentRows) throws SQLException {
+  static LoginProtocolCodec.Returnee readReturnee(
+      ZoneId returneeExpiryZone, ResultSet currentRows) throws SQLException {
     boolean stored = currentRows.getInt("is_returnee") != 0;
     String expiration = currentRows.getString("return_expiration");
     if (returneeExpiryZone != null) {
@@ -109,135 +87,90 @@ final class LobbyAccountViews {
         currentRows.getInt("vip_received") != 0);
   }
 
-  static Map<Integer, LoginProtocolCodec.Attendance> attendance(Database db,
-      long attendanceId, String attendanceKey) {
-    TreeMap sortedLookup = new TreeMap();
-
-    try {
-      try (Connection currentConnection = db.open();
-          PreparedStatement findAccountLoginAttendance =
-              currentConnection.prepareStatement(
-                  "SELECT category,attend_time,attend_count,continue_attend_count FROM account_login_attendance WHERE account_id=? AND kind=? ORDER BY category"); ) {
-        findAccountLoginAttendance.setLong(1, attendanceId);
-        findAccountLoginAttendance.setString(2, attendanceKey);
-
-        try (ResultSet currentRows = findAccountLoginAttendance.executeQuery()) {
-          while (currentRows.next()) {
-            sortedLookup.put(
-                currentRows.getInt(1),
-                new LoginProtocolCodec.Attendance(
-                    time(currentRows.getString(2)), currentRows.getInt(3), currentRows.getInt(4)));
-          }
+  static Map<Integer, LoginProtocolCodec.Attendance> attendance(Database db, long account, String kind) {
+    String sql = "SELECT category,attend_time,attend_count,continue_attend_count FROM account_login_attendance"
+        + " WHERE account_id=? AND kind=? ORDER BY category";
+    var entries = new TreeMap<Integer, LoginProtocolCodec.Attendance>();
+    try (Connection connection = db.open(); PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, account);
+      query.setString(2, kind);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          entries.put(rows.getInt(1), new LoginProtocolCodec.Attendance(
+              time(rows.getString(2)), rows.getInt(3), rows.getInt(4)));
         }
       }
-
-      return sortedLookup;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read login attendance", sqlFailure);
-    }
-  }
-
-  static Map<String, LoginProtocolCodec.Card> cards(Database db, long cardsId) {
-    TreeMap sortedLookup = new TreeMap();
-
-    try {
-      try (Connection currentConnection = db.open();
-          PreparedStatement findAccountLoginCard =
-              currentConnection.prepareStatement(
-                  "SELECT card_id,count,level,win_count,draw_count,lose_count FROM account_login_card WHERE account_id=? ORDER BY card_id"); ) {
-        findAccountLoginCard.setLong(1, cardsId);
-
-        try (ResultSet currentRows = findAccountLoginCard.executeQuery()) {
-          while (currentRows.next()) {
-            sortedLookup.put(
-                currentRows.getString(1),
-                new LoginProtocolCodec.Card(
-                    currentRows.getInt(2),
-                    currentRows.getInt(3),
-                    currentRows.getInt(4),
-                    currentRows.getInt(5),
-                    currentRows.getInt(6)));
-          }
-        }
-      }
-
-      return sortedLookup;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read login cards", sqlFailure);
-    }
-  }
-
-  static List<LoginProtocolCodec.RedrawCard> redrawCards(Database db, long redrawCardsId) {
-    ArrayList entries = new ArrayList();
-
-    try {
-      try (Connection currentConnection = db.open();
-          PreparedStatement findAccountLoginRedrawCard =
-              currentConnection.prepareStatement(
-                  "SELECT oid_card,card_hash,expiration_time,redraw_count FROM account_login_redraw_card WHERE account_id=? ORDER BY oid_card"); ) {
-        findAccountLoginRedrawCard.setLong(1, redrawCardsId);
-
-        try (ResultSet currentRows = findAccountLoginRedrawCard.executeQuery()) {
-          while (currentRows.next()) {
-            entries.add(
-                new LoginProtocolCodec.RedrawCard(
-                    currentRows.getLong(1),
-                    currentRows.getInt(2),
-                    time(currentRows.getString(3)),
-                    currentRows.getInt(4)));
-          }
-        }
-      }
-
       return entries;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read redraw cards", sqlFailure);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read login attendance", failure);
     }
   }
 
-  static Map<Integer, Integer> fever(Database db, long feverId) {
-    TreeMap sortedLookup = new TreeMap();
-
-    try {
-      try (Connection currentConnection = db.open();
-          PreparedStatement findAccountItemPackageFever =
-              currentConnection.prepareStatement(
-                  "SELECT package_id,point FROM account_item_package_fever WHERE account_id=? ORDER BY package_id"); ) {
-        findAccountItemPackageFever.setLong(1, feverId);
-
-        try (ResultSet currentRows = findAccountItemPackageFever.executeQuery()) {
-          while (currentRows.next()) {
-            sortedLookup.put(currentRows.getInt(1), currentRows.getInt(2));
-          }
+  static Map<String, LoginProtocolCodec.Card> cards(Database db, long account) {
+    String sql = "SELECT card_id,count,level,win_count,draw_count,lose_count FROM account_login_card"
+        + " WHERE account_id=? ORDER BY card_id";
+    var entries = new TreeMap<String, LoginProtocolCodec.Card>();
+    try (Connection connection = db.open(); PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, account);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          entries.put(rows.getString(1), new LoginProtocolCodec.Card(
+              rows.getInt(2), rows.getInt(3), rows.getInt(4), rows.getInt(5), rows.getInt(6)));
         }
       }
-
-      return sortedLookup;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read package fever", sqlFailure);
-    }
-  }
-
-  static List<String> nominees(Database db, long nomineesId) {
-    ArrayList entries = new ArrayList();
-
-    try {
-      try (Connection currentConnection = db.open();
-          PreparedStatement findAccountEventNominee =
-              currentConnection.prepareStatement(
-                  "SELECT event_id FROM account_event_nominee WHERE account_id=? ORDER BY event_id"); ) {
-        findAccountEventNominee.setLong(1, nomineesId);
-
-        try (ResultSet currentRows = findAccountEventNominee.executeQuery()) {
-          while (currentRows.next()) {
-            entries.add(currentRows.getString(1));
-          }
-        }
-      }
-
       return entries;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read event nominees", sqlFailure);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read login cards", failure);
+    }
+  }
+
+  static List<LoginProtocolCodec.RedrawCard> redrawCards(Database db, long account) {
+    String sql = "SELECT oid_card,card_hash,expiration_time,redraw_count FROM account_login_redraw_card"
+        + " WHERE account_id=? ORDER BY oid_card";
+    var entries = new ArrayList<LoginProtocolCodec.RedrawCard>();
+    try (Connection connection = db.open(); PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, account);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          entries.add(new LoginProtocolCodec.RedrawCard(
+              rows.getLong(1), rows.getInt(2), time(rows.getString(3)), rows.getInt(4)));
+        }
+      }
+      return entries;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read redraw cards", failure);
+    }
+  }
+
+  static Map<Integer, Integer> fever(Database db, long account) {
+    String sql = "SELECT package_id,point FROM account_item_package_fever WHERE account_id=? ORDER BY package_id";
+    var points = new TreeMap<Integer, Integer>();
+    try (Connection connection = db.open(); PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, account);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          points.put(rows.getInt(1), rows.getInt(2));
+        }
+      }
+      return points;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read package fever", failure);
+    }
+  }
+
+  static List<String> nominees(Database db, long account) {
+    String sql = "SELECT event_id FROM account_event_nominee WHERE account_id=? ORDER BY event_id";
+    var events = new ArrayList<String>();
+    try (Connection connection = db.open(); PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, account);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          events.add(rows.getString(1));
+        }
+      }
+      return events;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read event nominees", failure);
     }
   }
 
@@ -263,27 +196,18 @@ final class LobbyAccountViews {
     }
   }
 
-  static String setting(Database db, String settingKey) {
-    try {
-      String currentText;
-      try (Connection currentConnection = db.open();
-          PreparedStatement findLoginProtocolConfig =
-              currentConnection.prepareStatement(
-                  "SELECT value FROM login_protocol_config WHERE key=?"); ) {
-        findLoginProtocolConfig.setString(1, settingKey);
-
-        try (ResultSet currentRows = findLoginProtocolConfig.executeQuery()) {
-          if (!currentRows.next()) {
-            throw new IllegalStateException("Missing login config " + settingKey);
-          }
-
-          currentText = currentRows.getString(1);
+  static String setting(Database db, String key) {
+    String sql = "SELECT value FROM login_protocol_config WHERE key=?";
+    try (Connection connection = db.open(); PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, key);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalStateException("Missing login config " + key);
         }
+        return rows.getString(1);
       }
-
-      return currentText;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read login config", sqlFailure);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read login config", failure);
     }
   }
 

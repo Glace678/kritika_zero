@@ -12,7 +12,6 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeSet;
 import org.jfzr.feature.FeaturePackets;
 import org.w3c.dom.Element;
@@ -183,15 +182,7 @@ final class EventConfigXmlReader {
     if (!text.startsWith("(") || !text.endsWith(")")) {
       throw invalid("XML int2");
     }
-    String[] parts = text.substring(1, text.length() - 1).split(",");
-    if (parts.length != currentShape.size()) {
-      throw invalid("XML vector dimension");
-    }
-    List<Long> entries = new ArrayList<>();
-    for (String part : parts) {
-      entries.add(Long.parseLong(part.trim()));
-    }
-    return entries;
+    return EventConfigLiterals.integerVector(text.substring(1, text.length() - 1), currentShape.size());
   }
 
   private static Object readXmlScalar(
@@ -207,13 +198,7 @@ final class EventConfigXmlReader {
       case "string" -> attribute;
       case "int" -> Long.parseLong(attribute);
       case "float", "double" -> Double.parseDouble(attribute);
-      case "bool" -> {
-        if (!Set.of("true", "false", "0", "1").contains(attribute)) {
-          throw invalid("XML bool");
-        }
-
-        yield attribute.equals("true") || attribute.equals("1");
-      }
+      case "bool" -> EventConfigLiterals.bool(attribute);
       default -> throw invalid("known XML scalar");
     };
   }

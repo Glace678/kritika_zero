@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Objects;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.protocol.EventConfigurationCodec;
+import org.jfzr.protocol.EventConfigLiterals;
 
 public final class LoginConfigurationDao {
   private final Database db;
@@ -25,84 +26,55 @@ public final class LoginConfigurationDao {
     this.db = Objects.requireNonNull(database);
   }
 
-  public List<Map<String, Object>> businessRows(int businessRowsIndex) {
-    try {
-      List entries;
-      try (Connection connection = this.db.open();
-          PreparedStatement findLoginConfigurationDefinition =
-              connection.prepareStatement(
-                  "SELECT definition_xml FROM login_configuration_definition WHERE message_index=? ORDER BY ordinal"); ) {
-        LinkedHashMap orderedLookup = new LinkedHashMap();
-
-        try (Statement statement = connection.createStatement();
-            ResultSet rows =
-                statement.executeQuery(
-                    "SELECT field_path,kind,value,evidence FROM login_configuration_default"); ) {
-          while (rows.next()) {
-            orderedLookup.put(
-                rows.getString(1),
-                new LoginConfigurationDao.Default(
-                    rows.getString(2), rows.getString(3), rows.getString(4)));
-          }
+  public List<Map<String, Object>> businessRows(int messageIndex) {
+    String sql = "SELECT definition_xml FROM login_configuration_definition WHERE message_index=? ORDER BY ordinal";
+    try (Connection connection = db.open(); PreparedStatement definitions = connection.prepareStatement(sql)) {
+      var defaults = readDefaults(connection);
+      var entries = new ArrayList<Map<String, Object>>();
+      definitions.setInt(1, messageIndex);
+      try (ResultSet rows = definitions.executeQuery()) {
+        while (rows.next()) {
+          var element = QuestRulesDao.documentText(rows.getString(1)).getDocumentElement();
+          entries.add(EventConfigurationCodec.configurationFromXml(
+              messageIndex, element, (field, kind) -> value(defaults, field, kind)));
         }
-
-        ArrayList currentEntries = new ArrayList();
-        findLoginConfigurationDefinition.setInt(1, businessRowsIndex);
-
-        try (ResultSet currentRows = findLoginConfigurationDefinition.executeQuery()) {
-          while (currentRows.next()) {
-            currentEntries.add(
-                EventConfigurationCodec.configurationFromXml(
-                    businessRowsIndex,
-                    QuestRulesDao.documentText(currentRows.getString(1)).getDocumentElement(),
-                    (businessRowsKey, inputBusinessRowsKey) ->
-                        value(orderedLookup, businessRowsKey, inputBusinessRowsKey)));
-          }
-        }
-
-        if (currentEntries.isEmpty()) {
-          throw new IllegalStateException(
-              "Login configuration not imported for index " + businessRowsIndex);
-        }
-
-        entries = List.copyOf(currentEntries);
       }
-
-      return entries;
+      if (entries.isEmpty()) {
+        throw new IllegalStateException("Login configuration not imported for index " + messageIndex);
+      }
+      return List.copyOf(entries);
     } catch (Exception failure) {
-      throw new IllegalStateException(
-          "Cannot read login configuration business data " + businessRowsIndex, failure);
+      throw new IllegalStateException("Cannot read login configuration business data " + messageIndex, failure);
     }
   }
 
-  public static Object value(
-      Map<String, LoginConfigurationDao.Default> defaultByKey,
-      String valueKey,
-      String inputValueKey) {
-    LoginConfigurationDao.Default defaultValue =
-        (LoginConfigurationDao.Default) defaultByKey.get(valueKey);
-    if (defaultValue == null) {
-      throw new IllegalStateException(
-          "Unverified missing XML field " + valueKey + " (" + inputValueKey + ")");
-    } else if (!defaultValue.kind().equals(inputValueKey)) {
-      throw new IllegalStateException("Default XML kind differs at " + valueKey);
-    } else {
-      return switch (inputValueKey) {
-        case "string" -> defaultValue.value();
-        case "bool" -> Boolean.parseBoolean(defaultValue.value());
-        case "int" -> Long.parseLong(defaultValue.value());
-        case "float", "double" -> Double.parseDouble(defaultValue.value());
-        case "int2" -> {
-          String[] split = defaultValue.value().split(",");
-          if (split.length != 2) {
-            throw new IllegalStateException("Invalid native int2 default");
-          }
-
-          yield List.of(Long.parseLong(split[0]), Long.parseLong(split[1]));
-        }
-        default -> throw new IllegalArgumentException("Unknown XML default kind");
-      };
+  private static Map<String, Default> readDefaults(Connection connection) throws java.sql.SQLException {
+    String sql = "SELECT field_path,kind,value,evidence FROM login_configuration_default";
+    var defaults = new LinkedHashMap<String, Default>();
+    try (Statement query = connection.createStatement(); ResultSet rows = query.executeQuery(sql)) {
+      while (rows.next()) {
+        defaults.put(rows.getString(1), new Default(rows.getString(2), rows.getString(3), rows.getString(4)));
+      }
     }
+    return defaults;
+  }
+
+  public static Object value(Map<String, Default> defaults, String field, String kind) {
+    Default row = defaults.get(field);
+    if (row == null) {
+      throw new IllegalStateException("Unverified missing XML field " + field + " (" + kind + ")");
+    }
+    if (!row.kind().equals(kind)) {
+      throw new IllegalStateException("Default XML kind differs at " + field);
+    }
+    return switch (kind) {
+      case "string" -> row.value();
+      case "bool" -> EventConfigLiterals.bool(row.value());
+      case "int" -> Long.parseLong(row.value());
+      case "float", "double" -> Double.parseDouble(row.value());
+      case "int2" -> EventConfigLiterals.integerVector(row.value(), 2);
+      default -> throw new IllegalArgumentException("Unknown XML default kind");
+    };
   }
 
   public static record Default(String kind, String value, String evidence) {}

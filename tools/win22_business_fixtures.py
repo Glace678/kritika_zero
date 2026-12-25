@@ -17,6 +17,7 @@ CASES = {
     "org.jfzr.game.ZenithGuildStageRegression": [],
     "org.jfzr.handler.GuildExpeditionQueryRegression": ["expedition-fixture.sqlite"],
     "org.jfzr.feature.InventoryCreditRegression": ["inventory-credit"],
+    "org.jfzr.protocol.LobbyEventViewsRegression": ["lobby-views.sqlite"],
 }
 
 
