@@ -151,6 +151,61 @@ public final class Phase18RewardTransfersParity {
     check((int) choose.invoke(source, List.of(0.0, 1.0)) == 1, "zero-weight choice");
   }
 
+  private static void dyeWallet(Database db) throws Exception {
+    sql(db, "CREATE TABLE account(id INTEGER PRIMARY KEY,cash_point INTEGER)",
+        "CREATE TABLE account_dye_point(account_id INTEGER PRIMARY KEY,points INTEGER)",
+        "CREATE TABLE dye_point_product(oid_product,points)",
+        "CREATE TABLE direct_purchase_product(oid_product,discount_price,price,enabled,is_cash_usable)",
+        "CREATE TABLE dye_point_purchase(account_id,oid_product,cash_cost,points_added,old_points,new_points)",
+        "INSERT INTO account VALUES(11,30),(22,5)",
+        "INSERT INTO dye_point_product VALUES(41,7),(42,1),(43,0),(44,2)",
+        "INSERT INTO direct_purchase_product VALUES(41,6,10,1,1),(42,0,99,1,1),(43,0,1,1,1),(44,0,1,0,1)");
+    var store = new SessionValuesDao(db);
+    for (long rejected : new long[] {42, 43, 44, 999}) {
+      check(store.buyDye(11, rejected).equals(new SessionValuesDao.DyePurchase(false, 0, 0, 0, 30)),
+          "unknown, disabled or unaffordable product changed the wallet");
+    }
+    check(!store.buyDye(22, 41).success(), "purchase borrowed another player's funds");
+    sql(db, "CREATE TRIGGER reject_dye_ledger BEFORE INSERT ON dye_point_purchase "
+        + "BEGIN SELECT RAISE(ROLLBACK,'fixture dye receipt unavailable'); END");
+    try {
+      store.buyDye(11, 41);
+      throw new AssertionError("missing dye ledger accepted");
+    } catch (IllegalStateException failure) {
+      var cause = failure.getCause();
+      check(cause != null && cause.getMessage().contains("fixture dye receipt unavailable"),
+          "the original dye receipt failure was replaced");
+    }
+    check(store.dyePoints(11) == 0 && scalar(db, "SELECT cash_point FROM account WHERE id=11") == 30,
+        "half-written dye purchase");
+    sql(db, "DROP TRIGGER reject_dye_ledger");
+    check(store.buyDye(11, 41).equals(new SessionValuesDao.DyePurchase(true, 0, 7, 6, 24)),
+        "authored discounted price or dye credit changed");
+    check(scalar(db, "SELECT COUNT(*) FROM dye_point_purchase WHERE account_id=11 AND old_points=0 "
+        + "AND new_points=7 AND cash_cost=6 AND points_added=7") == 1, "wrong dye receipt");
+    check(store.dyePoints(22) == 0 && scalar(db, "SELECT cash_point FROM account WHERE id=22") == 5,
+        "unrelated wallet changed");
+  }
+
+  private static void fatigueDays(Database db) throws Exception {
+    sql(db, "CREATE TABLE character_fatigue(character_id INTEGER PRIMARY KEY,business_day,"
+        + "base_spent INTEGER DEFAULT 0,membership_spent INTEGER DEFAULT 0)",
+        "CREATE TABLE fatigue_rule(id,base_max)", "INSERT INTO fatigue_rule VALUES(1,90)",
+        "CREATE TABLE vip_level_rule(level,tier,sub)", "CREATE TABLE vip_fatigue_rule(vip_step,step_level,bonus)",
+        "INSERT INTO vip_level_rule VALUES(2,'A',1)", "INSERT INTO vip_fatigue_rule VALUES('A',1,15)");
+    var store = new SessionValuesDao(db);
+    var day = java.time.LocalDate.of(2020, 6, 1);
+    var regular = new VipEffectsDao.Active(2, "A", false, java.util.Map.of());
+    var vip = new VipEffectsDao.Active(2, "A", true, java.util.Map.of());
+    check(store.fatigue(11, regular, day).equals(new SessionValuesDao.Fatigue(90, -1, 90, -1, 0)),
+        "regular daily allowance changed");
+    sql(db, "UPDATE character_fatigue SET base_spent=9,membership_spent=4 WHERE character_id=11");
+    check(store.fatigue(11, vip, day).equals(new SessionValuesDao.Fatigue(81, 11, 90, 15, 13)),
+        "same day reset spent fatigue");
+    check(store.fatigue(11, vip, day.plusDays(1)).equals(new SessionValuesDao.Fatigue(90, 15, 90, 15, 0)),
+        "next business day did not reset spending");
+  }
+
   public static void main(String[] args) throws Exception {
     var folder = Files.createDirectory(Path.of(args[0]));
     try (var db = new Database(folder.resolve("only.db").toString())) {
@@ -160,6 +215,8 @@ public final class Phase18RewardTransfersParity {
       cardInstanceMetadata(db);
       separatedStatusRows();
       priorBoundaries();
+      fatigueDays(db);
+      dyeWallet(db);
     }
     System.out.println("ground: owner/run/sector scoped; late failure rolled back; 10->17 exactly once; other=20");
     System.out.println("cards: first receipt retained; replay same; other card/owner rejected; "
