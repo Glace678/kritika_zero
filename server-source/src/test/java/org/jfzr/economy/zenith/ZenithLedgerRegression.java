@@ -29,6 +29,11 @@ public final class ZenithLedgerRegression {
 
   public static void main(String[] args) throws Exception {
     try (var fx = new LedgerFixture()) {
+      if (args.length == 2 && "--ordinary-stock-grants".equals(args[0])) {
+        inventoryGrant(fx, args[1]);
+        System.out.println("PASS stock-grant " + args[1] + " checks=" + fx.checks());
+        return;
+      }
       if (args.length == 1 && "--ordinary-auction".equals(args[0])) {
         ordinarySingleListing(fx);
         System.out.println("PASS ordinary market router and SQLite checks=" + fx.checks());
@@ -47,6 +52,70 @@ public final class ZenithLedgerRegression {
       System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
           fx.checks(), fx.value(JOURNAL));
     }
+  }
+
+  private static void inventoryGrant(LedgerFixture fx, String scenario) throws Exception {
+    var owner = new P12WaveStateDao(fx.db);
+    if ("default-router".equals(scenario)) {
+      fx.dispatch(fx.alice, org.jfzr.feature.P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM, new byte[0]);
+      fx.wallet(1, 999_750, 10_000);
+      fx.dispatch(fx.alice, org.jfzr.feature.P12InventoryTransformService.OP_SHOP_ADOPT_PET, ints(47));
+      fx.wallet(1, 999_250, 10_000);
+      fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1 AND equipped=0 AND tab=0 "
+          + "AND item_id IN ('Jewel_Tier_1','P12_Pet_47')") == 2, "response did not match real inventory");
+    } else if ("literal-separators".equals(scenario)) {
+      long unrelated = fx.insert(1, 0, 9, 6041, 3, 1);
+      fx.exec("UPDATE character_inventory SET item_id='JewelXTierYBadge' WHERE id=?", unrelated);
+      var first = P12StockSaveBridge.upgradeJewelItemAtomic(owner, 1);
+      fx.check(first.applied() && first.primaryId() != 6041, "non-jewel was overwritten by LIKE wildcards");
+      var next = P12StockSaveBridge.upgradeJewelItemAtomic(owner, 1);
+      fx.check(next.applied() && first.primaryId() == next.primaryId() && next.secondaryValue() == 2,
+        "wrong real UID");
+      fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE id=? AND item_id='JewelXTierYBadge' "
+          + "AND enhance_level=0", unrelated) == 1, "unrelated record changed");
+      fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE item_id='Jewel_Tier_2' AND tab=0 "
+          + "AND enhance_level=1") == 1, "original grade progression changed");
+      fx.wallet(1, 999_500, 10_000);
+    } else if ("required-tab".equals(scenario)) {
+      var item = P12StockSaveBridge.upgradeJewelItemAtomic(owner, 1);
+      fx.check(item.applied() && fx.value("SELECT tab FROM character_inventory WHERE item_id='Jewel_Tier_1'") == 0,
+          "primary tab without a schema default was not written");
+      fx.wallet(1, 999_750, 10_000);
+    } else if ("ignored-writes".equals(scenario)) {
+      ignoredInventoryWrites(fx, owner);
+    } else if ("disabled".equals(scenario)) {
+      var item = P12StockSaveBridge.upgradeJewelItemAtomic(owner, 1);
+      fx.check(item.outcome() == P12StockSaveBridge.Outcome.NOT_APPLICABLE, "explicit opt-out ignored");
+      fx.wallet(1, 1_000_000, 10_000);
+    } else {
+      throw new IllegalArgumentException("Unknown stock-grant scenario " + scenario);
+    }
+    fx.wallet(2, 1_000_000, 10_000);
+  }
+
+  private static void ignoredInventoryWrites(LedgerFixture fx, P12WaveStateDao owner) throws Exception {
+    long jewel = fx.insert(1, 0, 9, 6041, 3, 1);
+    fx.exec("UPDATE character_inventory SET item_id='Jewel_Tier_1' WHERE id=?", jewel);
+    fx.exec("CREATE TRIGGER hold_item BEFORE UPDATE OF enhance_level ON character_inventory "
+        + "BEGIN SELECT RAISE(IGNORE); END");
+    fx.check(P12StockSaveBridge.upgradeJewelItemAtomic(owner, 1).rejected(), "unapplied upgrade reported success");
+    fx.wallet(1, 1_000_000, 10_000);
+    fx.exec("DROP TRIGGER hold_item");
+    fx.exec("CREATE TRIGGER hold_pet BEFORE INSERT ON character_inventory BEGIN SELECT RAISE(IGNORE); END");
+    fx.check(P12StockSaveBridge.adoptPetFromShopAtomic(owner, 1, 47).rejected(),
+        "unapplied grant reported success");
+    fx.wallet(1, 1_000_000, 10_000);
+    fx.exec("DROP TRIGGER hold_pet");
+    fx.exec("CREATE TRIGGER hold_progress BEFORE INSERT ON p12_progression_state BEGIN SELECT RAISE(IGNORE); END");
+    fx.check(P12StockSaveBridge.upgradeJewelItemAtomic(owner, 1).rejected(),
+        "unapplied progression reported success");
+    fx.wallet(1, 1_000_000, 10_000);
+    fx.exec("DROP TRIGGER hold_progress");
+    fx.check(P12StockSaveBridge.upgradeJewelItemAtomic(owner, 1).primaryId() == 6041,
+        "retry did not preserve UID");
+    fx.check(fx.value("SELECT level_value FROM p12_progression_state WHERE state_key='jewel_upgrade_count'") == 1,
+        "rejected action changed the upgrade counter");
+    fx.wallet(1, 999_750, 10_000);
   }
 
   private static void ordinarySingleListing(LedgerFixture fx) throws Exception {

@@ -228,7 +228,9 @@ final class StockLedgerRows {
       statement.setString(3, stateValue);
       statement.setInt(4, delta);
       statement.setLong(5, nowMillis);
-      statement.executeUpdate();
+      if (statement.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Progression write was not applied: " + stateKey);
+      }
     }
     try (PreparedStatement query =
         connection.prepareStatement(
@@ -236,7 +238,10 @@ final class StockLedgerRows {
       query.setInt(1, characterId);
       query.setString(2, stateKey);
       try (ResultSet rows = query.executeQuery()) {
-        return rows.next() ? rows.getInt(1) : delta;
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Missing updated progression: " + stateKey);
+        }
+        return rows.getInt(1);
       }
     }
   }

@@ -39,35 +39,41 @@ final class StockInventoryTransactions {
       if (!StockLedgerRows.hasStockTable(connection, "character_inventory")) {
         return -1L;
       }
-      boolean filterTab = tabIndex >= 0 && StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
-      String sql =
-          filterTab
-              ? "SELECT id, item_serial, COALESCE(item_serial_hi, 0) FROM character_inventory "
-                  + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 2"
-              : "SELECT id, item_serial, COALESCE(item_serial_hi, 0) FROM character_inventory "
-                  + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 2";
-      try (PreparedStatement statement = connection.prepareStatement(sql)) {
-        statement.setInt(1, characterId);
-        if (filterTab) {
-          statement.setInt(2, tabIndex);
-          statement.setInt(3, slotIndex);
-        } else {
-          statement.setInt(2, slotIndex);
-        }
-        try (ResultSet rows = statement.executeQuery()) {
-          if (rows.next()) {
-            long serial64 = (rows.getLong(3) << 32) | (rows.getLong(2) & 0xFFFFFFFFL);
-            long uid = serial64 != 0L ? serial64 : rows.getLong(1);
-            return rows.next() ? -1L : uid;
-          }
-        }
-      }
+      boolean withTab = tabIndex >= 0 && StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
+      return findSlotUid(connection, characterId, tabIndex, slotIndex, withTab);
     } catch (SQLException failure) {
       org.slf4j.LoggerFactory.getLogger(StockInventoryTransactions.class)
           .warn("Unable to look up the stock inventory slot", failure);
       return -1L;
     }
-    return -1L;
+  }
+
+  private static long findSlotUid(Connection connection, int character, int tab, int slot, boolean withTab)
+      throws SQLException {
+    String filter = withTab ? "AND tab=? " : "";
+    String sql = "SELECT id,item_serial,COALESCE(item_serial_hi,0) FROM character_inventory "
+        + "WHERE character_id=? " + filter + "AND slot_index=? AND equipped=0 LIMIT 2";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setInt(1, character);
+      int slotParameter = 2;
+      if (withTab) {
+        query.setInt(2, tab);
+        slotParameter = 3;
+      }
+      query.setInt(slotParameter, slot);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return -1L;
+        }
+        long uid = readInventoryUid(rows);
+        return rows.next() ? -1L : uid;
+      }
+    }
+  }
+
+  private static long readInventoryUid(ResultSet rows) throws SQLException {
+    long serial = (rows.getLong(3) << 32) | (rows.getLong(2) & 0xFFFFFFFFL);
+    return serial != 0L ? serial : rows.getLong(1);
   }
 
   static Set<Integer> loadUsedSlots(
@@ -86,14 +92,19 @@ final class StockInventoryTransactions {
         statement.setInt(2, tab);
       }
       try (ResultSet rows = statement.executeQuery()) {
-        while (rows.next()) {
-          if (!excludeRowIds.contains(rows.getLong(1))) {
-            used.add(rows.getInt(2));
-          }
-        }
+        readOccupiedSlots(rows, excludeRowIds, used);
       }
     }
     return used;
+  }
+
+  private static void readOccupiedSlots(ResultSet rows, Set<Long> excluded, Set<Integer> used)
+      throws SQLException {
+    while (rows.next()) {
+      if (!excluded.contains(rows.getLong(1))) {
+        used.add(rows.getInt(2));
+      }
+    }
   }
 
   static int nextUnusedSlot(Set<Integer> used) {
@@ -199,7 +210,8 @@ final class StockInventoryTransactions {
     if (itemId != null && itemId.startsWith("P12_Pet_") && unitPrice > P12StockSaveBridge.PET_ADOPT_GOLD_COST) {
       throw new BusinessRejectionException("Synthetic pet sell arbitrage blocked");
     }
-    if (itemId != null && itemId.startsWith("Jewel_Tier_") && unitPrice > P12StockSaveBridge.JEWEL_UPGRADE_GOLD_COST) {
+    if (itemId != null && itemId.startsWith("Jewel_Tier_")
+        && unitPrice > P12StockSaveBridge.JEWEL_UPGRADE_GOLD_COST) {
       throw new BusinessRejectionException("Synthetic jewel sell arbitrage blocked");
     }
     return unitPrice;
@@ -261,29 +273,36 @@ final class StockInventoryTransactions {
 
   static long upgradeOrGrantJewelInTx(Connection connection, int characterId, int tier)
       throws SQLException {
-    String findSql =
-        "SELECT id, item_serial, COALESCE(item_serial_hi, 0) FROM character_inventory "
-            + "WHERE character_id = ? AND item_id LIKE 'Jewel_Tier_%' AND equipped = 0 LIMIT 1";
-    try (PreparedStatement query = connection.prepareStatement(findSql)) {
-      query.setInt(1, characterId);
-      try (ResultSet rows = query.executeQuery()) {
-        if (rows.next()) {
-          long rowId = rows.getLong(1);
-          long uid = (rows.getLong(3) << 32) | (rows.getLong(2) & 0xFFFFFFFFL);
-          try (PreparedStatement update =
-              connection.prepareStatement(
-                  "UPDATE character_inventory SET item_id = ?, enhance_level = enhance_level + 1 "
-                      + "WHERE id = ? AND character_id = ?")) {
-            update.setString(1, "Jewel_Tier_" + tier);
-            update.setLong(2, rowId);
-            update.setInt(3, characterId);
-            update.executeUpdate();
-          }
-          return uid != 0L ? uid : rowId;
-        }
+    String nextItem = "Jewel_Tier_" + tier;
+    var current = findUnequippedJewel(connection, characterId);
+    if (current == null) {
+      return grantInventoryItemInTx(connection, characterId, nextItem, tier, "RARE", 1);
+    }
+    String sql = "UPDATE character_inventory SET item_id=?, enhance_level=enhance_level+1 "
+        + "WHERE id=? AND character_id=? AND equipped=0";
+    try (var update = connection.prepareStatement(sql)) {
+      update.setString(1, nextItem);
+      update.setLong(2, current.row());
+      update.setInt(3, characterId);
+      if (update.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Inventory jewel upgrade was not applied");
       }
     }
-    return grantInventoryItemInTx(connection, characterId, "Jewel_Tier_" + tier, tier, "RARE", 1);
+    return current.uid();
+  }
+
+  private record Jewel(long row, long uid) {}
+
+  private static Jewel findUnequippedJewel(Connection connection, int character) throws SQLException {
+    // The underscores in authored item IDs are literal, not single-character wildcards.
+    String sql = "SELECT id,item_serial,COALESCE(item_serial_hi,0) FROM character_inventory "
+        + "WHERE character_id=? AND item_id LIKE 'Jewel!_Tier!_%' ESCAPE '!' AND equipped=0 LIMIT 1";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setInt(1, character);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? new Jewel(rows.getLong(1), readInventoryUid(rows)) : null;
+      }
+    }
   }
 
   static long grantInventoryItemInTx(
@@ -302,11 +321,13 @@ final class StockInventoryTransactions {
     long uid = UID_SEQUENCE.incrementAndGet();
     long lo = uid & 0xFFFFFFFFL;
     long hi = (uid >>> 32) & 0xFFFFFFFFL;
+    String tabColumn = hasTab ? ",tab" : "";
+    String tabValue = hasTab ? ",0" : "";
     String insertSql =
         "INSERT INTO character_inventory "
             + "(character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, "
-            + "item_row_id, grade, durability, stack_count, equipped) "
-            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 100.0, ?, 0)";
+            + "item_row_id, grade, durability, stack_count, equipped" + tabColumn + ") "
+            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 100.0, ?, 0" + tabValue + ")";
     try (PreparedStatement insert = connection.prepareStatement(insertSql)) {
       insert.setInt(1, characterId);
       insert.setInt(2, InventoryDao.SLOT_KEY_BASE + freeSlot);
@@ -317,7 +338,9 @@ final class StockInventoryTransactions {
       insert.setLong(7, itemRowId);
       insert.setString(8, grade);
       insert.setInt(9, Math.max(1, stackCount));
-      insert.executeUpdate();
+      if (insert.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Inventory grant was not applied");
+      }
     }
     return uid;
   }

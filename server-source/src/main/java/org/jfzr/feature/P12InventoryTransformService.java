@@ -84,7 +84,7 @@ public final class P12InventoryTransformService {
       return true;
     }
     if ("ItemTransformSystem".equals(systemName)) {
-      handleItemTransform(stateDao, characterId, packet, overrides);
+      handleItemTransform(stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if ("InventorySystem".equals(systemName)) {
@@ -107,7 +107,7 @@ public final class P12InventoryTransformService {
       int itemHash = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 1001;
       P12StockSaveBridge.StockActionResult stock =
           P12StockSaveBridge.adoptPetFromShopAtomic(stateDao, characterId, itemHash);
-      if (stock.rejected()) {
+      if (cannotDeliverLiveGrant(clientSession, stock)) {
         overrides.put("Result", 1);
         return;
       }
@@ -149,8 +149,15 @@ public final class P12InventoryTransformService {
     }
   }
 
-  private static void handleItemTransform(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+  private static boolean cannotDeliverLiveGrant(Session session, P12StockSaveBridge.StockActionResult stock) {
+    if (stock.rejected()) {
+      return true;
+    }
+    return !stock.applied() && session.channel() != null && P12StockSaveBridge.isEnabled();
+  }
+
+  private static void handleItemTransform(P12WaveStateDao stateDao, int characterId, Session clientSession,
+      Packet packet, Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if (opcode == OP_STAR_ENGRAVE_PIECE) {
       int pieces = stateDao.incrementProgressionLevel(characterId, "star_engrave_pieces", "OK", 1);
@@ -160,7 +167,7 @@ public final class P12InventoryTransformService {
     if (opcode == OP_UPGRADE_JEWEL_ITEM) {
       P12StockSaveBridge.StockActionResult stock =
           P12StockSaveBridge.upgradeJewelItemAtomic(stateDao, characterId);
-      if (stock.rejected()) {
+      if (cannotDeliverLiveGrant(clientSession, stock)) {
         overrides.put("Result", 1);
         return;
       }
@@ -258,6 +265,31 @@ public final class P12InventoryTransformService {
     return false;
   }
 
+  private static void putOtherPlayerDetails(
+      Session clientSession, Packet packet, String account, Map<String, Object> overrides) {
+    String target = tryReadLeadingWideString(packet.body());
+    overrides.put("PlayerId", target.isEmpty() ? account : target);
+    overrides.put("Serial", clientSession.playerSerial());
+    overrides.put("ClassType", "Warrior");
+    overrides.put("GameLevel", 60L);
+    overrides.put("TierAttackPower", 15000L);
+    overrides.put("AttackPowerForSecond", 25000.0F);
+    overrides.put("TotalAttackPower", 25000.0F);
+  }
+
+  private static void selectAutoPetFood(P12WaveStateDao stateDao, int characterId,
+      Session clientSession, Packet packet, Map<String, Object> overrides) {
+    byte[] payload = EconomyEnvelope.body(clientSession, packet, 6, 516);
+    String foodId = tryReadWideStringAt(payload, 0);
+    if (foodId.isEmpty() || payload.length != foodId.length() * 2 + 4
+        || readI16(payload, payload.length - 2) != 0 || !PetFoodSelection.select(stateDao, characterId, foodId)) {
+      overrides.put("Result", 1);
+      overrides.put("PetFoodItemId", "");
+    } else {
+      overrides.put("PetFoodItemId", foodId);
+    }
+  }
+
   private static boolean handleInventorySocialAndPet(
       P12WaveStateDao stateDao,
       int characterId,
@@ -267,14 +299,7 @@ public final class P12InventoryTransformService {
       Map<String, Object> overrides) {
     String account = clientSession.account() == null ? "" : clientSession.account();
     if (opcode == OP_OTHER_PLAYER_DETAIL) {
-      String target = tryReadLeadingWideString(packet.body());
-      overrides.put("PlayerId", target.isEmpty() ? account : target);
-      overrides.put("Serial", clientSession.playerSerial());
-      overrides.put("ClassType", "Warrior");
-      overrides.put("GameLevel", 60L);
-      overrides.put("TierAttackPower", 15000L);
-      overrides.put("AttackPowerForSecond", 25000.0F);
-      overrides.put("TotalAttackPower", 25000.0F);
+      putOtherPlayerDetails(clientSession, packet, account, overrides);
       return true;
     }
     if (opcode == OP_PLAY_MINI_SLOT_GAME || opcode == OP_ANSWER_QUIZ || opcode == OP_OPEN_QUIZ_BOX) {
@@ -299,15 +324,7 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_SET_AUTO_PET_FOOD) {
-      byte[] payload = EconomyEnvelope.body(clientSession, packet, 6, 516);
-      String foodId = tryReadWideStringAt(payload, 0);
-      if (foodId.isEmpty() || payload.length != foodId.length() * 2 + 4
-          || readI16(payload, payload.length - 2) != 0 || !PetFoodSelection.select(stateDao, characterId, foodId)) {
-        overrides.put("Result", 1);
-        overrides.put("PetFoodItemId", "");
-      } else {
-        overrides.put("PetFoodItemId", foodId);
-      }
+      selectAutoPetFood(stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_SEND_PARCEL_BOX || opcode == OP_SUMMON_NPC_PREPARE || opcode == OP_EXP_SUPPORT_ITEM) {

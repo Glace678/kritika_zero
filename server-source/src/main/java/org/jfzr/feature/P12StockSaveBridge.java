@@ -65,7 +65,8 @@ public final class P12StockSaveBridge {
       return false;
     }
     try (var connection = dao.database().open()) {
-      return StockLedgerRows.hasStockTable(connection, "game_character") && StockLedgerRows.hasStockCharacter(connection, character);
+      return StockLedgerRows.hasStockTable(connection, "game_character")
+          && StockLedgerRows.hasStockCharacter(connection, character);
     } catch (SQLException failure) {
       throw new IllegalStateException("Could not verify selected stock character", failure);
     }
@@ -154,7 +155,8 @@ public final class P12StockSaveBridge {
               throw new BusinessRejectionException("Invalid gold amount or exchange rate");
             }
             long nextGold = StockLedgerRows.adjustCharacterWallet(connection, characterId, -goldAmount, 0L)[0];
-            long orderId = StockLedgerRows.insertExchangeOrder(connection, characterId, goldAmount, rate, nowMillis);
+            long orderId = StockLedgerRows.insertExchangeOrder(
+                connection, characterId, goldAmount, rate, nowMillis);
             new CashEscrow(orderId, characterId, goldAmount, salePrice).register(connection, nextGold);
             return new StockActionResult(Outcome.COMMITTED, orderId, nextGold);
           });
@@ -263,7 +265,8 @@ public final class P12StockSaveBridge {
             }
             long nextGold = StockLedgerRows.adjustCharacterWallet(connection, characterId, -stake, 0L)[0];
             long ticketId =
-                StockLedgerRows.insertBettingTicketInTx(connection, characterId, roundId, optionId, stake, nowMillis);
+                StockLedgerRows.insertBettingTicketInTx(
+                    connection, characterId, roundId, optionId, stake, nowMillis);
             return new StockActionResult(Outcome.COMMITTED, ticketId, nextGold);
           });
     } catch (BusinessRejectionException rejected) {
@@ -301,7 +304,7 @@ public final class P12StockSaveBridge {
   /** Atomically charges gold and grants an adopted pet item with a unique UID in inventory. */
   public static StockActionResult adoptPetFromShopAtomic(
       P12WaveStateDao stateDao, int characterId, int itemHash) {
-    if (!explicitStockSync() || stateDao == null || characterId <= 0) {
+    if (!isEnabled() || stateDao == null || characterId <= 0) {
       return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
     }
     if (!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)) {
@@ -309,26 +312,29 @@ public final class P12StockSaveBridge {
     }
     long nowMillis = System.currentTimeMillis();
     try {
-      return stateDao.runAtomic(
-          true,
-          connection -> {
-            if (!StockLedgerRows.hasStockTable(connection, "game_character")
-                || !StockLedgerRows.hasStockTable(connection, "character_inventory")
-                || !StockLedgerRows.hasStockCharacter(connection, characterId)) {
-              return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
-            }
-            StockLedgerRows.adjustCharacterWallet(connection, characterId, -PET_ADOPT_GOLD_COST, 0L);
-            long uid =
-                StockInventoryTransactions.grantInventoryItemInTx(
-                    connection, characterId, "P12_Pet_" + itemHash, itemHash, "RARE", 1);
-            int adopted =
-                StockLedgerRows.incrementProgressionInTx(
-                    connection, characterId, "pets_adopted", "ADOPTED", 1, nowMillis);
-            return new StockActionResult(Outcome.COMMITTED, uid, adopted);
-          });
+      return stateDao.runAtomic(true, connection -> adoptPet(connection, characterId, itemHash, nowMillis));
     } catch (BusinessRejectionException rejected) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
+  }
+
+  private static StockActionResult adoptPet(Connection connection, int character, int itemHash, long now)
+      throws SQLException {
+    if (!hasInventoryOwner(connection, character)) {
+      return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
+    }
+    StockLedgerRows.adjustCharacterWallet(connection, character, -PET_ADOPT_GOLD_COST, 0L);
+    long uid = StockInventoryTransactions.grantInventoryItemInTx(
+        connection, character, "P12_Pet_" + itemHash, itemHash, "RARE", 1);
+    int adopted = StockLedgerRows.incrementProgressionInTx(
+        connection, character, "pets_adopted", "ADOPTED", 1, now);
+    return new StockActionResult(Outcome.COMMITTED, uid, adopted);
+  }
+
+  private static boolean hasInventoryOwner(Connection connection, int character) throws SQLException {
+    return StockLedgerRows.hasStockTable(connection, "game_character")
+        && StockLedgerRows.hasStockTable(connection, "character_inventory")
+        && StockLedgerRows.hasStockCharacter(connection, character);
   }
 
   /**
@@ -365,10 +371,12 @@ public final class P12StockSaveBridge {
             if (!StockLedgerRows.hasStockTable(connection, "game_character")) {
               return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
             }
-            if (!StockLedgerRows.hasStockTable(connection, "character_inventory") || !StockLedgerRows.hasStockCharacter(connection, characterId)) {
+            if (!StockLedgerRows.hasStockTable(connection, "character_inventory")
+                || !StockLedgerRows.hasStockCharacter(connection, characterId)) {
               throw new BusinessRejectionException("Missing inventory owner or stock schema");
             }
-            return StockInventoryTransactions.executeInventoryBatchSaleInTx(connection, characterId, items, nowMillis);
+            return StockInventoryTransactions.executeInventoryBatchSaleInTx(
+                connection, characterId, items, nowMillis);
           });
     } catch (BusinessRejectionException rejected) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
@@ -378,7 +386,7 @@ public final class P12StockSaveBridge {
   /** Atomically charges gold and upgrades/grants a jewel item in {@code character_inventory}. */
   public static StockActionResult upgradeJewelItemAtomic(
       P12WaveStateDao stateDao, int characterId) {
-    if (!explicitStockSync() || stateDao == null || characterId <= 0) {
+    if (!isEnabled() || stateDao == null || characterId <= 0) {
       return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
     }
     if (!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)) {
@@ -386,23 +394,22 @@ public final class P12StockSaveBridge {
     }
     long nowMillis = System.currentTimeMillis();
     try {
-      return stateDao.runAtomic(
-          true,
-          connection -> {
-            if (!StockLedgerRows.hasStockTable(connection, "game_character")
-                || !StockLedgerRows.hasStockTable(connection, "character_inventory")
-                || !StockLedgerRows.hasStockCharacter(connection, characterId)) {
-              return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
-            }
-            StockLedgerRows.adjustCharacterWallet(connection, characterId, -JEWEL_UPGRADE_GOLD_COST, 0L);
-            int tier =
-                StockLedgerRows.incrementProgressionInTx(connection, characterId, "jewel_upgrade_count", "UP", 1, nowMillis);
-            long jewelUid = StockInventoryTransactions.upgradeOrGrantJewelInTx(connection, characterId, Math.min(10, tier));
-            return new StockActionResult(Outcome.COMMITTED, jewelUid, tier);
-          });
+      return stateDao.runAtomic(true, connection -> upgradeJewel(connection, characterId, nowMillis));
     } catch (BusinessRejectionException rejected) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
+  }
+
+  private static StockActionResult upgradeJewel(Connection connection, int character, long now)
+      throws SQLException {
+    if (!hasInventoryOwner(connection, character)) {
+      return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
+    }
+    StockLedgerRows.adjustCharacterWallet(connection, character, -JEWEL_UPGRADE_GOLD_COST, 0L);
+    int tier = StockLedgerRows.incrementProgressionInTx(
+        connection, character, "jewel_upgrade_count", "UP", 1, now);
+    long uid = StockInventoryTransactions.upgradeOrGrantJewelInTx(connection, character, Math.min(10, tier));
+    return new StockActionResult(Outcome.COMMITTED, uid, tier);
   }
 
   public static String resolveCharacterName(P12WaveStateDao stateDao, int characterId) {
