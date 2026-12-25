@@ -53,7 +53,7 @@ final class ConsumableEffects {
     return new Outcome("OK", effect, source, remaining, List.copyOf(granted), detail);
   }
 
-  private static Outcome rejectOutsideItemLevel(Connection conn, Statement tx, long owner,
+  static Outcome rejectOutsideItemLevel(Connection conn, Statement tx, long owner,
       QuestRulesDao.Value usable) throws Exception {
     String limits = usable.value("LimitLevel");
     if (limits.isBlank()) {

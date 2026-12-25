@@ -164,6 +164,12 @@ public final class Phase18ReplayProof {
   }
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && "--stagger-sight".equals(args[0])) {
+      try (var book = new StockNpcDecisionBook(Path.of(args[1]), args[2])) {
+        DojoStaggerSightRegression.verify(book);
+      }
+      return;
+    }
     if (args.length == 5 && "--registered-clock".equals(args[0])) {
       try (var book = new StockNpcDecisionBook(Path.of(args[2]), args[3])) {
         verifyRegisteredClock(Path.of(args[1]), book, args[4]);
@@ -174,6 +180,7 @@ public final class Phase18ReplayProof {
     Path zstd = Path.of(args[1]);
     fixture(dir, zstd);
     try (var book = new StockNpcDecisionBook(Path.of(args[2]), args[3])) {
+      DojoStaggerSightRegression.verify(book);
       dojo(dir, zstd, book);
     }
   }

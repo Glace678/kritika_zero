@@ -192,7 +192,11 @@ public final class SparringRoom {
     if (m.plan != null && m.plan.due() <= tick) {
       resolve(m);
     }
-    if (m.firstSeen >= 0 && tick - m.firstSeen >= m.policy.reaction() && tick >= m.staggerUntil) {
+    // Remembering a last seen position is not permission to move during a successful counter.
+    if (tick < m.staggerUntil) {
+      return;
+    }
+    if (m.firstSeen >= 0 && tick - m.firstSeen >= m.policy.reaction()) {
       MonsterSpatialSlotter.advance(m, mobs, space, player.at);
     } else if (!visible
         && m.policy.level() >= 26
