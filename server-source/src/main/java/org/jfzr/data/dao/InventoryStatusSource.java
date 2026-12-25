@@ -8,7 +8,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -30,7 +29,7 @@ final class InventoryStatusSource {
       FROM character_inventory v
       LEFT JOIN ItemInfo i ON i.row_id=(SELECT MIN(j.row_id) FROM ItemInfo j WHERE j.Id=v.item_id)
       LEFT JOIN item_detail d ON d.equip_id=i.row_id
-      WHERE v.character_id=? AND v.id=? AND v.tab=? AND v.equipped=0
+      WHERE v.character_id=? AND v.id=? AND v.equipped=0
       """;
 
   static Map<String, Float> inventoryBaseStatus(
@@ -82,7 +81,7 @@ final class InventoryStatusSource {
   }
 
   static EquipmentDao.InventoryMetadata inventoryMetadata(
-      EquipmentDao owner, long characterId, long instanceId, int tab, int expectedItemHash) {
+      EquipmentDao owner, long characterId, long instanceId, Integer tab, int expectedItemHash) {
     try (Connection connection = owner.db.open()) {
       return inventoryMetadata(owner, connection, characterId, instanceId, tab, expectedItemHash);
     } catch (Exception failure) {
@@ -91,11 +90,14 @@ final class InventoryStatusSource {
   }
 
   static EquipmentDao.InventoryMetadata inventoryMetadata(EquipmentDao owner, Connection connection,
-      long characterId, long instanceId, int tab, int expectedItemHash) {
-    try (PreparedStatement find = connection.prepareStatement(UNEQUIPPED_METADATA)) {
+      long characterId, long instanceId, Integer tab, int expectedItemHash) {
+    String query = tab == null ? UNEQUIPPED_METADATA : UNEQUIPPED_METADATA + " AND v.tab=?";
+    try (PreparedStatement find = connection.prepareStatement(query)) {
       find.setLong(1, characterId);
       find.setLong(2, instanceId);
-      find.setInt(3, tab);
+      if (tab != null) {
+        find.setInt(3, tab);
+      }
       try (ResultSet rows = find.executeQuery()) {
         if (!rows.next() || ItemHash.of(rows.getString("item_id")) != expectedItemHash) {
           return null;
@@ -155,101 +157,117 @@ final class InventoryStatusSource {
         java.util.Collections.unmodifiableMap(stats), rows.getInt("enhance_level"));
   }
 
-  static void readBaseStatusEntries(XMLStreamReader reader, String baseStatusKey,
-      Map<String, Float> orderedLookup) throws javax.xml.stream.XMLStreamException {
-    ArrayDeque<String> arrayDeque = new ArrayDeque<>();
-    int number = -1;
-    boolean enabled = false;
-    String currentText = null;
+  static void readBaseStatusEntries(XMLStreamReader reader, String id, Map<String, Float> into)
+      throws javax.xml.stream.XMLStreamException {
+    readSelectedRecord(reader, id, true, into);
+  }
 
-    while (reader.hasNext()) {
-      int currentNumber = reader.next();
-      if (currentNumber == 1) {
-        String localName = reader.getLocalName();
-        arrayDeque.addLast(localName);
-        if ("item".equals(localName)
-            && "Apple::Sdb::BaseStatusOptionDetail".equals(
-                reader.getAttributeValue(null, "type"))) {
-          number = arrayDeque.size();
-          enabled = false;
-        }
+  static void readEquipmentStatusEntries(XMLStreamReader reader, String id, Map<String, Float> into)
+      throws javax.xml.stream.XMLStreamException {
+    readSelectedRecord(reader, id, false, into);
+  }
 
-        String attributeValue = reader.getAttributeValue(null, "value");
-        if ("Id".equals(localName) && arrayDeque.size() == number + 1) {
-          enabled = baseStatusKey.equals(attributeValue);
-        }
-
-        if (enabled && "Id".equals(localName) && arrayDeque.size() > number + 1) {
-          currentText = attributeValue;
-        }
-
-        if (enabled && "ValueRange".equals(localName) && currentText != null
-            && attributeValue != null) {
-          String[] parts = attributeValue.replace("(", "").replace(")", "").split(",");
-          if (parts.length == 2 && parts[0].trim().equals(parts[1].trim())) {
-            orderedLookup.put(currentText, Float.parseFloat(parts[0].trim()));
-          }
-        }
-      } else if (currentNumber == 2) {
-        if (arrayDeque.size() == number) {
-          if (enabled) {
-            break;
-          }
-
-          number = -1;
-        }
-
-        if (!arrayDeque.isEmpty()) {
-          arrayDeque.removeLast();
-        }
+  private static void readSelectedRecord(XMLStreamReader xml, String id, boolean base,
+      Map<String, Float> into)
+      throws javax.xml.stream.XMLStreamException {
+    String type = base ? "Apple::Sdb::BaseStatusOptionDetail" : "Apple::ItemInfo";
+    while (xml.hasNext()) {
+      if (xml.next() != XMLStreamReader.START_ELEMENT || !"item".equals(xml.getLocalName())) {
+        continue;
+      }
+      if (type.equals(xml.getAttributeValue(null, "type")) && readRecord(xml, id, base, into)) {
+        return;
       }
     }
   }
 
-  static void readEquipmentStatusEntries(XMLStreamReader reader, String inputXmlStatusKey,
-      Map<String, Float> orderedLookup) throws javax.xml.stream.XMLStreamException {
-    ArrayDeque<String> arrayDeque = new ArrayDeque<>();
-    int number = -1;
-    boolean enabled = false;
-    String currentText = null;
+  private static boolean readRecord(XMLStreamReader xml, String id, boolean base,
+      Map<String, Float> into)
+      throws javax.xml.stream.XMLStreamException {
+    boolean selected = false;
+    while (nextChild(xml)) {
+      String tag = xml.getLocalName();
+      if ("Id".equals(tag)) {
+        selected = id.equals(xml.getAttributeValue(null, "value"));
+      } else if (selected && base && "Statuses".equals(tag)) {
+        readPairs(xml, true, into);
+        continue;
+      } else if (selected && !base && "EquipInfo".equals(tag)) {
+        readEquipmentBlock(xml, into);
+        continue;
+      }
+      skipElement(xml);
+    }
+    return selected;
+  }
 
-    while (reader.hasNext()) {
-      int currentNumber = reader.next();
-      if (currentNumber == 1) {
-        String localName = reader.getLocalName();
-        arrayDeque.addLast(localName);
-        if ("item".equals(localName)
-            && "Apple::ItemInfo".equals(reader.getAttributeValue(null, "type"))) {
-          number = arrayDeque.size();
-          enabled = false;
-        }
+  private static void readEquipmentBlock(XMLStreamReader xml, Map<String, Float> into)
+      throws javax.xml.stream.XMLStreamException {
+    while (nextChild(xml)) {
+      if ("Status".equals(xml.getLocalName())) {
+        readPairs(xml, false, into);
+      } else {
+        skipElement(xml);
+      }
+    }
+  }
 
-        String attributeValue = reader.getAttributeValue(null, "value");
-        if ("Id".equals(localName) && arrayDeque.size() == number + 1) {
-          enabled = inputXmlStatusKey.equals(attributeValue);
-        }
+  private static void readPairs(XMLStreamReader xml, boolean base, Map<String, Float> into)
+      throws javax.xml.stream.XMLStreamException {
+    while (nextChild(xml)) {
+      if ("item".equals(xml.getLocalName())) {
+        readPair(xml, base, into);
+      } else {
+        skipElement(xml);
+      }
+    }
+  }
 
-        if (enabled && arrayDeque.contains("EquipInfo") && arrayDeque.contains("Status")) {
-          if ("key".equals(localName)) {
-            currentText = attributeValue;
-          }
+  private static void readPair(XMLStreamReader xml, boolean base, Map<String, Float> into)
+      throws javax.xml.stream.XMLStreamException {
+    String key = null;
+    String value = null;
+    while (nextChild(xml)) {
+      String tag = xml.getLocalName();
+      if ((base ? "Id" : "key").equals(tag)) {
+        key = xml.getAttributeValue(null, "value");
+      } else if ((base ? "ValueRange" : "value").equals(tag)) {
+        value = xml.getAttributeValue(null, "value");
+      }
+      skipElement(xml);
+    }
+    if (key == null || value == null) {
+      return;
+    }
+    if (base) {
+      String[] bounds = value.replace("(", "").replace(")", "").split(",");
+      if (bounds.length != 2 || !bounds[0].trim().equals(bounds[1].trim())) {
+        return;
+      }
+      value = bounds[0].trim();
+    }
+    into.put(key, Float.parseFloat(value));
+  }
 
-          if ("value".equals(localName) && attributeValue != null && currentText != null) {
-            orderedLookup.put(currentText, Float.parseFloat(attributeValue));
-          }
-        }
-      } else if (currentNumber == 2) {
-        if (arrayDeque.size() == number) {
-          if (enabled) {
-            break;
-          }
+  // A handler consumes its entire child. Text and comments are never mistaken for field names.
+  private static boolean nextChild(XMLStreamReader xml) throws javax.xml.stream.XMLStreamException {
+    while (xml.hasNext()) {
+      int event = xml.next();
+      if (event == XMLStreamReader.START_ELEMENT || event == XMLStreamReader.END_ELEMENT) {
+        return event == XMLStreamReader.START_ELEMENT;
+      }
+    }
+    return false;
+  }
 
-          number = -1;
-        }
-
-        if (!arrayDeque.isEmpty()) {
-          arrayDeque.removeLast();
-        }
+  private static void skipElement(XMLStreamReader xml) throws javax.xml.stream.XMLStreamException {
+    int depth = 1;
+    while (depth > 0) {
+      int event = xml.next();
+      if (event == XMLStreamReader.START_ELEMENT) {
+        depth++;
+      } else if (event == XMLStreamReader.END_ELEMENT) {
+        depth--;
       }
     }
   }

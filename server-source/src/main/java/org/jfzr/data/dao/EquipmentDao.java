@@ -91,17 +91,18 @@ public final class EquipmentDao {
         inputInventoryBaseStatusEntriesId, inventoryBaseStatusEntriesIndex);
   }
 
-  public EquipmentDao.InventoryMetadata inventoryMetadata(long inventoryMetadataId,
-      long inputInventoryMetadataId, int inventoryMetadataIndex, int inputInventoryMetadataIndex) {
-    return InventoryStatusSource.inventoryMetadata(this, inventoryMetadataId,
-        inputInventoryMetadataId, inventoryMetadataIndex, inputInventoryMetadataIndex);
+  public InventoryMetadata inventoryMetadata(long role, long instance, int tab, int itemHash) {
+    return InventoryStatusSource.inventoryMetadata(this, role, instance, tab, itemHash);
   }
 
-  public EquipmentDao.InventoryMetadata inventoryMetadata(Connection connection,
-      long inventoryMetadataId, long inputInventoryMetadataId, int inventoryMetadataIndex,
-      int inputInventoryMetadataIndex) {
-    return InventoryStatusSource.inventoryMetadata(this, connection, inventoryMetadataId,
-        inputInventoryMetadataId, inventoryMetadataIndex, inputInventoryMetadataIndex);
+  public InventoryMetadata inventoryMetadata(Connection connection, long role, long instance,
+      int tab, int itemHash) {
+    return InventoryStatusSource.inventoryMetadata(this, connection, role, instance, tab, itemHash);
+  }
+
+  // A committed card identifies the item instance, even if the player has since moved it to another tab.
+  public InventoryMetadata committedRewardMetadata(long role, long instance, int itemHash) {
+    return InventoryStatusSource.inventoryMetadata(this, role, instance, null, itemHash);
   }
 
   static record DefinitionStatus(String stamp, Map<String, Float> values) {}

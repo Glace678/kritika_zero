@@ -28,7 +28,8 @@ public final class Phase18RewardTransfersParity {
   }
 
   private static long scalar(Database db, String statement) throws Exception {
-    try (var connection = db.open(); var query = connection.createStatement();
+    try (var connection = db.open();
+        var query = connection.createStatement();
         var rows = query.executeQuery(statement)) {
       check(rows.next(), "missing fixture row");
       return rows.getLong(1);
@@ -85,6 +86,61 @@ public final class Phase18RewardTransfersParity {
     check(cards.claim(22, "run", 0).code().equals("NOT_PREPARED"), "must not borrow a run");
   }
 
+  private static void cardInstanceMetadata(Database db) throws Exception {
+    sql(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id,slot_index,tab,item_row_id,"
+            + "item_id,stack_count,equipped,option_choice,grade,durability,enhance_level)",
+        "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id,ItemLevel,EquipInfo_EquipPart,src_file,"
+            + "EquipInfo_Status_key,EquipInfo_Status_value)",
+        "CREATE TABLE item_detail(equip_id INTEGER PRIMARY KEY,attack_power)",
+        "INSERT INTO ItemInfo VALUES(1,'fixture',37,'NONE',NULL,NULL,NULL)",
+        "INSERT INTO character_inventory VALUES(5,11,0,2,1,'fixture',3,0,NULL,'RARE',8,0)",
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<2048) "
+            + "INSERT INTO character_inventory SELECT x+100,11,x,2,1,'fixture',1,0,NULL,'LOW',0,0 FROM n");
+    var equipment = new EquipmentDao(db);
+    var bag = new org.jfzr.feature.FeatureDb(db).inventory(11);
+    int originalTab = bag.stream().filter(item -> item.id() == 5).findFirst().orElseThrow().tab();
+    check(bag.size() == 2049, "large ordinary role inventory fixture");
+    int item = org.jfzr.protocol.ItemHash.of("fixture");
+    var beforeMove = equipment.inventoryMetadata(11, 5, originalTab, item);
+    check(beforeMove != null && "RARE".equals(beforeMove.grade()), "original display metadata");
+    sql(db, "UPDATE character_inventory SET tab=8 WHERE character_id=11 AND id=5");
+    check(equipment.inventoryMetadata(11, 5, originalTab, item) == null, "old tab must not follow a moved item");
+    var live = equipment.committedRewardMetadata(11, 5, item);
+    check(beforeMove.equals(live), "moved card retains its actual inventory grade");
+    check(equipment.committedRewardMetadata(22, 5, item) == null, "do not borrow another role's instance");
+    check(equipment.committedRewardMetadata(11, 5, org.jfzr.protocol.ItemHash.of("other")) == null,
+        "mismatched item definition");
+    sql(db, "UPDATE character_inventory SET equipped=1 WHERE id=5");
+    check(equipment.committedRewardMetadata(11, 5, item) == null, "equipped item still uses definition fallback");
+  }
+
+  private static void separatedStatusRows() throws Exception {
+    String equipmentRows = "<item><key value='A'/><value value='11'/></item>"
+        + "<item><value value='99'/></item><item><value value='7'/><key value='B'/></item>";
+    String baseRows = "<item><Id value='A'/><ValueRange value='(11,11)'/></item>"
+        + "<item><ValueRange value='(99,99)'/></item><item><ValueRange value='(7,7)'/><Id value='B'/></item>"
+        + "<item><Id value='random'/><ValueRange value='(1,2)'/></item>";
+    String item = "<item type='Apple::ItemInfo'><Id value='selected'/><EquipInfo><Status>"
+        + equipmentRows + "</Status></EquipInfo></item>";
+    String base = "<item type='Apple::Sdb::BaseStatusOptionDetail'><Id value='selected'/><Statuses>"
+        + baseRows + "</Statuses></item>";
+    var factory = javax.xml.stream.XMLInputFactory.newDefaultFactory();
+    for (String record : List.of(item, base)) {
+      var reader = factory.createXMLStreamReader(new java.io.StringReader("<allm>" + record + "</allm>"));
+      var values = new java.util.TreeMap<String, Float>();
+      try {
+        if (record.equals(base)) {
+          InventoryStatusSource.readBaseStatusEntries(reader, "selected", values);
+        } else {
+          InventoryStatusSource.readEquipmentStatusEntries(reader, "selected", values);
+        }
+      } finally {
+        reader.close();
+      }
+      check(values.equals(java.util.Map.of("A", 11f, "B", 7f)), "status values crossed item rows: " + values);
+    }
+  }
+
   private static void priorBoundaries() throws Exception {
     var range = MonsterLootDao.class.getDeclaredMethod("range", String.class);
     var choose = MonsterLootDao.class.getDeclaredMethod("choose", List.class);
@@ -101,9 +157,12 @@ public final class Phase18RewardTransfersParity {
       seed(db);
       ground(db);
       cards(db);
+      cardInstanceMetadata(db);
+      separatedStatusRows();
       priorBoundaries();
     }
     System.out.println("ground: owner/run/sector scoped; late failure rolled back; 10->17 exactly once; other=20");
-    System.out.println("cards: first receipt retained; replay same; other card/owner rejected; weight and bounds intact");
+    System.out.println("cards: first receipt retained; replay same; other card/owner rejected; "
+        + "weight and bounds intact");
   }
 }
