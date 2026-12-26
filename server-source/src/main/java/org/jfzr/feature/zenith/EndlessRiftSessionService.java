@@ -24,6 +24,7 @@ import org.jfzr.pvp.arena.FisherPolicy;
 import org.jfzr.stage.RiftPreview;
 
 public final class EndlessRiftSessionService {
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(EndlessRiftSessionService.class);
   public static final int OP_RIFT_ENTER = 0xF901;
   public static final int OP_RIFT_MOVE = 0xF902;
   public static final int OP_RIFT_PROGRESS = 0xF903;
@@ -167,7 +168,8 @@ public final class EndlessRiftSessionService {
     }
     PacketReader reader = new PacketReader(packet.body() == null ? new byte[0] : packet.body());
     return switch (packet.opcode()) {
-      case OP_RIFT_ENTER -> handleEnter(db, characterId, reader.remaining() >= 8 ? reader.u64() : System.nanoTime());
+      case OP_RIFT_ENTER -> handleEnter(db, characterId,
+          reader.remaining() >= 8 ? reader.u64() : System.nanoTime());
       case OP_RIFT_MOVE -> handleMove(db, characterId, reader.remaining() >= 4 ? (int) reader.u32() : -1);
       case OP_RIFT_PROGRESS -> handleProgressFloor(
           db, characterId,
@@ -231,8 +233,9 @@ public final class EndlessRiftSessionService {
   private RiftReward claimRewardDb(Database db, long characterId, int floor, int gold, int shards) {
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
       ensureSchema(conn);
-      String sql = "INSERT OR IGNORE INTO rift_reward_claims(character_id,floor,gold_reward,shard_reward,claimed_at)"
-          + " VALUES(?,?,?,?,?)";
+      String sql = "INSERT INTO rift_reward_claims"
+          + "(character_id,floor,gold_reward,shard_reward,claimed_at) VALUES(?,?,?,?,?)"
+          + " ON CONFLICT(character_id,floor) DO NOTHING";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setLong(1, characterId);
         ps.setInt(2, floor);
@@ -240,10 +243,12 @@ public final class EndlessRiftSessionService {
         ps.setInt(4, shards);
         ps.setLong(5, System.currentTimeMillis());
         if (ps.executeUpdate() == 0) {
+          requireExistingClaim(conn, characterId, floor);
           tx.commit();
           return new RiftReward(false, true, floor, 0, 0);
         }
       }
+      creditRiftGold(conn, characterId, gold);
       tx.commit();
       return new RiftReward(true, false, floor, gold, shards);
     } catch (SQLException failure) {
@@ -251,8 +256,41 @@ public final class EndlessRiftSessionService {
     }
   }
 
+  private static void requireExistingClaim(Connection conn, long characterId, int floor) throws SQLException {
+    String sql = "SELECT 1 FROM rift_reward_claims WHERE character_id=? AND floor=?";
+    try (var claim = conn.prepareStatement(sql)) {
+      claim.setLong(1, characterId);
+      claim.setInt(2, floor);
+      try (var rows = claim.executeQuery()) {
+        if (!rows.next()) {
+          throw new SQLException("Rift reward receipt was not persisted");
+        }
+      }
+    }
+  }
+
+  // Same signed-32-bit wallet limit as ordinary progression rewards. This claim and its
+  // existing shard entitlement are committed only if the named character actually receives gold.
+  private static void creditRiftGold(Connection conn, long characterId, int gold) throws SQLException {
+    String sql = "UPDATE game_character SET gold=gold+? WHERE id=? AND gold BETWEEN 0 AND ?";
+    try (var wallet = conn.prepareStatement(sql)) {
+      wallet.setInt(1, gold);
+      wallet.setLong(2, characterId);
+      wallet.setLong(3, (long) Integer.MAX_VALUE - gold);
+      if (wallet.executeUpdate() != 1) {
+        throw new SQLException("Rift reward could not credit the character wallet");
+      }
+    }
+  }
+
   public Packet handleClaimReward(Database db, long characterId, int floor) {
-    RiftReward r = claimReward(db, characterId, floor);
+    RiftReward r;
+    try {
+      r = claimReward(db, characterId, floor);
+    } catch (IllegalStateException failure) {
+      log.warn("Unable to settle rift floor {} for character {}", floor, characterId, failure);
+      r = new RiftReward(false, false, floor, 0, 0);
+    }
     int code = 1;
     if (r.claimed()) {
       code = 0;
@@ -283,13 +321,16 @@ public final class EndlessRiftSessionService {
   }
 
   private void persistSession(Database db, RiftFloorState st, int maxCleared, boolean active) {
-    if (db == null || st == null) { return; }
+    if (db == null || st == null) {
+      return;
+    }
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
       ensureSchema(conn);
       String sql = "INSERT INTO rift_sessions(character_id,seed,current_floor,current_cell,max_cleared_floor,active,updated_at)"
           + " VALUES(?,?,?,?,?,?,?) ON CONFLICT(character_id) DO UPDATE SET"
           + " seed=excluded.seed,current_floor=excluded.current_floor,current_cell=excluded.current_cell,"
-          + "max_cleared_floor=max(max_cleared_floor,excluded.max_cleared_floor),active=excluded.active,updated_at=excluded.updated_at";
+          + "max_cleared_floor=max(max_cleared_floor,excluded.max_cleared_floor),"
+          + "active=excluded.active,updated_at=excluded.updated_at";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setLong(1, st.characterId());
         ps.setLong(2, st.seed());

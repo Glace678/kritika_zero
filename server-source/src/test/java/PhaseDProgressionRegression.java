@@ -140,15 +140,23 @@ public final class PhaseDProgressionRegression {
     check(!protectedFail.attempt().improved() && protectedFail.protectedApplied()
         && !protectedFail.downgraded() && protectedFail.attempt().level() == 11,
         "protection scroll must prevent downgrade on +11 failure");
+    check(EnhanceSync.failureNotice(protectedFail.attempt(), protectedFail.downgraded())
+        .contains("装备和原等级保留"), "protected failure must report that the level was kept");
     var runeRes = EnhanceSync.applyWithRunes(
         db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(5, 1), false, new FixedRng(0), List.of());
     check(runeRes.bonusBps() == 2500 && runeRes.attempt().improved() && runeRes.attempt().level() == 12,
         "gold rune adds +2500 bps and upgrades +11->+12");
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15") == 1, "gold rune consumed");
     var unprotFail = EnhanceSync.applyWithRunes(
-        db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(), false, new FixedRng(9999), List.of());
+        db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(5, 1), false, new FixedRng(9999), List.of());
     check(unprotFail.downgraded() && unprotFail.attempt().level() == 11,
         "unprotected +12 failure downgrades to +11");
+    String notice = EnhanceSync.failureNotice(unprotFail.attempt(), unprotFail.downgraded());
+    long savedLevel = queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id="
+        + unprotFail.attempt().item());
+    check(savedLevel == 11 && unprotFail.consumedRunes().size() == 1
+        && notice.contains("降至 +" + savedLevel) && !notice.contains("原等级保留"),
+        "failed golden-rune attempt must show the level actually saved");
     System.out.println("PASS enhance protection scroll, gold rune bonus, downgrade prevention, atomic reject");
   }
 

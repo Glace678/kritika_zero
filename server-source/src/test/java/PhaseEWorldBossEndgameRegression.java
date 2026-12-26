@@ -177,7 +177,7 @@ public final class PhaseEWorldBossEndgameRegression {
     }
   }
 
-  private static void testEndlessRift(Database db) {
+  private static void testEndlessRift(Database db) throws Exception {
     EndlessRiftSessionService rift = new EndlessRiftSessionService();
     Packet enter = rift.handlePacket(db, 101L,
         new Packet(EndlessRiftSessionService.OP_RIFT_ENTER, new PacketWriter().u64(42L).toByteArray()));
@@ -207,10 +207,41 @@ public final class PhaseEWorldBossEndgameRegression {
     Packet prog = rift.handlePacket(db, 101L,
         new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(1).u8(1).toByteArray()));
     check(prog.body()[0] == 0 && prog.body()[4] == 2, "rift advanced floor 2");
-    check(rift.handleClaimReward(db, 101L, 1).body()[0] == 0, "claim floor 1");
-    check(rift.handleClaimReward(db, 101L, 1).body()[0] == 2, "duplicate floor 1 claim");
+    verifyRiftPayout(db, rift);
     check(rift.handleQueryStatus(101L).body()[4] == 2, "status floor 2");
     check(rift.handleExit(db, 101L).body()[0] == 0, "rift exit");
+  }
+
+  private static long riftValue(Database db, String expression) throws Exception {
+    try (var conn = db.open();
+        var query = conn.createStatement();
+        var rows = query.executeQuery(expression)) {
+      check(rows.next(), "expected ordinary fixture row");
+      return rows.getLong(1);
+    }
+  }
+
+  private static void verifyRiftPayout(Database db, EndlessRiftSessionService rift) throws Exception {
+    String gold = "SELECT gold FROM game_character WHERE id=101";
+    String shards = "SELECT COALESCE(SUM(shard_reward),0) FROM rift_reward_claims WHERE character_id=101";
+    long before = riftValue(db, gold);
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("CREATE TRIGGER rift_ignore_reward BEFORE INSERT ON rift_reward_claims"
+          + " BEGIN SELECT RAISE(IGNORE); END");
+      check(rift.handleClaimReward(db, 101, 1).body()[0] == 1,
+          "an ignored receipt is not a previously paid floor");
+      sql.execute("DROP TRIGGER rift_ignore_reward");
+      sql.execute("CREATE TRIGGER rift_pause_wallet BEFORE UPDATE OF gold ON game_character"
+          + " BEGIN SELECT RAISE(ABORT,'rift fixture wallet offline'); END");
+      check(rift.handleClaimReward(db, 101, 1).body()[0] == 1, "wallet outage must not acknowledge rewards");
+      sql.execute("DROP TRIGGER rift_pause_wallet");
+    }
+    check(riftValue(db, gold) == before && riftValue(db, shards) == 0,
+        "failed wallet must not leave a shard or claim receipt");
+    check(rift.handleClaimReward(db, 101, 1).body()[0] == 0, "ordinary retry pays floor 1");
+    check(rift.handleClaimReward(db, 101, 1).body()[0] == 2, "ordinary duplicate floor 1");
+    check(riftValue(db, gold) == before + 100 && riftValue(db, shards) == 3,
+        "exactly one 100-gold deposit and three authored shard entitlements");
   }
 
   private static void testCollectionAndForce(Database db, Path resRoot) throws Exception {
