@@ -196,7 +196,8 @@ public final class MonsterAiBrain {
 
   AiEvent tick(long nowMs, double targetX, double targetZ, boolean targetAlive,
       Predicate<MonsterAiBrain> reserveWindup) {
-    if (state == State.DEAD) {
+    // A delayed observation must not spend movement time twice or replace a newer target decision.
+    if (state == State.DEAD || nowMs < lastTickMs || nowMs < stateEnteredMs) {
       return null;
     }
     double dtSec = Math.clamp((nowMs - lastTickMs) / 1000.0, 0.0, 1.0);

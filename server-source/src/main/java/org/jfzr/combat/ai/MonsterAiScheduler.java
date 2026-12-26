@@ -79,7 +79,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   private synchronized void startWhenPopulated() {
-    if (!running.get() || executor != null || brains.isEmpty()) {
+    if (!running.get() || executor != null || !hasLivingActor()) {
       return;
     }
     ScheduledExecutorService pool =
@@ -119,8 +119,19 @@ public final class MonsterAiScheduler implements AutoCloseable {
     return prior;
   }
 
-  private synchronized void retireEmptyRoom(ScheduledExecutorService owner) {
-    if (executor != owner || !brains.isEmpty()) {
+  private boolean hasLivingActor() {
+    for (var brain : brains.values()) {
+      synchronized (brain) {
+        if (!brain.isDead()) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private synchronized void retireInactiveRoom(ScheduledExecutorService owner) {
+    if (executor != owner || hasLivingActor()) {
       return;
     }
     detachTimer();
@@ -173,9 +184,13 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   public List<MonsterAiBrain.AiEvent> tickOnce(long nowMs) {
-    if (brains.isEmpty()) {
+    if (!hasLivingActor()) {
       return List.of();
     }
+    return tickLivingRoom(nowMs);
+  }
+
+  private List<MonsterAiBrain.AiEvent> tickLivingRoom(long nowMs) {
     TargetSnapshot provided = targetSupplier.get();
     TargetSnapshot target = provided == null ? TargetSnapshot.NONE : provided;
     Function<MonsterAiBrain, MonsterAiBrain.AiEvent> tick =
@@ -256,12 +271,12 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (executor != owner) {
       return;
     }
-    if (brains.isEmpty()) {
-      retireEmptyRoom(owner);
+    if (!hasLivingActor()) {
+      retireInactiveRoom(owner);
       return;
     }
     try {
-      tickOnce(System.currentTimeMillis());
+      tickLivingRoom(System.currentTimeMillis());
     } catch (RuntimeException failure) {
       log.warn("[ai] Tick failed: {}", failure.getMessage());
     }

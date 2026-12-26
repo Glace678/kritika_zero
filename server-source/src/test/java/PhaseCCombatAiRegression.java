@@ -35,6 +35,14 @@ public final class PhaseCCombatAiRegression {
       verifyRoomAttackBudget(true);
       return;
     }
+    if (args.length == 1 && "--ordinary-clock".equals(args[0])) {
+      AiRoomDrainRegression.preservesLatestObservation();
+      return;
+    }
+    if (args.length == 1 && "--ordinary-terminal-room".equals(args[0])) {
+      AiRoomDrainRegression.terminalActorsDoNotPoll();
+      return;
+    }
     verifyRoomAttackBudget(false);
     verifyTieredMonsterAi();
     verifyEmptyOwnerActivation();

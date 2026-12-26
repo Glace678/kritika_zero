@@ -12,6 +12,8 @@ import org.jfzr.combat.ai.MonsterAiScheduler;
 
 final class AiRoomDrainRegression {
   static void verify() throws Exception {
+    preservesLatestObservation();
+    terminalActorsDoNotPoll();
     var observed = new AtomicReference<CountDownLatch>();
     var existing = workers();
     try (var room = new MonsterAiScheduler(20, 1, () -> {
@@ -30,6 +32,54 @@ final class AiRoomDrainRegression {
       require(!third.isAlive() && !room.isRunning(), "repopulated worker leaked at shutdown");
     }
     System.out.println("PASS two genuinely drained AI workers and a third ordinary rearm");
+  }
+
+  static void preservesLatestObservation() {
+    for (var tier : MonsterAiBrain.Tier.values()) {
+      var target = new AtomicReference<>(new MonsterAiScheduler.TargetSnapshot(7, 400, 0, true));
+      try (var reordered = new MonsterAiScheduler(target::get, null, null);
+          var ordered = new MonsterAiScheduler(target::get, null, null)) {
+        var first = new MonsterAiBrain(700, tier, 0, 0, 300, 1000);
+        var second = new MonsterAiBrain(700, tier, 0, 0, 300, 1000);
+        reordered.register(first);
+        ordered.register(second);
+        for (long tick : new long[] {1000, 1300, 1400}) {
+          require(reordered.tickOnce(tick).equals(ordered.tickOnce(tick)), "different first three ticks");
+        }
+        require(first.posX() > 0 && first.state() == MonsterAiBrain.State.APPROACH, "chase setup");
+        reordered.tickOnce(1320); // The next in-order tick gets only new movement time.
+        require(reordered.tickOnce(1500).equals(ordered.tickOnce(1500))
+            && first.posX() == second.posX(), "stale tick charged chase travel a second time: " + tier);
+        target.set(MonsterAiScheduler.TargetSnapshot.NONE);
+        require(reordered.tickOnce(1390).isEmpty() && first.state() == second.state(),
+            "older lost-target observation cancelled the current chase");
+      }
+    }
+    System.out.println("AI_CLOCK distinct normal/elite/boss paths matched monotone control");
+  }
+
+  static void terminalActorsDoNotPoll() throws InterruptedException {
+    var observed = new AtomicReference<CountDownLatch>();
+    var calls = new java.util.concurrent.atomic.AtomicInteger();
+    var existing = workers();
+    try (var room = new MonsterAiScheduler(20, 1, () -> {
+      calls.incrementAndGet();
+      observed.get().countDown();
+      return new MonsterAiScheduler.TargetSnapshot(7, 90, 0, true);
+    }, null, null)) {
+      room.start();
+      var old = register(room, 746, observed, existing);
+      var death = room.applyDamage(746, 500, System.currentTimeMillis());
+      require(death != null && death.toState() == MonsterAiBrain.State.DEAD, "last actor did not die");
+      confirmRetired(room, old, "last authoritative death");
+      int stoppedAt = calls.get();
+      require(room.brain(746).isDead() && room.tickOnce(System.currentTimeMillis()).isEmpty(),
+          "terminal identity was removed or generated an event");
+      require(calls.get() == stoppedAt, "a terminal-only room still requested a target");
+      var next = register(room, 747, observed, existing);
+      require(next.isAlive() && next != old, "new actor failed to rearm the ordinary timer");
+    }
+    System.out.println("AI_IDLE terminal state retained; no target sampled; new actor rearmed");
   }
 
   private static Thread register(MonsterAiScheduler room, int serial, AtomicReference<CountDownLatch> observed,
