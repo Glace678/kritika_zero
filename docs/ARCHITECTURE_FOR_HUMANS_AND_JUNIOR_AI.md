@@ -77,6 +77,12 @@
 
 接任务由 `QuestObjectiveStore.accept` 负责同一 SQLite 事务。状态变更成功后才重建目标、登记提示；目标写入失败时，连同任务状态一起回滚。目标很多时复用一条预编译语句，仍逐行执行，不跳过触发器。`Phase18QuestDaoParity` 的两个独立位置用来复查这个边界。
 
+### 静态库导入和商城预热，别把两种“通过”混为一谈
+
+- **导入中途失败**：正常的 `--import-sdb` 必须单独运行，目标是不存在的新库。[ServerEntry](../server-source/src/main/java/org/jfzr/ServerEntry.java) 在目标同盘新建暂存目录；[SdbImporter](../server-source/src/main/java/org/jfzr/data/sdb/SdbImporter.java) 复用一次连接和 XML 工厂，但每份源 XML 单独提交。坏文件只回滚自己的写入，此后的文件不再处理。先看错误标出的源文件和暂存目录，不要当作正式库已经发布，也不要拿旧存档覆盖重试。
+- **什么时候才有正式库**：本地化、关系重建和完整性校验都结束，且没有未并入的 WAL 时，入口才发布新文件。三个文件中间故障、空批次及重跑的持久化行为看 [ZenithSdbLifetimeCheck](../server-source/src/test/java/org/jfzr/data/sdb/ZenithSdbLifetimeCheck.java)。
+- **商城跳过预热**：[CatalogSeedStamp](../server-source/src/main/java/org/jfzr/feature/CatalogSeedStamp.java) 比的是所选文件的相对名、字节数和修改时间，并核对 SQLite 里的目录版本及失效触发器。普通销量变化无需重建，静态价格变化需要；用 [VipLevelSeedProof](../server-source/src/test/java/org/jfzr/feature/VipLevelSeedProof.java) 复查。这个标记不是全量 XML 的正文哈希，更不能代替客户端 SBF4 逐字节回读。
+
 ## 修改前后按这个顺序重跑
 
 先准备两个干净的测试副本。以下是 Linux 或其他兼容 Bash 终端的示例。每个变量都要设为绝对路径。
