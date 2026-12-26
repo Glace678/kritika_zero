@@ -38,6 +38,7 @@ public final class PhaseCCombatAiRegression {
     verifyRoomAttackBudget(false);
     verifyTieredMonsterAi();
     verifyEmptyOwnerActivation();
+    AiRoomDrainRegression.verify();
     verifyMonsterAiSchedulerLifecycle();
     verifyOrderedEvents(false);
     verifyOrderedEvents(true);

@@ -87,20 +87,15 @@ public final class MonsterAiScheduler implements AutoCloseable {
     this.executor = pool;
     this.task =
         pool.scheduleAtFixedRate(
-            this::safeScheduledTick, tickIntervalMs, tickIntervalMs, TimeUnit.MILLISECONDS);
+            () -> safeScheduledTick(pool), tickIntervalMs, tickIntervalMs, TimeUnit.MILLISECONDS);
   }
 
-  public synchronized void stop() {
-    if (!running.compareAndSet(true, false)) {
-      return;
+  public void stop() {
+    ScheduledExecutorService pool;
+    synchronized (this) {
+      running.set(false);
+      pool = detachTimer();
     }
-    ScheduledFuture<?> currentTask = this.task;
-    this.task = null;
-    if (currentTask != null) {
-      currentTask.cancel(false);
-    }
-    ScheduledExecutorService pool = this.executor;
-    this.executor = null;
     if (pool == null) {
       return;
     }
@@ -111,6 +106,27 @@ public final class MonsterAiScheduler implements AutoCloseable {
       Thread.currentThread().interrupt();
       log.warn("[ai] Interrupted while stopping MonsterAiScheduler");
     }
+  }
+
+  // Called only under the scheduler lock. Never wait for a worker while holding it.
+  private ScheduledExecutorService detachTimer() {
+    if (task != null) {
+      task.cancel(false);
+      task = null;
+    }
+    var prior = executor;
+    executor = null;
+    return prior;
+  }
+
+  private synchronized void retireEmptyRoom(ScheduledExecutorService owner) {
+    if (executor != owner || !brains.isEmpty()) {
+      return;
+    }
+    detachTimer();
+    owner.shutdown(); // The last tick retires itself without interrupting an observer.
+    // A registration just before executor was cleared may have seen the old pool.
+    startWhenPopulated();
   }
 
   @Override
@@ -236,7 +252,14 @@ public final class MonsterAiScheduler implements AutoCloseable {
     return event;
   }
 
-  private void safeScheduledTick() {
+  private void safeScheduledTick(ScheduledExecutorService owner) {
+    if (executor != owner) {
+      return;
+    }
+    if (brains.isEmpty()) {
+      retireEmptyRoom(owner);
+      return;
+    }
     try {
       tickOnce(System.currentTimeMillis());
     } catch (RuntimeException failure) {

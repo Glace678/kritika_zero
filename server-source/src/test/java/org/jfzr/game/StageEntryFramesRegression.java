@@ -8,7 +8,8 @@ package org.jfzr.game;
 
 import static org.jfzr.game.StageEntryIndexRegression.check;
 
-import io.netty.channel.DefaultEventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.local.LocalIoHandler;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.internal.ThreadExecutorMap;
 import java.nio.file.Files;
@@ -293,7 +294,7 @@ public final class StageEntryFramesRegression {
 
   private static void onLoop(GameContext context, StageBusinessFrames frames, String label) throws Exception {
     var database = context.database();
-    var events = new DefaultEventLoopGroup(1);
+    var events = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
     var executor = events.next();
     var closed = new CountDownLatch(1);
     long initial = database.statementCacheHits();
@@ -316,6 +317,51 @@ public final class StageEntryFramesRegression {
     }
   }
 
+  private static void verifyOwnedRosterSnapshot(GameContext context) throws Exception {
+    var channel = new EmbeddedChannel();
+    try (var connection = context.database().open()) {
+      var actor = seat(context, channel, 7);
+      actor.currentStage(FIRST);
+      actor.combatSector(SECTOR);
+      var cells = context.stageInfos().preparedInitial(connection, FIRST, SECTOR);
+      var roster = cells.stream().map(org.jfzr.protocol.SdbSectorReader.Pop::npcId).toList();
+      check(roster.size() >= 3, "the real first-stage sector roster is required");
+      actor.baseNpcIds(roster);
+      long owner = org.jfzr.protocol.SdbSectorReader.sectorRowId(connection, FIRST, SECTOR);
+      int ordinal = 2;
+      String expected = roster.get(ordinal);
+      String edited = "CP115_New_Static_Generation";
+      changeFixtureNpc(connection, owner, ordinal, expected, edited);
+      try {
+        int serial = actor.stageRoom().combat().baseSerial(ordinal);
+        var frame = StageBaseRoster.buildPopPacket(ordinal, serial, actor.playerSerial());
+        new GameRolePresentation(context).observeOutgoingActorFrame(actor, frame);
+        String bound = actor.questNpcId(serial);
+        System.out.println("ACTUAL_PUBLISHED_ROSTER expected=" + expected + " observed=" + bound);
+        check(expected.equals(bound), "an emitted ordinal must retain its room's published NPC identity");
+        check(edited.equals(context.quests().npcForPopInfo(FIRST, SECTOR, ordinal)),
+            "independent new static lookup did not see the test edit");
+      } finally {
+        changeFixtureNpc(connection, owner, ordinal, edited, expected);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void changeFixtureNpc(java.sql.Connection connection, long owner, int ordinal,
+      String before, String after) throws Exception {
+    String sql = "UPDATE PopInfo SET NpcId=? WHERE _parent_table='Sector' AND _parent_row_id=?"
+        + " AND CAST(_ordinal AS INTEGER)=? AND NpcId=?";
+    try (var edit = connection.prepareStatement(sql)) {
+      edit.setString(1, after);
+      edit.setString(2, Long.toString(owner));
+      edit.setInt(3, ordinal);
+      edit.setString(4, before);
+      check(edit.executeUpdate() == 1, "only one named row of the isolated fixture may change");
+    }
+  }
+
   private static void noPlayer(StageBusinessFrames frames) {
     var event = select("Event_GoldenToad_2015_01", SECTOR);
     reject(IllegalStateException.class, () -> frames.start(event));
@@ -325,6 +371,10 @@ public final class StageEntryFramesRegression {
     var config = ServerConfig.load();
     List<Location> cells = validate(Path.of(config.databasePath()).toAbsolutePath().normalize());
     try (var context = GameContext.create(config)) {
+      if (args.length == 1 && "--published-roster".equals(args[0])) {
+        verifyOwnedRosterSnapshot(context);
+        return;
+      }
       check(context.stageEntryIndex() == null, "SQL baseline was skipped");
       var frames = new StageBusinessFrames(context);
       var before = contract(frames);

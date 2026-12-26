@@ -29,17 +29,16 @@ final class GameRolePresentation {
     if (inputPacket.opcode() == 63236 && inputPacket.body().length >= 8) {
       int popInfoIndex = CombatHandler.readU32Static(inputPacket.body(), 0);
       int baseNpcSerial = CombatHandler.readU32Static(inputPacket.body(), 4);
-      if (clientSession.baseNpcIds().isEmpty()) {
-        clientSession.baseNpcIds(
-            context.stageInfos().baseNpcs(clientSession.currentStage(), clientSession.combatSector()));
+      var roster = clientSession.baseNpcIds();
+      if (roster.isEmpty()) {
+        roster = context.stageInfos().baseNpcs(clientSession.currentStage(), clientSession.combatSector());
+        clientSession.baseNpcIds(roster);
         clientSession.combatBossSector(
             context.stageInfos().bossSector(clientSession.currentStage(), clientSession.combatSector()));
       }
-
-      clientSession.questNpc(
-          baseNpcSerial,
-          context.quests().npcForPopInfo(
-              clientSession.currentStage(), clientSession.combatSector(), popInfoIndex));
+      // Bind the ordinal in the room's published layout, not a fresh database generation.
+      String identity = popInfoIndex >= 0 && popInfoIndex < roster.size() ? roster.get(popInfoIndex) : null;
+      clientSession.questNpc(baseNpcSerial, identity);
       npcSerial = baseNpcSerial;
     } else if (inputPacket.opcode() == 27988) {
       PacketReader packetReader = new PacketReader(inputPacket.body());
