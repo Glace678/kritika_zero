@@ -9,10 +9,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -47,11 +48,6 @@ public final class OrderedXmlBatch {
         pool.shutdownNow();
         throw failure;
       }
-    } catch (CompletionException failure) {
-      if (failure.getCause() instanceof RuntimeException original) {
-        throw original;
-      }
-      throw failure;
     }
   }
 
@@ -59,22 +55,44 @@ public final class OrderedXmlBatch {
       Consumer<T> consume, int workers, ExecutorService pool) {
     var readers = ThreadLocal.withInitial(newReader);
     int batch = Math.clamp(Math.ceilDiv(sorted.size(), workers * 8), 1, 8);
-    var pending = new ArrayDeque<CompletableFuture<List<T>>>();
+    var pending = new ArrayDeque<Future<List<T>>>();
     for (int first = 0; first < sorted.size(); first += batch) {
       if (pending.size() == workers * 2) {
-        pending.removeFirst().join().forEach(consume);
+        awaitGroup(pending.removeFirst()).forEach(consume);
       }
       var group = sorted.subList(first, Math.min(sorted.size(), first + batch));
-      pending.addLast(CompletableFuture.supplyAsync(() -> parse(group, readers.get()), pool));
+      pending.addLast(pool.submit(() -> parse(group, readers.get())));
     }
     while (!pending.isEmpty()) {
-      pending.removeFirst().join().forEach(consume);
+      awaitGroup(pending.removeFirst()).forEach(consume);
+    }
+  }
+
+  private static <T> List<T> awaitGroup(Future<List<T>> pending) {
+    try {
+      return pending.get();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("Interrupted while loading the catalog", interrupted);
+    } catch (ExecutionException transport) {
+      var failure = transport.getCause();
+      if (failure instanceof RuntimeException original) {
+        throw original;
+      }
+      if (failure instanceof Error fatal) {
+        throw fatal;
+      }
+      throw new IllegalStateException("Catalog reader failed", failure);
     }
   }
 
   private static <T> List<T> parse(List<Path> group, Function<Path, T> reader) {
     var result = new ArrayList<T>(group.size());
     for (Path path : group) {
+      // A reader can release its current file normally after an interrupt. Do not open the next file.
+      if (Thread.currentThread().isInterrupted()) {
+        throw new CancellationException("Catalog batch cancelled");
+      }
       result.add(reader.apply(path));
     }
     return result;

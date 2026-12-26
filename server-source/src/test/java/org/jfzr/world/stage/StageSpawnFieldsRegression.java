@@ -9,10 +9,13 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.stream.IntStream;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.TimeUnit;
+import java.util.List;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.IntStream;
 import org.xml.sax.InputSource;
 
 /** The stage parser must keep the first direct field even if later duplicates are nonempty. */
@@ -20,6 +23,10 @@ public final class StageSpawnFieldsRegression {
   private StageSpawnFieldsRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--batch-exit")) {
+      batchExit(args[1]);
+      return;
+    }
     if (args.length == 2 && args[0].equals("--cancel-after-failure")) {
       cancelSiblings(args[1]);
       return;
@@ -39,6 +46,9 @@ public final class StageSpawnFieldsRegression {
     if (Runtime.getRuntime().availableProcessors() >= 6) {
       cancelSiblings("reader");
       cancelSiblings("consumer");
+      for (var route : List.of("reader-wrapper", "consumer-wrapper", "reader-fatal", "between-files", "owner")) {
+        batchExit(route);
+      }
     }
     nestedSiblings();
     coordinateBoundaries();
@@ -223,6 +233,121 @@ public final class StageSpawnFieldsRegression {
     } finally {
       active.decrementAndGet();
     }
+  }
+
+  private static void batchExit(String route) {
+    require(Runtime.getRuntime().availableProcessors() >= 6, "parallel fixture requires sibling readers");
+    if (route.equals("between-files")) {
+      cancelBetweenFiles();
+    } else if (route.equals("owner")) {
+      interruptOwner();
+    } else {
+      originalFailure(route);
+    }
+    System.out.println("BATCH_EXIT " + route + " exact");
+  }
+
+  private static void originalFailure(String route) {
+    var files = List.of(Path.of("first"), Path.of("second"), Path.of("third"), Path.of("fourth"));
+    var wrapped = new CompletionException("authored failure", new IllegalStateException("inner detail"));
+    var fatal = new AssertionError("authored invariant failed");
+    Throwable expected = wrapped;
+    if (route.equals("reader-fatal")) {
+      expected = fatal;
+    }
+    try {
+      org.jfzr.data.OrderedXmlBatch.visit(files, () -> p -> {
+        if (route.equals("reader-fatal")) {
+          throw fatal;
+        }
+        if (route.equals("reader-wrapper")) {
+          throw wrapped;
+        }
+        return p;
+      }, p -> {
+        throw wrapped;
+      });
+      throw new IllegalStateException("collector accepted a deliberate failure");
+    } catch (RuntimeException | AssertionError raised) {
+      require(raised == expected, "catalog replaced the original " + route);
+    }
+  }
+
+  private static void cancelBetweenFiles() {
+    var entered = new CountDownLatch(1);
+    var interrupted = new AtomicInteger();
+    var reopened = new AtomicInteger();
+    var expected = new IllegalStateException("first file was refused");
+    var files = IntStream.range(0, 240).mapToObj(i -> Path.of(Integer.toString(i))).toList();
+    try {
+      org.jfzr.data.OrderedXmlBatch.read(files, () -> path -> {
+        if (path.toString().equals("0")) {
+          awaitSibling(entered);
+          throw expected;
+        }
+        if (Thread.currentThread().isInterrupted()) {
+          reopened.incrementAndGet();
+          return path;
+        }
+        entered.countDown();
+        try {
+          new CountDownLatch(1).await(450, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException closed) {
+          interrupted.incrementAndGet();
+          Thread.currentThread().interrupt();
+        }
+        return path;
+      });
+      throw new AssertionError("first file was not refused");
+    } catch (IllegalStateException failure) {
+      require(failure == expected, "group replaced the first failure");
+    }
+    require(interrupted.get() > 0, "sibling did not close its current file after interruption");
+    require(reopened.get() == 0, "an interrupted group opened another file");
+  }
+
+  private static void awaitSibling(CountDownLatch entered) {
+    try {
+      require(entered.await(3, TimeUnit.SECONDS), "reader did not start");
+    } catch (InterruptedException failure) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("test caller cancelled", failure);
+    }
+  }
+
+  private static void interruptOwner() {
+    var started = new CountDownLatch(1);
+    var stopped = new AtomicInteger();
+    var outcome = new AtomicReference<Throwable>();
+    var files = List.of(Path.of("one"), Path.of("two"), Path.of("three"), Path.of("four"));
+    var owner = Thread.ofPlatform().start(() -> {
+      try {
+        org.jfzr.data.OrderedXmlBatch.read(files, () -> path -> {
+          started.countDown();
+          try {
+            new CountDownLatch(1).await(500, TimeUnit.MILLISECONDS);
+          } catch (InterruptedException closed) {
+            stopped.incrementAndGet();
+            Thread.currentThread().interrupt();
+          }
+          return path;
+        });
+      } catch (IllegalStateException failure) {
+        if (Thread.currentThread().isInterrupted()) {
+          outcome.set(failure.getCause());
+        }
+      }
+    });
+    awaitSibling(started);
+    owner.interrupt();
+    try {
+      owner.join(4000);
+    } catch (InterruptedException failure) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("test was interrupted", failure);
+    }
+    require(!owner.isAlive() && outcome.get() instanceof InterruptedException && stopped.get() > 0,
+        "interrupted owner silently waited for and published the remaining files");
   }
 
   private static void orderedConsumption() {
