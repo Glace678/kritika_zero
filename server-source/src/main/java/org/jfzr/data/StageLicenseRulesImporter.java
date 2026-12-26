@@ -51,7 +51,7 @@ public final class StageLicenseRulesImporter {
                 + " preserved",
             importedCount);
       } catch (Exception failure) {
-        connection.rollback();
+        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception currentFailure) {
@@ -118,29 +118,38 @@ public final class StageLicenseRulesImporter {
   // independent disk work is parallel; SQL still starts once *all* ordered inputs succeed.
   private static List<Input> checkedInputs(Path root, java.util.Collection<Source> sources)
       throws Exception {
-    var inputs = new ArrayList<Input>(sources.size());
-    int threads = Math.min(4, Math.min(Runtime.getRuntime().availableProcessors(), sources.size()));
-    if (threads < 2 || sources.size() < 4) {
-      var reader = new StampReader();
-      for (Source source : sources) {
-        inputs.add(reader.check(root, source));
-      }
-      return inputs;
+    var ordered = List.copyOf(sources);
+    int workers = Math.min(4, Runtime.getRuntime().availableProcessors());
+    if (workers == 1 || ordered.size() < 4) {
+      return checkGroup(root, ordered, new StampReader());
     }
+    // Submit bounded adjacent groups; only the caller merges them in catalog order.
+    int groupSize = Math.max(1, Math.min(16, (ordered.size() + workers * 8 - 1) / (workers * 8)));
     var readers = ThreadLocal.withInitial(StampReader::new);
-    var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+    var pool = java.util.concurrent.Executors.newFixedThreadPool(workers);
     try {
-      var work = new ArrayList<java.util.concurrent.Future<Input>>(sources.size());
-      for (Source source : sources) {
-        work.add(pool.submit(() -> readers.get().check(root, source)));
+      var work = new ArrayList<java.util.concurrent.Future<List<Input>>>();
+      for (int first = 0; first < ordered.size(); first += groupSize) {
+        var group = ordered.subList(first, Math.min(ordered.size(), first + groupSize));
+        work.add(pool.submit(() -> checkGroup(root, group, readers.get())));
       }
-      for (var pending : work) {
-        inputs.add(awaitLicenseStamp(pending));
+      var inputs = new ArrayList<Input>(ordered.size());
+      for (var group : work) {
+        inputs.addAll(awaitLicenseStamp(group));
       }
       return inputs;
     } finally {
       pool.shutdownNow();
     }
+  }
+
+  private static List<Input> checkGroup(Path root, List<Source> group, StampReader reader)
+      throws Exception {
+    var inputs = new ArrayList<Input>(group.size());
+    for (var source : group) {
+      inputs.add(reader.check(root, source));
+    }
+    return inputs;
   }
 
   private static Selection selectSources(
@@ -190,19 +199,16 @@ public final class StageLicenseRulesImporter {
     Path relativePath = Path.of(relativeName);
     if (relativePath.isAbsolute()) {
       throw new IllegalArgumentException("Absolute static source path: " + relativeName);
-    } else {
-      Path normalizedPath = basePath.resolve(relativePath).normalize();
-      if (!normalizedPath.startsWith(basePath)) {
-        throw new IllegalArgumentException("Static source escapes database root: " + relativeName);
-      } else {
-        Path realPath = normalizedPath.toRealPath();
-        if (realPath.startsWith(basePath) && Files.isRegularFile(realPath)) {
-          return realPath;
-        } else {
-          throw new IllegalArgumentException("Invalid static source file: " + relativeName);
-        }
-      }
     }
+    Path normalizedPath = basePath.resolve(relativePath).normalize();
+    if (!normalizedPath.startsWith(basePath)) {
+      throw new IllegalArgumentException("Static source escapes database root: " + relativeName);
+    }
+    Path realPath = normalizedPath.toRealPath();
+    if (!realPath.startsWith(basePath) || !Files.isRegularFile(realPath)) {
+      throw new IllegalArgumentException("Invalid static source file: " + relativeName);
+    }
+    return realPath;
   }
 
   /** Each worker reads all file bytes using its own digest and bounded buffer. */
@@ -270,10 +276,13 @@ public final class StageLicenseRulesImporter {
     }
   }
 
-  private static Input awaitLicenseStamp(java.util.concurrent.Future<Input> stampFuture)
+  private static List<Input> awaitLicenseStamp(java.util.concurrent.Future<List<Input>> stampFuture)
       throws Exception {
     try {
       return stampFuture.get();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw interrupted;
     } catch (java.util.concurrent.ExecutionException ee) {
       if (ee.getCause() instanceof Exception ex) {
         throw ex;

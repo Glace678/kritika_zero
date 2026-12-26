@@ -140,7 +140,8 @@ public final class ZenithLicenseBoundary {
         "INSERT INTO character_quest VALUES(4,'Q','ACCEPTED')");
     var original = dao.refresh(4);
     check(dao.refresh(4).equals(original), "repeat changed priority or ordering");
-    try (var connection = db.open(); var query = connection.createStatement();
+    try (var connection = db.open();
+        var query = connection.createStatement();
         var rows = query.executeQuery("SELECT difficulty,source FROM character_stage_license"
             + " WHERE character_id=4 AND stage_id='Open' ORDER BY oid")) {
       check(rows.next() && "NORMAL".equals(rows.getString(1)) && "DEFAULT:CURATED".equals(rows.getString(2)),
@@ -221,6 +222,45 @@ public final class ZenithLicenseBoundary {
     System.out.println("P22_LICENSE_DB=" + result.toAbsolutePath());
   }
 
+  private static void checkImportRows(Database db, int count) throws Exception {
+    try (var connection = db.open();
+        var sql = connection.createStatement();
+        var rows = sql.executeQuery("SELECT (SELECT count(*) FROM stage_default_license),"
+            + " (SELECT count(*) FROM gameplay_import_state)")) {
+      check(rows.next() && rows.getInt(1) == count && rows.getInt(2) == count,
+          "default license and import stamp must commit together");
+    }
+  }
+
+  private static void importRollback() throws Exception {
+    Path fixture = Files.createTempDirectory("license-import-rollback-");
+    Path catalog = Files.createDirectories(fixture.resolve("Common/Database"));
+    Files.writeString(catalog.resolve("GeneralInfo.xml"), "<allm><GeneralInfo><DefaultLicenses><item>"
+        + "<StageId value='practice'/><Difficulty value='NORMAL'/></item></DefaultLicenses></GeneralInfo></allm>");
+    try (var db = new Database(fixture.resolve("static.sqlite").toString())) {
+      write(db, "CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY, Id, src_file)",
+          "CREATE TABLE Quest(row_id INTEGER PRIMARY KEY, Id, src_file)",
+          "CREATE TABLE stage_difficulty_rule(stage_id, difficulty, rule_value, source)",
+          "CREATE TABLE quest_stage_license_reward(quest_id, event, stage_id, difficulty, source)",
+          "CREATE TABLE stage_default_license(class_code, stage_id, difficulty, source)",
+          "CREATE TABLE gameplay_import_state(source PRIMARY KEY, stamp)",
+          "CREATE TRIGGER stop_stamp BEFORE INSERT ON gameplay_import_state"
+              + " BEGIN SELECT RAISE(ROLLBACK,'fixture-license-stamp'); END");
+      try {
+        org.jfzr.data.StageLicenseRulesImporter.apply(db, fixture.toString());
+        throw new AssertionError("receipt write should fail");
+      } catch (IllegalStateException failure) {
+        check(failure.getCause().getMessage().contains("fixture-license-stamp"),
+            "the import error must survive a rollback already executed by SQLite: " + failure.getCause());
+      }
+      checkImportRows(db, 0);
+      write(db, "DROP TRIGGER stop_stamp");
+      org.jfzr.data.StageLicenseRulesImporter.apply(db, fixture.toString());
+      org.jfzr.data.StageLicenseRulesImporter.apply(db, fixture.toString());
+      checkImportRows(db, 1);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length == 3 && "--static-xml-fixture".equals(args[0])) {
       importFixture(Path.of(args[1]), Path.of(args[2]));
@@ -229,6 +269,7 @@ public final class ZenithLicenseBoundary {
     check(args.length == 0, "does not accept a database path");
     isolated(false);
     isolated(true);
+    importRollback();
     System.out.println("ZENITH_LICENSE_BOUNDARY plain=1 netty=1");
   }
 }
