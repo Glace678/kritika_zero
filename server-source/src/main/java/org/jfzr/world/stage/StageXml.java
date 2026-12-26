@@ -68,10 +68,10 @@ final class StageXml {
   }
 
   static List<StageNode> children(StageNode parent, String tag) {
-    var items = new ArrayList<StageNode>();
-    if (parent == null) {
-      return items;
+    if (parent == null || parent.first == null) {
+      return List.of();
     }
+    var items = new ArrayList<StageNode>();
     for (var child = parent.first; child != null; child = child.next) {
       if (tag == null || tag.equals(child.tag)) {
         items.add(child);
@@ -160,11 +160,22 @@ final class StageXml {
     if (!text.startsWith("(") || !text.endsWith(")")) {
       throw new IllegalArgumentException("Malformed stage vector: " + text);
     }
-    String[] parts = text.substring(1, text.length() - 1).split(",", -1);
-    double[] values = new double[parts.length];
-    for (int index = 0; index < parts.length; index++) {
-      values[index] = decimal(parts[index].strip());
+    int end = text.length() - 1;
+    int count = 1;
+    for (int offset = 1; offset < end; offset++) {
+      if (text.charAt(offset) == ',') {
+        count++;
+      }
     }
+    // Parse the original slices, including empty components, without a copy of the whole tuple.
+    double[] values = new double[count];
+    int start = 1;
+    for (int index = 0; index < count - 1; index++) {
+      int comma = text.indexOf(',', start);
+      values[index] = decimal(text.substring(start, comma).strip());
+      start = comma + 1;
+    }
+    values[count - 1] = decimal(text.substring(start, end).strip());
     return values;
   }
 

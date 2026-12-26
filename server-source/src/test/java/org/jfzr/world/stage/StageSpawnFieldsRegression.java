@@ -20,6 +20,7 @@ public final class StageSpawnFieldsRegression {
   static void run() throws Exception {
     formatBoundaries();
     nestedSiblings();
+    coordinateBoundaries();
     String fields = "<Position value='  (1,2)  '/><Direction value='(0,0,1)'/><NpcId value='One'/>";
     var simple = StageSpawnFields.read(xml(fields));
     require(!simple.duplicateGeometry() && simple.position().equals("(1,2)")
@@ -38,6 +39,21 @@ public final class StageSpawnFieldsRegression {
       require(expected.getMessage().equals("Missing or blank Position"), "specific rejection");
     }
   }
+  private static void coordinateBoundaries() {
+    double[] values = StageXml.components("(-0.0, 1e-2 ,+7.5,0x1.0p1)");
+    require(values.length == 4 && Double.doubleToRawLongBits(values[0]) == Long.MIN_VALUE,
+        "lost negative zero or tuple length");
+    require(values[1] == 0.01 && values[2] == 7.5 && values[3] == 2, "changed a valid number");
+    for (String invalid : new String[]{"()", "(1,)", "(,2)", "(1,,2)", "(NaN,0)", "(1e99,0)", "1,2"}) {
+      try {
+        StageXml.components(invalid);
+        throw new AssertionError("accepted an invalid coordinate: " + invalid);
+      } catch (IllegalArgumentException expected) {
+        require(expected.getMessage() != null, "missing rejection reason");
+      }
+    }
+  }
+
   private static void nestedSiblings() throws Exception {
     var root = xml("<area><a/><b><n/><m/></b><c/></area><empty/><next><leaf/></next>");
     var area = root.first;

@@ -72,19 +72,21 @@ final class StageGraphReader {
     for (var rule : rows(stage, "FailConditions")) {
       String type = required(rule, "Type");
       switch (type) {
-        case "NPC_DIE" -> {
-          for (var pair : rows(rule, "Params")) {
-            if ("Npc".equals(field(pair, "key"))) {
-              defended.put(required(pair, "value"), Integer.parseInt(required(rule, "Count")));
-            }
-          }
-        }
+        case "NPC_DIE" -> addDefendedNpcs(rule, defended);
         case "PLAYER_DIE" -> deaths = Integer.parseInt(required(rule, "Count"));
         case "SECTOR_TIME" -> readDeadlines(rule, deadlines);
         default -> throw new IllegalArgumentException("Unknown stage failure condition: " + type);
       }
     }
     return new Failures(deaths, defended, deadlines);
+  }
+
+  private static void addDefendedNpcs(StageNode rule, Map<String, Integer> defended) {
+    for (var pair : rows(rule, "Params")) {
+      if ("Npc".equals(field(pair, "key"))) {
+        defended.put(required(pair, "value"), Integer.parseInt(required(rule, "Count")));
+      }
+    }
   }
 
   private static void readDeadlines(StageNode rule, Map<String, Long> deadlines) {

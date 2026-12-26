@@ -20,7 +20,9 @@ public final class StageCatalogColdWitness {
         ? java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.ThreadMXBean.class)
         : null;
     long before = allocator == null ? 0 : allocator.getTotalThreadAllocatedBytes();
+    long started = System.nanoTime();
     WaveSpawner.bindResourceRoot(args[0]);
+    long catalogNanos = System.nanoTime() - started;
     var view = WaveSpawner.view();
     if (allocator != null) {
       long after = allocator.getTotalThreadAllocatedBytes();
@@ -28,6 +30,7 @@ public final class StageCatalogColdWitness {
         throw new IllegalStateException("Cannot measure this JVM allocation counter");
       }
       System.out.println("stage_catalog_total_allocated_bytes=" + (after - before));
+      System.out.println("stage_catalog_ready_ns=" + catalogNanos);
     }
     var folder = Path.of(args[2]);
     manifests(folder, view.catalog());
