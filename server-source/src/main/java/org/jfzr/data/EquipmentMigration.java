@@ -197,7 +197,7 @@ public final class EquipmentMigration {
     xml.setProperty("javax.xml.stream.isSupportingExternalEntities", false);
     String upsert = "INSERT INTO equipment_level_status(level,status_key,factor,source)"
         + " VALUES(?,?,?,'ItemStatusByLevel.xml') ON CONFLICT(level,status_key)"
-        + " DO UPDATE SET factor=excluded.factor,source=excluded.source";
+        + " DO UPDATE SET factor=excluded.factor WHERE equipment_level_status.source=excluded.source";
     try (var input = new ByteArrayInputStream(document);
         var insert = connection.prepareStatement(upsert)) {
       XMLStreamReader reader = xml.createXMLStreamReader(input);
@@ -236,6 +236,9 @@ public final class EquipmentMigration {
         insert.setString(2, status);
         // Every signed 32-bit integer has an exact double representation; do not truncate fractions.
         double factor = "int".equals(type) ? Integer.parseInt(value) : Double.parseDouble(value);
+        if (!Double.isFinite(factor)) {
+          throw new javax.xml.stream.XMLStreamException("Non-finite equipment factor for " + status);
+        }
         insert.setDouble(3, factor);
         insert.addBatch();
         count++;

@@ -160,6 +160,45 @@ public final class ZenithEquipmentProjectionCheck {
     expect(read(db, origin + "status_key='Attack' AND factor=9") == 1, "ordinary repeat failed");
   }
 
+  private static void verifyReloadedFactor(Database database, Path resources, String mode) throws Exception {
+    Path source = Files.createDirectories(resources.resolve("Common/Database")).resolve("ItemStatusByLevel.xml");
+    Files.writeString(source, factorXml("7", true));
+    EquipmentMigration.apply(database, resources.toString());
+    String stat = "SELECT count(*) FROM equipment_level_status WHERE level=1 AND ";
+    if (mode.equals("override")) {
+      execute(database, "UPDATE equipment_level_status SET factor=42,source='local-tuning' WHERE status_key='Attack'");
+      Files.writeString(source, factorXml("9", false).replace("value='100'", "value='103'"));
+      EquipmentMigration.apply(database, resources.toString());
+      expect(read(database, stat + "status_key='Attack' AND factor=42 AND source='local-tuning'") == 1,
+          "reimport replaced a locally maintained override at the same level and status key");
+      expect(read(database, stat + "status_key='Defense' AND factor=103") == 1, "valid update was lost");
+      expect(read(database, stat + "status_key='Retired'") == 0, "retired imported row survived");
+      return;
+    }
+    expect(mode.equals("finite"), "expected override or finite");
+    String originalReceipt = levelFactorReceipt(database);
+    for (String number : new String[] {"Infinity", "-Infinity", "1e999"}) {
+      Files.writeString(source, factorXml(number, false));
+      expectFactorParseFailure(database, resources);
+      expect(read(database, stat + "status_key='Attack' AND factor=7") == 1,
+          "invalid reimport changed a valid factor");
+      expect(originalReceipt.equals(levelFactorReceipt(database)),
+          "invalid reimport changed the previous source receipt");
+    }
+    Files.writeString(source, factorXml("9.25", false));
+    EquipmentMigration.apply(database, resources.toString());
+    expect(read(database, stat + "status_key='Attack' AND factor=9.25") == 1, "a valid retry failed");
+  }
+
+  private static String levelFactorReceipt(Database database) throws SQLException {
+    try (var connection = database.open();
+        var statement = connection.createStatement();
+        var row = statement.executeQuery("SELECT value FROM equipment_meta WHERE key='level-factor-source'")) {
+      expect(row.next(), "original source receipt missing");
+      return row.getString(1);
+    }
+  }
+
   private static void expectFactorParseFailure(Database db, Path resources) {
     try {
       EquipmentMigration.apply(db, resources.toString());
@@ -189,6 +228,14 @@ public final class ZenithEquipmentProjectionCheck {
       stockLevelFactors(Path.of(args[1]), Path.of(args[2]));
       return;
     }
+    if (args.length == 3 && args[0].equals("--factor-reload")) {
+      Path only = Files.createDirectory(Path.of(args[1]));
+      try (var database = new Database(only.resolve("private.sqlite").toString())) {
+        verifyReloadedFactor(database, only.resolve("resources"), args[2]);
+      }
+      System.out.println("FACTOR_RELOAD " + args[2] + " passed");
+      return;
+    }
     expect(args.length == 1, "expected dedicated workspace");
     var work = Files.createTempDirectory(Path.of(args[0]), "projection-");
     var resources = Files.createDirectory(work.resolve("resources"));
@@ -207,7 +254,13 @@ public final class ZenithEquipmentProjectionCheck {
     try (var db = new Database(work.resolve("level-factors.db").toString())) {
       levelSources(db, resources);
     }
-    System.out.println("level factors: same-size/same-time reload; retired row pruned; rollback; custom preserved");
+    for (String mode : new String[] {"override", "finite"}) {
+      try (var database = new Database(work.resolve("checked-" + mode + ".db").toString())) {
+        verifyReloadedFactor(database, work.resolve(mode), mode);
+      }
+    }
+    System.out.println("level factors: same-size/same-time reload; retired row pruned;"
+        + " rollback; custom preserved");
     System.out.println("projection: 2 keyed schemas; 2 transaction failures; 2 slot upgrades;"
         + " partial x3; indexes 2/4 -> 4/4");
   }
