@@ -37,6 +37,7 @@ public final class PhaseCCombatAiRegression {
     }
     verifyRoomAttackBudget(false);
     verifyTieredMonsterAi();
+    verifyEmptyOwnerActivation();
     verifyMonsterAiSchedulerLifecycle();
     verifyOrderedEvents(false);
     verifyOrderedEvents(true);
@@ -69,20 +70,8 @@ public final class PhaseCCombatAiRegression {
         room.register(new MonsterAiBrain(900 + index, tier, 0, 0, 1000, 0));
       }
       for (int step = 1; step <= 900; step++) {
-        for (var event : room.tickOnce(step * 100L)) {
-          if (event.toState() == MonsterAiBrain.State.TELEGRAPH) {
-            reached.add(event.serial());
-            telegraphs++;
-          }
-        }
-        int active = 0;
-        for (var actor : room.allBrains()) {
-          switch (actor.state()) {
-            case TELEGRAPH, ATTACK, COMBO -> active++;
-            default -> { }
-          }
-        }
-        peak = Math.max(peak, active);
+        telegraphs += countWindups(room.tickOnce(step * 100L), reached);
+        peak = Math.max(peak, attackingActors(room));
       }
     }
     check(reached.size() == 12 && telegraphs >= 50, "all twelve receive windows in a long encounter");
@@ -90,6 +79,28 @@ public final class PhaseCCombatAiRegression {
     check(badSampleKilled == prior && deadStayedDead != prior, "invalid HP and terminal state");
     System.out.println("AI_BUDGET actors=" + reached.size() + " windups=" + telegraphs
         + " peak=" + peak + " badHpKilled=" + badSampleKilled + " deadStayedDead=" + deadStayedDead);
+  }
+
+  private static int countWindups(List<MonsterAiBrain.AiEvent> events, java.util.Set<Integer> reached) {
+    int count = 0;
+    for (var event : events) {
+      if (event.toState() == MonsterAiBrain.State.TELEGRAPH) {
+        reached.add(event.serial());
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private static int attackingActors(MonsterAiScheduler room) {
+    int count = 0;
+    for (var actor : room.allBrains()) {
+      count += switch (actor.state()) {
+        case TELEGRAPH, ATTACK, COMBO -> 1;
+        default -> 0;
+      };
+    }
+    return count;
   }
 
   private static void verifyTieredMonsterAi() {
@@ -135,6 +146,43 @@ public final class PhaseCCombatAiRegression {
         "boss phase 3 enrage");
   }
 
+  private static void verifyEmptyOwnerActivation() throws Exception {
+    var firstLiveTick = new java.util.concurrent.CountDownLatch(1);
+    var knownThreads = aiWorkers();
+    try (var scheduler = new MonsterAiScheduler(20, 1, () -> {
+      firstLiveTick.countDown();
+      return new MonsterAiScheduler.TargetSnapshot(7, 90, 0, true);
+    }, null, null)) {
+      scheduler.start();
+      scheduler.start();
+      check(scheduler.isRunning(), "empty scheduler still advertises enabled state");
+      var extra = aiWorkers();
+      extra.removeAll(knownThreads);
+      System.out.println("Empty AI scheduler workers created: " + extra.size());
+      check(extra.isEmpty(), "an empty AI room must not create a polling worker");
+      scheduler.register(new MonsterAiBrain(742, MonsterAiBrain.Tier.ELITE, 0, 0, 300, 0));
+      boolean active = firstLiveTick.await(3, java.util.concurrent.TimeUnit.SECONDS);
+      check(active, "first real NPC must arm ordinary ticks");
+      var live = aiWorkers();
+      live.removeAll(knownThreads);
+      check(live.size() == 1, "only one AI worker was armed for the first NPC");
+      scheduler.stop();
+      check(!scheduler.isRunning(), "stopped room disabled");
+      live.retainAll(aiWorkers());
+      check(live.isEmpty(), "the previously armed ordinary worker must terminate");
+    }
+  }
+
+  private static java.util.Set<Long> aiWorkers() {
+    var live = new java.util.HashSet<Long>();
+    for (Thread thread : Thread.getAllStackTraces().keySet()) {
+      if (thread.getName().startsWith("jfzr-monster-ai-")) {
+        live.add(thread.threadId());
+      }
+    }
+    return live;
+  }
+
   private static void verifyMonsterAiSchedulerLifecycle() throws Exception {
     List<Packet> emitted = new ArrayList<>();
     AtomicReference<MonsterAiScheduler.TargetSnapshot> target =
@@ -146,9 +194,9 @@ public final class PhaseCCombatAiRegression {
       scheduler.register(mob);
       List<MonsterAiBrain.AiEvent> events = scheduler.tickOnce(100);
       check(!events.isEmpty() && !emitted.isEmpty(), "scheduler emits 0x66DC on transition");
-      Packet p = emitted.get(0);
-      check(p.opcode() == P12ConditionalS2cCodec.OP_ACTION_SYNC, "scheduler packet opcode 0x66DC");
-      check(P12ConditionalS2cCodec.decodeActionSync(p.opcode(), p.body()).serial() == 201,
+      Packet announced = emitted.get(0);
+      check(announced.opcode() == P12ConditionalS2cCodec.OP_ACTION_SYNC, "scheduler packet opcode 0x66DC");
+      check(P12ConditionalS2cCodec.decodeActionSync(announced.opcode(), announced.body()).serial() == 201,
           "scheduler 0x66DC round-trip serial");
       scheduler.start();
       check(scheduler.isRunning(), "scheduler running");
@@ -169,14 +217,15 @@ public final class PhaseCCombatAiRegression {
         () -> new MonsterAiScheduler.TargetSnapshot(20, 80, 0, true),
         transition -> {
           events.add(transition.toState().name());
-          if (events.size() == 1) {
-            entered.countDown();
-            if (concurrent) {
-              await(release);
-            } else {
-              schedulerRef.get().applyDamage(411, 1000, 1001);
-            }
+          if (events.size() != 1) {
+            return;
           }
+          entered.countDown();
+          if (concurrent) {
+            await(release);
+            return;
+          }
+          schedulerRef.get().applyDamage(411, 1000, 1001);
         },
         packet -> {
           var decoded = P12ConditionalS2cCodec.decodeActionSync(packet.opcode(), packet.body());
@@ -186,14 +235,7 @@ public final class PhaseCCombatAiRegression {
       schedulerRef.set(scheduler);
       scheduler.register(new MonsterAiBrain(411, MonsterAiBrain.Tier.NORMAL, 0, 0, 300, 0));
       if (concurrent) {
-        var tick = java.util.concurrent.CompletableFuture.runAsync(() -> scheduler.tickOnce(1000));
-        try {
-          await(entered);
-          scheduler.applyDamage(411, 1000, 1001);
-        } finally {
-          release.countDown();
-        }
-        tick.get(4, java.util.concurrent.TimeUnit.SECONDS);
+        completeConcurrentHit(scheduler, entered, release);
       } else {
         scheduler.tickOnce(1000);
       }
@@ -202,6 +244,19 @@ public final class PhaseCCombatAiRegression {
     check(events.size() == 2 && !"DEAD".equals(events.getFirst()) && "DEAD".equals(events.getLast()),
         "two real distinct transitions");
     check(wire.equals(events) && ordinals.equals(List.of(1, 2)), "wire snapshots follow event order");
+  }
+
+  private static void completeConcurrentHit(MonsterAiScheduler scheduler,
+      java.util.concurrent.CountDownLatch entered,
+      java.util.concurrent.CountDownLatch release) throws Exception {
+    var tick = java.util.concurrent.CompletableFuture.runAsync(() -> scheduler.tickOnce(1000));
+    try {
+      await(entered);
+      scheduler.applyDamage(411, 1000, 1001);
+    } finally {
+      release.countDown();
+    }
+    tick.get(4, java.util.concurrent.TimeUnit.SECONDS);
   }
 
   private static void verifyUnavailableObserver() {

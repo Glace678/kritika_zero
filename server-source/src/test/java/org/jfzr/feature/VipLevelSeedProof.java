@@ -60,11 +60,52 @@ public final class VipLevelSeedProof {
           + "AFTER DELETE ON ItemInfo BEGIN SELECT 1; END");
       require(!CatalogSeedStamp.matches(db, "fixture-source"), "similar trigger substituted for a missing one");
       CatalogSeedStamp.installInvalidators(db);
+      confirmRenamedTableRepair(db, sql);
+      confirmMixedCaseMarker(db, sql);
       sql.execute("UPDATE cash_product SET sold_count=1 WHERE id=1");
       require(CatalogSeedStamp.matches(db, "fixture-source"), "an ordinary sale invalidated static data");
       sql.execute("UPDATE cash_product SET price_point=11 WHERE id=1");
       require(!CatalogSeedStamp.matches(db, "fixture-source"), "a changed catalog price kept a stale marker");
     }
+  }
+
+  private static void confirmRenamedTableRepair(Connection db, java.sql.Statement sql) throws Exception {
+    sql.execute("ALTER TABLE ItemInfo RENAME TO PreviousItemInfo");
+    sql.execute("CREATE TABLE ItemInfo(id INTEGER)");
+    require(!CatalogSeedStamp.matches(db, "fixture-source"),
+        "renamed table retained all three reserved trigger names");
+    CatalogSeedStamp.installInvalidators(db);
+    require(CatalogSeedStamp.matches(db, "fixture-source"), "rebuilt table did not regain its invalidators");
+    sql.execute("INSERT INTO PreviousItemInfo VALUES(4)");
+    require(CatalogSeedStamp.matches(db, "fixture-source"),
+        "a retired table invalidated the live product catalog");
+    sql.execute("INSERT INTO ItemInfo VALUES(7)");
+    require(!CatalogSeedStamp.matches(db, "fixture-source"), "new item did not invalidate the rebuilt catalog");
+    try (var custom = sql.executeQuery("SELECT count(*) FROM sqlite_master "
+        + "WHERE type='trigger' AND name='feature_seed_invalidate_iteminfo_delete_copy'")) {
+      require(custom.next() && custom.getInt(1) == 1, "an unrelated similarly named trigger was lost");
+    }
+    CatalogSeedStamp.store(db, "fixture-source");
+    System.out.println("PASS ordinary SQLite table rename: "
+        + "moved guards rejected and rebound, custom trigger kept");
+  }
+
+  private static void confirmMixedCaseMarker(Connection db, java.sql.Statement sql) throws Exception {
+    String name = "feature_seed_invalidate_iteminfo_delete";
+    String restored;
+    try (var row = sql.executeQuery("SELECT sql FROM sqlite_master WHERE name='" + name + "'")) {
+      require(row.next(), "missing canonical item-delete guard");
+      restored = row.getString(1).replace(name, name.toUpperCase(java.util.Locale.ROOT));
+    }
+    sql.execute("DROP TRIGGER " + name);
+    sql.execute(restored);
+    require(CatalogSeedStamp.matches(db, "fixture-source"),
+        "SQLite identifier case invalidated a healthy guard");
+    CatalogSeedStamp.installInvalidators(db);
+    sql.execute("DELETE FROM ItemInfo");
+    require(!CatalogSeedStamp.matches(db, "fixture-source"), "case-folded live delete guard did not fire");
+    CatalogSeedStamp.store(db, "fixture-source");
+    System.out.println("PASS mixed-case owned trigger still belongs to the live SQLite table");
   }
 
   public static void main(String[] args) throws Exception {

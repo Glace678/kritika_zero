@@ -74,7 +74,12 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   public synchronized void start() {
-    if (!running.compareAndSet(false, true)) {
+    running.set(true);
+    startWhenPopulated();
+  }
+
+  private synchronized void startWhenPopulated() {
+    if (!running.get() || executor != null || brains.isEmpty()) {
       return;
     }
     ScheduledExecutorService pool =
@@ -124,6 +129,9 @@ public final class MonsterAiScheduler implements AutoCloseable {
     var previous = brains.put(brain.serial(), brain);
     if (previous != null && previous != brain) {
       freeWindup(previous);
+    }
+    if (running.get() && executor == null) {
+      startWhenPopulated();
     }
   }
 

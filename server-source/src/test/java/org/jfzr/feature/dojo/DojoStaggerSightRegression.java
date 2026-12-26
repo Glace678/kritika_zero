@@ -4,15 +4,80 @@
 // 【安全修改指南】固定中高等级正反对照，不用改位置、时间或直接写入怪物状态。
 package org.jfzr.feature.dojo;
 
+import java.io.BufferedReader;
+import java.io.StringReader;
+import java.lang.reflect.InvocationTargetException;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
 public final class DojoStaggerSightRegression {
   private DojoStaggerSightRegression() {}
 
   static void verify(StockNpcDecisionBook book) throws Exception {
+    checkExpiredInput(book);
     var actor = book.find("GoblinInfantry", null);
     for (int level : new int[] {40, 70}) {
       exercise(actor, level, false);
       exercise(actor, level, true);
     }
+  }
+
+  private static void checkExpiredInput(StockNpcDecisionBook book) throws Exception {
+    var dispatch = ClockedSparring.class.getDeclaredMethod("dispatch", String.class);
+    var field = ClockedSparring.class.getDeclaredField("owner");
+    dispatch.setAccessible(true);
+    field.setAccessible(true);
+    var release = new CountDownLatch(1);
+    try (var host = new ClockedSparring(book); var input = releaseAfterFirstInput(release)) {
+      dispatch.invoke(host, "lesson 40 authored-practice solo");
+      var owner = (ScheduledThreadPoolExecutor) field.get(host);
+      var occupied = new CountDownLatch(1);
+      var barrier = owner.submit(() -> {
+        occupied.countDown();
+        return release.await(20, TimeUnit.SECONDS);
+      });
+      require(occupied.await(5, TimeUnit.SECONDS), "practice owner did not reach its barrier");
+      boolean servedNext = serveThroughTimeout(host, input);
+      release.countDown();
+      require(barrier.get(5, TimeUnit.SECONDS), "practice owner did not resume");
+      var state = (Map<?, ?>) dispatch.invoke(host, "state");
+      System.out.println("Practice timeout: stdin_continued=" + servedNext + " wall=" + state.get("wall"));
+      require(servedNext && Boolean.FALSE.equals(state.get("wall")), "expired input must not reach its room");
+    } finally {
+      release.countDown();
+    }
+  }
+
+  private static boolean serveThroughTimeout(ClockedSparring host, BufferedReader input) throws Exception {
+    var serve = ClockedSparring.class.getDeclaredMethod("serve", BufferedReader.class);
+    serve.setAccessible(true);
+    try {
+      serve.invoke(host, input);
+      return true;
+    } catch (InvocationTargetException failure) {
+      if (failure.getCause() instanceof TimeoutException) {
+        return false;
+      }
+      throw failure;
+    }
+  }
+
+  private static BufferedReader releaseAfterFirstInput(CountDownLatch release) {
+    return new BufferedReader(new StringReader("wall on\nstate\nquit\n")) {
+      private boolean sawFirst;
+
+      @Override
+      public String readLine() throws java.io.IOException {
+        if (sawFirst) {
+          release.countDown();
+        }
+        sawFirst = true;
+        return super.readLine();
+      }
+    };
   }
 
   private static void exercise(StockNpcDecisionBook.Actor actor, int level, boolean occluded) {

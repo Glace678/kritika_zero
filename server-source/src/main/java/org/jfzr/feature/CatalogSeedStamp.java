@@ -13,12 +13,15 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.HashMap;
+import java.util.Map;
 
 final class CatalogSeedStamp {
   private CatalogSeedStamp() {}
@@ -29,7 +32,7 @@ final class CatalogSeedStamp {
   private static final List<String> TABLES =
       List.of("ItemInfo", "CashOptionTable", "cash_product", "cash_shop_category");
   private static final List<String> VERBS = List.of("INSERT", "UPDATE", "DELETE");
-  private static final List<String> REQUIRED_TRIGGERS = requiredTriggerNames();
+  private static final Map<String, String> REQUIRED_TRIGGERS = expectedOwners();
   private static final String TRIGGER_SLOTS =
       String.join(",", java.util.Collections.nCopies(REQUIRED_TRIGGERS.size(), "?"));
   // sold_count is intentionally excluded: sales do not change any seeded catalog field.
@@ -126,44 +129,48 @@ final class CatalogSeedStamp {
     digest.update(utf8);
   }
 
-  private static List<String> requiredTriggerNames() {
-    var names = new ArrayList<String>();
+  private static Map<String, String> expectedOwners() {
+    var owners = new HashMap<String, String>();
     for (String table : TABLES) {
       for (String verb : VERBS) {
-        names.add(trigger(table, verb));
+        owners.put(trigger(table, verb), table.toLowerCase(Locale.ROOT));
       }
     }
-    return List.copyOf(names);
+    return Map.copyOf(owners);
   }
 
-  private static boolean triggersPresent(Connection connection) throws Exception {
-    String sql = "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN (" + TRIGGER_SLOTS + ")";
+  private static Map<String, String> actualOwners(Connection connection) throws SQLException {
+    var owners = new HashMap<String, String>();
+    String sql = "SELECT lower(name), lower(tbl_name) FROM sqlite_master"
+        + " WHERE type='trigger' AND lower(name) IN (" + TRIGGER_SLOTS + ")";
     try (var query = connection.prepareStatement(sql)) {
-      for (int i = 0; i < REQUIRED_TRIGGERS.size(); i++) {
-        query.setString(i + 1, REQUIRED_TRIGGERS.get(i));
+      int position = 1;
+      for (String name : REQUIRED_TRIGGERS.keySet()) {
+        query.setString(position++, name);
       }
-      try (var row = query.executeQuery()) {
-        return row.next() && row.getInt(1) == REQUIRED_TRIGGERS.size();
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          owners.put(rows.getString(1), rows.getString(2));
+        }
       }
     }
+    return owners;
   }
 
   static boolean matches(Connection connection, String source) throws Exception {
-    try (var findFeatureState =
-        connection.prepareStatement("SELECT v FROM feature_state WHERE k=?")) {
-      if (!VERSION.equals(read(findFeatureState, MARKER))
-          || !source.equals(read(findFeatureState, SOURCES))) {
-        return false;
+    String sql = "SELECT count(*) FROM feature_state WHERE (k=? AND v=?) OR (k=? AND v=?)";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setString(1, MARKER);
+      query.setString(2, VERSION);
+      query.setString(3, SOURCES);
+      query.setString(4, source);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next() || rows.getInt(1) != 2) {
+          return false;
+        }
       }
     }
-    return triggersPresent(connection);
-  }
-
-  private static String read(PreparedStatement query, String key) throws Exception {
-    query.setString(1, key);
-    try (var rows = query.executeQuery()) {
-      return rows.next() ? rows.getString(1) : null;
-    }
+    return REQUIRED_TRIGGERS.equals(actualOwners(connection));
   }
 
   private static String trigger(String table, String verb) {
@@ -174,31 +181,34 @@ final class CatalogSeedStamp {
   }
 
   static void installInvalidators(Connection connection) throws Exception {
+    var installed = actualOwners(connection);
     try (var statement = connection.createStatement()) {
       for (String table : TABLES) {
         for (String verb : VERBS) {
-          String operation =
-              table.equals("cash_product") && verb.equals("UPDATE")
-                  ? "UPDATE OF " + CATALOG_COLUMNS
-                  : verb;
-          // Only constant SQL identifiers are interpolated. The marker is written after seeding.
-          statement.execute(
-              "CREATE TRIGGER IF NOT EXISTS "
-                  + trigger(table, verb)
-                  + " AFTER "
-                  + operation
-                  + " ON "
-                  + table
-                  + " WHEN EXISTS(SELECT 1 FROM feature_state WHERE k='"
-                  + MARKER
-                  + "') BEGIN DELETE FROM feature_state WHERE k IN ('"
-                  + MARKER
-                  + "','"
-                  + SOURCES
-                  + "'); END");
+          installGuard(statement, installed, table, verb);
         }
       }
     }
+  }
+
+  private static void installGuard(Statement statement, Map<String, String> installed,
+      String table, String verb) throws SQLException {
+    String name = trigger(table, verb);
+    String prior = installed.get(name);
+    if (table.equalsIgnoreCase(prior)) {
+      return;
+    }
+    // SQLite moves named triggers with a renamed table. Repair only this owned name.
+    if (prior != null) {
+      statement.execute("DROP TRIGGER " + name);
+    }
+    String operation = verb;
+    if (table.equals("cash_product") && verb.equals("UPDATE")) {
+      operation = "UPDATE OF " + CATALOG_COLUMNS;
+    }
+    statement.execute("CREATE TRIGGER " + name + " AFTER " + operation + " ON " + table
+        + " WHEN EXISTS(SELECT 1 FROM feature_state WHERE k='" + MARKER
+        + "') BEGIN DELETE FROM feature_state WHERE k IN ('" + MARKER + "','" + SOURCES + "'); END");
   }
 
   static void clear(Connection connection) throws Exception {

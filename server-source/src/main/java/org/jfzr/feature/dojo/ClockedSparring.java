@@ -15,6 +15,8 @@ import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.admin.AdminSupport;
 
 public final class ClockedSparring implements AutoCloseable {
@@ -127,9 +129,27 @@ public final class ClockedSparring implements AutoCloseable {
   }
 
   private Object dispatch(String line) throws Exception {
-    var future = owner.submit(() -> onOwner(line.trim().split("\\s+")));
+    var queued = new AtomicBoolean(true);
+    var words = line.trim().split("\\s+");
+    var future = owner.submit(() -> {
+      if (!queued.getAndSet(false)) {
+        throw new TimeoutException("practice command expired before it started");
+      }
+      return onOwner(words);
+    });
     try {
       return future.get(3, TimeUnit.SECONDS);
+    } catch (TimeoutException elapsed) {
+      if (queued.getAndSet(false)) {
+        future.cancel(false);
+        throw new TimeoutException("practice command expired before it started");
+      }
+      throw new TimeoutException("practice command already started; check its state before retrying");
+    } catch (InterruptedException stopped) {
+      if (queued.getAndSet(false)) {
+        future.cancel(false);
+      }
+      throw stopped;
     } catch (ExecutionException failure) {
       if (failure.getCause() instanceof Exception cause) {
         throw cause;
@@ -149,6 +169,8 @@ public final class ClockedSparring implements AutoCloseable {
       try {
         Object response = dispatch(line);
         System.out.println(AdminSupport.json(Map.of("ok", true, "value", response)));
+      } catch (TimeoutException busy) {
+        System.out.println(AdminSupport.json(Map.of("ok", false, "retryable", true, "error", busy.getMessage())));
       } catch (IllegalArgumentException | IllegalStateException | SQLException problem) {
         System.out.println(AdminSupport.json(Map.of("ok", false, "error", problem.getMessage())));
       }
