@@ -45,12 +45,16 @@ final class FeatureCommandRouter {
     }
     index.register(Scope.VANILLA, "character.mail", Preparation.POSITION,
         (h, s, p) -> MailInboxSync.onPacket(h.ctx, s, p), 0xf150);
-    index.positioned("town.travel", (h, s, p) -> TownTravelSync.onPacket(h.ctx, s, p), OP_TOWN_TRAVEL_EE28, OP_TOWN_TRAVEL_E760);
+    index.positioned("town.travel", (h, s, p) -> TownTravelSync.onPacket(h.ctx, s, p),
+        OP_TOWN_TRAVEL_EE28, OP_TOWN_TRAVEL_E760);
     index.positioned("town.service", FeatureCommandRouter::serviceRequest, OP_TOWN_SERVICE);
     index.positioned("social.guild", (h, s, p) -> h.guild.handle(s, p.opcode(), p.body()),
         GuildCodec.REQUESTS.stream().mapToInt(Integer::intValue).toArray());
     index.game("feature.request", (h, s, p) -> h.features.onUplink(s, p),
-        OP_FEATURE_REQUEST_3F91, OP_FEATURE_REQUEST_5BE6, OP_FEATURE_REQUEST_6309, OP_FEATURE_REQUEST_7D77, OP_FEATURE_REQUEST_9587, OP_FEATURE_REQUEST_9BE5, OP_FEATURE_REQUEST_B9DC, OP_FEATURE_REQUEST_C1A1, OP_FEATURE_REQUEST_C30D, OP_FEATURE_REQUEST_44AF, OP_FEATURE_REQUEST_ECB5);
+        OP_FEATURE_REQUEST_3F91, OP_FEATURE_REQUEST_5BE6, OP_FEATURE_REQUEST_6309,
+        OP_FEATURE_REQUEST_7D77, OP_FEATURE_REQUEST_9587, OP_FEATURE_REQUEST_9BE5,
+        OP_FEATURE_REQUEST_B9DC, OP_FEATURE_REQUEST_C1A1, OP_FEATURE_REQUEST_C30D,
+        OP_FEATURE_REQUEST_44AF, OP_FEATURE_REQUEST_ECB5);
     index.game("feature.observe", FeatureCommandRouter::recordIfUnhandled, OP_FEATURE_OBSERVE);
   }
 
@@ -65,7 +69,8 @@ final class FeatureCommandRouter {
     index.game("quest.notice", (h, s, p) -> h.questSync.updateNotice(s, p.body()), OP_QUEST_UPDATE_NOTICE_C2S);
     index.game("quest.place", FeatureCommandRouter::onLocationConditionAchieve, OP_LOCATION_CONDITION);
     index.game("quest.guide", FeatureCommandRouter::onGuideReport, OP_GUIDE_REPORT);
-    index.game("quest.promotion", (h, s, p) -> PromotionTrialSync.createNpc(h.ctx, s, p.body()), OP_QUEST_PROMOTION);
+    index.game("quest.promotion", (h, s, p) -> PromotionTrialSync.createNpc(h.ctx, s, p.body()),
+        OP_QUEST_PROMOTION);
   }
 
   static void serviceRequest(GameHandler game, Session session, Packet packet) {
@@ -151,39 +156,28 @@ final class FeatureCommandRouter {
         playerId,
         tutorialId);
     CharacterDao.Character currentCharacter = CombatActionRouter.charOf(game, clientSession);
-    if (currentCharacter != null
-        && currentCharacter.name().equals(playerId)
-        && !tutorialId.isBlank()
-        && tutorialId.length() <= 1023) {
-      game.ctx.tutorials().report(currentCharacter.id(), tutorialId);
-      if ("TutorialStage".equals(tutorialId)) {
-        if (clientSession.villageEntry()) {
-          for (Packet currentPacket : new StageBusinessFrames(game.ctx).questTail(clientSession)) {
-            game.ctx.sendPacket(clientSession, currentPacket);
-          }
-
-          log.info("[Game] TutorialStage village route restored persisted quest state");
-          return;
-        }
-
-        if (clientSession.characterId() > 0) {
-          game.ctx.characters().findById((long) clientSession.characterId());
-        } else {
-          Object currentValue = null;
-        }
-
-        log.info("[Game]   TutorialStage → 身份帧+A 段改为等 0xFE97(轮1) 下发（无兜底）");
-      } else {
-        game.ctx.sendPacket(
-            clientSession,
-            new Packet(62966, TutorialProgressSync.reportBody(playerId, tutorialId)));
-        log.info(
-            "[tutorial-state] char={} old={} reported marker={} persisted and acknowledged",
-            new Object[] {currentCharacter.id(), RoleEquipmentFrames.isOldCharacter(game, clientSession), tutorialId});
-      }
-    } else {
+    if (currentCharacter == null || !currentCharacter.name().equals(playerId)
+        || tutorialId.isBlank() || tutorialId.length() > 1023) {
       log.warn("[tutorial-state] rejected report for unmatched character or invalid marker");
+      return;
     }
+    game.ctx.tutorials().report(currentCharacter.id(), tutorialId);
+    if (!"TutorialStage".equals(tutorialId)) {
+      game.ctx.sendPacket(clientSession,
+          new Packet(62966, TutorialProgressSync.reportBody(playerId, tutorialId)));
+      boolean oldCharacter = RoleEquipmentFrames.isOldCharacter(game, clientSession);
+      log.info("[tutorial-state] char={} old={} reported marker={} persisted and acknowledged",
+          currentCharacter.id(), oldCharacter, tutorialId);
+      return;
+    }
+    if (!clientSession.villageEntry()) {
+      log.info("[Game]   TutorialStage → 身份帧+A 段改为等 0xFE97(轮1) 下发（无兜底）");
+      return;
+    }
+    for (Packet frame : new StageBusinessFrames(game.ctx).questTail(clientSession)) {
+      game.ctx.sendPacket(clientSession, frame);
+    }
+    log.info("[Game] TutorialStage village route restored persisted quest state");
   }
 
   static String firstWStringFrom(byte[] payload, int firstWStringFromIndex) {

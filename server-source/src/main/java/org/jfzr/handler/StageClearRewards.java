@@ -48,27 +48,29 @@ final class StageClearRewards {
         "[Game] StageClear(0x3BBF) len={} body={}",
         currentBody.length,
         Hex.toHex(currentBody, 0, Math.min(currentBody.length, 60)));
-    CharacterDao.Character character = CombatActionRouter.charOf(game, clientSession);
     String stageId = clientSession.currentStage();
-    if (character != null
-        && !clientSession.villageEntry()
-        && stageId != null
-        && !stageId.isBlank()) {
-      String runId = resolveClearRunId(clientSession, stageId);
-      float clearTimeSec = readClearPlayTime(currentBody);
-      String difficulty = resolveDifficultyName(game, clientSession.dungeonDifficulty());
-      ClearCommitResult result =
-          commitStageClear(
-              game, character.id(), runId, stageId, difficulty, clearTimeSec, currentBody);
-      if (result.committed()) {
-        publishClearUpdates(game, clientSession, character, stageId, result);
-      } else if (!result.alreadyCleared()) {
-        // Storage failed. A successful clear acknowledgement would prevent a normal retry.
-        return;
-      }
+    if (!clientSession.villageEntry() && stageId != null && !stageId.isBlank()
+        && !settleDungeonClear(game, clientSession, stageId, currentBody)) {
+      return;
     }
     game.ctx.sendPacket(clientSession, new Packet(F_STAGE_CLEAR, currentBody));
     log.info("[Game] StageClear -> 0x2245 ack ({}B)", currentBody.length);
+  }
+
+  /** Only a committed reward or its already-committed replay can acknowledge a dungeon clear. */
+  private static boolean settleDungeonClear(
+      GameHandler game, Session session, String stageId, byte[] body) {
+    CharacterDao.Character character = CombatActionRouter.charOf(game, session);
+    if (character == null) {
+      return false;
+    }
+    var result = commitStageClear(game, character.id(), resolveClearRunId(session, stageId),
+        stageId, resolveDifficultyName(game, session.dungeonDifficulty()), readClearPlayTime(body), body);
+    if (result.committed()) {
+      publishClearUpdates(game, session, character, stageId, result);
+      return true;
+    }
+    return result.alreadyCleared();
   }
 
   private static String resolveClearRunId(Session session, String stageId) {

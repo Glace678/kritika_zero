@@ -60,31 +60,14 @@ public final class PhaseBStageReplayRegression {
       var role = ctx.characters().findById(1L);
       check(role != null, "seeded character exists");
       session.selectCharacter(role);
-      if (args.length == 1 && "--ordinary-guild-application".equals(args[0])) {
-        copyStaticTables(db, List.of("guild_application", "guild_invitation"), false);
-        org.jfzr.game.ZenithGuildStageRegression.applicationRoute(
-            ctx, handler, session, db, () -> drainOpcodes(channel));
-        return;
-      }
-      if (args.length == 1 && args[0].startsWith("--ordinary-warp-")) {
-        StageWarpPresenceCases.testStepInWarpGate(handler, session, channel, db);
-        if ("--ordinary-warp-order".equals(args[0])) {
-          StageWarpPresenceCases.gateExitOrder(handler, session, channel);
-        } else if ("--ordinary-warp-retry".equals(args[0])) {
-          StageWarpPresenceCases.gatePersistenceRetry(handler, session, channel, db);
-        } else if ("--ordinary-warp-cross".equals(args[0])) {
-          testCrossMapWarpGate(handler, session, channel, db);
-        } else {
-          throw new IllegalArgumentException("unknown ordinary gate check");
-        }
-        System.out.println("PASS ordinary warp state checks=" + checks);
+      if (args.length == 1 && runTargeted(args[0], ctx, handler, session, channel, db)) {
         return;
       }
       testDynamicFrames(handler, session, channel);
       session.selectCharacter(role);
       StageWarpPresenceCases.testStepInWarpGate(handler, session, channel, db);
       testCrossMapWarpGate(handler, session, channel, db);
-      testStageClearIdempotency(handler, session, channel, db);
+      StageClearPublicationCases.verify(handler, session, channel, db);
       testCombatReportListener(handler, session, channel);
       System.out.println("PASS PhaseBStageReplayRegression checks=" + checks);
     } finally {
@@ -99,13 +82,45 @@ public final class PhaseBStageReplayRegression {
     }
   }
 
+  private static boolean runTargeted(String mode, GameContext ctx, GameHandler handler,
+      Session session, EmbeddedChannel channel, Database db) throws Exception {
+    if ("--ordinary-guild-application".equals(mode)) {
+      copyStaticTables(db, List.of("guild_application", "guild_invitation"), false);
+      org.jfzr.game.ZenithGuildStageRegression.applicationRoute(
+          ctx, handler, session, db, () -> drainOpcodes(channel));
+      return true;
+    }
+    if ("--ordinary-clear-read-retry".equals(mode)) {
+      StageClearPublicationCases.verify(handler, session, channel, db);
+      System.out.println("PASS ordinary role-read failure, credit, and replay; checks=" + checks);
+      return true;
+    }
+    if (mode.startsWith("--ordinary-warp-")) {
+      StageWarpPresenceCases.testStepInWarpGate(handler, session, channel, db);
+      if ("--ordinary-warp-order".equals(mode)) {
+        StageWarpPresenceCases.gateExitOrder(handler, session, channel);
+      } else if ("--ordinary-warp-retry".equals(mode)) {
+        StageWarpPresenceCases.gatePersistenceRetry(handler, session, channel, db);
+      } else if ("--ordinary-warp-cross".equals(mode)) {
+        testCrossMapWarpGate(handler, session, channel, db);
+      } else {
+        throw new IllegalArgumentException("unknown ordinary gate check");
+      }
+      System.out.println("PASS ordinary warp state checks=" + checks);
+      return true;
+    }
+    return false;
+  }
+
   private static String resolveResourceRoot() {
     String explicit = System.getProperty("jfzr.test.resources");
     Path candidate = Path.of(explicit == null ? "E:/疾风之刃/Resource" : explicit);
     if (Files.isDirectory(candidate.resolve("Common/Database/Stage"))) {
       return candidate.toString();
     }
-    if (explicit != null) throw new IllegalArgumentException("Missing stage resources: " + candidate);
+    if (explicit != null) {
+      throw new IllegalArgumentException("Missing stage resources: " + candidate);
+    }
     return Path.of("..", "..", "Resource").toAbsolutePath().normalize().toString();
   }
 
@@ -132,19 +147,25 @@ public final class PhaseBStageReplayRegression {
         continue;
       }
       try {
-        byte[] bytes = new byte[buf.readableBytes()];
-        buf.readBytes(bytes);
-        for (int off = 0; off + 6 <= bytes.length; ) {
-          int len = (bytes[off] & 0xFF) | ((bytes[off + 1] & 0xFF) << 8);
-          if (len < 6 || off + len > bytes.length) break;
-          opcodes.add((bytes[off + 4] & 0xFF) | ((bytes[off + 5] & 0xFF) << 8));
-          off += len;
-        }
+        appendOpcodes(buf, opcodes);
       } finally {
         buf.release();
       }
     }
     return opcodes;
+  }
+
+  private static void appendOpcodes(ByteBuf buffer, List<Integer> opcodes) {
+    byte[] bytes = new byte[buffer.readableBytes()];
+    buffer.readBytes(bytes);
+    for (int offset = 0; offset + 6 <= bytes.length; ) {
+      int length = (bytes[offset] & 255) | ((bytes[offset + 1] & 255) << 8);
+      if (length < 6 || length > bytes.length - offset) {
+        return;
+      }
+      opcodes.add((bytes[offset + 4] & 255) | ((bytes[offset + 5] & 255) << 8));
+      offset += length;
+    }
   }
 
   private static void deleteTempDb(Path dir) throws Exception {
@@ -363,31 +384,6 @@ public final class PhaseBStageReplayRegression {
         "cross-village warp updated character_progress.current_village");
   }
 
-  private static void testStageClearIdempotency(
-      GameHandler handler, Session session, EmbeddedChannel channel, Database db) throws Exception {
-    session.currentStage("Ep01Stage01");
-    session.combatSector("Sector01");
-    session.villageEntry(false);
-    session.dungeonDifficulty(1);
-    session.dungeonRunId("run-b2-clear-001");
-    byte[] clearBody = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putFloat(42.5F).putInt(0).array();
-    dispatch(handler, session, 0x3BBF, clearBody);
-    List<Integer> ops1 = drainOpcodes(channel);
-    check(ops1.contains(8773), "0x3BBF emitted 0x2245 ack");
-    check(queryInt(db, "SELECT gold FROM game_character WHERE id=1") == 600, "0x3BBF granted 500 gold (100->600)");
-    check(queryInt(db, "SELECT exp FROM game_character WHERE id=1") == 122, "0x3BBF granted 122 exp (240*(1-0.49))");
-    check(queryInt(db, "SELECT COUNT(*) FROM stage_clear_commit WHERE character_id=1 AND run_id='run-b2-clear-001'") == 1,
-        "stage_clear_commit row persisted");
-    check(queryInt(db, "SELECT COUNT(*) FROM character_stage_clear WHERE character_id=1 AND run_id='run-b2-clear-001'") == 1,
-        "character_stage_clear row persisted");
-
-    dispatch(handler, session, 0x3BBF, clearBody);
-    List<Integer> ops2 = drainOpcodes(channel);
-    check(ops2.contains(8773), "duplicate 0x3BBF still returned 0x2245 ack");
-    check(queryInt(db, "SELECT gold FROM game_character WHERE id=1") == 600, "duplicate 0x3BBF did not double-grant gold");
-    check(queryInt(db, "SELECT exp FROM game_character WHERE id=1") == 122, "duplicate 0x3BBF did not double-grant exp");
-  }
-
   private static void testCombatReportListener(
       GameHandler handler, Session session, EmbeddedChannel channel) {
     List<Integer> seen = new ArrayList<>();
@@ -436,14 +432,18 @@ public final class PhaseBStageReplayRegression {
   }
 
   static int queryInt(Database db, String sql) throws Exception {
-    try (Connection c = db.open(); Statement st = c.createStatement(); ResultSet rs = st.executeQuery(sql)) {
-      return rs.next() ? rs.getInt(1) : -1;
+    try (var connection = db.open();
+        var statement = connection.createStatement();
+        var rows = statement.executeQuery(sql)) {
+      return rows.next() ? rows.getInt(1) : -1;
     }
   }
 
   private static String queryString(Database db, String sql) throws Exception {
-    try (Connection c = db.open(); Statement st = c.createStatement(); ResultSet rs = st.executeQuery(sql)) {
-      return rs.next() ? rs.getString(1) : null;
+    try (var connection = db.open();
+        var statement = connection.createStatement();
+        var rows = statement.executeQuery(sql)) {
+      return rows.next() ? rows.getString(1) : null;
     }
   }
 }

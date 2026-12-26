@@ -41,7 +41,8 @@ public final class CombatActionRouter {
   static void register(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
     index.game("combat.report", CombatActionRouter::onCombatReport,
         OP_COMBAT_REPORT_04B1, OP_COMBAT_REPORT_2F74, OP_COMBAT_REPORT_493E, OP_COMBAT_REPORT_8FBC);
-    index.game("combat.presentation", CombatActionRouter::onCombatRecordOnly, OP_CHANGE_STATUS, OP_START_STATUS_DELTA, OP_COMBAT_PRESENTATION_BF6A, OP_SKILL_ACTION_SYNC);
+    index.game("combat.presentation", CombatActionRouter::onCombatRecordOnly,
+        OP_CHANGE_STATUS, OP_START_STATUS_DELTA, OP_COMBAT_PRESENTATION_BF6A, OP_SKILL_ACTION_SYNC);
     index.game("combat.cast", CombatActionRouter::applySkillAndPublishMana, OP_USE_SKILL);
     index.game("combat.revive", (h, s, p) -> ReviveSync.handle(h.ctx, s, p.body()), OP_COMBAT_REVIVE);
     index.game("combat.contact", CombatActionRouter::onProjectileHit, OP_REQUEST_PROJECTILE_HIT);
@@ -91,12 +92,15 @@ public final class CombatActionRouter {
     clientSession.stageRoom().waves().handle(game.ctx, clientSession, packet);
   }
 
-  static CharacterDao.Character charOf(GameHandler game, Session clientSession) {
+  static CharacterDao.Character charOf(GameHandler game, Session session) {
+    int characterId = session.characterId();
+    if (characterId <= 0) {
+      return null;
+    }
     try {
-      return clientSession.characterId() > 0
-          ? game.ctx.characters().findById((long) clientSession.characterId())
-          : null;
-    } catch (RuntimeException runtimeException) {
+      return game.ctx.characters().findById(characterId);
+    } catch (IllegalStateException storageFailure) {
+      log.warn("[Game] Selected character {} could not be read", characterId, storageFailure);
       return null;
     }
   }
@@ -199,7 +203,8 @@ public final class CombatActionRouter {
     room.runOnOwner(() -> settleOnOwner(game, clientSession, combat, epoch));
   }
 
-  static void settleOnOwner(GameHandler game, Session clientSession, org.jfzr.protocol.StageCombatState state, long epoch) {
+  static void settleOnOwner(
+      GameHandler game, Session clientSession, org.jfzr.protocol.StageCombatState state, long epoch) {
     long claim = state.reserveSettlement(epoch);
     if (claim < 0) {
       return;
