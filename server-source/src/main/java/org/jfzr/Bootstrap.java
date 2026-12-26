@@ -421,10 +421,7 @@ public final class Bootstrap {
 
     try {
       lane.close();
-    } catch (InterruptedException interruptedException) {
-      Thread.currentThread().interrupt();
-      log.warn("P9 shutdown interrupted", interruptedException);
-    } catch (Exception laneCloseFailure) {
+    } catch (java.sql.SQLException laneCloseFailure) {
       log.warn("P9 lane close", laneCloseFailure);
     }
   }

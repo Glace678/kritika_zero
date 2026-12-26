@@ -48,7 +48,7 @@ public final class PhaseDProgressionRegression {
     }
   }
 
-  private static void seedBaseSchema(Database db) throws Exception {
+  static void seedBaseSchema(Database db) throws Exception {
     exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, class_id INT, level INT, gold INT)");
     exec(db, "CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType INT)");
     exec(db, "CREATE TABLE character_inventory_expansion(character_id INT, paid_expand_level INT)");
@@ -69,7 +69,7 @@ public final class PhaseDProgressionRegression {
     exec(db, "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')");
   }
 
-  private static void seedItemsAndInventory(Database db) throws Exception {
+  static void seedItemsAndInventory(Database db) throws Exception {
     exec(db, "INSERT INTO ItemInfo VALUES"
         + "(1,'Sword_Test','EQUIPMENT_TAB',1,0,'RARE',100.0,'MAIN_WEAPON','40','','0','0'),"
         + "(2,'Enchant_Attack_Rare','CONSUME_TAB',10,0,'RARE',0.0,'','40','ENCHANT','0','0'),"
@@ -378,19 +378,47 @@ public final class PhaseDProgressionRegression {
         && fresh.get(0).group().equals("Moved"), "next request sees changed membership and quest filter");
   }
 
+  private static boolean runStorageCase(String[] args, Path tempDir) throws Exception {
+    boolean wave = args.length == 1 && List.of("--wave-batch", "--wave-standalone").contains(args[0]);
+    boolean close = args.length == 1 && args[0].equals("--batch-close-interrupted");
+    boolean enchant = args.length == 2 && args[0].equals("--enchant-write");
+    if (!wave && !close && !enchant) {
+      return false;
+    }
+    try {
+      if (wave) {
+        verifyWaveStorage(tempDir, args[0].equals("--wave-batch"));
+      } else if (close) {
+        org.jfzr.admin.SqliteBatchCloseRegression.check(tempDir);
+      } else {
+        if (!List.of("apply", "replace").contains(args[1])) {
+          throw new IllegalArgumentException("Choose apply or replace");
+        }
+        EnchantWriteReceiptCases.check(tempDir, args[1].equals("replace"));
+      }
+    } finally {
+      Files.deleteIfExists(tempDir);
+    }
+    return true;
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("phase-d-reg-");
-    if (args.length == 1 && (args[0].equals("--wave-batch") || args[0].equals("--wave-standalone"))) {
-      try {
-        verifyWaveStorage(tempDir, args[0].equals("--wave-batch"));
-      } finally {
-        Files.deleteIfExists(tempDir);
-      }
+    if (runStorageCase(args, tempDir)) {
       return;
     }
     Path dbPath = tempDir.resolve("test.db");
     Database db = new Database(dbPath.toString());
     try {
+      if (args.length == 1 && args[0].equals("--enchant-ordinary")) {
+        seedBaseSchema(db);
+        seedItemsAndInventory(db);
+        testEnchantAndCodec(db);
+        return;
+      }
+      org.jfzr.admin.SqliteBatchCloseRegression.check(tempDir);
+      EnchantWriteReceiptCases.check(tempDir, false);
+      EnchantWriteReceiptCases.check(tempDir, true);
       verifyWaveStorage(tempDir, true);
       verifyWaveStorage(tempDir, false);
       seedBaseSchema(db);

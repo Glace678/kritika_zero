@@ -127,7 +127,8 @@ public final class EnchantService {
       String grade, int level, String useEffect) {}
 
   private ApplyResult applyInternal(
-      long characterId, long targetId, long scrollId, int slotIndex, boolean requireExisting, RandomGenerator rng)
+      long characterId, long targetId, long scrollId, int slotIndex,
+      boolean requireExisting, RandomGenerator rng)
       throws SQLException {
     if (characterId <= 0 || targetId <= 0 || scrollId <= 0 || targetId == scrollId) {
       throw new IllegalArgumentException("Invalid enchant item identifiers");
@@ -137,7 +138,8 @@ public final class EnchantService {
     }
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
       ensureSchema(conn);
-      ApplyResult result = commitEnchant(conn, characterId, targetId, scrollId, slotIndex, requireExisting, rng);
+      ApplyResult result = commitEnchant(
+          conn, characterId, targetId, scrollId, slotIndex, requireExisting, rng);
       tx.commit();
       return result;
     }
@@ -204,10 +206,12 @@ public final class EnchantService {
       throw new IllegalArgumentException("Item is not an enchant scroll: " + scroll.itemId());
     }
     if (isAvatarScroll && !AVATAR_PARTS.contains(target.equipPart())) {
-      throw new IllegalArgumentException("Avatar enchant scroll incompatible with part: " + target.equipPart());
+      throw new IllegalArgumentException(
+          "Avatar enchant scroll incompatible with part: " + target.equipPart());
     }
     if (isEquipScroll && !EQUIP_PARTS.contains(target.equipPart())) {
-      throw new IllegalArgumentException("Equipment enchant scroll incompatible with part: " + target.equipPart());
+      throw new IllegalArgumentException(
+          "Equipment enchant scroll incompatible with part: " + target.equipPart());
     }
   }
 
@@ -298,7 +302,9 @@ public final class EnchantService {
       ps.setFloat(9, entry.statValue());
       ps.setFloat(10, entry.relativeRate());
       ps.setLong(11, entry.appliedAt());
-      ps.executeUpdate();
+      if (ps.executeUpdate() != 1) {
+        throw new SQLException("The enchant write did not store exactly one slot");
+      }
     }
   }
 
@@ -313,6 +319,12 @@ public final class EnchantService {
     }
   }
 
+  private static EnchantEntry readEnchantEntry(ResultSet row) throws SQLException {
+    return new EnchantEntry(
+        row.getLong(1), row.getInt(2), row.getString(3), row.getString(4), row.getString(5),
+        row.getString(6), row.getString(7), row.getFloat(8), row.getFloat(9), row.getLong(10));
+  }
+
   private static List<EnchantEntry> loadEnchants(Connection conn, long characterId, long inventoryId)
       throws SQLException {
     String sql =
@@ -325,9 +337,7 @@ public final class EnchantService {
       ps.setLong(2, inventoryId);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          out.add(new EnchantEntry(
-              rs.getLong(1), rs.getInt(2), rs.getString(3), rs.getString(4), rs.getString(5),
-              rs.getString(6), rs.getString(7), rs.getFloat(8), rs.getFloat(9), rs.getLong(10)));
+          out.add(readEnchantEntry(rs));
         }
       }
     }
@@ -354,7 +364,8 @@ public final class EnchantService {
       ensureSchema(conn);
       return queryMarketEnchantIds(conn, marketProductId);
     } catch (SQLException ex) {
-      throw new IllegalStateException("Failed to load market enchant IDs for product " + marketProductId, ex);
+      throw new IllegalStateException(
+          "Failed to load market enchant IDs for product " + marketProductId, ex);
     }
   }
 
@@ -421,9 +432,7 @@ public final class EnchantService {
       ps.setLong(1, serial);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          out.add(new EnchantEntry(
-              rs.getLong(1), rs.getInt(2), rs.getString(3), rs.getString(4), rs.getString(5),
-              rs.getString(6), rs.getString(7), rs.getFloat(8), rs.getFloat(9), rs.getLong(10)));
+          out.add(readEnchantEntry(rs));
         }
       }
     }

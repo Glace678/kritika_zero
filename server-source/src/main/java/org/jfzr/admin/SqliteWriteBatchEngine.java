@@ -73,11 +73,7 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
         readers.add(connection);
       }
     } catch (SQLException failure) {
-      for (Connection currentConnection : leases) {
-        currentConnection.close();
-      }
-      writer.close();
-      throw failure;
+      throw closeConnections(failure);
     }
     worker = Thread.ofPlatform().name("p9-WAL-writer").daemon(true).start(this::loop);
   }
@@ -210,8 +206,38 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     }
   }
 
+  private SQLException closeConnections(SQLException failure) {
+    for (int index = 0; index <= leases.size(); index++) {
+      Connection connection = index == leases.size() ? writer : leases.get(index);
+      try {
+        connection.close();
+      } catch (SQLException closing) {
+        if (failure == null) {
+          failure = closing;
+        } else {
+          failure.addSuppressed(closing);
+        }
+      }
+    }
+    return failure;
+  }
+
+  private void awaitWriter() {
+    boolean interrupted = false;
+    while (worker.isAlive()) {
+      try {
+        worker.join();
+      } catch (InterruptedException duringDrain) {
+        interrupted = true;
+      }
+    }
+    if (interrupted) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
   @Override
-  public void close() throws Exception {
+  public void close() throws SQLException {
     synchronized (this) {
       if (!stopped.compareAndSet(false, true)) {
         return;
@@ -220,13 +246,13 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       // Never interrupt an in-flight commit. A full queue already guarantees a wake-up.
       queue.offer(shutdown);
     }
-    worker.join();
-    permits.acquire(leases.size());
+    awaitWriter();
+    permits.acquireUninterruptibly(leases.size());
     try {
-      for (Connection connection : leases) {
-        connection.close();
+      SQLException failure = closeConnections(null);
+      if (failure != null) {
+        throw failure;
       }
-      writer.close();
     } finally {
       permits.release(leases.size());
     }

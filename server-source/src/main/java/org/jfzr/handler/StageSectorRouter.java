@@ -68,31 +68,33 @@ public final class StageSectorRouter {
   }
 
   static String readGateName(byte[] payload) {
-    if (payload != null && payload.length >= 4) {
-      for (int index = 0; index + 2 <= payload.length; index++) {
-        int number = payload[index] & 255 | (payload[index + 1] & 255) << 8;
-        int currentNumber = index + 2 + number;
-        if (number > 1 && currentNumber <= payload.length) {
-          String text = new String(payload, index + 2, number, StandardCharsets.US_ASCII);
-          if (text.startsWith("StageStartWarpGate") || text.startsWith("Warp")) {
-            return text.replace("\u0000", "");
-          }
-        }
-
-        int localNumber = index + 2 + number * 2;
-        if (number > 1 && localNumber <= payload.length) {
-          String currentText =
-              new String(payload, index + 2, number * 2 - 2, StandardCharsets.UTF_16LE);
-          if (currentText.startsWith("StageStartWarpGate") || currentText.startsWith("Warp")) {
-            return currentText;
-          }
-        }
-      }
-
-      return "";
-    } else {
+    if (payload == null || payload.length < 4) {
       return "";
     }
+    for (int offset = 0; offset + 2 <= payload.length; offset++) {
+      int units = (payload[offset] & 255) | ((payload[offset + 1] & 255) << 8);
+      if (units <= 1) {
+        continue;
+      }
+      int start = offset + 2;
+      if (units <= payload.length - start) {
+        String ascii = new String(payload, start, units, StandardCharsets.US_ASCII);
+        if (hasGatePrefix(ascii)) {
+          return ascii.replace("\u0000", "");
+        }
+      }
+      if (units * 2 <= payload.length - start) {
+        String wide = new String(payload, start, (units - 1) * 2, StandardCharsets.UTF_16LE);
+        if (hasGatePrefix(wide)) {
+          return wide;
+        }
+      }
+    }
+    return "";
+  }
+
+  private static boolean hasGatePrefix(String name) {
+    return name.startsWith("StageStartWarpGate") || name.startsWith("Warp");
   }
 
   static void onStepInWarpGate(GameHandler game, Session clientSession, Packet packet) {
@@ -102,7 +104,8 @@ public final class StageSectorRouter {
     if (GameHandler.WARP_UPLINK_LOG) {
       log.info(
           "[Game] StepInWarpGate(0x75AA) gate='{}' stepIn={} len={} body={}",
-          gateId, event.stepIn(), currentBody.length, Hex.toHex(currentBody, 0, Math.min(currentBody.length, 48)));
+          gateId, event.stepIn(), currentBody.length,
+          Hex.toHex(currentBody, 0, Math.min(currentBody.length, 48)));
     }
     if (gateId.isBlank() || clientSession.characterId() <= 0) {
       return;
@@ -175,7 +178,8 @@ public final class StageSectorRouter {
     return new String(body, offset + 2, chars * 2, StandardCharsets.UTF_16LE).replace("\u0000", "");
   }
 
-  private static String resolveLocationEffect(GameHandler game, String stageId, String sectorId, String gateId) {
+  private static String resolveLocationEffect(
+      GameHandler game, String stageId, String sectorId, String gateId) {
     if (stageId.isBlank() || sectorId.isBlank()) {
       return "WARP_GATE:" + gateId;
     }
@@ -223,7 +227,8 @@ public final class StageSectorRouter {
     var reason = session.stageRoom().waves().passage(session, room, stage, sector);
     if (reason != org.jfzr.world.stage.StageWaveRuntime.Passage.READY) {
       log.debug("[Game] Gate {} held at {}/{}: reason={}, alive={}, pending={}, entry={}",
-          gate, stage, sector, reason, room.sectorAliveCount(), room.pendingAliveCount(), room.sectorEntryGeneration());
+          gate, stage, sector, reason, room.sectorAliveCount(), room.pendingAliveCount(),
+          room.sectorEntryGeneration());
       return;
     }
     var previous = session.stageRoom().transfers().previous(session, gate);
@@ -243,7 +248,8 @@ public final class StageSectorRouter {
   }
 
   static boolean tableExists(Connection conn, String tableName) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+    String query = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(query)) {
       ps.setString(1, tableName);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
