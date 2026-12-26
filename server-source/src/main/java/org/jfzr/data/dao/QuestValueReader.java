@@ -23,6 +23,8 @@ final class QuestValueReader extends DefaultHandler {
   // Most rules repeat a small vocabulary of immutable, short, childless fields.
   private final QuestRulesDao.Value[] leaves = new QuestRulesDao.Value[1024];
   private QuestRulesDao.Value root;
+  // Consecutive siblings can reuse the just-closed frame; published Values stay immutable.
+  private Branch closedFrame;
 
   QuestValueReader() {
     try {
@@ -49,18 +51,23 @@ final class QuestValueReader extends DefaultHandler {
     } finally {
       parents.clear();
       root = null;
+      closedFrame = null;
     }
   }
 
   @Override
   public void startElement(String uri, String local, String name, Attributes attributes) {
-    parents.push(new Branch(name, attributes));
+    var frame = closedFrame == null ? new Branch() : closedFrame;
+    closedFrame = null;
+    frame.open(name, attributes);
+    parents.push(frame);
   }
 
   @Override
   public void endElement(String uri, String local, String name) {
     var branch = parents.pop();
     var node = completed(branch);
+    closedFrame = branch;
     if (parents.isEmpty()) {
       root = node;
     } else {
@@ -95,12 +102,13 @@ final class QuestValueReader extends DefaultHandler {
   }
 
   private static final class Branch {
-    final String name;
-    final String type;
-    final String value;
+    String name;
+    String type;
+    String value;
     List<QuestRulesDao.Value> children;
 
-    Branch(String name, Attributes attributes) {
+    void open(String name, Attributes attributes) {
+      children = null;
       this.name = name;
       this.type = present(attributes, "type");
       this.value = present(attributes, "value");

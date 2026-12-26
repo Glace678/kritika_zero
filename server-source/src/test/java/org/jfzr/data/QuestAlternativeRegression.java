@@ -11,6 +11,10 @@ import org.jfzr.data.dao.QuestDao;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.data.dao.QuestRuntimeDao;
 import java.sql.Connection;
+import java.sql.DriverManager;
+import java.lang.management.ManagementFactory;
+import java.util.ArrayList;
+import java.util.List;
 
 public final class QuestAlternativeRegression {
   private static final String FIRST = "Rg09Village01_GrowUp_042";
@@ -23,6 +27,10 @@ public final class QuestAlternativeRegression {
 
   public static void main(String[] args) throws Exception {
     ruleValueReading();
+    if (args.length == 2 && "--static-values".equals(args[0])) {
+      verifyStaticValues(Path.of(args[1]).toRealPath());
+      return;
+    }
     Path original = Path.of(args[0]);
     Path scratch = Path.of(args[1]).toRealPath();
     Path file = scratch.resolve("owned-alternatives.db");
@@ -40,6 +48,47 @@ public final class QuestAlternativeRegression {
     System.out.printf("quest alternatives OK pid=%d%n", ProcessHandle.current().pid());
   }
 
+  private static void verifyStaticValues(Path file) throws Exception {
+    List<String> definitions = new ArrayList<>();
+    String readOnly = "jdbc:sqlite:" + file.toUri() + "?mode=ro&immutable=1";
+    try (var db = DriverManager.getConnection(readOnly);
+        var statement = db.createStatement();
+        var rows = statement.executeQuery("SELECT definition_xml FROM quest_rule_definition ORDER BY quest_id")) {
+      while (rows.next()) {
+        definitions.add(rows.getString(1));
+      }
+    }
+    need(!definitions.isEmpty(), "static quest input contains no definitions");
+    var bean = ManagementFactory.getPlatformMXBean(com.sun.management.ThreadMXBean.class);
+    need(bean.isThreadAllocatedMemorySupported(), "thread allocation measurements unavailable");
+    bean.setThreadAllocatedMemoryEnabled(true);
+    for (int i = 0; i < Math.min(64, definitions.size()); i++) {
+      QuestRulesDao.parse(definitions.get(i));
+    }
+    int directChildren = 0;
+    long before = bean.getCurrentThreadAllocatedBytes();
+    for (String raw : definitions) {
+      directChildren += QuestRulesDao.parse(raw).children().size();
+    }
+    long allocated = bean.getCurrentThreadAllocatedBytes() - before;
+    long allNodes = 0;
+    for (String raw : definitions) {
+      var reference = QuestRulesDao.read(QuestRulesDao.documentText(raw).getDocumentElement());
+      need(reference.equals(QuestRulesDao.parse(raw)), "quest value did not preserve the reference tree");
+      allNodes += countNodes(reference);
+    }
+    System.out.printf("static quest value corpus: definitions=%d direct=%d nodes=%d allocated=%d%n",
+        definitions.size(), directChildren, allNodes, allocated);
+  }
+
+  private static int countNodes(QuestRulesDao.Value value) {
+    int count = 1;
+    for (var child : value.children()) {
+      count += countNodes(child);
+    }
+    return count;
+  }
+
   public static void ruleValueReading() throws Exception {
     String raw = """
         <?xml version="1.0"?>
@@ -53,6 +102,13 @@ public final class QuestAlternativeRegression {
     var ordered = QuestRulesDao.parse(raw);
     need(ordered.value("Step").equals("one"), "lookup did not keep the first duplicate");
     need(ordered.child("absent") == QuestRulesDao.EMPTY, "missing child sentinel changed");
+    String layered = "<Quest><A><Inner value='x'/></A><Empty/>"
+        + "<B><Deep><Leaf value='y'/></Deep></B><After value='z'/></Quest>";
+    var layeredDom = QuestRulesDao.read(QuestRulesDao.documentText(layered).getDocumentElement());
+    var firstRead = QuestRulesDao.parse(layered);
+    need(firstRead.equals(layeredDom), "finished sibling frame leaked children to its next sibling");
+    QuestRulesDao.parse("<Quest><Different value='later'/></Quest>");
+    need(firstRead.equals(layeredDom), "the next parse modified an already published quest tree");
     String similar = "<Quest><Field type='number' value='Aa'/><Field type='number' value='BB'/>"
         + "<Field type='text' value='Aa'/><Field type='number' value='Aa'><Child/></Field></Quest>";
     var reference = QuestRulesDao.read(QuestRulesDao.documentText(similar).getDocumentElement());
