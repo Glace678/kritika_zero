@@ -5,10 +5,16 @@
 // Lazy quest data and atomic publication of the preloaded stage index.
 package org.jfzr.game;
 
+import java.sql.Connection;
 import java.sql.SQLException;
+import org.jfzr.data.dao.StageInfoDao;
+import org.jfzr.data.dao.TransactionRollback;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.jfzr.data.dao.QuestRuntimeDao;
 
 final class GameCatalogIndexes {
+  private static final Logger log = LoggerFactory.getLogger(GameCatalogIndexes.class);
   private volatile QuestRuntimeDao stageQuestRuntime;
   private volatile StageEntryIndex stageEntryIndex;
   private final GameContext context;
@@ -38,17 +44,36 @@ final class GameCatalogIndexes {
 
     StageEntryIndex snapshot;
     try (var connection = context.database().open()) {
-      snapshot = StageEntryIndex.read(connection);
-      context.stageInfos().preloadExploration(connection);
-      if (snapshot != null) {
-        context.stageInfos().preloadStartingPositions(connection);
-      }
+      snapshot = preloadStageProjection(connection, context.stageInfos());
     }
 
     if (snapshot != null && Boolean.getBoolean("jfzr.p9.physics")) {
       org.jfzr.physics.StagePreloadCache.get(context.database());
     }
     stageEntryIndex = snapshot;
+    if (snapshot == null) {
+      log.info("[stage-entry] No compatible static stage index; using the SQL reader");
+    } else {
+      log.info("[stage-entry] Ready before listeners: {} distinct stages", snapshot.stageCount());
+    }
+  }
+
+  // This is a fresh dedicated startup connection. Headers and spawn positions must describe one catalog.
+  static StageEntryIndex preloadStageProjection(Connection connection, StageInfoDao stageInfos)
+      throws SQLException {
+    connection.setAutoCommit(false);
+    try {
+      var snapshot = StageEntryIndex.read(connection);
+      stageInfos.preloadExploration(connection);
+      if (snapshot != null) {
+        stageInfos.preloadStartingPositions(connection);
+      }
+      connection.commit();
+      return snapshot;
+    } catch (SQLException | RuntimeException failure) {
+      TransactionRollback.connection(connection, failure);
+      throw failure;
+    }
   }
 
   StageEntryIndex stageEntryIndex() {

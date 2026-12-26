@@ -37,7 +37,10 @@ final class StageStartPositions {
     try (var query = connection.createStatement();
         var rows = query.executeQuery(START_GEOMETRY + " WHERE t.Id IS NOT NULL ORDER BY t.row_id,s.row_id")) {
       while (rows.next()) {
-        rowsByStage.putIfAbsent(rows.getString(1), startGeometry(rows));
+        String stage = rows.getString(1);
+        if (!rowsByStage.containsKey(stage)) {
+          rowsByStage.put(stage, startGeometry(rows));
+        }
       }
     }
     startingPositions = Map.copyOf(rowsByStage);

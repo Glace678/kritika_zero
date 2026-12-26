@@ -6,11 +6,18 @@
 
 package org.jfzr.game;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.protocol.SdbSectorReader;
 
 public final class StageEntryIndexRegression {
@@ -94,8 +101,119 @@ public final class StageEntryIndexRegression {
     return count;
   }
 
+  private static void verifySqlLevelValues() throws SQLException {
+    try (var db = DriverManager.getConnection("jdbc:sqlite::memory:"); var stmt = db.createStatement()) {
+      createStageTables(stmt);
+      var spellings = java.util.List.of("12junk", "0x1.ap2", "Infinity", "4.9e1extra", "   -7.3", "junk");
+      for (int row = 0; row < spellings.size(); row++) {
+        try (var insert = db.prepareStatement("INSERT INTO StageInfo(row_id,Id,Level) VALUES(?,?,?)")) {
+          insert.setInt(1, row + 1);
+          insert.setString(2, "stage" + row);
+          insert.setString(3, spellings.get(row));
+          insert.executeUpdate();
+        }
+      }
+      var index = StageEntryIndex.read(db);
+      check(headers(db, index) == spellings.size(), "every numeric spelling follows the normal SQLite reader");
+    }
+  }
+
+  private static void createStageTables(Statement sql) throws SQLException {
+    sql.execute("CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Level TEXT,RandomSector_Enable TEXT,"
+        + "IsStageLevelByPlayer TEXT,StageType TEXT,MaxDailyPlayCount TEXT,"
+        + "StartingPosition TEXT,StartingRectangle TEXT,StartingSectorId TEXT)");
+    sql.execute("CREATE TABLE Sector(row_id INTEGER PRIMARY KEY,Id TEXT,_parent_table TEXT,"
+        + "_parent_row_id TEXT,SectorCenterPosition TEXT)");
+  }
+
+  private static Object call(Method method, Object target, Object[] arguments) throws Throwable {
+    try {
+      return method.invoke(target, arguments);
+    } catch (InvocationTargetException cause) {
+      throw cause.getCause();
+    }
+  }
+
+  private static Statement watchHeaderRead(Statement statement, AtomicBoolean pending) {
+    return (Statement) Proxy.newProxyInstance(Statement.class.getClassLoader(), new Class<?>[]{Statement.class},
+        (proxy, method, arguments) -> {
+          var result = call(method, statement, arguments);
+          if (method.getName().equals("executeQuery")
+              && arguments[0].toString().contains("FROM StageInfo t LEFT JOIN")) {
+            pending.set(true);
+          }
+          return result;
+        });
+  }
+
+  // The independent WAL writer commits strictly after header rows close and before the next real SQL query.
+  private static Connection afterHeader(Connection db, Connection writer, AtomicBoolean switched) {
+    var pending = new AtomicBoolean();
+    return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[]{Connection.class},
+        (proxy, method, arguments) -> {
+          if (!method.getName().equals("createStatement")) {
+            return call(method, db, arguments);
+          }
+          if (pending.getAndSet(false) && switched.compareAndSet(false, true)) {
+            try (var update = writer.createStatement()) {
+              update.executeUpdate("UPDATE StageInfo SET Level='9',StartingPosition='(9,9)' WHERE Id='one'");
+            }
+          }
+          return watchHeaderRead((Statement) call(method, db, arguments), pending);
+        });
+  }
+
+  private static void verifyReadGeneration(Path directory, boolean coherent) throws Exception {
+    Path file = directory.toRealPath().resolve("catalog-generation.db");
+    check(Files.notExists(file), "a new test database is required");
+    try (var owner = new Database(file.toString());
+        var reader = owner.open();
+        var writer = DriverManager.getConnection("jdbc:sqlite:" + file); var sql = reader.createStatement()) {
+      sql.execute("PRAGMA journal_mode=WAL");
+      createStageTables(sql);
+      sql.execute("INSERT INTO StageInfo(row_id,Id,Level,StartingPosition,StartingSectorId)"
+          + " VALUES(1,'one','5','(1,1)','entry')");
+      sql.execute("INSERT INTO Sector VALUES(1,'entry','StageInfo','1','(0,3,0)')");
+      var switched = new AtomicBoolean();
+      var observed = afterHeader(reader, writer, switched);
+      var stageInfos = new StageInfoDao(owner);
+      var index = readGeneration(observed, stageInfos, coherent);
+      check(switched.get(), "second client did not commit between catalog reads");
+      int firstLevel = index.lookup("one").level();
+      float firstX = stageInfos.startingPosition("one")[0];
+      System.out.printf("STAGE_READ_GENERATION level=%d spawn=%.0f%n", firstLevel, firstX);
+      check(firstLevel == 5 && firstX == 1, "mixed header and spawn generations");
+      try (var later = owner.open()) {
+        var fresh = new StageInfoDao(owner);
+        check(readGeneration(later, fresh, coherent).lookup("one").level() == 9
+            && fresh.startingPosition("one")[0] == 9, "next snapshot must see the committed update");
+      }
+    }
+  }
+
+  private static StageEntryIndex readGeneration(Connection reader, StageInfoDao stageInfos, boolean coherent)
+      throws Exception {
+    if (coherent) {
+      var method = GameCatalogIndexes.class.getDeclaredMethod(
+          "preloadStageProjection", Connection.class, StageInfoDao.class);
+      return (StageEntryIndex) method.invoke(null, reader, stageInfos);
+    }
+    // Exact former production call sequence, on the original DAO and real JDBC connection.
+    var index = StageEntryIndex.read(reader);
+    stageInfos.preloadExploration(reader);
+    if (index != null) {
+      stageInfos.preloadStartingPositions(reader);
+    }
+    return index;
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].startsWith("--stage-projection-")) {
+      verifyReadGeneration(Path.of(args[1]), args[0].equals("--stage-projection-snapshot"));
+      return;
+    }
     edges();
+    verifySqlLevelValues();
     Path seed = Path.of(args[0]).toAbsolutePath();
     check(seed.getFileName().toString().equals("static-only.db"), "expected an isolated static seed");
     check(Files.isRegularFile(seed) && seed.toRealPath().equals(seed), "invalid seed");

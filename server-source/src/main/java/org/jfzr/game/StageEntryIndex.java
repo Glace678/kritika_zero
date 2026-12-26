@@ -63,18 +63,11 @@ final class StageEntryIndex {
   private static Header header(ResultSet rows) throws SQLException {
     boolean random = Boolean.parseBoolean(rows.getString(2));
     boolean variable = Boolean.parseBoolean(rows.getString(3));
-    return new Header(random, variable, fixedLevel(rows.getString(4)), rows.getString(5), rows.getString(6));
+    return new Header(random, variable, (int) rows.getDouble(4), rows.getString(5), rows.getString(6));
   }
 
-  private static int fixedLevel(String value) {
-    if (value == null || value.isBlank()) {
-      return 0;
-    }
-    try {
-      return (int) Double.parseDouble(value.trim());
-    } catch (NumberFormatException invalid) {
-      return 0;
-    }
+  int stageCount() {
+    return headers.size();
   }
 
   // 不完整的测试数据库或有特殊排序规则的外部表沿用原查询，不把缺列误当作零值。
