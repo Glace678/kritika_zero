@@ -78,75 +78,64 @@ final class MonsterLootEquipment {
       QuestRulesDao.Value inputValue,
       String equipmentKey)
       throws Exception {
-    List<QuestRulesDao.Value> valueList = inputValue.child("EquipPartProbabilities").children();
-    List<QuestRulesDao.Value> currentValueList = inputValue.child("GradeProbability").children();
-    String text =
-        ((QuestRulesDao.Value)
-                valueList.get(
-                    owner.choose(
-                        valueList.stream()
-                            .map(
-                                localValue ->
-                                    RewardInputs.number(localValue.value("Probability"), 0.0))
-                            .toList())))
-            .value("EquipPart");
-    String currentText =
-        ((QuestRulesDao.Value)
-                currentValueList.get(
-                    owner.choose(
-                        currentValueList.stream()
-                            .map(value2 -> RewardInputs.number(value2.value("Probability"), 0.0))
-                            .toList())))
-            .value("ItemGrade");
-    QuestRulesDao.Value currentValue = inputValue.child("CreateTypeProbabilities");
-    boolean currentEnabled =
+    String part = chooseField(owner, inputValue.child("EquipPartProbabilities"), "EquipPart");
+    String grade = chooseField(owner, inputValue.child("GradeProbability"), "ItemGrade");
+    var createTypes = inputValue.child("CreateTypeProbabilities");
+    boolean randomTemplate =
         owner.choose(
                 List.of(
-                    RewardInputs.number(currentValue.value("RandomType"), 0.0),
-                    RewardInputs.number(currentValue.value("UniqueType"), 0.0)))
+                    RewardInputs.number(createTypes.value("RandomType"), 0.0),
+                    RewardInputs.number(createTypes.value("UniqueType"), 0.0)))
             == 0;
-    int[] currentRange =
+    int[] levels =
         MonsterLootDao.range(
             inputValue.value("LevelRange").isBlank()
                 ? equipmentKey
                 : inputValue.value("LevelRange"));
-    ArrayList entries = new ArrayList();
-    String localText =
-        currentEnabled
+    var candidates = candidateEquipment(connection, part, grade, levels, randomTemplate);
+    if (candidates.isEmpty()) {
+      throw new IllegalArgumentException(
+          "No DB equipment for " + part + "/" + grade + "/" + Arrays.toString(levels));
+    }
+    String item = candidates.get(owner.random.nextInt(candidates.size()));
+    var statuses = new TreeMap<String, Double>();
+    if (randomTemplate) {
+      mergeSettlementTemplateStatuses(owner, connection, grade, item, statuses);
+    }
+    var drop = new MonsterLootDao.Item(item, 1, 0L, grade, Map.copyOf(statuses));
+    return enhance(owner, connection, drop, inputValue.value("RandomEnhanceInfoId"));
+  }
+
+  private static String chooseField(
+      MonsterLootDao owner, QuestRulesDao.Value table, String field) {
+    var rows = table.children();
+    var weights = rows.stream().map(row -> RewardInputs.number(row.value("Probability"), 0.0)).toList();
+    return rows.get(owner.choose(weights)).value(field);
+  }
+
+  private static List<String> candidateEquipment(
+      Connection connection, String part, String grade, int[] levels, boolean randomTemplate)
+      throws Exception {
+    String sql =
+        randomTemplate
             ? "SELECT Id FROM ItemInfo WHERE src_file='Item/Equipment_Random.xml' AND EquipInfo_EquipPart=? AND CAST(ItemLevel AS INTEGER) BETWEEN ? AND ? ORDER BY row_id"
             : "SELECT DISTINCT Id FROM ItemInfo WHERE EquipInfo_EquipPart=? AND CAST(ItemLevel AS INTEGER) BETWEEN ? AND ? AND Grade=? AND COALESCE(lower(NoDropFromNpc),'false') NOT IN ('true','1') AND COALESCE(lower(EquipInfo_IsTemplateItem),'false') NOT IN ('true','1') ORDER BY Id";
 
-    try (PreparedStatement statement = connection.prepareStatement(localText)) {
-      statement.setString(1, text);
-      statement.setInt(2, currentRange[0]);
-      statement.setInt(3, currentRange[1]);
-      if (!currentEnabled) {
-        statement.setString(4, currentText);
+    var items = new ArrayList<String>();
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setString(1, part);
+      statement.setInt(2, levels[0]);
+      statement.setInt(3, levels[1]);
+      if (!randomTemplate) {
+        statement.setString(4, grade);
       }
-
-      try (ResultSet rows = statement.executeQuery()) {
+      try (var rows = statement.executeQuery()) {
         while (rows.next()) {
-          entries.add(rows.getString(1));
+          items.add(rows.getString(1));
         }
       }
     }
-
-    if (entries.isEmpty()) {
-      throw new IllegalArgumentException(
-          "No DB equipment for " + text + "/" + currentText + "/" + Arrays.toString(currentRange));
-    }
-
-    String text2 = (String) entries.get(owner.random.nextInt(entries.size()));
-    TreeMap sortedLookup = new TreeMap();
-    if (currentEnabled) {
-      mergeSettlementTemplateStatuses(owner, connection, currentText, text2, sortedLookup);
-    }
-
-    return enhance(
-        owner,
-        connection,
-        new MonsterLootDao.Item(text2, 1, 0L, currentText, Map.copyOf(sortedLookup)),
-        inputValue.value("RandomEnhanceInfoId"));
+    return items;
   }
 
   static void mergeSettlementTemplateStatuses(
@@ -154,7 +143,7 @@ final class MonsterLootEquipment {
       Connection connection,
       String currentText,
       String text2,
-      TreeMap sortedLookup)
+      TreeMap<String, Double> sortedLookup)
       throws Exception {
     try (PreparedStatement findStageSettlementTemplateStatus =
         connection.prepareStatement(
@@ -164,54 +153,58 @@ final class MonsterLootEquipment {
 
       try (ResultSet currentRows = findStageSettlementTemplateStatus.executeQuery()) {
         while (currentRows.next()) {
-          double amount = currentRows.getDouble(3);
-          if (currentRows.wasNull()) {
-            throw new IllegalArgumentException("Missing template equipment factor");
-          }
-
-          sortedLookup.put(currentRows.getString(1), currentRows.getDouble(2) * amount);
+          addTemplateStatus(currentRows, sortedLookup);
         }
       }
     }
   }
 
+  private static void addTemplateStatus(ResultSet row, Map<String, Double> statuses)
+      throws java.sql.SQLException {
+    double factor = row.getDouble(3);
+    if (row.wasNull()) {
+      throw new IllegalArgumentException("Missing template equipment factor");
+    }
+    statuses.put(row.getString(1), row.getDouble(2) * factor);
+  }
+
   static MonsterLootDao.Item enhance(
       MonsterLootDao owner, Connection connection, MonsterLootDao.Item inputItem, String enhanceKey)
       throws Exception {
-    if (enhanceKey != null && !enhanceKey.isBlank() && !inputItem.id().equals("Gold")) {
-      ArrayList entries = new ArrayList();
-      ArrayList currentEntries = new ArrayList();
+    if (enhanceKey == null || enhanceKey.isBlank() || inputItem.id().equals("Gold")) {
+      return inputItem;
+    }
+    var levels = new ArrayList<Integer>();
+    var weights = new ArrayList<Double>();
 
-      try (PreparedStatement findRandomEnhanceInfo =
-          connection.prepareStatement(
-              "SELECT p.EnhanceLevel,p.Probability FROM RandomEnhanceInfo i JOIN EnhanceProbability p ON p._parent_table='RandomEnhanceInfo' AND p._parent_row_id=CAST(i.row_id AS TEXT) WHERE i.Id=? ORDER BY CAST(p._ordinal AS INTEGER),p.row_id")) {
-        findRandomEnhanceInfo.setString(1, enhanceKey);
+    try (PreparedStatement findRandomEnhanceInfo =
+        connection.prepareStatement(
+            "SELECT p.EnhanceLevel,p.Probability FROM RandomEnhanceInfo i JOIN EnhanceProbability p ON p._parent_table='RandomEnhanceInfo' AND p._parent_row_id=CAST(i.row_id AS TEXT) WHERE i.Id=? ORDER BY CAST(p._ordinal AS INTEGER),p.row_id")) {
+      findRandomEnhanceInfo.setString(1, enhanceKey);
 
-        try (ResultSet rows = findRandomEnhanceInfo.executeQuery()) {
-          while (rows.next()) {
-            entries.add(rows.getInt(1));
-            currentEntries.add(RewardInputs.number(rows.getString(2), 0.0));
-          }
+      try (ResultSet rows = findRandomEnhanceInfo.executeQuery()) {
+        while (rows.next()) {
+          levels.add(rows.getInt(1));
+          weights.add(RewardInputs.number(rows.getString(2), 0.0));
         }
       }
-
-      if (entries.isEmpty()) {
-        throw new IllegalArgumentException(
-            "Missing random enhancement distribution: " + enhanceKey);
-      }
-      int currentNumber = (Integer) entries.get(owner.choose(currentEntries));
-      if (currentNumber < 0) {
-        throw new IllegalArgumentException("Negative random enhancement level");
-      }
-      return new MonsterLootDao.Item(
-          inputItem.id(),
-          inputItem.count(),
-          inputItem.gold(),
-          inputItem.grade(),
-          inputItem.status(),
-          currentNumber);
     }
-    return inputItem;
+
+    if (levels.isEmpty()) {
+      throw new IllegalArgumentException(
+          "Missing random enhancement distribution: " + enhanceKey);
+    }
+    int currentNumber = levels.get(owner.choose(weights));
+    if (currentNumber < 0) {
+      throw new IllegalArgumentException("Negative random enhancement level");
+    }
+    return new MonsterLootDao.Item(
+        inputItem.id(),
+        inputItem.count(),
+        inputItem.gold(),
+        inputItem.grade(),
+        inputItem.status(),
+        currentNumber);
   }
 
   static MonsterLootDao.Item specific(Connection connection, String specificKey, int specificIndex)

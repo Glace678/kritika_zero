@@ -94,14 +94,7 @@ public final class TownShopSync {
         sale = sellInventorySlot(connection, db, id, vendor, a, b, n, wallet);
         wallet = sale.gold();
       }
-      try (var updateGameCharacter =
-          connection.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
-        updateGameCharacter.setLong(1, wallet);
-        updateGameCharacter.setLong(2, id);
-        if (updateGameCharacter.executeUpdate() != 1) {
-          throw new IllegalStateException("Lost shop owner");
-        }
-      }
+      updateShopWallet(connection, id, wallet);
       if (buy && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()
           && StockIdentity.hasIdentityColumns(connection)) {
         TownPurchaseJournal.record(connection,
@@ -113,12 +106,26 @@ public final class TownShopSync {
       tx.execute("COMMIT");
       return new Result(wallet, add, a, b);
     } catch (Exception | Error failure) {
-      try {
-        tx.execute("ROLLBACK");
-      } catch (SQLException rollback) {
-        failure.addSuppressed(rollback);
-      }
+      rollbackShopTrade(tx, failure);
       throw failure;
+    }
+  }
+
+  private static void rollbackShopTrade(Statement tx, Throwable failure) {
+    try {
+      tx.execute("ROLLBACK");
+    } catch (SQLException rollback) {
+      failure.addSuppressed(rollback);
+    }
+  }
+
+  private static void updateShopWallet(Connection connection, long owner, long gold) throws SQLException {
+    try (var update = connection.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
+      update.setLong(1, gold);
+      update.setLong(2, owner);
+      if (update.executeUpdate() != 1) {
+        throw new IllegalStateException("Lost shop owner");
+      }
     }
   }
 
@@ -243,20 +250,7 @@ public final class TownShopSync {
           throw new IllegalArgumentException("Item cannot be sold");
         }
 
-        long price = rows2.getLong(3);
-        if (rows2.wasNull() || price < 0) {
-          if (!db.solo().enabled()) {
-            throw new IllegalArgumentException("No supported canonical selling price");
-          }
-
-          price =
-              org.jfzr.balance.SoloEconomy.sell(
-                  rows2.getInt(6), rows2.getString(5), rows2.getString(4));
-        }
-        if (price <= 0) {
-          throw new IllegalArgumentException("Unsellable item");
-        }
-
+        long price = sellingPrice(db, rows2);
         long instance = rows2.getLong(1);
         int count = rows2.getInt(2);
         long proceeds = Math.multiplyExact(price, n);
@@ -279,6 +273,23 @@ public final class TownShopSync {
         return new Sale(wallet, partial, sale);
       }
     }
+  }
+
+  private static long sellingPrice(Database db, ResultSet item) throws SQLException {
+    long price = item.getLong(3);
+    if (item.wasNull() || price < 0) {
+      if (!db.solo().enabled()) {
+        throw new IllegalArgumentException("No supported canonical selling price");
+      }
+
+      price =
+          org.jfzr.balance.SoloEconomy.sell(
+              item.getInt(6), item.getString(5), item.getString(4));
+    }
+    if (price <= 0) {
+      throw new IllegalArgumentException("Unsellable item");
+    }
+    return price;
   }
 
   private static void updateSoldInventory(
@@ -357,24 +368,8 @@ public final class TownShopSync {
       }
 
       if (!buy) {
-        var found =
-            new FeatureDb(ctx.database())
-                .inventory(clientSession.characterId()).stream()
-                    .filter(row -> row.tab() == x && row.slot() == y)
-                    .findFirst()
-                    .orElse(null);
-        ctx.sendPacket(
-            clientSession,
-            new Packet(
-                60812,
-                found == null
-                    ? BackpackSender.buildEmpty(x, y)
-                    : BackpackSender.buildDefinition(found, found.count())));
+        sendSoldSlot(ctx, clientSession, vendor, x, y);
       }
-      if (!buy && ctx.database().solo().enabled()) {
-        org.jfzr.economy.RebuyWire.publish(ctx, clientSession, vendor);
-      }
-
       GoldSender.send(ctx, clientSession, result.gold());
       ctx.sendPacket(
           clientSession, new Packet(buy ? 0x40DF : 0x8A17, EquipmentActionCodec.result(0)));
@@ -385,6 +380,20 @@ public final class TownShopSync {
       throw new IllegalStateException("NPC trade transaction failed", currentFailure);
     }
     return true;
+  }
+
+  private static void sendSoldSlot(
+      GameContext ctx, Session clientSession, String vendor, int tab, int slot) throws Exception {
+    var remaining = new FeatureDb(ctx.database()).inventory(clientSession.characterId()).stream()
+        .filter(item -> item.tab() == tab && item.slot() == slot)
+        .findFirst();
+    byte[] update = remaining.isEmpty()
+        ? BackpackSender.buildEmpty(tab, slot)
+        : BackpackSender.buildDefinition(remaining.get(), remaining.get().count());
+    ctx.sendPacket(clientSession, new Packet(60812, update));
+    if (ctx.database().solo().enabled()) {
+      org.jfzr.economy.RebuyWire.publish(ctx, clientSession, vendor);
+    }
   }
 
   private TownShopSync() {}

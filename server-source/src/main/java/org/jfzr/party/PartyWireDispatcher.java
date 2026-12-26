@@ -23,7 +23,8 @@ final class PartyWireDispatcher {
       BiConsumer<Session, Packet> sink) {
     switch (opcode) {
       case PartyModels.OP_C2S_REQUEST_CREATE_PARTY -> onCreate(service, sender, r);
-      case PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE -> service.setReady(sender, r.remaining() > 0 && r.u8() != 0);
+      case PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE ->
+          service.setReady(sender, r.remaining() > 0 && r.u8() != 0);
       case PartyModels.OP_C2S_INVITE -> service.invite(sender, readOptStr(r));
       case PartyModels.OP_C2S_REQUEST_MY_PARTY_INFO -> onMyParty(service, sender, sink);
       case PartyModels.OP_C2S_START_ENTER_WAITING -> service.startEnterWaiting(sender, readOptI32(r));
@@ -59,7 +60,8 @@ final class PartyWireDispatcher {
     int maxMembers = (int) r.u32();
     String password = PartyModels.readWString(r);
     boolean autoAccept = r.u8() != 0;
-    service.createParty(sender, title, region, stageHash, sender.currentStage(), difficulty, maxMembers, password, autoAccept);
+    service.createParty(sender, title, region, stageHash, sender.currentStage(),
+        difficulty, maxMembers, password, autoAccept);
   }
 
   private static void onChangeInfo(PartyRuntimeService service, Session sender, PacketReader r) {
@@ -71,7 +73,8 @@ final class PartyWireDispatcher {
     int maxMembers = (int) r.u32();
     String password = PartyModels.readWString(r);
     boolean autoAccept = r.u8() != 0;
-    service.changePartyInfo(sender, partySerial, title, region, stageHash, difficulty, maxMembers, password, autoAccept);
+    service.changePartyInfo(sender, partySerial, title, region, stageHash, difficulty,
+        maxMembers, password, autoAccept);
   }
 
   private static void onJoin(PartyRuntimeService service, Session sender, PacketReader r) {
@@ -110,7 +113,8 @@ final class PartyWireDispatcher {
       PartyRuntimeService service, Session sender, PacketReader r, BiConsumer<Session, Packet> sink) {
     int serial = readOptI32(r);
     PartySnapshot info = service.getPartyInfo(serial);
-    boolean mine = info != null && info.members().stream().anyMatch(m -> m.characterId() == sender.characterId());
+    boolean mine = info != null && info.members().stream()
+        .anyMatch(member -> member.characterId() == sender.characterId());
     sink.accept(sender, PartyModels.encodePartyInfoResult(info, mine));
   }
 
@@ -122,7 +126,8 @@ final class PartyWireDispatcher {
 
   private static void onPlayerList(
       PartyRuntimeService service, Session sender, BiConsumer<Session, Packet> sink) {
-    sink.accept(sender, PartyModels.encodePlayerListForInviteResult(service.listPlayersForInvite(sender.characterId())));
+    var players = service.listPlayersForInvite(sender.characterId());
+    sink.accept(sender, PartyModels.encodePlayerListForInviteResult(players));
   }
 
   private static void onStepWarp(PartyRuntimeService service, Session sender, PacketReader r) {
