@@ -17,8 +17,37 @@ import org.sqlite.Function;
 final class StageRuleSourceRace {
   private StageRuleSourceRace() {}
 
+  public static void main(String[] args) throws Exception {
+    if (args.length == 2 && "--same-time-replacement".equals(args[0])) {
+      verify(Path.of(args[1]));
+      System.out.println("same-time source replacement and administrator rule preserved");
+      return;
+    }
+    if (args.length != 3 || !"--static-source-catalog".equals(args[0])) {
+      throw new IllegalArgumentException("Pass a fresh projected catalog or the same-time fixture directory");
+    }
+    Path root = Path.of(args[1]).toRealPath();
+    try (var connection = DriverManager.getConnection("jdbc:sqlite:" + Path.of(args[2]))) {
+      expect(value(connection, "SELECT COUNT(*) FROM gameplay_import_state").equals("0"), "new static catalog required");
+      connection.setAutoCommit(false);
+      int cold = StageLicenseRulesImporter.refreshChangedLicenseSources(connection, root);
+      connection.commit();
+      long start = System.nanoTime();
+      int unchanged = StageLicenseRulesImporter.refreshChangedLicenseSources(connection, root);
+      connection.commit();
+      long ns = System.nanoTime() - start;
+      expect(cold > 0 && unchanged == 0, "expected one source import and an unchanged warm catalog");
+      System.out.printf("catalog sources=%d unchanged=%d warm_ns=%d%n", cold, unchanged, ns);
+    }
+  }
+
   static void verify(Path folder) throws Exception {
-    Path root = Files.createDirectory(folder.resolve("rule-race")).toRealPath();
+    replacement(folder.resolve("rule-race"), 0);
+    replacement(folder.resolve("rule-race-parallel"), 6);
+  }
+
+  private static void replacement(Path fixture, int extraSources) throws Exception {
+    Path root = Files.createDirectory(fixture).toRealPath();
     Path later = root.resolve("Z.xml");
     Files.writeString(root.resolve("GeneralInfo.xml"), "<root/>");
     String template = "<root><item type='Fixture::StageInfo'><Id value='S'/><DifficultyInfos>"
@@ -29,11 +58,21 @@ final class StageRuleSourceRace {
     byte[] incoming = template.replace("OLD", "NEW").getBytes(StandardCharsets.UTF_8);
     try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("only-test.db"))) {
       schema(connection);
+      try (var insert = connection.prepareStatement("INSERT INTO StageInfo VALUES(?,?,?)")) {
+        for (int index = 0; index < extraSources; index++) {
+          String name = "Y" + index + ".xml";
+          Files.writeString(root.resolve(name), "<root/>");
+          insert.setInt(1, index + 2);
+          insert.setString(2, "extra" + index);
+          insert.setString(3, name);
+          insert.executeUpdate();
+        }
+      }
       replaceAfterFirstSource(connection, later, incoming);
       connection.setAutoCommit(false);
       int changed = StageLicenseRulesImporter.refreshChangedLicenseSources(connection, root);
       connection.commit();
-      expect(changed == 2, "expected both sources");
+      expect(changed == 2 + extraSources, "expected every declared source");
       expect(value(connection, "SELECT rule_value FROM stage_difficulty_rule WHERE difficulty='NORMAL'").equals("NEW"),
           "the changed source was not imported");
       expect(value(connection, "SELECT rule_value FROM stage_difficulty_rule WHERE difficulty='HARD'").equals("CUSTOM"),

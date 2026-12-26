@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -72,7 +73,7 @@ public final class StageLicenseRulesImporter {
     return sources;
   }
 
-  private record Input(Source owner, Path path) {}
+  private record Input(Source owner, Path path, String stamp) {}
 
   private static Map<String, String> previousStamps(Connection connection) throws Exception {
     var prior = new java.util.HashMap<String, String>();
@@ -91,20 +92,15 @@ public final class StageLicenseRulesImporter {
   static int refreshChangedLicenseSources(Connection connection, Path root) throws Exception {
     var sources = sourcesFor(connection, root);
     var prior = previousStamps(connection);
-    var inputs = new ArrayList<Input>(sources.size());
-    for (Source source : sources.values()) {
-      inputs.add(new Input(source, safeFile(root, source.relative)));
-    }
-    String[] stamps = readStamps(inputs);
+    var inputs = checkedInputs(root, sources.values());
     String sql = "INSERT INTO gameplay_import_state(source,stamp) VALUES(?,?) "
         + "ON CONFLICT(source) DO UPDATE SET stamp=excluded.stamp";
     int changed = 0;
     var importer = new StampReader();
     try (var update = connection.prepareStatement(sql)) {
-      for (int index = 0; index < inputs.size(); index++) {
-        Input input = inputs.get(index);
+      for (Input input : inputs) {
         String key = IMPORT_VERSION + ":" + input.owner().relative;
-        if (stamps[index].equals(prior.get(key))) {
+        if (input.stamp().equals(prior.get(key))) {
           continue;
         }
         // A restore can replace a source after the parallel preflight. Stamp the stream we parse.
@@ -118,27 +114,30 @@ public final class StageLicenseRulesImporter {
     return changed;
   }
 
-  private static String[] readStamps(java.util.List<Input> inputs) throws Exception {
-    var stamps = new String[inputs.size()];
-    int threads = Math.min(4, Math.min(Runtime.getRuntime().availableProcessors(), inputs.size()));
-    if (threads <= 1 || inputs.size() < 4) {
+  // Resolve every declared input through the same boundary before reading it. Only the
+  // independent disk work is parallel; SQL still starts once *all* ordered inputs succeed.
+  private static List<Input> checkedInputs(Path root, java.util.Collection<Source> sources)
+      throws Exception {
+    var inputs = new ArrayList<Input>(sources.size());
+    int threads = Math.min(4, Math.min(Runtime.getRuntime().availableProcessors(), sources.size()));
+    if (threads < 2 || sources.size() < 4) {
       var reader = new StampReader();
-      for (int index = 0; index < inputs.size(); index++) {
-        stamps[index] = reader.stamp(inputs.get(index).path(), inputs.get(index).owner());
+      for (Source source : sources) {
+        inputs.add(reader.check(root, source));
       }
-      return stamps;
+      return inputs;
     }
     var readers = ThreadLocal.withInitial(StampReader::new);
     var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
     try {
-      var work = new ArrayList<java.util.concurrent.Future<String>>(inputs.size());
-      for (Input input : inputs) {
-        work.add(pool.submit(() -> readers.get().stamp(input.path(), input.owner())));
+      var work = new ArrayList<java.util.concurrent.Future<Input>>(sources.size());
+      for (Source source : sources) {
+        work.add(pool.submit(() -> readers.get().check(root, source)));
       }
-      for (int index = 0; index < work.size(); index++) {
-        stamps[index] = awaitLicenseStamp(work.get(index));
+      for (var pending : work) {
+        inputs.add(awaitLicenseStamp(pending));
       }
-      return stamps;
+      return inputs;
     } finally {
       pool.shutdownNow();
     }
@@ -232,7 +231,8 @@ public final class StageLicenseRulesImporter {
       messageDigest.update((byte) (source.general ? 1 : 0));
     }
 
-    String stamp(Path sourcePath, Source source) throws Exception {
+    Input check(Path root, Source source) throws Exception {
+      Path sourcePath = safeFile(root, source.relative);
       begin(source);
       try (InputStream in = Files.newInputStream(sourcePath)) {
         int read;
@@ -240,7 +240,7 @@ public final class StageLicenseRulesImporter {
           messageDigest.update(buffer, 0, read);
         }
       }
-      return finish(sourcePath);
+      return new Input(source, sourcePath, finish(sourcePath));
     }
 
     String importFile(Connection connection, Input input) throws Exception {
@@ -269,7 +269,7 @@ public final class StageLicenseRulesImporter {
     }
   }
 
-  private static String awaitLicenseStamp(java.util.concurrent.Future<String> stampFuture)
+  private static Input awaitLicenseStamp(java.util.concurrent.Future<Input> stampFuture)
       throws Exception {
     try {
       return stampFuture.get();

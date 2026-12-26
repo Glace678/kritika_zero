@@ -32,7 +32,6 @@ import org.jfzr.protocol.LoginBusinessFrames;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
-import org.jfzr.util.Hex;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -50,10 +49,12 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
   private static final int OP_LOGON_RESULT = 22454;
   private final GameContext ctx;
   private final LoginBusinessFrames loginFrames;
+  private final GatewayBusinessRequests requests;
 
   public GatewayHandler(GameContext inputCtx) {
     this.ctx = inputCtx;
     this.loginFrames = inputCtx.loginFrames();
+    this.requests = new GatewayBusinessRequests(inputCtx, loginFrames);
   }
 
   @Override
@@ -83,33 +84,8 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
   }
 
   private void handlePacket(Session clientSession, Packet packet) {
-    if (!clientSession.keepAliveStarted()) {
-      clientSession.keepAliveStarted(true);
-      this.ctx.startKeepAlive(clientSession);
-      log.info(
-          "[Gateway] 收到首个上行帧 op=0x{} —— 启动保活（{}s）",
-          Integer.toHexString(packet.opcode()).toUpperCase(),
-          this.ctx.config().keepAliveSec());
-    }
-
+    this.requests.beginPacket(clientSession, packet);
     switch (packet.opcode()) {
-      case 2151:
-        this.onAccountOption(clientSession, packet);
-        break;
-      case 4761:
-        this.onRequestSwitchChannel(clientSession, packet);
-        break;
-      case 10444:
-        this.onKnownNoReply(clientSession, packet);
-        break;
-      case 33002:
-        try {
-          this.ctx.sendPacket(
-              clientSession, this.loginFrames.requestedAccountOption(clientSession, packet));
-        } catch (IllegalArgumentException rejected) {
-          log.debug("[Gateway] Invalid account option query len={}", packet.bodyLength());
-        }
-        break;
       case 28971:
         this.handleLogOn(clientSession, packet);
         break;
@@ -117,32 +93,11 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
         if (FeatureConfig.GATEWAY_CASH_REPLY) {
           this.onRequestCashInfoGateway(clientSession);
         } else {
-          this.onKnownNoReply(clientSession, packet);
-        }
-        break;
-      case 38875:
-        this.loginFrames.clearInputCommandReset(clientSession, packet);
-        break;
-      case 58185:
-        log.info("[Gateway] 客户端请求关闭（0xE349 ShutDown）—— 会话正常收尾");
-        clientSession.shutdownRequested(true);
-        break;
-      case 63239:
-        this.onRequestChannelList(clientSession, packet);
-        break;
-      case 63849:
-        try {
-          this.loginFrames.updateAccountOption(clientSession, packet);
-        } catch (IllegalArgumentException rejected) {
-          log.debug("[Gateway] Invalid account option update len={}", packet.bodyLength());
+          this.requests.onKnownNoReply(clientSession, packet);
         }
         break;
       default:
-        this.ctx.recordUnhandledOpcode(packet.opcode());
-        log.info(
-            "[Gateway] \u672a\u5b9e\u73b0 op=0x{} body={}",
-            Integer.toHexString(packet.opcode()).toUpperCase(),
-            Hex.toHex(packet.body()));
+        this.requests.handle(clientSession, packet);
     }
   }
 
@@ -260,36 +215,6 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
     }
   }
 
-  private void onRequestChannelList(Session clientSession, Packet packet) {
-    log.info(
-        "[Gateway] RequestChannelList \u6536\u5230 body={} \u2192 \u56de AccountOption +"
-            + " ChannelList",
-        Hex.toHex(packet.body()));
-    if (!clientSession.accountOptionSent()) {
-      Packet currentPacket = this.loginFrames.byOpcode(clientSession, 2151);
-      this.ctx.sendPacket(clientSession, currentPacket);
-      clientSession.accountOptionSent(true);
-      log.info(
-          "[Gateway]   \u5148\u53d1 #15 AccountOption op=0x0867 ({}B)",
-          currentPacket.body().length);
-    } else {
-      log.info("[Gateway]   AccountOption \u5df2\u53d1\u8fc7\uff0c\u8df3\u8fc7");
-    }
-
-    Packet localPacket = this.loginFrames.byOpcode(clientSession, 32267);
-    this.ctx.sendPacket(clientSession, localPacket);
-    log.info("[Gateway]   \u518d\u53d1 #16 ChannelList op=0x7E0B ({}B)", localPacket.body().length);
-    this.ctx.startAutoAdvance(clientSession);
-  }
-
-  private void onRequestSwitchChannel(Session clientSession, Packet packet) {
-    clientSession.switchChannelRequested(true);
-    log.info(
-        "[Gateway] RequestSwitchChannel \u6536\u5230 body={} \u2192 \u56de AllowSwitchChannel",
-        Hex.toHex(packet.body()));
-    this.ctx.sendPacket(clientSession, this.loginFrames.byOpcode(clientSession, 28780));
-  }
-
   private void onRequestCashInfoGateway(Session clientSession) {
     try {
       long accountId = resolveSessionAccountId(clientSession, clientSession.account());
@@ -309,32 +234,6 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
     } catch (Exception failure) {
       log.warn("[shop] \u7f51\u5173\u70b9\u5238\u5e94\u7b54\u5931\u8d25: {}", failure.getMessage());
     }
-  }
-
-  private void onAccountOption(Session clientSession, Packet packet) {
-    log.info(
-        "[Gateway] AccountOption \u8bf7\u6c42 body={} \u2192 \u56de AccountOption",
-        Hex.toHex(packet.body()));
-    this.ctx.sendPacket(clientSession, this.loginFrames.byOpcode(clientSession, 2151));
-  }
-
-  private void onKnownNoReply(Session clientSession, Packet packet) {
-    log.info(
-        "[Gateway] {} 请求 op=0x{} body={} —— 官方不回包，仅记录",
-        new Object[] {
-          nameOf(packet.opcode()),
-          Integer.toHexString(packet.opcode()).toUpperCase(),
-          Hex.toHex(packet.body())
-        });
-  }
-
-  private static String nameOf(int nameOfIndex) {
-    return switch (nameOfIndex) {
-      case 10444 -> "(0x28CC)";
-      case 32119 -> "_RequestCashInfo";
-      case 33002 -> "GetAccountOption";
-      default -> "?";
-    };
   }
 
   private long resolveSessionAccountId(Session clientSession, String accountName) {

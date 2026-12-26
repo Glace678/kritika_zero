@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -48,8 +49,9 @@ public final class ExplorationEffectCatalogService {
       return new ExplorationEffectCatalogService(new CatalogSummary(0, existing.size(), 0, List.of()), fallback);
     }
     List<Path> stages;
-    try (var walk = Files.walk(stageRoot, 3)) {
-      stages = walk.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".xml")).toList();
+    try (var walk = Files.find(stageRoot, 3, (path, attrs) ->
+        path.toString().endsWith(".xml") && regularEntry(path, attrs))) {
+      stages = walk.toList();
     }
     for (Path stage : stages) {
       addMissingBindings(stage, existing, fallback, bindings);
@@ -63,15 +65,18 @@ public final class ExplorationEffectCatalogService {
     if (!Files.isDirectory(root)) {
       return names;
     }
-    try (var walk = Files.walk(root, 6)) {
-      walk.filter(Files::isRegularFile).forEach(path -> {
-        String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
-        if (name.endsWith(".effectinfo") || name.endsWith(".xml")) {
-          names.add(name);
-        }
-      });
+    try (var walk = Files.find(root, 6, ExplorationEffectCatalogService::regularEntry)) {
+      walk.map(path -> path.getFileName().toString().toLowerCase(Locale.ROOT))
+          .filter(name -> name.endsWith(".effectinfo") || name.endsWith(".xml"))
+          .forEach(names::add);
     }
     return names;
+  }
+
+  // The walker has already read ordinary file attributes. Links retain the previous
+  // isRegularFile semantics; traversal still never follows directory links.
+  private static boolean regularEntry(Path path, BasicFileAttributes attrs) {
+    return attrs.isRegularFile() || (attrs.isSymbolicLink() && Files.isRegularFile(path));
   }
 
   private static boolean mentionsEffect(String source) {

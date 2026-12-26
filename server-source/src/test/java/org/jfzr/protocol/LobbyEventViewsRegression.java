@@ -115,7 +115,71 @@ public final class LobbyEventViewsRegression {
     }
   }
 
+  private static void verifyOrdinaryGateway(Path privateDb) throws Exception {
+    var config = org.jfzr.config.ServerConfig.load();
+    Path selected = Path.of(config.databasePath()).toRealPath();
+    require(selected.equals(privateDb.toRealPath()), "dedicated fixture DB required");
+    try (var game = org.jfzr.game.GameContext.create(config)) {
+      var channel = new io.netty.channel.embedded.EmbeddedChannel();
+      try {
+        var user = new org.jfzr.session.Session("ordinary-channel-demo", channel, org.jfzr.session.Stage.GATEWAY);
+        var gateway = new org.jfzr.handler.GatewayHandler(game);
+        // Public channel information and local preferences only. No credentials, customer account or login.
+        gatewayStep(gateway, user, channel, 63239, "first-list");
+        require(user.keepAliveStarted() && !user.accountOptionSent(), "guest must not receive account options");
+        gatewayStep(gateway, user, channel, 63239, "next-list");
+        gatewayStep(gateway, user, channel, 4761, "switch-channel");
+        require(user.switchChannelRequested(), "channel transition was not recorded");
+        gatewayStep(gateway, user, channel, 2151, "local-option");
+        gatewayStep(gateway, user, channel, 10444, "acknowledged-without-reply");
+        gatewayStep(gateway, user, channel, 58185, "normal-close");
+        require(user.shutdownRequested(), "normal client close was not recorded");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+  }
+
+  private static void gatewayStep(org.jfzr.handler.GatewayHandler gateway, org.jfzr.session.Session user,
+      io.netty.channel.embedded.EmbeddedChannel channel, int operation, String name) throws Exception {
+    String outcome = "handled";
+    try {
+      gateway.onPacket(user, new Packet(operation, new byte[0]));
+    } catch (IllegalArgumentException | IllegalStateException refused) {
+      String reason = refused.getMessage();
+      boolean accountRequired = "Authenticated account required".equals(reason);
+      boolean transferDenied = "Cannot transfer an unauthenticated session".equals(reason);
+      if (!accountRequired && !transferDenied) {
+        throw refused;
+      }
+      outcome = "account-required";
+    }
+    channel.runPendingTasks();
+    var sizes = new java.util.ArrayList<Integer>();
+    var digest = MessageDigest.getInstance("SHA-256");
+    Object outgoing;
+    while ((outgoing = channel.readOutbound()) != null) {
+      try {
+        if (!(outgoing instanceof io.netty.buffer.ByteBuf bytes)) {
+          throw new AssertionError("ordinary gateway returned an unexpected transport type");
+        }
+        byte[] copy = new byte[bytes.readableBytes()];
+        bytes.getBytes(bytes.readerIndex(), copy);
+        sizes.add(copy.length);
+        digest.update(copy);
+      } finally {
+        io.netty.util.ReferenceCountUtil.release(outgoing);
+      }
+    }
+    String fingerprint = HexFormat.of().formatHex(digest.digest());
+    System.out.println("ORDINARY-GATEWAY " + name + " " + outcome + " " + sizes + " " + fingerprint);
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--ordinary-gateway")) {
+      verifyOrdinaryGateway(Path.of(args[1]));
+      return;
+    }
     if (args.length == 2 && args[0].equals("--catalog")) {
       printStaticFrames(Path.of(args[1]));
       return;
