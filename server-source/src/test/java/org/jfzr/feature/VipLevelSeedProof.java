@@ -1,4 +1,4 @@
-// 【职责】从静态目录只读复制 VIP 规则，检查真实 SQLite 对重复启动与差异修复的行为。
+// 【职责】只读复制 VIP 规则，并核查商店目录重复启动、触发器缺口和真实字段变更。
 // 【输入输出】真实创建好的目录 DB → 新内存库中的变更计数，不打开玩家表。
 // 【不变量】原目录只读；无差异时不制造写入，缺失或损坏的一行仍会恢复。
 // 【复核】JDK 21 + 项目 SQLite JDBC，执行本类 main 及完整生产启动。
@@ -43,9 +43,37 @@ public final class VipLevelSeedProof {
     }
   }
 
+  private static void productCatalogTriggers() throws Exception {
+    try (var db = DriverManager.getConnection("jdbc:sqlite::memory:"); var sql = db.createStatement()) {
+      sql.execute("CREATE TABLE feature_state(k TEXT PRIMARY KEY,v TEXT)");
+      sql.execute("CREATE TABLE ItemInfo(id INTEGER)");
+      sql.execute("CREATE TABLE CashOptionTable(id INTEGER)");
+      sql.execute("CREATE TABLE cash_product(id INTEGER PRIMARY KEY, price_point INTEGER, sold_count INTEGER)");
+      sql.execute("CREATE TABLE cash_shop_category(id INTEGER, name TEXT)");
+      sql.execute("INSERT INTO cash_product VALUES(1,10,0)");
+      CatalogSeedStamp.installInvalidators(db);
+      CatalogSeedStamp.store(db, "fixture-source");
+      require(CatalogSeedStamp.matches(db, "fixture-source"), "complete product invalidators not found");
+      require(!CatalogSeedStamp.matches(db, "different-source"), "different product source reused a marker");
+      sql.execute("DROP TRIGGER feature_seed_invalidate_iteminfo_delete");
+      sql.execute("CREATE TRIGGER feature_seed_invalidate_iteminfo_delete_copy "
+          + "AFTER DELETE ON ItemInfo BEGIN SELECT 1; END");
+      require(!CatalogSeedStamp.matches(db, "fixture-source"), "similar trigger substituted for a missing one");
+      CatalogSeedStamp.installInvalidators(db);
+      sql.execute("UPDATE cash_product SET sold_count=1 WHERE id=1");
+      require(CatalogSeedStamp.matches(db, "fixture-source"), "an ordinary sale invalidated static data");
+      sql.execute("UPDATE cash_product SET price_point=11 WHERE id=1");
+      require(!CatalogSeedStamp.matches(db, "fixture-source"), "a changed catalog price kept a stale marker");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
-    if (args.length != 1) {
-      throw new IllegalArgumentException("A read-only static catalog path is required.");
+    if (args.length < 1 || args.length > 2) {
+      throw new IllegalArgumentException("Expected: read-only static catalog [resource root].");
+    }
+    productCatalogTriggers();
+    if (args.length == 2) {
+      System.out.println("catalog_source_metadata_sha256=" + CatalogSeedStamp.sourceDigest(args[1]));
     }
     String sourceUri = Path.of(args[0]).toRealPath().toUri().toASCIIString() + "?mode=ro&immutable=1";
     try (var source = DriverManager.getConnection("jdbc:sqlite:" + sourceUri);

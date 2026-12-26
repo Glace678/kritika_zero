@@ -4,19 +4,21 @@
 // 【复核】比较空库、重复启动与中间行改变后的结果。
 package org.jfzr.feature;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
-import org.jfzr.data.Database;
 
 final class CatalogSeedStamp {
   private CatalogSeedStamp() {}
@@ -27,6 +29,9 @@ final class CatalogSeedStamp {
   private static final List<String> TABLES =
       List.of("ItemInfo", "CashOptionTable", "cash_product", "cash_shop_category");
   private static final List<String> VERBS = List.of("INSERT", "UPDATE", "DELETE");
+  private static final List<String> REQUIRED_TRIGGERS = requiredTriggerNames();
+  private static final String TRIGGER_SLOTS =
+      String.join(",", java.util.Collections.nCopies(REQUIRED_TRIGGERS.size(), "?"));
   // sold_count is intentionally excluded: sales do not change any seeded catalog field.
   private static final String CATALOG_COLUMNS =
       "id,product_id,source,cash_option_id,item_row_id,item_id,"
@@ -35,43 +40,67 @@ final class CatalogSeedStamp {
           + "product_type,product_tag,is_new,"
           + "sale_period_start,sale_period_end";
 
+  private record Source(String name, long bytes, long modifiedMillis) {}
+
   static String sourceDigest(String root) throws Exception {
     var digest = MessageDigest.getInstance("SHA-256");
-    if (root == null || root.isBlank()) {
-      return HexFormat.of().formatHex(digest.digest());
-    }
-    Path database = Path.of(root).resolve("Common/Database");
-    for (Path source : catalogSources(database)) {
-      field(digest, portable(database.relativize(source)));
-      field(digest, Long.toString(Files.size(source)));
-      field(digest, Long.toString(Files.getLastModifiedTime(source).toMillis()));
+    if (root != null && !root.isBlank()) {
+      for (Source source : catalogSources(Path.of(root).resolve("Common/Database"))) {
+        field(digest, source.name());
+        field(digest, Long.toString(source.bytes()));
+        field(digest, Long.toString(source.modifiedMillis()));
+      }
     }
     return HexFormat.of().formatHex(digest.digest());
   }
 
-  private static List<Path> catalogSources(Path database) throws java.io.IOException {
-    var paths = new ArrayList<Path>();
+  private static List<Source> catalogSources(Path database) throws IOException {
+    var sources = new ArrayList<Source>();
     if (!Files.isDirectory(database)) {
-      return paths;
+      return sources;
     }
-    try (var children = Files.list(database)) {
-      children.filter(Files::isRegularFile).filter(CatalogSeedStamp::catalogSource).forEach(paths::add);
+    try (var children = Files.newDirectoryStream(database)) {
+      for (Path file : children) {
+        if (catalogSource(file) && Files.isRegularFile(file)) {
+          remember(database, file, Files.readAttributes(file, BasicFileAttributes.class), sources);
+        }
+      }
     }
     for (String directory : List.of("Item", "CashOption", "CashOptionTable")) {
-      appendXmlFiles(database.resolve(directory), paths);
+      appendXmlFiles(database, database.resolve(directory), sources);
     }
-    paths.sort(Comparator.comparing(path -> portable(database.relativize(path))));
-    return paths;
+    sources.sort(Comparator.comparing(Source::name));
+    return sources;
   }
 
-  private static void appendXmlFiles(Path directory, List<Path> paths) throws java.io.IOException {
+  private static void remember(Path root, Path file, BasicFileAttributes attrs, List<Source> sources) {
+    String name = portable(root.relativize(file));
+    sources.add(new Source(name, attrs.size(), attrs.lastModifiedTime().toMillis()));
+  }
+
+  private static void appendXmlFiles(Path root, Path directory, List<Source> sources) throws IOException {
     if (!Files.isDirectory(directory)) {
       return;
     }
-    try (var children = Files.walk(directory)) {
-      children.filter(Files::isRegularFile)
-          .filter(path -> path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml"))
-          .forEach(paths::add);
+    Files.walkFileTree(directory, new SimpleFileVisitor<Path>() {
+      @Override
+      public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+        if (file.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml")) {
+          rememberXml(root, file, attrs, sources);
+        }
+        return FileVisitResult.CONTINUE;
+      }
+    });
+  }
+
+  private static void rememberXml(Path root, Path file, BasicFileAttributes attrs, List<Source> sources)
+      throws IOException {
+    // The tree walk does not follow directory links. Ordinary file links still use their target metadata.
+    if (attrs.isSymbolicLink() && Files.isRegularFile(file)) {
+      attrs = Files.readAttributes(file, BasicFileAttributes.class);
+    }
+    if (attrs.isRegularFile()) {
+      remember(root, file, attrs, sources);
     }
   }
 
@@ -87,10 +116,7 @@ final class CatalogSeedStamp {
   }
 
   private static void field(MessageDigest digest, String value) {
-    if (value == null) {
-      digest.update((byte) 0);
-      return;
-    }
+    // All source fields are present; retain the existing non-null field marker.
     digest.update((byte) 1);
     byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
     int n = utf8.length;
@@ -100,64 +126,26 @@ final class CatalogSeedStamp {
     digest.update(utf8);
   }
 
-  private static String catalogDigest(Connection connection) throws Exception {
-    var digest = MessageDigest.getInstance("SHA-256");
-    try (var statement = connection.createStatement()) {
-      rows(digest, statement, "SELECT " + CATALOG_COLUMNS + " FROM cash_product ORDER BY id");
-      boolean categoryTable;
-      try (var currentRows =
-          statement.executeQuery(
-              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cash_shop_category'")) {
-        categoryTable = currentRows.next();
-      }
-      if (categoryTable) {
-        rows(digest, statement, "SELECT id,name FROM cash_shop_category ORDER BY id");
+  private static List<String> requiredTriggerNames() {
+    var names = new ArrayList<String>();
+    for (String table : TABLES) {
+      for (String verb : VERBS) {
+        names.add(trigger(table, verb));
       }
     }
-    return HexFormat.of().formatHex(digest.digest());
-  }
-
-  private static void rows(MessageDigest digest, Statement statement, String sql)
-      throws Exception {
-    field(digest, sql);
-    try (var rows = statement.executeQuery(sql)) {
-      int columns = rows.getMetaData().getColumnCount();
-      while (rows.next()) {
-        for (int i = 1; i <= columns; i++) {
-          field(digest, rows.getString(i));
-        }
-      }
-    }
-  }
-
-  private static boolean triggerExists(PreparedStatement findSqliteMaster, String name)
-      throws Exception {
-    findSqliteMaster.setString(1, name);
-    try (var rows = findSqliteMaster.executeQuery()) {
-      return rows.next();
-    }
+    return List.copyOf(names);
   }
 
   private static boolean triggersPresent(Connection connection) throws Exception {
-    try (var findSqliteMaster =
-        connection.prepareStatement(
-            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?")) {
-      for (String table : TABLES) {
-        if (!tableTriggersPresent(findSqliteMaster, table)) {
-          return false;
-        }
+    String sql = "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN (" + TRIGGER_SLOTS + ")";
+    try (var query = connection.prepareStatement(sql)) {
+      for (int i = 0; i < REQUIRED_TRIGGERS.size(); i++) {
+        query.setString(i + 1, REQUIRED_TRIGGERS.get(i));
+      }
+      try (var row = query.executeQuery()) {
+        return row.next() && row.getInt(1) == REQUIRED_TRIGGERS.size();
       }
     }
-    return true;
-  }
-
-  private static boolean tableTriggersPresent(PreparedStatement findTrigger, String table) throws Exception {
-    for (String verb : VERBS) {
-      if (!triggerExists(findTrigger, trigger(table, verb))) {
-        return false;
-      }
-    }
-    return true;
   }
 
   static boolean matches(Connection connection, String source) throws Exception {

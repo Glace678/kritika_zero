@@ -58,49 +58,59 @@ public final class SdbImporter {
       throw new IllegalStateException("枚举目录失败: " + root, failure);
     }
     log.info("发现 {} 个 XML 文件", files.size());
-    // A complete directory walk already includes every local XML exactly once.
-    for (Path file : files) {
-      String sourceName = root.relativize(file).toString().replace('\\', '/');
-      try {
-        parseFile(file, sourceName);
-      } catch (Exception failure) {
-        throw new IllegalStateException("SDB import stopped at " + sourceName, failure);
-      }
+    if (!files.isEmpty()) {
+      importFiles(root, files);
     }
     return rows.report();
   }
 
-  private void parseFile(Path file, String sourceFile) throws Exception {
-    byte[] allBytes = Files.readAllBytes(file);
-    XMLInputFactory xmlInputFactory = XMLInputFactory.newInstance();
-    xmlInputFactory.setProperty("javax.xml.stream.isCoalescing", Boolean.TRUE);
-    xmlInputFactory.setProperty("javax.xml.stream.supportDTD", Boolean.FALSE);
-    xmlInputFactory.setProperty("javax.xml.stream.isSupportingExternalEntities", Boolean.FALSE);
-
-    try (ByteArrayInputStream sourceStream = new ByteArrayInputStream(allBytes);
-        Connection connection = this.db.open()) {
+  // The staging database is private to this import. Keep one session, but commit each source.
+  private void importFiles(Path root, List<Path> files) {
+    String sourceName = root.relativize(files.getFirst()).toString().replace('\\', '/');
+    try (var connection = db.open()) {
       connection.setAutoCommit(false);
-      String digest =
-          java.util.HexFormat.of()
-              .formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(allBytes));
-      createImportMetadataTables(connection);
-      if (commitMatchingSource(connection, sourceFile, digest)) {
-        return;
-      }
-      LinkedHashMap<String, PreparedStatement> statementsByShape = new LinkedHashMap<>();
-      XMLStreamReader reader = createSourceReader(xmlInputFactory, sourceStream, allBytes);
-      try (AutoCloseable statements = () -> closeStatements(statementsByShape.values());
-          AutoCloseable source = reader::close) {
-        var scanner = new RecordScanner();
-        scanner.read(reader);
-        writeSourceRows(connection, statementsByShape, scanner.entries, sourceFile);
-        stampImportedSource(connection, sourceFile, digest);
+      try {
+        createImportMetadataTables(connection);
+        var factory = sourceFactory();
+        for (Path file : files) {
+          sourceName = root.relativize(file).toString().replace('\\', '/');
+          importFile(connection, file, sourceName, factory);
+          connection.commit();
+        }
       } catch (Exception failure) {
         rollbackImport(connection, failure);
         throw failure;
       }
+    } catch (Exception failure) {
+      throw new IllegalStateException("SDB import stopped at " + sourceName, failure);
+    }
+  }
 
-      connection.commit();
+  private static XMLInputFactory sourceFactory() {
+    XMLInputFactory factory = XMLInputFactory.newInstance();
+    factory.setProperty("javax.xml.stream.isCoalescing", Boolean.TRUE);
+    factory.setProperty("javax.xml.stream.supportDTD", Boolean.FALSE);
+    factory.setProperty("javax.xml.stream.isSupportingExternalEntities", Boolean.FALSE);
+    return factory;
+  }
+
+  private void importFile(Connection connection, Path file, String sourceFile, XMLInputFactory factory)
+      throws Exception {
+    byte[] bytes = Files.readAllBytes(file);
+    String digest = java.util.HexFormat.of()
+        .formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+    if (sourceAlreadyImported(connection, sourceFile, digest)) {
+      return;
+    }
+
+    var statementsByShape = new LinkedHashMap<String, PreparedStatement>();
+    var reader = createSourceReader(factory, new ByteArrayInputStream(bytes), bytes);
+    try (AutoCloseable statements = () -> closeStatements(statementsByShape.values());
+        AutoCloseable source = reader::close) {
+      var scanner = new RecordScanner();
+      scanner.read(reader);
+      writeSourceRows(connection, statementsByShape, scanner.entries, sourceFile);
+      stampImportedSource(connection, sourceFile, digest);
     }
   }
 
@@ -130,7 +140,7 @@ public final class SdbImporter {
     SdbScalarOverrides.ensureMetadataTable(connection);
   }
 
-  private static boolean commitMatchingSource(Connection connection, String text, String digest)
+  private static boolean sourceAlreadyImported(Connection connection, String text, String digest)
       throws SQLException {
     try (PreparedStatement state =
         connection.prepareStatement(
@@ -144,7 +154,6 @@ public final class SdbImporter {
           throw new IllegalStateException(
               "Changed catalog: rebuild a separate catalog; existing row IDs are preserved.");
         }
-        connection.commit();
         return true;
       }
     }
@@ -198,19 +207,25 @@ public final class SdbImporter {
   static void closeStatements(Iterable<? extends AutoCloseable> statements) throws Exception {
     Exception first = null;
     for (AutoCloseable statement : statements) {
-      try {
-        statement.close();
-      } catch (Exception failure) {
-        if (first == null) {
-          first = failure;
-        } else if (first != failure) {
-          first.addSuppressed(failure);
-        }
-      }
+      first = closeAndKeepFirst(statement, first);
     }
     if (first != null) {
       throw first;
     }
+  }
+
+  private static Exception closeAndKeepFirst(AutoCloseable statement, Exception first) {
+    try {
+      statement.close();
+    } catch (Exception failure) {
+      if (first == null) {
+        return failure;
+      }
+      if (first != failure) {
+        first.addSuppressed(failure);
+      }
+    }
+    return first;
   }
 
   private static final class RecordFrame {

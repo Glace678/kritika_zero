@@ -104,7 +104,8 @@ public final class ZenithSdbLifetimeCheck {
   }
 
   private static long number(Database db, String sql) throws SQLException {
-    try (var connection = db.open(); var statement = connection.createStatement();
+    try (var connection = db.open();
+        var statement = connection.createStatement();
         var row = statement.executeQuery(sql)) {
       expect(row.next(), "empty scalar");
       return row.getLong(1);
@@ -172,11 +173,41 @@ public final class ZenithSdbLifetimeCheck {
     System.out.println("RELATIONS retry twice matched=9 orphan=NULL savedView=314");
   }
 
+  private static void separateSourceCommits(Path folder) throws Exception {
+    Path inputs = Files.createDirectory(folder.resolve("three-sources"));
+    String first = "<root><item type=\"Trial::ProjectionSample\"><Id value=\"first\"/></item></root>";
+    try (var db = new Database(folder.resolve("three-only.db").toString())) {
+      var importer = new SdbImporter(db);
+      expect(importer.importAll(inputs).isEmpty(), "empty directory changed its result");
+      expect(number(db, "SELECT count(*) FROM sqlite_schema WHERE name='sdb_source_import_state'") == 0,
+          "empty import wrote metadata");
+      Files.writeString(inputs.resolve("01.xml"), first);
+      Files.writeString(inputs.resolve("02.xml"), "<root><item>");
+      Files.writeString(inputs.resolve("03.xml"), first.replace("first", "third"));
+      try {
+        importer.importAll(inputs);
+        throw new AssertionError("invalid middle source was accepted");
+      } catch (IllegalStateException failed) {
+        expect(failed.getMessage().endsWith("02.xml"), "wrong failing source");
+      }
+      checkCounts(db, 1);
+      expect(number(db, "SELECT count(*) FROM ProjectionSample WHERE Id='first'") == 1,
+          "the last committed source was not preserved");
+      Files.writeString(inputs.resolve("02.xml"), first.replace("first", "second"));
+      importer.importAll(inputs);
+      importer.importAll(inputs);
+      checkCounts(db, 3);
+      expect(number(db, "SELECT count(DISTINCT Id) FROM ProjectionSample") == 3,
+          "ordinary retry duplicated or skipped a source");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     expect(args.length == 1, "dedicated scratch folder required");
     allClosers();
     var folder = Files.createTempDirectory(Path.of(args[0]), "catalog-");
     parentRollbackReport(folder);
+    separateSourceCommits(folder);
     try (var db = new Database(folder.resolve("only.db").toString())) {
       importTwice(db, Files.createDirectory(folder.resolve("inputs")));
       relationReplacement(db);
