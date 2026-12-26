@@ -99,13 +99,10 @@ public final class UniversalStageCatalog {
       if (files.isEmpty()) {
         throw new IllegalArgumentException("Stage directory contains no XML definitions");
       }
-      var entries = org.jfzr.data.OrderedXmlBatch.read(files, () -> {
+      org.jfzr.data.OrderedXmlBatch.visit(files, () -> {
         StageXml xml = StageXml.newReader();
         return path -> readFile(path, directory, xml);
-      });
-      for (var entry : entries) {
-        merge(entry);
-      }
+      }, this::merge);
     }
 
     // The directory walker already retrieved these attributes. Avoid a second pair of file probes.

@@ -51,7 +51,8 @@ final class NpcProjectionStore {
         ? Path.of(System.getProperty("user.home"), ".cache", "kritika", "npc-projection")
         : Path.of(setting).toAbsolutePath().normalize();
     Path resources = directory.getParent().getParent().getParent();
-    String identity = HexFormat.of().formatHex(digest().digest(directory.toString().getBytes(StandardCharsets.UTF_8)));
+    byte[] directoryName = directory.toString().getBytes(StandardCharsets.UTF_8);
+    String identity = HexFormat.of().formatHex(digest().digest(directoryName));
     file = home.startsWith(resources) ? null : home.resolve(identity + ".npc1");
   }
 
@@ -66,10 +67,10 @@ final class NpcProjectionStore {
   byte[] sources(List<Path> files, List<byte[]> hashes) {
     var summary = digest();
     for (int index = 0; index < files.size(); index++) {
-      byte[] path = directory.relativize(files.get(index)).toString().replace('\\','/')
+      byte[] path = directory.relativize(files.get(index)).toString().replace('\\', '/')
           .getBytes(StandardCharsets.UTF_8);
       summary.update(path);
-      summary.update((byte)0); // NUL is not a legal file-name character.
+      summary.update((byte) 0); // NUL is not a legal file-name character.
       summary.update(hashes.get(index));
     }
     return summary.digest();
@@ -215,13 +216,17 @@ final class NpcProjectionStore {
   private static void writeRecords(DataOutputStream out, Map<String, Map<String, NpcXmlCatalog.Field>> records)
       throws IOException {
     out.writeInt(records.size());
-    for (var row : records.entrySet()) {
-      out.writeUTF(row.getKey());
-      out.writeByte(row.getValue().size());
-      for (var entry : row.getValue().entrySet()) {
-        out.writeUTF(entry.getKey());
-        out.writeUTF(entry.getValue().type());
-        out.writeUTF(entry.getValue().value());
+    for (String id : new java.util.TreeSet<>(records.keySet())) {
+      var fields = records.get(id);
+      out.writeUTF(id);
+      out.writeByte(fields.size());
+      for (String name : NpcXmlCatalog.FIELD_ORDER) {
+        var value = fields.get(name);
+        if (value != null) {
+          out.writeUTF(name);
+          out.writeUTF(value.type());
+          out.writeUTF(value.value());
+        }
       }
     }
   }

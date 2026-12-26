@@ -19,6 +19,7 @@ public final class StageSpawnFieldsRegression {
 
   static void run() throws Exception {
     formatBoundaries();
+    orderedConsumption();
     nestedSiblings();
     coordinateBoundaries();
     String fields = "<Position value='  (1,2)  '/><Direction value='(0,0,1)'/><NpcId value='One'/>";
@@ -73,20 +74,24 @@ public final class StageSpawnFieldsRegression {
     Path file = Files.createTempFile("stage-value-formats-", ".xml");
     try {
       var reader = new StageXml();
-      String sample = "<allm><item type='T' unused='skip'><!--ignored--><v value=' 雪&amp;光 '/>"
+      String sample = "<allm><item type='T' unused='skip'><!--ignored--><v value=' 雪&amp;光🐉 '/>"
           + "<v value='second'/><nested><v value='hidden'/></nested><empty/></item></allm>";
-      Charset[] encodings = {StandardCharsets.UTF_8, StandardCharsets.UTF_16LE, StandardCharsets.UTF_16BE};
+      Charset[] encodings = {StandardCharsets.UTF_8, StandardCharsets.UTF_16LE, StandardCharsets.UTF_16BE,
+          Charset.forName("UTF-32LE"), Charset.forName("UTF-32BE")};
       for (var charset : encodings) {
         byte[] data = ("\uFEFF" + sample).getBytes(charset);
         Files.write(file, data);
         var parsed = reader.parse(file);
         require(parsed.codec().equals(charset.name()), "physical BOM was not retained");
-        require(parsed.root().type.equals("T") && StageXml.child(parsed.root(), "v").value.equals(" 雪&光 "),
+        var digest = java.security.MessageDigest.getInstance("SHA-256").digest(data);
+        require(java.util.HexFormat.of().formatHex(digest).equals(parsed.digest()), "original digest changed");
+        require(parsed.root().type.equals("T") && StageXml.child(parsed.root(), "v").value.equals(" 雪&光🐉 "),
             "lost direct value, duplicate order or decoded entities");
         boolean direct = StageXml.children(parsed.root(), "v").size() == 2;
         require(direct && StageXml.field(parsed.root(), "empty").isEmpty(),
             "nested value leaked or absent attribute changed");
       }
+      rejectTruncatedUtf32(reader, file, sample);
       Files.writeString(file, "<allm><a/><b/></allm>");
       try {
         reader.parse(file);
@@ -99,6 +104,38 @@ public final class StageSpawnFieldsRegression {
     } finally {
       Files.delete(file);
     }
+  }
+
+  private static void rejectTruncatedUtf32(StageXml reader, Path file, String sample) throws Exception {
+    for (String name : new String[]{"UTF-32LE", "UTF-32BE"}) {
+      byte[] physical = ("\uFEFF" + sample).getBytes(Charset.forName(name));
+      Files.write(file, java.util.Arrays.copyOf(physical, physical.length - 1));
+      try {
+        reader.parse(file);
+        throw new AssertionError("accepted truncated " + name);
+      } catch (java.io.IOException | org.xml.sax.SAXException expected) {
+        require(expected.getMessage() != null, "missing truncation reason");
+      }
+    }
+  }
+
+  private static void orderedConsumption() {
+    var files = java.util.stream.IntStream.range(0, 257)
+        .mapToObj(index -> Path.of(Integer.toString(index))).toList();
+    var live = new java.util.concurrent.atomic.AtomicInteger();
+    var high = new java.util.concurrent.atomic.AtomicInteger();
+    var projected = new java.util.ArrayList<Integer>();
+    org.jfzr.data.OrderedXmlBatch.<Integer>visit(files, () -> path -> {
+      high.accumulateAndGet(live.incrementAndGet(), Math::max);
+      return Integer.valueOf(path.toString());
+    }, value -> {
+      require(value == projected.size(), "projection out of source order");
+      projected.add(value);
+      live.decrementAndGet();
+    });
+    require(live.get() == 0 && projected.size() == files.size(), "lost or retained a completed projection");
+    require(high.get() <= 48, "unbounded project-ahead: " + high.get());
+    System.out.println("ORDERED_SOURCE files=" + files.size() + " peak_unconsumed=" + high.get());
   }
 
   private static StageNode xml(String fields) throws Exception {

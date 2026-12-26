@@ -8,6 +8,7 @@ package org.jfzr.protocol;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -28,8 +29,8 @@ final class NpcXmlCatalog {
       Map<String, Map<String, Field>> named,
       ConcurrentHashMap<String, NpcSpawnTraits> spawnTraits) {}
 
-  static final Set<String> FIELDS =
-      Set.of(
+  static final List<String> FIELD_ORDER =
+      List.of(
           "Id",
           "BaseNpcId",
           "AiScript",
@@ -40,6 +41,7 @@ final class NpcXmlCatalog {
           "MaxHp",
           "MaxHP",
           "Hp");
+  static final Set<String> FIELDS = Set.copyOf(FIELD_ORDER);
   private static volatile Data cached;
 
   private NpcXmlCatalog() {}
@@ -78,14 +80,18 @@ final class NpcXmlCatalog {
       return null;
     }
     StringBuilder selected = new StringBuilder();
-    for (var entry : fields.entrySet()) {
+    for (String name : FIELD_ORDER) {
+      var field = fields.get(name);
+      if (field == null) {
+        continue;
+      }
       selected
           .append('<')
-          .append(entry.getKey())
+          .append(name)
           .append(" type=\"")
-          .append(escape(entry.getValue().type))
+          .append(escape(field.type))
           .append("\" value=\"")
-          .append(escape(entry.getValue().value))
+          .append(escape(field.value))
           .append("\" />");
     }
     return selected.toString();
@@ -160,19 +166,20 @@ final class NpcXmlCatalog {
     if (found != null) {
       return found;
     }
-    var fragments = org.jfzr.data.OrderedXmlBatch.read(files, () -> {
+    var base = new HashMap<String, Map<String, Field>>();
+    var named = new HashMap<String, Map<String, Field>>();
+    var fingerprints = new ArrayList<byte[]>(files.size());
+    org.jfzr.data.OrderedXmlBatch.<Fragment>visit(files, () -> {
       var parser = XMLInputFactory.newFactory();
       parser.setProperty(XMLInputFactory.SUPPORT_DTD, false);
       parser.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
       return path -> fragment(parser, path);
-    });
-    var base = new HashMap<String, Map<String, Field>>();
-    var named = new HashMap<String, Map<String, Field>>();
-    for (var part : fragments) {
+    }, part -> {
       part.base().forEach(base::putIfAbsent);
       part.named().forEach(named::putIfAbsent);
-    }
-    byte[] summary = store.sources(files, fragments.stream().map(Fragment::fingerprint).toList());
+      fingerprints.add(part.fingerprint());
+    });
+    byte[] summary = store.sources(files, fingerprints);
     store.save(summary, base, named);
     return new Fragment(base, named, summary);
   }
@@ -212,35 +219,47 @@ final class NpcXmlCatalog {
     boolean isNamed = false;
     while (reader.hasNext()) {
       int event = reader.next();
-      if (event == XMLStreamConstants.START_ELEMENT) {
-        depth++;
-        String tag = reader.getLocalName();
-        if (recordDepth < 0 && tag.equals("item")) {
-          String type = reader.getAttributeValue(null, "type");
-          if ("Apple::Sdb::Npc".equals(type) || "Apple::Sdb::NamedNpc".equals(type)) {
-            recordDepth = depth;
-            isNamed = type.endsWith("::NamedNpc");
-            fields = new LinkedHashMap<>();
-          }
-        } else if (fields != null && depth == recordDepth + 1 && FIELDS.contains(tag)) {
-          String type = reader.getAttributeValue(null, "type");
-          String value = reader.getAttributeValue(null, "value");
-          String fieldType = type == null ? "" : type;
-          String fieldValue = value == null ? "" : value;
-          fields.putIfAbsent(tag, new Field(fieldType, fieldValue));
-        }
-      } else if (event == XMLStreamConstants.END_ELEMENT) {
+      if (event == XMLStreamConstants.END_ELEMENT) {
         if (depth == recordDepth) {
-          Field id = fields.get("Id");
-          if (id != null && !id.value.isBlank()) {
-            (isNamed ? named : base).putIfAbsent(id.value, Map.copyOf(fields));
-          }
-
-          recordDepth = -1;
+          storeNpc(isNamed ? named : base, fields);
           fields = null;
+          recordDepth = -1;
         }
         depth--;
+        continue;
       }
+      if (event != XMLStreamConstants.START_ELEMENT) {
+        continue;
+      }
+      depth++;
+      String tag = reader.getLocalName();
+      if (fields != null) {
+        if (depth == recordDepth + 1 && FIELDS.contains(tag)) {
+          fields.putIfAbsent(tag, new Field(attribute(reader, "type"), attribute(reader, "value")));
+        }
+        continue;
+      }
+      if (!tag.equals("item")) {
+        continue;
+      }
+      String type = attribute(reader, "type");
+      if ("Apple::Sdb::Npc".equals(type) || "Apple::Sdb::NamedNpc".equals(type)) {
+        recordDepth = depth;
+        isNamed = type.endsWith("::NamedNpc");
+        fields = new LinkedHashMap<>();
+      }
+    }
+  }
+
+  private static String attribute(XMLStreamReader reader, String name) {
+    String value = reader.getAttributeValue(null, name);
+    return value == null ? "" : value;
+  }
+
+  private static void storeNpc(Map<String, Map<String, Field>> target, Map<String, Field> fields) {
+    Field id = fields.get("Id");
+    if (id != null && !id.value.isBlank()) {
+      target.putIfAbsent(id.value, Map.copyOf(fields));
     }
   }
 }

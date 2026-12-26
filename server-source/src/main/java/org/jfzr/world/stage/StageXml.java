@@ -39,21 +39,15 @@ final class StageXml {
 
   Parsed parse(Path file) throws Exception {
     byte[] data = Files.readAllBytes(file);
-    Charset encoding = StandardCharsets.UTF_8;
-    int prefix = 0;
-    if (data.length >= 2 && data[0] == (byte) 0xff && data[1] == (byte) 0xfe) {
-      encoding = StandardCharsets.UTF_16LE;
-      prefix = 2;
-    } else if (data.length >= 2 && data[0] == (byte) 0xfe && data[1] == (byte) 0xff) {
-      encoding = StandardCharsets.UTF_16BE;
-      prefix = 2;
-    } else if (data.length >= 3 && data[0] == (byte) 0xef
-        && data[1] == (byte) 0xbb && data[2] == (byte) 0xbf) {
-      prefix = 3;
-    }
+    Encoding encoding = encodingOf(data);
+    int prefix = encoding.prefix();
     try (var bytes = new ByteArrayInputStream(data, prefix, data.length - prefix)) {
       var input = new InputSource(bytes);
-      input.setEncoding(encoding.name());
+      input.setEncoding(encoding.charset().name());
+      if (prefix == 4) {
+        // SAX providers need not recognize endian-qualified UTF-32 byte-stream aliases.
+        input.setCharacterStream(new java.io.InputStreamReader(bytes, encoding.charset().newDecoder()));
+      }
       var root = reader.read(input);
       if (!"allm".equals(root.tag)) {
         throw new IllegalArgumentException("Not an AllM document: " + file);
@@ -63,8 +57,40 @@ final class StageXml {
         throw new IllegalArgumentException("Expected exactly one top-level definition: " + file);
       }
       var digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
-      return new Parsed(container, encoding.name(), digest);
+      return new Parsed(container, encoding.charset().name(), digest);
     }
+  }
+
+  private record Encoding(Charset charset, int prefix) {}
+
+  private static final Encoding UTF8 = new Encoding(StandardCharsets.UTF_8, 0);
+  private static final Encoding UTF8_BOM = new Encoding(StandardCharsets.UTF_8, 3);
+  private static final Encoding UTF16_LE = new Encoding(StandardCharsets.UTF_16LE, 2);
+  private static final Encoding UTF16_BE = new Encoding(StandardCharsets.UTF_16BE, 2);
+  private static final Encoding UTF32_LE = new Encoding(Charset.forName("UTF-32LE"), 4);
+  private static final Encoding UTF32_BE = new Encoding(Charset.forName("UTF-32BE"), 4);
+
+  private static Encoding encodingOf(byte[] data) {
+    if (data.length >= 4) {
+      int signature = (data[0] & 255) << 24 | (data[1] & 255) << 16
+          | (data[2] & 255) << 8 | data[3] & 255;
+      if (signature == 0xfffe0000) {
+        return UTF32_LE;
+      }
+      if (signature == 0x0000feff) {
+        return UTF32_BE;
+      }
+    }
+    if (data.length >= 2 && data[0] == (byte) 0xff && data[1] == (byte) 0xfe) {
+      return UTF16_LE;
+    }
+    if (data.length >= 2 && data[0] == (byte) 0xfe && data[1] == (byte) 0xff) {
+      return UTF16_BE;
+    }
+    if (data.length >= 3 && data[0] == (byte) 0xef && data[1] == (byte) 0xbb && data[2] == (byte) 0xbf) {
+      return UTF8_BOM;
+    }
+    return UTF8;
   }
 
   static List<StageNode> children(StageNode parent, String tag) {
