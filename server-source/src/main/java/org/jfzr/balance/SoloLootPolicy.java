@@ -115,57 +115,55 @@ public final class SoloLootPolicy {
     }
 
     synchronized (this) {
-      if (book != null) {
-        return book;
+      if (book == null) {
+        book = readBook(connection);
       }
-
-      var all = new ArrayList<Entry>();
-      var ids = new HashSet<String>();
-      var cls = new HashMap<Integer, Set<String>>();
-      try (var statement = connection.createStatement();
-          var rows =
-              statement.executeQuery(
-                  """
-        SELECT row_id,Id,CAST(ItemLevel AS INTEGER),EquipInfo_EquipCategory,EquipInfo_LimitLevel
-        FROM ItemInfo WHERE src_file='Item/Equipment_Random.xml' AND COALESCE(trim(StatusCondition_key),'')=''
-        AND EXISTS(SELECT 1 FROM stage_settlement_template_status st WHERE st.item_id=ItemInfo.Id) ORDER BY row_id
-        """)) {
-        while (rows.next()) {
-          var matcher = SoloSetLootCatalog.levels(rows.getString(5) == null ? "" : rows.getString(5));
-          if (!matcher.matches()) {
-            continue;
-          }
-
-          String code = rows.getString(4);
-          if (code == null || code.isBlank()) {
-            continue;
-          }
-
-          var entry =
-              new Entry(
-                  rows.getLong(1),
-                  rows.getString(2),
-                  rows.getInt(3),
-                  code,
-                  Integer.parseInt(matcher.group(1)),
-                  Integer.parseInt(matcher.group(2)));
-          if (ids.add(entry.id)) {
-            all.add(entry);
-          }
-        }
-      }
-      try (var currentStatement = connection.createStatement();
-          var currentRows =
-              currentStatement.executeQuery(
-                  "SELECT CAST(class_type AS INTEGER),category FROM class_equip_category")) {
-        while (currentRows.next()) {
-          cls.computeIfAbsent(currentRows.getInt(1), x -> new HashSet<>())
-              .add(currentRows.getString(2));
-        }
-      }
-      cls.replaceAll((k, members) -> Set.copyOf(members));
-      return book = new Book(List.copyOf(all), Map.copyOf(cls), Set.copyOf(ids));
+      return book;
     }
+  }
+
+  private static Book readBook(Connection connection) throws SQLException {
+    var gear = new ArrayList<Entry>();
+    var ids = new HashSet<String>();
+    String sql = """
+        SELECT row_id, Id, CAST(ItemLevel AS INTEGER), EquipInfo_EquipCategory, EquipInfo_LimitLevel
+        FROM ItemInfo WHERE src_file='Item/Equipment_Random.xml' AND COALESCE(trim(StatusCondition_key),'')=''
+        AND EXISTS(SELECT 1 FROM stage_settlement_template_status st WHERE st.item_id=ItemInfo.Id)
+        ORDER BY row_id
+        """;
+    try (var statement = connection.createStatement(); var rows = statement.executeQuery(sql)) {
+      while (rows.next()) {
+        var item = readEntry(rows);
+        if (item != null && ids.add(item.id)) {
+          gear.add(item);
+        }
+      }
+    }
+    return new Book(List.copyOf(gear), readClassCategories(connection), Set.copyOf(ids));
+  }
+
+  private static Entry readEntry(ResultSet row) throws SQLException {
+    String rule = row.getString(5);
+    var interval = SoloSetLootCatalog.levels(rule == null ? "" : rule);
+    String category = row.getString(4);
+    if (!interval.matches() || category == null || category.isBlank()) {
+      return null;
+    }
+    int min = Integer.parseInt(interval.group(1));
+    int max = Integer.parseInt(interval.group(2));
+    return new Entry(row.getLong(1), row.getString(2), row.getInt(3), category, min, max);
+  }
+
+  private static Map<Integer, Set<String>> readClassCategories(Connection connection) throws SQLException {
+    var allowed = new HashMap<Integer, Set<String>>();
+    String sql = "SELECT CAST(class_type AS INTEGER), category FROM class_equip_category";
+    try (var statement = connection.createStatement(); var rows = statement.executeQuery(sql)) {
+      while (rows.next()) {
+        allowed.computeIfAbsent(rows.getInt(1), ignored -> new HashSet<>()).add(rows.getString(2));
+      }
+    }
+    allowed.replaceAll((classId, categories) -> Set.copyOf(categories));
+    return Map.copyOf(allowed);
   }
 
   public boolean template(Connection connection, String id) throws SQLException {
@@ -173,120 +171,110 @@ public final class SoloLootPolicy {
   }
 
   public boolean nativeWearable(Connection connection, Owner owner, String id) throws SQLException {
-    if (!book(connection).classes.containsKey(owner.cls)) {
+    Set<String> allowed = book(connection).classes.get(owner.cls);
+    if (allowed == null) {
       return false;
     }
-
-    try (var findItemInfo =
-        connection.prepareStatement(
-            "SELECT EquipInfo_EquipPart,EquipInfo_EquipCategory,EquipInfo_LimitLevel,StatusCondition_key FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
-      findItemInfo.setString(1, id);
-      try (var rows = findItemInfo.executeQuery()) {
-        if (!rows.next()
-            || rows.getString(1) == null
-            || rows.getString(1).isBlank()
-            || (rows.getString(4) != null && !rows.getString(4).isBlank())) {
-          return false;
-        }
-
-        String rule = rows.getString(3);
-        if (rule != null && !rule.isBlank()) {
-          var matcher = SoloSetLootCatalog.levels(rule);
-          if (!matcher.matches()
-              || owner.level < Integer.parseInt(matcher.group(1))
-              || owner.level > Integer.parseInt(matcher.group(2))) {
-            return false;
-          }
-        }
-        String cat = rows.getString(2);
-        return cat == null
-            || cat.isBlank()
-            || book(connection).classes.get(owner.cls).contains(cat);
+    String sql = """
+        SELECT EquipInfo_EquipPart, EquipInfo_EquipCategory, EquipInfo_LimitLevel, StatusCondition_key
+        FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1
+        """;
+    try (var lookup = connection.prepareStatement(sql)) {
+      lookup.setString(1, id);
+      try (var item = lookup.executeQuery()) {
+        return item.next() && wearableRow(item, owner.level, allowed);
       }
     }
   }
 
-  public Gear pick(
-      Connection connection, Owner owner, int stageLevel, Ticket inputTicket, RandomGenerator rng)
+  private static boolean wearableRow(ResultSet item, int level, Set<String> allowed) throws SQLException {
+    String part = item.getString(1);
+    String condition = item.getString(4);
+    if (part == null || part.isBlank() || (condition != null && !condition.isBlank())) {
+      return false;
+    }
+    String rule = item.getString(3);
+    if (rule != null && !rule.isBlank()) {
+      var interval = SoloSetLootCatalog.levels(rule);
+      if (!interval.matches() || level < Integer.parseInt(interval.group(1))
+          || level > Integer.parseInt(interval.group(2))) {
+        return false;
+      }
+    }
+    String category = item.getString(2);
+    return category == null || category.isBlank() || allowed.contains(category);
+  }
+
+  public Gear pick(Connection connection, Owner owner, int stageLevel, Ticket ticket, RandomGenerator rng)
       throws SQLException {
-    Book currentBook = book(connection);
-    Set<String> allowed = currentBook.classes.get(owner.cls);
+    Book catalog = book(connection);
+    Set<String> allowed = catalog.classes.get(owner.cls);
     if (allowed == null || allowed.isEmpty()) {
       return null;
     }
-    // Unmapped classes never spend the guarantee on unknown gear.
     int target = Math.max(1, Math.min(stageLevel, owner.level));
-    var own = new ArrayList<Entry>();
-    var other = new ArrayList<Entry>();
-    int bestOwn = -1, bestOther = -1;
-    for (var entry : currentBook.gear) {
-      if (entry.min > owner.level || entry.max < owner.level || entry.level > target) {
-        continue;
-      }
-
-      if (allowed.contains(entry.category)) {
-        if (entry.level > bestOwn) {
-          own.clear();
-          bestOwn = entry.level;
-        }
-        if (entry.level == bestOwn) {
-          own.add(entry);
-        }
-
-      } else {
-        if (entry.level > bestOther) {
-          other.clear();
-          bestOther = entry.level;
-        }
-        if (entry.level == bestOther) {
-          other.add(entry);
-        }
-      }
+    var pool = bestGroup(catalog.gear, allowed, owner.level, target, ticket.own);
+    if (pool.isEmpty() && !ticket.guaranteed) {
+      pool = bestGroup(catalog.gear, allowed, owner.level, target, !ticket.own);
     }
-    var pool = inputTicket.own ? own : other;
-    if (pool.isEmpty() && !inputTicket.guaranteed) {
-      pool = inputTicket.own ? other : own;
-    }
-
     if (pool.isEmpty()) {
       return null;
     }
+    Entry chosen = pool.get(rng.nextInt(pool.size()));
+    return rollTemplate(connection, chosen, ticket.grade, allowed.contains(chosen.category));
+  }
 
-    Entry selectedEntry = pool.get(rng.nextInt(pool.size()));
+  private static List<Entry> bestGroup(List<Entry> gear, Set<String> allowed, int level, int target, boolean own) {
+    var pool = new ArrayList<Entry>();
+    int best = -1;
+    for (var entry : gear) {
+      if (entry.min > level || entry.max < level || entry.level > target || entry.level < best) {
+        continue;
+      }
+      if (allowed.contains(entry.category) != own) {
+        continue;
+      }
+      if (entry.level > best) {
+        best = entry.level;
+        pool.clear();
+      }
+      pool.add(entry);
+    }
+    return pool;
+  }
+
+  private static Gear rollTemplate(Connection connection, Entry chosen, String grade, boolean wearable)
+      throws SQLException {
+    String sql = """
+        SELECT s.status_key,s.weight,l.factor FROM stage_settlement_template_status s
+        JOIN ItemGrade g ON g.Id=? AND g.src_file='Item/ItemGrade.xml'
+        LEFT JOIN equipment_level_status l ON l.status_key=s.status_key AND l.level=?+CAST(g.BonusItemLevel AS INTEGER)
+        WHERE s.item_id=? ORDER BY s.status_key
+        """;
+    try (var lookup = connection.prepareStatement(sql)) {
+      lookup.setString(1, grade);
+      lookup.setInt(2, chosen.level);
+      lookup.setString(3, chosen.id);
+      var stats = readRollStats(lookup);
+      if (stats.isEmpty()) {
+        return null;
+      }
+      return new Gear(chosen.row, chosen.id, chosen.level, grade, wearable, stats);
+    }
+  }
+
+  private static Map<String, Double> readRollStats(PreparedStatement lookup) throws SQLException {
     var stats = new TreeMap<String, Double>();
-    try (var findStageSettlementTemplateStatus =
-        connection.prepareStatement(
-            """
-      SELECT s.status_key,s.weight,l.factor FROM stage_settlement_template_status s
-      JOIN ItemGrade g ON g.Id=? AND g.src_file='Item/ItemGrade.xml'
-      LEFT JOIN equipment_level_status l ON l.status_key=s.status_key AND l.level=?+CAST(g.BonusItemLevel AS INTEGER)
-      WHERE s.item_id=? ORDER BY s.status_key
-      """)) {
-      findStageSettlementTemplateStatus.setString(1, inputTicket.grade);
-      findStageSettlementTemplateStatus.setInt(2, selectedEntry.level);
-      findStageSettlementTemplateStatus.setString(3, selectedEntry.id);
-      try (var rows = findStageSettlementTemplateStatus.executeQuery()) {
-        while (rows.next()) {
-          double weight = rows.getDouble(2), factor = rows.getDouble(3);
-          if (rows.wasNull() || !Double.isFinite(weight * factor)) {
-            return null;
-          }
-
-          stats.put(rows.getString(1), weight * factor);
+    try (var rows = lookup.executeQuery()) {
+      while (rows.next()) {
+        double weighted = rows.getDouble(2) * rows.getDouble(3);
+        if (rows.wasNull() || !Double.isFinite(weighted)) {
+          return Map.of();
         }
+        stats.put(rows.getString(1), weighted);
       }
     }
-    if (stats.isEmpty()) {
-      return null;
-    }
-
-    return new Gear(
-        selectedEntry.row,
-        selectedEntry.id,
-        selectedEntry.level,
-        inputTicket.grade,
-        allowed.contains(selectedEntry.category),
-        Map.copyOf(stats));
+    return Map.copyOf(stats);
   }
 
   /**

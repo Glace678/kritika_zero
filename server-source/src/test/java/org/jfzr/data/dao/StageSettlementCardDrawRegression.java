@@ -6,6 +6,11 @@ package org.jfzr.data.dao;
 
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import org.jfzr.balance.SoloLootPolicy;
 import java.util.List;
 import java.util.Random;
 import java.util.TreeMap;
@@ -137,7 +142,72 @@ public final class StageSettlementCardDrawRegression {
     }
   }
 
+  private static List<Integer> staticClasses(Connection catalog) throws Exception {
+    var classes = new ArrayList<Integer>();
+    String sql = "SELECT DISTINCT class_type FROM class_equip_category ORDER BY class_type";
+    try (var statement = catalog.createStatement(); var rows = statement.executeQuery(sql)) {
+      while (rows.next()) {
+        classes.add(rows.getInt(1));
+      }
+    }
+    classes.add(Integer.MIN_VALUE);  // Unmapped classes never consume a guaranteed draw.
+    return classes;
+  }
+
+  private static void digest(MessageDigest hash, String value) {
+    hash.update(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    hash.update((byte) 10);
+  }
+
+  private static void gearCatalogue(Path file) throws Exception {
+    String uri = "jdbc:sqlite:" + file.toRealPath().toUri() + "?mode=ro&immutable=1";
+    try (var catalog = DriverManager.getConnection(uri)) {
+      var loot = new SoloLootPolicy();
+      var rng = new Random(7519364L);
+      var hash = MessageDigest.getInstance("SHA-256");
+      var classes = staticClasses(catalog);
+      int attempts = 0;
+      int hits = 0;
+      for (int cls : classes) {
+        for (int level : List.of(1, 15, 45, 75, 120, 150)) {
+          var owner = new SoloLootPolicy.Owner(level, cls);
+          hits += sampleGear(catalog, loot, owner, rng, hash);
+          attempts += 20;
+        }
+      }
+      if (hits == 0 || hits == attempts || classes.size() < 2) {
+        throw new AssertionError("test catalog did not exercise chosen and unavailable gear");
+      }
+      System.out.printf("static gear selections=%d chosen=%d class-cases=%d next=%d sha256=%s%n",
+          attempts, hits, classes.size(), rng.nextLong(), HexFormat.of().formatHex(hash.digest()));
+    }
+  }
+
+  private static int sampleGear(Connection db, SoloLootPolicy loot, SoloLootPolicy.Owner owner,
+      Random rng, MessageDigest hash) throws Exception {
+    int chosen = 0;
+    for (String grade : List.of("LOW", "HIGH", "RARE", "LEGENDARY", "fixture-missing-grade")) {
+      for (int flags = 0; flags < 4; flags++) {
+        var ticket = new SoloLootPolicy.Ticket(grade, (flags & 1) != 0, (flags & 2) != 0);
+        var gear = loot.pick(db, owner, owner.level(), ticket, rng);
+        if (gear == null) {
+          digest(hash, "none");
+          continue;
+        }
+        chosen++;
+        boolean fits = loot.nativeWearable(db, owner, gear.id());
+        digest(hash, gear.row() + ":" + gear.id() + ":" + gear.level() + ":" + gear.grade()
+            + ":" + gear.wearable() + ":" + fits + ":" + new TreeMap<>(gear.stats()));
+      }
+    }
+    return chosen;
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--static-gear")) {
+      gearCatalogue(Path.of(args[1]));
+      return;
+    }
     if (args.length == 3 && args[0].equals("--original-store")) {
       persistedOriginal(Path.of(args[1]), Boolean.parseBoolean(args[2]));
       return;
