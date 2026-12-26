@@ -338,10 +338,8 @@ public final class QuestAuxiliaryDao {
         while (rows.next()) {
           String part = rows.getString(1);
           int wire = rows.getInt(2);
-          if (rows.wasNull()) {
-            wire = EXTENDED_EQUIP_PARTS.getOrDefault(part, 100);
-          }
-          out.put(part, wire);
+          int value = rows.wasNull() ? EXTENDED_EQUIP_PARTS.getOrDefault(part, 100) : wire;
+          out.put(part, value);
         }
       }
       return out;
@@ -350,45 +348,70 @@ public final class QuestAuxiliaryDao {
     }
   }
 
-  public TitleMeta titleMeta(long characterId, String titleId) {
-    try (Connection conn = this.db.open()) {
-      ensureExtSchema(conn);
-      String sql = "SELECT event_options,expires_at FROM character_quest_title_meta WHERE character_id=? AND title_id=?";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, characterId);
-        ps.setString(2, titleId);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (!rs.next()) {
-            return new TitleMeta(titleId, List.of(), 0L);
-          }
-          String raw = rs.getString(1);
-          List<String> events = raw == null || raw.isBlank() ? List.of() : List.of(raw.split("\\|"));
-          return new TitleMeta(titleId, events, rs.getLong(2));
-        }
+  private static boolean hasOptionalRelation(Connection conn, String name) throws SQLException {
+    String sql = "SELECT 1 FROM sqlite_schema WHERE name=? COLLATE NOCASE AND type IN ('table','view')";
+    try (var query = conn.prepareStatement(sql)) {
+      query.setString(1, name);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
       }
-    } catch (Exception ex) {
-      throw new IllegalStateException("Read quest title metadata failed", ex);
     }
   }
 
-  public Map<String, String> extendedRewards(long characterId, String questId) {
-    try (Connection conn = this.db.open()) {
-      ensureExtSchema(conn);
-      String sql = "SELECT reward_key,reward_payload FROM character_quest_reward_ext WHERE character_id=? AND quest_id=? ORDER BY reward_key";
-      Map<String, String> out = new LinkedHashMap<>();
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, characterId);
-        ps.setString(2, questId);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            out.put(rs.getString(1), rs.getString(2));
-          }
+  // Querying a fresh role's panel must not create either of the optional reward tables.
+  public TitleMeta titleMeta(long characterId, String titleId) {
+    try (Connection conn = db.open()) {
+      if (!hasOptionalRelation(conn, "character_quest_title_meta")) {
+        return new TitleMeta(titleId, List.of(), 0L);
+      }
+      String sql = "SELECT event_options,expires_at FROM character_quest_title_meta "
+          + "WHERE character_id=? AND title_id=?";
+      try (var query = conn.prepareStatement(sql)) {
+        query.setLong(1, characterId);
+        query.setString(2, titleId);
+        try (var rows = query.executeQuery()) {
+          return readTitleMeta(rows, titleId);
         }
       }
-      return Map.copyOf(out);
-    } catch (Exception ex) {
-      throw new IllegalStateException("Read extended quest rewards failed", ex);
+    } catch (SQLException | RuntimeException failure) {
+      throw new IllegalStateException("Read quest title metadata failed", failure);
     }
+  }
+
+  private static TitleMeta readTitleMeta(ResultSet rows, String titleId) throws SQLException {
+    if (!rows.next()) {
+      return new TitleMeta(titleId, List.of(), 0L);
+    }
+    String raw = rows.getString(1);
+    List<String> events = raw == null || raw.isBlank() ? List.of() : List.of(raw.split("\\|"));
+    return new TitleMeta(titleId, events, rows.getLong(2));
+  }
+
+  public Map<String, String> extendedRewards(long characterId, String questId) {
+    try (Connection conn = db.open()) {
+      if (!hasOptionalRelation(conn, "character_quest_reward_ext")) {
+        return Map.of();
+      }
+      String sql = "SELECT reward_key,reward_payload FROM character_quest_reward_ext "
+          + "WHERE character_id=? AND quest_id=? ORDER BY reward_key";
+      try (var query = conn.prepareStatement(sql)) {
+        query.setLong(1, characterId);
+        query.setString(2, questId);
+        try (var rows = query.executeQuery()) {
+          return readRewardPayloads(rows);
+        }
+      }
+    } catch (SQLException | RuntimeException failure) {
+      throw new IllegalStateException("Read extended quest rewards failed", failure);
+    }
+  }
+
+  private static Map<String, String> readRewardPayloads(ResultSet rows) throws SQLException {
+    Map<String, String> rewards = new LinkedHashMap<>();
+    while (rows.next()) {
+      rewards.put(rows.getString(1), rows.getString(2));
+    }
+    return Map.copyOf(rewards);
   }
 
   public static record TitleMeta(String titleId, List<String> eventOptions, long expiresAt) {

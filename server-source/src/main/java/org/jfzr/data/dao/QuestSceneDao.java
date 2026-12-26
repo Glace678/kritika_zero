@@ -12,6 +12,7 @@ import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -115,20 +116,28 @@ public final class QuestSceneDao {
       findLocationConditionInfo.setString(1, stage);
       findLocationConditionInfo.setString(2, sector);
       try (var rows = findLocationConditionInfo.executeQuery()) {
-        while (rows.next()) {
-          var pos = vector(rows.getString(2), 2);
-          var range = vector(rows.getString(3), 2);
-          // Inside the conservative inner rectangle for either full-size or half-extent notation.
-          if (range[0] > 0
-              && range[1] > 0
-              && Math.abs(x - pos[0]) <= range[0] / 2
-              && Math.abs(z - pos[1]) <= range[1] / 2) {
-            events.add(rows.getString(1));
-          }
-        }
+        addLocations(rows, x, z, events);
       }
     }
     return List.copyOf(events);
+  }
+
+  private static void addLocations(ResultSet rows, double x, double z, Set<String> events)
+      throws java.sql.SQLException {
+    while (rows.next()) {
+      if (withinConfiguredLocation(rows.getString(2), rows.getString(3), x, z)) {
+        events.add(rows.getString(1));
+      }
+    }
+  }
+
+  // A single user must be inside the conservative inner rectangle in both dimensions.
+  private static boolean withinConfiguredLocation(String position, String extent, double x, double z) {
+    var center = vector(position, 2);
+    var range = vector(extent, 2);
+    return range[0] > 0 && range[1] > 0
+        && Math.abs(x - center[0]) <= range[0] / 2
+        && Math.abs(z - center[1]) <= range[1] / 2;
   }
 
   public List<String> targetSectors(
@@ -218,7 +227,7 @@ public final class QuestSceneDao {
 
   private static List<String> sectorOrder(Connection connection, String sectorOrderKey)
       throws Exception {
-    ArrayList entries = new ArrayList();
+    var entries = new LinkedHashSet<String>();
 
     try (PreparedStatement findSector =
         connection.prepareStatement(
@@ -227,14 +236,12 @@ public final class QuestSceneDao {
 
       try (ResultSet rows = findSector.executeQuery()) {
         while (rows.next()) {
-          if (!entries.contains(rows.getString(1))) {
-            entries.add(rows.getString(1));
-          }
+          entries.add(rows.getString(1));
         }
       }
     }
 
-    return entries;
+    return new ArrayList<>(entries);
   }
 
   private static List<QuestSceneDao.Placement> placements(
@@ -286,14 +293,20 @@ public final class QuestSceneDao {
           || !allowsDifficulty(connection, currentValue.value("Difficulty"), targetSectorsIndex)) {
         continue;
       }
-      for (String text : List.of("CreateNpcs", "CreateMiscs")) {
-        for (QuestRulesDao.Value localValue : value.child(text).children()) {
-          if (objective.key().equals(localValue.value("NpcId"))) {
-            members.add(currentValue.value("SectorId"));
-          }
-        }
+      if (hasNpc(value.child("CreateNpcs"), objective.key())
+          || hasNpc(value.child("CreateMiscs"), objective.key())) {
+        members.add(currentValue.value("SectorId"));
       }
     }
+  }
+
+  private static boolean hasNpc(QuestRulesDao.Value group, String id) {
+    for (var row : group.children()) {
+      if (id.equals(row.value("NpcId"))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static void markOutstandingObjectives(

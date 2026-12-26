@@ -8,6 +8,7 @@ import argparse
 from hashlib import sha256
 import json
 import math
+import os
 from pathlib import Path
 import struct
 
@@ -49,7 +50,7 @@ def normalized(book):
     return sha256(raw).hexdigest()
 
 
-def check_build(source, root):
+def check_build(source, root, windows=False):
     meta = claim(file_at(root, "build.json"))
     book = meta["inputs"]
     names = set()
@@ -63,7 +64,8 @@ def check_build(source, root):
     for name in sorted(names):
         require(digest(file_at(source, name)) == book[name], "changed source: " + name)
     require(normalized(book) == meta["source_sha256"], "wrong source fingerprint")
-    library = file_at(root, "compiled/libkritika_physics_next.so")
+    filename = "kritika_physics_next.dll" if windows else "libkritika_physics_next.so"
+    library = file_at(root, "compiled/" + filename)
     require(digest(library) == meta["library_sha256"], "wrong binary fingerprint")
     require(digest(file_at(root, "build.log")) == meta["build_log_sha256"], "wrong build log")
     command = meta["command"]
@@ -224,9 +226,9 @@ def verify_run(path, row, nonce, build, rates, peaks, envelopes):
     return count, roots
 
 
-def verify(source, root, expected):
+def verify(source, root, expected, windows=False):
     require(len(expected) == 64 and bytes.fromhex(expected).hex() == expected, "bad independent challenge")
-    build = check_build(source, root)
+    build = check_build(source, root, windows)
     runs = claim(file_at(root, "runs.json"))
     require(runs["challenge"] == expected and len(runs["runs"]) == 3, "old challenge or missing runs")
     nonce = bytes.fromhex(expected)
@@ -250,7 +252,9 @@ def verify(source, root, expected):
     for axis, name in enumerate(CHANNELS):
         require(summary[axis]["missing_frame_peak"] > LIMIT, "frame-end-only counterexample missing: " + name)
         summary[axis].update(cross_rate_peak=peaks[axis], cross_rate_envelope=envelopes[axis])
-    return {"scope": "Linux public camera spring, not Windows/game playback", "intervals": count,
+    scope = ("Windows native camera spring component, not original game playback" if windows
+             else "Linux public camera spring, not Windows/game playback")
+    return {"scope": scope, "intervals": count,
             "channel_samples": count * 4, "interior_signed_peaks": roots, "processes": len(pids),
             "frame_rates": list(FPS), "rates": report_rates(rates), "expected_challenge": expected,
             "channels": dict(zip(CHANNELS, summary)), "build": build["library_sha256"]}
@@ -322,9 +326,13 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--expected-challenge", required=True)
+    parser.add_argument("--platform", choices=("linux", "windows"),
+                        default="windows" if os.name == "nt" else "linux",
+                        help="Expected native product; choose linux to verify a Linux witness on Windows.")
     values = parser.parse_args()
     try:
-        report = verify(values.source.resolve(), values.evidence.resolve(), values.expected_challenge)
+        report = verify(values.source.resolve(), values.evidence.resolve(),
+                        values.expected_challenge, windows=values.platform == "windows")
     except (ValueError, OSError, TypeError, KeyError, struct.error) as error:
         parser.exit(2, "Camera witness rejected: " + str(error) + "\n")
     print(json.dumps(report, allow_nan=False, sort_keys=True, indent=2))
