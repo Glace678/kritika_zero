@@ -19,6 +19,7 @@ public final class StageSpawnFieldsRegression {
 
   static void run() throws Exception {
     formatBoundaries();
+    nestedSiblings();
     String fields = "<Position value='  (1,2)  '/><Direction value='(0,0,1)'/><NpcId value='One'/>";
     var simple = StageSpawnFields.read(xml(fields));
     require(!simple.duplicateGeometry() && simple.position().equals("(1,2)")
@@ -37,6 +38,21 @@ public final class StageSpawnFieldsRegression {
       require(expected.getMessage().equals("Missing or blank Position"), "specific rejection");
     }
   }
+  private static void nestedSiblings() throws Exception {
+    var root = xml("<area><a/><b><n/><m/></b><c/></area><empty/><next><leaf/></next>");
+    var area = root.first;
+    var empty = area.next;
+    var next = empty.next;
+    require(area.tag.equals("area") && empty.tag.equals("empty") && next.tag.equals("next")
+        && next.next == null && empty.first == null, "outer sibling links");
+    var middle = area.first.next;
+    require(area.first.tag.equals("a") && middle.tag.equals("b") && middle.next.tag.equals("c")
+        && middle.next.next == null, "children following a closed branch");
+    require(middle.first.tag.equals("n") && middle.first.next.tag.equals("m")
+        && middle.first.next.next == null && next.first.tag.equals("leaf")
+        && next.first.next == null, "a cousin must never appear in its neighbour's child list");
+  }
+
   private static void formatBoundaries() throws Exception {
     Path file = Files.createTempFile("stage-value-formats-", ".xml");
     try {

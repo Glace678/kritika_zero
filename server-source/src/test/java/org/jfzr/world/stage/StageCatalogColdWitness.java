@@ -16,8 +16,19 @@ public final class StageCatalogColdWitness {
 
   public static void main(String[] args) throws Exception {
     System.setProperty("jfzr.stageListDb", args[1]);
+    var allocator = args.length == 4 && args[3].equals("--allocations")
+        ? java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.ThreadMXBean.class)
+        : null;
+    long before = allocator == null ? 0 : allocator.getTotalThreadAllocatedBytes();
     WaveSpawner.bindResourceRoot(args[0]);
     var view = WaveSpawner.view();
+    if (allocator != null) {
+      long after = allocator.getTotalThreadAllocatedBytes();
+      if (before < 0 || after < before) {
+        throw new IllegalStateException("Cannot measure this JVM allocation counter");
+      }
+      System.out.println("stage_catalog_total_allocated_bytes=" + (after - before));
+    }
     var folder = Path.of(args[2]);
     manifests(folder, view.catalog());
     projections(folder, view);

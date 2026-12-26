@@ -18,7 +18,6 @@ final class StageNode {
   final String value;
   StageNode first;
   StageNode next;
-  private StageNode last;
 
   private StageNode(String tag, Attributes fields) {
     this.tag = tag;
@@ -26,15 +25,6 @@ final class StageNode {
     String rawValue = fields.getValue("value");
     type = rawType == null ? "" : rawType;
     value = rawValue == null ? "" : rawValue;
-  }
-
-  private void append(StageNode child) {
-    if (last == null) {
-      first = child;
-    } else {
-      last.next = child;
-    }
-    last = child;
   }
 
   static final class Reader {
@@ -60,21 +50,26 @@ final class StageNode {
   private static final class Tree extends DefaultHandler {
     private final ArrayDeque<StageNode> parents = new ArrayDeque<>();
     private StageNode root;
+    private StageNode lastClosed;
 
     @Override
     public void startElement(String uri, String localName, String name, Attributes attributes) {
       var node = new StageNode(name, attributes);
-      if (parents.isEmpty()) {
+      var parent = parents.peek();
+      if (parent == null) {
         root = node;
+      } else if (parent.first == null) {
+        parent.first = node;
       } else {
-        parents.peek().append(node);
+        // SAX closes the preceding sibling before opening the next one at this depth.
+        lastClosed.next = node;
       }
       parents.push(node);
     }
 
     @Override
     public void endElement(String uri, String localName, String name) {
-      parents.pop().last = null;
+      lastClosed = parents.pop();
     }
   }
 }
