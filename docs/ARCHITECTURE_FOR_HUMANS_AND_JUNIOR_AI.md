@@ -153,3 +153,10 @@ python3 -B "$CHECK" audit --server "$SERVER" --client "$CLIENT" --work "${EVIDEN
 优先使用项目的 `runtime\bin\java.exe`。只有安装目录没有自带 JVM 时，才会读取操作员明确设置的 `JAVA_HOME`；不会从不明目录查找 Java。
 若使用兼容的 HotSpot JDK 21+，可在当前 PowerShell 设置 `$env:JFZR_FAST_START = '1'` 后像平常一样运行 `.\start-server.cmd`。也可以直接调用 `server-source\manage-server.ps1 Start -FastStart`。正常停止后 JVM 才会完成首次归档；下一次启动由 JVM 检查类路径与版本。归档只写到本安装的 `server-source/build/server-startup.jsa`，不随工程分发。
 不启用时没有类归档开关。在同一 Windows 实例的 ZGC 测试中，该选项缩短了启动，但工作集没有下降；内存优先请沿用默认设置。撤销本次设置用 `Remove-Item Env:JFZR_FAST_START`。
+
+### 符文强化与裂隙奖励：从回包查到钱包
+
+- 强化：从 `org.jfzr.game.EnhanceSync` 追请求、回复及玩家看到的等级；`RuneEnhancement` 在同一连接结算费用、材料、结果和祝福。每笔应命中一行的写入交给 `EnhanceInventoryWrites.updateOne`；不要把“SQL 没抛错”当作钱或物品已经改变。普通未保护降级与保护失败的提示必须不同。
+- 附魔：`EnchantService` 的使用/移除动作都在 `WriteTxn` 中完成。事务必须先于可变库存读取，不要在成功提交之前发包。
+- 裂隙：`EndlessRiftSessionService` 将金币和该层的既有碎片权益回执一起提交。重复领取应回“已经领取”，不存在的回执不能充当重复。不要将权益行冒写成背包实体物品。
+- 改动前后先在新建 SQLite 上跑既有 `PhaseDProgressionRegression`、`PhaseEWorldBossEndgameRegression`；检查普通成功、写入失败后重试和重复确认。它们不是原版客户端登录或全系统 TCP 验收。

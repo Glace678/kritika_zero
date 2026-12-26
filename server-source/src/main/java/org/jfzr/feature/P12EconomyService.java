@@ -304,12 +304,14 @@ public final class P12EconomyService {
     if (!P12EntitlementTransactions.tableExists(connection, "game_character")) {
       throw new BusinessRejectionException("Character table unavailable");
     }
-    P12EntitlementTransactions.deductCurrency(connection, 0L, characterId, new P12EntitlementTransactions.EntitlementOffer("lucky_draw", cfg.drawCostGold(), false));
+    var fee = new P12EntitlementTransactions.EntitlementOffer("lucky_draw", cfg.drawCostGold(), false);
+    P12EntitlementTransactions.deductCurrency(connection, 0L, characterId, fee);
     long span = cfg.maxNumber() - cfg.minNumber() + 1L;
     long drawn = cfg.minNumber() + Math.floorMod(LUCKY_RNG.nextLong(), span);
     String prefix = opcode == OP_LUCKY_DRAW ? "DRAW:" : "LANTERN:";
     insertLuckyRowInTx(connection, characterId, cfg.roundId(), prefix + drawn);
-    int draws = P12EntitlementTransactions.incrementProgressionInTx(connection, characterId, "lucky_draw_count", 1);
+    int draws = P12EntitlementTransactions.incrementProgressionInTx(
+        connection, characterId, "lucky_draw_count", 1);
     overrides.put("LuckyCount", (long) draws);
     overrides.put("Number", drawn);
     return true;
@@ -327,13 +329,15 @@ public final class P12EconomyService {
     }
     boolean fixed = opcode == OP_LUCKY_FIX_AFFIX;
     if (!fixed) {
-      P12EntitlementTransactions.deductCurrency(connection, 0L, characterId, new P12EntitlementTransactions.EntitlementOffer("lucky_reroll", cfg.drawCostGold(), false));
+      var fee = new P12EntitlementTransactions.EntitlementOffer("lucky_reroll", cfg.drawCostGold(), false);
+      P12EntitlementTransactions.deductCurrency(connection, 0L, characterId, fee);
     }
     long now = System.currentTimeMillis();
     String sql =
         "INSERT INTO p12_progression_state(character_id, state_key, state_value, level_value, updated_at)"
             + " VALUES(?, 'affix_board_fixed', ?, ?, ?) ON CONFLICT(character_id, state_key) DO UPDATE SET"
-            + " state_value = excluded.state_value, level_value = excluded.level_value, updated_at = excluded.updated_at";
+            + " state_value = excluded.state_value, level_value = excluded.level_value,"
+            + " updated_at = excluded.updated_at";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setInt(1, characterId);
       stmt.setString(2, Boolean.toString(fixed));

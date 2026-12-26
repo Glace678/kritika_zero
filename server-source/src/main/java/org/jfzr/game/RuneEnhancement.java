@@ -61,10 +61,13 @@ final class RuneEnhancement {
       next = curEnh - 1;
     }
     int blessing = improved ? 0 : Math.min(10, misses + 1);
-    EnhanceInventoryWrites.execUpdate(conn, "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?", fee, owner, fee);
+    EnhanceInventoryWrites.updateOne(
+        conn, "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?", fee, owner, fee);
     EnhanceInventoryWrites.decrementStack(conn, owner, stone.id(), stone.count(), 1);
-    EnhanceInventoryWrites.execUpdate(conn, "UPDATE character_inventory SET enhance_level=? WHERE id=? AND character_id=?", next, targetId, owner);
-    EnhanceInventoryWrites.execUpdate(conn,
+    EnhanceInventoryWrites.updateOne(
+        conn, "UPDATE character_inventory SET enhance_level=? WHERE id=? AND character_id=?",
+        next, targetId, owner);
+    EnhanceInventoryWrites.updateOne(conn,
         "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(?,?,?) "
             + "ON CONFLICT(instance_id) DO UPDATE SET misses=excluded.misses,character_id=excluded.character_id",
         targetId, owner, blessing);

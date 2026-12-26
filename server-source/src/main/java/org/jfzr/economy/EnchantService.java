@@ -7,6 +7,7 @@
 package org.jfzr.economy;
 
 import java.sql.Connection;
+import org.jfzr.feature.WriteTxn;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -82,7 +83,8 @@ public final class EnchantService {
   public ApplyResult applyEnchant(
       long characterId, long targetInventoryId, long scrollInventoryId, int slotIndex)
       throws SQLException {
-    return applyInternal(characterId, targetInventoryId, scrollInventoryId, slotIndex, false, ThreadLocalRandom.current());
+    return applyInternal(characterId, targetInventoryId, scrollInventoryId, slotIndex,
+        false, ThreadLocalRandom.current());
   }
 
   public ApplyResult applyEnchant(
@@ -101,18 +103,11 @@ public final class EnchantService {
     if (characterId <= 0 || targetInventoryId <= 0 || slotIndex < 0 || slotIndex >= MAX_ENCHANT_SLOTS) {
       throw new IllegalArgumentException("Invalid enchant removal parameters");
     }
-    try (Connection conn = db.open();
-        Statement tx = conn.createStatement()) {
-      tx.execute("BEGIN IMMEDIATE");
-      try {
-        ensureSchema(conn);
-        boolean removed = deleteOwnedEnchant(conn, characterId, targetInventoryId, slotIndex);
-        tx.execute("COMMIT");
-        return removed;
-      } catch (Exception ex) {
-        rollbackQuietly(tx, ex);
-        throw ex;
-      }
+    try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
+      ensureSchema(conn);
+      boolean removed = deleteOwnedEnchant(conn, characterId, targetInventoryId, slotIndex);
+      tx.commit();
+      return removed;
     }
   }
 
@@ -127,7 +122,9 @@ public final class EnchantService {
     }
   }
 
-  private record ItemSnap(long id, String itemId, int stackCount, boolean equipped, String equipPart, String grade, int level, String useEffect) {}
+  private record ItemSnap(
+      long id, String itemId, int stackCount, boolean equipped, String equipPart,
+      String grade, int level, String useEffect) {}
 
   private ApplyResult applyInternal(
       long characterId, long targetId, long scrollId, int slotIndex, boolean requireExisting, RandomGenerator rng)
@@ -138,23 +135,17 @@ public final class EnchantService {
     if (slotIndex < 0 || slotIndex >= MAX_ENCHANT_SLOTS || rng == null) {
       throw new IllegalArgumentException("Invalid enchant slot index: " + slotIndex);
     }
-    try (Connection conn = db.open();
-        Statement tx = conn.createStatement()) {
-      tx.execute("BEGIN IMMEDIATE");
-      try {
-        ensureSchema(conn);
-        ApplyResult result = commitEnchant(conn, characterId, targetId, scrollId, slotIndex, requireExisting, rng);
-        tx.execute("COMMIT");
-        return result;
-      } catch (Exception ex) {
-        rollbackQuietly(tx, ex);
-        throw ex;
-      }
+    try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
+      ensureSchema(conn);
+      ApplyResult result = commitEnchant(conn, characterId, targetId, scrollId, slotIndex, requireExisting, rng);
+      tx.commit();
+      return result;
     }
   }
 
   private static ApplyResult commitEnchant(
-      Connection conn, long characterId, long targetId, long scrollId, int slotIndex, boolean requireExisting, RandomGenerator rng)
+      Connection conn, long characterId, long targetId, long scrollId, int slotIndex,
+      boolean requireExisting, RandomGenerator rng)
       throws SQLException {
     ItemSnap target = readOwnedItem(conn, characterId, targetId);
     ItemSnap scroll = readOwnedItem(conn, characterId, scrollId);
@@ -171,7 +162,8 @@ public final class EnchantService {
     int remaining = consumeScroll(conn, characterId, scroll.id(), scroll.stackCount());
     long now = System.currentTimeMillis() / 1000L;
     EnchantEntry entry =
-        new EnchantEntry(target.id(), slotIndex, scroll.itemId(), scroll.itemId(), scroll.grade(), statKey, "PLUS", statVal, 0.0f, now);
+        new EnchantEntry(target.id(), slotIndex, scroll.itemId(), scroll.itemId(), scroll.grade(),
+            statKey, "PLUS", statVal, 0.0f, now);
     upsertEnchant(conn, characterId, entry);
     return new ApplyResult(entry, previous, scroll.id(), remaining);
   }
@@ -438,11 +430,4 @@ public final class EnchantService {
     return toWireEnchants(out);
   }
 
-  private static void rollbackQuietly(Statement tx, Exception original) {
-    try {
-      tx.execute("ROLLBACK");
-    } catch (SQLException rollbackErr) {
-      original.addSuppressed(rollbackErr);
-    }
-  }
 }

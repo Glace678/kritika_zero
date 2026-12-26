@@ -46,12 +46,14 @@ final class EnhanceInventoryWrites {
     }
   }
 
-  static void execUpdate(Connection conn, String sql, Object... args) throws SQLException {
+  static void updateOne(Connection conn, String sql, Object... args) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       for (int i = 0; i < args.length; i++) {
         ps.setObject(i + 1, args[i]);
       }
-      ps.executeUpdate();
+      if (ps.executeUpdate() != 1) {
+        throw new SQLException("The rune upgrade write did not update exactly one row");
+      }
     }
   }
 }

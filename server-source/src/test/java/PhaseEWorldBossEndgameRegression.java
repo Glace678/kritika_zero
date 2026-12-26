@@ -18,6 +18,7 @@ import java.util.Map;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.ContractAndLuckyService;
 import org.jfzr.feature.Phase9CollectionActivities;
 import org.jfzr.feature.Phase9Endgame;
@@ -54,6 +55,7 @@ public final class PhaseEWorldBossEndgameRegression {
         testEndlessRift(db);
         testCollectionAndForce(db, resRoot);
         testContractLuckyAndUi2(db);
+        verifyNumberBoardCharges(db);
         org.jfzr.feature.ContractLifecycleRegression.run(db);
         ordinaryReceipts(db);
         org.jfzr.world.zenithboss.WorldBossBoardRegression.concurrentContribution(db);
@@ -387,6 +389,33 @@ public final class PhaseEWorldBossEndgameRegression {
       }
     }
     return true;
+  }
+
+  private static void verifyNumberBoardCharges(Database db) throws Exception {
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("CREATE TABLE IF NOT EXISTS p12_lucky_config(round_id INTEGER PRIMARY KEY,"
+          + " min_number INTEGER, max_number INTEGER, draw_cost_gold INTEGER, active INTEGER)");
+      sql.execute("INSERT INTO p12_lucky_config VALUES(851,1,10,100,1)");
+    }
+    var channel = new EmbeddedChannel();
+    try {
+      var player = session(channel, "alice", 1, 101);
+      var dao = new P12WaveStateDao(db);
+      String wallet = "SELECT gold FROM game_character WHERE id=101";
+      long before = riftValue(db, wallet);
+      int[] actions = {P12EconomyService.OP_LUCKY_DRAW, P12EconomyService.OP_LUCKY_FIX_AFFIX,
+          P12EconomyService.OP_LUCKY_REROLL_AFFIX, P12EconomyService.OP_LUCKY_DRAW_LANTERN};
+      int[] paid = {100, 100, 200, 300};
+      for (int index = 0; index < actions.length; index++) {
+        var response = new HashMap<String, Object>();
+        P12EconomyService.handleWave2(dao, 101, player, "LuckyNumbersSystem",
+            new Packet(actions[index], new byte[0]), response);
+        check(!Integer.valueOf(1).equals(response.get("Result")), "normal number board action");
+        check(riftValue(db, wallet) == before - paid[index], "draw/fix/reroll wallet agrees");
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+    }
   }
 
   private static Session session(EmbeddedChannel ch, String login, long acctId, int charId) {

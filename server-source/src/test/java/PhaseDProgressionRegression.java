@@ -125,6 +125,7 @@ public final class PhaseDProgressionRegression {
   }
 
   private static void testEnhanceRunes(Database db) throws Exception {
+    RuneUpgradeWritingRegression.check(db);
     boolean fakeProtectRejected = false;
     long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
     try {
