@@ -18,6 +18,10 @@ public final class P14All23PillarsRegression {
       verifyEffectCatalog(java.nio.file.Path.of(args[1]), java.nio.file.Path.of(args[2]));
       return;
     }
+    if (args.length == 3 && "--effect-bindings".equals(args[0])) {
+      exportEffectBindings(Path.of(args[1]), Path.of(args[2]));
+      return;
+    }
     Path resourceRoot = Path.of(args.length > 0 ? args[0] : "E:/疾风之刃/Resource");
     ZenithPillarHub hub = ZenithPillarHub.create(resourceRoot);
     try {
@@ -75,9 +79,11 @@ public final class P14All23PillarsRegression {
 
   private static void verifyBuildcraftDojoBlackboxStyle(ZenithPillarHub hub) {
     var baseDims = Map.of(
-        BuildcraftSynergyService.Dimension.EQUIPMENT, new BuildcraftSynergyService.StatDelta(5000, 0.25, 0.5, 40000),
+        BuildcraftSynergyService.Dimension.EQUIPMENT,
+        new BuildcraftSynergyService.StatDelta(5000, 0.25, 0.5, 40000),
         BuildcraftSynergyService.Dimension.ENHANCE, new BuildcraftSynergyService.StatDelta(2200, 0.10, 0.2, 8000),
-        BuildcraftSynergyService.Dimension.TRANSMOG_OKLAB_DYE, new BuildcraftSynergyService.StatDelta(999999, 1.0, 9.0, 999999));
+        BuildcraftSynergyService.Dimension.TRANSMOG_OKLAB_DYE,
+        new BuildcraftSynergyService.StatDelta(999999, 1.0, 9.0, 999999));
     var dyeA = new BuildcraftSynergyService.AppearanceSpec("skin_a",
         new BuildcraftSynergyService.OklabDye(0.65, 0.12, -0.08),
         new BuildcraftSynergyService.OklabDye(0.85, -0.05, 0.14));
@@ -97,7 +103,9 @@ public final class P14All23PillarsRegression {
     assertTrue(restart.resetLatencyMicros() >= 1 && dojo.dps() == 30000.0, "Dojo DPS & restart valid");
 
     for (long t = 1; t <= 10; t++) {
-      hub.blackbox().record("duel-1", new TimeTravelBlackboxService.TickFrame(t, t * 0.5, 0.0, 1000, 5000 - (int) t * 50, (int) t, t * 31));
+      var frame = new TimeTravelBlackboxService.TickFrame(
+          t, t * 0.5, 0.0, 1000, 5000 - (int) t * 50, (int) t, t * 31);
+      hub.blackbox().record("duel-1", frame);
     }
     var fork = hub.blackbox().forkCounterfactual("duel-1", "duel-branch", 5L);
     var rewound = hub.blackbox().rewind("duel-1", 4L);
@@ -119,7 +127,7 @@ public final class P14All23PillarsRegression {
       throw new AssertionError(msg);
     }
   }
-  private static void verifyEffectCatalog(java.nio.file.Path realRoot, java.nio.file.Path scratch) throws Exception {
+  private static void verifyEffectCatalog(Path realRoot, Path scratch) throws Exception {
     var fixture = java.nio.file.Files.createTempDirectory(scratch, "owned-visual-paths-");
     var effects = java.nio.file.Files.createDirectories(fixture.resolve("AppleMain/Effect"));
     var stages = java.nio.file.Files.createDirectories(fixture.resolve("Common/Database/Stage"));
@@ -137,6 +145,7 @@ public final class P14All23PillarsRegression {
         || !sample.resolveEffectOrFallback("fx/Present.EFFECTINFO").equals("fx/Present.EFFECTINFO")) {
       throw new AssertionError("Effect paths, order, mixed case, source count or duplicate handling changed");
     }
+    verifyWideEffectReferences(fixture, stages.resolve("effects.xml"));
     long begin = System.nanoTime();
     var real = ExplorationEffectCatalogService.scan(realRoot).summary();
     long elapsed = System.nanoTime() - begin;
@@ -147,4 +156,39 @@ public final class P14All23PillarsRegression {
     System.out.printf("P22_EFFECT_INDEX %d %d %d %s %d%n", real.scannedStages(), real.indexedEffects(),
         real.missingRefs(), java.util.HexFormat.of().formatHex(digest.digest()), elapsed);
   }
+  private static void verifyWideEffectReferences(Path fixture, Path stage) throws Exception {
+    for (String codec : List.of("UTF-16LE", "UTF-16BE", "UTF-32LE", "UTF-32BE")) {
+      for (String marker : List.of("", "\uFEFF")) {
+        String xml = marker + "<?xml version='1.0' encoding='" + codec + "'?>"
+            + "<r a='fx/Present.effectInfo' b='fx\\Missing.EFFECTINFO' c='x.effectInfo/y.effectInfo'"
+            + " d='.effectInfo' e='fx\\Missing.EFFECTINFO' f='ignored.effect'/>";
+        java.nio.file.Files.writeString(stage, xml, java.nio.charset.Charset.forName(codec));
+        var catalog = ExplorationEffectCatalogService.scan(fixture);
+        var missing = catalog.summary().bindings().stream()
+            .map(ExplorationEffectCatalogService.FallbackBinding::missingRef).toList();
+        assertTrue(missing.equals(List.of("fx/Missing.EFFECTINFO", "x.effectInfo/y.effectInfo")),
+            "Wrong wide-stage references: " + codec + " count=" + missing.size());
+        assertTrue(catalog.resolveEffectOrFallback("fx\\Missing.EFFECTINFO")
+            .equals(catalog.resolveEffectOrFallback("fx/Missing.EFFECTINFO")), "Windows spelling lost fallback");
+        assertTrue(catalog.resolveEffectOrFallback("fx\\Present.effectInfo").equals("fx\\Present.effectInfo"),
+            "Existing authored reference changed");
+      }
+    }
+  }
+
+  private static void exportEffectBindings(Path resourceRoot, Path freshOutput) throws Exception {
+    var catalog = ExplorationEffectCatalogService.scan(resourceRoot);
+    var summary = catalog.summary();
+    try (var out = java.nio.file.Files.newBufferedWriter(freshOutput, java.nio.charset.StandardCharsets.UTF_8,
+        java.nio.file.StandardOpenOption.CREATE_NEW)) {
+      for (var row : summary.bindings()) {
+        String result = catalog.resolveEffectOrFallback(row.missingRef());
+        out.write(row.stageFile() + "\t" + row.missingRef() + "\t" + result);
+        out.newLine();
+      }
+    }
+    System.out.printf("P22_EFFECT_EXPORT %d %d %d%n",
+        summary.scannedStages(), summary.indexedEffects(), summary.missingRefs());
+  }
+
 }

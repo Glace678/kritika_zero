@@ -7,6 +7,8 @@
 package org.jfzr.feature.zenith;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -79,29 +81,64 @@ public final class ExplorationEffectCatalogService {
     return attrs.isRegularFile() || (attrs.isSymbolicLink() && Files.isRegularFile(path));
   }
 
-  private static boolean mentionsEffect(String source) {
-    // This literal is necessary in every effect path. Real stage XML often contains none.
-    for (int dot = source.indexOf('.'); dot >= 0; dot = source.indexOf('.', dot + 1)) {
-      if (source.regionMatches(true, dot, SUFFIX, 0, SUFFIX.length())) {
-        return true;
+  private static Charset stageEncoding(byte[] raw) {
+    if (raw.length < Integer.BYTES) {
+      return StandardCharsets.ISO_8859_1;
+    }
+    // Check four-byte markers before their shared UTF-16 BOM or unmarked leading '<'.
+    int first = ByteBuffer.wrap(raw).getInt();
+    if (first == 0xfffe0000 || first == 0x3c000000) {
+      return Charset.forName("UTF-32LE");
+    }
+    if (first == 0x0000feff || first == 0x0000003c) {
+      return Charset.forName("UTF-32BE");
+    }
+    return switch (first >>> 16) {
+      case 0xfffe, 0xfeff -> StandardCharsets.UTF_16;
+      case 0x3c00 -> StandardCharsets.UTF_16LE;
+      case 0x003c -> StandardCharsets.UTF_16BE;
+      default -> StandardCharsets.ISO_8859_1; // ASCII effect paths in legacy one-byte text.
+    };
+  }
+
+  private static boolean pathChar(char letter) {
+    return letter >= 'a' && letter <= 'z' || letter >= 'A' && letter <= 'Z'
+        || letter >= '0' && letter <= '9' || "_./\\-".indexOf(letter) >= 0;
+  }
+
+  private static int nextEffectDot(String text, int from) {
+    for (int dot = text.indexOf('.', from); dot >= 0; dot = text.indexOf('.', dot + 1)) {
+      if (text.regionMatches(true, dot, SUFFIX, 0, SUFFIX.length())) {
+        return dot;
       }
     }
-    return false;
+    return -1;
   }
 
   private static void addMissingBindings(Path stage, Set<String> existing, Map<String, String> fallback,
       List<FallbackBinding> bindings) throws IOException {
-    String content = Files.readString(stage, StandardCharsets.ISO_8859_1);
-    if (!mentionsEffect(content)) {
-      return;
-    }
+    byte[] raw = Files.readAllBytes(stage);
+    String content = new String(raw, stageEncoding(raw));
     Matcher match = EFFECT_REF.matcher(content);
-    while (match.find()) {
-      String path = match.group(1).replace('\\', '/');
-      String name = path.substring(path.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
-      if (!existing.contains(name) && fallback.putIfAbsent(path, FALLBACK_EFFECT) == null) {
-        bindings.add(new FallbackBinding(stage.getFileName().toString(), path, FALLBACK_EFFECT));
+    for (int dot = nextEffectDot(content, 0); dot >= 0; dot = nextEffectDot(content, dot + 1)) {
+      int start = dot;
+      while (start > 0 && pathChar(content.charAt(start - 1))) {
+        start--;
       }
+      // Keep the original greedy path grammar, but try it only at an actual path prefix.
+      if (start < dot && match.region(start, content.length()).lookingAt()) {
+        remember(stage, match.group(1), existing, fallback, bindings);
+        dot = match.end() - 1;
+      }
+    }
+  }
+
+  private static void remember(Path stage, String reference, Set<String> existing,
+      Map<String, String> fallback, List<FallbackBinding> bindings) {
+    String path = reference.replace('\\', '/');
+    String name = path.substring(path.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+    if (!existing.contains(name) && fallback.putIfAbsent(path, FALLBACK_EFFECT) == null) {
+      bindings.add(new FallbackBinding(stage.getFileName().toString(), path, FALLBACK_EFFECT));
     }
   }
 
@@ -110,6 +147,6 @@ public final class ExplorationEffectCatalogService {
   }
 
   public String resolveEffectOrFallback(String requestedRef) {
-    return fallbackByRef.getOrDefault(requestedRef, requestedRef);
+    return fallbackByRef.getOrDefault(requestedRef.replace('\\', '/'), requestedRef);
   }
 }
