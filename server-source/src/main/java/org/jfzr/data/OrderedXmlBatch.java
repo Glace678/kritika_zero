@@ -11,6 +11,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -37,26 +38,37 @@ public final class OrderedXmlBatch {
       }
       return;
     }
-    var readers = ThreadLocal.withInitial(newReader);
     var threads = Thread.ofPlatform().daemon().name("catalog-xml-", 0).factory();
-    int batch = Math.clamp(Math.ceilDiv(sorted.size(), workers * 8), 1, 8);
-    var pending = new ArrayDeque<CompletableFuture<List<T>>>();
     try (var pool = Executors.newFixedThreadPool(workers, threads)) {
-      for (int first = 0; first < sorted.size(); first += batch) {
-        if (pending.size() == workers * 2) {
-          pending.removeFirst().join().forEach(consume);
-        }
-        var group = sorted.subList(first, Math.min(sorted.size(), first + batch));
-        pending.addLast(CompletableFuture.supplyAsync(() -> parse(group, readers.get()), pool));
-      }
-      while (!pending.isEmpty()) {
-        pending.removeFirst().join().forEach(consume);
+      try {
+        visitGroups(sorted, newReader, consume, workers, pool);
+      } catch (RuntimeException | Error failure) {
+        // A failed private builder cannot use pending documents. Release its sibling reads before closing.
+        pool.shutdownNow();
+        throw failure;
       }
     } catch (CompletionException failure) {
       if (failure.getCause() instanceof RuntimeException original) {
         throw original;
       }
       throw failure;
+    }
+  }
+
+  private static <T> void visitGroups(List<Path> sorted, Supplier<Function<Path, T>> newReader,
+      Consumer<T> consume, int workers, ExecutorService pool) {
+    var readers = ThreadLocal.withInitial(newReader);
+    int batch = Math.clamp(Math.ceilDiv(sorted.size(), workers * 8), 1, 8);
+    var pending = new ArrayDeque<CompletableFuture<List<T>>>();
+    for (int first = 0; first < sorted.size(); first += batch) {
+      if (pending.size() == workers * 2) {
+        pending.removeFirst().join().forEach(consume);
+      }
+      var group = sorted.subList(first, Math.min(sorted.size(), first + batch));
+      pending.addLast(CompletableFuture.supplyAsync(() -> parse(group, readers.get()), pool));
+    }
+    while (!pending.isEmpty()) {
+      pending.removeFirst().join().forEach(consume);
     }
   }
 

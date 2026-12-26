@@ -9,6 +9,10 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.stream.IntStream;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CountDownLatch;
 import org.xml.sax.InputSource;
 
 /** The stage parser must keep the first direct field even if later duplicates are nonempty. */
@@ -16,6 +20,10 @@ public final class StageSpawnFieldsRegression {
   private StageSpawnFieldsRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--cancel-after-failure")) {
+      cancelSiblings(args[1]);
+      return;
+    }
     if (args.length == 2 && args[0].equals("--declared-endian")) {
       checkDeclaredEndian(Charset.forName(args[1]));
       return;
@@ -28,6 +36,10 @@ public final class StageSpawnFieldsRegression {
     checkDeclaredEndian(StandardCharsets.UTF_16LE);
     checkDeclaredEndian(StandardCharsets.UTF_16BE);
     orderedConsumption();
+    if (Runtime.getRuntime().availableProcessors() >= 6) {
+      cancelSiblings("reader");
+      cancelSiblings("consumer");
+    }
     nestedSiblings();
     coordinateBoundaries();
     String fields = "<Position value='  (1,2)  '/><Direction value='(0,0,1)'/><NpcId value='One'/>";
@@ -163,11 +175,61 @@ public final class StageSpawnFieldsRegression {
     }
   }
 
+  private static void cancelSiblings(String source) {
+    if (!source.equals("reader") && !source.equals("consumer")) {
+      throw new IllegalArgumentException("Use reader or consumer");
+    }
+    require(Runtime.getRuntime().availableProcessors() >= 6, "parallel fixture requires at least two readers");
+    var siblingStarted = new CountDownLatch(1);
+    var observed = new AtomicInteger();
+    var active = new AtomicInteger();
+    var expected = new IllegalStateException(source + " did not accept the catalog");
+    var files = IntStream.range(0, 8).mapToObj(i -> Path.of(Integer.toString(i))).toList();
+    try {
+      org.jfzr.data.OrderedXmlBatch.visit(files,
+          () -> file -> cancelledRead(file, source, expected, siblingStarted, observed, active),
+          value -> {
+            throw expected;
+          });
+      throw new AssertionError("failed builder returned success");
+    } catch (IllegalStateException failure) {
+      require(failure == expected, "primary failure was replaced");
+    }
+    require(active.get() == 0, "worker still active after return");
+    require(observed.get() > 0, "ordinary siblings drained instead of being interrupted");
+    System.out.printf("CANCELLED %s interrupted=%d active=%d%n", source, observed.get(), active.get());
+  }
+
+  private static Path cancelledRead(Path file, String source, IllegalStateException expected,
+      CountDownLatch started, AtomicInteger observed,
+      AtomicInteger active) {
+    active.incrementAndGet();
+    try {
+      if (!file.toString().equals("0")) {
+        started.countDown();
+        // Bound the old implementation as well; correctness is the observed interrupt, not elapsed time.
+        new CountDownLatch(1).await(420, TimeUnit.MILLISECONDS);
+        return file;
+      }
+      require(started.await(4, TimeUnit.SECONDS), "sibling did not enter its read");
+      if (source.equals("reader")) {
+        throw expected;
+      }
+      return file;
+    } catch (InterruptedException interrupted) {
+      observed.incrementAndGet();
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("catalog read interrupted", interrupted);
+    } finally {
+      active.decrementAndGet();
+    }
+  }
+
   private static void orderedConsumption() {
-    var files = java.util.stream.IntStream.range(0, 257)
+    var files = IntStream.range(0, 257)
         .mapToObj(index -> Path.of(Integer.toString(index))).toList();
-    var live = new java.util.concurrent.atomic.AtomicInteger();
-    var high = new java.util.concurrent.atomic.AtomicInteger();
+    var live = new AtomicInteger();
+    var high = new AtomicInteger();
     var projected = new java.util.ArrayList<Integer>();
     org.jfzr.data.OrderedXmlBatch.<Integer>visit(files, () -> path -> {
       high.accumulateAndGet(live.incrementAndGet(), Math::max);
