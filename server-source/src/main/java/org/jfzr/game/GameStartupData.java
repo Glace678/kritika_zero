@@ -2,7 +2,6 @@
 // 【上游入口与下游输出】Bootstrap 构造 GameContext 时调用，返回可用目录状态。
 // 【线程模型与不变量】必要初始化完成才向现有上下文发布，不跨启动复用半成品。
 // 【安全修改指南（供人类与轻量 AI 阅读）】用真实服务入口测准备时间并核对三监听就绪顺序。
-// Prepare database, stage resources and quest index before startup completes.
 package org.jfzr.game;
 
 import java.sql.Connection;
@@ -25,8 +24,7 @@ import org.slf4j.LoggerFactory;
 
 final class GameStartupData {
   private static final Logger log = LoggerFactory.getLogger(GameContext.class);
-  private final GameContext context;
-  GameStartupData(GameContext context) { this.context = context; }
+  private GameStartupData() {}
 
   static void registerQuestNpcs(Database inputDatabase) {
     try {
@@ -35,10 +33,10 @@ final class GameStartupData {
       try (Connection connection = inputDatabase.open();
           PreparedStatement findQuest =
               connection.prepareStatement(
-                  "SELECT DISTINCT AcceptNpc FROM Quest WHERE AcceptNpc IS NOT NULL AND AcceptNpc"
-                      + " <> '' UNION SELECT DISTINCT CompleteNpc FROM Quest WHERE CompleteNpc IS"
+                  "SELECT AcceptNpc FROM Quest WHERE AcceptNpc IS NOT NULL AND AcceptNpc"
+                      + " <> '' UNION SELECT CompleteNpc FROM Quest WHERE CompleteNpc IS"
                       + " NOT NULL AND CompleteNpc <> ''");
-          ResultSet rows = findQuest.executeQuery(); ) {
+          ResultSet rows = findQuest.executeQuery()) {
         while (rows.next()) {
           members.add(rows.getString(1));
         }

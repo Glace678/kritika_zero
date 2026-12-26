@@ -18,6 +18,11 @@ final class StageRuleSourceRace {
   private StageRuleSourceRace() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && "--ignored-import-receipt".equals(args[0])) {
+      ignoredReceipt(Path.of(args[1]), args[2]);
+      System.out.println("durable stage rules and stamp on " + args[2] + ": rollback, repair, replay");
+      return;
+    }
     if (args.length == 2 && "--same-time-replacement".equals(args[0])) {
       verify(Path.of(args[1]));
       System.out.println("same-time source replacement and administrator rule preserved");
@@ -44,6 +49,58 @@ final class StageRuleSourceRace {
   static void verify(Path folder) throws Exception {
     replacement(folder.resolve("rule-race"), 0);
     replacement(folder.resolve("rule-race-parallel"), 6);
+    ignoredReceipt(folder.resolve("absent-stamp"), "INSERT");
+    ignoredReceipt(folder.resolve("unchanged-stamp"), "UPDATE");
+  }
+
+  private static void ignoredReceipt(Path folder, String operation) throws Exception {
+    if (!operation.equals("INSERT") && !operation.equals("UPDATE")) {
+      throw new IllegalArgumentException("Use INSERT or UPDATE");
+    }
+    Path resources = folder.resolve("resource");
+    Path root = Files.createDirectories(resources.resolve("Common/Database"));
+    Files.writeString(root.resolve("GeneralInfo.xml"), "<root/>");
+    Files.writeString(root.resolve("Z.xml"), stageRules(false));
+    try (var db = new Database(folder.resolve("owned-rules.db").toString());
+        var connection = db.open(); var statement = connection.createStatement()) {
+      schema(connection);
+      boolean previous = operation.equals("UPDATE");
+      if (previous) {
+        StageLicenseRulesImporter.apply(db, resources.toString());
+        Files.writeString(root.resolve("Z.xml"), stageRules(true));
+      }
+      statement.execute("CREATE TRIGGER omit_stamp BEFORE " + operation + " ON gameplay_import_state "
+          + "WHEN NEW.source LIKE '%:Z.xml' BEGIN SELECT RAISE(IGNORE); END");
+      try {
+        StageLicenseRulesImporter.apply(db, resources.toString());
+        throw new AssertionError("ignored " + operation + " stamp was reported as an imported source");
+      } catch (IllegalStateException failure) {
+        expect(failure.getCause() instanceof java.sql.SQLException
+            && failure.getCause().getMessage().contains("No import receipt"), "missing primary receipt error");
+      }
+      String row = "SELECT COUNT(*) FROM stage_difficulty_rule WHERE difficulty='"
+          + (previous ? "EASY" : "NORMAL") + "'";
+      String stamps = "SELECT COUNT(*) FROM gameplay_import_state";
+      expect(value(connection, row).equals("0"), "a rule escaped the failed transaction");
+      expect(value(connection, stamps).equals(previous ? "2" : "0"), "partial import receipt");
+      statement.execute("DROP TRIGGER omit_stamp");
+      StageLicenseRulesImporter.apply(db, resources.toString());
+      expect(value(connection, row).equals("1") && value(connection, stamps).equals("2"),
+          "repair did not persist");
+      expect(value(connection, "SELECT rule_value FROM stage_difficulty_rule WHERE difficulty='HARD'")
+          .equals("CUSTOM"), "administrator rule was overwritten");
+      connection.setAutoCommit(false);
+      int reread = StageLicenseRulesImporter.refreshChangedLicenseSources(connection, root);
+      expect(reread == 0, "replay imported again");
+      connection.commit();
+    }
+  }
+
+  private static String stageRules(boolean easy) {
+    String normal = "<item type='pair'><key value='NORMAL'/><value value='ordinary'/></item>";
+    String extra = easy ? "<item type='pair'><key value='EASY'/><value value='second'/></item>" : "";
+    return "<root><item type='Fixture::StageInfo'><Id value='S'/><DifficultyInfos>"
+        + normal + extra + "</DifficultyInfos></item></root>";
   }
 
   private static void replacement(Path fixture, int extraSources) throws Exception {

@@ -107,7 +107,9 @@ public final class StageLicenseRulesImporter {
         String imported = importer.importFile(connection, input);
         update.setString(1, key);
         update.setString(2, imported);
-        update.executeUpdate();
+        if (update.executeUpdate() != 1) {
+          throw new java.sql.SQLException("No import receipt stored for " + input.owner().relative);
+        }
         changed++;
       }
     }
@@ -124,7 +126,7 @@ public final class StageLicenseRulesImporter {
       return checkGroup(root, ordered, new StampReader());
     }
     // Submit bounded adjacent groups; only the caller merges them in catalog order.
-    int groupSize = Math.max(1, Math.min(16, (ordered.size() + workers * 8 - 1) / (workers * 8)));
+    int groupSize = Math.clamp(Math.ceilDiv(ordered.size(), workers * 8), 1, 16);
     var readers = ThreadLocal.withInitial(StampReader::new);
     var pool = java.util.concurrent.Executors.newFixedThreadPool(workers);
     try {
