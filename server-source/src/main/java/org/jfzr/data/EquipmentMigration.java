@@ -48,7 +48,7 @@ public final class EquipmentMigration {
               ? Path.of(resourceRoot).toAbsolutePath().normalize()
               : database.file().getParent().resolve("../../Resource").normalize();
       importLevelFactors(connection, path.resolve("Common/Database/ItemStatusByLevel.xml"));
-      if (classDefaultsMissing(connection)) {
+      if (hasColumn(connection, "ClassInfo", "DefaultEquipment_key")) {
         importClassDefaults(connection);
       }
       charactersToRefresh = hasItems ? missingInstanceOwners(connection) : List.of();
@@ -66,16 +66,6 @@ public final class EquipmentMigration {
     }
   }
 
-  private static boolean classDefaultsMissing(Connection connection) throws Exception {
-    if (!exists(connection, "ClassInfo") || !hasColumn(connection, "ClassInfo", "DefaultEquipment_key")) {
-      return false;
-    }
-    try (var query = connection.createStatement();
-        var row = query.executeQuery("SELECT 1 FROM class_default_equipment LIMIT 1")) {
-      return !row.next();
-    }
-  }
-
   private static List<Long> missingInstanceOwners(Connection connection) throws Exception {
     String missing = "SELECT DISTINCT ce.character_id FROM character_equipment ce "
         + "WHERE ce.instance_id IS NULL OR NOT EXISTS (SELECT 1 FROM equipment_instance_status eis "
@@ -89,38 +79,66 @@ public final class EquipmentMigration {
     return owners;
   }
 
-  private static void importClassDefaults(Connection connection) throws Exception {
-    try (Statement statement = connection.createStatement();
-        ResultSet rows =
-            statement.executeQuery(
-                "SELECT ClassType,Id,DefaultEquipment_key,DefaultEquipment_value_key,DefaultEquipment_value_value FROM ClassInfo");
-        PreparedStatement insertClassDefaultEquipment =
-            connection.prepareStatement(
-                "INSERT INTO class_default_equipment(class_type,class_code,slot,item_id,grade) SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM class_default_equipment WHERE class_type=? AND slot=?)"); ) {
-      while (rows.next()) {
-        String slotList = rows.getString(3);
-        String itemList = rows.getString(4);
-        String gradeList = rows.getString(5);
-        if (slotList == null || itemList == null || gradeList == null) {
-          continue;
-        }
+  private record ClassSlot(long classType, String slot) {}
 
-        String[] slots = slotList.split("\\|");
-        String[] items = itemList.split("\\|");
-        String[] grades = gradeList.split("\\|");
-        if (slots.length == items.length && slots.length == grades.length) {
-          for (int index = 0; index < slots.length; index++) {
-            insertClassDefaultEquipment.setInt(1, rows.getInt(1));
-            insertClassDefaultEquipment.setString(2, rows.getString(2));
-            insertClassDefaultEquipment.setString(3, slots[index]);
-            insertClassDefaultEquipment.setString(4, items[index]);
-            insertClassDefaultEquipment.setString(5, grades[index]);
-            insertClassDefaultEquipment.setInt(6, rows.getInt(1));
-            insertClassDefaultEquipment.setString(7, slots[index]);
-            insertClassDefaultEquipment.executeUpdate();
-          }
-        }
+  private static java.util.Set<ClassSlot> installedClassSlots(Connection connection) throws Exception {
+    var installed = new java.util.HashSet<ClassSlot>();
+    String sql = "SELECT class_type,slot FROM class_default_equipment WHERE typeof(class_type)='integer'";
+    try (var query = connection.createStatement(); var rows = query.executeQuery(sql)) {
+      while (rows.next()) {
+        installed.add(new ClassSlot(rows.getLong(1), rows.getString(2)));
       }
+    }
+    return installed;
+  }
+
+  private static void importClassDefaults(Connection connection) throws Exception {
+    var installed = installedClassSlots(connection);
+    String source = "SELECT ClassType,Id,DefaultEquipment_key,DefaultEquipment_value_key,"
+        + "DefaultEquipment_value_value FROM ClassInfo";
+    String insert = "INSERT INTO class_default_equipment(class_type,class_code,slot,item_id,grade) "
+        + "SELECT ?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM class_default_equipment WHERE class_type=? AND slot=?)";
+    try (var query = connection.createStatement();
+        var rows = query.executeQuery(source);
+        var append = connection.prepareStatement(insert)) {
+      while (rows.next()) {
+        addMissingClassSlots(rows, installed, append);
+      }
+      append.executeBatch();
+    }
+  }
+
+  private static void addMissingClassSlots(ResultSet row, java.util.Set<ClassSlot> installed,
+      PreparedStatement append) throws Exception {
+    String slotList = row.getString(3);
+    String itemList = row.getString(4);
+    String gradeList = row.getString(5);
+    if (slotList == null || itemList == null || gradeList == null) {
+      return;
+    }
+    String[] slots = slotList.split("\\|");
+    String[] items = itemList.split("\\|");
+    String[] grades = gradeList.split("\\|");
+    if (slots.length != items.length || slots.length != grades.length) {
+      return;
+    }
+    int classType = row.getInt(1);
+    for (int index = 0; index < slots.length; index++) {
+      if (slots[index].isBlank() || items[index].isBlank() || grades[index].isBlank()) {
+        continue;
+      }
+      var key = new ClassSlot(classType, slots[index]);
+      if (!installed.add(key)) {
+        continue;
+      }
+      append.setInt(1, classType);
+      append.setString(2, row.getString(2));
+      append.setString(3, key.slot());
+      append.setString(4, items[index]);
+      append.setString(5, grades[index]);
+      append.setInt(6, classType);
+      append.setString(7, key.slot());
+      append.addBatch();
     }
   }
 

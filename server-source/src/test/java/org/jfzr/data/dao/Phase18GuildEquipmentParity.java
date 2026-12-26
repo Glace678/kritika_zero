@@ -28,7 +28,9 @@ public final class Phase18GuildEquipmentParity {
   }
 
   private static int count(Database db, String query) throws Exception {
-    try (var c = db.open(); var s = c.createStatement(); var rows = s.executeQuery(query)) {
+    try (var c = db.open();
+        var s = c.createStatement();
+        var rows = s.executeQuery(query)) {
       check(rows.next(), "missing expected count");
       return rows.getInt(1);
     }
@@ -124,7 +126,55 @@ public final class Phase18GuildEquipmentParity {
     System.out.println("PASS ordinary guild bootstrap: repeated migration, next id, roster, existing edits");
   }
 
+  private static void recoverPartialClassDefaults(Path root) throws Exception {
+    try (var db = new Database(root.resolve("ordinary-class-defaults.sqlite").toString())) {
+      sql(db, "CREATE TABLE ClassInfo(ClassType INTEGER,Id TEXT,DefaultEquipment_key TEXT,"
+              + "DefaultEquipment_value_key TEXT,DefaultEquipment_value_value TEXT)",
+          "CREATE TABLE class_default_equipment(class_type INTEGER,class_code TEXT,slot TEXT,item_id TEXT,grade TEXT)",
+          "INSERT INTO class_default_equipment VALUES(710,'local','HEAD','kept','custom')",
+          "INSERT INTO ClassInfo VALUES(710,'test.one','HEAD|MAIN_WEAPON','source-head|blade','LOW|HIGH'),"
+              + "(711,'test.two','HEAD','hood','LOW'),"
+              + "(712,'bad.shape','HEAD|BODY','ignored','LOW'),(713,'empty','','','')");
+      for (int boot = 0; boot < 3; boot++) {
+        org.jfzr.data.EquipmentMigration.apply(db, root.toString());
+        check(count(db, "SELECT count(*) FROM class_default_equipment WHERE class_type=710 "
+            + "AND slot='HEAD' AND item_id='kept' AND grade='custom'") == 1, "local default overwritten");
+        check(count(db, "SELECT count(*) FROM class_default_equipment WHERE class_type=710 "
+            + "AND slot='MAIN_WEAPON' AND item_id='blade' AND grade='HIGH'") == 1,
+            "missing slot after partial migration");
+        check(count(db, "SELECT count(*) FROM class_default_equipment WHERE class_type=711 "
+            + "AND slot='HEAD' AND item_id='hood'") == 1, "unrelated class not restored");
+        check(count(db, "SELECT count(*) FROM class_default_equipment") == 3, "duplicates or invalid arrays installed");
+        sql(db, "DELETE FROM class_default_equipment WHERE class_type=711");
+      }
+    }
+    System.out.println("PASS class default repair: kept edits, filled gaps, idempotent restart");
+  }
+
+  private static void verifyStaticClassCatalog(Path file) throws Exception {
+    check(Files.isRegularFile(file), "provide a new isolated ClassInfo projection, not an installed database");
+    try (var db = new Database(file.toString())) {
+      check(count(db, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT IN "
+          + "('ClassInfo','expected_class_defaults','class_default_equipment')") == 0,
+          "not a fresh class-only projection");
+      int expected = count(db, "SELECT count(*) FROM expected_class_defaults");
+      check(expected > 1, "projection needs independent authored defaults");
+      org.jfzr.data.EquipmentMigration.apply(db, file.toAbsolutePath().getParent().toString());
+      String fields = "class_type,class_code,slot,item_id,grade";
+      String source = "SELECT " + fields + " FROM expected_class_defaults";
+      String materialized = "SELECT " + fields + " FROM class_default_equipment";
+      check(count(db, "SELECT count(*) FROM (" + source + " EXCEPT " + materialized + ")") == 0, "missing authored row");
+      check(count(db, "SELECT count(*) FROM (" + materialized + " EXCEPT " + source + ")") == 0, "extra default row");
+      check(count(db, "SELECT count(*) FROM class_default_equipment") == expected, "duplicate authored defaults");
+      System.out.println("PASS exact source projection: " + expected + " class defaults; no role records used");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && "--ordinary-class-defaults".equals(args[0])) {
+      verifyStaticClassCatalog(Path.of(args[1]));
+      return;
+    }
     if (args.length == 3 && "--ordinary-guild-restart".equals(args[0])) {
       ordinaryRestarts(Files.createDirectory(Path.of(args[1])), Path.of(args[2]));
       return;
@@ -135,6 +185,7 @@ public final class Phase18GuildEquipmentParity {
       guild(db);
       equipment(db);
     }
+    recoverPartialClassDefaults(root);
     System.out.println("guild: two applicants; officer rule; atomic rollback; one approval; owners isolated");
     System.out.println("gear: two owners; 201,203,202 / 301; absent slot stays null");
   }
