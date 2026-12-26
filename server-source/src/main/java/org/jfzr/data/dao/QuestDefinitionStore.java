@@ -12,62 +12,45 @@ import java.util.ArrayList;
 import java.util.List;
 
 final class QuestDefinitionStore {
-  static List<String> acceptQuestsOfNpc(QuestDao owner, String acceptQuestsOfNpcKey) {
-    var entries = new ArrayList<String>();
-    if (!(acceptQuestsOfNpcKey != null && !acceptQuestsOfNpcKey.isBlank())) {
-      return entries;
+  static List<String> acceptQuestsOfNpc(QuestDao owner, String npc) {
+    String sql = "SELECT DISTINCT Id FROM Quest WHERE AcceptNpc=? ORDER BY Id";
+    return playableIds(readIds(owner, sql, npc, "查 Quest.AcceptNpc 失败: " + npc));
+  }
+
+  static List<String> questsOfStage(QuestDao owner, String stage) {
+    String sql = "SELECT DISTINCT Id FROM Quest WHERE ('|'||StageIds||'|') LIKE ? ESCAPE '!' ORDER BY Id";
+    return playableIds(readIds(owner, sql, memberPattern(stage), "查 Quest.StageIds 失败: " + stage));
+  }
+
+  /** A vertical bar separates authored IDs. Literal punctuation in an ID is not a search pattern. */
+  private static String memberPattern(String id) {
+    if (id == null || id.isBlank() || id.indexOf('|') >= 0) {
+      return null;
     }
+    return "%|" + id.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "|%";
+  }
 
-    try (Connection connection = owner.db.open();
-        PreparedStatement findQuest =
-            connection.prepareStatement(
-                "SELECT DISTINCT Id FROM Quest WHERE AcceptNpc = ? ORDER BY Id"); ) {
-
-      findQuest.setString(1, acceptQuestsOfNpcKey);
-
-      try (ResultSet currentRows = findQuest.executeQuery()) {
-        while (currentRows.next()) {
-          String text = currentRows.getString(1);
-          if (text != null && !text.isBlank()) {
-            entries.add(text);
-          }
+  private static List<String> readIds(QuestDao owner, String sql, String key, String failureMessage) {
+    var ids = new ArrayList<String>();
+    if (key == null || key.isBlank()) {
+      return ids;
+    }
+    try (var connection = owner.db.open(); var query = connection.prepareStatement(sql)) {
+      query.setString(1, key);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          ids.add(rows.getString(1));
         }
       }
-
-      return entries;
+      return ids;
     } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u67e5 Quest.AcceptNpc \u5931\u8d25: " + acceptQuestsOfNpcKey, failure);
+      throw new IllegalStateException(failureMessage, failure);
     }
   }
 
-  static List<String> questsOfStage(QuestDao owner, String questsOfStageKey) {
-    var entries = new ArrayList<String>();
-    if (!(questsOfStageKey != null && !questsOfStageKey.isBlank())) {
-      return entries;
-    }
-
-    try (Connection connection = owner.db.open();
-        PreparedStatement findQuest =
-            connection.prepareStatement(
-                "SELECT DISTINCT Id FROM Quest WHERE StageIds LIKE ? ORDER BY Id"); ) {
-
-      findQuest.setString(1, "%" + questsOfStageKey + "%");
-
-      try (ResultSet currentRows = findQuest.executeQuery()) {
-        while (currentRows.next()) {
-          String text = currentRows.getString(1);
-          if (text != null && !text.isBlank()) {
-            entries.add(text);
-          }
-        }
-      }
-
-      return entries;
-    } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u67e5 Quest.StageIds \u5931\u8d25: " + questsOfStageKey, failure);
-    }
+  private static List<String> playableIds(List<String> ids) {
+    ids.removeIf(id -> id == null || id.isBlank());
+    return ids;
   }
 
   static QuestDao.Def definition(QuestDao owner, String questId) {
@@ -151,30 +134,13 @@ final class QuestDefinitionStore {
     return entries;
   }
 
-  static List<String> questsPrecedingOf(QuestDao owner, String questsPrecedingOfKey) {
-    var entries = new ArrayList<String>();
-    if (!(questsPrecedingOfKey != null && !questsPrecedingOfKey.isBlank())) {
-      return entries;
-    }
-
-    try (Connection connection = owner.db.open();
-        PreparedStatement findQuest =
-            connection.prepareStatement(
-                "SELECT Id FROM Quest WHERE IFNULL(AcceptCondition_PrecedingQuests,'') LIKE ?"
-                    + " ORDER BY row_id"); ) {
-      findQuest.setString(1, "%" + questsPrecedingOfKey + "%");
-
-      try (ResultSet currentRows = findQuest.executeQuery()) {
-        while (currentRows.next()) {
-          entries.add(currentRows.getString(1));
-        }
-      }
-    } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u8bfb\u524d\u7f6e\u5173\u8054\u4efb\u52a1\u5931\u8d25: " + questsPrecedingOfKey,
-          failure);
-    }
-    return entries;
+  static List<String> questsPrecedingOf(QuestDao owner, String prerequisite) {
+    String sql = """
+        SELECT Id FROM Quest WHERE ('|'||AcceptCondition_PrecedingQuests||'|') LIKE ? ESCAPE '!'
+        ORDER BY row_id
+        """;
+    // Historical definitions keep their source order and duplicate rows here.
+    return readIds(owner, sql, memberPattern(prerequisite), "读前置关联任务失败: " + prerequisite);
   }
 
   static QuestDao.AcceptCondition acceptCondition(QuestDao owner, String acceptConditionKey) {

@@ -8,140 +8,132 @@ package org.jfzr.data.dao;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Types;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Map.Entry;
 import org.jfzr.data.Database;
 
 public final class SkillGrowthDao {
   private final Database db;
 
-  public SkillGrowthDao(Database inputDb) {
-    this.db = inputDb;
+  public SkillGrowthDao(Database db) {
+    this.db = db;
   }
 
-  public static int level(
-      int levelIndex,
-      int inputLevelIndex,
-      int localLevelIndex,
-      int levelIndex2,
-      int levelIndex3,
-      int levelIndex4) {
-    if (inputLevelIndex < 1
-        || localLevelIndex < 0
-        || levelIndex2 < 1
-        || levelIndex3 < 1
-        || levelIndex4 < 1) {
+  public static int level(int roleLevel, int minimum, int interval, int maximum, int automatic, int limit) {
+    if (minimum < 1 || interval < 0 || maximum < 1 || automatic < 1 || limit < 1) {
       throw new IllegalArgumentException("Invalid skill growth definition");
     }
-    if (levelIndex < inputLevelIndex) {
+    if (roleLevel < minimum) {
       return 0;
     }
-    int number =
-        localLevelIndex == 0 ? levelIndex2 : (levelIndex - inputLevelIndex) / localLevelIndex + 1;
-    return Math.min(number, Math.min(levelIndex4, Math.min(levelIndex2, levelIndex3)));
+    int reached = interval == 0 ? maximum : (roleLevel - minimum) / interval + 1;
+    return Math.min(reached, Math.min(maximum, Math.min(automatic, limit)));
   }
 
-  private static Map<String, Integer> targets(Connection connection, long targetsId)
-      throws Exception {
-    LinkedHashMap orderedLookup = new LinkedHashMap();
+  private static final String RULES = """
+      SELECT s.Id,ch.level,s.SkillDetailInfo_MinLevelToLearn,s.SkillDetailInfo_LearnInterval,
+             s.SkillDetailInfo_MaxLevel,s.SkillDetailInfo_AutoLearnSkillLevel,s.SkillDetailInfo_LimitedLevel
+      FROM skill_level_growth_rule rule JOIN Skill s ON s.Id=rule.skill_id
+      JOIN game_character ch ON ch.id=? JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id
+      WHERE rule.enabled=1 AND (s.OwnerClassType=ci.Id OR
+        ('|'||s.UsableClassTypeList||'|') LIKE ('%|'||ci.Id||'|%'))
+        AND s.SkillType='PASSIVE' AND CAST(s.SkillDetailInfo_SpToLearn AS INTEGER)=0
+      ORDER BY s.Id
+      """;
+  private static final String UPSERT = """
+      INSERT INTO character_skill(character_id,skill_id,level,source,created_at,updated_at)
+      VALUES(?,?,?,'skill-auto-growth',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      ON CONFLICT(character_id,skill_id) DO UPDATE SET level=excluded.level,updated_at=CURRENT_TIMESTAMP
+      """;
+  private static final String EVENT = """
+      INSERT INTO character_skill_growth_event(character_id,skill_id,old_level,new_level) VALUES(?,?,?,?)
+      """;
 
-    try (PreparedStatement findSkillLevelGrowthRule =
-        connection.prepareStatement(
-            "SELECT s.Id,ch.level,s.SkillDetailInfo_MinLevelToLearn,s.SkillDetailInfo_LearnInterval,s.SkillDetailInfo_MaxLevel,s.SkillDetailInfo_AutoLearnSkillLevel,s.SkillDetailInfo_LimitedLevel FROM skill_level_growth_rule rule JOIN Skill s ON s.Id=rule.skill_id JOIN game_character ch ON ch.id=? JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE rule.enabled=1 AND (s.OwnerClassType=ci.Id OR ('|'||s.UsableClassTypeList||'|') LIKE ('%|'||ci.Id||'|%')) AND s.SkillType='PASSIVE' AND CAST(s.SkillDetailInfo_SpToLearn AS INTEGER)=0 ORDER BY s.Id")) {
-      findSkillLevelGrowthRule.setLong(1, targetsId);
-
-      try (ResultSet rows = findSkillLevelGrowthRule.executeQuery()) {
+  private static Map<String, Integer> targets(Connection connection, long characterId) throws SQLException {
+    var targets = new LinkedHashMap<String, Integer>();
+    try (var query = connection.prepareStatement(RULES)) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
         while (rows.next()) {
-          int number = rows.getInt(5);
-          int currentNumber = rows.getInt(7);
-          if (rows.wasNull() || currentNumber == 0) {
-            currentNumber = number;
-          }
-
-          int currentLevel =
-              level(
-                  rows.getInt(2),
-                  rows.getInt(3),
-                  rows.getInt(4),
-                  number,
-                  rows.getInt(6),
-                  currentNumber);
-          if (currentLevel > 0) {
-            orderedLookup.put(rows.getString(1), currentLevel);
+          int maximum = rows.getInt(5);
+          int limit = rows.getInt(7);
+          int target = level(rows.getInt(2), rows.getInt(3), rows.getInt(4), maximum, rows.getInt(6),
+              limit == 0 ? maximum : limit);
+          if (target > 0) {
+            targets.put(rows.getString(1), target);
           }
         }
       }
     }
-
-    return orderedLookup;
+    return targets;
   }
 
-  public static void synchronize(Connection connection, long synchronizeId) throws Exception {
-    for (Entry entry : targets(connection, synchronizeId).entrySet()) {
-      Integer number = null;
+  private static Integer current(PreparedStatement read, String skill) throws SQLException {
+    read.setString(2, skill);
+    try (var rows = read.executeQuery()) {
+      return rows.next() ? rows.getInt(1) : null;
+    }
+  }
 
-      try (PreparedStatement findCharacterSkill =
-          connection.prepareStatement(
-              "SELECT level FROM character_skill WHERE character_id=? AND skill_id=?")) {
-        findCharacterSkill.setLong(1, synchronizeId);
-        findCharacterSkill.setString(2, (String) entry.getKey());
+  private static void grant(PreparedStatement save, PreparedStatement event, String skill,
+      Integer previous, int target) throws SQLException {
+    save.setString(2, skill);
+    save.setInt(3, target);
+    if (save.executeUpdate() != 1) {
+      throw new SQLException("Automatic skill was not granted");
+    }
+    event.setString(2, skill);
+    if (previous == null) {
+      event.setNull(3, Types.INTEGER);
+    } else {
+      event.setInt(3, previous);
+    }
+    event.setInt(4, target);
+    if (event.executeUpdate() != 1) {
+      throw new SQLException("Automatic skill grant was not recorded");
+    }
+  }
 
-        try (ResultSet rows = findCharacterSkill.executeQuery()) {
-          if (rows.next()) {
-            number = rows.getInt(1);
-          }
-        }
-      }
-
-      if (number == null || number < (Integer) entry.getValue()) {
-        try (PreparedStatement insertCharacterSkill =
-            connection.prepareStatement(
-                "INSERT INTO character_skill(character_id,skill_id,level,source,created_at,updated_at) VALUES(?,?,?,'skill-auto-growth',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP) ON CONFLICT(character_id,skill_id) DO UPDATE SET level=excluded.level,updated_at=CURRENT_TIMESTAMP")) {
-          insertCharacterSkill.setLong(1, synchronizeId);
-          insertCharacterSkill.setString(2, (String) entry.getKey());
-          insertCharacterSkill.setInt(3, (Integer) entry.getValue());
-          insertCharacterSkill.executeUpdate();
-        }
-
-        try (PreparedStatement insertCharacterSkillGrowthEvent =
-            connection.prepareStatement(
-                "INSERT INTO character_skill_growth_event(character_id,skill_id,old_level,new_level) VALUES(?,?,?,?)")) {
-          insertCharacterSkillGrowthEvent.setLong(1, synchronizeId);
-          insertCharacterSkillGrowthEvent.setString(2, (String) entry.getKey());
-          if (number == null) {
-            insertCharacterSkillGrowthEvent.setNull(3, 4);
-          } else {
-            insertCharacterSkillGrowthEvent.setInt(3, number);
-          }
-
-          insertCharacterSkillGrowthEvent.setInt(4, (Integer) entry.getValue());
-          insertCharacterSkillGrowthEvent.executeUpdate();
+  public static void synchronize(Connection connection, long characterId) throws Exception {
+    var wanted = targets(connection, characterId);
+    if (wanted.isEmpty()) {
+      return;
+    }
+    String select = "SELECT level FROM character_skill WHERE character_id=? AND skill_id=?";
+    try (var read = connection.prepareStatement(select);
+        var save = connection.prepareStatement(UPSERT);
+        var event = connection.prepareStatement(EVENT)) {
+      read.setLong(1, characterId);
+      save.setLong(1, characterId);
+      event.setLong(1, characterId);
+      for (var skill : wanted.entrySet()) {
+        Integer previous = current(read, skill.getKey());
+        if (previous == null || previous < skill.getValue()) {
+          grant(save, event, skill.getKey(), previous, skill.getValue());
         }
       }
     }
   }
 
-  public Map<String, Integer> learned(long learnedId) {
-    LinkedHashMap orderedLookup;
-    try (Connection connection = this.db.open();
-        PreparedStatement findCharacterSkill =
-            connection.prepareStatement(
-                "SELECT cs.skill_id,cs.level FROM character_skill cs JOIN skill_level_growth_rule rule ON rule.skill_id=cs.skill_id WHERE cs.character_id=? AND rule.enabled=1 ORDER BY cs.skill_id"); ) {
-      LinkedHashMap currentOrderedLookup = new LinkedHashMap();
-      findCharacterSkill.setLong(1, learnedId);
-
-      try (ResultSet rows = findCharacterSkill.executeQuery()) {
+  public Map<String, Integer> learned(long characterId) {
+    String select = """
+        SELECT cs.skill_id,cs.level FROM character_skill cs
+        JOIN skill_level_growth_rule rule ON rule.skill_id=cs.skill_id
+        WHERE cs.character_id=? AND rule.enabled=1 ORDER BY cs.skill_id
+        """;
+    var learned = new LinkedHashMap<String, Integer>();
+    try (var connection = db.open(); var query = connection.prepareStatement(select)) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
         while (rows.next()) {
-          currentOrderedLookup.put(rows.getString(1), rows.getInt(2));
+          learned.put(rows.getString(1), rows.getInt(2));
         }
       }
-
-      orderedLookup = currentOrderedLookup;
     } catch (Exception failure) {
       throw new IllegalStateException("Read automatic skill levels failed", failure);
     }
-    return orderedLookup;
+    return learned;
   }
 }

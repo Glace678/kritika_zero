@@ -21,6 +21,9 @@ CASES = {
     "org.jfzr.feature.StorageListQueryRegression": ["storage-list.sqlite"],
     "org.jfzr.feature.DailyVipGrantRegression": ["daily-vip.sqlite"],
     "PhaseCMultiplayerRegression": ["--party-only"],
+    "org.jfzr.feature.SkillGrowthGrantRegression": ["skill-growth.sqlite"],
+    "org.jfzr.feature.SkillRefundLedgerRegression": ["skill-refund.sqlite"],
+    "org.jfzr.data.dao.QuestListMembershipRegression": ["quest-membership.sqlite"],
 }
 
 

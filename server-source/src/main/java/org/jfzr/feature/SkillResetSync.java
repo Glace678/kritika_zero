@@ -5,8 +5,17 @@
 
 package org.jfzr.feature;
 
-import java.sql.*;
-import java.util.*;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.dao.*;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
@@ -19,7 +28,7 @@ import org.jfzr.session.Session;
 final class SkillResetSync {
   private SkillResetSync() {}
 
-  private record Result(
+  record Result(
       FeatureDb.InvRow stone,
       int oldSp,
       int newSp,
@@ -107,25 +116,10 @@ final class SkillResetSync {
       return false;
     }
     Result result;
-    try (Connection connection = ctx.database().open();
-        PreparedStatement statement = connection.prepareStatement(INPUT)) {
-      statement.setLong(1, clientSession.characterId());
-      statement.setInt(2, input.tab());
-      statement.setInt(3, input.slot());
-      try (ResultSet row = statement.executeQuery()) {
-        if (!row.next()) {
-          return false;
-        }
-      }
-      try (Statement tx = connection.createStatement()) {
-        tx.execute("BEGIN IMMEDIATE");
-        try {
-          result = reset(connection, statement, clientSession, input);
-          tx.execute("COMMIT");
-        } catch (Exception failure) {
-          tx.execute("ROLLBACK");
-          throw failure;
-        }
+    try (var connection = ctx.database().open()) {
+      result = applyIfReset(connection, clientSession, input);
+      if (result == null) {
+        return false;
       }
     } catch (IllegalArgumentException rejected) {
       ctx.sendPacket(
@@ -142,6 +136,26 @@ final class SkillResetSync {
     }
     publishSkillReset(ctx, clientSession, result);
     return true;
+  }
+
+  /** Non-reset items fall through without competing for a writer. Recheck ownership after acquiring it. */
+  static Result applyIfReset(Connection connection, Session owner, ConsumableUseCodec.Request input)
+      throws Exception {
+    try (var item = connection.prepareStatement(INPUT)) {
+      item.setLong(1, owner.characterId());
+      item.setInt(2, input.tab());
+      item.setInt(3, input.slot());
+      try (var initial = item.executeQuery()) {
+        if (!initial.next()) {
+          return null;
+        }
+      }
+      try (var transaction = new WriteTxn(connection)) {
+        var result = reset(connection, item, owner, input);
+        transaction.commit();
+        return result;
+      }
+    }
   }
 
   private static FeatureDb.InvRow checkedResetStone(
@@ -189,80 +203,132 @@ final class SkillResetSync {
       Map<String, Integer> levels,
       Map<String, Integer> previous) {}
 
-  private static SpendingHistory readSpendingHistory(Connection connection, long cid)
+  private static SpendingHistory readSpendingHistory(Connection connection, long characterId)
       throws Exception {
-    int before = CharacterProgressionDao.state(connection, cid).skillPoints(), refund = 0;
+    int before = CharacterProgressionDao.state(connection, characterId).skillPoints();
+    int refund = 0;
     long high = 0;
-    Map<String, Integer> levels = new LinkedHashMap<>(), previous = new HashMap<>();
-    try (PreparedStatement findCharacterSkillSpending =
-        connection.prepareStatement(
-            """
-            SELECT id,skill_id,old_level,new_level,sp_cost FROM character_skill_spending WHERE character_id=?
-            AND id>coalesce((SELECT last_id FROM character_skill_reset_mark WHERE character_id=?),0) ORDER BY id
-            """)) {
-      findCharacterSkillSpending.setLong(1, cid);
-      findCharacterSkillSpending.setLong(2, cid);
-      try (ResultSet rows = findCharacterSkillSpending.executeQuery()) {
+    var levels = new LinkedHashMap<String, Integer>();
+    var previous = new HashMap<String, Integer>();
+    String select = """
+        SELECT id,skill_id,old_level,new_level,sp_cost FROM character_skill_spending WHERE character_id=?
+        AND id>coalesce((SELECT last_id FROM character_skill_reset_mark WHERE character_id=?),0) ORDER BY id
+        """;
+    try (var query = connection.prepareStatement(select)) {
+      query.setLong(1, characterId);
+      query.setLong(2, characterId);
+      try (var rows = query.executeQuery()) {
         while (rows.next()) {
           high = rows.getLong(1);
-          String id = rows.getString(2);
-          int old = rows.getInt(3), next = rows.getInt(4), spent = rows.getInt(5);
-          if (old < 0 || next <= old || spent < 0 || previous.getOrDefault(id, old) != old) {
+          String skill = rows.getString(2);
+          int old = rows.getInt(3);
+          int next = rows.getInt(4);
+          int cost = rows.getInt(5);
+          if (old < 0 || next <= old || cost < 0 || previous.getOrDefault(skill, old) != old) {
             throw new IllegalArgumentException("Ambiguous spending history");
           }
-
-          levels.putIfAbsent(id, old);
-          previous.put(id, next);
-          refund = Math.addExact(refund, spent);
+          levels.putIfAbsent(skill, old);
+          previous.put(skill, next);
+          refund = Math.addExact(refund, cost);
         }
       }
     }
     return new SpendingHistory(before, refund, high, levels, previous);
   }
 
-  private static void restorePaidSkillLevels(
-      Connection connection,
-      long cid,
-      Map<String, Integer> levels,
-      Map<String, Integer> previous,
-      Set<Integer> cleared)
+  private static Integer paidSlot(PreparedStatement query, String skill, int expected)
       throws SQLException {
-    for (var entry : levels.entrySet()) {
-      String id = entry.getKey();
-      int base = entry.getValue();
-      Integer slot;
-      try (PreparedStatement findCharacterSkill =
-          connection.prepareStatement(
-              "SELECT level,slot_order FROM character_skill WHERE character_id=? AND skill_id=?")) {
-        findCharacterSkill.setLong(1, cid);
-        findCharacterSkill.setString(2, id);
-        try (ResultSet currentRows = findCharacterSkill.executeQuery()) {
-          if (!currentRows.next() || currentRows.getInt(1) != previous.get(id)) {
-            throw new IllegalArgumentException("Skill changed outside paid history");
-          }
-
-          int n = currentRows.getInt(2);
-          slot = currentRows.wasNull() ? null : n;
-        }
+    query.setString(2, skill);
+    try (var rows = query.executeQuery()) {
+      if (!rows.next() || rows.getInt(1) != expected) {
+        throw new IllegalArgumentException("Skill changed outside paid history");
       }
-      try (PreparedStatement deleteCharacterSkill =
-          connection.prepareStatement(
-              base > 0
-                  ? "UPDATE character_skill SET level=?,updated_at=CURRENT_TIMESTAMP WHERE"
-                      + " character_id=? AND skill_id=?"
-                  : "DELETE FROM character_skill WHERE character_id=? AND skill_id=?")) {
-        int i = 0;
+      int slot = rows.getInt(2);
+      return rows.wasNull() ? null : slot;
+    }
+  }
+
+  private static void restorePaidSkillLevels(Connection connection, long characterId,
+      SpendingHistory history, Set<Integer> cleared) throws SQLException {
+    String current = "SELECT level,slot_order FROM character_skill WHERE character_id=? AND skill_id=?";
+    String restore = "UPDATE character_skill SET level=?,updated_at=CURRENT_TIMESTAMP WHERE character_id=? AND skill_id=?";
+    String remove = "DELETE FROM character_skill WHERE character_id=? AND skill_id=?";
+    try (var read = connection.prepareStatement(current);
+        var save = connection.prepareStatement(restore);
+        var delete = connection.prepareStatement(remove)) {
+      read.setLong(1, characterId);
+      save.setLong(2, characterId);
+      delete.setLong(1, characterId);
+      for (var skill : history.levels().entrySet()) {
+        String name = skill.getKey();
+        Integer slot = paidSlot(read, name, history.previous().get(name));
+        int base = skill.getValue();
+        int changed;
         if (base > 0) {
-          deleteCharacterSkill.setInt(++i, base);
+          save.setInt(1, base);
+          save.setString(3, name);
+          changed = save.executeUpdate();
+        } else {
+          delete.setString(2, name);
+          changed = delete.executeUpdate();
+          if (slot != null) {
+            cleared.add(slot);
+          }
         }
-        deleteCharacterSkill.setLong(++i, cid);
-        deleteCharacterSkill.setString(++i, id);
-        if (deleteCharacterSkill.executeUpdate() != 1) {
+        if (changed != 1) {
           throw new SQLException("Skill changed during reset");
         }
       }
-      if (base == 0 && slot != null) {
-        cleared.add(slot);
+    }
+  }
+
+  private static void synchronizedLevels(Connection connection, long characterId,
+      Map<String, Integer> levels) throws Exception {
+    SkillGrowthDao.synchronize(connection, characterId);
+    String select = "SELECT level FROM character_skill WHERE character_id=? AND skill_id=?";
+    try (var query = connection.prepareStatement(select)) {
+      query.setLong(1, characterId);
+      for (var skill : levels.entrySet()) {
+        query.setString(2, skill.getKey());
+        try (var rows = query.executeQuery()) {
+          skill.setValue(rows.next() ? rows.getInt(1) : 0);
+        }
+      }
+    }
+  }
+
+  private static void recordRefund(Connection connection, long characterId, int after, long high)
+      throws SQLException {
+    String points = "UPDATE character_progression SET skill_points=? WHERE character_id=?";
+    String mark = """
+        INSERT INTO character_skill_reset_mark(character_id,last_id) VALUES(?,?)
+        ON CONFLICT(character_id) DO UPDATE SET last_id=excluded.last_id
+        """;
+    try (var save = connection.prepareStatement(points); var cursor = connection.prepareStatement(mark)) {
+      save.setInt(1, after);
+      save.setLong(2, characterId);
+      if (save.executeUpdate() != 1) {
+        throw new SQLException("Missing progression row");
+      }
+      cursor.setLong(1, characterId);
+      cursor.setLong(2, high);
+      if (cursor.executeUpdate() != 1) {
+        throw new SQLException("Skill reset cursor was not recorded");
+      }
+    }
+  }
+
+  private static void consumeStone(Connection connection, long characterId, FeatureDb.InvRow stone)
+      throws SQLException {
+    String mutate = stone.count() == 1
+        ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND stack_count=?"
+        : "UPDATE character_inventory SET stack_count=stack_count-1 WHERE id=? AND character_id=? AND stack_count=?";
+    try (var change = connection.prepareStatement(mutate)) {
+      change.setLong(1, stone.id());
+      change.setLong(2, characterId);
+      change.setInt(3, stone.count());
+      if (change.executeUpdate() != 1) {
+        throw new SQLException("Reset stone changed during transaction");
       }
     }
   }
@@ -273,69 +339,22 @@ final class SkillResetSync {
       Session clientSession,
       ConsumableUseCodec.Request in)
       throws Exception {
-    long cid = clientSession.characterId();
-    FeatureDb.InvRow stone;
-    if (clientSession.combatPlayerHp() == 0
-        || in.slot() < 0
-        || in.slot() >= InventoryCapacityDao.capacity(connection, cid, in.tab())) {
+    long characterId = clientSession.characterId();
+    if (clientSession.combatPlayerHp() == 0 || in.slot() < 0
+        || in.slot() >= InventoryCapacityDao.capacity(connection, characterId, in.tab())) {
       throw new IllegalArgumentException("Invalid slot or actor");
     }
-
-    stone = checkedResetStone(query, clientSession, in);
-    var history = readSpendingHistory(connection, cid);
-    int before = history.before(), refund = history.refund();
-    long high = history.high();
-    Map<String, Integer> levels = history.levels(), previous = history.previous();
-    Set<Integer> cleared = new LinkedHashSet<>();
-    if (levels.isEmpty()) {
+    var stone = checkedResetStone(query, clientSession, in);
+    var history = readSpendingHistory(connection, characterId);
+    if (history.levels().isEmpty()) {
       throw new IllegalArgumentException("No purchased levels to reset");
     }
-
-    restorePaidSkillLevels(connection, cid, levels, previous, cleared);
-    SkillGrowthDao.synchronize(connection, cid);
-    for (var currentEntry : levels.entrySet()) {
-      try (PreparedStatement currentFindCharacterSkill =
-          connection.prepareStatement(
-              "SELECT level FROM character_skill WHERE character_id=? AND skill_id=?")) {
-        currentFindCharacterSkill.setLong(1, cid);
-        currentFindCharacterSkill.setString(2, currentEntry.getKey());
-        try (ResultSet localRows = currentFindCharacterSkill.executeQuery()) {
-          currentEntry.setValue(localRows.next() ? localRows.getInt(1) : 0);
-        }
-      }
-    }
-
-    int after = Math.addExact(before, refund);
-    try (PreparedStatement updateCharacterProgression =
-        connection.prepareStatement(
-            "UPDATE character_progression SET skill_points=? WHERE character_id=?")) {
-      updateCharacterProgression.setInt(1, after);
-      updateCharacterProgression.setLong(2, cid);
-      if (updateCharacterProgression.executeUpdate() != 1) {
-        throw new SQLException("Missing progression row");
-      }
-    }
-    try (PreparedStatement insertCharacterSkillResetMark =
-        connection.prepareStatement(
-            "INSERT INTO character_skill_reset_mark(character_id,last_id) VALUES(?,?) ON"
-                + " CONFLICT(character_id) DO UPDATE SET last_id=excluded.last_id")) {
-      insertCharacterSkillResetMark.setLong(1, cid);
-      insertCharacterSkillResetMark.setLong(2, high);
-      insertCharacterSkillResetMark.executeUpdate();
-    }
-    try (PreparedStatement deleteCharacterInventory =
-        connection.prepareStatement(
-            stone.count() == 1
-                ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND stack_count=?"
-                : "UPDATE character_inventory SET stack_count=stack_count-1 WHERE id=? AND"
-                    + " character_id=? AND stack_count=?")) {
-      deleteCharacterInventory.setLong(1, stone.id());
-      deleteCharacterInventory.setLong(2, cid);
-      deleteCharacterInventory.setInt(3, stone.count());
-      if (deleteCharacterInventory.executeUpdate() != 1) {
-        throw new SQLException("Reset stone changed during transaction");
-      }
-    }
-    return new Result(stone, before, after, levels, cleared);
+    var cleared = new LinkedHashSet<Integer>();
+    restorePaidSkillLevels(connection, characterId, history, cleared);
+    synchronizedLevels(connection, characterId, history.levels());
+    int after = Math.addExact(history.before(), history.refund());
+    recordRefund(connection, characterId, after, history.high());
+    consumeStone(connection, characterId, stone);
+    return new Result(stone, history.before(), after, history.levels(), cleared);
   }
 }
