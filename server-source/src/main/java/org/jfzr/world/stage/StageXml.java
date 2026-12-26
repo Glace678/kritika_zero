@@ -22,9 +22,11 @@ import org.xml.sax.InputSource;
 
 final class StageXml {
   private final StageNode.Reader reader;
+  private final MessageDigest sourceDigest;
 
   StageXml() throws Exception {
     reader = new StageNode.Reader();
+    sourceDigest = MessageDigest.getInstance("SHA-256");
   }
 
   static StageXml newReader() {
@@ -43,7 +45,10 @@ final class StageXml {
     int prefix = encoding.prefix();
     try (var bytes = new ByteArrayInputStream(data, prefix, data.length - prefix)) {
       var input = new InputSource(bytes);
-      input.setEncoding(encoding.charset().name());
+      // For an endian-marked declaration without a BOM, let SAX check the declared encoding itself.
+      if (encoding != UTF16_LE_XML && encoding != UTF16_BE_XML) {
+        input.setEncoding(encoding.charset().name());
+      }
       if (prefix == 4) {
         // SAX providers need not recognize endian-qualified UTF-32 byte-stream aliases.
         input.setCharacterStream(new java.io.InputStreamReader(bytes, encoding.charset().newDecoder()));
@@ -56,7 +61,7 @@ final class StageXml {
       if (container == null || container.next != null) {
         throw new IllegalArgumentException("Expected exactly one top-level definition: " + file);
       }
-      var digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+      var digest = HexFormat.of().formatHex(sourceDigest.digest(data));
       return new Parsed(container, encoding.charset().name(), digest);
     }
   }
@@ -67,13 +72,32 @@ final class StageXml {
   private static final Encoding UTF8_BOM = new Encoding(StandardCharsets.UTF_8, 3);
   private static final Encoding UTF16_LE = new Encoding(StandardCharsets.UTF_16LE, 2);
   private static final Encoding UTF16_BE = new Encoding(StandardCharsets.UTF_16BE, 2);
+  private static final Encoding UTF16_LE_XML = new Encoding(StandardCharsets.UTF_16LE, 0);
+  private static final Encoding UTF16_BE_XML = new Encoding(StandardCharsets.UTF_16BE, 0);
+  private static final byte[] LE_DECL = "<?xml".getBytes(StandardCharsets.UTF_16LE);
+  private static final byte[] BE_DECL = "<?xml".getBytes(StandardCharsets.UTF_16BE);
   private static final Encoding UTF32_LE = new Encoding(Charset.forName("UTF-32LE"), 4);
   private static final Encoding UTF32_BE = new Encoding(Charset.forName("UTF-32BE"), 4);
+
+  private static boolean hasXmlDeclaration(byte[] data, byte[] tag, int characterByte) {
+    if (data.length < tag.length + 2 || !java.util.Arrays.equals(data, 0, tag.length, tag, 0, tag.length)) {
+      return false;
+    }
+    int whitespace = data[tag.length + characterByte];
+    return data[tag.length + 1 - characterByte] == 0
+        && (whitespace == ' ' || whitespace == '\t' || whitespace == '\n' || whitespace == '\r');
+  }
 
   private static Encoding encodingOf(byte[] data) {
     if (data.length >= 4) {
       int signature = (data[0] & 255) << 24 | (data[1] & 255) << 16
           | (data[2] & 255) << 8 | data[3] & 255;
+      if (signature == 0x3c003f00 && hasXmlDeclaration(data, LE_DECL, 0)) {
+        return UTF16_LE_XML;
+      }
+      if (signature == 0x003c003f && hasXmlDeclaration(data, BE_DECL, 1)) {
+        return UTF16_BE_XML;
+      }
       if (signature == 0xfffe0000) {
         return UTF32_LE;
       }

@@ -15,10 +15,18 @@ import org.xml.sax.InputSource;
 public final class StageSpawnFieldsRegression {
   private StageSpawnFieldsRegression() {}
 
-  public static void main(String[] ignored) throws Exception { run(); }
+  public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--declared-endian")) {
+      checkDeclaredEndian(Charset.forName(args[1]));
+      return;
+    }
+    run();
+  }
 
   static void run() throws Exception {
     formatBoundaries();
+    checkDeclaredEndian(StandardCharsets.UTF_16LE);
+    checkDeclaredEndian(StandardCharsets.UTF_16BE);
     orderedConsumption();
     nestedSiblings();
     coordinateBoundaries();
@@ -103,6 +111,42 @@ public final class StageSpawnFieldsRegression {
       require(reader.parse(file).root().tag.equals("item"), "previous rejection contaminated the next document");
     } finally {
       Files.delete(file);
+    }
+  }
+
+  private static void checkDeclaredEndian(Charset encoding) throws Exception {
+    var reader = new StageXml();
+    var file = Files.createTempFile("stage-endian-declaration-", ".xml");
+    try {
+      String head = "<?xml version='1.0' encoding='" + encoding.name() + "'?>";
+      String body = "<allm><Definition><Id value='雪&amp;河🐉'/></Definition></allm>";
+      byte[] raw = (head + body).getBytes(encoding);
+      Files.write(file, raw);
+      var independent = javax.xml.parsers.DocumentBuilderFactory.newDefaultInstance().newDocumentBuilder();
+      var dom = independent.parse(new java.io.ByteArrayInputStream(raw));
+      var id = (org.w3c.dom.Element) dom.getElementsByTagName("Id").item(0);
+      String expected = id.getAttribute("value");
+      StageXml.Parsed parsed;
+      try {
+        parsed = reader.parse(file);
+      } catch (java.io.IOException | org.xml.sax.SAXException failure) {
+        throw new AssertionError("valid explicit " + encoding.name() + " without a BOM was refused", failure);
+      }
+      var expectedDigest = java.security.MessageDigest.getInstance("SHA-256").digest(raw);
+      require(parsed.codec().equals(encoding.name()) && StageXml.field(parsed.root(), "Id").equals(expected)
+          && parsed.digest().equals(java.util.HexFormat.of().formatHex(expectedDigest)), "declared-endian data");
+      Files.write(file, (head.replace(encoding.name(), "UTF-8") + body).getBytes(encoding));
+      try {
+        reader.parse(file);
+        throw new AssertionError("a contradictory physical encoding was accepted");
+      } catch (java.io.IOException | org.xml.sax.SAXException expectedFailure) {
+        require(expectedFailure.getMessage() != null, "missing encoding mismatch error");
+      }
+      Files.write(file, raw);
+      require(reader.parse(file).digest().equals(parsed.digest()), "failed reads cannot pollute the next digest");
+      System.out.println("DECLARED_ENDIAN " + encoding.name() + " same fields and exact source SHA");
+    } finally {
+      Files.deleteIfExists(file);
     }
   }
 
