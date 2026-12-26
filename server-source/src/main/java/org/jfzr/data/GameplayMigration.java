@@ -6,6 +6,8 @@
 
 package org.jfzr.data;
 
+import org.jfzr.data.dao.TransactionRollback;
+
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
@@ -28,45 +30,7 @@ public final class GameplayMigration {
 
   public static void apply(Database database, String resourceRoot) {
     LocaleTextCatalog.ensurePresent(database, resourceRoot);
-    try (InputStream input =
-        GameplayMigration.class.getResourceAsStream("/gameplay_defaults.sql")) {
-      if (input == null) {
-        throw new IllegalStateException("Missing gameplay_defaults.sql");
-      }
-
-      String schemaSql = new String(input.readAllBytes(), StandardCharsets.UTF_8);
-
-      try (Connection connection = database.open();
-          Statement statement = connection.createStatement(); ) {
-        connection.setAutoCommit(false);
-
-        try {
-          for (String text : Database.splitStatements(schemaSql)) {
-            statement.execute(text);
-          }
-
-          seedStageDifficulty(connection);
-
-          ensureTextColumn(connection, "character_progress", "tutorial_end_at");
-          ensureTextColumn(connection, "character_quest", "quest_type");
-          ensureTextColumn(connection, "character_quest_history", "quest_type");
-
-          reconcileQuestTypeLabels(connection);
-          registerSector01ReturnSegments(connection);
-          connection.commit();
-        } catch (Exception failure) {
-          try {
-            connection.rollback();
-          } catch (SQLException rollbackFailure) {
-            failure.addSuppressed(rollbackFailure);
-          }
-          throw failure;
-        }
-      }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Gameplay configuration migration failed", currentFailure);
-    }
-
+    prepareGameplayDefaults(database);
     StageLicenseRulesImporter.apply(database, resourceRoot);
     ProgressionMigration.apply(database, resourceRoot);
     QuestRulesMigration.apply(database, resourceRoot);
@@ -101,6 +65,46 @@ public final class GameplayMigration {
     ensureHotQueryIndexes(database);
   }
 
+  private static void prepareGameplayDefaults(Database database) {
+    try (InputStream input = GameplayMigration.class.getResourceAsStream("/gameplay_defaults.sql")) {
+      if (input == null) {
+        throw new IllegalStateException("Missing gameplay_defaults.sql");
+      }
+      commitGameplayDefaults(database, new String(input.readAllBytes(), StandardCharsets.UTF_8));
+    } catch (Exception failure) {
+      throw new IllegalStateException("Gameplay configuration migration failed", failure);
+    }
+  }
+
+  private static void commitGameplayDefaults(Database database, String schemaSql) throws Exception {
+    try (var connection = database.open(); var statement = connection.createStatement()) {
+      connection.setAutoCommit(false);
+      try {
+        applyStarterRows(connection, statement, schemaSql);
+        connection.commit();
+      } catch (Exception failure) {
+        TransactionRollback.connection(connection, failure);
+        throw failure;
+      }
+    }
+  }
+
+  private static void applyStarterRows(Connection connection, Statement statement, String schemaSql)
+      throws Exception {
+    for (String text : Database.splitStatements(schemaSql)) {
+      statement.execute(text);
+    }
+
+    seedStageDifficulty(connection);
+
+    ensureTextColumn(connection, "character_progress", "tutorial_end_at");
+    ensureTextColumn(connection, "character_quest", "quest_type");
+    ensureTextColumn(connection, "character_quest_history", "quest_type");
+
+    reconcileQuestTypeLabels(connection);
+    registerSector01ReturnSegments(connection);
+  }
+
   // Best effort: a failure in one optional index must not skip independent tables.
   static void ensureHotQueryIndexes(Database db) {
     String[][] specs =
@@ -112,14 +116,18 @@ public final class GameplayMigration {
         };
     try (Connection connection = db.open()) {
       for (String[] spec : specs) {
-        try (Statement statement = connection.createStatement()) {
-          ensureIndex(statement, spec[0], spec[1], spec[2]);
-        } catch (SQLException problem) {
-          log.warn("Optional index {} not created; SQLite code {}", spec[1], problem.getErrorCode());
-        }
+        ensureOptionalIndex(connection, spec);
       }
     } catch (SQLException problem) {
       log.warn("Optional indexes unavailable; SQLite code {}", problem.getErrorCode());
+    }
+  }
+
+  private static void ensureOptionalIndex(Connection connection, String[] spec) {
+    try (Statement statement = connection.createStatement()) {
+      ensureIndex(statement, spec[0], spec[1], spec[2]);
+    } catch (SQLException problem) {
+      log.warn("Optional index {} not created; SQLite code {}", spec[1], problem.getErrorCode());
     }
   }
 

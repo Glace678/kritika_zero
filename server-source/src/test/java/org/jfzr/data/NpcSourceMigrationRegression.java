@@ -17,6 +17,14 @@ public final class NpcSourceMigrationRegression {
       run(Files.createTempDirectory("npc-source-fixture-"));
       return;
     }
+    if (args.length == 2 && args[0].equals("--fresh-static-experience")) {
+      Path destination = Path.of("fresh-static-experience.sqlite");
+      Files.createFile(destination);
+      try (var database = new Database(destination.toString())) {
+        MonsterExperienceMigration.apply(database, args[1]);
+      }
+      return;
+    }
     if (args.length != 2 || !args[0].equals("--projected-static")) {
       throw new IllegalArgumentException("Expected --projected-static RESOURCE_ROOT");
     }
@@ -69,7 +77,67 @@ public final class NpcSourceMigrationRegression {
       expect(sql, "SELECT count(*) FROM sqlite_schema WHERE name='monster_ground_status'", "1");
       expect(sql, "SELECT absolute_hp FROM npc_vital_default WHERE npc_id='shared'", "75.0");
     }
+    checkExperienceRestore(temp);
     System.out.println("PASS NPC source ownership, missing derived-table recovery and marked replay");
+  }
+
+  private static void checkExperienceRestore(Path temp) throws Exception {
+    Path root = Files.createDirectory(temp.resolve("experience-restore"));
+    Path lua = write(root, "Common/Script/Formula/NpcStatus.lua",
+        "NpcStatus[\"Exp\"][1]=81;\nNpcStatus[\"Exp\"][2]=100;\n"
+        + "NpcStatus[\"Exp\"].EliteRate=2.5;\n");
+    Path info = write(root, "Common/Database/GeneralInfo_CN.xml", """
+        <db><GeneralInfo><StageLevelDiffExpRates><item><LevelDiffRange value="(-5, 5)"/>
+        <Slope value="0"/><Intercept value="1"/></item></StageLevelDiffExpRates>
+        <StageLevelDiffExpRateLimit value="(0, 1)"/><StageLevelDiffExpLimit value="(1, 200)"/>
+        <DeadPlayerGetExpRate value="0.25"/></GeneralInfo></db>
+        """);
+    try (var database = new Database(root.resolve("experience.sqlite").toString());
+         var connection = database.open(); var sql = connection.createStatement()) {
+      MonsterExperienceMigration.apply(database, root.toString());
+      expect(sql, "SELECT base_exp FROM monster_exp_curve WHERE level=1", "81");
+      sql.executeUpdate("UPDATE monster_exp_curve SET base_exp=75 WHERE level=1");
+      sql.executeUpdate("INSERT INTO monster_exp_death(character_id,run_id,stage_id,sector_id,"
+          + "npc_serial,npc_id,npc_level,amount,reason) VALUES(7,'test','stage','room',1,'npc',1,81,'test')");
+      sql.executeUpdate("DROP TABLE monster_exp_level_diff");
+      Path unavailable = Files.move(info, info.resolveSibling("GeneralInfo.away"));
+      expectExperienceSourceFailure(database, root, null);
+      expect(sql, "SELECT count(*) FROM sqlite_schema WHERE name='monster_exp_level_diff'", "0");
+      Files.move(unavailable, info);
+      sql.executeUpdate("CREATE TRIGGER stop_test_xp BEFORE INSERT ON monster_exp_multiplier"
+          + " WHEN NEW.name='ELITE' BEGIN SELECT RAISE(ROLLBACK,'XP rule write fixture'); END");
+      expectExperienceSourceFailure(database, root, "XP rule write fixture");
+      expect(sql, "SELECT count(*) FROM sqlite_schema WHERE name='monster_exp_level_diff'", "0");
+      sql.executeUpdate("DROP TRIGGER stop_test_xp");
+      MonsterExperienceMigration.apply(database, root.toString());
+      expect(sql, "SELECT intercept FROM monster_exp_level_diff WHERE min_difference=-5", "1.0");
+      expect(sql, "SELECT multiplier FROM monster_exp_multiplier WHERE name='ELITE'", "2.5");
+      expect(sql, "SELECT base_exp FROM monster_exp_curve WHERE level=1", "75");
+      expect(sql, "SELECT count(*) FROM monster_exp_death", "1");
+      expect(sql, "SELECT count(*) FROM monster_exp_import", "1");
+      sql.executeUpdate("DROP TABLE monster_exp_death");
+      Files.delete(lua);
+      Files.delete(info);
+      MonsterExperienceMigration.apply(database, root.toString());
+      expect(sql, "SELECT count(*) FROM monster_exp_death", "0");
+      expect(sql, "SELECT base_exp FROM monster_exp_curve WHERE level=1", "75");
+    }
+    System.out.println("PASS recovered XP rules, rolled back unreadable source, retained local XP and death");
+  }
+
+  private static void expectExperienceSourceFailure(Database database, Path root, String primary) {
+    try {
+      MonsterExperienceMigration.apply(database, root.toString());
+      throw new AssertionError("Marked XP restore accepted a missing rules source");
+    } catch (IllegalStateException failure) {
+      Throwable cause = failure.getCause();
+      if (cause == null) {
+        throw failure;
+      }
+      if (primary != null && (!cause.getMessage().contains(primary) || cause.getSuppressed().length != 1)) {
+        throw new AssertionError("Primary rule write or secondary rollback lost", failure);
+      }
+    }
   }
 
   private static void migrate(Database database, Path root) {

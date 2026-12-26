@@ -6,15 +6,16 @@
 
 package org.jfzr.data;
 
+import org.jfzr.data.dao.TransactionRollback;
+
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.LinkedHashMap;
-import java.util.Map.Entry;
+import java.sql.SQLException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jfzr.data.dao.QuestRulesDao;
@@ -44,64 +45,65 @@ public final class MonsterExperienceMigration {
   }
 
   public static void apply(Database database, String applyKey) {
-    Path path =
-        (applyKey != null && !applyKey.isBlank()
-                ? Path.of(applyKey)
-                : database.file().getParent().resolve("../../Resource"))
-            .toAbsolutePath()
-            .normalize();
-
-    try (Connection connection = database.open();
-        Statement statement = connection.createStatement(); ) {
+    Path root = applyKey != null && !applyKey.isBlank()
+        ? Path.of(applyKey) : database.file().getParent().resolve("../../Resource");
+    try (var connection = database.open(); var statement = connection.createStatement()) {
       connection.setAutoCommit(false);
-
       try {
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS monster_exp_curve(level INTEGER PRIMARY KEY,base_exp"
-                + " INTEGER NOT NULL CHECK(base_exp>=0),source TEXT NOT NULL)");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS monster_exp_multiplier(kind TEXT NOT NULL,name TEXT NOT"
-                + " NULL,multiplier REAL NOT NULL CHECK(multiplier>=0),source TEXT NOT NULL,PRIMARY"
-                + " KEY(kind,name))");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS monster_exp_level_diff(min_difference INTEGER NOT"
-                + " NULL,max_difference INTEGER NOT NULL,slope REAL NOT NULL,intercept REAL NOT"
-                + " NULL,source TEXT NOT NULL,PRIMARY KEY(min_difference,max_difference))");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS monster_exp_setting(key TEXT PRIMARY KEY,value TEXT NOT"
-                + " NULL,source TEXT NOT NULL)");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS monster_exp_import(source TEXT PRIMARY KEY,imported_at TEXT"
-                + " NOT NULL DEFAULT CURRENT_TIMESTAMP)");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS monster_exp_death(character_id INTEGER NOT NULL,run_id TEXT"
-                + " NOT NULL,stage_id TEXT NOT NULL,sector_id TEXT NOT NULL,npc_serial INTEGER NOT"
-                + " NULL,npc_id TEXT NOT NULL,npc_level INTEGER NOT NULL,amount INTEGER NOT"
-                + " NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT"
-                + " CURRENT_TIMESTAMP,PRIMARY"
-                + " KEY(character_id,run_id,stage_id,sector_id,npc_serial))");
-
-        boolean enabled;
-        try (ResultSet rows =
-            statement.executeQuery(
-                "SELECT 1 FROM monster_exp_import WHERE source='NpcStatus.lua + GeneralInfo_CN.xml"
-                    + " v1'")) {
-          enabled = rows.next();
-        }
-
-        if (!enabled) {
-          importNpcExperience(connection, statement, path);
-          importStageExperienceAdjustments(connection, statement, path);
-        }
-
+        restoreTables(connection, statement, root.toAbsolutePath().normalize());
         connection.commit();
       } catch (Exception failure) {
-        connection.rollback();
+        TransactionRollback.connection(connection, failure);
         throw failure;
       }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Import monster experience rules failed", currentFailure);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Import monster experience rules failed", failure);
     }
+  }
+
+  private static void restoreTables(Connection connection, Statement statement, Path root)
+      throws Exception {
+    var state = NpcImportSchema.EXPERIENCE.inspect(statement);
+    if (state == NpcImportSchema.State.READY) {
+      return;
+    }
+    createDeathLedger(statement);
+    if (state == NpcImportSchema.State.NEEDS_RUNTIME_TABLES) {
+      return;
+    }
+    createRuleTables(statement);
+    importNpcExperience(connection, statement, root);
+    importStageExperienceAdjustments(connection, statement, root);
+  }
+
+  private static void createRuleTables(Statement statement) throws SQLException {
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS monster_exp_curve(level INTEGER PRIMARY KEY,base_exp"
+            + " INTEGER NOT NULL CHECK(base_exp>=0),source TEXT NOT NULL)");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS monster_exp_multiplier(kind TEXT NOT NULL,name TEXT NOT"
+            + " NULL,multiplier REAL NOT NULL CHECK(multiplier>=0),source TEXT NOT NULL,PRIMARY"
+            + " KEY(kind,name))");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS monster_exp_level_diff(min_difference INTEGER NOT"
+            + " NULL,max_difference INTEGER NOT NULL,slope REAL NOT NULL,intercept REAL NOT"
+            + " NULL,source TEXT NOT NULL,PRIMARY KEY(min_difference,max_difference))");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS monster_exp_setting(key TEXT PRIMARY KEY,value TEXT NOT"
+            + " NULL,source TEXT NOT NULL)");
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS monster_exp_import(source TEXT PRIMARY KEY,imported_at TEXT"
+            + " NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+  }
+
+  private static void createDeathLedger(Statement statement) throws SQLException {
+    statement.execute(
+        "CREATE TABLE IF NOT EXISTS monster_exp_death(character_id INTEGER NOT NULL,run_id TEXT"
+            + " NOT NULL,stage_id TEXT NOT NULL,sector_id TEXT NOT NULL,npc_serial INTEGER NOT"
+            + " NULL,npc_id TEXT NOT NULL,npc_level INTEGER NOT NULL,amount INTEGER NOT"
+            + " NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT"
+            + " CURRENT_TIMESTAMP,PRIMARY"
+            + " KEY(character_id,run_id,stage_id,sector_id,npc_serial))");
   }
 
   private static void importNpcExperience(Connection connection, Statement statement, Path path)
@@ -179,7 +181,7 @@ public final class MonsterExperienceMigration {
             + " VALUES('stage_default_give_exp','true','0080B560 EnableGiveExpWhenNpcDie"
             + " default=true')");
     statement.execute(
-        "INSERT INTO monster_exp_import(source) VALUES('NpcStatus.lua + GeneralInfo_CN.xml"
+        "INSERT OR IGNORE INTO monster_exp_import(source) VALUES('NpcStatus.lua + GeneralInfo_CN.xml"
             + " v1')");
   }
 
@@ -234,7 +236,7 @@ public final class MonsterExperienceMigration {
       throw new IllegalStateException("Missing experience bounds");
     }
 
-    LinkedHashMap orderedLookup = new LinkedHashMap();
+    var orderedLookup = new LinkedHashMap<String, String>();
     orderedLookup.put("rate_min", Double.toString(currentAmounts[0]));
     orderedLookup.put("rate_max", Double.toString(currentAmounts[1]));
     orderedLookup.put("grant_min", Long.toString((long) localAmounts[0]));
@@ -244,10 +246,9 @@ public final class MonsterExperienceMigration {
     try (PreparedStatement insertMonsterExpSetting =
         connection.prepareStatement(
             "INSERT OR IGNORE INTO monster_exp_setting VALUES(?,?,'GeneralInfo_CN.xml')")) {
-      for (Entry entry :
-          (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (orderedLookup.entrySet())) {
-        insertMonsterExpSetting.setString(1, (String) entry.getKey());
-        insertMonsterExpSetting.setString(2, (String) entry.getValue());
+      for (var entry : orderedLookup.entrySet()) {
+        insertMonsterExpSetting.setString(1, entry.getKey());
+        insertMonsterExpSetting.setString(2, entry.getValue());
         insertMonsterExpSetting.addBatch();
       }
 

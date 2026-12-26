@@ -1,5 +1,5 @@
 /* 【模块职责】区分已经导入、缺失静态规则表、以及仅缺运行期表这三种状态。
- * 【上游入口与下游输出】NPC 生命和掉落迁移据此决定跳过、补建运行期表或从原来源重新导入。
+ * 【上游入口与下游输出】NPC 生命、经验和掉落迁移据此决定跳过、补建运行期表或从原来源重新导入。
  * 【线程模型与不变量】在迁移自己的事务读取目录和标记；运行期记录不由静态来源重建。
  * 【安全修改指南】修改表清单时一起测试首启、只剩标记、重放和保留原有修改。
  */
@@ -13,6 +13,9 @@ enum NpcImportSchema {
   VITAL("npc_vital_import", "npc-life-v1", List.of(
       "npc_vital_level", "npc_vital_class", "npc_vital_default", "npc_vital_race", "npc_vital_policy"),
       List.of()),
+  EXPERIENCE("monster_exp_import", "NpcStatus.lua + GeneralInfo_CN.xml v1", List.of(
+      "monster_exp_curve", "monster_exp_multiplier", "monster_exp_level_diff", "monster_exp_setting"),
+      List.of("monster_exp_death")),
   LOOT("monster_loot_import", "enabled-cn-v1", List.of(
       "monster_loot_rule", "monster_loot_npc", "monster_loot_npc_definition",
       "monster_loot_gold", "monster_loot_rank"),
@@ -38,7 +41,7 @@ enum NpcImportSchema {
     markerSql = "SELECT 1 FROM " + marker + " WHERE source='" + version + "'";
   }
 
-  // Names come solely from the two fixed manifests above, never from a file or caller.
+  // Names come solely from the fixed manifests above, never from a file or caller.
   private static String quotedNames(List<String> names) {
     return "'" + String.join("','", names) + "'";
   }

@@ -5,6 +5,8 @@
  */
 package org.jfzr.data;
 
+import org.jfzr.data.dao.TransactionRollback;
+
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -48,11 +50,7 @@ enum InventoryStartupStep {
       populate.run(database, connection);
       connection.commit();
     } catch (Exception failure) {
-      try {
-        connection.rollback();
-      } catch (SQLException rollbackFailure) {
-        failure.addSuppressed(rollbackFailure);
-      }
+      TransactionRollback.connection(connection, failure);
       throw new IllegalStateException(context, failure);
     }
   }
