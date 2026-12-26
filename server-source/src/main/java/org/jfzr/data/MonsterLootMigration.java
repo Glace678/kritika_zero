@@ -11,7 +11,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.Map;
 import java.util.LinkedHashSet;
@@ -44,19 +43,22 @@ public final class MonsterLootMigration {
 
   private static void importIfNeeded(Connection connection, Statement statement, Path root)
       throws Exception {
-    prepareMonsterLootTables(statement);
-    try (ResultSet rows = statement.executeQuery(
-        "SELECT 1 FROM monster_loot_import WHERE source='enabled-cn-v1'")) {
-      if (rows.next()) {
-        return;
-      }
+    var state = NpcImportSchema.LOOT.inspect(statement);
+    if (state == NpcImportSchema.State.READY) {
+      return;
     }
+    if (state == NpcImportSchema.State.NEEDS_RUNTIME_TABLES) {
+      prepareRuntimeTables(statement);
+      return;
+    }
+    prepareMonsterLootTables(statement);
+    prepareRuntimeTables(statement);
     Path catalog = root.resolve("Common/Database");
     importCnDropRules(connection, catalog);
     importCanonicalLootNpcs(connection, statement, catalog);
     importNativeMonsterGoldRates(connection, root);
     importMonsterRanks(connection, catalog);
-    statement.execute("INSERT INTO monster_loot_import VALUES('enabled-cn-v1')");
+    statement.execute("INSERT OR IGNORE INTO monster_loot_import VALUES('enabled-cn-v1')");
   }
 
   private static void prepareMonsterLootTables(Statement statement) throws Exception {
@@ -77,6 +79,9 @@ public final class MonsterLootMigration {
     statement.execute(
         "CREATE TABLE IF NOT EXISTS monster_loot_rank(rank TEXT PRIMARY KEY,wire_rank INTEGER"
             + " NOT NULL,drop_count INTEGER NOT NULL)");
+  }
+
+  private static void prepareRuntimeTables(Statement statement) throws Exception {
     statement.execute(
         "CREATE TABLE IF NOT EXISTS monster_loot_death(character_id INTEGER NOT NULL,run_id"
             + " TEXT NOT NULL,sector_id TEXT NOT NULL,npc_serial INTEGER NOT NULL,npc_id TEXT"

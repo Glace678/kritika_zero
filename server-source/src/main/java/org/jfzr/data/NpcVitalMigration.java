@@ -11,7 +11,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.LinkedHashSet;
 import java.util.Map;
@@ -43,20 +42,17 @@ public final class NpcVitalMigration {
 
   private static void importIfNeeded(Connection connection, Statement statement, Path root)
       throws Exception {
-    prepareVitalTables(statement);
-    try (ResultSet rows = statement.executeQuery(
-        "SELECT 1 FROM npc_vital_import WHERE source='npc-life-v1'")) {
-      if (rows.next()) {
-        return;
-      }
+    if (NpcImportSchema.VITAL.inspect(statement) == NpcImportSchema.State.READY) {
+      return;
     }
+    prepareVitalTables(statement);
     importNativeHpCurves(connection, root);
     Path catalog = root.resolve("Common/Database");
     var npcFiles = NpcDefinitionSources.firstFiles(statement, NpcDefinitionSources.ROOT_NPCS);
     importNpcDefaults(connection, catalog, npcFiles);
     var raceFiles = NpcDefinitionSources.firstFiles(statement, NpcDefinitionSources.RACES);
     importRaces(connection, catalog, raceFiles);
-    statement.execute("INSERT INTO npc_vital_import VALUES('npc-life-v1')");
+    statement.execute("INSERT OR IGNORE INTO npc_vital_import VALUES('npc-life-v1')");
   }
 
   private static void importNpcDefaults(Connection connection, Path root, Map<String, String> files)

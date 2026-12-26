@@ -54,12 +54,22 @@ public final class NpcSourceMigrationRegression {
       expect(sql, "SELECT source FROM monster_loot_npc_definition WHERE npc_id='other'", "b.xml");
       expect(sql, "SELECT count(*) FROM monster_loot_npc_definition", "2");
       sql.executeUpdate("UPDATE npc_vital_default SET absolute_hp=75 WHERE npc_id='shared'");
+      sql.executeUpdate("INSERT INTO monster_loot_death VALUES(7,'private-demo','room',1,'shared')");
+      sql.executeUpdate("DROP TABLE npc_vital_race");
+      sql.executeUpdate("DROP TABLE monster_loot_npc");
+      migrate(database, root);
+      expect(sql, "SELECT hp_rate FROM npc_vital_race WHERE race_id='shared'", "12.0");
+      expect(sql, "SELECT source FROM monster_loot_npc WHERE npc_id='shared'", "a.xml");
+      expect(sql, "SELECT absolute_hp FROM npc_vital_default WHERE npc_id='shared'", "75.0");
+      expect(sql, "SELECT count(*) FROM monster_loot_death", "1");
+      sql.executeUpdate("DROP TABLE monster_ground_status");
       Files.delete(a);
       Files.delete(b);
       migrate(database, root);
+      expect(sql, "SELECT count(*) FROM sqlite_schema WHERE name='monster_ground_status'", "1");
       expect(sql, "SELECT absolute_hp FROM npc_vital_default WHERE npc_id='shared'", "75.0");
     }
-    System.out.println("PASS NPC source ownership, native numeric fields and marked replay");
+    System.out.println("PASS NPC source ownership, missing derived-table recovery and marked replay");
   }
 
   private static void migrate(Database database, Path root) {
