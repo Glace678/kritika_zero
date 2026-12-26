@@ -12,14 +12,32 @@ import java.util.ArrayList;
 import java.util.List;
 
 final class QuestDefinitionStore {
+  // The disjoint branches let SQLite seek single authorship IDs and visit only pipe-list rows.
+  // An OR here can instead make the planner scan the entire catalog to satisfy its final ordering.
+  static final String STAGE_MEMBERS = """
+      SELECT DISTINCT Id FROM (
+        SELECT Id FROM Quest WHERE instr(StageIds,'|')=0 AND StageIds=? COLLATE NOCASE
+        UNION ALL
+        SELECT Id FROM Quest WHERE instr(StageIds,'|')>0 AND ('|'||StageIds||'|') LIKE ? ESCAPE '!'
+      ) ORDER BY Id
+      """;
+  static final String PREREQUISITE_MEMBERS = """
+      SELECT Id FROM (
+        SELECT row_id,Id FROM Quest WHERE instr(AcceptCondition_PrecedingQuests,'|')=0
+          AND AcceptCondition_PrecedingQuests=? COLLATE NOCASE
+        UNION ALL
+        SELECT row_id,Id FROM Quest WHERE instr(AcceptCondition_PrecedingQuests,'|')>0
+          AND ('|'||AcceptCondition_PrecedingQuests||'|') LIKE ? ESCAPE '!'
+      ) ORDER BY row_id
+      """;
+
   static List<String> acceptQuestsOfNpc(QuestDao owner, String npc) {
     String sql = "SELECT DISTINCT Id FROM Quest WHERE AcceptNpc=? ORDER BY Id";
-    return playableIds(readIds(owner, sql, npc, "查 Quest.AcceptNpc 失败: " + npc));
+    return playableIds(readIds(owner, sql, "查 Quest.AcceptNpc 失败: " + npc, npc));
   }
 
   static List<String> questsOfStage(QuestDao owner, String stage) {
-    String sql = "SELECT DISTINCT Id FROM Quest WHERE ('|'||StageIds||'|') LIKE ? ESCAPE '!' ORDER BY Id";
-    return playableIds(readIds(owner, sql, memberPattern(stage), "查 Quest.StageIds 失败: " + stage));
+    return playableIds(readMembers(owner, STAGE_MEMBERS, stage, "查 Quest.StageIds 失败: " + stage));
   }
 
   /** A vertical bar separates authored IDs. Literal punctuation in an ID is not a search pattern. */
@@ -30,13 +48,20 @@ final class QuestDefinitionStore {
     return "%|" + id.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "|%";
   }
 
-  private static List<String> readIds(QuestDao owner, String sql, String key, String failureMessage) {
+  private static List<String> readMembers(QuestDao owner, String sql, String id, String message) {
+    String pattern = memberPattern(id);
+    return pattern == null ? new ArrayList<>() : readIds(owner, sql, message, id, pattern);
+  }
+
+  private static List<String> readIds(QuestDao owner, String sql, String failureMessage, String... keys) {
     var ids = new ArrayList<String>();
-    if (key == null || key.isBlank()) {
+    if (keys[0] == null || keys[0].isBlank()) {
       return ids;
     }
     try (var connection = owner.db.open(); var query = connection.prepareStatement(sql)) {
-      query.setString(1, key);
+      for (int i = 0; i < keys.length; i++) {
+        query.setString(i + 1, keys[i]);
+      }
       try (var rows = query.executeQuery()) {
         while (rows.next()) {
           ids.add(rows.getString(1));
@@ -135,12 +160,8 @@ final class QuestDefinitionStore {
   }
 
   static List<String> questsPrecedingOf(QuestDao owner, String prerequisite) {
-    String sql = """
-        SELECT Id FROM Quest WHERE ('|'||AcceptCondition_PrecedingQuests||'|') LIKE ? ESCAPE '!'
-        ORDER BY row_id
-        """;
-    // Historical definitions keep their source order and duplicate rows here.
-    return readIds(owner, sql, memberPattern(prerequisite), "读前置关联任务失败: " + prerequisite);
+    // Historical definition rows keep their source order and duplicates.
+    return readMembers(owner, PREREQUISITE_MEMBERS, prerequisite, "读前置关联任务失败: " + prerequisite);
   }
 
   static QuestDao.AcceptCondition acceptCondition(QuestDao owner, String acceptConditionKey) {

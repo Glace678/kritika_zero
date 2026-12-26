@@ -19,7 +19,6 @@ public final class QuestListMembershipRegression {
 
   private static void seed(Connection db) throws Exception {
     try (var sql = db.createStatement()) {
-      sql.execute("CREATE TABLE character_quest(character_id INTEGER, quest_id TEXT, state TEXT)");
       sql.execute("""
           CREATE TABLE Quest(row_id INTEGER PRIMARY KEY,Id TEXT,AcceptNpc TEXT,
                              StageIds TEXT,AcceptCondition_PrecedingQuests TEXT)
@@ -33,14 +32,49 @@ public final class QuestListMembershipRegression {
     }
   }
 
+  private static void indexPaths(Connection db, String sql, String index) throws Exception {
+    int branches;
+    try (var plan = db.prepareStatement("EXPLAIN QUERY PLAN " + sql)) {
+      plan.setString(1, "Ep01");
+      plan.setString(2, "%|Ep01|%");
+      try (var rows = plan.executeQuery()) {
+        branches = countIndexSearches(rows, index);
+      }
+    }
+    if (branches != 2) {
+      throw new AssertionError("single and list branches must both seek " + index + ": " + branches);
+    }
+  }
+
+  private static int countIndexSearches(java.sql.ResultSet rows, String index) throws Exception {
+    int count = 0;
+    while (rows.next()) {
+      String detail = rows.getString("detail");
+      if (detail.contains("SEARCH Quest") && detail.contains(index)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
   public static void main(String[] args) throws Exception {
     Path file = Path.of(args[0]).toAbsolutePath();
     if (Files.exists(file)) {
       throw new IllegalArgumentException("new private fixture only");
     }
     try (var db = new Database(file.toString())) {
-      try (var connection = db.open()) {
+      try (var connection = db.open(); var setup = connection.createStatement()) {
+        setup.execute("CREATE VIEW Quest AS SELECT 'x' AS Id,'y' AS StageIds,'z' AS AcceptCondition_PrecedingQuests");
+      }
+      db.applySchema();
+      try (var connection = db.open(); var setup = connection.createStatement()) {
+        setup.execute("DROP VIEW Quest");
         seed(connection);
+      }
+      db.applySchema();
+      try (var connection = db.open()) {
+        indexPaths(connection, QuestDefinitionStore.STAGE_MEMBERS, "idx_quest_stage_members");
+        indexPaths(connection, QuestDefinitionStore.PREREQUISITE_MEMBERS, "idx_quest_prerequisite_members");
       }
       var quest = new QuestDao(db);
       same(quest.questsOfStage("Ep01"), "QuestA", "QuestB");

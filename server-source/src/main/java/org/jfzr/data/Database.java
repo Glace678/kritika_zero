@@ -241,18 +241,20 @@ public final class Database implements AutoCloseable {
     closePhysical(inputConnection);
   }
 
+  private static void closeCachedStatement(java.sql.PreparedStatement statement) {
+    try {
+      statement.close();
+    } catch (SQLException failure) {
+      log.debug("Closing cached statement", failure);
+    }
+  }
+
   private void closePhysical(Connection inputConnection) {
     // SQLite also finalizes statements on connection close. Explicitly release cache references
     // even on errors.
     var map = prepared.remove(inputConnection);
     if (map != null) {
-      for (var currentStatement : map.values()) {
-        try {
-          currentStatement.close();
-        } catch (SQLException sqlFailure) {
-          log.debug("Closing cached statement", sqlFailure);
-        }
-      }
+      map.values().forEach(Database::closeCachedStatement);
     }
 
     try {
@@ -341,6 +343,13 @@ public final class Database implements AutoCloseable {
           java.util.Set.of("_parent_table", "_parent_row_id", "Id"),
           "CREATE INDEX IF NOT EXISTS idx_track4_sector_parent_id ON"
               + " Sector(_parent_table,_parent_row_id,Id)");
+      // Both indexes are derived solely from immutable authored fields; no role data is read.
+      var questColumns = catalogColumns(currentConnection, "Quest");
+      if (questColumns.contains("Id")) {
+        ensureQuestMembershipIndex(currentStatement, questColumns, "StageIds", "idx_quest_stage_members");
+        ensureQuestMembershipIndex(currentStatement, questColumns,
+            "AcceptCondition_PrecedingQuests", "idx_quest_prerequisite_members");
+      }
       log.info("schema \u5df2\u5e94\u7528");
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("\u5e94\u7528 schema \u5931\u8d25", sqlFailure);
@@ -350,18 +359,35 @@ public final class Database implements AutoCloseable {
   private static void ensureCatalogIndex(
       Connection inputConnection, String fixedTable, java.util.Set<String> needed, String sql)
       throws SQLException {
-    var found = new java.util.HashSet<String>();
-    // Only fixed, internal table/index definitions reach this method.
-    try (Statement currentStatement = inputConnection.createStatement();
-        ResultSet rows = currentStatement.executeQuery("PRAGMA table_info(" + fixedTable + ")")) {
-      while (rows.next()) {
-        found.add(rows.getString("name"));
-      }
-    }
-    if (found.containsAll(needed)) {
+    if (catalogColumns(inputConnection, fixedTable).containsAll(needed)) {
       try (Statement localStatement = inputConnection.createStatement()) {
         localStatement.execute(sql);
       }
+    }
+  }
+
+  private static java.util.Set<String> catalogColumns(Connection inputConnection, String fixedTable)
+      throws SQLException {
+    var found = new java.util.HashSet<String>();
+    // A partial test catalog may be a read-only view. Only real tables can be indexed.
+    String sql = "SELECT p.name FROM sqlite_schema s, pragma_table_info(s.name) p"
+        + " WHERE s.type='table' AND s.name=? COLLATE NOCASE";
+    try (var query = inputConnection.prepareStatement(sql)) {
+      query.setString(1, fixedTable);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          found.add(rows.getString(1));
+        }
+      }
+    }
+    return found;
+  }
+
+  private static void ensureQuestMembershipIndex(
+      Statement statement, java.util.Set<String> columns, String field, String name) throws SQLException {
+    if (columns.contains(field)) {
+      statement.execute("CREATE INDEX IF NOT EXISTS " + name + " ON Quest(instr(" + field
+          + ",'|')," + field + " COLLATE NOCASE,Id)");
     }
   }
 
