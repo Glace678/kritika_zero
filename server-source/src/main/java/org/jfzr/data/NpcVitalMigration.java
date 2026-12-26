@@ -13,7 +13,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -25,128 +24,106 @@ import org.w3c.dom.NodeList;
 public final class NpcVitalMigration {
   private NpcVitalMigration() {}
 
-  public static void apply(Database inputDatabase, String applyKey) {
-    Path path =
-        (applyKey != null && !applyKey.isBlank()
-                ? Path.of(applyKey)
-                : inputDatabase.file().getParent().resolve("../../Resource"))
-            .toAbsolutePath()
-            .normalize();
-
-    try (Connection connection = inputDatabase.open();
-        Statement statement = connection.createStatement(); ) {
+  public static void apply(Database database, String applyKey) {
+    Path root = applyKey != null && !applyKey.isBlank()
+        ? Path.of(applyKey) : database.file().getParent().resolve("../../Resource");
+    try (Connection connection = database.open(); Statement statement = connection.createStatement()) {
       connection.setAutoCommit(false);
-
       try {
-        prepareVitalTables(statement);
-        try (ResultSet rows =
-            statement.executeQuery("SELECT 1 FROM npc_vital_import WHERE source='npc-life-v1'")) {
-          if (rows.next()) {
-            connection.commit();
-            return;
-          }
-        }
-
-        importNativeHpCurves(connection, path);
-        LinkedHashMap orderedLookup = new LinkedHashMap();
-
-        try (ResultSet currentRows =
-            statement.executeQuery(
-                "SELECT Id,src_file FROM Npc WHERE COALESCE(_parent_type,'')='' ORDER BY row_id")) {
-          while (currentRows.next()) {
-            orderedLookup.putIfAbsent(currentRows.getString(1), currentRows.getString(2));
-          }
-        }
-
-        importVitalDefinitionsAndRaces(connection, orderedLookup, path, statement);
+        importIfNeeded(connection, statement, root.toAbsolutePath().normalize());
         connection.commit();
       } catch (Exception failure) {
         connection.rollback();
         throw failure;
       }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Import NPC life definitions failed", currentFailure);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Import NPC life definitions failed", failure);
     }
   }
 
-  private static void importVitalDefinitionsAndRaces(
-      Connection connection, LinkedHashMap orderedLookup, Path path, Statement statement)
+  private static void importIfNeeded(Connection connection, Statement statement, Path root)
       throws Exception {
-    try (PreparedStatement insertNpcVitalDefault =
-        connection.prepareStatement(
-            "INSERT OR IGNORE INTO npc_vital_default VALUES(?,?,?,?,?,?)")) {
-      for (String text :
-          (java.lang.Iterable<String>)
-              (java.lang.Iterable<?>) (new LinkedHashSet(orderedLookup.values()))) {
-        Path currentPath = path.resolve("Common/Database").resolve(text).normalize();
-        if (!currentPath.startsWith(path.resolve("Common/Database"))) {
+    prepareVitalTables(statement);
+    try (ResultSet rows = statement.executeQuery(
+        "SELECT 1 FROM npc_vital_import WHERE source='npc-life-v1'")) {
+      if (rows.next()) {
+        return;
+      }
+    }
+    importNativeHpCurves(connection, root);
+    Path catalog = root.resolve("Common/Database");
+    var npcFiles = NpcDefinitionSources.firstFiles(statement, NpcDefinitionSources.ROOT_NPCS);
+    importNpcDefaults(connection, catalog, npcFiles);
+    var raceFiles = NpcDefinitionSources.firstFiles(statement, NpcDefinitionSources.RACES);
+    importRaces(connection, catalog, raceFiles);
+    statement.execute("INSERT INTO npc_vital_import VALUES('npc-life-v1')");
+  }
+
+  private static void importNpcDefaults(Connection connection, Path root, Map<String, String> files)
+      throws Exception {
+    try (var insert = connection.prepareStatement(
+        "INSERT OR IGNORE INTO npc_vital_default VALUES(?,?,?,?,?,?)")) {
+      for (String source : new LinkedHashSet<>(files.values())) {
+        Path path = root.resolve(source).normalize();
+        if (!path.startsWith(root)) {
           throw new IllegalArgumentException("NPC source escapes database root");
         }
-
-        NodeList nodeList = QuestRulesDao.document(currentPath).getElementsByTagName("item");
-
-        for (int index = 0; index < nodeList.getLength(); index++) {
-          Element element = (Element) nodeList.item(index);
-          if (!("Apple::Sdb::Npc".equals(element.getAttribute("type")))) {
-            continue;
-          }
-
-          QuestRulesDao.Value currentValue = QuestRulesDao.read(element);
-          String localValue = currentValue.value("Id");
-          if (text.equals(orderedLookup.get(localValue))) {
-            Map lookup = currentValue.child("DefaultStatus").pairs();
-            Map currentLookup = currentValue.child("AbsoulteStatusValue").pairs();
-            Map localLookup = currentValue.child("IncreaseStatusRate").pairs();
-            insertNpcVitalDefault.setString(1, localValue);
-            nullable(insertNpcVitalDefault, 2, (String) lookup.get("Destructibleobject_hp"));
-            nullable(insertNpcVitalDefault, 3, (String) currentLookup.get("MaxHp"));
-            insertNpcVitalDefault.setDouble(4, number((String) localLookup.get("MaxHp"), 1.0));
-            insertNpcVitalDefault.setInt(
-                5, "true".equalsIgnoreCase((String) lookup.get("HasLittleHp")) ? 1 : 0);
-            insertNpcVitalDefault.setString(6, text);
-            insertNpcVitalDefault.addBatch();
-          }
-        }
+        addNpcDefaults(insert, path, source, files);
       }
-
-      insertNpcVitalDefault.executeBatch();
+      insert.executeBatch();
     }
+  }
 
-    LinkedHashMap currentOrderedLookup = new LinkedHashMap();
-
-    try (ResultSet localRows =
-        statement.executeQuery("SELECT Id,src_file FROM RaceInfo ORDER BY row_id")) {
-      while (localRows.next()) {
-        currentOrderedLookup.putIfAbsent(localRows.getString(1), localRows.getString(2));
+  private static void addNpcDefaults(PreparedStatement insert, Path path, String source,
+      Map<String, String> files) throws Exception {
+    NodeList items = QuestRulesDao.document(path).getElementsByTagName("item");
+    for (int index = 0; index < items.getLength(); index++) {
+      Element item = (Element) items.item(index);
+      if (!"Apple::Sdb::Npc".equals(item.getAttribute("type"))) {
+        continue;
       }
-    }
-
-    try (PreparedStatement insertNpcVitalRace =
-        connection.prepareStatement("INSERT OR IGNORE INTO npc_vital_race VALUES(?,?)")) {
-      for (String currentText :
-          (java.lang.Iterable<String>)
-              (java.lang.Iterable<?>) (new LinkedHashSet(currentOrderedLookup.values()))) {
-        NodeList currentNodeList =
-            QuestRulesDao.document(path.resolve("Common/Database").resolve(currentText))
-                .getElementsByTagName("item");
-
-        for (int currentIndex = 0; currentIndex < currentNodeList.getLength(); currentIndex++) {
-          QuestRulesDao.Value value2 =
-              QuestRulesDao.read((Element) currentNodeList.item(currentIndex));
-          String value3 = value2.value("Id");
-          if (currentText.equals(currentOrderedLookup.get(value3))) {
-            insertNpcVitalRace.setString(1, value3);
-            insertNpcVitalRace.setDouble(
-                2, number(value2.child("StatusIncreaseRate").pairs().get("MaxHp"), 1.0));
-            insertNpcVitalRace.addBatch();
-          }
-        }
+      var npc = QuestRulesDao.read(item);
+      String id = npc.value("Id");
+      if (!source.equals(files.get(id))) {
+        continue;
       }
-
-      insertNpcVitalRace.executeBatch();
+      var defaults = npc.child("DefaultStatus").pairs();
+      var absolute = npc.child("AbsoulteStatusValue").pairs();
+      var growth = npc.child("IncreaseStatusRate").pairs();
+      insert.setString(1, id);
+      nullable(insert, 2, defaults.get("Destructibleobject_hp"));
+      nullable(insert, 3, absolute.get("MaxHp"));
+      insert.setDouble(4, number(growth.get("MaxHp"), 1.0));
+      insert.setInt(5, "true".equalsIgnoreCase(defaults.get("HasLittleHp")) ? 1 : 0);
+      insert.setString(6, source);
+      insert.addBatch();
     }
+  }
 
-    statement.execute("INSERT INTO npc_vital_import VALUES('npc-life-v1')");
+  private static void importRaces(Connection connection, Path root, Map<String, String> files)
+      throws Exception {
+    try (var insert = connection.prepareStatement(
+        "INSERT OR IGNORE INTO npc_vital_race VALUES(?,?)")) {
+      for (String source : new LinkedHashSet<>(files.values())) {
+        addRaces(insert, root.resolve(source), source, files);
+      }
+      insert.executeBatch();
+    }
+  }
+
+  private static void addRaces(PreparedStatement insert, Path path, String source,
+      Map<String, String> files) throws Exception {
+    NodeList items = QuestRulesDao.document(path).getElementsByTagName("item");
+    for (int index = 0; index < items.getLength(); index++) {
+      var race = QuestRulesDao.read((Element) items.item(index));
+      String id = race.value("Id");
+      if (!source.equals(files.get(id))) {
+        continue;
+      }
+      insert.setString(1, id);
+      insert.setDouble(2, number(race.child("StatusIncreaseRate").pairs().get("MaxHp"), 1.0));
+      insert.addBatch();
+    }
   }
 
   private static void nullable(PreparedStatement statement, int nullableIndex, String nullableKey)

@@ -24,6 +24,7 @@ public final class PhaseBSdbDropRegression {
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("phase_b_sdb_drop_");
     verifySdbScalarOverrides();
+    org.jfzr.data.NpcSourceMigrationRegression.run(tempDir);
     verifySdbImporterMetadataAndNormalization(tempDir);
     verifyStageSettlementCategories(tempDir);
     verifyMonsterDropPolicies(tempDir);

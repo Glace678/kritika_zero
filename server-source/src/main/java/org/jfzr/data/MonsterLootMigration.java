@@ -13,7 +13,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
-import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.LinkedHashSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -25,43 +25,38 @@ import org.w3c.dom.NodeList;
 public final class MonsterLootMigration {
   private MonsterLootMigration() {}
 
-  public static void apply(Database inputDatabase, String applyKey) {
-    Path currentPath =
-        (applyKey != null && !applyKey.isBlank()
-                ? Path.of(applyKey)
-                : inputDatabase.file().getParent().resolve("../../Resource"))
-            .toAbsolutePath()
-            .normalize();
-    Path localPath = currentPath.resolve("Common/Database");
-
-    try (Connection connection = inputDatabase.open();
-        Statement statement = connection.createStatement(); ) {
+  public static void apply(Database database, String applyKey) {
+    Path root = applyKey != null && !applyKey.isBlank()
+        ? Path.of(applyKey) : database.file().getParent().resolve("../../Resource");
+    try (Connection connection = database.open(); Statement statement = connection.createStatement()) {
       connection.setAutoCommit(false);
-
       try {
-        prepareMonsterLootTables(statement);
-        try (ResultSet rows =
-            statement.executeQuery(
-                "SELECT 1 FROM monster_loot_import WHERE source='enabled-cn-v1'")) {
-          if (rows.next()) {
-            connection.commit();
-            return;
-          }
-        }
-
-        importCnDropRules(connection, localPath);
-        importCanonicalLootNpcs(connection, statement, localPath);
-        importNativeMonsterGoldRates(connection, currentPath);
-        importMonsterRanks(connection, localPath);
-        statement.execute("INSERT INTO monster_loot_import VALUES('enabled-cn-v1')");
+        importIfNeeded(connection, statement, root.toAbsolutePath().normalize());
         connection.commit();
       } catch (Exception failure) {
         connection.rollback();
         throw failure;
       }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Migrate CN monster loot failed", currentFailure);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Migrate CN monster loot failed", failure);
     }
+  }
+
+  private static void importIfNeeded(Connection connection, Statement statement, Path root)
+      throws Exception {
+    prepareMonsterLootTables(statement);
+    try (ResultSet rows = statement.executeQuery(
+        "SELECT 1 FROM monster_loot_import WHERE source='enabled-cn-v1'")) {
+      if (rows.next()) {
+        return;
+      }
+    }
+    Path catalog = root.resolve("Common/Database");
+    importCnDropRules(connection, catalog);
+    importCanonicalLootNpcs(connection, statement, catalog);
+    importNativeMonsterGoldRates(connection, root);
+    importMonsterRanks(connection, catalog);
+    statement.execute("INSERT INTO monster_loot_import VALUES('enabled-cn-v1')");
   }
 
   private static void prepareMonsterLootTables(Statement statement) throws Exception {
@@ -149,85 +144,43 @@ public final class MonsterLootMigration {
   }
 
   private static void importCanonicalLootNpcs(
-      Connection connection, Statement statement, Path localPath) throws Exception {
-    LinkedHashMap orderedLookup = new LinkedHashMap();
-
-    try (ResultSet currentRows =
-        statement.executeQuery("SELECT Id,src_file FROM NpcDropInfo ORDER BY row_id")) {
-      while (currentRows.next()) {
-        orderedLookup.putIfAbsent(currentRows.getString(1), currentRows.getString(2));
-      }
+      Connection connection, Statement statement, Path catalog) throws Exception {
+    var drops = NpcDefinitionSources.firstFiles(statement, NpcDefinitionSources.DROP_NPCS);
+    try (var insert = connection.prepareStatement(
+        "INSERT OR IGNORE INTO monster_loot_npc VALUES(?,?,?)")) {
+      addCanonicalRows(insert, catalog, drops, "Apple::Sdb::NpcDropInfo");
     }
-
-    try (PreparedStatement insertMonsterLootNpc =
-        connection.prepareStatement("INSERT OR IGNORE INTO monster_loot_npc VALUES(?,?,?)")) {
-      for (String text :
-          (java.lang.Iterable<String>)
-              (java.lang.Iterable<?>) (new LinkedHashSet(orderedLookup.values()))) {
-        NodeList currentNodeList =
-            QuestRulesDao.document(localPath.resolve(text)).getElementsByTagName("item");
-
-        for (int currentIndex = 0; currentIndex < currentNodeList.getLength(); currentIndex++) {
-          Element localElement = (Element) currentNodeList.item(currentIndex);
-          if (!(localElement.getAttribute("type").equals("Apple::Sdb::NpcDropInfo"))) {
-            continue;
-          }
-
-          String localValue = QuestRulesDao.read(localElement).value("Id");
-          if (text.equals(orderedLookup.get(localValue))) {
-            insertMonsterLootNpc.setString(1, localValue);
-            insertMonsterLootNpc.setString(2, QuestRulesDao.xml(localElement));
-            insertMonsterLootNpc.setString(3, text);
-            insertMonsterLootNpc.addBatch();
-          }
-        }
-      }
-
-      insertMonsterLootNpc.executeBatch();
+    var definitions = NpcDefinitionSources.firstFiles(statement, NpcDefinitionSources.ROOT_NPCS);
+    try (var insert = connection.prepareStatement(
+        "INSERT OR IGNORE INTO monster_loot_npc_definition VALUES(?,?,?)")) {
+      addCanonicalRows(insert, catalog, definitions, "Apple::Sdb::Npc");
     }
-
-    importCanonicalNpcDefinitions(connection, statement, localPath, orderedLookup);
   }
 
-  private static void importCanonicalNpcDefinitions(
-      Connection connection, Statement statement, Path localPath, LinkedHashMap orderedLookup)
-      throws Exception {
-    orderedLookup.clear();
-
-    try (ResultSet localRows =
-        statement.executeQuery(
-            "SELECT Id,src_file FROM Npc WHERE COALESCE(_parent_type,'')='' ORDER BY row_id")) {
-      while (localRows.next()) {
-        orderedLookup.putIfAbsent(localRows.getString(1), localRows.getString(2));
-      }
+  private static void addCanonicalRows(PreparedStatement insert, Path catalog,
+      Map<String, String> files, String expectedType) throws Exception {
+    for (String source : new LinkedHashSet<>(files.values())) {
+      NodeList items = QuestRulesDao.document(catalog.resolve(source)).getElementsByTagName("item");
+      addSourceRows(insert, items, files, source, expectedType);
     }
+    insert.executeBatch();
+  }
 
-    try (PreparedStatement insertMonsterLootNpcDefinition =
-        connection.prepareStatement(
-            "INSERT OR IGNORE INTO monster_loot_npc_definition VALUES(?,?,?)")) {
-      for (String currentText :
-          (java.lang.Iterable<String>)
-              (java.lang.Iterable<?>) (new LinkedHashSet(orderedLookup.values()))) {
-        NodeList localNodeList =
-            QuestRulesDao.document(localPath.resolve(currentText)).getElementsByTagName("item");
-
-        for (int localIndex = 0; localIndex < localNodeList.getLength(); localIndex++) {
-          Element element2 = (Element) localNodeList.item(localIndex);
-          if (!(element2.getAttribute("type").equals("Apple::Sdb::Npc"))) {
-            continue;
-          }
-
-          String value2 = QuestRulesDao.read(element2).value("Id");
-          if (currentText.equals(orderedLookup.get(value2))) {
-            insertMonsterLootNpcDefinition.setString(1, value2);
-            insertMonsterLootNpcDefinition.setString(2, QuestRulesDao.xml(element2));
-            insertMonsterLootNpcDefinition.setString(3, currentText);
-            insertMonsterLootNpcDefinition.addBatch();
-          }
-        }
+  private static void addSourceRows(PreparedStatement insert, NodeList items,
+      Map<String, String> files, String source, String expectedType) throws Exception {
+    for (int index = 0; index < items.getLength(); index++) {
+      Element item = (Element) items.item(index);
+      if (!expectedType.equals(item.getAttribute("type"))) {
+        continue;
       }
-
-      insertMonsterLootNpcDefinition.executeBatch();
+      String id = QuestRulesDao.read(item).value("Id");
+      if (!source.equals(files.get(id))) {
+        continue;
+      }
+      insert.setString(1, id);
+      insert.setString(2, QuestRulesDao.xml(item));
+      insert.setString(3, source);
+      insert.addBatch();
     }
   }
 
