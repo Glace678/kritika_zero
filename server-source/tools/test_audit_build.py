@@ -39,11 +39,7 @@ class Packaging(unittest.TestCase):
                 with self.subTest(backend=backend):
                     (res / "current.txt").write_text("updated")
                     build.publish_jar(cls, res, jar, backend)
-                    with zipfile.ZipFile(jar) as z:
-                        self.assertEqual(z.read("Unit.class"), b"fixture-class")
-                        self.assertEqual(z.read("current.txt"), b"updated")
-                        self.assertNotIn("removed.txt", z.namelist())
-                        self.assertIsNone(z.testzip())
+                    self.assert_only_current_jar(jar)
             before = jar.read_bytes()
             # The Python ZIP backend writes a manifest, then rejects a genuinely unrepresentable date.
             stale = res / "z-before-zip-era.txt"
@@ -60,6 +56,26 @@ class Packaging(unittest.TestCase):
             with self.assertRaises(OSError):
                 build.publish_jar(cls, res, jar, None)
             self.assert_unchanged(root, jar, before)
+
+    def test_deep_output_can_publish_long_compiled_class_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            classes, resources = root / "classes", root / "resources"
+            resources.mkdir()
+            entry = "org/jfzr/feature/zenith/BossAvatarEncounterService$RoleCombatDefinition.class"
+            leaf = classes / entry
+            leaf.parent.mkdir(parents=True)
+            leaf.write_bytes(b"deep package")
+            # The final JAR is directly accessible; nesting the class tree below it was not.
+            output = root / ("r" * max(1, 188 - len(str(root))))
+            output.mkdir()
+            jar = output / "server.jar"
+            stamp = build.release_stamp("1735689600")
+            build.publish_jar(classes, resources, jar, None, stamp)
+            with zipfile.ZipFile(jar) as archive:
+                self.assertEqual(archive.read(entry), b"deep package")
+                self.assertIsNone(archive.testzip())
+            self.assertFalse(list(output.glob(".jar-stage-*")))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux per-child file limit")
     def test_jar_write_exceeds_actual_file_budget(self):
@@ -80,6 +96,13 @@ class Packaging(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(run.stdout.strip(), "candidate exceeded 4096 bytes")
             self.assert_unchanged(root, jar, before)
+
+    def assert_only_current_jar(self, jar):
+        with zipfile.ZipFile(jar) as archive:
+            self.assertEqual(archive.read("Unit.class"), b"fixture-class")
+            self.assertEqual(archive.read("current.txt"), b"updated")
+            self.assertNotIn("removed.txt", archive.namelist())
+            self.assertIsNone(archive.testzip())
 
     def assert_unchanged(self, root, jar, before):
         self.assertEqual(jar.read_bytes(), before)

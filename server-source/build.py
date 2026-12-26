@@ -78,10 +78,10 @@ def pack_jar_python(out_dir: Path, target: Path, main_class: str):
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("META-INF/MANIFEST.MF", manifest)
         for p in sorted(out_dir.rglob("*")):
-            if p.is_file():
-                rel = p.relative_to(out_dir).as_posix()
-                if rel.upper() == "META-INF/MANIFEST.MF":
-                    continue
+            if not p.is_file():
+                continue
+            rel = p.relative_to(out_dir).as_posix()
+            if rel.upper() != "META-INF/MANIFEST.MF":
                 zf.write(p, rel)
 
 
@@ -129,14 +129,18 @@ def stable_jar(stage, candidate, stamp):
 
 def publish_jar(classes: Path, resources: Path, target: Path, jar_bin, stamp=None):
     """Package this compile and the current resource tree; leave the previous JAR intact on failure."""
-    with tempfile.TemporaryDirectory(prefix=".jar-stage-", dir=target.parent) as work:
-        stage = Path(work) / "entries"
+    # Class paths can be long. Keep the staging tree short, but publish on the target disk.
+    with (
+        tempfile.TemporaryDirectory(prefix="jf-") as work,
+        tempfile.TemporaryDirectory(prefix=".jar-stage-", dir=target.parent) as publication,
+    ):
+        stage = Path(work) / "e"
         shutil.copytree(resources, stage)
         for cls in classes.rglob("*.class"):
             dest = stage / cls.relative_to(classes)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(cls, dest)
-        candidate = Path(work) / "candidate.jar"
+        candidate = Path(publication) / "candidate.jar"
         if stamp is not None:
             stable_jar(stage, candidate, stamp)
         elif jar_bin:

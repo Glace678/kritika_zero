@@ -59,11 +59,13 @@ final class StageRuleSourceRace {
     try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("only-test.db"))) {
       schema(connection);
       try (var insert = connection.prepareStatement("INSERT INTO StageInfo VALUES(?,?,?)")) {
+        String[] missingOwners = {null, " "};
         for (int index = 0; index < extraSources; index++) {
           String name = "Y" + index + ".xml";
           Files.writeString(root.resolve(name), "<root/>");
           insert.setInt(1, index + 2);
-          insert.setString(2, "extra" + index);
+          // A source without an owner is still part of the catalog and gets a receipt.
+          insert.setString(2, index < missingOwners.length ? missingOwners[index] : "extra" + index);
           insert.setString(3, name);
           insert.executeUpdate();
         }
@@ -104,7 +106,8 @@ final class StageRuleSourceRace {
     }
   }
 
-  private static void replaceAfterFirstSource(Connection connection, Path later, byte[] incoming) throws Exception {
+  private static void replaceAfterFirstSource(
+      Connection connection, Path later, byte[] incoming) throws Exception {
     Function.create(connection, "replace_own_fixture", new Function() {
       protected void xFunc() throws java.sql.SQLException {
         try {

@@ -160,12 +160,13 @@ public final class StageLicenseRulesImporter {
         sourcePath = sourcePath.replace('\\', '/');
         sourceFiles.add(sourcePath);
         String recordId = rows.getString(1);
-        if (recordId != null && !recordId.isBlank()) {
-          String previousSource = ownerPaths.get(recordId);
-          if (previousSource == null
-              || includeQuest && questPriority(sourcePath) < questPriority(previousSource)) {
-            ownerPaths.put(recordId, sourcePath);
-          }
+        if (recordId == null || recordId.isBlank()) {
+          continue;
+        }
+        String previousSource = ownerPaths.get(recordId);
+        if (previousSource == null
+            || includeQuest && questPriority(sourcePath) < questPriority(previousSource)) {
+          ownerPaths.put(recordId, sourcePath);
         }
       }
     }
