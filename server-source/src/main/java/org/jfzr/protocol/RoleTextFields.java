@@ -179,15 +179,6 @@ final class RoleTextFields {
     inputPayload[offset + 3] = (byte) (floatToRawIntBits >>> 24 & 0xFF);
   }
 
-  private static byte[] wstrU32(int wstrU32Index) {
-    return new byte[] {
-      (byte) (wstrU32Index & 0xFF),
-      (byte) (wstrU32Index >>> 8 & 0xFF),
-      (byte) (wstrU32Index >>> 16 & 0xFF),
-      (byte) (wstrU32Index >>> 24 & 0xFF)
-    };
-  }
-
   static byte[] replaceWStringPrefix(
       byte[] inputPayload, String replaceWStringPrefixKey, String inputReplaceWStringPrefixKey) {
     if (inputPayload == null

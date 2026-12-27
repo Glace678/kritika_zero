@@ -8,7 +8,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
-import org.jfzr.session.Session;
 import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageCombatWire {
@@ -132,10 +131,6 @@ final class StageCombatWire {
             | (payload[offset + 2] & 0xFF) << 16
             | (payload[offset + 3] & 0xFF) << 24
         : 0;
-  }
-
-  static int readU32FromBody(StageCombatState room, Session clientSession) {
-    return room.playerSerial;
   }
 
   static byte[] buildDestroyActorsFrame(int... actorSerials) {

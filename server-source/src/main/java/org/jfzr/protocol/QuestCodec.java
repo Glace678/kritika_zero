@@ -20,7 +20,6 @@ public final class QuestCodec {
   public static final int ACTIVE_CHANGED = 59898;
   public static final int NOTICE = 15742;
   public static final int NOTICE_TAG = 960289610;
-  private static final String CAPTURED_TARGET = "WildBoar_Nbase_Named";
 
   private QuestCodec() {}
 
@@ -306,47 +305,6 @@ public final class QuestCodec {
     throw new IllegalArgumentException("Unexpected native progress tail");
   }
 
-  private static byte[] npcStages(byte[] payload, String npcStagesKey) {
-    byte[] currentPayload = new PacketWriter().fieldTag("Stages").fieldTag("array").toByteArray();
-    int currentIndexOf = indexOf(payload, currentPayload);
-    if (currentIndexOf >= 0
-        && indexOf(
-                Arrays.copyOfRange(payload, currentIndexOf + currentPayload.length, payload.length),
-                currentPayload)
-            < 0) {
-      PacketReader packetReader = new PacketReader(payload, currentIndexOf + currentPayload.length);
-      long u32 = packetReader.u32();
-      if (u32 > 4096L) {
-        throw new IllegalArgumentException("Invalid NPC Stages size");
-      }
-      for (int index = 0; (long) index < u32; index++) {
-        readString(packetReader);
-      }
-
-      List entries =
-          npcStagesKey != null && !npcStagesKey.isBlank()
-              ? Arrays.asList(npcStagesKey.split("\\|", -1))
-              : List.of();
-      PacketWriter packetWriter =
-          new PacketWriter().bytes(currentPayload).u32((long) entries.size());
-
-      for (String text : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (entries)) {
-        if (text.isBlank() || text.indexOf(0) >= 0) {
-          throw new IllegalArgumentException("Invalid approved quest stage");
-        }
-
-        packetWriter.bytes(RoleListBuilder.wstr(text));
-      }
-
-      return new PacketWriter()
-          .bytes(Arrays.copyOf(payload, currentIndexOf))
-          .bytes(packetWriter.toByteArray())
-          .bytes(Arrays.copyOfRange(payload, packetReader.position(), payload.length))
-          .toByteArray();
-    }
-    throw new IllegalArgumentException("Missing or ambiguous NPC Stages container");
-  }
-
   public static QuestCodec.CompletionRequest readCompletion(byte[] payload) {
     PacketReader packetReader = new PacketReader(payload);
     String currentString = readString(packetReader);
@@ -382,21 +340,6 @@ public final class QuestCodec {
     for (int index = 0; index < 4; index++) {
       payload[put32Index + index] = (byte) (inputPut32Index >>> 8 * index);
     }
-  }
-
-  private static int indexOf(byte[] index, byte[] inputIndex) {
-    label24:
-    for (int currentIndex = 0; currentIndex <= index.length - inputIndex.length; currentIndex++) {
-      for (int localIndex = 0; localIndex < inputIndex.length; localIndex++) {
-        if (index[currentIndex + localIndex] != inputIndex[localIndex]) {
-          continue label24;
-        }
-      }
-
-      return currentIndex;
-    }
-
-    return -1;
   }
 
   public static record CompletionRequest(String questId, String selectedItem, boolean direct) {}

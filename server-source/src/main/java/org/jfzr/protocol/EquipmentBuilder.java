@@ -171,21 +171,6 @@ public final class EquipmentBuilder {
     payloadStream.write(offset >>> 24 & 0xFF);
   }
 
-  static int resolveRealItemRowId(int realItemRowIdIndex) {
-    switch (realItemRowIdIndex) {
-      case 336922:
-        return 76463;
-      case 337028:
-        return 76462;
-      case 337029:
-        return 76471;
-      case 337124:
-        return 76468;
-      default:
-        return realItemRowIdIndex;
-    }
-  }
-
   public static byte[] extractEquipInfoContainer(byte[] payload) {
     if (payload != null && payload.length >= 32) {
       int number = payload[0] & 255 | (payload[1] & 255) << 8;
@@ -211,13 +196,6 @@ public final class EquipmentBuilder {
     } else {
       return null;
     }
-  }
-
-  private static int readU32(byte[] payload, int offset) {
-    return payload[offset] & 0xFF
-        | (payload[offset + 1] & 0xFF) << 8
-        | (payload[offset + 2] & 0xFF) << 16
-        | (payload[offset + 3] & 0xFF) << 24;
   }
 
   private static void writeWstr(ByteArrayOutputStream payloadStream, String writeWstrKey) {
