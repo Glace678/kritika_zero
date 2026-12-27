@@ -209,27 +209,22 @@ final class QuestAvailabilityIndex {
       }
     }
 
-    private static Set<String> listedIds(java.sql.Statement query) throws Exception {
-      var ids = new HashSet<String>(4096);
-      try (var rows = query.executeQuery("SELECT DISTINCT Id FROM Quest")) {
-        while (rows.next()) {
-          ids.add(rows.getString(1));
-        }
-      }
-      return ids;
-    }
-
     private static AvailabilityIndex readRules(java.sql.Statement query) throws Exception {
-      var ids = listedIds(query);
       var rules = new ArrayList<AcceptRule>();
       var listed = new BitSet();
-      String sql = "SELECT quest_id,category,level,definition_xml FROM quest_rule_definition ORDER BY quest_id";
+      // Read membership and rules from one SQLite snapshot. SQLite may publish a new catalog
+      // between statements. Membership keeps the old Java exact, case-sensitive string semantics.
+      String sql = """
+          SELECT quest_id,category,level,definition_xml,
+                 CAST(quest_id AS TEXT) COLLATE BINARY IN (SELECT CAST(Id AS TEXT) COLLATE BINARY FROM Quest)
+          FROM quest_rule_definition ORDER BY quest_id
+          """;
       try (var rows = query.executeQuery(sql)) {
         while (rows.next()) {
           String id = rows.getString(1);
           var rule = new QuestRulesDao.Rule(id, rows.getString(2), rows.getInt(3),
               QuestRulesDao.parse(rows.getString(4)));
-          listed.set(rules.size(), ids.contains(id));
+          listed.set(rules.size(), rows.getBoolean(5));
           rules.add(AcceptRule.from(rule));
         }
       }

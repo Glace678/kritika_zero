@@ -125,7 +125,129 @@ public final class QuestListMembershipRegression {
     }
   }
 
+  private record FrozenIndex(List<QuestAvailabilityIndex.AcceptRule> rules, java.util.BitSet listed) {
+    List<String> visible() {
+      return listed.stream().mapToObj(i -> rules.get(i).id()).toList();
+    }
+  }
+
+  // Inspect the actual startup reader without adding a test hook or changing its public API.
+  private static FrozenIndex readAvailability(java.sql.Statement query) throws Exception {
+    var type = QuestAvailabilityIndex.AvailabilityIndex.class;
+    var read = type.getDeclaredMethod("readRules", java.sql.Statement.class);
+    var rules = type.getDeclaredField("rules");
+    var listed = type.getDeclaredField("listedQuests");
+    read.setAccessible(true);
+    rules.setAccessible(true);
+    listed.setAccessible(true);
+    var index = read.invoke(null, query);
+    var values = (List<?>) rules.get(index);
+    var typed = values.stream().map(QuestAvailabilityIndex.AcceptRule.class::cast).toList();
+    return new FrozenIndex(typed, (java.util.BitSet) listed.get(index));
+  }
+
+  private static void checkPublishedGeneration(Path file) throws Exception {
+    if (Files.exists(file)) {
+      throw new IllegalArgumentException("new private membership fixture only");
+    }
+    String url = "jdbc:sqlite:" + file.toAbsolutePath();
+    try (var connection = java.sql.DriverManager.getConnection(url);
+        var writer = java.sql.DriverManager.getConnection(url);
+        var query = connection.createStatement()) {
+      query.execute("PRAGMA journal_mode=WAL");
+      query.execute("CREATE TABLE membership(id TEXT COLLATE NOCASE)");
+      query.execute("INSERT INTO membership VALUES('first'),('first'),('CaseOnly'),('01'),('火'),(NULL)");
+      query.execute("CREATE VIEW Quest AS SELECT captured_id(id) AS Id FROM membership");
+      query.execute("CREATE TABLE quest_rule_definition(quest_id TEXT,category TEXT,level INT,definition_xml TEXT)");
+      query.execute("INSERT INTO quest_rule_definition SELECT value,'fixture',1,'<Quest />' "
+          + "FROM json_each('[\"1\",\"01\",\"caseonly\",\"first\",\"火\"]')");
+      boolean[] changed = {false};
+      org.sqlite.Function.create(connection, "captured_id", new org.sqlite.Function() {
+        @Override
+        protected void xFunc() throws java.sql.SQLException {
+          if (!changed[0]) {
+            publishSecondGeneration(writer);
+            changed[0] = true;
+          }
+          result(value_text(0));
+        }
+      });
+      var first = readAvailability(query);
+      var next = readAvailability(query);
+      if (!changed[0] || !first.visible().equals(List.of("01", "first", "火"))
+          || !next.visible().equals(List.of("01", "second", "火"))) {
+        throw new AssertionError("mixed catalog generations: " + first.visible() + " then " + next.visible());
+      }
+      System.out.println("Atomic catalog membership: " + first.visible() + " then " + next.visible());
+    }
+  }
+
+  private static void publishSecondGeneration(Connection writer) throws java.sql.SQLException {
+    writer.setAutoCommit(false);
+    try (var update = writer.createStatement()) {
+      update.executeUpdate("UPDATE membership SET id='second' WHERE id='first'");
+      update.executeUpdate("UPDATE quest_rule_definition SET quest_id='second' WHERE quest_id='first'");
+      writer.commit();
+    }
+  }
+
+  private static void writeStaticProjection(Path input, Path output) throws Exception {
+    String uri = input.toAbsolutePath().toUri().toASCIIString();
+    try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + uri + "?mode=ro&immutable=1");
+        var query = db.createStatement();
+        var bytes = new java.io.DataOutputStream(Files.newOutputStream(output,
+            java.nio.file.StandardOpenOption.CREATE_NEW))) {
+      var frozen = readAvailability(query);
+      bytes.writeInt(frozen.rules().size());
+      for (int i = 0; i < frozen.rules().size(); i++) {
+        var rule = frozen.rules().get(i);
+        bytes.writeBoolean(frozen.listed().get(i));
+        for (var field : QuestAvailabilityIndex.AcceptRule.class.getRecordComponents()) {
+          writeRuleValue(bytes, field.getAccessor().invoke(rule));
+        }
+      }
+      System.out.println("Static quest rules=" + frozen.rules().size()
+          + " listed=" + frozen.listed().cardinality());
+    }
+  }
+
+  private static void writeRuleValue(java.io.DataOutputStream bytes, Object field) throws Exception {
+    if (field instanceof java.util.Map<?, ?> values) {
+      var texts = new java.util.TreeMap<String, String>();
+      values.forEach((name, value) -> texts.put((String) name, (String) value));
+      bytes.writeInt(texts.size());
+      for (var pair : texts.entrySet()) {
+        bytes.writeUTF(pair.getKey());
+        bytes.writeUTF(pair.getValue());
+      }
+      return;
+    }
+    if (field instanceof java.util.Collection<?> values) {
+      var elements = values.stream().map(String.class::cast);
+      if (field instanceof java.util.Set<?>) {
+        elements = elements.sorted();
+      }
+      bytes.writeInt(values.size());
+      for (String text : elements.toList()) {
+        bytes.writeUTF(text);
+      }
+      return;
+    }
+    bytes.writeBoolean(field != null);
+    if (field != null) {
+      bytes.writeUTF(field.toString());
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[1].equals("availability-generation")) {
+      checkPublishedGeneration(Path.of(args[0]));
+      return;
+    }
+    if (args.length == 3 && args[1].equals("snapshot-bytes")) {
+      writeStaticProjection(Path.of(args[0]), Path.of(args[2]));
+      return;
+    }
     Path file = Path.of(args[0]).toAbsolutePath();
     if (Files.exists(file)) {
       throw new IllegalArgumentException("new private fixture only");
