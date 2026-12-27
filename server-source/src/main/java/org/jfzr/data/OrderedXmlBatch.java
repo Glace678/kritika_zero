@@ -30,20 +30,26 @@ public final class OrderedXmlBatch {
   /** Feed one private, unpublished builder in source order. A failed load must discard that builder. */
   public static <T> void visit(List<Path> sorted, Supplier<Function<Path, T>> newReader,
       Consumer<T> consume) {
-    checkCancelled();
     int cpus = Runtime.getRuntime().availableProcessors();
     int workers = Math.clamp((cpus - 2) / 2, 1, 3);
+    visitInOrder(sorted, workers, 8, newReader, consume);
+  }
+
+  static <I, T> void visitInOrder(List<I> sorted, int workers, int maxBatch,
+      Supplier<Function<I, T>> newReader, Consumer<T> consume) {
+    checkCancelled();
     if (workers == 1 || sorted.size() < 4) {
       var reader = newReader.get();
-      for (Path path : sorted) {
-        consume.accept(readSource(path, reader));
+      for (I source : sorted) {
+        consume.accept(readSource(source, reader));
       }
+      checkCancelled();
       return;
     }
     var threads = Thread.ofPlatform().daemon().name("catalog-xml-", 0).factory();
     try (var pool = Executors.newFixedThreadPool(workers, threads)) {
       try {
-        visitGroups(sorted, newReader, consume, workers, pool);
+        visitGroups(sorted, newReader, consume, workers, maxBatch, pool);
       } catch (RuntimeException | Error failure) {
         // A failed private builder cannot use pending documents. Release its sibling reads before closing.
         pool.shutdownNow();
@@ -52,21 +58,30 @@ public final class OrderedXmlBatch {
     }
   }
 
-  private static <T> void visitGroups(List<Path> sorted, Supplier<Function<Path, T>> newReader,
-      Consumer<T> consume, int workers, ExecutorService pool) {
+  private static <I, T> void visitGroups(List<I> sorted, Supplier<Function<I, T>> newReader,
+      Consumer<T> consume, int workers, int maxBatch, ExecutorService pool) {
     var readers = ThreadLocal.withInitial(newReader);
-    int batch = Math.clamp(Math.ceilDiv(sorted.size(), workers * 8), 1, 8);
+    int batch = Math.clamp(Math.ceilDiv(sorted.size(), workers * 8), 1, maxBatch);
     var pending = new ArrayDeque<Future<List<T>>>();
     for (int first = 0; first < sorted.size(); first += batch) {
       if (pending.size() == workers * 2) {
-        awaitGroup(pending.removeFirst()).forEach(consume);
+        publish(awaitGroup(pending.removeFirst()), consume);
       }
       var group = sorted.subList(first, Math.min(sorted.size(), first + batch));
       pending.addLast(pool.submit(() -> parse(group, readers.get())));
     }
     while (!pending.isEmpty()) {
-      awaitGroup(pending.removeFirst()).forEach(consume);
+      publish(awaitGroup(pending.removeFirst()), consume);
     }
+  }
+
+  private static <T> void publish(List<T> batch, Consumer<T> consume) {
+    for (T item : batch) {
+      checkCancelled();
+      consume.accept(item);
+    }
+    // Last ready group may not wait on a future again.
+    checkCancelled();
   }
 
   private static <T> List<T> awaitGroup(Future<List<T>> pending) {
@@ -87,16 +102,17 @@ public final class OrderedXmlBatch {
     }
   }
 
-  private static <T> List<T> parse(List<Path> group, Function<Path, T> reader) {
+  private static <I, T> List<T> parse(List<I> group, Function<I, T> reader) {
     var result = new ArrayList<T>(group.size());
-    for (Path path : group) {
-      result.add(readSource(path, reader));
+    for (I source : group) {
+      result.add(readSource(source, reader));
     }
     return result;
   }
-  private static <T> T readSource(Path path, Function<Path, T> reader) {
+
+  private static <I, T> T readSource(I source, Function<I, T> reader) {
     checkCancelled();
-    T item = reader.apply(path);
+    T item = reader.apply(source);
     // Some file readers return normally after interruption. Do not publish that partial batch.
     checkCancelled();
     return item;
@@ -107,5 +123,4 @@ public final class OrderedXmlBatch {
       throw new CancellationException("Catalog batch cancelled");
     }
   }
-
 }

@@ -7,6 +7,8 @@
 package org.jfzr.data;
 
 import java.io.InputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -119,39 +121,18 @@ public final class StageLicenseRulesImporter {
   // Resolve every declared input through the same boundary before reading it. Only the
   // independent disk work is parallel; SQL still starts once *all* ordered inputs succeed.
   private static List<Input> checkedInputs(Path root, java.util.Collection<Source> sources)
-      throws Exception {
-    var ordered = List.copyOf(sources);
+      throws IOException {
+    var inputs = new ArrayList<Input>(sources.size());
     int workers = Math.min(4, Runtime.getRuntime().availableProcessors());
-    if (workers == 1 || ordered.size() < 4) {
-      return checkGroup(root, ordered, new StampReader());
-    }
-    // Submit bounded adjacent groups; only the caller merges them in catalog order.
-    int groupSize = Math.clamp(Math.ceilDiv(ordered.size(), workers * 8), 1, 16);
-    var readers = ThreadLocal.withInitial(StampReader::new);
-    var pool = java.util.concurrent.Executors.newFixedThreadPool(workers);
     try {
-      var work = new ArrayList<java.util.concurrent.Future<List<Input>>>();
-      for (int first = 0; first < ordered.size(); first += groupSize) {
-        var group = ordered.subList(first, Math.min(ordered.size(), first + groupSize));
-        work.add(pool.submit(() -> checkGroup(root, group, readers.get())));
-      }
-      var inputs = new ArrayList<Input>(ordered.size());
-      for (var group : work) {
-        inputs.addAll(awaitLicenseStamp(group));
-      }
+      OrderedXmlBatch.<Source, Input>visitInOrder(List.copyOf(sources), workers, 16, () -> {
+        var reader = new StampReader();
+        return source -> reader.check(root, source);
+      }, inputs::add);
       return inputs;
-    } finally {
-      pool.shutdownNow();
+    } catch (UncheckedIOException failure) {
+      throw failure.getCause();
     }
-  }
-
-  private static List<Input> checkGroup(Path root, List<Source> group, StampReader reader)
-      throws Exception {
-    var inputs = new ArrayList<Input>(group.size());
-    for (var source : group) {
-      inputs.add(reader.check(root, source));
-    }
-    return inputs;
   }
 
   private static Selection selectSources(
@@ -197,7 +178,7 @@ public final class StageLicenseRulesImporter {
     return normalizedPath.equals("quest/quest.xml") ? 2 : 3;
   }
 
-  private static Path safeFile(Path basePath, String relativeName) throws Exception {
+  private static Path safeFile(Path basePath, String relativeName) throws IOException {
     Path relativePath = Path.of(relativeName);
     if (relativePath.isAbsolute()) {
       throw new IllegalArgumentException("Absolute static source path: " + relativeName);
@@ -240,7 +221,15 @@ public final class StageLicenseRulesImporter {
       messageDigest.update((byte) (source.general ? 1 : 0));
     }
 
-    Input check(Path root, Source source) throws Exception {
+    Input check(Path root, Source source) {
+      try {
+        return readStamp(root, source);
+      } catch (IOException failure) {
+        throw new UncheckedIOException(failure);
+      }
+    }
+
+    private Input readStamp(Path root, Source source) throws IOException {
       Path sourcePath = safeFile(root, source.relative);
       begin(source);
       try (InputStream in = Files.newInputStream(sourcePath)) {
@@ -275,22 +264,6 @@ public final class StageLicenseRulesImporter {
 
     Source(String message) {
       this.relative = message;
-    }
-  }
-
-  private static List<Input> awaitLicenseStamp(java.util.concurrent.Future<List<Input>> stampFuture)
-      throws Exception {
-    try {
-      return stampFuture.get();
-    } catch (InterruptedException interrupted) {
-      Thread.currentThread().interrupt();
-      throw interrupted;
-    } catch (java.util.concurrent.ExecutionException ee) {
-      if (ee.getCause() instanceof Exception ex) {
-        throw ex;
-      }
-
-      throw new IllegalStateException(ee.getCause());
     }
   }
 }

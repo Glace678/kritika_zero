@@ -24,6 +24,10 @@ public final class StageSpawnFieldsRegression {
   private StageSpawnFieldsRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--publish-exit")) {
+      interruptPublication(Integer.parseInt(args[1]));
+      return;
+    }
     if (args.length == 2 && args[0].equals("--serial-exit")) {
       serialExit(args[1]);
       return;
@@ -48,6 +52,8 @@ public final class StageSpawnFieldsRegression {
     checkDeclaredEndian(StandardCharsets.UTF_16LE);
     checkDeclaredEndian(StandardCharsets.UTF_16BE);
     orderedConsumption();
+    interruptPublication(1);
+    interruptPublication(240);
     for (var point : List.of("before", "first", "last")) {
       serialExit(point);
     }
@@ -191,6 +197,25 @@ public final class StageSpawnFieldsRegression {
         require(expected.getMessage() != null, "missing truncation reason");
       }
     }
+  }
+
+  private static void interruptPublication(int stopAt) {
+    var files = IntStream.range(0, 240).mapToObj(i -> Path.of(Integer.toString(i))).toList();
+    var received = new AtomicInteger();
+    try {
+      org.jfzr.data.OrderedXmlBatch.visit(files, () -> file -> file, file -> {
+        if (received.incrementAndGet() == stopAt) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      throw new AssertionError("cancelled final consumer reported success");
+    } catch (CancellationException stopped) {
+      require(Thread.currentThread().isInterrupted(), "caller lost interrupt at publication");
+      require(received.get() == stopAt, "published additional values after cancellation: " + received.get());
+    } finally {
+      Thread.interrupted(); // Do not leak this isolated test flag into the next registered case.
+    }
+    System.out.println("PUBLISH_EXIT consumed=" + received.get() + "/" + files.size());
   }
 
   private static void cancelSiblings(String source) {
