@@ -1,3 +1,7 @@
+/* 【模块职责】验证既有游戏平衡配置、装备被动与首次目录迁移。
+ * 【上游入口与下游输出】只在专用静态夹具和新建测试库运行；分别输出公式/分类或事务结果。
+ * 【线程模型与不变量】普通迁移必须整体提交，重启不清除后来的点券。
+ * 【安全修改指南】不要把隔离静态库和人工角色换成线上存档。 */
 package org.jfzr.balance;
 
 import java.nio.charset.StandardCharsets;
@@ -57,7 +61,83 @@ public final class Phase4BalanceAndFeatureChecks {
     }
   }
 
+
+  private static void verifyCashMigration(String mode, Path seed, String resources) throws Exception {
+    String expected = "c7acb6dca5224f5e98199eb63b692ec092a4dd9acee5b074dd39b5445f187b0a";
+    require(expected.equals(org.jfzr.world.quest.QuestXmlCorpus.digest(seed)), "expected zero-player fixture");
+    Path work = Files.createTempDirectory("p22-first-cash-migration-");
+    Path copy = Files.copy(seed, work.resolve("test.db"));
+    try (var database = new Database(copy.toString())) {
+      String blocked = switch (mode) {
+        case "archive" -> "INSERT ON cash_point_reset";
+        case "clear" -> "UPDATE OF cash_point ON account";
+        case "marker" -> "INSERT ON feature_state WHEN NEW.k='cash_reset_v1'";
+        default -> throw new IllegalArgumentException("unknown isolated cash migration case");
+      };
+      try (var db = database.open(); var sql = db.createStatement()) {
+        require(one(sql, "SELECT count(*) FROM account") == 0, "fixture contains an account");
+        sql.executeUpdate("INSERT INTO account(id,login,password_hash,cash_point)"
+            + " VALUES(71,'synthetic-cash-migration','unused',100)");
+        sql.executeUpdate("DELETE FROM feature_state WHERE k='cash_reset_v1'");
+        sql.execute("CREATE TRIGGER ignore_once BEFORE " + blocked + " BEGIN SELECT RAISE(IGNORE); END");
+      }
+      boolean refused = rejectedCashMigration(database, resources);
+      try (var db = database.open(); var sql = db.createStatement()) {
+        String state = migrationState(sql);
+        System.out.println("cash migration " + mode + ": refused=" + refused + " " + state);
+        require(refused && state.equals("100/0/0"), "partially committed first cash migration");
+        sql.execute("DROP TRIGGER ignore_once");
+      }
+      FeatureSchema.apply(database, resources);
+      try (var db = database.open(); var sql = db.createStatement()) {
+        require(migrationState(sql).equals("0/100/1"), "normal retry did not archive and clear once");
+        sql.executeUpdate("UPDATE account SET cash_point=19 WHERE id=71");
+      }
+      FeatureSchema.apply(database, resources);
+      try (var db = database.open(); var sql = db.createStatement()) {
+        require(migrationState(sql).equals("19/100/1"), "restart cleared a subsequent credit");
+      }
+      System.out.println("PASS full migration rollback, normal archive 100, "
+          + "subsequent credit 19 survives restart");
+    } finally {
+      for (var name : java.util.List.of("test.db-wal", "test.db-shm", "test.db-journal", "test.db")) {
+        Files.deleteIfExists(work.resolve(name));
+      }
+      Files.delete(work);
+    }
+  }
+
+  private static boolean rejectedCashMigration(Database database, String resources) {
+    try {
+      FeatureSchema.apply(database, resources);
+      return false;
+    } catch (IllegalStateException failure) {
+      if (failure.getCause() instanceof java.sql.SQLException cause
+          && cause.getMessage().contains("cash-point")) {
+        return true;
+      }
+      throw failure;
+    }
+  }
+
+  private static String migrationState(java.sql.Statement query) throws java.sql.SQLException {
+    return one(query, "SELECT cash_point FROM account WHERE id=71") + "/"
+        + one(query, "SELECT coalesce(sum(old_point),0) FROM cash_point_reset WHERE account_id=71") + "/"
+        + one(query, "SELECT count(*) FROM feature_state WHERE k='cash_reset_v1' AND v='done'");
+  }
+
+  private static long one(java.sql.Statement query, String sql) throws java.sql.SQLException {
+    try (var result = query.executeQuery(sql)) {
+      require(result.next(), "no migration observation row");
+      return result.getLong(1);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 4 && "--cash-migration".equals(args[0])) {
+      verifyCashMigration(args[1], Path.of(args[2]), args[3]);
+      return;
+    }
     if (args.length == 5 && "--npc-snapshot".equals(args[0])) {
       npcSnapshot(args);
       return;

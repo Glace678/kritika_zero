@@ -6,7 +6,7 @@
 package org.jfzr.feature;
 
 import java.sql.Connection;
-import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import org.jfzr.data.Database;
 import org.slf4j.Logger;
@@ -24,6 +24,7 @@ public final class FeatureSchema {
   public static void apply(Database database, String resourceRoot) {
     final long start = System.nanoTime();
     boolean skipped = false;
+    int products;
     String source = readSourceStamp(resourceRoot);
     try (Connection connection = database.open();
         WriteTxn tx = new WriteTxn(connection)) {
@@ -44,6 +45,7 @@ public final class FeatureSchema {
       // These small migrations are not part of the materialized product catalog.
       seedVipRules(connection);
       resetCashPoint(connection);
+      products = productCount(connection);
       tx.commit();
     } catch (Exception failure) {
       throw new IllegalStateException("[feature] schema migration failed", failure);
@@ -52,7 +54,7 @@ public final class FeatureSchema {
     log.info(
         "[feature] catalog seed={} products={} time_ms={}",
         skipped ? "unchanged/skip" : "full",
-        count(database, "cash_product"),
+        products,
         (System.nanoTime() - start) / 1_000_000);
   }
 
@@ -154,39 +156,45 @@ public final class FeatureSchema {
     }
   }
 
-  private static void resetCashPoint(Connection connection) throws Exception {
-    try (Statement currentStatement = connection.createStatement()) {
-      try (ResultSet currentRows =
-          currentStatement.executeQuery("SELECT 1 FROM feature_state WHERE k='cash_reset_v1'")) {
-        if (currentRows.next()) {
+  private static void resetCashPoint(Connection connection) throws SQLException {
+    try (var statement = connection.createStatement()) {
+      try (var marker = statement.executeQuery("SELECT 1 FROM feature_state WHERE k='cash_reset_v1'")) {
+        if (marker.next()) {
           return;
         }
       }
-
-      currentStatement.executeUpdate(
-          "INSERT OR IGNORE INTO cash_point_reset(account_id, old_point) SELECT id, cash_point FROM"
-              + " account WHERE cash_point <> 0");
-      int executeUpdate =
-          currentStatement.executeUpdate("UPDATE account SET cash_point = 0 WHERE cash_point <> 0");
-      currentStatement.executeUpdate(
-          "INSERT OR REPLACE INTO feature_state(k,v) VALUES('cash_reset_v1','done')");
-      if (executeUpdate > 0) {
-        log.info(
-            "[feature] \u70b9\u5238\u9996\u6b21\u91cd\u7f6e\u4e3a 0\uff1a{}"
-                + " \u4e2a\u8d26\u53f7\uff08\u65e7\u503c\u5df2\u7559\u6863\uff09",
-            executeUpdate);
+      statement.executeUpdate("""
+          INSERT OR IGNORE INTO cash_point_reset(account_id,old_point)
+          SELECT id,cash_point FROM account WHERE cash_point<>0
+          """);
+      // An ignored archive row must never be followed by clearing the only copy of its value.
+      try (var missing = statement.executeQuery("""
+          SELECT 1 FROM account a WHERE a.cash_point<>0 AND NOT EXISTS
+              (SELECT 1 FROM cash_point_reset r WHERE r.account_id=a.id) LIMIT 1
+          """)) {
+        if (missing.next()) {
+          throw new SQLException("Missing initial cash-point archive");
+        }
+      }
+      int cleared = statement.executeUpdate("UPDATE account SET cash_point=0 WHERE cash_point<>0");
+      int saved = statement.executeUpdate("""
+          INSERT INTO feature_state(k,v)
+          SELECT 'cash_reset_v1','done' WHERE NOT EXISTS(SELECT 1 FROM account WHERE cash_point<>0)
+          """);
+      if (saved != 1) {
+        throw new SQLException("Initial cash-point reset or completion marker was not saved");
+      }
+      if (cleared > 0) {
+        log.info("[feature] 已归档并清除 {} 个初始点券余额", cleared);
       }
     }
   }
 
-  private static int count(Database inputDatabase, String countKey) {
-    try (Connection connection = inputDatabase.open();
-        Statement currentStatement = connection.createStatement();
-        ResultSet currentRows =
-            currentStatement.executeQuery("SELECT count(*) FROM " + countKey); ) {
-      return currentRows.next() ? currentRows.getInt(1) : 0;
-    } catch (Exception currentFailure) {
-      return -1;
+  private static int productCount(Connection connection) throws SQLException {
+    try (var statement = connection.createStatement();
+        var result = statement.executeQuery("SELECT count(*) FROM cash_product")) {
+      result.next();
+      return result.getInt(1);
     }
   }
 }
