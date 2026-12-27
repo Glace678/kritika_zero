@@ -10,6 +10,8 @@ import java.sql.PreparedStatement;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.balance.SoloProgressionPolicy;
 import org.jfzr.balance.StageLedger;
 import org.jfzr.economy.zenith.StageGoldJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
@@ -18,7 +20,7 @@ import org.jfzr.feature.FeatureDb;
 final class StageSettlementClaims {
   static StageSettlementDao.Claim claim(StageSettlementDao owner, long claimId, String claimKey, int claimIndex) {
     try (Connection connection = owner.db.open();
-        Statement statement = connection.createStatement(); ) {
+        Statement statement = connection.createStatement()) {
       statement.execute("PRAGMA busy_timeout=5000");
       statement.execute("BEGIN IMMEDIATE");
 
@@ -28,66 +30,80 @@ final class StageSettlementClaims {
         TransactionRollback.statement(statement, failure);
         throw failure;
       }
-
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Claim stage settlement failed", currentFailure);
     }
   }
 
-  static org.jfzr.balance.SoloBalance.Bonus creditSolo(StageSettlementDao owner,
-      Connection connection, long character, String run, StageSettlementDao.Run stage) throws Exception {
-    org.jfzr.balance.SoloProgressionPolicy.clear(
-        connection, character, run, stage.stageId(), stage.stageLevel());
-    String tier = stage.rank();
-    try (var findSoloRunPerformance =
-        connection.prepareStatement(
-            "SELECT tier FROM solo_run_performance WHERE character_id=? AND run_id=?")) {
-      findSoloRunPerformance.setLong(1, character);
-      findSoloRunPerformance.setString(2, run);
-      try (var rows = findSoloRunPerformance.executeQuery()) {
-        if (rows.next()) {
-          tier = rows.getString(1);
-        }
-      }
-    }
-    boolean first;
-    try (var findSoloClearIncome =
-        connection.prepareStatement(
-            "SELECT 1 FROM solo_clear_income WHERE character_id=? AND stage_id=? LIMIT 1")) {
-      findSoloClearIncome.setLong(1, character);
-      findSoloClearIncome.setString(2, stage.stageId());
-      try (var currentRows = findSoloClearIncome.executeQuery()) {
-        first = !currentRows.next();
-      }
-    }
+  static SoloBalance.Bonus creditSolo(StageSettlementDao owner, Connection db,
+      long role, String run, StageSettlementDao.Run stage) throws Exception {
+    SoloProgressionPolicy.clear(db, role, run, stage.stageId(), stage.stageLevel());
+    String tier = soloTier(db, role, run, stage.rank());
+    boolean first = firstSoloClear(db, role, stage.stageId());
     var bonus = owner.db.solo().bonus(tier, stage.stageLevel(), first);
-    try (var insertSoloClearIncome =
-        connection.prepareStatement(
-            "INSERT INTO solo_clear_income(character_id,run_id,stage_id,tier,first_clear,gold,cash,bound) VALUES(?,?,?,?,?,?,?,?)")) {
-      insertSoloClearIncome.setLong(1, character);
-      insertSoloClearIncome.setString(2, run);
-      insertSoloClearIncome.setString(3, stage.stageId());
-      insertSoloClearIncome.setString(4, tier);
-      insertSoloClearIncome.setInt(5, first ? 1 : 0);
-      insertSoloClearIncome.setInt(6, bonus.gold());
-      insertSoloClearIncome.setInt(7, bonus.cash());
-      insertSoloClearIncome.setInt(8, bonus.bound());
-      insertSoloClearIncome.executeUpdate();
-    }
-    try (var updateAccount =
-        connection.prepareStatement(
-            "UPDATE account SET cash_point=cash_point+?,bound_cash_point=bound_cash_point+? WHERE id=(SELECT account_id FROM game_character WHERE id=?) AND cash_point<=2147483647-? AND bound_cash_point<=2147483647-?")) {
-      updateAccount.setInt(1, bonus.cash());
-      updateAccount.setInt(2, bonus.bound());
-      updateAccount.setLong(3, character);
-      updateAccount.setInt(4, bonus.cash());
-      updateAccount.setInt(5, bonus.bound());
-      if (updateAccount.executeUpdate() != 1) {
-        throw new IllegalStateException(
-            "No settlement wallet owner or native balance range exceeded");
+    recordSoloIncome(db, role, run, stage.stageId(), tier, first, bonus);
+    creditSoloWallet(db, role, bonus);
+    return bonus;
+  }
+
+  private static String soloTier(Connection db, long role, String run, String fallback) throws SQLException {
+    String sql = "SELECT tier FROM solo_run_performance WHERE character_id=? AND run_id=?";
+    try (var query = db.prepareStatement(sql)) {
+      query.setLong(1, role);
+      query.setString(2, run);
+      try (var result = query.executeQuery()) {
+        return result.next() ? result.getString(1) : fallback;
       }
     }
-    return bonus;
+  }
+
+  private static boolean firstSoloClear(Connection db, long role, String stage) throws SQLException {
+    String sql = "SELECT 1 FROM solo_clear_income WHERE character_id=? AND stage_id=? LIMIT 1";
+    try (var query = db.prepareStatement(sql)) {
+      query.setLong(1, role);
+      query.setString(2, stage);
+      try (var result = query.executeQuery()) {
+        return !result.next();
+      }
+    }
+  }
+
+  private static void recordSoloIncome(Connection db, long role, String run, String stage, String tier,
+      boolean first, SoloBalance.Bonus bonus) throws SQLException {
+    String sql = """
+        INSERT INTO solo_clear_income(character_id,run_id,stage_id,tier,first_clear,gold,cash,bound)
+        VALUES(?,?,?,?,?,?,?,?)
+        """;
+    try (var income = db.prepareStatement(sql)) {
+      income.setLong(1, role);
+      income.setString(2, run);
+      income.setString(3, stage);
+      income.setString(4, tier);
+      income.setInt(5, first ? 1 : 0);
+      income.setInt(6, bonus.gold());
+      income.setInt(7, bonus.cash());
+      income.setInt(8, bonus.bound());
+      requireWrite(income, "solo clear receipt");
+    }
+  }
+
+  private static void creditSoloWallet(Connection db, long role, SoloBalance.Bonus bonus)
+      throws SQLException {
+    String sql = """
+        UPDATE account SET cash_point=cash_point+?,bound_cash_point=bound_cash_point+?
+        WHERE id=(SELECT account_id FROM game_character WHERE id=?)
+          AND cash_point<=2147483647-? AND bound_cash_point<=2147483647-?
+        """;
+    try (var wallet = db.prepareStatement(sql)) {
+      wallet.setInt(1, bonus.cash());
+      wallet.setInt(2, bonus.bound());
+      wallet.setLong(3, role);
+      wallet.setInt(4, bonus.cash());
+      wallet.setInt(5, bonus.bound());
+      if (wallet.executeUpdate() != 1) {
+        throw new IllegalStateException("No settlement wallet owner or native balance range exceeded");
+      }
+    }
   }
 
   static StageSettlementDao.Claim settleCardClaim(StageSettlementDao owner,
@@ -209,9 +225,8 @@ final class StageSettlementClaims {
       StageSettlementDao.Run currentRun,
       long currentGold,
       List<FeatureDb.InventoryChange> entries,
-      long identifier)
+      long cardGold)
       throws Exception {
-    long cardGold = identifier;
     var walletBefore = StageLedger.wallet(connection, claimId);
     var xpBefore = CharacterProgressionDao.state(connection, claimId);
     var spec = StageLedger.read(connection, currentRun.stageId(), currentRun.difficulty());
@@ -223,14 +238,14 @@ final class StageSettlementClaims {
     var extra =
         owner.db.solo().enabled()
             ? creditSolo(owner, connection, claimId, claimKey, currentRun)
-            : new org.jfzr.balance.SoloBalance.Bonus(0, 0, 0);
-    identifier = Math.addExact(identifier, Math.addExact(spec.netGold(), extra.gold()));
-    long addExact = Math.addExact(currentGold, identifier);
-    if (addExact > Integer.MAX_VALUE) {
+            : new SoloBalance.Bonus(0, 0, 0);
+    long creditedGold = Math.addExact(cardGold, Math.addExact(spec.netGold(), extra.gold()));
+    long newGold = Math.addExact(currentGold, creditedGold);
+    if (newGold > Integer.MAX_VALUE) {
       throw new IllegalStateException("Settlement exceeds native gold range");
     }
 
-    persistCardGoldAndSelection(connection, claimId, claimKey, claimIndex, addExact);
+    persistCardGoldAndSelection(connection, claimId, claimKey, claimIndex, newGold);
     StageSettlementDao.Run localRun = StageSettlementHistory.load(connection, claimId, claimKey);
     long localGold = RewardInputs.gold(connection, claimId, "Unknown settlement character");
     long bridge = StageSettlementPreparation.readSoloXpBridge(connection, claimId, claimKey);
@@ -247,9 +262,9 @@ final class StageSettlementClaims {
         extra.cash(),
         extra.bound(),
         bridge);
-    if (owner.db.solo().enabled() && UnifiedGameLedgerRepository.enabled() && identifier > 0) {
+    if (owner.db.solo().enabled() && UnifiedGameLedgerRepository.enabled() && creditedGold > 0) {
       StageGoldJournal.record(
-          connection, claimId, claimKey, walletBefore.gold(), walletAfter.gold(), identifier);
+          connection, claimId, claimKey, walletBefore.gold(), walletAfter.gold(), creditedGold);
     }
     var xpAfter = CharacterProgressionDao.state(connection, claimId);
     var xp =
@@ -261,11 +276,11 @@ final class StageSettlementClaims {
   }
 
   static void persistCardGoldAndSelection(
-      Connection connection, long claimId, String claimKey, int claimIndex, long addExact)
+      Connection connection, long claimId, String claimKey, int claimIndex, long newGold)
       throws Exception {
     try (PreparedStatement updateGameCharacter =
         connection.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
-      updateGameCharacter.setLong(1, addExact);
+      updateGameCharacter.setLong(1, newGold);
       updateGameCharacter.setLong(2, claimId);
       if (updateGameCharacter.executeUpdate() != 1) {
         throw new IllegalStateException("Settlement character disappeared");

@@ -109,6 +109,10 @@ public final class Phase18RewardTransfersParity {
     if (mode == null) {
       return;
     }
+    if (mode.startsWith("solo-")) {
+      soloReceipts(db, cards, mode);
+      return;
+    }
     String row = " WHERE character_id=1 AND run_id='run_cat_xml' AND card_index=0 AND reward_index=0";
     sql(db, "CREATE TABLE equipment_instance_status(instance_id,kind,status_key,value,source,"
             + "PRIMARY KEY(instance_id,kind,status_key))",
@@ -149,6 +153,72 @@ public final class Phase18RewardTransfersParity {
         + " ON s.instance_id=i.id WHERE i.character_id=1 AND s.status_key='owned-bonus' AND value=2.5") == 1,
         "committed card points at the wrong instance status");
     System.out.println("CARD_RETRY " + mode + " 0/1/1/1 grade=HIGH stat=2.5");
+  }
+
+  private static void soloReceipts(Database stock, StageSettlementDao vanilla, String mode) throws Exception {
+    sql(stock, "UPDATE StageInfo SET Level=1 WHERE Id='StCatGold'",
+        "INSERT INTO ItemInfo VALUES(3,'Event_Bind_EnhanceStone','HIGH',1,'MISC',99,0,0)",
+        "CREATE TABLE solo_clear_income(character_id,run_id,stage_id,tier,first_clear,gold,cash,bound,"
+            + "PRIMARY KEY(character_id,run_id))",
+        "CREATE TABLE solo_run_performance(character_id,run_id,tier,PRIMARY KEY(character_id,run_id))",
+        "INSERT INTO solo_run_performance VALUES(1,'solo-one','SSS')");
+    for (String run : List.of("solo-one", "solo-two")) {
+      var board = vanilla.prepare(1, run, "StCatGold", "NORMAL", "SS", 2);
+      check(board.cards().getFirst().rewards().getFirst().gold() == 25, "unaltered stored card");
+    }
+    var policy = new org.jfzr.balance.SoloBalance(true, 4, 2, 3, 2, 150, 0);
+    try (var db = new Database(stock.file().toString(), policy)) {
+      var claims = new StageSettlementDao(db, new java.util.Random(7));
+      if (!mode.equals("solo-normal")) {
+        refuseSoloWrite(db, claims, mode);
+      }
+      check(claims.claim(1, "solo-one", 0).ok(), "first solo claim");
+      check(claims.claim(1, "solo-one", 0).replay(), "first solo replay");
+      String first = soloState(db);
+      check(first.equals("155/40/20/1/1/2"), "first clear: " + first);
+      check(claims.claim(1, "solo-two", 0).ok(), "next solo claim");
+      check(claims.claim(1, "solo-two", 0).replay(), "next solo replay");
+      String total = soloState(db);
+      check(total.equals("192/56/28/2/1/4"), "repeat stage: " + total);
+      check(scalar(db, "SELECT count(*) FROM solo_clear_income WHERE tier='SSS' AND first_clear=1"
+          + " AND gold=30 AND cash=40 AND bound=20") == 1, "first observed performance");
+      check(scalar(db, "SELECT count(*) FROM solo_clear_income WHERE tier='SS' AND first_clear=0"
+          + " AND gold=12 AND cash=16 AND bound=8") == 1, "stored rank fallback");
+      System.out.println("SOLO_RETRY " + mode + " first=" + first + " repeated-stage=" + total);
+    }
+  }
+
+  private static void refuseSoloWrite(Database db, StageSettlementDao claims, String mode) throws Exception {
+    String table = switch (mode) {
+      case "solo-income" -> "INSERT ON solo_clear_income";
+      case "solo-account" -> "UPDATE OF cash_point ON account";
+      default -> throw new IllegalArgumentException(mode);
+    };
+    sql(db, "CREATE TRIGGER refused_solo BEFORE " + table + " BEGIN SELECT RAISE(IGNORE); END");
+    boolean refused = false;
+    try {
+      claims.claim(1, "solo-one", 0);
+    } catch (IllegalStateException failure) {
+      String reason = mode.equals("solo-income") ? "Missing settlement solo clear receipt" : "wallet owner";
+      refused = failure.getCause() != null && failure.getCause().getMessage().contains(reason);
+    }
+    String state = soloState(db);
+    System.out.println("SOLO_FAULT " + mode + " refused=" + refused + " state=" + state);
+    check(refused && state.equals("100/0/0/0/0/0"), "partial or lost solo reward: " + state);
+    check(scalar(db, "SELECT count(*) FROM stage_settlement_run WHERE chosen_index IS NOT NULL") == 0,
+        "a refused solo receipt marked a board as claimed");
+    sql(db, "DROP TRIGGER refused_solo");
+  }
+
+  private static String soloState(Database db) throws Exception {
+    long gold = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    long cash = scalar(db, "SELECT cash_point FROM account WHERE id=1");
+    long bound = scalar(db, "SELECT bound_cash_point FROM account WHERE id=1");
+    long rows = scalar(db, "SELECT count(*) FROM solo_clear_income WHERE character_id=1");
+    long first = scalar(db, "SELECT coalesce(sum(first_clear),0) FROM solo_clear_income WHERE character_id=1");
+    long stones = scalar(db, "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+        + " WHERE character_id=1 AND item_id='Event_Bind_EnhanceStone'");
+    return gold + "/" + cash + "/" + bound + "/" + rows + "/" + first + "/" + stones;
   }
 
   private static String cardStoreFrame(Database db, String row) throws Exception {
