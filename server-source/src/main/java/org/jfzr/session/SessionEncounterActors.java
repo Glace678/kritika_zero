@@ -65,9 +65,13 @@ final class SessionEncounterActors {
   }
 
   List<Integer> takeExperienceDeaths() {
-    List entries = List.copyOf(this.experienceDeaths);
-    this.experienceDeaths.clear();
-    return entries;
+    return drain(experienceDeaths);
+  }
+
+  private static <T> List<T> drain(List<T> queued) {
+    var batch = List.copyOf(queued);
+    queued.clear();
+    return batch;
   }
 
   void retryExperienceDeath(int defeatedSerial) {
@@ -85,18 +89,16 @@ final class SessionEncounterActors {
   }
 
   void lootPosition(int actorSerial, float[] coordinates) {
-    this.lootPositions.put(actorSerial, (float[]) coordinates.clone());
+    this.lootPositions.put(actorSerial, coordinates.clone());
   }
 
   float[] lootPosition(int actorSerial) {
     float[] storedPosition = this.lootPositions.get(actorSerial);
-    return storedPosition == null ? null : (float[]) storedPosition.clone();
+    return storedPosition == null ? null : storedPosition.clone();
   }
 
   List<Integer> takeLootDeaths() {
-    List entries = List.copyOf(this.lootDeaths);
-    this.lootDeaths.clear();
-    return entries;
+    return drain(lootDeaths);
   }
 
   void questNpc(int npcSerial, String npcId) {
@@ -135,24 +137,21 @@ final class SessionEncounterActors {
   }
 
   void noteQuestDeath(int defeatedSerial) {
-    String npcId = this.questNpcs.get(defeatedSerial);
-    if (npcId != null && this.questDeadSerials.add(defeatedSerial)) {
-      if (!isTrialMentor(defeatedSerial)
-          && org.jfzr.protocol.NpcClassifier.kindOf(npcId)
-              == org.jfzr.protocol.NpcClassifier.Kind.HOSTILE) {
-        stageRoom.metrics().kill(System.nanoTime());
-      }
-
-      this.questDeaths.add(npcId);
-      this.lootDeaths.add(defeatedSerial);
-      this.experienceDeaths.add(defeatedSerial);
+    String npcId = questNpcs.get(defeatedSerial);
+    if (npcId == null || !questDeadSerials.add(defeatedSerial)) {
+      return;
     }
+    if (!isTrialMentor(defeatedSerial) && org.jfzr.protocol.NpcClassifier.kindOf(npcId)
+        == org.jfzr.protocol.NpcClassifier.Kind.HOSTILE) {
+      stageRoom.metrics().kill(System.nanoTime());
+    }
+    questDeaths.add(npcId);
+    lootDeaths.add(defeatedSerial);
+    experienceDeaths.add(defeatedSerial);
   }
 
   List<String> takeQuestDeaths() {
-    List entries = List.copyOf(this.questDeaths);
-    this.questDeaths.clear();
-    return entries;
+    return drain(questDeaths);
   }
 
   void resetQuestActors() {

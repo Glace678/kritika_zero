@@ -99,6 +99,13 @@ final class SessionDungeonProgress {
     this.stageLicenseWires = Map.copyOf(lookup);
   }
 
+  void beginVillageTravel(String stage, String sector) {
+    actors.resetQuestActors();
+    currentStage = stage;
+    combatSector = sector;
+    combatBossSector = false;
+  }
+
   void currentStage(String inputCurrentStage) {
     if (!Objects.equals(this.currentStage, inputCurrentStage)) {
       actors.resetQuestActors();

@@ -6,13 +6,11 @@
 
 package org.jfzr.session;
 
-
 /**
  * State associated with one channel and its current character. Actor serials are room-scoped;
  * do not use them as persistent character IDs. Changing character detaches the old room. Positions
  * are copied at both boundaries so one actor cannot mutate an earlier observation in place.
  */
-
 import io.netty.channel.Channel;
 import java.time.Instant;
 import java.util.List;
@@ -151,6 +149,9 @@ public final class Session {
   // Dungeon run, stage license, wave acknowledgement, door and loading state.
   public boolean nextStageEntry() { return dungeon.nextStageEntry(); }
   public void nextStageEntry(boolean inputNextStageEntry) { dungeon.nextStageEntry(inputNextStageEntry); }
+  public void beginVillageTravel(String stage, String sector) {
+    dungeon.beginVillageTravel(stage, sector);
+  }
   public String currentStage() { return dungeon.currentStage(); }
   public int dungeonDifficulty() { return dungeon.dungeonDifficulty(); }
   public void dungeonDifficulty(int inputDungeonDifficulty) { dungeon.dungeonDifficulty(inputDungeonDifficulty); }

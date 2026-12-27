@@ -232,57 +232,44 @@ final class StageSectorProgress {
     if (!before.bossDead()) {
       log.info("[combat] ★★★【领主区】等待终结 BOSS 死亡后结算（小怪剩余={} 不参与领主区判定）", livingCount);
       return false;
-    } else if (before.done()) {
+    }
+    if (before.done()) {
       log.info("[combat] ★★★领主区终结 BOSS 已死亡 ⇒ 结算已下发过（防重）");
       return false;
-    } else {
-      room.settlement.publish();
-      log.info(
-          "[combat] ★★★领主区终结 BOSS serial={} 已死亡（小怪剩余={}，不参与判定） ⇒ 【结算流程】下发官方结算序列",
-          before.bossSerial(),
-          livingCount);
-      return true;
     }
+    room.settlement.publish();
+    log.info(
+        "[combat] ★★★领主区终结 BOSS serial={} 已死亡（小怪剩余={}，不参与判定） ⇒ 【结算流程】下发官方结算序列",
+        before.bossSerial(), livingCount);
+    return true;
   }
 
-  boolean checkOrdinarySectorClear(
-      Session clientSession,
-      String reason,
-      String currentSectorOf,
-      int livingCount,
-      int currentNumber,
-      int number,
-      int classifiedCount) {
-    if (cleared) {
+  boolean checkOrdinarySectorClear(Session session, String reason, String sector, int livingCount,
+      int clearThreshold, int knownNpcCount, int classifiedCount) {
+    if (cleared || knownNpcCount <= 0) {
       return false;
-    } else if (number <= 0) {
-      return false;
-    } else if (classifiedCount <= 0) {
-      log.info("[combat] 清图进度[{}]：已知NPC={} 但尚未分类任何怪（分类表未就绪）⇒ 暂不判清", reason, number);
-      return false;
-    } else if (livingCount > currentNumber) {
-      return false;
-    } else {
-      if (clientSession != null && clientSession.combatSector() != null) {
-        String stageName =
-            (clientSession.currentStage() == null ? "" : clientSession.currentStage())
-                + "/"
-                + clientSession.combatSector();
-        clientSession.clearedSectors().add(stageName);
-        log.info(
-            "[combat] ★记录已清扇区：{}（本局已清 {} 个）",
-            clientSession.combatSector(),
-            clientSession.clearedSectors().size());
-      }
-
-      cleared = true;
-      log.info(
-          "[combat] ★★★区域清空{}：存活={} ≤ 门槛={} ⇒ 下发 0x3D5E SectorClear + 0x43D1 EnableWarpGate（开门）",
-          new Object[] {
-            currentSectorOf == null ? "" : " " + currentSectorOf, livingCount, currentNumber
-          });
-      return true;
     }
+    if (classifiedCount <= 0) {
+      log.info("[combat] 清图进度[{}]：已知NPC={} 但尚未分类任何怪（分类表未就绪）⇒ 暂不判清", reason, knownNpcCount);
+      return false;
+    }
+    if (livingCount > clearThreshold) {
+      return false;
+    }
+    rememberClearedSector(session);
+    cleared = true;
+    log.info("[combat] ★★★区域清空{}：存活={} ≤ 门槛={} ⇒ 下发 0x3D5E SectorClear + 0x43D1 EnableWarpGate（开门）",
+        sector == null ? "" : " " + sector, livingCount, clearThreshold);
+    return true;
+  }
+
+  private static void rememberClearedSector(Session session) {
+    if (session == null || session.combatSector() == null) {
+      return;
+    }
+    String stage = session.currentStage() == null ? "" : session.currentStage();
+    session.clearedSectors().add(stage + "/" + session.combatSector());
+    log.info("[combat] ★记录已清扇区：{}（本局已清 {} 个）", session.combatSector(), session.clearedSectors().size());
   }
 
   void resetSectorClear() {

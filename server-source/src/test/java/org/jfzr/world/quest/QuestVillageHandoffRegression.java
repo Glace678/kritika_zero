@@ -37,6 +37,14 @@ public final class QuestVillageHandoffRegression {
   private QuestVillageHandoffRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && args[0].equals("--visit-ledger")) {
+      verifyVillageWrite(args[1], java.nio.file.Path.of(args[2]));
+      return;
+    }
+    if (args.length == 2 && args[0].equals("--travel-after-commit")) {
+      verifyTravelAfterCommit(args[1]);
+      return;
+    }
     configure(args);
 
     Reward receipt;
@@ -55,6 +63,132 @@ public final class QuestVillageHandoffRegression {
       reconnect(game, receipt);
     }
     System.out.println("PASS original town handoff reward and persistent NPC quest frames");
+  }
+
+  private static void verifyVillageWrite(String mode, java.nio.file.Path target) throws Exception {
+    need(!java.nio.file.Files.exists(target), "use a new private SQLite database");
+    try (var db = new org.jfzr.data.Database(target.toString());
+        var conn = db.open();
+        var sql = conn.createStatement()) {
+      sql.execute("""
+          CREATE TABLE character_progress(character_id INTEGER PRIMARY KEY, enter_count INTEGER DEFAULT 0,
+            current_village TEXT, tutorial_done INTEGER DEFAULT 0, tutorial_end_at TEXT, last_enter_at TEXT,
+            first_enter_at TEXT DEFAULT CURRENT_TIMESTAMP, tutorial_stage TEXT, pending_guides TEXT)
+          """);
+      var progress = new org.jfzr.data.dao.CharacterProgressDao(db);
+      if (mode.equals("history")) {
+        verifyExistingVillageRecords(progress, sql);
+        return;
+      }
+      progress.upsert(1, "StartingTown", "Tutorial", false);
+      sql.execute("UPDATE character_progress SET enter_count=3 WHERE character_id=1");
+      String stop = switch (mode) {
+        case "abort" -> "RAISE(ABORT,'test write unavailable')";
+        case "ignore" -> "RAISE(IGNORE)";
+        default -> throw new IllegalArgumentException(mode);
+      };
+      sql.execute("CREATE TRIGGER paused BEFORE UPDATE OF tutorial_done ON character_progress "
+          + "WHEN NEW.character_id=1 AND NEW.tutorial_done=1 BEGIN SELECT " + stop + "; END");
+      boolean refused = false;
+      try {
+        progress.recordVillageEnter(1, "RequestedTown");
+      } catch (IllegalStateException expected) {
+        refused = true;
+      }
+      var before = progress.find(1);
+      System.out.printf("VILLAGE_FAILED_WRITE %s refused=%s count=%d village=%s tutorial=%s%n",
+          mode, refused, before.enterCount(), before.currentVillage(), before.tutorialDone());
+      need(refused && before.enterCount() == 3 && before.currentVillage().equals("StartingTown")
+          && !before.tutorialDone(), "partial or silently acknowledged village visit");
+      sql.execute("DROP TRIGGER paused");
+      progress.recordVillageEnter(1, "RequestedTown");
+      var after = progress.find(1);
+      need(after.enterCount() == 4 && after.tutorialDone() && after.tutorialEndAt() != null
+          && after.currentVillage().equals("RequestedTown"), "retry must commit exactly one visit");
+      System.out.println("VILLAGE_RETRY count=4 tutorial=true");
+    }
+  }
+
+  private static void verifyExistingVillageRecords(org.jfzr.data.dao.CharacterProgressDao progress,
+      java.sql.Statement sql) throws Exception {
+    progress.recordVillageEnter(1, " ");
+    var first = progress.find(1);
+    need(first.enterCount() == 1 && first.tutorialDone() && first.tutorialEndAt() != null
+        && first.currentVillage().equals("Ep01Village01"), "first default village");
+    progress.recordVillageEnter(1, "NextTown");
+    var next = progress.find(1);
+    need(next.enterCount() == 2 && next.tutorialEndAt().equals(first.tutorialEndAt()), "ordinary second visit");
+    for (int state = 0; state < 4; state++) {
+      int id = state + 2;
+      boolean done = (state & 1) != 0;
+      String end = (state & 2) != 0 ? "'2001-01-01'" : "NULL";
+      sql.execute("INSERT INTO character_progress(character_id,enter_count,tutorial_done,tutorial_end_at) "
+          + "VALUES (" + id + ",7," + (done ? 1 : 0) + "," + end + ")");
+      progress.recordVillageEnter(id, "NextTown");
+      var saved = progress.find(id);
+      need(saved.enterCount() == 8 && saved.tutorialDone() == (done || state == 0),
+          "keep tutorial state " + state);
+      need(switch (state) {
+        case 0 -> saved.tutorialEndAt() != null;
+        case 1 -> saved.tutorialEndAt() == null;
+        default -> "2001-01-01".equals(saved.tutorialEndAt());
+      }, "keep historical end time " + state);
+    }
+    System.out.println("VILLAGE_HISTORY normal=2 preexisting_states=4");
+  }
+
+  private static void verifyTravelAfterCommit(String databasePath) throws Exception {
+    var path = java.nio.file.Path.of(databasePath).toRealPath();
+    need(path.equals(java.nio.file.Path.of("").toRealPath().resolve("empty-static-travel.db")),
+        "only the prepared private static projection");
+    System.setProperty("jfzr.db.path", path.toString());
+    try (var game = openInitial();
+        var conn = game.database().open();
+        var sql = conn.createStatement()) {
+      try (var counts = sql.executeQuery("SELECT COUNT(*) FROM game_character")) {
+        need(counts.next() && counts.getInt(1) == 0, "new projection must contain no roles");
+      }
+      long id = installRole(game);
+      var channel = new EmbeddedChannel();
+      try {
+        var actor = bind(game, channel);
+        var village = game.stageLicenses().refresh(id).stream().map(license -> license.stageId())
+            .filter(key -> !key.equals(actor.currentStage()))
+            .filter(key -> "VILLAGE".equals(game.stageLicenses().stageByHash(
+                org.jfzr.protocol.ItemHash.of(key)).type())).findFirst().orElseThrow();
+        var oldStage = actor.currentStage();
+        game.progress().upsert(id, oldStage, "Tutorial", false);
+        sql.execute("UPDATE character_progress SET enter_count=3,tutorial_done=0,tutorial_end_at=NULL WHERE character_id=" + id);
+        actor.questNpc(73001, "HobGoblinWorker");
+        var oldRoom = actor.stageRoom();
+        var request = new Packet(59232, RoleListBuilder.wstr(village));
+        sql.execute("CREATE TRIGGER unavailable_visit BEFORE UPDATE OF tutorial_done ON character_progress "
+            + "WHEN NEW.character_id=" + id + " BEGIN SELECT RAISE(ABORT,'owned test write unavailable'); END");
+        boolean failed = false;
+        try {
+          org.jfzr.game.TownTravelSync.onPacket(game, actor, request);
+        } catch (IllegalStateException expected) {
+          failed = true;
+        }
+        var still = game.progress().find(id);
+        System.out.printf("VILLAGE_ROUTE failure=%s sameRoom=%s from=%s actual=%s count=%d%n",
+            failed, oldRoom == actor.stageRoom(), oldStage, actor.currentStage(), still.enterCount());
+        need(failed && oldRoom == actor.stageRoom() && oldStage.equals(actor.currentStage())
+            && actor.hasQuestNpc("HobGoblinWorker") && still.enterCount() == 3 && drain(channel).isEmpty(),
+            "uncommitted travel detached the room or acknowledged");
+        sql.execute("DROP TRIGGER unavailable_visit");
+        need(org.jfzr.game.TownTravelSync.onPacket(game, actor, request), "normal town operation");
+        var saved = game.progress().find(id);
+        var output = drain(channel).stream().map(Packet::opcode).toList();
+        need(saved.enterCount() == 4 && saved.tutorialDone() && saved.currentVillage().equals(village)
+            && village.equals(actor.currentStage()) && actor.stageRoom() != oldRoom
+            && !actor.hasQuestNpc("HobGoblinWorker") && output.equals(List.of(58399, 18557)),
+            "retry not coherent");
+        System.out.println("VILLAGE_ROUTE retry=true count=4 response=58399,18557");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
   }
 
   private static void assureRules(GameContext game) {

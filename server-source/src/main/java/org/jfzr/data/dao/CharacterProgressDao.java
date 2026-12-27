@@ -69,58 +69,44 @@ public final class CharacterProgressDao {
     }
   }
 
-  public void touchVillageOnExit(
-      long touchVillageOnExitId, String touchVillageOnExitKey, boolean enabled) {
-    if (touchVillageOnExitId > 0L) {
-      try (Connection connection = this.db.open()) {
-        if (enabled && touchVillageOnExitKey != null && !touchVillageOnExitKey.isBlank()) {
-          try (PreparedStatement updateCharacterProgress =
-              connection.prepareStatement(
-                  "UPDATE character_progress SET current_village=? WHERE character_id=?")) {
-            updateCharacterProgress.setString(1, touchVillageOnExitKey);
-            updateCharacterProgress.setLong(2, touchVillageOnExitId);
-            updateCharacterProgress.executeUpdate();
-          }
-        }
-      } catch (Exception failure) {
-        log.warn("[progress] \u9000\u51fa\u5199\u57ce\u9547\u5931\u8d25: {}", failure.getMessage());
-      }
+  public void touchVillageOnExit(long characterId, String village, boolean enabled) {
+    if (!enabled || characterId <= 0 || village == null || village.isBlank()) {
+      return;
+    }
+    try (var connection = db.open();
+        var update = connection.prepareStatement(
+            "UPDATE character_progress SET current_village=? WHERE character_id=?")) {
+      update.setString(1, village);
+      update.setLong(2, characterId);
+      update.executeUpdate();
+    } catch (Exception failure) {
+      log.warn("[progress] 退出写城镇失败: {}", characterId, failure);
     }
   }
 
-  public void recordVillageEnter(long recordVillageEnterId, String recordVillageEnterKey) {
-    try (Connection connection = this.db.open();
-        PreparedStatement insertCharacterProgress =
-            connection.prepareStatement(
-                "INSERT INTO character_progress(character_id, enter_count, current_village,"
-                    + " last_enter_at) VALUES(?, 1, ?, datetime('now')) ON CONFLICT(character_id)"
-                    + " DO UPDATE SET enter_count = character_progress.enter_count + 1,"
-                    + " current_village = excluded.current_village, last_enter_at ="
-                    + " excluded.last_enter_at"); ) {
-      insertCharacterProgress.setLong(1, recordVillageEnterId);
-      insertCharacterProgress.setString(
-          2,
-          recordVillageEnterKey != null && !recordVillageEnterKey.isBlank()
-              ? recordVillageEnterKey
-              : "Ep01Village01");
-      insertCharacterProgress.executeUpdate();
-
-      try (PreparedStatement updateCharacterProgress =
-          connection.prepareStatement(
-              "UPDATE character_progress SET tutorial_done=1, tutorial_end_at=datetime('now') WHERE"
-                  + " character_id=? AND tutorial_done=0 AND tutorial_end_at IS NULL")) {
-        updateCharacterProgress.setLong(1, recordVillageEnterId);
-        if (updateCharacterProgress.executeUpdate() > 0) {
-          log.info(
-              "[progress] \u2605\u7b2c\u4e00\u6b21\u8fdb\u5165\u6751\u5e84 \u21d2"
-                  + " \u6559\u7a0b\u5173\u7ed3\u675f\uff08character={} village={}\uff09",
-              recordVillageEnterId,
-              recordVillageEnterKey);
-        }
+  public void recordVillageEnter(long characterId, String village) {
+    // 一次入村同时推进教程和次数；任一写入失败时不能留下半次行程。
+    String visit = """
+        INSERT INTO character_progress
+          (character_id, enter_count, current_village, last_enter_at, tutorial_done, tutorial_end_at)
+        VALUES (?, 1, ?, datetime('now'), 1, datetime('now'))
+        ON CONFLICT(character_id) DO UPDATE SET
+          enter_count = character_progress.enter_count + 1,
+          current_village = excluded.current_village,
+          last_enter_at = excluded.last_enter_at,
+          tutorial_done = CASE WHEN tutorial_done=0 AND tutorial_end_at IS NULL
+                               THEN 1 ELSE tutorial_done END,
+          tutorial_end_at = CASE WHEN tutorial_done=0 AND tutorial_end_at IS NULL
+                                 THEN excluded.tutorial_end_at ELSE tutorial_end_at END
+        """;
+    try (var connection = db.open(); var update = connection.prepareStatement(visit)) {
+      update.setLong(1, characterId);
+      update.setString(2, village == null || village.isBlank() ? "Ep01Village01" : village);
+      if (update.executeUpdate() != 1) {
+        throw new IllegalStateException("Village visit not recorded: " + characterId);
       }
-    } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u8bb0\u5f55\u8fdb\u6751\u5931\u8d25: " + recordVillageEnterId, failure);
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException("记录进村失败: " + characterId, failure);
     }
   }
 

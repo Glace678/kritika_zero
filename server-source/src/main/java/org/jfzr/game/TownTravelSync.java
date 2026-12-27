@@ -6,7 +6,6 @@
 package org.jfzr.game;
 
 import org.jfzr.data.dao.CharacterDao;
-import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
@@ -20,72 +19,64 @@ public final class TownTravelSync {
   private TownTravelSync() {}
 
   public static boolean onPacket(GameContext gameContext, Session clientSession, Packet packet) {
-    if (packet.opcode() != 60968 && packet.opcode() != 59232) {
+    int opcode = packet.opcode();
+    if (opcode != 60968 && opcode != 59232) {
       return false;
-    } else {
-      String text;
-      try {
-        PacketReader packetReader = new PacketReader(packet.body());
-        String string = QuestCodec.readString(packetReader);
-        if (packetReader.remaining() != 0 && packetReader.remaining() != 3) {
-          throw new IllegalArgumentException("Unexpected town request tail");
-        }
-
-        if (packet.opcode() == 60968) {
-          StageInfoDao.Destination destination =
-              gameContext
-                  .stageInfos()
-                  .destination(clientSession.currentStage(), clientSession.combatSector(), string);
-          text = destination == null ? null : destination.stageId();
-        } else {
-          text = string;
-        }
-      } catch (RuntimeException runtimeException) {
-        fail(
-            gameContext,
-            clientSession,
-            packet.opcode(),
-            "\u57ce\u9547\u4f20\u9001\u8bf7\u6c42\u65e0\u6548");
-        return true;
-      }
-
-      CharacterDao.Character character =
-          gameContext.characters().findById((long) clientSession.characterId());
-      StageLicenseDao.Stage stage =
-          text == null ? null : gameContext.stageLicenses().stageByHash(ItemHash.of(text));
-      if (character != null
-          && clientSession.villageEntry()
-          && stage != null
-          && "VILLAGE".equals(stage.type())
-          && !gameContext.stageLicenses().refresh(character.id()).stream()
-              .noneMatch(license -> license.stageId().equals(stage.id()))) {
-        String startingSector = gameContext.stageInfos().startingSector(text);
-        resetVillageTravelState(clientSession, text, startingSector);
-        gameContext.progress().recordVillageEnter(character.id(), text);
-        if (packet.opcode() == 59232) {
-          gameContext.sendPacket(
-              clientSession, new Packet(58399, new PacketWriter().u32(0L).toByteArray()));
-        }
-
-        gameContext.sendPacket(clientSession, new Packet(18557, reply(0, text, startingSector)));
-        return true;
-      } else {
-        fail(
-            gameContext,
-            clientSession,
-            packet.opcode(),
-            "\u5c1a\u672a\u89e3\u9501\u8be5\u57ce\u9547"
-                + (stage == null
-                    ? ""
-                    : "\uff0c\u6240\u9700\u7b49\u7ea7\uff1a" + stage.minimumLevel()));
-        return true;
-      }
     }
+    String requested;
+    try {
+      requested = readRequestedVillage(packet);
+    } catch (RuntimeException invalidRequest) {
+      fail(gameContext, clientSession, opcode, "城镇传送请求无效");
+      return true;
+    }
+    String village = resolveVillage(gameContext, clientSession, opcode, requested);
+    var character = gameContext.characters().findById(clientSession.characterId());
+    var stage = village == null ? null : gameContext.stageLicenses().stageByHash(ItemHash.of(village));
+    if (!canTravel(gameContext, clientSession, character, stage)) {
+      String minimum = stage == null ? "" : "，所需等级：" + stage.minimumLevel();
+      fail(gameContext, clientSession, opcode, "尚未解锁该城镇" + minimum);
+      return true;
+    }
+    String sector = gameContext.stageInfos().startingSector(village);
+    // 落盘成功后才离开旧房间；失败时角色仍可在原处重试。
+    gameContext.progress().recordVillageEnter(character.id(), village);
+    resetVillageTravelState(clientSession, village, sector);
+    if (opcode == 59232) {
+      gameContext.sendPacket(clientSession, new Packet(58399, new PacketWriter().u32(0L).toByteArray()));
+    }
+    gameContext.sendPacket(clientSession, new Packet(18557, reply(0, village, sector)));
+    return true;
+  }
+
+  private static String readRequestedVillage(Packet packet) {
+    PacketReader fields = new PacketReader(packet.body());
+    String requested = QuestCodec.readString(fields);
+    if (fields.remaining() != 0 && fields.remaining() != 3) {
+      throw new IllegalArgumentException("Unexpected town request tail");
+    }
+    return requested;
+  }
+
+  private static String resolveVillage(GameContext game, Session session, int opcode, String requested) {
+    if (opcode == 59232) {
+      return requested;
+    }
+    var target = game.stageInfos().destination(session.currentStage(), session.combatSector(), requested);
+    return target == null ? null : target.stageId();
+  }
+
+  private static boolean canTravel(GameContext game, Session session,
+      CharacterDao.Character character, StageLicenseDao.Stage stage) {
+    if (character == null || !session.villageEntry() || stage == null || !"VILLAGE".equals(stage.type())) {
+      return false;
+    }
+    return game.stageLicenses().refresh(character.id()).stream()
+        .anyMatch(license -> license.stageId().equals(stage.id()));
   }
 
   private static void resetVillageTravelState(
       Session clientSession, String destinationStage, String startingSector) {
-    clientSession.resetQuestActors();
     clientSession.pendingVillageReturn(null);
     clientSession.dungeonRunId(null);
     clientSession.dungeonRunStartedAtMillis(0L);
@@ -107,9 +98,7 @@ public final class TownTravelSync {
     clientSession.pendingSpawnBodies(null);
     clientSession.pendingReopenGate(null);
     clientSession.changeSectorLoadEndSent(false);
-    clientSession.currentStage(destinationStage);
-    clientSession.combatSector(startingSector);
-    clientSession.combatBossSector(false);
+    clientSession.beginVillageTravel(destinationStage, startingSector);
     clientSession.leaveStageRoom();
   }
 
