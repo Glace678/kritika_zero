@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.Map;
 import java.util.Set;
 import org.jfzr.combat.DamageFormulaEngine;
@@ -300,6 +301,63 @@ public final class Phase4BalanceAndFeatureChecks {
         SoloEndgamePolicy.recordCompletion(
             db, charId, SoloEndgamePolicy.Mode.RAID, "RgRd01", "run-001");
     require(c1 == 1 && c2 == 1, "Solo endgame completion must be idempotent per runId");
+    verifySoloRaidReadFailure(resourceRoot, charId);
+  }
+
+  private static void verifySoloRaidReadFailure(Path resourceRoot, long charId) throws Exception {
+    Path tempDir = Files.createTempDirectory("solo-endgame-sql-error-");
+    Path brokenDbPath = tempDir.resolve("missing-progress.db");
+    String period = SoloEndgamePolicy.currentPeriod(SoloEndgamePolicy.Mode.RAID);
+    try (Database brokenDb =
+        new Database(brokenDbPath.toString(), SoloBalance.from(new java.util.Properties()))) {
+      try (Connection conn = brokenDb.open();
+          var st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE p4_daily_evidence("
+                + "owner INTEGER NOT NULL, event_id TEXT NOT NULL, PRIMARY KEY(owner, event_id))");
+        try (var ps =
+            conn.prepareStatement(
+                "INSERT INTO p4_daily_evidence(owner, event_id) VALUES(?, ?)")) {
+          ps.setLong(1, charId);
+          ps.setString(2, "endgame:RAID:RgRd01:run-001");
+          ps.executeUpdate();
+        }
+      }
+      requireIllegalStateWithSqlCause(
+          () ->
+              SoloEndgamePolicy.usedRuns(
+                  brokenDb, charId, SoloEndgamePolicy.Mode.RAID, "RgRd01", period),
+          "usedRuns must throw IllegalStateException when p4_solo_endgame_progress is missing");
+      requireIllegalStateWithSqlCause(
+          () ->
+              SoloEndgamePolicy.evaluateEntry(
+                  brokenDb, resourceRoot.toString(), charId, SoloEndgamePolicy.Mode.RAID, "RgRd01"),
+          "evaluateEntry must throw IllegalStateException on SQL read failure");
+      requireIllegalStateWithSqlCause(
+          () ->
+              SoloEndgamePolicy.recordCompletion(
+                  brokenDb, charId, SoloEndgamePolicy.Mode.RAID, "RgRd01", "run-001"),
+          "idempotent recordCompletion must throw IllegalStateException on SQL read failure");
+    } finally {
+      for (String name :
+          java.util.List.of(
+              "missing-progress.db-wal", "missing-progress.db-shm",
+              "missing-progress.db-journal", "missing-progress.db")) {
+        Files.deleteIfExists(tempDir.resolve(name));
+      }
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static void requireIllegalStateWithSqlCause(Runnable action, String message) {
+    try {
+      action.run();
+      throw new AssertionError(message);
+    } catch (IllegalStateException expected) {
+      require(
+          expected.getCause() instanceof SQLException,
+          message + " (expected SQLException cause, got " + expected.getCause() + ")");
+    }
   }
 
   private static void verifyNpcScaling(
