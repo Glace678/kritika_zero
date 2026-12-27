@@ -14,7 +14,6 @@ import org.jfzr.protocol.CombatHandler;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.QuestCodec;
-import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -62,66 +61,6 @@ final class GameRolePresentation {
             clientSession.questNpcId(npcSerial))) {
       clientSession.stageRoom().combat().setBossSerial(npcSerial);
     }
-  }
-
-  private byte[] localizeIdentity(Session clientSession, byte[] frameBytes) {
-    if (frameBytes != null && frameBytes.length >= 12) {
-      String currentSessionLocalName = this.sessionLocalName(clientSession);
-      if (currentSessionLocalName == null
-          || currentSessionLocalName.isEmpty()
-          || "\u6d6e\u751f\u5982\u68a6\u5f61".equals(currentSessionLocalName)) {
-        return frameBytes;
-      } else {
-        return indexOfWstr(frameBytes, "\u6d6e\u751f\u5982\u68a6\u5f61") < 0
-            ? frameBytes
-            : RoleListBuilder.replaceAllWStrings(
-                frameBytes, "\u6d6e\u751f\u5982\u68a6\u5f61", currentSessionLocalName);
-      }
-    } else {
-      return frameBytes;
-    }
-  }
-
-  private String sessionLocalName(Session clientSession) {
-    try {
-      int characterId = clientSession.characterId();
-      if (characterId <= 0) {
-        return null;
-      } else {
-        CharacterDao.Character currentCharacter = context.characters().findById((long) characterId);
-        return currentCharacter != null ? currentCharacter.name() : null;
-      }
-    } catch (RuntimeException runtimeException) {
-      return null;
-    }
-  }
-
-  private static int indexOfWstr(byte[] frameBytes, String text) {
-    if (text == null || text.isEmpty()) {
-      return -1;
-    }
-    int encodedLength = text.length() + 1;
-    for (int offset = 0; offset + 2 <= frameBytes.length; offset++) {
-      int lengthField = frameBytes[offset] & 255 | (frameBytes[offset + 1] & 255) << 8;
-      if (lengthField == encodedLength && matchesWstr(frameBytes, offset + 2, text)) {
-        return offset;
-      }
-    }
-    return -1;
-  }
-
-  private static boolean matchesWstr(byte[] frameBytes, int start, String text) {
-    if (start + text.length() * 2 > frameBytes.length) {
-      return false;
-    }
-    for (int index = 0; index < text.length(); index++) {
-      int offset = start + index * 2;
-      int codeUnit = frameBytes[offset] & 255 | (frameBytes[offset + 1] & 255) << 8;
-      if (codeUnit != text.charAt(index)) {
-        return false;
-      }
-    }
-    return true;
   }
 
   int classIdOf(String inputClassCode) {
