@@ -195,7 +195,35 @@ final class StageListRegression {
     count.accept("native_" + field + (equal ? "_match" : "_drift"), 1);
   }
 
+  public static void main(String[] args) {
+    if (args.length != 1 || !"--native-strings".equals(args[0])) {
+      throw new IllegalArgumentException("Expected --native-strings");
+    }
+    orderedNativeStrings();
+    System.out.println("PASS native empty, Chinese, surrogate pair, and terminator ordering");
+  }
+
+  private static void orderedNativeStrings() {
+    var fields = java.util.List.of("", "关卡", "A", "", "\uD83C\uDF3F", "", "sector_01");
+    var bytes = java.nio.ByteBuffer.allocate(180).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    for (String field : fields) {
+      bytes.putInt(field.length() + 1);
+      bytes.put(field.getBytes(java.nio.charset.StandardCharsets.UTF_16LE));
+      bytes.putShort((short) 0);
+    }
+    var source = java.util.Arrays.copyOf(bytes.array(), bytes.position());
+    var input = new StageListInput(source);
+    for (String expected : fields) {
+      UniversalStageRegression.require(expected.equals(input.string()), "ordered level text changed");
+    }
+    UniversalStageRegression.require(input.remaining() == 0, "empty string did not consume its terminator");
+    String error = invalidMessage(() -> new StageListInput(new byte[] {1, 0, 0, 0, 65, 0}).string());
+    UniversalStageRegression.require(error.equals("Invalid UTF-16 terminator at StageList offset 6"),
+        "malformed empty string did not report its exact consumed offset");
+  }
+
   private void negatives() {
+    orderedNativeStrings();
     reject(() -> new StageListInput(new byte[] {2}).bool());
     reject(() -> new StageListInput(new byte[] {2, 0, 0, 0, 65, 0}).string());
     reject(() -> new StageListInput(new byte[] {2, 0, 0, 0, 65, 0, 1, 0}).string());
@@ -209,12 +237,17 @@ final class StageListRegression {
     reject(() -> new StageListInput(new byte[] {0}).fixed(Integer.MAX_VALUE));
   }
 
-  private void reject(Runnable operation) {
+  private static String invalidMessage(Runnable operation) {
     try {
       operation.run();
       throw new AssertionError("Native structural negative control unexpectedly accepted");
     } catch (IllegalArgumentException expected) {
-      count.accept("native_negative_controls", 1);
+      return expected.getMessage();
     }
+  }
+
+  private void reject(Runnable operation) {
+    invalidMessage(operation);
+    count.accept("native_negative_controls", 1);
   }
 }

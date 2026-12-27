@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.EquipmentActionCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
@@ -22,6 +23,10 @@ public final class WardrobeCommitRegression {
 
   public static void run(String mode, GameContext context, Session session,
       EmbeddedChannel channel, Database db) throws Exception {
+    if (mode.endsWith("gear-empty") || mode.endsWith("gear-swap")) {
+      checkGearCommit(context, session, channel, db, mode.endsWith("swap"));
+      return;
+    }
     var catalog = AppearanceCatalog.load(Path.of(System.getProperty("jfzr.test.resources")));
     if (mode.endsWith("config-rule") || mode.endsWith("config-level")) {
       checkConfigure(db, catalog, mode.endsWith("level"));
@@ -36,6 +41,66 @@ public final class WardrobeCommitRegression {
     require(colors.size() == 3, "Three known palette colors expected");
     seedDye(db, colors);
     checkDye(context, session, channel, db, colors, mode.endsWith("update"));
+  }
+
+  private static void seedGear(Database db, boolean swap) throws Exception {
+    sql(db, "INSERT OR IGNORE INTO inventory_tab_map(tab_value,scope,code,name_cn,evidence)"
+            + " VALUES(4,'AVATAR','AVATAR_TAB','Owned','test')",
+        "UPDATE ClassInfo SET EquipCategories='OWNED_WARDROBE' WHERE CAST(ClassType AS INTEGER)=1",
+        "INSERT INTO ClassInfo(row_id,Id,ClassType,EquipCategories)"
+            + " SELECT 5842,'OwnedWardrobeClass',1,'OWNED_WARDROBE' WHERE NOT EXISTS"
+            + " (SELECT 1 FROM ClassInfo WHERE CAST(ClassType AS INTEGER)=1)",
+        "INSERT INTO ItemInfo(row_id,Id,Grade,InventoryTab,EquipInfo_EquipPart,EquipInfo_EquipCategory,"
+            + " EquipInfo_LimitLevel) VALUES(5842,'OwnedHead','OWNED_GRADE','AVATAR_TAB','HEAD',"
+            + "'OWNED_WARDROBE','(1,99)')",
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_row_id,"
+            + " item_id,tab,equipped,stack_count) VALUES(5842,1,2,2,5842,5842,'OwnedHead',4,0,1)");
+    if (swap) {
+      sql(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_row_id,"
+              + " item_id,tab,equipped,stack_count) VALUES(5843,1,0,-1,5843,5842,'OwnedHead',4,1,1)",
+          "INSERT INTO p3_worn(character_id,tab,slot,instance) VALUES(1,1,1,5843)");
+    }
+  }
+
+  private static List<Integer> wearRequest(EquipmentActions actions, Session session,
+      EmbeddedChannel channel, boolean equip, int bagSlot) {
+    var body = new PacketWriter().u16(7).fixedUtf16("AVATAR", 7).u16(1)
+        .u16(11).fixedUtf16("AVATAR_TAB", 11).u16(bagSlot).toByteArray();
+    int opcode = equip ? EquipmentActionCodec.EQUIP : EquipmentActionCodec.UNEQUIP;
+    require(actions.onPacket(session, new Packet(opcode, body)), "ordinary equipment request was not handled");
+    return drainResults(channel, equip ? EquipmentActionCodec.EQUIP_RESULT : EquipmentActionCodec.UNEQUIP_RESULT);
+  }
+
+  private static long headInstance(Database db) throws Exception {
+    return scalar(db, "SELECT coalesce(max(instance),0) FROM p3_worn WHERE character_id=1 AND tab=1 AND slot=1");
+  }
+
+  private static void checkGearCommit(GameContext context, Session session, EmbeddedChannel channel,
+      Database db, boolean swap) throws Exception {
+    seedGear(db, swap);
+    var actions = new EquipmentActions(context);
+    sql(db, "CREATE TRIGGER ignore_head BEFORE INSERT ON p3_worn WHEN NEW.instance=5842 "
+        + "BEGIN SELECT RAISE(IGNORE); END");
+    var result = wearRequest(actions, session, channel, true, 2);
+    long head = headInstance(db);
+    long bag = scalar(db, "SELECT slot_index FROM character_inventory WHERE id=5842");
+    System.out.printf("ignored equipment link swap=%s response=%s head=%d bag=%d%n", swap, result, head, bag);
+    require(result.equals(List.of(7)) && bag == 2 && head == (swap ? 5843 : 0),
+        "an ignored worn-slot write hid a bag item or lost the old equipped item");
+    require(scalar(db, "SELECT equipped FROM character_inventory WHERE id=5842") == 0, "item marked equipped");
+    sql(db, "DROP TRIGGER ignore_head");
+    require(wearRequest(actions, session, channel, true, 2).equals(List.of(0)), "ordinary retry failed");
+    require(headInstance(db) == 5842, "successful retry has no worn instance");
+    require(scalar(db, "SELECT slot_index FROM character_inventory WHERE id=5842") == -1, "new head in bag");
+    if (swap) {
+      require(scalar(db, "SELECT slot_index FROM character_inventory WHERE id=5843 AND equipped=0") == 2,
+          "swap lost the old head");
+    }
+    require(wearRequest(actions, session, channel, false, 3).equals(List.of(0)), "ordinary removal failed");
+    require(headInstance(db) == 0 && scalar(db,
+        "SELECT slot_index FROM character_inventory WHERE id=5842 AND equipped=0") == 3,
+        "unequipped head not visible in the selected role's free slot");
+    System.out.println("PASS ordinary equip, ignored link rolls back, retry and unequip preserve both instances");
   }
 
   private static void checkConfigure(Database db, AppearanceCatalog rules, boolean level) throws Exception {
@@ -115,12 +180,16 @@ public final class WardrobeCommitRegression {
   private static List<Integer> submit(GameContext context, Session session, EmbeddedChannel channel,
       Packet action) {
     DyePointService.apply(context, session, action);
+    return drainResults(channel, 0xE237);
+  }
+
+  private static List<Integer> drainResults(EmbeddedChannel channel, int resultOpcode) {
     channel.runPendingTasks();
     var results = new ArrayList<Integer>();
     ByteBuf buffer;
     while ((buffer = channel.readOutbound()) != null) {
       try {
-        readResults(buffer, results);
+        readResults(buffer, results, resultOpcode);
       } finally {
         buffer.release();
       }
@@ -128,13 +197,13 @@ public final class WardrobeCommitRegression {
     return results;
   }
 
-  private static void readResults(ByteBuf buffer, List<Integer> results) {
+  private static void readResults(ByteBuf buffer, List<Integer> results, int resultOpcode) {
     while (buffer.isReadable()) {
       int at = buffer.readerIndex();
       int size = buffer.getUnsignedShortLE(at);
       require(size >= 6 && size <= buffer.readableBytes(), "incomplete owned frame");
-      if (buffer.getUnsignedShortLE(at + 4) == 0xE237) {
-        require(size >= 10, "short dye response");
+      if (buffer.getUnsignedShortLE(at + 4) == resultOpcode) {
+        require(size >= 10, "short wardrobe response");
         results.add(buffer.getIntLE(at + 6));
       }
       buffer.skipBytes(size);

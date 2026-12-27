@@ -207,7 +207,7 @@ public final class PhaseBStageReplayRegression {
       s.execute("INSERT OR IGNORE INTO login_protocol_config VALUES('default.channel.id','local-game','test'),('world.id','local-world','test'),('payments.url','','test'),('portal.id','','test'),('gateway.channel.id','local-login','test'),('period.event.elapsed.day','0','test')");
     }
     copyStaticTables(db, List.of(
-        "DefaultStatusData", "ClassInfo", "class_actor_status_default", "role_protocol_default",
+        "DefaultStatusData", "ClassInfo", "class_actor_status_default", "role_protocol_default", "inventory_tab_map",
         "role_protocol_actor_status_default", "role_protocol_equipment_group", "role_protocol_scene_rule",
         "role_protocol_status_type", "guild_rule", "p3_guild_level", "p3_guild_rule",
         "stage_combat_power_setting", "stage_combat_power_critical_requirement", "InventoryExtendLevelInfo",

@@ -17,6 +17,7 @@ import java.util.function.Supplier;
 final class StageListInput {
   private static final int MAX_UNITS = 16384;
   private final ByteBuffer data;
+  private final java.nio.charset.CharsetDecoder strings = StandardCharsets.UTF_16LE.newDecoder();
 
   StageListInput(byte[] source) {
     if (source == null || source.length == 0 || source.length > 16 * 1024 * 1024) {
@@ -60,10 +61,14 @@ final class StageListInput {
   String string() {
     int units = integer();
     require(units >= 1 && units <= MAX_UNITS && units <= remaining() / 2, "Invalid UTF-16 length");
+    if (units == 1) {
+      require(data.getShort() == 0, "Invalid UTF-16 terminator");
+      return "";
+    }
     int size = (units - 1) * 2;
     String value;
     try {
-      value = StandardCharsets.UTF_16LE.newDecoder().decode(data.slice(offset(), size)).toString();
+      value = strings.decode(data.slice(offset(), size)).toString();
     } catch (CharacterCodingException failure) {
       throw new IllegalArgumentException("Invalid UTF-16 at StageList offset " + offset(), failure);
     }

@@ -264,72 +264,76 @@ public final class Phase3Gear {
     }
   }
 
+  private static void equipBagItem(Connection connection, long characterId, FeatureDb.InvRow item,
+      int tab, String part, String bagName, int bagTab, int bagSlot) throws SQLException {
+    if (item == null || item.count() != 1) {
+      throw new IllegalArgumentException("Missing single inventory instance");
+    }
+    verifyWearCandidate(connection, characterId, item, tab, part, bagName);
+    String sql = "UPDATE character_inventory SET equipped=1,slot_key=0,slot_index=-1 WHERE id=? AND"
+        + " character_id=? AND equipped=0 AND tab=? AND slot_index=? AND"
+        + " (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))";
+    try (var markEquipped = connection.prepareStatement(sql)) {
+      markEquipped.setLong(1, item.id());
+      markEquipped.setLong(2, characterId);
+      markEquipped.setInt(3, bagTab);
+      markEquipped.setInt(4, bagSlot);
+      if (markEquipped.executeUpdate() != 1) {
+        throw new IllegalArgumentException("Expired or changed item");
+      }
+    }
+  }
+
+  private static void saveWornSlot(Connection connection, long characterId, int tab,
+      int slot, long instance) throws SQLException {
+    String sql = "INSERT INTO p3_worn(character_id,tab,slot,instance) VALUES(?,?,?,?)";
+    try (var save = connection.prepareStatement(sql)) {
+      save.setLong(1, characterId);
+      save.setInt(2, tab);
+      save.setInt(3, slot);
+      save.setLong(4, instance);
+      if (save.executeUpdate() != 1) {
+        throw new SQLException("Worn slot was not saved");
+      }
+    }
+  }
+
   public static Change change(
-      Database db, long cid, EquipmentActionCodec.Request req, boolean equip) {
-    int tab = tab(req.equipTab()), slot = req.equipSlot();
-    String part = part(tab, slot), bag = tab == 3 ? "PET_TAB" : "AVATAR_TAB";
-    if (!bag.equals(req.inventoryTab())) {
+      Database db, long characterId, EquipmentActionCodec.Request request, boolean equip) {
+    int tab = tab(request.equipTab());
+    int slot = request.equipSlot();
+    String part = part(tab, slot);
+    String bagName = tab == 3 ? "PET_TAB" : "AVATAR_TAB";
+    if (!bagName.equals(request.inventoryTab())) {
       throw new IllegalArgumentException("Bag tab mismatch");
     }
 
-    try (Connection connection = db.open();
-        WriteTxn tx = new WriteTxn(connection)) {
-      int bt = ownedBagTab(connection, bag, tab, tab != 3 && FeatureSchema.nativeAvatarBag(db));
-      int bs = req.inventorySlot();
-      if (bs < 0 || bs >= InventoryCapacityDao.capacity(connection, cid, bt)) {
+    try (var connection = db.open(); var tx = new WriteTxn(connection)) {
+      int bagTab = ownedBagTab(connection, bagName, tab, tab != 3 && FeatureSchema.nativeAvatarBag(db));
+      int bagSlot = request.inventorySlot();
+      if (bagSlot < 0 || bagSlot >= InventoryCapacityDao.capacity(connection, characterId, bagTab)) {
         throw new IllegalArgumentException("Inventory capacity exceeded");
       }
-
-      FeatureDb.InvRow src = bag(connection, cid, bt, bs);
-      var old =
-          worn(connection, cid).stream()
-              .filter(inputWorn -> inputWorn.tab() == tab && inputWorn.slot() == slot)
-              .findFirst()
-              .orElse(null);
+      var item = bag(connection, characterId, bagTab, bagSlot);
+      var old = worn(connection, characterId).stream()
+          .filter(worn -> worn.tab() == tab && worn.slot() == slot)
+          .findFirst().orElse(null);
       if (equip) {
-        if (src == null || src.count() != 1) {
-          throw new IllegalArgumentException("Missing single inventory instance");
-        }
-
-        verifyWearCandidate(connection, cid, src, tab, part, bag);
-        try (var updateCharacterInventory =
-            connection.prepareStatement(
-                "UPDATE character_inventory SET equipped=1,slot_key=0,slot_index=-1 WHERE id=? AND"
-                    + " character_id=? AND equipped=0 AND tab=? AND slot_index=? AND"
-                    + " (coalesce(expire_time,'')='' OR"
-                    + " julianday(expire_time)>julianday('now'))")) {
-          updateCharacterInventory.setLong(1, src.id());
-          updateCharacterInventory.setLong(2, cid);
-          updateCharacterInventory.setInt(3, bt);
-          updateCharacterInventory.setInt(4, bs);
-          if (updateCharacterInventory.executeUpdate() != 1) {
-            throw new IllegalArgumentException("Expired or changed item");
-          }
-        }
-      } else if (src != null || old == null) {
+        equipBagItem(connection, characterId, item, tab, part, bagName, bagTab, bagSlot);
+      } else if (item != null || old == null) {
         throw new IllegalArgumentException("Unequip requires empty owned destination");
       }
-
       if (old != null) {
-        returnWornItem(connection, cid, tab, slot, old, bt, bs);
+        returnWornItem(connection, characterId, tab, slot, old, bagTab, bagSlot);
       }
       if (equip) {
-        try (var insertP =
-            connection.prepareStatement(
-                "INSERT INTO p3_worn(character_id,tab,slot,instance) VALUES(?,?,?,?)")) {
-          insertP.setLong(1, cid);
-          insertP.setInt(2, tab);
-          insertP.setInt(3, slot);
-          insertP.setLong(4, src.id());
-          insertP.executeUpdate();
-        }
+        saveWornSlot(connection, characterId, tab, slot, item.id());
       }
-
-      var answer = new Change(bt, bs, bag(connection, cid, bt, bs));
+      var answer = new Change(bagTab, bagSlot, bag(connection, characterId, bagTab, bagSlot));
       tx.commit();
       return answer;
-    } catch (RuntimeException runtimeException) {
-      throw runtimeException;
+    } catch (RuntimeException businessFailure) {
+      throw businessFailure;
     } catch (Exception failure) {
       throw new IllegalStateException("Wear transaction", failure);
     }
