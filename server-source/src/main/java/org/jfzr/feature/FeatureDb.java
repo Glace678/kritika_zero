@@ -5,6 +5,8 @@
 package org.jfzr.feature;
 
 import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.List;
 import org.jfzr.data.Database;
 import org.slf4j.Logger;
@@ -277,7 +279,19 @@ public final class FeatureDb {
   }
 
   public static record InvRow(long id, int slot, int tab, long itemRowId, String itemId, int count,
-      boolean equipped, String optionChoice) {}
+      boolean equipped, String optionChoice) {
+    public static InvRow fromBagResultSet(ResultSet rows, int tab, int slot) throws SQLException {
+      return new InvRow(
+          rows.getLong(1),
+          slot,
+          tab,
+          rows.getLong(2),
+          rows.getString(3),
+          rows.getInt(4),
+          false,
+          rows.getString(5));
+    }
+  }
 
   public static record InventoryChange(FeatureDb.InvRow item, int added) {}
 

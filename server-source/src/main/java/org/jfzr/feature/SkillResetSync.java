@@ -167,16 +167,7 @@ final class SkillResetSync {
         throw new IllegalArgumentException("Reset stone unavailable");
       }
 
-      stone =
-          new FeatureDb.InvRow(
-              rs.getLong(1),
-              in.slot(),
-              in.tab(),
-              rs.getLong(2),
-              rs.getString(3),
-              rs.getInt(4),
-              false,
-              rs.getString(5));
+      stone = FeatureDb.InvRow.fromBagResultSet(rs, in.tab(), in.slot());
       var use = QuestRulesDao.parse(rs.getString(6)).child("UsableInfo");
       if (!"RESET_SKILLS".equals(use.value("UseEffect"))
           || !use.child("Params").pairs().isEmpty()

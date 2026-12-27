@@ -198,8 +198,7 @@ public final class InventoryActionDao {
         if (!rows.next()) {
           return null;
         }
-        var row = new FeatureDb.InvRow(rows.getLong(1), slot, tab, rows.getLong(2), rows.getString(3),
-            rows.getInt(4), false, rows.getString(5));
+        var row = FeatureDb.InvRow.fromBagResultSet(rows, tab, slot);
         var item = new DiscardableSlot(row, rows.getString(6), rows.getString(7));
         if (rows.next()) {
           throw new IllegalStateException("Duplicate inventory slot");
