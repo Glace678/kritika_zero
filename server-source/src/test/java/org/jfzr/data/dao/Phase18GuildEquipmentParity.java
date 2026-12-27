@@ -170,6 +170,125 @@ public final class Phase18GuildEquipmentParity {
     }
   }
 
+  private static void departureSchema(Database db) throws Exception {
+    sql(db, "CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,StageType TEXT)",
+        "CREATE TABLE Sector(_parent_table TEXT,_parent_row_id TEXT,Id TEXT)",
+        "CREATE TABLE character_dungeon_entry(id INTEGER PRIMARY KEY,character_id INTEGER,stage_id TEXT,"
+            + "difficulty TEXT,origin_village TEXT,origin_sector TEXT,origin_x REAL,origin_y REAL,origin_z REAL)",
+        "CREATE TABLE write_log(note TEXT)", "INSERT INTO StageInfo VALUES(1,'Harbor','VILLAGE'),(2,'Field','STAGE')",
+        "INSERT INTO Sector VALUES('StageInfo','1','Pier'),('StageInfo','2','Gate')");
+  }
+
+  private static void departure(Path folder, String mode) throws Exception {
+    try (var db = new Database(folder.resolve("departure.sqlite").toString())) {
+      departureSchema(db);
+      var service = new StageLicenseDao(db);
+      var hit = new StageLicenseDao.ReturnPoint(77, "Harbor", "Pier", 1.25f, 0f, -2.5f);
+      service.recordEntry(77, "Trial", "Normal", "Harbor", hit);
+      check(hit.equals(service.latestOriginPoint(77, "Harbor")), "unchanged authored departure");
+      check(service.latestOriginPoint(78, "Harbor") == null, "another role's return point");
+      if (!mode.equals("departure-text")) {
+        sql(db, "CREATE TRIGGER skip_entry BEFORE INSERT ON character_dungeon_entry "
+            + "BEGIN INSERT INTO write_log VALUES('late'); SELECT RAISE(IGNORE); END");
+        try {
+          service.recordEntry(77, "Trial", "Normal", "Field");
+          throw new AssertionError("ignored departure reported as recorded");
+        } catch (IllegalStateException failure) {
+          check(failure.getCause() instanceof java.sql.SQLException, "lost departure failure");
+        }
+        check(count(db, "SELECT count(*) FROM write_log") == 0, "unrecorded departure committed a side effect");
+        check("Harbor".equals(service.latestOriginVillage(77)), "previous village lost");
+        sql(db, "DROP TRIGGER skip_entry");
+      }
+      sql(db, "UPDATE character_dungeon_entry SET origin_x='not-a-number'");
+      check(service.latestOriginPoint(77, "Harbor") == null, "malformed SQLite text became a real zero");
+      service.recordEntry(77, "Trial", "Normal", "Harbor", hit);
+      check(hit.equals(service.latestOriginPoint(77, "Harbor")), "valid next departure not recovered");
+      var invalidStage = new StageLicenseDao.ReturnPoint(77, "Field", "Gate", 1, 2, 3);
+      service.recordEntry(77, "Trial", "Normal", "Field", invalidStage);
+      check(service.latestOriginPoint(77, "Harbor") == null, "borrowed an older point across villages");
+      check(service.latestOriginPoint(77, "Field") == null, "accepted a non-village sector");
+      System.out.println("DEPARTURE real SQLite: finite origin, ignored write+side effects, text, retry, owners and sectors");
+    }
+  }
+
+  private static void presetSchema(Database db) throws Exception {
+    sql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,delete_at INTEGER)",
+        "CREATE TABLE equipment_slot_map(slot_index INTEGER,inventory_tab TEXT,equip_tab TEXT,enabled INTEGER,"
+            + "tab_index INTEGER,slot TEXT)",
+        "CREATE TABLE inventory_tab_map(code TEXT,scope TEXT,tab_value INTEGER)",
+        "CREATE TABLE character_equipment(character_id INTEGER,slot TEXT,instance_id INTEGER)",
+        "CREATE TABLE character_inventory(id INTEGER,character_id INTEGER,equipped INTEGER,stack_count INTEGER,"
+            + "item_serial INTEGER,item_serial_hi INTEGER,item_id TEXT)",
+        "INSERT INTO game_character VALUES(77,8,NULL),(78,9,NULL)",
+        "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB','ROLE',4)",
+        "INSERT INTO equipment_slot_map VALUES(0,'EQUIPMENT_TAB','BASIC',1,0,'HEAD'),"
+            + "(1,'EQUIPMENT_TAB','BASIC',1,0,'BODY')",
+        "INSERT INTO character_inventory VALUES(11,77,1,1,1001,0,'hat'),(12,77,1,1,1002,0,'shirt')");
+  }
+
+  private static void presets(Path folder, String scenario) throws Exception {
+    var rules = new org.jfzr.balance.SoloBalance(true, 0, 0, 0, 1, 1, 0);
+    var owner = new EquipmentPresetDao.Owner(8, 77);
+    String flag = "jfzr.p14.ordinaryEquipmentPresets";
+    String prior = System.getProperty(flag);
+    System.setProperty(flag, "true");
+    try (var db = new Database(folder.resolve("presets.sqlite").toString(), rules)) {
+      presetSchema(db);
+      var store = new EquipmentPresetDao(db);
+      check(store.save(owner, 1).isEmpty(), "genuinely empty preset");
+      verifyPresetWrites(db, store, owner, scenario);
+    } finally {
+      if (prior == null) {
+        System.clearProperty(flag);
+      } else {
+        System.setProperty(flag, prior);
+      }
+    }
+  }
+
+  private static void expectPresetFailure(EquipmentPresetDao store, EquipmentPresetDao.Owner owner, int slot)
+      throws Exception {
+    try {
+      store.save(owner, slot);
+      throw new AssertionError("ignored preset write returned a saved layout");
+    } catch (java.sql.SQLException | IllegalArgumentException expected) {
+      check(expected.getMessage() != null, "missing write failure");
+    }
+  }
+
+  private static void verifyPresetWrites(Database db, EquipmentPresetDao store, EquipmentPresetDao.Owner owner,
+      String scenario) throws Exception {
+    String size = "SELECT count(*) FROM p14_ordinary_preset_slot WHERE character_id=77 AND preset=1";
+    if (scenario.equals("preset-header") || scenario.equals("all")) {
+      sql(db, "CREATE TRIGGER no_header BEFORE INSERT ON p14_ordinary_preset BEGIN SELECT RAISE(IGNORE); END");
+      expectPresetFailure(store, owner, 2);
+      check(count(db, "SELECT count(*) FROM p14_ordinary_preset WHERE preset=2") == 0, "ignored header persisted");
+      sql(db, "DROP TRIGGER no_header");
+      check(store.save(owner, 2).isEmpty(), "retry after missing header");
+    }
+    sql(db, "INSERT INTO character_equipment VALUES(77,'HEAD',11),(77,'BODY',12)");
+    var both = List.of(new EquipmentPresetDao.Slot(0, 1001), new EquipmentPresetDao.Slot(1, 1002));
+    check(store.save(owner, 1).equals(both), "two selected ordinary items");
+    sql(db, "DELETE FROM character_equipment WHERE slot='BODY'");
+    if (scenario.equals("preset-insert") || scenario.equals("all")) {
+      sql(db, "CREATE TRIGGER no_insert BEFORE INSERT ON p14_ordinary_preset_slot BEGIN SELECT RAISE(IGNORE); END");
+      expectPresetFailure(store, owner, 1);
+      check(count(db, size) == 2, "old snapshot lost after ignored replacement");
+      sql(db, "DROP TRIGGER no_insert");
+    }
+    if (scenario.equals("preset-delete") || scenario.equals("all")) {
+      sql(db, "CREATE TRIGGER no_delete BEFORE DELETE ON p14_ordinary_preset_slot WHEN old.slot=1 "
+          + "BEGIN SELECT RAISE(IGNORE); END");
+      expectPresetFailure(store, owner, 1);
+      check(count(db, size) == 2, "old snapshot lost after incomplete removal");
+      sql(db, "DROP TRIGGER no_delete");
+    }
+    check(store.save(owner, 1).equals(List.of(both.getFirst())) && count(db, size) == 1, "clean replacement retry");
+    check(count(db, size + " AND slot=0 AND uid=1001") == 1, "wrong UID committed on retry");
+    System.out.println("PRESET real SQLite: first header, ignored slot insert/delete, old snapshot, exact retry");
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length == 2 && "--ordinary-class-defaults".equals(args[0])) {
       verifyStaticClassCatalog(Path.of(args[1]));
@@ -179,7 +298,18 @@ public final class Phase18GuildEquipmentParity {
       ordinaryRestarts(Files.createDirectory(Path.of(args[1])), Path.of(args[2]));
       return;
     }
+    if (args.length == 3 && "--ordinary-persistence".equals(args[0])) {
+      var folder = Files.createDirectory(Path.of(args[1]));
+      if (args[2].startsWith("departure-")) {
+        departure(folder, args[2]);
+      } else {
+        presets(folder, args[2]);
+      }
+      return;
+    }
     var root = Files.createDirectory(Path.of(args[0]));
+    departure(root, "all");
+    presets(root, "all");
     try (var db = new Database(root.resolve("isolated.db").toString())) {
       seed(db);
       guild(db);

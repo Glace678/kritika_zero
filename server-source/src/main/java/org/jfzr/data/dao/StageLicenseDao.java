@@ -199,52 +199,29 @@ public final class StageLicenseDao {
     return enabled;
   }
 
-  public void recordEntry(
-      long recordEntryId,
-      String recordEntryKey,
-      String inputRecordEntryKey,
-      String localRecordEntryKey) {
-    entries.recordEntry(recordEntryId, recordEntryKey, inputRecordEntryKey, localRecordEntryKey);
+  public void recordEntry(long character, String stage, String difficulty, String village) {
+    entries.recordEntry(character, stage, difficulty, village);
   }
 
-  public void recordEntry(
-      long recordEntryId,
-      String recordEntryKey,
-      String inputRecordEntryKey,
-      String localRecordEntryKey,
-      StageLicenseDao.ReturnPoint returnPoint) {
-    entries.recordEntry(recordEntryId, recordEntryKey, inputRecordEntryKey, localRecordEntryKey, returnPoint);
+  public void recordEntry(long character, String stage, String difficulty, String village, ReturnPoint point) {
+    entries.recordEntry(character, stage, difficulty, village, point);
   }
 
-  public StageLicenseDao.ReturnPoint latestOriginPoint(
-      long latestOriginPointId, String latestOriginPointKey) {
-    return entries.latestOriginPoint(latestOriginPointId, latestOriginPointKey);
+  public ReturnPoint latestOriginPoint(long character, String village) {
+    return entries.latestOriginPoint(character, village);
   }
 
-  public String latestOriginVillage(long latestOriginVillageId) {
-    return entries.latestOriginVillage(latestOriginVillageId);
+  public String latestOriginVillage(long character) {
+    return entries.latestOriginVillage(character);
   }
 
   public static record License(String stageId, String difficulty, int wire, long oid, int type) {}
 
   public static record ReturnPoint(
       long characterId, String village, String sector, float x, float y, float z) {
-    public ReturnPoint(long characterId, String village, String sector, float x, float y, float z) {
-      if (characterId > 0L
-          && village != null
-          && !village.isBlank()
-          && sector != null
-          && !sector.isBlank()
-          && Float.isFinite(x)
-          && Float.isFinite(y)
-          && Float.isFinite(z)) {
-        this.characterId = characterId;
-        this.village = village;
-        this.sector = sector;
-        this.x = x;
-        this.y = y;
-        this.z = z;
-      } else {
+    public ReturnPoint {
+      if (characterId <= 0 || village == null || village.isBlank() || sector == null || sector.isBlank()
+          || !Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
         throw new IllegalArgumentException("Invalid village return point");
       }
     }

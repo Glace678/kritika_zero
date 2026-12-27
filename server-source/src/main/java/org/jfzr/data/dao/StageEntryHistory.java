@@ -8,148 +8,123 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Types;
 import java.util.Objects;
 import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
 
 final class StageEntryHistory {
+  private static final String LAST_DEPARTURE = """
+      FROM character_dungeon_entry
+      WHERE character_id=? AND origin_village IS NOT NULL AND origin_village<>''
+      ORDER BY id DESC LIMIT 1
+      """;
   private final Database database;
 
   StageEntryHistory(Database database) {
     this.database = database;
   }
 
-  public void recordEntry(
-      long recordEntryId,
-      String recordEntryKey,
-      String inputRecordEntryKey,
-      String localRecordEntryKey) {
-    this.recordEntry(recordEntryId, recordEntryKey, inputRecordEntryKey, localRecordEntryKey, null);
+  public void recordEntry(long character, String stage, String difficulty, String village) {
+    recordEntry(character, stage, difficulty, village, null);
   }
 
-  public void recordEntry(
-      long recordEntryId,
-      String recordEntryKey,
-      String inputRecordEntryKey,
-      String localRecordEntryKey,
-      StageLicenseDao.ReturnPoint returnPoint) {
-    if (returnPoint == null
-        || returnPoint.characterId() == recordEntryId
-            && returnPoint.village().equals(localRecordEntryKey)) {
-      try (Connection connection = this.database.open();
-          PreparedStatement insertCharacterDungeonEntry =
-              connection.prepareStatement(
-                  "INSERT INTO"
-                      + (" character_dungeon_entry(character_id,stage_id,difficulty,origin_villag"
-                          + "e,origin_sector,origin_x,origin_y,origin_z)")
-                      + " VALUES(?,?,?,?,?,?,?,?)"); ) {
-        insertCharacterDungeonEntry.setLong(1, recordEntryId);
-        insertCharacterDungeonEntry.setString(2, recordEntryKey);
-        insertCharacterDungeonEntry.setString(3, inputRecordEntryKey);
-        insertCharacterDungeonEntry.setString(4, localRecordEntryKey);
-        insertCharacterDungeonEntry.setString(5, returnPoint == null ? null : returnPoint.sector());
-        if (returnPoint == null) {
-          for (int index = 6; index <= 8; index++) {
-            insertCharacterDungeonEntry.setNull(index, 7);
-          }
-        } else {
-          insertCharacterDungeonEntry.setFloat(6, returnPoint.x());
-          insertCharacterDungeonEntry.setFloat(7, returnPoint.y());
-          insertCharacterDungeonEntry.setFloat(8, returnPoint.z());
-        }
-
-        insertCharacterDungeonEntry.executeUpdate();
-      } catch (SQLException sqlFailure) {
-        throw new IllegalStateException("Record dungeon entry failed", sqlFailure);
-      }
-    } else {
+  public void recordEntry(long character, String stage, String difficulty, String village,
+      StageLicenseDao.ReturnPoint point) {
+    if (point != null && (point.characterId() != character || !point.village().equals(village))) {
       throw new IllegalArgumentException("Departure point belongs to another character or village");
     }
-  }
-
-  public StageLicenseDao.ReturnPoint latestOriginPoint(
-      long latestOriginPointId, String latestOriginPointKey) {
-    try {
-      Object currentValue;
-      try (Connection connection = this.database.open();
-          PreparedStatement findCharacterDungeonEntry =
-              connection.prepareStatement(
-                  "SELECT origin_village,origin_sector,origin_x,origin_y,origin_z FROM"
-                      + " character_dungeon_entry WHERE character_id=? AND origin_village IS NOT"
-                      + " NULL AND origin_village<>'' ORDER BY id DESC LIMIT 1"); ) {
-        findCharacterDungeonEntry.setLong(1, latestOriginPointId);
-
-        try (ResultSet rows = findCharacterDungeonEntry.executeQuery()) {
-          if (rows.next()
-              && Objects.equals(latestOriginPointKey, rows.getString(1))
-              && rows.getString(2) != null) {
-            return mapLatestOriginPoint(
-                connection, latestOriginPointId, latestOriginPointKey, rows);
-          }
-
-          currentValue = null;
-        }
+    String sql = """
+        INSERT INTO character_dungeon_entry(
+            character_id,stage_id,difficulty,origin_village,origin_sector,origin_x,origin_y,origin_z)
+        VALUES(?,?,?,?,?,?,?,?)
+        """;
+    try (var connection = database.open(); var txn = new WriteTxn(connection);
+        var add = connection.prepareStatement(sql)) {
+      add.setLong(1, character);
+      add.setString(2, stage);
+      add.setString(3, difficulty);
+      add.setString(4, village);
+      bindDeparture(add, point);
+      if (add.executeUpdate() != 1) {
+        throw new SQLException("Dungeon departure was not recorded");
       }
-
-      return (StageLicenseDao.ReturnPoint) currentValue;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Read dungeon departure coordinates failed", sqlFailure);
+      txn.commit();
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Record dungeon entry failed", failure);
     }
   }
 
-  public String latestOriginVillage(long latestOriginVillageId) {
-    try (Connection connection = this.database.open();
-        PreparedStatement findCharacterDungeonEntry =
-            connection.prepareStatement(
-                "SELECT origin_village FROM character_dungeon_entry WHERE character_id=? AND"
-                    + " origin_village IS NOT NULL AND origin_village<>'' ORDER BY id DESC LIMIT"
-                    + " 1"); ) {
-      findCharacterDungeonEntry.setLong(1, latestOriginVillageId);
+  private static void bindDeparture(PreparedStatement add, StageLicenseDao.ReturnPoint point) throws SQLException {
+    if (point == null) {
+      add.setNull(5, Types.VARCHAR);
+      for (int column = 6; column <= 8; column++) {
+        add.setNull(column, Types.REAL);
+      }
+      return;
+    }
+    add.setString(5, point.sector());
+    add.setFloat(6, point.x());
+    add.setFloat(7, point.y());
+    add.setFloat(8, point.z());
+  }
 
-      try (ResultSet rows = findCharacterDungeonEntry.executeQuery()) {
+  public StageLicenseDao.ReturnPoint latestOriginPoint(long character, String village) {
+    String sql = "SELECT origin_village,origin_sector,origin_x,origin_y,origin_z " + LAST_DEPARTURE;
+    try (var connection = database.open(); var find = connection.prepareStatement(sql)) {
+      find.setLong(1, character);
+      try (var row = find.executeQuery()) {
+        // Select the latest departure first; never silently recover coordinates from an older village.
+        if (!row.next() || !Objects.equals(village, row.getString(1)) || row.getString(2) == null) {
+          return null;
+        }
+        return registeredPoint(connection, character, village, row);
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read dungeon departure coordinates failed", failure);
+    }
+  }
+
+  public String latestOriginVillage(long character) {
+    String sql = "SELECT origin_village " + LAST_DEPARTURE;
+    try (var connection = database.open(); var find = connection.prepareStatement(sql)) {
+      find.setLong(1, character);
+      try (var rows = find.executeQuery()) {
         return rows.next() ? rows.getString(1) : null;
       }
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Read latest origin village failed", sqlFailure);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read latest origin village failed", failure);
     }
   }
 
-  private static boolean isKnownVillageSector(
-      Connection connection, String latestOriginPointKey, String text) throws SQLException {
-    try (PreparedStatement findStageInfo =
-        connection.prepareStatement(
-            "SELECT 1 FROM StageInfo t JOIN Sector s ON s._parent_table='StageInfo' AND"
-                + " s._parent_row_id=CAST(t.row_id AS TEXT) WHERE t.Id=? AND"
-                + " t.StageType='VILLAGE' AND s.Id=? LIMIT 1")) {
-      findStageInfo.setString(1, latestOriginPointKey);
-      findStageInfo.setString(2, text);
-
-      try (ResultSet currentRows = findStageInfo.executeQuery()) {
-        return currentRows.next();
-      }
-    }
-  }
-
-  private static StageLicenseDao.ReturnPoint mapLatestOriginPoint(
-      Connection connection, long latestOriginPointId, String latestOriginPointKey, ResultSet rows)
-      throws SQLException {
-    for (int index = 3; index <= 5; index++) {
-      if (rows.getObject(index) == null || !Float.isFinite(rows.getFloat(index))) {
-        return null;
-      }
-    }
-
-    String text = rows.getString(2);
-
-    if (!isKnownVillageSector(connection, latestOriginPointKey, text)) {
+  private static StageLicenseDao.ReturnPoint registeredPoint(
+      Connection connection, long character, String village, ResultSet row) throws SQLException {
+    float x = coordinate(row, 3);
+    float y = coordinate(row, 4);
+    float z = coordinate(row, 5);
+    if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)) {
       return null;
     }
+    String sector = row.getString(2);
+    String sql = """
+        SELECT 1 FROM StageInfo t JOIN Sector s
+          ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT)
+        WHERE t.Id=? AND t.StageType='VILLAGE' AND s.Id=? LIMIT 1
+        """;
+    try (var find = connection.prepareStatement(sql)) {
+      find.setString(1, village);
+      find.setString(2, sector);
+      try (var prior = find.executeQuery()) {
+        if (!prior.next()) {
+          return null;
+        }
+      }
+    }
+    return new StageLicenseDao.ReturnPoint(character, village, sector, x, y, z);
+  }
 
-    return new StageLicenseDao.ReturnPoint(
-        latestOriginPointId,
-        latestOriginPointKey,
-        text,
-        rows.getFloat(3),
-        rows.getFloat(4),
-        rows.getFloat(5));
+  private static float coordinate(ResultSet row, int column) throws SQLException {
+    Object stored = row.getObject(column);
+    return stored instanceof Number number ? number.floatValue() : Float.NaN;
   }
 }

@@ -58,9 +58,10 @@ public final class EquipmentPresetDao {
       install(connection);
       saveHeader(connection, owner.character(), preset);
       dropSlots(connection, owner.character(), preset);
-      List<Slot> saved = saveSlots(connection, owner.character(), preset, worn);
+      List<Slot> selected = saveSlots(connection, owner.character(), preset, worn);
+      verifyReplacement(connection, owner.character(), preset, selected);
       txn.commit();
-      return saved;
+      return selected;
     }
   }
 
@@ -210,7 +211,19 @@ public final class EquipmentPresetDao {
     try (var write = connection.prepareStatement(
         "INSERT OR IGNORE INTO p14_ordinary_preset(character_id,preset) VALUES(?,?)")) {
       bind(write, character, preset);
-      write.executeUpdate();
+      if (write.executeUpdate() == 0) {
+        // An existing header is a normal no-op; an ignored first insertion is not a saved preset.
+        requireHeader(connection, character, preset);
+      }
+    }
+  }
+
+  private static void verifyReplacement(Connection connection, long character, int preset, List<Slot> expected)
+      throws SQLException {
+    var actual = saved(connection, character, preset);
+    if (actual.size() != expected.size()
+        || expected.stream().anyMatch(slot -> !java.util.Objects.equals(actual.get(slot.slot()), slot.uid()))) {
+      throw new SQLException("Stored equipment preset differs from its requested replacement");
     }
   }
 
@@ -245,6 +258,10 @@ public final class EquipmentPresetDao {
     if (!hasTable(connection)) {
       throw new IllegalArgumentException("Equipment preset is not saved");
     }
+    requireHeader(connection, character, preset);
+  }
+
+  private static void requireHeader(Connection connection, long character, int preset) throws SQLException {
     try (var read = connection.prepareStatement(
         "SELECT 1 FROM p14_ordinary_preset WHERE character_id=? AND preset=?")) {
       bind(read, character, preset);
