@@ -147,32 +147,44 @@ final class NpcProjectionStore {
     var records = new HashMap<String, Map<String, NpcXmlCatalog.Field>>();
     for (int index = 0; index < count; index++) {
       String id = in.readUTF();
-      int size = in.readUnsignedByte();
-      if (size == 0 || size > NpcXmlCatalog.FIELDS.size()) {
-        throw new IOException("unusable NPC field count");
-      }
-      var fields = new LinkedHashMap<String, NpcXmlCatalog.Field>();
-      for (int field = 0; field < size; field++) {
-        String name = LABELS.get(in.readUTF());
-        String type = in.readUTF();
-        String value = in.readUTF();
-        if ("Id".equals(name) && id.equals(value)) {
-          value = id;
-        }
-        var scalar = new NpcXmlCatalog.Field(type, value);
-        if (name != null && !name.equals("Id") && !name.equals("BaseNpcId")) {
-          scalar = common.computeIfAbsent(scalar, fieldValue -> fieldValue);
-        }
-        if (name == null || fields.put(name, scalar) != null) {
-          throw new IOException("invalid NPC field");
-        }
-      }
+      var fields = readFields(in, id, common);
       var identity = fields.get("Id");
       if (identity == null || !id.equals(identity.value()) || records.put(id, Map.copyOf(fields)) != null) {
         throw new IOException("invalid NPC identity");
       }
     }
     return Map.copyOf(records);
+  }
+
+  private static Map<String, NpcXmlCatalog.Field> readFields(
+      DataInputStream in, String id, Map<NpcXmlCatalog.Field, NpcXmlCatalog.Field> common) throws IOException {
+    int count = in.readUnsignedByte();
+    if (count == 0 || count > NpcXmlCatalog.FIELDS.size()) {
+      throw new IOException("unusable NPC field count");
+    }
+    var fields = new LinkedHashMap<String, NpcXmlCatalog.Field>();
+    for (int field = 0; field < count; field++) {
+      String name = LABELS.get(in.readUTF());
+      var scalar = readScalar(in, id, name, common);
+      if (name == null || fields.put(name, scalar) != null) {
+        throw new IOException("invalid NPC field");
+      }
+    }
+    return fields;
+  }
+
+  private static NpcXmlCatalog.Field readScalar(DataInputStream in, String id, String name,
+      Map<NpcXmlCatalog.Field, NpcXmlCatalog.Field> common) throws IOException {
+    String type = in.readUTF();
+    String value = in.readUTF();
+    if ("Id".equals(name) && id.equals(value)) {
+      return new NpcXmlCatalog.Field(type, id);
+    }
+    var scalar = new NpcXmlCatalog.Field(type, value);
+    if (name == null || name.equals("Id") || name.equals("BaseNpcId")) {
+      return scalar;
+    }
+    return common.computeIfAbsent(scalar, alreadyRead -> alreadyRead);
   }
 
   void save(byte[] source, Map<String, Map<String, NpcXmlCatalog.Field>> base,
