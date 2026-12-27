@@ -43,6 +43,12 @@ public final class StagePreloadCache {
       SELECT CAST(_parent_row_id AS INTEGER),COUNT(*) FROM PopInfo
        WHERE _parent_table='Sector' GROUP BY 1
       """;
+  private static final String DIRECT_WAVES = """
+      SELECT CAST(a._parent_row_id AS INTEGER),COUNT(*)
+        FROM PopGroupInfo g JOIN AdditionalNpcPopInfo a ON a.row_id=CAST(g._parent_row_id AS INTEGER)
+       WHERE g._parent_table='AdditionalNpcPopInfo' AND a._parent_table='Sector'
+       GROUP BY 1
+      """;
   private static final String WAVES = """
       SELECT CAST(CASE WHEN a._parent_table='Sector' THEN a._parent_row_id
                   ELSE t._parent_row_id END AS INTEGER),COUNT(*)
@@ -93,8 +99,9 @@ public final class StagePreloadCache {
     if (tables.contains("popinfo")) {
       tally(connection, INITIAL, counts, 0);
     }
-    if (tables.containsAll(List.of("popgroupinfo", "additionalnpcpopinfo", "additionalnpcpopinfostype"))) {
-      tally(connection, WAVES, counts, 1);
+    if (tables.contains("popgroupinfo") && tables.contains("additionalnpcpopinfo")) {
+      String waves = tables.contains("additionalnpcpopinfostype") ? WAVES : DIRECT_WAVES;
+      tally(connection, waves, counts, 1);
     }
     var index = new SectorIndex();
     try (var query = connection.createStatement(); var rows = query.executeQuery(SECTORS)) {

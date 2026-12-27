@@ -70,6 +70,7 @@ public final class StagePreloadRegression {
         var writer = DriverManager.getConnection("jdbc:sqlite:" + path)) {
       install(reader, name.equals("mixed-case"));
       switch (name) {
+        case "direct-waves" -> directWaves(reader);
         case "snapshot" -> checkSnapshot(reader, writer);
         case "mixed-case" -> checkMixedCase(reader);
         case "caller" -> checkCallerTransaction(reader, writer);
@@ -93,6 +94,26 @@ public final class StagePreloadRegression {
       sql.execute("INSERT INTO Sector VALUES(10,'StageInfo','1','Entry','Map/Old.exportedmap','true')");
       sql.execute("INSERT INTO PopInfo VALUES('Sector','10')");
       sql.execute("CREATE TABLE caller_work(value INTEGER)");
+    }
+  }
+
+  private static void directWaves(Connection db) throws SQLException {
+    try (var sql = db.createStatement()) {
+      String parentColumns = "(row_id INTEGER PRIMARY KEY,_parent_table TEXT,_parent_row_id TEXT)";
+      sql.execute("CREATE TABLE AdditionalNpcPopInfo" + parentColumns);
+      sql.execute("CREATE TABLE PopGroupInfo(_parent_table TEXT,_parent_row_id TEXT)");
+      sql.execute("INSERT INTO AdditionalNpcPopInfo VALUES(20,'Sector','10'),"
+          + "(21,'AdditionalNpcPopInfosType','30')");
+      sql.execute("INSERT INTO PopGroupInfo VALUES('AdditionalNpcPopInfo','20'),('AdditionalNpcPopInfo','20')," +
+          "('AdditionalNpcPopInfo','21'),('unrelated','20'),('AdditionalNpcPopInfo','999')");
+      int direct = StagePreloadCache.read(db).get("Stage-A", "Entry").waves();
+      sql.execute("CREATE TABLE AdditionalNpcPopInfosType" + parentColumns);
+      sql.execute("INSERT INTO AdditionalNpcPopInfosType VALUES(30,'Sector','10')");
+      int both = StagePreloadCache.read(db).get("Stage-A", "Entry").waves();
+      System.out.println("STAGE_WAVES direct=" + direct + " both=" + both);
+      if (direct != 2 || both != 3) {
+        throw new AssertionError("direct waves do not depend on a grouped-wave table");
+      }
     }
   }
 
@@ -231,7 +252,7 @@ public final class StagePreloadRegression {
       authored(args[1]);
       return;
     }
-    for (String name : List.of("snapshot", "mixed-case", "caller")) {
+    for (String name : List.of("snapshot", "mixed-case", "caller", "direct-waves")) {
       authored(name);
     }
     runStaticIndex(Path.of(args[0]));

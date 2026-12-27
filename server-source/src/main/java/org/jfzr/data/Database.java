@@ -179,23 +179,10 @@ public final class Database implements AutoCloseable {
         throw new SQLException("Database is closed");
       }
 
-      if (executor != null && executor.inEventLoop() && !executor.isShuttingDown()) {
-        turn = turns.get(executor);
-        if (turn == null) {
-          ReadTurn installed = new ReadTurn();
-          turns.put(executor, installed);
-          try {
-            executor.terminationFuture().addListener(ignored -> finishTurn(executor, installed));
-            turn = installed;
-          } catch (RuntimeException stopped) {
-            turns.remove(executor, installed);
-            log.debug("Event loop closed before its SQLite reader cache was installed", stopped);
-          }
-        }
-        if (turn != null) {
-          physical = turn.idle;
-          turn.idle = null;
-        }
+      turn = readerTurn(executor);
+      if (turn != null) {
+        physical = turn.idle;
+        turn.idle = null;
       }
     }
     if (physical == null) {
@@ -214,6 +201,27 @@ public final class Database implements AutoCloseable {
       checkedOut.add(physical);
     }
     return new DatabaseLease(this, turn, physical).connection;
+  }
+
+  // Called under the database lock; termination removes this loop's cached connection.
+  private ReadTurn readerTurn(io.netty.util.concurrent.EventExecutor executor) {
+    if (executor == null || !executor.inEventLoop() || executor.isShuttingDown()) {
+      return null;
+    }
+    var known = turns.get(executor);
+    if (known != null) {
+      return known;
+    }
+    var installed = new ReadTurn();
+    turns.put(executor, installed);
+    try {
+      executor.terminationFuture().addListener(ignored -> finishTurn(executor, installed));
+      return installed;
+    } catch (RuntimeException stopped) {
+      turns.remove(executor, installed);
+      log.debug("Event loop closed before its SQLite reader cache was installed", stopped);
+      return null;
+    }
   }
 
   private synchronized void finishTurn(
@@ -324,35 +332,47 @@ public final class Database implements AutoCloseable {
       throw new IllegalStateException("\u8bfb\u53d6 schema.sql \u5931\u8d25", currentFailure);
     }
 
-    try (Connection currentConnection = open();
-        Statement currentStatement = currentConnection.createStatement()) {
-      for (String currentText : splitStatements(text)) {
-        currentStatement.execute(currentText);
+    try (Connection connection = open()) {
+      connection.setAutoCommit(false);
+      try {
+        installSchema(connection, text);
+        connection.commit();
+      } catch (SQLException | RuntimeException failure) {
+        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
+        throw failure;
+      }
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("\u5e94\u7528 schema \u5931\u8d25", sqlFailure);
+    }
+    log.info("schema \u5df2\u5e94\u7528");
+  }
+
+  private static void installSchema(Connection connection, String text) throws SQLException {
+    try (Statement statement = connection.createStatement()) {
+      for (String sql : splitStatements(text)) {
+        statement.execute(sql);
       }
 
       // Fresh/minimal probe databases may not have imported SDB tables yet.
       ensureCatalogIndex(
-          currentConnection,
+          connection,
           "ClassInfo",
-          java.util.Set.of("ClassType"),
+          java.util.Set.of("classtype"),
           "CREATE INDEX IF NOT EXISTS idx_track4_class_type_numeric ON ClassInfo(CAST(ClassType AS"
               + " INTEGER))");
       ensureCatalogIndex(
-          currentConnection,
+          connection,
           "Sector",
-          java.util.Set.of("_parent_table", "_parent_row_id", "Id"),
+          java.util.Set.of("_parent_table", "_parent_row_id", "id"),
           "CREATE INDEX IF NOT EXISTS idx_track4_sector_parent_id ON"
               + " Sector(_parent_table,_parent_row_id,Id)");
       // Both indexes are derived solely from immutable authored fields; no role data is read.
-      var questColumns = catalogColumns(currentConnection, "Quest");
-      if (questColumns.contains("Id")) {
-        ensureQuestMembershipIndex(currentStatement, questColumns, "StageIds", "idx_quest_stage_members");
-        ensureQuestMembershipIndex(currentStatement, questColumns,
+      var questColumns = catalogColumns(connection, "Quest");
+      if (questColumns.contains("id")) {
+        ensureQuestMembershipIndex(statement, questColumns, "StageIds", "idx_quest_stage_members");
+        ensureQuestMembershipIndex(statement, questColumns,
             "AcceptCondition_PrecedingQuests", "idx_quest_prerequisite_members");
       }
-      log.info("schema \u5df2\u5e94\u7528");
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("\u5e94\u7528 schema \u5931\u8d25", sqlFailure);
     }
   }
 
@@ -370,7 +390,7 @@ public final class Database implements AutoCloseable {
       throws SQLException {
     var found = new java.util.HashSet<String>();
     // A partial test catalog may be a read-only view. Only real tables can be indexed.
-    String sql = "SELECT p.name FROM sqlite_schema s, pragma_table_info(s.name) p"
+    String sql = "SELECT lower(p.name) FROM sqlite_schema s, pragma_table_info(s.name) p"
         + " WHERE s.type='table' AND s.name=? COLLATE NOCASE";
     try (var query = inputConnection.prepareStatement(sql)) {
       query.setString(1, fixedTable);
@@ -385,7 +405,7 @@ public final class Database implements AutoCloseable {
 
   private static void ensureQuestMembershipIndex(
       Statement statement, java.util.Set<String> columns, String field, String name) throws SQLException {
-    if (columns.contains(field)) {
+    if (columns.contains(field.toLowerCase(java.util.Locale.ROOT))) {
       statement.execute("CREATE INDEX IF NOT EXISTS " + name + " ON Quest(instr(" + field
           + ",'|')," + field + " COLLATE NOCASE,Id)");
     }

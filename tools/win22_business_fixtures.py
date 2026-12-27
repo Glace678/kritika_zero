@@ -43,6 +43,8 @@ def verify(jar, work):
     cp = os.pathsep.join(map(str, (jar, libs)))
     source = ROOT / "server-source/src/test/java"
     files = [source / (name.replace(".", "/") + ".java") for name in CASES]
+    # The reward transfer fixture uses this support class; it is not a thirteenth runnable case.
+    files.append(source / "org/jfzr/data/dao/StageSettlementHistoryRegression.java")
     cmd = ["javac", "--release", "21", "-encoding", "UTF-8", "-cp", cp, "-d", classes, *files]
     if invoke(cmd, work, "compile.log"):
         raise RuntimeError("Fixture compilation failed; inspect the private compile log")

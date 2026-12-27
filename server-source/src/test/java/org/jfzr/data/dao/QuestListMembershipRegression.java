@@ -303,7 +303,76 @@ public final class QuestListMembershipRegression {
     }
   }
 
+  private static int scalar(Connection db, String query) throws Exception {
+    try (var sql = db.createStatement(); var rows = sql.executeQuery(query)) {
+      if (!rows.next()) {
+        throw new AssertionError("missing SQLite result");
+      }
+      return rows.getInt(1);
+    }
+  }
+
+  private static void rejectedSchema(Database game, Connection db, java.sql.Statement sql) throws Exception {
+    sql.execute("CREATE TABLE solo_clear_income(fixture_value INTEGER)");
+    sql.execute("INSERT INTO solo_clear_income VALUES(37)");
+    try {
+      game.applySchema();
+      throw new AssertionError("expected the incompatible private catalog to fail");
+    } catch (IllegalStateException expected) {
+      if (!(expected.getCause() instanceof java.sql.SQLException)) {
+        throw expected;
+      }
+    }
+    int added = scalar(db, "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'");
+    int saved = scalar(db, "SELECT fixture_value FROM solo_clear_income");
+    System.out.println("BOOTSTRAP_REJECT objects=" + added + " preserved=" + saved);
+    if (added != 1 || saved != 37) {
+      throw new AssertionError("failed bootstrap installed part of its schema");
+    }
+    sql.execute("DROP TABLE solo_clear_income");
+  }
+
+  private static void freshSchema(Path file, String check) throws Exception {
+    if (Files.exists(file)) {
+      throw new IllegalArgumentException("new private fixture only");
+    }
+    try (var game = new Database(file.toString());
+        var db = game.open(); var sql = db.createStatement()) {
+      if (check.equals("rollback")) {
+        rejectedSchema(game, db, sql);
+      } else if (!check.equals("case") && !check.equals("ordinary")) {
+        throw new IllegalArgumentException(check);
+      }
+      if (check.equals("case")) {
+        sql.execute("CREATE TABLE cLaSsInFo(cLaSsTyPe TEXT)");
+        sql.execute("CREATE TABLE sEcToR(_PaReNt_TaBlE TEXT,_PArEnT_RoW_Id TEXT,iD TEXT)");
+        sql.execute("CREATE TABLE qUeSt(iD TEXT,sTaGeIdS TEXT,AcCePtCondition_PrEcEdInGqUeStS TEXT)");
+      }
+      game.applySchema();
+      int installed = scalar(db, "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'");
+      game.applySchema();
+      int after = scalar(db, "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'");
+      if (installed < 10 || after != installed) {
+        throw new AssertionError("ordinary schema must be complete and idempotent");
+      }
+      if (check.equals("case")) {
+        int count = scalar(db, "SELECT count(*) FROM sqlite_schema WHERE name IN " +
+            "('idx_track4_class_type_numeric','idx_track4_sector_parent_id'," +
+            "'idx_quest_stage_members','idx_quest_prerequisite_members')");
+        System.out.println("BOOTSTRAP_INDEX actual=" + count);
+        if (count != 4) {
+          throw new AssertionError("ordinary case-insensitive SQLite column names lost indexes");
+        }
+      }
+      System.out.println("BOOTSTRAP_READY " + check + " objects=" + installed);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && args[1].equals("--schema-startup")) {
+      freshSchema(Path.of(args[0]), args[2]);
+      return;
+    }
     if (args.length == 1 && args[0].equals("--collection")) {
       collectionReadiness();
       return;
