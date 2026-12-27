@@ -30,12 +30,13 @@ public final class OrderedXmlBatch {
   /** Feed one private, unpublished builder in source order. A failed load must discard that builder. */
   public static <T> void visit(List<Path> sorted, Supplier<Function<Path, T>> newReader,
       Consumer<T> consume) {
+    checkCancelled();
     int cpus = Runtime.getRuntime().availableProcessors();
     int workers = Math.clamp((cpus - 2) / 2, 1, 3);
     if (workers == 1 || sorted.size() < 4) {
       var reader = newReader.get();
       for (Path path : sorted) {
-        consume.accept(reader.apply(path));
+        consume.accept(readSource(path, reader));
       }
       return;
     }
@@ -89,12 +90,22 @@ public final class OrderedXmlBatch {
   private static <T> List<T> parse(List<Path> group, Function<Path, T> reader) {
     var result = new ArrayList<T>(group.size());
     for (Path path : group) {
-      // A reader can release its current file normally after an interrupt. Do not open the next file.
-      if (Thread.currentThread().isInterrupted()) {
-        throw new CancellationException("Catalog batch cancelled");
-      }
-      result.add(reader.apply(path));
+      result.add(readSource(path, reader));
     }
     return result;
   }
+  private static <T> T readSource(Path path, Function<Path, T> reader) {
+    checkCancelled();
+    T item = reader.apply(path);
+    // Some file readers return normally after interruption. Do not publish that partial batch.
+    checkCancelled();
+    return item;
+  }
+
+  private static void checkCancelled() {
+    if (Thread.currentThread().isInterrupted()) {
+      throw new CancellationException("Catalog batch cancelled");
+    }
+  }
+
 }

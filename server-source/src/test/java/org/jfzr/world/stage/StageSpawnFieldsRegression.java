@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -23,6 +24,10 @@ public final class StageSpawnFieldsRegression {
   private StageSpawnFieldsRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--serial-exit")) {
+      serialExit(args[1]);
+      return;
+    }
     if (args.length == 2 && args[0].equals("--batch-exit")) {
       batchExit(args[1]);
       return;
@@ -43,6 +48,9 @@ public final class StageSpawnFieldsRegression {
     checkDeclaredEndian(StandardCharsets.UTF_16LE);
     checkDeclaredEndian(StandardCharsets.UTF_16BE);
     orderedConsumption();
+    for (var point : List.of("before", "first", "last")) {
+      serialExit(point);
+    }
     if (Runtime.getRuntime().availableProcessors() >= 6) {
       cancelSiblings("reader");
       cancelSiblings("consumer");
@@ -348,6 +356,34 @@ public final class StageSpawnFieldsRegression {
     }
     require(!owner.isAlive() && outcome.get() instanceof InterruptedException && stopped.get() > 0,
         "interrupted owner silently waited for and published the remaining files");
+  }
+
+  private static void serialExit(String point) {
+    var paths = List.of(Path.of("first"), Path.of("second"), Path.of("last"));
+    var opened = new AtomicInteger();
+    var consumed = new AtomicInteger();
+    if (point.equals("before")) {
+      Thread.currentThread().interrupt();
+    }
+    try {
+      org.jfzr.data.OrderedXmlBatch.visit(paths, () -> path -> {
+        opened.incrementAndGet();
+        if (path.toString().equals(point)) {
+          Thread.currentThread().interrupt();
+        }
+        return path;
+      }, path -> consumed.incrementAndGet());
+      throw new AssertionError("cancelled serial owner published a complete batch: " + point);
+    } catch (CancellationException expected) {
+      require(Thread.currentThread().isInterrupted(), "serial owner interrupt was cleared");
+    } finally {
+      Thread.interrupted();
+    }
+    int expectedOpen = point.equals("before") ? 0 : paths.indexOf(Path.of(point)) + 1;
+    int expectedConsumed = Math.max(0, expectedOpen - 1);
+    require(opened.get() == expectedOpen && consumed.get() == expectedConsumed,
+        "interrupted serial reader opened or published another document: " + point);
+    System.out.printf("SERIAL EXIT %s opened=%d consumed=%d%n", point, opened.get(), consumed.get());
   }
 
   private static void orderedConsumption() {
