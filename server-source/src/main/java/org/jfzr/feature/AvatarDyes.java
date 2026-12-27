@@ -92,16 +92,22 @@ public final class AvatarDyes {
                     + " IsNormal='true'");
         var currentRows = findAvatarDyePaletteInfo.executeQuery()) {
       while (currentRows.next()) {
-        for (String color : currentRows.getString(1).split("\\|")) {
-          int k = Integer.parseInt(color);
-          int rate = currentRows.getInt(2);
-          if (rate < 0 || normal.put(k, rate) != null) {
-            throw new IllegalStateException("Ambiguous dye cost");
-          }
-        }
+        addPalettePrice(normal, currentRows.getString(1), currentRows.getInt(2));
       }
     }
     return normal;
+  }
+
+  private static void addPalettePrice(Map<Integer, Integer> prices, String group, int price) {
+    if (price < 0) {
+      throw new IllegalStateException("Ambiguous dye cost");
+    }
+    for (String token : group.split("\\|")) {
+      int color = Integer.parseInt(token);
+      if (prices.put(color, price) != null) {
+        throw new IllegalStateException("Ambiguous dye cost");
+      }
+    }
   }
 
   private static long verifyDyeableWornItem(
@@ -153,7 +159,9 @@ public final class AvatarDyes {
       put.setLong(1, id);
       put.setInt(2, ch);
       put.setInt(3, color);
-      put.executeUpdate();
+      if (put.executeUpdate() != 1) {
+        throw new SQLException("Dye channel was not saved");
+      }
     }
     return cost;
   }
@@ -203,40 +211,45 @@ public final class AvatarDyes {
 
     try (var connection = db.open();
         var tx = new WriteTxn(connection)) {
-      long account;
-      int before;
-      try (var findGameCharacter =
-          connection.prepareStatement(
-              "SELECT ch.account_id,coalesce(a.points,0) FROM game_character ch LEFT JOIN"
-                  + " account_dye_point a ON a.account_id=ch.account_id WHERE ch.id=?")) {
-        findGameCharacter.setLong(1, cid);
-        try (var rows = findGameCharacter.executeQuery()) {
-          if (!rows.next()) {
-            throw new IllegalArgumentException("Unknown character");
-          }
-          account = rows.getLong(1);
-          before = rows.getInt(2);
-        }
-      }
-      var normal = readNormalDyeCosts(connection);
-      int cost = applyDyeRows(connection, cid, input, rules, normal);
-      if (cost > 0) {
-        try (var updateAccountDyePoint =
-            connection.prepareStatement(
-                "UPDATE account_dye_point SET points=points-? WHERE account_id=? AND points>=?")) {
-          updateAccountDyePoint.setInt(1, cost);
-          updateAccountDyePoint.setLong(2, account);
-          updateAccountDyePoint.setInt(3, cost);
-          if (updateAccountDyePoint.executeUpdate() != 1) {
-            throw new IllegalArgumentException("Insufficient dye points");
-          }
-        }
-      }
-
+      var account = walletOwner(connection, cid);
+      var prices = readNormalDyeCosts(connection);
+      int cost = applyDyeRows(connection, cid, input, rules, prices);
+      charge(connection, account.id(), cost);
       tx.commit();
-      return new Wallet(before, before - cost);
+      return new Wallet(account.points(), account.points() - cost);
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Apply dye", sqlFailure);
+    }
+  }
+
+  private record DyeAccount(long id, int points) {}
+
+  private static DyeAccount walletOwner(Connection connection, long character) throws SQLException {
+    String query = "SELECT ch.account_id,coalesce(a.points,0) FROM game_character ch LEFT JOIN"
+        + " account_dye_point a ON a.account_id=ch.account_id WHERE ch.id=?";
+    try (var owner = connection.prepareStatement(query)) {
+      owner.setLong(1, character);
+      try (var row = owner.executeQuery()) {
+        if (!row.next()) {
+          throw new IllegalArgumentException("Unknown character");
+        }
+        return new DyeAccount(row.getLong(1), row.getInt(2));
+      }
+    }
+  }
+
+  private static void charge(Connection connection, long account, int cost) throws SQLException {
+    if (cost == 0) {
+      return;
+    }
+    String update = "UPDATE account_dye_point SET points=points-? WHERE account_id=? AND points>=?";
+    try (var wallet = connection.prepareStatement(update)) {
+      wallet.setInt(1, cost);
+      wallet.setLong(2, account);
+      wallet.setInt(3, cost);
+      if (wallet.executeUpdate() != 1) {
+        throw new IllegalArgumentException("Insufficient dye points");
+      }
     }
   }
 }

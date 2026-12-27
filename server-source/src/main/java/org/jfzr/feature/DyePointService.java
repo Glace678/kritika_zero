@@ -12,6 +12,8 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
 public final class DyePointService {
+  private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(DyePointService.class);
+
   private DyePointService() {}
 
   public static void apply(GameContext ctx, Session clientSession, Packet packet) {
@@ -27,9 +29,11 @@ public final class DyePointService {
               clientSession.characterId(),
               org.jfzr.protocol.PlayerEquipInfoBuilder.dyes(packet.body()));
     } catch (IllegalArgumentException rejected) {
-      ctx.sendRaw(
-          clientSession,
-          new Packet(0xE237, new org.jfzr.protocol.PacketWriter().u32(1).toByteArray()));
+      reply(ctx, clientSession, 1);
+      return;
+    } catch (IllegalStateException failure) {
+      LOG.error("Could not commit dye change for role {}", clientSession.characterId(), failure);
+      reply(ctx, clientSession, 1);
       return;
     }
     try {
@@ -41,12 +45,13 @@ public final class DyePointService {
 
       WearSync.publish(ctx, clientSession);
     } catch (RuntimeException unavailable) {
-      org.slf4j.LoggerFactory.getLogger(DyePointService.class)
-          .warn("Dye committed; selection will restore the saved appearance", unavailable);
+      LOG.warn("Dye committed; selection will restore the saved appearance", unavailable);
     }
-    ctx.sendRaw(
-        clientSession,
-        new Packet(0xE237, new org.jfzr.protocol.PacketWriter().u32(0).toByteArray()));
+    reply(ctx, clientSession, 0);
+  }
+
+  private static void reply(GameContext context, Session session, int result) {
+    context.sendRaw(session, new Packet(0xE237, new org.jfzr.protocol.PacketWriter().u32(result).toByteArray()));
   }
 
   public static void purchase(GameContext gameContext, Session clientSession, Packet packet) {

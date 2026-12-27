@@ -90,7 +90,9 @@ public final class SoloGuildProgress {
         insertP.setInt(1, rules.fatigueXp);
         insertP.setInt(2, rules.spPerLevel);
         insertP.setString(3, rules.soloPassive);
-        insertP.executeUpdate();
+        if (insertP.executeUpdate() != 1) {
+          throw new SQLException("Guild rule was not saved");
+        }
       }
       try (var currentInsertP =
           connection.prepareStatement(
@@ -99,7 +101,9 @@ public final class SoloGuildProgress {
         for (int i = 0; i < rules.thresholds.size(); i++) {
           currentInsertP.setInt(1, i + 1);
           currentInsertP.setInt(2, rules.thresholds.get(i));
-          currentInsertP.executeUpdate();
+          if (currentInsertP.executeUpdate() != 1) {
+            throw new SQLException("Guild level threshold was not saved");
+          }
         }
       }
       tx.commit();

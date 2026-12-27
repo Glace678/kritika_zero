@@ -6,8 +6,6 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -15,17 +13,14 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.CombatActionRouter;
 import org.jfzr.handler.GameHandler;
-import org.jfzr.handler.StageSectorRouter;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
-import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -84,6 +79,10 @@ public final class PhaseBStageReplayRegression {
 
   private static boolean runTargeted(String mode, GameContext ctx, GameHandler handler,
       Session session, EmbeddedChannel channel, Database db) throws Exception {
+    if (mode.startsWith("--ordinary-wardrobe-")) {
+      org.jfzr.feature.WardrobeCommitRegression.run(mode, ctx, session, channel, db);
+      return true;
+    }
     if ("--ordinary-guild-application".equals(mode)) {
       copyStaticTables(db, List.of("guild_application", "guild_invitation"), false);
       org.jfzr.game.ZenithGuildStageRegression.applicationRoute(
@@ -222,7 +221,7 @@ public final class PhaseBStageReplayRegression {
         "character_exp_event", "account_item_package_fever", "account_secondary_password_state",
         "character_quest", "character_quest_history", "character_equipment", "character_inventory",
         "stage_frame_segment", "sector_frame_segment", "p3_status_revision", "p3_worn",
-        "p4_avatar_visibility", "p4_hidden_equipment", "p4_daily_mission", "p4_daily_counter",
+        "p3_dye", "AvatarDyePaletteInfo", "p4_avatar_visibility", "p4_hidden_equipment", "p4_daily_mission", "p4_daily_counter",
         "p4_daily_evidence", "account_protocol_option", "account_event_nominee",
         "account_login_attendance", "account_login_card", "account_login_redraw_card",
         "character_fatigue", "character_quest_title", "p4_selected_title", "account_vip",
