@@ -101,7 +101,8 @@ public final class UniversalStageCatalog {
       }
       org.jfzr.data.OrderedXmlBatch.visit(files, () -> {
         StageXml xml = StageXml.newReader();
-        return path -> readFile(path, directory, xml);
+        var graphs = new StageGraphReader();
+        return path -> readFile(path, directory, xml, graphs);
       }, this::merge);
     }
 
@@ -119,7 +120,7 @@ public final class UniversalStageCatalog {
       return false;
     }
 
-    private static StageFile readFile(Path file, Path directory, StageXml xml) {
+    private static StageFile readFile(Path file, Path directory, StageXml xml, StageGraphReader graphs) {
       String source = directory.relativize(file).toString().replace('\\', '/');
       try {
         var parsed = xml.parse(file);
@@ -131,7 +132,7 @@ public final class UniversalStageCatalog {
         if (rows.isEmpty()) {
           throw new IllegalArgumentException("No stage record");
         }
-        var stages = rows.stream().map(row -> StageGraphReader.read(source, row)).toList();
+        var stages = rows.stream().map(row -> graphs.readStage(source, row)).toList();
         // Do not retain the XML field tree once the stage graphs have been projected.
         return new StageFile(source, parsed.codec(), parsed.digest(), stages, null);
       } catch (Exception failure) {

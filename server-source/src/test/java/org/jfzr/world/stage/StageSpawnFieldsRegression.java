@@ -6,8 +6,6 @@ package org.jfzr.world.stage;
 
 import java.io.StringReader;
 import java.nio.charset.Charset;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CancellationException;
@@ -41,16 +39,14 @@ public final class StageSpawnFieldsRegression {
       return;
     }
     if (args.length == 2 && args[0].equals("--declared-endian")) {
-      checkDeclaredEndian(Charset.forName(args[1]));
+      StageXmlEncodingRegression.checkDeclaredEndian(Charset.forName(args[1]));
       return;
     }
     run();
   }
 
   static void run() throws Exception {
-    formatBoundaries();
-    checkDeclaredEndian(StandardCharsets.UTF_16LE);
-    checkDeclaredEndian(StandardCharsets.UTF_16BE);
+    StageXmlEncodingRegression.run();
     orderedConsumption();
     interruptPublication(1);
     interruptPublication(240);
@@ -112,91 +108,6 @@ public final class StageSpawnFieldsRegression {
     require(middle.first.tag.equals("n") && middle.first.next.tag.equals("m")
         && middle.first.next.next == null && next.first.tag.equals("leaf")
         && next.first.next == null, "a cousin must never appear in its neighbour's child list");
-  }
-
-  private static void formatBoundaries() throws Exception {
-    Path file = Files.createTempFile("stage-value-formats-", ".xml");
-    try {
-      var reader = new StageXml();
-      String sample = "<allm><item type='T' unused='skip'><!--ignored--><v value=' 雪&amp;光🐉 '/>"
-          + "<v value='second'/><nested><v value='hidden'/></nested><empty/></item></allm>";
-      Charset[] encodings = {StandardCharsets.UTF_8, StandardCharsets.UTF_16LE, StandardCharsets.UTF_16BE,
-          Charset.forName("UTF-32LE"), Charset.forName("UTF-32BE")};
-      for (var charset : encodings) {
-        byte[] data = ("\uFEFF" + sample).getBytes(charset);
-        Files.write(file, data);
-        var parsed = reader.parse(file);
-        require(parsed.codec().equals(charset.name()), "physical BOM was not retained");
-        var digest = java.security.MessageDigest.getInstance("SHA-256").digest(data);
-        require(java.util.HexFormat.of().formatHex(digest).equals(parsed.digest()), "original digest changed");
-        require(parsed.root().type.equals("T") && StageXml.child(parsed.root(), "v").value.equals(" 雪&光🐉 "),
-            "lost direct value, duplicate order or decoded entities");
-        boolean direct = StageXml.children(parsed.root(), "v").size() == 2;
-        require(direct && StageXml.field(parsed.root(), "empty").isEmpty(),
-            "nested value leaked or absent attribute changed");
-      }
-      rejectTruncatedUtf32(reader, file, sample);
-      Files.writeString(file, "<allm><a/><b/></allm>");
-      try {
-        reader.parse(file);
-        throw new AssertionError("multiple definitions accepted");
-      } catch (IllegalArgumentException expected) {
-        require(expected.getMessage().contains("exactly one"), "wrong multi-definition rejection");
-      }
-      Files.writeString(file, sample);
-      require(reader.parse(file).root().tag.equals("item"), "previous rejection contaminated the next document");
-    } finally {
-      Files.delete(file);
-    }
-  }
-
-  private static void checkDeclaredEndian(Charset encoding) throws Exception {
-    var reader = new StageXml();
-    var file = Files.createTempFile("stage-endian-declaration-", ".xml");
-    try {
-      String head = "<?xml version='1.0' encoding='" + encoding.name() + "'?>";
-      String body = "<allm><Definition><Id value='雪&amp;河🐉'/></Definition></allm>";
-      byte[] raw = (head + body).getBytes(encoding);
-      Files.write(file, raw);
-      var independent = javax.xml.parsers.DocumentBuilderFactory.newDefaultInstance().newDocumentBuilder();
-      var dom = independent.parse(new java.io.ByteArrayInputStream(raw));
-      var id = (org.w3c.dom.Element) dom.getElementsByTagName("Id").item(0);
-      String expected = id.getAttribute("value");
-      StageXml.Parsed parsed;
-      try {
-        parsed = reader.parse(file);
-      } catch (java.io.IOException | org.xml.sax.SAXException failure) {
-        throw new AssertionError("valid explicit " + encoding.name() + " without a BOM was refused", failure);
-      }
-      var expectedDigest = java.security.MessageDigest.getInstance("SHA-256").digest(raw);
-      require(parsed.codec().equals(encoding.name()) && StageXml.field(parsed.root(), "Id").equals(expected)
-          && parsed.digest().equals(java.util.HexFormat.of().formatHex(expectedDigest)), "declared-endian data");
-      Files.write(file, (head.replace(encoding.name(), "UTF-8") + body).getBytes(encoding));
-      try {
-        reader.parse(file);
-        throw new AssertionError("a contradictory physical encoding was accepted");
-      } catch (java.io.IOException | org.xml.sax.SAXException expectedFailure) {
-        require(expectedFailure.getMessage() != null, "missing encoding mismatch error");
-      }
-      Files.write(file, raw);
-      require(reader.parse(file).digest().equals(parsed.digest()), "failed reads cannot pollute the next digest");
-      System.out.println("DECLARED_ENDIAN " + encoding.name() + " same fields and exact source SHA");
-    } finally {
-      Files.deleteIfExists(file);
-    }
-  }
-
-  private static void rejectTruncatedUtf32(StageXml reader, Path file, String sample) throws Exception {
-    for (String name : new String[]{"UTF-32LE", "UTF-32BE"}) {
-      byte[] physical = ("\uFEFF" + sample).getBytes(Charset.forName(name));
-      Files.write(file, java.util.Arrays.copyOf(physical, physical.length - 1));
-      try {
-        reader.parse(file);
-        throw new AssertionError("accepted truncated " + name);
-      } catch (java.io.IOException | org.xml.sax.SAXException expected) {
-        require(expected.getMessage() != null, "missing truncation reason");
-      }
-    }
   }
 
   private static void interruptPublication(int stopAt) {

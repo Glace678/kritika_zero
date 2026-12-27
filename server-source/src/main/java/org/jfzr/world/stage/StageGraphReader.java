@@ -17,8 +17,9 @@ import java.util.Map;
 import org.jfzr.world.stage.StageGraph.*;
 
 final class StageGraphReader {
-  // Most spawns face the same way. Keep immutable vectors within this stage only.
+  // Published points and directions are immutable; the text keys preserve exact authored spellings.
   private final Map<String, Vector> directions = new HashMap<>();
+  private final Map<String, Point> positions = new HashMap<>();
 
   static StageGraph read(String source, StageNode stage) {
     return new StageGraphReader().readStage(source, stage);
@@ -28,7 +29,7 @@ final class StageGraphReader {
     return directions.computeIfAbsent(text, StageXml::vector);
   }
 
-  private StageGraph readStage(String source, StageNode stage) {
+  StageGraph readStage(String source, StageNode stage) {
     if (!"Apple::Sdb::StageInfo".equals(stage.type)) {
       throw new IllegalArgumentException("Unexpected stage type in " + source);
     }
@@ -230,6 +231,23 @@ final class StageGraphReader {
         flag(values, "NotifyKillCountToUi"), flag(values, "NotifyActivateDelayToUi"));
   }
 
+  private Point spawnPoint(String raw, boolean initial) {
+    Point known = positions.get(raw);
+    if (known != null) {
+      return known;
+    }
+    var values = components(raw);
+    if (values.length == 2) {
+      var point = new Point(values[0], values[1]);
+      positions.put(raw, point);
+      return point;
+    }
+    if (initial && values.length == 3 && values[1] == 0) {
+      return null; // A legacy initial actor keeps its opaque source, never a guessed 2D coordinate.
+    }
+    throw new IllegalArgumentException("Invalid spawn position: " + raw);
+  }
+
   private List<Population> populations(StageNode group, boolean initial) {
     var population = new ArrayList<Population>();
     for (var row : rows(group, "PopInfos")) {
@@ -239,13 +257,7 @@ final class StageGraphReader {
       var fields = StageSpawnFields.read(row);
       String raw = fields.position();
       String facing = fields.direction();
-      var values = components(raw);
-      Point position = null;
-      if (values.length == 2) {
-        position = new Point(values[0], values[1]);
-      } else if (!initial || values.length != 3 || values[1] != 0) {
-        throw new IllegalArgumentException("Invalid spawn position: " + raw);
-      }
+      Point position = spawnPoint(raw, initial);
       population.add(new Population(population.size(), fields.requiredNpc(), fields.action(),
           fields.team().isEmpty() ? "NPC" : fields.team(), fields.location(),
           raw, facing, position, direction(facing), fields.duplicateGeometry()));

@@ -7,6 +7,7 @@
 package org.jfzr.world.stage;
 
 import java.io.ByteArrayInputStream;
+import java.io.InputStreamReader;
 import java.math.BigDecimal;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -18,7 +19,10 @@ import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import javax.xml.stream.XMLInputFactory;
+import javax.xml.stream.XMLStreamException;
 import org.xml.sax.InputSource;
+import org.xml.sax.SAXException;
 
 final class StageXml {
   private final StageNode.Reader reader;
@@ -49,9 +53,9 @@ final class StageXml {
       if (encoding != UTF16_LE_XML && encoding != UTF16_BE_XML) {
         input.setEncoding(encoding.charset().name());
       }
-      if (prefix == 4) {
-        // SAX providers need not recognize endian-qualified UTF-32 byte-stream aliases.
-        input.setCharacterStream(new java.io.InputStreamReader(bytes, encoding.charset().newDecoder()));
+      if (encoding.isUtf32()) {
+        checkUtf32Declaration(data, encoding);
+        input.setCharacterStream(new InputStreamReader(bytes, encoding.charset().newDecoder()));
       }
       var root = reader.read(input);
       if (!"allm".equals(root.tag)) {
@@ -66,7 +70,41 @@ final class StageXml {
     }
   }
 
-  private record Encoding(Charset charset, int prefix) {}
+  private record Encoding(Charset charset, int prefix) {
+    boolean isUtf32() {
+      return charset.name().startsWith("UTF-32");
+    }
+  }
+
+  // A SAX character stream cannot notice a declaration that contradicts its physical UTF-32 order.
+  // Read START_DOCUMENT only; the normal stage parser still validates the complete original stream.
+  private static void checkUtf32Declaration(byte[] data, Encoding encoding) throws Exception {
+    var factory = XMLInputFactory.newDefaultFactory();
+    factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+    factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+    int prefix = encoding.prefix();
+    var bytes = new ByteArrayInputStream(data, prefix, data.length - prefix);
+    try (var text = new InputStreamReader(bytes, encoding.charset().newDecoder())) {
+      var header = factory.createXMLStreamReader(text);
+      try {
+        String declared = header.getCharacterEncodingScheme();
+        if (declared == null) {
+          if (prefix == 0) {
+            throw new SAXException("Unmarked UTF-32 stage XML needs an endian-qualified declaration");
+          }
+          return;
+        }
+        boolean genericWithBom = prefix > 0 && declared.equalsIgnoreCase("UTF-32");
+        if (!genericWithBom && !declared.equalsIgnoreCase(encoding.charset().name())) {
+          throw new SAXException("Stage XML declaration " + declared + " conflicts with " + encoding.charset());
+        }
+      } finally {
+        header.close();
+      }
+    } catch (XMLStreamException malformed) {
+      throw new SAXException("Malformed UTF-32 stage XML declaration", malformed);
+    }
+  }
 
   private static final Encoding UTF8 = new Encoding(StandardCharsets.UTF_8, 0);
   private static final Encoding UTF8_BOM = new Encoding(StandardCharsets.UTF_8, 3);
@@ -78,6 +116,9 @@ final class StageXml {
   private static final byte[] BE_DECL = "<?xml".getBytes(StandardCharsets.UTF_16BE);
   private static final Encoding UTF32_LE = new Encoding(Charset.forName("UTF-32LE"), 4);
   private static final Encoding UTF32_BE = new Encoding(Charset.forName("UTF-32BE"), 4);
+
+  private static final Encoding UTF32_LE_XML = new Encoding(UTF32_LE.charset(), 0);
+  private static final Encoding UTF32_BE_XML = new Encoding(UTF32_BE.charset(), 0);
 
   private static boolean hasXmlDeclaration(byte[] data, byte[] tag, int characterByte) {
     if (data.length < tag.length + 2 || !java.util.Arrays.equals(data, 0, tag.length, tag, 0, tag.length)) {
@@ -97,6 +138,12 @@ final class StageXml {
       }
       if (signature == 0x003c003f && hasXmlDeclaration(data, BE_DECL, 1)) {
         return UTF16_BE_XML;
+      }
+      if (signature == 0x3c000000) {
+        return UTF32_LE_XML;
+      }
+      if (signature == 0x0000003c) {
+        return UTF32_BE_XML;
       }
       if (signature == 0xfffe0000) {
         return UTF32_LE;
