@@ -23,6 +23,7 @@ import java.util.Set;
 public final class Epa {
     private static final int MAX_EXPANSIONS = 256;
     private static final double SEED_MARGIN = 1e-14;
+    private static final List<Vec3> GRID_DIRECTIONS = gridDirections();
 
     public enum State {
         CONVERGED, SEPARATED, NO_INTERIOR_SEED, UNRESOLVED
@@ -86,42 +87,58 @@ public final class Epa {
     }
 
     private static List<Vec3> seedDirections(List<Vec3> simplex) {
-        List<Vec3> directions = new ArrayList<>();
-        if (simplex.size() >= 3) {
-            Vec3 anchor = simplex.getFirst();
-            Vec3 normal = simplex.get(1).minus(anchor).cross(simplex.get(2).minus(anchor));
-            if (normal.normSquared() > 0) {
-                directions.add(normal);
-                directions.add(normal.times(-1));
-            }
+        if (simplex.size() < 3) {
+            return GRID_DIRECTIONS;
         }
+        Vec3 anchor = simplex.getFirst();
+        Vec3 normal = simplex.get(1).minus(anchor).cross(simplex.get(2).minus(anchor));
+        if (!(normal.normSquared() > 0)) {
+            return GRID_DIRECTIONS;
+        }
+        List<Vec3> directions = new ArrayList<>(2 + GRID_DIRECTIONS.size());
+        directions.add(normal);
+        directions.add(normal.times(-1));
+        directions.addAll(GRID_DIRECTIONS);
+        return directions;
+    }
+
+    private static List<Vec3> gridDirections() {
+        List<Vec3> directions = new ArrayList<>(26);
         for (int x = -1; x <= 1; x++) {
             for (int y = -1; y <= 1; y++) {
-                for (int z = -1; z <= 1; z++) {
-                    if (x != 0 || y != 0 || z != 0) {
-                        directions.add(new Vec3(x, y, z));
-                    }
+                directions.add(new Vec3(x, y, -1));
+                if (x != 0 || y != 0) {
+                    directions.add(new Vec3(x, y, 0));
                 }
+                directions.add(new Vec3(x, y, 1));
             }
         }
-        return directions;
+        return List.copyOf(directions);
     }
 
     private static List<Vec3> tetraWithNewTip(List<Vec3> vertices) {
         int tip = vertices.size() - 1;
         Vec3 fourth = vertices.get(tip);
-        for (int first = 0; first < tip; first++) {
-            for (int second = first + 1; second < tip; second++) {
-                for (int third = second + 1; third < tip; third++) {
-                    Vec3 anchor = vertices.get(first);
-                    Vec3 secondPoint = vertices.get(second);
-                    Vec3 thirdPoint = vertices.get(third);
-                    double margin = SimplexProjection.interiorMargin(anchor, secondPoint, thirdPoint, fourth);
-                    if (margin > SEED_MARGIN
-                            && SimplexProjection.containsOriginStrictly(anchor, secondPoint, thirdPoint, fourth)) {
-                        return List.of(anchor, secondPoint, thirdPoint, fourth);
-                    }
+        for (int first = 0; first < tip - 2; first++) {
+            Vec3 anchor = vertices.get(first);
+            for (int second = first + 1; second < tip - 1; second++) {
+                List<Vec3> result = tryThirdPoint(vertices, anchor, second, tip, fourth);
+                if (result != null) {
+                    return result;
                 }
+            }
+        }
+        return null;
+    }
+
+    private static List<Vec3> tryThirdPoint(List<Vec3> vertices, Vec3 anchor, int second, int tip, Vec3 fourth) {
+        Vec3 secondPoint = vertices.get(second);
+        for (int third = second + 1; third < tip; third++) {
+            Vec3 thirdPoint = vertices.get(third);
+            double margin = SimplexProjection.interiorMargin(anchor, secondPoint, thirdPoint, fourth);
+            if (margin > SEED_MARGIN
+                    && SimplexProjection.containsOriginStrictly(anchor, secondPoint, thirdPoint, fourth)) {
+                return List.of(anchor, secondPoint, thirdPoint, fourth);
             }
         }
         return null;

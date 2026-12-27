@@ -4,18 +4,21 @@
 // 【安全修改指南】同时用长数字、复杂转义和尾随内容核对，不用近似数值替代原精度。
 package org.jfzr.physics;
 
-
-
 final class WaterZoneJsonCursor {
+  // Up to 15 decimal digits fit exactly in both a long and a double before the single division.
+  private static final long[] DECIMAL_SCALE = {
+    1L, 10L, 100L, 1_000L, 10_000L, 100_000L, 1_000_000L, 10_000_000L,
+    100_000_000L, 1_000_000_000L, 10_000_000_000L, 100_000_000_000L,
+    1_000_000_000_000L, 10_000_000_000_000L, 100_000_000_000_000L, 1_000_000_000_000_000L
+  };
+
   final String json;
-
   final int length;
-
   int cursor;
 
   WaterZoneJsonCursor(String text) {
-    this.json = text;
-    this.length = text.length();
+    json = text;
+    length = text.length();
   }
 
   void ensureEof() {
@@ -24,85 +27,38 @@ final class WaterZoneJsonCursor {
     }
   }
 
-  void expect(char want) {
-    if (cursor >= length || json.charAt(cursor) != want) {
-      throw new IllegalArgumentException("expected " + want);
+  private boolean take(char wanted) {
+    if (cursor == length || json.charAt(cursor) != wanted) {
+      return false;
     }
-
     cursor++;
+    return true;
+  }
+
+  void expect(char wanted) {
+    if (!take(wanted)) {
+      throw new IllegalArgumentException("expected " + wanted);
+    }
   }
 
   void skipWs() {
     while (cursor < length) {
-      char c = json.charAt(cursor);
-      if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-        cursor++;
-      } else {
-        break;
+      char next = json.charAt(cursor);
+      if (next != ' ' && next != '\t' && next != '\r' && next != '\n') {
+        return;
       }
+      cursor++;
     }
   }
 
   void skipValue() {
     skipWs();
-    if (cursor >= length) {
+    if (cursor == length) {
       throw new IllegalArgumentException("unexpected eof");
     }
-
-    char c = json.charAt(cursor);
-    switch (c) {
-      case '{' -> {
-        cursor++;
-        skipWs();
-        if (cursor < length && json.charAt(cursor) == '}') {
-          cursor++;
-          return;
-        }
-        while (true) {
-          skipWs();
-          str();
-          skipWs();
-          expect(':');
-          skipValue();
-          skipWs();
-          if (cursor >= length) {
-            throw new IllegalArgumentException("unclosed obj");
-          }
-
-          char ch = json.charAt(cursor++);
-          if (ch == '}') {
-            return;
-          }
-
-          if (ch != ',') {
-            throw new IllegalArgumentException("expected , or }");
-          }
-        }
-      }
-      case '[' -> {
-        cursor++;
-        skipWs();
-        if (cursor < length && json.charAt(cursor) == ']') {
-          cursor++;
-          return;
-        }
-        while (true) {
-          skipValue();
-          skipWs();
-          if (cursor >= length) {
-            throw new IllegalArgumentException("unclosed arr");
-          }
-
-          char ch = json.charAt(cursor++);
-          if (ch == ']') {
-            return;
-          }
-
-          if (ch != ',') {
-            throw new IllegalArgumentException("expected , or ]");
-          }
-        }
-      }
+    switch (json.charAt(cursor)) {
+      case '{' -> skipContainer('}');
+      case '[' -> skipContainer(']');
       case '"' -> str();
       case 't' -> lit("true");
       case 'f' -> lit("false");
@@ -111,169 +67,161 @@ final class WaterZoneJsonCursor {
     }
   }
 
+  private void skipContainer(char end) {
+    cursor++;
+    skipWs();
+    if (take(end)) {
+      return;
+    }
+    while (true) {
+      if (end == '}') {
+        skipWs();
+        str();
+        skipWs();
+        expect(':');
+      }
+      skipValue();
+      skipWs();
+      if (cursor == length) {
+        throw new IllegalArgumentException(end == '}' ? "unclosed obj" : "unclosed arr");
+      }
+      char delimiter = json.charAt(cursor++);
+      if (delimiter == end) {
+        return;
+      }
+      if (delimiter != ',') {
+        throw new IllegalArgumentException("expected , or " + end);
+      }
+    }
+  }
+
   String str() {
-    if (cursor >= length || json.charAt(cursor) != '"') {
+    if (!take('"')) {
       throw new IllegalArgumentException("expected string");
     }
-
-    cursor++;
     int start = cursor;
     while (cursor < length) {
-      char c = json.charAt(cursor);
-      if (c == '"') {
-        String currentText = json.substring(start, cursor);
+      char next = json.charAt(cursor);
+      if (next == '"') {
+        String value = json.substring(start, cursor);
         cursor++;
-        return currentText;
+        return value;
       }
-      if (c == '\\') {
-        break;
+      if (next == '\\') {
+        return escapedString(start);
       }
-
-      if (c < 0x20) {
-        throw new IllegalArgumentException("control char");
-      }
-
+      requirePrintable(next);
       cursor++;
     }
-    var decoded = new StringBuilder(json.substring(start, cursor));
+    throw new IllegalArgumentException("unclosed string");
+  }
+
+  private String escapedString(int start) {
+    var result = new StringBuilder(json.substring(start, cursor));
     while (cursor < length) {
-      char c = json.charAt(cursor++);
-      if (c == '"') {
-        return decoded.toString();
+      char next = json.charAt(cursor++);
+      if (next == '"') {
+        return result.toString();
       }
-
-      if (c == '\\') {
-        if (cursor >= length) {
-          throw new IllegalArgumentException("eof in escape");
-        }
-
-        char e = json.charAt(cursor++);
-        switch (e) {
-          case '"', '\\', '/' -> decoded.append(e);
-          case 'b' -> decoded.append('\b');
-          case 'f' -> decoded.append('\f');
-          case 'n' -> decoded.append('\n');
-          case 'r' -> decoded.append('\r');
-          case 't' -> decoded.append('\t');
-          case 'u' -> {
-            if (cursor + 4 > length) {
-              throw new IllegalArgumentException("bad unicode");
-            }
-
-            decoded.append((char) Integer.parseInt(json, cursor, cursor + 4, 16));
-            cursor += 4;
-          }
-          default -> throw new IllegalArgumentException("bad escape");
-        }
+      if (next == '\\') {
+        result.append(readEscape());
       } else {
-        if (c < 0x20) {
-          throw new IllegalArgumentException("control char");
-        }
-
-        decoded.append(c);
+        requirePrintable(next);
+        result.append(next);
       }
     }
     throw new IllegalArgumentException("unclosed string");
+  }
+
+  private static void requirePrintable(char next) {
+    if (next < 0x20) {
+      throw new IllegalArgumentException("control char");
+    }
+  }
+
+  private char readEscape() {
+    if (cursor == length) {
+      throw new IllegalArgumentException("eof in escape");
+    }
+    char symbol = json.charAt(cursor++);
+    return switch (symbol) {
+      case '"', '\\', '/' -> symbol;
+      case 'b' -> '\b';
+      case 'f' -> '\f';
+      case 'n' -> '\n';
+      case 'r' -> '\r';
+      case 't' -> '\t';
+      case 'u' -> unicodeEscape();
+      default -> throw new IllegalArgumentException("bad escape");
+    };
+  }
+
+  private char unicodeEscape() {
+    if (length - cursor < 4) {
+      throw new IllegalArgumentException("bad unicode");
+    }
+    char value = (char) Integer.parseInt(json, cursor, cursor + 4, 16);
+    cursor += 4;
+    return value;
   }
 
   void lit(String word) {
     if (!json.regionMatches(cursor, word, 0, word.length())) {
       throw new IllegalArgumentException("bad literal");
     }
-
     cursor += word.length();
   }
 
   double readDouble() {
     int start = cursor;
-    boolean neg = false;
-    if (cursor < length && json.charAt(cursor) == '-') {
-      neg = true;
-      cursor++;
-    }
-    long intPart = 0;
-    int digits = 0;
-    while (cursor < length) {
-      char c = json.charAt(cursor);
-      if (c >= '0' && c <= '9') {
-        intPart = intPart * 10 + (c - '0');
-        digits++;
-        cursor++;
-      } else {
-        break;
-      }
-    }
-    if (digits == 0) {
+    boolean negative = take('-');
+    int integerStart = cursor;
+    long digits = decimalDigits(0);
+    int integerLength = cursor - integerStart;
+    if (integerLength == 0) {
       throw new IllegalArgumentException("bad number");
     }
-
-    if (digits <= 15 && cursor < length && json.charAt(cursor) == '.') {
-      int dot = cursor++;
-      long frac = 0;
-      double scale = 1.0;
-      int fdigits = 0;
-      while (cursor < length) {
-        char c = json.charAt(cursor);
-        if (c >= '0' && c <= '9') {
-          if (fdigits < 15) {
-            frac = frac * 10 + (c - '0');
-            scale *= 10.0;
-          }
-          fdigits++;
-          cursor++;
-        } else {
-          break;
-        }
-      }
-      if (fdigits == 0) {
+    int fractionLength = 0;
+    if (take('.')) {
+      int fractionStart = cursor;
+      digits = decimalDigits(digits);
+      fractionLength = cursor - fractionStart;
+      if (fractionLength == 0) {
         throw new IllegalArgumentException("bad fraction");
       }
-
-      if (cursor >= length || (json.charAt(cursor) != 'e' && json.charAt(cursor) != 'E')) {
-        if (digits + fdigits <= 15) {
-          double val = intPart + (frac / scale);
-          return neg ? -val : val;
-        }
-        return Double.parseDouble(json.substring(start, cursor));
-      }
-      cursor = dot;
-    } else if (digits <= 15
-        && (cursor >= length
-            || (json.charAt(cursor) != '.'
-                && json.charAt(cursor) != 'e'
-                && json.charAt(cursor) != 'E'))) {
-      return neg ? -(double) intPart : (double) intPart;
     }
-    return readPreciseNumber(start);
+    if (take('e') || take('E')) {
+      readExponent();
+      return Double.parseDouble(json.substring(start, cursor));
+    }
+    if (integerLength + fractionLength >= DECIMAL_SCALE.length) {
+      return Double.parseDouble(json.substring(start, cursor));
+    }
+    double value = (double) digits / DECIMAL_SCALE[fractionLength];
+    return negative ? -value : value;
   }
 
-  double readPreciseNumber(int start) {
-    if (cursor < length && json.charAt(cursor) == '.') {
+  private long decimalDigits(long value) {
+    while (cursor < length) {
+      char next = json.charAt(cursor);
+      if (next < '0' || next > '9') {
+        break;
+      }
+      // Long inputs use Double.parseDouble from the original text, not this accumulator.
+      value = value * 10 + (next - '0');
       cursor++;
-      int f = 0;
-      while (cursor < length && json.charAt(cursor) >= '0' && json.charAt(cursor) <= '9') {
-        cursor++;
-        f++;
-      }
-      if (f == 0) {
-        throw new IllegalArgumentException("bad fraction");
-      }
     }
-    if (cursor < length && (json.charAt(cursor) == 'e' || json.charAt(cursor) == 'E')) {
-      cursor++;
-      if (cursor < length && (json.charAt(cursor) == '+' || json.charAt(cursor) == '-')) {
-        cursor++;
-      }
+    return value;
+  }
 
-      int e = 0;
-      while (cursor < length && json.charAt(cursor) >= '0' && json.charAt(cursor) <= '9') {
-        cursor++;
-        e++;
-      }
-      if (e == 0) {
-        throw new IllegalArgumentException("bad exponent");
-      }
+  private void readExponent() {
+    if (!take('+')) {
+      take('-');
     }
-    return Double.parseDouble(json.substring(start, cursor));
+    int start = cursor;
+    decimalDigits(0);
+    if (cursor == start) {
+      throw new IllegalArgumentException("bad exponent");
+    }
   }
 }

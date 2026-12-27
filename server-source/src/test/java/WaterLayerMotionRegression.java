@@ -31,6 +31,7 @@ public final class WaterLayerMotionRegression {
     Path work = Path.of(args[0]);
     Files.createDirectory(work);
     Path resources = Path.of(args[1]).toRealPath();
+    checkDecimalNavigation(work);
     Path nav = navigation(work);
     System.setProperty("jfzr.p9.physics", "true");
     System.setProperty("jfzr.p10.fluid", "true");
@@ -45,6 +46,24 @@ public final class WaterLayerMotionRegression {
       noOptIn(work, resources);
     }
     System.out.println("PASS room layer transition and normal stage motion");
+  }
+
+  private static void checkDecimalNavigation(Path work) throws Exception {
+    String[] decimals = {"1.118", "-2.119", "4.137", "8.274", "16.548", "-0.0",
+        "0.123456789012345", "12345678901234.5", "2.2250738585072014e-308", "1.017e+1"};
+    var zones = new java.util.StringJoiner(",", "{\"zones\":[", "]}");
+    for (String decimal : decimals) {
+      zones.add(zone(0, 1, 0).replace("\"surfaceY\":0.0", "\"surfaceY\":" + decimal));
+    }
+    Path nav = work.resolve("decimal-surfaces.json");
+    Files.writeString(nav, zones.toString());
+    var observed = WaterZoneInteractionService.load(nav);
+    check(observed.size() == decimals.length, "decimal surfaces missing");
+    for (int i = 0; i < decimals.length; i++) {
+      long expected = Double.doubleToRawLongBits(Double.parseDouble(decimals[i]));
+      long actual = Double.doubleToRawLongBits(observed.get(i).y());
+      check(expected == actual, "navigation decimal rounded twice: " + decimals[i]);
+    }
   }
 
   private static Path navigation(Path work) throws Exception {

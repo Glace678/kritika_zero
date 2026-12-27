@@ -30,9 +30,50 @@ public final class SahBvh {
         private final double[] entries;
         private final SweepSlabs slabs = new SweepSlabs();
 
+        private int pending;
+        private int nearestId;
+        private double nearestTime;
+
         private Workspace(int size) {
             nodes = new int[size];
             entries = new double[size];
+        }
+
+        private void begin(Sweep sweep, int required) {
+            if (nodes.length < required) {
+                throw new IllegalArgumentException("workspace is too small for this tree");
+            }
+            pending = 0;
+            nearestId = -1;
+            nearestTime = sweep.duration();
+            slabs.reset(sweep);
+        }
+
+        private int firstChild(double[] bounds, int left, int right, double limit) {
+            double leftEntry = slabs.entry(bounds, left, limit);
+            double rightEntry = slabs.entry(bounds, right, limit);
+            boolean leftFirst = leftEntry <= rightEntry;
+            double farEntry = leftFirst ? rightEntry : leftEntry;
+            if (farEntry <= limit) {
+                nodes[pending] = leftFirst ? right : left;
+                entries[pending] = farEntry;
+                pending++;
+            }
+            double nearEntry = leftFirst ? leftEntry : rightEntry;
+            if (nearEntry <= limit) {
+                return leftFirst ? left : right;
+            }
+            return -1;
+        }
+
+        private int nextNode(double limit) {
+            while (pending > 0) {
+                pending--;
+                if (entries[pending] <= limit) {
+                    return nodes[pending];
+                }
+            }
+            return -1;
         }
     }
 
@@ -76,107 +117,75 @@ public final class SahBvh {
     }
 
     private Hit traverseNearest(Sweep sweep, Workspace workspace) {
-        if (workspace.nodes.length < stackCapacity) {
-            throw new IllegalArgumentException("workspace is too small for this tree");
+        workspace.begin(sweep, stackCapacity);
+        if (!(workspace.slabs.entry(nodeBounds, 0, workspace.nearestTime) <= workspace.nearestTime)) {
+            return new Hit(-1, workspace.nearestTime, 1, 0);
         }
-        SweepSlabs slabs = workspace.slabs;
-        slabs.reset(sweep);
-        int[] stackNodes = workspace.nodes;
-        double[] stackEntries = workspace.entries;
-        double limit = sweep.duration();
-        if (!(slabs.entry(nodeBounds, 0, limit) <= limit)) {
-            return new Hit(-1, limit, 1, 0);
-        }
-        int stackSize = 0;
-        int node = 0;
-        int winner = -1;
         int nodeTests = 1;
         int primitiveTests = 0;
-        for (;;) {
+        int node = 0;
+        while (node >= 0) {
             long link = nodeLinks[node];
             int left = (int) link;
             int right = (int) (link >>> 32);
             if (left >= 0) {
-                double leftEntry = slabs.entry(nodeBounds, left, limit);
-                double rightEntry = slabs.entry(nodeBounds, right, limit);
                 nodeTests += 2;
-                boolean leftFirst = leftEntry <= rightEntry;
-                double farEntry = leftFirst ? rightEntry : leftEntry;
-                if (farEntry <= limit) {
-                    stackNodes[stackSize] = leftFirst ? right : left;
-                    stackEntries[stackSize++] = farEntry;
-                }
-                double nearEntry = leftFirst ? leftEntry : rightEntry;
-                if (nearEntry <= limit) {
-                    node = leftFirst ? left : right;
+                node = workspace.firstChild(nodeBounds, left, right, workspace.nearestTime);
+                if (node >= 0) {
                     continue;
                 }
             } else {
                 int start = ~left;
                 primitiveTests += right - start;
-                for (int index = start; index < right; index++) {
-                    double entry = slabs.entry(leafBounds, index, limit);
-                    if (entry > limit) {
-                        continue;
-                    }
-                    int id = leafIds[index];
-                    if (entry < limit || winner < 0 || id < winner) {
-                        limit = entry;
-                        winner = id;
-                    }
-                }
+                nearestInLeaf(workspace, start, right);
             }
-            do {
-                if (stackSize == 0) {
-                    return new Hit(winner, limit, nodeTests, primitiveTests);
-                }
-                stackSize--;
-            } while (stackEntries[stackSize] > limit);
-            node = stackNodes[stackSize];
+            node = workspace.nextNode(workspace.nearestTime);
+        }
+        return new Hit(workspace.nearestId, workspace.nearestTime, nodeTests, primitiveTests);
+    }
+
+    private void nearestInLeaf(Workspace workspace, int start, int end) {
+        for (int index = start; index < end; index++) {
+            double entry = workspace.slabs.entry(leafBounds, index, workspace.nearestTime);
+            if (entry > workspace.nearestTime) {
+                continue;
+            }
+            int id = leafIds[index];
+            if (entry < workspace.nearestTime || workspace.nearestId < 0 || id < workspace.nearestId) {
+                workspace.nearestTime = entry;
+                workspace.nearestId = id;
+            }
         }
     }
 
     private void traverseCandidates(Sweep sweep, Workspace workspace, CandidateVisitor visitor) {
-        if (workspace.nodes.length < stackCapacity) {
-            throw new IllegalArgumentException("workspace is too small for this tree");
-        }
-        SweepSlabs slabs = workspace.slabs;
-        slabs.reset(sweep);
-        int[] stackNodes = workspace.nodes;
+        workspace.begin(sweep, stackCapacity);
         double limit = sweep.duration();
-        if (!(slabs.entry(nodeBounds, 0, limit) <= limit)) {
+        if (!(workspace.slabs.entry(nodeBounds, 0, limit) <= limit)) {
             return;
         }
-        int stackSize = 0;
         int node = 0;
-        for (;;) {
+        while (node >= 0) {
             long link = nodeLinks[node];
             int left = (int) link;
             int right = (int) (link >>> 32);
             if (left >= 0) {
-                double leftEntry = slabs.entry(nodeBounds, left, limit);
-                double rightEntry = slabs.entry(nodeBounds, right, limit);
-                boolean leftFirst = leftEntry <= rightEntry;
-                double farEntry = leftFirst ? rightEntry : leftEntry;
-                if (farEntry <= limit) {
-                    stackNodes[stackSize++] = leftFirst ? right : left;
-                }
-                double nearEntry = leftFirst ? leftEntry : rightEntry;
-                if (nearEntry <= limit) {
-                    node = leftFirst ? left : right;
+                node = workspace.firstChild(nodeBounds, left, right, limit);
+                if (node >= 0) {
                     continue;
                 }
             } else {
-                for (int index = ~left; index < right; index++) {
-                    if (slabs.entry(leafBounds, index, limit) <= limit) {
-                        visitor.accept(leafIds[index]);
-                    }
-                }
+                visitLeaf(workspace.slabs, ~left, right, limit, visitor);
             }
-            if (stackSize == 0) {
-                return;
+            node = workspace.nextNode(limit);
+        }
+    }
+
+    private void visitLeaf(SweepSlabs slabs, int start, int end, double limit, CandidateVisitor visitor) {
+        for (int index = start; index < end; index++) {
+            if (slabs.entry(leafBounds, index, limit) <= limit) {
+                visitor.accept(leafIds[index]);
             }
-            node = stackNodes[--stackSize];
         }
     }
 
