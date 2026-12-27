@@ -64,7 +64,11 @@ public final class Phase18QuestSnapshotProof {
           + "required_count,remaining_count,approved_stages)");
       setup.execute("CREATE TABLE character_quest_counter(character_id,quest_id,kind,target,remaining_count)");
       var dao = new QuestDao(db);
-      if (mode.equals("notice-reset")) {
+      if (mode.equals("collated-keys")) {
+        checkCollatedKeys(first, setup);
+      } else if (mode.startsWith("batch-")) {
+        checkBatch(first, setup, Integer.parseInt(mode.substring(6)));
+      } else if (mode.equals("notice-reset")) {
         checkIgnoredReset(dao, setup);
       } else if (mode.equals("notice-read")) {
         checkCategoryGeneration(dao, first, setup, writer);
@@ -86,7 +90,7 @@ public final class Phase18QuestSnapshotProof {
   private static java.util.List<String> notices(QuestDao dao, java.sql.Connection db) throws Exception {
     var active = new java.util.ArrayList<QuestDao.Active>();
     var notices = new java.util.ArrayList<String>();
-    String main = QuestHistorySnapshot.readActiveQuestSnapshot(dao, db, 41, active, notices, "");
+    String main = QuestHistorySnapshot.readActiveQuestSnapshot(db, 41, active, notices, "");
     if (!main.equals("Q") || active.size() != 1) {
       throw new AssertionError("Fallback MAIN or active ordering changed");
     }
@@ -134,6 +138,116 @@ public final class Phase18QuestSnapshotProof {
       throw new AssertionError("Retry or independent owner changed");
     }
     System.out.println("Ignored reset left Q, committed retry left B, other owner unchanged");
+  }
+
+  private static String batchId(int index) {
+    return switch (index) {
+      case 0 -> "01";
+      case 1 -> "1";
+      case 2 -> "a";
+      case 3 -> "A";
+      case 4 -> "铜";
+      default -> "quest_" + index;
+    };
+  }
+
+  private static void registerRows(java.sql.Statement sql, int size) throws Exception {
+    for (int index = 0; index < size; index++) {
+      String id = batchId(index);
+      String state = index % 2 == 0 ? "ACCEPTED" : "COMPLETABLE";
+      String category = index % 3 == 0 ? "MAIN" : "SIDE";
+      sql.executeUpdate("INSERT INTO character_quest VALUES(51,'" + id + "','" + state + "',1," + index + ")");
+      sql.executeUpdate("INSERT INTO Quest(row_id,Id,Category,src_file) VALUES("
+          + (100 + index * 2) + ",'" + id + "','" + category + "','Quest/Quest_CN.xml'),("
+          + (101 + index * 2) + ",'" + id + "','MAIN','Quest/Quest.xml')");
+      sql.executeUpdate("INSERT INTO character_quest_objective VALUES(51,'" + id + "','KILL','b',9,2,'B'),"
+          + "(51,'" + id + "','ENTER','a',1,1,'A'),(52,'" + id + "','KILL','bad',99,99,'foreign')");
+      sql.executeUpdate("INSERT INTO character_quest_counter VALUES(51,'" + id + "','ENTER','Town',2),"
+          + "(51,'" + id + "','CLEAR','Town',4),(51,'" + id + "','CLEAR','Town',7),"
+          + "(51,'" + id + "','CHAINS','Other',8),(51,'" + id + "','OTHER','IgnoredKind',2),"
+          + "(51,'" + id + "','ENTER','*',18),(52,'" + id + "','ENTER','Foreign',45)");
+    }
+    sql.executeUpdate("INSERT INTO character_quest VALUES(51,'inactive','COMPLETED',1,0)");
+    sql.executeUpdate("INSERT INTO character_quest_objective VALUES(51,'inactive','KILL','gone',3,2,'X')");
+  }
+
+  private static java.sql.Connection counting(java.sql.Connection real, int[] count) {
+    return (java.sql.Connection) java.lang.reflect.Proxy.newProxyInstance(
+        Phase18QuestSnapshotProof.class.getClassLoader(), new Class<?>[] {java.sql.Connection.class},
+        (proxy, method, arguments) -> {
+          if (method.getName().equals("prepareStatement")) {
+            count[0]++;
+          }
+          try {
+            return method.invoke(real, arguments);
+          } catch (java.lang.reflect.InvocationTargetException error) {
+            throw error.getCause();
+          }
+        });
+  }
+
+  private static void checkBatch(java.sql.Connection db,
+      java.sql.Statement sql, int size) throws Exception {
+    if (size != 0 && size != 1 && size != 48) {
+      throw new IllegalArgumentException("Unsupported controlled size");
+    }
+    registerRows(sql, size);
+    int[] statements = {0};
+    var active = new java.util.ArrayList<QuestDao.Active>();
+    var notices = new java.util.ArrayList<String>();
+    sql.execute("BEGIN");
+    String main = QuestHistorySnapshot.readActiveQuestSnapshot(counting(db, statements), 51, active, notices, "");
+    sql.execute("COMMIT");
+    var expectedNotices = new java.util.ArrayList<String>();
+    if (size != active.size() || !main.equals(size == 0 ? "" : batchId(0))) {
+      throw new AssertionError("Active owner, count, or main version changed");
+    }
+    for (int index = 0; index < size; index++) {
+      String id = batchId(index);
+      var objectives = java.util.List.of(new QuestDao.Objective("ENTER", "a", 1, 1, "A"),
+          new QuestDao.Objective("KILL", "b", 9, 2, "B"));
+      var stages = java.util.List.of(new QuestDao.StageObjective("IgnoredKind", 0, 0),
+          new QuestDao.StageObjective("Town", 7, 2));
+      String state = index % 2 == 0 ? "ACCEPTED" : "COMPLETABLE";
+      if (!active.get(index).equals(new QuestDao.Active(id, state, objectives, stages))) {
+        throw new AssertionError("Per-owner binary ID, sorted conditions, or stage maxima changed at " + index);
+      }
+      if (index % 3 != 0 && expectedNotices.size() < 8) {
+        expectedNotices.add(id);
+      }
+    }
+    if (!expectedNotices.equals(notices)) {
+      throw new AssertionError("Notice precedence, length or ordering changed");
+    }
+    System.out.printf("ACTIVE_SQL size=%d prepared=%d notices=%d main=%s%n",
+        size, statements[0], notices.size(), main);
+  }
+
+  private static void checkCollatedKeys(java.sql.Connection db,
+      java.sql.Statement sql) throws Exception {
+    sql.execute("DROP TABLE character_quest_objective");
+    sql.execute("DROP TABLE character_quest_counter");
+    sql.execute("CREATE TABLE character_quest_objective(character_id,quest_id TEXT COLLATE NOCASE,"
+        + "condition_type,condition_key,required_count,remaining_count,approved_stages)");
+    sql.execute("CREATE TABLE character_quest_counter(character_id,quest_id TEXT COLLATE NOCASE,"
+        + "kind,target,remaining_count)");
+    sql.execute("INSERT INTO character_quest VALUES(77,'Mixed','ACCEPTED',1,0),(77,'MIXED','ACCEPTED',1,1)");
+    sql.execute("INSERT INTO character_quest_objective VALUES(77,'mixed','ENTER','event',3,1,'Town')");
+    sql.execute("INSERT INTO character_quest_counter VALUES(77,'miXed','CLEAR','Gate',6),"
+        + "(77,'mIXED','ENTER','Gate',7)");
+    var active = new java.util.ArrayList<QuestDao.Active>();
+    var notices = new java.util.ArrayList<String>();
+    sql.execute("BEGIN");
+    String main = QuestHistorySnapshot.readActiveQuestSnapshot(db, 77, active, notices, "");
+    sql.execute("COMMIT");
+    var goal = java.util.List.of(new QuestDao.Objective("ENTER", "event", 3, 1, "Town"));
+    var stages = java.util.List.of(new QuestDao.StageObjective("Gate", 6, 7));
+    var expected = java.util.List.of(new QuestDao.Active("Mixed", "ACCEPTED", goal, stages),
+        new QuestDao.Active("MIXED", "ACCEPTED", goal, stages));
+    if (!main.isEmpty() || !active.equals(expected) || !notices.equals(java.util.List.of("Mixed", "MIXED"))) {
+      throw new AssertionError("SQL detail collation did not bind to active quest identity");
+    }
+    System.out.println("Both binary active IDs received their matching case-insensitive details");
   }
 
 }
