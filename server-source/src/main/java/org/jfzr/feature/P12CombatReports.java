@@ -373,8 +373,12 @@ public final class P12CombatReports {
     }
     PacketReader r = new PacketReader(body);
     r.u32();
-    float[] pos = new float[] {CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
-    float[] dir = new float[] {CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
+    float[] pos = new float[] {
+        CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)
+    };
+    float[] dir = new float[] {
+        CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)
+    };
     state.lastPosition = pos;
     state.lastDirection = dir;
     state.dead = false;
@@ -390,7 +394,9 @@ public final class P12CombatReports {
     }
     PacketReader r = new PacketReader(body);
     r.u32();
-    float[] pos = new float[] {CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
+    float[] pos = new float[] {
+        CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)
+    };
     state.lastPosition = pos;
     state.lastPositionTimestamp = (int) r.u32();
     if (session != null) {

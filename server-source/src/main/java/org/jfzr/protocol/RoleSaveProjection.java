@@ -151,7 +151,8 @@ final class RoleSaveProjection {
       VipEffectsDao.Active active)
       throws SQLException {
     Map<String, Object> lookup2 =
-        RoleAppearanceValues.configured(connection, inputCharacter.id(), "Dynamic", RoleProtocolDefaults.dynamic());
+        RoleAppearanceValues.configured(
+            connection, inputCharacter.id(), "Dynamic", RoleProtocolDefaults.dynamic());
     lookup2.put("GameLv", (long) inputCharacter.level());
     lookup2.put("GameXp", inputCharacter.exp());
     lookup2.put("Gold", inputCharacter.gold());
@@ -178,7 +179,8 @@ final class RoleSaveProjection {
     lookup2.put("ResetDaily", RoleAppearanceValues.date(currentLookup.get("daily_time")));
     lookup2.put("LastUpdateTime", RoleAppearanceValues.date(currentLookup.get("updated_at")));
     CharacterProgressionDao.State state = this.ctx.progression().state(inputCharacter.id());
-    lookup2.put("GameSps", List.of(RoleAppearanceValues.m("Value", (long) state.skillPoints()), RoleAppearanceValues.m("Value", 0L)));
+    lookup2.put("GameSps", List.of(
+        RoleAppearanceValues.m("Value", (long) state.skillPoints()), RoleAppearanceValues.m("Value", 0L)));
     long identifier =
         (long)
             new StageCombatPowerCalculator(this.ctx.database())
@@ -231,7 +233,8 @@ final class RoleSaveProjection {
         new TreeSet<>(this.ctx.tutorials().state(inputCharacter.id()).markers());
     sortedMembers.addAll(this.ctx.features().db().suppressedTutorialNotices());
     lookup4.put(
-        "Tutorials", sortedMembers.stream().map(inputValue -> RoleAppearanceValues.m("Value", inputValue)).toList());
+        "Tutorials", sortedMembers.stream()
+            .map(inputValue -> RoleAppearanceValues.m("Value", inputValue)).toList());
     return lookup4;
   }
 }

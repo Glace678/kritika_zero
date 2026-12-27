@@ -166,7 +166,8 @@ public final class Phase8GameplayRouter {
       throw new IllegalArgumentException("Invalid awakening target or gauge index");
     }
     long current = serverAwakeningGauge(characterId);
-    if (reqPoint > current || reqMaxPoint > SERVER_MAX_AWAKENING_GAUGE || reqFullGauge > SERVER_MAX_AWAKENING_GAUGE) {
+    if (reqPoint > current || reqMaxPoint > SERVER_MAX_AWAKENING_GAUGE
+        || reqFullGauge > SERVER_MAX_AWAKENING_GAUGE) {
       throw new IllegalArgumentException("Forged awakening gauge values rejected");
     }
     if (activated && current < SERVER_MAX_AWAKENING_GAUGE) {
@@ -243,7 +244,8 @@ public final class Phase8GameplayRouter {
     if (packetReader.remaining() != 0 || id.isBlank() || grade < 0 || grade > MAX_IMPRINTING_GRADE) {
       throw new IllegalArgumentException("Invalid imprinting equip");
     }
-    int slotType = ImprintingStore.equipImprinting(ctx.database(), clientSession.characterId(), requestedSlot, id, grade);
+    int slotType = ImprintingStore.equipImprinting(
+        ctx.database(), clientSession.characterId(), requestedSlot, id, grade);
     ctx.sendPacket(
         clientSession, imprintingEquipReply(clientSession.playerSerial(), 0, slotType, id, grade));
   }
@@ -328,7 +330,8 @@ public final class Phase8GameplayRouter {
         || count < 1 || count > 100) {
       throw new IllegalArgumentException("Invalid imprinting disassembly");
     }
-    int coins = ImprintingStore.disassembleImprinting(ctx.database(), clientSession.characterId(), id, grade, count);
+    int coins = ImprintingStore.disassembleImprinting(
+        ctx.database(), clientSession.characterId(), id, grade, count);
     ctx.sendPacket(
         clientSession,
         new Packet(

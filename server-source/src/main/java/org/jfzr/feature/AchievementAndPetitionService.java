@@ -27,7 +27,8 @@ public final class AchievementAndPetitionService {
       String id, String title, int progress, int target, boolean completed, boolean claimed) {}
 
   public record PetitionTicket(
-      long id, long owner, long createdAt, String title, String content, int category, String status, String resolution) {}
+      long id, long owner, long createdAt, String title, String content,
+      int category, String status, String resolution) {}
 
   private static final List<AchievementDef> DEFAULT_ACHIEVEMENTS =
       List.of(
@@ -88,7 +89,8 @@ public final class AchievementAndPetitionService {
 
   private static void seedDefaults(Connection connection) throws SQLException {
     String sql =
-        "INSERT OR IGNORE INTO p12_achievement_def(achievement_id,title,target_progress,reward_gold,reward_item,reward_qty) "
+        "INSERT OR IGNORE INTO p12_achievement_def"
+            + "(achievement_id,title,target_progress,reward_gold,reward_item,reward_qty) "
             + "VALUES(?,?,?,?,?,?)";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       for (AchievementDef def : DEFAULT_ACHIEVEMENTS) {
@@ -116,7 +118,8 @@ public final class AchievementAndPetitionService {
               + "VALUES(?,?,?,?,?,?) ON CONFLICT(achievement_id) DO UPDATE SET "
               + "title=excluded.title,target_progress=excluded.target_progress,"
               + "reward_gold=excluded.reward_gold,reward_item=excluded.reward_item,reward_qty=excluded.reward_qty";
-      exec(conn, sql, def.id(), def.title(), def.targetProgress(), def.rewardGold(), def.rewardItem(), def.rewardQty());
+      exec(conn, sql, def.id(), def.title(), def.targetProgress(),
+          def.rewardGold(), def.rewardItem(), def.rewardQty());
       tx.commit();
     }
   }

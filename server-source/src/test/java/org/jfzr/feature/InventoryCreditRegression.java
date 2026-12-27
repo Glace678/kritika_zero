@@ -16,6 +16,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryActionDao;
+import org.jfzr.protocol.InventoryActionCodec;
 
 public final class InventoryCreditRegression {
   private InventoryCreditRegression() {}
@@ -25,6 +27,11 @@ public final class InventoryCreditRegression {
     try (Database db = new Database(root.resolve("inventory.sqlite").toString())) {
       seed(db);
       FeatureDb inventory = new FeatureDb(db);
+      if (args.length > 1) {
+        checkInventoryActions(db, inventory, args[1]);
+        return;
+      }
+      checkInventoryActions(db, inventory, "both");
       checkCapChangedBeforeCredit(db, inventory);
       checkNormalCredit(db, inventory);
       checkStorageTransfer(db, inventory);
@@ -52,11 +59,74 @@ public final class InventoryCreditRegression {
     }
   }
 
+  private static void checkInventoryActions(Database db, FeatureDb inventory, String mode) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("ALTER TABLE ItemInfo ADD COLUMN Discardable TEXT");
+    }
+    if (!mode.equals("discard")) {
+      checkSortedItem(db, inventory);
+    }
+    if (!mode.equals("sort")) {
+      checkDiscardedItem(db, inventory);
+    }
+  }
+
+  private static void checkSortedItem(Database db, FeatureDb inventory) throws Exception {
+    var actions = new InventoryActionDao(db);
+    var move = List.of(new InventoryActionCodec.Swap(0, 6));
+    require(inventory.addInventory(98, 1, "Ore", 2, 1) == 0, "sort fixture");
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("""
+          CREATE TRIGGER reject_sort BEFORE UPDATE OF slot_index ON character_inventory
+          WHEN NEW.character_id=98 BEGIN SELECT RAISE(ROLLBACK,'original slot write'); END
+          """);
+      checkOriginalFailure("original slot write", () -> actions.rearrange(98, 1, move));
+      require(inventory.inventory(98).get(0).slot() == 0, "failed sort moved item");
+      sql.execute("DROP TRIGGER reject_sort");
+    }
+    actions.rearrange(98, 1, move);
+    actions.rearrange(98, 1, List.of(new InventoryActionCodec.Swap(6, 6)));
+    require(inventory.inventory(98).get(0).slot() == 6 && stacks(db, 98).equals(List.of(2)), "sort retry");
+  }
+
+  private static void checkDiscardedItem(Database db, FeatureDb inventory) throws Exception {
+    var actions = new InventoryActionDao(db);
+    require(inventory.addInventory(99, 1, "Ore", 2, 1) == 0, "discard fixture");
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("""
+          CREATE TRIGGER reject_discard BEFORE UPDATE OF stack_count ON character_inventory
+          WHEN NEW.character_id=99 BEGIN SELECT RAISE(ROLLBACK,'original discard write'); END
+          """);
+      checkOriginalFailure("original discard write", () -> actions.remove(99, "BAG", 0, 1));
+      require(stacks(db, 99).equals(List.of(2)), "failed discard changed quantity");
+      sql.execute("DROP TRIGGER reject_discard");
+    }
+    require(actions.remove(99, "BAG", 0, 3).code().equals("INVALID_QUANTITY"), "excess discard");
+    require(actions.remove(99, "BAG", 0, 1).remaining() == 1, "partial discard");
+    require(actions.remove(99, "BAG", 0, 1).ok() && stacks(db, 99).isEmpty(), "final discard");
+    require(actions.remove(99, "BAG", 0, 1).code().equals("NO_ITEM"), "empty slot retry");
+  }
+
+  private static void checkOriginalFailure(String expected, Runnable operation) {
+    try {
+      operation.run();
+      throw new AssertionError("expected SQLite failure: " + expected);
+    } catch (IllegalStateException failure) {
+      var cause = failure.getCause();
+      require(cause instanceof SQLException && cause.getMessage().contains(expected),
+          "SQLite rejection was masked: " + cause);
+      require(Arrays.stream(cause.getSuppressed()).anyMatch(error -> error instanceof SQLException
+          && error.getMessage().contains("no transaction")), "secondary cleanup failure not retained");
+    }
+  }
+
   private static void checkCapChangedBeforeCredit(Database db, FeatureDb inventory) throws Exception {
     var claimant = new AtomicReference<Thread>();
     var launched = new CountDownLatch(1);
     try (var pool = Executors.newSingleThreadExecutor();
-        var owner = db.open(); var revision = new WriteTxn(owner); var sql = owner.createStatement()) {
+        var owner = db.open();
+        var revision = new WriteTxn(owner);
+        var sql = owner.createStatement()) {
       sql.executeUpdate("UPDATE ItemInfo SET MaxStackCount=2 WHERE row_id=1");
       var credit = pool.submit(() -> {
         claimant.set(Thread.currentThread());
@@ -121,7 +191,8 @@ public final class InventoryCreditRegression {
       long order = 801 + index;
       var accepted = inventory.claimToInventory(81, order, index + 1);
       require(accepted.code().equals("OK"), "visible historical tab cannot be claimed: " + order);
-      require(inventory.claimToInventory(81, order, index + 1).code().equals("ALREADY_RECEIVE"), "repeat credited");
+      require(inventory.claimToInventory(81, order, index + 1).code().equals("ALREADY_RECEIVE"),
+          "repeat credited");
     }
     require(inventory.claimToInventory(81, 804, 9).code().equals("NO_ITEM"), "unknown tab claimed");
     require(inventory.claimToInventory(81, 805, 1).code().equals("OK"), "blank legacy purchase not claimed");
@@ -187,7 +258,9 @@ public final class InventoryCreditRegression {
     var started = new CountDownLatch(1);
     var worker = new AtomicReference<Thread>();
     try (var pool = Executors.newSingleThreadExecutor();
-        var writer = db.open(); var revision = new WriteTxn(writer); var sql = writer.createStatement()) {
+        var writer = db.open();
+        var revision = new WriteTxn(writer);
+        var sql = writer.createStatement()) {
       sql.executeUpdate("UPDATE game_character SET level=2 WHERE id=25");
       var move = pool.submit(() -> {
         worker.set(Thread.currentThread());

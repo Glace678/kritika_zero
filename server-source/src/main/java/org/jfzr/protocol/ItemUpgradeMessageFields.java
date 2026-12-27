@@ -67,7 +67,8 @@ final class ItemUpgradeMessageFields {
   static PeriodOptionInfo readTaggedPeriod(PacketReader reader) {
     ItemPrimitiveCollections.expectHeader(reader, "PeriodOption", TYPE_PERIOD_OPTION);
     return new PeriodOptionInfo(
-        ItemPrimitiveCollections.readStringFloatMap(reader, "Status"), ItemStatusCollections.readEventOptions(reader, "EventOptions"));
+        ItemPrimitiveCollections.readStringFloatMap(reader, "Status"),
+        ItemStatusCollections.readEventOptions(reader, "EventOptions"));
   }
 
   static void writeStarEngraveBody(PacketWriter writer, StarEngraveData data) {
@@ -180,7 +181,8 @@ final class ItemUpgradeMessageFields {
     int rebal = (flags & 128) != 0 ? (int) reader.u32() : 0;
     String sock1 = (flags & 256) != 0 ? ItemPrimitiveCollections.readWstr(reader) : "";
     String sock2 = (flags & 512) != 0 ? ItemPrimitiveCollections.readWstr(reader) : "";
-    Map<String, String> cats = (flags & 2048) != 0 ? ItemPrimitiveCollections.readStringMap(reader, "Categories") : Map.of();
+    Map<String, String> cats = (flags & 2048) != 0
+        ? ItemPrimitiveCollections.readStringMap(reader, "Categories") : Map.of();
     Map<String, Float> shift =
         (flags & 4096) != 0 ? ItemPrimitiveCollections.readStringFloatMap(reader, "ShiftOptionStatus") : Map.of();
     long shiftExp = (flags & 8192) != 0 ? ItemPrimitiveCollections.readDateTime(reader, "ShiftOptionExpire") : 0L;
@@ -189,7 +191,8 @@ final class ItemUpgradeMessageFields {
     String petShape = (flags & 65536) != 0 ? ItemPrimitiveCollections.readWstr(reader) : "";
     int enhPt = (flags & 131072) != 0 ? (int) reader.u32() : 0;
     int enhRate = (flags & 524288) != 0 ? (int) reader.u32() : 0;
-    List<String> ess = (flags & 4194304) != 0 ? ItemPrimitiveCollections.readStringList(reader, "Essences") : List.of();
+    List<String> ess = (flags & 4194304) != 0
+        ? ItemPrimitiveCollections.readStringList(reader, "Essences") : List.of();
     return new ExtendData(
         flags, version, unbind, reid, optChg, exp, bonus, mastery, rebal, sock1, sock2, cats,
         shift, shiftExp, tempShift, chgBind, petShape, enhPt, enhRate, ess);

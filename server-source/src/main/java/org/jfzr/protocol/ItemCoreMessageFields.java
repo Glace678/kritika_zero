@@ -142,9 +142,11 @@ final class ItemCoreMessageFields {
     List<EssenceData> essences = ItemStatusCollections.readEssences(reader, "Essences");
     Map<Integer, EnchantData> enchants = ItemStatusCollections.readEnchantsMap(reader, "Enchants");
     EnchantData tierEnchant =
-        (flags & FLAG_TIER_ENCHANT) != 0 ? ItemUpgradeMessageFields.readTaggedEnchant(reader, "TierEnchantInfo") : null;
+        (flags & FLAG_TIER_ENCHANT) != 0
+            ? ItemUpgradeMessageFields.readTaggedEnchant(reader, "TierEnchantInfo") : null;
     TalismanData talisman =
-        (flags & FLAG_TALISMAN) != 0 ? ItemUpgradeMessageFields.readTaggedTalisman(reader, "TalismanInfo") : null;
+        (flags & FLAG_TALISMAN) != 0
+            ? ItemUpgradeMessageFields.readTaggedTalisman(reader, "TalismanInfo") : null;
     return readItemTailFields(
         reader,
         itemHash,
@@ -198,7 +200,8 @@ final class ItemCoreMessageFields {
     String bindType = ItemPrimitiveCollections.readWstr(reader);
     long expTime = ItemPrimitiveCollections.readDateTime(reader, "ExpirationTime");
     ExtendData extend = (flags & FLAG_EXTEND) != 0 ? ItemUpgradeMessageFields.readTaggedExtend(reader) : null;
-    PeriodOptionInfo period = (flags & FLAG_PERIOD_OPTION) != 0 ? ItemUpgradeMessageFields.readTaggedPeriod(reader) : null;
+    PeriodOptionInfo period = (flags & FLAG_PERIOD_OPTION) != 0
+        ? ItemUpgradeMessageFields.readTaggedPeriod(reader) : null;
     boolean upgradable = ItemPrimitiveCollections.readBool(reader);
     String jewel1 = ItemPrimitiveCollections.readWstr(reader);
     String jewel2 = ItemPrimitiveCollections.readWstr(reader);

@@ -41,7 +41,9 @@ final class ItemStatusCollections {
     List<IncreaseStatus> items = new ArrayList<>(count);
     for (int index = 0; index < count; index++) {
       ItemPrimitiveCollections.expectRawHeader(reader, P12BinaryWireCodec.itemTag16(index), TYPE_INCREASE_STATUS);
-      items.add(new IncreaseStatus(ItemPrimitiveCollections.readWstr(reader), ItemPrimitiveCollections.readWstr(reader), ItemPrimitiveCollections.readF32(reader), ItemPrimitiveCollections.readF32(reader)));
+      items.add(new IncreaseStatus(
+          ItemPrimitiveCollections.readWstr(reader), ItemPrimitiveCollections.readWstr(reader),
+          ItemPrimitiveCollections.readF32(reader), ItemPrimitiveCollections.readF32(reader)));
     }
     return List.copyOf(items);
   }
@@ -103,7 +105,9 @@ final class ItemStatusCollections {
     List<EssenceData> items = new ArrayList<>(count);
     for (int index = 0; index < count; index++) {
       ItemPrimitiveCollections.expectRawHeader(reader, P12BinaryWireCodec.itemTag16(index), TYPE_ESSENCE_DATA);
-      items.add(new EssenceData(ItemPrimitiveCollections.readWstr(reader), (int) reader.u32(), readEventOptions(reader, "EventOptions")));
+      items.add(new EssenceData(
+          ItemPrimitiveCollections.readWstr(reader), (int) reader.u32(),
+          readEventOptions(reader, "EventOptions")));
     }
     return List.copyOf(items);
   }
