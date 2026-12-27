@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.protocol.SdbSectorReader;
+import org.jfzr.protocol.WaveSpawner;
 
 public final class StageEntryIndexRegression {
   private StageEntryIndexRegression() {}
@@ -207,7 +208,66 @@ public final class StageEntryIndexRegression {
     return index;
   }
 
+  private static void verifyLiveStageLevels(Path directory) throws Exception {
+    Path file = directory.resolve("only-catalog-and-test-character.db");
+    check(Files.notExists(file), "own empty stage-rule database required");
+    try (var db = new Database(file.toString());
+        var connection = db.open();
+        var sql = connection.createStatement()) {
+      createStageTables(sql);
+      sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,level INTEGER)");
+      sql.execute("INSERT INTO game_character VALUES(17,37),(23,0)");
+      var levels = new StageInfoDao(db);
+      verifyFixedSpellings(connection, levels);
+      sql.execute("INSERT INTO StageInfo(row_id,Id,Level,IsStageLevelByPlayer)"
+          + " VALUES(99,'scaled','999','TRUE')");
+      check(levels.stageLevel("scaled") == 999 && levels.effectiveStageLevel("scaled", 17) == 37,
+          "player-scaled rule ignored the selected test character");
+      verifyInvalidRole(levels, 23);
+      verifyInvalidRole(levels, 410);
+      check(levels.stageLevel(null) == 0 && levels.stageLevel("no-stage") == 0
+          && levels.effectiveStageLevel("no-stage", 17) == 0 && levels.stageByRowId(410) == null,
+          "missing stage is not a valid row");
+      System.out.println("STAGE_LEVELS 11 fixed spellings, 2 missing roles, 1 valid scaled role, missing stages");
+    }
+  }
+
+  private static void verifyFixedSpellings(Connection connection, StageInfoDao levels) throws Exception {
+    String[] spellings = {null, "", "   ", "-7.3", "0x1.ap2", "3e2", "Infinity",
+        "-Infinity", "NaN", "12junk", "19"};
+    int[] expected = {0, 0, 0, -7, 6, 300, Integer.MAX_VALUE, Integer.MIN_VALUE, 0, 0, 19};
+    String sql = "INSERT INTO StageInfo(row_id,Id,Level,IsStageLevelByPlayer) VALUES(?,?,?,'false')";
+    try (var insert = connection.prepareStatement(sql)) {
+      for (int row = 0; row < spellings.length; row++) {
+        String stage = "owned-" + row;
+        insert.setInt(1, row + 1);
+        insert.setString(2, stage);
+        insert.setString(3, spellings[row]);
+        insert.executeUpdate();
+        int effective = levels.effectiveStageLevel(stage, 17);
+        check(stage.equals(levels.stageByRowId(row + 1)), "selected row identity");
+        check(levels.stageLevel(stage) == expected[row] && effective == expected[row],
+            "stored fixed base and effective level differ for " + spellings[row]);
+      }
+    }
+  }
+
+  private static void verifyInvalidRole(StageInfoDao levels, int role) {
+    try {
+      levels.effectiveStageLevel("scaled", role);
+      throw new AssertionError("missing/zero-level test character accepted");
+    } catch (IllegalStateException rejected) {
+      check("Stage level requires a selected character".equals(rejected.getMessage()),
+          "lost the stage rule cause");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && "--ordinary-levels".equals(args[0])) {
+      WaveSpawner.bindResourceRoot(args[2]);
+      verifyLiveStageLevels(Path.of(args[1]));
+      return;
+    }
     if (args.length == 2 && args[0].startsWith("--stage-projection-")) {
       verifyReadGeneration(Path.of(args[1]), args[0].equals("--stage-projection-snapshot"));
       return;

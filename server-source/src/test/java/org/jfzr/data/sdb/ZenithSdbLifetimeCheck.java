@@ -202,7 +202,48 @@ public final class ZenithSdbLifetimeCheck {
     }
   }
 
+  private static void classifiedShops(Path directory) throws Exception {
+    var file = directory.resolve("only-shop-definitions.db");
+    expect(Files.notExists(file), "shop fixture requires a new isolated database");
+    try (var db = new Database(file.toString())) {
+      apply(db, "CREATE TABLE ShopInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT,Region TEXT,IsCanonical INTEGER)");
+      apply(db, "INSERT INTO ShopInfo(row_id,Id,src_file) VALUES(1,'A','base.xml'),(2,'A','Shop_CN_1.xml'),"
+          + "(3,'A','Shop_CN_2.xml'),(4,'a','other.xml'),(5,NULL,'base.xml'),(6,NULL,'Shop_CN.xml'),"
+          + "(7,'','empty_CN.xml'),(8,'B','base.xml')");
+      apply(db, "CREATE TABLE marks_seen(id INTEGER)");
+      apply(db, "CREATE TRIGGER record_classification AFTER UPDATE OF IsCanonical ON ShopInfo"
+          + " BEGIN INSERT INTO marks_seen VALUES(NEW.row_id); END");
+      var builder = new RelationBuilder(db);
+      for (int pass = 1; pass <= 2; pass++) {
+        builder.build();
+        verifyClassifiedRows(db);
+        expect(number(db, "SELECT count(*) FROM marks_seen") == 16L * pass,
+            "classification changed the observable reset and rowwise update count");
+      }
+      System.out.println("CLASSIFIED_SHOPS 8 rows, 5 canonical, two rebuilds produce 32 observed updates");
+    }
+  }
+
+  private static void verifyClassifiedRows(Database db) throws Exception {
+    int[] selected = {0, 1, 0, 1, 0, 1, 1, 1};
+    String[] regions = {"BASE", "CN", "CN", "BASE", "BASE", "CN", "CN", "BASE"};
+    String sorted = "SELECT row_id,Region,IsCanonical FROM ShopInfo ORDER BY row_id";
+    try (var connection = db.open();
+        var query = connection.createStatement();
+        var rows = query.executeQuery(sorted)) {
+      for (int row = 0; row < regions.length; row++) {
+        expect(rows.next() && rows.getInt(1) == row + 1 && regions[row].equals(rows.getString(2))
+            && selected[row] == rows.getInt(3), "shop source or canonical tie order changed at " + row);
+      }
+      expect(!rows.next(), "unrelated shop row was inserted");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && "--ordinary-shops".equals(args[0])) {
+      classifiedShops(Path.of(args[1]));
+      return;
+    }
     expect(args.length == 1, "dedicated scratch folder required");
     allClosers();
     var folder = Files.createTempDirectory(Path.of(args[0]), "catalog-");

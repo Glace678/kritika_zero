@@ -16,99 +16,68 @@ final class StageRuleQueries {
 
   StageRuleQueries(Database db) { this.db = db; }
 
-  String stageByRowId(long inputDb) {
-    String text;
-    try (Connection connection = this.db.open();
-        PreparedStatement findStageInfo =
-            connection.prepareStatement("SELECT Id FROM StageInfo WHERE row_id=?"); ) {
-      findStageInfo.setLong(1, inputDb);
-
-      try (ResultSet rows = findStageInfo.executeQuery()) {
-        text = rows.next() ? rows.getString(1) : null;
+  String stageByRowId(long rowId) {
+    try (var connection = db.open();
+        var query = connection.prepareStatement("SELECT Id FROM StageInfo WHERE row_id=?")) {
+      query.setLong(1, rowId);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
       }
     } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u67e5 StageInfo.row_id=" + inputDb + " \u5931\u8d25", failure);
+      throw new IllegalStateException("查 StageInfo.row_id=" + rowId + " 失败", failure);
     }
-    return text;
   }
 
-  int stageLevel(String stageLevelKey) {
-    if (stageLevelKey == null || stageLevelKey.isBlank()) {
+  int stageLevel(String stage) {
+    if (stage == null || stage.isBlank()) {
       return 0;
     }
-
-    try (Connection connection = this.db.open();
-        PreparedStatement findStageInfo =
-            connection.prepareStatement("SELECT Level FROM StageInfo WHERE Id=?"); ) {
-      int number;
-
-      findStageInfo.setString(1, stageLevelKey);
-
-      try (ResultSet rows = findStageInfo.executeQuery()) {
-        if (!rows.next()) {
-          return 0;
-        }
-
-        String text = rows.getString(1);
-        if (text == null) {
-          return 0;
-        }
-
-        text = text.trim();
-        if (text.isEmpty()) {
-          return 0;
-        }
-
-        try {
-          number = (int) Double.parseDouble(text);
-        } catch (NumberFormatException numberFormatException) {
-          return 0;
-        }
+    try (var connection = db.open();
+        var query = connection.prepareStatement("SELECT Level FROM StageInfo WHERE Id=?")) {
+      query.setString(1, stage);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? authoredLevel(rows.getString(1)) : 0;
       }
-
-      return number;
     } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u67e5 StageInfo.Level \u5931\u8d25: " + stageLevelKey, failure);
+      throw new IllegalStateException("查 StageInfo.Level 失败: " + stage, failure);
+    }
+  }
+
+  private static int authoredLevel(String text) {
+    if (text == null || text.isBlank()) {
+      return 0;
+    }
+    try {
+      return (int) Double.parseDouble(text.trim());
+    } catch (NumberFormatException invalid) {
+      // Legacy unset or nonnumeric authored levels use the original zero fallback.
+      return 0;
     }
   }
 
   int effectiveStageLevel(String stage, long character) {
-    String sql =
-        "SELECT Level,IsStageLevelByPlayer,(SELECT level FROM game_character WHERE id=?)"
-            + " FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1";
-    try (var connection = db.open();
-        var statement = connection.prepareStatement(sql)) {
-      statement.setLong(1, character);
-      statement.setString(2, stage);
-      try (var rows = statement.executeQuery()) {
-        if (!rows.next()) {
-          return 0;
-        }
-
-        if (Boolean.parseBoolean(rows.getString(2))) {
-          int actual = rows.getInt(3);
-          if (rows.wasNull() || actual < 1) {
-            throw new IllegalStateException("Stage level requires a selected character");
-          }
-
-          return actual;
-        }
-        String fixed = rows.getString(1);
-        if (fixed == null || fixed.isBlank()) {
-          return 0;
-        }
-
-        try {
-          return (int) Double.parseDouble(fixed.trim());
-        } catch (NumberFormatException invalid) {
-          return 0;
-        }
+    String sql = "SELECT Level,IsStageLevelByPlayer,(SELECT level FROM game_character WHERE id=?)"
+        + " FROM StageInfo WHERE Id=? ORDER BY row_id LIMIT 1";
+    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
+      query.setLong(1, character);
+      query.setString(2, stage);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? effectiveLevel(rows) : 0;
       }
-    } catch (SQLException error) {
-      throw new IllegalStateException("Read effective stage level failed", error);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read effective stage level failed", failure);
     }
+  }
+
+  private static int effectiveLevel(ResultSet row) throws SQLException {
+    if (!Boolean.parseBoolean(row.getString(2))) {
+      return authoredLevel(row.getString(1));
+    }
+    int level = row.getInt(3);
+    if (row.wasNull() || level < 1) {
+      throw new IllegalStateException("Stage level requires a selected character");
+    }
+    return level;
   }
 
   String setting(String key) {

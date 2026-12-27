@@ -63,11 +63,7 @@ public final class RelationBuilder {
       idIndexes = indexIds(connection);
       definitions = POINTERS.size();
       for (Pointer pointer : POINTERS) {
-        try {
-          resolvedRows += SdbRelationPointers.fill(connection, pointer);
-        } catch (Exception failure) {
-          log.debug("指针 {}.{} 失败: {}", pointer.table(), pointer.column(), failure.toString());
-        }
+        resolvedRows += rebuildPointer(connection, pointer);
       }
     } catch (Exception failure) {
       log.warn("重建外键/索引失败: {}", failure.toString());
@@ -75,21 +71,37 @@ public final class RelationBuilder {
     return new PointerCounts(idIndexes, definitions, resolvedRows);
   }
 
+  private static long rebuildPointer(Connection connection, Pointer pointer) {
+    try {
+      return SdbRelationPointers.fill(connection, pointer);
+    } catch (Exception failure) {
+      log.debug("指针 {}.{} 失败: {}", pointer.table(), pointer.column(), failure.toString());
+      return 0;
+    }
+  }
+
   private int rebuildViews() {
     int committed = 0;
     try (Connection connection = db.open()) {
       for (String[] view : VIEWS) {
-        try {
-          replaceView(connection, view[0], view[1]);
+        if (rebuildView(connection, view[0], view[1])) {
           committed++;
-        } catch (Exception failure) {
-          log.warn("视图 {} 创建失败: {}", view[0], failure.toString());
         }
       }
     } catch (Exception failure) {
       log.warn("重建视图失败: {}", failure.toString());
     }
     return committed;
+  }
+
+  private static boolean rebuildView(Connection connection, String name, String sql) {
+    try {
+      replaceView(connection, name, sql);
+      return true;
+    } catch (Exception failure) {
+      log.warn("视图 {} 创建失败: {}", name, failure.toString());
+      return false;
+    }
   }
 
   private static void replaceView(Connection connection, String name, String definition)
@@ -182,63 +194,54 @@ public final class RelationBuilder {
   }
 
   private void buildDerived() throws Exception {
-    try (Connection connection = this.db.open()) {
+    try (var connection = db.open()) {
       connection.setAutoCommit(false);
       if (tableExists(connection, "ShopInfo")) {
-        addColumn(connection, "ShopInfo", "Region", "TEXT");
-        addColumn(connection, "ShopInfo", "IsCanonical", "INTEGER");
-
-        try (Statement statement = connection.createStatement()) {
-          statement.executeUpdate(
-              "UPDATE ShopInfo SET Region = CASE WHEN src_file LIKE '%_CN%' THEN 'CN' ELSE 'BASE' END");
-          statement.executeUpdate("UPDATE ShopInfo SET IsCanonical = 0");
-        }
-
-        var entries = new ArrayList<long[]>();
-
-        try (Statement currentStatement = connection.createStatement();
-            ResultSet rows =
-                currentStatement.executeQuery(
-                    "SELECT row_id, Id FROM ShopInfo ORDER BY Id, (src_file LIKE '%_CN%') DESC, row_id")) {
-          var members = new HashSet<String>();
-
-          while (rows.next()) {
-            long identifier = rows.getLong(1);
-            String text = rows.getString(2);
-            entries.add(new long[] {identifier, members.add(text) ? 1L : 0L});
-          }
-        }
-
-        try (PreparedStatement updateShopInfo =
-            connection.prepareStatement("UPDATE ShopInfo SET IsCanonical = ? WHERE row_id = ?")) {
-          for (long[] ids : entries) {
-            updateShopInfo.setLong(1, ids[1]);
-            updateShopInfo.setLong(2, ids[0]);
-            updateShopInfo.addBatch();
-          }
-
-          updateShopInfo.executeBatch();
-        }
-
-        long currentScalar =
-            scalar(connection, "SELECT COUNT(*) FROM ShopInfo WHERE IsCanonical = 1");
-        log.info(
-            "  \u5546\u5e97\u89c4\u8303\u884c: {}/{}\uff08Region \u5df2\u6807\uff09",
-            currentScalar,
-            entries.size());
+        classifyShops(connection);
       }
-
       if (tableExists(connection, "SellItem")) {
         addColumn(connection, "SellItem", "RowKind", "TEXT");
-
-        try (Statement localStatement = connection.createStatement()) {
-          localStatement.executeUpdate(
-              "UPDATE SellItem SET RowKind = CASE WHEN _parent_table = 'LimitedNpcShopItemInfo' THEN 'LIMIT' ELSE 'GOODS' END");
+        try (var statement = connection.createStatement()) {
+          statement.executeUpdate("UPDATE SellItem SET RowKind = CASE"
+              + " WHEN _parent_table = 'LimitedNpcShopItemInfo' THEN 'LIMIT' ELSE 'GOODS' END");
         }
       }
-
       connection.commit();
     }
+  }
+
+  private record ShopChoice(long row, boolean canonical) {}
+
+  private static void classifyShops(Connection connection) throws Exception {
+    addColumn(connection, "ShopInfo", "Region", "TEXT");
+    addColumn(connection, "ShopInfo", "IsCanonical", "INTEGER");
+    try (var sql = connection.createStatement()) {
+      sql.executeUpdate("UPDATE ShopInfo SET Region = CASE WHEN src_file LIKE '%_CN%' THEN 'CN' ELSE 'BASE' END");
+      sql.executeUpdate("UPDATE ShopInfo SET IsCanonical = 0");
+    }
+    var choices = selectShops(connection);
+    try (var update = connection.prepareStatement("UPDATE ShopInfo SET IsCanonical = ? WHERE row_id = ?")) {
+      for (var shop : choices) {
+        update.setLong(1, shop.canonical() ? 1 : 0);
+        update.setLong(2, shop.row());
+        update.addBatch();
+      }
+      update.executeBatch();
+    }
+    long canonical = scalar(connection, "SELECT COUNT(*) FROM ShopInfo WHERE IsCanonical = 1");
+    log.info("  商店规范行: {}/{}（Region 已标）", canonical, choices.size());
+  }
+
+  private static List<ShopChoice> selectShops(Connection connection) throws SQLException {
+    String sql = "SELECT row_id, Id FROM ShopInfo ORDER BY Id, (src_file LIKE '%_CN%') DESC, row_id";
+    var choices = new ArrayList<ShopChoice>();
+    var seen = new HashSet<String>();
+    try (var query = connection.createStatement(); var rows = query.executeQuery(sql)) {
+      while (rows.next()) {
+        choices.add(new ShopChoice(rows.getLong(1), seen.add(rows.getString(2))));
+      }
+    }
+    return choices;
   }
 
   private long buildContextualSellItem() throws Exception {

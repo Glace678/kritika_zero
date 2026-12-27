@@ -158,33 +158,30 @@ public final class StageInfoDao {
         FROM PopInfo WHERE _parent_row_id=? AND _parent_table='Sector'
           AND _parent_type='Apple::Sdb::Sector' ORDER BY CAST(_ordinal AS INTEGER)
         """;
-    var validated = new ArrayList<SdbSectorReader.Pop>(area.initial().size());
     try (var query = connection.prepareStatement(sql)) {
       query.setLong(1, row);
       try (var rows = query.executeQuery()) {
-        for (var entry : area.initial()) {
-          if (!rows.next() || !sameActor(rows, entry)) {
-            String id = stage + "/" + sector + "/" + entry.ordinal();
-            throw new IllegalStateException("Initial actor mismatch: " + id);
-          }
-          validated.add(
-              new SdbSectorReader.Pop(
-                  entry.ordinal(),
-                  entry.npc(),
-                  entry.sourcePosition(),
-                  entry.sourceDirection(),
-                  entry.location(),
-                  entry.team()));
-        }
-        if (rows.next()) {
-          throw new IllegalStateException("Initial population mismatch: " + stage + "/" + sector);
-        }
+        return initialActors(rows, area.initial(), stage + "/" + sector);
       }
     } catch (SQLException failure) {
-      throw new IllegalStateException(
-          "Cannot verify initial actors: " + stage + "/" + sector, failure);
+      throw new IllegalStateException("Cannot verify initial actors: " + stage + "/" + sector, failure);
     }
-    return List.copyOf(validated);
+  }
+
+  private static List<SdbSectorReader.Pop> initialActors(ResultSet rows,
+      List<StageGraph.Population> actors, String sector) throws SQLException {
+    var result = new ArrayList<SdbSectorReader.Pop>(actors.size());
+    for (var actor : actors) {
+      if (!rows.next() || !sameActor(rows, actor)) {
+        throw new IllegalStateException("Initial actor mismatch: " + sector + "/" + actor.ordinal());
+      }
+      result.add(new SdbSectorReader.Pop(actor.ordinal(), actor.npc(), actor.sourcePosition(),
+          actor.sourceDirection(), actor.location(), actor.team()));
+    }
+    if (rows.next()) {
+      throw new IllegalStateException("Initial population mismatch: " + sector);
+    }
+    return List.copyOf(result);
   }
 
   private static boolean sameActor(ResultSet rows, StageGraph.Population actor)
@@ -255,19 +252,7 @@ public final class StageInfoDao {
       query.setLong(1, SdbSectorReader.sectorRowId(connection, stage, sector));
       query.setString(2, event.id());
       try (var rows = query.executeQuery()) {
-        for (var actor : event.actors()) {
-          if (!rows.next()
-              || !Integer.toString(actor.ordinal()).equals(rows.getString(1))
-              || !actor.npc().equals(rows.getString(2))
-              || !actor.sourcePosition().equals(rows.getString(3))
-              || !actor.sourceDirection().equals(rows.getString(4))
-              || !actor.action().equals(rows.getString(5))) {
-            throw new IllegalStateException("Location actor registration mismatch: " + event.id());
-          }
-        }
-        if (rows.next()) {
-          throw new IllegalStateException("Unexpected location actor: " + event.id());
-        }
+        verifyEventPopulation(rows, event);
       }
     }
     var result = waveView.location(stage, sector, event.id());
@@ -275,6 +260,19 @@ public final class StageInfoDao {
       throw new IllegalStateException("Missing compiled event actor: " + event.id());
     }
     return result;
+  }
+
+  private static void verifyEventPopulation(ResultSet rows, StageGraph.LocationEffect event) throws SQLException {
+    for (var actor : event.actors()) {
+      if (!rows.next() || !Integer.toString(actor.ordinal()).equals(rows.getString(1))
+          || !actor.npc().equals(rows.getString(2)) || !actor.sourcePosition().equals(rows.getString(3))
+          || !actor.sourceDirection().equals(rows.getString(4)) || !actor.action().equals(rows.getString(5))) {
+        throw new IllegalStateException("Location actor registration mismatch: " + event.id());
+      }
+    }
+    if (rows.next()) {
+      throw new IllegalStateException("Unexpected location actor: " + event.id());
+    }
   }
 
   private static String scenePath(Connection connection, long row) {
