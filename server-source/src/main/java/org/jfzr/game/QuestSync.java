@@ -164,52 +164,58 @@ public final class QuestSync {
       CharacterDao.Character currentCharacter,
       Set<String> members,
       QuestDao.Active active) {
-    if (rules.find(active.questId()) != null) {
-      if (rules.isPromotion(active.questId())) {
-        messages.publishAcceptedState(clientSession, currentCharacter.name(), active);
-      } else if (!"Ep01Stage02_002".equals(active.questId())) {
-        if (members.contains(active.questId()) && "COMPLETABLE".equals(active.state())) {
-          context.sendPacket(
-              clientSession,
-              new Packet(59898, QuestCodec.genericActive(currentCharacter.name(), active, true)));
-        } else if (members.contains(active.questId()) && "ACCEPTED".equals(active.state())) {
-          return true;
-        }
-      } else {
-        messages.publishActive(clientSession, currentCharacter.name(), active, true);
-      }
+    if (rules.find(active.questId()) == null) {
+      return false;
     }
-    return false;
+    if (rules.isPromotion(active.questId())) {
+      messages.publishAcceptedState(clientSession, currentCharacter.name(), active);
+      return false;
+    }
+    if ("Ep01Stage02_002".equals(active.questId())) {
+      messages.publishActive(clientSession, currentCharacter.name(), active, true);
+      return false;
+    }
+    if (!members.contains(active.questId())) {
+      return false;
+    }
+    if ("COMPLETABLE".equals(active.state())) {
+      context.sendPacket(
+          clientSession,
+          new Packet(59898, QuestCodec.genericActive(currentCharacter.name(), active, true)));
+      return false;
+    }
+    return "ACCEPTED".equals(active.state());
   }
 
   public void updateNotice(Session clientSession, byte[] payload) {
     CharacterDao.Character currentCharacter = QuestSync.currentCharacter(context, clientSession);
-    if (currentCharacter != null) {
-      try {
-        QuestCodec.NoticeChange noticeChange = QuestCodec.readNoticeChange(payload);
-        List<String> entries = context.quests().snapshot(currentCharacter.id()).notices();
-        ArrayList<String> currentEntries = new ArrayList<>(entries);
-        currentEntries.removeAll(noticeChange.deleted());
+    if (currentCharacter == null) {
+      return;
+    }
+    try {
+      QuestCodec.NoticeChange noticeChange = QuestCodec.readNoticeChange(payload);
+      List<String> entries = context.quests().snapshot(currentCharacter.id()).notices();
+      ArrayList<String> currentEntries = new ArrayList<>(entries);
+      currentEntries.removeAll(noticeChange.deleted());
 
-        for (String addedQuestId : noticeChange.added()) {
-          if (!currentEntries.contains(addedQuestId)) {
-            currentEntries.add(addedQuestId);
-          }
+      for (String addedQuestId : noticeChange.added()) {
+        if (!currentEntries.contains(addedQuestId)) {
+          currentEntries.add(addedQuestId);
         }
-
-        currentEntries.removeIf(
-            updateNoticeKey -> {
-              QuestDao.Def def = context.quests().definition(updateNoticeKey);
-              return def != null && "MAIN".equals(def.category());
-            });
-        context.quests().replaceNoticeList(currentCharacter.id(), currentEntries);
-        if (!entries.equals(currentEntries)) {
-          context.sendPacket(
-              clientSession, new Packet(15742, QuestCodec.notice(currentEntries)));
-        }
-      } catch (IllegalArgumentException illegalArgumentException) {
-        log.warn("[quest] Notice change rejected: {}", illegalArgumentException.getMessage());
       }
+
+      currentEntries.removeIf(
+          updateNoticeKey -> {
+            QuestDao.Def def = context.quests().definition(updateNoticeKey);
+            return def != null && "MAIN".equals(def.category());
+          });
+      context.quests().replaceNoticeList(currentCharacter.id(), currentEntries);
+      if (!entries.equals(currentEntries)) {
+        context.sendPacket(
+            clientSession, new Packet(15742, QuestCodec.notice(currentEntries)));
+      }
+    } catch (IllegalArgumentException illegalArgumentException) {
+      log.warn("[quest] Notice change rejected: {}", illegalArgumentException.getMessage());
     }
   }
 
@@ -239,34 +245,35 @@ public final class QuestSync {
 
   public void completedForNpc(Session clientSession, byte[] payload) {
     CharacterDao.Character currentCharacter = QuestSync.currentCharacter(context, clientSession);
-    if (currentCharacter != null) {
-      try {
-        NpcQuestHistoryCodec.Request request = NpcQuestHistoryCodec.read(payload);
-        if (!clientSession.hasQuestNpc(request.npcId())) {
-          log.warn("[quest] NPC history requires a registered actor npc={}", request.npcId());
-          return;
-        }
-
-        List<QuestDao.Completed> currentCompletedList =
-            context.quests().snapshot(currentCharacter.id()).completed();
-        context.sendPacket(
-            clientSession,
-            new Packet(3104, NpcQuestHistoryCodec.reply(request, currentCompletedList)));
-        log.info(
-            "[quest] NPC history character={} npc={} requested={} completed={}",
-            new Object[] {
-              currentCharacter.id(),
-              request.npcId(),
-              request.hashes().size(),
-              currentCompletedList.stream()
-                  .filter(
-                      completedQuest ->
-                          request.hashes().contains(ItemHash.of(completedQuest.questId())))
-                  .count()
-            });
-      } catch (RuntimeException runtimeException) {
-        log.warn("[quest] NPC history rejected: {}", runtimeException.getMessage());
+    if (currentCharacter == null) {
+      return;
+    }
+    try {
+      NpcQuestHistoryCodec.Request request = NpcQuestHistoryCodec.read(payload);
+      if (!clientSession.hasQuestNpc(request.npcId())) {
+        log.warn("[quest] NPC history requires a registered actor npc={}", request.npcId());
+        return;
       }
+
+      List<QuestDao.Completed> currentCompletedList =
+          context.quests().snapshot(currentCharacter.id()).completed();
+      context.sendPacket(
+          clientSession,
+          new Packet(3104, NpcQuestHistoryCodec.reply(request, currentCompletedList)));
+      log.info(
+          "[quest] NPC history character={} npc={} requested={} completed={}",
+          new Object[] {
+            currentCharacter.id(),
+            request.npcId(),
+            request.hashes().size(),
+            currentCompletedList.stream()
+                .filter(
+                    completedQuest ->
+                        request.hashes().contains(ItemHash.of(completedQuest.questId())))
+                .count()
+          });
+    } catch (RuntimeException runtimeException) {
+      log.warn("[quest] NPC history rejected: {}", runtimeException.getMessage());
     }
   }
 
