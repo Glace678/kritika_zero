@@ -6,7 +6,6 @@ package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.session.Session;
@@ -33,12 +32,11 @@ final class StageCombatWire {
   }
 
   static String baseNpc(String inputNpcId, int inputSerial) {
-    if (inputNpcId != null && inputSerial >= 0) {
-      List entries = NpcClassifier.basePopInfos(inputNpcId);
-      return inputSerial < entries.size() ? (String) entries.get(inputSerial) : null;
-    } else {
+    if (inputNpcId == null || inputSerial < 0) {
       return null;
     }
+    var entries = NpcClassifier.basePopInfos(inputNpcId);
+    return inputSerial < entries.size() ? entries.get(inputSerial) : null;
   }
 
   static int skipFourWstr(byte[] payload) {
@@ -50,7 +48,7 @@ final class StageCombatWire {
       }
 
       int utf16Length = payload[offset] & 255 | (payload[offset + 1] & 255) << 8;
-      if (utf16Length < 0 || offset + 2 + utf16Length * 2 > payload.length) {
+      if (offset + 2 + utf16Length * 2 > payload.length) {
         return -1;
       }
 
@@ -99,7 +97,7 @@ final class StageCombatWire {
     packetWriter.u8(showUi ? 1 : 0);
     packetWriter.u32((long) sourceSerial & 4294967295L);
     if (sourceSerial != 0) {
-      packetWriter.u32(StageCombatState.OUTPUT.health().infoHash() < 0L ? 0L : StageCombatState.OUTPUT.health().infoHash());
+      packetWriter.u32(Math.max(0L, StageCombatState.OUTPUT.health().infoHash()));
     }
 
     return packetWriter.toByteArray();
@@ -124,12 +122,7 @@ final class StageCombatWire {
   }
 
   static int readI32(byte[] payload, int offset) {
-    return payload != null && offset + 4 <= payload.length
-        ? payload[offset] & 0xFF
-            | (payload[offset + 1] & 0xFF) << 8
-            | (payload[offset + 2] & 0xFF) << 16
-            | payload[offset + 3] << 24
-        : 0;
+    return readU32(payload, offset);
   }
 
   static int readU32(byte[] payload, int offset) {
@@ -198,46 +191,41 @@ final class StageCombatWire {
   }
 
   static byte[] buildDestroyActorsReply(byte[] payload, int[] actorSerials) {
-    byte[] destroyActorsReply = buildDestroyActorsReply(payload);
-    if (destroyActorsReply != null && actorSerials != null && actorSerials.length != 0) {
-      int u32 = readU32(destroyActorsReply, 4);
-      LinkedHashSet members = new LinkedHashSet();
-
-      for (int writeIndex = 0; writeIndex < u32; writeIndex++) {
-        members.add(Integer.valueOf(readU32(destroyActorsReply, 8 + writeIndex * 4)));
-      }
-
-      for (int actorSerial : actorSerials) {
-        members.add(Integer.valueOf(actorSerial));
-      }
-
-      if (members.size() == u32) {
-        return destroyActorsReply;
-      } else {
-        PacketWriter packetWriter = new PacketWriter();
-        packetWriter.u16(9281);
-        packetWriter.u16(14652);
-        packetWriter.u32((long) members.size());
-        StringBuilder destroyedNames = new StringBuilder();
-
-        for (Integer actorSerial : (java.lang.Iterable<Integer>) (java.lang.Iterable<?>) (members)) {
-          packetWriter.u32((long) actorSerial.intValue() & 4294967295L);
-          if (destroyedNames.length() > 0) {
-            destroyedNames.append(',');
-          }
-
-          destroyedNames.append(actorSerial);
-        }
-
-        packetWriter.u16(25058);
-        packetWriter.u16(14652);
-        packetWriter.u32(0L);
-        log.info("[combat] ★0xF7C0 应答并入剩余小怪 ⇒ 合计销毁 {} 只：[{}]", members.size(), destroyedNames);
-        return packetWriter.toByteArray();
-      }
-    } else {
-      return destroyActorsReply;
+    byte[] reply = buildDestroyActorsReply(payload);
+    if (reply == null || actorSerials == null || actorSerials.length == 0) {
+      return reply;
     }
+    int reported = readU32(reply, 4);
+    var members = new LinkedHashSet<Integer>();
+    for (int index = 0; index < reported; index++) {
+      members.add(readU32(reply, 8 + index * 4));
+    }
+    int originalUnique = members.size();
+    for (int actor : actorSerials) {
+      members.add(actor);
+    }
+    // A repeated original serial and a new one can cancel each other in the count.
+    if (originalUnique == reported && members.size() == reported) {
+      return reply;
+    }
+
+    PacketWriter writer = new PacketWriter();
+    writer.u16(9281);
+    writer.u16(14652);
+    writer.u32(members.size());
+    StringBuilder names = new StringBuilder();
+    for (int actor : members) {
+      writer.u32(Integer.toUnsignedLong(actor));
+      if (names.length() > 0) {
+        names.append(',');
+      }
+      names.append(actor);
+    }
+    writer.u16(25058);
+    writer.u16(14652);
+    writer.u32(0L);
+    log.info("[combat] ★0xF7C0 应答并入剩余小怪 ⇒ 合计销毁 {} 只：[{}]", members.size(), names);
+    return writer.toByteArray();
   }
 
   static int[] sectorTailWithoutSpawn(

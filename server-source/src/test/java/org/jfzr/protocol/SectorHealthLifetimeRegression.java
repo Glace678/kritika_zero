@@ -18,6 +18,10 @@ public final class SectorHealthLifetimeRegression {
   private static final double REMAINING = 250;
 
   public static void main(String[] args) {
+    if (args.length == 2 && args[1].equals("retirement-ack")) {
+      ordinaryRetirementAcknowledgements();
+      return;
+    }
     NpcClassifier.bindResourceRoot(Path.of(args[0]).toAbsolutePath().toString());
     require(NpcClassifier.kindOf(NPC) == NpcClassifier.Kind.HOSTILE, "official actor source");
     var channel = new EmbeddedChannel();
@@ -28,6 +32,11 @@ public final class SectorHealthLifetimeRegression {
       room.setCurrentSector(session, "Sector01");
       if (args.length == 2 && args[1].equals("same-sector-reset")) {
         verifySameSectorReset(session, room);
+        return;
+      }
+
+      if (args.length == 2 && args[1].equals("normal-target-damage")) {
+        verifyNormalTargetDamage(session, room);
         return;
       }
 
@@ -53,6 +62,61 @@ public final class SectorHealthLifetimeRegression {
     }
 
     System.out.println("SECTOR_HEALTH_LIFETIME passed=true room_component=true fixture_damage=true tcp=false");
+  }
+
+  private static void ordinaryRetirementAcknowledgements() {
+    int[] normal = {17, 18};
+    int[] repeated = {17, 18, 17};
+    int[] existing = {18};
+    int[] withNew = {18, 19};
+    verifyRetired(normal, existing, 17, 18);
+    verifyRetired(normal, withNew, 17, 18, 19);
+    verifyRetired(repeated, existing, 17, 18);
+    verifyRetired(repeated, withNew, 17, 18, 19);
+    System.out.println("ORDINARY_RETIREMENT normal and repeated slots preserve every outgoing actor");
+  }
+
+  private static void verifyRetired(int[] incoming, int[] extra, int... expected) {
+    byte[] frame = StageCombatWire.buildDestroyActorsFrame(incoming);
+    byte[] reply = StageCombatWire.buildDestroyActorsReply(frame, extra);
+    var fields = java.nio.ByteBuffer.wrap(reply).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    require(fields.getShort() == 9281 && fields.getShort() == 14652, "retirement header");
+    require(fields.getInt() == expected.length, "retirement count");
+    for (int id : expected) {
+      int actual = fields.getInt();
+      require(actual == id, "retirement actor " + actual + " instead of " + id);
+    }
+    require(fields.getShort() == 25058 && fields.getShort() == 14652, "retirement footer");
+    require(fields.getInt() == 0 && !fields.hasRemaining(), "retirement trailing bytes");
+  }
+
+  private static void verifyNormalTargetDamage(Session session, StageCombatState room) {
+    int first = spawn(session, room, 0);
+    int last = spawn(session, room, 1);
+    require(hit(room, session, PLAYER, first, 3) == -1, "player without a known maximum");
+    session.actorStatusValues(java.util.Map.of("MaxHp", 100.0));
+    require(hit(room, session, PLAYER, first, 2.5) == 97.5, "player starts at authoritative maximum");
+    session.combatPlayerHp(150);
+    require(hit(room, session, PLAYER, first, 2.5) == 97.5, "overfull player clamped before damage");
+    require(hit(room, session, first, PLAYER, Double.NaN) == -1, "invalid amount");
+    require(hit(room, session, first, PLAYER, 0) == -1, "zero amount");
+    require(hit(room, session, 0, PLAYER, 5) == -1, "missing target");
+    require(hit(room, session, first, PLAYER, 1.25) == MAX - 1.25, "first hit uses monster maximum");
+    require(hit(room, session, first, PLAYER, 1000) == 0, "first defeated");
+    require(hit(room, session, first, PLAYER, 1) == -1, "defeated monster cannot die twice");
+    require(!session.monsterDeathOpenedDoor(), "second living actor still holds the door");
+    require(hit(room, session, last, PLAYER, 1000) == 0, "last defeated");
+    require(session.monsterDeathOpenedDoor(), "ordinary final enemy opens the exit");
+    require(session.takeLootDeaths().equals(java.util.List.of(first, last)), "one loot notice per death");
+    require(session.takeExperienceDeaths().equals(java.util.List.of(first, last)),
+        "one experience notice per death");
+    require(hit(room, session, PLAYER, first, 1000) == 0, "zero-health player");
+    require(session.combatPlayerHp() == 0, "zero stored once the player is down");
+    System.out.println("NORMAL_TARGET_DAMAGE player=97.5/97.5/0 first=371.75/0/-1 last=0 doors=false/true");
+  }
+
+  private static double hit(StageCombatState room, Session session, int target, int attacker, double amount) {
+    return StageTargetDamage.damageTarget(room, session, target, attacker, amount);
   }
 
   private static void verifySameSectorReset(Session session, StageCombatState room) {

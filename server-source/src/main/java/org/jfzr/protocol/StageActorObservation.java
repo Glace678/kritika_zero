@@ -17,28 +17,30 @@ final class StageActorObservation {
     }
   }
 
-  static void noteFrame(StageCombatState room, Session clientSession, int frameIndex, int opcode, byte[] frameBody) {
+  static void noteFrame(
+      StageCombatState room, Session clientSession, int frameIndex, int opcode, byte[] frameBody) {
     if (frameBody == null || frameBody.length < 8) {
       return;
     }
-    if (!room.detached && opcode == 7641) {
-      room.monsterHealth.requireOwner();
-      noteLocalPlayerIdentity(room, frameIndex, frameBody);
-      return;
-    }
-    if (!room.detached) {
-      if (opcode == 27988 || opcode == 63236) {
-        StageCombatCoordinator.requireLiveRoomOwner(room, clientSession);
+    if (room.detached) {
+      synchronized (room) {
         noteActorFrame(room, clientSession, frameIndex, opcode, frameBody);
       }
       return;
     }
-    synchronized (room) {
+    if (opcode == 7641) {
+      room.monsterHealth.requireOwner();
+      noteLocalPlayerIdentity(room, frameIndex, frameBody);
+      return;
+    }
+    if (opcode == 27988 || opcode == 63236) {
+      StageCombatCoordinator.requireLiveRoomOwner(room, clientSession);
       noteActorFrame(room, clientSession, frameIndex, opcode, frameBody);
     }
   }
 
-  static void noteActorFrame(StageCombatState room, Session clientSession, int frameIndex, int opcode, byte[] frameBody) {
+  static void noteActorFrame(
+      StageCombatState room, Session clientSession, int frameIndex, int opcode, byte[] frameBody) {
     switch (opcode) {
       case 7641:
         noteLocalPlayerIdentity(room, frameIndex, frameBody);
@@ -65,28 +67,28 @@ final class StageActorObservation {
     }
   }
 
-  static void noteNamedNpcFrame(StageCombatState room, Session clientSession, int frameIndex, byte[] frameBody) {
+  static void noteNamedNpcFrame(
+      StageCombatState room, Session clientSession, int frameIndex, byte[] frameBody) {
     int npcOffset = StageCombatWire.skipFourWstr(frameBody);
-    if (!(npcOffset >= 0 && npcOffset + 72 <= frameBody.length)) {
+    if (npcOffset < 0 || npcOffset + 72 > frameBody.length) {
       log.warn(
           "[combat] 0x6D54 \u5e03\u5c40\u5f02\u5e38 len={}\uff0c\u8df3\u8fc7\u91c7\u96c6",
           frameBody.length);
       return;
     }
     int currentNpcSerial = StageCombatWire.readU32(frameBody, npcOffset);
-    int ownerSerial = StageCombatWire.readU32(frameBody, npcOffset + 12);
     if (currentNpcSerial == 0) {
       return;
     }
+    int ownerSerial = StageCombatWire.readU32(frameBody, npcOffset + 12);
+    String npcId = StageCombatWire.npcIdOf(frameBody);
     String previousFrame = room.roster.namesBySerial.put(currentNpcSerial, "frame#" + frameIndex);
     if (clientSession != null) {
-      clientSession.questNpc(currentNpcSerial, StageCombatWire.npcIdOf(frameBody));
+      clientSession.questNpc(currentNpcSerial, npcId);
     }
 
-    room.roster.registerAlive(currentNpcSerial, StageCombatWire.npcIdOf(frameBody));
-    if (clientSession == null
-        && StageCombatWire.npcIdOf(frameBody) != null
-        && StageCombatWire.npcIdOf(frameBody).startsWith("GoblinFrontier")) {
+    room.roster.registerAlive(currentNpcSerial, npcId);
+    if (clientSession == null && npcId.startsWith("GoblinFrontier")) {
       StageSettlementCoordinator.setBossSerial(room, currentNpcSerial);
     }
 
@@ -103,7 +105,7 @@ final class StageActorObservation {
     StageCombatLoadout.bindSpawn(room,
         clientSession,
         currentNpcSerial,
-        StageCombatWire.npcIdOf(frameBody),
+        npcId,
         frameBody,
         npcOffset + 16,
         npcOffset + 28,
@@ -115,6 +117,7 @@ final class StageActorObservation {
         npcOffset,
         currentNpcSerial,
         ownerSerial,
+        npcId,
         previousFrame);
   }
 
@@ -125,29 +128,26 @@ final class StageActorObservation {
       int npcOffset,
       int currentNpcSerial,
       int ownerSerial,
+      String npcId,
       String previousFrame) {
-    double[] observedHealth = null;
-    long spawnMaxHp = StageCombatWire.readU64(frameBody, npcOffset + 28);
-    long spawnCurrentHp = StageCombatWire.readU64(frameBody, npcOffset + 16);
-    if (spawnMaxHp > 0L) {
-      observedHealth = new double[] {(double) spawnCurrentHp, (double) spawnMaxHp};
+    long maximum = StageCombatWire.readU64(frameBody, npcOffset + 28);
+    long current = StageCombatWire.readU64(frameBody, npcOffset + 16);
+    if (maximum <= 0 && clientSession == null) {
+      // A detached room may lack bound spawn stats; a live room must use its own values.
+      maximum = WaveSpawner.hpOf(npcId);
+      current = maximum;
     }
-
-    if (observedHealth == null && clientSession == null) {
-      observedHealth = StageCombatWire.npcHp(StageCombatWire.npcIdOf(frameBody));
-    }
-    // isolated, table-less legacy probe
-    if (observedHealth != null) {
-      room.monsterHealth.setMaximum(currentNpcSerial, observedHealth[1]);
+    if (maximum > 0) {
+      room.monsterHealth.setMaximum(currentNpcSerial, (double) maximum);
       log.info(
           "[combat] 采集到波次/具名 NPC Serial={} npc={} 类型={} Hp={} MaxHp={} owner={}"
               + " pos=({},{}) (0x6D54 帧{})",
           new Object[] {
             currentNpcSerial,
-            StageCombatWire.npcIdOf(frameBody),
-            NpcClassifier.kindOf(StageCombatWire.npcIdOf(frameBody)),
-            observedHealth[0],
-            observedHealth[1],
+            npcId,
+            NpcClassifier.kindOf(npcId),
+            (double) current,
+            (double) maximum,
             ownerSerial,
             StageCombatWire.readF32(frameBody, npcOffset + 52),
             StageCombatWire.readF32(frameBody, npcOffset + 56),
@@ -156,50 +156,50 @@ final class StageActorObservation {
     } else if (previousFrame == null) {
       log.info(
           "[combat] 采集到波次/具名 NPC Serial={} npc={}（没有已核实的最大血量）owner={} (0x6D54 帧{})",
-          new Object[] {currentNpcSerial, StageCombatWire.npcIdOf(frameBody), ownerSerial, frameIndex});
+          new Object[] {currentNpcSerial, npcId, ownerSerial, frameIndex});
     }
   }
 
-  static void noteBaseMonsterFrame(StageCombatState room, Session clientSession, int frameIndex, byte[] frameBody) {
+  static void noteBaseMonsterFrame(
+      StageCombatState room, Session clientSession, int frameIndex, byte[] frameBody) {
     int spawnSerial = StageCombatWire.readU32(frameBody, 4);
-    if (spawnSerial != 0) {
-      long baseMaxHp = StageCombatWire.readU64(frameBody, 20);
-      long baseCurrentHp = StageCombatWire.readU64(frameBody, 28);
-      int regionIndex = StageCombatWire.readU32(frameBody, 0);
-      room.roster.registryIndex.put(spawnSerial, regionIndex);
-      String npcIdentity =
-          clientSession == null
-              ? StageCombatWire.baseNpc(room.sectors.sectorOf(clientSession), regionIndex)
-              : clientSession.questNpcId(spawnSerial);
-      String previousBinding = room.roster.namesBySerial.put(spawnSerial, "frame#" + frameIndex);
-      if (clientSession == null || !clientSession.isTrialMentor(spawnSerial)) {
-        room.roster.registerAlive(spawnSerial, npcIdentity);
-      }
+    if (spawnSerial == 0) {
+      return;
+    }
+    int regionIndex = StageCombatWire.readU32(frameBody, 0);
+    room.roster.registryIndex.put(spawnSerial, regionIndex);
+    String npcIdentity =
+        clientSession == null
+            ? StageCombatWire.baseNpc(room.sectors.sectorOf(clientSession), regionIndex)
+            : clientSession.questNpcId(spawnSerial);
+    String previousBinding = room.roster.namesBySerial.put(spawnSerial, "frame#" + frameIndex);
+    if (clientSession == null || !clientSession.isTrialMentor(spawnSerial)) {
+      room.roster.registerAlive(spawnSerial, npcIdentity);
+    }
 
-      if (clientSession != null) {
-        room.geometry.base(room.combatDb, clientSession, spawnSerial, regionIndex);
-      }
+    if (clientSession != null) {
+      room.geometry.base(room.combatDb, clientSession, spawnSerial, regionIndex);
+    }
 
-      StageCombatLoadout.bindSpawn(room, clientSession, spawnSerial, npcIdentity, frameBody, 28, 20, -1);
-      baseMaxHp = StageCombatWire.readU64(frameBody, 20);
-      baseCurrentHp = StageCombatWire.readU64(frameBody, 28);
-      if (baseMaxHp > 0L) {
-        room.monsterHealth.setMaximum(spawnSerial, (double) baseMaxHp);
-      }
+    StageCombatLoadout.bindSpawn(room, clientSession, spawnSerial, npcIdentity, frameBody, 28, 20, -1);
+    long baseMaxHp = StageCombatWire.readU64(frameBody, 20);
+    long baseCurrentHp = StageCombatWire.readU64(frameBody, 28);
+    if (baseMaxHp > 0L) {
+      room.monsterHealth.setMaximum(spawnSerial, (double) baseMaxHp);
+    }
 
-      if (previousBinding == null) {
-        log.info(
-            "[combat] 采集到怪物 Serial={} Hp={} MaxHp={} regIdx={} npc={} 类型={} (0xF704 帧{})",
-            new Object[] {
-              spawnSerial,
-              baseCurrentHp,
-              baseMaxHp,
-              regionIndex,
-              npcIdentity,
-              NpcClassifier.kindOf(npcIdentity),
-              frameIndex
-            });
-      }
+    if (previousBinding == null) {
+      log.info(
+          "[combat] 采集到怪物 Serial={} Hp={} MaxHp={} regIdx={} npc={} 类型={} (0xF704 帧{})",
+          new Object[] {
+            spawnSerial,
+            baseCurrentHp,
+            baseMaxHp,
+            regionIndex,
+            npcIdentity,
+            NpcClassifier.kindOf(npcIdentity),
+            frameIndex
+          });
     }
   }
 

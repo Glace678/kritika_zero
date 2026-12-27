@@ -8,78 +8,64 @@ import org.jfzr.session.Session;
 import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageTargetDamage {
-  static double damageTarget(StageCombatState room,
-      Session clientSession, int targetSerial, int attackerSerial, double inputDamage) {
-    if (targetSerial == 0 || !Double.isFinite(inputDamage) || inputDamage <= 0) {
-      return -1.0;
-    } else if (!clientSession.isTrialMentor(targetSerial)
-        && (!clientSession.isTrialMentor(attackerSerial)
-            || clientSession.questNpcId(targetSerial) != null)) {
-      if (targetSerial == clientSession.playerSerial()) {
-        double playerHealth = clientSession.combatPlayerHp();
-        double maximumHealth = clientSession.actorStatusValues().getOrDefault("MaxHp", 0.0);
-        if (Double.isFinite(maximumHealth) && !(maximumHealth <= 0.0)) {
-          if (playerHealth < 0.0) {
-            playerHealth = maximumHealth;
-          }
-
-          playerHealth = Math.min(playerHealth, maximumHealth);
-          double previousHp = playerHealth;
-          playerHealth = Math.max(0.0, playerHealth - inputDamage);
-          if (previousHp > playerHealth) {
-            clientSession.stageRoom().metrics().hitTaken(playerHealth == 0.0);
-          }
-
-          clientSession.combatPlayerHp(playerHealth);
-          if (playerHealth == 0) {
-            StageCombatCoordinator.clearBlessings(room);
-          }
-          log.info(
-              "[combat] ★★★下发 0xE776 ChangeHpResult target={} Hp={} ← 玩家被 {} 命中",
-              new Object[] {targetSerial, playerHealth, attackerSerial});
-          return playerHealth;
-        } else {
-          log.warn("[combat] Player HP pending authoritative MaxHp serial={}", targetSerial);
-          return -1.0;
-        }
-      } else {
-        double monsterHealth = room.roster.monsterHp(targetSerial);
-        if (monsterHealth < 0.0) {
-          monsterHealth = room.roster.monsterMaxHp(targetSerial);
-        }
-
-        if (monsterHealth <= 0.0) {
-          log.info("[combat] target={} 血量已为 0，忽略本次命中（不重复下发）", targetSerial);
-          return -1.0;
-        } else {
-          double remainingHealth = Math.max(0.0, monsterHealth - inputDamage);
-          room.roster.monsterHp(targetSerial, remainingHealth);
-          String targetDescription =
-              room.roster.namesBySerial.containsKey(targetSerial)
-                  ? "\u602a\u7269"
-                  : "\u672a\u91c7\u96c6 Serial\uff08\u6309\u602a\u7269\u515c\u5e95\uff09";
-          log.info(
-              "[combat] ★★★下发 0xE776 ChangeHpResult target={} Hp={} ({}) 上限={} 伤害={} ← {} 被 {} 命中",
-              new Object[] {
-                targetSerial,
-                remainingHealth,
-                monsterHealth + "\u2192" + remainingHealth,
-                room.roster.monsterMaxHp(targetSerial),
-                (long) inputDamage,
-                targetDescription,
-                attackerSerial
-              });
-          if (remainingHealth <= 0.0
-              && room.onMonsterDeath(clientSession, targetSerial)
-              && !room.isBossSector(clientSession)) {
-            clientSession.monsterDeathOpenedDoor(true);
-          }
-
-          return remainingHealth;
-        }
-      }
-    } else {
+  static double damageTarget(
+      StageCombatState room, Session session, int targetSerial, int attackerSerial, double damage) {
+    if (targetSerial == 0 || !Double.isFinite(damage) || damage <= 0) {
       return -1.0;
     }
+    if (session.isTrialMentor(targetSerial)
+        || (session.isTrialMentor(attackerSerial) && session.questNpcId(targetSerial) == null)) {
+      return -1.0;
+    }
+    if (targetSerial == session.playerSerial()) {
+      return damagePlayer(room, session, targetSerial, attackerSerial, damage);
+    }
+    return damageMonster(room, session, targetSerial, attackerSerial, damage);
+  }
+
+  private static double damagePlayer(
+      StageCombatState room, Session session, int target, int attacker, double damage) {
+    double current = session.combatPlayerHp();
+    double maximum = session.actorStatusValues().getOrDefault("MaxHp", 0.0);
+    if (!Double.isFinite(maximum) || maximum <= 0.0) {
+      log.warn("[combat] Player HP pending authoritative MaxHp serial={}", target);
+      return -1.0;
+    }
+    double previous = current < 0.0 ? maximum : Math.min(current, maximum);
+    double remaining = Math.max(0.0, previous - damage);
+    if (previous > remaining) {
+      session.stageRoom().metrics().hitTaken(remaining == 0.0);
+    }
+    session.combatPlayerHp(remaining);
+    if (remaining == 0.0) {
+      StageCombatCoordinator.clearBlessings(room);
+    }
+    log.info("[combat] ★★★下发 0xE776 ChangeHpResult target={} Hp={} ← 玩家被 {} 命中",
+        target, remaining, attacker);
+    return remaining;
+  }
+
+  private static double damageMonster(
+      StageCombatState room, Session session, int target, int attacker, double damage) {
+    double previous = room.roster.monsterHp(target);
+    if (previous < 0.0) {
+      previous = room.roster.monsterMaxHp(target);
+    }
+    if (previous <= 0.0) {
+      log.info("[combat] target={} 血量已为 0，忽略本次命中（不重复下发）", target);
+      return -1.0;
+    }
+    double remaining = Math.max(0.0, previous - damage);
+    room.roster.monsterHp(target, remaining);
+    String description = room.roster.namesBySerial.containsKey(target) ? "怪物" : "未采集 Serial（按怪物兜底）";
+    log.info("[combat] ★★★下发 0xE776 ChangeHpResult target={} Hp={} ({}) 上限={} 伤害={} ← {} 被 {} 命中",
+        target, remaining, previous + "→" + remaining, room.roster.monsterMaxHp(target),
+        (long) damage, description, attacker);
+
+    // Death must be registered even when this sector's door is controlled by the boss result.
+    if (remaining <= 0.0 && room.onMonsterDeath(session, target) && !room.isBossSector(session)) {
+      session.monsterDeathOpenedDoor(true);
+    }
+    return remaining;
   }
 }
