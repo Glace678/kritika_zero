@@ -83,7 +83,7 @@ final class StageSettlementClaims {
       income.setInt(6, bonus.gold());
       income.setInt(7, bonus.cash());
       income.setInt(8, bonus.bound());
-      requireWrite(income, "solo clear receipt");
+      StageSettlementHistory.requireWrite(income, "solo clear receipt");
     }
   }
 
@@ -178,7 +178,7 @@ final class StageSettlementClaims {
         grade.setString(1, reward.grade());
         grade.setLong(2, item);
         grade.setLong(3, role);
-        requireWrite(grade, "item grade");
+        StageSettlementHistory.requireWrite(grade, "item grade");
       }
     }
     if (reward.statuses().isEmpty()) {
@@ -191,7 +191,7 @@ final class StageSettlementClaims {
       for (var entry : reward.statuses().entrySet()) {
         status.setString(2, entry.getKey());
         status.setDouble(3, entry.getValue());
-        requireWrite(status, "item status");
+        StageSettlementHistory.requireWrite(status, "item status");
       }
     }
   }
@@ -206,73 +206,42 @@ final class StageSettlementClaims {
       link.setString(3, run);
       link.setInt(4, card);
       link.setInt(5, reward);
-      requireWrite(link, "card inventory link");
+      StageSettlementHistory.requireWrite(link, "card inventory link");
     }
   }
 
-  private static void requireWrite(PreparedStatement write, String field) throws SQLException {
-    if (write.executeUpdate() != 1) {
-      throw new SQLException("Missing settlement " + field);
+  static StageSettlementDao.Claim finishCardClaim(StageSettlementDao owner, Connection db,
+      Statement transaction, long role, String run, int selectedCard, StageSettlementDao.Run board,
+      long oldGold, List<FeatureDb.InventoryChange> items, long cardGold) throws Exception {
+    var walletBefore = StageLedger.wallet(db, role);
+    var xpBefore = CharacterProgressionDao.state(db, role);
+    var stage = StageLedger.read(db, board.stageId(), board.difficulty());
+    if (stage.netXp() > 0) {
+      CharacterProgressionDao.grant(db, role, "stage:clear:" + run, stage.netXp(), "STAGE_CLEAR");
     }
-  }
-
-  static StageSettlementDao.Claim finishCardClaim(StageSettlementDao owner,
-      Connection connection,
-      Statement statement,
-      long claimId,
-      String claimKey,
-      int claimIndex,
-      StageSettlementDao.Run currentRun,
-      long currentGold,
-      List<FeatureDb.InventoryChange> entries,
-      long cardGold)
-      throws Exception {
-    var walletBefore = StageLedger.wallet(connection, claimId);
-    var xpBefore = CharacterProgressionDao.state(connection, claimId);
-    var spec = StageLedger.read(connection, currentRun.stageId(), currentRun.difficulty());
-    if (spec.netXp() > 0) {
-      CharacterProgressionDao.grant(
-          connection, claimId, "stage:clear:" + claimKey, spec.netXp(), "STAGE_CLEAR");
-    }
-
-    var extra =
-        owner.db.solo().enabled()
-            ? creditSolo(owner, connection, claimId, claimKey, currentRun)
-            : new SoloBalance.Bonus(0, 0, 0);
-    long creditedGold = Math.addExact(cardGold, Math.addExact(spec.netGold(), extra.gold()));
-    long newGold = Math.addExact(currentGold, creditedGold);
+    var solo = owner.db.solo().enabled()
+        ? creditSolo(owner, db, role, run, board) : new SoloBalance.Bonus(0, 0, 0);
+    long credited = Math.addExact(cardGold, Math.addExact(stage.netGold(), solo.gold()));
+    long newGold = Math.addExact(oldGold, credited);
     if (newGold > Integer.MAX_VALUE) {
       throw new IllegalStateException("Settlement exceeds native gold range");
     }
 
-    persistCardGoldAndSelection(connection, claimId, claimKey, claimIndex, newGold);
-    StageSettlementDao.Run localRun = StageSettlementHistory.load(connection, claimId, claimKey);
-    long localGold = RewardInputs.gold(connection, claimId, "Unknown settlement character");
-    long bridge = StageSettlementPreparation.readSoloXpBridge(connection, claimId, claimKey);
-    var walletAfter = StageLedger.wallet(connection, claimId);
-    StageLedger.write(
-        connection,
-        claimId,
-        claimKey,
-        walletBefore,
-        walletAfter,
-        spec,
-        cardGold,
-        extra.gold(),
-        extra.cash(),
-        extra.bound(),
-        bridge);
-    if (owner.db.solo().enabled() && UnifiedGameLedgerRepository.enabled() && creditedGold > 0) {
-      StageGoldJournal.record(
-          connection, claimId, claimKey, walletBefore.gold(), walletAfter.gold(), creditedGold);
+    persistCardGoldAndSelection(db, role, run, selectedCard, newGold);
+    var savedBoard = StageSettlementHistory.load(db, role, run);
+    long savedGold = RewardInputs.gold(db, role, "Unknown settlement character");
+    long bridge = StageSettlementPreparation.readSoloXpBridge(db, role, run);
+    var walletAfter = StageLedger.wallet(db, role);
+    StageLedger.write(db, role, run, walletBefore, walletAfter, stage, cardGold,
+        solo.gold(), solo.cash(), solo.bound(), bridge);
+    if (owner.db.solo().enabled() && UnifiedGameLedgerRepository.enabled() && credited > 0) {
+      StageGoldJournal.record(db, role, run, walletBefore.gold(), walletAfter.gold(), credited);
     }
-    var xpAfter = CharacterProgressionDao.state(connection, claimId);
-    var xp =
-        new CharacterProgressionDao.Change(
-            true, xpBefore, xpAfter, walletAfter.xp() - walletBefore.xp());
-    statement.execute("COMMIT");
-    return new StageSettlementDao.Claim(
-        "OK", false, localRun, List.copyOf(entries), currentGold, localGold, xp);
+    var xpAfter = CharacterProgressionDao.state(db, role);
+    var xp = new CharacterProgressionDao.Change(
+        true, xpBefore, xpAfter, walletAfter.xp() - walletBefore.xp());
+    transaction.execute("COMMIT");
+    return new StageSettlementDao.Claim("OK", false, savedBoard, List.copyOf(items), oldGold, savedGold, xp);
   }
 
   static void persistCardGoldAndSelection(

@@ -7,80 +7,42 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Statement;
+import java.sql.SQLException;
 
 final class StageSettlementPreparation {
-  static StageSettlementDao.Run prepare(
-      StageSettlementDao owner,
-      long prepareId,
-      String prepareKey,
-      String inputPrepareKey,
-      String localPrepareKey,
-      String prepareKey2,
-      int prepareIndex) {
-    return prepare(
-        owner,
-        prepareId,
-        prepareKey,
-        inputPrepareKey,
-        localPrepareKey,
-        prepareKey2,
-        prepareIndex,
-        null);
+  static StageSettlementDao.Run prepare(StageSettlementDao owner, long role, String run, String stage,
+      String difficulty, String rank, int cards) {
+    return prepare(owner, role, run, stage, difficulty, rank, cards, null);
   }
 
-  static StageSettlementDao.Run prepare(
-      StageSettlementDao owner,
-      long prepareId,
-      String prepareKey,
-      String inputPrepareKey,
-      String localPrepareKey,
-      String prepareKey2,
-      int prepareIndex,
-      org.jfzr.balance.RunMetrics.Snapshot stats) {
-    if (!(prepareKey != null && !prepareKey.isBlank() && prepareIndex >= 1 && prepareIndex <= 16)) {
+  static StageSettlementDao.Run prepare(StageSettlementDao owner, long role, String run, String stage,
+      String difficulty, String rank, int cards, org.jfzr.balance.RunMetrics.Snapshot stats) {
+    if (run == null || run.isBlank() || cards < 1 || cards > 16) {
       throw new IllegalArgumentException("Invalid settlement run/card identity");
     }
-
-    try (Connection connection = owner.db.open();
-        Statement statement = connection.createStatement(); ) {
-      statement.execute("PRAGMA busy_timeout=5000");
-      statement.execute("BEGIN IMMEDIATE");
-
+    try (var db = owner.db.open(); var tx = db.createStatement()) {
+      tx.execute("PRAGMA busy_timeout=5000");
+      tx.execute("BEGIN IMMEDIATE");
       try {
-        StageSettlementDao.Run currentRun =
-            StageSettlementHistory.load(connection, prepareId, prepareKey);
-        if (currentRun == null) {
-          prepareNewSettlement(
-              owner,
-              connection,
-              prepareId,
-              prepareKey,
-              inputPrepareKey,
-              localPrepareKey,
-              prepareKey2,
-              prepareIndex,
-              stats);
-          StageSettlementDao.Run localRun =
-              StageSettlementHistory.load(connection, prepareId, prepareKey);
-          statement.execute("COMMIT");
-          return localRun;
-
-        } else if (!currentRun.stageId().equals(inputPrepareKey)
-            || !currentRun.difficulty().equals(localPrepareKey)
-            || !currentRun.rank().equals(prepareKey2)
-            || currentRun.cards().size() != prepareIndex) {
+        var board = StageSettlementHistory.load(db, role, run);
+        if (board == null) {
+          prepareNewSettlement(owner, db, role, run, stage, difficulty, rank, cards, stats);
+          board = StageSettlementHistory.load(db, role, run);
+        } else if (!board.stageId().equals(stage) || !board.difficulty().equals(difficulty)
+            || !board.rank().equals(rank) || board.cards().size() != cards) {
           throw new IllegalArgumentException("Dungeon run identity reused for another settlement");
-        } else {
-          statement.execute("COMMIT");
-          return currentRun;
         }
+        if (board == null) {
+          throw new SQLException("Missing settlement board after preparation");
+        }
+        tx.execute("COMMIT");
+        return board;
       } catch (Exception failure) {
-        statement.execute("ROLLBACK");
+        TransactionRollback.statement(tx, failure);
         throw failure;
       }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Prepare stage settlement failed", currentFailure);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Prepare stage settlement failed", failure);
     }
   }
 
@@ -119,56 +81,46 @@ final class StageSettlementPreparation {
     }
   }
 
-  static void insertSettlementRun(
-      Connection connection,
-      long prepareId,
-      String prepareKey,
-      String inputPrepareKey,
-      String localPrepareKey,
-      String prepareKey2,
-      String localText,
-      int currentNumber,
-      boolean currentMember,
-      int localNumber,
-      int prepareIndex)
-      throws java.sql.SQLException {
-    try (PreparedStatement insertStageSettlementRun =
-        connection.prepareStatement(
-            "INSERT INTO stage_settlement_run(character_id,run_id,stage_id,difficulty,clear_rank,rule_id,stage_level,vip_active,reward_count,card_count) VALUES(?,?,?,?,?,?,?,?,?,?)")) {
-      insertStageSettlementRun.setLong(1, prepareId);
-      insertStageSettlementRun.setString(2, prepareKey);
-      insertStageSettlementRun.setString(3, inputPrepareKey);
-      insertStageSettlementRun.setString(4, localPrepareKey);
-      insertStageSettlementRun.setString(5, prepareKey2);
-      insertStageSettlementRun.setString(6, localText);
-      insertStageSettlementRun.setInt(7, currentNumber);
-      insertStageSettlementRun.setInt(8, currentMember ? 1 : 0);
-      insertStageSettlementRun.setInt(9, localNumber);
-      insertStageSettlementRun.setInt(10, prepareIndex);
-      insertStageSettlementRun.executeUpdate();
+  static void insertSettlementRun(Connection db, long role, String run, String stage,
+      String difficulty, String rank, String rule, int level, boolean member, int rewards, int cards)
+      throws SQLException {
+    String sql = """
+        INSERT INTO stage_settlement_run(character_id,run_id,stage_id,difficulty,clear_rank,
+          rule_id,stage_level,vip_active,reward_count,card_count) VALUES(?,?,?,?,?,?,?,?,?,?)
+        """;
+    try (var row = db.prepareStatement(sql)) {
+      row.setLong(1, role);
+      row.setString(2, run);
+      row.setString(3, stage);
+      row.setString(4, difficulty);
+      row.setString(5, rank);
+      row.setString(6, rule);
+      row.setInt(7, level);
+      row.setInt(8, member ? 1 : 0);
+      row.setInt(9, rewards);
+      row.setInt(10, cards);
+      StageSettlementHistory.requireWrite(row, "board");
     }
   }
 
-  static void saveSoloRunPerformance(
-      StageSettlementDao owner,
-      Connection connection,
-      long prepareId,
-      String prepareKey,
-      org.jfzr.balance.RunMetrics.Snapshot stats)
-      throws java.sql.SQLException {
-    if (owner.db.solo().enabled() && stats != null) {
-      try (var insertSoloRunPerformance =
-          connection.prepareStatement(
-              "INSERT INTO solo_run_performance(character_id,run_id,kills,hits,deaths,score,tier) VALUES(?,?,?,?,?,?,?)")) {
-        insertSoloRunPerformance.setLong(1, prepareId);
-        insertSoloRunPerformance.setString(2, prepareKey);
-        insertSoloRunPerformance.setLong(3, stats.kills());
-        insertSoloRunPerformance.setLong(4, stats.hitsTaken());
-        insertSoloRunPerformance.setLong(5, stats.deaths());
-        insertSoloRunPerformance.setLong(6, stats.score());
-        insertSoloRunPerformance.setString(7, stats.tier());
-        insertSoloRunPerformance.executeUpdate();
-      }
+  static void saveSoloRunPerformance(StageSettlementDao owner, Connection db, long role, String run,
+      org.jfzr.balance.RunMetrics.Snapshot stats) throws SQLException {
+    if (!owner.db.solo().enabled() || stats == null) {
+      return;
+    }
+    String sql = """
+        INSERT INTO solo_run_performance(character_id,run_id,kills,hits,deaths,score,tier)
+        VALUES(?,?,?,?,?,?,?)
+        """;
+    try (var row = db.prepareStatement(sql)) {
+      row.setLong(1, role);
+      row.setString(2, run);
+      row.setLong(3, stats.kills());
+      row.setLong(4, stats.hitsTaken());
+      row.setLong(5, stats.deaths());
+      row.setLong(6, stats.score());
+      row.setString(7, stats.tier());
+      StageSettlementHistory.requireWrite(row, "run performance");
     }
   }
 

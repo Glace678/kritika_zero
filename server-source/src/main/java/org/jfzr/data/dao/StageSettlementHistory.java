@@ -108,44 +108,51 @@ final class StageSettlementHistory {
     }
   }
 
-  static void save(StageSettlementDao owner,
-      Connection connection,
-      long saveId,
-      String saveKey,
-      int saveIndex,
-      int inputSaveIndex,
-      StageSettlementDao.Reward inputReward)
-      throws Exception {
-    try (PreparedStatement insertStageSettlementReward =
-        connection.prepareStatement(
-            "INSERT INTO stage_settlement_reward(character_id,run_id,card_index,reward_index,reward_type,kind,item_id,item_row_id,quantity,gold,grade,item_level) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")) {
-      insertStageSettlementReward.setLong(1, saveId);
-      insertStageSettlementReward.setString(2, saveKey);
-      insertStageSettlementReward.setInt(3, saveIndex);
-      insertStageSettlementReward.setInt(4, inputSaveIndex);
-      insertStageSettlementReward.setInt(5, inputReward.rewardType());
-      insertStageSettlementReward.setString(6, inputReward.kind());
-      insertStageSettlementReward.setString(7, inputReward.itemId());
-      insertStageSettlementReward.setLong(8, inputReward.itemRowId());
-      insertStageSettlementReward.setInt(9, inputReward.count());
-      insertStageSettlementReward.setLong(10, inputReward.gold());
-      insertStageSettlementReward.setString(11, inputReward.grade());
-      insertStageSettlementReward.setInt(12, inputReward.itemLevel());
-      insertStageSettlementReward.executeUpdate();
+  static void save(StageSettlementDao owner, Connection db, long role, String run, int card,
+      int index, StageSettlementDao.Reward reward) throws SQLException {
+    String sql = """
+        INSERT INTO stage_settlement_reward(character_id,run_id,card_index,reward_index,reward_type,
+          kind,item_id,item_row_id,quantity,gold,grade,item_level) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+        """;
+    try (var row = db.prepareStatement(sql)) {
+      row.setLong(1, role);
+      row.setString(2, run);
+      row.setInt(3, card);
+      row.setInt(4, index);
+      row.setInt(5, reward.rewardType());
+      row.setString(6, reward.kind());
+      row.setString(7, reward.itemId());
+      row.setLong(8, reward.itemRowId());
+      row.setInt(9, reward.count());
+      row.setLong(10, reward.gold());
+      row.setString(11, reward.grade());
+      row.setInt(12, reward.itemLevel());
+      requireWrite(row, "prepared card reward");
     }
+    if (!reward.statuses().isEmpty()) {
+      saveRewardStatuses(db, role, run, card, index, reward.statuses());
+    }
+  }
 
-    for (var entry : inputReward.statuses().entrySet()) {
-      try (PreparedStatement insertStageSettlementRewardStatus =
-          connection.prepareStatement(
-              "INSERT INTO stage_settlement_reward_status VALUES(?,?,?,?,?,?)")) {
-        insertStageSettlementRewardStatus.setLong(1, saveId);
-        insertStageSettlementRewardStatus.setString(2, saveKey);
-        insertStageSettlementRewardStatus.setInt(3, saveIndex);
-        insertStageSettlementRewardStatus.setInt(4, inputSaveIndex);
-        insertStageSettlementRewardStatus.setString(5, entry.getKey());
-        insertStageSettlementRewardStatus.setDouble(6, entry.getValue());
-        insertStageSettlementRewardStatus.executeUpdate();
+  private static void saveRewardStatuses(Connection db, long role, String run, int card, int index,
+      Map<String, Double> statuses) throws SQLException {
+    String sql = "INSERT INTO stage_settlement_reward_status VALUES(?,?,?,?,?,?)";
+    try (var row = db.prepareStatement(sql)) {
+      row.setLong(1, role);
+      row.setString(2, run);
+      row.setInt(3, card);
+      row.setInt(4, index);
+      for (var status : statuses.entrySet()) {
+        row.setString(5, status.getKey());
+        row.setDouble(6, status.getValue());
+        requireWrite(row, "prepared reward status");
       }
+    }
+  }
+
+  static void requireWrite(PreparedStatement row, String field) throws SQLException {
+    if (row.executeUpdate() != 1) {
+      throw new SQLException("Missing settlement " + field);
     }
   }
 

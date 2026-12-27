@@ -109,6 +109,10 @@ public final class Phase18RewardTransfersParity {
     if (mode == null) {
       return;
     }
+    if (mode.startsWith("board-")) {
+      StageSettlementHistoryRegression.preparationCase(db, cards, mode);
+      return;
+    }
     if (mode.startsWith("solo-")) {
       soloReceipts(db, cards, mode);
       return;
