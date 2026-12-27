@@ -8,7 +8,6 @@ import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.AdaptiveRecvByteBufAllocator;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.WriteBufferWaterMark;
-import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
@@ -16,7 +15,7 @@ import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
-import java.util.Objects;
+import java.net.InetSocketAddress;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.StageHandler;
@@ -33,7 +32,9 @@ public final class TcpService implements AutoCloseable {
   private final GameContext ctx;
   private EventLoopGroup boss;
   private EventLoopGroup worker;
-  private final boolean ownsGroups;
+  private final boolean ownsBoss;
+  private final boolean ownsWorker;
+  private int boundPort;
   private ChannelFuture bindFuture;
 
   public TcpService(
@@ -55,12 +56,14 @@ public final class TcpService implements AutoCloseable {
       EventLoopGroup sharedWorker) {
     this.bindAddress = inputBindAddress;
     this.port = inputPort;
+    this.boundPort = inputPort;
     this.stage = inputStage;
     this.handler = inputHandler;
     this.ctx = inputCtx;
     this.boss = sharedBoss;
     this.worker = sharedWorker;
-    this.ownsGroups = (sharedBoss == null || sharedWorker == null);
+    this.ownsBoss = sharedBoss == null;
+    this.ownsWorker = sharedWorker == null;
   }
 
   public static EventLoopGroup createSharedBoss() {
@@ -85,45 +88,30 @@ public final class TcpService implements AutoCloseable {
       this.worker = createSharedWorker();
     }
 
-    ServerBootstrap serverBootstrap = new ServerBootstrap();
-    ((ServerBootstrap)
-            ((ServerBootstrap)
-                    ((ServerBootstrap)
-                            serverBootstrap
-                                .group(this.boss, this.worker)
-                                .channel(NioServerSocketChannel.class))
-                        .option(ChannelOption.SO_BACKLOG, 128))
-                .option(ChannelOption.SO_REUSEADDR, true))
+    var bootstrap = listenerSettings().group(boss, worker).childHandler(new ChannelInitializer<SocketChannel>() {
+      @Override
+      protected void initChannel(SocketChannel socket) {
+        socket.pipeline().addLast(new ConnectionHandler(ctx, stage, handler));
+      }
+    });
+    bindFuture = bootstrap.bind(bindAddress, port).sync();
+    boundPort = ((InetSocketAddress) bindFuture.channel().localAddress()).getPort();
+    log.info("{} 已监听 {}:{}", stage.label(), bindAddress, boundPort);
+  }
+
+  private static ServerBootstrap listenerSettings() {
+    return new ServerBootstrap()
+        .channel(NioServerSocketChannel.class)
+        .option(ChannelOption.SO_BACKLOG, 128)
+        .option(ChannelOption.SO_REUSEADDR, true)
         .childOption(ChannelOption.TCP_NODELAY, true)
         .childOption(ChannelOption.SO_KEEPALIVE, true)
-        .childOption(
-            ChannelOption.WRITE_BUFFER_WATER_MARK, new WriteBufferWaterMark(32 * 1024, 128 * 1024))
-        .childOption(
-            ChannelOption.RCVBUF_ALLOCATOR, new AdaptiveRecvByteBufAllocator(256, 2048, 65536))
-        .childHandler(
-            new ChannelInitializer<SocketChannel>() {
-              {
-                Objects.requireNonNull(TcpService.this);
-              }
-
-              protected void initChannel(SocketChannel socketChannel) {
-                socketChannel
-                    .pipeline()
-                    .addLast(
-                        new ChannelHandler[] {
-                          new ConnectionHandler(
-                              TcpService.this.ctx, TcpService.this.stage, TcpService.this.handler)
-                        });
-              }
-            });
-    this.bindFuture = serverBootstrap.bind(this.bindAddress, this.port).sync();
-    log.info(
-        "{} \u5df2\u76d1\u542c {}:{}",
-        new Object[] {this.stage.label(), this.bindAddress, this.port});
+        .childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, new WriteBufferWaterMark(32 * 1024, 128 * 1024))
+        .childOption(ChannelOption.RCVBUF_ALLOCATOR, new AdaptiveRecvByteBufAllocator(256, 2048, 65536));
   }
 
   public int port() {
-    return this.port;
+    return boundPort;
   }
 
   public Stage stage() {
@@ -139,9 +127,11 @@ public final class TcpService implements AutoCloseable {
         close.awaitUninterruptibly(5, TimeUnit.SECONDS);
       }
     }
-    if (this.ownsGroups) {
-      terminate(this.boss);
-      terminate(this.worker);
+    if (ownsBoss) {
+      terminate(boss);
+    }
+    if (ownsWorker) {
+      terminate(worker);
     }
   }
 
