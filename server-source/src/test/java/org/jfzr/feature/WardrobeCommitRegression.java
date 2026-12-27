@@ -47,7 +47,8 @@ public final class WardrobeCommitRegression {
     try {
       SoloGuildProgress.configure(db, rules);
     } catch (SQLException failure) {
-      require(failure.getMessage().equals(level ? "Guild level threshold was not saved" : "Guild rule was not saved"),
+      String expected = level ? "Guild level threshold was not saved" : "Guild rule was not saved";
+      require(expected.equals(failure.getMessage()),
           "Unexpected configure error: " + failure);
       rejected = true;
     }
@@ -119,16 +120,7 @@ public final class WardrobeCommitRegression {
     ByteBuf buffer;
     while ((buffer = channel.readOutbound()) != null) {
       try {
-        while (buffer.isReadable()) {
-          int at = buffer.readerIndex();
-          int size = buffer.getUnsignedShortLE(at);
-          require(size >= 6 && size <= buffer.readableBytes(), "incomplete owned frame");
-          if (buffer.getUnsignedShortLE(at + 4) == 0xE237) {
-            require(size >= 10, "short dye response");
-            results.add(buffer.getIntLE(at + 6));
-          }
-          buffer.skipBytes(size);
-        }
+        readResults(buffer, results);
       } finally {
         buffer.release();
       }
@@ -136,8 +128,22 @@ public final class WardrobeCommitRegression {
     return results;
   }
 
+  private static void readResults(ByteBuf buffer, List<Integer> results) {
+    while (buffer.isReadable()) {
+      int at = buffer.readerIndex();
+      int size = buffer.getUnsignedShortLE(at);
+      require(size >= 6 && size <= buffer.readableBytes(), "incomplete owned frame");
+      if (buffer.getUnsignedShortLE(at + 4) == 0xE237) {
+        require(size >= 10, "short dye response");
+        results.add(buffer.getIntLE(at + 6));
+      }
+      buffer.skipBytes(size);
+    }
+  }
+
   private static long scalar(Database db, String query) throws Exception {
-    try (var connection = db.open(); var statement = connection.createStatement();
+    try (var connection = db.open();
+        var statement = connection.createStatement();
         var rows = statement.executeQuery(query)) {
       require(rows.next(), "missing expected row");
       return rows.getLong(1);

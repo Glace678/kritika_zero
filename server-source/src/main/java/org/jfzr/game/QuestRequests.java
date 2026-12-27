@@ -188,52 +188,58 @@ final class QuestRequests {
     };
   }
 
-  void complete(Session clientSession, byte[] payload) {
-    CharacterDao.Character currentCharacter = QuestSync.currentCharacter(context, clientSession);
-    if (currentCharacter != null) {
-      QuestCodec.CompletionRequest completionRequest;
-      try {
-        completionRequest = QuestCodec.readCompletion(payload);
-      } catch (RuntimeException runtimeException) {
-        log.warn("[quest] Invalid submission: {}", runtimeException.getMessage());
-        return;
-      }
-
-      String questId = completionRequest.questId();
-      QuestDao.Def def = context.quests().definition(questId);
-      if (def == null) {
-        this.completionFailure(clientSession, questId, 3);
-      } else if (!npcPresent(clientSession, def.completeNpc())) {
-        this.completionFailure(clientSession, questId, 20);
-        log.warn("[quest] Submission requires NPC {}", def.completeNpc());
-      } else if (completionRequest.direct()) {
-        this.completionFailure(clientSession, questId, 18);
-      } else {
-        QuestRuntimeDao.Outcome currentOutcome;
-        try {
-          currentOutcome =
-              runtime.complete(
-                  currentCharacter.id(), questId, completionRequest.selectedItem(), false);
-        } catch (RuntimeException ex) {
-          this.completionFailure(clientSession, questId, 3);
-          log.error("[quest] Submission failed quest={}", questId, ex);
-          return;
-        }
-        if (!currentOutcome.ok()) {
-          int failureCode = completionFailureCode(currentOutcome.code());
-          this.completionFailure(clientSession, questId, failureCode);
-          restore.accept(clientSession);
-          log.warn("[quest] Submission rejected quest={} code={}", questId, currentOutcome.code());
-          return;
-        }
-
-        this.deliverCompletion(clientSession, questId, currentOutcome, false);
-        QuestSync.afterCommit(questId, "local cinematic cue", () ->
-            org.jfzr.world.quest.QuestCinematicRecording.completed(
-                this.context, clientSession, currentCharacter, questId, currentOutcome.freshCompletionReceipt()));
-        log.info("[quest] submitted character={} quest={}", currentCharacter.id(), questId);
-      }
+  void complete(Session session, byte[] payload) {
+    var character = QuestSync.currentCharacter(context, session);
+    if (character == null) {
+      return;
     }
+    QuestCodec.CompletionRequest request;
+    try {
+      request = QuestCodec.readCompletion(payload);
+    } catch (RuntimeException invalid) {
+      log.warn("[quest] Invalid submission: {}", invalid.getMessage());
+      return;
+    }
+    String quest = request.questId();
+    var definition = context.quests().definition(quest);
+    if (definition == null) {
+      completionFailure(session, quest, 3);
+      return;
+    }
+    if (!npcPresent(session, definition.completeNpc())) {
+      completionFailure(session, quest, 20);
+      log.warn("[quest] Submission requires NPC {}", definition.completeNpc());
+      return;
+    }
+    if (request.direct()) {
+      completionFailure(session, quest, 18);
+      return;
+    }
+    completeSelected(session, character, request);
+  }
+
+  private void completeSelected(
+      Session session, CharacterDao.Character character, QuestCodec.CompletionRequest request) {
+    String quest = request.questId();
+    QuestRuntimeDao.Outcome outcome;
+    try {
+      outcome = runtime.complete(character.id(), quest, request.selectedItem(), false);
+    } catch (RuntimeException failure) {
+      completionFailure(session, quest, 3);
+      log.error("[quest] Submission failed quest={}", quest, failure);
+      return;
+    }
+    if (!outcome.ok()) {
+      completionFailure(session, quest, completionFailureCode(outcome.code()));
+      restore.accept(session);
+      log.warn("[quest] Submission rejected quest={} code={}", quest, outcome.code());
+      return;
+    }
+    deliverCompletion(session, quest, outcome, false);
+    QuestSync.afterCommit(quest, "local cinematic cue", () ->
+        org.jfzr.world.quest.QuestCinematicRecording.completed(
+            context, session, character, quest, outcome.freshCompletionReceipt()));
+    log.info("[quest] submitted character={} quest={}", character.id(), quest);
   }
 
   private static int completionFailureCode(String outcome) {
@@ -246,57 +252,55 @@ final class QuestRequests {
     return 3;
   }
 
-  void completeBatch(Session clientSession, byte[] payload) {
-    CharacterDao.Character currentCharacter = QuestSync.currentCharacter(context, clientSession);
-    if (currentCharacter != null) {
-      String requestedQuestId;
-      try {
-        requestedQuestId = this.requestId(payload);
-      } catch (RuntimeException runtimeException) {
-        context.sendPacket(clientSession, new Packet(2179, QuestCodec.batchResult("", 2)));
-        return;
-      }
-
-      if (!clientSession.villageEntry()) {
-        context.sendPacket(clientSession, new Packet(2179, QuestCodec.batchResult(requestedQuestId, 8)));
-      } else if (context.quests().completedHistory(currentCharacter.id()).contains(requestedQuestId)) {
-        restore.accept(clientSession);
-        context.sendPacket(clientSession, new Packet(2179, QuestCodec.batchResult(requestedQuestId, 1)));
-      } else {
-        QuestRuntimeDao.Outcome currentOutcome;
-        try {
-          currentOutcome = runtime.complete(currentCharacter.id(), requestedQuestId, "", true);
-        } catch (RuntimeException ex) {
-          context.sendPacket(clientSession, new Packet(2179, QuestCodec.batchResult(requestedQuestId, 7)));
-          log.error("[quest] Batch failed quest={}", requestedQuestId, ex);
-          return;
-        }
-        if (!currentOutcome.ok()) {
-          CharacterPromotionDao characterPromotionDao =
-              new CharacterPromotionDao(context.database());
-          boolean enabled =
-              currentOutcome.code().equals("INELIGIBLE")
-                  && characterPromotionDao.blocksMain(currentCharacter.id(), requestedQuestId);
-          int failureCode = batchFailureCode(enabled, currentOutcome.code());
-
-          context.sendPacket(
-              clientSession, new Packet(2179, QuestCodec.batchResult(requestedQuestId, failureCode)));
-          if (enabled) {
-            context.sendPacket(
-                clientSession,
-                new Packet(3695, RoleListBuilder.wstr(characterPromotionDao.requiredMessage())));
-          }
-
-          log.warn(
-              "[quest] Batch rejected quest={} code={} promotionRequired={}",
-              new Object[] {requestedQuestId, currentOutcome.code(), enabled});
-          return;
-        }
-
-        this.deliverCompletion(clientSession, requestedQuestId, currentOutcome, true);
-        log.info("[quest] Batch completed character={} quest={}", currentCharacter.id(), requestedQuestId);
-      }
+  void completeBatch(Session session, byte[] payload) {
+    var character = QuestSync.currentCharacter(context, session);
+    if (character == null) {
+      return;
     }
+    String quest;
+    try {
+      quest = requestId(payload);
+    } catch (RuntimeException invalid) {
+      sendBatchResult(session, "", 2);
+      return;
+    }
+    if (!session.villageEntry()) {
+      sendBatchResult(session, quest, 8);
+      return;
+    }
+    if (context.quests().completedHistory(character.id()).contains(quest)) {
+      restore.accept(session);
+      sendBatchResult(session, quest, 1);
+      return;
+    }
+    QuestRuntimeDao.Outcome outcome;
+    try {
+      outcome = runtime.complete(character.id(), quest, "", true);
+    } catch (RuntimeException failure) {
+      sendBatchResult(session, quest, 7);
+      log.error("[quest] Batch failed quest={}", quest, failure);
+      return;
+    }
+    if (!outcome.ok()) {
+      reportBatchFailure(session, character.id(), quest, outcome.code());
+      return;
+    }
+    deliverCompletion(session, quest, outcome, true);
+    log.info("[quest] Batch completed character={} quest={}", character.id(), quest);
+  }
+
+  private void reportBatchFailure(Session session, long characterId, String quest, String outcome) {
+    var promotion = new CharacterPromotionDao(context.database());
+    boolean required = outcome.equals("INELIGIBLE") && promotion.blocksMain(characterId, quest);
+    sendBatchResult(session, quest, batchFailureCode(required, outcome));
+    if (required) {
+      context.sendPacket(session, new Packet(3695, RoleListBuilder.wstr(promotion.requiredMessage())));
+    }
+    log.warn("[quest] Batch rejected quest={} code={} promotionRequired={}", quest, outcome, required);
+  }
+
+  private void sendBatchResult(Session session, String quest, int code) {
+    context.sendPacket(session, new Packet(2179, QuestCodec.batchResult(quest, code)));
   }
 
   private static int batchFailureCode(boolean promotionRequired, String outcome) {
