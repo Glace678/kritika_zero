@@ -135,6 +135,18 @@ final class NpcXmlCatalog {
         .replace(">", "&gt;");
   }
 
+  private static List<Path> definitionFiles(Path directory) throws java.io.IOException {
+    try (var files = Files.find(directory, Integer.MAX_VALUE, (path, attributes) -> {
+      if (!path.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".xml")) {
+        return false;
+      }
+      // Do not descend links to folders. XML file links were accepted by the original loader.
+      return attributes.isRegularFile() || (attributes.isSymbolicLink() && Files.isRegularFile(path));
+    })) {
+      return files.sorted().toList();
+    }
+  }
+
   private static synchronized Data load(Path directory) {
     if (cached != null && cached.directory.equals(directory)) {
       return cached;
@@ -144,11 +156,8 @@ final class NpcXmlCatalog {
       cached = new Data(directory, Map.of(), Map.of(), new ConcurrentHashMap<>());
       return cached;
     }
-    try (var all = Files.walk(directory)) {
-      var files = all.filter(Files::isRegularFile)
-          .filter(path -> path.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".xml"))
-          .sorted().toList();
-      var snapshot = snapshot(directory, files);
+    try {
+      var snapshot = snapshot(directory, definitionFiles(directory));
       cached = new Data(directory, Map.copyOf(snapshot.base()), Map.copyOf(snapshot.named()),
           new ConcurrentHashMap<>());
     } catch (Exception failure) {

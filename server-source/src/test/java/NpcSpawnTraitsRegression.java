@@ -62,6 +62,32 @@ public final class NpcSpawnTraitsRegression {
     System.out.println("NPC_FIXTURE_OK");
   }
 
+  private static void retryAfterBrokenStage(Path root) throws Exception {
+    Path directory = Files.createDirectories(root.resolve("Common/Database/Stage"));
+    Path stage = directory.resolve("owned-boundary.xml");
+    Files.writeString(stage, "<invalid", StandardCharsets.UTF_8);
+    try {
+      WaveSpawner.prepareResourceRoot(root.toString());
+      throw new AssertionError("invalid stage should prevent startup");
+    } catch (IllegalStateException expected) {
+      require(expected.getMessage().contains("Could not compile stage catalog"), "unexpected preload failure");
+    }
+
+    // The rejected stage must not retain the earlier warmed NPC generation for the next attempt.
+    Path npc = root.resolve("Common/Database/NpcList/retry.xml");
+    var before = Files.getLastModifiedTime(npc);
+    String original = Files.readString(npc);
+    String revised = original.replace("value=\"41\"", "value=\"59\"");
+    require(!original.equals(revised) && original.length() == revised.length(), "wrong private source");
+    Files.writeString(npc, revised);
+    Files.setLastModifiedTime(npc, before);
+    Files.delete(stage);
+    Files.delete(directory);
+    WaveSpawner.bindResourceRoot(root.toString());
+    require(WaveSpawner.hpOf("WarmMarker") == 59, "rejected view leaked its old NPC snapshot");
+    System.out.println("NPC_STAGE_FAILURE_RETRY_OK");
+  }
+
   private static Map<String, Expected> read(Path oracle) throws Exception {
     var values = new HashMap<String, Expected>();
     for (var line : Files.readAllLines(oracle, StandardCharsets.UTF_8)) {
@@ -127,6 +153,10 @@ public final class NpcSpawnTraitsRegression {
       long value = WaveSpawner.hpOf(args[2]);
       require(value == Long.parseLong(args[3]), "projection disagrees with source life");
       System.out.println("NPC_CURRENT_HP " + value);
+      return;
+    }
+    if (args.length == 2 && "--failed-stage-retry".equals(args[0])) {
+      retryAfterBrokenStage(Path.of(args[1]));
       return;
     }
     if (args.length == 2 && "--fixture".equals(args[0])) {
