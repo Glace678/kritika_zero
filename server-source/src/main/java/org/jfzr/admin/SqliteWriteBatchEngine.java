@@ -34,6 +34,14 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       value = fn.run(connection);
     }
 
+    void abortBatch(Throwable batchFailure) {
+      if (failure == null) {
+        failure = batchFailure;
+      } else if (failure != batchFailure) {
+        failure.addSuppressed(batchFailure);
+      }
+    }
+
     void done() {
       if (failure == null) {
         future.complete(value);
@@ -49,6 +57,8 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   private final Semaphore permits;
   private final List<Connection> leases = new ArrayList<>();
   private final Thread worker;
+  private final Object closeMonitor = new Object();
+  private final ThreadLocal<Boolean> reading = new ThreadLocal<>();
   private final Connection writer;
   private final AtomicBoolean stopped = new AtomicBoolean();
   private final LongAdder commits = new LongAdder(), bad = new LongAdder();
@@ -115,60 +125,90 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   }
 
   public <T> T read(Job<T> fn) throws Exception {
+    requireOpen();
+    boolean nested = reading.get() != null;
+    acquireReader(nested);
+    try {
+      requireOpen();
+      return runReader(fn, nested);
+    } finally {
+      permits.release();
+    }
+  }
+
+  private void requireOpen() {
     if (stopped.get()) {
       throw new IllegalStateException("closed");
     }
+  }
 
-    permits.acquire();
+  private void acquireReader(boolean nested) throws InterruptedException {
+    if (!nested) {
+      permits.acquire();
+      return;
+    }
+    // A reader cannot wait for the same lease its own callback still holds.
+    if (!permits.tryAcquire()) {
+      throw new IllegalStateException("Nested SQLite read needs a free reader");
+    }
+  }
+
+  private <T> T runReader(Job<T> fn, boolean nested) throws Exception {
+    Connection connection = readers.remove();
+    if (!nested) {
+      reading.set(true);
+    }
     try {
-      if (stopped.get()) {
-        throw new IllegalStateException("closed");
-      }
-
-      Connection connection = readers.remove();
-      try {
-        return fn.run(connection);
-      } finally {
-        readers.add(connection);
-      }
+      return fn.run(connection);
     } finally {
-      permits.release();
+      if (!nested) {
+        reading.remove();
+      }
+      readers.add(connection);
     }
   }
 
   private void loop() {
     var batch = new ArrayList<Work<?>>(128);
     while (!stopped.get() || !queue.isEmpty()) {
-      try {
-        Work<?> work = queue.take();
-        if (work == shutdown) {
-          return;
-        }
-
-        batch.add(work);
-        long until = System.nanoTime() + window * 1_000_000L;
-        while (batch.size() < 128 && !work.urgent && !stopped.get()) {
-          long remaining = until - System.nanoTime();
-          if (remaining <= 0) {
-            break;
-          }
-
-          work = queue.poll(remaining, TimeUnit.NANOSECONDS);
-          if (work == null || work == shutdown) {
-            break;
-          }
-
-          batch.add(work);
-        }
-        apply(batch);
-      } catch (InterruptedException interruptedException) {
-        if (!batch.isEmpty()) {
-          apply(batch);
-        }
-
-      } finally {
-        batch.clear();
+      if (!runNextBatch(batch)) {
+        return;
       }
+    }
+  }
+
+  private boolean runNextBatch(List<Work<?>> batch) {
+    try {
+      Work<?> first = queue.take();
+      if (first == shutdown) {
+        return false;
+      }
+      collectBatch(batch, first);
+      apply(batch);
+    } catch (InterruptedException duringCollection) {
+      if (!batch.isEmpty()) {
+        apply(batch);
+      }
+    } finally {
+      batch.clear();
+    }
+    return true;
+  }
+
+  private void collectBatch(List<Work<?>> batch, Work<?> first) throws InterruptedException {
+    batch.add(first);
+    Work<?> last = first;
+    long until = System.nanoTime() + window * 1_000_000L;
+    while (batch.size() < 128 && !last.urgent && !stopped.get()) {
+      long remaining = until - System.nanoTime();
+      if (remaining <= 0) {
+        return;
+      }
+      last = queue.poll(remaining, TimeUnit.NANOSECONDS);
+      if (last == null || last == shutdown) {
+        return;
+      }
+      batch.add(last);
     }
   }
 
@@ -183,22 +223,14 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     try (var tx = new WriteTxn(writer);
         var statement = writer.createStatement()) {
       for (var job : items) {
-        statement.execute("SAVEPOINT p9_request");
-        try {
-          job.run(writer);
-        } catch (Exception failure) {
-          statement.execute("ROLLBACK TO p9_request");
-          job.failure = failure;
-          recordSqlFailure(failure);
-        }
-        statement.execute("RELEASE p9_request");
+        runSavepoint(statement, job);
       }
       tx.commit();
       commits.increment();
     } catch (Throwable problem) {
       bad.increment();
       for (var job : items) {
-        job.failure = problem;
+        job.abortBatch(problem);
       }
     }
     for (var job : items) {
@@ -206,18 +238,43 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     }
   }
 
+  private void runSavepoint(Statement transaction, Work<?> job) throws Exception {
+    transaction.execute("SAVEPOINT p9_request");
+    try {
+      job.run(writer);
+    } catch (Exception rejected) {
+      job.failure = rejected;
+      rollbackRequest(transaction, rejected);
+      recordSqlFailure(rejected);
+    }
+    transaction.execute("RELEASE p9_request");
+  }
+
+  private static void rollbackRequest(Statement transaction, Exception rejected) throws Exception {
+    try {
+      transaction.execute("ROLLBACK TO p9_request");
+    } catch (SQLException cleanup) {
+      // RAISE(ROLLBACK) already ended the transaction. Preserve that original SQLite diagnosis.
+      rejected.addSuppressed(cleanup);
+      throw rejected;
+    }
+  }
+
   private SQLException closeConnections(SQLException failure) {
-    for (int index = 0; index <= leases.size(); index++) {
-      Connection connection = index == leases.size() ? writer : leases.get(index);
-      try {
-        connection.close();
-      } catch (SQLException closing) {
-        if (failure == null) {
-          failure = closing;
-        } else {
-          failure.addSuppressed(closing);
-        }
+    for (Connection reader : leases) {
+      failure = closeLease(reader, failure);
+    }
+    return closeLease(writer, failure);
+  }
+
+  private static SQLException closeLease(Connection lease, SQLException failure) {
+    try {
+      lease.close();
+    } catch (SQLException closing) {
+      if (failure == null) {
+        return closing;
       }
+      failure.addSuppressed(closing);
     }
     return failure;
   }
@@ -238,6 +295,16 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
 
   @Override
   public void close() throws SQLException {
+    if (Thread.currentThread() == worker || reading.get() != null) {
+      throw new IllegalStateException("Close the SQLite batch engine after returning from its database callback");
+    }
+    // Other close callers wait for the actual drain, without making submit hold up the worker.
+    synchronized (closeMonitor) {
+      drainAndClose();
+    }
+  }
+
+  private void drainAndClose() throws SQLException {
     synchronized (this) {
       if (!stopped.compareAndSet(false, true)) {
         return;

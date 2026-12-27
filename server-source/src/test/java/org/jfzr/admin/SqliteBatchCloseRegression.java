@@ -18,6 +18,9 @@ public final class SqliteBatchCloseRegression {
   private SqliteBatchCloseRegression() {}
 
   public static void check(Path folder) throws Exception {
+    checkSavepoint(folder);
+    checkTwoClosers(folder);
+    checkCallback(folder);
     Path file = folder.resolve("batch-owner-shutdown.db");
     try (Database db = new Database(file.toString())) {
       checkResources(db);
@@ -25,6 +28,214 @@ public final class SqliteBatchCloseRegression {
       Files.deleteIfExists(file);
     }
     System.out.println("BATCH_CLOSE inflight commit once, both leases closed, interrupt preserved");
+  }
+
+  public static void main(String[] args) throws Exception {
+    Path folder = Path.of(args[0]);
+    switch (args[1]) {
+      case "savepoint" -> checkSavepoint(folder);
+      case "close" -> checkTwoClosers(folder);
+      case "callback" -> checkCallback(folder);
+      case "all" -> check(folder);
+      default -> throw new IllegalArgumentException(args[1]);
+    }
+  }
+
+  private static void checkSavepoint(Path folder) throws Exception {
+    Path path = folder.resolve("batch-request-failure.db");
+    try (Database db = new Database(path.toString());
+        var engine = new SqliteWriteBatchEngine(db, 15, 1)) {
+      engine.write(true, link -> execute(link, "CREATE TABLE awarded(value INTEGER)"));
+      engine.write(true, link -> execute(link, "CREATE TRIGGER refused BEFORE INSERT ON awarded "
+          + "WHEN new.value=99 BEGIN SELECT RAISE(ROLLBACK,'owned batch primary'); END"));
+      checkRejectedBatch(engine);
+      engine.write(true, link -> execute(link, "DROP TRIGGER refused"));
+      engine.write(true, link -> execute(link, "INSERT INTO awarded VALUES(1),(2)"));
+      if (engine.read(link -> scalar(link, "SELECT sum(value) FROM awarded")) != 3) {
+        throw new AssertionError("normal retry omitted or duplicated work");
+      }
+    } finally {
+      Files.deleteIfExists(path);
+    }
+    System.out.println("WAL_SAVEPOINT primary error, independent rejection, empty rollback and retry");
+  }
+
+  private static void checkRejectedBatch(SqliteWriteBatchEngine engine) throws Exception {
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var holding = engine.submit(true, link -> {
+      started.countDown();
+      await(release);
+      return 0;
+    });
+    await(started);
+    var earlier = engine.submit(false, link -> {
+      execute(link, "INSERT INTO awarded VALUES(1)");
+      throw new IllegalStateException("owned precondition");
+    });
+    var sibling = engine.submit(false, link -> execute(link, "INSERT INTO awarded VALUES(2)"));
+    var failed = engine.submit(true, link -> execute(link, "INSERT INTO awarded VALUES(99)"));
+    release.countDown();
+    holding.get(5, TimeUnit.SECONDS);
+    Throwable earlierFailure = failure(earlier);
+    Throwable primary = failure(failed);
+    if (!"owned precondition".equals(earlierFailure.getMessage()) || failure(sibling) != primary
+        || !primary.getMessage().contains("owned batch primary")
+        || !java.util.Arrays.asList(earlierFailure.getSuppressed()).contains(primary)
+        || java.util.Arrays.stream(primary.getSuppressed()).noneMatch(e -> e.getMessage().contains("savepoint"))) {
+      throw new AssertionError("batch lost an original request or SQLite cause", primary);
+    }
+    if (engine.read(link -> scalar(link, "SELECT count(*) FROM awarded")) != 0) {
+      throw new AssertionError("rolled-back batch left rows");
+    }
+  }
+
+  private static Throwable failure(java.util.concurrent.CompletableFuture<?> result) throws Exception {
+    try {
+      result.get(5, TimeUnit.SECONDS);
+      throw new AssertionError("request falsely confirmed");
+    } catch (java.util.concurrent.ExecutionException rejected) {
+      return rejected.getCause();
+    }
+  }
+
+  private static int execute(Connection link, String command) throws Exception {
+    try (var sql = link.createStatement()) {
+      return sql.executeUpdate(command);
+    }
+  }
+
+  private static int scalar(Connection link, String command) throws Exception {
+    try (var sql = link.createStatement(); var row = sql.executeQuery(command)) {
+      if (!row.next()) {
+        throw new AssertionError("expected a stored scalar");
+      }
+      return row.getInt(1);
+    }
+  }
+
+  private static void await(CountDownLatch latch) throws InterruptedException {
+    if (!latch.await(8, TimeUnit.SECONDS)) {
+      throw new AssertionError("owned writer/closer did not reach expected state");
+    }
+  }
+
+  private static void checkTwoClosers(Path folder) throws Exception {
+    Path path = folder.resolve("batch-two-external-closers.db");
+    try (Database db = new Database(path.toString());
+        var engine = new SqliteWriteBatchEngine(db, 5, 1)) {
+      Connection writer = engine.write(true, link -> link);
+      Connection reader = engine.read(link -> link);
+      var ready = new CountDownLatch(1);
+      var release = new CountDownLatch(1);
+      var job = engine.submit(true, link -> {
+        ready.countDown();
+        await(release);
+        return execute(link, "CREATE TABLE once_only(value INTEGER)");
+      });
+      await(ready);
+      checkCloseBarrier(engine, release);
+      job.get(5, TimeUnit.SECONDS);
+      if (!writer.isClosed() || !reader.isClosed()) {
+        throw new AssertionError("both calls returned before closing the JDBC leases");
+      }
+      try (var link = db.open()) {
+        if (scalar(link, "SELECT count(*) FROM sqlite_schema WHERE name='once_only'") != 1) {
+          throw new AssertionError("accepted write not committed");
+        }
+      }
+    } finally {
+      Files.deleteIfExists(path);
+    }
+    System.out.println("WAL_TWO_CLOSERS both returned only after the accepted write and JDBC release");
+  }
+
+  private static void checkCloseBarrier(SqliteWriteBatchEngine engine, CountDownLatch release) throws Exception {
+    var error = new AtomicReference<Exception>();
+    Runnable closing = () -> {
+      try {
+        engine.close();
+      } catch (Exception failure) {
+        error.compareAndSet(null, failure);
+      }
+    };
+    Thread first = Thread.ofPlatform().start(closing);
+    Thread next = null;
+    boolean returnedEarly = false;
+    try {
+      waitUntilBlockedOrDone(first);
+      next = Thread.ofPlatform().start(closing);
+      waitUntilBlockedOrDone(next);
+      returnedEarly = !next.isAlive();
+    } finally {
+      release.countDown();
+      first.join(5000);
+      if (next != null) {
+        next.join(5000);
+      }
+    }
+    if (returnedEarly || first.isAlive() || next == null || next.isAlive() || error.get() != null) {
+      throw new AssertionError("concurrent close returned before the accepted write was drained", error.get());
+    }
+  }
+
+  private static void waitUntilBlockedOrDone(Thread thread) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+    while (thread.isAlive()) {
+      Thread.State state = thread.getState();
+      if (state == Thread.State.WAITING || state == Thread.State.BLOCKED) {
+        return;
+      }
+      if (System.nanoTime() >= deadline) {
+        throw new AssertionError("close did not reach its drain boundary");
+      }
+      Thread.sleep(1);
+    }
+  }
+
+  private static void checkCallback(Path folder) throws Exception {
+    Path path = folder.resolve("batch-callback-owner.db");
+    try (Database db = new Database(path.toString());
+        var engine = new SqliteWriteBatchEngine(db, 5, 2)) {
+      engine.write(true, link -> rejectSelfClose(engine));
+      engine.read(link -> engine.read(nested -> {
+        if (link == nested) {
+          throw new AssertionError("an available nested read must keep its separate lease");
+        }
+        checkNestedLimit(engine);
+        return rejectSelfClose(engine);
+      }));
+      engine.write(true, link -> execute(link, "CREATE TABLE still_open(value INTEGER)"));
+      if (engine.read(link -> scalar(link, "SELECT count(*) FROM sqlite_schema WHERE name='still_open'")) != 1) {
+        throw new AssertionError("rejected self-close left the writer unusable");
+      }
+    } finally {
+      Files.deleteIfExists(path);
+    }
+    System.out.println("WAL_CALLBACK owner returns before external shutdown; engine remains usable");
+  }
+
+  private static void checkNestedLimit(SqliteWriteBatchEngine engine) throws Exception {
+    try {
+      engine.read(unavailable -> 1);
+      throw new AssertionError("nested read ran without a free lease");
+    } catch (IllegalStateException expected) {
+      if (!expected.getMessage().contains("free reader")) {
+        throw expected;
+      }
+    }
+  }
+
+  private static int rejectSelfClose(SqliteWriteBatchEngine engine) throws Exception {
+    try {
+      engine.close();
+      throw new AssertionError("self-close falsely reported completion");
+    } catch (IllegalStateException expected) {
+      if (!expected.getMessage().contains("database callback")) {
+        throw expected;
+      }
+      return 1;
+    }
   }
 
   private static void checkResources(Database db) throws Exception {
