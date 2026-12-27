@@ -35,7 +35,55 @@ public final class StageCatalogColdWitness {
     var folder = Path.of(args[2]);
     manifests(folder, view.catalog());
     projections(folder, view);
+    inspectEmptyWaves(view.catalog());
     System.out.println("Stage catalog projection completed");
+  }
+
+  private static void inspectEmptyWaves(UniversalStageCatalog catalog) {
+    var dependencies = java.util.Collections.newSetFromMap(
+        new java.util.IdentityHashMap<WaveDependencies, Boolean>());
+    var rooms = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<StageListWaves, Boolean>());
+    int xmlEmpty = 0;
+    for (var stage : catalog.records()) {
+      for (var area : stage.sectors().values()) {
+        if (area.triggers().isEmpty()) {
+          verifyEmpty(area.dependencies());
+          dependencies.add(area.dependencies());
+          xmlEmpty++;
+        }
+      }
+    }
+    int nativeEmpty = 0;
+    int rawNoGroups = 0;
+    int retainedFlags = 0;
+    for (var stage : catalog.references().binary().values()) {
+      for (var area : stage.graph().sectors().values()) {
+        var rows = catalog.references().nativeWaves(stage.id(), area.id());
+        var flags = area.groups().stream().map(StageListGraph.Group::flag).toList();
+        if (!rows.ignoreSafety().equals(flags)) {
+          throw new AssertionError("empty or nonempty wave group lost its flag");
+        }
+        retainedFlags += flags.size();
+        if (rows.infos().isEmpty()) {
+          verifyEmpty(rows.dependencies());
+          dependencies.add(rows.dependencies());
+          nativeEmpty++;
+        }
+        if (area.groups().isEmpty()) {
+          rooms.add(rows);
+          rawNoGroups++;
+        }
+      }
+    }
+    System.out.printf("EMPTY_WAVE_OBJECTS xml=%d native=%d dependencies=%d no_groups=%d rooms=%d flags=%d%n",
+        xmlEmpty, nativeEmpty, dependencies.size(), rawNoGroups, rooms.size(), retainedFlags);
+  }
+
+  private static void verifyEmpty(WaveDependencies value) {
+    if (!value.layers().isEmpty() || !value.edges().isEmpty() || !value.blocked().isEmpty()
+        || !value.missingDestroyedIds().isEmpty() || !value.missingKillIds().isEmpty()) {
+      throw new AssertionError("a room without triggers still had wave dependencies");
+    }
   }
 
   private static void manifests(Path directory, UniversalStageCatalog catalog) throws Exception {

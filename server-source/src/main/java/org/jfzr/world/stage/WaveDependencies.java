@@ -22,6 +22,9 @@ public record WaveDependencies(
     Set<Key> blocked,
     Set<String> missingDestroyedIds,
     Set<String> missingKillIds) {
+  static final WaveDependencies EMPTY =
+      new WaveDependencies(List.of(), List.of(), Set.of(), Set.of(), Set.of());
+
   public enum Source { INITIAL, LOCATION, WAVE, SEQUENCE, EXTERNAL }
 
   private record Rule(Key key, String destroyed, int killCount, Set<String> killTargets, List<String> actors) {}
@@ -42,6 +45,9 @@ public record WaveDependencies(
 
   static WaveDependencies build(
       List<Population> initial, Map<Key, Trigger> triggers, List<StageGraph.LocationEffect> locations) {
+    if (triggers.isEmpty()) {
+      return EMPTY;
+    }
     var known = new LinkedHashMap<String, Key>();
     initial.forEach(pop -> known.put(pop.npc(), null));
     var conditional = new LinkedHashSet<String>();
@@ -66,6 +72,9 @@ public record WaveDependencies(
 
   static WaveDependencies nativeRows(
       List<StageListGraph.Actor> initial, Map<Key, StageListGraph.Info> infos) {
+    if (infos.isEmpty()) {
+      return EMPTY;
+    }
     var known = new LinkedHashMap<String, Key>();
     initial.forEach(actor -> known.put(actor.npc(), null));
     var rules = new LinkedHashMap<Key, Rule>();

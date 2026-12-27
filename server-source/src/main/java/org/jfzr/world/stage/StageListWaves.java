@@ -14,14 +14,21 @@ public record StageListWaves(
     Map<StageGraph.Key, StageListGraph.Info> infos,
     List<Boolean> ignoreSafety,
     WaveDependencies dependencies) {
+  private static final StageListWaves NO_GROUPS =
+      new StageListWaves(Map.of(), List.of(), WaveDependencies.EMPTY);
+
   public StageListWaves {
     infos = StageGraph.ordered(infos);
     ignoreSafety = List.copyOf(ignoreSafety);
   }
 
   static StageListWaves compile(StageListGraph.Sector area) {
-    var rows = new LinkedHashMap<StageGraph.Key, StageListGraph.Info>();
     var groups = area.groups();
+    if (groups.isEmpty()) {
+      return NO_GROUPS;
+    }
+    // 有组但组内为空时仍要保留每个组的安全标记。
+    var rows = new LinkedHashMap<StageGraph.Key, StageListGraph.Info>();
     for (int group = 0; group < groups.size(); group++) {
       var entries = groups.get(group).entries();
       for (int index = 0; index < entries.size(); index++) {
