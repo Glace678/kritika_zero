@@ -210,16 +210,6 @@ final class FeatureInventoryMoves {
     }
   }
 
-  private static int h16(String index) {
-    int number = 0;
-
-    for (int currentIndex = 0; currentIndex < index.length(); currentIndex++) {
-      number = (index.charAt(currentIndex) % 31 + number * 31) % 64000000;
-    }
-
-    return number & 65535;
-  }
-
   private static byte[] describeMoveSlot(
       FeatureDb.InvRow localInvRow, FeatureDb.InvRow invRow2, int localNumber, int number2) {
     byte[] payload;
