@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.TradeModels;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -131,7 +132,7 @@ public final class ProgressionRewardGrantor {
   public static List<Integer> claimedLevelRewards(Database db, long characterId)
       throws SQLException {
     try (Connection conn = db.open()) {
-      if (!tableExists(conn, "progression_reward_claim")) {
+      if (!TradeModels.tableExists(conn, "progression_reward_claim")) {
         return List.of();
       }
       String sql = "SELECT reward_key FROM progression_reward_claim WHERE character_id=? AND reward_scope=?";
@@ -160,7 +161,7 @@ public final class ProgressionRewardGrantor {
   public static boolean hasClaimed(Database db, long characterId, String scope, String rewardKey)
       throws SQLException {
     try (Connection conn = db.open()) {
-      if (!tableExists(conn, "progression_reward_claim")) {
+      if (!TradeModels.tableExists(conn, "progression_reward_claim")) {
         return false;
       }
       String sql =
@@ -221,7 +222,8 @@ public final class ProgressionRewardGrantor {
   private static RewardBundle resolveLevelReward(Connection conn, int targetLevel)
       throws SQLException {
     Map<String, Integer> items = new LinkedHashMap<>();
-    if (tableExists(conn, "LevelUpItemRewardInfo") && tableExists(conn, "DailyRewardInfo")) {
+    if (TradeModels.tableExists(conn, "LevelUpItemRewardInfo")
+        && TradeModels.tableExists(conn, "DailyRewardInfo")) {
       String sql =
           "SELECT l.ItemId,CAST(COALESCE(NULLIF(l.Count,''),'1') AS INTEGER) "
               + "FROM LevelUpItemRewardInfo l JOIN DailyRewardInfo d ON d.row_id=l._parent_row_id "
@@ -302,18 +304,9 @@ public final class ProgressionRewardGrantor {
     return next;
   }
 
-  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
-  }
-
   private static boolean itemUsable(Connection conn, String itemId) throws SQLException {
-    if (!tableExists(conn, "ItemInfo") || !tableExists(conn, "inventory_tab_map")) {
+    if (!TradeModels.tableExists(conn, "ItemInfo")
+        || !TradeModels.tableExists(conn, "inventory_tab_map")) {
       return false;
     }
     String sql =

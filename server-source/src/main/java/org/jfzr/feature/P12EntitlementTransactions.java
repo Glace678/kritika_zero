@@ -11,6 +11,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
 
 final class P12EntitlementTransactions {
   private P12EntitlementTransactions() {}
@@ -35,9 +36,9 @@ final class P12EntitlementTransactions {
       return stateDao.runAtomic(
           true,
           connection -> {
-            if (!tableExists(connection, "cash_product")
-                || !tableExists(connection, "game_character")
-                || !tableExists(connection, "account")) {
+            if (!TradeModels.tableExists(connection, "cash_product")
+                || !TradeModels.tableExists(connection, "game_character")
+                || !TradeModels.tableExists(connection, "account")) {
               throw new BusinessRejectionException("Economy tables unavailable");
             }
             EntitlementOffer offer = lookupEntitlementOffer(connection, opcode, oidProduct);
@@ -190,7 +191,7 @@ final class P12EntitlementTransactions {
       long price,
       long balanceAfter)
       throws SQLException {
-    if (!tableExists(connection, "cash_purchase_log")) {
+    if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
       return;
     }
     String sql =
@@ -203,16 +204,6 @@ final class P12EntitlementTransactions {
       stmt.setLong(4, price);
       stmt.setLong(5, balanceAfter);
       stmt.executeUpdate();
-    }
-  }
-
-  static boolean tableExists(Connection connection, String tableName) throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
-      stmt.setString(1, tableName);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next();
-      }
     }
   }
 }

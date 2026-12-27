@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 
@@ -177,7 +178,7 @@ public final class ContractAndLuckyService {
   public static List<LuckyRankRow> luckyLeaderboard(Database db, boolean lantern, int limit)
       throws SQLException {
     try (Connection conn = db.open()) {
-      if (limit <= 0 || !tableExists(conn, "e2_lucky_state")) {
+      if (limit <= 0 || !TradeModels.tableExists(conn, "e2_lucky_state")) {
         return List.of();
       }
       String scoreCol = lantern ? "lantern_score" : "score";
@@ -290,7 +291,7 @@ public final class ContractAndLuckyService {
     }
     int pending;
     try (Connection conn = db.open()) {
-      pending = tableExists(conn, "account_login_redraw_card")
+      pending = TradeModels.tableExists(conn, "account_login_redraw_card")
           ? readInt(conn, "SELECT count(*) FROM account_login_redraw_card WHERE account_id=? AND expiration_time IS NULL", accountId)
           : 0;
     }
@@ -333,10 +334,6 @@ public final class ContractAndLuckyService {
         return rows.next() ? rows.getInt(1) : 0;
       }
     }
-  }
-
-  static boolean tableExists(Connection conn, String table) throws SQLException {
-    return readInt(conn, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?", table) == 1;
   }
 
   private static int deterministicRoll(long characterId, int seed, int op) {

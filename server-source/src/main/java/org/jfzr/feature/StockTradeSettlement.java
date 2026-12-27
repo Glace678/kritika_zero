@@ -15,6 +15,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TradeJournal;
 import org.jfzr.util.SlotKey;
@@ -43,7 +44,7 @@ final class StockTradeSettlement {
       return stateDao.runAtomic(
           true,
           connection -> {
-            if (!StockLedgerRows.hasStockTable(connection, "game_character")) {
+            if (!TradeModels.tableExists(connection, "game_character")) {
               return Outcome.NOT_APPLICABLE;
             }
             if (partyA <= 0
@@ -118,7 +119,7 @@ final class StockTradeSettlement {
     if (itemsA.isEmpty() && itemsB.isEmpty()) {
       return;
     }
-    if (!StockLedgerRows.hasStockTable(connection, "character_inventory")) {
+    if (!TradeModels.tableExists(connection, "character_inventory")) {
       throw new BusinessRejectionException("character_inventory missing for item trade");
     }
     boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");

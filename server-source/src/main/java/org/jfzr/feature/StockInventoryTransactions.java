@@ -15,6 +15,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.data.dao.P12ContentCatalogDao;
@@ -36,7 +37,7 @@ final class StockInventoryTransactions {
       return -1L;
     }
     try (Connection connection = stateDao.database().open()) {
-      if (!StockLedgerRows.hasStockTable(connection, "character_inventory")) {
+      if (!TradeModels.tableExists(connection, "character_inventory")) {
         return -1L;
       }
       boolean withTab = tabIndex >= 0 && StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
@@ -253,14 +254,14 @@ final class StockInventoryTransactions {
 
   private static void cleanupEquipmentAuxTablesInTx(
       Connection connection, int characterId, long rowId) throws SQLException {
-    if (StockLedgerRows.hasStockTable(connection, "equipment_instance_status")) {
+    if (TradeModels.tableExists(connection, "equipment_instance_status")) {
       try (PreparedStatement clean =
           connection.prepareStatement("DELETE FROM equipment_instance_status WHERE instance_id = ?")) {
         clean.setLong(1, rowId);
         clean.executeUpdate();
       }
     }
-    if (StockLedgerRows.hasStockTable(connection, "solo_enhance_blessing")) {
+    if (TradeModels.tableExists(connection, "solo_enhance_blessing")) {
       try (PreparedStatement clean =
           connection.prepareStatement(
               "DELETE FROM solo_enhance_blessing WHERE instance_id = ? AND character_id = ?")) {

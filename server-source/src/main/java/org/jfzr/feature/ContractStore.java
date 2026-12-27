@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.ContractAndLuckyService.ActionResult;
 import org.jfzr.feature.ContractAndLuckyService.ContractRow;
 import static org.jfzr.feature.ContractAndLuckyService.OP_CONTRACT_EXPIRED;
@@ -19,7 +20,6 @@ import static org.jfzr.feature.ContractAndLuckyService.OP_ITEM_PERIOD_EXPIRED;
 import static org.jfzr.feature.ContractAndLuckyService.OP_ITEM_PERIOD_REMOVE;
 import static org.jfzr.feature.ContractAndLuckyService.ensureSchema;
 import static org.jfzr.feature.ContractAndLuckyService.exec;
-import static org.jfzr.feature.ContractAndLuckyService.tableExists;
 
 final class ContractStore {
   private ContractStore() {}
@@ -81,7 +81,7 @@ final class ContractStore {
   static List<ContractRow> list(Database db, long characterId, long nowEpoch)
       throws SQLException {
     try (Connection conn = db.open()) {
-      if (!tableExists(conn, "e2_contracts")) {
+      if (!TradeModels.tableExists(conn, "e2_contracts")) {
         return List.of();
       }
       String sql = "SELECT contract_id,kind,status,expires_at FROM e2_contracts"

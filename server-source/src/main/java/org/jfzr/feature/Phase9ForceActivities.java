@@ -9,6 +9,7 @@ import static org.jfzr.feature.Phase9Endgame.*;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.OpcodeHash;
 
 public final class Phase9ForceActivities {
@@ -148,7 +149,7 @@ public final class Phase9ForceActivities {
   }
 
   private static List<ForceEntryState> readForces(Connection conn, long owner) throws SQLException {
-    if (!tableExists(conn, "p9_force")) {
+    if (!TradeModels.tableExists(conn, "p9_force")) {
       return List.of();
     }
     String sql = "SELECT k,opt,saved,cube FROM p9_force WHERE owner=? ORDER BY k";
@@ -165,7 +166,7 @@ public final class Phase9ForceActivities {
   }
 
   private static List<CubeState> readCubes(Connection conn, long owner) throws SQLException {
-    if (!tableExists(conn, "p9_cubes")) {
+    if (!TradeModels.tableExists(conn, "p9_cubes")) {
       return List.of();
     }
     String sql = "SELECT c.slot,c.grade,c.locked,coalesce(r.name,''),coalesce(r.value,0)"
@@ -186,7 +187,7 @@ public final class Phase9ForceActivities {
 
   private static Map<Integer, Integer> readTolerance(Connection conn, long owner)
       throws SQLException {
-    if (!tableExists(conn, "p9_tolerance")) {
+    if (!TradeModels.tableExists(conn, "p9_tolerance")) {
       return Map.of();
     }
     String sql = "SELECT k,lvl FROM p9_tolerance WHERE owner=? ORDER BY k";
@@ -205,7 +206,7 @@ public final class Phase9ForceActivities {
   private static Map<String, Double> aggregateStats(Connection conn, long owner,
       List<CubeState> cubes, Map<Integer, Integer> tol) throws SQLException {
     Map<String, Double> totals = new TreeMap<>();
-    if (tableExists(conn, "p9_force_stats")) {
+    if (TradeModels.tableExists(conn, "p9_force_stats")) {
       String sql =
           "SELECT name,coalesce(sum(applied),0) FROM p9_force_stats WHERE owner=? GROUP BY name";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -231,15 +232,5 @@ public final class Phase9ForceActivities {
       }
     });
     return Map.copyOf(totals);
-  }
-
-  private static boolean tableExists(Connection conn, String table) throws SQLException {
-    String sql = "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, table);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() && rs.getInt(1) == 1;
-      }
-    }
   }
 }

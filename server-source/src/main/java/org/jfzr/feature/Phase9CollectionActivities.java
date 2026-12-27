@@ -9,6 +9,7 @@ import static org.jfzr.feature.Phase9Endgame.*;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.Phase9Wire;
 
 public final class Phase9CollectionActivities {
@@ -132,7 +133,7 @@ public final class Phase9CollectionActivities {
 
   public static List<CardRecord> listCards(Database db, long accountId) throws SQLException {
     try (Connection conn = db.open()) {
-      if (!tableExists(conn, "account_login_card")) {
+      if (!TradeModels.tableExists(conn, "account_login_card")) {
         return List.of();
       }
       String sql = "SELECT card_id,count,level,win_count,draw_count,lose_count"
@@ -162,7 +163,7 @@ public final class Phase9CollectionActivities {
   }
 
   private static List<CollectionKey> readCollections(Connection conn, long accountId) throws SQLException {
-    if (!tableExists(conn, "p4_account_collection")) {
+    if (!TradeModels.tableExists(conn, "p4_account_collection")) {
       return List.of();
     }
     String sql = "SELECT category,collection_id FROM p4_account_collection"
@@ -179,19 +180,9 @@ public final class Phase9CollectionActivities {
     return keys;
   }
 
-  private static boolean tableExists(Connection conn, String table) throws SQLException {
-    String sql = "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, table);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() && rs.getInt(1) == 1;
-      }
-    }
-  }
-
   private static List<String> readStrings(Connection conn, String table, String sql, Object... args)
       throws SQLException {
-    if (!tableExists(conn, table)) {
+    if (!TradeModels.tableExists(conn, table)) {
       return List.of();
     }
     List<String> out = new ArrayList<>();
@@ -214,7 +205,7 @@ public final class Phase9CollectionActivities {
 
   private static int readCount(Connection conn, String table, String sql, Object... args)
       throws SQLException {
-    if (!tableExists(conn, table)) {
+    if (!TradeModels.tableExists(conn, table)) {
       return 0;
     }
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -227,7 +218,7 @@ public final class Phase9CollectionActivities {
 
   private static int[] readPair(Connection conn, String table, String sql, Object... args)
       throws SQLException {
-    if (!tableExists(conn, table)) {
+    if (!TradeModels.tableExists(conn, table)) {
       return new int[] {0, 0};
     }
     try (PreparedStatement ps = conn.prepareStatement(sql)) {

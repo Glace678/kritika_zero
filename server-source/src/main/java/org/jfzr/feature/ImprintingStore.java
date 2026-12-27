@@ -10,6 +10,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 import static org.jfzr.feature.Phase8GameplayRouter.COMPOSE_COIN_COST_PER_UNIT;
 import static org.jfzr.feature.Phase8GameplayRouter.DISASM_COIN_YIELD_PER_UNIT;
 import static org.jfzr.feature.Phase8GameplayRouter.MAX_IMPRINTING_GRADE;
@@ -106,25 +107,15 @@ final class ImprintingStore {
   }
 
   private static void requireInventoryTable(Connection connection) throws SQLException {
-    if (!tableExists(connection, "character_inventory")) {
+    if (!TradeModels.tableExists(connection, "character_inventory")) {
       throw new IllegalArgumentException("Inventory table unavailable");
-    }
-  }
-
-  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
-      stmt.setString(1, tableName);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next();
-      }
     }
   }
 
   private static int resolveAndValidateImprintingSlot(
       Connection connection, int requestedSlot, String id) throws SQLException {
     int derivedSlot = 0;
-    if (tableExists(connection, "ImprintingInfo")) {
+    if (TradeModels.tableExists(connection, "ImprintingInfo")) {
       try (PreparedStatement stmt =
           connection.prepareStatement("SELECT BigImprintingTag FROM ImprintingInfo WHERE Id=? LIMIT 1")) {
         stmt.setString(1, id);
@@ -146,7 +137,7 @@ final class ImprintingStore {
 
   private static void verifyImprintingCatalogIfPresent(Connection connection, String id)
       throws SQLException {
-    if (!tableExists(connection, "ImprintingInfo")) {
+    if (!TradeModels.tableExists(connection, "ImprintingInfo")) {
       return;
     }
     try (PreparedStatement stmt =

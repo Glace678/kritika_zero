@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EconomyEnvelope;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -254,7 +255,7 @@ public final class P12EconomyService {
   }
 
   private static LuckyConfig loadActiveLuckyConfig(Connection connection) throws SQLException {
-    if (!P12EntitlementTransactions.tableExists(connection, "p12_lucky_config")) {
+    if (!TradeModels.tableExists(connection, "p12_lucky_config")) {
       return null;
     }
     String sql =
@@ -301,7 +302,7 @@ public final class P12EconomyService {
       int opcode,
       Map<String, Object> overrides)
       throws SQLException {
-    if (!P12EntitlementTransactions.tableExists(connection, "game_character")) {
+    if (!TradeModels.tableExists(connection, "game_character")) {
       throw new BusinessRejectionException("Character table unavailable");
     }
     var fee = new P12EntitlementTransactions.EntitlementOffer("lucky_draw", cfg.drawCostGold(), false);
