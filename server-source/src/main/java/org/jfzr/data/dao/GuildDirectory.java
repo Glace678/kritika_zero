@@ -151,6 +151,69 @@ final class GuildDirectory {
     }
   }
 
+  static List<GuildDao.FloatingLabel> floatingLabels(GuildDao owner, List<String> names) {
+    if (names.isEmpty()) {
+      return List.of();
+    }
+    try (var connection = owner.db.open()) {
+      connection.setAutoCommit(false);
+      var labels = new ArrayList<GuildDao.FloatingLabel>();
+      for (int start = 0; start < names.size(); start += 200) {
+        int end = Math.min(names.size(), start + 200);
+        appendLabels(connection, names.subList(start, end), labels);
+      }
+      connection.commit();
+      return List.copyOf(labels);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Cannot read guild labels", failure);
+    }
+  }
+
+  private static void appendLabels(Connection connection, List<String> names,
+      List<GuildDao.FloatingLabel> labels) throws Exception {
+    var values = new java.util.StringJoiner(",");
+    for (int index = 0; index < names.size(); index++) {
+      values.add("(" + index + ",?)");
+    }
+    // Name is not unique in the schema. Keep the same first match as character(name).
+    String sql = "WITH requested(seq,name) AS (VALUES " + values + ") " + """
+        SELECT r.name, g.id, g.guild_id, g.novice, m.title
+        FROM requested r JOIN game_character c ON c.id=(
+          SELECT id FROM game_character WHERE name=r.name LIMIT 1)
+        LEFT JOIN guild_member m ON m.character_id=c.id
+        LEFT JOIN game_guild g ON g.id=m.guild_id
+        WHERE c.id>0 ORDER BY r.seq
+        """;
+    try (var query = connection.prepareStatement(sql)) {
+      for (int index = 0; index < names.size(); index++) {
+        query.setString(index + 1, names.get(index));
+      }
+      readLabels(connection, query, labels);
+    }
+  }
+
+  private static void readLabels(Connection connection, PreparedStatement query,
+      List<GuildDao.FloatingLabel> labels) throws Exception {
+    String noviceName = null;
+    try (var rows = query.executeQuery()) {
+      while (rows.next()) {
+        String player = rows.getString(1);
+        if (rows.getObject(2) == null) {
+          labels.add(new GuildDao.FloatingLabel(player, "", ""));
+          continue;
+        }
+        String guild = rows.getString(3);
+        if (rows.getInt(4) != 0) {
+          if (noviceName == null) {
+            noviceName = rule(connection, "novice_name");
+          }
+          guild = noviceName;
+        }
+        labels.add(new GuildDao.FloatingLabel(player, guild, rows.getString(5)));
+      }
+    }
+  }
+
   static List<GuildDao.Member> members(GuildDao owner, long membersId) {
     try (Connection connection = owner.db.open();
         PreparedStatement findGuildMember =
@@ -218,7 +281,7 @@ final class GuildDirectory {
     if (localGuild != null) {
       return 3;
     }
-    if (members(owner, currentGuild.oid()).size() >= currentGuild.capacity()) {
+    if (owner.memberCount(currentGuild.oid()) >= currentGuild.capacity()) {
       return 6;
     }
     return 0;

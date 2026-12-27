@@ -5,53 +5,49 @@
 package org.jfzr.feature;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.util.SlotKey;
 
 final class InventoryStackWrites {
-  static int consumeInventory(FeatureDb owner, long consumeInventoryId, int consumeInventoryIndex) {
-    try (Connection connection = owner.db.open();
-        WriteTxn tx = new WriteTxn(connection)) {
-      int currentNumber;
-      try (PreparedStatement findCharacterInventory =
-          connection.prepareStatement("SELECT stack_count FROM character_inventory WHERE id=?")) {
-        findCharacterInventory.setLong(1, consumeInventoryId);
-
-        try (ResultSet rows = findCharacterInventory.executeQuery()) {
-          if (!rows.next()) {
-            return -1;
-          }
-
-          currentNumber = rows.getInt(1) - Math.max(1, consumeInventoryIndex);
-        }
+  static int consumeInventory(FeatureDb owner, long inventoryId, int count) {
+    try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
+      Integer before = stackCount(connection, inventoryId);
+      if (before == null) {
+        return -1;
       }
-
-      if (currentNumber <= 0) {
-        try (PreparedStatement deleteCharacterInventory =
-            connection.prepareStatement("DELETE FROM character_inventory WHERE id=?")) {
-          deleteCharacterInventory.setLong(1, consumeInventoryId);
-          deleteCharacterInventory.executeUpdate();
-        }
-
-        tx.commit();
-        return 0;
-      }
-
-      try (PreparedStatement updateCharacterInventory =
-          connection.prepareStatement("UPDATE character_inventory SET stack_count=? WHERE id=?")) {
-        updateCharacterInventory.setInt(1, currentNumber);
-        updateCharacterInventory.setLong(2, consumeInventoryId);
-        updateCharacterInventory.executeUpdate();
-      }
-
+      int remaining = Math.max(0, before - Math.max(1, count));
+      writeConsumedCount(connection, inventoryId, remaining);
       tx.commit();
-      return currentNumber;
-    } catch (Exception currentFailure) {
-      FeatureDb.log.warn("[use] \u6263\u51cf\u5931\u8d25: {}", currentFailure.getMessage());
+      return remaining;
+    } catch (Exception failure) {
+      FeatureDb.log.warn("[use] 扣减失败: {}", failure.getMessage());
       return -1;
+    }
+  }
+
+  private static Integer stackCount(Connection connection, long id) throws java.sql.SQLException {
+    try (var find = connection.prepareStatement("SELECT stack_count FROM character_inventory WHERE id=?")) {
+      find.setLong(1, id);
+      try (var rows = find.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : null;
+      }
+    }
+  }
+
+  private static void writeConsumedCount(Connection connection, long id, int remaining)
+      throws java.sql.SQLException {
+    String sql = remaining == 0 ? "DELETE FROM character_inventory WHERE id=?"
+        : "UPDATE character_inventory SET stack_count=? WHERE id=?";
+    try (var write = connection.prepareStatement(sql)) {
+      int parameter = 1;
+      if (remaining != 0) {
+        write.setInt(parameter++, remaining);
+      }
+      write.setLong(parameter, id);
+      if (write.executeUpdate() != 1) {
+        throw new java.sql.SQLException("Inventory consumption did not change its stack");
+      }
     }
   }
 
@@ -69,7 +65,7 @@ final class InventoryStackWrites {
       throws java.sql.SQLException {
     // Materialize IDs before issuing updates. A cursor over a changing stack-count index is
     // unstable.
-    var stacks = new java.util.ArrayList<long[]>();
+    var stacks = new ArrayList<long[]>();
     if (cap <= 1) {
       return stacks;
     }
@@ -130,45 +126,57 @@ final class InventoryStackWrites {
         throw new IllegalArgumentException("Inventory tab mismatch");
       }
 
-      int remaining = count, firstNew = -1;
       var stacks = collectPartialStacks(connection, cid, row, item, tab, cap);
-      remaining = extendPartialStacks(connection, cid, cap, remaining, stacks);
-      try (var insertCharacterInventory =
-          connection.prepareStatement(
-              "INSERT INTO"
-                  + " character_inventory(character_id,slot_key,slot_index,item_serial,"
-                  + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,"
-                  + "equipped,tab)"
-                  + " SELECT"
-                  + " ?,?,?,?,0,i.Id,i.row_id,coalesce(i.Grade,'LOW'),coalesce(CAST(i.EquipInfo_MaxDurability"
-                  + " AS REAL),100),?,0,? FROM ItemInfo i WHERE i.row_id=? AND i.Id=?")) {
-        while (remaining > 0) {
-          int slot = InventoryBagStore.freeSlot(connection, cid, tab);
-          if (slot < 0) {
-            return -1;
-          }
-          int add = Math.min(remaining, cap);
-          insertCharacterInventory.setLong(1, cid);
-          insertCharacterInventory.setInt(2, SlotKey.of(slot));
-          insertCharacterInventory.setInt(3, slot);
-          insertCharacterInventory.setLong(4, InventoryBagStore.nextSerial(connection));
-          insertCharacterInventory.setInt(5, add);
-          insertCharacterInventory.setInt(6, tab);
-          insertCharacterInventory.setLong(7, row);
-          insertCharacterInventory.setString(8, item);
-          if (insertCharacterInventory.executeUpdate() != 1) {
-            throw new IllegalArgumentException("Missing item definition");
-          }
-          if (firstNew < 0) {
-            firstNew = slot;
-          }
-          remaining -= add;
-        }
+      int remaining = extendPartialStacks(connection, cid, cap, count, stacks);
+      if (remaining == 0) {
+        tx.commit();
+        return -1; // Historical return for a successful stack-only credit.
       }
-      tx.commit();
-      return firstNew; // preserve historical -1 for a stack-only credit
+      int firstNew = writeNewStacks(connection, cid, row, item, remaining, tab, cap);
+      if (firstNew >= 0) {
+        tx.commit();
+      }
+      return firstNew;
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Add inventory atomically", currentFailure);
     }
+  }
+
+  private static int writeNewStacks(Connection connection, long cid, long row, String item,
+      int remaining, int tab, int cap) throws Exception {
+    int firstNew = -1;
+    try (var insertCharacterInventory =
+        connection.prepareStatement(
+            "INSERT INTO"
+                + " character_inventory(character_id,slot_key,slot_index,item_serial,"
+                + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,"
+                + "equipped,tab)"
+                + " SELECT"
+                + " ?,?,?,?,0,i.Id,i.row_id,coalesce(i.Grade,'LOW'),coalesce(CAST(i.EquipInfo_MaxDurability"
+                + " AS REAL),100),?,0,? FROM ItemInfo i WHERE i.row_id=? AND i.Id=?")) {
+      while (remaining > 0) {
+        int slot = InventoryBagStore.freeSlot(connection, cid, tab);
+        if (slot < 0) {
+          return -1;
+        }
+        int add = Math.min(remaining, cap);
+        insertCharacterInventory.setLong(1, cid);
+        insertCharacterInventory.setInt(2, SlotKey.of(slot));
+        insertCharacterInventory.setInt(3, slot);
+        insertCharacterInventory.setLong(4, InventoryBagStore.nextSerial(connection));
+        insertCharacterInventory.setInt(5, add);
+        insertCharacterInventory.setInt(6, tab);
+        insertCharacterInventory.setLong(7, row);
+        insertCharacterInventory.setString(8, item);
+        if (insertCharacterInventory.executeUpdate() != 1) {
+          throw new IllegalArgumentException("Missing item definition");
+        }
+        if (firstNew < 0) {
+          firstNew = slot;
+        }
+        remaining -= add;
+      }
+    }
+    return firstNew;
   }
 }

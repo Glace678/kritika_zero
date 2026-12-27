@@ -27,11 +27,17 @@ public final class InventoryCreditRegression {
     try (Database db = new Database(root.resolve("inventory.sqlite").toString())) {
       seed(db);
       FeatureDb inventory = new FeatureDb(db);
+      if (args.length > 1 && args[1].startsWith("consume-")) {
+        checkConsumptionWrite(db, inventory, args[1].endsWith("delete"));
+        return;
+      }
       if (args.length > 1) {
         checkInventoryActions(db, inventory, args[1]);
         return;
       }
       checkInventoryActions(db, inventory, "both");
+      checkConsumptionWrite(db, inventory, false);
+      checkConsumptionWrite(db, inventory, true);
       checkCapChangedBeforeCredit(db, inventory);
       checkNormalCredit(db, inventory);
       checkStorageTransfer(db, inventory);
@@ -105,6 +111,25 @@ public final class InventoryCreditRegression {
     require(actions.remove(99, "BAG", 0, 1).remaining() == 1, "partial discard");
     require(actions.remove(99, "BAG", 0, 1).ok() && stacks(db, 99).isEmpty(), "final discard");
     require(actions.remove(99, "BAG", 0, 1).code().equals("NO_ITEM"), "empty slot retry");
+  }
+
+  private static void checkConsumptionWrite(Database db, FeatureDb inventory, boolean exhaust) throws Exception {
+    int owner = exhaust ? 95 : 96;
+    require(inventory.addInventory(owner, 1, "Ore", 3, 1) == 0, "seed owned stack");
+    long id = inventory.inventory(owner).getFirst().id();
+    int quantity = exhaust ? 3 : 1;
+    String action = exhaust ? "DELETE" : "UPDATE OF stack_count";
+    try (var connection = db.open(); var setup = connection.createStatement()) {
+      setup.execute("CREATE TRIGGER hold_consumption BEFORE " + action + " ON character_inventory "
+          + "WHEN OLD.character_id=" + owner + " BEGIN SELECT RAISE(IGNORE); END");
+      int reported = inventory.consumeInventory(id, quantity);
+      require(reported == -1 && stacks(db, owner).equals(List.of(3)), "ignored " + action + " reported " + reported);
+      setup.execute("DROP TRIGGER hold_consumption");
+    }
+    int expected = 3 - quantity;
+    require(inventory.consumeInventory(id, quantity) == expected, "ordinary consume retry");
+    require(stacks(db, owner).equals(exhaust ? List.of() : List.of(2)), "retry applied the wrong count");
+    System.out.println("PASS ignored " + action + " keeps three; normal retry " + expected);
   }
 
   private static void checkOriginalFailure(String expected, Runnable operation) {

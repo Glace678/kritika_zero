@@ -58,7 +58,7 @@ public final class GuildSync {
           "GuildMasterId",
           character == null ? guildDao.rule("novice_master") : character.name(),
           "NumberOfGuildMember",
-          (long) guildDao.members(inputGuild.oid()).size(),
+          (long) guildDao.memberCount(inputGuild.oid()),
           "MaxNumberOfGuildMember",
           (long) inputGuild.capacity(),
           "Level",
@@ -227,24 +227,21 @@ public final class GuildSync {
     }
   }
 
-  public static void afterPacket(
-      GameContext gameContext, Session clientSession, Packet inputPacket) {
-    if (clientSession.characterId() > 0) {
-      if (inputPacket.opcode() == 0xA425) {
-        // Authoritative role-entry acknowledgement. Selection alone does not create a scene actor.
-        org.jfzr.feature.SoloGuildProgress.attend(
-            gameContext.database(), clientSession.characterId());
-        return;
+  public static void afterPacket(GameContext context, Session session, Packet packet) {
+    if (session.characterId() <= 0) {
+      return;
+    }
+    switch (packet.opcode()) {
+      case 0xA425 -> {
+        // Selection alone does not create a scene actor; attendance starts after role entry.
+        org.jfzr.feature.SoloGuildProgress.attend(context.database(), session.characterId());
       }
-      if (inputPacket.opcode() == 7641) {
-        publish(gameContext, clientSession);
-      } else {
-        if (inputPacket.opcode() == 9317) {
-          PacketReader packetReader = new PacketReader(inputPacket.body());
-          QuestCodec.readString(packetReader);
-          if (packetReader.u32() == 0L) {
-            publish(gameContext, clientSession);
-          }
+      case 7641 -> publish(context, session);
+      case 9317 -> {
+        var reader = new PacketReader(packet.body());
+        QuestCodec.readString(reader);
+        if (reader.u32() == 0L) {
+          publish(context, session);
         }
       }
     }
@@ -270,48 +267,14 @@ public final class GuildSync {
     }
   }
 
-  public static void floating(
-      GameContext gameContext, Session clientSession, List<String> entries) {
-    GuildDao guildDao = new GuildDao(gameContext.database());
-    ArrayList currentEntries = new ArrayList();
-
-    for (String text : entries) {
-      long character = guildDao.character(text);
-      CharacterDao.Character currentCharacter =
-          character <= 0L ? null : gameContext.characters().findById(character);
-      if (currentCharacter != null) {
-        GuildDao.Guild currentGuild = guildDao.current(currentCharacter.id());
-        GuildDao.Member currentMember =
-            currentGuild == null
-                ? null
-                : guildDao.members(currentGuild.oid()).stream()
-                    .filter(inputMember -> inputMember.character() == currentCharacter.id())
-                    .findFirst()
-                    .orElse(null);
-        String displayGuildName;
-        if (currentGuild == null) {
-          displayGuildName = "";
-        } else {
-          if (currentGuild.novice()) {
-            displayGuildName = guildDao.rule("novice_name");
-          } else {
-            displayGuildName = currentGuild.id();
-          }
-        }
-        currentEntries.add(
-            m(
-                "Value",
-                m(
-                    "PlayerId",
-                    text,
-                    "GuildName",
-                    displayGuildName,
-                    "MemberNickName",
-                    currentMember == null ? "" : currentMember.title())));
-      }
+  public static void floating(GameContext context, Session session, List<String> names) {
+    var guilds = new GuildDao(context.database());
+    var entries = new ArrayList<Map<String, Object>>();
+    for (var label : guilds.floatingLabels(names)) {
+      entries.add(m("Value", m("PlayerId", label.player(), "GuildName", label.guild(),
+          "MemberNickName", label.nickname())));
     }
-
-    gameContext.sendRaw(clientSession, packet(32185, m("PlayerList", currentEntries)));
+    context.sendRaw(session, packet(32185, m("PlayerList", entries)));
   }
 
   public static void removed(
@@ -330,7 +293,7 @@ public final class GuildSync {
               "ExpelleeId",
               removedKey,
               "MemberCountOfGuild",
-              (long) guildDao.members(inputGuild.oid()).size(),
+              (long) guildDao.memberCount(inputGuild.oid()),
               "IsNoviceGuild",
               inputGuild.novice() ? 1L : 0L);
     } else {
@@ -341,7 +304,7 @@ public final class GuildSync {
               "PlayerId",
               removedKey,
               "MemberCountOfGuild",
-              (long) guildDao.members(inputGuild.oid()).size());
+              (long) guildDao.memberCount(inputGuild.oid()));
     }
     Packet currentPacket = packet(enabled ? 21371 : 17472, membershipFields);
 

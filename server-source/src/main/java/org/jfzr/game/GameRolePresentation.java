@@ -125,60 +125,40 @@ final class GameRolePresentation {
   }
 
   int classIdOf(String inputClassCode) {
-    if (inputClassCode != null && !inputClassCode.isBlank()) {
-      try (Connection connection = context.database().open();
-          PreparedStatement findClassInfo =
-              connection.prepareStatement(
-                  "SELECT ClassType FROM ClassInfo WHERE Id = ? LIMIT 1"); ) {
-        findClassInfo.setString(1, inputClassCode);
-
-        try (ResultSet rows = findClassInfo.executeQuery()) {
-          if (rows.next()) {
-            String storedClassId = rows.getString(1);
-            return storedClassId == null ? 0 : Integer.parseInt(storedClassId.trim());
-          }
-        }
-      } catch (Exception failure) {
-        log.warn(
-            "\u67e5 ClassInfo \u5931\u8d25 classCode={}: {}", inputClassCode, failure.toString());
-      }
-
-      log.warn("ClassInfo \u4e2d\u65e0\u804c\u4e1a\u7801 {}\uff0cclassId \u8bb0 0", inputClassCode);
-      return 0;
-    } else {
+    if (inputClassCode == null || inputClassCode.isBlank()) {
       return 0;
     }
+    try (var connection = context.database().open();
+        var query = connection.prepareStatement("SELECT ClassType FROM ClassInfo WHERE Id = ? LIMIT 1")) {
+      query.setString(1, inputClassCode);
+      try (var rows = query.executeQuery()) {
+        if (rows.next()) {
+          String value = rows.getString(1);
+          return value == null ? 0 : Integer.parseInt(value.trim());
+        }
+      }
+    } catch (Exception failure) {
+      log.warn("查 ClassInfo 失败 classCode={}: {}", inputClassCode, failure.toString());
+    }
+    log.warn("ClassInfo 中无职业码 {}，classId 记 0", inputClassCode);
+    return 0;
   }
 
   String defaultStageOf(int inputClassId) {
-    String classCode = this.classCodeOf(inputClassId);
-    if (classCode != null
-        && !classCode.isBlank()
-        && !"UNKNOWN".equals(classCode)) {
-      try (Connection connection = context.database().open();
-          PreparedStatement findClassInfo =
-              connection.prepareStatement(
-                  "SELECT ci.DefaultStage FROM ClassInfo ci JOIN StageInfo t ON"
-                      + " t.Id=ci.DefaultStage WHERE ci.Id=? ORDER BY ci.row_id,t.row_id"
-                      + " LIMIT 1"); ) {
-        findClassInfo.setString(1, classCode);
-
-        try (ResultSet rows = findClassInfo.executeQuery()) {
-          if (rows.next()) {
-            String stageName = rows.getString(1);
-            return stageName != null && !stageName.isBlank() ? stageName : null;
-          } else {
-            return null;
-          }
-        }
-      } catch (Exception failure) {
-        log.warn(
-            "\u67e5 ClassInfo.DefaultStage \u5931\u8d25 classId={}: {}",
-            inputClassId,
-            failure.toString());
-        return null;
+    String code = classCodeOf(inputClassId);
+    if (code == null || code.isBlank() || "UNKNOWN".equals(code)) {
+      return null;
+    }
+    String sql = "SELECT ci.DefaultStage FROM ClassInfo ci JOIN StageInfo t ON t.Id=ci.DefaultStage "
+        + "WHERE ci.Id=? ORDER BY ci.row_id,t.row_id LIMIT 1";
+    try (var connection = context.database().open(); var query = connection.prepareStatement(sql)) {
+      query.setString(1, code);
+      try (var rows = query.executeQuery()) {
+        String stage = rows.next() ? rows.getString(1) : null;
+        return stage == null || stage.isBlank() ? null : stage;
       }
-    } else {
+    } catch (Exception failure) {
+      log.warn("查 ClassInfo.DefaultStage 失败 classId={}: {}", inputClassId, failure.toString());
       return null;
     }
   }

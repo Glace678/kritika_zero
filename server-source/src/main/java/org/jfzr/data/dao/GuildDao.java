@@ -48,6 +48,25 @@ public final class GuildDao {
         this, searchKey, searchIndex, inputSearchIndex, localSearchIndex, searchIndex2);
   }
 
+  public record FloatingLabel(String player, String guild, String nickname) {}
+
+  public List<FloatingLabel> floatingLabels(List<String> names) {
+    return GuildDirectory.floatingLabels(this, names);
+  }
+
+  public int memberCount(long guildId) {
+    String sql = "SELECT count(*) FROM guild_member m JOIN game_character c ON c.id=m.character_id WHERE m.guild_id=?";
+    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
+      query.setLong(1, guildId);
+      try (var rows = query.executeQuery()) {
+        rows.next();
+        return rows.getInt(1);
+      }
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException("Cannot count guild members", failure);
+    }
+  }
+
   public List<GuildDao.Member> members(long membersId) {
     return GuildDirectory.members(this, membersId);
   }

@@ -68,6 +68,7 @@ public final class ZenithGuildStageRegression {
       setup.execute("INSERT INTO guild_member(character_id,guild_id,grade,joined_at)"
           + " VALUES(2,723,'MASTER',0)");
     }
+    checkVisibleGuildLabels(context, selected, db, replies);
     var request = GuildSync.m("TargetGuildID", "RosterDemo", "Memo", "First", "OidGuild", 723L);
     request(handler, selected, 38596, request, 59755, replies);
     request.put("Memo", "Second");
@@ -88,6 +89,60 @@ public final class ZenithGuildStageRegression {
       throw new AssertionError("ordinary cancellation must leave the guild owner and no application");
     }
     System.out.println("PASS registered guild application, replay, two selected roster views and cancellation");
+  }
+
+  private static void checkVisibleGuildLabels(GameContext context, Session session, org.jfzr.data.Database database,
+      java.util.function.Supplier<java.util.List<Integer>> pending) throws Exception {
+    String solo = context.characters().findById(1).name();
+    try (var connection = database.open(); var setup = connection.createStatement()) {
+      setup.execute("DELETE FROM guild_member WHERE character_id=1");
+      setup.execute("UPDATE guild_member SET title='guide' WHERE character_id=2");
+      setup.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold)"
+          + " VALUES(3,1,2,'GuildNewLabel',1,1,0,100)");
+      setup.execute("INSERT INTO game_guild(id,guild_id,master_character_id,capacity,novice)"
+          + " VALUES(724,'InternalNoviceLabel',3,20,1)");
+      setup.execute("INSERT INTO guild_member(character_id,guild_id,grade,joined_at,title)"
+          + " VALUES(3,724,'MASTER',0,'rookie')");
+      setup.execute("INSERT OR REPLACE INTO guild_rule(key,value,source) VALUES('novice_name','Novice Label','owned')");
+    }
+    var names = new java.util.ArrayList<String>();
+    var expected = new java.util.ArrayList<java.util.Map<String, Object>>();
+    String[] players = {"GuildRosterOwner", solo, "UnknownGuildLabel", "GuildNewLabel"};
+    String[] guilds = {"RosterDemo", "", "", "Novice Label"};
+    String[] titles = {"guide", "", "", "rookie"};
+    for (int index = 0; index < 205; index++) {
+      int kind = index % players.length;
+      names.add(players[kind]);
+      if (kind != 2) {
+        expected.add(GuildSync.m("Value", GuildSync.m("PlayerId", players[kind], "GuildName", guilds[kind],
+            "MemberNickName", titles[kind])));
+      }
+    }
+    pending.get();
+    GuildSync.floating(context, session, names);
+    byte[] actual = takeGuildFrame(session);
+    context.sendRaw(session, GuildSync.packet(32185, GuildSync.m("PlayerList", expected)));
+    byte[] reference = takeGuildFrame(session);
+    if (!java.util.Arrays.equals(actual, reference) || expected.size() != 154) {
+      throw new AssertionError("normal, novice, missing or duplicate guild labels changed order");
+    }
+    System.out.println("PASS 205 requested guild labels / 154 emitted, ordered native frame bytes=" + actual.length);
+  }
+
+  private static byte[] takeGuildFrame(Session session) {
+    var channel = (io.netty.channel.embedded.EmbeddedChannel) session.channel();
+    channel.runPendingTasks();
+    var buffer = (io.netty.buffer.ByteBuf) channel.readOutbound();
+    if (buffer == null) {
+      throw new AssertionError("missing native guild display frame");
+    }
+    try {
+      byte[] bytes = new byte[buffer.readableBytes()];
+      buffer.readBytes(bytes);
+      return bytes;
+    } finally {
+      buffer.release();
+    }
   }
 
   private static void request(org.jfzr.handler.GameHandler handler, Session selected, int opcode,
