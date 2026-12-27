@@ -81,33 +81,39 @@ final class BankLedgerRows {
         ownerId,
         category,
         DEFAULT_CAPACITY);
-    long gold = 0;
-    int cap = DEFAULT_CAPACITY;
-    try (var findP =
-        connection.prepareStatement(
-            "SELECT gold,capacity FROM p8_bank_account WHERE owner_id=? AND category=?")) {
-      findP.setLong(1, ownerId);
-      findP.setInt(2, category);
-      try (var rows = findP.executeQuery()) {
-        if (rows.next()) {
-          gold = rows.getLong(1);
-          cap = rows.getInt(2);
+    String summary = """
+        SELECT a.gold, a.capacity,
+               (SELECT COUNT(*) FROM p8_bank_item i
+                WHERE i.owner_id=a.owner_id AND i.category=a.category)
+        FROM p8_bank_account a WHERE a.owner_id=? AND a.category=?
+        """;
+    try (var query = connection.prepareStatement(summary)) {
+      query.setLong(1, ownerId);
+      query.setInt(2, category);
+      try (var account = query.executeQuery()) {
+        if (!account.next()) {
+          throw new SQLException("Bank account initialization did not persist");
         }
+        return new BankState(category, account.getLong(1), account.getInt(2), account.getInt(3));
       }
     }
-    int total = 0;
-    try (var currentFindP =
-        connection.prepareStatement(
-            "SELECT COUNT(*) FROM p8_bank_item WHERE owner_id=? AND category=?")) {
-      currentFindP.setLong(1, ownerId);
-      currentFindP.setInt(2, category);
-      try (var currentRows = currentFindP.executeQuery()) {
-        if (currentRows.next()) {
-          total = currentRows.getInt(1);
-        }
-      }
+  }
+
+  static void storeGold(Connection connection, long owner, int category, long gold) throws SQLException {
+    int changed = EconomyTransaction.change(connection,
+        "UPDATE p8_bank_account SET gold=? WHERE owner_id=? AND category=?", gold, owner, category);
+    if (changed != 1) {
+      throw new SQLException("Bank gold was not stored");
     }
-    return new BankState(category, gold, cap, total);
+  }
+
+  static void storeCapacity(Connection connection, long owner, int category, int capacity)
+      throws SQLException {
+    int changed = EconomyTransaction.change(connection,
+        "UPDATE p8_bank_account SET capacity=? WHERE owner_id=? AND category=?", capacity, owner, category);
+    if (changed != 1) {
+      throw new SQLException("Bank capacity was not stored");
+    }
   }
 
   static List<BankItem> readPage(

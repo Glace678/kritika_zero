@@ -43,6 +43,14 @@ public final class BankPagePresentationRegression {
   private BankPagePresentationRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && "--bank-slots".equals(args[0])) {
+      verifyBankSlots(Path.of(args[1]), args[2]);
+      return;
+    }
+    if (args.length == 3 && "--bank-balances".equals(args[0])) {
+      verifyBankJournal(Path.of(args[1]), args[2]);
+      return;
+    }
     require(args.length == 2, "Supply the reviewed static seed and new private work directory");
     Path seed = Path.of(args[0]).toRealPath();
     Path work = Path.of(args[1]).toAbsolutePath().normalize();
@@ -274,6 +282,154 @@ public final class BankPagePresentationRegression {
         }
       }
     }
+  }
+
+  private static void verifyBankJournal(Path folder, String operation) throws Exception {
+    Path fresh = folder.resolve("authored-bank-balances.sqlite");
+    require(Files.notExists(fresh), "a new isolated bank database is required");
+    try (var database = new Database(fresh.toString())) {
+      try (var connection = database.open();
+          var sql = connection.createStatement()) {
+        sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, gold INTEGER, delete_at)");
+        sql.execute("INSERT INTO game_character VALUES(71,9,20000,NULL),(72,9,500,NULL)");
+      }
+      var bank = new BankService(database);
+      bank.initialize(71, 0);
+      require(bank.putGold(71, 0, 1000).equals(new BankService.GoldTransfer(19000, 1000)), "deposit");
+      if ("ordinary".equals(operation)) {
+        require(bank.takeGold(71, 0, 300).equals(new BankService.GoldTransfer(19300, 700)), "withdraw");
+        require(bank.expand(71, 0).capacity() == 96, "capacity");
+        require(bank.putGold(72, 1, 200).equals(new BankService.GoldTransfer(300, 200)), "shared deposit");
+        require(bank.initialize(71, 1).gold() == 200, "shared scope");
+        require(bank.initialize(72, 0).gold() == 0, "personal scope");
+        require(testWallet(database) == 9300, "ordinary wallet after capacity expansion");
+        System.out.println("BANK ordinary wallet 9300 bank 700 capacity 96 shared 200");
+      } else {
+        verifyStorageFailure(database, bank, operation);
+      }
+    }
+  }
+
+  private static void verifyStorageFailure(Database database, BankService bank, String operation)
+      throws Exception {
+    String write = switch (operation) {
+      case "initialize" -> "BEFORE INSERT ON p8_bank_account WHEN NEW.owner_id=72";
+      case "deposit", "withdraw" -> "BEFORE UPDATE OF gold ON p8_bank_account";
+      case "expand" -> "BEFORE UPDATE OF capacity ON p8_bank_account";
+      default -> throw new IllegalArgumentException("Unknown internal storage test");
+    };
+    executeBankSql(database, "CREATE TRIGGER skip_internal_write " + write + " BEGIN SELECT RAISE(IGNORE); END");
+    String refused = null;
+    try {
+      runSelectedBankWrite(bank, operation);
+    } catch (java.sql.SQLException failure) {
+      refused = failure.getMessage();
+    }
+    long wallet = testWallet(database);
+    var state = bank.initialize(71, 0);
+    System.out.printf("BANK %s refused=%s wallet=%d bank=%d capacity=%d%n",
+        operation, refused, wallet, state.gold(), state.capacity());
+    require(refused != null && wallet == 19000 && state.gold() == 1000 && state.capacity() == 48,
+        "a missing store must roll back and report the complete original balance");
+    executeBankSql(database, "DROP TRIGGER skip_internal_write");
+    runSelectedBankWrite(bank, operation);
+    verifyRetriedBalance(database, bank, operation);
+  }
+
+  private static void runSelectedBankWrite(BankService bank, String operation) throws Exception {
+    switch (operation) {
+      case "initialize" -> bank.initialize(72, 0);
+      case "deposit" -> bank.putGold(71, 0, 250);
+      case "withdraw" -> bank.takeGold(71, 0, 250);
+      case "expand" -> bank.expand(71, 0);
+      default -> throw new IllegalArgumentException("Unknown internal storage test");
+    }
+  }
+
+  private static void verifyRetriedBalance(Database database, BankService bank, String operation)
+      throws Exception {
+    long sum = testWallet(database);
+    var state = bank.initialize(71, 0);
+    boolean expected = switch (operation) {
+      case "initialize" -> bank.initialize(72, 0).capacity() == 48 && sum == 19000 && state.gold() == 1000;
+      case "deposit" -> sum == 18750 && state.gold() == 1250;
+      case "withdraw" -> sum == 19250 && state.gold() == 750;
+      case "expand" -> sum == 9000 && state.gold() == 1000 && state.capacity() == 96;
+      default -> false;
+    };
+    require(expected, "ordinary retry must update both sides exactly once");
+  }
+
+  private static long testWallet(Database database) throws Exception {
+    try (var connection = database.open();
+        var query = connection.createStatement();
+        var row = query.executeQuery("SELECT gold FROM game_character WHERE id=71")) {
+      require(row.next(), "missing isolated test character");
+      return row.getLong(1);
+    }
+  }
+
+  private static void executeBankSql(Database database, String command) throws Exception {
+    try (var connection = database.open();
+        var sql = connection.createStatement()) {
+      sql.execute(command);
+    }
+  }
+
+  private static void verifyBankSlots(Path directory, String operation) throws Exception {
+    Path file = directory.resolve("isolated-warehouse.sqlite");
+    require(Files.notExists(file), "new isolated warehouse required");
+    try (var database = new Database(file.toString())) {
+      var bank = new BankService(database);
+      bank.initialize(71, 0);
+      String insert = "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,"
+          + "stack_count,enhance_level,grade,durability,option_choice) VALUES"
+          + "(71,0,0,0,11,'Potion',4,3,'Rare',0.75,'alpha'),(71,0,0,1,12,'Stone',2,8,'Hero',0.25,'beta')";
+      executeBankSql(database, insert);
+      var before = bank.pageItems(71, 0, 0);
+      if ("ordinary".equals(operation)) {
+        require(bank.moveItem(71, 0, 0, 0, 4, 0, 0, 0).fromAfter().equals(before.getFirst()), "same slot");
+      } else {
+        String target = switch (operation) {
+          case "split" -> "BEFORE INSERT ON p8_bank_item WHEN NEW.slot=2";
+          case "move" -> "BEFORE UPDATE OF slot ON p8_bank_item";
+          case "swap" -> "BEFORE INSERT ON p8_bank_item WHEN NEW.slot=0";
+          default -> throw new IllegalArgumentException("unknown internal slot test");
+        };
+        executeBankSql(database, "CREATE TRIGGER skip_item_write " + target + " BEGIN SELECT RAISE(IGNORE); END");
+        requireRefusedMove(database, bank, operation, before);
+      }
+      var split = bank.moveItem(71, 0, 0, 0, 1, 0, 0, 2);
+      require(split.fromAfter().stackCount() == 3 && split.toAfter().stackCount() == 1, "split counts");
+      require(split.toAfter().enhanceLevel() == 3 && "alpha".equals(split.toAfter().optionChoice()), "split gear");
+      var moved = bank.moveItem(71, 0, 0, 2, 1, 0, 0, 3);
+      require(moved.fromAfter() == null && moved.toAfter().id() == split.toAfter().id(),
+          "move must keep row identity");
+      var swapped = bank.moveItem(71, 0, 0, 0, 3, 0, 0, 1);
+      require(swapped.fromAfter().stackCount() == 2 && swapped.fromAfter().grade().equals("Hero"), "other side");
+      require(swapped.toAfter().stackCount() == 3 && swapped.toAfter().grade().equals("Rare"), "source side");
+      require(bank.pageItems(71, 0, 0).size() == 3, "final real slots");
+      System.out.println("BANK_SLOTS split 3+1, same-id move, swapped both original grades, total six units");
+    }
+  }
+
+  private static void requireRefusedMove(Database database, BankService bank, String operation,
+      List<BankService.BankItem> before) throws Exception {
+    String error = null;
+    try {
+      switch (operation) {
+        case "split" -> bank.moveItem(71, 0, 0, 0, 1, 0, 0, 2);
+        case "move" -> bank.moveItem(71, 0, 0, 0, 4, 0, 0, 2);
+        case "swap" -> bank.moveItem(71, 0, 0, 0, 4, 0, 0, 1);
+        default -> throw new IllegalArgumentException("unknown move");
+      }
+    } catch (java.sql.SQLException failure) {
+      error = failure.getMessage();
+    }
+    var stored = bank.pageItems(71, 0, 0);
+    System.out.printf("BANK_SLOT_FAILURE %s refused=%s retained=%s%n", operation, error, before.equals(stored));
+    require(error != null && before.equals(stored), "partial warehouse write escaped the transaction");
+    executeBankSql(database, "DROP TRIGGER skip_item_write");
   }
 
   private static void require(boolean ok, String message) {

@@ -242,111 +242,55 @@ final class BankItemTransfers {
     }
   }
 
-  static MoveResult moveToEmptySlot(
-      Connection connection,
-      BankItem src,
-      int count,
-      long fromOwner,
-      int fromCat,
-      int fromPage,
-      int fromSlot,
-      long toOwner,
-      int toCat,
-      int toPage,
-      int toSlot)
-      throws SQLException {
-    if (count == src.stackCount()) {
-      EconomyTransaction.change(
-          connection,
-          "UPDATE p8_bank_item SET owner_id=?,category=?,page=?,slot=? WHERE id=?",
-          toOwner,
-          toCat,
-          toPage,
-          toSlot,
-          src.id());
-      return new MoveResult(src, null, null, findSlot(connection, toOwner, toCat, toPage, toSlot));
+  record Address(long owner, int category, int page, int slot) {
+    BankItem read(Connection connection) throws SQLException {
+      return findSlot(connection, owner, category, page, slot);
     }
-    EconomyTransaction.change(
-        connection,
-        "UPDATE p8_bank_item SET stack_count=? WHERE id=?",
-        src.stackCount() - count,
-        src.id());
-    EconomyTransaction.change(
-        connection,
-        "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice) "
-            + "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        toOwner,
-        toCat,
-        toPage,
-        toSlot,
-        src.itemRowId(),
-        src.itemId(),
-        count,
-        src.enhanceLevel(),
-        src.grade(),
-        src.durability(),
-        src.optionChoice());
-    return new MoveResult(
-        src,
-        findSlot(connection, fromOwner, fromCat, fromPage, fromSlot),
-        null,
-        findSlot(connection, toOwner, toCat, toPage, toSlot));
+
+    void insert(Connection connection, BankItem item, int count) throws SQLException {
+      String insert = """
+          INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,
+            enhance_level,grade,durability,option_choice) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+          """;
+      requireAffected(EconomyTransaction.change(connection, insert, owner, category, page, slot,
+          item.itemRowId(), item.itemId(), count, item.enhanceLevel(), item.grade(),
+          item.durability(), item.optionChoice()), 1);
+    }
   }
 
-  static MoveResult swapBankSlots(
-      Connection connection,
-      BankItem src,
-      BankItem dst,
-      int count,
-      long fromOwner,
-      int fromCat,
-      int fromPage,
-      int fromSlot,
-      long toOwner,
-      int toCat,
-      int toPage,
-      int toSlot)
-      throws SQLException {
-    // Swap full slots cleanly via temporary slot=-1 (impossible due to CHECK, so
-    // delete+reinsert inside transaction)
-    if (count != src.stackCount()) {
+  static MoveResult moveToEmptySlot(Connection connection, Address from, Address to,
+      BankItem source, int count) throws SQLException {
+    if (count == source.stackCount()) {
+      int moved = EconomyTransaction.change(connection,
+          "UPDATE p8_bank_item SET owner_id=?,category=?,page=?,slot=? WHERE id=?",
+          to.owner(), to.category(), to.page(), to.slot(), source.id());
+      requireAffected(moved, 1);
+      return new MoveResult(source, null, null, to.read(connection));
+    }
+    int left = EconomyTransaction.change(connection,
+        "UPDATE p8_bank_item SET stack_count=? WHERE id=?", source.stackCount() - count, source.id());
+    requireAffected(left, 1);
+    to.insert(connection, source, count);
+    return new MoveResult(source, from.read(connection), null, to.read(connection));
+  }
+
+  static MoveResult swapBankSlots(Connection connection, Address from, Address to,
+      BankItem source, BankItem target, int count) throws SQLException {
+    if (count != source.stackCount()) {
       throw new IllegalArgumentException("Partial swap unsupported");
     }
+    // Slots are unique and must stay in range, so swap both snapshots inside this transaction.
+    int cleared = EconomyTransaction.change(connection,
+        "DELETE FROM p8_bank_item WHERE id IN (?,?)", source.id(), target.id());
+    requireAffected(cleared, 2);
+    to.insert(connection, source, count);
+    from.insert(connection, target, target.stackCount());
+    return new MoveResult(source, from.read(connection), target, to.read(connection));
+  }
 
-    EconomyTransaction.change(
-        connection, "DELETE FROM p8_bank_item WHERE id IN (?,?)", src.id(), dst.id());
-    EconomyTransaction.change(
-        connection,
-        "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        toOwner,
-        toCat,
-        toPage,
-        toSlot,
-        src.itemRowId(),
-        src.itemId(),
-        src.stackCount(),
-        src.enhanceLevel(),
-        src.grade(),
-        src.durability(),
-        src.optionChoice());
-    EconomyTransaction.change(
-        connection,
-        "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        fromOwner,
-        fromCat,
-        fromPage,
-        fromSlot,
-        dst.itemRowId(),
-        dst.itemId(),
-        dst.stackCount(),
-        dst.enhanceLevel(),
-        dst.grade(),
-        dst.durability(),
-        dst.optionChoice());
-    return new MoveResult(
-        src,
-        findSlot(connection, fromOwner, fromCat, fromPage, fromSlot),
-        dst,
-        findSlot(connection, toOwner, toCat, toPage, toSlot));
+  private static void requireAffected(int actual, int expected) throws SQLException {
+    if (actual != expected) {
+      throw new SQLException("Bank item move did not store every row");
+    }
   }
 }

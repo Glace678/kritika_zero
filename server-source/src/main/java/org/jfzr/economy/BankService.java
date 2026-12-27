@@ -106,54 +106,31 @@ public final class BankService {
     if (amount <= 0) {
       throw new IllegalArgumentException("Invalid gold deposit");
     }
-
-    return EconomyTransaction.write(
-        db,
-        connection -> {
-          ensureSchema(connection);
-          long owner = ownerKey(connection, characterId, category);
-          var st = loadOrInit(connection, owner, category);
-          long nextBank = Math.addExact(st.gold(), amount);
-          long nextWallet = EconomyTransaction.gold(connection, characterId, -amount);
-          EconomyTransaction.change(
-              connection,
-              "UPDATE p8_bank_account SET gold=? WHERE owner_id=? AND category=?",
-              nextBank,
-              owner,
-              category);
-          var balances = new GoldTransfer(nextWallet, nextBank);
-          postBankGold(connection, characterId, owner, category, amount, balances, true);
-          return balances;
-        });
+    return moveGold(characterId, category, amount);
   }
 
   public GoldTransfer takeGold(long characterId, int category, long amount) throws Exception {
     if (amount <= 0) {
       throw new IllegalArgumentException("Invalid gold withdrawal");
     }
+    return moveGold(characterId, category, -amount);
+  }
 
-    return EconomyTransaction.write(
-        db,
-        connection -> {
-          ensureSchema(connection);
-          long owner = ownerKey(connection, characterId, category);
-          var st = loadOrInit(connection, owner, category);
-          if (st.gold() < amount) {
-            throw new IllegalArgumentException("Insufficient bank gold");
-          }
-
-          long nextBank = st.gold() - amount;
-          long nextWallet = EconomyTransaction.gold(connection, characterId, amount);
-          EconomyTransaction.change(
-              connection,
-              "UPDATE p8_bank_account SET gold=? WHERE owner_id=? AND category=?",
-              nextBank,
-              owner,
-              category);
-          var balances = new GoldTransfer(nextWallet, nextBank);
-          postBankGold(connection, characterId, owner, category, amount, balances, false);
-          return balances;
-        });
+  private GoldTransfer moveGold(long characterId, int category, long bankDelta) throws Exception {
+    return EconomyTransaction.write(db, connection -> {
+      ensureSchema(connection);
+      long owner = ownerKey(connection, characterId, category);
+      var state = loadOrInit(connection, owner, category);
+      if (bankDelta < 0 && state.gold() < -bankDelta) {
+        throw new IllegalArgumentException("Insufficient bank gold");
+      }
+      long bank = Math.addExact(state.gold(), bankDelta);
+      long wallet = EconomyTransaction.gold(connection, characterId, -bankDelta);
+      BankLedgerRows.storeGold(connection, owner, category, bank);
+      var balances = new GoldTransfer(wallet, bank);
+      postBankGold(connection, characterId, owner, category, Math.abs(bankDelta), balances, bankDelta > 0);
+      return balances;
+    });
   }
 
   private void postBankGold(
@@ -278,64 +255,37 @@ public final class BankService {
       int toPage,
       int toSlot)
       throws Exception {
-    if (fromPage < 0
-        || fromSlot < 0
-        || fromSlot >= SLOTS_PER_PAGE
-        || toPage < 0
-        || toSlot < 0
-        || toSlot >= SLOTS_PER_PAGE
-        || count <= 0) {
+    if (!validBankSlot(fromPage, fromSlot) || !validBankSlot(toPage, toSlot) || count <= 0) {
       throw new IllegalArgumentException("Invalid bank move");
     }
-    return EconomyTransaction.write(
-        db,
-        connection -> {
-          ensureSchema(connection);
-          long fromOwner = ownerKey(connection, characterId, fromCat);
-          long toOwner = ownerKey(connection, characterId, toCat);
-          loadOrInit(connection, fromOwner, fromCat);
-          var toSt = loadOrInit(connection, toOwner, toCat);
-          if ((long) toPage * SLOTS_PER_PAGE + toSlot >= toSt.capacity()) {
-            throw new IllegalArgumentException("Target bank slot locked");
-          }
+    return EconomyTransaction.write(db, connection -> {
+      ensureSchema(connection);
+      long fromOwner = ownerKey(connection, characterId, fromCat);
+      var from = new BankItemTransfers.Address(fromOwner, fromCat, fromPage, fromSlot);
+      long toOwner = ownerKey(connection, characterId, toCat);
+      var to = new BankItemTransfers.Address(toOwner, toCat, toPage, toSlot);
+      loadOrInit(connection, from.owner(), fromCat);
+      var destination = loadOrInit(connection, to.owner(), toCat);
+      if ((long) toPage * SLOTS_PER_PAGE + toSlot >= destination.capacity()) {
+        throw new IllegalArgumentException("Target bank slot locked");
+      }
+      BankItem source = from.read(connection);
+      if (source == null || count > source.stackCount()) {
+        throw new IllegalArgumentException("Source bank item missing");
+      }
+      BankItem target = to.read(connection);
+      if (from.equals(to)) {
+        return new MoveResult(source, source, source, source);
+      }
+      if (target == null) {
+        return moveToEmptySlot(connection, from, to, source, count);
+      }
+      return swapBankSlots(connection, from, to, source, target, count);
+    });
+  }
 
-          BankItem src = findSlot(connection, fromOwner, fromCat, fromPage, fromSlot);
-          if (src == null || count > src.stackCount()) {
-            throw new IllegalArgumentException("Source bank item missing");
-          }
-
-          BankItem dst = findSlot(connection, toOwner, toCat, toPage, toSlot);
-          if (fromCat == toCat && fromPage == toPage && fromSlot == toSlot) {
-            return new MoveResult(src, src, src, src);
-          }
-          if (dst == null) {
-            return moveToEmptySlot(
-                connection,
-                src,
-                count,
-                fromOwner,
-                fromCat,
-                fromPage,
-                fromSlot,
-                toOwner,
-                toCat,
-                toPage,
-                toSlot);
-          }
-          return swapBankSlots(
-              connection,
-              src,
-              dst,
-              count,
-              fromOwner,
-              fromCat,
-              fromPage,
-              fromSlot,
-              toOwner,
-              toCat,
-              toPage,
-              toSlot);
-        });
+  private static boolean validBankSlot(int page, int slot) {
+    return page >= 0 && slot >= 0 && slot < SLOTS_PER_PAGE;
   }
 
   public BankItem removeItem(long characterId, int category, int page, int slot, int count)
@@ -402,12 +352,7 @@ public final class BankService {
 
           long wallet = EconomyTransaction.gold(connection, characterId, -EXPAND_GOLD_COST);
           int nextCap = Math.min(MAX_CAPACITY, st.capacity() + EXPAND_STEP);
-          EconomyTransaction.change(
-              connection,
-              "UPDATE p8_bank_account SET capacity=? WHERE owner_id=? AND category=?",
-              nextCap,
-              owner,
-              category);
+          BankLedgerRows.storeCapacity(connection, owner, category, nextCap);
           if (db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
             var journal = new UnifiedGameLedgerRepository(connection, 0xE060, null);
             journal.consume(characterId, "bank_expansion", "GOLD", 0, EXPAND_GOLD_COST, wallet);
