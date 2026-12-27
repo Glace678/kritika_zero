@@ -15,7 +15,6 @@ import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.FeatureConfig;
 import org.jfzr.feature.InventoryTemplateSender;
 import org.jfzr.protocol.ActorEquipmentStatusSync;
-import org.jfzr.protocol.ActorInventoryNativeCodec;
 import org.jfzr.protocol.InventoryBuilder;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleBusinessFrames;
@@ -165,20 +164,6 @@ final class RoleEquipmentFrames {
     }
   }
 
-  static void sendSkillSlotFrame(
-      GameHandler game, Session clientSession, long sendSkillSlotFrameId) {
-    CharacterDao.Character currentCharacter = game.ctx.characters().findById(sendSkillSlotFrameId);
-    if (currentCharacter != null) {
-      RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(game.ctx);
-      game.ctx.sendPacket(
-          clientSession,
-          roleBusinessFrames.byOpcode(
-              roleBusinessFrames.snapshot(
-                  clientSession.account(), currentCharacter, clientSession.villageEntry()),
-              58553));
-    }
-  }
-
   static void sendInventoryCapacities(GameHandler game, Session clientSession) {
     CharacterDao.Character localCharacter =
         game.ctx.characters().findById((long) clientSession.characterId());
@@ -215,34 +200,6 @@ final class RoleEquipmentFrames {
 
         BackpackSender.sendAll(
             game.ctx, game.features.db(), clientSession, (long) pendingInventoryRestore);
-      }
-    }
-  }
-
-  static void sendTransferSkillLevels(
-      GameHandler game, Session clientSession, CharacterDao.Character character, String classCode) {
-    if (character != null && classCode != null) {
-      List skillIds = game.ctx.classSkills().transferSkillIds(character.id(), classCode);
-      if (skillIds.isEmpty()) {
-        log.info(
-            "[Game]   0x1AA5"
-                + " \u65e0\u8f6c\u804c\u6280\u80fd\u9700\u8981\u901a\u77e5\uff08class={}\uff09",
-            classCode);
-      } else {
-        int sentCount = 0;
-
-        for (String skillId : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (skillIds)) {
-          byte[] skillLevel =
-              ActorInventoryNativeCodec.skillLevel(
-                  skillId, 1, clientSession.playerSerial(), 0, false);
-          StagePresentationFrames.sendCapturedPacket(
-              game, clientSession, new Packet(6821, skillLevel));
-          sentCount++;
-        }
-
-        log.info(
-            "[Game]   ★0x1AA5 转职技能等级通知 {} 条（class={}）：{}",
-            new Object[] {sentCount, classCode, String.join("/", skillIds)});
       }
     }
   }
