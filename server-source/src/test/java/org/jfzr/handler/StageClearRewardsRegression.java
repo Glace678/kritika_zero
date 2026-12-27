@@ -7,11 +7,16 @@ package org.jfzr.handler;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import org.jfzr.balance.StageLedger;
 
 public final class StageClearRewardsRegression {
   private static final byte[] CLEAR = new byte[4];
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && args[0].startsWith("postings-")) {
+      checkPostings(args[0].substring("postings-".length()));
+      return;
+    }
     try (var db = DriverManager.getConnection("jdbc:sqlite::memory:"); var sql = db.createStatement()) {
       sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL)");
       sql.execute("INSERT INTO game_character VALUES (7,100)");
@@ -40,6 +45,76 @@ public final class StageClearRewardsRegression {
     }
     System.out.println("PASS: credit, duplicate, XP rollback, missing receipt and failed license retry;"
         + " each award once");
+  }
+
+  private static void checkPostings(String mode) throws Exception {
+    try (var db = DriverManager.getConnection("jdbc:sqlite::memory:"); var sql = db.createStatement()) {
+      sql.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY,value TEXT)");
+      sql.execute("INSERT INTO gameplay_setting VALUES('progression.max_level','2'),('progression.experience_multiplier','2')");
+      sql.execute("CREATE TABLE character_exp_curve(level INT,required_exp INT)");
+      sql.execute("INSERT INTO character_exp_curve VALUES(1,120),(2,80)");
+      sql.execute("CREATE TABLE awarded(run TEXT PRIMARY KEY)");
+      commitLedger(db, "setup");
+      if (!mode.equals("ordinary")) {
+        checkMissingPosting(db, mode);
+      }
+      commitLedger(db, "reward");
+      long sum = scalar(db, "SELECT sum(amount) FROM p3_stage_posting WHERE run_id='reward'");
+      long gold = scalar(db, "SELECT after_value FROM p3_stage_ledger WHERE run_id='reward' AND asset='GOLD'");
+      long cap = scalar(db, "SELECT cap_delta FROM p3_stage_ledger WHERE run_id='reward' AND asset='XP'");
+      if (!ledgerFrame(db).equals("1/4/8") || gold != 122 || cap != -7 || sum != 0) {
+        throw new AssertionError("Wrong successful per-asset posting, XP cap or final gold");
+      }
+      System.out.println("PASS postings " + mode + " 1/4/8 gold=122 xp-cap=-7 sum=0");
+    }
+  }
+
+  private static void checkMissingPosting(Connection db, String mode) throws Exception {
+    String condition = switch (mode) {
+      case "ledger" -> "p3_stage_ledger WHEN NEW.asset='GOLD'";
+      case "player" -> "p3_stage_posting WHEN NEW.asset='GOLD' AND NEW.account='PLAYER'";
+      case "world" -> "p3_stage_posting WHEN NEW.asset='GOLD' AND NEW.account='WORLD'";
+      default -> throw new IllegalArgumentException(mode);
+    };
+    try (var sql = db.createStatement()) {
+      sql.execute("CREATE TRIGGER skip BEFORE INSERT ON " + condition + " BEGIN SELECT RAISE(IGNORE); END");
+      boolean rejected = false;
+      try {
+        commitLedger(db, "reward");
+      } catch (SQLException failure) {
+        rejected = failure.getMessage().contains("Missing settlement");
+      }
+      String snapshot = ledgerFrame(db);
+      System.out.printf("observation %s rejected=%s receipt/ledger/postings=%s%n", mode, rejected, snapshot);
+      if (!rejected || !snapshot.equals("0/0/0")) {
+        throw new AssertionError("Normal transaction committed an incomplete settlement");
+      }
+      sql.execute("DROP TRIGGER skip");
+    }
+  }
+
+  private static String ledgerFrame(Connection db) throws SQLException {
+    return scalar(db, "SELECT count(*) FROM awarded WHERE run='reward'") + "/"
+        + scalar(db, "SELECT count(*) FROM p3_stage_ledger WHERE run_id='reward'") + "/"
+        + scalar(db, "SELECT count(*) FROM p3_stage_posting WHERE run_id='reward'");
+  }
+
+  private static void commitLedger(Connection db, String run) throws Exception {
+    db.setAutoCommit(false);
+    try (var receipt = db.prepareStatement("INSERT INTO awarded VALUES(?)")) {
+      receipt.setString(1, run);
+      receipt.executeUpdate();
+      var before = new StageLedger.Wallet(100, 20, 30, 195);
+      var after = new StageLedger.Wallet(122, 22, 31, 200);
+      var nativeValue = new StageLedger.Native(3, 9, 5, 12);
+      StageLedger.write(db, 7, run, before, after, nativeValue, 8, 2, 2, 1, 2);
+      db.commit();
+    } catch (Exception failure) {
+      org.jfzr.data.dao.TransactionRollback.connection(db, failure);
+      throw failure;
+    } finally {
+      db.setAutoCommit(true);
+    }
   }
 
   private static void assertMissingXpRollsBack(Connection db) throws Exception {

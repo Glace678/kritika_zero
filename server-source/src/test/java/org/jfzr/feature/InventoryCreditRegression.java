@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryActionDao;
+import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.protocol.InventoryActionCodec;
 
 public final class InventoryCreditRegression {
@@ -25,6 +26,10 @@ public final class InventoryCreditRegression {
   public static void main(String[] args) throws Exception {
     Path root = Files.createDirectory(Path.of(args[0]));
     try (Database db = new Database(root.resolve("inventory.sqlite").toString())) {
+      if (args.length == 2 && args[1].startsWith("expansion-")) {
+        checkExpansion(db, args[1].substring("expansion-".length()));
+        return;
+      }
       seed(db);
       FeatureDb inventory = new FeatureDb(db);
       if (args.length > 1 && args[1].startsWith("consume-")) {
@@ -46,6 +51,104 @@ public final class InventoryCreditRegression {
       checkFreshViewsAndNewlyAvailableSlot(db, inventory);
     }
     System.out.println("PASS actual inventory credit snapshot, stable slots, storage transfer and rollback");
+  }
+
+  private static void seedExpansion(Database db) throws SQLException {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE account(id INTEGER PRIMARY KEY,cash_point INT)");
+      sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INT,level INT)");
+      sql.execute("CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY,"
+          + "paid_expand_level INT,updated_at TEXT)");
+      sql.execute("CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INT,SlotSize INT,CashInventoryNumber INT,src_file TEXT)");
+      sql.execute("CREATE TABLE inventory_expansion_product(expand_level INTEGER PRIMARY KEY,oid_product INT)");
+      sql.execute("CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,discount_price INT,"
+          + "price INT,product_type INT,enabled INT,is_cash_usable INT)");
+      sql.execute("CREATE TABLE inventory_expansion_purchase(character_id INT,expand_level INT,oid_product INT,cash_price INT)");
+      sql.execute("CREATE TABLE inventory_expansion_request(character_id INT,request_key TEXT,expand_level INT,"
+          + "PRIMARY KEY(character_id,request_key))");
+      sql.execute("INSERT INTO account VALUES(7,500),(8,999)");
+      sql.execute("INSERT INTO game_character VALUES(1,7,5)");
+      sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml'),"
+          + "(1001,56,1,'GeneralInfo_CN.xml'),(1002,64,2,'GeneralInfo_CN.xml')");
+      sql.execute("INSERT INTO inventory_expansion_product VALUES(1001,101),(1002,102)");
+      sql.execute("INSERT INTO direct_purchase_product VALUES(101,100,120,5,1,1),(102,0,150,6,1,1)");
+    }
+  }
+
+  private static String purchaseFrame(Database db) throws SQLException {
+    String snapshot = "SELECT cash_point,COALESCE((SELECT paid_expand_level FROM character_inventory_expansion"
+        + " WHERE character_id=1),0),(SELECT COUNT(*) FROM inventory_expansion_purchase),"
+        + "(SELECT COUNT(*) FROM inventory_expansion_request) FROM account WHERE id=7";
+    try (var connection = db.open();
+        var sql = connection.createStatement();
+        var row = sql.executeQuery(snapshot)) {
+      require(row.next(), "fixture account missing");
+      return "%d/%d/%d/%d".formatted(row.getInt(1), row.getInt(2), row.getInt(3), row.getInt(4));
+    }
+  }
+
+  private static void checkExpansion(Database db, String mode) throws Exception {
+    seedExpansion(db);
+    var capacity = new InventoryCapacityDao(db);
+    if (mode.equals("ordinary")) {
+      checkOfferRules(db, capacity);
+    } else {
+      checkIgnoredExpansion(db, capacity, mode);
+    }
+    var accepted = capacity.purchase(1, 7, "first");
+    var repeated = capacity.purchase(1, 7, "first");
+    require(accepted.changed() && accepted.cash() == 400 && accepted.state().slots() == 56
+        && accepted.productType() == 5 && repeated.ok() && !repeated.changed()
+        && repeated.state().equals(accepted.state()) && repeated.cash() == 400, "discount or replay changed");
+    require(purchaseFrame(db).equals("400/1001/1/1"), "retry is not exact-once");
+    var second = capacity.purchase(1, 7, "second");
+    require(second.changed() && second.cash() == 250 && second.state().slots() == 64 && second.productType() == 6,
+        "undiscounted offer");
+    require(capacity.purchase(1, 7, "third").code().equals("MAXIMUM")
+        && purchaseFrame(db).equals("250/1002/2/2"), "maximum or duplicate charge");
+    System.out.println("PASS expansion " + mode + " first=400/1001/1/1 final=" + purchaseFrame(db));
+  }
+
+  private static void checkIgnoredExpansion(Database db, InventoryCapacityDao capacity, String mode)
+      throws Exception {
+    String table = switch (mode) {
+      case "level" -> "character_inventory_expansion";
+      case "sale" -> "inventory_expansion_purchase";
+      case "request" -> "inventory_expansion_request";
+      default -> throw new IllegalArgumentException(mode);
+    };
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TRIGGER skipped BEFORE INSERT ON " + table + " BEGIN SELECT RAISE(IGNORE); END");
+      boolean rejected = false;
+      try {
+        capacity.purchase(1, 7, "first");
+      } catch (IllegalStateException failure) {
+        rejected = failure.getCause() != null && failure.getCause().getMessage().contains("not ");
+      }
+      String frame = purchaseFrame(db);
+      System.out.printf("observation %s rejected=%s wallet/level/sales/requests=%s%n", mode, rejected, frame);
+      require(rejected && frame.equals("500/0/0/0") && capacity.state(1).slots() == 24,
+          "a charge or receipt outlived a missing " + mode);
+      sql.execute("DROP TRIGGER skipped");
+    }
+  }
+
+  private static void checkOfferRules(Database db, InventoryCapacityDao capacity) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      try {
+        capacity.purchase(1, 8, "wrong-owner");
+        throw new AssertionError("wrong owner accepted");
+      } catch (IllegalStateException failure) {
+        require(failure.getCause() instanceof IllegalArgumentException, "wrong owner failure lost");
+      }
+      sql.execute("UPDATE account SET cash_point=50 WHERE id=7");
+      require(capacity.purchase(1, 7, "first").code().equals("NO_CASH"), "insufficient funds");
+      sql.execute("UPDATE account SET cash_point=500 WHERE id=7");
+      sql.execute("UPDATE direct_purchase_product SET enabled=0 WHERE oid_product=101");
+      require(capacity.purchase(1, 7, "first").code().equals("UNAVAILABLE"), "disabled offer");
+      sql.execute("UPDATE direct_purchase_product SET enabled=1 WHERE oid_product=101");
+      require(purchaseFrame(db).equals("500/0/0/0"), "a refusal changed the balance or receipts");
+    }
   }
 
   private static void seed(Database db) throws Exception {
@@ -123,7 +226,8 @@ public final class InventoryCreditRegression {
       setup.execute("CREATE TRIGGER hold_consumption BEFORE " + action + " ON character_inventory "
           + "WHEN OLD.character_id=" + owner + " BEGIN SELECT RAISE(IGNORE); END");
       int reported = inventory.consumeInventory(id, quantity);
-      require(reported == -1 && stacks(db, owner).equals(List.of(3)), "ignored " + action + " reported " + reported);
+      require(reported == -1 && stacks(db, owner).equals(List.of(3)),
+          "ignored " + action + " reported " + reported);
       setup.execute("DROP TRIGGER hold_consumption");
     }
     int expected = 3 - quantity;

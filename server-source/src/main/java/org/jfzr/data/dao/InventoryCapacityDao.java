@@ -7,9 +7,6 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.Statement;
 import org.jfzr.data.Database;
 import org.jfzr.feature.FeatureConfig;
 
@@ -96,21 +93,23 @@ public final class InventoryCapacityDao {
     }
   }
 
-  public InventoryCapacityDao.Purchase purchase(
-      long purchaseId, long inputPurchaseId, String purchaseKey) {
-    if (!(purchaseKey != null && !purchaseKey.isBlank())) {
+  public Purchase purchase(long role, long account, String requestKey) {
+    if (requestKey == null || requestKey.isBlank()) {
       throw new IllegalArgumentException("Expansion request identity is required");
     }
-
-    try (Connection connection = this.db.open();
-        Statement statement = connection.createStatement(); ) {
-      statement.execute("PRAGMA busy_timeout=5000");
-      statement.execute("BEGIN IMMEDIATE");
-
-      return purchaseExpansionInTransaction(
-          connection, statement, purchaseId, inputPurchaseId, purchaseKey);
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Inventory expansion purchase failed", currentFailure);
+    try (var connection = db.open(); var transaction = connection.createStatement()) {
+      transaction.execute("PRAGMA busy_timeout=5000");
+      transaction.execute("BEGIN IMMEDIATE");
+      try {
+        var result = purchaseExpansion(connection, role, account, requestKey);
+        transaction.execute(result.changed() ? "COMMIT" : "ROLLBACK");
+        return result;
+      } catch (Exception failure) {
+        TransactionRollback.statement(transaction, failure);
+        throw failure;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Inventory expansion purchase failed", failure);
     }
   }
 
@@ -123,168 +122,120 @@ public final class InventoryCapacityDao {
 
   public static record State(int wireLevel, int slots) {}
 
-  private static int readExpansionCash(Connection connection, long purchaseId, long inputPurchaseId)
-      throws Exception {
-    int number;
-    try (PreparedStatement findGameCharacter =
-        connection.prepareStatement(
-            "SELECT a.cash_point FROM game_character ch JOIN account a ON a.id=ch.account_id WHERE ch.id=? AND a.id=?")) {
-      findGameCharacter.setLong(1, purchaseId);
-      findGameCharacter.setLong(2, inputPurchaseId);
+  private record Offer(int level, long productId, int price, int type, boolean available) {}
 
-      try (ResultSet rows = findGameCharacter.executeQuery()) {
+  private static int readExpansionCash(Connection connection, long role, long account) throws Exception {
+    String sql = "SELECT a.cash_point FROM game_character ch JOIN account a ON a.id=ch.account_id"
+        + " WHERE ch.id=? AND a.id=?";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, role);
+      query.setLong(2, account);
+      try (var rows = query.executeQuery()) {
         if (!rows.next()) {
           throw new IllegalArgumentException("Expansion account ownership mismatch");
         }
-
-        number = rows.getInt(1);
+        return rows.getInt(1);
       }
     }
-
-    return number;
   }
 
-  private static InventoryCapacityDao.Purchase findExistingExpansionPurchase(
-      Connection connection,
-      Statement statement,
-      long purchaseId,
-      String purchaseKey,
-      InventoryCapacityDao.State currentState,
-      int number)
-      throws Exception {
-    try (PreparedStatement findInventoryExpansionRequest =
-        connection.prepareStatement(
-            "SELECT p.product_type FROM inventory_expansion_request r JOIN inventory_expansion_product e ON e.expand_level=r.expand_level JOIN direct_purchase_product p ON p.oid_product=e.oid_product WHERE r.character_id=? AND r.request_key=?")) {
-      findInventoryExpansionRequest.setLong(1, purchaseId);
-      findInventoryExpansionRequest.setString(2, purchaseKey);
+  private static Integer recordedProduct(Connection connection, long role, String key) throws Exception {
+    String sql = "SELECT p.product_type FROM inventory_expansion_request r"
+        + " JOIN inventory_expansion_product e ON e.expand_level=r.expand_level"
+        + " JOIN direct_purchase_product p ON p.oid_product=e.oid_product"
+        + " WHERE r.character_id=? AND r.request_key=?";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, role);
+      query.setString(2, key);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : null;
+      }
+    }
+  }
 
-      try (ResultSet currentRows = findInventoryExpansionRequest.executeQuery()) {
-        if (currentRows.next()) {
-          InventoryCapacityDao.Purchase currentPurchase =
-              new InventoryCapacityDao.Purchase(
-                  "OK", false, currentState, number, currentRows.getInt(1));
-          statement.execute("ROLLBACK");
-          return currentPurchase;
+  private static Offer nextOffer(Connection connection, int level) throws Exception {
+    String sql = "SELECT e.expand_level,e.oid_product,"
+        + "CASE WHEN p.discount_price>0 THEN p.discount_price ELSE p.price END,"
+        + "p.product_type,p.enabled,p.is_cash_usable FROM inventory_expansion_product e"
+        + " LEFT JOIN direct_purchase_product p ON p.oid_product=e.oid_product"
+        + " WHERE e.expand_level>? ORDER BY e.expand_level LIMIT 1";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setInt(1, level);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return null;
         }
+        boolean available = rows.getObject(3) != null && rows.getInt(5) == 1 && rows.getInt(6) == 1;
+        return new Offer(rows.getInt(1), rows.getLong(2), rows.getInt(3), rows.getInt(4), available);
       }
     }
-    return null;
   }
 
-  private static void chargeAndRecordExpansion(
-      Connection connection,
-      long purchaseId,
-      long inputPurchaseId,
-      String purchaseKey,
-      int currentNumber,
-      long identifier,
-      int localNumber)
+  private static Purchase purchaseExpansion(Connection connection, long role, long account, String key)
       throws Exception {
-    try (PreparedStatement updateAccount =
-        connection.prepareStatement(
-            "UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?")) {
-      updateAccount.setInt(1, localNumber);
-      updateAccount.setLong(2, inputPurchaseId);
-      updateAccount.setInt(3, localNumber);
-      if (updateAccount.executeUpdate() != 1) {
+    int cash = readExpansionCash(connection, role, account);
+    State before = state(connection, role);
+    Integer recorded = recordedProduct(connection, role, key);
+    if (recorded != null) {
+      return new Purchase("OK", false, before, cash, recorded);
+    }
+    var offer = nextOffer(connection, before.wireLevel());
+    if (offer == null) {
+      return new Purchase("MAXIMUM", false, before, cash, 0);
+    }
+    if (!offer.available()) {
+      return new Purchase("UNAVAILABLE", false, before, cash, 0);
+    }
+    if (cash < offer.price()) {
+      return new Purchase("NO_CASH", false, before, cash, offer.type());
+    }
+    payAndUnlock(connection, role, account, offer);
+    writePurchaseReceipts(connection, role, key, offer);
+    return new Purchase("OK", true, state(connection, role), cash - offer.price(), offer.type());
+  }
+
+  private static void payAndUnlock(Connection connection, long role, long account, Offer offer) throws Exception {
+    String debit = "UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?";
+    try (var charge = connection.prepareStatement(debit)) {
+      charge.setInt(1, offer.price());
+      charge.setLong(2, account);
+      charge.setInt(3, offer.price());
+      if (charge.executeUpdate() != 1) {
         throw new IllegalStateException("Expansion cash changed during purchase");
       }
     }
-
-    try (PreparedStatement insertCharacterInventoryExpansion =
-        connection.prepareStatement(
-            "INSERT INTO character_inventory_expansion(character_id,paid_expand_level) VALUES(?,?) ON CONFLICT(character_id) DO UPDATE SET paid_expand_level=MAX(paid_expand_level,excluded.paid_expand_level),updated_at=CURRENT_TIMESTAMP")) {
-      insertCharacterInventoryExpansion.setLong(1, purchaseId);
-      insertCharacterInventoryExpansion.setInt(2, currentNumber);
-      insertCharacterInventoryExpansion.executeUpdate();
-    }
-
-    try (PreparedStatement insertInventoryExpansionPurchase =
-        connection.prepareStatement(
-            "INSERT INTO inventory_expansion_purchase(character_id,expand_level,oid_product,cash_price) VALUES(?,?,?,?)")) {
-      insertInventoryExpansionPurchase.setLong(1, purchaseId);
-      insertInventoryExpansionPurchase.setInt(2, currentNumber);
-      insertInventoryExpansionPurchase.setLong(3, identifier);
-      insertInventoryExpansionPurchase.setInt(4, localNumber);
-      insertInventoryExpansionPurchase.executeUpdate();
-    }
-
-    try (PreparedStatement insertInventoryExpansionRequest =
-        connection.prepareStatement("INSERT INTO inventory_expansion_request VALUES(?,?,?)")) {
-      insertInventoryExpansionRequest.setLong(1, purchaseId);
-      insertInventoryExpansionRequest.setString(2, purchaseKey);
-      insertInventoryExpansionRequest.setInt(3, currentNumber);
-      insertInventoryExpansionRequest.executeUpdate();
+    String grant = "INSERT INTO character_inventory_expansion(character_id,paid_expand_level) VALUES(?,?)"
+        + " ON CONFLICT(character_id) DO UPDATE SET paid_expand_level="
+        + "MAX(paid_expand_level,excluded.paid_expand_level),updated_at=CURRENT_TIMESTAMP";
+    try (var expansion = connection.prepareStatement(grant)) {
+      expansion.setLong(1, role);
+      expansion.setInt(2, offer.level());
+      if (expansion.executeUpdate() != 1) {
+        throw new IllegalStateException("Inventory expansion level was not saved");
+      }
     }
   }
 
-  private static InventoryCapacityDao.Purchase purchaseExpansionInTransaction(
-      Connection connection,
-      Statement statement,
-      long purchaseId,
-      long inputPurchaseId,
-      String purchaseKey)
+  private static void writePurchaseReceipts(Connection connection, long role, String key, Offer offer)
       throws Exception {
-    try {
-      int number = readExpansionCash(connection, purchaseId, inputPurchaseId);
-      InventoryCapacityDao.State currentState = state(connection, purchaseId);
-
-      InventoryCapacityDao.Purchase currentPurchase =
-          findExistingExpansionPurchase(
-              connection, statement, purchaseId, purchaseKey, currentState, number);
-      if (currentPurchase != null) {
-        return currentPurchase;
+    String sale = "INSERT INTO inventory_expansion_purchase(character_id,expand_level,oid_product,cash_price)"
+        + " VALUES(?,?,?,?)";
+    try (var entry = connection.prepareStatement(sale)) {
+      entry.setLong(1, role);
+      entry.setInt(2, offer.level());
+      entry.setLong(3, offer.productId());
+      entry.setInt(4, offer.price());
+      if (entry.executeUpdate() != 1) {
+        throw new IllegalStateException("Inventory expansion purchase was not recorded");
       }
-
-      int currentNumber;
-      int localNumber;
-      int number2;
-      long identifier;
-      try (PreparedStatement findInventoryExpansionProduct =
-          connection.prepareStatement(
-              "SELECT e.expand_level,e.oid_product,CASE WHEN p.discount_price>0 THEN p.discount_price ELSE p.price END,p.product_type,p.enabled,p.is_cash_usable FROM inventory_expansion_product e LEFT JOIN direct_purchase_product p ON p.oid_product=e.oid_product WHERE e.expand_level>? ORDER BY e.expand_level LIMIT 1")) {
-        findInventoryExpansionProduct.setInt(1, currentState.wireLevel());
-
-        try (ResultSet localRows = findInventoryExpansionProduct.executeQuery()) {
-          if (!localRows.next()) {
-            statement.execute("ROLLBACK");
-            return new InventoryCapacityDao.Purchase("MAXIMUM", false, currentState, number, 0);
-          }
-
-          if (localRows.getObject(3) == null
-              || localRows.getInt(5) != 1
-              || localRows.getInt(6) != 1) {
-            statement.execute("ROLLBACK");
-            return new InventoryCapacityDao.Purchase("UNAVAILABLE", false, currentState, number, 0);
-          }
-
-          currentNumber = localRows.getInt(1);
-          identifier = localRows.getLong(2);
-          localNumber = localRows.getInt(3);
-          number2 = localRows.getInt(4);
-        }
+    }
+    try (var request = connection.prepareStatement("INSERT INTO inventory_expansion_request VALUES(?,?,?)")) {
+      request.setLong(1, role);
+      request.setString(2, key);
+      request.setInt(3, offer.level());
+      if (request.executeUpdate() != 1) {
+        throw new IllegalStateException("Inventory expansion request was not recorded");
       }
-
-      if (number < localNumber) {
-        statement.execute("ROLLBACK");
-        return new InventoryCapacityDao.Purchase("NO_CASH", false, currentState, number, number2);
-      } else {
-        chargeAndRecordExpansion(
-            connection,
-            purchaseId,
-            inputPurchaseId,
-            purchaseKey,
-            currentNumber,
-            identifier,
-            localNumber);
-        InventoryCapacityDao.State localState = state(connection, purchaseId);
-        statement.execute("COMMIT");
-        return new InventoryCapacityDao.Purchase(
-            "OK", true, localState, number - localNumber, number2);
-      }
-    } catch (Exception failure) {
-      statement.execute("ROLLBACK");
-      throw failure;
     }
   }
 }

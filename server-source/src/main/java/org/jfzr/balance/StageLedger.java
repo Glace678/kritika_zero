@@ -9,7 +9,6 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.sql.Connection;
 import java.sql.SQLException;
-import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.launcher.ExperiencePolicy;
 
 /** Sole owner of the per-claim audit. Call only within the caller's BEGIN IMMEDIATE. */
@@ -95,6 +94,27 @@ public final class StageLedger {
       long soloBound,
       long soloBridge)
       throws Exception {
+    createTables(connection);
+    int launch = ExperiencePolicy.get(connection);
+    writeExperience(connection, role, run, before, after, nativeValue, launch,
+        experienceCeiling(connection), soloBridge);
+    row(
+        connection,
+        role,
+        run,
+        "GOLD",
+        before.gold,
+        nativeValue.gold,
+        nativeValue.netGold - nativeValue.gold,
+        cardGold,
+        soloGold,
+        0,
+        after.gold);
+    row(connection, role, run, "CASH", before.cash, 0, 0, 0, soloCash, 0, after.cash);
+    row(connection, role, run, "BOUND", before.bound, 0, 0, 0, soloBound, 0, after.bound);
+  }
+
+  private static void createTables(Connection connection) throws SQLException {
     try (var statement = connection.createStatement()) {
       statement.execute(
           """
@@ -109,8 +129,9 @@ public final class StageLedger {
         account TEXT NOT NULL CHECK(account IN ('PLAYER','WORLD')),amount INTEGER NOT NULL,
         PRIMARY KEY(character_id,run_id,asset,account))""");
     }
-    int launch = ExperiencePolicy.get(connection);
-    long ceiling;
+  }
+
+  private static long experienceCeiling(Connection connection) throws SQLException {
     try (var currentStatement = connection.createStatement();
         var rows =
             currentStatement.executeQuery(
@@ -120,8 +141,12 @@ public final class StageLedger {
       if (!rows.next() || rows.getObject(1) == null) {
         throw new SQLException("Missing XP ceiling");
       }
-      ceiling = rows.getLong(1);
+      return rows.getLong(1);
     }
+  }
+
+  private static void writeExperience(Connection connection, long role, String run, Wallet before, Wallet after,
+      Native nativeValue, int launch, long ceiling, long soloBridge) throws SQLException {
     long full =
         Math.addExact(
             before.xp, Math.addExact(Math.multiplyExact(nativeValue.netXp, launch), soloBridge));
@@ -137,20 +162,6 @@ public final class StageLedger {
         soloBridge,
         -Math.max(0L, full - ceiling),
         after.xp);
-    row(
-        connection,
-        role,
-        run,
-        "GOLD",
-        before.gold,
-        nativeValue.gold,
-        nativeValue.netGold - nativeValue.gold,
-        cardGold,
-        soloGold,
-        0,
-        after.gold);
-    row(connection, role, run, "CASH", before.cash, 0, 0, 0, soloCash, 0, after.cash);
-    row(connection, role, run, "BOUND", before.bound, 0, 0, 0, soloBound, 0, after.bound);
   }
 
   private static void row(
@@ -173,32 +184,38 @@ public final class StageLedger {
       throw new SQLException("Unbalanced settlement for " + asset);
     }
 
-    try (var insertP =
+    try (var entry =
         connection.prepareStatement("INSERT INTO p3_stage_ledger VALUES(?,?,?,?,?,?,?,?,?,?)")) {
-      insertP.setLong(1, role);
-      insertP.setString(2, run);
-      insertP.setString(3, asset);
-      insertP.setLong(4, before);
-      insertP.setLong(5, base);
-      insertP.setLong(6, rate);
-      insertP.setLong(7, card);
-      insertP.setLong(8, solo);
-      insertP.setLong(9, cap);
-      insertP.setLong(10, actual);
-      insertP.executeUpdate();
+      entry.setLong(1, role);
+      entry.setString(2, run);
+      entry.setString(3, asset);
+      entry.setLong(4, before);
+      entry.setLong(5, base);
+      entry.setLong(6, rate);
+      entry.setLong(7, card);
+      entry.setLong(8, solo);
+      entry.setLong(9, cap);
+      entry.setLong(10, actual);
+      if (entry.executeUpdate() != 1) {
+        throw new SQLException("Missing settlement ledger row: " + asset);
+      }
     }
     long delta = Math.subtractExact(actual, before);
-    try (var currentInsertP =
-        connection.prepareStatement("INSERT INTO p3_stage_posting VALUES(?,?,?,?,?)")) {
-      currentInsertP.setLong(1, role);
-      currentInsertP.setString(2, run);
-      currentInsertP.setString(3, asset);
-      currentInsertP.setString(4, "PLAYER");
-      currentInsertP.setLong(5, delta);
-      currentInsertP.executeUpdate();
-      currentInsertP.setString(4, "WORLD");
-      currentInsertP.setLong(5, Math.negateExact(delta));
-      currentInsertP.executeUpdate();
+    try (var posting = connection.prepareStatement("INSERT INTO p3_stage_posting VALUES(?,?,?,?,?)")) {
+      posting.setLong(1, role);
+      posting.setString(2, run);
+      posting.setString(3, asset);
+      post(posting, asset, "PLAYER", delta);
+      post(posting, asset, "WORLD", Math.negateExact(delta));
+    }
+  }
+
+  private static void post(java.sql.PreparedStatement posting, String asset, String account, long amount)
+      throws SQLException {
+    posting.setString(4, account);
+    posting.setLong(5, amount);
+    if (posting.executeUpdate() != 1) {
+      throw new SQLException("Missing settlement posting: " + asset + "/" + account);
     }
   }
 }
