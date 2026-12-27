@@ -15,6 +15,10 @@ public final class StageCatalogColdWitness {
   private StageCatalogColdWitness() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && "--registration".equals(args[0])) {
+      describeRegistration(Path.of(args[1]));
+      return;
+    }
     System.setProperty("jfzr.stageListDb", args[1]);
     var allocator = args.length == 4 && args[3].equals("--allocations")
         ? java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.ThreadMXBean.class)
@@ -37,6 +41,22 @@ public final class StageCatalogColdWitness {
     projections(folder, view);
     inspectEmptyWaves(view.catalog());
     System.out.println("Stage catalog projection completed");
+  }
+
+  private static void describeRegistration(Path root) {
+    var catalog = UniversalStageCatalog.load(root, null);
+    String id = "SharedFixture";
+    if (catalog.ambiguousIds().contains(id)) {
+      try {
+        catalog.stage(id);
+      } catch (IllegalArgumentException expected) {
+        System.out.println("AMBIGUOUS " + catalog.records().size());
+        return;
+      }
+      throw new AssertionError("An unresolved ID returned a stage");
+    }
+    var selected = catalog.stage(id);
+    System.out.println("SELECTED " + selected.source() + " " + selected.level());
   }
 
   private static void inspectEmptyWaves(UniversalStageCatalog catalog) {

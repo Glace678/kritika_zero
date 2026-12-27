@@ -164,6 +164,21 @@ public final class UniversalStageCatalog {
       if (!"StageList".equals(container.tag)) {
         throw new IllegalArgumentException("Invalid StageList registration document");
       }
+      var byPath = ambiguousByPath();
+      var selected = new LinkedHashMap<String, StageGraph>();
+      var conflicts = new LinkedHashSet<String>();
+      for (var item : StageXml.children(container, "item")) {
+        if ("resource".equals(item.type)) {
+          String path = item.value.replace('\\', '/').toLowerCase(Locale.ROOT);
+          selectRegistered(byPath.getOrDefault(path, List.of()), selected, conflicts);
+        }
+      }
+      conflicts.forEach(selected::remove);
+      unique.putAll(selected);
+      ambiguous.removeAll(selected.keySet());
+    }
+
+    private Map<String, List<StageGraph>> ambiguousByPath() {
       var byPath = new LinkedHashMap<String, List<StageGraph>>();
       for (var stage : records) {
         if (ambiguous.contains(stage.id())) {
@@ -171,15 +186,18 @@ public final class UniversalStageCatalog {
           byPath.computeIfAbsent(resource, key -> new ArrayList<>()).add(stage);
         }
       }
-      for (var item : StageXml.children(container, "item")) {
-        if ("resource".equals(item.type)) {
-          String key = item.value.replace('\\', '/').toLowerCase(Locale.ROOT);
-          for (var stage : byPath.getOrDefault(key, List.of())) {
-            unique.put(stage.id(), stage);
-          }
+      return byPath;
+    }
+
+    private static void selectRegistered(
+        List<StageGraph> records, Map<String, StageGraph> selected, Set<String> conflicts) {
+      for (var stage : records) {
+        var earlier = selected.putIfAbsent(stage.id(), stage);
+        // Repeating a registry path refers to the same record; two definitions remain ambiguous.
+        if (earlier != null && earlier != stage) {
+          conflicts.add(stage.id());
         }
       }
-      ambiguous.removeAll(unique.keySet());
     }
 
     void add(StageGraph graph) {
