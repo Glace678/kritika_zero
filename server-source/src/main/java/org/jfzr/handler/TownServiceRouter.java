@@ -63,8 +63,8 @@ final class TownServiceRouter {
   }
 
   static void notePosition(GameHandler game, Session clientSession, Packet packet) {
-    if (!clientSession.villageEntry()
-        && org.jfzr.protocol.LootPositionCodec.supports(packet.opcode())) {
+    boolean positionSupported = org.jfzr.protocol.LootPositionCodec.supports(packet.opcode());
+    if (!clientSession.villageEntry() && positionSupported) {
       var accepted = clientSession.stageRoom().combat().observeMotion(clientSession, packet);
       if (accepted != null) {
         clientSession.stageRoom().waves().onValidatedPosition(
@@ -72,7 +72,7 @@ final class TownServiceRouter {
       }
     }
     VillageReturnSync.notePosition(clientSession, packet);
-    if (game.villagePositions != null && org.jfzr.protocol.LootPositionCodec.supports(packet.opcode())) {
+    if (game.villagePositions != null && positionSupported) {
       game.villagePositions.changed(clientSession);
     }
     if (game.aoi != null) {
@@ -138,7 +138,7 @@ final class TownServiceRouter {
   }
 
   static void resetDungeonStateOnReturnVillage(GameHandler game, Session clientSession) {
-    String text = clientSession == null ? null : clientSession.currentStage();
+    String previousStage = clientSession.currentStage();
     clientSession.leaveStageRoom();
     clientSession.clearWaveAckCounts();
     clientSession.pendingSectorTail(null);
@@ -149,7 +149,7 @@ final class TownServiceRouter {
     clientSession.combatBossSector(false);
     clientSession.sectorResetStage(null);
     clientSession.clearedSectors().clear();
-    log.info("[Game]   ★返回城镇 ⇒ 已重置副本状态（原 stage={}；当前按【全部副本】处理，特定副本豁免待补充）", text);
+    log.info("[Game]   ★返回城镇 ⇒ 已重置副本状态（原 stage={}；当前按【全部副本】处理，特定副本豁免待补充）", previousStage);
   }
 
   static void onReturnVillage(GameHandler game, Session clientSession, Packet packet) {
@@ -313,47 +313,54 @@ final class TownServiceRouter {
         new Packet(32185, MiscProtocolCodec.encode(32185, Map.of("PlayerList", List.of()))));
   }
 
+  private static boolean isVisibleOtherPlayer(Session viewer, Session other) {
+    return other != viewer
+        && other.channel().isActive()
+        && other.identityFrameSent()
+        && other.characterId() > 0
+        && (other.stageRoom() == viewer.stageRoom()
+            || other.villageEntry() && viewer.villageEntry())
+        && Objects.equals(other.currentStage(), viewer.currentStage())
+        && Objects.equals(other.combatSector(), viewer.combatSector());
+  }
+
   static void sendActualOtherPlayers(GameHandler game, Session clientSession) {
     RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(game.ctx);
-    ArrayList entries = new ArrayList();
+    List<Map<String, Object>> entries = new ArrayList<>();
 
     for (Session currentClientSession :
         game.aoi == null
             ? game.ctx.sessions().byStage(Stage.GAME)
             : game.aoi.candidates(clientSession, game.ctx.sessions())) {
-      if (currentClientSession != clientSession
-          && currentClientSession.channel().isActive()
-          && currentClientSession.identityFrameSent()
-          && currentClientSession.characterId() > 0
-          && (currentClientSession.stageRoom() == clientSession.stageRoom()
-              || currentClientSession.villageEntry() && clientSession.villageEntry())
-          && Objects.equals(currentClientSession.currentStage(), clientSession.currentStage())
-          && Objects.equals(currentClientSession.combatSector(), clientSession.combatSector())) {
-        RoleBusinessFrames.Scene scene = currentClientSession.sceneIdentity();
-        float[] floatArray = currentClientSession.scenePosition();
-        float[] currentFloatArray = currentClientSession.sceneDirection();
-        if (scene != null
-            && floatArray != null
-            && currentFloatArray != null
-            && scene.actorSerial() == currentClientSession.playerSerial()) {
-          CharacterDao.Character currentCharacter =
-              game.ctx.characters().findById((long) currentClientSession.characterId());
-          if (currentCharacter != null) {
-            RoleBusinessFrames.Scene currentScene = sceneAt(scene, floatArray, currentFloatArray);
-            game.ctx.sendPacket(
-                clientSession,
-                roleBusinessFrames.otherPlayer(
-                    roleBusinessFrames.snapshot(
-                        currentClientSession.account(),
-                        currentCharacter,
-                        currentClientSession.villageEntry()),
-                    currentScene));
-            entries.add(VillagePositionStream.entry(scene.actorSerial(), floatArray, currentFloatArray));
-            subscribePosition(game, clientSession, currentClientSession, scene, floatArray,
-                currentFloatArray);
-          }
-        }
+      if (!isVisibleOtherPlayer(clientSession, currentClientSession)) {
+        continue;
       }
+      RoleBusinessFrames.Scene scene = currentClientSession.sceneIdentity();
+      float[] floatArray = currentClientSession.scenePosition();
+      float[] currentFloatArray = currentClientSession.sceneDirection();
+      if (scene == null
+          || floatArray == null
+          || currentFloatArray == null
+          || scene.actorSerial() != currentClientSession.playerSerial()) {
+        continue;
+      }
+      CharacterDao.Character currentCharacter =
+          game.ctx.characters().findById((long) currentClientSession.characterId());
+      if (currentCharacter == null) {
+        continue;
+      }
+      RoleBusinessFrames.Scene currentScene = sceneAt(scene, floatArray, currentFloatArray);
+      game.ctx.sendPacket(
+          clientSession,
+          roleBusinessFrames.otherPlayer(
+              roleBusinessFrames.snapshot(
+                  currentClientSession.account(),
+                  currentCharacter,
+                  currentClientSession.villageEntry()),
+              currentScene));
+      entries.add(VillagePositionStream.entry(scene.actorSerial(), floatArray, currentFloatArray));
+      subscribePosition(game, clientSession, currentClientSession, scene, floatArray,
+          currentFloatArray);
     }
 
     if (!entries.isEmpty()) {
