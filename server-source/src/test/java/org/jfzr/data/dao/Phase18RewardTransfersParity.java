@@ -105,6 +105,63 @@ public final class Phase18RewardTransfersParity {
     check(cards.claim(22, "run", 0).code().equals("NOT_PREPARED"), "must not borrow a run");
   }
 
+  public static void cardWrite(Database db, StageSettlementDao cards, String mode) throws Exception {
+    if (mode == null) {
+      return;
+    }
+    String row = " WHERE character_id=1 AND run_id='run_cat_xml' AND card_index=0 AND reward_index=0";
+    sql(db, "CREATE TABLE equipment_instance_status(instance_id,kind,status_key,value,source,"
+            + "PRIMARY KEY(instance_id,kind,status_key))",
+        "UPDATE stage_settlement_reward SET grade='HIGH'" + row,
+        "INSERT INTO stage_settlement_reward_status VALUES(1,'run_cat_xml',0,0,'owned-bonus',2.5)");
+    String target = switch (mode) {
+      case "grade" -> "UPDATE OF grade ON character_inventory";
+      case "status" -> "INSERT ON equipment_instance_status";
+      case "link", "primary" -> "UPDATE OF inventory_id ON stage_settlement_reward";
+      default -> throw new IllegalArgumentException(mode);
+    };
+    String fault = mode.equals("primary") ? "ROLLBACK,'owned storage failure'" : "IGNORE";
+    String trigger = "CREATE TRIGGER refused_card_write BEFORE " + target;
+    sql(db, trigger + " BEGIN SELECT RAISE(" + fault + "); END");
+    boolean rejected = false;
+    try {
+      cards.claim(1, "run_cat_xml", 0);
+    } catch (IllegalStateException failure) {
+      var cause = failure.getCause();
+      String reason = mode.equals("primary") ? "owned storage failure" : "Missing settlement";
+      rejected = cause != null && cause.getMessage().contains(reason);
+      if (mode.equals("primary") && rejected) {
+        check(cause.getSuppressed().length == 1, "rollback diagnostic did not retain the secondary error");
+      }
+    }
+    String snapshot = cardStoreFrame(db, row);
+    System.out.printf("CARD_FAULT %s rejected=%s choice/items/status/link=%s%n", mode, rejected, snapshot);
+    check(rejected && snapshot.equals("-1/0/0/0"),
+        "ordinary claim committed a partial item or hid its cause");
+    sql(db, "DROP TRIGGER refused_card_write");
+    var granted = cards.claim(1, "run_cat_xml", 0);
+    var repeated = cards.claim(1, "run_cat_xml", 0);
+    check(granted.ok() && repeated.ok() && cardStoreFrame(db, row).equals("0/1/1/1"),
+        "not exactly one item");
+    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND grade='HIGH'") == 1,
+        "restored item grade");
+    check(scalar(db, "SELECT count(*) FROM equipment_instance_status s JOIN character_inventory i"
+        + " ON s.instance_id=i.id WHERE i.character_id=1 AND s.status_key='owned-bonus' AND value=2.5") == 1,
+        "committed card points at the wrong instance status");
+    System.out.println("CARD_RETRY " + mode + " 0/1/1/1 grade=HIGH stat=2.5");
+  }
+
+  private static String cardStoreFrame(Database db, String row) throws Exception {
+    long card = scalar(db, "SELECT COALESCE(chosen_index,-1) FROM stage_settlement_run"
+        + " WHERE character_id=1 AND run_id='run_cat_xml'");
+    long items = scalar(db,
+        "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=1");
+    long stats = scalar(db, "SELECT COUNT(*) FROM equipment_instance_status");
+    long links = scalar(db, "SELECT COUNT(*) FROM stage_settlement_reward" + row
+        + " AND inventory_id IN (SELECT id FROM character_inventory WHERE character_id=1)");
+    return "%d/%d/%d/%d".formatted(card, items, stats, links);
+  }
+
   private static void cardInstanceMetadata(Database db) throws Exception {
     sql(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id,slot_index,tab,item_row_id,"
             + "item_id,stack_count,equipped,option_choice,grade,durability,enhance_level)",

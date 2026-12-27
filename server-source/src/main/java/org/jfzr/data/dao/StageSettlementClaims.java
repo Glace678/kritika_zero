@@ -5,11 +5,11 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map.Entry;
 import org.jfzr.balance.StageLedger;
 import org.jfzr.economy.zenith.StageGoldJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
@@ -25,7 +25,7 @@ final class StageSettlementClaims {
       try {
         return settleCardClaim(owner, connection, statement, claimId, claimKey, claimIndex);
       } catch (Exception failure) {
-        statement.execute("ROLLBACK");
+        TransactionRollback.statement(statement, failure);
         throw failure;
       }
 
@@ -101,136 +101,102 @@ final class StageSettlementClaims {
           "NOT_PREPARED", false, null, List.of(), currentGold, currentGold);
     }
 
-    if (claimIndex >= 0 && claimIndex < currentRun.cards().size()) {
-      if (currentRun.chosenIndex() != null) {
-        statement.execute("COMMIT");
-        return new StageSettlementDao.Claim(
-            currentRun.chosenIndex() == claimIndex ? "OK" : "ALREADY_CHOSEN",
-            currentRun.chosenIndex() == claimIndex,
-            currentRun,
-            List.of(),
-            currentGold,
-            currentGold);
-      }
-
-      ArrayList entries = new ArrayList();
-      long identifier = 0L;
-      StageSettlementDao.Card currentCard = currentRun.cards().get(claimIndex);
-
-      try {
-        identifier =
-            applyCardRewards(owner, connection, claimId, claimKey, claimIndex, currentCard, entries);
-      } catch (RewardInventory.Full full) {
-        statement.execute("ROLLBACK");
-        return new StageSettlementDao.Claim(
-            "INVENTORY_FULL", false, currentRun, List.of(), currentGold, currentGold);
-      }
-
-      return finishCardClaim(owner,
-          connection,
-          statement,
-          claimId,
-          claimKey,
-          claimIndex,
-          currentRun,
-          currentGold,
-          entries,
-          identifier);
+    if (claimIndex < 0 || claimIndex >= currentRun.cards().size()) {
+      statement.execute("ROLLBACK");
+      return new StageSettlementDao.Claim(
+          "INVALID_INDEX", false, currentRun, List.of(), currentGold, currentGold);
+    }
+    if (currentRun.chosenIndex() != null) {
+      statement.execute("COMMIT");
+      boolean sameCard = currentRun.chosenIndex() == claimIndex;
+      return new StageSettlementDao.Claim(
+          sameCard ? "OK" : "ALREADY_CHOSEN", sameCard, currentRun, List.of(), currentGold, currentGold);
     }
 
-    statement.execute("ROLLBACK");
-    return new StageSettlementDao.Claim(
-        "INVALID_INDEX", false, currentRun, List.of(), currentGold, currentGold);
+    var entries = new ArrayList<FeatureDb.InventoryChange>();
+    long cardGold;
+    try {
+      var card = currentRun.cards().get(claimIndex);
+      cardGold = applyCardRewards(owner, connection, claimId, claimKey, claimIndex, card, entries);
+    } catch (RewardInventory.Full full) {
+      statement.execute("ROLLBACK");
+      return new StageSettlementDao.Claim(
+          "INVENTORY_FULL", false, currentRun, List.of(), currentGold, currentGold);
+    }
+    return finishCardClaim(
+        owner, connection, statement, claimId, claimKey, claimIndex,
+        currentRun, currentGold, entries, cardGold);
   }
 
-  static long applyCardRewards(StageSettlementDao owner,
-      Connection connection,
-      long claimId,
-      String claimKey,
-      int claimIndex,
-      StageSettlementDao.Card currentCard,
-      List entries)
-      throws Exception {
-    long identifier = 0L;
-    for (int currentIndex = 0; currentIndex < currentCard.rewards().size(); currentIndex++) {
-      StageSettlementDao.Reward currentReward = currentCard.rewards().get(currentIndex);
-      if (currentReward.kind().equals("GOLD")) {
-        identifier = Math.addExact(identifier, currentReward.gold());
-      } else if (!currentReward.kind().equals("NONE")) {
-        // Older saves may already contain an item card with a sampled quantity of zero.
-        if ("ITEM".equals(currentReward.kind()) && currentReward.count() == 0) {
-          continue;
-        }
-
-        List currentEntries =
-            RewardInventory.give(
-                connection, claimId, currentReward.itemId(), currentReward.count());
-        entries.addAll(currentEntries);
-
-        applyCardRewardMetadata(connection, claimId, currentReward, currentEntries);
-
-        markCardRewardItem(connection, claimId, claimKey, claimIndex, currentIndex, currentEntries);
+  static long applyCardRewards(StageSettlementDao owner, Connection db, long role, String run,
+      int selected, StageSettlementDao.Card card, List<FeatureDb.InventoryChange> entries) throws Exception {
+    long gold = 0;
+    for (int index = 0; index < card.rewards().size(); index++) {
+      var reward = card.rewards().get(index);
+      if (reward.kind().equals("GOLD")) {
+        gold = Math.addExact(gold, reward.gold());
+        continue;
       }
+      // Old saved boards can contain an item card with a sampled quantity of zero.
+      if (reward.kind().equals("NONE") || (reward.kind().equals("ITEM") && reward.count() == 0)) {
+        continue;
+      }
+      var items = RewardInventory.give(db, role, reward.itemId(), reward.count());
+      entries.addAll(items);
+      for (var item : items) {
+        applyRewardMetadata(db, role, item.item().id(), reward);
+      }
+      markCardRewardItem(db, role, run, selected, index, items.getFirst().item().id());
     }
     if (owner.db.solo().enabled()) {
-      entries.addAll(
-          RewardInventory.give(connection, claimId, org.jfzr.balance.EnhanceService.MATERIAL, 2));
+      entries.addAll(RewardInventory.give(db, role, org.jfzr.balance.EnhanceService.MATERIAL, 2));
     }
-
-    return identifier;
+    return gold;
   }
 
-  static void applyCardRewardMetadata(
-      Connection connection,
-      long claimId,
-      StageSettlementDao.Reward currentReward,
-      List currentEntries)
-      throws Exception {
-    for (FeatureDb.InventoryChange inventoryChange :
-        (java.lang.Iterable<FeatureDb.InventoryChange>) (java.lang.Iterable<?>) (currentEntries)) {
-      if (!currentReward.grade().isBlank()) {
-        try (PreparedStatement updateCharacterInventory =
-            connection.prepareStatement(
-                "UPDATE character_inventory SET grade=? WHERE id=? AND character_id=?")) {
-          updateCharacterInventory.setString(1, currentReward.grade());
-          updateCharacterInventory.setLong(2, inventoryChange.item().id());
-          updateCharacterInventory.setLong(3, claimId);
-          updateCharacterInventory.executeUpdate();
-        }
+  private static void applyRewardMetadata(
+      Connection db, long role, long item, StageSettlementDao.Reward reward) throws SQLException {
+    if (!reward.grade().isBlank()) {
+      String sql = "UPDATE character_inventory SET grade=? WHERE id=? AND character_id=?";
+      try (var grade = db.prepareStatement(sql)) {
+        grade.setString(1, reward.grade());
+        grade.setLong(2, item);
+        grade.setLong(3, role);
+        requireWrite(grade, "item grade");
       }
-
-      for (Entry entry : currentReward.statuses().entrySet()) {
-        try (PreparedStatement insertEquipmentInstanceStatus =
-            connection.prepareStatement(
-                ("INSERT OR REPLACE INTO equipment_instance_status(instance_id,kind,statu"
-                    + "s_key,value,source) VALUES(?,'STATUS',?,?,'stage-settlement')"))) {
-          insertEquipmentInstanceStatus.setLong(1, inventoryChange.item().id());
-          insertEquipmentInstanceStatus.setString(2, (String) entry.getKey());
-          insertEquipmentInstanceStatus.setDouble(3, (Double) entry.getValue());
-          insertEquipmentInstanceStatus.executeUpdate();
-        }
+    }
+    if (reward.statuses().isEmpty()) {
+      return;
+    }
+    String sql = "INSERT OR REPLACE INTO equipment_instance_status(instance_id,kind,status_key,value,source)"
+        + " VALUES(?,'STATUS',?,?,'stage-settlement')";
+    try (var status = db.prepareStatement(sql)) {
+      status.setLong(1, item);
+      for (var entry : reward.statuses().entrySet()) {
+        status.setString(2, entry.getKey());
+        status.setDouble(3, entry.getValue());
+        requireWrite(status, "item status");
       }
     }
   }
 
-  static void markCardRewardItem(
-      Connection connection,
-      long claimId,
-      String claimKey,
-      int claimIndex,
-      int currentIndex,
-      List currentEntries)
-      throws Exception {
-    try (PreparedStatement updateStageSettlementReward =
-        connection.prepareStatement(
-            "UPDATE stage_settlement_reward SET inventory_id=? WHERE character_id=? AND run_id=? AND card_index=? AND reward_index=?")) {
-      updateStageSettlementReward.setLong(
-          1, ((FeatureDb.InventoryChange) currentEntries.getFirst()).item().id());
-      updateStageSettlementReward.setLong(2, claimId);
-      updateStageSettlementReward.setString(3, claimKey);
-      updateStageSettlementReward.setInt(4, claimIndex);
-      updateStageSettlementReward.setInt(5, currentIndex);
-      updateStageSettlementReward.executeUpdate();
+  private static void markCardRewardItem(
+      Connection db, long role, String run, int card, int reward, long item) throws SQLException {
+    String sql = "UPDATE stage_settlement_reward SET inventory_id=?"
+        + " WHERE character_id=? AND run_id=? AND card_index=? AND reward_index=?";
+    try (var link = db.prepareStatement(sql)) {
+      link.setLong(1, item);
+      link.setLong(2, role);
+      link.setString(3, run);
+      link.setInt(4, card);
+      link.setInt(5, reward);
+      requireWrite(link, "card inventory link");
+    }
+  }
+
+  private static void requireWrite(PreparedStatement write, String field) throws SQLException {
+    if (write.executeUpdate() != 1) {
+      throw new SQLException("Missing settlement " + field);
     }
   }
 
@@ -242,7 +208,7 @@ final class StageSettlementClaims {
       int claimIndex,
       StageSettlementDao.Run currentRun,
       long currentGold,
-      List entries,
+      List<FeatureDb.InventoryChange> entries,
       long identifier)
       throws Exception {
     long cardGold = identifier;

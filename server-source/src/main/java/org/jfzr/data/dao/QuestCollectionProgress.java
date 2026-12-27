@@ -11,88 +11,75 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Set;
 import org.jfzr.world.quest.QuestNpcScope;
 import org.jfzr.world.quest.QuestSummonRequirement;
 
 final class QuestCollectionProgress {
-  static boolean ready(Connection inputConnection, long readyId, QuestRulesDao.Rule inputRule)
+  private static final Set<String> COMPLETION_FIELDS = Set.of(
+      "MinimumDifficulty", "Classes", "Items", "NpcConditions", "StageConditions",
+      "StageEnterCount", "IsAllowExpirableItems");
+  private static final Set<String> STAGE_FIELDS = Set.of(
+      "EnterCount", "ClearCount", "ClearAllSector", "Multikills", "Chains", "GotHitBySpecificNpcs");
+  private static final String PENDING_OBJECTIVE = "SELECT EXISTS(SELECT 1 FROM character_quest_objective"
+      + " WHERE character_id=? AND quest_id=? AND remaining_count>0)";
+  private static final String PENDING_COUNTER = "SELECT EXISTS(SELECT 1 FROM character_quest_counter"
+      + " WHERE character_id=? AND quest_id=? AND remaining_count>0)";
+
+  static boolean ready(Connection db, long role, QuestRulesDao.Rule rule) throws Exception {
+    if (QuestSummonRequirement.unresolved(rule) || !QuestNpcScope.problem(db, role, rule).isEmpty()) {
+      return false;
+    }
+    var complete = rule.complete();
+    var classes = complete.child("Classes").strings();
+    if (!classes.isEmpty() && !classes.contains(QuestEligibilityRules.role(db, role).classCode())) {
+      return false;
+    }
+    // Keep the objective-before-counter short circuit; an unfinished objective settles this question.
+    if (QuestEligibilityRules.number(db, PENDING_OBJECTIVE, role, rule.id()) != 0
+        || QuestEligibilityRules.number(db, PENDING_COUNTER, role, rule.id()) != 0) {
+      return false;
+    }
+    return ownsCollectedItems(db, role, complete)
+        && completionFieldsSupported(db, role, rule, complete)
+        && stageConditionsReady(db, role, rule);
+  }
+
+  private static boolean ownsCollectedItems(Connection db, long role, QuestRulesDao.Value complete)
       throws Exception {
-    if (QuestSummonRequirement.unresolved(inputRule)
-        || !QuestNpcScope.problem(inputConnection, readyId, inputRule).isEmpty()) {
-      return false;
-    }
-    List entries = inputRule.complete().child("Classes").strings();
-    if (!entries.isEmpty()
-        && !entries.contains(QuestEligibilityRules.role(inputConnection, readyId).classCode())) {
-      return false;
-    }
-    if (QuestEligibilityRules.number(
-            inputConnection,
-            "SELECT COUNT(*) FROM character_quest_objective WHERE character_id=? AND quest_id=? AND"
-                + " remaining_count>0",
-            readyId,
-            inputRule.id())
-        > 0L) {
-      return false;
-    }
-    if (QuestEligibilityRules.number(
-            inputConnection,
-            "SELECT COUNT(*) FROM character_quest_counter WHERE character_id=? AND quest_id=? AND"
-                + " remaining_count>0",
-            readyId,
-            inputRule.id())
-        > 0L) {
-      return false;
-    }
-    for (Entry currentEntry : inputRule.complete().child("Items").pairs().entrySet()) {
-      if (RewardInventory.count(inputConnection, readyId, (String) currentEntry.getKey())
-          < Long.parseLong((String) currentEntry.getValue())) {
+    for (var item : complete.child("Items").pairs().entrySet()) {
+      if (RewardInventory.count(db, role, item.getKey()) < Long.parseLong(item.getValue())) {
         return false;
       }
     }
+    return true;
+  }
 
-    for (QuestRulesDao.Value currentValue : inputRule.complete().children()) {
-      if ("EnhanceItems".equals(currentValue.name())
-          && QuestEnhancementObjective.recorded(inputConnection, readyId, inputRule)) {
+  private static boolean completionFieldsSupported(Connection db, long role, QuestRulesDao.Rule rule,
+      QuestRulesDao.Value complete) throws Exception {
+    for (var field : complete.children()) {
+      if (field.name().equals("EnhanceItems") && QuestEnhancementObjective.recorded(db, role, rule)) {
         continue;
       }
-      if (!Set.of(
-                  "MinimumDifficulty",
-                  "Classes",
-                  "Items",
-                  "NpcConditions",
-                  "StageConditions",
-                  "StageEnterCount",
-                  "IsAllowExpirableItems")
-              .contains(currentValue.name())
-          && QuestRuntimeDao.meaningful(currentValue)) {
+      if (!COMPLETION_FIELDS.contains(field.name()) && QuestRuntimeDao.meaningful(field)) {
         return false;
       }
     }
+    return true;
+  }
 
-    for (QuestRulesDao.Value localValue :
-        inputRule.complete().child("StageConditions").children()) {
-      if (!QuestStageObjectives.chainCounterCompleted(
-          inputConnection, readyId, inputRule.id(), localValue)) {
+  private static boolean stageConditionsReady(Connection db, long role, QuestRulesDao.Rule rule)
+      throws Exception {
+    for (var stage : rule.complete().child("StageConditions").children()) {
+      if (!QuestStageObjectives.chainCounterCompleted(db, role, rule.id(), stage)) {
         return false;
       }
-      for (QuestRulesDao.Value value2 : localValue.child("value").children()) {
-        if (!Set.of(
-                    "EnterCount",
-                    "ClearCount",
-                    "ClearAllSector",
-                    "Multikills",
-                    "Chains",
-                    "GotHitBySpecificNpcs")
-                .contains(value2.name())
-            && QuestRuntimeDao.meaningful(value2)) {
+      for (var field : stage.child("value").children()) {
+        if (!STAGE_FIELDS.contains(field.name()) && QuestRuntimeDao.meaningful(field)) {
           return false;
         }
       }
     }
-
     return true;
   }
 
@@ -128,12 +115,12 @@ final class QuestCollectionProgress {
       return;
     }
 
-    var planned = new java.util.HashMap<String, Integer>();
+    var planned = new HashMap<String, Integer>();
     for (var currentItem : drops) {
       planned.merge(currentItem.id(), currentItem.count(), Integer::sum);
     }
 
-    var awarded = new java.util.HashSet<String>();
+    var awarded = new HashSet<String>();
     for (var rule : active) {
       if (!QuestStageObjectives.difficulty(inputConnection, rule, wire)) {
         continue;
@@ -183,7 +170,7 @@ final class QuestCollectionProgress {
 
   static Set<String> refreshInventoryItem(Connection inputConnection, long owner, String id)
       throws Exception {
-    Set<String> changed = new java.util.HashSet<>();
+    Set<String> changed = new HashSet<>();
     for (var rule : activeItemRules(inputConnection, owner)) {
       if (rule.complete().child("Items").pairs().containsKey(id)
           && QuestActionCoordinator.refresh(inputConnection, owner, rule)) {

@@ -23,10 +23,14 @@ public final class PhaseBSdbDropRegression {
 
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("phase_b_sdb_drop_");
+    if (args.length == 1) {
+      verifyStageSettlementCategories(tempDir, args[0]);
+      return;
+    }
     verifySdbScalarOverrides();
     org.jfzr.data.NpcSourceMigrationRegression.run(tempDir);
     verifySdbImporterMetadataAndNormalization(tempDir);
-    verifyStageSettlementCategories(tempDir);
+    verifyStageSettlementCategories(tempDir, null);
     verifyMonsterDropPolicies(tempDir);
     verifyMonsterDropRollbackAndReplay(tempDir);
     org.jfzr.game.GroundDropFramesRegression.run(tempDir);
@@ -174,7 +178,7 @@ public final class PhaseBSdbDropRegression {
     System.out.println("  [OK] SdbImporter normalization & tier-B SQLite metadata");
   }
 
-  private static void verifyStageSettlementCategories(Path tempDir) throws Exception {
+  private static void verifyStageSettlementCategories(Path tempDir, String writeMode) throws Exception {
     try (Database db = new Database(tempDir.resolve("settlement.db").toString())) {
       seedSettlementDb(db);
       StageSettlementDao dao = new StageSettlementDao(db, new Random(7));
@@ -182,6 +186,7 @@ public final class PhaseBSdbDropRegression {
       check(!run1.cards().isEmpty(), "run1 cards populated");
       StageSettlementDao.Reward r1 = run1.cards().get(0).rewards().get(0);
       check("ITEM".equals(r1.kind()) && "TestSword".equals(r1.itemId()), "category XML reward item=" + r1);
+      org.jfzr.data.dao.Phase18RewardTransfersParity.cardWrite(db, dao, writeMode);
       StageSettlementDao.Claim c1 = dao.claim(1, "run_cat_xml", 0);
       check(c1.ok(), "claim run_cat_xml ok=" + c1.code());
       check(queryLong(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='TestSword'") == 1L, "TestSword granted to inventory");

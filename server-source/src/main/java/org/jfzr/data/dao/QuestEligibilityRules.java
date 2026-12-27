@@ -40,12 +40,8 @@ final class QuestEligibilityRules {
 
   static boolean hasHistory(
       Connection inputConnection, long hasHistoryId, String hasHistoryKey) throws Exception {
-    return number(
-            inputConnection,
-            "SELECT COUNT(*) FROM character_quest_history WHERE character_id=? AND quest_id=?",
-            hasHistoryId,
-            hasHistoryKey)
-        > 0L;
+    String sql = "SELECT EXISTS(SELECT 1 FROM character_quest_history WHERE character_id=? AND quest_id=?)";
+    return number(inputConnection, sql, hasHistoryId, hasHistoryKey) != 0;
   }
 
   static String cycle(

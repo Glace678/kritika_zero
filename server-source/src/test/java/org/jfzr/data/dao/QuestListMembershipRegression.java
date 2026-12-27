@@ -239,7 +239,75 @@ public final class QuestListMembershipRegression {
     }
   }
 
+  private static QuestRulesDao.Rule completionRule(String fields) throws Exception {
+    String xml = "<item><CompleteCondition>" + fields + "</CompleteCondition></item>";
+    return new QuestRulesDao.Rule("own", "NORMAL", 1, QuestRulesDao.parse(xml));
+  }
+
+  private static int measuredPending(Connection db, QuestRulesDao.Rule rule) throws Exception {
+    var calls = new java.util.concurrent.atomic.AtomicInteger();
+    var counter = new org.sqlite.ProgressHandler() {
+      @Override
+      protected int progress() {
+        calls.incrementAndGet();
+        return 0;
+      }
+    };
+    org.sqlite.ProgressHandler.setHandler(db, 1, counter);
+    try {
+      if (QuestCollectionProgress.ready(db, 7, rule)) {
+        throw new AssertionError("completed a quest with pending objectives");
+      }
+    } finally {
+      org.sqlite.ProgressHandler.clearHandler(db);
+    }
+    return calls.get();
+  }
+
+  private static void sameReady(Connection db, boolean expected, String fields) throws Exception {
+    boolean actual = QuestCollectionProgress.ready(db, 7, completionRule(fields));
+    if (expected != actual) {
+      throw new AssertionError("unexpected completion condition " + fields + ": " + actual);
+    }
+  }
+
+  private static void collectionReadiness() throws Exception {
+    try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite::memory:");
+        var sql = db.createStatement()) {
+      sql.execute("CREATE TABLE character_quest_objective(character_id,quest_id,remaining_count)");
+      sql.execute("CREATE INDEX by_owner ON character_quest_objective(character_id,quest_id)");
+      sql.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<8192)"
+          + " INSERT INTO character_quest_objective SELECT 7,'own',1 FROM n");
+      // With an unfinished objective, the counter table is not required at all.
+      int steps = measuredPending(db, completionRule(""));
+      sql.execute("CREATE TABLE character_quest_counter(character_id,quest_id,remaining_count)");
+      sql.execute("UPDATE character_quest_objective SET remaining_count=0");
+      sql.execute("INSERT INTO character_quest_counter VALUES(7,'own',1),(8,'own',1),(7,'other',1)");
+      sameReady(db, false, "");
+      sql.execute("UPDATE character_quest_counter SET remaining_count=0"
+          + " WHERE character_id=7 AND quest_id='own'");
+      sameReady(db, true, "");
+      sameReady(db, true, "<FutureField/>");
+      sameReady(db, false, "<FutureField value='1'/>");
+      String stage = "<StageConditions><item type='pair'><key value='A'/>"
+          + "<value>%s</value></item></StageConditions>";
+      sameReady(db, true, stage.formatted("<EnterCount value='2'/>"));
+      sameReady(db, false, stage.formatted("<UnknownGoal value='2'/>"));
+      sql.execute("CREATE TABLE character_quest_history(character_id,quest_id)");
+      sql.execute("INSERT INTO character_quest_history VALUES(7,'A'),(7,'A'),(8,'B')");
+      if (!QuestEligibilityRules.hasHistory(db, 7, "A") || QuestEligibilityRules.hasHistory(db, 7, "B")) {
+        throw new AssertionError("another role or an extra history row changed eligibility");
+      }
+      System.out.println("PASS original completion order, unknown/empty/stage predicates and owner history");
+      System.out.println("SQLITE_VM_STEPS " + steps);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && args[0].equals("--collection")) {
+      collectionReadiness();
+      return;
+    }
     if (args.length == 2 && args[1].equals("availability-generation")) {
       checkPublishedGeneration(Path.of(args[0]));
       return;
