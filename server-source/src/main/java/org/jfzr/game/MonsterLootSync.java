@@ -223,50 +223,50 @@ public final class MonsterLootSync {
     }
 
     int owner = clientSession.characterId();
-    if (owner > 0
-        && !clientSession.villageEntry()
-        && clientSession.dungeonRunId() != null) {
-      if (clientSession.combatPlayerHp() == 0.0) {
-        gameContext.sendPacket(clientSession, new Packet(51373, GroundLootCodec.result(number, 1)));
-      } else {
-        MonsterLootDao.Claim claim =
-            new MonsterLootDao(gameContext.database())
-                .claim(
-                    owner,
-                    clientSession.dungeonRunId(),
-                    clientSession.combatSector(),
-                    number);
-
-        for (FeatureDb.InventoryChange inventoryChange : claim.changes()) {
-          gameContext.sendPacket(
-              clientSession, new Packet(60812, BackpackSender.buildAcquired(inventoryChange)));
-        }
-
-        if (claim.afterGold() != claim.beforeGold()) {
-          CharacterDao.Character currentCharacter =
-              gameContext.characters().findById((long) clientSession.characterId());
-          gameContext.sendRaw(
-              clientSession,
-              new Packet(
-                  9317,
-                  ProgressionSync.playerInfo(
-                      currentCharacter.name(), 3, claim.afterGold(), claim.beforeGold(), 1)));
-        }
-
-        gameContext.sendPacket(
-            clientSession, new Packet(51373, GroundLootCodec.result(number, claim.result())));
-        if (claim.result() == 0) {
-          gameContext.sendPacket(clientSession, new Packet(63424, GroundLootCodec.remove(number)));
-          quests.publishCommittedQuestChanges(clientSession, owner, claim.changedQuests());
-        }
-
-        log.info(
-                "[loot] pickup character={} serial={} result={} replay={}",
-                new Object[] {clientSession.characterId(), number, claim.result(), claim.replay()});
-      }
-    } else {
+    if (owner <= 0 || clientSession.villageEntry() || clientSession.dungeonRunId() == null) {
       gameContext.sendPacket(clientSession, new Packet(51373, GroundLootCodec.result(number, 2)));
+      return;
     }
+
+    if (clientSession.combatPlayerHp() == 0.0) {
+      gameContext.sendPacket(clientSession, new Packet(51373, GroundLootCodec.result(number, 1)));
+      return;
+    }
+
+    MonsterLootDao.Claim claim =
+        new MonsterLootDao(gameContext.database())
+            .claim(
+                owner,
+                clientSession.dungeonRunId(),
+                clientSession.combatSector(),
+                number);
+
+    for (FeatureDb.InventoryChange inventoryChange : claim.changes()) {
+      gameContext.sendPacket(
+          clientSession, new Packet(60812, BackpackSender.buildAcquired(inventoryChange)));
+    }
+
+    if (claim.afterGold() != claim.beforeGold()) {
+      CharacterDao.Character currentCharacter =
+          gameContext.characters().findById((long) clientSession.characterId());
+      gameContext.sendRaw(
+          clientSession,
+          new Packet(
+              9317,
+              ProgressionSync.playerInfo(
+                  currentCharacter.name(), 3, claim.afterGold(), claim.beforeGold(), 1)));
+    }
+
+    gameContext.sendPacket(
+        clientSession, new Packet(51373, GroundLootCodec.result(number, claim.result())));
+    if (claim.result() == 0) {
+      gameContext.sendPacket(clientSession, new Packet(63424, GroundLootCodec.remove(number)));
+      quests.publishCommittedQuestChanges(clientSession, owner, claim.changedQuests());
+    }
+
+    log.info(
+        "[loot] pickup character={} serial={} result={} replay={}",
+        new Object[] {clientSession.characterId(), number, claim.result(), claim.replay()});
   }
 
   private static float height(GameContext context, Session session) throws java.sql.SQLException {
