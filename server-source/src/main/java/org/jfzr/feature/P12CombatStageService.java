@@ -5,7 +5,6 @@
 
 package org.jfzr.feature;
 
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -273,11 +272,11 @@ public final class P12CombatStageService {
       return;
     }
     if (opcode == OP_BUFF_IMMUNE) {
-      int target = body.length >= 4 ? readInt(body, 0) : playerSerial;
-      int caster = body.length >= 8 ? readInt(body, 4) : playerSerial;
-      int hash = body.length >= 12 ? readInt(body, 8) : 1;
-      int level = body.length >= 16 ? readInt(body, 12) : 1;
-      int dupCount = body.length >= 20 ? readInt(body, 16) : 1;
+      int target = body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : playerSerial;
+      int caster = body.length >= 8 ? P12WireDecoders.readIntAt(body, 4) : playerSerial;
+      int hash = body.length >= 12 ? P12WireDecoders.readIntAt(body, 8) : 1;
+      int level = body.length >= 16 ? P12WireDecoders.readIntAt(body, 12) : 1;
+      int dupCount = body.length >= 20 ? P12WireDecoders.readIntAt(body, 16) : 1;
       overrides.put("TargetSerial", target);
       overrides.put("CasterSerial", caster);
       overrides.put("Hash", hash);
@@ -357,40 +356,5 @@ public final class P12CombatStageService {
   static String safeAccount(Session clientSession) {
     String account = clientSession.account();
     return account == null ? "" : account;
-  }
-
-  static int readInt(byte[] body, int offset) {
-    return (body[offset] & 0xFF)
-        | ((body[offset + 1] & 0xFF) << 8)
-        | ((body[offset + 2] & 0xFF) << 16)
-        | ((body[offset + 3] & 0xFF) << 24);
-  }
-
-  private static int readU16(byte[] body, int offset) {
-    return (body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8);
-  }
-
-  static String tryReadWideString(byte[] body) {
-    return tryReadWideStringAt(body, 0);
-  }
-
-  static String tryReadWideStringAt(byte[] body, int offset) {
-    if (body == null || offset < 0 || offset + 4 > body.length) {
-      return "";
-    }
-    int codeUnits = readU16(body, offset);
-    if (codeUnits < 1 || offset + 2 + codeUnits * 2 > body.length) {
-      return "";
-    }
-    return new String(body, offset + 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
-  }
-
-  static int nextWideStringOffset(byte[] body, int offset) {
-    if (body == null || offset < 0 || offset + 2 > body.length) {
-      return -1;
-    }
-    int codeUnits = readU16(body, offset);
-    int next = offset + 2 + codeUnits * 2;
-    return codeUnits >= 1 && next <= body.length ? next : -1;
   }
 }

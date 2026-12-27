@@ -26,7 +26,7 @@ final class TradeOfferEdits {
     if (previous != null) {
       TradeEscrowBook.removeTrade(previous);
     }
-    String target = P12FriendMentorService.tryReadWideStringAt(body, 0);
+    String target = P12WireDecoders.tryReadWideStringAt(body, 0);
     String safeTarget = target.isEmpty() ? "Partner" : target;
     String tradeId = "tr-" + partyId + "-" + UUID.randomUUID();
     TradeEscrowState escrow = new TradeEscrowState(
@@ -40,7 +40,7 @@ final class TradeOfferEdits {
 
   static void handleTradeAnswer(P12WaveStateDao stateDao, String tradeId, byte[] body) {
     int answerResult =
-        body != null && body.length >= 4 ? P12FriendMentorService.readIntAt(body, 0) : 0;
+        body != null && body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : 0;
     TradeEscrowState[] snapshot = new TradeEscrowState[1];
     TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
       if ("LOCKED".equals(existing.status())) {
