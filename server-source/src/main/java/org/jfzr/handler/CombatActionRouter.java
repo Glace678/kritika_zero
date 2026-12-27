@@ -5,6 +5,7 @@
 package org.jfzr.handler;
 
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.game.GameContext;
@@ -14,6 +15,7 @@ import org.jfzr.game.ReviveSync;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.protocol.CombatHandler;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 import static org.jfzr.handler.GameHandler.log;
 import static org.jfzr.handler.OpcodeCatalog.*;
@@ -106,43 +108,24 @@ public final class CombatActionRouter {
   }
 
   static void onDestroyActors(GameHandler game, Session clientSession, Packet packet) {
-    int[] numbers =
-        clientSession.stageRoom().combat().isBossSector(clientSession)
-                && clientSession.stageRoom().combat().settlementDone()
-            ? clientSession.stageRoom().combat().aliveSerials()
-            : new int[0];
+    var combat = clientSession.stageRoom().combat();
+    int[] numbers = combat.isBossSector(clientSession) && combat.settlementDone()
+        ? combat.aliveSerials() : new int[0];
     byte[] destroyActorsReply = CombatHandler.buildDestroyActorsReply(packet.body(), numbers);
     if (numbers.length > 0) {
-      clientSession.stageRoom().combat().markDestroyed(numbers);
+      combat.markDestroyed(numbers);
       log.info("[Game]   ★领主区剩余小怪 {} 只已并入 BOSS 销毁应答：{}", numbers.length, Arrays.toString(numbers));
     }
 
-    if (GameHandler.OFFICIAL_ONLY) {
-      if (destroyActorsReply != null) {
+    if (destroyActorsReply != null) {
+      if (GameHandler.OFFICIAL_ONLY) {
         log.info("[combat] （Phase 1：跳过自加帧 0xF7C0 DestroyActors 应答 {}B）", destroyActorsReply.length);
-      }
-    } else if (destroyActorsReply != null) {
-      game.ctx.sendPacket(clientSession, new Packet(63424, destroyActorsReply));
-    }
-
-    boolean enabled = false;
-    byte[] currentBody = packet.body();
-    int index =
-        currentBody != null && currentBody.length >= 12
-            ? CombatHandler.readU32Static(currentBody, 4)
-            : 0;
-    int currentIndex = currentBody != null ? Math.max(0, (currentBody.length - 8 - 8 - 3) / 4) : 0;
-
-    for (int localIndex = 0; localIndex < Math.min(index, currentIndex); localIndex++) {
-      if (clientSession
-          .stageRoom()
-          .combat()
-          .onActorDestroyed(
-              clientSession, CombatHandler.readU32Static(currentBody, 8 + localIndex * 4))) {
-        enabled = true;
+      } else {
+        game.ctx.sendPacket(clientSession, new Packet(63424, destroyActorsReply));
       }
     }
 
+    boolean enabled = notifyDestroyedActors(clientSession, combat, packet.body());
     game.questSync.drainDeaths(clientSession);
     MonsterLootSync.drain(game.ctx, clientSession);
     MonsterExperienceSync.drain(game.ctx, clientSession);
@@ -152,7 +135,7 @@ public final class CombatActionRouter {
     }
 
     if (enabled) {
-      if (clientSession.stageRoom().combat().isBossSector(clientSession)) {
+      if (combat.isBossSector(clientSession)) {
         log.info("[combat] ★领主区清场 ⇒ 不发送回退门；下发结算（0xBA2A）");
       } else if (GameHandler.OFFICIAL_ONLY) {
         log.info("[combat] （Phase 1：跳过自加帧 0x3D5E SectorClear + 0x43D1 EnableWarpGate）");
@@ -162,6 +145,23 @@ public final class CombatActionRouter {
     }
 
     sendStageClearSettlement(game, clientSession);
+  }
+
+  private static boolean notifyDestroyedActors(
+      Session clientSession, StageCombatState combat, byte[] body) {
+    if (body == null || body.length < 12) {
+      return false;
+    }
+    int count =
+        Math.min(CombatHandler.readU32Static(body, 4), Math.max(0, (body.length - 8 - 8 - 3) / 4));
+    boolean enabled = false;
+    for (int localIndex = 0; localIndex < count; localIndex++) {
+      if (combat.onActorDestroyed(
+          clientSession, CombatHandler.readU32Static(body, 8 + localIndex * 4))) {
+        enabled = true;
+      }
+    }
+    return enabled;
   }
 
   static void onProjectileHit(GameHandler game, Session clientSession, Packet packet) {
@@ -230,28 +230,30 @@ public final class CombatActionRouter {
           "[Game] \uff08Phase 1\uff1a\u8df3\u8fc7\u81ea\u52a0\u5e27"
               + " 0x3D5E/0x43D1\uff0c\u89e6\u53d1={}\uff09",
           trigger);
-    } else {
-      game.ctx.sendPacket(
-          clientSession, new Packet(15710, CombatHandler.buildSectorClear(0, "", false)));
-      game.ctx.sendPacket(
-          clientSession,
-          new Packet(17361, CombatHandler.buildEnableWarpGate(CombatHandler.WARP_GATE_RESULT)));
-      String currentStage = clientSession.currentStage();
-      if (currentStage != null
-          && !game.ctx.stageInfos().sectors(currentStage).isEmpty()
-          && game.ctx.stageInfos().sectors(currentStage).stream()
-              .allMatch(
-                  sectorId ->
-                      clientSession
-                          .clearedSectors()
-                          .contains(currentStage + "/" + sectorId))) {
-        game.questSync.stageEvent(clientSession, true);
-      }
-
-      log.info(
-          "[Game] ★★★已下发 0x3D5E SectorClear + 0x43D1 EnableWarpGate（开门，触发={}）",
-          trigger);
+      return;
     }
+
+    game.ctx.sendPacket(
+        clientSession, new Packet(15710, CombatHandler.buildSectorClear(0, "", false)));
+    game.ctx.sendPacket(
+        clientSession,
+        new Packet(17361, CombatHandler.buildEnableWarpGate(CombatHandler.WARP_GATE_RESULT)));
+    String currentStage = clientSession.currentStage();
+    List<String> sectors =
+        currentStage == null ? List.of() : game.ctx.stageInfos().sectors(currentStage);
+    if (!sectors.isEmpty()
+        && sectors.stream()
+            .allMatch(
+                sectorId ->
+                    clientSession
+                        .clearedSectors()
+                        .contains(currentStage + "/" + sectorId))) {
+      game.questSync.stageEvent(clientSession, true);
+    }
+
+    log.info(
+        "[Game] ★★★已下发 0x3D5E SectorClear + 0x43D1 EnableWarpGate（开门，触发={}）",
+        trigger);
   }
 
   static void onCombatRecordOnly(GameHandler game, Session clientSession, Packet packet) {
