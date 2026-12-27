@@ -32,7 +32,7 @@ final class QuestActionCoordinator {
       boolean enabled,
       boolean inputEnabled) {
     try (Connection currentConnection = owner.db.open();
-        Statement currentStatement = currentConnection.createStatement(); ) {
+        Statement currentStatement = currentConnection.createStatement()) {
 
       currentStatement.execute("PRAGMA busy_timeout=5000");
       currentStatement.execute("BEGIN IMMEDIATE");
@@ -66,7 +66,9 @@ final class QuestActionCoordinator {
       insertCharacterQuest.setLong(1, setAcceptedId);
       insertCharacterQuest.setString(2, inputRule.id());
       insertCharacterQuest.setString(3, inputRule.category());
-      insertCharacterQuest.executeUpdate();
+      if (insertCharacterQuest.executeUpdate() != 1) {
+        throw new SQLException("Quest acceptance did not persist: " + inputRule.id());
+      }
     }
 
     if (!inputRule.category().equals("MAIN")
@@ -84,68 +86,57 @@ final class QuestActionCoordinator {
         updateCharacterQuest.setLong(1, setAcceptedId);
         updateCharacterQuest.setLong(2, setAcceptedId);
         updateCharacterQuest.setString(3, inputRule.id());
-        updateCharacterQuest.executeUpdate();
+        if (updateCharacterQuest.executeUpdate() != 1) {
+          throw new SQLException("New quest notice did not persist: " + inputRule.id());
+        }
       }
     }
   }
 
-  static List<String> refresh(QuestRuntimeDao owner, long refreshId) {
-    try (Connection currentConnection = owner.db.open();
-        Statement currentStatement = currentConnection.createStatement(); ) {
-      ArrayList entries;
-
-      currentStatement.execute("BEGIN IMMEDIATE");
-      ArrayList currentEntries = new ArrayList();
-
+  static List<String> refresh(QuestRuntimeDao owner, long character) {
+    try (var db = owner.db.open(); var tx = db.createStatement()) {
+      tx.execute("BEGIN IMMEDIATE");
       try {
-        ArrayList localEntries = readTrackedQuestIds(owner, currentConnection, refreshId);
-
-        for (String currentText :
-            (java.lang.Iterable<String>) (java.lang.Iterable<?>) (localEntries)) {
-          QuestRulesDao.Rule currentRule = QuestRulesDao.find(currentConnection, currentText);
-          if (!(currentRule != null)) {
-            continue;
-          }
-
-          int repaired =
-              QuestDeadlockDoctor.repairVerifiedObjectiveType(currentConnection, refreshId, currentRule);
-          QuestAvailabilityRegistrar.initialize(currentConnection, refreshId, currentRule);
-          boolean changed = refresh(currentConnection, refreshId, currentRule);
-          if (changed || repaired > 0) {
-            currentEntries.add(currentText);
-          }
-        }
-
-        currentStatement.execute("COMMIT");
-        entries = currentEntries;
-      } catch (Exception currentFailure) {
-        currentStatement.execute("ROLLBACK");
-        throw currentFailure;
+        var changed = refreshTracked(db, character);
+        tx.execute("COMMIT");
+        return changed;
+      } catch (Exception failure) {
+        TransactionRollback.statement(tx, failure);
+        throw failure;
       }
-
-      return entries;
-    } catch (Exception localFailure) {
-      throw new IllegalStateException("Refresh quest conditions failed", localFailure);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Refresh quest conditions failed", failure);
     }
   }
 
-  static ArrayList readTrackedQuestIds(QuestRuntimeDao owner, Connection currentConnection, long refreshId)
-      throws Exception {
-    ArrayList localEntries = new ArrayList();
+  private static List<String> refreshTracked(Connection db, long character) throws Exception {
+    var changed = new ArrayList<String>();
+    for (String id : readTrackedQuestIds(db, character)) {
+      var rule = QuestRulesDao.find(db, id);
+      if (rule == null) {
+        continue;
+      }
+      int repaired = QuestDeadlockDoctor.repairVerifiedObjectiveType(db, character, rule);
+      QuestAvailabilityRegistrar.initialize(db, character, rule);
+      if (refresh(db, character, rule) || repaired > 0) {
+        changed.add(id);
+      }
+    }
+    return changed;
+  }
 
-    try (PreparedStatement findCharacterQuest =
-        currentConnection.prepareStatement(
-            "SELECT quest_id FROM character_quest WHERE character_id=? AND state IN"
-                + " ('ACCEPTED','COMPLETABLE')")) {
-      findCharacterQuest.setLong(1, refreshId);
-
-      try (ResultSet currentRows = findCharacterQuest.executeQuery()) {
-        while (currentRows.next()) {
-          localEntries.add(currentRows.getString(1));
+  private static List<String> readTrackedQuestIds(Connection db, long character) throws SQLException {
+    var ids = new ArrayList<String>();
+    String sql = "SELECT quest_id FROM character_quest WHERE character_id=? AND state IN ('ACCEPTED','COMPLETABLE')";
+    try (var query = db.prepareStatement(sql)) {
+      query.setLong(1, character);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          ids.add(rows.getString(1));
         }
       }
     }
-    return localEntries;
+    return ids;
   }
 
   static boolean refresh(Connection inputConnection, long refreshId, QuestRulesDao.Rule inputRule)
@@ -255,62 +246,32 @@ final class QuestActionCoordinator {
     }
   }
 
-  static QuestRuntimeDao.Outcome mutateInTransaction(QuestRuntimeDao owner,
-      Connection currentConnection,
-      Statement currentStatement,
-      long mutateId,
-      String mutateKey,
-      String inputMutateKey,
-      boolean enabled,
-      boolean inputEnabled)
+  private static QuestRuntimeDao.Outcome mutateInTransaction(QuestRuntimeDao store,
+      Connection db, Statement tx, long character, String id, String selection, boolean batch, boolean accept)
       throws Exception {
     try {
-      QuestRulesDao.Rule currentRule = QuestRulesDao.find(currentConnection, mutateKey);
-      if (currentRule == null) {
-        currentStatement.execute("ROLLBACK");
+      var rule = QuestRulesDao.find(db, id);
+      if (rule == null) {
+        tx.execute("ROLLBACK");
         return QuestRuntimeDao.Outcome.fail("UNKNOWN_QUEST");
       }
-
-      String currentState = QuestProgressStore.readState(currentConnection, mutateId, mutateKey, "");
-      QuestRuntimeDao.Role currentRole = QuestEligibilityRules.role(currentConnection, mutateId);
-      String currentText = inputEnabled ? "ACCEPT" : "COMPLETE";
-      String currentCycle = QuestEligibilityRules.cycle(currentConnection, mutateId, currentRule);
-      QuestRuntimeDao.QuestPreparation preparation =
-          prepareCurrentQuestAction(
-              currentConnection,
-              currentStatement,
-              mutateId,
-              currentRule,
-              currentRole,
-              currentState,
-              currentText,
-              enabled,
-              inputEnabled,
-              inputMutateKey);
-      QuestRuntimeDao.Outcome preparationFailure = preparation.failure();
-      inputMutateKey = preparation.selection();
-      if (preparationFailure != null) {
-        return preparationFailure;
+      String state = QuestProgressStore.readState(db, character, id, "");
+      var role = QuestEligibilityRules.role(db, character);
+      String action = accept ? "ACCEPT" : "COMPLETE";
+      String cycle = QuestEligibilityRules.cycle(db, character, rule);
+      var prepared = prepareCurrentQuestAction(
+          db, tx, character, rule, role, state, action, batch, accept, selection);
+      if (prepared.failure() != null) {
+        return prepared.failure();
       }
-
-      return QuestRewardCommit.commitSelectedQuestReward(owner,
-          currentConnection,
-          currentStatement,
-          mutateId,
-          mutateKey,
-          inputMutateKey,
-          enabled,
-          inputEnabled,
-          currentRule,
-          currentRole,
-          currentText,
-          currentCycle);
+      return QuestRewardCommit.commitSelectedQuestReward(store, db, tx, character, id,
+          prepared.selection(), batch, accept, rule, role, action, cycle);
     } catch (RewardInventory.Full full) {
-      currentStatement.execute("ROLLBACK");
+      tx.execute("ROLLBACK");
       return QuestRuntimeDao.Outcome.fail("INVENTORY_FULL");
-    } catch (Exception currentFailure) {
-      currentStatement.execute("ROLLBACK");
-      throw currentFailure;
+    } catch (Exception failure) {
+      TransactionRollback.statement(tx, failure);
+      throw failure;
     }
   }
 }

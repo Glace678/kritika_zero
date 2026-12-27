@@ -82,6 +82,14 @@ final class QuestDefinitionStore {
     if (questId == null || questId.isBlank()) {
       return null;
     }
+    try (var connection = owner.db.open()) {
+      return definition(connection, questId);
+    } catch (Exception failure) {
+      throw new IllegalStateException("查 Quest 定义失败: " + questId, failure);
+    }
+  }
+
+  static QuestDao.Def definition(Connection connection, String questId) throws java.sql.SQLException {
     String sql = """
         SELECT Id, AcceptNpc, CompleteNpc, StageIds, row_id, Category,
                CompleteCondition_MinimumDifficulty, AcceptCondition_Classes
@@ -89,7 +97,7 @@ final class QuestDefinitionStore {
          ORDER BY CASE WHEN src_file='Quest/Quest_CN.xml' THEN 0
                        WHEN src_file='Quest/Quest.xml' THEN 1 ELSE 2 END, row_id LIMIT 1
         """;
-    try (var connection = owner.db.open(); var query = connection.prepareStatement(sql)) {
+    try (var query = connection.prepareStatement(sql)) {
       query.setString(1, questId);
       try (var row = query.executeQuery()) {
         if (!row.next()) {
@@ -98,8 +106,6 @@ final class QuestDefinitionStore {
         return new QuestDao.Def(row.getString(1), row.getString(2), row.getString(3),
             row.getString(4), row.getLong(5), row.getString(6), row.getString(7), row.getString(8));
       }
-    } catch (Exception failure) {
-      throw new IllegalStateException("查 Quest 定义失败: " + questId, failure);
     }
   }
 

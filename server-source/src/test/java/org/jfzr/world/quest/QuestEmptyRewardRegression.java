@@ -37,7 +37,8 @@ public final class QuestEmptyRewardRegression {
   private QuestEmptyRewardRegression() {}
 
   public static void main(String[] args) throws Exception {
-    check(args.length == 3, "Expected Resource, static-only.db and private work directory");
+    check(args.length == 3 || args.length == 4,
+        "Expected Resource, static-only.db, work and optional failure case");
     Path root = Path.of(args[0]).toRealPath();
     Path seed = Path.of(args[1]).toRealPath();
     Path work = Path.of(args[2]).toRealPath();
@@ -53,7 +54,11 @@ public final class QuestEmptyRewardRegression {
       try (var input = Files.newInputStream(seed)) {
         Files.copy(input, file);
       }
-      experiment(file, root);
+      if (args.length == 3) {
+        experiment(file, root);
+      } else {
+        refusedThenRetried(file, args[3]);
+      }
     } finally {
       for (String suffix : List.of("", "-wal", "-shm", "-journal")) {
         Files.deleteIfExists(directory.resolve("empty-reward.db" + suffix));
@@ -132,6 +137,11 @@ public final class QuestEmptyRewardRegression {
   }
 
   private static void prepare(Connection db, QuestRuntimeDao service, Entry entry) throws Exception {
+    makeAvailable(db, service, entry);
+    accept(service, entry, true);
+  }
+
+  private static void makeAvailable(Connection db, QuestRuntimeDao service, Entry entry) throws Exception {
     String role = "INSERT INTO game_character(id,account_id,slot_index,name,class_id) VALUES(?,?,0,?,27)";
     try (var account = db.prepareStatement("INSERT INTO account(id,login) VALUES(?,?)");
         var character = db.prepareStatement(role)) {
@@ -152,7 +162,47 @@ public final class QuestEmptyRewardRegression {
         check(row.next() && row.getInt(1) == 1, "Wrong available record");
       }
     }
-    accept(service, entry, true);
+  }
+
+  private static void refusedThenRetried(Path file, String mode) throws Exception {
+    var entry = new Entry(6001, CONTROL, "controlled");
+    try (var db = new Database(file.toString());
+        var connection = db.open();
+        var sql = connection.createStatement()) {
+      var service = new QuestRuntimeDao(db, true);
+      makeAvailable(connection, service, entry);
+      boolean ignored = mode.equals("refuse-accept");
+      check(ignored || mode.equals("rollback-notice"), "Unknown failure fixture");
+      String target = ignored ? "state" : "on_notice";
+      String expression = ignored ? "NEW.state='ACCEPTED'" : "NEW.on_notice=1";
+      String refusal = ignored ? "IGNORE" : "ROLLBACK,'authored notice not saved'";
+      String trigger = "CREATE TRIGGER fixture BEFORE UPDATE OF " + target + " ON character_quest "
+          + "WHEN NEW.character_id=6001 AND " + expression + " BEGIN SELECT RAISE(" + refusal + "); END";
+      sql.execute(trigger);
+      IllegalStateException failure = null;
+      try {
+        service.accept(entry.owner(), entry.id());
+      } catch (IllegalStateException problem) {
+        failure = problem;
+      }
+      String cause = failure == null ? "" : failure.getCause().toString();
+      String expected = ignored ? "Quest acceptance did not persist" : "authored notice not saved";
+      check(cause.contains(expected), "original acceptance error missing: " + cause);
+      if (!ignored) {
+        check(failure.getCause().getSuppressed().length == 1, "Secondary rollback failure was not retained");
+      }
+      check(number(connection, "SELECT count(*) FROM character_quest WHERE state='AVAILABLE'") == 1,
+          "Failed request changed quest state");
+      check(number(connection, "SELECT count(*) FROM character_quest_reward_event") == 0,
+          "A failed acceptance produced a receipt");
+      sql.execute("DROP TRIGGER fixture");
+      accept(service, entry, true);
+      accept(service, entry, false);
+      check(number(connection, "SELECT count(*) FROM character_quest_reward_event WHERE event='ACCEPT'") == 1,
+          "Retry or replay duplicated a receipt");
+      System.out.println("Active DAO preserved original error and rollback; "
+          + "retry and replay recorded once: " + mode);
+    }
   }
 
   private static void accept(QuestRuntimeDao service, Entry entry, boolean first) {

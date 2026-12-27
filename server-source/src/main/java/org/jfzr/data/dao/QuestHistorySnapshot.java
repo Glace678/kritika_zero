@@ -18,15 +18,13 @@ import java.util.List;
 
 final class QuestHistorySnapshot {
   static QuestDao.Snapshot snapshot(QuestDao owner, long snapshotId) {
-    ArrayList entries = new ArrayList();
-    ArrayList currentEntries = new ArrayList();
-    ArrayList localEntries = new ArrayList();
+    var entries = new ArrayList<QuestDao.Active>();
+    var currentEntries = new ArrayList<String>();
+    var localEntries = new ArrayList<QuestDao.Completed>();
     String text = "";
 
     try (Connection connection = owner.db.open();
         Statement read = connection.createStatement()) {
-      QuestDao.Snapshot currentSnapshot;
-
       read.execute("BEGIN"); // read-only snapshot: no write reservation
 
       text = readActiveQuestSnapshot(owner, connection, snapshotId, entries, currentEntries, text);
@@ -42,18 +40,15 @@ final class QuestHistorySnapshot {
       }
 
       read.execute("COMMIT");
-      currentSnapshot =
-          new QuestDao.Snapshot(
-              List.copyOf(entries), List.copyOf(currentEntries), List.copyOf(localEntries), text);
-
-      return currentSnapshot;
+      return new QuestDao.Snapshot(
+          List.copyOf(entries), List.copyOf(currentEntries), List.copyOf(localEntries), text);
     } catch (Exception failure) {
       throw new IllegalStateException("Read quest snapshot failed", failure);
     }
   }
 
   static void replaceNoticeList(QuestDao owner, long replaceNoticeListId, List<String> entries) {
-    if (!(entries.size() <= 8 && new HashSet(entries).size() == entries.size())) {
+    if (entries.size() > 8 || new HashSet<>(entries).size() != entries.size()) {
       throw new IllegalArgumentException("Invalid quest notice list");
     }
 
@@ -62,16 +57,8 @@ final class QuestHistorySnapshot {
       tx.execute("BEGIN IMMEDIATE");
 
       try {
-        try (PreparedStatement updateCharacterQuest =
-            connection.prepareStatement(
-                "UPDATE character_quest SET on_notice=0,notice_order=NULL WHERE"
-                    + " character_id=?")) {
-          updateCharacterQuest.setLong(1, replaceNoticeListId);
-          updateCharacterQuest.executeUpdate();
-        }
-
+        clearNotices(connection, replaceNoticeListId);
         markNoticedQuests(owner, entries, connection, replaceNoticeListId);
-
         tx.execute("COMMIT");
       } catch (Exception failure) {
         TransactionRollback.statement(tx, failure);
@@ -84,19 +71,33 @@ final class QuestHistorySnapshot {
     }
   }
 
-  static void markNoticedQuests(QuestDao owner,
-      List<String> entries, Connection connection, long replaceNoticeListId) throws Exception {
-    for (int index = 0; index < entries.size(); index++) {
-      try (PreparedStatement currentUpdateCharacterQuest =
-          connection.prepareStatement(
-              "UPDATE character_quest SET on_notice=1,notice_order=? WHERE character_id=? AND"
-                  + " quest_id=? AND state IN ('ACCEPTED','COMPLETABLE')")) {
-        currentUpdateCharacterQuest.setInt(1, index);
-        currentUpdateCharacterQuest.setLong(2, replaceNoticeListId);
-        currentUpdateCharacterQuest.setString(3, (String) entries.get(index));
-        if (currentUpdateCharacterQuest.executeUpdate() != 1) {
-          throw new IllegalArgumentException(
-              "Inactive notice quest: " + (String) entries.get(index));
+  private static void clearNotices(Connection db, long owner) throws SQLException {
+    String affected = "character_id=? AND (on_notice<>0 OR notice_order IS NOT NULL)";
+    try (var clear = db.prepareStatement("UPDATE character_quest SET on_notice=0,notice_order=NULL WHERE " + affected);
+        var pending = db.prepareStatement("SELECT 1 FROM character_quest WHERE " + affected + " LIMIT 1")) {
+      clear.setLong(1, owner);
+      clear.executeUpdate();
+      pending.setLong(1, owner);
+      try (var rows = pending.executeQuery()) {
+        if (rows.next()) {
+          throw new SQLException("Quest notice reset did not persist");
+        }
+      }
+    }
+  }
+
+  static void markNoticedQuests(QuestDao owner, List<String> entries, Connection db, long character)
+      throws SQLException {
+    String sql = "UPDATE character_quest SET on_notice=1,notice_order=? WHERE character_id=?"
+        + " AND quest_id=? AND state IN ('ACCEPTED','COMPLETABLE')";
+    try (var mark = db.prepareStatement(sql)) {
+      for (int index = 0; index < entries.size(); index++) {
+        String id = entries.get(index);
+        mark.setInt(1, index);
+        mark.setLong(2, character);
+        mark.setString(3, id);
+        if (mark.executeUpdate() != 1) {
+          throw new IllegalArgumentException("Inactive notice quest: " + id);
         }
       }
     }
@@ -104,7 +105,7 @@ final class QuestHistorySnapshot {
 
   static List<QuestDao.Objective> readSnapshotObjectives(
       Connection connection, long snapshotId, String currentText) throws Exception {
-    ArrayList entries2 = new ArrayList();
+    var entries2 = new ArrayList<QuestDao.Objective>();
 
     try (PreparedStatement findCharacterQuestObjective =
         connection.prepareStatement(
@@ -133,7 +134,7 @@ final class QuestHistorySnapshot {
 
   static List<QuestDao.StageObjective> readSnapshotStageObjectives(
       Connection connection, long snapshotId, String currentText) throws Exception {
-    ArrayList entries3 = new ArrayList();
+    var entries3 = new ArrayList<QuestDao.StageObjective>();
 
     try (PreparedStatement findCharacterQuestCounter =
         connection.prepareStatement(
@@ -169,8 +170,8 @@ final class QuestHistorySnapshot {
   static String readActiveQuestSnapshot(QuestDao owner,
       Connection connection,
       long snapshotId,
-      ArrayList entries,
-      ArrayList currentEntries,
+      ArrayList<QuestDao.Active> entries,
+      ArrayList<String> currentEntries,
       String text)
       throws Exception {
     try (PreparedStatement findCharacterQuest =
@@ -192,7 +193,8 @@ final class QuestHistorySnapshot {
                   currentRows.getString(2),
                   List.copyOf(entries2),
                   List.copyOf(entries3)));
-          QuestDao.Def def = QuestDefinitionStore.definition(owner, currentText);
+          // Category, active rows, and objectives must share this same read transaction.
+          QuestDao.Def def = QuestDefinitionStore.definition(connection, currentText);
           boolean enabled = def != null && "MAIN".equals(def.category());
           if (currentRows.getInt(3) != 0 && !enabled && currentEntries.size() < 8) {
             currentEntries.add(currentText);
