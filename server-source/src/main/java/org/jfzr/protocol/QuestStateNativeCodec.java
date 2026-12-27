@@ -15,10 +15,6 @@ public final class QuestStateNativeCodec {
 
   private QuestStateNativeCodec() {}
 
-  static int hash(String hashKey) {
-    return NativeWireCodec.hash(hashKey);
-  }
-
   public static NativeWireCodec.Decoded decode(int decodeIndex, byte[] payload) {
     if (!OPCODES.contains(decodeIndex)) {
       throw new IllegalArgumentException("Unsupported quest opcode");
@@ -131,7 +127,7 @@ public final class QuestStateNativeCodec {
             wire6.object(
                 "AcceptState",
                 "AcceptState",
-                hash("Apple::ActiveCondition"),
+                NativeWireCodec.hash("Apple::ActiveCondition"),
                 QuestStateNativeCodec::activeCondition);
           }
 
@@ -176,7 +172,7 @@ public final class QuestStateNativeCodec {
     wire.object(
         "RemainCondition",
         "RemainCondition",
-        hash("Apple::ActiveCondition::RemainConditionInfo"),
+        NativeWireCodec.hash("Apple::ActiveCondition::RemainConditionInfo"),
         QuestStateNativeCodec::remainCondition);
     wire.u64("OidActiveCondition");
   }
@@ -332,7 +328,7 @@ public final class QuestStateNativeCodec {
     wire.object(
         "RemainItemTransform",
         "RemainItemTransform",
-        hash("Apple::ActiveCondition::RemainItemTransformInfo"),
+        NativeWireCodec.hash("Apple::ActiveCondition::RemainItemTransformInfo"),
         wire15 -> {
           for (String text2 :
               List.of(
@@ -356,7 +352,7 @@ public final class QuestStateNativeCodec {
           wire16.object(
               "Value",
               "item_second_" + wire16.index,
-              hash("Apple::ActiveCondition::RemainStageConditionInfo"),
+              NativeWireCodec.hash("Apple::ActiveCondition::RemainStageConditionInfo"),
               wire17 -> {
                 wire17.string("StageId");
                 wire17.i32("ClearCount");
