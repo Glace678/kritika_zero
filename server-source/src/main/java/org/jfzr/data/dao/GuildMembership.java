@@ -22,7 +22,18 @@ final class GuildMembership {
     try (PreparedStatement deleteGuildMember =
         connection.prepareStatement("DELETE FROM guild_member WHERE character_id=?")) {
       deleteGuildMember.setLong(1, removeId);
-      deleteGuildMember.executeUpdate();
+      if (deleteGuildMember.executeUpdate() != 1) {
+        throw new java.sql.SQLException("Guild membership was not removed");
+      }
+    }
+    try (PreparedStatement check = connection.prepareStatement(
+        "SELECT 1 FROM guild_member WHERE character_id=?")) {
+      check.setLong(1, removeId);
+      try (ResultSet rows = check.executeQuery()) {
+        if (rows.next()) {
+          throw new java.sql.SQLException("Guild membership still exists after removal");
+        }
+      }
     }
   }
 
