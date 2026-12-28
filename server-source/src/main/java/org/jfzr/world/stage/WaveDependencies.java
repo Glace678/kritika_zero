@@ -108,24 +108,49 @@ public record WaveDependencies(
     var layers = new ArrayList<List<Key>>();
     var edges = new ArrayList<Edge>();
     while (!pending.isEmpty()) {
-      var layer = pending.values().stream()
-          .filter(t -> ordered(t.key(), pending, triggers) && reachable(t, known)).toList();
+      var layer = readyLayer(pending, triggers, known);
       if (layer.isEmpty()) {
         break;
       }
-      layers.add(layer.stream().map(Rule::key).toList());
-      layer.forEach(trigger -> link(known, conditional, edges, trigger));
+      layers.add(linkLayer(layer, known, conditional, edges));
+      // All edges refer to the previous layer's known actors, before publishing this layer.
       for (var trigger : layer) {
-        for (String id : trigger.actors()) {
-          if (!known.containsKey(id)) {
-            known.put(id, trigger.key());
-          }
-        }
+        publishActors(known, trigger);
         pending.remove(trigger.key());
       }
     }
     pending.values().forEach(trigger -> link(known, conditional, edges, trigger));
     return new WaveDependencies(layers, edges, pending.keySet(), missing, killMissing);
+  }
+
+  private static List<Rule> readyLayer(
+      Map<Key, Rule> pending, Map<Key, Rule> triggers, Map<String, Key> known) {
+    var layer = new ArrayList<Rule>();
+    for (var rule : pending.values()) {
+      if (ordered(rule.key(), pending, triggers) && reachable(rule, known)) {
+        layer.add(rule);
+      }
+    }
+    return layer;
+  }
+
+  private static List<Key> linkLayer(
+      List<Rule> layer, Map<String, Key> known, Set<String> conditional, List<Edge> edges) {
+    var keys = new ArrayList<Key>(layer.size());
+    for (var trigger : layer) {
+      keys.add(trigger.key());
+      link(known, conditional, edges, trigger);
+    }
+    return keys;
+  }
+
+  private static void publishActors(Map<String, Key> known, Rule trigger) {
+    for (String id : trigger.actors()) {
+      // An initial or conditional actor is deliberately recorded with a null producer.
+      if (!known.containsKey(id)) {
+        known.put(id, trigger.key());
+      }
+    }
   }
 
   private static boolean ordered(Key key, Map<Key, Rule> pending, Map<Key, Rule> complete) {

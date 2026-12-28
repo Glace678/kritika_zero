@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.ArrayList;
 import java.sql.SQLException;
 import org.jfzr.data.dao.QuestRulesDao;
+import org.jfzr.data.dao.TransactionRollback;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
@@ -39,54 +40,46 @@ public final class MonsterLootCatalogMigration {
       connection.setAutoCommit(false);
 
       try {
-        prepareLootCatalogTables(statement);
-        try (ResultSet currentRows =
-            statement.executeQuery(
-                "SELECT 1 FROM monster_loot_import WHERE source='active-cn-extra-v2'")) {
-          if (currentRows.next()) {
-            connection.commit();
-            return;
-          }
-        }
-
-        QuestRulesDao.Value currentValue =
-            QuestRulesDao.read(
-                    QuestRulesDao.document(path.resolve("DBList.xml")).getDocumentElement())
-                .child("DatabaseList");
-        importConfiguredCategories(connection, path, currentValue);
-        Node node =
-            QuestRulesDao.document(
-                    resolve(path, relative(currentValue.value("NpcDropInfoListFilePath"))))
-                .getElementsByTagName("NpcDropInfoList")
-                .item(0);
-        var members = new LinkedHashSet<String>();
-
-        for (Node currentNode = node.getFirstChild();
-            currentNode != null;
-            currentNode = currentNode.getNextSibling()) {
-          if (currentNode instanceof Element currentElement) {
-            members.add(relative(currentElement.getAttribute("value")));
-          }
-        }
-
-        retireInactiveLootSources(connection, statement, path, members);
-        insertActiveNpcLoot(connection, path, members);
-
-        if (statement.executeUpdate("INSERT INTO monster_loot_import VALUES('active-cn-extra-v2')") != 1) {
-          throw new SQLException("Active loot import marker was not saved");
-        }
+        importLootCatalog(connection, statement, path);
         connection.commit();
       } catch (Exception failure) {
-        try {
-          connection.rollback();
-        } catch (SQLException rollbackFailure) {
-          failure.addSuppressed(rollbackFailure);
-        }
+        TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Import active CN loot catalogs failed", currentFailure);
     }
+  }
+
+  private static void importLootCatalog(Connection connection, Statement statement, Path path) throws Exception {
+    prepareLootCatalogTables(statement);
+    try (var rows = statement.executeQuery(
+        "SELECT 1 FROM monster_loot_import WHERE source='active-cn-extra-v2'")) {
+      if (rows.next()) {
+        return;
+      }
+    }
+    var definitions = QuestRulesDao.read(QuestRulesDao.document(path.resolve("DBList.xml")).getDocumentElement())
+        .child("DatabaseList");
+    importConfiguredCategories(connection, path, definitions);
+    var members = activeLootMembers(path, definitions);
+    retireInactiveLootSources(connection, statement, path, members);
+    insertActiveNpcLoot(connection, path, members);
+    if (statement.executeUpdate("INSERT INTO monster_loot_import VALUES('active-cn-extra-v2')") != 1) {
+      throw new SQLException("Active loot import marker was not saved");
+    }
+  }
+
+  private static Set<String> activeLootMembers(Path root, QuestRulesDao.Value definitions) throws Exception {
+    Path catalog = resolve(root, relative(definitions.value("NpcDropInfoListFilePath")));
+    Node list = QuestRulesDao.document(catalog).getElementsByTagName("NpcDropInfoList").item(0);
+    var members = new LinkedHashSet<String>();
+    for (Node node = list.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (node instanceof Element element) {
+        members.add(relative(element.getAttribute("value")));
+      }
+    }
+    return members;
   }
 
   private static String relative(String relativeKey) {
@@ -239,22 +232,25 @@ public final class MonsterLootCatalogMigration {
       throws Exception {
     try (PreparedStatement insertMonsterLootNpc =
         connection.prepareStatement("INSERT OR IGNORE INTO monster_loot_npc VALUES(?,?,?)")) {
-      for (String localText : members) {
-        NodeList localNodeList =
-            QuestRulesDao.document(resolve(path, localText)).getElementsByTagName("item");
-
-        for (int localIndex = 0; localIndex < localNodeList.getLength(); localIndex++) {
-          Element element2 = (Element) localNodeList.item(localIndex);
-          if (element2.getAttribute("type").equals("Apple::Sdb::NpcDropInfo")) {
-            insertMonsterLootNpc.setString(1, QuestRulesDao.read(element2).value("Id"));
-            insertMonsterLootNpc.setString(2, QuestRulesDao.xml(element2));
-            insertMonsterLootNpc.setString(3, localText);
-            insertMonsterLootNpc.addBatch();
-          }
-        }
+      for (String source : members) {
+        addActiveDefinitions(insertMonsterLootNpc, path, source);
       }
-
       insertMonsterLootNpc.executeBatch();
+    }
+  }
+
+  private static void addActiveDefinitions(PreparedStatement statement, Path root, String source)
+      throws Exception {
+    NodeList nodes = QuestRulesDao.document(resolve(root, source)).getElementsByTagName("item");
+    for (int index = 0; index < nodes.getLength(); index++) {
+      Element item = (Element) nodes.item(index);
+      if (!item.getAttribute("type").equals("Apple::Sdb::NpcDropInfo")) {
+        continue;
+      }
+      statement.setString(1, QuestRulesDao.read(item).value("Id"));
+      statement.setString(2, QuestRulesDao.xml(item));
+      statement.setString(3, source);
+      statement.addBatch();
     }
   }
 }

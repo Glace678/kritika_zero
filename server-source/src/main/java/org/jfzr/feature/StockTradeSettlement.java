@@ -156,15 +156,7 @@ final class StockTradeSettlement {
       statement.setInt(1, owner);
       try (ResultSet rows = statement.executeQuery()) {
         while (rows.next()) {
-          long rowId = rows.getLong(1);
-          long serial = (rows.getLong(3) << 32) | (rows.getLong(2) & 0xffffffffL);
-          long uid = serial == 0 ? rowId : serial;
-          if (!uids.add(uid)) {
-            throw new BusinessRejectionException("Duplicate stock item identity");
-          }
-          if (rows.getBoolean(6) && requested.contains(uid)) {
-            eligible.put(uid, new OwnedRow(rowId, rows.getInt(4), rows.getInt(5), uid));
-          }
+          collectOfferedRow(rows, uids, requested, eligible);
         }
       }
     }
@@ -177,6 +169,23 @@ final class StockTradeSettlement {
       ordered.add(row);
     }
     return new InventorySnapshot(uids, ordered);
+  }
+
+  private static void collectOfferedRow(
+      ResultSet rows, Set<Long> uids, Set<Long> requested, Map<Long, OwnedRow> eligible) throws SQLException {
+    long uid = readUniqueUid(rows, uids);
+    if (rows.getBoolean(6) && requested.contains(uid)) {
+      eligible.put(uid, new OwnedRow(rows.getLong(1), rows.getInt(4), rows.getInt(5), uid));
+    }
+  }
+
+  private static long readUniqueUid(ResultSet rows, Set<Long> uids) throws SQLException {
+    long serial = (rows.getLong(3) << 32) | (rows.getLong(2) & 0xffffffffL);
+    long uid = serial == 0 ? rows.getLong(1) : serial;
+    if (!uids.add(uid)) {
+      throw new BusinessRejectionException("Duplicate stock item identity");
+    }
+    return uid;
   }
 
   private static Map<Integer, Integer> planRecipientSlots(
@@ -275,10 +284,7 @@ final class StockTradeSettlement {
       statement.setInt(1, characterId);
       try (ResultSet rows = statement.executeQuery()) {
         while (rows.next()) {
-          long serial64 = (rows.getLong(3) << 32) | (rows.getLong(2) & 0xFFFFFFFFL);
-          if (!uids.add(serial64 != 0L ? serial64 : rows.getLong(1))) {
-            throw new BusinessRejectionException("Duplicate stock item identity");
-          }
+          readUniqueUid(rows, uids);
         }
       }
     }
