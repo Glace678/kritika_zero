@@ -58,6 +58,13 @@ public final class DamageFormulaEngine {
     return inputKey.equals("ELITE") || inputKey.equals("NAMED") || inputKey.equals("CHAMPION");
   }
 
+  private static String monsterRankSuffix(String rank) {
+    if (superior(rank)) {
+      return "SuperiorMonster";
+    }
+    return "BOSS".equals(rank) ? "BossMonster" : "";
+  }
+
   private static double draw(double u) {
     if (!Double.isFinite(u) || u < 0 || u > 1) {
       throw new IllegalArgumentException("RNG draw");
@@ -165,16 +172,7 @@ public final class DamageFormulaEngine {
       amount *= 1 - inputActor.get("DamageMinusRate", 0);
     }
 
-    String target;
-    if (superior(inputActor.rank)) {
-      target = "SuperiorMonster";
-    } else {
-      if (inputActor.rank.equals("BOSS")) {
-        target = "BossMonster";
-      } else {
-        target = "";
-      }
-    }
+    String target = monsterRankSuffix(inputActor.rank);
 
     if (!target.isEmpty()) {
       amount = amount * (1 + actor.get("DamagePlusRateTo" + target, 0))
@@ -200,16 +198,7 @@ public final class DamageFormulaEngine {
       Actor actor, Actor inputActor, double armor, boolean doom, double amount) {
     amount *= 1 - inputActor.get("DamageMinusRate", 0)
         - (actor.rank.equals("NORMAL") ? inputActor.get("OverPowerPenaltyRate", 0) : 0);
-    String src;
-    if (superior(actor.rank)) {
-      src = "SuperiorMonster";
-    } else {
-      if (actor.rank.equals("BOSS")) {
-        src = "BossMonster";
-      } else {
-        src = "";
-      }
-    }
+    String src = monsterRankSuffix(actor.rank);
 
     if (!src.isEmpty()) {
       amount = amount * (1 - inputActor.get("DamageMinusRateFrom" + src, 0))
