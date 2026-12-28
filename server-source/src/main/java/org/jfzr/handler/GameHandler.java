@@ -94,6 +94,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     this.stageSettlement = new StageSettlementSync(inputCtx);
     this.partyService = new org.jfzr.party.PartyRuntimeService(inputCtx);
     org.jfzr.economy.ChatSync.setPartyResolver(this.partyService::memberIdsOf);
+    org.jfzr.fairplay.FairPlayBanStore.bindSessions(inputCtx.database(), inputCtx.sessions());
   }
 
   @Override
@@ -109,16 +110,23 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   @Override
   public void onPacket(Session clientSession, Packet packet) {
+    if (clientSession.isRevoked()) {
+      closeChannelQuietly(clientSession);
+      return;
+    }
     if (clientSession.account().isEmpty()) {
       if (packet.opcode() != OP_SWITCH_CHANNEL
           || !this.ctx.loginFrames().claimSwitch(clientSession, packet.body())) {
         log.warn("[Game] Invalid or expired channel transfer");
-        clientSession.channel().close();
+        closeChannelQuietly(clientSession);
+        return;
+      }
+      if (rejectSuspendedSwitch(clientSession)) {
         return;
       }
       this.ctx.observeReturneeLogin(clientSession);
     } else if (packet.opcode() == OP_SWITCH_CHANNEL) {
-      clientSession.channel().close();
+      closeChannelQuietly(clientSession);
       return;
     }
     try (GameBatch.Scope scope = GameBatch.forSession(this.ctx, clientSession)) {
@@ -126,6 +134,42 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       if (org.jfzr.session.StageRoom.observationEnabled()) {
         clientSession.stageRoom().enableObservation();
       }
+    }
+  }
+
+  private boolean rejectSuspendedSwitch(Session clientSession) {
+    String remoteIp = extractRemoteIp(clientSession);
+    var activeBan =
+        org.jfzr.fairplay.FairPlayBanStore.activeBan(
+            this.ctx.database(), clientSession.account(), 0L, remoteIp);
+    if (activeBan == null) {
+      return false;
+    }
+    log.warn(
+        "[FairPlay] rejected suspended switch-channel account={} ip={} banId={} reason={}",
+        clientSession.account(),
+        remoteIp,
+        activeBan.get("id"),
+        activeBan.get("reason"));
+    clientSession.revoke();
+    closeChannelQuietly(clientSession);
+    return true;
+  }
+
+  private static String extractRemoteIp(Session clientSession) {
+    if (clientSession == null || clientSession.channel() == null) {
+      return "";
+    }
+    var addr = clientSession.channel().remoteAddress();
+    if (addr instanceof java.net.InetSocketAddress isa && isa.getAddress() != null) {
+      return isa.getAddress().getHostAddress();
+    }
+    return "";
+  }
+
+  private static void closeChannelQuietly(Session clientSession) {
+    if (clientSession != null && clientSession.channel() != null) {
+      clientSession.channel().close();
     }
   }
   private static final UnifiedOpcodeDispatcher<GameHandler> UPLINKS = buildRoutes();

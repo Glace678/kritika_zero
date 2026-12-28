@@ -41,6 +41,7 @@ public final class Session {
   private volatile boolean handshakeDone;
   private volatile boolean cryptEnabled;
   private volatile boolean loginBatchSent;
+  private volatile boolean revoked;
   private volatile double combatPlayerMp = -1.0;
   // One authenticated selection per connection. Slots come from CharacterDao, not client payloads.
   private record ManaSeat(int character, double balance) {}
@@ -398,6 +399,14 @@ public final class Session {
 
   public void loginBatchSent(boolean inputLoginBatchSent) {
     this.loginBatchSent = inputLoginBatchSent;
+  }
+
+  public void revoke() {
+    this.revoked = true;
+  }
+
+  public boolean isRevoked() {
+    return this.revoked;
   }
 
   public void enableCrypt(int inputHandshakeEncKey, int inputHandshakeDecKey) {

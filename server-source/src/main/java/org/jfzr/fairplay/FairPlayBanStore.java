@@ -23,8 +23,21 @@ public final class FairPlayBanStore {
   private static final Set<String> VALID_TYPES = Set.of("ACCOUNT", "CHARACTER", "IP");
   private static final Set<Database> INITIALIZED =
       Collections.newSetFromMap(Collections.synchronizedMap(new WeakHashMap<>()));
+  private static final Map<Database, SessionManager> SESSIONS =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
   private FairPlayBanStore() {}
+
+  public static void bindSessions(Database db, SessionManager sessions) {
+    if (db == null) {
+      return;
+    }
+    if (sessions == null) {
+      SESSIONS.remove(db);
+    } else {
+      SESSIONS.put(db, sessions);
+    }
+  }
 
   /**
    * Context for detached audits only. No migration, account lookup, journal write or enforcement.
@@ -224,8 +237,11 @@ public final class FairPlayBanStore {
                     && val.equals(isa.getAddress().getHostAddress());
             default -> false;
           };
-      if (match && clientSession.channel() != null) {
-        clientSession.channel().close();
+      if (match) {
+        clientSession.revoke();
+        if (clientSession.channel() != null) {
+          clientSession.channel().close();
+        }
         kicked++;
       }
     }
@@ -269,9 +285,10 @@ public final class FairPlayBanStore {
                 + " score="
                 + String.format(Locale.ROOT, "%.1f", decision.score());
         banId = ban(connection, targetType, targetVal, duration, reason, "fairplay-engine");
-        kickMatching(sessions, targetType, targetVal);
+        SessionManager activeSessions = sessions != null ? sessions : SESSIONS.get(db);
+        kickMatching(activeSessions, targetType, targetVal);
         if (decision.owner() > 0 && "ACCOUNT".equals(targetType)) {
-          kickMatching(sessions, "CHARACTER", Long.toString(decision.owner()));
+          kickMatching(activeSessions, "CHARACTER", Long.toString(decision.owner()));
         }
       }
     }
