@@ -153,9 +153,10 @@ final class StageCombatWire {
 
   static byte[] buildDestroyActorsReply(byte[] payload) {
     if (payload != null && payload.length >= 12) {
-      int declaredCount = readU32(payload, 4);
+      long declaredCount = Integer.toUnsignedLong(readU32(payload, 4));
       int serialCount = (payload.length - 8 - 8 - 3) / 4;
-      int destroyedCount = Math.min(declaredCount, Math.max(0, serialCount));
+      int maxSerials = Math.max(0, serialCount);
+      int destroyedCount = (int) Math.min(declaredCount, (long) maxSerials);
       PacketWriter packetWriter = new PacketWriter();
       packetWriter.u16(9281);
       packetWriter.u16(14652);
