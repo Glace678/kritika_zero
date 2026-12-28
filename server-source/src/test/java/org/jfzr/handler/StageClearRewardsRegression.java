@@ -13,6 +13,14 @@ public final class StageClearRewardsRegression {
   private static final byte[] CLEAR = new byte[4];
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].startsWith("final-")) {
+      var rules = org.jfzr.feature.DailyMissionRules.load(java.nio.file.Path.of(args[1]));
+      var nativeRule = rules.rules().values().stream()
+          .filter(r -> r.event() == org.jfzr.feature.DailyMissionRules.Event.STAGE_CLEAR)
+          .findFirst().orElseThrow();
+      exerciseDaily(rules, nativeRule, "registered XML", args[0].substring(6));
+      return;
+    }
     if (args.length == 1 && args[0].startsWith("postings-")) {
       checkPostings(args[0].substring("postings-".length()));
       return;
@@ -135,7 +143,7 @@ public final class StageClearRewardsRegression {
     var nativeRule = original.rules().values().stream()
         .filter(r -> r.event() == org.jfzr.feature.DailyMissionRules.Event.STAGE_CLEAR)
         .findFirst().orElseThrow(() -> new AssertionError("No supported original stage-clear rule"));
-    exerciseDaily(original, nativeRule, "registered XML");
+    exerciseDaily(original, nativeRule, "registered XML", null);
     var home = java.nio.file.Files.createTempDirectory("stage-clear-test-period-");
     var dir = home.resolve("Common/Database/DailyTodo");
     java.nio.file.Files.createDirectories(dir);
@@ -156,7 +164,7 @@ public final class StageClearRewardsRegression {
       if (rule == null || rule.period() != org.jfzr.feature.DailyMissionRules.Period.DAY) {
         throw new AssertionError("Explicit synthetic DAY oracle was not loaded");
       }
-      exerciseDaily(day, rule, "synthetic DAY, not commercial XML");
+      exerciseDaily(day, rule, "synthetic DAY, not commercial XML", null);
     } finally {
       for (var name : java.util.List.of("DailyTodoInfo.xml", "DailyTodoInfo_CN.xml")) {
         java.nio.file.Files.deleteIfExists(dir.resolve(name));
@@ -168,7 +176,7 @@ public final class StageClearRewardsRegression {
   }
 
   private static void exerciseDaily(org.jfzr.feature.DailyMissionRules rules,
-      org.jfzr.feature.DailyMissionRules.Rule rule, String source) throws Exception {
+      org.jfzr.feature.DailyMissionRules.Rule rule, String source, String selectedFault) throws Exception {
     boolean once = rule.period() == org.jfzr.feature.DailyMissionRules.Period.ONCE;
     String period = once ? "ONCE" : "2026-01-01";
     String stage = rule.targets().containsKey("*") ? "fixture_clear" : rule.targets().keySet().iterator().next();
@@ -189,6 +197,7 @@ public final class StageClearRewardsRegression {
           throw new AssertionError("Failed daily record leaked a license or a consumed event");
         }
         sql.execute("DROP TRIGGER block_daily");
+        verifyFinalClearFaults(connection, stage, early, selectedFault);
         var good = StageClearRewards.commit(connection, 7, "daily_retry", stage, "NORMAL", 2, CLEAR, early);
         if (!good.committed()) {
           throw new AssertionError("The actual daily retry was not committed");
@@ -212,6 +221,56 @@ public final class StageClearRewardsRegression {
         java.nio.file.Files.deleteIfExists(home.resolve("fixture.sqlite" + suffix));
       }
       java.nio.file.Files.deleteIfExists(home);
+    }
+  }
+
+  private static void verifyFinalClearFaults(Connection db, String stage,
+      org.jfzr.feature.DailyMissionService daily, String selected) throws Exception {
+    var modes = selected == null
+        ? java.util.List.of("receipt-deleted", "receipt-rewritten", "gold-rewritten", "daily-removes-receipt")
+        : java.util.List.of(selected);
+    for (String mode : modes) {
+      verifyFinalClearFault(db, stage, daily, mode);
+    }
+  }
+
+  private static void verifyFinalClearFault(Connection db, String stage,
+      org.jfzr.feature.DailyMissionService daily, String mode) throws Exception {
+    String trigger = switch (mode) {
+      case "receipt-deleted" -> "AFTER INSERT ON stage_clear_commit"
+          + " BEGIN DELETE FROM stage_clear_commit WHERE character_id=7 AND run_id=NEW.run_id; END";
+      case "receipt-rewritten" -> "AFTER INSERT ON stage_clear_commit"
+          + " BEGIN UPDATE stage_clear_commit SET clear_gold=900 WHERE character_id=7 AND run_id=NEW.run_id; END";
+      case "gold-rewritten" -> "AFTER UPDATE OF gold ON game_character WHEN NEW.id=7"
+          + " BEGIN UPDATE game_character SET gold=777 WHERE id=7; END";
+      case "daily-removes-receipt" -> "AFTER INSERT ON p4_daily_evidence"
+          + " BEGIN DELETE FROM stage_clear_commit WHERE character_id=7 AND run_id='daily_retry'; END";
+      default -> throw new IllegalArgumentException(mode);
+    };
+    try (var sql = db.createStatement()) {
+      sql.execute("CREATE TRIGGER final_clear_fault " + trigger);
+      expectFinalClearFailure(db, stage, daily, mode);
+      expectTotals(db, 100, 0);
+      if (scalar(db, "SELECT count(*) FROM character_stage_clear") != 0
+          || scalar(db, "SELECT count(*) FROM character_stage_license WHERE difficulty='HARD'") != 0
+          || scalar(db, "SELECT count(*) FROM p4_daily_evidence") != 0
+          || scalar(db, "SELECT count(*) FROM p4_daily_counter") != 0) {
+        throw new AssertionError("Final storage fault left a permit, progress or event");
+      }
+      sql.execute("DROP TRIGGER final_clear_fault");
+      System.out.println("FINAL_CLEAR_FAULT " + mode + " gold/receipt/permit/daily rollback");
+    }
+  }
+
+  private static void expectFinalClearFailure(Connection db, String stage,
+      org.jfzr.feature.DailyMissionService daily, String mode) throws Exception {
+    try {
+      StageClearRewards.commit(db, 7, "daily_retry", stage, "NORMAL", 2, CLEAR, daily);
+      throw new AssertionError("A final stage-clear write reported success: " + mode);
+    } catch (SQLException expected) {
+      if (!expected.getMessage().contains("Stage-clear")) {
+        throw expected;
+      }
     }
   }
 

@@ -152,8 +152,11 @@ final class StageClearRewards {
     }
     try (var tx = new org.jfzr.feature.WriteTxn(conn)) {
       var result = executeClearTxn(conn, charId, runId, stageId, difficulty, seconds, body);
-      if (result.committed() && daily != null) {
-        daily.record(conn, charId, "clear:" + runId, DailyMissionRules.Event.STAGE_CLEAR, stageId);
+      if (result.committed()) {
+        if (daily != null) {
+          daily.record(conn, charId, "clear:" + runId, DailyMissionRules.Event.STAGE_CLEAR, stageId);
+        }
+        verifyClearCommit(conn, charId, runId, stageId, seconds, body, result);
       }
       tx.commit();
       return result;
@@ -245,6 +248,37 @@ final class StageClearRewards {
         throw new SQLException("Stage-clear receipt was not persisted");
       }
     }
+  }
+
+  // Verify the final transaction state after daily progress as well as the original core writes.
+  private static void verifyClearCommit(Connection conn, long charId, String runId,
+      String stageId, float seconds, byte[] body, ClearCommitResult result) throws SQLException {
+    String sql = """
+        SELECT stage_id,difficulty,clear_time_sec,clear_exp,clear_gold,body_hash
+        FROM stage_clear_commit WHERE character_id=? AND run_id=?
+        """;
+    try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, charId);
+      query.setString(2, runId);
+      try (var row = query.executeQuery()) {
+        if (!row.next() || !matchesClearCommit(row, stageId, seconds, body, result)) {
+          throw new SQLException("Stage-clear receipt was not persisted");
+        }
+      }
+    }
+    if (readCharacterGold(conn, charId) != result.goldAfter()) {
+      throw new SQLException("Stage-clear gold was not persisted");
+    }
+  }
+
+  private static boolean matchesClearCommit(ResultSet row, String stageId, float seconds,
+      byte[] body, ClearCommitResult result) throws SQLException {
+    return stageId.equals(row.getString(1))
+        && result.difficulty().equals(row.getString(2))
+        && row.getFloat(3) == seconds
+        && row.getLong(4) == result.expGranted()
+        && row.getLong(5) == result.goldAfter() - result.goldBefore()
+        && sha256Short(body).equals(row.getString(6));
   }
 
   private static boolean alreadySettledByCard(Connection conn, long charId, String runId)
