@@ -15,72 +15,98 @@ final class SqlScript {
   private SqlScript() {}
 
   static List<String> statements(String sql) {
-    var result = new ArrayList<String>();
-    var current = new StringBuilder();
-    var leading = new ArrayList<String>(3);
-    boolean trigger = false, boundary = false, complete = false;
-    int i = 0;
-    while (i < sql.length()) {
-      char c = sql.charAt(i), next = i + 1 < sql.length() ? sql.charAt(i + 1) : 0;
-      if (c == '-' && next == '-') {
-        i = skipLineComment(sql, i);
-        current.append(' ');
-        continue;
+    return new Reader(sql).statements();
+  }
+
+  private static final class Reader {
+    private final String sql;
+    private final List<String> result = new ArrayList<>();
+    private final StringBuilder current = new StringBuilder();
+    private final List<String> leading = new ArrayList<>(3);
+    private int position;
+    private boolean trigger, boundary, complete;
+
+    Reader(String sql) {
+      this.sql = sql;
+    }
+
+    List<String> statements() {
+      while (position < sql.length()) {
+        scan();
       }
-      if (c == '/' && next == '*') {
-        i = skipBlockComment(sql, i);
-        current.append(' ');
-        continue;
+      if (trigger && !complete) {
+        throw new IllegalArgumentException("Unterminated SQLite trigger");
       }
-      if (c == '\'' || c == '"' || c == '`' || c == '[') {
-        int end = quotedEnd(sql, i, c == '[' ? ']' : c, c != '[');
-        current.append(sql, i, end);
-        i = end;
+      if (!current.toString().isBlank()) {
+        result.add(current.toString().trim());
+      }
+      return result;
+    }
+
+    private void scan() {
+      char symbol = sql.charAt(position);
+      char next = position + 1 < sql.length() ? sql.charAt(position + 1) : 0;
+      if (symbol == '-' && next == '-') {
+        position = skipLineComment(sql, position);
+        current.append(' ');
+        return;
+      }
+      if (symbol == '/' && next == '*') {
+        position = skipBlockComment(sql, position);
+        current.append(' ');
+        return;
+      }
+      if (symbol == '\'' || symbol == '"' || symbol == '`' || symbol == '[') {
+        readQuoted(symbol);
+        return;
+      }
+      if (Character.isLetter(symbol) || symbol == '_') {
+        readWord();
+        return;
+      }
+      current.append(symbol);
+      position++;
+      if (symbol == ';') {
+        finishAtSeparator();
+      } else if (!Character.isWhitespace(symbol)) {
         boundary = false;
         complete = false;
-        continue;
-      }
-      if (Character.isLetter(c) || c == '_') {
-        int start = i;
-        i = wordEnd(sql, start);
-        String word = sql.substring(start, i).toUpperCase(Locale.ROOT);
-        trigger = trackTriggerKeyword(leading, word, trigger);
-        complete = trigger && boundary && "END".equals(word);
-        boundary = false;
-        current.append(sql, start, i);
-        continue;
-      }
-      current.append(c);
-      i++;
-      if (c == ';') {
-        if (!trigger || complete) {
-          String statement = current.toString().trim();
-          if (!statement.equals(";")) {
-            result.add(statement);
-          }
-
-          current.setLength(0);
-          leading.clear();
-          trigger = false;
-          boundary = false;
-          complete = false;
-        } else {
-          boundary = true;
-        }
-      } else if (!Character.isWhitespace(c)) {
-        boundary = false;
-        complete = false;
       }
     }
-    if (trigger && !complete) {
-      throw new IllegalArgumentException("Unterminated SQLite trigger");
+
+    private void readQuoted(char symbol) {
+      int end = quotedEnd(sql, position, symbol == '[' ? ']' : symbol, symbol != '[');
+      current.append(sql, position, end);
+      position = end;
+      boundary = false;
+      complete = false;
     }
 
-    if (!current.toString().isBlank()) {
-      result.add(current.toString().trim());
+    private void readWord() {
+      int start = position;
+      position = wordEnd(sql, position);
+      String word = sql.substring(start, position).toUpperCase(Locale.ROOT);
+      trigger = trackTriggerKeyword(leading, word, trigger);
+      complete = trigger && boundary && "END".equals(word);
+      boundary = false;
+      current.append(sql, start, position);
     }
 
-    return result;
+    private void finishAtSeparator() {
+      if (trigger && !complete) {
+        boundary = true;
+        return;
+      }
+      String statement = current.toString().trim();
+      if (!statement.equals(";")) {
+        result.add(statement);
+      }
+      current.setLength(0);
+      leading.clear();
+      trigger = false;
+      boundary = false;
+      complete = false;
+    }
   }
 
   private static int skipLineComment(String sql, int i) {

@@ -36,23 +36,24 @@ public final class ProgressionMigration {
         throw new IllegalStateException("Missing progression schema");
       }
 
-      connection.setAutoCommit(false);
-
-      try {
-        for (String text :
-            Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
-          statement.execute(text);
-        }
-
-        importOrdinaryRules(connection, path);
-
-        connection.commit();
-      } catch (Exception failure) {
-        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      applyTransaction(connection, statement, input, path);
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Import ordinary experience curve failed", currentFailure);
+    }
+  }
+
+  private static void applyTransaction(Connection connection, Statement statement, InputStream input, Path path)
+      throws Exception {
+    connection.setAutoCommit(false);
+    try {
+      for (String text : Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
+        statement.execute(text);
+      }
+      importOrdinaryRules(connection, path);
+      connection.commit();
+    } catch (Exception failure) {
+      org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
+      throw failure;
     }
   }
 
@@ -118,7 +119,7 @@ public final class ProgressionMigration {
     }
   }
 
-  private static int importExperienceCurve(Connection connection, Element element) throws Exception {
+  private static HashSet<Integer> existingLevels(Connection connection) throws SQLException {
     var existing = new HashSet<Integer>();
     try (var statement = connection.createStatement();
         var rows = statement.executeQuery("SELECT level FROM character_exp_curve")) {
@@ -126,7 +127,11 @@ public final class ProgressionMigration {
         existing.add(rows.getInt(1));
       }
     }
+    return existing;
+  }
 
+  private static int importExperienceCurve(Connection connection, Element element) throws Exception {
+    var existing = existingLevels(connection);
     int number = 0, missing = 0;
     try (var insert = connection.prepareStatement("INSERT OR IGNORE INTO character_exp_curve VALUES(?,?,?)")) {
       for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
@@ -141,10 +146,7 @@ public final class ProgressionMigration {
         if (existing.contains(number)) {
           continue;
         }
-        insert.setInt(1, number);
-        insert.setLong(2, required);
-        insert.setString(3, "ExpTable.xml#ExpTable[" + (number - 1) + "]");
-        insert.addBatch();
+        addCurveRow(insert, number, required);
         missing++;
       }
       if (missing != 0) {
@@ -153,6 +155,13 @@ public final class ProgressionMigration {
       }
     }
     return number;
+  }
+
+  private static void addCurveRow(PreparedStatement insert, int level, long required) throws SQLException {
+    insert.setInt(1, level);
+    insert.setLong(2, required);
+    insert.setString(3, "ExpTable.xml#ExpTable[" + (level - 1) + "]");
+    insert.addBatch();
   }
 
   private static void requireCompleteCurve(Connection connection, int levels) throws SQLException {
