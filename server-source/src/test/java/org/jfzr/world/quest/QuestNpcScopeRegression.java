@@ -6,8 +6,12 @@
 
 package org.jfzr.world.quest;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -15,6 +19,8 @@ import java.util.List;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.QuestDao;
 import org.jfzr.data.dao.QuestRulesDao;
+import org.jfzr.data.dao.QuestRulesDao.Rule;
+import org.jfzr.data.dao.QuestRulesDao.Value;
 import org.jfzr.data.dao.QuestRuntimeDao;
 
 public final class QuestNpcScopeRegression {
@@ -33,6 +39,10 @@ public final class QuestNpcScopeRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && args[0].equals("--owned-statement-reuse")) {
+      statementReuse();
+      return;
+    }
     check(args.length == 2, "Expected fixture and phase");
     Path file = Path.of(args[0]).toRealPath();
     Path home = Path.of(System.getProperty("java.io.tmpdir")).toRealPath();
@@ -44,6 +54,85 @@ public final class QuestNpcScopeRegression {
       fixture(db, args[1]);
       new QuestNpcScopeRegression(db).run(file, args[1]);
     }
+  }
+
+  private static void statementReuse() throws Exception {
+    try (var db = DriverManager.getConnection("jdbc:sqlite::memory:"); var sql = db.createStatement()) {
+      int[] preparations = {0};
+      Connection counted = countingConnection(db, preparations);
+      Rule noStage = ordinaryNpcRule(false);
+      Rule rule = ordinaryNpcRule(true);
+      expectBlank(counted, noStage, preparations, "no-stage", false);
+      sql.execute("""
+          CREATE TABLE character_quest_objective(
+            character_id INTEGER,quest_id TEXT,condition_type TEXT,condition_key TEXT,approved_stages TEXT)
+          """);
+      sql.execute("""
+          INSERT INTO character_quest_objective VALUES
+            (2,'OwnedQuest','ID','A',''),(1,'Other','ID','A',''),
+            (1,'OwnedQuest','OTHER','B',''),(1,'OwnedQuest','ID','A','Stage_A'),
+            (1,'OwnedQuest','ID','C','')
+          """);
+      expectBlank(counted, rule, preparations, "last-match", true);
+      sql.execute("DELETE FROM character_quest_objective WHERE character_id=1 AND condition_key='C'");
+      expectBlank(counted, rule, preparations, "no-match", false);
+      sql.execute("INSERT INTO character_quest_objective VALUES(1,'OwnedQuest','ID','A','')");
+      expectBlank(counted, rule, preparations, "first-match", true);
+      sql.execute("DROP TABLE character_quest_objective");
+      expectMissingTable(counted, rule, preparations);
+    }
+  }
+
+  private static Connection countingConnection(Connection db, int[] preparations) {
+    return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
+        new Class<?>[] {Connection.class}, (proxy, method, args) -> {
+          if (method.getName().equals("prepareStatement")) {
+            preparations[0]++;
+          }
+          try {
+            return method.invoke(db, args);
+          } catch (InvocationTargetException failure) {
+            throw failure.getCause();
+          }
+        });
+  }
+
+  private static void expectBlank(Connection db, Rule rule, int[] counts, String name, boolean expected)
+      throws SQLException {
+    counts[0] = 0;
+    boolean actual = QuestNpcScope.hasBlankLegacyStage(db, 1, rule);
+    check(actual == expected, name + ": incorrect result");
+    System.out.printf("OWNED_SCOPE %s %s %d%n", name, actual, counts[0]);
+  }
+
+  private static void expectMissingTable(Connection db, Rule rule, int[] counts) throws SQLException {
+    counts[0] = 0;
+    try {
+      QuestNpcScope.hasBlankLegacyStage(db, 1, rule);
+      throw new AssertionError("Failed query was swallowed");
+    } catch (SQLException failure) {
+      check(failure.getMessage().contains("no such table"), "Changed primary database failure");
+    }
+    System.out.printf("OWNED_SCOPE missing-table preserved %d%n", counts[0]);
+  }
+
+  private static Rule ordinaryNpcRule(boolean inherits) {
+    var goals = List.of(ordinaryNpcGoal("A"), ordinaryNpcGoal("B"), ordinaryNpcGoal("C"));
+    Value stageIds = new Value("StageIds", "array", "",
+        inherits ? List.of(leaf("item", "wstring", "Stage_A")) : List.of());
+    Value npcs = new Value("NpcConditions", "array", "", goals);
+    Value complete = new Value("CompleteCondition", "owned", "", List.of(npcs));
+    return new Rule("OwnedQuest", "owned", 1, new Value("Quest", "owned", "", List.of(stageIds, complete)));
+  }
+
+  private static Value ordinaryNpcGoal(String key) {
+    return new Value("item", "Apple::StaticDatabase::Quest::Condition::NpcCondition", "", List.of(
+        leaf("Type", "NpcConditionType", "ID"), leaf("Key", "wstring", key),
+        leaf("Value", "uint32", "1")));
+  }
+
+  private static Value leaf(String name, String type, String value) {
+    return new Value(name, type, value, List.of());
   }
 
   private static void fixture(Database db, String phase) throws Exception {
