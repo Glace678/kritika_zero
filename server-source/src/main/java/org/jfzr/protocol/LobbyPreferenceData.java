@@ -12,6 +12,10 @@ import java.util.Base64;
 import org.jfzr.data.Database;
 
 final class LobbyPreferenceData {
+  static final int MAX_ACCOUNT_OPTION_BYTES = 262_144;
+  static final int MAX_ACCOUNT_OPTION_EXPANSION_RATIO = 64;
+  private static final int MIN_RATIO_CHECK_BYTES = 4096;
+
   private LobbyPreferenceData() {}
 
   record StoredAccountOption(String json, boolean reset) {}
@@ -51,15 +55,24 @@ final class LobbyPreferenceData {
     byte[] compressed = Base64.getDecoder().decode(parts[0]);
     int inputBytes = Integer.parseInt(parts[1]);
     int outputBytes = Integer.parseInt(parts[2]);
-    if (inputBytes != compressed.length
+    if (inputBytes <= 0
+        || inputBytes != compressed.length
         || outputBytes < 2
-        || outputBytes > 8388608
+        || outputBytes > MAX_ACCOUNT_OPTION_BYTES
         || (outputBytes & 1) != 0) {
       throw new IllegalArgumentException("Invalid account option sizes");
     }
+    if (outputBytes > MIN_RATIO_CHECK_BYTES
+        && outputBytes > (long) inputBytes * MAX_ACCOUNT_OPTION_EXPANSION_RATIO) {
+      throw new IllegalArgumentException("Account option compression ratio exceeds limit");
+    }
     byte[] json =
         RawLzmaCodec.decompressSized(
-            compressed, new RawLzmaCodec.Properties(3, 0, 2, 16384), outputBytes);
+            compressed,
+            new RawLzmaCodec.Properties(3, 0, 2, 16384),
+            outputBytes,
+            MAX_ACCOUNT_OPTION_BYTES,
+            MAX_ACCOUNT_OPTION_EXPANSION_RATIO);
     try (var connection = db.open()) {
       String decoded =
           StandardCharsets.UTF_16LE.newDecoder().decode(java.nio.ByteBuffer.wrap(json)).toString();
