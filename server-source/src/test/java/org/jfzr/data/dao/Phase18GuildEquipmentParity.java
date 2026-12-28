@@ -82,6 +82,101 @@ public final class Phase18GuildEquipmentParity {
         "another character lost its application");
   }
 
+  private static void creationSetup(Database db) throws Exception {
+    sql(db, "CREATE TABLE game_guild(id INTEGER PRIMARY KEY,guild_id TEXT UNIQUE,promotion,"
+            + "master_character_id,level DEFAULT 1,capacity,novice DEFAULT 0,hidden DEFAULT 0,"
+            + "notice_title DEFAULT '',notice_content DEFAULT '',notice_writer DEFAULT '',notice_time DEFAULT 0)",
+        "CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY,guild_id INTEGER,grade,joined_at)",
+        "CREATE TABLE guild_application(guild_id INTEGER,character_id INTEGER,memo,created_at,"
+            + "PRIMARY KEY(guild_id,character_id))",
+        "CREATE TABLE guild_invitation(character_id INTEGER)",
+        "CREATE TABLE game_character(id INTEGER PRIMARY KEY,level INTEGER,gold INTEGER)",
+        "CREATE TABLE guild_rule(key,value)",
+        "INSERT INTO game_character VALUES(21,25,1000),(22,5,1000),(23,25,10)",
+        "INSERT INTO guild_rule VALUES('MaxGuildIdLength','12'),('MaxPromotion','32'),"
+            + "('GuildCreatableLevel','20'),('CostToCreateGuild','100'),"
+            + "('DefaultMaxGuildMember','8'),('MaxApplicantCount','8')");
+  }
+
+  private static void expectOrdinaryFailure(Runnable action) {
+    try {
+      action.run();
+      throw new AssertionError("ordinary guild persistence returned false success");
+    } catch (IllegalStateException failure) {
+      check(failure.getCause() instanceof java.sql.SQLException, "underlying SQLite failure lost");
+    }
+  }
+
+  private static void ordinaryCreate(Path root, String mode) throws Exception {
+    try (var db = new Database(root.resolve("owned-guild-creation.db").toString())) {
+      creationSetup(db);
+      var store = new GuildDao(db);
+      if (mode.equals("normal")) {
+        check(store.create(21, " BAD", "memo").result() == 3, "invalid name");
+        check(store.create(21, "abcdefghijklz", "memo").result() == 10, "name limit");
+        check(store.create(21, "Practice", "x".repeat(33)).result() == 11, "promotion limit");
+        check(store.create(99, "Practice", "memo").result() == 1, "unknown role");
+        check(store.create(22, "Practice", "memo").result() == 6, "original level rule");
+        check(store.create(23, "Practice", "memo").result() == 5, "original cost rule");
+      } else {
+        String fault = switch (mode) {
+          case "fee-rewrite" -> "CREATE TRIGGER fault AFTER UPDATE OF gold ON game_character"
+              + " BEGIN UPDATE game_character SET gold=old.gold WHERE id=new.id; END";
+          case "promotion-rewrite" -> "CREATE TRIGGER fault AFTER INSERT ON game_guild"
+              + " BEGIN UPDATE game_guild SET promotion='changed' WHERE id=new.id; END";
+          case "capacity-rewrite" -> "CREATE TRIGGER fault AFTER INSERT ON game_guild"
+              + " BEGIN UPDATE game_guild SET capacity=1 WHERE id=new.id; END";
+          default -> throw new IllegalArgumentException(mode);
+        };
+        sql(db, fault);
+        expectOrdinaryFailure(() -> store.create(21, "Practice", "memo"));
+        check(count(db, "SELECT gold FROM game_character WHERE id=21") == 1000, "failed debit changed balance");
+        check(count(db, "SELECT count(*) FROM game_guild") == 0, "failed creation left guild");
+        check(count(db, "SELECT count(*) FROM guild_member") == 0, "failed creation left member");
+        sql(db, "DROP TRIGGER fault");
+      }
+      var created = store.create(21, "Practice", "memo");
+      check(created.changed() && created.result() == 0 && created.guild().capacity() == 8, "normal creation");
+      check(store.create(21, "Practice", "memo").result() == 8, "creation replay");
+      check(count(db, "SELECT gold FROM game_character WHERE id=21") == 900, "exactly one debit");
+      check(count(db, "SELECT count(*) FROM guild_member") == 1, "exactly one membership");
+      check(count(db, "SELECT gold FROM game_character WHERE id=22") == 1000, "another role changed");
+      System.out.println("PASS ordinary guild creation " + mode);
+    }
+  }
+
+  private static void ordinaryApplication(Path root, String mode) throws Exception {
+    try (var db = new Database(root.resolve("owned-guild-application.db").toString())) {
+      seed(db);
+      var store = new GuildDao(db);
+      check(store.apply(22, 1, "TEST", "other").changed(), "another applicant");
+      boolean replacement = mode.equals("application-rewrite");
+      if (replacement) {
+        check(store.apply(21, 1, "TEST", "first").changed(), "initial application");
+      }
+      String trigger = replacement
+          ? "CREATE TRIGGER fault AFTER UPDATE ON guild_application WHEN new.character_id=21"
+              + " BEGIN UPDATE guild_application SET memo=old.memo WHERE character_id=21; END"
+          : "CREATE TRIGGER fault BEFORE INSERT ON guild_application WHEN new.character_id=21"
+              + " BEGIN SELECT RAISE(IGNORE); END";
+      sql(db, trigger);
+      expectOrdinaryFailure(() -> store.apply(21, 1, "TEST", "latest"));
+      check(count(db, "SELECT count(*) FROM guild_application WHERE character_id=21") == (replacement ? 1 : 0),
+          "failed application changed row count");
+      if (replacement) {
+        check(count(db, "SELECT count(*) FROM guild_application WHERE character_id=21 AND memo='first'") == 1,
+            "failed replacement lost last memo");
+      }
+      sql(db, "DROP TRIGGER fault");
+      check(store.apply(21, 1, "TEST", "latest").changed(), "retry");
+      check(count(db, "SELECT count(*) FROM guild_application WHERE character_id=21 AND memo='latest'") == 1,
+          "memo not persisted");
+      check(count(db, "SELECT count(*) FROM guild_application WHERE character_id=22 AND memo='other'") == 1,
+          "unrelated applicant changed");
+      System.out.println("PASS ordinary guild application " + mode);
+    }
+  }
+
   private static void equipment(Database db) {
     var store = new EquipmentDao(db);
     check(store.mainWeaponId(21) == 201L && store.mainWeaponId(22) == 301L, "gear owner mismatch");
@@ -413,6 +508,16 @@ public final class Phase18GuildEquipmentParity {
   }
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && "--ordinary-guild-create".equals(args[0])) {
+      Path root = Path.of(args[1]);
+      Files.createDirectories(root);
+      if (args[2].startsWith("application-")) {
+        ordinaryApplication(root, args[2]);
+      } else {
+        ordinaryCreate(root, args[2]);
+      }
+      return;
+    }
     if (args.length == 2 && "--ordinary-direct-catalog".equals(args[0])) {
       directCatalog(Files.createDirectory(Path.of(args[1])));
       return;
