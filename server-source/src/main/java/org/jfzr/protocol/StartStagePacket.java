@@ -10,7 +10,6 @@ public final class StartStagePacket {
   public static final int OFF_FLAG = 8;
   public static final int OFF_GATE_LEN = 9;
   public static final int OFF_GATE = 11;
-  private static final int MIN_LEN = 11;
 
   private StartStagePacket() {}
 
@@ -56,17 +55,6 @@ public final class StartStagePacket {
     } else {
       return number != 0;
     }
-  }
-
-  private static int readU16(byte[] payload, int offset) {
-    return payload[offset] & 0xFF | (payload[offset + 1] & 0xFF) << 8;
-  }
-
-  private static int readU32(byte[] payload, int offset) {
-    return payload[offset] & 0xFF
-        | (payload[offset + 1] & 0xFF) << 8
-        | (payload[offset + 2] & 0xFF) << 16
-        | (payload[offset + 3] & 0xFF) << 24;
   }
 
   public static record Result(
