@@ -23,11 +23,11 @@ final class ClassSkillCatalog {
   ClassSkillCatalog(Database db) { this.db = db; }
 
   List<ClassSkillDao.Skill> listByClass(String listByClassKey) {
-    if (!(listByClassKey != null && !listByClassKey.isBlank())) {
+    if (listByClassKey == null || listByClassKey.isBlank()) {
       return List.of();
     }
 
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<ClassSkillDao.Skill>();
 
     try (Connection connection = this.db.open();
         PreparedStatement findClassSkill =
@@ -55,7 +55,7 @@ final class ClassSkillCatalog {
   }
 
   List<ClassSkillDao.Skill> listDefaults(String listDefaultsKey) {
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<ClassSkillDao.Skill>();
 
     for (ClassSkillDao.Skill currentSkill : this.listByClass(listDefaultsKey)) {
       if ("default".equalsIgnoreCase(currentSkill.source())) {
@@ -87,74 +87,48 @@ final class ClassSkillCatalog {
     return orderedLookup;
   }
 
-  String findSpecial(String findSpecialKey, String inputFindSpecialKey) {
-    List entries = this.listBlanksafe(findSpecialKey);
-    String text = null;
-    String currentText = null;
-    String localText = findSpecialKey == null ? "" : findSpecialKey.toLowerCase();
-
-    for (ClassSkillDao.Skill currentSkill :
-        (java.lang.Iterable<ClassSkillDao.Skill>) (java.lang.Iterable<?>) (entries)) {
-      String currentSkillId = currentSkill.skillId();
-      if (!(currentSkillId != null)) {
+  String findSpecial(String classCode, String kind) {
+    var entries = listByClass(classCode);
+    boolean mastery = "mastery".equals(kind);
+    if (!mastery && !"dodge".equals(kind)) {
+      return null;
+    }
+    String preferred = classCode == null ? "" : classCode.toLowerCase();
+    String fallback = null;
+    for (Skill skill : entries) {
+      String id = skill.skillId();
+      if (id == null || !id.contains(mastery ? "AtkMastery" : "DodgeAction")) {
         continue;
       }
-
-      boolean enabled;
-      if ("mastery".equals(inputFindSpecialKey)) {
-        enabled =
-            currentSkillId.contains("AtkMastery") || currentSkillId.contains("NormalAtkMastery");
-      } else {
-        if (!"dodge".equals(inputFindSpecialKey)) {
-          continue;
-        }
-
-        enabled = currentSkillId.contains("DodgeAction");
+      if (id.toLowerCase().contains(preferred)) {
+        return id;
       }
-
-      if (enabled) {
-        if (!currentSkillId.toLowerCase().startsWith(localText)
-            && !currentSkillId.toLowerCase().contains(localText)) {
-          if (currentText == null) {
-            currentText = currentSkillId;
-          }
-        } else if (text == null) {
-          text = currentSkillId;
-        }
+      if (fallback == null) {
+        fallback = id;
       }
     }
-
-    return text != null ? text : currentText;
+    return fallback;
   }
 
-  private List<ClassSkillDao.Skill> listBlanksafe(String listBlanksafeKey) {
-    return listBlanksafeKey != null && !listBlanksafeKey.isBlank()
-        ? this.listByClass(listBlanksafeKey)
-        : List.of();
-  }
-
-  private static int parseHash(String hashKey) {
-    if (hashKey != null && !hashKey.isBlank()) {
-      hashKey = hashKey.trim();
-
-      try {
-        return !hashKey.startsWith("0x") && !hashKey.startsWith("0X")
-            ? Integer.parseInt(hashKey)
-            : Integer.parseInt(hashKey.substring(2), 16);
-      } catch (NumberFormatException numberFormatException) {
-        return 0;
-      }
-    } else {
+  private static int parseHash(String value) {
+    if (value == null || value.isBlank()) {
+      return 0;
+    }
+    value = value.trim();
+    try {
+      return value.startsWith("0x") || value.startsWith("0X")
+          ? Integer.parseInt(value.substring(2), 16) : Integer.parseInt(value);
+    } catch (NumberFormatException malformed) {
       return 0;
     }
   }
 
   List<String> initialSkillIds(String initialSkillIdsKey, int initialSkillIdsIndex) {
-    if (!(initialSkillIdsKey != null && !initialSkillIdsKey.isBlank())) {
+    if (initialSkillIdsKey == null || initialSkillIdsKey.isBlank()) {
       return List.of();
     }
 
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<String>();
 
     try (Connection connection = this.db.open();
         PreparedStatement findSkill =
@@ -206,11 +180,11 @@ final class ClassSkillCatalog {
   }
 
   List<String> slotSkillIds(String slotSkillIdsKey, int slotSkillIdsIndex) {
-    if (!(slotSkillIdsKey != null && !slotSkillIdsKey.isBlank())) {
+    if (slotSkillIdsKey == null || slotSkillIdsKey.isBlank()) {
       return List.of();
     }
 
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<String>();
 
     try (Connection connection = this.db.open();
         PreparedStatement findSkill =
@@ -256,8 +230,8 @@ final class ClassSkillCatalog {
   }
 
   List<String> transferSkillIds(long transferSkillIdsId, String transferSkillIdsKey) {
-    ArrayList entries = new ArrayList();
-    if (!(transferSkillIdsKey != null && !transferSkillIdsKey.isBlank())) {
+    var entries = new ArrayList<String>();
+    if (transferSkillIdsKey == null || transferSkillIdsKey.isBlank()) {
       return entries;
     }
 
@@ -287,8 +261,8 @@ final class ClassSkillCatalog {
   }
 
   Map<String, String> skillTypesOf(List<String> entries) {
-    HashMap lookup = new HashMap();
-    if (!(entries != null && !entries.isEmpty())) {
+    var lookup = new HashMap<String, String>();
+    if (entries == null || entries.isEmpty()) {
       return lookup;
     }
 
@@ -303,7 +277,7 @@ final class ClassSkillCatalog {
     try (Connection connection = this.db.open();
         PreparedStatement statement = connection.prepareStatement(textBuilder.toString()); ) {
       for (int currentIndex = 0; currentIndex < entries.size(); currentIndex++) {
-        statement.setString(currentIndex + 1, (String) entries.get(currentIndex));
+        statement.setString(currentIndex + 1, entries.get(currentIndex));
       }
 
       try (ResultSet rows = statement.executeQuery()) {

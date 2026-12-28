@@ -55,14 +55,13 @@ final class MailMilestones {
       return false;
     }
 
-    try (var findGameCharacter =
-        inputConnection.prepareStatement(
-            "SELECT ch.level,m.milestone FROM game_character ch LEFT JOIN track2_mail m "
-                + "ON m.owner=ch.id AND m.milestone>=0 WHERE ch.id=?")) {
-      findGameCharacter.setLong(1, owner);
-      try (var rows = findGameCharacter.executeQuery()) {
-        int level = 0;
-        var recorded = new java.util.HashSet<Integer>();
+    int level = 0;
+    var recorded = new HashSet<Integer>();
+    String sql = "SELECT ch.level,m.milestone FROM game_character ch LEFT JOIN track2_mail m "
+        + "ON m.owner=ch.id AND m.milestone>=0 WHERE ch.id=?";
+    try (var query = inputConnection.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      try (var rows = query.executeQuery()) {
         while (rows.next()) {
           level = rows.getInt(1);
           int mark = rows.getInt(2);
@@ -70,15 +69,14 @@ final class MailMilestones {
             recorded.add(mark);
           }
         }
-        for (Gift gift : GIFTS) {
-          if (gift.level <= level && !recorded.contains(gift.level)) {
-            return true;
-          }
-        }
-
-        return false;
       }
     }
+    for (var gift : GIFTS) {
+      if (gift.level <= level && !recorded.contains(gift.level)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static boolean matchesMilestone(Connection connection, long owner, Message mail)
@@ -87,6 +85,7 @@ final class MailMilestones {
       return false;
     }
     String sql = "SELECT milestone FROM track2_mail WHERE owner=? AND id=? AND claimed=1 AND deleted=0";
+    int level;
     try (var query = connection.prepareStatement(sql)) {
       query.setLong(1, owner);
       query.setLong(2, mail.id());
@@ -94,15 +93,15 @@ final class MailMilestones {
         if (!rows.next()) {
           return false;
         }
-        int level = rows.getInt(1);
-        for (Gift gift : GIFTS) {
-          if (gift.level() == level && gift.title().equals(mail.title())
-              && gift.gold() == mail.gold() && gift.stones() == mail.count()) {
-            return true;
-          }
-        }
-        return false;
+        level = rows.getInt(1);
       }
     }
+    for (var gift : GIFTS) {
+      if (gift.level() == level && gift.title().equals(mail.title())
+          && gift.gold() == mail.gold() && gift.stones() == mail.count()) {
+        return true;
+      }
+    }
+    return false;
   }
 }

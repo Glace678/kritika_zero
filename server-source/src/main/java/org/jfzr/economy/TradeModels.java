@@ -158,6 +158,19 @@ public final class TradeModels {
     if (capacity <= 0 || capacity > 4096) {
       throw new IllegalStateException("Invalid inventory capacity: " + capacity);
     }
+    BitSet taken = occupiedSlots(connection, ownerId, tab, capacity);
+    if (preferredSlot >= 0 && preferredSlot < capacity && !taken.get(preferredSlot)) {
+      return preferredSlot;
+    }
+    int first = taken.nextClearBit(0);
+    if (first >= capacity) {
+      throw new RewardInventory.Full();
+    }
+    return first;
+  }
+
+  private static BitSet occupiedSlots(Connection connection, long ownerId, int tab, int capacity)
+      throws SQLException {
     var taken = new BitSet(capacity);
     String sql =
         "SELECT slot_index FROM character_inventory WHERE character_id=? AND tab=? AND equipped=0";
@@ -173,14 +186,7 @@ public final class TradeModels {
         }
       }
     }
-    if (preferredSlot >= 0 && preferredSlot < capacity && !taken.get(preferredSlot)) {
-      return preferredSlot;
-    }
-    int first = taken.nextClearBit(0);
-    if (first >= capacity) {
-      throw new RewardInventory.Full();
-    }
-    return first;
+    return taken;
   }
 
   public static boolean inventoryHasUid(Connection connection, long uid) throws SQLException {

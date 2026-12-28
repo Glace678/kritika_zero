@@ -87,6 +87,10 @@ public final class SkillGrowthGrantRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--static-catalog")) {
+      staticClassCatalog(Path.of(args[1]));
+      return;
+    }
     Path path = Path.of(args[0]).toAbsolutePath();
     require(!Files.exists(path), "fresh owned fixture only");
     try (var db = DriverManager.getConnection("jdbc:sqlite:" + path)) {
@@ -109,6 +113,37 @@ public final class SkillGrowthGrantRegression {
     System.out.println("PASS actual skill grants with two ignored writes, exact rollback, retry" +
         " and no duplicate event");
   }
+  private static void staticClassCatalog(Path path) throws Exception {
+    require(path.getFileName().toString().equals("class-skill-static-only.sqlite")
+        && Files.isRegularFile(path), "isolated static projection only");
+    try (var db = new org.jfzr.data.Database(path.toString());
+        var connection = db.open(); var sql = connection.createStatement()) {
+      require(number(connection, "SELECT count(*) FROM owned_class_catalog WHERE marker='static-only'") == 1,
+          "unregistered static projection");
+      var dao = new org.jfzr.data.dao.ClassSkillDao(db);
+      var classes = new java.util.ArrayList<String>();
+      try (var rows = sql.executeQuery("SELECT DISTINCT class_code FROM class_skill ORDER BY class_code")) {
+        while (rows.next()) {
+          classes.add(rows.getString(1));
+        }
+      }
+      require(classes.size() == 32, "original 32 class static catalog");
+      int total = 0;
+      for (var cls : classes) {
+        var rows = dao.listByClass(cls);
+        total += rows.size();
+        System.out.println("STATIC_SKILL " + cls + " " + rows);
+        System.out.println("STATIC_SKILL defaults " + cls + " " + dao.listDefaults(cls));
+        System.out.println("STATIC_SKILL mastery " + cls + " " + dao.findSpecial(cls, "mastery"));
+        System.out.println("STATIC_SKILL dodge " + cls + " " + dao.findSpecial(cls, "dodge"));
+      }
+      require(total == 1635 && dao.listByClass("").isEmpty(), "complete original catalog count");
+      require(dao.findSpecial(null, "mastery") == null && dao.findSpecial(classes.getFirst(), "other") == null,
+          "invalid class or kind");
+      System.out.println("STATIC_SKILL all_defaults " + dao.defaultSkillNamesByClass());
+    }
+  }
+
   private static void skillEventInstances(Path parent) throws Exception {
     Path dir = Files.createTempDirectory(parent, "owned-skill-events-");
     Path file = dir.resolve("skill-events.db");
