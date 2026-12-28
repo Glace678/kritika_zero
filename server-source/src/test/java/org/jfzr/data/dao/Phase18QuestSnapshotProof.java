@@ -13,7 +13,66 @@ import java.util.HashSet;
 public final class Phase18QuestSnapshotProof {
   private Phase18QuestSnapshotProof() {}
 
+  private static void archiveWrites(String table) throws Exception {
+    if (!java.util.List.of("character_quest", "character_quest_objective",
+        "character_quest_counter").contains(table)) {
+      throw new IllegalArgumentException("Unknown archive fixture");
+    }
+    try (var db = DriverManager.getConnection("jdbc:sqlite::memory:"); var sql = db.createStatement()) {
+      sql.execute("CREATE TABLE character_quest(character_id,quest_id,state,accepted_at,quest_type)");
+      sql.execute("CREATE TABLE character_quest_history(character_id,quest_id,state,reward,accepted_at,"
+          + "completed_at,submitted_at,source,quest_type,PRIMARY KEY(character_id,quest_id))");
+      for (String name : java.util.List.of("character_quest_objective", "character_quest_counter")) {
+        sql.execute("CREATE TABLE " + name + "(character_id,quest_id)");
+        sql.execute("INSERT INTO " + name + " VALUES(1,'Q'),(2,'Q')");
+      }
+      sql.execute("INSERT INTO character_quest VALUES(1,'Q','COMPLETABLE','a','MAIN'),"
+          + "(2,'Q','COMPLETABLE','b','MAIN')");
+      sql.execute("CREATE TRIGGER ignore_archive BEFORE DELETE ON " + table
+          + " WHEN OLD.character_id=1 BEGIN SELECT RAISE(IGNORE); END");
+      sql.execute("BEGIN IMMEDIATE");
+      boolean refused = false;
+      try {
+        QuestRewardGrantor.archiveCompletedQuest(db, 1, "Q", "", false);
+        sql.execute("COMMIT");
+      } catch (java.sql.SQLException failure) {
+        sql.execute("ROLLBACK");
+        refused = failure.getMessage().contains("Completed quest row was not cleared");
+      }
+      String history = scalar(sql, "SELECT COUNT(*) FROM character_quest_history");
+      String remaining = scalar(sql, "SELECT COUNT(*) FROM " + table + " WHERE character_id=1");
+      System.out.printf("archive %s refused=%s history=%s remaining=%s%n", table, refused, history, remaining);
+      if (!refused || !"0".equals(history) || !"1".equals(remaining)) {
+        throw new AssertionError("incomplete completion archive committed");
+      }
+      verifyArchiveRows(sql, "2");
+      sql.execute("DROP TRIGGER ignore_archive");
+      sql.execute("BEGIN IMMEDIATE");
+      QuestRewardGrantor.archiveCompletedQuest(db, 1, "Q", "", false);
+      sql.execute("COMMIT");
+      verifyArchiveRows(sql, "1");
+      if (!"1".equals(scalar(sql, "SELECT COUNT(*) FROM character_quest_history WHERE character_id=1"))) {
+        throw new AssertionError("archive retry missing");
+      }
+      System.out.println("PASS ordinary archive cleanup, rollback and other owner retention");
+    }
+  }
+
+  private static void verifyArchiveRows(java.sql.Statement sql, String count) throws Exception {
+    for (String name : java.util.List.of("character_quest", "character_quest_counter",
+        "character_quest_objective")) {
+      if (!count.equals(scalar(sql, "SELECT COUNT(*) FROM " + name))
+          || !"1".equals(scalar(sql, "SELECT COUNT(*) FROM " + name + " WHERE character_id=2"))) {
+        throw new AssertionError("mixed completion or wrong owner");
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--archive")) {
+      archiveWrites(args[1]);
+      return;
+    }
     if (args.length == 2) {
       exerciseNotice(Path.of(args[0]), args[1]);
       return;

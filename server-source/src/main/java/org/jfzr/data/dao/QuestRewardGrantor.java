@@ -131,14 +131,22 @@ final class QuestRewardGrantor {
       }
     }
 
-    for (String localText :
-        List.of("character_quest_objective", "character_quest_counter", "character_quest")) {
-      try (PreparedStatement localStatement = currentConnection.prepareStatement(
-               "DELETE FROM " + localText + " WHERE character_id=? AND quest_id=?")) {
-        localStatement.setLong(1, mutateId);
-        localStatement.setString(2, mutateKey);
-        localStatement.executeUpdate();
-      }
+    for (String table : List.of("character_quest_objective", "character_quest_counter", "character_quest")) {
+      removeArchivedRows(currentConnection, mutateId, mutateKey, table);
+    }
+  }
+
+  private static void removeArchivedRows(Connection connection, long owner, String quest, String table)
+      throws Exception {
+    // The table names are the fixed internal archive steps above.
+    try (var remove = connection.prepareStatement("DELETE FROM " + table + " WHERE character_id=? AND quest_id=?")) {
+      remove.setLong(1, owner);
+      remove.setString(2, quest);
+      remove.executeUpdate();
+    }
+    if (QuestEligibilityRules.number(connection, "SELECT COUNT(*) FROM " + table
+        + " WHERE character_id=? AND quest_id=?", owner, quest) != 0) {
+      throw new java.sql.SQLException("Completed quest row was not cleared: " + table);
     }
   }
 
