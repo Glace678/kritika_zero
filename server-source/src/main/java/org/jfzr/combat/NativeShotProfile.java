@@ -19,22 +19,22 @@ record NativeShotProfile(
   static NativeShotProfile decode(ByteBuffer packet, int hash) {
     require(packet.position() == 0 && packet.limit() > 0 && packet.limit() <= 65536 && packet.limit() % 1024 == 0);
     var body = packet.duplicate().order(ByteOrder.LITTLE_ENDIAN);
-    String id = BlessingSdb.wide(body);
+    String id = NativeEffectReader.wide(body);
     require(!id.isBlank() && ItemHash.of(id) == hash);
-    String kind = BlessingSdb.wide(body);
+    String kind = NativeEffectReader.wide(body);
     require(kind.equals("ATTACK") || kind.equals("DUMMY"));
-    BlessingSdb.wide(body);
+    NativeEffectReader.wide(body);
     require(body.getInt() == 1 && body.getShort() == 0);
     float x = finite(body);
     float y = finite(body);
     float z = finite(body);
     require(body.getInt() == 1 && body.getLong() == 0 && body.getInt() == 0);
     require(body.getShort() == 0 && body.get() == 0);
-    String dimensions = BlessingSdb.wide(body);
-    String shape = BlessingSdb.wide(body);
+    String dimensions = NativeEffectReader.wide(body);
+    String shape = NativeEffectReader.wide(body);
     List<Double> size = parseSize(shape, dimensions);
     require(body.getLong() == 0);
-    String target = BlessingSdb.wide(body);
+    String target = NativeEffectReader.wide(body);
     require(Set.of("NONE", "ATTACKER", "DEFENDER", "ALL").contains(target));
     float freezeTime = finite(body);
     float animation = finite(body);
@@ -43,8 +43,8 @@ record NativeShotProfile(
     float interval = finite(body);
     int hits = body.getInt();
     int ttl = body.getInt();
-    String group = BlessingSdb.wide(body);
-    String action = BlessingSdb.wide(body);
+    String group = NativeEffectReader.wide(body);
+    String action = NativeEffectReader.wide(body);
     require(!group.isEmpty() && !action.isEmpty());
     return new NativeShotProfile(id, kind, x, y, z, shape, size, target, freezeTime, animation,
         speed, duration, interval, hits, ttl, group, action, body.position());

@@ -83,7 +83,7 @@ public final class PetFloorActions {
     var launch = launch(first, name);
     var projectile = BlessingSdb.read(folder, "ProjectileList", name);
     checkSha(projectile, signature.projectileSha());
-    require(BlessingSdb.wide(projectile).equals(name) && BlessingSdb.wide(projectile).equals("ATTACK"));
+    require(NativeEffectReader.wide(projectile).equals(name) && NativeEffectReader.wide(projectile).equals("ATTACK"));
     BlessingSdb.unique(projectile, BlessingSdb.words(ACTOR, name));
     var actor = BlessingSdb.read(folder, "ActionList", ACTOR + name, ACTOR);
     checkSha(actor, signature.actorSha());
@@ -105,8 +105,8 @@ public final class PetFloorActions {
   }
 
   private static List<ActionState> action(ByteBuffer data, String name, String type, String first, int count) {
-    require(BlessingSdb.wide(data).equals(name) && BlessingSdb.wide(data).equals(type));
-    require(BlessingSdb.wide(data).equals("NONE"));
+    require(NativeEffectReader.wide(data).equals(name) && NativeEffectReader.wide(data).equals(type));
+    require(NativeEffectReader.wide(data).equals("NONE"));
     var raw = first.getBytes(StandardCharsets.US_ASCII);
     var prefix = ByteBuffer.allocate(raw.length + 9).order(ByteOrder.LITTLE_ENDIAN);
     prefix.putInt(count).putInt(raw.length + 1).put(raw).put((byte) 0);
