@@ -25,6 +25,10 @@ public final class QuestChainProgressRegression {
       guideImportFault(Path.of(args[0]), Path.of(args[1]), args[2], Path.of(args[3]));
       return;
     }
+    if (args.length == 4 && args[2].startsWith("quest-marker-")) {
+      questMarkerFault(Path.of(args[0]), Path.of(args[1]), args[2], Path.of(args[3]));
+      return;
+    }
     runChain(args);
   }
 
@@ -84,6 +88,71 @@ public final class QuestChainProgressRegression {
       }
     }
     System.out.println("chain states and reopen passed");
+  }
+
+  private static void questMarkerFault(Path source, Path work, String mode, Path seed) throws Exception {
+    source = source.toRealPath();
+    work = work.toRealPath();
+    if (work.startsWith(source.getParent().getParent())) {
+      throw new IllegalArgumentException("Separate original source and isolated fixture");
+    }
+    String tag = switch (mode) {
+      case "quest-marker-v1" -> "quest-runtime-v1";
+      case "quest-marker-v2" -> "quest-enabled-catalog-v2";
+      default -> throw new IllegalArgumentException("Unknown quest marker");
+    };
+    int expected = QuestXmlCorpus.read(source).enabled().size();
+    Path file = Files.createTempDirectory(work, "quest-marker-private-").resolve("only.db");
+    try (var db = new Database(file.toString());
+        var connection = db.open();
+        var sql = connection.createStatement()) {
+      setupQuestFixture(connection, seed);
+      sql.execute("CREATE TRIGGER ignore_marker BEFORE INSERT ON gameplay_import_state WHEN NEW.source='"
+          + tag + "' BEGIN SELECT RAISE(IGNORE); END");
+      boolean refused = false;
+      try {
+        QuestRulesMigration.apply(db, source.getParent().getParent().toString());
+      } catch (IllegalStateException failure) {
+        refused = failure.getCause() != null && failure.getCause().getMessage().contains("marker was not saved");
+      }
+      int total = guideCount(sql, "quest_rule_definition");
+      int marks = guideCount(sql, "gameplay_import_state");
+      System.out.printf("quest marker %s refused=%s rows=%d marker=%d%n", tag, refused, total, marks);
+      if (!refused || total != 0 || marks != 0) {
+        throw new AssertionError("Quest rules without complete import receipt were committed");
+      }
+      sql.execute("DROP TRIGGER ignore_marker");
+      QuestRulesMigration.apply(db, source.getParent().getParent().toString());
+      QuestRulesMigration.apply(db, source.getParent().getParent().toString());
+      if (guideCount(sql, "quest_rule_definition") != expected || guideCount(sql, "gameplay_import_state") != 2
+          || guideCount(sql, "quest_reward_by_level") == 0) {
+        throw new AssertionError("Quest migration retry did not publish the whole original catalogue");
+      }
+    }
+    System.out.printf("PASS real quest source receipt rollback and retry %d%n", expected);
+  }
+
+  private static void setupQuestFixture(java.sql.Connection db, Path seed) throws Exception {
+    try (var setup = db.createStatement()) {
+      setup.execute("CREATE TABLE Quest(Id TEXT,Category TEXT,Level TEXT,src_file TEXT)");
+      setup.execute("CREATE TABLE gameplay_import_state(source TEXT PRIMARY KEY,stamp TEXT)");
+      setup.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY,value TEXT,source TEXT)");
+      setup.execute("CREATE TABLE quest_rule_definition(quest_id TEXT PRIMARY KEY,category TEXT,level INTEGER,"
+          + "definition_xml TEXT,source TEXT)");
+    }
+    String url = "jdbc:sqlite:" + seed.toRealPath().toUri().toASCIIString() + "?mode=ro&immutable=1";
+    try (var reference = java.sql.DriverManager.getConnection(url);
+        var query = reference.createStatement();
+        var rows = query.executeQuery("SELECT Id,Category,Level,src_file FROM Quest ORDER BY row_id");
+        var insert = db.prepareStatement("INSERT INTO Quest VALUES(?,?,?,?)")) {
+      while (rows.next()) {
+        for (int index = 1; index <= 4; index++) {
+          insert.setString(index, rows.getString(index));
+        }
+        insert.addBatch();
+      }
+      insert.executeBatch();
+    }
   }
 
   private static void guideImportFault(Path source, Path work, String mode, Path seed) throws Exception {

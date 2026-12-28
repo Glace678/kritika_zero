@@ -158,7 +158,9 @@ final class QuestCatalogMigration {
     try (var insert = connection.prepareStatement(sql)) {
       insert.setString(1, source);
       insert.setString(2, stamp);
-      insert.executeUpdate();
+      if (insert.executeUpdate() != 1) {
+        throw new java.sql.SQLException("Quest import marker was not saved: " + source);
+      }
     }
   }
 }
