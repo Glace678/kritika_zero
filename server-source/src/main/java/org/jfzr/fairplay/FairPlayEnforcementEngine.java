@@ -32,8 +32,33 @@ public final class FairPlayEnforcementEngine {
     AUTO_SUSPEND
   }
 
+  public static final long DEFAULT_WINDOW_MS = 15L * 60L * 1000L;
+  public static final int DEFAULT_QUARANTINE_VIOLATION_CAP = 6;
+  public static final int DEFAULT_SUSPEND_VIOLATION_CAP = 12;
+  private static final int MIN_WINDOW_HISTORY_CAPACITY = 256;
+
   public record Policy(
-      double watch, double correct, double quarantine, double suspend, double halfLifeMs) {
+      double watch,
+      double correct,
+      double quarantine,
+      double suspend,
+      double halfLifeMs,
+      long windowMs,
+      int quarantineViolationCap,
+      int suspendViolationCap) {
+    public Policy(
+        double watch, double correct, double quarantine, double suspend, double halfLifeMs) {
+      this(
+          watch,
+          correct,
+          quarantine,
+          suspend,
+          halfLifeMs,
+          DEFAULT_WINDOW_MS,
+          DEFAULT_QUARANTINE_VIOLATION_CAP,
+          DEFAULT_SUSPEND_VIOLATION_CAP);
+    }
+
     public Policy {
       if (!(watch > 0
           && watch < correct
@@ -41,7 +66,10 @@ public final class FairPlayEnforcementEngine {
           && quarantine < suspend
           && suspend <= 1000
           && halfLifeMs > 0
-          && Double.isFinite(halfLifeMs))) {
+          && Double.isFinite(halfLifeMs)
+          && windowMs > 0
+          && quarantineViolationCap > 0
+          && suspendViolationCap > quarantineViolationCap)) {
         throw new IllegalArgumentException("policy");
       }
     }
@@ -76,6 +104,7 @@ public final class FairPlayEnforcementEngine {
 
   private long at = -1;
   private double score;
+  private final ArrayDeque<Long> violationWindow = new ArrayDeque<>();
   private volatile Policy policy;
 
   public FairPlayEnforcementEngine(Policy inputPolicy) {
@@ -87,23 +116,59 @@ public final class FairPlayEnforcementEngine {
   }
 
   public synchronized Decision assess(long owner, long now, Signal inputSignal) {
+    Objects.requireNonNull(inputSignal, "signal");
     if (owner <= 0 || now < 0 || now < at) {
       throw new IllegalArgumentException("identity/clock");
     }
+    return evaluateValidated(owner, now, inputSignal);
+  }
 
+  public synchronized Decision assessMonotonic(long owner, long epochMs, Signal inputSignal) {
+    Objects.requireNonNull(inputSignal, "signal");
+    if (owner <= 0 || epochMs < 0) {
+      throw new IllegalArgumentException("identity/clock");
+    }
+    long effectiveNow = at >= 0 && epochMs < at ? at : epochMs;
+    return evaluateValidated(owner, effectiveNow, inputSignal);
+  }
+
+  private Decision evaluateValidated(long owner, long now, Signal inputSignal) {
     Policy currentPolicy = policy;
     if (at >= 0) {
       score *= Math.pow(.5, (now - at) / currentPolicy.halfLifeMs);
     }
 
     at = now;
+    pruneWindow(now, currentPolicy.windowMs);
     score = Math.min(1000, score + inputSignal.weight());
-    if (inputSignal.hard()) {
-      score = Math.max(score, currentPolicy.suspend);
+    if (!inputSignal.allowedEvent()) {
+      score = applyViolationFloors(now, currentPolicy, inputSignal, score);
     }
 
     return new Decision(
         now, owner, inputSignal, score, currentPolicy.grade(score), inputSignal.allowedEvent());
+  }
+
+  private void pruneWindow(long now, long windowMs) {
+    while (!violationWindow.isEmpty() && now - violationWindow.peekFirst() > windowMs) {
+      violationWindow.removeFirst();
+    }
+  }
+
+  private double applyViolationFloors(
+      long now, Policy currentPolicy, Signal inputSignal, double currentScore) {
+    violationWindow.addLast(now);
+    int maxHistory = Math.max(currentPolicy.suspendViolationCap, MIN_WINDOW_HISTORY_CAPACITY);
+    while (violationWindow.size() > maxHistory) {
+      violationWindow.removeFirst();
+    }
+    double lifted = currentScore;
+    if (inputSignal.hard() || violationWindow.size() >= currentPolicy.suspendViolationCap) {
+      lifted = Math.max(lifted, currentPolicy.suspend);
+    } else if (violationWindow.size() >= currentPolicy.quarantineViolationCap) {
+      lifted = Math.max(lifted, currentPolicy.quarantine);
+    }
+    return lifted;
   }
 
   /**

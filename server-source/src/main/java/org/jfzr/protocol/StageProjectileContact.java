@@ -243,15 +243,15 @@ final class StageProjectileContact {
             org.jfzr.admin.ServerTuning.factor(room.combatDb, "quarantine"),
             org.jfzr.admin.ServerTuning.factor(room.combatDb, "suspend"),
             30000);
-    var scorer =
-        room.integrity.computeIfAbsent(
-            owner, unused -> new org.jfzr.fairplay.FairPlayEnforcementEngine(policy));
-    scorer.configure(policy);
-    var decision = scorer.assess(owner, Math.max(0, System.nanoTime() / 1_000_000L), event);
     boolean enforce =
         Boolean.getBoolean("jfzr.p9.fairplayEnforce")
             && org.jfzr.admin.ServerTuning.factor(room.combatDb, "enforce") >= 0.5;
+    org.jfzr.fairplay.FairPlayEnforcementEngine.Decision decision = null;
     try {
+      var scorer =
+          org.jfzr.fairplay.FairPlayRiskRegistry.engineFor(
+              room.combatDb, clientSession.account(), owner, policy);
+      decision = scorer.assessMonotonic(owner, System.currentTimeMillis(), event);
       long banId =
           org.jfzr.fairplay.FairPlayBanStore.enforceDecision(
               room.combatDb, null, decision, clientSession.account(), "", enforce);
@@ -260,7 +260,9 @@ final class StageProjectileContact {
       }
     } catch (Exception failure) {
       log.warn("[fairplay] Ban store failed, recording observation: {}", failure.getMessage());
-      org.jfzr.fairplay.SessionObservations.add(room.combatDb, decision);
+      if (decision != null) {
+        org.jfzr.fairplay.SessionObservations.add(room.combatDb, decision);
+      }
     }
   }
 
