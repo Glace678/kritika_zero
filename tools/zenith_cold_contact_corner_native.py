@@ -7,7 +7,6 @@ from gzip import GzipFile, open as gzip_open
 from hashlib import sha256
 import json
 from math import dist, fsum, hypot, isfinite
-from pathlib import Path
 from shutil import copyfileobj
 import time
 from struct import Struct

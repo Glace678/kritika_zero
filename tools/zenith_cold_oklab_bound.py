@@ -7,7 +7,6 @@
 from hashlib import sha256
 from html.parser import HTMLParser
 from itertools import product
-from pathlib import Path
 import re
 
 from zenith_camera_witness_verify import normalized

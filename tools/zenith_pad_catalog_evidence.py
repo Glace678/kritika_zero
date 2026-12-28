@@ -3,7 +3,7 @@
 # 【线程模型与不变量】独立进程、只读连接，不在库中建临时表；逐个 UTF-16 单元计算标识。
 # 【安全修改指南（供人类与轻量 AI 阅读）】不放宽白名单、不猜缺失关系；不能用本结果判定角色是否能施放。
 """Independent static handheld-practice catalog check. No actor or online authorization."""
-from collections import Counter, defaultdict
+from collections import defaultdict
 from contextlib import closing
 import argparse
 import json
