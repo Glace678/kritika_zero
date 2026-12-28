@@ -71,58 +71,57 @@ final class RoleSelection {
     }
 
     String property = System.getProperty("jfzr.entryRoute", "tutorial");
+    boolean forceStage = "stage".equalsIgnoreCase(property);
+    boolean tutorialDone = progress != null && progress.tutorialDone();
+
     if ("village".equalsIgnoreCase(property)) {
       log.info(
           "[Game]   \u8fdb\u573a\u8def\u7ebf=village\uff08\u5f3a\u5236\uff09\u2192 {}", setting);
       return new GameHandler.EntryRoute(
           setting, game.ctx.stageInfos().startingSector(setting), true);
-    } else {
-      String text;
-      if (progress != null
-          && progress.tutorialStage() != null
-          && !progress.tutorialStage().isBlank()) {
-        text = progress.tutorialStage();
-      } else {
-        if (inputCharacter != null) {
-          text = game.ctx.defaultStageOf(inputCharacter.classId());
-        } else {
-          text = null;
-        }
-      }
-
-      if (!"stage".equalsIgnoreCase(property) && progress != null && progress.tutorialDone()
-          || text != null && !text.isBlank()) {
-        if ("stage".equalsIgnoreCase(property)) {
-          log.info(
-              "[Game]   \u8fdb\u573a\u8def\u7ebf=stage\uff08\u5f3a\u5236\uff09\u2192 {}", text);
-          return new GameHandler.EntryRoute(
-              text, game.ctx.stageInfos().startingSector(text), false);
-        } else {
-          boolean enabled = progress != null && progress.tutorialDone();
-          if (!enabled) {
-            log.info(
-                "[Game]   进场路线=tutorial（教程未完成）→ 关卡 {}（角色 '{}' classId={} tutorial_stage={}）",
-                new Object[] {
-                  text,
-                  inputCharacter == null ? "?" : inputCharacter.name(),
-                  inputCharacter == null ? -1 : inputCharacter.classId(),
-                  progress == null ? "NULL" : progress.tutorialStage()
-                });
-            return new GameHandler.EntryRoute(
-                text, game.ctx.stageInfos().startingSector(text), false);
-          } else {
-            log.info(
-                "[Game]   进场路线=tutorial（教程已完成）→ 城镇 {}（角色 '{}'）",
-                setting,
-                inputCharacter == null ? "?" : inputCharacter.name());
-            return new GameHandler.EntryRoute(
-                setting, game.ctx.stageInfos().startingSector(setting), true);
-          }
-        }
-      } else {
-        throw new IllegalStateException("ClassInfo has no valid default stage");
-      }
     }
+
+    if (!forceStage && tutorialDone) {
+      log.info(
+          "[Game]   进场路线=tutorial（教程已完成）→ 城镇 {}（角色 '{}'）",
+          setting,
+          inputCharacter == null ? "?" : inputCharacter.name());
+      return new GameHandler.EntryRoute(
+          setting, game.ctx.stageInfos().startingSector(setting), true);
+    }
+
+    String text;
+    if (progress != null
+        && progress.tutorialStage() != null
+        && !progress.tutorialStage().isBlank()) {
+      text = progress.tutorialStage();
+    } else if (inputCharacter != null) {
+      text = game.ctx.defaultStageOf(inputCharacter.classId());
+    } else {
+      text = null;
+    }
+
+    if (text == null || text.isBlank()) {
+      throw new IllegalStateException("ClassInfo has no valid default stage");
+    }
+
+    if (forceStage) {
+      log.info(
+          "[Game]   \u8fdb\u573a\u8def\u7ebf=stage\uff08\u5f3a\u5236\uff09\u2192 {}", text);
+      return new GameHandler.EntryRoute(
+          text, game.ctx.stageInfos().startingSector(text), false);
+    }
+
+    log.info(
+        "[Game]   进场路线=tutorial（教程未完成）→ 关卡 {}（角色 '{}' classId={} tutorial_stage={}）",
+        new Object[] {
+          text,
+          inputCharacter == null ? "?" : inputCharacter.name(),
+          inputCharacter == null ? -1 : inputCharacter.classId(),
+          progress == null ? "NULL" : progress.tutorialStage()
+        });
+    return new GameHandler.EntryRoute(
+        text, game.ctx.stageInfos().startingSector(text), false);
   }
 
   static void onSelectPlayer(GameHandler game, Session clientSession, Packet packet) {
@@ -138,62 +137,63 @@ final class RoleSelection {
       return;
     }
 
-    long observedOwner;
-    {
-      CharacterDao.Character currentCharacter =
-          game.ctx.characters().findByLoginAndName(clientSession.account(), currentFirstWString);
-      if (currentCharacter != null) {
-        clientSession.selectCharacter(currentCharacter);
-        observedOwner = currentCharacter.accountId();
-        game.ctx
-            .classSkills()
-            .ensureInitialSkills(
-                currentCharacter.id(), game.ctx.classCodeOf(currentCharacter.classId()));
-        clientSession.equipmentSnapshot(game.ctx.equipment().snapshot(currentCharacter.id()));
-        clientSession.equipmentPublishedRevision(null);
-        clientSession.actorStatusPublishedRevision(null);
-        clientSession.actorStatusValues(Map.of());
-        RoleEquipmentFrames.startEquipmentWatch(game, clientSession);
-        log.info(
-            "[Game] ✓ 身份闭环：库中角色 id={} name='{}' classId={} level={}",
-            new Object[] {
-              currentCharacter.id(),
-              currentCharacter.name(),
-              currentCharacter.classId(),
-              currentCharacter.level()
-            });
-      } else {
-        log.warn(
-            "[Game] ⚠ 身份未闭环：库中没有角色 name='{}'（账号={}） —— 客户端可能因身份不一致而重置连接。可用 --seed-characters 补角色。",
-            currentFirstWString,
-            clientSession.account());
-        return;
+    CharacterDao.Character currentCharacter =
+        game.ctx.characters().findByLoginAndName(clientSession.account(), currentFirstWString);
+    if (currentCharacter == null) {
+      log.warn(
+          "[Game] ⚠ 身份未闭环：库中没有角色 name='{}'（账号={}） —— 客户端可能因身份不一致而重置连接。可用 --seed-characters 补角色。",
+          currentFirstWString,
+          clientSession.account());
+      return;
+    }
+
+    clientSession.selectCharacter(currentCharacter);
+    long observedOwner = currentCharacter.accountId();
+    game.ctx
+        .classSkills()
+        .ensureInitialSkills(
+            currentCharacter.id(), game.ctx.classCodeOf(currentCharacter.classId()));
+    clientSession.equipmentSnapshot(game.ctx.equipment().snapshot(currentCharacter.id()));
+    clientSession.equipmentPublishedRevision(null);
+    clientSession.actorStatusPublishedRevision(null);
+    clientSession.actorStatusValues(Map.of());
+    RoleEquipmentFrames.startEquipmentWatch(game, clientSession);
+    log.info(
+        "[Game] ✓ 身份闭环：库中角色 id={} name='{}' classId={} level={}",
+        new Object[] {
+          currentCharacter.id(),
+          currentCharacter.name(),
+          currentCharacter.classId(),
+          currentCharacter.level()
+        });
+
+    sendSelectedRoleBurst(game, clientSession, observedOwner);
+  }
+
+  private static void sendSelectedRoleBurst(
+      GameHandler game, Session clientSession, long observedOwner) {
+    ServerFrameCatalog serverFrameCatalog =
+        new ServerFrameCatalog(game.ctx).readOnlyBurst(clientSession);
+
+    for (int index = 59; index <= 147; index++) {
+      if (index == 146) {
+        continue;
+      }
+      if (index == 62) {
+        RoleEquipmentFrames.sendInventoryCapacities(game, clientSession);
+      }
+
+      GameBatch.Frame currentFrame = serverFrameCatalog.frame(clientSession, index);
+      if (currentFrame != null) {
+        StagePresentationFrames.sendCapturedPacket(
+            game, clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
       }
     }
 
-    if (clientSession.characterId() > 0) {
-      ServerFrameCatalog serverFrameCatalog =
-          new ServerFrameCatalog(game.ctx).readOnlyBurst(clientSession);
-
-      for (int index = 59; index <= 147; index++) {
-        if (index != 146) {
-          if (index == 62) {
-            RoleEquipmentFrames.sendInventoryCapacities(game, clientSession);
-          }
-
-          GameBatch.Frame currentFrame = serverFrameCatalog.frame(clientSession, index);
-          if (currentFrame != null) {
-            StagePresentationFrames.sendCapturedPacket(game,
-                clientSession, new Packet(currentFrame.opcode(), currentFrame.body()));
-          }
-        }
-      }
-
-      clientSession.pendingInventoryRestore(clientSession.characterId());
-      game.ctx.observeReturneeSelection(clientSession, observedOwner);
-      if (clientSession.equipmentSnapshot() != null) {
-        clientSession.equipmentPublishedRevision(clientSession.equipmentSnapshot().revision());
-      }
+    clientSession.pendingInventoryRestore(clientSession.characterId());
+    game.ctx.observeReturneeSelection(clientSession, observedOwner);
+    if (clientSession.equipmentSnapshot() != null) {
+      clientSession.equipmentPublishedRevision(clientSession.equipmentSnapshot().revision());
     }
   }
 
