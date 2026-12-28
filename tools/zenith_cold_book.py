@@ -55,6 +55,15 @@ def authentic(records, expected=None):
     return records
 
 
+def challenge_payload(context, index, code, cold_key, purpose):
+    return {
+        "purpose": purpose,
+        "source": context.source,
+        "cold": context.proof[cold_key],
+        "contract": authentic(context.read(index))[code]["sha256"],
+    }
+
+
 def read_catalog(path):
     raw = path.read_bytes()
     original = sha256(raw).hexdigest()

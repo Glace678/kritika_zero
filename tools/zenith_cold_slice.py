@@ -13,7 +13,7 @@ from pathlib import Path
 
 from zenith_camera_witness_verify import cold_product, normalized
 from zenith_cold_audit import same
-from zenith_cold_book import authentic
+from zenith_cold_book import challenge_payload
 from zenith_cold_contact import COLD_FILES, window
 from zenith_cold_inputs import digest, original, require
 
@@ -48,9 +48,7 @@ def model(client):
 
 
 def challenge(context):
-    contract = authentic(context.read(INDEX))[CODE]["sha256"]
-    return normalized({"purpose": "zenith-slice-v1", "source": context.source,
-                       "cold": context.proof[BUILD], "contract": contract})
+    return normalized(challenge_payload(context, INDEX, CODE, BUILD, "zenith-slice-v1"))
 
 
 def serial(nonce, lane, index):
