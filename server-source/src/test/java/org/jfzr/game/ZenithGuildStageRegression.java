@@ -287,6 +287,61 @@ public final class ZenithGuildStageRegression {
     System.out.println("PASS ordinary guild dissolution actual receipt " + table);
   }
 
+  private static void approvalWrite(org.jfzr.data.Database db, org.jfzr.data.dao.GuildDao store,
+      String mode) throws Exception {
+    commandSql(db, "INSERT INTO guild_invitation VALUES(1,12)");
+    String trigger = approvalTrigger(mode);
+    commandSql(db, trigger);
+    boolean accepted = !mode.startsWith("reject-");
+    requireFailure(() -> store.approve(10, "Practice", 12, accepted));
+    require(store.current(12) == null, "failed approval left membership");
+    require(guildCount(db, "guild_application", 1) == 1
+        && guildCount(db, "guild_invitation", 1) == 2, "failed approval consumed pending records");
+    commandSql(db, "DROP TRIGGER fixture_write");
+    require(store.approve(10, "Practice", 12, accepted).changed(), "normal decision retry");
+    require((store.current(12) != null) == accepted, "normal approval decision changed");
+    require(guildCount(db, "guild_application", 1) == 0, "normal request remained pending");
+    require(guildCount(db, "guild_invitation", 1) == (accepted ? 1 : 2), "normal invitation state");
+    require(guildCount(db, "guild_application", 2) == 1
+        && guildCount(db, "guild_invitation", 2) == 1, "unrelated requests changed");
+    System.out.println("PASS ordinary guild approval actual receipt " + mode);
+  }
+
+  private static String approvalTrigger(String mode) {
+    if (mode.equals("join-ignore")) {
+      return "CREATE TRIGGER fixture_write BEFORE INSERT ON guild_member WHEN new.character_id=12"
+          + " BEGIN SELECT RAISE(IGNORE); END";
+    }
+    if (mode.equals("join-delete")) {
+      return "CREATE TRIGGER fixture_write AFTER INSERT ON guild_member WHEN new.character_id=12"
+          + " BEGIN DELETE FROM guild_member WHERE character_id=12; END";
+    }
+    if (mode.equals("join-invitation-ignore")) {
+      return "CREATE TRIGGER fixture_write BEFORE DELETE ON guild_invitation WHEN old.character_id=12"
+          + " BEGIN SELECT RAISE(IGNORE); END";
+    }
+    if (mode.equals("reject-reinsert")) {
+      return "CREATE TRIGGER fixture_write AFTER DELETE ON guild_application WHEN old.character_id=12"
+          + " BEGIN INSERT INTO guild_application VALUES(old.guild_id,old.character_id); END";
+    }
+    return "CREATE TRIGGER fixture_write BEFORE DELETE ON guild_application WHEN old.character_id=12"
+        + " BEGIN SELECT RAISE(IGNORE); END";
+  }
+
+  private static void verifyNoviceTransitions(org.jfzr.data.Database db,
+      org.jfzr.data.dao.GuildDao store) throws Exception {
+    commandSql(db, "INSERT INTO game_guild VALUES(3,'Novice','',50,1,8,1,0,'','','',0)");
+    commandSql(db, "INSERT INTO guild_rule VALUES('novice_id','Novice')");
+    commandSql(db, "INSERT INTO game_character VALUES(50,'Newbie',10,1)");
+    require(store.current(50) == null && store.reconcile(50).changed(), "ordinary novice joins");
+    require(store.current(50).oid() == 3 && !store.reconcile(50).changed(), "repeat novice join");
+    commandSql(db, "UPDATE game_character SET level=20 WHERE id=50");
+    require(store.reconcile(50).changed() && store.current(50) == null, "normal novice exits");
+    commandSql(db, "UPDATE game_character SET level=10 WHERE id=50");
+    require(!store.reconcile(50).changed() && store.current(50) == null, "left novice stays left");
+    System.out.println("PASS ordinary novice join, repeat, exit and no reenrollment");
+  }
+
   private static void governanceFixture(String mode) throws Exception {
     var directory = java.nio.file.Files.createTempDirectory("owned-guild-governance-");
     try (var db = new org.jfzr.data.Database(directory.resolve("practice.db").toString())) {
@@ -294,6 +349,10 @@ public final class ZenithGuildStageRegression {
       var store = new org.jfzr.data.dao.GuildDao(db);
       if (mode.equals("dynamic")) {
         verifyGuildDynamic(store);
+      } else if (mode.equals("novice")) {
+        verifyNoviceTransitions(db, store);
+      } else if (mode.startsWith("join-") || mode.startsWith("reject-")) {
+        approvalWrite(db, store, mode);
       } else if (mode.startsWith("leave-")) {
         memberWrite(db, store, mode);
       } else {
