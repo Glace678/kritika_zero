@@ -8,7 +8,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
 import java.util.List;
-import java.util.Map.Entry;
 import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,31 +20,50 @@ final class QuestAcceptanceRules {
           "ChangeClass", "UnlockImprintingSlots", "ItemsToGiveMail", "BuffsToGive", "BuffsToRemove",
           "RewarsdByCompleteCount", "RewardsByCompleteCount", "TitleOption", "EventOptionList",
           "PeriodOption", "Point", "Mileage", "KPoint");
-  static void grantLicenses(Connection inputConnection, long grantLicensesId,
-      QuestRulesDao.Rule inputRule, String grantLicensesKey) throws Exception {
-    for (Entry currentEntry :
-        inputRule.reward(grantLicensesKey).child("LicensesToGive").pairs().entrySet()) {
-      try (PreparedStatement insertCharacterStageLicense = inputConnection.prepareStatement(
-               "INSERT OR IGNORE INTO"
-               + " character_stage_license(character_id,stage_id,difficulty,oid,license_type,source)"
-               + " VALUES(?,?,?,(SELECT COALESCE(MAX(oid),0)+1 FROM"
-               + " character_stage_license),0,?)")) {
-        insertCharacterStageLicense.setLong(1, grantLicensesId);
-        insertCharacterStageLicense.setString(2, (String) currentEntry.getKey());
-        insertCharacterStageLicense.setString(3, (String) currentEntry.getValue());
-        insertCharacterStageLicense.setString(4, "quest:" + inputRule.id());
-        insertCharacterStageLicense.executeUpdate();
+  static void grantLicenses(Connection connection, long owner,
+      QuestRulesDao.Rule rule, String event) throws Exception {
+    var reward = rule.reward(event);
+    var additions = reward.child("LicensesToGive").pairs();
+    if (!additions.isEmpty()) {
+      saveLicenses(connection, owner, rule.id(), additions);
+    }
+    for (String stage : reward.child("LicensesToRemove").strings()) {
+      removeLicenses(connection, owner, stage);
+    }
+  }
+
+  private static void saveLicenses(Connection connection, long owner, String quest,
+      java.util.Map<String, String> additions) throws Exception {
+    String sql = "INSERT INTO character_stage_license(character_id,stage_id,difficulty,oid,license_type,source)"
+        + " VALUES(?,?,?,(SELECT COALESCE(MAX(oid),0)+1 FROM character_stage_license),0,?)"
+        + " ON CONFLICT(character_id,stage_id,difficulty) DO NOTHING";
+    try (var insert = connection.prepareStatement(sql)) {
+      for (var grant : additions.entrySet()) {
+        insert.setLong(1, owner);
+        insert.setString(2, grant.getKey());
+        insert.setString(3, grant.getValue());
+        insert.setString(4, "quest:" + quest);
+        if (insert.executeUpdate() == 0 && QuestEligibilityRules.number(connection,
+            "SELECT COUNT(*) FROM character_stage_license WHERE character_id=? AND stage_id=? AND difficulty=?",
+            owner, grant.getKey(), grant.getValue()) != 1) {
+          throw new java.sql.SQLException("Quest stage license was not saved: " + grant.getKey());
+        }
       }
     }
+  }
 
-    for (String currentText :
-        inputRule.reward(grantLicensesKey).child("LicensesToRemove").strings()) {
-      try (PreparedStatement deleteCharacterStageLicense = inputConnection.prepareStatement(
-               "DELETE FROM character_stage_license WHERE character_id=? AND stage_id=?")) {
-        deleteCharacterStageLicense.setLong(1, grantLicensesId);
-        deleteCharacterStageLicense.setString(2, currentText);
-        deleteCharacterStageLicense.executeUpdate();
-      }
+  private static void removeLicenses(Connection connection, long owner, String stage)
+      throws Exception {
+    try (var delete = connection.prepareStatement(
+        "DELETE FROM character_stage_license WHERE character_id=? AND stage_id=?")) {
+      delete.setLong(1, owner);
+      delete.setString(2, stage);
+      delete.executeUpdate();
+    }
+    if (QuestEligibilityRules.number(connection,
+        "SELECT COUNT(*) FROM character_stage_license WHERE character_id=? AND stage_id=?",
+        owner, stage) != 0) {
+      throw new java.sql.SQLException("Quest stage license was not removed: " + stage);
     }
   }
 

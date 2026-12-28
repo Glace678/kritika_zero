@@ -89,6 +89,58 @@ public final class Phase18RewardTransfersParity {
     check(scalar(db, "SELECT gold FROM game_character WHERE id=22") == 20, "other balance changed");
   }
 
+  private static void groundWrites(Database db, String mode) throws Exception {
+    sql(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id,MaxStackCount,MaxPossessionLimit,Grade,InventoryTab,EquipInfo_MaxDurability)",
+        "CREATE TABLE inventory_tab_map(code,tab_value,scope)", "INSERT INTO inventory_tab_map VALUES('BAG',1,'ACCOUNT')",
+        "INSERT INTO ItemInfo VALUES(1,'OwnedGear',10,0,'LOW','BAG',100)",
+        "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,"
+            + "item_row_id,grade,durability,stack_count,equipped,tab,option_choice,enhance_level DEFAULT 0)",
+        "CREATE TABLE equipment_instance_status(instance_id,kind,status_key,value,source,PRIMARY KEY(instance_id,kind,status_key))",
+        "CREATE TABLE character_quest(character_id,quest_id,state)",
+        "CREATE TABLE quest_rule_definition(quest_id,category,level,definition_xml)",
+        "INSERT INTO monster_ground_loot VALUES(2,11,'run','sector',43,'OwnedGear',1,0,'HIGH',7,1,2,3,0,'GROUND',NULL)",
+        "INSERT INTO monster_ground_status VALUES(2,'owned-bonus',2.5)");
+    int prior = mode.equals("topup") ? 2 : 0;
+    if (prior > 0) {
+      sql(db, "INSERT INTO character_inventory VALUES(5,11,0,0,5,0,'OwnedGear',1,'LOW',100,2,0,1,NULL,0)");
+    }
+    var loot = new MonsterLootDao(db, new java.util.Random(42));
+    int id = MonsterLootDao.SERIAL_BASE + 2;
+    String target = switch (mode) {
+      case "grade" -> "UPDATE OF grade ON character_inventory";
+      case "status", "primary" -> "INSERT ON equipment_instance_status";
+      case "insert" -> "INSERT ON character_inventory";
+      case "topup" -> "UPDATE OF stack_count ON character_inventory";
+      default -> throw new IllegalArgumentException(mode);
+    };
+    String fault = mode.equals("primary") ? "ROLLBACK,'owned ground metadata primary'" : "IGNORE";
+    sql(db, "CREATE TRIGGER refused_ground BEFORE " + target + " BEGIN SELECT RAISE(" + fault + "); END");
+    boolean rejected = false;
+    try {
+      loot.claim(11, "run", "sector", id);
+    } catch (IllegalStateException failure) {
+      String expected = mode.equals("primary") ? "owned ground metadata primary" : "was not persisted";
+      rejected = failure.getCause() != null && failure.getCause().getMessage().contains(expected);
+    }
+    String state = groundState(db);
+    System.out.printf("GROUND_FAULT %s refused=%s state=%s%n", mode, rejected, state);
+    check(rejected && state.equals("0/" + prior + "/0/0"), "partial ground transfer or lost cause");
+    sql(db, "DROP TRIGGER refused_ground");
+    var picked = loot.claim(11, "run", "sector", id);
+    var replay = loot.claim(11, "run", "sector", id);
+    check(picked.result() == 0 && !picked.replay() && replay.replay()
+        && groundState(db).equals("1/" + (prior + 1) + "/1/1"), "ground retry or replay incorrect");
+  }
+
+  private static String groundState(Database db) throws Exception {
+    long picked = scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE id=2 AND state='PICKED'");
+    long items = scalar(db, "SELECT coalesce(sum(stack_count),0) FROM character_inventory");
+    long grade = scalar(db, "SELECT count(*) FROM character_inventory WHERE grade='HIGH' AND enhance_level=7");
+    long status = scalar(db, "SELECT count(*) FROM equipment_instance_status s JOIN character_inventory i "
+        + "ON s.instance_id=i.id WHERE i.character_id=11 AND value=2.5");
+    return "%d/%d/%d/%d".formatted(picked, items, grade, status);
+  }
+
   private static void cards(Database db) throws Exception {
     var cards = new StageSettlementDao(db, new java.util.Random(42));
     byte[] first = {3, 1, 4};
@@ -366,6 +418,10 @@ public final class Phase18RewardTransfersParity {
     var folder = Files.createDirectory(Path.of(args[0]));
     try (var db = new Database(folder.resolve("only.db").toString())) {
       seed(db);
+      if (args.length == 2 && args[1].startsWith("ground-")) {
+        groundWrites(db, args[1].substring(7));
+        return;
+      }
       ground(db);
       cards(db);
       cardInstanceMetadata(db);

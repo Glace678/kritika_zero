@@ -132,12 +132,16 @@ public final class EquipmentPresetDao {
       read.setLong(2, target & 0xffffffffL);
       read.setLong(3, target >>> 32);
       try (var rows = read.executeQuery()) {
-        if (rows.next() && rows.getString(1) != null && !rows.getString(1).isEmpty()) {
-          String itemId = rows.getString(1);
-          if (!rows.next()) {
-            return new PreviewRow(item.name(), item.item(), itemId, PreviewAction.EQUIP);
-          }
-        }
+        return previewBagRow(rows, item);
+      }
+    }
+  }
+
+  private static PreviewRow previewBagRow(java.sql.ResultSet rows, Worn item) throws SQLException {
+    if (rows.next()) {
+      String itemId = rows.getString(1);
+      if (itemId != null && !itemId.isEmpty() && !rows.next()) {
+        return new PreviewRow(item.name(), item.item(), itemId, PreviewAction.EQUIP);
       }
     }
     return new PreviewRow(item.name(), item.item(), null, PreviewAction.MISSING);
@@ -159,22 +163,26 @@ public final class EquipmentPresetDao {
   private static List<Worn> worn(Connection connection, long character) throws SQLException {
     try (var find = connection.prepareStatement(SELECT_WORN)) {
       find.setLong(1, character);
-      var result = new ArrayList<Worn>();
-      var uids = new HashSet<Long>();
       try (var rows = find.executeQuery()) {
-        while (rows.next()) {
-          long uid = wornUid(rows);
-          if (uid != 0L && !uids.add(uid)) {
-            throw new IllegalStateException("Worn equipment has a duplicate UID");
-          }
-          result.add(new Worn(rows.getInt(1), rows.getInt(2), uid, rows.getString(8), rows.getString(9)));
-        }
+        return readWornRows(rows);
       }
-      if (result.isEmpty()) {
-        throw new IllegalStateException("Ordinary equipment slots are not loaded");
-      }
-      return List.copyOf(result);
     }
+  }
+
+  private static List<Worn> readWornRows(java.sql.ResultSet rows) throws SQLException {
+    var result = new ArrayList<Worn>();
+    var uids = new HashSet<Long>();
+    while (rows.next()) {
+      long uid = wornUid(rows);
+      if (uid != 0L && !uids.add(uid)) {
+        throw new IllegalStateException("Worn equipment has a duplicate UID");
+      }
+      result.add(new Worn(rows.getInt(1), rows.getInt(2), uid, rows.getString(8), rows.getString(9)));
+    }
+    if (result.isEmpty()) {
+      throw new IllegalStateException("Ordinary equipment slots are not loaded");
+    }
+    return List.copyOf(result);
   }
 
   private static long wornUid(java.sql.ResultSet rows) throws SQLException {

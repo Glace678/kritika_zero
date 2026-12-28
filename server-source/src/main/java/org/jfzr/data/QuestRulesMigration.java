@@ -48,7 +48,7 @@ public final class QuestRulesMigration {
         }
         connection.commit();
       } catch (Exception failure) {
-        connection.rollback();
+        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception failure) {

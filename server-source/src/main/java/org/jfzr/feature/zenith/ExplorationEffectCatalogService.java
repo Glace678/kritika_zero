@@ -101,6 +101,45 @@ public final class ExplorationEffectCatalogService {
     };
   }
 
+  // A valid effect reference contains an ASCII suffix. Probe only the physical ASCII byte
+  // positions; a false positive merely invokes the unchanged text parser.
+  private static boolean hasEffectSuffix(byte[] raw, Charset encoding) {
+    int width = 1;
+    int offset = 0;
+    switch (encoding.name()) {
+      case "UTF-16LE" -> width = 2;
+      case "UTF-16BE" -> {
+        width = 2;
+        offset = 1;
+      }
+      case "UTF-16" -> {
+        width = 2;
+        offset = raw[0] == (byte) 0xff ? 0 : 1;
+      }
+      case "UTF-32LE" -> width = 4;
+      case "UTF-32BE" -> {
+        width = 4;
+        offset = 3;
+      }
+      default -> { /* one byte, unchanged legacy interpretation */ }
+    }
+    String suffix = ".effectinfo";
+    int limit = raw.length - (suffix.length() - 1) * width;
+    for (int index = offset; index < limit; index += width) {
+      if (raw[index] != '.') {
+        continue;
+      }
+      int match = 1;
+      while (match < suffix.length() && (raw[index + match * width] | 32) == suffix.charAt(match)) {
+        match++;
+      }
+      if (match == suffix.length()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private static boolean pathChar(char letter) {
     return letter >= 'a' && letter <= 'z' || letter >= 'A' && letter <= 'Z'
         || letter >= '0' && letter <= '9' || "_./\\-".indexOf(letter) >= 0;
@@ -118,7 +157,11 @@ public final class ExplorationEffectCatalogService {
   private static void addMissingBindings(Path stage, Set<String> existing, Map<String, String> fallback,
       List<FallbackBinding> bindings) throws IOException {
     byte[] raw = Files.readAllBytes(stage);
-    String content = new String(raw, stageEncoding(raw));
+    Charset encoding = stageEncoding(raw);
+    if (!hasEffectSuffix(raw, encoding)) {
+      return;
+    }
+    String content = new String(raw, encoding);
     Matcher match = EFFECT_REF.matcher(content);
     for (int dot = nextEffectDot(content, 0); dot >= 0; dot = nextEffectDot(content, dot + 1)) {
       int start = dot;

@@ -13,14 +13,13 @@ import java.sql.ResultSet;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Map.Entry;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamReader;
 
 final class EquipmentDefinitionStatus {
   static void scaleStatus(Connection connection, int scaleStatusIndex, Map<String, Float> lookup)
       throws Exception {
-    HashMap currentLookup = new HashMap();
+    var currentLookup = new HashMap<String, Float>();
 
     try (PreparedStatement findEquipmentLevelStatus = connection.prepareStatement(
              "SELECT status_key,factor FROM equipment_level_status WHERE level=?")) {
@@ -34,25 +33,28 @@ final class EquipmentDefinitionStatus {
     }
 
     if (!currentLookup.containsKey("AttackPower")) {
-      try (PreparedStatement findItemStatusByLevel = connection.prepareStatement(
-               "SELECT attack_power FROM item_status_by_level WHERE level=?")) {
-        findItemStatusByLevel.setInt(1, scaleStatusIndex);
-
-        try (ResultSet currentRows = findItemStatusByLevel.executeQuery()) {
-          if (currentRows.next()) {
-            currentLookup.put("AttackPower", currentRows.getFloat(1));
-          }
-        }
-      }
+      addAttackPower(connection, scaleStatusIndex, currentLookup);
     }
 
-    for (Entry entry : lookup.entrySet()) {
-      Float floatValue = (Float) currentLookup.get(entry.getKey());
+    for (var entry : lookup.entrySet()) {
+      Float floatValue = currentLookup.get(entry.getKey());
       if (floatValue != null) {
-        entry.setValue((Float) entry.getValue() * floatValue);
+        entry.setValue(entry.getValue() * floatValue);
       } else {
         EquipmentDao.log.debug(
             "No level factor for {}; keeping definition value {}", entry.getKey(), entry.getValue());
+      }
+    }
+  }
+
+  private static void addAttackPower(Connection connection, int level, Map<String, Float> factors)
+      throws Exception {
+    try (var query = connection.prepareStatement("SELECT attack_power FROM item_status_by_level WHERE level=?")) {
+      query.setInt(1, level);
+      try (var rows = query.executeQuery()) {
+        if (rows.next()) {
+          factors.put("AttackPower", rows.getFloat(1));
+        }
       }
     }
   }
@@ -67,20 +69,22 @@ final class EquipmentDefinitionStatus {
 
       try (ResultSet rows = findEquipmentInstanceStatus.executeQuery()) {
         while (rows.next()) {
-          String text = rows.getString(1);
-
-          Map currentLookup = switch (text) {
-            case "BASE" ->
-              throw new IllegalStateException(
-                  "BASE deltas are not a full Apple::Item field; persist the resolved final"
-                  + " value as STATUS for instance " + instanceStatusId);
-            case "ENHANCE" -> localLookup;
-            default -> lookup;
-          };
-          currentLookup.put(rows.getString(2), rows.getFloat(3));
+          Map<String, Float> target = statusTarget(rows.getString(1), instanceStatusId, lookup, localLookup);
+          target.put(rows.getString(2), rows.getFloat(3));
         }
       }
     }
+  }
+
+  private static Map<String, Float> statusTarget(String kind, long instance,
+      Map<String, Float> status, Map<String, Float> enhance) {
+    return switch (kind) {
+      case "BASE" -> throw new IllegalStateException(
+          "BASE deltas are not a full Apple::Item field; persist the resolved final"
+          + " value as STATUS for instance " + instance);
+      case "ENHANCE" -> enhance;
+      default -> status;
+    };
   }
 
   static void mergePairs(Map<String, Float> lookup, String mergePairsKey, String inputMergePairsKey) {

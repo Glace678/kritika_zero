@@ -31,7 +31,7 @@ final class ImprintingStore {
       requireInventoryTable(connection);
       int slotType = resolveAndValidateImprintingSlot(connection, requestedSlot, id);
       requireOwnedImprintingItem(connection, owner, id, grade, 1, false);
-      ProgressionSchema.exec(
+      int changed = ProgressionSchema.exec(
           connection,
           "INSERT INTO p8_imprinting_slot(character_id,slot_type,imprinting_id,imprinting_grade) VALUES(?,?,?,?) "
               + "ON CONFLICT(character_id,slot_type) DO UPDATE SET imprinting_id=excluded.imprinting_id,imprinting_grade=excluded.imprinting_grade",
@@ -39,6 +39,9 @@ final class ImprintingStore {
           slotType,
           id,
           grade);
+      if (changed != 1) {
+        throw new SQLException("Imprinting slot was not saved");
+      }
       txn.commit();
       return slotType;
     }
@@ -114,25 +117,25 @@ final class ImprintingStore {
 
   private static int resolveAndValidateImprintingSlot(
       Connection connection, int requestedSlot, String id) throws SQLException {
-    int derivedSlot = 0;
-    if (TradeModels.tableExists(connection, "ImprintingInfo")) {
-      try (PreparedStatement stmt =
-          connection.prepareStatement("SELECT BigImprintingTag FROM ImprintingInfo WHERE Id=? LIMIT 1")) {
-        stmt.setString(1, id);
-        try (ResultSet rows = stmt.executeQuery()) {
-          if (!rows.next()) {
-            throw new IllegalArgumentException("Unknown imprinting id");
-          }
-          String bigTag = rows.getString(1);
-          derivedSlot = bigTag != null && !bigTag.isBlank() ? 1 : 0;
-        }
-      }
-    }
+    int derivedSlot = TradeModels.tableExists(connection, "ImprintingInfo") ? catalogSlot(connection, id) : 0;
     int slotType = requestedSlot >= 0 ? requestedSlot : derivedSlot;
     if (slotType < 0 || slotType > MAX_IMPRINTING_SLOT) {
       throw new IllegalArgumentException("Invalid imprinting slotType");
     }
     return slotType;
+  }
+
+  private static int catalogSlot(Connection connection, String id) throws SQLException {
+    try (var query = connection.prepareStatement("SELECT BigImprintingTag FROM ImprintingInfo WHERE Id=? LIMIT 1")) {
+      query.setString(1, id);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Unknown imprinting id");
+        }
+        String tag = rows.getString(1);
+        return tag != null && !tag.isBlank() ? 1 : 0;
+      }
+    }
   }
 
   private static void verifyImprintingCatalogIfPresent(Connection connection, String id)
@@ -189,16 +192,7 @@ final class ImprintingStore {
           long rowId = rows.getLong(1);
           int stack = rows.getInt(2);
           int take = Math.min(remaining, stack);
-          if (take >= stack) {
-            ProgressionSchema.exec(connection, "DELETE FROM character_inventory WHERE id=? AND character_id=?", rowId, owner);
-          } else {
-            ProgressionSchema.exec(
-                connection,
-                "UPDATE character_inventory SET stack_count=stack_count-? WHERE id=? AND character_id=?",
-                take,
-                rowId,
-                owner);
-          }
+          consumeStack(connection, owner, rowId, stack, take);
           remaining -= take;
         }
       }
@@ -208,19 +202,43 @@ final class ImprintingStore {
     }
   }
 
+  private static void consumeStack(Connection connection, long owner, long rowId, int stack, int take)
+      throws SQLException {
+    int changed = take >= stack
+        ? ProgressionSchema.exec(connection, "DELETE FROM character_inventory WHERE id=? AND character_id=?",
+            rowId, owner)
+        : ProgressionSchema.exec(connection,
+            "UPDATE character_inventory SET stack_count=stack_count-? WHERE id=? AND character_id=?",
+            take, rowId, owner);
+    if (changed != 1) {
+      throw new SQLException("Imprinting material was not consumed");
+    }
+  }
+
+  private static Long existingStack(Connection connection, long owner, String id, int grade)
+      throws SQLException {
+    String sql = "SELECT id FROM character_inventory WHERE character_id=? AND item_id=?"
+        + " AND enhance_level=? AND equipped=0 ORDER BY id ASC LIMIT 1";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      query.setString(2, id);
+      query.setInt(3, grade);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : null;
+      }
+    }
+  }
+
   private static void grantComposedImprintingInTx(
       Connection connection, long owner, String id, int grade, int count) throws SQLException {
-    int updated =
-        ProgressionSchema.exec(
-            connection,
-            "UPDATE character_inventory SET stack_count=stack_count+?"
-                + " WHERE id=(SELECT id FROM character_inventory WHERE character_id=? AND item_id=?"
-                + " AND enhance_level=? AND equipped=0 ORDER BY id ASC LIMIT 1)",
-            count,
-            owner,
-            id,
-            grade);
-    if (updated == 1) {
+    Long existing = existingStack(connection, owner, id, grade);
+    if (existing != null) {
+      int changed = ProgressionSchema.exec(connection,
+          "UPDATE character_inventory SET stack_count=stack_count+? WHERE id=? AND character_id=?",
+          count, existing, owner);
+      if (changed != 1) {
+        throw new SQLException("Imprinting result was not added");
+      }
       return;
     }
     int nextSlot = 0;
@@ -234,7 +252,7 @@ final class ImprintingStore {
         }
       }
     }
-    ProgressionSchema.exec(
+    int changed = ProgressionSchema.exec(
         connection,
         "INSERT INTO character_inventory(character_id,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level)"
             + " VALUES(?,0,?,3,?,?,0,?)",
@@ -243,5 +261,8 @@ final class ImprintingStore {
         nextSlot,
         count,
         grade);
+    if (changed != 1) {
+      throw new SQLException("Imprinting result was not inserted");
+    }
   }
 }

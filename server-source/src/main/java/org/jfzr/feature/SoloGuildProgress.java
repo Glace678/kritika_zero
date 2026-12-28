@@ -83,31 +83,38 @@ public final class SoloGuildProgress {
   static void configure(Database database, AppearanceCatalog rules) throws SQLException {
     try (var connection = database.open();
         var tx = new WriteTxn(connection)) {
-      try (var insertP =
-          connection.prepareStatement(
-              "INSERT INTO p3_guild_rule VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET"
-                  + " fatigue=excluded.fatigue,sp=excluded.sp,skill=excluded.skill")) {
-        insertP.setInt(1, rules.fatigueXp);
-        insertP.setInt(2, rules.spPerLevel);
-        insertP.setString(3, rules.soloPassive);
-        if (insertP.executeUpdate() != 1) {
-          throw new SQLException("Guild rule was not saved");
-        }
-      }
-      try (var currentInsertP =
-          connection.prepareStatement(
-              "INSERT INTO p3_guild_level VALUES(?,?) ON CONFLICT(level) DO UPDATE SET"
-                  + " threshold=excluded.threshold")) {
-        for (int i = 0; i < rules.thresholds.size(); i++) {
-          currentInsertP.setInt(1, i + 1);
-          currentInsertP.setInt(2, rules.thresholds.get(i));
-          if (currentInsertP.executeUpdate() != 1) {
-            throw new SQLException("Guild level threshold was not saved");
-          }
-        }
-      }
+      saveGuildRules(connection, rules);
+      saveGuildThresholds(connection, rules.thresholds);
       tx.commit();
       CATALOGS.put(database, rules);
+    }
+  }
+
+  private static void saveGuildRules(Connection connection, AppearanceCatalog rules) throws SQLException {
+    try (var insert = connection.prepareStatement(
+        "INSERT INTO p3_guild_rule VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET"
+            + " fatigue=excluded.fatigue,sp=excluded.sp,skill=excluded.skill")) {
+      insert.setInt(1, rules.fatigueXp);
+      insert.setInt(2, rules.spPerLevel);
+      insert.setString(3, rules.soloPassive);
+      if (insert.executeUpdate() != 1) {
+        throw new SQLException("Guild rule was not saved");
+      }
+    }
+  }
+
+  private static void saveGuildThresholds(Connection connection, List<Integer> thresholds)
+      throws SQLException {
+    try (var insert = connection.prepareStatement(
+        "INSERT INTO p3_guild_level VALUES(?,?) ON CONFLICT(level) DO UPDATE SET"
+            + " threshold=excluded.threshold")) {
+      for (int i = 0; i < thresholds.size(); i++) {
+        insert.setInt(1, i + 1);
+        insert.setInt(2, thresholds.get(i));
+        if (insert.executeUpdate() != 1) {
+          throw new SQLException("Guild level threshold was not saved");
+        }
+      }
     }
   }
 
@@ -142,18 +149,23 @@ public final class SoloGuildProgress {
       insertP.setLong(1, cid);
       insertP.setLong(2, cid);
       if (insertP.executeUpdate() == 1) {
-        try (var currentInsertP =
-            currentConnection.prepareStatement(
-                "INSERT INTO p3_guild_xp SELECT guild_id,? FROM guild_member WHERE character_id=?"
-                    + " ON CONFLICT(gid) DO UPDATE SET xp=min(2147483647,xp+excluded.xp)")) {
-          currentInsertP.setInt(1, rules.loginXp);
-          currentInsertP.setLong(2, cid);
-          currentInsertP.executeUpdate();
-        }
+        addAttendanceXp(currentConnection, cid, rules.loginXp);
       }
       tx.commit();
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Guild attendance", sqlFailure);
+    }
+  }
+
+  private static void addAttendanceXp(Connection connection, long character, int xp) throws SQLException {
+    try (var insert = connection.prepareStatement(
+        "INSERT INTO p3_guild_xp SELECT guild_id,? FROM guild_member WHERE character_id=?"
+            + " ON CONFLICT(gid) DO UPDATE SET xp=min(2147483647,xp+excluded.xp)")) {
+      insert.setInt(1, xp);
+      insert.setLong(2, character);
+      if (insert.executeUpdate() != 1) {
+        throw new SQLException("Daily guild attendance XP was not saved");
+      }
     }
   }
 
@@ -209,16 +221,20 @@ public final class SoloGuildProgress {
       findSkill.setString(1, currentProgress.skill);
       try (var currentRows = findSkill.executeQuery()) {
         while (currentRows.next()) {
-          String[] bounds = currentRows.getString(1).replace("(", "").replace(")", "").split(",");
-          if (currentProgress.rank >= Integer.parseInt(bounds[0].trim())
-              && currentProgress.rank <= Integer.parseInt(bounds[1].trim())
-              && "ADD".equals(currentRows.getString(3))) {
-            result.merge(currentRows.getString(2), currentRows.getDouble(4), Double::sum);
-          }
+          mergeGuildBonus(currentRows, currentProgress.rank, result);
         }
       }
     }
     return Map.copyOf(result);
+  }
+
+  private static void mergeGuildBonus(ResultSet row, int rank, Map<String, Double> result)
+      throws SQLException {
+    String[] bounds = row.getString(1).replace("(", "").replace(")", "").split(",");
+    if (rank >= Integer.parseInt(bounds[0].trim())
+        && rank <= Integer.parseInt(bounds[1].trim()) && "ADD".equals(row.getString(3))) {
+      result.merge(row.getString(2), row.getDouble(4), Double::sum);
+    }
   }
 
   public static Map<String, Double> bonuses(Database database, long cid) {

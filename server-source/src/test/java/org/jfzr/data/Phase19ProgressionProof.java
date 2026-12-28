@@ -199,6 +199,35 @@ public final class Phase19ProgressionProof {
     System.out.println("PASS two real SQLite rollback failures preserved; both monetary-neutral XP retries once");
   }
 
+  private static void ignoredDeath(Path file) throws Exception {
+    need(!Files.exists(file), "refuse an existing database");
+    try (var store = new Database(file.toString())) {
+      try (var connection = store.open()) {
+        schema(connection);
+        monsterRows(connection);
+      }
+      NpcClassifier.bindSources(file.getParent().toString(), store);
+      var dao = new MonsterExperienceDao(store);
+      setSql(store, "CREATE TRIGGER xp_ignored BEFORE INSERT ON monster_exp_death BEGIN "
+          + "UPDATE game_character SET exp=999 WHERE id=7; SELECT RAISE(IGNORE); END");
+      dbRejected(() -> dao.death(7, "ordinary", "on", "room", 81, "base", 0, false),
+          "Monster XP death receipt was not persisted");
+      need(count(store, "SELECT COUNT(*) FROM monster_exp_death") == 0, "unrecorded death");
+      need(count(store, "SELECT COUNT(*) FROM character_exp_event") == 0, "partial grant event");
+      need(count(store, "SELECT level FROM game_character WHERE id=7") == 1, "partial level-up");
+      need(count(store, "SELECT exp FROM game_character WHERE id=7") == 0, "ignored trigger side effect survived");
+      setSql(store, "DROP TRIGGER xp_ignored");
+      pay(dao, 81, "on", "base", 0, false, 32, "GRANTED");
+      need(count(store, "SELECT COUNT(*) FROM monster_exp_death") == 1, "retry receipt");
+      need(count(store, "SELECT SUM(amount) FROM character_exp_event") == 32, "retry paid once");
+      need(count(store, "SELECT level FROM game_character WHERE id=7") == 3, "retry exact level");
+      need(count(store, "SELECT exp FROM game_character WHERE id=7") == 2, "retry exact experience");
+    } finally {
+      NpcClassifier.bindSources(file.getParent().toString(), null);
+    }
+    System.out.println("XP_IGNORED_RECEIPT rollback grant/level/trigger, retry exactly 32 XP, replay zero");
+  }
+
   private static void growthRules(Connection db) throws Exception {
     try (var statement = db.createStatement()) {
       statement.execute("INSERT INTO SkillPointPerLevelInfo VALUES(2,'(3,5)',7,'SkillPointInfo','1')");
@@ -217,6 +246,10 @@ public final class Phase19ProgressionProof {
   }
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--ignored-death")) {
+      ignoredDeath(Path.of(args[1]));
+      return;
+    }
     try (var db = DriverManager.getConnection("jdbc:sqlite::memory:")) {
       schema(db);
       run(db);
@@ -226,6 +259,7 @@ public final class Phase19ProgressionProof {
       Path file = Path.of(args[0]);
       need(!Files.exists(file), "refuse to use an existing player database");
       monsterGrants(file);
+      ignoredDeath(file.resolveSibling(file.getFileName() + ".ignored"));
     }
   }
 }

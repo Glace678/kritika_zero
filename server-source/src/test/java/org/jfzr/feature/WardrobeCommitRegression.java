@@ -21,6 +21,133 @@ import org.jfzr.session.Session;
 public final class WardrobeCommitRegression {
   private WardrobeCommitRegression() {}
 
+  public static void main(String[] args) throws Exception {
+    if (args[1].startsWith("guild-attendance-")) {
+      attendanceWrites(Path.of(args[0]), Path.of(args[2]), args[1].endsWith("update"));
+      return;
+    }
+    boolean swap = "swap".equals(args[1]);
+    var folder = java.nio.file.Files.createDirectory(Path.of(args[0]));
+    try (var db = new Database(folder.resolve("ordinary-gear.db").toString())) {
+      seedOrdinaryGear(db, swap);
+      String kind = swap ? "UPDATE OF instance_id" : "INSERT";
+      sql(db, "CREATE TRIGGER ignore_native_slot BEFORE " + kind
+          + " ON character_equipment WHEN NEW.instance_id=101 BEGIN SELECT RAISE(IGNORE); END");
+      verifyNativeGear(db, swap);
+    }
+  }
+
+  private static void attendanceWrites(Path output, Path resource, boolean existing) throws Exception {
+    java.nio.file.Files.createDirectory(output);
+    var solo = new org.jfzr.balance.SoloBalance(true, 0, 0, 0, 1, 1, 0);
+    try (var db = new Database(output.resolve("guild-attendance.db").toString(), solo)) {
+      var rules = AppearanceCatalog.load(resource);
+      seedAttendance(db, rules, existing);
+      String op = existing ? "UPDATE OF xp" : "INSERT";
+      sql(db, "CREATE TRIGGER no_guild_xp BEFORE " + op
+          + " ON p3_guild_xp WHEN NEW.gid=1 BEGIN SELECT RAISE(IGNORE); END");
+      boolean refused = false;
+      try {
+        SoloGuildProgress.attend(db, 1);
+      } catch (IllegalStateException failure) {
+        refused = failure.getCause() != null
+            && failure.getCause().getMessage().contains("attendance XP was not saved");
+      }
+      long count = scalar(db, "SELECT COUNT(*) FROM p3_guild_attendance WHERE cid=1");
+      long xp = scalar(db, "SELECT coalesce(sum(xp),0) FROM p3_guild_xp WHERE gid=1");
+      long initial = existing ? 5 : 0;
+      System.out.printf("guild attendance existing=%s refused=%s count=%d xp=%d%n", existing, refused, count, xp);
+      require(refused && count == 0 && xp == initial, "ordinary attendance receipt committed without XP");
+      sql(db, "DROP TRIGGER no_guild_xp");
+      SoloGuildProgress.attend(db, 1);
+      SoloGuildProgress.attend(db, 1);
+      require(scalar(db, "SELECT COUNT(*) FROM p3_guild_attendance WHERE cid=1") == 1
+          && scalar(db, "SELECT xp FROM p3_guild_xp WHERE gid=1") == initial + rules.loginXp,
+          "daily guild retry did not grant exactly once");
+      require(scalar(db, "SELECT xp FROM p3_guild_xp WHERE gid=2") == 7, "other guild changed");
+      System.out.println("PASS daily guild attendance and original configured XP atomic retry");
+    }
+  }
+
+  private static void seedAttendance(Database db, AppearanceCatalog rules, boolean existing) throws Exception {
+    sql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE game_guild(id INTEGER PRIMARY KEY,novice INTEGER,level INTEGER)",
+        "CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY,guild_id INTEGER)",
+        "CREATE TABLE character_fatigue(character_id INTEGER,business_day TEXT,base_spent INTEGER,membership_spent INTEGER)",
+        "INSERT INTO game_character VALUES(1),(2)", "INSERT INTO game_guild VALUES(1,0,1),(2,0,1)",
+        "INSERT INTO guild_member VALUES(1,1),(2,2)");
+    try (var connection = db.open()) {
+      SoloGuildProgress.schema(connection);
+    }
+    SoloGuildProgress.configure(db, rules);
+    sql(db, "INSERT INTO p3_guild_xp VALUES(2,7)");
+    if (existing) {
+      sql(db, "INSERT INTO p3_guild_xp VALUES(1,5)");
+    }
+  }
+
+  private static void seedOrdinaryGear(Database db, boolean swap) throws Exception {
+    sql(db,
+        "CREATE TABLE game_character(id INTEGER PRIMARY KEY,level INTEGER,class_id INTEGER)",
+        "CREATE TABLE character_inventory_expansion(character_id INTEGER,paid_expand_level INTEGER)",
+        "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel,SlotSize,CashInventoryNumber,src_file)",
+        "CREATE TABLE inventory_tab_map(code,scope,tab_value)",
+        "CREATE TABLE equipment_slot_map(slot,required_unlock,inventory_tab,equip_tab,slot_index,tab_index,enabled)",
+        "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id,EquipInfo_EquipPart,EquipInfo_EquipCategory,"
+            + "EquipInfo_LimitLevel,StatusCondition_key)",
+        "CREATE TABLE ClassInfo(ClassType,EquipCategories)",
+        "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id,item_row_id,item_id,tab,"
+            + "slot_index,slot_key,stack_count,equipped,option_choice)",
+        "CREATE TABLE character_equipment(character_id,slot,equip_id,instance_id,source,updated_at,"
+            + "PRIMARY KEY(character_id,slot))",
+        "INSERT INTO game_character VALUES(1,10,1),(2,10,1)",
+        "INSERT INTO InventoryExtendLevelInfo VALUES(1,10,0,'GeneralInfo_CN.xml')",
+        "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB','ROLE',4)",
+        "INSERT INTO equipment_slot_map VALUES('HEAD','','EQUIPMENT_TAB','BASIC',0,0,1)",
+        "INSERT INTO ItemInfo VALUES(1,'Hat','HEAD','ARMOR','(1,99)','')",
+        "INSERT INTO ClassInfo VALUES(1,'ARMOR')",
+        "INSERT INTO character_inventory VALUES(101,1,1,'Hat',4,2,2,1,0,''),"
+            + "(102,2,1,'Hat',4,2,2,1,0,'')");
+    if (swap) {
+      sql(db, "INSERT INTO character_inventory VALUES(103,1,1,'Hat',4,-1,0,1,1,'')",
+          "INSERT INTO character_equipment VALUES(1,'HEAD',1,103,'before',0)");
+    }
+  }
+
+  private static long ordinaryLink(Database db) throws Exception {
+    return scalar(db, "SELECT coalesce(max(instance_id),0) FROM character_equipment WHERE character_id=1");
+  }
+
+  private static void verifyNativeGear(Database db, boolean swap) throws Exception {
+    var store = new org.jfzr.data.dao.EquipmentActionDao(db);
+    var equip = new EquipmentActionCodec.Request("BASIC", 0, "EQUIPMENT_TAB", 2);
+    boolean refused = false;
+    try {
+      store.change(1, equip, true);
+    } catch (IllegalStateException failure) {
+      refused = failure.getCause() != null && failure.getCause().getMessage().contains("slot was not saved");
+    }
+    long newState = scalar(db, "SELECT equipped*100+slot_index FROM character_inventory WHERE id=101");
+    long oldLink = ordinaryLink(db);
+    System.out.printf("ordinary gear swap=%s refused=%s newState=%d link=%d%n", swap, refused, newState, oldLink);
+    require(refused && newState == 2 && oldLink == (swap ? 103 : 0),
+        "ordinary slot write committed only one side");
+    if (swap) {
+      require(scalar(db, "SELECT equipped*100+slot_index FROM character_inventory WHERE id=103") == 99,
+          "old equipment was unequipped by failed swap");
+    }
+    sql(db, "DROP TRIGGER ignore_native_slot");
+    require(store.change(1, equip, true).equippedInstance() == 101 && ordinaryLink(db) == 101,
+        "normal equip retry");
+    var unequip = new EquipmentActionCodec.Request("BASIC", 0, "EQUIPMENT_TAB", 3);
+    store.change(1, unequip, false);
+    require(ordinaryLink(db) == 0 && scalar(db,
+        "SELECT equipped*100+slot_index FROM character_inventory WHERE id=101") == 3, "normal removal");
+    require(scalar(db, "SELECT equipped*100+slot_index FROM character_inventory WHERE id=102") == 2,
+        "other owner changed");
+    System.out.println("PASS ordinary gear slot/instance atomic rollback, retry and removal");
+  }
+
   public static void run(String mode, GameContext context, Session session,
       EmbeddedChannel channel, Database db) throws Exception {
     if (mode.endsWith("gear-empty") || mode.endsWith("gear-swap")) {

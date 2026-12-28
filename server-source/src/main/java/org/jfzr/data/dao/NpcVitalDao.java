@@ -9,6 +9,7 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.OptionalLong;
 import org.jfzr.data.Database;
 
@@ -19,105 +20,95 @@ public final class NpcVitalDao {
     this.db = inputDb;
   }
 
-  public OptionalLong maximum(String maximumKey, String inputMaximumKey) {
-    String text =
-        "SELECT n.RaceId,n.ClassType,n.Rank,n.Ignorable,n.DeltaLevel,n.Level,d.hit_counter,d.absolute_hp,d.hp_rate,d.little_hp FROM Npc n LEFT JOIN npc_vital_default d ON d.npc_id=n.Id WHERE n.Id=? ORDER BY CASE WHEN COALESCE(n._parent_type,'')='' THEN 0 ELSE 1 END,n.row_id LIMIT 1";
-
-    try (Connection connection = this.db.open();
-        PreparedStatement statement = connection.prepareStatement(text); ) {
-      OptionalLong optionalLong;
-
-      statement.setString(1, maximumKey);
-
-      try (ResultSet rows = statement.executeQuery()) {
+  public OptionalLong maximum(String npc, String stage) {
+    String sql = """
+        SELECT n.RaceId,n.ClassType,n.Rank,n.Ignorable,n.DeltaLevel,n.Level,
+               d.hit_counter,d.absolute_hp,d.hp_rate,d.little_hp
+          FROM Npc n LEFT JOIN npc_vital_default d ON d.npc_id=n.Id WHERE n.Id=?
+         ORDER BY CASE WHEN COALESCE(n._parent_type,'')='' THEN 0 ELSE 1 END,n.row_id LIMIT 1
+        """;
+    try (Connection connection = db.open();
+        PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, npc);
+      try (ResultSet rows = query.executeQuery()) {
         if (!rows.next()) {
           return OptionalLong.empty();
         }
-
-        if ("Destructibleobject".equals(rows.getString(1))) {
-          if (rows.getObject(7) instanceof Number number && number.doubleValue() > 0.0) {
-            return OptionalLong.of((long) number.doubleValue());
-          }
-
-          return OptionalLong.empty();
-        }
-
-        if (!"true".equalsIgnoreCase(rows.getString(4)) && !"1".equals(rows.getString(4))) {
-          return OptionalLong.empty();
-        }
-
-        if (rows.getObject(8) instanceof Number currentNumber
-            && currentNumber.doubleValue() > 0.0) {
-          return OptionalLong.of((long) currentNumber.doubleValue());
-        }
-
-        int localNumber = rows.getInt(6);
-        if (localNumber <= 0) {
-          OptionalLong stageLevel = configuredStageLevel(connection, inputMaximumKey, rows);
-          if (stageLevel.isEmpty()) {
-            return OptionalLong.empty();
-          }
-          localNumber = (int) stageLevel.getAsLong();
-        }
-
-        localNumber = Math.max(1, localNumber);
-        double currentScalar = readLevelVitalScalar(connection, localNumber, rows);
-
-        optionalLong = OptionalLong.of(configuredLife(currentScalar));
+        return maximum(connection, stage, rows);
       }
-
-      return optionalLong;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Calculate NPC life failed: " + maximumKey, failure);
+    } catch (SQLException | RuntimeException failure) {
+      throw new IllegalStateException("Calculate NPC life failed: " + npc, failure);
     }
   }
 
-  private double readLevelVitalScalar(Connection connection, int localNumber, ResultSet rows)
-      throws Exception {
-    double currentScalar =
-        scalar(
-            connection,
-            "SELECT value FROM npc_vital_level WHERE level=? AND kind='Basis'",
-            localNumber);
-    currentScalar *=
-        scalar(
-            connection, "SELECT rate FROM npc_vital_class WHERE class_type=?", rows.getString(2));
-    String currentText = rows.getString(3);
-    String localText = currentText == null ? "" : currentText;
+  private OptionalLong maximum(Connection connection, String stage, ResultSet npc) throws SQLException {
+    if ("Destructibleobject".equals(npc.getString(1))) {
+      return explicitLife(npc.getObject(7));
+    }
+    String ignorable = npc.getString(4);
+    if (!"true".equalsIgnoreCase(ignorable) && !"1".equals(ignorable)) {
+      return OptionalLong.empty();
+    }
+    var absolute = explicitLife(npc.getObject(8));
+    if (absolute.isPresent()) {
+      return absolute;
+    }
+    int level = npc.getInt(6);
+    if (level <= 0) {
+      var stageLevel = configuredStageLevel(connection, stage, npc);
+      if (stageLevel.isEmpty()) {
+        return OptionalLong.empty();
+      }
+      level = (int) stageLevel.getAsLong();
+    }
+    double life = readLevelVitalScalar(connection, Math.max(1, level), npc);
+    return OptionalLong.of(configuredLife(life));
+  }
 
-    String text2 =
-        switch (localText) {
-          case "ELITE" -> "EliteRate";
-          case "NAMED" -> "NamedRate";
-          case "CHAMPION" -> "ChampionRate";
-          case "BOSS" -> "BossRate";
-          default -> null;
-        };
-    if (text2 != null) {
-      try (PreparedStatement findNpcVitalLevel =
-          connection.prepareStatement(
-              "SELECT value FROM npc_vital_level WHERE level=? AND kind=?")) {
-        findNpcVitalLevel.setInt(1, localNumber);
-        findNpcVitalLevel.setString(2, text2);
+  private static OptionalLong explicitLife(Object value) {
+    if (value instanceof Integer || value instanceof Long) {
+      long life = ((Number) value).longValue();
+      return life > 0 ? OptionalLong.of(life) : OptionalLong.empty();
+    }
+    if (value instanceof Number number && number.doubleValue() > 0) {
+      return OptionalLong.of(configuredLife(number.doubleValue()));
+    }
+    return OptionalLong.empty();
+  }
 
-        try (ResultSet localRows = findNpcVitalLevel.executeQuery()) {
-          if (!localRows.next()) {
-            throw new IllegalStateException("Missing NPC rank HP curve");
-          }
+  private double readLevelVitalScalar(Connection connection, int level, ResultSet npc) throws SQLException {
+    double life = scalar(connection, "SELECT value FROM npc_vital_level WHERE level=? AND kind='Basis'", level);
+    life *= scalar(connection, "SELECT rate FROM npc_vital_class WHERE class_type=?", npc.getString(2));
+    String rank = npc.getString(3);
+    String kind = switch (rank == null ? "" : rank) {
+      case "ELITE" -> "EliteRate";
+      case "NAMED" -> "NamedRate";
+      case "CHAMPION" -> "ChampionRate";
+      case "BOSS" -> "BossRate";
+      default -> null;
+    };
+    if (kind != null) {
+      life *= rankScalar(connection, level, kind);
+    }
+    life *= scalar(connection, "SELECT hp_rate FROM npc_vital_race WHERE race_id=?", npc.getString(1));
+    life *= npc.getDouble(9);
+    if (npc.getInt(10) != 0) {
+      life *= scalar(connection, "SELECT value FROM npc_vital_policy WHERE key=?", "little_hp_rate");
+    }
+    return life;
+  }
 
-          currentScalar *= localRows.getDouble(1);
+  private static double rankScalar(Connection connection, int level, String kind) throws SQLException {
+    try (var query = connection.prepareStatement("SELECT value FROM npc_vital_level WHERE level=? AND kind=?")) {
+      query.setInt(1, level);
+      query.setString(2, kind);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalStateException("Missing NPC rank HP curve");
         }
+        return rows.getDouble(1);
       }
     }
-
-    currentScalar *=
-        scalar(connection, "SELECT hp_rate FROM npc_vital_race WHERE race_id=?", rows.getString(1));
-    currentScalar *= rows.getDouble(9);
-    if (rows.getInt(10) != 0) {
-      currentScalar *=
-          scalar(connection, "SELECT value FROM npc_vital_policy WHERE key=?", "little_hp_rate");
-    }
-    return currentScalar;
   }
 
   static long configuredLife(double life) {
@@ -128,8 +119,7 @@ public final class NpcVitalDao {
   }
 
   private static double scalar(Connection connection, String scalarKey, Object inputValue)
-      throws Exception {
-    double amount;
+      throws SQLException {
     try (PreparedStatement statement = connection.prepareStatement(scalarKey)) {
       statement.setObject(1, inputValue);
 
@@ -138,11 +128,9 @@ public final class NpcVitalDao {
           throw new IllegalStateException("Missing NPC life scalar: " + inputValue);
         }
 
-        amount = rows.getDouble(1);
+        return rows.getDouble(1);
       }
     }
-
-    return amount;
   }
 
   private static OptionalLong configuredStageLevel(

@@ -135,6 +135,15 @@ public final class QuestRulesDao {
     }
   }
 
+  // Index construction needs admission fields, not the complete reward/goal tree.
+  static QuestRulesDao.Value parseAcceptance(String xml) throws Exception {
+    var cached = PARSED_VALUES.get(xml);
+    if (cached != null) {
+      return cached.child("AcceptCondition");
+    }
+    return VALUE_READERS.get().parse(xml, "AcceptCondition");
+  }
+
   public static String xml(Element element) throws Exception {
     TransformerFactory transformerFactory = TransformerFactory.newInstance();
     transformerFactory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "");

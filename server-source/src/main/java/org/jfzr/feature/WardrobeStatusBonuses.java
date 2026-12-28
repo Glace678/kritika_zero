@@ -58,6 +58,25 @@ final class WardrobeStatusBonuses {
     }
   }
 
+  private static void mergeWornStatus(Worn worn, Map<String, Double> stats)
+      throws SQLException {
+    if (worn.keys() == null) {
+      return;
+    }
+    String[] keys = worn.keys().split("\\|");
+    String[] values = Objects.toString(worn.values(), "").split("\\|");
+    if (keys.length != values.length) {
+      throw new SQLException("Invalid worn status map");
+    }
+    for (int index = 0; index < keys.length; index++) {
+      double value = Double.parseDouble(values[index]);
+      if (!Double.isFinite(value)) {
+        throw new SQLException("Nonfinite status");
+      }
+      stats.merge(keys[index], value, Double::sum);
+    }
+  }
+
   static Map<String, Double> bonuses(Connection connection, List<Worn> wear)
       throws SQLException {
     var stats = new TreeMap<String, Double>();
@@ -67,20 +86,7 @@ final class WardrobeStatusBonuses {
         continue;
       }
 
-      if (currentWorn.keys() != null) {
-        String[] ks = currentWorn.keys().split("\\|"),
-            vs = Objects.toString(currentWorn.values(), "").split("\\|");
-        if (ks.length != vs.length) {
-          throw new SQLException("Invalid worn status map");
-        }
-        for (int i = 0; i < ks.length; i++) {
-          double value = Double.parseDouble(vs[i]);
-          if (!Double.isFinite(value)) {
-            throw new SQLException("Nonfinite status");
-          }
-          stats.merge(ks[i], value, Double::sum);
-        }
-      }
+      mergeWornStatus(currentWorn, stats);
       if (currentWorn.tab() == 1 && !currentWorn.set().isBlank()) {
         counts
             .computeIfAbsent(currentWorn.set(), unused -> new HashSet<>())

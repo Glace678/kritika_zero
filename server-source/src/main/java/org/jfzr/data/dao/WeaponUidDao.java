@@ -6,8 +6,6 @@
 
 package org.jfzr.data.dao;
 
-import java.sql.Connection;
-import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -18,115 +16,83 @@ import org.jfzr.data.Database;
 public final class WeaponUidDao {
   private final Database db;
 
-  public WeaponUidDao(Database inputDb) {
-    this.db = inputDb;
+  private static final String COLUMNS = "item_id, uid_lo, uid_mid, uid_hi, class_code, attack_power";
+
+  public WeaponUidDao(Database db) {
+    this.db = db;
   }
 
-  public WeaponUidDao.Entry findByItemId(long inputItemId) {
-    try (Connection connection = this.db.open();
-        PreparedStatement findWeaponUidMap =
-            connection.prepareStatement(
-                "SELECT item_id, uid_lo, uid_mid, uid_hi, class_code, attack_power FROM weapon_uid_map WHERE item_id = ?"); ) {
-      findWeaponUidMap.setLong(1, inputItemId);
-
-      try (ResultSet rows = findWeaponUidMap.executeQuery()) {
-        if (!rows.next()) {
-          return null;
-        }
-
-        return new WeaponUidDao.Entry(
-                rows.getLong(1),
-                rows.getInt(2),
-                rows.getInt(3),
-                rows.getInt(4),
-                rows.getString(5),
-                rows.getObject(6) == null ? null : rows.getDouble(6));
+  public Entry findByItemId(long itemId) {
+    String sql = "SELECT " + COLUMNS + " FROM weapon_uid_map WHERE item_id = ?";
+    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
+      query.setLong(1, itemId);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? readEntry(rows) : null;
       }
     } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u8bfb\u6b66\u5668 uid \u6620\u5c04\u5931\u8d25: " + inputItemId, failure);
+      throw new IllegalStateException("读武器 uid 映射失败: " + itemId, failure);
     }
   }
 
-  public WeaponUidDao.Entry findWeaponFromEquipIds(String findWeaponFromEquipIdsKey) {
-    if (!(findWeaponFromEquipIdsKey != null && !findWeaponFromEquipIdsKey.isBlank())) {
+  public Entry findWeaponFromEquipIds(String equipIds) {
+    if (equipIds == null || equipIds.isBlank()) {
       return null;
     }
-
-    for (String text : findWeaponFromEquipIdsKey.split(",")) {
-      String currentText = text.trim();
-      if (!currentText.isEmpty()) {
-        long identifier;
-        try {
-          identifier = Long.parseLong(currentText);
-        } catch (NumberFormatException numberFormatException) {
-          continue;
-        }
-
-        WeaponUidDao.Entry entry = this.findByItemId(identifier);
-        if (entry != null) {
-          return entry;
-        }
+    for (String raw : equipIds.split(",")) {
+      String text = raw.trim();
+      if (text.isEmpty()) {
+        continue;
+      }
+      long itemId;
+      try {
+        itemId = Long.parseLong(text);
+      } catch (NumberFormatException notAnId) {
+        continue;
+      }
+      Entry entry = findByItemId(itemId);
+      if (entry != null) {
+        return entry;
       }
     }
-
     return null;
   }
 
-  public Map<Long, WeaponUidDao.Entry> all() {
-    LinkedHashMap orderedLookup = new LinkedHashMap();
-
-    try {
-      try (Connection connection = this.db.open();
-          PreparedStatement findWeaponUidMap =
-              connection.prepareStatement(
-                  "SELECT item_id, uid_lo, uid_mid, uid_hi, class_code, attack_power FROM weapon_uid_map ORDER BY item_id");
-          ResultSet rows = findWeaponUidMap.executeQuery(); ) {
-        while (rows.next()) {
-          orderedLookup.put(
-              rows.getLong(1),
-              new WeaponUidDao.Entry(
-                  rows.getLong(1),
-                  rows.getInt(2),
-                  rows.getInt(3),
-                  rows.getInt(4),
-                  rows.getString(5),
-                  rows.getObject(6) == null ? null : rows.getDouble(6)));
-        }
+  public Map<Long, Entry> all() {
+    var entries = new LinkedHashMap<Long, Entry>();
+    String sql = "SELECT " + COLUMNS + " FROM weapon_uid_map ORDER BY item_id";
+    try (var connection = db.open();
+        var query = connection.prepareStatement(sql);
+        var rows = query.executeQuery()) {
+      while (rows.next()) {
+        Entry entry = readEntry(rows);
+        entries.put(entry.itemId(), entry);
       }
-
-      return orderedLookup;
+      return entries;
     } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u8bfb\u6b66\u5668 uid \u6620\u5c04\u8868\u5931\u8d25", failure);
+      throw new IllegalStateException("读武器 uid 映射表失败", failure);
     }
   }
 
-  public List<WeaponUidDao.Attr> attrsOf(long attrsOfId) {
-    ArrayList entries = new ArrayList();
+  private static Entry readEntry(ResultSet rows) throws java.sql.SQLException {
+    Double attackPower = rows.getObject(6) == null ? null : rows.getDouble(6);
+    return new Entry(rows.getLong(1), rows.getInt(2), rows.getInt(3), rows.getInt(4),
+        rows.getString(5), attackPower);
+  }
 
-    try {
-      try (Connection connection = this.db.open();
-          PreparedStatement findWeaponAttrMap =
-              connection.prepareStatement(
-                  "SELECT attr_key, attr_value FROM weapon_attr_map WHERE item_id = ? ORDER BY attr_key"); ) {
-        findWeaponAttrMap.setLong(1, attrsOfId);
-
-        try (ResultSet rows = findWeaponAttrMap.executeQuery()) {
-          while (rows.next()) {
-            Object currentValue = rows.getObject(2);
-            entries.add(
-                new WeaponUidDao.Attr(
-                    rows.getString(1),
-                    currentValue == null ? 0.0 : ((Number) currentValue).doubleValue()));
-          }
+  public List<Attr> attrsOf(long itemId) {
+    var entries = new ArrayList<Attr>();
+    String sql = "SELECT attr_key, attr_value FROM weapon_attr_map WHERE item_id = ? ORDER BY attr_key";
+    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
+      query.setLong(1, itemId);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          Number value = (Number) rows.getObject(2);
+          entries.add(new Attr(rows.getString(1), value == null ? 0.0 : value.doubleValue()));
         }
       }
-
       return entries;
     } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u8bfb\u6b66\u5668\u5c5e\u6027\u5931\u8d25: " + attrsOfId, failure);
+      throw new IllegalStateException("读武器属性失败: " + itemId, failure);
     }
   }
 

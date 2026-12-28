@@ -8,11 +8,11 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.feature.WriteTxn;
 
 final class QuestStageObjectives {
   static Set<String> recordSuccessfulEnhancement(Connection connection, long owner, long item,
@@ -33,25 +33,35 @@ final class QuestStageObjectives {
     }
   }
 
-  static void counter(
-      Connection inputConnection,
-      long counterId,
-      String counterKey,
-      String inputCounterKey,
-      String localCounterKey,
-      int counterIndex)
-      throws Exception {
-    try (PreparedStatement insertCharacterQuestCounter =
-        inputConnection.prepareStatement(
-            "INSERT OR IGNORE INTO character_quest_counter VALUES(?,?,?,?,?,?)")) {
-      insertCharacterQuestCounter.setLong(1, counterId);
-      insertCharacterQuestCounter.setString(2, counterKey);
-      insertCharacterQuestCounter.setString(3, inputCounterKey);
-      insertCharacterQuestCounter.setString(4, localCounterKey);
-      insertCharacterQuestCounter.setInt(5, counterIndex);
-      insertCharacterQuestCounter.setInt(6, counterIndex);
-      insertCharacterQuestCounter.executeUpdate();
+  static void counter(Connection connection, long character, String quest, String kind,
+      String target, int required) throws SQLException {
+    String sql = "INSERT INTO character_quest_counter VALUES(?,?,?,?,?,?)"
+        + " ON CONFLICT(character_id,quest_id,kind,target) DO NOTHING";
+    try (var insert = connection.prepareStatement(sql)) {
+      bindCounter(insert, character, quest, kind, target);
+      insert.setInt(5, required);
+      insert.setInt(6, required);
+      if (insert.executeUpdate() == 1) {
+        return;
+      }
     }
+    try (var query = connection.prepareStatement(
+        "SELECT 1 FROM character_quest_counter WHERE character_id=? AND quest_id=? AND kind=? AND target=?")) {
+      bindCounter(query, character, quest, kind, target);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new SQLException("Quest objective counter was not persisted: " + quest + "/" + kind);
+        }
+      }
+    }
+  }
+
+  private static void bindCounter(PreparedStatement statement, long character, String quest,
+      String kind, String target) throws SQLException {
+    statement.setLong(1, character);
+    statement.setString(2, quest);
+    statement.setString(3, kind);
+    statement.setString(4, target);
   }
 
   /**
@@ -66,43 +76,38 @@ final class QuestStageObjectives {
       return;
     }
 
-    try (var currentConnection = owner.db.open();
-        var tx = currentConnection.createStatement()) {
-      tx.execute("BEGIN IMMEDIATE");
-      try {
-        var rule = QuestRulesDao.find(currentConnection, quest);
-        if (rule == null || !difficulty(currentConnection, rule, wireDifficulty)) {
-          tx.execute("COMMIT");
-          return;
-        }
-        try (var updateCharacterQuestObjective =
-            currentConnection.prepareStatement(
-                "UPDATE character_quest_objective AS o SET"
-                    + " remaining_count=MIN(remaining_count,MAX(0,required_count-(SELECT COUNT(*)"
-                    + " FROM monster_exp_death d WHERE d.character_id=o.character_id AND d.run_id=?"
-                    + " AND d.stage_id=? AND d.npc_id=o.condition_key AND d.reason='GRANTED' AND"
-                    + " d.amount>0))) WHERE character_id=? AND quest_id=? AND condition_type='ID'"
-                    + " AND instr('|'||approved_stages||'|','|'||?||'|')>0 AND EXISTS(SELECT 1 FROM"
-                    + " game_character ch JOIN ClassInfo ci ON CAST(ci.ClassType AS"
-                    + " INTEGER)=ch.class_id JOIN character_quest cq ON cq.character_id=ch.id AND"
-                    + " cq.quest_id=ci.DefaultQuest WHERE ch.id=o.character_id AND"
-                    + " ci.DefaultQuest=o.quest_id AND cq.state IN ('ACCEPTED','COMPLETABLE'))")) {
-          updateCharacterQuestObjective.setString(1, run);
-          updateCharacterQuestObjective.setString(2, stage);
-          updateCharacterQuestObjective.setLong(3, character);
-          updateCharacterQuestObjective.setString(4, quest);
-          updateCharacterQuestObjective.setString(5, stage);
-          updateCharacterQuestObjective.executeUpdate();
-        }
-        QuestActionCoordinator.refresh(currentConnection, character, rule);
-        tx.execute("COMMIT");
-      } catch (Exception currentFailure) {
-        tx.execute("ROLLBACK");
-        throw currentFailure;
+    try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
+      var rule = QuestRulesDao.find(connection, quest);
+      if (rule != null && difficulty(connection, rule, wireDifficulty)) {
+        reconcileStarterCounts(connection, character, quest, run, stage);
+        QuestActionCoordinator.refresh(connection, character, rule);
       }
-    } catch (Exception localFailure) {
-      throw new IllegalStateException(
-          "Could not reconcile real starter tutorial progress", localFailure);
+      tx.commit();
+    } catch (Exception failure) {
+      throw new IllegalStateException("Could not reconcile real starter tutorial progress", failure);
+    }
+  }
+
+  private static void reconcileStarterCounts(Connection connection, long character,
+      String quest, String run, String stage) throws SQLException {
+    String sql =
+        "UPDATE character_quest_objective AS o SET"
+            + " remaining_count=MIN(remaining_count,MAX(0,required_count-(SELECT COUNT(*)"
+            + " FROM monster_exp_death d WHERE d.character_id=o.character_id AND d.run_id=?"
+            + " AND d.stage_id=? AND d.npc_id=o.condition_key AND d.reason='GRANTED' AND"
+            + " d.amount>0))) WHERE character_id=? AND quest_id=? AND condition_type='ID'"
+            + " AND instr('|'||approved_stages||'|','|'||?||'|')>0 AND EXISTS(SELECT 1 FROM"
+            + " game_character ch JOIN ClassInfo ci ON CAST(ci.ClassType AS"
+            + " INTEGER)=ch.class_id JOIN character_quest cq ON cq.character_id=ch.id AND"
+            + " cq.quest_id=ci.DefaultQuest WHERE ch.id=o.character_id AND"
+            + " ci.DefaultQuest=o.quest_id AND cq.state IN ('ACCEPTED','COMPLETABLE'))";
+    try (var update = connection.prepareStatement(sql)) {
+      update.setString(1, run);
+      update.setString(2, stage);
+      update.setLong(3, character);
+      update.setString(4, quest);
+      update.setString(5, stage);
+      update.executeUpdate();
     }
   }
 
@@ -112,56 +117,28 @@ final class QuestStageObjectives {
   }
 
   static void stageEvent(QuestRuntimeDao owner,
-      long stageEventId,
-      String stageEventKey,
-      int stageEventIndex,
-      boolean enabled,
-      String run,
+      long character, String stage, int wireDifficulty, boolean cleared, String run,
       org.jfzr.balance.RunMetrics.QuestEvidence evidence) {
-    try (Connection currentConnection = owner.db.open();
-        Statement currentStatement = currentConnection.createStatement(); ) {
-      currentStatement.execute("BEGIN IMMEDIATE");
-
-      try {
-        ArrayList entries = new ArrayList();
-
-        QuestActionCoordinator.readAcceptedStageQuests(currentConnection, stageEventId, entries);
-
-        for (String currentText : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (entries)) {
-          QuestRulesDao.Rule currentRule = QuestRulesDao.find(currentConnection, currentText);
-          if (!(currentRule != null
-              && difficulty(currentConnection, currentRule, stageEventIndex))) {
-            continue;
-          }
-
-          if (run != null
-              && !run.isBlank()
-              && !recordStageEventOnce(
-                  currentConnection, currentStatement, stageEventId, run, currentText, enabled)) {
-            continue;
-          }
-          applyVerifiedStageObjectives(owner,
-              currentConnection,
-              stageEventId,
-              currentRule,
-              enabled,
-              evidence,
-              stageEventKey,
-              currentText);
+    try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
+      var quests = new ArrayList<String>();
+      QuestActionCoordinator.readAcceptedStageQuests(connection, character, quests);
+      for (String quest : quests) {
+        var rule = QuestRulesDao.find(connection, quest);
+        if (rule == null || !difficulty(connection, rule, wireDifficulty)) {
+          continue;
         }
-
-        currentStatement.execute("COMMIT");
-      } catch (Exception currentFailure) {
-        currentStatement.execute("ROLLBACK");
-        throw currentFailure;
+        if (run != null && !run.isBlank() && !recordStageEventOnce(connection, character, run, quest, cleared)) {
+          continue;
+        }
+        applyVerifiedStageObjectives(connection, character, rule, cleared, evidence, stage, quest);
       }
-    } catch (Exception localFailure) {
-      throw new IllegalStateException("Record quest stage event failed", localFailure);
+      tx.commit();
+    } catch (Exception failure) {
+      throw new IllegalStateException("Record quest stage event failed", failure);
     }
   }
 
-  static void applyVerifiedStageObjectives(QuestRuntimeDao owner,
-      Connection currentConnection,
+  private static void applyVerifiedStageObjectives(Connection currentConnection,
       long stageEventId,
       QuestRulesDao.Rule currentRule,
       boolean enabled,
@@ -172,37 +149,8 @@ final class QuestStageObjectives {
     QuestAvailabilityRegistrar.initialize(currentConnection, stageEventId, currentRule);
     if (enabled && evidence != null) {
       applyChainObjectives(currentConnection, stageEventId, currentRule, evidence, stageEventKey);
-      for (var spec : currentRule.complete().child("StageConditions").children()) {
-        if (!spec.value("key").equals(stageEventKey)) {
-          continue;
-        }
-
-        var requirement = spec.child("value");
-        boolean met = true;
-        for (var entry : requirement.child("Multikills").pairs().entrySet()) {
-          long size = Long.parseLong(entry.getKey()), count = Long.parseLong(entry.getValue());
-          met &= size > 0 && count > 0 && evidence.groupsAtLeast(size) >= count;
-        }
-        for (var currentValue : requirement.child("GotHitBySpecificNpcs").children()) {
-          // Only an all-NPC cap is evidenced by these counters (one such MAIN in CN).
-          met &=
-              currentValue.value("Type").equalsIgnoreCase("NONE")
-                  && currentValue.value("Key").isBlank()
-                  && evidence.hits() < currentValue.number("GotHitCount", 0);
-        }
-        if (met) {
-          try (var updateCharacterQuestCounter =
-              currentConnection.prepareStatement(
-                  "UPDATE character_quest_counter SET remaining_count=0 WHERE"
-                      + " character_id=? AND quest_id=? AND kind='PERFORMANCE' AND"
-                      + " target=?")) {
-            updateCharacterQuestCounter.setLong(1, stageEventId);
-            updateCharacterQuestCounter.setString(2, currentText);
-            updateCharacterQuestCounter.setString(3, stageEventKey);
-            updateCharacterQuestCounter.executeUpdate();
-          }
-        }
-      }
+      applyPerformanceObjectives(currentConnection, stageEventId, currentRule,
+          evidence, stageEventKey, currentText);
     }
 
     try (PreparedStatement currentUpdateCharacterQuestCounter =
@@ -218,6 +166,40 @@ final class QuestStageObjectives {
     }
 
     QuestActionCoordinator.refresh(currentConnection, stageEventId, currentRule);
+  }
+
+  private static void applyPerformanceObjectives(Connection connection, long character,
+      QuestRulesDao.Rule rule, org.jfzr.balance.RunMetrics.QuestEvidence evidence, String stage, String quest)
+      throws SQLException {
+    for (var spec : rule.complete().child("StageConditions").children()) {
+      if (!spec.value("key").equals(stage) || !matchesPerformance(spec.child("value"), evidence)) {
+        continue;
+      }
+      try (var update = connection.prepareStatement(
+            "UPDATE character_quest_counter SET remaining_count=0 WHERE"
+                + " character_id=? AND quest_id=? AND kind='PERFORMANCE' AND target=?")) {
+        update.setLong(1, character);
+        update.setString(2, quest);
+        update.setString(3, stage);
+        update.executeUpdate();
+      }
+    }
+  }
+
+  private static boolean matchesPerformance(QuestRulesDao.Value requirement,
+      org.jfzr.balance.RunMetrics.QuestEvidence evidence) {
+    boolean met = true;
+    for (var entry : requirement.child("Multikills").pairs().entrySet()) {
+      long size = Long.parseLong(entry.getKey()), count = Long.parseLong(entry.getValue());
+      met &= size > 0 && count > 0 && evidence.groupsAtLeast(size) >= count;
+    }
+    for (var condition : requirement.child("GotHitBySpecificNpcs").children()) {
+      // Only the all-NPC cap can be proven by these counters.
+      met &= condition.value("Type").equalsIgnoreCase("NONE")
+          && condition.value("Key").isBlank()
+          && evidence.hits() < condition.number("GotHitCount", 0);
+    }
+    return met;
   }
 
   static void applyChainObjectives(
@@ -303,26 +285,42 @@ final class QuestStageObjectives {
     return enabled;
   }
 
-  static boolean recordStageEventOnce(
-      Connection currentConnection,
-      Statement currentStatement,
-      long stageEventId,
-      String run,
-      String currentText,
-      boolean enabled)
-      throws Exception {
-    currentStatement.execute(
-        "CREATE TABLE IF NOT EXISTS p3_quest_stage_event(character_id INTEGER NOT"
-            + " NULL,run_id TEXT NOT NULL,quest_id TEXT NOT NULL,event TEXT NOT"
-            + " NULL,PRIMARY KEY(character_id,run_id,quest_id,event))");
-    try (var insertP =
-        currentConnection.prepareStatement(
-            "INSERT OR IGNORE INTO p3_quest_stage_event VALUES(?,?,?,?)")) {
-      insertP.setLong(1, stageEventId);
-      insertP.setString(2, run);
-      insertP.setString(3, currentText);
-      insertP.setString(4, enabled ? "CLEAR" : "ENTER");
-      return insertP.executeUpdate() != 0;
+  private static boolean recordStageEventOnce(Connection connection, long character,
+      String run, String quest, boolean cleared) throws SQLException {
+    try (var schema = connection.createStatement()) {
+      schema.execute("CREATE TABLE IF NOT EXISTS p3_quest_stage_event(character_id INTEGER NOT"
+          + " NULL,run_id TEXT NOT NULL,quest_id TEXT NOT NULL,event TEXT NOT"
+          + " NULL,PRIMARY KEY(character_id,run_id,quest_id,event))");
     }
+    String event = cleared ? "CLEAR" : "ENTER";
+    if (stageEventExists(connection, character, run, quest, event)) {
+      return false;
+    }
+    try (var insert = connection.prepareStatement("INSERT INTO p3_quest_stage_event VALUES(?,?,?,?)")) {
+      bindStageEvent(insert, character, run, quest, event);
+      if (insert.executeUpdate() != 1) {
+        throw new SQLException("Quest stage receipt was not persisted");
+      }
+      return true;
+    }
+  }
+
+  private static boolean stageEventExists(Connection connection, long character,
+      String run, String quest, String event) throws SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT 1 FROM p3_quest_stage_event WHERE character_id=? AND run_id=? AND quest_id=? AND event=?")) {
+      bindStageEvent(query, character, run, quest, event);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static void bindStageEvent(PreparedStatement statement, long character,
+      String run, String quest, String event) throws SQLException {
+    statement.setLong(1, character);
+    statement.setString(2, run);
+    statement.setString(3, quest);
+    statement.setString(4, event);
   }
 }

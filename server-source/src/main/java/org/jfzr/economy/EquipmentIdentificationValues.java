@@ -63,9 +63,10 @@ final class EquipmentIdentificationValues {
     return stats;
   }
 
-  static void save(
-      Connection connection, RepairAndOptionService.Gear currentGear, Map<String, Double> rolled, Map<String, Double> base)
-      throws SQLException {
+  static void replace(
+      Connection connection, RepairAndOptionService.Gear currentGear,
+      Map<String, Double> rolled, Map<String, Double> base) throws SQLException {
+    clearOldValues(connection, currentGear.id());
     for (var currentEntry : rolled.entrySet()) {
       double factor = statusFactor(connection, currentGear.level(), currentEntry.getKey());
       double finalValue =
@@ -76,13 +77,27 @@ final class EquipmentIdentificationValues {
 
       // Do not replace a status owned by an independent subsystem; the transaction rolls back
       // on conflict.
-      EconomyTransaction.change(
-          connection,
-          "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) VALUES(?,'STATUS',?,?,?)",
-          currentGear.id(),
-          currentEntry.getKey(),
-          finalValue,
-          SOURCE);
+      if (EconomyTransaction.change(
+              connection,
+              "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) VALUES(?,'STATUS',?,?,?)",
+              currentGear.id(), currentEntry.getKey(), finalValue, SOURCE) != 1) {
+        throw new SQLException("Identification status not persisted");
+      }
+    }
+  }
+
+  private static void clearOldValues(Connection connection, long instance) throws SQLException {
+    String scope = " WHERE instance_id=? AND kind='STATUS' AND source=?";
+    EconomyTransaction.change(connection, "DELETE FROM equipment_instance_status" + scope, instance, SOURCE);
+    try (var statement = connection.prepareStatement(
+        "SELECT 1 FROM equipment_instance_status" + scope + " LIMIT 1")) {
+      statement.setLong(1, instance);
+      statement.setString(2, SOURCE);
+      try (var rows = statement.executeQuery()) {
+        if (rows.next()) {
+          throw new SQLException("Previous identification status not removed");
+        }
+      }
     }
   }
 

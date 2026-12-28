@@ -142,7 +142,9 @@ public final class MonsterExperienceDao {
       insert.setInt(7, npcLevel);
       insert.setLong(8, amount);
       insert.setString(9, reason);
-      insert.executeUpdate();
+      if (insert.executeUpdate() != 1) {
+        throw new SQLException("Monster XP death receipt was not persisted");
+      }
     }
   }
 }

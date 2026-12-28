@@ -1,0 +1,6 @@
+# Authored regression fixture; not original game frame values.
+ownedA	111	replace never
+ownedB	222	first
+ownedB	999	duplicate
+no-tab
+ownedC	333

@@ -7,11 +7,10 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -20,129 +19,114 @@ import org.jfzr.data.Database;
 import org.jfzr.protocol.DirectPurchaseCodec;
 
 public final class DirectPurchaseDao {
+  private static final String ENABLED_CATALOG = """
+      FROM direct_purchase_catalog_entry e
+      JOIN direct_purchase_product p ON p.oid_product=e.oid_product AND p.enabled=1
+      """;
+  private static final String PRODUCTS = "SELECT e.ordinal AS catalog_ordinal,p.* " + ENABLED_CATALOG
+      + " ORDER BY e.ordinal";
   private final Database database;
 
-  public DirectPurchaseDao(Database inputDatabase) {
-    this.database = Objects.requireNonNull(inputDatabase);
+  public DirectPurchaseDao(Database database) {
+    this.database = Objects.requireNonNull(database);
   }
 
   public Map<String, Object> catalog() {
-    try {
-      Map lookup;
-      try (Connection connection = this.database.open();
-          Statement statement = connection.createStatement();
-          ResultSet rows =
-              statement.executeQuery(
-                  "SELECT p.* FROM direct_purchase_catalog_entry e JOIN direct_purchase_product p ON p.oid_product=e.oid_product WHERE p.enabled=1 ORDER BY e.ordinal"); ) {
-        ArrayList entries = new ArrayList();
+    try (var connection = database.open()) {
+      return catalog(connection);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read direct-purchase business catalog failed", failure);
+    }
+  }
 
-        while (rows.next()) {
-          long oidProduct = rows.getLong("oid_product");
-          LinkedHashMap orderedLookup = new LinkedHashMap();
-          scalar(
-              orderedLookup,
-              rows,
-              "OidProduct:oid_product",
-              "Count:item_count",
-              "UsableClass:usable_class",
-              "Price:price",
-              "DiscountPrice:discount_price",
-              "Category:category",
-              "ExpireProduct:expire_product",
-              "KpointLimit:kpoint_limit",
-              "AccountMaxQuantity:account_max_quantity",
-              "PurchaseInterval:purchase_interval",
-              "SalePeriod:sale_period_micros",
-              "IsRefundable:is_refundable",
-              "IsPresentable:is_presentable",
-              "IsCashUsable:is_cash_usable",
-              "IsKPointUsable:is_kpoint_usable",
-              "IsMileageUsable:is_mileage_usable",
-              "IsGoldUsable:is_gold_usable",
-              "IsRelationProductSortDesc:is_relation_sort_desc",
-              "ProductType:product_type",
-              "ProductTag:product_tag",
-              "LimitProductCount:limit_product_count",
-              "SoldCount:sold_count",
-              "OrderCategory:order_category",
-              "IsBuyableVip:is_buyable_vip");
-          text(
-              orderedLookup,
-              rows,
-              "ProductId:product_id",
-              "ProductName:product_name",
-              "LimitWeek:limit_week",
-              "LimitTime:limit_time");
-          orderedLookup.put("PackageList", children(connection, oidProduct, false));
-          orderedLookup.put("RelationList", children(connection, oidProduct, true));
-          entries.add(Map.of("Value", orderedLookup));
-        }
-
-        lookup = Map.of("ProductList", List.copyOf(entries));
+  // Hold the first product row while reading children: the three selections see one SQLite snapshot.
+  static Map<String, Object> catalog(Connection connection) throws SQLException {
+    try (var query = connection.createStatement(); var rows = query.executeQuery(PRODUCTS)) {
+      if (!rows.next()) {
+        return Map.of("ProductList", List.of());
       }
-
-      return lookup;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Read direct-purchase business catalog failed", sqlFailure);
+      var packages = children(connection, false);
+      var relations = children(connection, true);
+      var entries = new ArrayList<Map<String, Object>>();
+      do {
+        long ordinal = rows.getLong("catalog_ordinal");
+        var product = product(rows);
+        product.put("PackageList", List.copyOf(packages.getOrDefault(ordinal, List.of())));
+        product.put("RelationList", List.copyOf(relations.getOrDefault(ordinal, List.of())));
+        entries.add(Map.of("Value", product));
+      } while (rows.next());
+      return Map.of("ProductList", List.copyOf(entries));
     }
   }
 
   public byte[] encodedCatalog() {
-    return DirectPurchaseCodec.encode(this.catalog());
+    return DirectPurchaseCodec.encode(catalog());
   }
 
-  private static List<Map<String, Object>> children(
-      Connection connection, long childrenId, boolean enabled) throws SQLException {
-    String currentText = enabled ? "direct_purchase_relation" : "direct_purchase_package";
-    ArrayList entries = new ArrayList();
+  private static Map<String, Object> product(ResultSet rows) throws SQLException {
+    var item = new LinkedHashMap<String, Object>();
+    item.put("OidProduct", rows.getLong("oid_product"));
+    item.put("Count", rows.getLong("item_count"));
+    item.put("UsableClass", rows.getLong("usable_class"));
+    item.put("Price", rows.getLong("price"));
+    item.put("DiscountPrice", rows.getLong("discount_price"));
+    item.put("Category", rows.getLong("category"));
+    item.put("ExpireProduct", rows.getLong("expire_product"));
+    item.put("KpointLimit", rows.getLong("kpoint_limit"));
+    item.put("AccountMaxQuantity", rows.getLong("account_max_quantity"));
+    item.put("PurchaseInterval", rows.getLong("purchase_interval"));
+    item.put("SalePeriod", rows.getLong("sale_period_micros"));
+    item.put("IsRefundable", rows.getLong("is_refundable"));
+    item.put("IsPresentable", rows.getLong("is_presentable"));
+    item.put("IsCashUsable", rows.getLong("is_cash_usable"));
+    item.put("IsKPointUsable", rows.getLong("is_kpoint_usable"));
+    item.put("IsMileageUsable", rows.getLong("is_mileage_usable"));
+    item.put("IsGoldUsable", rows.getLong("is_gold_usable"));
+    item.put("IsRelationProductSortDesc", rows.getLong("is_relation_sort_desc"));
+    item.put("ProductType", rows.getLong("product_type"));
+    item.put("ProductTag", rows.getLong("product_tag"));
+    item.put("LimitProductCount", rows.getLong("limit_product_count"));
+    item.put("SoldCount", rows.getLong("sold_count"));
+    item.put("OrderCategory", rows.getLong("order_category"));
+    item.put("IsBuyableVip", rows.getLong("is_buyable_vip"));
+    item.put("ProductId", rows.getString("product_id"));
+    item.put("ProductName", rows.getString("product_name"));
+    item.put("LimitWeek", rows.getString("limit_week"));
+    item.put("LimitTime", rows.getString("limit_time"));
+    return item;
+  }
 
-    try (PreparedStatement statement =
-        connection.prepareStatement(
-            "SELECT * FROM " + currentText + " WHERE parent_oid_product=? ORDER BY ordinal")) {
-      statement.setLong(1, childrenId);
-
-      try (ResultSet rows = statement.executeQuery()) {
-        while (rows.next()) {
-          LinkedHashMap orderedLookup = new LinkedHashMap();
-          scalar(
-              orderedLookup,
-              rows,
-              "OidProduct:oid_product",
-              "ExpireProduct:expire_product",
-              "Count:item_count");
-          text(orderedLookup, rows, "ProductId:product_id", "ProductName:product_name");
-          if (enabled) {
-            scalar(
-                orderedLookup,
-                rows,
-                "Price:price",
-                "DiscountPrice:discount_price",
-                "DiscountRate:discount_rate");
-          } else {
-            text(orderedLookup, rows, "Grade:grade");
-          }
-
-          entries.add(Map.of("Value", orderedLookup));
-        }
+  private static Map<Long, List<Map<String, Object>>> children(Connection connection, boolean relation)
+      throws SQLException {
+    String table = relation ? "direct_purchase_relation" : "direct_purchase_package";
+    String sql = "SELECT e.ordinal AS catalog_ordinal,c.* " + ENABLED_CATALOG
+        + " JOIN " + table + " c ON c.parent_oid_product=p.oid_product ORDER BY e.ordinal,c.ordinal";
+    var grouped = new HashMap<Long, List<Map<String, Object>>>();
+    try (var query = connection.createStatement(); var rows = query.executeQuery(sql)) {
+      while (rows.next()) {
+        // An item can appear twice in the catalog. Each occurrence keeps its own child rows.
+        long ordinal = rows.getLong("catalog_ordinal");
+        var entries = grouped.computeIfAbsent(ordinal, key -> new ArrayList<>());
+        entries.add(Map.of("Value", child(rows, relation)));
       }
     }
-
-    return List.copyOf(entries);
+    return grouped;
   }
 
-  private static void scalar(Map<String, Object> lookup, ResultSet rows, String... parts)
-      throws SQLException {
-    for (String currentText : parts) {
-      String[] split = currentText.split(":", 2);
-      lookup.put(split[0], rows.getLong(split[1]));
+  private static Map<String, Object> child(ResultSet rows, boolean relation) throws SQLException {
+    var item = new LinkedHashMap<String, Object>();
+    item.put("OidProduct", rows.getLong("oid_product"));
+    item.put("ExpireProduct", rows.getLong("expire_product"));
+    item.put("Count", rows.getLong("item_count"));
+    item.put("ProductId", rows.getString("product_id"));
+    item.put("ProductName", rows.getString("product_name"));
+    if (relation) {
+      item.put("Price", rows.getLong("price"));
+      item.put("DiscountPrice", rows.getLong("discount_price"));
+      item.put("DiscountRate", rows.getLong("discount_rate"));
+    } else {
+      item.put("Grade", rows.getString("grade"));
     }
-  }
-
-  private static void text(Map<String, Object> lookup, ResultSet rows, String... parts)
-      throws SQLException {
-    for (String currentText : parts) {
-      String[] split = currentText.split(":", 2);
-      lookup.put(split[0], rows.getString(split[1]));
-    }
+    return item;
   }
 }

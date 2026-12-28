@@ -111,7 +111,7 @@ final class QuestAvailabilityIndex {
         values.append("(?,?,").append(i).append(')');
       }
       try (var insert = connection.prepareStatement("""
-              INSERT OR IGNORE INTO character_quest(character_id,quest_id,state,source,on_notice,quest_type)
+              INSERT INTO character_quest(character_id,quest_id,state,source,on_notice,quest_type)
               SELECT ?,d.column1,'AVAILABLE','quest-runtime',0,
                 (SELECT zh FROM quest_category_zh WHERE category=d.column2)
               FROM (VALUES %s) d ORDER BY d.column3
@@ -122,7 +122,11 @@ final class QuestAvailabilityIndex {
           insert.setString(i * 2 + 2, rule.id());
           insert.setString(i * 2 + 3, rule.category());
         }
-        inserted += insert.executeUpdate();
+        // All candidates were confirmed absent under this same writer transaction.
+        if (insert.executeUpdate() != count) {
+          throw new java.sql.SQLException("Available quest batch was not fully persisted");
+        }
+        inserted += count;
       }
     }
     return inserted;
@@ -215,17 +219,16 @@ final class QuestAvailabilityIndex {
       // Read membership and rules from one SQLite snapshot. SQLite may publish a new catalog
       // between statements. Membership keeps the old Java exact, case-sensitive string semantics.
       String sql = """
-          SELECT quest_id,category,level,definition_xml,
+          SELECT quest_id,category,definition_xml,
                  CAST(quest_id AS TEXT) COLLATE BINARY IN (SELECT CAST(Id AS TEXT) COLLATE BINARY FROM Quest)
           FROM quest_rule_definition ORDER BY quest_id
           """;
       try (var rows = query.executeQuery(sql)) {
         while (rows.next()) {
           String id = rows.getString(1);
-          var rule = new QuestRulesDao.Rule(id, rows.getString(2), rows.getInt(3),
-              QuestRulesDao.parse(rows.getString(4)));
-          listed.set(rules.size(), rows.getBoolean(5));
-          rules.add(AcceptRule.from(rule));
+          var acceptance = QuestRulesDao.parseAcceptance(rows.getString(3));
+          listed.set(rules.size(), rows.getBoolean(4));
+          rules.add(AcceptRule.from(id, rows.getString(2), acceptance));
         }
       }
       return new AvailabilityIndex(rules, listed);
@@ -236,11 +239,10 @@ final class QuestAvailabilityIndex {
       List<String> all, List<String> any, List<String> exclusiveActive,
       List<String> exclusiveCompleted, Map<String, String> items, Map<String, String> licenses,
       boolean supported) {
-    static AcceptRule from(QuestRulesDao.Rule rule) {
-      var accept = rule.accept();
+    static AcceptRule from(String id, String category, QuestRulesDao.Value accept) {
       var bounds = QuestRuntimeDao.questLevelBounds(accept.value("Level"));
       boolean validLevel = bounds == null || bounds.length == 2;
-      return new AcceptRule(rule.id(), rule.category(), Set.copyOf(accept.child("Classes").strings()),
+      return new AcceptRule(id, category, Set.copyOf(accept.child("Classes").strings()),
           bounds == null || !validLevel ? Double.NEGATIVE_INFINITY : bounds[0],
           bounds == null || !validLevel ? Double.POSITIVE_INFINITY : bounds[1],
           accept.child("PrecedingQuests").strings(), accept.child("PrecedingQuestsTypeOr").strings(),

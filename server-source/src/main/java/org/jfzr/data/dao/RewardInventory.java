@@ -66,14 +66,18 @@ public final class RewardInventory {
     if (taken == row.count()) {
       try (var remove = connection.prepareStatement("DELETE FROM character_inventory WHERE id=?")) {
         remove.setLong(1, row.id());
-        remove.executeUpdate();
+        if (remove.executeUpdate() != 1) {
+          throw new java.sql.SQLException("Reward inventory removal was not persisted");
+        }
       }
       return null;
     }
     try (var update = connection.prepareStatement("UPDATE character_inventory SET stack_count=stack_count-? WHERE id=?")) {
       update.setInt(1, taken);
       update.setLong(2, row.id());
-      update.executeUpdate();
+      if (update.executeUpdate() != 1) {
+        throw new java.sql.SQLException("Reward inventory removal was not persisted");
+      }
     }
     return new FeatureDb.InvRow(row.id(), row.slot(), row.tab(), row.itemRowId(), row.itemId(),
         row.count() - taken, false, row.optionChoice());
@@ -179,7 +183,9 @@ public final class RewardInventory {
       try (var update = connection.prepareStatement("UPDATE character_inventory SET stack_count=stack_count+? WHERE id=?")) {
         update.setInt(1, added);
         update.setLong(2, row.id());
-        update.executeUpdate();
+        if (update.executeUpdate() != 1) {
+          throw new java.sql.SQLException("Reward stack update was not persisted");
+        }
       }
       var current = new FeatureDb.InvRow(row.id(), row.slot(), reward.tab(), reward.rowId(), item,
           row.count() + added, false, row.optionChoice());
@@ -247,7 +253,9 @@ public final class RewardInventory {
     insert.setDouble(7, reward.durability());
     insert.setInt(8, stack);
     insert.setInt(9, reward.tab());
-    insert.executeUpdate();
+    if (insert.executeUpdate() != 1) {
+      throw new java.sql.SQLException("Reward stack insert was not persisted");
+    }
     try (var result = ids.executeQuery("SELECT last_insert_rowid()")) {
       result.next();
       return new FeatureDb.InvRow(result.getLong(1), slot, reward.tab(), reward.rowId(), item,

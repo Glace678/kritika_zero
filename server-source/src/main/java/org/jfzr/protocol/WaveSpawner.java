@@ -61,7 +61,7 @@ public final class WaveSpawner {
 
     public View(UniversalStageCatalog catalog) {
       this.catalog = catalog;
-      var visuals = new HashMap<String, NpcSpawnTraits>();
+      var visuals = new NpcXmlCatalog.SpawnLookup(catalog.root().toString());
       var compiled = new HashMap<Identity, WaveGroup>();
       var events = new HashMap<LocationKey, List<WaveNpc>>();
       for (var stage : catalog.activeStages()) {
@@ -105,7 +105,7 @@ public final class WaveSpawner {
       return locations.getOrDefault(new LocationKey(stage, sector, event), List.of());
     }
 
-    private WaveGroup project(StageGraph stage, StageGraph.Trigger trigger, Map<String, NpcSpawnTraits> visuals) {
+    private WaveGroup project(StageGraph stage, StageGraph.Trigger trigger, NpcXmlCatalog.SpawnLookup visuals) {
       var pools = new ArrayList<List<WaveNpc>>();
       for (var pool : trigger.pools()) {
         pools.add(projectActors(stage, pool.population(), pool.weight(), visuals));
@@ -114,11 +114,10 @@ public final class WaveSpawner {
     }
 
     private List<WaveNpc> projectActors(
-        StageGraph stage, List<StageGraph.Population> actors, double weight, Map<String, NpcSpawnTraits> visuals) {
+        StageGraph stage, List<StageGraph.Population> actors, double weight, NpcXmlCatalog.SpawnLookup visuals) {
       var entries = new ArrayList<WaveNpc>();
       for (var spawn : actors) {
-        var traits = visuals.computeIfAbsent(spawn.npc(),
-            id -> NpcXmlCatalog.spawnTraits(catalog.root().toString(), id));
+        var traits = visuals.get(spawn.npc());
         entries.add(new WaveNpc(spawn, stage, weight, traits));
       }
       return List.copyOf(entries);

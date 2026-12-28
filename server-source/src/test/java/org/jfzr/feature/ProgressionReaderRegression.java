@@ -14,6 +14,91 @@ public final class ProgressionReaderRegression {
 
   private ProgressionReaderRegression() {}
 
+  public static void main(String[] args) throws Exception {
+    var folder = java.nio.file.Files.createDirectory(java.nio.file.Path.of(args[0]));
+    try (var db = new Database(folder.resolve("owned-imprint.db").toString());
+        var connection = db.open();
+        var sql = connection.createStatement()) {
+      seedImprint(connection, args[1]);
+      String mode = args[1];
+      sql.execute("CREATE TRIGGER ignored_imprint " + imprintTrigger(mode) + " BEGIN SELECT RAISE(IGNORE); END");
+      boolean refused = false;
+      try {
+        performImprint(db, mode);
+      } catch (SQLException failure) {
+        refused = failure.getMessage().contains("Imprinting ");
+      }
+      String state = imprintState(connection);
+      String initial = "100/2/" + (mode.equals("topup") ? "3/1" : "0/0") + "/0";
+      System.out.printf("imprint %s refused=%s initial=%s actual=%s%n", mode, refused, initial, state);
+      require(refused && initial.equals(state), "ignored imprint write committed a partial operation");
+      sql.execute("DROP TRIGGER ignored_imprint");
+      performImprint(db, mode);
+      require(imprintState(connection).equals(imprintExpected(mode)), "normal imprint retry did not settle");
+      require(number(connection, "SELECT stack_count FROM character_inventory WHERE character_id=22") == 9,
+          "other role's imprint changed");
+      System.out.println("PASS imprint wallet/material/result/slot rollback and ordinary retry");
+    }
+  }
+
+  private static void seedImprint(Connection db, String mode) throws Exception {
+    ProgressionSchema.ensureSchema(db);
+    try (var sql = db.createStatement()) {
+      sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,delete_at INTEGER)");
+      sql.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id,item_row_id,item_id,"
+          + "tab,slot_index,stack_count,equipped,enhance_level)");
+      sql.execute("INSERT INTO game_character VALUES(11,NULL),(22,NULL)");
+      sql.execute("INSERT INTO p8_imprinting_wallet VALUES(11,100)");
+      sql.execute("INSERT INTO character_inventory VALUES(1,11,0,'OwnedImp',3,0,2,0,0),"
+          + "(2,22,0,'OwnedImp',3,0,9,0,0)");
+      if (mode.equals("topup")) {
+        sql.execute("INSERT INTO character_inventory VALUES(3,11,0,'OwnedImp',3,1,3,0,1)");
+      }
+    }
+  }
+
+  private static String imprintTrigger(String mode) {
+    return switch (mode) {
+      case "equip" -> "BEFORE INSERT ON p8_imprinting_slot";
+      case "delete" -> "BEFORE DELETE ON character_inventory WHEN OLD.id=1";
+      case "update" -> "BEFORE UPDATE OF stack_count ON character_inventory WHEN OLD.id=1";
+      case "insert" -> "BEFORE INSERT ON character_inventory WHEN NEW.enhance_level=1";
+      case "topup" -> "BEFORE UPDATE OF stack_count ON character_inventory WHEN OLD.enhance_level=1";
+      case "credit" -> "BEFORE UPDATE OF coin_count ON p8_imprinting_wallet";
+      default -> throw new IllegalArgumentException("Unknown imprinting fixture");
+    };
+  }
+
+  private static void performImprint(Database db, String mode) throws Exception {
+    switch (mode) {
+      case "equip" -> ImprintingStore.equipImprinting(db, 11, 0, "OwnedImp", 0);
+      case "delete", "credit" -> ImprintingStore.disassembleImprinting(db, 11, "OwnedImp", 0, 2);
+      case "update" -> ImprintingStore.disassembleImprinting(db, 11, "OwnedImp", 0, 1);
+      case "insert", "topup" -> ImprintingStore.composeImprinting(db, 11, "OwnedImp", 1, 1);
+      default -> throw new IllegalArgumentException("Unknown imprinting fixture");
+    }
+  }
+
+  private static String imprintState(Connection db) throws SQLException {
+    String amount = "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=11";
+    return number(db, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11") + "/"
+        + number(db, amount + " AND enhance_level=0") + "/"
+        + number(db, amount + " AND enhance_level=1") + "/"
+        + number(db, "SELECT count(*) FROM character_inventory WHERE character_id=11 AND enhance_level=1") + "/"
+        + number(db, "SELECT count(*) FROM p8_imprinting_slot WHERE character_id=11");
+  }
+
+  private static String imprintExpected(String mode) {
+    return switch (mode) {
+      case "equip" -> "100/2/0/0/1";
+      case "delete", "credit" -> "102/0/0/0/0";
+      case "update" -> "101/1/0/0/0";
+      case "insert" -> "80/0/1/1/0";
+      case "topup" -> "80/0/4/1/0";
+      default -> throw new IllegalArgumentException("Unknown imprinting fixture");
+    };
+  }
+
   public static void emptyReads(Database db) throws Exception {
     try (Connection observer = db.open()) {
       long version = number(observer, "PRAGMA schema_version");
