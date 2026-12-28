@@ -38,6 +38,12 @@ public final class QuestAlternativeRegression {
     try (var db = new Database(file.toString())) {
       db.applySchema();
       setup(db, original);
+      if (args.length == 3) {
+        ignoredAvailability(db, args[2].equals("indexed"));
+        return;
+      }
+      ignoredAvailability(db, false);
+      ignoredAvailability(db, true);
       registrationRollback(db);
       indexedEligibilityAfterLevelChange(db);
       initialObjectiveRollback(db);
@@ -183,6 +189,29 @@ public final class QuestAlternativeRegression {
         need(insert.executeUpdate() == 1, "missing rule");
       }
     }
+  }
+
+  private static void ignoredAvailability(Database db, boolean indexed) throws Exception {
+    int owner = indexed ? 2 : 1;
+    var runtime = new QuestRuntimeDao(db, indexed);
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TRIGGER ignored_available BEFORE INSERT ON character_quest "
+          + "WHEN NEW.character_id=" + owner + " BEGIN UPDATE game_character SET level=99 "
+          + "WHERE id=" + owner + "; SELECT RAISE(IGNORE); END");
+      try {
+        var candidates = List.of(FIRST, FIRST);
+        int result = indexed ? runtime.registerStageAvailable(owner, candidates, false)
+            : runtime.registerAvailable(owner, candidates);
+        throw new AssertionError("ignored availability reported normally: " + result);
+      } catch (IllegalStateException failure) {
+        need(failure.getCause() instanceof java.sql.SQLException
+            && failure.getCause().getMessage().contains("was not"), "lost missing availability receipt");
+      }
+      checkCount(sql, "SELECT level FROM game_character WHERE id=" + owner, 75);
+      checkCount(sql, "SELECT count(*) FROM character_quest WHERE character_id=" + owner, 0);
+      sql.execute("DROP TRIGGER ignored_available");
+    }
+    System.out.println("IGNORED_AVAILABLE rollback indexed=" + indexed + "; normal registration retry follows");
   }
 
   private static void registrationRollback(Database db) throws Exception {

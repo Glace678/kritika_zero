@@ -15,7 +15,7 @@ import org.jfzr.world.quest.QuestNpcScope;
 
 final class QuestAvailabilityRegistrar {
   private static final String INSERT_AVAILABLE = """
-      INSERT OR IGNORE INTO character_quest(character_id,quest_id,state,source,on_notice,quest_type)
+      INSERT INTO character_quest(character_id,quest_id,state,source,on_notice,quest_type)
       VALUES(?,?,'AVAILABLE','quest-runtime',0,(SELECT zh FROM quest_category_zh WHERE category=?))
       """;
 
@@ -31,19 +31,32 @@ final class QuestAvailabilityRegistrar {
 
   private static int insertEligible(Connection db, long owner, List<String> ids) throws Exception {
     int inserted = 0;
-    try (var insert = db.prepareStatement(INSERT_AVAILABLE)) {
+    try (var insert = db.prepareStatement(INSERT_AVAILABLE);
+        var existing = db.prepareStatement(
+            "SELECT 1 FROM character_quest WHERE character_id=? AND quest_id=?")) {
       insert.setLong(1, owner);
+      existing.setLong(1, owner);
       for (String id : new LinkedHashSet<>(ids)) {
         var rule = QuestRulesDao.find(db, id);
-        if (!QuestEligibilityRules.eligible(db, owner, rule, false)) {
+        if (!QuestEligibilityRules.eligible(db, owner, rule, false) || existingQuest(existing, id)) {
           continue;
         }
         insert.setString(2, id);
         insert.setString(3, rule.category());
-        inserted += insert.executeUpdate();
+        if (insert.executeUpdate() != 1) {
+          throw new SQLException("Available quest was not persisted: " + id);
+        }
+        inserted++;
       }
     }
     return inserted;
+  }
+
+  private static boolean existingQuest(PreparedStatement statement, String quest) throws SQLException {
+    statement.setString(2, quest);
+    try (var rows = statement.executeQuery()) {
+      return rows.next();
+    }
   }
 
   static void initialize(Connection db, long owner, QuestRulesDao.Rule rule) throws Exception {

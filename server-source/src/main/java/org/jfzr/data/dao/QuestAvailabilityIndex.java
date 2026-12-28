@@ -111,7 +111,7 @@ final class QuestAvailabilityIndex {
         values.append("(?,?,").append(i).append(')');
       }
       try (var insert = connection.prepareStatement("""
-              INSERT OR IGNORE INTO character_quest(character_id,quest_id,state,source,on_notice,quest_type)
+              INSERT INTO character_quest(character_id,quest_id,state,source,on_notice,quest_type)
               SELECT ?,d.column1,'AVAILABLE','quest-runtime',0,
                 (SELECT zh FROM quest_category_zh WHERE category=d.column2)
               FROM (VALUES %s) d ORDER BY d.column3
@@ -122,7 +122,11 @@ final class QuestAvailabilityIndex {
           insert.setString(i * 2 + 2, rule.id());
           insert.setString(i * 2 + 3, rule.category());
         }
-        inserted += insert.executeUpdate();
+        // All candidates were confirmed absent under this same writer transaction.
+        if (insert.executeUpdate() != count) {
+          throw new java.sql.SQLException("Available quest batch was not fully persisted");
+        }
+        inserted += count;
       }
     }
     return inserted;
