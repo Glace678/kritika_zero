@@ -232,9 +232,9 @@ public final class CharacterDao {
         String stored = rows.getString(1);
         return stored == null || stored.isBlank() ? null : LocalDateTime.parse(stored);
       }
-    } catch (java.sql.SQLException | java.time.format.DateTimeParseException unavailable) {
-      log.warn("Character deletion deadline unavailable ({})", unavailable.getClass().getSimpleName());
-      return null;
+    } catch (java.sql.SQLException | java.time.format.DateTimeParseException failure) {
+      throw new IllegalStateException(
+          "查询角色删除截止时间失败: " + login + "/" + characterName, failure);
     }
   }
 
