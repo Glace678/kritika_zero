@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.ContractAndLuckyService.ActionResult;
 import org.jfzr.feature.ContractAndLuckyService.CashInputRow;
 import org.jfzr.feature.ContractAndLuckyService.UserReportRow;
@@ -73,7 +74,7 @@ final class PlayerSubmissionStore {
     String sql = "SELECT report_id,reporter_id,target_name,category,status"
         + " FROM e2_user_reports WHERE reporter_id=? ORDER BY report_id";
     try (var conn = db.open()) {
-      if (!ContractAndLuckyService.tableExists(conn, "e2_user_reports")) {
+      if (!TradeModels.tableExists(conn, "e2_user_reports")) {
         return List.of();
       }
       var rows = new ArrayList<UserReportRow>();
@@ -94,7 +95,7 @@ final class PlayerSubmissionStore {
     String sql = "SELECT input_id,character_id,product_key,input_code,quantity,status"
         + " FROM e2_cash_item_inputs WHERE character_id=? ORDER BY input_id";
     try (var conn = db.open()) {
-      if (!ContractAndLuckyService.tableExists(conn, "e2_cash_item_inputs")) {
+      if (!TradeModels.tableExists(conn, "e2_cash_item_inputs")) {
         return List.of();
       }
       var rows = new ArrayList<CashInputRow>();

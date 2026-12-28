@@ -12,6 +12,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.CashEscrow;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -65,7 +66,7 @@ public final class P12StockSaveBridge {
       return false;
     }
     try (var connection = dao.database().open()) {
-      return StockLedgerRows.hasStockTable(connection, "game_character")
+      return TradeModels.tableExists(connection, "game_character")
           && StockLedgerRows.hasStockCharacter(connection, character);
     } catch (SQLException failure) {
       throw new IllegalStateException("Could not verify selected stock character", failure);
@@ -142,7 +143,7 @@ public final class P12StockSaveBridge {
       return stateDao.runAtomic(
           true,
           connection -> {
-            if (!StockLedgerRows.hasStockTable(connection, "game_character")) {
+            if (!TradeModels.tableExists(connection, "game_character")) {
               return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
             }
             if (!StockLedgerRows.hasStockCharacter(connection, characterId)) {
@@ -176,7 +177,7 @@ public final class P12StockSaveBridge {
       return stateDao.runAtomic(
           true,
           connection -> {
-            if (!StockLedgerRows.hasStockTable(connection, "game_character")) {
+            if (!TradeModels.tableExists(connection, "game_character")) {
               return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
             }
             if (!StockLedgerRows.hasStockCharacter(connection, characterId)) {
@@ -216,7 +217,7 @@ public final class P12StockSaveBridge {
       return stateDao.runAtomic(
           true,
           connection -> {
-            if (!StockLedgerRows.hasStockTable(connection, "game_character")) {
+            if (!TradeModels.tableExists(connection, "game_character")) {
               return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
             }
             if (!StockLedgerRows.hasStockCharacter(connection, buyerId)) {
@@ -259,7 +260,7 @@ public final class P12StockSaveBridge {
       return stateDao.runAtomic(
           true,
           connection -> {
-            if (!StockLedgerRows.hasStockTable(connection, "game_character")
+            if (!TradeModels.tableExists(connection, "game_character")
                 || !StockLedgerRows.hasStockCharacter(connection, characterId)) {
               return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
             }
@@ -285,7 +286,7 @@ public final class P12StockSaveBridge {
       return stateDao.runAtomic(
           true,
           connection -> {
-            if (!StockLedgerRows.hasStockTable(connection, "game_character")
+            if (!TradeModels.tableExists(connection, "game_character")
                 || !StockLedgerRows.hasStockCharacter(connection, characterId)) {
               return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
             }
@@ -332,8 +333,8 @@ public final class P12StockSaveBridge {
   }
 
   private static boolean hasInventoryOwner(Connection connection, int character) throws SQLException {
-    return StockLedgerRows.hasStockTable(connection, "game_character")
-        && StockLedgerRows.hasStockTable(connection, "character_inventory")
+    return TradeModels.tableExists(connection, "game_character")
+        && TradeModels.tableExists(connection, "character_inventory")
         && StockLedgerRows.hasStockCharacter(connection, character);
   }
 
@@ -368,10 +369,10 @@ public final class P12StockSaveBridge {
       return stateDao.runAtomic(
           true,
           connection -> {
-            if (!StockLedgerRows.hasStockTable(connection, "game_character")) {
+            if (!TradeModels.tableExists(connection, "game_character")) {
               return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
             }
-            if (!StockLedgerRows.hasStockTable(connection, "character_inventory")
+            if (!TradeModels.tableExists(connection, "character_inventory")
                 || !StockLedgerRows.hasStockCharacter(connection, characterId)) {
               throw new BusinessRejectionException("Missing inventory owner or stock schema");
             }
@@ -417,7 +418,7 @@ public final class P12StockSaveBridge {
       return "";
     }
     try (Connection connection = stateDao.database().open()) {
-      if (!StockLedgerRows.hasStockTable(connection, "game_character")) {
+      if (!TradeModels.tableExists(connection, "game_character")) {
         return "";
       }
       String sql = "SELECT name FROM game_character WHERE id = ? LIMIT 1";

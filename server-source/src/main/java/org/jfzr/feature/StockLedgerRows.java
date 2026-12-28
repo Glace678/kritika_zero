@@ -262,16 +262,6 @@ final class StockLedgerRows {
     return false;
   }
 
-  static boolean hasStockTable(Connection connection, String tableName) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?";
-    try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setString(1, tableName);
-      try (ResultSet rows = statement.executeQuery()) {
-        return rows.next();
-      }
-    }
-  }
-
   static boolean hasStockCharacter(Connection connection, int characterId)
       throws SQLException {
     String sql = "SELECT 1 FROM game_character WHERE id = ? LIMIT 1";
