@@ -5,153 +5,133 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.Statement;
+import java.sql.SQLException;
 import java.util.List;
-import java.util.Map.Entry;
+import java.util.Map;
 import java.util.Set;
 import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.WriteTxn;
 
 final class GroundLootClaims {
   static MonsterLootDao.Claim claim(MonsterLootDao owner,
-      long claimId, String claimKey, String inputClaimKey, int claimIndex) {
-    if (claimIndex <= 1610612736) {
+      long character, String run, String sector, int serial) {
+    if (serial <= MonsterLootDao.SERIAL_BASE) {
       return new MonsterLootDao.Claim(2, false, null, List.of(), 0L, 0L);
     }
+    try (var connection = owner.db.open(); var tx = WriteTxn.withFiveSecondWait(connection)) {
+      return settleGroundClaim(connection, tx, character, run, sector, serial);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Claim monster ground loot failed", failure);
+    }
+  }
 
-    try (Connection connection = owner.db.open();
-        Statement statement = connection.createStatement(); ) {
-      statement.execute("PRAGMA busy_timeout=5000");
-      statement.execute("BEGIN IMMEDIATE");
+  private static MonsterLootDao.Claim settleGroundClaim(Connection connection, WriteTxn tx,
+      long owner, String run, String sector, int serial) throws Exception {
+    var ground = GroundLootCatalog.load(connection, (long) (serial - MonsterLootDao.SERIAL_BASE));
+    long gold = RewardInputs.gold(connection, owner, "Missing loot owner");
+    if (ground == null || ground.character() != owner || !ground.run().equals(run)
+        || !ground.sector().equals(sector)) {
+      tx.commit();
+      return new MonsterLootDao.Claim(2, false, null, List.of(), gold, gold);
+    }
+    if (!ground.state().equals("GROUND")) {
+      boolean replay = ground.state().equals("PICKED");
+      tx.commit();
+      return new MonsterLootDao.Claim(replay ? 0 : 2, replay, ground, List.of(), gold, gold);
+    }
 
+    long afterGold = gold;
+    List<FeatureDb.InventoryChange> entries = List.of();
+    if (ground.item().id().equals("Gold")) {
+      afterGold = Math.addExact(gold, ground.item().gold());
+      grantGold(connection, owner, afterGold);
+    } else {
       try {
-        return settleGroundClaim(owner,
-            connection, statement, claimId, claimKey, inputClaimKey, claimIndex);
-      } catch (Exception failure) {
-        statement.execute("ROLLBACK");
-        throw failure;
+        entries = RewardInventory.give(connection, owner, ground.item().id(), ground.item().count());
+      } catch (RewardInventory.Full full) {
+        return new MonsterLootDao.Claim(3, false, ground, List.of(), gold, gold);
       }
+      applyGroundItemMetadata(connection, owner, ground, entries);
+    }
 
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Claim monster ground loot failed", currentFailure);
+    markGroundItemPicked(connection, ground, entries);
+    Set<String> quests = entries.isEmpty() ? Set.of()
+        : QuestRuntimeDao.refreshInventoryItem(connection, owner, ground.item().id());
+    tx.commit();
+    return new MonsterLootDao.Claim(0, false, ground, List.copyOf(entries), gold, afterGold, quests);
+  }
+
+  private static void grantGold(Connection connection, long owner, long amount) throws SQLException {
+    try (var update = connection.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
+      update.setLong(1, amount);
+      update.setLong(2, owner);
+      if (update.executeUpdate() != 1) {
+        throw new IllegalArgumentException("Missing pickup owner");
+      }
     }
   }
 
-  static MonsterLootDao.Claim settleGroundClaim(MonsterLootDao owner,
-      Connection connection,
-      Statement statement,
-      long claimId,
-      String claimKey,
-      String inputClaimKey,
-      int claimIndex)
-      throws Exception {
-    MonsterLootDao.Ground currentGround = GroundLootCatalog.load(connection, (long) (claimIndex - 1610612736));
-    long currentGold = RewardInputs.gold(connection, claimId, "Missing loot owner");
-    if (currentGround != null
-        && currentGround.character() == claimId
-        && currentGround.run().equals(claimKey)
-        && currentGround.sector().equals(inputClaimKey)) {
-      if (currentGround.state().equals("PICKED")) {
-        statement.execute("COMMIT");
-        return new MonsterLootDao.Claim(
-            0, true, currentGround, List.of(), currentGold, currentGold);
-      }
-
-      if (!currentGround.state().equals("GROUND")) {
-        statement.execute("COMMIT");
-        return new MonsterLootDao.Claim(
-            2, false, currentGround, List.of(), currentGold, currentGold);
-      }
-
-      long identifier = currentGold;
-      List entries;
-      if (currentGround.item().id().equals("Gold")) {
-        entries = List.of();
-        identifier = Math.addExact(currentGold, currentGround.item().gold());
-
-        try (PreparedStatement updateGameCharacter =
-            connection.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
-          updateGameCharacter.setLong(1, identifier);
-          updateGameCharacter.setLong(2, claimId);
-          if (updateGameCharacter.executeUpdate() != 1) {
-            throw new IllegalArgumentException("Missing pickup owner");
-          }
-        }
-      } else {
-        try {
-          entries =
-              RewardInventory.give(
-                  connection, claimId, currentGround.item().id(), currentGround.item().count());
-        } catch (RewardInventory.Full full) {
-          statement.execute("ROLLBACK");
-          return new MonsterLootDao.Claim(
-              3, false, currentGround, List.of(), currentGold, currentGold);
-        }
-
-        applyGroundItemMetadata(connection, claimId, currentGround, entries);
-      }
-
-      markGroundItemPicked(connection, currentGround, entries);
-
-      java.util.Set<String> changedQuests = java.util.Set.of();
-      if (!entries.isEmpty()) {
-        changedQuests = QuestRuntimeDao.refreshInventoryItem(connection, claimId, currentGround.item().id());
-      }
-
-      statement.execute("COMMIT");
-      return new MonsterLootDao.Claim(
-          0, false, currentGround, List.copyOf(entries), currentGold, identifier, changedQuests);
+  private static void applyGroundItemMetadata(Connection db, long owner, MonsterLootDao.Ground ground,
+      List<FeatureDb.InventoryChange> entries) throws SQLException {
+    var item = ground.item();
+    if (!item.grade().isBlank()) {
+      applyGrade(db, owner, item, entries);
     }
-
-    statement.execute("COMMIT");
-    return new MonsterLootDao.Claim(2, false, null, List.of(), currentGold, currentGold);
+    if (!item.status().isEmpty()) {
+      applyStatus(db, item.status(), entries);
+    }
   }
 
-  static void applyGroundItemMetadata(
-      Connection connection, long claimId, MonsterLootDao.Ground currentGround, List entries)
-      throws Exception {
-    for (FeatureDb.InventoryChange inventoryChange :
-        (java.lang.Iterable<FeatureDb.InventoryChange>) (java.lang.Iterable<?>) (entries)) {
-      if (!currentGround.item().grade().isBlank()) {
-        try (PreparedStatement updateCharacterInventory =
-            connection.prepareStatement(
-                "UPDATE character_inventory SET grade=?,enhance_level=? WHERE character_id=? AND id=?")) {
-          updateCharacterInventory.setString(1, currentGround.item().grade());
-          updateCharacterInventory.setInt(2, currentGround.item().enhanceLevel());
-          updateCharacterInventory.setLong(3, claimId);
-          updateCharacterInventory.setLong(4, inventoryChange.item().id());
-          updateCharacterInventory.executeUpdate();
-        }
-      }
-
-      for (Entry entry : currentGround.item().status().entrySet()) {
-        try (PreparedStatement insertEquipmentInstanceStatus =
-            connection.prepareStatement(
-                ("INSERT OR REPLACE INTO equipment_instance_status(instance_id,kind,statu"
-                    + "s_key,value,source) VALUES(?,'STATUS',?,?,'monster-loot')"))) {
-          insertEquipmentInstanceStatus.setLong(1, inventoryChange.item().id());
-          insertEquipmentInstanceStatus.setString(2, (String) entry.getKey());
-          insertEquipmentInstanceStatus.setDouble(3, (Double) entry.getValue());
-          insertEquipmentInstanceStatus.executeUpdate();
+  private static void applyGrade(Connection db, long owner, MonsterLootDao.Item item,
+      List<FeatureDb.InventoryChange> entries) throws SQLException {
+    try (var update = db.prepareStatement(
+        "UPDATE character_inventory SET grade=?,enhance_level=? WHERE character_id=? AND id=?")) {
+      update.setString(1, item.grade());
+      update.setInt(2, item.enhanceLevel());
+      update.setLong(3, owner);
+      for (var change : entries) {
+        update.setLong(4, change.item().id());
+        if (update.executeUpdate() != 1) {
+          throw new SQLException("Ground item grade was not persisted");
         }
       }
     }
   }
 
-  static void markGroundItemPicked(
-      Connection connection, MonsterLootDao.Ground currentGround, List entries) throws Exception {
-    try (PreparedStatement updateMonsterGroundLoot =
-        connection.prepareStatement(
-            "UPDATE monster_ground_loot SET state='PICKED',inventory_id=? WHERE id=? AND state='GROUND'")) {
+  private static void applyStatus(Connection db, Map<String, Double> status,
+      List<FeatureDb.InventoryChange> entries) throws SQLException {
+    try (var insert = db.prepareStatement(
+        "INSERT OR REPLACE INTO equipment_instance_status(instance_id,kind,status_key,value,source)"
+            + " VALUES(?,'STATUS',?,?,'monster-loot')")) {
+      for (var change : entries) {
+        insertGroundStatus(insert, change.item().id(), status);
+      }
+    }
+  }
+
+  private static void insertGroundStatus(java.sql.PreparedStatement insert, long instance,
+      Map<String, Double> status) throws SQLException {
+    insert.setLong(1, instance);
+    for (var field : status.entrySet()) {
+      insert.setString(2, field.getKey());
+      insert.setDouble(3, field.getValue());
+      if (insert.executeUpdate() != 1) {
+        throw new SQLException("Ground item status was not persisted");
+      }
+    }
+  }
+
+  private static void markGroundItemPicked(Connection db, MonsterLootDao.Ground ground,
+      List<FeatureDb.InventoryChange> entries) throws SQLException {
+    try (var update = db.prepareStatement(
+        "UPDATE monster_ground_loot SET state='PICKED',inventory_id=? WHERE id=? AND state='GROUND'")) {
       if (entries.isEmpty()) {
-        updateMonsterGroundLoot.setNull(1, 4);
+        update.setNull(1, java.sql.Types.INTEGER);
       } else {
-        updateMonsterGroundLoot.setLong(
-            1, ((FeatureDb.InventoryChange) entries.getFirst()).item().id());
+        update.setLong(1, entries.getFirst().item().id());
       }
-
-      updateMonsterGroundLoot.setLong(2, currentGround.id());
-      if (updateMonsterGroundLoot.executeUpdate() != 1) {
+      update.setLong(2, ground.id());
+      if (update.executeUpdate() != 1) {
         throw new IllegalStateException("Concurrent ground transfer");
       }
     }

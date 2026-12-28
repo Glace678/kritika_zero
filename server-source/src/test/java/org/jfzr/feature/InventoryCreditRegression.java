@@ -31,6 +31,10 @@ public final class InventoryCreditRegression {
         return;
       }
       seed(db);
+      if (args.length == 2 && args[1].startsWith("reward-remove-")) {
+        rewardRemoval(db, args[1].endsWith("delete"));
+        return;
+      }
       FeatureDb inventory = new FeatureDb(db);
       if (args.length > 1 && args[1].startsWith("consume-")) {
         checkConsumptionWrite(db, inventory, args[1].endsWith("delete"));
@@ -51,6 +55,28 @@ public final class InventoryCreditRegression {
       checkFreshViewsAndNewlyAvailableSlot(db, inventory);
     }
     System.out.println("PASS actual inventory credit snapshot, stable slots, storage transfer and rollback");
+  }
+
+  private static void rewardRemoval(Database db, boolean all) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("INSERT INTO character_inventory VALUES(5,1,0,0,5,0,'Ore',1,'LOW',100,3,0,1,NULL)");
+      sql.execute("CREATE TRIGGER refused_reward BEFORE " + (all ? "DELETE" : "UPDATE OF stack_count")
+          + " ON character_inventory BEGIN SELECT RAISE(IGNORE); END");
+      try (var tx = new WriteTxn(connection)) {
+        org.jfzr.data.dao.RewardInventory.remove(connection, 1, "Ore", all ? 3 : 1);
+        tx.commit();
+        throw new AssertionError("ignored reward removal returned normally");
+      } catch (SQLException failure) {
+        require(failure.getMessage().contains("removal was not persisted"), "wrong removal failure");
+      }
+      require(org.jfzr.data.dao.RewardInventory.count(connection, 1, "Ore") == 3, "partial removal");
+      sql.execute("DROP TRIGGER refused_reward");
+      try (var tx = new WriteTxn(connection)) {
+        org.jfzr.data.dao.RewardInventory.remove(connection, 1, "Ore", all ? 3 : 1);
+        tx.commit();
+      }
+      require(org.jfzr.data.dao.RewardInventory.count(connection, 1, "Ore") == (all ? 0 : 2), "retry removal");
+    }
   }
 
   private static void seedExpansion(Database db) throws SQLException {
