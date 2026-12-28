@@ -14,8 +14,8 @@ final class NativeLaunchSdb {
   private NativeLaunchSdb() {}
 
   static Map<String, String> direct(ByteBuffer body, String expected) {
-    require(BlessingSdb.wide(body).equals(expected));
-    require(BlessingSdb.wide(body).equals("ALL") && BlessingSdb.wide(body).equals("ATTACK_SPEED"));
+    require(NativeEffectReader.wide(body).equals(expected));
+    require(NativeEffectReader.wide(body).equals("ALL") && NativeEffectReader.wide(body).equals("ATTACK_SPEED"));
     // Supported transition into Stand. Do not search independently for a free-floating projectile name.
     var boundary = BlessingSdb.words("Stand").putInt(0).putInt(100);
     body.position(BlessingSdb.unique(body, boundary));
@@ -73,8 +73,8 @@ final class NativeLaunchSdb {
   }
 
   static void attack(ByteBuffer data, String expected, int power, String skill) {
-    require(BlessingSdb.wide(data).equals(expected));
-    require(BlessingSdb.wide(data).equals("ATTACK"));
+    require(NativeEffectReader.wide(data).equals(expected));
+    require(NativeEffectReader.wide(data).equals("ATTACK"));
     int field = -1;
     // Locate by fixed reserved columns, not by the rate we hope to find.
     for (int p = data.position() + 12; p <= data.limit() - 24; p++) {
@@ -90,7 +90,7 @@ final class NativeLaunchSdb {
     if (skill == null) {
       require(count == 0);
     } else {
-      require(count == 1 && skill.equals(BlessingSdb.wide(data)));
+      require(count == 1 && skill.equals(NativeEffectReader.wide(data)));
     }
   }
 

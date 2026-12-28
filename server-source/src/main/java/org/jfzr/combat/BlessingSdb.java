@@ -70,7 +70,7 @@ final class BlessingSdb {
   }
 
   static void skill(ByteBuffer body, Row row) {
-    require(wide(body).equals(row.skill()));
+    require(NativeEffectReader.wide(body).equals(row.skill()));
     String[] ids = row.actions().split("[|]", -1);
     ByteBuffer actions = words(row.action()).putInt(ids.length);
     for (String id : ids) {
@@ -83,8 +83,8 @@ final class BlessingSdb {
   }
 
   static void action(ByteBuffer body, Row row) {
-    require(wide(body).equals(row.action()) && wide(body).equals("ALL"));
-    require(wide(body).equals("ATTACK_SPEED"));
+    require(NativeEffectReader.wide(body).equals(row.action()) && NativeEffectReader.wide(body).equals("ALL"));
+    require(NativeEffectReader.wide(body).equals("ATTACK_SPEED"));
     ByteBuffer grant = words().putInt(1);
     put(grant, row.buff());
     put(grant, "AddBuffLevel_1");
@@ -114,10 +114,6 @@ final class BlessingSdb {
     var delta = NativeDelta.decode(body, ItemHash.of(row.delta()));
     require(delta.id().equals(row.delta()) && delta.type().equals("ADD") && delta.scope().equals("UNKNOWN"));
     require(delta.tags().isEmpty() && expected.equals(delta.values()));
-  }
-
-  static String wide(ByteBuffer body) {
-    return NativeEffectReader.wide(body);
   }
 
   static ByteBuffer words(String... values) {
