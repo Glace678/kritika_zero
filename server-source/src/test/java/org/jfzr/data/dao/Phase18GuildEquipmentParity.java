@@ -4,15 +4,20 @@
 // 【安全修改指南】只使用普通游戏入口和合成角色、道具数据；不改变既有角色权限、返回码或装备顺序。
 package org.jfzr.data.dao;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.GuildMigration;
 
 public final class Phase18GuildEquipmentParity {
-  private Phase18GuildEquipmentParity() {}
-
   private static void check(boolean condition, String reason) {
     if (!condition) {
       throw new AssertionError(reason);
@@ -208,7 +213,8 @@ public final class Phase18GuildEquipmentParity {
       service.recordEntry(77, "Trial", "Normal", "Field", invalidStage);
       check(service.latestOriginPoint(77, "Harbor") == null, "borrowed an older point across villages");
       check(service.latestOriginPoint(77, "Field") == null, "accepted a non-village sector");
-      System.out.println("DEPARTURE real SQLite: finite origin, ignored write+side effects, text, retry, owners and sectors");
+      System.out.println("DEPARTURE real SQLite: finite origin, ignored write+side effects, text, retry, "
+          + "owners and sectors");
     }
   }
 
@@ -284,12 +290,133 @@ public final class Phase18GuildEquipmentParity {
       check(count(db, size) == 2, "old snapshot lost after incomplete removal");
       sql(db, "DROP TRIGGER no_delete");
     }
-    check(store.save(owner, 1).equals(List.of(both.getFirst())) && count(db, size) == 1, "clean replacement retry");
+    check(store.save(owner, 1).equals(List.of(both.getFirst())) && count(db, size) == 1, "replacement retry");
     check(count(db, size + " AND slot=0 AND uid=1001") == 1, "wrong UID committed on retry");
     System.out.println("PRESET real SQLite: first header, ignored slot insert/delete, old snapshot, exact retry");
   }
 
+  private static void prepareCatalog(Database db, int product, int empty, int disabled) throws Exception {
+    sql(db, "DELETE FROM direct_purchase_catalog_entry", "DELETE FROM direct_purchase_package",
+        "DELETE FROM direct_purchase_relation", "UPDATE direct_purchase_product SET enabled=1",
+        "UPDATE direct_purchase_product SET enabled=0 WHERE oid_product=" + disabled,
+        "WITH RECURSIVE entries(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM entries WHERE n<257) "
+            + "INSERT INTO direct_purchase_catalog_entry SELECT 2*n," + product + " FROM entries",
+        "INSERT INTO direct_purchase_catalog_entry VALUES(0," + disabled + "),(999," + empty + ")",
+        "INSERT INTO direct_purchase_package VALUES(" + product + ",8,701,'later','后','HIGH',88,3),("
+            + product + ",2,702,'early','先','LOW',66,2)",
+        "INSERT INTO direct_purchase_relation VALUES(" + product + ",7,601,'related','关联',12,1,308,305,5)",
+        "INSERT INTO direct_purchase_package VALUES(" + disabled + ",3,811,'hidden','隐藏','X',0,1)");
+  }
+
+  private static java.util.Map<?, ?> catalogValue(Object entry) {
+    return (java.util.Map<?, ?>) ((java.util.Map<?, ?>) entry).get("Value");
+  }
+
+  private static Object forward(Object target, Method method, Object[] args) throws Throwable {
+    try {
+      return method.invoke(target, args);
+    } catch (InvocationTargetException failure) {
+      throw failure.getCause();
+    }
+  }
+
+  private static Connection observeQueries(Connection reader,
+      AtomicInteger reads, Callable<Void> midRead) {
+    var loader = Connection.class.getClassLoader();
+    return (Connection) Proxy.newProxyInstance(loader,
+        new Class<?>[] {Connection.class}, (proxy, method, args) -> {
+          var result = forward(reader, method, args);
+          if (!(result instanceof Statement statement)) {
+            return result;
+          }
+          return Proxy.newProxyInstance(loader, new Class<?>[] {method.getReturnType()},
+              (ignored, operation, params) -> {
+                if (operation.getName().equals("executeQuery") && reads.incrementAndGet() == 2) {
+                  midRead.call();
+                }
+                return forward(statement, operation, params);
+              });
+        });
+  }
+
+  private static void catalogGeneration(Database db, int product) throws Exception {
+    var reads = new AtomicInteger();
+    try (var reader = db.open();
+        var writer = db.open();
+        var change = writer.createStatement()) {
+      check(count(db, "SELECT journal_mode='wal' FROM pragma_journal_mode") == 1, "WAL not active");
+      int oldPrice = count(db, "SELECT price FROM direct_purchase_product WHERE oid_product=" + product);
+      writer.setAutoCommit(false);
+      var observed = observeQueries(reader, reads, () -> {
+        change.executeUpdate("UPDATE direct_purchase_product SET price=price+17 WHERE oid_product=" + product);
+        change.executeUpdate("UPDATE direct_purchase_relation SET discount_price=3999 WHERE parent_oid_product=" + product);
+        writer.commit();
+        return null;
+      });
+      var before = (List<?>) DirectPurchaseDao.catalog(observed).get("ProductList");
+      var after = (List<?>) DirectPurchaseDao.catalog(reader).get("ProductList");
+      for (var row : before.subList(0, 257)) {
+        var item = catalogValue(row);
+        var link = (List<?>) item.get("RelationList");
+        check(item.get("Price").equals((long) oldPrice), "parent price changed mid-read");
+        check(catalogValue(link.getFirst()).get("DiscountPrice").equals(305L), "child discount changed mid-read");
+      }
+      var next = catalogValue(after.getFirst());
+      var links = (List<?>) next.get("RelationList");
+      check(next.get("Price").equals(oldPrice + 17L), "next request missed the new parent");
+      check(catalogValue(links.getFirst()).get("DiscountPrice").equals(3999L), "fresh child not visible");
+      check(reads.get() == 3, "expected three populated catalog selects, got " + reads.get());
+      System.out.println("DIRECT_CATALOG_WAL selects=3 isolated-old=257 new-price=+17 new-relation=3999");
+    }
+  }
+
+  private static void directCatalog(Path root) throws Exception {
+    try (var db = new Database(root.resolve("direct-purchase.sqlite").toString())) {
+      org.jfzr.data.DirectPurchaseMigration.apply(db);
+      var display = new DirectPurchaseDao(db);
+      int product = count(db, "SELECT min(oid_product) FROM direct_purchase_product");
+      int empty = count(db, "SELECT min(oid_product) FROM direct_purchase_product WHERE oid_product>" + product);
+      int disabled = count(db, "SELECT min(oid_product) FROM direct_purchase_product WHERE oid_product>" + empty);
+      check(product > 0 && empty > product && disabled > empty, "need three distinct seed definitions");
+      prepareCatalog(db, product, empty, disabled);
+      byte[] displayed = display.encodedCatalog();
+      var entries = (List<?>) display.catalog().get("ProductList");
+      check(entries.size() == 258, "hidden item shown or repeated display slots lost");
+      var first = catalogValue(entries.getFirst());
+      var last = catalogValue(entries.getLast());
+      for (Object entry : entries.subList(0, 257)) {
+        var item = catalogValue(entry);
+        check(item.get("OidProduct").equals((long) product) && first.equals(item), "catalog occurrence");
+      }
+      var packages = (List<?>) first.get("PackageList");
+      var related = (List<?>) first.get("RelationList");
+      check(packages.size() == 2 && catalogValue(packages.get(0)).get("ProductId").equals("early")
+          && catalogValue(packages.get(1)).get("Grade").equals("HIGH"), "package order and grade");
+      check(related.size() == 1 && catalogValue(related.getFirst()).get("DiscountPrice").equals(305L),
+          "relation columns crossed into package columns");
+      check(last.get("OidProduct").equals((long) empty) && last.get("PackageList").equals(List.of())
+          && last.get("RelationList").equals(List.of()), "product without children");
+      var repeat = (List<?>) catalogValue(entries.get(1)).get("PackageList");
+      check(catalogValue(packages.get(0)) != catalogValue(repeat.get(0)), "repeated slots share a child map");
+      var decoded = org.jfzr.protocol.DirectPurchaseCodec.decode(displayed);
+      check(java.util.Arrays.equals(displayed, org.jfzr.protocol.DirectPurchaseCodec.encode(decoded.values())),
+          "normal encoded catalog did not round-trip");
+      String digest = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+          .digest(displayed));
+      System.out.println("DIRECT_CATALOG visible=258 packages=514 relations=257 bytes=" + displayed.length
+          + " sha256=" + digest);
+      catalogGeneration(db, product);
+      sql(db, "DELETE FROM direct_purchase_catalog_entry", "DROP TABLE direct_purchase_package",
+          "DROP TABLE direct_purchase_relation");
+      check(display.catalog().get("ProductList").equals(List.of()), "empty listing needs no child tables");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && "--ordinary-direct-catalog".equals(args[0])) {
+      directCatalog(Files.createDirectory(Path.of(args[1])));
+      return;
+    }
     if (args.length == 2 && "--ordinary-class-defaults".equals(args[0])) {
       verifyStaticClassCatalog(Path.of(args[1]));
       return;
@@ -315,6 +442,7 @@ public final class Phase18GuildEquipmentParity {
       guild(db);
       equipment(db);
     }
+    directCatalog(root);
     recoverPartialClassDefaults(root);
     System.out.println("guild: two applicants; officer rule; atomic rollback; one approval; owners isolated");
     System.out.println("gear: two owners; 201,203,202 / 301; absent slot stays null");
