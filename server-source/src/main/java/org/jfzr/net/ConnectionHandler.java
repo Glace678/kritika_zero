@@ -12,8 +12,10 @@ import java.util.concurrent.TimeUnit;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.StageHandler;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.OpcodeRegistry;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 import org.jfzr.util.Hex;
 import org.slf4j.Logger;
@@ -21,11 +23,17 @@ import org.slf4j.LoggerFactory;
 
 public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private static final Logger log = LoggerFactory.getLogger(ConnectionHandler.class);
+  private static final int MIN_ACC_CAPACITY = 4096;
+  private static final int SHRINK_THRESHOLD_BYTES = 64 * 1024;
   private final GameContext ctx;
+  private final SessionManager sessions;
+  private final FrameCodec frameCodec;
+  private final OpcodeRegistry opcodes;
   private final Stage stage;
   private final StageHandler handler;
   private Session session;
   private byte[] acc;
+  private int defaultAccCapacity;
   private int accPos;
   private int accLen;
   private long lastRxAtNanos;
@@ -33,21 +41,53 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private boolean disconnectDelivered;
 
   public ConnectionHandler(GameContext gameContext, Stage inputStage, StageHandler stageHandler) {
+    this(
+        gameContext,
+        gameContext.sessions(),
+        gameContext.frameCodec(),
+        gameContext.opcodes(),
+        inputStage,
+        stageHandler);
+  }
+
+  ConnectionHandler(
+      SessionManager inputSessions,
+      FrameCodec inputFrameCodec,
+      OpcodeRegistry inputOpcodes,
+      Stage inputStage,
+      StageHandler stageHandler) {
+    this(null, inputSessions, inputFrameCodec, inputOpcodes, inputStage, stageHandler);
+  }
+
+  private ConnectionHandler(
+      GameContext gameContext,
+      SessionManager inputSessions,
+      FrameCodec inputFrameCodec,
+      OpcodeRegistry inputOpcodes,
+      Stage inputStage,
+      StageHandler stageHandler) {
     this.ctx = gameContext;
+    this.sessions = inputSessions;
+    this.frameCodec = inputFrameCodec;
+    this.opcodes = inputOpcodes;
     this.stage = inputStage;
     this.handler = stageHandler;
   }
 
   public void channelActive(ChannelHandlerContext channelContext) {
     this.disconnectDelivered = false;
-    this.session = new Session(this.ctx.sessions().nextId(), channelContext.channel(), this.stage);
-    this.ctx.sessions().add(this.session);
-    this.acc = new byte[this.ctx.frameCodec().dumpLimit() * 4];
+    this.session = new Session(this.sessions.nextId(), channelContext.channel(), this.stage);
+    this.sessions.add(this.session);
+    this.defaultAccCapacity = Math.max(MIN_ACC_CAPACITY, this.frameCodec.dumpLimit() * 4);
+    this.acc = new byte[this.defaultAccCapacity];
+    this.accPos = 0;
+    this.accLen = 0;
     this.lastRxAtNanos = System.nanoTime();
     log.info("[{}] 客户端接入 {}", this.stage.label(), this.session.remote());
     this.handler.onConnect(this.session);
-    if (this.stage != Stage.WORLD_STATUS
-        && this.ctx.frameCodec().mode() == FrameCodec.Mode.FRAMED) {
+    if (this.ctx != null
+        && this.stage != Stage.WORLD_STATUS
+        && this.frameCodec.mode() == FrameCodec.Mode.FRAMED) {
       this.ctx.startKeepAlive(this.session);
     }
   }
@@ -62,7 +102,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       }
 
       this.session.countRx(readableBytes);
-      if (this.ctx.frameCodec().mode() != FrameCodec.Mode.DUMP) {
+      if (this.frameCodec.mode() != FrameCodec.Mode.DUMP) {
         this.appendFromBuf(inputBuffer, readableBytes);
         this.pump();
         return;
@@ -113,6 +153,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       if (this.accPos >= this.accLen) {
         this.accPos = 0;
         this.accLen = 0;
+        this.shrinkAccIfNeeded();
       }
       if (this.session.cryptEnabled()) {
         this.session.dec().decodeInPlace(frameBytes, 4, frameLength - 4);
@@ -124,7 +165,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
               KeepAliveScheduler.quietNanos(this.session.channel(), now, this.lastRxAtNanos));
       if (quietMillis >= 25_000 && !this.idleWarned) {
         log.warn(
-            "[{}] transport had no inbound or successful outbound progress for {}ms (>=25s)",
+            "[{}] transport had no inbound progress for {}ms (>=25s)",
             this.session,
             quietMillis);
       }
@@ -135,7 +176,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   }
 
   private void deliverFrame(byte[] frameBytes, int frameLength) {
-    FrameCodec.Decoded decoded = this.ctx.frameCodec().tryDecode(frameBytes, frameLength);
+    FrameCodec.Decoded decoded = this.frameCodec.tryDecode(frameBytes, frameLength);
     if (decoded.frame() != null) {
       this.session.countRxFrame();
       Packet outerPacket = decoded.frame();
@@ -154,7 +195,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       }
 
       Packet innerPacket = FrameCodec.unwrapContainer(frameBytes);
-      if (innerPacket != null && this.ctx.opcodes().contains(innerPacket.opcode())) {
+      if (innerPacket != null && this.opcodes != null && this.opcodes.contains(innerPacket.opcode())) {
         if (WireDiagnostics.frames()) {
           log.info(
               "[{}] 容器帧 0x73DE 外层op=0x{} → 内层 op=0x{} len={} body={}",
@@ -208,7 +249,8 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     var channel = this.session.channel();
     boolean measure = WireDiagnostics.metrics();
     long start = measure ? System.nanoTime() : 0;
-    try (var ignored = this.ctx.writeBatch(this.session)) {
+    try (var ignored =
+        this.ctx != null ? this.ctx.writeBatch(this.session) : WriteBatchScope.open(channel)) {
       this.handler.onPacket(this.session, packet);
     } finally {
       if (this.session.characterId() > 0) {
@@ -234,6 +276,9 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   }
 
   private void appendFromBuf(ByteBuf src, int len) {
+    if (this.acc == null) {
+      this.acc = new byte[Math.max(MIN_ACC_CAPACITY, this.defaultAccCapacity)];
+    }
     if (this.accPos > 0 && this.accLen + len > this.acc.length) {
       this.compactIfNeeded();
     }
@@ -253,6 +298,23 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.accLen += len;
   }
 
+  private void shrinkAccIfNeeded() {
+    int threshold = Math.max(SHRINK_THRESHOLD_BYTES, this.defaultAccCapacity);
+    if (this.acc != null && this.acc.length > threshold) {
+      this.acc = new byte[this.defaultAccCapacity];
+    }
+  }
+
+  private void clearAcc() {
+    this.acc = null;
+    this.accPos = 0;
+    this.accLen = 0;
+  }
+
+  int accCapacity() {
+    return this.acc == null ? 0 : this.acc.length;
+  }
+
   private void compactIfNeeded() {
     if (this.accPos == 0) {
       return;
@@ -266,10 +328,36 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.accLen = rem;
   }
 
+  @Override
+  public void userEventTriggered(ChannelHandlerContext channelContext, Object evt) throws Exception {
+    if (evt == ReadIdleHandler.ReadIdleEvent.READER_IDLE) {
+      int buffered = this.accLen - this.accPos;
+      log.warn(
+          "[{}] 读空闲超时 stage={} bufferedBytes={} | {}",
+          new Object[] {
+            this.session,
+            this.stage.label(),
+            buffered,
+            this.session == null ? "-" : this.session.stats()
+          });
+      this.c_close(channelContext, "读空闲超时");
+      return;
+    }
+    super.userEventTriggered(channelContext, evt);
+  }
+
   private void c_close() {
+    this.c_close(null, "协议错误");
+  }
+
+  private void c_close(ChannelHandlerContext channelContext, String reason) {
     if (this.session != null) {
-      log.warn("[{}] 主动断开（协议错误）| {}", this.session, this.session.stats());
+      log.warn("[{}] 主动断开（{}）| {}", new Object[] {this.session, reason, this.session.stats()});
       this.session.channel().close();
+      return;
+    }
+    if (channelContext != null) {
+      channelContext.close();
     }
   }
 
@@ -287,14 +375,19 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       Session closing = this.session;
       this.disconnectDelivered = true;
       try {
-        this.ctx.observeReturneeExit(closing);
+        if (this.ctx != null) {
+          this.ctx.observeReturneeExit(closing);
+        }
         if (this.handler instanceof StageHandler.DisconnectObserver observer) {
           observer.onDisconnect(closing);
         }
       } finally {
-        this.ctx.sessions().remove(closing);
+        this.sessions.remove(closing);
+        this.clearAcc();
       }
+      return;
     }
+    this.clearAcc();
   }
 
   public void exceptionCaught(ChannelHandlerContext channelContext, Throwable error) {

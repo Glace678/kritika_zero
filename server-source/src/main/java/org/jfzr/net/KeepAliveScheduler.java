@@ -78,12 +78,7 @@ public final class KeepAliveScheduler {
   }
 
   static long quietNanos(Channel channel, long now, long lastRead) {
-    KeepAliveScheduler timer = channel.attr(KEY).get();
-    if (timer == null) {
-      return now - lastRead;
-    }
-
-    return Math.min(now - lastRead, now - timer.lastWrite);
+    return Math.max(0L, now - lastRead);
   }
 
   private long interval() {
