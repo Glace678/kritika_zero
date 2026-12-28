@@ -83,19 +83,19 @@ public final class BuffTickScheduler implements AutoCloseable {
       this.nextTickMs = spec.tickIntervalMs() > 0L ? nowMs + spec.tickIntervalMs() : Long.MAX_VALUE;
     }
 
+    private float remainingSeconds(long nowMs) {
+      return endTimeMs == Long.MAX_VALUE ? 0.0F : Math.max(0.0F, (endTimeMs - nowMs) / 1000.0F);
+    }
+
     BuffSnapshot snapshot(long nowMs) {
-      float rem =
-          endTimeMs == Long.MAX_VALUE ? 0.0F : Math.max(0.0F, (endTimeMs - nowMs) / 1000.0F);
+      float rem = remainingSeconds(nowMs);
       return new BuffSnapshot(
           actorSerial, buffSerial, spec.buffId(), spec.category(), spec.level(), stacks, endTimeMs, rem);
     }
 
     P12ConditionalS2cCodec.BuffDurationEntry wireEntry(long nowMs, boolean removed) {
       float dur = spec.durationMs() > 0L ? spec.durationMs() / 1000.0F : 0.0F;
-      float rem =
-          removed || endTimeMs == Long.MAX_VALUE
-              ? 0.0F
-              : Math.max(0.0F, (endTimeMs - nowMs) / 1000.0F);
+      float rem = removed ? 0.0F : remainingSeconds(nowMs);
       return new P12ConditionalS2cCodec.BuffDurationEntry(
           buffSerial, (int) OpcodeHash.hash(spec.buffId()), removed ? 0 : stacks, rem, dur);
     }
