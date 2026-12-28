@@ -12,6 +12,8 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
+import java.sql.SQLException;
+import java.util.HashSet;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
@@ -42,53 +44,11 @@ public final class ProgressionMigration {
           statement.execute(text);
         }
 
-        DocumentBuilderFactory documentBuilderFactory = DocumentBuilderFactory.newInstance();
-        documentBuilderFactory.setFeature(
-            "http://apache.org/xml/features/disallow-doctype-decl", true);
-        documentBuilderFactory.setAttribute(
-            "http://javax.xml.XMLConstants/property/accessExternalDTD", "");
-        documentBuilderFactory.setAttribute(
-            "http://javax.xml.XMLConstants/property/accessExternalSchema", "");
-        Document document =
-            documentBuilderFactory
-                .newDocumentBuilder()
-                .parse(path.resolve("Common/Database/ExpTable.xml").toFile());
-        Element element = (Element) document.getElementsByTagName("ExpTable").item(0);
-        if (element == null) {
-          throw new IllegalStateException("Missing ordinary ExpTable");
-        }
-
-        int number = importExperienceCurve(connection, element);
-        if (number == 0) {
-          throw new IllegalStateException("Empty experience curve");
-        }
-
-        Document currentDocument =
-            documentBuilderFactory
-                .newDocumentBuilder()
-                .parse(path.resolve("Common/Database/GeneralInfo_CN.xml").toFile());
-        Element localElement = (Element) currentDocument.getElementsByTagName("MaxLevel").item(0);
-        if (localElement == null) {
-          throw new IllegalStateException("Missing configured maximum level");
-        }
-
-        int currentNumber = Integer.parseInt(localElement.getAttribute("value"));
-        if (currentNumber < 1 || currentNumber > number) {
-          throw new IllegalStateException("Maximum level outside ordinary curve");
-        }
-
-        try (PreparedStatement insertGameplaySetting =
-            connection.prepareStatement(
-                "INSERT OR IGNORE INTO gameplay_setting(key,value,source) VALUES(?,?,?)")) {
-          insertGameplaySetting.setString(1, "progression.max_level");
-          insertGameplaySetting.setString(2, Integer.toString(currentNumber));
-          insertGameplaySetting.setString(3, "GeneralInfo_CN.xml#MaxLevel");
-          insertGameplaySetting.executeUpdate();
-        }
+        importOrdinaryRules(connection, path);
 
         connection.commit();
       } catch (Exception failure) {
-        connection.rollback();
+        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception currentFailure) {
@@ -96,34 +56,114 @@ public final class ProgressionMigration {
     }
   }
 
-  private static int importExperienceCurve(Connection connection, Element element)
-      throws Exception {
-    int number = 0;
-
-    try (PreparedStatement insertCharacterExpCurve =
-        connection.prepareStatement("INSERT OR IGNORE INTO character_exp_curve VALUES(?,?,?)")) {
-      for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
-        if (!(node instanceof Element)) {
-          continue;
-        }
-
-        Element currentElement = (Element) node;
-        if (currentElement.getTagName().equals("item")) {
-          long identifier = Long.parseLong(currentElement.getAttribute("value"));
-          if (identifier <= 0L) {
-            throw new IllegalArgumentException("Invalid experience curve");
-          }
-
-          insertCharacterExpCurve.setInt(1, ++number);
-          insertCharacterExpCurve.setLong(2, identifier);
-          insertCharacterExpCurve.setString(3, "ExpTable.xml#ExpTable[" + (number - 1) + "]");
-          insertCharacterExpCurve.addBatch();
-        }
-      }
-
-      insertCharacterExpCurve.executeBatch();
+  private static void importOrdinaryRules(Connection connection, Path path) throws Exception {
+    DocumentBuilderFactory documentBuilderFactory = DocumentBuilderFactory.newInstance();
+    documentBuilderFactory.setFeature(
+        "http://apache.org/xml/features/disallow-doctype-decl", true);
+    documentBuilderFactory.setAttribute(
+        "http://javax.xml.XMLConstants/property/accessExternalDTD", "");
+    documentBuilderFactory.setAttribute(
+        "http://javax.xml.XMLConstants/property/accessExternalSchema", "");
+    Document document =
+        documentBuilderFactory
+            .newDocumentBuilder()
+            .parse(path.resolve("Common/Database/ExpTable.xml").toFile());
+    Element element = (Element) document.getElementsByTagName("ExpTable").item(0);
+    if (element == null) {
+      throw new IllegalStateException("Missing ordinary ExpTable");
     }
 
+    int number = importExperienceCurve(connection, element);
+    if (number == 0) {
+      throw new IllegalStateException("Empty experience curve");
+    }
+
+    Document currentDocument =
+        documentBuilderFactory
+            .newDocumentBuilder()
+            .parse(path.resolve("Common/Database/GeneralInfo_CN.xml").toFile());
+    Element localElement = (Element) currentDocument.getElementsByTagName("MaxLevel").item(0);
+    if (localElement == null) {
+      throw new IllegalStateException("Missing configured maximum level");
+    }
+
+    int currentNumber = Integer.parseInt(localElement.getAttribute("value"));
+    if (currentNumber < 1 || currentNumber > number) {
+      throw new IllegalStateException("Maximum level outside ordinary curve");
+    }
+
+    storeMaximum(connection, currentNumber);
+  }
+
+  private static boolean hasMaximum(Connection connection) throws SQLException {
+    try (var sql = connection.createStatement();
+        var row = sql.executeQuery("SELECT 1 FROM gameplay_setting WHERE key='progression.max_level'")) {
+      return row.next();
+    }
+  }
+
+  private static void storeMaximum(Connection connection, int maximum) throws SQLException {
+    if (hasMaximum(connection)) {
+      return; // Preserve the existing local override and avoid an ordinary warm-start write.
+    }
+    try (var insert = connection.prepareStatement(
+        "INSERT OR IGNORE INTO gameplay_setting(key,value,source) VALUES(?,?,?)")) {
+      insert.setString(1, "progression.max_level");
+      insert.setString(2, Integer.toString(maximum));
+      insert.setString(3, "GeneralInfo_CN.xml#MaxLevel");
+      insert.executeUpdate();
+    }
+    if (!hasMaximum(connection)) {
+      throw new SQLException("Progression maximum not persisted");
+    }
+  }
+
+  private static int importExperienceCurve(Connection connection, Element element) throws Exception {
+    var existing = new HashSet<Integer>();
+    try (var statement = connection.createStatement();
+        var rows = statement.executeQuery("SELECT level FROM character_exp_curve")) {
+      while (rows.next()) {
+        existing.add(rows.getInt(1));
+      }
+    }
+
+    int number = 0, missing = 0;
+    try (var insert = connection.prepareStatement("INSERT OR IGNORE INTO character_exp_curve VALUES(?,?,?)")) {
+      for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
+        if (!(node instanceof Element item) || !item.getTagName().equals("item")) {
+          continue;
+        }
+        long required = Long.parseLong(item.getAttribute("value"));
+        if (required <= 0L) {
+          throw new IllegalArgumentException("Invalid experience curve");
+        }
+        number++;
+        if (existing.contains(number)) {
+          continue;
+        }
+        insert.setInt(1, number);
+        insert.setLong(2, required);
+        insert.setString(3, "ExpTable.xml#ExpTable[" + (number - 1) + "]");
+        insert.addBatch();
+        missing++;
+      }
+      if (missing != 0) {
+        insert.executeBatch();
+        requireCompleteCurve(connection, number);
+      }
+    }
     return number;
+  }
+
+  private static void requireCompleteCurve(Connection connection, int levels) throws SQLException {
+    String query = "SELECT count(*) FROM character_exp_curve WHERE level BETWEEN 1 AND ?";
+    try (var statement = connection.prepareStatement(query)) {
+      statement.setInt(1, levels);
+      try (var row = statement.executeQuery()) {
+        if (!row.next() || row.getInt(1) != levels) {
+          throw new SQLException("Incomplete ordinary experience curve");
+        }
+      }
+    }
   }
 }

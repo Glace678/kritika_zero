@@ -38,6 +38,10 @@ public final class QuestRawXmlImportRegression {
   private QuestRawXmlImportRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 4 && args[0].equals("--progression-fault")) {
+      progressionFault(Path.of(args[1]).toRealPath(), Path.of(args[2]), args[3]);
+      return;
+    }
     if (args.length == 4 && args[0].equals("--title-fault")) {
       titleFault(Path.of(args[1]).toRealPath(), Path.of(args[2]), args[3]);
       return;
@@ -189,6 +193,92 @@ public final class QuestRawXmlImportRegression {
         return rows.getLong(1);
       }
     }
+  }
+
+  private static void progressionFault(Path resource, Path scratch, String fault) throws Exception {
+    check(!Files.exists(scratch) && !scratch.toAbsolutePath().startsWith(resource),
+        "fresh separate progression fixture");
+    Files.createDirectories(scratch);
+    try (var db = new Database(scratch.resolve("owned-progression.sqlite").toString());
+        var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE character_exp_curve(level INTEGER PRIMARY KEY,required_exp INTEGER,source TEXT)");
+      sql.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY,value TEXT,source TEXT)");
+      sql.execute("INSERT INTO character_exp_curve VALUES(1,123456,'administrator')");
+      if (!fault.equals("warm-parity")) {
+        rejectProgressionWrite(db, sql, resource, fault);
+      }
+      org.jfzr.data.ProgressionMigration.apply(db, resource.toString());
+      verifyProgressionRows(sql, resource);
+      measureWarmProgression(db, sql, resource, !fault.equals("warm-parity"));
+    }
+  }
+
+  private static void rejectProgressionWrite(Database db, java.sql.Statement sql, Path resource, String fault)
+      throws Exception {
+    String target = switch (fault) {
+      case "curve-ignore" -> "INSERT ON character_exp_curve WHEN NEW.level=2";
+      case "maximum-ignore" -> "INSERT ON gameplay_setting WHEN NEW.key='progression.max_level'";
+      default -> throw new IllegalArgumentException(fault);
+    };
+    sql.execute("CREATE TRIGGER rejected_progression BEFORE " + target + " BEGIN SELECT RAISE(IGNORE); END");
+    try {
+      org.jfzr.data.ProgressionMigration.apply(db, resource.toString());
+      throw new AssertionError("false successful ordinary progression " + fault + " rows="
+          + rowCount(sql, "SELECT count(*) FROM character_exp_curve"));
+    } catch (IllegalStateException failure) {
+      check(failure.getCause() instanceof java.sql.SQLException, failure.toString());
+    }
+    check(rowCount(sql, "SELECT count(*) FROM character_exp_curve") == 1
+        && rowCount(sql, "SELECT count(*) FROM gameplay_setting") == 0, "partial progression import");
+    sql.execute("DROP TRIGGER rejected_progression");
+  }
+
+  private static void verifyProgressionRows(java.sql.Statement sql, Path resource) throws Exception {
+    Path catalog = resource.resolve("Common/Database");
+    var curve = org.jfzr.data.dao.QuestRulesDao.document(catalog.resolve("ExpTable.xml"));
+    var elements = ((org.w3c.dom.Element) curve.getElementsByTagName("ExpTable").item(0)).getChildNodes();
+    var values = new java.util.ArrayList<Long>();
+    for (int index = 0; index < elements.getLength(); index++) {
+      if (elements.item(index) instanceof org.w3c.dom.Element element && element.getTagName().equals("item")) {
+        values.add(Long.parseLong(element.getAttribute("value")));
+      }
+    }
+    var info = org.jfzr.data.dao.QuestRulesDao.document(catalog.resolve("GeneralInfo_CN.xml"));
+    var max = (org.w3c.dom.Element) info.getElementsByTagName("MaxLevel").item(0);
+    int maximum = Integer.parseInt(max.getAttribute("value"));
+    try (var rows = sql.executeQuery("SELECT level,required_exp,source FROM character_exp_curve ORDER BY level")) {
+      for (int index = 0; index < values.size(); index++) {
+        check(rows.next() && rows.getInt(1) == index + 1, "missing original level");
+        long expected = index == 0 ? 123456 : values.get(index);
+        check(rows.getLong(2) == expected, "source experience mismatch");
+      }
+      check(!rows.next(), "extra levels");
+    }
+    check(rowCount(sql, "SELECT CAST(value AS INTEGER) FROM gameplay_setting WHERE key='progression.max_level'")
+        == maximum, "original maximum mismatch");
+    System.out.printf("PROGRESSION_ROWS levels=%d maximum=%d original_admin=123456%n", values.size(), maximum);
+  }
+
+  private static void measureWarmProgression(Database db, java.sql.Statement sql, Path resource, boolean checked)
+      throws Exception {
+    sql.execute("CREATE TABLE progression_attempts(curve INTEGER,maximum INTEGER)");
+    sql.execute("INSERT INTO progression_attempts VALUES(0,0)");
+    sql.execute("""
+        CREATE TRIGGER count_existing_curve BEFORE INSERT ON character_exp_curve
+        BEGIN UPDATE progression_attempts SET curve=curve+1; END
+        """);
+    sql.execute("""
+        CREATE TRIGGER count_existing_maximum BEFORE INSERT ON gameplay_setting
+        BEGIN UPDATE progression_attempts SET maximum=maximum+1; END
+        """);
+    org.jfzr.data.ProgressionMigration.apply(db, resource.toString());
+    long curve = rowCount(sql, "SELECT curve FROM progression_attempts");
+    long maximum = rowCount(sql, "SELECT maximum FROM progression_attempts");
+    verifyProgressionRows(sql, resource);
+    if (checked) {
+      check(curve == 0 && maximum == 0, "warm progression retried already existing definitions");
+    }
+    System.out.printf("PROGRESSION_WARM attempted_curve=%d attempted_maximum=%d%n", curve, maximum);
   }
 
   private static void titleFault(Path resource, Path scratch, String fault) throws Exception {
