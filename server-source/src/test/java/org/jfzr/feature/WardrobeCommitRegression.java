@@ -22,6 +22,10 @@ public final class WardrobeCommitRegression {
   private WardrobeCommitRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args[1].startsWith("guild-attendance-")) {
+      attendanceWrites(Path.of(args[0]), Path.of(args[2]), args[1].endsWith("update"));
+      return;
+    }
     boolean swap = "swap".equals(args[1]);
     var folder = java.nio.file.Files.createDirectory(Path.of(args[0]));
     try (var db = new Database(folder.resolve("ordinary-gear.db").toString())) {
@@ -30,6 +34,55 @@ public final class WardrobeCommitRegression {
       sql(db, "CREATE TRIGGER ignore_native_slot BEFORE " + kind
           + " ON character_equipment WHEN NEW.instance_id=101 BEGIN SELECT RAISE(IGNORE); END");
       verifyNativeGear(db, swap);
+    }
+  }
+
+  private static void attendanceWrites(Path output, Path resource, boolean existing) throws Exception {
+    java.nio.file.Files.createDirectory(output);
+    var solo = new org.jfzr.balance.SoloBalance(true, 0, 0, 0, 1, 1, 0);
+    try (var db = new Database(output.resolve("guild-attendance.db").toString(), solo)) {
+      var rules = AppearanceCatalog.load(resource);
+      seedAttendance(db, rules, existing);
+      String op = existing ? "UPDATE OF xp" : "INSERT";
+      sql(db, "CREATE TRIGGER no_guild_xp BEFORE " + op
+          + " ON p3_guild_xp WHEN NEW.gid=1 BEGIN SELECT RAISE(IGNORE); END");
+      boolean refused = false;
+      try {
+        SoloGuildProgress.attend(db, 1);
+      } catch (IllegalStateException failure) {
+        refused = failure.getCause() != null
+            && failure.getCause().getMessage().contains("attendance XP was not saved");
+      }
+      long count = scalar(db, "SELECT COUNT(*) FROM p3_guild_attendance WHERE cid=1");
+      long xp = scalar(db, "SELECT coalesce(sum(xp),0) FROM p3_guild_xp WHERE gid=1");
+      long initial = existing ? 5 : 0;
+      System.out.printf("guild attendance existing=%s refused=%s count=%d xp=%d%n", existing, refused, count, xp);
+      require(refused && count == 0 && xp == initial, "ordinary attendance receipt committed without XP");
+      sql(db, "DROP TRIGGER no_guild_xp");
+      SoloGuildProgress.attend(db, 1);
+      SoloGuildProgress.attend(db, 1);
+      require(scalar(db, "SELECT COUNT(*) FROM p3_guild_attendance WHERE cid=1") == 1
+          && scalar(db, "SELECT xp FROM p3_guild_xp WHERE gid=1") == initial + rules.loginXp,
+          "daily guild retry did not grant exactly once");
+      require(scalar(db, "SELECT xp FROM p3_guild_xp WHERE gid=2") == 7, "other guild changed");
+      System.out.println("PASS daily guild attendance and original configured XP atomic retry");
+    }
+  }
+
+  private static void seedAttendance(Database db, AppearanceCatalog rules, boolean existing) throws Exception {
+    sql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE game_guild(id INTEGER PRIMARY KEY,novice INTEGER,level INTEGER)",
+        "CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY,guild_id INTEGER)",
+        "CREATE TABLE character_fatigue(character_id INTEGER,business_day TEXT,base_spent INTEGER,membership_spent INTEGER)",
+        "INSERT INTO game_character VALUES(1),(2)", "INSERT INTO game_guild VALUES(1,0,1),(2,0,1)",
+        "INSERT INTO guild_member VALUES(1,1),(2,2)");
+    try (var connection = db.open()) {
+      SoloGuildProgress.schema(connection);
+    }
+    SoloGuildProgress.configure(db, rules);
+    sql(db, "INSERT INTO p3_guild_xp VALUES(2,7)");
+    if (existing) {
+      sql(db, "INSERT INTO p3_guild_xp VALUES(1,5)");
     }
   }
 
