@@ -7,7 +7,6 @@ package org.jfzr.handler;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.game.DungeonEntry;
@@ -267,24 +266,6 @@ final class StagePresentationFrames {
     game.ctx.sendPacket(session, DyePointCodec.changed(session.account(), dye, null));
   }
 
-  static void sendConfiguredStageAuxiliary(GameHandler game, Session clientSession, String text) {
-    if (!legacyReplayFallback()) {
-      sendDynamicStageAuxiliary(game, clientSession);
-      return;
-    }
-    StageInfoDao.Segment segment =
-        game.ctx.stageInfos().frameSegment(clientSession.currentStage(), text);
-    if (segment != null) {
-      for (int index = segment.lo(); index <= segment.hi(); index++) {
-        int opcodeAt = ServerFrameCatalog.opcodeAt(index);
-        if (!Set.of(36249, 60229, 7263, 38903, 56143, 5389, 19427, 63236, 27988, 40805)
-            .contains(opcodeAt)) {
-          sendBusinessReference(game, clientSession, index);
-        }
-      }
-    }
-  }
-
   static int sendSynthesizedSpawns(GameHandler game, Session clientSession) {
     int number = 0;
 
@@ -360,22 +341,6 @@ final class StagePresentationFrames {
     return StageSegmentSynthesizer.businessScene(
             game.ctx.stageInfos().catalog(), stage, owner.combatSector())
         || org.jfzr.game.VerifiedPracticeEntry.currentPose(owner) != null;
-  }
-
-  static StageInfoDao.Segment stageSeg(
-      GameHandler game, Session clientSession, String segmentKind) {
-    String stageId =
-        clientSession != null
-                && clientSession.currentStage() != null
-                && !clientSession.currentStage().isBlank()
-            ? clientSession.currentStage()
-            : game.ctx.stageInfos().setting("capture_stage");
-    return game.ctx.stageInfos().frameSegment(stageId, segmentKind);
-  }
-
-  static int[] stageSegmentOrNull(GameHandler game, Session clientSession, String segmentKind) {
-    StageInfoDao.Segment segment = stageSeg(game, clientSession, segmentKind);
-    return segment == null ? null : seqRange(segment.lo(), segment.hi());
   }
 
   static int[] seqRange(int first, int last) {

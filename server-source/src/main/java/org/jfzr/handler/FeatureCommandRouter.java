@@ -4,9 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
-import java.nio.charset.StandardCharsets;
 import org.jfzr.data.dao.CharacterDao;
-import org.jfzr.data.dao.CharacterProgressDao;
 import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.P4FeatureRouter;
@@ -180,23 +178,6 @@ final class FeatureCommandRouter {
     log.info("[Game] TutorialStage village route restored persisted quest state");
   }
 
-  static String firstWStringFrom(byte[] payload, int firstWStringFromIndex) {
-    if (payload != null && firstWStringFromIndex + 2 <= payload.length) {
-      try {
-        int number =
-            payload[firstWStringFromIndex] & 255 | (payload[firstWStringFromIndex + 1] & 255) << 8;
-        return number > 0 && firstWStringFromIndex + 2 + number * 2 <= payload.length
-            ? new String(payload, firstWStringFromIndex + 2, number * 2, StandardCharsets.UTF_16LE)
-                .replace("\u0000", "")
-            : "";
-      } catch (RuntimeException runtimeException) {
-        return "";
-      }
-    } else {
-      return "";
-    }
-  }
-
   static void onLocationConditionAchieve(GameHandler game, Session clientSession, Packet packet) {
     int confirmed = clientSession.stageRoom().waves().confirmedLocationCount(clientSession);
     log.debug("[Game] 0xD67A 客户端提示 len={}，本区服务端已证实的位置事件数={}",
@@ -218,20 +199,6 @@ final class FeatureCommandRouter {
         "[Game] \u2605SyncProgress(0x0B0C) \u4e0a\u62a5={} \u2192 \u56de 0x1168 value={}"
             + " PlayerId='{}'",
         new Object[] {number, currentNumber, currentCurrentName});
-  }
-
-  static void markTutorialDone(GameHandler game, Session clientSession) {
-    CharacterDao.Character currentCharacter = CombatActionRouter.charOf(game, clientSession);
-    if (currentCharacter != null) {
-      try {
-        CharacterProgressDao.Progress progress = game.ctx.progress().find(currentCharacter.id());
-        log.info("[Game]   ★教程链结束（角色 {}）：结束时机已改为「第一次进入村庄」，此处不再标记", currentCharacter.name());
-      } catch (RuntimeException runtimeException) {
-        log.warn(
-            "[Game]   \u6559\u7a0b\u5b8c\u6210\u6807\u8bb0\u5931\u8d25: {}",
-            runtimeException.getMessage());
-      }
-    }
   }
 
   static void registerAvailableQuests(GameHandler game, Session clientSession, boolean enabled) {
