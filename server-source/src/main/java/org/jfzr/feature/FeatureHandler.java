@@ -7,13 +7,11 @@ package org.jfzr.feature;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.data.dao.AccountDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
-import org.jfzr.util.Hex;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -155,26 +153,6 @@ public final class FeatureHandler {
 
   static int catalogOffset(int page, int limit) {
     return FeatureCatalogRequests.catalogOffset(page, limit);
-  }
-
-  private void logUnhandled(Session clientSession, Packet packet, String logUnhandledKey) {
-    log.info(
-        "[feature] \u6536\u5230 {} {}B\uff08\u5b57\u7b26={}\uff09\u2014\u2014 {}\uff1bbody={}",
-        new Object[] {
-          logUnhandledKey,
-          packet.bodyLength(),
-          clientSession.characterId(),
-          "\u8bb0\u5f55\u5f85\u53d6\u8bc1",
-          Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 96))
-        });
-  }
-
-  static String printable(byte[] payload) {
-    return FeatureShopPurchases.printable(payload);
-  }
-
-  static String findProductId(byte[] payload, List<String> entries) {
-    return FeatureShopPurchases.findProductId(payload, entries);
   }
 
   public void pushInventory(Session clientSession) {
