@@ -12,6 +12,8 @@ import org.jfzr.combat.*;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.*;
 import org.jfzr.physics.*;
+import org.jfzr.protocol.StageCombatState;
+import org.jfzr.session.Session;
 
 /**
  * Pure in-process domain fixtures; no external targets, live accounts or network protocol mutation.
@@ -264,6 +266,7 @@ public final class FairPlayValidatorRegression {
           "reopen");
     }
     int[] values = normal(damageFormulaEngine, actor, npc, atk, cap);
+    verifyBridgeAndNoCeilingSelfCheck();
     var out = new LinkedHashMap<String, Object>();
     out.put("scope", "in-process policy recommendations; no account action");
     out.put("cases", categories);
@@ -359,5 +362,53 @@ public final class FairPlayValidatorRegression {
       check(safe.getMessage().contains("append-only"), "append only");
     }
     check(verifyJournal(connection), "integrity after rejected alteration");
+  }
+
+  private static void verifyBridgeAndNoCeilingSelfCheck() throws Exception {
+    Path dir = Files.createTempDirectory("p9-bridge-check-");
+    Path dbPath = dir.resolve("bridge.sqlite");
+    Session session = new Session("fp-bridge-cast", null, null);
+    session.characterId(202);
+    session.account("cast_tester");
+    session.playerSerial(1000);
+    session.combatPlayerHp(1000.0);
+    try (Database db = new Database(dbPath.toString())) {
+      check(
+          FairPlayReportBridge.checkSkillCast(db, session, 0x1234, 500L, 20L).allowedEvent(),
+          "bridge first skill cast ok");
+      Signal cd = FairPlayReportBridge.checkSkillCast(db, session, 0x1234, 500L, 20L);
+      check(cd.kind() == COOLDOWN, "bridge rapid recast triggers COOLDOWN");
+      check(
+          SessionObservations.list(db).stream().anyMatch(r -> COOLDOWN.equals(r.get("category"))),
+          "bridge COOLDOWN recorded in SessionObservations");
+    } finally {
+      FairPlayReportBridge.clear(session);
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+
+    StageCombatState state = new StageCombatState();
+    state.monsterHp(9001, 1000.0);
+    List<Integer> emitted = new ArrayList<>();
+    java.util.function.BiConsumer<Integer, byte[]> send = (op, body) -> emitted.add(op);
+    check(
+        state.validateClientDamageClaim(session, 9001, 1000, 500.0, false, 600.0, send),
+        "validateClientDamageClaim accepts valid claim");
+    check(
+        !state.validateClientDamageClaim(session, 9001, 1000, 99999.0, false, 600.0, send),
+        "validateClientDamageClaim rejects tampered high damage");
+    check(emitted.size() == 1 && emitted.getFirst() == 59254, "corrective HP emitted on tamper");
+
+    Path contactSrc =
+        Path.of("server-source/src/main/java/org/jfzr/protocol/StageProjectileContact.java");
+    if (Files.isRegularFile(contactSrc)) {
+      String src = Files.readString(contactSrc);
+      check(
+          !src.contains("CombatConsistencyValidator.ceiling("),
+          "StageProjectileContact no longer runs ceiling self-check");
+      check(
+          src.contains("CombatConsistencyValidator.range("),
+          "StageProjectileContact keeps real range check");
+    }
   }
 }

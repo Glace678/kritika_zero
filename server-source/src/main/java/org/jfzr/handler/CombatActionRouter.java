@@ -62,9 +62,16 @@ public final class CombatActionRouter {
     } catch (IllegalArgumentException malformedFrame) {
       return;
     }
+    double mpBefore = clientSession.combatPlayerMp();
     if (clientSession.stageRoom().combat().useSkill(
         clientSession, payload, game.ctx.nativeLaunches(), game.ctx.skillBlessings(),
         change -> game.ctx.sendPacket(clientSession, change))) {
+      int skillHash = StageCombatState.readU32Static(payload, 0);
+      double mpAfter = clientSession.combatPlayerMp();
+      long spentMp = mpBefore > 0.0 && mpAfter >= 0.0 && mpBefore >= mpAfter
+          ? Math.round(mpBefore - mpAfter) : 0L;
+      org.jfzr.fairplay.FairPlayReportBridge.checkSkillCast(
+          game.ctx.database(), clientSession, skillHash, 0L, spentMp);
       game.ctx.sendPacket(
           clientSession,
           new Packet(

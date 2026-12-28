@@ -163,13 +163,7 @@ final class StageProjectileContact {
       authoritativeDamage *= bonus;
       adjustment *= bonus;
     }
-    if (!projectileDamageAllowed(room,
-        clientSession,
-        fromPlayer ? player : npc.actor(),
-        target,
-        attack,
-        adjustment,
-        authoritativeDamage)) {
+    if (!projectileContactAllowed(room, clientSession, fromPlayer, npcSerial, authoritativeDamage)) {
       emitCorrectiveHp(room, clientSession, targetSerial, attackerSerial, sendPacket);
       return false;
     }
@@ -209,25 +203,44 @@ final class StageProjectileContact {
     return gauge != null && gauge.broken();
   }
 
-  static boolean projectileDamageAllowed(StageCombatState room,
+  private static final double MAX_PROJECTILE_RANGE = 4000.0;
+
+  static boolean projectileContactAllowed(
+      StageCombatState room,
       Session clientSession,
-      DamageFormulaEngine.Actor attacker,
-      DamageFormulaEngine.Actor target,
-      DamageFormulaEngine.Attack attack,
-      double adjustment,
+      boolean fromPlayer,
+      int npcSerial,
       double authoritativeDamage) {
-    if (!StageCombatState.CHECK_DAMAGE) {
-      return true;
-    }
-    var ceiling =
-        org.jfzr.fairplay.CombatConsistencyValidator.ceiling(
-            room.damageEngine, attacker, target, attack, adjustment);
-    var event = org.jfzr.fairplay.CombatConsistencyValidator.damage(authoritativeDamage, ceiling);
-    if (!event.allowedEvent()) {
-      recordIntegrityViolation(room, clientSession, event);
+    if (!Double.isFinite(authoritativeDamage) || authoritativeDamage < 0.0) {
       return false;
     }
+    if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null) {
+      return true;
+    }
+    org.jfzr.physics.Vec origin = finitePosition(clientSession.scenePosition());
+    org.jfzr.physics.Vec targetPos = finitePosition(clientSession.lootPosition(npcSerial));
+    if (origin == null || targetPos == null) {
+      return true;
+    }
+    var rangeSignal =
+        org.jfzr.fairplay.CombatConsistencyValidator.range(
+            origin, targetPos, 0, 0, MAX_PROJECTILE_RANGE, 1200.0, 300L);
+    if (!rangeSignal.allowedEvent()) {
+      recordIntegrityViolation(room, clientSession, rangeSignal);
+      return !org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled();
+    }
     return true;
+  }
+
+  private static org.jfzr.physics.Vec finitePosition(float[] pos) {
+    if (pos == null || pos.length < 3
+        || !Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])) {
+      return null;
+    }
+    if (pos[0] == 0.0f && pos[1] == 0.0f && pos[2] == 0.0f) {
+      return null;
+    }
+    return new org.jfzr.physics.Vec(pos[0], pos[1], pos[2]);
   }
 
   private static void recordIntegrityViolation(
