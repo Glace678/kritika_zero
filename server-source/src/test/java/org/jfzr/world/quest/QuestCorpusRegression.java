@@ -32,6 +32,10 @@ public final class QuestCorpusRegression {
   private QuestCorpusRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--fingerprint")) {
+      fingerprint(Path.of(args[1]));
+      return;
+    }
     if (args.length == 5 && args[0].equals("--defaults-fault")) {
       defaultsFault(Path.of(args[1]).toRealPath(), Path.of(args[2]).toRealPath(),
           Path.of(args[3]).toRealPath(), args[4]);
@@ -66,6 +70,24 @@ public final class QuestCorpusRegression {
       Files.deleteIfExists(file);
       Files.deleteIfExists(Path.of(file + "-wal"));
       Files.deleteIfExists(Path.of(file + "-shm"));
+    }
+  }
+
+  private static void fingerprint(Path root) throws Exception {
+    var bean = (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+    if (!bean.isThreadAllocatedMemoryEnabled()) {
+      bean.setThreadAllocatedMemoryEnabled(true);
+    }
+    String expected = QuestXmlCorpus.fingerprint(root);
+    long id = Thread.currentThread().threadId();
+    for (int round = 0; round < 5; round++) {
+      long startBytes = bean.getThreadAllocatedBytes(id);
+      long start = System.nanoTime();
+      String hash = QuestXmlCorpus.fingerprint(root);
+      long elapsed = System.nanoTime() - start;
+      long bytes = bean.getThreadAllocatedBytes(id) - startBytes;
+      require(expected.equals(hash), "unchanged original authored tree");
+      System.out.println("FINGERPRINT " + hash + " " + elapsed + " " + bytes);
     }
   }
 

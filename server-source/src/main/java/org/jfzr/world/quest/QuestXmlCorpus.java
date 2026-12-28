@@ -68,10 +68,11 @@ public final class QuestXmlCorpus {
     for (String file : active) {
       catalog.inspect(root, file, true);
     }
+    Set<String> enabledNames = new java.util.HashSet<>(active);
     try (var files = Files.list(root.resolve("Quest"))) {
       for (Path file : files.sorted().toList()) {
         String name = file.getFileName().toString();
-        if (name.endsWith(".xml") && !active.contains(name)) {
+        if (name.endsWith(".xml") && !enabledNames.contains(name)) {
           catalog.inspect(root, name, false);
         }
       }
@@ -187,9 +188,11 @@ public final class QuestXmlCorpus {
   }
 
   public static String digest(Path file) throws Exception {
-    MessageDigest digest = MessageDigest.getInstance("SHA-256");
+    return digest(file, MessageDigest.getInstance("SHA-256"), new byte[65536]);
+  }
+
+  private static String digest(Path file, MessageDigest digest, byte[] chunk) throws Exception {
     try (InputStream input = Files.newInputStream(file)) {
-      byte[] chunk = new byte[65536];
       int count;
       while ((count = input.read(chunk)) != -1) {
         digest.update(chunk, 0, count);
@@ -201,12 +204,20 @@ public final class QuestXmlCorpus {
   /** Sort by declared precedence and hash both filenames and bytes, independent of local timestamps. */
   public static String fingerprint(Path root) throws Exception {
     MessageDigest digest = MessageDigest.getInstance("SHA-256");
-    digest.update(digest(local(root, "QuestList.xml")).getBytes(StandardCharsets.US_ASCII));
+    MessageDigest fileDigest = MessageDigest.getInstance("SHA-256");
+    byte[] chunk = new byte[65536];
+    hashSource(digest, fileDigest, chunk, local(root, "QuestList.xml"));
     for (String name : listedFiles(root)) {
       digest.update(name.getBytes(StandardCharsets.UTF_8));
       digest.update((byte) 0);
-      digest.update(digest(local(root, "Quest/" + name)).getBytes(StandardCharsets.US_ASCII));
+      hashSource(digest, fileDigest, chunk, local(root, "Quest/" + name));
     }
     return HexFormat.of().formatHex(digest.digest());
+  }
+
+  private static void hashSource(
+      MessageDigest catalog, MessageDigest file, byte[] chunk, Path path) throws Exception {
+    // digest() resets the independent per-file SHA; only its buffer is reused across source files.
+    catalog.update(digest(path, file, chunk).getBytes(StandardCharsets.US_ASCII));
   }
 }
