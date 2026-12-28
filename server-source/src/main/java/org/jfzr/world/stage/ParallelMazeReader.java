@@ -76,11 +76,8 @@ final class ParallelMazeReader {
   }
 
   private static Range range(StageNode element, String name) {
-    var parts = components(required(element, name));
-    if (parts.length != 2 || parts[0] != (int) parts[0] || parts[1] != (int) parts[1]) {
-      throw new IllegalArgumentException("Invalid maze integer pair: " + name);
-    }
-    return new Range((int) parts[0], (int) parts[1]);
+    var parts = StageXml.intPair(element, name, "Invalid maze integer pair: " + name);
+    return new Range(parts[0], parts[1]);
   }
 
   private static int integer(StageNode element, String name) {

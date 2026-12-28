@@ -141,16 +141,13 @@ public final class SpecialTimeAttackCatalog {
 
   private static Rule rule(StageNode row) {
     var condition = child(row, "Condition");
-    var levels = components(required(condition, "LevelRange"));
-    if (levels.length != 2 || levels[0] != (int) levels[0] || levels[1] != (int) levels[1]) {
-      throw new IllegalArgumentException("Invalid mission level range");
-    }
+    var levels = StageXml.intPair(condition, "LevelRange", "Invalid mission level range");
     String cost = field(condition, "SpentFatigue");
     var gate = new Condition(Mission.valueOf(required(condition, "MissionType")), values(condition, "StageIds"),
         values(condition, "StageTabTypes"), cost.isBlank() ? 0 : Integer.parseInt(cost),
         Integer.parseInt(required(condition, "LimitHour")),
         Integer.parseInt(required(condition, "TimeAttackLevel")),
-        (int) levels[0], (int) levels[1]);
+        levels[0], levels[1]);
     var reward = child(row, "Reward");
     return new Rule(required(row, "Id"), required(row, "Name"), required(row, "Desc"),
         required(row, "TimeAttackGroup"), values(row, "NextTimeAttackList"), gate,
