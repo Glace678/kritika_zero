@@ -10,6 +10,8 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
 
 final class GroundLootPersistence {
   static List<MonsterLootDao.Ground> persistGroundDrops(
@@ -68,15 +70,45 @@ final class GroundLootPersistence {
 
   static void persistGroundItemStatuses(
       Connection connection, long id, MonsterLootDao.Item item) throws Exception {
-    for (var entry : item.status().entrySet()) {
-      try (PreparedStatement insertMonsterGroundStatus =
-          connection.prepareStatement("INSERT INTO monster_ground_status VALUES(?,?,?)")) {
-        insertMonsterGroundStatus.setLong(1, id);
-        insertMonsterGroundStatus.setString(2, entry.getKey());
-        insertMonsterGroundStatus.setDouble(3, entry.getValue());
-        if (insertMonsterGroundStatus.executeUpdate() != 1) {
+    if (item.status().isEmpty()) {
+      return;
+    }
+    try (var insert = connection.prepareStatement("INSERT INTO monster_ground_status VALUES(?,?,?)")) {
+      insert.setLong(1, id);
+      for (var entry : item.status().entrySet()) {
+        insert.setString(2, entry.getKey());
+        insert.setDouble(3, entry.getValue());
+        if (insert.executeUpdate() != 1) {
           throw new SQLException("Ground loot status was not persisted");
         }
+      }
+    }
+    verifyGroundStatuses(connection, id, item);
+  }
+
+  // A single readback binds all rolled attributes to this generated ground identity.
+  private static void verifyGroundStatuses(Connection db, long id, MonsterLootDao.Item item)
+      throws SQLException {
+    var remaining = new HashMap<>(item.status());
+    try (var query = db.prepareStatement(
+        "SELECT status_key,value FROM monster_ground_status WHERE loot_id=?")) {
+      query.setLong(1, id);
+      try (var rows = query.executeQuery()) {
+        verifyGroundStatusRows(rows, remaining);
+      }
+    }
+    if (!remaining.isEmpty()) {
+      throw new SQLException("Ground loot status was not persisted");
+    }
+  }
+
+  private static void verifyGroundStatusRows(ResultSet rows, Map<String, Double> remaining)
+      throws SQLException {
+    while (rows.next()) {
+      Double expected = remaining.remove(rows.getString(1));
+      double value = rows.getDouble(2);
+      if (rows.wasNull() || expected == null || value != expected) {
+        throw new SQLException("Ground loot status was not persisted");
       }
     }
   }
