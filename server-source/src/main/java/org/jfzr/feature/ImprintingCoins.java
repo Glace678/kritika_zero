@@ -39,11 +39,14 @@ final class ImprintingCoins {
         connection,
         "INSERT INTO p8_imprinting_wallet(character_id,coin_count) VALUES(?,0) ON CONFLICT DO NOTHING",
         owner);
-    ProgressionSchema.exec(
+    int changed = ProgressionSchema.exec(
         connection,
         "UPDATE p8_imprinting_wallet SET coin_count=coin_count+? WHERE character_id=?",
         delta,
         owner);
+    if (changed != 1) {
+      throw new SQLException("Imprinting wallet credit was not saved");
+    }
     return readImprintingCoins(connection, owner);
   }
 

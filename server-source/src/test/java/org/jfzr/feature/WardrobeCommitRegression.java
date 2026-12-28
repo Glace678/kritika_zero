@@ -21,6 +21,80 @@ import org.jfzr.session.Session;
 public final class WardrobeCommitRegression {
   private WardrobeCommitRegression() {}
 
+  public static void main(String[] args) throws Exception {
+    boolean swap = "swap".equals(args[1]);
+    var folder = java.nio.file.Files.createDirectory(Path.of(args[0]));
+    try (var db = new Database(folder.resolve("ordinary-gear.db").toString())) {
+      seedOrdinaryGear(db, swap);
+      String kind = swap ? "UPDATE OF instance_id" : "INSERT";
+      sql(db, "CREATE TRIGGER ignore_native_slot BEFORE " + kind
+          + " ON character_equipment WHEN NEW.instance_id=101 BEGIN SELECT RAISE(IGNORE); END");
+      verifyNativeGear(db, swap);
+    }
+  }
+
+  private static void seedOrdinaryGear(Database db, boolean swap) throws Exception {
+    sql(db,
+        "CREATE TABLE game_character(id INTEGER PRIMARY KEY,level INTEGER,class_id INTEGER)",
+        "CREATE TABLE character_inventory_expansion(character_id INTEGER,paid_expand_level INTEGER)",
+        "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel,SlotSize,CashInventoryNumber,src_file)",
+        "CREATE TABLE inventory_tab_map(code,scope,tab_value)",
+        "CREATE TABLE equipment_slot_map(slot,required_unlock,inventory_tab,equip_tab,slot_index,tab_index,enabled)",
+        "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id,EquipInfo_EquipPart,EquipInfo_EquipCategory,"
+            + "EquipInfo_LimitLevel,StatusCondition_key)",
+        "CREATE TABLE ClassInfo(ClassType,EquipCategories)",
+        "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id,item_row_id,item_id,tab,"
+            + "slot_index,slot_key,stack_count,equipped,option_choice)",
+        "CREATE TABLE character_equipment(character_id,slot,equip_id,instance_id,source,updated_at,"
+            + "PRIMARY KEY(character_id,slot))",
+        "INSERT INTO game_character VALUES(1,10,1),(2,10,1)",
+        "INSERT INTO InventoryExtendLevelInfo VALUES(1,10,0,'GeneralInfo_CN.xml')",
+        "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB','ROLE',4)",
+        "INSERT INTO equipment_slot_map VALUES('HEAD','','EQUIPMENT_TAB','BASIC',0,0,1)",
+        "INSERT INTO ItemInfo VALUES(1,'Hat','HEAD','ARMOR','(1,99)','')",
+        "INSERT INTO ClassInfo VALUES(1,'ARMOR')",
+        "INSERT INTO character_inventory VALUES(101,1,1,'Hat',4,2,2,1,0,''),"
+            + "(102,2,1,'Hat',4,2,2,1,0,'')");
+    if (swap) {
+      sql(db, "INSERT INTO character_inventory VALUES(103,1,1,'Hat',4,-1,0,1,1,'')",
+          "INSERT INTO character_equipment VALUES(1,'HEAD',1,103,'before',0)");
+    }
+  }
+
+  private static long ordinaryLink(Database db) throws Exception {
+    return scalar(db, "SELECT coalesce(max(instance_id),0) FROM character_equipment WHERE character_id=1");
+  }
+
+  private static void verifyNativeGear(Database db, boolean swap) throws Exception {
+    var store = new org.jfzr.data.dao.EquipmentActionDao(db);
+    var equip = new EquipmentActionCodec.Request("BASIC", 0, "EQUIPMENT_TAB", 2);
+    boolean refused = false;
+    try {
+      store.change(1, equip, true);
+    } catch (IllegalStateException failure) {
+      refused = failure.getCause() != null && failure.getCause().getMessage().contains("slot was not saved");
+    }
+    long newState = scalar(db, "SELECT equipped*100+slot_index FROM character_inventory WHERE id=101");
+    long oldLink = ordinaryLink(db);
+    System.out.printf("ordinary gear swap=%s refused=%s newState=%d link=%d%n", swap, refused, newState, oldLink);
+    require(refused && newState == 2 && oldLink == (swap ? 103 : 0),
+        "ordinary slot write committed only one side");
+    if (swap) {
+      require(scalar(db, "SELECT equipped*100+slot_index FROM character_inventory WHERE id=103") == 99,
+          "old equipment was unequipped by failed swap");
+    }
+    sql(db, "DROP TRIGGER ignore_native_slot");
+    require(store.change(1, equip, true).equippedInstance() == 101 && ordinaryLink(db) == 101,
+        "normal equip retry");
+    var unequip = new EquipmentActionCodec.Request("BASIC", 0, "EQUIPMENT_TAB", 3);
+    store.change(1, unequip, false);
+    require(ordinaryLink(db) == 0 && scalar(db,
+        "SELECT equipped*100+slot_index FROM character_inventory WHERE id=101") == 3, "normal removal");
+    require(scalar(db, "SELECT equipped*100+slot_index FROM character_inventory WHERE id=102") == 2,
+        "other owner changed");
+    System.out.println("PASS ordinary gear slot/instance atomic rollback, retry and removal");
+  }
+
   public static void run(String mode, GameContext context, Session session,
       EmbeddedChannel channel, Database db) throws Exception {
     if (mode.endsWith("gear-empty") || mode.endsWith("gear-swap")) {
