@@ -6,6 +6,7 @@ package org.jfzr.data.dao;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -66,26 +67,45 @@ final class QuestAvailabilityRegistrar {
 
   private static void insertNpcObjectives(Connection db, long owner, QuestRulesDao.Rule rule,
       QuestRulesDao.Value complete) throws Exception {
-    String sql = "INSERT OR IGNORE INTO character_quest_objective VALUES(?,?,?,?,?,?,?)";
-    try (PreparedStatement insert = db.prepareStatement(sql)) {
+    String sql = "INSERT INTO character_quest_objective VALUES(?,?,?,?,?,?,?)"
+        + " ON CONFLICT(character_id,quest_id,condition_type,condition_key) DO NOTHING";
+    try (var insert = db.prepareStatement(sql);
+        var query = db.prepareStatement("SELECT 1 FROM character_quest_objective "
+            + "WHERE character_id=? AND quest_id=? AND condition_type=? AND condition_key=?")) {
       for (var objective : complete.child("NpcConditions").children()) {
         String kind = objective.value("Type");
         if (kind.isBlank() || kind.equals("NONE")) {
           continue;
         }
-        insert.setLong(1, owner);
-        insert.setString(2, rule.id());
-        insert.setString(3, kind.toUpperCase(Locale.ROOT));
-        insert.setString(4, objective.value("Key"));
+        kind = kind.toUpperCase(Locale.ROOT);
+        String key = objective.value("Key");
+        bindNpcObjective(insert, owner, rule.id(), kind, key);
         int amount = (int) objective.number("Value", 0L);
         insert.setInt(5, amount);
         insert.setInt(6, amount);
         String approved = String.join("|", objective.child("ApprovedStages").strings());
         insert.setString(7, QuestNpcScope.stages(rule, objective, approved));
-        insert.addBatch();
+        if (insert.executeUpdate() == 0 && !npcObjectiveExists(query, owner, rule.id(), kind, key)) {
+          throw new SQLException("Quest NPC objective was not persisted: " + rule.id() + "/" + key);
+        }
       }
-      insert.executeBatch();
     }
+  }
+
+  private static boolean npcObjectiveExists(PreparedStatement statement, long owner, String quest,
+      String kind, String key) throws SQLException {
+    bindNpcObjective(statement, owner, quest, kind, key);
+    try (var rows = statement.executeQuery()) {
+      return rows.next();
+    }
+  }
+
+  private static void bindNpcObjective(PreparedStatement statement, long owner, String quest,
+      String kind, String key) throws SQLException {
+    statement.setLong(1, owner);
+    statement.setString(2, quest);
+    statement.setString(3, kind);
+    statement.setString(4, key);
   }
 
   private static void insertStageObjectives(Connection db, long owner, String quest,

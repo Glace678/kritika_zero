@@ -40,6 +40,7 @@ public final class QuestAlternativeRegression {
       setup(db, original);
       registrationRollback(db);
       indexedEligibilityAfterLevelChange(db);
+      initialObjectiveRollback(db);
       run(db);
     }
     try (var reopened = new Database(file.toString())) {
@@ -225,6 +226,35 @@ public final class QuestAlternativeRegression {
       need(indexed.registerStageAvailable(2, candidate, false) == 0, "indexed ordinary replay wrote again");
     }
     System.out.println("indexedRegistration=original-minimum-75 below=0 at=1 replay=0");
+  }
+
+  private static void initialObjectiveRollback(Database db) throws Exception {
+    var runtime = new QuestRuntimeDao(db);
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TRIGGER objective_fault BEFORE INSERT ON character_quest_objective "
+          + "WHEN NEW.character_id=3 BEGIN UPDATE game_character SET level=99 WHERE id=3; "
+          + "SELECT RAISE(IGNORE); END");
+      try {
+        var accepted = runtime.accept(3, FIRST);
+        throw new AssertionError("missing initial NPC objective accepted: " + accepted.code());
+      } catch (IllegalStateException failure) {
+        need(failure.getCause() instanceof java.sql.SQLException, "missing database failure");
+        need(failure.getCause().getMessage().contains("Quest NPC objective was not persisted"),
+            "lost initial NPC objective failure");
+      }
+      checkCount(sql, "SELECT level FROM game_character WHERE id=3", 75);
+      checkCount(sql, "SELECT count(*) FROM character_quest WHERE character_id=3", 0);
+      checkCount(sql, "SELECT count(*) FROM character_quest_objective WHERE character_id=3", 0);
+      sql.execute("DROP TRIGGER objective_fault");
+    }
+    // The existing run below retries the same acceptance and proves one durable kill, then replay.
+    System.out.println("NPC_OBJECTIVE_FAULT initial acceptance and level rollback; ordinary retry follows");
+  }
+
+  private static void checkCount(java.sql.Statement sql, String query, int expected) throws Exception {
+    try (var rows = sql.executeQuery(query)) {
+      need(rows.next() && rows.getInt(1) == expected && !rows.next(), "unexpected partial NPC write");
+    }
   }
 
   private static void run(Database db) throws Exception {
