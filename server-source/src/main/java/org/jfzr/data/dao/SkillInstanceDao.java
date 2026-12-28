@@ -26,7 +26,7 @@ public final class SkillInstanceDao {
 
   public Map<String, Object> value(long valueId, String valueKey, int valueIndex) {
     try {
-      Map lookup;
+      Map<String, Object> lookup;
       try (Connection connection = this.db.open();
           var tx = new org.jfzr.feature.WriteTxn(connection)) {
         lookup = value(connection, valueId, valueKey, valueIndex);
@@ -49,7 +49,7 @@ public final class SkillInstanceDao {
       insertCharacterProtocolSkill.executeUpdate();
     }
 
-    LinkedHashMap orderedLookup = new LinkedHashMap();
+    var orderedLookup = new LinkedHashMap<String, Object>();
     orderedLookup.put("Id", valueKey);
     orderedLookup.put("Level", Long.valueOf((long) valueIndex));
     orderedLookup.put(
@@ -78,87 +78,90 @@ public final class SkillInstanceDao {
     return orderedLookup;
   }
 
-  private static List<Map<String, Object>> events(
-      Connection connection, long eventsId, String eventsKey, int eventsIndex) throws Exception {
-    LinkedHashSet members = new LinkedHashSet();
+  private record EventSelection(List<String> ids, boolean enabled) {}
+
+  private static EventSelection selectEvents(Connection connection, String skill, int level) throws Exception {
+    var members = new LinkedHashSet<String>();
     boolean enabled = true;
-
-    try (PreparedStatement findSkill =
-        connection.prepareStatement(
-            "SELECT e.SkillLevelRange,e.EventOptionIds,s.UseEventOptionInPvp FROM Skill s JOIN EventOptionInfo e ON e._parent_table='Skill' AND e._parent_row_id=CAST(s.row_id AS TEXT) WHERE s.Id=? ORDER BY e.row_id")) {
-      findSkill.setString(1, eventsKey);
-
-      try (ResultSet rows = findSkill.executeQuery()) {
+    String sql = """
+        SELECT e.SkillLevelRange,e.EventOptionIds,s.UseEventOptionInPvp
+        FROM Skill s JOIN EventOptionInfo e
+          ON e._parent_table='Skill' AND e._parent_row_id=CAST(s.row_id AS TEXT)
+        WHERE s.Id=? ORDER BY e.row_id
+        """;
+    try (var query = connection.prepareStatement(sql)) {
+      query.setString(1, skill);
+      try (var rows = query.executeQuery()) {
         while (rows.next()) {
-          double[] amounts = SdbSectorReader.parseVec(rows.getString(1));
-          if (!(amounts != null
-              && amounts.length == 2
-              && !((double) eventsIndex < amounts[0])
-              && !((double) eventsIndex > amounts[1]))) {
+          double[] range = SdbSectorReader.parseVec(rows.getString(1));
+          if (range == null || range.length != 2 || level < range[0] || level > range[1]) {
             continue;
           }
-
           if (rows.getString(3) != null) {
             enabled = Boolean.parseBoolean(rows.getString(3));
           }
-
-          String text = rows.getString(2);
-          appendSkillEventIds(text, members);
+          appendSkillEventIds(rows.getString(2), members);
         }
       }
     }
+    return new EventSelection(List.copyOf(members), enabled);
+  }
 
-    ArrayList entries = new ArrayList();
-
-    for (String localText : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (members)) {
-      try (PreparedStatement findEventOptionInfo =
-          connection.prepareStatement("SELECT 1 FROM EventOptionInfo WHERE Id=? LIMIT 1")) {
-        findEventOptionInfo.setString(1, localText);
-
-        try (ResultSet currentRows = findEventOptionInfo.executeQuery()) {
-          if (!currentRows.next()) {
-            throw new IllegalStateException("Missing skill event definition " + localText);
-          }
-        }
+  private static List<Map<String, Object>> events(
+      Connection connection, long owner, String skill, int level) throws Exception {
+    var selection = selectEvents(connection, skill, level);
+    var entries = new ArrayList<Map<String, Object>>();
+    try (var definition = connection.prepareStatement("SELECT 1 FROM EventOptionInfo WHERE Id=? LIMIT 1");
+        var insert = connection.prepareStatement(
+            "INSERT OR IGNORE INTO character_skill_event(character_id,skill_id,event_id) VALUES(?,?,?)");
+        var query = connection.prepareStatement(
+            "SELECT serial FROM character_skill_event WHERE character_id=? AND skill_id=? AND event_id=?")) {
+      for (String id : selection.ids()) {
+        long serial = ensureSerial(definition, insert, query, owner, skill, id);
+        entries.add(eventInfo(skill, level, id, serial, selection.enabled()));
       }
-
-      try (PreparedStatement insertCharacterSkillEvent =
-          connection.prepareStatement(
-              "INSERT OR IGNORE INTO character_skill_event(character_id,skill_id,event_id) VALUES(?,?,?)")) {
-        insertCharacterSkillEvent.setLong(1, eventsId);
-        insertCharacterSkillEvent.setString(2, eventsKey);
-        insertCharacterSkillEvent.setString(3, localText);
-        insertCharacterSkillEvent.executeUpdate();
-      }
-
-      long identifier;
-      try (PreparedStatement findCharacterSkillEvent =
-          connection.prepareStatement(
-              "SELECT serial FROM character_skill_event WHERE character_id=? AND skill_id=? AND event_id=?")) {
-        findCharacterSkillEvent.setLong(1, eventsId);
-        findCharacterSkillEvent.setString(2, eventsKey);
-        findCharacterSkillEvent.setString(3, localText);
-
-        try (ResultSet localRows = findCharacterSkillEvent.executeQuery()) {
-          localRows.next();
-          identifier = localRows.getLong(1);
-        }
-      }
-
-      LinkedHashMap orderedLookup = new LinkedHashMap();
-      orderedLookup.put("Hash", Long.valueOf(Integer.toUnsignedLong(hash(localText))));
-      orderedLookup.put("SkillId", eventsKey);
-      orderedLookup.put("SkillLevel", Long.valueOf((long) eventsIndex));
-      orderedLookup.put("Params", List.of());
-      orderedLookup.put("ParentType", "SKILL");
-      orderedLookup.put("Serial", Long.valueOf(identifier));
-      orderedLookup.put("UseInPvp", Long.valueOf(enabled ? 1L : 0L));
-      orderedLookup.put("AbilityEffect", "NONE");
-      orderedLookup.put("AbilityIncreaseValue", Float.valueOf(0.0F));
-      entries.add(Map.of("Value", orderedLookup));
     }
-
     return entries;
+  }
+
+  private static long ensureSerial(PreparedStatement definition, PreparedStatement insert,
+      PreparedStatement query, long owner, String skill, String id) throws Exception {
+    definition.setString(1, id);
+    try (var rows = definition.executeQuery()) {
+      if (!rows.next()) {
+        throw new IllegalStateException("Missing skill event definition " + id);
+      }
+    }
+    bindEvent(insert, owner, skill, id);
+    insert.executeUpdate();
+    bindEvent(query, owner, skill, id);
+    try (var rows = query.executeQuery()) {
+      if (!rows.next()) {
+        throw new java.sql.SQLException("Skill event instance was not persisted: " + skill + "/" + id);
+      }
+      return rows.getLong(1);
+    }
+  }
+
+  private static void bindEvent(PreparedStatement statement, long owner, String skill, String event)
+      throws java.sql.SQLException {
+    statement.setLong(1, owner);
+    statement.setString(2, skill);
+    statement.setString(3, event);
+  }
+
+  private static Map<String, Object> eventInfo(String skill, int level, String id, long serial, boolean enabled) {
+    var fields = new LinkedHashMap<String, Object>();
+    fields.put("Hash", Integer.toUnsignedLong(hash(id)));
+    fields.put("SkillId", skill);
+    fields.put("SkillLevel", (long) level);
+    fields.put("Params", List.of());
+    fields.put("ParentType", "SKILL");
+    fields.put("Serial", serial);
+    fields.put("UseInPvp", enabled ? 1L : 0L);
+    fields.put("AbilityEffect", "NONE");
+    fields.put("AbilityIncreaseValue", 0.0F);
+    return Map.of("Value", fields);
   }
 
   public static int hash(String index) {
@@ -171,7 +174,7 @@ public final class SkillInstanceDao {
     return number;
   }
 
-  private static void appendSkillEventIds(String text, LinkedHashSet members) {
+  private static void appendSkillEventIds(String text, LinkedHashSet<String> members) {
     if (text != null) {
       for (String currentText : text.split("\\|")) {
         if (!currentText.isBlank()) {

@@ -105,7 +105,88 @@ public final class SkillGrowthGrantRegression {
       require(number(db, newGrant) == 1,
           "new skill must not invent an old level");
     }
+    skillEventInstances(path.getParent());
     System.out.println("PASS actual skill grants with two ignored writes, exact rollback, retry" +
         " and no duplicate event");
   }
+  private static void skillEventInstances(Path parent) throws Exception {
+    Path dir = Files.createTempDirectory(parent, "owned-skill-events-");
+    Path file = dir.resolve("skill-events.db");
+    try (var db = new org.jfzr.data.Database(file.toString())) {
+      seedEventSchema(db);
+      var dao = new org.jfzr.data.dao.SkillInstanceDao(db);
+      try {
+        dao.value(71, "FixtureSkill", 1);
+        throw new AssertionError("ignored skill event identity reported as persisted");
+      } catch (IllegalStateException failure) {
+        require(failure.getCause() instanceof SQLException
+            && failure.getCause().getMessage().contains("Skill event instance was not persisted"),
+            "missing explicit ignored event receipt failure");
+      }
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        require(number(connection, "SELECT count(*) FROM character_protocol_skill") == 0, "partial skill identity");
+        require(number(connection, "SELECT count(*) FROM character_skill_event") == 0, "partial event identity");
+        sql.execute("DROP TRIGGER rejected_event");
+      }
+      verifyEventInstances(db, dao);
+    } finally {
+      for (String suffix : java.util.List.of("", "-wal", "-shm", "-journal")) {
+        Files.deleteIfExists(dir.resolve("skill-events.db" + suffix));
+      }
+      Files.deleteIfExists(dir);
+    }
+    System.out.println("SKILL_EVENT_IDENTITY ordinary ordering, ignored second event rollback, retry and replay");
+  }
+
+  private static void seedEventSchema(org.jfzr.data.Database db) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE Skill(row_id INTEGER PRIMARY KEY,Id TEXT,IsCatalapisSkill TEXT,UseEventOptionInPvp TEXT)");
+      sql.execute("INSERT INTO Skill VALUES(1,'FixtureSkill','true','false')");
+      sql.execute("""
+          CREATE TABLE EventOptionInfo(row_id INTEGER PRIMARY KEY,_parent_table TEXT,_parent_row_id TEXT,
+            SkillLevelRange TEXT,EventOptionIds TEXT,Id TEXT)
+          """);
+      sql.execute("""
+          INSERT INTO EventOptionInfo VALUES(1,'Skill','1','(1,2)','Alpha|Beta|Alpha',''),
+            (2,'Skill','1','(3,4)','Gamma',''),(3,'Event','','','','Alpha'),
+            (4,'Event','','','','Beta'),(5,'Event','','','','Gamma')
+          """);
+      sql.execute("""
+          CREATE TABLE character_protocol_skill(oid INTEGER PRIMARY KEY AUTOINCREMENT,
+            character_id INTEGER,skill_id TEXT,bonus_point INTEGER DEFAULT 0,bonus_cooldown REAL DEFAULT 0,
+            catalapis_consume_count INTEGER,overclock_point INTEGER DEFAULT 0,UNIQUE(character_id,skill_id))
+          """);
+      sql.execute("""
+          CREATE TABLE character_skill_event(serial INTEGER PRIMARY KEY AUTOINCREMENT,
+            character_id INTEGER,skill_id TEXT,event_id TEXT,UNIQUE(character_id,skill_id,event_id))
+          """);
+      sql.execute("CREATE TRIGGER rejected_event BEFORE INSERT ON character_skill_event WHEN NEW.event_id='Beta'"
+          + " BEGIN SELECT RAISE(IGNORE); END");
+    }
+  }
+
+  private static void verifyEventInstances(org.jfzr.data.Database db,
+      org.jfzr.data.dao.SkillInstanceDao dao) throws Exception {
+    var actual = dao.value(71, "FixtureSkill", 1);
+    require(actual.equals(dao.value(71, "FixtureSkill", 1)) && actual.get("CatalapisConsumeCount").equals(1L),
+        "replayed skill changed identity or catalytic count");
+    var events = (java.util.List<?>) actual.get("EventOptions");
+    require(events.size() == 2, "duplicate or missing authored event");
+    for (int index = 0; index < 2; index++) {
+      var row = (java.util.Map<?, ?>) ((java.util.Map<?, ?>) events.get(index)).get("Value");
+      String id = java.util.List.of("Alpha", "Beta").get(index);
+      require(row.get("Hash").equals(Integer.toUnsignedLong(org.jfzr.data.dao.SkillInstanceDao.hash(id)))
+          && row.get("SkillLevel").equals(1L) && row.get("UseInPvp").equals(0L)
+          && ((Long) row.get("Serial")) > 0, "wrong authored skill event identity");
+    }
+    require(((java.util.List<?>) dao.value(71, "FixtureSkill", 0).get("EventOptions")).isEmpty(),
+        "unlearned skill has events");
+    require(((java.util.List<?>) dao.value(71, "FixtureSkill", 3).get("EventOptions")).size() == 1,
+        "wrong event level range");
+    try (var connection = db.open()) {
+      require(number(connection, "SELECT count(*) FROM character_protocol_skill") == 1, "duplicate instance");
+      require(number(connection, "SELECT count(*) FROM character_skill_event") == 3, "duplicate event or wrong range");
+    }
+  }
+
 }
