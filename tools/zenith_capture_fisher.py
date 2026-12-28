@@ -13,7 +13,7 @@ from zenith_cold_book import authentic
 import zenith_cold_fisher_bound as oracle
 from zenith_cold_inputs import require
 from zenith_cold_matrix import Context
-from zenith_cold_run import write
+from zenith_cold_run import check_receipt, write
 
 
 def capture(roots, base, expected, java):
@@ -27,9 +27,10 @@ def capture(roots, base, expected, java):
     values = oracle.evaluate(context)
     clause = authentic(context.read(oracle.INDEX))[oracle.CODE]["sha256"]
     first = trace["build"]
-    row = {"pid": first["pid"], "start_ns": first["start_ns"], "end_ns": monotonic_ns(), "exit": 0,
-           "name": oracle.CODE, "contract": clause, "source": source, "build": expected, "measured": True,
-           "values": values, "evidence_hashes": {name: proof[name] for name in oracle.EVIDENCE}}
+    row = check_receipt(
+        first["pid"], first["start_ns"], monotonic_ns(), oracle.CODE, clause, source, expected,
+        values, {name: proof[name] for name in oracle.EVIDENCE},
+    )
     require(source == {name: fingerprint(root) for name, root in roots.items()}, "Fisher source drift")
     check = base / "clean/checks" / (oracle.CODE + ".json")
     check.parent.mkdir(exist_ok=True)

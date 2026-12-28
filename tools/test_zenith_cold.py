@@ -14,7 +14,7 @@ import zipfile
 from zenith_cold_audit import claim, observation, same, shader
 from zenith_cold_inputs import manifest, original, unpack, write_projection
 from zenith_cold_plan import plan
-from zenith_cold_run import progress
+from zenith_cold_run import check_receipt, progress, write
 
 
 class OutputContract(unittest.TestCase):
@@ -27,6 +27,31 @@ class OutputContract(unittest.TestCase):
             progress("assets", {"blocked": ["wave"]})
         self.assertEqual(out.getvalue(), "")
         self.assertEqual(err.getvalue(), "server 0\nwave 1\nassets blocked\n")
+
+    def test_check_receipt_shape_defaults_and_json_equivalence(self):
+        source = {"server": "s-hash", "client": "c-hash"}
+        values = {"score": 1.25}
+        hashes = {"trace.json": "h1"}
+        receipt = check_receipt(42, 100, 250, "EO-12", "clause-sha", source, "build-sha", values, hashes)
+        expected = {
+            "pid": 42, "start_ns": 100, "end_ns": 250, "exit": 0,
+            "name": "EO-12", "contract": "clause-sha", "source": source,
+            "build": "build-sha", "measured": True, "values": values, "evidence_hashes": hashes,
+        }
+        self.assertEqual(set(receipt), set(expected))
+        self.assertEqual(len(receipt), 11)
+        self.assertIs(type(receipt["exit"]), int)
+        self.assertEqual(receipt["exit"], 0)
+        self.assertIs(receipt["measured"], True)
+        self.assertEqual(receipt, expected)
+        again = check_receipt(42, 100, 250, "EO-12", "clause-sha", source, "build-sha", values, hashes)
+        self.assertIsNot(receipt, again)
+        with tempfile.TemporaryDirectory() as folder:
+            a = Path(folder) / "receipt.json"
+            b = Path(folder) / "expected.json"
+            write(a, receipt)
+            write(b, expected)
+            self.assertEqual(a.read_bytes(), b.read_bytes())
 
 
 class ProjectionTests(unittest.TestCase):
