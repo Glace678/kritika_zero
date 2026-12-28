@@ -7,21 +7,11 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 
 final class DailyReviveStore {
   static long reviveStone(FeatureDb owner, long reviveStoneId) {
-    try (Connection connection = owner.db.open();
-        PreparedStatement findGameCharacter =
-            connection.prepareStatement("SELECT revive_stone FROM game_character WHERE id=?"); ) {
-      findGameCharacter.setLong(1, reviveStoneId);
-
-      try (ResultSet rows = findGameCharacter.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : 0L;
-      }
-    } catch (Exception currentFailure) {
-      FeatureDb.log.warn("[revive] \u8bfb\u53d6\u5931\u8d25: {}", currentFailure.getMessage());
-      return 0L;
-    }
+    return queryLong(owner, reviveStoneId, "SELECT revive_stone FROM game_character WHERE id=?");
   }
 
   private record LegacyDay(String day, long daily) {}
@@ -141,9 +131,11 @@ final class DailyReviveStore {
       try (ResultSet rows = statement.executeQuery()) {
         return rows.next() ? rows.getLong(1) : 0L;
       }
-    } catch (Exception currentFailure) {
-      FeatureDb.log.warn("[revive] \u67e5\u8be2\u5931\u8d25: {}", currentFailure.getMessage());
-      return 0L;
+    } catch (SQLException currentFailure) {
+      FeatureDb.log.warn(
+          "[revive] \u67e5\u8be2\u5931\u8d25 ({}): {}", queryLongKey, currentFailure.getMessage());
+      throw new IllegalStateException(
+          "Failed to query [" + queryLongKey + "] for id=" + queryLongId, currentFailure);
     }
   }
 
@@ -194,9 +186,11 @@ final class DailyReviveStore {
       try (ResultSet rows = findAccountVip.executeQuery()) {
         return rows.next() ? rows.getString(1) : null;
       }
-    } catch (Exception currentFailure) {
+    } catch (SQLException currentFailure) {
       FeatureDb.log.warn("[vip] \u8bfb\u53d6\u52a0\u901f\u5238\u5931\u8d25: {}", currentFailure.getMessage());
-      return null;
+      throw new IllegalStateException(
+          "Failed to query account_vip.noble_ticket_expire for account_id=" + nobleTicketId,
+          currentFailure);
     }
   }
 
@@ -212,10 +206,12 @@ final class DailyReviveStore {
       try (ResultSet rows = statement.executeQuery()) {
         return rows.next() ? rows.getString(1) : null;
       }
-    } catch (Exception currentFailure) {
+    } catch (SQLException currentFailure) {
       FeatureDb.log.warn(
           "[daily] \u8bfb\u53d6 {} \u5931\u8d25: {}", dailyTimeKey, currentFailure.getMessage());
-      return null;
+      throw new IllegalStateException(
+          "Failed to query " + dailyTimeKey + ".daily_time for id=" + dailyTimeId,
+          currentFailure);
     }
   }
 
