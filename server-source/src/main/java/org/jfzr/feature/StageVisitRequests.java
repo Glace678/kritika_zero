@@ -35,11 +35,11 @@ import static org.jfzr.feature.P12CombatStageService.OP_TELEPORT_GUIDE_POPUP;
 import static org.jfzr.feature.P12CombatStageService.OP_TRANSFORM_MONSTER;
 import static org.jfzr.feature.P12CombatStageService.OP_WATCH_STAGE;
 import static org.jfzr.feature.P12CombatStageService.S2C_SECTOR_EVENT_START;
-import static org.jfzr.feature.P12CombatStageService.nextWideStringOffset;
-import static org.jfzr.feature.P12CombatStageService.readInt;
 import static org.jfzr.feature.P12CombatStageService.safeAccount;
-import static org.jfzr.feature.P12CombatStageService.tryReadWideString;
-import static org.jfzr.feature.P12CombatStageService.tryReadWideStringAt;
+import static org.jfzr.feature.P12WireDecoders.nextWideStringOffset;
+import static org.jfzr.feature.P12WireDecoders.readIntAt;
+import static org.jfzr.feature.P12WireDecoders.tryReadWideString;
+import static org.jfzr.feature.P12WireDecoders.tryReadWideStringAt;
 
 final class StageVisitRequests {
   private StageVisitRequests() {}
@@ -95,7 +95,7 @@ final class StageVisitRequests {
       return true;
     }
     if (opcode == OP_STAGE_RESTART_READY) {
-      int state = packet.bodyLength() >= 4 ? readInt(packet.body(), 0) : 1;
+      int state = packet.bodyLength() >= 4 ? readIntAt(packet.body(), 0) : 1;
       overrides.put("ReadyPlayerSerial", serial);
       overrides.put("ReadyState", state);
       stateDao.upsertProgressionState(characterId, "stage_restart_ready", "READY", state);
@@ -107,7 +107,7 @@ final class StageVisitRequests {
       String safeStage = stageId.isEmpty() ? "Ep01Stage01" : stageId;
       int diffOffset = nextWideStringOffset(body, 0);
       int difficulty =
-          diffOffset > 0 && diffOffset + 4 <= body.length ? readInt(body, diffOffset) : 1;
+          diffOffset > 0 && diffOffset + 4 <= body.length ? readIntAt(body, diffOffset) : 1;
       overrides.put("StageId", safeStage);
       overrides.put("DifficultyType", difficulty);
       stateDao.upsertProgressionState(characterId, "role_combat_stage", safeStage, difficulty);
@@ -118,7 +118,7 @@ final class StageVisitRequests {
       return true;
     }
     if (opcode == OP_REQUEST_ROLE_SELECT) {
-      int roleType = packet.bodyLength() >= 4 ? readInt(packet.body(), 0) : 1;
+      int roleType = packet.bodyLength() >= 4 ? readIntAt(packet.body(), 0) : 1;
       overrides.put("RoleType", roleType);
       overrides.put("ActorSerial", serial);
       stateDao.upsertProgressionState(characterId, "selected_role_type", "SELECTED", roleType);
@@ -135,7 +135,7 @@ final class StageVisitRequests {
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_SELECT_CHAOS_DIFFICULTY && packet.bodyLength() >= 4) {
-      int difficulty = readInt(packet.body(), 0);
+      int difficulty = readIntAt(packet.body(), 0);
       stateDao.putPreference(characterId, "chaos_tower_difficulty", Integer.toString(difficulty));
       stateDao.upsertProgressionState(
           characterId, "chaos_tower_difficulty", Integer.toString(difficulty), difficulty);
@@ -192,10 +192,10 @@ final class StageVisitRequests {
     }
     if (opcode == OP_JOIN_TEST_STAGE) {
       byte[] body = packet.body();
-      int stageHash = body.length >= 4 ? readInt(body, 0) : 0;
+      int stageHash = body.length >= 4 ? readIntAt(body, 0) : 0;
       String sectorId = tryReadWideStringAt(body, 4);
       int diffOff = nextWideStringOffset(body, 4);
-      int difficulty = diffOff > 0 && diffOff + 4 <= body.length ? readInt(body, diffOff) : 1;
+      int difficulty = diffOff > 0 && diffOff + 4 <= body.length ? readIntAt(body, diffOff) : 1;
       String label = sectorId.isEmpty() ? "Stage_" + stageHash : sectorId;
       stateDao.upsertProgressionState(characterId, "last_test_stage", label, difficulty);
       return;

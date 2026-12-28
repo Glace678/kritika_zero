@@ -193,7 +193,7 @@ public final class P12SocialService {
       int characterId, String actorName, int opcode, byte[] body, Map<String, Object> overrides)
       throws Exception {
     if (opcode == OP_TRADE_BEGIN) {
-      String target = P12FriendMentorService.tryReadWideStringAt(body, 0);
+      String target = P12WireDecoders.tryReadWideStringAt(body, 0);
       var session = service.beginTrade(characterId, target.isEmpty() ? "Partner" : target);
       PENDING_BY_TARGET.put(session.targetName(), session.tradeId());
       overrides.put("Requester", actorName);
@@ -206,15 +206,15 @@ public final class P12SocialService {
       return;
     }
     if (opcode == OP_TRADE_ANSWER) {
-      int answer = body != null && body.length >= 4 ? P12FriendMentorService.readIntAt(body, 0) : 0;
+      int answer = body != null && body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : 0;
       var updated = service.answerTrade(characterId, tradeId, answer == 0);
       PENDING_BY_TARGET.remove(updated.targetName(), tradeId);
       return;
     }
     if (opcode == OP_TRADE_PUT_ITEM && body != null && body.length == 16) {
-      int tab = P12FriendMentorService.readIntAt(body, 4);
-      int slot = P12FriendMentorService.readIntAt(body, 8);
-      int qty = P12FriendMentorService.readIntAt(body, 12);
+      int tab = P12WireDecoders.readIntAt(body, 4);
+      int slot = P12WireDecoders.readIntAt(body, 8);
+      int qty = P12WireDecoders.readIntAt(body, 12);
       service.putItem(characterId, tradeId, tab, slot, qty, 0L);
       return;
     }
@@ -292,7 +292,7 @@ public final class P12SocialService {
         return existing;
       }
       if (strict) {
-        int quantity = P12FriendMentorService.readIntAt(body, 12);
+        int quantity = P12WireDecoders.readIntAt(body, 12);
         QUANTITIES.computeIfAbsent(id, unused -> new ConcurrentHashMap<>()).put(itemUid, quantity);
       }
       TradeEscrowState updated = TradeOfferEdits.appendEscrowItem(existing, isPartner, itemUid);
@@ -338,11 +338,11 @@ public final class P12SocialService {
   private static long readItemUid(
       P12WaveStateDao stateDao, byte[] body, int characterId, boolean strict) {
     if (strict) {
-      if (body == null || body.length != 16 || P12FriendMentorService.readIntAt(body, 12) <= 0) {
+      if (body == null || body.length != 16 || P12WireDecoders.readIntAt(body, 12) <= 0) {
         return -1;
       }
-      int tab = P12FriendMentorService.readIntAt(body, 4);
-      int slot = P12FriendMentorService.readIntAt(body, 8);
+      int tab = P12WireDecoders.readIntAt(body, 4);
+      int slot = P12WireDecoders.readIntAt(body, 8);
       if (tab < 0 || tab > 65535 || slot < 0 || slot > 4095) {
         return -1;
       }
@@ -353,8 +353,8 @@ public final class P12SocialService {
       return (long) characterId * 100L + 1L;
     }
     if (body.length >= 16) {
-      int itemTab = P12FriendMentorService.readIntAt(body, 4) & 0xFFFF;
-      int itemSlot = P12FriendMentorService.readIntAt(body, 8) & 0xFFFF;
+      int itemTab = P12WireDecoders.readIntAt(body, 4) & 0xFFFF;
+      int itemSlot = P12WireDecoders.readIntAt(body, 8) & 0xFFFF;
       long stockUid =
           P12StockSaveBridge.resolveStockItemUidBySlot(stateDao, characterId, itemTab, itemSlot);
       if (stockUid > 0L) {

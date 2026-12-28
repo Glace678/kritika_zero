@@ -6,7 +6,6 @@
 
 package org.jfzr.feature;
 
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -392,36 +391,9 @@ public final class P12FriendMentorService {
     }
   }
 
-  static int readIntAt(byte[] body, int offset) {
-    return (body[offset] & 0xFF)
-        | ((body[offset + 1] & 0xFF) << 8)
-        | ((body[offset + 2] & 0xFF) << 16)
-        | ((body[offset + 3] & 0xFF) << 24);
-  }
-
   static long readLongAt(byte[] body, int offset) {
-    long lo = Integer.toUnsignedLong(readIntAt(body, offset));
-    long hi = Integer.toUnsignedLong(readIntAt(body, offset + 4));
+    long lo = Integer.toUnsignedLong(P12WireDecoders.readIntAt(body, offset));
+    long hi = Integer.toUnsignedLong(P12WireDecoders.readIntAt(body, offset + 4));
     return lo | (hi << 32);
-  }
-
-  static String tryReadWideStringAt(byte[] body, int offset) {
-    if (body == null || offset < 0 || offset + 4 > body.length) {
-      return "";
-    }
-    int codeUnits = (body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8);
-    if (codeUnits < 1 || offset + 2 + codeUnits * 2 > body.length) {
-      return "";
-    }
-    return new String(body, offset + 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
-  }
-
-  static int nextWideStringOffset(byte[] body, int offset) {
-    if (body == null || offset < 0 || offset + 2 > body.length) {
-      return -1;
-    }
-    int codeUnits = (body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8);
-    int next = offset + 2 + codeUnits * 2;
-    return codeUnits >= 1 && next <= body.length ? next : -1;
   }
 }

@@ -6,7 +6,6 @@
 
 package org.jfzr.feature;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -242,7 +241,7 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_CHANGE_BASE_STATUS) {
-      String statusId = tryReadWideStringAt(packet.body(), 12);
+      String statusId = P12WireDecoders.tryReadWideStringAt(packet.body(), 12);
       String safeId = statusId.isEmpty() ? "STR" : statusId;
       overrides.put("ChangedBaseStatusId", safeId);
       stateDao.upsertProgressionState(characterId, "base_status_id", safeId, 1);
@@ -252,9 +251,9 @@ public final class P12InventoryTransformService {
       byte[] body = packet.body();
       int tab = 0;
       if (body != null && body.length >= 10) {
-        tab = readInt(body, 6);
+        tab = P12WireDecoders.readIntAt(body, 6);
       } else if (body != null && body.length >= 4) {
-        tab = readInt(body, 0);
+        tab = P12WireDecoders.readIntAt(body, 0);
       }
       int slot = body != null && body.length >= 12 ? readI16(body, 10) : 0;
       overrides.put("TabIndex", tab);
@@ -267,7 +266,7 @@ public final class P12InventoryTransformService {
 
   private static void putOtherPlayerDetails(
       Session clientSession, Packet packet, String account, Map<String, Object> overrides) {
-    String target = tryReadLeadingWideString(packet.body());
+    String target = P12WireDecoders.tryReadWideString(packet.body());
     overrides.put("PlayerId", target.isEmpty() ? account : target);
     overrides.put("Serial", clientSession.playerSerial());
     overrides.put("ClassType", "Warrior");
@@ -280,7 +279,7 @@ public final class P12InventoryTransformService {
   private static void selectAutoPetFood(P12WaveStateDao stateDao, int characterId,
       Session clientSession, Packet packet, Map<String, Object> overrides) {
     byte[] payload = EconomyEnvelope.body(clientSession, packet, 6, 516);
-    String foodId = tryReadWideStringAt(payload, 0);
+    String foodId = P12WireDecoders.tryReadWideStringAt(payload, 0);
     if (foodId.isEmpty() || payload.length != foodId.length() * 2 + 4
         || readI16(payload, payload.length - 2) != 0 || !PetFoodSelection.select(stateDao, characterId, foodId)) {
       overrides.put("Result", 1);
@@ -310,7 +309,7 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_REQUEST_RENAME || opcode == OP_CHANGE_EQUIP_NAME) {
-      String name = tryReadWideStringAt(packet.body(), 6);
+      String name = P12WireDecoders.tryReadWideStringAt(packet.body(), 6);
       String safeName = name.isEmpty() ? account : name;
       overrides.put("AlterationName", safeName);
       overrides.put("GivenName", safeName);
@@ -347,7 +346,7 @@ public final class P12InventoryTransformService {
       return List.of();
     }
     if (body.length == 4) {
-      return List.of(new P12StockSaveBridge.SellItemRequest(-1, readInt(body, 0), 0));
+      return List.of(new P12StockSaveBridge.SellItemRequest(-1, P12WireDecoders.readIntAt(body, 0), 0));
     }
     if (body.length < 28) {
       return List.of();
@@ -381,29 +380,7 @@ public final class P12InventoryTransformService {
     return List.copyOf(requests);
   }
 
-  private static int readInt(byte[] body, int offset) {
-    return (body[offset] & 0xFF)
-        | ((body[offset + 1] & 0xFF) << 8)
-        | ((body[offset + 2] & 0xFF) << 16)
-        | ((body[offset + 3] & 0xFF) << 24);
-  }
-
   private static int readI16(byte[] body, int offset) {
     return (short) ((body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8));
-  }
-
-  private static String tryReadLeadingWideString(byte[] body) {
-    return tryReadWideStringAt(body, 0);
-  }
-
-  private static String tryReadWideStringAt(byte[] body, int offset) {
-    if (body == null || offset < 0 || offset + 4 > body.length) {
-      return "";
-    }
-    int codeUnits = (body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8);
-    if (codeUnits < 1 || offset + 2 + codeUnits * 2 > body.length) {
-      return "";
-    }
-    return new String(body, offset + 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
   }
 }

@@ -157,7 +157,7 @@ public final class P12EventSessionService {
     }
     if (opcode == OP_UPDATE_CUSTOM_CUT_MENU) {
       stateDao.putPreference(
-          characterId, "custom_cut_menu", tryReadLeadingWideString(packet.body()));
+          characterId, "custom_cut_menu", P12WireDecoders.tryReadWideString(packet.body()));
       return;
     }
     if (opcode == OP_UPDATE_CUSTOM_HUD_OFFSET || opcode == OP_UPDATE_PLAYER_OPTION) {
@@ -178,7 +178,7 @@ public final class P12EventSessionService {
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_CREATE_SECOND_PWD) {
-      String raw = tryReadLeadingWideString(packet.body());
+      String raw = P12WireDecoders.tryReadWideString(packet.body());
       stateDao.putPreference(
           characterId, "second_pwd_hash", sha256Hex("p12:" + characterId + ":" + raw));
       overrides.put("Result", 0);
@@ -195,9 +195,9 @@ public final class P12EventSessionService {
       return true;
     }
     if (opcode == OP_CHANGE_SECOND_PWD) {
-      String rawOld = tryReadLeadingWideString(packet.body());
-      int nextOff = nextWideStringOffset(packet.body(), 0);
-      String rawNew = tryReadWideStringAt(packet.body(), nextOff);
+      String rawOld = P12WireDecoders.tryReadWideString(packet.body());
+      int nextOff = P12WireDecoders.nextWideStringOffset(packet.body(), 0);
+      String rawNew = P12WireDecoders.tryReadWideStringAt(packet.body(), nextOff);
       boolean matched = verifySecondPasswordRaw(stateDao, characterId, rawOld);
       if (matched && !rawNew.isEmpty()) {
         stateDao.putPreference(
@@ -277,8 +277,8 @@ public final class P12EventSessionService {
       return true;
     }
     if (opcode == OP_EVENT_BINGO_USE) {
-      int selected = body != null && body.length >= 4 ? readIntAt(body, 0) : 7;
-      int tabIndex = body != null && body.length >= 8 ? readIntAt(body, 4) : 0;
+      int selected = body != null && body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : 7;
+      int tabIndex = body != null && body.length >= 8 ? P12WireDecoders.readIntAt(body, 4) : 0;
       int slotIndex = body != null && body.length >= 10 ? readI16At(body, 8) : 0;
       overrides.put("TabIndex", tabIndex);
       overrides.put("SlotIndex", slotIndex);
@@ -286,10 +286,10 @@ public final class P12EventSessionService {
       overrides.put("BingoStackCount", count);
       return true;
     }
-    int boardOff = nextWideStringOffset(body, 0);
+    int boardOff = P12WireDecoders.nextWideStringOffset(body, 0);
     int boardNum =
         boardOff > 0 && body != null && boardOff + 4 <= body.length
-            ? readIntAt(body, boardOff)
+            ? P12WireDecoders.readIntAt(body, boardOff)
             : Math.max(1, count);
     overrides.put("BoardNumber", boardNum);
     return true;
@@ -347,7 +347,7 @@ public final class P12EventSessionService {
 
   private static boolean verifySecondPassword(
       P12WaveStateDao stateDao, int characterId, byte[] body) {
-    return verifySecondPasswordRaw(stateDao, characterId, tryReadLeadingWideString(body));
+    return verifySecondPasswordRaw(stateDao, characterId, P12WireDecoders.tryReadWideString(body));
   }
 
   private static boolean verifySecondPasswordRaw(
@@ -371,38 +371,7 @@ public final class P12EventSessionService {
     }
   }
 
-  private static int readIntAt(byte[] body, int offset) {
-    return (body[offset] & 0xFF)
-        | ((body[offset + 1] & 0xFF) << 8)
-        | ((body[offset + 2] & 0xFF) << 16)
-        | ((body[offset + 3] & 0xFF) << 24);
-  }
-
   private static int readI16At(byte[] body, int offset) {
     return (short) ((body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8));
-  }
-
-  private static String tryReadLeadingWideString(byte[] body) {
-    return tryReadWideStringAt(body, 0);
-  }
-
-  private static String tryReadWideStringAt(byte[] body, int offset) {
-    if (body == null || offset < 0 || offset + 4 > body.length) {
-      return "";
-    }
-    int codeUnits = (body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8);
-    if (codeUnits < 1 || offset + 2 + codeUnits * 2 > body.length) {
-      return "";
-    }
-    return new String(body, offset + 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
-  }
-
-  private static int nextWideStringOffset(byte[] body, int offset) {
-    if (body == null || offset < 0 || offset + 2 > body.length) {
-      return -1;
-    }
-    int codeUnits = (body[offset] & 0xFF) | ((body[offset + 1] & 0xFF) << 8);
-    int next = offset + 2 + codeUnits * 2;
-    return codeUnits >= 1 && next <= body.length ? next : -1;
   }
 }
