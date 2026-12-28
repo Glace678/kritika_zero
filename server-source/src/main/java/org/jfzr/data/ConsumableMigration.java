@@ -23,6 +23,7 @@ import org.jfzr.data.dao.QuestRulesDao;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
+import org.w3c.dom.Node;
 
 public final class ConsumableMigration {
   private ConsumableMigration() {}
@@ -144,77 +145,87 @@ public final class ConsumableMigration {
   }
 
   private static void importConsumableKind(
-      Connection connection, Statement statement, Path path, String key) throws Exception {
-    LinkedHashMap orderedLookup = new LinkedHashMap();
-    String currentText = key.equals("ItemInfo") ? " AND UsableInfo_UseEffect IS NOT NULL" : "";
-
-    try (ResultSet currentRows =
-        statement.executeQuery(
-            "SELECT Id,src_file FROM "
-                + key
-                + " WHERE Id<>''"
-                + currentText
-                + " ORDER BY row_id")) {
-      while (currentRows.next()) {
-        orderedLookup.putIfAbsent(currentRows.getString(1), currentRows.getString(2));
+      Connection connection, Statement statement, Path directory, String kind) throws Exception {
+    boolean ordinaryItem = kind.equals("ItemInfo");
+    var sources = new LinkedHashMap<String, String>();
+    String filter = ordinaryItem ? " AND UsableInfo_UseEffect IS NOT NULL" : "";
+    try (ResultSet rows = statement.executeQuery(
+        "SELECT Id,src_file FROM " + kind + " WHERE Id<>''" + filter + " ORDER BY row_id")) {
+      while (rows.next()) {
+        sources.putIfAbsent(rows.getString(1), rows.getString(2));
       }
     }
 
-    LinkedHashSet members = new LinkedHashSet(orderedLookup.values());
-    String localText =
-        key.equals("ItemInfo") ? "consumable_item_definition" : "consumable_package_definition";
-
-    try (PreparedStatement currentStatement =
-        connection.prepareStatement("INSERT OR IGNORE INTO " + localText + " VALUES(?,?,?)")) {
-      for (String text2 : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (members)) {
-        batchConsumableSource(currentStatement, orderedLookup, path, key, text2);
+    var files = new LinkedHashSet<>(sources.values());
+    String destination = ordinaryItem ? "consumable_item_definition" : "consumable_package_definition";
+    try (PreparedStatement insert = connection.prepareStatement(
+        "INSERT OR IGNORE INTO " + destination + " VALUES(?,?,?)")) {
+      for (String file : files) {
+        batchConsumableSource(insert, sources, directory, ordinaryItem, file);
       }
-
-      currentStatement.executeBatch();
+      insert.executeBatch();
     }
   }
 
-  private static void batchConsumableSource(
-      PreparedStatement currentStatement,
-      LinkedHashMap orderedLookup,
-      Path path,
-      String key,
-      String text2)
+  private static void batchConsumableSource(PreparedStatement insert,
+      LinkedHashMap<String, String> sources, Path directory, boolean ordinaryItem, String file)
       throws Exception {
-    Path currentPath = path.resolve(text2).normalize();
-    if (!currentPath.startsWith(path)) {
-      throw new IllegalArgumentException("Item source escapes database root");
-    }
-
-    byte[] allBytes = Files.readAllBytes(currentPath);
-    boolean currentEnabled =
-        allBytes.length > 1 && (allBytes[0] & 255) == 255 && (allBytes[1] & 255) == 254;
-    String text3 =
-        new String(allBytes, currentEnabled ? StandardCharsets.UTF_16LE : StandardCharsets.UTF_8);
-    if (text3.startsWith("\ufeff")) {
-      text3 = text3.substring(1);
-    }
-
-    NodeList currentNodeList = QuestRulesDao.documentText(text3).getElementsByTagName("item");
-
-    for (int index = 0; index < currentNodeList.getLength(); index++) {
-      Element element = (Element) currentNodeList.item(index);
-      String attribute = element.getAttribute("type");
-      if (!(attribute.equals(
-          key.equals("ItemInfo") ? "Apple::ItemInfo" : "Apple::Sdb::ItemPackageInfo"))) {
+    NodeList items = sourceDocument(directory, file).getElementsByTagName("item");
+    String type = ordinaryItem ? "Apple::ItemInfo" : "Apple::Sdb::ItemPackageInfo";
+    for (int index = 0; index < items.getLength(); index++) {
+      Element item = (Element) items.item(index);
+      if (!type.equals(item.getAttribute("type"))) {
         continue;
       }
+      Element idNode = child(item, "Id");
+      String id = idNode == null ? "" : idNode.getAttribute("value");
+      if (!file.equals(sources.get(id)) || ordinaryItem && !hasUsableInfo(item)) {
+        continue;
+      }
+      insert.setString(1, id);
+      insert.setString(2, QuestRulesDao.xml(item));
+      insert.setString(3, file);
+      insert.addBatch();
+    }
+  }
 
-      QuestRulesDao.Value currentValue = QuestRulesDao.read(element);
-      String localValue = currentValue.value("Id");
-      if (text2.equals(orderedLookup.get(localValue))
-          && (!key.equals("ItemInfo") || !currentValue.child("UsableInfo").empty())) {
-        currentStatement.setString(1, localValue);
-        currentStatement.setString(2, QuestRulesDao.xml(element));
-        currentStatement.setString(3, text2);
-        currentStatement.addBatch();
+  private static Document sourceDocument(Path directory, String file) throws Exception {
+    Path source = directory.resolve(file).normalize();
+    if (!source.startsWith(directory)) {
+      throw new IllegalArgumentException("Item source escapes database root");
+    }
+    byte[] bytes = Files.readAllBytes(source);
+    boolean utf16 = bytes.length > 1 && (bytes[0] & 255) == 255 && (bytes[1] & 255) == 254;
+    String text = new String(bytes, utf16 ? StandardCharsets.UTF_16LE : StandardCharsets.UTF_8);
+    if (text.startsWith("\ufeff")) {
+      text = text.substring(1);
+    }
+    return QuestRulesDao.documentText(text);
+  }
+
+  private static Element child(Element element, String name) {
+    for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (node instanceof Element child && name.equals(child.getTagName())) {
+        return child;
       }
     }
+    return null;
+  }
+
+  private static boolean hasUsableInfo(Element item) {
+    Element info = child(item, "UsableInfo");
+    if (info == null) {
+      return false;
+    }
+    if (!info.getAttribute("value").isBlank()) {
+      return true;
+    }
+    for (Node node = info.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (node instanceof Element) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static void applyConfirmedTitleRepairs(Database inputDatabase, Connection connection)
@@ -252,13 +263,11 @@ public final class ConsumableMigration {
       findGameCharacter.setString(2, localRows.getString("character_name"));
       findGameCharacter.setLong(3, localRows.getLong("inventory_id"));
 
-      label462:
-      try (ResultSet rows2 = findGameCharacter.executeQuery()) {
-        if (rows2.next()) {
-          identifier = rows2.getLong(1);
-          break label462;
+      try (ResultSet rows = findGameCharacter.executeQuery()) {
+        if (!rows.next()) {
+          return;
         }
-        return;
+        identifier = rows.getLong(1);
       }
     }
 
@@ -272,60 +281,65 @@ public final class ConsumableMigration {
       String evidenceLine,
       String completionLine)
       throws Exception {
-    String text4;
-    try (PreparedStatement findConsumableItemDefinition =
-        connection.prepareStatement(
-            "SELECT definition_xml FROM consumable_item_definition WHERE item_id=?")) {
-      findConsumableItemDefinition.setString(1, localRows.getString("item_id"));
-
-      label438:
-      try (ResultSet rows3 = findConsumableItemDefinition.executeQuery()) {
-        if (rows3.next()) {
-          QuestRulesDao.Value value2 = QuestRulesDao.parse(rows3.getString(1)).child("UsableInfo");
-          if (value2.value("UseEffect").equals("ACTIVE_TITLE")) {
-            text4 = value2.child("Params").pairs().get("TitleId");
-            break label438;
-          }
-        }
-        return;
-      }
-    }
-
-    if (text4 == null) {
+    String title = titleForConsumable(connection, localRows.getString("item_id"));
+    if (title == null || !titleExists(connection, title)) {
       return;
     }
-    try (PreparedStatement findQuestTitleDefinition =
-        connection.prepareStatement("SELECT 1 FROM quest_title_definition WHERE title_id=?")) {
-      findQuestTitleDefinition.setString(1, text4);
+    grantRecoveredTitle(connection, localRows.getString("repair_id"), identifier, title);
+    recordTitleRecovery(connection, localRows.getString("repair_id"), identifier, title,
+        evidenceLine, completionLine);
+  }
 
-      label412:
-      try (ResultSet rows4 = findQuestTitleDefinition.executeQuery()) {
-        if (rows4.next()) {
-          break label412;
+  private static String titleForConsumable(Connection connection, String item) throws Exception {
+    try (PreparedStatement query = connection.prepareStatement(
+        "SELECT definition_xml FROM consumable_item_definition WHERE item_id=?")) {
+      query.setString(1, item);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return null;
         }
-        return;
+        QuestRulesDao.Value usable = QuestRulesDao.parse(rows.getString(1)).child("UsableInfo");
+        return usable.value("UseEffect").equals("ACTIVE_TITLE")
+            ? usable.child("Params").pairs().get("TitleId") : null;
       }
     }
+  }
 
+  private static boolean titleExists(Connection connection, String title) throws Exception {
+    try (PreparedStatement query = connection.prepareStatement(
+        "SELECT 1 FROM quest_title_definition WHERE title_id=?")) {
+      query.setString(1, title);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static void grantRecoveredTitle(Connection connection, String repair,
+      long identifier, String title) throws Exception {
     try (PreparedStatement insertCharacterQuestTitle =
         connection.prepareStatement(
             "INSERT OR IGNORE INTO"
                 + " character_quest_title(character_id,title_id,source_quest)"
                 + " VALUES(?,?,?)")) {
       insertCharacterQuestTitle.setLong(1, identifier);
-      insertCharacterQuestTitle.setString(2, text4);
-      insertCharacterQuestTitle.setString(3, "repair:" + localRows.getString("repair_id"));
+      insertCharacterQuestTitle.setString(2, title);
+      insertCharacterQuestTitle.setString(3, "repair:" + repair);
       insertCharacterQuestTitle.executeUpdate();
     }
 
+  }
+
+  private static void recordTitleRecovery(Connection connection, String repair,
+      long identifier, String title, String evidenceLine, String completionLine) throws Exception {
     try (PreparedStatement insertConsumableRepairEvent =
         connection.prepareStatement(
             "INSERT INTO"
                 + " consumable_repair_event(repair_id,character_id,title_id,evidence_sha256)"
                 + " VALUES(?,?,?,?)")) {
-      insertConsumableRepairEvent.setString(1, localRows.getString("repair_id"));
+      insertConsumableRepairEvent.setString(1, repair);
       insertConsumableRepairEvent.setLong(2, identifier);
-      insertConsumableRepairEvent.setString(3, text4);
+      insertConsumableRepairEvent.setString(3, title);
       insertConsumableRepairEvent.setString(
           4,
           HexFormat.of()
