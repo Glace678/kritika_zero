@@ -14,6 +14,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.sql.SQLException;
+import java.util.LinkedHashSet;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
@@ -59,7 +61,7 @@ public final class QuestAuxiliaryMigration {
 
         connection.commit();
       } catch (Exception failure) {
-        connection.rollback();
+        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception currentFailure) {
@@ -79,6 +81,7 @@ public final class QuestAuxiliaryMigration {
     }
 
     NodeList nodeList = QuestRulesDao.documentText(currentText).getElementsByTagName("item");
+    var expected = new LinkedHashSet<String>();
 
     try (PreparedStatement insertQuestTitleDefinition =
         connection.prepareStatement(
@@ -87,7 +90,9 @@ public final class QuestAuxiliaryMigration {
       for (int index = 0; index < nodeList.getLength(); index++) {
         Element element = (Element) nodeList.item(index);
         if (element.getAttribute("type").equals("Apple::Sdb::TitleInfo")) {
-          insertQuestTitleDefinition.setString(1, QuestRulesDao.read(element).value("Id"));
+          String id = QuestRulesDao.read(element).value("Id");
+          expected.add(id);
+          insertQuestTitleDefinition.setString(1, id);
           insertQuestTitleDefinition.setString(2, QuestRulesDao.xml(element));
           insertQuestTitleDefinition.addBatch();
         }
@@ -96,8 +101,15 @@ public final class QuestAuxiliaryMigration {
       insertQuestTitleDefinition.executeBatch();
     }
 
-    statement.execute(
-        "INSERT INTO gameplay_import_state VALUES('quest-title-v1','Complete CN title"
-            + " definition trees for quest rewards')");
+    try (var rows = statement.executeQuery("SELECT title_id FROM quest_title_definition")) {
+      while (rows.next()) {
+        expected.remove(rows.getString(1));
+      }
+    }
+    if (!expected.isEmpty()) {
+      throw new SQLException("Title definition import incomplete: " + expected.size());
+    }
+    QuestCatalogMigration.mark(connection, "quest-title-v1",
+        "Complete CN title definition trees for quest rewards");
   }
 }

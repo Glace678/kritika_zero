@@ -38,6 +38,10 @@ public final class QuestRawXmlImportRegression {
   private QuestRawXmlImportRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 4 && args[0].equals("--title-fault")) {
+      titleFault(Path.of(args[1]).toRealPath(), Path.of(args[2]), args[3]);
+      return;
+    }
     check(args.length == CASES.size() + 3, "Expected exactly twelve static XML sources");
     Path root = Path.of(args[0]).toRealPath();
     Path work = Path.of(args[1]).toRealPath();
@@ -184,6 +188,81 @@ public final class QuestRawXmlImportRegression {
         check(rows.next() && rows.getLong(1) == rows.getLong(2), "Wrong source rows");
         return rows.getLong(1);
       }
+    }
+  }
+
+  private static void titleFault(Path resource, Path scratch, String fault) throws Exception {
+    check(!Files.exists(scratch) && !scratch.toAbsolutePath().startsWith(resource),
+        "fresh separate title fixture");
+    Files.createDirectories(scratch);
+    var expected = titleIds(resource);
+    check(expected.size() > 1, "original title definitions unavailable");
+    var ids = expected.iterator();
+    String local = ids.next(), rejected = ids.next();
+    try (var db = new Database(scratch.resolve("owned-title.sqlite").toString());
+        var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE gameplay_import_state(source TEXT PRIMARY KEY,stamp TEXT)");
+      sql.execute("CREATE TABLE quest_title_definition(title_id TEXT PRIMARY KEY,definition_xml TEXT,source TEXT)");
+      try (var insert = connection.prepareStatement("INSERT INTO quest_title_definition VALUES(?,'administrator','local')")) {
+        insert.setString(1, local);
+        insert.executeUpdate();
+      }
+      String trigger = switch (fault) {
+        case "title-ignore" -> "INSERT ON quest_title_definition WHEN NEW.title_id='"
+            + rejected.replace("'", "''") + "'";
+        case "marker-ignore" -> "INSERT ON gameplay_import_state WHEN NEW.source='quest-title-v1'";
+        default -> throw new IllegalArgumentException(fault);
+      };
+      sql.execute("CREATE TRIGGER ignored_title BEFORE " + trigger + " BEGIN SELECT RAISE(IGNORE); END");
+      try {
+        org.jfzr.data.QuestAuxiliaryMigration.apply(db, resource.toString());
+        throw new AssertionError("false successful title catalog " + fault + " rows=" + titleCount(sql));
+      } catch (IllegalStateException expectedFailure) {
+        check(expectedFailure.getCause() instanceof java.sql.SQLException, expectedFailure.toString());
+      }
+      check(titleCount(sql) == 1 && rowCount(sql, "SELECT count(*) FROM gameplay_import_state") == 0,
+          "title migration partial commit");
+      sql.execute("DROP TRIGGER ignored_title");
+      org.jfzr.data.QuestAuxiliaryMigration.apply(db, resource.toString());
+      org.jfzr.data.QuestAuxiliaryMigration.apply(db, resource.toString());
+      check(titleCount(sql) == expected.size(), "missing original definitions after retry");
+      check(rowCount(sql, "SELECT count(*) FROM gameplay_import_state WHERE source='quest-title-v1'") == 1,
+          "title marker should survive replay once");
+      check(rowCount(sql, "SELECT count(*) FROM quest_title_definition WHERE definition_xml='administrator'") == 1,
+          "local title override changed");
+      System.out.println("PASS actual title catalog " + expected.size()
+          + " rows with write rollback, exact retry and replay");
+    }
+  }
+
+  private static java.util.Set<String> titleIds(Path resource) throws Exception {
+    byte[] data = Files.readAllBytes(resource.resolve("Common/Database/Title/TitleInfo_CN.xml"));
+    boolean wide = data.length > 1 && (data[0] & 255) == 255 && (data[1] & 255) == 254;
+    String text = new String(data, wide ? StandardCharsets.UTF_16LE : StandardCharsets.UTF_8);
+    if (text.startsWith("\ufeff")) {
+      text = text.substring(1);
+    }
+    var nodes = org.jfzr.data.dao.QuestRulesDao.documentText(text).getElementsByTagName("item");
+    var ids = new java.util.LinkedHashSet<String>();
+    for (int index = 0; index < nodes.getLength(); index++) {
+      var item = (org.w3c.dom.Element) nodes.item(index);
+      if (item.getAttribute("type").equals("Apple::Sdb::TitleInfo")) {
+        ids.add(org.jfzr.data.dao.QuestRulesDao.read(item).value("Id"));
+      }
+    }
+    return ids;
+  }
+
+  private static long titleCount(java.sql.Statement sql) throws Exception {
+    return rowCount(sql, "SELECT count(*) FROM quest_title_definition");
+  }
+
+  private static long rowCount(java.sql.Statement sql, String query) throws Exception {
+    try (var row = sql.executeQuery(query)) {
+      if (!row.next()) {
+        throw new AssertionError("missing fixture row");
+      }
+      return row.getLong(1);
     }
   }
 
