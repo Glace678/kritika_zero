@@ -12,7 +12,7 @@ from struct import Struct
 
 from zenith_camera_witness_verify import cold_product, normalized
 from zenith_cold_audit import same
-from zenith_cold_book import authentic
+from zenith_cold_book import challenge_payload
 from zenith_cold_contact import COLD_FILES, window
 from zenith_cold_inputs import digest, original, require
 
@@ -55,9 +55,7 @@ CLIENT_FILES = (
 
 
 def challenge_for(context):
-    return normalized({"purpose": "zenith-gv120-decision-clip-v1", "source": context.source,
-                       "cold": context.proof[COLD_FILES[0]],
-                       "contract": authentic(context.read(INDEX))[CODE]["sha256"]})
+    return normalized(challenge_payload(context, INDEX, CODE, COLD_FILES[0], "zenith-gv120-decision-clip-v1"))
 
 
 def model(roots):

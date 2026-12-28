@@ -10,7 +10,7 @@ import struct
 
 from zenith_camera_witness_verify import cold_product, normalized
 from zenith_cold_audit import same
-from zenith_cold_book import authentic
+from zenith_cold_book import challenge_payload
 from zenith_cold_contact import COLD_FILES as NATIVE_FILES, window
 from zenith_cold_inputs import original, require
 
@@ -36,9 +36,7 @@ CLIENT_FILES = ("engine_physics_next/zenith_arena.cpp", "tools/zenith_physics.py
 
 
 def challenge_for(context):
-    return normalized({"purpose": "zenith-gv56-local-window-v1", "source": context.source,
-                       "cold": context.proof[NATIVE_FILES[0]],
-                       "contract": authentic(context.read(INDEX))[CODE]["sha256"]})
+    return normalized(challenge_payload(context, INDEX, CODE, NATIVE_FILES[0], "zenith-gv56-local-window-v1"))
 
 
 def tape(seat, name, end, rtt):
