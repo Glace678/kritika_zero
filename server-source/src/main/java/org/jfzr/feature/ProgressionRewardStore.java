@@ -111,9 +111,8 @@ final class ProgressionRewardStore {
             : new String[] {"1", "BRONZE", "1"};
       }
     } catch (Exception currentFailure) {
-      FeatureDb.log.warn(
-          "[feature] \u8bfb\u53d6 VIP \u89c4\u5219\u5931\u8d25: {}", currentFailure.getMessage());
-      return new String[] {"1", "BRONZE", "1"};
+      throw new IllegalStateException(
+          "Cannot read VIP rule for point=" + vipRuleForId, currentFailure);
     }
   }
 
