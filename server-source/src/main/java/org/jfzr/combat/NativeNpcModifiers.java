@@ -8,8 +8,6 @@ package org.jfzr.combat;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import javax.xml.XMLConstants;
-import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.*;
 
 /**
@@ -70,12 +68,8 @@ final class NativeNpcModifiers {
 
   private static Map<String, Map<String, Double>> read(Source source) {
     try {
-      var factory = DocumentBuilderFactory.newInstance();
-      factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-      factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-      factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
       NodeList nodes =
-          factory.newDocumentBuilder().parse(source.file().toFile()).getElementsByTagName("item");
+          CombatXml.load(source.file()).getOwnerDocument().getElementsByTagName("item");
       Map<String, Map<String, Double>> result = new HashMap<>();
       for (int i = 0; i < nodes.getLength(); i++) {
         Element row = (Element) nodes.item(i);
@@ -83,18 +77,15 @@ final class NativeNpcModifiers {
           continue;
         }
 
-        Element id = direct(row, "Id"), rates = direct(row, source.kind.map);
+        Element id = CombatXml.child(row, "Id"), rates = CombatXml.child(row, source.kind.map);
         if (id == null || rates == null) {
           continue;
         }
 
         Map<String, Double> factors = new HashMap<>();
-        for (Node child = rates.getFirstChild(); child != null; child = child.getNextSibling()) {
-          if (!(child instanceof Element item) || !"item".equals(item.getTagName())) {
-            continue;
-          }
-
-          Element currentElement = direct(item, "key"), localElement = direct(item, "value");
+        for (Element item : CombatXml.children(rates, "item")) {
+          Element currentElement = CombatXml.child(item, "key"),
+              localElement = CombatXml.child(item, "value");
           if (currentElement == null || !KEYS.contains(currentElement.getAttribute("value"))) {
             continue;
           }
@@ -120,15 +111,5 @@ final class NativeNpcModifiers {
       throw new IllegalStateException(
           "Invalid " + source.kind + " definition: " + source.file.getFileName(), failure);
     }
-  }
-
-  private static Element direct(Element parent, String name) {
-    for (Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
-      if (node instanceof Element currentElement && name.equals(currentElement.getTagName())) {
-        return currentElement;
-      }
-    }
-
-    return null;
   }
 }
