@@ -109,8 +109,7 @@ final class InventoryBagStore {
         return rows.next() ? rows.getString(1) : null;
       }
     } catch (java.sql.SQLException failure) {
-      FeatureDb.log.warn("Cannot read inventory tab for item row {}", itemRow, failure);
-      return null;
+      throw new IllegalStateException("Cannot read inventory tab for item row " + itemRow, failure);
     }
   }
 
@@ -153,8 +152,7 @@ final class InventoryBagStore {
         return rows.next() ? Math.max(1, rows.getInt(1)) : 1;
       }
     } catch (java.sql.SQLException failure) {
-      FeatureDb.log.warn("Cannot read preview stack cap for item row {}; using one", itemRow, failure);
-      return 1;
+      throw new IllegalStateException("Cannot read preview stack cap for item row " + itemRow, failure);
     }
   }
 
