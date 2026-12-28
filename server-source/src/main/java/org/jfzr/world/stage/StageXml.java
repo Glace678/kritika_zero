@@ -79,6 +79,21 @@ final class StageXml {
   // A SAX character stream cannot notice a declaration that contradicts its physical UTF-32 order.
   // Read START_DOCUMENT only; the normal stage parser still validates the complete original stream.
   private static void checkUtf32Declaration(byte[] data, Encoding encoding) throws Exception {
+    String declared = readUtf32Declaration(data, encoding);
+    int prefix = encoding.prefix();
+    if (declared == null) {
+      if (prefix == 0) {
+        throw new SAXException("Unmarked UTF-32 stage XML needs an endian-qualified declaration");
+      }
+      return;
+    }
+    boolean genericWithBom = prefix > 0 && declared.equalsIgnoreCase("UTF-32");
+    if (!genericWithBom && !declared.equalsIgnoreCase(encoding.charset().name())) {
+      throw new SAXException("Stage XML declaration " + declared + " conflicts with " + encoding.charset());
+    }
+  }
+
+  private static String readUtf32Declaration(byte[] data, Encoding encoding) throws Exception {
     var factory = XMLInputFactory.newDefaultFactory();
     factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
     factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
@@ -87,17 +102,7 @@ final class StageXml {
     try (var text = new InputStreamReader(bytes, encoding.charset().newDecoder())) {
       var header = factory.createXMLStreamReader(text);
       try {
-        String declared = header.getCharacterEncodingScheme();
-        if (declared == null) {
-          if (prefix == 0) {
-            throw new SAXException("Unmarked UTF-32 stage XML needs an endian-qualified declaration");
-          }
-          return;
-        }
-        boolean genericWithBom = prefix > 0 && declared.equalsIgnoreCase("UTF-32");
-        if (!genericWithBom && !declared.equalsIgnoreCase(encoding.charset().name())) {
-          throw new SAXException("Stage XML declaration " + declared + " conflicts with " + encoding.charset());
-        }
+        return header.getCharacterEncodingScheme();
       } finally {
         header.close();
       }
