@@ -259,7 +259,7 @@ public final class ToughnessEngine {
     currentTarget.resetNanos = (long) (seconds * 1e9);
     currentTarget.immunity = (long) (immunity * 1e9);
     targets.put(serial, currentTarget);
-    mark(currentTarget, now);
+    mark(currentTarget);
   }
 
   /** Explicit fixture API avoids writing the real database or requiring game assets. */
@@ -366,20 +366,14 @@ public final class ToughnessEngine {
       currentTarget.broken = true;
       currentTarget.breakUntil = Math.addExact(now, currentTarget.resetNanos);
     }
-    mark(currentTarget, now);
+    mark(currentTarget);
     return true;
   }
-
 
   public synchronized void advance(long now) {
     for (Target currentTarget : targets.values()) {
       if (currentTarget.broken && now >= currentTarget.breakUntil) {
-        long restoredAt = currentTarget.breakUntil;
-        currentTarget.current = currentTarget.maximum;
-        currentTarget.broken = false;
-        currentTarget.breakUntil = 0;
-        currentTarget.immuneUntil = Math.addExact(restoredAt, currentTarget.immunity);
-        mark(currentTarget, now);
+        restore(currentTarget, currentTarget.breakUntil);
       }
     }
   }
@@ -390,11 +384,7 @@ public final class ToughnessEngine {
       return;
     }
 
-    currentTarget.current = currentTarget.maximum;
-    currentTarget.broken = false;
-    currentTarget.breakUntil = 0;
-    currentTarget.immuneUntil = Math.addExact(now, currentTarget.immunity);
-    mark(currentTarget, now);
+    restore(currentTarget, now);
   }
 
   public synchronized void remove(int serial) {
@@ -422,7 +412,15 @@ public final class ToughnessEngine {
         inputTarget.nativeGauge);
   }
 
-  private void mark(Target inputTarget, long now) {
+  private void restore(Target target, long immunityBase) {
+    target.current = target.maximum;
+    target.broken = false;
+    target.breakUntil = 0;
+    target.immuneUntil = Math.addExact(immunityBase, target.immunity);
+    mark(target);
+  }
+
+  private void mark(Target inputTarget) {
     dirty.put(inputTarget.serial, sample(inputTarget));
   }
 }
