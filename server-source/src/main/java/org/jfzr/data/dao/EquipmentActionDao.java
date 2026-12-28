@@ -264,15 +264,7 @@ public final class EquipmentActionDao {
         }
 
         FeatureDb.InvRow currentInvRow =
-            new FeatureDb.InvRow(
-                rows.getLong(1),
-                inputBagIndex,
-                bagIndex,
-                rows.getLong(2),
-                rows.getString(3),
-                rows.getInt(4),
-                false,
-                rows.getString(5));
+            FeatureDb.InvRow.fromBagResultSet(rows, bagIndex, inputBagIndex);
         if (rows.next()) {
           throw new IllegalStateException("Duplicate bag slot");
         }

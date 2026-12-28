@@ -180,16 +180,7 @@ public final class ConsumableUseDao {
           return reject(statement, "NO_USABLE_ITEM");
         }
 
-        invRow =
-            new FeatureDb.InvRow(
-                rows.getLong(1),
-                inputUseIndex,
-                useIndex,
-                rows.getLong(2),
-                rows.getString(3),
-                rows.getInt(4),
-                false,
-                rows.getString(5));
+        invRow = FeatureDb.InvRow.fromBagResultSet(rows, useIndex, inputUseIndex);
         text = rows.getString(6);
         if (rows.next()) {
           throw new IllegalStateException("Duplicate inventory slot");
