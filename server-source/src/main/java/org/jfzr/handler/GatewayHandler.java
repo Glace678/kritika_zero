@@ -121,7 +121,7 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
       }
       String remoteIp = extractRemoteIp(clientSession);
       var activeBan =
-          org.jfzr.fairplay.FairPlayBanStore.activeBan(this.ctx.database(), account, accountId, remoteIp);
+          org.jfzr.fairplay.FairPlayBanStore.activeBan(this.ctx.database(), account, 0L, remoteIp);
       if (activeBan != null) {
         log.warn(
             "[FairPlay] rejected suspended login account={} ip={} banId={} reason={}",

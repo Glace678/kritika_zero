@@ -113,6 +113,7 @@ public final class LiveGmAndBanRegression {
         verifyMuteAndBroadcast(db, adminClient, base, aCookie, csrf);
         verifyTemporaryBanLifecycle(db, adminClient, base, aCookie, csrf);
         verifyAutomaticSuspension(db, sessions);
+        verifyBanDimensionsNormalizationAndFailClosed(dir);
         verifySaveBackup(adminClient, base, aCookie, csrf);
         verifyHealthAndAudit(db, adminClient, base, aCookie);
       }
@@ -461,6 +462,110 @@ public final class LiveGmAndBanRegression {
     ok(
         FairPlayBanStore.isBanned(db, "player2", 20, "10.0.0.5"),
         "auto-suspended player2 blocked at login");
+  }
+
+  private static void verifyBanDimensionsNormalizationAndFailClosed(Path dir) throws Exception {
+    Path isolatedDbFile = dir.resolve("fairplay-ban-isolation.db");
+    Database isolatedDb = new Database(isolatedDbFile.toString());
+    try {
+      // Empty DB read path must return null and must not trigger DDL table creation
+      ok(
+          FairPlayBanStore.activeBan(isolatedDb, "player1", 0L, "") == null,
+          "empty db activeBan returns null");
+      try (var conn = isolatedDb.open()) {
+        ok(
+            AdminSupport.scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_fairplay_bans'")
+                == 0,
+            "activeBan read path does not create p9_fairplay_bans");
+      }
+
+      // Case 1: CHARACTER=42 dimension isolation between gateway login (0L) and role selection (42L)
+      try (var conn = isolatedDb.open()) {
+        long charBanId =
+            FairPlayBanStore.ban(conn, "CHARACTER", "42", 3600, "char_violation", "gm");
+        ok(charBanId > 0, "character ban persisted");
+      }
+      ok(
+          FairPlayBanStore.activeBan(isolatedDb, "player1", 0L, "") == null,
+          "gateway login for owner account does not hit character ban");
+      ok(
+          FairPlayBanStore.activeBan(isolatedDb, "acctA", 0L, "") == null,
+          "gateway login acctA with 0L not blocked by character ban");
+      ok(
+          FairPlayBanStore.activeBan(isolatedDb, "player2", 0L, "") == null,
+          "innocent accountId=42 gateway login not falsely blocked");
+      Map<String, Object> charHit = FairPlayBanStore.activeBan(isolatedDb, "player1", 42L, "");
+      ok(
+          charHit != null
+              && "CHARACTER".equals(charHit.get("target_type"))
+              && "42".equals(charHit.get("target_value")),
+          "role selection hits CHARACTER=42 ban");
+      ok(
+          FairPlayBanStore.activeBan(isolatedDb, "acctB", 42L, "") != null,
+          "role selection acctB with characterId=42 hits ban");
+      ok(
+          FairPlayBanStore.activeBan(isolatedDb, "player1", 43L, "") == null,
+          "other character on same account not blocked");
+
+      // Case 2: ACCOUNT case normalization & legacy mixed-case compatibility
+      try (var conn = isolatedDb.open()) {
+        long accBan1 = FairPlayBanStore.ban(conn, "ACCOUNT", "Player1", 3600, "case_ban", "gm");
+        ok(accBan1 > 0, "account ban Player1 persisted");
+        var stored =
+            AdminSupport.rows(
+                conn, "SELECT target_value FROM p9_fairplay_bans WHERE id=?", accBan1);
+        ok(
+            !stored.isEmpty() && "player1".equals(stored.getFirst().get("target_value")),
+            "ACCOUNT ban target_value normalized to lowercase");
+        long accBan2 = FairPlayBanStore.ban(conn, "ACCOUNT", "hero01", 3600, "case_ban2", "gm");
+        ok(accBan2 > 0, "account ban hero01 persisted");
+        // Direct-insert legacy mixed-case row
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active)"
+                + " VALUES(?,0,'ACCOUNT','LegacyHero02','legacy_ban','gm',1)",
+            AdminSupport.now());
+      }
+      ok(FairPlayBanStore.isBanned(isolatedDb, "player1", 0L, ""), "lowercase player1 banned");
+      ok(FairPlayBanStore.isBanned(isolatedDb, "PLAYER1", 0L, ""), "uppercase PLAYER1 banned");
+      ok(FairPlayBanStore.isBanned(isolatedDb, "Player1", 0L, ""), "mixed-case Player1 banned");
+      ok(FairPlayBanStore.isBanned(isolatedDb, "Hero01", 0L, ""), "Hero01 matches hero01 ban");
+      ok(
+          FairPlayBanStore.isBanned(isolatedDb, "legacyhero02", 0L, "")
+              && FairPlayBanStore.isBanned(isolatedDb, "LEGACYHERO02", 0L, "")
+              && FairPlayBanStore.isBanned(isolatedDb, "LegacyHero02", 0L, ""),
+          "legacy mixed-case account row matched case-insensitively");
+    } finally {
+      isolatedDb.close();
+    }
+
+    // Case 3: Closed Database triggers Fail-Closed by default and Fail-Open only when explicitly disabled
+    Map<String, Object> failClosedHit = FairPlayBanStore.activeBan(isolatedDb, "player1", 0L, "");
+    ok(
+        failClosedHit != null
+            && Long.valueOf(-1L).equals(failClosedHit.get("id"))
+            && "fairplay_store_unavailable".equals(failClosedHit.get("reason")),
+        "closed db triggers Fail-Closed block by default");
+    ok(FairPlayBanStore.isBanned(isolatedDb, "player1", 0L, ""), "isBanned true on closed db");
+
+    String prevProp = System.getProperty("jfzr.p9.banCheckFailClosed");
+    try {
+      System.setProperty("jfzr.p9.banCheckFailClosed", "false");
+      ok(
+          FairPlayBanStore.activeBan(isolatedDb, "player1", 0L, "") == null,
+          "explicit banCheckFailClosed=false degrades to null");
+      ok(
+          !FairPlayBanStore.isBanned(isolatedDb, "player1", 0L, ""),
+          "isBanned false when banCheckFailClosed=false");
+    } finally {
+      if (prevProp == null) {
+        System.clearProperty("jfzr.p9.banCheckFailClosed");
+      } else {
+        System.setProperty("jfzr.p9.banCheckFailClosed", prevProp);
+      }
+    }
   }
 
   private static void verifySaveBackup(

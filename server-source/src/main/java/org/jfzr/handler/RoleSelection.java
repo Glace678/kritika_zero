@@ -4,10 +4,12 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterProgressDao;
+import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.FeatureConfig;
 import org.jfzr.feature.GoldSender;
@@ -146,6 +148,9 @@ final class RoleSelection {
           clientSession.account());
       return;
     }
+    if (rejectSuspendedCharacter(game, clientSession, currentCharacter)) {
+      return;
+    }
 
     clientSession.selectCharacter(currentCharacter);
     long observedOwner = currentCharacter.accountId();
@@ -168,6 +173,38 @@ final class RoleSelection {
         });
 
     sendSelectedRoleBurst(game, clientSession, observedOwner);
+  }
+
+  private static boolean rejectSuspendedCharacter(
+      GameHandler game, Session clientSession, CharacterDao.Character currentCharacter) {
+    String remoteIp = extractRemoteIp(clientSession);
+    Map<String, Object> activeBan =
+        FairPlayBanStore.activeBan(
+            game.ctx.database(), clientSession.account(), currentCharacter.id(), remoteIp);
+    if (activeBan == null) {
+      return false;
+    }
+    log.warn(
+        "[FairPlay] rejected suspended character selection account={} characterId={} banId={} reason={}",
+        clientSession.account(),
+        currentCharacter.id(),
+        activeBan.get("id"),
+        activeBan.get("reason"));
+    if (clientSession.channel() != null) {
+      clientSession.channel().close();
+    }
+    return true;
+  }
+
+  private static String extractRemoteIp(Session clientSession) {
+    if (clientSession == null || clientSession.channel() == null) {
+      return "";
+    }
+    if (clientSession.channel().remoteAddress() instanceof InetSocketAddress isa
+        && isa.getAddress() != null) {
+      return isa.getAddress().getHostAddress();
+    }
+    return "";
   }
 
   private static void sendSelectedRoleBurst(
