@@ -63,7 +63,7 @@ public final class Phase18QuestDaoParity {
     sql.execute("CREATE TRIGGER refuse_delete BEFORE DELETE ON character_quest_objective "
         + "WHEN old.character_id=7 BEGIN SELECT RAISE(ABORT,'phase18-test-rollback'); END");
     try {
-      quests.giveUp(7,"TEST");
+      quests.giveUp(7, "TEST");
       throw new AssertionError("failure was not returned");
     } catch (IllegalStateException expected) {
       Throwable cause = expected;
@@ -72,11 +72,11 @@ public final class Phase18QuestDaoParity {
       }
       need(cause.getMessage().contains("phase18-test-rollback"), "unexpected failure: " + cause);
     }
-    need(quests.stateOf(7,"TEST").equals("ACCEPTED"), "failed delete rolled back state");
+    need(quests.stateOf(7, "TEST").equals("ACCEPTED"), "failed delete rolled back state");
     need(quests.noticeList(7).equals(List.of("TEST")), "failed delete rolled back notice");
     sql.execute("DROP TRIGGER refuse_delete");
-    need(quests.giveUp(7,"TEST") && !quests.giveUp(7,"TEST"), "only first give-up may change state");
-    need(quests.stateOf(8,"TEST").equals("ACCEPTED"), "other role isolation");
+    need(quests.giveUp(7, "TEST") && !quests.giveUp(7, "TEST"), "only first give-up may change state");
+    need(quests.stateOf(8, "TEST").equals("ACCEPTED"), "other role isolation");
     try (var rows = sql.executeQuery("SELECT character_id FROM character_quest_objective ORDER BY 1")) {
       need(rows.next() && rows.getLong(1)==8 && !rows.next(), "only target owner's objective removed");
     }
@@ -94,12 +94,68 @@ public final class Phase18QuestDaoParity {
     need(quests.completedHistory(8).isEmpty(), "private owner history");
   }
 
+  private static void ignoredAbandon(Path file, String mode) throws Exception {
+    try (var db = new Database(file.toString());
+        var connection = db.open();
+        var sql = connection.createStatement()) {
+      schema(sql);
+      var quests = new QuestDao(db);
+      registered(quests);
+      sql.execute("CREATE TABLE character_quest_counter(character_id INTEGER,quest_id TEXT)");
+      sql.execute("INSERT INTO character_quest_objective VALUES(7,'TEST'),(8,'TEST')");
+      sql.execute("INSERT INTO character_quest_counter VALUES(7,'TEST'),(8,'TEST')");
+      String table = mode.equals("runtime-counter-ignore") ? "character_quest_counter"
+          : "character_quest_objective";
+      boolean legacy = mode.equals("legacy-objective-ignore");
+      var runtime = new QuestRuntimeDao(db);
+      sql.execute("CREATE TRIGGER ignored_abandon BEFORE DELETE ON " + table
+          + " WHEN OLD.character_id=7 BEGIN SELECT RAISE(IGNORE); END");
+      try {
+        giveUp(quests, runtime, legacy);
+        throw new AssertionError("false successful quest abandonment " + mode
+            + " state=" + quests.stateOf(7, "TEST"));
+      } catch (IllegalStateException expected) {
+        need(expected.getCause() instanceof java.sql.SQLException, expected.toString());
+      }
+      need(quests.stateOf(7, "TEST").equals("ACCEPTED") && quests.noticeList(7).equals(List.of("TEST")),
+          "state and notice must roll back");
+      need(count(sql, "character_quest_objective", 7) == 1 && count(sql, "character_quest_counter", 7) == 1,
+          "one or both progress tables lost their prior values");
+      sql.execute("DROP TRIGGER ignored_abandon");
+      need(giveUp(quests, runtime, legacy) && !giveUp(quests, runtime, legacy), "ordinary retry exactly once");
+      need(count(sql, "character_quest_objective", 7) == 0
+          && count(sql, "character_quest_counter", 7) == (legacy ? 1 : 0),
+          "abandon cleanup did not preserve the normal path scope");
+      need(count(sql, "character_quest_objective", 8) == 1 && count(sql, "character_quest_counter", 8) == 1,
+          "another role was altered");
+      need(quests.stateOf(8, "TEST").equals("ACCEPTED"), "another role state changed");
+      System.out.println("PASS ordinary abandoned quest rollback and retry " + mode);
+    }
+  }
+
+  private static boolean giveUp(QuestDao quests, QuestRuntimeDao runtime, boolean legacy) {
+    return legacy ? quests.giveUp(7, "TEST") : runtime.giveUp(7, "TEST");
+  }
+
+  private static long count(Statement sql, String table, int character) throws Exception {
+    try (var row = sql.executeQuery("SELECT count(*) FROM " + table + " WHERE character_id=" + character)) {
+      need(row.next(), "missing count");
+      return row.getLong(1);
+    }
+  }
+
   public static void main(String[] argv) throws Exception {
-    need(argv.length == 1, "one new temporary file");
-    Path file = Path.of(argv[0]).toAbsolutePath().normalize();
+    boolean fault = argv.length == 3 && argv[0].equals("--giveup-fault");
+    need(argv.length == 1 || fault, "one new temporary file");
+    Path file = Path.of(argv[fault ? 1 : 0]).toAbsolutePath().normalize();
     need(Files.notExists(file) && file.getParent().getFileName().toString().startsWith("phase18-quest-"),
         "only a new file in a dedicated test directory");
-    try (var db = new Database(file.toString()); var connection = db.open();
+    if (fault) {
+      ignoredAbandon(file, argv[2]);
+      return;
+    }
+    try (var db = new Database(file.toString());
+        var connection = db.open();
         var sql = connection.createStatement()) {
       schema(sql);
       var quests = new QuestDao(db);

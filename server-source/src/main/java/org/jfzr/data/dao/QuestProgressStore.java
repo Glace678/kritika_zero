@@ -98,36 +98,25 @@ final class QuestProgressStore {
     return enabled;
   }
 
-  static boolean giveUp(QuestDao owner, long giveUpId, String giveUpKey) {
-    boolean enabled;
-    try (Connection connection = owner.db.open();
-        WriteTxn tx = new WriteTxn(connection);
-        PreparedStatement updateCharacterQuest =
-            connection.prepareStatement(
-                "UPDATE character_quest SET state=?, on_notice=0, notice_order=NULL,"
-                    + " updated_at=CURRENT_TIMESTAMP WHERE character_id=? AND quest_id=? AND"
-                    + " state IN ('ACCEPTED','COMPLETABLE')"); ) {
-      updateCharacterQuest.setString(1, "AVAILABLE");
-      updateCharacterQuest.setLong(2, giveUpId);
-      updateCharacterQuest.setString(3, giveUpKey);
-      boolean currentEnabled = updateCharacterQuest.executeUpdate() > 0;
-      if (currentEnabled) {
-        try (PreparedStatement deleteCharacterQuestObjective =
-            connection.prepareStatement(
-                "DELETE FROM character_quest_objective WHERE character_id=? AND quest_id=?")) {
-          deleteCharacterQuestObjective.setLong(1, giveUpId);
-          deleteCharacterQuestObjective.setString(2, giveUpKey);
-          deleteCharacterQuestObjective.executeUpdate();
-        }
+  static boolean giveUp(QuestDao owner, long character, String quest) {
+    String sql = "UPDATE character_quest SET state='AVAILABLE',on_notice=0,notice_order=NULL,"
+        + " updated_at=CURRENT_TIMESTAMP WHERE character_id=? AND quest_id=?"
+        + " AND state IN ('ACCEPTED','COMPLETABLE')";
+    try (var connection = owner.db.open();
+        var tx = new WriteTxn(connection);
+        var update = connection.prepareStatement(sql)) {
+      update.setLong(1, character);
+      update.setString(2, quest);
+      boolean changed = update.executeUpdate() > 0;
+      if (changed) {
+        clearAbandonedRows(connection, "character_quest_objective", character, quest);
       }
-
-      enabled = currentEnabled;
       tx.commit();
+      return changed;
     } catch (Exception failure) {
       throw new IllegalStateException(
-          "\u653e\u5f03\u4efb\u52a1\u5931\u8d25: " + giveUpId + "/" + giveUpKey, failure);
+          "\u653e\u5f03\u4efb\u52a1\u5931\u8d25: " + character + "/" + quest, failure);
     }
-    return enabled;
   }
 
   static void archiveCompleted(QuestDao owner,
@@ -292,34 +281,21 @@ final class QuestProgressStore {
     return entries;
   }
 
-  static boolean giveUp(QuestRuntimeDao owner, long giveUpId, String giveUpKey) {
-    try (Connection currentConnection = owner.db.open();
-        Statement currentStatement = currentConnection.createStatement(); ) {
-      currentStatement.execute("BEGIN IMMEDIATE");
-
-      try {
-        QuestRulesDao.Rule currentRule = QuestRulesDao.find(currentConnection, giveUpKey);
-        if (currentRule != null
-            && !QuestEligibilityRules.truth(currentRule.root().value("CannotGiveUp"))
-            && !QuestEligibilityRules.truth(currentRule.root().value("UnableToGiveUp"))) {
-          int currentNumber = QuestActionCoordinator.resetAbandonedQuest(currentConnection, giveUpId, giveUpKey);
-
-          if (currentNumber > 0) {
-            clearQuestProgressForAbandon(currentConnection, giveUpId, giveUpKey);
-          }
-
-          currentStatement.execute("COMMIT");
-          return currentNumber > 0;
-        }
-
-        currentStatement.execute("ROLLBACK");
+  static boolean giveUp(QuestRuntimeDao owner, long character, String quest) {
+    try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
+      QuestRulesDao.Rule rule = QuestRulesDao.find(connection, quest);
+      if (rule == null || QuestEligibilityRules.truth(rule.root().value("CannotGiveUp"))
+          || QuestEligibilityRules.truth(rule.root().value("UnableToGiveUp"))) {
         return false;
-      } catch (Exception currentFailure) {
-        currentStatement.execute("ROLLBACK");
-        throw currentFailure;
       }
-    } catch (Exception localFailure) {
-      throw new IllegalStateException("Give up quest failed", localFailure);
+      boolean changed = QuestActionCoordinator.resetAbandonedQuest(connection, character, quest) > 0;
+      if (changed) {
+        clearQuestProgressForAbandon(connection, character, quest);
+      }
+      tx.commit();
+      return changed;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Give up quest failed", failure);
     }
   }
 
@@ -336,15 +312,28 @@ final class QuestProgressStore {
     }
   }
 
-  static void clearQuestProgressForAbandon(
-      Connection currentConnection, long giveUpId, String giveUpKey) throws SQLException {
-    for (String currentText : List.of("character_quest_objective", "character_quest_counter")) {
-      try (PreparedStatement localStatement =
-          currentConnection.prepareStatement(
-              "DELETE FROM " + currentText + " WHERE character_id=? AND quest_id=?")) {
-        localStatement.setLong(1, giveUpId);
-        localStatement.setString(2, giveUpKey);
-        localStatement.executeUpdate();
+  static void clearQuestProgressForAbandon(Connection connection, long character, String quest)
+      throws SQLException {
+    for (String table : List.of("character_quest_objective", "character_quest_counter")) {
+      clearAbandonedRows(connection, table, character, quest);
+    }
+  }
+
+  private static void clearAbandonedRows(Connection connection, String table, long character, String quest)
+      throws SQLException {
+    String scope = " WHERE character_id=? AND quest_id=?";
+    try (var delete = connection.prepareStatement("DELETE FROM " + table + scope)) {
+      delete.setLong(1, character);
+      delete.setString(2, quest);
+      delete.executeUpdate();
+    }
+    try (var check = connection.prepareStatement("SELECT 1 FROM " + table + scope + " LIMIT 1")) {
+      check.setLong(1, character);
+      check.setString(2, quest);
+      try (var rows = check.executeQuery()) {
+        if (rows.next()) {
+          throw new SQLException("Abandoned quest progress was not cleared: " + table);
+        }
       }
     }
   }
