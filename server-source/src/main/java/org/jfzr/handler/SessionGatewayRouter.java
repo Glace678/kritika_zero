@@ -6,8 +6,10 @@ package org.jfzr.handler;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.feature.FeatureDb;
@@ -31,6 +33,8 @@ import static org.jfzr.handler.GameHandler.log;
 import static org.jfzr.handler.OpcodeCatalog.*;
 
 final class SessionGatewayRouter {
+  private static final int[] ROLE_LIST_OPCODES = {15240, 15724, 56648, 16326, 48117};
+
   static void bindSessions(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
     index.positioned("gateway.switch", SessionGatewayRouter::requestChannel, OP_REQUEST_SWITCH_CHANNEL);
     index.positioned("gateway.selection", (h, s, p) -> SessionSelectionSync.onPacket(h.ctx, s, p),
@@ -155,58 +159,77 @@ final class SessionGatewayRouter {
       visibleCharacters = visibleCharacters.stream().limit((long) roleListLimit).toList();
     }
 
-    if (!StagePresentationFrames.legacyReplayFallback()) {
-      sendDynamicRoleListPreamble(game, clientSession, loginId);
-    } else {
-      for (int index = 8; index <= 12; index++) {
-        Packet legacy = legacyFramePacket(game, clientSession, index);
-        if (legacy != null) {
-          StagePresentationFrames.sendCapturedPacket(game, clientSession, legacy);
-        }
-      }
-      Packet beginLegacy = legacyFramePacket(game, clientSession, 13);
-      if (beginLegacy != null) {
-        StagePresentationFrames.sendCapturedPacket(
-            game, clientSession, NativeScalarCodec.encode(beginLegacy.opcode(), Map.of("AccountId", loginId)));
-      }
-    }
+    sendRoleListPreamble(game, clientSession, loginId);
 
     RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(game.ctx);
-
-    for (CharacterDao.Character currentCharacter :
-        (java.lang.Iterable<CharacterDao.Character>)
-            (java.lang.Iterable<?>) (visibleCharacters)) {
-      RoleBusinessFrames.Snapshot currentSnapshot =
-          roleBusinessFrames.listSnapshot(loginId, currentCharacter, true);
-      clientSession.equipmentSnapshot(currentSnapshot.equipment());
-      List<Packet> packetList = roleBusinessFrames.listFive(currentSnapshot);
-
-      for (int opcode : new int[] {15240, 15724, 56648, 16326, 48117}) {
-        Packet packet =
-            packetList.stream()
-                .filter(inputPacket -> inputPacket.opcode() == opcode)
-                .findFirst()
-                .orElseThrow();
-        game.ctx.sendPacket(clientSession, packet);
-      }
-
-      clientSession
-          .equipmentListRevisions()
-          .put(currentCharacter.id(), currentSnapshot.equipment().revision());
+    for (CharacterDao.Character currentCharacter : visibleCharacters) {
+      sendCharacterListFrames(
+          game, clientSession, roleBusinessFrames, loginId, currentCharacter);
     }
 
-    if (!StagePresentationFrames.legacyReplayFallback()) {
-      sendDynamicRoleListTail(game, clientSession, loginId, visibleCharacters.isEmpty());
-    } else {
-      for (int currentIndex = 29; currentIndex <= 30; currentIndex++) {
-        Packet legacy = legacyFramePacket(game, clientSession, currentIndex);
-        if (legacy != null) {
-          StagePresentationFrames.sendCapturedPacket(game, clientSession, legacy);
-        }
-      }
-    }
+    sendRoleListTail(game, clientSession, loginId, visibleCharacters.isEmpty());
     log.info("[Game] role list constructed dynamically ({} chars)", visibleCharacters.size());
     finishRoleList(game, clientSession);
+  }
+
+  private static void sendRoleListPreamble(
+      GameHandler game, Session clientSession, String loginId) {
+    if (!StagePresentationFrames.legacyReplayFallback()) {
+      sendDynamicRoleListPreamble(game, clientSession, loginId);
+      return;
+    }
+    for (int index = 8; index <= 12; index++) {
+      Packet legacy = legacyFramePacket(game, clientSession, index);
+      if (legacy != null) {
+        StagePresentationFrames.sendCapturedPacket(game, clientSession, legacy);
+      }
+    }
+    Packet beginLegacy = legacyFramePacket(game, clientSession, 13);
+    if (beginLegacy != null) {
+      StagePresentationFrames.sendCapturedPacket(
+          game,
+          clientSession,
+          NativeScalarCodec.encode(beginLegacy.opcode(), Map.of("AccountId", loginId)));
+    }
+  }
+
+  private static void sendCharacterListFrames(
+      GameHandler game,
+      Session clientSession,
+      RoleBusinessFrames roleBusinessFrames,
+      String loginId,
+      CharacterDao.Character currentCharacter) {
+    RoleBusinessFrames.Snapshot currentSnapshot =
+        roleBusinessFrames.listSnapshot(loginId, currentCharacter, true);
+    clientSession.equipmentSnapshot(currentSnapshot.equipment());
+    Map<Integer, Packet> packetsByOpcode = new HashMap<>();
+    for (Packet packet : roleBusinessFrames.listFive(currentSnapshot)) {
+      packetsByOpcode.putIfAbsent(packet.opcode(), packet);
+    }
+    for (int opcode : ROLE_LIST_OPCODES) {
+      Packet packet = packetsByOpcode.get(opcode);
+      if (packet == null) {
+        throw new NoSuchElementException("No value present");
+      }
+      game.ctx.sendPacket(clientSession, packet);
+    }
+    clientSession
+        .equipmentListRevisions()
+        .put(currentCharacter.id(), currentSnapshot.equipment().revision());
+  }
+
+  private static void sendRoleListTail(
+      GameHandler game, Session clientSession, String loginId, boolean isNewbie) {
+    if (!StagePresentationFrames.legacyReplayFallback()) {
+      sendDynamicRoleListTail(game, clientSession, loginId, isNewbie);
+      return;
+    }
+    for (int currentIndex = 29; currentIndex <= 30; currentIndex++) {
+      Packet legacy = legacyFramePacket(game, clientSession, currentIndex);
+      if (legacy != null) {
+        StagePresentationFrames.sendCapturedPacket(game, clientSession, legacy);
+      }
+    }
   }
 
   private static void sendDynamicRoleListPreamble(GameHandler game, Session session, String loginId) {
@@ -290,39 +313,40 @@ final class SessionGatewayRouter {
   }
 
   static void onDisconnect(GameHandler game, Session clientSession) {
-    if (game.villagePositions != null && clientSession != null) {
+    if (clientSession == null) {
+      log.info("[Game] 断开 {}", (Object) null);
+      return;
+    }
+    if (game.villagePositions != null) {
       game.villagePositions.forget(clientSession);
     }
-    if (game.aoi != null && clientSession != null) {
+    if (game.aoi != null) {
       game.aoi.forget(clientSession);
     }
-
-    if (clientSession != null) {
-      clientSession.leaveStageRoom();
-    }
-
+    clientSession.leaveStageRoom();
     log.info("[Game] \u65ad\u5f00 {}", clientSession);
-    if (clientSession != null && clientSession.characterId() > 0) {
-      try {
-        game.ctx
-            .progress()
-            .touchVillageOnExit(
-                (long) clientSession.characterId(),
-                clientSession.currentStage(),
-                clientSession.villageEntry());
-        log.info(
-            "[Game]   \u9000\u51fa\u5df2\u56fa\u5316\u57ce\u9547\uff1achar={} \u5f53\u524d={}"
-                + " inVillage={}",
-            new Object[] {
-              clientSession.characterId(),
+    if (clientSession.characterId() <= 0) {
+      return;
+    }
+    try {
+      game.ctx
+          .progress()
+          .touchVillageOnExit(
+              (long) clientSession.characterId(),
               clientSession.currentStage(),
-              clientSession.villageEntry()
-            });
-      } catch (RuntimeException runtimeException) {
-        log.warn(
-            "[Game]   \u9000\u51fa\u5199\u57ce\u9547\u5931\u8d25: {}",
-            runtimeException.getMessage());
-      }
+              clientSession.villageEntry());
+      log.info(
+          "[Game]   \u9000\u51fa\u5df2\u56fa\u5316\u57ce\u9547\uff1achar={} \u5f53\u524d={}"
+              + " inVillage={}",
+          new Object[] {
+            clientSession.characterId(),
+            clientSession.currentStage(),
+            clientSession.villageEntry()
+          });
+    } catch (RuntimeException runtimeException) {
+      log.warn(
+          "[Game]   \u9000\u51fa\u5199\u57ce\u9547\u5931\u8d25: {}",
+          runtimeException.getMessage());
     }
   }
 }
