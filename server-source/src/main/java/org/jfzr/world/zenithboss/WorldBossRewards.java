@@ -8,6 +8,7 @@ package org.jfzr.world.zenithboss;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -33,23 +34,47 @@ final class WorldBossRewards {
     if (WorldBossService.hasClaimed(conn, instanceId, characterId)) {
       return empty("already_claimed", true);
     }
-    List<WorldBossService.DamageEntry> board = WorldBossService.leaderboard(conn, instanceId, 10000);
-    WorldBossService.DamageEntry mine =
-        board.stream().filter(e -> e.characterId() == characterId).findFirst().orElse(null);
-    if (mine == null || mine.totalDamage() <= 0L) {
+    int rank = contributionRank(conn, instanceId, characterId);
+    if (rank == 0) {
       return empty("no_contribution", false);
     }
     boolean isFinisher = inst.finishCharacterId() == characterId;
     int finishBonus = isFinisher ? DEFAULT_FINISH_POINTS : 0;
-    int totalPoints = DEFAULT_BASE_POINTS + Math.max(50, 400 - (mine.rank() - 1) * 50) + finishBonus;
+    int totalPoints = DEFAULT_BASE_POINTS + Math.max(50, 400 - (rank - 1) * 50) + finishBonus;
     List<WorldBossCatalog.Item> items =
-        resolveItems(catalog, inst.bossLevel(), mine.rank(), isFinisher);
+        resolveItems(catalog, inst.bossLevel(), rank, isFinisher);
     if (!insertClaim(
-            conn, instanceId, characterId, mine.rank(), finishBonus, totalPoints, items, now)) {
-      return empty("already_claimed", true);
+            conn, instanceId, characterId, rank, finishBonus, totalPoints, items, now)) {
+      if (WorldBossService.hasClaimed(conn, instanceId, characterId)) {
+        return empty("already_claimed", true);
+      }
+      throw new SQLException("World boss reward receipt was not written");
     }
     return new WorldBossService.RewardClaimResult(
-        true, false, "claimed", mine.rank(), finishBonus, totalPoints, items);
+        true, false, "claimed", rank, finishBonus, totalPoints, items);
+  }
+
+  private static int contributionRank(Connection conn, long instanceId, long characterId)
+      throws SQLException {
+    // Preserve the displayed damage, first-update, then character-ID ordering and top-10,000 boundary.
+    String sql = "SELECT 1 + (SELECT count(*) FROM wb_damage_log better"
+        + " WHERE better.instance_id=mine.instance_id AND ("
+        + "better.total_damage>mine.total_damage OR (better.total_damage=mine.total_damage"
+        + " AND (better.updated_at<mine.updated_at OR (better.updated_at=mine.updated_at"
+        + " AND better.character_id<mine.character_id)))))"
+        + " FROM wb_damage_log mine WHERE mine.instance_id=? AND mine.character_id=?"
+        + " AND mine.total_damage>0";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setLong(1, instanceId);
+      query.setLong(2, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return 0;
+        }
+        long rank = rows.getLong(1);
+        return rank <= 10000 ? (int) rank : 0;
+      }
+    }
   }
 
   private static boolean insertClaim(Connection conn, long instanceId, long characterId, int rank,
@@ -77,25 +102,34 @@ final class WorldBossRewards {
   private static List<WorldBossCatalog.Item> resolveItems(
       WorldBossCatalog catalog, int bossLevel, int rank, boolean isFinisher) {
     List<WorldBossCatalog.Item> out = new ArrayList<>();
-    if (catalog != null && catalog.tiers().containsKey(bossLevel)) {
-      WorldBossCatalog.Rewards tier = catalog.tiers().get(bossLevel);
-      if (isFinisher && tier.finish() != null && catalog.items().containsKey(tier.finish())) {
-        out.add(catalog.items().get(tier.finish()));
-      }
-      for (WorldBossCatalog.RankBand band : tier.rank()) {
-        if (rank >= band.range().first() && rank <= band.range().last()) {
-          WorldBossCatalog.Item item = catalog.items().get(band.reward());
-          if (item != null) {
-            out.add(item);
-          }
-        }
-      }
+    WorldBossCatalog.Rewards tier = catalog == null ? null : catalog.tiers().get(bossLevel);
+    if (tier != null) {
+      addTierItems(out, catalog, tier, rank, isFinisher);
     }
     if (out.isEmpty()) {
       out.add(new WorldBossCatalog.Item(
           "WB_Reward_Token", Math.max(1, 10 - Math.min(rank, 9)) + (isFinisher ? 5 : 0)));
     }
     return List.copyOf(out);
+  }
+
+  private static void addTierItems(List<WorldBossCatalog.Item> out, WorldBossCatalog catalog,
+      WorldBossCatalog.Rewards tier, int rank, boolean isFinisher) {
+    if (isFinisher && tier.finish() != null) {
+      WorldBossCatalog.Item item = catalog.items().get(tier.finish());
+      if (item != null) {
+        out.add(item);
+      }
+    }
+    for (WorldBossCatalog.RankBand band : tier.rank()) {
+      if (rank < band.range().first() || rank > band.range().last()) {
+        continue;
+      }
+      WorldBossCatalog.Item item = catalog.items().get(band.reward());
+      if (item != null) {
+        out.add(item);
+      }
+    }
   }
 
   private static String encodeItems(List<WorldBossCatalog.Item> items) {
