@@ -2,14 +2,18 @@ package org.jfzr.net;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.ReferenceCountUtil;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.crypto.SboxCryptor;
 import org.jfzr.protocol.FrameCodec;
@@ -185,10 +189,193 @@ public final class Phase4TransportRegression {
     }
   }
 
+  private static final class FlushGate extends ChannelOutboundHandlerAdapter {
+    private boolean blocked = true;
+    private ChannelHandlerContext savedCtx;
+
+    @Override
+    public void flush(ChannelHandlerContext ctx) {
+      this.savedCtx = ctx;
+      if (!this.blocked) {
+        ctx.flush();
+      }
+    }
+
+    void unblockAndFlush() {
+      this.blocked = false;
+      if (this.savedCtx != null && this.savedCtx.channel().isActive()) {
+        this.savedCtx.flush();
+      }
+    }
+  }
+
+  private static EmbeddedChannel slowConsumerChannel(
+      FlushGate gate, AtomicInteger unwritableEvents, AtomicBoolean lastWritable) {
+    var pipe =
+        new EmbeddedChannel(
+            gate,
+            new ChannelInboundHandlerAdapter() {
+              @Override
+              public void channelWritabilityChanged(ChannelHandlerContext ctx) {
+                boolean writable = ctx.channel().isWritable();
+                lastWritable.set(writable);
+                if (WriteBatchScope.onWritabilityChanged(ctx.channel(), writable) && !writable) {
+                  unwritableEvents.incrementAndGet();
+                }
+                ctx.fireChannelWritabilityChanged();
+              }
+            });
+    pipe.config().setWriteBufferWaterMark(new WriteBufferWaterMark(32 * 1024, 128 * 1024));
+    return pipe;
+  }
+
+  private static void transientBurstRecoversWithoutFrameLoss() {
+    var gate = new FlushGate();
+    var unwritableEvents = new AtomicInteger();
+    var lastWritable = new AtomicBoolean(true);
+    var pipe = slowConsumerChannel(gate, unwritableEvents, lastWritable);
+    var cipher = SboxCryptor.forServerDownlink(5);
+    var reader = SboxCryptor.forClientUplink(5);
+    try {
+      byte[][] plaintexts = new byte[12][];
+      try (var ignored = WriteBatchScope.open(pipe)) {
+        for (int i = 0; i < plaintexts.length; i++) {
+          var body = new byte[16 * 1024];
+          Arrays.fill(body, (byte) (i + 1));
+          plaintexts[i] = FrameCodec.packetBuffer(21984, 0x6100 + i, body);
+          byte[] encrypted = plaintexts[i].clone();
+          cipher.encodeInPlace(encrypted, 4, encrypted.length - 4);
+          WriteBatchScope.write(pipe, encrypted);
+        }
+      }
+      require(!pipe.isWritable(), "burst above 128 KiB should mark channel unwritable");
+      require(pipe.isActive(), "transient burst below 512 KiB must not close channel");
+      require(unwritableEvents.get() == 1, "expected one unwritable transition");
+
+      gate.unblockAndFlush();
+      require(pipe.isWritable() && lastWritable.get(), "draining should restore writability");
+      List<byte[]> received = drain(pipe);
+      require(received.size() == plaintexts.length, "transient burst lost frames");
+      for (int i = 0; i < plaintexts.length; i++) {
+        byte[] frame = received.get(i);
+        reader.decodeInPlace(frame, 4, frame.length - 4);
+        require(Arrays.equals(frame, plaintexts[i]), "ciphertext stream drifted at " + i);
+      }
+      require(reader.counter() == cipher.counter(), "stream cipher counter mismatch after burst");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static void slowConsumerHardLimitClosesChannel() {
+    var gate = new FlushGate();
+    var unwritableEvents = new AtomicInteger();
+    var lastWritable = new AtomicBoolean(true);
+    var pipe = slowConsumerChannel(gate, unwritableEvents, lastWritable);
+    try {
+      long peakPending = 0L;
+      byte[] payload = new byte[16 * 1024];
+      try (var ignored = WriteBatchScope.open(pipe)) {
+        for (int i = 0; i < 64; i++) {
+          WriteBatchScope.write(pipe, payload);
+          peakPending = Math.max(peakPending, WriteBatchScope.pendingOutboundBytes(pipe));
+        }
+      }
+      pipe.runPendingTasks();
+      require(!pipe.isActive(), "sustained slow consumer must be closed at hard limit");
+      require(
+          peakPending <= 512L * 1024L,
+          "pending outbound bytes exceeded hard limit: " + peakPending);
+      long framesAfterClose = WriteBatchScope.counts(pipe).frames();
+      WriteBatchScope.write(pipe, payload);
+      require(
+          WriteBatchScope.counts(pipe).frames() == framesAfterClose,
+          "closed channel must not accept additional writes");
+      require(
+          WriteBatchScope.pendingOutboundBytes(pipe) == 0L,
+          "closed channel should not retain pending bytes");
+      System.out.printf(
+          "slow_consumer_hard_limit_closed=true peak_pending=%d frames=%d%n",
+          peakPending, framesAfterClose);
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static void unwritableGraceTimeoutClosesChannel() {
+    var gate = new FlushGate();
+    var unwritableEvents = new AtomicInteger();
+    var lastWritable = new AtomicBoolean(true);
+    var pipe = slowConsumerChannel(gate, unwritableEvents, lastWritable);
+    var now = new AtomicLong(1_000L);
+    var ticks = new AtomicLong();
+    pipe.freezeTime();
+    try {
+      KeepAliveScheduler.start(pipe, 10, 7, ticks::incrementAndGet, now::get);
+      byte[] chunk = new byte[16 * 1024];
+      for (int i = 0; i < 10; i++) {
+        WriteBatchScope.write(pipe, chunk);
+      }
+      require(!pipe.isWritable() && pipe.isActive(), "channel should be unwritable but active");
+      advance(pipe, now, 4);
+      require(pipe.isActive() && ticks.get() == 0, "grace period should not expire before 5s");
+      advance(pipe, now, 6);
+      pipe.runPendingTasks();
+      require(!pipe.isActive(), "keepalive tick must close channel stalled past grace period");
+      require(ticks.get() == 0, "stalled channel must not send keepalive frame before closing");
+      System.out.println("slow_consumer_grace_timeout_closed=true keepalive_suppressed=true");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static void writabilityRecoveryResetsGraceTimerAndHandlerTracksState() {
+    var gate = new FlushGate();
+    var pipe = new EmbeddedChannel(gate);
+    pipe.pipeline().addLast(new ConnectionHandler(null, org.jfzr.session.Stage.GAME, null));
+    pipe.config().setWriteBufferWaterMark(new WriteBufferWaterMark(32 * 1024, 128 * 1024));
+    var now = new AtomicLong(0L);
+    WriteBatchScope.useClock(pipe, now::get);
+    try {
+      byte[] chunk = new byte[16 * 1024];
+      for (int i = 0; i < 10; i++) {
+        WriteBatchScope.write(pipe, chunk);
+      }
+      require(!pipe.isWritable() && pipe.isActive(), "first stall should be unwritable and active");
+
+      now.addAndGet(TimeUnit.SECONDS.toNanos(4));
+      gate.unblockAndFlush();
+      drain(pipe);
+      require(pipe.isWritable(), "drain should reset ConnectionHandler/WriteBatchScope state");
+
+      gate.blocked = true;
+      for (int i = 0; i < 10; i++) {
+        WriteBatchScope.write(pipe, chunk);
+      }
+      require(!pipe.isWritable() && pipe.isActive(), "second stall should start fresh grace window");
+
+      now.addAndGet(TimeUnit.SECONDS.toNanos(4));
+      WriteBatchScope.write(pipe, chunk);
+      require(pipe.isActive(), "fresh grace window must not expire at 4s");
+
+      now.addAndGet(TimeUnit.SECONDS.toNanos(2));
+      WriteBatchScope.write(pipe, chunk);
+      pipe.runPendingTasks();
+      require(!pipe.isActive(), "write path must close channel once grace window exceeds 5s");
+      System.out.println("writability_recovery_resets_grace=true write_stall_closed=true");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
   public static void main(String[] args) {
     compareCiphertext();
     frameLimitAndNesting();
     writeFailureClosesStream();
     virtualKeepalive();
+    transientBurstRecoversWithoutFrameLoss();
+    slowConsumerHardLimitClosesChannel();
+    unwritableGraceTimeoutClosesChannel();
+    writabilityRecoveryResetsGraceTimerAndHandlerTracksState();
   }
 }

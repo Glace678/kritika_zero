@@ -55,6 +55,7 @@ public final class KeepAliveScheduler {
 
     var timer = new KeepAliveScheduler(channel, normal, loading, heartbeat, clock);
     channel.attr(KEY).set(timer);
+    WriteBatchScope.useClock(channel, clock);
     channel.closeFuture().addListener(ignored -> timer.cancel());
     timer.schedule();
   }
@@ -105,7 +106,12 @@ public final class KeepAliveScheduler {
       return;
     }
 
-    this.lastHeartbeat = this.clock.getAsLong();
+    long now = this.clock.getAsLong();
+    if (!this.channel.isWritable() && WriteBatchScope.closeIfStalled(this.channel, now)) {
+      return;
+    }
+
+    this.lastHeartbeat = now;
     try {
       this.heartbeat.run();
     } catch (RuntimeException failure) {
