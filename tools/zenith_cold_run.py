@@ -22,6 +22,14 @@ def write(path, data):
         output.write("\n")
 
 
+def check_receipt(pid, start_ns, end_ns, name, contract, source, build, values, evidence_hashes):
+    return {
+        "pid": pid, "start_ns": start_ns, "end_ns": end_ns, "exit": 0,
+        "name": name, "contract": contract, "source": source, "build": build, "measured": True,
+        "values": values, "evidence_hashes": evidence_hashes,
+    }
+
+
 def available(path):
     memory = Path("/proc/meminfo")
     result = {"free_bytes": shutil.disk_usage(path).free}

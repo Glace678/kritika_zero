@@ -12,20 +12,18 @@ from zenith_cold_book import authentic
 import zenith_cold_duel_bound as duel
 from zenith_cold_inputs import require
 from zenith_cold_matrix import Context, measure
-from zenith_cold_run import write
+from zenith_cold_run import check_receipt, write
 from zenith_verified_clauses import signature
 
 
 def report(code, context, capture, requirement, build):
     first = capture["build"][0]
     last = capture["runs"][-1]
-    return {
-        "name": code, "contract": requirement["sha256"], "source": context.source,
-        "build": build, "exit": 0, "measured": True,
-        "pid": first["pid"], "start_ns": first["start_ns"], "end_ns": last["end_ns"],
-        "values": duel.evaluate(context, code),
-        "evidence_hashes": {name: context.proof[name] for name in duel.EVIDENCE},
-    }
+    return check_receipt(
+        first["pid"], first["start_ns"], last["end_ns"], code, requirement["sha256"],
+        context.source, build, duel.evaluate(context, code),
+        {name: context.proof[name] for name in duel.EVIDENCE},
+    )
 
 
 def capture_pair(roots, base, approved_build, compiler, java, tape):

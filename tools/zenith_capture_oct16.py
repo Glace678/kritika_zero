@@ -17,7 +17,7 @@ from zenith_cold_inputs import copy_local, original, require
 from zenith_cold_matrix import Context
 from zenith_cold_oct16 import PINNED
 import zenith_cold_oct16_bound as oracle
-from zenith_cold_run import write
+from zenith_cold_run import check_receipt, write
 
 
 def environment(client, directory):
@@ -63,9 +63,10 @@ def capture(roots, base, expected, trusted):
     proof.update(bind(base, oracle.RAW_EVIDENCE))
     values = oracle.evaluate(context)
     clause = authentic(context.read(oracle.INDEX))[oracle.CODE]["sha256"]
-    receipt = {"pid": runs[0]["pid"], "start_ns": start, "end_ns": time.monotonic_ns(), "exit": 0,
-               "name": oracle.CODE, "contract": clause, "source": source, "build": expected, "measured": True,
-               "values": values, "evidence_hashes": {name: proof[name] for name in oracle.EVIDENCE}}
+    receipt = check_receipt(
+        runs[0]["pid"], start, time.monotonic_ns(), oracle.CODE, clause, source, expected,
+        values, {name: proof[name] for name in oracle.EVIDENCE},
+    )
     require(source == {name: fingerprint(root) for name, root in roots.items()}, "Oct16 source drift")
     check = base / "clean/checks/EO-06.json"
     check.parent.mkdir(exist_ok=True)

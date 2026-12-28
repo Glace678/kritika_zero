@@ -14,7 +14,7 @@ from zenith_cold_book import authentic
 from zenith_cold_contact import BUILD
 from zenith_cold_inputs import require
 from zenith_cold_matrix import Context, NATIVE_ORACLES, measure
-from zenith_cold_run import resolve, write
+from zenith_cold_run import check_receipt, resolve, write
 
 
 INDEX = "clean/requirements.json"
@@ -40,10 +40,10 @@ def capture_native(code, roots, base, expected):
     proof.update(bind(base, oracle.RAW_EVIDENCE))
     require(source == {name: fingerprint(root) for name, root in roots.items()}, "source drift")
     values = oracle.evaluate(context)
-    row = {"pid": raw["runs"][0]["pid"], "start_ns": start, "end_ns": time.monotonic_ns(),
-           "exit": 0, "name": code, "contract": requirement["sha256"], "source": source,
-           "build": expected, "measured": True, "values": values,
-           "evidence_hashes": {name: proof[name] for name in oracle.EVIDENCE}}
+    row = check_receipt(
+        raw["runs"][0]["pid"], start, time.monotonic_ns(), code, requirement["sha256"], source,
+        expected, values, {name: proof[name] for name in oracle.EVIDENCE},
+    )
     write(base / observation, row)
     proof.update(bind(base, (observation,)))
     measure(code, requirement, expected, context)
