@@ -66,30 +66,18 @@ public final class SoloLootPolicy {
   public static Ticket ticket(
       RandomGenerator rng, WorldTuning worldTuning, int d, int score, int misses, boolean boss) {
     boolean force = boss && misses >= worldTuning.pityLimit() - 1;
-    int high =
-        550
-            + 210 * d
-            + 85 * score
-            + (boss ? Math.max(0, misses - worldTuning.pityLimit() / 3) * 450 : 0);
-    if (!boss) {
-      high = 140 + 90 * d + 45 * score;
+    int high = 140 + 90 * d + 45 * score;
+    if (boss) {
+      high = 550 + 210 * d + 85 * score + Math.max(0, misses - worldTuning.pityLimit() / 3) * 450;
     }
-
-    int r = rng.nextInt(10000);
+    int roll = rng.nextInt(10000);
     String grade;
-    if (force || r < Math.min(high, 7500)) {
-      if (rng.nextInt(100) < 6 + d * 3 + score) {
-        grade = "MYTH";
-      } else {
-        grade = "LEGENDARY";
-      }
-
+    if (force || roll < Math.min(high, 7500)) {
+      grade = rng.nextInt(100) < 6 + d * 3 + score ? "MYTH" : "LEGENDARY";
+    } else if (roll < Math.min(9600, 4300 + 600 * d + 300 * score + (boss ? 900 : 0))) {
+      grade = "RARE";
     } else {
-      if (r < Math.min(9600, 4300 + 600 * d + 300 * score + (boss ? 900 : 0))) {
-        grade = "RARE";
-      } else {
-        grade = "HIGH";
-      }
+      grade = "HIGH";
     }
 
     return new Ticket(grade, force || rng.nextInt(100) < worldTuning.smartPercent(), force);
@@ -363,12 +351,27 @@ public final class SoloLootPolicy {
 
   public static void record(Connection connection, long role, int old, boolean success, int ceiling)
       throws SQLException {
-    try (var insertSoloLootPity =
-        connection.prepareStatement(
-            "INSERT INTO solo_loot_pity(character_id,misses) VALUES(?,?) ON CONFLICT(character_id) DO UPDATE SET misses=excluded.misses")) {
-      insertSoloLootPity.setLong(1, role);
-      insertSoloLootPity.setInt(2, success ? 0 : Math.min(ceiling - 1, old + 1));
-      insertSoloLootPity.executeUpdate();
+    int next = success ? 0 : Math.min(ceiling - 1, old + 1);
+    String sql = """
+        INSERT INTO solo_loot_pity(character_id,misses) VALUES(?,?)
+        ON CONFLICT(character_id) DO UPDATE SET misses=excluded.misses
+        """;
+    try (var write = connection.prepareStatement(sql)) {
+      write.setLong(1, role);
+      write.setInt(2, next);
+      if (write.executeUpdate() != 1) {
+        throw new SQLException("Solo loot pity was not persisted");
+      }
+    }
+    try (var query = connection.prepareStatement(
+        "SELECT 1 FROM solo_loot_pity WHERE character_id=? AND misses=?")) {
+      query.setLong(1, role);
+      query.setInt(2, next);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new SQLException("Solo loot pity was not persisted");
+        }
+      }
     }
   }
 }

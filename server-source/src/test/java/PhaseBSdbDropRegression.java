@@ -23,6 +23,15 @@ public final class PhaseBSdbDropRegression {
 
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("phase_b_sdb_drop_");
+    if (args.length == 2 && args[0].equals("--owned-ground-write")) {
+      verifyMonsterDropPolicies(tempDir);
+      if (args[1].startsWith("pity-")) {
+        OwnedGroundWriteRegression.verifyOwnedBossPity(tempDir, args[1]);
+      } else {
+        OwnedGroundWriteRegression.verifyIgnoredGroundWrite(tempDir, args[1]);
+      }
+      return;
+    }
     if (args.length == 1) {
       verifyStageSettlementCategories(tempDir, args[0]);
       return;
@@ -38,13 +47,13 @@ public final class PhaseBSdbDropRegression {
     System.out.println("PASS: PhaseBSdbDropRegression all checks passed");
   }
 
-  private static void check(boolean ok, String message) {
+  static void check(boolean ok, String message) {
     if (!ok) {
       throw new AssertionError("FAILED: " + message);
     }
   }
 
-  private static void exec(Database db, String... sqls) throws Exception {
+  static void exec(Database db, String... sqls) throws Exception {
     try (Connection con = db.open(); Statement st = con.createStatement()) {
       for (String sql : sqls) {
         st.execute(sql);
@@ -52,7 +61,7 @@ public final class PhaseBSdbDropRegression {
     }
   }
 
-  private static long queryLong(Database db, String sql) throws Exception {
+  static long queryLong(Database db, String sql) throws Exception {
     try (Connection con = db.open();
         Statement st = con.createStatement();
         ResultSet rs = st.executeQuery(sql)) {
@@ -369,7 +378,7 @@ public final class PhaseBSdbDropRegression {
     System.out.println("  [OK] original drop error, clean rollback, successful retry and durable replay");
   }
 
-  private static int receiptCount(Database db) throws Exception {
+  static int receiptCount(Database db) throws Exception {
     try (var con = db.open();
         var stmt = con.createStatement();
         var rows = stmt.executeQuery("SELECT COUNT(*) FROM monster_loot_death WHERE run_id='run-retry'")) {
