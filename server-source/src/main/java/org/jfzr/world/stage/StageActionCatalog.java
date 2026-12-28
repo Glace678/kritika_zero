@@ -15,6 +15,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -61,7 +62,7 @@ public final class StageActionCatalog {
   public static StageActionCatalog compile(Connection db, UniversalStageCatalog stages) throws Exception {
     Path manifest = stages.root().resolve("Common/Database/ActionList.xml");
     if (!Files.isRegularFile(manifest)) {
-      return new StageActionCatalog(Map.of(), new StageActionWitness.Results(0, 0, 0));
+      return empty();
     }
     var owners = owners(db, sources(manifest));
     var programs = new HashMap<Key, Program>();
@@ -84,13 +85,8 @@ public final class StageActionCatalog {
     if (area == null || area.triggers().isEmpty()) {
       return empty();
     }
-    var targets = new HashSet<String>();
-    for (var trigger : area.triggers().values()) {
-      String name = trigger.condition().destroyed();
-      if (name != null && !name.isBlank() && !stage.defendedObjects().containsKey(name)) {
-        targets.add(name);
-      }
-    }
+    var targets = new LinkedHashSet<String>();
+    collectDestroyedObjects(area, stage.defendedObjects().keySet(), targets);
     if (targets.isEmpty()) {
       return empty();
     }
@@ -127,13 +123,18 @@ public final class StageActionCatalog {
   private static String eligibleOwner(PreparedStatement query, String target) throws SQLException {
     query.setString(1, target);
     try (var rows = query.executeQuery()) {
-      if (!rows.next() || !"Destructibleobject".equals(rows.getString(2))
-          || !"true".equalsIgnoreCase(rows.getString(3)) || !"AI_Object".equals(rows.getString(4))) {
+      if (!rows.next() || !isDestructibleAiOwner(rows.getString(2), rows.getString(3), rows.getString(4))) {
         return null;
       }
       String actionList = rows.getString(1);
       return rows.next() ? null : actionList;
     }
+  }
+
+  private static boolean isDestructibleAiOwner(String raceId, String ignorable, String aiScript) {
+    return "Destructibleobject".equals(raceId)
+        && "true".equalsIgnoreCase(ignorable)
+        && "AI_Object".equals(aiScript);
   }
 
   private static StageActionCatalog verifySector(
@@ -176,8 +177,8 @@ public final class StageActionCatalog {
     try (var statement = db.createStatement(); var rows = statement.executeQuery(sql)) {
       while (rows.next()) {
         String file = sources.get(rows.getString(2));
-        if (file != null && !file.isEmpty() && "Destructibleobject".equals(rows.getString(3))
-            && "true".equalsIgnoreCase(rows.getString(4)) && "AI_Object".equals(rows.getString(5))) {
+        if (file != null && !file.isEmpty()
+            && isDestructibleAiOwner(rows.getString(3), rows.getString(4), rows.getString(5))) {
           eligible.put(rows.getString(1), file);
         }
       }
@@ -186,14 +187,20 @@ public final class StageActionCatalog {
   }
 
   private static Set<String> declaredObjects(StageGraph stage, StageGraph.Sector area, Set<String> owners) {
-    var targets = new HashSet<String>();
-    for (var trigger : area.triggers().values()) {
+    var targets = new LinkedHashSet<String>();
+    collectDestroyedObjects(area, stage.defendedObjects().keySet(), targets);
+    targets.retainAll(owners);
+    return targets;
+  }
+
+  private static void collectDestroyedObjects(
+      StageGraph.Sector sector, Set<String> defended, Set<String> out) {
+    for (var trigger : sector.triggers().values()) {
       String name = trigger.condition().destroyed();
-      if (owners.contains(name) && !stage.defendedObjects().containsKey(name)) {
-        targets.add(name);
+      if (name != null && !name.isBlank() && !defended.contains(name)) {
+        out.add(name);
       }
     }
-    return targets;
   }
 
   private static void compileArea(
