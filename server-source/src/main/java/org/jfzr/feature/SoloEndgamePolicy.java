@@ -319,7 +319,15 @@ public final class SoloEndgamePolicy {
         return rs.next() ? rs.getInt(1) : 0;
       }
     } catch (SQLException ex) {
-      return 0;
+      log.error(
+          "[endgame] Failed to query solo endgame progress: characterId={} mode={} contentId={}"
+              + " period={}",
+          characterId,
+          mode,
+          contentId,
+          period,
+          ex);
+      throw new IllegalStateException("Query solo endgame progress failed", ex);
     }
   }
 
