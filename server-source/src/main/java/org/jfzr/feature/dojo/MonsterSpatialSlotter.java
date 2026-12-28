@@ -50,15 +50,49 @@ final class MonsterSpatialSlotter {
       return false;
     }
     for (var other : mobs) {
-      if (other.serial == skip || other.health <= 0 || verticalGap(p, height, other)) {
+      if (other.serial == skip || other.health <= 0) {
         continue;
       }
-      if (Math.hypot(p.x() - other.at.x(), p.z() - other.at.z()) + 1e-8
-          < radius + other.profile.radius()) {
+      if (sweptCylinderOverlap(from, p, radius, height, other)) {
         return false;
       }
     }
     return true;
+  }
+
+  // A small movement can still cut through the chord of another body while both endpoints fit.
+  // Compare only the part of the continuous motion where the vertical intervals overlap.
+  private static boolean sweptCylinderOverlap(Point from, Point to, double radius, double height,
+      TieredMonsterBrain other) {
+    double first = 0, last = 1;
+    double dy = to.y() - from.y();
+    if (dy == 0) {
+      if (verticalGap(from, height, other)) {
+        return false;
+      }
+    } else {
+      double lower = (other.at.y() - height - from.y()) / dy;
+      double upper = (other.at.y() + other.profile.height() - from.y()) / dy;
+      first = Math.max(0, Math.min(lower, upper));
+      last = Math.min(1, Math.max(lower, upper));
+      if (first >= last) {
+        return false;
+      }
+    }
+    double distance = closestFloorDistance(from, to, other.at, first, last);
+    return distance + 1e-8 < radius + other.profile.radius();
+  }
+
+  private static double closestFloorDistance(Point from, Point to, Point center, double first, double last) {
+    double dx = to.x() - from.x();
+    double dz = to.z() - from.z();
+    double lengthSquared = dx * dx + dz * dz;
+    double along = first;
+    if (lengthSquared > 0) {
+      along = Math.clamp(((center.x() - from.x()) * dx + (center.z() - from.z()) * dz)
+          / lengthSquared, first, last);
+    }
+    return Math.hypot(from.x() + along * dx - center.x(), from.z() + along * dz - center.z());
   }
 
   static boolean verticalGap(Point p, double height, TieredMonsterBrain other) {

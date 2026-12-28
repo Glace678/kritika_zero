@@ -17,11 +17,84 @@ public final class DojoStaggerSightRegression {
   private DojoStaggerSightRegression() {}
 
   static void verify(StockNpcDecisionBook book) throws Exception {
+    sweptBody("chord");
+    sweptBody("vertical");
+    ownedCrowd();
     checkExpiredInput(book);
     var actor = book.find("GoblinInfantry", null);
     for (int level : new int[] {40, 70}) {
       exercise(actor, level, false);
       exercise(actor, level, true);
+    }
+  }
+
+  public static void main(String[] args) {
+    if (args.length != 1) {
+      throw new IllegalArgumentException("Expected chord, vertical, or crowd");
+    }
+    if (args[0].equals("crowd")) {
+      ownedCrowd();
+    } else {
+      sweptBody(args[0]);
+    }
+  }
+
+  private static StockNpcDecisionBook.Actor actor() {
+    var band = new StockNpcDecisionBook.Condition(0, "20", 1, "owned_strike", "1");
+    return new StockNpcDecisionBook.Actor("owned-geometry-fixture", 1, "OwnedActor", "NORMAL",
+        "", "Idle", "20", "0.4", "1", java.util.List.of(band), java.util.List.of());
+  }
+
+  private static void sweptBody(String kind) {
+    var space = new DojoSpace();
+    var profile = TieredMonsterBrain.Profile.from(actor());
+    var center = new DojoSpace.Point(0, kind.equals("vertical") ? 1.0 : 0, 0);
+    var other = new TieredMonsterBrain(3, 70, profile, TieredMonsterBrain.Role.FRONT, center);
+    var mobs = java.util.List.of(other);
+    DojoSpace.Point from;
+    DojoSpace.Point to;
+    if (kind.equals("chord")) {
+      from = new DojoSpace.Point(-.06, 0, .799);
+      to = new DojoSpace.Point(.06, 0, .799);
+    } else if (kind.equals("vertical")) {
+      from = new DojoSpace.Point(0, 0, 0);
+      to = new DojoSpace.Point(0, 2.5, 0);
+    } else {
+      throw new IllegalArgumentException(kind);
+    }
+    require(MonsterSpatialSlotter.fits(mobs, space, from, from, .4, .5, 1), "first endpoint must fit");
+    require(MonsterSpatialSlotter.fits(mobs, space, to, to, .4, .5, 1), "last endpoint must fit");
+    require(!MonsterSpatialSlotter.fits(mobs, space, from, to, .4, .5, 1),
+        "swept body crossed an occupied radius: " + kind);
+    require(MonsterSpatialSlotter.fits(mobs, space, from, to, .4, .5, 3), "own identity not skipped");
+    var upper = new DojoSpace.Point(0, 3, 0);
+    require(MonsterSpatialSlotter.fits(mobs, space, upper, upper, .4, .5, 1), "different floor");
+    if (kind.equals("chord")) {
+      require(MonsterSpatialSlotter.fits(mobs, space, new DojoSpace.Point(-.06, 0, .8),
+          new DojoSpace.Point(.06, 0, .8), .4, .5, 1), "tangent passage must fit");
+    }
+    other.health = 0;
+    require(MonsterSpatialSlotter.fits(mobs, space, from, to, .4, .5, 1), "dead body blocked normal movement");
+    System.out.println("PASS swept occupied body " + kind);
+  }
+
+  private static void ownedCrowd() {
+    for (int level : new int[] {10, 40, 70}) {
+      var room = new SparringRoom(level, SparringRoom.Mode.AUTHORED_PRACTICE);
+      room.initialPlayer(0, 0, 0);
+      room.guard(true);
+      for (int index = 0; index < 12; index++) {
+        room.spawn(actor(), index >= 8, 2.2, 0, 0);
+      }
+      for (int step = 0; step < 240; step++) {
+        // The actual room owner advances the full body, perception and attack token path.
+        room.advance();
+      }
+      int budget = TieredMonsterBrain.Perception.at(level, 1).tokens();
+      require(room.peakTokens > 0 && room.peakTokens <= budget, "ordinary room exceeded its token budget");
+      require(room.minimumGap >= -1e-8, "ordinary room overlapped bodies");
+      System.out.println("OWNED_CROWD level=" + level + " actors=12 ticks=240 tokens="
+          + room.peakTokens + " minGap=" + room.minimumGap);
     }
   }
 
