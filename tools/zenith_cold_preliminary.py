@@ -4,7 +4,6 @@
 【安全修改指南（供人类与轻量 AI 阅读）】不可把演练结果计作第九锁、GV-145 或最终替换包。
 """
 import os
-from pathlib import Path
 from time import monotonic_ns
 
 from zenith_cold_audit import claim, classes, observation, same, sources

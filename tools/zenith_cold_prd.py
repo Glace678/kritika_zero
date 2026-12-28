@@ -6,7 +6,6 @@
 from decimal import Decimal, localcontext
 import math
 import os
-from pathlib import Path
 import struct
 
 from zenith_cold_audit import observation, same
