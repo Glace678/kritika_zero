@@ -34,6 +34,10 @@ public final class QuestChainProgressRegression {
     try (var db = new Database(path.toString())) {
       prepare(db, resource);
       var dao = new QuestRuntimeDao(db);
+      if (args.length == 3 && args[2].equals("ignored-initial-counter")) {
+        checkInitialCounterFault(db, dao);
+        return;
+      }
       var result = dao.accept(OWNER, ID);
       System.out.println("accept=" + result);
       expect(db, "ACCEPTED");
@@ -72,6 +76,39 @@ public final class QuestChainProgressRegression {
       }
     }
     System.out.println("chain states and reopen passed");
+  }
+
+  private static void checkInitialCounterFault(Database db, QuestRuntimeDao dao) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      checkCount(sql, "SELECT COUNT(*) FROM character_quest WHERE character_id=1 AND quest_id='" + ID + "'", 0);
+      sql.execute("CREATE TRIGGER initial_chain_fault BEFORE INSERT ON character_quest_counter "
+          + "WHEN NEW.kind='CHAINS' BEGIN UPDATE game_character SET level=99 WHERE id=1; "
+          + "SELECT RAISE(IGNORE); END");
+    }
+    try {
+      dao.accept(OWNER, ID);
+      throw new AssertionError("missing initial quest counter accepted");
+    } catch (IllegalStateException failure) {
+      if (failure.getCause() == null || !failure.getCause().getMessage().contains("counter was not persisted")) {
+        throw new AssertionError("lost ignored counter failure", failure);
+      }
+    }
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      checkCount(sql, "SELECT level FROM game_character WHERE id=1", 17);
+      checkCount(sql, "SELECT COUNT(*) FROM character_quest WHERE character_id=1 AND quest_id='" + ID + "'", 0);
+      checkCount(sql, "SELECT COUNT(*) FROM character_quest_counter WHERE character_id=1", 0);
+      sql.execute("DROP TRIGGER initial_chain_fault");
+    }
+    dao.accept(OWNER, ID);
+    expect(db, "ACCEPTED");
+    dao.accept(OWNER, ID);
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      checkCount(sql, "SELECT remaining_count FROM character_quest_counter "
+          + "WHERE character_id=1 AND kind='CHAINS'", 1);
+      checkCount(sql, "SELECT COUNT(*) FROM character_quest_counter "
+          + "WHERE character_id=1 AND kind='CHAINS'", 1);
+    }
+    System.out.println("INITIAL_COUNTER_FAULT acceptance, level and counters rolled back; retry once");
   }
 
   private static void checkStageFault(Database db, QuestRuntimeDao dao, String mode) throws Exception {

@@ -33,25 +33,35 @@ final class QuestStageObjectives {
     }
   }
 
-  static void counter(
-      Connection inputConnection,
-      long counterId,
-      String counterKey,
-      String inputCounterKey,
-      String localCounterKey,
-      int counterIndex)
-      throws Exception {
-    try (PreparedStatement insertCharacterQuestCounter =
-        inputConnection.prepareStatement(
-            "INSERT OR IGNORE INTO character_quest_counter VALUES(?,?,?,?,?,?)")) {
-      insertCharacterQuestCounter.setLong(1, counterId);
-      insertCharacterQuestCounter.setString(2, counterKey);
-      insertCharacterQuestCounter.setString(3, inputCounterKey);
-      insertCharacterQuestCounter.setString(4, localCounterKey);
-      insertCharacterQuestCounter.setInt(5, counterIndex);
-      insertCharacterQuestCounter.setInt(6, counterIndex);
-      insertCharacterQuestCounter.executeUpdate();
+  static void counter(Connection connection, long character, String quest, String kind,
+      String target, int required) throws SQLException {
+    String sql = "INSERT INTO character_quest_counter VALUES(?,?,?,?,?,?)"
+        + " ON CONFLICT(character_id,quest_id,kind,target) DO NOTHING";
+    try (var insert = connection.prepareStatement(sql)) {
+      bindCounter(insert, character, quest, kind, target);
+      insert.setInt(5, required);
+      insert.setInt(6, required);
+      if (insert.executeUpdate() == 1) {
+        return;
+      }
     }
+    try (var query = connection.prepareStatement(
+        "SELECT 1 FROM character_quest_counter WHERE character_id=? AND quest_id=? AND kind=? AND target=?")) {
+      bindCounter(query, character, quest, kind, target);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new SQLException("Quest objective counter was not persisted: " + quest + "/" + kind);
+        }
+      }
+    }
+  }
+
+  private static void bindCounter(PreparedStatement statement, long character, String quest,
+      String kind, String target) throws SQLException {
+    statement.setLong(1, character);
+    statement.setString(2, quest);
+    statement.setString(3, kind);
+    statement.setString(4, target);
   }
 
   /**
