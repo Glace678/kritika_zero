@@ -46,21 +46,6 @@ final class CatalogGroupSeeds {
 
   private CatalogGroupSeeds() {}
 
-  static void applyGenericCategory(Connection connection) throws Exception {
-    try (Statement statement = connection.createStatement()) {
-      int executeUpdate =
-          statement.executeUpdate(
-              "UPDATE cash_product SET category_id = 1, sub_category = '' WHERE category_id <> 1 OR"
-                  + " sub_category <> ''");
-      if (executeUpdate > 0) {
-        log.info(
-            "[feature] \u5546\u54c1\u7edf\u4e00\u4e3a\u901a\u7528\u5206\u7c7b\uff08category_id=101"
-                + " UNTRADABLE\uff0csub_category \u6e05\u7a7a\uff09\uff1a{} \u884c",
-            executeUpdate);
-      }
-    }
-  }
-
   static void fillCategoryId(Connection connection) throws Exception {
     try (Statement statement = connection.createStatement()) {
       int changedRows =
@@ -107,43 +92,6 @@ final class CatalogGroupSeeds {
             "[feature] \u5546\u57ce\u5206\u7c7b\u8868 cash_shop_category \u5df2\u79cd\u5b50 {}"
                 + " \u884c\uff08\u00a7\u4e94\u5341\u4e00 \u6307\u4ee4\u7ea7\u6620\u5c04\uff09",
             changedRows);
-      }
-    }
-  }
-
-  static void applyPerItemCategory(Connection connection) throws Exception {
-    try (Statement statement = connection.createStatement()) {
-      int changedRows =
-          statement.executeUpdate(
-              "UPDATE cash_product SET category_id = CASE sub_category WHEN 'HEAD' THEN 2 WHEN"
-                  + " 'FACE' THEN 3 WHEN 'TOP' THEN 4 WHEN 'BOTTOM' THEN 5 WHEN 'HANDS' THEN 6 WHEN"
-                  + " 'SHOES' THEN 7 WHEN 'UPPERACC' THEN 8 WHEN 'BACK' THEN 9 WHEN 'LOWER' THEN 10"
-                  + " WHEN 'ASSORTED' THEN 11 WHEN 'ACC' THEN 12 ELSE category_id END WHERE"
-                  + " sub_category <> ''");
-      if (changedRows > 0) {
-        log.info(
-            "[feature] \u6309 sub_category \u6062\u590d\u5546\u54c1\u5206\u7c7b category_id\uff1a{}"
-                + " \u884c",
-            changedRows);
-      }
-    }
-  }
-
-  static void restoreSubCategory(Connection connection) throws Exception {
-    try (Statement statement = connection.createStatement()) {
-      int changedRows =
-          statement.executeUpdate(
-              "UPDATE cash_product SET sub_category = CASE WHEN cash_option_id LIKE 'AvatarHEAD%'"
-                  + " THEN 'HEAD' WHEN cash_option_id LIKE 'AvatarFACE%' THEN 'FACE' WHEN"
-                  + " cash_option_id LIKE 'AvatarUPPERACC%' THEN 'UPPERACC' WHEN cash_option_id"
-                  + " LIKE 'AvatarUPPER%' THEN 'TOP' WHEN cash_option_id LIKE 'AvatarLOWERACC%'"
-                  + " THEN 'UPPERACC' WHEN cash_option_id LIKE 'AvatarLOWER%' THEN 'LOWER' WHEN"
-                  + " cash_option_id LIKE 'AvatarHAND%' THEN 'HANDS' WHEN cash_option_id LIKE"
-                  + " 'AvatarFOOT%' THEN 'SHOES' WHEN cash_option_id LIKE 'AvatarBACK%' THEN 'BACK'"
-                  + " ELSE sub_category END WHERE sub_category = '' AND source ="
-                  + " 'CashOptionTable'");
-      if (changedRows > 0) {
-        log.info("[feature] \u8fd8\u539f sub_category\uff1a{} \u884c", changedRows);
       }
     }
   }
