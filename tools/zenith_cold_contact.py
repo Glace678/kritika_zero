@@ -57,12 +57,12 @@ def witness_path(context, row):
     require(digest(file) == row["probe_source_sha256"], "contact probe source drift")
 
 
-def window(row, expected, prior, seen):
+def window(row, expected, prior, seen, label="contact"):
     pid, start, end = (row[key] for key in ("pid", "start_ns", "end_ns"))
     require(all(type(v) is int for v in (pid, start, end, row["exit"])), "unmeasured process")
-    require(pid > 0 and pid not in seen and row["exit"] == 0, "bad contact process")
-    require(0 < start < end and prior <= start, "contact clock")
-    require(same(row["output"], original(expected)), "contact process output drift")
+    require(pid > 0 and pid not in seen and row["exit"] == 0, f"bad {label} process")
+    require(0 < start < end and prior <= start, f"{label} clock")
+    require(same(row["output"], original(expected)), f"{label} process output drift")
     seen.add(pid)
     return end
 
@@ -89,7 +89,7 @@ def evaluate(context):
     return {"runs": results, "directions_per_path": 360, "cold_receipt": context.proof[BUILD]}
 
 
-def run_fixed(command, cwd, env, output, merge=False):
+def run_fixed(command, cwd, env, output, merge=False, label="contact"):
     with output.open("xb") as stream:
         start = time.monotonic_ns()
         error = subprocess.STDOUT if merge else subprocess.PIPE
@@ -101,7 +101,7 @@ def run_fixed(command, cwd, env, output, merge=False):
                 process.wait()
                 raise
         end = time.monotonic_ns()
-    require(process.returncode == 0 and not stderr, "contact capture failed")
+    require(process.returncode == 0 and not stderr, f"{label} capture failed")
     return {"pid": process.pid, "exit": process.returncode, "start_ns": start,
             "end_ns": end, "output": original(output)}
 

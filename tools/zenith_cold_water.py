@@ -5,11 +5,11 @@
 """
 import math
 import os
-import subprocess
 import time
 
 from zenith_camera_witness_verify import BUILD, COLD, NATIVE, cold_product
 from zenith_cold_audit import claim, same
+from zenith_cold_contact import run_fixed as _run_fixed, window as _window
 from zenith_cold_inputs import digest, original, require
 
 CODE = "EO-03"
@@ -69,13 +69,7 @@ def witness_path(context, row):
 
 
 def window(row, expected, prior, seen):
-    pid, start, end = (row[key] for key in ("pid", "start_ns", "end_ns"))
-    require(all(type(v) is int for v in (pid, start, end, row["exit"])), "unmeasured process")
-    require(pid > 0 and pid not in seen and row["exit"] == 0, "bad water process")
-    require(0 < start < end and prior <= start, "water clock")
-    require(same(row["output"], original(expected)), "water process output drift")
-    seen.add(pid)
-    return end
+    return _window(row, expected, prior, seen, label="water")
 
 
 def evaluate(context):
@@ -109,20 +103,7 @@ def capture_window(context, row):
 
 
 def run_fixed(command, cwd, env, output, merge=False):
-    with output.open("xb") as stream:
-        start = time.monotonic_ns()
-        error = subprocess.STDOUT if merge else subprocess.PIPE
-        with subprocess.Popen(command, cwd=cwd, env=env, stdout=stream, stderr=error) as process:
-            try:
-                _, stderr = process.communicate(timeout=120)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-                raise
-        end = time.monotonic_ns()
-    require(process.returncode == 0 and not stderr, "water capture failed")
-    return {"pid": process.pid, "exit": process.returncode, "start_ns": start,
-            "end_ns": end, "output": original(output)}
+    return _run_fixed(command, cwd, env, output, merge=merge, label="water")
 
 
 def collect(context, compiler):
