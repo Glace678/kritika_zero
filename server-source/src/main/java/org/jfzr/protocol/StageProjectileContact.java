@@ -259,6 +259,8 @@ final class StageProjectileContact {
         clientSession.channel().close();
       }
     } catch (Exception failure) {
+      // enforceDecision records SessionObservations only after WriteTxn commits, so this
+      // fallback branch is the sole observation writer on persistence failure (no double-write).
       log.warn("[fairplay] Ban store failed, recording observation: {}", failure.getMessage());
       org.jfzr.fairplay.SessionObservations.add(room.combatDb, decision);
     }

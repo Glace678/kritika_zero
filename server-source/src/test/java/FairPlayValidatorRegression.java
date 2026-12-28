@@ -7,6 +7,7 @@ import static org.jfzr.fairplay.Signal.Kind.*;
 import java.nio.file.*;
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.*;
 import org.jfzr.admin.AdminSupport;
 import org.jfzr.combat.*;
 import org.jfzr.data.Database;
@@ -263,6 +264,7 @@ public final class FairPlayValidatorRegression {
                   == 10,
           "reopen");
     }
+    verifyConcurrentJournal();
     int[] values = normal(damageFormulaEngine, actor, npc, atk, cap);
     var out = new LinkedHashMap<String, Object>();
     out.put("scope", "in-process policy recommendations; no account action");
@@ -359,5 +361,65 @@ public final class FairPlayValidatorRegression {
       check(safe.getMessage().contains("append-only"), "append only");
     }
     check(verifyJournal(connection), "integrity after rejected alteration");
+  }
+
+  private static void verifyConcurrentJournal() throws Exception {
+    Path dir = Files.createTempDirectory("p9-concurrent-journal-");
+    Path dbPath = dir.resolve("concurrent.sqlite");
+    int threads = 8;
+    int perThread = 10;
+    try (var db = new Database(dbPath.toString())) {
+      try (var initConn = db.open()) {
+        createJournal(initConn);
+      }
+      var startGate = new CountDownLatch(1);
+      var errors = new ConcurrentLinkedQueue<Throwable>();
+      var pool = Executors.newFixedThreadPool(threads);
+      var futures = new ArrayList<Future<?>>();
+      for (int t = 0; t < threads; t++) {
+        int workerId = t;
+        futures.add(
+            pool.submit(() -> runJournalWorker(db, workerId, perThread, startGate, errors)));
+      }
+      startGate.countDown();
+      for (var future : futures) {
+        future.get(30, TimeUnit.SECONDS);
+      }
+      pool.shutdown();
+      check(errors.isEmpty(), "concurrent journal errors: " + errors);
+      try (var verifyConn = db.open()) {
+        check(verifyJournal(verifyConn), "concurrent journal chain intact");
+        check(
+            AdminSupport.scalar(verifyConn, "SELECT COUNT(*) FROM p9_fairplay_evidence")
+                == (long) threads * perThread,
+            "concurrent journal count");
+      }
+    } finally {
+      try (var stream = Files.walk(dir)) {
+        stream.sorted(Comparator.reverseOrder()).forEach(path -> path.toFile().delete());
+      }
+    }
+  }
+
+  private static void runJournalWorker(
+      Database db,
+      int workerId,
+      int perThread,
+      CountDownLatch startGate,
+      ConcurrentLinkedQueue<Throwable> errors) {
+    try {
+      startGate.await(10, TimeUnit.SECONDS);
+      var engine = fresh();
+      for (int i = 0; i < perThread; i++) {
+        var signal = damage(50_000 + workerId * 100 + i, 1_000);
+        var decision =
+            engine.assess(10_000L + workerId * 100L + i, 50_000L + workerId * 100L + i, signal);
+        try (var conn = db.open()) {
+          journal(conn, decision);
+        }
+      }
+    } catch (Throwable failure) {
+      errors.add(failure);
+    }
   }
 }
