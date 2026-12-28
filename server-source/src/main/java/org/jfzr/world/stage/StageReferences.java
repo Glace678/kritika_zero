@@ -52,7 +52,7 @@ public final class StageReferences {
     }
 
     public Branch draw(int step, RandomGenerator random) {
-      if (!steps.contains(step) || branches.isEmpty()) {
+      if (!steps.contains(step)) {
         throw new IllegalArgumentException("No verified maze route for this step");
       }
       return branches.get(random.nextInt(branches.size()));
