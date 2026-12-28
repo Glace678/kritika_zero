@@ -21,6 +21,14 @@ public final class QuestChainProgressRegression {
   private static final int OWNER = 1;
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 4 && args[2].startsWith("guide-")) {
+      guideImportFault(Path.of(args[0]), Path.of(args[1]), args[2], Path.of(args[3]));
+      return;
+    }
+    runChain(args);
+  }
+
+  private static void runChain(String[] args) throws Exception {
     if (args.length != 2 && args.length != 3) {
       throw new IllegalArgumentException("Expected Database root and separate test work directory");
     }
@@ -76,6 +84,99 @@ public final class QuestChainProgressRegression {
       }
     }
     System.out.println("chain states and reopen passed");
+  }
+
+  private static void guideImportFault(Path source, Path work, String mode, Path seed) throws Exception {
+    source = source.toRealPath();
+    work = work.toRealPath();
+    if (work.startsWith(source.getParent().getParent())) {
+      throw new IllegalArgumentException("Separate original source and isolated fixture");
+    }
+    var catalog = QuestXmlCorpus.read(source);
+    var expected = catalog.enabled().values().stream().map(QuestXmlCorpus.Definition::rule)
+        .filter(rule -> rule.category().equals("GUIDE")).map(QuestRulesDao.Rule::id).sorted().toList();
+    if (expected.size() < 2) {
+      throw new AssertionError("Original GUIDE definition sample changed");
+    }
+    Path file = Files.createTempDirectory(work, "guide-fault-private-").resolve("only.db");
+    try (var db = new Database(file.toString());
+        var connection = db.open();
+        var sql = connection.createStatement()) {
+      setupGuideFixture(connection, seed);
+      try (var preserve = connection.prepareStatement("INSERT INTO quest_rule_definition VALUES(?,'GUIDE',1,'owned override','admin')")) {
+        preserve.setString(1, expected.getFirst());
+        preserve.executeUpdate();
+      }
+      String trigger = mode.equals("guide-marker") ? "BEFORE INSERT ON gameplay_import_state"
+          : "BEFORE INSERT ON quest_rule_definition WHEN NEW.quest_id='" + expected.get(1) + "'";
+      sql.execute("CREATE TRIGGER guide_fault " + trigger + " BEGIN SELECT RAISE(IGNORE); END");
+      boolean refused = false;
+      try {
+        GuideQuestRulesMigration.apply(db, source.getParent().getParent().toString());
+      } catch (IllegalStateException failure) {
+        refused = failure.getCause() != null && failure.getCause().getMessage().contains("was not saved");
+      }
+      int total = guideCount(sql, "quest_rule_definition");
+      int marks = guideCount(sql, "gameplay_import_state");
+      System.out.printf("guide fault %s refused=%s rows=%d marker=%d%n", mode, refused, total, marks);
+      if (!refused || total != 1 || marks != 0) {
+        throw new AssertionError("Partial guide catalogue published");
+      }
+      sql.execute("DROP TRIGGER guide_fault");
+      GuideQuestRulesMigration.apply(db, source.getParent().getParent().toString());
+      GuideQuestRulesMigration.apply(db, source.getParent().getParent().toString());
+      verifyGuideRows(sql, expected);
+    }
+    System.out.printf("PASS real source guide migration rollback, retry and administrator preservation %d%n",
+        expected.size());
+  }
+
+  private static void setupGuideFixture(java.sql.Connection db, Path seed) throws Exception {
+    try (var setup = db.createStatement()) {
+      setup.execute("CREATE TABLE Quest(Id TEXT,src_file TEXT,Category TEXT)");
+      setup.execute("CREATE TABLE gameplay_import_state(source TEXT PRIMARY KEY,stamp TEXT)");
+      setup.execute("CREATE TABLE quest_rule_definition(quest_id TEXT PRIMARY KEY,category TEXT,level INTEGER,"
+          + "definition_xml TEXT,source TEXT)");
+    }
+    String url = "jdbc:sqlite:" + seed.toRealPath().toUri().toASCIIString() + "?mode=ro&immutable=1";
+    try (var reference = java.sql.DriverManager.getConnection(url);
+        var query = reference.createStatement();
+        var rows = query.executeQuery("SELECT Id,src_file,Category FROM Quest WHERE Category='GUIDE' ORDER BY row_id");
+        var insert = db.prepareStatement("INSERT INTO Quest VALUES(?,?,?)")) {
+      while (rows.next()) {
+        for (int index = 1; index <= 3; index++) {
+          insert.setString(index, rows.getString(index));
+        }
+        insert.addBatch();
+      }
+      insert.executeBatch();
+    }
+  }
+
+  private static int guideCount(java.sql.Statement sql, String table) throws Exception {
+    try (var rows = sql.executeQuery("SELECT COUNT(*) FROM " + table)) {
+      if (!rows.next()) {
+        throw new AssertionError("Missing fixture count");
+      }
+      return rows.getInt(1);
+    }
+  }
+
+  private static void verifyGuideRows(java.sql.Statement sql, java.util.List<String> expected) throws Exception {
+    var actual = new java.util.ArrayList<String>();
+    try (var rows = sql.executeQuery("SELECT quest_id,definition_xml,source FROM quest_rule_definition ORDER BY quest_id")) {
+      while (rows.next()) {
+        String id = rows.getString(1);
+        actual.add(id);
+        if (id.equals(expected.getFirst())
+            && (!"owned override".equals(rows.getString(2)) || !"admin".equals(rows.getString(3)))) {
+          throw new AssertionError("Administrator rule overwritten");
+        }
+      }
+    }
+    if (!actual.equals(expected) || guideCount(sql, "gameplay_import_state") != 1) {
+      throw new AssertionError("Wrong guide catalogue or receipt");
+    }
   }
 
   private static void checkInitialCounterFault(Database db, QuestRuntimeDao dao) throws Exception {
