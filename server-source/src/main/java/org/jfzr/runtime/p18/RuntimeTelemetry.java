@@ -9,16 +9,23 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import jdk.jfr.consumer.RecordingStream;
 
 public final class RuntimeTelemetry {
   private RuntimeTelemetry() {}
 
   private static final long[] nanos = new long[256];
+  private static final AtomicBoolean hookRegistered = new AtomicBoolean();
   private static long samples;
   private static RecordingStream stream;
 
   public static synchronized boolean startIfRequested() {
+    return startIfRequested(RecordingStream::startAsync);
+  }
+
+  static synchronized boolean startIfRequested(Consumer<RecordingStream> starter) {
     if (stream != null) {
       return true;
     }
@@ -26,13 +33,44 @@ public final class RuntimeTelemetry {
       return false;
     }
     var r = new RecordingStream();
-    r.enable("jdk.GCPhasePause").withThreshold(Duration.ZERO);
-    r.onEvent("jdk.GCPhasePause", e -> record(e.getDuration().toNanos()));
-    r.setMaxAge(Duration.ofSeconds(70));
-    r.setMaxSize(8L * 1024 * 1024);
-    r.startAsync();
-    stream = r;
-    return true;
+    try {
+      r.enable("jdk.GCPhasePause").withThreshold(Duration.ZERO);
+      r.onEvent("jdk.GCPhasePause", e -> record(e.getDuration().toNanos()));
+      r.setMaxAge(Duration.ofSeconds(70));
+      r.setMaxSize(8L * 1024 * 1024);
+      starter.accept(r);
+      registerShutdownHookOnce();
+      stream = r;
+      return true;
+    } catch (RuntimeException | Error t) {
+      closeQuietly(r, t);
+      throw t;
+    }
+  }
+
+  private static void registerShutdownHookOnce() {
+    if (!hookRegistered.compareAndSet(false, true)) {
+      return;
+    }
+    try {
+      Runtime.getRuntime()
+          .addShutdownHook(new Thread(RuntimeTelemetry::stop, "p18-runtime-telemetry-shutdown"));
+    } catch (RuntimeException | Error t) {
+      hookRegistered.set(false);
+      throw t;
+    }
+  }
+
+  private static void closeQuietly(RecordingStream r, Throwable primary) {
+    try {
+      r.close();
+    } catch (RuntimeException | Error suppressed) {
+      primary.addSuppressed(suppressed);
+    }
+  }
+
+  static boolean isShutdownHookRegistered() {
+    return hookRegistered.get();
   }
 
   private static synchronized void record(long n) {

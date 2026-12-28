@@ -5,10 +5,13 @@
 package org.jfzr.runtime.p18;
 
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class ArenaPacketPool {
   private final ArrayBlockingQueue<int[][]> free;
+  private final int[][][] ownedSlots;
+  private final AtomicBoolean[] borrowed;
   private static final AtomicLong borrows = new AtomicLong(), misses = new AtomicLong();
 
   public ArenaPacketPool(int slots, int tracks, int fields) {
@@ -16,9 +19,23 @@ public final class ArenaPacketPool {
       throw new IllegalArgumentException("bounded replay layout required");
     }
     free = new ArrayBlockingQueue<>(slots);
+    ownedSlots = new int[slots][][];
+    borrowed = new AtomicBoolean[slots];
     for (int j = 0; j < slots; j++) {
-      free.add(new int[tracks][fields]);
+      int[][] slot = new int[tracks][fields];
+      ownedSlots[j] = slot;
+      borrowed[j] = new AtomicBoolean(false);
+      free.add(slot);
     }
+  }
+
+  private int indexOf(int[][] block) {
+    for (int i = 0; i < ownedSlots.length; i++) {
+      if (ownedSlots[i] == block) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   public int[][] tryBorrow() {
@@ -27,12 +44,27 @@ public final class ArenaPacketPool {
       misses.incrementAndGet();
       return null;
     }
+    int idx = indexOf(block);
+    if (idx < 0 || !borrowed[idx].compareAndSet(false, true)) {
+      throw new IllegalStateException("anonymous replay buffer already borrowed");
+    }
     borrows.incrementAndGet();
     return block;
   }
 
   public void release(int[][] block) {
+    if (block == null) {
+      throw new IllegalArgumentException("anonymous replay buffer must not be null");
+    }
+    int idx = indexOf(block);
+    if (idx < 0) {
+      throw new IllegalArgumentException("anonymous replay buffer not owned by pool");
+    }
+    if (!borrowed[idx].compareAndSet(true, false)) {
+      throw new IllegalStateException("anonymous replay buffer returned twice");
+    }
     if (!free.offer(block)) {
+      borrowed[idx].set(true);
       throw new IllegalStateException("anonymous replay buffer returned twice");
     }
   }

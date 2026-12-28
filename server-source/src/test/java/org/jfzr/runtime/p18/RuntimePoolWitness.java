@@ -6,7 +6,10 @@ package org.jfzr.runtime.p18;
 
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.admin.AdminSupport;
 
 public final class RuntimePoolWitness {
@@ -26,7 +29,111 @@ public final class RuntimePoolWitness {
     return sum;
   }
 
-  public static void main(String[] a) throws Exception {
+  private static void verifyPoolOwnershipAndDoubleRelease() throws Exception {
+    var p = new ArenaPacketPool(4, 2, 11);
+    var b1 = p.tryBorrow();
+    var b2 = p.tryBorrow();
+    if (b1 == null || b2 == null || b1 == b2) {
+      throw new AssertionError("distinct slots expected");
+    }
+    expectThrows(IllegalArgumentException.class, () -> p.release(null));
+    expectThrows(IllegalArgumentException.class, () -> p.release(new int[1][1]));
+    expectThrows(IllegalArgumentException.class, () -> p.release(new int[2][11]));
+
+    p.release(b1);
+    expectThrows(IllegalStateException.class, () -> p.release(b1));
+
+    var seen = new IdentityHashMap<int[][], Boolean>();
+    seen.put(b2, Boolean.TRUE);
+    for (int i = 0; i < 3; i++) {
+      var next = p.tryBorrow();
+      if (next == null || seen.put(next, Boolean.TRUE) != null) {
+        throw new AssertionError("aliased array borrowed");
+      }
+    }
+    if (p.tryBorrow() != null) {
+      throw new AssertionError("pool should be exhausted");
+    }
+    seen.keySet().forEach(p::release);
+    verifyConcurrentDoubleRelease(p);
+  }
+
+  private static void verifyConcurrentDoubleRelease(ArenaPacketPool p) throws Exception {
+    var block = p.tryBorrow();
+    var gate = new CountDownLatch(1);
+    var succeeded = new AtomicInteger();
+    var rejected = new AtomicInteger();
+    try (var exec = Executors.newFixedThreadPool(2)) {
+      Runnable task =
+          () -> {
+            try {
+              gate.await();
+              p.release(block);
+              succeeded.incrementAndGet();
+            } catch (IllegalStateException expected) {
+              rejected.incrementAndGet();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          };
+      Future<?> f1 = exec.submit(task);
+      Future<?> f2 = exec.submit(task);
+      gate.countDown();
+      f1.get();
+      f2.get();
+    }
+    if (succeeded.get() != 1 || rejected.get() != 1) {
+      throw new AssertionError("concurrent double release must succeed exactly once");
+    }
+  }
+
+  private static void verifyTelemetryFailureClose() {
+    var closed = new AtomicBoolean();
+    expectThrows(
+        IllegalStateException.class,
+        () ->
+            RuntimeTelemetry.startIfRequested(
+                r -> {
+                  r.onClose(() -> closed.set(true));
+                  throw new IllegalStateException("simulated jfr start failure");
+                }));
+    if (!closed.get()) {
+      throw new AssertionError("failed RecordingStream was not closed");
+    }
+    if (Boolean.TRUE.equals(RuntimeTelemetry.snapshot().get("gc_stream_started"))) {
+      throw new AssertionError("stream should remain unstarted after failure");
+    }
+  }
+
+  private static void verifyTelemetryIdempotentStop() {
+    RuntimeTelemetry.stop();
+    if (Boolean.TRUE.equals(RuntimeTelemetry.snapshot().get("gc_stream_started"))) {
+      throw new AssertionError("stream should be stopped");
+    }
+    RuntimeTelemetry.stop();
+    if (!RuntimeTelemetry.startIfRequested()) {
+      throw new AssertionError("stream should restart after stop");
+    }
+    if (!RuntimeTelemetry.isShutdownHookRegistered()) {
+      throw new AssertionError("shutdown hook should be registered");
+    }
+    RuntimeTelemetry.stop();
+    RuntimeTelemetry.stop();
+  }
+
+  private static void expectThrows(Class<? extends Throwable> type, Runnable action) {
+    try {
+      action.run();
+    } catch (Throwable t) {
+      if (type.isInstance(t)) {
+        return;
+      }
+      throw new AssertionError("unexpected exception " + t, t);
+    }
+    throw new AssertionError("expected " + type.getSimpleName());
+  }
+
+  private static long measureZeroAllocRecycle() {
     var p = new ArenaPacketPool(8, 4, 11);
     var all = new ArrayList<int[][]>();
     for (int i = 0; i < 8; i++) {
@@ -44,11 +151,21 @@ public final class RuntimePoolWitness {
     long before = bean.getThreadAllocatedBytes(id);
     long sum = recycle(p, 1000);
     long bytes = bean.getThreadAllocatedBytes(id) - before;
-    if (sum != 499500) {
-      throw new AssertionError("changed sample");
+    if (sum != 499500 || bytes != 0) {
+      throw new AssertionError("changed sample or non-zero allocation: sum=" + sum + " bytes=" + bytes);
     }
+    return bytes;
+  }
+
+  public static void main(String[] a) throws Exception {
+    verifyPoolOwnershipAndDoubleRelease();
+    verifyTelemetryFailureClose();
+    long bytes = measureZeroAllocRecycle();
     if (!RuntimeTelemetry.startIfRequested()) {
       throw new AssertionError("opt-in phase recorder not started");
+    }
+    if (!RuntimeTelemetry.isShutdownHookRegistered()) {
+      throw new AssertionError("shutdown hook not registered on start");
     }
     try (var e = Executors.newVirtualThreadPerTaskExecutor()) {
       Future<Boolean> f = e.submit(() -> Thread.currentThread().isVirtual());
@@ -68,12 +185,12 @@ public final class RuntimePoolWitness {
       metrics = RuntimeTelemetry.snapshot();
     }
     metrics.put("threads_allocated_bytes_for_1000_pool_frames", bytes);
-    metrics.put("sum", sum);
+    metrics.put("sum", 499500L);
     metrics.put("confirmed_virtual_io_thread", true);
     metrics.put(
         "actual_collector",
         ManagementFactory.getGarbageCollectorMXBeans().stream().map(c -> c.getName()).toList());
     System.out.println(AdminSupport.json(metrics));
-    RuntimeTelemetry.stop();
+    verifyTelemetryIdempotentStop();
   }
 }
