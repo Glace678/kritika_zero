@@ -111,7 +111,31 @@ final class NpcXmlCatalog {
     if (id == null || id.isEmpty()) {
       return NpcSpawnTraits.DEFAULT;
     }
-    Data source = index(root);
+    return spawnTraits(index(root), id);
+  }
+
+  // A wave view projects many identities. Resolve one resource generation lazily and keep it.
+  static final class SpawnLookup {
+    private final String root;
+    private Data source;
+    private final Map<String, NpcSpawnTraits> byId = new HashMap<>();
+
+    SpawnLookup(String root) {
+      this.root = root;
+    }
+
+    NpcSpawnTraits get(String id) {
+      if (id == null || id.isEmpty()) {
+        return NpcSpawnTraits.DEFAULT;
+      }
+      if (source == null) {
+        source = index(root);
+      }
+      return byId.computeIfAbsent(id, key -> spawnTraits(source, key));
+    }
+  }
+
+  private static NpcSpawnTraits spawnTraits(Data source, String id) {
     String owner = id;
     if (!source.base().containsKey(id)) {
       var named = source.named().get(id);

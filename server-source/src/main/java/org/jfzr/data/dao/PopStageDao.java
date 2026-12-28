@@ -9,6 +9,7 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.Database;
@@ -20,52 +21,47 @@ public final class PopStageDao {
     this.db = inputDb;
   }
 
-  public List<String> selectableStages(int selectableStagesIndex) {
-    ArrayList entries = new ArrayList();
-
-    try (Connection connection = this.db.open();
-        PreparedStatement findStageInfo =
-            connection.prepareStatement(
-                "SELECT DISTINCT Id, IFNULL(RecommandLevel,'') FROM StageInfo WHERE IFNULL(StageType,'')='STAGE' ORDER BY row_id");
-        ResultSet rows = findStageInfo.executeQuery(); ) {
+  public List<String> selectableStages(int level) {
+    var entries = new ArrayList<String>();
+    String sql = """
+        SELECT DISTINCT Id, IFNULL(RecommandLevel,'') FROM StageInfo
+         WHERE IFNULL(StageType,'')='STAGE' ORDER BY row_id
+        """;
+    try (Connection connection = db.open();
+        PreparedStatement query = connection.prepareStatement(sql);
+        ResultSet rows = query.executeQuery()) {
       while (rows.next()) {
-        String text = rows.getString(1);
-        if (text != null
-            && !text.isBlank()
-            && levelInRange(rows.getString(2), selectableStagesIndex)) {
-          entries.add(text);
+        String id = rows.getString(1);
+        if (id != null && !id.isBlank() && levelInRange(rows.getString(2), level)) {
+          entries.add(id);
         }
       }
-    } catch (Exception failure) {
+    } catch (SQLException failure) {
       throw new IllegalStateException(
-          "\u67e5\u53ef\u8fdb\u5165\u5173\u5361\u5931\u8d25: level=" + selectableStagesIndex,
-          failure);
+          "\u67e5\u53ef\u8fdb\u5165\u5173\u5361\u5931\u8d25: level=" + level, failure);
     }
     return entries;
   }
 
-  private static boolean levelInRange(String levelInRangeKey, int levelInRangeIndex) {
-    if (!(levelInRangeKey != null && !levelInRangeKey.isBlank())) {
+  private static boolean levelInRange(String range, int level) {
+    if (range == null || range.isBlank()) {
       return true;
     }
-
-    int indexOf = levelInRangeKey.indexOf(40);
-    int lastIndexOf = levelInRangeKey.lastIndexOf(41);
-    if (indexOf >= 0 && lastIndexOf > indexOf) {
-      String[] split = levelInRangeKey.substring(indexOf + 1, lastIndexOf).split(",");
-      if (split.length < 2) {
-        return true;
-      } else {
-        try {
-          int number = Integer.parseInt(split[0].trim());
-          int currentNumber = Integer.parseInt(split[1].trim());
-          return levelInRangeIndex >= number && levelInRangeIndex <= currentNumber;
-        } catch (NumberFormatException numberFormatException) {
-          return true;
-        }
-      }
-    } else {
+    int open = range.indexOf('(');
+    int close = range.lastIndexOf(')');
+    if (open < 0 || close <= open) {
       return true;
+    }
+    String[] parts = range.substring(open + 1, close).split(",");
+    if (parts.length < 2) {
+      return true;
+    }
+    try {
+      int minimum = Integer.parseInt(parts[0].trim());
+      int maximum = Integer.parseInt(parts[1].trim());
+      return level >= minimum && level <= maximum;
+    } catch (NumberFormatException malformed) {
+      return true; // Legacy definitions without a usable range remain selectable.
     }
   }
 }
